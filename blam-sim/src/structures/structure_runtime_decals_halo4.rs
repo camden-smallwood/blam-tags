@@ -326,7 +326,7 @@ pub fn halo4_decal_inputs_load(p: &mut dyn TagProvider, level: &Level) -> Halo4D
     let mut out = Halo4DecalInputs::default();
     let mut extras: Vec<Halo4DecalPlacementExtras> = Vec::new();
     for (k, path) in decal_layers(level).into_iter().enumerate() {
-        let tag = match p.read_tag("scenario", &path) {
+        let tag = match p.read_tag_shared("scenario", &path) {
             Ok(t) => t,
             Err(e) => {
                 out.warnings.push(format!("scenario {path}: {e}"));
@@ -368,7 +368,7 @@ pub fn halo4_decal_inputs_load(p: &mut dyn TagProvider, level: &Level) -> Halo4D
         if out.systems.contains_key(&key) {
             continue;
         }
-        match p.read_tag(&input.definition.group, &input.definition.path) {
+        match p.read_tag_shared(&input.definition.group, &input.definition.path) {
             Ok(tag) => {
                 let system = Halo4DecalSystem::read(input.definition.clone(), &tag.root());
                 out.systems.insert(key, system);

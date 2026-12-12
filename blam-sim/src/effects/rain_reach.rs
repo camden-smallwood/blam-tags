@@ -682,7 +682,7 @@ pub fn reach_weather_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut
 /// [`reach_weather_load`] for the scenario at `scenario` (a tag path).
 pub fn reach_weather_load_path(p: &mut dyn TagProvider, scenario: &str, warnings: &mut Vec<String>) -> ReachWeather {
     let mut out = ReachWeather::default();
-    match p.read_tag("scenario", scenario) {
+    match p.read_tag_shared("scenario", scenario) {
         Ok(t) => (out.palette, out.dumplings) = reach_weather_read(&t.root()),
         Err(e) => warnings.push(format!("weather: scenario {scenario}: {e}")),
     }
@@ -691,7 +691,7 @@ pub fn reach_weather_load_path(p: &mut dyn TagProvider, scenario: &str, warnings
         .iter()
         .map(|entry| {
             let rain = entry.rain.as_ref()?;
-            match p.read_tag(&rain.group, &rain.path) {
+            match p.read_tag_shared(&rain.group, &rain.path) {
                 Ok(t) => Some(rain_definition_read(rain.clone(), &t.root())),
                 Err(e) => {
                     warnings.push(format!("weather: {}: {e}", rain.path));
@@ -702,9 +702,9 @@ pub fn reach_weather_load_path(p: &mut dyn TagProvider, scenario: &str, warnings
         .collect();
     // `s_weather_globals::get` (X `0x827946D0`): the game globals' `weather
     // globals`.
-    let globals = p.read_tag("globals", "globals\\globals").ok().and_then(|t| tag_ref_field(&t.root(), "weather globals"));
+    let globals = p.read_tag_shared("globals", "globals\\globals").ok().and_then(|t| tag_ref_field(&t.root(), "weather globals"));
     if let Some(globals) = globals {
-        match p.read_tag(&globals.group, &globals.path) {
+        match p.read_tag_shared(&globals.group, &globals.path) {
             Ok(t) => out.noise = t.root().descend("global textures[0]").and_then(|s| tag_ref_field(&s, "texture")),
             Err(e) => warnings.push(format!("weather: {}: {e}", globals.path)),
         }
@@ -900,7 +900,7 @@ impl RainOcclusion {
 /// own matrix places its mesh `[inferred]`, as every instanced draw does.
 pub fn rain_occluders_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<RainOccluder> {
     let mut designs = Vec::new();
-    match p.read_tag("scenario", &level.scenario.path) {
+    match p.read_tag_shared("scenario", &level.scenario.path) {
         Ok(t) => {
             if let Some(b) = t.root().field("structure designs").and_then(|f| f.as_block()) {
                 designs = b.iter().filter_map(|e| tag_ref_field(&e, "structure design")).collect();
@@ -915,7 +915,7 @@ pub fn rain_occluders_load(p: &mut dyn TagProvider, level: &Level, warnings: &mu
 pub fn rain_occluders_of(p: &mut dyn TagProvider, designs: &[TagRef], warnings: &mut Vec<String>) -> Vec<RainOccluder> {
     let mut out = Vec::new();
     for design in designs {
-        let tag = match p.read_tag(&design.group, &design.path) {
+        let tag = match p.read_tag_shared(&design.group, &design.path) {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!("rain occluders: {}: {e}", design.path));
@@ -1125,11 +1125,11 @@ mod tests {
         let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
         let mut p = KitFolder::new(blam_tags::game::GameId::HaloReach, tags, blam_tags::test_kits::definitions_root());
         let mut read = |path: &str| -> ReachWeather {
-            let t = p.read_tag("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let t = p.read_tag_shared("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
             let (palette, dumplings) = reach_weather_read(&t.root());
             let definitions = palette
                 .iter()
-                .map(|e| e.rain.as_ref().and_then(|r| p.read_tag(&r.group, &r.path).ok().map(|t| rain_definition_read(r.clone(), &t.root()))))
+                .map(|e| e.rain.as_ref().and_then(|r| p.read_tag_shared(&r.group, &r.path).ok().map(|t| rain_definition_read(r.clone(), &t.root()))))
                 .collect();
             ReachWeather { palette, dumplings, definitions, noise: None }
         };
@@ -1141,7 +1141,7 @@ mod tests {
         assert!(on.raining() && (on.density - 20.0).abs() < 1e-3 && on.alpha_blend);
         assert!(!off.raining(), "m10 at load: entry 0 is off");
         let designs = |p: &mut KitFolder, path: &str| -> Vec<TagRef> {
-            let t = p.read_tag("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let t = p.read_tag_shared("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
             let root = t.root();
             root.field("structure designs").and_then(|f| f.as_block()).map(|b| b.iter().filter_map(|e| tag_ref_field(&e, "structure design")).collect()).unwrap_or_default()
         };

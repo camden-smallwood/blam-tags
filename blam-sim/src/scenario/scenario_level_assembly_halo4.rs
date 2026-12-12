@@ -31,12 +31,16 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use blam_tags::game::GameId;
+use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::runtime::{TagStructDecode, fold};
 
+use crate::geometry::material_albedo_halo4::halo4_albedo_load;
 use crate::decorators::decorator_bake_halo4::{Halo4DecoratorBspEntry, Halo4DecoratorLighting, Halo4Decorators, halo4_decorator_bake, halo4_decorator_inputs_load};
 use crate::geometry::geometry_sampling::{SamplingOptions, level_sampling_load};
-use crate::geometry::geometry_sampling_halo4::{Halo4Sampling, halo4_sampling_load};
+use crate::geometry::geometry_sampling_halo4::{
+    Halo4AirProbe, Halo4Sample, Halo4SampleOutcome, Halo4Sampling, halo4_air_probes, halo4_blend_air_probes, halo4_sample, halo4_sampling_load,
+};
 use crate::render::camera_fx_settings::{CameraFxSettings, camera_fx_settings_postprocess};
 use crate::render::render_objects_static_lighting_halo4::{
     Halo4AuthoredProbe, Halo4ObjectLight, Halo4ObjectLightingContext, halo4_authored_probe_read, halo4_object_lighting, halo4_object_lighting_inputs_load,
@@ -129,6 +133,10 @@ pub struct Halo4LevelAssembly {
     pub authored_probes: Vec<(Option<Halo4AuthoredProbe>, Option<Halo4AuthoredProbe>)>,
     /// Per [`Level::objects`] index.
     pub object_lights: Vec<Halo4ObjectLight>,
+    /// Per [`Self::effects`] entry: the lightprobe sample of the effect the
+    /// flag spawns ([`halo4_effect_sample`]); `None` where nothing lit it or
+    /// object lighting was not run.
+    pub effect_samples: Vec<Option<Halo4Sample>>,
     pub decorators: Halo4Decorators,
     pub light_cones: Vec<Halo4LightCone>,
     pub lens_flares: Vec<Halo4AttachedAtFlag>,
@@ -194,12 +202,12 @@ impl Halo4LevelAssembly {
 }
 
 /// The root scenario then each merged child, in merge (pre-) order.
-fn scenario_layers(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<TagFile> {
+pub fn scenario_layers(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<std::sync::Arc<TagFile>> {
     let mut paths = vec![level.scenario.path.clone()];
     paths.extend(level.scenario.merges.sources.iter().filter(|s| s.group == "scenario").map(|s| s.path.clone()));
     let mut out = Vec::new();
     for path in paths {
-        match p.read_tag("scenario", &path) {
+        match p.read_tag_shared("scenario", &path) {
             Ok(t) => out.push(t),
             Err(e) => warnings.push(format!("scenario {path}: {e}")),
         }
@@ -241,6 +249,7 @@ pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
         lighting_info: Vec::new(),
         authored_probes: Vec::new(),
         object_lights: Vec::new(),
+        effect_samples: Vec::new(),
         decorators: Halo4Decorators::default(),
         light_cones: Vec::new(),
         lens_flares: Vec::new(),
@@ -264,7 +273,7 @@ pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     let mut aulp: HashMap<String, Option<Halo4AuthoredProbe>> = HashMap::new();
     let mut read_aulp = |p: &mut dyn TagProvider, r: &Option<TagRef>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
         let r = r.as_ref()?;
-        *aulp.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_tag(&r.group, &r.path) {
+        *aulp.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => Some(halo4_authored_probe_read(t.root())),
             Err(e) => {
                 warnings.push(format!("authored light probe {}: {e}", r.path));
@@ -288,7 +297,7 @@ pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     step(&mut out, "scenario entries and authored probes");
 
     // 2. The sampler (lightmap bindings, textures, stli), then per BSP.
-    let sampling = halo4_sampling_load(p, level, &lighting_entries);
+    let mut sampling = halo4_sampling_load(p, level, &lighting_entries);
     out.warnings.extend_from_slice(&sampling.warnings);
     out.lighting_info.clone_from(&sampling.lighting_info);
     for b in &level.bsps {
@@ -351,9 +360,6 @@ pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     let mappings = level_sampling_load(p, level, SamplingOptions { albedo: false });
     out.warnings.extend_from_slice(&mappings.warnings);
     step(&mut out, "surface mappings");
-    if level.bsps.iter().any(|b| b.prefabs.as_ref().is_some_and(|m| m.ran)) {
-        out.warnings.push("sampler: prefab instances have no collision in the level (H4-E note 5): rays pass through prefab geometry".into());
-    }
 
     if options.object_lighting {
         let inputs = halo4_object_lighting_inputs_load(p, level);
@@ -373,9 +379,26 @@ pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
                 .into(),
         );
         step(&mut out, "object lighting");
+        let probes = halo4_air_probes(level);
+        out.effect_samples = out
+            .effects
+            .iter()
+            .map(|flag| {
+                let airprobes_only = p.read_tag_shared(&flag.tag.group, &flag.tag.path).ok().is_some_and(|t| effect_flag(&t.root(), "lightprobe only sample airprobes"));
+                let at = RealPoint3d { x: flag.position[0], y: flag.position[1], z: flag.position[2] };
+                halo4_effect_sample(level, &mappings, &sampling, &probes, at, airprobes_only)
+            })
+            .collect();
+        step(&mut out, "flagged effect lightprobes");
     }
 
     if options.decorators {
+        if options.light_decorators {
+            // The materials' albedo, which `light_placement` weighs.
+            let albedo = halo4_albedo_load(p, level);
+            out.warnings.extend(albedo.warnings.iter().map(|w| format!("decorator albedo: {w}")));
+            sampling.albedo = Some(albedo);
+        }
         let inputs = halo4_decorator_inputs_load(p, &layers);
         out.warnings.extend_from_slice(&inputs.warnings);
         let decorator_entries: Vec<Halo4DecoratorBspEntry> =
@@ -386,6 +409,52 @@ pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
         step(&mut out, "decorators");
     }
     out
+}
+
+/// Whether the effect's `flags` hold `name` (compared up to the option's
+/// `#` note).
+fn effect_flag(root: &TagStruct<'_>, name: &str) -> bool {
+    let want = fold(name);
+    root.read_flag_names("flags").unwrap_or_default().iter().any(|(_, n)| fold(n.split('#').next().unwrap_or(n)) == want)
+}
+
+/// Distance `effect_lightprobe_update_from_effect` raises an unattached
+/// effect's first location before sampling (`point_from_line3d(p, up, 0.2)`).
+pub const EFFECT_SAMPLE_RAISE: f32 = 0.2;
+
+/// `c_geometry_sampler::sample_surface_or_air_probe`'s air-probe radius and
+/// the `lightprobe only sample airprobes` radius of
+/// `effect_lightprobe_update_from_effect` (X `0x82A65A48`).
+pub const EFFECT_AIR_PROBE_RADIUS: f32 = 60.0;
+
+/// The lightprobe sample of an unattached effect whose first location is
+/// `at` (a `structure_meta` flag's effect: no object, no creation vector), as
+/// `effect_lightprobe_update_from_effect` (X `0x82A65A48`) takes it: the
+/// location raised [`EFFECT_SAMPLE_RAISE`] along up, then with `lightprobe
+/// only sample airprobes` (effect flag 11) `c_geometry_sampler::
+/// sample_air_probes(p, 60)`, else `sample_surface_or_air_probe(p,
+/// global_down)` (X `0x82B0E6B0`, read in disassembly: `sample` along the
+/// unit down vector, and on any outcome but success `sample_air_probes(p,
+/// 60)`). An air-probe miss after a sample that hit keeps the hit `[inferred:
+/// sample_air_probes' writes on a miss are not read]`.
+pub fn halo4_effect_sample(
+    level: &Level,
+    mappings: &crate::geometry::geometry_sampling::LevelSampling,
+    sampling: &Halo4Sampling,
+    probes: &[Halo4AirProbe],
+    at: RealPoint3d,
+    airprobes_only: bool,
+) -> Option<Halo4Sample> {
+    let p = RealPoint3d { x: at.x, y: at.y, z: at.z + EFFECT_SAMPLE_RAISE };
+    let air = || halo4_blend_air_probes(probes, p, EFFECT_AIR_PROBE_RADIUS, sampling).0;
+    if airprobes_only {
+        return air();
+    }
+    let (outcome, surface) = halo4_sample(level, mappings, sampling, p, RealVector3d { i: 0.0, j: 0.0, k: -1.0 });
+    if outcome == Halo4SampleOutcome::Success && surface.is_some() {
+        return surface;
+    }
+    air().or(surface)
 }
 
 fn bsp_assembly(level: &Level, b: &LoadedBsp, sampling: &Halo4Sampling, entry: Halo4BspEntry) -> Halo4BspAssembly {
@@ -447,7 +516,7 @@ fn read_camera_fx_tag(
     if let Some(&i) = seen.get(&key) {
         return i;
     }
-    let i = match p.read_tag(&r.group, &r.path) {
+    let i = match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => {
             let (mut settings, _) = CameraFxSettings::decode_root(t.root(), game);
             let done = camera_fx_settings_postprocess(&mut settings);
@@ -466,7 +535,7 @@ fn read_camera_fx_tag(
 /// The palette appended over the scenario tree, the root's `camera
 /// effects` (the first layer that sets one) and the globals' default, each
 /// tag read once.
-fn read_camera_fx(p: &mut dyn TagProvider, layers: &[TagFile], game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
+fn read_camera_fx(p: &mut dyn TagProvider, layers: &[std::sync::Arc<TagFile>], game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
     let mut palette = Vec::new();
     let mut scenario_ref = None;
     for t in layers {
@@ -475,7 +544,7 @@ fn read_camera_fx(p: &mut dyn TagProvider, layers: &[TagFile], game: GameId, war
             scenario_ref = tag_ref_field(&t.root(), "camera effects");
         }
     }
-    let default_ref = match p.read_tag(GLOBALS.0, GLOBALS.1) {
+    let default_ref = match p.read_tag_shared(GLOBALS.0, GLOBALS.1) {
         Ok(t) => tag_ref_field(&t.root(), "default camera fx settings"),
         Err(e) => {
             warnings.push(format!("globals {}: {e}", GLOBALS.1));
@@ -513,7 +582,7 @@ impl Halo4ObjectLightingSampler {
         drop(layers);
         let read = |p: &mut dyn TagProvider, r: &Option<TagRef>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
             let r = r.as_ref()?;
-            match p.read_tag(&r.group, &r.path) {
+            match p.read_tag_shared(&r.group, &r.path) {
                 Ok(t) => Some(halo4_authored_probe_read(t.root())),
                 Err(e) => {
                     warnings.push(format!("authored light probe {}: {e}", r.path));

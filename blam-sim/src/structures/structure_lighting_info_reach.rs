@@ -517,7 +517,7 @@ pub fn reach_lighting_info_load(p: &mut dyn TagProvider, level: &Level, warnings
     let mut out = Vec::new();
     for b in &level.bsps {
         let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.lighting_info.as_ref()) else { continue };
-        match p.read_tag(&r.group, &r.path) {
+        match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => out.push((b.index, structure_lighting_info_read(t.root(), false))),
             Err(e) => warnings.push(format!("structure lighting info {}: {e}", r.path)),
         }

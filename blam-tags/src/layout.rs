@@ -285,6 +285,11 @@ pub struct TagLayout {
     /// the walk that measures inline structs. Computed where the layout is
     /// built from `struct_tags`, which nothing changes afterwards.
     pub(crate) has_versioned_structs: bool,
+    /// Field names by struct, for lookups by name; built as they are asked
+    /// for, and empty in a copy ([`crate::layout_cache::NameIndex`]). A
+    /// layout changed in place after a lookup must not be looked up again:
+    /// change a copy (`Arc::make_mut` of a shared layout makes one).
+    pub(crate) name_index: crate::layout_cache::NameIndex,
 }
 
 /// One `tmpl` custom hole: where it sits, what template fills it, how wide.
@@ -693,6 +698,7 @@ impl TagLayout {
             // MCC tags are single-version (no on-disk FieldSet selection).
             struct_version_table: Vec::new(),
             has_versioned_structs: false,
+            name_index: Default::default(),
         };
 
         //================================================================================

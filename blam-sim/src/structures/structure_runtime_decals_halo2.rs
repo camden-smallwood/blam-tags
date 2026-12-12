@@ -22,6 +22,15 @@
 //!   (at most 1,024), each clipped to the decal's rectangle; positions pushed
 //!   1/256 wu along the normal when the patch is under 0.5 wu on every axis.
 //!
+//! - Effect decals (H2-FX-AUDIT, [`halo2_effect_decal_new`]): an effect's
+//!   `decal` part through the same `decal_new` (MCC halo2_mcc_tool
+//!   `0x7D54C0`), not deterministic: cast along the part's velocity (its
+//!   length the reach), the decal's radius scaled by the part's `radius
+//!   modifier`, then the nearby instances and structure for a large decal.
+//!   The overlap entries count for the decal's `lifetime` upper bound and
+//!   take its `radius` upper bound × `radius overlap rejection`
+//!   (`sub_7D7220`).
+//!
 //! Not the game's (`[inferred]`): the random generator (seeded as the game
 //! seeds it, from the position's bits XOR `0xDEADC0DE`, but a different
 //! sequence); the surface clip (M `0x571E70`, not reduced) is a convex clip
@@ -35,7 +44,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use blam_tags::TagFile;
-use blam_tags::math::{RealPoint3d, RealVector3d};
+use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealVector3d};
 
 use crate::physics::collision_bsp::{CollisionBspModel, CollisionTestFlags};
 use crate::physics::collision_instanced_geometry::{to_local, to_world};
@@ -99,6 +108,12 @@ pub struct Halo2DecalDefinition {
     pub bitmap: Option<TagRef>,
     /// The bitmap's first image's height over width (1 when unread).
     pub aspect: f32,
+    /// `lifetime` (seconds): its upper bound is how long the decal counts
+    /// against the overlap rejection (`sub_7D7220`, `+64`); 0 is for ever.
+    /// MCC reads nothing else of it, nor `decay time`, after the decal is
+    /// made (they are stored at `+40`, `+44` of the datum by `sub_7D8580`
+    /// and no reader of the datum takes them): a decal does not fade.
+    pub lifetime: (f32, f32),
 }
 
 impl Halo2DecalDefinition {
@@ -129,6 +144,10 @@ impl Halo2DecalDefinition {
             preserve_aspect: flags.iter().any(|n| n == "preserve aspect"),
             bitmap: tag_ref_field(&root, "bitmap"),
             aspect,
+            lifetime: {
+                let l = root.read_real_bounds("lifetime");
+                (l.lower, l.upper)
+            },
         }
     }
 
@@ -141,13 +160,21 @@ impl Halo2DecalDefinition {
 /// Every decal tag the scenario's decals (and their chains) use, read once.
 pub fn halo2_decal_definitions_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo2DecalDefinition> {
     let mut out: HashMap<String, Halo2DecalDefinition> = HashMap::new();
-    let mut todo: Vec<TagRef> = level.scenario.decals.iter().filter_map(|d| d.definition.clone()).collect();
+    let heads: Vec<TagRef> = level.scenario.decals.iter().filter_map(|d| d.definition.clone()).collect();
+    halo2_decal_definitions_add(p, &mut out, heads, warnings);
+    out
+}
+
+/// `heads` and their chains added to `out`, each tag read once (an
+/// effect's `decal` parts name theirs).
+pub fn halo2_decal_definitions_add(p: &mut dyn TagProvider, out: &mut HashMap<String, Halo2DecalDefinition>, heads: impl IntoIterator<Item = TagRef>, warnings: &mut Vec<String>) {
+    let mut todo: Vec<TagRef> = heads.into_iter().collect();
     while let Some(r) = todo.pop() {
         let key = r.path.to_ascii_lowercase();
         if out.contains_key(&key) {
             continue;
         }
-        let tag = match p.read_tag(&r.group, &r.path) {
+        let tag = match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!("decal {}: {e}", r.path));
@@ -155,14 +182,13 @@ pub fn halo2_decal_definitions_load(p: &mut dyn TagProvider, level: &Level, warn
                 continue;
             }
         };
-        let bitmap = tag_ref_field(&tag.root(), "bitmap").and_then(|b| p.read_tag(&b.group, &b.path).ok());
-        let def = Halo2DecalDefinition::read(&r, &tag, bitmap.as_ref());
+        let bitmap = tag_ref_field(&tag.root(), "bitmap").and_then(|b| p.read_tag_shared(&b.group, &b.path).ok());
+        let def = Halo2DecalDefinition::read(&r, &tag, bitmap.as_deref());
         if let Some(n) = &def.next {
             todo.push(n.clone());
         }
         out.insert(key, def);
     }
-    out
 }
 
 /// The deterministic generator, seeded from the position's bits XOR
@@ -171,6 +197,12 @@ pub fn halo2_decal_definitions_load(p: &mut dyn TagProvider, level: &Level, warn
 pub struct DecalRandom(u32);
 
 impl DecalRandom {
+    /// A stream from `seed` (an effect decal's stand-in for the game's
+    /// global stream).
+    pub fn from_seed(seed: u32) -> Self {
+        DecalRandom(seed)
+    }
+
     pub fn seeded(p: RealPoint3d) -> Self {
         DecalRandom(p.x.to_bits() ^ p.y.to_bits() ^ p.z.to_bits() ^ 0xDEAD_C0DE)
     }
@@ -332,143 +364,310 @@ pub fn decal_clip_to_surfaces(bsp: &CollisionBspModel, surface: u32, rect: &Deca
     (polygons, visited)
 }
 
-/// A recently built decal, for the overlap rejection.
+/// A recently built decal, for the overlap rejection (`decal globals`' 24
+/// entries, `sub_7D7220` MCC tool `0x7D7220`).
 #[derive(Debug, Clone)]
 struct Recent {
     tag: String,
     center: [f32; 3],
     radius: f32,
+    /// When the entry stops counting: made + the decal's `lifetime` upper
+    /// bound, or never for a lifetime of 0.
+    expires: f32,
+}
+
+/// The decals built so far, as the overlap rejection reads them (module
+/// doc): the last 24, each counting until its lifetime is over.
+#[derive(Debug, Clone, Default)]
+pub struct Halo2DecalRecent(VecDeque<Recent>);
+
+/// Where a decal's chain is built: the model the cast met, the surface, the
+/// hit in the model's space, and the instance's transform (none on
+/// structure).
+struct DecalSurface<'a> {
+    model: &'a CollisionBspModel,
+    surface: u32,
+    point: [f32; 3],
+    transform: Option<RealMatrix4x3>,
+}
+
+/// What one chain is built from beside its surface.
+struct DecalChain<'a> {
+    head: &'a TagRef,
+    /// The cast's direction in the world, for the aligned rotation.
+    direction: [f32; 3],
+    /// The decal radius's factor (`decal_new`'s `a4`, 0 → 1).
+    radius_scale: f32,
+    /// When it is made, for the overlap entries' lifetimes.
+    now: f32,
+    scenario_decal: u32,
+    bsp: BspIndex,
+    cluster: u16,
+}
+
+/// `sub_7D6FA0` (MCC tool `0x7D6FA0`): each decal of the chain from
+/// `chain.head` on `on`, rejected by overlap, rotated, sized and coloured
+/// (module doc).
+fn decal_chain_on(
+    on: &DecalSurface<'_>,
+    chain: &DecalChain<'_>,
+    definitions: &HashMap<String, Halo2DecalDefinition>,
+    rng: &mut DecalRandom,
+    recent: &mut Halo2DecalRecent,
+) -> Vec<Halo2DecalMesh> {
+    let mut out = Vec::new();
+    let Some(normal) = surface_normal(on.model, on.surface) else { return out };
+    let dir = chain.direction;
+    // The direction in the model's space, for the aligned rotation.
+    let local_dir = match &on.transform {
+        Some(m) => {
+            let (_, d) = to_local(m, on.point, dir);
+            [d.i, d.j, d.k]
+        }
+        None => dir,
+    };
+    let center = on.point;
+    let world_center = match &on.transform {
+        Some(m) => to_world(m, center),
+        None => center,
+    };
+    let mut tag = Some(chain.head.clone());
+    let mut guard = 0;
+    while let Some(r) = tag.take() {
+        guard += 1;
+        if guard > 16 {
+            break;
+        }
+        let key = r.path.to_ascii_lowercase();
+        let Some(def) = definitions.get(&key) else { break };
+        tag.clone_from(&def.next);
+        // Overlap rejection among the last 24 still counting.
+        if def.max_overlapping != 0 {
+            let reject = if def.radius_overlap_rejection == 0.0 { 1.0 } else { def.radius_overlap_rejection };
+            let count = recent
+                .0
+                .iter()
+                .filter(|x| x.expires > chain.now && x.tag == key && dot(sub(x.center, world_center), sub(x.center, world_center)).sqrt() < def.radius.1 * reject + x.radius)
+                .count();
+            if count >= def.max_overlapping.max(0) as usize {
+                continue;
+            }
+        }
+        // Rotation about the normal.
+        let projected = sub(local_dir, normal.map(|c| c * dot(local_dir, normal)));
+        let aligned = def.no_random_rotation && dot(local_dir, normal) < 0.0 && dot(projected, projected) > 1e-8;
+        let reference = if normal[2].abs() < 0.99 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let base_u = normalize(cross(reference, normal));
+        let base_v = cross(normal, base_u);
+        let (u, w) = if aligned {
+            let u = normalize(projected);
+            (u, cross(normal, u))
+        } else {
+            let a = rng.real() * std::f32::consts::TAU;
+            let (s, c) = a.sin_cos();
+            let u = [0, 1, 2].map(|k| base_u[k] * c + base_v[k] * s);
+            (u, cross(normal, u))
+        };
+        let radius = (def.radius.0 + (def.radius.1 - def.radius.0) * rng.real()) * chain.radius_scale;
+        let t = rng.real();
+        let color = [0, 1, 2].map(|k| def.color.0[k] + (def.color.1[k] - def.color.0[k]) * t);
+        let half = (radius, if def.preserve_aspect { radius * def.aspect } else { radius });
+        let rect = DecalRectangle { center, normal, u, v: w, half };
+        let (polygons, surfaces) = decal_clip_to_surfaces(on.model, on.surface, &rect, def.merge_angle());
+        if polygons.is_empty() {
+            continue;
+        }
+        // Push a small patch off the surface.
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in polygons.iter().flatten() {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let push = if (0..3).all(|k| hi[k] - lo[k] < 0.5) { 1.0 / 256.0 } else { 0.0 };
+        let mut mesh = Halo2DecalMesh {
+            scenario_decal: chain.scenario_decal,
+            definition: r,
+            layer: def.layer,
+            color,
+            bsp: chain.bsp,
+            cluster: chain.cluster,
+            center: world_center,
+            radius,
+            surfaces,
+            ..Halo2DecalMesh::default()
+        };
+        for poly in &polygons {
+            let base = mesh.vertices.len() as u16;
+            for p in poly {
+                let q = [p[0] + normal[0] * push, p[1] + normal[1] * push, p[2] + normal[2] * push];
+                let d = sub(q, center);
+                let texcoord = [0.5 + dot(d, u) / (2.0 * half.0), 0.5 + dot(d, w) / (2.0 * half.1)];
+                let position = match &on.transform {
+                    Some(m) => to_world(m, q),
+                    None => q,
+                };
+                mesh.vertices.push(Halo2DecalVertex { position, texcoord });
+            }
+            for k in 1..poly.len() as u16 - 1 {
+                mesh.triangles.push([base, base + k, base + k + 1]);
+            }
+        }
+        let expires = if def.lifetime.1 > 0.0 { chain.now + def.lifetime.1 } else { f32::INFINITY };
+        recent.0.push_back(Recent { tag: key, center: mesh.center, radius: def.radius.1 * if def.radius_overlap_rejection == 0.0 { 1.0 } else { def.radius_overlap_rejection }, expires });
+        if recent.0.len() > 24 {
+            recent.0.pop_front();
+        }
+        out.push(mesh);
+    }
+    out
+}
+
+/// What a cast from `start` along `v` (its length the reach) meets in
+/// `collision`: the nearer of the structure and an instance, as the surface
+/// a chain is built on, the world hit point, and the instance met.
+fn decal_cast(collision: &crate::physics::collisions::BspCollision, start: RealPoint3d, v: RealVector3d) -> Option<(DecalSurface<'_>, [f32; 3], Option<u16>)> {
+    let flags = CollisionTestFlags::front_facing();
+    let structure_hit = collision.structure.test_vector(start, v, 1.0, flags);
+    let instance_hit = collision.instances.test_vector(start, v, structure_hit.map_or(1.0, |h| h.t), flags);
+    match (structure_hit, instance_hit) {
+        (_, Some(ih)) => {
+            let inst = collision.instances.instances.iter().find(|x| x.instance == ih.instance)?;
+            let Some(Some(model)) = collision.instances.definitions.get(usize::from(inst.definition)) else { return None };
+            Some((DecalSurface { model, surface: ih.local.surface, point: xyz(ih.local.point), transform: Some(inst.transform) }, xyz(ih.point), Some(ih.instance)))
+        }
+        (Some(h), None) => Some((DecalSurface { model: &collision.structure, surface: h.surface, point: xyz(h.point), transform: None }, xyz(h.point), None)),
+        (None, None) => None,
+    }
 }
 
 /// Every runtime decal's mesh over the active BSPs (module doc).
 pub fn halo2_runtime_decals(level: &Level, definitions: &HashMap<String, Halo2DecalDefinition>) -> Vec<Halo2DecalMesh> {
     let mut out = Vec::new();
-    let mut recent: VecDeque<Recent> = VecDeque::new();
+    let mut recent = Halo2DecalRecent::default();
     for b in &level.bsps {
         for rd in structure_bsp_build_runtime_decals_halo2(level, b.index) {
             let Some(collision) = level.collision.bsp(b.index) else { continue };
             let dir = rd.direction;
             let start = RealPoint3d { x: rd.position.x - 0.01 * dir[0], y: rd.position.y - 0.01 * dir[1], z: rd.position.z - 0.01 * dir[2] };
             let v = RealVector3d { i: dir[0], j: dir[1], k: dir[2] };
-            let flags = CollisionTestFlags::front_facing();
-            // The nearer of the structure and instance hits, with the BSP
-            // (and transform) its mesh is built on.
-            let structure_hit = collision.structure.test_vector(start, v, 1.0, flags);
-            let instance_hit = collision.instances.test_vector(start, v, structure_hit.map_or(1.0, |h| h.t), flags);
-            let (model, hit, transform) = match (structure_hit, instance_hit) {
-                (_, Some(ih)) => {
-                    let Some(inst) = collision.instances.instances.iter().find(|x| x.instance == ih.instance) else { continue };
-                    let Some(Some(m)) = collision.instances.definitions.get(usize::from(inst.definition)) else { continue };
-                    (m, ih.local, Some(inst.transform))
-                }
-                (Some(h), None) => (&collision.structure, h, None),
-                (None, None) => continue,
-            };
-            let Some(normal) = surface_normal(model, hit.surface) else { continue };
-            // The direction in the model's space, for the aligned rotation.
-            let local_dir = match &transform {
-                Some(m) => {
-                    let (_, d) = to_local(m, xyz(rd.position), dir);
-                    [d.i, d.j, d.k]
-                }
-                None => dir,
-            };
-            let center = xyz(hit.point);
+            let Some((on, _, _)) = decal_cast(collision, start, v) else { continue };
             let mut rng = DecalRandom::seeded(rd.position);
-            let mut tag = Some(rd.definition.clone());
-            let mut guard = 0;
-            while let Some(r) = tag.take() {
-                guard += 1;
-                if guard > 16 {
-                    break;
-                }
-                let key = r.path.to_ascii_lowercase();
-                let Some(def) = definitions.get(&key) else { break };
-                tag.clone_from(&def.next);
-                // Overlap rejection among the last 24.
-                if def.max_overlapping != 0 {
-                    let reject = if def.radius_overlap_rejection == 0.0 { 1.0 } else { def.radius_overlap_rejection };
-                    let world_center = match &transform {
-                        Some(m) => to_world(m, center),
-                        None => center,
-                    };
-                    let count = recent
-                        .iter()
-                        .filter(|x| x.tag == key && dot(sub(x.center, world_center), sub(x.center, world_center)).sqrt() < def.radius.1 * reject + x.radius)
-                        .count();
-                    if count >= def.max_overlapping.max(0) as usize {
-                        continue;
-                    }
-                }
-                // Rotation about the normal.
-                let projected = sub(local_dir, normal.map(|c| c * dot(local_dir, normal)));
-                let aligned = def.no_random_rotation && dot(local_dir, normal) < 0.0 && dot(projected, projected) > 1e-8;
-                let reference = if normal[2].abs() < 0.99 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-                let base_u = normalize(cross(reference, normal));
-                let base_v = cross(normal, base_u);
-                let (u, w) = if aligned {
-                    let u = normalize(projected);
-                    (u, cross(normal, u))
-                } else {
-                    let a = rng.real() * std::f32::consts::TAU;
-                    let (s, c) = a.sin_cos();
-                    let u = [0, 1, 2].map(|k| base_u[k] * c + base_v[k] * s);
-                    (u, cross(normal, u))
-                };
-                let radius = def.radius.0 + (def.radius.1 - def.radius.0) * rng.real();
-                let t = rng.real();
-                let color = [0, 1, 2].map(|k| def.color.0[k] + (def.color.1[k] - def.color.0[k]) * t);
-                let half = (radius, if def.preserve_aspect { radius * def.aspect } else { radius });
-                let rect = DecalRectangle { center, normal, u, v: w, half };
-                let (polygons, surfaces) = decal_clip_to_surfaces(model, hit.surface, &rect, def.merge_angle());
-                if polygons.is_empty() {
-                    continue;
-                }
-                // Push a small patch off the surface.
-                let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-                for p in polygons.iter().flatten() {
-                    for k in 0..3 {
-                        lo[k] = lo[k].min(p[k]);
-                        hi[k] = hi[k].max(p[k]);
-                    }
-                }
-                let push = if (0..3).all(|k| hi[k] - lo[k] < 0.5) { 1.0 / 256.0 } else { 0.0 };
-                let mut mesh = Halo2DecalMesh {
-                    scenario_decal: rd.scenario_decal,
-                    definition: r,
-                    layer: def.layer,
-                    color,
-                    bsp: b.index,
-                    cluster: rd.cluster,
-                    center: match &transform {
-                        Some(m) => to_world(m, center),
-                        None => center,
-                    },
-                    radius,
-                    surfaces,
-                    ..Halo2DecalMesh::default()
-                };
-                for poly in &polygons {
-                    let base = mesh.vertices.len() as u16;
-                    for p in poly {
-                        let q = [p[0] + normal[0] * push, p[1] + normal[1] * push, p[2] + normal[2] * push];
-                        let d = sub(q, center);
-                        let texcoord = [0.5 + dot(d, u) / (2.0 * half.0), 0.5 + dot(d, w) / (2.0 * half.1)];
-                        let position = match &transform {
-                            Some(m) => to_world(m, q),
-                            None => q,
-                        };
-                        mesh.vertices.push(Halo2DecalVertex { position, texcoord });
-                    }
-                    for k in 1..poly.len() as u16 - 1 {
-                        mesh.triangles.push([base, base + k, base + k + 1]);
-                    }
-                }
-                recent.push_back(Recent { tag: key, center: mesh.center, radius });
-                if recent.len() > 24 {
-                    recent.pop_front();
-                }
-                out.push(mesh);
+            let chain = DecalChain { head: &rd.definition, direction: dir, radius_scale: 1.0, now: 0.0, scenario_decal: rd.scenario_decal, bsp: b.index, cluster: rd.cluster };
+            out.extend(decal_chain_on(&on, &chain, definitions, &mut rng, &mut recent));
+        }
+    }
+    out
+}
+
+/// One `decal_new` an effect's `decal` part asks for (`effect_generate_part`
+/// MCC tool `0x7CEB90` → `decal_new` `0x7D54C0`, not deterministic).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Halo2EffectDecalRequest {
+    pub definition: TagRef,
+    /// The part's location in the world.
+    pub origin: [f32; 3],
+    /// The part's velocity (`sub_7D19E0`): the cast's direction and reach.
+    pub velocity: [f32; 3],
+    /// The part's `radius modifier` roll: the decal's radius factor (0 → 1,
+    /// `sub_7D7220`) and, as it is, the nearby pass's reach.
+    pub radius_modifier: f32,
+    /// When it is made (the overlap entries' lifetimes).
+    pub time: f32,
+}
+
+/// The six axes `decal_new` tries for nearby structure (`xmmword_DD2AC0`…).
+pub const NEARBY_STRUCTURE_AXES: [[f32; 3]; 6] = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+
+/// `decal_new` (MCC tool `0x7D54C0`) for an effect's part: a cast from
+/// `origin − 0.01·unit(velocity)` along the velocity (its length the reach);
+/// the chain on what it meets, structure or instance. Then, for a head
+/// decal whose `radius` upper bound is above 0.1 (`2r > 0.2`) and a cast
+/// that met something, with `reach = r_upper × radius_modifier × 0.25`: each
+/// other instance whose sphere meets the hit's sphere of `reach`
+/// (`sub_7DA800`, at most 1,024) gets the chain where a cast from the hit
+/// towards its centre, `2·reach` long, meets it first; and when the first
+/// cast met an instance, the first of the six axes whose cast of `2·reach`
+/// meets structure gets one there.
+///
+/// `[deviation]` an instance's sphere is the one the engine's collision
+/// computes from its vertices ([`InstanceCollision`]), not the BSP's stored
+/// one; the nearby instances are found among all the BSP's, not walked by
+/// cluster from the hit's (the sphere test decides either way); the
+/// random is a stand-in stream (the game draws from its global one).
+///
+/// [`InstanceCollision`]: crate::physics::collision_instanced_geometry::InstanceCollision
+pub fn halo2_effect_decal_new(
+    level: &Level,
+    definitions: &HashMap<String, Halo2DecalDefinition>,
+    request: &Halo2EffectDecalRequest,
+    rng: &mut DecalRandom,
+    recent: &mut Halo2DecalRecent,
+) -> Vec<Halo2DecalMesh> {
+    let mut out = Vec::new();
+    let Some(head) = definitions.get(&request.definition.path.to_ascii_lowercase()) else { return out };
+    let velocity = request.velocity;
+    let speed = dot(velocity, velocity).sqrt();
+    let unit = if speed >= 0.0001 { velocity.map(|c| c / speed) } else { velocity };
+    let origin = request.origin;
+    let start = [0, 1, 2].map(|k| origin[k] - unit[k] * 0.01);
+    let point = |p: [f32; 3]| RealPoint3d { x: p[0], y: p[1], z: p[2] };
+    let vector = |v: [f32; 3]| RealVector3d { i: v[0], j: v[1], k: v[2] };
+    let Some((bsp, _)) = level.collision.leaf_at(level.active, point(start)) else { return out };
+    let Some(collision) = level.collision.bsp(bsp) else { return out };
+    let cluster_of = |p: [f32; 3]| {
+        level.collision.leaf_at(level.active, point(p)).and_then(|(b, leaf)| level.collision.bsp(b)?.cluster_of_leaf(leaf)).unwrap_or(u16::MAX)
+    };
+    let radius_scale = if request.radius_modifier == 0.0 { 1.0 } else { request.radius_modifier };
+    let chain = |direction: [f32; 3], at: [f32; 3]| DecalChain { head: &request.definition, direction, radius_scale, now: request.time, scenario_decal: u32::MAX, bsp, cluster: cluster_of(at) };
+    let Some((on, hit, met)) = decal_cast(collision, point(start), vector(velocity)) else { return out };
+    out.extend(decal_chain_on(&on, &chain(unit, hit), definitions, rng, recent));
+    if head.radius.1 * 2.0 <= 0.2 {
+        return out;
+    }
+    let reach = head.radius.1 * request.radius_modifier * 0.25;
+    let flags = CollisionTestFlags::front_facing();
+    let near: Vec<_> = collision
+        .instances
+        .instances
+        .iter()
+        .filter(|inst| Some(inst.instance) != met && inst.radius >= 0.0)
+        .filter(|inst| {
+            let d = sub(inst.center, hit);
+            let r = inst.radius + reach;
+            dot(d, d) <= r * r
+        })
+        .take(1024)
+        .collect();
+    for inst in near {
+        let d = sub(inst.center, hit);
+        let length = dot(d, d).sqrt();
+        if length < 0.0001 {
+            continue;
+        }
+        let u = d.map(|c| c / length);
+        let from = [0, 1, 2].map(|k| hit[k] + u[k] * 0.01);
+        let toward = u.map(|c| c * 2.0 * reach);
+        let blocked = collision.structure.test_vector(point(from), vector(toward), 1.0, flags);
+        let Some(ih) = collision.instances.test_vector(point(from), vector(toward), blocked.map_or(1.0, |h| h.t), flags) else { continue };
+        if ih.instance != inst.instance {
+            continue;
+        }
+        let Some(Some(model)) = collision.instances.definitions.get(usize::from(inst.definition)) else { continue };
+        let on = DecalSurface { model, surface: ih.local.surface, point: xyz(ih.local.point), transform: Some(inst.transform) };
+        out.extend(decal_chain_on(&on, &chain(toward, xyz(ih.point)), definitions, rng, recent));
+    }
+    if met.is_some() {
+        for axis in NEARBY_STRUCTURE_AXES {
+            let from = [0, 1, 2].map(|k| hit[k] + axis[k] * 0.01);
+            let toward = axis.map(|c| c * 2.0 * reach);
+            let Some(h) = collision.structure.test_vector(point(from), vector(toward), 1.0, flags) else { continue };
+            let on = DecalSurface { model: &collision.structure, surface: h.surface, point: xyz(h.point), transform: None };
+            let made = decal_chain_on(&on, &chain(toward, xyz(h.point)), definitions, rng, recent);
+            if !made.is_empty() {
+                out.extend(made);
+                break;
             }
         }
     }

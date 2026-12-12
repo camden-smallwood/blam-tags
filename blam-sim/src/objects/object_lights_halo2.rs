@@ -256,7 +256,7 @@ pub const CHOCOLATE_MOUNTAIN_GROUP: &str = "chocolate_mountain";
 /// so the group is named here (F16 H2-SENT: the tag never read and every
 /// object took the hard-coded fallback).
 pub fn chocolate_mountain_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Option<ChocolateMountain> {
-    let mut r = level.scenario.global_lighting.clone().or_else(|| match p.read_tag("globals", "globals\\globals") {
+    let mut r = level.scenario.global_lighting.clone().or_else(|| match p.read_tag_shared("globals", "globals\\globals") {
         Ok(t) => tag_ref_field(&t.root(), "default global lighting"),
         Err(e) => {
             warnings.push(format!("globals: {e}"));
@@ -264,7 +264,7 @@ pub fn chocolate_mountain_load(p: &mut dyn TagProvider, level: &Level, warnings:
         }
     })?;
     r.group = CHOCOLATE_MOUNTAIN_GROUP.to_owned();
-    match p.read_tag(&r.group, &r.path) {
+    match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => Some(ChocolateMountain::from_tag(&r, &t)),
         Err(e) => {
             warnings.push(format!("global lighting {}: {e}", r.path));
@@ -802,7 +802,7 @@ pub fn sample_ray(level: &Level, sampling: &mut Halo2Sampling, diffuse: &mut dyn
 /// A shader's diffuse map (`runtime properties[0].diffuse map`, else the
 /// parameter named `base_map` `[inferred]`), image 0.
 pub fn shader_diffuse_map(p: &mut dyn TagProvider, shader: &TagRef) -> Option<StoredTexels> {
-    let tag = p.read_tag(&shader.group, &shader.path).ok()?;
+    let tag = p.read_tag_shared(&shader.group, &shader.path).ok()?;
     let root = tag.root();
     let from_runtime = root.field("runtime properties").and_then(|f| f.as_block()).and_then(|b| b.element(0)).and_then(|e| tag_ref_field(&e, "diffuse map"));
     let bitmap = from_runtime.or_else(|| {
@@ -811,7 +811,7 @@ pub fn shader_diffuse_map(p: &mut dyn TagProvider, shader: &TagRef) -> Option<St
             .and_then(|b| b.iter().find(|e| e.read_string_id("name").is_some_and(|n| n.eq_ignore_ascii_case("base_map"))))
             .and_then(|e| tag_ref_field(&e, "bitmap"))
     })?;
-    let b = p.read_tag(&bitmap.group, &bitmap.path).ok()?;
+    let b = p.read_tag_shared(&bitmap.group, &bitmap.path).ok()?;
     StoredTexels::from_tag(&b, 0)
 }
 
@@ -883,7 +883,7 @@ pub fn halo2_object_definitions_load(p: &mut dyn TagProvider, level: &Level, war
 /// One object definition as the lighting reads it (an entry of [`halo2_object_definitions_load`]);
 /// the default when it will not read (a warning says why).
 pub fn halo2_object_definition_read(p: &mut dyn TagProvider, r: &TagRef, warnings: &mut Vec<String>) -> Halo2ObjectDefinition {
-    match p.read_tag(&r.group, &r.path) {
+    match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => {
             let root = t.root();
             let mut d = Halo2ObjectDefinition::default();

@@ -46,7 +46,7 @@ use crate::geometry::geometry_sampling::{level_sampling_load, read_tag};
 use crate::objects::object_placement::ObjectType;
 use crate::render::camera_fx_settings::{CameraFxSettings, camera_fx_settings_postprocess};
 use crate::render::render_objects_static_lighting::object_lighting_inputs_load;
-use crate::render::render_objects_static_lighting_odst::odst_object_lighting_traced;
+use crate::render::render_objects_static_lighting_odst::odst_object_lighting_sampled;
 use crate::scenario::scenario_level_assembly::{
     AssemblyOptions, CameraFxLevel, CameraFxPaletteEntry, CameraFxTag, Halo3LevelAssembly, ObjectLight, halo3_level_assembly_with,
 };
@@ -359,8 +359,8 @@ pub fn odst_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options:
                 .objects
                 .iter()
                 .map(|o| {
-                    let (light, source) = odst_object_lighting_traced(level, &sampling, &inputs, o);
-                    ObjectLight { light, source }
+                    let (light, source, diffuse) = odst_object_lighting_sampled(level, &sampling, &inputs, o);
+                    ObjectLight { light, source, diffuse }
                 })
                 .collect();
             step(&mut a, "object lighting (ODST)");

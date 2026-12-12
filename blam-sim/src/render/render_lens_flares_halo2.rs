@@ -203,12 +203,12 @@ pub fn lens_flare_postprocess(d: &mut LensFlareDefinition) {
 
 /// The `lens_flare` tag `r`.
 pub fn halo2_lens_flare_load(p: &mut dyn TagProvider, r: &TagRef) -> Result<LensFlareDefinition, String> {
-    let tag = p.read_tag("lens_flare", &r.path).map_err(|e| format!("lens flare {}: {e}", r.path))?;
+    let tag = p.read_tag_shared("lens_flare", &r.path).map_err(|e| format!("lens flare {}: {e}", r.path))?;
     let mut d = LensFlareDefinition::from_tag(r, &tag.root());
     d.bitmap_images = d
         .bitmap
         .as_ref()
-        .and_then(|b| p.read_tag("bitmap", &b.path).ok())
+        .and_then(|b| p.read_tag_shared("bitmap", &b.path).ok())
         .map_or(0, |bitmap| bitmap.root().field("bitmaps").and_then(|f| f.as_block()).map_or(0, |b| b.len()));
     Ok(d)
 }
@@ -641,7 +641,7 @@ pub fn scenario_light_lens_flares(level: &crate::scenario::scenario_zone_state::
         if !definition.has_lens_flare || !definition.scenario_light_created(light.lightmaps_only) {
             continue;
         }
-        let flare = match p.read_tag("light", &light.tag.path) {
+        let flare = match p.read_tag_shared("light", &light.tag.path) {
             Ok(file) => tag_ref_field(&file.root(), "lens flare"),
             Err(error) => {
                 warnings.push(format!("light {}: {error}", light.tag.path));

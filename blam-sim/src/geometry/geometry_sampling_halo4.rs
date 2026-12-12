@@ -29,6 +29,8 @@ use crate::geometry::geometry_definitions::LevelMesh;
 use crate::geometry::geometry_sampling::{LevelSampling, StoredTexels, normalize3, point_in_triangle3d, read_tag, shade};
 use crate::physics::collision_bsp::CollisionTestFlags;
 use crate::physics::collision_instanced_geometry::to_local;
+use crate::physics::havok_environment_halo4::LAYER_DECAL;
+use crate::geometry::material_albedo_halo4::Halo4AlbedoSet;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{LightmapKind, LightmapRecordKind};
 use crate::scenario::scenario_lightmap_halo4::{
@@ -322,6 +324,16 @@ pub struct Halo4Sample {
     pub probe_peak: f32,
     /// +267.
     pub pure_air_probe: bool,
+    /// The hit's render triangle (its last index in its mesh), its
+    /// texture coordinate there, and its part's material
+    /// (`find_render_method_index_from_collision`): what the albedo sample
+    /// reads.
+    pub render_triangle: Option<u32>,
+    pub texcoord: [f32; 2],
+    pub material: Option<u16>,
+    /// +228: the surface albedo (`sample_diffuse_textures`), black until
+    /// sampled.
+    pub albedo: [f32; 3],
 }
 
 impl Halo4Sample {
@@ -340,6 +352,10 @@ impl Halo4Sample {
             surface_energy: 0.0,
             probe_peak: 0.0,
             pure_air_probe: false,
+            render_triangle: None,
+            texcoord: [0.0; 2],
+            material: None,
+            albedo: [0.0; 3],
         }
     }
 
@@ -387,6 +403,10 @@ pub struct Halo4Sampling {
     pub bsps: Vec<Halo4BspSampling>,
     /// Per active BSP with a `structure lighting_info`.
     pub lighting_info: Vec<(BspIndex, Halo4LightingInfo)>,
+    /// The materials' albedo inputs, when loaded
+    /// ([`crate::geometry::material_albedo_halo4::halo4_albedo_load`]): a
+    /// hit's [`Halo4Sample::albedo`] is sampled through them.
+    pub albedo: Option<Halo4AlbedoSet>,
     pub warnings: Vec<String>,
 }
 
@@ -498,6 +518,128 @@ fn best_triangle<'m>(runs: &[(u32, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m Le
     best.map(|(_, section, tri, s, t)| (section, tri, s, t))
 }
 
+/// `PointDistanceFromLine` (X `0x83390F48`; inlined in M `0x1405942B0`):
+/// the closest point of the segment `origin + dir·[0, 1]` to `p`.
+fn point_distance_from_line(p: [f32; 3], origin: [f32; 3], dir: [f32; 3]) -> (f32, [f32; 3]) {
+    let v = sub3(p, origin);
+    let t = (dot3(dir, v) / dot3(dir, dir)).clamp(0.0, 1.0);
+    let q = [origin[0] + dir[0] * t, origin[1] + dir[1] * t, origin[2] + dir[2] * t];
+    (dot3(sub3(q, p), sub3(q, p)).sqrt(), q)
+}
+
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// `PointDistanceFromTriangle` (M `0x1405942B0`, which does not decompile:
+/// its prologue, normalise call, plane-distance early out against `max`
+/// and inlined line distances match X `0x83390FE8`, read): the distance
+/// from `p` to triangle `a, b, c` and the closest point, or `f32::MAX` when
+/// the plane is farther than `max`. `n = normalise((b − a) × (c − b))`; the
+/// point projected on the plane is inside when on the inner side of all
+/// three edges (`((b − a) × (q − a))·n ≥ 0`, …); else the nearer of the
+/// edges the tests name (ties to the second).
+pub fn point_distance_from_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3], max: f32) -> (f32, [f32; 3]) {
+    let (ab, bc, ca) = (sub3(b, a), sub3(c, b), sub3(a, c));
+    let n = cross3(ab, bc);
+    let l = dot3(n, n).sqrt();
+    let n = if l > 0.0 { n.map(|x| x / l) } else { n };
+    let d = dot3(a, n) - dot3(p, n);
+    if d.abs() > max {
+        return (f32::MAX, p);
+    }
+    let q = [p[0] + n[0] * d, p[1] + n[1] * d, p[2] + n[2] * d];
+    let in0 = dot3(cross3(ab, sub3(q, a)), n) >= 0.0;
+    let in1 = dot3(cross3(bc, sub3(q, b)), n) >= 0.0;
+    let in2 = dot3(cross3(ca, sub3(q, c)), n) >= 0.0;
+    let line_a = || point_distance_from_line(p, a, ab);
+    let line_b = || point_distance_from_line(p, b, bc);
+    let line_c = || point_distance_from_line(p, c, ca);
+    let nearer = |x: (f32, [f32; 3]), y: (f32, [f32; 3])| if x.0 >= y.0 { y } else { x };
+    match (in0, in1, in2) {
+        (true, true, true) => (d.abs(), q),
+        (true, true, false) => line_c(),
+        (true, false, true) => line_b(),
+        (true, false, false) => nearer(line_b(), line_c()),
+        (false, true, true) => line_a(),
+        (false, true, false) => nearer(line_a(), line_c()),
+        (false, false, _) => nearer(line_a(), line_b()),
+    }
+}
+
+/// `CalculateBarycentricCoordinates` (M `0x140593C80`, read): the weights
+/// of `b` and `c` at `p`, as unsigned area ratios `|(p − a) × (c − a)| /
+/// |n|` and `|(p − a) × (b − a)| / |n|`; 0.5 and 0.5 for a degenerate
+/// triangle.
+pub fn calculate_barycentric(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> (f32, f32) {
+    let (d, e1, e2) = (sub3(p, a), sub3(b, a), sub3(c, a));
+    let n = cross3(e2, e1);
+    let area = dot3(n, n).sqrt();
+    if area == 0.0 {
+        return (0.5, 0.5);
+    }
+    let len = |v: [f32; 3]| dot3(v, v).sqrt();
+    (len(cross3(d, e2)) / area, len(cross3(d, e1)) / area)
+}
+
+/// The instance branch of `geometry_test_collision_result` (M
+/// `0x140597140`, read) for a Havok hit: over the hit's render triangles
+/// (last index `3i + 2`), the one whose closest point to the hit is nearest
+/// (strictly nearer replaces), then the closest point's barycentrics.
+/// Returns `(vertices, s, t, last index)`.
+fn closest_render_triangle(mesh: &LevelMesh, tris: &[u16], local: [f32; 3]) -> Option<([usize; 3], f32, f32, u32)> {
+    let mut best: Option<(f32, [usize; 3], [f32; 3], u32)> = None;
+    let mut best_d = f32::MAX;
+    for &i in tris {
+        let last = 3 * u32::from(i) + 2;
+        let Some(tri) = triangle(mesh, last) else { continue };
+        let p = tri.map(|k| {
+            let v = mesh.vertices[k].position;
+            [v.x, v.y, v.z]
+        });
+        let (d, q) = point_distance_from_triangle(local, p[0], p[1], p[2], best_d);
+        if d < best_d {
+            best_d = d;
+            best = Some((d, tri, q, last));
+        }
+    }
+    let (_, tri, q, last) = best?;
+    let p = tri.map(|k| {
+        let v = mesh.vertices[k].position;
+        [v.x, v.y, v.z]
+    });
+    let (s, t) = calculate_barycentric(q, p[0], p[1], p[2]);
+    Some((tri, s, t, last))
+}
+
+/// The hit's render triangles' last indices: all of a Havok hit's, else
+/// the one picked.
+fn tris_or_last(hit: &crate::physics::collisions::LevelHit, level: &Level, last: u32) -> Vec<u32> {
+    match hit.havok {
+        Some(h) => level.collision.bsp(hit.bsp).map_or(vec![last], |c| c.instances.havok.render_triangles(&h).iter().map(|&i| 3 * u32::from(i) + 2).collect()),
+        None => vec![last],
+    }
+}
+
+/// `find_render_method_index_from_collision` (inlined in M `0x140597140`):
+/// the first part (in part order) holding any of the triangles whose
+/// render method is not NONE.
+fn render_method_of(mesh: &LevelMesh, lasts: &[u32]) -> Option<u16> {
+    mesh.parts
+        .iter()
+        .filter(|p| lasts.iter().any(|&l| l >= p.index_start && l < p.index_start + p.index_count))
+        .map(|p| p.material)
+        .find(|&m| m != u16::MAX)
+}
+
 fn lerp_vmf(a: &Halo4Vmf, b: &Halo4Vmf, c: &Halo4Vmf, s: f32, t: f32) -> Halo4Vmf {
     std::array::from_fn(|k| std::array::from_fn(|j| shade(a[k][j], b[k][j], c[k][j], s, t)))
 }
@@ -523,7 +665,9 @@ pub fn halo4_sample(level: &Level, mappings: &LevelSampling, sampling: &Halo4Sam
         return (Halo4SampleOutcome::NoLightmaps, None);
     }
     let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
-    let Some(hit) = level.collision.test_vector(level.active, start, v, flags) else { return (Halo4SampleOutcome::NoHit, None) };
+    // `PhysicsRayCastInput(.., 16)`: a decal-layer ray into the Havok
+    // environment (the structure BSP's collision only without one).
+    let Some(hit) = level.collision.test_vector_layer(level.active, start, v, flags, Some(LAYER_DECAL)) else { return (Halo4SampleOutcome::NoHit, None) };
     let Some(loaded) = level.bsps.iter().find(|b| b.index == hit.bsp) else { return (Halo4SampleOutcome::HitButFailure, None) };
     let mut out = Halo4Sample::cleared(hit.point);
     out.bsp = Some(hit.bsp);
@@ -548,9 +692,28 @@ pub fn halo4_sample(level: &Level, mappings: &LevelSampling, sampling: &Halo4Sam
             };
             let Some(d) = maps.definitions.get(usize::from(def)) else { return (Halo4SampleOutcome::HitButFailure, None) };
             let (local, _) = to_local(&info.transform, pt, [0.0; 3]);
-            let Some((_, tri, s, t)) = best_triangle(d.mapping.triangles(hit.surface), &|_| Some(mesh), [local.x, local.y, local.z]) else {
+            let local = [local.x, local.y, local.z];
+            let picked = match hit.havok {
+                // A Havok hit names its render triangles: the closest to the
+                // hit point, at the closest point's barycentrics.
+                Some(h) => {
+                    let tris = level.collision.bsp(hit.bsp).map_or(&[][..], |c| c.instances.havok.render_triangles(&h));
+                    closest_render_triangle(mesh, tris, local)
+                }
+                None => best_triangle(d.mapping.triangles(hit.surface), &|_| Some(mesh), local).map(|(_, tri, s, t)| (tri, s, t, tri[2] as u32)),
+            };
+            let Some((tri, s, t, last)) = picked else {
                 return (Halo4SampleOutcome::HitButFailure, None);
             };
+            out.render_triangle = Some(last);
+            out.material = render_method_of(mesh, &tris_or_last(&hit, level, last));
+            out.texcoord = [
+                shade(mesh.vertices[tri[0]].texcoord.x, mesh.vertices[tri[1]].texcoord.x, mesh.vertices[tri[2]].texcoord.x, s, t),
+                shade(mesh.vertices[tri[0]].texcoord.y, mesh.vertices[tri[1]].texcoord.y, mesh.vertices[tri[2]].texcoord.y, s, t),
+            ];
+            if let Some(a) = &sampling.albedo {
+                out.albedo = a.albedo(hit.bsp, out.material, out.texcoord);
+            }
             let vx = tri.map(|k| mesh.vertices[k]);
             let n = [
                 shade(vx[0].normal.i, vx[1].normal.i, vx[2].normal.i, s, t),

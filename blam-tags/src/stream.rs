@@ -56,7 +56,9 @@ impl TagStream {
         // Now we're inside the chunk, read the 'blay' chunk
         //
 
-        let layout = TagLayout::read_within(reader, endian, end)?;
+        // Shared with every tag read before whose `blay` chunk is the same
+        // bytes, as tool's layout cache shares it (`layout_cache`).
+        let layout = crate::layout_cache::read_layout_shared(reader, endian, end)?;
         let root_block_layout = &layout.block_layouts[layout.header.tag_group_block_index as usize];
 
         // The 'bdat' chunk — version 1, not 0.
@@ -91,7 +93,7 @@ impl TagStream {
         // from this size.
 
         Ok(Self {
-            layout: Arc::new(layout),
+            layout,
             data: tag_block_data,
         })
     }

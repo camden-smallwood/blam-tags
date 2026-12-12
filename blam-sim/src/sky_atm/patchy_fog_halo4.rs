@@ -56,11 +56,14 @@
 //! `full + reference plane`, the wind, the wind function; the near plane is
 //! the camera's `z_near` (X `0x83AF44B0`).
 //!
-//! `[inferred]` points: the turn deltas come from Ares's `find_euler_angles`
-//! (a basis to a quaternion to Halo's yaw / pitch / roll, the 360 reading
-//! fields 0, 1, 2); the first evaluation after a clear (no last basis) takes
-//! no turn, the engine's own motion from the origin kept; `dt` is the
-//! caller's (a still preview passes 0: the wind does not scroll).
+//! The turn (read on the 360): `get_relative_movement` → `find_euler_angles`
+//! → `quaternion_to_euler_angles`, whose `[1]` is the turn up or down and
+//! `[2]` the roll about forward (Halo 3's order differs), `[1]` negated by
+//! `get_relative_movement`; the evaluation scrolls the sheets by `−[0]·0.87`
+//! sideways and `−[1]·0.94` up and turns the texture basis by `[2]`. The
+//! first evaluation after a clear (a zero last basis) reads a half turn
+//! about forward, as the engine's does. `dt` is the caller's frame step
+//! (`c_patchy_fog::frame_advance_all`): the wind scrolls on the live clock.
 
 // Terms are indexed as the engine's loops index them.
 #![allow(clippy::needless_range_loop)]
@@ -394,13 +397,13 @@ impl Halo4PatchyFogLevel {
 pub fn halo4_patchy_fog_load(p: &mut dyn TagProvider, atmosphere: &Halo4Atmosphere) -> Halo4PatchyFogLevel {
     let mut out = Halo4PatchyFogLevel::default();
     if let Some(r) = &atmosphere.globals {
-        match p.read_tag(&r.group, &r.path) {
+        match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => out.globals = Some(halo4_atmosphere_globals_read(t.root())),
             Err(e) => out.warnings.push(format!("atmosphere globals {}: {e}", r.path)),
         }
     }
     for (r, _) in &atmosphere.settings {
-        match p.read_tag(&r.group, &r.path) {
+        match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => out.extras.push(halo4_fog_extras_read(t.root())),
             Err(e) => {
                 out.warnings.push(format!("atmosphere {}: {e}", r.path));
@@ -488,16 +491,66 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
-/// Halo's yaw, pitch and roll of the basis `forward`, `up` (Ares
-/// `find_euler_angles` → `quaternion_to_euler_angles`, the basis' columns
-/// forward, left, up): yaw `atan2(f.y, f.x)`, pitch `atan2(l.z, u.z)`, roll
-/// `asin(−f.z)` `[inferred: the column convention]`; all 0 for a zero basis.
-pub fn find_euler_angles(forward: [f32; 3], up: [f32; 3]) -> [f32; 3] {
-    if dot(forward, forward) < 1e-12 || dot(up, up) < 1e-12 {
-        return [0.0; 3];
+/// `matrix3x3_rotation_to_quaternion` (X `0x82ADE088`): `m` the rows
+/// forward, left, up; `(x, y, z, w)` with `w ≥ 0`.
+pub fn matrix3x3_rotation_to_quaternion(m: [[f32; 3]; 3]) -> [f32; 4] {
+    let a = |k: usize| m[k / 3][k % 3];
+    let mut q = [0.0f32; 4];
+    let trace = a(0) + a(4) + a(8);
+    if trace <= 0.0 {
+        let mut i = usize::from(a(4) > a(0));
+        if a(8) > a(3 * i + i) {
+            i = 2;
+        }
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        q[i] = 0.5 * (a(3 * i + i) - a(3 * j + j) - a(3 * k + k) + 1.0).sqrt();
+        let s = 0.25 / q[i];
+        q[3] = (a(3 * j + k) - a(3 * k + j)) * s;
+        q[j] = (a(3 * j + i) + a(3 * i + j)) * s;
+        q[k] = (a(3 * k + i) + a(3 * i + k)) * s;
+    } else {
+        q[3] = 0.5 * (trace + 1.0).sqrt();
+        let s = 0.25 / q[3];
+        q[0] = (a(5) - a(7)) * s;
+        q[1] = (a(6) - a(2)) * s;
+        q[2] = (a(1) - a(3)) * s;
     }
+    if q[3] < 0.0 {
+        q = q.map(|v| -v);
+    }
+    q
+}
+
+/// `quaternion_to_euler_angles` (X `0x829FF280` → `_internal` `0x82CB34C8`,
+/// epsilon 1e−4): `[0]` yaw, `[1]` `asin(2(xz − yw) / |q|²)` (the turn up
+/// or down: `asin(f.z)`), `[2]` the turn about forward; at the poles `[2]` is
+/// 0 and `[0]` takes `2·sign·atan2(x, w)`.
+pub fn quaternion_to_euler_angles(q: [f32; 4]) -> [f32; 3] {
+    let [x, y, z, w] = q;
+    let (ww, xx, yy, zz) = (w * w, x * x, y * y, z * z);
+    let t = x * z - y * w;
+    let norm = xx + yy + zz + ww;
+    let mut out = [0.0f32; 3];
+    out[1] = ((2.0 * t).clamp(-1.0, 1.0) / norm).clamp(-1.0, 1.0).asin();
+    if (t.abs() - 0.5).abs() >= 1e-4 {
+        out[2] = (2.0 * (y * z + x * w)).atan2(-xx - yy + zz + ww);
+        out[0] = (2.0 * (x * y + z * w)).atan2(xx - yy - zz + ww);
+    } else {
+        let sign = if t == 0.0 { 0.0 } else { t.signum() };
+        out[2] = 0.0;
+        out[0] = sign * 2.0 * x.atan2(w);
+        out[1] = sign * std::f32::consts::FRAC_PI_2;
+    }
+    out
+}
+
+/// `find_euler_angles` (X `0x82978F70`): the basis forward, `left = up ×
+/// forward`, up as rows, to a quaternion, to Halo's angles
+/// ([`quaternion_to_euler_angles`]). A zero basis (the first view after a
+/// clear) is not special: it reads as a half turn about forward.
+pub fn find_euler_angles(forward: [f32; 3], up: [f32; 3]) -> [f32; 3] {
     let left = cross(up, forward);
-    [forward[1].atan2(forward[0]), left[2].atan2(up[2]), (-forward[2]).clamp(-1.0, 1.0).asin()]
+    quaternion_to_euler_angles(matrix3x3_rotation_to_quaternion([forward, left, up]))
 }
 
 /// `c_patchy_fog` (Ares `render_patchy_fog.h`, 852 bytes).
@@ -532,14 +585,18 @@ impl Default for Halo4PatchyFogState {
 }
 
 impl Halo4PatchyFogState {
-    /// `get_relative_movement` (Ares; X `0x82978E80`): the turn since the
-    /// last view in its basis, and the eye's motion.
+    /// `get_relative_movement` (X `0x82978E80`, read): the turn since the
+    /// last view in its basis, and the eye's motion. Halo 4 negates the
+    /// angles' `[1]` (Halo 3 does not): `[0]` the yaw, `[1]` the turn up
+    /// (`asin(−f.z)` of the relative forward), `[2]` the roll.
     pub fn relative_movement(&self, eye: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         let last_left = cross(self.last_up, self.last_forward);
         let rf = [dot(self.last_forward, forward), dot(last_left, forward), dot(self.last_up, forward)];
         let ru = [dot(self.last_forward, up), dot(last_left, up), dot(self.last_up, up)];
         let movement = [eye[0] - self.last_eye[0], eye[1] - self.last_eye[1], eye[2] - self.last_eye[2]];
-        (movement, find_euler_angles(rf, ru))
+        let mut angles = find_euler_angles(rf, ru);
+        angles[1] = -angles[1];
+        (movement, angles)
     }
 
     /// `evaluate_shader_constants` (X `0x82B335C8`, module doc): advances
@@ -776,12 +833,72 @@ mod tests {
         assert!(Halo4PatchyFogState::default().evaluate(&p, &view([0.0, 0.0, -125.0]), 0.0).is_some());
     }
 
-    /// A pure turn about z reads as yaw alone.
+    /// The 360's angle order: a turn about z is `[0]` alone, a turn up `[1]`
+    /// alone (`asin(f.z)` before `get_relative_movement` negates it), a roll
+    /// about forward `[2]` alone; a zero basis reads a half turn about
+    /// forward (the engine's quaternion of a zero matrix).
     #[test]
-    fn a_turn_about_z_is_yaw() {
+    fn the_angles_follow_the_engine_order() {
         let a = 0.3f32;
-        let [yaw, pitch, roll] = find_euler_angles([a.cos(), a.sin(), 0.0], [0.0, 0.0, 1.0]);
-        assert!((yaw - a).abs() < 1e-6 && pitch.abs() < 1e-6 && roll.abs() < 1e-6);
-        assert_eq!(find_euler_angles([0.0; 3], [0.0; 3]), [0.0; 3]);
+        let [yaw, up, roll] = find_euler_angles([a.cos(), a.sin(), 0.0], [0.0, 0.0, 1.0]);
+        assert!((yaw - a).abs() < 1e-5 && up.abs() < 1e-5 && roll.abs() < 1e-5, "{yaw} {up} {roll}");
+        let [yaw, up, roll] = find_euler_angles([a.cos(), 0.0, a.sin()], [-a.sin(), 0.0, a.cos()]);
+        assert!(yaw.abs() < 1e-5 && (up - a).abs() < 1e-5 && roll.abs() < 1e-5, "{yaw} {up} {roll}");
+        let [yaw, up, roll] = find_euler_angles([1.0, 0.0, 0.0], [0.0, -a.sin(), a.cos()]);
+        assert!(yaw.abs() < 1e-5 && up.abs() < 1e-5 && (roll.abs() - a).abs() < 1e-5, "{yaw} {up} {roll}");
+        let zero = find_euler_angles([0.0; 3], [0.0; 3]);
+        assert!(zero[0] == 0.0 && zero[1] == 0.0 && (zero[2] - std::f32::consts::PI).abs() < 1e-6, "{zero:?}");
+    }
+
+    fn turned(yaw: f32, pitch: f32, roll: f32) -> Halo4PatchyView {
+        let (sy, cy) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        let forward = [cy * cp, sy * cp, sp];
+        let up0 = [-cy * sp, -sy * sp, cp];
+        let left0 = cross(up0, forward);
+        let (sr, cr) = roll.sin_cos();
+        let up = [0, 1, 2].map(|k| up0[k] * cr + left0[k] * sr);
+        Halo4PatchyView { forward, up, ..view([0.0, 0.0, 0.0]) }
+    }
+
+    /// The user's report (ca_gore_valley, the sheets "rotating like crazy"
+    /// as the camera looks up at the sky): turning up or sideways scrolls
+    /// the sheets and leaves their texture basis (the roll) as it was; only
+    /// a roll about forward turns it, by the roll. A sideways turn moves the
+    /// texture `0.87 · turn / half fov` half-widths, the up turn `0.94 · turn
+    /// / half fov` half-heights. The controls: the roll turns the basis (so
+    /// the basis can move), and Halo 3's order (`[2]` the turn up) would have
+    /// turned it by the pitch.
+    #[test]
+    fn turning_up_or_sideways_keeps_the_texture_basis() {
+        let p = params();
+        let mut state = Halo4PatchyFogState::default();
+        let start = state.evaluate(&p, &turned(0.0, 0.0, 0.0), 0.0).expect("the fog draws");
+        let half_fov = [(1.0 / 0.75f32).atan(), (1.0 / 1.33f32).atan()];
+        let turn = 0.2f32;
+        // Sideways.
+        let mut s = state.clone();
+        let yawed = s.evaluate(&p, &turned(turn, 0.0, 0.0), 0.0).expect("the fog draws");
+        assert_eq!(yawed.texcoord_basis, start.texcoord_basis, "a sideways turn keeps the basis");
+        // Pitch up, alone and after a yaw.
+        let mut s = state.clone();
+        let pitched = s.evaluate(&p, &turned(0.0, turn, 0.0), 0.0).expect("the fog draws");
+        assert!((0..4).all(|k| (pitched.texcoord_basis[k] - start.texcoord_basis[k]).abs() < 1e-5), "a turn up keeps the basis: {:?} vs {:?}", pitched.texcoord_basis, start.texcoord_basis);
+        let (_, delta) = state.relative_movement([0.0; 3], turned(0.0, turn, 0.0).forward, turned(0.0, turn, 0.0).up);
+        assert!(delta[2].abs() < 1e-5 && (delta[1] + turn).abs() < 1e-5, "Halo 3's order would roll by the pitch: {delta:?}");
+        // The texture moves by the turn, per sheet in its own half extents.
+        for j in 0..SHEETS {
+            let (a, b, c) = (start.tex_coord_transform[j], yawed.tex_coord_transform[j], pitched.tex_coord_transform[j]);
+            let side = (b[0] - a[0]) * start.texcoord_basis[0] + (b[1] - a[1]) * start.texcoord_basis[1];
+            let up = (c[0] - a[0]) * start.texcoord_basis[2] + (c[1] - a[1]) * start.texcoord_basis[3];
+            assert!((side.abs() / a[2] - YAW_SCALE * turn / half_fov[0]).abs() < 1e-3, "sheet {j}: sideways {side} of {}", a[2]);
+            assert!((up.abs() / a[3] - PITCH_SCALE * turn / half_fov[1]).abs() < 1e-3, "sheet {j}: up {up} of {}", a[3]);
+        }
+        // The control: a roll turns the basis by the roll.
+        let mut s = state.clone();
+        let rolled = s.evaluate(&p, &turned(0.0, 0.0, turn), 0.0).expect("the fog draws");
+        let angle = |b: [f32; 4]| b[1].atan2(b[0]);
+        let d = (angle(rolled.texcoord_basis) - angle(start.texcoord_basis)).rem_euclid(std::f32::consts::TAU);
+        assert!((d - turn).abs() < 1e-4 || (d - (std::f32::consts::TAU - turn)).abs() < 1e-4, "the roll turns the basis by {d}");
     }
 }

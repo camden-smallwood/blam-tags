@@ -23,8 +23,7 @@ use crate::geometry::geometry_sampling::read_tag;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
 use crate::geometry::geometry_sampling::LevelSampling;
-use crate::geometry::geometry_sampling_halo4::{Halo4Sampling, halo4_sample, sh_evaluate};
-use crate::physics::collision_bsp::CollisionTestFlags;
+use crate::geometry::geometry_sampling_halo4::{Halo4Sample, Halo4SampleOutcome, Halo4Sampling, halo4_sample, sh_evaluate};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap_halo4::{Halo4Vmf, Sh27};
 use crate::scenario::scenario_zone_state::Level;
@@ -115,9 +114,10 @@ pub fn halo4_pack_rgbk(c: [f32; 3]) -> [u8; 4] {
     [b(c[0]), b(c[1]), b(c[2]), (k * 8.0) as u8]
 }
 
-/// A lobe pair as linear SH, so `sh_evaluate` gives `colour·(fC1·d·n +
-/// fC0·w)` per lobe (the form of `LinearSHEvaluate`) `[inferred: the
-/// engine's dual-vMF → SH conversion in light_placement is not read]`.
+/// A lobe pair as linear SH (`s_lightmap_sample::ConvertLinearSHToQuadraticSH`,
+/// X `0x83AE5458`, read: per lobe `(w, −y, z, −x)` × its colour, summed;
+/// the quadratic terms zero), so `sh_evaluate` (`ravi_order_3`) gives
+/// `colour·(fC1·d·n + fC0·w)` per lobe.
 pub fn vmf_to_linear_sh(v: &Halo4Vmf) -> Sh27 {
     let mut sh = [[0.0; 9]; 3];
     for (dir, colour) in [(v[0], v[1]), (v[2], v[3])] {
@@ -297,7 +297,7 @@ fn read_set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec
 /// order `[inferred: the child merge appends the sets block of the one
 /// element]`; the global transform is the first layer's that has a
 /// `decorators` element. `layers` = the root then each merged child.
-pub fn halo4_decorator_inputs_load(p: &mut dyn TagProvider, layers: &[TagFile]) -> ReachDecoratorInputs {
+pub fn halo4_decorator_inputs_load(p: &mut dyn TagProvider, layers: &[std::sync::Arc<TagFile>]) -> ReachDecoratorInputs {
     let mut inputs = ReachDecoratorInputs { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], ..ReachDecoratorInputs::default() };
     let mut warnings = Vec::new();
     let mut first = true;
@@ -373,8 +373,13 @@ pub struct Halo4DecoratorLighting<'a> {
 /// dropped when its three DC terms are ≤ 0; light per channel the summed SH
 /// along the mean normal over Σw (no hit: up, surface 0.5, red DC 0.5);
 /// desaturated to the channels' mean unless the BSP or set says not; colour
-/// = `lerp(tint, surface, g) × light`. The surface colour is 0.5 (the
-/// albedo sample `sample_diffuse_textures` is not ported for Halo 4).
+/// = `lerp(tint, surface, g) × light`, the surface the hits' weighted
+/// albedo. With the set's `check clear` flag (render flags bit 1) each
+/// ray first samples from the model's centre to its start and takes that
+/// sample when it hits; a ray is cast only while the last sample missed
+/// (Sapien M `0x140BEAE60`, read in disassembly: the outcome register is
+/// set once before the loop). Ray tables: M `0x141DE4EC0` (ground) and
+/// `0x141DE4FE0` (hanging), equal to [`GROUND_RAYS`] / [`HANGING_RAYS`].
 /// Returns `(colour, sun byte, sampled)`.
 #[allow(clippy::too_many_arguments)]
 fn light_placement(
@@ -403,22 +408,35 @@ fn light_placement(
     };
     let mut sum_sh = [[0.0f32; 9]; 3];
     let mut sum_n = [0.0f32; 3];
+    let mut sum_albedo = [0.0f32; 3];
     let mut sum_w = 0.0f32;
     let mut sum_sun = 0.0f32;
-    let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
+    // The last sample's outcome carries over from ray to ray (Sapien M
+    // `0x140BEB299` sets it to 2 once, before the loop): without the clear
+    // check, once a ray has hit, the later rays are not cast and the last
+    // hit is taken again.
+    let mut last: Option<Halo4Sample> = None;
     for (point, dir, length) in rows.iter() {
         let local: [f32; 3] = std::array::from_fn(|k| bmin[k] + point[k] * (bmax[k] - bmin[k]));
         let w = rotate(p.rotation, local.map(|x| x * scale));
         let start = RealPoint3d { x: position[0] + w[0], y: position[1] + w[1], z: position[2] + w[2] };
+        let cast = |from: RealPoint3d, v: RealVector3d| {
+            // Any outcome but 0 is a miss here (M `0x140BEB55D` tests the
+            // code against zero; a BSP without a lightmap returns 4).
+            let (outcome, s) = halo4_sample(level, l.mappings, l.sampling, from, v);
+            s.filter(|_| outcome == Halo4SampleOutcome::Success)
+        };
         if check_clear {
+            // The clear check: from the model's centre to the ray's start; a
+            // hit there is the ray's sample (M `0x140BEB4EC`–`0x140BEB560`).
             let v = RealVector3d { i: start.x - centre_world.x, j: start.y - centre_world.y, k: start.z - centre_world.z };
-            if level.collision.test_vector(level.active, centre_world, v, flags).is_some() {
-                continue;
-            }
+            last = cast(centre_world, v);
         }
-        let d = rotate(p.rotation, *dir).map(|x| x * length * r * scale);
-        let (outcome, s) = halo4_sample(level, l.mappings, l.sampling, start, RealVector3d { i: d[0], j: d[1], k: d[2] });
-        let Some(s) = s.filter(|_| !outcome.failed()) else { continue };
+        if last.is_none() {
+            let d = rotate(p.rotation, *dir).map(|x| x * length * r * scale);
+            last = cast(start, RealVector3d { i: d[0], j: d[1], k: d[2] });
+        }
+        let Some(s) = last.as_ref() else { continue };
         let sh = vmf_to_linear_sh(&s.vmf);
         if sh[0][0] <= 0.0 && sh[1][0] <= 0.0 && sh[2][0] <= 0.0 {
             continue;
@@ -431,8 +449,10 @@ fn light_placement(
                 sum_sh[ch][k] += wgt * sh[ch][k];
             }
         }
+        let albedo = surface_albedo(l.sampling, s);
         for k in 0..3 {
             sum_n[k] += wgt * s.normal[k];
+            sum_albedo[k] += wgt * albedo[k];
         }
         sum_sun += wgt * s.vmf[1][3];
         sum_w += wgt;
@@ -453,9 +473,19 @@ fn light_placement(
     } else {
         light
     };
-    let surface = 0.5;
-    let colour = std::array::from_fn(|k| lerp(p.tint[k], surface) * light[k]);
+    // The surface: the hits' weighted albedo; 0.5 grey without a hit.
+    let surface: [f32; 3] = if sampled { sum_albedo.map(|a| a / sum_w) } else { [0.5; 3] };
+    let colour = std::array::from_fn(|k| lerp(p.tint[k], surface[k]) * light[k]);
     (colour, (sun_min.max(sun) * 255.0).clamp(0.0, 255.0) as u8, Some(sampled))
+}
+
+/// A sample's surface albedo as `light_placement` weighs it (+228): the
+/// sampler's `sample_diffuse_textures`
+/// ([`crate::geometry::material_albedo_halo4`]). Without the materials
+/// loaded ([`Halo4Sampling::albedo`] unset), the 0.5 grey of the no-hit
+/// fallback.
+fn surface_albedo(sampling: &Halo4Sampling, s: &Halo4Sample) -> [f32; 3] {
+    if sampling.albedo.is_some() { s.albedo } else { [0.5; 3] }
 }
 
 /// Rebuild and light every active BSP's decorators. `inputs` from [`halo4_decorator_inputs_load`];
@@ -555,7 +585,7 @@ pub fn halo4_decorator_bake(level: &Level, inputs: &ReachDecoratorInputs, lighti
         out.bsps.push(bsp_out);
     }
     out.warnings.push(
-        "decorators: the dual-vMF → SH conversion of light_placement and the surface albedo are not read (lobes as linear SH; surface 0.5); rows 1–9 of the ray tables are Halo 3's (row 0 matches M 0x141B682C0); model start indices (mesh sort) are not built"
+        "decorators: model start indices (mesh sort) are not built"
             .into(),
     );
     out
@@ -577,6 +607,27 @@ mod tests {
         assert_eq!(q, [57, 0, 0, 0]);
         // Reach's √2 normalisation would give 90: must disagree.
         assert_ne!(q[0], 90);
+    }
+
+    /// The rows as Sapien M `0x141DE4EC0` / `0x141DE4FE0` hold them (read
+    /// as f32 from the MCC binary). Control: Halo 3's tables are the same
+    /// constants, so a row swapped between the two patterns must differ.
+    #[test]
+    fn ray_tables_match_the_mcc_binary() {
+        let ground: [f32; 70] = [
+            0.5, 0.5, 0.9, 0.0, 0.0, -1.0, 2.8, 0.5, 0.5, 0.1, 0.0, 0.0, 1.0, 2.0, 0.5, 0.1, 0.5, 0.0, 1.0, 0.0, 2.0, 0.5, 0.9, 0.5, 0.0, -1.0, 0.0, 2.0, 0.1,
+            0.5, 0.5, 1.0, 0.0, 0.0, 2.0, 0.9, 0.5, 0.5, -1.0, 0.0, 0.0, 2.0, 0.9, 0.5, 0.9, 0.0, 0.0, -1.0, 2.8, 0.1, 0.5, 0.9, 0.0, 0.0, -1.0, 2.8, 0.5, 0.9,
+            0.9, 0.0, 0.0, -1.0, 2.8, 0.5, 0.1, 0.9, 0.0, 0.0, -1.0, 2.8,
+        ];
+        let hanging: [f32; 70] = [
+            0.1, 0.5, 0.9, 1.0, 0.0, -0.1, 1.5, 0.9, 0.5, 0.9, -1.0, 0.0, -0.1, 1.5, 0.5, 0.1, 0.9, 0.0, 1.0, -0.1, 1.5, 0.5, 0.9, 0.9, 0.0, -1.0, -0.1, 1.5,
+            0.1, 0.1, 0.8, 0.7, 0.7, 0.3, 1.5, 0.9, 0.9, 0.8, -0.7, -0.7, 0.3, 1.5, 0.1, 0.9, 0.8, 0.7, -0.7, 0.3, 1.5, 0.9, 0.1, 0.8, -0.7, 0.7, 0.1, 1.5, 0.5,
+            0.5, 0.7, 0.0, 0.0, 1.0, 1.0, 0.5, 0.5, 0.9, 0.0, 0.0, -1.0, 2.0,
+        ];
+        let flat = |t: &[([f32; 3], [f32; 3], f32); 10]| t.iter().flat_map(|(p, d, l)| p.iter().chain(d.iter()).copied().chain([*l])).collect::<Vec<f32>>();
+        assert_eq!(flat(&GROUND_RAYS), ground.to_vec());
+        assert_eq!(flat(&HANGING_RAYS), hanging.to_vec());
+        assert_ne!(flat(&GROUND_RAYS), hanging.to_vec());
     }
 
     #[test]

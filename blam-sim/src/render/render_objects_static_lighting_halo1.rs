@@ -826,6 +826,36 @@ pub fn halo1_object_sphere(placement: &Placement, f: &Halo1DefinitionFlags) -> (
     ([c.x, c.y, c.z], r)
 }
 
+/// What `light_particle` (MCC tag_test `0x7F9BE0`, read; called by
+/// `particle_new` `0x52BE40` and by `particle_system_new` `0x529D90`)
+/// finds for a particle at `point`: `(light, diffuse)`, each starting as
+/// `global_real_rgb_grey` (0.5, `0xA4782C`). A cast 10 units straight down
+/// (`0xB2850C`: 0, 0, −10) through [`structure_test_vector`] onto a lit
+/// `shader_environment` with a base map gives the lightmap's colour there
+/// plus 0.1 a channel, held to 1 (`sample_lightmap`), and the base map's
+/// (`sample_diffuse_texture`, lod 0.3). The game returns before either
+/// sample when the hit surface's shader has no base map.
+pub fn light_particle(bsp: &Halo1LightingBsp, collision: &BspCollision, point: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    const GREY: [f32; 3] = [0.5; 3];
+    let Some(hit) = structure_test_vector(bsp, collision, point, [0.0, 0.0, -10.0]) else { return (GREY, GREY) };
+    let m = &bsp.materials[hit.material];
+    let Some(base) = bsp.base_maps[hit.material].and_then(|i| bsp.textures.get(i)) else { return (GREY, GREY) };
+    let Some(tri) = bsp.surfaces.get(hit.surface) else { return (GREY, GREY) };
+    let Some(v) = tri.iter().map(|&i| m.vertices.get(usize::from(i))).collect::<Option<Vec<_>>>() else { return (GREY, GREY) };
+    let (s, t) = (hit.s, hit.t);
+    let blend = |a: f32, b: f32, c: f32| (b - a) * s + a + (c - a) * t;
+    let blend2 = |f: &dyn Fn(&LevelVertex) -> [f32; 2]| {
+        let (a, b, c) = (f(v[0]), f(v[1]), f(v[2]));
+        [blend(a[0], b[0], c[0]), blend(a[1], b[1], c[1])]
+    };
+    let light = bsp
+        .lightmap_pages
+        .get(&m.lightmap_bitmap)
+        .map_or(GREY, |page| page.pixel(blend2(&|x: &LevelVertex| [x.lightmap_texcoord.x, x.lightmap_texcoord.y])).map(|c| (c + 0.1).min(1.0)));
+    let diffuse = base.pixel(blend2(&|x: &LevelVertex| [x.texcoord.x, x.texcoord.y]));
+    (light, diffuse)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

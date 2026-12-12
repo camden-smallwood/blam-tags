@@ -1,7 +1,8 @@
 //! Rays against instanced geometry: each instance's definition collision
 //! through its transform (Ares `physics/collision_instanced_geometry.cpp`).
 //! Halo 2, Halo 3, ODST and Reach (Halo 4's instances collide through Havok
-//! data, not ported). Owned by package E-C.
+//! instances collide through the BSP's Havok data: [`InstancedGeometry::havok`],
+//! read by [`crate::physics::havok_environment_halo4`]). Owned by package E-C.
 //!
 //! The game finds the instances a ray may hit through each cluster's Havok
 //! MOPP and then tests each one in its own space
@@ -16,6 +17,7 @@ use blam_tags::game::GameId;
 use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealVector3d};
 
 use crate::physics::collision_bsp::{BspHit, CollisionBspModel, CollisionError, CollisionTestFlags};
+use crate::physics::havok_environment_halo4::{HavokEnvironment, HavokEnvironmentError};
 
 /// One placed instance, ready to test.
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +52,10 @@ pub struct InstancedGeometry {
     pub render_only: usize,
     /// Definitions whose collision could not be read, and why.
     pub unreadable: Vec<(u16, CollisionError)>,
+    /// Halo 4: the instances' Havok shapes (empty for the other games).
+    pub havok: HavokEnvironment,
+    /// Halo 4: why the Havok shapes could not be read.
+    pub havok_error: Option<HavokEnvironmentError>,
 }
 
 /// A hit on an instance, in world space.
@@ -67,11 +73,17 @@ impl InstancedGeometry {
     /// has none.
     pub fn from_structure_bsp(root: TagStruct<'_>, game: GameId) -> InstancedGeometry {
         let mut out = InstancedGeometry::default();
+        if game == GameId::Halo4 {
+            match HavokEnvironment::from_structure_bsp(root) {
+                Ok(h) => out.havok = h,
+                Err(e) => out.havok_error = Some(e),
+            }
+        }
         let definitions = match game {
             GameId::Halo2 => root.field_path("instanced geometries definitions"),
             // Halo 4 and Halo 2 Anniversary instance definitions hold no
             // collision BSP (their instances collide through the BSP's Havok
-            // data, not ported): no instance collision for them.
+            // data: Halo 4's in `havok` above; Halo 2 Anniversary's not read).
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => {
                 root.field_path("resource interface/raw_resources[0]/raw_items/instanced geometries definitions")
             }

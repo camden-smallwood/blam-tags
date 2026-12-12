@@ -51,7 +51,7 @@ use crate::cubemaps::cubemap::{ClusterCubemaps, structure_bsp_build_cubemaps_fro
 use crate::decorators::decorator_bake::{DecoratorBakeOptions, DecoratorGroups, decorator_bake, decorator_bake_inputs_load};
 use crate::geometry::geometry_sampling::{SamplingOptions, Sh9Light, level_sampling_load};
 use crate::render::camera_fx_settings::{CameraFxSettings, camera_fx_settings_postprocess};
-use crate::render::render_objects_static_lighting::{LightingSource, object_lighting_inputs_load, object_lighting_traced};
+use crate::render::render_objects_static_lighting::{LightingSource, object_lighting_inputs_load, object_lighting_sampled};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::sky_atm::atmosphere::{AtmosphereSetting, SkyAtmParameters, sky_atm_parameters_postprocess};
@@ -250,6 +250,10 @@ impl<'a> CameraFxChain<'a> {
 pub struct ObjectLight {
     pub light: Sh9Light,
     pub source: LightingSource,
+    /// The lighting sample's diffuse (`s_geometry_sample::m_diffuse`):
+    /// what `tint from diffuse texture` multiplies an effect's particles by
+    /// (`effect_lightprobe_get_diffuse_tint`).
+    pub diffuse: [f32; 3],
 }
 
 /// Which builders [`halo3_level_assembly_with`] runs.
@@ -407,8 +411,8 @@ pub fn halo3_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
             .objects
             .iter()
             .map(|o| {
-                let (light, source) = object_lighting_traced(level, &sampling, &inputs, o);
-                ObjectLight { light, source }
+                let (light, source, diffuse) = object_lighting_sampled(level, &sampling, &inputs, o);
+                ObjectLight { light, source, diffuse }
             })
             .collect();
         if game == GameId::Halo3Odst {
@@ -504,7 +508,7 @@ fn read_scenario_side(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec
     // The layer that owns the cluster data (E-A's merge: a loaded primary
     // resource takes the category from the scenario).
     let resource = level.scenario.merges.sources.iter().find(|s| s.group == CLUSTER_DATA_RESOURCE).map(|s| s.path.clone());
-    match p.read_tag("scenario", &level.scenario.path) {
+    match p.read_tag_shared("scenario", &level.scenario.path) {
         Ok(t) => {
             let root = t.root();
             side.atmospheric = tag_ref_field(&root, "atmospheric");
@@ -517,7 +521,7 @@ fn read_scenario_side(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec
         Err(e) => warnings.push(format!("scenario {}: {e}", level.scenario.path)),
     }
     if let Some(path) = resource {
-        match p.read_tag(CLUSTER_DATA_RESOURCE, &path) {
+        match p.read_tag_shared(CLUSTER_DATA_RESOURCE, &path) {
             Ok(t) => {
                 side.atmosphere_palette = read_atmosphere_palette(t.root(), "atmosphere palette");
                 side.camera_fx_palette = read_camera_fx_palette(t.root());
@@ -570,7 +574,7 @@ fn read_camera_fx_palette(root: TagStruct<'_>) -> Vec<RawCameraFxEntry> {
 
 /// The `skya` decoded and run through tool's postprocess.
 fn read_atmosphere(p: &mut dyn TagProvider, r: &TagRef, game: GameId, warnings: &mut Vec<String>) -> Option<AtmosphereInUse> {
-    match p.read_tag(&r.group, &r.path) {
+    match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => {
             let (mut parameters, _) = SkyAtmParameters::decode_root(t.root(), game);
             sky_atm_parameters_postprocess(&mut parameters);
@@ -586,7 +590,7 @@ fn read_atmosphere(p: &mut dyn TagProvider, r: &TagRef, game: GameId, warnings: 
 /// Every camera effects tag the level reads, each once: the scenario's, the
 /// globals' default and the palette entries'.
 fn read_camera_fx(p: &mut dyn TagProvider, scenario: Option<TagRef>, palette: Vec<RawCameraFxEntry>, game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
-    let default = match p.read_tag(GLOBALS.0, GLOBALS.1) {
+    let default = match p.read_tag_shared(GLOBALS.0, GLOBALS.1) {
         Ok(t) => tag_ref_field(&t.root(), "default camera fx settings"),
         Err(e) => {
             warnings.push(format!("globals {}: {e}", GLOBALS.1));
@@ -620,7 +624,7 @@ impl CameraFxReader<'_> {
         if let Some(&i) = self.seen.get(&key) {
             return i;
         }
-        let i = match p.read_tag(&r.group, &r.path) {
+        let i = match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => {
                 let (mut settings, _) = CameraFxSettings::decode_root(t.root(), self.game);
                 let done = camera_fx_settings_postprocess(&mut settings);

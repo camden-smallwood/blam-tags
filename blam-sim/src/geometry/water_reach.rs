@@ -243,7 +243,7 @@ pub fn water_entry(per_pixel: bool, refraction_available: bool) -> (WaterEntry, 
 /// The `Lbsp` reference of scenario BSP `bsp` from the scenario's `sLdT`.
 fn lightmap_bsp_ref(p: &mut dyn TagProvider, level: &Level, bsp: BspIndex, warnings: &mut Vec<String>) -> Option<TagRef> {
     let sldt = level.scenario.lightmap.as_ref()?;
-    match p.read_tag(&sldt.group, &sldt.path) {
+    match p.read_tag_shared(&sldt.group, &sldt.path) {
         Ok(t) => {
             let root = t.root();
             let refs = root.field("lightmap BSP references").and_then(|f| f.as_block())?;
@@ -275,7 +275,7 @@ pub fn reach_water_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut V
             warnings.push(format!("BSP {}: water parts but no geometry tag to read them from", b.index));
             continue;
         };
-        match p.read_tag(&r.group, &r.path) {
+        match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => {
                 let owner = |m: usize| match b.geometry.meshes.get(m).map(|x| x.owner) {
                     Some(MeshOwner::Cluster(c)) if c != u16::MAX => Some(c),

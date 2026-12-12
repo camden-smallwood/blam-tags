@@ -21,13 +21,13 @@ use crate::tag_files::{TagProvider, decode_block};
 /// Each child scenario of `root`, read, in merge order, with the
 /// [`PlacementSource`] its placements carry. Children that cannot be read are
 /// logged in `merges.missing`.
-pub(crate) fn load_children(p: &mut dyn TagProvider, root: TagStruct<'_>, merges: &mut MergeLog) -> Vec<(TagFile, PlacementSource)> {
+pub(crate) fn load_children(p: &mut dyn TagProvider, root: TagStruct<'_>, merges: &mut MergeLog) -> Vec<(std::sync::Arc<TagFile>, PlacementSource)> {
     let game = p.game();
     let (children, _) = decode_block::<ScenarioChildReferencesBlock>(root, "child scenarios", game);
     let mut out = Vec::new();
     for c in &children {
         let Some(r) = c.child_scenario.as_ref().and_then(tag_ref).or_else(|| c.tag.as_ref().and_then(tag_ref)) else { continue };
-        match p.read_tag("scenario", &r.path) {
+        match p.read_tag_shared("scenario", &r.path) {
             Ok(tag) => {
                 let source = PlacementSource::Merged(merges.sources.len() as u16);
                 merges.sources.push(MergeSource { group: "scenario".into(), path: r.path.clone(), blocks: Vec::new() });

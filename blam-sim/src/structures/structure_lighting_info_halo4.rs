@@ -320,7 +320,7 @@ pub fn halo4_lighting_info_load(p: &mut dyn TagProvider, level: &Level, warnings
         let from_entry = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.lighting_info.clone());
         let r = from_entry.or_else(|| {
             let s = level.scenario.bsps.get(usize::from(b.index))?.structure.clone()?;
-            match p.read_tag(&s.group, &s.path) {
+            match p.read_tag_shared(&s.group, &s.path) {
                 Ok(t) => tag_ref_field(&t.root(), "structure lighting_info"),
                 Err(e) => {
                     warnings.push(format!("bsp {} {}: {e}", b.index, s.path));
@@ -329,7 +329,7 @@ pub fn halo4_lighting_info_load(p: &mut dyn TagProvider, level: &Level, warnings
             }
         });
         let Some(r) = r else { continue };
-        match p.read_tag(&r.group, &r.path) {
+        match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => {
                 let mut info = halo4_lighting_info_read(t.root());
                 info.tag = Some(r);

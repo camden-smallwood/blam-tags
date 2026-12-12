@@ -281,20 +281,26 @@ impl Halo1DecalInputs {
 /// [`Halo1DecalInputs`] for `level`.
 pub fn halo1_decal_inputs_load(p: &mut dyn TagProvider, level: &Level) -> Halo1DecalInputs {
     let mut out = Halo1DecalInputs::default();
-    let mut todo: Vec<TagRef> = level.scenario.decals.iter().filter_map(|d| d.definition.clone()).collect();
+    halo1_decal_inputs_add(p, &mut out, level.scenario.decals.iter().filter_map(|d| d.definition.clone()));
+    out
+}
+
+/// The definitions `refs` name, and the chains they lead, read into
+/// `inputs` (an effect's decal parts).
+pub fn halo1_decal_inputs_add(p: &mut dyn TagProvider, inputs: &mut Halo1DecalInputs, refs: impl IntoIterator<Item = TagRef>) {
+    let mut todo: Vec<TagRef> = refs.into_iter().collect();
     while let Some(r) = todo.pop() {
         let key = r.path.to_ascii_lowercase();
-        if out.definitions.contains_key(&key) {
+        if inputs.definitions.contains_key(&key) {
             continue;
         }
-        let Some(file) = read_tag(p, &r, &mut out.warnings) else { continue };
-        let d = halo1_decal_definition_read(p, r, &file, &mut out.warnings);
+        let Some(file) = read_tag(p, &r, &mut inputs.warnings) else { continue };
+        let d = halo1_decal_definition_read(p, r, &file, &mut inputs.warnings);
         if let Some(next) = &d.next {
             todo.push(next.clone());
         }
-        out.definitions.insert(key, d);
+        inputs.definitions.insert(key, d);
     }
-    out
 }
 
 // ---------------------------------------------------------------- generator
@@ -735,6 +741,68 @@ pub struct Halo1DecalMesh {
     /// Polygons the wrap pass added.
     pub wrapped_polygons: usize,
     pub radius: f32,
+    /// The intensity byte `A` the colour's alpha came from (the draw folds a
+    /// fading decal's fade byte into it: `rasterizer_decals_draw_unbatched`
+    /// MCC `0x842CD0`, alpha `255 − ((A × fade + 127) >> 8)`).
+    pub intensity: u8,
+    /// `lifetime` and `decay time`, drawn after the geometry (E.4.8's
+    /// calls 4 and 5; `decal_new_from_collision` keeps them at +28 and +32
+    /// for `decals_update`, which a permanent scenario decal skips).
+    pub lifetime: f32,
+    pub decay: f32,
+    /// The pages its vertices take in the decal vertex cache.
+    pub pages: u32,
+    /// Its entry in the [`Halo1DecalCache`] (an effect's decal), and whether
+    /// `decal_insert` locked it.
+    pub cache_id: Option<u64>,
+    pub locked: bool,
+}
+
+/// The decal vertex cache and the `decals` array an effect's decal is made
+/// in (`decal_new_from_collision` MCC tag_test `0x520BC0`): its vertices
+/// take `pages` pages of the `decal vertex cache` (an LRU of 10240 pages of
+/// 64 bytes, `0x843070`), which may evict the least recently drawn decal
+/// that is neither locked nor permanent; then `decal_insert` (`0x5206E0`)
+/// takes a datum of the `decals` array (0x2000, `0x5238D0`). Either failing
+/// ends the decal before its later draws from the random.
+pub trait Halo1DecalCache {
+    /// Room for `pages` pages for a decal of cluster `cell` (`(bsp,
+    /// cluster)`), or none.
+    fn allocate(&mut self, pages: u32, cell: (BspIndex, u16)) -> Option<u64>;
+    /// A datum for decal `id`; false (and `id`'s pages freed) when the
+    /// array is full.
+    fn insert(&mut self, id: u64) -> bool;
+    /// `decal_insert`'s draw: whether `id` is locked.
+    fn lock(&mut self, id: u64, locked: bool);
+}
+
+/// A cache that always has room (a decal made on its own, or a test's).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnlimitedDecalCache;
+
+impl Halo1DecalCache for UnlimitedDecalCache {
+    fn allocate(&mut self, _pages: u32, _cell: (BspIndex, u16)) -> Option<u64> {
+        Some(0)
+    }
+
+    fn insert(&mut self, _id: u64) -> bool {
+        true
+    }
+
+    fn lock(&mut self, _id: u64, _locked: bool) {}
+}
+
+/// `decal_insert`'s chance of locking: `100 × h < 0x9FFF6` for the draw's
+/// high 16 bits `h` (one in ten).
+pub fn halo1_decal_locks(high: u32) -> bool {
+    100 * high < 0x9FFF6
+}
+
+/// Pages of the decal vertex cache a decal's polygons take: per polygon of
+/// `n` vertices, `(n − 1) / 2` (`decal_new_from_collision`'s count, each
+/// page 64 bytes).
+pub fn halo1_decal_pages(polygon_vertex_counts: impl IntoIterator<Item = usize>) -> u32 {
+    polygon_vertex_counts.into_iter().map(|n| (n.saturating_sub(1) / 2) as u32).sum()
 }
 
 /// Why a runtime decal built nothing.
@@ -760,13 +828,67 @@ struct Inherited {
 /// doc; 3-ce §E.7). One mesh per definition of the chain that produced a
 /// polygon.
 pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: &Halo1RuntimeDecal, index: u32) -> Result<Vec<Halo1DecalMesh>, Halo1DecalMiss> {
-    let first = inputs.definition(&rd.definition).ok_or(Halo1DecalMiss::NoDefinition)?;
+    let ids = DecalIds { runtime_decal: index, scenario_decal: rd.scenario_decal, bsp: rd.bsp, cluster: rd.cluster };
+    let mut rng = DecalRandom::seeded(rd.position);
+    decal_new_along(collision, inputs, &rd.definition, rd.position, rd.direction, 1.0, ids, &mut rng, None)
+}
+
+/// An effect's `decal` part (`sub_524E40` → `decal_new` MCC `0x5209D0` with
+/// `a5` 0): the cast runs along `vector` (the part's velocity, whole) from
+/// `start`, the radius is the definition's times `radius_modifier` (0
+/// reads 1). `decal_new` with `a5` 0 leaves the local random where it is:
+/// the decal draws from `seed` (the effects' stream, `dword_5544538`,
+/// `get_global_local_random_seed_address`), which is left where the decal
+/// leaves it; a cast that meets nothing draws nothing. Not modelled: the cast's media bit (`0x100061`: a water
+/// surface met first makes no decal).
+pub fn halo1_decal_new_from_effect(
+    collision: &BspCollision,
+    inputs: &Halo1DecalInputs,
+    definition: &TagRef,
+    start: [f32; 3],
+    vector: [f32; 3],
+    radius_modifier: f32,
+    seed: &mut u32,
+    cache: &mut dyn Halo1DecalCache,
+) -> Result<Vec<Halo1DecalMesh>, Halo1DecalMiss> {
+    let at = RealPoint3d { x: start[0], y: start[1], z: start[2] };
+    let cluster = collision.structure.bsp3d_test_point(at).and_then(|leaf| collision.cluster_of_leaf(leaf)).unwrap_or(0);
+    let ids = DecalIds { runtime_decal: u32::MAX, scenario_decal: u32::MAX, bsp: collision.index, cluster };
+    let modifier = if radius_modifier == 0.0 { 1.0 } else { radius_modifier };
+    let mut rng = DecalRandom(*seed);
+    let made = decal_new_along(collision, inputs, definition, start, vector, modifier, ids, &mut rng, Some(cache));
+    *seed = rng.0;
+    made
+}
+
+/// What a decal's meshes are filed under.
+#[derive(Debug, Clone, Copy)]
+struct DecalIds {
+    runtime_decal: u32,
+    scenario_decal: u32,
+    bsp: BspIndex,
+    cluster: u16,
+}
+
+/// `decal_new` + `decal_new_from_collision` from `start` along `dir`.
+fn decal_new_along(
+    collision: &BspCollision,
+    inputs: &Halo1DecalInputs,
+    first: &TagRef,
+    start: [f32; 3],
+    dir: [f32; 3],
+    radius_modifier: f32,
+    ids: DecalIds,
+    rng: &mut DecalRandom,
+    mut cache: Option<&mut dyn Halo1DecalCache>,
+) -> Result<Vec<Halo1DecalMesh>, Halo1DecalMiss> {
+    let first = inputs.definition(first).ok_or(Halo1DecalMiss::NoDefinition)?;
     if first.water_effect {
         return Err(Halo1DecalMiss::WaterLayer);
     }
     let bsp = &collision.structure;
-    let start = RealPoint3d { x: rd.position[0], y: rd.position[1], z: rd.position[2] };
-    let dir = rd.direction;
+    let position = start;
+    let start = RealPoint3d { x: start[0], y: start[1], z: start[2] };
     let hit = bsp.test_vector(start, RealVector3d { i: dir[0], j: dir[1], k: dir[2] }, 1.0, CollisionTestFlags::front_facing()).ok_or(Halo1DecalMiss::NoHit)?;
     let normal = bsp.hit_normal(&hit);
     let n = [normal.i, normal.j, normal.k];
@@ -787,9 +909,9 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
             leaf = leaf_at(origin);
         }
     }
-    let cluster = leaf.and_then(|l| collision.cluster_of_leaf(l)).or_else(|| collision.cluster_of_leaf(hit.leaf)).unwrap_or(rd.cluster);
+    let cluster = leaf.and_then(|l| collision.cluster_of_leaf(l)).or_else(|| collision.cluster_of_leaf(hit.leaf)).unwrap_or(ids.cluster);
 
-    let mut rng = DecalRandom::seeded(rd.position);
+    let _ = position;
     let mut out = Vec::new();
     let mut inherited: Option<Inherited> = None;
     let mut definition = first;
@@ -797,13 +919,13 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
         let (basis, sequence, radius) = match inherited {
             Some(i) => (i.basis, i.sequence, i.radius),
             None => {
-                let basis = decal_basis(&mut rng, definition, dir, n, origin);
+                let basis = decal_basis(rng, definition, dir, n, origin);
                 let count = definition.sequences.len() as i16;
                 let mut sequence = rng.range(count);
                 if sequence >= i32::from(count) {
                     sequence = i32::from(count) - 1;
                 }
-                let radius = rng.real(definition.radius.0, definition.radius.1);
+                let radius = rng.real(definition.radius.0, definition.radius.1) * radius_modifier;
                 (basis, sequence, radius)
             }
         };
@@ -907,9 +1029,25 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
             indices.extend(fan.iter().map(|&i| i + b as u32));
             triangle_planes.extend(std::iter::repeat_n([surface_normal[0], surface_normal[1], surface_normal[2], surface_d], fan.len() / 3));
         }
-        // E.4.8: calls 4–7.
-        rng.step();
-        rng.step();
+        // An effect's decal (not permanent): its pages of the vertex cache
+        // (which may evict another, or fail), then `decal_insert` (MCC
+        // tag_test 0x5206E0, before the vertices are written): a datum, then
+        // one draw from the local random, whether it is locked (one in ten).
+        // Either failing ends the decal here, drawing nothing more.
+        let pages = halo1_decal_pages(geometry.polygons.iter().map(|&(_, count, _, _)| count));
+        let (mut cache_id, mut locked) = (None, true);
+        if let Some(cache) = cache.as_deref_mut() {
+            let Some(id) = cache.allocate(pages, (ids.bsp, cluster)) else { break };
+            if !cache.insert(id) {
+                break;
+            }
+            locked = halo1_decal_locks(rng.step());
+            cache.lock(id, locked);
+            cache_id = Some(id);
+        }
+        // E.4.8: calls 4–7 (`lifetime`, `decay time`, intensity, colour).
+        let lifetime = rng.real(definition.lifetime.0, definition.lifetime.1);
+        let decay = rng.real(definition.decay_time.0, definition.decay_time.1);
         let i_t = rng.real(definition.intensity.0, definition.intensity.1);
         let c_t = rng.real(0.0, 1.0);
         let rgb = rgb_colors_interpolate(definition.interpolate_in_hsv, definition.more_colors, definition.color_lower, definition.color_upper, c_t);
@@ -917,10 +1055,10 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
         let alpha = !((255 * a + 127) >> 8) as u8;
         let byte = |v: f32| ((v * 255.0) as i32 & 0xFF) as u8;
         out.push(Halo1DecalMesh {
-            runtime_decal: index,
-            scenario_decal: rd.scenario_decal,
+            runtime_decal: ids.runtime_decal,
+            scenario_decal: ids.scenario_decal,
             definition: definition.tag.clone(),
-            bsp: rd.bsp,
+            bsp: ids.bsp,
             cluster,
             layer: definition.layer,
             blend_function: definition.blend_function,
@@ -934,6 +1072,12 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
             against_polygon,
             wrapped_polygons: geometry.polygons.len() - primary_polygons,
             radius,
+            intensity: a as u8,
+            lifetime,
+            decay,
+            pages,
+            cache_id,
+            locked,
         });
         // The chain.
         let inherit = definition.geometry_inherited_by_next;

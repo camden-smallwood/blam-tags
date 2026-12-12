@@ -715,7 +715,7 @@ pub fn instance_imposters_load(p: &mut dyn TagProvider, level: &Level) -> LevelI
     let Some(rules) = out.rules else { return out };
     for bsp in &level.bsps {
         let Some(sbsp_ref) = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|b| b.structure.clone()) else { continue };
-        let sbsp = match p.read_tag(&sbsp_ref.group, &sbsp_ref.path) {
+        let sbsp = match p.read_tag_shared(&sbsp_ref.group, &sbsp_ref.path) {
             Ok(t) => t,
             Err(e) => {
                 out.warnings.push(format!("{}: {e}", sbsp_ref.path));
@@ -734,7 +734,7 @@ pub fn instance_imposters_load(p: &mut dyn TagProvider, level: &Level) -> LevelI
             out.warnings.push(format!("BSP {}: no instance groups, no imposters built", bsp.index));
             continue;
         }
-        let iimz = match p.read_tag(&iimz_ref.group, &iimz_ref.path) {
+        let iimz = match p.read_tag_shared(&iimz_ref.group, &iimz_ref.path) {
             Ok(t) => t,
             Err(e) => {
                 out.warnings.push(format!("{}: {e}", iimz_ref.path));

@@ -125,7 +125,7 @@ pub fn level_machines(level: &Level, p: &mut dyn TagProvider) -> (Vec<LevelMachi
             continue;
         }
         let door = match (&placement.definition, reads_type) {
-            (Some(def), true) => *doors.entry((def.group.clone(), def.path.to_ascii_lowercase())).or_insert_with(|| match p.read_tag(&def.group, &def.path) {
+            (Some(def), true) => *doors.entry((def.group.clone(), def.path.to_ascii_lowercase())).or_insert_with(|| match p.read_tag_shared(&def.group, &def.path) {
                 Ok(tag) => machine_definition_blocks_portals(tag.root(), family),
                 Err(e) => {
                     warnings.push(format!("machine {}: {e:?}", def.path));

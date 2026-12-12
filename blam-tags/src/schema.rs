@@ -1339,6 +1339,7 @@ fn build_layout_from_schema(
         struct_version_table,
         tmpl_holes: Vec::new(),
         has_versioned_structs,
+        name_index: Default::default(),
     };
     result.header = result.counted_header();
 

@@ -310,6 +310,10 @@ pub enum Halo2LightSource {
     Scenario(usize),
     /// Object `object`'s attachment `attachment`.
     Object { object: usize, attachment: usize },
+    /// Light `light` an effect running on object `object` makes
+    /// (`effect_generate_part` → `sub_A861F0`, MCC halo2_mcc_tool), attached
+    /// to the object unless its part is made unattached.
+    Effect { object: usize, light: usize, attached: bool },
 }
 
 /// A scenario light placed (`light_new_from_scenario`): at the placement's

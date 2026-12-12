@@ -1028,7 +1028,7 @@ pub fn read_subjects(root: TagStruct<'_>, game: GameId) -> SubjectTable {
 pub fn read_subjects_merged(p: &mut dyn TagProvider, path: &str) -> Result<SubjectTable, ScenarioError> {
     let game = p.game();
     let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
-    let root_tag = p.read_tag("scenario", path)?;
+    let root_tag = p.read_tag_shared("scenario", path)?;
     let root = root_tag.root();
     let root_layer = Layer { root, source: PlacementSource::Scenario, kind: LayerKind::Root };
     let mut merges = MergeLog::default();
@@ -1817,7 +1817,7 @@ mod tests {
             let mut defaulted = 0;
             let mut read = 0;
             for path in &paths {
-                let tag = match k.read_tag("scenario", path) {
+                let tag = match k.read_tag_shared("scenario", path) {
                     Ok(tag) => tag,
                     Err(e) => {
                         failures.push(format!("{}: {path}: {e}", game.as_str()));
@@ -1852,7 +1852,7 @@ mod tests {
         let mut ran = 0;
         if let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) {
             let path = "levels\\multi\\guardian\\guardian";
-            let tag = k.read_tag("scenario", path).expect("guardian");
+            let tag = k.read_tag_shared("scenario", path).expect("guardian");
             let defs_tag = schema(GameId::Halo3, "scenario").expect("halo3 scenario.json");
             let defs = defs_tag.definitions().root_struct();
             let scenery = *row(GameId::Halo3, SubjectBlockId::Object(ObjectType::Scenery)).expect("scenery row");
@@ -1888,7 +1888,7 @@ mod tests {
             let defs = defs_tag.definitions().root_struct();
             let arg = *row(GameId::Halo3Odst, SubjectBlockId::Object(ObjectType::ArgDevice)).expect("arg device row");
             let old = scenarios(k.tags()).into_iter().find_map(|p| {
-                let tag = k.read_tag("scenario", &p).ok()?;
+                let tag = k.read_tag_shared("scenario", &p).ok()?;
                 layout_paths(&arg, tag.definitions().root_struct()).absent.contains(&"arg devices".to_owned()).then_some((p, tag))
             });
             let (path, tag) = old.expect("an ODST kit scenario in a layout before arg devices");
@@ -1976,7 +1976,7 @@ mod tests {
 
     /// The direct read: the scenario tag's own block, by its length.
     fn direct_count(k: &mut KitFolder, path: &str, block: &str) -> usize {
-        let tag = k.read_tag("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let tag = k.read_tag_shared("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
         tag.root().field_path(block).and_then(|f| f.as_block()).map_or(0, |b| b.len())
     }
 
@@ -1994,7 +1994,7 @@ mod tests {
         for (var, game, paths) in levels {
             let Some(mut k) = kit(var, game) else { continue };
             for path in paths {
-                if k.read_tag("scenario", path).is_err() {
+                if k.read_tag_shared("scenario", path).is_err() {
                     eprintln!("{}: {path}: not in this kit", game.as_str());
                     continue;
                 }
@@ -2031,7 +2031,7 @@ mod tests {
             // riverworld's inline scenery is 143 and crates 82; the scenery
             // resource holds 142 and 102 and wins (2-h3 §1.8).
             let path = "levels\\multi\\riverworld\\riverworld";
-            let tag = k.read_tag("scenario", path).expect("riverworld");
+            let tag = k.read_tag_shared("scenario", path).expect("riverworld");
             let document = read_subjects(tag.root(), GameId::Halo3);
             let merged = read_subjects_merged(&mut k, path).expect("riverworld merged");
             let scenery = SubjectBlockId::Object(ObjectType::Scenery);

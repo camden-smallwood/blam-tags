@@ -522,7 +522,7 @@ impl From<TagLoadError> for ScenarioError {
 pub fn scenario_load(p: &mut dyn TagProvider, path: &str) -> Result<ScenarioModel, ScenarioError> {
     let game = p.game();
     let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
-    let root_tag = p.read_tag("scenario", path)?;
+    let root_tag = p.read_tag_shared("scenario", path)?;
     let root = root_tag.root();
     let mut b = Builder::new(game, family, path);
     b.read_root_tables(root);

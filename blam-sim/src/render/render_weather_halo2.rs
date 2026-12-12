@@ -366,7 +366,7 @@ impl WeatherSystem {
 
 /// The `weather_system` tag `r`.
 pub fn halo2_weather_system_load(p: &mut dyn TagProvider, r: &TagRef) -> Result<WeatherSystem, String> {
-    let tag = p.read_tag("weather_system", &r.path).map_err(|e| format!("weather system {}: {e}", r.path))?;
+    let tag = p.read_tag_shared("weather_system", &r.path).map_err(|e| format!("weather system {}: {e}", r.path))?;
     Ok(WeatherSystem::from_tag(r, &tag.root()))
 }
 

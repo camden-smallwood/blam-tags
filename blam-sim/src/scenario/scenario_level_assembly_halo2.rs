@@ -157,7 +157,7 @@ pub fn halo2_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     let mut model = level.scenario.clone();
     for b in &level.bsps {
         let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.structure.clone()) else { continue };
-        let tag = match p.read_tag(&r.group, &r.path) {
+        let tag = match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => t,
             Err(e) => {
                 out.warnings.push(format!("bsp {} {}: {e}", b.index, r.path));
@@ -199,7 +199,7 @@ pub fn halo2_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     let decorator_resource = level.scenario.merges.sources.iter().find(|s| s.group == DECORATORS_RESOURCE).map(|s| s.path.clone());
     let mut planar_refs = Vec::new();
     let mut cluster_fog: Vec<ClusterFogData> = Vec::new();
-    match p.read_tag("scenario", &level.scenario.path) {
+    match p.read_tag_shared("scenario", &level.scenario.path) {
         Ok(t) => {
             let root = t.root();
             out.fog.always_draw_sky = root.read_flag_names("flags").unwrap_or_default().iter().any(|(_, n)| n.to_ascii_lowercase().starts_with("always draw sky"));
@@ -219,7 +219,7 @@ pub fn halo2_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
         Err(e) => out.warnings.push(format!("scenario {}: {e}", level.scenario.path)),
     }
     if let Some(path) = &cluster_resource {
-        match p.read_tag(CLUSTER_DATA_RESOURCE, path) {
+        match p.read_tag_shared(CLUSTER_DATA_RESOURCE, path) {
             Ok(t) => {
                 out.fog.palette = read_fog_palette(&t.root());
                 cluster_fog = read_cluster_fog_data(&t.root());
@@ -239,7 +239,7 @@ pub fn halo2_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     if options.decorators
         && let Some(path) = &decorator_resource
     {
-        match p.read_tag(DECORATORS_RESOURCE, path) {
+        match p.read_tag_shared(DECORATORS_RESOURCE, path) {
             Ok(t) => out.decorators = Halo2Decorators::read(&t.root(), "decorator", "decorator palette", path),
             Err(e) => out.warnings.push(format!("{DECORATORS_RESOURCE} {path}: {e}")),
         }
@@ -252,7 +252,7 @@ pub fn halo2_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
         .into_iter()
         .map(|r| {
             let r = r?;
-            match p.read_tag(&r.group, &r.path) {
+            match p.read_tag_shared(&r.group, &r.path) {
                 Ok(t) => Some(PlanarFog::from_tag(&r, &t.root())),
                 Err(e) => {
                     out.warnings.push(format!("planar fog {}: {e}", r.path));
@@ -267,7 +267,7 @@ pub fn halo2_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
         .iter()
         .map(|s| {
             let r = s.sky.as_ref()?;
-            match p.read_tag(&r.group, &r.path) {
+            match p.read_tag_shared(&r.group, &r.path) {
                 Ok(t) => Some(Halo2Sky::from_tag(r, &t.root())),
                 Err(e) => {
                     out.warnings.push(format!("sky {}: {e}", r.path));

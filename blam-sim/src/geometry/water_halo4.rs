@@ -249,7 +249,7 @@ pub fn halo4_water_parts_read(root: TagStruct<'_>, geometry: &str, mesh_owner_cl
 /// `GetMaterialIsWater` (M `sub_1408AAEE0`) for the `material` at `path`:
 /// its `material shader`'s flags hold `is_water`.
 pub fn halo4_material_is_water(p: &mut dyn TagProvider, material: &TagRef, warnings: &mut Vec<String>) -> bool {
-    let shader = match p.read_tag(&material.group, &material.path) {
+    let shader = match p.read_tag_shared(&material.group, &material.path) {
         Ok(t) => tag_ref_field(&t.root(), "material shader"),
         Err(e) => {
             warnings.push(format!("water material {}: {e}", material.path));
@@ -257,7 +257,7 @@ pub fn halo4_material_is_water(p: &mut dyn TagProvider, material: &TagRef, warni
         }
     };
     let Some(shader) = shader else { return false };
-    match p.read_tag(&shader.group, &shader.path) {
+    match p.read_tag_shared(&shader.group, &shader.path) {
         Ok(t) => has_flag(&t.root(), "flags", "is_water"),
         Err(e) => {
             warnings.push(format!("material shader {}: {e}", shader.path));
@@ -269,7 +269,7 @@ pub fn halo4_material_is_water(p: &mut dyn TagProvider, material: &TagRef, warni
 /// The `Lbsp` reference of scenario BSP `bsp` from the scenario's `sLdT`.
 fn lightmap_bsp_ref(p: &mut dyn TagProvider, level: &Level, bsp: BspIndex, warnings: &mut Vec<String>) -> Option<TagRef> {
     let sldt = level.scenario.lightmap.as_ref()?;
-    match p.read_tag(&sldt.group, &sldt.path) {
+    match p.read_tag_shared(&sldt.group, &sldt.path) {
         Ok(t) => {
             let root = t.root();
             let refs = root.field("lightmap BSP references").and_then(|f| f.as_block())?;
@@ -313,7 +313,7 @@ pub fn halo4_water_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut V
             warnings.push(format!("BSP {}: water parts but no geometry tag to read them from", b.index));
             continue;
         };
-        let tag = match p.read_tag(&r.group, &r.path) {
+        let tag = match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!("water {}: {e}", r.path));

@@ -42,6 +42,23 @@
 //!   OR the stored value (Reach) or the origin BSP (H4 origin policy); a
 //!   child takes its ultimate parent's OR its own manual flags.
 //!
+//!   Reach, read in MCC Sapien (ZONE-OBJ): the zone-set pass (S
+//!   `0x1410970B0`) creates a placement when `can attach to bsp flags`
+//!   meets the active BSPs (on a switch, the BSPs not active before), `not
+//!   automatically` is clear and it is not placed globally (S `0x14109A8E0`:
+//!   `startup`, not `not automatically`, and in the game not `pvs bound`).
+//!   No position test follows (S `0x141086920` → `0x141096AD0` is the game
+//!   engine's filter only). The flags come from the attach pass for each
+//!   BSP not yet attached (S `0x14109B1A0`, from `object_placement_attach bsp
+//!   %d` S `0x141096CB0`): with the runtime policy's bits — `1 << origin bsp
+//!   index` for a `default` type that does not follow the object, `manual
+//!   bsp flags` for manual policy, none otherwise — manual policy takes those
+//!   bits alone, every other placement those bits OR its stored value OR the
+//!   loaded BSPs holding its starting bounding sphere; a child takes its
+//!   ultimate parent's flags OR its own policy bits. So a placement whose
+//!   bits name only BSPs outside the zone set is not created, and one whose
+//!   stored bits name a loaded BSP is, wherever its position lies.
+//!
 //! Every family: a name already held by a created object skips the
 //! placement (`object_new_from_scenario_internal`, H3 G `0x18034B294`).
 
@@ -394,14 +411,17 @@ fn reach_bsps(family: LevelFamily, p: &Placement, active: BspMask, o: &CreationO
         return None;
     }
     let attach = match parent {
+        // Reach: the parent's OR the child's policy bits (S `0x14109B1A0`).
+        Some(parent) if family == LevelFamily::Reach => BspMask(parent.0 | policy_bits(p).0),
         Some(parent) => BspMask(parent.0 | p.manual_bsps.0),
         None => match p.bsp_policy {
             BspPolicy::ManualBspPlacement => p.manual_bsps,
             _ => {
                 let geometric = position_bits(p, active, q);
                 let extra = if family == LevelFamily::Reach {
-                    // Reach keeps the stored value (X `0x82BD7F70`).
-                    BspMask(p.stored_can_attach.0 | p.manual_bsps.0)
+                    // Reach keeps the stored value and adds the runtime
+                    // policy's bits (S `0x14109B1A0`; X `0x82BD7F70`).
+                    BspMask(p.stored_can_attach.0 | policy_bits(p).0)
                 } else {
                     // Halo 4: the origin BSP for an origin-policy type.
                     policy_bits(p)
@@ -477,8 +497,9 @@ fn device_position(m: &ScenarioModel, p: &Placement) -> Option<f32> {
 /// Reach and Halo 4 recompute the same flags at zone activation
 /// (`scenario_object_update_can_place_flags*`, Reach X `0x82BD7F70`, H4 M
 /// `0x140E2CA30`): manual policy → the manual flags; otherwise the stored
-/// value (Reach) or the origin BSP (Halo 4) OR the geometric BSPs; a child
-/// takes its ultimate parent's OR its manual flags. Their skies keep a
+/// value and the policy's bits (Reach, S `0x14109B1A0`) or the origin BSP
+/// (Halo 4) OR the geometric BSPs; a child takes its ultimate parent's OR
+/// its policy bits (Reach) or manual flags (Halo 4). Their skies keep a
 /// stored mask and take step 1 only where none is stored `[inferred: the
 /// tools' fill read in Halo 3 only]`. Halo CE and Halo 2 have no such flags.
 pub fn object_placement_attach(m: &mut ScenarioModel, mask: BspMask, cluster_skies: &[(BspIndex, Vec<Option<i16>>)], q: &dyn BspPointQuery) {
@@ -509,7 +530,7 @@ pub fn object_placement_attach(m: &mut ScenarioModel, mask: BspMask, cluster_ski
             _ => match p.bsp_policy {
                 BspPolicy::ManualBspPlacement => p.manual_bsps,
                 _ => {
-                    let extra = if family == LevelFamily::Reach { BspMask(p.stored_can_attach.0 | p.manual_bsps.0) } else { policy_bits(p) };
+                    let extra = if family == LevelFamily::Reach { BspMask(p.stored_can_attach.0 | policy_bits(p).0) } else { policy_bits(p) };
                     BspMask(position_bits(p, mask, q).0 | extra.0)
                 }
             },
@@ -521,7 +542,7 @@ pub fn object_placement_attach(m: &mut ScenarioModel, mask: BspMask, cluster_ski
         let Some(parent) = m.placements[i].parent.as_ref().map(|r| r.name) else { continue };
         let inherited = parent_flags(m, parent, 0);
         let p = &m.placements[i];
-        let own = if family == LevelFamily::Halo3 { policy_bits(p) } else { p.manual_bsps };
+        let own = if matches!(family, LevelFamily::Halo3 | LevelFamily::Reach) { policy_bits(p) } else { p.manual_bsps };
         m.placements[i].stored_can_attach = BspMask(own.0 | inherited.0);
     }
 }
@@ -633,6 +654,51 @@ mod tests {
         let o = CreationOptions::default();
         assert_eq!(reach_bsps(LevelFamily::Reach, &p, BspMask::single(0), &o, &InBsp(0), None), None);
         assert!(halo3_bsps(&p, BspMask::single(0), &o, &InBsp(0), None).is_some());
+    }
+
+    /// Reach's zone-set pass (S `0x1410970B0`): created only when the flags
+    /// meet the active BSPs, whatever the position.
+    #[test]
+    fn reach_placement_of_an_unloaded_bsp_is_not_created() {
+        let o = CreationOptions::default();
+        // Stored flags naming BSP 1 only; the zone set loads BSPs 0 and 3.
+        let active = BspMask::single(0).with(3);
+        let mut p = placement(ObjectType::EffectScenery);
+        p.bsp_policy = BspPolicy::AlwaysPlaced;
+        p.stored_can_attach = BspMask::single(1);
+        assert_eq!(reach_bsps(LevelFamily::Reach, &p, active, &o, &InBsp(1), None), None);
+        // Manual policy naming an unloaded BSP, its position in a loaded one.
+        let mut m = placement(ObjectType::Scenery);
+        m.bsp_policy = BspPolicy::ManualBspPlacement;
+        m.manual_bsps = BspMask::single(1);
+        assert_eq!(reach_bsps(LevelFamily::Reach, &m, active, &o, &InBsp(0), None), None);
+        // The control: the same placements with a loaded BSP's bit.
+        p.stored_can_attach = BspMask::single(3);
+        assert_eq!(reach_bsps(LevelFamily::Reach, &p, active, &o, &InBsp(1), None), Some(BspMask::single(3)));
+        m.manual_bsps = BspMask::single(0);
+        assert_eq!(reach_bsps(LevelFamily::Reach, &m, active, &o, &InBsp(1), None), Some(BspMask::single(0)));
+    }
+
+    /// Reach's attach pass (S `0x14109B1A0`) adds the runtime policy's bits:
+    /// a `default` static type its origin BSP; neither a type that follows
+    /// the object nor `always placed` takes its `manual bsp flags`.
+    #[test]
+    fn reach_policy_bits_are_the_origin_bsp_not_the_manual_flags() {
+        let o = CreationOptions::default();
+        let active = BspMask::single(2);
+        // Position in no loaded BSP (InBsp(7)), nothing stored.
+        let mut s = placement(ObjectType::Scenery);
+        s.origin_bsp = Some(2);
+        assert_eq!(reach_bsps(LevelFamily::Reach, &s, active, &o, &InBsp(7), None), Some(BspMask::single(2)));
+        // The disagreeing cases: a crate follows the object, so its origin
+        // BSP adds nothing; `always placed` with manual flags adds nothing.
+        let mut c = placement(ObjectType::Crate);
+        c.origin_bsp = Some(2);
+        assert_eq!(reach_bsps(LevelFamily::Reach, &c, active, &o, &InBsp(7), None), None);
+        let mut a = placement(ObjectType::Scenery);
+        a.bsp_policy = BspPolicy::AlwaysPlaced;
+        a.manual_bsps = BspMask::single(2);
+        assert_eq!(reach_bsps(LevelFamily::Reach, &a, active, &o, &InBsp(7), None), None);
     }
 
     #[test]

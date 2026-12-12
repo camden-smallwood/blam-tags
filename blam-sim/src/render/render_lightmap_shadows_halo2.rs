@@ -15,7 +15,10 @@
 //!    and it is a biped or a vehicle (`never` casts nothing); a creature
 //!    draws a blob instead (not ported). Its alpha is its shadow fade
 //!    ([`halo2_shadow_fade`], `render_object_compute_fade` M `0x6BFB90`)
-//!    × its lighting record's `shadow opacity`; ≤ 0.09 casts nothing.
+//!    × its lighting record's `shadow opacity`; ≤ 0.09 casts nothing. A
+//!    killed biped's alpha is instead its time since it last moved
+//!    ([`halo2_dead_biped_shadow_alpha`]): a body placed `dead` in a level
+//!    at rest casts nothing ([`halo2_casts_at_rest`]).
 //! 2. **The light** ([`Halo2LightmapShadow::new`]): the static fake light
 //!    `M 0xE9C8E0` (projective, field of view 0.005556 as stored, height
 //!    scale 1, falloff geometry 1, no gel) aimed down the record's `shadow
@@ -39,11 +42,18 @@
 //!    render layer 11 (`shadow_apply_combined` implementation 4) over the
 //!    receivers, multiplied in.
 //!
-//! The per-window tracker (`render_shadow_tracker_limit(…, 4, 0.005)`)
-//! keeps at most four casters at full strength and fades the rest over
-//! frames; a still view takes its settled state ([`halo2_shadow_strengths`]:
-//! the four largest on screen at 1, the rest 0) `[inferred: the ordering
-//! key is the collect's projected size]`.
+//! The per-window tracker (`render_shadow_tracker_update` M `0x6DEE90`,
+//! `render_shadow_tracker_limit(…, 4, 0.005)` M `0x6DF410`) takes the
+//! collect's casters (the window's visible objects in order, at most 32),
+//! puts the player's own first, sorts the rest by projected size
+//! ([`halo2_shadow_projected_size`], `sub_6A92D0`, largest first; mode 2 of
+//! `sub_6E07A0`) and keeps the first four. A caster new to the tracker
+//! starts at its full alpha; one ranked past four fades out with a speed
+//! growing 0.005 a frame (gone in about 20 frames), one ranked back in
+//! fades in alike; one no longer collected is dropped at once
+//! ([`Halo2ShadowTracker`]). A still view takes its settled state
+//! ([`Halo2ShadowTracker::settle`], [`halo2_shadow_strengths`]: the four
+//! largest at their alpha, the rest 0).
 
 use std::collections::HashMap;
 
@@ -172,6 +182,33 @@ pub fn halo2_shadow_castings_load(p: &mut dyn TagProvider, level: &Level, warnin
         .collect()
 }
 
+/// How long a killed biped's shadow stands at full after it last moved, in
+/// seconds; it is gone one second later (`render_object_get_lightmap_
+/// shadow_alpha` M `0x6B66A0`, the constant M `0xBACA30`).
+pub const HALO2_DEAD_BIPED_SHADOW_HOLD: f32 = 2.0;
+
+/// A killed biped's shadow alpha `seconds` after it last moved
+/// (`render_object_get_lightmap_shadow_alpha` M `0x6B66A0`): for an object
+/// of type 0 (biped) whose `+0x10A` bit 2 is set (`object_kill`, damage.cpp
+/// M `0x899670`, which `unit_place` M `0x88AE70` calls for a placement
+/// flagged `dead`), the alpha is `clamp01(1 − (t − 2))`, t = (game time −
+/// `+0xBC`) in seconds; the biped update (bipeds.cpp M `0x8B5240`) sets
+/// `+0xBC` to the game time on every tick the object is not at rest. So a
+/// dead body casts for two seconds after it settles, fades over the third,
+/// and casts nothing after. Vehicles and live bipeds are untouched.
+pub fn halo2_dead_biped_shadow_alpha(seconds: f32) -> f32 {
+    (1.0 - (seconds - HALO2_DEAD_BIPED_SHADOW_HOLD)).clamp(0.0, 1.0)
+}
+
+/// Whether a placement casts in a level at rest (the preview's: every
+/// object has lain still for longer than any shadow lasts): its mode
+/// casts ([`LightmapShadowMode::casts`]) and it is not a biped placed
+/// `dead` ([`halo2_dead_biped_shadow_alpha`] at rest is 0).
+pub fn halo2_casts_at_rest(mode: LightmapShadowMode, group: &str, has_parent: bool, dead: bool) -> bool {
+    let dead_biped = dead && group.eq_ignore_ascii_case("biped");
+    mode.casts(casts_by_default(group), has_parent) && !(dead_biped && halo2_dead_biped_shadow_alpha(f32::INFINITY) <= 0.0)
+}
+
 /// Whether a definition group is a unit that casts by default (object types
 /// 0 biped and 1 vehicle).
 pub fn casts_by_default(group: &str) -> bool {
@@ -214,6 +251,15 @@ pub fn halo2_lightmap_shadow_alpha(fade: f32, opacity: f32) -> Option<f32> {
     (opacity > 0.0 && alpha > HALO2_SHADOW_ALPHA_CUT).then_some(alpha)
 }
 
+/// The tracker's ordering key for a caster of bounding `radius` whose
+/// centre lies `depth` along the view direction (`sub_6A92D0`: `2·r·k /
+/// max(|depth|, 0.1)`, k the projection's pixel scale, the same for every
+/// caster of a view and dropped here). The view depth, not the distance:
+/// two casters the same distance away rank by how far ahead they lie.
+pub fn halo2_shadow_projected_size(radius: f32, depth: f32) -> f32 {
+    radius / depth.abs().max(0.1)
+}
+
 /// The settled tracker: of the casters' on-screen sizes (in collect order,
 /// at most [`HALO2_SHADOW_COLLECT`] taken), the
 /// [`HALO2_SHADOW_FULL_STRENGTH`] largest at 1, the rest 0.
@@ -226,6 +272,136 @@ pub fn halo2_shadow_strengths(sizes: &[f32]) -> Vec<f32> {
         out[i] = 1.0;
     }
     out
+}
+
+/// The tracker's fade acceleration a frame (`render_shadow_tracker_limit`'s
+/// last argument, 0.005 at the collect's call).
+pub const HALO2_SHADOW_TRACKER_STEP: f32 = 0.005;
+/// Frames a second the tracker steps at `[inferred: it steps once a drawn
+/// frame; taken at the game's 30 Hz tick]`.
+pub const HALO2_SHADOW_TRACKER_RATE: f32 = 30.0;
+/// The most limit frames [`Halo2ShadowTracker::settle`] runs (a fade from 1
+/// takes 20).
+const SETTLE_FRAMES: usize = 256;
+
+/// One caster the collect hands the tracker: its key (any id stable from
+/// frame to frame), its alpha (fade × opacity) and its projected size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Halo2ShadowCandidate {
+    pub key: usize,
+    pub alpha: f32,
+    pub size: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TrackedShadow {
+    candidate: Halo2ShadowCandidate,
+    /// The alpha drawn (`+24`) and its fade speed (`+20`).
+    strength: f32,
+    velocity: f32,
+}
+
+/// The per-window shadow tracker (`render_shadow_tracker_update` M
+/// `0x6DEE90`, `render_shadow_tracker_limit` M `0x6DF410` with limit 4 and
+/// step 0.005; module doc). Each frame [`Self::update`] matches the
+/// collect's casters by key: a known one takes the new alpha and size and
+/// keeps its strength and speed, a new one joins at full strength (its
+/// alpha) and speed 0, one not collected is dropped (the last entry takes
+/// its place); then [`Self::limit`] sorts by size (largest first, ties
+/// keep their order) and, past the first four, speeds the fade out by the
+/// step (speed −= 0.005, strength += speed, clamped to 0..alpha; at
+/// strength 0 the speed resets), and within the first four, below its
+/// alpha, speeds the fade in alike (at or above it the speed resets and
+/// the strength stays).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Halo2ShadowTracker {
+    entries: Vec<TrackedShadow>,
+}
+
+impl Halo2ShadowTracker {
+    /// `render_shadow_tracker_update`: at most [`HALO2_SHADOW_COLLECT`]
+    /// casters taken.
+    pub fn update(&mut self, collected: &[Halo2ShadowCandidate]) {
+        let collected = &collected[..collected.len().min(HALO2_SHADOW_COLLECT)];
+        let mut matched = vec![false; collected.len()];
+        let mut kept = vec![false; self.entries.len()];
+        for (e, entry) in self.entries.iter_mut().enumerate() {
+            if let Some(k) = collected.iter().position(|c| c.key == entry.candidate.key) {
+                entry.candidate = collected[k];
+                matched[k] = true;
+                kept[e] = true;
+            }
+        }
+        let mut e = 0;
+        while e < self.entries.len() {
+            if kept[e] {
+                e += 1;
+            } else {
+                self.entries.swap_remove(e);
+                kept.swap_remove(e);
+            }
+        }
+        for (k, candidate) in collected.iter().enumerate() {
+            if !matched[k] && self.entries.len() < HALO2_SHADOW_COLLECT {
+                self.entries.push(TrackedShadow { candidate: *candidate, strength: candidate.alpha, velocity: 0.0 });
+            }
+        }
+    }
+
+    /// `render_shadow_tracker_limit(…, 4, 0.005)`: one frame.
+    pub fn limit(&mut self) {
+        // `sub_6E07A0` mode 2: an exchange sort, largest size first, ties
+        // in place (a stable sort orders alike).
+        self.entries.sort_by(|a, b| b.candidate.size.total_cmp(&a.candidate.size));
+        let step = HALO2_SHADOW_TRACKER_STEP;
+        for (rank, entry) in self.entries.iter_mut().enumerate() {
+            let alpha = entry.candidate.alpha;
+            if rank >= HALO2_SHADOW_FULL_STRENGTH {
+                if entry.strength <= 0.0 {
+                    entry.velocity = 0.0;
+                    continue;
+                }
+                entry.velocity -= step;
+            } else {
+                if alpha <= entry.strength {
+                    entry.velocity = 0.0;
+                    continue;
+                }
+                entry.velocity += step;
+            }
+            entry.strength = (entry.strength + entry.velocity).max(0.0).min(alpha);
+        }
+    }
+
+    /// The settled state for `collected`: updated, then limited until no
+    /// fade moves (a still view's picture).
+    pub fn settle(&mut self, collected: &[Halo2ShadowCandidate]) {
+        self.update(collected);
+        for _ in 0..SETTLE_FRAMES {
+            let before = self.clone();
+            self.limit();
+            if *self == before {
+                break;
+            }
+        }
+    }
+
+    /// Each tracked key's drawn alpha.
+    pub fn strengths(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
+        self.entries.iter().map(|e| (e.candidate.key, e.strength))
+    }
+
+    /// Whether a fade is under way (a live view keeps drawing).
+    pub fn fading(&self) -> bool {
+        self.entries.iter().any(|e| e.velocity != 0.0)
+    }
+}
+
+/// The tracker frames between level times `from` and `to` (seconds) at
+/// [`HALO2_SHADOW_TRACKER_RATE`]: whole frames crossed, none going back.
+pub fn halo2_shadow_tracker_frames(from: f32, to: f32) -> usize {
+    let frame = |t: f32| (t.max(0.0) * HALO2_SHADOW_TRACKER_RATE).floor() as i64;
+    (frame(to) - frame(from)).max(0) as usize
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -477,5 +653,100 @@ mod tests {
         assert_eq!(halo2_lightmap_shadow_alpha(0.5, 0.5), Some(0.25));
         let k = halo2_shadow_blur_kernel(1, 256);
         assert!(near(k[2][0], 0.75 / 256.0, 1e-9) && k[0][2] == 0.25 && k[0][3] == 0.5);
+    }
+
+    /// A killed biped casts for two seconds after it last moved, fades over
+    /// the third, then casts nothing; at rest a dead biped does not cast.
+    /// The controls: a live biped and a dead vehicle (the rule is bipeds'
+    /// only) still cast at rest.
+    /// The ordering key divides by the view depth (floored at 0.1), not the
+    /// distance: a caster off to the side at the same distance ranks larger
+    /// (the control: on the axis, depth and distance agree).
+    #[test]
+    fn the_ordering_key_is_the_view_depth() {
+        assert_eq!(halo2_shadow_projected_size(0.5, 5.0), 0.1);
+        assert_eq!(halo2_shadow_projected_size(0.5, -5.0), 0.1);
+        assert_eq!(halo2_shadow_projected_size(0.5, 0.0), 5.0);
+        // Distance 5 both, one ahead (depth 5), one 60° off (depth 2.5).
+        assert!(halo2_shadow_projected_size(0.5, 2.5) > halo2_shadow_projected_size(0.5, 5.0));
+    }
+
+    fn candidates(sizes: &[f32]) -> Vec<Halo2ShadowCandidate> {
+        sizes.iter().enumerate().map(|(key, &size)| Halo2ShadowCandidate { key, alpha: 1.0, size }).collect()
+    }
+
+    fn strength_of(t: &Halo2ShadowTracker, key: usize) -> Option<f32> {
+        t.strengths().find(|&(k, _)| k == key).map(|(_, s)| s)
+    }
+
+    /// The tracker: five casters join at full strength; the fifth largest
+    /// fades out with a growing speed (1 − 0.005·n(n+1)/2: 0.895 after 6
+    /// frames, gone in 20) while the four stay at 1; settled, it matches
+    /// [`halo2_shadow_strengths`]. Ranked back in, it fades in alike (0.015
+    /// after 2 frames, full by the 20th) while the newly fifth fades out. A
+    /// caster no longer collected is dropped at once and a new one joins
+    /// at full. The control: with four casters nothing fades.
+    #[test]
+    fn the_tracker_fades_casters_past_four() {
+        let mut t = Halo2ShadowTracker::default();
+        let five = candidates(&[5.0, 4.0, 3.0, 2.0, 1.0]);
+        t.update(&five);
+        assert!((0..5).all(|k| strength_of(&t, k) == Some(1.0)), "new casters join at full");
+        for _ in 0..6 {
+            t.limit();
+        }
+        assert!(near(strength_of(&t, 4).unwrap(), 1.0 - 0.005 * 21.0, 1e-5), "{:?}", strength_of(&t, 4));
+        assert!((0..4).all(|k| strength_of(&t, k) == Some(1.0)));
+        assert!(t.fading());
+        for _ in 0..14 {
+            t.limit();
+        }
+        assert_eq!(strength_of(&t, 4), Some(0.0), "gone after 20 frames");
+        let mut settled = Halo2ShadowTracker::default();
+        settled.settle(&five);
+        let want = halo2_shadow_strengths(&[5.0, 4.0, 3.0, 2.0, 1.0]);
+        assert!((0..5).all(|k| strength_of(&settled, k) == Some(want[k])));
+        assert!(!settled.fading());
+        // Caster 4 now the largest: it fades in, caster 3 fades out.
+        let swapped = candidates(&[5.0, 4.0, 3.0, 2.0, 6.0]);
+        t.update(&swapped);
+        t.limit();
+        t.limit();
+        assert!(near(strength_of(&t, 4).unwrap(), 0.015, 1e-6), "{:?}", strength_of(&t, 4));
+        assert!(near(strength_of(&t, 3).unwrap(), 0.985, 1e-6));
+        for _ in 0..18 {
+            t.limit();
+        }
+        assert_eq!(strength_of(&t, 4), Some(1.0));
+        assert_eq!(strength_of(&t, 3), Some(0.0));
+        // Dropped at once; a new one at full.
+        t.update(&[swapped[0], swapped[1], Halo2ShadowCandidate { key: 9, alpha: 0.8, size: 0.5 }]);
+        assert_eq!(strength_of(&t, 4), None);
+        assert_eq!(strength_of(&t, 9), Some(0.8));
+        // The control: four casters, nothing fades.
+        let mut four = Halo2ShadowTracker::default();
+        four.update(&candidates(&[4.0, 3.0, 2.0, 1.0]));
+        for _ in 0..30 {
+            four.limit();
+        }
+        assert!((0..4).all(|k| strength_of(&four, k) == Some(1.0)));
+        assert!(!four.fading());
+        assert_eq!(halo2_shadow_tracker_frames(0.0, 0.1), 3);
+        assert_eq!(halo2_shadow_tracker_frames(0.1, 0.1), 0);
+        assert_eq!(halo2_shadow_tracker_frames(0.5, 0.1), 0, "never back");
+    }
+
+    #[test]
+    fn a_dead_biped_at_rest_casts_nothing() {
+        assert_eq!(halo2_dead_biped_shadow_alpha(0.0), 1.0);
+        assert_eq!(halo2_dead_biped_shadow_alpha(2.0), 1.0);
+        assert!(near(halo2_dead_biped_shadow_alpha(2.5), 0.5, 1e-6));
+        assert_eq!(halo2_dead_biped_shadow_alpha(3.0), 0.0);
+        assert_eq!(halo2_dead_biped_shadow_alpha(f32::INFINITY), 0.0);
+        assert!(!halo2_casts_at_rest(LightmapShadowMode::Default, "biped", false, true));
+        assert!(!halo2_casts_at_rest(LightmapShadowMode::Always, "biped", false, true));
+        assert!(halo2_casts_at_rest(LightmapShadowMode::Default, "biped", false, false), "the control: a live biped casts");
+        assert!(halo2_casts_at_rest(LightmapShadowMode::Default, "vehicle", false, true), "the control: a dead vehicle casts");
+        assert!(!halo2_casts_at_rest(LightmapShadowMode::Default, "biped", true, false), "a child never casts its own");
     }
 }

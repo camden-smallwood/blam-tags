@@ -306,7 +306,7 @@ pub fn read_ai_shapes(root: TagStruct<'_>, game: GameId) -> AiShapes {
 pub fn read_ai_shapes_merged(p: &mut dyn TagProvider, path: &str) -> Result<AiShapes, ScenarioError> {
     let game = p.game();
     let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
-    let root_tag = p.read_tag("scenario", path)?;
+    let root_tag = p.read_tag_shared("scenario", path)?;
     let root = root_tag.root();
     let mut out = AiShapes::new(game);
     let mut r = Notes::default();
@@ -318,7 +318,7 @@ pub fn read_ai_shapes_merged(p: &mut dyn TagProvider, path: &str) -> Result<AiSh
             read_root(tag.root(), game, *source, &mut out, &mut r);
         }
         if let Some(pf) = root.field("ai pathfinding data").and_then(|f| f.value()).and_then(tag_ref_of) {
-            match p.read_tag(&pf.group, &pf.path) {
+            match p.read_tag_shared(&pf.group, &pf.path) {
                 Ok(tag) => {
                     let source = PlacementSource::Merged(merges.sources.len() as u16);
                     merges.sources.push(MergeSource { group: pf.group.clone(), path: pf.path.clone(), blocks: Vec::new() });
@@ -926,7 +926,7 @@ pub(crate) mod tests {
             let mut totals = AiShapeCounts::default();
             let mut absent = BTreeMap::<String, usize>::new();
             for path in &paths {
-                let Ok(tag) = k.read_tag("scenario", path) else { continue };
+                let Ok(tag) = k.read_tag_shared("scenario", path) else { continue };
                 let s = read_ai_shapes(tag.root(), game);
                 let c = s.counts();
                 let (zones, fps, areas, hints) = direct_counts(tag.root(), game);
@@ -1020,7 +1020,7 @@ pub(crate) mod tests {
             return;
         };
         for path in ["levels\\multi\\ca_warhouse\\ca_warhouse", "environments\\solo\\m10_crash\\m10_crash"] {
-            let Ok(tag) = k.read_tag("scenario", path) else {
+            let Ok(tag) = k.read_tag_shared("scenario", path) else {
                 eprintln!("{path}: not in the kit");
                 continue;
             };

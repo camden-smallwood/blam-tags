@@ -28,7 +28,7 @@ use crate::geometry::geometry_sampling::{LevelSampling, SampleOutcome, Sh9Light,
 use crate::objects::object_placement::{CreatedObject, ObjectType};
 use crate::physics::collisions::LeafLocator;
 use crate::render::render_objects_static_lighting::{
-    LightingSource, ObjectLightingInputs, RAYCAST_SIDEWAYS, object_light_rays, placement_bounding_sphere, stored_object_probe,
+    DEFAULT_SAMPLE_DIFFUSE, LightingSource, ObjectLightingInputs, PROBE_SAMPLE_DIFFUSE, RAYCAST_SIDEWAYS, object_light_rays, placement_bounding_sphere, stored_object_probe,
 };
 use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_constants::BspMask;
@@ -71,28 +71,29 @@ enum DistantResult {
 }
 
 /// The rays in order until one samples.
-fn distant_lighting(level: &Level, sampling: &LevelSampling, rays: &[(RealPoint3d, RealVector3d)]) -> (DistantResult, Sh9Light) {
+fn distant_lighting(level: &Level, sampling: &LevelSampling, rays: &[(RealPoint3d, RealVector3d)]) -> (DistantResult, Sh9Light, [f32; 3]) {
     let mut hit_anything = false;
     for &(start, v) in rays {
         let (outcome, s) = sample(level, sampling, start, v, true, true);
         match outcome {
-            SampleOutcome::Success => return (DistantResult::Success, s.light),
+            SampleOutcome::Success => return (DistantResult::Success, s.light, s.diffuse),
             SampleOutcome::HitButFailure => hit_anything = true,
             _ => {}
         }
     }
-    (if hit_anything { DistantResult::HitButFailure } else { DistantResult::Failure }, Sh9Light::default_sample())
+    (if hit_anything { DistantResult::HitButFailure } else { DistantResult::Failure }, Sh9Light::default_sample(), DEFAULT_SAMPLE_DIFFUSE)
 }
 
 /// `lights_sky_lighing_at_point_new` (ODST `0x140B8FC70` = Ares `:688`).
-fn sky_lighting(level: &Level, sampling: &LevelSampling, center: RealPoint3d) -> Option<Sh9Light> {
+/// With the sample's diffuse, as Halo 3's (`render_objects_static_lighting`).
+fn sky_lighting(level: &Level, sampling: &LevelSampling, center: RealPoint3d) -> Option<(Sh9Light, [f32; 3])> {
     if let Some(cluster) = level.collision.cluster_at(level.active, center)
         && let Some(sky) = level.portals.visible_sky(cluster).and_then(|s| usize::try_from(s).ok())
         && let Some(probe) = sampling.skies.get(sky).and_then(|s| s.probe)
     {
-        return Some(Sh9Light::from_sh(probe));
+        return Some((Sh9Light::from_sh(probe), [0.0; 3]));
     }
-    (!level.scenario.skies.is_empty()).then(|| Sh9Light { contrast: 10.0, ..default_sky_lightprobe(sampling) })
+    (!level.scenario.skies.is_empty()).then(|| (Sh9Light { contrast: 10.0, ..default_sky_lightprobe(sampling) }, [1.0; 3]))
 }
 
 fn zone_set_bsps(level: &Level) -> BspMask {
@@ -116,17 +117,25 @@ fn named_airprobe(level: &Level, p: &Placement, name: &str) -> Option<Sh9Light> 
 
 /// The object's lighting under ODST's rules and the rule that gave it.
 pub fn odst_object_lighting_traced(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject) -> (Sh9Light, LightingSource) {
+    let (light, source, _) = lighting_at_depth(level, sampling, inputs, object, 0);
+    (light, source)
+}
+
+/// [`odst_object_lighting_traced`] with the sample's diffuse, by Halo 3's
+/// rules ([`crate::render::render_objects_static_lighting::object_lighting_sampled`]).
+pub fn odst_object_lighting_sampled(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject) -> (Sh9Light, LightingSource, [f32; 3]) {
     lighting_at_depth(level, sampling, inputs, object, 0)
 }
 
-fn lighting_at_depth(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject, depth: u32) -> (Sh9Light, LightingSource) {
+fn lighting_at_depth(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject, depth: u32) -> (Sh9Light, LightingSource, [f32; 3]) {
     let m = &level.scenario;
-    let Some(p) = m.placements.get(object.placement as usize) else { return (Sh9Light::default_sample(), LightingSource::Default) };
+    let Some(p) = m.placements.get(object.placement as usize) else { return (Sh9Light::default_sample(), LightingSource::Default, DEFAULT_SAMPLE_DIFFUSE) };
     if let Some(parent) = &p.parent
         && depth < 8
         && let Some(po) = level.objects.iter().find(|o| m.placements.get(o.placement as usize).is_some_and(|q| q.name == Some(parent.name)))
     {
-        return (lighting_at_depth(level, sampling, inputs, po, depth + 1).0, LightingSource::Parent);
+        let (light, _, diffuse) = lighting_at_depth(level, sampling, inputs, po, depth + 1);
+        return (light, LightingSource::Parent, diffuse);
     }
     let def = inputs.definitions.get(object.placement as usize).copied().flatten().unwrap_or_default();
     let (center, _) = placement_bounding_sphere(p);
@@ -135,14 +144,14 @@ fn lighting_at_depth(level: &Level, sampling: &LevelSampling, inputs: &ObjectLig
 
     if def.use_sky_lighting {
         return match sky_lighting(level, sampling, center) {
-            Some(l) => (l, LightingSource::Sky),
-            None => (Sh9Light::default_sample(), LightingSource::Default),
+            Some((l, diffuse)) => (l, LightingSource::Sky, diffuse),
+            None => (Sh9Light::default_sample(), LightingSource::Default, DEFAULT_SAMPLE_DIFFUSE),
         };
     }
     if def.use_airprobe_lighting
         && let Some(l) = sample_air_probes(level, zone, center)
     {
-        return (l, LightingSource::AirProbes);
+        return (l, LightingSource::AirProbes, PROBE_SAMPLE_DIFFUSE);
     }
     let mut matched_airprobe = false;
     if inputs.options.air_probes
@@ -153,10 +162,10 @@ fn lighting_at_depth(level: &Level, sampling: &LevelSampling, inputs: &ObjectLig
         if name == "all" {
             matched_airprobe = true;
             if let Some(l) = sample_air_probes(level, zone, center) {
-                return (l, LightingSource::AirProbes);
+                return (l, LightingSource::AirProbes, PROBE_SAMPLE_DIFFUSE);
             }
         } else if let Some(probe) = named_airprobe(level, p, name) {
-            return (probe, LightingSource::NamedAirProbe);
+            return (probe, LightingSource::NamedAirProbe, PROBE_SAMPLE_DIFFUSE);
         }
     }
     if inputs.options.stored_probes
@@ -165,24 +174,24 @@ fn lighting_at_depth(level: &Level, sampling: &LevelSampling, inputs: &ObjectLig
         && let Some(l) = stored_object_probe(level, object)
     {
         let source = if p.kind == ObjectType::Machine { LightingSource::MachineProbe } else { LightingSource::SceneryProbe };
-        return (l, source);
+        return (l, source, PROBE_SAMPLE_DIFFUSE);
     }
     // The rays. The engine retries with the sideways flag when the object
     // is not flying and the flag is already set: the same rays again, so
     // the same result, and the retry is not repeated here.
     let rays = odst_object_light_rays(level, inputs, object);
-    let (result, light) = distant_lighting(level, sampling, &rays);
+    let (result, light, diffuse) = distant_lighting(level, sampling, &rays);
     if result == DistantResult::Success {
-        return (light, LightingSource::Ray);
+        return (light, LightingSource::Ray, diffuse);
     }
     if inputs.options.air_probes
         && let Some(l) = sample_air_probes(level, zone, center)
     {
-        return (l, LightingSource::AirProbes);
+        return (l, LightingSource::AirProbes, PROBE_SAMPLE_DIFFUSE);
     }
     match sky_lighting(level, sampling, center) {
-        Some(l) => (l, LightingSource::Sky),
-        None => (Sh9Light::default_sample(), LightingSource::Default),
+        Some((l, diffuse)) => (l, LightingSource::Sky, diffuse),
+        None => (Sh9Light::default_sample(), LightingSource::Default, DEFAULT_SAMPLE_DIFFUSE),
     }
 }
 

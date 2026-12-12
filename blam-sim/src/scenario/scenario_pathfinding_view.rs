@@ -396,14 +396,14 @@ impl LevelPathfinding {
 pub fn read_level_pathfinding(p: &mut dyn TagProvider, scenario_path: &str) -> Result<LevelPathfinding, ScenarioError> {
     let game = p.game();
     let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
-    let tag = p.read_tag("scenario", scenario_path)?;
+    let tag = p.read_tag_shared("scenario", scenario_path)?;
     let root = tag.root();
     let mut out = LevelPathfinding::default();
     match family {
         LevelFamily::Halo1 => {}
         LevelFamily::Halo4 => {
             if let Some(r) = root.field("ai pathfinding data").and_then(|f| f.value()).and_then(tag_ref_of) {
-                match p.read_tag(&r.group, &r.path) {
+                match p.read_tag_shared(&r.group, &r.path) {
                     Ok(t) => out.navmesh = Some(read_navmesh_halo4(t.root(), game)),
                     Err(e) => out.missing.push((r.path, e.to_string())),
                 }
@@ -417,7 +417,7 @@ pub fn read_level_pathfinding(p: &mut dyn TagProvider, scenario_path: &str) -> R
                 .unwrap_or_default();
             for (i, r) in refs.into_iter().enumerate() {
                 let Some(r) = r else { continue };
-                let (own, import) = match p.read_tag(&r.group, &r.path) {
+                let (own, import) = match p.read_tag_shared(&r.group, &r.path) {
                     Ok(t) => (read_pathfinding(t.root(), game), t.root().read_int_any("import info checksum").map(|v| v as u32 as i32)),
                     Err(e) => {
                         out.missing.push((r.path, e.to_string()));
@@ -575,7 +575,7 @@ mod tests {
                 for (p, why) in &level.missing {
                     failures.push(format!("{path}: {p}: {why}"));
                 }
-                let scenario = k.read_tag("scenario", path).expect("scenario");
+                let scenario = k.read_tag_shared("scenario", path).expect("scenario");
                 let (mut matched, mut imports) = (Vec::new(), Vec::new());
                 let bsp_paths: Vec<String> = scenario
                     .root()
@@ -586,7 +586,7 @@ mod tests {
                 for (bsp, v) in &level.bsps {
                     let outlined: usize = v.sectors.iter().map(|s| s.outline.len()).sum();
                     // The scenario's copy is built for its BSP: the checksums agree.
-                    let sbsp = k.read_tag("scenario_structure_bsp", &bsp_paths[*bsp as usize]).expect("sbsp");
+                    let sbsp = k.read_tag_shared("scenario_structure_bsp", &bsp_paths[*bsp as usize]).expect("sbsp");
                     let import = sbsp.root().read_int_any("import info checksum").map(|v| v as u32 as i32);
                     eprintln!(
                         "{} {path} bsp {bsp}: {:?} {} sectors ({} broken), {} links ({} unchained), {} vertices, {} hints, {outlined} outline points; checksum {:?} / bsp {:?}{}",
@@ -694,7 +694,7 @@ mod tests {
         let path = "levels\\solo\\040_voi\\040_voi";
         let level = level_load(&mut k, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         let g = &level.portals;
-        let scenario = k.read_tag("scenario", path).expect("scenario");
+        let scenario = k.read_tag_shared("scenario", path).expect("scenario");
         let stored = zone_set_pvs_read(scenario.root(), GameId::Halo3);
         let pvs = stored.iter().find(|p| p.mask == level.active).expect("a stored PVS for the active BSPs");
         let slots: Vec<BspIndex> = (0..32u8).filter(|&b| pvs.mask.contains(b)).collect();

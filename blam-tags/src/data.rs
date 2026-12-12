@@ -880,6 +880,9 @@ impl TagStructData {
     /// first match. Returns `None` if no such field exists.
     pub(crate) fn find_field_by_name(&self, layout: &TagLayout, name: &str) -> Option<usize> {
         let name = crate::field_name::clean_field_name(name);
+        if crate::layout_cache::field_name_index_enabled() {
+            return layout.name_index.find(layout, self.struct_index as usize, &name);
+        }
         let struct_layout = &layout.struct_layouts[self.struct_index as usize];
         let mut field_index = struct_layout.first_field_index as usize;
         loop {

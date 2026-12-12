@@ -124,10 +124,10 @@ impl PatchyFogDefinition {
 
 /// The `patchy_fog` tag `r` and its noise map's image count.
 pub fn halo2_patchy_fog_load(p: &mut dyn TagProvider, r: &TagRef) -> Result<PatchyFogDefinition, String> {
-    let tag = p.read_tag("patchy_fog", &r.path).map_err(|e| format!("patchy fog {}: {e}", r.path))?;
+    let tag = p.read_tag_shared("patchy_fog", &r.path).map_err(|e| format!("patchy fog {}: {e}", r.path))?;
     let root = tag.root();
     let images = tag_ref_field(&root, "noise map")
-        .and_then(|b| p.read_tag("bitmap", &b.path).ok())
+        .and_then(|b| p.read_tag_shared("bitmap", &b.path).ok())
         .map_or(0, |bitmap| bitmap.root().field("bitmaps").and_then(|f| f.as_block()).map_or(0, |b| b.len()));
     Ok(PatchyFogDefinition::from_tag(r, &root, images))
 }

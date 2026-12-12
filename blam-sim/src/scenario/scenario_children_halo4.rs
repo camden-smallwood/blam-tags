@@ -31,7 +31,7 @@ use crate::tag_files::{TagProvider, decode_block};
 /// grandchildren of later siblings), with the [`PlacementSource`] its
 /// placements carry. A child already visited (a cycle, or a child listed
 /// twice) is merged once.
-pub(crate) fn load_children(p: &mut dyn TagProvider, root: TagStruct<'_>, merges: &mut MergeLog) -> Vec<(TagFile, PlacementSource)> {
+pub(crate) fn load_children(p: &mut dyn TagProvider, root: TagStruct<'_>, merges: &mut MergeLog) -> Vec<(std::sync::Arc<TagFile>, PlacementSource)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     visit(p, root, merges, &mut seen, &mut out);
@@ -43,7 +43,7 @@ fn visit(
     parent: TagStruct<'_>,
     merges: &mut MergeLog,
     seen: &mut HashSet<String>,
-    out: &mut Vec<(TagFile, PlacementSource)>,
+    out: &mut Vec<(std::sync::Arc<TagFile>, PlacementSource)>,
 ) {
     let game = p.game();
     let (children, _) = decode_block::<ScenarioChildReferencesBlock>(parent, "child scenarios", game);
@@ -52,7 +52,7 @@ fn visit(
         if !seen.insert(r.path.to_ascii_lowercase()) {
             continue;
         }
-        match p.read_tag("scenario", &r.path) {
+        match p.read_tag_shared("scenario", &r.path) {
             Ok(tag) => {
                 let source = PlacementSource::Merged(merges.sources.len() as u16);
                 merges.sources.push(MergeSource { group: "scenario".into(), path: r.path.clone(), blocks: Vec::new() });

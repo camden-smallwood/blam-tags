@@ -546,7 +546,7 @@ impl Halo4Atmosphere {
 /// fields merge in place, root wins) and its `atmosphere` palette and
 /// `atmosphere dumplings` appended over the scenario tree in pre-order (the
 /// child merge, 1-h4 §10.5). `layers` are the root then each merged child.
-pub fn halo4_atmosphere_load(p: &mut dyn TagProvider, layers: &[TagFile], warnings: &mut Vec<String>) -> Halo4Atmosphere {
+pub fn halo4_atmosphere_load(p: &mut dyn TagProvider, layers: &[std::sync::Arc<TagFile>], warnings: &mut Vec<String>) -> Halo4Atmosphere {
     let mut out = Halo4Atmosphere::default();
     let mut raw: Vec<(Option<String>, Option<TagRef>)> = Vec::new();
     for (k, t) in layers.iter().enumerate() {
@@ -564,7 +564,7 @@ pub fn halo4_atmosphere_load(p: &mut dyn TagProvider, layers: &[TagFile], warnin
     let mut seen: HashMap<String, Option<usize>> = HashMap::new();
     for (name, tag) in raw {
         let setting = tag.as_ref().and_then(|r| {
-            *seen.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_tag(&r.group, &r.path) {
+            *seen.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_tag_shared(&r.group, &r.path) {
                 Ok(t) => {
                     let mut d = halo4_atmosphere_fog_read(t.root());
                     halo4_atmosphere_fog_postprocess(&mut d);

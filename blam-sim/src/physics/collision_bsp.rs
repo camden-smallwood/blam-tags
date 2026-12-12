@@ -376,12 +376,28 @@ impl CollisionBspModel {
         if self.nodes.is_empty() {
             return false;
         }
-        let mut walk = SphereWalk { bsp: self, c: xyz(c), r, stack: Vec::new(), found: false };
+        let mut walk = SphereWalk { bsp: self, c: xyz(c), r, stack: Vec::new(), found: false, collected: None };
         match self.super_nodes() {
             Some(_) => walk.super_walk(0, 0),
             None => walk.walk(0, 0),
         }
         walk.found
+    }
+
+    /// Every surface the same walk reaches, without the early out: the
+    /// surfaces `collision_bsp_test_sphere` lists with "test geometry" alone
+    /// (Ares `collision_bsp.cpp:446`, `collision_surface_test_sphere` `:802`),
+    /// each once, in the order the walk meets them.
+    pub fn surfaces_in_sphere(&self, c: RealPoint3d, r: f32) -> Vec<u32> {
+        if self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut walk = SphereWalk { bsp: self, c: xyz(c), r, stack: Vec::new(), found: false, collected: Some(Vec::new()) };
+        match self.super_nodes() {
+            Some(_) => walk.super_walk(0, 0),
+            None => walk.walk(0, 0),
+        }
+        walk.collected.unwrap_or_default()
     }
 
     /// Surface `s`'s vertices, walked around its edge ring (the order the
@@ -678,6 +694,8 @@ struct SphereWalk<'a> {
     /// side.
     stack: Vec<i32>,
     found: bool,
+    /// Collecting every surface met rather than stopping at the first.
+    collected: Option<Vec<u32>>,
 }
 
 impl SphereWalk<'_> {
@@ -834,7 +852,14 @@ impl SphereWalk<'_> {
             })
         };
         if near_vertex || near_edge || inside() {
-            self.found = true;
+            match &mut self.collected {
+                Some(list) => {
+                    if !list.contains(&s) {
+                        list.push(s);
+                    }
+                }
+                None => self.found = true,
+            }
         }
     }
 }

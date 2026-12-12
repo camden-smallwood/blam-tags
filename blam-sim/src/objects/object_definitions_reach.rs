@@ -97,12 +97,12 @@ pub fn render_model_node0_inverse(render_model: &TagStruct<'_>) -> Option<RealMa
 /// for the `model` tag at `model_path`: the origin and 0 when it has no
 /// render model or the render model does not read.
 pub fn model_runtime_bounding_sphere(p: &mut dyn TagProvider, model_path: &str) -> (RealPoint3d, f32) {
-    let render = match p.read_tag("model", model_path) {
+    let render = match p.read_tag_shared("model", model_path) {
         Ok(tag) => tag_ref_field(&tag.root(), "render model"),
         Err(_) => None,
     };
     let Some(render) = render else { return (RealPoint3d::ZERO, 0.0) };
-    let Ok(tag) = p.read_tag(&render.group, &render.path) else { return (RealPoint3d::ZERO, 0.0) };
+    let Ok(tag) = p.read_tag_shared(&render.group, &render.path) else { return (RealPoint3d::ZERO, 0.0) };
     let root = tag.root();
     model_bounding_sphere(render_model_compression_bounds(&root).as_ref(), render_model_node0_inverse(&root).as_ref())
 }
@@ -121,7 +121,7 @@ pub fn object_postprocess_bounding_sphere(p: &mut dyn TagProvider, object: &TagS
 /// Where a Reach object's bounding radius comes from, read for a definition
 /// tag: `(stored radius, offset, radius)`; `None` when the tag does not read.
 pub fn object_definition_bounding_sphere(p: &mut dyn TagProvider, group: &str, path: &str) -> Option<(f32, RealPoint3d, f32)> {
-    let tag = p.read_tag(group, path).ok()?;
+    let tag = p.read_tag_shared(group, path).ok()?;
     let root = tag.root();
     let stored = object_struct(root, 0)?.read_real("bounding radius").unwrap_or(0.0);
     let (offset, radius) = object_postprocess_bounding_sphere(p, &root);

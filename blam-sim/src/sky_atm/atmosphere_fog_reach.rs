@@ -709,7 +709,7 @@ pub fn reach_atmosphere_load(p: &mut dyn TagProvider, level: &Level, warnings: &
     let mut out = ReachAtmosphere::default();
     let mut raw: Vec<(Option<String>, Option<TagRef>)> = Vec::new();
     let mut resource = None;
-    match p.read_tag("scenario", &level.scenario.path) {
+    match p.read_tag_shared("scenario", &level.scenario.path) {
         Ok(t) => {
             let root = t.root();
             out.globals = tag_ref_field(&root, "atmosphere globals");
@@ -728,7 +728,7 @@ pub fn reach_atmosphere_load(p: &mut dyn TagProvider, level: &Level, warnings: &
     // scenario merged one (its `atmosphere palette`), else the scenario
     // (E-H's rule for Halo 3, the same resource layout in Reach).
     if let Some(src) = level.scenario.merges.sources.iter().find(|s| s.group == "scenario_cluster_data_resource") {
-        match p.read_tag(&src.group, &src.path) {
+        match p.read_tag_shared(&src.group, &src.path) {
             Ok(t) => {
                 if let Some(b) = t.root().field("atmosphere palette").and_then(|f| f.as_block()) {
                     raw = b.iter().map(|e| (e.read_string_id("name"), tag_ref_field(&e, "atmosphere"))).collect();
@@ -738,7 +738,7 @@ pub fn reach_atmosphere_load(p: &mut dyn TagProvider, level: &Level, warnings: &
         }
     }
     if let Some(r) = resource {
-        match p.read_tag(DUMPLINGS_RESOURCE, &r.path) {
+        match p.read_tag_shared(DUMPLINGS_RESOURCE, &r.path) {
             Ok(t) => {
                 out.dumplings = read_dumplings(&t.root());
                 out.dumplings_from_resource = Some(r.path);
@@ -749,7 +749,7 @@ pub fn reach_atmosphere_load(p: &mut dyn TagProvider, level: &Level, warnings: &
     let mut seen: HashMap<String, Option<usize>> = HashMap::new();
     for (name, tag) in raw {
         let setting = tag.as_ref().and_then(|r| {
-            *seen.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_tag(&r.group, &r.path) {
+            *seen.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_tag_shared(&r.group, &r.path) {
                 Ok(t) => {
                     let mut d = atmosphere_fog_read(t.root());
                     atmosphere_fog_postprocess(&mut d);

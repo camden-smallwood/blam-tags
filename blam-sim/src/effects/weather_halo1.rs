@@ -38,6 +38,8 @@ pub struct WeatherPaletteEntry {
     pub name: String,
     pub particle_system: Option<TagRef>,
     pub wind: Option<TagRef>,
+    /// The `wind` tag read (filled by the caller that reads tags).
+    pub wind_definition: Option<WeatherWindDefinition>,
     pub wind_direction: [f32; 3],
     pub wind_magnitude: f32,
 }
@@ -72,6 +74,7 @@ pub fn weather_palette_read(root: &TagStruct<'_>) -> (Vec<WeatherPaletteEntry>, 
                         name: e.read_string("name").unwrap_or_default(),
                         particle_system: halo1_tag_ref_field(&e, "particle system"),
                         wind: halo1_tag_ref_field(&e, "wind"),
+                        wind_definition: None,
                         wind_direction: [d.i, d.j, d.k],
                         wind_magnitude: e.read_real("wind magnitude").unwrap_or(0.0),
                     }
@@ -161,6 +164,12 @@ pub struct WeatherParticleType {
     pub particle_count: (f32, f32),
     pub physics: Option<TagRef>,
     pub acceleration_magnitude: (f32, f32),
+    /// `acceleration turning rate` (+212).
+    pub acceleration_turning_rate: f32,
+    /// `acceleration change rate` (+216).
+    pub acceleration_change_rate: f32,
+    /// `physics` read (filled by the caller that reads tags).
+    pub point_physics: Option<WeatherPointPhysics>,
     pub particle_radius: (f32, f32),
     pub animation_rate: (f32, f32),
     pub rotation_rate: (f32, f32),
@@ -234,6 +243,9 @@ pub fn weather_system_read(tag: TagRef, root: &TagStruct<'_>) -> WeatherSystemDe
                         particle_count: bounds("particle count"),
                         physics: halo1_tag_ref_field(&t, "physics"),
                         acceleration_magnitude: bounds("acceleration magnitude"),
+                        acceleration_turning_rate: real("acceleration turning rate"),
+                        acceleration_change_rate: real("acceleration change rate"),
+                        point_physics: None,
                         particle_radius: bounds("particle radius"),
                         animation_rate: bounds("animation rate"),
                         rotation_rate: (angles.lower, angles.upper),
@@ -294,7 +306,12 @@ impl WeatherRandom {
 pub struct WeatherParticle {
     /// Each axis in `[0, box width)`.
     pub position: [f32; 3],
+    /// 0 when made (`weather_particle_system_new_particle`).
+    pub velocity: [f32; 3],
     pub acceleration: [f32; 3],
+    /// Its datum's index in the 512 pool: its spin's sign (even +, odd −)
+    /// and its drift's seed.
+    pub slot: u16,
     pub radius: f32,
     pub animation_rate: f32,
     pub rotation_rate: f32,
@@ -338,9 +355,10 @@ pub fn weather_still_population(system: &WeatherSystemDefinition, camera_z: f32,
             let w = t.box_width();
             let target = (density * w * w * w * weather_height_factor(t, camera_z)).max(0.0) as usize;
             let n = target.min(left);
+            let first = WEATHER_PARTICLE_POOL - left;
             left -= n;
             let particles = (0..n)
-                .map(|_| {
+                .map(|k| {
                     let position = [rng.real(0.0, w), rng.real(0.0, w), rng.real(0.0, w)];
                     let dir = rng.unit_vector();
                     let magnitude = rng.real(t.acceleration_magnitude.0, t.acceleration_magnitude.1);
@@ -362,7 +380,9 @@ pub fn weather_still_population(system: &WeatherSystemDefinition, camera_z: f32,
                     let alpha = rng.real(t.color_lower[0], t.color_upper[0]);
                     WeatherParticle {
                         position,
+                        velocity: [0.0; 3],
                         acceleration: dir.map(|c| c * magnitude),
+                        slot: (first + k) as u16,
                         radius,
                         animation_rate,
                         rotation_rate,
@@ -450,6 +470,327 @@ pub fn weather_sprites_for_view(
     out
 }
 
+// ---------------------------------------------------------------------------
+// Motion (§D.1.5) and wind (§D.1.6), read in MCC `haloce_mcc_tag_test.exe`:
+// `weather_particle_system_update` 0x530F80, `weather_particle_update_physics`
+// 0x5316F0, `point_physics_update` 0x826150, `weather_particle_system_wrap_point`
+// 0x531280, `scenario_get_current_from_weather_palette` 0x873B80; `wind_update`
+// 0x873E30 (disassembly, §D.1.6).
+// ---------------------------------------------------------------------------
+
+/// The physics constants' gravity per tick² (`physics_constants` +0, set to
+/// 0.0035651794 by MCC 0x8222E0), × 30 × 30 as `point_physics_update` scales it.
+pub const WEATHER_GRAVITY: f32 = 0.003_565_179_4 * 30.0 * 30.0;
+/// What a density (g/mL) makes as a mass per radius cubed
+/// (`point_physics_initialize_for_new_map` MCC 0x8260F0).
+pub const MASS_OF_DENSITY: f32 = 0.001 * 4.188_790_3 * 28_316_846.0;
+/// Air's density (MCC 0xC53764).
+pub const AIR_DENSITY: f32 = 0.0011;
+/// The game ticks a second (`wind_update` runs once a tick).
+pub const WEATHER_TICKS_PER_SECOND: f32 = 30.0;
+
+/// A `point_physics` tag as the weather's `point_physics_update` reads it
+/// (the air branch: flags, mass, air buoyancy and friction).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WeatherPointPhysics {
+    /// `uses simple wind` (bit 3).
+    pub simple_wind: bool,
+    /// `uses damped wind` (bit 4).
+    pub damped_wind: bool,
+    /// `no gravity` (bit 5): buoyancy 0.
+    pub no_gravity: bool,
+    /// `density × MASS_OF_DENSITY` (the postprocess).
+    pub mass_over_radius_cubed: f32,
+    /// `1 − 2ρ / (ρ + air density)` (the postprocess, as the object
+    /// preview's `PointPhysics` reads it).
+    pub air_buoyancy: f32,
+    /// `air friction × 10000` (the postprocess).
+    pub air_friction: f32,
+}
+
+impl WeatherPointPhysics {
+    /// A `point_physics` tag's root.
+    pub fn read(root: &TagStruct<'_>) -> Self {
+        let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().iter().map(|(_, n)| fold(n)).collect();
+        let has = |name: &str| flags.iter().any(|f| f.starts_with(&fold(name)));
+        let density = root.read_real("density").unwrap_or(0.0);
+        Self {
+            simple_wind: has("uses simple wind"),
+            damped_wind: has("uses damped wind"),
+            no_gravity: has("no gravity"),
+            mass_over_radius_cubed: density * MASS_OF_DENSITY,
+            air_buoyancy: 1.0 - 2.0 * density / (density + AIR_DENSITY),
+            air_friction: root.read_real("air friction").unwrap_or(0.0) * 10_000.0,
+        }
+    }
+
+    /// The wind flags `point_physics_update` passes to the current: bit 0
+    /// simple, bit 1 damped (bit 4 → bit 3's value | 2).
+    pub fn wind_flags(&self) -> u8 {
+        u8::from(self.simple_wind) | if self.damped_wind { 2 } else { 0 }
+    }
+}
+
+/// A `wind` tag (64 bytes, no postprocess).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WeatherWindDefinition {
+    pub velocity: (f32, f32),
+    /// `variation area` (yaw, pitch), radians.
+    pub variation_area: [f32; 2],
+    pub local_variation_weight: f32,
+    pub local_variation_rate: f32,
+    pub damping: f32,
+}
+
+impl WeatherWindDefinition {
+    /// A `wind` tag's root.
+    pub fn read(root: &TagStruct<'_>) -> Self {
+        let v = root.read_real_bounds("velocity");
+        let a = root.read_euler2d("variation area");
+        Self {
+            velocity: (v.lower, v.upper),
+            variation_area: [a.yaw, a.pitch],
+            local_variation_weight: root.read_real("local variation weight").unwrap_or(0.0),
+            local_variation_rate: root.read_real("local variation rate").unwrap_or(0.0),
+            damping: root.read_real("damping").unwrap_or(0.0),
+        }
+    }
+}
+
+/// One palette entry's `wind_state` and the map's variance tables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeatherWindState {
+    pub velocity_variance: f32,
+    pub yaw_variance: f32,
+    pub pitch_variance: f32,
+    pub velocity: f32,
+    pub velocity3d: [f32; 3],
+    /// `wind_globals.time`, in ticks.
+    pub time: u32,
+    /// 3 × 64 vectors: entries 0, 8, …, 56 random unit vectors, the seven
+    /// between a uniform cubic spline through the four neighbouring control
+    /// points, wrapping mod 8 (§D.1.6) `[inferred: Catmull-Rom; the game
+    /// draws them from its global seed, which no preview reproduces]`.
+    pub variance: Vec<[f32; 3]>,
+    rng: WeatherRandom,
+}
+
+/// `euler_angles2d_from_vector3d`: yaw `atan2(y, x)`, pitch `atan2(z, |xy|)`.
+fn euler_from_vector(v: [f32; 3]) -> (f32, f32) {
+    (v[1].atan2(v[0]), v[2].atan2((v[0] * v[0] + v[1] * v[1]).sqrt()))
+}
+
+fn vector_from_euler(yaw: f32, pitch: f32) -> [f32; 3] {
+    [yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin()]
+}
+
+impl WeatherWindState {
+    /// The state at map load (`wind_initialize_for_new_map` MCC 0x873DE0:
+    /// zeroed) and its variance tables from `seed`.
+    pub fn new(seed: u32) -> Self {
+        let mut rng = WeatherRandom(seed);
+        let mut variance = vec![[0.0; 3]; 3 * 64];
+        for axis in 0..3 {
+            let controls: Vec<[f32; 3]> = (0..8).map(|_| rng.unit_vector()).collect();
+            for segment in 0..8 {
+                let p = |k: i32| controls[(segment as i32 + k).rem_euclid(8) as usize];
+                let (p0, p1, p2, p3) = (p(-1), p(0), p(1), p(2));
+                for step in 0..8 {
+                    let t = step as f32 / 8.0;
+                    let (t2, t3) = (t * t, t * t * t);
+                    variance[axis * 64 + segment * 8 + step] = std::array::from_fn(|k| {
+                        0.5 * (2.0 * p1[k] + (p2[k] - p0[k]) * t + (2.0 * p0[k] - 5.0 * p1[k] + 4.0 * p2[k] - p3[k]) * t2 + (3.0 * p1[k] - p0[k] - 3.0 * p2[k] + p3[k]) * t3)
+                    });
+                }
+            }
+        }
+        Self { velocity_variance: 0.0, yaw_variance: 0.0, pitch_variance: 0.0, velocity: 0.0, velocity3d: [0.0; 3], time: 0, variance, rng }
+    }
+
+    /// `wind_update`, one tick, for an entry with a wind tag (§D.1.6).
+    pub fn tick(&mut self, wind: &WeatherWindDefinition, direction: [f32; 3], magnitude: f32) {
+        self.time = self.time.wrapping_add(1);
+        let mut walk = |v: f32, lo: f32| {
+            let up = self.rng.range(0, 2) != 0;
+            (v + if up { 0.01 } else { -0.01 }).clamp(lo, 1.0)
+        };
+        self.velocity_variance = walk(self.velocity_variance, 0.0);
+        self.pitch_variance = walk(self.pitch_variance, -1.0);
+        self.yaw_variance = walk(self.yaw_variance, -1.0);
+        self.velocity = wind.velocity.0 + (wind.velocity.1 - wind.velocity.0) * self.velocity_variance;
+        let (yaw, pitch) = euler_from_vector(direction);
+        let yaw = yaw + wind.variation_area[0] * self.yaw_variance * 0.5;
+        let pitch = pitch + wind.variation_area[1] * self.pitch_variance * 0.5;
+        self.velocity3d = vector_from_euler(yaw, pitch).map(|c| c * magnitude * self.velocity);
+    }
+
+    /// `scenario_get_current_from_weather_palette` (MCC 0x873B80) at
+    /// `position` with `wind_flags` (bit 0 simple, bit 1 damped).
+    pub fn current(&self, wind: &WeatherWindDefinition, position: [f32; 3], wind_flags: u8) -> [f32; 3] {
+        const K: [f32; 3] = [0.1, 0.2, 0.07];
+        let w = if wind_flags & 1 != 0 { 0.0 } else { wind.local_variation_weight };
+        let a = self.velocity * wind.local_variation_weight / 3.0;
+        let mut v = [0.0f32; 3];
+        for (axis, k) in K.iter().enumerate() {
+            let x = position[axis] + k * wind.local_variation_rate * self.time as f32;
+            let index = ((x * 8.0).abs().round() as i64 & 63) as usize;
+            let entry = self.variance[axis * 64 + index];
+            for c in 0..3 {
+                v[c] += entry[c];
+            }
+        }
+        let mut current: [f32; 3] = std::array::from_fn(|c| self.velocity3d[c] * (1.0 - w) + v[c] * a);
+        if wind_flags & 2 != 0 {
+            current = current.map(|c| c * (1.0 - wind.damping));
+        }
+        current
+    }
+}
+
+/// The wind one weather system's particles move in: its palette entry's
+/// wind tag, direction and magnitude, and its state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeatherWind {
+    pub definition: WeatherWindDefinition,
+    pub direction: [f32; 3],
+    pub magnitude: f32,
+    pub state: WeatherWindState,
+}
+
+/// A particle's fixed drift: `seed_random_direction3d` seeded by its datum
+/// index `[stand-in: the game looks the direction up in its geosphere
+/// table (MCC 0x7B42A0, 0x7B4880), not transcribed; a unit vector from the
+/// index]`.
+pub fn weather_particle_drift(slot: u16) -> [f32; 3] {
+    WeatherRandom(u32::from(slot)).unit_vector()
+}
+
+/// One frame of `t`'s particles (`weather_particle_system_update` MCC
+/// 0x530F80, its particle loop): each particle's sprite and spin, its
+/// acceleration's walk and the velocity it adds, `point_physics_update`
+/// in air (no collision: the weather passes `no collision`), its drift
+/// (`× 0.001` a frame) and the wrap into its box. `rng` stands for the
+/// game's local seed (non-deterministic in the game). Under water the
+/// game reads the medium's water values; this reads air's.
+pub fn weather_population_frame(t: &WeatherParticleType, population: &mut WeatherTypePopulation, wind: Option<&WeatherWind>, rng: &mut WeatherRandom, dt: f32) {
+    let w = population.box_width;
+    for particle in &mut population.particles {
+        // Sprite and spin.
+        let sprites = t.sequences.get(particle.sequence).map_or(0, |s| s.0);
+        if sprites > 0 {
+            particle.sprite = (particle.sprite + particle.animation_rate * dt) % sprites as f32;
+        }
+        let sign = if particle.slot & 1 == 0 { 1.0 } else { -1.0 };
+        particle.rotation += sign * particle.rotation_rate * dt;
+        // The acceleration's walk (`weather_particle_update_physics` MCC 0x5316F0).
+        let (lower, upper) = t.acceleration_magnitude;
+        if lower != 0.0 || upper != 0.0 {
+            let a = particle.acceleration;
+            let mut m = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            if m.abs() < 0.000_1 {
+                m = 0.0;
+            } else {
+                particle.acceleration = a.map(|c| c / m);
+            }
+            let change = t.acceleration_change_rate;
+            let walked = rng.real(-change, change) + m;
+            let magnitude = if lower <= walked { upper.min(walked) } else { lower };
+            let turn = t.acceleration_turning_rate;
+            let u = rng.unit_vector();
+            particle.acceleration = std::array::from_fn(|k| (particle.acceleration[k] * (1.0 - turn) + u[k] * turn) * magnitude);
+            for k in 0..3 {
+                particle.velocity[k] += particle.acceleration[k] * dt;
+            }
+        }
+        // `point_physics_update` (MCC 0x826150), the air branch, no collision.
+        if let Some(physics) = &t.point_physics {
+            let current = wind.map_or([0.0; 3], |wind| wind.state.current(&wind.definition, particle.position, physics.wind_flags()));
+            let r = particle.radius;
+            let bulk = (AIR_DENSITY * MASS_OF_DENSITY + physics.mass_over_radius_cubed) * r * r * r;
+            let drag = physics.air_friction * r * r;
+            let buoyancy = if physics.no_gravity { 0.0 } else { physics.air_buoyancy };
+            let z = particle.velocity[2] + WEATHER_GRAVITY * buoyancy * dt;
+            let pull = if bulk != 0.0 {
+                let x = drag * (dt / bulk);
+                if x >= 0.0 { x.min(1.0) } else { 0.0 }
+            } else if drag == 0.0 {
+                0.0
+            } else {
+                1.0
+            };
+            particle.velocity[0] += (current[0] - particle.velocity[0]) * pull;
+            particle.velocity[1] += (current[1] - particle.velocity[1]) * pull;
+            particle.velocity[2] = z + (current[2] - z) * pull;
+            for k in 0..3 {
+                particle.position[k] += particle.velocity[k] * dt;
+            }
+        }
+        // The drift, then the wrap (`weather_particle_system_wrap_point`).
+        let drift = weather_particle_drift(particle.slot);
+        for k in 0..3 {
+            let p = particle.position[k] + drift[k] * 0.001;
+            particle.position[k] = if w > 0.0 { p % w + if p < 0.0 { w } else { 0.0 } } else { p };
+        }
+    }
+}
+
+/// A weather system run on a clock from its still population: frames of
+/// `1 / frame_rate` seconds (the drift is a frame's, so the rate matters),
+/// the wind ticking at 30 a second.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeatherSimulation {
+    pub populations: Vec<WeatherTypePopulation>,
+    pub wind: Option<WeatherWind>,
+    still: (Vec<WeatherTypePopulation>, Option<WeatherWind>),
+    rng: WeatherRandom,
+    seed: u32,
+    /// Seconds run.
+    pub time: f32,
+    frames: u64,
+    ticks: u64,
+    frame_rate: f32,
+}
+
+impl WeatherSimulation {
+    /// `populations` (a still, at time 0) in `wind`; `seed` stands for the
+    /// local random seed.
+    pub fn new(populations: Vec<WeatherTypePopulation>, wind: Option<WeatherWind>, seed: u32, frame_rate: f32) -> Self {
+        let still = (populations.clone(), wind.clone());
+        Self { populations, wind, still, rng: WeatherRandom(seed), seed, time: 0.0, frames: 0, ticks: 0, frame_rate: frame_rate.max(1.0) }
+    }
+
+    /// Run `types`' particles to `time` (seconds from the still): whole
+    /// frames, the wind's ticks first; a time before the last starts again
+    /// from the still. A time already reached changes nothing.
+    pub fn advance_to(&mut self, types: &[WeatherParticleType], time: f32) {
+        if time < self.time {
+            (self.populations, self.wind) = self.still.clone();
+            self.rng = WeatherRandom(self.seed);
+            self.time = 0.0;
+            self.frames = 0;
+            self.ticks = 0;
+        }
+        let dt = 1.0 / self.frame_rate;
+        let frames = (time.max(0.0) * self.frame_rate).floor() as u64;
+        while self.frames < frames {
+            self.frames += 1;
+            let now = self.frames as f32 * dt;
+            let ticks = (now * WEATHER_TICKS_PER_SECOND).floor() as u64;
+            if let Some(wind) = &mut self.wind {
+                while self.ticks < ticks {
+                    wind.state.tick(&wind.definition, wind.direction, wind.magnitude);
+                    self.ticks += 1;
+                }
+            }
+            self.ticks = ticks;
+            for (t, population) in types.iter().zip(&mut self.populations) {
+                weather_population_frame(t, population, self.wind.as_ref(), &mut self.rng, dt);
+            }
+        }
+        self.time = time;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,5 +855,70 @@ mod tests {
         let plane = CameraFogRegion::Plane { plane: [0.0, 0.0, 1.0, 0.0], region: Some(0), water_offset: 0.0 };
         assert_eq!(weather_palette_index([0.0, 0.0, 1.0], plane, &regions, Some(0)), (Some(0), false));
         assert_eq!(weather_palette_index([0.0, 0.0, -1.0], plane, &regions, Some(0)), (Some(1), false));
+    }
+    /// The weather moves on a clock: snow in air falls toward its steady
+    /// speed and its particles wrap inside the box; a time already reached
+    /// changes nothing, and going back starts again from the still.
+    /// Control: no physics and no acceleration leaves only the drift
+    /// (0.001 a frame).
+    #[test]
+    fn weather_falls_and_wraps_on_the_clock() {
+        let mut s = snow();
+        // Kit snow's physics: density 0.03, air friction 0.8 (§D.1.5).
+        let density = 0.03;
+        s.types[0].point_physics = Some(WeatherPointPhysics {
+            mass_over_radius_cubed: density * MASS_OF_DENSITY,
+            air_buoyancy: 1.0 - 2.0 * density / (density + AIR_DENSITY),
+            air_friction: 0.8 * 10_000.0,
+            ..WeatherPointPhysics::default()
+        });
+        let still = weather_still_population(&s, 0.0, 1);
+        let mut sim = WeatherSimulation::new(still.clone(), None, 7, 60.0);
+        sim.advance_to(&s.types, 2.0);
+        let moved = &sim.populations[0].particles;
+        assert!(moved.iter().all(|p| p.position.iter().all(|&c| (0.0..=4.5).contains(&c))), "wrapped into the box");
+        // r = 0.2..0.3 snow falls; steady speed ≈ −2.98 / (2.169 / r) (§D.1.5).
+        let falling = moved.iter().filter(|p| p.velocity[2] < -0.1).count();
+        assert!(falling == moved.len(), "{falling} of {} falling", moved.len());
+        let p = &moved[0];
+        // The frame's fixed point: v = g·b·dt·(1 − t) / t, t = k·dt / M.
+        let dt = 1.0 / 60.0;
+        let b = 1.0 - 2.0 * density / (density + AIR_DENSITY);
+        let t = 8000.0 * p.radius * p.radius * dt / ((AIR_DENSITY + density) * MASS_OF_DENSITY * p.radius.powi(3));
+        let steady = WEATHER_GRAVITY * b * dt * (1.0 - t) / t;
+        assert!((p.velocity[2] - steady).abs() < 0.02, "{} against {steady}", p.velocity[2]);
+        assert_ne!(moved, &still[0].particles);
+        let again = sim.populations.clone();
+        sim.advance_to(&s.types, 2.0);
+        assert_eq!(sim.populations, again, "the same time changes nothing");
+        sim.advance_to(&s.types, 0.0);
+        assert_eq!(sim.populations, still, "back to the start: the still");
+        // Control: nothing but the drift.
+        let bare = snow();
+        let mut drift = WeatherSimulation::new(weather_still_population(&bare, 0.0, 1), None, 7, 60.0);
+        drift.advance_to(&bare.types, 1.0);
+        let a = &still[0].particles[0];
+        let b = &drift.populations[0].particles[0];
+        let d = weather_particle_drift(a.slot);
+        for k in 0..3 {
+            let want = (a.position[k] + 60.0 * 0.001 * d[k]).rem_euclid(4.5);
+            assert!((b.position[k] - want).abs() < 1e-3, "axis {k}: {} against {want}", b.position[k]);
+        }
+        assert_eq!(b.velocity, [0.0; 3], "control: no physics, no velocity");
+    }
+
+    /// The wind starts at its lower bound along the palette direction and
+    /// carries a particle with it; control: `uses damped wind` scales the
+    /// current by `1 − damping`.
+    #[test]
+    fn the_wind_blows_along_the_palette_direction() {
+        let wind = WeatherWindDefinition { velocity: (0.6, 1.0), variation_area: [0.0, 0.0], local_variation_weight: 0.0, local_variation_rate: 1.5, damping: 0.7 };
+        let mut state = WeatherWindState::new(3);
+        state.tick(&wind, [1.0, 0.0, 0.0], 2.0);
+        assert!(state.velocity_variance <= 0.01 && (state.velocity - (0.6 + 0.4 * state.velocity_variance)).abs() < 1e-6);
+        let current = state.current(&wind, [1.0, 2.0, 3.0], 0);
+        assert!((current[0] - 2.0 * state.velocity).abs() < 1e-5 && current[1].abs() < 1e-5 && current[2].abs() < 1e-5, "{current:?}");
+        let damped = state.current(&wind, [1.0, 2.0, 3.0], 2);
+        assert!((damped[0] - current[0] * 0.3).abs() < 1e-5, "{damped:?}");
     }
 }

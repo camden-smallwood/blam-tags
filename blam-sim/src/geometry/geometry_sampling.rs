@@ -548,8 +548,8 @@ impl LevelSampling {
     }
 }
 
-pub(crate) fn read_tag(p: &mut dyn TagProvider, r: &TagRef, warnings: &mut Vec<String>) -> Option<TagFile> {
-    match p.read_tag(&r.group, &r.path) {
+pub(crate) fn read_tag(p: &mut dyn TagProvider, r: &TagRef, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
+    match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => Some(t),
         Err(e) => {
             warnings.push(format!("{} {}: {e}", r.group, r.path));
@@ -573,7 +573,7 @@ pub fn object_struct(s: TagStruct<'_>, depth: u32) -> Option<TagStruct<'_>> {
 }
 
 /// An object definition's model's render model, read through the provider.
-pub fn render_model_of(p: &mut dyn TagProvider, definition: &TagRef, warnings: &mut Vec<String>) -> Option<TagFile> {
+pub fn render_model_of(p: &mut dyn TagProvider, definition: &TagRef, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
     let model = {
         let tag = read_tag(p, definition, warnings)?;
         object_struct(tag.root(), 0).and_then(|o| tag_ref_field(&o, "model"))?
@@ -689,13 +689,13 @@ pub(crate) fn resolve_render_method(
     rmops: &mut HashMap<String, Option<RenderMethodOption>>,
 ) -> Option<(RenderMethodDefinition, ResolvedRenderMethod)> {
     let rmdf = {
-        let tag = p.read_tag("render_method_definition", &rm.definition_path).ok()?;
+        let tag = p.read_tag_shared("render_method_definition", &rm.definition_path).ok()?;
         RenderMethodDefinition::from_tag(&tag).ok()?
     };
     let resolved = ResolvedRenderMethod::resolve(rm, &rmdf, |path| {
         rmops
             .entry(path.to_owned())
-            .or_insert_with(|| p.read_tag("render_method_option", path).ok().and_then(|t| RenderMethodOption::from_tag(&t).ok()))
+            .or_insert_with(|| p.read_tag_shared("render_method_option", path).ok().and_then(|t| RenderMethodOption::from_tag(&t).ok()))
             .clone()
     });
     Some((rmdf, resolved))
@@ -715,7 +715,7 @@ fn material_albedo(
     warnings: &mut Vec<String>,
 ) -> Option<MaterialAlbedo> {
     let rm = {
-        let tag = p.read_tag(&material.group, &material.path).ok()?;
+        let tag = p.read_tag_shared(&material.group, &material.path).ok()?;
         RenderMethod::from_tag(&tag).ok()?
     };
     let (_, resolved) = resolve_render_method(p, &rm, rmops)?;

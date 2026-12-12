@@ -23,7 +23,7 @@
 //! Targets H3 / Reach MCC tags where every render mesh stores its
 //! buffers inline under `render geometry/per mesh temporary[i]`.
 
-use crate::api::TagStruct;
+use crate::api::{TagField, TagStruct};
 use crate::fields::TagFieldData;
 use crate::file::TagFile;
 use crate::game::Game;
@@ -2805,9 +2805,10 @@ where
         };
 
         let mut vertices: Vec<RenderVertex> = Vec::with_capacity(raw_v.len());
+        let mut fields = VertexFields::default();
         for k in 0..raw_v.len() {
             let v = raw_v.element(k).unwrap();
-            vertices.push(decode_render_vertex(&v, &bounds, rigid_node_index));
+            vertices.push(fields.decode(&v, &bounds, rigid_node_index));
         }
         // Palette-local → global blend indices (see `node_maps` above). Only
         // weighted influences remap: a rigid mesh's fallback influence is the
@@ -2995,9 +2996,10 @@ pub fn extract_decorator_subparts(tag: &TagFile) -> Option<DecoratorSubpartGeome
     pmt0.field("raw indices").and_then(|f| f.as_block())?;
 
     let mut vertices: Vec<RenderVertex> = Vec::with_capacity(raw_v.len());
+    let mut fields = VertexFields::default();
     for k in 0..raw_v.len() {
         let v = raw_v.element(k)?;
-        vertices.push(decode_render_vertex(&v, &bounds, None));
+        vertices.push(fields.decode(&v, &bounds, None));
     }
     let raw_index_list = read_mesh_strip_indices(&pmt0).unwrap_or_default();
 
@@ -3070,27 +3072,122 @@ pub fn extract_per_instance_lightmap_uvs(root: &TagStruct<'_>) -> Vec<PerInstanc
     out
 }
 
+/// The raw-vertex fields [`decode_render_vertex`] reads, found by name on a
+/// block's first vertex and read by index from then on: every element of a
+/// block shares its struct layout. A render model's or BSP's vertices made
+/// ten lookups by name each (5–10 % of a level load).
+#[derive(Default)]
+struct VertexFields {
+    /// The layout and struct the indices were found in ([`TagStruct::layout_key`]).
+    key: Option<(usize, u32)>,
+    position: Option<usize>,
+    normal: Option<usize>,
+    tangent: Option<usize>,
+    binormal: Option<usize>,
+    texcoord: Option<usize>,
+    lightmap_texcoord: Option<usize>,
+    vertex_color: Option<usize>,
+    node_indices: Option<usize>,
+    node_weights: Option<usize>,
+}
+
+impl VertexFields {
+    /// `v` decoded as [`decode_render_vertex`] decodes it.
+    fn decode(&mut self, v: &TagStruct<'_>, bounds: &CompressionBounds, rigid_node_index: Option<i16>) -> RenderVertex {
+        let key = v.layout_key();
+        if self.key != Some(key) {
+            let at = |name: &str| v.field(name).map(|field| field.field_index());
+            *self = VertexFields {
+                key: Some(key),
+                position: at("position"),
+                normal: at("normal"),
+                tangent: at("tangent"),
+                binormal: at("binormal"),
+                texcoord: at("texcoord"),
+                lightmap_texcoord: at("lightmap texcoord"),
+                vertex_color: at("vertex color"),
+                node_indices: at("node indices"),
+                node_weights: at("node weights"),
+            };
+        }
+        let field = |index: Option<usize>| index.and_then(|index| v.field_by_index(index));
+        let point3 = |index: Option<usize>| {
+            field(index)
+                .and_then(|f| f.value())
+                .and_then(|data| if let TagFieldData::RealPoint3d(p) = data { Some(p) } else { None })
+                .unwrap_or(crate::math::RealPoint3d::ZERO)
+        };
+        let point2 = |index: Option<usize>| {
+            field(index)
+                .and_then(|f| f.value())
+                .and_then(|data| if let TagFieldData::RealPoint2d(p) = data { Some(p) } else { None })
+                .unwrap_or(crate::math::RealPoint2d::ZERO)
+        };
+        let read = VertexRead {
+            position: point3(self.position),
+            normal: point3(self.normal),
+            tangent: point3(self.tangent),
+            binormal: point3(self.binormal),
+            texcoord: point2(self.texcoord),
+            lightmap_texcoord: point2(self.lightmap_texcoord),
+            vertex_color: point3(self.vertex_color),
+            node_indices: field(self.node_indices),
+            node_weights: field(self.node_weights),
+        };
+        decode_vertex_read(read, bounds, rigid_node_index)
+    }
+}
+
+/// A raw vertex's fields as read, by name or by index.
+struct VertexRead<'a> {
+    position: crate::math::RealPoint3d,
+    normal: crate::math::RealPoint3d,
+    tangent: crate::math::RealPoint3d,
+    binormal: crate::math::RealPoint3d,
+    texcoord: crate::math::RealPoint2d,
+    lightmap_texcoord: crate::math::RealPoint2d,
+    vertex_color: crate::math::RealPoint3d,
+    node_indices: Option<TagField<'a>>,
+    node_weights: Option<TagField<'a>>,
+}
+
+/// A raw vertex read by name, field by field: what [`VertexFields`] reads
+/// by index (kept as the tests' control).
+#[cfg(test)]
 fn decode_render_vertex(
     v: &TagStruct<'_>,
     bounds: &CompressionBounds,
     rigid_node_index: Option<i16>,
 ) -> RenderVertex {
-    let raw_pos = v.read_point3d("position");
-    let position = bounds.decompress_position(raw_pos);
-    let normal = v.read_point3d("normal").as_vector();
-    let tangent = v.read_point3d("tangent").as_vector();
-    let binormal = v.read_point3d("binormal").as_vector();
-    let raw_uv = v.read_point2d("texcoord");
-    let texcoord = bounds.decompress_texcoord(raw_uv);
-    let lightmap_texcoord = v.read_point2d("lightmap texcoord");
-    let vert_color = v.read_point3d("vertex color").as_vector();
+    let read = VertexRead {
+        position: v.read_point3d("position"),
+        normal: v.read_point3d("normal"),
+        tangent: v.read_point3d("tangent"),
+        binormal: v.read_point3d("binormal"),
+        texcoord: v.read_point2d("texcoord"),
+        lightmap_texcoord: v.read_point2d("lightmap texcoord"),
+        vertex_color: v.read_point3d("vertex color"),
+        node_indices: v.field("node indices"),
+        node_weights: v.field("node weights"),
+    };
+    decode_vertex_read(read, bounds, rigid_node_index)
+}
+
+fn decode_vertex_read(read: VertexRead<'_>, bounds: &CompressionBounds, rigid_node_index: Option<i16>) -> RenderVertex {
+    let position = bounds.decompress_position(read.position);
+    let normal = read.normal.as_vector();
+    let tangent = read.tangent.as_vector();
+    let binormal = read.binormal.as_vector();
+    let texcoord = bounds.decompress_texcoord(read.texcoord);
+    let lightmap_texcoord = read.lightmap_texcoord;
+    let vert_color = read.vertex_color.as_vector();
 
     let mut node_indices = [0u8; 4];
     let mut node_weights = [0f32; 4];
     let mut filled = 0usize;
     if let (Some(idx_arr), Some(wt_arr)) = (
-        v.field("node indices").and_then(|f| f.as_array()),
-        v.field("node weights").and_then(|f| f.as_array()),
+        read.node_indices.and_then(|f| f.as_array()),
+        read.node_weights.and_then(|f| f.as_array()),
     ) {
         for k in 0..idx_arr.len().min(wt_arr.len()).min(4) {
             let idx = idx_arr.element(k).unwrap().fields().next()
@@ -3834,5 +3931,63 @@ mod tests {
                 .collect(),
         );
         assert!(bound < nearest * 2.0, "vertices sit on their bones: {bound} vs nearest {nearest}");
+    }
+}
+
+#[cfg(test)]
+mod vertex_binding_tests {
+    use super::*;
+
+    /// Every raw vertex of up to 150 render models per kit (H3, ODST, Reach,
+    /// H4) and the BSPs named below: read by index after one lookup per
+    /// block, it is the vertex read by name field by field (the control,
+    /// `decode_render_vertex`). Prints both times.
+    #[test]
+    fn vertices_read_by_index_are_the_vertices_read_by_name() {
+        let mut models = Vec::new();
+        for var in ["BLAM_TEST_H3EK", crate::test_kits::ODST_KIT, "BLAM_TEST_HREK", "BLAM_TEST_H4EK"] {
+            let Some(tags) = crate::test_kits::kit_tags(var) else { continue };
+            let mut found = Vec::new();
+            let mut folders = vec![tags.join("objects")];
+            while let Some(folder) = folders.pop() {
+                let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+                let mut entries: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for path in entries {
+                    if path.is_dir() {
+                        folders.push(path);
+                    } else if path.extension().is_some_and(|e| e == "render_model") && found.len() < 150 {
+                        found.push(path);
+                    }
+                }
+            }
+            models.extend(found);
+        }
+        let (mut by_name, mut by_index, mut vertices) = (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
+        for path in &models {
+            let Ok(tag) = TagFile::read(path) else { continue };
+            let root = tag.root();
+            let (Some(pmt), Some(meshes)) = (
+                root.field_path("render geometry/per mesh temporary").and_then(|f| f.as_block()),
+                root.field_path("render geometry/meshes").and_then(|f| f.as_block()),
+            ) else {
+                continue;
+            };
+            let bounds = CompressionBounds::identity();
+            for (mi, element) in pmt.iter().enumerate() {
+                let Some(raw) = element.field("raw vertices").and_then(|f| f.as_block()) else { continue };
+                let bounds = meshes.element(mi).map_or(bounds, |mesh| bounds.for_mesh(&mesh));
+                let start = std::time::Instant::now();
+                let named: Vec<RenderVertex> = raw.iter().map(|v| decode_render_vertex(&v, &bounds, None)).collect();
+                by_name += start.elapsed();
+                let start = std::time::Instant::now();
+                let mut fields = VertexFields::default();
+                let indexed: Vec<RenderVertex> = raw.iter().map(|v| fields.decode(&v, &bounds, None)).collect();
+                by_index += start.elapsed();
+                assert_eq!(format!("{named:?}"), format!("{indexed:?}"), "{} mesh {mi}", path.display());
+                vertices += named.len();
+            }
+        }
+        println!("{} render models, {vertices} vertices: by name {by_name:?}, by index {by_index:?}", models.len());
     }
 }

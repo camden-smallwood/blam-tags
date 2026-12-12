@@ -88,6 +88,13 @@ pub trait TagProvider {
     /// The tag at `path` of `group` (the group's name, `scenario`), parsed but
     /// not decoded, and not kept.
     fn read_tag(&mut self, group: &str, path: &str) -> Result<TagFile, TagLoadError>;
+
+    /// [`Self::read_tag`] for a reader that only looks at the tag: a host
+    /// that keeps parsed tags (Baboon's tag store) hands out the one it
+    /// keeps instead of parsing or copying. By default, a fresh read.
+    fn read_tag_shared(&mut self, group: &str, path: &str) -> Result<std::sync::Arc<TagFile>, TagLoadError> {
+        self.read_tag(group, path).map(std::sync::Arc::new)
+    }
 }
 
 /// A kit's `tags` folder on disk.
@@ -249,7 +256,7 @@ impl TagCache {
     /// The tag decoded as [`Self::load`] does, but not kept: for a tag read
     /// once (a level's BSPs), so the cache never holds it.
     pub fn load_transient(&mut self, group: &str, path: &str) -> Result<LoadedTag, TagLoadError> {
-        let tag = self.provider.read_tag(group, path)?;
+        let tag = self.provider.read_tag_shared(group, path)?;
         let (mut value, report) =
             blam_tags_definitions::decode_group(group, self.game, tag.root()).ok_or_else(|| TagLoadError::NoType(group.to_owned()))?;
         let mut postprocess = PostprocessReport::default();
@@ -273,6 +280,10 @@ impl TagProvider for TagCache {
 
     fn read_tag(&mut self, group: &str, path: &str) -> Result<TagFile, TagLoadError> {
         self.provider.read_tag(group, path)
+    }
+
+    fn read_tag_shared(&mut self, group: &str, path: &str) -> Result<std::sync::Arc<TagFile>, TagLoadError> {
+        self.provider.read_tag_shared(group, path)
     }
 }
 

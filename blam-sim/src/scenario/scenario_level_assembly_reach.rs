@@ -324,7 +324,7 @@ fn read_cubemap_sources(p: &mut dyn TagProvider, level: &Level, warnings: &mut V
         Some(s) => (s.group.clone(), s.path.clone()),
         None => ("scenario".to_owned(), m.path.clone()),
     };
-    match p.read_tag(&layer.0, &layer.1) {
+    match p.read_tag_shared(&layer.0, &layer.1) {
         Ok(t) => {
             let Some(b) = t.root().field("cubemaps").and_then(|f| f.as_block()) else { return out };
             if b.len() != out.len() {
@@ -342,7 +342,7 @@ fn read_cubemap_sources(p: &mut dyn TagProvider, level: &Level, warnings: &mut V
 
 /// A cubemap bitmap's images' `registration point`s.
 fn registration_points(p: &mut dyn TagProvider, r: &TagRef, warnings: &mut Vec<String>) -> Option<Vec<(i16, i16)>> {
-    let t = match p.read_tag(&r.group, &r.path) {
+    let t = match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => t,
         Err(e) => {
             warnings.push(format!("cubemap bitmap {}: {e}", r.path));
@@ -455,7 +455,7 @@ fn read_camera_fx_tag(
     if let Some(&i) = seen.get(&key) {
         return i;
     }
-    let i = match p.read_tag(&r.group, &r.path) {
+    let i = match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => {
             let (mut settings, _) = CameraFxSettings::decode_root(t.root(), game);
             let done = camera_fx_settings_postprocess(&mut settings);
@@ -477,7 +477,7 @@ fn read_camera_fx(p: &mut dyn TagProvider, level: &Level, game: GameId, warnings
     let mut scenario_ref = None;
     let mut palette = Vec::new();
     let resource = level.scenario.merges.sources.iter().find(|s| s.group == CLUSTER_DATA_RESOURCE).map(|s| s.path.clone());
-    match p.read_tag("scenario", &level.scenario.path) {
+    match p.read_tag_shared("scenario", &level.scenario.path) {
         Ok(t) => {
             scenario_ref = tag_ref_field(&t.root(), "camera effects");
             if resource.is_none() {
@@ -487,12 +487,12 @@ fn read_camera_fx(p: &mut dyn TagProvider, level: &Level, game: GameId, warnings
         Err(e) => warnings.push(format!("scenario {}: {e}", level.scenario.path)),
     }
     if let Some(path) = resource {
-        match p.read_tag(CLUSTER_DATA_RESOURCE, &path) {
+        match p.read_tag_shared(CLUSTER_DATA_RESOURCE, &path) {
             Ok(t) => palette = read_camera_fx_palette(t.root()),
             Err(e) => warnings.push(format!("{CLUSTER_DATA_RESOURCE} {path}: {e}")),
         }
     }
-    let default_ref = match p.read_tag(GLOBALS.0, GLOBALS.1) {
+    let default_ref = match p.read_tag_shared(GLOBALS.0, GLOBALS.1) {
         Ok(t) => tag_ref_field(&t.root(), "default camera fx settings"),
         Err(e) => {
             warnings.push(format!("globals {}: {e}", GLOBALS.1));

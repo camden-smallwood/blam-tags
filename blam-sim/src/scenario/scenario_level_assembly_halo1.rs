@@ -646,7 +646,7 @@ struct Reader<'p> {
 }
 
 impl Reader<'_> {
-    fn read(&mut self, r: &TagRef) -> Option<TagFile> {
+    fn read(&mut self, r: &TagRef) -> Option<std::sync::Arc<TagFile>> {
         read_tag(self.p, r, &mut self.warnings)
     }
 
@@ -683,6 +683,10 @@ impl Reader<'_> {
             for ty in &mut system.types {
                 if let Some(bitmap) = ty.sprite_bitmap.clone().and_then(|b| self.read(&b)) {
                     ty.sequences = BitmapDefinition::from_tag(&bitmap).sequences.iter().map(|s| (s.sprites.len(), s.first_bitmap_index == -1)).collect();
+                }
+                // Its motion's `point_physics` (§D.1.5).
+                if let Some(physics) = ty.physics.clone().and_then(|r| self.read(&r)) {
+                    ty.point_physics = Some(crate::effects::weather_halo1::WeatherPointPhysics::read(&physics.root()));
                 }
             }
             self.weather.push(system);
@@ -1081,7 +1085,11 @@ pub fn halo1_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
         let materials = materials_read(&mut reader, &root);
         let clusters = clusters_read(&root);
         let (fog_planes, fog_regions, fog_palette) = fog_tables_read(&mut reader, &root);
-        let (weather_palette, weather_polyhedra) = weather_palette_read(&root);
+        let (mut weather_palette, weather_polyhedra) = weather_palette_read(&root);
+        // Each entry's `wind` tag (§D.1.6).
+        for entry in &mut weather_palette {
+            entry.wind_definition = entry.wind.clone().and_then(|r| reader.read(&r)).map(|t| crate::effects::weather_halo1::WeatherWindDefinition::read(&t.root()));
+        }
         let weather_systems: Vec<Option<usize>> = weather_palette.iter().map(|e| e.particle_system.as_ref().and_then(|r| reader.weather_system(r))).collect();
         let (lens_flares, lens_flare_markers) = lens_flares_read(&root);
         let detail_objects = structure_detail_objects_read(&root, detail_palette.len());

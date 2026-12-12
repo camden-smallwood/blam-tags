@@ -74,6 +74,7 @@ pub mod index_targets;
 pub mod block_remap;
 pub mod string_list;
 pub mod layout;
+pub mod layout_cache;
 pub mod schema;
 pub mod schema_compare;
 pub mod schema_compat;

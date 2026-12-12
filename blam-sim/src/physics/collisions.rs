@@ -10,6 +10,7 @@ use blam_tags::math::{RealPoint3d, RealVector3d};
 
 use crate::physics::collision_bsp::{CollisionBspModel, CollisionError, CollisionTestFlags};
 use crate::physics::collision_instanced_geometry::InstancedGeometry;
+use crate::physics::havok_environment_halo4::{HavokGroupFilter, HavokHit};
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::structures::structure_bsp_constants::ClusterReference;
 
@@ -90,6 +91,9 @@ pub fn structure_leaf_clusters(root: TagStruct<'_>) -> Vec<u16> {
 pub struct LevelCollision {
     /// In BSP index order.
     pub bsps: Vec<BspCollision>,
+    /// Halo 4: the world's Havok group filter (from the globals'
+    /// `havok collision filter`), which a ray's layer is tested against.
+    pub havok_filter: Option<HavokGroupFilter>,
 }
 
 /// Where a vector hit the level.
@@ -101,6 +105,9 @@ pub struct LevelHit {
     pub t: f32,
     pub point: RealPoint3d,
     pub normal: RealVector3d,
+    /// Halo 4: the Havok hit (its render triangles through
+    /// [`crate::physics::havok_environment_halo4::HavokEnvironment::render_triangles`]).
+    pub havok: Option<HavokHit>,
 }
 
 impl LevelCollision {
@@ -134,9 +141,39 @@ impl LevelCollision {
     /// BSP's structure and then its instances are tested with the nearest
     /// hit so far as the limit, so the nearest of all wins.
     pub fn test_vector(&self, active: BspMask, p: RealPoint3d, v: RealVector3d, f: CollisionTestFlags) -> Option<LevelHit> {
+        self.test_vector_layer(active, p, v, f, None)
+    }
+
+    /// [`Self::test_vector`] for a ray of Havok layer `layer` (Halo 4's
+    /// `PhysicsRayCast`). A BSP with Havok environment shapes is then met
+    /// through them alone, filtered by [`Self::havok_filter`]; the structure
+    /// collision BSP is not in Halo 4's Havok world (see
+    /// [`crate::physics::havok_environment_halo4`]). Without a layer, or for
+    /// a BSP without Havok shapes, the structure and the instances'
+    /// collision BSPs are tested as before.
+    pub fn test_vector_layer(&self, active: BspMask, p: RealPoint3d, v: RealVector3d, f: CollisionTestFlags, layer: Option<u8>) -> Option<LevelHit> {
         let mut best: Option<LevelHit> = None;
         let mut best_t = 1.0f32;
         for bsp in self.active(active) {
+            if let (Some(layer), Some(filter)) = (layer, self.havok_filter.as_ref())
+                && !bsp.instances.havok.is_empty()
+            {
+                let from = [p.x, p.y, p.z];
+                let to = [p.x + v.i, p.y + v.j, p.z + v.k];
+                if let Some(h) = bsp.instances.havok.cast(from, to, best_t, filter.mask_for(layer)) {
+                    best_t = h.t;
+                    best = Some(LevelHit {
+                        bsp: bsp.index,
+                        instance: u16::try_from(h.instance).ok(),
+                        surface: h.triangle,
+                        t: h.t,
+                        point: RealPoint3d { x: h.point[0], y: h.point[1], z: h.point[2] },
+                        normal: RealVector3d { i: h.normal[0], j: h.normal[1], k: h.normal[2] },
+                        havok: Some(h),
+                    });
+                }
+                continue;
+            }
             if let Some(hit) = bsp.structure.test_vector(p, v, best_t, f)
                 && best.is_none_or(|b| hit.t < b.t)
             {
@@ -148,6 +185,7 @@ impl LevelCollision {
                     t: hit.t,
                     point: hit.point,
                     normal: bsp.structure.hit_normal(&hit),
+                    havok: None,
                 });
             }
             if let Some(hit) = bsp.instances.test_vector(p, v, best_t, f)
@@ -161,6 +199,7 @@ impl LevelCollision {
                     t: hit.local.t,
                     point: hit.point,
                     normal: hit.normal,
+                    havok: None,
                 });
             }
         }

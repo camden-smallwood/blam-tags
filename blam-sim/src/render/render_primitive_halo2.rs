@@ -143,7 +143,7 @@ impl Halo2ShaderCache {
         if let Some(&i) = self.by_path.get(&key) {
             return i;
         }
-        let i = match p.read_tag(&shader.group, &shader.path) {
+        let i = match p.read_tag_shared(&shader.group, &shader.path) {
             Ok(t) => {
                 let info = self.read(p, shader, &t);
                 self.shaders.push(info);
@@ -168,7 +168,7 @@ impl Halo2ShaderCache {
                 if let Some(v) = self.templates.get(&key) {
                     v.clone()
                 } else {
-                    let v = match p.read_tag(&tr.group, &tr.path) {
+                    let v = match p.read_tag_shared(&tr.group, &tr.path) {
                         Ok(tt) => template_passes(&tt.root()),
                         Err(e) => {
                             self.warnings.push(format!("shader template {}: {e}", tr.path));

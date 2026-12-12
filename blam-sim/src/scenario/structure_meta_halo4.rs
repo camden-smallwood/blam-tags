@@ -198,7 +198,7 @@ pub fn structure_meta_merge_halo4(p: &mut dyn TagProvider, m: &mut ScenarioModel
     for b in 0..m.bsps.len() {
         let Some(r) = m.bsps[b].structure_metadata.clone() else { continue };
         let Ok(bsp) = BspIndex::try_from(b) else { continue };
-        let tag = match p.read_tag(&r.group, &r.path) {
+        let tag = match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => t,
             Err(e) => {
                 out.warnings.push(format!("bsp {b} {}: {e}", r.path));

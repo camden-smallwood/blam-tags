@@ -107,6 +107,10 @@ pub struct PrefabReference {
     /// The reference's matrix composed with its parents'.
     pub transform: RealMatrix4x3,
     pub outcome: PrefabReferenceOutcome,
+    /// Its `override flags` and `instance flags Mask` (the Havok merge skips
+    /// a reference whose both have `render only`, bit 1).
+    pub override_flags: u16,
+    pub flags_mask: u16,
 }
 
 /// One distinct prefab BSP, in first-reference order: where its meshes,
@@ -423,10 +427,19 @@ impl Builder<'_> {
             let transform = matrix_multiply(parent, &reference_matrix);
             let prefab = tag_ref_field(&r, "prefab reference");
             let name = r.read_string_id("name").unwrap_or_default();
-            let mut record = PrefabReference { top_index, depth, name, prefab: prefab.clone(), transform, outcome: PrefabReferenceOutcome::NoPrefab };
+            let mut record = PrefabReference {
+                top_index,
+                depth,
+                name,
+                prefab: prefab.clone(),
+                transform,
+                outcome: PrefabReferenceOutcome::NoPrefab,
+                override_flags: int(&r, "override flags") as u16,
+                flags_mask: int(&r, "instance flags Mask") as u16,
+            };
 
             // The prefab, then its BSP.
-            let Some(prefab_tag) = prefab.as_ref().and_then(|pr| self.p.read_tag("prefab", &pr.path).ok()) else {
+            let Some(prefab_tag) = prefab.as_ref().and_then(|pr| self.p.read_tag_shared("prefab", &pr.path).ok()) else {
                 self.out.references.push(record);
                 continue;
             };
@@ -688,7 +701,7 @@ pub fn prefab_geometry_append_halo4(p: &mut dyn TagProvider, merge: &StructurePr
     }
     let game = p.game();
     for entry in &merge.prefab_bsps {
-        let tag = match p.read_tag("scenario_structure_bsp", &entry.bsp.path) {
+        let tag = match p.read_tag_shared("scenario_structure_bsp", &entry.bsp.path) {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!("{}: {e}", entry.bsp.path));
