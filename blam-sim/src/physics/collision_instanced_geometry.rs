@@ -26,9 +26,13 @@ pub struct InstanceCollision {
     pub definition: u16,
     pub transform: RealMatrix4x3,
     /// A world sphere holding the instance's collision: its definition's
-    /// collision vertices' bounding sphere through the transform.
+    /// collision vertices' bounding sphere through the transform (negative
+    /// radius: no `collision info`).
     pub center: [f32; 3],
     pub radius: f32,
+    /// The same for its definition's `render bsp` (negative radius: none).
+    pub render_center: [f32; 3],
+    pub render_radius: f32,
 }
 
 /// A BSP's instanced geometry: its definitions' collision and its
@@ -39,6 +43,9 @@ pub struct InstancedGeometry {
     /// Per definition: its collision, or `None` when it has none (or it
     /// could not be read).
     pub definitions: Vec<Option<CollisionBspModel>>,
+    /// Per definition: its `render bsp[0]`, which a test with
+    /// [`CollisionTestFlags::RENDER_ONLY_BSPS`] takes instead when present.
+    pub render_definitions: Vec<Option<CollisionBspModel>>,
     /// Instances left out because they are flagged `render only`.
     pub render_only: usize,
     /// Definitions whose collision could not be read, and why.
@@ -75,7 +82,23 @@ impl InstancedGeometry {
             return out;
         };
         let mut spheres = Vec::with_capacity(definitions.len());
+        let mut render_spheres = Vec::with_capacity(definitions.len());
         for (i, def) in definitions.iter().enumerate() {
+            match CollisionBspModel::from_instance_render_bsp(def, game) {
+                Ok(Some(model)) if !model.surfaces.is_empty() => {
+                    render_spheres.push(bounding_sphere(&model.vertices));
+                    out.render_definitions.push(Some(model));
+                }
+                Ok(_) => {
+                    render_spheres.push(([0.0; 3], -1.0));
+                    out.render_definitions.push(None);
+                }
+                Err(e) => {
+                    render_spheres.push(([0.0; 3], -1.0));
+                    out.unreadable.push((i as u16, e));
+                    out.render_definitions.push(None);
+                }
+            }
             match CollisionBspModel::from_instance_definition(def, game) {
                 Ok(model) if !model.surfaces.is_empty() => {
                     spheres.push(bounding_sphere(&model.vertices));
@@ -103,10 +126,10 @@ impl InstancedGeometry {
             let Some(definition) = inst.read_int_any("instance definition").and_then(|d| u16::try_from(d).ok()) else {
                 continue;
             };
-            let Some(&(center, radius)) = spheres.get(definition as usize) else {
+            let (Some(&(center, radius)), Some(&(render_center, render_radius))) = (spheres.get(definition as usize), render_spheres.get(definition as usize)) else {
                 continue;
             };
-            if radius < 0.0 {
+            if radius < 0.0 && render_radius < 0.0 {
                 continue;
             }
             let transform = RealMatrix4x3 {
@@ -116,8 +139,10 @@ impl InstancedGeometry {
                 up: inst.read_vec3("up"),
                 position: inst.read_point3d("position"),
             };
-            let world = to_world(&transform, center);
-            out.instances.push(InstanceCollision { instance: i as u16, definition, transform, center: world, radius: radius * transform.scale.abs() });
+            let world = |c: [f32; 3], r: f32| if r < 0.0 { (c, r) } else { (to_world(&transform, c), r * transform.scale.abs()) };
+            let (center, radius) = world(center, radius);
+            let (render_center, render_radius) = world(render_center, render_radius);
+            out.instances.push(InstanceCollision { instance: i as u16, definition, transform, center, radius, render_center, render_radius });
         }
         out
     }
@@ -130,12 +155,21 @@ impl InstancedGeometry {
         let pw = [p.x, p.y, p.z];
         let vw = [v.i, v.j, v.k];
         for inst in &self.instances {
-            if !segment_reaches_sphere(pw, vw, best_t.min(1.0), inst.center, inst.radius) {
+            // A render-only test takes the definition's `render bsp[0]` when
+            // it has one (`instanced_geometry_test_vector_internal`, Ares
+            // `collisions.cpp:658`, halo3.dll `geometry_test_vector`
+            // `0x1802289E4` sets the bit).
+            let render = f.render_only_bsps()
+                .then(|| self.render_definitions.get(inst.definition as usize).and_then(Option::as_ref))
+                .flatten();
+            let (model, center, radius) = match render {
+                Some(m) => (Some(m), inst.render_center, inst.render_radius),
+                None => (self.definitions.get(inst.definition as usize).and_then(Option::as_ref), inst.center, inst.radius),
+            };
+            let Some(model) = model else { continue };
+            if radius < 0.0 || !segment_reaches_sphere(pw, vw, best_t.min(1.0), center, radius) {
                 continue;
             }
-            let Some(Some(model)) = self.definitions.get(inst.definition as usize) else {
-                continue;
-            };
             let (lp, lv) = to_local(&inst.transform, pw, vw);
             if let Some(hit) = model.test_vector(lp, lv, best_t, f) {
                 let n = model.hit_normal(&hit);

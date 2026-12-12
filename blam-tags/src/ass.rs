@@ -2428,7 +2428,7 @@ fn build_render_model_object(
     // render_model meshes are TRIANGLE STRIPS (default for H3 MCC),
     // unlike sbsp which is always lists. The schema enum is
     // `index buffer type` — value 5 = strip.
-    let is_strip = mesh_is_triangle_strip(mesh);
+    let is_strip = mesh_is_triangle_strip(mesh, mesh_pmt);
     // u16 `raw indices` first; fall back to u32 `raw indices32` for
     // meshes with >65k unique vertices (mirror JMS path). A strip is read
     // so its 16-bit restarts split it rather than name vertex 65,535.

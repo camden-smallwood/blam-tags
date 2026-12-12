@@ -221,6 +221,14 @@ pub struct ObjectProbe {
     /// position.
     pub bounds: Option<[f32; 6]>,
     pub positioned: Vec<(RealPoint3d, StoredProbe)>,
+    /// Halo 2 scenery: its `scenery object bucket refs` entry (parallel to
+    /// `scenery object info`): the per-vertex bucket (a `per_vertex` index)
+    /// and, per render-model section, the first vertex of that section in
+    /// the bucket (`section offsets`). What a per-vertex object draws with
+    /// (`rasterizer_visible_section_render` M 0x949950 →
+    /// `lightmap_group_get_color_vertex_buffer` /
+    /// `_incident_direction_vertex_buffer` at the section).
+    pub bucket: Option<(u16, Vec<u16>)>,
 }
 
 /// A scenario's lightmap (`sLdT`): its `Lbsp` references and level-wide
@@ -481,6 +489,7 @@ fn read_object_probes(root: TagStruct<'_>, game: GameId) -> (Vec<AirProbe>, Vec<
             probe: Some(stored_probe!(game, s, no_sh)),
             bounds: None,
             positioned: Vec::new(),
+            bucket: None,
         })
         .collect();
     let (machines, _) = decode_block::<MachineProbeRecord>(root, "device machine probes", game);
@@ -493,6 +502,7 @@ fn read_object_probes(root: TagStruct<'_>, game: GameId) -> (Vec<AirProbe>, Vec<
             probe: None,
             bounds: Some([m.x0, m.x1, m.y0, m.y1, m.z0, m.z1]),
             positioned: m.probes.iter().map(|p| (p.position, stored_probe!(game, p, no_sh))).collect(),
+            bucket: None,
         })
         .collect();
     (airprobes, scenery_probes, machine_probes)

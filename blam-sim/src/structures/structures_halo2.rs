@@ -202,11 +202,12 @@ pub fn structure_bsp_read_halo2_with_stats(
                 camera_fx: None,
                 weather: index8("weather"),
                 bounds: [c.read_real_bounds("bounds x"), c.read_real_bounds("bounds y"), c.read_real_bounds("bounds z")],
+                instance_buckets: instance_indices(&c),
                 ..StructureClusterInfo::default()
             }
         })
         .collect();
-    let definitions = def_block
+    let definitions: Vec<InstanceDefinitionInfo> = def_block
         .as_ref()
         .map(|b| {
             b.iter()
@@ -239,6 +240,22 @@ pub fn structure_bsp_read_halo2_with_stats(
             ..InstanceInfo::default()
         })
         .collect();
+    // The runtime world sphere (the skipped `sizeof(real_point3d)` and
+    // `sizeof(real)` at +60 and +72 that the cluster walk tests,
+    // `0x671BE0`): the definition's sphere through the instance's transform
+    // `[inferred: the writer was not read]`.
+    let mut instances = instances;
+    for instance in &mut instances {
+        let Some(d) = instance.definition.and_then(|d| definitions.get(usize::from(d))) else { continue };
+        let t = &instance.transform;
+        let c = d.bounding_sphere_center;
+        instance.world_sphere_center = blam_tags::math::RealPoint3d {
+            x: t.position.x + t.scale * (c.x * t.forward.i + c.y * t.left.i + c.z * t.up.i),
+            y: t.position.y + t.scale * (c.x * t.forward.j + c.y * t.left.j + c.z * t.up.j),
+            z: t.position.z + t.scale * (c.x * t.forward.k + c.y * t.left.k + c.z * t.up.k),
+        };
+        instance.world_sphere_radius = d.bounding_sphere_radius * t.scale;
+    }
     let (materials, _) = decode_block::<GeometryMaterial>(root, "materials", GAME);
     let materials = materials.iter().map(|m| m.shader.as_ref().and_then(tag_ref).unwrap_or_default()).collect();
     let (marker_records, _) = decode_block::<MarkerRecord>(root, "markers", GAME);
@@ -271,6 +288,24 @@ pub fn structure_bsp_read_halo2_with_stats(
 }
 
 /// A cluster's `portals` block, each element's index.
+/// A cluster's `instanced geometry indices`, as one bucket: the instances
+/// the cluster lists. Halo 2 draws an instance when a visible cluster lists
+/// it (`visibility_collection.cpp`, Sapien `0x671BE0`: per region cluster,
+/// each of `cluster+172`'s indices not yet marked is tested against the
+/// cluster's volumes, then marked); an instance no cluster lists is never
+/// drawn.
+pub(crate) fn instance_indices(cluster: &TagStruct<'_>) -> Vec<crate::structures::structures::InstanceBucket> {
+    let instances: Vec<u16> = cluster
+        .field("instanced geometry indices")
+        .and_then(|f| f.as_block())
+        .map(|b| b.iter().filter_map(|i| first_int(&i).and_then(|v| index16(v as i64))).collect())
+        .unwrap_or_default();
+    if instances.is_empty() {
+        return Vec::new();
+    }
+    vec![crate::structures::structures::InstanceBucket { mesh: None, definition: None, instances }]
+}
+
 pub(crate) fn portal_indices(cluster: &TagStruct<'_>) -> Vec<u16> {
     cluster
         .field("portals")
@@ -378,14 +413,37 @@ fn read_lightmap(group: Option<&TagStruct<'_>>, model: &StructureBspModel, avail
                 .collect()
         })
         .unwrap_or_default();
+    // `scenery object bucket refs`, parallel to `scenery object info`: each
+    // entry's bucket and its per-section first vertices (F16 H2-MAT).
+    let scenery_buckets: Vec<Option<(u16, Vec<u16>)>> = group
+        .and_then(|g| g.field("scenery object bucket refs").and_then(|f| f.as_block()))
+        .map(|b| {
+            b.iter()
+                .map(|r| {
+                    let bucket = field_index(&r, "bucket index")?;
+                    let offsets = r
+                        .field("section offsets")
+                        .and_then(|f| f.as_block())
+                        .map(|o| o.iter().map(|e| e.read_int_any("section offset").or_else(|| e.read_int_any("section offset*")).unwrap_or(0) as u16).collect())
+                        .unwrap_or_default();
+                    Some((bucket, offsets))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let scenery_probes = group
         .and_then(|g| g.field("scenery object info").and_then(|f| f.as_block()))
         .map(|b| {
             b.iter()
-                .map(|s| ObjectProbe {
-                    unique_id: s.read_int_any("unique id").unwrap_or(0) as i32,
-                    origin_bsp: field_index(&s, "origin bsp index"),
+                // The fields are `unique ID` and `origin BSP index` (field
+                // names match exactly: `unique id` read every id as 0, so no
+                // scenery ever found its entry).
+                .enumerate()
+                .map(|(i, s)| ObjectProbe {
+                    unique_id: s.read_int_any("unique ID").unwrap_or(0) as i32,
+                    origin_bsp: field_index(&s, "origin BSP index"),
                     object_type: s.read_int_any("type").map(|t| t.to_string()),
+                    bucket: scenery_buckets.get(i).cloned().flatten(),
                     ..ObjectProbe::default()
                 })
                 .collect()

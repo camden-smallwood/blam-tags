@@ -269,7 +269,8 @@ pub fn reach_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     if !(options.object_lighting || options.decals || options.decorators) {
         return out;
     }
-    let mappings = level_sampling_load(p, level, SamplingOptions { albedo: false });
+    // The materials' albedo: the decorators' ground colour (`light_placement`).
+    let mappings = level_sampling_load(p, level, SamplingOptions { albedo: true });
     out.warnings.extend_from_slice(&mappings.warnings);
     step(&mut out, "surface mappings");
 

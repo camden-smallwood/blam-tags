@@ -418,6 +418,12 @@ pub struct LightPlacement {
     pub position: RealPoint3d,
     pub rotation: RealEulerAngles3d,
     pub flags: PlacementFlags,
+    /// Halo 2: the placement's `light data.lightmap type` is `lightmaps
+    /// only`, read by option name. `light_new_from_scenario` (MCC
+    /// `halo2_tag_test.exe` M `0x8EB8E0`) compares the short at placement
+    /// +64 with 3 and creates no light for it outside game modes 4 and 5
+    /// (`sub_8EDE70`) unless the tag names a `lens flare`.
+    pub lightmaps_only: bool,
 }
 
 /// A cubemap sample point (Halo 3 on).
@@ -1103,14 +1109,22 @@ impl Builder {
     fn read_light_volumes(&mut self, layer: &Layer<'_>, (block, palette): (&str, &str)) -> usize {
         let (elements, _) = decode_block::<ScenarioCreature9>(layer.root, block, self.game);
         let (palette, _) = decode_block::<ScenarioObjectPaletteEntry>(layer.root, palette, self.game);
-        for e in &elements {
+        let stored = layer.root.field_path(block).and_then(|f| f.as_block());
+        for (i, e) in elements.iter().enumerate() {
             let raw = e.raw(self.game);
+            let lightmaps_only = stored
+                .as_ref()
+                .and_then(|b| b.element(i))
+                .and_then(|el| el.field_path("light data/lightmap type"))
+                .and_then(|f| f.enum_option().map(|o| blam_tags::option_display_name(o).eq_ignore_ascii_case("lightmaps only")))
+                .unwrap_or(false);
             self.model.light_volumes.push(LightPlacement {
                 definition: raw.palette.and_then(|p| palette.get(p as usize)).and_then(|e| tag_ref(&e.name)),
                 name: layer.name(raw.name),
                 position: raw.position,
                 rotation: raw.rotation,
                 flags: raw.flags,
+                lightmaps_only,
             });
         }
         elements.len()

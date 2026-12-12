@@ -775,6 +775,13 @@ pub struct RenderMesh {
     /// a waterfall's liquid/sheet/mist) composited in a fixed, view-independent
     /// order. Engine `submit_object_mesh_parts @ 0x1806E1BF0` checks `& 2`.
     pub use_region_index_for_sorting: bool,
+    /// `mesh->flags & _mesh_has_vertex_color_bit` (MeshFlags bit 0): the
+    /// mesh carries a baked per-vertex colour ([`RenderVertex::vert_color`]),
+    /// and an object part drawn with the static-lighting entry takes
+    /// `_entry_point_vertex_color_lighting` (`static_per_vertex_color`)
+    /// instead (Ares `render/render_mesh.cpp:536`,
+    /// `draw_bundle_recorder.cpp:429`).
+    pub has_vertex_color: bool,
 }
 
 impl RenderMesh {
@@ -793,6 +800,7 @@ impl RenderMesh {
             parts,
             rigid_node_index,
             use_region_index_for_sorting: false,
+            has_vertex_color: false,
         }
     }
 }
@@ -2776,6 +2784,7 @@ where
         let mesh_flags: Flags<MeshFlags, u32> = mesh.flags_named("mesh flags").unwrap_or_default();
         let use_region_index_for_sorting =
             mesh_flags.contains(MeshFlags::UseRegionIndexForSorting);
+        let has_vertex_color = mesh_flags.contains(MeshFlags::MeshHasVertexColor);
 
         let empty_mesh = || RenderMesh {
             subparts: Vec::new(),
@@ -2784,6 +2793,7 @@ where
             parts: Vec::new(),
             rigid_node_index,
             use_region_index_for_sorting,
+            has_vertex_color,
         };
         let Some(pmt) = pmt_block.element(mi) else {
             out.push(empty_mesh());
@@ -2817,7 +2827,7 @@ where
 
         let is_strip = match index_format {
             IndexFormatPolicy::ForceTriangleList => false,
-            IndexFormatPolicy::PerMeshSchema => crate::geometry::mesh_is_triangle_strip(&mesh),
+            IndexFormatPolicy::PerMeshSchema => crate::geometry::mesh_is_triangle_strip(&mesh, &pmt),
         };
         // The 16-bit `raw indices`, or `raw indices32` for a mesh with more
         // vertices than 16 bits address (Reach, Halo 4 and Halo 2
@@ -2960,6 +2970,7 @@ where
             parts,
             rigid_node_index,
             use_region_index_for_sorting,
+            has_vertex_color,
         });
     }
     Ok(out)

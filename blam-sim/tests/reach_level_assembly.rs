@@ -415,3 +415,186 @@ fn m35_assembles() {
         assert!(rho >= 0.5 && rho >= rho_shuffled + 0.3);
     }
 }
+
+/// R-DECO diagnostic: forge_halo's decorator light bytes as the shader reads
+/// them (`rgb/255 · 2^(a/4 − 31.75)`) and the sun byte, per set.
+#[test]
+#[ignore]
+fn forge_halo_decorator_light_census() {
+    let Some(mut kit) = kit() else { return };
+    let level = load(&mut kit, FORGE_HALO);
+    let a = reach_level_assembly(&level, &mut kit);
+    print("forge_halo", &level, &a);
+    for (i, d) in a.decorators.definitions.iter().enumerate() {
+        if let Some(d) = d {
+            eprintln!("set {i}: shader {} flags {} max lod {} lods {:?} cull {} base {:?} lod models {:?} texture {:?} contrast {:?} wave {:?} translucency {:?}", d.render_shader, d.render_flags, d.max_valid_lod, d.lods, d.cull_block_size, d.render_model.as_ref().map(|r| r.path.clone()), d.lod_models.iter().map(|m| m.as_ref().map(|r| r.path.clone())).collect::<Vec<_>>(), d.texture.as_ref().map(|r| r.path.clone()), d.contrast, d.wave_flow, d.translucency_constant());
+        }
+    }
+    for d in &a.decorators.bsps {
+        for (si, buffer) in d.buffers.iter().enumerate() {
+            let n = buffer.len() / 16;
+            let mut lum = Vec::new();
+            let mut sun = Vec::new();
+            let mut exps = Vec::new();
+            for k in 0..n {
+                let b = &buffer[16 * k..16 * k + 16];
+                let e = 2f32.powf(f32::from(b[15]) / 4.0 - 31.75);
+                lum.push([b[12], b[13], b[14]].map(|c| f32::from(c) / 255.0 * e));
+                sun.push(b[4]);
+                exps.push(b[15]);
+            }
+            lum.sort_by(|x, y| x[1].partial_cmp(&y[1]).unwrap());
+            let pick = |q: f32| lum.get(((lum.len() as f32 - 1.0) * q) as usize).copied();
+            sun.sort();
+            exps.sort();
+            eprintln!(
+                "bsp {} set {} (scenario {}): {n} instances; light p10 {:?} p50 {:?} p90 {:?}; sun p10 {:?} p50 {:?} p90 {:?}; exp p50 {:?}; first {:?}",
+                d.bsp,
+                si,
+                d.sets.get(si).copied().unwrap_or(usize::MAX),
+                pick(0.1),
+                pick(0.5),
+                pick(0.9),
+                sun.get(n / 10),
+                sun.get(n / 2),
+                sun.get(n * 9 / 10),
+                exps.get(n / 2),
+                buffer.get(0..16)
+            );
+        }
+    }
+}
+
+/// forge_halo's decorators light from the ground under them: the
+/// placements' rays meet the structure and read its lightmap, as
+/// `light_placement` does (the surface-to-triangle mappings unpacked from
+/// Reach's dword); under 1% fall back to the sky. The control: every
+/// placement lit by the sky (the old reading, which found no triangle) is
+/// about four times brighter at the median than the ground's light.
+#[test]
+fn forge_halo_decorators_light_from_the_ground() {
+    let Some(mut kit) = kit() else { return };
+    let level = load(&mut kit, FORGE_HALO);
+    let a = reach_level_assembly(&level, &mut kit);
+    let (placed, from_sky): (usize, usize) = a.decorators.bsps.iter().fold((0, 0), |(p, s), d| (p + d.lit, s + d.lit_from_sky));
+    eprintln!("forge_halo decorators: {placed} lit, {from_sky} from the sky");
+    assert!(placed > 100_000);
+    assert!(from_sky * 100 < placed, "{from_sky} of {placed} fell back to the sky");
+    // The control: the sky's light at normal up against the placements'.
+    let d = &a.decorators.bsps[0];
+    let mut green: Vec<f32> = d.buffers.iter().flat_map(|b| b.chunks(16).map(|x| f32::from(x[13]) / 255.0 * 2f32.powf(f32::from(x[15]) / 4.0 - 31.75)).collect::<Vec<_>>()).collect();
+    green.sort_by(f32::total_cmp);
+    let median = green[green.len() / 2];
+    eprintln!("median decoded green light {median}");
+    assert!(median < 0.6, "the ground's light, not the sky's (about 1.1 at the median when every placement took the sky)");
+}
+
+/// The Reach sampler reads the hit material's albedo, which the decorators'
+/// light takes as their ground colour (`light_placement`, X `0x82797D00`):
+/// downward rays from forge_halo's decorator placements find a non-zero
+/// albedo on the terrain. The control: the same rays with the sampling
+/// loaded without albedo give zero, the colour the bake used to stand in
+/// with 0.3 grey.
+#[test]
+fn forge_halo_decorator_rays_read_the_ground_albedo() {
+    use blam_sim::decorators::decorator_bake_reach::reach_decorator_inputs_load;
+    let Some(mut kit) = kit() else { return };
+    let level = load(&mut kit, FORGE_HALO);
+    let with = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: true });
+    let without = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: false });
+    let sampling = reach_sampling_load(&mut kit, &level);
+    let inputs = reach_decorator_inputs_load(&mut kit, &level);
+    let (mut hits, mut coloured, mut control) = (0usize, 0usize, 0usize);
+    let mut sum = [0.0f32; 3];
+    let tinted = inputs.sets.iter().flat_map(|s| &s.placements).filter(|p| p.ground_tint > 0).count();
+    for set in &inputs.sets {
+        for p in set.placements.iter().step_by(97).take(60) {
+            let start = RealPoint3d { x: p.position.x, y: p.position.y, z: p.position.z + 0.5 };
+            let down = RealVector3d { i: 0.0, j: 0.0, k: -3.0 };
+            if let (ReachSampleOutcome::Success, Some(s)) = reach_sample(&level, &with, &sampling, start, down) {
+                hits += 1;
+                if s.albedo.iter().any(|&c| c > 0.0) {
+                    coloured += 1;
+                    (0..3).for_each(|k| sum[k] += s.albedo[k]);
+                }
+            }
+            if let (ReachSampleOutcome::Success, Some(s)) = reach_sample(&level, &without, &sampling, start, down) {
+                control += usize::from(s.albedo.iter().any(|&c| c > 0.0));
+            }
+        }
+    }
+    let mean = sum.map(|c| c / coloured.max(1) as f32);
+    eprintln!("forge_halo: {hits} ground hits, {coloured} with an albedo (mean {mean:?}); {tinted} placements carry a ground tint; control {control}");
+    assert!(hits > 100 && coloured * 10 > hits * 9, "{coloured} of {hits}");
+    assert_eq!(control, 0, "no albedo loaded, none read");
+}
+
+/// R-DECO diagnostic: m10's far rocks (BSP 0 instances 294, 279): their
+/// imposter transition, group and fades from the user's cameras.
+#[test]
+#[ignore]
+fn m10_far_rocks_census() {
+    use blam_sim::structures::structure_instance_imposters_reach::{group_draws_as_imposter, imposter_alpha, instance_imposters_load};
+    use blam_sim::visibility::visibility_collection::instance_fade_by_distance;
+    let Some(mut kit) = kit() else { return };
+    let level = load(&mut kit, "levels\\solo\\m10\\m10");
+    let found = instance_imposters_load(&mut kit, &level);
+    let cams = [[171.54f32, 71.80, -0.24], [187.70, 52.00, -2.20], [198.40, 39.10, -3.40], [204.35, 34.03, -3.44]];
+    for b in &level.bsps {
+        eprintln!("bsp {} instances {}", b.index, b.structure.instances.len());
+    }
+    let loaded = level.bsps.iter().find(|b| b.index == 0).unwrap();
+    let built = found.bsp(0).map(|b| &b.build);
+    // Every BSP instance within 8° of the first camera's view towards the rocks.
+    let dir = { let d = [2306.0f32 - 171.54, -3723.0 - 71.80, 145.0 + 0.24]; let l = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt(); [d[0]/l, d[1]/l, d[2]/l] };
+    let mut picked = Vec::new();
+    for b in &level.bsps {
+        for (i, info) in b.structure.instances.iter().enumerate() {
+            let c = info.world_sphere_center;
+            let v = [c.x - cams[0][0], c.y - cams[0][1], c.z - cams[0][2]];
+            let l = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt();
+            let cos = (v[0]*dir[0]+v[1]*dir[1]+v[2]*dir[2]) / l;
+            if b.index == 0 && (i == 0 || info.name.contains("rock") || info.name.contains("float") || (cos > 0.97)) {
+                picked.push((b.index, i));
+                eprintln!("near: bsp {} inst {i} {:?} r {:.1} d {:.0} transition {} policy {:?} center {:?} pos {:?} scale {}", b.index, info.name, info.world_sphere_radius, l, info.imposter_transition_distance, found.bsp(b.index).and_then(|x| x.build.policies.get(i).copied().flatten()), c, info.transform.position, info.transform.scale);
+            }
+        }
+    }
+    let _ = picked;
+    for b in &found.bsps {
+        for imp in &b.build.imposters {
+            let c = imp.world_center;
+            let v = [c[0] - cams[0][0], c[1] - cams[0][1], c[2] - cams[0][2]];
+            let l = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt();
+            let cos = (v[0]*dir[0]+v[1]*dir[1]+v[2]*dir[2]) / l;
+            if cos > 0.9 {
+                let g = b.build.groups.get(usize::from(imp.group));
+                let info = level.bsps.iter().find(|x| x.index == b.bsp).and_then(|x| x.structure.instances.get(usize::from(imp.instance)));
+                let fades: Vec<String> = cams.iter().map(|c| {
+                    let d = ((c[0] - imp.world_center[0]).powi(2) + (c[1] - imp.world_center[1]).powi(2) + (c[2] - imp.world_center[2]).powi(2)).sqrt();
+                    format!("d {d:.0} inst {:.2} imp {:.2} whole {:?}", instance_fade_by_distance(d, imp.transition_distance, 1.0), imposter_alpha(imp, g, *c, 1.0), g.map(|g| group_draws_as_imposter(g, *c, 1.0)))
+                }).collect();
+                let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                for v in &imp.vertices { for k in 0..3 { lo[k] = lo[k].min(v.position[k]); hi[k] = hi[k].max(v.position[k]); } }
+                eprintln!("  verts {} bbox {lo:?}..{hi:?} center {:?}", imp.vertices.len(), imp.world_center);
+                eprintln!("imposter: bsp {} inst {} {:?} kind {:?} policy {} transition {:.0} r {:.0} group {} max {:?} centrifugal {:?} sphere {:?}: {fades:?}", b.bsp, imp.instance, info.map(|i| i.name.clone()), imp.kind, imp.policy, imp.transition_distance, imp.world_radius, imp.group, g.map(|g| g.maximum_imposter_distance), g.map(|g| g.minimum_centrifugal_distance), info.map(|i| i.world_sphere_center));
+            }
+        }
+    }
+    for &i in &[294usize, 279] {
+        let info = &loaded.structure.instances[i];
+        let td = built.and_then(|b| b.transition_distances.get(i).copied().flatten());
+        let pol = built.and_then(|b| b.policies.get(i).copied().flatten());
+        eprintln!("instance {i}: stored transition {} build {td:?} policy {pol:?} info {:?}", info.imposter_transition_distance, info);
+        if let Some(b) = built {
+            for imp in b.imposters.iter().filter(|m| usize::from(m.instance) == i) {
+                let g = b.groups.get(usize::from(imp.group));
+                eprintln!("  imposter kind {:?} group {} transition {} center {:?} r {} group max {:?} centrifugal {:?}", imp.kind, imp.group, imp.transition_distance, imp.world_center, imp.world_radius, g.map(|g| g.maximum_imposter_distance), g.map(|g| g.minimum_centrifugal_distance));
+                for c in &cams {
+                    let d = ((c[0] - imp.world_center[0]).powi(2) + (c[1] - imp.world_center[1]).powi(2) + (c[2] - imp.world_center[2]).powi(2)).sqrt();
+                    eprintln!("    cam {c:?}: d {d:.1} inst fade {:.3} imposter {:.3} group whole {:?}", instance_fade_by_distance(d, td.unwrap_or(info.imposter_transition_distance), 1.0), imposter_alpha(imp, g, *c, 1.0), g.map(|g| group_draws_as_imposter(g, *c, 1.0)));
+                }
+            }
+        }
+    }
+}

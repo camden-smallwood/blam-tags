@@ -45,12 +45,15 @@
 //! **The background plates** (G-H2; drawn before the particles, one
 //! full-screen pass per plate element): see [`plate_still`].
 //!
-//! Divergences (labelled): the wind model (`sub_6D2900`, the tag's
-//! `heading/pitch/strength` turned into a vector by a postprocess not read)
-//! is left at rest, so the wind term is 0; `weather polyhedra` and
-//! `exclusion radius` (which kill particles) are not applied; the field is a
-//! still: particles placed by the game's generator in the box and their
-//! velocities run [`STILL_TICKS`] ticks.
+//! The wind ([`WindState`]): the tag's postprocess and `sub_6D2900`.
+//!
+//! Divergences (labelled): `weather polyhedra` and
+//! `exclusion radius` (which kill particles) are not applied; the field
+//! starts as a still: particles placed by the game's generator in the box
+//! and their velocities run [`STILL_TICKS`] ticks. From there
+//! [`WeatherLive`] keeps them as the game does: world positions (`+0` of
+//! the 20-byte record, which the draw projects) moved each tick and wrapped
+//! into the box around the camera of the moment ([`weather_wrap`]).
 
 use blam_tags::TagStruct;
 
@@ -112,6 +115,173 @@ pub struct WeatherParticleSystem {
     pub opacity: (f32, f32),
     pub rain_streak_scale: f32,
     pub rain_line_width: f32,
+    /// The tag's `wind model` terms the update reads (copied from the tag
+    /// onto each system so a system can be stepped alone, [`WeatherLive`]).
+    pub wind: WeatherWind,
+}
+
+/// The `wind model` terms the particle update reads (`M 0x6ACD90`'s `a2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WeatherWind {
+    pub turbulence_scale: [f32; 3],
+    pub turbulence_rate: f32,
+    pub gravity: f32,
+    /// The wind itself ([`WindState`]).
+    pub model: WindModel,
+}
+
+/// The `wind model`'s authored wind (`global_wind_model_struct_2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WindModel {
+    /// `wind primary heading/pitch/strength` (radians as stored, the game
+    /// takes them raw).
+    pub primary: [f32; 3],
+    pub primary_rate: f32,
+    pub primary_min_strength: f32,
+    /// `wind gusting heading/pitch/strength`.
+    pub gust: [f32; 3],
+    pub gust_direction_rate: f32,
+    pub gust_strength_rate: f32,
+    pub gust_cone_angle: f32,
+}
+
+/// A heading/pitch pair as a unit vector (`sub_6D25B0`: `s = sin(π/2 −
+/// pitch)`, `(cos h·s, sin h·s, cos(π/2 − pitch))`).
+fn heading_pitch(heading: f32, pitch: f32) -> [f32; 3] {
+    let s = (std::f32::consts::FRAC_PI_2 - pitch).sin();
+    [heading.cos() * s, heading.sin() * s, (std::f32::consts::FRAC_PI_2 - pitch).cos()]
+}
+
+fn normalized(v: [f32; 3]) -> [f32; 3] {
+    let length = dot(v, v).sqrt();
+    if length.abs() >= 1e-4 { v.map(|c| c / length) } else { v }
+}
+
+/// The wind model's runtime state (the struct's pads), set up by the
+/// `weather_system` postprocess (`0x6B3980` → `sub_6D25B0` on `+0x18`) and
+/// stepped each frame before the plates and particles (`render_weather` →
+/// `sub_6D2900`):
+///
+/// - **Postprocess**: the primary direction from its heading/pitch, the
+///   maximum strength its strength (the minimum clamped to it); the gust
+///   direction `G` likewise, the gust strength its strength; the cone
+///   `tan(gust cone angle)`; the primary state and the gust strength state
+///   `real_random` 0..1, the two gust angles `real_random_range` −1..1; the
+///   gust's sideways axes `A = normalize(G × (0, 0, 1))`, `B = normalize(A ×
+///   G)`.
+/// - **Step** (`dt` the frame's): the primary state walks `± rate × dt`
+///   (0..1), the wind is `direction × (min + (max − min) × state)`; the gust
+///   angles walk `± gust directional rate × dt` (−1..1), the gust strength
+///   state `± gust strength rate × dt` (0..1); the wind gains `normalize(G +
+///   B·a·cone + A·b·cone) × gust strength × state`.
+///
+/// One state per tag, stepped once a frame ([`TagWind`]), as the game
+/// steps it before the tag's plates and particle systems.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindState {
+    direction: [f32; 3],
+    min: f32,
+    max: f32,
+    primary_rate: f32,
+    primary: f32,
+    gust: [f32; 3],
+    gust_strength: f32,
+    cone: f32,
+    gust_direction_rate: f32,
+    gust_strength_rate: f32,
+    angles: [f32; 2],
+    gusting: f32,
+    across: [[f32; 3]; 2],
+    /// The wind this step (`+32`).
+    pub wind: [f32; 3],
+}
+
+impl WindState {
+    /// The postprocess (above).
+    pub fn new(model: &WindModel, random: &mut WeatherRandom) -> WindState {
+        let direction = heading_pitch(model.primary[0], model.primary[1]);
+        let max = model.primary[2];
+        let gust = heading_pitch(model.gust[0], model.gust[1]);
+        let primary = random.next_unit();
+        let gusting = random.next_unit();
+        let cone = model.gust_cone_angle.tan();
+        let angles = [random.signed(), random.signed()];
+        let a = normalized(cross(gust, [0.0, 0.0, 1.0]));
+        let b = normalized(cross(a, gust));
+        WindState {
+            direction,
+            min: model.primary_min_strength.min(max),
+            max,
+            primary_rate: model.primary_rate,
+            primary,
+            gust,
+            gust_strength: model.gust[2],
+            cone,
+            gust_direction_rate: model.gust_direction_rate,
+            gust_strength_rate: model.gust_strength_rate,
+            angles,
+            gusting,
+            across: [b, a],
+            wind: [0.0; 3],
+        }
+    }
+
+    /// One frame's step (above); returns the wind.
+    pub fn step(&mut self, dt: f32, random: &mut WeatherRandom) -> [f32; 3] {
+        self.primary = (self.primary + random.signed() * self.primary_rate * dt).clamp(0.0, 1.0);
+        let strength = self.min + (self.max - self.min) * self.primary;
+        let mut wind = self.direction.map(|v| v * strength);
+        self.angles[0] = (self.angles[0] + random.signed() * self.gust_direction_rate * dt).clamp(-1.0, 1.0);
+        self.angles[1] = (self.angles[1] + random.signed() * self.gust_direction_rate * dt).clamp(-1.0, 1.0);
+        self.gusting = (self.gusting + random.signed() * self.gust_strength_rate * dt).clamp(0.0, 1.0);
+        let [b, a] = self.across;
+        let k0 = self.angles[0] * self.cone;
+        let k1 = self.angles[1] * self.cone;
+        let gust = normalized(std::array::from_fn(|i| self.gust[i] + b[i] * k0 + a[i] * k1));
+        let k = self.gust_strength * self.gusting;
+        for i in 0..3 {
+            wind[i] += gust[i] * k;
+        }
+        self.wind = wind;
+        wind
+    }
+}
+
+/// A weather tag's one wind (`render_weather`: `sub_6D2900` on the tag
+/// once a frame, before its plates and particle systems read `+32`):
+/// stepped by the time since the clock it last saw, at most
+/// [`LIVE_MAX_STEP`]; a clock that stood still (or ran back) steps nothing
+/// and reads the same wind. The first read steps by 0 (the game's first
+/// frame after its clock is reset).
+#[derive(Debug, Clone)]
+pub struct TagWind {
+    state: WindState,
+    random: WeatherRandom,
+    time: Option<f32>,
+}
+
+impl TagWind {
+    /// The tag's postprocess on `model`, drawing from `seed`.
+    pub fn new(model: &WindModel, seed: u32) -> TagWind {
+        let mut random = WeatherRandom(seed);
+        let state = WindState::new(model, &mut random);
+        TagWind { state, random, time: None }
+    }
+
+    /// The wind at clock `time` (`None`: no time passes).
+    pub fn at(&mut self, time: Option<f32>) -> [f32; 3] {
+        match (self.time, time) {
+            (None, _) => {
+                self.time = time;
+                self.state.step(0.0, &mut self.random)
+            }
+            (Some(last), Some(now)) if now > last && (now - last).is_finite() => {
+                self.time = Some(now);
+                self.state.step((now - last).min(LIVE_MAX_STEP), &mut self.random)
+            }
+            _ => self.state.wind,
+        }
+    }
 }
 
 /// A `weather_system` tag: its particle systems and the wind model's terms
@@ -138,6 +308,22 @@ fn vec3(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
 impl WeatherSystem {
     pub fn from_tag(r: &TagRef, root: &TagStruct<'_>) -> WeatherSystem {
         let real = |s: &TagStruct<'_>, name: &str| s.read_real(name).unwrap_or(0.0);
+        let wind = root.field("wind model").and_then(|f| f.as_struct());
+        let wind_real = |name: &str| wind.as_ref().and_then(|w| w.read_real(name)).unwrap_or(0.0);
+        let wind_terms = WeatherWind {
+            turbulence_scale: wind.as_ref().map_or([0.0; 3], |w| vec3(w, "turbulence_scale x, y, z")),
+            turbulence_rate: wind_real("turbulance rate of change"),
+            gravity: wind_real("gravity constant"),
+            model: WindModel {
+                primary: wind.as_ref().map_or([0.0; 3], |w| vec3(w, "wind primary heading/pitch/strength")),
+                primary_rate: wind_real("primary rate of change"),
+                primary_min_strength: wind_real("primary min strength"),
+                gust: wind.as_ref().map_or([0.0; 3], |w| vec3(w, "wind gusting heading/pitch/strength")),
+                gust_direction_rate: wind_real("gust diretional rate of change"),
+                gust_strength_rate: wind_real("gust strength rate of change"),
+                gust_cone_angle: wind_real("gust cone angle"),
+            },
+        };
         let systems = root
             .field("particle system")
             .and_then(|f| f.as_block())
@@ -156,12 +342,11 @@ impl WeatherSystem {
                         opacity: (real(&e, "mininum opacity"), real(&e, "maxinum opacity")),
                         rain_streak_scale: real(&e, "rain streak scale"),
                         rain_line_width: real(&e, "rain line width"),
+                        wind: wind_terms,
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let wind = root.field("wind model").and_then(|f| f.as_struct());
-        let wind_real = |name: &str| wind.as_ref().and_then(|w| w.read_real(name)).unwrap_or(0.0);
         WeatherSystem {
             tag: r.clone(),
             systems,
@@ -169,11 +354,11 @@ impl WeatherSystem {
             background_plates: root
                 .field("background plates")
                 .and_then(|f| f.as_block())
-                .map(|b| b.iter().map(|e| WeatherBackgroundPlate::from_element(&e)).collect())
+                .map(|b| b.iter().map(|e| WeatherBackgroundPlate { wind: wind_terms, ..WeatherBackgroundPlate::from_element(&e) }).collect())
                 .unwrap_or_default(),
-            turbulence_scale: wind.as_ref().map_or([0.0; 3], |w| vec3(w, "turbulence_scale x, y, z")),
-            turbulence_rate: wind_real("turbulance rate of change"),
-            gravity: wind_real("gravity constant"),
+            turbulence_scale: wind_terms.turbulence_scale,
+            turbulence_rate: wind_terms.turbulence_rate,
+            gravity: wind_terms.gravity,
             fade_radius: real(root, "fade radius"),
         }
     }
@@ -281,6 +466,11 @@ pub struct WeatherParticle {
 pub fn weather_field(weather: &WeatherSystem, system: &WeatherParticleSystem, seed: u32) -> Vec<WeatherParticle> {
     let mut random = WeatherRandom(seed);
     let [w, h, d] = system.view_box;
+    // The wind each tick ([`WindState`]), stepped from the postprocess on
+    // its own generator so the field's draws stay as they were.
+    let mut wind_random = WeatherRandom(seed ^ 0x57_1D00);
+    let mut wind = WindState::new(&system.wind.model, &mut wind_random);
+    let winds: Vec<[f32; 3]> = (0..STILL_TICKS).map(|_| wind.step(STILL_DT, &mut wind_random)).collect();
     let mut out = Vec::with_capacity(system.max_particles as usize);
     for _ in 0..system.max_particles {
         let mut mass = random.range(system.mass.0, system.mass.1);
@@ -288,14 +478,14 @@ pub fn weather_field(weather: &WeatherSystem, system: &WeatherParticleSystem, se
         let size = random.range(system.size.0, system.size.1);
         let mut state = [random.signed(), random.signed(), random.signed()];
         let camera = [(random.next_unit() - 0.5) * w, (random.next_unit() - 0.5) * h, -random.next_unit() * d];
-        for _ in 0..STILL_TICKS {
+        for tick_wind in &winds {
             for s in &mut state {
                 *s = (*s + random.signed() * weather.turbulence_rate * STILL_DT).clamp(-1.0, 1.0);
             }
             if mass <= 1e-4 {
                 mass = random.next_unit() * 0.7 + 0.1;
             }
-            let force: [f32; 3] = std::array::from_fn(|k| weather.turbulence_scale[k] * state[k]);
+            let force: [f32; 3] = std::array::from_fn(|k| weather.turbulence_scale[k] * state[k] + tick_wind[k]);
             velocity[0] += force[0] / mass * STILL_DT;
             velocity[1] += force[1] / mass * STILL_DT;
             velocity[2] += (force[2] / mass - weather.gravity) * STILL_DT;
@@ -360,66 +550,243 @@ pub fn opacity_byte(o: f32) -> f32 {
     ((o * 256.0) as i32 & 0xFF) as f32 / 255.0
 }
 
+/// The camera's axes: right (`forward × up`), up, forward.
+fn camera_axes(camera: &WeatherCamera) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    (cross(camera.forward, camera.up), camera.up, camera.forward)
+}
+
+/// A camera-space point (x right, y up, z ≤ 0 in front) in the world.
+pub fn weather_camera_to_world(camera: &WeatherCamera, c: [f32; 3]) -> [f32; 3] {
+    let (right, up, f) = camera_axes(camera);
+    std::array::from_fn(|k| camera.position[k] + right[k] * c[0] + up[k] * c[1] - f[k] * c[2])
+}
+
+/// A world point in camera space (the inverse of [`weather_camera_to_world`]).
+pub fn weather_world_to_camera(camera: &WeatherCamera, p: [f32; 3]) -> [f32; 3] {
+    let (right, up, f) = camera_axes(camera);
+    let d: [f32; 3] = std::array::from_fn(|k| p[k] - camera.position[k]);
+    [dot(d, right), dot(d, up), -dot(d, f)]
+}
+
 /// The six corners (two triangles) of every particle of `field` drawn from
-/// `camera` (module doc), `fade` the near fade's factor.
+/// `camera` (module doc), `fade` the near fade's factor. The still field's
+/// camera-space positions are placed in the world from this camera.
 pub fn weather_corners(system: &WeatherParticleSystem, field: &[WeatherParticle], camera: &WeatherCamera, fade: f32) -> Vec<WeatherCorner> {
-    let f = camera.forward;
-    let up = camera.up;
-    let right = cross(f, up);
-    let min_px = camera.height / 480.0;
-    let max_px = min_px * 64.0;
     let mut out = Vec::with_capacity(field.len() * 6);
     for particle in field {
-        let [cx, cy, cz] = particle.camera;
-        let p: [f32; 3] = std::array::from_fn(|k| camera.position[k] + right[k] * cx + up[k] * cy - f[k] * cz);
-        let depth = dot(f, std::array::from_fn(|k| p[k] - camera.position[k])).abs().max(0.1);
-        // Pixels a sphere of radius `r` covers at the particle.
-        let pixels = |r: f32| 2.0 * r * camera.pixel_scale / depth;
-        let near = cx * cx + cy * cy + cz * cz;
-        let alpha = if !system.kind.streaks() && near < 0.04 { opacity_byte(near / 0.04 * fade) } else { 1.0 };
-        if system.kind.streaks() {
-            let k = system.rain_streak_scale / 30.0;
-            let tail: [f32; 3] = std::array::from_fn(|i| p[i] - particle.velocity[i] * k);
-            let along: [f32; 3] = std::array::from_fn(|i| tail[i] - p[i]);
-            let mut side = cross(along, f);
-            let length = dot(side, side).sqrt();
-            if length.abs() >= 1e-4 {
-                side = side.map(|v| v / length);
-            }
-            let scale = if system.rain_line_width < 0.1 { 500.0 } else { 1.0 };
-            let wanted = system.rain_line_width * scale;
-            let px = if min_px > wanted { min_px } else { max_px.min(wanted) };
-            let half = px / pixels(0.5) * 0.5;
-            let head_alpha = opacity_byte(system.opacity.0);
-            let tail_alpha = opacity_byte(system.opacity.1);
-            let at = |base: [f32; 3], s: f32, a: f32| WeatherCorner { position: std::array::from_fn(|i| base[i] + side[i] * s * half), uv: [0.0, 0.0], color: [1.0, 1.0, 1.0, a] };
-            out.extend([at(p, -1.0, head_alpha), at(p, 1.0, head_alpha), at(tail, 1.0, tail_alpha), at(p, -1.0, head_alpha), at(tail, 1.0, tail_alpha), at(tail, -1.0, tail_alpha)]);
-        } else {
-            let scale = if system.size.1 > 0.1 { 0.0005 } else { 1.0 };
-            let mut r = camera.frustum_height * 0.5 / 480.0 * particle.size * scale * 1000.0;
-            let projected = pixels(r);
-            if projected > 0.0 && min_px > projected {
-                r *= min_px / projected;
-            }
-            if projected > max_px {
-                r *= max_px / projected;
-            }
-            let at = |sx: f32, sy: f32, uv: [f32; 2]| WeatherCorner {
-                position: std::array::from_fn(|i| p[i] + right[i] * sx * r + up[i] * sy * r),
-                uv,
-                color: [1.0, 1.0, 1.0, alpha],
-            };
-            out.extend([
-                at(-1.0, 1.0, [0.0, 0.0]),
-                at(1.0, 1.0, [1.0, 0.0]),
-                at(-1.0, -1.0, [0.0, 1.0]),
-                at(1.0, 1.0, [1.0, 0.0]),
-                at(1.0, -1.0, [1.0, 1.0]),
-                at(-1.0, -1.0, [0.0, 1.0]),
-            ]);
-        }
+        particle_corners(system, weather_camera_to_world(camera, particle.camera), particle.velocity, particle.size, camera, fade, &mut out);
     }
     out
+}
+
+/// One particle's six corners at world position `p` (`M 0x6AACA0` projects
+/// the particle's world position, `+0`, with the view).
+fn particle_corners(system: &WeatherParticleSystem, p: [f32; 3], velocity: [f32; 3], size: f32, camera: &WeatherCamera, fade: f32, out: &mut Vec<WeatherCorner>) {
+    let (right, up, f) = camera_axes(camera);
+    let min_px = camera.height / 480.0;
+    let max_px = min_px * 64.0;
+    let rel: [f32; 3] = std::array::from_fn(|k| p[k] - camera.position[k]);
+    let depth = dot(f, rel).abs().max(0.1);
+    // Pixels a sphere of radius `r` covers at the particle.
+    let pixels = |r: f32| 2.0 * r * camera.pixel_scale / depth;
+    let near = dot(rel, rel);
+    let alpha = if !system.kind.streaks() && near < 0.04 { opacity_byte(near / 0.04 * fade) } else { 1.0 };
+    if system.kind.streaks() {
+        let k = system.rain_streak_scale / 30.0;
+        let tail: [f32; 3] = std::array::from_fn(|i| p[i] - velocity[i] * k);
+        let along: [f32; 3] = std::array::from_fn(|i| tail[i] - p[i]);
+        let mut side = cross(along, f);
+        let length = dot(side, side).sqrt();
+        if length.abs() >= 1e-4 {
+            side = side.map(|v| v / length);
+        }
+        let scale = if system.rain_line_width < 0.1 { 500.0 } else { 1.0 };
+        let wanted = system.rain_line_width * scale;
+        let px = if min_px > wanted { min_px } else { max_px.min(wanted) };
+        let half = px / pixels(0.5) * 0.5;
+        let head_alpha = opacity_byte(system.opacity.0);
+        let tail_alpha = opacity_byte(system.opacity.1);
+        let at = |base: [f32; 3], s: f32, a: f32| WeatherCorner { position: std::array::from_fn(|i| base[i] + side[i] * s * half), uv: [0.0, 0.0], color: [1.0, 1.0, 1.0, a] };
+        out.extend([at(p, -1.0, head_alpha), at(p, 1.0, head_alpha), at(tail, 1.0, tail_alpha), at(p, -1.0, head_alpha), at(tail, 1.0, tail_alpha), at(tail, -1.0, tail_alpha)]);
+    } else {
+        let scale = if system.size.1 > 0.1 { 0.0005 } else { 1.0 };
+        let mut r = camera.frustum_height * 0.5 / 480.0 * size * scale * 1000.0;
+        let projected = pixels(r);
+        if projected > 0.0 && min_px > projected {
+            r *= min_px / projected;
+        }
+        if projected > max_px {
+            r *= max_px / projected;
+        }
+        let at = |sx: f32, sy: f32, uv: [f32; 2]| WeatherCorner {
+            position: std::array::from_fn(|i| p[i] + right[i] * sx * r + up[i] * sy * r),
+            uv,
+            color: [1.0, 1.0, 1.0, alpha],
+        };
+        out.extend([
+            at(-1.0, 1.0, [0.0, 0.0]),
+            at(1.0, 1.0, [1.0, 0.0]),
+            at(-1.0, -1.0, [0.0, 1.0]),
+            at(1.0, 1.0, [1.0, 0.0]),
+            at(1.0, -1.0, [1.0, 1.0]),
+            at(-1.0, -1.0, [0.0, 1.0]),
+        ]);
+    }
+}
+
+/// The view box's wrap (`M 0x6ACD90`, after the move): the particle's world
+/// position `p` in camera space; per axis `t = v/extent − trunc(v/extent)`,
+/// x and y brought into ±0.5 (one added below −0.5, one taken above 0.5),
+/// z into (−1, 0] (one taken above 0); then `× extent`. Only when an
+/// adjustment was made (or z lay past `−depth`) is the wrapped point turned
+/// back into the world and kept: `Some` of it; else the world position
+/// stays as it was (`None`), even a point a whole box away in x or y whose
+/// fraction needs no adjustment (as the game does). No wrap when any extent
+/// is ≤ 0.0001.
+pub fn weather_wrap(view_box: [f32; 3], camera: &WeatherCamera, p: [f32; 3]) -> Option<[f32; 3]> {
+    let [w, h, d] = view_box;
+    if w <= 1e-4 || h <= 1e-4 || d <= 1e-4 {
+        return None;
+    }
+    let c = weather_world_to_camera(camera, p);
+    let mut wrapped = false;
+    let mut centred = |v: f32, extent: f32| {
+        let mut t = v / extent - (v / extent).trunc();
+        if t < -0.5 {
+            t += 1.0;
+            wrapped = true;
+        } else if t > 0.5 {
+            t -= 1.0;
+            wrapped = true;
+        }
+        t * extent
+    };
+    let x = centred(c[0], w);
+    let y = centred(c[1], h);
+    if -d > c[2] {
+        wrapped = true;
+    }
+    let mut t = c[2] / d - (c[2] / d).trunc();
+    if t > 0.0 {
+        t -= 1.0;
+        wrapped = true;
+    }
+    let z = t * d;
+    wrapped.then(|| weather_camera_to_world(camera, [x, y, z]))
+}
+
+/// One live particle (`M 0x6ACD90`'s two records: position and colour at
+/// 20 bytes, velocity, turbulence state, mass at 32).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeatherLiveParticle {
+    /// In the world (`+0`): it stays there as the camera turns.
+    pub world: [f32; 3],
+    pub velocity: [f32; 3],
+    /// The turbulence state, −1..1 per axis (`+12`).
+    pub turbulence: [f32; 3],
+    pub mass: f32,
+    pub size: f32,
+}
+
+/// Longest time one [`WeatherLive::advance`] runs (`[deviation]`: the game
+/// steps every frame; a preview whose clock jumps, a pause or a long
+/// frame, runs at most this much).
+pub const LIVE_MAX_STEP: f32 = 1.0;
+
+/// A system's particles kept between frames, as the game keeps them: world
+/// positions moved by their velocities each tick and wrapped into the view
+/// box around the camera of the moment ([`weather_wrap`]). Turning the
+/// camera leaves them in the world (they move across the screen); the ones
+/// the turned box no longer holds wrap into it.
+#[derive(Debug, Clone)]
+pub struct WeatherLive {
+    pub particles: Vec<WeatherLiveParticle>,
+    random: WeatherRandom,
+    time: Option<f32>,
+}
+
+impl WeatherLive {
+    /// The still `field` placed in the world from `camera` (its positions
+    /// are camera-space), each particle given a mass and turbulence state
+    /// as the spawn draws them `[deviation: the still field does not keep
+    /// its own; drawn again from seed]`.
+    pub fn place(system: &WeatherParticleSystem, field: &[WeatherParticle], camera: &WeatherCamera, seed: u32) -> WeatherLive {
+        let mut random = WeatherRandom(seed);
+        let particles = field
+            .iter()
+            .map(|p| WeatherLiveParticle {
+                world: weather_camera_to_world(camera, p.camera),
+                velocity: p.velocity,
+                mass: random.range(system.mass.0, system.mass.1),
+                turbulence: [random.signed(), random.signed(), random.signed()],
+                size: p.size,
+            })
+            .collect();
+        WeatherLive { particles, random, time: None }
+    }
+
+    /// One update of `dt` seconds from `camera` (`M 0x6ACD90`): the
+    /// turbulence walks (z, x, y as the game draws them), the velocity gains
+    /// `((turbulence scale ⊙ state + wind) / mass − (0, 0, gravity)) × dt`
+    /// (`blowing`, the tag's wind this frame, [`TagWind`]), clamped to `max velocity`;
+    /// the position moves by it; then the box's wrap. A zero `dt` still
+    /// wraps.
+    pub fn tick(&mut self, system: &WeatherParticleSystem, dt: f32, camera: &WeatherCamera, blowing: [f32; 3]) {
+        let wind = system.wind;
+        for p in &mut self.particles {
+            for axis in [2, 0, 1] {
+                p.turbulence[axis] = (p.turbulence[axis] + self.random.signed() * wind.turbulence_rate * dt).clamp(-1.0, 1.0);
+            }
+            if p.mass <= 1e-4 {
+                p.mass = self.random.next_unit() * 0.7 + 0.1;
+            }
+            let force: [f32; 3] = std::array::from_fn(|k| wind.turbulence_scale[k] * p.turbulence[k] + blowing[k]);
+            p.velocity[0] += force[0] / p.mass * dt;
+            p.velocity[1] += force[1] / p.mass * dt;
+            p.velocity[2] += (force[2] / p.mass - wind.gravity) * dt;
+            let speed2 = dot(p.velocity, p.velocity);
+            let max = system.max_velocity;
+            if speed2 > max * max && speed2 > 1e-8 {
+                let k = max / speed2.sqrt();
+                p.velocity = p.velocity.map(|v| v * k);
+            }
+            for k in 0..3 {
+                p.world[k] += p.velocity[k] * dt;
+            }
+            if let Some(world) = weather_wrap(system.view_box, camera, p.world) {
+                p.world = world;
+            }
+        }
+    }
+
+    /// Bring the field to clock `time` (seconds) from `camera`: the time
+    /// since the last call in ticks of at most [`STILL_DT`] (at most
+    /// [`LIVE_MAX_STEP`]; none on the first call, a clock that stood still
+    /// or ran back), then the wrap. Returns the time run.
+    pub fn advance(&mut self, system: &WeatherParticleSystem, time: f32, camera: &WeatherCamera, blowing: [f32; 3]) -> f32 {
+        let elapsed = self.time.map_or(0.0, |last| time - last);
+        self.time = Some(time);
+        let mut left = if elapsed.is_finite() && elapsed > 0.0 { elapsed.min(LIVE_MAX_STEP) } else { 0.0 };
+        let run = left;
+        if left <= 0.0 {
+            self.tick(system, 0.0, camera, blowing);
+        }
+        while left > 0.0 {
+            let dt = left.min(STILL_DT);
+            self.tick(system, dt, camera, blowing);
+            left -= dt;
+        }
+        run
+    }
+
+    /// The corners of every particle from `camera` (module doc).
+    pub fn corners(&self, system: &WeatherParticleSystem, camera: &WeatherCamera, fade: f32) -> Vec<WeatherCorner> {
+        let mut out = Vec::with_capacity(self.particles.len() * 6);
+        for p in &self.particles {
+            particle_corners(system, p.world, p.velocity, p.size, camera, fade, &mut out);
+        }
+        out
+    }
 }
 
 /// `background plates/flags` bit 0, `forward motion`: the plates ride a
@@ -465,6 +832,8 @@ pub struct WeatherBackgroundPlate {
     pub tint: [[f32; 3]; 3],
     /// `mass 1..3`.
     pub mass: [f32; 3],
+    /// The tag's `wind model` terms ([`PlateLive`]); not an element field.
+    pub wind: WeatherWind,
 }
 
 impl WeatherBackgroundPlate {
@@ -485,6 +854,7 @@ impl WeatherBackgroundPlate {
             flags: e.read_int_any("flags").map_or(0, |v| v as u32),
             tint: std::array::from_fn(|i| rgb(&format!("tint color{i}"))),
             mass: std::array::from_fn(|i| real(&format!("mass {}", i + 1))),
+            wind: WeatherWind::default(),
         }
     }
 }
@@ -497,6 +867,8 @@ impl WeatherBackgroundPlate {
 pub struct PlateCamera {
     pub position: [f32; 3],
     pub forward: [f32; 3],
+    /// The view's up (the camera space [`PlateLive`] scrolls in).
+    pub up: [f32; 3],
     /// The frustum's height at unit depth, `2·tan(fovy/2)`.
     pub frustum_height: f32,
     /// `dword_1B9C8DC`, the far clip the depth digits are scaled by.
@@ -549,11 +921,19 @@ fn ring_fraction(x: f32) -> f32 {
 /// - **Coordinates** (`sub_6ADDF0`): case 2 the depth blend; cases 3..5
 ///   `scroll i × texture scale i + corner × scale i`.
 pub fn plate_still(plate: &WeatherBackgroundPlate, camera: &PlateCamera, intensity: f32) -> PlateFrame {
+    let range = plate.plate_z.1 - plate.plate_z.0;
+    let offset = if plate.flags & PLATE_FORWARD_MOTION != 0 && range != 0.0 { ring_fraction(dot(camera.position, camera.forward) / range) } else { 0.0 };
+    plate_values(plate, camera, intensity, offset, [[0.0; 2]; 3])
+}
+
+/// A plate's pass at ring offset `offset` with screen scrolls `scroll`
+/// (+308 + 8i): [`plate_still`]'s rules, the coordinates' offsets `scroll i
+/// × texture scale i` (`sub_6ADDF0` cases 3..5).
+fn plate_values(plate: &WeatherBackgroundPlate, camera: &PlateCamera, intensity: f32, offset: f32, scroll: [[f32; 2]; 3]) -> PlateFrame {
     let (near, far) = plate.plate_z;
     let range = far - near;
     let positions = if plate.flags & PLATE_AUTO_POSITION != 0 { PLATE_AUTO_POSITIONS } else { plate.positions };
     let forward = plate.flags & PLATE_FORWARD_MOTION != 0;
-    let offset = if forward && range != 0.0 { ring_fraction(dot(camera.position, camera.forward) / range) } else { 0.0 };
     let mut out = PlateFrame::default();
     let tint = plate.tint[0].map(|c| c.clamp(0.0, 1.0));
     for (i, &position) in positions.iter().enumerate() {
@@ -573,6 +953,7 @@ pub fn plate_still(plate: &WeatherBackgroundPlate, camera: &PlateCamera, intensi
         out.distance[i] = d;
         out.opacity[i] = opacity;
         out.uv_scale[i] = scale;
+        out.uv_offset[i] = scroll[i].map(|v| v * plate.texture_scale[i]);
         out.tint_colors[i] = [tint[0], tint[1], tint[2], 1.0];
         // +352 is 1 from the load on (no code writes it again).
         out.dot_factors[i] = [(opacity * intensity).clamp(0.0, 1.0), 0.0, 0.0, 0.0];
@@ -581,6 +962,116 @@ pub fn plate_still(plate: &WeatherBackgroundPlate, camera: &PlateCamera, intensi
     let blend = (blend_far - blend_near).max(1e-4);
     out.depth = [camera.z_far / blend, 0.0, -blend_near / blend];
     out
+}
+
+/// A plate element's runtime state kept between frames (`sub_6AC660`, one
+/// view's 184-byte window; reset by `sub_6ABF80`):
+///
+/// - the ring offset (+344) gains `dot(camera − previous camera (+296),
+///   forward) / (far − near)` each frame (`forward motion`), wrapped 0..1;
+/// - per plate i, the point straight ahead at its distance, `P = camera +
+///   forward·d` (+224 + 12i, world); its turbulence state (−1..1 per axis,
+///   random at reset) walks; its velocity (the tag's `move speed i` at load,
+///   updated in place) gains `(turbulence scale ⊙ state + wind − (0, 0,
+///   gravity)) / mass i × 30 × dt` (the mass only above 0.0001), clamped to
+///   `|move speed i|` at load (+396 + 4i, `sub_6ABF80`);
+/// - the screen scroll (+308 + 8i) gains, in the current camera's space,
+///   `x: P.x − Q.x`, `y: Q.y − P.y` for `Q` the *previous* frame's point
+///   moved by `velocity × dt`. So the plate scrolls with the camera's turn
+///   and motion (the world at its distance slides across the screen) and
+///   with its fall; the texture offset is `scroll × texture scale i`.
+///
+/// `[deviation]`: at reset the game's previous point is the world origin
+/// (a one-off phase in the first frame's scroll); here it is the first
+/// frame's own point, so the first frame is [`plate_still`].
+/// `[inferred]`: the turbulence walk is `± rate × dt`, as the particles'
+/// reading takes it (the update multiplies by the wind model's `+180`).
+#[derive(Debug, Clone)]
+pub struct PlateLive {
+    velocity: [[f32; 3]; 3],
+    max_speed: [f32; 3],
+    turbulence: [[f32; 3]; 3],
+    scroll: [[f32; 2]; 3],
+    ring: f32,
+    previous_camera: [f32; 3],
+    previous_point: Option<[[f32; 3]; 3]>,
+    random: WeatherRandom,
+    time: Option<f32>,
+}
+
+impl PlateLive {
+    /// The state at reset (`sub_6ABF80`) for `plate`.
+    pub fn new(plate: &WeatherBackgroundPlate, seed: u32) -> PlateLive {
+        let mut random = WeatherRandom(seed);
+        let turbulence = std::array::from_fn(|_| [random.signed(), random.signed(), random.signed()]);
+        PlateLive {
+            velocity: plate.move_speed,
+            max_speed: plate.move_speed.map(|v| dot(v, v).sqrt()),
+            turbulence,
+            scroll: [[0.0; 2]; 3],
+            ring: 0.0,
+            previous_camera: [0.0; 3],
+            previous_point: None,
+            random,
+            time: None,
+        }
+    }
+
+    /// The scrolls so far (tests).
+    pub fn scroll(&self) -> [[f32; 2]; 3] {
+        self.scroll
+    }
+
+    /// The frame's pass from `camera` at clock `time` (`None`: the last
+    /// clock, no time passes): the update above with the time since the
+    /// last call (none on the first, at most [`LIVE_MAX_STEP`]) and the
+    /// tag's wind this frame `blowing` ([`TagWind`]), then
+    /// [`plate_still`]'s values at the ring offset and scrolls.
+    pub fn frame(&mut self, plate: &WeatherBackgroundPlate, camera: &PlateCamera, time: Option<f32>, intensity: f32, blowing: [f32; 3]) -> PlateFrame {
+        let dt = match (self.time, time) {
+            (Some(last), Some(now)) if now > last && (now - last).is_finite() => (now - last).min(LIVE_MAX_STEP),
+            _ => 0.0,
+        };
+        if time.is_some() {
+            self.time = time;
+        }
+        let (near, far) = plate.plate_z;
+        let range = far - near;
+        if plate.flags & PLATE_FORWARD_MOTION != 0 && range != 0.0 {
+            let moved: [f32; 3] = std::array::from_fn(|k| camera.position[k] - self.previous_camera[k]);
+            self.ring = ring_fraction(self.ring + dot(moved, camera.forward) / range);
+        }
+        self.previous_camera = camera.position;
+        let values = plate_values(plate, camera, intensity, self.ring, self.scroll);
+        let view = WeatherCamera { position: camera.position, forward: camera.forward, up: camera.up, pixel_scale: 0.0, height: 0.0, frustum_height: camera.frustum_height };
+        let points: [[f32; 3]; 3] = std::array::from_fn(|i| weather_camera_to_world(&view, [0.0, 0.0, -values.distance[i]]));
+        let previous = self.previous_point.unwrap_or(points);
+        let wind = plate.wind;
+        for i in 0..3 {
+            for axis in [2, 0, 1] {
+                self.turbulence[i][axis] = (self.turbulence[i][axis] + self.random.signed() * wind.turbulence_rate * dt).clamp(-1.0, 1.0);
+            }
+            let mut force: [f32; 3] = std::array::from_fn(|k| wind.turbulence_scale[k] * self.turbulence[i][k] + blowing[k]);
+            force[2] -= wind.gravity;
+            if plate.mass[i] > 1e-4 {
+                force = force.map(|f| f / plate.mass[i]);
+            }
+            for k in 0..3 {
+                self.velocity[i][k] += force[k] * 30.0 * dt;
+            }
+            let speed = dot(self.velocity[i], self.velocity[i]).sqrt();
+            if speed > self.max_speed[i] && speed.abs() >= 1e-4 {
+                self.velocity[i] = self.velocity[i].map(|v| v / speed * self.max_speed[i]);
+            }
+            let q: [f32; 3] = std::array::from_fn(|k| previous[i][k] + self.velocity[i][k] * dt);
+            let q = weather_world_to_camera(&view, q);
+            let p = weather_world_to_camera(&view, points[i]);
+            self.scroll[i][0] += p[0] - q[0];
+            self.scroll[i][1] += q[1] - p[1];
+        }
+        self.previous_point = Some(points);
+        plate_values(plate, camera, intensity, self.ring, self.scroll)
+    }
 }
 
 /// What `weather.rain_snow` computes at one pixel (its DXBC, `0xCBD248`):

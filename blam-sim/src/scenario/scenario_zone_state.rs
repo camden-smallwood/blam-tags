@@ -356,11 +356,43 @@ fn read_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> usiz
                 let (offset, radius) = crate::objects::object_definitions_reach::object_postprocess_bounding_sphere(p, &tag.root());
                 return Some((offset, radius));
             }
+            // Halo 3 and ODST fill them from the model's `model object
+            // data[0]` (the object group's postprocess, H3 S `0x1409AB180`).
+            if bounds.1 <= 0.0 && matches!(p.game(), GameId::Halo3 | GameId::Halo3Odst) {
+                return Some(halo3_model_object_bounds(p, &tag.root()).unwrap_or(bounds));
+            }
             Some(bounds)
         });
         placement.bounds = bounds;
     }
     cache.len()
+}
+
+/// Halo 3's object postprocess for a definition whose `bounding radius` is
+/// 0 or less (H3 MCC Sapien `0x1409AB180`; kit tags such as Deadlock's
+/// chain-link gates store 0): the radius and offset of its model's `model
+/// object data[0]`, the offset carried through the render model's first
+/// node's inverse matrix when the element's `type` is `user defined` or
+/// `auto generated` (`type - 1 <= 1`). `None` without a model or element
+/// (the definition keeps its own).
+fn halo3_model_object_bounds(p: &mut dyn TagProvider, definition: &TagStruct<'_>) -> Option<(RealPoint3d, f32)> {
+    use crate::objects::object_definitions_reach::{matrix4x3_transform_point, render_model_node0_inverse};
+    let object = crate::geometry::geometry_sampling::object_struct(*definition, 0)?;
+    let model_ref = crate::structures::structures::tag_ref_field(&object, "model")?;
+    let model = p.read_tag(&model_ref.group, &model_ref.path).ok()?;
+    let root = model.root();
+    let data = root.field("model object data")?.as_block()?.iter().next()?;
+    let mut offset = data.read_point3d("offset");
+    let radius = data.read_real("radius").unwrap_or(0.0);
+    let kind = data.read_enum_name("type").map(|n| n.split('#').next().unwrap_or("").trim().to_ascii_lowercase());
+    if matches!(kind.as_deref(), Some("user defined" | "auto generated"))
+        && let Some(render) = crate::structures::structures::tag_ref_field(&root, "render model")
+        && let Ok(render) = p.read_tag(&render.group, &render.path)
+        && let Some(inverse) = render_model_node0_inverse(&render.root())
+    {
+        offset = matrix4x3_transform_point(&inverse, offset);
+    }
+    Some((offset, radius))
 }
 
 /// The object struct's bounding sphere: in `s`, or in its first struct field

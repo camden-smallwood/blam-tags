@@ -29,6 +29,7 @@ use std::collections::HashMap;
 
 use blam_tags::bitmap::decode::decode_to_rgba8;
 use blam_tags::bitmap::{Bitmap, BitmapFormat, P8Palette, subresource_offset};
+use blam_tags::game::GameId;
 use blam_tags::math::{RealMatrix4x3, RealPoint2d, RealPoint3d, RealVector3d};
 use blam_tags::render_method::{ParameterSource, RenderMethod, RenderMethodDefinition, RenderMethodOption, ResolvedRenderMethod, ResolvedValue};
 use blam_tags::{TagFile, TagStruct};
@@ -387,7 +388,15 @@ impl StoredTexels {
 #[derive(Debug, Clone, Default)]
 pub struct SurfaceMapping {
     pub surfaces: Vec<(u32, u32)>,
-    pub mappings: Vec<(u16, u16)>,
+    pub mappings: Vec<(u32, u16)>,
+}
+
+/// A Reach-layout `structure_surface_to_triangle_mapping` dword as `(last
+/// triangle index, section)`: the triangle from bits 12–31, the section
+/// from bits 0–11 (0xFFF none → 0xFFFF).
+pub fn unpack_surface_triangle_mapping(dword: u32) -> (u32, u16) {
+    let section = (dword & 0xFFF) as u16;
+    (dword >> 12, if section == 0xFFF { 0xFFFF } else { section })
 }
 
 impl SurfaceMapping {
@@ -417,10 +426,14 @@ impl SurfaceMapping {
         let mappings = block(mappings)
             .map(|b| {
                 b.iter()
-                    .map(|e| {
-                        let last = e.read_int_any("triangle_index").unwrap_or(0) as i16 as u16;
-                        let section = e.read_int_any("section_index").unwrap_or(-1) as i16 as u16;
-                        (last, section)
+                    .map(|e| match e.read_int_any("triangle_index") {
+                        Some(last) => (u32::from(last as i16 as u16), e.read_int_any("section_index").unwrap_or(-1) as i16 as u16),
+                        // Reach and later: one dword, the triangle in its high
+                        // 20 bits and the section in its low 12
+                        // (`convert_structure_surface_to_triangle_mapping_v1_to_v2`,
+                        // X `0x82FF3F20`: `triangle << 12 | section & 0xFFF`);
+                        // a section of 0xFFF is none.
+                        None => unpack_surface_triangle_mapping(e.read_int_any("manual byteswarp1").unwrap_or(-1) as u32),
                     })
                     .collect()
             })
@@ -429,7 +442,7 @@ impl SurfaceMapping {
     }
 
     /// The mapping run of collision surface `surface`.
-    pub fn triangles(&self, surface: u32) -> &[(u16, u16)] {
+    pub fn triangles(&self, surface: u32) -> &[(u32, u16)] {
         let Some(&(first, count)) = self.surfaces.get(surface as usize) else { return &[] };
         let (a, b) = (first as usize, first as usize + count as usize);
         self.mappings.get(a..b.min(self.mappings.len())).unwrap_or(&[])
@@ -503,6 +516,15 @@ pub struct LevelSampling {
     pub skies: Vec<SkyLighting>,
     /// Albedo maps, shared by materials.
     pub textures: Vec<StoredTexels>,
+    /// The sampler's rays test instances against their definitions' `render
+    /// bsp` ([`CollisionTestFlags::RENDER_ONLY_BSPS`]): Halo 3's
+    /// `geometry_test_vector` (halo3.dll `0x1802289E4`) builds its flags as
+    /// `0x4809 | (scenario flag 7 clear ? 0x10 : 0)`, flag 7 being `use
+    /// eldo-like objects lighting sampling`. With that flag set the game
+    /// takes the collision shell and searches the hit part's triangles
+    /// instead (`geometry_test_collision_result` `0x18022910B`), not
+    /// modelled. Halo 3 only: ODST's is not read.
+    pub render_only_bsps: bool,
     pub warnings: Vec<String>,
 }
 
@@ -650,6 +672,10 @@ pub fn level_sampling_load(p: &mut dyn TagProvider, level: &Level, options: Samp
     for sky in &level.scenario.skies {
         out.skies.push(sky_lighting(p, sky.sky.as_ref(), &mut warnings));
     }
+    out.render_only_bsps = level.scenario.game == GameId::Halo3
+        && !read_tag(p, &TagRef { group: "scenario".into(), path: level.scenario.path.clone() }, &mut warnings)
+            .and_then(|t| t.root().read_flag_names("flags"))
+            .is_some_and(|f| f.iter().any(|(_, n)| n.contains("use eldo-like objects lighting sampling")));
     out.warnings = warnings;
     out
 }
@@ -796,7 +822,7 @@ pub fn shade(v0: f32, v1: f32, v2: f32, s: f32, t: f32) -> f32 {
 }
 
 /// The vertex indices of the triangle whose last index is `last`.
-fn triangle(mesh: &LevelMesh, last: u16) -> Option<[usize; 3]> {
+fn triangle(mesh: &LevelMesh, last: u32) -> Option<[usize; 3]> {
     let l = last as usize;
     let i = mesh.indices.get(l.checked_sub(2)?..=l)?;
     let tri = [i[0] as usize, i[1] as usize, i[2] as usize];
@@ -809,8 +835,8 @@ fn xyz(p: RealPoint3d) -> [f32; 3] {
 
 /// The material of the part holding index `last`
 /// (`find_render_method_index_from_collision`, Ares `:392`).
-fn part_material(mesh: &LevelMesh, last: u16) -> Option<u16> {
-    let l = u32::from(last);
+pub(crate) fn part_material(mesh: &LevelMesh, last: u32) -> Option<u16> {
+    let l = last;
     mesh.parts.iter().find(|p| l >= p.index_start && l < p.index_start + p.index_count).map(|p| p.material)
 }
 
@@ -879,7 +905,7 @@ fn test_triangle(
 /// The best triangle of a surface's run for `point` in the mesh's space:
 /// the first whose error is above −1e-4, else the one with the largest error
 /// (Ares `:223–258`). Returns the run index, error and weights.
-fn best_triangle<'m>(runs: &[(u16, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m LevelMesh>, point: [f32; 3]) -> Option<(usize, f32, f32, f32)> {
+fn best_triangle<'m>(runs: &[(u32, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m LevelMesh>, point: [f32; 3]) -> Option<(usize, f32, f32, f32)> {
     let mut best: Option<(usize, f32, f32, f32)> = None;
     for (k, &(last, section)) in runs.iter().enumerate() {
         let Some(mesh) = mesh_of(section) else { continue };
@@ -919,7 +945,8 @@ fn has_valid_lightmap_geometry(bsp: &LoadedBsp) -> bool {
 /// its samples. `ignore_lightmap_samples` takes the triangle without the
 /// lightmap data.
 pub fn geometry_test_vector(level: &Level, sampling: &LevelSampling, start: RealPoint3d, v: RealVector3d, ignore_lightmap_samples: bool) -> TestOutcome {
-    let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
+    let render_only = if sampling.render_only_bsps { CollisionTestFlags::RENDER_ONLY_BSPS } else { 0 };
+    let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE | render_only);
     let Some(hit) = level.collision.test_vector(level.active, start, v, flags) else { return TestOutcome::HitNothing };
     let failed = if hit.instance.is_some() { TestOutcome::HitInstanceButFailed(hit) } else { TestOutcome::HitBspButFailed(hit) };
     let Some(loaded) = level.bsps.iter().find(|b| b.index == hit.bsp) else { return failed };
@@ -1281,6 +1308,19 @@ pub fn sample_air_probes(level: &Level, zone_set_bsps: BspMask, point: RealPoint
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reach's mapping dword (`triangle << 12 | section`, X `0x82FF3F20`):
+    /// triangle 70000 (past 16 bits) of section 3, and a section of 0xFFF
+    /// as none. The control: the dword read as Halo 3's two shorts gives a
+    /// different triangle and section.
+    #[test]
+    fn reach_surface_mappings_unpack_the_dword() {
+        let dword = (70_000u32 << 12) | 3;
+        assert_eq!(unpack_surface_triangle_mapping(dword), (70_000, 3));
+        assert_eq!(unpack_surface_triangle_mapping(5 << 12 | 0xFFF), (5, 0xFFFF));
+        let as_shorts = ((dword & 0xFFFF) as u16, (dword >> 16) as u16);
+        assert_ne!((u32::from(as_shorts.0), as_shorts.1), unpack_surface_triangle_mapping(dword));
+    }
 
     #[test]
     fn a_directional_light_reads_back_its_direction_and_colour() {

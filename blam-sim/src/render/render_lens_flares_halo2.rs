@@ -638,7 +638,7 @@ pub fn scenario_light_lens_flares(level: &crate::scenario::scenario_zone_state::
     let mut out = Vec::new();
     for light in halo2_scenario_lights(level) {
         let Some(definition) = halo2_light_load(p, &light.tag, warnings) else { continue };
-        if !definition.has_lens_flare || !definition.scenario_light_created(false) {
+        if !definition.has_lens_flare || !definition.scenario_light_created(light.lightmaps_only) {
             continue;
         }
         let flare = match p.read_tag("light", &light.tag.path) {

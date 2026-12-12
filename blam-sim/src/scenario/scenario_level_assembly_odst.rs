@@ -13,7 +13,10 @@
 //!    5-odst C.1);
 //! 3. the decorators by ODST's runtime build
 //!    ([`crate::decorators::decorator_build_odst`], `0x140504580`): grouped
-//!    and packed ODST's way, never lit;
+//!    and packed ODST's way, then lit and sorted by mesh as the game does
+//!    when the BSP's lightmap activates
+//!    ([`crate::decorators::decorator_build_odst::odst_decorators_light`],
+//!    `0x14092AF80`; `light_decorators` as Halo 3's);
 //! 4. VISR: the vision-mode settings (scenario `vision mode override`, else
 //!    `rasterizer_globals` `Vision Mode Settings`), its `camera fx overlay`
 //!    through tool's cfxs postprocess, and each object's VISR class
@@ -38,7 +41,7 @@ use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 use blam_tags_definitions::runtime::TagStructDecode;
 
-use crate::decorators::decorator_build_odst::{odst_decorator_build, odst_decorator_inputs_load};
+use crate::decorators::decorator_build_odst::{odst_decorator_build, odst_decorator_inputs_load, odst_decorators_light};
 use crate::geometry::geometry_sampling::{level_sampling_load, read_tag};
 use crate::objects::object_placement::ObjectType;
 use crate::render::camera_fx_settings::{CameraFxSettings, camera_fx_settings_postprocess};
@@ -329,8 +332,9 @@ pub fn odst_level_assembly(level: &Level, p: &mut dyn TagProvider) -> OdstLevelA
     odst_level_assembly_with(level, p, &AssemblyOptions::default())
 }
 
-/// Run the ODST builders over `level` (module doc). `light_decorators` is
-/// ignored: ODST never lights decorators.
+/// Run the ODST builders over `level` (module doc). `light_decorators`
+/// lights the decorators where a BSP has lightmap data (the game's
+/// `light_decorators`, on by default); off, each keeps its tint.
 pub fn odst_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options: &AssemblyOptions) -> OdstLevelAssembly {
     let shared = AssemblyOptions { object_lighting: false, decals: false, decorators: false, ..*options };
     let mut a = halo3_level_assembly_with(level, p, &shared);
@@ -344,7 +348,7 @@ pub fn odst_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options:
         clock = Instant::now();
     };
 
-    if options.object_lighting || options.decals {
+    if options.object_lighting || options.decals || options.decorators {
         let sampling = level_sampling_load(p, level, options.sampling);
         a.warnings.extend_from_slice(&sampling.warnings);
         step(&mut a, "sampling");
@@ -377,14 +381,15 @@ pub fn odst_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options:
             }
             step(&mut a, "decals");
         }
+        if options.decorators {
+            let inputs = odst_decorator_inputs_load(p, level);
+            a.warnings.extend_from_slice(&inputs.warnings);
+            a.decorators = odst_decorator_build(level, &inputs);
+            odst_decorators_light(level, &sampling, &inputs, &mut a.decorators, options.light_decorators);
+            step(&mut a, "decorators (ODST)");
+        }
     }
 
-    if options.decorators {
-        let inputs = odst_decorator_inputs_load(p, level);
-        a.warnings.extend_from_slice(&inputs.warnings);
-        a.decorators = odst_decorator_build(level, &inputs);
-        step(&mut a, "decorators (ODST)");
-    }
 
     let mut warnings = Vec::new();
     let vision_mode = odst_vision_mode_load(p, &level.scenario.path, level.scenario.game, &mut warnings);

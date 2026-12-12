@@ -1,6 +1,8 @@
 //! ODST's decorator runtime build: scenario placements → per BSP the
 //! decorator sets, one 16-byte instance buffer per set and per cluster the
-//! decorator groups, built at BSP load and never lit. Package O-E.
+//! decorator groups, built at BSP load. Package O-E. The game lights them
+//! afterwards, when the BSP's lightmap activates: [`odst_decorators_light`]
+//! (`structure_bsp_light_decorators_from_scenario` `0x14092CAA0`).
 //!
 //! Ported from `structure_bsp_build_decorators_from_scenario_mcc` (ODST
 //! `atlas_tag_test.exe` `0x140504580`, run on BSP activation when not in the
@@ -28,10 +30,11 @@
 //!   their whole diameter (`len + R·sa + R·sb`), the y pair on a tie, with
 //!   the centre at `a + (b − a)·((R·sb − R·sa)/max(len, 1e-4) + 0.5)`; the
 //!   extremes are the first placement to reach each bound;
-//! - no light rays, no instance is removed, no sort by mesh and no
-//!   per-mesh start indices: the group's `+48` block is left empty, so
-//!   ODST's `render_decorators` (`0x14093F690`) draws each group as one
-//!   instanced draw of mesh 0's part;
+//! - the build itself casts no light rays, removes no instance and writes no
+//!   per-mesh starts; [`odst_decorators_light`] does all three afterwards,
+//!   as the game does on the lightmap's activation (before it, the group's
+//!   `+48` block is empty and `render_decorators` `0x14093F690` would draw
+//!   each group as one instanced draw of mesh 0's part);
 //! - instance bytes: positions clamp to 65,535 (Halo 3 65,534); the
 //!   quaternion is `floor(clamp(c·√clamp(s, −2, 2)·127/√2, ±127) + 0.5)` as
 //!   signed integers packed `i + 256j + 65536k + 2²⁴w` in 32-bit arithmetic
@@ -47,8 +50,11 @@ use blam_tags::TagStruct;
 use blam_tags::geometry::read_compression_bounds_at_path;
 use blam_tags::math::{RealPoint3d, RealQuaternion};
 
-use crate::decorators::decorator_bake::{BspDecorators, DecoratorGlobalTransform, DecoratorGroup, DecoratorGroups, InstancePlacement};
-use crate::geometry::geometry_sampling::{quaternion_basis, read_tag};
+use crate::decorators::decorator_bake::{
+    BspDecorators, DecoratorGlobalTransform, DecoratorGroup, DecoratorGroups, GROUND_RAYS, HANGING_RAYS, InstancePlacement, LightSamplingPattern, srgb_to_linear,
+};
+use crate::geometry::geometry_sampling::{LevelSampling, SampleOutcome, dot3, quaternion_basis, ravi_order_3, read_tag, sample};
+use crate::geometry::lightprobe_definitions::Sh9Rgb;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
@@ -88,6 +94,17 @@ pub struct OdstDecoratorSetDefinition {
     /// `√(max(|x0|,|x1|)² + …)` over the render model's `compression
     /// info[0]` box.
     pub model_radius: f32,
+    /// The render model's `compression info[0]` position box, min and max
+    /// (the light's ray starts and radius).
+    pub bounds: [[f32; 3]; 2],
+    /// `render flags` bit 1 (`+48 & 2`).
+    pub dont_sample_light_through_geometry: bool,
+    /// `render shader` (`+49`; 3 = `still + sun light only`).
+    pub render_shader: u8,
+    /// `light sampling pattern` (`+50`; 1 = hanging).
+    pub pattern: LightSamplingPattern,
+    /// `render model instance name valid count` (`+28`).
+    pub valid_count: usize,
 }
 
 /// One `decorators[0]/sets` element after the merge.
@@ -178,6 +195,13 @@ fn set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec<Stri
     let mut def = OdstDecoratorSetDefinition {
         render_model: tag_ref_field(&root, "render model"),
         cull_block_size: root.read_real("cull block size").unwrap_or(0.0),
+        dont_sample_light_through_geometry: root.read_flag_names("render flags").unwrap_or_default().iter().any(|(b, _)| *b == 1),
+        render_shader: root.field("render shader").and_then(|f| f.enum_index()).unwrap_or(0) as u8,
+        pattern: match root.read_enum_name("light sampling pattern").as_deref() {
+            Some("hanging") => LightSamplingPattern::Hanging,
+            _ => LightSamplingPattern::Ground,
+        },
+        valid_count: root.read_int_any("render model instance name valid count").unwrap_or(0).max(0) as usize,
         type_meshes: root
             .field("decorator types")
             .and_then(|f| f.as_block())
@@ -208,6 +232,7 @@ fn set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec<Stri
     let y = c.py_min.abs().max(c.py_max.abs());
     let z = c.pz_min.abs().max(c.pz_max.abs());
     def.model_radius = ((y * y + x * x) + z * z).sqrt();
+    def.bounds = [[c.px_min, c.py_min, c.pz_min], [c.px_max, c.py_max, c.pz_max]];
     Some(def)
 }
 
@@ -636,6 +661,216 @@ pub fn odst_decorator_build(level: &Level, inputs: &OdstDecoratorInputs) -> Deco
         out.bsps.push(result);
     }
     out
+}
+
+// ---------------------------------------------------------------- light
+
+/// The game's RGBE packing of a lit colour (`0x14092B010`'s tail): `m` the
+/// largest channel; zeros when `m ≤ 1e-32` (compared as a double);
+/// else from `frexp(m) = f·2^e`, `t = 2^e` and `E = 4e`, then `t ×=
+/// 2^-¼` once and, while `t > m`, again with `E −= 1` (so `E = ⌊4·log₂ m⌋
+/// + 1` reached by float steps); rgb `trunc(clamp(c·255/2^(E/4), 0, 255))`,
+/// a `trunc(clamp(E + 127, 0, 255))`. The shader reads `rgb/255 ·
+/// 2^(a·63.75/255·… − 31.75)` = `rgb/255 · 2^(E/4)`.
+pub fn odst_encode_rgbe(c: [f32; 3]) -> [u8; 4] {
+    let m = c[0].max(c[1].max(c[2]));
+    if f64::from(m) <= 1e-32 {
+        return [0; 4];
+    }
+    let mut e = 0i32;
+    // frexp: m = f·2^e with f in [0.5, 1).
+    let mut f = f64::from(m);
+    while f >= 1.0 {
+        f *= 0.5;
+        e += 1;
+    }
+    while f < 0.5 {
+        f *= 2.0;
+        e -= 1;
+    }
+    let mut t = if e == 2 { 4.0f32 } else { 2f32.powf(e as f32) };
+    let mut big_e = 4 * e;
+    let step = 0.5f32.powf(0.25);
+    t *= step;
+    while t > m {
+        t *= step;
+        big_e -= 1;
+    }
+    let k = 255.0 / 2f32.powf(big_e as f32 * 0.25);
+    let ch = |v: f32| {
+        let v = (v * k).max(0.0);
+        (if 255.0 > v { v } else { 255.0 }) as i32 as u8
+    };
+    let a = ((big_e + 127) as f32).max(0.0);
+    [ch(c[0]), ch(c[1]), ch(c[2]), (if 255.0 > a { a } else { 255.0 }) as i32 as u8]
+}
+
+/// One packed instance lit in place (`decorator_light_instance`, ODST
+/// `atlas_tag_test` `0x14092B010`): `false` when no ray found light (the
+/// caller removes it). Halo 3's tool bake ([`crate::decorators::decorator_bake`]'s
+/// per-instance light, T `0x140C4AF00`) with the same ten rays, weights,
+/// sun-only test and colour, read back from ODST's bytes:
+///
+/// - the tint `srgb⁻¹(byte/255)` (`0x14062E3C0`), the ground tint
+///   `byte 15/255`, the position `word·scale + min` of the group, the
+///   quaternion the signed bytes `·√2/127` (so `|q|² = s`, the scale) and
+///   rotations by it normalised;
+/// - `dont sample light through geometry` samples from the model box's
+///   centre (`rotate(bmin + d/2)·s + p`) to the ray's start;
+/// - a hit counts only when one channel's constant term is positive;
+/// - unlit (`lit` false: the BSP has no lightmap, or `light_decorators`
+///   is off) the colour is the linear tint, and a sun-only set's motion
+///   byte 0;
+/// - the colour is packed by [`odst_encode_rgbe`].
+#[allow(clippy::too_many_arguments)]
+pub fn odst_light_instance(
+    level: &Level,
+    sampling: &LevelSampling,
+    def: &OdstDecoratorSetDefinition,
+    group: &DecoratorGroup,
+    bytes: &mut [u8; 16],
+    sun: ([f32; 3], [f32; 3]),
+    lit: bool,
+) -> bool {
+    let tint = [0, 1, 2].map(|k| srgb_to_linear(f32::from(bytes[12 + k]) / 255.0));
+    let g = f32::from(bytes[15]) / 255.0;
+    let mut colour = tint;
+    let mut motion = 0.0f32;
+    if lit {
+        let p = [0, 1, 2].map(|k| f32::from(u16::from_le_bytes([bytes[2 * k], bytes[2 * k + 1]])) * group.bounds_scale[k] + group.bounds_min[k]);
+        let sqrt2 = 2f32.sqrt();
+        let qb = [8, 9, 10, 11].map(|i| f32::from(bytes[i] as i8) * sqrt2 / 127.0);
+        let s = qb[0] * qb[0] + qb[1] * qb[1] + qb[2] * qb[2] + qb[3] * qb[3];
+        let q = RealQuaternion { i: qb[0], j: qb[1], k: qb[2], w: qb[3] };
+        let [bmin, bmax] = def.bounds;
+        let d = [0, 1, 2].map(|k| bmax[k] - bmin[k]);
+        let centre_local = rotate(q, [0, 1, 2].map(|k| d[k] * 0.5 + bmin[k]));
+        let centre = [0, 1, 2].map(|k| centre_local[k] * s + p[k]);
+        let r = dot3(d, d).sqrt() * 0.5;
+        let floor = (r * 0.3).max(1e-4);
+        let rays = match def.pattern {
+            LightSamplingPattern::Ground => &GROUND_RAYS,
+            LightSamplingPattern::Hanging => &HANGING_RAYS,
+        };
+        let point = |v: [f32; 3]| RealPoint3d { x: v[0], y: v[1], z: v[2] };
+        let vector = |v: [f32; 3]| blam_tags::math::RealVector3d { i: v[0], j: v[1], k: v[2] };
+        let mut sh = Sh9Rgb::default();
+        let (mut albedo, mut normal, mut total) = ([0.0f32; 3], [0.0f32; 3], 0.0f32);
+        for (start, dir, length) in rays {
+            let local = rotate(q, [0, 1, 2].map(|k| d[k] * start[k] + bmin[k]));
+            let origin = [0, 1, 2].map(|k| local[k] * s + p[k]);
+            let reach = r * length * s;
+            let v = rotate(q, *dir).map(|c| c * reach);
+            let mut hit = None;
+            if def.dont_sample_light_through_geometry {
+                let to = [0, 1, 2].map(|k| origin[k] - centre[k]);
+                let (outcome, h) = sample(level, sampling, point(centre), vector(to), true, true);
+                if outcome == SampleOutcome::Success {
+                    hit = Some(h);
+                }
+            }
+            if hit.is_none() {
+                let (outcome, h) = sample(level, sampling, point(origin), vector(v), true, true);
+                if outcome == SampleOutcome::Success {
+                    hit = Some(h);
+                }
+            }
+            let Some(h) = hit else { continue };
+            if !(0..3).any(|c| h.light.sh.0[c][0] > 0.0) {
+                continue;
+            }
+            let e = [p[0] - h.point.x, p[1] - h.point.y, p[2] - h.point.z];
+            let w = 1.0 / (dot3(e, e).sqrt() + floor);
+            for c in 0..3 {
+                for t in 0..9 {
+                    sh.0[c][t] += h.light.sh.0[c][t] * w;
+                }
+                albedo[c] += h.diffuse[c] * w;
+                normal[c] += h.normal[c] * w;
+            }
+            total += w;
+        }
+        if total <= 0.0 {
+            return false;
+        }
+        let len = dot3(normal, normal).sqrt();
+        let n = if len.abs() < 1e-4 { normal } else { normal.map(|c| c * (1.0 / len)) };
+        let mut k = 1.0;
+        if def.render_shader == 3 {
+            let (sun_direction, sun_colour) = sun;
+            let v = (0..3).map(|c| (ravi_order_3(sun_direction, &sh.0[c]) / total).max(0.0) / sun_colour[c].max(1e-4)).fold(f32::INFINITY, f32::min);
+            motion = (v * 5.0).clamp(0.0, 1.0);
+            k = 1.0 - motion * 0.75;
+        }
+        let light = [0, 1, 2].map(|c| (ravi_order_3(n, &sh.0[c]) * k / total).max(0.0));
+        colour = [0, 1, 2].map(|c| (albedo[c] * (1.0 / total) * g + tint[c] * (1.0 - g)) * light[c]);
+    }
+    if def.render_shader == 3 {
+        bytes[6] = (motion * 255.0) as i32 as u8;
+    }
+    bytes[12..16].copy_from_slice(&odst_encode_rgbe(colour));
+    true
+}
+
+/// Light every built instance and sort each group by mesh, as ODST does on
+/// a lightmap's activation (`decorators_light_activated_bsps` `0x14092AF80`:
+/// per BSP `structure_bsp_light_decorators_from_scenario` `0x14092CAA0`,
+/// then `structure_bsp_sort_decorators_by_mesh` `0x14092CD70`). Per
+/// cluster not yet `decorators are lit` (the build clears the flag), with
+/// its sky's sun: each group's instances are lit in order, the ones no ray
+/// lit dropped and the rest closed up (the group's count shrinks; the
+/// buffer keeps its offsets). `lit` holds where the BSP has lightmap data
+/// and `light` (`light_decorators`, on by default) is set; otherwise every
+/// instance keeps its tint as its colour. Then, for a set with more than
+/// one valid mesh, each group is sorted by its mesh byte and its per-mesh
+/// starts written (Halo 3's tool sort, `decorator_bake`; the game's sort is
+/// not stable, this one is).
+pub fn odst_decorators_light(level: &Level, sampling: &LevelSampling, inputs: &OdstDecoratorInputs, groups: &mut DecoratorGroups, light: bool) {
+    for result in &mut groups.bsps {
+        let Some(loaded) = level.bsps.iter().find(|b| b.index == result.bsp) else { continue };
+        let lit = light && loaded.lightmap.is_some();
+        let BspDecorators { sets, buffers, clusters, lit: lit_count, unlit_removed, .. } = result;
+        for (cluster, list) in clusters.iter_mut().enumerate() {
+            let sun = loaded
+                .structure
+                .clusters
+                .get(cluster)
+                .and_then(|c| c.sky)
+                .and_then(|s| usize::try_from(s).ok())
+                .and_then(|s| sampling.skies.get(s))
+                .map_or(([0.0, 0.0, -1.0], [1.0; 3]), |s| s.sun_or_default());
+            for group in list.iter_mut() {
+                let Some(def) = sets.get(usize::from(group.set)).and_then(|&si| inputs.sets.get(si)).and_then(|s| s.definition.as_ref()) else { continue };
+                let Some(buffer) = buffers.get_mut(usize::from(group.buffer)) else { continue };
+                let base = group.byte_offset as usize;
+                let mut kept = 0usize;
+                for i in 0..usize::from(group.count) {
+                    let at = base + 16 * i;
+                    let mut bytes: [u8; 16] = buffer[at..at + 16].try_into().expect("16 bytes");
+                    if odst_light_instance(level, sampling, def, group, &mut bytes, sun, lit) {
+                        buffer[base + 16 * kept..base + 16 * kept + 16].copy_from_slice(&bytes);
+                        kept += 1;
+                        if lit {
+                            *lit_count += 1;
+                        }
+                    } else {
+                        *unlit_removed += 1;
+                    }
+                }
+                group.count = kept as u16;
+                if def.valid_count > 1 {
+                    let range = &mut buffer[base..base + 16 * kept];
+                    let mut packed: Vec<[u8; 16]> = range.chunks_exact(16).map(|c| c.try_into().expect("16 bytes")).collect();
+                    packed.sort_by_key(|b| b[7]);
+                    for (dst, b) in range.chunks_exact_mut(16).zip(&packed) {
+                        dst.copy_from_slice(b);
+                    }
+                    group.model_start_index =
+                        (0..def.valid_count - 1).map(|j| packed.iter().position(|b| usize::from(b[7]) > j).unwrap_or(packed.len()) as u16).collect();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

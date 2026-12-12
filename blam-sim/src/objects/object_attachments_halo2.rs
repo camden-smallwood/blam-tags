@@ -264,8 +264,9 @@ impl Halo2LightDefinition {
     }
 
     /// Whether a scenario placement makes this light
-    /// (`light_new_from_scenario`; the placement's own `lightmap type` is
-    /// not read here: see the module doc). Its datum is always on.
+    /// (`light_new_from_scenario`, module doc): `placement_lightmaps_only`
+    /// is the placement's `lightmap type` = `lightmaps only` (outside game
+    /// modes 4 and 5). Its datum is always on.
     pub fn scenario_light_created(&self, placement_lightmaps_only: bool) -> bool {
         self.has_lens_flare || (!self.has(light_flags::NO_ILLUMINATION) && !placement_lightmaps_only)
     }
@@ -320,6 +321,9 @@ pub struct Halo2ScenarioLight {
     pub position: [f32; 3],
     pub forward: [f32; 3],
     pub up: [f32; 3],
+    /// The placement's `lightmap type` is `lightmaps only`
+    /// ([`Halo2LightDefinition::scenario_light_created`]'s argument).
+    pub lightmaps_only: bool,
 }
 
 /// A placement's forward and up (`rotate_euler`).
@@ -337,7 +341,7 @@ pub fn halo2_scenario_lights(level: &Level) -> Vec<Halo2ScenarioLight> {
         .filter_map(|(index, light)| {
             let tag = light.definition.clone().filter(|d| !d.path.is_empty())?;
             let (forward, up) = halo2_light_axes(light.rotation);
-            Some(Halo2ScenarioLight { index, tag, position: [light.position.x, light.position.y, light.position.z], forward, up })
+            Some(Halo2ScenarioLight { index, tag, position: [light.position.x, light.position.y, light.position.z], forward, up, lightmaps_only: light.lightmaps_only })
         })
         .collect()
 }
@@ -400,5 +404,37 @@ mod tests {
         assert_eq!(flared.object_light_created(), Some(false));
         let baked = Halo2LightDefinition { lightmaps_only: true, ..plain };
         assert_eq!(baked.object_light_created(), None);
+    }
+
+    /// Coagulation's scenario lights: 20 of its 21 `light volumes` are
+    /// placed `lightmaps only` (their light is in the lightmap), so
+    /// `light_new_from_scenario` makes none of them; volume 12 is
+    /// `dynamic only` (the control: read as not lightmaps only, and a plain
+    /// definition makes it).
+    #[test]
+    fn coagulation_lightmaps_only_placements_make_no_light() {
+        use blam_tags::game::GameId;
+        use blam_tags::test_kits::{definitions_root, kit_tags};
+        use crate::objects::object_placement::CreationOptions;
+        use crate::scenario::scenario_zone_state::level_load;
+        use crate::tag_files::KitFolder;
+        let Some(tags) = kit_tags("BLAM_TEST_H2EK") else {
+            eprintln!("BLAM_TEST_H2EK unset, skipped");
+            return;
+        };
+        let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+        let level = level_load(&mut kit, "scenarios\\multi\\halo\\coagulation\\coagulation", None, &CreationOptions::default()).expect("coagulation loads");
+        let placed = halo2_scenario_lights(&level);
+        assert_eq!(placed.len(), 21);
+        let baked: Vec<usize> = placed.iter().filter(|l| l.lightmaps_only).map(|l| l.index).collect();
+        assert_eq!(baked.len(), 20, "{baked:?}");
+        assert!(!placed[12].lightmaps_only, "volume 12 is dynamic only");
+        let mut warnings = Vec::new();
+        let made: Vec<usize> = placed
+            .iter()
+            .filter(|l| halo2_light_load(&mut kit, &l.tag, &mut warnings).is_some_and(|d| d.scenario_light_created(l.lightmaps_only)))
+            .map(|l| l.index)
+            .collect();
+        assert_eq!(made, vec![12], "{warnings:?}");
     }
 }

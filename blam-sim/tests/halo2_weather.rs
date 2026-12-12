@@ -12,6 +12,16 @@
 //! - the corners: a sprite is a camera-facing square around the particle
 //!   whose projected size is clamped to 1..64 px at 480 lines; a streak
 //!   runs back along the velocity with the opacity bytes at head and tail.
+//! - the live field (`M 0x6ACD90`): particles stay in the world as the
+//!   camera turns (the control: the still corners, screen-locked, rebuilt
+//!   from the turned camera, move with it), those the turned box leaves wrap
+//!   into it; with time they fall (the control: no time, no fall).
+//! - the live plates (`sub_6AC660`): a turn scrolls a plate by the world's
+//!   slide at its distance, the fall scrolls it down, the first frame is the
+//!   still (the control: the still scrolls nothing whatever the camera).
+//! - the wind (`sub_6D25B0`, `sub_6D2900`): the primary wind runs along
+//!   its heading/pitch at min..max strength, the gust inside its cone; a
+//!   windless model blows nothing (the control); live flakes drift with it.
 //!
 //! - the background plates (G-H2): 06a's `snow_heavy` plate reads as the
 //!   editor shows it (the control: lockout's positions differ); the first
@@ -23,9 +33,9 @@
 
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render::render_weather_halo2::{
-    PLATE_AUTO_POSITION, PLATE_AUTO_SCALE, PLATE_FORWARD_MOTION, PlateCamera, WEATHER_INTENSITY_AT_LOAD, WeatherBackgroundPlate, WeatherCamera, WeatherKind,
-    WeatherParticle, WeatherParticleSystem, WeatherSystem, halo2_cluster_weather, halo2_weather_system_load, opacity_byte, plate_pixel, plate_still,
-    weather_cluster_weights, weather_corners, weather_fade, weather_field,
+    PLATE_AUTO_POSITION, PLATE_AUTO_SCALE, PLATE_FORWARD_MOTION, PlateCamera, PlateLive, WEATHER_INTENSITY_AT_LOAD, WeatherBackgroundPlate, WeatherCamera, WeatherKind,
+    WeatherLive, WeatherParticle, WeatherParticleSystem, WeatherSystem, WeatherWind, WindModel, WindState, WeatherRandom, TagWind, halo2_cluster_weather, halo2_weather_system_load, opacity_byte, plate_pixel, plate_still,
+    weather_camera_to_world, weather_cluster_weights, weather_corners, weather_fade, weather_field, weather_world_to_camera, weather_wrap,
 };
 use blam_sim::scenario::scenario_zone_state::level_load;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
@@ -51,6 +61,12 @@ fn kit_weather_systems_read() {
     assert!(s.sprites.as_ref().is_some_and(|r| r.path.eq_ignore_ascii_case("scenarios\\bitmaps\\solo\\sentinelhq\\snow_flake_dark")));
     assert_eq!((snow.gravity, snow.fade_radius, snow.plates), (9.8, 3.0, 1));
     assert_eq!(snow.turbulence_scale, [1.0, 1.0, 0.0]);
+    // 06a's snow_heavy wind model as the editor shows it (the names hold
+    // `/`; read by name, not as a path).
+    let heavy = halo2_weather_system_load(&mut kit, &weather("scenarios\\solo\\06a_sentinelwalls\\snow_heavy")).expect("snow_heavy");
+    let m = heavy.systems[0].wind.model;
+    assert_eq!((m.primary, m.primary_min_strength, m.gust, m.gust_cone_angle), ([0.0, 180.0, 10.0], 1.0, [10.0, 10.0, 10.0], 0.5), "{m:?}");
+    assert_eq!(heavy.background_plates[0].wind, heavy.systems[0].wind);
     let rain = halo2_weather_system_load(&mut kit, &weather("scenarios\\solo\\08a_deltacliffs\\dcr_rain_heavy")).expect("dcr_rain_heavy");
     let r = &rain.systems[0];
     assert_eq!((r.kind, r.max_particles, r.max_velocity, r.opacity, r.rain_streak_scale, r.rain_line_width), (WeatherKind::Rain, 512, 4.0, (0.03, 0.05), 0.5, 0.75));
@@ -231,7 +247,7 @@ fn plate(flags: u32) -> WeatherBackgroundPlate {
 }
 
 fn plate_camera(position: [f32; 3]) -> PlateCamera {
-    PlateCamera { position, forward: [1.0, 0.0, 0.0], frustum_height: 2.0, z_far: 1024.0 }
+    PlateCamera { position, forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], frustum_height: 2.0, z_far: 1024.0 }
 }
 
 #[test]
@@ -294,4 +310,247 @@ fn the_plate_pixel_fades_in_with_depth() {
     assert!((both[3] - (1.0 - 0.5 * 0.75)).abs() < 1e-4, "{both:?}");
     // The control: empty masks draw nothing anywhere.
     assert_eq!(plate_pixel(&still, digits(100.0), [0.0; 3]), [0.0; 4]);
+}
+
+/// A snow system as 06b's (small box so a turn leaves some particles out).
+fn snow() -> (WeatherSystem, WeatherParticleSystem) {
+    let wind = WeatherWind { turbulence_scale: [0.2, 0.2, 0.0], turbulence_rate: 1.0, gravity: 1.0, ..WeatherWind::default() };
+    let system = WeatherParticleSystem {
+        view_box: [6.0, 6.0, 6.0],
+        max_velocity: 1.0,
+        mass: (0.5, 1.0),
+        size: (0.01, 0.02),
+        max_particles: 256,
+        kind: WeatherKind::Snow,
+        wind,
+        ..WeatherParticleSystem::default()
+    };
+    (WeatherSystem { turbulence_scale: wind.turbulence_scale, turbulence_rate: wind.turbulence_rate, gravity: wind.gravity, ..WeatherSystem::default() }, system)
+}
+
+fn turned(yaw: f32) -> WeatherCamera {
+    WeatherCamera { forward: [yaw.cos(), yaw.sin(), 0.0], ..camera() }
+}
+
+fn inside(system: &WeatherParticleSystem, camera: &WeatherCamera, p: [f32; 3]) -> bool {
+    let c = weather_world_to_camera(camera, p);
+    let [w, h, d] = system.view_box;
+    c[0].abs() <= w * 0.5 + 1e-3 && c[1].abs() <= h * 0.5 + 1e-3 && c[2] <= 1e-3 && c[2] >= -d - 1e-3
+}
+
+#[test]
+fn the_wrap_keeps_the_box_and_round_trips() {
+    let (_, system) = snow();
+    let cam = turned(0.3);
+    let p = [1.0, -0.5, 0.25];
+    let back = weather_camera_to_world(&cam, weather_world_to_camera(&cam, p));
+    assert!((0..3).all(|k| (back[k] - p[k]).abs() < 1e-5));
+    // In front, inside: kept as it is.
+    assert_eq!(weather_wrap(system.view_box, &cam, weather_camera_to_world(&cam, [1.0, 1.0, -2.0])), None);
+    // Behind the camera: wrapped to the far side of the box.
+    let w = weather_wrap(system.view_box, &cam, weather_camera_to_world(&cam, [1.0, 1.0, 1.0])).expect("behind wraps");
+    let c = weather_world_to_camera(&cam, w);
+    assert!((c[2] + 5.0).abs() < 1e-4 && (c[0] - 1.0).abs() < 1e-4, "{c:?}");
+    // Past the right edge: to the left one.
+    let c = weather_world_to_camera(&cam, weather_wrap(system.view_box, &cam, weather_camera_to_world(&cam, [3.5, 0.0, -1.0])).unwrap());
+    assert!((c[0] + 2.5).abs() < 1e-4, "{c:?}");
+}
+
+#[test]
+fn live_particles_stay_in_the_world_when_the_camera_turns() {
+    let (weather, system) = snow();
+    let field = weather_field(&weather, &system, 7);
+    let first = camera();
+    let mut live = WeatherLive::place(&system, &field, &first, 9);
+    live.advance(&system, 0.0, &first, [0.0; 3]);
+    let before = live.particles.clone();
+    // Each placed particle sits where the still put it from the first camera.
+    let still = weather_corners(&system, &field, &first, 1.0);
+    assert_eq!(live.corners(&system, &first, 1.0), still);
+    // Turn 30° (no time passes).
+    let second = turned(30f32.to_radians());
+    live.advance(&system, 0.0, &second, [0.0; 3]);
+    let (mut kept, mut moved) = (0, 0);
+    for (a, b) in before.iter().zip(&live.particles) {
+        assert!(inside(&system, &second, b.world), "every particle in the turned box");
+        if a.world == b.world {
+            kept += 1;
+        } else {
+            moved += 1;
+            assert!(!inside(&system, &second, a.world), "only those the turned box left wrap");
+        }
+    }
+    eprintln!("NOTE turn 30°: {kept} kept in the world, {moved} wrapped");
+    assert!(kept > 64 && moved > 0, "kept {kept} wrapped {moved}");
+    // A kept particle's screen position changed (parallax): its camera-space
+    // x differs by the turn; the control, the still (screen-locked) field
+    // rebuilt from the turned camera, keeps its camera-space position.
+    let k = before.iter().zip(&live.particles).position(|(a, b)| a.world == b.world).unwrap();
+    let c0 = weather_world_to_camera(&first, before[k].world);
+    let c1 = weather_world_to_camera(&second, live.particles[k].world);
+    assert!((c0[0] - c1[0]).abs() > 0.05, "the kept particle moved across the screen: {c0:?} → {c1:?}");
+    let locked = weather_corners(&system, &field, &second, 1.0);
+    let locked_c = weather_world_to_camera(&second, locked[k * 6].position);
+    let first_c = weather_world_to_camera(&first, still[k * 6].position);
+    assert!((0..3).all(|i| (locked_c[i] - first_c[i]).abs() < 1e-4), "the control: the still is screen-locked");
+}
+
+#[test]
+fn live_particles_fall_with_time() {
+    let (weather, system) = snow();
+    let field = weather_field(&weather, &system, 7);
+    let cam = camera();
+    let mut live = WeatherLive::place(&system, &field, &cam, 9);
+    live.advance(&system, 10.0, &cam, [0.0; 3]);
+    let start = live.particles.clone();
+    // The control: the clock standing still moves nothing in the box.
+    live.advance(&system, 10.0, &cam, [0.0; 3]);
+    assert_eq!(live.particles, start);
+    let ran = live.advance(&system, 10.25, &cam, [0.0; 3]);
+    assert!((ran - 0.25).abs() < 1e-5);
+    let mut fell = 0;
+    for (a, b) in start.iter().zip(&live.particles) {
+        if weather_wrap(system.view_box, &cam, a.world).is_none() && b.world[2] < a.world[2] - 0.05 {
+            fell += 1;
+        }
+        assert!(inside(&system, &cam, b.world));
+    }
+    eprintln!("NOTE 0.25 s: {fell} of {} fell", start.len());
+    assert!(fell > start.len() / 2, "{fell}");
+}
+
+#[test]
+fn live_plates_scroll_with_the_turn_and_the_fall() {
+    // 06a's snow_heavy plate: auto position and scale, falling at 7 wu/s.
+    let mut p = plate(PLATE_AUTO_POSITION | PLATE_AUTO_SCALE);
+    p.move_speed = [[0.0, 0.0, -7.0]; 3];
+    p.mass = [5.0, 30.0, 50.0];
+    p.wind = WeatherWind { turbulence_scale: [0.0; 3], turbulence_rate: 0.0, gravity: 9.8, ..WeatherWind::default() };
+    let cam = plate_camera([3.0, 1.0, 2.0]);
+    let mut live = PlateLive::new(&p, 3);
+    let first = live.frame(&p, &cam, Some(5.0), 1.0, [0.0; 3]);
+    assert_eq!(first, plate_still(&p, &cam, 1.0), "the first frame is the still");
+    // A yaw of 0.1 rad to the left with no time: plate i slides right by
+    // d·sin(0.1) in the turned camera (the world turns the other way).
+    let yaw = 0.1f32;
+    let turned = PlateCamera { forward: [yaw.cos(), yaw.sin(), 0.0], ..cam };
+    let after = live.frame(&p, &turned, Some(5.0), 1.0, [0.0; 3]);
+    for i in 0..3 {
+        let d = first.distance[i];
+        let want = -(d * yaw.sin());
+        assert!((live.scroll()[i][0] - want).abs() < 1e-3 && live.scroll()[i][1].abs() < 1e-3, "{i}: {:?} want x {want}", live.scroll()[i]);
+        assert!((after.uv_offset[i][0] - want * p.texture_scale[i]).abs() < 1e-3);
+    }
+    // The control: the still, from the turned camera, scrolls nothing.
+    assert_eq!(plate_still(&p, &turned, 1.0).uv_offset, [[0.0; 2]; 3]);
+    // A quarter second on: each plate falls 7·0.25 wu down the screen (the
+    // clamp holds gravity at the tag's speed); x stays.
+    let x = live.scroll().map(|s| s[0]);
+    live.frame(&p, &turned, Some(5.25), 1.0, [0.0; 3]);
+    for i in 0..3 {
+        assert!((live.scroll()[i][1] + 7.0 * 0.25).abs() < 1e-3 && (live.scroll()[i][0] - x[i]).abs() < 1e-3, "{i}: {:?}", live.scroll()[i]);
+    }
+    // No time and no turn: nothing moves (the control for the fall).
+    let held = live.scroll();
+    live.frame(&p, &turned, None, 1.0, [0.0; 3]);
+    assert_eq!(live.scroll(), held);
+}
+
+#[test]
+fn the_wind_blows_along_its_heading_within_its_strengths() {
+    // Heading π/2 (+y), pitch 0, strength 4, min 2; no gust.
+    let model = WindModel { primary: [std::f32::consts::FRAC_PI_2, 0.0, 4.0], primary_rate: 1.0, primary_min_strength: 2.0, ..WindModel::default() };
+    let mut random = WeatherRandom(11);
+    let mut wind = WindState::new(&model, &mut random);
+    for _ in 0..200 {
+        let w = wind.step(1.0 / 30.0, &mut random);
+        let speed = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
+        assert!((2.0 - 1e-4..=4.0 + 1e-4).contains(&speed) && w[1] > 0.0 && w[0].abs() < 1e-5 && w[2].abs() < 1e-5, "{w:?}");
+    }
+    // A gust alone (strength 3, cone 0.5 rad): within the cone around its
+    // direction (heading 0, pitch 0: +x), never above its strength.
+    let gust = WindModel { gust: [0.0, 0.0, 3.0], gust_direction_rate: 1.0, gust_strength_rate: 1.0, gust_cone_angle: 0.5, ..WindModel::default() };
+    let mut wind = WindState::new(&gust, &mut random);
+    let mut blew = false;
+    for _ in 0..200 {
+        let w = wind.step(1.0 / 30.0, &mut random);
+        let speed = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
+        assert!(speed <= 3.0 + 1e-4, "{w:?}");
+        if speed > 1e-3 {
+            blew = true;
+            // tan(angle off +x) ≤ √2·tan(0.5) (two cone axes at once).
+            let off = (w[1] * w[1] + w[2] * w[2]).sqrt() / w[0];
+            assert!(w[0] > 0.0 && off <= 2f32.sqrt() * 0.5f32.tan() + 1e-4, "{w:?}");
+        }
+    }
+    assert!(blew);
+    // The control: a windless model blows nothing.
+    let mut calm = WindState::new(&WindModel::default(), &mut random);
+    assert_eq!(calm.step(1.0 / 30.0, &mut random), [0.0; 3]);
+}
+
+#[test]
+fn live_flakes_drift_with_the_wind() {
+    let (weather, mut system) = snow();
+    system.wind.gravity = 0.0;
+    system.wind.turbulence_scale = [0.0; 3];
+    system.max_velocity = 100.0;
+    let weather = WeatherSystem { gravity: 0.0, turbulence_scale: [0.0; 3], ..weather };
+    let cam = camera();
+    let field = weather_field(&weather, &WeatherParticleSystem { wind: WeatherWind::default(), ..system.clone() }, 7);
+    let run = |system: &WeatherParticleSystem| {
+        let mut live = WeatherLive::place(system, &field, &cam, 9);
+        let mut wind = TagWind::new(&system.wind.model, 4);
+        live.advance(system, 0.0, &cam, wind.at(Some(0.0)));
+        let start = live.particles.clone();
+        live.advance(system, 0.1, &cam, wind.at(Some(0.1)));
+        start.iter().zip(&live.particles).map(|(a, b)| b.velocity[1] - a.velocity[1]).sum::<f32>() / start.len() as f32
+    };
+    // Wind along +y (heading π/2) at strength 3: every flake speeds up +y.
+    system.wind.model = WindModel { primary: [std::f32::consts::FRAC_PI_2, 0.0, 3.0], primary_min_strength: 3.0, ..WindModel::default() };
+    let blown = run(&system);
+    // The control: no wind, no drift.
+    system.wind.model = WindModel::default();
+    let calm = run(&system);
+    eprintln!("NOTE mean +y velocity gained in 0.1 s: wind {blown}, calm {calm}");
+    assert!(blown > 0.2 && calm.abs() < 1e-6, "{blown} {calm}");
+}
+
+#[test]
+fn one_tag_one_wind_per_frame() {
+    // snow_heavy's wind model.
+    let model = WindModel {
+        primary: [0.0, 180.0, 10.0],
+        primary_rate: 1.0,
+        primary_min_strength: 1.0,
+        gust: [10.0, 10.0, 10.0],
+        gust_direction_rate: 1.0,
+        gust_strength_rate: 1.0,
+        gust_cone_angle: 0.5,
+    };
+    let mut tag = TagWind::new(&model, 21);
+    // Two systems of the tag read it in one frame: the same wind, stepped
+    // once (the second read is the first's).
+    let mut frames = Vec::new();
+    for k in 0..10 {
+        let t = Some(k as f32 / 30.0);
+        let a = tag.at(t);
+        let b = tag.at(t);
+        assert_eq!(a, b);
+        frames.push(a);
+    }
+    // Once a frame: a second tag read once a frame gives the same sequence.
+    let mut once = TagWind::new(&model, 21);
+    let single: Vec<_> = (0..10).map(|k| once.at(Some(k as f32 / 30.0))).collect();
+    assert_eq!(single, frames);
+    assert!(frames.windows(2).any(|w| w[0] != w[1]), "it moves frame to frame");
+    // A clock standing still reads the last wind, stepping nothing.
+    assert_eq!(tag.at(Some(9.0 / 30.0)), frames[9]);
+    assert_eq!(tag.at(None), frames[9]);
+    // The control: the old per-copy stepping (each system its own state and
+    // generator) gives the two systems different winds.
+    let (mut ra, mut rb) = (WeatherRandom(1), WeatherRandom(2));
+    let (mut a, mut b) = (WindState::new(&model, &mut ra), WindState::new(&model, &mut rb));
+    let diverged = (0..10).any(|_| a.step(1.0 / 30.0, &mut ra) != b.step(1.0 / 30.0, &mut rb));
+    assert!(diverged, "per-copy winds diverge");
 }

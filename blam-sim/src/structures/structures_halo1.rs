@@ -13,7 +13,11 @@
 //!   order, one draw of the material's visible triangles
 //!   (`structure_render_pass` `0x893EA0`). So the meshes here are one per
 //!   cluster, a part per material with triangles in it, the parts in
-//!   lightmap → material order. A material's index is its place in that
+//!   lightmap → material order. The visible surfaces are one bit vector
+//!   (`environment_surface_flags`), so a surface several clusters name
+//!   draws once: it sits in the lowest such cluster's mesh only, after that
+//!   cluster's own parts, in a run its [`SharedParts`] lists with every
+//!   cluster naming it. A material's index is its place in that
 //!   flattened order, which [`StructureBspModel::materials`] follows.
 //! - The lightmap page is `bitmap_group_try_and_get_bitmap(sbsp.lightmap
 //!   bitmaps, lightmaps[i].bitmap)`: none when the group is unset, the index
@@ -30,7 +34,7 @@ use crate::geometry::geometry_definitions::{GeometrySource, LevelGeometry, Level
 use crate::geometry::geometry_definitions_halo1::{BlobLayout, blob_layout, blob_vertex};
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecord, LightmapRecordKind};
 use crate::structures::structures::{
-    MeshInfo, StructureBspModel, StructureClusterInfo, StructureError, StructureMarker, read_leaves, tag_ref_field,
+    MeshInfo, SharedParts, StructureBspModel, StructureClusterInfo, StructureError, StructureMarker, read_leaves, tag_ref_field,
 };
 use crate::structures::structures_halo2::portal_indices;
 use crate::tag_files::{TagRef, decode_block};
@@ -51,7 +55,8 @@ pub struct Halo1ReadStats {
     /// Surfaces no cluster's subclusters name: never drawn.
     pub unowned_surfaces: usize,
     /// Extra cluster memberships: a surface two clusters name counts once
-    /// here and sits in both meshes.
+    /// here; it sits in the lower cluster's mesh only, in a
+    /// [`SharedParts`] run.
     pub shared_surfaces: usize,
     /// Triangles naming a vertex past their material's.
     pub dropped_triangles: usize,
@@ -156,9 +161,16 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
     let covered: usize = materials.iter().map(|m| m.first_surface + m.surface_count).max().unwrap_or(0);
     stats.surfaces_past_materials = surfaces.len().saturating_sub(covered);
 
-    // Per cluster, per material: the triangles, in surface order.
+    // Per cluster, per material: the triangles only it names, in surface
+    // order; and per set of clusters naming the same surfaces, per
+    // material, the shared ones, kept in the lowest cluster's mesh only.
+    // The game draws a visible surface once however many visible clusters
+    // name it (one bit per surface, `structure_render_preprocess`); a copy
+    // per cluster drew a shared surface twice, its multiplying passes
+    // darkening it (a30's zigzag streak).
     let cluster_count = cluster_records.len();
     let mut tris: Vec<Vec<Vec<[u16; 3]>>> = vec![vec![Vec::new(); materials.len()]; cluster_count];
+    let mut shared: std::collections::BTreeMap<Vec<u16>, Vec<Vec<[u16; 3]>>> = std::collections::BTreeMap::new();
     for (mi, m) in materials.iter().enumerate() {
         for si in m.first_surface..m.first_surface + m.surface_count {
             let (Some(tri), Some(clusters)) = (surfaces.get(si), owners.get(si)) else { continue };
@@ -169,44 +181,63 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
                 stats.dropped_triangles += 1;
                 continue;
             }
-            for &c in clusters {
-                tris[c as usize][mi].push(*tri);
+            match clusters.as_slice() {
+                [c] => tris[*c as usize][mi].push(*tri),
+                _ => {
+                    let mut set = clusters.clone();
+                    set.sort_unstable();
+                    shared.entry(set).or_insert_with(|| vec![Vec::new(); materials.len()])[mi].push(*tri);
+                }
             }
         }
+    }
+    let mut shared_by_cluster: Vec<Vec<(Vec<u16>, Vec<Vec<[u16; 3]>>)>> = vec![Vec::new(); cluster_count];
+    for (set, per_material) in shared {
+        shared_by_cluster[usize::from(set[0])].push((set, per_material));
     }
 
     let mut meshes = Vec::with_capacity(cluster_count);
     let mut mesh_infos = Vec::with_capacity(cluster_count);
-    for (ci, per_material) in tris.into_iter().enumerate() {
+    let mut shared_parts: Vec<Vec<SharedParts>> = vec![Vec::new(); cluster_count];
+    for (ci, (per_material, shared_sets)) in tris.into_iter().zip(shared_by_cluster).enumerate() {
         let mut vertices: Vec<LevelVertex> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         let mut parts = Vec::new();
-        for (mi, list) in per_material.into_iter().enumerate() {
-            if list.is_empty() {
-                continue;
-            }
-            let m = &materials[mi];
-            let mut remap = vec![u32::MAX; m.count];
-            let index_start = indices.len() as u32;
-            for tri in list {
-                for v in tri {
-                    let slot = &mut remap[v as usize];
-                    if *slot == u32::MAX {
-                        *slot = vertices.len() as u32;
-                        vertices.push(blob_vertex(m.blob, m.count, m.layout, v as usize));
-                    }
-                    indices.push(*slot);
+        let mut remaps: Vec<Option<Vec<u32>>> = vec![None; materials.len()];
+        let mut add = |per_material: Vec<Vec<[u16; 3]>>, vertices: &mut Vec<LevelVertex>, indices: &mut Vec<u32>, parts: &mut Vec<LevelPart>| {
+            for (mi, list) in per_material.into_iter().enumerate() {
+                if list.is_empty() {
+                    continue;
                 }
+                let m = &materials[mi];
+                let remap = remaps[mi].get_or_insert_with(|| vec![u32::MAX; m.count]);
+                let index_start = indices.len() as u32;
+                for tri in list {
+                    for v in tri {
+                        let slot = &mut remap[v as usize];
+                        if *slot == u32::MAX {
+                            *slot = vertices.len() as u32;
+                            vertices.push(blob_vertex(m.blob, m.count, m.layout, v as usize));
+                        }
+                        indices.push(*slot);
+                    }
+                }
+                let transparent = m.shader.group != "shader_environment";
+                parts.push(LevelPart {
+                    material: mi as u16,
+                    index_start,
+                    index_count: indices.len() as u32 - index_start,
+                    part_type: if transparent { GeometryPartType::Transparent } else { GeometryPartType::OpaqueShadowCasting },
+                    part_flags: PartFlagsByName { transparent, ..PartFlagsByName::default() },
+                    sort: None,
+                });
             }
-            let transparent = m.shader.group != "shader_environment";
-            parts.push(LevelPart {
-                material: mi as u16,
-                index_start,
-                index_count: indices.len() as u32 - index_start,
-                part_type: if transparent { GeometryPartType::Transparent } else { GeometryPartType::OpaqueShadowCasting },
-                part_flags: PartFlagsByName { transparent, ..PartFlagsByName::default() },
-                sort: None,
-            });
+        };
+        add(per_material, &mut vertices, &mut indices, &mut parts);
+        for (set, per_material) in shared_sets {
+            let first = parts.len() as u16;
+            add(per_material, &mut vertices, &mut indices, &mut parts);
+            shared_parts[ci].push(SharedParts { parts: first..parts.len() as u16, clusters: set });
         }
         mesh_infos.push(MeshInfo { vertex_type: MeshVertexType::World, part_count: parts.len() as u32, ..MeshInfo::default() });
         meshes.push(LevelMesh {
@@ -229,6 +260,7 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
             portals: cluster_block.as_ref().and_then(|b| b.element(ci)).map(|e| portal_indices(&e)).unwrap_or_default(),
             sky: c.sky.filter(|&s| s >= 0),
             weather: c.weather.and_then(|w| w.index).map(|w| w as i16),
+            shared_parts: std::mem::take(&mut shared_parts[ci]),
             ..StructureClusterInfo::default()
         })
         .collect();

@@ -495,6 +495,59 @@ fn read_camera_fx(p: &mut dyn TagProvider, layers: &[TagFile], game: GameId, war
     out
 }
 
+/// What Halo 4's object lighting reads (step 5 of [`halo4_level_assembly_with`]), kept so one
+/// moved object can be sampled again (Baboon P3-F2); loaded as the assembly loads it.
+pub struct Halo4ObjectLightingSampler {
+    mappings: crate::geometry::geometry_sampling::LevelSampling,
+    sampling: Halo4Sampling,
+    inputs: crate::render::render_objects_static_lighting_halo4::Halo4ObjectLightingInputs,
+    authored: Vec<(Option<Halo4AuthoredProbe>, Option<Halo4AuthoredProbe>)>,
+    pub warnings: Vec<String>,
+}
+
+impl Halo4ObjectLightingSampler {
+    pub fn load(level: &Level, p: &mut dyn TagProvider) -> Self {
+        let mut warnings = Vec::new();
+        let layers = scenario_layers(p, level, &mut warnings);
+        let entries = layers.first().map(|t| read_bsp_entries(t.root())).unwrap_or_default();
+        drop(layers);
+        let read = |p: &mut dyn TagProvider, r: &Option<TagRef>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
+            let r = r.as_ref()?;
+            match p.read_tag(&r.group, &r.path) {
+                Ok(t) => Some(halo4_authored_probe_read(t.root())),
+                Err(e) => {
+                    warnings.push(format!("authored light probe {}: {e}", r.path));
+                    None
+                }
+            }
+        };
+        let authored: Vec<(Option<Halo4AuthoredProbe>, Option<Halo4AuthoredProbe>)> = entries
+            .iter()
+            .map(|e| (read(p, &e.authored_light_probe, &mut warnings), read(p, &e.vehicle_authored_light_probe, &mut warnings)))
+            .collect();
+        let lighting_entries: Vec<Halo4BspEntryLighting> = entries
+            .iter()
+            .zip(&authored)
+            .map(|(e, (plain, _))| Halo4BspEntryLighting { authored_minimum_direct: plain.map(|a| a.minimum_direct), static_shadow_sharpening: e.static_shadow_sharpening })
+            .collect();
+        let sampling = halo4_sampling_load(p, level, &lighting_entries);
+        let mappings = level_sampling_load(p, level, SamplingOptions { albedo: false });
+        let inputs = halo4_object_lighting_inputs_load(p, level);
+        warnings.extend_from_slice(&sampling.warnings);
+        warnings.extend_from_slice(&mappings.warnings);
+        warnings.extend_from_slice(&inputs.warnings);
+        Self { mappings, sampling, inputs, authored, warnings }
+    }
+
+    /// Created object `created`'s light, as the assembly's `object_lights` holds it.
+    pub fn sample(&self, level: &Level, created: u32) -> Option<Halo4ObjectLight> {
+        let object = level.objects.get(created as usize)?;
+        let ctx = Halo4ObjectLightingContext::new(level, &self.mappings, &self.sampling, &self.inputs, self.authored.clone());
+        let sky = level.scenario.placements.get(object.placement as usize).and_then(|pl| pl.name).is_some_and(|n| level.scenario.skies.iter().any(|s| s.name == Some(n)));
+        Some(halo4_object_lighting(&ctx, object, sky))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

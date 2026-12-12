@@ -469,8 +469,8 @@ impl Halo4SampleOutcome {
     }
 }
 
-fn triangle(mesh: &LevelMesh, last: u16) -> Option<[usize; 3]> {
-    let l = usize::from(last);
+fn triangle(mesh: &LevelMesh, last: u32) -> Option<[usize; 3]> {
+    let l = last as usize;
     let i = mesh.indices.get(l.checked_sub(2)?..=l)?;
     let tri = [i[0] as usize, i[1] as usize, i[2] as usize];
     tri.iter().all(|&v| v < mesh.vertices.len()).then_some(tri)
@@ -478,7 +478,7 @@ fn triangle(mesh: &LevelMesh, last: u16) -> Option<[usize; 3]> {
 
 /// As Reach's sampler: the first triangle of the surface's run holding the
 /// point (error above −1e-4), else the best.
-fn best_triangle<'m>(runs: &[(u16, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m LevelMesh>, point: [f32; 3]) -> Option<(u16, [usize; 3], f32, f32)> {
+fn best_triangle<'m>(runs: &[(u32, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m LevelMesh>, point: [f32; 3]) -> Option<(u16, [usize; 3], f32, f32)> {
     let mut best: Option<(f32, u16, [usize; 3], f32, f32)> = None;
     for &(last, section) in runs {
         let Some(mesh) = mesh_of(section) else { continue };

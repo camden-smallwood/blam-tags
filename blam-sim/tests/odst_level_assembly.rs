@@ -254,3 +254,92 @@ fn h100_hub_opens_with_its_automatic_placements_alone() {
     assert!(held > 0, "the hub holds placements only a script would create (the case that must stay out)");
     assert_eq!(scripted, 0, "no `not automatically` placement is created");
 }
+
+/// `h100`'s decorators lit as ODST lights them on the lightmap's
+/// activation (`structure_bsp_light_decorators_from_scenario`
+/// `0x14092CAA0`). Before it, bytes 12–15 hold the sRGB tint and the
+/// ground tint, which the shader reads as RGBE (`rgb/255 · 2^(a/4 −
+/// 31.75)`): the hub's floor litter (`hub_garbage_bits`, ground tint 138)
+/// read 2^2.75 ≈ 6.7 × its tint, the user's glowing white cards. Lit, the
+/// same instances read their lightmap's light × albedo: the night hub's
+/// litter is dim. The control is the unlit build read the same way. Unlit
+/// (`light_decorators` off) each instance's colour is its linear tint.
+#[test]
+fn h100_decorators_are_lit_before_they_draw() {
+    use blam_sim::decorators::decorator_bake::{decode_rgbe, srgb_to_linear};
+    use blam_sim::decorators::decorator_build_odst::odst_decorators_light;
+    let Some((mut kit, level)) = load(H100) else { return };
+    let sampling = level_sampling_load(&mut kit, &level, SamplingOptions::default());
+    let inputs = odst_decorator_inputs_load(&mut kit, &level);
+    let built = odst_decorator_build(&level, &inputs);
+    let mut lit = built.clone();
+    odst_decorators_light(&level, &sampling, &inputs, &mut lit, true);
+    let mut unlit = built.clone();
+    odst_decorators_light(&level, &sampling, &inputs, &mut unlit, false);
+
+    let is_litter = |si: usize| inputs.sets[si].set.as_ref().is_some_and(|r| r.path.ends_with("hub_garbage_bits"));
+    let brightest = |c: [f32; 3]| c[0].max(c[1]).max(c[2]);
+    let median = |mut v: Vec<f32>| {
+        v.sort_by(f32::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(f32::NAN)
+    };
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    let (mut total_lit, mut removed, mut sorted_groups) = (0usize, 0usize, 0usize);
+    for (b, l) in built.bsps.iter().zip(&lit.bsps) {
+        let has_lightmap = level.bsps.iter().any(|x| x.index == b.bsp && x.lightmap.is_some());
+        let n_built: usize = b.clusters.iter().flatten().map(|g| usize::from(g.count)).sum();
+        let n_lit: usize = l.clusters.iter().flatten().map(|g| usize::from(g.count)).sum();
+        eprintln!("  bsp {}: lightmap {has_lightmap}, built {n_built}, kept {n_lit}, lit {}, removed {}", b.bsp, l.lit, l.unlit_removed);
+        assert_eq!(n_lit + l.unlit_removed, n_built, "bsp {}: every instance kept or removed", b.bsp);
+        if has_lightmap {
+            assert_eq!(l.lit, n_lit, "bsp {}: every kept instance lit", b.bsp);
+        }
+        total_lit += l.lit;
+        removed += l.unlit_removed;
+        for (gb, gl) in b.clusters.iter().flatten().zip(l.clusters.iter().flatten()) {
+            let si = b.sets[usize::from(gb.set)];
+            let def = inputs.sets[si].definition.as_ref().expect("a definition");
+            let at = |buf: &[u8], k: usize| -> [u8; 16] { buf[gb.byte_offset as usize + 16 * k..][..16].try_into().unwrap() };
+            let lbuf = &l.buffers[usize::from(gl.buffer)];
+            if def.valid_count > 1 && gl.count > 0 {
+                sorted_groups += 1;
+                assert_eq!(gl.model_start_index.len(), def.valid_count - 1);
+                let meshes: Vec<u8> = (0..usize::from(gl.count)).map(|k| at(lbuf, k)[7]).collect();
+                assert!(meshes.windows(2).all(|w| w[0] <= w[1]), "sorted by mesh");
+                for (j, &start) in gl.model_start_index.iter().enumerate() {
+                    assert_eq!(usize::from(start), meshes.iter().position(|&m| usize::from(m) > j).unwrap_or(meshes.len()));
+                }
+            }
+            if is_litter(si) && has_lightmap {
+                let bbuf = &b.buffers[usize::from(gb.buffer)];
+                before.extend((0..usize::from(gb.count)).map(|k| brightest(decode_rgbe(at(bbuf, k)[12..16].try_into().unwrap()))));
+                after.extend((0..usize::from(gl.count)).map(|k| brightest(decode_rgbe(at(lbuf, k)[12..16].try_into().unwrap()))));
+            }
+        }
+        // Unlit: the linear tint, packed.
+        for (gb, gu) in b.clusters.iter().flatten().zip(unlit.bsps.iter().find(|u| u.bsp == b.bsp).unwrap().clusters.iter().flatten()) {
+            assert_eq!(gb.count, gu.count, "unlit removes nothing");
+            let ub = &unlit.bsps.iter().find(|u| u.bsp == b.bsp).unwrap().buffers[usize::from(gu.buffer)];
+            let bb = &b.buffers[usize::from(gb.buffer)];
+            for k in 0..usize::from(gu.count).min(8) {
+                // Sorting moves instances; compare the first group member's
+                // tint by matching its position words.
+                let u: [u8; 16] = ub[gu.byte_offset as usize + 16 * k..][..16].try_into().unwrap();
+                let Some(o) = (0..usize::from(gb.count)).map(|j| -> [u8; 16] { bb[gb.byte_offset as usize + 16 * j..][..16].try_into().unwrap() }).find(|o| o[..6] == u[..6] && o[8..12] == u[8..12]) else {
+                    continue;
+                };
+                let got = decode_rgbe(u[12..16].try_into().unwrap());
+                for c in 0..3 {
+                    let want = srgb_to_linear(f32::from(o[12 + c]) / 255.0);
+                    assert!((got[c] - want).abs() <= want.max(1.0 / 255.0) * 0.02 + 1.0 / 255.0, "unlit colour {got:?} is the linear tint of {:?}", &o[12..15]);
+                }
+            }
+        }
+    }
+    let (mb, ma) = (median(before.clone()), median(after.clone()));
+    eprintln!("  lit {total_lit}, removed {removed}, {sorted_groups} groups sorted; litter brightest channel median: built {mb:.3} ({} instances), lit {ma:.3} ({})", before.len(), after.len());
+    assert!(total_lit > 0, "the hub's decorators are lit");
+    assert!(!after.is_empty(), "the hub's litter is lit");
+    assert!(mb >= 4.0, "the control: the unlit bytes read as RGBE glow ({mb})");
+    assert!(ma < 1.0, "lit, the night hub's litter is dim ({ma})");
+}

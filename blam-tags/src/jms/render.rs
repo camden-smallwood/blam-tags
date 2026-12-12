@@ -134,7 +134,7 @@ fn build_geometry(
         // is read so its 16-bit restarts split it: left as 0xFFFF they only
         // dropped the bridging windows, and every segment after an odd-length
         // one came out with its winding reversed.
-        let is_strip = mesh_is_triangle_strip(&mesh);
+        let is_strip = mesh_is_triangle_strip(&mesh, &pmt);
         let indices = read_mesh_indices_for(&pmt, is_strip)
             .ok_or(JmsError::MissingField("per mesh temporary[i]/raw indices"))?;
 
@@ -219,7 +219,7 @@ fn append_instance_geometry(
     let raw_v = pmt.field("raw vertices").and_then(|f| f.as_block())
         .ok_or(JmsError::MissingField("per mesh temporary[i]/raw vertices"))?;
     let mut decoded = DecodedVertices::new(raw_v, &bounds);
-    let is_strip = mesh_is_triangle_strip(&mesh);
+    let is_strip = mesh_is_triangle_strip(&mesh, &pmt);
     let indices = read_mesh_indices_for(&pmt, is_strip)
         .ok_or(JmsError::MissingField("per mesh temporary[i]/raw indices"))?;
 

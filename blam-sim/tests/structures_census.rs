@@ -800,7 +800,21 @@ fn halo1_clusters_keep_their_own_surfaces() {
     let (m, g, l, s) = structure_bsp_read_halo1_with_stats(&sbsp).unwrap();
     eprintln!("a30_a: {s:?}; {} clusters, {} materials", m.clusters.len(), m.materials.len());
     let triangles: usize = g.meshes.iter().map(|m| m.indices.len() / 3).sum();
-    assert_eq!(triangles + s.unowned_surfaces + s.dropped_triangles, s.surfaces + s.shared_surfaces - s.surfaces_past_materials);
+    assert_eq!(triangles + s.unowned_surfaces + s.dropped_triangles, s.surfaces - s.surfaces_past_materials);
+    // A surface two clusters name is in one mesh only (the game draws it
+    // once, one bit per surface), in a shared run listing both clusters.
+    assert!(s.shared_surfaces > 0, "a30_a has surfaces on cluster boundaries");
+    let shared_triangles: usize = m
+        .clusters
+        .iter()
+        .enumerate()
+        .flat_map(|(ci, c)| c.shared_parts.iter().map(move |run| (ci, run)))
+        .map(|(ci, run)| {
+            assert!(run.clusters.len() > 1 && usize::from(run.clusters[0]) == ci, "{run:?} of cluster {ci}");
+            run.parts.clone().map(|p| g.meshes[ci].parts[usize::from(p)].index_count as usize / 3).sum::<usize>()
+        })
+        .sum();
+    assert!(shared_triangles > 0 && shared_triangles <= s.shared_surfaces, "{shared_triangles} shared triangles, {} extra memberships", s.shared_surfaces);
     // a30_a lightmaps[0]/materials[0], vertex 0 (1-ce §2.2).
     let first = &g.meshes.iter().flat_map(|m| m.parts.iter().map(move |p| (m, p))).find(|(_, p)| p.material == 0).unwrap();
     let v = first.0.vertices.iter().find(|v| (v.position.x - 86.204).abs() < 1e-3);

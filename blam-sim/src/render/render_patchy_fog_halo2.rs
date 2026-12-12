@@ -7,7 +7,7 @@
 //! (M `0x9353F0`, read for this package) with its wind,
 //! `rasterizer_patchy_fog_update_wind` (M `0x936390`):
 //!
-//! 1. `k = cos(forward.z·π)·0.5 + 0.5`; the vertical scale is
+//! 1. `k = cos(forward.z·π)·0.5 + 0.5` (the camera's world forward); the vertical scale is
 //!    `lerp(noise vertical scale up, … forward, k)` and the opacity scale
 //!    `lerp(noise opacity scale up, 1, k)`;
 //! 2. the first update clears the window's state, gives each layer a random
@@ -21,7 +21,8 @@
 //!    wind vector is `speed·dir`, z 0; `dt` = time − the last update's time
 //!    (the cleared state's last time is 0, so the first update's `dt` is the
 //!    window's whole time, as the game's);
-//! 4. `R = camera_now · W · camera_previous⁻¹`, `W` the identity with its
+//! 4. `R = camera_now · W · camera_previous⁻¹` (each camera the view's
+//!    `world_to_view`, Sapien `0x1CFB8C0`: `R` is in view space), `W` the identity with its
 //!    translation `(wind constant velocity × 30 + wind) × dt`
 //!    (`[inferred]`: `W` is copied from a global matrix whose rotation was
 //!    not traced; the identity here);
@@ -237,7 +238,17 @@ impl PatchyRandom {
 /// What one view hands the update.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PatchyFogView {
+    /// The view's `world_to_view` (`render_projection` +0, Sapien
+    /// `0x1CFB8C0`: the inverse of `view_to_world`, whose columns are the
+    /// camera's right, up and back, as Ares' `render_camera_build_projection`
+    /// builds it; Halo 2's weather moves `(0, 0, −d)` by `view_to_world` the
+    /// same way). The update's `R` is therefore the frame's turn and
+    /// movement in view space: its angle is the camera's roll, its z the
+    /// movement along the view.
     pub camera: Frame,
+    /// The camera's world forward z (`render_camera.forward.k`, Sapien
+    /// `0x1CFB7EC`): the vertical and opacity scales' `k`.
+    pub forward_z: f32,
     /// The window's time, seconds.
     pub time: f32,
     pub z_near: f32,
@@ -371,7 +382,7 @@ impl PatchyFogState {
     /// when far ≤ near, as the game keeps them).
     pub fn update(&mut self, def: &PatchyFogDefinition, view: &PatchyFogView) -> PatchyFogLayers {
         let camera = view.camera;
-        let k = (camera.forward[2] * std::f32::consts::PI).cos() * 0.5 + 0.5;
+        let k = (view.forward_z * std::f32::consts::PI).cos() * 0.5 + 0.5;
         let vertical_scale = def.noise_vertical_scale_up * (1.0 - k) + def.noise_vertical_scale_forward * k;
         let opacity_scale = def.noise_opacity_scale_up * (1.0 - k) + k;
         if !self.initialized {

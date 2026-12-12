@@ -713,22 +713,28 @@ pub fn halo1_definition_flags_load(p: &mut dyn TagProvider, level: &Level, warni
         if out.contains_key(&key) {
             continue;
         }
-        let flags = read_tag(p, def, warnings).map_or_else(Halo1DefinitionFlags::default, |t| {
-            let root = t.root();
-            let has = |s: &TagStruct<'_>, field: &str, name: &str| s.read_flag_names(field).unwrap_or_default().iter().any(|(_, n)| fold(n) == fold(name));
-            let object = object_struct(root, 0);
-            let obj = |name: &str| object.as_ref().is_some_and(|s| has(s, "flags", name));
-            Halo1DefinitionFlags {
-                does_not_cast_shadow: obj("does not cast shadow"),
-                cast_shadow_by_default: obj("cast shadow by default"),
-                brighter: obj("brighter than it should be"),
-                elevator: def.group == "device_machine" && has(&root, "flags", "elevator"),
-                bounds: object.as_ref().and_then(|s| Some((s.read_point3d("bounding offset"), s.read_real("bounding radius")?))),
-            }
-        });
+        let flags = halo1_definition_flags_read(p, def, warnings);
         out.insert(key, flags);
     }
     out
+}
+
+/// One object definition's flags (an entry of [`halo1_definition_flags_load`]); the default when it
+/// will not read (a warning says why).
+pub fn halo1_definition_flags_read(p: &mut dyn TagProvider, def: &TagRef, warnings: &mut Vec<String>) -> Halo1DefinitionFlags {
+    read_tag(p, def, warnings).map_or_else(Halo1DefinitionFlags::default, |t| {
+        let root = t.root();
+        let has = |s: &TagStruct<'_>, field: &str, name: &str| s.read_flag_names(field).unwrap_or_default().iter().any(|(_, n)| fold(n) == fold(name));
+        let object = object_struct(root, 0);
+        let obj = |name: &str| object.as_ref().is_some_and(|s| has(s, "flags", name));
+        Halo1DefinitionFlags {
+            does_not_cast_shadow: obj("does not cast shadow"),
+            cast_shadow_by_default: obj("cast shadow by default"),
+            brighter: obj("brighter than it should be"),
+            elevator: def.group == "device_machine" && has(&root, "flags", "elevator"),
+            bounds: object.as_ref().and_then(|s| Some((s.read_point3d("bounding offset"), s.read_real("bounding radius")?))),
+        }
+    })
 }
 
 /// Whether an object of type `kind` takes one sample (object flag `0x4000`:
@@ -776,13 +782,20 @@ pub struct Halo1ObjectLight {
 /// Every created object's lighting, in [`Level::objects`] order, from the
 /// first loaded BSP the object belongs to (Halo CE draws one BSP).
 pub fn halo1_object_lighting(level: &Level, bsps: &[&Halo1LightingBsp], flags: &HashMap<String, Halo1DefinitionFlags>) -> Vec<Halo1ObjectLight> {
-    level.objects.iter().map(|o| object_light(level, bsps, flags, o)).collect()
+    level.objects.iter().map(|o| halo1_object_light(level, bsps, flags, o)).collect()
 }
 
-fn object_light(level: &Level, bsps: &[&Halo1LightingBsp], flags: &HashMap<String, Halo1DefinitionFlags>, o: &CreatedObject) -> Halo1ObjectLight {
-    let Some(placement) = level.scenario.placements.get(o.placement as usize) else {
-        return Halo1ObjectLight { lighting: DEFAULT_OBJECT_LIGHTING, source: Halo1LightingSource::NoBsp, casts_shadow: false, sphere: ([0.0; 3], 0.0) };
-    };
+/// One created object's lighting (an entry of [`halo1_object_lighting`]).
+pub fn halo1_object_light(level: &Level, bsps: &[&Halo1LightingBsp], flags: &HashMap<String, Halo1DefinitionFlags>, o: &CreatedObject) -> Halo1ObjectLight {
+    match level.scenario.placements.get(o.placement as usize) {
+        Some(placement) => halo1_object_light_at(level, bsps, flags, placement, o),
+        None => Halo1ObjectLight { lighting: DEFAULT_OBJECT_LIGHTING, source: Halo1LightingSource::NoBsp, casts_shadow: false, sphere: ([0.0; 3], 0.0) },
+    }
+}
+
+/// The lighting of the object `o` creates from `placement` (an editor's copy of the placement, or
+/// the level's own: [`halo1_object_light`]); only `o.bsps` is read of `o`.
+pub fn halo1_object_light_at(level: &Level, bsps: &[&Halo1LightingBsp], flags: &HashMap<String, Halo1DefinitionFlags>, placement: &Placement, o: &CreatedObject) -> Halo1ObjectLight {
     let f = placement.definition.as_ref().and_then(|d| flags.get(&d.path.to_ascii_lowercase())).copied().unwrap_or_default();
     let casts_shadow = halo1_casts_shadow(placement.kind, &f);
     let sphere = halo1_object_sphere(placement, &f);

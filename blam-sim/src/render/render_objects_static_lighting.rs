@@ -519,6 +519,32 @@ pub fn ravi_constants(l: &Sh9Light, scale: f32) -> [[f32; 4]; 10] {
 mod tests {
     use super::*;
 
+    /// Reach places by the same basis: `matrix4x3_rotation_from_angles` in
+    /// Reach MCC `reach_tag_test.exe` (0x1401BB470: `(matrix, yaw, pitch,
+    /// roll)`, scale 1 at +0, forward +4, left +16, up +28, position 0),
+    /// written out as the decompiled stores, agrees with `euler_basis` on
+    /// forge_halo's `forge_falls_close01_falls` placement (yaw −0.806, pitch
+    /// 0.160, roll −0.164). The control: the yaw and roll swapped (another
+    /// Euler order) disagrees.
+    #[test]
+    fn reach_places_by_the_same_basis() {
+        let reach = |yaw: f32, pitch: f32, roll: f32| -> [[f32; 3]; 3] {
+            let (v5, v6) = (roll.cos(), roll.sin());
+            let (v7, v8) = (pitch.cos(), pitch.sin());
+            let (v9, v10) = (yaw.cos(), yaw.sin());
+            [
+                [v9 * v7, v10 * v5 - v8 * v6 * v9, v8 * v5 * v9 + v10 * v6],
+                [-(v10 * v7), v8 * v6 * v10 + v9 * v5, v9 * v6 - v8 * v5 * v10],
+                [-v8, -(v7 * v6), v7 * v5],
+            ]
+        };
+        let (yaw, pitch, roll) = (-0.806_445_7, 0.159_634_52, -0.164_299_32);
+        let ours = euler_basis(RealEulerAngles3d { yaw, pitch, roll });
+        let near = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-6);
+        assert!(near(ours, reach(yaw, pitch, roll)), "{ours:?}");
+        assert!(!near(ours, reach(roll, pitch, yaw)), "control: another order disagrees");
+    }
+
     #[test]
     fn a_yawed_placement_turns_its_bounding_offset() {
         let position = RealPoint3d { x: 10.0, y: 0.0, z: 0.0 };

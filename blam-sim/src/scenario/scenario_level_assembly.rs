@@ -260,8 +260,9 @@ pub struct AssemblyOptions {
     pub object_lighting: bool,
     pub decals: bool,
     pub decorators: bool,
-    /// Light Halo 3's decorators by their rays (`light_decorators`). ODST's
-    /// are never lit by rays.
+    /// Light the decorators by their rays (`light_decorators`): Halo 3's in
+    /// the bake, ODST's after its runtime build
+    /// (`decorator_build_odst::odst_decorators_light`).
     pub light_decorators: bool,
 }
 

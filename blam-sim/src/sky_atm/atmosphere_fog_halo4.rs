@@ -180,10 +180,17 @@ pub fn halo4_atmosphere_fog_postprocess(d: &mut Halo4AtmosphereFog) {
     if !d.flags.ceiling {
         d.ceiling.thickness = 0.0;
     }
-    if d.flags.sky && d.ground.thickness <= 0.0 {
+    // The swap (M `sub_140886870`): on the sky's thickness, its enable flag
+    // already folded in, over a ground of none; then `flags & ~3 | 2`, sky off and
+    // ground on, and the sky's `height camera relative` (0x20) moved to the
+    // ground's (0x40), the sky's cleared.
+    if d.sky.thickness > 0.0 && d.ground.thickness <= 0.0 {
         std::mem::swap(&mut d.sky, &mut d.ground);
-        std::mem::swap(&mut d.flags.sky, &mut d.flags.ground);
         std::mem::swap(&mut d.sky_function, &mut d.ground_function);
+        d.flags.sky = false;
+        d.flags.ground = true;
+        d.flags.ground_height_camera_relative = d.flags.sky_height_camera_relative;
+        d.flags.sky_height_camera_relative = false;
     }
     let functions = d.sky.has_function || d.ground.has_function || d.ceiling.has_function;
     if !(d.flags.sky && d.flags.ground && !functions) {
@@ -606,8 +613,10 @@ mod tests {
         // Sky enabled over a zero ground: swapped.
         assert_eq!(d.ground.thickness, 0.5);
         assert_eq!(d.ground.color, [2.0, 2.0, 2.0]);
-        // Both layers stay enabled after the swap, so the ceiling stays.
-        assert!(d.flags.ceiling);
+        // The swap leaves sky off and ground on (`flags & ~3 | 2`), so the
+        // ceiling, which needs both, is dropped.
+        assert!(!d.flags.sky && d.flags.ground);
+        assert!(!d.flags.ceiling && d.ceiling.thickness == 0.0);
         let mut f = fog(0.5, 0.0, 10.0);
         f.ground.has_function = true;
         f.flags.ceiling = true;
@@ -615,6 +624,31 @@ mod tests {
         halo4_atmosphere_fog_postprocess(&mut f);
         assert!(!f.flags.ceiling && f.ceiling.thickness == 0.0, "a function drops the ceiling");
         assert!((f.ground.thickness - 996.58 / 200.0).abs() < 1e-4);
+    }
+
+    /// z11_valhalla's `valhalla_fog`: sky fog alone, `Sky Fog Height Camera
+    /// Relative`. The swap makes it the ground layer and moves the camera-
+    /// relative flag with it (M `sub_140886870`: 0x20 → 0x40), so the blend
+    /// still lifts its base by the camera's height. The control: a sky layer
+    /// without the flag stays absolute after the swap; and a sky enabled with
+    /// no thickness is not swapped.
+    #[test]
+    fn the_swap_carries_the_camera_relative_height() {
+        let mut d = fog(0.6, 8.0, 30.0);
+        d.flags.ground = false;
+        d.flags.sky_height_camera_relative = true;
+        halo4_atmosphere_fog_postprocess(&mut d);
+        assert!(!d.flags.sky && d.flags.ground);
+        assert!(d.flags.ground_height_camera_relative && !d.flags.sky_height_camera_relative);
+        assert_eq!((d.ground.base_height, d.ground.thickness, d.sky.thickness), (8.0, 0.6, 0.0));
+        let mut control = fog(0.6, 8.0, 30.0);
+        control.flags.ground = false;
+        halo4_atmosphere_fog_postprocess(&mut control);
+        assert!(!control.flags.ground_height_camera_relative);
+        let mut thin = fog(0.0, 8.0, 30.0);
+        thin.flags.ground = false;
+        halo4_atmosphere_fog_postprocess(&mut thin);
+        assert!(thin.flags.sky && !thin.flags.ground, "no thickness: no swap");
     }
 
     #[test]

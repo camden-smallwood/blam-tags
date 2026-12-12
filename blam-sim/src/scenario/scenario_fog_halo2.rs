@@ -687,7 +687,15 @@ pub struct PlanarView {
     pub tag: Option<TagRef>,
     pub plane: RealPlane3d,
     pub plane_valid: bool,
+    /// `scenario_fog_gather_planar`'s result (M `0x583820`): the camera's
+    /// cluster names the fog by its designator with no visible fog plane.
+    /// Only this takes the eye distance −max depth and eye density 1 in
+    /// `scenario_fog_compute_planar` (M `0x582AC0`); an eye below a valid
+    /// plane is [`Self::submerged`] and takes its density from its depth.
     pub immersed: bool,
+    /// Immersed, or below the valid fog plane: the gather's test for the
+    /// tag's `do not render unless submerged`, and nothing else.
+    pub submerged: bool,
     pub color: [f32; 3],
     pub max_density: f32,
     pub max_distance: f32,
@@ -916,7 +924,10 @@ impl Halo2FogLevel {
         // The sky fog colour, premultiplied (tail of M `0x582AC0`).
         let density = sky_fog.max_density.clamp(0.0, 1.0);
         let (mut color, mut alpha) = (sky_fog.color.map(|c| (c * density).clamp(0.0, 1.0)), density);
-        if out.planar.immersed && out.planar.max_density > 0.0 {
+        // The game's test is the eye density (M `0x582AC0` tail: `+268 >
+        // 0`), so the planar colour comes in by the eye's depth below the
+        // plane, not all at once when it crosses it.
+        if out.planar.eye_density > 0.0 && out.planar.max_density > 0.0 {
             let p = (out.planar.eye_density * out.planar.max_density).clamp(0.0, 1.0);
             color = [0, 1, 2].map(|k| (out.planar.color[k] * p + sky_fog.color[k] * (1.0 - p) * density).clamp(0.0, 1.0));
             alpha = 1.0 - (1.0 - p) * (1.0 - density);
@@ -990,14 +1001,15 @@ impl Halo2FogLevel {
         } else if c.planar_fog_designator >= 0 {
             tag_index = Some((c.planar_fog_designator as u8 & 0x7F) as usize);
             v.immersed = true;
+            v.submerged = true;
         }
         let distance = |p: &RealPlane3d| p.i * cam[0] + p.j * cam[1] + p.k * cam[2] - p.d;
         let tag = tag_index.and_then(|i| self.planar_palette.get(i)).and_then(Option::as_ref);
         if let Some(t) = tag {
             if v.plane_valid && distance(&v.plane) < 0.0 {
-                v.immersed = true;
+                v.submerged = true;
             }
-            if !t.do_not_render && (!t.do_not_render_unless_submerged || v.immersed) {
+            if !t.do_not_render && (!t.do_not_render_unless_submerged || v.submerged) {
                 v.tag = Some(t.tag.clone());
                 v.color = t.color;
                 v.max_density = t.max_density;
@@ -1022,7 +1034,7 @@ impl Halo2FogLevel {
             v.atmospheric_planar_blend = 1.0;
             return v;
         }
-        let d = if v.immersed && !v.plane_valid { -v.max_depth } else { distance(&v.plane) };
+        let d = if v.immersed { -v.max_depth } else { distance(&v.plane) };
         v.eye_distance = d;
         v.eye_density = if v.immersed { 1.0 } else { snap((-d / v.max_depth.max(1e-4)).clamp(0.0, 1.0)) };
         v.min_distance = -(d.max(0.0) * v.eye_offset_scale / v.max_distance.max(1e-4)) + amount * ov.start;
@@ -1163,6 +1175,57 @@ mod tests {
         // Looking away: the base sky fog alone.
         let away = accumulate_sky(&sky, [-1.0, 0.0, 0.0]);
         assert!((away[2].density - 0.8).abs() < 1e-6 && away[2].color[0] == 1.0);
+    }
+
+    /// Ascension's shape: one BSP fog plane at z = −2 naming `big_fog`
+    /// (max density 1, opaque depth 18), cluster 0 in it through the plane
+    /// (designator 0x80), cluster 1 naming it by designator 0 with no plane.
+    fn planar_level(unless_submerged: bool) -> Halo2FogLevel {
+        let tag = TagRef { group: "planar_fog".into(), path: "big_fog".into() };
+        let fog = PlanarFog { tag, max_density: 1.0, opaque_depth: 18.0, color: [0.4; 3], do_not_render_unless_submerged: unless_submerged, ..PlanarFog::default() };
+        let mut b = bsp_two_clusters(4.0);
+        b.clusters[0] = ClusterFog { sky: -1, visible_sky: -1, atmospheric_fog: -1, planar_fog_designator: -128, visible_fog_plane: 0 };
+        b.clusters[1] = ClusterFog { sky: -1, visible_sky: -1, atmospheric_fog: -1, planar_fog_designator: 0, visible_fog_plane: -1 };
+        b.fog_planes = vec![FogPlane { planar_fog: 0, plane: RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d: -2.0 } }];
+        Halo2FogLevel { planar_palette: vec![Some(fog)], bsps: vec![b], ..Halo2FogLevel::default() }
+    }
+
+    /// `scenario_fog_compute_planar` (M `0x582AC0`): only the gather's
+    /// immersed result (designator, no plane) takes eye density 1; an eye
+    /// below a valid plane takes clamp01(depth / opaque depth), and the sky
+    /// fog takes the planar colour by that density (`+268 > 0`).
+    #[test]
+    fn an_eye_just_below_the_plane_takes_its_depth() {
+        let level = planar_level(false);
+        let at = |z: f32| RealPoint3d { x: 0.0, y: 0.0, z };
+        let down = [0.0, 0.0, -1.0];
+        // 0.18 below the plane: density 0.01, not 1.
+        let below = level.render_fog(0, Some(0), at(-2.18), down);
+        assert!(!below.planar.immersed && below.planar.submerged);
+        assert!((below.planar.eye_density - 0.01).abs() < 1e-4, "{:?}", below.planar);
+        assert!((below.planar.eye_distance + 0.18).abs() < 1e-4);
+        assert!((below.sky_fog_alpha - 0.01).abs() < 1e-4, "{}", below.sky_fog_alpha);
+        // 18 below: opaque.
+        let deep = level.render_fog(0, Some(0), at(-20.0), down);
+        assert_eq!((deep.planar.eye_density, deep.sky_fog_alpha), (1.0, 1.0));
+        // Above: no density, no sky fog.
+        let above = level.render_fog(0, Some(0), at(1.0), down);
+        assert!(!above.planar.submerged);
+        assert_eq!((above.planar.eye_density, above.sky_fog_alpha), (0.0, 0.0));
+        // Control: designator-immersed (no plane) is density 1 at −max depth.
+        let immersed = level.render_fog(0, Some(1), at(10.0), down);
+        assert!(immersed.planar.immersed);
+        assert_eq!((immersed.planar.eye_density, immersed.planar.eye_distance, immersed.sky_fog_alpha), (1.0, -18.0, 1.0));
+    }
+
+    /// `do not render unless submerged` still reads the gather's test:
+    /// below the plane the fog is there, above it is not.
+    #[test]
+    fn unless_submerged_follows_the_plane() {
+        let level = planar_level(true);
+        let at = |z: f32| RealPoint3d { x: 0.0, y: 0.0, z };
+        assert!(level.render_fog(0, Some(0), at(-2.5), [1.0, 0.0, 0.0]).planar.tag.is_some());
+        assert!(level.render_fog(0, Some(0), at(-1.5), [1.0, 0.0, 0.0]).planar.tag.is_none());
     }
 
     #[test]

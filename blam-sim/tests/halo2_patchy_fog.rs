@@ -62,7 +62,7 @@ fn definition() -> PatchyFogDefinition {
 }
 
 fn view(camera: Frame, time: f32) -> PatchyFogView {
-    PatchyFogView { camera, time, z_near: 1.0, frustum_right: 1.0, aspect: 0.75, near: 2.0, far: 42.0 }
+    PatchyFogView { camera, forward_z: 0.0, time, z_near: 1.0, frustum_right: 1.0, aspect: 0.75, near: 2.0, far: 42.0 }
 }
 
 #[test]
@@ -155,4 +155,48 @@ fn the_planar_fogs_block_blends_in_by_eye_depth() {
     fog.planar.eye_density = 0.4;
     assert_eq!(render_patchy_fog(&fog, &level), fog.patchy);
     assert!(!patchy_fog_draws(&fog.patchy), "no tag, nothing drawn");
+}
+
+/// The game's camera for the update: `world_to_view` of an eye at `eye`
+/// looking `yaw` radians left of +x, rolled `roll` (view space: x right,
+/// y up, z back).
+fn world_to_view(yaw: f32, roll: f32, eye: [f32; 3]) -> Frame {
+    let (sy, cy) = yaw.sin_cos();
+    let forward = [cy, sy, 0.0];
+    let right0 = [sy, -cy, 0.0];
+    let up0 = [0.0, 0.0, 1.0];
+    let (sr, cr) = roll.sin_cos();
+    let right = [0, 1, 2].map(|k| right0[k] * cr + up0[k] * sr);
+    let up = [0, 1, 2].map(|k| up0[k] * cr - right0[k] * sr);
+    Frame { forward: right, left: up, up: forward.map(|x| -x), position: eye }.inverse()
+}
+
+/// The noise turns with the camera's roll, not its yaw (colossus: the
+/// haze outside a window turned as the camera turned). In view space a
+/// yaw leaves the right axis in the view's x–y plane only through roll:
+/// `atan2(R·x̂)` is 0 for a yaw and the roll for a roll. The must-fail
+/// control is the old camera (the camera-to-world frame, forward, left,
+/// up), whose `R` is the turn in world space: a yaw turns the noise.
+#[test]
+fn the_noise_turns_with_the_roll_not_the_yaw() {
+    let def = PatchyFogDefinition { rotation_multiplier: 1.0, ..definition() };
+    let eye = [3.0, -2.0, 1.0];
+    let turn = |from: Frame, to: Frame| {
+        let mut state = PatchyFogState::default();
+        state.update(&def, &view(from, 0.0));
+        let before = state.angle;
+        state.update(&def, &view(to, 0.0));
+        state.angle - before
+    };
+    let yawed = turn(world_to_view(0.2, 0.0, eye), world_to_view(0.5, 0.0, eye));
+    assert!(yawed.abs() < 1e-5, "a yaw turns nothing: {yawed}");
+    let rolled = turn(world_to_view(0.2, 0.0, eye), world_to_view(0.2, 0.25, eye));
+    assert!((rolled.abs() - 0.25).abs() < 1e-4, "a roll turns the noise by the roll: {rolled}");
+    // The control: the camera-to-world frame in Halo's axes.
+    let halo = |yaw: f32| {
+        let (sy, cy) = yaw.sin_cos();
+        Frame { forward: [cy, sy, 0.0], left: [-sy, cy, 0.0], up: [0.0, 0.0, 1.0], position: eye }
+    };
+    let old = turn(halo(0.2), halo(0.5));
+    assert!((old.abs() - 0.3).abs() < 1e-4, "control: the old frame turned the noise by the yaw: {old}");
 }

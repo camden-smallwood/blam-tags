@@ -19,7 +19,7 @@
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
 use crate::geometry::geometry_definitions::LevelMesh;
-use crate::geometry::geometry_sampling::{LevelSampling, StoredTexels, normalize3, point_in_triangle3d, read_tag, render_model_of, shade};
+use crate::geometry::geometry_sampling::{LevelSampling, StoredTexels, normalize3, part_material, point_in_triangle3d, read_tag, render_model_of, sample_diffuse_textures, shade};
 use crate::physics::collision_bsp::CollisionTestFlags;
 use crate::physics::collision_instanced_geometry::to_local;
 use crate::physics::collisions::LeafLocator;
@@ -110,6 +110,11 @@ pub struct ReachSample {
     pub bsp: BspIndex,
     pub cluster: Option<u16>,
     pub instance: Option<u16>,
+    /// The hit material's albedo at the hit's UV (`sample_diffuse_textures`,
+    /// [`crate::geometry::geometry_sampling::sample_diffuse_textures`]): zero
+    /// when the sampling was loaded without albedo or the part names no
+    /// material.
+    pub albedo: [f32; 3],
 }
 
 /// How a sample ended (`e_geometry_sampler_outcome`, 2-reach §2.4).
@@ -128,17 +133,17 @@ pub enum ReachSampleOutcome {
 /// The vertex indices of the triangle whose last index is `last`
 /// (Ares `geometry_sampling.cpp:223`: the mapping's first field is the
 /// triangle's last index).
-fn triangle(mesh: &LevelMesh, last: u16) -> Option<[usize; 3]> {
-    let l = usize::from(last);
+fn triangle(mesh: &LevelMesh, last: u32) -> Option<[usize; 3]> {
+    let l = last as usize;
     let i = mesh.indices.get(l.checked_sub(2)?..=l)?;
     let tri = [i[0] as usize, i[1] as usize, i[2] as usize];
     tri.iter().all(|&v| v < mesh.vertices.len()).then_some(tri)
 }
 
 /// The first triangle of a run holding `point` (error above −1e-4), else
-/// the best (Ares `:223–258`): `(mesh section, triangle, s, t)`.
-fn best_triangle<'m>(runs: &[(u16, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m LevelMesh>, point: [f32; 3]) -> Option<(u16, [usize; 3], f32, f32)> {
-    let mut best: Option<(f32, u16, [usize; 3], f32, f32)> = None;
+/// the best (Ares `:223–258`): `(mesh section, triangle, s, t, last index)`.
+fn best_triangle<'m>(runs: &[(u32, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m LevelMesh>, point: [f32; 3]) -> Option<(u16, [usize; 3], f32, f32, u32)> {
+    let mut best: Option<(f32, u16, [usize; 3], f32, f32, u32)> = None;
     for &(last, section) in runs {
         let Some(mesh) = mesh_of(section) else { continue };
         let Some(tri) = triangle(mesh, last) else { continue };
@@ -148,13 +153,20 @@ fn best_triangle<'m>(runs: &[(u16, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m Le
         });
         let (epsilon, s, t) = point_in_triangle3d(point, p[0], p[1], p[2]);
         if best.as_ref().is_none_or(|b| epsilon > b.0) {
-            best = Some((epsilon, section, tri, s, t));
+            best = Some((epsilon, section, tri, s, t, last));
             if epsilon > -0.0001 {
                 break;
             }
         }
     }
-    best.map(|(_, section, tri, s, t)| (section, tri, s, t))
+    best.map(|(_, section, tri, s, t, last)| (section, tri, s, t, last))
+}
+
+/// The hit's albedo (module doc): the material of the part holding index
+/// `last`, sampled at the triangle's interpolated texture coordinate.
+fn hit_albedo(mappings: &LevelSampling, maps: &crate::geometry::geometry_sampling::BspSampling, mesh: &LevelMesh, last: u32, vx: &[crate::geometry::geometry_definitions::LevelVertex; 3], s: f32, t: f32) -> [f32; 3] {
+    let uv = [shade(vx[0].texcoord.x, vx[1].texcoord.x, vx[2].texcoord.x, s, t), shade(vx[0].texcoord.y, vx[1].texcoord.y, vx[2].texcoord.y, s, t)];
+    sample_diffuse_textures(maps, &mappings.textures, part_material(mesh, last), uv)
 }
 
 fn lerp_terms(a: &VmfTerms, b: &VmfTerms, c: &VmfTerms, s: f32, t: f32) -> VmfTerms {
@@ -220,6 +232,7 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
         bsp: hit.bsp,
         cluster: None,
         instance: hit.instance,
+        albedo: [0.0; 3],
     };
     let (Some(bs), Some(maps)) = (sampling.bsp(hit.bsp), mappings.bsp(hit.bsp)) else { return (ReachSampleOutcome::HitButFailure, None) };
     if loaded.lightmap.is_none() {
@@ -245,10 +258,11 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
             };
             let Some(d) = maps.definitions.get(usize::from(def)) else { return (ReachSampleOutcome::HitButFailure, None) };
             let (local, _) = to_local(&info.transform, pt, [0.0; 3]);
-            let Some((_, tri, s, t)) = best_triangle(d.mapping.triangles(hit.surface), &|_| Some(mesh), [local.x, local.y, local.z]) else {
+            let Some((_, tri, s, t, last)) = best_triangle(d.mapping.triangles(hit.surface), &|_| Some(mesh), [local.x, local.y, local.z]) else {
                 return (ReachSampleOutcome::HitButFailure, None);
             };
             let vx = tri.map(|k| mesh.vertices[k]);
+            out.albedo = hit_albedo(mappings, maps, mesh, last, &vx, s, t);
             let n = [
                 shade(vx[0].normal.i, vx[1].normal.i, vx[2].normal.i, s, t),
                 shade(vx[0].normal.j, vx[1].normal.j, vx[2].normal.j, s, t),
@@ -284,19 +298,22 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
         }
         None => {
             let mesh_of = |section: u16| sbsp.clusters.get(usize::from(section)).and_then(|c| c.mesh).and_then(|m| meshes.get(usize::from(m)));
-            let Some((section, tri, s, t)) = best_triangle(maps.structure.triangles(hit.surface), &mesh_of, pt) else {
+            let Some((section, tri, s, t, last)) = best_triangle(maps.structure.triangles(hit.surface), &mesh_of, pt) else {
                 return (ReachSampleOutcome::HitButFailure, None);
             };
             let Some(mesh) = mesh_of(section) else { return (ReachSampleOutcome::HitButFailure, None) };
             out.cluster = Some(section);
             let vx = tri.map(|k| mesh.vertices[k]);
+            out.albedo = hit_albedo(mappings, maps, mesh, last, &vx, s, t);
             out.normal = normalize3([
                 shade(vx[0].normal.i, vx[1].normal.i, vx[2].normal.i, s, t),
                 shade(vx[0].normal.j, vx[1].normal.j, vx[2].normal.j, s, t),
                 shade(vx[0].normal.k, vx[1].normal.k, vx[2].normal.k, s, t),
             ]);
             out.analytical_light_index = SKY_ANALYTICAL_LIGHT | (default_sky as i32 & 0xFF);
-            let last = tri[2] as u32;
+            // The part holding the triangle's last index (the run's own
+            // index-buffer position, as `find_render_method_index_from_collision`
+            // finds the part).
             let per_vertex_part = mesh
                 .parts
                 .iter()

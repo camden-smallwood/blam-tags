@@ -138,6 +138,25 @@ pub struct StructureClusterInfo {
     /// `seam indices`, as stored.
     pub seam_indices: Vec<i8>,
     pub bounds: [RealBounds; 3],
+    /// Halo CE: runs of this cluster's mesh parts holding surfaces that
+    /// other clusters' subclusters name too. Each such surface sits in one
+    /// mesh only (its lowest naming cluster's), and draws when any cluster
+    /// naming it is visible. Empty for the other games.
+    pub shared_parts: Vec<SharedParts>,
+}
+
+/// Halo CE: a run of a cluster mesh's parts whose surfaces several
+/// clusters' subclusters name. The game sets each visible cluster's
+/// subcluster surfaces in one bit vector (`environment_surface_flags`) and
+/// draws the set surfaces once a frame (`structure_render_preprocess`
+/// `0x8940F0`, 5-ce §A.3), so a surface two visible clusters name draws once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SharedParts {
+    /// Part indices in the owning cluster's mesh.
+    pub parts: std::ops::Range<u16>,
+    /// Every cluster naming these surfaces, ascending (the owning cluster
+    /// first).
+    pub clusters: Vec<u16>,
 }
 
 /// A cluster's flags, by option name.
@@ -472,6 +491,7 @@ pub fn structure_bsp_read(sbsp: &TagFile, game: GameId) -> Result<StructureBspMo
                 cubemaps: c.cubemaps.iter().flatten().map(|m| (m.scenario_cubemap_index, m.cubemap_bitmap_index)).collect(),
                 seam_indices,
                 bounds: [c.bounds_x.unwrap_or_default(), c.bounds_y.unwrap_or_default(), c.bounds_z.unwrap_or_default()],
+                shared_parts: Vec::new(),
             }
         })
         .collect();

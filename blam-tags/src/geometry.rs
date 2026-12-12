@@ -488,10 +488,18 @@ pub(crate) fn read_mesh_indices_for(pmt: &TagStruct<'_>, is_strip: bool) -> Opti
     if is_strip { read_mesh_strip_indices(pmt) } else { read_mesh_indices(pmt) }
 }
 
-/// Whether a render mesh's indices are a triangle strip, per its `index
-/// buffer type` — defaulting to a strip, which is what every MCC render mesh
-/// uses.
-pub(crate) fn mesh_is_triangle_strip(mesh: &TagStruct<'_>) -> bool {
+/// Whether a render mesh's indices are a triangle strip. The game decides
+/// from the mesh's raw data (`per mesh temporary[i]/flags`):
+/// `render_geometry_raw_data_get_part_triangle_count` (Ares, Halo 3 MCC) reads a
+/// list when `indices are triangle lists` is set and a strip otherwise. The
+/// mesh's `index buffer type` is the cache's runtime record and can be
+/// `DEFAULT` on a strip (77 Reach meshes, all strip-flagged; m10's hay bales among them, whose
+/// parts run 1,108 indices: no list), so it only decides for a mesh with no
+/// raw data flags, defaulting to a strip.
+pub(crate) fn mesh_is_triangle_strip(mesh: &TagStruct<'_>, pmt: &TagStruct<'_>) -> bool {
+    if let Some(flags) = pmt.read_flag_names("flags") {
+        return !flags.iter().any(|(_, name)| name == "indices are triangle lists");
+    }
     mesh.field("index buffer type")
         .and_then(|f| f.value())
         .map(|v| matches!(v, TagFieldData::CharEnum { name: Some(n), .. } if n == "triangle strip"))
@@ -810,6 +818,84 @@ mod tests {
         // Two segments, each drawn with its own even-first winding.
         assert_eq!(strip_to_list_u32(&strip), vec![(0, 1, 2), (3, 4, 5)]);
         assert_eq!(read_mesh_indices_for(&pmt, false), Some(vec![0, 1, 2, 65535, 3, 4, 5]));
+    }
+
+    /// The game reads strip-or-list from the raw data flags
+    /// (`render_geometry_raw_data_get_part_triangle_count`): a mesh whose
+    /// `index buffer type` is `DEFAULT` (what a new tag holds) is a strip when
+    /// its flags say strip, and a list only when they say list (the control).
+    #[test]
+    fn strip_or_list_follows_the_raw_data_flags_not_a_default_buffer_type() {
+        let schema = "../definitions/haloreach_mcc/render_model.json";
+        if !std::path::Path::new(schema).exists() {
+            eprintln!("skipping: {schema} is missing");
+            return;
+        }
+        let build = |flags: u32| {
+            let mut tag = TagFile::new(schema).unwrap();
+            let mut root = tag.root_mut();
+            for block in ["render geometry/meshes", "render geometry/per mesh temporary"] {
+                root.field_path_mut(block).unwrap().as_block_mut().unwrap().add_element();
+            }
+            let mut pmt = root.field_path_mut("render geometry/per mesh temporary").unwrap();
+            let mut pmt = pmt.as_block_mut().unwrap();
+            let mut element = pmt.element_mut(0).unwrap();
+            element.field_path_mut("flags").unwrap().set(TagFieldData::LongFlags { value: flags, names: Vec::new() }).unwrap();
+            tag
+        };
+        let is_strip = |tag: &TagFile| {
+            let root = tag.root();
+            let mesh = root.field_path("render geometry/meshes").unwrap().as_block().unwrap().element(0).unwrap();
+            assert!(
+                matches!(mesh.field("index buffer type").and_then(|f| f.value()), Some(TagFieldData::CharEnum { name: Some(n), .. }) if n == "DEFAULT"),
+                "the mesh's buffer type is DEFAULT"
+            );
+            let pmt = root.field_path("render geometry/per mesh temporary").unwrap().as_block().unwrap().element(0).unwrap();
+            mesh_is_triangle_strip(&mesh, &pmt)
+        };
+        assert!(is_strip(&build(1)), "indices are triangle strips: a strip");
+        assert!(!is_strip(&build(2)), "indices are triangle lists: a list");
+        assert!(is_strip(&build(0)), "no flag: the game's strip");
+    }
+
+    /// The user's case (m10's hay bales, scenery[11] and [12]): the bale's
+    /// one mesh is `DEFAULT` with strip flags and its parts are strips (part
+    /// 2 runs 1,108 indices, no list). Read as a list it drew 1,854 scattered
+    /// triangles; as the game's strip every part's span decodes whole. The
+    /// control, a `triangle strip` mesh, reads the same either way.
+    #[test]
+    fn reach_hay_bale_decodes_as_the_strip_its_flags_name() {
+        let Some(tags) = std::env::var_os("BLAM_TEST_HREK").map(std::path::PathBuf::from) else {
+            eprintln!("skipping reach_hay_bale_decodes_as_the_strip_its_flags_name: set BLAM_TEST_HREK");
+            return;
+        };
+        let tags = if tags.join("tags").is_dir() { tags.join("tags") } else { tags };
+        let strips = |relative: &str| {
+            let path = tags.join(relative);
+            let tag = TagFile::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let root = tag.root();
+            let mesh = root.field_path("render geometry/meshes").unwrap().as_block().unwrap().element(0).unwrap();
+            let pmt = root.field_path("render geometry/per mesh temporary").unwrap().as_block().unwrap().element(0).unwrap();
+            let buffer_type = match mesh.field("index buffer type").and_then(|f| f.value()) {
+                Some(TagFieldData::CharEnum { name: Some(n), .. }) => n,
+                other => panic!("{relative}: index buffer type {other:?}"),
+            };
+            let raw = read_mesh_strip_indices(&pmt).unwrap();
+            let parts = mesh.field("parts").unwrap().as_block().unwrap();
+            let expected: usize = (0..parts.len())
+                .map(|p| part_index_range(&raw, &parts.element(p).unwrap()).map_or(0, |span| strip_to_list_u32(span).len()))
+                .sum();
+            let decoded = crate::RenderModel::derive_render_meshes(&tag).unwrap();
+            (buffer_type, mesh_is_triangle_strip(&mesh, &pmt), decoded[0].indices.len() / 3, expected)
+        };
+        let (buffer_type, strip, triangles, expected) = strips("objects/props/human/pioneer/farm/hay_bale/hay_bale.render_model");
+        assert_eq!(buffer_type, "DEFAULT");
+        assert!(strip, "the bale's flags name a strip");
+        assert_eq!(triangles, expected, "the bale draws its strips' triangles");
+        let (buffer_type, strip, triangles, expected) = strips("objects/props/human/pioneer/farm/hay_bale_stack/hay_bale_stack.render_model");
+        assert_eq!(buffer_type, "triangle strip", "the control is a typed strip");
+        assert!(strip);
+        assert_eq!(triangles, expected);
     }
 
     #[test]

@@ -90,9 +90,82 @@ pub struct ReachDecoratorSetDefinition {
     /// `render geometry/compression info[0]` position bounds: x, y, z (min,
     /// max).
     pub bounds: [[f32; 2]; 3],
+    /// `translucency` (the tag's own field, +112), which the load's
+    /// postprocess turns into A, B, C ([`Self::translucency_constant`]).
+    pub translucency: f32,
+    /// `wavelength X`, `wavelength Y`, `wave speed`, `wave frequency` (+116):
+    /// the draw's `wave_flow`, as the tag holds them.
+    pub wave_flow: [f32; 4],
+    /// `shaded dark`, `shaded bright`, `unused1` (+132): the draw's
+    /// `contrast` (pixel c13), as the tag holds them.
+    pub contrast: [f32; 3],
+}
+
+/// One level of a set after the load's postprocess
+/// (`s_decorator_set::postprocess`, X `0x827959B8`): the model slot it came
+/// from (0 `Base`, 1–3 `Lod2..4`) and its transition with `scale` and
+/// `offset` filled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReachDecoratorLevel {
+    pub model: usize,
+    pub lod: DecoratorLod,
 }
 
 impl ReachDecoratorSetDefinition {
+    /// The set's levels as `s_decorator_set::postprocess` (X `0x827959B8`)
+    /// leaves them, for the model slots `resolved` (0 `Base`, 1–3
+    /// `Lod2..4`; a slot whose reference resolves): each resolved slot in
+    /// order takes the next level with its own transition (`max valid lod`
+    /// counts them); then, level by level, an `end` at or before the
+    /// previous level's end becomes that end + 8, a `start` before the
+    /// previous end or past its own end becomes `(previous end + 3·end)/4`,
+    /// and `scale = −1/max(end − start, 1e-4)`, `offset = 1 − start·scale`
+    /// (so `D·scale + offset` is 1 at the start and 0 at the end); a last
+    /// end below 0 is clamped to 0. Empty when `Base` does not resolve (the
+    /// set does not render).
+    pub fn postprocessed_levels(&self, resolved: [bool; 4]) -> Vec<ReachDecoratorLevel> {
+        if !resolved[0] {
+            return Vec::new();
+        }
+        let mut levels: Vec<ReachDecoratorLevel> = (0..4).filter(|&i| resolved[i]).map(|i| ReachDecoratorLevel { model: i, lod: self.lods[i] }).collect();
+        let mut previous_end = 0.0f32;
+        for level in &mut levels {
+            if level.lod.end <= previous_end {
+                level.lod.end = previous_end + 8.0;
+            }
+            previous_end = level.lod.end;
+        }
+        let mut previous_end = 0.0f32;
+        for level in &mut levels {
+            if level.lod.start < previous_end || level.lod.start > level.lod.end {
+                level.lod.start = (previous_end + 3.0 * level.lod.end) * 0.25;
+            }
+            previous_end = level.lod.end;
+        }
+        for level in &mut levels {
+            let scale = -1.0 / (level.lod.end - level.lod.start).max(1e-4);
+            level.lod.scale = scale;
+            level.lod.offset = 1.0 - level.lod.start * scale;
+        }
+        if let Some(last) = levels.last_mut()
+            && last.lod.end < 0.0
+        {
+            last.lod.end = 0.0;
+        }
+        levels
+    }
+
+    /// The draw's `translucency` (+100..+112) as the postprocess fills A, B,
+    /// C from the tag's `translucency` t: with `u = 1 − t`, `v = u²/4`,
+    /// `A = (1 + u)/2 / (1 + u + v)`, `B = u·A`, `C = v·A + t/2`.
+    pub fn translucency_constant(&self) -> [f32; 4] {
+        let t = self.translucency;
+        let u = 1.0 - t;
+        let v = u * u * 0.25;
+        let a = (1.0 + u) * 0.5 * (1.0 / ((1.0 + u) + v));
+        [a, u * a, v * a + t * 0.5, t]
+    }
+
     /// The model radius the block spheres use: the length of the per-axis
     /// largest bound magnitude (M `0x140125FD0`).
     pub fn model_radius(&self) -> f32 {
@@ -173,6 +246,9 @@ fn read_set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec
             offset: real(&format!("offset{k}")),
         }),
         type_meshes: root.field("decorator types").and_then(|f| f.as_block()).map(|b| b.iter().map(|t| t.read_int_any("mesh").unwrap_or(-1) as i32).collect()).unwrap_or_default(),
+        translucency: real("translucency"),
+        wave_flow: [real("wavelength X"), real("wavelength Y"), real("wave speed"), real("wave frequency")],
+        contrast: [real("shaded dark"), real("shaded bright"), real("unused1")],
         ..ReachDecoratorSetDefinition::default()
     };
     drop(tag);
@@ -604,8 +680,10 @@ pub fn encode_decorator_light(final_colour: [f32; 3], tint: [f32; 3]) -> [u8; 4]
 /// the evaluation is linear, so the sum of the evaluations is the same up to
 /// the conversion), the sun mask the weighted mean of the hits whose light is
 /// the sky's; no hit takes the BSP's default sky with normal up. The ground
-/// colour is 0.3 grey `[not ported: the hit's albedo]`. Returns RGBE, the sun
-/// byte, and whether the sky stood in.
+/// colour is the hits' weighted albedo (each sample's diffuse colour, as
+/// `ReachSample::albedo` reads it), the sky's stand-in adding none
+/// `[inferred: the game adds the failed sample's colour, which it clears]`.
+/// Returns RGBE, the sun byte, and whether the sky stood in.
 #[allow(clippy::too_many_arguments)]
 fn light_placement(
     level: &Level,
@@ -623,7 +701,7 @@ fn light_placement(
     let d = [0, 1, 2].map(|k| def.bounds[k][1] - def.bounds[k][0]);
     let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 2.0;
     let rays = if def.hanging { &HANGING_RAYS } else { &GROUND_RAYS };
-    let mut hits: Vec<(f32, VmfTerms, [f32; 3], f32)> = Vec::new();
+    let mut hits: Vec<(f32, VmfTerms, [f32; 3], f32, [f32; 3])> = Vec::new();
     let point = |v: [f32; 3]| RealPoint3d { x: v[0], y: v[1], z: v[2] };
     let vector = |v: [f32; 3]| RealVector3d { i: v[0], j: v[1], k: v[2] };
     for (start, dir, length) in rays {
@@ -647,13 +725,13 @@ fn light_placement(
         let e = [h.point.x - p[0], h.point.y - p[1], h.point.z - p[2]];
         let w = 1.0 / ((e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt() + (0.3 * r).max(1e-4));
         let sun = if h.analytical_light_index & SKY_ANALYTICAL_LIGHT == SKY_ANALYTICAL_LIGHT { h.terms[0][3] } else { 0.0 };
-        hits.push((w, h.terms, h.normal, sun));
+        hits.push((w, h.terms, h.normal, sun, h.albedo));
     }
     let from_sky = hits.is_empty();
     if from_sky {
         let sky = level.scenario.bsps.get(usize::from(bsp)).and_then(|b| b.default_sky).map_or(0, usize::from);
         if let Some((terms, _)) = reach_sky_sample(l.sampling, sky) {
-            hits.push((1.0, terms, [0.0, 0.0, 1.0], terms[0][3]));
+            hits.push((1.0, terms, [0.0, 0.0, 1.0], terms[0][3], [0.0; 3]));
         }
     }
     let total: f32 = hits.iter().map(|h| h.0).sum();
@@ -662,7 +740,7 @@ fn light_placement(
     }
     let n = normalize3([0, 1, 2].map(|k| hits.iter().map(|h| h.0 * h.2[k]).sum::<f32>()));
     let mut light = [0.0f32; 3];
-    for (w, terms, _, _) in &hits {
+    for (w, terms, _, _, _) in &hits {
         let c = dual_vmf_diffuse(terms, n, l.sampling.diffuse_table.as_ref());
         for k in 0..3 {
             light[k] += w * c[k];
@@ -670,8 +748,11 @@ fn light_placement(
     }
     let light = light.map(|c| (c / total).max(0.0));
     let sun = hits.iter().map(|h| h.0 * h.3).sum::<f32>() / total;
-    let ground = 0.3;
-    let tinted = [0, 1, 2].map(|k| tint[k] * (1.0 - g) + ground * g);
+    // The ground colour is the hits' weighted albedo (X `0x82797D00`: each
+    // sample's diffuse colour accumulated with its weight, over the total);
+    // the 0.3 grey is the unlit path's (`light_placement` without lighting).
+    let ground = [0, 1, 2].map(|k| hits.iter().map(|h| h.0 * h.4[k]).sum::<f32>() / total);
+    let tinted = [0, 1, 2].map(|k| tint[k] * (1.0 - g) + ground[k] * g);
     let colour = [0, 1, 2].map(|k| tinted[k] * light[k]);
     (encode_decorator_light(colour, tinted), (sun.clamp(0.0, 1.0) * 255.0) as u8, from_sky)
 }
@@ -760,5 +841,42 @@ mod tests {
             let d = ((m.position[0] - c[0]).powi(2) + (m.position[1] - c[1]).powi(2)).sqrt();
             assert!(d + 0.5 <= r + 1e-4);
         }
+    }
+
+    /// forge_halo's ground cover (Base, Lod2; transitions 2–3 and 28–30):
+    /// two levels, Base faded over 2–3 and Lod2 out over 28–30, `D·scale +
+    /// offset` 1 at each start and 0 at each end. Controls: a missing Lod2
+    /// leaves Base alone (its own 2–3), a missing Base renders nothing, and a
+    /// gap (Base, Lod3) moves Lod3's own transition up.
+    #[test]
+    fn levels_follow_the_load_postprocess() {
+        let lod = |start: f32, end: f32| DecoratorLod { start, end, scale: 0.0, offset: 0.0 };
+        let def = ReachDecoratorSetDefinition { lods: [lod(2.0, 3.0), lod(28.0, 30.0), lod(30.0, 36.0), lod(0.0, 0.0)], ..Default::default() };
+        let at = |l: &ReachDecoratorLevel, d: f32| d * l.lod.scale + l.lod.offset;
+        let levels = def.postprocessed_levels([true, true, false, false]);
+        assert_eq!(levels.iter().map(|l| l.model).collect::<Vec<_>>(), vec![0, 1]);
+        assert!((at(&levels[0], 2.0) - 1.0).abs() < 1e-5 && at(&levels[0], 3.0).abs() < 1e-5);
+        assert!((at(&levels[1], 28.0) - 1.0).abs() < 1e-5 && at(&levels[1], 30.0).abs() < 1e-5);
+        let alone = def.postprocessed_levels([true, false, false, false]);
+        assert_eq!(alone.len(), 1);
+        assert!(at(&alone[0], 3.0).abs() < 1e-5);
+        assert!(def.postprocessed_levels([false, true, true, false]).is_empty());
+        let gap = def.postprocessed_levels([true, false, true, false]);
+        assert_eq!((gap[1].model, gap[1].lod.start, gap[1].lod.end), (2, 30.0, 36.0));
+        // An end at or before the previous end moves 8 past it; a start
+        // before the previous end moves to (previous end + 3·end)/4.
+        let bad = ReachDecoratorSetDefinition { lods: [lod(2.0, 10.0), lod(4.0, 6.0), lod(0.0, 0.0), lod(0.0, 0.0)], ..Default::default() };
+        let fixed = bad.postprocessed_levels([true, true, false, false]);
+        assert_eq!((fixed[1].lod.start, fixed[1].lod.end), ((10.0 + 3.0 * 18.0) / 4.0, 18.0));
+    }
+
+    /// The postprocess's translucency constants: t 1 gives u 0, so A = 1/2,
+    /// B = 0, C = 1/2; t 0 gives u 1, v 1/4, A = 1/2.25, B = A, C = A/4.
+    #[test]
+    fn translucency_follows_the_postprocess() {
+        let of = |t: f32| ReachDecoratorSetDefinition { translucency: t, ..Default::default() }.translucency_constant();
+        assert_eq!(of(1.0), [0.5, 0.0, 0.5, 1.0]);
+        let [a, b, c, t] = of(0.0);
+        assert!((a - 1.0 / 2.25).abs() < 1e-6 && (b - a).abs() < 1e-6 && (c - 0.25 * a).abs() < 1e-6 && t == 0.0);
     }
 }

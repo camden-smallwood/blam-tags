@@ -245,16 +245,25 @@ fn lighting_variables(e: &TagStruct<'_>) -> LightingVariables {
     out
 }
 
+/// Halo 2's `gldf` group by its own name (its tags' extension).
+pub const CHOCOLATE_MOUNTAIN_GROUP: &str = "chocolate_mountain";
+
 /// The global lighting a level maps with: `scenario.global lighting`, else
-/// `globals.default global lighting` (M `0x8FC300`).
+/// `globals.default global lighting` (M `0x8FC300`). Both fields reference
+/// Halo 2's `gldf` group, whose tags are `.chocolate_mountain`: the
+/// cross-game group table names `gldf` `cheap_light` (another game's group,
+/// `blam-tags`' `the_cross_game_group_table_is_wrong_for_these_groups_only`),
+/// so the group is named here (F16 H2-SENT: the tag never read and every
+/// object took the hard-coded fallback).
 pub fn chocolate_mountain_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Option<ChocolateMountain> {
-    let r = level.scenario.global_lighting.clone().or_else(|| match p.read_tag("globals", "globals\\globals") {
+    let mut r = level.scenario.global_lighting.clone().or_else(|| match p.read_tag("globals", "globals\\globals") {
         Ok(t) => tag_ref_field(&t.root(), "default global lighting"),
         Err(e) => {
             warnings.push(format!("globals: {e}"));
             None
         }
     })?;
+    r.group = CHOCOLATE_MOUNTAIN_GROUP.to_owned();
     match p.read_tag(&r.group, &r.path) {
         Ok(t) => Some(ChocolateMountain::from_tag(&r, &t)),
         Err(e) => {
@@ -811,8 +820,11 @@ pub fn shader_diffuse_map(p: &mut dyn TagProvider, shader: &TagRef) -> Option<St
 pub enum Halo2LightingSource {
     /// A ray found a lightmapped render triangle.
     Lightmap,
-    /// The level has lightmaps but every ray failed: the state keeps its
-    /// zeroed radiosity.
+    /// The level has lightmaps but every ray failed (or met a transparent
+    /// part): `object_lights_get_radiosity` (M `0x8FF190`) returns false,
+    /// so `render_object_update_cached_lighting` (M `0x6B5300`) never sets
+    /// the state's "sampled" byte (+2) and never maps a radiosity: the
+    /// record stays the new state's [`Halo2RenderLighting::render_default`].
     NoHit,
     /// The level has no lightmaps: the sampler writes nothing, the zeroed
     /// radiosity is mapped (3-h2 §5.1).
@@ -862,41 +874,46 @@ pub fn halo2_object_definitions_load(p: &mut dyn TagProvider, level: &Level, war
         if out.contains_key(&key) {
             continue;
         }
-        let def = match p.read_tag(&r.group, &r.path) {
-            Ok(t) => {
-                let root = t.root();
-                let mut d = Halo2ObjectDefinition::default();
-                if let Some(obj) = object_struct(root, 0) {
-                    let flags = obj.read_flag_names("flags").unwrap_or_default();
-                    d.search_cardinal = flags.iter().any(|(_, n)| n.starts_with("search cardinal direction lightmaps"));
-                    let o = obj.read_point3d("bounding offset");
-                    d.bounding_offset = [o.x, o.y, o.z];
-                }
-                d.dynamic_lightmapping = root.read_enum_name("lightmapping policy").is_some_and(|n| n.eq_ignore_ascii_case("Dynamic"));
-                d
-            }
-            Err(e) => {
-                warnings.push(format!("definition {}: {e}", r.path));
-                Halo2ObjectDefinition::default()
-            }
-        };
+        let def = halo2_object_definition_read(p, r, warnings);
         out.insert(key, def);
     }
     out
 }
 
-/// The rotation of a placement's yaw, pitch, roll applied to `v` (forward
-/// from yaw and pitch, roll about forward) `[inferred: M 0x423280 not
-/// re-read]`.
+/// One object definition as the lighting reads it (an entry of [`halo2_object_definitions_load`]);
+/// the default when it will not read (a warning says why).
+pub fn halo2_object_definition_read(p: &mut dyn TagProvider, r: &TagRef, warnings: &mut Vec<String>) -> Halo2ObjectDefinition {
+    match p.read_tag(&r.group, &r.path) {
+        Ok(t) => {
+            let root = t.root();
+            let mut d = Halo2ObjectDefinition::default();
+            if let Some(obj) = object_struct(root, 0) {
+                let flags = obj.read_flag_names("flags").unwrap_or_default();
+                d.search_cardinal = flags.iter().any(|(_, n)| n.starts_with("search cardinal direction lightmaps"));
+                let o = obj.read_point3d("bounding offset");
+                d.bounding_offset = [o.x, o.y, o.z];
+            }
+            d.dynamic_lightmapping = root.read_enum_name("lightmapping policy").is_some_and(|n| n.eq_ignore_ascii_case("Dynamic"));
+            d
+        }
+        Err(e) => {
+            warnings.push(format!("definition {}: {e}", r.path));
+            Halo2ObjectDefinition::default()
+        }
+    }
+}
+
+/// The rotation of a placement's yaw, pitch, roll applied to `v` (object
+/// space: forward, left, up). Halo 2 builds a placement's forward and up
+/// through `matrix4x3_rotation_from_angles` (Sapien `0x5C3F60`, called by
+/// `object_placement_data_new_from_scenario_object` `0x9DB180` through
+/// `0x58A480`): yaw about world Z, then pitch about world Y, then roll about
+/// world X, the same matrix as the later games'
+/// [`euler_basis`](crate::render::render_objects_static_lighting::euler_basis).
+/// Forward is therefore not `(cy·cp, sy·cp, sp)` once roll and yaw are both
+/// set: a truck placed at pitch 1.18, roll −π/2 lies on its side.
 pub fn rotate_euler(e: RealEulerAngles3d, v: [f32; 3]) -> [f32; 3] {
-    let (sy, cy) = e.yaw.sin_cos();
-    let (sp, cp) = e.pitch.sin_cos();
-    let (sr, cr) = e.roll.sin_cos();
-    let forward = [cy * cp, sy * cp, sp];
-    let left0 = [-sy, cy, 0.0];
-    let up0 = [-cy * sp, -sy * sp, cp];
-    let left = [0, 1, 2].map(|k| left0[k] * cr + up0[k] * sr);
-    let up = [0, 1, 2].map(|k| up0[k] * cr - left0[k] * sr);
+    let [forward, left, up] = crate::render::render_objects_static_lighting::euler_basis(e);
     [0, 1, 2].map(|k| forward[k] * v[0] + left[k] * v[1] + up[k] * v[2])
 }
 
@@ -917,12 +934,25 @@ pub fn halo2_object_light(
     global: Option<&ChocolateMountain>,
     o: &CreatedObject,
 ) -> Halo2ObjectLight {
-    let placement = &level.scenario.placements[o.placement as usize];
+    halo2_object_light_at(level, &level.scenario.placements[o.placement as usize], sampling, diffuse, definitions, global, o)
+}
+
+/// The lighting of the object `o` creates from `placement` (an editor's copy, or the level's own:
+/// [`halo2_object_light`]); only `o.bsps` is read of `o`.
+pub fn halo2_object_light_at(
+    level: &Level,
+    placement: &crate::scenario::scenario::Placement,
+    sampling: &mut Halo2Sampling,
+    diffuse: &mut dyn FnMut(&TagRef) -> Option<StoredTexels>,
+    definitions: &HashMap<String, Halo2ObjectDefinition>,
+    global: Option<&ChocolateMountain>,
+    o: &CreatedObject,
+) -> Halo2ObjectLight {
     let def = placement.definition.as_ref().and_then(|r| definitions.get(&r.path.to_ascii_lowercase())).cloned().unwrap_or_default();
     let type_index = halo2_type_index(placement.kind);
     // The BSPs it belongs to decide whether lightmaps are available.
     let available = level.bsps.iter().any(|b| (o.bsps.contains(b.index) || o.bsps.is_empty()) && lightmaps_available(b.lightmap.as_ref()));
-    let mode = object_lightmap_mode(level, o, &def, available);
+    let mode = object_lightmap_mode_at(level, placement, o, &def, available);
     let mut radiosity = Halo2Radiosity::default();
     let mut source = if available { Halo2LightingSource::NoHit } else { Halo2LightingSource::NoLightmaps };
     let mut hit = None;
@@ -951,18 +981,36 @@ pub fn halo2_object_light(
             }
         }
     }
-    Halo2ObjectLight { lighting: object_lighting_from_radiosity(&radiosity, global, type_index), radiosity, source, mode, hit }
+    // Only a successful sample is mapped (M `0x6B5300`: the mapping runs
+    // once the state's byte +2 is set, which a failed
+    // `object_lights_get_radiosity` never sets); a level without lightmaps
+    // counts as success and maps the zeroed radiosity.
+    let lighting = match source {
+        Halo2LightingSource::NoHit => Halo2RenderLighting::render_default(),
+        Halo2LightingSource::Lightmap | Halo2LightingSource::NoLightmaps => object_lighting_from_radiosity(&radiosity, global, type_index),
+    };
+    Halo2ObjectLight { lighting, radiosity, source, mode, hit }
+}
+
+/// [`object_lightmap_mode_at`] for the level's own placement of `o`.
+pub fn object_lightmap_mode(level: &Level, o: &CreatedObject, def: &Halo2ObjectDefinition, available: bool) -> Halo2ObjectLightmapMode {
+    object_lightmap_mode_at(level, &level.scenario.placements[o.placement as usize], o, def, available)
 }
 
 /// The object's lightmap mode (2-h2 §2.6): a non-dynamic scenery whose
 /// object id has a `scenery object info` entry draws per-vertex
 /// `[inferred: the render-model checksum is not compared; E-B's reader does
 /// not carry it]`; other objects dynamic with lightmaps, default without.
-pub fn object_lightmap_mode(level: &Level, o: &CreatedObject, def: &Halo2ObjectDefinition, available: bool) -> Halo2ObjectLightmapMode {
+pub fn object_lightmap_mode_at(
+    level: &Level,
+    placement: &crate::scenario::scenario::Placement,
+    o: &CreatedObject,
+    def: &Halo2ObjectDefinition,
+    available: bool,
+) -> Halo2ObjectLightmapMode {
     if !available {
         return Halo2ObjectLightmapMode::Default;
     }
-    let placement = &level.scenario.placements[o.placement as usize];
     if placement.kind == ObjectType::Scenery && !def.dynamic_lightmapping {
         for b in level.bsps.iter().filter(|b| o.bsps.contains(b.index)) {
             let Some(l) = &b.lightmap else { continue };
@@ -990,6 +1038,28 @@ pub fn instance_local(level: &Level, bsp: BspIndex, instance: u16, p: [f32; 3]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Halo 2's placement rotation is Sapien `0x5C3F60`'s: with yaw 0,
+    /// pitch 1.179, roll −π/2 (03a_oldmombasa's `e1_truck0`) forward stays
+    /// level and up lies flat, the truck on its side. The control: the
+    /// yaw-then-pitch-then-roll-about-forward rule this replaced stands the
+    /// same truck on its nose (forward z = sin 1.179).
+    #[test]
+    fn placement_rotation_is_sapiens_matrix() {
+        let e = RealEulerAngles3d { yaw: 0.0, pitch: 1.179, roll: -std::f32::consts::FRAC_PI_2 };
+        let forward = rotate_euler(e, [1.0, 0.0, 0.0]);
+        let up = rotate_euler(e, [0.0, 0.0, 1.0]);
+        assert!(forward[2].abs() < 1e-4, "forward stays level: {forward:?}");
+        assert!(up[2].abs() < 1e-4, "up lies flat: {up:?}");
+        let (sp, cp) = e.pitch.sin_cos();
+        assert!((forward[0] - cp).abs() < 1e-5 && (forward[1] - sp).abs() < 1e-5, "{forward:?}");
+        // The control: forward from yaw and pitch alone, roll about it.
+        let old_forward = [cp, 0.0, sp];
+        assert!((old_forward[2] - forward[2]).abs() > 0.9, "the old rule's forward points up");
+        // Yaw alone is unchanged.
+        let y = rotate_euler(RealEulerAngles3d { yaw: 0.5, pitch: 0.0, roll: 0.0 }, [1.0, 0.0, 0.0]);
+        assert!((y[0] - 0.5f32.cos()).abs() < 1e-6 && (y[1] - 0.5f32.sin()).abs() < 1e-6 && y[2] == 0.0);
+    }
 
     #[test]
     fn exclusion_limits_z_and_keeps_unit_length() {

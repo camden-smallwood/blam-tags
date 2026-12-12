@@ -189,6 +189,25 @@ fn ascension_assembles() {
             eprintln!("ascension cluster {ci}: mode {:?}, sky {:?} drawn {}, queue {}, atmospheric {:?}", fog.mode, fog.sky, fog.draw_sky, fog.queue.len(), fog.atmospheric);
         }
     }
+
+    // Planar fog (F16 H2-FOG, `scenario_fog_compute_planar` M `0x582AC0`):
+    // `big_fog` (opaque depth 18) under the fog plane at z ≈ −1.888 of
+    // cluster 0. The user's camera 0.15 below it takes eye density
+    // 0.15 / 18, and the sky still draws; 18 below, the fog is opaque and
+    // the sky gives way to the clear colour (control).
+    let down = [0.0, 0.0, -1.0];
+    let at = |z: f32| a.fog.render_fog(0, Some(0), RealPoint3d { x: 13.3, y: -1.1, z }, down);
+    let plane = f.fog_planes[0].plane;
+    let below = at(-2.04);
+    eprintln!("ascension planar at z −2.04: {:?}, sky fog alpha {}", below.planar, below.sky_fog_alpha);
+    assert_eq!(below.mode, blam_sim::scenario::scenario_fog_halo2::FogMode::Planar);
+    assert!(below.planar.submerged && !below.planar.immersed);
+    let depth = plane.d - plane.k * -2.04;
+    assert!((below.planar.eye_density - depth / 18.0).abs() < 1e-3, "{} vs {}", below.planar.eye_density, depth / 18.0);
+    assert!(below.draw_sky && below.sky_fog_alpha < 0.05);
+    let deep = at(-25.0);
+    assert_eq!(deep.planar.eye_density, 1.0);
+    assert!(!deep.draw_sky && deep.sky_fog_alpha == 1.0);
 }
 
 #[test]

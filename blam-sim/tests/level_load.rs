@@ -306,3 +306,84 @@ fn halo4_merges_in_the_level(k: &mut KitFolder, level: &Level) {
     // The disagreeing case: no placement the loose tags hold is the door.
     assert!(!(0..m.placements.len()).filter(|i| !structure.contains(i)).any(named), "the loose tags place {door}");
 }
+
+/// Deadlock's second chain-link gate leaf (`deadlock_chainlinkgate_ii`,
+/// the scenery resource's `crates[171]`) has its origin, the hinge, inside
+/// the rock. Its crate stores `bounding radius` 0; Halo 3's object
+/// postprocess (Sapien `0x1409AB180`) gives it the model's `model object
+/// data[0]` sphere, whose centre lies in the open, so the editor's BSP test
+/// (`scenario_object_in_active_bsp_mcc`, `0x1409618B0`) passes and the leaf
+/// is created. The disagreeing case: with the stored radius-0 sphere the
+/// same rule rejects it.
+#[test]
+fn deadlock_creates_both_chain_link_gate_leaves() {
+    use blam_sim::objects::object_placement::objects_create_from_scenario;
+    let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
+        eprintln!("skip: BLAM_TEST_H3EK not set");
+        return;
+    };
+    let level = level_load(&mut k, "levels\\multi\\deadlock\\deadlock", None, &CreationOptions::default()).expect("deadlock loads");
+    let m = &level.scenario;
+    let leaves: Vec<usize> = (0..m.placements.len())
+        .filter(|&i| m.placements[i].definition.as_ref().is_some_and(|d| d.path.ends_with("deadlock_chainlinkgate_ii")))
+        .collect();
+    assert_eq!(leaves.len(), 1, "one second leaf");
+    let leaf = leaves[0];
+    let (offset, radius) = m.placements[leaf].bounds.expect("the definition's sphere was read");
+    assert!((radius - 1.093).abs() < 1e-3 && (offset.x + 0.81).abs() < 1e-2 && (offset.z - 0.705).abs() < 1e-2, "model object data's sphere: {offset:?} {radius}");
+    assert!(level.objects.iter().any(|o| o.placement == leaf as u32), "the second leaf is created");
+
+    let mut stored = m.clone();
+    stored.placements[leaf].bounds = Some((RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, 0.0));
+    let created = objects_create_from_scenario(&stored, level.active, &CreationOptions::default(), &level.collision);
+    assert!(!created.iter().any(|o| o.placement == leaf as u32), "the hinge alone lies in no BSP");
+}
+
+/// Halo 2 draws an instanced-geometry instance when a visible cluster lists
+/// it in `instanced geometry indices` (Sapien `0x671BE0`). 03a_oldmombasa's
+/// alley doorway door (`door_inseta08`, instance 193) is listed by cluster
+/// 33, the corridor behind the doorway; looking east down the alley the
+/// walk reaches cluster 33 through the doorway's portals, so the door is
+/// drawn. Every one of BSP 0's instances is listed by some cluster. The
+/// controls: looking west the walk does not reach cluster 33, and no other
+/// cluster lists the door.
+#[test]
+fn halo2_clusters_list_their_instances() {
+    use blam_sim::structures::structure_bsp_constants::ClusterReference;
+    use blam_sim::visibility::visibility_collection::VisibilityRules;
+    use blam_sim::visibility::visibility_portal_traversal::visibility_build_region;
+    use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
+    let Some(mut k) = kit("BLAM_TEST_H2EK", GameId::Halo2) else {
+        eprintln!("skip: BLAM_TEST_H2EK not set");
+        return;
+    };
+    let level = level_load(&mut k, "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa", None, &CreationOptions::default()).expect("03a loads");
+    let s = &level.bsps[0].structure;
+    let listing = |i: u16| -> Vec<u16> {
+        s.clusters.iter().enumerate().filter(|(_, c)| c.instance_buckets.iter().any(|b| b.instances.contains(&i))).map(|(c, _)| c as u16).collect()
+    };
+    assert!((0..s.instances.len() as u16).all(|i| !listing(i).is_empty()), "every instance is listed by a cluster");
+    // deltatap (one BSP, 78 instances) lists every instance too.
+    let dtap = level_load(&mut k, "scenarios\\multi\\deltatap\\deltatap", None, &CreationOptions::default()).expect("deltatap loads");
+    let d = &dtap.bsps[0].structure;
+    let listed: std::collections::HashSet<u16> = d.clusters.iter().flat_map(|c| c.instance_buckets.iter().flat_map(|b| b.instances.iter().copied())).collect();
+    assert_eq!((d.instances.len(), listed.len()), (78, 78), "deltatap: every instance is listed by a cluster");
+    let door = s.instances.iter().position(|i| i.name == "door_inseta08").expect("the doorway's door") as u16;
+    assert_eq!(listing(door), [33], "cluster 33 alone lists the door");
+    let centre = s.instances[usize::from(door)].world_sphere_center;
+    assert!((centre.x + 580.64).abs() < 0.05 && (centre.y + 625.94).abs() < 0.05, "the definition's sphere through the instance: {centre:?}");
+    let doors = blam_sim::visibility::visibility_doors_level::level_doors(&level, &mut k);
+    let rules = VisibilityRules::for_family(level.scenario.family);
+    let looking = |i: f32| VisibilityProjection {
+        position: RealPoint3d { x: -592.0, y: -626.3, z: 2.6 },
+        forward: RealVector3d { i, j: 0.0, k: 0.0 },
+        up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+        tan_half: [0.7, 0.45],
+        z_near: 0.05,
+        z_far: None,
+    };
+    let start = ClusterReference { bsp: 0, cluster: 32 };
+    let reached = |i: f32| visibility_build_region(&level.portals, &rules, &looking(i), start, &doors.activity).clusters.iter().any(|c| c.cluster.cluster == 33);
+    assert!(reached(1.0), "looking east the walk reaches the door's cluster");
+    assert!(!reached(-1.0), "control: looking west it does not");
+}

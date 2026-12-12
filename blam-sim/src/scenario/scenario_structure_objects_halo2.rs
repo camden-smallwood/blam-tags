@@ -100,23 +100,25 @@ pub fn read_environment_objects_halo2(root: &TagStruct<'_>) -> Vec<Halo2Environm
         .unwrap_or_default()
 }
 
-/// A quaternion's yaw, pitch and roll (forward = the rotated +x, up the
-/// rotated +z).
+/// A quaternion's yaw, pitch and roll: the angles whose placement matrix
+/// (Sapien `0x5C3F60`, [`rotate_euler`](crate::objects::object_lights_halo2::rotate_euler):
+/// yaw about world Z, pitch about world Y, roll about world X) is the
+/// quaternion's rotation. With that matrix's forward `(cy·cp, ·, ·)`, left
+/// `(−sy·cp, ·, ·)` and up `(−sp, −cp·sr, cp·cr)`: pitch from up's x, roll
+/// from up's y and z, yaw from forward's and left's x.
 pub fn euler_of_quaternion(q: RealQuaternion) -> RealEulerAngles3d {
     let (x, y, z, w) = (q.i, q.j, q.k, q.w);
-    let forward = [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)];
-    let left = [2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)];
-    let yaw = forward[1].atan2(forward[0]);
-    let pitch = forward[2].clamp(-1.0, 1.0).asin();
-    // The roll is the angle of `left` about forward, against the unrolled
-    // left (−sin yaw, cos yaw, 0) and up.
-    let (sy, cy) = yaw.sin_cos();
-    let (sp, cp) = pitch.sin_cos();
-    let left0 = [-sy, cy, 0.0];
-    let up0 = [-cy * sp, -sy * sp, cp];
-    let d = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let roll = d(left, up0).atan2(d(left, left0));
-    RealEulerAngles3d { yaw, pitch, roll }
+    let forward_x = 1.0 - 2.0 * (y * y + z * z);
+    let left_x = 2.0 * (x * y - w * z);
+    let up = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)];
+    let pitch = (-up[0]).clamp(-1.0, 1.0).asin();
+    if pitch.cos() < 1e-4 {
+        // Straight up or down: yaw and roll turn about the same line; all of
+        // it is yaw (from left, which no roll then moves out of the plane).
+        let left_y = 1.0 - 2.0 * (x * x + z * z);
+        return RealEulerAngles3d { yaw: (-left_x).atan2(left_y), pitch, roll: 0.0 };
+    }
+    RealEulerAngles3d { yaw: (-left_x).atan2(forward_x), pitch, roll: (-up[1]).atan2(up[2]) }
 }
 
 /// What the sync did for one BSP.
@@ -240,6 +242,25 @@ mod tests {
         assert_eq!(object_type_of_group(u32::from_be_bytes(*b"mach")), Some(ObjectType::Machine));
         assert_eq!(object_type_of_group(u32::from_be_bytes(*b"scen")), Some(ObjectType::Scenery));
         assert_eq!(object_type_of_group(u32::from_be_bytes(*b"proj")), None);
+    }
+
+    /// The angles read back through the placement matrix give the
+    /// quaternion's axes (yaw, pitch and roll all set; the control: the
+    /// identity and a quarter yaw below).
+    #[test]
+    fn quaternion_round_trips_through_the_placement_matrix() {
+        use crate::objects::object_lights_halo2::rotate_euler;
+        let (h, s) = (0.3f32, 0.5f32);
+        let n = (h * h + s * s + 0.2 * 0.2 + 0.8 * 0.8f32).sqrt();
+        let q = RealQuaternion { i: h / n, j: s / n, k: 0.2 / n, w: 0.8 / n };
+        let (x, y, z, w) = (q.i, q.j, q.k, q.w);
+        let forward = [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)];
+        let up = [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)];
+        let e = euler_of_quaternion(q);
+        let (f, u) = (rotate_euler(e, [1.0, 0.0, 0.0]), rotate_euler(e, [0.0, 0.0, 1.0]));
+        for k in 0..3 {
+            assert!((f[k] - forward[k]).abs() < 1e-4 && (u[k] - up[k]).abs() < 1e-4, "{e:?}: {f:?} {forward:?} / {u:?} {up:?}");
+        }
     }
 
     #[test]

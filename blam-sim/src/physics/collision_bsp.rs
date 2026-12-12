@@ -150,6 +150,13 @@ impl CollisionTestFlags {
     pub const IGNORE_INVISIBLE: u32 = 0x8;
     /// Skip `breakable` surfaces.
     pub const IGNORE_BREAKABLE: u32 = 0x10;
+    /// Not a BSP walk bit: test an instance against its definition's `render
+    /// bsp[0]` when it has one, not its `collision info`
+    /// (`_collision_test_render_only_bsps_bit`, Ares `collisions.cpp:658`
+    /// `instanced_geometry_test_vector_internal`). The render BSP's surfaces
+    /// are parallel to the definition's `surfaces` and its triangle mapping;
+    /// the `collision info`'s are a simplified physics shell.
+    pub const RENDER_ONLY_BSPS: u32 = 0x1_0000;
 
     pub const fn new(bits: u32) -> Self {
         CollisionTestFlags { bits }
@@ -165,6 +172,11 @@ impl CollisionTestFlags {
     /// ignoring two-sided crossings and invisible surfaces.
     pub const fn halo2_light_sample() -> Self {
         CollisionTestFlags::new(0x0480_090D & 0x1F)
+    }
+
+    /// Whether [`Self::RENDER_ONLY_BSPS`] is set.
+    pub fn render_only_bsps(self) -> bool {
+        self.has(Self::RENDER_ONLY_BSPS)
     }
 
     fn has(self, bit: u32) -> bool {
@@ -254,6 +266,17 @@ impl CollisionBspModel {
         let mut model = read_collision_bsp(info, false)?;
         model.facing_checked = checks_facing(game);
         Ok(model)
+    }
+
+    /// An instance definition's `render bsp[0]`, the BSP a render-only test
+    /// takes (Halo 3, ODST, Reach); `None` when the block is empty.
+    pub fn from_instance_render_bsp(def: TagStruct<'_>, game: GameId) -> Result<Option<Self>, CollisionError> {
+        let Some(bsp) = def.field("render bsp").and_then(|f| f.as_block()).and_then(|b| b.iter().next()) else {
+            return Ok(None);
+        };
+        let mut model = read_collision_bsp(bsp, false)?;
+        model.facing_checked = checks_facing(game);
+        Ok(Some(model))
     }
 
     /// The layout the nodes were stored in.

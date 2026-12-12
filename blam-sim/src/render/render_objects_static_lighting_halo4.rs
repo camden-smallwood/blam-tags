@@ -148,7 +148,20 @@ pub struct Halo4AuthoredProbe {
     pub minimum_direct: f32,
 }
 
-/// Read an `aulp` root.
+/// Read an `aulp` root, postprocessed as the game loads it.
+///
+/// The root's `Authored Light Probe Intensity Scale!`, `Generated Air Probe
+/// Intensity Scale!` and `raw sh data` are runtime fields: the group's
+/// postprocess (`authoredlightprobe.cpp`, H4 MCC Sapien `0x140C0B400`)
+/// refills them from the single `Lights` element on every load, so a source
+/// tag stores zeros there (`z11_valhalla`'s: scales 0, SH 0; its light 1.5
+/// and 1). Read as stored, every biped's and vehicle's probe colour was × 0
+/// (F18: the Mantis, Ghost, Mongoose and Warthog black). With exactly one
+/// element: each of its two lights adds `XMSHEvalDirection(order 3,
+/// dir) × intensity × colour[c]` into channel `c` of the stored SH
+/// ([`authored_light_sh`]), then the two scales are the element's. Another
+/// count is the game's error (`There should be one and only 1 element`): the
+/// root as stored.
 pub fn halo4_authored_probe_read(root: TagStruct<'_>) -> Halo4AuthoredProbe {
     let mut sh = [[0.0; 9]; 3];
     if let Some(a) = root.field("raw sh data").and_then(|f| f.as_array()) {
@@ -156,13 +169,58 @@ pub fn halo4_authored_probe_read(root: TagStruct<'_>) -> Halo4AuthoredProbe {
             sh[k / 9][k % 9] = e.read_real("sh data").unwrap_or(0.0);
         }
     }
+    let mut authored_scale = root.read_real("Authored Light Probe Intensity Scale").unwrap_or(0.0);
+    let mut generated_scale = root.read_real("Generated Air Probe Intensity Scale").unwrap_or(1.0);
+    if let Some(lights) = root.field("Lights").and_then(|f| f.as_block())
+        && lights.len() == 1
+        && let Some(light) = lights.element(0)
+    {
+        for k in ["1", "2"] {
+            let colour = light.read_rgb(&format!("Direct color {k}"));
+            let added = authored_light_sh(
+                light.read_real(&format!("Direction {k}")).unwrap_or(0.0),
+                light.read_real(&format!("Front-Back {k}")).unwrap_or(0.0),
+                [colour.red, colour.green, colour.blue],
+                light.read_real(&format!("Direct intensity {k}")).unwrap_or(0.0),
+            );
+            for (c, channel) in added.iter().enumerate() {
+                for (b, value) in channel.iter().enumerate() {
+                    sh[c][b] += value;
+                }
+            }
+        }
+        authored_scale = light.read_real("Authored Light Probe Intensity Scale").unwrap_or(0.0);
+        generated_scale = light.read_real("Generated Air Probe Intensity Scale").unwrap_or(0.0);
+    }
     Halo4AuthoredProbe {
-        authored_scale: root.read_real("Authored Light Probe Intensity Scale").unwrap_or(0.0),
-        generated_scale: root.read_real("Generated Air Probe Intensity Scale").unwrap_or(1.0),
+        authored_scale,
+        generated_scale,
         sh,
         camera_space: root.read_int_any("Is Camera-space") == Some(1),
         minimum_direct: root.read_real("IO Direct Lighting Minimum Percentage").unwrap_or(MINIMUM_DIRECT_UNDER_SHADOW),
     }
+}
+
+/// One authored light's SH as the `aulp` postprocess adds it (H4 MCC
+/// Sapien `0x140C0B400`, `0x1404F6570`): the direction from its two angles
+/// in degrees, `(cos fb, sin d · sin fb, −cos d · sin fb)`, evaluated by
+/// `XMSHEvalDirection` at order 3 (`0x140071DC0`) and scaled per channel by
+/// `intensity × colour[c]` (`XMSHScale`; no windowing).
+pub fn authored_light_sh(direction: f32, front_back: f32, colour: [f32; 3], intensity: f32) -> Sh27 {
+    let (d, fb) = (direction * 0.017453292, front_back * 0.017453292);
+    let (x, y, z) = (fb.cos(), d.sin() * fb.sin(), -(d.cos() * fb.sin()));
+    let basis = [
+        0.282_094_8,
+        -0.488_602_52 * y,
+        0.488_602_52 * z,
+        -0.488_602_52 * x,
+        (x * y + x * y) * 0.546_274_24,
+        z * -1.092_548_5 * y,
+        z * z * 0.946_174_7 - 0.315_391_57,
+        z * -1.092_548_5 * x,
+        (x * x - y * y) * 0.546_274_24,
+    ];
+    colour.map(|c| basis.map(|b| b * intensity * c))
 }
 
 fn flag_names(s: &TagStruct<'_>, field: &str) -> Vec<String> {
@@ -455,6 +513,22 @@ impl Halo4ObjectLight {
 mod tests {
     use super::*;
     use crate::geometry::geometry_sampling_halo4::sh_evaluate;
+
+    /// One authored light's SH is `XMSHEvalDirection` along its angles ×
+    /// intensity × colour: front-back 0 points along +x (the band-1 x term
+    /// alone, `−0.4886`), front-back 90 at direction 0 along −z; a black
+    /// light adds nothing (the control).
+    #[test]
+    fn an_authored_light_adds_its_direction_times_its_colour() {
+        let sh = authored_light_sh(30.0, 0.0, [1.0, 0.5, 0.0], 2.0);
+        assert!((sh[0][0] - 0.282_094_8 * 2.0).abs() < 1e-6);
+        assert!((sh[0][3] + 0.488_602_52 * 2.0).abs() < 1e-5 && sh[0][1].abs() < 1e-6 && sh[0][2].abs() < 1e-6);
+        assert!((sh[1][3] - sh[0][3] * 0.5).abs() < 1e-6);
+        assert!(sh[2].iter().all(|v| *v == 0.0));
+        let down = authored_light_sh(0.0, 90.0, [1.0; 3], 1.0);
+        assert!((down[0][2] + 0.488_602_52).abs() < 1e-5, "{:?}", down[0]);
+        assert!(authored_light_sh(45.0, 45.0, [0.0; 3], 10.0).iter().flatten().all(|v| *v == 0.0));
+    }
 
     #[test]
     fn the_packed_rows_evaluate_as_the_sh() {
