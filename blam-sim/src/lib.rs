@@ -64,6 +64,8 @@ pub mod effects;
 pub mod game;
 pub mod geometry;
 pub mod items;
+pub mod math;
+pub mod models;
 pub mod motor;
 pub mod objects;
 pub mod physics;

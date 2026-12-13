@@ -1,3 +1,22 @@
 //! Effects and the states of their particles, contrails, beams and light volumes (Ares `effects/`).
 pub mod rain_reach;
 pub mod weather_halo1;
+// Ares names the folder and its `effects.cpp` alike.
+#[allow(clippy::module_inception)]
+pub mod effects;
+pub mod particles;
+pub mod strips;
+pub mod wind_halo2;
+pub mod lens_flares;
+pub mod lens_flares_gen3;
+pub mod ripples;
+pub mod screen_effect;
+pub mod particles_halo2;
+pub mod effect_parts_halo2;
+pub mod light_volumes_halo2;
+pub mod liquid_halo2;
+pub mod leaves_halo3;
+pub mod halo1;
+pub mod contrails_common;
+pub mod contrails_halo2;
+pub mod tracer_properties_halo4;

@@ -2,3 +2,5 @@
 //! `bitmaps/`).
 
 pub mod bitmap_stored;
+pub mod bitmap_texels;
+pub mod bitmap_images;

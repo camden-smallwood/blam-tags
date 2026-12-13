@@ -299,3 +299,7 @@ fn find_case_insensitive(tags: &Path, path: &str, group: &str) -> Option<PathBuf
     }
     Some(at)
 }
+pub mod tag_fields;
+pub mod tag_loader;
+pub mod lazy;
+pub mod extension;

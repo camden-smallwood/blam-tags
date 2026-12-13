@@ -1,0 +1,57 @@
+//! What each game's simulation does differently, as one value per game: the
+//! part of its load rules the simulation reads.
+
+use crate::effects::particles::ParticleRules;
+
+/// One game's simulation choices.
+#[derive(Debug, Clone, Copy)]
+pub struct SimRules {
+    /// What its particles do differently.
+    pub particles: ParticleRules,
+    /// Whether an object's effect attachments carry their vectors, as
+    /// Reach's do.
+    pub effect_vectors: bool,
+    /// Whether those vectors sit at the object's origin rather than the
+    /// attachment's marker: Halo 3's `effect_new_looping` (Ares
+    /// `effects.cpp:1602`) builds them from `object_get_origin`, and looks
+    /// a location's name up among them even when it is the marker's.
+    pub effect_vectors_at_origin: bool,
+    /// Whether an effect part naming another `effect` plays it. Halo 3's and
+    /// ODST's `event_generate_part` has no case for one (MCC halo3.dll
+    /// 0x180154288: `ltvl obje rwrd sefc snd! ligh beam char cntl decs jpt!`;
+    /// Ares `effects.cpp:6528` warns "unsupported tag type"), so they leave
+    /// it out; the others keep the preview's reading, untraced.
+    pub effect_parts_play_effects: bool,
+    /// Reach's beams and contrails: their sort bias, clock, exposure and step
+    /// fade, and for a beam `effects__beam.hlsl`'s `sample_diffuse`
+    /// (l.373–458), one texcoord, a `particle_alpha` of 1 and no palette
+    /// shift, fading by its range.
+    pub strip_terms: bool,
+    /// Reach's screen effects: shown by `is_visible` (the 360's 0x83033AB0)
+    /// to a viewer who is nobody's unit, with exposure deboost and bright and
+    /// dark noise, and strict on their delay.
+    pub screen_effect_terms: bool,
+    /// ODST's `screen_effect_evaluate_falloff`: on a live object, an effect
+    /// older than its `object falloff` field multiplies by a function nothing
+    /// fills in, so does not show.
+    pub screen_object_falloff: bool,
+    /// Halo 3's and ODST's `submit_object_attachments` (Ares
+    /// `render_objects.cpp` 1793-1801): a lens flare attachment whose marker
+    /// is empty or `root` hangs once on node 0, whatever markers are named
+    /// `root`. Reach's keeps its markers named `root` first.
+    pub root_flare_on_node_zero: bool,
+}
+
+impl SimRules {
+    /// A game's with none of its own.
+    pub const DEFAULT: Self = Self {
+        particles: ParticleRules::DEFAULT,
+        effect_vectors: false,
+        effect_vectors_at_origin: false,
+        effect_parts_play_effects: true,
+        strip_terms: false,
+        screen_effect_terms: false,
+        screen_object_falloff: false,
+        root_flare_on_node_zero: false,
+    };
+}

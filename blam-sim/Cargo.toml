@@ -5,9 +5,16 @@ edition = "2024"
 description = "Deterministic simulation of Halo objects for every MCC game, organized after the games' own source (Ares)."
 
 [dependencies]
+anyhow = "1"
 blam-tags = { path = "../blam-tags" }
 blam-tags-definitions = { path = "../blam-tags-definitions" }
 serde_json = "1"
+
+[features]
+# What a host's own tests reach across the crate line: helpers the moved
+# preview code kept under `cfg(test)` (recorders, fixtures, timing logs).
+# Baboon turns it on from its dev-dependencies, so release builds leave it out.
+test-support = []
 
 [dev-dependencies]
 # Kit gating (`test_kits::kit_tags`) for the kit tests.

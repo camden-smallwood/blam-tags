@@ -562,6 +562,36 @@ fn parent_flags(m: &ScenarioModel, name: u16, depth: u32) -> BspMask {
     }
 }
 
+/// Which object types a test meets: a bit per [`ObjectType`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObjectKinds(pub u32);
+
+impl ObjectKinds {
+    pub const NONE: Self = Self(0);
+    pub const BIPEDS: Self = Self::of(ObjectType::Biped);
+    pub const VEHICLES: Self = Self::of(ObjectType::Vehicle);
+    pub const SCENERY: Self = Self::of(ObjectType::Scenery);
+    #[cfg(any(test, feature = "test-support"))]
+    pub const CRATES: Self = Self::of(ObjectType::Crate);
+
+    /// The bit of `kind`.
+    pub const fn of(kind: ObjectType) -> Self {
+        Self(1 << kind as u32)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, kind: ObjectType) -> bool {
+        self.0 & Self::of(kind).0 != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

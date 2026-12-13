@@ -1,0 +1,207 @@
+//! Halo 4's IK sets (`process_ik_set`, X360 0x84B19FD0, MCC 0x140F16D10): on a
+//! data-driven graph, before foot locking and the IK chains, each point of the
+//! clip's IK set moves the node a unit's source marker rides so that marker
+//! lands on a destination marker, usually the held weapon's, at full weight.
+//! This is how a Spartan's left hand holds a rifle. See
+//! `docs/h4-preview-research/objects.md` §3.6.
+
+use std::sync::Arc;
+
+use blam_tags::animation::AnimationGroup;
+use blam_tags::math::Matrix4;
+use blam_tags::{TagFile, TagStruct};
+
+use crate::models::render_model_markers::RenderModelPreviewNode;
+use crate::animations::animation_ik::solve::IkHolder;
+use crate::animations::animation_ik::solve::IkMarker;
+use crate::animations::animation_ik::solve::PoseSolver;
+use crate::animations::animation_ik::solve::two_bone_ik;
+use crate::tag_files::tag_fields::elements;
+use crate::tag_files::tag_fields::has_flag;
+use crate::tag_files::tag_fields::holder_of;
+use crate::math::real_math::rigid_inverse;
+
+/// One point of an IK set: the `ik data` entry it names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H4IkPoint {
+    /// On the unit; the node it rides is what moves.
+    pub source: String,
+    /// Whose `destination` marker it reaches for.
+    pub holder: IkHolder,
+    pub destination: String,
+    /// A point the elbow or knee bends toward, in the unit's space.
+    pub pole: Option<[f32; 3]>,
+}
+
+/// The `ik set` index an entry of the graph's mode tree carries, if any.
+pub fn ik_set(entry: TagStruct<'_>) -> Option<usize> {
+    usize::try_from(entry.read_int_any("ik set")?).ok()
+}
+
+/// The IK set of animation `index` of `graph`
+/// (`find_hierarchical_property_index_and_graph(property 1)`, X360
+/// 0x82E9EBE0): the most specific entry of the mode tree holding the clip
+/// that names one, of its overlay or action, set, type, class and mode.
+/// Clips other graphs' trees name are not followed [inferred: no kit unit
+/// draws an IK set from a parent graph].
+pub fn clip_ik_set(graph: &TagFile, index: usize) -> Option<usize> {
+    let holder = holder_of(graph.root(), "modes")?;
+    let refers = |entry: TagStruct<'_>| {
+        let Some(animation) = entry.descend("animation") else {
+            return false;
+        };
+        let graph = animation.read_int_any("graph index").unwrap_or(-1);
+        (graph == 0 || graph == -1)
+            && animation
+                .read_int_any("animation")
+                .and_then(|at| usize::try_from(at).ok())
+                == Some(index)
+    };
+    for mode in elements(holder, "modes") {
+        for class in elements(mode, "weapon class") {
+            for kind in elements(class, "weapon type") {
+                for set in elements(kind, "sets") {
+                    let entries = elements(set, "actions")
+                        .into_iter()
+                        .chain(elements(set, "overlay animations"));
+                    for entry in entries.filter(|entry| refers(*entry)) {
+                        let found = [entry, set, kind, class, mode].into_iter().find_map(ik_set);
+                        if found.is_some() {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The points `process_ik_set` solves for animation `index` of `graph`: none
+/// when the clip turns IK sets off, and none for a disabled point or one that
+/// attaches to "any child", which the game logs as not yet implemented.
+pub fn read_h4_ik_set(graph: &TagFile, index: usize) -> Vec<H4IkPoint> {
+    let Some(definitions) = graph.root().descend("definitions") else {
+        return Vec::new();
+    };
+    let clip = elements(definitions, "animations").get(index).copied();
+    // `disable ik sets` (`unit_animation_find_user_flag(unit, 10)`).
+    if clip.is_some_and(|clip| has_flag(clip, "user flags", "disable ik sets")) {
+        return Vec::new();
+    }
+    let Some(set) = clip_ik_set(graph, index)
+        .and_then(|set| elements(definitions, "ik sets").get(set).copied())
+    else {
+        return Vec::new();
+    };
+    let data = elements(definitions, "ik data");
+    let name = |entry: TagStruct<'_>, field: &str| entry.read_string_id(field).unwrap_or_default();
+    elements(set, "ik points")
+        .into_iter()
+        .filter(|point| !has_flag(*point, "flags", "disable"))
+        .filter_map(|point| {
+            let entry = *data.get(usize::try_from(point.read_int_any("ik point")?).ok()?)?;
+            // `animation_ik_target_enum_definition`; "NYI any child" is dropped.
+            let attach = entry.field("attach to")?;
+            let holder = if attach.enum_is("parent") {
+                IkHolder::Parent
+            } else if attach.enum_is("primary weapon") {
+                IkHolder::Weapon(1)
+            } else if attach.enum_is("secondary weapon") {
+                IkHolder::Weapon(2)
+            } else {
+                return None;
+            };
+            let pole = match entry.field("pole marker").and_then(|field| field.value()) {
+                Some(blam_tags::TagFieldData::RealPoint3d(point)) => {
+                    Some([point.x, point.y, point.z])
+                }
+                _ => None,
+            };
+            Some(H4IkPoint {
+                source: name(entry, "source marker"),
+                holder,
+                destination: name(entry, "destination marker"),
+                pole: pole.filter(|pole| pole.iter().any(|lane| *lane != 0.0)),
+            })
+        })
+        .collect()
+}
+
+/// Solve `points` on the posed `worlds` (`render_model_apply_two_bone_ik`,
+/// X360 0x82AE5B88, at weight 1): the source marker's node is placed at the
+/// destination marker's matrix times the inverse of where the source marker
+/// sits on that node. A point whose markers are missing is skipped, as the
+/// game skips one whose object or marker it cannot find.
+pub fn apply_h4_ik_set(
+    points: &[H4IkPoint],
+    markers: &[IkMarker],
+    nodes: &[RenderModelPreviewNode],
+    inverse_binds: &[Matrix4],
+    worlds: &mut [Matrix4],
+) {
+    let find = |holder: IkHolder, name: &str| {
+        markers
+            .iter()
+            .find(|marker| marker.holder == holder && marker.name.eq_ignore_ascii_case(name))
+    };
+    for point in points {
+        let (Some(source), Some(destination)) = (
+            find(IkHolder::Unit, &point.source),
+            find(point.holder, &point.destination),
+        ) else {
+            continue;
+        };
+        let (Some(holder), Some(inverse)) = (
+            worlds.get(destination.node),
+            inverse_binds.get(destination.node),
+        ) else {
+            continue;
+        };
+        let target = *holder * *inverse * destination.bind;
+        let Some(source_inverse) = inverse_binds.get(source.node) else {
+            continue;
+        };
+        // Where the source marker sits on its node.
+        let on_node = *source_inverse * source.bind;
+        let desired = target * rigid_inverse(&on_node);
+        two_bone_ik(nodes, worlds, source.node, desired, 1.0, point.pole);
+    }
+}
+
+/// A clip's IK set, solved before its chains.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H4IkSet(pub Vec<H4IkPoint>);
+
+/// The IK set of the clip `group` of `graphs[0]`, if it names one with
+/// points.
+pub fn read_h4_ik_set_solver(
+    graphs: &[&TagFile],
+    group: &AnimationGroup<'_>,
+) -> Option<Arc<dyn PoseSolver>> {
+    let points = read_h4_ik_set(graphs.first()?, group.index);
+    (!points.is_empty()).then(|| Arc::new(H4IkSet(points)) as Arc<dyn PoseSolver>)
+}
+
+impl PoseSolver for H4IkSet {
+    fn solve(
+        &self,
+        markers: &[IkMarker],
+        nodes: &[RenderModelPreviewNode],
+        inverse_binds: &[Matrix4],
+        worlds: &mut [Matrix4],
+        _frames: (usize, usize, f32),
+    ) {
+        apply_h4_ik_set(&self.0, markers, nodes, inverse_binds, worlds);
+    }
+
+    /// The set holds through the clip.
+    fn held_at(&self, _at: usize) -> Arc<dyn PoseSolver> {
+        Arc::new(self.clone())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
