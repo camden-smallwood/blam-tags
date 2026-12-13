@@ -246,6 +246,14 @@ pub struct InstanceFlagsByName {
     pub render_only: bool,
     pub collidable: bool,
     pub not_in_lightprobes: bool,
+    /// Halo 4 family (`cinema only`, bit 11 of the instance's flags +54):
+    /// drawn only during a cinematic. The per-instance visibility loop skips
+    /// it outside one (MCC H2AMP `halo2a_tag_test` 0x140775960 and
+    /// 0x1407761A0: `!cinematic && flags & 0x800`; Halo 4 M 0x14077E7D0).
+    pub cinema_only: bool,
+    /// Halo 4 family (`exclude from cinema`, bit 12): skipped during a
+    /// cinematic (the same loops: `cinematic && flags & 0x1000`).
+    pub exclude_from_cinema: bool,
 }
 
 /// One instance definition.
@@ -509,6 +517,8 @@ pub fn structure_bsp_read(sbsp: &TagFile, game: GameId) -> Result<StructureBspMo
                 render_only: flag_named(&i.flags, "render only"),
                 collidable: flag_named(&i.flags, "collidable"),
                 not_in_lightprobes: flag_named(&i.flags, "not in lightprobes"),
+                cinema_only: flag_named(&i.flags, "cinema only"),
+                exclude_from_cinema: flag_named(&i.flags, "exclude from cinema"),
             },
             lightmapping_policy: i.lightmapping_policy.name().map(LightmappingPolicy::from_name).unwrap_or_default(),
             lightmap_texcoord_block: i.lightmap_texcoord_block_index.and_then(index16),

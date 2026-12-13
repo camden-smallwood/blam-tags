@@ -26,7 +26,7 @@ use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_lightmap_reach::{
     DIFFUSE_TABLE, DIRECTION_LUT, ReachBspLighting, ReachInstanceLighting, ReachSkyLighting, SKY_ANALYTICAL_LIGHT, VmfTerms, decode_dual_vmf_texel,
-    decompress_per_vertex, direction_lut_read, fetch_per_vertex_bytes, reach_bsp_lighting, reach_probe, reach_sky_lighting,
+    direction_lut_read, fetch_per_vertex_bytes, reach_bsp_lighting, reach_probe, reach_sky_lighting,
 };
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{TagProvider, TagRef};
@@ -107,6 +107,12 @@ pub struct ReachSample {
     pub point: RealPoint3d,
     /// The interpolated surface normal, in world space.
     pub normal: [f32; 3],
+    /// The geometry test's surface normal: the hit triangle's vertex
+    /// normals interpolated, not normalised, in the instance's own space for
+    /// an instance hit (Ares `geometry_sampling.cpp:1076`, the `m_surface_normal`
+    /// the bounce reads; Reach MCC haloreach.dll `0x18020C3B8` reads it from
+    /// the test result at +0x28 and transforms only the copy it writes out).
+    pub surface_normal: [f32; 3],
     pub bsp: BspIndex,
     pub cluster: Option<u16>,
     pub instance: Option<u16>,
@@ -115,6 +121,14 @@ pub struct ReachSample {
     /// when the sampling was loaded without albedo or the part names no
     /// material.
     pub albedo: [f32; 3],
+    /// The sample's sun mask as the game's sample buffer holds it at +0x38
+    /// (the lighting block's +0x2C, read by the decorator light, Reach Sapien
+    /// `0x140B1A8C0`): a per-pixel texel and a per-vertex probe write the
+    /// direction texel's mask there as well as at `terms[0][3]` (Sapien
+    /// `0x14052C610`, `0x140526BA0`); a probe instance copies its sixteen
+    /// halves, so it is `terms[2][3]` (`0x1405287A0`); the sky stand-in
+    /// copies the sky's default dual vMF, `terms[2][3]` too.
+    pub sun: f32,
 }
 
 /// How a sample ended (`e_geometry_sampler_outcome`, 2-reach §2.4).
@@ -169,26 +183,205 @@ fn hit_albedo(mappings: &LevelSampling, maps: &crate::geometry::geometry_samplin
     sample_diffuse_textures(maps, &mappings.textures, part_material(mesh, last), uv)
 }
 
-fn lerp_terms(a: &VmfTerms, b: &VmfTerms, c: &VmfTerms, s: f32, t: f32) -> VmfTerms {
-    std::array::from_fn(|k| std::array::from_fn(|j| shade(a[k][j], b[k][j], c[k][j], s, t)))
-}
-
 /// A per-pixel texel's terms at `uv` (point sampled, clamped; MCC binds the
-/// pair with clamp addressing, 1-reach §3.2).
+/// pair with clamp addressing, 1-reach §3.2), as the CPU sampler's block
+/// holds them ([`texel_sample_terms`]).
 fn texel_terms(bs: &ReachBspSampling, uv: [f32; 2]) -> Option<VmfTerms> {
     let (d, n) = (bs.direction.as_ref()?, bs.intensity.as_ref()?);
     let mask = d.texel_at(0, uv, false)?;
     let tex = [n.texel_at(0, uv, false)?, n.texel_at(1, uv, false)?, n.texel_at(2, uv, false)?];
-    Some(decode_dual_vmf_texel(mask, tex, bs.scale))
+    Some(texel_sample_terms(decode_dual_vmf_texel(mask, tex, bs.scale)))
 }
 
-/// Probe `i` of a per-vertex block, decoded.
-fn per_vertex_terms(bs: &ReachBspSampling, lut: &[[f32; 3]], block: u16, probe: usize) -> Option<VmfTerms> {
+/// The CPU sampler's block for a lightmap texel (Reach Sapien
+/// `0x14052C610`) from the shader-side decode: the bandwidth is the
+/// direction's length clamped to `[0, 1]` and the direction is divided by
+/// that clamped value (so a length above 1 stays above 1); `[2]` is `(0, 0,
+/// 0, mask)` (the mask is written at +12 and +44). A zero length, where the
+/// game divides by zero, keeps the decode's up direction.
+pub fn texel_sample_terms(mut t: VmfTerms) -> VmfTerms {
+    let len = t[1][3];
+    let clamped = if len.max(0.0) >= 1.0 { 1.0 } else { len.max(0.0) };
+    if clamped > 0.0 {
+        let k = len / clamped;
+        for c in 0..3 {
+            t[0][c] *= k;
+        }
+    }
+    t[1][3] = clamped;
+    t[2] = [0.0, 0.0, 0.0, t[0][3]];
+    t
+}
+
+/// The CPU sampler's direction table (Reach Sapien `0x1423C6D70`, 92
+/// entries, read by `0x140526BA0`).
+pub const SAMPLER_DIRECTION_LUT: [[f32; 3]; 92] = [
+    [0.0, 0.0, 1.0],
+    [0.3607, 0.0, 0.9327],
+    [0.1115, 0.3431, 0.9327],
+    [0.6729, 0.0, 0.7397],
+    [0.4795, 0.3484, 0.8054],
+    [0.2079, 0.6399, 0.7397],
+    [0.8944, 0.0, 0.4472],
+    [0.7844, 0.3431, 0.5168],
+    [0.5687, 0.6399, 0.5168],
+    [0.2764, 0.8507, 0.4472],
+    [-0.2918, 0.212, 0.9327],
+    [-0.1832, 0.5637, 0.8054],
+    [-0.5444, 0.3955, 0.7397],
+    [-0.0839, 0.852, 0.5168],
+    [-0.4329, 0.7386, 0.5168],
+    [-0.7236, 0.5257, 0.4472],
+    [-0.2918, -0.212, 0.9327],
+    [-0.5927, -0.0, 0.8054],
+    [-0.5444, -0.3955, 0.7397],
+    [-0.8362, 0.1835, 0.5168],
+    [-0.8362, -0.1835, 0.5168],
+    [-0.7236, -0.5257, 0.4472],
+    [0.1115, -0.3431, 0.9327],
+    [-0.1832, -0.5637, 0.8054],
+    [0.2079, -0.6399, 0.7397],
+    [-0.4329, -0.7386, 0.5168],
+    [-0.0839, -0.852, 0.5168],
+    [0.2764, -0.8507, 0.4472],
+    [0.4795, -0.3484, 0.8054],
+    [0.5687, -0.6399, 0.5168],
+    [0.7844, -0.3431, 0.5168],
+    [0.9647, -0.212, 0.1561],
+    [0.9647, 0.212, 0.1561],
+    [0.9051, -0.3955, -0.1561],
+    [0.9855, 0.0, -0.1699],
+    [0.9051, 0.3955, -0.1561],
+    [0.7236, -0.5257, -0.4472],
+    [0.8362, -0.1835, -0.5168],
+    [0.8362, 0.1835, -0.5168],
+    [0.7236, 0.5257, -0.4472],
+    [0.4998, 0.852, 0.1561],
+    [0.0965, 0.983, 0.1561],
+    [0.6558, 0.7386, -0.1561],
+    [0.3045, 0.9372, -0.1699],
+    [-0.0965, 0.983, -0.1561],
+    [0.4329, 0.7386, -0.5168],
+    [0.0839, 0.852, -0.5168],
+    [-0.2764, 0.8507, -0.4472],
+    [-0.6558, 0.7386, 0.1561],
+    [-0.9051, 0.3955, 0.1561],
+    [-0.4998, 0.852, -0.1561],
+    [-0.7973, 0.5792, -0.1699],
+    [-0.9647, 0.212, -0.1561],
+    [-0.5687, 0.6399, -0.5168],
+    [-0.7844, 0.3431, -0.5168],
+    [-0.8944, -0.0, -0.4472],
+    [-0.9051, -0.3955, 0.1561],
+    [-0.6558, -0.7386, 0.1561],
+    [-0.9647, -0.212, -0.1561],
+    [-0.7973, -0.5792, -0.1699],
+    [-0.4998, -0.852, -0.1561],
+    [-0.7844, -0.3431, -0.5168],
+    [-0.5687, -0.6399, -0.5168],
+    [-0.2764, -0.8507, -0.4472],
+    [0.0965, -0.983, 0.1561],
+    [0.4998, -0.852, 0.1561],
+    [-0.0965, -0.983, -0.1561],
+    [0.3045, -0.9372, -0.1699],
+    [0.6558, -0.7386, -0.1561],
+    [0.0839, -0.852, -0.5168],
+    [0.4329, -0.7386, -0.5168],
+    [0.7973, 0.5792, 0.1699],
+    [-0.3045, 0.9372, 0.1699],
+    [-0.9855, -0.0, 0.1699],
+    [-0.3045, -0.9372, 0.1699],
+    [0.7973, -0.5792, 0.1699],
+    [0.0, 0.0, -1.0],
+    [-0.1115, 0.3431, -0.9327],
+    [0.2918, 0.212, -0.9327],
+    [-0.2079, 0.6399, -0.7397],
+    [0.1832, 0.5637, -0.8054],
+    [0.5444, 0.3955, -0.7397],
+    [-0.3607, -0.0, -0.9327],
+    [-0.6729, -0.0, -0.7397],
+    [-0.4795, 0.3484, -0.8054],
+    [-0.1115, -0.3431, -0.9327],
+    [-0.2079, -0.6399, -0.7397],
+    [-0.4795, -0.3484, -0.8054],
+    [0.2918, -0.212, -0.9327],
+    [0.5444, -0.3955, -0.7397],
+    [0.1832, -0.5637, -0.8054],
+    [0.5927, 0.0, -0.8054],
+];
+
+/// A per-vertex probe's six bytes as the CPU sampler decodes them (Reach
+/// Sapien `0x140526BA0`; not the shader's `decompress_per_vertex`): each
+/// value goes through a 16-bit unorm (`trunc(x·65535)/65535`); the mask is
+/// `m/3`, not squared; the colours `(c/255)²·hdr` and the ambient
+/// `(c/31)²·hdr`; the direction from [`SAMPLER_DIRECTION_LUT`] (up when the
+/// index is 92 or more, the block's initial value, `0x140B79550`); lobe-0
+/// bandwidth 1; `[2]` is `(0, 0, 1, m)`.
+pub fn per_vertex_sample_terms(b: [u8; 6], hdr_scale: f32) -> VmfTerms {
+    let dword = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let word = u16::from_le_bytes([b[4], b[5]]);
+    let unorm = |x: f32| f32::from((x * 65535.0) as i32 as u16) / 65535.0;
+    let m = unorm(((dword >> 7) & 3) as f32 / 3.0);
+    let amb = |shift: u32| {
+        let c = ((dword >> shift) & 0x1F) as f32 / 31.0;
+        unorm(c * c) * hdr_scale
+    };
+    let col = |byte: u32| {
+        let c = (byte & 0xFF) as f32 / 255.0;
+        unorm(c * c) * hdr_scale
+    };
+    let dir = SAMPLER_DIRECTION_LUT.get((dword & 0x7F) as usize).copied().unwrap_or([0.0, 0.0, 1.0]);
+    [
+        [dir[0], dir[1], dir[2], m],
+        [col(dword >> 24), col(u32::from(word)), col(u32::from(word >> 8)), 1.0],
+        [0.0, 0.0, 1.0, m],
+        [amb(9), amb(14), amb(19), 0.0],
+    ]
+}
+
+/// The triangle corner a per-vertex sample reads (Reach Sapien
+/// `0x1405287A0`): the vertex with the largest barycentric weight, `w0 = 1
+/// − s − t`, `w1 = s`, `w2 = t`: when `s < t`, corner 2 if `t ≥ w0` else 0;
+/// otherwise corner 1 if `s ≥ w0` else 0. The game reads that one vertex's
+/// probe; it does not interpolate.
+pub fn per_vertex_corner(s: f32, t: f32) -> usize {
+    let w0 = (1.0 - s) - t;
+    if s < t {
+        if t >= w0 { 2 } else { 0 }
+    } else if s >= w0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// A cluster vertex's probe in its per-vertex block: the vertex index less
+/// the cluster's `pervertex block offset` (MCC `reach_tag_test`
+/// `0x1406B8540` = Sapien `0x1405287A0`: `vertex − clusters[k]+4`, asserting
+/// "offsetted_index>=0"; the draw, `render_cluster_mesh_part`
+/// `0x14080ABF0`, sets `per_vertex_lighting_offset.x` to the same offset for
+/// the shader's `SV_VertexID − x`). `None` below 0.
+pub fn cluster_probe_index(vertex: usize, offset: i32) -> Option<usize> {
+    usize::try_from(vertex as i64 - i64::from(offset)).ok()
+}
+
+/// Probe `i` of a per-vertex block, as the CPU sampler decodes it.
+fn per_vertex_terms(bs: &ReachBspSampling, block: u16, probe: usize) -> Option<VmfTerms> {
     let buffer = bs.lighting.per_vertex.get(usize::from(block))?.as_ref()?;
     if probe >= buffer.probes {
         return None;
     }
-    Some(decompress_per_vertex(fetch_per_vertex_bytes(&buffer.bytes, probe)?, lut, buffer.hdr_scale))
+    Some(per_vertex_sample_terms(fetch_per_vertex_bytes(&buffer.bytes, probe)?, buffer.hdr_scale))
+}
+
+/// An instance hit with no lighting data (no per-vertex probe, no probe, no
+/// lightmap UVs): the game logs "sampled from something with no lighting
+/// data?" and returns a success lit by the sky object (Reach Sapien
+/// `0x14052A320`: the block from `0x140B7C060`, sky 0's render model),
+/// normal up, albedo 1, analytical light 0 (no sun). `None` without sky 0's
+/// dual vMF.
+pub fn no_lighting_data_sample(sampling: &ReachSampling) -> Option<VmfTerms> {
+    sampling.skies.first()?.dual_vmf
 }
 
 /// The sky's sample for a BSP with no lightmap: `default dual vmf` and sky
@@ -203,15 +396,18 @@ pub fn reach_sky_sample(sampling: &ReachSampling, sky: usize) -> Option<(VmfTerm
 /// and its light:
 ///
 /// - cluster parts and per-pixel instances: the per-pixel texel at the hit's
-///   lightmap UV; the analytical light is the BSP's default sky's
-///   (`0xFFBEEF00 | default sky`) for a cluster, the record's for an
-///   instance;
+///   lightmap UV as the CPU block holds it ([`texel_sample_terms`]); the
+///   analytical light is the BSP's default sky's (`0xFFBEEF00 | default
+///   sky`) for a cluster, the record's for an instance;
 /// - per-vertex clusters (a part flagged `per vertex lightmap part`) and
-///   instances: the three vertices' probes decoded and interpolated
-///   `[inferred: the 360 interpolates the probe data; decoded terms are
-///   interpolated here]`; a cluster's probe of vertex `j` is `j +
-///   pervertex block offset` `[inferred]`;
+///   instances: the probe of the triangle's nearest corner
+///   ([`per_vertex_corner`]), decoded by [`per_vertex_sample_terms`] (MCC
+///   Sapien `0x1405287A0`, `0x140526BA0`: one vertex, not an
+///   interpolation); a cluster's probe of vertex `j` is `j − pervertex block
+///   offset` ([`cluster_probe_index`]);
 /// - probe instances: the probe;
+/// - an instance with none of these (or whose data would not read): a
+///   success lit by the sky ([`no_lighting_data_sample`]);
 /// - a BSP with no valid lightmap: the sky (outcome `NoLightmapForBsp`).
 ///
 /// Another object's cached light (the game's object hits) is not modelled:
@@ -229,16 +425,19 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
         analytical_light_index: 0,
         point: hit.point,
         normal: [hit.normal.i, hit.normal.j, hit.normal.k],
+        surface_normal: [hit.normal.i, hit.normal.j, hit.normal.k],
         bsp: hit.bsp,
         cluster: None,
         instance: hit.instance,
         albedo: [0.0; 3],
+        sun: 0.0,
     };
     let (Some(bs), Some(maps)) = (sampling.bsp(hit.bsp), mappings.bsp(hit.bsp)) else { return (ReachSampleOutcome::HitButFailure, None) };
     if loaded.lightmap.is_none() {
         return match reach_sky_sample(sampling, default_sky) {
             Some((terms, light)) => {
                 out.terms = terms;
+                out.sun = terms[2][3];
                 out.analytical_light_index = light;
                 (ReachSampleOutcome::NoLightmapForBsp, Some(out))
             }
@@ -268,6 +467,7 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
                 shade(vx[0].normal.j, vx[1].normal.j, vx[2].normal.j, s, t),
                 shade(vx[0].normal.k, vx[1].normal.k, vx[2].normal.k, s, t),
             ];
+            out.surface_normal = n;
             let m = &info.transform;
             out.normal = normalize3([0, 1, 2].map(|k| {
                 let (f, l, u) = ([m.forward.i, m.forward.j, m.forward.k], [m.left.i, m.left.j, m.left.k], [m.up.i, m.up.j, m.up.k]);
@@ -276,10 +476,7 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
             let Some(&(lighting, analytical)) = bs.lighting.instances.get(i) else { return (ReachSampleOutcome::HitButFailure, None) };
             out.analytical_light_index = analytical;
             let terms = match lighting {
-                ReachInstanceLighting::PerVertex { block, .. } => {
-                    let [a, b, c] = tri.map(|k| per_vertex_terms(bs, &sampling.lut, block, k));
-                    a.zip(b).zip(c).map(|((a, b), c)| lerp_terms(&a, &b, &c, s, t))
-                }
+                ReachInstanceLighting::PerVertex { block, .. } => per_vertex_terms(bs, block, tri[per_vertex_corner(s, t)]),
                 ReachInstanceLighting::Probe { terms, .. } => Some(terms),
                 ReachInstanceLighting::PerPixel => loaded.lightmap.as_ref().and_then(|lm| lm.per_instance_uvs.get(i)).and_then(|u| {
                     let [a, b, c] = tri.map(|k| u.uvs.get(k).copied());
@@ -291,9 +488,20 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
             match terms {
                 Some(terms) => {
                     out.terms = terms;
+                    out.sun = terms[2][3];
                     (ReachSampleOutcome::Success, Some(out))
                 }
-                None => (ReachSampleOutcome::HitButFailure, None),
+                None => match no_lighting_data_sample(sampling) {
+                    Some(terms) => {
+                        out.terms = terms;
+                        out.sun = terms[2][3];
+                        out.normal = [0.0, 0.0, 1.0];
+                        out.albedo = [1.0; 3];
+                        out.analytical_light_index = 0;
+                        (ReachSampleOutcome::Success, Some(out))
+                    }
+                    None => (ReachSampleOutcome::HitButFailure, None),
+                },
             }
         }
         None => {
@@ -305,11 +513,12 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
             out.cluster = Some(section);
             let vx = tri.map(|k| mesh.vertices[k]);
             out.albedo = hit_albedo(mappings, maps, mesh, last, &vx, s, t);
-            out.normal = normalize3([
+            out.surface_normal = [
                 shade(vx[0].normal.i, vx[1].normal.i, vx[2].normal.i, s, t),
                 shade(vx[0].normal.j, vx[1].normal.j, vx[2].normal.j, s, t),
                 shade(vx[0].normal.k, vx[1].normal.k, vx[2].normal.k, s, t),
-            ]);
+            ];
+            out.normal = normalize3(out.surface_normal);
             out.analytical_light_index = SKY_ANALYTICAL_LIGHT | (default_sky as i32 & 0xFF);
             // The part holding the triangle's last index (the run's own
             // index-buffer position, as `find_render_method_index_from_collision`
@@ -321,9 +530,7 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
                 .is_some_and(|p| p.part_flags.per_vertex_lightmap_part);
             let terms = if per_vertex_part {
                 bs.lighting.clusters.get(usize::from(section)).copied().flatten().and_then(|c| {
-                    let off = c.offset.max(0) as usize;
-                    let [a, b, cc] = tri.map(|k| per_vertex_terms(bs, &sampling.lut, c.block, k + off));
-                    a.zip(b).zip(cc).map(|((a, b), cc)| lerp_terms(&a, &b, &cc, s, t))
+                    cluster_probe_index(tri[per_vertex_corner(s, t)], c.offset).and_then(|probe| per_vertex_terms(bs, c.block, probe))
                 })
             } else {
                 let uv = [
@@ -335,6 +542,7 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
             match terms {
                 Some(terms) => {
                     out.terms = terms;
+                    out.sun = terms[2][3];
                     (ReachSampleOutcome::Success, Some(out))
                 }
                 None => (ReachSampleOutcome::HitButFailure, None),
@@ -424,5 +632,92 @@ mod tests {
         let wrong = (1.0 + 9.0 / 2.0) / 1.5;
         assert!((t[1][0] - wrong).abs() > 0.5);
         assert!(blend_air_probes(&[]).is_none());
+    }
+
+    /// The CPU sampler's per-vertex decode (Sapien `0x140526BA0`): the mask is
+    /// `m/3`, not squared, and `[2]` is `(0, 0, 1, m)`. Control: the shader's
+    /// `decompress_per_vertex` gives `(m/3)²`.
+    #[test]
+    fn per_vertex_samples_take_the_mask_unsquared() {
+        // Direction 1, mask code 2, ambient codes 31/0/15, colours 255/128/0.
+        let dword: u32 = 1 | (2 << 7) | (31 << 9) | (15 << 19) | (255 << 24);
+        let word: u16 = 128;
+        let mut b = [0u8; 6];
+        b[..4].copy_from_slice(&dword.to_le_bytes());
+        b[4..].copy_from_slice(&word.to_le_bytes());
+        let t = per_vertex_sample_terms(b, 2.0);
+        assert!((t[0][3] - 2.0 / 3.0).abs() < 1e-4, "{:?}", t[0]);
+        assert_eq!(t[2], [0.0, 0.0, 1.0, t[0][3]]);
+        assert_eq!([t[0][0], t[0][1], t[0][2]], SAMPLER_DIRECTION_LUT[1]);
+        assert!((t[1][0] - 2.0).abs() < 1e-3 && (t[1][1] - 2.0 * (128.0f32 / 255.0).powi(2)).abs() < 1e-3 && t[1][2] == 0.0);
+        assert!((t[3][0] - 2.0).abs() < 1e-3 && t[3][1] == 0.0);
+        let lut: Vec<[f32; 3]> = SAMPLER_DIRECTION_LUT.to_vec();
+        let shader = crate::scenario::scenario_lightmap_reach::decompress_per_vertex(b, &lut, 2.0);
+        assert!((shader[0][3] - 4.0 / 9.0).abs() < 1e-4, "the shader squares the mask");
+        assert!((shader[0][3] - t[0][3]).abs() > 0.1);
+        // An index past the table keeps the block's up direction.
+        let mut far = b;
+        far[0] = (far[0] & 0x80) | 100;
+        assert_eq!(&per_vertex_sample_terms(far, 2.0)[0][..3], &[0.0, 0.0, 1.0]);
+    }
+
+    /// A per-vertex hit reads its triangle's nearest corner (Sapien
+    /// `0x1405287A0`). Control: an interpolation would mix all three.
+    #[test]
+    fn per_vertex_samples_take_the_nearest_corner() {
+        assert_eq!(per_vertex_corner(0.1, 0.1), 0);
+        assert_eq!(per_vertex_corner(0.6, 0.2), 1);
+        assert_eq!(per_vertex_corner(0.2, 0.6), 2);
+        // Ties: s = w0 → corner 1; t = w0 with s < t → corner 2.
+        assert_eq!(per_vertex_corner(0.5, 0.0), 1);
+        assert_eq!(per_vertex_corner(0.0, 0.5), 2);
+        // The control: at the centroid an interpolation weighs each corner a
+        // third; the game takes corner 1 alone.
+        assert_eq!(per_vertex_corner(1.0 / 3.0, 1.0 / 3.0), 1);
+        assert_ne!(crate::geometry::geometry_sampling::shade(0.0, 1.0, 0.0, 1.0 / 3.0, 1.0 / 3.0), 1.0);
+    }
+
+    /// The CPU texel block (Sapien `0x14052C610`): the bandwidth is clamped to
+    /// 1 and the direction divided by the clamped value; `[2]` is `(0, 0, 0,
+    /// mask)`. Control: the shader-side decode keeps the unclamped length.
+    #[test]
+    fn texel_samples_clamp_the_bandwidth() {
+        // Direction (1, 1, 1)·(2·0.9 − 1) = 0.8 each: length 1.386.
+        let tex = [[0.5, 0.5, 0.5, 0.9], [0.5, 0.5, 0.5, 0.9], [0.2, 0.2, 0.2, 0.9]];
+        let shader = decode_dual_vmf_texel([0.0, 0.0, 0.0, 0.75], tex, 2.0);
+        assert!(shader[1][3] > 1.3, "the shader decode keeps the length ({})", shader[1][3]);
+        let t = texel_sample_terms(shader);
+        assert_eq!(t[1][3], 1.0);
+        let len = (t[0][0] * t[0][0] + t[0][1] * t[0][1] + t[0][2] * t[0][2]).sqrt();
+        assert!((len - shader[1][3]).abs() < 1e-4, "the direction keeps its length over a clamped bandwidth ({len})");
+        assert_eq!(t[2], [0.0, 0.0, 0.0, 0.75]);
+        // Under 1 nothing changes but `[2]`.
+        let short = decode_dual_vmf_texel([0.0, 0.0, 0.0, 0.5], [[0.5, 0.5, 0.5, 0.6], [0.5, 0.5, 0.5, 0.5], [0.2, 0.2, 0.2, 0.5]], 2.0);
+        let ts = texel_sample_terms(short);
+        assert_eq!((ts[0], ts[1], ts[3]), (short[0], short[1], short[3]));
+    }
+
+    /// An instance with no lighting data takes sky 0's dual vMF (the sky
+    /// object's, Sapien `0x14052A320`). Control: without a sky there is
+    /// nothing to take.
+    #[test]
+    fn no_lighting_data_takes_the_sky() {
+        let terms: VmfTerms = [[0.0, 0.0, 1.0, 1.0], [1.0, 2.0, 3.0, 0.5], [0.0, 0.0, 0.0, 0.25], [0.1, 0.1, 0.1, 0.0]];
+        let with = ReachSampling { skies: vec![ReachSkyLighting { dual_vmf: Some(terms), sun: None }], ..ReachSampling::default() };
+        assert_eq!(no_lighting_data_sample(&with), Some(terms));
+        assert_eq!(no_lighting_data_sample(&ReachSampling::default()), None);
+    }
+
+    /// A cluster vertex's probe is the vertex less the cluster's offset
+    /// (MCC `0x1406B8540`): m35_070's cluster 0 (offset 4462) reads probe 38
+    /// for vertex 4500 and nothing below its offset; an offset-0 cluster
+    /// reads its vertex. Control: adding the offset (the old reading) names
+    /// probe 8962.
+    #[test]
+    fn cluster_probes_subtract_the_offset() {
+        assert_eq!(cluster_probe_index(4500, 4462), Some(38));
+        assert_eq!(cluster_probe_index(4461, 4462), None);
+        assert_eq!(cluster_probe_index(7, 0), Some(7));
+        assert_ne!(cluster_probe_index(4500, 4462), Some(4500 + 4462));
     }
 }

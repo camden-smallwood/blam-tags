@@ -59,6 +59,7 @@ pub fn read_section(section: &TagStruct<'_>, info: Option<&TagStruct<'_>>, owner
                     binormal: v.read_vec3("binormal"),
                     lightmap_texcoord: v.read_point2d("primary lightmap texcoord"),
                     color: v.read_vec3("primary lightmap incident direction"),
+                    texcoord1: blam_tags::math::RealPoint2d::ZERO,
                 })
                 .collect()
         })

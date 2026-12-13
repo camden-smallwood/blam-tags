@@ -17,7 +17,7 @@ use blam_tags::TagFile;
 use blam_tags::geometry::read_compression_bounds_at_path;
 
 use crate::decorators::decorator_bake_reach::{
-    DecoratorLod, ReachDecoratorInputs, ReachDecoratorPlacement, ReachDecoratorSetDefinition, ReachDecoratorSetInput, pack_uhend3n,
+    DecoratorLod, ReachDecoratorInputs, ReachDecoratorPlacement, ReachDecoratorSetDefinition, ReachDecoratorSetInput, pack_uhend3n, tint_byte,
 };
 use crate::geometry::geometry_sampling::read_tag;
 use crate::structures::structures::tag_ref_field;
@@ -97,12 +97,19 @@ pub fn halo4_adjust_placement(p: &ReachDecoratorPlacement, instance_scale: f32, 
     (world, (p.scale * instance_scale).clamp(0.001, 5.0))
 }
 
-/// Bytes 8–11 of a packed placement: `w, k, j, i` of the rotation ×
-/// `√clamp(scale, −5, 5)`, each `round(v·127/√5)` clamped to ±127.
+/// Bytes 8–11 of a packed placement (Sapien `0x140582170`): each of `i, j,
+/// k, w` × `√clamp(scale, −5, 5)` as `floor(clamp(v·127/√5, ±127) + 0.5)`,
+/// packed `((i << 8) + j << 8) + k << 8) + w` in wrapping 32-bit arithmetic
+/// (a negative component borrows from the byte above, as the game's adds
+/// do) and stored little-endian: `w, k, j, i`.
 pub fn halo4_pack_quaternion(q: RealQuaternion, scale: f32) -> [u8; 4] {
     let f = scale.clamp(-5.0, 5.0).sqrt();
-    let c = |v: f32| ((v * f * 127.0 / 5f32.sqrt()).round().clamp(-127.0, 127.0) as i32 as i8) as u8;
-    [c(q.w), c(q.k), c(q.j), c(q.i)]
+    let c = |v: f32| (((f * v) * 127.0 / 5f32.sqrt()).clamp(-127.0, 127.0) + 0.5).floor() as i32;
+    let mut d: i32 = 0;
+    for v in [q.i, q.j, q.k, q.w] {
+        d = d.wrapping_shl(8).wrapping_add(c(v));
+    }
+    d.to_le_bytes()
 }
 
 /// The RGBk colour bytes: `K = floor(clamp(max, 0, 31.75)·8 + 1)/8`; RGB
@@ -387,23 +394,38 @@ fn light_placement(
     lighting: Option<&Halo4DecoratorLighting<'_>>,
     bsp: BspIndex,
     lit_bsp: bool,
-    p: &ReachDecoratorPlacement,
-    position: [f32; 3],
-    scale: f32,
+    bytes: &[u8; 16],
+    block_min: [f32; 3],
+    block_size: [f32; 3],
     def: &ReachDecoratorSetDefinition,
 ) -> ([f32; 3], u8, Option<bool>) {
-    let g = f32::from(p.ground_tint) / 255.0;
+    // The packed placement read back (Sapien `0x140BEAE60`): the tint
+    // `pow(byte/255, 2.2)` (`0x1404FBF60`), the ground byte, the UHenD3N
+    // position × block size + block min (`0x1406A58D0`), the quaternion
+    // `signed byte·√5/127` (bytes 11, 10, 9, 8 → i, j, k, w) with scale
+    // `|q|²`.
+    let tint_linear = |b: u8| {
+        let x = (f32::from(b) / 255.0).max(0.0);
+        (if x >= 1.0 { 1.0 } else { x }).powf(2.2)
+    };
+    let tint = [12, 13, 14].map(|i| tint_linear(bytes[i]));
+    let g = f32::from(bytes[15]) / 255.0;
+    let u = crate::decorators::decorator_bake_reach::unpack_uhend3n(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    let position: [f32; 3] = std::array::from_fn(|k| u[k] * block_size[k] + block_min[k]);
+    let qc = [11, 10, 9, 8].map(|i| (f32::from(bytes[i] as i8) * 5f32.sqrt()) / 127.0);
+    let scale = ((qc[1] * qc[1] + qc[0] * qc[0]) + qc[2] * qc[2]) + qc[3] * qc[3];
+    let rotation = RealQuaternion { i: qc[0], j: qc[1], k: qc[2], w: qc[3] };
     let entry = lighting.and_then(|l| l.entries.get(usize::from(bsp))).copied().unwrap_or_default();
     let sun_min = entry.sunlight_minimum.clamp(0.0, 1.0);
     let lerp = |a: f32, b: f32| a + (b - a) * g;
     let (Some(l), true) = (lighting, lit_bsp) else {
-        return (p.tint.map(|t| lerp(t, 0.3)), (sun_min * 255.0) as u8, None);
+        return (tint.map(|t| lerp(t, 0.3)), sun_byte(sun_min, 0.0), None);
     };
     let (bmin, bmax, c, r) = model_box(def);
     let rows = if def.hanging { &HANGING_RAYS } else { &GROUND_RAYS };
     let check_clear = def.render_flags & 2 != 0;
     let centre_world = {
-        let w = rotate(p.rotation, c.map(|x| x * scale));
+        let w = rotate(rotation, c.map(|x| x * scale));
         RealPoint3d { x: position[0] + w[0], y: position[1] + w[1], z: position[2] + w[2] }
     };
     let mut sum_sh = [[0.0f32; 9]; 3];
@@ -418,7 +440,7 @@ fn light_placement(
     let mut last: Option<Halo4Sample> = None;
     for (point, dir, length) in rows.iter() {
         let local: [f32; 3] = std::array::from_fn(|k| bmin[k] + point[k] * (bmax[k] - bmin[k]));
-        let w = rotate(p.rotation, local.map(|x| x * scale));
+        let w = rotate(rotation, local.map(|x| x * scale));
         let start = RealPoint3d { x: position[0] + w[0], y: position[1] + w[1], z: position[2] + w[2] };
         let cast = |from: RealPoint3d, v: RealVector3d| {
             // Any outcome but 0 is a miss here (M `0x140BEB55D` tests the
@@ -433,7 +455,7 @@ fn light_placement(
             last = cast(centre_world, v);
         }
         if last.is_none() {
-            let d = rotate(p.rotation, *dir).map(|x| x * length * r * scale);
+            let d = rotate(rotation, *dir).map(|x| x * length * r * scale);
             last = cast(start, RealVector3d { i: d[0], j: d[1], k: d[2] });
         }
         let Some(s) = last.as_ref() else { continue };
@@ -475,8 +497,16 @@ fn light_placement(
     };
     // The surface: the hits' weighted albedo; 0.5 grey without a hit.
     let surface: [f32; 3] = if sampled { sum_albedo.map(|a| a / sum_w) } else { [0.5; 3] };
-    let colour = std::array::from_fn(|k| lerp(p.tint[k], surface[k]) * light[k]);
-    (colour, (sun_min.max(sun) * 255.0).clamp(0.0, 255.0) as u8, Some(sampled))
+    let colour = std::array::from_fn(|k| lerp(tint[k], surface[k]) * light[k]);
+    (colour, sun_byte(sun_min, sun), Some(sampled))
+}
+
+/// The sun byte (Sapien `0x140BEBAF5`): the sunlight minimum unless the
+/// sun is above it, × 255, truncated with no clamp (`cvttss2si`, low byte;
+/// out of range 0).
+fn sun_byte(minimum: f32, sun: f32) -> u8 {
+    let v = if minimum - sun >= 0.0 { minimum } else { sun } * 255.0;
+    if v.is_nan() || !(-2_147_483_648.0..2_147_483_648.0).contains(&v) { 0 } else { v as i32 as u8 }
 }
 
 /// A sample's surface albedo as `light_placement` weighs it (+228): the
@@ -491,6 +521,12 @@ fn surface_albedo(sampling: &Halo4Sampling, s: &Halo4Sample) -> [f32; 3] {
 /// Rebuild and light every active BSP's decorators. `inputs` from [`halo4_decorator_inputs_load`];
 /// `lighting` `None` leaves every placement on the no-lightmap rule.
 pub fn halo4_decorator_bake(level: &Level, inputs: &ReachDecoratorInputs, lighting: Option<&Halo4DecoratorLighting<'_>>) -> Halo4Decorators {
+    halo4_decorator_bake_threads(level, inputs, lighting, 0)
+}
+
+/// [`halo4_decorator_bake`] lighting on `threads` threads (0: the machine's
+/// parallelism; the result is the same for any count).
+pub fn halo4_decorator_bake_threads(level: &Level, inputs: &ReachDecoratorInputs, lighting: Option<&Halo4DecoratorLighting<'_>>, threads: usize) -> Halo4Decorators {
     let mut out = Halo4Decorators::default();
     // A zero-length global axis resets all three (the block postprocess, M
     // `0x140450370`).
@@ -545,39 +581,52 @@ pub fn halo4_decorator_bake(level: &Level, inputs: &ReachDecoratorInputs, lighti
             }
             let runtime_set = bsp_out.sets.len();
             bsp_out.sets.push(si);
-            let mut buffer: Vec<u8> = Vec::with_capacity(built.len() * 16);
             by_cluster.sort_by_key(|(c, _)| *c);
+            // The build clears every cluster's `decorators are lit` bit
+            // (Sapien `0x140583BB0`, `&= ~0x10` at cluster +36), so every
+            // placement is lit. Packed first; the light reads the packed
+            // bytes, placements in parallel.
+            let mut jobs: Vec<([u8; 16], [f32; 3], [f32; 3])> = Vec::with_capacity(built.len());
             for (cluster, members) in &by_cluster {
-                let cluster_lit = b.structure.clusters.get(usize::from(*cluster)).is_some_and(|c| c.flags.decorators_are_lit);
                 for block in grid(members, &built, block_size, max_cells) {
                     let (lo, size, centre, radius) = block_bounds(&block, &built, &set.placements, def);
-                    let byte_offset = buffer.len() as u32;
+                    let byte_offset = (jobs.len() * 16) as u32;
                     for &i in &block {
                         let bi = &built[i];
                         let p = &set.placements[bi.placement];
-                        let (colour, sun, sampled) = if cluster_lit {
-                            (p.tint, 0, None)
-                        } else {
-                            light_placement(level, lighting, b.index, lit_bsp, p, bi.position, bi.scale, def)
-                        };
-                        match sampled {
-                            Some(true) => bsp_out.lit += 1,
-                            Some(false) => {
-                                bsp_out.lit += 1;
-                                bsp_out.lit_without_samples += 1;
-                            }
-                            None => {}
-                        }
                         let rel: [f32; 3] = std::array::from_fn(|k| (bi.position[k] - lo[k]) / size[k]);
-                        buffer.extend_from_slice(&pack_uhend3n(rel).to_le_bytes());
-                        buffer.extend_from_slice(&[sun, 0, p.motion_scale, bi.mesh]);
-                        buffer.extend_from_slice(&halo4_pack_quaternion(p.rotation, bi.scale));
-                        buffer.extend_from_slice(&halo4_pack_rgbk(colour));
+                        let mut bytes = [0u8; 16];
+                        bytes[0..4].copy_from_slice(&pack_uhend3n(rel).to_le_bytes());
+                        bytes[6] = p.motion_scale;
+                        bytes[7] = bi.mesh;
+                        bytes[8..12].copy_from_slice(&halo4_pack_quaternion(p.rotation, bi.scale));
+                        for k in 0..3 {
+                            bytes[12 + k] = tint_byte(p.tint[k]);
+                        }
+                        bytes[15] = p.ground_tint;
+                        jobs.push((bytes, lo, size));
                     }
                     if let Some(list) = bsp_out.clusters.get_mut(usize::from(*cluster)) {
                         list.push(Halo4DecoratorBlock { count: block.len() as u16, set: runtime_set as u8, byte_offset, bounds_min: lo, bounds_size: size, center: centre, radius });
                     }
                 }
+            }
+            let lights = crate::decorators::par_map(&jobs, threads, |(bytes, lo, size)| light_placement(level, lighting, b.index, lit_bsp, bytes, *lo, *size, def));
+            let mut buffer: Vec<u8> = Vec::with_capacity(jobs.len() * 16);
+            for ((bytes, _, _), (colour, sun, sampled)) in jobs.iter().zip(lights) {
+                match sampled {
+                    Some(true) => bsp_out.lit += 1,
+                    Some(false) => {
+                        bsp_out.lit += 1;
+                        bsp_out.lit_without_samples += 1;
+                    }
+                    None => {}
+                }
+                let mut bytes = *bytes;
+                bytes[4] = sun;
+                bytes[5] = 0;
+                bytes[12..16].copy_from_slice(&halo4_pack_rgbk(colour));
+                buffer.extend_from_slice(&bytes);
             }
             bsp_out.placed += built.len();
             bsp_out.buffers.push(buffer);

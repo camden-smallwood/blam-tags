@@ -30,7 +30,8 @@ use blam_sim::geometry::geometry_sampling::{SamplingOptions, level_sampling_load
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render::render_objects_static_lighting::{object_light_rays, object_lighting_inputs_load, object_lighting_traced, placement_bounding_sphere};
 use blam_sim::render::render_objects_static_lighting_odst::{odst_object_light_rays, odst_object_lighting_traced};
-use blam_sim::scenario::scenario_level_assembly_odst::{odst_level_assembly, odst_vision_mode_load};
+use blam_sim::scenario::scenario_level_assembly::AssemblyOptions;
+use blam_sim::scenario::scenario_level_assembly_odst::{odst_level_assembly, odst_level_assembly_with, odst_vision_mode_load};
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::tag_files::KitFolder;
 use blam_tags::game::GameId;
@@ -209,7 +210,20 @@ fn sc100_assembles() {
     let a = odst_level_assembly(&level, &mut kit);
     assert_eq!(a.assembly.object_lights.len(), level.objects.len());
     assert_eq!(a.visr_classes.len(), level.objects.len());
-    assert_eq!(a.assembly.decorators.bsps.iter().map(|b| b.lit).sum::<usize>(), 0);
+    // The decorators light where the BSP has a lightmap and
+    // `light_decorators` is on (`odst_decorators_light`, the game's
+    // `structure_bsp_light_decorators_from_scenario` `0x14092CAA0`).
+    // Control: with `light_decorators` off none is lit.
+    let lit: usize = a.assembly.decorators.bsps.iter().map(|b| b.lit).sum();
+    eprintln!("  decorators lit {lit}");
+    if level.bsps.iter().any(|b| b.lightmap.is_some()) {
+        assert!(lit > 0, "a lightmapped BSP lights its decorators");
+        let off = AssemblyOptions { object_lighting: false, decals: false, light_decorators: false, ..AssemblyOptions::default() };
+        let unlit = odst_level_assembly_with(&level, &mut kit, &off);
+        assert_eq!(unlit.assembly.decorators.bsps.iter().map(|b| b.lit).sum::<usize>(), 0, "light_decorators off lights none");
+        let placed = |d: &blam_sim::decorators::decorator_bake::DecoratorGroups| d.bsps.iter().flat_map(|b| &b.clusters).flatten().map(|g| usize::from(g.count)).sum::<usize>();
+        assert!(placed(&unlit.assembly.decorators) > 0, "unlit, the decorators are still placed");
+    }
     assert!(a.assembly.camera_fx.tags.iter().all(|t| t.settings.ssao.is_none() && t.settings.lightshafts.is_none()));
     let mut classes: BTreeMap<String, usize> = BTreeMap::new();
     for c in &a.visr_classes {

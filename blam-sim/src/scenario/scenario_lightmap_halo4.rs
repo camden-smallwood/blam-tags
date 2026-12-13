@@ -412,7 +412,9 @@ pub fn halo4_per_vertex_sample(t: &Halo4LightmapTexels, index: i64) -> Option<Ha
 
 /// Whether `game` is one this module reads.
 pub fn is_halo4(game: GameId) -> bool {
-    game == GameId::Halo4
+    // Halo 2 Anniversary multiplayer's lightmap validity and constants are
+    // Halo 4's (`SetLightmapCompressionConstants` A 0x1408C2F30).
+    matches!(game, GameId::Halo4 | GameId::Halo2Amp)
 }
 
 #[cfg(test)]

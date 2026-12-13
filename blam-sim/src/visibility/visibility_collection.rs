@@ -656,8 +656,11 @@ fn read_bsp_portals(
 ///   `0x180279938`, ODST `0x140919E50`, Reach `0x140839230`, Halo 4 360
 ///   `0x829CE878`) take the remembered BSP if it is still active, else the
 ///   first active BSP, and clamp the remembered cluster to its count. A
-///   fresh Halo 3 or ODST view remembers 0xFFFF, so it starts from that
-///   BSP's last cluster; a fresh Reach or Halo 4 view starts from cluster 0.
+///   fresh Halo 3, ODST or Reach view remembers 0xFFFF (Reach: the
+///   `c_world_view` constructor, MCC tag_test `sub_140839220`, X360
+///   `c_world_view::c_world_view` → `cluster_reference_invalidate`), so it
+///   starts from that BSP's last cluster; a fresh Halo 4 view starts from
+///   cluster 0 (not re-read).
 pub fn starting_cluster(
     loc: &dyn LeafLocator,
     g: &PortalGraph,
@@ -684,7 +687,7 @@ pub fn starting_cluster(
                 }
                 None => {
                     let b = first_active(g, active)?;
-                    pick(b, if family == LevelFamily::Halo3 { 0xFFFF } else { 0 })
+                    pick(b, if family == LevelFamily::Halo4 { 0 } else { 0xFFFF })
                 }
             }
         }

@@ -314,6 +314,7 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
         halo4_counts: None,
         compression_info_count: 0,
         material_bitmaps: materials.iter().map(|m| m.bitmap).collect(),
+        triangle_mapping: Vec::new(),
     };
     let geometry = LevelGeometry { source: GeometrySource::Structure, meshes };
     Ok((model, geometry, lightmap, stats))

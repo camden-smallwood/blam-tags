@@ -41,7 +41,7 @@ use crate::geometry::geometry_sampling::{SamplingOptions, level_sampling_load};
 use crate::geometry::geometry_sampling_halo4::{
     Halo4AirProbe, Halo4Sample, Halo4SampleOutcome, Halo4Sampling, halo4_air_probes, halo4_blend_air_probes, halo4_sample, halo4_sampling_load,
 };
-use crate::render::camera_fx_settings::{CameraFxSettings, camera_fx_settings_postprocess};
+use crate::render::camera_fx_settings::{CameraFxSettings, halo4_camera_fx_settings_postprocess};
 use crate::render::render_objects_static_lighting_halo4::{
     Halo4AuthoredProbe, Halo4ObjectLight, Halo4ObjectLightingContext, halo4_authored_probe_read, halo4_object_lighting, halo4_object_lighting_inputs_load,
 };
@@ -257,7 +257,10 @@ pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
         warnings: Vec::new(),
         steps: Vec::new(),
     };
-    if game != GameId::Halo4 {
+    // Halo 2 Anniversary multiplayer is Halo 4's engine: its level assembly
+    // (prefab merge, child merge, lightmaps, camera fx) is Halo 4's, instruction
+    // for instruction (`docs/scenario-preview-research/3-h2a-delta.md` §3).
+    if !matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
         out.warnings.push(format!("{game:?} is not a Halo 4 level: nothing assembled"));
         return out;
     }
@@ -519,7 +522,9 @@ fn read_camera_fx_tag(
     let i = match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => {
             let (mut settings, _) = CameraFxSettings::decode_root(t.root(), game);
-            let done = camera_fx_settings_postprocess(&mut settings);
+            // Halo 4's own postprocess (H2AMP's is the same): a `fixed2!`
+            // tag's brightness is stored shifted, not raw.
+            let done = halo4_camera_fx_settings_postprocess(&mut settings);
             out.tags.push(CameraFxTag { tag: r.clone(), settings, filled: done.filled });
             Some(out.tags.len() - 1)
         }

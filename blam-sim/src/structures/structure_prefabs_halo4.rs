@@ -319,7 +319,7 @@ fn instance_flag_bits(field: Option<blam_tags::TagField<'_>>) -> [Option<u32>; 4
 /// An instance's flags by option name, from bits.
 fn flags_by_name(options: &[Option<u32>; 4], bits: u16) -> InstanceFlagsByName {
     let set = |k: usize| options[k].is_some_and(|i| (bits >> i) & 1 == 1);
-    InstanceFlagsByName { not_for_render: set(0), render_only: set(1), collidable: set(2), not_in_lightprobes: set(3) }
+    InstanceFlagsByName { not_for_render: set(0), render_only: set(1), collidable: set(2), not_in_lightprobes: set(3), ..InstanceFlagsByName::default() }
 }
 
 /// A prefab BSP read once: its model, its instance elements' extras, mesh

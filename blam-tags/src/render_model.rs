@@ -820,6 +820,11 @@ pub struct RenderVertex {
     pub lightmap_texcoord: RealPoint2d,
     /// `raw_vertex.vertex color` — per-vertex baked color (sky meshes).
     pub vert_color: RealVector3d,
+    /// `raw_vertex.texcoord1`, the second UV (Halo 4 and H2AMP), decompressed
+    /// by the mesh's UV bounds as `texcoord` is: the vertex shader runs
+    /// `DecompressTexcoord` on both (`deform.fxh`). Zero where the raw vertex
+    /// has none.
+    pub texcoord1: RealPoint2d,
 }
 
 /// One subpart's range within a [`RenderMesh`].
@@ -1134,6 +1139,7 @@ impl RenderModel {
                         node_weights,
                         lightmap_texcoord: RealPoint2d { x: 0.0, y: 0.0 },
                         vert_color: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
+                        texcoord1: RealPoint2d::ZERO,
                     }
                 })
                 .collect();
@@ -1783,6 +1789,7 @@ fn read_h2_render_vertex(v: &TagStruct<'_>) -> RenderVertex {
         node_weights: [1.0, 0.0, 0.0, 0.0],
         lightmap_texcoord: RealPoint2d { x: 0.0, y: 0.0 },
         vert_color: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
+        texcoord1: RealPoint2d::ZERO,
     }
 }
 
@@ -2111,6 +2118,7 @@ fn read_gbxmodel_render_vertex(v: &TagStruct<'_>, uv_scale: [f32; 2]) -> RenderV
         node_weights: [1.0, 0.0, 0.0, 0.0],
         lightmap_texcoord: RealPoint2d { x: 0.0, y: 0.0 },
         vert_color: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
+        texcoord1: RealPoint2d::ZERO,
     }
 }
 
@@ -3087,6 +3095,7 @@ struct VertexFields {
     texcoord: Option<usize>,
     lightmap_texcoord: Option<usize>,
     vertex_color: Option<usize>,
+    texcoord1: Option<usize>,
     node_indices: Option<usize>,
     node_weights: Option<usize>,
 }
@@ -3106,6 +3115,7 @@ impl VertexFields {
                 texcoord: at("texcoord"),
                 lightmap_texcoord: at("lightmap texcoord"),
                 vertex_color: at("vertex color"),
+                texcoord1: at("texcoord1"),
                 node_indices: at("node indices"),
                 node_weights: at("node weights"),
             };
@@ -3131,6 +3141,7 @@ impl VertexFields {
             texcoord: point2(self.texcoord),
             lightmap_texcoord: point2(self.lightmap_texcoord),
             vertex_color: point3(self.vertex_color),
+            texcoord1: self.texcoord1.map(|index| point2(Some(index))),
             node_indices: field(self.node_indices),
             node_weights: field(self.node_weights),
         };
@@ -3147,6 +3158,8 @@ struct VertexRead<'a> {
     texcoord: crate::math::RealPoint2d,
     lightmap_texcoord: crate::math::RealPoint2d,
     vertex_color: crate::math::RealPoint3d,
+    /// `None` where the raw vertex has no `texcoord1` field.
+    texcoord1: Option<crate::math::RealPoint2d>,
     node_indices: Option<TagField<'a>>,
     node_weights: Option<TagField<'a>>,
 }
@@ -3167,6 +3180,7 @@ fn decode_render_vertex(
         texcoord: v.read_point2d("texcoord"),
         lightmap_texcoord: v.read_point2d("lightmap texcoord"),
         vertex_color: v.read_point3d("vertex color"),
+        texcoord1: v.field("texcoord1").map(|_| v.read_point2d("texcoord1")),
         node_indices: v.field("node indices"),
         node_weights: v.field("node weights"),
     };
@@ -3181,6 +3195,7 @@ fn decode_vertex_read(read: VertexRead<'_>, bounds: &CompressionBounds, rigid_no
     let texcoord = bounds.decompress_texcoord(read.texcoord);
     let lightmap_texcoord = read.lightmap_texcoord;
     let vert_color = read.vertex_color.as_vector();
+    let texcoord1 = read.texcoord1.map_or(RealPoint2d::ZERO, |uv| bounds.decompress_texcoord(uv));
 
     let mut node_indices = [0u8; 4];
     let mut node_weights = [0f32; 4];
@@ -3225,6 +3240,7 @@ fn decode_vertex_read(read: VertexRead<'_>, bounds: &CompressionBounds, rigid_no
         node_weights,
         lightmap_texcoord,
         vert_color,
+        texcoord1,
     }
 }
 

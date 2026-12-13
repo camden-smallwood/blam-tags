@@ -197,6 +197,15 @@ pub fn halo4_atmosphere_fog_postprocess(d: &mut Halo4AtmosphereFog) {
         d.flags.ceiling = false;
         d.ceiling.thickness = 0.0;
     }
+    // The fog light (MCC H2AMP Sapien `sub_140C07380`, the `fogg`
+    // postprocess): a clear `Fog Light Enabled` zeroes `tint color
+    // intensity`, then `tint ×= intensity`. The blend adds this premultiplied
+    // tint, and the floating-shadow branch uses the intensity itself.
+    if !d.flags.fog_light {
+        d.fog_light.intensity = 0.0;
+    }
+    let k = d.fog_light.intensity;
+    d.fog_light.tint = d.fog_light.tint.map(|c| c * k);
 }
 
 /// `sample_atmosphere`'s weights (1-h4 §5.1) as `(palette index, w)`: no
@@ -311,19 +320,26 @@ pub fn halo4_atmosphere_blend(settings: &[(&Halo4AtmosphereFog, f32)], camera_z:
     out.distance_bias = settings.iter().map(|(d, w)| d.distance_bias * w).sum::<f32>() / total_w;
     let mut light = Halo4FogLightBlend::default();
     let mut any = false;
+    // MCC H2AMP Sapien `sub_140C07A80` (`halo2a_tag_test` `sub_140884A30`,
+    // called from `AccumFog`; the research reads Halo 4's M 0x140886F70 as
+    // identical): `AccumFog` weighs the fog light by `w` only when `tint
+    // color intensity` > 0. The colour is the `tint color`, which the
+    // postprocess has already multiplied by the intensity
+    // ([`halo4_atmosphere_fog_postprocess`]). From the floating shadow it is
+    // `intensity × the BSP's sun colour`, with no tint.
     for (d, w) in settings {
-        if !d.flags.fog_light {
+        let l = &d.fog_light;
+        if !d.flags.fog_light || l.intensity <= 0.0 {
             continue;
         }
         any = true;
-        let l = &d.fog_light;
         let r = (l.angular_radius / 180.0).clamp(0.0, 1.0);
         let length = 1.0 - 0.9 * (std::f32::consts::PI * r).cos();
         let (u, colour) = match (d.flags.fog_light_from_floating_shadow, sun) {
-            (true, Some((dir, intensity))) => ([-dir[0], -dir[1], -dir[2]], [intensity[0] * l.tint[0], intensity[1] * l.tint[1], intensity[2] * l.tint[2]]),
+            (true, Some((dir, sun_colour))) => ([-dir[0], -dir[1], -dir[2]], sun_colour.map(|c| c * l.intensity)),
             _ => {
                 let (p, y) = (l.pitch.to_radians(), l.yaw.to_radians());
-                ([p.cos() * y.cos(), p.cos() * y.sin(), p.sin()], l.tint.map(|c| c * l.intensity))
+                ([p.cos() * y.cos(), p.cos() * y.sin(), p.sin()], l.tint)
             }
         };
         for k in 0..3 {
@@ -681,6 +697,39 @@ mod tests {
         assert!(t.ground[255] < t.ground[0]);
         // Control: without the normalise's 1/Σw the first entry would be 2.
         assert!((t.ground[0] - 2.0).abs() > 0.5);
+    }
+
+    /// ca_zanzibar's `ca_zan_fog`: fog light tint (0.825, 0.709, 0.498) at
+    /// `tint color intensity` 200. MCC's postprocess (H2AMP Sapien
+    /// `sub_140C07380`) multiplies the tint by the intensity at load, and the
+    /// blend (`sub_140C07A80`) adds that tint. With the floating shadow, the
+    /// colour is intensity × the sun's colour, with no tint. Controls:
+    /// intensity 0 drops the fog light (`AccumFog` weighs it by `w ·
+    /// (intensity > 0)`), and a clear `Fog Light Enabled` zeroes the
+    /// intensity at load.
+    #[test]
+    fn the_fog_light_colour_is_the_tint() {
+        let mut d = fog(0.5, 0.0, 10.0);
+        d.flags.fog_light = true;
+        d.fog_light = Halo4FogLight { pitch: 20.0, yaw: 132.0, angular_radius: 90.0, tint: [0.825, 0.709, 0.498], intensity: 200.0, angular_falloff_steepness: 2.0, distance_falloff_steepness: 100.0, nearby_cutoff_percentage: 0.75 };
+        let mut disabled = d.clone();
+        disabled.flags.fog_light = false;
+        halo4_atmosphere_fog_postprocess(&mut disabled);
+        assert_eq!(disabled.fog_light.intensity, 0.0, "a clear flag zeroes the intensity");
+        halo4_atmosphere_fog_postprocess(&mut d);
+        let light = halo4_atmosphere_blend(&[(&d, 1.0)], 0.0, None).fog_light.expect("fog light");
+        for (got, want) in light.colour.iter().zip([0.825 * 200.0, 0.709 * 200.0, 0.498 * 200.0]) {
+            assert!((got - want).abs() < 1e-3, "{:?}", light.colour);
+        }
+        let mut shadowed = d.clone();
+        shadowed.flags.fog_light_from_floating_shadow = true;
+        let sun = Some(([0.0, 0.0, -1.0], [2.0, 1.0, 0.5]));
+        let light = halo4_atmosphere_blend(&[(&shadowed, 1.0)], 0.0, sun).fog_light.expect("fog light");
+        assert_eq!(light.colour, [400.0, 200.0, 100.0]);
+        assert_eq!(light.direction[2], 1.0, "towards the sun, at length 1 for a 90° radius");
+        let mut off = d;
+        off.fog_light.intensity = 0.0;
+        assert!(halo4_atmosphere_blend(&[(&off, 1.0)], 0.0, None).fog_light.is_none());
     }
 
     #[test]

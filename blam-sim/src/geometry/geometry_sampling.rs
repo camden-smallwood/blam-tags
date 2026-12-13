@@ -399,6 +399,31 @@ pub fn unpack_surface_triangle_mapping(dword: u32) -> (u32, u16) {
     (dword >> 12, if section == 0xFFF { 0xFFFF } else { section })
 }
 
+/// Reach's remap of surface-to-triangle mappings onto the lightmap's
+/// imported geometry (`reach_tag_test` `0x14016D900`, called by
+/// `structure_bsp_connect_to_scenario_resources_locked` `0x140128A20` before
+/// the decorators are built): when the BSP's lightmap matches the structure's
+/// import checksum, has a `per mesh triangle mapping` and is not marked
+/// remapped, each mapping's triangle `t = (last + 1)/3 − 1` (unsigned) of
+/// mesh `m` becomes `last = 3·table[m][t] + 2`, the section kept; a mesh or
+/// triangle past the table is left alone ("lightmapper: invalid triangle
+/// index"). The imported geometry reorders each mesh's triangles, and the
+/// sampler reads its triangles (`scenario_structure_bsp_get_render_geometry`
+/// `0x14016D710`), so an unmapped `last` lands on another triangle.
+/// `mesh_of(section)` is the mesh a mapping's triangle belongs to. Returns
+/// how many mappings changed.
+pub fn remap_surface_triangles(mapping: &mut SurfaceMapping, mesh_of: impl Fn(u16) -> Option<usize>, table: &[Vec<u32>]) -> usize {
+    let mut changed = 0;
+    for (last, section) in &mut mapping.mappings {
+        let Some(mesh) = mesh_of(*section).and_then(|m| table.get(m)) else { continue };
+        let Some(t) = (last.wrapping_add(1) / 3).checked_sub(1) else { continue };
+        let Some(&imported) = mesh.get(t as usize) else { continue };
+        *last = imported.wrapping_mul(3).wrapping_add(2);
+        changed += 1;
+    }
+    changed
+}
+
 impl SurfaceMapping {
     /// From `s`'s surfaces block (the large one when the collision is in the
     /// large layout) and its mapping block.
@@ -625,7 +650,7 @@ pub fn level_sampling_load(p: &mut dyn TagProvider, level: &Level, options: Samp
         let root = sbsp.root();
         let large = level.collision.bsp(loaded.index).is_some_and(|c| c.structure.layout() == CollisionLayout::Large);
         let structure = SurfaceMapping::read(&root, "structure surfaces", "large structure surfaces", "structure surface to triangle mapping", large);
-        let definitions = root
+        let definitions: Vec<InstanceDefinitionSampling> = root
             .field_path("resource interface/raw_resources[0]/raw_items/instanced geometries definitions")
             .and_then(|f| f.as_block())
             .map(|b| {
@@ -637,6 +662,25 @@ pub fn level_sampling_load(p: &mut dyn TagProvider, level: &Level, options: Samp
                     .collect()
             })
             .unwrap_or_default();
+        // Reach, Halo 4 and H2AMP: onto the lightmap's imported geometry, as
+        // the BSP's connect remaps them ([`remap_surface_triangles`]; Halo 4
+        // `halo4_tag_test` `0x14018EFF0` and H2AMP `halo2a_tag_test`
+        // `0x14018A610` remap the structure's mappings only, Reach the
+        // instance definitions' too).
+        let (mut structure, mut definitions) = (structure, definitions);
+        let game = level.scenario.game;
+        if matches!(game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
+            && let Some(lightmap) = loaded.lightmap.as_ref().filter(|l| l.import_checksum == loaded.structure.import_checksum && !l.triangle_mapping.is_empty())
+            && !root.read_flag_names("flags").unwrap_or_default().iter().any(|(bit, _)| *bit == 1)
+        {
+            let clusters = &loaded.structure.clusters;
+            remap_surface_triangles(&mut structure, |section| clusters.get(usize::from(section)).and_then(|c| c.mesh).map(usize::from), &lightmap.triangle_mapping);
+            if game == GameId::HaloReach {
+                for (d, info) in definitions.iter_mut().zip(&loaded.structure.definitions) {
+                    remap_surface_triangles(&mut d.mapping, |_| info.mesh.map(usize::from), &lightmap.triangle_mapping);
+                }
+            }
+        }
         let collision_materials = root
             .field("collision materials")
             .and_then(|f| f.as_block())

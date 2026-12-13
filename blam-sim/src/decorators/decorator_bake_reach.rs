@@ -10,9 +10,12 @@
 //! - Placement adjust: `s_decorator_placement::adjust` M `0x1403542F0`.
 //! - Instance bytes: the UHenD3N position M `0x140410840`, quaternion bytes M
 //!   `0x140124B00`, tint M `0x140410340`.
-//! - Light: `structure_bsp_light_decorators_from_scenario` →
-//!   `light_placement` (M `0x1407FC790` not decompiled; X `0x82797D00`;
-//!   2-reach §5.2), through Reach's dual-vMF sampler.
+//! - Light: `structure_bsp_light_decorators_from_scenario` (`reach_tag_test`
+//!   `0x1407FC790`, Sapien `0x140B1C6F0`) → `light_placement`
+//!   (`reach_tag_test` `0x1407FA960`, Sapien `0x140B1A8C0`, the same 713
+//!   instructions; read from the disassembly, neither decompiles; X
+//!   `0x82797D00`), through Reach's dual-vMF sampler and its SH9 conversion
+//!   (Sapien `0x140B79B20`).
 //!
 //! Halo 3's bake ([`super::decorator_bake`], from Ares `decorators/` and
 //! tool) groups and packs differently: Reach builds an x/y/z grid of blocks
@@ -30,10 +33,10 @@ use blam_tags::geometry::read_compression_bounds_at_path;
 use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 use crate::decorators::decorator_bake::{GROUND_RAYS, HANGING_RAYS};
-use crate::geometry::geometry_sampling::{LevelSampling, normalize3, quaternion_basis, read_tag};
-use crate::geometry::geometry_sampling_reach::{ReachSampleOutcome, ReachSampling, reach_sample, reach_sky_sample};
+use crate::geometry::geometry_sampling::{LevelSampling, quaternion_basis, read_tag};
+use crate::geometry::geometry_sampling_reach::{ReachSampleOutcome, ReachSampling, reach_sample};
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_lightmap_reach::{SKY_ANALYTICAL_LIGHT, VmfTerms, dual_vmf_diffuse};
+use crate::scenario::scenario_lightmap_reach::{SKY_ANALYTICAL_LIGHT, VmfTerms};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
@@ -486,16 +489,27 @@ fn block_sphere(members: &[&Built], model_r: f32) -> ([f32; 3], f32) {
     (center, radius)
 }
 
-/// What [`reach_decorator_bake`] lights with; `None` leaves the unlit tint.
+/// What [`reach_decorator_bake`] lights with.
 pub struct ReachDecoratorLighting<'a> {
     pub mappings: &'a LevelSampling,
     pub sampling: &'a ReachSampling,
+    /// `light_decorators` (on by default): off, every placement takes the
+    /// unlit path, as a BSP without a lightmap does.
+    pub light: bool,
 }
 
 /// The decorators of every active BSP in index order: a placement claimed by
 /// an earlier BSP joins a later one only when that BSP's `cloned bsp flags`
 /// name the first (M `0x140125FD0`, "duplicated in [BSP, cluster]").
+/// `lighting` `None` lights every placement on the unlit path against the
+/// game's built-in sky ("render: skies are missing", Sapien `0x140B7BD50`).
 pub fn reach_decorator_bake(level: &Level, inputs: &ReachDecoratorInputs, lighting: Option<&ReachDecoratorLighting<'_>>) -> ReachDecorators {
+    reach_decorator_bake_threads(level, inputs, lighting, 0)
+}
+
+/// [`reach_decorator_bake`] lighting on `threads` threads (0: the
+/// machine's parallelism; the result is the same for any count).
+pub fn reach_decorator_bake_threads(level: &Level, inputs: &ReachDecoratorInputs, lighting: Option<&ReachDecoratorLighting<'_>>, threads: usize) -> ReachDecorators {
     let mut out = ReachDecorators { definitions: inputs.sets.iter().map(|s| s.definition.clone()).collect(), ..ReachDecorators::default() };
     let mut claimed: Vec<Vec<Option<BspIndex>>> = inputs.sets.iter().map(|s| vec![None; s.placements.len()]).collect();
     for loaded in &level.bsps {
@@ -507,6 +521,10 @@ pub fn reach_decorator_bake(level: &Level, inputs: &ReachDecoratorInputs, lighti
             collision.and_then(|c| c.structure.bsp3d_test_point(RealPoint3d { x: q[0], y: q[1], z: q[2] }).and_then(|leaf| c.cluster_of_leaf(leaf)))
         };
         let cloned = inputs.cloned_bsp_flags.get(usize::from(bsp)).copied().unwrap_or(0);
+        // Lit with rays only with `light_decorators` and a lightmap loaded
+        // for this BSP (Sapien `qword_14557A9F8[bsp]`); otherwise the unlit
+        // path.
+        let lit = lighting.is_some_and(|l| l.light) && loaded.lightmap.is_some();
         for (si, set) in inputs.sets.iter().enumerate() {
             let Some(def) = set.definition.as_ref() else { continue };
             // `max` first keeps a NaN size reading as 0.5, as `max(..).min(..)` did.
@@ -624,10 +642,12 @@ pub fn reach_decorator_bake(level: &Level, inputs: &ReachDecoratorInputs, lighti
             }
             // Instances, in placement order into their blocks.
             let mut buffer = vec![0u8; 16 * built.len()];
+            let mut slots: Vec<(usize, usize, usize)> = Vec::with_capacity(built.len());
             for x in &built {
                 let p = &set.placements[x.placement];
                 let block = &mut result.clusters[x.cluster][x.block];
                 let at = (block.byte_offset + 16 * u32::from(block.count)) as usize;
+                slots.push((at, x.cluster, x.block));
                 block.count += 1;
                 let t = [0, 1, 2].map(|k| (x.position[k] - block.bounds_min[k]) / block.bounds_size[k]);
                 let bytes = &mut buffer[at..at + 16];
@@ -639,10 +659,20 @@ pub fn reach_decorator_bake(level: &Level, inputs: &ReachDecoratorInputs, lighti
                     bytes[12 + k] = tint_byte(p.tint[k]);
                 }
                 bytes[15] = p.ground_tint;
-                if let Some(l) = lighting {
-                    let (rgbe, sun, from_sky) = light_placement(level, l, def, x.position, p.rotation, x.scale, [bytes[12], bytes[13], bytes[14], bytes[15]], bsp);
-                    bytes[12..16].copy_from_slice(&rgbe);
-                    bytes[4] = sun;
+            }
+            // The light, from each instance's packed bytes (the game lights
+            // the built blocks), placements in parallel.
+            let blocks = &result.clusters;
+            let packed = &buffer;
+            let lights = crate::decorators::par_map(&slots, threads, |&(at, c, b)| {
+                let bytes: &[u8; 16] = packed[at..at + 16].try_into().expect("16 bytes");
+                let block = &blocks[c][b];
+                light_placement(level, lighting, lit, def, bytes, block.bounds_min, block.bounds_size)
+            });
+            for (&(at, _, _), (rgbe, sun, from_sky)) in slots.iter().zip(lights) {
+                buffer[at + 12..at + 16].copy_from_slice(&rgbe);
+                buffer[at + 4] = sun;
+                if lit {
                     result.lit += 1;
                     result.lit_from_sky += usize::from(from_sky);
                 }
@@ -655,106 +685,390 @@ pub fn reach_decorator_bake(level: &Level, inputs: &ReachDecoratorInputs, lighti
     out
 }
 
-/// The quarter-stop encoding of a lit colour against its tint (2-reach §5.2
-/// step 7): `k = floor(4·log2(max(final) / max(max(tint'), 0.01))) + 1`
-/// `[inferred: Halo 3's floor + 1, the 360 body was summarised]`; rgb =
-/// `clamp(final·255 / 2^(k/4))`, a = `clamp(k + 127)`. The shader reads
-/// `rgb/255 · 2^(a/4 − 31.75)`.
-pub fn encode_decorator_light(final_colour: [f32; 3], tint: [f32; 3]) -> [u8; 4] {
-    let m = final_colour[0].max(final_colour[1]).max(final_colour[2]);
-    let t = tint[0].max(tint[1]).max(tint[2]).max(0.01);
-    if m <= 1e-32 {
-        return [0, 0, 0, 127];
-    }
-    let k = (4.0 * (m / t).log2()).floor() + 1.0;
-    let scale = 255.0 / 2f32.powf(k / 4.0);
-    let ch = |v: f32| (v * scale).clamp(0.0, 255.0) as u8;
-    [ch(final_colour[0]), ch(final_colour[1]), ch(final_colour[2]), (k + 127.0).clamp(0.0, 255.0) as u8]
+// ---------------------------------------------------------------- light
+
+/// The game's float-to-int store of a byte (`cvttss2si`, low byte kept): no
+/// clamp; out of the int range (and NaN) the conversion's 0x80000000, so 0.
+fn truncated_byte(x: f32) -> u8 {
+    if x.is_nan() || !(-2_147_483_648.0..2_147_483_648.0).contains(&x) { 0 } else { x as i32 as u8 }
 }
 
-/// `light_placement` (X `0x82797D00`; 2-reach §5.2): ten rays from the set's
-/// pattern (Halo 3's two tables `[inferred: the Reach tables were not
-/// compared]`), each hit weighted `1 / (distance + max(0.3·r, 1e-4))`; the
-/// light is the hits' dual-vMF diffuse at the weighted mean normal
-/// (`[inferred]`: the game converts each sample to SH and evaluates the sum;
-/// the evaluation is linear, so the sum of the evaluations is the same up to
-/// the conversion), the sun mask the weighted mean of the hits whose light is
-/// the sky's; no hit takes the BSP's default sky with normal up. The ground
-/// colour is the hits' weighted albedo (each sample's diffuse colour, as
-/// `ReachSample::albedo` reads it), the sky's stand-in adding none
-/// `[inferred: the game adds the failed sample's colour, which it clears]`.
-/// Returns RGBE, the sun byte, and whether the sky stood in.
-#[allow(clippy::too_many_arguments)]
+/// `maxss a, b`: `a` when it is greater, else `b` (so a NaN `a` gives `b`).
+fn maxss(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// The largest of three as the light's code takes it: `max(g, b)`, then `r`
+/// when greater.
+fn max3(c: [f32; 3]) -> f32 {
+    let m = maxss(c[1], c[2]);
+    if c[0] > m { c[0] } else { m }
+}
+
+/// The exponent `frexp` gives a positive normal double (`x = m·2^e`, `m` in
+/// `[0.5, 1)`).
+fn frexp_exponent(x: f64) -> i32 {
+    let bits = x.to_bits();
+    let e = ((bits >> 52) & 0x7FF) as i32;
+    if e == 0 {
+        // Subnormal: scale into the normal range first.
+        return frexp_exponent(x * 2f64.powi(54)) - 54;
+    }
+    e - 1022
+}
+
+/// The quarter-stop encoding of a lit colour against its tinted colour
+/// (Reach Sapien `0x140B1A8C0` tail, from the disassembly): `ratio =
+/// max(final) / max(max(tinted), 0.01)`; at or below 1e-32 all four bytes
+/// are 0. Otherwise `e` = `frexp(ratio)`'s exponent, `v = 2^e·2^−¼` and `k =
+/// 4e`, then while `v > ratio`, `v ·= 2^−¼` and `k −= 1` (so `k =
+/// floor(4·log2 ratio) + 1`); rgb = `trunc(clamp(final·255 / 2^(k/4), 0,
+/// 255))`, a = `trunc(clamp(k + 127, 0, 255))`. The shader reads `rgb/255 ·
+/// 2^(a/4 − 31.75)`.
+pub fn encode_decorator_light(final_colour: [f32; 3], tinted: [f32; 3]) -> [u8; 4] {
+    let ratio = max3(final_colour) / maxss(max3(tinted), 0.01);
+    if f64::from(ratio).partial_cmp(&1e-32) != Some(std::cmp::Ordering::Greater) {
+        return [0; 4];
+    }
+    let e = frexp_exponent(f64::from(ratio));
+    let mut v = if e == 2 { 4.0 } else { 2f32.powf(e as f32) };
+    let step = 0.5f32.powf(0.25);
+    let mut k = 4 * e;
+    v *= step;
+    while v > ratio {
+        v *= step;
+        k -= 1;
+    }
+    let scale = 255.0 / 2f32.powf(k as f32 * 0.25);
+    let ch = |x: f32| {
+        let y = (x * scale).max(0.0);
+        (if 255.0 > y { y } else { 255.0 }) as i32 as u8
+    };
+    let a = ((k + 127) as f32).max(0.0);
+    [ch(final_colour[0]), ch(final_colour[1]), ch(final_colour[2]), (if 255.0 > a { a } else { 255.0 }) as i32 as u8]
+}
+
+/// A tint byte back to linear (Sapien `0x14050D860`): `pow(clamp(b/255, 0,
+/// 1), 2.2)`.
+fn tint_linear(b: u8) -> f32 {
+    let x = (f32::from(b) / 255.0).max(0.0);
+    (if x >= 1.0 { 1.0 } else { x }).powf(2.2)
+}
+
+/// A vMF lobe's bandwidth as its sharpness (Sapien `0x140B7A0F0`):
+/// `pow(56.976875 − 56·clamp(b, 0, 1), −0.93375814)·55.384312 − 0.81427675`.
+fn vmf_sharpness(bandwidth: f32) -> f32 {
+    let b = if bandwidth.max(0.0) >= 1.0 {
+        1.0
+    } else if bandwidth > 0.0 {
+        bandwidth
+    } else {
+        0.0
+    };
+    (56.976_875 - b * 56.0).powf(-0.933_758_14) * 55.384_31 - 0.814_276_75
+}
+
+/// The three zonal-harmonic normalisations (Sapien `0x14002D770`,
+/// `0x14002D7C0`): `0.5/√π·√(4π)`, `√(3/π)·√(4π/3)·0.5`, `√(5/π)·√(4π/5)·0.5`
+/// (each 1 up to rounding), computed as the game does in floats.
+fn vmf_czh() -> [f32; 3] {
+    let s = [12.566_371f32.sqrt(), 4.188_790_3f32.sqrt(), 2.513_274_2f32.sqrt()];
+    [(0.5 / std::f32::consts::PI.sqrt()) * s[0], (0.954_929_65f32.sqrt() * s[1]) * 0.5, (1.591_549_4f32.sqrt() * s[2]) * 0.5]
+}
+
+/// A vMF lobe of sharpness `k` as order-3 zonal harmonics (Sapien
+/// `0x140B7A170`): `[C0, (coth(k)·k − 1)·C1/k, ((k² + 3) − 3k·coth(k))·C2/k²]`,
+/// the last two zero when `e^{2k} − 1` is within 1e-15 of 0, `coth` 1 when
+/// it overflows; bands 1 and 2 are then capped at band 0.
+fn vmf_zonal(k: f32) -> [f32; 3] {
+    let c = vmf_czh();
+    let e = (k + k).exp();
+    let x = e - 1.0;
+    let coth = if x.is_finite() {
+        if f64::from(x).abs() <= 1e-15 { f32::MAX } else { (e + 1.0) / x }
+    } else {
+        1.0
+    };
+    let (c1, c2) = if coth == f32::MAX {
+        (0.0, 0.0)
+    } else {
+        let v12 = (k * 3.0) * coth;
+        ((((coth * k) - 1.0) * c[1]) / k, ((((k * k) + 3.0) - v12) * c[2]) / (k * k))
+    };
+    [c[0], if c1 <= c[0] { c1 } else { c[0] }, if c2 <= c[0] { c2 } else { c[0] }]
+}
+
+/// The order-3 basis at a direction (Sapien `0x1408BEE50`).
+fn sh9_basis(d: [f32; 3]) -> [f32; 9] {
+    let (x, y, z) = (d[0], d[1], d[2]);
+    let v8 = 1.0 / std::f32::consts::PI.sqrt();
+    let v9 = 3f32.sqrt() * v8;
+    let v10 = 15f32.sqrt();
+    [
+        v8 * 0.5,
+        (v9 * y) * -0.5,
+        (v9 * z) * 0.5,
+        (v9 * x) * -0.5,
+        ((y * x) * (v10 * v8)) * 0.5,
+        (((v10 * v8) * y) * z) * -0.5,
+        ((5f32.sqrt() * (((z * z) * 3.0) - 1.0)) * v8) * 0.25,
+        ((z * x) * (v10 * v8)) * -0.5,
+        ((((x * x) - (y * y)) * v10) * v8) * 0.25,
+    ]
+}
+
+/// A sample's dual vMF as nine SH terms a channel (Sapien `0x140B79B20`, from
+/// the disassembly; the decorator light passes the third, analytical lobe
+/// off): lobe 0 (direction `t[0]`, colour `t[1]`, bandwidth `t[1][3]`) and
+/// lobe 1 (isotropic: only the constant basis term; colour `t[3]`,
+/// bandwidth `t[3][3]`), each band scaled by its lobe's zonal harmonics.
+pub fn dual_vmf_to_sh9(t: &VmfTerms) -> [[f32; 9]; 3] {
+    let z0 = vmf_zonal(vmf_sharpness(t[1][3]));
+    let z1 = vmf_zonal(vmf_sharpness(t[3][3]));
+    let y0 = sh9_basis([t[0][0], t[0][1], t[0][2]]);
+    let mut out = [[0.0f32; 9]; 3];
+    for idx in 0..9 {
+        let band = if idx == 0 { 0 } else if idx < 4 { 1 } else { 2 };
+        let a = z0[band] * y0[idx];
+        let b = z1[band] * if idx == 0 { y0[0] } else { 0.0 };
+        for c in 0..3 {
+            out[c][idx] = a * t[1][c] + b * t[3][c];
+        }
+    }
+    out
+}
+
+/// Nine SH terms evaluated with the clamped-cosine convolution (Sapien
+/// `0x1408BE4C0`).
+fn sh9_evaluate(n: [f32; 3], sh: &[f32; 9]) -> f32 {
+    let (x, y, z) = (n[0], n[1], n[2]);
+    let quadratic = ((y * x) * sh[4] - (z * y) * sh[5]) - (z * x) * sh[7];
+    let linear = (z * sh[2]) - ((y * sh[1]) + (x * sh[3]));
+    ((quadratic * 0.273_136_9 + (linear * 0.325_735_23 + sh[0] * 0.282_095)) + ((((z * 3.0) * z) - 1.0) * sh[6]) * 0.078_847_97)
+        + (((x * x) - (y * y)) * sh[8]) * 0.136_568_46
+}
+
+/// Normalised unless shorter than 1e-4 (Sapien `0x140093E80`).
+fn normalize_or_keep(v: [f32; 3]) -> [f32; 3] {
+    let len = ((v[0] * v[0]) + (v[1] * v[1]) + (v[2] * v[2])).sqrt();
+    if len.abs() < 1e-4 {
+        return v;
+    }
+    let inv = 1.0 / len;
+    v.map(|c| c * inv)
+}
+
+/// The game's built-in sky when the scenario has none (Sapien
+/// `0x140B7BD50`, `xmmword_1421BC69C`..`6EC`): its default dual vMF, then the
+/// sun's direction and intensity.
+const MISSING_SKY: [f32; 22] = [
+    -0.045_971_25,
+    -0.256_160_5,
+    0.965_541_5,
+    1.0,
+    1.754_306,
+    1.543_852,
+    2.033_247,
+    0.294_311_2,
+    -0.174_406_5,
+    -0.984_354_4,
+    0.025_110_66,
+    1.0,
+    0.289_907,
+    0.122_186_8,
+    0.0,
+    0.996_935_4,
+    -0.122_787_8,
+    -0.696_364_3,
+    // 0x3F3504F4: one ulp above `FRAC_1_SQRT_2`, as the binary holds it.
+    f32::from_bits(0x3F35_04F4),
+    4.659_558,
+    3.947_189,
+    3.600_812,
+];
+
+/// The unlit light (Sapien `0x140B7A350` over the sky's 22 reals, the
+/// default dual vMF then the sun): `((a7·a[4..6] + a[12..14]) +
+/// a11²·a[19..21]) / π`, and the sun byte's value `a[11]`. The sky is the
+/// level's sky object's render model (`0x140B7C060`), else scenario sky 0's
+/// (`0x140B7BD50`): sky 0's render model either way.
+fn unlit_sky(lighting: Option<&ReachDecoratorLighting<'_>>) -> ([f32; 3], f32) {
+    let a: [f32; 22] = match lighting.and_then(|l| l.sampling.skies.first()) {
+        None => MISSING_SKY,
+        Some(sky) => match sky.dual_vmf {
+            None => MISSING_SKY,
+            Some(t) => {
+                let mut a = [0.0f32; 22];
+                for k in 0..16 {
+                    a[k] = t[k / 4][k % 4];
+                }
+                if let Some((dir, intensity)) = sky.sun {
+                    a[16..19].copy_from_slice(&dir);
+                    a[19..22].copy_from_slice(&intensity);
+                }
+                a
+            }
+        },
+    };
+    let inv_pi = 0.318_309_87f32;
+    let s = a[11] * a[11];
+    ([0, 1, 2].map(|c| (((a[7] * a[4 + c]) + a[12 + c]) + (s * a[19 + c])) * inv_pi), a[11])
+}
+
+/// What the game's sample buffer holds after one sampler call (Sapien
+/// `0x14052A320`): a success's light and surface; after a miss the cleared
+/// buffer (zero normal and albedo); after a hit on a BSP without a lightmap
+/// (outcome 4) normal (0, 0, 1) and albedo (1, 1, 1).
+#[derive(Debug, Clone, Copy, Default)]
+struct SampleBuffer {
+    ok: bool,
+    terms: VmfTerms,
+    point: [f32; 3],
+    normal: [f32; 3],
+    albedo: [f32; 3],
+    sun: f32,
+    analytical: i32,
+}
+
+fn sample_buffer(level: &Level, l: &ReachDecoratorLighting<'_>, start: [f32; 3], v: [f32; 3]) -> SampleBuffer {
+    let (outcome, s) =
+        reach_sample(level, l.mappings, l.sampling, RealPoint3d { x: start[0], y: start[1], z: start[2] }, RealVector3d { i: v[0], j: v[1], k: v[2] });
+    match (outcome, s) {
+        (ReachSampleOutcome::Success, Some(h)) => SampleBuffer {
+            ok: true,
+            terms: h.terms,
+            point: [h.point.x, h.point.y, h.point.z],
+            normal: h.normal,
+            albedo: h.albedo,
+            sun: h.sun,
+            analytical: h.analytical_light_index,
+        },
+        (ReachSampleOutcome::NoLightmapForBsp, _) => SampleBuffer { normal: [0.0, 0.0, 1.0], albedo: [1.0; 3], ..SampleBuffer::default() },
+        _ => SampleBuffer::default(),
+    }
+}
+
+/// `light_placement` (Reach Sapien `0x140B1A8C0` = `reach_tag_test`
+/// `0x1407FA960`; neither decompiles, read from the disassembly) on a packed
+/// placement: returns the colour bytes 12–15, the sun byte 4, and whether the
+/// sky stood in.
+///
+/// - Tint `pow(byte/255, 2.2)` (bytes 12–14), ground `g = byte 15/255`.
+/// - Unlit (`lit` false: `light_decorators` off or no lightmap for the BSP):
+///   tinted `tint·(1−g) + 0.3·g`, light [`unlit_sky`], sun its `a[11]`.
+/// - Lit: the *packed* position (UHenD3N × block size + block min), the
+///   quaternion `signed byte·√2/127` (bytes 11, 10, 9, 8 → i, j, k, w) with
+///   scale `s = |q|²`; model box `bmin`, `d`; centre `C = p + R(bmin +
+///   d/2)·s`; `r = |d|/2`; floor `max(0.3r, 1e-4)`. Per ray of the set's
+///   table: origin `p + R(bmin + d·start)·s`, vector `R(dir)·r·len·s`. With
+///   render flag bit 1 the ray first samples from `C` to its origin. The
+///   sampler's result carries from ray to ray (the outcome register is set
+///   to 2 once, before the loop): without the flag, once a ray has hit, the
+///   later rays are not cast and that sample is taken again. A sample whose
+///   SH DC is ≤ 0 in all three channels is skipped; otherwise `w = 1/(|hit
+///   − p| + floor)` weighs its SH9 ([`dual_vmf_to_sh9`]), albedo, normal
+///   and, when its analytical light is a sky's (`& 0xFFBEEF00`), its sun.
+/// - No weight: the sky of the BSP holding `C` (its `default sky`, −1 → 0)
+///   with weight 1, normal `(0, 0, 1)` + the last sample buffer's normal,
+///   albedo the buffer's, no sun.
+/// - `light = max(SH9(n)/Σw, 0)` at the normalised mean normal (once, from
+///   the summed SH); tinted `(albedo/Σw)·g + tint·(1−g)`; final = tinted ·
+///   light, encoded by [`encode_decorator_light`]; sun byte `trunc(sun/Σw ·
+///   255)`, unclamped.
 fn light_placement(
     level: &Level,
-    l: &ReachDecoratorLighting<'_>,
+    lighting: Option<&ReachDecoratorLighting<'_>>,
+    lit: bool,
     def: &ReachDecoratorSetDefinition,
-    p: [f32; 3],
-    q: RealQuaternion,
-    s: f32,
-    unlit: [u8; 4],
-    bsp: BspIndex,
+    bytes: &[u8; 16],
+    block_min: [f32; 3],
+    block_size: [f32; 3],
 ) -> ([u8; 4], u8, bool) {
-    let tint = [0, 1, 2].map(|k| (f32::from(unlit[k]) / 255.0).powf(2.2));
-    let g = f32::from(unlit[3]) / 255.0;
+    let tint = [12, 13, 14].map(|i| tint_linear(bytes[i]));
+    let g = f32::from(bytes[15]) / 255.0;
+    let (Some(l), true) = (lighting, lit) else {
+        let (light, sun) = unlit_sky(lighting);
+        let tinted = [0, 1, 2].map(|c| tint[c] * (1.0 - g) + g * 0.3);
+        let colour = [0, 1, 2].map(|c| tinted[c] * light[c]);
+        return (encode_decorator_light(colour, tinted), truncated_byte(sun * 255.0), false);
+    };
+    let u = unpack_uhend3n(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    let p = [0, 1, 2].map(|k| u[k] * block_size[k] + block_min[k]);
+    let sqrt2 = 2f32.sqrt();
+    let qc = [11, 10, 9, 8].map(|i| (f32::from(bytes[i] as i8) * sqrt2) / 127.0);
+    let s = ((qc[1] * qc[1] + qc[0] * qc[0]) + qc[2] * qc[2]) + qc[3] * qc[3];
+    let q = RealQuaternion { i: qc[0], j: qc[1], k: qc[2], w: qc[3] };
     let bmin = def.bounds.map(|b| b[0]);
     let d = [0, 1, 2].map(|k| def.bounds[k][1] - def.bounds[k][0]);
-    let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 2.0;
+    let place = |local: [f32; 3]| {
+        let w = rotate(q, local);
+        [0, 1, 2].map(|k| w[k] * s + p[k])
+    };
+    let centre = place([0, 1, 2].map(|k| d[k] * 0.5 + bmin[k]));
+    let r = ((d[1] * d[1] + d[0] * d[0]) + d[2] * d[2]).sqrt() * 0.5;
+    let floor = (r * 0.3).max(1e-4);
     let rays = if def.hanging { &HANGING_RAYS } else { &GROUND_RAYS };
-    let mut hits: Vec<(f32, VmfTerms, [f32; 3], f32, [f32; 3])> = Vec::new();
-    let point = |v: [f32; 3]| RealPoint3d { x: v[0], y: v[1], z: v[2] };
-    let vector = |v: [f32; 3]| RealVector3d { i: v[0], j: v[1], k: v[2] };
+    let mut sh = [[0.0f32; 9]; 3];
+    let (mut albedo, mut normal, mut sun, mut total) = ([0.0f32; 3], [0.0f32; 3], 0.0f32, 0.0f32);
+    let mut last = SampleBuffer::default();
     for (start, dir, length) in rays {
-        let local = [0, 1, 2].map(|k| bmin[k] + d[k] * start[k]);
-        let rl = rotate(q, local);
-        let origin = [0, 1, 2].map(|k| p[k] + rl[k] * s);
-        let v = rotate(q, *dir).map(|c| c * r * length * s);
-        let mut found = None;
+        let origin = place([0, 1, 2].map(|k| d[k] * start[k] + bmin[k]));
+        let reach = (r * length) * s;
+        let v = rotate(q, *dir).map(|c| c * reach);
         if def.render_flags & 2 != 0 {
-            let to = [origin[0] - p[0], origin[1] - p[1], origin[2] - p[2]];
-            if let (ReachSampleOutcome::Success, Some(h)) = reach_sample(level, l.mappings, l.sampling, point(p), vector(to)) {
-                found = Some(h);
+            last = sample_buffer(level, l, centre, [0, 1, 2].map(|k| origin[k] - centre[k]));
+        }
+        if !last.ok {
+            last = sample_buffer(level, l, origin, v);
+            if !last.ok {
+                continue;
             }
         }
-        if found.is_none()
-            && let (ReachSampleOutcome::Success, Some(h)) = reach_sample(level, l.mappings, l.sampling, point(origin), vector(v))
-        {
-            found = Some(h);
+        let h = dual_vmf_to_sh9(&last.terms);
+        if !(h[0][0] > 0.0 || h[1][0] > 0.0 || h[2][0] > 0.0) {
+            continue;
         }
-        let Some(h) = found else { continue };
-        let e = [h.point.x - p[0], h.point.y - p[1], h.point.z - p[2]];
-        let w = 1.0 / ((e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt() + (0.3 * r).max(1e-4));
-        let sun = if h.analytical_light_index & SKY_ANALYTICAL_LIGHT == SKY_ANALYTICAL_LIGHT { h.terms[0][3] } else { 0.0 };
-        hits.push((w, h.terms, h.normal, sun, h.albedo));
+        let e = [p[0] - last.point[0], p[1] - last.point[1], p[2] - last.point[2]];
+        let w = 1.0 / (((e[1] * e[1] + e[0] * e[0]) + e[2] * e[2]).sqrt() + floor);
+        for c in 0..3 {
+            for t in 0..9 {
+                sh[c][t] += h[c][t] * w;
+            }
+            albedo[c] += last.albedo[c] * w;
+            normal[c] += last.normal[c] * w;
+        }
+        if last.analytical & SKY_ANALYTICAL_LIGHT == SKY_ANALYTICAL_LIGHT {
+            sun += last.sun * w;
+        }
+        total += w;
     }
-    let from_sky = hits.is_empty();
+    let from_sky = total.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater);
     if from_sky {
-        let sky = level.scenario.bsps.get(usize::from(bsp)).and_then(|b| b.default_sky).map_or(0, usize::from);
-        if let Some((terms, _)) = reach_sky_sample(l.sampling, sky) {
-            hits.push((1.0, terms, [0.0, 0.0, 1.0], terms[0][3], [0.0; 3]));
+        total = 1.0;
+        let bsp = level.collision.leaf_at(level.active, RealPoint3d { x: centre[0], y: centre[1], z: centre[2] }).map(|(b, _)| b);
+        let sky = bsp.and_then(|b| level.scenario.bsps.get(usize::from(b))).and_then(|b| b.default_sky).map_or(0, usize::from);
+        if let Some(terms) = l.sampling.skies.get(sky).and_then(|s| s.dual_vmf) {
+            let h = dual_vmf_to_sh9(&terms);
+            if h[0][0] > 0.0 || h[1][0] > 0.0 || h[2][0] > 0.0 {
+                for c in 0..3 {
+                    for t in 0..9 {
+                        sh[c][t] += h[c][t];
+                    }
+                    albedo[c] += last.albedo[c];
+                }
+                normal = [last.normal[0], last.normal[1], 1.0 + last.normal[2]];
+            }
         }
     }
-    let total: f32 = hits.iter().map(|h| h.0).sum();
-    if total <= 0.0 {
-        return (unlit, 0, from_sky);
-    }
-    let n = normalize3([0, 1, 2].map(|k| hits.iter().map(|h| h.0 * h.2[k]).sum::<f32>()));
-    let mut light = [0.0f32; 3];
-    for (w, terms, _, _, _) in &hits {
-        let c = dual_vmf_diffuse(terms, n, l.sampling.diffuse_table.as_ref());
-        for k in 0..3 {
-            light[k] += w * c[k];
-        }
-    }
-    let light = light.map(|c| (c / total).max(0.0));
-    let sun = hits.iter().map(|h| h.0 * h.3).sum::<f32>() / total;
-    // The ground colour is the hits' weighted albedo (X `0x82797D00`: each
-    // sample's diffuse colour accumulated with its weight, over the total);
-    // the 0.3 grey is the unlit path's (`light_placement` without lighting).
-    let ground = [0, 1, 2].map(|k| hits.iter().map(|h| h.0 * h.4[k]).sum::<f32>() / total);
-    let tinted = [0, 1, 2].map(|k| tint[k] * (1.0 - g) + ground[k] * g);
-    let colour = [0, 1, 2].map(|k| tinted[k] * light[k]);
-    (encode_decorator_light(colour, tinted), (sun.clamp(0.0, 1.0) * 255.0) as u8, from_sky)
+    let n = normalize_or_keep(normal);
+    let light = [0, 1, 2].map(|c| {
+        let v = sh9_evaluate(n, &sh[c]) / total;
+        if v > 0.0 { v } else { 0.0 }
+    });
+    let inv = 1.0 / total;
+    let tinted = [0, 1, 2].map(|c| ((albedo[c] * inv) * g) + tint[c] * (1.0 - g));
+    let colour = [0, 1, 2].map(|c| tinted[c] * light[c]);
+    (encode_decorator_light(colour, tinted), truncated_byte((sun / total) * 255.0), from_sky)
 }
 
 #[cfg(test)]
@@ -879,4 +1193,63 @@ mod tests {
         let [a, b, c, t] = of(0.0);
         assert!((a - 1.0 / 2.25).abs() < 1e-6 && (b - a).abs() < 1e-6 && (c - 0.25 * a).abs() < 1e-6 && t == 0.0);
     }
+
+    /// The game's zero test is on the ratio and writes four zeros (Sapien
+    /// `0x140B1A8C0`); the old port wrote `[0, 0, 0, 127]`. A ratio just
+    /// above 1e-32 still encodes.
+    #[test]
+    fn zero_light_encodes_as_four_zeros() {
+        assert_eq!(encode_decorator_light([0.0; 3], [0.5; 3]), [0; 4]);
+        assert_ne!(encode_decorator_light([0.0; 3], [0.5; 3]), [0, 0, 0, 127]);
+        assert_ne!(encode_decorator_light([1e-20, 0.0, 0.0], [0.5; 3]), [0; 4]);
+        // k = floor(4·log2(ratio)) + 1 against the tint: ratio 1.1 → k 1.
+        assert_eq!(encode_decorator_light([0.55; 3], [0.5; 3])[3], 128);
+    }
+
+    /// The sun byte is truncated with no clamp (`cvttss2si`, low byte): 300
+    /// → 44, out of the int range → 0. Control: a clamp would give 255.
+    #[test]
+    fn the_sun_byte_is_not_clamped() {
+        assert_eq!(truncated_byte(300.0), 44);
+        assert_ne!(truncated_byte(300.0), 255);
+        assert_eq!(truncated_byte(3e10), 0);
+        assert_eq!(truncated_byte(f32::NAN), 0);
+        assert_eq!(truncated_byte(127.9), 127);
+    }
+
+    /// The SH9 projection of a dual vMF (Sapien `0x140B79B20`): the zonal
+    /// factors are 1 for band 0 and fall with the lobe's spread; a sharp lobe
+    /// pointing up lights up more than down; and the result is not the
+    /// per-sample `dual_vmf_diffuse` the old port summed (the two are not
+    /// equivalent under SH9 truncation).
+    #[test]
+    fn the_dual_vmf_projects_to_sh9_as_the_game_does() {
+        let z = vmf_zonal(vmf_sharpness(1.0));
+        assert!((z[0] - 1.0).abs() < 1e-5 && z[1] < z[0] && z[2] < z[1] && z[2] > 0.0, "{z:?}");
+        // Bandwidth 0 still has a little sharpness (0.456), not none.
+        assert!((vmf_sharpness(0.0) - 0.4563).abs() < 1e-3);
+        // `e^{2k} − 1` at 0 is 0: bands 1 and 2 vanish.
+        assert_eq!(vmf_zonal(0.0)[1..], [0.0, 0.0]);
+        let t: VmfTerms = [[0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], [0.2, 0.2, 0.2, 0.0]];
+        let sh = dual_vmf_to_sh9(&t);
+        let up = sh9_evaluate([0.0, 0.0, 1.0], &sh[0]);
+        let down = sh9_evaluate([0.0, 0.0, -1.0], &sh[0]);
+        assert!(up > down && down > 0.0, "{up} {down}");
+        let old = crate::scenario::scenario_lightmap_reach::dual_vmf_diffuse(&t, [0.0, 0.0, 1.0], None)[0];
+        assert!((up - old).abs() > 1e-3, "SH9 {up} vs dual-vMF diffuse {old}");
+    }
+
+    /// The unlit light over the game's built-in sky (`0x140B7A350`):
+    /// `(a7·a4 + a12 + a11²·a19)/π` per channel.
+    #[test]
+    fn the_unlit_light_is_the_sky_ambient() {
+        let (light, sun) = unlit_sky(None);
+        let a = MISSING_SKY;
+        let r = ((a[7] * a[4] + a[12]) + a[11] * a[11] * a[19]) * 0.318_309_87;
+        assert!((light[0] - r).abs() < 1e-6);
+        assert_eq!(sun, 1.0);
+        // Control: without the sun term it is far dimmer.
+        assert!(light[0] > (a[7] * a[4] + a[12]) * 0.318_309_87 * 2.0);
+    }
+
 }

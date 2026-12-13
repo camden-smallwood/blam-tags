@@ -56,6 +56,14 @@ pub struct Halo4DefinitionLighting {
     /// A vehicle of a flying type (mask 0x2924) `[inferred: the type is
     /// the first non-empty physics types block, as Reach's port]`.
     pub flying: bool,
+    /// Halo 2 Anniversary multiplayer: a weapon whose render model has a
+    /// `material` flagged `allways own lightprobe (weapons only)` (bit 2).
+    /// The game sets the visible object's bit 0x400 for it (MCC Sapien
+    /// `sub_140B4BE50`: weapons only, over the parts the object draws), and
+    /// `setup_object_lighting_for_pass` (Sapien `0x140C4F380`) then drops
+    /// the biped (self or ultimate parent) and vehicle conditions that blend
+    /// in the BSP's authored light probe. No Halo 4 definition has the bit.
+    pub own_lightprobe: bool,
 }
 
 /// What object lighting reads beyond the level and the sampler.
@@ -254,8 +262,33 @@ fn definition_lighting(p: &mut dyn TagProvider, definition: &TagRef, warnings: &
         let has = |n: &str| flags.iter().any(|f| f.starts_with(n));
         out.model_airprobe_first = has("model use airprobe lighting");
         out.locked_precomputed_probes = has("locked precomputed probes");
+        if definition.group == "weapon" {
+            let render = tag_ref_field(&model.root(), "render model");
+            drop(model);
+            out.own_lightprobe = render.is_some_and(|r| render_model_has_own_lightprobe(p, &r, warnings));
+        }
     }
     Some(out)
+}
+
+/// Whether a render model's `materials` name a `material` flagged `allways
+/// own lightprobe (weapons only)` (H2AMP's bit 2; the game reads it over the
+/// parts the object draws, here over every material the model lists).
+fn render_model_has_own_lightprobe(p: &mut dyn TagProvider, render: &TagRef, warnings: &mut Vec<String>) -> bool {
+    let Some(tag) = read_tag(p, render, warnings) else { return false };
+    let materials: Vec<TagRef> = tag
+        .root()
+        .field("materials")
+        .and_then(|f| f.as_block())
+        .map(|block| block.iter().filter_map(|m| tag_ref_field(&m, "render method")).filter(|r| r.group == "material").collect())
+        .unwrap_or_default();
+    drop(tag);
+    materials.iter().any(|m| material_has_own_lightprobe(p, m, warnings))
+}
+
+/// A `material`'s `allways own lightprobe (weapons only)` (H2AMP bit 2).
+fn material_has_own_lightprobe(p: &mut dyn TagProvider, material: &TagRef, warnings: &mut Vec<String>) -> bool {
+    read_tag(p, material, warnings).is_some_and(|t| flag_names(&t.root(), "flags").iter().any(|f| f.starts_with("allways own lightprobe")))
 }
 
 /// The inputs, each definition read once.
@@ -416,10 +449,12 @@ pub fn halo4_object_sample(ctx: &Halo4ObjectLightingContext<'_>, object: &Create
 /// `setup_object_lighting_for_pass` (2-h4 §2.6). `sky` says the placement
 /// is a scenario sky object.
 pub fn halo4_object_lighting(ctx: &Halo4ObjectLightingContext<'_>, object: &CreatedObject, sky: bool) -> Halo4ObjectLight {
-    halo4_object_lighting_at_depth(ctx, object, sky, 0)
+    halo4_object_lighting_at_depth(ctx, object, sky, 0, false)
 }
 
-fn halo4_object_lighting_at_depth(ctx: &Halo4ObjectLightingContext<'_>, object: &CreatedObject, sky: bool, depth: u32) -> Halo4ObjectLight {
+/// `own_probe`: a child with [`Halo4DefinitionLighting::own_lightprobe`]
+/// takes its parent's sample without the authored probe's blend.
+fn halo4_object_lighting_at_depth(ctx: &Halo4ObjectLightingContext<'_>, object: &CreatedObject, sky: bool, depth: u32, own_probe: bool) -> Halo4ObjectLight {
     if !ctx.sampling.any_lightmap() {
         return Halo4ObjectLight::default_lighting(Halo4LightingSource::DefaultLighting);
     }
@@ -427,7 +462,8 @@ fn halo4_object_lighting_at_depth(ctx: &Halo4ObjectLightingContext<'_>, object: 
     if depth < 8
         && let Some(parent) = parent_object(ctx.level, p)
     {
-        let l = halo4_object_lighting_at_depth(ctx, parent, false, depth + 1);
+        let own = own_probe || ctx.inputs.definitions.get(object.placement as usize).copied().flatten().is_some_and(|d| d.own_lightprobe);
+        let l = halo4_object_lighting_at_depth(ctx, parent, false, depth + 1, own);
         return Halo4ObjectLight { source: Halo4LightingSource::Parent, ..l };
     }
     let (source, sample) = if sky { (Halo4LightingSource::Sky, Some(Halo4Sample::cleared(p.position))) } else { halo4_object_sample(ctx, object) };
@@ -442,7 +478,8 @@ fn halo4_object_lighting_at_depth(ctx: &Halo4ObjectLightingContext<'_>, object: 
     let c = s.confidence();
     let mut sh = s.sh.map(|ch| ch.map(|v| v * c));
     let mut a = 1.0;
-    let unit_like = matches!(p.kind, ObjectType::Biped | ObjectType::Vehicle);
+    let own = own_probe || ctx.inputs.definitions.get(object.placement as usize).copied().flatten().is_some_and(|d| d.own_lightprobe);
+    let unit_like = matches!(p.kind, ObjectType::Biped | ObjectType::Vehicle) && !own;
     if unit_like && let Some(bsp) = s.bsp {
         let pair = ctx.authored.get(usize::from(bsp));
         let probe = pair.and_then(|(plain, vehicle)| if p.kind == ObjectType::Vehicle { (*vehicle).or(*plain) } else { *plain });
@@ -528,6 +565,23 @@ mod tests {
         let down = authored_light_sh(0.0, 90.0, [1.0; 3], 1.0);
         assert!((down[0][2] + 0.488_602_52).abs() < 1e-5, "{:?}", down[0]);
         assert!(authored_light_sh(45.0, 45.0, [0.0; 3], 10.0).iter().flatten().all(|v| *v == 0.0));
+    }
+
+    /// H2AMP's one material with `allways own lightprobe (weapons only)`
+    /// reads as set; a sibling skin (the control) does not.
+    #[test]
+    fn the_own_lightprobe_flag_reads_from_the_material() {
+        use crate::scenario::scenario_ai_shapes::tests::kit;
+        use blam_tags::game::GameId;
+        let Some(mut k) = kit("BLAM_TEST_H2AEK", GameId::Halo2Amp) else {
+            eprintln!("BLAM_TEST_H2AEK unset, skipped");
+            return;
+        };
+        let at = |name: &str| TagRef { group: "material".to_owned(), path: format!("objects\\weapons\\h2a_rocket_launcher\\materials\\{name}\\{name}") };
+        let mut warnings = Vec::new();
+        assert!(material_has_own_lightprobe(&mut k, &at("h2a_rocket_launcher_chromablue"), &mut warnings), "{warnings:?}");
+        assert!(!material_has_own_lightprobe(&mut k, &at("h2a_rocket_launcher_blacktiger"), &mut warnings), "control");
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

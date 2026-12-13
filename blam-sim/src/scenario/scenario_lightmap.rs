@@ -109,6 +109,12 @@ pub struct LightmapBsp {
     /// Halo CE: the lightmap bitmap index of each flattened material (the
     /// material's `lightmaps[i].bitmap`, −1 for none). Empty elsewhere.
     pub material_bitmaps: Vec<i16>,
+    /// Reach, Halo 4, H2AMP: `per mesh triangle mapping`, per mesh the imported geometry's
+    /// triangle of each structure triangle (by mesh index, then structure
+    /// triangle). Empty when the tag has none, elsewhere, or when the flags'
+    /// bit 6 (the game's "already remapped" mark) is set:
+    /// [`crate::geometry::geometry_sampling::remap_surface_triangles`].
+    pub triangle_mapping: Vec<Vec<u32>>,
 }
 
 /// Halo 4 counts read at the offsets the engine reads.
@@ -805,7 +811,30 @@ pub fn lightmap_bsp_read(lbsp: &TagFile, game: GameId) -> Result<LightmapBsp, St
         halo4_counts: halo4,
         compression_info_count: block_len(&root, "imported geometry/compression info") as u32,
         material_bitmaps: Vec::new(),
+        triangle_mapping: if matches!(game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) && !root.read_flag_names("flags").unwrap_or_default().iter().any(|(bit, _)| *bit == 6) {
+            read_triangle_mapping(&root)
+        } else {
+            Vec::new()
+        },
     })
+}
+
+/// `per mesh triangle mapping[m].mesh[t]`: mesh `m`'s structure triangle
+/// `t` as the imported geometry's triangle (each element one long).
+fn read_triangle_mapping(root: &TagStruct<'_>) -> Vec<Vec<u32>> {
+    root.field("per mesh triangle mapping")
+        .and_then(|f| f.as_block())
+        .map(|b| {
+            b.iter()
+                .map(|m| {
+                    m.field("mesh")
+                        .and_then(|f| f.as_block())
+                        .map(|t| t.iter().map(|e| e.read_int_any("word").unwrap_or(-1) as u32).collect())
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a material is a `shader_foliage` (render method group `rmfl`):

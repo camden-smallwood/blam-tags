@@ -186,3 +186,43 @@ fn the_oldest_shader_comes_up_to_date() {
     assert!(!analytical.animated_parameters.is_empty(), "version 8 gives analytical_roughness a function");
     assert!(value(&shader, "env_roughness_offset").is_none(), "no env_roughness_scale, so no offset");
 }
+
+/// The constant color a parameter's first function holds, as ARGB.
+fn constant_color(shader: &RenderMethod, name: &str) -> Option<u32> {
+    let parameter = shader.parameters.iter().find(|p| {
+        p.parameter_name == name && p.parameter_type.map(|t| t.get()) == Some(RenderMethodParameterType::Color)
+    })?;
+    let function = parameter.animated_parameters.first()?.function.as_ref()?;
+    Some(function.as_blob()?.header().colors()[0])
+}
+
+/// REACH-MISSING (forge_halo's far sea): Reach's load postprocess
+/// (`sub_140B32C00` → `sub_140B33B60(method, 1)`, MCC Reach Sapien) splits
+/// `specular_color_by_angle` into the parts the pixel shader reads.
+/// `forge_halo_terrain_water` holds only the by-angle function (graph two
+/// colors: black, then ARGB 0xFF050608 in slot 3; exponent 5), so it draws
+/// with `specular_tint` black and `fresnel_color` (5, 6, 8)/255, not the
+/// option defaults (white, mid grey). The control: a cook-torrance shader
+/// without `specular_color_by_angle` is left as it is.
+#[test]
+fn specular_color_by_angle_splits_into_the_tints() {
+    let Some(kit) = Kit::open() else {
+        eprintln!("skipping: BLAM_TEST_HREK is not set");
+        return;
+    };
+    let mut water = kit.shader("levels/multi/forge_halo/shaders/forge_halo_terrain_water.shader");
+    water.version_update(&kit.definition);
+    assert_eq!((constant_color(&water, "specular_tint"), constant_color(&water, "fresnel_color")), (None, None), "as authored");
+    water.specular_color_by_angle_to_components(&kit.definition);
+    assert_eq!(constant_color(&water, "specular_tint"), Some(0xFF00_0000), "color 0, the normal direction");
+    assert_eq!(constant_color(&water, "fresnel_color"), Some(0xFF05_0608), "color 1, slot 3, the glancing direction");
+    assert_eq!(value(&water, "fresnel_curve_steepness"), Some(5.0), "the exponent");
+    let mut again = water.clone();
+    again.specular_color_by_angle_to_components(&kit.definition);
+    assert_eq!(format!("{:?}", again.parameters), format!("{:?}", water.parameters), "running it twice changes nothing");
+    let mut plain = kit.shader("shaders/invalid.shader");
+    plain.version_update(&kit.definition);
+    let before = format!("{:?}", plain.parameters);
+    plain.specular_color_by_angle_to_components(&kit.definition);
+    assert_eq!(format!("{:?}", plain.parameters), before, "control: no by-angle function, nothing changes");
+}

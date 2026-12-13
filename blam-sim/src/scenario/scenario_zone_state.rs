@@ -210,7 +210,7 @@ pub fn level_load(p: &mut dyn TagProvider, scenario: &str, sel: Option<BspSelect
         }
         sbsp_tags.push((b, tag));
     }
-    if game == GameId::Halo4 {
+    if matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
         collision.havok_filter = halo4_havok_group_filter(&mut p, &mut warnings);
         for b in &collision.bsps {
             if let Some(e) = &b.instances.havok_error {
@@ -442,10 +442,10 @@ fn read_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> usiz
         let bounds = *cache.entry(key).or_insert_with(|| {
             let tag = p.read_tag_shared(&def.group, &def.path).ok()?;
             let bounds = object_bounds(tag.root(), 0)?;
-            // Reach and Halo 4 fill a radius <= 0 (and the offset) from the
+            // Reach, Halo 4 and Halo 2 Anniversary fill a radius <= 0 (and the offset) from the
             // model's runtime sphere at load (`object_postprocess`, Reach X
             // 0x82CADB08, M 0x140D88C20): kit tags store 0.
-            if bounds.1 <= 0.0 && matches!(p.game(), GameId::HaloReach | GameId::Halo4) {
+            if bounds.1 <= 0.0 && matches!(p.game(), GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) {
                 let (offset, radius) = crate::objects::object_definitions_reach::object_postprocess_bounding_sphere(p, &tag.root());
                 return Some((offset, radius));
             }
@@ -468,7 +468,7 @@ fn read_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> usiz
 /// node's inverse matrix when the element's `type` is `user defined` or
 /// `auto generated` (`type - 1 <= 1`). `None` without a model or element
 /// (the definition keeps its own).
-fn halo3_model_object_bounds(p: &mut dyn TagProvider, definition: &TagStruct<'_>) -> Option<(RealPoint3d, f32)> {
+pub fn halo3_model_object_bounds(p: &mut dyn TagProvider, definition: &TagStruct<'_>) -> Option<(RealPoint3d, f32)> {
     use crate::objects::object_definitions_reach::{matrix4x3_transform_point, render_model_node0_inverse};
     let object = crate::geometry::geometry_sampling::object_struct(*definition, 0)?;
     let model_ref = crate::structures::structures::tag_ref_field(&object, "model")?;

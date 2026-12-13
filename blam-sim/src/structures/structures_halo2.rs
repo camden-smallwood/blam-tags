@@ -234,6 +234,7 @@ pub fn structure_bsp_read_halo2_with_stats(
                 render_only: flag_named(&i.flags, "render only"),
                 collidable: flag_named(&i.flags, "collidable"),
                 not_in_lightprobes: flag_named(&i.flags, "not in lightprobes"),
+                ..InstanceFlagsByName::default()
             },
             lightmapping_policy: i.lightmapping_policy.name().map(LightmappingPolicy::from_name).unwrap_or_default(),
             name: i.name.0.clone(),
@@ -469,5 +470,6 @@ fn read_lightmap(group: Option<&TagStruct<'_>>, model: &StructureBspModel, avail
         halo4_counts: None,
         compression_info_count: 0,
         material_bitmaps: Vec::new(),
+        triangle_mapping: Vec::new(),
     }
 }

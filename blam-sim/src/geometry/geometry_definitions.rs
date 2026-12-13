@@ -73,6 +73,13 @@ pub struct LevelVertex {
     pub binormal: RealVector3d,
     pub lightmap_texcoord: RealPoint2d,
     pub color: RealVector3d,
+    /// The raw vertex's `texcoord1`, the second UV (Halo 4 and H2AMP; zero
+    /// before), decompressed as `texcoord` is ([`RenderVertex::texcoord1`]).
+    /// Halo 4's `s_world_vertex` and `s_rigid_vertex` carry it at
+    /// `TEXCOORD5`, and materials read it as `texcoord.zw` (`uv2`).
+    ///
+    /// [`RenderVertex::texcoord1`]: blam_tags::render_model::RenderVertex::texcoord1
+    pub texcoord1: RealPoint2d,
 }
 
 /// One draw range.
@@ -272,6 +279,7 @@ fn level_mesh(
             binormal: v.binormal,
             lightmap_texcoord: v.lightmap_texcoord,
             color: v.vert_color,
+            texcoord1: v.texcoord1,
         })
         .collect();
     let parts = mesh

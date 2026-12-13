@@ -161,7 +161,9 @@ impl ImposterRules {
     pub fn of(game: GameId) -> Option<Self> {
         match game {
             GameId::HaloReach => Some(Self::Reach),
-            GameId::Halo4 => Some(Self::Halo4),
+            // Halo 2 Anniversary multiplayer runs Halo 4's imposter build and
+            // renderer (`c_imposter_renderer::render` A 0x14089F800 is Halo 4's).
+            GameId::Halo4 | GameId::Halo2Amp => Some(Self::Halo4),
             _ => None,
         }
     }

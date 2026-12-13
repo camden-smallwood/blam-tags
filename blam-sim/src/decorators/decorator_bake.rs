@@ -455,15 +455,22 @@ fn point(p: [f32; 3]) -> RealPoint3d {
 /// light (the tool removes the instance).
 fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDefinition, bytes: &[u8; 16], decoded: &Instance, sun: ([f32; 3], [f32; 3])) -> Option<([u8; 4], Option<u8>)> {
     let p = decoded.position;
-    // The scale the quaternion carries: |q|² = scale / 2.
-    let qd = decode_quaternion([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let s = 2.0 * (qd[0] * qd[0] + qd[1] * qd[1] + qd[2] * qd[2] + qd[3] * qd[3]);
+    // The quaternion as the tool reads it back: `(byte − 127)·√2/127` (PC
+    // bytes carry +127), its scale `s = |q|²` (T `0x14083A500`).
+    let qd = [8, 9, 10, 11].map(|i| (f32::from(bytes[i].wrapping_sub(127) as i8) * 2f32.sqrt()) / 127.0);
+    let s = ((qd[1] * qd[1] + qd[0] * qd[0]) + qd[2] * qd[2]) + qd[3] * qd[3];
     let q = RealQuaternion { i: qd[0], j: qd[1], k: qd[2], w: qd[3] };
     let tint = [0, 1, 2].map(|k| srgb_to_linear(f32::from(bytes[12 + k]) / 255.0));
     let g = f32::from(bytes[15]) / 255.0;
     let [bmin, bmax] = def.bounds;
     let d = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
     let r = dot3(d, d).sqrt() / 2.0;
+    // The model box's centre, where the `dont sample light through
+    // geometry` test starts (T `0x140C4AF00`: `p + R(bmin + d/2)·s`).
+    let centre = {
+        let c = rotate(q, [0, 1, 2].map(|k| d[k] * 0.5 + bmin[k]));
+        [0, 1, 2].map(|k| c[k] * s + p[k])
+    };
     let rays = match def.pattern {
         LightSamplingPattern::Ground => &GROUND_RAYS,
         LightSamplingPattern::Hanging => &HANGING_RAYS,
@@ -482,8 +489,8 @@ fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDef
         // and the ray's origin is taken first.
         let mut hit = None;
         if def.dont_sample_light_through_geometry {
-            let to = [origin[0] - p[0], origin[1] - p[1], origin[2] - p[2]];
-            let (outcome, s0) = sample(level, sampling, point(p), RealVector3d { i: to[0], j: to[1], k: to[2] }, true, true);
+            let to = [origin[0] - centre[0], origin[1] - centre[1], origin[2] - centre[2]];
+            let (outcome, s0) = sample(level, sampling, point(centre), RealVector3d { i: to[0], j: to[1], k: to[2] }, true, true);
             if outcome == SampleOutcome::Success {
                 hit = Some(s0);
             }
@@ -495,6 +502,11 @@ fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDef
             }
         }
         let Some(h) = hit else { continue };
+        // A hit whose constant term is ≤ 0 in all three channels adds
+        // nothing (T `0x140C4AF00`).
+        if !(0..3).any(|c| h.light.sh.0[c][0] > 0.0) {
+            continue;
+        }
         let e = [h.point.x - p[0], h.point.y - p[1], h.point.z - p[2]];
         let w = 1.0 / (dot3(e, e).sqrt() + (0.3 * r).max(1e-4));
         for c in 0..3 {
@@ -522,6 +534,15 @@ fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDef
     let light = [0, 1, 2].map(|c| (ravi_order_3(n, &sh.0[c]) * k / total).max(0.0));
     let colour = [0, 1, 2].map(|c| ((albedo[c] / total) * g + tint[c] * (1.0 - g)) * light[c]);
     Some((encode_rgbe(colour), motion))
+}
+
+/// The tool's unlit path (T `0x140C4AF00` with lighting off, the BSP
+/// without a lightmap or `light_decorators` 0; Halo 3 Sapien `0x1407F1290`
+/// the same): the tint read back from its bytes, × 1, RGBE-encoded; no
+/// ground mix; a sun-only set's motion byte 0.
+fn unlit_instance(def: &DecoratorSetDefinition, bytes: &[u8; 16]) -> ([u8; 4], Option<u8>) {
+    let tint = [0, 1, 2].map(|k| srgb_to_linear(f32::from(bytes[12 + k]) / 255.0));
+    (encode_rgbe(tint), (def.render_shader == 3).then_some(0))
 }
 
 /// A group under construction.
@@ -639,6 +660,12 @@ fn group_bounds(instances: &[Instance], model_r: f32) -> ([f32; 3], [f32; 3], [f
 /// each BSP's load; a placement already owned by an earlier BSP joins this
 /// one only when this BSP's `cloned bsp flags` name that BSP).
 pub fn decorator_bake(level: &Level, sampling: &LevelSampling, inputs: &DecoratorBakeInputs, options: DecoratorBakeOptions) -> DecoratorGroups {
+    decorator_bake_threads(level, sampling, inputs, options, 0)
+}
+
+/// [`decorator_bake`] lighting on `threads` threads (0: the machine's
+/// parallelism; the result is the same for any count).
+pub fn decorator_bake_threads(level: &Level, sampling: &LevelSampling, inputs: &DecoratorBakeInputs, options: DecoratorBakeOptions, threads: usize) -> DecoratorGroups {
     let mut out = DecoratorGroups::default();
     let mut owner: Vec<Vec<Option<BspIndex>>> = inputs.sets.iter().map(|s| vec![None; s.placements.len()]).collect();
     for loaded in &level.bsps {
@@ -701,7 +728,22 @@ pub fn decorator_bake(level: &Level, sampling: &LevelSampling, inputs: &Decorato
             result.sets.push(si);
             let [bmin, bmax] = def.bounds;
             let model_r = (0..3).map(|k| bmin[k].abs().max(bmax[k].abs()).powi(2)).sum::<f32>().sqrt();
-            let mut buffer: Vec<u8> = Vec::new();
+            // The groups and their packed instances, then the light of every
+            // instance (in parallel; each reads only the level and its own
+            // bytes), then the groups closed up as the tool leaves them.
+            struct Pending {
+                cluster: u16,
+                bounds_min: [f32; 3],
+                bounds_scale: [f32; 3],
+                center: [f32; 3],
+                radius: f32,
+                first: usize,
+                count: usize,
+            }
+            let mut pending: Vec<Pending> = Vec::new();
+            // Per instance: its packed bytes, its decoded placement, its cluster's sun.
+            type Job = ([u8; 16], Instance, ([f32; 3], [f32; 3]));
+            let mut jobs: Vec<Job> = Vec::new();
             for (cluster, instances) in &by_cluster {
                 let sun = loaded
                     .structure
@@ -713,61 +755,70 @@ pub fn decorator_bake(level: &Level, sampling: &LevelSampling, inputs: &Decorato
                     .map_or(([0.0, 0.0, -1.0], [1.0; 3]), |s| s.sun_or_default());
                 for group in group_cluster(instances, def.cull_block_size, &mut result.dropped_group_limit) {
                     let (bounds_min, bounds_scale, center, radius) = group_bounds(&group.instances, model_r);
-                    let mut packed: Vec<[u8; 16]> = Vec::with_capacity(group.instances.len());
+                    pending.push(Pending { cluster: *cluster, bounds_min, bounds_scale, center, radius, first: jobs.len(), count: group.instances.len() });
                     for i in &group.instances {
-                        let mut bytes = encode_instance(i.position, bounds_min, bounds_scale, i.motion, i.mesh, i.rotation, i.scale, i.tint, i.ground_tint);
-                        if lit {
-                            let decoded = Instance {
-                                position: [0, 1, 2].map(|k| bounds_min[k] + f32::from(u16::from_le_bytes([bytes[2 * k], bytes[2 * k + 1]])) * bounds_scale[k]),
-                                ..*i
-                            };
-                            match light_instance(level, sampling, def, &bytes, &decoded, sun) {
-                                Some((colour, motion)) => {
-                                    bytes[12..16].copy_from_slice(&colour);
-                                    if let Some(m) = motion {
-                                        bytes[6] = m;
-                                    }
-                                    result.lit += 1;
-                                }
-                                None => {
-                                    result.unlit_removed += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                        packed.push(bytes);
+                        let bytes = encode_instance(i.position, bounds_min, bounds_scale, i.motion, i.mesh, i.rotation, i.scale, i.tint, i.ground_tint);
+                        let decoded = Instance {
+                            position: [0, 1, 2].map(|k| bounds_min[k] + f32::from(u16::from_le_bytes([bytes[2 * k], bytes[2 * k + 1]])) * bounds_scale[k]),
+                            ..*i
+                        };
+                        jobs.push((bytes, decoded, sun));
                     }
-                    if packed.is_empty() {
-                        continue;
-                    }
-                    // Sorted by mesh when the set has more than one, with the
-                    // per-mesh starts (T `0x140C4C150`; the tool's introsort is
-                    // unstable, this sort is stable).
-                    let mut model_start_index = Vec::new();
-                    if def.valid_count > 1 {
-                        packed.sort_by_key(|b| b[7]);
-                        for j in 0..def.valid_count - 1 {
-                            let first = packed.iter().position(|b| usize::from(b[7]) > j).unwrap_or(packed.len());
-                            model_start_index.push(first as u16);
-                        }
-                    }
-                    let Some(slot) = result.clusters.get_mut(*cluster as usize) else { continue };
-                    let byte_offset = buffer.len() as i32;
-                    for b in &packed {
-                        buffer.extend_from_slice(b);
-                    }
-                    slot.push(DecoratorGroup {
-                        count: packed.len() as u16,
-                        set: set_index,
-                        buffer: set_index,
-                        byte_offset,
-                        bounds_min,
-                        radius,
-                        bounds_scale,
-                        center,
-                        model_start_index,
-                    });
                 }
+            }
+            let lights = crate::decorators::par_map(&jobs, threads, |(bytes, decoded, sun)| {
+                if lit { light_instance(level, sampling, def, bytes, decoded, *sun) } else { Some(unlit_instance(def, bytes)) }
+            });
+            let mut buffer: Vec<u8> = Vec::new();
+            for g in &pending {
+                let mut packed: Vec<[u8; 16]> = Vec::with_capacity(g.count);
+                for k in g.first..g.first + g.count {
+                    let mut bytes = jobs[k].0;
+                    match lights[k] {
+                        Some((colour, motion)) => {
+                            bytes[12..16].copy_from_slice(&colour);
+                            if let Some(m) = motion {
+                                bytes[6] = m;
+                            }
+                            result.lit += usize::from(lit);
+                        }
+                        None => {
+                            result.unlit_removed += 1;
+                            continue;
+                        }
+                    }
+                    packed.push(bytes);
+                }
+                if packed.is_empty() {
+                    continue;
+                }
+                // Sorted by mesh when the set has more than one, with the
+                // per-mesh starts (T `0x140C4C150`; the tool's introsort is
+                // unstable, this sort is stable).
+                let mut model_start_index = Vec::new();
+                if def.valid_count > 1 {
+                    packed.sort_by_key(|b| b[7]);
+                    for j in 0..def.valid_count - 1 {
+                        let first = packed.iter().position(|b| usize::from(b[7]) > j).unwrap_or(packed.len());
+                        model_start_index.push(first as u16);
+                    }
+                }
+                let Some(slot) = result.clusters.get_mut(g.cluster as usize) else { continue };
+                let byte_offset = buffer.len() as i32;
+                for b in &packed {
+                    buffer.extend_from_slice(b);
+                }
+                slot.push(DecoratorGroup {
+                    count: packed.len() as u16,
+                    set: set_index,
+                    buffer: set_index,
+                    byte_offset,
+                    bounds_min: g.bounds_min,
+                    radius: g.radius,
+                    bounds_scale: g.bounds_scale,
+                    center: g.center,
+                    model_start_index,
+                });
             }
             result.buffers.push(buffer);
         }

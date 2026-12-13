@@ -80,6 +80,31 @@ pub struct ReachObjectLight {
     pub terms: VmfTerms,
     pub analytical_light_index: i32,
     pub source: ReachLightingSource,
+    /// The bounce light `(direction, colour)` of a ray hit
+    /// ([`reach_bounce_light`]); `None` for every other source, whose
+    /// record's bounce is zero.
+    pub bounce: Option<([f32; 3], [f32; 3])>,
+}
+
+/// `render_bounce_light_intensity` (Reach MCC haloreach.dll `0x180B42DA4`,
+/// Sapien `0x1421BC680`): 10.
+pub const RENDER_BOUNCE_LIGHT_INTENSITY: f32 = 10.0;
+
+/// The bounce light of a structure hit (`c_geometry_sampler::sample`, Reach
+/// MCC haloreach.dll `0x18020C3B8` at `0x18020C99D`, Sapien `0x14052A320`):
+/// only when an albedo channel is above 0, `(−n, 10 · albedo · max(0,
+/// n·terms[0].xyz) · terms[1].rgb / π)`, `n` the test's surface normal
+/// ([`crate::geometry::geometry_sampling_reach::ReachSample::surface_normal`]).
+/// The game adds `max(0, n·record[+96]) · terms[0].w · record[+108]`, the
+/// record's second light, which the sampler leaves zero.
+pub fn reach_bounce_light(terms: &VmfTerms, surface_normal: [f32; 3], albedo: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    if !albedo.iter().any(|&a| a > 0.0) {
+        return None;
+    }
+    let n = surface_normal;
+    let t = (n[0] * terms[0][0] + n[1] * terms[0][1] + n[2] * terms[0][2]).max(0.0);
+    let colour = std::array::from_fn(|c| RENDER_BOUNCE_LIGHT_INTENSITY * albedo[c] * t * terms[1][c] / std::f32::consts::PI);
+    Some((n.map(|v| -v), colour))
 }
 
 fn flag_names(s: &TagStruct<'_>, field: &str) -> Vec<String> {
@@ -173,7 +198,7 @@ pub fn reach_object_lighting(
 }
 
 fn light(terms: VmfTerms, analytical_light_index: i32, source: ReachLightingSource) -> ReachObjectLight {
-    ReachObjectLight { terms, analytical_light_index, source }
+    ReachObjectLight { terms, analytical_light_index, source, bounce: None }
 }
 
 fn sky_or_default(level: &Level, sampling: &ReachSampling, at: RealPoint3d) -> ReachObjectLight {
@@ -269,7 +294,9 @@ fn reach_object_lighting_at_depth(
         let start = RealPoint3d { x: at.x + offset[0], y: at.y + offset[1], z: at.z + offset[2] };
         let (outcome, s) = reach_sample(level, mappings, sampling, start, RealVector3d { i: v[0], j: v[1], k: v[2] });
         if let (ReachSampleOutcome::Success | ReachSampleOutcome::NoLightmapForBsp, Some(s)) = (outcome, s) {
-            return light(s.terms, s.analytical_light_index, ReachLightingSource::Ray);
+            // The bounce is made on the structure-hit path only.
+            let bounce = if outcome == ReachSampleOutcome::Success { reach_bounce_light(&s.terms, s.surface_normal, s.albedo) } else { None };
+            return ReachObjectLight { bounce, ..light(s.terms, s.analytical_light_index, ReachLightingSource::Ray) };
         }
     }
     if let Some((t, a)) = reach_sample_air_probes(level, level_bsps(level, object), at) {
@@ -285,6 +312,22 @@ fn level_bsps(level: &Level, object: &CreatedObject) -> BspMask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bounce: `10 · albedo · max(0, n·d) · colour / π` along `−n`; none
+    /// for a black albedo (the control), zero for a lobe below the surface.
+    #[test]
+    fn the_bounce_follows_the_hit_albedo_and_dominant_lobe() {
+        let mut terms = [[0.0; 4]; 4];
+        terms[0] = [0.0, 0.0, 1.0, 1.0];
+        terms[1] = [1.0, 2.0, 3.0, 0.5];
+        let (dir, colour) = reach_bounce_light(&terms, [0.0, 0.0, 1.0], [0.5, 0.5, 0.25]).expect("a lit albedo bounces");
+        assert_eq!(dir, [-0.0, -0.0, -1.0]);
+        let k = 10.0 / std::f32::consts::PI;
+        assert!((colour[0] - 0.5 * k).abs() < 1e-5 && (colour[1] - 1.0 * k).abs() < 1e-5 && (colour[2] - 0.75 * k).abs() < 1e-5, "{colour:?}");
+        assert_eq!(reach_bounce_light(&terms, [0.0, 0.0, 1.0], [0.0; 3]), None, "control: black albedo");
+        let (_, below) = reach_bounce_light(&terms, [0.0, 0.0, -1.0], [1.0; 3]).unwrap();
+        assert_eq!(below, [0.0; 3], "the lobe behind the surface gives none");
+    }
 
     #[test]
     fn the_ray_table_follows_the_object_kind() {

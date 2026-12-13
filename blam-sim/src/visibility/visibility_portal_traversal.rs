@@ -502,6 +502,13 @@ impl<'a> Walk<'a> {
     /// `build_working_portal_stack_build_region`: working portals in push
     /// order; a cluster joins the region at its newest working portal, with
     /// a volume per surviving working portal.
+    ///
+    /// Reach and Halo 4 (root clusters; Reach Sapien `sub_140A68870` →
+    /// `sub_140A68370`): the root's seam members are added at *every*
+    /// working portal of the root, so each joins the region at the root's
+    /// first working portal in push order (before the root itself when the
+    /// root has more than one), with no volumes; they take the root's
+    /// volumes once the root joins at its newest.
     fn build_region(self) -> VisibilityRegion {
         let mut region = VisibilityRegion { overflowed: self.overflowed, ..VisibilityRegion::default() };
         let limits = &self.rules.limits;
@@ -509,13 +516,26 @@ impl<'a> Walk<'a> {
         let mut index_of: HashMap<ClusterReference, usize> = HashMap::new();
         'walk: for (wi, w) in self.stack.iter().enumerate() {
             let list = &self.by_cluster[&w.cluster];
-            if list.last() != Some(&wi) {
-                continue;
-            }
             let members = match self.rules.seams {
                 SeamMode::RootCluster => self.g.seams.members(w.cluster),
                 SeamMode::CopyToMatched => vec![w.cluster],
             };
+            if list.last() != Some(&wi) {
+                // An older working portal of a root: its members join here
+                // (the first call creates them; later ones find them).
+                for m in members.into_iter().filter(|&m| m != w.cluster) {
+                    if index_of.contains_key(&m) {
+                        continue;
+                    }
+                    if region.clusters.len() >= limits.region_clusters {
+                        region.overflowed = true;
+                        break 'walk;
+                    }
+                    region.clusters.push(VisibleCluster { cluster: m, first_volume: region.volumes.len() as u16, volume_count: 0 });
+                    index_of.insert(m, region.clusters.len() - 1);
+                }
+                continue;
+            }
             let ri = match index_of.get(&w.cluster) {
                 Some(&ri) => ri,
                 None => {
@@ -553,10 +573,12 @@ impl<'a> Walk<'a> {
                 }
             }
             // Reach and Halo 4: every member of the root's set is visible
-            // through the root's volumes.
+            // through the root's volumes; one that joined at an older
+            // working portal keeps its place.
             let seen = region.clusters[ri];
             for m in members.into_iter().filter(|&m| m != w.cluster) {
-                if index_of.contains_key(&m) {
+                if let Some(&mi) = index_of.get(&m) {
+                    region.clusters[mi] = VisibleCluster { cluster: m, ..seen };
                     continue;
                 }
                 if region.clusters.len() >= limits.region_clusters {
@@ -836,6 +858,71 @@ mod tests {
         assert!((bounds.y0 - 1.0).abs() < 1e-5 && (bounds.y1 - 2.0).abs() < 1e-5);
         let far = vec![pt(5.0, 5.0), pt(6.0, 5.0), pt(6.0, 6.0), pt(5.0, 6.0)];
         assert!(convex_hull2d_intersect(&a, &far, 128, REAL_EPSILON, false).unwrap().len() < 3);
+    }
+
+    /// The region order of a hand-built Reach walk whose working portals
+    /// lead, in push order, into `clusters`. BSP 0's cluster 0 and BSP 1's
+    /// cluster 0 share a seam: root (0, 0), member (1, 0).
+    fn seam_region(clusters: &[u16]) -> VisibilityRegion {
+        use crate::structures::structure_seams::{SeamBspInput, SeamIdentifierInput};
+        let at = RealPoint3d { x: 1.0, y: 2.0, z: 3.0 };
+        let seam = |bsp, count| SeamBspInput {
+            bsp,
+            seams: vec![SeamIdentifierInput { identifier: [1, 2, 3, 4], clusters: vec![(0, at)] }],
+            cluster_seam_indices: (0..count).map(|c| if c == 0 { vec![0] } else { Vec::new() }).collect(),
+        };
+        let g = PortalGraph { seams: crate::structures::structure_seams::SeamMap::build(&[seam(0, 4), seam(1, 1)], None), ..PortalGraph::default() };
+        let rules = VisibilityRules::for_family(LevelFamily::Reach);
+        let proj = VisibilityProjection {
+            position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+            forward: blam_tags::math::RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
+            up: blam_tags::math::RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            tan_half: [1.0, 1.0],
+            z_near: 0.1,
+            z_far: None,
+        };
+        let basis = ProjectionBasis::new(&proj);
+        let act = PortalActivity::default();
+        let mut walk = Walk::new(&g, &rules, &basis, &act);
+        for (i, &cluster) in clusters.iter().enumerate() {
+            let cluster = ClusterReference { bsp: 0, cluster };
+            // Disjoint bounds, so nothing merges.
+            let x = i as f32 * 0.1 - 0.5;
+            let bounds = RealRectangle2d { x0: x, x1: x + 0.05, y0: -0.1, y1: 0.1 };
+            walk.stack.push(WorkingPortal {
+                parent: i.checked_sub(1),
+                portal: None,
+                cluster,
+                do_not_traverse: false,
+                hull: polygon2d_from_bounds(&bounds),
+                bounds,
+                nearest_z: 1.0,
+                killed: false,
+            });
+            walk.insert(cluster, i);
+        }
+        walk.build_region()
+    }
+
+    /// Reach Sapien `sub_140A68870`: a seam root's members join the region
+    /// at the root's first working portal (before the root, which joins at
+    /// its newest) and see through the root's volumes. Control: with one
+    /// working portal the root comes first and its member right after.
+    #[test]
+    fn seam_members_join_at_the_roots_first_working_portal() {
+        let r = |bsp, cluster| ClusterReference { bsp, cluster };
+        let order = |region: &VisibilityRegion| region.clusters.iter().map(|c| c.cluster).collect::<Vec<_>>();
+        // Root 0 (stack 0 and 2), cluster 1 (stack 1).
+        let region = seam_region(&[0, 1, 0]);
+        assert_eq!(order(&region), [r(1, 0), r(0, 1), r(0, 0)]);
+        let root = region.clusters[2];
+        let member = region.clusters[0];
+        assert_eq!((member.first_volume, member.volume_count), (root.first_volume, root.volume_count));
+        assert_eq!(root.volume_count, 2);
+        // Control: one working portal of the root.
+        let region = seam_region(&[0, 1]);
+        assert_eq!(order(&region), [r(0, 0), r(1, 0), r(0, 1)]);
+        assert_eq!(region.clusters[1].volume_count, region.clusters[0].volume_count);
     }
 
     #[test]

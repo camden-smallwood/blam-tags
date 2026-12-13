@@ -168,6 +168,92 @@ pub fn camera_fx_settings_postprocess_with(cfxs: &mut CameraFxSettings, editing:
     done
 }
 
+/// The stops a Halo 4 `fixed2!` tag stores its `auto-exposure screen
+/// brightness` above the runtime's: the tag holds `log2(b) + 7.9657841`
+/// (`2^-7.9657841` ≈ 0.004), the runtime `log2(b)`.
+pub const HALO4_BRIGHTNESS_OFFSET: f32 = 7.965_784_1;
+
+/// `c_camera_fx_settings::postprocess(tag, cfxs, LoadContext)` as Halo 4
+/// and Halo 2 Anniversary multiplayer run it (H4 MCC Sapien `0x140C01C20`,
+/// H2AMP MCC Sapien `0x140C006C0`, the same instructions; the X360
+/// `midnight_tag_debug` build names it), for a tag loaded for the game
+/// (load flag 0 clear), in its order:
+///
+/// - exposure: `fixed!` clear → brightness `2^-7.9657841`, `fixed!` set;
+///   `auto-exposure delay` at most 1/30 → 1/30; `fixed2!` clear →
+///   `maximum change is relative` set, blend speed 0.05, brightness
+///   `log2(max(b, 1e-5)) + 7.9657841`, `fixed2!` set; then brightness −
+///   7.9657841. A `fixed2!` tag's stored brightness is already shifted, so
+///   every brightness ends as stops, not Halo 3's `log2` of the stored value;
+/// - bloom large, medium, small colour: `fixed!` clear → (1, 1, 1), flags
+///   `use default | fixed`;
+/// - self-illum preferred: → 0, maximum change 0.05, blend speed 0.25;
+/// - self-illum scale: → 0.3, 0.05, 0.25.
+///
+/// Not filled here: the colour grading reference's resolve and the filmic
+/// tone curve's fill, which readers take from the raw tag.
+pub fn halo4_camera_fx_settings_postprocess(cfxs: &mut CameraFxSettings) -> CameraFxPostprocess {
+    let mut done = CameraFxPostprocess::default();
+
+    let e = &mut cfxs.exposure;
+    if !has(&e.flags, FIXED) {
+        e.auto_exposure_screen_brightness = (2.0f32.ln() * -HALO4_BRIGHTNESS_OFFSET).exp();
+        if let Some(v) = option_named(FIXED) {
+            e.flags.insert(v);
+        }
+        done.filled.push("exposure");
+    }
+    if e.auto_exposure_delay <= 0.033_333_335 {
+        e.auto_exposure_delay = 0.033_333_335;
+    }
+    if !has(&e.flags, "fixed2!") {
+        if let Some(v) = option_named("maximum change is relative") {
+            e.flags.insert(v);
+        }
+        e.blend_speed_0_1 = 0.05;
+        let b = if e.auto_exposure_screen_brightness >= 0.000_01 { e.auto_exposure_screen_brightness } else { 0.000_01 };
+        e.auto_exposure_screen_brightness = b.ln() / 2.0f32.ln() - -HALO4_BRIGHTNESS_OFFSET;
+        if let Some(v) = option_named("fixed2!") {
+            e.flags.insert(v);
+        }
+    }
+    e.auto_exposure_screen_brightness -= HALO4_BRIGHTNESS_OFFSET;
+
+    let white = blam_tags::math::RealRgbColor { red: 1.0, green: 1.0, blue: 1.0 };
+    if !has(&cfxs.bloom_large_color.flags, FIXED) {
+        cfxs.bloom_large_color.large_color = white;
+        cfxs.bloom_large_color.flags = only(&[USE_DEFAULT, FIXED]);
+        done.filled.push("bloom_large_color");
+    }
+    if !has(&cfxs.bloom_medium_color.flags, FIXED) {
+        cfxs.bloom_medium_color.medium_color = white;
+        cfxs.bloom_medium_color.flags = only(&[USE_DEFAULT, FIXED]);
+        done.filled.push("bloom_medium_color");
+    }
+    if !has(&cfxs.bloom_small_color.flags, FIXED) {
+        cfxs.bloom_small_color.small_color = white;
+        cfxs.bloom_small_color.flags = only(&[USE_DEFAULT, FIXED]);
+        done.filled.push("bloom_small_color");
+    }
+    let p = &mut cfxs.self_illum_preferred;
+    if !has(&p.flags, FIXED) {
+        p.preferred_exposure = 0.0;
+        p.maximum_change = 0.05;
+        p.m_blend_speed = 0.25;
+        p.flags = only(&[USE_DEFAULT, FIXED]);
+        done.filled.push("self_illum_preferred");
+    }
+    let s = &mut cfxs.self_illum_scale;
+    if !has(&s.flags, FIXED) {
+        s.exposure_change = 0.3;
+        s.maximum_change = 0.05;
+        s.m_blend_speed = 0.25;
+        s.flags = only(&[USE_DEFAULT, FIXED]);
+        done.filled.push("self_illum_scale");
+    }
+    done
+}
+
 /// Whether a parameter's flags hold the named option (`"fixed!"`, `"use
 /// default (ignore these values)"`, …), matched by option name.
 pub fn parameter_flag<E: TagOptionList, S: FlagStorage>(flags: &TagFlags<E, S>, name: &str) -> bool {

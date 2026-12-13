@@ -306,8 +306,8 @@ pub fn reach_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     if options.decorators {
         let inputs = reach_decorator_inputs_load(p, level);
         out.warnings.extend_from_slice(&inputs.warnings);
-        let lighting = ReachDecoratorLighting { mappings: &mappings, sampling: &sampling };
-        out.decorators = reach_decorator_bake(level, &inputs, options.light_decorators.then_some(&lighting));
+        let lighting = ReachDecoratorLighting { mappings: &mappings, sampling: &sampling, light: options.light_decorators };
+        out.decorators = reach_decorator_bake(level, &inputs, Some(&lighting));
         step(&mut out, "decorators");
     }
     out

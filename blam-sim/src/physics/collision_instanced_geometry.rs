@@ -10,7 +10,15 @@
 //! `instanced_geometry_test_vector_internal`, Ares `0x1805384F0`,
 //! `0x180538710`). The MOPP is only a broad phase, so here every instance
 //! whose bounding sphere the segment reaches is tested, which finds the same
-//! hits without Havok.
+//! hits without Havok. Reach's broad phase is the BSP's super-node tree and
+//! a per-(cluster, super node) instance list (Reach Sapien `0x14078E620`,
+//! hash `0x140769EC0`); this one is a [`InstanceBvh`] over the instances'
+//! spheres, which only narrows which instances are tried: the candidates go
+//! through the same ordered loop as a scan of every instance, so the hit is
+//! the same bit for bit ([`InstancedGeometry::test_vector_scan`] is that
+//! scan, kept for the identity tests).
+
+use std::cell::RefCell;
 
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
@@ -56,6 +64,10 @@ pub struct InstancedGeometry {
     pub havok: HavokEnvironment,
     /// Halo 4: why the Havok shapes could not be read.
     pub havok_error: Option<HavokEnvironmentError>,
+    /// The broad phase over `instances`, built by
+    /// [`InstancedGeometry::from_structure_bsp`] (when it does not cover
+    /// every instance, [`InstancedGeometry::test_vector`] scans them all).
+    pub bvh: InstanceBvh,
 }
 
 /// A hit on an instance, in world space.
@@ -73,7 +85,7 @@ impl InstancedGeometry {
     /// has none.
     pub fn from_structure_bsp(root: TagStruct<'_>, game: GameId) -> InstancedGeometry {
         let mut out = InstancedGeometry::default();
-        if game == GameId::Halo4 {
+        if matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
             match HavokEnvironment::from_structure_bsp(root) {
                 Ok(h) => out.havok = h,
                 Err(e) => out.havok_error = Some(e),
@@ -156,17 +168,50 @@ impl InstancedGeometry {
             let (render_center, render_radius) = world(render_center, render_radius);
             out.instances.push(InstanceCollision { instance: i as u16, definition, transform, center, radius, render_center, render_radius });
         }
+        out.bvh = InstanceBvh::build(&out.instances);
         out
     }
 
     /// The nearest hit on any instance along `v` from `p`, nearer than
-    /// `max_t`.
+    /// `max_t`: the instances the [`InstanceBvh`] says the segment may reach,
+    /// in index order, through [`Self::test_instances`] (the same result as
+    /// [`Self::test_vector_scan`]).
     pub fn test_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Option<InstanceHit> {
+        if self.bvh.count != self.instances.len() {
+            return self.test_vector_scan(p, v, max_t, f);
+        }
+        thread_local! {
+            static CANDIDATES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        }
+        CANDIDATES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.clear();
+            // The loop's sphere test reaches at most `min(max_t, 1)` (its
+            // limit only shrinks as hits are found).
+            // `min`/`max` (not `clamp`): a NaN limit reads as 1, as `f32::min`
+            // does in the loop.
+            #[allow(clippy::manual_clamp)]
+            let t1 = max_t.min(1.0).max(0.0);
+            self.bvh.candidates([p.x, p.y, p.z], [v.i, v.j, v.k], t1, &mut c);
+            c.sort_unstable();
+            self.test_instances(c.iter().map(|&i| &self.instances[i as usize]), p, v, max_t, f)
+        })
+    }
+
+    /// [`Self::test_vector`] over every instance, without the broad phase.
+    pub fn test_vector_scan(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Option<InstanceHit> {
+        self.test_instances(self.instances.iter(), p, v, max_t, f)
+    }
+
+    /// The nearest hit among `instances`, taken in the order given: each
+    /// whose sphere the segment reaches up to the nearest hit so far is
+    /// tested in its own space.
+    fn test_instances<'a>(&self, instances: impl Iterator<Item = &'a InstanceCollision>, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Option<InstanceHit> {
         let mut best: Option<InstanceHit> = None;
         let mut best_t = max_t;
         let pw = [p.x, p.y, p.z];
         let vw = [v.i, v.j, v.k];
-        for inst in &self.instances {
+        for inst in instances {
             // A render-only test takes the definition's `render bsp[0]` when
             // it has one (`instanced_geometry_test_vector_internal`, Ares
             // `collisions.cpp:658`, halo3.dll `geometry_test_vector`
@@ -202,6 +247,162 @@ impl InstancedGeometry {
         }
         best
     }
+}
+
+// ---------------------------------------------------------------- broad phase
+
+/// A bounding-volume hierarchy over the instances' spheres. Each leaf box
+/// holds both of an instance's spheres (collision and render bsp), padded
+/// well past rounding, and the segment test is widened the same way, so it
+/// can only return more instances than the exact sphere test in
+/// [`InstancedGeometry::test_vector`] accepts, never fewer.
+#[derive(Debug, Clone, Default)]
+pub struct InstanceBvh {
+    nodes: Vec<BvhNode>,
+    /// Instance indices (into [`InstancedGeometry::instances`]); each leaf
+    /// is a run of them.
+    order: Vec<u32>,
+    /// How many instances it was built over.
+    count: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BvhNode {
+    lo: [f32; 3],
+    hi: [f32; 3],
+    /// A leaf (`count` > 0): `order[first..first + count]`. An inner node:
+    /// its children are the next node and node `first`.
+    first: u32,
+    count: u32,
+}
+
+/// Instances per leaf.
+const BVH_LEAF: usize = 4;
+
+impl InstanceBvh {
+    /// The hierarchy over `instances`: split at the median of the boxes'
+    /// centres along the longest axis of their spread.
+    pub fn build(instances: &[InstanceCollision]) -> InstanceBvh {
+        let boxes: Vec<([f32; 3], [f32; 3])> = instances.iter().map(instance_box).collect();
+        let mut order: Vec<u32> = (0..instances.len() as u32).collect();
+        let mut nodes = Vec::with_capacity(2 * instances.len() / BVH_LEAF + 1);
+        if !instances.is_empty() {
+            build_node(&boxes, &mut order, 0, instances.len(), &mut nodes);
+        }
+        InstanceBvh { nodes, order, count: instances.len() }
+    }
+
+    /// Every instance whose box the segment `p + t·v`, `t` in `[0, t1]`,
+    /// may reach, appended to `out` in no particular order.
+    pub fn candidates(&self, p: [f32; 3], v: [f32; 3], t1: f32, out: &mut Vec<u32>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        // Median splits keep the depth near log2(n / 4); 128 levels is far
+        // beyond any BSP's instance count.
+        let mut stack = [0u32; 128];
+        let mut top = 1usize;
+        while top > 0 {
+            top -= 1;
+            let index = stack[top] as usize;
+            let node = &self.nodes[index];
+            if !segment_reaches_box(p, v, t1, node.lo, node.hi) {
+                continue;
+            }
+            if node.count > 0 {
+                out.extend_from_slice(&self.order[node.first as usize..(node.first + node.count) as usize]);
+            } else {
+                assert!(top + 2 <= stack.len(), "instance BVH deeper than its traversal stack");
+                stack[top] = (index + 1) as u32;
+                stack[top + 1] = node.first;
+                top += 2;
+            }
+        }
+    }
+}
+
+/// An instance's box: both of its spheres (those it has), padded by `0.01 +
+/// 1e-5·(|centre| + r)` for rounding in the exact test.
+fn instance_box(inst: &InstanceCollision) -> ([f32; 3], [f32; 3]) {
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for (c, r) in [(inst.center, inst.radius), (inst.render_center, inst.render_radius)] {
+        if r < 0.0 {
+            continue;
+        }
+        let pad = 0.01 + 1e-5 * (c[0].abs().max(c[1].abs()).max(c[2].abs()) + r);
+        for a in 0..3 {
+            lo[a] = lo[a].min(c[a] - r - pad);
+            hi[a] = hi[a].max(c[a] + r + pad);
+        }
+    }
+    if lo[0] > hi[0] {
+        // No sphere (not kept by the build): an empty box at the origin.
+        return ([0.0; 3], [0.0; 3]);
+    }
+    (lo, hi)
+}
+
+/// Build the node for `order[start..end]` and its subtree; returns its
+/// index.
+fn build_node(boxes: &[([f32; 3], [f32; 3])], order: &mut [u32], start: usize, end: usize, nodes: &mut Vec<BvhNode>) -> usize {
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for &i in &order[start..end] {
+        let (blo, bhi) = boxes[i as usize];
+        for a in 0..3 {
+            lo[a] = lo[a].min(blo[a]);
+            hi[a] = hi[a].max(bhi[a]);
+        }
+    }
+    let index = nodes.len();
+    nodes.push(BvhNode { lo, hi, first: start as u32, count: (end - start) as u32 });
+    if end - start <= BVH_LEAF {
+        return index;
+    }
+    let centre = |i: u32, a: usize| {
+        let (blo, bhi) = boxes[i as usize];
+        (blo[a] + bhi[a]) * 0.5
+    };
+    let (mut clo, mut chi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for &i in &order[start..end] {
+        for a in 0..3 {
+            clo[a] = clo[a].min(centre(i, a));
+            chi[a] = chi[a].max(centre(i, a));
+        }
+    }
+    let axis = (0..3).max_by(|&a, &b| (chi[a] - clo[a]).total_cmp(&(chi[b] - clo[b]))).unwrap_or(0);
+    let mid = start + (end - start) / 2;
+    order[start..end].select_nth_unstable_by(mid - start, |&a, &b| centre(a, axis).total_cmp(&centre(b, axis)));
+    build_node(boxes, order, start, mid, nodes);
+    let right = build_node(boxes, order, mid, end, nodes);
+    nodes[index].first = right as u32;
+    nodes[index].count = 0;
+    index
+}
+
+/// Whether `p + t·v`, `t` in `[0, t1]` widened by 1e-4 at both ends, meets
+/// the box (slab test; a NaN from `0 · ∞` keeps the interval, as `max` and
+/// `min` ignore it).
+fn segment_reaches_box(p: [f32; 3], v: [f32; 3], t1: f32, lo: [f32; 3], hi: [f32; 3]) -> bool {
+    let (mut t_in, mut t_out) = (-1e-4f32, t1 + 1e-4);
+    for a in 0..3 {
+        if v[a] == 0.0 {
+            if p[a] < lo[a] || p[a] > hi[a] {
+                return false;
+            }
+            continue;
+        }
+        let inv = 1.0 / v[a];
+        let (mut ta, mut tb) = ((lo[a] - p[a]) * inv, (hi[a] - p[a]) * inv);
+        if ta > tb {
+            std::mem::swap(&mut ta, &mut tb);
+        }
+        t_in = t_in.max(ta);
+        t_out = t_out.min(tb);
+        if t_in > t_out {
+            return false;
+        }
+    }
+    true
 }
 
 /// `m · p`: `position + scale · (x·forward + y·left + z·up)`.
@@ -278,6 +479,61 @@ mod tests {
         assert!((lp.x - 1.0).abs() < 1e-6 && (lp.y - 2.0).abs() < 1e-6 && (lp.z - 3.0).abs() < 1e-6);
         // A world step of 2 along +y is one local unit along forward.
         assert!((lv.i - 1.0).abs() < 1e-6 && lv.j.abs() < 1e-6);
+    }
+
+    /// The broad phase never drops an instance the exact sphere test takes:
+    /// 3,000 spheres (some with only a render sphere) at level scale, 20,000
+    /// segments of every length, against [`segment_reaches_sphere`].
+    /// Control: the candidates are far fewer than the instances, so the
+    /// filter does narrow.
+    #[test]
+    fn the_bvh_returns_every_instance_the_sphere_test_takes() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let m = rotated();
+        let mut instances = Vec::new();
+        for i in 0..3000u16 {
+            let c = [rnd() * 2000.0 - 1000.0, rnd() * 2000.0 - 1000.0, rnd() * 200.0 - 100.0];
+            let r = rnd() * 8.0;
+            let only_render = i % 7 == 0;
+            let rc = [c[0] + rnd(), c[1], c[2] - rnd()];
+            instances.push(InstanceCollision {
+                instance: i,
+                definition: 0,
+                transform: m,
+                center: c,
+                radius: if only_render { -1.0 } else { r },
+                render_center: rc,
+                render_radius: if i % 3 == 0 { -1.0 } else { r * 1.2 },
+            });
+        }
+        let bvh = InstanceBvh::build(&instances);
+        let mut out = Vec::new();
+        let (mut taken, mut candidates) = (0usize, 0usize);
+        for k in 0..20_000 {
+            let p = [rnd() * 2000.0 - 1000.0, rnd() * 2000.0 - 1000.0, rnd() * 200.0 - 100.0];
+            let len = if k % 2 == 0 { 5.0 } else { 300.0 };
+            let v = [(rnd() - 0.5) * len, (rnd() - 0.5) * len, if k % 5 == 0 { 0.0 } else { (rnd() - 0.5) * len }];
+            let t1 = if k % 3 == 0 { rnd() } else { 1.0 };
+            out.clear();
+            bvh.candidates(p, v, t1, &mut out);
+            candidates += out.len();
+            for (i, inst) in instances.iter().enumerate() {
+                for (c, r) in [(inst.center, inst.radius), (inst.render_center, inst.render_radius)] {
+                    if r >= 0.0 && segment_reaches_sphere(p, v, t1, c, r) {
+                        taken += 1;
+                        assert!(out.contains(&(i as u32)), "segment {k} reaches instance {i} but the BVH dropped it");
+                    }
+                }
+            }
+        }
+        assert!(taken > 100, "the segments meet some spheres ({taken})");
+        assert!(candidates < 20_000 * instances.len() / 50, "the BVH narrows: {candidates} candidates");
     }
 
     #[test]

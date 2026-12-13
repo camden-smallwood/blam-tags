@@ -40,6 +40,7 @@ use blam_tags::test_kits::{definitions_root, kit_tags};
 
 const FORGE_HALO: &str = "levels\\multi\\forge_halo\\forge_halo";
 const M35: &str = "levels\\solo\\m35\\m35";
+const BONEYARD: &str = "levels\\multi\\70_boneyard\\70_boneyard";
 const M35_080_STLI: &str = "levels\\solo\\m35\\m35_080";
 
 fn kit() -> Option<KitFolder> {
@@ -377,43 +378,10 @@ fn m35_assembles() {
         assert!(elsewhere * 2 > compared);
     }
 
-    // Ray light ranks probed scenery as their stored probes do.
-    let mappings = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: false });
-    let sampling = reach_sampling_load(&mut kit, &level);
-    let (mut rays, mut stored) = (Vec::new(), Vec::new());
-    for o in &level.objects {
-        let p = &level.scenario.placements[o.placement as usize];
-        if p.kind != ObjectType::Scenery {
-            continue;
-        }
-        let Some((probe, _)) = level
-            .bsps
-            .iter()
-            .filter(|b| o.bsps.contains(b.index))
-            .filter_map(|b| b.lightmap.as_ref())
-            .find_map(|lm| lm.scenery_probes.iter().find(|s| s.unique_id as u32 == p.unique_id).and_then(|s| s.probe.as_ref()).and_then(reach_probe))
-        else {
-            continue;
-        };
-        let up = euler_basis(p.rotation)[2];
-        let radius = p.bounds.map_or(0.0, |(_, r)| r * p.scale_or_one());
-        for (offset, v) in reach_object_rays(p.kind, &ReachDefinitionLighting::default(), up, radius, false) {
-            let start = RealPoint3d { x: p.position.x + offset[0], y: p.position.y + offset[1], z: p.position.z + offset[2] };
-            if let (ReachSampleOutcome::Success, Some(s)) = reach_sample(&level, &mappings, &sampling, start, RealVector3d { i: v[0], j: v[1], k: v[2] }) {
-                rays.push(brightness(&s.terms));
-                stored.push(brightness(&probe));
-                break;
-            }
-        }
-    }
-    let rho = spearman(&rays, &stored);
-    let mut shuffled = stored.clone();
-    shuffled.rotate_left(stored.len() / 2);
-    let rho_shuffled = spearman(&rays, &shuffled);
-    eprintln!("m35 probed scenery with a ray sample: {}; rank correlation {rho:.3}, shuffled {rho_shuffled:.3}", rays.len());
-    if rays.len() >= 10 {
-        assert!(rho >= 0.5 && rho >= rho_shuffled + 0.3);
-    }
+    // Stored scenery probes are checked by
+    // `boneyard_probed_scenery_take_their_stored_probe`: m35's
+    // zone set 0 BSPs store no scenery probes (`scenery probes` is empty in
+    // m35_000, m35_050 and m35_001), so the check never ran here.
 }
 
 /// R-DECO diagnostic: forge_halo's decorator light bytes as the shader reads
@@ -596,5 +564,358 @@ fn m10_far_rocks_census() {
                 }
             }
         }
+    }
+}
+
+/// DECO-FIX identity gate for the speed work on forge_halo: the instance
+/// broad phase ([`InstancedGeometry::test_vector`]) answers every ray as the
+/// scan of every instance does, bit for bit (instance, surface, t, point,
+/// normal), over 40,000 rays from the decorator placements in ten
+/// directions and across the BSP; and the decorator bake on one thread and
+/// on all of them writes the same bytes. Control: the rays do hit instances
+/// (else the first half proves nothing).
+#[test]
+fn forge_halo_decorator_speed_work_changes_no_result() {
+    use blam_sim::decorators::decorator_bake_reach::{ReachDecoratorLighting, reach_decorator_bake_threads, reach_decorator_inputs_load};
+    use blam_sim::physics::collision_bsp::CollisionTestFlags;
+    let Some(mut kit) = kit() else { return };
+    let level = load(&mut kit, FORGE_HALO);
+    let inputs = reach_decorator_inputs_load(&mut kit, &level);
+    let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
+    let dirs: [[f32; 3]; 10] = [[0.0, 0.0, -3.0], [0.0, 0.0, 3.0], [3.0, 0.0, 0.0], [-3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, -3.0, 0.0], [2.0, 2.0, -1.0], [-40.0, 7.0, -2.0], [9.0, -60.0, 1.0], [0.3, 0.2, -90.0]];
+    let (mut rays, mut instance_hits) = (0usize, 0usize);
+    for b in level.bsps.iter().filter_map(|b| level.collision.bsp(b.index)) {
+        for p in inputs.sets.iter().flat_map(|s| s.placements.iter().step_by(31)).take(4000) {
+            for d in dirs {
+                let start = RealPoint3d { x: p.position.x, y: p.position.y, z: p.position.z + 0.5 };
+                let v = RealVector3d { i: d[0], j: d[1], k: d[2] };
+                for max_t in [1.0f32, 0.37] {
+                    let fast = b.instances.test_vector(start, v, max_t, flags);
+                    let scan = b.instances.test_vector_scan(start, v, max_t, flags);
+                    let key = |h: Option<blam_sim::physics::collision_instanced_geometry::InstanceHit>| {
+                        h.map(|h| (h.instance, h.local.surface, h.local.t.to_bits(), [h.point.x, h.point.y, h.point.z, h.normal.i, h.normal.j, h.normal.k].map(f32::to_bits)))
+                    };
+                    assert_eq!(key(fast), key(scan), "bsp {} ray from {start:?} along {d:?} to {max_t}", b.index);
+                    rays += 1;
+                    instance_hits += usize::from(scan.is_some());
+                }
+            }
+        }
+    }
+    eprintln!("forge_halo: {rays} rays agree, {instance_hits} hit an instance");
+    assert!(instance_hits > 500, "the rays reach instances ({instance_hits})");
+    let mappings = level_sampling_load(&mut kit, &level, SamplingOptions::default());
+    let sampling = reach_sampling_load(&mut kit, &level);
+    let lighting = ReachDecoratorLighting { mappings: &mappings, sampling: &sampling, light: true };
+    let many = reach_decorator_bake_threads(&level, &inputs, Some(&lighting), 0);
+    let one = reach_decorator_bake_threads(&level, &inputs, Some(&lighting), 1);
+    let bytes = |d: &blam_sim::decorators::decorator_bake_reach::ReachDecorators| d.bsps.iter().map(|b| (b.buffers.clone(), b.lit, b.lit_from_sky)).collect::<Vec<_>>();
+    assert_eq!(bytes(&many), bytes(&one), "one thread and many light the same bytes");
+    assert!(many.bsps.iter().map(|b| b.lit).sum::<usize>() > 100_000);
+}
+
+/// DECO-FIX: forge_halo with `light_decorators` off takes the game's unlit
+/// path (Sapien `0x140B1A8C0`): each colour decodes to `(tint·(1−g) +
+/// 0.3·g) × sky 0's ambient` (`0x140B7A350`) within the encoding's quarter
+/// stop, and the sun byte is the sky's `a[11]·255`. Control: the bytes the
+/// bake used to leave (the gamma tint and ground bytes read as RGBE) are
+/// not those colours.
+#[test]
+fn forge_halo_unlit_decorators_take_the_sky_ambient() {
+    use blam_sim::decorators::decorator_bake_reach::{ReachDecoratorLighting, reach_decorator_bake, reach_decorator_inputs_load, tint_byte};
+    let Some(mut kit) = kit() else { return };
+    let level = load(&mut kit, FORGE_HALO);
+    let inputs = reach_decorator_inputs_load(&mut kit, &level);
+    let mappings = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: false });
+    let sampling = reach_sampling_load(&mut kit, &level);
+    let sky = sampling.skies.first().copied().expect("forge_halo has a sky");
+    let t = sky.dual_vmf.expect("its default dual vMF");
+    let sun = sky.sun.map_or([0.0; 3], |s| s.1);
+    let ambient = [0, 1, 2].map(|c| ((t[1][3] * t[1][c] + t[3][c]) + t[2][3] * t[2][3] * sun[c]) * 0.318_309_87);
+    let lighting = ReachDecoratorLighting { mappings: &mappings, sampling: &sampling, light: false };
+    let d = reach_decorator_bake(&level, &inputs, Some(&lighting));
+    let decode = |b: &[u8]| [0, 1, 2].map(|c| f32::from(b[12 + c]) / 255.0 * 2f32.powf(f32::from(b[15]) / 4.0 - 31.75));
+    let (mut n, mut matched, mut worst, mut control) = (0usize, 0usize, 0.0f32, f32::MAX);
+    for (bsp, b) in d.bsps.iter().enumerate() {
+        for (k, buffer) in b.buffers.iter().enumerate() {
+            let set = &inputs.sets[b.sets[k]];
+            // Placement order is lost in the blocks: each instance is
+            // checked against the nearest colour any of the set's
+            // placements should take.
+            let expected: Vec<[f32; 3]> = set
+                .placements
+                .iter()
+                .map(|p| {
+                    let g = f32::from(p.ground_tint) / 255.0;
+                    let tint = p.tint.map(|c| (f32::from(tint_byte(c)) / 255.0).powf(2.2));
+                    [0, 1, 2].map(|c| ((tint[c] * (1.0 - g) + 0.3 * g) * ambient[c]).to_bits())
+                })
+                .collect::<std::collections::BTreeSet<[u32; 3]>>()
+                .into_iter()
+                .map(|e| e.map(f32::from_bits))
+                .collect();
+            for (i, inst) in buffer.chunks(16).enumerate() {
+                let got = decode(inst);
+                // Tinted is in [0, 1]: no channel above the ambient, and lit.
+                assert!((0..3).all(|c| got[c] <= ambient[c] * 1.02) && got.iter().any(|&c| c > 1e-3), "bsp {bsp} set {k} instance {i}: {got:?}");
+                n += 1;
+                if expected.len() > 5000 {
+                    continue;
+                }
+                matched += 1;
+                let nearest = |got: [f32; 3]| expected.iter().map(|e| { let m = e[0].max(e[1]).max(e[2]).max(1e-6); (0..3).map(|c| (got[c] - e[c]).abs() / m).fold(0.0f32, f32::max) }).fold(f32::MAX, f32::min);
+                if i < 50 {
+                    let p0 = &set.placements[i % set.placements.len()];
+                    let old = [tint_byte(p0.tint[0]), tint_byte(p0.tint[1]), tint_byte(p0.tint[2]), p0.ground_tint];
+                    control = control.min(nearest(decode(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, old[0], old[1], old[2], old[3]])));
+                }
+                let best = expected.iter().map(|e| { let m = e[0].max(e[1]).max(e[2]).max(1e-6); (0..3).map(|c| (got[c] - e[c]).abs() / m).fold(0.0f32, f32::max) }).fold(f32::MAX, f32::min);
+                worst = worst.max(best);
+                assert_eq!(inst[4], (t[2][3] * 255.0) as i32 as u8, "bsp {bsp} set {k} instance {i}: the sun byte is the sky's");
+            }
+        }
+    }
+    eprintln!("forge_halo unlit: {n} instances ({matched} matched against their set's colours), ambient {ambient:?}, worst relative error {worst}; old raw bytes miss every expected colour by at least {control}");
+    assert!(n > 100_000, "every placed instance is checked ({n})");
+    assert!(matched > 5000, "enough instances are matched to a colour ({matched})");
+    assert!(worst < 0.05, "every instance is its tinted colour × the sky's ambient within a quarter stop");
+    assert!(control > 0.5, "the old raw bytes, read as RGBE, are not the unlit colour");
+}
+
+/// Probed scenery take their stored probe (MCC rule order: the object's
+/// stored `scenery probes` entry, by object unique id in the BSPs it
+/// touches, before any ray; see the module notes and
+/// `render_objects_static_lighting_reach`). On 70_boneyard (409 stored
+/// scenery probes), every scenery placement with a stored probe and none of
+/// the earlier rules (a parent, `model use sky lighting`, a named airprobe,
+/// `model use airprobe lighting first`) is lit by that probe, terms equal.
+/// Control: scenery without a stored probe never takes the `SceneryProbe`
+/// source. (This replaces a ranking of ray light against stored probes,
+/// which compares different quantities: see
+/// `boneyard_probe_ranking_diagnostic`.)
+#[test]
+fn boneyard_probed_scenery_take_their_stored_probe() {
+    use blam_sim::render::render_objects_static_lighting_reach::{ReachLightingSource, reach_object_lighting, reach_object_lighting_inputs_load};
+    let Some(mut kit) = kit() else { return };
+    let level = load(&mut kit, BONEYARD);
+    let mappings = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: false });
+    let sampling = reach_sampling_load(&mut kit, &level);
+    let inputs = reach_object_lighting_inputs_load(&mut kit, &level);
+    let (mut probed, mut took, mut unprobed, mut unprobed_wrong) = (0usize, 0usize, 0usize, 0usize);
+    for o in &level.objects {
+        let p = &level.scenario.placements[o.placement as usize];
+        if p.kind != ObjectType::Scenery {
+            continue;
+        }
+        let d = inputs.definitions.get(o.placement as usize).copied().flatten().unwrap_or_default();
+        let named = inputs.airprobe_names.get(o.placement as usize).cloned().flatten().is_some();
+        if p.parent.is_some() || d.use_sky_lighting || named || d.use_airprobe_lighting_first {
+            continue;
+        }
+        let stored = level
+            .bsps
+            .iter()
+            .filter(|b| o.bsps.contains(b.index))
+            .filter_map(|b| b.lightmap.as_ref())
+            .find_map(|lm| lm.scenery_probes.iter().find(|s| s.unique_id as u32 == p.unique_id).and_then(|s| s.probe.as_ref()).and_then(reach_probe));
+        let lit = reach_object_lighting(&level, &mappings, &sampling, &inputs, o);
+        match stored {
+            Some((terms, analytical)) => {
+                probed += 1;
+                if lit.source == ReachLightingSource::SceneryProbe && lit.terms == terms && lit.analytical_light_index == analytical {
+                    took += 1;
+                }
+            }
+            None => {
+                unprobed += 1;
+                unprobed_wrong += usize::from(lit.source == ReachLightingSource::SceneryProbe);
+            }
+        }
+    }
+    eprintln!("70_boneyard: {took} of {probed} probed scenery take their stored probe; {unprobed} unprobed, {unprobed_wrong} of them on a scenery probe");
+    assert!(probed >= 100, "boneyard has probed scenery ({probed})");
+    assert_eq!(took, probed, "every probed scenery takes its stored probe");
+    assert_eq!(unprobed_wrong, 0, "the control: no unprobed scenery takes a scenery probe");
+}
+
+/// DECO-FIX: m35_070's per-vertex clusters (zone set 13, BSP 3) read their
+/// probes as the game does, vertex less the cluster's `pervertex block
+/// offset` (MCC `0x1406B8540`): every vertex of a per-vertex part lands
+/// inside its block, from 0. Clusters 0 and 1 carry offsets 4462 and 6264.
+/// Control: the old reading (vertex + offset) runs past the block on every
+/// cluster with an offset, while an offset-0 cluster reads the same either
+/// way.
+#[test]
+fn m35_070_cluster_probes_subtract_the_offset() {
+    use blam_sim::geometry::geometry_sampling_reach::cluster_probe_index;
+    use blam_sim::scenario::scenario_lightmap_reach::reach_bsp_lighting;
+    use blam_sim::scenario::scenario_zone_sets::BspSelection;
+    let Some(mut kit) = kit() else { return };
+    let level = level_load(&mut kit, M35, Some(BspSelection::ZoneSet(13)), &CreationOptions::default()).unwrap_or_else(|e| panic!("{M35}: {e:?}"));
+    let loaded = level.bsps.iter().find(|b| b.index == 3).expect("m35_070 is BSP 3");
+    let lighting = reach_bsp_lighting(loaded.index, loaded.lightmap.as_ref(), loaded.structure.instances.len());
+    let (mut offset_clusters, mut zero_clusters) = (0usize, 0usize);
+    for (c, binding) in lighting.clusters.iter().enumerate() {
+        let Some(binding) = binding else { continue };
+        let Some(buffer) = lighting.per_vertex.get(usize::from(binding.block)).and_then(Option::as_ref) else { continue };
+        let Some(mesh) = loaded.structure.clusters.get(c).and_then(|x| x.mesh).and_then(|m| loaded.geometry.meshes.get(usize::from(m))) else { continue };
+        let vertices: Vec<usize> = mesh
+            .parts
+            .iter()
+            .filter(|p| p.part_flags.per_vertex_lightmap_part)
+            .flat_map(|p| mesh.indices[p.index_start as usize..(p.index_start + p.index_count) as usize].iter().map(|&i| i as usize))
+            .collect();
+        if vertices.is_empty() {
+            continue;
+        }
+        let (lo, hi) = (vertices.iter().min().copied().unwrap(), vertices.iter().max().copied().unwrap());
+        eprintln!("m35_070 cluster {c}: block {} of {} probes, offset {}, per-vertex vertices {lo}..={hi}", binding.block, buffer.probes, binding.offset);
+        let game: Vec<Option<usize>> = vertices.iter().map(|&v| cluster_probe_index(v, binding.offset)).collect();
+        assert!(game.iter().all(|p| p.is_some_and(|p| p < buffer.probes)), "cluster {c}: every vertex less the offset is a probe of the block");
+        if binding.offset > 0 {
+            offset_clusters += 1;
+            assert!(hi + binding.offset as usize >= buffer.probes, "cluster {c}: the old vertex + offset runs past the block");
+        } else {
+            zero_clusters += 1;
+            assert!(vertices.iter().all(|&v| cluster_probe_index(v, 0) == Some(v)), "cluster {c}: offset 0 reads the vertex");
+        }
+    }
+    assert!(offset_clusters >= 2, "clusters 0 and 1 carry offsets ({offset_clusters})");
+    eprintln!("m35_070: {offset_clusters} clusters with an offset, {zero_clusters} without");
+}
+
+/// Why ray light is not expected to rank like the stored scenery probes:
+/// the lightmapper places each scenery probe at the object's bounding centre
+/// (the definition's centre through model node 0 and the placement, MCC
+/// Reach tool `faux_scenario_load`, "center_relative_to_root_node" →
+/// "center_in_world_space") and gathers it over points of the object's own
+/// model (`faux_model_get_points`): light around the object. A scenery ray
+/// starts at the object's origin and reads the ground lightmap under it. On
+/// 70_boneyard (2026-12-12) the stored probes rank against the bake's own
+/// airprobe blend at only 0.058 and against our rays at 0.126, with equal
+/// units (median 2.22 vs 2.23).
+///
+/// DECO-FIX diagnostic for the boneyard ranking: per probed scenery
+/// placement, the stored probe (S), the first successful object ray (R) with
+/// what it hit (cluster per-pixel, cluster per-vertex, instance, sky
+/// stand-in) and how far, and the airprobe blend at the origin (A, another
+/// bake of the same solve). Prints the rank correlations S~R by hit kind,
+/// S~A, and the S/R and S/A median ratios (units).
+#[test]
+#[ignore]
+fn boneyard_probe_ranking_diagnostic() {
+    use blam_sim::geometry::geometry_sampling_reach::reach_sample_air_probes;
+    let Some(mut kit) = kit() else { return };
+    let level = load(&mut kit, BONEYARD);
+    let mappings = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: false });
+    let sampling = reach_sampling_load(&mut kit, &level);
+    // (stored, ray, air, kind, distance)
+    let mut rows: Vec<(f32, f32, Option<f32>, &'static str, f32)> = Vec::new();
+    let mut hits: Vec<(f32, RealPoint3d, Option<u16>)> = Vec::new();
+    // (stored terms, ray terms)
+    let mut pairs: Vec<(VmfTerms, VmfTerms)> = Vec::new();
+    for o in &level.objects {
+        let p = &level.scenario.placements[o.placement as usize];
+        if p.kind != ObjectType::Scenery {
+            continue;
+        }
+        let Some((probe, _)) = level
+            .bsps
+            .iter()
+            .filter(|b| o.bsps.contains(b.index))
+            .filter_map(|b| b.lightmap.as_ref())
+            .find_map(|lm| lm.scenery_probes.iter().find(|s| s.unique_id as u32 == p.unique_id).and_then(|s| s.probe.as_ref()).and_then(reach_probe))
+        else {
+            continue;
+        };
+        let air = reach_sample_air_probes(&level, o.bsps, p.position).map(|(t, _)| brightness(&t));
+        let up = euler_basis(p.rotation)[2];
+        let radius = p.bounds.map_or(0.0, |(_, r)| r * p.scale_or_one());
+        for (offset, v) in reach_object_rays(p.kind, &ReachDefinitionLighting::default(), up, radius, false) {
+            let start = RealPoint3d { x: p.position.x + offset[0], y: p.position.y + offset[1], z: p.position.z + offset[2] };
+            if let (ReachSampleOutcome::Success, Some(s)) = reach_sample(&level, &mappings, &sampling, start, RealVector3d { i: v[0], j: v[1], k: v[2] }) {
+                let kind = match (s.instance, s.cluster) {
+                    (Some(_), _) if s.analytical_light_index == 0 && s.albedo == [1.0; 3] => "instance, no data (sky)",
+                    (Some(_), _) => "instance",
+                    (None, Some(_)) if s.terms[2][2] == 1.0 => "cluster per-vertex",
+                    (None, Some(_)) => "cluster per-pixel",
+                    _ => "other",
+                };
+                let d = ((s.point.x - start.x).powi(2) + (s.point.y - start.y).powi(2) + (s.point.z - start.z).powi(2)).sqrt();
+                rows.push((brightness(&probe), brightness(&s.terms), air, kind, d));
+                pairs.push((probe, s.terms));
+                hits.push((brightness(&s.terms), s.point, s.cluster));
+                break;
+            }
+        }
+    }
+    type Row = (f32, f32, Option<f32>, &'static str, f32);
+    let col = |f: &dyn Fn(&Row) -> Option<(f32, f32)>| {
+        let (a, b): (Vec<f32>, Vec<f32>) = rows.iter().filter_map(f).unzip();
+        (spearman(&a, &b), a.len())
+    };
+    let median = |mut v: Vec<f32>| {
+        v.sort_by(f32::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    };
+    eprintln!("boneyard: {} probed scenery with a ray sample", rows.len());
+    eprintln!("  S~R all: {:?}", col(&|r| Some((r.0, r.1))));
+    for kind in ["cluster per-pixel", "cluster per-vertex", "instance", "instance, no data (sky)", "other"] {
+        eprintln!("  S~R {kind}: {:?}", col(&|r| (r.3 == kind).then_some((r.0, r.1))));
+    }
+    eprintln!("  S~R hit within 1 wu: {:?}; beyond: {:?}", col(&|r| (r.4 <= 1.0).then_some((r.0, r.1))), col(&|r| (r.4 > 1.0).then_some((r.0, r.1))));
+    eprintln!("  S~A: {:?}; R~A: {:?}", col(&|r| r.2.map(|a| (r.0, a))), col(&|r| r.2.map(|a| (r.1, a))));
+    eprintln!(
+        "  median S {}, R {}, A {}; median S/R {}, S/A {}",
+        median(rows.iter().map(|r| r.0).collect()),
+        median(rows.iter().map(|r| r.1).collect()),
+        median(rows.iter().filter_map(|r| r.2).collect()),
+        median(rows.iter().map(|r| r.0 / r.1.max(1e-6)).collect()),
+        median(rows.iter().filter_map(|r| r.2.map(|a| r.0 / a.max(1e-6))).collect())
+    );
+    for r in rows.iter().take(25) {
+        eprintln!("  S {:.3} R {:.3} A {:?} {} d {:.2}", r.0, r.1, r.2, r.3, r.4);
+    }
+    // The sun: each side's sun mask (terms[0][3]) and the light with the
+    // sky's sun added through it.
+    let sun = sampling.skies.first().and_then(|k| k.sun).map_or(0.0, |(_, i)| i[0] + i[1] + i[2]);
+    let agree = pairs.iter().filter(|(a, b)| (a[0][3] > 0.5) == (b[0][3] > 0.5)).count();
+    let lit_s = pairs.iter().filter(|(a, _)| a[0][3] > 0.5).count();
+    let lit_r = pairs.iter().filter(|(_, b)| b[0][3] > 0.5).count();
+    let total = |t: &VmfTerms| brightness(t) + t[0][3] * sun;
+    let (ts, tr): (Vec<f32>, Vec<f32>) = pairs.iter().map(|(a, b)| (total(a), total(b))).unzip();
+    let (ms, mr): (Vec<f32>, Vec<f32>) = pairs.iter().map(|(a, b)| (a[0][3], b[0][3])).unzip();
+    eprintln!("  sun sum {sun}; mask agree {agree}/{}; stored in sun {lit_s}, ray in sun {lit_r}; S~R with sun {:.3}; mask~mask {:.3}", pairs.len(), spearman(&ts, &tr), spearman(&ms, &mr));
+    let mut counts: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+    for r in rows.iter().filter(|r| r.3 == "cluster per-pixel") {
+        *counts.entry(r.1.to_bits()).or_default() += 1;
+    }
+    let mut top: Vec<(usize, f32)> = counts.iter().map(|(b, n)| (*n, f32::from_bits(*b))).collect();
+    top.sort_by_key(|t| std::cmp::Reverse(t.0));
+    if let Some(&(_, v)) = top.first() {
+        for h in hits.iter().filter(|h| h.0 == v) {
+            eprintln!("    value {v} at {:?} cluster {:?}", h.1, h.2);
+        }
+    }
+    eprintln!("  per-pixel ray values: {} distinct of {}; most repeated {:?}", counts.len(), rows.iter().filter(|r| r.3 == "cluster per-pixel").count(), &top[..top.len().min(6)]);
+    // The key: placement ids against the stored probes' object ids.
+    let probes: Vec<_> = level.bsps.iter().filter_map(|b| b.lightmap.as_ref()).flat_map(|l| l.scenery_probes.iter()).collect();
+    let ids: Vec<u32> = level.scenario.placements.iter().map(|p| p.unique_id).collect();
+    let mut dup = ids.clone();
+    dup.sort_unstable();
+    dup.dedup();
+    eprintln!("  {} placements, {} distinct ids; {} scenery probes", ids.len(), dup.len(), probes.len());
+    for pr in probes.iter().take(8) {
+        let owners: Vec<(u32, String)> = level.scenario.placements.iter().enumerate().filter(|(_, p)| p.unique_id == pr.unique_id as u32).map(|(i, p)| (i as u32, format!("{:?} origin {:?}", p.kind, p.origin_bsp))).collect();
+        eprintln!("  probe id {:#x} type {:?} origin {:?}: placements {owners:?}", pr.unique_id, pr.object_type, pr.origin_bsp);
+    }
+    for pr in probes.iter().take(4) {
+        eprintln!("  probe terms {:?}", pr.probe.as_ref().and_then(reach_probe));
+    }
+    for a in level.bsps.iter().filter_map(|b| b.lightmap.as_ref()).flat_map(|l| l.airprobes.iter()).take(3) {
+        eprintln!("  airprobe terms {:?}", a.probe.as_ref().and_then(reach_probe));
+    }
+    for p in level.scenario.placements.iter().filter(|p| p.kind == ObjectType::Scenery).take(5) {
+        eprintln!("  scenery placement id {:#x} origin {:?} name {:?}", p.unique_id, p.origin_bsp, p.name);
     }
 }

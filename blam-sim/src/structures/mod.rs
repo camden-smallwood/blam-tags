@@ -22,4 +22,5 @@ pub mod structure_detail_objects_halo1;
 pub mod structure_runtime_decals_halo1;
 pub mod structure_lighting_info_halo4;
 pub mod structure_instance_imposters_reach;
+pub mod structure_instance_group_visibility_reach;
 pub mod structure_runtime_decals_halo4;

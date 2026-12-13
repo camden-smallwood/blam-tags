@@ -333,6 +333,113 @@ fn decorator_instances_decode_back_to_their_placements() {
     }
 }
 
+/// DECO-FIX identity gate for the speed work on guardian: the instance
+/// broad phase answers every ray as the scan of every instance does, bit for
+/// bit, over rays from the decorator placements in ten directions; the bake
+/// on one thread and on all of them writes the same bytes. Control: the rays
+/// do hit instances.
+#[test]
+fn decorator_speed_work_changes_no_result() {
+    use blam_sim::decorators::decorator_bake::decorator_bake_threads;
+    let Some((mut kit, level)) = guardian() else { return };
+    let sampling = sampling(&mut kit, &level, SamplingOptions::default());
+    let inputs = decorator_bake_inputs_load(&mut kit, &level);
+    let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
+    let dirs: [[f32; 3]; 10] = [[0.0, 0.0, -3.0], [0.0, 0.0, 3.0], [3.0, 0.0, 0.0], [-3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, -3.0, 0.0], [2.0, 2.0, -1.0], [-40.0, 7.0, -2.0], [9.0, -60.0, 1.0], [0.3, 0.2, -90.0]];
+    let (mut rays, mut instance_hits) = (0usize, 0usize);
+    for b in level.bsps.iter().filter_map(|b| level.collision.bsp(b.index)) {
+        for p in inputs.sets.iter().flat_map(|s| s.placements.iter().step_by(3)).take(6000) {
+            for d in dirs {
+                let start = RealPoint3d { x: p.position.x, y: p.position.y, z: p.position.z + 0.5 };
+                let v = RealVector3d { i: d[0], j: d[1], k: d[2] };
+                for max_t in [1.0f32, 0.37] {
+                    let fast = b.instances.test_vector(start, v, max_t, flags);
+                    let scan = b.instances.test_vector_scan(start, v, max_t, flags);
+                    let key = |h: Option<blam_sim::physics::collision_instanced_geometry::InstanceHit>| {
+                        h.map(|h| (h.instance, h.local.surface, h.local.t.to_bits(), [h.point.x, h.point.y, h.point.z, h.normal.i, h.normal.j, h.normal.k].map(f32::to_bits)))
+                    };
+                    assert_eq!(key(fast), key(scan), "bsp {} ray from {start:?} along {d:?} to {max_t}", b.index);
+                    rays += 1;
+                    instance_hits += usize::from(scan.is_some());
+                }
+            }
+        }
+    }
+    eprintln!("guardian: {rays} rays agree, {instance_hits} hit an instance");
+    assert!(instance_hits > 200, "the rays reach instances ({instance_hits})");
+    let many = decorator_bake_threads(&level, &sampling, &inputs, DecoratorBakeOptions { light: true }, 0);
+    let one = decorator_bake_threads(&level, &sampling, &inputs, DecoratorBakeOptions { light: true }, 1);
+    let bytes = |d: &DecoratorGroups| d.bsps.iter().map(|b| (b.buffers.clone(), b.lit, b.unlit_removed)).collect::<Vec<_>>();
+    assert_eq!(bytes(&many), bytes(&one), "one thread and many light the same bytes");
+}
+
+/// DECO-FIX: unlit (`light_decorators` off) Halo 3 instances carry the tint
+/// × 1, RGBE-encoded, as the tool's and Sapien's unlit path writes it (T
+/// `0x140C4AF00`, Sapien `0x1407F1290`): each instance, matched to its own
+/// placement by its decoded position, decodes to that placement's linear
+/// tint within the encoding's step. Control: the bytes the bake used to
+/// leave (the placement's sRGB tint bytes and its ground byte, read as
+/// RGBE) against the same placement's tint at the same bar meet it on under
+/// 1% (an offline count over guardian's 6,548 placements found none; the
+/// earlier control matched against any placement of the set, where a
+/// bright, pale tint with a ground byte near 127 (an RGBE scale near 1)
+/// reads back as its sRGB value, which lands on another placement's
+/// lighter tint).
+#[test]
+fn unlit_decorators_carry_the_tint_as_rgbe() {
+    use blam_sim::decorators::decorator_bake::{decode_rgbe, linear_to_srgb, srgb_to_linear};
+    let Some((mut kit, level)) = guardian() else { return };
+    let sampling = sampling(&mut kit, &level, SamplingOptions { albedo: false });
+    let (inputs, unlit) = bake(&mut kit, &level, &sampling, false);
+    let err = |got: [f32; 3], t: [f32; 3]| {
+        let m = t[0].max(t[1]).max(t[2]).max(1e-6);
+        (0..3).map(|c| (got[c] - t[c]).abs() / m).fold(0.0f32, f32::max)
+    };
+    let (mut n, mut matched, mut worst, mut old_close) = (0usize, 0usize, 0.0f32, 0usize);
+    for b in &unlit.bsps {
+        for g in b.clusters.iter().flatten() {
+            let set = &inputs.sets[b.sets[g.set as usize]];
+            let def = set.definition.as_ref().unwrap();
+            // Each placement's transformed position, linear tint (through
+            // its packed byte) and old bytes read as RGBE.
+            let targets: Vec<([f32; 3], [f32; 3], [f32; 3])> = set
+                .placements
+                .iter()
+                .filter_map(|pl| {
+                    let m = *def.type_meshes.get(pl.type_index as usize)?;
+                    let ip = def.instance_placements.get(usize::try_from(m).ok()?)?;
+                    let [f, l, u] = quaternion_basis(pl.rotation);
+                    let lp = ip.position;
+                    let p = [0, 1, 2].map(|k| [pl.position.x, pl.position.y, pl.position.z][k] + lp[0] * f[k] + lp[1] * l[k] + lp[2] * u[k]);
+                    let raw = pl.tint.map(|c| (linear_to_srgb(c) * 255.0) as u8);
+                    let tint = raw.map(|r| srgb_to_linear(f32::from(r) / 255.0));
+                    Some((p, tint, decode_rgbe([raw[0], raw[1], raw[2], pl.ground_tint])))
+                })
+                .collect();
+            let buffer = &b.buffers[g.buffer as usize];
+            let tolerance = g.bounds_scale.iter().fold(0.0f32, |a, &s| a.max(s)) * 2.0 + 1e-4;
+            for k in 0..g.count as usize {
+                let at = g.byte_offset as usize + 16 * k;
+                let bytes: [u8; 16] = buffer[at..at + 16].try_into().unwrap();
+                n += 1;
+                let p = decode_position(&bytes, g);
+                let own: Vec<&([f32; 3], [f32; 3], [f32; 3])> = targets.iter().filter(|(t, _, _)| (0..3).all(|i| (t[i] - p[i]).abs() <= tolerance)).collect();
+                if own.is_empty() {
+                    continue;
+                }
+                matched += 1;
+                let got = decode_rgbe(bytes[12..16].try_into().unwrap());
+                worst = worst.max(own.iter().map(|(_, t, _)| err(got, *t)).fold(f32::MAX, f32::min));
+                old_close += usize::from(own.iter().map(|(_, t, old)| err(*old, *t)).fold(f32::MAX, f32::min) < 0.02);
+            }
+        }
+    }
+    eprintln!("guardian unlit: {n} instances, {matched} matched to their placement, worst relative error {worst}; the old raw bytes meet the same bar on {old_close}");
+    assert!(matched * 100 >= n * 99, "99% of instances find their placement");
+    assert!(worst < 0.02, "each instance is its placement's tint");
+    assert!(old_close * 100 < matched, "the raw bytes read as RGBE are not the tint ({old_close} of {matched} meet the bar)");
+}
+
 // ---------------------------------------------------------------- decals
 
 #[test]

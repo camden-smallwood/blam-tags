@@ -422,6 +422,73 @@ impl RenderMethod {
     }
 }
 
+impl RenderMethod {
+    /// `sub_140B33B60(method, 1)`, which Reach's render method postprocess
+    /// (`sub_140B32C00`, MCC Reach Sapien) runs on every method it loads,
+    /// after [`Self::version_update`] and the reference merge: the
+    /// direction-1 inverse of `specular_color_by_angle`'s gathering. The
+    /// shaders hold only `specular_color_by_angle`, a two-color exponent
+    /// (bottom color the normal direction, top the glancing one); the pixel
+    /// shaders read the parts:
+    /// - `cook_torrance` / `organism`: `specular_tint` its color 0,
+    ///   `fresnel_color` its color 1, `fresnel_curve_steepness` its
+    ///   exponent;
+    /// - `two_lobe_phong`: `normal_specular_tint`, `glancing_specular_tint`
+    ///   and `fresnel_curve_steepness` alike.
+    ///
+    /// Each part is (re)written as a constant (created when missing); a
+    /// method without `specular_color_by_angle`, or of another material
+    /// model, is left as it is. Colors are read through the color graph's
+    /// slots (`c_function_definition::get_color`, `byte_141926F60`); the
+    /// exponent is the exponent graph's (`sub_140512600`), 1 for an
+    /// identity function, and a function of another type is first made an
+    /// exponent, as the game does.
+    pub fn specular_color_by_angle_to_components(&mut self, definition: &RenderMethodDefinition) {
+        use RenderMethodParameterType::{Color, Real};
+        let names = if self.has_option(definition, "material_model", "two_lobe_phong") {
+            ["normal_specular_tint", "glancing_specular_tint"]
+        } else if self.has_option(definition, "material_model", "cook_torrance")
+            || self.has_option(definition, "material_model", "organism")
+        {
+            ["specular_tint", "fresnel_color"]
+        } else {
+            return;
+        };
+        let Some(source) = self.find("specular_color_by_angle", Color) else {
+            return;
+        };
+        let Some(mut function) = self.parameters[source].animated_parameters.first().and_then(|a| a.function.clone()) else {
+            return;
+        };
+        let kind = function.function_type();
+        if kind != FunctionType::Exponent && kind != FunctionType::Identity {
+            function = as_exponent(&function).unwrap_or(function);
+        }
+        // `byte_141926F60`: each color graph type's color index → stored slot.
+        const SLOTS: [[usize; 4]; 5] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 3, 0, 0], [0, 1, 3, 0], [0, 1, 2, 3]];
+        let color = |index: usize| -> Option<u32> {
+            let header = function.as_blob()?.header();
+            let slot = SLOTS.get(header.color_graph_type as usize)?.get(index).copied()?;
+            header.colors().get(slot).copied()
+        };
+        let exponent = if function.function_type() == FunctionType::Exponent {
+            TagFunctionEditor::from_function(function.clone()).exponent_params(0).map_or(1.0, |p| p.exponent)
+        } else {
+            1.0
+        };
+        let colors = [color(0), color(1)];
+        for (name, argb) in names.iter().zip(colors) {
+            let Some(argb) = argb else { continue };
+            let at = self.find_or_add(name, Color);
+            self.parameters[at].animated_parameters =
+                vec![animated(RenderMethodAnimatedParameterType::Color, Some(BlobFunction::new_constant_color(argb).into()))];
+        }
+        let at = self.find_or_add("fresnel_curve_steepness", Real);
+        self.parameters[at].real_parameter = exponent;
+        self.parameters[at].animated_parameters = vec![animated(RenderMethodAnimatedParameterType::Value, Some(constant(exponent)))];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
