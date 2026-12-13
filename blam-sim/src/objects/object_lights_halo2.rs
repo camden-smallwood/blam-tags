@@ -263,7 +263,7 @@ pub fn chocolate_mountain_load(p: &mut dyn TagProvider, level: &Level, warnings:
             None
         }
     })?;
-    r.group = CHOCOLATE_MOUNTAIN_GROUP.to_owned();
+    CHOCOLATE_MOUNTAIN_GROUP.clone_into(&mut r.group);
     match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => Some(ChocolateMountain::from_tag(&r, &t)),
         Err(e) => {

@@ -3145,7 +3145,7 @@ impl VertexFields {
             node_indices: field(self.node_indices),
             node_weights: field(self.node_weights),
         };
-        decode_vertex_read(read, bounds, rigid_node_index)
+        decode_vertex_read(&read, bounds, rigid_node_index)
     }
 }
 
@@ -3184,10 +3184,10 @@ fn decode_render_vertex(
         node_indices: v.field("node indices"),
         node_weights: v.field("node weights"),
     };
-    decode_vertex_read(read, bounds, rigid_node_index)
+    decode_vertex_read(&read, bounds, rigid_node_index)
 }
 
-fn decode_vertex_read(read: VertexRead<'_>, bounds: &CompressionBounds, rigid_node_index: Option<i16>) -> RenderVertex {
+fn decode_vertex_read(read: &VertexRead<'_>, bounds: &CompressionBounds, rigid_node_index: Option<i16>) -> RenderVertex {
     let position = bounds.decompress_position(read.position);
     let normal = read.normal.as_vector();
     let tangent = read.tangent.as_vector();

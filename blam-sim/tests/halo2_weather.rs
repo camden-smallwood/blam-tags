@@ -447,6 +447,7 @@ fn live_plates_scroll_with_the_turn_and_the_fall() {
     // clamp holds gravity at the tag's speed); x stays.
     let x = live.scroll().map(|s| s[0]);
     live.frame(&p, &turned, Some(5.25), 1.0, [0.0; 3]);
+    #[allow(clippy::needless_range_loop, reason = "each layer checked against its own expected value")]
     for i in 0..3 {
         assert!((live.scroll()[i][1] + 7.0 * 0.25).abs() < 1e-3 && (live.scroll()[i][0] - x[i]).abs() < 1e-3, "{i}: {:?}", live.scroll()[i]);
     }

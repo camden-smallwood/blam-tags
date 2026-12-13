@@ -186,6 +186,9 @@ impl Vm<'_> {
         let sum: [f32; 3] = std::array::from_fn(|k| b.max[k] + b.min[k]);
         let size: [f32; 3] = std::array::from_fn(|k| b.max[k] - b.min[k]);
         let mut inside = true;
+        // `!(x < 0)` on purpose: a NaN distance counts as outside, as the
+        // game's compare does.
+        #[allow(clippy::neg_cmp_op_on_partial_ord, reason = "a NaN distance falls outside, as in the game")]
         for (n, abs, w) in &self.planes {
             let extent = abs[0] * size[0] + abs[1] * size[1] + abs[2] * size[2];
             let distance = (n[1] * sum[1] + n[0] * sum[0]) + (n[2] * sum[2] + w);

@@ -221,6 +221,9 @@ impl AxisSweep {
     /// as float bits shifted 7, the low 16 bits; the minimum made even, the
     /// maximum odd.
     pub fn quantize(&self, aabb: &Aabb) -> ([u16; 3], [u16; 3]) {
+        // Not `clamp`: `min` then `max` takes a NaN to 65532 as the game's
+        // `fminf`/`fmaxf` do; `clamp` would keep it NaN.
+        #[allow(clippy::manual_clamp, reason = "min then max sends NaN to 65532, as the game does")]
         let to_int = |v: f32| -> u16 {
             let x = (v.min(65532.0).max(0.0)) + 65536.0;
             (x.to_bits() >> 7) as u16
@@ -648,84 +651,82 @@ pub fn tool_qsort(order: &mut [usize], greater: impl Fn(usize, usize) -> bool) {
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let (mut lo, mut hi) = (0usize, n - 1);
     'outer: loop {
-        loop {
-            let size = hi - lo + 1;
-            if size <= 8 {
-                while hi > lo {
-                    let mut max = lo;
-                    for p in lo + 1..=hi {
-                        if greater(order[p], order[max]) {
-                            max = p;
-                        }
+        let size = hi - lo + 1;
+        if size <= 8 {
+            while hi > lo {
+                let mut max = lo;
+                for p in lo + 1..=hi {
+                    if greater(order[p], order[max]) {
+                        max = p;
                     }
-                    order.swap(max, hi);
-                    hi -= 1;
                 }
+                order.swap(max, hi);
+                hi -= 1;
+            }
+            match stack.pop() {
+                Some((l, h)) => {
+                    lo = l;
+                    hi = h;
+                    continue;
+                }
+                None => break 'outer,
+            }
+        }
+        let mid = lo + size / 2;
+        order.swap(mid, lo);
+        let mut l = lo;
+        let mut h = hi + 1;
+        loop {
+            loop {
+                l += 1;
+                if !(l <= hi && !greater(order[l], order[lo])) {
+                    break;
+                }
+            }
+            loop {
+                h -= 1;
+                if !(h > lo && !greater(order[lo], order[h])) {
+                    break;
+                }
+            }
+            if h < l {
+                break;
+            }
+            order.swap(l, h);
+        }
+        order.swap(lo, h);
+        // Left part lo..h−1, right part l..hi.
+        let left = (h as isize - 1) - lo as isize;
+        let right = hi as isize - l as isize;
+        if left >= right {
+            if lo + 1 < h {
+                stack.push((lo, h - 1));
+            }
+            if l >= hi {
                 match stack.pop() {
-                    Some((l, h)) => {
-                        lo = l;
-                        hi = h;
-                        continue;
+                    Some((a, b)) => {
+                        lo = a;
+                        hi = b;
                     }
                     None => break 'outer,
                 }
+            } else {
+                lo = l;
             }
-            let mid = lo + size / 2;
-            order.swap(mid, lo);
-            let mut l = lo;
-            let mut h = hi + 1;
-            loop {
-                loop {
-                    l += 1;
-                    if !(l <= hi && !greater(order[l], order[lo])) {
-                        break;
-                    }
-                }
-                loop {
-                    h -= 1;
-                    if !(h > lo && !greater(order[lo], order[h])) {
-                        break;
-                    }
-                }
-                if h < l {
-                    break;
-                }
-                order.swap(l, h);
+        } else {
+            if l < hi {
+                stack.push((l, hi));
             }
-            order.swap(lo, h);
-            // Left part lo..h−1, right part l..hi.
-            let left = (h as isize - 1) - lo as isize;
-            let right = hi as isize - l as isize;
-            if left >= right {
-                if lo + 1 < h {
-                    stack.push((lo, h - 1));
-                }
-                if l >= hi {
-                    match stack.pop() {
-                        Some((a, b)) => {
-                            lo = a;
-                            hi = b;
-                        }
-                        None => break 'outer,
+            if lo + 1 >= h {
+                match stack.pop() {
+                    Some((a, b)) => {
+                        lo = a;
+                        hi = b;
                     }
-                } else {
-                    lo = l;
+                    None => break 'outer,
                 }
             } else {
-                if l < hi {
-                    stack.push((l, hi));
-                }
-                if lo + 1 >= h {
-                    match stack.pop() {
-                        Some((a, b)) => {
-                            lo = a;
-                            hi = b;
-                        }
-                        None => break 'outer,
-                    }
-                } else {
-                    hi = h - 1;
-                }
+                hi = h - 1;
             }
         }
     }
@@ -905,7 +906,7 @@ mod tests {
         // An edge with no constraint joins too, unless a side is fixed.
         let bare = PhysicsModel { edges: vec![edge(0, 1, 0, false)], ..model.clone() };
         assert_eq!(havok_bodies(&bare, |_| true).len(), 1);
-        let mut fixed = bare.clone();
+        let mut fixed = bare;
         fixed.rigid_bodies[2].motion = MotionType::Fixed;
         assert_eq!(havok_bodies(&fixed, |_| true).len(), 2);
         // An object-space body is the only body.

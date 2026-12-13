@@ -191,6 +191,7 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
             }
         }
     }
+    #[allow(clippy::type_complexity, reason = "one local table, read only here")]
     let mut shared_by_cluster: Vec<Vec<(Vec<u16>, Vec<Vec<[u16; 3]>>)>> = vec![Vec::new(); cluster_count];
     for (set, per_material) in shared {
         shared_by_cluster[usize::from(set[0])].push((set, per_material));

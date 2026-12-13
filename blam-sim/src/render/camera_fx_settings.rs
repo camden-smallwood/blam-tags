@@ -171,7 +171,7 @@ pub fn camera_fx_settings_postprocess_with(cfxs: &mut CameraFxSettings, editing:
 /// The stops a Halo 4 `fixed2!` tag stores its `auto-exposure screen
 /// brightness` above the runtime's: the tag holds `log2(b) + 7.9657841`
 /// (`2^-7.9657841` ≈ 0.004), the runtime `log2(b)`.
-pub const HALO4_BRIGHTNESS_OFFSET: f32 = 7.965_784_1;
+pub const HALO4_BRIGHTNESS_OFFSET: f32 = 7.965_784;
 
 /// `c_camera_fx_settings::postprocess(tag, cfxs, LoadContext)` as Halo 4
 /// and Halo 2 Anniversary multiplayer run it (H4 MCC Sapien `0x140C01C20`,

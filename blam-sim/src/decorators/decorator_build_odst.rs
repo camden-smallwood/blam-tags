@@ -668,8 +668,8 @@ pub fn odst_decorator_build(level: &Level, inputs: &OdstDecoratorInputs) -> Deco
 /// The game's RGBE packing of a lit colour (`0x14092B010`'s tail): `m` the
 /// largest channel; zeros when `m ≤ 1e-32` (compared as a double);
 /// else from `frexp(m) = f·2^e`, `t = 2^e` and `E = 4e`, then `t ×=
-/// 2^-¼` once and, while `t > m`, again with `E −= 1` (so `E = ⌊4·log₂ m⌋
-/// + 1` reached by float steps); rgb `trunc(clamp(c·255/2^(E/4), 0, 255))`,
+/// 2^-¼` once and, while `t > m`, again with `E −= 1` (so
+/// `E = ⌊4·log₂ m⌋ + 1` reached by float steps); rgb `trunc(clamp(c·255/2^(E/4), 0, 255))`,
 /// a `trunc(clamp(E + 127, 0, 255))`. The shader reads `rgb/255 ·
 /// 2^(a·63.75/255·… − 31.75)` = `rgb/255 · 2^(E/4)`.
 pub fn odst_encode_rgbe(c: [f32; 3]) -> [u8; 4] {
@@ -860,9 +860,9 @@ pub fn odst_decorators_light(level: &Level, sampling: &LevelSampling, inputs: &O
                 group.count = kept as u16;
                 if def.valid_count > 1 {
                     let range = &mut buffer[base..base + 16 * kept];
-                    let mut packed: Vec<[u8; 16]> = range.chunks_exact(16).map(|c| c.try_into().expect("16 bytes")).collect();
+                    let mut packed: Vec<[u8; 16]> = range.as_chunks::<16>().0.to_vec();
                     packed.sort_by_key(|b| b[7]);
-                    for (dst, b) in range.chunks_exact_mut(16).zip(&packed) {
+                    for (dst, b) in range.as_chunks_mut::<16>().0.iter_mut().zip(&packed) {
                         dst.copy_from_slice(b);
                     }
                     group.model_start_index =

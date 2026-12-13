@@ -140,12 +140,12 @@ fn shared() -> &'static Mutex<Shared> {
 /// A fast hash of a chunk's bytes; a match is confirmed by comparing them.
 fn chunk_hash(bytes: &[u8]) -> u64 {
     let mut hash = bytes.len() as u64;
-    let mut words = bytes.chunks_exact(8);
-    for word in &mut words {
-        let value = u64::from_le_bytes(word.try_into().expect("8 bytes"));
+    let (words, rest) = bytes.as_chunks::<8>();
+    for word in words {
+        let value = u64::from_le_bytes(*word);
         hash = (hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    for &byte in words.remainder() {
+    for &byte in rest {
         hash = (hash.rotate_left(5) ^ byte as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     hash
@@ -218,12 +218,11 @@ pub(crate) struct WordHasher(u64);
 
 impl std::hash::Hasher for WordHasher {
     fn write(&mut self, bytes: &[u8]) {
-        let mut words = bytes.chunks_exact(8);
-        for word in &mut words {
-            self.write_u64(u64::from_le_bytes(word.try_into().expect("8 bytes")));
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.write_u64(u64::from_le_bytes(*word));
         }
         let mut tail = [0u8; 8];
-        let rest = words.remainder();
         tail[..rest.len()].copy_from_slice(rest);
         self.write_u64(u64::from_le_bytes(tail) ^ ((rest.len() as u64) << 56));
     }

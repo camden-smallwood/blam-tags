@@ -841,6 +841,7 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
 /// `get_global_local_random_seed_address`), which is left where the decal
 /// leaves it; a cast that meets nothing draws nothing. Not modelled: the cast's media bit (`0x100061`: a water
 /// surface met first makes no decal).
+#[allow(clippy::too_many_arguments, reason = "the game's call takes these")]
 pub fn halo1_decal_new_from_effect(
     collision: &BspCollision,
     inputs: &Halo1DecalInputs,
@@ -871,6 +872,7 @@ struct DecalIds {
 }
 
 /// `decal_new` + `decal_new_from_collision` from `start` along `dir`.
+#[allow(clippy::too_many_arguments, reason = "the game's call takes these")]
 fn decal_new_along(
     collision: &BspCollision,
     inputs: &Halo1DecalInputs,
