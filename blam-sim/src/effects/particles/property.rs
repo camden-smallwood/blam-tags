@@ -157,6 +157,41 @@ pub fn lod_amount(lod: Option<[f32; 4]>, distance: f32) -> f32 {
     }
 }
 
+/// How `c_particle_system_definition::calc_lod_amount` takes
+/// `c_particle_system::x_distance_lod_scale` (`k`, the performance
+/// throttle's 1 / `effect lod distance scale`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LodScaling {
+    /// The distance is multiplied by `k`, unless the system is `lod same in
+    /// splitscreen` (Ares `particle_system_definitions.cpp:480`; Reach MCC
+    /// Sapien `sub_14093CF90`, Halo 4 MCC Sapien `sub_140A53840`: flag bit 3).
+    #[default]
+    Distance,
+    /// Halo 3 MCC: `LOD in` stays where it is and only the band above it is
+    /// divided by `k` (out at `in + (out - in) / k`, each feather over
+    /// `feather / k`); `lod same in splitscreen` is not read (halo3.dll
+    /// `c_particle_system__evaluate_lod_fade` 0x180225298, halo3_sapien
+    /// `sub_1406CC9F0`). The same as [`Self::Distance`] where `LOD in` is 0.
+    Band,
+}
+
+impl LodScaling {
+    /// `calc_lod_amount` of `lod` ([`lod_amount`]'s four) at `distance`
+    /// under `x_distance_lod_scale` `scale`; `unscaled` is the system's
+    /// `lod same in splitscreen`.
+    pub fn lod_amount(self, lod: Option<[f32; 4]>, distance: f32, scale: f32, unscaled: bool) -> f32 {
+        match self {
+            Self::Distance => lod_amount(lod, if unscaled { distance } else { distance * scale }),
+            Self::Band => {
+                let band = lod.map(|[near, far, near_feather, far_feather]| {
+                    [near, near + (far - near) / scale, near_feather / scale, far_feather / scale]
+                });
+                lod_amount(band, distance)
+            }
+        }
+    }
+}
+
 /// What a `c_editable_property_base` reads its inputs from: a game state's
 /// list (a particle's, or a beam's and contrail's), by option name.
 pub trait PropertyInput: Copy {
@@ -396,5 +431,51 @@ impl ParticleProperty {
         std::array::from_fn(|axis| {
             self.ends[0][axis] + (self.ends[1][axis] - self.ends[0][axis]) * t
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Riverworld's throttle (MCC's `effect lod distance scale` 3): `k` = 1/3.
+    const K: f32 = 1.0 / 3.0;
+
+    fn both(lod: [f32; 4], distance: f32) -> (f32, f32) {
+        (
+            LodScaling::Distance.lod_amount(Some(lod), distance, K, false),
+            LodScaling::Band.lod_amount(Some(lod), distance, K, false),
+        )
+    }
+
+    #[test]
+    fn halo3_keeps_lod_in_and_stretches_the_band_above_it() {
+        // `LOD in` 5: Halo 3 fades in over 5..8 (feather 1 / k); scaling the
+        // distance instead moves the near edge out to 15.
+        let (distance, band) = both([5.0, 20.0, 1.0, 5.0], 6.0);
+        assert_eq!(distance, 0.0, "the old rule: 6 reads as 2, inside LOD in");
+        assert!((band - 1.0 / 3.0).abs() < 1e-6, "Halo 3: (6 - 5) / 3, got {band}");
+        // Out moves to 5 + 15 · 3 = 50, not 60.
+        assert_eq!(both([5.0, 20.0, 1.0, 5.0], 55.0).1, 0.0);
+    }
+
+    #[test]
+    fn halo3_matches_the_distance_rule_where_lod_in_is_0() {
+        // The control: with `LOD in` 0 both rules give the same amounts.
+        for distance in [0.5, 1.5, 6.0, 50.0, 59.0, 61.0] {
+            let (by_distance, by_band) = both([0.0, 20.0, 1.0, 5.0], distance);
+            assert!((by_distance - by_band).abs() < 1e-5, "at {distance}: {by_distance} vs {by_band}");
+        }
+    }
+
+    #[test]
+    fn halo3_ignores_lod_same_in_splitscreen() {
+        let lod = Some([5.0, 20.0, 1.0, 5.0]);
+        assert_eq!(
+            LodScaling::Band.lod_amount(lod, 6.0, K, true),
+            LodScaling::Band.lod_amount(lod, 6.0, K, false)
+        );
+        // The control: the distance rule leaves an unscaled system's distance alone.
+        assert_eq!(LodScaling::Distance.lod_amount(lod, 6.0, K, true), lod_amount(lod, 6.0));
     }
 }

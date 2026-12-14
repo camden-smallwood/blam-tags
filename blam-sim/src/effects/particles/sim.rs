@@ -409,7 +409,8 @@ pub trait ParticleMover: Send + Sync + std::fmt::Debug {
 pub struct ParticleThrottle {
     /// `c_particle_system::x_distance_lod_scale` = 1 / max(0.001, `effect
     /// lod distance scale`) (Ares `particle_system.cpp:578`; Halo 4 X
-    /// `frame_advance_all` 0x82A95408): LOD distances are multiplied by it.
+    /// `frame_advance_all` 0x82A95408): how a system's LOD reads it is its
+    /// [`crate::effects::particles::LodScaling`].
     pub lod_distance_scale: f32,
     /// Halo 4: the throttle's `disable particles continue offscreen` (flag
     /// 0x200), which `c_particle_location::pulse` (X 0x82A95EF0) lets a
@@ -918,31 +919,21 @@ pub fn resting_state(
     }
 }
 
-/// `calc_lod_amount` from the camera. Nothing pulses at none.
-fn with_lod(
-    system: &ParticleSystem,
-    state: Option<ParticleState>,
-    origin: [f32; 3],
-    eye: [f32; 3],
-) -> Option<ParticleState> {
-    let away = minus(origin, eye);
-    let lod = lod_amount(system.lod, dot(away, away).sqrt());
+/// A pulse's state at level of detail `lod`. Nothing pulses at none.
+fn with_lod(state: Option<ParticleState>, lod: f32) -> Option<ParticleState> {
     state
         .filter(|_| lod > 0.0)
         .map(|state| ParticleState { lod, ..state })
 }
 
-/// The eye `calc_lod_amount` measures a location from: the distance scaled
-/// by `x_distance_lod_scale` unless the system keeps its LOD the same in
-/// splitscreen (Ares `particle_system_definitions.cpp:480`), and always by
-/// the observer's [`FieldOfViewScale`].
-fn lod_eye(system: &ParticleSystem, origin: [f32; 3], eye: [f32; 3], (throttle, field_of_view): (ParticleThrottle, FieldOfViewScale)) -> [f32; 3] {
-    let distance = if system.offscreen.lod_unscaled { 1.0 } else { throttle.lod_distance_scale };
-    let scale = field_of_view.0 * distance;
-    if scale == 1.0 {
-        return eye;
-    }
-    std::array::from_fn(|k| origin[k] + (eye[k] - origin[k]) * scale)
+/// `c_particle_location::calc_lod_amount` of a location at `origin` seen
+/// from `eye`: the distance times the observer's [`FieldOfViewScale`], then
+/// the system's `calc_lod_amount` under the throttle's
+/// `x_distance_lod_scale`, as the game takes it
+/// ([`crate::effects::particles::LodScaling`]).
+fn location_lod(system: &ParticleSystem, origin: [f32; 3], eye: [f32; 3], (throttle, field_of_view): (ParticleThrottle, FieldOfViewScale)) -> f32 {
+    let distance = length3(minus(origin, eye)) * field_of_view.0;
+    system.lod_scaling.lod_amount(system.lod, distance, throttle.lod_distance_scale, system.offscreen.lod_unscaled)
 }
 
 /// Whether a location was on the screen at the last frame drawn: its
@@ -1706,15 +1697,16 @@ impl ParticleField {
                         });
                         // A run's location stays where it started: its
                         // bounding sphere never grows.
-                        let lod_from = lod_eye(system, run.origin, eye, throttle);
-                        let lod = lod_amount(system.lod, length3(minus(run.origin, lod_from)));
+                        let lod = location_lod(system, run.origin, eye, throttle);
                         let rule = pulse_rule(system.offscreen, lod, onscreen(system, seen.as_deref(), run.origin, 0.0), throttle.0);
                         if !rule.pulse && rule.release {
                             run.running.iter_mut().for_each(|running| running.particles.clear());
                         }
-                        let state = if rule.pulse { with_lod(system, state, run.origin, lod_from) } else { None };
-                        let rest =
-                            resting_state(system, None, Some(terms), (run.origin, lod_from), now, age);
+                        let state = if rule.pulse { with_lod(state, lod) } else { None };
+                        let rest = ParticleState {
+                            lod,
+                            ..resting_state(system, None, Some(terms), (run.origin, eye), now, age)
+                        };
                         if let Some(synchronized) = run.synchronized {
                             run.stream = synchronized.stream_at(now);
                         }
@@ -1746,12 +1738,11 @@ impl ParticleField {
                 let onset = onset_of[index];
                 let state = system_state_stepped(system, scope, now, dt, onset);
                 let (origin, axes) = location(system, bones);
-                let lod_from = lod_eye(system, origin, eye, throttle);
-                let lod = lod_amount(system.lod, length3(minus(origin, lod_from)));
+                let lod = location_lod(system, origin, eye, throttle);
                 let location_radius = self.bounds.get(index).copied().flatten().map_or(0.0, |(_, radius)| radius);
                 let rule = pulse_rule(system.offscreen, lod, onscreen(system, seen.as_deref(), origin, location_radius), throttle.0);
-                let state = if rule.pulse && !gone { with_lod(system, state, origin, lod_from) } else { None };
-                let rest = resting_state(system, scope, None, (origin, lod_from), now, now - onset);
+                let state = if rule.pulse && !gone { with_lod(state, lod) } else { None };
+                let rest = ParticleState { lod, ..resting_state(system, scope, None, (origin, eye), now, now - onset) };
                 if rule.pulse
                     && let Some(bounds) = self.bounds.get_mut(index)
                 {

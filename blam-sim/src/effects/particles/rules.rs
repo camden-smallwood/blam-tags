@@ -3,7 +3,7 @@
 use crate::tag_files::tag_loader::TagLoader;
 use crate::effects::particles::emitter::Emitter;
 use crate::effects::particles::look::{Billboard, ParticleLook, ParticleMaterialReader};
-use crate::effects::particles::property::ParticleProperty;
+use crate::effects::particles::property::{LodScaling, ParticleProperty};
 use crate::effects::particles::seeds::SeedAllocator;
 use crate::effects::particles::{dot, elements};
 use blam_tags::TagStruct;
@@ -151,6 +151,9 @@ pub struct ParticleRules {
     /// bounding radius out again at load, over the tag's `bounding radius
     /// estimate` ([`crate::effects::particles::emitter::h3_emitter_bounding_radius`]).
     pub recomputes_emitter_radius: bool,
+    /// How a system's LOD takes the throttle's `x_distance_lod_scale`
+    /// ([`LodScaling`]): Halo 3's MCC divides the band above `LOD in`.
+    pub lod_scaling: LodScaling,
 }
 
 impl ParticleRules {
@@ -184,6 +187,7 @@ impl ParticleRules {
         draws_newest_first: false,
         collision_budget: false,
         recomputes_emitter_radius: false,
+        lod_scaling: LodScaling::Distance,
     };
 }
 

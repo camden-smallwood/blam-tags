@@ -9,7 +9,7 @@ use crate::effects::particles::sim::{Synchronized, SystemSeeding, location, syst
 use crate::math::random_math::Random;
 use crate::render::render_view::{PartFollow, PlacementTurn};
 use crate::effects::particles::{
-    EffectTimes, Gen3StripAt, MarkerFrame, OpenEffect, ViewFrame, attached, dot, elements,
+    EffectTimes, Gen3StripAt, LodScaling, MarkerFrame, OpenEffect, ViewFrame, attached, dot, elements,
     for_each_attached_effect, has_flag, has_flag_labelled, part_runs_by, read_carried_strips,
 };
 use blam_tags::{TagFile, TagStruct};
@@ -56,6 +56,8 @@ pub struct ParticleSystem {
     pub newest_first: bool,
     pub die_with_effect: bool,
     pub lod: Option<[f32; 4]>,
+    /// How its LOD takes the throttle's distance scale ([`ParticleRules::lod_scaling`]).
+    pub lod_scaling: LodScaling,
     /// How its random seeds are drawn.
     pub seeding: SystemSeeding,
     /// Started by `effect_new_weather` ([`Self::weather`]).
@@ -92,6 +94,7 @@ pub struct Offscreen {
     /// `lod same in splitscreen` (bit 3): its LOD distance is not scaled by
     /// `x_distance_lod_scale` (`c_particle_system_definition::
     /// calc_lod_amount`, Ares `particle_system_definitions.cpp:480`).
+    /// Halo 3's MCC does not read it ([`LodScaling::Band`]).
     pub lod_unscaled: bool,
     /// Whether the gen3 pulse rule releases its particles at all (false for
     /// Halo 2's own systems, which no gen3 rule reaches).
@@ -127,6 +130,7 @@ pub struct ParticleSystemParts {
     /// `particles die when effect ends`.
     pub die_with_effect: bool,
     lod: Option<[f32; 4]>,
+    lod_scaling: LodScaling,
     /// Reach's `use synchronized random seed` ([`Synchronized`]).
     synchronized: bool,
     sort_bias: f32,
@@ -253,6 +257,7 @@ pub fn read_system_parts(
                 None
             }
         },
+        lod_scaling: reader.rules().particles.lod_scaling,
         synchronized: flagged("use synchronized random seed"),
         sort_bias: system.read_int_any("sort bias").unwrap_or(0) as f32,
         world: system.read_enum_option("coordinate system").as_deref() == Some("world"),
@@ -456,6 +461,7 @@ impl ParticleSystem {
             newest_first: parts.newest_first,
             die_with_effect: parts.die_with_effect,
             lod: parts.lod,
+            lod_scaling: parts.lod_scaling,
             seeding: SystemSeeding::Indexed,
             weather: false,
             tile: None,
@@ -695,6 +701,7 @@ impl ParticleSystem {
             newest_first: false,
             die_with_effect: false,
             lod: None,
+            lod_scaling: LodScaling::Distance,
             seeding: SystemSeeding::Indexed,
             weather: false,
             tile: None,
