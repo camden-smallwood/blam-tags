@@ -20,3 +20,4 @@ pub use events::*;
 pub mod placement;
 pub use placement::*;
 pub mod rolls;
+pub mod projectiles;

@@ -385,6 +385,20 @@ pub struct ParticleField {
     /// Per system, its location's bounding sphere (centre, radius), which a
     /// moving world-coordinate location grows (`c_particle_location::pulse`).
     pub bounds: Vec<Option<([f32; 3], f32)>>,
+    /// What moves its systems' node from step to step, where something does
+    /// (a projectile's flight, `effects::effects::projectiles`): in place of
+    /// the frame's bones at each step. None keeps the frame's.
+    pub mover: Option<Arc<dyn ParticleMover>>,
+}
+
+/// The pose a field's systems ride on, step by step: what a projectile's
+/// effect follows as it flies (`effect_update_particle_locations` reads the
+/// object's node each update).
+pub trait ParticleMover: Send + Sync + std::fmt::Debug {
+    /// The bones at `time` on the field's clock (three rows a node, as
+    /// `posed_on` reads them); none once what holds the systems is gone,
+    /// when its locations no longer pulse and what is in flight runs on.
+    fn bones_at(&self, time: f32) -> Option<Vec<[f32; 4]>>;
 }
 
 /// What the current performance throttle (`c_performance_throttles::
@@ -1636,6 +1650,13 @@ impl ParticleField {
             // between this run and the next, which starts from `time`.
             now = if step + 1 == steps { time } else { now + dt };
             spawned.clear();
+            // A mover's pose for the step (`ParticleMover`); gone, nothing pulses.
+            let moved = self.mover.as_ref().map(|mover| mover.bones_at(now));
+            let (bones, gone) = match &moved {
+                Some(Some(posed)) => (Some(posed.as_slice()), false),
+                Some(None) => (None, true),
+                None => (bones, false),
+            };
             for (index, system) in systems.iter().enumerate() {
                 births.clear();
                 deaths.clear();
@@ -1729,7 +1750,7 @@ impl ParticleField {
                 let lod = lod_amount(system.lod, length3(minus(origin, lod_from)));
                 let location_radius = self.bounds.get(index).copied().flatten().map_or(0.0, |(_, radius)| radius);
                 let rule = pulse_rule(system.offscreen, lod, onscreen(system, seen.as_deref(), origin, location_radius), throttle.0);
-                let state = if rule.pulse { with_lod(system, state, origin, lod_from) } else { None };
+                let state = if rule.pulse && !gone { with_lod(system, state, origin, lod_from) } else { None };
                 let rest = resting_state(system, scope, None, (origin, lod_from), now, now - onset);
                 if rule.pulse
                     && let Some(bounds) = self.bounds.get_mut(index)

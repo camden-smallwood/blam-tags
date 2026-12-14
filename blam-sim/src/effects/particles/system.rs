@@ -7,7 +7,7 @@ use crate::effects::particles::look::{ParticleLook, read_look};
 use crate::effects::particles::rules::{baked_lod, later_baked_lod, near_fade_range};
 use crate::effects::particles::sim::{Synchronized, SystemSeeding, location, system_seed_from, system_stream};
 use crate::math::random_math::Random;
-use crate::render::render_view::PartFollow;
+use crate::render::render_view::{PartFollow, PlacementTurn};
 use crate::effects::particles::{
     EffectTimes, Gen3StripAt, MarkerFrame, OpenEffect, ViewFrame, attached, dot, elements,
     for_each_attached_effect, has_flag, has_flag_labelled, part_runs_by, read_carried_strips,
@@ -16,7 +16,7 @@ use blam_tags::{TagFile, TagStruct};
 use std::sync::Arc;
 
 /// A system in an event of an attached effect, at a marker.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParticleSystem {
     pub node: usize,
     pub position: [f32; 3],
@@ -351,6 +351,14 @@ pub fn carried_strips(
 }
 
 impl ParticleSystem {
+    /// Itself on an object placed with `turn`, if it kept the world's axes
+    /// when its effect was made ([`PartFollow::placed_by`]); none if it
+    /// turns with its object.
+    pub fn placed_by(&self, turn: &PlacementTurn) -> Option<Self> {
+        let position = self.follow.placed_by(turn, self.position)?;
+        Some(Self { position, axes: self.axes.map(|axis| turn.unturn(axis)), ..self.clone() })
+    }
+
     /// `expensive visibility`: drawn wherever the view sees it, not by its
     /// cluster (Halo 2, `sub_815E80`).
     pub fn expensive_visibility(&self) -> bool {
@@ -497,9 +505,9 @@ impl ParticleSystem {
 /// origin with no turn ([`MarkerFrame::unturned`]); without one (an attached
 /// object's, mapped rigidly onto the parent's node) at the marker, its axes
 /// the marker's, kept still.
-fn world_oriented_place(place: MarkerFrame, world_oriented: bool) -> (MarkerFrame, PartFollow) {
+fn world_oriented_place(place: MarkerFrame, world_oriented: bool, on_vector: bool) -> (MarkerFrame, PartFollow) {
     if !world_oriented {
-        return (place, PartFollow::Turned);
+        return (place, PartFollow::of_location(on_vector));
     }
     match place.unturned() {
         Some((unturned, anchor)) => (
@@ -572,7 +580,7 @@ pub fn read_particles(
                     .then(|| Synchronized::of_effect(effect_seed));
                 for (location, marker) in placed.iter().enumerate() {
                     let (place, node) = frame(marker);
-                    let (own, follow) = world_oriented_place(place, world_oriented);
+                    let (own, follow) = world_oriented_place(place, world_oriented, object_effect.on_vector(&name));
                     let parts = parts.clone();
                     // Each marker is one of the system's locations.
                     let (location_seed, seeding) = if streams {
@@ -608,7 +616,7 @@ pub fn read_particles(
                     for (_, parts, times, event) in &children {
                         let location_seed = (systems.len() as f32 * 0.618_034).fract();
                         systems.push(ParticleSystem {
-                            seeding: if streams {
+                                seeding: if streams {
                                 SystemSeeding::StreamPerRun {
                                     synchronized: parts.synchronized,
                                 }

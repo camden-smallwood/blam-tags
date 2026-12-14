@@ -47,6 +47,39 @@ pub enum PartFollow {
     /// its offset. Without one (an attached object's markers, which the rigid
     /// attach maps onto the parent's node) the place is the posed marker's.
     World { anchor: Option<[f32; 3]> },
+    /// At one of its effect's world vectors (`effect_new_looping`'s `up` and
+    /// `gravity`, halo3.dll 0x18014D0B8; Ares `effects.cpp:1602`): the
+    /// location is the world's direction at the object's origin, which
+    /// `effect_marker_list_get_marker` (Ares `effects.cpp:4396`) turns into
+    /// the node's space when the effect is made, so it was laid out on the
+    /// world's axes whatever way the object faced; from then on the node
+    /// turns it as any part.
+    Vector,
+}
+
+/// The turn and scale an object is placed with (its `to_world` less the
+/// position): what a part that kept the world's axes when its effect was
+/// made is taken back through ([`PartFollow::placed_by`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacementTurn {
+    /// The object's unit forward, left and up in the world.
+    axes: [[f32; 3]; 3],
+    scale: f32,
+}
+
+impl PlacementTurn {
+    /// The turn and scale of `to_world` (its three axes, then its origin).
+    pub fn of(to_world: &[f32; 12]) -> Self {
+        let axis = |k: usize| [to_world[3 * k], to_world[3 * k + 1], to_world[3 * k + 2]];
+        let scale = crate::math::bounds::max_axis_scale(to_world);
+        let axes = std::array::from_fn(|k| crate::math::bounds::normalize(axis(k)));
+        Self { axes, scale: if scale > 0.0 { scale } else { 1.0 } }
+    }
+
+    /// A world direction in the object's space.
+    pub fn unturn(&self, direction: [f32; 3]) -> [f32; 3] {
+        self.axes.map(|axis| (0..3).map(|k| axis[k] * direction[k]).sum())
+    }
 }
 
 impl PartFollow {
@@ -59,9 +92,50 @@ impl PartFollow {
         }
     }
 
+    /// A part that is not world-oriented: at one of its effect's world
+    /// vectors ([`crate::effects::effects::ObjectEffect::on_vector`]) or at a
+    /// marker.
+    pub fn of_location(on_vector: bool) -> Self {
+        if on_vector {
+            Self::Vector
+        } else {
+            Self::Turned
+        }
+    }
+
     /// Whether the node turns its direction.
     pub fn turns(self) -> bool {
-        self == Self::Turned
+        !matches!(self, Self::World { .. })
+    }
+
+    /// Whether its frame was laid out on the world's axes, not its object's,
+    /// when its effect was made, so that a turned placement does not turn it.
+    pub fn keeps_world_axes(self) -> bool {
+        self != Self::Turned
+    }
+
+    /// Where a part laid out at `position` on its object at rest (the
+    /// preview's object space, which knows no placement) goes in the space of
+    /// an object placed with `turn`, for the placement to land it where the
+    /// game makes it; none for a part that turns with its object, which is
+    /// where it was. Its directions go through [`PlacementTurn::unturn`].
+    /// - `Vector`: about the object's origin, where the vector is, and scaled
+    ///   by the object, as the node's space the location is kept in is.
+    /// - `World` with an anchor: about it, unscaled: `effect_get_node_matrix`
+    ///   (Ares `effects.cpp:6588`) puts the location's node-local frame on
+    ///   the node's world origin with no turn and scale 1.
+    /// - `World` without one (an attached object's markers): the place turns
+    ///   with the object, as the parent's marker it was mapped onto does.
+    pub fn placed_by(self, turn: &PlacementTurn, position: [f32; 3]) -> Option<[f32; 3]> {
+        match self {
+            Self::Turned => None,
+            Self::Vector => Some(turn.unturn(position)),
+            Self::World { anchor: Some(anchor) } => {
+                let offset = turn.unturn(std::array::from_fn(|k| position[k] - anchor[k]));
+                Some(std::array::from_fn(|k| anchor[k] + offset[k] / turn.scale))
+            }
+            Self::World { anchor: None } => Some(position),
+        }
     }
 
     /// Where the pose puts `position`, on `node`.

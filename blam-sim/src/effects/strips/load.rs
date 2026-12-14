@@ -9,7 +9,7 @@ use crate::effects::strips::{
 use crate::effects::particles::{EditableProperty, PropertyInput};
 use crate::math::random_math::indexed_seeds;
 use crate::effects::effects::part_is_made;
-use crate::render::render_view::PartFollow;
+use crate::render::render_view::{PartFollow, PlacementTurn};
 use blam_tags::TagStruct;
 use std::sync::Arc;
 
@@ -439,7 +439,7 @@ pub enum StripKind {
 }
 
 /// A beam or a contrail at a marker of the object it is attached to.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Gen3StripAt {
     pub object: u8,
     pub node: usize,
@@ -460,6 +460,16 @@ pub struct Gen3StripAt {
     pub event: usize,
     pub look: Arc<StripLook>,
     pub kind: Arc<StripKind>,
+}
+
+impl Gen3StripAt {
+    /// Itself on an object placed with `turn`, if it kept the world's axes
+    /// when its effect was made ([`PartFollow::placed_by`]); none if it
+    /// turns with its object. A beam's `end` is its own location's, kept.
+    pub fn placed_by(&self, turn: &PlacementTurn) -> Option<Self> {
+        let position = self.follow.placed_by(turn, self.position)?;
+        Some(Self { position, forward: turn.unturn(self.forward), ..self.clone() })
+    }
 }
 
 /// The beams and contrails of an object's attached effects, one at each marker

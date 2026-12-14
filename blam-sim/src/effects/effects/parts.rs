@@ -274,7 +274,7 @@ impl EffectPart<'_> {
     ) -> (MarkerFrame, usize, PartFollow) {
         let node = if self.unattached { NO_NODE } else { node };
         if !self.world_oriented {
-            return (place, node, PartFollow::Turned);
+            return (place, node, PartFollow::of_location(self.effect.on_vector(&self.marker)));
         }
         match place.unturned() {
             Some((unturned, anchor)) => (

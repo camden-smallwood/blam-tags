@@ -83,18 +83,34 @@ impl ObjectEffect {
         name: &str,
         frame: &F,
     ) -> Vec<RenderModelPreviewMarker> {
-        let down = if name.eq_ignore_ascii_case(GRAVITY) {
-            Some(-1.0)
-        } else {
-            name.eq_ignore_ascii_case(UP).then_some(1.0)
-        };
-        match down {
-            Some(z) if self.vectors && (self.vectors_at_origin || !name.eq_ignore_ascii_case(&self.marker)) => {
+        match self.vector_of(name) {
+            Some(z) => {
                 let at = if self.vectors_at_origin { "" } else { self.marker.as_str() };
                 vec![vector_marker(markers, at, name, [0.0, 0.0, z], frame)]
             }
-            _ => part_markers(markers, name, self.once),
+            None => part_markers(markers, name, self.once),
         }
+    }
+
+    /// Whether a location named `name` (after `marker_of`) lands on one of
+    /// this effect's world vectors rather than a marker: its frame is then
+    /// the world's (`effect_marker_list_get_marker` turns the vector into
+    /// the node's space at creation), whatever way the object is turned.
+    pub fn on_vector(&self, name: &str) -> bool {
+        self.vector_of(name).is_some()
+    }
+
+    /// The `z` of the world vector a location named `name` lands on: `-1`
+    /// for `gravity`, `1` for `up`; none for a marker.
+    fn vector_of(&self, name: &str) -> Option<f32> {
+        let z = if name.eq_ignore_ascii_case(GRAVITY) {
+            -1.0
+        } else if name.eq_ignore_ascii_case(UP) {
+            1.0
+        } else {
+            return None;
+        };
+        (self.vectors && (self.vectors_at_origin || !name.eq_ignore_ascii_case(&self.marker))).then_some(z)
     }
 }
 

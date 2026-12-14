@@ -14,7 +14,7 @@ use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_fields::has_flag_labelled;
 use crate::math::function_definitions::tag_function_at;
-use crate::render::render_view::PartFollow;
+use crate::render::render_view::{PartFollow, PlacementTurn};
 use crate::render::render_view::ViewFrame;
 use crate::effects::effects::EffectOnsets;
 use crate::effects::effects::EffectTimes;
@@ -766,8 +766,11 @@ impl Gen3ScreenEffectAt {
     /// (a level's placement, unposed): its place carried to the world, so
     /// a world view's distances are the game's (`screen_effect_sample`
     /// measures from the effect's world place, whatever the object's scale).
+    /// A part that kept the world's axes when its effect was made is first
+    /// taken back through the placement's turn ([`PartFollow::placed_by`]).
     pub fn placed_in_world(&self, to_world: &[f32; 12]) -> Self {
-        let place = self.follow.place(self.node, self.position, None);
+        let position = self.follow.placed_by(&PlacementTurn::of(to_world), self.position).unwrap_or(self.position);
+        let place = self.follow.place(self.node, position, None);
         Self {
             node: 0,
             position: crate::math::bounds::transform_point(to_world, place),

@@ -246,6 +246,26 @@ impl EffectTimes {
         None
     }
 
+    /// How far through its delay event `index` is at `time` (0 to 1), while
+    /// it waits in it: `effect_start_event` (Ares `effects.cpp:5498-5517`)
+    /// runs a delay as a phase of its own, `event->time` from 0 over
+    /// `event->duration` = the delay with `_event_in_duration_bit` off,
+    /// which `effect_generate_lens_flares` (5894-5944) reads as the age a
+    /// flare falls off by. None outside a delay, for an event with none, and
+    /// where the passes are rolled (their delays are not kept apart).
+    pub fn delay_progress(&self, index: usize, time: f32) -> Option<f32> {
+        let time = self.since_offset(time)?;
+        if self.timed().is_some() {
+            return None;
+        }
+        let event = *self.events.get(index)?;
+        if event.delay <= 0.0 || (self.once && !(0.0..self.once()).contains(&time)) {
+            return None;
+        }
+        let into = self.pass_time(time) - self.before(index);
+        (0.0..event.delay).contains(&into).then(|| into / event.delay)
+    }
+
     /// Event `index`'s duration in seconds, with the bake of one that can be 0
     /// (a tick) given back as the 0 it stands for.
     pub fn duration(&self, index: usize) -> Option<f32> {

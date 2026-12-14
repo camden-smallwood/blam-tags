@@ -13,7 +13,7 @@
 //! view turns them into ripples (`next::games::halo3::ripples`).
 
 use crate::objects::object_markers::MarkerFrame;
-use crate::render::render_view::PartFollow;
+use crate::render::render_view::{PartFollow, PlacementTurn};
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::effects::effects::EffectTimes;
 use crate::effects::effects::for_each_attached_part;
@@ -52,6 +52,14 @@ impl Gen3RippleAt {
 
     pub fn scale_name(&self) -> &str {
         &self.scale_by
+    }
+
+    /// Itself on an object placed with `turn`, if it kept the world's axes
+    /// when its effect was made ([`PartFollow::placed_by`]); none if it
+    /// turns with its object.
+    pub fn placed_by(&self, turn: &PlacementTurn) -> Option<Self> {
+        let position = self.follow.placed_by(turn, self.position)?;
+        Some(Self { position, ..self.clone() })
     }
 
     /// Whether the event makes it in the step `(from, to]` of the effect's
