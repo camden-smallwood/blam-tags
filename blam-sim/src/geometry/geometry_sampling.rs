@@ -546,10 +546,19 @@ pub struct LevelSampling {
     /// `geometry_test_vector` (halo3.dll `0x1802289E4`) builds its flags as
     /// `0x4809 | (scenario flag 7 clear ? 0x10 : 0)`, flag 7 being `use
     /// eldo-like objects lighting sampling`. With that flag set the game
-    /// takes the collision shell and searches the hit part's triangles
-    /// instead (`geometry_test_collision_result` `0x18022910B`), not
-    /// modelled. Halo 3 only: ODST's is not read.
+    /// takes the collision shell and searches the instance mesh's triangles
+    /// instead ([`Self::eldo_instance_triangles`]). Halo 3 only: ODST's is
+    /// not read.
     pub render_only_bsps: bool,
+    /// Halo 3's `use eldo-like objects lighting sampling` is set: an
+    /// instance hit takes its triangle from a search of the instance mesh
+    /// ([`eldo_instance_triangle`]), not from the definition's surface to
+    /// triangle mapping (which such levels' instance definitions leave
+    /// empty), and no render method (`geometry_test_collision_result`
+    /// halo3.dll `0x180228CD0`, the branch at `0x18022910B`;
+    /// `find_render_method_index_from_collision` `0x1802286C0` returns NONE
+    /// for an instance under the flag).
+    pub eldo_instance_triangles: bool,
     pub warnings: Vec<String>,
 }
 
@@ -716,10 +725,13 @@ pub fn level_sampling_load(p: &mut dyn TagProvider, level: &Level, options: Samp
     for sky in &level.scenario.skies {
         out.skies.push(sky_lighting(p, sky.sky.as_ref(), &mut warnings));
     }
-    out.render_only_bsps = level.scenario.game == GameId::Halo3
-        && !read_tag(p, &TagRef { group: "scenario".into(), path: level.scenario.path.clone() }, &mut warnings)
+    if level.scenario.game == GameId::Halo3 {
+        let eldo = read_tag(p, &TagRef { group: "scenario".into(), path: level.scenario.path.clone() }, &mut warnings)
             .and_then(|t| t.root().read_flag_names("flags"))
             .is_some_and(|f| f.iter().any(|(_, n)| n.contains("use eldo-like objects lighting sampling")));
+        out.render_only_bsps = !eldo;
+        out.eldo_instance_triangles = eldo;
+    }
     out.warnings = warnings;
     out
 }
@@ -946,6 +958,61 @@ fn test_triangle(
     result.single_probe = single_probe;
 }
 
+/// The instance triangle `geometry_test_collision_result` takes under `use
+/// eldo-like objects lighting sampling` (halo3.dll `0x18022910B`): every
+/// triangle of every part of the instance mesh, in order, is tested by
+/// `0x18022A198` against `point` (the hit in the mesh's space); the last
+/// one that passes is kept, and the search stops at one whose plane lies
+/// under 0.001 from the point. A triangle passes when the point lies within
+/// its box grown by 0.1 on each axis (`0x180228C64`), its three vertex
+/// normals have z ≥ 0.7 (an upward face: `0.7 > z` rejects), the point lies
+/// within 0.1 of its plane and inside its three edges (`0x180229C30`), and
+/// its weights are not both zero (`0x180229F50`). Returns the triangle's
+/// last index.
+pub fn eldo_instance_triangle(mesh: &LevelMesh, point: [f32; 3]) -> Option<u32> {
+    let mut found = None;
+    'parts: for part in &mesh.parts {
+        for first in (part.index_start..part.index_start + part.index_count).step_by(3) {
+            let Some(tri) = triangle(mesh, first + 2) else { continue };
+            let p = tri.map(|v| xyz(mesh.vertices[v].position));
+            let in_box = (0..3).all(|a| {
+                let (lo, hi) = (p[0][a].min(p[1][a]).min(p[2][a]), p[0][a].max(p[1][a]).max(p[2][a]));
+                point[a] >= lo - 0.1 && point[a] <= hi + 0.1
+            });
+            if !in_box || tri.iter().any(|&v| mesh.vertices[v].normal.k < 0.7) {
+                continue;
+            }
+            let Some(distance) = eldo_plane_distance_inside(point, p) else { continue };
+            let (_, s, t) = point_in_triangle3d(point, p[0], p[1], p[2]);
+            if s != 0.0 || t != 0.0 {
+                found = Some(first + 2);
+                if distance < 0.001 {
+                    break 'parts;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// `0x180229C30`: the point's distance from the triangle's plane (unit
+/// normal `n = (p1 − p0) × (p2 − p0)`) when it is within 0.1 and the point
+/// passes the three edge tests as written there, `(n × (p1 − p0))·(q − p0)`,
+/// `((p2 − p0) × n)·(q − p0)` and `(n × (p2 − p1))·(q − p1)` all ≥ 0; else
+/// `None`.
+fn eldo_plane_distance_inside(q: [f32; 3], p: [[f32; 3]; 3]) -> Option<f32> {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (e1, e2, e3) = (sub(p[1], p[0]), sub(p[2], p[0]), sub(p[2], p[1]));
+    let n = cross(e1, e2);
+    let length = dot(n, n).sqrt();
+    let n = if length > 0.0 { n.map(|c| c / length) } else { n };
+    let distance = dot(n, sub(q, p[0])).abs();
+    let inside = dot(cross(n, e1), sub(q, p[0])) >= 0.0 && dot(cross(e2, n), sub(q, p[0])) >= 0.0 && dot(cross(n, e3), sub(q, p[1])) >= 0.0;
+    (distance <= 0.1 && inside).then_some(distance)
+}
+
 /// The best triangle of a surface's run for `point` in the mesh's space:
 /// the first whose error is above −1e-4, else the one with the largest error
 /// (Ares `:223–258`). Returns the run index, error and weights.
@@ -1045,11 +1112,20 @@ pub fn geometry_test_vector(level: &Level, sampling: &LevelSampling, start: Real
                 return failed;
             }
             result.instance = Some(ii);
-            let runs = d.mapping.triangles(hit.surface);
-            result.material = runs.iter().find_map(|&(last, _)| part_material(mesh, last));
             let (local, _) = to_local(&info.transform, xyz(hit.point), [0.0; 3]);
-            let Some((k, epsilon, s, t)) = best_triangle(runs, &|_: u16| Some(mesh), xyz(local)) else { return failed };
-            let Some(tri) = triangle(mesh, runs[k].0) else { return failed };
+            let (tri, epsilon, s, t) = if sampling.eldo_instance_triangles {
+                let Some(last) = eldo_instance_triangle(mesh, xyz(local)) else { return failed };
+                let Some(tri) = triangle(mesh, last) else { return failed };
+                let p = tri.map(|v| xyz(mesh.vertices[v].position));
+                let (epsilon, s, t) = point_in_triangle3d(xyz(local), p[0], p[1], p[2]);
+                (tri, epsilon, s, t)
+            } else {
+                let runs = d.mapping.triangles(hit.surface);
+                result.material = runs.iter().find_map(|&(last, _)| part_material(mesh, last));
+                let Some((k, epsilon, s, t)) = best_triangle(runs, &|_: u16| Some(mesh), xyz(local)) else { return failed };
+                let Some(tri) = triangle(mesh, runs[k].0) else { return failed };
+                (tri, epsilon, s, t)
+            };
             result.epsilon = epsilon;
             let lookup = |vi: usize| uvs.and_then(|u| u.get(vi)).map(|p| [p.x, p.y]);
             let lookup: Option<&dyn Fn(usize) -> Option<[f32; 2]>> = if uvs.is_some() { Some(&lookup) } else { None };
@@ -1352,6 +1428,56 @@ pub fn sample_air_probes(level: &Level, zone_set_bsps: BspMask, point: RealPoint
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `eldo_instance_triangle` on a two-triangle floor quad and a wall: a
+    /// point just above the floor takes the floor triangle under it (the
+    /// third edge test is `(n × (p2 − p1))·(q − p1)`, halo3.dll
+    /// `0x180229C30`; with the factors swapped it rejects that triangle, the
+    /// control), and nothing is found above a face whose normals are under
+    /// 0.7 in z or farther than 0.1 from it.
+    #[test]
+    fn the_eldo_search_takes_the_upward_triangle_under_the_point() {
+        let vertex = |x: f32, y: f32, z: f32, nz: f32| crate::geometry::geometry_definitions::LevelVertex {
+            position: RealPoint3d { x, y, z },
+            normal: RealVector3d { i: (1.0 - nz * nz).sqrt(), j: 0.0, k: nz },
+            ..Default::default()
+        };
+        let mesh = LevelMesh {
+            vertices: vec![
+                vertex(0.0, 0.0, 0.0, 1.0),
+                vertex(1.0, 0.0, 0.0, 1.0),
+                vertex(0.0, 1.0, 0.0, 1.0),
+                vertex(1.0, 1.0, 0.0, 1.0),
+                vertex(0.0, 0.0, 1.0, 0.0),
+                vertex(0.0, 1.0, 1.0, 0.0),
+            ],
+            // The floor's two triangles, then a wall standing on x = 0.
+            indices: vec![0, 1, 2, 2, 1, 3, 0, 2, 4, 4, 2, 5],
+            parts: vec![crate::geometry::geometry_definitions::LevelPart {
+                material: 0,
+                index_start: 0,
+                index_count: 12,
+                part_type: blam_tags::render_model::GeometryPartType::OpaqueShadowCasting,
+                part_flags: Default::default(),
+                sort: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(eldo_instance_triangle(&mesh, [0.25, 0.25, 0.005]), Some(2), "the first floor triangle");
+        assert_eq!(eldo_instance_triangle(&mesh, [0.75, 0.75, 0.005]), Some(5), "the second floor triangle");
+        assert_eq!(eldo_instance_triangle(&mesh, [0.75, 0.75, 0.2]), None, "farther than 0.1 from the floor");
+        assert_eq!(eldo_instance_triangle(&mesh, [0.005, 0.5, 0.5]), None, "the wall's normals are not upward");
+        // Control: the third edge test with its factors swapped rejects the
+        // second floor triangle's interior.
+        let p = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
+        let q = [0.75, 0.75, 0.005];
+        assert!(eldo_plane_distance_inside(q, p).is_some());
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let n = cross3(sub(p[1], p[0]), sub(p[2], p[0]));
+        let swapped = cross3(sub(p[2], p[1]), n);
+        let d = sub(q, p[1]);
+        assert!(swapped[0] * d[0] + swapped[1] * d[1] + swapped[2] * d[2] < 0.0, "control: the swapped test rejects it");
+    }
 
     /// Reach's mapping dword (`triangle << 12 | section`, X `0x82FF3F20`):
     /// triangle 70000 (past 16 bits) of section 3, and a section of 0xFFF
