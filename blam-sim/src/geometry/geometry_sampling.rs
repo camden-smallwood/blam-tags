@@ -1050,15 +1050,21 @@ fn has_valid_lightmap_geometry(bsp: &LoadedBsp) -> bool {
     bsp.lightmap.is_some() && bsp.geometry.source != GeometrySource::Structure
 }
 
+/// The structure flags `geometry_test_vector` tests with: front faces,
+/// `invisible` surfaces skipped, and the render-only BSPs under the scenario's
+/// `use eldo-like objects lighting sampling` (halo3.dll `0x1802289E4`).
+pub fn geometry_test_flags(sampling: &LevelSampling) -> CollisionTestFlags {
+    let render_only = if sampling.render_only_bsps { CollisionTestFlags::RENDER_ONLY_BSPS } else { 0 };
+    CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE | render_only)
+}
+
 /// `geometry_test_vector` (Ares `:466`, G `0x18048C300`) with
 /// `geometry_test_collision_result` (`:559`, `0x18048C620`): structure and
 /// instances, front faces, invisible surfaces ignored; the hit's triangle and
 /// its samples. `ignore_lightmap_samples` takes the triangle without the
 /// lightmap data.
 pub fn geometry_test_vector(level: &Level, sampling: &LevelSampling, start: RealPoint3d, v: RealVector3d, ignore_lightmap_samples: bool) -> TestOutcome {
-    let render_only = if sampling.render_only_bsps { CollisionTestFlags::RENDER_ONLY_BSPS } else { 0 };
-    let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE | render_only);
-    let Some(hit) = level.collision.test_vector(level.active, start, v, flags) else { return TestOutcome::HitNothing };
+    let Some(hit) = level.collision.test_vector(level.active, start, v, geometry_test_flags(sampling)) else { return TestOutcome::HitNothing };
     let failed = if hit.instance.is_some() { TestOutcome::HitInstanceButFailed(hit) } else { TestOutcome::HitBspButFailed(hit) };
     let Some(loaded) = level.bsps.iter().find(|b| b.index == hit.bsp) else { return failed };
     let Some(bs) = sampling.bsp(hit.bsp) else { return failed };

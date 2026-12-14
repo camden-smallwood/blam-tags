@@ -8,6 +8,7 @@ use blam_tags::fields::TagFieldType;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
+use crate::objects::object_placement::ObjectKinds;
 use crate::physics::collision_bsp::{CollisionBspModel, CollisionError, CollisionTestFlags};
 use crate::physics::collision_instanced_geometry::InstancedGeometry;
 use crate::physics::havok_environment_halo4::{HavokGroupFilter, HavokHit};
@@ -94,6 +95,35 @@ pub struct LevelCollision {
     /// Halo 4: the world's Havok group filter (from the globals'
     /// `havok collision filter`), which a ray's layer is tested against.
     pub havok_filter: Option<HavokGroupFilter>,
+}
+
+/// Where a segment met a placed object ([`ObjectColliders`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectHit {
+    /// Along the segment: `point = p + t·v`.
+    pub t: f32,
+    pub point: [f32; 3],
+    /// The surface's normal in the world, facing the segment.
+    pub normal: [f32; 3],
+    /// The object's [`crate::scenario::scenario_zone_state::Level::objects`] index.
+    pub object: u32,
+}
+
+/// The level's placed objects as `collision_test_vector` meets them when its
+/// flags hold object bits (Halo 2 halo2_tag_test 0x503440; Halo 3
+/// `geometry_test_vector`, halo3.dll 0x1802289E4): each object's collision
+/// model at its nodes. [`LevelCollision`] holds the structure and its
+/// instances only; the caller that reads the objects' models places them.
+pub trait ObjectColliders: Send + Sync + std::fmt::Debug {
+    /// The nearest hit of `p + t·v` (`t` in `[0, 1]`, the world) on objects
+    /// of `kinds`.
+    fn test_vector(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds) -> Option<ObjectHit> {
+        self.test_vector_ignoring(p, v, kinds, None)
+    }
+
+    /// [`Self::test_vector`] passing through object `ignore`
+    /// (`collision_test_vector`'s ignored object).
+    fn test_vector_ignoring(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<u32>) -> Option<ObjectHit>;
 }
 
 /// Where a vector hit the level.

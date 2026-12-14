@@ -22,8 +22,14 @@
 //! move never refreshes, and the first sample snaps (`object_refresh_lighting`
 //! Ares `:1313`).
 //!
-//! Not modelled: object collision (a ray never hits another object),
-//! cinematic lighting, first-person objects, flying bipeds and creatures
+//! A ray meets the placed scenery, machines and giants first when the
+//! caller hands their collision ([`ObjectLightingInputs::objects`]) and takes
+//! the met object's lighting when that object was lit first: the game lights
+//! objects as it collects them from each cluster's object list, which is
+//! head-inserted, so in reverse creation order ([`objects_lighting_sampled`]).
+//!
+//! Not modelled: the met object's `radiance transfer interior` volume samples
+//! (pelican, phantom, scarab), cinematic lighting, first-person objects, flying bipeds and creatures
 //! (their movement state is run-time), the object header flag that skips the
 //! stored probe (taken as clear).
 
@@ -31,16 +37,18 @@
 #![allow(clippy::needless_range_loop)]
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use blam_tags::TagStruct;
 use blam_tags::fields::TagFieldType;
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
 
 use crate::geometry::geometry_sampling::{
-    LevelSampling, SampleOutcome, Sh9Light, default_sky_lightprobe, level_airprobes, object_struct, read_tag, sample, sample_air_probes,
+    LevelSampling, SampleOutcome, Sh9Light, default_sky_lightprobe, geometry_test_flags, level_airprobes, object_struct, read_tag, sample,
+    sample_air_probes,
 };
-use crate::objects::object_placement::{CreatedObject, ObjectType};
-use crate::physics::collisions::LeafLocator;
+use crate::objects::object_placement::{CreatedObject, ObjectKinds, ObjectType};
+use crate::physics::collisions::{LeafLocator, ObjectColliders, ObjectHit};
 use crate::scenario::scenario::{Placement, PlacementSource};
 use crate::scenario::scenario_constants::BspMask;
 use crate::scenario::scenario_lightmap::ObjectProbe;
@@ -105,6 +113,9 @@ pub struct ObjectLightingInputs {
     pub airprobe_names: Vec<Option<String>>,
     pub big_vehicle_use_center_point: bool,
     pub options: ObjectLightingOptions,
+    /// The placed objects' collision, which the rays meet (`sample` with
+    /// `ignore_all_objects` false); `None` tests the structure alone.
+    pub objects: Option<Arc<dyn ObjectColliders>>,
     pub warnings: Vec<String>,
 }
 
@@ -217,6 +228,7 @@ pub fn object_lighting_inputs_load(p: &mut dyn TagProvider, level: &Level) -> Ob
         airprobe_names: names,
         big_vehicle_use_center_point,
         options: ObjectLightingOptions::default(),
+        objects: None,
         warnings,
     }
 }
@@ -303,12 +315,48 @@ fn ray_set(kind: ObjectType, dead: bool, up: [f32; 3], flying: bool, sideways: b
     }
 }
 
+/// The objects a light ray meets: `geometry_test_vector` ORs objects,
+/// scenery, machines and giants (`| 0x2181`, halo3.dll 0x180228A76) into its
+/// test when `sample` is asked not to ignore every object, as
+/// `lights_distant_lighting_at_point_new` asks (0x1803AF1D7).
+pub const LIGHT_RAY_OBJECTS: ObjectKinds =
+    ObjectKinds::of(ObjectType::Scenery).union(ObjectKinds::of(ObjectType::Machine)).union(ObjectKinds::of(ObjectType::Giant));
+
+/// Which other objects' lighting a sample may copy: `lit(j)` is object `j`'s
+/// lighting when it is valid (lit before this one), else `None`.
+pub type LitObjects<'a> = &'a dyn Fn(u32) -> Option<Sh9Light>;
+
+/// The object of [`ObjectLightingInputs::objects`] a ray meets before the
+/// structure and instances, passing through `this` (`collision_test_vector`
+/// keeps the nearest of all).
+fn object_before_structure(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, this: Option<u32>, start: RealPoint3d, v: RealVector3d) -> Option<ObjectHit> {
+    let objects = inputs.objects.as_ref()?;
+    let hit = objects.test_vector_ignoring([start.x, start.y, start.z], [v.i, v.j, v.k], LIGHT_RAY_OBJECTS, this)?;
+    let structure = level.collision.test_vector(level.active, start, v, geometry_test_flags(sampling));
+    structure.is_none_or(|s| hit.t < s.t).then_some(hit)
+}
+
 /// The rays in order until one samples (`lights_distant_lighting_at_point_new`).
-fn distant_lighting(level: &Level, sampling: &LevelSampling, center: RealPoint3d, rays: &[([f32; 3], [f32; 3])]) -> (DistantResult, Sh9Light, [f32; 3]) {
+/// A ray that meets an object first takes that object's lighting when it is
+/// valid (`c_geometry_sampler::sample` 0x18022BD70 copies its cached
+/// lighting); else the hit fails (`geometry_test_collision_result`,
+/// hit_object_but_failed → a hit but failure).
+fn distant_lighting(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, this: Option<u32>, lit: LitObjects<'_>, center: RealPoint3d, rays: &[([f32; 3], [f32; 3])]) -> (DistantResult, Sh9Light, [f32; 3]) {
     let mut hit_anything = false;
     for &(offset, v) in rays {
         let start = RealPoint3d { x: center.x + offset[0], y: center.y + offset[1], z: center.z + offset[2] };
-        let (outcome, s) = sample(level, sampling, start, RealVector3d { i: v[0], j: v[1], k: v[2] }, true, true);
+        let v = RealVector3d { i: v[0], j: v[1], k: v[2] };
+        if let Some(hit) = object_before_structure(level, sampling, inputs, this, start, v) {
+            match lit(hit.object) {
+                // The sample's diffuse is not written on this path.
+                Some(light) => return (DistantResult::Success, light, DEFAULT_SAMPLE_DIFFUSE),
+                None => {
+                    hit_anything = true;
+                    continue;
+                }
+            }
+        }
+        let (outcome, s) = sample(level, sampling, start, v, true, true);
         match outcome {
             SampleOutcome::Success => return (DistantResult::Success, s.light, s.diffuse),
             SampleOutcome::HitButFailure => hit_anything = true,
@@ -366,7 +414,7 @@ fn probe_matches(probe: &ObjectProbe, p: &Placement, type_name: &str) -> bool {
 
 /// The object's lighting and the rule that gave it.
 pub fn object_lighting_traced(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject) -> (Sh9Light, LightingSource) {
-    let (light, source, _) = object_lighting_at_depth(level, sampling, inputs, object, 0);
+    let (light, source, _) = object_lighting_at_depth(level, sampling, inputs, object, &|_| None, 0);
     (light, source)
 }
 
@@ -377,7 +425,32 @@ pub fn object_lighting_traced(level: &Level, sampling: &LevelSampling, inputs: &
 /// probe and the default sample, 1 for the default sky probe, and the hit's
 /// albedo for a ray (Ares `object_lights.cpp`, `geometry_sampling.cpp`).
 pub fn object_lighting_sampled(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject) -> (Sh9Light, LightingSource, [f32; 3]) {
-    object_lighting_at_depth(level, sampling, inputs, object, 0)
+    object_lighting_at_depth(level, sampling, inputs, object, &|_| None, 0)
+}
+
+/// [`object_lighting_sampled`] when the objects `lit` gives were lit first:
+/// a ray that meets one of them takes its lighting; one met that `lit`
+/// leaves out has none yet and fails the ray.
+pub fn object_lighting_sampled_after(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject, lit: LitObjects<'_>) -> (Sh9Light, LightingSource, [f32; 3]) {
+    object_lighting_at_depth(level, sampling, inputs, object, lit, 0)
+}
+
+/// Every object of `level`, [`object_lighting_sampled_after`] the objects
+/// lit before it, in the game's order: objects are lit as they are collected
+/// from each cluster's object list (Ares `visibility_collection_objects.cpp`
+/// `:143` → `object_update_cached_render_lighting`), and those lists are
+/// head-inserted (`reference_list_add`, Ares `reference_lists.cpp:126`), so
+/// the last created comes first. A static object keeps its first sample.
+/// Per [`Level::objects`] index.
+pub fn objects_lighting_sampled(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs) -> Vec<(Sh9Light, LightingSource, [f32; 3])> {
+    let count = level.objects.len();
+    let mut out: Vec<Option<(Sh9Light, LightingSource, [f32; 3])>> = vec![None; count];
+    for index in (0..count).rev() {
+        let lit = |j: u32| out.get(j as usize).copied().flatten().map(|(light, _, _)| light);
+        let sampled = object_lighting_at_depth(level, sampling, inputs, &level.objects[index], &lit, 0);
+        out[index] = Some(sampled);
+    }
+    out.into_iter().map(|l| l.unwrap_or((Sh9Light::default_sample(), LightingSource::Default, DEFAULT_SAMPLE_DIFFUSE))).collect()
 }
 
 /// The object's lighting (`object_update_cached_render_lighting`, first
@@ -388,7 +461,7 @@ pub fn object_lighting(level: &Level, sampling: &LevelSampling, inputs: &ObjectL
     object_lighting_traced(level, sampling, inputs, object).0
 }
 
-fn object_lighting_at_depth(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject, depth: u32) -> (Sh9Light, LightingSource, [f32; 3]) {
+fn object_lighting_at_depth(level: &Level, sampling: &LevelSampling, inputs: &ObjectLightingInputs, object: &CreatedObject, lit: LitObjects<'_>, depth: u32) -> (Sh9Light, LightingSource, [f32; 3]) {
     let m = &level.scenario;
     let Some(p) = m.placements.get(object.placement as usize) else { return (Sh9Light::default_sample(), LightingSource::Default, DEFAULT_SAMPLE_DIFFUSE) };
     // A child copies its ultimate parent's lighting (G `0x18028B678`).
@@ -396,7 +469,7 @@ fn object_lighting_at_depth(level: &Level, sampling: &LevelSampling, inputs: &Ob
         && depth < 8
         && let Some(po) = level.objects.iter().find(|o| m.placements.get(o.placement as usize).is_some_and(|q| q.name == Some(parent.name)))
     {
-        let (light, _, diffuse) = object_lighting_at_depth(level, sampling, inputs, po, depth + 1);
+        let (light, _, diffuse) = object_lighting_at_depth(level, sampling, inputs, po, lit, depth + 1);
         return (light, LightingSource::Parent, diffuse);
     }
     let def = inputs.definitions.get(object.placement as usize).copied().flatten().unwrap_or_default();
@@ -444,9 +517,11 @@ fn object_lighting_at_depth(level: &Level, sampling: &LevelSampling, inputs: &Ob
     let sideways = def.search_cardinal_on_failure;
     let up = euler_basis(p.rotation)[2];
     let rays = ray_set(p.kind, p.flags.dead, up, def.flying, sideways, radius, inputs.big_vehicle_use_center_point);
-    let (mut result, mut light, mut diffuse) = distant_lighting(level, sampling, center, &rays);
+    // The ray passes through the object itself (`ignore_object_index`).
+    let this = level.objects.iter().position(|o| o.placement == object.placement).and_then(|i| u32::try_from(i).ok());
+    let (mut result, mut light, mut diffuse) = distant_lighting(level, sampling, inputs, this, lit, center, &rays);
     if result != DistantResult::Success && !def.flying && sideways {
-        (result, light, diffuse) = distant_lighting(level, sampling, center, &rays);
+        (result, light, diffuse) = distant_lighting(level, sampling, inputs, this, lit, center, &rays);
     }
     if result == DistantResult::Success {
         return (light, LightingSource::Ray, diffuse);

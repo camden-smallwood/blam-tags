@@ -40,6 +40,7 @@
 //! baked unlit. What is not ported is listed in [`Halo3LevelAssembly::warnings`].
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use blam_tags::TagStruct;
@@ -50,8 +51,9 @@ use blam_tags_definitions::runtime::{TagStructDecode, fold};
 use crate::cubemaps::cubemap::{ClusterCubemaps, structure_bsp_build_cubemaps_from_scenario};
 use crate::decorators::decorator_bake::{DecoratorBakeOptions, DecoratorGroups, decorator_bake, decorator_bake_inputs_load};
 use crate::geometry::geometry_sampling::{SamplingOptions, Sh9Light, level_sampling_load};
+use crate::physics::collisions::ObjectColliders;
 use crate::render::camera_fx_settings::{CameraFxSettings, camera_fx_settings_postprocess};
-use crate::render::render_objects_static_lighting::{LightingSource, object_lighting_inputs_load, object_lighting_sampled};
+use crate::render::render_objects_static_lighting::{LightingSource, object_lighting_inputs_load, objects_lighting_sampled};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::sky_atm::atmosphere::{AtmosphereSetting, SkyAtmParameters, sky_atm_parameters_postprocess};
@@ -93,6 +95,9 @@ pub struct Halo3LevelAssembly {
     pub warnings: Vec<String>,
     /// `(step, milliseconds)`, in order.
     pub steps: Vec<(&'static str, f64)>,
+    /// The placed objects' collision the object lighting rays met, when the
+    /// caller handed it.
+    pub object_colliders: Option<Arc<dyn ObjectColliders>>,
 }
 
 /// One active BSP's cluster data.
@@ -335,6 +340,14 @@ pub fn halo3_level_assembly(level: &Level, p: &mut dyn TagProvider) -> Halo3Leve
 /// Run the Halo 3 / ODST builders over `level` (module doc), reading what
 /// they need through `p`, each tag once and dropped.
 pub fn halo3_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options: &AssemblyOptions) -> Halo3LevelAssembly {
+    halo3_level_assembly_with_objects(level, p, options, None)
+}
+
+/// [`halo3_level_assembly_with`] whose object lighting rays meet the placed
+/// objects' collision `objects` (`lights_distant_lighting_at_point_new` does
+/// not ignore objects); the assembly keeps them
+/// ([`Halo3LevelAssembly::object_colliders`]).
+pub fn halo3_level_assembly_with_objects(level: &Level, p: &mut dyn TagProvider, options: &AssemblyOptions, objects: Option<Arc<dyn ObjectColliders>>) -> Halo3LevelAssembly {
     let game = level.scenario.game;
     let mut out = Halo3LevelAssembly {
         game,
@@ -347,6 +360,7 @@ pub fn halo3_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
         decorators: DecoratorGroups::default(),
         warnings: Vec::new(),
         steps: Vec::new(),
+        object_colliders: objects.clone(),
     };
     if !matches!(game, GameId::Halo3 | GameId::Halo3Odst) {
         out.warnings.push(format!("{game:?} is not a Halo 3 or ODST level: nothing assembled"));
@@ -405,15 +419,12 @@ pub fn halo3_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     step(&mut out, "sampling");
 
     if options.object_lighting {
-        let inputs = object_lighting_inputs_load(p, level);
+        let mut inputs = object_lighting_inputs_load(p, level);
+        inputs.objects = objects;
         out.warnings.extend_from_slice(&inputs.warnings);
-        out.object_lights = level
-            .objects
-            .iter()
-            .map(|o| {
-                let (light, source, diffuse) = object_lighting_sampled(level, &sampling, &inputs, o);
-                ObjectLight { light, source, diffuse }
-            })
+        out.object_lights = objects_lighting_sampled(level, &sampling, &inputs)
+            .into_iter()
+            .map(|(light, source, diffuse)| ObjectLight { light, source, diffuse })
             .collect();
         if game == GameId::Halo3Odst {
             out.warnings.push("ODST object lighting: the sideways rays are not scaled by the bounding radius (2-odst §1 item 6); Halo 3's fixed table is used".into());
