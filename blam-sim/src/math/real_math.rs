@@ -121,8 +121,8 @@ pub const IDENTITY: Matrix4 = Matrix4 {
 
 /// `perpendicular3d`: a vector square to `a`, from its two largest parts.
 /// Halo 2's, ties included (halo2_tag_test `sub_41E220`, which its decal
-/// and decorator model builders call), and Halo 3's up to how it breaks ties
-/// (Ares `real_math.cpp` 318).
+/// and decorator model builders call), and Halo 3's, ties included (MCC
+/// halo3.dll 0x18009F954; Ares `real_math.cpp` 318).
 pub fn perpendicular(a: [f32; 3]) -> [f32; 3] {
     let [x, y, z] = a.map(f32::abs);
     if x > y || x > z {

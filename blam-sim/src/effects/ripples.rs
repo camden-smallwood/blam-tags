@@ -58,8 +58,8 @@ impl Gen3RippleAt {
     /// when its effect was made ([`PartFollow::placed_by`]); none if it
     /// turns with its object.
     pub fn placed_by(&self, turn: &PlacementTurn) -> Option<Self> {
-        let position = self.follow.placed_by(turn, self.position)?;
-        Some(Self { position, ..self.clone() })
+        let placed = self.follow.placed_by(turn)?;
+        Some(Self { position: placed.point(self.position), ..self.clone() })
     }
 
     /// Whether the event makes it in the step `(from, to]` of the effect's

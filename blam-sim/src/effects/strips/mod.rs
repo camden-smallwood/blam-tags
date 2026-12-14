@@ -3,7 +3,7 @@
 //! location moves, so one on a still object draws nothing, as in the game.
 
 use crate::tag_files::tag_fields::{elements, has_flag};
-use crate::render::render_view::{ViewFrame, posed_on};
+use crate::render::render_view::ViewFrame;
 use crate::effects::effects::{
     EffectOnsets, EffectTimes, for_each_attached_part, part_frame, read_part_placement,
 };

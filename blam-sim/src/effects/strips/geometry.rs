@@ -8,7 +8,7 @@ use crate::effects::strips::load::{
 };
 use crate::effects::strips::{
     FunctionValues, ParticleCorner, SpriteShader, ViewFrame, clamped_unit, cross, dot,
-    lightmap_tint, minus, particle_exposure, posed_on,
+    lightmap_tint, minus, particle_exposure,
 };
 
 /// `cross_section_world_basis`. Reach's has no guard for straight up, where
@@ -257,7 +257,7 @@ impl Gen3StripAt {
         let uncapped = beam.length.scalar(&state);
         let reach = self
             .end
-            .map(|(node, end)| minus(posed_on(node, end, [1.0, 0.0, 0.0], bones).0, origin));
+            .map(|(node, end, follow)| minus(follow.place(node, end, bones), origin));
         let (direction, cap) = match reach {
             Some(reach) => (clamped_unit(reach), dot(reach, reach).sqrt()),
             None => (clamped_unit(forward), 0.0),

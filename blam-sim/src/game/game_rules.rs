@@ -16,6 +16,15 @@ pub struct SimRules {
     /// `effects.cpp:1602`) builds them from `object_get_origin`, and looks
     /// a location's name up among them even when it is the marker's.
     pub effect_vectors_at_origin: bool,
+    /// Whether a vector's up is set in the world when the vector is made,
+    /// not in the node's space when a location is built on it. Halo 4's
+    /// `build_gravity_effect_vectors` (MCC sapien 0x140645570) sets each
+    /// vector's up to `perpendicular3d` of its forward in the world
+    /// (0x1406495B0), and `effect_marker_list_get_marker` (0x14064E210)
+    /// turns the whole frame into the node's space; Halo 3's (halo3.dll
+    /// 0x18014FE30) and Reach's (sapien 0x1405C0EE0) vectors carry a forward
+    /// alone, whose up `perpendicular3d` gives in the node's space.
+    pub effect_vector_up_in_world: bool,
     /// Whether an effect part naming another `effect` plays it. Halo 3's and
     /// ODST's `event_generate_part` has no case for one (MCC halo3.dll
     /// 0x180154288: `ltvl obje rwrd sefc snd! ligh beam char cntl decs jpt!`;
@@ -48,6 +57,7 @@ impl SimRules {
         particles: ParticleRules::DEFAULT,
         effect_vectors: false,
         effect_vectors_at_origin: false,
+        effect_vector_up_in_world: false,
         effect_parts_play_effects: true,
         strip_terms: false,
         screen_effect_terms: false,

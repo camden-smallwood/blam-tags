@@ -450,8 +450,10 @@ pub struct Gen3StripAt {
     pub follow: PartFollow,
     /// Started by a particle: it follows them, not a marker.
     pub carried: bool,
-    /// `secondary location (beams)`: where a beam runs to, instead of its length.
-    pub end: Option<(usize, [f32; 3])>,
+    /// `secondary location (beams)`: where a beam runs to, instead of its
+    /// length: its node, place, and how it follows ([`PartFollow`]), as the
+    /// start's.
+    pub end: Option<(usize, [f32; 3], PartFollow)>,
     pub only_under: Option<(String, String)>,
     pub scale_by: String,
     pub secondary_by: String,
@@ -465,10 +467,20 @@ pub struct Gen3StripAt {
 impl Gen3StripAt {
     /// Itself on an object placed with `turn`, if it kept the world's axes
     /// when its effect was made ([`PartFollow::placed_by`]); none if it
-    /// turns with its object. A beam's `end` is its own location's, kept.
+    /// turns with its object. A beam's `end` follows its own location's
+    /// rule.
     pub fn placed_by(&self, turn: &PlacementTurn) -> Option<Self> {
-        let position = self.follow.placed_by(turn, self.position)?;
-        Some(Self { position, forward: turn.unturn(self.forward), ..self.clone() })
+        let start = self.follow.placed_by(turn);
+        let end = self.end.map(|(node, end, follow)| {
+            (node, follow.placed_by(turn).map_or(end, |placed| placed.point(end)), follow)
+        });
+        if start.is_none() && end == self.end {
+            return None;
+        }
+        let (position, forward) = start.map_or((self.position, self.forward), |placed| {
+            (placed.point(self.position), placed.direction(self.forward))
+        });
+        Some(Self { position, forward, end, ..self.clone() })
     }
 }
 
@@ -515,7 +527,8 @@ pub fn read_h3_strips(
                 let end = part.secondary_marker.as_ref().and_then(|name| {
                     let ends = part.effect.locations(markers, name, &frame);
                     let (far, node) = frame(beam_end(&ends, marker)?);
-                    Some((node, far.position))
+                    let (far, node, follow) = part.placed_on(far, node, name);
+                    Some((node, far.position, follow))
                 });
                 strips.push(Gen3StripAt {
                     object: owner,

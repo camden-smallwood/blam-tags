@@ -769,7 +769,8 @@ impl Gen3ScreenEffectAt {
     /// A part that kept the world's axes when its effect was made is first
     /// taken back through the placement's turn ([`PartFollow::placed_by`]).
     pub fn placed_in_world(&self, to_world: &[f32; 12]) -> Self {
-        let position = self.follow.placed_by(&PlacementTurn::of(to_world), self.position).unwrap_or(self.position);
+        let placed = self.follow.placed_by(&PlacementTurn::of(to_world));
+        let position = placed.map_or(self.position, |placed| placed.point(self.position));
         let place = self.follow.place(self.node, position, None);
         Self {
             node: 0,

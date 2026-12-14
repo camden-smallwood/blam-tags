@@ -153,9 +153,13 @@ impl ProjectilePartAt {
     /// when its effect was made ([`PartFollow::placed_by`]): its frame and
     /// velocity; none if it turns with its object.
     pub fn placed_by(&self, turn: &PlacementTurn) -> Option<Self> {
-        let position = self.follow.placed_by(turn, self.frame.position)?;
-        let frame = MarkerFrame { position, axes: self.frame.axes.map(|axis| turn.unturn(axis)), ..self.frame };
-        Some(Self { frame, velocity: turn.unturn(self.velocity), ..self.clone() })
+        let placed = self.follow.placed_by(turn)?;
+        let frame = MarkerFrame {
+            position: placed.point(self.frame.position),
+            axes: self.frame.axes.map(|axis| placed.direction(axis)),
+            ..self.frame
+        };
+        Some(Self { frame, velocity: placed.direction(self.velocity), ..self.clone() })
     }
 }
 

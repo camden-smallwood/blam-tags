@@ -34,6 +34,9 @@ pub struct ObjectEffect {
     pub vectors: bool,
     /// The vectors sit at the object's origin (Halo 3), not its marker.
     pub vectors_at_origin: bool,
+    /// The vectors' up is set in the world (Halo 4), not taken in the node's
+    /// space ([`crate::game::game_rules::SimRules::effect_vector_up_in_world`]).
+    pub vector_up_in_world: bool,
     /// Seconds after its onset that it begins: for a nested effect, when the
     /// outer effect's event that names it begins (`with_nested_effects`).
     pub offset: f32,
@@ -86,18 +89,30 @@ impl ObjectEffect {
         match self.vector_of(name) {
             Some(z) => {
                 let at = if self.vectors_at_origin { "" } else { self.marker.as_str() };
-                vec![vector_marker(markers, at, name, [0.0, 0.0, z], frame)]
+                vec![vector_marker(markers, at, name, [0.0, 0.0, z], self.vector_up_in_world, frame)]
             }
             None => part_markers(markers, name, self.once),
         }
     }
 
-    /// Whether a location named `name` (after `marker_of`) lands on one of
-    /// this effect's world vectors rather than a marker: its frame is then
-    /// the world's (`effect_marker_list_get_marker` turns the vector into
-    /// the node's space at creation), whatever way the object is turned.
-    pub fn on_vector(&self, name: &str) -> bool {
-        self.vector_of(name).is_some()
+    /// The world direction of the vector a location named `name` (after
+    /// `marker_of`) lands on, rather than a marker: the frame is built on it
+    /// turned into the node's space when the effect is made
+    /// ([`crate::render::render_view::PartFollow::Vector`]).
+    pub fn vector(&self, name: &str) -> Option<[f32; 3]> {
+        self.vector_of(name).map(|z| [0.0, 0.0, z])
+    }
+
+    /// How a part at a location named `name` follows, when it is not
+    /// world-oriented: on one of the effect's vectors
+    /// ([`PartFollow::Vector`](crate::render::render_view::PartFollow::Vector)),
+    /// else turned by its marker's node.
+    pub fn location_follow(&self, name: &str) -> crate::render::render_view::PartFollow {
+        use crate::render::render_view::PartFollow;
+        match self.vector(name) {
+            Some(direction) => PartFollow::Vector { direction, up_in_world: self.vector_up_in_world },
+            None => PartFollow::Turned,
+        }
     }
 
     /// The `z` of the world vector a location named `name` lands on: `-1`
@@ -126,12 +141,14 @@ const UP: &str = "up";
 /// space here, so it squares the vector there, which is the node's own on an
 /// object whose node sits unturned at rest, as an effect anchor's does.
 /// `frame` takes the object's space to the world's, so the vector is turned
-/// back through it.
+/// back through it. With `up_in_world` (Halo 4) the frame is built in the
+/// world and turned back whole.
 fn vector_marker<F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize)>(
     markers: &[RenderModelPreviewMarker],
     at: &str,
     name: &str,
     direction: [f32; 3],
+    up_in_world: bool,
     frame: &F,
 ) -> RenderModelPreviewMarker {
     let found = markers
@@ -151,18 +168,31 @@ fn vector_marker<F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize)>(
         ..Default::default()
     };
     let (world, _) = frame(&probe);
-    let forward = unit_by_reciprocal(std::array::from_fn(|index| {
-        dot(world.axes[index], direction)
-    }));
-    let up = unit_by_reciprocal(perpendicular(forward));
+    let unturn = |vector: [f32; 3]| -> [f32; 3] { std::array::from_fn(|index| dot(world.axes[index], vector)) };
+    let axes = if up_in_world {
+        vector_axes(direction).map(unturn)
+    } else {
+        vector_axes(unturn(direction))
+    };
     RenderModelPreviewMarker {
         name: name.to_owned(),
         node_index,
         position,
-        axes: [forward, cross(up, forward), up],
+        axes,
         scale: 1.0,
         only_under,
     }
+}
+
+/// The frame `effect_marker_list_get_marker` builds on a direction in the
+/// node's space (halo3.dll 0x18014FE30; Ares `effects.cpp:4396`): forward
+/// along it, unit; up `perpendicular3d` of it (halo3.dll 0x18009F954, the
+/// same branches and ties as [`perpendicular`]), unit; left `up × forward`
+/// (`matrix4x3_from_point_and_vectors`, 0x18011F958). Forward, left, up.
+pub fn vector_axes(direction: [f32; 3]) -> [[f32; 3]; 3] {
+    let forward = unit_by_reciprocal(direction);
+    let up = unit_by_reciprocal(perpendicular(forward));
+    [forward, cross(up, forward), up]
 }
 
 /// What a location of this name lands on: its markers, or, for what no marker
@@ -220,6 +250,7 @@ pub fn object_effects(
     let effect_group = u32::from_be_bytes(*b"effe");
     let vectors = reader.rules().effect_vectors;
     let vectors_at_origin = reader.rules().effect_vectors_at_origin;
+    let vector_up_in_world = reader.rules().effect_vector_up_in_world;
     for (path, attachment) in attachments_of(object, effect_group) {
         effects.push(ObjectEffect {
             path,
@@ -234,6 +265,7 @@ pub fn object_effects(
             once: false,
             vectors,
             vectors_at_origin,
+            vector_up_in_world,
             offset: 0.0,
         });
     }
@@ -279,6 +311,7 @@ pub fn object_effects(
             change_color: None,
             vectors: false,
             vectors_at_origin: false,
+            vector_up_in_world: false,
             offset: 0.0,
         });
     }

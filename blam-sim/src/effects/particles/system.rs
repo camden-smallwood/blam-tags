@@ -355,8 +355,9 @@ impl ParticleSystem {
     /// when its effect was made ([`PartFollow::placed_by`]); none if it
     /// turns with its object.
     pub fn placed_by(&self, turn: &PlacementTurn) -> Option<Self> {
-        let position = self.follow.placed_by(turn, self.position)?;
-        Some(Self { position, axes: self.axes.map(|axis| turn.unturn(axis)), ..self.clone() })
+        let placed = self.follow.placed_by(turn)?;
+        let axes = self.axes.map(|axis| placed.direction(axis));
+        Some(Self { position: placed.point(self.position), axes, ..self.clone() })
     }
 
     /// `expensive visibility`: drawn wherever the view sees it, not by its
@@ -504,10 +505,15 @@ impl ParticleSystem {
 /// `effect_get_part_to_world` (Reach 0x82ea9258) lays it, about the node's
 /// origin with no turn ([`MarkerFrame::unturned`]); without one (an attached
 /// object's, mapped rigidly onto the parent's node) at the marker, its axes
-/// the marker's, kept still.
-fn world_oriented_place(place: MarkerFrame, world_oriented: bool, on_vector: bool) -> (MarkerFrame, PartFollow) {
+/// the marker's, kept still. One that is not follows as its `location` does
+/// ([`crate::effects::effects::ObjectEffect::location_follow`]).
+fn world_oriented_place(
+    place: MarkerFrame,
+    world_oriented: bool,
+    location: PartFollow,
+) -> (MarkerFrame, PartFollow) {
     if !world_oriented {
-        return (place, PartFollow::of_location(on_vector));
+        return (place, location);
     }
     match place.unturned() {
         Some((unturned, anchor)) => (
@@ -580,7 +586,7 @@ pub fn read_particles(
                     .then(|| Synchronized::of_effect(effect_seed));
                 for (location, marker) in placed.iter().enumerate() {
                     let (place, node) = frame(marker);
-                    let (own, follow) = world_oriented_place(place, world_oriented, object_effect.on_vector(&name));
+                    let (own, follow) = world_oriented_place(place, world_oriented, object_effect.location_follow(&name));
                     let parts = parts.clone();
                     // Each marker is one of the system's locations.
                     let (location_seed, seeding) = if streams {

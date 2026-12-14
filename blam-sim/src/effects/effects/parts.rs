@@ -272,9 +272,21 @@ impl EffectPart<'_> {
         place: MarkerFrame,
         node: usize,
     ) -> (MarkerFrame, usize, PartFollow) {
+        self.placed_on(place, node, &self.marker)
+    }
+
+    /// [`Self::placed`] at a location named `marker`: its `secondary
+    /// location (beams)` as well as its own, which the effect builds the
+    /// same way (`effect_build_locations` makes every location of it).
+    pub fn placed_on(
+        &self,
+        place: MarkerFrame,
+        node: usize,
+        marker: &str,
+    ) -> (MarkerFrame, usize, PartFollow) {
         let node = if self.unattached { NO_NODE } else { node };
         if !self.world_oriented {
-            return (place, node, PartFollow::of_location(self.effect.on_vector(&self.marker)));
+            return (place, node, self.effect.location_follow(marker));
         }
         match place.unturned() {
             Some((unturned, anchor)) => (
