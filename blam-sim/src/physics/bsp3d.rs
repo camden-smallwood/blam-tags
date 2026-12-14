@@ -163,12 +163,14 @@ impl Bsp3dNodes {
     pub fn node(&self, index: usize) -> Option<(u32, i32, i32)> {
         match self {
             Bsp3dNodes::Classic(n) | Bsp3dNodes::Large(n) => n.get(index).map(|&[plane, back, front]| (plane as u32, back, front)),
-            // The plane is a signed word in the game (`(__int16)node`), so an
-            // index past 0x7FFF reads negative and names no plane.
-            Bsp3dNodes::Small(n) => n.get(index).map(|&packed| {
-                let (plane, back, front) = unpack_node3d(packed);
-                (if plane & 0x8000 != 0 { u32::MAX } else { plane }, back, front)
-            }),
+            // The plane is the node's unsigned word: Reach and Halo 4 read it
+            // with `movzx` (Reach MCC sapien `0x140532FB1`, Halo 4 MCC sapien
+            // `0x14060B691`), and Reach ships packed nodes past 0x7FFF planes
+            // (35_island: 43541). Halo 3 and ODST read it signed (`movsx`,
+            // halo3.dll `0x18016A51D`, ODST sapien `0x1404DD224`), but no
+            // packed-node BSP in their kits reaches 0x8000 planes (at most
+            // 31322), so the unsigned read is theirs as well.
+            Bsp3dNodes::Small(n) => n.get(index).map(|&packed| unpack_node3d(packed)),
         }
     }
 }
@@ -278,6 +280,20 @@ mod tests {
         assert_eq!(bsp3d_test_point_with_super_nodes(&nodes, &planes, Some(&unused), [-5.0, 0.0, 0.0]), None);
         let dangling = [super_node(9, 0)];
         assert_eq!(bsp3d_test_point_with_super_nodes(&nodes, &planes, Some(&dangling), [-5.0, 0.0, 0.0]), None);
+    }
+
+    /// A packed node's plane past 0x7FFF is a plane (Reach MCC sapien
+    /// `0x140532FB1`, `movzx`): plane 0x8000, `z = 0`, front leaf 1, back
+    /// leaf 0. Control: plane 0x8001 is past the block, no leaf.
+    #[test]
+    fn a_packed_plane_past_0x7fff_is_a_plane() {
+        let mut planes = vec![plane(1.0, 0.0, 0.0, 0.0); 0x8000];
+        planes.push(plane(0.0, 0.0, 1.0, 0.0));
+        let nodes = Bsp3dNodes::Small(vec![pack_node3d(0x8000, flag_ref(0), flag_ref(1))]);
+        assert_eq!(bsp3d_test_point(&nodes, &planes, 0, [0.0, 0.0, 1.0]), Some(1));
+        assert_eq!(bsp3d_test_point(&nodes, &planes, 0, [0.0, 0.0, -1.0]), Some(0));
+        let past = Bsp3dNodes::Small(vec![pack_node3d(0x8001, flag_ref(0), flag_ref(1))]);
+        assert_eq!(bsp3d_test_point(&past, &planes, 0, [0.0, 0.0, 1.0]), None);
     }
 
     #[test]
