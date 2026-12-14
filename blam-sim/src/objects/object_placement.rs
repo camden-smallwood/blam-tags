@@ -396,7 +396,19 @@ fn policy_bits(p: &Placement) -> BspMask {
     }
 }
 
-/// Halo 3 and ODST (S `0x14095F890`).
+/// Halo 3's editor test that a placement stands in an active BSP
+/// (`scenario_object_in_active_bsp`, H3 MCC Sapien S `0x1409618B0`): its
+/// position in a leaf of an active BSP; failing that, its bounding-sphere
+/// centre in one; failing that, the sphere touching an active BSP's
+/// collision (`object_placement_find_initial_location` S `0x14095ECE0`).
+/// The position comes first, so a marker whose sphere sits under the
+/// ground (riverworld's `respawn_point`, offset z −0.49) still counts.
+fn halo3_in_active_bsp(p: &Placement, active: BspMask, q: &dyn BspPointQuery) -> bool {
+    q.bsp_containing(active, p.position).is_some() || !position_bits(p, active, q).is_empty()
+}
+
+/// Halo 3 and ODST (S `0x14095F890`): `can attach to bsp flags` meet the
+/// active BSPs, and [`halo3_in_active_bsp`].
 fn halo3_bsps(p: &Placement, active: BspMask, o: &CreationOptions, q: &dyn BspPointQuery, parent: Option<BspMask>) -> Option<BspMask> {
     if p.flags.not_automatically && !o.not_automatically {
         return None;
@@ -410,7 +422,7 @@ fn halo3_bsps(p: &Placement, active: BspMask, o: &CreationOptions, q: &dyn BspPo
     if p.flags.startup && !p.flags.not_automatically {
         return Some(BspMask(attach.0 & active.0));
     }
-    (attach.0 & active.0 != 0 && !inside.is_empty()).then_some(BspMask(attach.0 & active.0))
+    (attach.0 & active.0 != 0 && halo3_in_active_bsp(p, active, q)).then_some(BspMask(attach.0 & active.0))
 }
 
 /// Reach and Halo 4: the shared code's global and zone-set passes in editor
@@ -725,6 +737,37 @@ mod tests {
         assert!(halo3_bsps(&s, BspMask::single(0), &o, &InBsp(2), None).is_some());
         // A live parent bypasses the test.
         assert!(halo3_bsps(&p, BspMask::single(0), &o, &InBsp(2), Some(BspMask::single(0))).is_some());
+    }
+
+    /// A query that puts the points with `z >= 0` in one BSP and touches
+    /// nothing (open ground at z = 0).
+    struct AboveGround(u8);
+    impl BspPointQuery for AboveGround {
+        fn bsps_touching_sphere(&self, _active: BspMask, _c: RealPoint3d, _r: f32) -> BspMask {
+            BspMask::EMPTY
+        }
+        fn bsp_containing(&self, active: BspMask, p: RealPoint3d) -> Option<u8> {
+            (p.z >= 0.0 && active.contains(self.0)).then_some(self.0)
+        }
+    }
+
+    /// Halo 3 Sapien tests the position before the bounding sphere (S
+    /// `0x1409618B0`): riverworld's `respawn_point` (offset z −0.49, radius
+    /// 0.45) stands on the ground with its sphere's centre below it and is
+    /// created. Control: the same marker with its position under the ground
+    /// too is not.
+    #[test]
+    fn halo3_position_in_a_bsp_creates_whatever_the_sphere() {
+        let o = CreationOptions::default();
+        let active = BspMask::single(0);
+        let mut p = placement(ObjectType::Scenery);
+        p.stored_can_attach = BspMask::single(0);
+        p.bounds = Some((RealPoint3d { x: 0.0, y: 0.0, z: -0.49 }, 0.45));
+        p.position.z = 0.1;
+        assert!(position_bits(&p, active, &AboveGround(0)).is_empty(), "the sphere alone finds no BSP");
+        assert_eq!(halo3_bsps(&p, active, &o, &AboveGround(0), None), Some(BspMask::single(0)));
+        p.position.z = -0.1;
+        assert_eq!(halo3_bsps(&p, active, &o, &AboveGround(0), None), None, "position and sphere both outside");
     }
 
     #[test]
