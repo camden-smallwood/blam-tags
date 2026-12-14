@@ -696,11 +696,13 @@ pub struct Halo1DefinitionFlags {
     pub brighter: bool,
     /// Machine flag `elevator`.
     pub elevator: bool,
-    /// The object struct's `bounding offset` (+8) and `bounding radius`
-    /// (+4): Halo CE's level load reads no placement bounds (only Halo 3 on
-    /// does), and every rule over an object's sphere (the lighting samples,
-    /// the shadow matrix, the dynamic lights' reach, 2-ce §2.2, §3.1, §2.7)
-    /// takes this one, carried by the placement's rotation and position.
+    /// The object struct's `bounding offset` (+8) through the root node at
+    /// rest ([`halo1_root_node_point`]), in the placement's frame, and its
+    /// `bounding radius` (+4): Halo CE's level load reads no placement
+    /// bounds (only Halo 3 on does), and every rule over an object's sphere
+    /// (the lighting samples, the shadow matrix, the dynamic lights' reach,
+    /// 2-ce §2.2, §3.1, §2.7) takes this one, carried by the placement's
+    /// rotation and position.
     pub bounds: Option<(RealPoint3d, f32)>,
 }
 
@@ -732,9 +734,65 @@ pub fn halo1_definition_flags_read(p: &mut dyn TagProvider, def: &TagRef, warnin
             cast_shadow_by_default: obj("cast shadow by default"),
             brighter: obj("brighter than it should be"),
             elevator: def.group == "device_machine" && has(&root, "flags", "elevator"),
-            bounds: object.as_ref().and_then(|s| Some((s.read_point3d("bounding offset"), s.read_real("bounding radius")?))),
+            bounds: object.as_ref().and_then(|s| {
+                let radius = s.read_real("bounding radius")?;
+                Some((halo1_root_node_point(p, s, s.read_point3d("bounding offset"), warnings), radius))
+            }),
         }
     })
+}
+
+/// Where `point`, given in an object's root node, sits in the frame of the
+/// object's placement, the model at rest: `object_compute_node_matrices`
+/// (MCC tag_test `0x800F70`, read; HCEX `0x836EFE58`) builds node 0's matrix
+/// as the object's position and axes × a translation by minus the `physics`
+/// tag's `center of mass` (when the object has one) × a translation by the
+/// `origin offset` × node 0's orientation, and puts the object's bounding
+/// centre (MCC object +92) at that matrix × `bounding offset`. With no
+/// animation set the orientation is the model's (`model_get_node_orientations`,
+/// MCC `0x7DBC70`, read: each node's `default translation`, `default
+/// rotation`, scale 1); the matrix's axes come from the quaternion as
+/// `matrix4x3_from_orientation` (MCC `0x7B28A0`, read) lays them out. A
+/// model or physics tag that will not read counts as identity / zero.
+pub fn halo1_root_node_point(p: &mut dyn TagProvider, object: &TagStruct<'_>, point: RealPoint3d, warnings: &mut Vec<String>) -> RealPoint3d {
+    let origin = object.read_point3d("origin offset");
+    let com = tag_ref_field(object, "physics")
+        .and_then(|r| read_tag(p, &r, warnings))
+        .map_or(RealPoint3d::default(), |t| t.root().read_point3d("center of mass"));
+    // The object's `model` names a `gbxmodel` (some references keep the
+    // older `model` group tag; MCC's tags are all `gbxmodel`).
+    let root_node = tag_ref_field(object, "model")
+        .and_then(|r| read_tag(p, &TagRef { group: "gbxmodel".to_owned(), path: r.path }, warnings))
+        .and_then(|t| {
+            let nodes = t.root().field("nodes")?.as_block()?;
+            let node = nodes.element(0)?;
+            Some((node.read_point3d("default translation"), node.read_quat("default rotation")))
+        });
+    let (translation, q) = root_node.unwrap_or_default();
+    let rotated = orientation_rotate([q.i, q.j, q.k, q.w], [point.x, point.y, point.z]);
+    let at = |k: usize, o: f32, c: f32, t: f32| o - c + t + rotated[k];
+    RealPoint3d {
+        x: at(0, origin.x, com.x, translation.x),
+        y: at(1, origin.y, com.y, translation.y),
+        z: at(2, origin.z, com.z, translation.z),
+    }
+}
+
+/// `v` through the rotation `matrix4x3_from_orientation` (MCC `0x7B28A0`,
+/// read) makes of the quaternion `(i, j, k, w)`: normalised by `2 / |q|²`
+/// (a zero quaternion gives the identity), forward `(1 − 2(j² + k²),
+/// 2(ij − wk), 2(ik + wj))`, left `(2(ij + wk), 1 − 2(k² + i²), 2(jk − wi))`,
+/// up `(2(ik − wj), 2(jk + wi), 1 − 2(i² + j²))`, and `v` lands at
+/// `forward·v.x + left·v.y + up·v.z` (`matrix4x3_transform_point` MCC
+/// `0x7B3020`, read).
+pub fn orientation_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [i, j, k, w] = q;
+    let norm = i * i + j * j + k * k + w * w;
+    let s = if norm != 0.0 { 2.0 / norm } else { 0.0 };
+    let forward = [1.0 - s * (j * j + k * k), s * (i * j - w * k), s * (i * k + w * j)];
+    let left = [s * (i * j + w * k), 1.0 - s * (k * k + i * i), s * (j * k - w * i)];
+    let up = [s * (i * k - w * j), s * (j * k + w * i), 1.0 - s * (i * i + j * j)];
+    std::array::from_fn(|n| forward[n] * v[0] + left[n] * v[1] + up[n] * v[2])
 }
 
 /// Whether an object of type `kind` takes one sample (object flag `0x4000`:
@@ -816,13 +874,14 @@ pub fn halo1_object_light_at(level: &Level, bsps: &[&Halo1LightingBsp], flags: &
 }
 
 /// A placed object's bounding sphere `(centre, radius)`: the definition's
-/// `bounding offset` carried by the placement's rotation and position, its
-/// `bounding radius` (2-ce §1: the BSP membership test transforms object
-/// +8 the same way; a Halo CE placement has no scale, so it reads 1). The
-/// placement's own bounds win when a loader read them. A definition with
-/// no object struct gives the origin and radius 0.
+/// `bounding offset` through the root node ([`Halo1DefinitionFlags::bounds`])
+/// carried by the placement's rotation and position, its `bounding radius`
+/// (a Halo CE placement has no scale, so it reads 1). [`Placement::bounds`]
+/// is not read: for Halo CE it holds the raw definition offset the BSP
+/// membership test uses (`halo1_bsps`), not the object's centre. A
+/// definition with no object struct gives the origin and radius 0.
 pub fn halo1_object_sphere(placement: &Placement, f: &Halo1DefinitionFlags) -> ([f32; 3], f32) {
-    let (c, r) = bounding_sphere(placement.position, placement.rotation, placement.scale_or_one(), placement.bounds.or(f.bounds));
+    let (c, r) = bounding_sphere(placement.position, placement.rotation, placement.scale_or_one(), f.bounds);
     ([c.x, c.y, c.z], r)
 }
 
@@ -859,6 +918,21 @@ pub fn light_particle(bsp: &Halo1LightingBsp, collision: &BspCollision, point: [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cryotube's root node, `(−0.707107, 0, 0, 0.707107)`, carries its
+    /// `bounding offset` (−0.1, 0.45, 0) to (−0.1, 0, 0.45): up, as the
+    /// game's `matrix4x3_from_orientation` lays the axes out. Control: the
+    /// textbook rotation by the same quaternion sends it down, and the zero
+    /// quaternion is the identity.
+    #[test]
+    fn a_root_node_rotation_carries_the_offset_as_the_game_does() {
+        let q = [-0.707_107, 0.0, 0.0, 0.707_107];
+        let v = orientation_rotate(q, [-0.1, 0.45, 0.0]);
+        assert!((v[0] + 0.1).abs() < 1e-5 && v[1].abs() < 1e-5 && (v[2] - 0.45).abs() < 1e-5, "{v:?}");
+        let conjugate = orientation_rotate([0.707_107, 0.0, 0.0, 0.707_107], [-0.1, 0.45, 0.0]);
+        assert!((conjugate[2] + 0.45).abs() < 1e-5, "the other handedness goes down: {conjugate:?}");
+        assert_eq!(orientation_rotate([0.0; 4], [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
+    }
 
     #[test]
     fn brighten_follows_its_three_cases() {

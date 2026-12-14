@@ -30,7 +30,7 @@ use blam_tags::math::{RealPlane3d, RealPoint3d};
 use blam_tags::{TagFile, TagStruct};
 
 use crate::geometry::geometry_definitions::{LevelGeometry, level_geometry_read_with};
-use crate::objects::object_placement::{CreatedObject, CreationOptions, object_placement_attach, objects_create_from_scenario};
+use crate::objects::object_placement::{CreatedObject, CreationOptions, ObjectType, object_placement_attach, objects_create_from_scenario};
 use crate::physics::collision_bsp::CollisionBspModel;
 use crate::physics::collisions::{BspCollision, LevelCollision};
 use crate::physics::havok_environment_halo4::{HavokEnvironment, HavokGroupFilter, QsTransform};
@@ -262,6 +262,8 @@ pub fn level_load(p: &mut dyn TagProvider, scenario: &str, sel: Option<BspSelect
     // 4. Placements: bounds, the attach pass, the objects.
     if gen3 {
         stats.definitions_read = read_placement_bounds(&mut p, &mut m);
+    } else if m.family == LevelFamily::Halo1 {
+        stats.definitions_read = read_halo1_placement_bounds(&mut p, &mut m);
     }
     let cluster_skies: Vec<(BspIndex, Vec<Option<i16>>)> =
         bsps.iter().map(|b: &LoadedBsp| (b.index, b.structure.clusters.iter().map(|c| c.sky).collect())).collect();
@@ -457,6 +459,23 @@ fn read_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> usiz
             Some(bounds)
         });
         placement.bounds = bounds;
+    }
+    cache.len()
+}
+
+/// Halo CE: the definition `bounding offset` and `bounding radius` of the
+/// scenery and light fixture placements, the two types whose BSP test
+/// falls back to the offset (`halo1_bsps`); each definition read once;
+/// returns how many were read. The others keep `None`.
+fn read_halo1_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> usize {
+    let mut cache: HashMap<(String, String), Option<(RealPoint3d, f32)>> = HashMap::new();
+    for placement in &mut m.placements {
+        if !matches!(placement.kind, ObjectType::Scenery | ObjectType::LightFixture) {
+            continue;
+        }
+        let Some(def) = &placement.definition else { continue };
+        let key = (def.group.clone(), def.path.to_ascii_lowercase());
+        placement.bounds = *cache.entry(key).or_insert_with(|| object_bounds(p.read_tag_shared(&def.group, &def.path).ok()?.root(), 0));
     }
     cache.len()
 }

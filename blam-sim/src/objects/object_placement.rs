@@ -283,9 +283,21 @@ fn try_create(
 }
 
 /// Halo CE: created whatever its flags and BSP; it belongs to the active BSP
-/// holding its position, if any.
+/// holding its position, if any. Scenery and light fixtures that stand in
+/// no leaf try their definition's `bounding offset` carried by the
+/// placement (rotation and position) as well: `object_types_place_objects`
+/// (MCC tag_test `0x7FE5D0` inlined, HCEX `0x83702C10`, read) sets a
+/// placement's BSP bit when `scenario_leaf_index_from_point(position)` or,
+/// failing that, the same call on that point is not −1, for those two types
+/// only (the others are created whatever BSP they stand in). Needs
+/// [`Placement::bounds`], which the level load reads for them.
 fn halo1_bsps(p: &Placement, active: BspMask, q: &dyn BspPointQuery) -> BspMask {
-    q.bsp_containing(active, p.position).map_or(BspMask::EMPTY, BspMask::single)
+    let fallback = || {
+        let (offset, _) = p.bounds.filter(|_| matches!(p.kind, ObjectType::Scenery | ObjectType::LightFixture))?;
+        let (centre, _) = crate::render::render_objects_static_lighting::bounding_sphere(p.position, p.rotation, 1.0, Some((offset, 0.0)));
+        q.bsp_containing(active, centre)
+    };
+    q.bsp_containing(active, p.position).or_else(fallback).map_or(BspMask::EMPTY, BspMask::single)
 }
 
 /// Halo 2's runtime BSP policy (`scenario_object_get_runtime_bsp_policy`
@@ -635,6 +647,44 @@ mod tests {
         fn bsp_containing(&self, active: BspMask, _p: RealPoint3d) -> Option<u8> {
             active.contains(self.0).then_some(self.0)
         }
+    }
+
+    /// A query that puts the points with `x >= 0` in one BSP.
+    struct PositiveX(u8);
+    impl BspPointQuery for PositiveX {
+        fn bsps_touching_sphere(&self, _active: BspMask, _c: RealPoint3d, _r: f32) -> BspMask {
+            BspMask::EMPTY
+        }
+        fn bsp_containing(&self, active: BspMask, p: RealPoint3d) -> Option<u8> {
+            (p.x >= 0.0 && active.contains(self.0)).then_some(self.0)
+        }
+    }
+
+    /// Halo CE scenery whose position is in no leaf belongs to the BSP its
+    /// bounding offset (through the placement's yaw) lands in. Controls: a
+    /// biped placed the same way, and the scenery with no bounds, belong
+    /// nowhere; an offset that lands outside too gives nothing.
+    #[test]
+    fn halo1_scenery_outside_tries_its_bounding_offset() {
+        let mut s = placement(ObjectType::Scenery);
+        s.position = RealPoint3d { x: -0.5, y: 0.0, z: 0.0 };
+        s.rotation.yaw = std::f32::consts::PI;
+        // −1 along x turned by π: +1 along x, at x = 0.5.
+        s.bounds = Some((RealPoint3d { x: -1.0, y: 0.0, z: 0.0 }, 1.0));
+        let active = BspMask::single(2);
+        assert_eq!(halo1_bsps(&s, active, &PositiveX(2)), BspMask::single(2));
+        let mut light = s.clone();
+        light.kind = ObjectType::LightFixture;
+        assert_eq!(halo1_bsps(&light, active, &PositiveX(2)), BspMask::single(2));
+        let mut biped = s.clone();
+        biped.kind = ObjectType::Biped;
+        assert_eq!(halo1_bsps(&biped, active, &PositiveX(2)), BspMask::EMPTY, "only scenery and light fixtures");
+        let mut bare = s.clone();
+        bare.bounds = None;
+        assert_eq!(halo1_bsps(&bare, active, &PositiveX(2)), BspMask::EMPTY);
+        let mut away = s.clone();
+        away.rotation.yaw = 0.0;
+        assert_eq!(halo1_bsps(&away, active, &PositiveX(2)), BspMask::EMPTY, "the offset point outside as well");
     }
 
     #[test]
