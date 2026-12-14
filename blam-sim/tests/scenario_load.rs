@@ -155,30 +155,31 @@ fn assert_counts(m: &ScenarioModel, census: &[(&str, usize)]) {
     assert_eq!(got, want, "{}", m.path);
 }
 
+/// Halo CE levels load as Sapien opens them: the scenario's own blocks, its
+/// child scenarios not merged (Sapien's scenario postprocess `0x53F2B0` has
+/// no merge; the counts are each tag's own blocks).
 #[test]
-fn halo1_children_merge_to_the_census_counts() {
+fn halo1_levels_load_their_own_placements() {
     let Some(mut k) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) else { return };
     let beavercreek = [("scenery", 30), ("sound scenery", 8)];
     let m = check_level(&mut k, "levels\\test\\beavercreek\\beavercreek", &beavercreek);
     assert_counts(&m, &beavercreek);
 
-    let a10 = [("scenery", 280), ("bipeds", 107), ("vehicles", 56), ("equipment", 32), ("weapons", 29), ("machines", 245), ("sound scenery", 39)];
+    // The disagreeing case: with its four children merged (the tag build's
+    // level) a10 has 788 placements; Sapien shows its own 602.
+    let a10 = [("scenery", 224), ("bipeds", 42), ("vehicles", 12), ("equipment", 32), ("weapons", 29), ("machines", 224), ("sound scenery", 39)];
     let m = check_level(&mut k, "levels\\a10\\a10", &a10);
     assert_counts(&m, &a10);
-    // The disagreeing case: a10's own tag holds 602 of the 788; the rest come
-    // from its four children.
-    let own = m.placements.iter().filter(|p| p.source == blam_sim::scenario::scenario::PlacementSource::Scenario).count();
-    eprintln!("a10: {own} placements from the root, {} children", m.merges.sources.len());
-    assert_eq!(own, 602);
-    assert_eq!(m.merges.sources.len(), 4);
+    assert!(m.placements.iter().all(|p| p.source == blam_sim::scenario::scenario::PlacementSource::Scenario));
+    assert!(m.merges.sources.is_empty());
 
     let c10 = [
-        ("scenery", 1529),
-        ("bipeds", 95),
-        ("vehicles", 7),
+        ("scenery", 1501),
+        ("bipeds", 70),
+        ("vehicles", 6),
         ("equipment", 47),
-        ("weapons", 46),
-        ("machines", 143),
+        ("weapons", 41),
+        ("machines", 138),
         ("controls", 13),
         ("light fixtures", 165),
         ("sound scenery", 51),

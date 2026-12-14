@@ -8,9 +8,10 @@
 //! (`player starting locations`, `child scenarios`, `structure bsps`,
 //! `skies`, `detail object collection palette`, `scripts`, `globals`,
 //! `references`, `source files`). It is not recursive. The merge runs when
-//! not in the editor; whether Sapien merges was not read (5-ce §B.2: merged
-//! by the same postprocess `[inferred]`). The previewer merges, so a level
-//! shows its children's placements.
+//! not in the editor, and Sapien never runs it: its scenario postprocess (CE
+//! MCC Sapien `0x53F2B0`) fills object names, AI conversations and BSP switch
+//! volumes with no merge call. So `scenario_load` leaves Halo CE's children
+//! out (Sapien's level); this merge is kept for the game's level.
 
 use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::scenario::scenario_definitions::ScenarioChildReferencesBlock;

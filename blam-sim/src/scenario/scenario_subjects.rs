@@ -17,11 +17,10 @@
 //!
 //! Merges follow the engine as `scenario_load` does:
 //!
-//! - Halo CE and Halo 4 append their child scenarios
-//!   ([`crate::scenario::scenario_children_halo1`],
-//!   [`crate::scenario::scenario_children_halo4`]). Halo CE skips `player
-//!   starting locations` (`scenario_merge_child_scenarios` CE MCC
-//!   `0x8733D0`).
+//! - Halo 4 appends its child scenarios
+//!   ([`crate::scenario::scenario_children_halo4`]). Halo CE's are not merged:
+//!   Sapien's scenario postprocess never merges them
+//!   ([`crate::scenario::scenario_children_halo1`]).
 //! - Halo 2, Halo 3, ODST and Reach take a block from its resource tag when
 //!   that tag loaded, else the inline block
 //!   ([`crate::scenario::scenario_resources`]); per-BSP layers append.
@@ -1019,8 +1018,8 @@ pub fn read_subjects(root: TagStruct<'_>, game: GameId) -> SubjectTable {
     read_layers(game, rows_for(game), &[Layer { root, source: PlacementSource::Scenario, kind: LayerKind::Root }], &[])
 }
 
-/// The scenario at `path` merged as the engine merges it: child scenarios
-/// appended (Halo CE, Halo 4), resource tags winning over the inline blocks
+/// The scenario at `path` merged as Sapien merges it: child scenarios
+/// appended (Halo 4; Halo CE's are not merged), resource tags winning over the inline blocks
 /// they own (Halo 2, Halo 3, ODST, Reach). [`PlacementSource::Merged`]
 /// indexes [`SubjectTable::merges`] in the order `scenario_load` gives its
 /// own merge log; the resource tags only this table reads (trigger volumes,
@@ -1034,8 +1033,10 @@ pub fn read_subjects_merged(p: &mut dyn TagProvider, path: &str) -> Result<Subje
     let mut merges = MergeLog::default();
     let mut table = match family {
         LevelFamily::Halo1 | LevelFamily::Halo4 => {
+            // Halo CE's children stay out, as in `scenario_load` (Sapien's
+            // scenario postprocess never merges them).
             let children = if family == LevelFamily::Halo1 {
-                crate::scenario::scenario_children_halo1::load_children(p, root, &mut merges)
+                Vec::new()
             } else {
                 crate::scenario::scenario_children_halo4::load_children(p, root, &mut merges)
             };
@@ -2060,8 +2061,8 @@ mod tests {
                 .filter(|e| e.source == PlacementSource::Scenario)
                 .count();
             eprintln!("a10: {own} placements from the root, {} children", table.merges.sources.len());
-            // 602 of 788 from the root, the rest from four children.
-            assert_eq!((own, table.merges.sources.len()), (602, 4));
+            // Its 602 own placements; the four children are not merged (Sapien).
+            assert_eq!((own, table.merges.sources.len()), (602, 0));
         }
     }
 }
