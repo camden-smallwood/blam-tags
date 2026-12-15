@@ -29,12 +29,18 @@
 //! decal's cylinder, and the structure behind an instance hit), seams into
 //! another BSP (the walk stops at a seam edge), sprites (`has sprite`
 //! decals keep the whole bitmap), and the weld's run-time vertex budget.
-//! Random choices (radius, rotation, mirrors) are drawn from a generator
-//! seeded by the scenario decal's index.
+//! Random choices follow `c_decal_system::create_at_index` and
+//! `c_decal::create` (MCC halo3.dll `0x1801C0380`, `0x1801C1E5C`): the game's
+//! generator and maps, drawing rotation, u mirror, v mirror, then per decal
+//! radius, decay and lifespan (and two sprite draws for a sprite decal). The
+//! game draws from one seed set from the clock at startup, so its values cannot
+//! be reproduced; the seed here, the scenario decal's index, is a stand-in.
 
 use std::collections::HashMap;
 
 use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
+
+use crate::math::random_math::Random;
 use blam_tags::render_method::{ParameterSource, RenderMethod, RenderMethodOption, ResolvedValue};
 use blam_tags::{TagFile, TagStruct};
 
@@ -489,33 +495,6 @@ fn surface_ring(model: &CollisionBspModel, s: u32) -> Vec<(u32, i32)> {
     Vec::new()
 }
 
-/// A small deterministic generator (xorshift32) for the decal's random
-/// choices.
-struct Random(u32);
-
-impl Random {
-    fn new(seed: u32) -> Random {
-        Random(seed.wrapping_mul(0x9E37_79B9) | 1)
-    }
-
-    fn next(&mut self) -> u32 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.0 = x;
-        x
-    }
-
-    fn real(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * (self.next() >> 8) as f32 / (1u32 << 24) as f32
-    }
-
-    fn boolean(&mut self) -> bool {
-        self.next() & 0x100 != 0
-    }
-}
-
 /// The primary collision of a decal (`c_decal_system::collide`, Ares
 /// `decals.cpp:2763`): structure and instances (unless the system drops
 /// one), front faces, invisible surfaces ignored; the hit must be on a
@@ -807,7 +786,8 @@ pub fn runtime_decals(level: &Level, sampling: &LevelSampling, inputs: &RuntimeD
 /// The meshes of one runtime decal (`c_decal_system::create_at_index`, Ares
 /// `decals.cpp:2425`).
 pub fn decal_meshes(level: &Level, sampling: &LevelSampling, system: &DecalSystemDefinition, rd: &RuntimeDecal, placed: &[DecalMesh]) -> Vec<DecalMesh> {
-    let mut random = Random::new(rd.scenario_decal);
+    // A stand-in seed: the game's is set from the clock (see the module doc).
+    let mut random = Random(rd.scenario_decal.wrapping_mul(0x9E37_79B9) | 1);
     let m = quaternion_basis(rd.rotation);
     let mut forward = [-m[2][0], -m[2][1], -m[2][2]];
     forward = if dot3(forward, forward) > 0.0 { normalize3(forward) } else { [1.0, 0.0, 0.0] };
@@ -815,9 +795,9 @@ pub fn decal_meshes(level: &Level, sampling: &LevelSampling, system: &DecalSyste
     let left = normalize3(cross3(up, forward));
     let up = cross3(forward, left);
     let mut projection = Projection { forward, left, up, position: [rd.position.x, rd.position.y, rd.position.z], scale: 1.0 };
-    let rotation = if system.flags.random_rotation { random.real(0.0, std::f32::consts::TAU) } else { 0.0 };
-    let u_mirror = system.flags.random_u_mirror && random.boolean();
-    let v_mirror = system.flags.random_v_mirror && random.boolean();
+    let rotation = if system.flags.random_rotation { random.real_random_range(0.0, std::f32::consts::TAU) } else { 0.0 };
+    let u_mirror = system.flags.random_u_mirror && random.random_boolean();
+    let v_mirror = system.flags.random_v_mirror && random.random_boolean();
     // The texture rotation about forward, then the mirrors.
     let (s, c) = rotation.sin_cos();
     let (l, u) = (projection.left, projection.up);
@@ -864,7 +844,9 @@ pub fn decal_meshes(level: &Level, sampling: &LevelSampling, system: &DecalSyste
         .unwrap_or([0.0, 0.0, 1.0]);
     let mut out = Vec::new();
     for (di, decal) in system.decals.iter().enumerate() {
-        let sy = random.real(decal.radius.0, decal.radius.1);
+        let sy = random.real_random_range(decal.radius.0, decal.radius.1);
+        // decay period and lifespan, then `choose_sprite`'s sequence and sprite
+        random.skip(if decal.has_sprite { 4 } else { 2 });
         let texture_scale = [sy * decal.bitmap_aspect, sy];
         let Some((vertices, indices, floating, surfaces)) = build_mesh(level, sampling, system, decal, &hit, projection, texture_scale, left_handed) else {
             continue;

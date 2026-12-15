@@ -11,13 +11,12 @@
 #![allow(clippy::needless_range_loop)]
 
 use blam_tags::TagStruct;
-use blam_tags::TagFunction;
-use blam_tags::fields::TagFieldType;
 
 use crate::objects::object_lights_halo2::mapping_function_bytes;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap_halo4::SUN_ANALYTICAL_LIGHT;
 use crate::scenario::scenario_zone_state::Level;
+use crate::objects::object_lights_halo4::H4LightFunction;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
 
@@ -41,13 +40,49 @@ pub enum Halo4LightMode {
     Analytic,
 }
 
+/// The functions of a definition's `Midnight_Light_Parameters`, kept so a
+/// light can be evaluated as the game does: `light_function::EvaluateFunction`
+/// (X `0x84BCA490`, MCC Sapien `0x14131EEF0`) on `game seconds − at`, never at
+/// a fixed 0 (see [`Halo4LightDefinition::at`]).
+#[derive(Debug, Clone, Default)]
+pub struct Halo4LightFunctions {
+    pub intensity: Option<H4LightFunction>,
+    pub attenuation_end: Option<H4LightFunction>,
+    pub outer_cone: Option<H4LightFunction>,
+    pub rotation: Option<H4LightFunction>,
+    pub offset_x: Option<H4LightFunction>,
+    pub offset_y: Option<H4LightFunction>,
+}
+
+impl PartialEq for Halo4LightFunctions {
+    /// The same functions: the same variable names and the same shared
+    /// mapping (definitions read apart compare unequal).
+    fn eq(&self, other: &Self) -> bool {
+        fn same(a: &Option<H4LightFunction>, b: &Option<H4LightFunction>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.input == b.input && a.range == b.range && std::sync::Arc::ptr_eq(&a.function, &b.function),
+                _ => false,
+            }
+        }
+        same(&self.intensity, &other.intensity)
+            && same(&self.attenuation_end, &other.attenuation_end)
+            && same(&self.outer_cone, &other.outer_cone)
+            && same(&self.rotation, &other.rotation)
+            && same(&self.offset_x, &other.offset_x)
+            && same(&self.offset_y, &other.offset_y)
+    }
+}
+
 /// One `generic light definitions` element: its `Midnight_Light_Parameters`
-/// (a whole `light` tag) and the bake flags. Functions are evaluated at 0.
+/// (a whole `light` tag) and the bake flags. The scalar fields hold the
+/// functions evaluated at game time 0 with the game's ranges (Intensity 0.5,
+/// the rest 1); [`Self::at`] evaluates them at a frame's time.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo4LightDefinition {
     pub light_type: Halo4LightType,
     pub color: [f32; 3],
-    /// `Intensity` at input 0.
+    /// `Intensity` at game time 0 (see the type's doc).
     pub intensity: f32,
     pub target_color: [f32; 3],
     /// `Lighting Mode` Artistic (else Physically Correct).
@@ -93,6 +128,8 @@ pub struct Halo4LightDefinition {
     pub lens_flare: Option<TagRef>,
     /// The definition's `sun`.
     pub sun: bool,
+    /// The functions the scalars above were evaluated from.
+    pub functions: Halo4LightFunctions,
 }
 
 /// `Tile Behavior` (`midnight_gobo_tile_behavior_enum_definition`).
@@ -204,16 +241,40 @@ pub fn halo4_function_bytes(mapping: &TagStruct<'_>) -> Option<Vec<u8>> {
     }
 }
 
-/// A `light_scalar_function_struct` field's `Mapping` evaluated at 0.
-fn scalar_function_at_zero(s: &TagStruct<'_>, name: &str) -> Option<f32> {
-    let f = s.field(name)?.as_struct()?;
-    let mapping = f
-        .fields()
-        .filter(|x| x.field_type() == TagFieldType::Struct)
-        .find(|x| blam_tags::field_name::clean_field_name(x.name()).eq_ignore_ascii_case("Mapping"))?
-        .as_struct()?;
-    let bytes = halo4_function_bytes(&mapping)?;
-    TagFunction::parse(&bytes).ok().map(|t| t.evaluate(0.0, 0.0))
+/// `EvaluateFunction`'s range for Intensity (`EvaluateIntensity` passes 0.5);
+/// every other light function is evaluated with 1.
+const INTENSITY_RANGE: f32 = 0.5;
+
+impl Halo4LightDefinition {
+    /// The definition's functions evaluated at `game_seconds`, for a light
+    /// whose `at` is `at`: a Dynamic level light is a light datum whose `at` is
+    /// its placement tick (`lighting_info_light_place_instance`, MCC
+    /// `0x1412FCBB0`); an Analytic one is evaluated each pass with `at` 0
+    /// (`GetAnalyticLightData`, MCC `0x140C4CD80`). Static lights are baked.
+    pub fn at(&self, game_seconds: f32, at: f32) -> Self {
+        let mut out = self.clone();
+        let f = &self.functions;
+        let eval = |function: &Option<H4LightFunction>, range: f32| function.as_ref().map(|function| function.evaluate(game_seconds, at, range));
+        if let Some(v) = eval(&f.intensity, INTENSITY_RANGE) {
+            out.intensity = v;
+        }
+        if let Some(v) = eval(&f.attenuation_end, 1.0) {
+            out.attenuation_end = v;
+        }
+        if let Some(v) = eval(&f.outer_cone, 1.0) {
+            out.outer_cone = v;
+        }
+        if let Some(v) = eval(&f.rotation, 1.0) {
+            out.gobo_placement.rotation = v.to_radians();
+        }
+        if let Some(v) = eval(&f.offset_x, 1.0) {
+            out.gobo_placement.offset[0] = v;
+        }
+        if let Some(v) = eval(&f.offset_y, 1.0) {
+            out.gobo_placement.offset[1] = v;
+        }
+        out
+    }
 }
 
 fn on(s: &TagStruct<'_>, name: &str) -> bool {
@@ -226,6 +287,15 @@ fn read_definition(e: &TagStruct<'_>) -> Halo4LightDefinition {
         return Halo4LightDefinition { sun, ..Halo4LightDefinition::default() };
     };
     let real = |n: &str| l.read_real(n).unwrap_or(0.0);
+    let functions = Halo4LightFunctions {
+        intensity: H4LightFunction::read(l, "Intensity"),
+        attenuation_end: H4LightFunction::read(l, "Distance Attenuation End"),
+        outer_cone: H4LightFunction::read(l, "Outer Cone End"),
+        rotation: H4LightFunction::read(l, "Rotation"),
+        offset_x: H4LightFunction::read(l, "Offset X"),
+        offset_y: H4LightFunction::read(l, "Offset Y"),
+    };
+    let at_zero = |function: &Option<H4LightFunction>, range: f32| function.as_ref().map(|function| function.evaluate(0.0, 0.0, range));
     let light_type = match l.read_int_any("Light Type") {
         Some(1) => Halo4LightType::Spot,
         Some(2) => Halo4LightType::Directional,
@@ -236,14 +306,14 @@ fn read_definition(e: &TagStruct<'_>) -> Halo4LightDefinition {
     let mut d = Halo4LightDefinition {
         light_type,
         color: rgb(&l, "Light Color"),
-        intensity: scalar_function_at_zero(&l, "Intensity").unwrap_or(1.0),
+        intensity: at_zero(&functions.intensity, INTENSITY_RANGE).unwrap_or(1.0),
         target_color: rgb(&l, "Target Color"),
         artistic: l.read_int_any("Lighting Mode") == Some(1),
         attenuation_start: real("Distance Attenuation Start"),
-        attenuation_end: scalar_function_at_zero(&l, "Distance Attenuation End").unwrap_or(0.0),
+        attenuation_end: at_zero(&functions.attenuation_end, 1.0).unwrap_or(0.0),
         camera_fade: (real("Camera Distance Fade Start"), real("Camera Distance Fade End")),
         inner_cone: real("Inner Cone Angle"),
-        outer_cone: scalar_function_at_zero(&l, "Outer Cone End").unwrap_or(0.0),
+        outer_cone: at_zero(&functions.outer_cone, 1.0).unwrap_or(0.0),
         shadows: on(&l, "Shadows"),
         frustum_projection: l.read_int_any("Cone Projection Shape").is_some_and(|shape| shape != 0),
         shadow_near: real("Shadow Near Clip Plane"),
@@ -255,7 +325,7 @@ fn read_definition(e: &TagStruct<'_>) -> Halo4LightDefinition {
         cinema_exclude: on(&l, "Cinema Exclude"),
         gobo: tag_ref_field(&l, "Gobo Tag Path"),
         gobo_placement: Halo4GoboPlacement {
-            rotation: scalar_function_at_zero(&l, "Rotation").unwrap_or(0.0).to_radians(),
+            rotation: at_zero(&functions.rotation, 1.0).unwrap_or(0.0).to_radians(),
             aspect: real("Aspect Ratio"),
             tile: match l.read_int_any("Tile Behavior") {
                 Some(1) => Halo4GoboTile::Repeat,
@@ -263,7 +333,7 @@ fn read_definition(e: &TagStruct<'_>) -> Halo4LightDefinition {
                 _ => Halo4GoboTile::Clamp,
             },
             repeat: [real("Repeat X"), real("Repeat Y")],
-            offset: [scalar_function_at_zero(&l, "Offset X").unwrap_or(0.0), scalar_function_at_zero(&l, "Offset Y").unwrap_or(0.0)],
+            offset: [at_zero(&functions.offset_x, 1.0).unwrap_or(0.0), at_zero(&functions.offset_y, 1.0).unwrap_or(0.0)],
         },
         specular: on(&l, "Specular Contribution"),
         diffuse: on(&l, "Diffuse Contribution"),
@@ -271,6 +341,7 @@ fn read_definition(e: &TagStruct<'_>) -> Halo4LightDefinition {
         shadow_channels: l.read_int_any("Shadow Channels").unwrap_or(0) as u32,
         lens_flare: tag_ref_field(&l, "Lens Flare"),
         sun,
+        functions,
     };
     // The definition postprocess (X `0x831DDDF0`): a Point light casts no
     // shadow.

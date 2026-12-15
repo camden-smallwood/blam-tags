@@ -8,6 +8,10 @@
 //! called from `object_new` with the placement's override mask and colours):
 //! per change colour `i` of the definition's `change colors`,
 //!
+//! Halo 3 picks the same way (MCC Sapien `0x140954B90`, Ares
+//! `objects.cpp:5989` `object_set_initial_change_colors`): one implementation
+//! for both.
+//!
 //! 1. an override bit set: the placement's colour;
 //! 2. else white (`M 0xBAA154` = (1, 1, 1)) and, when the colour has
 //!    initial permutations, a pick: the permutations that fit the object's
@@ -257,8 +261,10 @@ pub fn choose_change_colors(definition: &Halo2ChangeColors, origin: [f32; 3], va
             let r1 = frac_abs(x * 315.89313 + y * 587.12946 + z * 744.12415 + index * 431.12894);
             let r2 = frac_abs(index * 0.71211 + y);
             let unweighted = color.permutations.iter().all(|p| p.weight <= 0.0);
-            let weight = |p: &ChangeColorPermutation| if unweighted { 1.0 } else { p.weight };
-            let fits = |p: &ChangeColorPermutation| p.variant.is_empty() || variant.is_some_and(|v| p.variant.eq_ignore_ascii_case(v));
+            // the object group's postprocess (H2 `0x8DDEA0`, H3 `0x1409AB180`):
+            // weights at or below 0 become 0, and all become 1 when none is above 0
+            let weight = |p: &ChangeColorPermutation| if unweighted { 1.0 } else { p.weight.max(0.0) };
+            let fits = |p: &ChangeColorPermutation| p.variant.is_empty() || variant.is_some_and(|v| same_string_id(&p.variant, v));
             let fitting: Vec<&ChangeColorPermutation> = color.permutations.iter().filter(|p| fits(p)).collect();
             let sum: f32 = fitting.iter().map(|p| weight(p)).sum();
             if !fitting.is_empty() && sum > 0.0 {
@@ -277,6 +283,17 @@ pub fn choose_change_colors(definition: &Halo2ChangeColors, origin: [f32; 3], va
         out[i] = clamp01(chosen);
     }
     out
+}
+
+/// Whether two names make the same string id: ids are interned after
+/// lowercasing A–Z and turning `' '` and `'-'` into `'_'` (H2 `0x45D8E0`, H3
+/// `0x1403E4670`, Ares `string_id_convert_static_string`).
+fn same_string_id(a: &str, b: &str) -> bool {
+    let fold = |c: u8| match c {
+        b' ' | b'-' => b'_',
+        c => c.to_ascii_lowercase(),
+    };
+    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| fold(x) == fold(y))
 }
 
 /// `object_compute_change_colors` (module doc): `chosen` worked by the
@@ -304,4 +321,40 @@ pub fn compute_change_colors(definition: &Halo2ChangeColors, chosen: &[[f32; 3];
         out[i] = clamp01(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn permutation(weight: f32, color: [f32; 3], variant: &str) -> ChangeColorPermutation {
+        ChangeColorPermutation { weight, lower: color, upper: color, variant: variant.to_owned() }
+    }
+
+    fn pick(permutations: Vec<ChangeColorPermutation>, variant: Option<&str>) -> [f32; 3] {
+        let definition = Halo2ChangeColors { colors: vec![ChangeColorDefinition { permutations, functions: Vec::new() }], ..Default::default() };
+        choose_change_colors(&definition, [0.0, 0.0, 0.0], variant, 0, &[[0.0; 3]; 4])[0]
+    }
+
+    /// At the origin, colour 0's draw is 0: the first fitting entry whose
+    /// running weight reaches 0 wins.
+    #[test]
+    fn a_negative_weight_counts_as_zero_beside_a_positive_one() {
+        // raw, -1 + 1 = 0 would fail the `sum > 0` guard and give white
+        let red = [1.0, 0.0, 0.0];
+        assert_eq!(pick(vec![permutation(-1.0, [0.0, 1.0, 0.0], ""), permutation(1.0, red, "")], None), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn all_zero_weights_pick_evenly_rather_than_white() {
+        assert_eq!(pick(vec![permutation(0.0, [0.0, 0.0, 1.0], "")], None), [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn variant_names_compare_as_string_ids() {
+        let blue = [0.0, 0.0, 1.0];
+        assert_eq!(pick(vec![permutation(1.0, blue, "Blue Team")], Some("blue_team")), blue);
+        assert_eq!(pick(vec![permutation(1.0, blue, "blue-team")], Some("BLUE TEAM")), blue);
+        assert_eq!(pick(vec![permutation(1.0, blue, "red_team")], Some("blue_team")), [1.0; 3]);
+    }
 }

@@ -78,6 +78,33 @@ impl Random {
         low + (high - low) * self.next()
     }
 
+    /// Halo 3's `_real_random_range`: the next state's high 16 bits *times*
+    /// the `f32` nearest 1/65535, then `· (high − low) + low` — not
+    /// [`Self::range`]'s quotient, which differs in the last bit.
+    pub fn real_random_range(&mut self, low: f32, high: f32) -> f32 {
+        self.0 = lcg_step(self.0);
+        high16_times_inverse_65535(self.0) * (high - low) + low
+    }
+
+    /// `_random_boolean`: bit 31 of the next state.
+    pub fn random_boolean(&mut self) -> bool {
+        self.0 = lcg_step(self.0);
+        self.0 & 0x8000_0000 != 0
+    }
+
+    /// `_random_range` for integers: `low + ((high − low) · high16) >> 16`.
+    pub fn random_range(&mut self, low: i16, high: i16) -> i16 {
+        self.0 = lcg_step(self.0);
+        (i32::from(low) + ((i32::from(high) - i32::from(low)) * high_bits(self.0) as i32 >> 16)) as i16
+    }
+
+    /// Steps past `count` draws whose values are not used.
+    pub fn skip(&mut self, count: usize) {
+        for _ in 0..count {
+            self.0 = lcg_step(self.0);
+        }
+    }
+
     /// A direction picked evenly over the sphere ([`random_direction3d`]).
     pub fn direction(&mut self) -> [f32; 3] {
         random_direction3d(|| self.next())
@@ -173,5 +200,22 @@ mod tests {
             high24_over_2_24(0x0000_0100),
             high16_over_65536(0x0000_0100)
         );
+    }
+
+    /// Halo 3's decal draws (`0x1801C0380`): the real map multiplies by the
+    /// rounded 1/65535 and the boolean is bit 31 of the new state.
+    #[test]
+    fn halo3_real_and_boolean_maps() {
+        let mut random = Random(12345);
+        let state = lcg_step(12345);
+        let real = random.real_random_range(2.0, 5.0);
+        assert_eq!(real.to_bits(), ((state >> 16) as f32 * 1.525_902_2e-5 * 3.0 + 2.0).to_bits());
+        let mut random = Random(state);
+        assert_eq!(random.random_boolean(), lcg_step(state) & 0x8000_0000 != 0);
+        let mut random = Random(7);
+        assert_eq!(random.random_range(0, 10), ((10 * (lcg_step(7) >> 16)) >> 16) as i16);
+        let mut skipped = Random(7);
+        skipped.skip(3);
+        assert_eq!(skipped.0, lcg_step(lcg_step(lcg_step(7))));
     }
 }

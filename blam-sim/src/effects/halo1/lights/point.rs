@@ -8,12 +8,22 @@ use crate::effects::halo1::lights::argb;
 use crate::effects::halo1::lights::dot;
 use crate::effects::halo1::lights::has_flag;
 use crate::effects::halo1::lights::RgbInterpolation;
+use crate::render::render_objects_static_lighting_halo1::brightness;
 use std::sync::Arc;
 
 pub use crate::render::render_globals_dx9::CE_POINT_LIGHT_ROWS;
 
-/// `lights_prepare_for_object_dynamic` for one object: the two lights strongest
-/// at `center`, within `reach` of their radius.
+/// `lights_prepare_for_object_dynamic` (MCC tag_test `0x7FADA0`) for one
+/// object: two lights within `reach` of their radius, scored by
+/// `find_point_lights_for_object_in_cluster` (`0x7F94E0`).
+///
+/// A light scores `real_rgb_color_brightness(colour) × (1 − d²/r²)`, the
+/// falloff unclamped (a light between `r` and `r + reach` scores below zero
+/// but still competes). The game never sorts: lights fill the two slots in
+/// the order they are found, and once both are full a light replaces the
+/// first lowest-scored slot only when it scores strictly higher, so an
+/// earlier light keeps its slot on a tie. The rows come out in slot order,
+/// not strongest first. `lights` is in discovery order.
 pub fn point_light_rows(
     lights: &[CeLight],
     object: u8,
@@ -22,7 +32,7 @@ pub fn point_light_rows(
     state: impl Fn(u8) -> ([f32; 4], [[f32; 3]; 4]),
     bones: Option<&[[f32; 4]]>,
 ) -> [[f32; 4]; CE_POINT_LIGHT_ROWS] {
-    let mut found: Vec<([[f32; 4]; 3], f32)> = Vec::new();
+    let mut slots: Vec<([[f32; 4]; 3], f32)> = Vec::with_capacity(2);
     for light in lights {
         if light.spares_owner && light.object == object {
             continue;
@@ -36,18 +46,27 @@ pub fn point_light_rows(
         if distance >= radius + reach {
             continue;
         }
-        let brightness = (rows[2][0] + rows[2][1] + rows[2][2]) / 3.0;
-        found.push((
-            rows,
-            brightness * (1.0 - distance * distance / (radius * radius)),
-        ));
+        let score = brightness([rows[2][0], rows[2][1], rows[2][2]]) * (1.0 - distance * distance / (radius * radius));
+        keep_light(&mut slots, rows, score);
     }
-    found.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut out = [[0.0; 4]; CE_POINT_LIGHT_ROWS];
-    for (index, (rows, _)) in found.iter().take(2).enumerate() {
+    for (index, (rows, _)) in slots.iter().enumerate() {
         out[index * 3..index * 3 + 3].copy_from_slice(rows);
     }
     out
+}
+
+/// The game's two-slot keep (`0x7F94E0`): append while a slot is free, else
+/// replace the first lowest-scored slot when `score` is strictly greater.
+fn keep_light<T>(slots: &mut Vec<(T, f32)>, light: T, score: f32) {
+    if slots.len() < 2 {
+        slots.push((light, score));
+        return;
+    }
+    let lowest = if slots[1].1 < slots[0].1 { 1 } else { 0 };
+    if score > slots[lowest].1 {
+        slots[lowest] = (light, score);
+    }
 }
 
 /// What tool's light postprocess makes of a pair of `falloff` and `cutoff`
@@ -125,4 +144,40 @@ pub fn read_light_tag(reader: &dyn TagLoader, path: &str) -> Option<CeLight> {
         flare,
         fixed: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_light;
+
+    fn kept(scores: &[f32]) -> Vec<usize> {
+        let mut slots = Vec::new();
+        for (index, &score) in scores.iter().enumerate() {
+            keep_light(&mut slots, index, score);
+        }
+        slots.into_iter().map(|(index, _)| index).collect()
+    }
+
+    #[test]
+    fn slots_keep_discovery_order_not_strength() {
+        // the stronger second light stays in slot 1
+        assert_eq!(kept(&[0.2, 0.9]), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_stronger_light_replaces_the_first_lowest_slot() {
+        assert_eq!(kept(&[0.5, 0.3, 0.4]), vec![0, 2]);
+        assert_eq!(kept(&[0.3, 0.3, 0.4]), vec![2, 1]);
+    }
+
+    #[test]
+    fn a_tie_keeps_the_earlier_light() {
+        assert_eq!(kept(&[0.5, 0.3, 0.3]), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_negative_score_still_competes() {
+        assert_eq!(kept(&[-0.2]), vec![0]);
+        assert_eq!(kept(&[-0.2, -0.5, -0.1]), vec![0, 2]);
+    }
 }

@@ -124,12 +124,11 @@ impl ReachDecoratorSetDefinition {
     /// previous end or past its own end becomes `(previous end + 3·end)/4`,
     /// and `scale = −1/max(end − start, 1e-4)`, `offset = 1 − start·scale`
     /// (so `D·scale + offset` is 1 at the start and 0 at the end); a last
-    /// end below 0 is clamped to 0. Empty when `Base` does not resolve (the
-    /// set does not render).
+    /// end below 0 is clamped to 0. `Base` need not resolve: valid slots
+    /// compact down, so a set with only `Lod2` draws it as level 0 (MCC Reach
+    /// Sapien `0x140B196B0`, H4 Sapien `0x140BE9CA0`, the same code). Empty
+    /// only when no slot resolves (the set does not render).
     pub fn postprocessed_levels(&self, resolved: [bool; 4]) -> Vec<ReachDecoratorLevel> {
-        if !resolved[0] {
-            return Vec::new();
-        }
         let mut levels: Vec<ReachDecoratorLevel> = (0..4).filter(|&i| resolved[i]).map(|i| ReachDecoratorLevel { model: i, lod: self.lods[i] }).collect();
         let mut previous_end = 0.0f32;
         for level in &mut levels {
@@ -1160,7 +1159,8 @@ mod tests {
     /// forge_halo's ground cover (Base, Lod2; transitions 2–3 and 28–30):
     /// two levels, Base faded over 2–3 and Lod2 out over 28–30, `D·scale +
     /// offset` 1 at each start and 0 at each end. Controls: a missing Lod2
-    /// leaves Base alone (its own 2–3), a missing Base renders nothing, and a
+    /// leaves Base alone (its own 2–3), a missing Base compacts the valid
+    /// slots down (the set still renders), and a
     /// gap (Base, Lod3) moves Lod3's own transition up.
     #[test]
     fn levels_follow_the_load_postprocess() {
@@ -1174,7 +1174,9 @@ mod tests {
         let alone = def.postprocessed_levels([true, false, false, false]);
         assert_eq!(alone.len(), 1);
         assert!(at(&alone[0], 3.0).abs() < 1e-5);
-        assert!(def.postprocessed_levels([false, true, true, false]).is_empty());
+        let no_base = def.postprocessed_levels([false, true, true, false]);
+        assert_eq!(no_base.iter().map(|level| level.model).collect::<Vec<_>>(), vec![1, 2], "valid slots compact down without Base");
+        assert!(def.postprocessed_levels([false, false, false, false]).is_empty());
         let gap = def.postprocessed_levels([true, false, true, false]);
         assert_eq!((gap[1].model, gap[1].lod.start, gap[1].lod.end), (2, 30.0, 36.0));
         // An end at or before the previous end moves 8 past it; a start
