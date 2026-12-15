@@ -425,6 +425,13 @@ pub struct RenderMethodDefinitionCategoryOption {
 }
 
 /// rmdf top level. Mirrors `c_render_method_definition` (92 bytes).
+///
+/// [`Self::from_struct`] reads the definition's own fields;
+/// [`Self::read`](super::definition_gen3) also reads what the Halo 3 and
+/// Reach tools read to compile the family's shaders (its name and path, the
+/// source file, `use automatic macros`, the entry points, Reach's shared-stage
+/// rules and the pixel shaders' vertex type), which `from_struct` leaves
+/// empty.
 #[derive(Debug, Clone, Default)]
 pub struct RenderMethodDefinition {
     pub global_options_path: String,
@@ -433,6 +440,38 @@ pub struct RenderMethodDefinition {
     pub shared_vertex_shaders_path: String,
     pub flags: u32,
     pub version: u32,
+    /// The family: `shader`, `terrain`..
+    pub name: String,
+    /// The tag path it was read from: what tells two definitions of one
+    /// file name in different folders apart.
+    pub path: String,
+    pub dialect: super::dialect::RenderMethodDialect,
+    /// The file it compiles, as an `#include` names it: Halo 3's `shader.fx`,
+    /// Reach's `templated\shader.fx`.
+    pub source_file: String,
+    /// `use automatic macros`: categories and options named as defines too.
+    pub automatic_macros: bool,
+    pub entry_points: Vec<String>,
+    /// Reach's shared-shader rules by entry point; Halo 3 has none, and
+    /// compiles both stages with the material's options.
+    pub shared: std::collections::BTreeMap<String, RenderMethodSharedStages>,
+    /// The first `vertex_types` entry, which every pixel shader compiles with.
+    pub pixel_vertex_type: usize,
+}
+
+/// What Reach's tool reads of an entry point's first pass to pick the
+/// options each stage compiles with (`sub_140342850` builds the shared
+/// shaders; `get_compiled_vertex_shader` 0x14119A2A0 and
+/// `get_compiled_pixel_shader` 0x14119A170 choose among them).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenderMethodSharedStages {
+    /// Flag 0x1: the pixel shader is shared, not the material's own.
+    pub shared_pixel: bool,
+    /// Flag 0x2: the vertex shaders only tell the default option of their
+    /// category from any other, so only options 0 and 1 are compiled.
+    pub vertex_two_options: bool,
+    pub vertex_category: Option<usize>,
+    pub pixel_category: Option<usize>,
 }
 
 // =============================================================================

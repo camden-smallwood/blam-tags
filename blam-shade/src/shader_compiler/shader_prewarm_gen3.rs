@@ -18,14 +18,14 @@ use super::shader_compile_gen3::Gen3Compiler;
 use super::shader_sources::ShaderSources;
 use crate::hlsl::emit::Backend;
 use crate::hlsl::program_memo::{current, install};
-use blam_tags::render_method::definition_gen3::Gen3Definition;
+use blam_tags::render_method::RenderMethodDefinition;
 
 /// One pass a builder will ask for: its definition, options and entry, the
 /// vertex type its vertex stage is compiled for, and whether it compiles its
 /// own albedo, translated for `backend` with its sampler states.
 #[derive(Clone)]
 pub struct PrewarmPass {
-    pub definition: Arc<Gen3Definition>,
+    pub definition: Arc<RenderMethodDefinition>,
     pub options: Vec<usize>,
     pub entry: String,
     pub vertex_type: usize,

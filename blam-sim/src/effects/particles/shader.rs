@@ -13,7 +13,7 @@ use blam_tags::bitmap::SamplerKind;
 use crate::bitmaps::bitmap_images::read_gen3_bitmap;
 use crate::render_methods::render_method_types::{read_gen3_definition, read_resolved_map, resolve_embedded_method};
 use crate::tag_files::tag_loader::TagLoader;
-use crate::render::render_blend::Gen3DefinitionBlend;
+use crate::render::render_blend::RenderMethodDefinitionBlend;
 
 /// `map_to_vector3d_range` (`function_fx.hlsl`), as the kit's PC source
 /// computes it in single precision: the cosine of the ends' `safe_normalize`

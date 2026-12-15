@@ -4,7 +4,7 @@
 
 use super::shader_compiler_gen3::VERTEX_TYPES;
 use crate::hlsl::emit::Stage;
-use blam_tags::render_method::definition_gen3::Gen3Definition;
+use blam_tags::render_method::RenderMethodDefinition;
 use blam_tags::render_method::dialect::RenderMethodDialect;
 
 /// `sub_140C587A0`: what every shader compiles with. Reach's `sub_141171B10`
@@ -42,7 +42,7 @@ pub fn base_defines(
 /// `build_options_macro` (0x141171D10) also takes no option at all, which
 /// writes no function and no choice but still names every option.
 pub fn option_defines(
-    definition: &Gen3Definition,
+    definition: &RenderMethodDefinition,
     options: &[Option<usize>],
 ) -> Vec<(String, String)> {
     let mut defines = Vec::new();
@@ -53,28 +53,32 @@ pub fn option_defines(
         if option.is_none() && !(chosen.is_none() && definition.automatic_macros) {
             continue;
         }
+        // An empty string id names no function.
         for (name, value) in [
             (
                 &category.vertex_function,
-                option.and_then(|option| option.vertex_function.as_ref()),
+                option.map(|option| &option.vertex_function),
             ),
             (
                 &category.pixel_function,
-                option.and_then(|option| option.pixel_function.as_ref()),
+                option.map(|option| &option.pixel_function),
             ),
         ] {
-            if let (Some(name), Some(value)) = (name, value) {
+            if let Some(value) = value
+                && !name.is_empty()
+                && !value.is_empty()
+            {
                 defines.push((name.clone(), value.clone()));
             }
         }
         if definition.automatic_macros {
-            let prefix = format!("category_{}", category.name);
+            let prefix = format!("category_{}", category.category_name);
             if let Some(option) = option {
-                defines.push((prefix.clone(), format!("{prefix}_option_{}", option.name)));
+                defines.push((prefix.clone(), format!("{prefix}_option_{}", option.option_name)));
             }
             for (index, option) in category.options.iter().enumerate() {
                 defines.push((
-                    format!("{prefix}_option_{}", option.name),
+                    format!("{prefix}_option_{}", option.option_name),
                     index.to_string(),
                 ));
             }

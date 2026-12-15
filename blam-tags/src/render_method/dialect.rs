@@ -14,8 +14,11 @@ pub enum Gen3Dialect {
 
 /// Whose tool lays out a render method's sources: Halo 3's (and ODST's) or
 /// Reach's. Halo 4 has materials, not render methods, so it has none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Halo 3's, the base, where a reader names none
+/// ([`RenderMethodDefinition::from_struct`](super::RenderMethodDefinition::from_struct)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RenderMethodDialect {
+    #[default]
     Halo3,
     Reach,
 }

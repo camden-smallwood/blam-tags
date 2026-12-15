@@ -1,6 +1,6 @@
 //! Reading a light volume definition, and the volumes on an object's markers.
 
-use crate::render::render_blend::Gen3DefinitionBlend;
+use crate::render::render_blend::RenderMethodDefinitionBlend;
 #[allow(unused_imports)]
 use crate::effects::light_volumes::light_volume_properties::VolumePropertyExt;
 use crate::models::render_model_markers::RenderModelPreviewMarker;

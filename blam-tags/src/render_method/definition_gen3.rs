@@ -1,13 +1,15 @@
 //! A `render_method_definition` as the Halo 3 and Reach tools read it to
-//! compile a family's shaders: its categories and options with the functions
-//! they name, its entry points, Reach's shared-shader rules, the source file
-//! and the vertex type the pixel shaders compile with (Ares
+//! compile a family's shaders: beside its categories and options with the
+//! functions they name ([`RenderMethodDefinition::from_struct`]), its entry
+//! points, Reach's shared-shader rules, the source file and the vertex type
+//! the pixel shaders compile with (Ares
 //! `render_methods/render_method_definitions.h`, `c_render_method_definition`).
 //!
 //! Choosing the defines and stages from this is blam-shade's
 //! (`shader_compiler`); the blend a choice bakes to is blam-sim's.
 
 use super::dialect::RenderMethodDialect;
+use super::{RenderMethodDefinition, RenderMethodSharedStages};
 use crate::tag_files::tag_groups::TagStruct;
 
 /// Reach's `shared pixel shader compilation`, and what its tags' layouts
@@ -35,61 +37,6 @@ pub fn entry_name(dialect: RenderMethodDialect, option: &str) -> &str {
     }
 }
 
-/// One option of a category, as far as compiling goes.
-#[derive(Debug, Clone)]
-pub struct Gen3Option {
-    pub name: String,
-    pub vertex_function: Option<String>,
-    pub pixel_function: Option<String>,
-}
-
-/// One category, the functions its options stand in for, and its options.
-#[derive(Debug, Clone)]
-pub struct Gen3Category {
-    pub name: String,
-    pub vertex_function: Option<String>,
-    pub pixel_function: Option<String>,
-    pub options: Vec<Gen3Option>,
-}
-
-/// What Reach's tool reads of an entry point's first pass to pick the
-/// options each stage compiles with (`sub_140342850` builds the shared
-/// shaders; `get_compiled_vertex_shader` 0x14119A2A0 and
-/// `get_compiled_pixel_shader` 0x14119A170 choose among them).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Gen3SharedStages {
-    /// Flag 0x1: the pixel shader is shared, not the material's own.
-    pub shared_pixel: bool,
-    /// Flag 0x2: the vertex shaders only tell the default option of their
-    /// category from any other, so only options 0 and 1 are compiled.
-    pub vertex_two_options: bool,
-    pub vertex_category: Option<usize>,
-    pub pixel_category: Option<usize>,
-}
-
-/// A `render_method_definition`, as far as compiling goes.
-#[derive(Debug, Clone)]
-pub struct Gen3Definition {
-    /// The family: `shader`, `terrain`..
-    pub name: String,
-    /// The tag path it was read from: what tells two definitions of one
-    /// file name in different folders apart.
-    pub path: String,
-    pub dialect: RenderMethodDialect,
-    /// The file it compiles, as an `#include` names it: Halo 3's `shader.fx`,
-    /// Reach's `templated\shader.fx`.
-    pub source_file: String,
-    /// `use automatic macros`: categories and options named as defines too.
-    pub automatic_macros: bool,
-    pub categories: Vec<Gen3Category>,
-    pub entry_points: Vec<String>,
-    /// Reach's shared-shader rules by entry point; Halo 3 has none, and
-    /// compiles both stages with the material's options.
-    pub shared: std::collections::BTreeMap<String, Gen3SharedStages>,
-    /// The first `vertex_types` entry, which every pixel shader compiles with.
-    pub pixel_vertex_type: usize,
-}
-
 /// Every element of `holder`'s block `name`, none where it has no such block.
 fn elements<'a>(holder: TagStruct<'a>, name: &str) -> Vec<TagStruct<'a>> {
     let block = holder.field(name).and_then(|field| field.as_block());
@@ -110,29 +57,12 @@ fn has_flag(holder: TagStruct<'_>, name: &str, labels: &[&str]) -> bool {
         .is_some_and(|flag| flag.is_set())
 }
 
-impl Gen3Definition {
+impl RenderMethodDefinition {
     /// The definition rooted at `root`, read from the tag at `path`, for a
-    /// game of `dialect`. `None` for a path with no file name.
+    /// game of `dialect`, with what compiling its shaders reads. `None` for a
+    /// path with no file name.
     pub fn read(root: TagStruct<'_>, path: &str, dialect: RenderMethodDialect) -> Option<Self> {
-        let function = |holder: TagStruct<'_>, name: &str| {
-            holder.read_string_id(name).filter(|name| !name.is_empty())
-        };
-        let categories = elements(root, "categories")
-            .into_iter()
-            .map(|category| Gen3Category {
-                name: category.read_string_id("category name").unwrap_or_default(),
-                vertex_function: function(category, "vertex function"),
-                pixel_function: function(category, "pixel function"),
-                options: elements(category, "options")
-                    .into_iter()
-                    .map(|option| Gen3Option {
-                        name: option.read_string_id("option name").unwrap_or_default(),
-                        vertex_function: function(option, "vertex function"),
-                        pixel_function: function(option, "pixel function"),
-                    })
-                    .collect(),
-            })
-            .collect();
+        let mut definition = Self::from_struct(&root).ok()?;
         // Reach lists entry points with no passes (glass's and mux's `default`),
         // which tool compiles nothing for and the source has no function for.
         let mut entry_points = Vec::new();
@@ -158,7 +88,7 @@ impl Gen3Definition {
                 };
                 shared.insert(
                     name.clone(),
-                    Gen3SharedStages {
+                    RenderMethodSharedStages {
                         shared_pixel: has_flag(first, "flags", &SHARED_PIXEL),
                         vertex_two_options: has_flag(
                             first,
@@ -181,23 +111,19 @@ impl Gen3Definition {
             Some(_) => format!("templated\\{name}.fx"),
             None => format!("{name}.fx"),
         };
-        let automatic_macros = has_flag(root, "flags", &["use automatic macros"]);
-        let pixel_vertex_type = elements(root, "vertex_types")
+        definition.automatic_macros = has_flag(root, "flags", &["use automatic macros"]);
+        definition.pixel_vertex_type = elements(root, "vertex_types")
             .first()
             .and_then(|first| first.read_enum_option("vertex type"))
             .and_then(|kind| VERTEX_TYPE_OPTIONS.iter().position(|option| *option == kind))
             .unwrap_or(0);
-        Some(Self {
-            name,
-            path: path.to_owned(),
-            dialect,
-            source_file,
-            automatic_macros,
-            categories,
-            entry_points,
-            shared,
-            pixel_vertex_type,
-        })
+        definition.name = name;
+        definition.path = path.to_owned();
+        definition.dialect = dialect;
+        definition.source_file = source_file;
+        definition.entry_points = entry_points;
+        definition.shared = shared;
+        Some(definition)
     }
 
     pub fn is_decal(&self) -> bool {
@@ -206,9 +132,9 @@ impl Gen3Definition {
 
     /// The name of the option chosen in a category.
     pub fn chosen(&self, category: &str, options: &[usize]) -> Option<&str> {
-        let category = self.categories.iter().position(|known| known.name == category)?;
+        let category = self.categories.iter().position(|known| known.category_name == category)?;
         let option = options.get(category).copied().unwrap_or(0);
-        Some(self.categories.get(category)?.options.get(option)?.name.as_str())
+        Some(self.categories.get(category)?.options.get(option)?.option_name.as_str())
     }
 
     /// A decal's `specular` option is `modulate`, rather than `leave`.
@@ -225,33 +151,30 @@ impl Gen3Definition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render_method::{RenderMethodDefinitionCategory, RenderMethodDefinitionCategoryOption};
 
-    fn category(name: &str, options: &[&str]) -> Gen3Category {
-        Gen3Category {
-            name: name.to_owned(),
-            vertex_function: None,
-            pixel_function: None,
+    fn category(name: &str, options: &[&str]) -> RenderMethodDefinitionCategory {
+        RenderMethodDefinitionCategory {
+            category_name: name.to_owned(),
             options: options
                 .iter()
-                .map(|name| Gen3Option { name: (*name).to_owned(), vertex_function: None, pixel_function: None })
+                .map(|name| RenderMethodDefinitionCategoryOption { option_name: (*name).to_owned(), ..Default::default() })
                 .collect(),
+            ..Default::default()
         }
     }
 
-    fn definition() -> Gen3Definition {
-        Gen3Definition {
+    fn definition() -> RenderMethodDefinition {
+        RenderMethodDefinition {
             name: "shader".to_owned(),
             path: "shaders\\shader".to_owned(),
             dialect: RenderMethodDialect::Reach,
             source_file: "templated\\shader.fx".to_owned(),
-            automatic_macros: false,
             categories: vec![
                 category("albedo", &["default", "detail", "constant"]),
                 category("blend_mode", &["opaque", "additive", "multiply", "alpha_blend"]),
             ],
-            entry_points: Vec::new(),
-            shared: Default::default(),
-            pixel_vertex_type: 0,
+            ..Default::default()
         }
     }
 

@@ -9,7 +9,7 @@ use super::shader_define_gen3::{base_defines, option_defines};
 use super::shader_include_gen3::ShaderIncludes;
 use super::shader_sources::ShaderSources;
 use crate::hlsl::emit::{Backend, Stage, TranslateOptions, Translated};
-use blam_tags::render_method::definition_gen3::Gen3Definition;
+use blam_tags::render_method::RenderMethodDefinition;
 use blam_tags::render_method::dialect::RenderMethodDialect;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use std::sync::Arc;
 /// automatic macros) except the one category it depends on; a shared
 /// pixel shader the same.
 pub fn stage_options(
-    definition: &Gen3Definition,
+    definition: &RenderMethodDefinition,
     options: &[usize],
     entry: &str,
     stage: Stage,
@@ -57,7 +57,7 @@ pub struct Gen3Compiler<S> {
     /// Its includes, read through its own sources: the definitions below
     /// are read through them too.
     includes: ShaderIncludes<S>,
-    definitions: HashMap<String, Option<Arc<Gen3Definition>>>,
+    definitions: HashMap<String, Option<Arc<RenderMethodDefinition>>>,
 }
 
 impl<S: ShaderSources> Gen3Compiler<S> {
@@ -75,7 +75,7 @@ impl<S: ShaderSources> Gen3Compiler<S> {
     }
 
     /// The definition at `path`, read once.
-    pub fn definition(&mut self, path: &str) -> Option<Arc<Gen3Definition>> {
+    pub fn definition(&mut self, path: &str) -> Option<Arc<RenderMethodDefinition>> {
         let sources = self.includes.sources();
         self.definitions
             .entry(path.to_owned())
@@ -89,7 +89,7 @@ impl<S: ShaderSources> Gen3Compiler<S> {
     fn stage(
         &mut self,
         reflecting: bool,
-        definition: &Gen3Definition,
+        definition: &RenderMethodDefinition,
         options: &[usize],
         entry: &str,
         vertex_type: usize,
@@ -148,7 +148,7 @@ impl<S: ShaderSources> Gen3Compiler<S> {
         &mut self,
         backend: Backend,
         sampler_states: &[(&str, u32)],
-        definition: &Gen3Definition,
+        definition: &RenderMethodDefinition,
         options: &[usize],
         entry: &str,
         vertex_type: usize,
@@ -169,7 +169,7 @@ impl<S: ShaderSources> Gen3Compiler<S> {
     pub fn stages(
         &mut self,
         reflecting: bool,
-        definition: &Gen3Definition,
+        definition: &RenderMethodDefinition,
         options: &[usize],
         entry: &str,
         vertex_type: usize,
@@ -204,24 +204,24 @@ impl<S: ShaderSources> Gen3Compiler<S> {
 #[cfg(test)]
 mod stage_option_tests {
     use super::*;
-    use blam_tags::render_method::definition_gen3::{Gen3Category, Gen3Option, Gen3SharedStages};
+    use blam_tags::render_method::{RenderMethodDefinitionCategory, RenderMethodDefinitionCategoryOption, RenderMethodSharedStages};
 
-    fn category(name: &str, options: &[&str]) -> Gen3Category {
-        let option = |name: &&str| Gen3Option {
-            name: (*name).to_owned(),
-            vertex_function: None,
-            pixel_function: Some(format!("calc_{name}")),
+    fn category(name: &str, options: &[&str]) -> RenderMethodDefinitionCategory {
+        let option = |name: &&str| RenderMethodDefinitionCategoryOption {
+            option_name: (*name).to_owned(),
+            pixel_function: format!("calc_{name}"),
+            ..Default::default()
         };
-        Gen3Category {
-            name: name.to_owned(),
-            vertex_function: None,
-            pixel_function: Some(format!("calc_{name}_ps")),
+        RenderMethodDefinitionCategory {
+            category_name: name.to_owned(),
+            pixel_function: format!("calc_{name}_ps"),
             options: options.iter().map(option).collect(),
+            ..Default::default()
         }
     }
 
-    fn definition(automatic_macros: bool, shared: &[(&str, Gen3SharedStages)]) -> Gen3Definition {
-        Gen3Definition {
+    fn definition(automatic_macros: bool, shared: &[(&str, RenderMethodSharedStages)]) -> RenderMethodDefinition {
+        RenderMethodDefinition {
             name: "shader".to_owned(),
             path: "shaders\\shader".to_owned(),
             dialect: RenderMethodDialect::Reach,
@@ -242,7 +242,7 @@ mod stage_option_tests {
                 .iter()
                 .map(|(entry, rules)| ((*entry).to_owned(), *rules))
                 .collect(),
-            pixel_vertex_type: 0,
+            ..Default::default()
         }
     }
 
@@ -261,7 +261,7 @@ mod stage_option_tests {
 
     #[test]
     fn a_reach_vertex_shader_keeps_only_its_category_and_only_two_of_its_options() {
-        let rules = Gen3SharedStages {
+        let rules = RenderMethodSharedStages {
             vertex_two_options: true,
             vertex_category: Some(1),
             ..Default::default()
@@ -285,7 +285,7 @@ mod stage_option_tests {
             false,
             &[(
                 "static_sh",
-                Gen3SharedStages {
+                RenderMethodSharedStages {
                     vertex_two_options: false,
                     ..rules
                 },
@@ -299,7 +299,7 @@ mod stage_option_tests {
 
     #[test]
     fn a_shared_pixel_shader_reads_only_its_category_and_automatic_macros_default_to_none() {
-        let rules = Gen3SharedStages {
+        let rules = RenderMethodSharedStages {
             shared_pixel: true,
             pixel_category: Some(0),
             ..Default::default()

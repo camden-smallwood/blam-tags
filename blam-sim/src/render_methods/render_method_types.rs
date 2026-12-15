@@ -253,9 +253,9 @@ pub struct Gen3ShieldSettings {
 
 /// A gen3 render method definition read by `loader`'s game's dialect
 /// (`render_method_definition` laid out as its tool lays it).
-pub fn read_gen3_definition(loader: &TagLoader, path: &str) -> Option<blam_tags::render_method::definition_gen3::Gen3Definition> {
+pub fn read_gen3_definition(loader: &TagLoader, path: &str) -> Option<blam_tags::render_method::RenderMethodDefinition> {
     let tag = loader.load(path, "render_method_definition", *b"rmdf").ok()?;
-    blam_tags::render_method::definition_gen3::Gen3Definition::read(tag.root(), path, loader.rules().render_method_dialect)
+    blam_tags::render_method::RenderMethodDefinition::read(tag.root(), path, loader.rules().render_method_dialect)
 }
 
 /// `c_render_method_shader::version_update`, which Reach runs on every

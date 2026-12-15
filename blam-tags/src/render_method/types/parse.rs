@@ -183,6 +183,7 @@ impl RenderMethodDefinition {
             shared_vertex_shaders_path,
             flags,
             version,
+            ..Default::default()
         })
     }
 }
