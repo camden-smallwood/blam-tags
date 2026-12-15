@@ -34,7 +34,7 @@
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render::render_weather_halo2::{
     PLATE_AUTO_POSITION, PLATE_AUTO_SCALE, PLATE_FORWARD_MOTION, PlateCamera, PlateLive, WEATHER_INTENSITY_AT_LOAD, WeatherBackgroundPlate, WeatherCamera, WeatherKind,
-    WeatherLive, WeatherParticle, WeatherParticleSystem, WeatherSystem, WeatherWind, WindModel, WindState, WeatherRandom, TagWind, halo2_cluster_weather, halo2_weather_system_load, opacity_byte, plate_pixel, plate_still,
+    WeatherLive, WeatherParticle, WeatherParticleSystem, WeatherSystem, WeatherWind, WindModel, WindState, TagWind, halo2_cluster_weather, halo2_weather_system_load, opacity_byte, plate_pixel, plate_still,
     weather_camera_to_world, weather_cluster_weights, weather_corners, weather_fade, weather_field, weather_world_to_camera, weather_wrap,
 };
 use blam_sim::scenario::scenario_zone_state::level_load;
@@ -461,7 +461,7 @@ fn live_plates_scroll_with_the_turn_and_the_fall() {
 fn the_wind_blows_along_its_heading_within_its_strengths() {
     // Heading π/2 (+y), pitch 0, strength 4, min 2; no gust.
     let model = WindModel { primary: [std::f32::consts::FRAC_PI_2, 0.0, 4.0], primary_rate: 1.0, primary_min_strength: 2.0, ..WindModel::default() };
-    let mut random = WeatherRandom(11);
+    let mut random = blam_sim::math::random_math::Random(11);
     let mut wind = WindState::new(&model, &mut random);
     for _ in 0..200 {
         let w = wind.step(1.0 / 30.0, &mut random);
@@ -550,7 +550,7 @@ fn one_tag_one_wind_per_frame() {
     assert_eq!(tag.at(None), frames[9]);
     // The control: the old per-copy stepping (each system its own state and
     // generator) gives the two systems different winds.
-    let (mut ra, mut rb) = (WeatherRandom(1), WeatherRandom(2));
+    let (mut ra, mut rb) = (blam_sim::math::random_math::Random(1), blam_sim::math::random_math::Random(2));
     let (mut a, mut b) = (WindState::new(&model, &mut ra), WindState::new(&model, &mut rb));
     let diverged = (0..10).any(|_| a.step(1.0 / 30.0, &mut ra) != b.step(1.0 / 30.0, &mut rb));
     assert!(diverged, "per-copy winds diverge");

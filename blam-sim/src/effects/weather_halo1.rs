@@ -25,6 +25,9 @@ use blam_tags_definitions::runtime::fold;
 
 use crate::render::render_fog_halo1::halo1_tag_ref_field;
 use crate::tag_files::TagRef;
+/// The weather generator: the local seed's LCG (§D.1.3), `real` draws over
+/// 65535, `random_range` in integers, directions as `random_direction3d`.
+use crate::math::random_math::Random;
 
 /// The weather pool's size (`data_new("weather particles", 512, …)`, MCC
 /// `0x5313C0`).
@@ -270,36 +273,6 @@ pub fn weather_system_read(tag: TagRef, root: &TagStruct<'_>) -> WeatherSystemDe
     WeatherSystemDefinition { tag, types }
 }
 
-/// The weather generator: the local seed's LCG (§D.1.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WeatherRandom(pub u32);
-
-impl WeatherRandom {
-    fn high(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        self.0 >> 16
-    }
-
-    /// A real in `[lo, hi]`: `lo + (high / 65535) × (hi − lo)`.
-    pub fn real(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (self.high() as f32 / 65535.0) * (hi - lo)
-    }
-
-    /// `random_range(a, b)`: `a + (((b − a) × high) >> 16)`.
-    pub fn range(&mut self, a: i32, b: i32) -> i32 {
-        a + ((i64::from(b - a) * i64::from(self.high())) >> 16) as i32
-    }
-
-    /// A unit vector from two draws (uniform on the sphere) `[inferred: the
-    /// game's random direction is not transcribed; only the distribution
-    /// matters to a still]`.
-    pub fn unit_vector(&mut self) -> [f32; 3] {
-        let z = self.real(-1.0, 1.0);
-        let a = self.real(0.0, std::f32::consts::TAU);
-        let r = (1.0 - z * z).max(0.0).sqrt();
-        [r * a.cos(), r * a.sin(), z]
-    }
-}
 
 /// One weather particle, its position local to its box.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -345,13 +318,13 @@ pub fn weather_height_factor(t: &WeatherParticleType, z: f32) -> f32 {
 /// factor)` particles (the 512 pool shared in type order), each drawn as
 /// `weather_particle_system_new_particle` (MCC `0x52FEA0`) draws them.
 pub fn weather_still_population(system: &WeatherSystemDefinition, camera_z: f32, seed: u32) -> Vec<WeatherTypePopulation> {
-    let mut rng = WeatherRandom(seed);
+    let mut rng = Random(seed);
     let mut left = WEATHER_PARTICLE_POOL;
     system
         .types
         .iter()
         .map(|t| {
-            let density = rng.real(t.particle_count.0, t.particle_count.1);
+            let density = rng.range(t.particle_count.0, t.particle_count.1);
             let w = t.box_width();
             let target = (density * w * w * w * weather_height_factor(t, camera_z)).max(0.0) as usize;
             let n = target.min(left);
@@ -359,17 +332,17 @@ pub fn weather_still_population(system: &WeatherSystemDefinition, camera_z: f32,
             left -= n;
             let particles = (0..n)
                 .map(|k| {
-                    let position = [rng.real(0.0, w), rng.real(0.0, w), rng.real(0.0, w)];
-                    let dir = rng.unit_vector();
-                    let magnitude = rng.real(t.acceleration_magnitude.0, t.acceleration_magnitude.1);
-                    let radius = rng.real(t.particle_radius.0, t.particle_radius.1);
-                    let animation_rate = rng.real(t.animation_rate.0, t.animation_rate.1);
-                    let rotation_rate = rng.real(t.rotation_rate.0, t.rotation_rate.1);
-                    let rotation = if t.random_rotation { rng.real(0.0, std::f32::consts::TAU) } else { 0.0 };
-                    let sequence = usize::try_from(rng.range(0, t.sequences.len() as i32)).unwrap_or(0);
+                    let position = [rng.range(0.0, w), rng.range(0.0, w), rng.range(0.0, w)];
+                    let dir = rng.direction();
+                    let magnitude = rng.range(t.acceleration_magnitude.0, t.acceleration_magnitude.1);
+                    let radius = rng.range(t.particle_radius.0, t.particle_radius.1);
+                    let animation_rate = rng.range(t.animation_rate.0, t.animation_rate.1);
+                    let rotation_rate = rng.range(t.rotation_rate.0, t.rotation_rate.1);
+                    let rotation = if t.random_rotation { rng.range(0.0, std::f32::consts::TAU) } else { 0.0 };
+                    let sequence = usize::try_from(i32::from(rng.random_range(0, t.sequences.len() as i16))).unwrap_or(0);
                     let sprites = t.sequences.get(sequence).map_or(0, |s| s.0);
-                    let sprite = rng.real(0.0, sprites as f32);
-                    let u = rng.real(0.0, 1.0);
+                    let sprite = rng.range(0.0, sprites as f32);
+                    let u = rng.range(0.0, 1.0);
                     let rgb = crate::structures::structure_runtime_decals_halo1::rgb_colors_interpolate(
                         t.interpolate_in_hsv,
                         t.long_hue_path,
@@ -377,7 +350,7 @@ pub fn weather_still_population(system: &WeatherSystemDefinition, camera_z: f32,
                         [t.color_upper[1], t.color_upper[2], t.color_upper[3]],
                         u,
                     );
-                    let alpha = rng.real(t.color_lower[0], t.color_upper[0]);
+                    let alpha = rng.range(t.color_lower[0], t.color_upper[0]);
                     WeatherParticle {
                         position,
                         velocity: [0.0; 3],
@@ -572,7 +545,7 @@ pub struct WeatherWindState {
     /// points, wrapping mod 8 (§D.1.6) `[inferred: Catmull-Rom; the game
     /// draws them from its global seed, which no preview reproduces]`.
     pub variance: Vec<[f32; 3]>,
-    rng: WeatherRandom,
+    rng: Random,
 }
 
 /// `euler_angles2d_from_vector3d`: yaw `atan2(y, x)`, pitch `atan2(z, |xy|)`.
@@ -588,10 +561,10 @@ impl WeatherWindState {
     /// The state at map load (`wind_initialize_for_new_map` MCC 0x873DE0:
     /// zeroed) and its variance tables from `seed`.
     pub fn new(seed: u32) -> Self {
-        let mut rng = WeatherRandom(seed);
+        let mut rng = Random(seed);
         let mut variance = vec![[0.0; 3]; 3 * 64];
         for axis in 0..3 {
-            let controls: Vec<[f32; 3]> = (0..8).map(|_| rng.unit_vector()).collect();
+            let controls: Vec<[f32; 3]> = (0..8).map(|_| rng.direction()).collect();
             for segment in 0..8 {
                 let p = |k: i32| controls[(segment as i32 + k).rem_euclid(8) as usize];
                 let (p0, p1, p2, p3) = (p(-1), p(0), p(1), p(2));
@@ -611,7 +584,7 @@ impl WeatherWindState {
     pub fn tick(&mut self, wind: &WeatherWindDefinition, direction: [f32; 3], magnitude: f32) {
         self.time = self.time.wrapping_add(1);
         let mut walk = |v: f32, lo: f32| {
-            let up = self.rng.range(0, 2) != 0;
+            let up = self.rng.random_range(0, 2) != 0;
             (v + if up { 0.01 } else { -0.01 }).clamp(lo, 1.0)
         };
         self.velocity_variance = walk(self.velocity_variance, 0.0);
@@ -662,7 +635,7 @@ pub struct WeatherWind {
 /// table (MCC 0x7B42A0, 0x7B4880), not transcribed; a unit vector from the
 /// index]`.
 pub fn weather_particle_drift(slot: u16) -> [f32; 3] {
-    WeatherRandom(u32::from(slot)).unit_vector()
+    Random(u32::from(slot)).direction()
 }
 
 /// One frame of `t`'s particles (`weather_particle_system_update` MCC
@@ -672,7 +645,7 @@ pub fn weather_particle_drift(slot: u16) -> [f32; 3] {
 /// (`× 0.001` a frame) and the wrap into its box. `rng` stands for the
 /// game's local seed (non-deterministic in the game). Under water the
 /// game reads the medium's water values; this reads air's.
-pub fn weather_population_frame(t: &WeatherParticleType, population: &mut WeatherTypePopulation, wind: Option<&WeatherWind>, rng: &mut WeatherRandom, dt: f32) {
+pub fn weather_population_frame(t: &WeatherParticleType, population: &mut WeatherTypePopulation, wind: Option<&WeatherWind>, rng: &mut Random, dt: f32) {
     let w = population.box_width;
     for particle in &mut population.particles {
         // Sprite and spin.
@@ -693,10 +666,10 @@ pub fn weather_population_frame(t: &WeatherParticleType, population: &mut Weathe
                 particle.acceleration = a.map(|c| c / m);
             }
             let change = t.acceleration_change_rate;
-            let walked = rng.real(-change, change) + m;
+            let walked = rng.range(-change, change) + m;
             let magnitude = if lower <= walked { upper.min(walked) } else { lower };
             let turn = t.acceleration_turning_rate;
-            let u = rng.unit_vector();
+            let u = rng.direction();
             particle.acceleration = std::array::from_fn(|k| (particle.acceleration[k] * (1.0 - turn) + u[k] * turn) * magnitude);
             for k in 0..3 {
                 particle.velocity[k] += particle.acceleration[k] * dt;
@@ -742,7 +715,7 @@ pub struct WeatherSimulation {
     pub populations: Vec<WeatherTypePopulation>,
     pub wind: Option<WeatherWind>,
     still: (Vec<WeatherTypePopulation>, Option<WeatherWind>),
-    rng: WeatherRandom,
+    rng: Random,
     seed: u32,
     /// Seconds run.
     pub time: f32,
@@ -756,7 +729,7 @@ impl WeatherSimulation {
     /// local random seed.
     pub fn new(populations: Vec<WeatherTypePopulation>, wind: Option<WeatherWind>, seed: u32, frame_rate: f32) -> Self {
         let still = (populations.clone(), wind.clone());
-        Self { populations, wind, still, rng: WeatherRandom(seed), seed, time: 0.0, frames: 0, ticks: 0, frame_rate: frame_rate.max(1.0) }
+        Self { populations, wind, still, rng: Random(seed), seed, time: 0.0, frames: 0, ticks: 0, frame_rate: frame_rate.max(1.0) }
     }
 
     /// Run `types`' particles to `time` (seconds from the still): whole
@@ -765,7 +738,7 @@ impl WeatherSimulation {
     pub fn advance_to(&mut self, types: &[WeatherParticleType], time: f32) {
         if time < self.time {
             (self.populations, self.wind) = self.still.clone();
-            self.rng = WeatherRandom(self.seed);
+            self.rng = Random(self.seed);
             self.time = 0.0;
             self.frames = 0;
             self.ticks = 0;

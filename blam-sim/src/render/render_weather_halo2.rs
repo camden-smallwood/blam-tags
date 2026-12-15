@@ -65,6 +65,10 @@ use crate::tag_files::{TagProvider, TagRef};
 use crate::visibility::visibility_collection::PortalGraph;
 use crate::math::real_math::cross;
 use crate::math::real_math::dot;
+/// The game's `real_random` (the high 16 bits over 65535); a signed draw is
+/// `sub_497FE0(seed, 0, 15, −1, 1)`, read as a uniform −1..1 draw `[inferred:
+/// the bit-range arguments were not traced]`.
+use crate::math::random_math::Random;
 
 /// A weather particle system's `type`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -200,14 +204,14 @@ pub struct WindState {
 
 impl WindState {
     /// The postprocess (above).
-    pub fn new(model: &WindModel, random: &mut WeatherRandom) -> WindState {
+    pub fn new(model: &WindModel, random: &mut Random) -> WindState {
         let direction = heading_pitch(model.primary[0], model.primary[1]);
         let max = model.primary[2];
         let gust = heading_pitch(model.gust[0], model.gust[1]);
-        let primary = random.next_unit();
-        let gusting = random.next_unit();
+        let primary = random.next();
+        let gusting = random.next();
         let cone = model.gust_cone_angle.tan();
-        let angles = [random.signed(), random.signed()];
+        let angles = [random.range(-1.0, 1.0), random.range(-1.0, 1.0)];
         let a = normalized(cross(gust, [0.0, 0.0, 1.0]));
         let b = normalized(cross(a, gust));
         WindState {
@@ -229,13 +233,13 @@ impl WindState {
     }
 
     /// One frame's step (above); returns the wind.
-    pub fn step(&mut self, dt: f32, random: &mut WeatherRandom) -> [f32; 3] {
-        self.primary = (self.primary + random.signed() * self.primary_rate * dt).clamp(0.0, 1.0);
+    pub fn step(&mut self, dt: f32, random: &mut Random) -> [f32; 3] {
+        self.primary = (self.primary + random.range(-1.0, 1.0) * self.primary_rate * dt).clamp(0.0, 1.0);
         let strength = self.min + (self.max - self.min) * self.primary;
         let mut wind = self.direction.map(|v| v * strength);
-        self.angles[0] = (self.angles[0] + random.signed() * self.gust_direction_rate * dt).clamp(-1.0, 1.0);
-        self.angles[1] = (self.angles[1] + random.signed() * self.gust_direction_rate * dt).clamp(-1.0, 1.0);
-        self.gusting = (self.gusting + random.signed() * self.gust_strength_rate * dt).clamp(0.0, 1.0);
+        self.angles[0] = (self.angles[0] + random.range(-1.0, 1.0) * self.gust_direction_rate * dt).clamp(-1.0, 1.0);
+        self.angles[1] = (self.angles[1] + random.range(-1.0, 1.0) * self.gust_direction_rate * dt).clamp(-1.0, 1.0);
+        self.gusting = (self.gusting + random.range(-1.0, 1.0) * self.gust_strength_rate * dt).clamp(0.0, 1.0);
         let [b, a] = self.across;
         let k0 = self.angles[0] * self.cone;
         let k1 = self.angles[1] * self.cone;
@@ -258,14 +262,14 @@ impl WindState {
 #[derive(Debug, Clone)]
 pub struct TagWind {
     state: WindState,
-    random: WeatherRandom,
+    random: Random,
     time: Option<f32>,
 }
 
 impl TagWind {
     /// The tag's postprocess on `model`, drawing from `seed`.
     pub fn new(model: &WindModel, seed: u32) -> TagWind {
-        let mut random = WeatherRandom(seed);
+        let mut random = Random(seed);
         let state = WindState::new(model, &mut random);
         TagWind { state, random, time: None }
     }
@@ -426,28 +430,6 @@ pub fn weather_cluster_weights(
     out
 }
 
-/// The game's generator (`real_random`: `s = 1664525·s + 1013904223`,
-/// the high 16 bits over 65535).
-#[derive(Debug, Clone, Copy)]
-pub struct WeatherRandom(pub u32);
-
-impl WeatherRandom {
-    pub fn next_unit(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (self.0 >> 16) as f32 / 65535.0
-    }
-
-    pub fn range(&mut self, lower: f32, upper: f32) -> f32 {
-        self.next_unit() * (upper - lower) + lower
-    }
-
-    /// `sub_497FE0(seed, 0, 15, −1, 1)` `[inferred: read as a uniform −1..1
-    /// draw; the bit-range arguments were not traced]`.
-    pub fn signed(&mut self) -> f32 {
-        self.range(-1.0, 1.0)
-    }
-}
-
 /// Ticks the still field's velocities run (one second at 30 Hz).
 pub const STILL_TICKS: u32 = 30;
 /// The tick (`dword_122FE40` is the frame's time step; 30 Hz here).
@@ -466,26 +448,26 @@ pub struct WeatherParticle {
 /// The still field of `system` (module doc): positions spread over the
 /// camera-space box, velocities run `STILL_TICKS` ticks from spawn.
 pub fn weather_field(weather: &WeatherSystem, system: &WeatherParticleSystem, seed: u32) -> Vec<WeatherParticle> {
-    let mut random = WeatherRandom(seed);
+    let mut random = Random(seed);
     let [w, h, d] = system.view_box;
     // The wind each tick ([`WindState`]), stepped from the postprocess on
     // its own generator so the field's draws stay as they were.
-    let mut wind_random = WeatherRandom(seed ^ 0x57_1D00);
+    let mut wind_random = Random(seed ^ 0x57_1D00);
     let mut wind = WindState::new(&system.wind.model, &mut wind_random);
     let winds: Vec<[f32; 3]> = (0..STILL_TICKS).map(|_| wind.step(STILL_DT, &mut wind_random)).collect();
     let mut out = Vec::with_capacity(system.max_particles as usize);
     for _ in 0..system.max_particles {
         let mut mass = random.range(system.mass.0, system.mass.1);
-        let mut velocity = system.initial_velocity.map(|v| random.next_unit() * v);
+        let mut velocity = system.initial_velocity.map(|v| random.next() * v);
         let size = random.range(system.size.0, system.size.1);
-        let mut state = [random.signed(), random.signed(), random.signed()];
-        let camera = [(random.next_unit() - 0.5) * w, (random.next_unit() - 0.5) * h, -random.next_unit() * d];
+        let mut state = [random.range(-1.0, 1.0), random.range(-1.0, 1.0), random.range(-1.0, 1.0)];
+        let camera = [(random.next() - 0.5) * w, (random.next() - 0.5) * h, -random.next() * d];
         for tick_wind in &winds {
             for s in &mut state {
-                *s = (*s + random.signed() * weather.turbulence_rate * STILL_DT).clamp(-1.0, 1.0);
+                *s = (*s + random.range(-1.0, 1.0) * weather.turbulence_rate * STILL_DT).clamp(-1.0, 1.0);
             }
             if mass <= 1e-4 {
-                mass = random.next_unit() * 0.7 + 0.1;
+                mass = random.next() * 0.7 + 0.1;
             }
             let force: [f32; 3] = std::array::from_fn(|k| weather.turbulence_scale[k] * state[k] + tick_wind[k]);
             velocity[0] += force[0] / mass * STILL_DT;
@@ -695,7 +677,7 @@ pub const LIVE_MAX_STEP: f32 = 1.0;
 #[derive(Debug, Clone)]
 pub struct WeatherLive {
     pub particles: Vec<WeatherLiveParticle>,
-    random: WeatherRandom,
+    random: Random,
     time: Option<f32>,
 }
 
@@ -705,14 +687,14 @@ impl WeatherLive {
     /// as the spawn draws them `[deviation: the still field does not keep
     /// its own; drawn again from seed]`.
     pub fn place(system: &WeatherParticleSystem, field: &[WeatherParticle], camera: &WeatherCamera, seed: u32) -> WeatherLive {
-        let mut random = WeatherRandom(seed);
+        let mut random = Random(seed);
         let particles = field
             .iter()
             .map(|p| WeatherLiveParticle {
                 world: weather_camera_to_world(camera, p.camera),
                 velocity: p.velocity,
                 mass: random.range(system.mass.0, system.mass.1),
-                turbulence: [random.signed(), random.signed(), random.signed()],
+                turbulence: [random.range(-1.0, 1.0), random.range(-1.0, 1.0), random.range(-1.0, 1.0)],
                 size: p.size,
             })
             .collect();
@@ -729,10 +711,10 @@ impl WeatherLive {
         let wind = system.wind;
         for p in &mut self.particles {
             for axis in [2, 0, 1] {
-                p.turbulence[axis] = (p.turbulence[axis] + self.random.signed() * wind.turbulence_rate * dt).clamp(-1.0, 1.0);
+                p.turbulence[axis] = (p.turbulence[axis] + self.random.range(-1.0, 1.0) * wind.turbulence_rate * dt).clamp(-1.0, 1.0);
             }
             if p.mass <= 1e-4 {
-                p.mass = self.random.next_unit() * 0.7 + 0.1;
+                p.mass = self.random.next() * 0.7 + 0.1;
             }
             let force: [f32; 3] = std::array::from_fn(|k| wind.turbulence_scale[k] * p.turbulence[k] + blowing[k]);
             p.velocity[0] += force[0] / p.mass * dt;
@@ -989,15 +971,15 @@ pub struct PlateLive {
     ring: f32,
     previous_camera: [f32; 3],
     previous_point: Option<[[f32; 3]; 3]>,
-    random: WeatherRandom,
+    random: Random,
     time: Option<f32>,
 }
 
 impl PlateLive {
     /// The state at reset (`sub_6ABF80`) for `plate`.
     pub fn new(plate: &WeatherBackgroundPlate, seed: u32) -> PlateLive {
-        let mut random = WeatherRandom(seed);
-        let turbulence = std::array::from_fn(|_| [random.signed(), random.signed(), random.signed()]);
+        let mut random = Random(seed);
+        let turbulence = std::array::from_fn(|_| [random.range(-1.0, 1.0), random.range(-1.0, 1.0), random.range(-1.0, 1.0)]);
         PlateLive {
             velocity: plate.move_speed,
             max_speed: plate.move_speed.map(|v| dot(v, v).sqrt()),
@@ -1043,7 +1025,7 @@ impl PlateLive {
         let wind = plate.wind;
         for i in 0..3 {
             for axis in [2, 0, 1] {
-                self.turbulence[i][axis] = (self.turbulence[i][axis] + self.random.signed() * wind.turbulence_rate * dt).clamp(-1.0, 1.0);
+                self.turbulence[i][axis] = (self.turbulence[i][axis] + self.random.range(-1.0, 1.0) * wind.turbulence_rate * dt).clamp(-1.0, 1.0);
             }
             let mut force: [f32; 3] = std::array::from_fn(|k| wind.turbulence_scale[k] * self.turbulence[i][k] + blowing[k]);
             force[2] -= wind.gravity;

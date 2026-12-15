@@ -488,12 +488,6 @@ pub struct FogScreenFrame {
     pub multipass: bool,
 }
 
-/// The fog-screen generator: `seed × 1664525 + 1013904223`, `(seed >> 16) /
-/// 65535`.
-fn real_random(seed: &mut u32) -> f32 {
-    *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-    (*seed >> 16) as f32 / 65535.0
-}
 
 /// The fog screen of a still frame (no camera motion, no wind): the state
 /// the first frame starts with (layer index 0, rotation 0, depth fraction 0,
@@ -507,8 +501,9 @@ pub fn fog_screen_still_frame(view: &Halo1ViewFog, screen: &FogScreen, eye_densi
     let count = usize::from(screen.layer_count);
     let (near, far) = screen.distance;
     let spacing = (far - near) / count as f32;
-    let mut rng = seed;
-    let offsets: Vec<[f32; 2]> = (0..count).map(|_| [real_random(&mut rng), real_random(&mut rng)]).collect();
+    let mut rng = crate::math::random_math::Random(seed);
+    // the fog screen's generator: `real_random`, `(seed >> 16) / 65535`
+    let offsets: Vec<[f32; 2]> = (0..count).map(|_| [rng.next(), rng.next()]).collect();
     let (cs, sn) = (1.0f32, 0.0f32);
     let layers = (0..count)
         .map(|i| {

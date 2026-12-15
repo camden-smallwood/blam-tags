@@ -58,7 +58,7 @@ pub fn indexed_seeds<const N: usize>(index: usize) -> [f32; N] {
 }
 
 /// `real_internal_random_range`'s generator, seeded so a preview repeats.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Random(pub u32);
 
 impl Random {
@@ -96,6 +96,14 @@ impl Random {
     pub fn random_range(&mut self, low: i16, high: i16) -> i16 {
         self.0 = lcg_step(self.0);
         (i32::from(low) + ((i32::from(high) - i32::from(low)) * high_bits(self.0) as i32 >> 16)) as i16
+    }
+
+    /// Halo CE's and Halo 2's `random_boolean`: true when the next state,
+    /// read as signed, is not negative (bit 31 clear) — the opposite sense of
+    /// [`Self::random_boolean`]'s Halo 3 reading.
+    pub fn non_negative(&mut self) -> bool {
+        self.0 = lcg_step(self.0);
+        (self.0 as i32) >= 0
     }
 
     /// Steps past `count` draws whose values are not used.
