@@ -49,6 +49,9 @@ use blam_tags::TagStruct;
 
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::cross;
+use crate::math::real_math::dot;
+use crate::math::real_math::minus as sub;
 
 /// `k_maximum_lens_flares_per_sky`.
 pub const MAXIMUM_LENS_FLARES_PER_SKY: usize = 64;
@@ -263,18 +266,6 @@ pub struct LensFlareSubmit {
     pub color: [f32; 3],
     /// The radius multiplier (the last argument, read under `scale by marker`).
     pub radius_scale: f32,
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// A forward component through `sub_92D7A0`'s byte and back.

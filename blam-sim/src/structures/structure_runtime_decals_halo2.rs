@@ -53,6 +53,9 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::cross;
+use crate::math::real_math::dot;
+use crate::math::real_math::minus as sub;
 
 /// One baked runtime decal (16 bytes in the sbsp).
 #[derive(Debug, Clone, PartialEq)]
@@ -236,18 +239,6 @@ pub struct Halo2DecalMesh {
     pub triangles: Vec<[u16; 3]>,
     /// Collision surfaces the flood clipped.
     pub surfaces: usize,
-}
-
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn normalize(v: [f32; 3]) -> [f32; 3] {

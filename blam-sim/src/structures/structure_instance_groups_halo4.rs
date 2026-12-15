@@ -31,6 +31,7 @@ use blam_tags::math::RealPoint3d;
 
 use crate::structures::structure_prefabs_halo4::StructurePrefabMerge;
 use crate::structures::structures::{StructureBspModel, first_int};
+use crate::math::real_math::plus as add3;
 
 /// The clusters a group's instances lie in: one bit per cluster below 256
 /// (`MAXIMUM_CLUSTERS_PER_STRUCTURE`).
@@ -124,10 +125,6 @@ fn metric(c: [f32; 3], cr: f32, e: &Entry) -> f32 {
 fn length(a: [f32; 3], b: [f32; 3]) -> f32 {
     let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
     ((dy * dy + dx * dx) + dz * dz).sqrt()
-}
-
-fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 fn xyz(p: RealPoint3d) -> [f32; 3] {

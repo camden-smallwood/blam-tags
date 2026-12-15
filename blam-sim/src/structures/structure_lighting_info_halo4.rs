@@ -19,6 +19,7 @@ use crate::scenario::scenario_zone_state::Level;
 use crate::objects::object_lights_halo4::H4LightFunction;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::cross;
 
 /// `midnight_light_type_enum_definition`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -460,10 +461,6 @@ impl Halo4DynamicLight {
 fn normalize(v: [f32; 3]) -> Option<[f32; 3]> {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     (l > 1e-6).then(|| [v[0] / l, v[1] / l, v[2] / l])
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// The lights a BSP's `stli` creates (2-h4 §8.2): Dynamic instances with a

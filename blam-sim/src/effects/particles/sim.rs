@@ -19,6 +19,7 @@ use crate::game::game_time::TICKS_PER_SECOND;
 use crate::objects::object_functions::object_value;
 use crate::render::render_view::posed_on;
 use std::sync::Arc;
+use crate::math::real_math::length as length3;
 
 /// The generators `initialize_particle` draws from: the system's stream
 /// (`c_particle_system::real_internal_random_range`, the system's `+44`) and
@@ -969,10 +970,6 @@ fn grown_bounds(bounds: Option<([f32; 3], f32)>, at: [f32; 3], world: bool) -> (
     }
     let half_excess = 0.5 * (distance - radius);
     (std::array::from_fn(|k| centre[k] + away[k] / distance * half_excess), radius + half_excess)
-}
-
-fn length3(v: [f32; 3]) -> f32 {
-    dot(v, v).sqrt()
 }
 
 /// The view a frame draws, in a field's space, and a location's bounding

@@ -32,6 +32,7 @@
 //! shafts`, `ps_scale.a` = 1) in place of entry 0 for the small add.
 
 use crate::sky_atm::patchy_fog_halo4::{Halo4FogExtrasBlend, Halo4LightShaft};
+use crate::math::real_math::length;
 
 /// Where the shafts stream from this view.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,10 +40,6 @@ pub struct Halo4LightShaftSource {
     /// Unit, toward the light.
     pub direction: [f32; 3],
     pub colour: [f32; 3],
-}
-
-fn length(v: [f32; 3]) -> f32 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
 /// The source (module doc): `suns` are the active BSPs' baked suns

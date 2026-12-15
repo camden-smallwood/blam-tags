@@ -40,6 +40,9 @@ use crate::scenario::scenario_lightmap_halo4::{
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_lighting_info_halo4::{Halo4AnalyticLight, Halo4LightingInfo, analytic_light_info, halo4_lighting_info_load};
 use crate::tag_files::TagProvider;
+use crate::math::real_math::cross as cross3;
+use crate::math::real_math::dot as dot3;
+use crate::math::real_math::minus as sub3;
 
 /// `linear_color_luminance` / the weights of M `0x140416BB0`.
 pub const LUMINANCE: [f32; 3] = [0.212671, 0.71516, 0.072169];
@@ -525,18 +528,6 @@ fn point_distance_from_line(p: [f32; 3], origin: [f32; 3], dir: [f32; 3]) -> (f3
     let t = (dot3(dir, v) / dot3(dir, dir)).clamp(0.0, 1.0);
     let q = [origin[0] + dir[0] * t, origin[1] + dir[1] * t, origin[2] + dir[2] * t];
     (dot3(sub3(q, p), sub3(q, p)).sqrt(), q)
-}
-
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// `PointDistanceFromTriangle` (M `0x1405942B0`, which does not decompile:

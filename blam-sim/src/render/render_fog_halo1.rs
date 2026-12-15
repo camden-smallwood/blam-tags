@@ -27,6 +27,7 @@ use blam_tags_definitions::runtime::fold;
 
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::TagRef;
+use crate::math::real_math::dot;
 
 /// A Halo CE tag reference. The shared FOURCC table resolves five CE groups
 /// to the later game that reuses the FOURCC (`fog ` → `planar_fog`, `rain` →
@@ -235,10 +236,6 @@ pub struct Halo1ViewFog {
     pub planar: PlanarFogState,
     /// The planar fog tag's `atmosphere dominant`.
     pub atmosphere_dominant: bool,
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn clamp01(v: f32) -> f32 {

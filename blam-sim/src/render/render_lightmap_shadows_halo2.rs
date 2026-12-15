@@ -62,6 +62,10 @@ use crate::render::render_objects_static_lighting_halo2::rotate_euler;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::cross;
+use crate::math::real_math::dot;
+use crate::math::real_math::plus;
+use crate::math::real_math::scaled;
 
 /// Target 10's side at the top quality (`Q/4`, Q = 1024; the apply's own
 /// comment: "a largest shadow map buffer (which is 256px)").
@@ -404,25 +408,9 @@ pub fn halo2_shadow_tracker_frames(from: f32, to: f32) -> usize {
     (frame(to) - frame(from)).max(0) as usize
 }
 
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
 fn normalized(v: [f32; 3]) -> Option<[f32; 3]> {
     let l = dot(v, v).sqrt();
     (l > 1e-6).then(|| v.map(|c| c / l))
-}
-
-fn scaled(v: [f32; 3], s: f32) -> [f32; 3] {
-    v.map(|c| c * s)
-}
-
-fn plus(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|k| a[k] + b[k])
 }
 
 /// The vertex constants the two shadow vertex shaders read.

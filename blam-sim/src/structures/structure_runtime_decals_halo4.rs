@@ -119,6 +119,7 @@ use crate::scenario::scenario::ScenarioDecal;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::minus as sub;
 
 /// `CreateFromScenario`'s limit on a level's static decals.
 pub const MAXIMUM_STATIC_DECALS: usize = 2048;
@@ -426,10 +427,6 @@ fn sphere_of(points: impl Iterator<Item = [f32; 3]>) -> Option<([f32; 3], f32)> 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     let d = sub(a, b);
     dot3(d, d).sqrt()
-}
-
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 fn add_scaled(a: [f32; 3], v: [f32; 3], k: f32) -> [f32; 3] {

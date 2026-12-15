@@ -63,6 +63,8 @@ use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapReco
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::{LightmappingPolicy, tag_ref_field};
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::length as length3;
+use crate::math::real_math::scaled as scale3;
 
 // ---------------------------------------------------------------- the record
 
@@ -282,14 +284,6 @@ fn luminance(c: [f32; 3]) -> f32 {
 fn clamp3(c: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> [f32; 3] {
     // `lo <= c ? min(hi, c) : lo`, as the game's per-channel test.
     [0, 1, 2].map(|i| if lo[i] <= c[i] { hi[i].min(c[i]) } else { lo[i] })
-}
-
-fn length3(v: [f32; 3]) -> f32 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-}
-
-fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
-    v.map(|x| x * s)
 }
 
 fn neg3(v: [f32; 3]) -> [f32; 3] {

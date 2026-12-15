@@ -40,6 +40,8 @@ use crate::scenario::scenario::{Placement, ScenarioModel};
 use crate::scenario::scenario_level_assembly_halo1::Halo1LightDefinition;
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::cross;
+use crate::math::real_math::dot;
 
 /// One element of an object definition's `attachments`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,14 +122,6 @@ pub fn halo1_device_power(model: &ScenarioModel, placement: &Placement) -> Optio
         None if d.initially_off => 0.0,
         None => 1.0,
     })
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn add_scaled(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {

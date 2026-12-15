@@ -57,6 +57,9 @@ use std::fmt;
 use blam_tags::TagStruct;
 
 use crate::physics::havok_tagfile::{Object, Tagfile, TagfileError, Value};
+use crate::math::real_math::cross;
+use crate::math::real_math::dot;
+use crate::math::real_math::minus as sub;
 
 /// The ray layer of the geometry sampler (`PhysicsRayCastInput(.., 16)`, X
 /// `0x82AFAD18` `geometry_test_vector`; M `0x140598040`): `decal`.
@@ -332,18 +335,6 @@ fn slab(from: [f32; 3], inv: [f32; 3], min: [f32; 3], max: [f32; 3], max_t: f32)
         }
     }
     true
-}
-
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// `hkpTriangleShape::castRay` (M `0x14168F410`): `n = (b − a) × (c − a)`,

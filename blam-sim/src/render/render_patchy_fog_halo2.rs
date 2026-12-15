@@ -52,6 +52,7 @@ use blam_tags::fields::TagFieldData;
 use crate::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog};
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::dot;
 
 /// The phases of the four layers' noise animation (M `0xD80880`).
 pub const LAYER_PHASES: [f32; 4] = [0.0, 0.7135, 0.3422, 0.5798];
@@ -177,10 +178,6 @@ impl Default for Frame {
     fn default() -> Self {
         Frame { forward: [1.0, 0.0, 0.0], left: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], position: [0.0; 3] }
     }
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 impl Frame {

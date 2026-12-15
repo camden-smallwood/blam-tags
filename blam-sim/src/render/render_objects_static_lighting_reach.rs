@@ -28,6 +28,7 @@ use crate::scenario::scenario_lightmap_reach::{VmfTerms, reach_probe};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::scaled as scale;
 
 /// What a definition says about its lighting, flags read by option name
 /// (MCC numbering, 2-reach §2.3: definition bit 1 cardinal, bit 9 ceiling;
@@ -156,10 +157,6 @@ pub fn reach_object_lighting_inputs_load(p: &mut dyn TagProvider, level: &Level)
         definitions[o.placement as usize] = *cache.entry(key).or_insert_with(|| definition_lighting(p, def, &mut warnings));
     }
     ReachObjectLightingInputs { definitions, airprobe_names: shared.airprobe_names, big_vehicle_use_center_point: shared.big_vehicle_use_center_point, warnings }
-}
-
-fn scale(v: [f32; 3], k: f32) -> [f32; 3] {
-    [v[0] * k, v[1] * k, v[2] * k]
 }
 
 /// The rays of `lights_distant_lighting_at_point_new` (X `0x82BD1760`;

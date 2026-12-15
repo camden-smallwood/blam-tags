@@ -63,6 +63,8 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
 use crate::visibility::visibility_collection::PortalGraph;
+use crate::math::real_math::cross;
+use crate::math::real_math::dot;
 
 /// A weather particle system's `type`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -535,14 +537,6 @@ pub struct WeatherCorner {
     pub position: [f32; 3],
     pub uv: [f32; 2],
     pub color: [f32; 4],
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// A colour's top byte as `(int)(o·256)` stores it.

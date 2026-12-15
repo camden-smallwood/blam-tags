@@ -75,6 +75,8 @@ use crate::structures::structure_lighting_info_halo4::halo4_function_bytes;
 use crate::sky_atm::atmosphere_fog_halo4::{Halo4Atmosphere, halo4_atmosphere_weights};
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::cross;
+use crate::math::real_math::dot;
 
 /// `c_patchy_fog::k_fog_sheet_types` (X `0x8202BFD4`).
 pub const FOG_SHEET_TYPES: u32 = 100;
@@ -481,14 +483,6 @@ pub struct Halo4PatchyFogConstants {
 pub fn sheet_offset(attribute: u32) -> [f32; 2] {
     let index = attribute.wrapping_mul(77) % FOG_SHEET_TYPES;
     [(index % FOG_SHEET_OFFSET_STEPS) as f32 * 0.1, (index / FOG_SHEET_OFFSET_STEPS) as f32 * 0.1]
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// `matrix3x3_rotation_to_quaternion` (X `0x82ADE088`): `m` the rows

@@ -56,6 +56,7 @@ use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};
+use crate::math::real_math::scaled as scale;
 
 /// What an object's definition says about its lighting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -281,10 +282,6 @@ enum DistantResult {
     Success,
     Failure,
     HitButFailure,
-}
-
-fn scale(v: [f32; 3], k: f32) -> [f32; 3] {
-    [v[0] * k, v[1] * k, v[2] * k]
 }
 
 /// The rays of `lights_distant_lighting_at_point_new` (Ares `:455`, G
