@@ -715,3 +715,5 @@ pub fn compose(
     }
 }
 
+#[cfg(test)]
+mod own_tests;

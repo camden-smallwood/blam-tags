@@ -33,3 +33,6 @@ pub mod sim;
 pub use sim::*;
 pub mod draw;
 pub use draw::*;
+
+#[cfg(test)]
+mod tests;

@@ -260,3 +260,5 @@ pub fn reach_with_arm(
     *hand = goal;
 }
 
+#[cfg(test)]
+mod weapon_tests;

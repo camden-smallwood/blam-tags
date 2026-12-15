@@ -234,3 +234,5 @@ pub fn picks_match(
         .all(|(region, permutation)| picked(region, picks) == *permutation)
 }
 
+#[cfg(test)]
+mod own_tests;

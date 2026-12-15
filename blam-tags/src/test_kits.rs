@@ -19,6 +19,38 @@ pub fn kit_tags(var: &str) -> Option<PathBuf> {
     Some(if root.join("tags").is_dir() { root.join("tags") } else { root })
 }
 
+/// `game`'s editing-kit variable (`BLAM_TEST_H3EK`, …), or none for a game
+/// without an editing kit.
+pub fn kit_var(game: crate::game::GameId) -> Option<&'static str> {
+    use crate::game::GameId;
+    match game {
+        GameId::HaloCe => Some("BLAM_TEST_HCEEK"),
+        GameId::Halo2 => Some("BLAM_TEST_H2EK"),
+        GameId::Halo2Amp => Some("BLAM_TEST_H2AEK"),
+        GameId::Halo3 => Some("BLAM_TEST_H3EK"),
+        GameId::Halo3Odst => Some(ODST_KIT),
+        GameId::HaloReach => Some("BLAM_TEST_HREK"),
+        GameId::Halo4 => Some("BLAM_TEST_H4EK"),
+        GameId::CampaignEvolved | GameId::Halo5 => None,
+    }
+}
+
+/// `game`'s kit tags folder ([`kit_tags`] by [`kit_var`]), or `None`, saying
+/// why, when the variable is unset or names no folder.
+pub fn game_kit_tags(game: crate::game::GameId) -> Option<PathBuf> {
+    let Some(var) = kit_var(game) else {
+        eprintln!("skipping: {game:?} has no editing kit");
+        return None;
+    };
+    let tags = kit_tags(var)?;
+    if tags.is_dir() {
+        Some(tags)
+    } else {
+        eprintln!("skipping: {var} names no folder ({})", tags.display());
+        None
+    }
+}
+
 /// The in-repo `definitions` submodule, found from the crate rather than the
 /// working directory, so a test run from another folder (an IDE, a workspace
 /// root) reads the same schemas.

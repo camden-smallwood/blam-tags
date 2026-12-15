@@ -246,3 +246,5 @@ impl PointPhysics {
     }
 }
 
+#[cfg(test)]
+mod own_tests;
