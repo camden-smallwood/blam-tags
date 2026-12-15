@@ -34,3 +34,5 @@ pub mod render_objects_static_lighting_halo2;
 pub mod render_lightmap_shadows_reach;
 pub mod render_lightmap_shadows_halo4;
 pub mod render_hud_camera_view_odst;
+pub mod render_active_camo_reach;
+pub mod render_active_camo_halo4;
