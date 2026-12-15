@@ -5,7 +5,7 @@ use crate::bitmaps::bitmap_images::Image;
 use crate::render::render_view::ViewFrame;
 use crate::render::pass_animation_halo1::CeMapAnimation;
 use crate::render::pass_animation_halo1::read_effect_map_animation;
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 use crate::tag_files::tag_options_halo1::CeOption;
 use crate::tag_files::tag_options_halo1::ce_options;
 use blam_tags::bitmap::BitmapDefinition;

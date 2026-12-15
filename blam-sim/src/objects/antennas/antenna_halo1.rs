@@ -22,7 +22,7 @@ use crate::render::render_view::ViewFrame;
 use crate::render::render_view::posed_on;
 use crate::objects::object_markers_halo1::CeObjectMarkers;
 use crate::tag_files::tag_fields::argb;
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 
 /// One segment of an antenna: a bitmap sprite stretched along it.
 #[derive(Debug, Clone)]

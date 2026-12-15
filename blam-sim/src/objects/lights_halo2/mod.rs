@@ -29,7 +29,6 @@ use crate::math::real_math::lerp;
 use crate::math::random_math::lcg_step;
 use crate::effects::effect_parts_halo2::H2EffectLight;
 use crate::effects::effect_parts_halo2::H2EffectPart;
-use crate::bitmaps::bitmap_images::SamplerKind;
 
 pub mod place;
 pub use place::*;

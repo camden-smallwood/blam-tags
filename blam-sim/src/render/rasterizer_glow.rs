@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::tag_files::tag_fields::elements;
 use crate::bitmaps::bitmap_images::Image;
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 use crate::tag_files::tag_loader::TagLoader;
 
 /// `globals`' `rasterizer data`, whose `glow` stands in for a Halo CE or

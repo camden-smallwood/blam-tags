@@ -237,7 +237,7 @@ impl FlareImages {
     ) -> Option<usize> {
         self.indices.iter().position(|known| *known == index).or_else(|| {
             let image = reader.decode_image(bitmap,
-                crate::bitmaps::bitmap_images::SamplerKind::Texture2D,
+                blam_tags::bitmap::SamplerKind::Texture2D,
                 index,
             )?;
             self.images.push(std::sync::Arc::new(image));

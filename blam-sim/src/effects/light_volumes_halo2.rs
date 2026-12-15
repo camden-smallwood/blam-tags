@@ -28,7 +28,7 @@ use crate::math::real_math::dot;
 use crate::render::render_quads::AntennaQuad;
 use crate::render::render_quads::facing_quad;
 use crate::render::render_quads::screen_axes;
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 
 /// `sprites[256]`.
 pub const MOST_SPRITES: usize = 256;

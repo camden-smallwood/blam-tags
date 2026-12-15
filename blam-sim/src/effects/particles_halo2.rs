@@ -29,7 +29,7 @@ use crate::effects::particles::sprite_corner;
 use crate::effects::particles::sprite_frame;
 use crate::effects::particles::H2_LOD;
 use crate::effects::particles::baked_lod_with;
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 use std::sync::Arc;
 
 /// Halo 2 tool's particle system postprocess (`sub_80D2A0`), [`H2_LOD`]: out

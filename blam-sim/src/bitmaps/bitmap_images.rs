@@ -12,14 +12,6 @@ use blam_tags::game::GameId;
 /// levels.
 pub type Gen3Bitmap = (Arc<Image>, ImageTexels, Option<Arc<[Image]>>);
 
-/// The shape a sampler reads: a flat map, a cube or a volume.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SamplerKind {
-    Texture2D,
-    Cube,
-    Volume,
-}
-
 /// A decoded map of any shape a pass samples.
 #[derive(Debug, Clone)]
 pub enum Image {

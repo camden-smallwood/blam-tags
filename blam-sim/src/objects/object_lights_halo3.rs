@@ -37,7 +37,7 @@ use crate::math::real_math::SMALLEST;
 use crate::math::real_math::cross;
 use crate::math::real_math::dot;
 use crate::math::real_math::unit_unless_under_micro;
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 
 /// What `add_simple_light_to_draw_list` falls back on.
 const FALLBACK_DISTANCE: f32 = 5.0;

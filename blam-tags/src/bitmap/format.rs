@@ -534,6 +534,14 @@ pub enum BitmapType {
     #[strum(serialize = "array")] Array = 3,
 }
 
+/// The shape a sampler reads: a flat map, a cube or a volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SamplerKind {
+    Texture2D,
+    Cube,
+    Volume,
+}
+
 /// Ares `bitmap_group_v2::e_curve_override` — the "curve mode" import selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default,
          num_derive::FromPrimitive, num_derive::ToPrimitive,

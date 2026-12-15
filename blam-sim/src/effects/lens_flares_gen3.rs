@@ -39,7 +39,7 @@ use crate::objects::object_attachments::attached;
 use crate::math::real_math::SMALLEST;
 use crate::math::real_math::dot;
 use crate::math::real_math::unit_by_reciprocal;
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 
 /// A `lens_flare`'s first reflection, the only one H3 draws.
 #[derive(Debug, Clone)]

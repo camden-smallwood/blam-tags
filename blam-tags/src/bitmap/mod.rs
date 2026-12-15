@@ -53,6 +53,7 @@ pub use format::{
     BitmapCurve, BitmapCurveOverride, BitmapDataFlags, BitmapDicerFlags, BitmapDownsampleFilter,
     BitmapDownsampleFlags, BitmapForceFormat, BitmapFormat, BitmapGroupFlags, BitmapMoreFlags,
     BitmapPacker, BitmapSlicer, BitmapSwizzle, BitmapType, BitmapUsage, BitmapUsageFlags,
+    SamplerKind,
 };
 
 use dds::{needs_decode_for_dds, write_dds, write_dds_dx10};

@@ -19,7 +19,6 @@ use crate::math::real_math::cross;
 use crate::math::real_math::dot;
 use crate::math::real_math::nonzero_unit;
 use crate::render::render_quads::AntennaQuad;
-use crate::bitmaps::bitmap_images::SamplerKind;
 
 /// The paths of `object`'s widgets of `group`, in the order its `widgets`
 /// block lists them, empty references left out.

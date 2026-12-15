@@ -26,7 +26,7 @@ use crate::objects::object_attachments::attached;
 use crate::tag_files::tag_fields::argb;
 use crate::math::real_math::UNSET;
 use crate::render::render_quads::AntennaQuad;
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
 pub use spring::AntennaSpring;
 use spring::posed_marker;

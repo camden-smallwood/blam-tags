@@ -25,7 +25,7 @@ use crate::math::real_math::dot;
 use crate::math::real_math::unit_or_unchanged;
 use crate::math::random_math::high16_over_65536;
 use crate::math::random_math::lcg_step;
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 
 /// `k_maximum_leaves_per_system`.
 pub const MOST_LEAVES: usize = 64;

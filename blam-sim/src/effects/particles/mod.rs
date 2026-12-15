@@ -22,7 +22,7 @@ use crate::objects::object_attachments::attached;
 use crate::bitmaps::bitmap_images::Sampler;
 use crate::objects::object_markers::MarkerFrame;
 use crate::math::real_math::{clamped_unit, cross, dot, minus};
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 
 pub mod rules;
 pub use rules::*;

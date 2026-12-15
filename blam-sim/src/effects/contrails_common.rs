@@ -17,7 +17,7 @@ use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
 use crate::bitmaps::bitmap_images::Image;
 use crate::math::real_math::dot;
-use crate::bitmaps::bitmap_images::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 
 /// What a contrail's root `scale flags` scale by its function value (Halo
 /// CE: its density), by name; ranges as their lower bound and delta.

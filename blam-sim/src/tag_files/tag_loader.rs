@@ -28,7 +28,8 @@ use blam_tags::tag_files::tag_groups::tag_group_loading_interceptor::LoadTagFlag
 use blam_tags::tag_files::tag_groups::tag_instances::{LoadScope, TagInstances, error_chain_text};
 use blam_tags::tag_files::{TagFileName, TagFilesBackend, TagFilesError};
 
-use crate::bitmaps::bitmap_images::{Gen3Bitmap, Image, SamplerKind};
+use crate::bitmaps::bitmap_images::{Gen3Bitmap, Image};
+use blam_tags::bitmap::SamplerKind;
 use crate::effects::particles::SpriteShader;
 use crate::game::game_rules::SimRules;
 

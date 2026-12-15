@@ -6,7 +6,7 @@ use crate::objects::object_markers_halo1::CeObjectMarkers;
 use crate::objects::widgets_halo1::lightning::CeLightningQuad;
 use crate::objects::widgets_halo1::CeRandom;
 use crate::objects::widgets_halo1::Image;
-use crate::objects::widgets_halo1::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 use crate::objects::widgets_halo1::ViewFrame;
 use crate::objects::widgets_halo1::argb;
 use crate::objects::widgets_halo1::cross;

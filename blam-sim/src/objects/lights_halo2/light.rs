@@ -16,7 +16,7 @@ use crate::objects::lights_halo2::Dx9Light;
 use crate::objects::lights_halo2::FunctionValues;
 use crate::objects::lights_halo2::H2EffectLight;
 use crate::objects::lights_halo2::Image;
-use crate::objects::lights_halo2::SamplerKind;
+use blam_tags::bitmap::SamplerKind;
 use crate::objects::lights_halo2::UNSET;
 use crate::objects::lights_halo2::attached;
 use crate::objects::lights_halo2::cross;
