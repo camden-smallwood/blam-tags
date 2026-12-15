@@ -296,3 +296,73 @@ pub fn part_draws(
             .get(usize::from(part.material_index))
             .is_some_and(|material| !material.shader_path.trim().is_empty())
 }
+
+/// The gen3 shaders' baked PRT coefficients, beside the model's vertices.
+pub struct Gen3PrtStream;
+
+impl VertexStream for Gen3PrtStream {
+    fn kind(&self) -> VertexStreamKind {
+        VertexStreamKind::Gen3Prt
+    }
+
+    fn present(&self, preview: &LoadedRenderModel) -> bool {
+        preview.gen3.prt.is_some()
+    }
+
+    fn pad(&self, preview: &mut LoadedRenderModel, count: usize) {
+        if let Some(prt) = preview.gen3.prt.as_mut() {
+            prt.pad(count);
+        }
+    }
+
+    /// An attached object's own coefficients where it has them for every
+    /// vertex; else padding.
+    fn append_attached(
+        &self,
+        preview: &mut LoadedRenderModel,
+        attached: &LoadedRenderModel,
+        count: usize,
+    ) {
+        if let Some(prt) = preview.gen3.prt.as_mut() {
+            match attached
+                .gen3
+                .prt
+                .as_ref()
+                .filter(|own| own.vertices.len() == count)
+            {
+                Some(own) => prt.append(own),
+                None => prt.pad(count),
+            }
+        }
+    }
+}
+
+/// The streams the games' models carry beside their vertices, in the order
+/// the slot uploads them.
+pub fn vertex_streams() -> [&'static dyn VertexStream; 3] {
+    [
+        &crate::models::render_models_dx9::H2PrtStream,
+        &Gen3PrtStream,
+        &crate::models::render_models_dx9::DecoratorStream,
+    ]
+}
+
+/// Whether `preview` carries the stream of `kind`.
+pub fn has_vertex_stream(
+    preview: &LoadedRenderModel,
+    kind: VertexStreamKind,
+) -> bool {
+    vertex_streams()
+        .iter()
+        .any(|stream| stream.kind() == kind && stream.present(preview))
+}
+
+/// Keep every stream parallel to `count` added vertices that have none.
+pub fn pad_vertex_streams(
+    preview: &mut LoadedRenderModel,
+    count: usize,
+) {
+    for stream in vertex_streams() {
+        stream.pad(preview, count);
+    }
+}

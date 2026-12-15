@@ -408,3 +408,4 @@ pub mod tag_loader;
 pub mod lazy;
 pub mod extension;
 pub mod tag_options_halo1;
+pub mod object_load;

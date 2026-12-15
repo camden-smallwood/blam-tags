@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use crate::tag_files::tag_fields::read_named_string_exact;
 use blam_tags::{TagFile, TagStruct};
+use crate::models::render_model_markers::{ModelRegionSelection, RenderModelPreviewRegion};
 
 /// A render model's instance placements: pieces the instance mesh draws one
 /// subpart at a time, which a variant chooses by group rather than by region.
@@ -747,4 +748,60 @@ mod tests {
         assert_eq!(likeliest_entry(&entries), Some(&entries[1]));
         assert_eq!(likeliest_entry(&[]), None);
     }
+}
+
+/// The region selection `selected_variant` (`None` = base) gives
+/// `preview`; an attached object's own, when it chooses its instances as it
+/// joins its parent (`render_models_merge::AttachedVariant`).
+pub fn selection_of(
+    preview: &LoadedRenderModel,
+    selected_variant: Option<&ModelVariant>,
+) -> HashMap<String, ModelRegionSelection> {
+    let mut selections = HashMap::new();
+    for region in &preview.regions {
+        let (enabled, permutation) = region_choice(preview, selected_variant, region);
+        selections.insert(
+            region.name.clone(),
+            ModelRegionSelection {
+                enabled,
+                permutation: permutation.to_owned(),
+            },
+        );
+    }
+    selections
+}
+
+/// Whether `region` draws under `selected_variant`, and in which
+/// permutation.
+pub fn region_choice<'a>(
+    preview: &LoadedRenderModel,
+    selected_variant: Option<&'a ModelVariant>,
+    region: &'a RenderModelPreviewRegion,
+) -> (bool, &'a str) {
+    let named = selected_variant.and_then(|variant| variant.regions.get(&region.name));
+    let hidden =
+        selected_variant.is_some_and(|variant| variant.hidden_regions.contains(&region.name));
+    match named {
+        Some(name) if region.permutations.contains(name) => (true, name.as_str()),
+        // The game resolves a name the render model lacks to no permutation.
+        Some(_) => (false, default_permutation_of(region)),
+        None => {
+            let empty = preview.instances.empty_regions.contains(&region.name);
+            (
+                !hidden && !empty && !region.permutations.is_empty(),
+                default_permutation_of(region),
+            )
+        }
+    }
+}
+
+/// The permutation a region draws by default: its first not starting with
+/// `~`, else its first.
+pub fn default_permutation_of(region: &RenderModelPreviewRegion) -> &str {
+    region
+        .permutations
+        .iter()
+        .find(|permutation| !permutation.starts_with('~'))
+        .or(region.permutations.first())
+        .map_or("", String::as_str)
 }

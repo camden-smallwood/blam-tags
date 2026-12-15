@@ -7,4 +7,5 @@ pub mod model_definitions;
 pub mod render_model_definitions_dx9;
 pub mod render_models;
 pub mod render_models_dx9;
+pub mod render_models_merge;
 pub mod model_features;

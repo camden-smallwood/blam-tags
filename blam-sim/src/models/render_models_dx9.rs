@@ -62,3 +62,23 @@ impl VertexStream for DecoratorStream {
         }
     }
 }
+
+/// Halo 2's PRT clusters and weights, beside the model's vertices.
+pub struct H2PrtStream;
+
+impl crate::models::render_models::VertexStream for H2PrtStream {
+    fn kind(&self) -> crate::models::render_models::VertexStreamKind {
+        crate::models::render_models::VertexStreamKind::Dx9Prt
+    }
+
+    fn present(&self, preview: &crate::models::models::LoadedRenderModel) -> bool {
+        preview.h2.prt.is_some()
+    }
+
+    /// Halo 2 lights its PRT clusters model-wide: what is added has none.
+    fn pad(&self, preview: &mut crate::models::models::LoadedRenderModel, count: usize) {
+        if let Some(prt) = preview.h2.prt.as_mut() {
+            prt.pad(count);
+        }
+    }
+}
