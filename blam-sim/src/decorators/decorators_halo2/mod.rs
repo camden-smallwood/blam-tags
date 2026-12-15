@@ -23,6 +23,8 @@
 //! The placement record (`rasterizer_decorator_models_draw` M `0x94AE50`,
 //! 2-h2 §4) is decoded by [`decode_placement`].
 
+pub mod placement;
+
 use blam_tags::TagStruct;
 use blam_tags::tag_files::tag_fields::TagFieldData;
 

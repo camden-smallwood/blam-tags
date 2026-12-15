@@ -6,6 +6,11 @@ pub mod decorator_bake;
 pub mod decorator_build_odst;
 pub mod decorator_bake_reach;
 pub mod decorators_halo2;
+pub mod decorator_tag_definitions;
+pub mod decorator_tag_definitions_halo2;
+pub mod decorator_placement;
+pub mod decorator_placement_reach;
+pub mod decorator_lod_reach;
 pub mod decorator_bake_halo4;
 
 use std::sync::Mutex;
