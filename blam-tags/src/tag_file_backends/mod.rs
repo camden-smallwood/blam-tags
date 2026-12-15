@@ -451,10 +451,11 @@ impl TagFilesBackend for TagSource {
 
     fn tag_file_path(&self, tag: &TagFileName) -> Option<PathBuf> {
         match self {
-            TagSource::LooseFolder { root, .. } => Some(
-                self.loose_tag_file(tag)
-                    .unwrap_or_else(|| crate::paths::resolve_tag_path(root, &tag.name.replace('/', "\\"), &tag.group_name)),
-            ),
+            // The path the name spells, unchecked: asked on every load, so no
+            // disk access; a read finds the file in another letter case.
+            TagSource::LooseFolder { root, .. } => {
+                Some(crate::paths::resolve_tag_path(root, &tag.name.replace('/', "\\"), &tag.group_name))
+            }
             _ => None,
         }
     }
