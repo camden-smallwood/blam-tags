@@ -804,7 +804,7 @@ impl Matrix4 {
     }
 
     /// Transform a point (`M · [p, 1]`).
-    pub(crate) fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
+    pub fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
         let m = &self.m;
         [
             m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
@@ -816,7 +816,7 @@ impl Matrix4 {
     /// Transform a direction by the upper-left 3×3 (`M · [d, 0]`): no
     /// translation, and any scale is kept, so a caller that wants a unit
     /// vector renormalizes.
-    pub(crate) fn transform_dir(&self, d: [f32; 3]) -> [f32; 3] {
+    pub fn transform_dir(&self, d: [f32; 3]) -> [f32; 3] {
         let m = &self.m;
         [
             m[0][0] * d[0] + m[0][1] * d[1] + m[0][2] * d[2],
@@ -1278,29 +1278,29 @@ pub fn half_to_f32(h: u16) -> f32 {
 /// HDR formats have no single correct 8-bit answer; the classic bitmap
 /// decoders and the Campaign Evolved texture decoder share this one so the
 /// two viewers agree.
-pub(crate) fn clamp_unit_to_u8(value: f32) -> u8 {
+pub fn clamp_unit_to_u8(value: f32) -> u8 {
     let clamped = if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) };
     (clamped * 255.0 + 0.5) as u8
 }
 
 /// `[f64; 3]` vector arithmetic for the importers' exact-geometry passes
 /// (convex hulls, collision BSP planes), which work in double precision.
-pub(crate) mod v3 {
-    pub(crate) type V3 = [f64; 3];
+pub mod v3 {
+    pub type V3 = [f64; 3];
 
-    pub(crate) fn sub(a: V3, b: V3) -> V3 {
+    pub fn sub(a: V3, b: V3) -> V3 {
         [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
     }
 
-    pub(crate) fn cross(a: V3, b: V3) -> V3 {
+    pub fn cross(a: V3, b: V3) -> V3 {
         [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
     }
 
-    pub(crate) fn dot(a: V3, b: V3) -> f64 {
+    pub fn dot(a: V3, b: V3) -> f64 {
         a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     }
 
-    pub(crate) fn norm(a: V3) -> f64 {
+    pub fn norm(a: V3) -> f64 {
         dot(a, a).sqrt()
     }
 }

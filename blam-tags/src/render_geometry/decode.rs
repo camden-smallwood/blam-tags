@@ -559,7 +559,7 @@ mod tests {
     /// otherwise pass by forgetting what it was for.
     #[test]
     fn nothing_in_this_module_panics_on_buffer_data() {
-        let scan = crate::panic_scan::assert_module_never_panics("render_geometry", 4);
+        let scan = crate::panic_scan::assert_module_never_panics(env!("CARGO_MANIFEST_DIR"), "render_geometry", 4);
         assert!(scan.marked >= 3, "the scan found {} marked sites; it is probably reading nothing", scan.marked);
     }
 }

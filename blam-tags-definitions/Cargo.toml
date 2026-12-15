@@ -9,7 +9,7 @@ publish = false
 # after Bungie's source, decoded from any game's tag by name.
 
 [dependencies]
-blam-tags = { path = "../blam-tags" }
+blam-tags-core = { path = "../blam-tags-core" }
 blam-tags-derive = { path = "../blam-tags-derive" }
 
 [build-dependencies]

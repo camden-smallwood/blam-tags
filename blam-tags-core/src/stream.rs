@@ -19,7 +19,7 @@ use crate::layout::TagLayout;
 /// signature is passed in by the caller since it determines *which*
 /// stream is being read, not *how* it's shaped.
 #[derive(Debug, Clone)]
-pub(crate) struct TagStream {
+pub struct TagStream {
     /// The `blay` chunk — the schema (structs, blocks, fields, types)
     /// used to interpret `data`.
     ///
@@ -28,10 +28,10 @@ pub(crate) struct TagStream {
     /// rare caller that does change it (the classic reader's per-engine
     /// sizes) goes through [`Arc::make_mut`], which copies it only while it
     /// is shared.
-    pub(crate) layout: Arc<TagLayout>,
+    pub layout: Arc<TagLayout>,
     /// The `bdat` chunk — the root block whose elements are the actual
     /// tag values, shaped by `layout`.
-    pub(crate) data: TagBlockData,
+    pub data: TagBlockData,
 }
 
 impl TagStream {
@@ -41,7 +41,7 @@ impl TagStream {
     ///
     /// `end` is the length of the input: no chunk inside may claim bytes
     /// past it.
-    pub(crate) fn read<R: Seek + Read>(
+    pub fn read<R: Seek + Read>(
         chunk_signature: u32,
         reader: &mut std::io::BufReader<R>,
         endian: Endian,
@@ -101,7 +101,7 @@ impl TagStream {
     /// Build a new stream containing the given layout and a root
     /// block with exactly one zero-filled default element. Used by
     /// `TagFile::new` when creating a tag from a schema.
-    pub(crate) fn new_default(layout: impl Into<Arc<TagLayout>>) -> Self {
+    pub fn new_default(layout: impl Into<Arc<TagLayout>>) -> Self {
         let layout = layout.into();
         let root_block_index = layout.header.tag_group_block_index;
         // MCC tags are written little-endian.
@@ -113,7 +113,7 @@ impl TagStream {
     /// The payload is a `blay` chunk (block layout) followed by a
     /// `bdat` chunk (block data). Both the outer stream chunk and
     /// `blay` have version 0; `bdat` has version 1.
-    pub(crate) fn write(&self, chunk_signature: u32, out: &mut Vec<u8>) -> std::io::Result<()> {
+    pub fn write(&self, chunk_signature: u32, out: &mut Vec<u8>) -> std::io::Result<()> {
         let stream = begin_tag_chunk(out, chunk_signature, 0);
 
         // blay chunk

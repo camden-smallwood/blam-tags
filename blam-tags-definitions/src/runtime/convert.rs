@@ -2,9 +2,9 @@
 //! types of one base (`tag_field_fixup.cpp`): any integer or real to any other,
 //! any color to any color, short bounds to real bounds.
 
-use blam_tags::TagField;
-use blam_tags::fields::TagFieldData;
-use blam_tags::math;
+use blam_tags_core::TagField;
+use blam_tags_core::fields::TagFieldData;
+use blam_tags_core::math;
 
 use super::{DecodeContext, Path, TagDecode, absent, mismatched};
 

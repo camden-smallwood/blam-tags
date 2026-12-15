@@ -15,7 +15,7 @@
 /// Runs of at most eight elements are finished by moving the maximum to
 /// the end (the first maximum wins); longer runs partition around their
 /// middle element, swapped to the front first.
-pub(crate) fn qsort_elements<T>(elements: &mut [T], mut greater: impl FnMut(&T, &T) -> bool) {
+pub fn qsort_elements<T>(elements: &mut [T], mut greater: impl FnMut(&T, &T) -> bool) {
     let n = elements.len();
     if n < 2 {
         return;
@@ -101,7 +101,7 @@ pub(crate) fn qsort_elements<T>(elements: &mut [T], mut greater: impl FnMut(&T, 
 /// only on the keys, so the pairs go through exactly the permutation the
 /// elements would have; but a large element is no longer swapped at each
 /// step, nor its key fetched through it on each comparison.
-pub(crate) fn qsort_elements_by_key<T: Copy, K: Copy>(
+pub fn qsort_elements_by_key<T: Copy, K: Copy>(
     elements: &mut [T],
     key: impl Fn(&T) -> K,
     mut greater: impl FnMut(&K, &K) -> bool,

@@ -7,7 +7,7 @@
 //! copy of the tag; [`postprocess_group`] is a separate step, as tool runs
 //! postprocess after loading and fixup (`tag_groups.cpp`).
 
-use blam_tags::game::GameId;
+use blam_tags_core::game::GameId;
 
 use crate::items::weapon_definitions::WeaponDefinition;
 use crate::runtime::TagGroupValue;

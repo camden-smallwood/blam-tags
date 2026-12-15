@@ -8,10 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
-use blam_tags::TagStruct;
-use blam_tags::classic::read_classic_tag_file;
-use blam_tags::game::GameId;
-use blam_tags::layout::TagLayout;
+use blam_tags_core::TagStruct;
+use blam_tags_core::classic::read_classic_tag_file;
+use blam_tags_core::game::GameId;
+use blam_tags_core::layout::TagLayout;
 use blam_tags_definitions::math::function_definitions::MappingFunctionV0;
 use blam_tags_definitions::runtime::{DecodeContext, Path as FieldPath, TagStructDecode};
 
@@ -74,8 +74,8 @@ fn mapping_function_v0_matches_the_kits_current_blobs() {
                 current += 1;
                 let first = data.element(0).and_then(|e| e.fields().next()).and_then(|f| f.value());
                 let ty = match first {
-                    Some(blam_tags::fields::TagFieldData::CharInteger(v)) => v as u8,
-                    Some(blam_tags::fields::TagFieldData::ByteInteger(v)) => v,
+                    Some(blam_tags_core::fields::TagFieldData::CharInteger(v)) => v as u8,
+                    Some(blam_tags_core::fields::TagFieldData::ByteInteger(v)) => v,
                     _ => return,
                 };
                 let expected = CONSTANTS.get(ty as usize).map(|c| 20 + 8 * *c as usize);

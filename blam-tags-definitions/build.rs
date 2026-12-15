@@ -123,8 +123,8 @@ fn game_variant(g: Game) -> &'static str {
 fn write_groups(out: &mut String, plan: &plan::Plan) {
     out.push_str("/// Decode a tag saved by `source` through its group's type, as `target` holds it;\n");
     out.push_str("/// `None` for a group `target` doesn't have.\n");
-    out.push_str("pub fn decode_group_port(group: &str, source: ::blam_tags::game::GameId, target: ::blam_tags::game::GameId, root: ::blam_tags::TagStruct<'_>) -> ::std::option::Option<(::std::boxed::Box<dyn crate::runtime::TagGroupValue>, crate::runtime::DecodeReport)> {\n");
-    out.push_str("    use crate::runtime::TagStructDecode;\n    use ::blam_tags::game::GameId;\n    match (group, target) {\n");
+    out.push_str("pub fn decode_group_port(group: &str, source: ::blam_tags_core::game::GameId, target: ::blam_tags_core::game::GameId, root: ::blam_tags_core::TagStruct<'_>) -> ::std::option::Option<(::std::boxed::Box<dyn crate::runtime::TagGroupValue>, crate::runtime::DecodeReport)> {\n");
+    out.push_str("    use crate::runtime::TagStructDecode;\n    use ::blam_tags_core::game::GameId;\n    match (group, target) {\n");
     for (name, roots) in &plan.groups {
         let mut by_type: BTreeMap<u32, Vec<Game>> = BTreeMap::new();
         for (g, r) in roots {
@@ -139,7 +139,7 @@ fn write_groups(out: &mut String, plan: &plan::Plan) {
     }
     out.push_str("        _ => None,\n    }\n}\n\n");
     out.push_str("/// Decode a tag's root through its group's type: `None` for a group the game\n/// doesn't have.\n");
-    out.push_str("pub fn decode_group(group: &str, game: ::blam_tags::game::GameId, root: ::blam_tags::TagStruct<'_>) -> ::std::option::Option<(::std::boxed::Box<dyn crate::runtime::TagGroupValue>, crate::runtime::DecodeReport)> {\n    decode_group_port(group, game, game, root)\n}\n");
+    out.push_str("pub fn decode_group(group: &str, game: ::blam_tags_core::game::GameId, root: ::blam_tags_core::TagStruct<'_>) -> ::std::option::Option<(::std::boxed::Box<dyn crate::runtime::TagGroupValue>, crate::runtime::DecodeReport)> {\n    decode_group_port(group, game, game, root)\n}\n");
 }
 
 fn ident(name: &str) -> String {

@@ -18,7 +18,7 @@ use crate::api::TagStruct;
 use crate::io::Endian;
 use crate::TagFile;
 
-use super::{swap_function_definition, BlobFunction};
+use crate::tag_function::{swap_function_definition, BlobFunction};
 
 fn digest(bytes: Option<&[u8]>) -> String {
     match bytes {
@@ -33,7 +33,7 @@ fn digest(bytes: Option<&[u8]>) -> String {
 
 /// The blob in big-endian order, as the codec writes it.
 fn to_big_endian(data: &[u8]) -> Option<Vec<u8>> {
-    super::convert_function_definition(data, Endian::Le, Endian::Be)
+    crate::tag_function::convert_function_definition(data, Endian::Le, Endian::Be)
 }
 
 /// `bytes` with every byte the layout leaves unused set to zero: the header's
@@ -41,7 +41,7 @@ fn to_big_endian(data: &[u8]) -> Option<Vec<u8>> {
 /// compact and every editor struct), and the three after a multi_part part's
 /// type. What a writer that does not keep them would have written.
 fn without_padding(bytes: &[u8]) -> Vec<u8> {
-    use super::FunctionType;
+    use crate::tag_function::FunctionType;
     let mut out = bytes.to_vec();
     if out.len() < 32 {
         return out;

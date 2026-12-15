@@ -96,7 +96,7 @@ impl ClassicEngine {
     }
 
     /// Any of the four Halo 2 variants (i.e. not Halo CE).
-    pub(crate) fn is_halo2(self) -> bool {
+    pub fn is_halo2(self) -> bool {
         !matches!(self, ClassicEngine::HaloCe)
     }
 

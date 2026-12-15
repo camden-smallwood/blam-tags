@@ -194,28 +194,28 @@ pub struct TagFile {
     pub endian: Endian,
     /// The `tag!` stream — carries the tag's main payload. Access
     /// the root via [`TagFile::root`] / [`TagFile::root_mut`].
-    pub(crate) tag_stream: TagStream,
+    pub tag_stream: TagStream,
     /// The optional `want` stream — lists tag dependencies resolved at
     /// build time. Access via [`TagFile::dependency_list`] /
     /// [`TagFile::dependency_list_mut`].
-    pub(crate) dependency_list_stream: Option<TagStream>,
+    pub dependency_list_stream: Option<TagStream>,
     /// The optional `info` stream — import / source metadata. Access
     /// via [`TagFile::import_info`] / [`TagFile::import_info_mut`].
-    pub(crate) import_info_stream: Option<TagStream>,
+    pub import_info_stream: Option<TagStream>,
     /// The optional `assd` stream — asset depot storage (tag-editor
     /// icon pixel data). Zero presence in the observed H3/Reach
     /// corpus, but ManagedBlam registers a schema for it so we
     /// round-trip it faithfully when it does appear.
-    pub(crate) asset_depot_storage_stream: Option<TagStream>,
+    pub asset_depot_storage_stream: Option<TagStream>,
     /// Whether this tag was read out of a monolithic tag build
     /// ([`crate::monolithic::MonolithicCache::read_tag`]). Such a tag's path
     /// names an entry in the build, not a file, and the build has no writer,
     /// so [`TagFile::unsaveable_reason`] refuses to save it anywhere.
-    pub(crate) from_monolithic_build: bool,
+    pub from_monolithic_build: bool,
     /// Problems found while reading that did not stop the tag from loading,
     /// in plain sentences — e.g. a monolithic build's mesh whose GPU buffers
     /// would not decode into author geometry. See [`TagFile::read_warnings`].
-    pub(crate) read_warnings: Vec<String>,
+    pub read_warnings: Vec<String>,
 }
 
 impl TagFile {
@@ -292,7 +292,7 @@ impl TagFile {
     /// with no optional streams. Used by the classic (Halo CE / H2)
     /// reader in [`crate::classic`], which synthesizes the layout from a
     /// JSON def rather than an embedded `blay` chunk.
-    pub(crate) fn from_parts(
+    pub fn from_parts(
         header: TagFileHeader,
         container: TagContainer,
         endian: Endian,

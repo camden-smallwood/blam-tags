@@ -418,18 +418,18 @@ impl TagLayout {
 /// one metadata read per file and parses nothing. A changed `parent_tag` is
 /// an edit to a file already on the list, so it is caught as well.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DefinitionStamp(Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)>);
+pub struct DefinitionStamp(Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)>);
 
 impl DefinitionStamp {
     /// Whether every stamped file still has the size and modification time
     /// it had when the stamp was taken.
-    pub(crate) fn is_current(&self) -> bool {
+    pub fn is_current(&self) -> bool {
         self.0.iter().all(|(path, stamp)| file_stamp(path) == *stamp)
     }
 }
 
 /// One file's size and modification time, or `None` when it cannot be read.
-pub(crate) fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+pub fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.len(), metadata.modified().ok()?))
 }
@@ -439,7 +439,7 @@ pub(crate) fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
 /// ancestors: the build reads all of them (`merge_parent_schemas`,
 /// `fold_template_bases`, `tmpl_expansion_size`), so an edit to any one has to
 /// make a cached layout stale.
-pub(crate) fn definition_stamp(path: &Path) -> DefinitionStamp {
+pub fn definition_stamp(path: &Path) -> DefinitionStamp {
     let mut files = vec![path.to_path_buf()];
     files.extend(path.parent().map(|dir| dir.join("_meta.json")));
     let ancestors = ancestor_definitions(path);
@@ -475,7 +475,7 @@ pub(crate) fn definition_stamp(path: &Path) -> DefinitionStamp {
 /// JSON: `parent_tag` is looked up in the `_meta.json` beside it, and so on up
 /// the chain. A missing or unparseable link ends the walk, the same posture as
 /// [`merge_parent_schemas`].
-pub(crate) fn ancestor_definitions(path: &Path) -> Vec<(std::path::PathBuf, serde_json::Value)> {
+pub fn ancestor_definitions(path: &Path) -> Vec<(std::path::PathBuf, serde_json::Value)> {
     use serde_json::Value;
     let Some(dir) = path.parent() else { return Vec::new() };
     let Ok(meta_bytes) = std::fs::read(dir.join("_meta.json")) else { return Vec::new() };
@@ -2495,7 +2495,7 @@ mod tests {
         let ours = &ours[IDENTIFIER_END..];
 
         let mut compared = 0usize;
-        for path in crate::convert::walk_files(&tags) {
+        for path in crate::fs::walk_files(&tags, &crate::fs::WalkOptions::default()) {
             if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("prefab")) {
                 continue;
             }

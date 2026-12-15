@@ -102,6 +102,6 @@ mod never_panics_on_data {
     /// the process; a site data cannot reach carries a `data-invariant:` note.
     #[test]
     fn nothing_in_this_module_panics_on_data() {
-        crate::panic_scan::assert_module_never_panics("render_method", 6);
+        crate::panic_scan::assert_module_never_panics(env!("CARGO_MANIFEST_DIR"), "render_method", 6);
     }
 }

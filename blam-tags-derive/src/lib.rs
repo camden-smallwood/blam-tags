@@ -77,7 +77,7 @@ fn game_variant(g: Game) -> Ident {
 
 fn games_pattern(mask: GameMask) -> Tokens {
     let games = mask.games().map(game_variant);
-    quote! { #(::blam_tags::game::GameId::#games)|* }
+    quote! { #(::blam_tags_core::game::GameId::#games)|* }
 }
 
 fn type_path(module: &[String], name: &str) -> Tokens {
@@ -247,7 +247,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         let names_arm = |b: &(Game, Vec<String>, Vec<String>, u32)| {
             let g = game_variant(b.0);
             let names = &b.1;
-            quote! { ::blam_tags::game::GameId::#g => &[#(#names),*], }
+            quote! { ::blam_tags_core::game::GameId::#g => &[#(#names),*], }
         };
         let source_arms: Vec<Tokens> = bindings.iter().map(names_arm).collect();
         let game_arms: Vec<Tokens> = bindings.iter().map(names_arm).collect();
@@ -257,7 +257,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
                 let g = game_variant(b.0);
                 let types = &b.2;
                 let member = b.3;
-                quote! { ::blam_tags::game::GameId::#g => (&[#(#types),*], #member), }
+                quote! { ::blam_tags_core::game::GameId::#g => (&[#(#types),*], #member), }
             })
             .collect();
         let (fallback_names, fallback_types, fallback_member) = match &fallback {
@@ -294,7 +294,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
             .map(|b| {
                 let g = game_variant(b.0);
                 let member = b.3;
-                quote! { ::blam_tags::game::GameId::#g => #member, }
+                quote! { ::blam_tags_core::game::GameId::#g => #member, }
             })
             .collect();
         // Only what the target game's shape has: a field only some games have
@@ -343,7 +343,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         let doc = format!("A Halo 2 `{name}` exactly as saved: at its current version or one of its old ones.");
         (
             quote! {
-                if ::std::matches!(cx.game, ::blam_tags::game::GameId::Halo2) {
+                if ::std::matches!(cx.game, ::blam_tags_core::game::GameId::Halo2) {
                     if let ::std::option::Option::Some(version) = crate::runtime::struct_version(s.name()) {
                         match version { #(#arms)* _ => {} }
                     }
@@ -355,7 +355,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #vis enum #versioned_name { #(#variants)* Current(#name), }
 
                 impl #versioned_name {
-                    pub fn decode(s: ::blam_tags::TagStruct<'_>, path: &crate::runtime::Path<'_>, cx: &mut crate::runtime::DecodeContext) -> Self {
+                    pub fn decode(s: ::blam_tags_core::TagStruct<'_>, path: &crate::runtime::Path<'_>, cx: &mut crate::runtime::DecodeContext) -> Self {
                         match crate::runtime::struct_version(s.name()) {
                             #(#decodes)*
                             _ => Self::Current(<#name as crate::runtime::TagStructDecode>::decode_struct(s, path, cx)),
@@ -374,7 +374,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         #versioned
 
         impl crate::runtime::TagStructDecode for #name {
-            fn decode_struct(s: ::blam_tags::TagStruct<'_>, path: &crate::runtime::Path<'_>, cx: &mut crate::runtime::DecodeContext) -> Self {
+            fn decode_struct(s: ::blam_tags_core::TagStruct<'_>, path: &crate::runtime::Path<'_>, cx: &mut crate::runtime::DecodeContext) -> Self {
                 #upgrade
                 let map = crate::runtime::FieldMap::new::<Self>(s, cx);
                 let value = <Self as crate::runtime::TagStructDecode>::decode_fields(&map, path, cx);
@@ -388,7 +388,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
 
         impl crate::runtime::TagStructEncode for #name {
-            fn encode_fields(&self, s: &mut ::blam_tags::TagStructMut<'_>, slots: &crate::runtime::FieldSlots, path: &str, cx: &mut crate::runtime::EncodeContext) {
+            fn encode_fields(&self, s: &mut ::blam_tags_core::TagStructMut<'_>, slots: &crate::runtime::FieldSlots, path: &str, cx: &mut crate::runtime::EncodeContext) {
                 #(#encodes)*
             }
         }

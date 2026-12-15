@@ -11,7 +11,7 @@
 //! authored one: where tool rewrites one in place (Halo CE's projectile
 //! velocities ÷ 30), the simulation converts at its tick rate instead.
 
-use blam_tags::{TagField, TagFieldMut};
+use blam_tags_core::{TagField, TagFieldMut};
 
 use super::{DecodeContext, EncodeContext, Path, TagDecode, TagEncode};
 

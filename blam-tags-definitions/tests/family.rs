@@ -11,10 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use blam_tags::TagFile;
-use blam_tags::classic::{ClassicEngine, read_classic_tag_file};
-use blam_tags::game::GameId;
-use blam_tags::layout::TagLayout;
+use blam_tags_core::TagFile;
+use blam_tags_core::classic::{ClassicEngine, read_classic_tag_file};
+use blam_tags_core::game::GameId;
+use blam_tags_core::layout::TagLayout;
 
 /// `(env, game, definitions folder, classic engine)`.
 type Kit = (&'static str, GameId, &'static str, Option<ClassicEngine>);

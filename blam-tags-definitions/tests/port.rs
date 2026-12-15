@@ -10,10 +10,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use blam_tags::TagFile;
-use blam_tags::classic::read_classic_tag_file;
-use blam_tags::game::GameId;
-use blam_tags::layout::TagLayout;
+use blam_tags_core::TagFile;
+use blam_tags_core::classic::read_classic_tag_file;
+use blam_tags_core::game::GameId;
+use blam_tags_core::layout::TagLayout;
 use blam_tags_definitions::items::weapon_definitions::WeaponDefinition;
 use blam_tags_definitions::runtime::{TagStructDecode, TagStructEncode};
 

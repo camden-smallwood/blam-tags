@@ -1582,7 +1582,7 @@ impl<'a> TagFlag<'a> {
 /// elements. Child `Block`s are left empty; their own elements get the same
 /// treatment as they are added. All six block-index variants (char/short/long,
 /// plain and custom) are covered, each written at its own width.
-pub(crate) fn default_new_element_fields(mut element: TagStructMut<'_>) {
+pub fn default_new_element_fields(mut element: TagStructMut<'_>) {
     element.for_each_field_mut(|mut field| match field.as_ref().field_type() {
         TagFieldType::TagReference => {
             let offset = field.struct_data.field_offset(field.layout, field.field_index);

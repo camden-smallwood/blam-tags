@@ -21,7 +21,7 @@ pub(crate) const PREALLOC_CAP: usize = 4096;
 /// How many elements to reserve for a count read from the data: the count,
 /// up to [`PREALLOC_CAP`].
 #[inline]
-pub(crate) fn prealloc(count: usize) -> usize {
+pub fn prealloc(count: usize) -> usize {
     count.min(PREALLOC_CAP)
 }
 
@@ -29,7 +29,7 @@ pub(crate) fn prealloc(count: usize) -> usize {
 /// `remaining` bytes: a negative count, or one whose bytes run past what is
 /// left, is out of bounds (reported as that many bytes at offset 0 of the
 /// remainder).
-pub(crate) fn count_within(count: i64, stride: usize, remaining: usize) -> Result<usize, OutOfBounds> {
+pub fn count_within(count: i64, stride: usize, remaining: usize) -> Result<usize, OutOfBounds> {
     let out_of_bounds = |size| OutOfBounds { offset: 0, size, length: remaining };
     let Ok(count) = usize::try_from(count) else {
         return Err(out_of_bounds(usize::MAX));
@@ -47,20 +47,20 @@ pub(crate) fn count_within(count: i64, stride: usize, remaining: usize) -> Resul
 /// is refused, so a cyclic or crafted input ends in an error rather than a
 /// stack overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Depth {
+pub struct Depth {
     left: u32,
     limit: u32,
 }
 
 impl Depth {
     /// The top of a walk that may nest `limit` levels deep.
-    pub(crate) const fn new(limit: u32) -> Self {
+    pub const fn new(limit: u32) -> Self {
         Self { left: limit, limit }
     }
 
     /// One level deeper into `what`, or [`TooDeep`] past the limit.
     #[inline]
-    pub(crate) fn enter(self, what: &'static str) -> Result<Self, TooDeep> {
+    pub fn enter(self, what: &'static str) -> Result<Self, TooDeep> {
         match self.left.checked_sub(1) {
             Some(left) => Ok(Self { left, ..self }),
             None => Err(TooDeep { what, limit: self.limit }),
@@ -70,14 +70,14 @@ impl Depth {
     /// How many levels below the top of the walk this is. Only the iostore
     /// block dump reads it (and the tests).
     #[cfg(any(feature = "iostore", test))]
-    pub(crate) fn level(self) -> u32 {
+    pub fn level(self) -> u32 {
         self.limit - self.left
     }
 }
 
 /// A recursive read that went past its [`Depth`] limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TooDeep {
+pub struct TooDeep {
     /// What was nesting.
     pub what: &'static str,
     /// How many levels it may nest.
@@ -97,6 +97,11 @@ impl From<TooDeep> for TagReadError {
         TagReadError::NestingTooDeep { limit: error.limit }
     }
 }
+
+/// How many deep the chunk walkers follow container chunks. Real caches nest
+/// them a few deep; each level costs only a 12-byte header, so without a limit
+/// a crafted file nests them until the stack overflows.
+pub const MAX_CHUNK_NESTING: u32 = 16;
 
 #[cfg(test)]
 mod tests {
@@ -132,8 +137,3 @@ mod tests {
         ));
     }
 }
-
-/// How many deep the chunk walkers follow container chunks. Real caches nest
-/// them a few deep; each level costs only a 12-byte header, so without a limit
-/// a crafted file nests them until the stack overflows.
-pub const MAX_CHUNK_NESTING: u32 = 16;

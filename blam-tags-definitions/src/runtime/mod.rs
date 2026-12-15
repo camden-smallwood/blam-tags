@@ -28,9 +28,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use blam_tags::fields::TagFieldType;
-use blam_tags::game::GameId;
-use blam_tags::{TagField, TagStruct};
+use blam_tags_core::fields::TagFieldType;
+use blam_tags_core::game::GameId;
+use blam_tags_core::{TagField, TagStruct};
 
 /// What the generated modules import: only the macros, so a Bungie type
 /// named like a runtime type (`tag_block_index`) can't shadow it — generated

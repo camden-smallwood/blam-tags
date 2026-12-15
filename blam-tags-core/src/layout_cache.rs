@@ -204,7 +204,7 @@ pub(crate) fn read_layout_shared<R: Seek + Read>(
 /// a struct on its first lookup and kept with the layout. A copy of the
 /// layout starts with none, since a copy may be changed.
 #[derive(Default)]
-pub(crate) struct NameIndex {
+pub struct NameIndex {
     structs: OnceLock<Box<[OnceLock<Names>]>>,
 }
 
@@ -437,16 +437,34 @@ mod tests {
 
         let Some(h4) = crate::test_kits::kit_tags("BLAM_TEST_H4EK") else { return };
         let model = TagFile::read(h4.join("objects/vehicles/human/storm_warthog/storm_warthog.render_model")).expect("the warthog reads");
-        let meshes = |indexed: bool| {
+        // Every field of the model looked up by its own name, the lookup a
+        // concept reader makes for each field it reads.
+        fn by_name(s: &crate::TagStruct<'_>, out: &mut String) {
+            use std::fmt::Write as _;
+            for field in s.fields() {
+                let named = s.field(field.name()).expect("a field found by its own name");
+                writeln!(out, "{:?}", named.value()).expect("a String takes the write");
+                if let Some(child) = named.as_struct() {
+                    by_name(&child, out);
+                }
+                if let Some(block) = named.as_block() {
+                    for element in block.iter() {
+                        by_name(&element, out);
+                    }
+                }
+            }
+        }
+        let lookups = |indexed: bool| {
             set_field_name_index(indexed);
             let start = std::time::Instant::now();
-            let meshes = crate::render_model::RenderModel::derive_render_meshes(&model).expect("meshes");
-            (start.elapsed(), format!("{meshes:?}"))
+            let mut out = String::new();
+            by_name(&model.root(), &mut out);
+            (start.elapsed(), out)
         };
-        let (walked, by_walk) = meshes(false);
-        let (indexed, by_index) = meshes(true);
-        assert_eq!(by_walk, by_index, "the same meshes");
-        println!("storm_warthog meshes: lookups by walk {walked:?}, by index {indexed:?}");
+        let (walked, by_walk) = lookups(false);
+        let (indexed, by_index) = lookups(true);
+        assert_eq!(by_walk, by_index, "the same fields");
+        println!("storm_warthog by-name lookups: by walk {walked:?}, by index {indexed:?}");
     }
 }
 

@@ -598,7 +598,7 @@ pub fn field_key(name: &str) -> String {
 }
 
 /// [`field_key`] the long way, through the field-path parser.
-pub(crate) fn field_key_round_trip(name: &str) -> String {
+pub fn field_key_round_trip(name: &str) -> String {
     crate::field_path::TagFieldPath::parse(name)
         .strip_node_indices()
         .to_string()

@@ -7,7 +7,7 @@ use super::Endian;
 /// `offset` in data `length` bytes long. A size or offset too large to add
 /// up is past the end too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OutOfBounds {
+pub struct OutOfBounds {
     pub offset: usize,
     pub size: usize,
     pub length: usize,
@@ -43,32 +43,32 @@ pub(crate) fn range(offset: usize, size: usize, length: usize) -> Result<std::op
 
 /// Where a table of `count` entries of `stride` bytes at `start` ends, if
 /// it lies within `length` bytes.
-pub(crate) fn table_end(start: usize, count: usize, stride: usize, length: usize) -> Result<usize, OutOfBounds> {
+pub fn table_end(start: usize, count: usize, stride: usize, length: usize) -> Result<usize, OutOfBounds> {
     Ok(range(start, count.saturating_mul(stride), length)?.end)
 }
 
 /// The `size` bytes at `offset` in `data`.
 #[inline]
-pub(crate) fn bytes(data: &[u8], offset: usize, size: usize) -> Result<&[u8], OutOfBounds> {
+pub fn bytes(data: &[u8], offset: usize, size: usize) -> Result<&[u8], OutOfBounds> {
     Ok(&data[range(offset, size, data.len())?])
 }
 
 /// The byte at `offset` in `data`.
 #[inline]
-pub(crate) fn u8_at(data: &[u8], offset: usize) -> Result<u8, OutOfBounds> {
+pub fn u8_at(data: &[u8], offset: usize) -> Result<u8, OutOfBounds> {
     data.get(offset).copied().ok_or(OutOfBounds { offset, size: 1, length: data.len() })
 }
 
 /// The `N` bytes at `offset` in `data`.
 #[inline]
-pub(crate) fn bytes_at<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], OutOfBounds> {
+pub fn bytes_at<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], OutOfBounds> {
     let bytes = &data[range(offset, N, data.len())?];
     Ok(bytes.try_into().expect("range is N bytes long"))
 }
 
 /// The `u16` at `offset` in `data`, in `endian`.
 #[inline]
-pub(crate) fn u16_at(data: &[u8], offset: usize, endian: Endian) -> Result<u16, OutOfBounds> {
+pub fn u16_at(data: &[u8], offset: usize, endian: Endian) -> Result<u16, OutOfBounds> {
     let bytes = bytes_at(data, offset)?;
     Ok(match endian {
         Endian::Le => u16::from_le_bytes(bytes),
@@ -78,13 +78,13 @@ pub(crate) fn u16_at(data: &[u8], offset: usize, endian: Endian) -> Result<u16, 
 
 /// The `i16` at `offset` in `data`, in `endian`.
 #[inline]
-pub(crate) fn i16_at(data: &[u8], offset: usize, endian: Endian) -> Result<i16, OutOfBounds> {
+pub fn i16_at(data: &[u8], offset: usize, endian: Endian) -> Result<i16, OutOfBounds> {
     Ok(u16_at(data, offset, endian)? as i16)
 }
 
 /// The `u32` at `offset` in `data`, in `endian`.
 #[inline]
-pub(crate) fn u32_at(data: &[u8], offset: usize, endian: Endian) -> Result<u32, OutOfBounds> {
+pub fn u32_at(data: &[u8], offset: usize, endian: Endian) -> Result<u32, OutOfBounds> {
     let bytes = bytes_at(data, offset)?;
     Ok(match endian {
         Endian::Le => u32::from_le_bytes(bytes),
@@ -94,19 +94,19 @@ pub(crate) fn u32_at(data: &[u8], offset: usize, endian: Endian) -> Result<u32, 
 
 /// The `i32` at `offset` in `data`, in `endian`.
 #[inline]
-pub(crate) fn i32_at(data: &[u8], offset: usize, endian: Endian) -> Result<i32, OutOfBounds> {
+pub fn i32_at(data: &[u8], offset: usize, endian: Endian) -> Result<i32, OutOfBounds> {
     Ok(u32_at(data, offset, endian)? as i32)
 }
 
 /// The `f32` at `offset` in `data`, in `endian`.
 #[inline]
-pub(crate) fn f32_at(data: &[u8], offset: usize, endian: Endian) -> Result<f32, OutOfBounds> {
+pub fn f32_at(data: &[u8], offset: usize, endian: Endian) -> Result<f32, OutOfBounds> {
     Ok(f32::from_bits(u32_at(data, offset, endian)?))
 }
 
 /// The `u64` at `offset` in `data`, in `endian`.
 #[inline]
-pub(crate) fn u64_at(data: &[u8], offset: usize, endian: Endian) -> Result<u64, OutOfBounds> {
+pub fn u64_at(data: &[u8], offset: usize, endian: Endian) -> Result<u64, OutOfBounds> {
     let bytes = bytes_at(data, offset)?;
     Ok(match endian {
         Endian::Le => u64::from_le_bytes(bytes),
@@ -146,7 +146,7 @@ pub(crate) fn put_u64(data: &mut [u8], offset: usize, value: u64, endian: Endian
 /// page decoder, which fetches whole dwords at a page's last bytes. Use
 /// [`bytes_at`] everywhere a short read is an error.
 #[inline]
-pub(crate) fn bytes_at_zero_filled<const N: usize>(data: &[u8], offset: usize) -> [u8; N] {
+pub fn bytes_at_zero_filled<const N: usize>(data: &[u8], offset: usize) -> [u8; N] {
     let mut bytes = [0u8; N];
     if let Some(tail) = data.get(offset..) {
         let len = tail.len().min(N);
@@ -160,7 +160,7 @@ pub(crate) fn bytes_at_zero_filled<const N: usize>(data: &[u8], offset: usize) -
 /// runs past the end is [`OutOfBounds`] and leaves the position where it
 /// was.
 #[derive(Debug, Clone)]
-pub(crate) struct Cursor<'a> {
+pub struct Cursor<'a> {
     data: &'a [u8],
     at: usize,
     endian: Endian,
@@ -168,48 +168,48 @@ pub(crate) struct Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     /// A cursor at `at` in `data`, reading scalars in `endian`.
-    pub(crate) fn new(data: &'a [u8], at: usize, endian: Endian) -> Self {
+    pub fn new(data: &'a [u8], at: usize, endian: Endian) -> Self {
         Self { data, at, endian }
     }
 
     /// The whole buffer the cursor reads, for a decoder that takes a
     /// slice and an offset.
-    pub(crate) fn data(&self) -> &'a [u8] {
+    pub fn data(&self) -> &'a [u8] {
         self.data
     }
 
     /// Where the next read starts.
-    pub(crate) fn position(&self) -> usize {
+    pub fn position(&self) -> usize {
         self.at
     }
 
     /// How many bytes are left after the position.
-    pub(crate) fn remaining(&self) -> usize {
+    pub fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.at)
     }
 
     /// The next `size` bytes.
     #[inline]
-    pub(crate) fn take(&mut self, size: usize) -> Result<&'a [u8], OutOfBounds> {
+    pub fn take(&mut self, size: usize) -> Result<&'a [u8], OutOfBounds> {
         let range = range(self.at, size, self.data.len())?;
         self.at = range.end;
         Ok(&self.data[range])
     }
 
     /// The next `count` entries of `stride` bytes, as one run.
-    pub(crate) fn take_table(&mut self, count: usize, stride: usize) -> Result<&'a [u8], OutOfBounds> {
+    pub fn take_table(&mut self, count: usize, stride: usize) -> Result<&'a [u8], OutOfBounds> {
         let end = table_end(self.at, count, stride, self.data.len())?;
         self.take(end - self.at)
     }
 
     /// Steps over the next `size` bytes.
-    pub(crate) fn skip(&mut self, size: usize) -> Result<(), OutOfBounds> {
+    pub fn skip(&mut self, size: usize) -> Result<(), OutOfBounds> {
         self.take(size).map(drop)
     }
 
     /// The next `N` bytes.
     #[inline]
-    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], OutOfBounds> {
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N], OutOfBounds> {
         let bytes = bytes_at(self.data, self.at)?;
         self.at += N;
         Ok(bytes)
@@ -217,13 +217,13 @@ impl<'a> Cursor<'a> {
 
     /// The next byte.
     #[inline]
-    pub(crate) fn u8(&mut self) -> Result<u8, OutOfBounds> {
+    pub fn u8(&mut self) -> Result<u8, OutOfBounds> {
         Ok(self.array::<1>()?[0])
     }
 
     /// The next `u16`.
     #[inline]
-    pub(crate) fn u16(&mut self) -> Result<u16, OutOfBounds> {
+    pub fn u16(&mut self) -> Result<u16, OutOfBounds> {
         let value = u16_at(self.data, self.at, self.endian)?;
         self.at += 2;
         Ok(value)
@@ -231,13 +231,13 @@ impl<'a> Cursor<'a> {
 
     /// The next `i16`.
     #[inline]
-    pub(crate) fn i16(&mut self) -> Result<i16, OutOfBounds> {
+    pub fn i16(&mut self) -> Result<i16, OutOfBounds> {
         Ok(self.u16()? as i16)
     }
 
     /// The next `u32`.
     #[inline]
-    pub(crate) fn u32(&mut self) -> Result<u32, OutOfBounds> {
+    pub fn u32(&mut self) -> Result<u32, OutOfBounds> {
         let value = u32_at(self.data, self.at, self.endian)?;
         self.at += 4;
         Ok(value)
@@ -245,19 +245,19 @@ impl<'a> Cursor<'a> {
 
     /// The next `i32`.
     #[inline]
-    pub(crate) fn i32(&mut self) -> Result<i32, OutOfBounds> {
+    pub fn i32(&mut self) -> Result<i32, OutOfBounds> {
         Ok(self.u32()? as i32)
     }
 
     /// The next `f32`.
     #[inline]
-    pub(crate) fn f32(&mut self) -> Result<f32, OutOfBounds> {
+    pub fn f32(&mut self) -> Result<f32, OutOfBounds> {
         Ok(f32::from_bits(self.u32()?))
     }
 
     /// The next `u64`.
     #[inline]
-    pub(crate) fn u64(&mut self) -> Result<u64, OutOfBounds> {
+    pub fn u64(&mut self) -> Result<u64, OutOfBounds> {
         let value = u64_at(self.data, self.at, self.endian)?;
         self.at += 8;
         Ok(value)
@@ -265,12 +265,12 @@ impl<'a> Cursor<'a> {
 
     /// The next `f64`.
     #[inline]
-    pub(crate) fn f64(&mut self) -> Result<f64, OutOfBounds> {
+    pub fn f64(&mut self) -> Result<f64, OutOfBounds> {
         Ok(f64::from_bits(self.u64()?))
     }
 
     /// The `i32` `offset` bytes past the position, without moving it.
-    pub(crate) fn peek_i32(&self, offset: usize) -> Result<i32, OutOfBounds> {
+    pub fn peek_i32(&self, offset: usize) -> Result<i32, OutOfBounds> {
         let at = self.at.checked_add(offset).ok_or(OutOfBounds {
             offset: usize::MAX,
             size: 4,

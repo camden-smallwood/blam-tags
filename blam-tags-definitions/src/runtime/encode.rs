@@ -6,9 +6,9 @@
 
 use std::collections::HashMap;
 
-use blam_tags::fields::{StringIdData, TagFieldData, TagFieldType, TagReferenceData};
-use blam_tags::game::GameId;
-use blam_tags::{TagFieldMut, TagStructMut};
+use blam_tags_core::fields::{StringIdData, TagFieldData, TagFieldType, TagReferenceData};
+use blam_tags_core::game::GameId;
+use blam_tags_core::{TagFieldMut, TagStructMut};
 
 use super::{EnumStorage, FlagStorage, Opaque, StringId, TagBlockIndex, TagData, TagEnum, TagFlags, TagOptionList, TagReference, fold, join_path};
 
@@ -384,7 +384,7 @@ macro_rules! math_encode {
         }
     )*};
 }
-use blam_tags::math;
+use blam_tags_core::math;
 math_encode!(
     math::Point2d => Point2d,
     math::Rectangle2d => Rectangle2d,

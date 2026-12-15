@@ -25,47 +25,47 @@ use crate::xsync::XSyncState;
 /// structures + leaf sub-chunks); its *bytes* live in the enclosing
 /// [`TagBlockData::raw_data`] at an offset determined by path descent.
 #[derive(Debug, Clone)]
-pub(crate) struct TagStructData {
+pub struct TagStructData {
     /// Index into [`TagLayout::struct_layouts`].
-    pub(crate) struct_index: u32,
+    pub struct_index: u32,
     /// Classic **Halo 2** only: the block-style header that precedes a
     /// tag'd inline struct's fields on disk (e.g. `MAPP`). `None` for MCC,
     /// Halo CE, and untagged H2 structs. Preserved verbatim for byte-exact
     /// write. Boxed so the struct holds one pointer for what almost no
     /// struct has.
-    pub(crate) classic_struct_header: Option<Box<ClassicStructHeader>>,
+    pub classic_struct_header: Option<Box<ClassicStructHeader>>,
     /// Sub-chunks emitted inside this struct's `tgst` chunk, in
     /// emission order. Only populated for fields whose type needs a
     /// sub-chunk. The tgst chunk itself has no raw bytes of its
     /// own — the parent block's `raw_data` carries them. A boxed slice:
     /// the list is built whole and almost never grows afterwards (see
     /// [`Self::push_sub_chunk`]).
-    pub(crate) sub_chunks: Box<[TagSubChunkEntry]>,
+    pub sub_chunks: Box<[TagSubChunkEntry]>,
 }
 
 /// A classic Halo 2 inline struct's on-disk header, held inline: 16 bytes
 /// (4cc, version, count, size), or 12 in the legacy layout whose version is
 /// an `i16`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ClassicStructHeader {
+pub struct ClassicStructHeader {
     bytes: [u8; ClassicStructHeader::MAX_LEN],
     len: u8,
 }
 
 impl ClassicStructHeader {
     /// The longest header either layout writes.
-    pub(crate) const MAX_LEN: usize = 16;
+    pub const MAX_LEN: usize = 16;
 
     /// The header of `bytes`, or `None` when they are longer than any
     /// header layout.
-    pub(crate) fn new(bytes: &[u8]) -> Option<Self> {
+    pub fn new(bytes: &[u8]) -> Option<Self> {
         let mut header = Self { bytes: [0; Self::MAX_LEN], len: u8::try_from(bytes.len()).ok()? };
         header.bytes.get_mut(..bytes.len())?.copy_from_slice(bytes);
         Some(header)
     }
 
     /// The header's bytes, as they stand on disk.
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         self.bytes.get(..usize::from(self.len)).unwrap_or(&self.bytes)
     }
 }
@@ -74,15 +74,15 @@ impl ClassicStructHeader {
 /// layout field index with the entry's typed payload so the writer
 /// can re-emit each child chunk in its original position.
 #[derive(Debug, Clone)]
-pub(crate) struct TagSubChunkEntry {
+pub struct TagSubChunkEntry {
     /// Index into [`TagLayout::fields`] for the owning field, or
     /// `None` for empty placeholder `tgst` chunks that don't
     /// correspond to any layout field. See
     /// [`TagSubChunkContent::EmptyPlaceholder`].
-    pub(crate) field_index: Option<u32>,
+    pub field_index: Option<u32>,
     /// Typed payload for this entry (struct / block / array / leaf
     /// chunk / resource / placeholder).
-    pub(crate) content: TagSubChunkContent,
+    pub content: TagSubChunkContent,
 }
 
 /// Per-shape payload for a `tgst` sub-chunk entry. The variant
@@ -93,7 +93,7 @@ pub(crate) struct TagSubChunkEntry {
 /// boxed: a block, an array's elements and a resource each cost a pointer
 /// here rather than their whole size in every entry.
 #[derive(Debug, Clone)]
-pub(crate) enum TagSubChunkContent {
+pub enum TagSubChunkContent {
     /// Nested struct field. Its raw bytes live in the enclosing
     /// block's `raw_data` at the field's offset within the containing
     /// struct.
@@ -146,7 +146,7 @@ pub(crate) enum TagSubChunkContent {
 /// Reach tags are modeled, with `Xsync` covering opaque future
 /// payloads.
 #[derive(Debug, Clone)]
-pub(crate) enum TagResourceChunk {
+pub enum TagResourceChunk {
     /// `tg\0c` — empty null resource.
     Null,
     /// `tgrc` — exploded/control resource. Wraps a nested `tgdt`
@@ -202,7 +202,7 @@ pub(crate) enum TagResourceChunk {
 /// the same reason they can: the identity proof established that both sides
 /// declare the same field sequence, so a placeholder emitted before field *k*
 /// on one side belongs before field *k* on the other.
-pub(crate) fn retarget_struct_data(
+pub fn retarget_struct_data(
     source: &TagStructData,
     map: &crate::schema_compat::StructIndexMap,
     target_layout: &TagLayout,
@@ -319,13 +319,13 @@ fn retarget_block_data(
 /// markup-insensitive regardless of source — this is what lets a path segment
 /// built from a raw name like `ambient color:[0,255]` or `animations|ABCDCC`
 /// still resolve.
-pub(crate) fn field_name_matches(stored: Option<&str>, query: &str) -> bool {
+pub fn field_name_matches(stored: Option<&str>, query: &str) -> bool {
     clean_field_name_matches(stored, &crate::field_name::clean_field_name(query))
 }
 
 /// [`field_name_matches`] for a query that is already clean, so a loop over a
 /// struct's fields cleans it once rather than once per field.
-pub(crate) fn clean_field_name_matches(stored: Option<&str>, clean_query: &str) -> bool {
+pub fn clean_field_name_matches(stored: Option<&str>, clean_query: &str) -> bool {
     let Some(stored) = stored else { return false };
     first_byte_may_match(stored.as_bytes().first().copied(), clean_query)
         && crate::field_name::clean_field_name(stored) == clean_query
@@ -333,7 +333,7 @@ pub(crate) fn clean_field_name_matches(stored: Option<&str>, clean_query: &str) 
 
 /// [`clean_field_name_matches`] for the layout name at `name_offset`, ruling
 /// the field out on its first byte before the name is even read as a string.
-pub(crate) fn layout_field_name_matches(layout: &TagLayout, name_offset: u32, clean_query: &str) -> bool {
+pub fn layout_field_name_matches(layout: &TagLayout, name_offset: u32, clean_query: &str) -> bool {
     if !first_byte_may_match(layout.string_data.get(name_offset as usize).copied(), clean_query) {
         return false;
     }
@@ -388,7 +388,7 @@ fn first_byte_may_match(stored_first: Option<u8>, clean_query: &str) -> bool {
 
 /// How many blocks deep [`TagBlockData::read`] follows a tag. No shipped
 /// layout nests structs, arrays and blocks more than nine deep in all.
-pub(crate) const MAX_BLOCK_NESTING: u32 = 64;
+pub const MAX_BLOCK_NESTING: u32 = 64;
 
 impl TagStructData {
     /// This struct plus every struct and array element nested in it (not
@@ -408,7 +408,7 @@ impl TagStructData {
     /// Append an entry to [`Self::sub_chunks`]. The list is a boxed slice, so
     /// this reallocates it; only an edit that gives a field a chunk it was
     /// read without comes here.
-    pub(crate) fn push_sub_chunk(&mut self, entry: TagSubChunkEntry) {
+    pub fn push_sub_chunk(&mut self, entry: TagSubChunkEntry) {
         let mut sub_chunks = std::mem::take(&mut self.sub_chunks).into_vec();
         sub_chunks.push(entry);
         self.sub_chunks = sub_chunks.into_boxed_slice();
@@ -418,7 +418,7 @@ impl TagStructData {
     /// nested structs and arrays, each scaffolding too — and nothing an
     /// element could differ by: no leaf chunk, block, resource, orphan
     /// placeholder or classic header.
-    pub(crate) fn is_scaffold_only(&self) -> bool {
+    pub fn is_scaffold_only(&self) -> bool {
         self.is_scaffold(false)
     }
 
@@ -447,14 +447,14 @@ impl TagStructData {
     /// block (see [`TagBlockElements`]) share one among all its elements: a
     /// placeholder pasted into the shared tree would be written once per
     /// element.
-    pub(crate) fn keeps_tree_on_paste_of(&self, source: &Self) -> bool {
+    pub fn keeps_tree_on_paste_of(&self, source: &Self) -> bool {
         self.is_scaffold_only() && source.is_scaffold(true)
     }
 
     /// Whether `self` and `other` are the same scaffold-only tree (see
     /// [`Self::is_scaffold_only`]): same struct, same entries, all the way
     /// down. `false` whenever either holds anything but scaffolding.
-    pub(crate) fn same_scaffold(&self, other: &Self) -> bool {
+    pub fn same_scaffold(&self, other: &Self) -> bool {
         self.struct_index == other.struct_index
             && self.classic_struct_header.is_none()
             && other.classic_struct_header.is_none()
@@ -480,7 +480,7 @@ impl TagStructData {
     ///
     /// `end` is where the enclosing chunk ends and `depth` how many blocks
     /// enclose this struct (see [`TagBlockData::read`]).
-    pub(crate) fn read<R: Seek + Read>(
+    pub fn read<R: Seek + Read>(
         layout: &TagLayout,
         definition: &TagStructLayout,
         reader: &mut std::io::BufReader<R>,
@@ -586,7 +586,7 @@ impl TagStructData {
     /// Write this struct as a `tgst` chunk. Emits only the sub_chunks
     /// content; the struct's raw bytes flow out through the enclosing
     /// block's `raw_data` concatenation.
-    pub(crate) fn write(&self, layout: &TagLayout, out: &mut Vec<u8>) -> std::io::Result<()> {
+    pub fn write(&self, layout: &TagLayout, out: &mut Vec<u8>) -> std::io::Result<()> {
         let start = begin_tag_chunk(out, u32::from_be_bytes(*b"tgst"), 0);
         write_sub_chunks(&self.sub_chunks, layout, out)?;
         // A tgst carries its size in the version slot as well.
@@ -602,7 +602,7 @@ impl TagStructData {
     /// via `crate::path::lookup_from_struct` or a caller-computed offset. For
     /// sub-chunk leaf fields (string_id / tag_reference / data),
     /// walks `self.sub_chunks` to find the matching payload.
-    pub(crate) fn parse_field(
+    pub fn parse_field(
         &self,
         layout: &TagLayout,
         struct_raw: &[u8],
@@ -620,7 +620,7 @@ impl TagStructData {
 
     /// The stored integer of an enum or flags field, without its option
     /// names; see [`crate::fields::read_option_value`].
-    pub(crate) fn option_value(
+    pub fn option_value(
         &self,
         layout: &TagLayout,
         struct_raw: &[u8],
@@ -639,13 +639,13 @@ impl TagStructData {
     /// every inline struct is the version it sizes, but a tagged one carries
     /// its own in a header, and an older Halo 2 tag stores the older size: a
     /// `mapping_function` of 32 bytes where the layout allows 12.
-    pub(crate) fn field_offset(&self, layout: &TagLayout, field_index: usize) -> usize {
+    pub fn field_offset(&self, layout: &TagLayout, field_index: usize) -> usize {
         let offset = layout.fields[field_index].offset as usize;
         offset.saturating_add_signed(self.inline_growth(layout, field_index))
     }
 
     /// This struct's bytes as stored, its inline structs' versions included.
-    pub(crate) fn stored_size(&self, layout: &TagLayout) -> usize {
+    pub fn stored_size(&self, layout: &TagLayout) -> usize {
         let size = layout.struct_layouts[self.struct_index as usize].size;
         size.saturating_add_signed(self.inline_growth(layout, usize::MAX))
     }
@@ -686,7 +686,7 @@ impl TagStructData {
     /// already (set on read or via `new_default`). The caller has
     /// already checked that `value` is of the field's type; this
     /// refuses a field whose bytes or sub-chunk are not there.
-    pub(crate) fn set_field(
+    pub fn set_field(
         &mut self,
         layout: &TagLayout,
         struct_raw: &mut [u8],
@@ -751,7 +751,7 @@ impl TagStructData {
     /// runs over a newly created element — so a field whose definition has a
     /// non-empty initial value gets it here rather than starting as garbage or,
     /// in our case, as nothing at all. See [`default_data_bytes`].
-    pub(crate) fn new_default(layout: &TagLayout, struct_index: usize, endian: Endian) -> Self {
+    pub fn new_default(layout: &TagLayout, struct_index: usize, endian: Endian) -> Self {
         let struct_layout = &layout.struct_layouts[struct_index];
         let mut sub_chunks = Vec::new();
         let mut field_index = struct_layout.first_field_index as usize;
@@ -878,7 +878,7 @@ impl TagStructData {
     /// struct by name. Case-sensitive. Walks fields starting at
     /// `first_field_index` up to the terminator and returns the
     /// first match. Returns `None` if no such field exists.
-    pub(crate) fn find_field_by_name(&self, layout: &TagLayout, name: &str) -> Option<usize> {
+    pub fn find_field_by_name(&self, layout: &TagLayout, name: &str) -> Option<usize> {
         let name = crate::field_name::clean_field_name(name);
         if crate::layout_cache::field_name_index_enabled() {
             return layout.name_index.find(layout, self.struct_index as usize, &name);
@@ -900,7 +900,7 @@ impl TagStructData {
     /// Iterate the user-addressable field names of this struct:
     /// everything except terminator / pad / useless_pad / skip /
     /// explanation / unknown. Empty names are skipped too.
-    pub(crate) fn field_names<'a>(
+    pub fn field_names<'a>(
         &'a self,
         layout: &'a TagLayout,
     ) -> impl Iterator<Item = &'a str> + 'a {
@@ -919,7 +919,7 @@ impl TagStructData {
     /// covering the nested struct's bytes. Returns `None` if
     /// `field_index` isn't a Struct field or the sub-chunk is
     /// missing.
-    pub(crate) fn nested_struct<'a>(
+    pub fn nested_struct<'a>(
         &'a self,
         layout: &TagLayout,
         element_raw: &'a [u8],
@@ -953,7 +953,7 @@ impl TagStructData {
     }
 
     /// Mutable counterpart to [`Self::nested_struct`].
-    pub(crate) fn nested_struct_mut<'a>(
+    pub fn nested_struct_mut<'a>(
         &'a mut self,
         layout: &TagLayout,
         element_raw: &'a mut [u8],
@@ -1272,7 +1272,7 @@ fn skip_empty_tgst<R: Read>(reader: &mut std::io::BufReader<R>, endian: Endian) 
 /// [`TagBlockData::read`] from the root down, so a block of a million
 /// elements walks its struct's fields once rather than a million times.
 #[derive(Default)]
-pub(crate) struct ReadCache {
+pub struct ReadCache {
     /// Per struct index: the number of chunk-writing fields, `u32::MAX`
     /// until worked out.
     entry_counts: Vec<u32>,
@@ -1429,48 +1429,48 @@ fn write_sub_chunks(
 /// - **Simple** (bit 0 set, `is_simple_data_type=1` in BCS): element
 ///   bytes only, no per-element `tgst` and no sub-chunks.
 #[derive(Debug, Clone)]
-pub(crate) struct TagBlockData {
+pub struct TagBlockData {
     /// Index into [`TagLayout::block_layouts`].
-    pub(crate) block_index: u32,
+    pub block_index: u32,
     /// Block flags. Bit 0 toggles simple vs complex shape; other bits
     /// are preserved verbatim for roundtrip.
-    pub(crate) flags: u32,
+    pub flags: u32,
     /// Concatenated element bytes. Resized atomically by the block
     /// operations (`add_element`, `insert_element`, `duplicate_element`,
     /// `remove_element`, `clear`). Held in **source-wire order** — for an
     /// Xbox 360 / BE-loaded tag the integers/floats within these
     /// bytes are big-endian. Field readers in [`crate::fields`]
     /// dispatch on [`Self::endian`] when slicing.
-    pub(crate) raw_data: Vec<u8>,
+    pub raw_data: Vec<u8>,
     /// Source byte order of [`Self::raw_data`]. Propagated from the
     /// file's wire endian during [`Self::read`]; a new block takes its
     /// parent's.
-    pub(crate) endian: Endian,
+    pub endian: Endian,
     /// Per-element struct trees. Each element's raw bytes live in
     /// `raw_data` at index `i * element_size`. A simple block read from
     /// disk shares one tree among all its elements; see
     /// [`TagBlockElements`].
-    pub(crate) elements: TagBlockElements,
+    pub elements: TagBlockElements,
     /// Classic **Halo 2** only: the 16-byte block header (`4cc +
     /// version + count + size`) that precedes this block's elements on
     /// disk. `None` for MCC and Halo CE (whose blocks are headerless).
     /// Preserved verbatim for byte-exact write; the count is re-synced
     /// from `elements.len()` on encode. The root block carries one too.
-    pub(crate) classic_block_header: Option<Vec<u8>>,
+    pub classic_block_header: Option<Vec<u8>>,
     /// Classic **Halo 2** only: this block's structure was changed after
     /// load (add/insert/delete/clear/paste/reorder). H2 normally treats
     /// inline block-count words as runtime garbage, so unmodified blocks
     /// preserve them byte-exactly. Once edited, the inline presence/count
     /// must match the emitted trailing block data or the next read will
     /// skip/over-read bytes and misalign the tag stream.
-    pub(crate) classic_structural_dirty: bool,
+    pub classic_structural_dirty: bool,
     /// Classic **Halo 2** only, **root block only**: raw bytes that follow
     /// the entire structured body on disk (appended sample/cache data,
     /// e.g. multi-MB ambience-sound audio) which no layout field
     /// references. Both we and HABT read only the fixed structure; this
     /// blob is preserved verbatim so read→write stays byte-exact. `None`
     /// everywhere else.
-    pub(crate) classic_trailing: Option<Vec<u8>>,
+    pub classic_trailing: Option<Vec<u8>>,
 }
 
 /// The struct trees of a block's elements.
@@ -1498,7 +1498,7 @@ pub(crate) struct TagBlockData {
 /// is (see [`TagStructData::keeps_tree_on_paste_of`]); a resource can only be
 /// set on a field the layout declares, which a scaffold has none of.
 #[derive(Debug, Clone)]
-pub(crate) enum TagBlockElements {
+pub enum TagBlockElements {
     /// One tree per element.
     Tree(Vec<TagStructData>),
     /// `count` elements, every one of them `scaffold`.
@@ -1554,7 +1554,7 @@ impl<'a> IntoIterator for &'a TagBlockElements {
 
 /// Every element's tree of a [`TagBlockElements`], in order.
 #[derive(Clone)]
-pub(crate) struct TagBlockElementsIter<'a> {
+pub struct TagBlockElementsIter<'a> {
     elements: &'a TagBlockElements,
     indices: std::ops::Range<usize>,
 }
@@ -1582,7 +1582,7 @@ impl ExactSizeIterator for TagBlockElementsIter<'_> {}
 impl TagBlockElements {
     /// `count` elements whose trees are all `scaffold`: shared when the
     /// scaffold holds no payload, one copy each otherwise.
-    pub(crate) fn repeat(scaffold: TagStructData, count: usize) -> Self {
+    pub fn repeat(scaffold: TagStructData, count: usize) -> Self {
         if scaffold.is_scaffold_only() {
             Self::Uniform { count, scaffold: Box::new(scaffold) }
         } else {
@@ -1591,47 +1591,47 @@ impl TagBlockElements {
     }
 
     /// How many elements the block has.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             Self::Tree(elements) => elements.len(),
             Self::Uniform { count, .. } => *count,
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub(crate) fn get(&self, index: usize) -> Option<&TagStructData> {
+    pub fn get(&self, index: usize) -> Option<&TagStructData> {
         (index < self.len()).then(|| &self[index])
     }
 
-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut TagStructData> {
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut TagStructData> {
         (index < self.len()).then(|| &mut self[index])
     }
 
-    pub(crate) fn first(&self) -> Option<&TagStructData> {
+    pub fn first(&self) -> Option<&TagStructData> {
         self.get(0)
     }
 
-    pub(crate) fn first_mut(&mut self) -> Option<&mut TagStructData> {
+    pub fn first_mut(&mut self) -> Option<&mut TagStructData> {
         self.get_mut(0)
     }
 
-    pub(crate) fn last_mut(&mut self) -> Option<&mut TagStructData> {
+    pub fn last_mut(&mut self) -> Option<&mut TagStructData> {
         let last = self.len().checked_sub(1)?;
         self.get_mut(last)
     }
 
     /// Every element's tree, in order (a uniform block's shared one, once per
     /// element).
-    pub(crate) fn iter(&self) -> TagBlockElementsIter<'_> {
+    pub fn iter(&self) -> TagBlockElementsIter<'_> {
         TagBlockElementsIter { elements: self, indices: 0..self.len() }
     }
 
     /// The trees as stored, to change: one per element, or the one a uniform
     /// block's elements share. For walks that visit every distinct tree once.
-    pub(crate) fn stored_mut(&mut self) -> &mut [TagStructData] {
+    pub fn stored_mut(&mut self) -> &mut [TagStructData] {
         match self {
             Self::Tree(elements) => elements,
             Self::Uniform { scaffold, .. } => std::slice::from_mut(&mut **scaffold),
@@ -1640,7 +1640,7 @@ impl TagBlockElements {
 
     /// The same elements with every stored tree mapped through `map`; a
     /// uniform block stays uniform.
-    pub(crate) fn try_map<E>(
+    pub fn try_map<E>(
         &self,
         mut map: impl FnMut(&TagStructData) -> Result<TagStructData, E>,
     ) -> Result<Self, E> {
@@ -1662,19 +1662,19 @@ impl TagBlockElements {
     }
 
     /// Insert `element` at `index`, shifting later elements right.
-    pub(crate) fn insert(&mut self, index: usize, element: TagStructData) {
+    pub fn insert(&mut self, index: usize, element: TagStructData) {
         match self {
             Self::Uniform { count, scaffold } if index <= *count && scaffold.same_scaffold(&element) => *count += 1,
             _ => self.tree().insert(index, element),
         }
     }
 
-    pub(crate) fn push(&mut self, element: TagStructData) {
+    pub fn push(&mut self, element: TagStructData) {
         self.insert(self.len(), element);
     }
 
     /// Remove the element at `index`. Panics if out of range.
-    pub(crate) fn remove(&mut self, index: usize) {
+    pub fn remove(&mut self, index: usize) {
         match self {
             Self::Tree(elements) => {
                 elements.remove(index);
@@ -1687,7 +1687,7 @@ impl TagBlockElements {
     }
 
     /// Swap elements `i` and `j`. Panics if either is out of range.
-    pub(crate) fn swap(&mut self, i: usize, j: usize) {
+    pub fn swap(&mut self, i: usize, j: usize) {
         match self {
             Self::Tree(elements) => elements.swap(i, j),
             Self::Uniform { count, .. } => assert!(i < *count && j < *count, "swapping {i} and {j} of {count}"),
@@ -1696,7 +1696,7 @@ impl TagBlockElements {
 
     /// Move the element at `from` to `to` (remove-then-insert order).
     /// Panics if either is out of range.
-    pub(crate) fn move_element(&mut self, from: usize, to: usize) {
+    pub fn move_element(&mut self, from: usize, to: usize) {
         match self {
             Self::Tree(elements) => {
                 let element = elements.remove(from);
@@ -1706,7 +1706,7 @@ impl TagBlockElements {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         match self {
             Self::Tree(elements) => elements.clear(),
             Self::Uniform { count, .. } => *count = 0,
@@ -1722,7 +1722,7 @@ impl TagBlockData {
     /// is where the enclosing chunk ends: nothing in this block may claim
     /// bytes past it. `depth` counts the blocks enclosing this one; past
     /// [`MAX_BLOCK_NESTING`] the read fails rather than recursing on.
-    pub(crate) fn read<R: Seek + Read>(
+    pub fn read<R: Seek + Read>(
         layout: &TagLayout,
         definition: &TagBlockLayout,
         reader: &mut std::io::BufReader<R>,
@@ -1839,7 +1839,7 @@ impl TagBlockData {
     }
 
     /// Write this block as a `tgbl` chunk.
-    pub(crate) fn write(&self, layout: &TagLayout, out: &mut Vec<u8>) -> std::io::Result<()> {
+    pub fn write(&self, layout: &TagLayout, out: &mut Vec<u8>) -> std::io::Result<()> {
         let start = begin_tag_chunk(out, u32::from_be_bytes(*b"tgbl"), 0);
         let element_count = self.elements.len() as u32;
         out.extend_from_slice(&element_count.to_le_bytes());
@@ -1857,7 +1857,7 @@ impl TagBlockData {
     }
 
     /// Size of one element's byte region.
-    pub(crate) fn element_size(&self, layout: &TagLayout) -> usize {
+    pub fn element_size(&self, layout: &TagLayout) -> usize {
         // For a populated block the on-disk element size is authoritative
         // as `raw_data / count` — this is what the (classic) encoder uses
         // and is essential for VERSIONED classic blocks, whose elements
@@ -1888,14 +1888,14 @@ impl TagBlockData {
     /// so the H2 classic encoder rewrites the inline count word and block
     /// header to match the emitted body instead of preserving the original
     /// (possibly runtime-garbage) bytes verbatim.
-    pub(crate) fn mark_classic_structural_dirty(&mut self) {
+    pub fn mark_classic_structural_dirty(&mut self) {
         self.classic_structural_dirty = true;
     }
 
     /// Append a fresh zero-initialized element. Grows `raw_data` by
     /// one element_size and pushes a default `TagStructData`. Returns a
     /// mutable reference to the new element.
-    pub(crate) fn add_element(&mut self, layout: &TagLayout) -> &mut TagStructData {
+    pub fn add_element(&mut self, layout: &TagLayout) -> &mut TagStructData {
         let struct_index = self.element_struct_index(layout);
         let element_size = self.element_size(layout);
         self.mark_classic_structural_dirty();
@@ -1907,7 +1907,7 @@ impl TagBlockData {
 
     /// Insert a fresh zero-initialized element at `index` (shifting
     /// later elements right).
-    pub(crate) fn insert_element(&mut self, layout: &TagLayout, index: usize) -> &mut TagStructData {
+    pub fn insert_element(&mut self, layout: &TagLayout, index: usize) -> &mut TagStructData {
         let struct_index = self.element_struct_index(layout);
         let element_size = self.element_size(layout);
         self.mark_classic_structural_dirty();
@@ -1922,7 +1922,7 @@ impl TagBlockData {
 
     /// Deep-copy the element at `index` and insert the copy directly
     /// after it. Returns a mutable reference to the new element.
-    pub(crate) fn duplicate_element(&mut self, layout: &TagLayout, index: usize) -> &mut TagStructData {
+    pub fn duplicate_element(&mut self, layout: &TagLayout, index: usize) -> &mut TagStructData {
         let element_size = self.element_size(layout);
         self.mark_classic_structural_dirty();
         let src_offset = index * element_size;
@@ -1935,7 +1935,7 @@ impl TagBlockData {
     }
 
     /// Remove the element at `index`. Panics if out of range.
-    pub(crate) fn remove_element(&mut self, layout: &TagLayout, index: usize) {
+    pub fn remove_element(&mut self, layout: &TagLayout, index: usize) {
         let element_size = self.element_size(layout);
         self.mark_classic_structural_dirty();
         let start = index * element_size;
@@ -1944,7 +1944,7 @@ impl TagBlockData {
     }
 
     /// Swap elements at `i` and `j`. Panics if either is out of range.
-    pub(crate) fn swap_elements(&mut self, layout: &TagLayout, i: usize, j: usize) {
+    pub fn swap_elements(&mut self, layout: &TagLayout, i: usize, j: usize) {
         if i == j {
             return;
         }
@@ -1958,7 +1958,7 @@ impl TagBlockData {
     /// Move the element at `from` to `to` (Vec::remove + Vec::insert
     /// semantics — `to` is the target index in the final ordering).
     /// Panics if either is out of range.
-    pub(crate) fn move_element(&mut self, layout: &TagLayout, from: usize, to: usize) {
+    pub fn move_element(&mut self, layout: &TagLayout, from: usize, to: usize) {
         if from == to {
             return;
         }
@@ -1970,14 +1970,14 @@ impl TagBlockData {
     }
 
     /// Remove all elements.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.mark_classic_structural_dirty();
         self.raw_data.clear();
         self.elements.clear();
     }
 
     /// Slice of `raw_data` covering element `i`'s bytes.
-    pub(crate) fn element_raw(&self, layout: &TagLayout, i: usize) -> &[u8] {
+    pub fn element_raw(&self, layout: &TagLayout, i: usize) -> &[u8] {
         let size = self.element_size(layout);
         let start = i * size;
         &self.raw_data[start..start + size]
@@ -1986,7 +1986,7 @@ impl TagBlockData {
     /// Iterate `(raw_slice, struct_ref)` pairs for every element in
     /// order. Each raw slice is the element's region within
     /// `self.raw_data`. Cheap — no allocation, just offset walking.
-    pub(crate) fn iter_elements<'a>(
+    pub fn iter_elements<'a>(
         &'a self,
         layout: &'a TagLayout,
     ) -> impl Iterator<Item = (&'a [u8], &'a TagStructData)> + 'a {
@@ -2002,7 +2002,7 @@ impl TagBlockData {
     /// single, loadable element out of the box. Nested sub-chunks
     /// (including any child blocks, which stay empty) are populated
     /// by [`TagStructData::new_default`].
-    pub(crate) fn new_root_default(layout: &TagLayout, block_index: u32, endian: Endian) -> Self {
+    pub fn new_root_default(layout: &TagLayout, block_index: u32, endian: Endian) -> Self {
         let block_layout = &layout.block_layouts[block_index as usize];
         let struct_layout = &layout.struct_layouts[block_layout.struct_index as usize];
         let element_size = struct_layout.size;
@@ -2027,7 +2027,7 @@ impl TagBlockData {
 
 /// Swap the `size`-byte elements `i` and `j` of `bytes` in place, with no
 /// temporary buffer. Panics if either element runs past `bytes`.
-pub(crate) fn swap_element_bytes(bytes: &mut [u8], i: usize, j: usize, size: usize) {
+pub fn swap_element_bytes(bytes: &mut [u8], i: usize, j: usize, size: usize) {
     if i == j {
         return;
     }
@@ -2040,7 +2040,7 @@ pub(crate) fn swap_element_bytes(bytes: &mut [u8], i: usize, j: usize, size: usi
 /// order: `to` is its index afterwards), shifting the ones between by a
 /// rotation rather than a drain and a splice. Panics if either element runs
 /// past `bytes`.
-pub(crate) fn move_element_bytes(bytes: &mut [u8], from: usize, to: usize, size: usize) {
+pub fn move_element_bytes(bytes: &mut [u8], from: usize, to: usize, size: usize) {
     if from < to {
         bytes[from * size..(to + 1) * size].rotate_left(size);
     } else if to < from {

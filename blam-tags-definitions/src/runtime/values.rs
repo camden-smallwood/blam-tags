@@ -3,8 +3,8 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use blam_tags::TagField;
-use blam_tags::fields::TagFieldData;
+use blam_tags_core::TagField;
+use blam_tags_core::fields::TagFieldData;
 
 use super::{DecodeContext, Path, TagDecode, absent, integer, mismatched, unknown_option};
 use super::fold;
@@ -63,7 +63,7 @@ impl TagDecode for TagData {
     fn decode(field: TagField<'_>, _member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
         // Halo 2 keeps blobs as a block of one-byte elements.
         if let Some(block) = field.as_block() {
-            let byte = |e: blam_tags::TagStruct<'_>| e.fields().next().and_then(|f| f.value()).as_ref().and_then(integer).map(|v| v as u8);
+            let byte = |e: blam_tags_core::TagStruct<'_>| e.fields().next().and_then(|f| f.value()).as_ref().and_then(integer).map(|v| v as u8);
             return TagData((0..block.len()).filter_map(|i| block.element(i)).map(|e| byte(e).unwrap_or(0)).collect());
         }
         match field.value() {

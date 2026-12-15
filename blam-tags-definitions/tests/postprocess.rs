@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use blam_tags::TagFile;
-use blam_tags::game::GameId;
+use blam_tags_core::TagFile;
+use blam_tags_core::game::GameId;
 use blam_tags_definitions::items::weapon_definitions::WeaponDefinition;
 use blam_tags_definitions::postprocess::PostprocessReport;
 use blam_tags_definitions::runtime::{PerSecond, TagStructDecode};
@@ -52,8 +52,8 @@ fn rates(w: &WeaponDefinition) -> Vec<(&'static str, Option<f32>, f32)> {
 
 #[test]
 fn halo1_weapon_postprocess_fills_the_trigger_rates() {
-    use blam_tags::classic::read_classic_tag_file;
-    use blam_tags::layout::TagLayout;
+    use blam_tags_core::classic::read_classic_tag_file;
+    use blam_tags_core::layout::TagLayout;
     let Some(root) = std::env::var_os("BLAM_TEST_HCEEK").map(PathBuf::from) else {
         eprintln!("skipped: no BLAM_TEST_HCEEK");
         return;

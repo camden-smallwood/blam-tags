@@ -25,7 +25,7 @@
 //! the target, flushed, synced and checked before it is committed.
 
 pub mod atomic;
-pub(crate) mod limits;
+pub mod limits;
 
 use std::io::{self, BufReader, Read, Seek, Write};
 
@@ -260,7 +260,7 @@ pub(crate) fn read_leaf_chunk<R: Read + Seek>(
 /// file passes through here (or [`bounded_capacity`]) before anything is
 /// allocated for it: a tiny file can claim gigabytes, and an allocation that
 /// large aborts the process instead of returning an error.
-pub(crate) fn ensure_available<R: Seek>(
+pub fn ensure_available<R: Seek>(
     reader: &mut R,
     size: u64,
     end: u64,
@@ -275,7 +275,7 @@ pub(crate) fn ensure_available<R: Seek>(
 
 /// Read `size` bytes, after checking with [`ensure_available`] that they are
 /// there.
-pub(crate) fn read_bounded_bytes<R: Read + Seek>(
+pub fn read_bounded_bytes<R: Read + Seek>(
     reader: &mut R,
     size: u64,
     end: u64,
@@ -290,7 +290,7 @@ pub(crate) fn read_bounded_bytes<R: Read + Seek>(
 /// The end offset of a chunk whose payload starts at `start` and runs
 /// `size` bytes, checked to lie within `end` (the enclosing chunk's end or
 /// the input's).
-pub(crate) fn bounded_chunk_end(
+pub fn bounded_chunk_end(
     start: u64,
     size: u32,
     end: u64,
@@ -308,7 +308,7 @@ pub(crate) fn bounded_chunk_end(
 }
 
 /// The length of everything `reader` holds, leaving it at offset 0.
-pub(crate) fn stream_len<R: Seek>(reader: &mut R) -> io::Result<u64> {
+pub fn stream_len<R: Seek>(reader: &mut R) -> io::Result<u64> {
     let position = reader.stream_position()?;
     let len = reader.seek(io::SeekFrom::End(0))?;
     reader.seek(io::SeekFrom::Start(position))?;
@@ -324,7 +324,7 @@ pub(crate) fn stream_len<R: Seek>(reader: &mut R) -> io::Result<u64> {
 /// Read a 12-byte chunk header without any signature/version validation.
 /// Lower-level than [`read_validated_chunk_header`]; used by callers
 /// that need to peek a chunk before deciding how to dispatch.
-pub(crate) fn read_chunk_header<R: Read>(
+pub fn read_chunk_header<R: Read>(
     reader: &mut BufReader<R>,
     endian: Endian,
 ) -> Result<TagChunkHeader, TagReadError> {
@@ -429,7 +429,7 @@ pub(crate) fn check_chunk_end<R: Seek>(
 
 // Some readers are used only by feature-gated formats (Halo 5, audio).
 #[cfg_attr(not(all(feature = "halo5", feature = "audio")), allow(dead_code))]
-pub(crate) mod slice;
+pub mod slice;
 
 #[cfg(test)]
 mod guid_text_tests {

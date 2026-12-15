@@ -9,11 +9,11 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub(crate) type IntHash = BuildHasherDefault<IntHasher>;
 
 /// A `HashMap` keyed by integers or tuples of them.
-pub(crate) type IntMap<K, V> = std::collections::HashMap<K, V, IntHash>;
+pub type IntMap<K, V> = std::collections::HashMap<K, V, IntHash>;
 
 /// Multiply-rotate mixing, one step per integer written.
 #[derive(Default)]
-pub(crate) struct IntHasher(u64);
+pub struct IntHasher(u64);
 
 impl Hasher for IntHasher {
     fn write(&mut self, bytes: &[u8]) {

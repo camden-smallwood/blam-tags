@@ -722,7 +722,7 @@ impl TagFieldData {
 
     /// The value of an integer-shaped variant — the integer types and every
     /// block-index width — widened to `i128`. `None` for anything else.
-    pub(crate) fn integer(&self) -> Option<i128> {
+    pub fn integer(&self) -> Option<i128> {
         use TagFieldData as D;
         Some(match *self {
             D::CharInteger(v) => v as i128,
@@ -754,7 +754,7 @@ impl TagFieldData {
     }
 
     /// [`Self::integer`], also taking an enum's or flags' raw value.
-    pub(crate) fn int_any(&self) -> Option<i128> {
+    pub fn int_any(&self) -> Option<i128> {
         use TagFieldData as D;
         self.integer().or(match *self {
             D::CharEnum { value, .. } => Some(value as i128),
@@ -771,7 +771,7 @@ impl TagFieldData {
     /// cuts. An enum's name is dropped — names are resolved from the layout on
     /// read, so the next read names the new value; flags keep theirs. `None`
     /// for a variant [`Self::int_any`] doesn't take.
-    pub(crate) fn with_int(&self, value: i64) -> Option<Self> {
+    pub fn with_int(&self, value: i64) -> Option<Self> {
         use TagFieldData as D;
         Some(match self {
             D::CharInteger(_) => D::CharInteger(value as i8),

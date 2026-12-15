@@ -284,12 +284,12 @@ pub struct TagLayout {
     /// exactly the layout's sizes and field offsets, so a field read skips
     /// the walk that measures inline structs. Computed where the layout is
     /// built from `struct_tags`, which nothing changes afterwards.
-    pub(crate) has_versioned_structs: bool,
+    pub has_versioned_structs: bool,
     /// Field names by struct, for lookups by name; built as they are asked
     /// for, and empty in a copy ([`crate::layout_cache::NameIndex`]). A
     /// layout changed in place after a lookup must not be looked up again:
     /// change a copy (`Arc::make_mut` of a shared layout makes one).
-    pub(crate) name_index: crate::layout_cache::NameIndex,
+    pub name_index: crate::layout_cache::NameIndex,
 }
 
 /// One `tmpl` custom hole: where it sits, what template fills it, how wide.
@@ -487,7 +487,7 @@ impl TagLayout {
     }
 
     /// [`Self::read`], with the input known to end at offset `end`.
-    pub(crate) fn read_within<R: Seek + Read>(
+    pub fn read_within<R: Seek + Read>(
         reader: &mut std::io::BufReader<R>,
         endian: Endian,
         end: u64,

@@ -88,12 +88,12 @@ impl WeaponDefinition {
     /// Not applied: tool also defaults the active camo ding to 0.1 when 0, but
     /// at an offset the research mapped onto Ares' layout without confirming
     /// the field.
-    pub fn postprocess(&mut self, game: ::blam_tags::game::GameId, report: &mut crate::postprocess::PostprocessReport) {
-        if game == ::blam_tags::game::GameId::HaloCe {
+    pub fn postprocess(&mut self, game: ::blam_tags_core::game::GameId, report: &mut crate::postprocess::PostprocessReport) {
+        if game == ::blam_tags_core::game::GameId::HaloCe {
             self.postprocess_halo1(report);
             return;
         }
-        if !matches!(game, ::blam_tags::game::GameId::Halo3 | ::blam_tags::game::GameId::Halo3Odst) {
+        if !matches!(game, ::blam_tags_core::game::GameId::Halo3 | ::blam_tags_core::game::GameId::Halo3Odst) {
             report.not_ported.push(format!("weapon: {}", game.as_str()));
             return;
         }

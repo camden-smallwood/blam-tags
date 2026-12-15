@@ -23,7 +23,7 @@ const FORBIDDEN: [&str; 4] = ["panic!(", ".unwrap()", ".expect(", "unreachable!(
 
 /// What a scan saw, so a test can check it read what it meant to.
 #[derive(Debug, Default)]
-pub(crate) struct PanicScan {
+pub struct PanicScan {
     /// Source files read.
     pub files: usize,
     /// Forbidden calls carrying a `data-invariant:` comment.
@@ -32,11 +32,12 @@ pub(crate) struct PanicScan {
     pub unmarked: Vec<String>,
 }
 
-/// Scan every `.rs` file under `src/<module>` (recursively) and fail with the
-/// unmarked sites. `least_files` guards the scan itself: a path that stopped
+/// Scan every `.rs` file under `<manifest_dir>/src/<module>` (recursively) and
+/// fail with the unmarked sites. `manifest_dir` is the calling crate's
+/// `env!("CARGO_MANIFEST_DIR")`, so one scanner serves every crate. `least_files` guards the scan itself: a path that stopped
 /// matching would otherwise pass by reading nothing.
-pub(crate) fn assert_module_never_panics(module: &str, least_files: usize) -> PanicScan {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(module);
+pub fn assert_module_never_panics(manifest_dir: &str, module: &str, least_files: usize) -> PanicScan {
+    let root = Path::new(manifest_dir).join("src").join(module);
     let mut scan = PanicScan::default();
     scan_dir(&root, &root, &mut scan);
     assert!(

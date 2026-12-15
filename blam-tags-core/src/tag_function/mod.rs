@@ -346,7 +346,7 @@ pub fn swap_function_definition(data: &[u8]) -> Option<Vec<u8>> {
 ///
 /// See [`swap_function_definition`] for what is refused, and why the editor
 /// trailer is cut to the size the type declares.
-pub(crate) fn convert_function_definition(data: &[u8], from: Endian, to: Endian) -> Option<Vec<u8>> {
+pub fn convert_function_definition(data: &[u8], from: Endian, to: Endian) -> Option<Vec<u8>> {
     if data.len() < 32 || data.len() > LARGEST_PLAUSIBLE_FUNCTION || !data.len().is_multiple_of(4) {
         return None;
     }
@@ -1369,7 +1369,7 @@ impl BlobFunction {
     /// output range 0..0) and the type's default graph, as
     /// `c_function_definition_editor::set_function_type` lays one out over a
     /// cleared definition.
-    pub(crate) fn new(function_type: FunctionType) -> Self {
+    pub fn new(function_type: FunctionType) -> Self {
         let curve = FunctionCurve::default_for(function_type);
         let header = TagFunctionHeader {
             function_type,
@@ -3239,9 +3239,7 @@ mod never_panics_on_data {
     /// the process; a site data cannot reach carries a `data-invariant:` note.
     #[test]
     fn nothing_in_this_module_panics_on_data() {
-        crate::panic_scan::assert_module_never_panics("tag_function", 5);
+        crate::panic_scan::assert_module_never_panics(env!("CARGO_MANIFEST_DIR"), "tag_function", 5);
     }
 }
 
-#[cfg(test)]
-mod corpus_tests;

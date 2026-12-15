@@ -63,41 +63,16 @@
 //! - [`io`] — primitive readers/writers + 12-byte chunk header helpers.
 //! - [`math`] — bounds, colors, vectors, points, euler angles.
 
-pub mod math;
-pub mod io;
-pub mod error;
-pub mod fields;
-pub mod field_name;
-pub mod element_label;
-pub mod string_editor;
-pub mod index_targets;
-pub mod block_remap;
-pub mod string_list;
-pub mod layout;
-pub mod layout_cache;
-pub mod schema;
-pub mod schema_compare;
-pub mod schema_compat;
 pub mod collision_codec;
 pub mod collision_import;
 pub mod collision_verify;
 pub mod prt;
 pub mod convert;
-pub mod data;
-pub mod data_text;
-pub(crate) mod path;
-pub mod field_path;
-pub mod stream;
 pub mod tangent;
 pub mod strip;
-pub mod file;
-pub mod classic;
-pub mod api;
-pub mod definition;
 pub mod bitmap;
 pub mod animation;
 pub mod geometry;
-pub mod game;
 pub mod jms;
 pub use jms::parse as jms_parse;
 pub use jms::split as jms_split;
@@ -115,30 +90,22 @@ pub mod extract;
 pub mod render_geometry;
 pub mod render_model;
 pub mod monolithic;
-/// The tag-resource xsync state (the monolithic caches' resource format).
-pub mod xsync;
-pub mod tag_function;
 pub mod render_import;
 pub mod render_method;
 pub mod material;
-pub mod paths;
-pub mod fs;
-pub mod import_info;
-pub mod typed_enums;
-pub mod text;
 pub mod weld;
-mod heap_size;
-mod sort;
-mod definitions_folder;
 mod tag_writer;
-mod fast_hash;
-// Public to downstream crates' tests under the `test-kits` feature.
-#[cfg(any(test, feature = "test-kits"))]
-pub mod test_kits;
-#[cfg(test)]
-mod panic_scan;
 
 // Both of these carry their own `//!` docs. An outer doc comment here would be
+
+// The tag-system core (decision U-A), re-exported whole so `blam_tags::…`
+// and `crate::…` paths to it keep resolving.
+pub use blam_tags_core::*;
+
+#[cfg(test)]
+mod typed_enums_storage_tests;
+#[cfg(test)]
+mod tag_function_corpus_tests;
 // *merged* with those, and rustdoc then resolves the merged text against the
 // crate root — silently breaking every intra-doc link the module writes to its
 // own children. Describe the module in the module.
@@ -148,43 +115,9 @@ pub mod audio;
 #[cfg(feature = "iostore")]
 pub mod iostore;
 
-#[cfg(feature = "halo5")]
-pub mod halo5;
 
 
 // Facade re-exports — the recommended surface for editing tags.
-pub use api::{
-    TagArray, TagArrayMut, TagBlock, TagBlockElement, TagBlockMut, TagField, TagFieldMut, TagFlag,
-    TagFlagMut, TagFlagOption, TagGroup, TagIndexError, TagOptions, TagPasteError, TagResource,
-    TagResourceCopyError, TagResourceKind, TagSetError, TagStruct, TagStructMut,
-};
-pub use definition::{
-    TagApiInteropDefinition, TagArrayDefinition, TagBlockDefinition, TagDefinitions,
-    TagFieldDefinition, TagResourceDefinition, TagStructDefinition,
-};
-pub use fields::{
-    format_group_tag, parse_group_tag, ApiInteropData, StringIdData, TagFieldData, TagFieldType,
-    TagReferenceData,
-};
-pub use field_name::{clean_field_name, option_display_name, parse_field_name, FieldNameInfo};
-pub use field_path::{TagFieldPath, TagFieldPathSegment};
-pub use error::TagReadError;
-pub use typed_enums::{Enum, EnumRead, Flags, SchemaEnum, TagInt};
-pub use file::{
-    BIG_ENDIAN_UNSAVEABLE_REASON, MONOLITHIC_UNSAVEABLE_REASON, TagFile, TagFileHeader,
-};
-pub use heap_size::TagHeapSize;
-pub use io::Endian;
-pub use layout::{TagLayout, TagTemplateHole};
-pub use schema::{TagGroupMeta, TagSchemaError};
-pub use schema_compare::{
-    compare_root_layout, field_key, FieldDiff, FieldKey, LayoutComparison, LayoutSeverity,
-};
-pub use schema_compat::{
-    compare_group_layouts, struct_trees_are_wire_identical, AliasIndex, BlockReason,
-    CompatSeverity, FieldComparison, FieldFacts, FieldVerdict, GroupComparison, StructComparison,
-    StructIndexMap, StructPairId, TypeEquivalence, WireMismatch,
-};
 pub use bitmap::{Bitmap, BitmapError, BitmapFormat, BitmapImage};
 pub use jms::{
     JmsBox, JmsCapsule, JmsConvex, JmsError, JmsFile, JmsHinge, JmsMarker, JmsMaterial,
@@ -203,11 +136,6 @@ pub use render_model::{
     extract_per_instance_lightmap_uvs, Geometry, Marker, MarkerGroup, Material, MaterialProperty,
     Mesh, Node, Part, PerInstanceLightmapUvs, Permutation, Region, RenderMesh, RenderMeshPart, RenderMeshSubpart,
     RenderModel, RenderModelError, RenderVertex, Subpart,
-};
-pub use tag_function::{
-    BlobFunction, ColorGraphType, FunctionCurve, FunctionEncoding, FunctionFlags, FunctionType,
-    H2Function, H2FunctionError, TagFunction, TagFunctionError, TagFunctionHeader,
-    default_function_definition_bytes,
 };
 pub use tag_function::curve::{CurvePointMode, CurveSegmentType};
 pub use tag_function::editor::{
