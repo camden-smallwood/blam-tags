@@ -339,6 +339,22 @@ pub fn two_bone_ik(
     }
 }
 
+
+/// What the clip `group` of `graphs[0]` solves after its sampled pose, in
+/// the order it solves: Halo 4's IK set, then Reach's IK chains (which Halo
+/// 4's graphs carry too). Every graph is read for each, as each reads only
+/// the blocks that name it.
+pub fn read_pose_solvers(
+    graphs: &[&blam_tags::TagFile],
+    group: &blam_tags::animation::AnimationGroup<'_>,
+) -> Vec<std::sync::Arc<dyn PoseSolver>> {
+    const READERS: [PoseSolverReader; 2] = [
+        crate::animations::ik_sets_halo4::read_h4_ik_set_solver,
+        crate::animations::ik_chains_reach::read_reach_ik_chains,
+    ];
+    READERS.iter().filter_map(|read| read(graphs, group)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::animations::animation_ik::solve::*;

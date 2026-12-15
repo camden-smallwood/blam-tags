@@ -293,6 +293,23 @@ impl ObjectFunctions {
     }
 }
 
+/// `object`'s functions as the kit's `game` reads them: Halo 3's and ODST's
+/// with their exporters at rest ([`super::RestGame`], as the level's
+/// objects), every other game's with what [`read_object_functions`] knows.
+pub fn read_object_functions_for(
+    game: Option<blam_tags::game::GameId>,
+    object: &TagFile,
+    model: Option<&TagFile>,
+) -> Option<ObjectFunctions> {
+    use blam_tags::game::GameId;
+    match game {
+        Some(GameId::Halo3 | GameId::Halo3Odst) => {
+            super::read_gen3_object_functions(super::RestGame::Halo3, object, model)
+        }
+        _ => read_object_functions(object, model),
+    }
+}
+
 /// An object's functions, or none on a tag with no such block. An empty block
 /// still counts: its shaders can read what the object's type exports. `model`
 /// is the object's, whose damage info and variants some exports report.
