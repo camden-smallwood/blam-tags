@@ -217,7 +217,7 @@ pub fn run(
                     JmaOutput {
                         actor_name: &stem,
                         dest: &destinations[i],
-                        version: blam_tags::game::Game::of(jmad_tag).jma_version(),
+                        version: blam_tags::animation::jma_version(blam_tags::game::Game::of(jmad_tag)),
                     },
                 )?;
                 println!(
@@ -334,7 +334,7 @@ fn run_ce(
             &clip,
             &skeleton,
             &defaults,
-            JmaOutput { actor_name: &stem, dest: &dest, version: blam_tags::game::Game::Halo1.jma_version() },
+            JmaOutput { actor_name: &stem, dest: &dest, version: blam_tags::animation::jma_version(blam_tags::game::Game::Halo1) },
         )?;
         println!("{}: {} frames × {} bones [{}]  movement={:?}",
             dest.display(), clip.frame_count, skeleton.len(), kind.extension(), clip.movement.kind);

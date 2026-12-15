@@ -132,3 +132,8 @@ mod tests {
         ));
     }
 }
+
+/// How many deep the chunk walkers follow container chunks. Real caches nest
+/// them a few deep; each level costs only a 12-byte header, so without a limit
+/// a crafted file nests them until the stack overflows.
+pub const MAX_CHUNK_NESTING: u32 = 16;

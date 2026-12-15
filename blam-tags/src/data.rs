@@ -19,7 +19,7 @@ use crate::error::TagReadError;
 use crate::fields::{deserialize_field, encode_null_padded_string, serialize_field, TagFieldData, TagFieldType};
 use crate::io::*;
 use crate::layout::{TagBlockLayout, TagFieldLayout, TagLayout, TagStructLayout};
-use crate::monolithic::XSyncState;
+use crate::xsync::XSyncState;
 
 /// A struct within a tag's data tree. Owns its `sub_chunks` (nested
 /// structures + leaf sub-chunks); its *bytes* live in the enclosing

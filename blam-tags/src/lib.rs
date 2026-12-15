@@ -115,6 +115,8 @@ pub mod extract;
 pub mod render_geometry;
 pub mod render_model;
 pub mod monolithic;
+/// The tag-resource xsync state (the monolithic caches' resource format).
+pub mod xsync;
 pub mod tag_function;
 pub mod render_import;
 pub mod render_method;

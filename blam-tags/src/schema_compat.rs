@@ -1317,7 +1317,7 @@ fn type_equivalence(class: WireClass) -> Option<TypeEquivalence> {
 
 /// `string id` or `old string id`.
 fn is_string_id(class: WireClass) -> bool {
-    matches!(class, WireClass::LeafChunk(field_type) if crate::convert::is_string_id_type(field_type))
+    matches!(class, WireClass::LeafChunk(field_type) if field_type.is_string_id())
 }
 
 /// Pair enum or flags options by *name*, never by ordinal: the two games

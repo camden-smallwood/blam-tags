@@ -45,6 +45,7 @@
 //!
 //!   In all cases the final on-disk frame count is `codec_count + 1`.
 
+use crate::game::Game;
 use crate::geometry::write_floats;
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
@@ -326,6 +327,29 @@ impl Pose {
 /// least version 16394"), and Halo CE MCC tool.exe accepts nothing newer than
 /// 16393.
 pub const JMA_ABSOLUTE_VERSION: u16 = 16394;
+
+/// The JMA-family (animation) text-format version `game`'s tools
+/// read/write, as their MCC tool.exe readers accept it:
+///
+/// - **Halo 1: 16392.** Halo CE tool.exe parses 16390–16393 only, and
+///   writes 16392 itself.
+/// - **Halo 2 and Halo 3+: 16394.** Both parse 16390–16395, but Halo 2's
+///   refuses anything below 16394 ("ANIMATION FILE IS OUTDATED! …
+///   expected at least version 16394") and Halo 3's warns that the import
+///   "may have problems later".
+///
+/// 16394 is a different layout, not a renumbering; see
+/// [`JMA_ABSOLUTE_VERSION`]. The later 16395 only adds
+/// an optional per-frame root transform block, which extraction does not
+/// need.
+pub fn jma_version(game: Game) -> u16 {
+    match game {
+        Game::Halo1 => 16392,
+        Game::Halo2 | Game::Halo3 => JMA_ABSOLUTE_VERSION,
+    }
+}
+
+
 
 /// The frame rate a JMA header gives when the animation names none: 30.
 pub const JMA_FRAME_RATE: u32 = 30;

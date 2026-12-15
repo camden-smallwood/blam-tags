@@ -199,7 +199,7 @@ impl PyGame {
     /// `blam_tags::animation::JMA_ABSOLUTE_VERSION`. The later 16395 only adds
     /// an optional per-frame root transform block, which extraction does not
     /// need.
-    fn jma_version(&self) -> u16 { blam_tags::game::Game::from(*self).jma_version() }
+    fn jma_version(&self) -> u16 { blam_tags::animation::jma_version(blam_tags::game::Game::from(*self)) }
     fn __repr__(&self) -> String { format!("{:?}", blam_tags::game::Game::from(*self)) }
 }
 

@@ -281,7 +281,7 @@ impl TagFile {
         // table lives in `convert` and is deliberately not repeated here; a
         // profile it does not know leaves the header zeroed, as before.
         for game in schema_profile_names(schema_path) {
-            if crate::convert::apply_editing_kit_mcc_header(&mut tag, &game).is_ok() {
+            if apply_editing_kit_mcc_header(&mut tag, &game).is_ok() {
                 break;
             }
         }
@@ -1027,6 +1027,79 @@ fn patch_live_reload_checksum(bytes: &mut [u8], main_stream: std::ops::Range<usi
     bytes[CHECKSUM_OFFSET..CHECKSUM_END].copy_from_slice(&checksum.to_le_bytes());
 }
 
+
+// ---- the MCC generation header a game's editing kit stamps
+
+/// The classic-container profiles: Halo CE and Halo 2.
+///
+/// Kept apart from blam-tags' `convert::CONVERSION_GAMES` because that list is the *reviewed*
+/// common base and its intersection is the catalog's coverage denominator —
+/// folding these in would drop it from 125 groups to 51. These convert on the
+/// strength of schema-derived matching plus whatever reviewed rules name them,
+/// and their coverage is reported per pair rather than counted against the base.
+///
+/// They differ from the MCC profiles in ways the converter has to respect: Halo
+/// CE bodies are big-endian, every struct GUID is all-zero (see
+/// `schema_struct_key`), Halo 2 carries versioned structs, and neither has an
+/// MCC generation header (see [`apply_editing_kit_mcc_header`]). A classic
+/// *target* also cannot be built by `TagFile::new`, so it needs a kit-authored
+/// template to start from.
+pub const CLASSIC_CONVERSION_GAMES: &[&str] = &["haloce_mcc", "halo2_mcc"];
+
+/// The definitions-directory name for Campaign Evolved: the on-disk folder
+/// name, not a value anything derives.
+pub const CAMPAIGN_EVOLVED_GAME: &str = "haloce_evolved";
+
+/// The generation every shipped Campaign Evolved tag blob carries:
+/// `(build_version, build_number, version)`.
+///
+/// Identical to Halo Reach's, which is the point — a CE `.ubulk` is a
+/// Reach-format tag. `TagFile::new` leaves all three at zero, which is the one
+/// value nothing shipped has, so an unstamped tag is one the simulation has
+/// never seen the like of.
+///
+/// Measured, not assumed: all 12,289 shipped tag blobs across all 101 groups
+/// read `1 / 2 / 0xffffffff`, with no per-group variation. The gate is
+/// `the_shipped_tag_header_generation`.
+pub const CAMPAIGN_EVOLVED_GENERATION: (i32, i32, u32) = (1, 2, u32::MAX);
+
+/// Stamp a freshly-created MCC tag with the file-header generation expected by
+/// the corresponding editing kit. `TagFile::new` deliberately initializes
+/// these fields to zero, which is sufficient for the library's own parser but
+/// is rejected (and can crash) in the native editing-kit tools.
+///
+/// Campaign Evolved rides along despite having no editing kit: it is the same
+/// question — which generation does a freshly created tag claim — and answering
+/// it in two places is how the CE case came to be missing in the first place.
+pub fn apply_editing_kit_mcc_header(tag: &mut TagFile, game: &str) -> Result<(), String> {
+    // A classic tag has no MCC generation to stamp: `write_classic_tag` copies
+    // the original 64-byte header through verbatim and patches only the
+    // checksum, so the three fields below are not part of its format. Writing
+    // them would corrupt the header bytes the kit reads.
+    if CLASSIC_CONVERSION_GAMES.contains(&game) {
+        return Ok(());
+    }
+    if game == CAMPAIGN_EVOLVED_GAME {
+        // Campaign Evolved carries Reach's generation exactly, because its
+        // `.ubulk` blobs *are* Reach-format tags (see the constant).
+        let (build_version, build_number, version) = CAMPAIGN_EVOLVED_GENERATION;
+        tag.header.build_version = build_version;
+        tag.header.build_number = build_number;
+        tag.header.version = version;
+        return Ok(());
+    }
+    let build_number = match game {
+        "halo3_mcc" | "halo3odst_mcc" => 1,
+        "haloreach_mcc" | "halo4_mcc" | "halo2amp_mcc" => 2,
+        _ => return Err(format!("No MCC tag-header defaults are known for {game}")),
+    };
+    tag.header.build_version = 1;
+    tag.header.build_number = build_number;
+    // Stock/tool-created tags use -1 when no per-file source revision is known.
+    tag.header.version = u32::MAX;
+    Ok(())
+}
+
 #[cfg(test)]
 mod new_tag_generation {
     use super::TagFile;
@@ -1044,7 +1117,7 @@ mod new_tag_generation {
     #[test]
     fn a_new_campaign_evolved_tag_carries_reachs_generation() {
         assert_eq!(generation("haloreach_mcc"), (1, 2, u32::MAX));
-        assert_eq!(generation("haloce_evolved"), crate::convert::CAMPAIGN_EVOLVED_GENERATION);
+        assert_eq!(generation("haloce_evolved"), super::CAMPAIGN_EVOLVED_GENERATION);
         assert_eq!(generation("halo3_mcc"), (1, 1, u32::MAX));
     }
 }

@@ -84,7 +84,7 @@ pub fn animations_to_dir(
     actor_name: &str,
     target: Game,
 ) -> Result<AnimSummary, ExtractError> {
-    let version = target.jma_version();
+    let version = crate::animation::jma_version(target);
     // Halo CE `model_animations` (antr) predates the gen3 codec-pack model
     // entirely — route it through the classic decoder.
     if &input.header.group_tag.to_be_bytes() == b"antr" {

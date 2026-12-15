@@ -825,10 +825,6 @@ pub(super) fn is_string_type(value: TagFieldType) -> bool {
     matches!(value, TagFieldType::String | TagFieldType::LongString)
 }
 
-pub fn is_string_id_type(value: TagFieldType) -> bool {
-    matches!(value, TagFieldType::StringId | TagFieldType::OldStringId)
-}
-
 pub(super) fn integer_field_value(field_type: TagFieldType, value: i128) -> Option<TagFieldData> {
     Some(match field_type {
         TagFieldType::CharInteger => TagFieldData::CharInteger(i8::try_from(value).ok()?),

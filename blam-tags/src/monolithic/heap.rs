@@ -110,11 +110,6 @@ fn place<T>(slots: &mut Vec<Option<T>>, index: usize, value: T) {
     }
 }
 
-/// How many deep the chunk walkers follow container chunks. Real caches nest
-/// them a few deep; each level costs only a 12-byte header, so without a limit
-/// a crafted file nests them until the stack overflows.
-pub(crate) const MAX_CHUNK_NESTING: u32 = 16;
-
 impl DataArrayHeader {
     /// An empty slot table for this array, grown by [`place`] only as far
     /// as the elements actually read.
@@ -412,7 +407,7 @@ impl PartitionHeap {
         chunk: MonolithicChunk,
     ) -> Result<Self, TagReadError> {
         let mut state = PartitionHeapState::default();
-        state.walk(reader, chunk.payload_end(), Depth::new(MAX_CHUNK_NESTING))?;
+        state.walk(reader, chunk.payload_end(), Depth::new(crate::io::limits::MAX_CHUNK_NESTING))?;
         Ok(Self { entries: state.entries, partitions: state.partitions })
     }
 

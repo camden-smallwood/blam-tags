@@ -50,7 +50,6 @@ mod control;
 mod chunk;
 mod heap;
 mod index;
-mod xsync;
 
 pub use cache::{MonolithicCache, SessionGuid};
 pub use control::{ControlReadError, ControlReadTally, read_struct_into};
@@ -61,7 +60,7 @@ pub use heap::{
     WideDataArrayHeader, WideDatumHandle, PAGE_BITS,
 };
 pub use index::{TagFileEntry, TagFileIndex, TagFileIndexHeader};
-pub use xsync::{ControlFixup, FixupAddress, FixupTier, XSyncState, XSyncStateHeader};
+pub use crate::xsync::{ControlFixup, FixupAddress, FixupTier, XSyncState, XSyncStateHeader};
 
 #[cfg(test)]
 mod never_panics_on_data {

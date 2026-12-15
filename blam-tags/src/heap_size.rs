@@ -130,7 +130,7 @@ fn resource_heap_size(resource: &TagResourceChunk) -> usize {
             exploded.capacity()
                 + struct_heap_size(struct_data)
                 + xsync_state.as_ref().map_or(0, |state| {
-                    size_of::<crate::monolithic::XSyncState>()
+                    size_of::<crate::xsync::XSyncState>()
                         + state.body.capacity()
                         + state.control_data.capacity()
                         + vec_bytes(&state.control_fixups)

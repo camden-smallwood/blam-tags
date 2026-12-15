@@ -30,7 +30,7 @@ use crate::io::slice;
 use super::chunk::MonolithicChunk;
 use super::heap::{PartitionBlock, PartitionHeap, TagFileBlocks, WideDatumHandle};
 use super::index::{TagFileEntry, TagFileIndex};
-use super::xsync::XSyncState;
+use crate::xsync::XSyncState;
 
 /// 16-byte session GUID at the start of `blob_index.dat`.
 pub type SessionGuid = [u8; 16];
@@ -104,7 +104,7 @@ impl MonolithicCache {
         let tgin_end = crate::io::bounded_chunk_end(tgin.payload_start, tgin.payload_size, file_len, "tgin")?;
 
         let mut parts = TginParts::default();
-        parts.walk(&mut reader, tgin_end, crate::io::limits::Depth::new(super::heap::MAX_CHUNK_NESTING))?;
+        parts.walk(&mut reader, tgin_end, crate::io::limits::Depth::new(crate::io::limits::MAX_CHUNK_NESTING))?;
         let TginParts { tag_index, tag_heap, cache_heap, tag_blocks } = parts;
 
         let tag_index = tag_index.ok_or(TagReadError::MissingChunk {

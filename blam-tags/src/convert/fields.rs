@@ -162,7 +162,7 @@ pub(super) fn compatible_field_shapes(source: TagFieldType, target: TagFieldType
         || (is_enum_type(source) && is_enum_type(target))
         || (is_flags_type(source) && is_flags_type(target))
         || (is_string_type(source) && is_string_type(target))
-        || (is_string_id_type(source) && is_string_id_type(target))
+        || (source.is_string_id() && target.is_string_id())
 }
 
 /// Whether a `mapping_function` curve is being matched across its two spellings.

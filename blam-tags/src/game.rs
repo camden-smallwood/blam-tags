@@ -223,27 +223,6 @@ impl Game {
             Game::Halo3 => Some(7),
         }
     }
-
-    /// The JMA-family (animation) text-format version this game's tools
-    /// read/write, as their MCC tool.exe readers accept it:
-    ///
-    /// - **Halo 1: 16392.** Halo CE tool.exe parses 16390–16393 only, and
-    ///   writes 16392 itself.
-    /// - **Halo 2 and Halo 3+: 16394.** Both parse 16390–16395, but Halo 2's
-    ///   refuses anything below 16394 ("ANIMATION FILE IS OUTDATED! …
-    ///   expected at least version 16394") and Halo 3's warns that the import
-    ///   "may have problems later".
-    ///
-    /// 16394 is a different layout, not a renumbering; see
-    /// [`crate::animation::JMA_ABSOLUTE_VERSION`]. The later 16395 only adds
-    /// an optional per-frame root transform block, which extraction does not
-    /// need.
-    pub fn jma_version(self) -> u16 {
-        match self {
-            Game::Halo1 => 16392,
-            Game::Halo2 | Game::Halo3 => crate::animation::JMA_ABSOLUTE_VERSION,
-        }
-    }
 }
 
 #[cfg(test)]

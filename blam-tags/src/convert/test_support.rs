@@ -2,7 +2,7 @@
 //! worker tests through the `test-support` feature so neither keeps a copy.
 //! Not part of the library's API.
 
-use super::{clean_field_key, is_enum_type, is_flags_type, is_real_scalar, is_string_id_type, real_field_value};
+use super::{clean_field_key, is_enum_type, is_flags_type, is_real_scalar, real_field_value};
 use crate::{StringIdData, TagFieldData, TagFieldType, TagFile, TagOptions, TagReferenceData};
 
 /// The first root field of a wanted type: its ordinal, its type and, for
@@ -117,7 +117,7 @@ pub fn seed_weapon_fields(tag: &mut TagFile, reference_group: u32) {
         .set(flag_value)
         .unwrap();
 
-    let string_id = first_direct_leaf(tag, is_string_id_type);
+    let string_id = first_direct_leaf(tag, TagFieldType::is_string_id);
     let string_value = if string_id.field_type == TagFieldType::StringId {
         TagFieldData::StringId(StringIdData {
             string: "converted-label".to_owned(),

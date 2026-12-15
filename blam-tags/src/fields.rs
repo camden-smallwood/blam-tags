@@ -260,6 +260,11 @@ const _: () = {
 };
 
 impl TagFieldType {
+    /// A string id field, current or old-style.
+    pub fn is_string_id(self) -> bool {
+        matches!(self, TagFieldType::StringId | TagFieldType::OldStringId)
+    }
+
     fn row(self) -> &'static FieldTypeRow {
         &FIELD_TYPES[self as usize]
     }

@@ -1392,7 +1392,7 @@ impl<'a> TagResource<'a> {
     /// state — control_data, fixups, root address, interop GUIDs.
     /// `None` for MCC-native `tgrc` resources and for any other
     /// resource shape.
-    pub fn xsync_state(&self) -> Option<&'a crate::monolithic::XSyncState> {
+    pub fn xsync_state(&self) -> Option<&'a crate::xsync::XSyncState> {
         match self.chunk {
             TagResourceChunk::Exploded { xsync_state: Some(state), .. } => Some(state.as_ref()),
             _ => None,

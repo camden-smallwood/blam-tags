@@ -29,22 +29,6 @@ pub const CONVERSION_PROFILES: &[&str] = &[
     CAMPAIGN_EVOLVED_GAME,
 ];
 
-/// The classic-container profiles: Halo CE and Halo 2.
-///
-/// Kept apart from [`CONVERSION_GAMES`] because that list is the *reviewed*
-/// common base and its intersection is the catalog's coverage denominator —
-/// folding these in would drop it from 125 groups to 51. These convert on the
-/// strength of schema-derived matching plus whatever reviewed rules name them,
-/// and their coverage is reported per pair rather than counted against the base.
-///
-/// They differ from the MCC profiles in ways the converter has to respect: Halo
-/// CE bodies are big-endian, every struct GUID is all-zero (see
-/// `schema_struct_key`), Halo 2 carries versioned structs, and neither has an
-/// MCC generation header (see [`apply_editing_kit_mcc_header`]). A classic
-/// *target* also cannot be built by `TagFile::new`, so it needs a kit-authored
-/// template to start from.
-pub const CLASSIC_CONVERSION_GAMES: &[&str] = &["haloce_mcc", "halo2_mcc"];
-
 /// The profile Campaign Evolved's schemas descend from, and the only one it
 /// converts with.
 pub const CAMPAIGN_EVOLVED_PARENT: &str = "haloreach_mcc";

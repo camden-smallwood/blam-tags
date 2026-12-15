@@ -25,7 +25,7 @@
 //! completeness, even though our corpus is exclusively v3.
 
 use crate::error::TagReadError;
-use super::heap::MAX_CHUNK_NESTING;
+use crate::io::limits::MAX_CHUNK_NESTING;
 use crate::io::limits::Depth;
 use crate::io::Endian;
 use crate::io::slice;
