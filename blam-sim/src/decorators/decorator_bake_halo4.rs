@@ -21,7 +21,7 @@ use crate::decorators::decorator_bake_reach::{
 };
 use crate::geometry::geometry_sampling::read_tag;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::geometry::geometry_sampling::LevelSampling;
 use crate::geometry::geometry_sampling_halo4::{Halo4Sample, Halo4SampleOutcome, Halo4Sampling, halo4_sample, sh_evaluate};
 use crate::scenario::scenario_constants::BspIndex;
@@ -256,7 +256,7 @@ fn block_bounds(members: &[usize], built: &[Built], inputs: &[ReachDecoratorPlac
     (lo, size, centre, radius)
 }
 
-fn read_set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
+fn read_set_definition(p: &BackendTags, set: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
     let tag = read_tag(p, set, warnings)?;
     let root = tag.root();
     let real = |n: &str| root.read_real(n).unwrap_or(0.0);
@@ -304,7 +304,7 @@ fn read_set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec
 /// order `[inferred: the child merge appends the sets block of the one
 /// element]`; the global transform is the first layer's that has a
 /// `decorators` element. `layers` = the root then each merged child.
-pub fn halo4_decorator_inputs_load(p: &mut dyn TagProvider, layers: &[std::sync::Arc<TagFile>]) -> ReachDecoratorInputs {
+pub fn halo4_decorator_inputs_load(p: &BackendTags, layers: &[std::sync::Arc<TagFile>]) -> ReachDecoratorInputs {
     let mut inputs = ReachDecoratorInputs { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], ..ReachDecoratorInputs::default() };
     let mut warnings = Vec::new();
     let mut first = true;

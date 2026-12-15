@@ -28,7 +28,7 @@ use std::path::Path;
 use blam_sim::physics::collision_bsp::{CollisionBspModel, CollisionLayout, CollisionSurface, CollisionTestFlags};
 use blam_sim::physics::collisions::{BspCollision, LeafLocator, LevelCollision, structure_leaf_clusters};
 use blam_sim::scenario::scenario_constants::BspMask;
-use blam_sim::tag_files::{BackendTags, TagProvider};
+use blam_sim::tag_files::BackendTags;
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
@@ -345,7 +345,7 @@ fn kit_gate(var: &str, game: GameId) -> Option<(Tally, BTreeMap<String, &'static
 /// [`kit_gate`] over the BSPs whose tag path starts with `prefix`.
 fn kit_gate_under(var: &str, game: GameId, prefix: &str) -> Option<(Tally, BTreeMap<String, &'static str>)> {
     let tags = kit_tags(var)?;
-    let mut kit = BackendTags::kit_folder(game, &tags, definitions_root());
+    let kit = BackendTags::kit_folder(game, &tags, definitions_root());
     let mut total = Tally::default();
     let mut layouts = BTreeMap::new();
     let mut supernoded = 0usize;
@@ -523,7 +523,7 @@ fn halo4_collision_answers_its_portals_and_surfaces_through_its_supernodes() {
 #[test]
 fn node_zero_of_040_voi_bsp_000_decodes_as_read_in_round_four() {
     let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo3, tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo3, tags, definitions_root());
     let tag = kit.read_tag(SBSP, "levels\\solo\\040_voi\\040_bsp_000").unwrap();
     let bsp = CollisionBspModel::from_structure_bsp(tag.root(), GameId::Halo3).unwrap();
     let node = bsp.nodes.node(0).unwrap();
@@ -563,7 +563,7 @@ fn port_rays() -> Vec<PortRay> {
 #[test]
 fn halo_ce_rays_agree_with_the_round_four_python_port() {
     let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
     let rays = port_rays();
     let mut models: BTreeMap<String, CollisionBspModel> = BTreeMap::new();
     let (mut hits, mut agree, mut misses_agree) = (0, 0, 0);
@@ -685,7 +685,7 @@ fn every_structure_leaf_has_a_collision_leaf() {
     // Halo CE: the render and collision leaf blocks have one count (5-ce
     // §A.1); a cluster lookup indexes one by the other.
     let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
     let tag = kit.read_tag(SBSP, "levels\\a10\\a10a").unwrap();
     let bsp = CollisionBspModel::from_structure_bsp(tag.root(), GameId::HaloCe).unwrap();
     let clusters = structure_leaf_clusters(tag.root());

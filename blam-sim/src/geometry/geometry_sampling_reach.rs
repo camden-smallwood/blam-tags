@@ -29,7 +29,7 @@ use crate::scenario::scenario_lightmap_reach::{
     direction_lut_read, fetch_per_vertex_bytes, reach_bsp_lighting, reach_probe, reach_sky_lighting,
 };
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// One active BSP's Reach lightmap textures and draw bindings.
 #[derive(Debug, Clone, Default)]
@@ -70,7 +70,7 @@ impl ReachSampling {
 
 /// Read the Reach lightmap textures of every active BSP, the direction LUT,
 /// the diffuse table and each sky's render model, each tag once.
-pub fn reach_sampling_load(p: &mut dyn TagProvider, level: &Level) -> ReachSampling {
+pub fn reach_sampling_load(p: &BackendTags, level: &Level) -> ReachSampling {
     let mut out = ReachSampling::default();
     let mut warnings = Vec::new();
     for b in &level.bsps {

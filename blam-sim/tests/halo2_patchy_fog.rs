@@ -32,19 +32,19 @@ fn reference(path: &str) -> TagRef {
 #[test]
 fn kit_patchy_fog_tags_read() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
-    let needle = halo2_patchy_fog_load(&mut kit, &reference("scenarios\\multi\\needle\\water")).expect("needle's patchy fog");
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let needle = halo2_patchy_fog_load(&kit, &reference("scenarios\\multi\\needle\\water")).expect("needle's patchy fog");
     eprintln!("needle water: {needle:?}");
     assert_eq!((needle.noise_map_scale, needle.strafing_multiplier, needle.zoom_multiplier, needle.rotation_multiplier), (2.0, 1.0, 1.0, 0.0));
     assert_eq!((needle.animation_period, needle.noise_vertical_scale_forward, needle.noise_vertical_scale_up), (60.0, 0.0, 1.0));
     assert!(needle.noise_map.as_ref().is_some_and(|map| map.path.eq_ignore_ascii_case("scenarios\\bitmaps\\solo\\earthcity\\nm\\bridge_fog")), "{:?}", needle.noise_map);
     assert!(needle.noise_images >= 1, "the noise map's images");
     assert!(!needle.separate_layer_depths && !needle.sort_behind_transparents);
-    let africa = halo2_patchy_fog_load(&mut kit, &reference("scenarios\\skies\\solo\\earthcity\\cinematic_newmombasa\\africa")).expect("africa");
+    let africa = halo2_patchy_fog_load(&kit, &reference("scenarios\\skies\\solo\\earthcity\\cinematic_newmombasa\\africa")).expect("africa");
     assert!(africa.separate_layer_depths && !africa.sort_behind_transparents, "flags 0x0001");
     assert_eq!(africa.wind_constant_velocity, [0.0, 0.05, 0.0]);
     // The control: a tag that is not there.
-    assert!(halo2_patchy_fog_load(&mut kit, &reference("scenarios\\multi\\needle\\no_such_fog")).is_err());
+    assert!(halo2_patchy_fog_load(&kit, &reference("scenarios\\multi\\needle\\no_such_fog")).is_err());
 }
 
 fn definition() -> PatchyFogDefinition {

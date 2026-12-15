@@ -24,7 +24,7 @@ use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_level_assembly_halo2::{Halo2LevelAssembly, halo2_level_assembly};
 use blam_sim::scenario::scenario_structure_objects_halo2::{read_environment_objects_halo2, scenario_structure_objects_sync_halo2};
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::{BackendTags, TagProvider};
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -34,8 +34,8 @@ const DELTA: &str = "scenarios\\solo\\05a_deltaapproach\\05a_deltaapproach";
 
 fn load(path: &str) -> Option<(BackendTags, Level)> {
     let tags = kit_tags("BLAM_TEST_H2EK")?;
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
-    let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     Some((kit, level))
 }
 
@@ -106,11 +106,11 @@ fn invariants(name: &str, level: &Level, a: &Halo2LevelAssembly) {
 
 #[test]
 fn ascension_assembles() {
-    let Some((mut kit, level)) = load(ASCENSION) else {
+    let Some((kit, level)) = load(ASCENSION) else {
         eprintln!("BLAM_TEST_H2EK not set: skipped");
         return;
     };
-    let a = halo2_level_assembly(&level, &mut kit);
+    let a = halo2_level_assembly(&level, &kit);
     print("ascension", &level, &a);
     invariants("ascension", &level, &a);
     let b = &a.bsps[0];
@@ -152,7 +152,7 @@ fn ascension_assembles() {
     // The triangle found holds the hit: its vertices interpolated at the
     // hit's weights give the collision point. The disagreeing case: the next
     // triangle of the section at the same weights does not.
-    let mut sampling = halo2_sampling_load(&mut kit, &level, &[(0, &tag)]);
+    let mut sampling = halo2_sampling_load(&kit, &level, &[(0, &tag)]);
     let mut none = |_: &blam_sim::tag_files::TagRef| -> Option<blam_sim::geometry::geometry_sampling::StoredTexels> { None };
     let (mut structure_hits, mut held, mut shifted) = (0, 0, 0);
     for o in &level.objects {
@@ -212,11 +212,11 @@ fn ascension_assembles() {
 
 #[test]
 fn delta_approach_assembles() {
-    let Some((mut kit, level)) = load(DELTA) else {
+    let Some((kit, level)) = load(DELTA) else {
         eprintln!("BLAM_TEST_H2EK not set: skipped");
         return;
     };
-    let a = halo2_level_assembly(&level, &mut kit);
+    let a = halo2_level_assembly(&level, &kit);
     print("05a", &level, &a);
     invariants("05a", &level, &a);
 

@@ -47,7 +47,7 @@ use crate::scenario::scenario_structure_objects_halo2::{EnvironmentSync, read_en
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_runtime_decals_halo2::{Halo2DecalMesh, halo2_decal_definitions_load, halo2_runtime_decals};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::TagProvider;
+use crate::tag_files::BackendTags;
 
 const CLUSTER_DATA_RESOURCE: &str = "scenario_cluster_data_resource";
 const DECORATORS_RESOURCE: &str = "scenario_decorators_resource";
@@ -123,12 +123,12 @@ impl Halo2LevelAssembly {
 }
 
 /// [`halo2_level_assembly_with`] with every builder on.
-pub fn halo2_level_assembly(level: &Level, p: &mut dyn TagProvider) -> Halo2LevelAssembly {
+pub fn halo2_level_assembly(level: &Level, p: &BackendTags) -> Halo2LevelAssembly {
     halo2_level_assembly_with(level, p, &Halo2AssemblyOptions::default())
 }
 
 /// Run the Halo 2 builders over `level` (module doc).
-pub fn halo2_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options: &Halo2AssemblyOptions) -> Halo2LevelAssembly {
+pub fn halo2_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo2AssemblyOptions) -> Halo2LevelAssembly {
     let mut out = Halo2LevelAssembly {
         bsps: Vec::new(),
         shaders: Vec::new(),

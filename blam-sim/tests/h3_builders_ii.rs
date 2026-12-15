@@ -38,8 +38,8 @@ const GUARDIAN: &str = "levels\\multi\\guardian\\guardian";
 
 fn guardian() -> Option<(BackendTags, Level)> {
     let tags = kit_tags("BLAM_TEST_H3EK")?;
-    let mut kit = BackendTags::kit_folder(GameId::Halo3, tags, definitions_root());
-    let level = level_load(&mut kit, GUARDIAN, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{GUARDIAN}: {e:?}"));
+    let kit = BackendTags::kit_folder(GameId::Halo3, tags, definitions_root());
+    let level = level_load(&kit, GUARDIAN, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{GUARDIAN}: {e:?}"));
     eprintln!(
         "guardian: {} bsps ({} lit), {} objects of {} placements, {} decals, {} decorator sets",
         level.bsps.len(),
@@ -83,7 +83,7 @@ fn median(mut v: Vec<f32>) -> f32 {
 fn object_lighting_takes_stored_probes_and_the_rays_land_near_them() {
     let Some((mut kit, level)) = guardian() else { return };
     let sampling = sampling(&mut kit, &level, SamplingOptions::default());
-    let mut inputs = object_lighting_inputs_load(&mut kit, &level);
+    let mut inputs = object_lighting_inputs_load(&kit, &level);
     let mut sources: std::collections::BTreeMap<String, usize> = Default::default();
     // Rule 4: a probed object without model flags or an air probe name takes
     // its stored probe exactly.
@@ -343,7 +343,7 @@ fn decorator_speed_work_changes_no_result() {
     use blam_sim::decorators::decorator_bake::decorator_bake_threads;
     let Some((mut kit, level)) = guardian() else { return };
     let sampling = sampling(&mut kit, &level, SamplingOptions::default());
-    let inputs = decorator_bake_inputs_load(&mut kit, &level);
+    let inputs = decorator_bake_inputs_load(&kit, &level);
     let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
     let dirs: [[f32; 3]; 10] = [[0.0, 0.0, -3.0], [0.0, 0.0, 3.0], [3.0, 0.0, 0.0], [-3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, -3.0, 0.0], [2.0, 2.0, -1.0], [-40.0, 7.0, -2.0], [9.0, -60.0, 1.0], [0.3, 0.2, -90.0]];
     let (mut rays, mut instance_hits) = (0usize, 0usize);
@@ -446,7 +446,7 @@ fn unlit_decorators_carry_the_tint_as_rgbe() {
 fn runtime_decals_take_the_offset_point_and_land_on_surfaces() {
     let Some((mut kit, level)) = guardian() else { return };
     let sampling = sampling(&mut kit, &level, SamplingOptions { albedo: false });
-    let inputs = runtime_decal_inputs_load(&mut kit, &level);
+    let inputs = runtime_decal_inputs_load(&kit, &level);
     eprintln!("decal systems: {}; warnings {:?}", inputs.systems.len(), inputs.warnings.iter().take(5).collect::<Vec<_>>());
 
     // The bake: test point and cluster.

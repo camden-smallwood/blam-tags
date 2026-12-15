@@ -17,12 +17,12 @@ use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::scenario::scenario_definitions::ScenarioChildReferencesBlock;
 
 use crate::scenario::scenario::{MergeLog, MergeSource, PlacementSource, tag_ref};
-use crate::tag_files::{TagProvider, decode_block};
+use crate::tag_files::{BackendTags, decode_block};
 
 /// Each child scenario of `root`, read, in merge order, with the
 /// [`PlacementSource`] its placements carry. Children that cannot be read are
 /// logged in `merges.missing`.
-pub(crate) fn load_children(p: &mut dyn TagProvider, root: TagStruct<'_>, merges: &mut MergeLog) -> Vec<(std::sync::Arc<TagFile>, PlacementSource)> {
+pub(crate) fn load_children(p: &BackendTags, root: TagStruct<'_>, merges: &mut MergeLog) -> Vec<(std::sync::Arc<TagFile>, PlacementSource)> {
     let game = p.game();
     let (children, _) = decode_block::<ScenarioChildReferencesBlock>(root, "child scenarios", game);
     let mut out = Vec::new();

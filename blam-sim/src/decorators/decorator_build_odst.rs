@@ -57,7 +57,7 @@ use crate::geometry::geometry_sampling::{LevelSampling, SampleOutcome, dot3, qua
 use crate::geometry::lightprobe_definitions::Sh9Rgb;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 // ---------------------------------------------------------------- inputs
 
@@ -189,7 +189,7 @@ fn read_layer(root: &TagStruct<'_>, inputs: &mut OdstDecoratorInputs, first: boo
 
 /// A set's definition: cull block size, types, and its render model's
 /// instance placements and box radius.
-fn set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec<String>) -> Option<OdstDecoratorSetDefinition> {
+fn set_definition(p: &BackendTags, set: &TagRef, warnings: &mut Vec<String>) -> Option<OdstDecoratorSetDefinition> {
     let tag = read_tag(p, set, warnings)?;
     let root = tag.root();
     let mut def = OdstDecoratorSetDefinition {
@@ -239,7 +239,7 @@ fn set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec<Stri
 /// The scenario's `decorators[0]`, from its `scenario_decorators_resource`
 /// tags in merge order where it merged any (the resource wins), else its
 /// own; each set's definition; each BSP's `cloned bsp flags`.
-pub fn odst_decorator_inputs_load(p: &mut dyn TagProvider, level: &Level) -> OdstDecoratorInputs {
+pub fn odst_decorator_inputs_load(p: &BackendTags, level: &Level) -> OdstDecoratorInputs {
     let m = &level.scenario;
     let mut inputs = OdstDecoratorInputs::default();
     let scenario = read_tag(p, &TagRef { group: "scenario".into(), path: m.path.clone() }, &mut inputs.warnings);

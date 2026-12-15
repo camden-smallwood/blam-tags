@@ -39,7 +39,7 @@ use crate::scenario::scenario_lightmap_halo4::{
 };
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_lighting_info_halo4::{Halo4AnalyticLight, Halo4LightingInfo, analytic_light_info, halo4_lighting_info_load};
-use crate::tag_files::TagProvider;
+use crate::tag_files::BackendTags;
 use crate::math::real_math::cross as cross3;
 use crate::math::real_math::dot as dot3;
 use crate::math::real_math::minus as sub3;
@@ -437,7 +437,7 @@ impl Halo4Sampling {
 
 /// Read every active BSP's lightmap textures and `stli`, each once.
 /// `entries` is indexed by scenario BSP.
-pub fn halo4_sampling_load(p: &mut dyn TagProvider, level: &Level, entries: &[Halo4BspEntryLighting]) -> Halo4Sampling {
+pub fn halo4_sampling_load(p: &BackendTags, level: &Level, entries: &[Halo4BspEntryLighting]) -> Halo4Sampling {
     let mut out = Halo4Sampling::default();
     let mut warnings = Vec::new();
     out.lighting_info = halo4_lighting_info_load(p, level, &mut warnings);

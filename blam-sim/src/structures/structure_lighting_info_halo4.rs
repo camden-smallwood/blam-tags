@@ -18,7 +18,7 @@ use crate::scenario::scenario_lightmap_halo4::SUN_ANALYTICAL_LIGHT;
 use crate::scenario::scenario_zone_state::Level;
 use crate::objects::object_lights_halo4::H4LightFunction;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::cross;
 
 /// `midnight_light_type_enum_definition`.
@@ -382,7 +382,7 @@ pub fn halo4_lighting_info_read(root: TagStruct<'_>) -> Halo4LightingInfo {
 }
 
 /// Every active BSP's `structure lighting_info`, each read once.
-pub fn halo4_lighting_info_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<(BspIndex, Halo4LightingInfo)> {
+pub fn halo4_lighting_info_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<(BspIndex, Halo4LightingInfo)> {
     let mut out = Vec::new();
     for b in &level.bsps {
         // Halo 4 names the stli from the sbsp (`structure lighting_info`,

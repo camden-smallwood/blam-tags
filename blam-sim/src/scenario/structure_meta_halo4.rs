@@ -43,7 +43,7 @@ use crate::scenario::scenario::{
 };
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// A `scenario attached effects` or `scenario attached lens flares` element.
 #[derive(Debug, Clone, PartialEq)]
@@ -193,7 +193,7 @@ fn copies_variant(kind: ObjectType) -> bool {
 /// [`ScenarioModel::placements`] (which keeps the family's creation order),
 /// with every placement index in [`ScenarioModel::object_names`] moved to
 /// match. Run after the child-scenario merge.
-pub fn structure_meta_merge_halo4(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> StructureMetaMerge {
+pub fn structure_meta_merge_halo4(p: &BackendTags, m: &mut ScenarioModel) -> StructureMetaMerge {
     let mut out = StructureMetaMerge::default();
     for b in 0..m.bsps.len() {
         let Some(r) = m.bsps[b].structure_metadata.clone() else { continue };
@@ -209,7 +209,7 @@ pub fn structure_meta_merge_halo4(p: &mut dyn TagProvider, m: &mut ScenarioModel
         let source = PlacementSource::Merged(m.merges.sources.len() as u16);
         let root = tag.root();
         let blocks = ["Effects markers", "Light Cones", "Objects", "Airprobes"].iter().map(|name| ((*name).to_owned(), block_len(&root, name))).collect();
-        m.merges.sources.push(MergeSource { group: r.group.clone(), path: r.path.clone(), blocks });
+        m.merges.sources.push(MergeSource { group: r.group.clone(), path: r.path, blocks });
         copy_markers(m, &root, bsp, &mut out);
         copy_objects(m, &root, bsp, source, &mut out);
         copy_airprobes(&root, bsp, &mut out);

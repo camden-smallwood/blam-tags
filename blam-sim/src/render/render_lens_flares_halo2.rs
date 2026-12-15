@@ -48,7 +48,7 @@
 use blam_tags::TagStruct;
 
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::cross;
 use crate::math::real_math::dot;
 use crate::math::real_math::minus as sub;
@@ -205,7 +205,7 @@ pub fn lens_flare_postprocess(d: &mut LensFlareDefinition) {
 }
 
 /// The `lens_flare` tag `r`.
-pub fn halo2_lens_flare_load(p: &mut dyn TagProvider, r: &TagRef) -> Result<LensFlareDefinition, String> {
+pub fn halo2_lens_flare_load(p: &BackendTags, r: &TagRef) -> Result<LensFlareDefinition, String> {
     let tag = p.read_tag_shared("lens_flare", &r.path).map_err(|e| format!("lens flare {}: {e}", r.path))?;
     let mut d = LensFlareDefinition::from_tag(r, &tag.root());
     d.bitmap_images = d
@@ -624,7 +624,7 @@ pub struct LightLensFlare {
 /// at the placement's position and forward, its colour the light's diffuse
 /// at the scenario light's value 1 (`sub_8ED2A0` clamps it to 0..1;
 /// `[inferred]` datum +212 is that colour), no fade.
-pub fn scenario_light_lens_flares(level: &crate::scenario::scenario_zone_state::Level, p: &mut dyn TagProvider, warnings: &mut Vec<String>) -> Vec<LightLensFlare> {
+pub fn scenario_light_lens_flares(level: &crate::scenario::scenario_zone_state::Level, p: &BackendTags, warnings: &mut Vec<String>) -> Vec<LightLensFlare> {
     use crate::objects::object_attachments_halo2::{halo2_light_load, halo2_scenario_lights};
     let mut out = Vec::new();
     for light in halo2_scenario_lights(level) {

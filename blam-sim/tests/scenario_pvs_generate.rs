@@ -18,7 +18,6 @@ use blam_sim::scenario::scenario_pvs::{CutsceneFlagInput, PvsValidity, StoredZon
 use blam_sim::scenario::scenario_pvs_generate::{
     GeneratedZoneSetPvs, PvsBuildContext, PvsGenerateInputs, portal_plane_indices, zone_set_pvs_generate, zone_set_pvs_write,
 };
-use blam_sim::tag_files::TagProvider;
 use blam_sim::visibility::visibility_collection::{PortalGraph, portal_graph_build_with};
 use blam_tags::game::GameId;
 use visibility_common::*;

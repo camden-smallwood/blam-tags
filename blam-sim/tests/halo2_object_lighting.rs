@@ -21,7 +21,6 @@ use blam_sim::render::render_objects_static_lighting_halo2::{
     CHOCOLATE_MOUNTAIN_GROUP, Halo2LightingSource, Halo2ObjectLightmapMode, Halo2Radiosity, Halo2RenderLighting, chocolate_mountain_load, halo2_type_index,
     object_lighting_from_radiosity,
 };
-use blam_sim::tag_files::TagProvider;
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_level_assembly_halo2::halo2_level_assembly;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
@@ -34,17 +33,17 @@ const OLDMOMBASA: &str = "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa";
 
 fn earthcity_2() -> Option<(BackendTags, Level)> {
     let tags = kit_tags("BLAM_TEST_H2EK")?;
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
-    let level = level_load(&mut kit, OLDMOMBASA, Some(BspSelection::SingleBsp(1)), &CreationOptions::default()).expect("03a loads");
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let level = level_load(&kit, OLDMOMBASA, Some(BspSelection::SingleBsp(1)), &CreationOptions::default()).expect("03a loads");
     Some((kit, level))
 }
 
 #[test]
 fn kit_unsampled_objects_keep_the_default_record() {
-    let Some((mut kit, level)) = earthcity_2() else { return };
-    let a = halo2_level_assembly(&level, &mut kit);
+    let Some((kit, level)) = earthcity_2() else { return };
+    let a = halo2_level_assembly(&level, &kit);
     let mut warnings = Vec::new();
-    let global = chocolate_mountain_load(&mut kit, &level, &mut warnings);
+    let global = chocolate_mountain_load(&kit, &level, &mut warnings);
     let (mut missed, mut sampled) = (0, 0);
     for (i, light) in a.object_lights.iter().enumerate() {
         let placement = &level.scenario.placements[level.objects[i].placement as usize];
@@ -73,12 +72,12 @@ fn kit_unsampled_objects_keep_the_default_record() {
 
 #[test]
 fn kit_scenery_find_their_lightmap_object_info() {
-    let Some((mut kit, level)) = earthcity_2() else { return };
+    let Some((kit, level)) = earthcity_2() else { return };
     let lightmap = level.bsps.iter().find(|b| b.index == 1).and_then(|b| b.lightmap.as_ref()).expect("earthcity_2's lightmap");
     // `scenery object info[0].unique ID` as stored.
     assert_eq!(lightmap.scenery_probes.first().map(|s| s.unique_id), Some(269_746_245));
     assert!(lightmap.scenery_probes.iter().all(|s| s.unique_id != 0));
-    let a = halo2_level_assembly(&level, &mut kit);
+    let a = halo2_level_assembly(&level, &kit);
     let per_vertex = a.object_lights.iter().filter(|l| matches!(l.mode, Halo2ObjectLightmapMode::PerVertex(_))).count();
     eprintln!("03a bsp 1: {per_vertex} objects per-vertex of {} entries", lightmap.scenery_probes.len());
     assert!(per_vertex > 0, "placed scenery find their entry");
@@ -94,8 +93,8 @@ fn kit_scenery_find_their_lightmap_object_info() {
 
 #[test]
 fn kit_global_lighting_reads_and_maps_objects() {
-    let Some((mut kit, level)) = earthcity_2() else { return };
-    let a = halo2_level_assembly(&level, &mut kit);
+    let Some((kit, level)) = earthcity_2() else { return };
+    let a = halo2_level_assembly(&level, &kit);
     assert!(a.warnings.iter().all(|w| !w.starts_with("global lighting")), "{:?}", a.warnings);
     let global = a.global_lighting.as_ref().expect("globals' default global lighting reads");
     assert_eq!(global.tag.group, CHOCOLATE_MOUNTAIN_GROUP);

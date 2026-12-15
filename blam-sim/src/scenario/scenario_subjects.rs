@@ -39,7 +39,7 @@ use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::{MergeLog, MergeSource, PlacementSource, ScenarioError, tag_ref};
 use crate::scenario::scenario_constants::LevelFamily;
 use crate::scenario::scenario_resources::{RESOURCE_TYPES, load_resources, resource_references};
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 // ---------------------------------------------------------------------------
 // The table
@@ -1024,7 +1024,7 @@ pub fn read_subjects(root: TagStruct<'_>, game: GameId) -> SubjectTable {
 /// indexes [`SubjectTable::merges`] in the order `scenario_load` gives its
 /// own merge log; the resource tags only this table reads (trigger volumes,
 /// comments, dumplings) come after those.
-pub fn read_subjects_merged(p: &mut dyn TagProvider, path: &str) -> Result<SubjectTable, ScenarioError> {
+pub fn read_subjects_merged(p: &BackendTags, path: &str) -> Result<SubjectTable, ScenarioError> {
     let game = p.game();
     let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
     let root_tag = p.read_tag_shared("scenario", path)?;
@@ -1070,7 +1070,7 @@ struct ExtraResource {
     source: PlacementSource,
 }
 
-fn load_extra_resources(p: &mut dyn TagProvider, root: TagStruct<'_>, game: GameId, merges: &mut MergeLog) -> Vec<ExtraResource> {
+fn load_extra_resources(p: &BackendTags, root: TagStruct<'_>, game: GameId, merges: &mut MergeLog) -> Vec<ExtraResource> {
     let mut out = Vec::new();
     for (r, per_bsp) in resource_references(root, game) {
         let Some(kind) = RESOURCE_TYPES.iter().find(|k| k.group == r.group) else { continue };
@@ -1805,7 +1805,7 @@ mod tests {
     fn every_kit_scenario_resolves_every_row() {
         let mut failures = Vec::new();
         for (var, game) in KITS {
-            let Some(mut k) = kit(var, game) else {
+            let Some(k) = kit(var, game) else {
                 eprintln!("{}: {var} unset, skipped", game.as_str());
                 continue;
             };
@@ -1851,7 +1851,7 @@ mod tests {
     #[test]
     fn kit_check_controls_fail() {
         let mut ran = 0;
-        if let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) {
+        if let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) {
             let path = "levels\\multi\\guardian\\guardian";
             let tag = k.read_tag_shared("scenario", path).expect("guardian");
             let defs_tag = schema(GameId::Halo3, "scenario").expect("halo3 scenario.json");
@@ -1881,7 +1881,7 @@ mod tests {
             assert!(nested.iter().any(|f| f.contains("scripting data/point sets/pointz (absent in the definitions too)")));
             ran += 1;
         }
-        if let Some(mut k) = kit(blam_tags::test_kits::ODST_KIT, GameId::Halo3Odst) {
+        if let Some(k) = kit(blam_tags::test_kits::ODST_KIT, GameId::Halo3Odst) {
             // A row absent in the definitions, not just the tag: on a tag
             // whose older layout lacks `arg devices` (so the real row is an
             // informational absence), a misspelt block still fails.
@@ -2023,7 +2023,7 @@ mod tests {
         if let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) {
             // A campaign level: its players start somewhere.
             let path = "levels\\solo\\040_voi\\040_voi";
-            let table = read_subjects_merged(&mut k, path).expect("040_voi");
+            let table = read_subjects_merged(&k, path).expect("040_voi");
             let direct = direct_count(&mut k, path, "player starting locations");
             eprintln!("040_voi: {} player starts (direct {direct})", table.count(SubjectBlockId::PlayerStartingLocation));
             assert!(direct > 0);
@@ -2034,7 +2034,7 @@ mod tests {
             let path = "levels\\multi\\riverworld\\riverworld";
             let tag = k.read_tag_shared("scenario", path).expect("riverworld");
             let document = read_subjects(tag.root(), GameId::Halo3);
-            let merged = read_subjects_merged(&mut k, path).expect("riverworld merged");
+            let merged = read_subjects_merged(&k, path).expect("riverworld merged");
             let scenery = SubjectBlockId::Object(ObjectType::Scenery);
             let crates = SubjectBlockId::Object(ObjectType::Crate);
             eprintln!(
@@ -2050,9 +2050,9 @@ mod tests {
             // The resource's own palette names the tags.
             assert!(merged.block(scenery).expect("scenery").elements.iter().any(|e| e.definition.is_some()));
         }
-        if let Some(mut k) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) {
+        if let Some(k) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) {
             let path = "levels\\a10\\a10";
-            let table = read_subjects_merged(&mut k, path).expect("a10");
+            let table = read_subjects_merged(&k, path).expect("a10");
             let own = table
                 .blocks
                 .iter()

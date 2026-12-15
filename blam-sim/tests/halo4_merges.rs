@@ -19,7 +19,7 @@ use blam_sim::geometry::geometry_sampling::quaternion_basis;
 use blam_sim::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4, structure_instance_groups_read_halo4};
 use blam_sim::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, structure_bsp_prefab_merge_halo4};
 use blam_sim::structures::structures::structure_bsp_read;
-use blam_sim::tag_files::{BackendTags, TagProvider};
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::RealQuaternion;
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -96,7 +96,7 @@ fn groups_agree(a: &InstanceGroups, b: &InstanceGroups, tol: f32) -> Result<f32,
 /// against the stored groups of prefab-free BSPs, over every level BSP.
 #[test]
 fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
-    let Some((mut k, tags)) = kit() else { return };
+    let Some((k, tags)) = kit() else { return };
     let bsps = level_bsps(&tags);
     eprintln!("{} level bsps", bsps.len());
 
@@ -118,7 +118,7 @@ fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
         };
         let unmerged = model.clone();
         let collision = CollisionBspModel::from_structure_bsp(tag.root(), GameId::Halo4).ok();
-        let merge = structure_bsp_prefab_merge_halo4(&mut k, &tag, &mut model, collision.as_ref());
+        let merge = structure_bsp_prefab_merge_halo4(&k, &tag, &mut model, collision.as_ref());
         if !merge.ran {
             continue;
         }
@@ -235,9 +235,9 @@ fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
 /// (`scenario_load` runs the merge for Halo 4).
 #[test]
 fn halo4_structure_meta_merges_objects_markers_and_cones() {
-    let Some((mut k, _)) = kit() else { return };
+    let Some((k, _)) = kit() else { return };
     let path = "environments\\solo\\m80_delta\\m80_delta";
-    let mut m = scenario_load(&mut k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let mut m = scenario_load(&k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let merge = m.structure_meta.take().expect("Halo 4 scenario_load runs the structure_meta merge");
     let door = "door_airlock_one_enter_maya";
     // The disagreeing case: the loose tags themselves (every placement the

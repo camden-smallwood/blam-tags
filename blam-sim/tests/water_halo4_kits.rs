@@ -20,7 +20,7 @@
 use blam_sim::geometry::water_halo4::{Halo4BspWater, halo4_water_load, halo4_water_parts_read, triangle_record};
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::{BackendTags, TagProvider};
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -35,8 +35,8 @@ const WITH_WATER: [&str; 6] = [
 
 fn load(path: &str) -> Option<(BackendTags, Level)> {
     let tags = kit_tags("BLAM_TEST_H4EK")?;
-    let mut kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
-    let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
+    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     Some((kit, level))
 }
 
@@ -62,9 +62,9 @@ fn halo4_kit_water_reads_its_cluster_parts() {
     let mut levels_with = 0;
     let mut total_parts = 0;
     for path in WITH_WATER {
-        let Some((mut kit, level)) = load(path) else { return };
+        let Some((kit, level)) = load(path) else { return };
         let mut warnings = Vec::new();
-        let water = halo4_water_load(&mut kit, &level, &mut warnings);
+        let water = halo4_water_load(&kit, &level, &mut warnings);
         let (parts, triangles) = summary(path, &water, &warnings);
         total_parts += parts;
         levels_with += usize::from(parts > 0);
@@ -95,16 +95,16 @@ fn halo4_kit_water_reads_its_cluster_parts() {
 
 #[test]
 fn halo4_kit_water_control_levels() {
-    let Some((mut kit, level)) = load("levels\\multi\\ca_warhouse\\ca_warhouse") else { return };
+    let Some((kit, level)) = load("levels\\multi\\ca_warhouse\\ca_warhouse") else { return };
     let mut warnings = Vec::new();
-    let water = halo4_water_load(&mut kit, &level, &mut warnings);
+    let water = halo4_water_load(&kit, &level, &mut warnings);
     let (parts, _) = summary("ca_warhouse", &water, &warnings);
     assert_eq!(parts, 0, "ca_warhouse has no water");
 
     // The cluster rule: z11_valhalla's river read as if no cluster owned
     // its meshes keeps the parts' triangles but names no cluster, which
     // `halo4_water_load` skips; read with its owners, every part has one.
-    let Some((mut kit, level)) = load("levels\\multi\\z11_valhalla\\z11_valhalla") else { return };
+    let Some((kit, level)) = load("levels\\multi\\z11_valhalla\\z11_valhalla") else { return };
     let Some(sbsp) = level.scenario.bsps.first().and_then(|b| b.structure.clone()) else { panic!("z11_valhalla names no BSP") };
     let tag = kit.read_tag(&sbsp.group, &sbsp.path).unwrap_or_else(|e| panic!("{}: {e}", sbsp.path));
     let (unowned, _) = halo4_water_parts_read(tag.root(), "render geometry", |_| None);

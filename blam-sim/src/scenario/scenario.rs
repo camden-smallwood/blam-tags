@@ -60,7 +60,7 @@ use blam_tags_definitions::structures::structure_bsp_definitions::{
 use crate::objects::object_placement::{GameEngine, ObjectType};
 use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
 use crate::scenario::scenario_sky::ScenarioSky;
-use crate::tag_files::{TagLoadError, TagProvider, TagRef, decode_block};
+use crate::tag_files::{TagLoadError, BackendTags, TagRef, decode_block};
 
 /// A scenario with its resources merged: everything a level load needs from
 /// the scenario tag, owned and `Send`.
@@ -525,13 +525,13 @@ impl From<TagLoadError> for ScenarioError {
 /// object names, the AI conversations and the BSP switch volumes but never
 /// calls the merge the tag build runs (`scenario_merge_child_scenarios`, CE
 /// MCC tag_test `0x8733D0`), so Sapien shows the parent's own placements only.
-pub fn scenario_load(p: &mut dyn TagProvider, path: &str) -> Result<ScenarioModel, ScenarioError> {
+pub fn scenario_load(p: &BackendTags, path: &str) -> Result<ScenarioModel, ScenarioError> {
     scenario_load_with(p, path, false)
 }
 
 /// [`scenario_load`], with Halo CE's child scenarios appended when
 /// `merge_halo1_children` (the game's and tag build's level, 2-ce §1.8).
-fn scenario_load_with(p: &mut dyn TagProvider, path: &str, merge_halo1_children: bool) -> Result<ScenarioModel, ScenarioError> {
+fn scenario_load_with(p: &BackendTags, path: &str, merge_halo1_children: bool) -> Result<ScenarioModel, ScenarioError> {
     let game = p.game();
     let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
     let root_tag = p.read_tag_shared("scenario", path)?;
@@ -1959,17 +1959,17 @@ mod tests {
     #[test]
     fn halo1_level_leaves_child_scenarios_unmerged() {
         let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
-        let mut k = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
+        let k = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
         let path = "levels\\a10\\a10";
         let places = |m: &ScenarioModel, tag: &str| m.placements.iter().any(|p| p.definition.as_ref().is_some_and(|d| d.path == tag));
         let (pelican, ring) = ("vehicles\\pelican\\pelican_astral", "scenery\\halo\\halo");
 
-        let level = scenario_load(&mut k, path).expect("a10");
+        let level = scenario_load(&k, path).expect("a10");
         assert!(level.merges.sources.is_empty(), "{:?}", level.merges.sources.iter().map(|s| &s.path).collect::<Vec<_>>());
         assert!(level.placements.iter().all(|p| p.source == PlacementSource::Scenario));
         assert!(!places(&level, pelican) && !places(&level, ring));
 
-        let merged = scenario_load_with(&mut k, path, true).expect("a10 merged");
+        let merged = scenario_load_with(&k, path, true).expect("a10 merged");
         assert_eq!(merged.merges.sources.len(), 4);
         assert!(places(&merged, pelican) && places(&merged, ring));
         assert_eq!(merged.placements.iter().filter(|p| p.source == PlacementSource::Scenario).count(), level.placements.len());

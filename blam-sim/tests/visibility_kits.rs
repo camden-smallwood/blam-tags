@@ -26,7 +26,6 @@ use blam_sim::scenario::scenario_pvs::{
     scenario_zone_set_pvs_repair_with, zone_set_pvs_read, zone_set_pvs_validity,
 };
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::tag_files::TagProvider;
 use blam_sim::visibility::visibility_collection::{
     CameraClusterState, PortalGraph, VisibilityRegion, VisibilityRules, portal_graph_build_with, starting_cluster,
 };
@@ -534,7 +533,7 @@ fn the_scenario_models_stored_pvs_builds_the_same_graph_as_the_tags() {
     use blam_sim::visibility::visibility_collection::portal_graph_build;
     let Some(mut kit) = kit(GameId::Halo3) else { return };
     let voi = "levels\\solo\\040_voi\\040_voi";
-    let m = scenario_load(&mut kit, voi).expect("040_voi loads");
+    let m = scenario_load(&kit, voi).expect("040_voi loads");
     let scenario = kit.read_tag("scenario", voi).expect("040_voi");
     let from_tag = zone_set_pvs_read(scenario.root(), GameId::Halo3);
     drop(scenario);

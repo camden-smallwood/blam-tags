@@ -205,7 +205,7 @@ fn every_game_loads_its_first_selection() {
         let whole = load(&mut k, "levels\\solo\\040_voi\\040_voi", Some(BspSelection::ZoneSet(all as u16)));
         eprintln!("040_voi all: {} objects against the intro's {}", whole.objects.len(), level.objects.len());
         assert!(whole.objects.len() > level.objects.len());
-        let more = level_load(&mut k, "levels\\solo\\040_voi\\040_voi", None, &CreationOptions { not_automatically: true, game_mode: None }).unwrap();
+        let more = level_load(&k, "levels\\solo\\040_voi\\040_voi", None, &CreationOptions { not_automatically: true, game_mode: None }).unwrap();
         assert!(more.objects.len() > level.objects.len());
     }
 
@@ -261,7 +261,6 @@ fn halo4_merges_in_the_level(k: &mut BackendTags, level: &Level) {
     use blam_sim::scenario::scenario::ObjectIdSource;
     use blam_sim::scenario::scenario_lightmap::{lightmap_bsp_validity, scenario_lightmap_read};
     use blam_sim::structures::structures::structure_bsp_read;
-    use blam_sim::tag_files::TagProvider;
 
     let m = &level.scenario;
     let lightmaps = m.lightmap.as_ref().and_then(|r| k.read_tag(&r.group, &r.path).ok()).map(|t| scenario_lightmap_read(&t, GameId::Halo4)).unwrap_or_default();
@@ -318,11 +317,11 @@ fn halo4_merges_in_the_level(k: &mut BackendTags, level: &Level) {
 #[test]
 fn deadlock_creates_both_chain_link_gate_leaves() {
     use blam_sim::objects::object_placement::objects_create_from_scenario;
-    let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
+    let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
         eprintln!("skip: BLAM_TEST_H3EK not set");
         return;
     };
-    let level = level_load(&mut k, "levels\\multi\\deadlock\\deadlock", None, &CreationOptions::default()).expect("deadlock loads");
+    let level = level_load(&k, "levels\\multi\\deadlock\\deadlock", None, &CreationOptions::default()).expect("deadlock loads");
     let m = &level.scenario;
     let leaves: Vec<usize> = (0..m.placements.len())
         .filter(|&i| m.placements[i].definition.as_ref().is_some_and(|d| d.path.ends_with("deadlock_chainlinkgate_ii")))
@@ -353,18 +352,18 @@ fn halo2_clusters_list_their_instances() {
     use blam_sim::visibility::visibility_collection::VisibilityRules;
     use blam_sim::visibility::visibility_portal_traversal::visibility_build_region;
     use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
-    let Some(mut k) = kit("BLAM_TEST_H2EK", GameId::Halo2) else {
+    let Some(k) = kit("BLAM_TEST_H2EK", GameId::Halo2) else {
         eprintln!("skip: BLAM_TEST_H2EK not set");
         return;
     };
-    let level = level_load(&mut k, "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa", None, &CreationOptions::default()).expect("03a loads");
+    let level = level_load(&k, "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa", None, &CreationOptions::default()).expect("03a loads");
     let s = &level.bsps[0].structure;
     let listing = |i: u16| -> Vec<u16> {
         s.clusters.iter().enumerate().filter(|(_, c)| c.instance_buckets.iter().any(|b| b.instances.contains(&i))).map(|(c, _)| c as u16).collect()
     };
     assert!((0..s.instances.len() as u16).all(|i| !listing(i).is_empty()), "every instance is listed by a cluster");
     // deltatap (one BSP, 78 instances) lists every instance too.
-    let dtap = level_load(&mut k, "scenarios\\multi\\deltatap\\deltatap", None, &CreationOptions::default()).expect("deltatap loads");
+    let dtap = level_load(&k, "scenarios\\multi\\deltatap\\deltatap", None, &CreationOptions::default()).expect("deltatap loads");
     let d = &dtap.bsps[0].structure;
     let listed: std::collections::HashSet<u16> = d.clusters.iter().flat_map(|c| c.instance_buckets.iter().flat_map(|b| b.instances.iter().copied())).collect();
     assert_eq!((d.instances.len(), listed.len()), (78, 78), "deltatap: every instance is listed by a cluster");
@@ -372,7 +371,7 @@ fn halo2_clusters_list_their_instances() {
     assert_eq!(listing(door), [33], "cluster 33 alone lists the door");
     let centre = s.instances[usize::from(door)].world_sphere_center;
     assert!((centre.x + 580.64).abs() < 0.05 && (centre.y + 625.94).abs() < 0.05, "the definition's sphere through the instance: {centre:?}");
-    let doors = blam_sim::visibility::visibility_doors_level::level_doors(&level, &mut k);
+    let doors = blam_sim::visibility::visibility_doors_level::level_doors(&level, &k);
     let rules = VisibilityRules::for_family(level.scenario.family);
     let looking = |i: f32| VisibilityProjection {
         position: RealPoint3d { x: -592.0, y: -626.3, z: 2.6 },

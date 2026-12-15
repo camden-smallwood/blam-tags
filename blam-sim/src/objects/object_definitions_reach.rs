@@ -32,7 +32,7 @@ use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealRectangle3d, RealVector3d}
 
 use crate::geometry::geometry_sampling::object_struct;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::TagProvider;
+use crate::tag_files::BackendTags;
 
 /// `rectangle3d_bounding_sphere`: the box's centre and the distance from it
 /// to the `(x1, y1, z1)` corner, in the game's operation order (M
@@ -96,7 +96,7 @@ pub fn render_model_node0_inverse(render_model: &TagStruct<'_>) -> Option<RealMa
 /// The model's runtime bounding sphere (`model_postprocess_bounding_sphere`)
 /// for the `model` tag at `model_path`: the origin and 0 when it has no
 /// render model or the render model does not read.
-pub fn model_runtime_bounding_sphere(p: &mut dyn TagProvider, model_path: &str) -> (RealPoint3d, f32) {
+pub fn model_runtime_bounding_sphere(p: &BackendTags, model_path: &str) -> (RealPoint3d, f32) {
     let render = match p.read_tag_shared("model", model_path) {
         Ok(tag) => tag_ref_field(&tag.root(), "render model"),
         Err(_) => None,
@@ -111,7 +111,7 @@ pub fn model_runtime_bounding_sphere(p: &mut dyn TagProvider, model_path: &str) 
 /// `object_postprocess`. `object`: the definition's object struct (any
 /// struct above it: the object struct is found as
 /// [`object_struct`] finds it).
-pub fn object_postprocess_bounding_sphere(p: &mut dyn TagProvider, object: &TagStruct<'_>) -> (RealPoint3d, f32) {
+pub fn object_postprocess_bounding_sphere(p: &BackendTags, object: &TagStruct<'_>) -> (RealPoint3d, f32) {
     let Some(object) = object_struct(*object, 0) else { return (RealPoint3d::ZERO, 0.0) };
     let (offset, radius) = (object.read_point3d("bounding offset"), object.read_real("bounding radius").unwrap_or(0.0));
     let model = if radius <= 0.0 { tag_ref_field(&object, "model").map(|m| model_runtime_bounding_sphere(p, &m.path)) } else { None };
@@ -120,7 +120,7 @@ pub fn object_postprocess_bounding_sphere(p: &mut dyn TagProvider, object: &TagS
 
 /// Where a Reach object's bounding radius comes from, read for a definition
 /// tag: `(stored radius, offset, radius)`; `None` when the tag does not read.
-pub fn object_definition_bounding_sphere(p: &mut dyn TagProvider, group: &str, path: &str) -> Option<(f32, RealPoint3d, f32)> {
+pub fn object_definition_bounding_sphere(p: &BackendTags, group: &str, path: &str) -> Option<(f32, RealPoint3d, f32)> {
     let tag = p.read_tag_shared(group, path).ok()?;
     let root = tag.root();
     let stored = object_struct(root, 0)?.read_real("bounding radius").unwrap_or(0.0);
@@ -187,14 +187,14 @@ mod tests {
     fn kit_bipeds_and_vehicles_get_their_render_models_sphere() {
         use crate::tag_files::BackendTags;
         let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
-        let mut kit = BackendTags::kit_folder(blam_tags::game::GameId::HaloReach, tags, blam_tags::test_kits::definitions_root());
+        let kit = BackendTags::kit_folder(blam_tags::game::GameId::HaloReach, tags, blam_tags::test_kits::definitions_root());
         let cases = [
             ("biped", "objects\\characters\\spartans\\spartans", 0.449_023, [0.013_519, 0.000_053, 0.380_728]),
             ("biped", "objects\\characters\\elite\\elite", 0.599_527, [0.044_366, 0.000_021, 0.416_214]),
             ("vehicle", "objects\\vehicles\\human\\warthog\\warthog", 1.183_607, [-0.046_977, -0.001_589, 0.379_574]),
         ];
         for (group, path, radius, offset) in cases {
-            let (stored, o, r) = object_definition_bounding_sphere(&mut kit, group, path).unwrap_or_else(|| panic!("{path} reads"));
+            let (stored, o, r) = object_definition_bounding_sphere(&kit, group, path).unwrap_or_else(|| panic!("{path} reads"));
             println!("{path}: stored {stored}, offset {o:?}, radius {r}");
             assert_eq!(stored, 0.0, "{path}: the tag stores 0");
             assert!((r - radius).abs() < 1e-5, "{path}: {r} vs {radius}");

@@ -74,7 +74,7 @@ use blam_tags::math::RealPoint3d;
 use crate::structures::structure_lighting_info_halo4::halo4_function_bytes;
 use crate::sky_atm::atmosphere_fog_halo4::{Halo4Atmosphere, halo4_atmosphere_weights};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::cross;
 use crate::math::real_math::dot;
 
@@ -396,7 +396,7 @@ impl Halo4PatchyFogLevel {
 
 /// The scenario's `atmosphere globals` and every setting's extras, each
 /// `fogg` read again (H4-A keeps neither).
-pub fn halo4_patchy_fog_load(p: &mut dyn TagProvider, atmosphere: &Halo4Atmosphere) -> Halo4PatchyFogLevel {
+pub fn halo4_patchy_fog_load(p: &BackendTags, atmosphere: &Halo4Atmosphere) -> Halo4PatchyFogLevel {
     let mut out = Halo4PatchyFogLevel::default();
     if let Some(r) = &atmosphere.globals {
         match p.read_tag_shared(&r.group, &r.path) {

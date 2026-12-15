@@ -125,10 +125,10 @@ fn functions_scale_and_darken() {
 #[test]
 fn kit_elite_change_colors() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut warnings = Vec::new();
     let elite = TagRef { group: "biped".to_owned(), path: "objects\\characters\\elite\\elite".to_owned() };
-    let colors = halo2_change_colors_load(&mut kit, &elite, &mut warnings).expect("the elite");
+    let colors = halo2_change_colors_load(&kit, &elite, &mut warnings).expect("the elite");
     eprintln!("elite: {} change colours, variants {:?}, default {:?}, warnings {warnings:?}", colors.colors.len(), colors.model_variants, colors.default_variant);
     assert_eq!(colors.colors.len(), 4);
     assert_eq!(colors.colors[0].permutations.len(), 19);
@@ -147,5 +147,5 @@ fn kit_elite_change_colors() {
     let other = choose_change_colors(&colors, [10.0, 20.0, 3.0], None, 0, &none);
     assert_eq!(other[0], [1.0; 3]);
     // The kit's tag: missing is an error.
-    assert!(halo2_change_colors_load(&mut kit, &TagRef { group: "biped".to_owned(), path: "objects\\characters\\elite\\no_such".to_owned() }, &mut warnings).is_none());
+    assert!(halo2_change_colors_load(&kit, &TagRef { group: "biped".to_owned(), path: "objects\\characters\\elite\\no_such".to_owned() }, &mut warnings).is_none());
 }

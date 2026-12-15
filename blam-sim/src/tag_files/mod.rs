@@ -7,15 +7,16 @@
 //! Halo CE and Halo 2 tags carry no layout of their own, so theirs are read
 //! with their group's definitions; later games' tags read their own.
 //!
-//! Where tags come from is a [`TagProvider`]: [`BackendTags`] reads any
+//! Where tags come from is a [`BackendTags`]: it reads any
 //! store (a [`TagFilesBackend`], such as a kit's `tags` folder), through the
 //! store's instance table where the host keeps one, with the host's own
-//! copies of tags (unsaved edits) read in place of their files. Level readers take a provider directly and read
-//! each tag once, raw and uncached ([`TagProvider::read_tag`]), decoding only
+//! copies of tags (unsaved edits) read in place of their files. Level readers take one directly and read
+//! each tag raw ([`BackendTags::read_tag_shared`]), decoding only
 //! the blocks they need ([`decode_block`], [`decode_struct_at`]) before
 //! dropping it: a parsed level tag is many times its file size.
 //! [`TagCache::forget`] drops a decoded tag the cache no longer needs to keep.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -85,24 +86,6 @@ pub struct TagRef {
     pub path: String,
 }
 
-/// Where a game's tags come from. Every read is raw and uncached: the caller
-/// decodes what it needs and drops the tag.
-pub trait TagProvider {
-    /// The game whose tags this reads.
-    fn game(&self) -> GameId;
-
-    /// The tag at `path` of `group` (the group's name, `scenario`), parsed but
-    /// not decoded, and not kept.
-    fn read_tag(&mut self, group: &str, path: &str) -> Result<TagFile, TagLoadError>;
-
-    /// [`Self::read_tag`] for a reader that only looks at the tag: a host
-    /// that keeps parsed tags (Baboon's tag store) hands out the one it
-    /// keeps instead of parsing or copying. By default, a fresh read.
-    fn read_tag_shared(&mut self, group: &str, path: &str) -> Result<std::sync::Arc<TagFile>, TagLoadError> {
-        self.read_tag(group, path).map(std::sync::Arc::new)
-    }
-}
-
 /// Tags read raw out of a store (a [`TagFilesBackend`]: a kit's tags folder,
 /// or whatever store the host has), as the level readers read them; through
 /// the store's instance table when one is given, so a tag a load reads again
@@ -122,8 +105,8 @@ pub struct BackendTags {
     /// each held once and shared with every reader that only looks.
     documents: Vec<(String, String, Arc<TagFile>)>,
     /// Every tag read, in order, as `group:path`: the load's record, for
-    /// notes and tests.
-    pub reads: Vec<String>,
+    /// notes and tests. A load reads on one thread, hence the `RefCell`.
+    reads: RefCell<Vec<String>>,
 }
 
 /// A tag path as [`BackendTags`] compares it: `\`-separated, lower case.
@@ -137,7 +120,7 @@ impl BackendTags {
     /// `definitions/<game>/`).
     pub fn new(backend: Arc<dyn TagFilesBackend>, game: GameId, definitions: &Path) -> Self {
         let groups = TagGroupTable::for_definitions(definitions, game);
-        Self { backend, game, groups, instances: None, documents: Vec::new(), reads: Vec::new() }
+        Self { backend, game, groups, instances: None, documents: Vec::new(), reads: RefCell::new(Vec::new()) }
     }
 
     /// A kit's tags folder: `tags`, read with the layouts under
@@ -146,6 +129,14 @@ impl BackendTags {
         let definitions = definitions.into();
         let source = TagSource::LooseFolder { root: tags.into(), game: Some(game), definitions_root: definitions.clone() };
         Self::new(Arc::new(source), game, &definitions)
+    }
+
+    /// No store at all: only the copies given with [`Self::with_document`]
+    /// read, and every other tag is missing. For reading one document
+    /// alone, with its references logged as missing.
+    pub fn documents_only(game: GameId) -> Self {
+        let groups = Arc::new(TagGroupTable::default());
+        Self { backend: Arc::new(NoTagFiles(game)), game, groups, instances: None, documents: Vec::new(), reads: RefCell::new(Vec::new()) }
     }
 
     /// Read through `instances`, pinning in `scope` (the load this is part
@@ -188,8 +179,43 @@ impl BackendTags {
         TagFileName::new(group_tag, group, path.replace('/', "\\"))
     }
 
-    fn load(&mut self, group: &str, path: &str, flags: LoadTagFlags) -> Result<Arc<TagFile>, TagLoadError> {
-        self.reads.push(format!("{group}:{path}"));
+    /// The game whose tags this reads.
+    pub fn game(&self) -> GameId {
+        self.game
+    }
+
+    /// Every tag read so far, in order, as `group:path`.
+    pub fn reads(&self) -> Vec<String> {
+        self.reads.borrow().clone()
+    }
+
+    /// How many tags have been read so far.
+    pub fn read_count(&self) -> usize {
+        self.reads.borrow().len()
+    }
+
+    /// The reads so far ([`Self::reads`]), taken.
+    pub fn take_reads(&self) -> Vec<String> {
+        std::mem::take(&mut self.reads.borrow_mut())
+    }
+
+    /// The tag at `path` of `group` (the group's name, `scenario`), parsed
+    /// but not decoded: the caller's own copy, which a fresh read does not
+    /// keep in the instance table.
+    pub fn read_tag(&self, group: &str, path: &str) -> Result<TagFile, TagLoadError> {
+        self.load(group, path, LoadTagFlags::FOR_EDITOR).map(Arc::unwrap_or_clone)
+    }
+
+    /// [`Self::read_tag`] for a reader that only looks at the tag: the
+    /// instance table's shared tag, when reading through one, read and parsed
+    /// once per load however many readers ask, never copied; a host copy is
+    /// shared too. Without a table, a fresh read.
+    pub fn read_tag_shared(&self, group: &str, path: &str) -> Result<Arc<TagFile>, TagLoadError> {
+        self.load(group, path, LoadTagFlags::NONE)
+    }
+
+    fn load(&self, group: &str, path: &str, flags: LoadTagFlags) -> Result<Arc<TagFile>, TagLoadError> {
+        self.reads.borrow_mut().push(format!("{group}:{path}"));
         if let Some(tag) = self.document(group, path) {
             return Ok(tag);
         }
@@ -210,20 +236,40 @@ impl BackendTags {
     }
 }
 
-impl TagProvider for BackendTags {
-    fn game(&self) -> GameId {
-        self.game
+/// A store with no tags ([`BackendTags::documents_only`]).
+struct NoTagFiles(GameId);
+
+impl TagFilesBackend for NoTagFiles {
+    fn game(&self) -> Option<GameId> {
+        Some(self.0)
     }
 
-    fn read_tag(&mut self, group: &str, path: &str) -> Result<TagFile, TagLoadError> {
-        self.load(group, path, LoadTagFlags::FOR_EDITOR).map(Arc::unwrap_or_clone)
+    fn root_directory_path(&self) -> &Path {
+        Path::new("")
     }
 
-    /// The instance table's shared tag, when reading through one: read and
-    /// parsed once per load however many readers ask, never copied; a host
-    /// copy is shared too.
-    fn read_tag_shared(&mut self, group: &str, path: &str) -> Result<Arc<TagFile>, TagLoadError> {
-        self.load(group, path, LoadTagFlags::NONE)
+    fn load_from_backend(&self, tag: &TagFileName) -> Result<Arc<TagFile>, TagFilesError> {
+        Err(TagFilesError::NotFound(format!("{}: no such tag", tag.normalized_name()).into()))
+    }
+
+    fn tag_file_exists(&self, _: &TagFileName) -> bool {
+        false
+    }
+
+    fn tag_file_read_only(&self, _: &TagFileName) -> bool {
+        true
+    }
+
+    fn tag_file_stamp(&self, _: &TagFileName) -> Option<blam_tags::tag_files::tag_files_sync::TagFileStamp> {
+        None
+    }
+
+    fn tag_file_path(&self, _: &TagFileName) -> Option<PathBuf> {
+        None
+    }
+
+    fn tag_file_name_from_path(&self, _: &Path) -> Option<TagFileName> {
+        None
     }
 }
 
@@ -253,11 +299,23 @@ pub fn decode_block<T: TagStructDecode>(root: TagStruct<'_>, block: &str, game: 
     (values, cx.finish())
 }
 
-/// One game's tags, read through a provider, decoded through their group's
-/// type and kept until forgotten.
+/// One game's tags, decoded through their group's type, postprocessed, and
+/// kept until forgotten: the postprocess stage over the raw instances.
+///
+/// The tools load a tag in two halves: `tag_load_into_instance` reads the raw
+/// instance (through the instance loaders and the tag files), and the
+/// group's postprocess procs run over it unless the load asked for
+/// `_load_tag_dont_postprocess_bit` (reach-tool_faux `tag_groups.cpp`,
+/// `tag_load_into_instance`). Here the raw half is [`BackendTags`] (through
+/// the store's [`TagInstances`] where the host keeps them, so a tag the
+/// level readers also read is one parse) loaded with
+/// [`LoadTagFlags::DONT_POSTPROCESS`], and this cache is the other half: it
+/// decodes the raw instance through its group's type and runs
+/// [`postprocess_group`] over the decoded value, which it keeps.
 pub struct TagCache {
     game: GameId,
-    provider: Box<dyn TagProvider>,
+    /// The raw instances' reader, which level readers share ([`Self::tags`]).
+    tags: BackendTags,
     /// The folder holding each game's `definitions/<game>/`.
     definitions: PathBuf,
     /// The game's groups: a reference's group tag (`weap`) to its name (`weapon`).
@@ -274,22 +332,28 @@ impl TagCache {
         if groups.groups().next().is_none() {
             return Err(format!("{}: no tag groups for {}", definitions.display(), game.as_str()));
         }
-        let provider = Box::new(BackendTags::kit_folder(game, tags, definitions.clone()));
-        Ok(TagCache { game, provider, definitions, groups, loaded: HashMap::new() })
+        let tags = BackendTags::kit_folder(game, tags, definitions.clone());
+        Ok(TagCache { game, tags, definitions, groups, loaded: HashMap::new() })
     }
 
-    /// Tags read through `provider`, with `definitions` (the folder holding
-    /// each game's `definitions/<game>/`) naming the groups references give
-    /// by tag. When the definitions can't be read, every reference's group is
+    /// Tags read through `tags`, with `definitions` (the folder holding each
+    /// game's `definitions/<game>/`) naming the groups references give by
+    /// tag. When the definitions can't be read, every reference's group is
     /// reported unknown by [`Self::get`]; [`Self::load`] still works by name.
-    pub fn with_provider(provider: Box<dyn TagProvider>, definitions: PathBuf) -> Self {
-        let game = provider.game();
+    pub fn with_tags(tags: BackendTags, definitions: PathBuf) -> Self {
+        let game = tags.game();
         let groups = TagGroupTable::for_definitions(&definitions, game);
-        TagCache { game, provider, definitions, groups, loaded: HashMap::new() }
+        TagCache { game, tags, definitions, groups, loaded: HashMap::new() }
     }
 
     pub fn game(&self) -> GameId {
         self.game
+    }
+
+    /// The raw instances' reader, for a level reader sharing the cache's
+    /// store with the simulation.
+    pub fn tags(&self) -> &BackendTags {
+        &self.tags
     }
 
     /// The folder holding each game's `definitions/<game>/`.
@@ -324,7 +388,7 @@ impl TagCache {
     /// The tag decoded as [`Self::load`] does, but not kept: for a tag read
     /// once (a level's BSPs), so the cache never holds it.
     pub fn load_transient(&mut self, group: &str, path: &str) -> Result<LoadedTag, TagLoadError> {
-        let tag = self.provider.read_tag_shared(group, path)?;
+        let tag = self.tags.load(group, path, LoadTagFlags::DONT_POSTPROCESS)?;
         let (mut value, report) =
             blam_tags_definitions::decode_group(group, self.game, tag.root()).ok_or_else(|| TagLoadError::NoType(group.to_owned()))?;
         let mut postprocess = PostprocessReport::default();
@@ -336,22 +400,6 @@ impl TagCache {
     /// the next [`Self::load`] reads it again. Holders of its `Rc` keep theirs.
     pub fn forget(&mut self, group: &str, path: &str) {
         self.loaded.remove(&(group.to_owned(), path.to_ascii_lowercase()));
-    }
-}
-
-/// The cache reads raw tags through its provider, uncached, so a level reader
-/// can share it with the simulation.
-impl TagProvider for TagCache {
-    fn game(&self) -> GameId {
-        self.game
-    }
-
-    fn read_tag(&mut self, group: &str, path: &str) -> Result<TagFile, TagLoadError> {
-        self.provider.read_tag(group, path)
-    }
-
-    fn read_tag_shared(&mut self, group: &str, path: &str) -> Result<std::sync::Arc<TagFile>, TagLoadError> {
-        self.provider.read_tag_shared(group, path)
     }
 }
 

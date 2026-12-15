@@ -61,7 +61,7 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::visibility::visibility_collection::PortalGraph;
 use crate::math::real_math::cross;
 use crate::math::real_math::dot;
@@ -371,7 +371,7 @@ impl WeatherSystem {
 }
 
 /// The `weather_system` tag `r`.
-pub fn halo2_weather_system_load(p: &mut dyn TagProvider, r: &TagRef) -> Result<WeatherSystem, String> {
+pub fn halo2_weather_system_load(p: &BackendTags, r: &TagRef) -> Result<WeatherSystem, String> {
     let tag = p.read_tag_shared("weather_system", &r.path).map_err(|e| format!("weather system {}: {e}", r.path))?;
     Ok(WeatherSystem::from_tag(r, &tag.root()))
 }

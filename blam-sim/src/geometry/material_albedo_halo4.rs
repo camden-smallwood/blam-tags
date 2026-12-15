@@ -50,7 +50,7 @@ use crate::geometry::geometry_sampling::{StoredTexels, read_tag};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// The runtime property of a texture name (M `0x1427568C0`).
 pub fn runtime_property(name: &str) -> Option<usize> {
@@ -160,8 +160,8 @@ fn parameters(root: &TagStruct<'_>) -> Vec<Parameter> {
 
 /// `bitmap path` to a bitmap tag (M `0x140C973E0`): as written, then with
 /// its extensions cut, then the file name under the default bitmaps.
-fn bitmap_from_path(p: &mut dyn TagProvider, path: &str) -> Option<TagRef> {
-    let exists = |p: &mut dyn TagProvider, path: &str| p.read_tag_shared("bitmap", path).is_ok();
+fn bitmap_from_path(p: &BackendTags, path: &str) -> Option<TagRef> {
+    let exists = |p: &BackendTags, path: &str| p.read_tag_shared("bitmap", path).is_ok();
     let cut = |s: &str| -> String {
         let mut s = s.to_string();
         while let Some(i) = s.rfind('.') {
@@ -177,7 +177,7 @@ fn bitmap_from_path(p: &mut dyn TagProvider, path: &str) -> Option<TagRef> {
 /// A material's postprocess, as far as the albedo reads it. `None` when the
 /// reference is not a `material` or does not read.
 pub fn material_albedo_load(
-    p: &mut dyn TagProvider,
+    p: &BackendTags,
     material: &TagRef,
     textures: &mut Vec<(StoredTexels, u8)>,
     texture_index: &mut HashMap<String, Option<usize>>,
@@ -250,7 +250,7 @@ pub fn material_albedo_load(
 }
 
 /// Every active BSP's materials.
-pub fn halo4_albedo_load(p: &mut dyn TagProvider, level: &Level) -> Halo4AlbedoSet {
+pub fn halo4_albedo_load(p: &BackendTags, level: &Level) -> Halo4AlbedoSet {
     let mut out = Halo4AlbedoSet::default();
     let mut index: HashMap<String, Option<usize>> = HashMap::new();
     let mut cache: HashMap<String, Option<Halo4MaterialAlbedo>> = HashMap::new();

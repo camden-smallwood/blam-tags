@@ -61,7 +61,7 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_cluster_palettes::{ClusterBounds, ClusterPalettes, cluster_palettes};
 use crate::structures::structure_runtime_decals::{DecalMesh, runtime_decal_inputs_load, runtime_decals};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// The resource group whose palettes replace the scenario's.
 const CLUSTER_DATA_RESOURCE: &str = "scenario_cluster_data_resource";
@@ -333,13 +333,13 @@ pub fn atmosphere_setting_index(cluster_atmosphere: Option<u8>, palette: &[Atmos
 }
 
 /// [`halo3_level_assembly_with`] with every builder on.
-pub fn halo3_level_assembly(level: &Level, p: &mut dyn TagProvider) -> Halo3LevelAssembly {
+pub fn halo3_level_assembly(level: &Level, p: &BackendTags) -> Halo3LevelAssembly {
     halo3_level_assembly_with(level, p, &AssemblyOptions::default())
 }
 
 /// Run the Halo 3 / ODST builders over `level` (module doc), reading what
 /// they need through `p`, each tag once and dropped.
-pub fn halo3_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options: &AssemblyOptions) -> Halo3LevelAssembly {
+pub fn halo3_level_assembly_with(level: &Level, p: &BackendTags, options: &AssemblyOptions) -> Halo3LevelAssembly {
     halo3_level_assembly_with_objects(level, p, options, None)
 }
 
@@ -347,7 +347,7 @@ pub fn halo3_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
 /// objects' collision `objects` (`lights_distant_lighting_at_point_new` does
 /// not ignore objects); the assembly keeps them
 /// ([`Halo3LevelAssembly::object_colliders`]).
-pub fn halo3_level_assembly_with_objects(level: &Level, p: &mut dyn TagProvider, options: &AssemblyOptions, objects: Option<Arc<dyn ObjectColliders>>) -> Halo3LevelAssembly {
+pub fn halo3_level_assembly_with_objects(level: &Level, p: &BackendTags, options: &AssemblyOptions, objects: Option<Arc<dyn ObjectColliders>>) -> Halo3LevelAssembly {
     let game = level.scenario.game;
     let mut out = Halo3LevelAssembly {
         game,
@@ -514,7 +514,7 @@ struct ScenarioSide {
     camera_fx_palette: Vec<RawCameraFxEntry>,
 }
 
-fn read_scenario_side(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> ScenarioSide {
+fn read_scenario_side(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> ScenarioSide {
     let mut side = ScenarioSide { atmospheric: None, camera_effects: None, atmosphere_palette: Vec::new(), camera_fx_palette: Vec::new() };
     // The layer that owns the cluster data (E-A's merge: a loaded primary
     // resource takes the category from the scenario).
@@ -584,7 +584,7 @@ fn read_camera_fx_palette(root: TagStruct<'_>) -> Vec<RawCameraFxEntry> {
 }
 
 /// The `skya` decoded and run through tool's postprocess.
-fn read_atmosphere(p: &mut dyn TagProvider, r: &TagRef, game: GameId, warnings: &mut Vec<String>) -> Option<AtmosphereInUse> {
+fn read_atmosphere(p: &BackendTags, r: &TagRef, game: GameId, warnings: &mut Vec<String>) -> Option<AtmosphereInUse> {
     match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => {
             let (mut parameters, _) = SkyAtmParameters::decode_root(t.root(), game);
@@ -600,7 +600,7 @@ fn read_atmosphere(p: &mut dyn TagProvider, r: &TagRef, game: GameId, warnings: 
 
 /// Every camera effects tag the level reads, each once: the scenario's, the
 /// globals' default and the palette entries'.
-fn read_camera_fx(p: &mut dyn TagProvider, scenario: Option<TagRef>, palette: Vec<RawCameraFxEntry>, game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
+fn read_camera_fx(p: &BackendTags, scenario: Option<TagRef>, palette: Vec<RawCameraFxEntry>, game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
     let default = match p.read_tag_shared(GLOBALS.0, GLOBALS.1) {
         Ok(t) => tag_ref_field(&t.root(), "default camera fx settings"),
         Err(e) => {
@@ -630,7 +630,7 @@ struct CameraFxReader<'w> {
 }
 
 impl CameraFxReader<'_> {
-    fn read(&mut self, p: &mut dyn TagProvider, r: &TagRef) -> Option<usize> {
+    fn read(&mut self, p: &BackendTags, r: &TagRef) -> Option<usize> {
         let key = r.path.to_ascii_lowercase();
         if let Some(&i) = self.seen.get(&key) {
             return i;

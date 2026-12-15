@@ -42,8 +42,8 @@ fn load() -> Option<(BackendTags, Level)> {
         eprintln!("kit skipped: BLAM_TEST_H4EK unset");
         return None;
     };
-    let mut kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
-    let level = level_load(&mut kit, VALHALLA, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{VALHALLA}: {e:?}"));
+    let kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
+    let level = level_load(&kit, VALHALLA, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{VALHALLA}: {e:?}"));
     Some((kit, level))
 }
 
@@ -76,7 +76,7 @@ fn summary(name: &str, a: &Halo4LevelAssembly) -> (usize, usize, usize, usize, u
 
 #[test]
 fn valhalla_havok_environment() {
-    let Some((mut kit, mut level)) = load() else { return };
+    let Some((kit, mut level)) = load() else { return };
     for w in level.warnings.iter().filter(|w| w.contains("havok") || w.contains("Havok")) {
         eprintln!("  warning: {w}");
     }
@@ -99,8 +99,8 @@ fn valhalla_havok_environment() {
     assert!(level.collision.havok_filter.is_some());
 
     // 2. Rays down from the decorator placements.
-    let layers = scenario_layers(&mut kit, &level, &mut Vec::new());
-    let inputs = halo4_decorator_inputs_load(&mut kit, &layers);
+    let layers = scenario_layers(&kit, &level, &mut Vec::new());
+    let inputs = halo4_decorator_inputs_load(&kit, &layers);
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let axes = if inputs.axes.iter().any(|a| a.iter().all(|c| *c == 0.0)) { identity } else { inputs.axes };
     let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
@@ -173,15 +173,15 @@ fn valhalla_havok_environment() {
     // materials load, the hits' albedo varies and the desert reads warm
     // (mean red above mean blue). Control: the white fallback a material
     // without a `color_map` gets would give red = blue.
-    let albedo = halo4_albedo_load(&mut kit, &level);
+    let albedo = halo4_albedo_load(&kit, &level);
     let materials = albedo.bsps.iter().flat_map(|(_, v)| v.iter()).count();
     let loaded = albedo.bsps.iter().flat_map(|(_, v)| v.iter()).filter(|m| m.is_some()).count();
     let with_colour = albedo.bsps.iter().flat_map(|(_, v)| v.iter()).flatten().filter(|m| m.properties[0].is_some() || m.properties[2].is_some()).count();
     eprintln!("albedo: {loaded}/{materials} materials loaded, {with_colour} with a colour or blend map, {} bitmaps; warnings {:?}", albedo.textures.len(), albedo.warnings.iter().take(5).collect::<Vec<_>>());
     assert!(loaded * 10 >= materials * 9, "{loaded} of {materials} materials loaded");
-    let mut sampling = halo4_sampling_load(&mut kit, &level, &[Halo4BspEntryLighting::default()]);
+    let mut sampling = halo4_sampling_load(&kit, &level, &[Halo4BspEntryLighting::default()]);
     sampling.albedo = Some(albedo);
-    let mappings = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: false });
+    let mappings = level_sampling_load(&kit, &level, SamplingOptions { albedo: false });
     let (mut n, mut sum, mut distinct) = (0usize, [0.0f64; 3], Vec::<[u8; 3]>::new());
     for (pos, _) in placements.iter().take(500) {
         let start = RealPoint3d { x: pos[0], y: pos[1], z: pos[2] + 1.0 };
@@ -204,10 +204,10 @@ fn valhalla_havok_environment() {
     // 3 and 4. The bake and object lighting, then the control without the
     // Havok filter (rays fall back to the structure BSP).
     let options = Halo4AssemblyOptions::default();
-    let with = halo4_level_assembly_with(&level, &mut kit, &options);
+    let with = halo4_level_assembly_with(&level, &kit, &options);
     let (lit, without, red_only, records, air) = summary("havok", &with);
     let filter = level.collision.havok_filter.take();
-    let control = halo4_level_assembly_with(&level, &mut kit, &options);
+    let control = halo4_level_assembly_with(&level, &kit, &options);
     let (c_lit, c_without, c_red_only, c_records, c_air) = summary("control", &control);
     level.collision.havok_filter = filter;
     assert!(lit > 20_000 && c_lit > 20_000);

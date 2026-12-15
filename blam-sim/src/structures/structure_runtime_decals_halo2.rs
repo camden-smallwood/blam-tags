@@ -52,7 +52,7 @@ use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::cross;
 use crate::math::real_math::dot;
 use crate::math::real_math::minus as sub;
@@ -161,7 +161,7 @@ impl Halo2DecalDefinition {
 }
 
 /// Every decal tag the scenario's decals (and their chains) use, read once.
-pub fn halo2_decal_definitions_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo2DecalDefinition> {
+pub fn halo2_decal_definitions_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo2DecalDefinition> {
     let mut out: HashMap<String, Halo2DecalDefinition> = HashMap::new();
     let heads: Vec<TagRef> = level.scenario.decals.iter().filter_map(|d| d.definition.clone()).collect();
     halo2_decal_definitions_add(p, &mut out, heads, warnings);
@@ -170,7 +170,7 @@ pub fn halo2_decal_definitions_load(p: &mut dyn TagProvider, level: &Level, warn
 
 /// `heads` and their chains added to `out`, each tag read once (an
 /// effect's `decal` parts name theirs).
-pub fn halo2_decal_definitions_add(p: &mut dyn TagProvider, out: &mut HashMap<String, Halo2DecalDefinition>, heads: impl IntoIterator<Item = TagRef>, warnings: &mut Vec<String>) {
+pub fn halo2_decal_definitions_add(p: &BackendTags, out: &mut HashMap<String, Halo2DecalDefinition>, heads: impl IntoIterator<Item = TagRef>, warnings: &mut Vec<String>) {
     let mut todo: Vec<TagRef> = heads.into_iter().collect();
     while let Some(r) = todo.pop() {
         let key = r.path.to_ascii_lowercase();

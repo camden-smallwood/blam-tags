@@ -35,7 +35,7 @@ use blam_tags::{TagBlock, TagFieldData, TagStruct};
 
 use crate::scenario::scenario::{MergeLog, MergeSource, PlacementSource, ScenarioError, tag_ref};
 use crate::scenario::scenario_constants::LevelFamily;
-use crate::tag_files::TagProvider;
+use crate::tag_files::BackendTags;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -303,7 +303,7 @@ pub fn read_ai_shapes(root: TagStruct<'_>, game: GameId) -> AiShapes {
 /// (their zones and hints keep their own tag's indices; `source` says
 /// which tag) and Halo 4's `ai pathfinding data` (`pathfinding`) tag's
 /// `hints[]`. The other games: the same as [`read_ai_shapes`].
-pub fn read_ai_shapes_merged(p: &mut dyn TagProvider, path: &str) -> Result<AiShapes, ScenarioError> {
+pub fn read_ai_shapes_merged(p: &BackendTags, path: &str) -> Result<AiShapes, ScenarioError> {
     let game = p.game();
     let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
     let root_tag = p.read_tag_shared("scenario", path)?;
@@ -917,7 +917,7 @@ pub(crate) mod tests {
     fn every_kit_scenario_reads_its_ai_shapes() {
         let mut failures = Vec::new();
         for (var, game) in KITS {
-            let Some(mut k) = kit(var, game) else {
+            let Some(k) = kit(var, game) else {
                 eprintln!("{}: {var} unset, skipped", game.as_str());
                 continue;
             };
@@ -993,11 +993,11 @@ pub(crate) mod tests {
     /// multiplayer level) has none and reads none.
     #[test]
     fn known_levels_with_and_without_ai() {
-        let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
+        let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
             eprintln!("BLAM_TEST_H3EK unset, skipped");
             return;
         };
-        let voi = read_ai_shapes_merged(&mut k, "levels\\solo\\040_voi\\040_voi").expect("040_voi");
+        let voi = read_ai_shapes_merged(&k, "levels\\solo\\040_voi\\040_voi").expect("040_voi");
         let c = voi.counts();
         eprintln!("040_voi: {c:?}");
         assert!(c.zones > 0 && c.firing_positions > 0 && c.areas > 0);
@@ -1007,7 +1007,7 @@ pub(crate) mod tests {
             let with_area = z.firing_positions.iter().filter(|f| f.area.is_some_and(|a| (a as usize) < z.areas.len())).count();
             assert_eq!(listed, with_area, "zone {}", z.name);
         }
-        let guardian = read_ai_shapes_merged(&mut k, "levels\\multi\\guardian\\guardian").expect("guardian");
+        let guardian = read_ai_shapes_merged(&k, "levels\\multi\\guardian\\guardian").expect("guardian");
         eprintln!("guardian: {:?}", guardian.counts());
         assert!(guardian.zones.is_empty());
     }
@@ -1015,7 +1015,7 @@ pub(crate) mod tests {
     /// Halo 4: the merged read adds the `pathfinding` tag's hints.
     #[test]
     fn halo4_merged_read_adds_the_pathfinding_tags_hints() {
-        let Some(mut k) = kit("BLAM_TEST_H4EK", GameId::Halo4) else {
+        let Some(k) = kit("BLAM_TEST_H4EK", GameId::Halo4) else {
             eprintln!("BLAM_TEST_H4EK unset, skipped");
             return;
         };
@@ -1025,7 +1025,7 @@ pub(crate) mod tests {
                 continue;
             };
             let own = read_ai_shapes(tag.root(), GameId::Halo4);
-            let merged = read_ai_shapes_merged(&mut k, path).expect("merged");
+            let merged = read_ai_shapes_merged(&k, path).expect("merged");
             eprintln!("{path}: own {:?}\n  merged {:?}\n  sources {:?} missing {:?}", own.counts(), merged.counts(), merged.merges.sources.iter().map(|s| &s.path).collect::<Vec<_>>(), merged.merges.missing);
             assert!(merged.hints.len() >= own.hints.len());
             assert!(merged.unresolved.is_empty(), "{:?}", merged.unresolved);

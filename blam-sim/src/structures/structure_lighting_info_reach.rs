@@ -33,7 +33,7 @@ use blam_tags_definitions::runtime::fold;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// `structure_lighting_generic_light_type_enum`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -513,7 +513,7 @@ pub fn uber_light(info: &StructureLightingInfo, instance: u32) -> Option<([f32; 
 
 /// Each active BSP's `structure lighting_info`, read and postprocessed as
 /// the game loads it.
-pub fn reach_lighting_info_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<(BspIndex, StructureLightingInfo)> {
+pub fn reach_lighting_info_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<(BspIndex, StructureLightingInfo)> {
     let mut out = Vec::new();
     for b in &level.bsps {
         let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.lighting_info.as_ref()) else { continue };

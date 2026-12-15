@@ -62,7 +62,7 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecordKind};
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::{LightmappingPolicy, tag_ref_field};
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::length as length3;
 use crate::math::real_math::scaled as scale3;
 
@@ -257,7 +257,7 @@ pub const CHOCOLATE_MOUNTAIN_GROUP: &str = "chocolate_mountain";
 /// `blam-tags`' `the_cross_game_group_table_is_wrong_for_these_groups_only`),
 /// so the group is named here (F16 H2-SENT: the tag never read and every
 /// object took the hard-coded fallback).
-pub fn chocolate_mountain_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Option<ChocolateMountain> {
+pub fn chocolate_mountain_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Option<ChocolateMountain> {
     let mut r = level.scenario.global_lighting.clone().or_else(|| match p.read_tag_shared("globals", "globals\\globals") {
         Ok(t) => tag_ref_field(&t.root(), "default global lighting"),
         Err(e) => {
@@ -503,7 +503,7 @@ impl Halo2Sampling {
 
 /// Builds the lookups from each active BSP's sbsp tag (already read by the
 /// caller) and reads each BSP's lightmap bitmap group.
-pub fn halo2_sampling_load(p: &mut dyn TagProvider, level: &Level, sbsps: &[(BspIndex, &TagFile)]) -> Halo2Sampling {
+pub fn halo2_sampling_load(p: &BackendTags, level: &Level, sbsps: &[(BspIndex, &TagFile)]) -> Halo2Sampling {
     let mut out = Halo2Sampling::default();
     for (index, tag) in sbsps {
         let root = tag.root();
@@ -795,7 +795,7 @@ pub fn sample_ray(level: &Level, sampling: &mut Halo2Sampling, diffuse: &mut dyn
 
 /// A shader's diffuse map (`runtime properties[0].diffuse map`, else the
 /// parameter named `base_map` `[inferred]`), image 0.
-pub fn shader_diffuse_map(p: &mut dyn TagProvider, shader: &TagRef) -> Option<StoredTexels> {
+pub fn shader_diffuse_map(p: &BackendTags, shader: &TagRef) -> Option<StoredTexels> {
     let tag = p.read_tag_shared(&shader.group, &shader.path).ok()?;
     let root = tag.root();
     let from_runtime = root.field("runtime properties").and_then(|f| f.as_block()).and_then(|b| b.element(0)).and_then(|e| tag_ref_field(&e, "diffuse map"));
@@ -860,7 +860,7 @@ pub struct Halo2ObjectDefinition {
 }
 
 /// Each placed definition read once.
-pub fn halo2_object_definitions_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo2ObjectDefinition> {
+pub fn halo2_object_definitions_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo2ObjectDefinition> {
     let mut out: HashMap<String, Halo2ObjectDefinition> = HashMap::new();
     for o in &level.objects {
         let Some(r) = level.scenario.placements.get(o.placement as usize).and_then(|pl| pl.definition.as_ref()) else { continue };
@@ -876,7 +876,7 @@ pub fn halo2_object_definitions_load(p: &mut dyn TagProvider, level: &Level, war
 
 /// One object definition as the lighting reads it (an entry of [`halo2_object_definitions_load`]);
 /// the default when it will not read (a warning says why).
-pub fn halo2_object_definition_read(p: &mut dyn TagProvider, r: &TagRef, warnings: &mut Vec<String>) -> Halo2ObjectDefinition {
+pub fn halo2_object_definition_read(p: &BackendTags, r: &TagRef, warnings: &mut Vec<String>) -> Halo2ObjectDefinition {
     match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => {
             let root = t.root();

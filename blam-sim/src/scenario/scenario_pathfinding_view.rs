@@ -22,7 +22,7 @@ use crate::scenario::scenario::{PlacementSource, ScenarioError, tag_ref};
 use crate::scenario::scenario_ai_shapes::{AiHint, Notes, read_pathfinding_tag_hints};
 use crate::scenario::scenario_constants::{BspIndex, LevelFamily};
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::visibility::visibility_collection::PortalGraph;
 
 // ---------------------------------------------------------------------------
@@ -393,7 +393,7 @@ impl LevelPathfinding {
 /// to Reach from each BSP tag, or where that holds none the scenario's `ai
 /// pathfinding data[i]` (the kits' case); Halo 4 from the scenario's `ai pathfinding
 /// data` tag; Halo CE none.
-pub fn read_level_pathfinding(p: &mut dyn TagProvider, scenario_path: &str) -> Result<LevelPathfinding, ScenarioError> {
+pub fn read_level_pathfinding(p: &BackendTags, scenario_path: &str) -> Result<LevelPathfinding, ScenarioError> {
     let game = p.game();
     let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
     let tag = p.read_tag_shared("scenario", scenario_path)?;
@@ -565,13 +565,13 @@ mod tests {
         let mut failures = Vec::new();
         let mut ran = 0;
         for (var, game, paths) in GATES {
-            let Some(mut k) = kit(var, game) else {
+            let Some(k) = kit(var, game) else {
                 eprintln!("{}: {var} unset, skipped", game.as_str());
                 continue;
             };
             for path in paths {
                 ran += 1;
-                let level = read_level_pathfinding(&mut k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+                let level = read_level_pathfinding(&k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
                 for (p, why) in &level.missing {
                     failures.push(format!("{path}: {p}: {why}"));
                 }
@@ -661,13 +661,13 @@ mod tests {
     /// (guardian) reads none**.
     #[test]
     fn a_level_without_ai_reads_no_pathfinding() {
-        let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
+        let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
             eprintln!("BLAM_TEST_H3EK unset, skipped");
             return;
         };
-        let voi = read_level_pathfinding(&mut k, "levels\\solo\\040_voi\\040_voi").expect("040_voi");
+        let voi = read_level_pathfinding(&k, "levels\\solo\\040_voi\\040_voi").expect("040_voi");
         assert!(voi.bsps.iter().any(|(_, v)| !v.sectors.is_empty()));
-        let guardian = read_level_pathfinding(&mut k, "levels\\multi\\guardian\\guardian").expect("guardian");
+        let guardian = read_level_pathfinding(&k, "levels\\multi\\guardian\\guardian").expect("guardian");
         assert!(guardian.is_empty(), "{:?}", guardian.bsps.iter().map(|(_, v)| v.sectors.len()).collect::<Vec<_>>());
     }
 
@@ -675,11 +675,11 @@ mod tests {
     /// game's (CE) reads none**.
     #[test]
     fn halo_ce_reads_no_sectors() {
-        let Some(mut k) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) else {
+        let Some(k) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) else {
             eprintln!("BLAM_TEST_HCEEK unset, skipped");
             return;
         };
-        let level = read_level_pathfinding(&mut k, "levels\\a10\\a10").expect("a10");
+        let level = read_level_pathfinding(&k, "levels\\a10\\a10").expect("a10");
         assert!(level.is_empty() && level.bsps.is_empty() && level.navmesh.is_none());
     }
 
@@ -687,12 +687,12 @@ mod tests {
     /// read straight from the scenario; **another cluster's set differs**.
     #[test]
     fn pvs_set_from_a_cluster_is_the_stored_row() {
-        let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
+        let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
             eprintln!("BLAM_TEST_H3EK unset, skipped");
             return;
         };
         let path = "levels\\solo\\040_voi\\040_voi";
-        let level = level_load(&mut k, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let level = level_load(&k, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         let g = &level.portals;
         let scenario = k.read_tag_shared("scenario", path).expect("scenario");
         let stored = zone_set_pvs_read(scenario.root(), GameId::Halo3);

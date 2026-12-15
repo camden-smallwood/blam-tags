@@ -44,7 +44,7 @@ use crate::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, Structu
 use crate::structures::structures::{StructureBspModel, StructureError, structure_bsp_read, tag_ref_field};
 use crate::structures::structures_halo1::structure_bsp_read_halo1;
 use crate::structures::structures_halo2::structure_bsp_read_halo2;
-use crate::tag_files::{TagLoadError, TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::visibility::visibility_collection::{PortalGraph, portal_graph_build_with};
 
 /// A level ready to draw and query, owned and `Send`.
@@ -130,38 +130,16 @@ const _: fn() = || {
     send::<Level>();
 };
 
-/// A provider that counts its reads.
-struct Counting<'a> {
-    inner: &'a mut dyn TagProvider,
-    reads: usize,
-}
-
-impl TagProvider for Counting<'_> {
-    fn game(&self) -> GameId {
-        self.inner.game()
-    }
-
-    fn read_tag(&mut self, group: &str, path: &str) -> Result<TagFile, TagLoadError> {
-        self.reads += 1;
-        self.inner.read_tag(group, path)
-    }
-
-    fn read_tag_shared(&mut self, group: &str, path: &str) -> Result<std::sync::Arc<TagFile>, TagLoadError> {
-        self.reads += 1;
-        self.inner.read_tag_shared(group, path)
-    }
-}
-
 /// The level of `scenario` for `sel` (Sapien's initial selection when
 /// `None`), each tag read once and dropped.
-pub fn level_load(p: &mut dyn TagProvider, scenario: &str, sel: Option<BspSelection>, o: &CreationOptions) -> Result<Level, LevelError> {
-    let mut p = Counting { inner: p, reads: 0 };
+pub fn level_load(p: &BackendTags, scenario: &str, sel: Option<BspSelection>, o: &CreationOptions) -> Result<Level, LevelError> {
+    let reads_before = p.read_count();
     let mut stats = LevelStats::default();
     let mut warnings = Vec::new();
     let mut clock = Instant::now();
 
     // 1. The scenario and the selection.
-    let mut m = scenario_load(&mut p, scenario)?;
+    let mut m = scenario_load(p, scenario)?;
     scenario_postprocess_zone_sets(&mut m, ZoneSetMode::Editor);
     let selection = sel.unwrap_or_else(|| sapien_initial_selection(&m));
     let active = active_bsps(&m, selection);
@@ -198,10 +176,10 @@ pub fn level_load(p: &mut dyn TagProvider, scenario: &str, sel: Option<BspSelect
         // instance in clusters through it. Decoded once, then kept.
         let mut bsp_collision = BspCollision::from_structure_bsp(b, tag.root(), game);
         let structure_collision = bsp_collision.as_ref().ok().map(|c| &c.structure);
-        bsps.push(read_bsp(&mut p, &m, b, &tag, structure_collision, &lightmaps, &mut warnings)?);
+        bsps.push(read_bsp(p, &m, b, &tag, structure_collision, &lightmaps, &mut warnings)?);
         // Halo 4: the prefabs' Havok shapes join the BSP's environment.
         if let (Ok(c), Some(merge)) = (bsp_collision.as_mut(), bsps.last().and_then(|l| l.prefabs.as_ref())) {
-            let w = halo4_add_prefab_havok(&mut p, merge, &mut c.instances.havok);
+            let w = halo4_add_prefab_havok(p, merge, &mut c.instances.havok);
             warnings.extend(w.into_iter().map(|w| format!("bsp {b} prefab havok: {w}")));
         }
         match bsp_collision {
@@ -211,7 +189,7 @@ pub fn level_load(p: &mut dyn TagProvider, scenario: &str, sel: Option<BspSelect
         sbsp_tags.push((b, tag));
     }
     if matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
-        collision.havok_filter = halo4_havok_group_filter(&mut p, &mut warnings);
+        collision.havok_filter = halo4_havok_group_filter(p, &mut warnings);
         for b in &collision.bsps {
             if let Some(e) = &b.instances.havok_error {
                 warnings.push(format!("bsp {}: {e}", b.index));
@@ -261,23 +239,23 @@ pub fn level_load(p: &mut dyn TagProvider, scenario: &str, sel: Option<BspSelect
 
     // 4. Placements: bounds, the attach pass, the objects.
     if gen3 {
-        stats.definitions_read = read_placement_bounds(&mut p, &mut m);
+        stats.definitions_read = read_placement_bounds(p, &mut m);
     } else if m.family == LevelFamily::Halo1 {
-        stats.definitions_read = read_halo1_placement_bounds(&mut p, &mut m);
+        stats.definitions_read = read_halo1_placement_bounds(p, &mut m);
     }
     let cluster_skies: Vec<(BspIndex, Vec<Option<i16>>)> =
         bsps.iter().map(|b: &LoadedBsp| (b.index, b.structure.clusters.iter().map(|c| c.sky).collect())).collect();
     object_placement_attach(&mut m, active, &cluster_skies, &collision);
     let objects = objects_create_from_scenario(&m, active, o, &collision);
     stats.step("objects", &mut clock);
-    stats.tags_read = p.reads;
+    stats.tags_read = p.read_count() - reads_before;
 
     Ok(Level { scenario: m, active, bsps, collision, portals, objects, selection, warnings, stats })
 }
 
 /// Halo 4's Havok group filter: the globals' `havok collision filter` tag
 /// (what `sub_1406D55B0` in Sapien reads through the global `hcfd` tag).
-fn halo4_havok_group_filter(p: &mut dyn TagProvider, warnings: &mut Vec<String>) -> Option<HavokGroupFilter> {
+fn halo4_havok_group_filter(p: &BackendTags, warnings: &mut Vec<String>) -> Option<HavokGroupFilter> {
     let globals = match p.read_tag_shared("globals", "globals\\globals") {
         Ok(t) => t,
         Err(e) => {
@@ -307,7 +285,7 @@ fn halo4_havok_group_filter(p: &mut dyn TagProvider, warnings: &mut Vec<String>)
 /// by the reference's composed matrix with `userData` the level's instance
 /// count before its instances were appended (M `0x14057F347`, `+0x274`).
 /// Each prefab BSP's blobs are read once.
-fn halo4_add_prefab_havok(p: &mut dyn TagProvider, merge: &StructurePrefabMerge, env: &mut HavokEnvironment) -> Vec<String> {
+fn halo4_add_prefab_havok(p: &BackendTags, merge: &StructurePrefabMerge, env: &mut HavokEnvironment) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut palette: HashMap<u16, Option<usize>> = HashMap::new();
     for r in &merge.references {
@@ -351,7 +329,7 @@ fn halo4_add_prefab_havok(p: &mut dyn TagProvider, merge: &StructurePrefabMerge,
 
 /// One active BSP's structure, geometry and lightmap, by family.
 fn read_bsp(
-    p: &mut dyn TagProvider,
+    p: &BackendTags,
     m: &ScenarioModel,
     b: BspIndex,
     sbsp: &TagFile,
@@ -420,7 +398,7 @@ fn read_bsp(
     }
 }
 
-fn read_optional(p: &mut dyn TagProvider, r: Option<&TagRef>, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
+fn read_optional(p: &BackendTags, r: Option<&TagRef>, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
     let r = r?;
     match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => Some(t),
@@ -436,7 +414,7 @@ fn read_optional(p: &mut dyn TagProvider, r: Option<&TagRef>, warnings: &mut Vec
 /// definition read once; returns how many were read. The tools' attach pass
 /// tests this sphere (T `0x140D23F40`; the render model's node-0 default
 /// matrix it also composes is not applied).
-fn read_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> usize {
+fn read_placement_bounds(p: &BackendTags, m: &mut ScenarioModel) -> usize {
     let mut cache: HashMap<(String, String), Option<(RealPoint3d, f32)>> = HashMap::new();
     for placement in &mut m.placements {
         let Some(def) = &placement.definition else { continue };
@@ -467,7 +445,7 @@ fn read_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> usiz
 /// scenery and light fixture placements, the two types whose BSP test
 /// falls back to the offset (`halo1_bsps`); each definition read once;
 /// returns how many were read. The others keep `None`.
-fn read_halo1_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -> usize {
+fn read_halo1_placement_bounds(p: &BackendTags, m: &mut ScenarioModel) -> usize {
     let mut cache: HashMap<(String, String), Option<(RealPoint3d, f32)>> = HashMap::new();
     for placement in &mut m.placements {
         if !matches!(placement.kind, ObjectType::Scenery | ObjectType::LightFixture) {
@@ -487,7 +465,7 @@ fn read_halo1_placement_bounds(p: &mut dyn TagProvider, m: &mut ScenarioModel) -
 /// node's inverse matrix when the element's `type` is `user defined` or
 /// `auto generated` (`type - 1 <= 1`). `None` without a model or element
 /// (the definition keeps its own).
-pub fn halo3_model_object_bounds(p: &mut dyn TagProvider, definition: &TagStruct<'_>) -> Option<(RealPoint3d, f32)> {
+pub fn halo3_model_object_bounds(p: &BackendTags, definition: &TagStruct<'_>) -> Option<(RealPoint3d, f32)> {
     use crate::objects::object_definitions_reach::{matrix4x3_transform_point, render_model_node0_inverse};
     let object = crate::geometry::geometry_sampling::object_struct(*definition, 0)?;
     let model_ref = crate::structures::structures::tag_ref_field(&object, "model")?;

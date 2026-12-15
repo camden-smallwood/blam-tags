@@ -91,7 +91,7 @@ use crate::geometry::geometry_sampling::read_tag;
 use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::Placement;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// The seat a unit nobody controls rests in (`unit_new`, S `0x9EC8F8`).
 pub const RESTING_MODE: &str = "combat";
@@ -236,7 +236,7 @@ fn holder<'a>(s: TagStruct<'a>, name: &str, depth: u32) -> Option<TagStruct<'a>>
 /// unit definition's `weapons` block, as its `weapon class` and `weapon
 /// name`. `None` with no weapon (most units: 6 of the kit's bipeds have
 /// one) or for a definition that will not read.
-pub fn halo2_initial_weapon(p: &mut dyn TagProvider, definition: &TagRef, warnings: &mut Vec<String>) -> Option<Halo2UnitWeapon> {
+pub fn halo2_initial_weapon(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<Halo2UnitWeapon> {
     let weapon_ref = {
         let tag = read_tag(p, definition, warnings)?;
         let unit = holder(tag.root(), "seats", 0)?;

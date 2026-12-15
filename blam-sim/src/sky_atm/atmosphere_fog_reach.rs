@@ -33,7 +33,7 @@ use blam_tags::math::RealPoint3d;
 
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// `K = log2(1000) = −log2(0.001)`: the optical depth at which the LUT's
 /// range ends (1-reach §5.3; 3-reach §4.7).
@@ -705,7 +705,7 @@ fn read_dumplings(root: &TagStruct<'_>) -> Vec<AtmosphereDumpling> {
 /// `scenario_dumplings_resource` the scenario names, when it reads; that the
 /// resource replaces the inline block as the other resource types do is
 /// `[inferred]`), and each palette tag read once and postprocessed.
-pub fn reach_atmosphere_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> ReachAtmosphere {
+pub fn reach_atmosphere_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> ReachAtmosphere {
     let mut out = ReachAtmosphere::default();
     let mut raw: Vec<(Option<String>, Option<TagRef>)> = Vec::new();
     let mut resource = None;

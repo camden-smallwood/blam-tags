@@ -25,13 +25,13 @@ use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::scenario::scenario_definitions::ScenarioChildReferencesBlock;
 
 use crate::scenario::scenario::{MergeLog, MergeSource, PlacementSource, tag_ref};
-use crate::tag_files::{TagProvider, decode_block};
+use crate::tag_files::{BackendTags, decode_block};
 
 /// Each scenario of `root`'s child tree, read, in pre-order (children before
 /// grandchildren of later siblings), with the [`PlacementSource`] its
 /// placements carry. A child already visited (a cycle, or a child listed
 /// twice) is merged once.
-pub(crate) fn load_children(p: &mut dyn TagProvider, root: TagStruct<'_>, merges: &mut MergeLog) -> Vec<(std::sync::Arc<TagFile>, PlacementSource)> {
+pub(crate) fn load_children(p: &BackendTags, root: TagStruct<'_>, merges: &mut MergeLog) -> Vec<(std::sync::Arc<TagFile>, PlacementSource)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     visit(p, root, merges, &mut seen, &mut out);
@@ -39,7 +39,7 @@ pub(crate) fn load_children(p: &mut dyn TagProvider, root: TagStruct<'_>, merges
 }
 
 fn visit(
-    p: &mut dyn TagProvider,
+    p: &BackendTags,
     parent: TagStruct<'_>,
     merges: &mut MergeLog,
     seen: &mut HashSet<String>,

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use blam_sim::physics::collisions::{BspCollision, LeafLocator, LevelCollision};
 use blam_sim::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::tag_files::{BackendTags, TagProvider};
+use blam_sim::tag_files::BackendTags;
 use blam_tags::TagFile;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPlane3d, RealPoint3d, RealVector3d};

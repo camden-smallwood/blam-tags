@@ -28,15 +28,15 @@ fn kit() -> Option<BackendTags> {
 
 #[test]
 fn attachments_agree_with_the_assembly_lights() {
-    let Some(mut kit) = kit() else {
+    let Some(kit) = kit() else {
         eprintln!("BLAM_TEST_HCEEK not set: skipped");
         return;
     };
     for path in ["levels\\a30\\a30", "levels\\a10\\a10"] {
-        let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-        let assembly = halo1_level_assembly(&level, &mut kit);
+        let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let assembly = halo1_level_assembly(&level, &kit);
         let mut warnings = Vec::new();
-        let attachments = halo1_object_attachments(&level, &mut kit, &mut warnings);
+        let attachments = halo1_object_attachments(&level, &kit, &mut warnings);
         assert_eq!(attachments.len(), level.objects.len());
         let lights_of = |i: usize| -> Vec<String> {
             attachments[i].iter().filter(|a| a.tag.group == "light").map(|a| format!("{}@{}", a.tag.path.to_ascii_lowercase(), a.marker)).collect()

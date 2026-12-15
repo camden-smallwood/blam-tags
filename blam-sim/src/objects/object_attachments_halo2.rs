@@ -53,7 +53,7 @@ use crate::objects::object_change_colors_halo2::rgb_colors_interpolate;
 use crate::render::render_objects_static_lighting_halo2::rotate_euler;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// One element of a Halo 2 object definition's `attachments`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +102,7 @@ pub fn halo2_attachments_read(object: &TagStruct<'_>) -> Vec<Halo2Attachment> {
 
 /// Per [`Level::objects`] index, its definition's attachments, each
 /// definition read once.
-pub fn halo2_object_attachments(level: &Level, p: &mut dyn TagProvider, warnings: &mut Vec<String>) -> Vec<Vec<Halo2Attachment>> {
+pub fn halo2_object_attachments(level: &Level, p: &BackendTags, warnings: &mut Vec<String>) -> Vec<Vec<Halo2Attachment>> {
     let mut by_definition: HashMap<String, Vec<Halo2Attachment>> = HashMap::new();
     level
         .objects
@@ -298,7 +298,7 @@ impl Halo2LightDefinition {
 }
 
 /// `path`'s light definition, read through `p`.
-pub fn halo2_light_load(p: &mut dyn TagProvider, tag: &TagRef, warnings: &mut Vec<String>) -> Option<Halo2LightDefinition> {
+pub fn halo2_light_load(p: &BackendTags, tag: &TagRef, warnings: &mut Vec<String>) -> Option<Halo2LightDefinition> {
     let file = read_tag(p, tag, warnings)?;
     Some(Halo2LightDefinition::read(tag.clone(), &file.root()))
 }
@@ -426,8 +426,8 @@ mod tests {
             eprintln!("BLAM_TEST_H2EK unset, skipped");
             return;
         };
-        let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
-        let level = level_load(&mut kit, "scenarios\\multi\\halo\\coagulation\\coagulation", None, &CreationOptions::default()).expect("coagulation loads");
+        let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+        let level = level_load(&kit, "scenarios\\multi\\halo\\coagulation\\coagulation", None, &CreationOptions::default()).expect("coagulation loads");
         let placed = halo2_scenario_lights(&level);
         assert_eq!(placed.len(), 21);
         let baked: Vec<usize> = placed.iter().filter(|l| l.lightmaps_only).map(|l| l.index).collect();
@@ -436,7 +436,7 @@ mod tests {
         let mut warnings = Vec::new();
         let made: Vec<usize> = placed
             .iter()
-            .filter(|l| halo2_light_load(&mut kit, &l.tag, &mut warnings).is_some_and(|d| d.scenario_light_created(l.lightmaps_only)))
+            .filter(|l| halo2_light_load(&kit, &l.tag, &mut warnings).is_some_and(|d| d.scenario_light_created(l.lightmaps_only)))
             .map(|l| l.index)
             .collect();
         assert_eq!(made, vec![12], "{warnings:?}");

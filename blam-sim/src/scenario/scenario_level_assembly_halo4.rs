@@ -54,7 +54,7 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_cluster_palettes::{ClusterPalettes, cluster_palettes};
 use crate::structures::structure_lighting_info_halo4::{Halo4DynamicLight, Halo4LightingInfo, halo4_dynamic_lights};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 const GLOBALS: (&str, &str) = ("globals", "globals\\globals");
 
@@ -202,7 +202,7 @@ impl Halo4LevelAssembly {
 }
 
 /// The root scenario then each merged child, in merge (pre-) order.
-pub fn scenario_layers(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<std::sync::Arc<TagFile>> {
+pub fn scenario_layers(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<std::sync::Arc<TagFile>> {
     let mut paths = vec![level.scenario.path.clone()];
     paths.extend(level.scenario.merges.sources.iter().filter(|s| s.group == "scenario").map(|s| s.path.clone()));
     let mut out = Vec::new();
@@ -235,12 +235,12 @@ fn read_bsp_entries(root: TagStruct<'_>) -> Vec<Halo4BspEntry> {
 }
 
 /// [`halo4_level_assembly_with`] with every builder on.
-pub fn halo4_level_assembly(level: &Level, p: &mut dyn TagProvider) -> Halo4LevelAssembly {
+pub fn halo4_level_assembly(level: &Level, p: &BackendTags) -> Halo4LevelAssembly {
     halo4_level_assembly_with(level, p, &Halo4AssemblyOptions::default())
 }
 
 /// Run the Halo 4 builders over `level`, each tag read once and dropped.
-pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options: &Halo4AssemblyOptions) -> Halo4LevelAssembly {
+pub fn halo4_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo4AssemblyOptions) -> Halo4LevelAssembly {
     let game = level.scenario.game;
     let mut out = Halo4LevelAssembly {
         bsps: Vec::new(),
@@ -274,7 +274,7 @@ pub fn halo4_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
     let layers = scenario_layers(p, level, &mut out.warnings);
     let entries = layers.first().map(|t| read_bsp_entries(t.root())).unwrap_or_default();
     let mut aulp: HashMap<String, Option<Halo4AuthoredProbe>> = HashMap::new();
-    let mut read_aulp = |p: &mut dyn TagProvider, r: &Option<TagRef>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
+    let mut read_aulp = |p: &BackendTags, r: &Option<TagRef>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
         let r = r.as_ref()?;
         *aulp.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_tag_shared(&r.group, &r.path) {
             Ok(t) => Some(halo4_authored_probe_read(t.root())),
@@ -508,7 +508,7 @@ fn read_camera_fx_palette(root: TagStruct<'_>) -> Vec<RawCameraFxEntry> {
 }
 
 fn read_camera_fx_tag(
-    p: &mut dyn TagProvider,
+    p: &BackendTags,
     r: &TagRef,
     game: GameId,
     seen: &mut HashMap<String, Option<usize>>,
@@ -540,7 +540,7 @@ fn read_camera_fx_tag(
 /// The palette appended over the scenario tree, the root's `camera
 /// effects` (the first layer that sets one) and the globals' default, each
 /// tag read once.
-fn read_camera_fx(p: &mut dyn TagProvider, layers: &[std::sync::Arc<TagFile>], game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
+fn read_camera_fx(p: &BackendTags, layers: &[std::sync::Arc<TagFile>], game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
     let mut palette = Vec::new();
     let mut scenario_ref = None;
     for t in layers {
@@ -580,12 +580,12 @@ pub struct Halo4ObjectLightingSampler {
 }
 
 impl Halo4ObjectLightingSampler {
-    pub fn load(level: &Level, p: &mut dyn TagProvider) -> Self {
+    pub fn load(level: &Level, p: &BackendTags) -> Self {
         let mut warnings = Vec::new();
         let layers = scenario_layers(p, level, &mut warnings);
         let entries = layers.first().map(|t| read_bsp_entries(t.root())).unwrap_or_default();
         drop(layers);
-        let read = |p: &mut dyn TagProvider, r: &Option<TagRef>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
+        let read = |p: &BackendTags, r: &Option<TagRef>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
             let r = r.as_ref()?;
             match p.read_tag_shared(&r.group, &r.path) {
                 Ok(t) => Some(halo4_authored_probe_read(t.root())),

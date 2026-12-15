@@ -40,7 +40,7 @@ use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_runtime_decals_halo1::{
     Halo1RuntimeDecal, halo1_decal_direction, halo1_decal_inputs_load, halo1_decal_new, structure_bsp_build_runtime_decals_halo1,
 };
-use blam_sim::tag_files::{BackendTags, TagProvider};
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -325,7 +325,7 @@ fn lighting_gate(name: &str, level: &Level, a: &Halo1LevelAssembly) {
 fn bloodgulch_assembles() {
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, BLOODGULCH, None);
-    let a = halo1_level_assembly(&level, &mut kit);
+    let a = halo1_level_assembly(&level, &kit);
     print("bloodgulch", &level, &a);
     assert_eq!(a.object_lights.len(), level.objects.len());
     assert_eq!(a.object_attached_lights.len(), level.objects.len());
@@ -348,7 +348,7 @@ fn bloodgulch_assembles() {
 fn a30_a_assembles() {
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, A30, Some("a30_a"));
-    let a = halo1_level_assembly(&level, &mut kit);
+    let a = halo1_level_assembly(&level, &kit);
     print("a30_a", &level, &a);
     decal_list_gate(&mut kit, "a30_a", &level);
     decal_mesh_gate(&mut kit, "a30_a", &level, &a);
@@ -426,7 +426,7 @@ fn a30_a_assembles() {
 fn b30a_has_its_glass_floor_mirrors() {
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, B30, Some("b30a"));
-    let a = halo1_level_assembly(&level, &mut kit);
+    let a = halo1_level_assembly(&level, &kit);
     print("b30a", &level, &a);
     let b = &a.bsps[0];
     let with: Vec<(usize, usize)> = b.clusters.iter().enumerate().filter(|(_, c)| !c.mirrors.is_empty()).map(|(i, c)| (i, c.mirrors.len())).collect();
@@ -446,7 +446,7 @@ fn b30a_has_its_glass_floor_mirrors() {
 fn b40_a_snows_where_the_clusters_say() {
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, B40, Some("b40_a"));
-    let a = halo1_level_assembly(&level, &mut kit);
+    let a = halo1_level_assembly(&level, &kit);
     print("b40_a", &level, &a);
     let b = &a.bsps[0];
     let snowy = b.clusters.iter().filter(|c| c.weather == Some(0)).count();

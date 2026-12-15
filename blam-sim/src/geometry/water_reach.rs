@@ -29,7 +29,7 @@ use crate::geometry::geometry_definitions::{GeometrySource, MeshOwner};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// Floats a water vertex record holds (56 bytes): position xyz, texcoord
 /// uv, tangent xyz, binormal xyz, lightmap uv, vertex index.
@@ -241,7 +241,7 @@ pub fn water_entry(per_pixel: bool, refraction_available: bool) -> (WaterEntry, 
 }
 
 /// The `Lbsp` reference of scenario BSP `bsp` from the scenario's `sLdT`.
-fn lightmap_bsp_ref(p: &mut dyn TagProvider, level: &Level, bsp: BspIndex, warnings: &mut Vec<String>) -> Option<TagRef> {
+fn lightmap_bsp_ref(p: &BackendTags, level: &Level, bsp: BspIndex, warnings: &mut Vec<String>) -> Option<TagRef> {
     let sldt = level.scenario.lightmap.as_ref()?;
     match p.read_tag_shared(&sldt.group, &sldt.path) {
         Ok(t) => {
@@ -260,7 +260,7 @@ fn lightmap_bsp_ref(p: &mut dyn TagProvider, level: &Level, bsp: BspIndex, warni
 /// Each active BSP's water parts, read from the tag its drawn geometry came
 /// from (the `Lbsp`'s `imported geometry` when the lightmap copy is drawn,
 /// else the sbsp's `render geometry`). BSPs with no water part are not read.
-pub fn reach_water_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<(BspIndex, Vec<WaterPart>)> {
+pub fn reach_water_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<(BspIndex, Vec<WaterPart>)> {
     let mut out = Vec::new();
     for b in &level.bsps {
         if !b.geometry.meshes.iter().any(|m| m.parts.iter().any(|p| p.part_flags.is_water_surface)) {

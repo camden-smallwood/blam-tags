@@ -66,7 +66,7 @@ use blam_tags::{TagFile, TagStruct};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::{field_index, first_int, tag_ref_field};
-use crate::tag_files::TagProvider;
+use crate::tag_files::BackendTags;
 
 /// One Havok MOPP code as a Reach tag stores it (`mopp_code_definition_block`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -772,7 +772,7 @@ impl<'a> InstanceGroupCollector<'a> {
 }
 
 /// Every active Reach BSP's tree; empty for another game.
-pub fn instance_group_trees_load(p: &mut dyn TagProvider, level: &Level) -> Vec<(BspIndex, InstanceGroupTree)> {
+pub fn instance_group_trees_load(p: &BackendTags, level: &Level) -> Vec<(BspIndex, InstanceGroupTree)> {
     if level.scenario.game != blam_tags::game::GameId::HaloReach {
         return Vec::new();
     }

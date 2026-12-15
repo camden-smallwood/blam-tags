@@ -51,7 +51,7 @@ use blam_tags::tag_files::tag_fields::TagFieldData;
 
 use crate::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::dot;
 
 /// The phases of the four layers' noise animation (M `0xD80880`).
@@ -124,7 +124,7 @@ impl PatchyFogDefinition {
 }
 
 /// The `patchy_fog` tag `r` and its noise map's image count.
-pub fn halo2_patchy_fog_load(p: &mut dyn TagProvider, r: &TagRef) -> Result<PatchyFogDefinition, String> {
+pub fn halo2_patchy_fog_load(p: &BackendTags, r: &TagRef) -> Result<PatchyFogDefinition, String> {
     let tag = p.read_tag_shared("patchy_fog", &r.path).map_err(|e| format!("patchy fog {}: {e}", r.path))?;
     let root = tag.root();
     let images = tag_ref_field(&root, "noise map")

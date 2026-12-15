@@ -61,7 +61,7 @@ use crate::geometry::geometry_sampling::{object_struct, read_tag};
 use crate::render::render_objects_static_lighting_halo2::rotate_euler;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::cross;
 use crate::math::real_math::dot;
 use crate::math::real_math::plus;
@@ -141,7 +141,7 @@ pub struct Halo2ShadowCasting {
 
 /// `definition`'s shadow values (its model's, when it has one), or `None`
 /// when the tag does not read.
-pub fn halo2_shadow_casting_read(p: &mut dyn TagProvider, definition: &TagRef, warnings: &mut Vec<String>) -> Option<Halo2ShadowCasting> {
+pub fn halo2_shadow_casting_read(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<Halo2ShadowCasting> {
     let tag = read_tag(p, definition, warnings)?;
     let object = object_struct(tag.root(), 0)?;
     let o = object.read_point3d("bounding offset");
@@ -173,7 +173,7 @@ pub fn halo2_shadow_casting_read(p: &mut dyn TagProvider, definition: &TagRef, w
 }
 
 /// Each of `level.objects`' shadow values, each definition read once.
-pub fn halo2_shadow_castings_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<Option<Halo2ShadowCasting>> {
+pub fn halo2_shadow_castings_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<Option<Halo2ShadowCasting>> {
     let mut by_definition: HashMap<String, Option<Halo2ShadowCasting>> = HashMap::new();
     level
         .objects

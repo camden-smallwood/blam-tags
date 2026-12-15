@@ -48,7 +48,7 @@ use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// `object_light_ambient_base` (MCC `0xC4FD58`).
 const AMBIENT_BASE: f32 = 0.03;
@@ -319,7 +319,7 @@ pub(crate) fn read_surface_triangles(root: &TagStruct<'_>) -> Vec<[u16; 3]> {
 impl Halo1LightingBsp {
     /// Read from BSP `bsp`'s tag (its root), reading the lightmap page and
     /// base maps through `p`.
-    pub fn load(p: &mut dyn TagProvider, bsp: BspIndex, root: &TagStruct<'_>) -> Halo1LightingBsp {
+    pub fn load(p: &BackendTags, bsp: BspIndex, root: &TagStruct<'_>) -> Halo1LightingBsp {
         let mut warnings = Vec::new();
         let default_lighting = (root.read_rgb("default ambient color").red != 0.0).then(|| RenderLighting {
             distant_light_count: 2,
@@ -707,7 +707,7 @@ pub struct Halo1DefinitionFlags {
 }
 
 /// The definition flags of every created object's tag, read once each.
-pub fn halo1_definition_flags_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo1DefinitionFlags> {
+pub fn halo1_definition_flags_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo1DefinitionFlags> {
     let mut out: HashMap<String, Halo1DefinitionFlags> = HashMap::new();
     for o in &level.objects {
         let Some(def) = level.scenario.placements.get(o.placement as usize).and_then(|p| p.definition.as_ref()) else { continue };
@@ -723,7 +723,7 @@ pub fn halo1_definition_flags_load(p: &mut dyn TagProvider, level: &Level, warni
 
 /// One object definition's flags (an entry of [`halo1_definition_flags_load`]); the default when it
 /// will not read (a warning says why).
-pub fn halo1_definition_flags_read(p: &mut dyn TagProvider, def: &TagRef, warnings: &mut Vec<String>) -> Halo1DefinitionFlags {
+pub fn halo1_definition_flags_read(p: &BackendTags, def: &TagRef, warnings: &mut Vec<String>) -> Halo1DefinitionFlags {
     read_tag(p, def, warnings).map_or_else(Halo1DefinitionFlags::default, |t| {
         let root = t.root();
         let has = |s: &TagStruct<'_>, field: &str, name: &str| s.read_flag_names(field).unwrap_or_default().iter().any(|(_, n)| fold(n) == fold(name));
@@ -754,7 +754,7 @@ pub fn halo1_definition_flags_read(p: &mut dyn TagProvider, def: &TagRef, warnin
 /// rotation`, scale 1); the matrix's axes come from the quaternion as
 /// `matrix4x3_from_orientation` (MCC `0x7B28A0`, read) lays them out. A
 /// model or physics tag that will not read counts as identity / zero.
-pub fn halo1_root_node_point(p: &mut dyn TagProvider, object: &TagStruct<'_>, point: RealPoint3d, warnings: &mut Vec<String>) -> RealPoint3d {
+pub fn halo1_root_node_point(p: &BackendTags, object: &TagStruct<'_>, point: RealPoint3d, warnings: &mut Vec<String>) -> RealPoint3d {
     let origin = object.read_point3d("origin offset");
     let com = tag_ref_field(object, "physics")
         .and_then(|r| read_tag(p, &r, warnings))

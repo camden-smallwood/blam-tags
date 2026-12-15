@@ -39,7 +39,7 @@ use crate::render::render_fog_halo1::halo1_tag_ref_field;
 use crate::scenario::scenario::{Placement, ScenarioModel};
 use crate::scenario::scenario_level_assembly_halo1::Halo1LightDefinition;
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::cross;
 use crate::math::real_math::dot;
 
@@ -91,7 +91,7 @@ pub fn halo1_attachments_read(object: &TagStruct<'_>) -> Vec<Halo1Attachment> {
 
 /// Per [`Level::objects`] index, its definition's attachments, each
 /// definition read once.
-pub fn halo1_object_attachments(level: &Level, p: &mut dyn TagProvider, warnings: &mut Vec<String>) -> Vec<Vec<Halo1Attachment>> {
+pub fn halo1_object_attachments(level: &Level, p: &BackendTags, warnings: &mut Vec<String>) -> Vec<Vec<Halo1Attachment>> {
     let mut by_definition: HashMap<String, Vec<Halo1Attachment>> = HashMap::new();
     level
         .objects

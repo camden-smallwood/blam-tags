@@ -55,7 +55,7 @@ use crate::scenario::scenario_lightmap::ObjectProbe;
 use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::scaled as scale;
 
 /// What an object's definition says about its lighting.
@@ -144,7 +144,7 @@ fn block_names(kind: ObjectType) -> Option<(&'static str, &'static str)> {
 
 /// A definition's lighting flags: its object struct's flags, its model's
 /// flags and, for a vehicle, its physics type.
-fn definition_lighting(p: &mut dyn TagProvider, definition: &TagRef, warnings: &mut Vec<String>) -> Option<DefinitionLighting> {
+fn definition_lighting(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<DefinitionLighting> {
     let tag = read_tag(p, definition, warnings)?;
     let root = tag.root();
     let object = object_struct(root, 0)?;
@@ -172,7 +172,7 @@ fn vehicle_physics_type(root: &TagStruct<'_>) -> Option<u32> {
 
 /// Each placement's `object data/light airprobe name`, read from the tag its
 /// placement came from.
-fn airprobe_names(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<Option<String>> {
+fn airprobe_names(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<Option<String>> {
     let m = &level.scenario;
     let mut out = vec![None; m.placements.len()];
     // Placements by the tag they came from.
@@ -209,7 +209,7 @@ fn airprobe_names(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<Str
 
 /// Everything [`object_lighting`] reads beyond the level and its sampling,
 /// each definition read once.
-pub fn object_lighting_inputs_load(p: &mut dyn TagProvider, level: &Level) -> ObjectLightingInputs {
+pub fn object_lighting_inputs_load(p: &BackendTags, level: &Level) -> ObjectLightingInputs {
     let mut warnings = Vec::new();
     let m = &level.scenario;
     let mut cache: HashMap<(String, String), Option<DefinitionLighting>> = HashMap::new();

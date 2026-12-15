@@ -27,7 +27,7 @@ use crate::scenario::scenario_constants::BspMask;
 use crate::scenario::scenario_lightmap_reach::{VmfTerms, reach_probe};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::scaled as scale;
 
 /// What a definition says about its lighting, flags read by option name
@@ -112,7 +112,7 @@ fn flag_names(s: &TagStruct<'_>, field: &str) -> Vec<String> {
     s.read_flag_names(field).unwrap_or_default().into_iter().map(|(_, n)| n).collect()
 }
 
-fn definition_lighting(p: &mut dyn TagProvider, definition: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDefinitionLighting> {
+fn definition_lighting(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDefinitionLighting> {
     let tag = read_tag(p, definition, warnings)?;
     let root = tag.root();
     let object = object_struct(root, 0)?;
@@ -145,7 +145,7 @@ fn definition_lighting(p: &mut dyn TagProvider, definition: &TagRef, warnings: &
 /// The inputs: the airprobe names and the scenario flag through E-G's
 /// loader (which also reads Halo 3's definition flags; a second pass reads
 /// Reach's by their Reach names), each definition read once.
-pub fn reach_object_lighting_inputs_load(p: &mut dyn TagProvider, level: &Level) -> ReachObjectLightingInputs {
+pub fn reach_object_lighting_inputs_load(p: &BackendTags, level: &Level) -> ReachObjectLightingInputs {
     let shared = object_lighting_inputs_load(p, level);
     let mut warnings = shared.warnings;
     let m = &level.scenario;

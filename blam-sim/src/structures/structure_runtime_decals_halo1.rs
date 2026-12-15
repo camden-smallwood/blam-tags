@@ -45,7 +45,7 @@ use crate::physics::collisions::BspCollision;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// `π/127` (MCC `0xA9A478`).
 const YAW_STEP: f32 = 0.024_736_95;
@@ -173,7 +173,7 @@ fn option_index(name: Option<String>, options: &[&str]) -> u8 {
 }
 
 /// A `decal` tag postprocessed, with its map read through `p`.
-pub fn halo1_decal_definition_read(p: &mut dyn TagProvider, tag: TagRef, file: &TagFile, warnings: &mut Vec<String>) -> Halo1DecalDefinition {
+pub fn halo1_decal_definition_read(p: &BackendTags, tag: TagRef, file: &TagFile, warnings: &mut Vec<String>) -> Halo1DecalDefinition {
     let root = file.root();
     let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().iter().map(|(_, n)| fold(n)).collect();
     let has = |name: &str| flags.contains(&fold(name));
@@ -279,7 +279,7 @@ impl Halo1DecalInputs {
 }
 
 /// [`Halo1DecalInputs`] for `level`.
-pub fn halo1_decal_inputs_load(p: &mut dyn TagProvider, level: &Level) -> Halo1DecalInputs {
+pub fn halo1_decal_inputs_load(p: &BackendTags, level: &Level) -> Halo1DecalInputs {
     let mut out = Halo1DecalInputs::default();
     halo1_decal_inputs_add(p, &mut out, level.scenario.decals.iter().filter_map(|d| d.definition.clone()));
     out
@@ -287,7 +287,7 @@ pub fn halo1_decal_inputs_load(p: &mut dyn TagProvider, level: &Level) -> Halo1D
 
 /// The definitions `refs` name, and the chains they lead, read into
 /// `inputs` (an effect's decal parts).
-pub fn halo1_decal_inputs_add(p: &mut dyn TagProvider, inputs: &mut Halo1DecalInputs, refs: impl IntoIterator<Item = TagRef>) {
+pub fn halo1_decal_inputs_add(p: &BackendTags, inputs: &mut Halo1DecalInputs, refs: impl IntoIterator<Item = TagRef>) {
     let mut todo: Vec<TagRef> = refs.into_iter().collect();
     while let Some(r) = todo.pop() {
         let key = r.path.to_ascii_lowercase();

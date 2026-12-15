@@ -66,10 +66,10 @@ fn stale_data_takes_the_nearest_centroid() {
 #[test]
 fn kit_clusters_take_their_fog_from_the_cluster_data() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
-    let mut assembled = |path: &str, index: u8| {
-        let level = level_load(&mut kit, path, Some(BspSelection::SingleBsp(index)), &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-        let assembly = halo2_level_assembly_with(&level, &mut kit, &Halo2AssemblyOptions::default());
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let assembled = |path: &str, index: u8| {
+        let level = level_load(&kit, path, Some(BspSelection::SingleBsp(index)), &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let assembly = halo2_level_assembly_with(&level, &kit, &Halo2AssemblyOptions::default());
         let b = assembly.fog.bsp(index).unwrap_or_else(|| panic!("{path}: bsp {index} not assembled")).clone();
         (b, assembly.fog.palette)
     };
@@ -92,9 +92,9 @@ fn kit_clusters_take_their_fog_from_the_cluster_data() {
 fn kit_loose_sbsp_keeps_no_fog_index() {
     // The control: the loose sbsp alone names no palette entry.
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let path = "scenarios\\solo\\03a_oldmombasa\\earthcity_3";
-    let tag = blam_sim::tag_files::TagProvider::read_tag(&mut kit, "scenario_structure_bsp", path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let tag = kit.read_tag("scenario_structure_bsp", path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let b = Halo2FogBsp::read(2, &tag.root(), &[], None);
     eprintln!("{path}: {} clusters, fog indices {:?}", b.clusters.len(), fog(&b).iter().collect::<std::collections::BTreeSet<_>>());
     assert_eq!(b.clusters.len(), 38);

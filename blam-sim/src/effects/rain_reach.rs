@@ -76,7 +76,7 @@ use blam_tags::render_model::{IndexFormatPolicy, extract_render_geometry_meshes_
 
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// Drops a side of the drop state texture (`k_rain_depth_texture_size` X
 /// `0x82022A50`, the shaders' `DROP_TEXTURE_SIZE`).
@@ -675,12 +675,12 @@ impl ReachWeather {
 }
 
 /// Read `level`'s weather (module doc).
-pub fn reach_weather_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> ReachWeather {
+pub fn reach_weather_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> ReachWeather {
     reach_weather_load_path(p, &level.scenario.path, warnings)
 }
 
 /// [`reach_weather_load`] for the scenario at `scenario` (a tag path).
-pub fn reach_weather_load_path(p: &mut dyn TagProvider, scenario: &str, warnings: &mut Vec<String>) -> ReachWeather {
+pub fn reach_weather_load_path(p: &BackendTags, scenario: &str, warnings: &mut Vec<String>) -> ReachWeather {
     let mut out = ReachWeather::default();
     match p.read_tag_shared("scenario", scenario) {
         Ok(t) => (out.palette, out.dumplings) = reach_weather_read(&t.root()),
@@ -898,7 +898,7 @@ impl RainOcclusion {
 /// designs are active is taken as every one the scenario names
 /// `[inferred]`: the zone set's design flags are not read. The instance's
 /// own matrix places its mesh `[inferred]`, as every instanced draw does.
-pub fn rain_occluders_load(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<RainOccluder> {
+pub fn rain_occluders_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<RainOccluder> {
     let mut designs = Vec::new();
     match p.read_tag_shared("scenario", &level.scenario.path) {
         Ok(t) => {
@@ -912,7 +912,7 @@ pub fn rain_occluders_load(p: &mut dyn TagProvider, level: &Level, warnings: &mu
 }
 
 /// [`rain_occluders_load`]'s instances from the structure designs `designs`.
-pub fn rain_occluders_of(p: &mut dyn TagProvider, designs: &[TagRef], warnings: &mut Vec<String>) -> Vec<RainOccluder> {
+pub fn rain_occluders_of(p: &BackendTags, designs: &[TagRef], warnings: &mut Vec<String>) -> Vec<RainOccluder> {
     let mut out = Vec::new();
     for design in designs {
         let tag = match p.read_tag_shared(&design.group, &design.path) {
@@ -1124,7 +1124,7 @@ mod tests {
         use crate::tag_files::BackendTags;
         let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
         let mut p = BackendTags::kit_folder(blam_tags::game::GameId::HaloReach, tags, blam_tags::test_kits::definitions_root());
-        let mut read = |path: &str| -> ReachWeather {
+        let read = |path: &str| -> ReachWeather {
             let t = p.read_tag_shared("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
             let (palette, dumplings) = reach_weather_read(&t.root());
             let definitions = palette
@@ -1147,7 +1147,7 @@ mod tests {
         };
         let mut warnings = Vec::new();
         let m10_designs = designs(&mut p, "levels\\solo\\m10\\m10");
-        let blockers = rain_occluders_of(&mut p, &m10_designs, &mut warnings);
+        let blockers = rain_occluders_of(&p, &m10_designs, &mut warnings);
         let triangles: usize = blockers.iter().map(|o| o.triangles.len()).sum();
         println!("m10: {} designs, {} rain blockers, {triangles} triangles, warnings {warnings:?}", m10_designs.len(), blockers.len());
         assert!(!blockers.is_empty() && triangles > 0, "m10_rain_occluders holds rain blockers");
@@ -1156,7 +1156,7 @@ mod tests {
         let reach = first.triangles.iter().flatten().map(|v| (0..3).map(|k| (v[k] - first.center[k]).powi(2)).sum::<f32>().sqrt()).fold(0.0f32, f32::max);
         assert!(reach <= first.radius * 1.05 + 0.1, "placed by the instance: {reach} from the centre, radius {}", first.radius);
         let m30_designs = designs(&mut p, "levels\\solo\\m30\\m30");
-        let m30_blockers = rain_occluders_of(&mut p, &m30_designs, &mut warnings);
+        let m30_blockers = rain_occluders_of(&p, &m30_designs, &mut warnings);
         println!("m30: {} designs, {} rain blockers (m30_soft_ceiling flags its instances rain blockers)", m30_designs.len(), m30_blockers.len());
         assert!(!m30_blockers.is_empty());
     }

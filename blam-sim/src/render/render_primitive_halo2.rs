@@ -45,7 +45,7 @@ use crate::physics::collision_instanced_geometry::to_world;
 use crate::scenario::scenario_lightmap::LightmapRecordKind;
 use crate::scenario::scenario_zone_state::LoadedBsp;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// The number of render layers (`k_number_of_render_layers`).
 pub const RENDER_LAYERS: usize = 25;
@@ -138,7 +138,7 @@ pub struct Halo2ShaderCache {
 impl Halo2ShaderCache {
     /// The index of `shader` in [`Self::shaders`], reading it (and its
     /// template) on first use; `None` when it will not read.
-    pub fn get(&mut self, p: &mut dyn TagProvider, shader: &TagRef) -> Option<u32> {
+    pub fn get(&mut self, p: &BackendTags, shader: &TagRef) -> Option<u32> {
         let key = shader.path.to_ascii_lowercase();
         if let Some(&i) = self.by_path.get(&key) {
             return i;
@@ -158,7 +158,7 @@ impl Halo2ShaderCache {
         i
     }
 
-    fn read(&mut self, p: &mut dyn TagProvider, r: &TagRef, t: &TagFile) -> Halo2ShaderInfo {
+    fn read(&mut self, p: &BackendTags, r: &TagRef, t: &TagFile) -> Halo2ShaderInfo {
         let root = t.root();
         let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
         let template = tag_ref_field(&root, "template");
@@ -238,11 +238,11 @@ pub fn read_transparent_planes(root: &TagStruct<'_>) -> HashMap<(i16, i16), Real
 
 /// Every drawable part of one BSP, clusters first then instances, each in
 /// part order.
-pub fn section_part_draws(p: &mut dyn TagProvider, bsp: &LoadedBsp, shaders: &mut Halo2ShaderCache, planes: &HashMap<(i16, i16), RealPlane3d>) -> Vec<SectionPartDraw> {
+pub fn section_part_draws(p: &BackendTags, bsp: &LoadedBsp, shaders: &mut Halo2ShaderCache, planes: &HashMap<(i16, i16), RealPlane3d>) -> Vec<SectionPartDraw> {
     let mut out = Vec::new();
     let lightmap = bsp.lightmap.as_ref();
     let image = |v: Option<i16>| v.and_then(|i| u16::try_from(i).ok());
-    let mut add = |p: &mut dyn TagProvider, kind: SectionKind, mesh_index: u16, mode: u8, lightmap_image: Option<u16>, bucket: Option<(u16, u16)>, place: &dyn Fn([f32; 3]) -> [f32; 3], out: &mut Vec<SectionPartDraw>| {
+    let mut add = |p: &BackendTags, kind: SectionKind, mesh_index: u16, mode: u8, lightmap_image: Option<u16>, bucket: Option<(u16, u16)>, place: &dyn Fn([f32; 3]) -> [f32; 3], out: &mut Vec<SectionPartDraw>| {
         let Some(mesh) = bsp.geometry.meshes.get(usize::from(mesh_index)) else { return };
         let (section, is_instance) = match kind {
             SectionKind::Cluster(c) => (c as i16, 0i16),

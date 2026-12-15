@@ -39,7 +39,7 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap_reach::{SKY_ANALYTICAL_LIGHT, VmfTerms};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// One scenario decorator placement (80 bytes; M `0x140125FD0` offsets: type
 /// +12, motion +13, ground tint +14, flags +15, rotation +16, scale +32,
@@ -257,7 +257,7 @@ pub fn set_definition_from_tag(tag: &TagFile) -> ReachDecoratorSetDefinition {
     }
 }
 
-fn read_set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
+fn read_set_definition(p: &BackendTags, set: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
     let tag = read_tag(p, set, warnings)?;
     let mut def = set_definition_from_tag(&tag);
     drop(tag);
@@ -283,7 +283,7 @@ fn read_set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec
 /// The scenario's `decorators[0]` (from its `scenario_decorators_resource`
 /// tags where it merged any, else its own block), each set's definition and
 /// each BSP's `cloned bsp flags`.
-pub fn reach_decorator_inputs_load(p: &mut dyn TagProvider, level: &Level) -> ReachDecoratorInputs {
+pub fn reach_decorator_inputs_load(p: &BackendTags, level: &Level) -> ReachDecoratorInputs {
     let m = &level.scenario;
     let mut inputs = ReachDecoratorInputs { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], ..ReachDecoratorInputs::default() };
     let mut warnings = Vec::new();

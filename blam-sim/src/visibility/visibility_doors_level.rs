@@ -42,7 +42,7 @@ use crate::render::render_objects_static_lighting::placement_bounding_sphere;
 use crate::scenario::scenario_constants::LevelFamily;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::tag_files::TagProvider;
+use crate::tag_files::BackendTags;
 use crate::visibility::visibility_collection::PortalGraph;
 use crate::visibility::visibility_portal_activation::{MachineSphere, PortalActivity};
 
@@ -111,7 +111,7 @@ fn option_stem(name: &str) -> String {
 
 /// The level's created machines, their tags read through `p` (once per
 /// definition) for the door test.
-pub fn level_machines(level: &Level, p: &mut dyn TagProvider) -> (Vec<LevelMachine>, Vec<String>) {
+pub fn level_machines(level: &Level, p: &BackendTags) -> (Vec<LevelMachine>, Vec<String>) {
     let m = &level.scenario;
     let family = m.family;
     // Halo 3 and ODST match by id: the tag's type is not read.
@@ -206,7 +206,7 @@ fn door_portal_owners(g: &PortalGraph, machines: &[LevelMachine]) -> Vec<(usize,
 
 /// The level's door state: its machines (tags through `p`) and the portals
 /// they leave open.
-pub fn level_doors(level: &Level, p: &mut dyn TagProvider) -> LevelDoors {
+pub fn level_doors(level: &Level, p: &BackendTags) -> LevelDoors {
     let (machines, warnings) = level_machines(level, p);
     level_doors_from(&level.portals, machines, warnings)
 }

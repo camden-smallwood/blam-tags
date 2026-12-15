@@ -31,8 +31,8 @@ fn load(var: &str, game: GameId, path: &str) -> Option<(BackendTags, Level)> {
         eprintln!("kit skipped: {var} unset");
         return None;
     };
-    let mut kit = BackendTags::kit_folder(game, tags, definitions_root());
-    let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let kit = BackendTags::kit_folder(game, tags, definitions_root());
+    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     Some((kit, level))
 }
 
@@ -71,8 +71,8 @@ fn placement(found: &LevelInstanceImposters) -> (usize, usize, usize) {
 
 #[test]
 fn reach_sword_slayer_imposters_lie_on_their_instances() {
-    let Some((mut kit, level)) = load("BLAM_TEST_HREK", GameId::HaloReach, SWORD_SLAYER) else { return };
-    let found = instance_imposters_load(&mut kit, &level);
+    let Some((kit, level)) = load("BLAM_TEST_HREK", GameId::HaloReach, SWORD_SLAYER) else { return };
+    let found = instance_imposters_load(&kit, &level);
     print("20_sword_slayer", &found);
     assert_eq!(found.rules, Some(ImposterRules::Reach));
     assert!(!found.bsps.is_empty(), "no BSP built imposters");
@@ -108,8 +108,8 @@ fn reach_sword_slayer_imposters_lie_on_their_instances() {
 
 #[test]
 fn halo4_warhouse_imposters_lie_on_their_instances() {
-    let Some((mut kit, level)) = load("BLAM_TEST_H4EK", GameId::Halo4, WARHOUSE) else { return };
-    let found = instance_imposters_load(&mut kit, &level);
+    let Some((kit, level)) = load("BLAM_TEST_H4EK", GameId::Halo4, WARHOUSE) else { return };
+    let found = instance_imposters_load(&kit, &level);
     print("ca_warhouse", &found);
     assert_eq!(found.rules, Some(ImposterRules::Halo4));
     assert!(!found.bsps.is_empty(), "no BSP built imposters");

@@ -19,7 +19,7 @@ use blam_tags::math::RealPoint3d;
 use crate::sky_atm::atmosphere_fog_reach::{AtmosphereDumpling, atmosphere_dumpling_read, scenario_dumpling_test_point};
 use crate::structures::structure_lighting_info_halo4::halo4_function_bytes;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// One fog layer (`solo_fog_parameters_struct_definition`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -562,7 +562,7 @@ impl Halo4Atmosphere {
 /// fields merge in place, root wins) and its `atmosphere` palette and
 /// `atmosphere dumplings` appended over the scenario tree in pre-order (the
 /// child merge, 1-h4 §10.5). `layers` are the root then each merged child.
-pub fn halo4_atmosphere_load(p: &mut dyn TagProvider, layers: &[std::sync::Arc<TagFile>], warnings: &mut Vec<String>) -> Halo4Atmosphere {
+pub fn halo4_atmosphere_load(p: &BackendTags, layers: &[std::sync::Arc<TagFile>], warnings: &mut Vec<String>) -> Halo4Atmosphere {
     let mut out = Halo4Atmosphere::default();
     let mut raw: Vec<(Option<String>, Option<TagRef>)> = Vec::new();
     for (k, t) in layers.iter().enumerate() {

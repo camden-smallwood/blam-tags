@@ -42,8 +42,8 @@ impl BspPointQuery for Outside {
 
 #[test]
 fn halo3_voi_opens_on_intro_with_bsp_000_only() {
-    let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else { return };
-    let mut m = scenario_load(&mut k, "levels\\solo\\040_voi\\040_voi").unwrap();
+    let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else { return };
+    let mut m = scenario_load(&k, "levels\\solo\\040_voi\\040_voi").unwrap();
     let stored = m.zone_sets.len();
     let mut cache = m.clone();
     scenario_postprocess_zone_sets(&mut m, ZoneSetMode::Editor);
@@ -84,8 +84,8 @@ fn halo3_voi_opens_on_intro_with_bsp_000_only() {
 
 #[test]
 fn a_scenario_with_no_valid_set_gets_one_per_bsp() {
-    let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else { return };
-    let mut m = scenario_load(&mut k, "levels\\solo\\040_voi\\040_voi").unwrap();
+    let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else { return };
+    let mut m = scenario_load(&k, "levels\\solo\\040_voi\\040_voi").unwrap();
     // Every set names only BSPs past the scenario's: all are dropped.
     for z in &mut m.zone_sets {
         z.bsps = BspMask(1 << 31);
@@ -108,8 +108,8 @@ fn single_set_multiplayer_maps_open_on_their_set() {
         ("BLAM_TEST_HREK", GameId::HaloReach, "levels\\multi\\52_ivory_tower\\52_ivory_tower"),
         ("BLAM_TEST_H4EK", GameId::Halo4, "levels\\multi\\wraparound\\wraparound"),
     ] {
-        let Some(mut k) = kit(var, game) else { continue };
-        let mut m = scenario_load(&mut k, path).unwrap();
+        let Some(k) = kit(var, game) else { continue };
+        let mut m = scenario_load(&k, path).unwrap();
         scenario_postprocess_zone_sets(&mut m, ZoneSetMode::Editor);
         let sel = sapien_initial_selection(&m);
         let active = active_bsps(&m, sel);
@@ -127,8 +127,8 @@ fn classic_games_open_on_bsp_0() {
         ("BLAM_TEST_HCEEK", GameId::HaloCe, "levels\\a10\\a10"),
         ("BLAM_TEST_H2EK", GameId::Halo2, "scenarios\\solo\\07a_highcharity\\07a_highcharity"),
     ] {
-        let Some(mut k) = kit(var, game) else { continue };
-        let mut m = scenario_load(&mut k, path).unwrap();
+        let Some(k) = kit(var, game) else { continue };
+        let mut m = scenario_load(&k, path).unwrap();
         scenario_postprocess_zone_sets(&mut m, ZoneSetMode::Editor);
         let sel = sapien_initial_selection(&m);
         assert_eq!(sel, BspSelection::SingleBsp(0));

@@ -22,8 +22,8 @@ use blam_tags::test_kits::{definitions_root, kit_tags};
 #[test]
 fn kit_per_vertex_scenery_read_their_buckets() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
-    let level = level_load(&mut kit, "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa", Some(BspSelection::SingleBsp(1)), &CreationOptions::default()).expect("03a loads");
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let level = level_load(&kit, "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa", Some(BspSelection::SingleBsp(1)), &CreationOptions::default()).expect("03a loads");
     let lightmap = level.bsps.iter().find_map(|b| b.lightmap.as_ref()).expect("a lightmap");
     assert!(!lightmap.scenery_probes.is_empty(), "scenery object info read");
     let with = lightmap.scenery_probes.iter().filter(|p| p.bucket.is_some()).count();
@@ -36,7 +36,7 @@ fn kit_per_vertex_scenery_read_their_buckets() {
             assert!(block.halves.len() > usize::from(offset) * usize::from(block.stride), "offset {offset} inside bucket {bucket}");
         }
     }
-    let a = halo2_level_assembly(&level, &mut kit);
+    let a = halo2_level_assembly(&level, &kit);
     let mut doors = 0;
     for (i, light) in a.object_lights.iter().enumerate() {
         let placement = &level.scenario.placements[level.objects[i].placement as usize];

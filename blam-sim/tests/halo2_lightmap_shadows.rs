@@ -23,10 +23,10 @@ use blam_tags::test_kits::{definitions_root, kit_tags};
 #[test]
 fn kit_warthog_casts_by_its_model_radius() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut warnings = Vec::new();
     let warthog = TagRef { group: "vehicle".to_owned(), path: "objects\\vehicles\\warthog\\warthog".to_owned() };
-    let casting = halo2_shadow_casting_read(&mut kit, &warthog, &mut warnings).expect("the warthog");
+    let casting = halo2_shadow_casting_read(&kit, &warthog, &mut warnings).expect("the warthog");
     eprintln!("warthog: {casting:?}, warnings {warnings:?}");
     assert_eq!(casting.mode, LightmapShadowMode::Default);
     assert!(casting.mode.casts(casts_by_default(&warthog.group), false));
@@ -36,17 +36,17 @@ fn kit_warthog_casts_by_its_model_radius() {
     // reads none.
     assert!(!LightmapShadowMode::Default.casts(casts_by_default("scenery"), false));
     let missing = TagRef { group: "vehicle".to_owned(), path: "objects\\vehicles\\no_such_vehicle\\no_such_vehicle".to_owned() };
-    assert!(halo2_shadow_casting_read(&mut kit, &missing, &mut warnings).is_none());
+    assert!(halo2_shadow_casting_read(&kit, &missing, &mut warnings).is_none());
 }
 
 #[test]
 fn kit_sentinelwalls_places_casters() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let path = "scenarios\\solo\\06a_sentinelwalls\\06a_sentinelwalls";
-    let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let mut warnings = Vec::new();
-    let castings = halo2_shadow_castings_load(&mut kit, &level, &mut warnings);
+    let castings = halo2_shadow_castings_load(&kit, &level, &mut warnings);
     assert_eq!(castings.len(), level.objects.len());
     let mut casters = 0;
     for (object, casting) in level.objects.iter().zip(&castings) {

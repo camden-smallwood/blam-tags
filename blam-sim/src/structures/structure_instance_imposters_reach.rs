@@ -121,7 +121,7 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structure_instance_groups_halo4::{InstanceGroup, structure_instance_groups_read_halo4};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::visibility::visibility_collection::instance_fade_by_distance;
 
 /// How near a checksum's position must be to an instance's to match it
@@ -712,7 +712,7 @@ fn instance_inputs(bsp: &LoadedBsp, root: &TagStruct<'_>) -> Vec<ImposterInstanc
 
 /// Every active BSP's instance imposters (module doc), Reach and Halo 4;
 /// nothing for another game.
-pub fn instance_imposters_load(p: &mut dyn TagProvider, level: &Level) -> LevelInstanceImposters {
+pub fn instance_imposters_load(p: &BackendTags, level: &Level) -> LevelInstanceImposters {
     let mut out = LevelInstanceImposters { rules: ImposterRules::of(level.scenario.game), ..LevelInstanceImposters::default() };
     let Some(rules) = out.rules else { return out };
     for bsp in &level.bsps {

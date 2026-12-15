@@ -51,7 +51,7 @@ use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::{MergeLog, Placement, PlacementSource, ScenarioError, scenario_load};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_subjects::{ElementIndex, NameField, Orientation, SubjectBlock, SubjectBlockId, row};
-use crate::tag_files::{TagLoadError, TagProvider};
+use crate::tag_files::BackendTags;
 
 // ---------------------------------------------------------------------------
 // Addresses
@@ -691,29 +691,14 @@ impl SubjectPaths {
 // ---------------------------------------------------------------------------
 // The document's own placements
 
-/// Serves one scenario document and refuses every other tag, so
-/// `scenario_load` reads the document alone: resources and children are
-/// logged as missing and the inline blocks kept.
-struct DocumentOnly<'a> {
-    game: GameId,
-    tag: &'a TagFile,
-}
-
 /// A path no reference can name: only the document answers to it.
 const DOCUMENT_PATH: &str = "\u{0}document";
 
-impl TagProvider for DocumentOnly<'_> {
-    fn game(&self) -> GameId {
-        self.game
-    }
-
-    fn read_tag(&mut self, group: &str, path: &str) -> Result<TagFile, TagLoadError> {
-        if group == "scenario" && path == DOCUMENT_PATH {
-            Ok(self.tag.clone())
-        } else {
-            Err(TagLoadError::NotFound(path.into()))
-        }
-    }
+/// Serves one scenario document and refuses every other tag, so
+/// `scenario_load` reads the document alone: resources and children are
+/// logged as missing and the inline blocks kept.
+fn document_only(tag: &TagFile, game: GameId) -> BackendTags {
+    BackendTags::documents_only(game).with_document("scenario", DOCUMENT_PATH, tag.clone())
 }
 
 /// The scenario document's own placements, read as `scenario_load` reads
@@ -721,14 +706,14 @@ impl TagProvider for DocumentOnly<'_> {
 /// child merged: every one is `PlacementSource::Scenario`. Copies the tag
 /// once.
 pub fn read_placements_document(tag: &TagFile, game: GameId) -> Result<Vec<Placement>, ScenarioError> {
-    Ok(scenario_load(&mut DocumentOnly { game, tag }, DOCUMENT_PATH)?.placements)
+    Ok(scenario_load(&document_only(tag, game), DOCUMENT_PATH)?.placements)
 }
 
 /// [`read_placements_document`]'s whole model (BSP list, names, palettes as
 /// the document holds them), for a caller that runs the creation rules over
 /// the document alone.
 pub fn scenario_model_document(tag: &TagFile, game: GameId) -> Result<crate::scenario::scenario::ScenarioModel, ScenarioError> {
-    scenario_load(&mut DocumentOnly { game, tag }, DOCUMENT_PATH)
+    scenario_load(&document_only(tag, game), DOCUMENT_PATH)
 }
 
 // ---------------------------------------------------------------------------
@@ -969,7 +954,7 @@ mod tests {
                 eprintln!("{}: {var} unset, skipped", game.as_str());
                 continue;
             };
-            let mut kit = BackendTags::kit_folder(game, tags, definitions_root());
+            let kit = BackendTags::kit_folder(game, tags, definitions_root());
             let Ok(mut tag) = kit.read_tag("scenario", path) else {
                 eprintln!("{}: {path} not in this kit", game.as_str());
                 continue;

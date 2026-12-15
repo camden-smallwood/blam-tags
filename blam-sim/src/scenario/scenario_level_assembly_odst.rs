@@ -54,7 +54,7 @@ use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_runtime_decals::{runtime_decal_inputs_load, runtime_decals};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// The globals tag every ODST map carries.
 const GLOBALS: (&str, &str) = ("globals", "globals\\globals");
@@ -236,14 +236,14 @@ fn find_enum_name(s: &TagStruct<'_>, name: &str, depth: u32) -> Option<String> {
 }
 
 /// A unit or creature definition's `default team`, as a campaign team index.
-fn definition_team(p: &mut dyn TagProvider, definition: &TagRef, warnings: &mut Vec<String>) -> Option<u8> {
+fn definition_team(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<u8> {
     let tag = read_tag(p, definition, warnings)?;
     let name = find_enum_name(&tag.root(), "default team", 0)?;
     CAMPAIGN_TEAMS.iter().position(|t| t.eq_ignore_ascii_case(&name)).map(|i| i as u8)
 }
 
 /// Every object's VISR class.
-pub fn odst_visr_classes(p: &mut dyn TagProvider, level: &Level, allies: &[(u8, u8)], warnings: &mut Vec<String>) -> Vec<VisrClass> {
+pub fn odst_visr_classes(p: &BackendTags, level: &Level, allies: &[(u8, u8)], warnings: &mut Vec<String>) -> Vec<VisrClass> {
     let m = &level.scenario;
     let mut teams: std::collections::HashMap<String, Option<u8>> = std::collections::HashMap::new();
     level
@@ -298,7 +298,7 @@ fn read_vision_mode(root: &TagStruct<'_>) -> VisionModeSettings {
 /// The level's vision mode: the scenario's `vision mode override`, else
 /// globals → `rasterizer_globals_ref` → `Vision Mode Settings`
 /// (`vision_mode_get_globals`; 1-odst §5.1).
-pub fn odst_vision_mode_load(p: &mut dyn TagProvider, scenario_path: &str, game: GameId, warnings: &mut Vec<String>) -> Option<VisionModeInUse> {
+pub fn odst_vision_mode_load(p: &BackendTags, scenario_path: &str, game: GameId, warnings: &mut Vec<String>) -> Option<VisionModeInUse> {
     let scenario = read_tag(p, &TagRef { group: "scenario".into(), path: scenario_path.to_owned() }, warnings);
     let over = scenario.as_ref().and_then(|t| tag_ref_field(&t.root(), "vision mode override"));
     drop(scenario);
@@ -328,14 +328,14 @@ pub fn odst_vision_mode_load(p: &mut dyn TagProvider, scenario_path: &str, game:
 // ---------------------------------------------------------------- assembly
 
 /// [`odst_level_assembly_with`] with every builder on.
-pub fn odst_level_assembly(level: &Level, p: &mut dyn TagProvider) -> OdstLevelAssembly {
+pub fn odst_level_assembly(level: &Level, p: &BackendTags) -> OdstLevelAssembly {
     odst_level_assembly_with(level, p, &AssemblyOptions::default())
 }
 
 /// Run the ODST builders over `level` (module doc). `light_decorators`
 /// lights the decorators where a BSP has lightmap data (the game's
 /// `light_decorators`, on by default); off, each keeps its tint.
-pub fn odst_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options: &AssemblyOptions) -> OdstLevelAssembly {
+pub fn odst_level_assembly_with(level: &Level, p: &BackendTags, options: &AssemblyOptions) -> OdstLevelAssembly {
     let shared = AssemblyOptions { object_lighting: false, decals: false, decorators: false, ..*options };
     let mut a = halo3_level_assembly_with(level, p, &shared);
     if level.scenario.game != GameId::Halo3Odst {

@@ -36,7 +36,7 @@ use blam_tags_definitions::scenario::scenario_definitions::ScenarioStructureBspR
 use blam_tags_definitions::scenario::scenario_resource_definitions::ScenarioResourcesDefinition;
 
 use crate::scenario::scenario::{BlockNames, Category, Layer, MergeLog, MergeSource, PlacementSource, bsp_map_by_path, tag_ref};
-use crate::tag_files::{TagProvider, TagRef, decode_block};
+use crate::tag_files::{BackendTags, TagRef, decode_block};
 
 /// One resource type: its group and the scenario blocks it owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,12 +136,12 @@ pub fn resource_references(root: TagStruct<'_>, game: GameId) -> Vec<(TagRef, bo
 /// Read every resource tag the scenario names that owns blocks this model
 /// keeps. Each is logged in `merges.sources`; one that cannot be read in
 /// `merges.missing`.
-pub fn load_resources(p: &mut dyn TagProvider, root: TagStruct<'_>, merges: &mut MergeLog) -> Vec<LoadedResource> {
+pub fn load_resources(p: &BackendTags, root: TagStruct<'_>, merges: &mut MergeLog) -> Vec<LoadedResource> {
     let game = p.game();
     let mut out = Vec::new();
     for (r, per_bsp) in resource_references(root, game) {
         let Some(kind) = RESOURCE_TYPES.iter().find(|k| k.group == r.group).copied() else {
-            merges.missing.push((r.group.clone(), r.path.clone(), "not a scenario resource group".into()));
+            merges.missing.push((r.group.clone(), r.path, "not a scenario resource group".into()));
             continue;
         };
         if kind.categories.is_empty() {

@@ -155,9 +155,9 @@ fn every_game_reads_its_doors() {
             eprintln!("{var} not set: {path} skipped");
             continue;
         };
-        let mut k = BackendTags::kit_folder(game, tags, definitions_root());
-        let level = level_load(&mut k, path, selection, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-        let doors = level_doors(&level, &mut k);
+        let k = BackendTags::kit_folder(game, tags, definitions_root());
+        let level = level_load(&k, path, selection, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let doors = level_doors(&level, &k);
         let door_machines = doors.machines.iter().filter(|m| m.door).count();
         let located = doors.machines.iter().filter(|m| m.cluster.is_some()).count();
         let at_zero = doors.machines.iter().filter(|m| m.position == 0.0).count();

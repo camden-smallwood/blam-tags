@@ -44,7 +44,7 @@ use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_lightmap::{AirProbe, LightmapBsp, LightmapKind, LightmapRecordKind, PerVertexBlock, PerVertexEncoding};
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::{LightmappingPolicy, tag_ref_field};
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 // ---------------------------------------------------------------- lighting state
 
@@ -583,7 +583,7 @@ impl LevelSampling {
     }
 }
 
-pub(crate) fn read_tag(p: &mut dyn TagProvider, r: &TagRef, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
+pub(crate) fn read_tag(p: &BackendTags, r: &TagRef, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
     match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => Some(t),
         Err(e) => {
@@ -608,7 +608,7 @@ pub fn object_struct(s: TagStruct<'_>, depth: u32) -> Option<TagStruct<'_>> {
 }
 
 /// An object definition's model's render model, read through the provider.
-pub fn render_model_of(p: &mut dyn TagProvider, definition: &TagRef, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
+pub fn render_model_of(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
     let model = {
         let tag = read_tag(p, definition, warnings)?;
         object_struct(tag.root(), 0).and_then(|o| tag_ref_field(&o, "model"))?
@@ -633,7 +633,7 @@ pub fn render_model_default_lightprobe(root: &TagStruct<'_>) -> Option<Sh9Rgb> {
 }
 
 /// A sky's lighting from its scenery.
-fn sky_lighting(p: &mut dyn TagProvider, sky: Option<&TagRef>, warnings: &mut Vec<String>) -> SkyLighting {
+fn sky_lighting(p: &BackendTags, sky: Option<&TagRef>, warnings: &mut Vec<String>) -> SkyLighting {
     let Some(rm) = sky.and_then(|s| render_model_of(p, s, warnings)) else { return SkyLighting::default() };
     let root = rm.root();
     let sun = root.field("sky lights").and_then(|f| f.as_block()).and_then(|b| b.element(b.len().checked_sub(1)?)).map(|l| {
@@ -649,7 +649,7 @@ fn sky_lighting(p: &mut dyn TagProvider, sky: Option<&TagRef>, warnings: &mut Ve
 /// surface-to-triangle mappings, collision materials, the two lightmap
 /// bitmaps and the materials' albedo; per scenario sky its probe and sun.
 /// Each sbsp is read once and dropped.
-pub fn level_sampling_load(p: &mut dyn TagProvider, level: &Level, options: SamplingOptions) -> LevelSampling {
+pub fn level_sampling_load(p: &BackendTags, level: &Level, options: SamplingOptions) -> LevelSampling {
     let mut out = LevelSampling::default();
     let mut warnings = Vec::new();
     let mut texture_index: HashMap<(String, i16), Option<usize>> = HashMap::new();
@@ -741,7 +741,7 @@ pub fn level_sampling_load(p: &mut dyn TagProvider, level: &Level, options: Samp
 /// definition's options (the rmop defaults fill what it leaves unset),
 /// option tags read once through `rmops`.
 pub(crate) fn resolve_render_method(
-    p: &mut dyn TagProvider,
+    p: &BackendTags,
     rm: &RenderMethod,
     rmops: &mut HashMap<String, Option<RenderMethodOption>>,
 ) -> Option<(RenderMethodDefinition, ResolvedRenderMethod)> {
@@ -764,7 +764,7 @@ pub(crate) fn resolve_render_method(
 /// `_query_albedo_base_map_0..3` and `_query_albedo_color` name `[inferred:
 /// by parameter name]`).
 fn material_albedo(
-    p: &mut dyn TagProvider,
+    p: &BackendTags,
     material: &TagRef,
     textures: &mut Vec<StoredTexels>,
     index: &mut HashMap<(String, i16), Option<usize>>,

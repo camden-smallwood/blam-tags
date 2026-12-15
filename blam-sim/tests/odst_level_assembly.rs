@@ -46,8 +46,8 @@ fn kit() -> Option<BackendTags> {
 }
 
 fn load(path: &str) -> Option<(BackendTags, Level)> {
-    let mut kit = kit()?;
-    let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let kit = kit()?;
+    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     eprintln!("{path}: {:?}, bsps {:#x}, {} objects of {} placements", level.selection, level.active.0, level.objects.len(), level.scenario.placements.len());
     Some((kit, level))
 }
@@ -61,8 +61,8 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 #[test]
 fn sc100_decorators_decode_back_to_their_placements() {
-    let Some((mut kit, level)) = load(SC100) else { return };
-    let inputs = odst_decorator_inputs_load(&mut kit, &level);
+    let Some((kit, level)) = load(SC100) else { return };
+    let inputs = odst_decorator_inputs_load(&kit, &level);
     let groups = odst_decorator_build(&level, &inputs);
     let examined: usize = inputs.sets.iter().filter(|s| s.definition.is_some()).map(|s| s.placements.len()).sum();
     let all: usize = inputs.sets.iter().map(|s| s.placements.len()).sum();
@@ -172,9 +172,9 @@ fn sc100_decorators_decode_back_to_their_placements() {
 
 #[test]
 fn sc100_object_lighting_differs_from_halo3_only_in_the_sideways_rays() {
-    let Some((mut kit, level)) = load(SC100) else { return };
-    let sampling = level_sampling_load(&mut kit, &level, SamplingOptions::default());
-    let inputs = object_lighting_inputs_load(&mut kit, &level);
+    let Some((kit, level)) = load(SC100) else { return };
+    let sampling = level_sampling_load(&kit, &level, SamplingOptions::default());
+    let inputs = object_lighting_inputs_load(&kit, &level);
     let (mut plain, mut sideways, mut scaled, mut rays_differ, mut light_differs) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut sources: BTreeMap<String, usize> = BTreeMap::new();
     for o in &level.objects {
@@ -206,8 +206,8 @@ fn sc100_object_lighting_differs_from_halo3_only_in_the_sideways_rays() {
 
 #[test]
 fn sc100_assembles() {
-    let Some((mut kit, level)) = load(SC100) else { return };
-    let a = odst_level_assembly(&level, &mut kit);
+    let Some((kit, level)) = load(SC100) else { return };
+    let a = odst_level_assembly(&level, &kit);
     assert_eq!(a.assembly.object_lights.len(), level.objects.len());
     assert_eq!(a.visr_classes.len(), level.objects.len());
     // The decorators light where the BSP has a lightmap and
@@ -219,7 +219,7 @@ fn sc100_assembles() {
     if level.bsps.iter().any(|b| b.lightmap.is_some()) {
         assert!(lit > 0, "a lightmapped BSP lights its decorators");
         let off = AssemblyOptions { object_lighting: false, decals: false, light_decorators: false, ..AssemblyOptions::default() };
-        let unlit = odst_level_assembly_with(&level, &mut kit, &off);
+        let unlit = odst_level_assembly_with(&level, &kit, &off);
         assert_eq!(unlit.assembly.decorators.bsps.iter().map(|b| b.lit).sum::<usize>(), 0, "light_decorators off lights none");
         let placed = |d: &blam_sim::decorators::decorator_bake::DecoratorGroups| d.bsps.iter().flat_map(|b| &b.clusters).flatten().map(|g| usize::from(g.count)).sum::<usize>();
         assert!(placed(&unlit.assembly.decorators) > 0, "unlit, the decorators are still placed");
@@ -248,9 +248,9 @@ fn sc100_assembles() {
 
 #[test]
 fn l200_vision_mode_is_the_scenario_override() {
-    let Some(mut kit) = kit() else { return };
+    let Some(kit) = kit() else { return };
     let mut warnings = Vec::new();
-    let vm = odst_vision_mode_load(&mut kit, L200, GameId::Halo3Odst, &mut warnings).expect("l200 vision mode");
+    let vm = odst_vision_mode_load(&kit, L200, GameId::Halo3Odst, &mut warnings).expect("l200 vision mode");
     eprintln!("  l200: {} (scenario {}), overlay {:?}; {warnings:?}", vm.tag.path, vm.from_scenario, vm.camera_fx_overlay.as_ref().map(|o| o.tag.path.as_str()));
     assert!(vm.from_scenario);
     assert!(vm.tag.path.eq_ignore_ascii_case("fx\\screen_fx\\vision_mode\\vision_mode_l200"), "{}", vm.tag.path);
@@ -282,9 +282,9 @@ fn h100_hub_opens_with_its_automatic_placements_alone() {
 fn h100_decorators_are_lit_before_they_draw() {
     use blam_sim::decorators::decorator_bake::{decode_rgbe, srgb_to_linear};
     use blam_sim::decorators::decorator_build_odst::odst_decorators_light;
-    let Some((mut kit, level)) = load(H100) else { return };
-    let sampling = level_sampling_load(&mut kit, &level, SamplingOptions::default());
-    let inputs = odst_decorator_inputs_load(&mut kit, &level);
+    let Some((kit, level)) = load(H100) else { return };
+    let sampling = level_sampling_load(&kit, &level, SamplingOptions::default());
+    let inputs = odst_decorator_inputs_load(&kit, &level);
     let built = odst_decorator_build(&level, &inputs);
     let mut lit = built.clone();
     odst_decorators_light(&level, &sampling, &inputs, &mut lit, true);

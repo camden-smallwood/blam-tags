@@ -38,7 +38,7 @@ use crate::structures::structures::{
     InstanceBucket, InstanceDefinitionInfo, InstanceFlagsByName, InstanceInfo, LightmappingPolicy, MeshInfo, NO_CLUSTER,
     StructureBspModel, structure_bsp_read, tag_ref_field,
 };
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// A merge stops appending a prefab's meshes once the level would hold this
 /// many (`Prefab: Skipping %s's %d meshes, we already have %d/%d.`).
@@ -344,7 +344,7 @@ struct PrefabBody {
 
 /// The merge's working state.
 struct Builder<'a> {
-    p: &'a mut dyn TagProvider,
+    p: &'a BackendTags,
     game: GameId,
     model: &'a mut StructureBspModel,
     collision: Option<&'a CollisionBspModel>,
@@ -367,7 +367,7 @@ struct Builder<'a> {
 /// converted to io`: the merge has run). Rebuild the instance groups next
 /// (`structure_instance_groups_build_halo4`).
 pub fn structure_bsp_prefab_merge_halo4(
-    p: &mut dyn TagProvider,
+    p: &BackendTags,
     sbsp: &TagFile,
     model: &mut StructureBspModel,
     collision: Option<&CollisionBspModel>,
@@ -694,7 +694,7 @@ impl Builder<'_> {
 /// materials re-pointed through the merge. A lightmap copy already holds
 /// them (`Lbsp.imported geometry`), so nothing is done for one. Returns what
 /// could not be read.
-pub fn prefab_geometry_append_halo4(p: &mut dyn TagProvider, merge: &StructurePrefabMerge, geometry: &mut LevelGeometry) -> Vec<String> {
+pub fn prefab_geometry_append_halo4(p: &BackendTags, merge: &StructurePrefabMerge, geometry: &mut LevelGeometry) -> Vec<String> {
     let mut warnings = Vec::new();
     if geometry.source != GeometrySource::Structure {
         return warnings;

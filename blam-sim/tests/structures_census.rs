@@ -31,7 +31,7 @@ use blam_sim::scenario::scenario_lightmap::{
 use blam_sim::structures::structures::{StructureBspModel, structure_bsp_read};
 use blam_sim::structures::structures_halo1::structure_bsp_read_halo1_with_stats;
 use blam_sim::structures::structures_halo2::structure_bsp_read_halo2_with_stats;
-use blam_sim::tag_files::{BackendTags, TagProvider, TagRef};
+use blam_sim::tag_files::{BackendTags, TagRef};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 use blam_tags::{TagFile, TagStruct};
@@ -714,7 +714,7 @@ fn halo1_census() {
 #[test]
 fn a_mismatched_lightmap_is_rejected() {
     let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo3, &tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo3, &tags, definitions_root());
     let sbsp = kit.read_tag("scenario_structure_bsp", "levels\\solo\\040_voi\\040_bsp_010").unwrap();
     let own = kit.read_tag("scenario_lightmap_bsp_data", "levels\\solo\\040_voi\\040_bsp_010").unwrap();
     let other = kit.read_tag("scenario_lightmap_bsp_data", "levels\\solo\\040_voi\\040_bsp_000").unwrap();
@@ -745,7 +745,7 @@ fn a_mismatched_lightmap_is_rejected() {
 #[test]
 fn per_vertex_halves_match_their_fields() {
     let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo3, &tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo3, &tags, definitions_root());
     let tag = kit.read_tag("scenario_lightmap_bsp_data", "levels\\solo\\040_voi\\040_bsp_000").unwrap();
     let l = lightmap_bsp_read(&tag, GameId::Halo3).unwrap();
     let block = &l.per_vertex[0];
@@ -771,7 +771,7 @@ fn per_vertex_halves_match_their_fields() {
 #[test]
 fn a_mismatched_halo2_lightmap_is_not_swapped_in() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, &tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo2, &tags, definitions_root());
     let sbsp = kit.read_tag("scenario_structure_bsp", "scenarios\\multi\\ascension\\ascension").unwrap();
     let own = kit.read_tag("scenario_structure_lightmap", "scenarios\\multi\\ascension\\ascension_ascension_lightmap").unwrap();
     let other = kit
@@ -795,7 +795,7 @@ fn a_mismatched_halo2_lightmap_is_not_swapped_in() {
 #[test]
 fn halo1_clusters_keep_their_own_surfaces() {
     let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::HaloCe, &tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::HaloCe, &tags, definitions_root());
     let sbsp = kit.read_tag("scenario_structure_bsp", "levels\\a30\\a30_a").unwrap();
     let (m, g, l, s) = structure_bsp_read_halo1_with_stats(&sbsp).unwrap();
     eprintln!("a30_a: {s:?}; {} clusters, {} materials", m.clusters.len(), m.materials.len());
@@ -829,7 +829,7 @@ fn halo1_clusters_keep_their_own_surfaces() {
 #[test]
 fn halo2_water_definitions_are_read() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, &tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo2, &tags, definitions_root());
     let sbsp = kit.read_tag("scenario_structure_bsp", "scenarios\\multi\\zanzibar\\zanzibar").unwrap();
     let (m, g, _, s) = structure_bsp_read_halo2_with_stats(&sbsp, None).unwrap();
     eprintln!("zanzibar water: {:?}; {} water parts, {} sections", m.water_definitions, m.water.len(), s.water_sections);
@@ -855,8 +855,8 @@ fn cluster_palettes_follow_the_bsp_index() {
     use blam_sim::scenario::scenario::scenario_load;
     use blam_sim::structures::structure_cluster_palettes::cluster_palettes;
     let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo3, &tags, definitions_root());
-    let scenario = scenario_load(&mut kit, "levels\\solo\\040_voi\\040_voi").unwrap();
+    let kit = BackendTags::kit_folder(GameId::Halo3, &tags, definitions_root());
+    let scenario = scenario_load(&kit, "levels\\solo\\040_voi\\040_voi").unwrap();
     let sbsp = kit.read_tag("scenario_structure_bsp", "levels\\solo\\040_voi\\040_bsp_000").unwrap();
     let mut model = structure_bsp_read(&sbsp, GameId::Halo3).unwrap();
     eprintln!("040_voi: {} cluster data elements, BSP 0 has {} clusters", scenario.cluster_data.len(), model.clusters.len());

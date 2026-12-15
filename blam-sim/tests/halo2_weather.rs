@@ -52,8 +52,8 @@ fn weather(path: &str) -> TagRef {
 #[test]
 fn kit_weather_systems_read() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
-    let snow = halo2_weather_system_load(&mut kit, &weather("scenarios\\solo\\06a_sentinelwalls\\snow_light")).expect("snow_light");
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let snow = halo2_weather_system_load(&kit, &weather("scenarios\\solo\\06a_sentinelwalls\\snow_light")).expect("snow_light");
     eprintln!("snow_light: {snow:?}");
     assert_eq!(snow.systems.len(), 1);
     let s = &snow.systems[0];
@@ -63,23 +63,23 @@ fn kit_weather_systems_read() {
     assert_eq!(snow.turbulence_scale, [1.0, 1.0, 0.0]);
     // 06a's snow_heavy wind model as the editor shows it (the names hold
     // `/`; read by name, not as a path).
-    let heavy = halo2_weather_system_load(&mut kit, &weather("scenarios\\solo\\06a_sentinelwalls\\snow_heavy")).expect("snow_heavy");
+    let heavy = halo2_weather_system_load(&kit, &weather("scenarios\\solo\\06a_sentinelwalls\\snow_heavy")).expect("snow_heavy");
     let m = heavy.systems[0].wind.model;
     assert_eq!((m.primary, m.primary_min_strength, m.gust, m.gust_cone_angle), ([0.0, 180.0, 10.0], 1.0, [10.0, 10.0, 10.0], 0.5), "{m:?}");
     assert_eq!(heavy.background_plates[0].wind, heavy.systems[0].wind);
-    let rain = halo2_weather_system_load(&mut kit, &weather("scenarios\\solo\\08a_deltacliffs\\dcr_rain_heavy")).expect("dcr_rain_heavy");
+    let rain = halo2_weather_system_load(&kit, &weather("scenarios\\solo\\08a_deltacliffs\\dcr_rain_heavy")).expect("dcr_rain_heavy");
     let r = &rain.systems[0];
     assert_eq!((r.kind, r.max_particles, r.max_velocity, r.opacity, r.rain_streak_scale, r.rain_line_width), (WeatherKind::Rain, 512, 4.0, (0.03, 0.05), 0.5, 0.75));
     assert!(r.kind.streaks() && !s.kind.streaks());
-    assert!(halo2_weather_system_load(&mut kit, &weather("scenarios\\solo\\08a_deltacliffs\\no_such_weather")).is_err());
+    assert!(halo2_weather_system_load(&kit, &weather("scenarios\\solo\\08a_deltacliffs\\no_such_weather")).is_err());
 }
 
 #[test]
 fn kit_levels_name_their_weather() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
-    let mut named = |path: &str| -> Vec<String> {
-        let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let named = |path: &str| -> Vec<String> {
+        let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         let mut out = Vec::new();
         for b in &level.bsps {
             for c in 0..b.structure.clusters.len() as u16 {
@@ -214,8 +214,8 @@ fn streaks_run_back_along_the_velocity() {
 #[test]
 fn kit_background_plates_read() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
-    let heavy = halo2_weather_system_load(&mut kit, &weather("scenarios\\solo\\06a_sentinelwalls\\snow_heavy")).expect("snow_heavy");
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let heavy = halo2_weather_system_load(&kit, &weather("scenarios\\solo\\06a_sentinelwalls\\snow_heavy")).expect("snow_heavy");
     eprintln!("snow_heavy plates: {:?}", heavy.background_plates);
     assert_eq!((heavy.plates, heavy.background_plates.len()), (1, 1));
     let p = &heavy.background_plates[0];
@@ -226,10 +226,10 @@ fn kit_background_plates_read() {
     assert!(p.tint[0].iter().zip([0.329_412f32, 0.333_333, 0.403_922]).all(|(a, b)| (a - b).abs() < 1e-5), "{:?}", p.tint);
     assert_eq!(p.move_speed[0], [0.0, 0.0, -7.0]);
     // The control: lockout's plate scales differ.
-    let lockout = halo2_weather_system_load(&mut kit, &weather("scenarios\\multi\\lockout\\lockout")).expect("lockout");
+    let lockout = halo2_weather_system_load(&kit, &weather("scenarios\\multi\\lockout\\lockout")).expect("lockout");
     assert_eq!(lockout.background_plates[0].texture_scale, [0.1, 0.08, 0.01]);
     // A system with none reads none (swamp_light_rain).
-    let swamp = halo2_weather_system_load(&mut kit, &weather("scenarios\\multi\\backwash\\swamp_light_rain")).expect("swamp_light_rain");
+    let swamp = halo2_weather_system_load(&kit, &weather("scenarios\\multi\\backwash\\swamp_light_rain")).expect("swamp_light_rain");
     assert!(swamp.background_plates.is_empty());
 }
 

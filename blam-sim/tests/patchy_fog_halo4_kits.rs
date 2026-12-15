@@ -36,13 +36,13 @@ fn kit() -> Option<BackendTags> {
 /// The patchy fog of `scenario` from a view at its first cluster's centre,
 /// lowered to the full-intensity height so the height attenuation keeps it.
 fn patchy_draws(scenario: &str) {
-    let Some(mut k) = kit() else {
+    let Some(k) = kit() else {
         eprintln!("patchy_fog_halo4_kits: BLAM_TEST_H4EK unset, {scenario} skipped");
         return;
     };
-    let level = level_load(&mut k, scenario, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{scenario}: {e:?}"));
-    let a = halo4_level_assembly_with(&level, &mut k, &Halo4AssemblyOptions { object_lighting: false, decorators: false, light_decorators: false });
-    let patchy = halo4_patchy_fog_load(&mut k, &a.atmosphere);
+    let level = level_load(&k, scenario, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{scenario}: {e:?}"));
+    let a = halo4_level_assembly_with(&level, &k, &Halo4AssemblyOptions { object_lighting: false, decorators: false, light_decorators: false });
+    let patchy = halo4_patchy_fog_load(&k, &a.atmosphere);
     let enabled = patchy.extras.iter().filter(|e| e.patchy.sheet_density > 0.0).count();
     eprintln!(
         "{scenario}: atgf {:?}, {} settings ({enabled} with patchy density), palette {}, dumplings {}, warnings {:?}",
@@ -108,13 +108,13 @@ fn redoubt_draws_patchy_fog() {
 
 #[test]
 fn redoubt_has_a_shaft_source() {
-    let Some(mut k) = kit() else {
+    let Some(k) = kit() else {
         eprintln!("redoubt_has_a_shaft_source: BLAM_TEST_H4EK unset, skipped");
         return;
     };
-    let level = level_load(&mut k, REDOUBT, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{REDOUBT}: {e:?}"));
-    let a = halo4_level_assembly_with(&level, &mut k, &Halo4AssemblyOptions { object_lighting: false, decorators: false, light_decorators: false });
-    let patchy = halo4_patchy_fog_load(&mut k, &a.atmosphere);
+    let level = level_load(&k, REDOUBT, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{REDOUBT}: {e:?}"));
+    let a = halo4_level_assembly_with(&level, &k, &Halo4AssemblyOptions { object_lighting: false, decorators: false, light_decorators: false });
+    let patchy = halo4_patchy_fog_load(&k, &a.atmosphere);
     let lb = level.bsps.first().expect("an active BSP");
     let b = a.bsp(lb.index).expect("the BSP assembled");
     let c = lb.structure.clusters.first().expect("a cluster");

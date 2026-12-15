@@ -156,7 +156,7 @@ fn warhouse_assembles() {
         return;
     };
     let level = load(&mut k, WARHOUSE, None);
-    let a = halo4_level_assembly_with(&level, &mut k, &Halo4AssemblyOptions { decorators: false, ..Halo4AssemblyOptions::default() });
+    let a = halo4_level_assembly_with(&level, &k, &Halo4AssemblyOptions { decorators: false, ..Halo4AssemblyOptions::default() });
     print("ca_warhouse", &level, &a);
 
     // The baked sun of a BSP with floating shadows: 1-h4 §3.6.
@@ -188,7 +188,7 @@ fn warhouse_assembles() {
 
     // Texels face their surfaces more often than the v-flipped UVs do.
     let entries = vec![Halo4BspEntryLighting::default(); level.scenario.bsps.len()];
-    let sampling = halo4_sampling_load(&mut k, &level, &entries);
+    let sampling = halo4_sampling_load(&k, &level, &entries);
     let (tested, facing, flipped) = texel_facing(&level, &sampling);
     eprintln!("ca_warhouse texels: {facing} of {tested} face their normals; v-flipped {flipped}");
     assert!(tested > 100);
@@ -228,7 +228,7 @@ fn gore_valley_probes_and_decorators() {
         return;
     };
     let level = load(&mut k, GORE_VALLEY, None);
-    let a = halo4_level_assembly_with(&level, &mut k, &Halo4AssemblyOptions { object_lighting: false, ..Halo4AssemblyOptions::default() });
+    let a = halo4_level_assembly_with(&level, &k, &Halo4AssemblyOptions { object_lighting: false, ..Halo4AssemblyOptions::default() });
     print("ca_gore_valley", &level, &a);
 
     let probes = halo4_air_probes(&level);
@@ -287,7 +287,7 @@ fn m60_peak_takes_the_nearest_centroid() {
     };
     drop(probe);
     let level = load(&mut k, M60, Some(BspSelection::SingleBsp(peak as u8)));
-    let a = halo4_level_assembly_with(&level, &mut k, &Halo4AssemblyOptions { object_lighting: false, decorators: false, light_decorators: false });
+    let a = halo4_level_assembly_with(&level, &k, &Halo4AssemblyOptions { object_lighting: false, decorators: false, light_decorators: false });
     print("m60 00_peak", &level, &a);
     let b = a.bsp(peak as u8).expect("00_peak assembled");
     let data = level.scenario.cluster_data.get(peak).expect("cluster data for 00_peak");
@@ -322,8 +322,7 @@ fn m60_peak_takes_the_nearest_centroid() {
 fn rattler_spot_reads_its_functions() {
     use blam_sim::render::render_objects_static_lighting_halo2::mapping_function_bytes;
     use blam_sim::structures::structure_lighting_info_halo4::{halo4_function_bytes, halo4_lighting_info_read};
-    use blam_sim::tag_files::TagProvider;
-    let Some(mut kit) = kit() else {
+    let Some(kit) = kit() else {
         eprintln!("rattler_spot_reads_its_functions: kit skipped (BLAM_TEST_H4EK unset)");
         return;
     };

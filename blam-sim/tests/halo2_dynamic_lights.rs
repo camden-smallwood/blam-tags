@@ -15,17 +15,17 @@
 use blam_sim::objects::object_attachments_halo2::{Halo2LightType, halo2_attachments_read, halo2_light_load, halo2_object_attachments, halo2_scenario_lights};
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::tag_files::{BackendTags, TagProvider as _, TagRef};
+use blam_sim::tag_files::{BackendTags, TagRef};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
 #[test]
 fn kit_sphere_blue_reads_and_shines() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut warnings = Vec::new();
     let tag = TagRef { group: "light".to_owned(), path: "scenarios\\objects\\lights\\generic\\sphere_blue".to_owned() };
-    let light = halo2_light_load(&mut kit, &tag, &mut warnings).expect("sphere_blue");
+    let light = halo2_light_load(&kit, &tag, &mut warnings).expect("sphere_blue");
     eprintln!("sphere_blue: {light:?}");
     assert_eq!(light.kind, Halo2LightType::Sphere);
     assert_eq!((light.radius, light.specular_radius, light.size), (8.0, 8.0, [1.0, 1.0]));
@@ -35,20 +35,20 @@ fn kit_sphere_blue_reads_and_shines() {
     assert!(!light.draws_specular(&shine));
     // The control: a missing tag reads none.
     let missing = TagRef { group: "light".to_owned(), path: "scenarios\\objects\\lights\\generic\\no_such_light".to_owned() };
-    assert!(halo2_light_load(&mut kit, &missing, &mut warnings).is_none());
+    assert!(halo2_light_load(&kit, &missing, &mut warnings).is_none());
 }
 
 #[test]
 fn kit_midship_places_its_sphere_lights() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let path = "scenarios\\multi\\midship\\midship";
-    let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let placed = halo2_scenario_lights(&level);
     let mut warnings = Vec::new();
     let mut spheres = 0;
     for light in &placed {
-        let Some(definition) = halo2_light_load(&mut kit, &light.tag, &mut warnings) else { continue };
+        let Some(definition) = halo2_light_load(&kit, &light.tag, &mut warnings) else { continue };
         if definition.kind == Halo2LightType::Sphere && definition.scenario_light_created(false) && definition.shine(1.0).is_some() {
             spheres += 1;
         }
@@ -63,7 +63,7 @@ fn kit_midship_places_its_sphere_lights() {
 #[test]
 fn kit_banshee_boost_light_follows_its_function() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let banshee = kit.read_tag("vehicle", "objects\\vehicles\\banshee\\banshee").expect("the banshee");
     let object = blam_sim::geometry::geometry_sampling::object_struct(banshee.root(), 0).expect("its object struct");
     let attachments = halo2_attachments_read(&object);
@@ -72,7 +72,7 @@ fn kit_banshee_boost_light_follows_its_function() {
     assert!(light.tag.path.eq_ignore_ascii_case("effects\\objects\\vehicles\\banshee\\banshee_plasma_vent_boost"));
     assert_eq!((light.marker.as_str(), light.primary_scale.as_deref(), light.change_color), ("driver_enter", Some("boost"), None));
     let mut warnings = Vec::new();
-    let definition = halo2_light_load(&mut kit, &light.tag, &mut warnings).expect("the boost light");
+    let definition = halo2_light_load(&kit, &light.tag, &mut warnings).expect("the boost light");
     assert_eq!(definition.object_light_created(), Some(true));
     assert!(definition.shine(0.0).is_none(), "at rest the black lower bound is out");
     let lit = definition.shine(1.0).expect("boosting, it shines");
@@ -80,7 +80,7 @@ fn kit_banshee_boost_light_follows_its_function() {
     // Per object: a level whose objects read attachments (ascension) gives
     // one list per object.
     let path = "scenarios\\multi\\ascension\\ascension";
-    let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-    let per_object = halo2_object_attachments(&level, &mut kit, &mut warnings);
+    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let per_object = halo2_object_attachments(&level, &kit, &mut warnings);
     assert_eq!(per_object.len(), level.objects.len());
 }

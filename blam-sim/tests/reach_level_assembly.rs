@@ -33,7 +33,7 @@ use blam_sim::scenario::scenario_lightmap_reach::{
 };
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::structures::structure_lighting_info_reach::structure_lighting_info_read;
-use blam_sim::tag_files::{BackendTags, TagProvider};
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -120,7 +120,7 @@ fn mean(v: &[f32]) -> f32 {
 fn forge_halo_assembles() {
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, FORGE_HALO);
-    let a = reach_level_assembly(&level, &mut kit);
+    let a = reach_level_assembly(&level, &kit);
     print("forge_halo", &level, &a);
 
     // Cubemaps by checksum: 25 of 25, each image once (3-reach §1.1).
@@ -232,7 +232,7 @@ fn forge_halo_assembles() {
 
     // The per-pixel cluster's texels face its vertices' normals; flipped in
     // v they land elsewhere.
-    let sampling = reach_sampling_load(&mut kit, &level);
+    let sampling = reach_sampling_load(&kit, &level);
     let bs = sampling.bsp(shared.index).expect("sampling of forge_halo_shared");
     if let (Some(d), Some(n)) = (bs.direction.as_ref(), bs.intensity.as_ref()) {
         let terms = |uv: [f32; 2]| -> Option<VmfTerms> {
@@ -281,7 +281,7 @@ fn forge_halo_assembles() {
 
 #[test]
 fn m35_080_lights_take_their_flares() {
-    let Some(mut kit) = kit() else { return };
+    let Some(kit) = kit() else { return };
     let t = kit.read_tag("scenario_structure_lighting_info", M35_080_STLI).expect("m35_080 stli");
     let info = structure_lighting_info_read(t.root(), false);
     let flares = info.instances.iter().filter(|i| i.lens_flare_reference.is_some()).count();
@@ -328,7 +328,7 @@ fn brightness(t: &VmfTerms) -> f32 {
 fn m35_assembles() {
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, M35);
-    let a = reach_level_assembly(&level, &mut kit);
+    let a = reach_level_assembly(&level, &kit);
     print("m35", &level, &a);
 
     // An image is never used by two scenario cubemaps in one BSP.
@@ -391,7 +391,7 @@ fn m35_assembles() {
 fn forge_halo_decorator_light_census() {
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, FORGE_HALO);
-    let a = reach_level_assembly(&level, &mut kit);
+    let a = reach_level_assembly(&level, &kit);
     print("forge_halo", &level, &a);
     for (i, d) in a.decorators.definitions.iter().enumerate() {
         if let Some(d) = d {
@@ -443,7 +443,7 @@ fn forge_halo_decorator_light_census() {
 fn forge_halo_decorators_light_from_the_ground() {
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, FORGE_HALO);
-    let a = reach_level_assembly(&level, &mut kit);
+    let a = reach_level_assembly(&level, &kit);
     let (placed, from_sky): (usize, usize) = a.decorators.bsps.iter().fold((0, 0), |(p, s), d| (p + d.lit, s + d.lit_from_sky));
     eprintln!("forge_halo decorators: {placed} lit, {from_sky} from the sky");
     assert!(placed > 100_000);
@@ -468,10 +468,10 @@ fn forge_halo_decorator_rays_read_the_ground_albedo() {
     use blam_sim::decorators::decorator_bake_reach::reach_decorator_inputs_load;
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, FORGE_HALO);
-    let with = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: true });
-    let without = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: false });
-    let sampling = reach_sampling_load(&mut kit, &level);
-    let inputs = reach_decorator_inputs_load(&mut kit, &level);
+    let with = level_sampling_load(&kit, &level, SamplingOptions { albedo: true });
+    let without = level_sampling_load(&kit, &level, SamplingOptions { albedo: false });
+    let sampling = reach_sampling_load(&kit, &level);
+    let inputs = reach_decorator_inputs_load(&kit, &level);
     let (mut hits, mut coloured, mut control) = (0usize, 0usize, 0usize);
     let mut sum = [0.0f32; 3];
     let tinted = inputs.sets.iter().flat_map(|s| &s.placements).filter(|p| p.ground_tint > 0).count();
@@ -506,7 +506,7 @@ fn m10_far_rocks_census() {
     use blam_sim::visibility::visibility_collection::instance_fade_by_distance;
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, "levels\\solo\\m10\\m10");
-    let found = instance_imposters_load(&mut kit, &level);
+    let found = instance_imposters_load(&kit, &level);
     let cams = [[171.54f32, 71.80, -0.24], [187.70, 52.00, -2.20], [198.40, 39.10, -3.40], [204.35, 34.03, -3.44]];
     for b in &level.bsps {
         eprintln!("bsp {} instances {}", b.index, b.structure.instances.len());
@@ -580,7 +580,7 @@ fn forge_halo_decorator_speed_work_changes_no_result() {
     use blam_sim::physics::collision_bsp::CollisionTestFlags;
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, FORGE_HALO);
-    let inputs = reach_decorator_inputs_load(&mut kit, &level);
+    let inputs = reach_decorator_inputs_load(&kit, &level);
     let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
     let dirs: [[f32; 3]; 10] = [[0.0, 0.0, -3.0], [0.0, 0.0, 3.0], [3.0, 0.0, 0.0], [-3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, -3.0, 0.0], [2.0, 2.0, -1.0], [-40.0, 7.0, -2.0], [9.0, -60.0, 1.0], [0.3, 0.2, -90.0]];
     let (mut rays, mut instance_hits) = (0usize, 0usize);
@@ -604,8 +604,8 @@ fn forge_halo_decorator_speed_work_changes_no_result() {
     }
     eprintln!("forge_halo: {rays} rays agree, {instance_hits} hit an instance");
     assert!(instance_hits > 500, "the rays reach instances ({instance_hits})");
-    let mappings = level_sampling_load(&mut kit, &level, SamplingOptions::default());
-    let sampling = reach_sampling_load(&mut kit, &level);
+    let mappings = level_sampling_load(&kit, &level, SamplingOptions::default());
+    let sampling = reach_sampling_load(&kit, &level);
     let lighting = ReachDecoratorLighting { mappings: &mappings, sampling: &sampling, light: true };
     let many = reach_decorator_bake_threads(&level, &inputs, Some(&lighting), 0);
     let one = reach_decorator_bake_threads(&level, &inputs, Some(&lighting), 1);
@@ -625,9 +625,9 @@ fn forge_halo_unlit_decorators_take_the_sky_ambient() {
     use blam_sim::decorators::decorator_bake_reach::{ReachDecoratorLighting, reach_decorator_bake, reach_decorator_inputs_load, tint_byte};
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, FORGE_HALO);
-    let inputs = reach_decorator_inputs_load(&mut kit, &level);
-    let mappings = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: false });
-    let sampling = reach_sampling_load(&mut kit, &level);
+    let inputs = reach_decorator_inputs_load(&kit, &level);
+    let mappings = level_sampling_load(&kit, &level, SamplingOptions { albedo: false });
+    let sampling = reach_sampling_load(&kit, &level);
     let sky = sampling.skies.first().copied().expect("forge_halo has a sky");
     let t = sky.dual_vmf.expect("its default dual vMF");
     let sun = sky.sun.map_or([0.0; 3], |s| s.1);
@@ -698,9 +698,9 @@ fn boneyard_probed_scenery_take_their_stored_probe() {
     use blam_sim::render::render_objects_static_lighting_reach::{ReachLightingSource, reach_object_lighting, reach_object_lighting_inputs_load};
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, BONEYARD);
-    let mappings = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: false });
-    let sampling = reach_sampling_load(&mut kit, &level);
-    let inputs = reach_object_lighting_inputs_load(&mut kit, &level);
+    let mappings = level_sampling_load(&kit, &level, SamplingOptions { albedo: false });
+    let sampling = reach_sampling_load(&kit, &level);
+    let inputs = reach_object_lighting_inputs_load(&kit, &level);
     let (mut probed, mut took, mut unprobed, mut unprobed_wrong) = (0usize, 0usize, 0usize, 0usize);
     for o in &level.objects {
         let p = &level.scenario.placements[o.placement as usize];
@@ -750,8 +750,8 @@ fn m35_070_cluster_probes_subtract_the_offset() {
     use blam_sim::geometry::geometry_sampling_reach::cluster_probe_index;
     use blam_sim::scenario::scenario_lightmap_reach::reach_bsp_lighting;
     use blam_sim::scenario::scenario_zone_sets::BspSelection;
-    let Some(mut kit) = kit() else { return };
-    let level = level_load(&mut kit, M35, Some(BspSelection::ZoneSet(13)), &CreationOptions::default()).unwrap_or_else(|e| panic!("{M35}: {e:?}"));
+    let Some(kit) = kit() else { return };
+    let level = level_load(&kit, M35, Some(BspSelection::ZoneSet(13)), &CreationOptions::default()).unwrap_or_else(|e| panic!("{M35}: {e:?}"));
     let loaded = level.bsps.iter().find(|b| b.index == 3).expect("m35_070 is BSP 3");
     let lighting = reach_bsp_lighting(loaded.index, loaded.lightmap.as_ref(), loaded.structure.instances.len());
     let (mut offset_clusters, mut zero_clusters) = (0usize, 0usize);
@@ -807,8 +807,8 @@ fn boneyard_probe_ranking_diagnostic() {
     use blam_sim::geometry::geometry_sampling_reach::reach_sample_air_probes;
     let Some(mut kit) = kit() else { return };
     let level = load(&mut kit, BONEYARD);
-    let mappings = level_sampling_load(&mut kit, &level, SamplingOptions { albedo: false });
-    let sampling = reach_sampling_load(&mut kit, &level);
+    let mappings = level_sampling_load(&kit, &level, SamplingOptions { albedo: false });
+    let sampling = reach_sampling_load(&kit, &level);
     // (stored, ray, air, kind, distance)
     let mut rows: Vec<(f32, f32, Option<f32>, &'static str, f32)> = Vec::new();
     let mut hits: Vec<(f32, RealPoint3d, Option<u16>)> = Vec::new();

@@ -339,7 +339,7 @@ fn reach_resources_merge_to_the_census_counts() {
     // 20_sword_slayer: 159 of the 389 placements with multiplayer data are
     // mode props (`hide unless megalo required`: scenery 91, crates 68), 2-reach
     // §12.
-    let m = scenario_load(&mut k, "levels\\multi\\20_sword_slayer\\20_sword_slayer").unwrap();
+    let m = scenario_load(&k, "levels\\multi\\20_sword_slayer\\20_sword_slayer").unwrap();
     let with_mp: Vec<_> = m.placements.iter().filter(|p| p.multiplayer.is_some()).collect();
     let hidden = with_mp.iter().filter(|p| p.multiplayer.as_ref().unwrap().hide_unless_megalo_required).count();
     let hidden_scenery = with_mp.iter().filter(|p| p.kind == ObjectType::Scenery && p.multiplayer.as_ref().unwrap().hide_unless_megalo_required).count();
@@ -426,7 +426,7 @@ fn every_kit_scenario_loads_with_indices_in_range() {
     ];
     for (var, game) in kits {
         let Some(tags) = kit_tags(var) else { continue };
-        let mut k = BackendTags::kit_folder(game, tags.clone(), definitions_root());
+        let k = BackendTags::kit_folder(game, tags.clone(), definitions_root());
         let mut files = Vec::new();
         collect(&tags, &mut files);
         files.sort();
@@ -435,7 +435,7 @@ fn every_kit_scenario_loads_with_indices_in_range() {
         for f in &files {
             let rel = f.strip_prefix(&tags).unwrap().with_extension("");
             let path = rel.to_string_lossy().replace('/', "\\");
-            match scenario_load(&mut k, &path) {
+            match scenario_load(&k, &path) {
                 Ok(m) => {
                     assert_indices_in_range(&m);
                     loaded += 1;

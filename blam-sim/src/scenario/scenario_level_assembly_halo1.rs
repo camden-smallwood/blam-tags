@@ -60,7 +60,7 @@ use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_detail_objects_halo1::{DetailObjects, structure_detail_objects_read};
 use crate::structures::structure_runtime_decals_halo1::{Halo1Decals, halo1_decal_inputs_load, halo1_decals};
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 /// A shader's type (the word the game sets at shader +36; 1-ce §2.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -636,7 +636,7 @@ fn shader_facts(root: &TagStruct<'_>, group: &str) -> Halo1ShaderFacts {
 
 /// Reads tags once each, by path.
 struct Reader<'p> {
-    p: &'p mut dyn TagProvider,
+    p: &'p BackendTags,
     warnings: Vec<String>,
     shaders: HashMap<String, Halo1ShaderFacts>,
     fogs: Vec<FogDefinition>,
@@ -1043,13 +1043,13 @@ impl Default for Halo1AssemblyOptions {
 }
 
 /// [`halo1_level_assembly_with`] with every builder on.
-pub fn halo1_level_assembly(level: &Level, p: &mut dyn TagProvider) -> Halo1LevelAssembly {
+pub fn halo1_level_assembly(level: &Level, p: &BackendTags) -> Halo1LevelAssembly {
     halo1_level_assembly_with(level, p, &Halo1AssemblyOptions::default())
 }
 
 /// Run the Halo CE builders over `level` (module doc), reading what they
 /// need through `p`, each tag once.
-pub fn halo1_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options: &Halo1AssemblyOptions) -> Halo1LevelAssembly {
+pub fn halo1_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo1AssemblyOptions) -> Halo1LevelAssembly {
     let mut out = Halo1LevelAssembly::default();
     if level.scenario.game != GameId::HaloCe {
         out.warnings.push(format!("{:?} is not a Halo CE level: nothing assembled", level.scenario.game));

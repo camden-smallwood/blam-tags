@@ -50,7 +50,7 @@ use crate::structures::structure_cluster_palettes::{ClusterBounds, ClusterPalett
 use crate::structures::structure_lighting_info_reach::{AnalyticalLightIndex, MaxLight, StructureLightingInfo, lights_add_max_light_in_lighting_info, reach_lighting_info_load, uber_light};
 use crate::structures::structure_runtime_decals::{DecalMesh, runtime_decal_inputs_load, runtime_decals};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 const CLUSTER_DATA_RESOURCE: &str = "scenario_cluster_data_resource";
 const CUBEMAP_RESOURCE: &str = "scenario_cubemap_resource";
@@ -190,12 +190,12 @@ impl ReachLevelAssembly {
 }
 
 /// [`reach_level_assembly_with`] with every builder on.
-pub fn reach_level_assembly(level: &Level, p: &mut dyn TagProvider) -> ReachLevelAssembly {
+pub fn reach_level_assembly(level: &Level, p: &BackendTags) -> ReachLevelAssembly {
     reach_level_assembly_with(level, p, &ReachAssemblyOptions::default())
 }
 
 /// Run the Reach builders over `level`, each tag read once and dropped.
-pub fn reach_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options: &ReachAssemblyOptions) -> ReachLevelAssembly {
+pub fn reach_level_assembly_with(level: &Level, p: &BackendTags, options: &ReachAssemblyOptions) -> ReachLevelAssembly {
     let game = level.scenario.game;
     let mut out = ReachLevelAssembly {
         bsps: Vec::new(),
@@ -317,7 +317,7 @@ pub fn reach_level_assembly_with(level: &Level, p: &mut dyn TagProvider, options
 /// manual flags from the model (already merged and remapped), reference
 /// points from the layer that owns the cubemaps (the
 /// `scenario_cubemap_resource` when merged, else the scenario), by index.
-fn read_cubemap_sources(p: &mut dyn TagProvider, level: &Level, warnings: &mut Vec<String>) -> Vec<ReachCubemapSource> {
+fn read_cubemap_sources(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<ReachCubemapSource> {
     let m = &level.scenario;
     let mut out: Vec<ReachCubemapSource> = m.cubemaps.iter().map(|c| ReachCubemapSource { position: c.position, reference_points: Vec::new(), manual_bsps: c.manual_bsps }).collect();
     let layer = match m.merges.sources.iter().find(|s| s.group == CUBEMAP_RESOURCE) {
@@ -341,7 +341,7 @@ fn read_cubemap_sources(p: &mut dyn TagProvider, level: &Level, warnings: &mut V
 }
 
 /// A cubemap bitmap's images' `registration point`s.
-fn registration_points(p: &mut dyn TagProvider, r: &TagRef, warnings: &mut Vec<String>) -> Option<Vec<(i16, i16)>> {
+fn registration_points(p: &BackendTags, r: &TagRef, warnings: &mut Vec<String>) -> Option<Vec<(i16, i16)>> {
     let t = match p.read_tag_shared(&r.group, &r.path) {
         Ok(t) => t,
         Err(e) => {
@@ -360,7 +360,7 @@ fn registration_points(p: &mut dyn TagProvider, r: &TagRef, warnings: &mut Vec<S
     )
 }
 
-fn bsp_assembly(p: &mut dyn TagProvider, level: &Level, b: &LoadedBsp, cubemaps: &[ReachCubemapSource], warnings: &mut Vec<String>) -> ReachBspAssembly {
+fn bsp_assembly(p: &BackendTags, level: &Level, b: &LoadedBsp, cubemaps: &[ReachCubemapSource], warnings: &mut Vec<String>) -> ReachBspAssembly {
     let structure = &b.structure;
     let palettes = cluster_palettes(&level.scenario, structure);
     let bounds: Vec<ClusterBounds> = structure
@@ -444,7 +444,7 @@ fn read_camera_fx_palette(root: blam_tags::TagStruct<'_>) -> Vec<RawCameraFxEntr
 
 /// One camera effects tag, read once by path and postprocessed.
 fn read_camera_fx_tag(
-    p: &mut dyn TagProvider,
+    p: &BackendTags,
     r: &TagRef,
     game: GameId,
     seen: &mut HashMap<String, Option<usize>>,
@@ -473,7 +473,7 @@ fn read_camera_fx_tag(
 
 /// The palette (from the cluster data resource when merged), the scenario's
 /// `camera effects` and the globals' default, each tag read once.
-fn read_camera_fx(p: &mut dyn TagProvider, level: &Level, game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
+fn read_camera_fx(p: &BackendTags, level: &Level, game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
     let mut scenario_ref = None;
     let mut palette = Vec::new();
     let resource = level.scenario.merges.sources.iter().find(|s| s.group == CLUSTER_DATA_RESOURCE).map(|s| s.path.clone());

@@ -118,7 +118,7 @@ use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario::ScenarioDecal;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 use crate::math::real_math::minus as sub;
 
 /// `CreateFromScenario`'s limit on a level's static decals.
@@ -323,7 +323,7 @@ fn decal_layers(level: &Level) -> Vec<String> {
 /// Every system the level's decals name, the placements' extras, the
 /// palette's bucket sizes and the depth bias override, read over the
 /// scenario layers; then the creation messages.
-pub fn halo4_decal_inputs_load(p: &mut dyn TagProvider, level: &Level) -> Halo4DecalInputs {
+pub fn halo4_decal_inputs_load(p: &BackendTags, level: &Level) -> Halo4DecalInputs {
     let mut out = Halo4DecalInputs::default();
     let mut extras: Vec<Halo4DecalPlacementExtras> = Vec::new();
     for (k, path) in decal_layers(level).into_iter().enumerate() {
@@ -928,7 +928,7 @@ pub fn halo4_decals(level: &Level, inputs: &Halo4DecalInputs) -> Halo4Decals {
 }
 
 /// [`halo4_decal_inputs_load`] then [`halo4_decals`].
-pub fn halo4_decals_load(p: &mut dyn TagProvider, level: &Level) -> (Halo4DecalInputs, Halo4Decals) {
+pub fn halo4_decals_load(p: &BackendTags, level: &Level) -> (Halo4DecalInputs, Halo4Decals) {
     let inputs = halo4_decal_inputs_load(p, level);
     let decals = halo4_decals(level, &inputs);
     (inputs, decals)

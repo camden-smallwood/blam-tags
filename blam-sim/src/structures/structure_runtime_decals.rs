@@ -50,7 +50,7 @@ use crate::physics::collision_instanced_geometry::{to_local, to_world};
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{TagProvider, TagRef};
+use crate::tag_files::{BackendTags, TagRef};
 
 // ---------------------------------------------------------------- the bake
 
@@ -185,7 +185,7 @@ fn option_set(names: &[(String, String)], category: &str, option: &str) -> bool 
 
 /// One `decals[]` element with its runtime fields derived.
 fn decal_definition(
-    p: &mut dyn TagProvider,
+    p: &BackendTags,
     e: &TagStruct<'_>,
     rmops: &mut HashMap<String, Option<RenderMethodOption>>,
     warnings: &mut Vec<String>,
@@ -264,7 +264,7 @@ fn bitmap_aspect_and_sprite(tag: &TagFile) -> (f32, bool) {
     (aspect, sprite)
 }
 
-fn decal_system_definition(p: &mut dyn TagProvider, tag: &TagFile, rmops: &mut HashMap<String, Option<RenderMethodOption>>, warnings: &mut Vec<String>) -> DecalSystemDefinition {
+fn decal_system_definition(p: &BackendTags, tag: &TagFile, rmops: &mut HashMap<String, Option<RenderMethodOption>>, warnings: &mut Vec<String>) -> DecalSystemDefinition {
     let root = tag.root();
     let names: Vec<String> = root.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n).collect();
     let has = |prefix: &str| names.iter().any(|n| n.starts_with(prefix));
@@ -299,7 +299,7 @@ fn decal_system_definition(p: &mut dyn TagProvider, tag: &TagFile, rmops: &mut H
 }
 
 /// Every decal system the level's scenario decals use, each read once.
-pub fn runtime_decal_inputs_load(p: &mut dyn TagProvider, level: &Level) -> RuntimeDecalInputs {
+pub fn runtime_decal_inputs_load(p: &BackendTags, level: &Level) -> RuntimeDecalInputs {
     let mut out = RuntimeDecalInputs::default();
     let mut rmops = HashMap::new();
     for d in &level.scenario.decals {

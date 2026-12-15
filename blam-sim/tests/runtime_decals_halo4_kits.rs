@@ -29,8 +29,8 @@ fn load(path: &str) -> Option<(BackendTags, Level)> {
         eprintln!("kit skipped: BLAM_TEST_H4EK unset");
         return None;
     };
-    let mut kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
-    let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
+    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     Some((kit, level))
 }
 
@@ -69,8 +69,8 @@ fn check_meshes(name: &str, inputs: &Halo4DecalInputs, decals: &Halo4Decals) {
 }
 
 fn gate(path: &str, name: &str, at_least: usize) {
-    let Some((mut kit, level)) = load(path) else { return };
-    let inputs = halo4_decal_inputs_load(&mut kit, &level);
+    let Some((kit, level)) = load(path) else { return };
+    let inputs = halo4_decal_inputs_load(&kit, &level);
     let decals = halo4_decals(&level, &inputs);
     print(name, &inputs, &decals);
     assert!(inputs.decals.len() >= at_least, "{name}: {} placements read", inputs.decals.len());
@@ -107,8 +107,8 @@ fn warhouse_decals_take_the_cluster_they_face() {
     use blam_sim::physics::collisions::LeafLocator;
     use blam_sim::structures::structure_runtime_decals_halo4::{HIT_CLUSTER_OFFSET, decal_hit_cluster};
     use blam_tags::math::RealPoint3d;
-    let Some((mut kit, level)) = load(WARHOUSE) else { return };
-    let inputs = halo4_decal_inputs_load(&mut kit, &level);
+    let Some((kit, level)) = load(WARHOUSE) else { return };
+    let inputs = halo4_decal_inputs_load(&kit, &level);
     let decals = halo4_decals(&level, &inputs);
     let at = |p: [f32; 3]| level.collision.cluster_at(level.active, RealPoint3d { x: p[0], y: p[1], z: p[2] }).map(|c| (c.bsp, c.cluster));
     let off = |m: &blam_sim::structures::structure_runtime_decals_halo4::Halo4DecalMesh, k: f32| std::array::from_fn::<f32, 3, _>(|i| m.hit_point[i] + m.hit_normal[i] * k);
@@ -137,8 +137,8 @@ fn valhalla_decals_project_onto_the_level() {
 
 #[test]
 fn blood_crash_has_no_decals() {
-    let Some((mut kit, level)) = load(BLOOD_CRASH) else { return };
-    let inputs = halo4_decal_inputs_load(&mut kit, &level);
+    let Some((kit, level)) = load(BLOOD_CRASH) else { return };
+    let inputs = halo4_decal_inputs_load(&kit, &level);
     let decals = halo4_decals(&level, &inputs);
     print("ca_blood_crash", &inputs, &decals);
     assert!(inputs.decals.is_empty() && decals.meshes.is_empty());

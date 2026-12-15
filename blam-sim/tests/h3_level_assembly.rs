@@ -30,7 +30,7 @@ use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::sky_atm::atmosphere::SkyAtmParameters;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_cluster_palettes::ClusterBounds;
-use blam_sim::tag_files::{BackendTags, TagProvider};
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -43,8 +43,8 @@ const USE_DEFAULT: &str = "use default (ignore these values)";
 
 fn load(var: &str, game: GameId, path: &str) -> Option<(BackendTags, Level)> {
     let tags = kit_tags(var)?;
-    let mut kit = BackendTags::kit_folder(game, tags, definitions_root());
-    let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let kit = BackendTags::kit_folder(game, tags, definitions_root());
+    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     Some((kit, level))
 }
 
@@ -184,7 +184,7 @@ fn voi_intro_assembles() {
     let Some((mut kit, level)) = load("BLAM_TEST_H3EK", GameId::Halo3, VOI) else { return };
     assert_eq!(level.selection, BspSelection::ZoneSet(0));
     assert_eq!(level.active.0, 1, "040_voi intro is BSP 000 only");
-    let a = halo3_level_assembly(&level, &mut kit);
+    let a = halo3_level_assembly(&level, &kit);
     print("040_voi intro", &level, &a);
     invariants("040_voi intro", &level, &a);
     let b = a.bsp(0).unwrap();
@@ -268,7 +268,7 @@ fn voi_intro_assembles() {
 #[test]
 fn guardian_assembles() {
     let Some((mut kit, level)) = load("BLAM_TEST_H3EK", GameId::Halo3, GUARDIAN) else { return };
-    let a = halo3_level_assembly(&level, &mut kit);
+    let a = halo3_level_assembly(&level, &kit);
     print("guardian", &level, &a);
     invariants("guardian", &level, &a);
     let b = a.bsp(0).unwrap();
@@ -307,8 +307,8 @@ fn guardian_assembles() {
 
 #[test]
 fn odst_sc100_assembles() {
-    let Some((mut kit, level)) = load("BLAM_TEST_ODSTEK", GameId::Halo3Odst, "levels\\atlas\\sc100\\sc100") else { return };
-    let a = halo3_level_assembly(&level, &mut kit);
+    let Some((kit, level)) = load("BLAM_TEST_ODSTEK", GameId::Halo3Odst, "levels\\atlas\\sc100\\sc100") else { return };
+    let a = halo3_level_assembly(&level, &kit);
     print("sc100", &level, &a);
     invariants("sc100", &level, &a);
     // ODST bakes no light into decorators (2-odst §6).
