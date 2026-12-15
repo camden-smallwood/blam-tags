@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::game::GameId;
 use crate::tag_files::tag_fields::parse_group_tag;
 
+/// The tables read so far, by definitions folder and game.
+type TableCache = HashMap<(PathBuf, GameId), Arc<TagGroupTable>>;
+
 /// One group of the table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagGroupEntry {
@@ -186,7 +189,7 @@ impl TagGroupTable {
 
     /// `game`'s table from `definitions_root`, read once per process.
     pub fn for_definitions(definitions_root: &Path, game: GameId) -> Arc<Self> {
-        static TABLES: OnceLock<Mutex<HashMap<(PathBuf, GameId), Arc<TagGroupTable>>>> = OnceLock::new();
+        static TABLES: OnceLock<Mutex<TableCache>> = OnceLock::new();
         let tables = TABLES.get_or_init(Mutex::default);
         let key = (definitions_root.to_path_buf(), game);
         if let Some(table) = tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
@@ -319,8 +322,8 @@ mod tests {
         assert_eq!(DefinitionHeader::from_head(numeric).tag, None);
     }
 
-    fn tag(name: &[u8; 4]) -> u32 {
-        u32::from_be_bytes(*name)
+    fn tag(name: [u8; 4]) -> u32 {
+        u32::from_be_bytes(name)
     }
 
     /// Walking down the children gives the groups asked for, then each
@@ -328,7 +331,7 @@ mod tests {
     #[test]
     fn expand_lists_every_descendant_once_after_the_groups_asked_for() {
         let mut table = TagGroupTable::default();
-        let (obje, unit, bipd, vehi, weap, item, bitm) = (tag(b"obje"), tag(b"unit"), tag(b"bipd"), tag(b"vehi"), tag(b"weap"), tag(b"item"), tag(b"bitm"));
+        let (obje, unit, bipd, vehi, weap, item, bitm) = (tag(*b"obje"), tag(*b"unit"), tag(*b"bipd"), tag(*b"vehi"), tag(*b"weap"), tag(*b"item"), tag(*b"bitm"));
         for (child, parent) in [(unit, obje), (bipd, unit), (vehi, unit), (item, obje), (weap, item)] {
             table.children.entry(parent).or_default().push(child);
         }
@@ -349,15 +352,15 @@ mod tests {
     #[test]
     fn halo3_groups_read_from_the_definitions() {
         let table = TagGroupTable::load(&crate::test_kits::definitions_root(), GameId::Halo3);
-        let (bipd, unit, obje) = (tag(b"bipd"), tag(b"unit"), tag(b"obje"));
+        let (bipd, unit, obje) = (tag(*b"bipd"), tag(*b"unit"), tag(*b"obje"));
         assert!(table.is_a(bipd, unit) && table.is_a(bipd, obje), "{:?}", table.ancestors(bipd));
         assert!(!table.is_a(obje, bipd));
         assert_eq!(table.name(bipd), Some("biped"));
         assert_eq!(table.group_named("Biped"), Some(bipd));
-        assert!(table.expand(&[obje]).contains(&tag(b"weap")));
-        assert!(table.never_references(tag(b"bitm")));
-        assert!(!table.never_references(tag(b"scnr")));
-        assert!(!table.never_references(tag(b"zzzz")), "unknown groups are not claimed");
+        assert!(table.expand(&[obje]).contains(&tag(*b"weap")));
+        assert!(table.never_references(tag(*b"bitm")));
+        assert!(!table.never_references(tag(*b"scnr")));
+        assert!(!table.never_references(tag(*b"zzzz")), "unknown groups are not claimed");
     }
 
     fn never_references(game: GameId, group: &str) -> bool {
@@ -390,7 +393,7 @@ mod tests {
     #[test]
     fn a_halo2_biped_descends_from_unit_and_object() {
         let table = TagGroupTable::for_definitions(&crate::test_kits::definitions_root(), GameId::Halo2);
-        let names: Vec<_> = table.ancestors(tag(b"bipd")).into_iter().filter_map(|t| table.name(t).map(str::to_owned)).collect();
+        let names: Vec<_> = table.ancestors(tag(*b"bipd")).into_iter().filter_map(|t| table.name(t).map(str::to_owned)).collect();
         assert_eq!(names, ["unit", "object"]);
     }
 
