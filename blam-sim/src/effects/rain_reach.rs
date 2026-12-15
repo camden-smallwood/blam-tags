@@ -1121,9 +1121,9 @@ mod tests {
     /// blockers load as triangles placed inside their bounding spheres.
     #[test]
     fn kit_m30_rains_at_load_and_m10_does_not() {
-        use crate::tag_files::KitFolder;
+        use crate::tag_files::BackendTags;
         let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
-        let mut p = KitFolder::new(blam_tags::game::GameId::HaloReach, tags, blam_tags::test_kits::definitions_root());
+        let mut p = BackendTags::kit_folder(blam_tags::game::GameId::HaloReach, tags, blam_tags::test_kits::definitions_root());
         let mut read = |path: &str| -> ReachWeather {
             let t = p.read_tag_shared("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
             let (palette, dumplings) = reach_weather_read(&t.root());
@@ -1140,7 +1140,7 @@ mod tests {
         println!("m10: palette {:?}, amount {}", m10.palette.iter().map(|e| &e.name).collect::<Vec<_>>(), off.amount);
         assert!(on.raining() && (on.density - 20.0).abs() < 1e-3 && on.alpha_blend);
         assert!(!off.raining(), "m10 at load: entry 0 is off");
-        let designs = |p: &mut KitFolder, path: &str| -> Vec<TagRef> {
+        let designs = |p: &mut BackendTags, path: &str| -> Vec<TagRef> {
             let t = p.read_tag_shared("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
             let root = t.root();
             root.field("structure designs").and_then(|f| f.as_block()).map(|b| b.iter().filter_map(|e| tag_ref_field(&e, "structure design")).collect()).unwrap_or_default()

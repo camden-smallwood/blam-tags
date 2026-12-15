@@ -19,19 +19,19 @@ use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::structures::structure_instance_imposters_reach::{
     ImposterRules, InstanceImposter, InstanceImposterKind, LevelInstanceImposters, instance_imposters_load,
 };
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
 const SWORD_SLAYER: &str = "levels\\multi\\20_sword_slayer\\20_sword_slayer";
 const WARHOUSE: &str = "levels\\multi\\ca_warhouse\\ca_warhouse";
 
-fn load(var: &str, game: GameId, path: &str) -> Option<(KitFolder, Level)> {
+fn load(var: &str, game: GameId, path: &str) -> Option<(BackendTags, Level)> {
     let Some(tags) = kit_tags(var) else {
         eprintln!("kit skipped: {var} unset");
         return None;
     };
-    let mut kit = KitFolder::new(game, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(game, tags, definitions_root());
     let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     Some((kit, level))
 }

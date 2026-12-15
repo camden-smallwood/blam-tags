@@ -19,14 +19,14 @@ use blam_sim::geometry::geometry_sampling::quaternion_basis;
 use blam_sim::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4, structure_instance_groups_read_halo4};
 use blam_sim::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, structure_bsp_prefab_merge_halo4};
 use blam_sim::structures::structures::structure_bsp_read;
-use blam_sim::tag_files::{KitFolder, TagProvider};
+use blam_sim::tag_files::{BackendTags, TagProvider};
 use blam_tags::game::GameId;
 use blam_tags::math::RealQuaternion;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
-fn kit() -> Option<(KitFolder, PathBuf)> {
+fn kit() -> Option<(BackendTags, PathBuf)> {
     let tags = kit_tags("BLAM_TEST_H4EK")?;
-    Some((KitFolder::new(GameId::Halo4, tags.clone(), definitions_root()), tags))
+    Some((BackendTags::kit_folder(GameId::Halo4, tags.clone(), definitions_root()), tags))
 }
 
 /// Every level BSP of the kit as a tag path (`\`, no extension): every

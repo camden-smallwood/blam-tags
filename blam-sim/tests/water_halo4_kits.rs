@@ -20,7 +20,7 @@
 use blam_sim::geometry::water_halo4::{Halo4BspWater, halo4_water_load, halo4_water_parts_read, triangle_record};
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::{KitFolder, TagProvider};
+use blam_sim::tag_files::{BackendTags, TagProvider};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -33,9 +33,9 @@ const WITH_WATER: [&str; 6] = [
     "levels\\dlc\\dlc_forge_island\\dlc_forge_island",
 ];
 
-fn load(path: &str) -> Option<(KitFolder, Level)> {
+fn load(path: &str) -> Option<(BackendTags, Level)> {
     let tags = kit_tags("BLAM_TEST_H4EK")?;
-    let mut kit = KitFolder::new(GameId::Halo4, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
     let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     Some((kit, level))
 }

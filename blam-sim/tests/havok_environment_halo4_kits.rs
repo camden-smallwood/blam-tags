@@ -27,7 +27,7 @@ use blam_sim::physics::havok_environment_halo4::{LAYER_DECAL, LAYER_PARTICLE};
 use blam_sim::render::render_objects_static_lighting_halo4::Halo4LightingSource;
 use blam_sim::scenario::scenario_level_assembly_halo4::{Halo4AssemblyOptions, Halo4LevelAssembly, halo4_level_assembly_with, scenario_layers};
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -37,12 +37,12 @@ const TOLERANCE: f32 = 0.1;
 
 const VALHALLA: &str = "levels\\multi\\z11_valhalla\\z11_valhalla";
 
-fn load() -> Option<(KitFolder, Level)> {
+fn load() -> Option<(BackendTags, Level)> {
     let Some(tags) = kit_tags("BLAM_TEST_H4EK") else {
         eprintln!("kit skipped: BLAM_TEST_H4EK unset");
         return None;
     };
-    let mut kit = KitFolder::new(GameId::Halo4, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
     let level = level_load(&mut kit, VALHALLA, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{VALHALLA}: {e:?}"));
     Some((kit, level))
 }

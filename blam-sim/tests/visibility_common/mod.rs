@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use blam_sim::physics::collisions::{BspCollision, LeafLocator, LevelCollision};
 use blam_sim::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::tag_files::{KitFolder, TagProvider};
+use blam_sim::tag_files::{BackendTags, TagProvider};
 use blam_tags::TagFile;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPlane3d, RealPoint3d, RealVector3d};
@@ -26,10 +26,10 @@ pub const KITS: [(&str, GameId); 6] = [
     ("BLAM_TEST_H4EK", GameId::Halo4),
 ];
 
-pub fn kit(game: GameId) -> Option<KitFolder> {
+pub fn kit(game: GameId) -> Option<BackendTags> {
     let var = KITS.iter().find(|(_, g)| *g == game)?.0;
     let tags = kit_tags(var)?;
-    Some(KitFolder::new(game, tags, definitions_root()))
+    Some(BackendTags::kit_folder(game, tags, definitions_root()))
 }
 
 /// Every `.scenario` under a kit's tags folder, as tag paths (`\`-separated,
@@ -150,7 +150,7 @@ pub struct Level {
 impl Level {
     /// The scenario at `path` with the BSPs of `mask` (missing BSPs are
     /// skipped).
-    pub fn load(kit: &mut KitFolder, path: &str, mask: Option<BspMask>) -> Option<Level> {
+    pub fn load(kit: &mut BackendTags, path: &str, mask: Option<BspMask>) -> Option<Level> {
         let game = kit.game();
         let family = LevelFamily::of(game)?;
         let scenario = kit.read_tag("scenario", path).ok()?;

@@ -16,7 +16,7 @@
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::structures::structure_runtime_decals_halo4::{Halo4DecalInputs, Halo4Decals, halo4_decal_inputs_load, halo4_decals};
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -24,12 +24,12 @@ const WARHOUSE: &str = "levels\\multi\\ca_warhouse\\ca_warhouse";
 const VALHALLA: &str = "levels\\multi\\z11_valhalla\\z11_valhalla";
 const BLOOD_CRASH: &str = "levels\\multi\\ca_blood_crash\\ca_blood_crash";
 
-fn load(path: &str) -> Option<(KitFolder, Level)> {
+fn load(path: &str) -> Option<(BackendTags, Level)> {
     let Some(tags) = kit_tags("BLAM_TEST_H4EK") else {
         eprintln!("kit skipped: BLAM_TEST_H4EK unset");
         return None;
     };
-    let mut kit = KitFolder::new(GameId::Halo4, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
     let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     Some((kit, level))
 }

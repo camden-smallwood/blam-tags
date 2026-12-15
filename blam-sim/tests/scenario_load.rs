@@ -12,12 +12,12 @@ use std::collections::BTreeMap;
 
 use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::scenario::scenario::{ScenarioModel, scenario_load};
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
-fn kit(var: &str, game: GameId) -> Option<KitFolder> {
-    kit_tags(var).map(|tags| KitFolder::new(game, tags, definitions_root()))
+fn kit(var: &str, game: GameId) -> Option<BackendTags> {
+    kit_tags(var).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
 }
 
 /// Whether a placement came from a Halo 4 `structure_meta` tag (merged
@@ -119,7 +119,7 @@ fn assert_indices_in_range(m: &ScenarioModel) {
 }
 
 /// Load `path`, print its counts beside the census, and return the model.
-fn check_level(k: &mut KitFolder, path: &str, census: &[(&str, usize)]) -> ScenarioModel {
+fn check_level(k: &mut BackendTags, path: &str, census: &[(&str, usize)]) -> ScenarioModel {
     let t = std::time::Instant::now();
     let m = scenario_load(k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let ms = t.elapsed().as_millis();
@@ -426,7 +426,7 @@ fn every_kit_scenario_loads_with_indices_in_range() {
     ];
     for (var, game) in kits {
         let Some(tags) = kit_tags(var) else { continue };
-        let mut k = KitFolder::new(game, tags.clone(), definitions_root());
+        let mut k = BackendTags::kit_folder(game, tags.clone(), definitions_root());
         let mut files = Vec::new();
         collect(&tags, &mut files);
         files.sort();

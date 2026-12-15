@@ -13,7 +13,7 @@ use blam_sim::physics::collisions::BspPointQuery;
 use blam_sim::scenario::scenario_constants::BspMask;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -31,7 +31,7 @@ fn created(level: &Level) -> Vec<u32> {
 #[test]
 fn reach_objects_of_an_unloaded_bsp_are_not_created() {
     let Some(tags) = kit_tags("BLAM_TEST_HREK") else { return };
-    let mut k = KitFolder::new(GameId::HaloReach, tags, definitions_root());
+    let mut k = BackendTags::kit_folder(GameId::HaloReach, tags, definitions_root());
     let first = level_load(&mut k, M20, None, &CreationOptions::default()).expect("m20 loads");
     let (z0, z2) = (zone_set(&first, "zoneset_000"), zone_set(&first, "zoneset_002"));
     let bsp0 = level_load(&mut k, M20, Some(BspSelection::ZoneSet(z0)), &CreationOptions::default()).expect("zoneset_000");

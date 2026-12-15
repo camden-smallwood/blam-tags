@@ -33,7 +33,7 @@ use blam_sim::scenario::scenario_lightmap_reach::{
 };
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::structures::structure_lighting_info_reach::structure_lighting_info_read;
-use blam_sim::tag_files::{KitFolder, TagProvider};
+use blam_sim::tag_files::{BackendTags, TagProvider};
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -43,12 +43,12 @@ const M35: &str = "levels\\solo\\m35\\m35";
 const BONEYARD: &str = "levels\\multi\\70_boneyard\\70_boneyard";
 const M35_080_STLI: &str = "levels\\solo\\m35\\m35_080";
 
-fn kit() -> Option<KitFolder> {
+fn kit() -> Option<BackendTags> {
     let tags = kit_tags("BLAM_TEST_HREK")?;
-    Some(KitFolder::new(GameId::HaloReach, tags, definitions_root()))
+    Some(BackendTags::kit_folder(GameId::HaloReach, tags, definitions_root()))
 }
 
-fn load(kit: &mut KitFolder, path: &str) -> Level {
+fn load(kit: &mut BackendTags, path: &str) -> Level {
     level_load(kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"))
 }
 

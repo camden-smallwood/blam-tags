@@ -185,9 +185,9 @@ mod tests {
     /// same tags with the engine's formula; node 0 is identity in all three).
     #[test]
     fn kit_bipeds_and_vehicles_get_their_render_models_sphere() {
-        use crate::tag_files::KitFolder;
+        use crate::tag_files::BackendTags;
         let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
-        let mut kit = KitFolder::new(blam_tags::game::GameId::HaloReach, tags, blam_tags::test_kits::definitions_root());
+        let mut kit = BackendTags::kit_folder(blam_tags::game::GameId::HaloReach, tags, blam_tags::test_kits::definitions_root());
         let cases = [
             ("biped", "objects\\characters\\spartans\\spartans", 0.449_023, [0.013_519, 0.000_053, 0.380_728]),
             ("biped", "objects\\characters\\elite\\elite", 0.599_527, [0.044_366, 0.000_021, 0.416_214]),

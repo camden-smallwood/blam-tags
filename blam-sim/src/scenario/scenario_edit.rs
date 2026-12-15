@@ -742,7 +742,7 @@ mod tests {
     use crate::objects::object_placement::{CreationOptions, objects_create_from_scenario};
     use crate::physics::collisions::{BspCollision, BspPointQuery, LevelCollision};
     use crate::scenario::scenario_constants::BspMask;
-    use crate::tag_files::KitFolder;
+    use crate::tag_files::BackendTags;
 
     const GAMES: [GameId; 7] = [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
 
@@ -969,7 +969,7 @@ mod tests {
                 eprintln!("{}: {var} unset, skipped", game.as_str());
                 continue;
             };
-            let mut kit = KitFolder::new(game, tags, definitions_root());
+            let mut kit = BackendTags::kit_folder(game, tags, definitions_root());
             let Ok(mut tag) = kit.read_tag("scenario", path) else {
                 eprintln!("{}: {path} not in this kit", game.as_str());
                 continue;

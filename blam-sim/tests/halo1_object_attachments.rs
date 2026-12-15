@@ -17,13 +17,13 @@ use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render::render_objects_static_lighting::placement_bounding_sphere;
 use blam_sim::scenario::scenario_level_assembly_halo1::halo1_level_assembly;
 use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
-fn kit() -> Option<KitFolder> {
+fn kit() -> Option<BackendTags> {
     let tags = kit_tags("BLAM_TEST_HCEEK")?;
-    Some(KitFolder::new(GameId::HaloCe, tags, definitions_root()))
+    Some(BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root()))
 }
 
 #[test]

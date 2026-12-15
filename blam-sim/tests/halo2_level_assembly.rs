@@ -24,7 +24,7 @@ use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_level_assembly_halo2::{Halo2LevelAssembly, halo2_level_assembly};
 use blam_sim::scenario::scenario_structure_objects_halo2::{read_environment_objects_halo2, scenario_structure_objects_sync_halo2};
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::{KitFolder, TagProvider};
+use blam_sim::tag_files::{BackendTags, TagProvider};
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -32,9 +32,9 @@ use blam_tags::test_kits::{definitions_root, kit_tags};
 const ASCENSION: &str = "scenarios\\multi\\ascension\\ascension";
 const DELTA: &str = "scenarios\\solo\\05a_deltaapproach\\05a_deltaapproach";
 
-fn load(path: &str) -> Option<(KitFolder, Level)> {
+fn load(path: &str) -> Option<(BackendTags, Level)> {
     let tags = kit_tags("BLAM_TEST_H2EK")?;
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     Some((kit, level))
 }

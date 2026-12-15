@@ -30,7 +30,7 @@ use blam_sim::scenario::scenario_lightmap_halo4::{Halo4BspEntryLighting, Halo4En
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::structures::structure_lighting_info_halo4::{Halo4LightMode, Halo4LightType};
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -39,12 +39,12 @@ const WARHOUSE: &str = "levels\\multi\\ca_warhouse\\ca_warhouse";
 const GORE_VALLEY: &str = "levels\\multi\\ca_gore_valley\\ca_gore_valley";
 const M60: &str = "environments\\solo\\m60_rescue\\m60_rescue";
 
-fn kit() -> Option<KitFolder> {
+fn kit() -> Option<BackendTags> {
     let tags = kit_tags("BLAM_TEST_H4EK")?;
-    Some(KitFolder::new(GameId::Halo4, tags, definitions_root()))
+    Some(BackendTags::kit_folder(GameId::Halo4, tags, definitions_root()))
 }
 
-fn load(kit: &mut KitFolder, path: &str, sel: Option<BspSelection>) -> Level {
+fn load(kit: &mut BackendTags, path: &str, sel: Option<BspSelection>) -> Level {
     level_load(kit, path, sel, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"))
 }
 

@@ -12,7 +12,7 @@ use blam_sim::scenario::scenario_constants::LevelFamily;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::level_load;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_sim::visibility::visibility_collection::{BspPortals, ClusterPortals, Portal, PortalFlags, PortalGraph, VisibilityRules};
 use blam_sim::visibility::visibility_doors_level::{LevelMachine, level_door_activity, level_doors, level_doors_from};
 use blam_sim::visibility::visibility_portal_activation::{DoorPortals, PortalActivity};
@@ -155,7 +155,7 @@ fn every_game_reads_its_doors() {
             eprintln!("{var} not set: {path} skipped");
             continue;
         };
-        let mut k = KitFolder::new(game, tags, definitions_root());
+        let mut k = BackendTags::kit_folder(game, tags, definitions_root());
         let level = level_load(&mut k, path, selection, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         let doors = level_doors(&level, &mut k);
         let door_machines = doors.machines.iter().filter(|m| m.door).count();

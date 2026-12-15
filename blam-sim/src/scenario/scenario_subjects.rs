@@ -1610,7 +1610,7 @@ mod tests {
 
     use super::*;
     use crate::scenario::scenario::scenario_load;
-    use crate::tag_files::KitFolder;
+    use crate::tag_files::BackendTags;
 
     const GAMES: [GameId; 7] = [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
 
@@ -1719,8 +1719,8 @@ mod tests {
         ("BLAM_TEST_H2AMPEK", GameId::Halo2Amp),
     ];
 
-    fn kit(var: &str, game: GameId) -> Option<KitFolder> {
-        kit_tags(var).map(|tags| KitFolder::new(game, tags, definitions_root()))
+    fn kit(var: &str, game: GameId) -> Option<BackendTags> {
+        kit_tags(var).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
     }
 
     /// Every `.scenario` under `dir`, as tag paths (`\`, no extension).
@@ -1918,7 +1918,7 @@ mod tests {
     /// blocks), and so do light volumes, decals, cutscene flags and
     /// cubemaps. The scenario tag alone (the document) must disagree where
     /// a resource replaced its inline copy.
-    fn agree_with_scenario_load(k: &mut KitFolder, path: &str) -> SubjectTable {
+    fn agree_with_scenario_load(k: &mut BackendTags, path: &str) -> SubjectTable {
         let model = scenario_load(k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         let table = read_subjects_merged(k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         assert!(table.unresolved.is_empty(), "{path}: {:?}", table.unresolved);
@@ -1976,7 +1976,7 @@ mod tests {
     }
 
     /// The direct read: the scenario tag's own block, by its length.
-    fn direct_count(k: &mut KitFolder, path: &str, block: &str) -> usize {
+    fn direct_count(k: &mut BackendTags, path: &str, block: &str) -> usize {
         let tag = k.read_tag_shared("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
         tag.root().field_path(block).and_then(|f| f.as_block()).map_or(0, |b| b.len())
     }

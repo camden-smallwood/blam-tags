@@ -19,7 +19,7 @@ use blam_sim::scenario::scenario_fog_halo2::{ClusterFog, ClusterFogData, Halo2Fo
 use blam_sim::scenario::scenario_level_assembly_halo2::{Halo2AssemblyOptions, halo2_level_assembly_with};
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -66,7 +66,7 @@ fn stale_data_takes_the_nearest_centroid() {
 #[test]
 fn kit_clusters_take_their_fog_from_the_cluster_data() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut assembled = |path: &str, index: u8| {
         let level = level_load(&mut kit, path, Some(BspSelection::SingleBsp(index)), &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         let assembly = halo2_level_assembly_with(&level, &mut kit, &Halo2AssemblyOptions::default());
@@ -92,7 +92,7 @@ fn kit_clusters_take_their_fog_from_the_cluster_data() {
 fn kit_loose_sbsp_keeps_no_fog_index() {
     // The control: the loose sbsp alone names no palette entry.
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let path = "scenarios\\solo\\03a_oldmombasa\\earthcity_3";
     let tag = blam_sim::tag_files::TagProvider::read_tag(&mut kit, "scenario_structure_bsp", path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let b = Halo2FogBsp::read(2, &tag.root(), &[], None);

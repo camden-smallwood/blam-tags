@@ -11,7 +11,7 @@
 
 use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::objects::object_rest_pose_halo2::{Halo2RestClip, halo2_initial_weapon, halo2_rest_pose};
-use blam_sim::tag_files::{KitFolder, TagRef};
+use blam_sim::tag_files::{BackendTags, TagRef};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -22,7 +22,7 @@ fn biped(path: &str) -> TagRef {
 #[test]
 fn units_take_their_initial_weapon() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut warnings = Vec::new();
     let hunter = halo2_initial_weapon(&mut kit, &biped("objects\\characters\\hunter\\hunter"), &mut warnings);
     let marine = halo2_initial_weapon(&mut kit, &biped("objects\\characters\\marine\\marine"), &mut warnings);

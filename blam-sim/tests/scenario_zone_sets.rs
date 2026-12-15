@@ -8,13 +8,13 @@ use blam_sim::physics::collisions::BspPointQuery;
 use blam_sim::scenario::scenario::scenario_load;
 use blam_sim::scenario::scenario_constants::{BspIndex, BspMask};
 use blam_sim::scenario::scenario_zone_sets::{BspSelection, ZoneSetMode, active_bsps, sapien_initial_selection, scenario_postprocess_zone_sets};
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
-fn kit(var: &str, game: GameId) -> Option<KitFolder> {
-    kit_tags(var).map(|tags| KitFolder::new(game, tags, definitions_root()))
+fn kit(var: &str, game: GameId) -> Option<BackendTags> {
+    kit_tags(var).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
 }
 
 /// A stand-in for the level's collision until E-C's lands: every point is in

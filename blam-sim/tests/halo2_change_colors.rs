@@ -19,7 +19,7 @@ use blam_sim::objects::object_change_colors_halo2::{
     ChangeColorDefinition, ChangeColorFunction, ChangeColorPermutation, Halo2ChangeColors, choose_change_colors, compute_change_colors, halo2_change_colors_load,
     hsv_to_rgb, rgb_colors_interpolate, rgb_to_hsv,
 };
-use blam_sim::tag_files::{KitFolder, TagRef};
+use blam_sim::tag_files::{BackendTags, TagRef};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -125,7 +125,7 @@ fn functions_scale_and_darken() {
 #[test]
 fn kit_elite_change_colors() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut warnings = Vec::new();
     let elite = TagRef { group: "biped".to_owned(), path: "objects\\characters\\elite\\elite".to_owned() };
     let colors = halo2_change_colors_load(&mut kit, &elite, &mut warnings).expect("the elite");

@@ -89,7 +89,7 @@ fn sweep_levels(game: GameId, all: &[String]) -> Vec<String> {
     levels
 }
 
-fn load_level(kit: &mut blam_sim::tag_files::KitFolder, path: &str, zone_set: usize) -> Option<(Level, Option<StoredZoneSetPvs>)> {
+fn load_level(kit: &mut blam_sim::tag_files::BackendTags, path: &str, zone_set: usize) -> Option<(Level, Option<StoredZoneSetPvs>)> {
     let game = kit.game();
     let family = LevelFamily::of(game)?;
     let scenario = kit.read_tag("scenario", path).ok()?;
@@ -348,7 +348,7 @@ fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() 
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-fn h3_level(path: &str, zone_set: usize) -> Option<(blam_sim::tag_files::KitFolder, Level, Option<StoredZoneSetPvs>)> {
+fn h3_level(path: &str, zone_set: usize) -> Option<(blam_sim::tag_files::BackendTags, Level, Option<StoredZoneSetPvs>)> {
     let mut kit = kit(GameId::Halo3)?;
     let (level, pvs) = load_level(&mut kit, path, zone_set)?;
     Some((kit, level, pvs))
@@ -398,7 +398,7 @@ fn voi_doors_are_mapped_and_a_closed_door_hides_what_an_open_one_shows() {
 }
 
 /// Repair inputs for a level: its stored PVS, cutscene flags and skies.
-fn repair_inputs(kit: &mut blam_sim::tag_files::KitFolder, path: &str, pvs: Option<StoredZoneSetPvs>) -> PvsRepairInputs {
+fn repair_inputs(kit: &mut blam_sim::tag_files::BackendTags, path: &str, pvs: Option<StoredZoneSetPvs>) -> PvsRepairInputs {
     let scenario = kit.read_tag("scenario", path).expect("scenario");
     let (sky_count, default_skies) = skies(&scenario);
     PvsRepairInputs {

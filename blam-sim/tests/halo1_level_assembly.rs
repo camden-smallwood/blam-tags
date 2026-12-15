@@ -40,7 +40,7 @@ use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_runtime_decals_halo1::{
     Halo1RuntimeDecal, halo1_decal_direction, halo1_decal_inputs_load, halo1_decal_new, structure_bsp_build_runtime_decals_halo1,
 };
-use blam_sim::tag_files::{KitFolder, TagProvider};
+use blam_sim::tag_files::{BackendTags, TagProvider};
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -50,14 +50,14 @@ const A30: &str = "levels\\a30\\a30";
 const B30: &str = "levels\\b30\\b30";
 const B40: &str = "levels\\b40\\b40";
 
-fn kit() -> Option<KitFolder> {
+fn kit() -> Option<BackendTags> {
     let tags = kit_tags("BLAM_TEST_HCEEK")?;
-    Some(KitFolder::new(GameId::HaloCe, tags, definitions_root()))
+    Some(BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root()))
 }
 
 /// The level with the BSP whose path ends with `bsp` loaded (BSP 0 when
 /// `None`).
-fn load(kit: &mut KitFolder, path: &str, bsp: Option<&str>) -> Level {
+fn load(kit: &mut BackendTags, path: &str, bsp: Option<&str>) -> Level {
     let level = level_load(kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let Some(name) = bsp else { return level };
     let index = level
@@ -127,7 +127,7 @@ fn print(name: &str, level: &Level, a: &Halo1LevelAssembly) {
 
 /// The loose sbsp's `runtime decals`: `(position, yaw, pitch)` from their 16
 /// little-endian bytes.
-fn loose_runtime_decals(kit: &mut KitFolder, level: &Level, bsp: u8) -> Vec<([f32; 3], i8, i8)> {
+fn loose_runtime_decals(kit: &mut BackendTags, level: &Level, bsp: u8) -> Vec<([f32; 3], i8, i8)> {
     let r = level.scenario.bsps[usize::from(bsp)].structure.clone().unwrap();
     let tag = kit.read_tag(&r.group, &r.path).unwrap();
     let root = tag.root();
@@ -162,7 +162,7 @@ fn bit_matches(loose: &[([f32; 3], i8, i8)], ours: &[([f32; 3], i8, i8)]) -> usi
         .count()
 }
 
-fn decal_list_gate(kit: &mut KitFolder, name: &str, level: &Level) {
+fn decal_list_gate(kit: &mut BackendTags, name: &str, level: &Level) {
     let bsp = level.bsps[0].index;
     let ours = structure_bsp_build_runtime_decals_halo1(level, bsp);
     let loose = loose_runtime_decals(kit, level, bsp);
@@ -194,7 +194,7 @@ fn decal_list_gate(kit: &mut KitFolder, name: &str, level: &Level) {
     assert!(ours.windows(2).all(|w| w[0].cluster <= w[1].cluster));
 }
 
-fn decal_mesh_gate(kit: &mut KitFolder, name: &str, level: &Level, a: &Halo1LevelAssembly) {
+fn decal_mesh_gate(kit: &mut BackendTags, name: &str, level: &Level, a: &Halo1LevelAssembly) {
     let runtime = a.decals.runtime.len();
     let built: std::collections::HashSet<u32> = a.decals.meshes.iter().map(|m| m.runtime_decal).collect();
     eprintln!("{name}: {} of {runtime} runtime decals built ({} meshes), misses {:?}", built.len(), a.decals.meshes.len(), a.decals.misses);

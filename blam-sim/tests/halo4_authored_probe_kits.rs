@@ -10,14 +10,14 @@
 //! only.
 
 use blam_sim::render::render_objects_static_lighting_halo4::halo4_authored_probe_read;
-use blam_sim::tag_files::{KitFolder, TagProvider};
+use blam_sim::tag_files::{BackendTags, TagProvider};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
 #[test]
 fn valhalla_authored_probe_reads_postprocessed() {
     let Some(tags) = kit_tags("BLAM_TEST_H4EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo4, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
     let tag = kit.read_tag("authored_light_probe", "levels\\multi\\z11_valhalla\\z11_valhalla").expect("z11_valhalla's authored light probe");
     let root = tag.root();
     let stored = (root.read_real("Authored Light Probe Intensity Scale"), root.read_real("Generated Air Probe Intensity Scale"));

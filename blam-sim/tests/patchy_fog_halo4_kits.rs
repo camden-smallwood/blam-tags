@@ -19,7 +19,7 @@ use blam_sim::scenario::scenario_level_assembly_halo4::{Halo4AssemblyOptions, ha
 use blam_sim::scenario::scenario_zone_state::level_load;
 use blam_sim::sky_atm::light_shafts_halo4::halo4_light_shaft_source;
 use blam_sim::sky_atm::patchy_fog_halo4::{Halo4FogExtras, Halo4PatchyFogState, Halo4PatchyView, halo4_fog_extras_postprocess, halo4_patchy_fog_load};
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -28,9 +28,9 @@ const GORE_VALLEY: &str = "levels\\multi\\ca_gore_valley\\ca_gore_valley";
 const BLOOD_CRASH: &str = "levels\\multi\\ca_blood_crash\\ca_blood_crash";
 const REDOUBT: &str = "levels\\multi\\ca_redoubt\\ca_redoubt";
 
-fn kit() -> Option<KitFolder> {
+fn kit() -> Option<BackendTags> {
     let tags = kit_tags("BLAM_TEST_H4EK")?;
-    Some(KitFolder::new(GameId::Halo4, tags, definitions_root()))
+    Some(BackendTags::kit_folder(GameId::Halo4, tags, definitions_root()))
 }
 
 /// The patchy fog of `scenario` from a view at its first cluster's centre,

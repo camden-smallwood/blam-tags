@@ -29,16 +29,16 @@ use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::structures::structure_runtime_decals::{
     RuntimeDecal, decal_meshes, runtime_decal_inputs_load, runtime_decal_test_point, runtime_decals, structure_bsp_build_runtime_decals,
 };
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
 const GUARDIAN: &str = "levels\\multi\\guardian\\guardian";
 
-fn guardian() -> Option<(KitFolder, Level)> {
+fn guardian() -> Option<(BackendTags, Level)> {
     let tags = kit_tags("BLAM_TEST_H3EK")?;
-    let mut kit = KitFolder::new(GameId::Halo3, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo3, tags, definitions_root());
     let level = level_load(&mut kit, GUARDIAN, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{GUARDIAN}: {e:?}"));
     eprintln!(
         "guardian: {} bsps ({} lit), {} objects of {} placements, {} decals, {} decorator sets",
@@ -52,7 +52,7 @@ fn guardian() -> Option<(KitFolder, Level)> {
     Some((kit, level))
 }
 
-fn sampling(kit: &mut KitFolder, level: &Level, options: SamplingOptions) -> LevelSampling {
+fn sampling(kit: &mut BackendTags, level: &Level, options: SamplingOptions) -> LevelSampling {
     let s = level_sampling_load(kit, level, options);
     eprintln!(
         "sampling: {} bsps, {} skies ({} with probes), {} albedo maps, lightmap texels {:?}, {} warnings",
@@ -231,7 +231,7 @@ fn the_surface_mapping_finds_the_triangle_under_the_hit() {
 
 // ---------------------------------------------------------------- decorators
 
-fn bake(kit: &mut KitFolder, level: &Level, sampling: &LevelSampling, light: bool) -> (blam_sim::decorators::decorator_bake::DecoratorBakeInputs, DecoratorGroups) {
+fn bake(kit: &mut BackendTags, level: &Level, sampling: &LevelSampling, light: bool) -> (blam_sim::decorators::decorator_bake::DecoratorBakeInputs, DecoratorGroups) {
     let inputs = decorator_bake_inputs_load(kit, level);
     let groups = decorator_bake(level, sampling, &inputs, DecoratorBakeOptions { light });
     (inputs, groups)

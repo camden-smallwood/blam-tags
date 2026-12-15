@@ -33,7 +33,7 @@ use blam_sim::render::render_objects_static_lighting_odst::{odst_object_light_ra
 use blam_sim::scenario::scenario_level_assembly::AssemblyOptions;
 use blam_sim::scenario::scenario_level_assembly_odst::{odst_level_assembly, odst_level_assembly_with, odst_vision_mode_load};
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -41,11 +41,11 @@ const SC100: &str = "levels\\atlas\\sc100\\sc100";
 const H100: &str = "levels\\atlas\\h100\\h100";
 const L200: &str = "levels\\atlas\\l200\\l200";
 
-fn kit() -> Option<KitFolder> {
-    Some(KitFolder::new(GameId::Halo3Odst, kit_tags("BLAM_TEST_ODSTEK")?, definitions_root()))
+fn kit() -> Option<BackendTags> {
+    Some(BackendTags::kit_folder(GameId::Halo3Odst, kit_tags("BLAM_TEST_ODSTEK")?, definitions_root()))
 }
 
-fn load(path: &str) -> Option<(KitFolder, Level)> {
+fn load(path: &str) -> Option<(BackendTags, Level)> {
     let mut kit = kit()?;
     let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     eprintln!("{path}: {:?}, bsps {:#x}, {} objects of {} placements", level.selection, level.active.0, level.objects.len(), level.scenario.placements.len());

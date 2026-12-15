@@ -7,9 +7,10 @@
 //! Halo CE and Halo 2 tags carry no layout of their own, so theirs are read
 //! with their group's definitions; later games' tags read their own.
 //!
-//! Where tags come from is a [`TagProvider`]: [`KitFolder`] reads a kit's
-//! `tags` folder, and a host (Baboon) supplies its own so unsaved edits and
-//! other sources are read. Level readers take a provider directly and read
+//! Where tags come from is a [`TagProvider`]: [`BackendTags`] reads any
+//! store (a [`TagFilesBackend`], such as a kit's `tags` folder), through the
+//! store's instance table where the host keeps one, with the host's own
+//! copies of tags (unsaved edits) read in place of their files. Level readers take a provider directly and read
 //! each tag once, raw and uncached ([`TagProvider::read_tag`]), decoding only
 //! the blocks they need ([`decode_block`], [`decode_struct_at`]) before
 //! dropping it: a parsed level tag is many times its file size.
@@ -19,11 +20,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use blam_tags::tag_files::tag_files_dx9::{ClassicEngine, read_classic_tag_file};
+use std::sync::Arc;
+
+use blam_tags::tag_file_backends::TagSource;
+use blam_tags::tag_files::tag_groups::tag_group_loading_interceptor::LoadTagFlags;
+use blam_tags::tag_files::tag_groups::tag_instances::{LoadScope, TagInstances};
+use blam_tags::tag_files::{TagFileName, TagFilesBackend, TagFilesError};
 use blam_tags::{TagFile, TagStruct};
 use blam_tags::tag_files::tag_fields::format_group_tag;
 use blam_tags::game::GameId;
-use blam_tags::tag_files::tag_group_layout::TagLayout;
 use blam_tags_definitions::postprocess::{PostprocessReport, postprocess_group};
 use blam_tags_definitions::runtime::{DecodeContext, DecodeReport, Path as FieldPath, TagGroupValue, TagReference, TagStructDecode};
 use blam_tags::tag_files::tag_group_table::TagGroupTable;
@@ -98,54 +103,127 @@ pub trait TagProvider {
     }
 }
 
-/// A kit's `tags` folder on disk.
-pub struct KitFolder {
+/// Tags read raw out of a store (a [`TagFilesBackend`]: a kit's tags folder,
+/// or whatever store the host has), as the level readers read them; through
+/// the store's instance table when one is given, so a tag a load reads again
+/// is one parse.
+///
+/// Copies of tags the host holds (an editor's open documents, unsaved edits
+/// and all) can be given to read in place of their files
+/// ([`Self::with_document`]), and every read is recorded ([`Self::reads`]).
+pub struct BackendTags {
+    backend: Arc<dyn TagFilesBackend>,
     game: GameId,
-    tags: PathBuf,
-    definitions: PathBuf,
+    /// The game's groups: a group's name to its tag.
+    groups: Arc<TagGroupTable>,
+    /// The instance table to read through, and the load scope reads pin in.
+    instances: Option<(TagInstances, Option<LoadScope>)>,
+    /// The host's copies of tags, by group name and `\` path (lower case),
+    /// each held once and shared with every reader that only looks.
+    documents: Vec<(String, String, Arc<TagFile>)>,
+    /// Every tag read, in order, as `group:path`: the load's record, for
+    /// notes and tests.
+    pub reads: Vec<String>,
 }
 
-impl KitFolder {
-    /// `tags`: the kit's tags folder; `definitions`: the folder holding each
-    /// game's `definitions/<game>/`, whose layouts read Halo CE and Halo 2
-    /// tags.
-    pub fn new(game: GameId, tags: impl Into<PathBuf>, definitions: impl Into<PathBuf>) -> KitFolder {
-        KitFolder { game, tags: tags.into(), definitions: definitions.into() }
+/// A tag path as [`BackendTags`] compares it: `\`-separated, lower case.
+pub fn normalize_tag_path(path: &str) -> String {
+    path.replace('/', "\\").to_ascii_lowercase()
+}
+
+impl BackendTags {
+    /// `game`'s tags in `backend`, naming groups from the game's definitions
+    /// under `definitions` (the folder holding each game's
+    /// `definitions/<game>/`).
+    pub fn new(backend: Arc<dyn TagFilesBackend>, game: GameId, definitions: &Path) -> Self {
+        let groups = TagGroupTable::for_definitions(definitions, game);
+        Self { backend, game, groups, instances: None, documents: Vec::new(), reads: Vec::new() }
     }
 
-    /// The kit's tags folder.
+    /// A kit's tags folder: `tags`, read with the layouts under
+    /// `definitions` (which read Halo CE and Halo 2 tags).
+    pub fn kit_folder(game: GameId, tags: impl Into<PathBuf>, definitions: impl Into<PathBuf>) -> Self {
+        let definitions = definitions.into();
+        let source = TagSource::LooseFolder { root: tags.into(), game: Some(game), definitions_root: definitions.clone() };
+        Self::new(Arc::new(source), game, &definitions)
+    }
+
+    /// Read through `instances`, pinning in `scope` (the load this is part
+    /// of, if any).
+    pub fn with_instances(mut self, instances: TagInstances, scope: Option<LoadScope>) -> Self {
+        self.instances = Some((instances, scope));
+        self
+    }
+
+    /// Read `group:path` from `tag` instead of the store: the host's copy (a
+    /// later copy of the same tag replaces an earlier one).
+    pub fn with_document(mut self, group: &str, path: &str, tag: TagFile) -> Self {
+        let path = normalize_tag_path(path);
+        self.documents.retain(|(g, p, _)| !(g == group && *p == path));
+        self.documents.push((group.to_owned(), path, Arc::new(tag)));
+        self
+    }
+
+    /// The store read from.
+    pub fn backend(&self) -> &Arc<dyn TagFilesBackend> {
+        &self.backend
+    }
+
+    /// The store's folder: a kit's tags folder.
     pub fn tags(&self) -> &Path {
-        &self.tags
+        self.backend.root_directory_path()
     }
 
-    fn classic_engine(&self) -> Option<ClassicEngine> {
-        match self.game {
-            GameId::HaloCe => Some(ClassicEngine::HaloCe),
-            GameId::Halo2 => Some(ClassicEngine::Halo2V4),
-            _ => None,
+    /// The host's copy of `group:path`, if it gave one.
+    fn document(&self, group: &str, path: &str) -> Option<Arc<TagFile>> {
+        let normalized = normalize_tag_path(path);
+        self.documents.iter().find(|(g, p, _)| g == group && *p == normalized).map(|(_, _, tag)| Arc::clone(tag))
+    }
+
+    /// `group:path` as the store names it.
+    fn name(&self, group: &str, path: &str) -> TagFileName {
+        // A group the definitions do not name is still read by its name (its
+        // layout and extension): the tag is only for messages and Halo 5.
+        let group_tag = self.groups.group_named(group).unwrap_or(0);
+        TagFileName::new(group_tag, group, path.replace('/', "\\"))
+    }
+
+    fn load(&mut self, group: &str, path: &str, flags: LoadTagFlags) -> Result<Arc<TagFile>, TagLoadError> {
+        self.reads.push(format!("{group}:{path}"));
+        if let Some(tag) = self.document(group, path) {
+            return Ok(tag);
         }
+        let name = self.name(group, path);
+        let loaded = match &self.instances {
+            Some((instances, scope)) => instances.tag_load(&*self.backend, &name, flags, scope.as_ref()),
+            None => self.backend.load_from_backend(&name),
+        };
+        loaded.map_err(|error| {
+            let shown = self.backend.tag_file_path(&name).unwrap_or_else(|| PathBuf::from(format!("{path}.{group}")));
+            match error {
+                TagFilesError::NotFound(_) => TagLoadError::NotFound(shown),
+                TagFilesError::Unreadable(_) => {
+                    TagLoadError::Unreadable(shown, blam_tags::tag_files::tag_groups::tag_instances::error_chain_text(&error))
+                }
+            }
+        })
     }
 }
 
-impl TagProvider for KitFolder {
+impl TagProvider for BackendTags {
     fn game(&self) -> GameId {
         self.game
     }
 
     fn read_tag(&mut self, group: &str, path: &str) -> Result<TagFile, TagLoadError> {
-        // Tag paths use `\`; the file system wants `/`.
-        let relative: PathBuf = path.split('\\').collect();
-        let file = self.tags.join(relative).with_extension(group);
-        let file = if file.exists() { file } else { find_case_insensitive(&self.tags, path, group).ok_or(TagLoadError::NotFound(file))? };
-        let bytes = std::fs::read(&file).map_err(|e| TagLoadError::Unreadable(file.clone(), e.to_string()))?;
-        match self.classic_engine() {
-            Some(_) => {
-                let layout = TagLayout::from_json(self.definitions.join(self.game.as_str()).join(format!("{group}.json")))
-                    .map_err(|e| TagLoadError::Unreadable(file.clone(), e.to_string()))?;
-                read_classic_tag_file(&bytes, layout).map_err(|e| TagLoadError::Unreadable(file.clone(), e.to_string()))
-            }
-            None => TagFile::read_from_bytes(&bytes).map_err(|e| TagLoadError::Unreadable(file.clone(), e.to_string())),
-        }
+        self.load(group, path, LoadTagFlags::FOR_EDITOR).map(Arc::unwrap_or_clone)
+    }
+
+    /// The instance table's shared tag, when reading through one: read and
+    /// parsed once per load however many readers ask, never copied; a host
+    /// copy is shared too.
+    fn read_tag_shared(&mut self, group: &str, path: &str) -> Result<Arc<TagFile>, TagLoadError> {
+        self.load(group, path, LoadTagFlags::NONE)
     }
 }
 
@@ -196,7 +274,7 @@ impl TagCache {
         if groups.groups().next().is_none() {
             return Err(format!("{}: no tag groups for {}", definitions.display(), game.as_str()));
         }
-        let provider = Box::new(KitFolder::new(game, tags, definitions.clone()));
+        let provider = Box::new(BackendTags::kit_folder(game, tags, definitions.clone()));
         Ok(TagCache { game, provider, definitions, groups, loaded: HashMap::new() })
     }
 
@@ -277,18 +355,6 @@ impl TagProvider for TagCache {
     }
 }
 
-/// Tag paths are case-insensitive; kit folders aren't always spelled as the
-/// references spell them.
-fn find_case_insensitive(tags: &Path, path: &str, group: &str) -> Option<PathBuf> {
-    let mut at = tags.to_path_buf();
-    let parts: Vec<&str> = path.split('\\').collect();
-    for (i, part) in parts.iter().enumerate() {
-        let want = if i + 1 == parts.len() { format!("{part}.{group}") } else { (*part).to_owned() };
-        let entry = std::fs::read_dir(&at).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&want))?;
-        at = entry.path();
-    }
-    Some(at)
-}
 pub mod tag_fields;
 pub mod tag_loader;
 pub mod lazy;

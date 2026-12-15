@@ -11,14 +11,14 @@
 //! only.
 
 use blam_sim::objects::object_rest_pose_halo2::{halo2_graph_entries, halo2_rest_search};
-use blam_sim::tag_files::{KitFolder, TagProvider};
+use blam_sim::tag_files::{BackendTags, TagProvider};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
 #[test]
 fn unarmed_elites_and_grunts_hold_the_unarmed_idle() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     for (graph, armed) in [("objects\\characters\\elite\\elite", "rifle"), ("objects\\characters\\grunt\\grunt", "missile")] {
         let file = kit.read_tag("model_animation_graph", graph).unwrap_or_else(|e| panic!("{graph}: {e}"));
         let entries = halo2_graph_entries(file.root());

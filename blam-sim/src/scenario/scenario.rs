@@ -1951,7 +1951,7 @@ mod tests {
     use blam_tags::test_kits::{definitions_root, kit_tags};
 
     use super::*;
-    use crate::tag_files::KitFolder;
+    use crate::tag_files::BackendTags;
 
     /// Halo CE loads a level as Sapien opens it: the parent's placements only.
     /// The control merges a10's children (x10's `pelican_astral`, x20's
@@ -1959,7 +1959,7 @@ mod tests {
     #[test]
     fn halo1_level_leaves_child_scenarios_unmerged() {
         let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
-        let mut k = KitFolder::new(GameId::HaloCe, tags, definitions_root());
+        let mut k = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
         let path = "levels\\a10\\a10";
         let places = |m: &ScenarioModel, tag: &str| m.placements.iter().any(|p| p.definition.as_ref().is_some_and(|d| d.path == tag));
         let (pelican, ring) = ("vehicles\\pelican\\pelican_astral", "scenery\\halo\\halo");

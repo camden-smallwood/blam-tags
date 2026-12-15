@@ -11,7 +11,7 @@ use blam_sim::objects::object_placement::{CreationOptions, ObjectType};
 use blam_sim::physics::collision_bsp::CollisionTestFlags;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -43,12 +43,12 @@ fn peak_rss_mb() -> f64 {
     bytes / (1024.0 * 1024.0)
 }
 
-fn kit(var: &str, game: GameId) -> Option<KitFolder> {
-    kit_tags(var).map(|tags| KitFolder::new(game, tags, definitions_root()))
+fn kit(var: &str, game: GameId) -> Option<BackendTags> {
+    kit_tags(var).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
 }
 
 /// Load, print, and check what every level must satisfy.
-fn load(k: &mut KitFolder, path: &str, sel: Option<BspSelection>) -> Level {
+fn load(k: &mut BackendTags, path: &str, sel: Option<BspSelection>) -> Level {
     let level = level_load(k, path, sel, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let meshes: usize = level.bsps.iter().map(|b| b.geometry.meshes.len()).sum();
     let parts: usize = level.bsps.iter().flat_map(|b| &b.geometry.meshes).map(|m| m.parts.len()).sum();
@@ -257,7 +257,7 @@ fn every_game_loads_its_first_selection() {
 /// prefabs has them merged and its lightmap valid wherever the lightmap's
 /// checksum matches (never before the merge); m60's `structure_meta` doors
 /// are placements (the loose tags place none of them).
-fn halo4_merges_in_the_level(k: &mut KitFolder, level: &Level) {
+fn halo4_merges_in_the_level(k: &mut BackendTags, level: &Level) {
     use blam_sim::scenario::scenario::ObjectIdSource;
     use blam_sim::scenario::scenario_lightmap::{lightmap_bsp_validity, scenario_lightmap_read};
     use blam_sim::structures::structures::structure_bsp_read;

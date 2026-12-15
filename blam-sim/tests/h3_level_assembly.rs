@@ -30,7 +30,7 @@ use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::sky_atm::atmosphere::SkyAtmParameters;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_cluster_palettes::ClusterBounds;
-use blam_sim::tag_files::{KitFolder, TagProvider};
+use blam_sim::tag_files::{BackendTags, TagProvider};
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -41,9 +41,9 @@ const VOI_CLUSTER_DATA: &str = "levels\\solo\\040_voi\\resources\\040_voi";
 const GUARDIAN: &str = "levels\\multi\\guardian\\guardian";
 const USE_DEFAULT: &str = "use default (ignore these values)";
 
-fn load(var: &str, game: GameId, path: &str) -> Option<(KitFolder, Level)> {
+fn load(var: &str, game: GameId, path: &str) -> Option<(BackendTags, Level)> {
     let tags = kit_tags(var)?;
-    let mut kit = KitFolder::new(game, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(game, tags, definitions_root());
     let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     Some((kit, level))
 }
@@ -123,7 +123,7 @@ fn invariants(name: &str, level: &Level, a: &Halo3LevelAssembly) {
     }
 }
 
-fn block_len(kit: &mut KitFolder, group: &str, path: &str, block: &str) -> Option<usize> {
+fn block_len(kit: &mut BackendTags, group: &str, path: &str, block: &str) -> Option<usize> {
     let t = kit.read_tag(group, path).ok()?;
     t.root().field_path(block).and_then(|f| f.as_block()).map(|b| b.len())
 }
@@ -140,7 +140,7 @@ fn bounds(level: &Level, bsp: usize) -> Vec<ClusterBounds> {
 /// The cubemap lists' gate for every BSP: as many assigned as the BSP's
 /// cubemap bitmap has images; the positions lifted 10,000 wu out of the
 /// level assign none (the disagreeing case). Returns the BSPs checked.
-fn cubemaps_match_bitmaps(name: &str, kit: &mut KitFolder, level: &Level, a: &Halo3LevelAssembly) -> usize {
+fn cubemaps_match_bitmaps(name: &str, kit: &mut BackendTags, level: &Level, a: &Halo3LevelAssembly) -> usize {
     let mut checked = 0;
     for (i, b) in a.bsps.iter().enumerate() {
         let Some(r) = &b.cubemap_bitmap else { continue };

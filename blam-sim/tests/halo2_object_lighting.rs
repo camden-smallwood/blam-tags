@@ -26,15 +26,15 @@ use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_level_assembly_halo2::halo2_level_assembly;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
 const OLDMOMBASA: &str = "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa";
 
-fn earthcity_2() -> Option<(KitFolder, Level)> {
+fn earthcity_2() -> Option<(BackendTags, Level)> {
     let tags = kit_tags("BLAM_TEST_H2EK")?;
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let level = level_load(&mut kit, OLDMOMBASA, Some(BspSelection::SingleBsp(1)), &CreationOptions::default()).expect("03a loads");
     Some((kit, level))
 }

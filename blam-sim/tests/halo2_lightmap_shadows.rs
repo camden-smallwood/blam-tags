@@ -16,14 +16,14 @@
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render::render_lightmap_shadows_halo2::{Halo2LightmapShadow, LightmapShadowMode, bounding_sphere, casts_by_default, halo2_shadow_casting_read, halo2_shadow_castings_load};
 use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::tag_files::{KitFolder, TagRef};
+use blam_sim::tag_files::{BackendTags, TagRef};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
 #[test]
 fn kit_warthog_casts_by_its_model_radius() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut warnings = Vec::new();
     let warthog = TagRef { group: "vehicle".to_owned(), path: "objects\\vehicles\\warthog\\warthog".to_owned() };
     let casting = halo2_shadow_casting_read(&mut kit, &warthog, &mut warnings).expect("the warthog");
@@ -42,7 +42,7 @@ fn kit_warthog_casts_by_its_model_radius() {
 #[test]
 fn kit_sentinelwalls_places_casters() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let path = "scenarios\\solo\\06a_sentinelwalls\\06a_sentinelwalls";
     let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let mut warnings = Vec::new();

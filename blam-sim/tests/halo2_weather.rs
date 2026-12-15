@@ -39,7 +39,7 @@ use blam_sim::render::render_weather_halo2::{
 };
 use blam_sim::scenario::scenario_zone_state::level_load;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::tag_files::{KitFolder, TagRef};
+use blam_sim::tag_files::{BackendTags, TagRef};
 use blam_sim::visibility::visibility_collection::{BspPortals, ClusterPortals, Portal, PortalFlags, PortalGraph};
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPlane3d, RealPoint3d};
@@ -52,7 +52,7 @@ fn weather(path: &str) -> TagRef {
 #[test]
 fn kit_weather_systems_read() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let snow = halo2_weather_system_load(&mut kit, &weather("scenarios\\solo\\06a_sentinelwalls\\snow_light")).expect("snow_light");
     eprintln!("snow_light: {snow:?}");
     assert_eq!(snow.systems.len(), 1);
@@ -77,7 +77,7 @@ fn kit_weather_systems_read() {
 #[test]
 fn kit_levels_name_their_weather() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut named = |path: &str| -> Vec<String> {
         let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         let mut out = Vec::new();
@@ -214,7 +214,7 @@ fn streaks_run_back_along_the_velocity() {
 #[test]
 fn kit_background_plates_read() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let heavy = halo2_weather_system_load(&mut kit, &weather("scenarios\\solo\\06a_sentinelwalls\\snow_heavy")).expect("snow_heavy");
     eprintln!("snow_heavy plates: {:?}", heavy.background_plates);
     assert_eq!((heavy.plates, heavy.background_plates.len()), (1, 1));

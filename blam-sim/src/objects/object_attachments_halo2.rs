@@ -421,12 +421,12 @@ mod tests {
         use blam_tags::test_kits::{definitions_root, kit_tags};
         use crate::objects::object_placement::CreationOptions;
         use crate::scenario::scenario_zone_state::level_load;
-        use crate::tag_files::KitFolder;
+        use crate::tag_files::BackendTags;
         let Some(tags) = kit_tags("BLAM_TEST_H2EK") else {
             eprintln!("BLAM_TEST_H2EK unset, skipped");
             return;
         };
-        let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+        let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
         let level = level_load(&mut kit, "scenarios\\multi\\halo\\coagulation\\coagulation", None, &CreationOptions::default()).expect("coagulation loads");
         let placed = halo2_scenario_lights(&level);
         assert_eq!(placed.len(), 21);

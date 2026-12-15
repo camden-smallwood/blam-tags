@@ -21,7 +21,7 @@ use blam_sim::render::render_patchy_fog_halo2::{
     Frame, PatchyFogDefinition, PatchyFogState, PatchyFogView, halo2_patchy_fog_load, patchy_fog_draws, render_patchy_fog,
 };
 use blam_sim::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog, PlanarFog};
-use blam_sim::tag_files::{KitFolder, TagRef};
+use blam_sim::tag_files::{BackendTags, TagRef};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -32,7 +32,7 @@ fn reference(path: &str) -> TagRef {
 #[test]
 fn kit_patchy_fog_tags_read() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let needle = halo2_patchy_fog_load(&mut kit, &reference("scenarios\\multi\\needle\\water")).expect("needle's patchy fog");
     eprintln!("needle water: {needle:?}");
     assert_eq!((needle.noise_map_scale, needle.strafing_multiplier, needle.zoom_multiplier, needle.rotation_multiplier), (2.0, 1.0, 1.0, 0.0));

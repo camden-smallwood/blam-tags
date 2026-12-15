@@ -15,14 +15,14 @@
 use blam_sim::objects::object_attachments_halo2::{Halo2LightType, halo2_attachments_read, halo2_light_load, halo2_object_attachments, halo2_scenario_lights};
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::tag_files::{KitFolder, TagProvider as _, TagRef};
+use blam_sim::tag_files::{BackendTags, TagProvider as _, TagRef};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
 #[test]
 fn kit_sphere_blue_reads_and_shines() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut warnings = Vec::new();
     let tag = TagRef { group: "light".to_owned(), path: "scenarios\\objects\\lights\\generic\\sphere_blue".to_owned() };
     let light = halo2_light_load(&mut kit, &tag, &mut warnings).expect("sphere_blue");
@@ -41,7 +41,7 @@ fn kit_sphere_blue_reads_and_shines() {
 #[test]
 fn kit_midship_places_its_sphere_lights() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let path = "scenarios\\multi\\midship\\midship";
     let level = level_load(&mut kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let placed = halo2_scenario_lights(&level);
@@ -63,7 +63,7 @@ fn kit_midship_places_its_sphere_lights() {
 #[test]
 fn kit_banshee_boost_light_follows_its_function() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let banshee = kit.read_tag("vehicle", "objects\\vehicles\\banshee\\banshee").expect("the banshee");
     let object = blam_sim::geometry::geometry_sampling::object_struct(banshee.root(), 0).expect("its object struct");
     let attachments = halo2_attachments_read(&object);

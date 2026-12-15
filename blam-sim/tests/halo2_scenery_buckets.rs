@@ -12,7 +12,7 @@ use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_level_assembly_halo2::halo2_level_assembly;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::tag_files::KitFolder;
+use blam_sim::tag_files::BackendTags;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -22,7 +22,7 @@ use blam_tags::test_kits::{definitions_root, kit_tags};
 #[test]
 fn kit_per_vertex_scenery_read_their_buckets() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let mut kit = KitFolder::new(GameId::Halo2, tags, definitions_root());
+    let mut kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let level = level_load(&mut kit, "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa", Some(BspSelection::SingleBsp(1)), &CreationOptions::default()).expect("03a loads");
     let lightmap = level.bsps.iter().find_map(|b| b.lightmap.as_ref()).expect("a lightmap");
     assert!(!lightmap.scenery_probes.is_empty(), "scenery object info read");

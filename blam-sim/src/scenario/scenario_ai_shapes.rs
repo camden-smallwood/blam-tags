@@ -745,7 +745,7 @@ pub(crate) mod tests {
     use blam_tags::{TagFieldDefinition, TagFile, TagStructDefinition, clean_field_name};
 
     use super::*;
-    use crate::tag_files::KitFolder;
+    use crate::tag_files::BackendTags;
 
     const GAMES: [GameId; 7] = [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
 
@@ -764,8 +764,8 @@ pub(crate) mod tests {
         path.exists().then(|| TagFile::new(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
     }
 
-    pub(crate) fn kit(var: &str, game: GameId) -> Option<KitFolder> {
-        kit_tags(var).map(|tags| KitFolder::new(game, tags, definitions_root()))
+    pub(crate) fn kit(var: &str, game: GameId) -> Option<BackendTags> {
+        kit_tags(var).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
     }
 
     /// Every `.scenario` under `dir`, as tag paths (`\`, no extension).
