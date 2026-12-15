@@ -467,10 +467,7 @@ impl TagFilesBackend for TagSource {
         let relative = path.strip_prefix(root).ok()?;
         let extension = relative.extension()?.to_str()?.to_owned();
         let name = crate::paths::relative_tag_path(&relative.with_extension(""));
-        let group_tag = match game {
-            Some(game) => single_tag_file_backend::game_group_names(definitions_root, *game).ok()?.group_tag_for(&extension)?,
-            None => return None,
-        };
+        let group_tag = single_tag_file_backend::game_group_names(definitions_root, (*game)?).ok()?.group_tag_for(&extension)?;
         Some(TagFileName { group_tag, group_name: extension, name })
     }
 }
