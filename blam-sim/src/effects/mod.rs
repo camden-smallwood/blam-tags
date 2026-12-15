@@ -21,3 +21,4 @@ pub mod tracer_properties_halo4;
 pub mod particle_systems_halo1;
 pub mod contrails_halo1;
 pub mod effects_halo1;
+pub mod decals_halo2;
