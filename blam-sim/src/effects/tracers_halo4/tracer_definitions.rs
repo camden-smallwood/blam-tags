@@ -98,10 +98,14 @@ impl TracerShape {
     }
 }
 
+/// The host's resolve of a tracer's `actual material`: what it draws
+/// through, or why it will not draw.
+pub type TracerMaterialResolve<'a> = dyn Fn(&blam_tags::material::Material) -> Result<Box<dyn Extension>, String> + 'a;
+
 pub fn read_tracer(
     reader: &TagLoader,
     element: TagStruct<'_>,
-    resolve_material: &dyn Fn(&blam_tags::material::Material) -> Result<Box<dyn Extension>, String>,
+    resolve_material: &TracerMaterialResolve<'_>,
 ) -> Option<H4TracerDefinition> {
     if has_flag(element, "flags", "disabled for debugging") {
         return None;

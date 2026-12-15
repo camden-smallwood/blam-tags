@@ -36,7 +36,6 @@ pub use tracer_trails::*;
 
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::tag_files::tag_loader::TagLoader;
-use crate::tag_files::extension::Extension;
 use crate::math::random_math::indexed_seeds;
 use std::sync::Arc;
 
@@ -95,7 +94,7 @@ pub fn read_h4_tracers(
     owner: u8,
     markers: &[RenderModelPreviewMarker],
     frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-    resolve_material: &dyn Fn(&blam_tags::material::Material) -> Result<Box<dyn Extension>, String>,
+    resolve_material: &TracerMaterialResolve<'_>,
 ) -> Vec<H4TracerAt> {
     let mut tracers = Vec::new();
     let tracer_group = u32::from_be_bytes(*b"trac");
