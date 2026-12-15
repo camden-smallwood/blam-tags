@@ -204,3 +204,72 @@ pub struct ModelVariant {
     pub muted_nodes: Vec<String>,
 }
 
+/// What loading a model (or any tag drawn as one) produces: its geometry,
+/// materials, markers, nodes and levels of detail, and every feature its
+/// object brings, read for its game. The renderer draws it; nothing in it is
+/// a compiled pass.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedRenderModel {
+    /// Halo CE's and Halo 2's levels of detail, and the one drawn.
+    pub detail_levels: Option<crate::models::render_model_definitions_dx9::DetailLevels>,
+    /// Halo 3's and ODST's LOD render model, which the Other menu's LOD Model
+    /// swaps in for the render model.
+    pub lod_model: Option<crate::models::model_definitions::StandIn>,
+    /// Reach's and Halo 2 Anniversary's imposter, which the Imposter toggle
+    /// shows where the model is.
+    pub imposter: Option<crate::models::model_definitions::StandIn>,
+    /// The game the opened tag is from: the tag's own generation for Halo CE
+    /// and Halo 2, else its kit's. None for geometry no game's tag gave.
+    pub game: Option<blam_tags::game::GameId>,
+    /// The opened tag's engine generation, which a preview of no game is
+    /// drawn by. None for geometry no tag gave.
+    pub generation: Option<blam_tags::game::Game>,
+    pub regions: Vec<crate::models::render_model_markers::RenderModelPreviewRegion>,
+    pub vertices: Vec<RenderModelVertex>,
+    pub indices: Vec<u32>,
+    pub batches: Vec<RenderModelBatch>,
+    /// One entry per `RenderModelBatch::material_index`, naming the
+    /// shader tag that batch draws with. Kept as the raw reference rather than
+    /// resolved textures: resolving reads other tags off disk, which belongs on
+    /// a worker rather than in the geometry walk.
+    pub materials: Vec<RenderModelMaterial>,
+    pub markers: Vec<crate::models::render_model_markers::RenderModelPreviewMarker>,
+    /// The render model's skeleton, for animation playback. Empty on derived
+    /// previews (collision, physics, BSPs, particles), which cannot animate.
+    pub nodes: Vec<crate::models::render_model_markers::RenderModelPreviewNode>,
+    /// Import-tool diagnostics carried by render, collision, and physics
+    /// tags. They stay separate from draw batches so the UI can paint them as
+    /// an always-legible overlay and attach hover text to each primitive.
+    pub errors: Vec<ModelErrorPrimitive>,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    /// Where a held weapon pulls the unit's hands, in every game that holds
+    /// weapons.
+    pub weapon_ik: Vec<crate::animations::animation_ik::weapon::WeaponIk>,
+    /// The physics model's joint limits, which posing by hand keeps to.
+    pub joint_limits: Vec<crate::animations::animation_pose_solver::JointLimit>,
+    pub particles: Vec<std::sync::Arc<crate::effects::particles::ParticleSystem>>,
+    pub cloth: Vec<crate::objects::cloth::ClothAt>,
+    pub instances: RenderModelInstances,
+    /// Antennas, on the markers of the opened object.
+    pub antennas: Vec<crate::objects::antennas::Antenna>,
+    /// An opened decorator set, whose placements its batches bake.
+    pub decorators: Option<std::sync::Arc<crate::decorators::decorator_tag_definitions::DecoratorSet>>,
+    /// A Halo 2 decorator set's or Halo CE detail object collection's
+    /// placements, a vertex each beside `vertices`, for their vertex
+    /// shaders; empty for anything else.
+    pub decorator_stream: Vec<crate::models::render_models_dx9::DecoratorStreamVertex>,
+    /// Halo 2's own features.
+    pub h2: crate::objects::object_features_halo2::H2Features,
+    /// What more than one gen3 game shares.
+    pub gen3: crate::objects::object_features_gen3::Gen3Features,
+    /// Halo 3's and ODST's own features.
+    pub h3: crate::objects::object_features::H3Features,
+    /// Reach's own features.
+    pub reach: crate::objects::object_features_reach::ReachFeatures,
+    /// Halo 4's own features.
+    pub h4: crate::objects::object_features_halo4::H4Features,
+    /// Halo CE's own features. Last, as its fields were: the load gate's
+    /// lines for a group read as if its fields were inline here.
+    pub ce: crate::objects::object_features_halo1::CeFeatures,
+}

@@ -2,6 +2,10 @@
 //! decorator's or Halo CE detail object's placement, as one vertex of the
 //! stream. No Ares counterpart.
 
+use crate::models::models::LoadedRenderModel;
+use crate::models::render_models::VertexStream;
+use crate::models::render_models::VertexStreamKind;
+
 /// One vertex of the stream.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -22,3 +26,39 @@ pub struct DecoratorStreamVertex {
 // Its layout: `repr(C)`, thirteen `f32`s at their natural alignment, nothing
 // between or after them (the size is checked below).
 const _: () = assert!(std::mem::size_of::<DecoratorStreamVertex>() == 13 * 4);
+
+// Halo 2's decorators' and Halo CE's detail objects' placements beside the
+// model's vertices: what their vertex shaders read that the model's own
+// vertex does not carry.
+//
+// Halo 2's cache builder writes a quad's corners at its placement, each with
+// its offset from it and its axis (`sub_6B1770`: `va_billboard_offset` and
+// `va_billboard_axis`), and the vertex shader turns them to the eye. Halo
+// CE's detail objects keep their place, colour, and frame, type and corner
+// as a second colour (`d3dve_detail_object`). The model's own vertices
+// hold the corners baked for Solid and Textured; the shaders' `POSITION0`
+// reads the placement from here instead.
+
+
+/// The stream, on a Halo 2 decorator set's or Halo CE detail object
+/// collection's preview.
+pub struct DecoratorStream;
+
+impl VertexStream for DecoratorStream {
+    fn kind(&self) -> VertexStreamKind {
+        VertexStreamKind::Decorator
+    }
+
+    fn present(&self, preview: &LoadedRenderModel) -> bool {
+        !preview.decorator_stream.is_empty()
+    }
+
+    fn pad(&self, preview: &mut LoadedRenderModel, count: usize) {
+        if !preview.decorator_stream.is_empty() {
+            let padded = preview.decorator_stream.len() + count;
+            preview
+                .decorator_stream
+                .resize(padded, DecoratorStreamVertex::default());
+        }
+    }
+}
