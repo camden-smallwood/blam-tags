@@ -1,5 +1,6 @@
 //! What each game's simulation does differently, as one value per game: the
-//! part of its load rules the simulation reads.
+//! part of its load rules the simulation reads ([`SimRules`]), and what its
+//! loads do differently ([`LoadRules`]).
 
 use crate::effects::particles::ParticleRules;
 
@@ -90,5 +91,51 @@ impl SimRules {
         reference_shaders: false,
         light_volume_terms: false,
         light_volume_reader: None,
+    };
+}
+
+/// One game's load choices, flag by flag: what a load of an object or model
+/// does differently by game, beside its simulation's ([`SimRules`]).
+#[derive(Debug, Clone, Copy)]
+pub struct LoadRules {
+    /// Whether a unit holds the settings' weapons and its variants attach
+    /// their children: every game past Halo CE.
+    pub unit_weapons: bool,
+    /// Whether a held weapon places the hands by the graph's legacy
+    /// `weapon ik`. Halo 4's graphs use data-driven animation, which places
+    /// them by IK sets and chains (`biped_postprocess_node_matrices`, X360
+    /// 0x84B1A738).
+    pub legacy_weapon_ik: bool,
+    /// Whether a variant's NONE instance group shows every instance, as Reach
+    /// and Halo 4 (the 360's 0x8325C1B8) do.
+    pub none_instance_takes_all: bool,
+    /// The hand marker a unit names for a weapon of its own, before its
+    /// `right_hand_node` / `left_hand_node`: Halo 4's `weapon specific
+    /// markers`.
+    pub weapon_hand_marker: Option<WeaponHandMarker>,
+    /// Whether the unit's IK reaches for its held weapon's markers where they
+    /// ride: Reach's IK chains and Halo 4's IK sets.
+    pub ik_markers_on_weapons: bool,
+    /// Whether a load resolves its materials to textures. The kits it was
+    /// checked against: H3EK's, H3ODSTEK's and HREK's render-method shaders,
+    /// Halo 4's, Halo 2's template-and-parameters `shader`, and Halo CE's
+    /// model and environment shaders. Other kits may share a tag container
+    /// generation, but that alone does not make their texture path supported.
+    pub textures: bool,
+}
+
+/// A unit's own hand marker for a weapon: the unit, the weapon, and whether
+/// it goes in the left hand.
+pub type WeaponHandMarker = fn(&blam_tags::TagFile, &blam_tags::TagFile, bool) -> Option<String>;
+
+impl LoadRules {
+    /// A game with none of its own: what the shared readers do unless told.
+    pub const DEFAULT: Self = Self {
+        unit_weapons: false,
+        legacy_weapon_ik: true,
+        none_instance_takes_all: false,
+        weapon_hand_marker: None,
+        ik_markers_on_weapons: false,
+        textures: false,
     };
 }
