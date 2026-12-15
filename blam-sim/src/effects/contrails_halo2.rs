@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use blam_tags::{TagFieldData, TagFile, TagStruct};
 
-use crate::effects::halo1::options::CeOption;
-use crate::effects::halo1::options::FadeMode;
+use crate::tag_files::tag_options_halo1::CeOption;
+use crate::tag_files::tag_options_halo1::FadeMode;
 use crate::effects::contrails_common::ContrailScales;
 use crate::effects::contrails_common::ContrailSequence;
 use crate::effects::contrails_common::contrail_fade;

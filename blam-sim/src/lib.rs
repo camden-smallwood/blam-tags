@@ -40,12 +40,17 @@
 //! - [`structures`]: structure BSPs, seams and cluster partitions.
 //! - [`geometry`]: level meshes and light probes.
 //! - [`visibility`]: projections and volumes, the portal walk and door portals.
+//! - [`render`]: the GPU-free render rules — views, object lighting, layers,
+//!   fog, exposure, lens flares — that a renderer draws by.
+//! - [`render_methods`]: shader and material tags resolved into descriptions.
 //! - [`bitmaps`]: bitmaps as stored, for a renderer to upload.
 //! - [`tag_files`]: tags read and decoded on demand, kept for the world.
 //!
 //! Where games behave alike, one implementation serves them; where game code
 //! differs, the difference lives beside it, named by game, and cites the
-//! function it was read from.
+//! function it was read from. Halo 3 (Ares' game) is unsuffixed; the others
+//! are `_halo1`, `_halo2`, `_odst`, `_reach`, `_halo4`, `_h2a`,
+//! `_campaign_evolved`, and the families `_dx9` (CE, H2) and `_gen3`.
 //!
 //! # Rules
 //!
@@ -77,3 +82,4 @@ pub mod structures;
 pub mod tag_files;
 pub mod units;
 pub mod visibility;
+pub mod render_methods;

@@ -303,3 +303,4 @@ pub mod tag_fields;
 pub mod tag_loader;
 pub mod lazy;
 pub mod extension;
+pub mod tag_options_halo1;

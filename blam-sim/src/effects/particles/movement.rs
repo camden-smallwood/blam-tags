@@ -398,7 +398,7 @@ impl ParticleWind {
             let state = particle.state(base);
             let (strength, rate, spin) = (self.strength.scalar(&state), self.rate.scalar(&state), self.spin.scalar(&state));
             let wind = world.wind(particle.position, base.game_time);
-            let k = (crate::effects::wind_halo2::periodic_noise(base.game_time + rate * dt) - 0.5) * dt;
+            let k = (crate::scenario::wind_halo2::periodic_noise(base.game_time + rate * dt) - 0.5) * dt;
             for axis in 0..3 {
                 particle.velocity[axis] += wind[axis] * k * strength;
             }

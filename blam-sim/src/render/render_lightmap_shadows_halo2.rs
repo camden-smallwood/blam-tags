@@ -58,7 +58,7 @@
 use std::collections::HashMap;
 
 use crate::geometry::geometry_sampling::{object_struct, read_tag};
-use crate::objects::object_lights_halo2::rotate_euler;
+use crate::render::render_objects_static_lighting_halo2::rotate_euler;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{TagProvider, TagRef};

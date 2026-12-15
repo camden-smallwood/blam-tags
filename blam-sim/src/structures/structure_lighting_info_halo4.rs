@@ -12,7 +12,7 @@
 
 use blam_tags::TagStruct;
 
-use crate::objects::object_lights_halo2::mapping_function_bytes;
+use crate::render::render_objects_static_lighting_halo2::mapping_function_bytes;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap_halo4::SUN_ANALYTICAL_LIGHT;
 use crate::scenario::scenario_zone_state::Level;

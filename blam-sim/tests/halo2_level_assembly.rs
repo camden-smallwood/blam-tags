@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 
-use blam_sim::objects::object_lights_halo2::{Halo2LightingSource, Halo2ObjectLightmapMode, RaySample, halo2_sampling_load, sample_ray};
+use blam_sim::render::render_objects_static_lighting_halo2::{Halo2LightingSource, Halo2ObjectLightmapMode, RaySample, halo2_sampling_load, sample_ray};
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_level_assembly_halo2::{Halo2LevelAssembly, halo2_level_assembly};
 use blam_sim::scenario::scenario_structure_objects_halo2::{read_environment_objects_halo2, scenario_structure_objects_sync_halo2};

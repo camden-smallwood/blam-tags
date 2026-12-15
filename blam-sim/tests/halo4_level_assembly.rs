@@ -320,7 +320,7 @@ fn m60_peak_takes_the_nearest_centroid() {
 /// light with no reach and no cone.
 #[test]
 fn rattler_spot_reads_its_functions() {
-    use blam_sim::objects::object_lights_halo2::mapping_function_bytes;
+    use blam_sim::render::render_objects_static_lighting_halo2::mapping_function_bytes;
     use blam_sim::structures::structure_lighting_info_halo4::{halo4_function_bytes, halo4_lighting_info_read};
     use blam_sim::tag_files::TagProvider;
     let Some(mut kit) = kit() else {

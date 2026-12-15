@@ -1,5 +1,5 @@
 //! Per-thread counts of the preview's per-frame work, for the frame-cost
-//! harness ([`crate::app::model_preview::harness::frame_cost`]): how often a frame asks a function's value,
+//! harness (Baboon's `harness::frame_cost`): how often a frame asks a function's value,
 //! works out what each feature shows, looks up a child system's parent track
 //! or a particle's lifespan, finds an IK effector, or lays a pose edit over
 //! the skeleton. Test builds only; each site adds one with [`bump`]. Per

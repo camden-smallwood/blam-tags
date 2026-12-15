@@ -13,6 +13,7 @@ pub mod shield;
 pub use shield::*;
 pub mod evaluate;
 pub mod halo3;
+pub mod object_functions_halo1;
 pub use halo3::{DeviceRestValues, RestGame, halo3_rest_inputs, read_gen3_object_functions};
 #[cfg(any(test, feature = "test-support"))]
 pub use halo3::halo3_test_functions;

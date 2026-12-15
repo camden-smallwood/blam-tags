@@ -4,3 +4,4 @@
 pub mod bitmap_stored;
 pub mod bitmap_texels;
 pub mod bitmap_images;
+pub mod bitmap_group_halo1;

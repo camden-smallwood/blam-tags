@@ -1,0 +1,6 @@
+//! Render methods as descriptions (Ares `render_methods/`): what a shader or
+//! material tag asks for — its options, parameters, bitmaps and functions —
+//! resolved into data a renderer binds. Compiling passes is the renderer's
+//! (blam-render), never this crate's.
+
+pub mod render_method_options_halo1;

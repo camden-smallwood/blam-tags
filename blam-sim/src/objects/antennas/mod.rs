@@ -32,6 +32,7 @@ pub use spring::AntennaSpring;
 use spring::posed_marker;
 
 pub mod spring;
+pub mod antenna_halo1;
 
 /// The first sprite of an antenna vertex's sequence, as `antenna_new` and
 /// `get_vertex_scale_by_distance` size it.

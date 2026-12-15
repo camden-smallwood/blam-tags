@@ -17,7 +17,7 @@
 //!
 //! Kit 03a (`BLAM_TEST_H2EK`), BSP 1 (`earthcity_2`). Release only.
 
-use blam_sim::objects::object_lights_halo2::{
+use blam_sim::render::render_objects_static_lighting_halo2::{
     CHOCOLATE_MOUNTAIN_GROUP, Halo2LightingSource, Halo2ObjectLightmapMode, Halo2Radiosity, Halo2RenderLighting, chocolate_mountain_load, halo2_type_index,
     object_lighting_from_radiosity,
 };

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use blam_tags::TagStruct;
 
 use crate::tag_files::tag_loader::TagLoader;
-use crate::effects::halo1::options::FadeMode;
-use crate::effects::halo1::options::TransitionFunction;
-use crate::effects::halo1::transition::transition_evaluate;
+use crate::tag_files::tag_options_halo1::FadeMode;
+use crate::tag_files::tag_options_halo1::TransitionFunction;
+use crate::math::function_definitions_halo1::transition_evaluate;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
 use crate::bitmaps::bitmap_images::Image;
@@ -65,7 +65,7 @@ pub fn contrail_frames(
     let Ok(bitmap) = reader.load(&path, "bitmap", *b"bitm") else {
         return (Vec::new(), Vec::new());
     };
-    let sequences = crate::effects::halo1::contrails::sequence_ranges(&bitmap);
+    let sequences = crate::effects::contrails_halo1::sequence_ranges(&bitmap);
     let count = elements(bitmap.root(), "bitmaps").len();
     let images = (0..count)
         .map(|index| reader.decode_image(&path, SamplerKind::Texture2D, index).map(Arc::new))

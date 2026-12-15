@@ -101,7 +101,7 @@ pub fn read_environment_objects_halo2(root: &TagStruct<'_>) -> Vec<Halo2Environm
 }
 
 /// A quaternion's yaw, pitch and roll: the angles whose placement matrix
-/// (Sapien `0x5C3F60`, [`rotate_euler`](crate::objects::object_lights_halo2::rotate_euler):
+/// (Sapien `0x5C3F60`, [`rotate_euler`](crate::render::render_objects_static_lighting_halo2::rotate_euler):
 /// yaw about world Z, pitch about world Y, roll about world X) is the
 /// quaternion's rotation. With that matrix's forward `(cy·cp, ·, ·)`, left
 /// `(−sy·cp, ·, ·)` and up `(−sp, −cp·sr, cp·cr)`: pitch from up's x, roll
@@ -249,7 +249,7 @@ mod tests {
     /// identity and a quarter yaw below).
     #[test]
     fn quaternion_round_trips_through_the_placement_matrix() {
-        use crate::objects::object_lights_halo2::rotate_euler;
+        use crate::render::render_objects_static_lighting_halo2::rotate_euler;
         let (h, s) = (0.3f32, 0.5f32);
         let n = (h * h + s * s + 0.2 * 0.2 + 0.8 * 0.8f32).sqrt();
         let q = RealQuaternion { i: h / n, j: s / n, k: 0.2 / n, w: 0.8 / n };

@@ -2,7 +2,6 @@
 
 pub mod object_placement;
 pub mod object_definitions_reach;
-pub mod object_lights_halo2;
 pub mod object_change_colors_halo2;
 pub mod object_attachments_halo1;
 pub mod object_attachments_halo2;
@@ -20,3 +19,7 @@ pub mod attachment_markers_halo2;
 pub mod antennas;
 pub mod lights_halo2;
 pub mod cloth;
+pub mod object_markers_halo1;
+pub mod widgets_halo1;
+pub mod lights_halo1;
+pub mod flags_halo1;

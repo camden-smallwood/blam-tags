@@ -35,7 +35,7 @@ use std::time::Instant;
 use blam_tags::game::GameId;
 
 use crate::decorators::decorators_halo2::Halo2Decorators;
-use crate::objects::object_lights_halo2::{
+use crate::render::render_objects_static_lighting_halo2::{
     ChocolateMountain, Halo2ObjectLight, Halo2Sampling, chocolate_mountain_load, halo2_object_definitions_load, halo2_object_light, halo2_sampling_load, lightmaps_available,
     shader_diffuse_map,
 };

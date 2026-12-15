@@ -7,7 +7,7 @@
 //!
 //! Kit 03a (`BLAM_TEST_H2EK`), BSP 1 (`earthcity_2`). Release only.
 
-use blam_sim::objects::object_lights_halo2::Halo2ObjectLightmapMode;
+use blam_sim::render::render_objects_static_lighting_halo2::Halo2ObjectLightmapMode;
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_level_assembly_halo2::halo2_level_assembly;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
