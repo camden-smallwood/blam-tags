@@ -176,8 +176,8 @@ pub fn visit_tag_references(
 mod tests {
     use super::*;
 
-    fn dep(group: &[u8; 4], rel_path: &str) -> TagDependency {
-        TagDependency { group_tag: u32::from_be_bytes(*group), rel_path: rel_path.to_owned() }
+    fn dep(group: [u8; 4], rel_path: &str) -> TagDependency {
+        TagDependency { group_tag: u32::from_be_bytes(group), rel_path: rel_path.to_owned() }
     }
 
     /// Both sets agree: a reference spelled twice in different case is one
@@ -186,8 +186,8 @@ mod tests {
     #[test]
     fn both_link_sets_follow_each_change() {
         let mut deps = TagDependencies::default();
-        deps.set_tag_dependencies("b".into(), [dep(b"bitm", r"objects\Tex"), dep(b"bitm", r"objects\tex")]);
-        deps.set_tag_dependencies("a".into(), [dep(b"bitm", r"objects\tex"), dep(b"shad", r"a\s")]);
+        deps.set_tag_dependencies("b".into(), [dep(*b"bitm", r"objects\Tex"), dep(*b"bitm", r"objects\tex")]);
+        deps.set_tag_dependencies("a".into(), [dep(*b"bitm", r"objects\tex"), dep(*b"shad", r"a\s")]);
         deps.set_tag_dependencies("empty".into(), []);
         assert_eq!(deps.dependencies_of("b").len(), 1, "one link for two spellings");
         assert_eq!(deps.dependents_for(u32::from_be_bytes(*b"bitm"), r"OBJECTS\TEX"), ["a", "b"]);
@@ -195,7 +195,7 @@ mod tests {
         assert!(!deps.contains_tag("missing"));
         assert_eq!(deps.len(), 3);
 
-        deps.set_tag_dependencies("a".into(), [dep(b"shad", r"a\s")]);
+        deps.set_tag_dependencies("a".into(), [dep(*b"shad", r"a\s")]);
         assert_eq!(deps.dependents_for(u32::from_be_bytes(*b"bitm"), r"objects\tex"), ["b"]);
         deps.clear_tag("b");
         assert!(deps.dependents_for(u32::from_be_bytes(*b"bitm"), r"objects\tex").is_empty());
