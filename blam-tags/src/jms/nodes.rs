@@ -6,6 +6,7 @@ use crate::geometry::SCALE;
 use crate::math::{RealPoint3d, RealQuaternion};
 
 use super::{read_point_or_vec, JmsError, JmsFile, JmsNode};
+use crate::render_model::{RenderModel, RenderModelError};
 
 /// A node graph with more than one root, which gen3 tool refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +293,57 @@ impl JmsFile {
     }
 }
 
+/// A render model's bind pose as JMS nodes: read through the same
+/// [`RenderModel`] conversion as the loaded model, then composed to world
+/// space in JMS centimetres. This matters on Halo CE: a gbxmodel stores the
+/// inverse of each parent-relative bind rotation, and
+/// [`RenderModel::from_tag`] corrects that on-disk convention.
+pub fn render_model_skeleton(tag: &TagFile) -> Result<Vec<JmsNode>, RenderModelError> {
+    let model = RenderModel::from_tag(tag)?;
+    Ok(render_model_skeleton_nodes(&model))
+}
+
+/// [`render_model_skeleton`] of a render model already read: each node's
+/// default rotation and translation chained from its parent's, in
+/// centimetres.
+pub fn render_model_skeleton_nodes(model: &RenderModel) -> Vec<JmsNode> {
+    let mut world: Vec<JmsNode> = Vec::with_capacity(model.nodes.len());
+    for node in &model.nodes {
+        let local_rotation = node.default_rotation.normalized();
+        let local_translation = node.default_translation;
+        let (rotation, translation) = if node.parent_node >= 0
+            && let Some(parent) = world.get(node.parent_node as usize)
+        {
+            (
+                (parent.rotation * local_rotation).normalized(),
+                parent.translation
+                    + (parent.rotation
+                        * crate::math::RealVector3d {
+                            i: local_translation.x * 100.0,
+                            j: local_translation.y * 100.0,
+                            k: local_translation.z * 100.0,
+                        }),
+            )
+        } else {
+            (
+                local_rotation,
+                RealPoint3d {
+                    x: local_translation.x * 100.0,
+                    y: local_translation.y * 100.0,
+                    z: local_translation.z * 100.0,
+                },
+            )
+        };
+        world.push(JmsNode {
+            name: node.name.clone(),
+            parent: node.parent_node,
+            rotation,
+            translation,
+        });
+    }
+    world
+}
+
 #[cfg(test)]
 mod tests {
     use super::{single_root, JmsNode, TwoRoots};
@@ -315,5 +367,37 @@ mod tests {
         assert_eq!(refused, TwoRoots { first: "a".into(), second: "c".into() });
         assert_eq!(refused.to_string(), "node graph has two roots at 'a' and 'c'");
         assert!(single_root(&[node("a", -1), node("b", 2), node("c", 0)]).is_err());
+    }
+
+    /// The canonical (corrected) Halo CE rotation is kept as read, and the
+    /// translation is scaled to centimetres.
+    #[test]
+    fn a_render_model_skeleton_uses_the_canonical_render_model_pose() {
+        use super::{render_model_skeleton_nodes, RenderModel, RealPoint3d, RealQuaternion};
+        let mut model = RenderModel::default();
+        // This is the corrected rotation produced by the CE gbxmodel reader;
+        // the raw tag stores the conjugate (-i, -j, -k, w).
+        model.nodes.push(crate::render_model::Node {
+            name: "root".to_owned(),
+            parent_node: -1,
+            first_child_node: -1,
+            next_sibling_node: -1,
+            default_translation: RealPoint3d { x: 1.0, y: 2.0, z: 3.0 },
+            default_rotation: RealQuaternion { i: 0.70710677, j: 0.0, k: 0.0, w: 0.70710677 },
+            inverse_forward: Default::default(),
+            inverse_left: Default::default(),
+            inverse_up: Default::default(),
+            inverse_position: Default::default(),
+            inverse_scale: 1.0,
+            distance_from_parent: 0.0,
+        });
+
+        let nodes = render_model_skeleton_nodes(&model);
+        assert_eq!(nodes.len(), 1);
+        assert!((nodes[0].rotation.i - 0.70710677).abs() < 1.0e-5);
+        assert!((nodes[0].rotation.w - 0.70710677).abs() < 1.0e-5);
+        assert_eq!(nodes[0].translation.x, 100.0);
+        assert_eq!(nodes[0].translation.y, 200.0);
+        assert_eq!(nodes[0].translation.z, 300.0);
     }
 }

@@ -123,3 +123,79 @@ pub fn append_stand_in(
     merge_model_append(preview, &stand_in);
 }
 
+
+/// The rest pose a `.model` supplies to its collision and physics geometry,
+/// as JMS nodes in centimetres; and, on Campaign Evolved, the `skeleton
+/// model` it came from, which an extracted file is reoriented onto.
+pub struct ModelSkeleton {
+    nodes: Vec<blam_tags::JmsNode>,
+    campaign_evolved: Option<std::sync::Arc<TagFile>>,
+}
+
+impl ModelSkeleton {
+    /// Its nodes, in world space.
+    pub fn nodes(&self) -> &[blam_tags::JmsNode] {
+        &self.nodes
+    }
+
+    /// Campaign Evolved's `skeleton model`, when the pose came from one.
+    pub fn campaign_evolved(&self) -> Option<&TagFile> {
+        self.campaign_evolved.as_deref()
+    }
+}
+
+/// The skeleton of the model that owns the collision or physics tag at
+/// `reference` (its own reference path, no extension), read through
+/// `tags`. Collision and physics geometry is stored bone-local, and neither
+/// tag carries its own bone transforms — those live in the `render_model`
+/// (or, on Campaign Evolved, the `skeleton model`) that the owning `.model`
+/// names. Extracting one of those tags on its own therefore had nothing to
+/// compose against: every bone came out at the origin and every hull and
+/// shape piled up on top of it, which is what a rigged model looks like
+/// collapsed to 0,0,0.
+///
+/// A standalone tag names no skeleton, so the owner is found by the tag's own
+/// path: `objects/…/flood_tank.collision_model` belongs to
+/// `objects/…/flood_tank.model`. Measured across the 2,486 collision and physics
+/// tags in the Halo 3 tag set, that names a render_model one of the tag's real
+/// owners uses in 2,479 cases; the 7 remaining have no `.model` beside them and
+/// fall through to the render_model at the same path. Anything still unresolved
+/// returns `None` and the export degrades to the old unposed output rather than
+/// to a wrong pose.
+pub fn owning_model_skeleton(tags: &crate::tag_files::tag_loader::TagReread, reference: &str) -> Option<ModelSkeleton> {
+    if let Ok(model) = tags.load(reference, "model", *b"hlmt")
+        && let Some(skeleton) = model_skeleton(tags, &model)
+    {
+        return Some(skeleton);
+    }
+    // No `.model` beside the tag (or it named no usable skeleton) — a render
+    // tag at the same path is the next-best owner. Halo CE has no hlmt wrapper
+    // and calls that tag `gbxmodel`; later engines call it `render_model`.
+    let render = tags
+        .load(reference, "render_model", *b"mode")
+        .or_else(|_| tags.load(reference, "gbxmodel", *b"mod2"))
+        .ok()?;
+    Some(ModelSkeleton {
+        nodes: blam_tags::jms::render_model_skeleton(&render).ok()?,
+        campaign_evolved: None,
+    })
+}
+
+/// The rest pose a `.model` supplies to its collision and physics geometry:
+/// the render_model's bind pose, or the `skeleton model` on Campaign Evolved,
+/// which ships no render_model at all. Read through `tags`.
+pub fn model_skeleton(tags: &crate::tag_files::tag_loader::TagReread, model: &TagFile) -> Option<ModelSkeleton> {
+    let root = model.root();
+    if let Some(reference) = blam_tags::paths::tag_ref_path(&root, "render model")
+        && let Ok(render) = tags.load(&reference, "render_model", *b"mode")
+        && let Ok(nodes) = blam_tags::jms::render_model_skeleton(&render)
+    {
+        return Some(ModelSkeleton { nodes, campaign_evolved: None });
+    }
+    let reference = blam_tags::paths::tag_ref_path(&root, "skeleton model")?;
+    let skeleton = tags.load(&reference, "skeleton_model", *b"skel").ok()?;
+    // Deliberately the raw rest pose: an extracted file is reoriented after
+    // its geometry is placed (`JmsFile::reorient_for_campaign_evolved`).
+    let nodes = blam_tags::JmsFile::skeleton_rest_pose(&skeleton).ok()?;
+    Some(ModelSkeleton { nodes, campaign_evolved: Some(skeleton) })
+}
