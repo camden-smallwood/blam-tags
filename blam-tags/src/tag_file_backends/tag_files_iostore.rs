@@ -10,10 +10,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow};
 use walkdir::WalkDir;
 
-use crate::iostore::IoStoreArchive;
+use crate::iostore::{IoStoreArchive, parse_ublock_stem};
+use crate::text::TagNameIndex;
 use crate::{TagFile, format_group_tag};
 
-use super::{TagEntry, TagEntryLocation, TagSource};
+use super::{TagEntry, TagEntryLocation, TagSource, indexed_group_name};
 
 /// One mounted IoStore pack within a [`TagSource::IoStoreContainerSet`]. Carries
 /// provenance (`utoc_path`, `chunk_label`) so the write/repack path knows
@@ -617,6 +618,336 @@ pub fn chunk_number(utoc: &Path) -> u32 {
         .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
         .and_then(|s| s.parse().ok())
         .unwrap_or(u32::MAX)
+}
+
+
+/// The label a container's tags are known by: its `.utoc` file stem
+/// (`pakchunk240-WinGDK`), so a renamed mod or a renumbered chunk is another
+/// container.
+pub fn container_chunk_label(utoc: &Path) -> String {
+    utoc.file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("container")
+        .to_string()
+}
+
+/// One tag a container carries, named as a mount names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerTag {
+    pub group_tag: u32,
+    /// The group's name in the game's definitions, where they name it.
+    pub group_name: Option<Arc<str>>,
+    /// The tag's path ([`container_tag_path`]): below the `Tags/` root,
+    /// lower case, `\`-separated, without an extension.
+    pub logical_path: String,
+    /// The payload's path in the container, in its original case (container
+    /// reads are case-sensitive).
+    pub rel_path: String,
+}
+
+impl ContainerTag {
+    /// `{group:08x}:{logical path}`: what containers layer a tag by, and the
+    /// key of [`ContainerTagIndex`].
+    pub fn layer_key(&self) -> String {
+        format!("{:08x}:{}", self.group_tag, self.logical_path)
+    }
+}
+
+/// One container's tags and cooked packages.
+#[derive(Clone, Debug, Default)]
+pub struct ContainerContents {
+    /// Each cooked package's name and its path in the container.
+    pub packages: Vec<(String, String)>,
+    pub tags: Vec<ContainerTag>,
+}
+
+/// What `archive` carries: its cooked packages, and each `.ubulk` payload
+/// whose stem names a group `names` knows. The full mount and mounting one
+/// more container both read a container through here, so the two always list
+/// a container's tags alike.
+pub fn index_container(archive: &IoStoreArchive, names: &TagNameIndex) -> ContainerContents {
+    let packages = archive
+        .entries()
+        .iter()
+        .filter_map(|e| container_package_name(&e.path).map(|package| (package, e.path.clone())))
+        .collect();
+    let mut tags = Vec::new();
+    for e in archive.ublock_entries() {
+        let Some((tag_name, group_longname)) = parse_ublock_stem(&e.path) else {
+            continue;
+        };
+        // A known group long-name yields the FOURCC and also filters out
+        // non-tag `.ubulk` bulk data whose fake "group" isn't a real group.
+        let Some(group_tag) = names.group_tag_for(group_longname) else {
+            continue;
+        };
+        // Strip the `Tags/` root (that folder IS the Halo tags root, so the
+        // remainder is tag-reference-relative), then lowercase folders/name
+        // for consistency with lowercase tag references. `rel_path` keeps
+        // ORIGINAL case for the case-sensitive container read.
+        tags.push(ContainerTag {
+            group_tag,
+            group_name: indexed_group_name(names, group_tag),
+            logical_path: container_tag_path(&e.path, tag_name),
+            rel_path: e.path.clone(),
+        });
+    }
+    ContainerContents { packages, tags }
+}
+
+/// One tag of a mounted container set.
+#[derive(Clone)]
+pub struct MountedContainerTag {
+    /// The container that first mounted the tag (in mount order), and the tag
+    /// as that container names it: the tag's identity, which a later
+    /// container overriding it (a mod) does not change.
+    pub first_container: usize,
+    pub tag: ContainerTag,
+    /// Where the tag is read from: the last container in mount order that
+    /// carries it.
+    pub location: TagEntryLocation,
+}
+
+/// A mounted container set ([`TagSource::IoStoreContainerSet`]) and its tags,
+/// one per tag, in the order the mount first met them.
+pub struct MountedContainerSet {
+    pub source: TagSource,
+    pub tags: Vec<MountedContainerTag>,
+}
+
+/// Mounts the containers `utocs`, in that order (later packs win), as one
+/// set of Campaign Evolved tags under `root`, naming groups by `names`.
+///
+/// Every container is opened up front: a mod/override container addresses
+/// its chunks by id and ships no directory index, so naming its contents
+/// needs the containers it overrides, which may come later in the list (or,
+/// for a mod opened alone from the game's own `Paks`, the siblings there).
+/// A container that cannot be opened is skipped; one carrying neither tags
+/// nor cooked packages is not kept. Fails when no container could be opened,
+/// or none carries a tag.
+pub fn mount_container_set(root: PathBuf, utocs: Vec<PathBuf>, names: &TagNameIndex) -> Result<MountedContainerSet> {
+    let mut containers: Vec<MountedContainer> = Vec::new();
+    let mut tags: Vec<MountedContainerTag> = Vec::new();
+    // Layer by logical key; later packs (higher chunk) win.
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    // Same key → the payload the mount resolved it to, for reference lookups.
+    let mut index = ContainerTagIndex::default();
+    // Cooked package names over the same containers, for following UE imports.
+    let mut packages = ContainerPackageIndex::default();
+    // The same payloads as the game's own packs have them, mods excluded.
+    let mut shipped = ShippedTagIndex::default();
+    let mut opened_any = false;
+
+    let mut opened: Vec<(PathBuf, Option<IoStoreArchive>)> = Vec::new();
+    for utoc in utocs {
+        // Skip containers we can't parse (e.g. index-less globals).
+        if let Ok(archive) = IoStoreArchive::open(&utoc) {
+            opened.push((utoc, Some(archive)));
+        }
+    }
+    let needs_recovery = |slot: &Option<IoStoreArchive>| matches!(slot, Some(archive) if archive.entries().is_empty());
+    // Which of these are mods, decided before recovery fills in the missing
+    // names: shipping no directory index at all is the strongest signal there
+    // is, and it is gone the moment `recover_entries` runs.
+    let is_mod: Vec<bool> = opened
+        .iter()
+        .map(|(utoc, archive)| needs_recovery(archive) || !is_shipped_container_path(&root, utoc))
+        .collect();
+    // Naming an index-less container's chunks means resolving their ids against
+    // the containers it overrides. On the "open one chunk" path — a mod sitting
+    // in the game's own Paks folder — those aren't in the set, so pull the
+    // siblings in as references. They name chunks and contribute no tags.
+    let references: Vec<IoStoreArchive> = if opened.iter().any(|(_, a)| needs_recovery(a)) {
+        let mounted: Vec<PathBuf> = opened.iter().map(|(p, _)| p.clone()).collect();
+        sibling_reference_archives(&root, &mounted)
+    } else {
+        Vec::new()
+    };
+    for i in 0..opened.len() {
+        if !needs_recovery(&opened[i].1) {
+            continue;
+        }
+        // Lift the target out so the rest can be borrowed as its references.
+        let Some(mut archive) = opened[i].1.take() else {
+            continue;
+        };
+        let bases: Vec<&IoStoreArchive> = opened
+            .iter()
+            .filter_map(|(_, a)| a.as_ref())
+            .chain(references.iter())
+            .collect();
+        archive.recover_entries(&bases, None);
+        opened[i].1 = Some(archive);
+    }
+
+    for (position, (utoc, archive)) in opened.into_iter().enumerate() {
+        let Some(archive) = archive else { continue };
+        let is_mod = is_mod.get(position).copied().unwrap_or(false);
+        opened_any = true;
+        let container_index = containers.len();
+        let archive = Arc::new(archive);
+        // Packages are only committed once we know the container is kept —
+        // `container_index` is provisional until then, because packs that
+        // contribute neither tags nor packages are dropped and the next pack
+        // reuses the slot.
+        let ContainerContents { packages: pending_packages, tags: carried } = index_container(&archive, names);
+        let contributed = !carried.is_empty();
+
+        for tag in carried {
+            let layer_key = tag.layer_key();
+            // Later packs win.
+            index.insert(layer_key.clone(), container_index, tag.rel_path.clone());
+            // The shipped layer records only the game's own packs, so a mod
+            // taking over a tag leaves the base copy reachable.
+            if !is_mod {
+                shipped.insert(&tag.rel_path, container_index);
+            }
+            let location = TagEntryLocation::Container { container: container_index, rel_path: tag.rel_path.clone() };
+            match seen.get(&layer_key) {
+                // A later container overriding a tag is what a mod does. The
+                // tag keeps the identity it was first mounted under, as it
+                // does when a mod is mounted later
+                // ([`TagSource::mount_additional_container`]): only where it
+                // is read from changes.
+                Some(&existing) => {
+                    let mounted = &mut tags[existing];
+                    mounted.location = location;
+                    mounted.tag.group_name = tag.group_name;
+                }
+                None => {
+                    seen.insert(layer_key, tags.len());
+                    tags.push(MountedContainerTag { first_container: container_index, tag, location });
+                }
+            }
+        }
+
+        // Keep packs that contributed tags or cooked packages (drops empty
+        // stubs). A package-only container (audio or other assets, or a mod
+        // overriding only those) is how tags reach their `AkAudioEvent`s and
+        // other imports: dropped with its packages, those resolved to nothing.
+        if contributed || !pending_packages.is_empty() {
+            for (pkg, rel) in pending_packages {
+                packages.insert(pkg, container_index, rel);
+            }
+            containers.push(MountedContainer {
+                chunk_label: container_chunk_label(&utoc),
+                utoc_path: utoc,
+                is_mod,
+                archive,
+            });
+        }
+    }
+
+    if !opened_any {
+        anyhow::bail!("no readable IoStore containers found in {}", root.display());
+    }
+    // Containers that carry no tag (audio-only or Blueprint-only mods, or a
+    // non-Halo container) can leave nothing to browse.
+    if tags.is_empty() {
+        anyhow::bail!("no Halo tags found in {}", root.display());
+    }
+    Ok(MountedContainerSet {
+        source: TagSource::IoStoreContainerSet {
+            root,
+            containers,
+            index: Arc::new(index),
+            packages: Arc::new(packages),
+            shipped: Arc::new(shipped),
+        },
+        tags,
+    })
+}
+
+/// A container [`TagSource::mount_additional_container`] mounted: its index
+/// in the set and the tags it carries.
+#[derive(Clone, Debug)]
+pub struct AddedContainer {
+    pub container: usize,
+    pub tags: Vec<ContainerTag>,
+}
+
+impl TagSource {
+    /// Whether the container mounted at `container` sorts after `utoc` in the
+    /// mount order, and so keeps what both carry: the game, and a full mount,
+    /// read the tag from it.
+    pub fn container_outranks(&self, container: usize, utoc: &Path) -> bool {
+        let TagSource::IoStoreContainerSet { containers, .. } = self else {
+            return false;
+        };
+        containers.get(container).is_some_and(|mounted| {
+            crate::iostore::world::compare_mount_paths(&mounted.utoc_path, utoc) == std::cmp::Ordering::Greater
+        })
+    }
+
+    /// Mounts one more container into a mounted container set, with the
+    /// mount's layering rules: an override container ships no directory
+    /// index, so its paths are recovered against the containers already
+    /// mounted (and the siblings in `Paks`); it is a mod, so it wins
+    /// collisions with every container it sorts after
+    /// ([`Self::container_outranks`]) and adds nothing to the shipped index.
+    ///
+    /// `None` when the container is already mounted, or carries neither tags
+    /// nor cooked packages (it is then not kept). A container with packages
+    /// but no tags is kept, as the full mount keeps it. Fails for a source
+    /// that is not a container set, or a container that cannot be opened.
+    pub fn mount_additional_container(&mut self, utoc: &Path, names: &TagNameIndex) -> Result<Option<AddedContainer>> {
+        let TagSource::IoStoreContainerSet { root, containers, .. } = &*self else {
+            anyhow::bail!("not a Campaign Evolved container source");
+        };
+        if containers.iter().any(|mounted| paths_are_same_file(&mounted.utoc_path, utoc)) {
+            return Ok(None);
+        }
+        let container_index = containers.len();
+        let mut archive = IoStoreArchive::open(utoc)?;
+        // Decided before recovery fills in the missing names, exactly as the
+        // mount does: shipping no directory index at all is the strongest
+        // signal there is, and `recover_entries` erases it.
+        let is_mod = archive.entries().is_empty() || !is_shipped_container_path(root, utoc);
+        if archive.entries().is_empty() {
+            let mut mounted: Vec<PathBuf> = containers.iter().map(|mounted| mounted.utoc_path.clone()).collect();
+            mounted.push(utoc.to_path_buf());
+            let references = sibling_reference_archives(root, &mounted);
+            let bases: Vec<&IoStoreArchive> = containers
+                .iter()
+                .map(|c| c.archive.as_ref())
+                .chain(references.iter())
+                .collect();
+            archive.recover_entries(&bases, None);
+        }
+        let ContainerContents { packages: pending_packages, tags } = index_container(&archive, names);
+        // A container with cooked packages but no tags (audio or other
+        // assets, or a mod overriding only those) is still kept, exactly as
+        // the full mount keeps it: sounds and other imports resolve through
+        // its packages, and `containers[idx]` is how they are read.
+        if tags.is_empty() && pending_packages.is_empty() {
+            return Ok(None);
+        }
+        let outranked: Vec<bool> = (0..container_index).map(|existing| self.container_outranks(existing, utoc)).collect();
+        let outranks = |existing: usize| outranked.get(existing).copied().unwrap_or(false);
+        let TagSource::IoStoreContainerSet { containers, index, packages, .. } = self else {
+            unreachable!("checked above");
+        };
+        for tag in &tags {
+            let key = tag.layer_key();
+            let index = Arc::make_mut(index);
+            if !index.container_for(&key).is_some_and(outranks) {
+                index.insert(key, container_index, tag.rel_path.clone());
+            }
+        }
+        for (package, rel_path) in pending_packages {
+            Arc::make_mut(packages).insert_below(package, container_index, rel_path, outranks);
+        }
+        // Not added to the shipped index: a mod's copy of a tag is never what
+        // the game ships, and that distinction is what "what does this mod
+        // change?" is answered from.
+        containers.push(MountedContainer {
+            utoc_path: utoc.to_path_buf(),
+            chunk_label: container_chunk_label(utoc),
+            is_mod,
+            archive: Arc::new(archive),
+        });
+        Ok(Some(AddedContainer { container: container_index, tags }))
+    }
 }
 
 

@@ -43,7 +43,8 @@ sha1 = { version = "0.10", optional = true }
 # for the ported error handling; `byteorder` for the ported endian read/write
 # trait layer.
 anyhow = "1"
-walkdir = { version = "2", optional = true }
+# The loose-folder scan (`tag_file_backends::tag_files_scan`).
+walkdir = "2"
 byteorder = { version = "1", optional = true }
 # Pure-Rust, decode-only Zstd — decompresses `.usmap` mappings payloads (the
 # UE5 reflection schema needed to skip cooked objects' unversioned property
@@ -60,7 +61,7 @@ flate2 = "1"
 toml = "1"
 
 [features]
-halo5 = ["blam-tags-core/halo5", "dep:walkdir"]
+halo5 = ["blam-tags-core/halo5"]
 # Test scaffolding (`convert::test_support`) for downstream crates' tests;
 # enable it from `[dev-dependencies]` only.
 test-support = []
@@ -68,7 +69,7 @@ test-support = []
 # downstream crates' tests; enable it from `[dev-dependencies]` only.
 test-kits = ["blam-tags-core/test-kits"]
 audio = ["blam-tags-core/audio", "dep:lewton", "dep:log", "dep:opus", "dep:vorbis_rs"]
-iostore = ["blam-tags-core/iostore", "dep:walkdir", "dep:oozextract", "dep:half", "dep:memmap2", "dep:blake3", "dep:byteorder", "dep:sha1", "dep:ruzstd"]
+iostore = ["blam-tags-core/iostore", "dep:oozextract", "dep:half", "dep:memmap2", "dep:blake3", "dep:byteorder", "dep:sha1", "dep:ruzstd"]
 
 
 

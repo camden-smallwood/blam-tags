@@ -26,6 +26,7 @@ use crate::text::TagNameIndex;
 use crate::TagFile;
 
 pub mod single_tag_file_backend;
+pub mod tag_files_scan;
 #[cfg(feature = "iostore")]
 pub mod tag_files_iostore;
 
