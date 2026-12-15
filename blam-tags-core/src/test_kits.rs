@@ -63,6 +63,37 @@ pub fn definition(relative: &str) -> PathBuf {
     definitions_root().join(relative)
 }
 
+/// A kit-gated test's skip when `path` is missing: panics when `var` is set,
+/// because a missing file under a kit (or install) that is there means the
+/// test's path resolution broke, and a skip would make the test vacuous.
+pub fn skip_missing(var: &str, path: &Path) {
+    assert!(
+        std::env::var_os(var).is_none(),
+        "{var} is set but {} is missing",
+        path.display()
+    );
+    eprintln!("skip: {} missing (set {var})", path.display());
+}
+
+/// A path under the system temp directory that no other test, in this run or
+/// a parallel one, will be handed. Not created.
+pub fn unique_temp_path(name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("blam-{name}-{}-{nanos}-{serial}", std::process::id()))
+}
+
+/// [`unique_temp_path`], created as an empty directory.
+pub fn unique_temp_dir(name: &str) -> PathBuf {
+    let dir = unique_temp_path(name);
+    std::fs::create_dir_all(&dir).expect("create a temporary test directory");
+    dir
+}
+
 /// A scratch folder under the system temp folder, removed when dropped, so a
 /// test that fails partway does not leave its files behind.
 pub struct TempDir(PathBuf);
