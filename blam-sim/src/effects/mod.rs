@@ -7,6 +7,7 @@ pub mod effects;
 pub mod particles;
 pub mod cheap_particles_reach;
 pub mod light_volumes;
+pub mod tracers_halo4;
 pub mod strips;
 pub mod lens_flares;
 pub mod lens_flares_gen3;
