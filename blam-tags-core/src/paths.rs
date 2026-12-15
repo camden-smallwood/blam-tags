@@ -109,6 +109,11 @@ pub fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Optio
         .map(|_| &value[prefix.len()..])
 }
 
+/// A tag path's last segment: `objects\\props\\crate` is `crate`.
+pub fn name(path: &str) -> &str {
+    path.rsplit_once(SEPARATOR).map_or(path, |(_, name)| name)
+}
+
 /// `name` inside the folder `parent`; an empty `parent` is the top of the
 /// tags folder.
 pub fn join(parent: &str, name: &str) -> String {

@@ -7,10 +7,39 @@ use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::models::render_models::expand_preview_bounds_local;
 use crate::objects::object_markers::{MarkerFrame, own_marker_frame_on};
 use crate::tag_files::object_load::load_cx::LoadCx;
+use crate::game::game_rules::LoadRules;
+use crate::models::render_models_merge::{AttachedVariant, merge_attached};
+use crate::objects::object_functions::{change_colors_for, read_change_colors};
+use crate::animations::animation_ik::weapon::attached_marker_frame;
+use crate::tag_files::tag_fields::{elements, has_flag};
 use crate::tag_files::tag_loader::TagLoader;
 use blam_tags::TagFile;
 use std::borrow::Borrow;
 use std::sync::Arc;
+
+/// What an object's load reads through: the load's [`TagLoader`], the kit's
+/// game's load rules, and the per-game readers of what an attached object
+/// brings, which the host dispatches by game while some games' readers are
+/// still its own (Halo 3's and ODST's are [`read_h3_attached_features`](crate::objects::object_attachments::read_h3_attached_features)).
+pub trait ObjectReader: Borrow<TagLoader> {
+    /// The kit's game's load rules.
+    fn load_rules(&self) -> &LoadRules;
+
+    /// An attached object's own features (`cx.object`, merged as
+    /// `attached`), by its game's readers.
+    fn read_attached_features<F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize)>(
+        cx: &LoadCx<'_, F, Self>,
+        attached: &LoadedRenderModel,
+        preview: &mut LoadedRenderModel,
+    );
+
+    /// What a unit's `extension of parent` weapon, `cx`'s object, plays at the
+    /// unit's markers, by the weapon's own generation.
+    fn read_extension_weapon_features<F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize)>(
+        cx: &LoadCx<'_, F, Self>,
+        preview: &mut LoadedRenderModel,
+    );
+}
 
 /// Where an opened object's own markers are placed: on their nodes' binds.
 pub type OwnMarkerFrame<'a> = &'a dyn Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize);
@@ -92,4 +121,123 @@ pub fn read_h3_object_features<R>(
         expand_preview_bounds_local(&mut preview.bounds_min, &mut preview.bounds_max, corner);
     }
     preview.h3.leaves = leaves.into_iter().map(Arc::new).collect();
+}
+
+/// The tags of an object attached to another: the object's own, its
+/// model's (built into the attached preview), the variant it is made as, and
+/// the name its features take.
+#[derive(Clone, Copy)]
+pub struct AttachedTags<'a> {
+    pub object: &'a TagFile,
+    pub model: &'a TagFile,
+    pub variant: &'a str,
+    pub name: &'a str,
+}
+
+/// An attached object's lights and flares, then its geometry, into `preview`.
+/// `tags.model` is the object's, built into `attached`, made as
+/// `tags.variant`.
+pub fn fold_attached<R: ObjectReader + ?Sized>(
+    reader: &R,
+    tags: AttachedTags<'_>,
+    attached: LoadedRenderModel,
+    parent: MarkerFrame,
+    child: MarkerFrame,
+    owner: u8,
+    preview: &mut LoadedRenderModel,
+) -> Option<AttachedObject> {
+    let AttachedTags {
+        object,
+        model,
+        variant,
+        name,
+    } = tags;
+    let frame = |marker: &RenderModelPreviewMarker| {
+        (
+            attached_marker_frame(marker, &parent, &child),
+            parent.node.max(0) as usize,
+        )
+    };
+    let cx = LoadCx {
+        reader,
+        object,
+        owner,
+        markers: &attached.markers,
+        frame: &frame,
+        name: Some(name),
+    };
+    R::read_attached_features(&cx, &attached, preview);
+    let takes_all = reader.load_rules().none_instance_takes_all;
+    let chosen = AttachedVariant::read(model, variant, &attached.instances.names, takes_all);
+    merge_attached(preview, attached, parent, child, owner, name, Some(&chosen));
+    // Its functions and change colors are Game Shaders' alone
+    // ([`TagLoader::game_shaders`]): without, it has none, as the opened
+    // object has none.
+    if !Borrow::<TagLoader>::borrow(reader).game_shaders() {
+        return Some(AttachedObject {
+            owner,
+            functions: Default::default(),
+            change_colors: change_colors_for(&Default::default(), variant),
+        });
+    }
+    // Its geometry is already merged and drawn, so functions that do not
+    // read leave it with none rather than calling it unattached.
+    let functions =
+        crate::objects::object_functions::read_object_functions(object, Some(model)).unwrap_or_default();
+    // `object_set_initial_change_colors`: each object its own, from its own tag.
+    let change_colors = change_colors_for(&read_change_colors(object), variant);
+    Some(AttachedObject {
+        owner,
+        functions,
+        change_colors,
+    })
+}
+
+/// A unit's own `weapons` that are an `extension of parent` (vehicle and
+/// turret guns): they have no model, and the marker lookup (H2 `sub_86F5B0`,
+/// H3 `sub_180343CCC`, ODST `sub_140ABC7F0`) hands theirs to the unit, so
+/// their effects play at the unit's markers. On a child object they take its
+/// name, as its own effects do.
+pub fn read_extension_weapons<
+    F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
+    R: ObjectReader + ?Sized,
+>(
+    cx: &LoadCx<'_, F, R>,
+    preview: &mut LoadedRenderModel,
+) {
+    let LoadCx { reader, object, .. } = *cx;
+    let reader: &TagLoader = reader.borrow();
+    let Some(holder) = crate::tag_files::tag_fields::object_block(object, "weapons") else {
+        return;
+    };
+    for entry in elements(holder, "weapons") {
+        let Some(path) = entry
+            .read_tag_ref_path("weapon")
+            .filter(|path| !path.is_empty())
+        else {
+            continue;
+        };
+        let Ok(weapon) = reader.load(&path, "weapon", *b"weap") else {
+            continue;
+        };
+        let object = crate::tag_files::tag_fields::object_block(&weapon, "bounding radius");
+        if !object.is_some_and(|object| has_flag(object, "flags", "extension of parent")) {
+            continue;
+        }
+        let weapon_cx = LoadCx {
+            object: &weapon,
+            ..*cx
+        };
+        R::read_extension_weapon_features(&weapon_cx, preview);
+    }
+}
+
+/// An object attached to the opened one, in any game from Halo 2 on: a held
+/// weapon, or what one of its variants attaches.
+#[derive(Debug, Clone)]
+pub struct AttachedObject {
+    /// What its materials carry as `object`.
+    pub owner: u8,
+    pub functions: crate::objects::object_functions::ObjectFunctions,
+    pub change_colors: [[f32; 3]; 4],
 }

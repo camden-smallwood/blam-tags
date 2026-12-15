@@ -320,6 +320,21 @@ pub fn object_struct(tag: &TagFile) -> Option<blam_tags::TagStruct<'_>> {
     OBJECT_PARENTS.iter().find_map(|parent| root.descend(parent))
 }
 
+/// The variant an object starts in, when it names one (its `default model
+/// variant`).
+pub fn object_default_variant(tag: &TagFile) -> Option<String> {
+    let root = tag.root();
+    OBJECT_PARENTS.iter().find_map(|parent| {
+        let field = root.field_path(&format!("{parent}/default model variant"))?;
+        match field.value()? {
+            blam_tags::TagFieldData::StringId(id) | blam_tags::TagFieldData::OldStringId(id) if !id.string.is_empty() => {
+                Some(id.string)
+            }
+            _ => None,
+        }
+    })
+}
+
 /// An object tag's own reference (Halo CE's `model`, `animation graph`,
 /// `collision model`, …; a `.model` after that). A child group opens with its parent's struct, so
 /// the object fields sit under `unit/object`, `item/object`, `device/object`

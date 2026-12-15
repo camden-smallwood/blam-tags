@@ -683,6 +683,200 @@ pub fn default_permutation_of(region: &RenderModelPreviewRegion) -> &str {
         .map_or("", String::as_str)
 }
 
+// A model variant's child objects, `model_variant_create_children`'s list,
+// attached at their markers, and the variant an object is made as.
+
+use crate::objects::objects::{AttachedObject, AttachedTags, ObjectReader, fold_attached};
+use crate::tag_files::tag_loader::TagLoader;
+use crate::tag_files::tag_fields::{elements, holder_of};
+use crate::objects::object_markers::MarkerFrame;
+use std::sync::Arc;
+
+/// The first owner a variant's child object takes, after the two hands.
+const FIRST_CHILD_OWNER: u8 = 3;
+
+/// One entry of a variant's `objects`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VariantObject {
+    parent_marker: String,
+    child_marker: String,
+    child_variant: String,
+    group: u32,
+    path: String,
+}
+
+/// Each variant's `objects`, `model_variant_create_children`'s list.
+fn variant_objects(model: &TagFile) -> Vec<Vec<VariantObject>> {
+    let name = |entry: TagStruct<'_>, field: &str| entry.read_string_id(field).unwrap_or_default();
+    elements(model.root(), "variants")
+        .iter()
+        .map(|variant| {
+            let read = |entry: &TagStruct<'_>| {
+                let (group, path) = entry.read_tag_ref_with_group("child object")?;
+                (!path.is_empty()).then(|| VariantObject {
+                    parent_marker: name(*entry, "parent marker"),
+                    child_marker: name(*entry, "child marker"),
+                    child_variant: name(*entry, "child variant name"),
+                    group,
+                    path,
+                })
+            };
+            elements(*variant, "objects")
+                .iter()
+                .filter_map(read)
+                .collect()
+        })
+        .collect()
+}
+
+/// A child object's `.model`, and its variant by name, else its own default.
+fn child_model<R: ObjectReader + ?Sized>(
+    reader: &R,
+    entry: &VariantObject,
+) -> Option<(Arc<TagFile>, Arc<TagFile>, Option<ModelVariant>)> {
+    let extension = blam_tags::paths::group_tag_to_extension(entry.group)?;
+    let loader: &TagLoader = reader.borrow();
+    let object = loader
+        .load(&entry.path, extension, entry.group.to_be_bytes())
+        .ok()?;
+    let model = holder_of(object.root(), "model")?.read_tag_ref_path("model")?;
+    let model = loader.load(&model, "model", *b"hlmt").ok()?;
+    let chosen = object_variant(&object, &model, &entry.child_variant);
+    Some((object, model, chosen))
+}
+
+/// The variant of `model` an object is made as: `wanted`, or with none the
+/// object's default, falling back to `default` and then the first.
+pub fn object_variant(
+    object: &TagFile,
+    model: &TagFile,
+    wanted: &str,
+) -> Option<ModelVariant> {
+    let variants = read_model_variants(model);
+    let wanted = match wanted {
+        "" => crate::tag_files::tag_fields::object_default_variant(object).unwrap_or_default(),
+        name => name.to_owned(),
+    };
+    let chosen = variants.iter().find(|variant| variant.name == wanted);
+    let chosen = chosen
+        .or(variants.iter().find(|variant| variant.name == "default"))
+        .or(variants.first());
+    chosen.cloned()
+}
+
+/// The variant a placed object is made as, by index into `variants`, as
+/// Halo 2 MCC Sapien picks it: the placement's name, else the object's
+/// `default model variant` (`0x9C76D0`); a name finds its variant or none
+/// ("unknown variant name"), and no name at all is the first variant, or
+/// none when the model has no variants (`model_find_variant`, `0x61E300`:
+/// `(count > 0) - 1`). Letter case is ignored, as names are string ids.
+/// Halo 3 is the same (Ares `object_lookup_variant_index_from_name`,
+/// `model_find_variant_by_name`); Reach and Halo 4 retry the object's
+/// default for an unknown name, which their level objects do themselves
+/// (`Halo3ObjectDefinition::variant_index`), not through this.
+pub fn placed_variant_index(variants: &[ModelVariant], wanted: &str, object_default: Option<&str>) -> Option<usize> {
+    let name = Some(wanted).filter(|name| !name.is_empty()).or(object_default.filter(|name| !name.is_empty()));
+    match name {
+        Some(name) => variants.iter().position(|variant| variant.name.eq_ignore_ascii_case(name)),
+        None => (!variants.is_empty()).then_some(0),
+    }
+}
+
+/// What a `.model`'s variants attach, such as the warthog's turret. With
+/// `only` (a placed object's variant, [`placed_variant_index`]) that
+/// variant's alone, as the game creates only the chosen variant's children
+/// (`model_variant_create_children`; H2-HOLO: 05a's `holo_gen_static`, made
+/// as `default`, gained the `texture_camera` variant's `holo_cam`). With
+/// none, every one goes in once, drawn only under the variants that name it
+/// (the object view's variant picker).
+pub fn attach_variant_objects<R: ObjectReader + ?Sized>(
+    reader: &R,
+    model: &TagFile,
+    variants: &mut [ModelVariant],
+    preview: &mut LoadedRenderModel,
+    only: Option<Option<usize>>,
+) -> Vec<AttachedObject> {
+    let loader: &TagLoader = reader.borrow();
+    let mut per_variant = variant_objects(model);
+    if let Some(chosen) = only {
+        for (index, listed) in per_variant.iter_mut().enumerate() {
+            if Some(index) != chosen {
+                listed.clear();
+            }
+        }
+    }
+    let mut objects: Vec<VariantObject> = Vec::new();
+    for entry in per_variant.iter().flatten() {
+        if !objects.contains(entry) {
+            objects.push(entry.clone());
+        }
+    }
+    let mut attached_objects = Vec::new();
+    let mut names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (index, entry) in objects.iter().enumerate() {
+        let Ok(owner) = u8::try_from(index + usize::from(FIRST_CHILD_OWNER)) else {
+            break;
+        };
+        let Some((object, child_tag, chosen)) = child_model(reader, entry) else {
+            continue;
+        };
+        let render = child_tag.root().read_tag_ref_path("render model");
+        let render = render.and_then(|path| loader.load(&path, "render_model", *b"mode").ok());
+        let Some(attached) =
+            render.and_then(|render| crate::models::render_models::render_model_geometry(&render, loader.game()).ok())
+        else {
+            continue;
+        };
+        let parent = MarkerFrame::find(&preview.markers, &entry.parent_marker);
+        let child = MarkerFrame::find(&attached.markers, &entry.child_marker);
+        // Two children of one name (a tag on two markers, or two tags in
+        // different folders) keep their regions and effects apart.
+        let base = blam_tags::paths::name(&entry.path);
+        let seen = names.entry(base.to_owned()).or_insert(0);
+        *seen += 1;
+        let name = if *seen == 1 {
+            base.to_owned()
+        } else {
+            format!("{base} {seen}")
+        };
+        let choices: Vec<(String, String)> = attached
+            .regions
+            .iter()
+            .map(|region| {
+                let named = chosen
+                    .as_ref()
+                    .and_then(|variant| variant.regions.get(&region.name));
+                let permutation = named
+                    .cloned()
+                    .or_else(|| region.permutations.first().cloned());
+                (
+                    format!("{name}: {}", region.name),
+                    permutation.unwrap_or_default(),
+                )
+            })
+            .collect();
+        let variant = chosen.as_ref().map_or("", |variant| variant.name.as_str());
+        let tags = AttachedTags {
+            object: &object,
+            model: &child_tag,
+            variant,
+            name: &name,
+        };
+        let folded = fold_attached(reader, tags, attached, parent, child, owner, preview);
+        attached_objects.extend(folded);
+        for (region, permutation) in choices {
+            // With no variant chosen, no child shows.
+            preview.instances.empty_regions.insert(region.clone());
+            for (variant, listed) in variants.iter_mut().zip(&per_variant) {
+                if listed.contains(entry) {
+                    variant.regions.insert(region.clone(), permutation.clone());
+                }
+            }
+        }
+    }
+    attached_objects
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
