@@ -7,6 +7,14 @@ use std::sync::Arc;
 use blam_tags::bitmap::{BitmapCurve, BitmapFormat};
 use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
 use blam_tags::game::GameId;
+use blam_tags::TagFile;
+use blam_tags::bitmap::SamplerKind;
+use crate::bitmaps::bitmap_stored::{
+    bitmap_stored_levels, forget_stored_blocks, register_flat_blocks, register_flat_levels, register_stored_blocks,
+    register_whole_levels, stored_blocks_of, stored_levels,
+};
+use crate::tag_files::tag_fields::elements;
+use crate::tag_files::tag_loader::TagLoader;
 
 /// A gen3 pass's map: the decode, what its texels mean, and its stored
 /// levels.
@@ -425,3 +433,425 @@ mod lod_bias_tests {
         assert_eq!(LodBias { mode: 0, by_height: true }.at(4320), 2.0, "clamped at 0");
     }
 }
+
+/// Longest edge a decode for a pass is made at.
+///
+/// Shipped base maps are commonly 2048², and a model carries one per slot per
+/// material. A view draws at a few hundred points, so the full mip costs
+/// GPU memory and decode time for detail no one can see.
+pub const MAX_TEXTURE_EDGE: u32 = 1024;
+
+/// Levels past the top, as the tag stores them (MIP-RULE: the game uploads
+/// these and generates none, `materials::bitmap_stored_levels`): the ones
+/// `decode_image` registered for a flat, read here for a cube or volume.
+/// Always known: none for a bitmap built without mips, and a flat decoded
+/// below its tag's size (above `MAX_TEXTURE_EDGE`) continues from its level
+/// where before it fell back to a generated chain, as a volume did.
+fn gen3_stored_mips(loader: &TagLoader, path: &str, tag: &TagFile, index: usize, image: &Image) -> Arc<[Image]> {
+    stored_levels(image)
+        .unwrap_or_else(|| bitmap_stored_levels_lazy(loader, path, tag, index, image))
+}
+
+/// What an `a8` texel samples as: MCC's Halo 3 (`halo3.dll` 0x180801D30) and
+/// Reach (`haloreach.dll` 0x180A32D70) upload it as `DXGI_FORMAT_A8_UNORM`,
+/// which reads black with its alpha. Reach's `color_black` change-color map is
+/// one, and two_change_color reads its red and green.
+#[allow(clippy::explicit_auto_deref, reason = "`Arc::make_mut` is generic: the `**` reaches the `Vec` inside the `Texels`, which auto-deref does not")]
+fn alpha_only(image: &mut Image) {
+    let blacken = |rgba: &mut Vec<u8>| {
+        rgba.as_chunks_mut::<4>().0.iter_mut()
+            .for_each(|texel| texel[..3].fill(0))
+    };
+    match image {
+        Image::Flat(flat) => blacken(&mut **std::sync::Arc::make_mut(&mut flat.rgba)),
+        Image::Cube { faces, .. } => faces.iter_mut().for_each(|face| blacken(&mut **std::sync::Arc::make_mut(face))),
+        Image::Volume { rgba, .. } => blacken(&mut **std::sync::Arc::make_mut(rgba)),
+    }
+}
+
+/// What an R8_UNORM texel samples as: (r, 0, 0, 1).
+#[allow(clippy::explicit_auto_deref, reason = "`Arc::make_mut` is generic: the `**` reaches the `Vec` inside the `Texels`, which auto-deref does not")]
+fn red_only(image: &mut Image) {
+    let keep_red = |rgba: &mut Vec<u8>| {
+        rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|texel| {
+            texel[1] = 0;
+            texel[2] = 0;
+            texel[3] = 255;
+        })
+    };
+    match image {
+        Image::Flat(flat) => keep_red(&mut **std::sync::Arc::make_mut(&mut flat.rgba)),
+        Image::Cube { faces, .. } => faces.iter_mut().for_each(|face| keep_red(&mut **std::sync::Arc::make_mut(face))),
+        Image::Volume { rgba, .. } => keep_red(&mut **std::sync::Arc::make_mut(rgba)),
+    }
+}
+
+/// Image `index` of the bitmap at `path` for a pass, what its texels mean,
+/// and its stored mips: decoded once per load, however many materials,
+/// flares or volumes ask for it (`TagReader::gen3_bitmap`).
+pub fn read_gen3_bitmap(
+    loader: &TagLoader,
+    path: &str,
+    index: i16,
+    kind: SamplerKind,
+) -> Option<Gen3Bitmap> {
+    loader.gen3_bitmap(path, index, kind as usize, || {
+        decode_gen3_bitmap(loader, path, index, kind)
+    })
+}
+
+fn decode_gen3_bitmap(
+    loader: &TagLoader,
+    path: &str,
+    index: i16,
+    kind: SamplerKind,
+) -> Option<Gen3Bitmap> {
+    let tag = loader.load(path, "bitmap", *b"bitm").ok();
+    // `render_method_submit`: an index past the last image takes the last.
+    let images = tag
+        .as_ref()
+        .map_or(1, |tag| elements(tag.root(), "bitmaps*").len());
+    let index = (index.max(0) as usize).min(images.saturating_sub(1)) as i16;
+    let image = decode_image(loader, path, kind, index as usize);
+    image.map(|mut image| {
+        // `c_rasterizer_texture_ref::allocate`: xRGB and sRGB curves.
+        let stored = tag.as_ref().and_then(|tag| {
+            let bitmap = blam_tags::bitmap::Bitmap::new(tag).ok()?;
+            let image = bitmap.image(index.max(0) as usize)?;
+            Some((image.curve(), image.format().ok()))
+        });
+        let curve = stored.map_or(BitmapCurve::Unknown, |(curve, _)| curve);
+        let format = stored.and_then(|(_, format)| format);
+        let own_texels = loader.rules().bitmap_texels;
+        let texels = format.map_or(ImageTexels::Linear, |format| {
+            if let Some(texels) = own_texels {
+                return texels(format, curve);
+            }
+            let srgb = match curve {
+                BitmapCurve::Unknown => format.is_default_srgb(),
+                curve => matches!(curve, BitmapCurve::XrgbGamma2 | BitmapCurve::Srgb),
+            };
+            ImageTexels::of(format, srgb)
+        });
+        let mut mips: Option<Vec<Image>> = tag
+            .as_ref()
+            .map(|tag| gen3_stored_mips(loader, path, tag, index.max(0) as usize, &image).to_vec());
+        let alpha = format == Some(blam_tags::bitmap::BitmapFormat::A8);
+        let red = loader.rules().luminance_as_red
+            && matches!(
+                format,
+                Some(blam_tags::bitmap::BitmapFormat::Y8 | blam_tags::bitmap::BitmapFormat::Ay8)
+            );
+        if alpha {
+            std::iter::once(&mut image)
+                .chain(mips.iter_mut().flatten())
+                .for_each(alpha_only);
+        }
+        if red {
+            std::iter::once(&mut image)
+                .chain(mips.iter_mut().flatten())
+                .for_each(red_only);
+        }
+        let mips: Option<Arc<[Image]>> = mips.map(Arc::from);
+        let image = Arc::new(image);
+        // The bitmap's blocks as stored, at its own size with every level,
+        // for a renderer that uploads them as the game does (H4-WARTHOG). A
+        // recolored decode has no stored twin.
+        // `decode_image` registered the classic (linear) reading of a flat;
+        // this decode's texels replace it, or drop it where recolored.
+        match tag.as_ref().filter(|_| !alpha && !red).and_then(|tag| stored_blocks_of(loader, path, tag, index.max(0) as usize, texels)) {
+            Some(blocks) => register_stored_blocks(&image, Arc::new(blocks)),
+            None => forget_stored_blocks(&image),
+        }
+        // Recolored texels are a new decode, and a cube's or volume's levels
+        // `decode_image` could not register: its own levels go with it, for
+        // a path that takes the image without them (`stored_levels`).
+        if (alpha || red || !matches!(*image, Image::Flat(_)))
+            && let Some(mips) = &mips
+        {
+            match &*image {
+                Image::Flat(flat) => register_flat_levels(&flat.rgba, Arc::clone(mips)),
+                _ => register_whole_levels(&image, Arc::clone(mips)),
+            }
+        }
+        (image, texels, mips)
+    })
+}
+
+
+/// Image `index` of the bitmap `tag` at `path` as `decode_thumbnail` would
+/// decode it within `MAX_TEXTURE_EDGE`, its size worked out from the tag and
+/// its texels decoded (from the tags again) only when first read.
+pub fn lazy_thumbnail(
+    loader: &TagLoader,
+    path: &str,
+    tag: &blam_tags::TagFile,
+    index: usize,
+) -> Option<(Arc<crate::bitmaps::bitmap_texels::Texels>, usize, usize)> {
+    let bitmap = blam_tags::bitmap::Bitmap::new(tag).ok()?;
+    let count = bitmap.len();
+    if count == 0 {
+        return None;
+    }
+    let index = index.min(count - 1);
+    let image = bitmap.image(index)?;
+    image.format().ok()?;
+    let (base_width, base_height) = (image.width(), image.height());
+    if base_width == 0 || base_height == 0 {
+        return None;
+    }
+    let level = blam_tags::bitmap::level::smallest_mip_covering(base_width, base_height, (image.mipmap_levels() as usize).max(1), MAX_TEXTURE_EDGE) as u32;
+    let (w, h) = ((base_width >> level).max(1) as usize, (base_height >> level).max(1) as usize);
+    // `downscale_rgba`'s size for a level still above the edge.
+    let (width, height) = if w.max(h) <= MAX_TEXTURE_EDGE as usize {
+        (w, h)
+    } else {
+        let scale = (MAX_TEXTURE_EDGE as f32 / w.max(h) as f32).min(1.0);
+        (((w as f32 * scale).round() as usize).max(1), ((h as f32 * scale).round() as usize).max(1))
+    };
+    let (reread, path) = (loader.reread(), path.to_owned());
+    let texels = crate::bitmaps::bitmap_texels::Texels::lazy(width, height, move || {
+        reread.load(&path, "bitmap", *b"bitm")
+            .ok()
+            .and_then(|tag| blam_tags::bitmap::level::decode_thumbnail(&tag, index, MAX_TEXTURE_EDGE).ok())
+            .filter(|decoded| decoded.width == width && decoded.height == height)
+            .map(|decoded| decoded.rgba)
+            .unwrap_or_default()
+    });
+    Some((Arc::new(texels), width, height))
+}
+
+/// [`bitmap_stored_levels`] for a flat at `width × height`, each level's
+/// texels decoded (from the tags again) only when read.
+fn lazy_stored_levels(loader: &TagLoader, path: &str, tag: &blam_tags::TagFile, index: usize, width: usize, height: usize) -> Arc<[Image]> {
+    let Some(stored) = blam_tags::bitmap::Bitmap::new(tag).ok().and_then(|bitmap| {
+        let image = bitmap.image(index)?;
+        (!image.is_cube() && !image.is_volume() && !image.is_array()).then(|| (image.width(), image.height(), image.mipmap_levels().max(1)))
+    }) else {
+        return Arc::from(Vec::new());
+    };
+    let (base_width, base_height, levels) = stored;
+    let side = |size: u32, level: u32| (size >> level).max(1) as usize;
+    let Some(first) = (0..levels).find(|&level| side(base_width, level) == width && side(base_height, level) == height) else {
+        return Arc::from(Vec::new());
+    };
+    (first + 1..levels)
+        .map(|level| {
+            let (w, h) = (side(base_width, level), side(base_height, level));
+            let (reread, path) = (loader.reread(), path.to_owned());
+            let texels = crate::bitmaps::bitmap_texels::Texels::lazy(w, h, move || {
+                reread.load(&path, "bitmap", *b"bitm")
+                    .ok()
+                    .and_then(|tag| blam_tags::bitmap::level::decoded_bitmap_level(&tag, index, level as usize).ok())
+                    .filter(|data| data.width as usize == w && data.height as usize == h)
+                    .map(|data| data.rgba)
+                    .unwrap_or_default()
+            });
+            Image::Flat(TextureImage { rgba: Arc::new(texels), width: w, height: h, repeat_x: true, repeat_y: true, scale: [1.0, 1.0] })
+        })
+        .collect()
+}
+
+/// Decode a map in the shape its sampler asks for.
+pub fn decode_image(
+    loader: &TagLoader,
+    path: &str,
+    kind: SamplerKind,
+    index: usize,
+) -> Option<Image> {
+    let tag = loader.load(path, "bitmap", *b"bitm").ok()?;
+    if kind == SamplerKind::Texture2D {
+        // Decoded only when a CPU reader asks (`Texels`): a map the GPU takes
+        // as its stored blocks keeps no capped copy (H4-WARTHOG).
+        let (rgba, width, height) = lazy_thumbnail(loader, path, &tag, index)?;
+        let image = Image::Flat(TextureImage {
+            rgba: Arc::clone(&rgba),
+            width,
+            height,
+            repeat_x: true,
+            repeat_y: true,
+            scale: [1.0, 1.0],
+        });
+        // MIP-RULE: the levels the game uploads past it, found again by
+        // its texels wherever the image goes (`stored_levels`), each decoded
+        // only when read.
+        register_flat_levels(&rgba, lazy_stored_levels(loader, path, &tag, index, width, height));
+        // The bitmap's own levels at its own size, read as Halo 2's and
+        // Halo CE's dx9 passes read a decode (linear), for a renderer that
+        // uploads them as the game does (H4-WARTHOG); a gen3 decode replaces
+        // this with its own texels (`read_gen3_bitmap`).
+        if let Some(blocks) = stored_blocks_of(
+            loader,
+            path,
+            &tag,
+            index,
+            crate::bitmaps::bitmap_images::ImageTexels::Linear,
+        )
+        .filter(|blocks| !blocks.cube)
+        {
+            register_flat_blocks(&rgba, Arc::new(blocks));
+        }
+        return Some(image);
+    }
+    let bitmap = blam_tags::bitmap::Bitmap::new(&tag).ok()?;
+    let image = bitmap.image(index)?;
+    let (width, height) = (image.width(), image.height());
+    image.format().ok()?;
+    // Each face or the volume decoded (from the tags again) only when read
+    // (H4-WARTHOG); where its bytes are not all there, no image, as before.
+    if kind == SamplerKind::Cube {
+        if !image.is_cube() || (0..6).any(|face| image.cube_face_bytes(face).is_err()) {
+            return None;
+        }
+        let faces = std::array::from_fn(|face| {
+            lazy_from_tag(loader, path, index, width as usize, height as usize, move |image, palette| {
+                let format = image.format().ok()?;
+                blam_tags::bitmap::decode::decode_to_rgba8(format, image.width(), image.height(), image.cube_face_bytes(face as u32).ok()?, palette).ok()
+            })
+        });
+        let image = Image::Cube { size: width as usize, faces };
+        register_cube_blocks(loader, path, &tag, index, &image);
+        return Some(image);
+    }
+    let depth = image.depth() as usize;
+    let slices_there = (0..depth as u32).all(|at| if image.is_array() { array_layer_bytes(&image, at, 0).is_some() } else { image.volume_slice_bytes(at).is_ok() });
+    if !slices_there {
+        return None;
+    }
+    let rgba = lazy_from_tag(loader, path, index, width as usize, height as usize * depth, move |image, palette| {
+        let format = image.format().ok()?;
+        let mut rgba = Vec::new();
+        for at in 0..image.depth() {
+            let slice = if image.is_array() { array_layer_bytes(image, at, 0)? } else { image.volume_slice_bytes(at).ok()? };
+            rgba.extend(blam_tags::bitmap::decode::decode_to_rgba8(format, image.width(), image.height(), slice, palette).ok()?);
+        }
+        Some(rgba)
+    });
+    Some(Image::Volume { width: width as usize, height: height as usize, depth, rgba })
+}
+
+/// Texels of `width × height` that `decode` makes from image `index` of the
+/// bitmap at `path`, read again through the load's store when first asked for.
+fn lazy_from_tag(
+    loader: &TagLoader,
+    path: &str,
+    index: usize,
+    width: usize,
+    height: usize,
+    decode: impl Fn(&blam_tags::bitmap::BitmapImage<'_>, blam_tags::bitmap::P8Palette) -> Option<Vec<u8>> + Send + Sync + 'static,
+) -> Arc<crate::bitmaps::bitmap_texels::Texels> {
+    let (reread, path) = (loader.reread(), path.to_owned());
+    Arc::new(crate::bitmaps::bitmap_texels::Texels::lazy(width, height, move || {
+        reread.load(&path, "bitmap", *b"bitm")
+            .ok()
+            .and_then(|tag| {
+                let bitmap = blam_tags::bitmap::Bitmap::new(&tag).ok()?;
+                let image = bitmap.image(index)?;
+                decode(&image, bitmap.p8_palette())
+            })
+            .unwrap_or_default()
+    }))
+}
+
+/// A cube decode's stored blocks, read as Halo 2's and Halo CE's dx9
+/// passes read a decode (linear): every game's cube goes up as its BC
+/// cube where the GPU reads it (H4-WARTHOG); a gen3 read replaces this with
+/// its own texels.
+fn register_cube_blocks(loader: &TagLoader, path: &str, tag: &blam_tags::TagFile, index: usize, image: &Image) {
+    if let Some(blocks) = stored_blocks_of(loader, path, tag, index, crate::bitmaps::bitmap_images::ImageTexels::Linear)
+        .filter(|blocks| blocks.cube)
+        && let Image::Cube { faces, .. } = image
+    {
+        register_flat_blocks(&faces[0], Arc::new(blocks));
+    }
+}
+
+/// [`bitmap_stored_levels`] with each level decoded (read again through the load's store)
+/// only when read: a flat's ([`lazy_stored_levels`]), a cube's and a
+/// volume's; a texture array's as the eager rule reads it.
+pub fn bitmap_stored_levels_lazy(loader: &TagLoader, path: &str, tag: &blam_tags::TagFile, index: usize, image: &Image) -> Arc<[Image]> {
+    let Some((base_width, base_height, levels, is_cube, is_volume, depth)) = blam_tags::bitmap::Bitmap::new(tag).ok().and_then(|bitmap| {
+        let stored = bitmap.image(index)?;
+        Some((stored.width(), stored.height(), stored.mipmap_levels().max(1), stored.is_cube(), stored.is_volume(), stored.depth()))
+    }) else {
+        return Arc::from(Vec::new());
+    };
+    let side = |size: u32, level: u32| (size >> level).max(1) as usize;
+    match image {
+        Image::Flat(top) if !is_cube && !is_volume => lazy_stored_levels(loader, path, tag, index, top.width, top.height),
+        Image::Cube { size, .. } if is_cube && *size == base_width as usize => (1..levels)
+            .map(|level| {
+                let edge = side(base_width, level);
+                let faces = std::array::from_fn(|face| {
+                    lazy_from_tag(loader, path, index, edge, edge, move |image, palette| {
+                        let format = image.format().ok()?;
+                        let data = image.cube_face_level_bytes(level, face as u32).ok()?;
+                        blam_tags::bitmap::decode::decode_to_rgba8(format, edge as u32, edge as u32, data, palette).ok()
+                    })
+                });
+                Image::Cube { size: edge, faces }
+            })
+            .collect(),
+        Image::Volume { width, height, depth: top_depth, .. }
+            if is_volume && *width == base_width as usize && *height == base_height as usize && *top_depth == depth as usize =>
+        {
+            (1..levels)
+                .map(|level| {
+                    let (w, h, d) = (side(base_width, level), side(base_height, level), side(depth, level));
+                    let rgba = lazy_from_tag(loader, path, index, w, h * d, move |image, palette| {
+                        let format = image.format().ok()?;
+                        let mut rgba = Vec::new();
+                        for slice in 0..d as u32 {
+                            let data = image.volume_level_bytes(level, slice).ok()?;
+                            rgba.extend(blam_tags::bitmap::decode::decode_to_rgba8(format, w as u32, h as u32, data, palette).ok()?);
+                        }
+                        Some(rgba)
+                    });
+                    Image::Volume { width: w, height: h, depth: d, rgba }
+                })
+                .collect()
+        }
+        _ => bitmap_stored_levels(tag, index, image),
+    }
+}
+
+/// [`decode_image`] in a shared `Arc`, with the levels its bitmap stores
+/// registered for a cube or volume too ([`stored_levels`]), which
+/// [`decode_image`] cannot do for an image it hands back by value. For a
+/// game bitmap a renderer uploads without carrying its levels itself.
+pub fn decode_game_image(
+    loader: &TagLoader,
+    path: &str,
+    kind: SamplerKind,
+    index: usize,
+) -> Option<Arc<Image>> {
+    let image = Arc::new(decode_image(loader, path, kind, index)?);
+    if !matches!(*image, Image::Flat(_))
+        && let Ok(tag) = loader.load(path, "bitmap", *b"bitm")
+    {
+        register_whole_levels(&image, bitmap_stored_levels_lazy(loader, path, &tag, index, &image));
+    }
+    Some(image)
+}
+
+
+/// One layer of a texture array at mip `level`. Each layer keeps its whole
+/// chain, one after another (`globals\global_render_texture` is 14 chains
+/// of 21844 bytes), where a volume's slices lie together a level at a time.
+pub fn array_layer_bytes<'a>(
+    image: &blam_tags::bitmap::BitmapImage<'a>,
+    layer: u32,
+    level: u32,
+) -> Option<&'a [u8]> {
+    let format = image.format().ok()?;
+    let (width, height) = (image.width(), image.height());
+    let chain = format.surface_bytes(width, height, image.mipmap_levels());
+    let before = format.surface_bytes(width, height, level);
+    let size = format.level_bytes((width >> level).max(1), (height >> level).max(1));
+    let start = usize::try_from(layer as u64 * chain + before).ok()?;
+    image
+        .pixel_bytes()
+        .ok()?
+        .get(start..start.checked_add(size as usize)?)
+}
+

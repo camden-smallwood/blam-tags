@@ -10,9 +10,8 @@
 //! `tag_groups.cpp`); a load here keeps its own handles, and the table
 //! ([`TagInstances`]) decides what outlives it.
 //!
-//! Decoding a bitmap or a sprite's shader the way a renderer uploads it is
-//! still the host's ([`HostDecode`]) until the renderer's halves move into
-//! the engine.
+//! Decoding a sprite's shader the way a renderer uploads it is still the
+//! host's ([`HostDecode`]) until its resolution moves into the engine.
 
 use std::any::Any;
 use std::cell::{RefCell, RefMut};
@@ -44,19 +43,10 @@ pub type ReferenceShaders = HashMap<String, Option<Arc<RenderMethod>>>;
 /// scope follows the reading thread).
 pub type CurrentScope = fn() -> Option<LoadScope>;
 
-/// What the host still decodes for a load: bitmaps and sprite shaders as its
-/// renderer uploads them. Temporary: these move into the engine with the
-/// renderer's halves, and the trait goes with them.
+/// What the host still decodes for a load: sprite shaders as its renderer
+/// uploads them. Temporary: this moves into the engine with the sprite
+/// shader's resolution, and the trait goes with it.
 pub trait HostDecode: Send {
-    /// The bitmap at `path`, image `index`, decoded in the shape `kind`
-    /// samples.
-    fn decode_image(&self, loader: &TagLoader, path: &str, kind: SamplerKind, index: usize) -> Option<Image>;
-
-    /// The bitmap at `path`, image `index`, as a gen3 pass binds it, with
-    /// its stored levels (the loader keeps it for the load:
-    /// [`TagLoader::read_gen3_bitmap`]).
-    fn read_gen3_bitmap(&self, loader: &TagLoader, path: &str, index: i16, kind: SamplerKind) -> Option<Gen3Bitmap>;
-
     /// A particle's sprite shader read from its render method: the method
     /// resolved and its maps decoded.
     fn read_sprite_shader(&self, loader: &TagLoader, shader: blam_tags::TagStruct<'_>) -> Option<SpriteShader>;
@@ -67,6 +57,43 @@ pub trait HostDecode: Send {
 
     /// [`Self::as_any`], mutably.
     fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+/// What a decode made only when first read (`Texels::lazy`) reads its tag
+/// again through, after its load has ended: the load's store, through its
+/// instance table where the host keeps one (a kept or open copy answers
+/// first, as it did for the load). Any thread may hold one.
+#[derive(Clone)]
+pub struct TagReread {
+    backend: Arc<dyn TagFilesBackend>,
+    instances: Option<TagInstances>,
+}
+
+impl TagReread {
+    /// Reads of `backend`, through `instances` where given.
+    pub fn new(backend: Arc<dyn TagFilesBackend>, instances: Option<TagInstances>) -> Self {
+        Self { backend, instances }
+    }
+
+    /// `reference`'s tag, read again. Outside any load scope: the table
+    /// keeps it as its rules say for tags read outside a load.
+    pub fn load(&self, reference: &str, extension: &str, group: [u8; 4]) -> anyhow::Result<Arc<TagFile>> {
+        let name = TagFileName::new(u32::from_be_bytes(group), extension, reference.replace('/', "\\"));
+        let read = match &self.instances {
+            Some(instances) => instances.tag_load(&*self.backend, &name, LoadTagFlags::NONE, None),
+            None => self.backend.load_from_backend(&name),
+        };
+        read.map_err(|error| match self.backend.tag_file_path(&name) {
+            Some(path) => anyhow::anyhow!("failed to load {}: {}", path.display(), error_chain_text(&error)),
+            None => anyhow::anyhow!("{}", error_chain_text(&error)),
+        })
+    }
+}
+
+impl std::fmt::Debug for TagReread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TagReread").field("game", &self.backend.game()).finish_non_exhaustive()
+    }
 }
 
 /// One load's tag reader. A load reads on one thread, hence the `RefCell`s.
@@ -129,6 +156,11 @@ impl TagLoader {
     pub fn with_instances(mut self, instances: TagInstances, scope: CurrentScope) -> Self {
         self.instances = Some((instances, scope));
         self
+    }
+
+    /// A handle a lazy decode reads its tag again through ([`TagReread`]).
+    pub fn reread(&self) -> TagReread {
+        TagReread { backend: Arc::clone(&self.backend), instances: self.instances.as_ref().map(|(instances, _)| instances.clone()) }
     }
 
     /// The store this load reads.
@@ -308,15 +340,16 @@ impl TagLoader {
     }
 
     /// The bitmap at `path`, image `index`, decoded in the shape `kind`
-    /// samples (the host's decode).
+    /// samples ([`decode_image`](crate::bitmaps::bitmap_images::decode_image)).
     pub fn decode_image(&self, path: &str, kind: SamplerKind, index: usize) -> Option<Image> {
-        self.host.decode_image(self, path, kind, index)
+        crate::bitmaps::bitmap_images::decode_image(self, path, kind, index)
     }
 
     /// The bitmap at `path`, image `index`, as a gen3 pass binds it: decoded
-    /// once per load, with its stored levels (the host's decode).
+    /// once per load, with its stored levels
+    /// ([`read_gen3_bitmap`](crate::bitmaps::bitmap_images::read_gen3_bitmap)).
     pub fn read_gen3_bitmap(&self, path: &str, index: i16, kind: SamplerKind) -> Option<Gen3Bitmap> {
-        self.host.read_gen3_bitmap(self, path, index, kind)
+        crate::bitmaps::bitmap_images::read_gen3_bitmap(self, path, index, kind)
     }
 
     /// A particle's sprite shader read from its render method (the host's:

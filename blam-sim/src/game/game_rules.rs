@@ -49,6 +49,12 @@ pub struct SimRules {
     /// is empty or `root` hangs once on node 0, whatever markers are named
     /// `root`. Reach's keeps its markers named `root` first.
     pub root_flare_on_node_zero: bool,
+    /// How a gen3 bitmap's format and curve upload, where the game has its
+    /// own table (Halo 4's); `None` goes by the format and the curve's sRGB.
+    pub bitmap_texels: Option<fn(blam_tags::bitmap::BitmapFormat, blam_tags::bitmap::BitmapCurve) -> crate::bitmaps::bitmap_images::ImageTexels>,
+    /// Whether `y8` and `ay8` upload as R8_UNORM, read in red alone: Halo 4's
+    /// (`halo4_tag_test` 0x141B7E080), whose DirectX 11 views have no swizzle.
+    pub luminance_as_red: bool,
 }
 
 impl SimRules {
@@ -63,5 +69,7 @@ impl SimRules {
         screen_effect_terms: false,
         screen_object_falloff: false,
         root_flare_on_node_zero: false,
+        bitmap_texels: None,
+        luminance_as_red: false,
     };
 }
