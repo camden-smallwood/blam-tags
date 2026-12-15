@@ -38,3 +38,4 @@ pub mod render_active_camo_reach;
 pub mod render_active_camo_halo4;
 pub mod render_shield_reach;
 pub mod render_shield_halo4;
+pub mod render_lens_flares_halo4;
