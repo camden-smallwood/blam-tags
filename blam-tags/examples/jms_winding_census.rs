@@ -6,7 +6,7 @@
 //!
 //!   cargo run -q --release -p blam-tags --example jms_winding_census -- <folder holding haloce_mcc/, halo2_mcc/ and halo3_mcc/ kits>
 
-use blam_tags::classic::read_classic_tag_file;
+use blam_tags::tag_files::tag_files_dx9::read_classic_tag_file;
 use blam_tags::{JmsFile, TagFile, TagLayout};
 use std::path::{Path, PathBuf};
 

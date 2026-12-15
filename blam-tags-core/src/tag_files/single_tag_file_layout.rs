@@ -29,9 +29,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::TagReadError;
-use crate::fields::TagFieldType;
+use crate::tag_files::tag_fields::TagFieldType;
 use crate::io::{Endian, read_chunk_header};
-use crate::layout::TagLayout;
+use crate::tag_files::tag_group_layout::TagLayout;
 
 /// The `blay` chunk bytes the shared layouts may hold, all told.
 pub const SHARED_LAYOUT_BYTES: usize = 24 << 20;
@@ -199,7 +199,7 @@ pub(crate) fn read_layout_shared<R: Seek + Read>(
 }
 
 /// Per struct of a layout, each field's clean name
-/// ([`crate::field_name::clean_field_name`]) to the first field of the struct
+/// ([`crate::tag_files::tag_field_names::clean_field_name`]) to the first field of the struct
 /// with that name: what a lookup by name walking the struct finds. Built for
 /// a struct on its first lookup and kept with the layout. A copy of the
 /// layout starts with none, since a copy may be changed.
@@ -270,7 +270,7 @@ fn struct_names(layout: &TagLayout, struct_index: usize) -> Names {
             return names;
         }
         if let Some(name) = layout.get_string(field.name_offset) {
-            names.entry(Box::from(&*crate::field_name::clean_field_name(name))).or_insert(field_index as u32);
+            names.entry(Box::from(&*crate::tag_files::tag_field_names::clean_field_name(name))).or_insert(field_index as u32);
         }
         field_index += 1;
     }
@@ -294,7 +294,7 @@ mod tests {
             if field.field_type == TagFieldType::Terminator {
                 return None;
             }
-            if crate::data::layout_field_name_matches(layout, field.name_offset, clean) {
+            if crate::tag_files::tag_data::layout_field_name_matches(layout, field.name_offset, clean) {
                 return Some(field_index);
             }
             field_index += 1;
@@ -309,7 +309,7 @@ mod tests {
             .fields
             .iter()
             .filter_map(|field| layout.get_string(field.name_offset))
-            .map(|name| crate::field_name::clean_field_name(name).into_owned())
+            .map(|name| crate::tag_files::tag_field_names::clean_field_name(name).into_owned())
             .collect();
         let index = NameIndex::default();
         let mut asked = 0;
@@ -318,7 +318,7 @@ mod tests {
             let mut field_index = layout.struct_layouts[struct_index].first_field_index as usize;
             while layout.fields[field_index].field_type != TagFieldType::Terminator {
                 if let Some(name) = layout.get_string(layout.fields[field_index].name_offset) {
-                    own.push(crate::field_name::clean_field_name(name).into_owned());
+                    own.push(crate::tag_files::tag_field_names::clean_field_name(name).into_owned());
                 }
                 field_index += 1;
             }
@@ -481,7 +481,7 @@ mod lookup_cost {
         let tag = crate::TagFile::read(tags.join("levels/multi/30_settlement/30_settlement.scenario")).unwrap();
         let mut buckets: std::collections::BTreeMap<usize, (u64, f64, f64)> = Default::default();
         let mut visit = |s: crate::TagStruct<'_>| {
-            let names: Vec<String> = s.fields().map(|f| crate::field_name::clean_field_name(f.name()).into_owned()).filter(|n| !n.is_empty()).collect();
+            let names: Vec<String> = s.fields().map(|f| crate::tag_files::tag_field_names::clean_field_name(f.name()).into_owned()).filter(|n| !n.is_empty()).collect();
             if names.is_empty() { return; }
             let bucket = match names.len() { 0..=8 => 8, 9..=16 => 16, 17..=32 => 32, 33..=64 => 64, _ => 1000 };
             let time = |indexed: bool| {

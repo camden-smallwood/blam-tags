@@ -20,7 +20,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blam_tags::classic::ClassicEngine;
+use blam_tags::tag_files::tag_files_dx9::ClassicEngine;
 use common::synthetic::{self, FillPlan};
 
 /// Groups that fail the round trip, as `(game, "fourcc group: problem")`.

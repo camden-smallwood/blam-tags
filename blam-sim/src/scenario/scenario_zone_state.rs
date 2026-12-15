@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use blam_tags::fields::TagFieldType;
+use blam_tags::tag_files::tag_fields::TagFieldType;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPlane3d, RealPoint3d};
 use blam_tags::{TagFile, TagStruct};

@@ -1,12 +1,12 @@
 //! Extracted Halo 5 (`ucsh`) tags using the shared JSON layout and data tree.
 //! Native metadata is retained by TagContainer, like classic tag headers.
 //! Module/cache readers and presentation do not belong to this adapter.
-use crate::data::{
+use crate::tag_files::tag_data::{
     MAX_BLOCK_NESTING, TagBlockData, TagStructData, TagSubChunkContent, TagSubChunkEntry,
 };
-use crate::file::TagContainer;
+use crate::tag_files::single_tag_file::TagContainer;
 use crate::io::slice::{bytes_at, i32_at, range, table_end, u16_at, u32_at, u64_at};
-use crate::stream::TagStream;
+use crate::tag_files::tag_group_stream_runtime::TagStream;
 use crate::{Endian, TagFieldData, TagFieldType, TagFile, TagFileHeader, TagLayout, TagStruct};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;

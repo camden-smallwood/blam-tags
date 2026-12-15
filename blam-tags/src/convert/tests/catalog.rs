@@ -34,7 +34,7 @@ fn normalize_option_name_matches_the_replace_chain() {
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
             .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('_'))
         {
-            let Ok(layout) = crate::layout::TagLayout::from_json(&definition) else { continue };
+            let Ok(layout) = crate::tag_files::tag_group_layout::TagLayout::from_json(&definition) else { continue };
             for &offset in &layout.string_offsets {
                 names.push(layout.get_string(offset).unwrap_or("").to_owned());
             }

@@ -16,7 +16,7 @@
 //! ODST's tool (`halo3odst_mcc_tool.exe` `0x14099CB50`) runs the same rule.
 
 use blam_tags::TagStruct;
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
 use blam_tags_definitions::runtime::DecodeReport;

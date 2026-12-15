@@ -37,8 +37,8 @@
 
 use std::io;
 
-use crate::api::TagStruct;
-use crate::fields::TagFieldData;
+use crate::tag_files::tag_groups::TagStruct;
+use crate::tag_files::tag_fields::TagFieldData;
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 mod collision;

@@ -2004,7 +2004,7 @@ fn scratch_jmad_template_layouts() {
             .and_then(|e| e.field("user flags"))
             .and_then(|f| f.options())
             .map(|o| match o {
-                blam_tags::api::TagOptions::Flags(bits) => {
+                blam_tags::tag_files::tag_groups::TagOptions::Flags(bits) => {
                     bits.iter().map(|b| b.name.to_owned()).collect::<Vec<_>>().join(",")
                 }
                 _ => String::new(),

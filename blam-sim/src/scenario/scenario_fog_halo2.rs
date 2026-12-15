@@ -43,7 +43,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use blam_tags::TagStruct;
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::math::{RealPlane3d, RealPoint3d};
 
 use crate::scenario::scenario_constants::BspIndex;
@@ -179,7 +179,7 @@ fn rgb_of(c: blam_tags::math::RealRgbColor) -> [f32; 3] {
 /// The `n`th field (0-based) whose clean name is `name`: palette entries
 /// repeat `color`, `maximum density`, … for their secondary fog.
 fn nth_value(s: &TagStruct<'_>, name: &str, n: usize) -> Option<TagFieldData> {
-    s.fields().filter(|f| blam_tags::field_name::clean_field_name(f.name()).eq_ignore_ascii_case(name)).nth(n)?.value()
+    s.fields().filter(|f| blam_tags::tag_files::tag_field_names::clean_field_name(f.name()).eq_ignore_ascii_case(name)).nth(n)?.value()
 }
 
 fn nth_real(s: &TagStruct<'_>, name: &str, n: usize) -> f32 {

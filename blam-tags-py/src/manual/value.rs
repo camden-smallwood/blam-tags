@@ -17,7 +17,7 @@
 //! Math composites reuse the generated wrapper classes rather than degrading
 //! to anonymous tuples, so `point.x` still works after a read.
 
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 use pyo3::BoundObject;
@@ -279,10 +279,10 @@ where
     // lookups match (the stored name, else the one option shown as it), since
     // option names carry markup a caller does not type.
     if let Some(names) = enum_names {
-        let found = blam_tags::field_name::find_option(
+        let found = blam_tags::tag_files::tag_field_names::find_option(
             names.iter().map(String::as_str),
             &wanted,
-            blam_tags::field_name::NameTier::LOOKUP,
+            blam_tags::tag_files::tag_field_names::NameTier::LOOKUP,
         );
         if let Some((idx, _)) = found {
             // A width overflow is reported rather than wrapped.
@@ -307,10 +307,10 @@ where
     // a name-based assignment can confirm a no-op but cannot resolve another.
     match name {
         Some(current)
-            if blam_tags::field_name::names_match_any(
+            if blam_tags::tag_files::tag_field_names::names_match_any(
                 current,
                 &wanted,
-                blam_tags::field_name::NameTier::LOOKUP,
+                blam_tags::tag_files::tag_field_names::NameTier::LOOKUP,
             ) =>
         {
             Ok(())

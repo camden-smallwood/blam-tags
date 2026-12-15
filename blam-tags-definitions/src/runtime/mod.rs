@@ -28,7 +28,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use blam_tags_core::fields::TagFieldType;
+use blam_tags_core::tag_files::tag_fields::TagFieldType;
 use blam_tags_core::game::GameId;
 use blam_tags_core::{TagField, TagStruct};
 

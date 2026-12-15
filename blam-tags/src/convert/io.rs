@@ -2,13 +2,13 @@
 
 use super::*;
 
-/// Every file beneath `root`, sorted: [`crate::fs::walk_files`] with no
+/// Every file beneath `root`, sorted: [`crate::tag_files::files::walk_files`] with no
 /// extension filter. A symlinked folder is not entered, an unreadable folder
 /// is skipped rather than fatal (a kit walk is a best-effort survey of
 /// someone else's install), a symlink to a file is kept like the file, and
 /// macOS's `.DS_Store` is never a result.
 pub fn walk_files(root: &Path) -> Vec<PathBuf> {
-    crate::fs::walk_files(root, &crate::fs::WalkOptions::default())
+    crate::tag_files::files::walk_files(root, &crate::tag_files::files::WalkOptions::default())
 }
 
 /// Read a tag from disk, honoring the classic (Halo CE / Halo 2) formats.

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::TagSource;
-use crate::classic::{read_classic_tag_file, ClassicError};
+use crate::tag_files::tag_files_dx9::{read_classic_tag_file, ClassicError};
 use crate::game::GameId;
 use crate::{TagFile, TagLayout};
 
@@ -71,7 +71,7 @@ impl KitSource {
             .as_object()
             .expect("_meta.json has a tag_index")
             .iter()
-            .filter_map(|(tag, name)| Some((crate::fields::parse_group_tag(tag)?, name.as_str()?.to_owned())))
+            .filter_map(|(tag, name)| Some((crate::tag_files::tag_fields::parse_group_tag(tag)?, name.as_str()?.to_owned())))
             .collect();
         Some(Self { tags, game, group_names, read: RefCell::default() })
     }

@@ -66,7 +66,7 @@ pub fn run(ctx: &CliContext, dir: &str, filters: &ListFilters, mode: OutputMode)
         if !Path::new(dir).is_dir() {
             anyhow::bail!("`{dir}` is not a directory");
         }
-        blam_tags::fs::walk_files(Path::new(dir), &blam_tags::fs::WalkOptions::default())
+        blam_tags::tag_files::files::walk_files(Path::new(dir), &blam_tags::tag_files::files::WalkOptions::default())
     };
 
     // Resolve `--group` once: prefer it as an extension/long-name

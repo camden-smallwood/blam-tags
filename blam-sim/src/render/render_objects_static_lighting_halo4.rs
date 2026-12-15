@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use blam_tags::TagStruct;
-use blam_tags::fields::TagFieldType;
+use blam_tags::tag_files::tag_fields::TagFieldType;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
 use crate::geometry::geometry_sampling::{LevelSampling, object_struct, read_tag};

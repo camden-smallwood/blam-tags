@@ -35,8 +35,8 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 
-use crate::api::TagStruct;
-use crate::file::TagFile;
+use crate::tag_files::tag_groups::TagStruct;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::geometry::{
     index_count, index_range, index_start, mesh_is_triangle_strip, read_compression_bounds_at,
     read_mesh_indices, read_mesh_indices_for, strip_to_list_u32, write_floats, CompressionBounds,
@@ -1644,7 +1644,7 @@ fn build_cluster_object(
 fn remap_triangle(
     map: &mut HashMap<u32, u32>,
     out: &mut Vec<AssVertex>,
-    raw_v: &crate::api::TagBlock<'_>,
+    raw_v: &crate::tag_files::tag_groups::TagBlock<'_>,
     corners: [u32; 3],
     bounds: &CompressionBounds,
 ) -> Option<[u32; 3]> {
@@ -2412,7 +2412,7 @@ fn read_rm_nodes_local(root: &TagStruct<'_>) -> Result<Vec<RmNode>, AssError> {
 fn build_render_model_object(
     mesh: &TagStruct<'_>,
     mesh_pmt: &TagStruct<'_>,
-    mats_block: &crate::api::TagBlock<'_>,
+    mats_block: &crate::tag_files::tag_groups::TagBlock<'_>,
     bounds: &CompressionBounds,
     materials: &mut Vec<AssMaterial>,
     cell_label: &str,
@@ -2592,8 +2592,8 @@ mod tests {
     /// every triangle that uses it.
     #[test]
     fn a_halo2_section_shares_a_vertex_between_the_triangles_that_use_it() {
-        use crate::fields::TagFieldData;
-        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("halo2_mcc/scenario_structure_bsp.json")).unwrap();
+        use crate::tag_files::tag_fields::TagFieldData;
+        let mut tag = crate::tag_files::single_tag_file::TagFile::new(crate::test_kits::definition("halo2_mcc/scenario_structure_bsp.json")).unwrap();
         {
             let mut root = tag.root_mut();
             let mut clusters = root.field_mut("clusters").unwrap();
@@ -2647,8 +2647,8 @@ mod tests {
     /// rather than the marker coming out as `marker_<index>`.
     #[test]
     fn a_reach_structure_marker_is_named_by_its_parameter() {
-        use crate::fields::TagFieldData;
-        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("haloreach_mcc/scenario_structure_bsp.json")).unwrap();
+        use crate::tag_files::tag_fields::TagFieldData;
+        let mut tag = crate::tag_files::single_tag_file::TagFile::new(crate::test_kits::definition("haloreach_mcc/scenario_structure_bsp.json")).unwrap();
         {
             let mut root = tag.root_mut();
             let mut markers = root.field_mut("markers").unwrap();

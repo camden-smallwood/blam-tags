@@ -1,7 +1,7 @@
 use super::super::{Context, StringEditors, TagSource};
 use super::*;
-use crate::classic::ClassicEngine;
-use crate::fields::TagReferenceData;
+use crate::tag_files::tag_files_dx9::ClassicEngine;
+use crate::tag_files::tag_fields::TagReferenceData;
 use crate::string_list::{self, StringListEdit};
 use crate::{TagFieldData, TagFile};
 use std::collections::HashMap;

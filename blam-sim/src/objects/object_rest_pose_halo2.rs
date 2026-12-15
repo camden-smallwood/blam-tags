@@ -227,7 +227,7 @@ fn holder<'a>(s: TagStruct<'a>, name: &str, depth: u32) -> Option<TagStruct<'a>>
         return None;
     }
     s.fields()
-        .filter(|f| f.field_type() == blam_tags::fields::TagFieldType::Struct)
+        .filter(|f| f.field_type() == blam_tags::tag_files::tag_fields::TagFieldType::Struct)
         .filter_map(|f| f.as_struct())
         .find_map(|inner| holder(inner, name, depth + 1))
 }

@@ -33,8 +33,8 @@ use std::io::{Read, Write};
 
 use flate2::read::ZlibDecoder;
 
-use crate::api::{TagBlock, TagStruct};
-use crate::file::TagFile;
+use crate::tag_files::tag_groups::{TagBlock, TagStruct};
+use crate::tag_files::single_tag_file::TagFile;
 use crate::typed_enums::{Enum, EnumRead, Flags, SchemaEnum};
 use xbox360::{EndianSwap, SurfaceDef, TextureType, level_data};
 
@@ -644,7 +644,7 @@ fn read_image_defs(root: &TagStruct<'_>) -> Vec<BitmapImageDef> {
             format: e.read_enum_name("format").and_then(|n| BitmapFormat::from_schema_name(&n)),
             flags: e.flags_named("flags").unwrap_or_default(),
             registration_point: match e.field("registration point").and_then(|f| f.value()) {
-                Some(crate::fields::TagFieldData::Point2d(p)) => p,
+                Some(crate::tag_files::tag_fields::TagFieldData::Point2d(p)) => p,
                 _ => crate::math::Point2d::default(),
             },
             mipmap_count_excluding_highest: e.read_int_any("mipmap count").unwrap_or(0) as i8,
@@ -962,7 +962,7 @@ fn swap_xenos_cube_faces(texture_type: TextureType, layer: u32) -> u32 {
 /// mip 0 first sees the high-resolution buffer; the layout rules need them
 /// apart, and the xsync header says where the seam is. A resource that was
 /// already exploded on disk has no seam and is all primary.
-fn x360_buffers<'a>(resource: &crate::api::TagResource<'a>) -> (&'a [u8], &'a [u8]) {
+fn x360_buffers<'a>(resource: &crate::tag_files::tag_groups::TagResource<'a>) -> (&'a [u8], &'a [u8]) {
     let payload = resource.exploded_payload().unwrap_or(&[]);
     let Some(state) = resource.xsync_state() else {
         return (payload, &[]);
@@ -1566,7 +1566,7 @@ mod tests {
     /// list reads as `None`, not as the default usage.
     #[test]
     fn an_unknown_usage_reads_as_none_not_the_default() {
-        use crate::fields::TagFieldData;
+        use crate::tag_files::tag_fields::TagFieldData;
         let mut tag = h3_bitmap(&[], &[]);
         assert!(BitmapDefinition::from_tag(&tag).usage.is_some());
         assert!(BitmapDefinition::from_tag(&tag).force_format.is_some());
@@ -1575,7 +1575,7 @@ mod tests {
     }
 
     fn h3_bitmap(blob: &[u8], images: &[(i16, i16, i16, i8, i8, i32)]) -> TagFile {
-        use crate::fields::TagFieldData;
+        use crate::tag_files::tag_fields::TagFieldData;
         let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/bitmap.json")).unwrap();
         {
             let mut root = tag.root_mut();
@@ -1627,7 +1627,7 @@ mod tests {
     /// pixels (E06-S1-03).
     #[test]
     fn inline_xenon_pixels_are_refused_rather_than_read_as_linear() {
-        use crate::fields::TagFieldData;
+        use crate::tag_files::tag_fields::TagFieldData;
         let mut tag = h3_bitmap(&[], &[]);
         {
             let mut root = tag.root_mut();
@@ -1651,7 +1651,7 @@ mod tests {
     /// there, its resource is missing (E06-S2-01).
     #[test]
     fn an_interleaved_image_reads_only_its_interleaved_pair() {
-        use crate::fields::TagFieldData;
+        use crate::tag_files::tag_fields::TagFieldData;
         let mut tag = h3_bitmap(&[], &[]);
         {
             let mut root = tag.root_mut();

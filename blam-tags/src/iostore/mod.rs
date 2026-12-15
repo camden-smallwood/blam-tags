@@ -9,7 +9,7 @@
 //! a `<name>-<group_longname>.ubulk` whose bytes **are** a byte-complete,
 //! self-describing Reach MCC tag file (64-byte header with `BLAM` at offset 60,
 //! then a `tag!` stream). So mounting the container and handing each `.ubulk`'s
-//! bytes to [`crate::file::TagFile::read_from_bytes`] is all that's needed.
+//! bytes to [`crate::tag_files::single_tag_file::TagFile::read_from_bytes`] is all that's needed.
 //!
 //! Scope of this module: parse the container, resolve a path to its chunk, and
 //! return the chunk's decompressed bytes. It knows nothing about tag semantics.
@@ -998,7 +998,7 @@ mod tests {
             let bytes = archive.read(&e.path).expect("decode chunk");
             if is_tag_payload(&bytes) {
                 tags += 1;
-                crate::file::TagFile::read_from_bytes(&bytes)
+                crate::tag_files::single_tag_file::TagFile::read_from_bytes(&bytes)
                     .unwrap_or_else(|err| panic!("tag {} failed to parse: {err}", e.path));
             }
         }

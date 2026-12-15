@@ -4,7 +4,7 @@
 //! embedded `blay`/`tgly` layout stream and no `tgbl`/`tgst` chunking.
 //! The body is flat data laid out depth-first, interpreted entirely by
 //! an *external* field definition (synthesized here from a JSON schema
-//! via [`crate::layout::TagLayout::from_json`], ported from the HABT
+//! via [`crate::tag_files::tag_group_layout::TagLayout::from_json`], ported from the HABT
 //! XML layouts).
 //!
 //! This module owns the classic *encoding*; it borrows the synthesized
@@ -38,13 +38,13 @@
 //! every byte verbatim (fixed bytes in `raw_data`, blobs/paths/children
 //! in `sub_chunks`), so read→write is byte-exact by construction.
 
-use crate::data::{ClassicStructHeader, TagBlockData, TagStructData, TagSubChunkContent, TagSubChunkEntry};
-use crate::fields::TagFieldType;
-use crate::file::{TagContainer, TagFile, TagFileHeader};
+use crate::tag_files::tag_data::{ClassicStructHeader, TagBlockData, TagStructData, TagSubChunkContent, TagSubChunkEntry};
+use crate::tag_files::tag_fields::TagFieldType;
+use crate::tag_files::single_tag_file::{TagContainer, TagFile, TagFileHeader};
 use crate::io::Endian;
 use crate::io::slice::{self, OutOfBounds};
-use crate::layout::{TagFieldLayout, TagLayout};
-use crate::stream::TagStream;
+use crate::tag_files::tag_group_layout::{TagFieldLayout, TagLayout};
+use crate::tag_files::tag_group_stream_runtime::TagStream;
 
 /// Which classic engine a tag belongs to. Selects signature byte order
 /// and a family of per-field encoding quirks. The four Halo 2 variants
@@ -633,7 +633,7 @@ pub fn read_classic_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
 #[derive(Debug)]
 pub enum NewClassicTagError {
     /// The group's definition did not build a layout.
-    Schema(crate::schema::TagSchemaError),
+    Schema(crate::tag_files::tag_group_table::TagSchemaError),
     /// A Halo 2 form older than `BLM!`. Those exist only as tags written by
     /// older tools; nothing writes a new one, so there is nothing to match.
     LegacyEngine(ClassicEngine),
@@ -659,8 +659,8 @@ impl std::error::Error for NewClassicTagError {
     }
 }
 
-impl From<crate::schema::TagSchemaError> for NewClassicTagError {
-    fn from(error: crate::schema::TagSchemaError) -> Self {
+impl From<crate::tag_files::tag_group_table::TagSchemaError> for NewClassicTagError {
+    fn from(error: crate::tag_files::tag_group_table::TagSchemaError) -> Self {
         Self::Schema(error)
     }
 }
@@ -732,7 +732,7 @@ impl TagFile {
             TagStream { layout, data: root },
         );
         // As for an added element: block indices and references start NONE.
-        crate::api::default_new_element_fields(tag.root_mut());
+        crate::tag_files::tag_groups::default_new_element_fields(tag.root_mut());
         Ok(tag)
     }
 }
@@ -1738,7 +1738,7 @@ mod tests {
             let mut node = nodes.element_mut(index).unwrap();
             node.field_mut("name")
                 .unwrap()
-                .set(crate::TagFieldData::OldStringId(crate::fields::StringIdData { string: "added_node".to_owned() }))
+                .set(crate::TagFieldData::OldStringId(crate::tag_files::tag_fields::StringIdData { string: "added_node".to_owned() }))
                 .unwrap();
             index
         };
@@ -1956,7 +1956,7 @@ mod tests {
         tag.root_mut()
             .field_mut("template")
             .expect("template")
-            .set(crate::TagFieldData::TagReference(crate::fields::TagReferenceData {
+            .set(crate::TagFieldData::TagReference(crate::tag_files::tag_fields::TagReferenceData {
                 group_tag_and_name: Some((u32::MAX, "effects\\fire\tbad".to_owned())),
             }))
             .expect("set the reference");

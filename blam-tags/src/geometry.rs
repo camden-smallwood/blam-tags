@@ -28,8 +28,8 @@
 //! World-units → JMS/ASS centimeter scale factor `SCALE` also
 //! lives here so both format modules use the same value.
 
-use crate::api::TagStruct;
-use crate::fields::TagFieldData;
+use crate::tag_files::tag_groups::TagStruct;
+use crate::tag_files::tag_fields::TagFieldData;
 use crate::math::{RealPoint2d, RealPoint3d};
 use crate::render_model::MeshVertexType;
 
@@ -542,7 +542,7 @@ pub(crate) struct EdgeRow {
 /// now and every walker calls it, because the exporter and the verifier disagreeing
 /// about what an index means is worse than either being wrong alone — the verifier
 /// agrees with itself, reports the tree sound, and the export is missing collision.
-pub(crate) fn index_field(tag: &crate::api::TagStruct<'_>, name: &str) -> i32 {
+pub(crate) fn index_field(tag: &crate::tag_files::tag_groups::TagStruct<'_>, name: &str) -> i32 {
     let Some(value) = tag.field(name).and_then(|field| field.value()) else {
         return -1;
     };
@@ -568,7 +568,7 @@ pub(crate) fn index_field(tag: &crate::api::TagStruct<'_>, name: &str) -> i32 {
 /// A BSP's `edges` block as [`EdgeRow`]s, read once so the edge-ring walk
 /// doesn't go through the field API per step. Missing fields read as `-1`, and
 /// every index goes through [`index_field`] — these are unsigned words.
-pub(crate) fn read_edge_rows(edges: &crate::api::TagBlock<'_>) -> Vec<EdgeRow> {
+pub(crate) fn read_edge_rows(edges: &crate::tag_files::tag_groups::TagBlock<'_>) -> Vec<EdgeRow> {
     (0..edges.len())
         .map(|k| {
             let e = edges.element(k).unwrap();
@@ -921,7 +921,7 @@ mod tests {
 #[cfg(test)]
 mod edge_index_tests {
     use super::read_edge_rows;
-    use crate::fields::TagFieldData;
+    use crate::tag_files::tag_fields::TagFieldData;
     use crate::TagFile;
 
     const BSP: &str = "regions[0]/permutations[0]/bsps[0]/bsp";

@@ -31,7 +31,7 @@ use std::f32::consts::FRAC_1_SQRT_2;
 use blam_tags::bitmap::decode::decode_to_rgba8;
 use blam_tags::bitmap::format::mip_extent;
 use blam_tags::bitmap::{Bitmap, BitmapType, subresource_offset};
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::math::RealPoint3d;
 use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::runtime::fold;

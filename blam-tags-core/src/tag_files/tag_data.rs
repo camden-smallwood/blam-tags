@@ -14,11 +14,11 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::api::TagSetError;
+use crate::tag_files::tag_groups::TagSetError;
 use crate::error::TagReadError;
-use crate::fields::{deserialize_field, encode_null_padded_string, serialize_field, TagFieldData, TagFieldType};
+use crate::tag_files::tag_fields::{deserialize_field, encode_null_padded_string, serialize_field, TagFieldData, TagFieldType};
 use crate::io::*;
-use crate::layout::{TagBlockLayout, TagFieldLayout, TagLayout, TagStructLayout};
+use crate::tag_files::tag_group_layout::{TagBlockLayout, TagFieldLayout, TagLayout, TagStructLayout};
 use crate::xsync::XSyncState;
 
 /// A struct within a tag's data tree. Owns its `sub_chunks` (nested
@@ -190,7 +190,7 @@ pub enum TagResourceChunk {
 /// `block_index` are positions in the tag's *own* tables, so a tree parsed
 /// against one layout describes different fields when read against another.
 /// This is what makes moving a parsed subtree between two tags expressible —
-/// and it is only sound because [`crate::schema_compat`] has already proven the
+/// and it is only sound because [`crate::tag_files::schema_compat`] has already proven the
 /// two layouts describe the same shape, which is why `map` is the proof's
 /// return value rather than something a caller can assemble.
 ///
@@ -204,10 +204,10 @@ pub enum TagResourceChunk {
 /// on one side belongs before field *k* on the other.
 pub fn retarget_struct_data(
     source: &TagStructData,
-    map: &crate::schema_compat::StructIndexMap,
+    map: &crate::tag_files::schema_compat::StructIndexMap,
     target_layout: &TagLayout,
-) -> Result<TagStructData, crate::api::TagResourceCopyError> {
-    use crate::api::TagResourceCopyError as Refusal;
+) -> Result<TagStructData, crate::tag_files::tag_groups::TagResourceCopyError> {
+    use crate::tag_files::tag_groups::TagResourceCopyError as Refusal;
 
     // A Halo 2 struct carries a 16-byte on-disk header describing itself.
     // Classic tags have no pageable resources, so this is a can't-happen guard
@@ -264,10 +264,10 @@ pub fn retarget_struct_data(
 
 fn retarget_block_data(
     source: &TagBlockData,
-    map: &crate::schema_compat::StructIndexMap,
+    map: &crate::tag_files::schema_compat::StructIndexMap,
     target_layout: &TagLayout,
-) -> Result<TagBlockData, crate::api::TagResourceCopyError> {
-    use crate::api::TagResourceCopyError as Refusal;
+) -> Result<TagBlockData, crate::tag_files::tag_groups::TagResourceCopyError> {
+    use crate::tag_files::tag_groups::TagResourceCopyError as Refusal;
 
     if source.classic_block_header.is_some() || source.classic_trailing.is_some() {
         return Err(Refusal::ClassicContainer);
@@ -312,7 +312,7 @@ fn retarget_block_data(
 ///
 /// Field names embed markup — `:units`, `#help`, `[range]`, `{alias}`,
 /// `*`/`!`/`^` flags, and the Halo 2 `model_animation_graph` `|<code>` dumper
-/// suffix (see [`crate::field_name`]). Different tag sources store a name at
+/// suffix (see [`crate::tag_files::tag_field_names`]). Different tag sources store a name at
 /// different stages of cleaning (classic `from_json` keeps `[range]`; some
 /// modern blays keep `*`; jmad blocks keep `|<code>`), and callers may query
 /// with either the clean or a marked-up name. Cleaning both sides makes lookups
@@ -320,7 +320,7 @@ fn retarget_block_data(
 /// built from a raw name like `ambient color:[0,255]` or `animations|ABCDCC`
 /// still resolve.
 pub fn field_name_matches(stored: Option<&str>, query: &str) -> bool {
-    clean_field_name_matches(stored, &crate::field_name::clean_field_name(query))
+    clean_field_name_matches(stored, &crate::tag_files::tag_field_names::clean_field_name(query))
 }
 
 /// [`field_name_matches`] for a query that is already clean, so a loop over a
@@ -328,7 +328,7 @@ pub fn field_name_matches(stored: Option<&str>, query: &str) -> bool {
 pub fn clean_field_name_matches(stored: Option<&str>, clean_query: &str) -> bool {
     let Some(stored) = stored else { return false };
     first_byte_may_match(stored.as_bytes().first().copied(), clean_query)
-        && crate::field_name::clean_field_name(stored) == clean_query
+        && crate::tag_files::tag_field_names::clean_field_name(stored) == clean_query
 }
 
 /// [`clean_field_name_matches`] for the layout name at `name_offset`, ruling
@@ -357,7 +357,7 @@ fn stored_name_bytes_match(strings: &[u8], offset: usize, query: &[u8]) -> Optio
     }
     let rest = &stored[query.len()..];
     for (i, &byte) in rest.iter().enumerate() {
-        if crate::field_name::is_name_marker(byte) {
+        if crate::tag_files::tag_field_names::is_name_marker(byte) {
             // The slow path reads the whole name as UTF-8 before cleaning.
             return std::str::from_utf8(&rest[i..]).is_ok().then_some(true);
         }
@@ -599,7 +599,7 @@ impl TagStructData {
     ///
     /// `struct_raw` is the slice of the enclosing block's `raw_data`
     /// that covers exactly this struct's bytes — typically obtained
-    /// via `crate::path::lookup_from_struct` or a caller-computed offset. For
+    /// via `crate::tag_files::tag_field_resolve::lookup_from_struct` or a caller-computed offset. For
     /// sub-chunk leaf fields (string_id / tag_reference / data),
     /// walks `self.sub_chunks` to find the matching payload.
     pub fn parse_field(
@@ -619,7 +619,7 @@ impl TagStructData {
     }
 
     /// The stored integer of an enum or flags field, without its option
-    /// names; see [`crate::fields::read_option_value`].
+    /// names; see [`crate::tag_files::tag_fields::read_option_value`].
     pub fn option_value(
         &self,
         layout: &TagLayout,
@@ -627,7 +627,7 @@ impl TagStructData {
         field_index: usize,
         endian: Endian,
     ) -> Option<i64> {
-        crate::fields::read_option_value(layout, &self.placed_field(layout, field_index), struct_raw, endian)
+        crate::tag_files::tag_fields::read_option_value(layout, &self.placed_field(layout, field_index), struct_raw, endian)
     }
 
     /// A field with `offset` where it really lies in this struct's bytes.
@@ -879,8 +879,8 @@ impl TagStructData {
     /// `first_field_index` up to the terminator and returns the
     /// first match. Returns `None` if no such field exists.
     pub fn find_field_by_name(&self, layout: &TagLayout, name: &str) -> Option<usize> {
-        let name = crate::field_name::clean_field_name(name);
-        if crate::layout_cache::field_name_index_enabled() {
+        let name = crate::tag_files::tag_field_names::clean_field_name(name);
+        if crate::tag_files::single_tag_file_layout::field_name_index_enabled() {
             return layout.name_index.find(layout, self.struct_index as usize, &name);
         }
         let struct_layout = &layout.struct_layouts[self.struct_index as usize];
@@ -1439,7 +1439,7 @@ pub struct TagBlockData {
     /// operations (`add_element`, `insert_element`, `duplicate_element`,
     /// `remove_element`, `clear`). Held in **source-wire order** — for an
     /// Xbox 360 / BE-loaded tag the integers/floats within these
-    /// bytes are big-endian. Field readers in [`crate::fields`]
+    /// bytes are big-endian. Field readers in [`crate::tag_files::tag_fields`]
     /// dispatch on [`Self::endian`] when slicing.
     pub raw_data: Vec<u8>,
     /// Source byte order of [`Self::raw_data`]. Propagated from the
@@ -2198,7 +2198,7 @@ mod new_function_default_tests {
                 if !is_group {
                     continue;
                 }
-                let Ok(layout) = crate::layout::TagLayout::from_json(&path) else { continue };
+                let Ok(layout) = crate::tag_files::tag_group_layout::TagLayout::from_json(&path) else { continue };
                 for field in layout.fields.iter().filter(|field| field.field_type == TagFieldType::Data) {
                     data_fields += 1;
                     assert!(
@@ -2326,9 +2326,9 @@ mod new_element_block_index_default_tests {
 #[cfg(test)]
 mod orphan_empty_tgst_tests {
     use super::{read_sub_chunks, write_sub_chunks, TagStructData, TagSubChunkContent};
-    use crate::fields::TagFieldType;
+    use crate::tag_files::tag_fields::TagFieldType;
     use crate::io::{write_tag_chunk_header, Endian};
-    use crate::layout::TagLayout;
+    use crate::tag_files::tag_group_layout::TagLayout;
 
     /// The first field of `struct_index` that writes a chunk of its own, if it
     /// is not an array (arrays write none, their elements' fields do).
@@ -2424,18 +2424,18 @@ mod field_name_match_tests {
                     p.extension().is_some_and(|e| e == "json")
                         && !p.file_name().unwrap().to_string_lossy().starts_with('_')
                 }) {
-                    let Ok(layout) = crate::layout::TagLayout::from_json(&file) else { continue };
+                    let Ok(layout) = crate::tag_files::tag_group_layout::TagLayout::from_json(&file) else { continue };
                     for structure in &layout.struct_layouts {
                         let mut names = Vec::new();
                         let mut i = structure.first_field_index as usize;
-                        while layout.fields[i].field_type != crate::fields::TagFieldType::Terminator {
+                        while layout.fields[i].field_type != crate::tag_files::tag_fields::TagFieldType::Terminator {
                             names.push(layout.fields[i].name_offset as usize);
                             i += 1;
                         }
                         let queries: Vec<String> = names
                             .iter()
                             .filter_map(|&o| layout.get_string(o as u32))
-                            .map(|n| crate::field_name::clean_field_name(n).into_owned())
+                            .map(|n| crate::tag_files::tag_field_names::clean_field_name(n).into_owned())
                             .collect();
                         for &offset in &names {
                             for query in &queries {
@@ -2491,7 +2491,7 @@ mod field_name_match_tests {
 mod uniform_element_tests {
     use super::{TagBlockElements, TagStructData, TagSubChunkContent};
     use crate::io::Endian;
-    use crate::layout::TagLayout;
+    use crate::tag_files::tag_group_layout::TagLayout;
 
     /// A scaffold-only struct with an array in it, and a struct whose tree
     /// carries a payload (a tag reference), from the Halo 3 bsp schema.
@@ -2618,7 +2618,7 @@ mod complex_uniform_tests {
 mod dirty_tests {
     use super::{TagBlockData, TagStructData};
     use crate::io::Endian;
-    use crate::layout::TagLayout;
+    use crate::tag_files::tag_group_layout::TagLayout;
 
     #[test]
     fn add_element_preserves_versioned_classic_block_width() {

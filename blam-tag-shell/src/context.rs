@@ -9,8 +9,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use blam_tags::classic::{read_classic_tag_file, ClassicHeader};
-use blam_tags::layout::TagLayout;
+use blam_tags::tag_files::tag_files_dx9::{read_classic_tag_file, ClassicHeader};
+use blam_tags::tag_files::tag_group_layout::TagLayout;
 use blam_tags::monolithic::MonolithicCache;
 use blam_tags::paths::{derive_tags_root, resolve_tag_path};
 use blam_tags::text::{self, FormatOptions};

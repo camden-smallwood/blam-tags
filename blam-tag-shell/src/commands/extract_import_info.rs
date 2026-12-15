@@ -8,7 +8,7 @@
 //!
 //! Layout: each `files[i]` row carries the on-disk path the tool saw
 //! (`c:\mcc\release\h3\source\…\foo.JMS`) plus that file's bytes
-//! compressed with zlib. [`blam_tags::import_info`] reads the rows; each path
+//! compressed with zlib. [`blam_tags::tag_files::tag_import_definitions`] reads the rows; each path
 //! goes through [`blam_tags::paths::contained_path`] — drive letter stripped,
 //! separators normalized, anything that would climb out of `<output>`
 //! refused — and the decompressed bytes are written to `<output>/<that path>`.
@@ -37,7 +37,7 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Context, Result};
 
 use crate::context::CliContext;
-use blam_tags::import_info::{import_info_struct, tag_files, ImportInfoHeader};
+use blam_tags::tag_files::tag_import_definitions::{import_info_struct, tag_files, ImportInfoHeader};
 use blam_tags::paths::tag_stem;
 
 pub fn run(
@@ -153,7 +153,7 @@ pub fn run(
             without_bytes += 1;
             eprintln!(
                 "  [{idx:>3}] {path}: {} ({} bytes recorded)",
-                blam_tags::import_info::NO_BYTES,
+                blam_tags::tag_files::tag_import_definitions::NO_BYTES,
                 file.size,
             );
             continue;

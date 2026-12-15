@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use blam_tags_core::fields::{StringIdData, TagFieldData, TagFieldType, TagReferenceData};
+use blam_tags_core::tag_files::tag_fields::{StringIdData, TagFieldData, TagFieldType, TagReferenceData};
 use blam_tags_core::game::GameId;
 use blam_tags_core::{TagFieldMut, TagStructMut};
 

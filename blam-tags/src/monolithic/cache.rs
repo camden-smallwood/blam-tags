@@ -21,9 +21,9 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
+use crate::tag_files::tag_data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
 use crate::error::TagReadError;
-use crate::file::TagFile;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::io::Endian;
 use crate::io::slice;
 
@@ -1021,7 +1021,7 @@ mod hydrate_warning_tests {
 #[cfg(test)]
 mod hydrate_resource_tests {
     use super::hydrate_resource_chunk;
-    use crate::data::TagResourceChunk;
+    use crate::tag_files::tag_data::TagResourceChunk;
 
     /// A v3 `tgxc` payload with no body: the 8-byte prefix and a header naming
     /// the primary region `(primary_at, primary_size)` and the secondary one

@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::api::TagField;
-use crate::fields::parse_group_tag;
+use crate::tag_files::tag_groups::TagField;
+use crate::tag_files::tag_fields::parse_group_tag;
 
 /// `tag_data_definition` flag: the bytes are text.
 const DATA_IS_TEXT: u32 = 1 << 1;

@@ -258,7 +258,7 @@ pub(super) fn analyze_conversion_inner(
 /// what kind of conversion.
 fn classify_pair(source: &TagFile, source_game: &str, target_game: &str) -> Result<PairKind, String> {
     // Byte order is not a barrier in either container. Reading dispatches on
-    // `TagFile::endian` all the way down (see `crate::fields`), and the target is
+    // `TagFile::endian` all the way down (see `crate::tag_files::tag_fields`), and the target is
     // little-endian from birth — it is either built by `TagFile::new`, which
     // hard-codes `Endian::Le`, or borrowed from a kit tag, and
     // `find_native_target_template` only accepts a little-endian one. So the field

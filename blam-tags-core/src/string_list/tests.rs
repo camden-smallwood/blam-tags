@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use crate::classic::{ClassicHeader, read_classic_tag_file};
+use crate::tag_files::tag_files_dx9::{ClassicHeader, read_classic_tag_file};
 use crate::game::GameId;
-use crate::layout::TagLayout;
+use crate::tag_files::tag_group_layout::TagLayout;
 use crate::TagFile;
 
 use super::*;
@@ -992,7 +992,7 @@ fn hud_text(shown: &str) -> String {
 }
 
 fn hud_tag(text: &str) -> TagFile {
-    let mut tag = TagFile::new_classic(definitions().join("haloce_mcc/hud_message_text.json"), crate::classic::ClassicEngine::HaloCe).unwrap();
+    let mut tag = TagFile::new_classic(definitions().join("haloce_mcc/hud_message_text.json"), crate::tag_files::tag_files_dx9::ClassicEngine::HaloCe).unwrap();
     let entry = StringEntry { id: Some("message".into()), texts: vec![Some(text.into())] };
     apply_string_list_edits(&mut tag, Some(GameId::HaloCe), &[StringListEdit::Insert { at: 0, entries: vec![entry] }]).unwrap();
     tag
@@ -1162,7 +1162,7 @@ fn hud_hceek_corpus_rebuild_edit_and_source_comparison() {
         // never runs the encoder. Encode the same list into a fresh tag and
         // hold it to what tool.exe wrote: the text blob and both blocks,
         // field by field.
-        let mut fresh = TagFile::new_classic(definitions().join("haloce_mcc/hud_message_text.json"), crate::classic::ClassicEngine::HaloCe).unwrap();
+        let mut fresh = TagFile::new_classic(definitions().join("haloce_mcc/hud_message_text.json"), crate::tag_files::tag_files_dx9::ClassicEngine::HaloCe).unwrap();
         write_string_list(&mut fresh, &list).unwrap();
         for block in ["text data", "messages", "message elements"] {
             assert_eq!(hud_field_values(&fresh, block), hud_field_values(&tag, block), "{}: {block}", path.display());

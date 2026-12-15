@@ -603,7 +603,7 @@ pub fn object_struct(s: TagStruct<'_>, depth: u32) -> Option<TagStruct<'_>> {
     if depth >= 4 {
         return None;
     }
-    let inner = s.fields().find(|f| f.field_type() == blam_tags::fields::TagFieldType::Struct)?.as_struct()?;
+    let inner = s.fields().find(|f| f.field_type() == blam_tags::tag_files::tag_fields::TagFieldType::Struct)?.as_struct()?;
     object_struct(inner, depth + 1)
 }
 

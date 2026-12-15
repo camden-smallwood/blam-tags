@@ -268,8 +268,8 @@ fn clear_indices_past_truncated_blocks(target: &mut TagFile, context: &mut Conve
         return;
     }
     let game_dir = context.definitions_root.join(context.target_game.as_str());
-    let cleared = crate::index_targets::IndexTargets::load(&game_dir)
-        .and_then(|targets| crate::block_remap::clear_block_indices_past_the_end(target, &targets));
+    let cleared = crate::tag_files::tag_group_editing::block_index_targets::IndexTargets::load(&game_dir)
+        .and_then(|targets| crate::tag_files::tag_group_editing::block_references::clear_block_indices_past_the_end(target, &targets));
     match cleared {
         Ok(cleared) => {
             for (path, block) in cleared {

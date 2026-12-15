@@ -25,7 +25,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use blam_tags::api::{TagBlock, TagStruct};
+use blam_tags::tag_files::tag_groups::{TagBlock, TagStruct};
 use blam_tags::element_label::ElementLabels;
 use blam_tags::jms::JmsFile;
 use blam_tags::render_import::{render_model_from_jms, RenderOptions};
@@ -140,7 +140,7 @@ fn largest_source_jms(kit: &Path) -> Option<(String, String)> {
         let Ok(tag) = TagFile::read(&tag_path) else { continue };
         read += 1;
         let Some(info) = tag.import_info() else { continue };
-        let Some(files) = blam_tags::import_info::files(&info) else { continue };
+        let Some(files) = blam_tags::tag_files::tag_import_definitions::files(&info) else { continue };
         with_info += 1;
         for file in &files {
             let extension = file.path.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
@@ -349,9 +349,9 @@ fn label_block<'a>(
 
 #[cfg(feature = "halo5")]
 fn h5_patch(path: &Path, definitions: Option<&str>) {
-    use blam_tags::layout::TagLayout;
+    use blam_tags::tag_files::tag_group_layout::TagLayout;
     let bytes = std::fs::read(path).unwrap_or_else(|e| skip(&format!("no Halo 5 tag: {}: {e}", path.display())));
-    if !blam_tags::halo5::looks_like_halo5(&bytes) {
+    if !blam_tags::tag_files::single_tag_file_halo5::looks_like_halo5(&bytes) {
         skip(&format!("{} is not a Halo 5 tag", path.display()));
     }
     let definitions = definitions.map_or_else(|| common::definitions("halo5_guardians"), PathBuf::from);
@@ -359,7 +359,7 @@ fn h5_patch(path: &Path, definitions: Option<&str>) {
     let schema = definitions.join(format!("{extension}.json"));
     let (layout, meta) = TagLayout::from_json_with_meta(&schema).unwrap_or_else(|e| skip(&format!("{}: {e}", schema.display())));
     let layout = std::sync::Arc::new(layout);
-    let (parse, tag) = best(|| blam_tags::halo5::read_halo5_tag_file(&bytes, layout.clone(), meta.tag));
+    let (parse, tag) = best(|| blam_tags::tag_files::single_tag_file_halo5::read_halo5_tag_file(&bytes, layout.clone(), meta.tag));
     let tag = tag.unwrap_or_else(|e| skip(&format!("{}: {e}", path.display())));
     let (patch, written) = best(|| tag.write_to_bytes());
     let same = written.is_ok_and(|w| w == bytes);

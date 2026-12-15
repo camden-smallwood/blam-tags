@@ -12,9 +12,9 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use blam_tags::api::TagField;
-use blam_tags::fields::TagFieldData;
-use blam_tags::file::TagFile;
+use blam_tags::tag_files::tag_groups::TagField;
+use blam_tags::tag_files::tag_fields::TagFieldData;
+use blam_tags::tag_files::single_tag_file::TagFile;
 
 /// The system allocator, counting this thread's allocations, so tests on
 /// other threads do not disturb a count.
@@ -120,7 +120,7 @@ fn borrowed(field: &TagField<'_>) -> Option<TagFieldData> {
 
 /// Every enum and flags field under `root`, the borrowed read compared with
 /// `value()`; returns how many were compared.
-fn compare_struct(root: blam_tags::api::TagStruct<'_>, path: &str) -> usize {
+fn compare_struct(root: blam_tags::tag_files::tag_groups::TagStruct<'_>, path: &str) -> usize {
     let mut compared = 0;
     for field in root.fields() {
         if let Some(read) = borrowed(&field) {

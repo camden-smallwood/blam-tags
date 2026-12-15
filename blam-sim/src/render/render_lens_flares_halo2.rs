@@ -129,7 +129,7 @@ pub struct LensFlareDefinition {
 }
 
 fn bounds_of(s: &TagStruct<'_>, name: &str) -> (f32, f32) {
-    use blam_tags::fields::TagFieldData;
+    use blam_tags::tag_files::tag_fields::TagFieldData;
     match s.field(name).and_then(|f| f.value()) {
         Some(TagFieldData::RealBounds(b) | TagFieldData::FractionBounds(b) | TagFieldData::AngleBounds(b)) => (b.lower, b.upper),
         _ => (0.0, 0.0),

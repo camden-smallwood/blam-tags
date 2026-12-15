@@ -7,7 +7,7 @@
 //! their declared options, block indices, every numeric and math type.
 //! Everything is derived from a counter, so a tag is the same on every run.
 
-use blam_tags::classic::ClassicEngine;
+use blam_tags::tag_files::tag_files_dx9::ClassicEngine;
 use blam_tags::math::{
     ArgbColor, Bounds, Point2d, RealAhsvColor, RealArgbColor, RealEulerAngles2d, RealEulerAngles3d,
     RealHsvColor, RealPlane2d, RealPlane3d, RealPoint2d, RealPoint3d, RealQuaternion,
@@ -78,7 +78,7 @@ pub fn read_back(game: &str, group: &str, bytes: &[u8]) -> Result<TagFile, Strin
         Some(_) => {
             let path = super::definitions(game).join(format!("{group}.json"));
             let layout = blam_tags::TagLayout::from_json(&path).map_err(|e| e.to_string())?;
-            blam_tags::classic::read_classic_tag_file(bytes, layout).map_err(|e| e.to_string())
+            blam_tags::tag_files::tag_files_dx9::read_classic_tag_file(bytes, layout).map_err(|e| e.to_string())
         }
         None => TagFile::read_from_bytes(bytes).map_err(|e| e.to_string()),
     }

@@ -629,8 +629,8 @@ mod render_method_extern_tests {
 #[cfg(test)]
 mod sampler_mode_name_tests {
     use super::*;
-    use crate::fields::TagFieldData;
-    use crate::file::TagFile;
+    use crate::tag_files::tag_fields::TagFieldData;
+    use crate::tag_files::single_tag_file::TagFile;
 
     /// A Reach option keeps its own sampler mode names and its stored
     /// defaults. Halo 3's typed modes have no `mirroronce` or `texture array

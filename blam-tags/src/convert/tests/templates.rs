@@ -334,7 +334,7 @@ fn halo3_player_response_generates_reach_companion_tags() {
     let mut responses = responses_field.as_block_mut().unwrap();
     let response_index = responses.add_element();
     let response = responses.element_mut(response_index).unwrap();
-    crate::api::default_new_element_fields(response);
+    crate::tag_files::tag_groups::default_new_element_fields(response);
     let mut response = responses.element_mut(response_index).unwrap();
     let response_type = field_ordinal_by_key(response.as_ref(), "response type").unwrap();
     response

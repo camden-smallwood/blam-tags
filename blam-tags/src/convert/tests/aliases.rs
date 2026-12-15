@@ -61,7 +61,7 @@ fn clean_field_key_is_the_round_trip_for_every_schema_name() {
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
             .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('_'))
         {
-            let Ok(layout) = crate::layout::TagLayout::from_json(&definition) else { continue };
+            let Ok(layout) = crate::tag_files::tag_group_layout::TagLayout::from_json(&definition) else { continue };
             for field in &layout.fields {
                 let name = layout.get_string(field.name_offset).unwrap_or("");
                 assert_eq!(clean_field_key(name), clean_field_key_round_trip(name), "{name:?}");

@@ -11,7 +11,7 @@ const DDS_HEADER: usize = 128;
 
 use blam_tags::bitmap::decode::decode_to_rgba8;
 use blam_tags::bitmap::Bitmap;
-use blam_tags::file::TagFile;
+use blam_tags::tag_files::single_tag_file::TagFile;
 
 // `None` only when the kit is not configured: a tag missing from a kit that
 // is, or one that fails to read, fails the test rather than skipping it.

@@ -1,7 +1,7 @@
 //! Value translation: enums, flags and flag families, integers, reals, and the type and meaningful-value predicates.
 
 use super::*;
-use crate::field_name::option_key;
+use crate::tag_files::tag_field_names::option_key;
 
 pub(super) fn convert_enum(
     source: TagField<'_>,

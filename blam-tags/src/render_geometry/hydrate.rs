@@ -14,8 +14,8 @@
 //! code (`crate::jms`, etc.) walks the same shape regardless of
 //! origin.
 
-use crate::api::{TagStruct, TagStructMut};
-use crate::fields::TagFieldData;
+use crate::tag_files::tag_groups::{TagStruct, TagStructMut};
+use crate::tag_files::tag_fields::TagFieldData;
 use crate::monolithic::FixupAddress;
 use crate::render_geometry::{
     decode_vertex_buffer, AuthorVertex, MeshVertexType, RenderGeometryResource,

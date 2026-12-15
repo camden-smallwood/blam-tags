@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use blam_tags::TagStruct;
-use blam_tags::fields::TagFieldType;
+use blam_tags::tag_files::tag_fields::TagFieldType;
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
 
 use crate::geometry::geometry_sampling::{

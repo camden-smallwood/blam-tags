@@ -7,10 +7,10 @@
 use std::io::{Read, Seek};
 use std::sync::Arc;
 
-use crate::data::TagBlockData;
+use crate::tag_files::tag_data::TagBlockData;
 use crate::error::TagReadError;
 use crate::io::*;
-use crate::layout::TagLayout;
+use crate::tag_files::tag_group_layout::TagLayout;
 
 /// One of the four top-level chunks in a tag file: `tag!` (main
 /// payload), `want` (dependency list), `info` (import info), or
@@ -58,7 +58,7 @@ impl TagStream {
 
         // Shared with every tag read before whose `blay` chunk is the same
         // bytes, as tool's layout cache shares it (`layout_cache`).
-        let layout = crate::layout_cache::read_layout_shared(reader, endian, end)?;
+        let layout = crate::tag_files::single_tag_file_layout::read_layout_shared(reader, endian, end)?;
         let root_block_layout = &layout.block_layouts[layout.header.tag_group_block_index as usize];
 
         // The 'bdat' chunk — version 1, not 0.
@@ -74,7 +74,7 @@ impl TagStream {
             endian,
             block_data_end,
             0,
-            &mut crate::data::ReadCache::default(),
+            &mut crate::tag_files::tag_data::ReadCache::default(),
         )?;
 
         check_chunk_end(reader, "bdat", block_data_offset, block_data_header.size)?;

@@ -21,7 +21,7 @@
 //! constants and its `model_fogged` choice, and the fog screen.
 
 use blam_tags::TagStruct;
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::math::RealPlane3d;
 use blam_tags_definitions::runtime::fold;
 

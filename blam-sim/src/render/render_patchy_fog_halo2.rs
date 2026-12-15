@@ -47,7 +47,7 @@
 //! used as 0.
 
 use blam_tags::TagStruct;
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 
 use crate::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog};
 use crate::structures::structures::tag_ref_field;

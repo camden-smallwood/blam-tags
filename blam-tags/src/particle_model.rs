@@ -69,7 +69,7 @@ use crate::jmi::JmiFile;
 use crate::jms::read_point_or_vec;
 use crate::math::{RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
 use crate::{JmsError, JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex, TagFile};
-use crate::api::TagStruct;
+use crate::tag_files::tag_groups::TagStruct;
 
 /// A decoded particle-model vertex, in **tag space**: world units,
 /// decompressed through the compression bounds, UVs unflipped. This is

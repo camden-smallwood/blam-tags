@@ -24,7 +24,7 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-use blam_tags::schema_compat::{compare_group_layouts, struct_trees_are_wire_identical, AliasIndex, CompatSeverity};
+use blam_tags::tag_files::schema_compat::{compare_group_layouts, struct_trees_are_wire_identical, AliasIndex, CompatSeverity};
 use blam_tags::TagFile;
 
 fn definition_tag(game: &str, group: &str) -> TagFile {

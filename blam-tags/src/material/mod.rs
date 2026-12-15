@@ -18,8 +18,8 @@ pub use submit::{
     TEXTURE_TRANSFORM_REGISTERS, VERTEX_REGISTERS,
 };
 
-use crate::api::TagStruct;
-use crate::file::TagFile;
+use crate::tag_files::tag_groups::TagStruct;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::render_method::GlobalSortLayer;
 use crate::tag_function::TagFunction;
 
@@ -230,7 +230,7 @@ impl MaterialParameter {
         let byte = |name: &str| s.read_int_any(name).unwrap_or(0) as u8;
         let word = |name: &str| s.read_int_any(name).unwrap_or(0) as u16;
         let color = match s.field("color").and_then(|field| field.value()) {
-            Some(crate::fields::TagFieldData::RealArgbColor(color)) => [color.alpha, color.red, color.green, color.blue],
+            Some(crate::tag_files::tag_fields::TagFieldData::RealArgbColor(color)) => [color.alpha, color.red, color.green, color.blue],
             _ => [0.0; 4],
         };
         let vector = s.read_vec3("vector");

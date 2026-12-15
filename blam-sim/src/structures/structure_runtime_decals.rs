@@ -207,7 +207,7 @@ fn decal_definition(
         ..DecalDefinition::default()
     };
     // The embedded render method (`actual shader?`), the element's one struct.
-    let shader = e.fields().find(|f| f.field_type() == blam_tags::fields::TagFieldType::Struct).and_then(|f| f.as_struct());
+    let shader = e.fields().find(|f| f.field_type() == blam_tags::tag_files::tag_fields::TagFieldType::Struct).and_then(|f| f.as_struct());
     let Some(rm) = shader.and_then(|s| RenderMethod::from_struct(&s).ok()) else {
         return out;
     };

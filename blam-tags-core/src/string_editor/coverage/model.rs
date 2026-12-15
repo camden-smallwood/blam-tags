@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{add, game_definitions, KitSource};
-use crate::fields::{StringIdData, TagFieldData, TagReferenceData};
+use crate::tag_files::tag_fields::{StringIdData, TagFieldData, TagReferenceData};
 use crate::game::GameId;
 use crate::string_editor::{Context, StringEditors, TagSource};
 use crate::{TagFile, TagFieldType};

@@ -9,8 +9,8 @@ use crate::math::{RealPoint3d, RealQuaternion};
 /// render_model round trip keeps it rather than writing black.
 #[test]
 fn a_gen3_raw_vertex_keeps_its_colour() {
-    use crate::fields::TagFieldData;
-    let mut tag = crate::file::TagFile::new(crate::test_kits::definition("haloreach_mcc/render_model.json")).unwrap();
+    use crate::tag_files::tag_fields::TagFieldData;
+    let mut tag = crate::tag_files::single_tag_file::TagFile::new(crate::test_kits::definition("haloreach_mcc/render_model.json")).unwrap();
     let color = RealPoint3d { x: 0.25, y: 0.5, z: 1.0 };
     {
         let mut root = tag.root_mut();
@@ -35,8 +35,8 @@ fn a_gen3_raw_vertex_keeps_its_colour() {
 /// as Tool writes it, and a node past 127 keeps its node.
 #[test]
 fn a_marker_exports_its_scale_as_a_radius_and_keeps_a_high_node() {
-    use crate::fields::TagFieldData;
-    let mut tag = crate::file::TagFile::new(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
+    use crate::tag_files::tag_fields::TagFieldData;
+    let mut tag = crate::tag_files::single_tag_file::TagFile::new(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
     {
         let mut root = tag.root_mut();
         let mut groups = root.field_mut("marker groups").unwrap();
@@ -59,9 +59,9 @@ fn a_marker_exports_its_scale_as_a_radius_and_keeps_a_high_node() {
 /// second leaves no material behind with no triangles.
 #[test]
 fn a_shared_mesh_keeps_the_first_cells_label_and_leaves_no_orphan_material() {
-    use crate::fields::TagFieldData;
+    use crate::tag_files::tag_fields::TagFieldData;
     use crate::tag_writer::string_id;
-    let mut tag = crate::file::TagFile::new(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
+    let mut tag = crate::tag_files::single_tag_file::TagFile::new(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
     {
         let mut root = tag.root_mut();
         let mut meshes = root.field_path_mut("render geometry/meshes").unwrap();
@@ -104,8 +104,8 @@ fn a_shared_mesh_keeps_the_first_cells_label_and_leaves_no_orphan_material() {
 /// region for its triangles' 0 to name.
 #[test]
 fn halo_ce_collision_triangles_name_a_region_the_file_lists() {
-    use crate::fields::TagFieldData;
-    let mut tag = crate::file::TagFile::new(crate::test_kits::definition("haloce_mcc/model_collision_geometry.json")).unwrap();
+    use crate::tag_files::tag_fields::TagFieldData;
+    let mut tag = crate::tag_files::single_tag_file::TagFile::new(crate::test_kits::definition("haloce_mcc/model_collision_geometry.json")).unwrap();
     {
         let mut root = tag.root_mut();
         let mut regions = root.field_mut("regions").unwrap();
@@ -169,7 +169,7 @@ fn halo_ce_collision_triangles_name_a_region_the_file_lists() {
     assert_eq!(jms.regions, ["body", "head"]);
     assert_eq!(jms.triangles.iter().map(|t| t.region).collect::<Vec<_>>(), [1]);
 
-    let sbsp = crate::file::TagFile::new(crate::test_kits::definition("haloce_mcc/scenario_structure_bsp.json")).unwrap();
+    let sbsp = crate::tag_files::single_tag_file::TagFile::new(crate::test_kits::definition("haloce_mcc/scenario_structure_bsp.json")).unwrap();
     let collision = JmsFile::from_scenario_structure_bsp_ce_collision(&sbsp).unwrap();
     assert_eq!(collision.regions, [super::collision::CE_UNNAMED_REGION]);
 }
@@ -181,11 +181,11 @@ use crate::test_kits::kit_tags;
 /// zero-radius point at the node origin.
 #[test]
 fn a_shipped_gen3_physics_sphere_keeps_its_radius_and_centre() {
-    use crate::fields::TagFieldData;
+    use crate::tag_files::tag_fields::TagFieldData;
     use crate::geometry::SCALE;
     let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
     let path = tags.join("objects/characters/ambient_life/seagull/seagull.physics_model");
-    let tag = crate::file::TagFile::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let tag = crate::tag_files::single_tag_file::TagFile::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let jms = JmsFile::from_physics_model(&tag).expect("physics jms");
     let root = tag.root();
     let spheres = root.field_path("spheres").and_then(|f| f.as_block()).expect("a spheres block");
@@ -216,7 +216,7 @@ fn the_h2_masterchief_physics_model_exports_its_pinned_jms() {
     let path = tags.join("objects/characters/masterchief/masterchief.physics_model");
     let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/physics_model.json")).expect("layout");
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let tag = crate::classic::read_classic_tag_file(&bytes, layout).expect("decode the H2 physics_model");
+    let tag = crate::tag_files::tag_files_dx9::read_classic_tag_file(&bytes, layout).expect("decode the H2 physics_model");
     let mut text = Vec::new();
     JmsFile::from_physics_model_h2(&tag).expect("physics jms").write(&mut text, 8210).unwrap();
     let text = String::from_utf8(text).unwrap();
@@ -552,7 +552,7 @@ fn a_halo_ce_level_jms_carries_its_source_texture_coordinates() {
             .join("../definitions/haloce_mcc/scenario_structure_bsp.json"),
     )
     .expect("layout");
-    let tag = crate::classic::read_classic_tag_file(&std::fs::read(&bsp).unwrap(), layout).unwrap();
+    let tag = crate::tag_files::tag_files_dx9::read_classic_tag_file(&std::fs::read(&bsp).unwrap(), layout).unwrap();
     let jms = JmsFile::from_scenario_structure_bsp_ce(&tag).unwrap();
 
     // The source is JMS 8200, older than the parser reads: walk its

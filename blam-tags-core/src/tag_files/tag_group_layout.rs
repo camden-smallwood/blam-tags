@@ -4,13 +4,13 @@
 //! chunk for v2/v3; flat for v1).
 //!
 //! Everything here is *schema*, not instance data. Per-tag values live in
-//! [`crate::data`], which dispatches on the [`TagFieldType`] resolved on
+//! [`crate::tag_files::tag_data`], which dispatches on the [`TagFieldType`] resolved on
 //! each [`TagFieldLayout`] during layout read.
 
 use std::io::{Read, Seek, Write};
 
 use crate::error::TagReadError;
-use crate::fields::TagFieldType;
+use crate::tag_files::tag_fields::TagFieldType;
 use crate::io::*;
 
 /// An `sz[]` entry: a named list of strings, represented as a slice
@@ -101,7 +101,7 @@ impl TagFieldLayout {
 #[derive(Debug, Clone, Copy)]
 pub struct TagBlockLayout {
     /// Position in [`TagLayout::block_layouts`]. Tracked so
-    /// `crate::data::TagBlockData` can remember which block it came from.
+    /// `crate::tag_files::tag_data::TagBlockData` can remember which block it came from.
     pub index: u32,
     /// Offset into [`TagLayout::string_data`] of the block name.
     pub name_offset: u32,
@@ -121,7 +121,7 @@ pub struct TagResourceLayout {
     pub unknown: u32,
     /// Index into [`TagLayout::struct_layouts`] of the struct that
     /// wraps the resource payload when it's in
-    /// `crate::data::TagResourceChunk::Exploded` form.
+    /// `crate::tag_files::tag_data::TagResourceChunk::Exploded` form.
     pub struct_index: u32,
 }
 
@@ -142,7 +142,7 @@ pub struct TagInteropLayout {
 #[derive(Debug, Clone, Copy)]
 pub struct TagStructLayout {
     /// Position in [`TagLayout::struct_layouts`]. Tracked so
-    /// `crate::data::TagStructData` can remember which struct it came from.
+    /// `crate::tag_files::tag_data::TagStructData` can remember which struct it came from.
     pub index: u32,
     /// Stable identifier for the struct type across layout versions.
     pub guid: [u8;16],
@@ -286,10 +286,10 @@ pub struct TagLayout {
     /// built from `struct_tags`, which nothing changes afterwards.
     pub has_versioned_structs: bool,
     /// Field names by struct, for lookups by name; built as they are asked
-    /// for, and empty in a copy ([`crate::layout_cache::NameIndex`]). A
+    /// for, and empty in a copy ([`crate::tag_files::single_tag_file_layout::NameIndex`]). A
     /// layout changed in place after a lookup must not be looked up again:
     /// change a copy (`Arc::make_mut` of a shared layout makes one).
-    pub name_index: crate::layout_cache::NameIndex,
+    pub name_index: crate::tag_files::single_tag_file_layout::NameIndex,
 }
 
 /// One `tmpl` custom hole: where it sits, what template fills it, how wide.

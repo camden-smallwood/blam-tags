@@ -1840,11 +1840,11 @@ fn a_chosen_template_is_the_closest_one_its_kit_has() {
         .definitions()
         .root_struct()
         .fields()
-        .find(|field| crate::field_name::clean_field_name(field.name()) == "definitions")
+        .find(|field| crate::tag_files::tag_field_names::clean_field_name(field.name()) == "definitions")
         .and_then(|field| field.as_struct())
         .and_then(|definitions| {
             definitions.fields().find(|field| {
-                crate::field_name::clean_field_name(field.name()) == "animations"
+                crate::tag_files::tag_field_names::clean_field_name(field.name()) == "animations"
             })
         })
         .and_then(|field| field.as_block())
@@ -1852,7 +1852,7 @@ fn a_chosen_template_is_the_closest_one_its_kit_has() {
             block
                 .struct_definition()
                 .fields()
-                .map(|field| crate::field_name::clean_field_name(field.name()).into_owned())
+                .map(|field| crate::tag_files::tag_field_names::clean_field_name(field.name()).into_owned())
                 .collect()
         })
         .unwrap_or_default();

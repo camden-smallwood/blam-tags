@@ -15,7 +15,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use blam_tags::TagIndexError::OutOfRange;
-use blam_tags::block_remap::{BlockElementRemap, Remapped};
+use blam_tags::tag_files::tag_group_editing::block_references::{BlockElementRemap, Remapped};
 use clap::ValueEnum;
 
 use crate::context::CliContext;
@@ -205,11 +205,11 @@ pub fn run(ctx: &mut CliContext, request: BlockRequest<'_>) -> Result<()> {
     // game's definitions only each field's declared target is known.
     let remap = element_remap(action, index, index2, len);
     let rewritten = match &remap {
-        Some(remap) => blam_tags::block_remap::remap_block_index_references(
+        Some(remap) => blam_tags::tag_files::tag_group_editing::block_references::remap_block_index_references(
             &mut loaded.tag,
             &resolved,
             remap,
-            &blam_tags::index_targets::IndexTargets::default(),
+            &blam_tags::tag_files::tag_group_editing::block_index_targets::IndexTargets::default(),
         )
         .map_err(|error| anyhow::anyhow!("could not update block references: {error}"))?,
         None => 0,
@@ -269,8 +269,8 @@ fn element_remap(
     index: Option<usize>,
     index2: Option<usize>,
     len: usize,
-) -> Option<blam_tags::block_remap::BlockElementRemap> {
-    use blam_tags::block_remap::BlockElementRemap as Remap;
+) -> Option<blam_tags::tag_files::tag_group_editing::block_references::BlockElementRemap> {
+    use blam_tags::tag_files::tag_group_editing::block_references::BlockElementRemap as Remap;
     Some(match action {
         BlockAction::Count | BlockAction::Add => return None,
         BlockAction::Insert => {
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn nav_follows_an_element_that_moved_and_stops_at_one_that_went() {
-        use blam_tags::block_remap::BlockElementRemap as Remap;
+        use blam_tags::tag_files::tag_group_editing::block_references::BlockElementRemap as Remap;
         let mut nav = vec!["materials[2]".to_owned(), "name".to_owned()];
         assert!(super::follow_nav(&mut nav, "materials", &Remap::deleted(4, 1)).is_some());
         assert_eq!(nav, ["materials[1]", "name"]);

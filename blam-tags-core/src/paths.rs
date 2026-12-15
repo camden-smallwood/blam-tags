@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::fields::TagFieldData;
+use crate::tag_files::tag_fields::TagFieldData;
 use crate::TagStruct;
 
 /// Find the `tags/` ancestor of `path` and return everything up to

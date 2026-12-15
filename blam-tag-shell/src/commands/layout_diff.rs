@@ -1,12 +1,12 @@
 //! `layout-diff` — *schema*-level comparison: field adds / removes /
 //! moves / type changes between two tags, struct by struct, from
-//! [`blam_tags::schema_compare::diff_layouts`]. For *value* comparison see
+//! [`blam_tags::tag_files::schema_compare::diff_layouts`]. For *value* comparison see
 //! [`data-diff`](crate::commands::data_diff). Used when tracking down
 //! schema drift between engine versions or debugging a field whose layout
 //! changed on disk.
 
 use anyhow::Result;
-use blam_tags::schema_compare::{diff_layouts, FieldChangeKind};
+use blam_tags::tag_files::schema_compare::{diff_layouts, FieldChangeKind};
 use blam_tags::{format_group_tag, TagFile};
 
 pub fn run(file_a: &str, file_b: &str) -> Result<()> {

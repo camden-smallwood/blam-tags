@@ -11,9 +11,9 @@ use std::path::Path;
 use crate::error::TagReadError;
 use crate::io::*;
 use crate::io::atomic::{create_parent_dir, replace_file, replace_file_with_bytes, Commit};
-use crate::layout::TagLayout;
-use crate::classic::ClassicEngine;
-use crate::stream::TagStream;
+use crate::tag_files::tag_group_layout::TagLayout;
+use crate::tag_files::tag_files_dx9::ClassicEngine;
+use crate::tag_files::tag_group_stream_runtime::TagStream;
 
 /// Which on-disk container a [`TagFile`] uses — selects the write path.
 /// Set at read time and round-tripped: a tag read as classic writes back
@@ -26,7 +26,7 @@ pub enum TagContainer {
     /// tag is decoded (a save patches a copy of the bytes), so a cloned tag
     /// holds the same ones rather than a copy of the whole file.
     #[cfg(feature = "halo5")]
-    Halo5(std::sync::Arc<crate::halo5::NativeTag>),
+    Halo5(std::sync::Arc<crate::tag_files::single_tag_file_halo5::NativeTag>),
     /// MCC self-describing container (`tag!`/`blay`/`tgbl` chunks).
     Mcc,
     /// Classic (Halo CE / H2) flat tag — no embedded layout. Carries the
@@ -273,7 +273,7 @@ impl TagFile {
         };
         // The root element is a new element like any other: Guerilla's has its
         // block indices and empty references at NONE, not the zero-fill.
-        crate::api::default_new_element_fields(tag.root_mut());
+        crate::tag_files::tag_groups::default_new_element_fields(tag.root_mut());
         // Stamp the generation the profile's kit expects. The header's `version`
         // has to agree with the one the embedded layout carries — the engine
         // accepts an identifier only when exactly one of "build is -1" and "guid
@@ -290,7 +290,7 @@ impl TagFile {
 
     /// Assemble a [`TagFile`] from an already-built header + tag stream,
     /// with no optional streams. Used by the classic (Halo CE / H2)
-    /// reader in [`crate::classic`], which synthesizes the layout from a
+    /// reader in [`crate::tag_files::tag_files_dx9`], which synthesizes the layout from a
     /// JSON def rather than an embedded `blay` chunk.
     pub fn from_parts(
         header: TagFileHeader,
@@ -340,7 +340,7 @@ impl TagFile {
         if tag_file_size >= fixed_header.len() as u64 {
             reader.read_exact(&mut fixed_header)?;
             reader.seek(SeekFrom::Start(0))?;
-            if crate::classic::ClassicHeader::parse(&fixed_header).is_some() {
+            if crate::tag_files::tag_files_dx9::ClassicHeader::parse(&fixed_header).is_some() {
                 return Ok(None);
             }
             // A Halo 5 tag has no dependency-list stream either, and no
@@ -348,7 +348,7 @@ impl TagFile {
             // tag, so a caller falls back to reading it whole instead of
             // taking the error as an unreadable tag.
             #[cfg(feature = "halo5")]
-            if crate::halo5::looks_like_halo5(&fixed_header) {
+            if crate::tag_files::single_tag_file_halo5::looks_like_halo5(&fixed_header) {
                 return Ok(None);
             }
         }
@@ -392,7 +392,7 @@ impl TagFile {
             match &chunk_signature.to_be_bytes() {
                 b"want" => {
                     let stream = TagStream::read(chunk_signature, &mut reader, endian, tag_file_size)?;
-                    let Some(root) = crate::api::stream_root(&stream) else {
+                    let Some(root) = crate::tag_files::tag_groups::stream_root(&stream) else {
                         return Ok(Some(Vec::new()));
                     };
                     let mut refs = Vec::new();
@@ -566,13 +566,13 @@ impl TagFile {
     fn verify_saved(&self, temp_path: &Path) -> std::io::Result<()> {
         if let TagContainer::Classic { engine, .. } = self.container {
             let bytes = std::fs::read(temp_path)?;
-            crate::classic::ClassicHeader::parse(&bytes).ok_or_else(|| {
+            crate::tag_files::tag_files_dx9::ClassicHeader::parse(&bytes).ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "saved classic tag failed verification: invalid classic header",
                 )
             })?;
-            crate::classic::read_classic_body(&bytes[64..], &self.tag_stream.layout, engine)
+            crate::tag_files::tag_files_dx9::read_classic_body(&bytes[64..], &self.tag_stream.layout, engine)
                 .map_err(|error| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -581,7 +581,7 @@ impl TagFile {
                 })?;
         } else if self.is_halo5() {
             #[cfg(feature = "halo5")]
-            crate::halo5::read_halo5_tag_file(
+            crate::tag_files::single_tag_file_halo5::read_halo5_tag_file(
                 &std::fs::read(temp_path)?,
                 self.tag_stream.layout.clone(),
                 self.header.group_tag,
@@ -649,7 +649,7 @@ impl TagFile {
     /// `None` for MCC self-describing tags. Lets callers branch on the
     /// engine — e.g. preferring the color-plate source for classic
     /// bitmaps — without re-sniffing the header.
-    pub fn classic_engine(&self) -> Option<crate::classic::ClassicEngine> {
+    pub fn classic_engine(&self) -> Option<crate::tag_files::tag_files_dx9::ClassicEngine> {
         match self.container {
             TagContainer::Classic { engine, .. } => Some(engine),
             _ => None,
@@ -725,7 +725,7 @@ impl TagFile {
         // Classic (Halo CE / H2) tags serialize as flat bytes with a
         // reconstructed 64-byte header — no MCC chunking.
         if let TagContainer::Classic { engine, header } = &self.container {
-            return Ok(crate::classic::write_classic_tag(self, *engine, header));
+            return Ok(crate::tag_files::tag_files_dx9::write_classic_tag(self, *engine, header));
         }
         self.refuse_big_endian()?;
         let mut bytes = Vec::new();
@@ -1023,7 +1023,7 @@ fn patch_live_reload_checksum(bytes: &mut [u8], main_stream: std::ops::Range<usi
     }
     let main_stream = &bytes[main_stream];
     // Same CRC as the classic header's: reflected, init all-ones, no final XOR.
-    let checksum = crate::classic::classic_checksum(main_stream);
+    let checksum = crate::tag_files::tag_files_dx9::classic_checksum(main_stream);
     bytes[CHECKSUM_OFFSET..CHECKSUM_END].copy_from_slice(&checksum.to_le_bytes());
 }
 

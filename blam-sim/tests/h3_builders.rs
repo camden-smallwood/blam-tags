@@ -14,7 +14,7 @@ use blam_sim::sky_atm::atmosphere::{SkyAtmParameters, scattering_curves, sky_atm
 use blam_sim::structures::structure_cluster_palettes::{ClusterPalettes, cluster_palettes_build, read_cluster_bounds, read_cluster_data};
 use blam_sim::tag_files::TagCache;
 use blam_tags::TagFile;
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
 use blam_tags::test_kits::kit_tags;

@@ -190,8 +190,8 @@ impl From<std::io::Error> for StringEditorsError {
     fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
-impl From<crate::definitions_folder::ReadError> for StringEditorsError {
-    fn from(error: crate::definitions_folder::ReadError) -> Self {
+impl From<crate::tag_files::definitions_folder::ReadError> for StringEditorsError {
+    fn from(error: crate::tag_files::definitions_folder::ReadError) -> Self {
         match error.into_io() {
             Ok(error) => Self::Io(error),
             Err((path, error)) => Self::Json(path, error),
@@ -284,8 +284,8 @@ impl StringEditors {
     /// loads empty.
     pub fn load(game_dir: impl AsRef<Path>) -> Result<Self, StringEditorsError> {
         let game_dir = game_dir.as_ref();
-        let meta_path = crate::definitions_folder::meta_path(game_dir);
-        let meta: Meta = crate::definitions_folder::read_meta(game_dir)?;
+        let meta_path = crate::tag_files::definitions_folder::meta_path(game_dir);
+        let meta: Meta = crate::tag_files::definitions_folder::read_meta(game_dir)?;
         let mut specs = HashMap::new();
         for (name, value) in &meta.string_editors {
             let merged = resolve_like(&meta.string_editors, value, 0).ok_or_else(|| StringEditorsError::BadLike { file: meta_path.clone(), editor: name.clone() })?;
@@ -294,15 +294,15 @@ impl StringEditors {
         }
         let mut editors = StringEditors { specs, placement_palettes: meta.placement_palettes, ..Default::default() };
         for (tag, name) in &meta.tag_index {
-            if let Some(tag) = crate::fields::parse_group_tag(tag) {
+            if let Some(tag) = crate::tag_files::tag_fields::parse_group_tag(tag) {
                 editors.groups_by_name.insert(name.clone(), tag);
                 editors.group_names.insert(tag, name.clone());
             }
         }
-        for group_file in crate::definitions_folder::group_files(game_dir)? {
+        for group_file in crate::tag_files::definitions_folder::group_files(game_dir)? {
             let group: GroupFile = group_file.read()?;
             let path = group_file.path;
-            if let (Some(tag), Some(parent)) = (group.tag.as_deref().and_then(crate::fields::parse_group_tag), group.parent_tag.as_deref().and_then(crate::fields::parse_group_tag)) {
+            if let (Some(tag), Some(parent)) = (group.tag.as_deref().and_then(crate::tag_files::tag_fields::parse_group_tag), group.parent_tag.as_deref().and_then(crate::tag_files::tag_fields::parse_group_tag)) {
                 editors.parents.insert(tag, parent);
             }
             for (struct_name, structure) in &group.structs {
@@ -316,7 +316,7 @@ impl StringEditors {
                     // saved layouts may omit their names or the heading itself.
                     if field.field_type == "explanation" { continue; }
                     let name = field.name.as_deref().unwrap_or("");
-                    let clean_name = crate::field_name::clean_field_name(name).into_owned();
+                    let clean_name = crate::tag_files::tag_field_names::clean_field_name(name).into_owned();
                     let occurrence = seen.entry(clean_name.clone()).or_default();
                     *occurrence += 1;
                     let Some(editor) = &field.string_editor else { continue };
@@ -438,7 +438,7 @@ impl StringEditors {
     }
 
     pub(crate) fn group_tag(&self, name: &str) -> Option<u32> {
-        self.groups_by_name.get(name).copied().or_else(|| crate::fields::parse_group_tag(name))
+        self.groups_by_name.get(name).copied().or_else(|| crate::tag_files::tag_fields::parse_group_tag(name))
     }
 
     pub(crate) fn group_name(&self, tag: u32) -> Option<&str> { self.group_names.get(&tag).map(String::as_str) }

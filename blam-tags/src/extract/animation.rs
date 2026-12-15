@@ -461,9 +461,9 @@ pub fn build_defaults(
 /// name: its `default translation`, `default rotation`, and the scale `scale`
 /// reads from it. A later element with the same name replaces an earlier one.
 fn transforms_by_name(
-    block: Option<crate::api::TagBlock<'_>>,
+    block: Option<crate::tag_files::tag_groups::TagBlock<'_>>,
     name_field: &str,
-    scale: impl Fn(&crate::api::TagStruct<'_>) -> f32,
+    scale: impl Fn(&crate::tag_files::tag_groups::TagStruct<'_>) -> f32,
 ) -> HashMap<String, NodeTransform> {
     let mut by_name = HashMap::new();
     let Some(block) = block else { return by_name };

@@ -326,7 +326,7 @@ fn serial_size_patch_roundtrip() {
 /// the new tag re-parses and the `.uasset` reports the new length.
 #[test]
 fn size_changing_override_roundtrip() {
-    use crate::file::TagFile;
+    use crate::tag_files::single_tag_file::TagFile;
     use crate::iostore::{IoStoreArchive, is_tag_payload};
     let Some(pak0) = pak0() else {
         eprintln!("skipped: no BLAM_TEST_CE_PAK0");
@@ -442,7 +442,7 @@ fn a_donor_whose_header_claims_more_than_its_bytes_is_refused_not_sliced() {
 /// confirm it opens with the expected new chunk ids and a valid tag.
 #[test]
 fn native_create_tag_container() {
-    use crate::file::TagFile;
+    use crate::tag_files::single_tag_file::TagFile;
     use crate::iostore::IoStoreArchive;
     let Some(pak0) = pak0() else {
         eprintln!("skipped: no BLAM_TEST_CE_PAK0");
@@ -501,7 +501,7 @@ fn native_create_tag_container() {
 /// 2-chunk override (patched uasset + new ubulk); read the ubulk back.
 #[test]
 fn write_tag_override_helper_works() {
-    use crate::file::TagFile;
+    use crate::tag_files::single_tag_file::TagFile;
     use crate::iostore::IoStoreArchive;
     let Some(pak0) = pak0() else {
         eprintln!("skipped: no BLAM_TEST_CE_PAK0");

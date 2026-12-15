@@ -101,7 +101,7 @@ fn block<'a>(s: &TagStruct<'a>, name: &str) -> Vec<TagStruct<'a>> {
 /// its explanation after `#`).
 fn string_id_ci(s: &TagStruct<'_>, name: &str) -> Option<String> {
     match s.field_ci(name)?.value()? {
-        blam_tags::fields::TagFieldData::StringId(sid) | blam_tags::fields::TagFieldData::OldStringId(sid) => Some(sid.string).filter(|v| !v.is_empty()),
+        blam_tags::tag_files::tag_fields::TagFieldData::StringId(sid) | blam_tags::tag_files::tag_fields::TagFieldData::OldStringId(sid) => Some(sid.string).filter(|v| !v.is_empty()),
         _ => None,
     }
 }

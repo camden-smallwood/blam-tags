@@ -29,8 +29,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::api::{TagBlock, TagField, TagStruct};
-use crate::fields::{TagFieldData, TagFieldType};
+use crate::tag_files::tag_groups::{TagBlock, TagField, TagStruct};
+use crate::tag_files::tag_fields::{TagFieldData, TagFieldType};
 
 /// What the generic rule needs to know about one game. Loaded from its
 /// definitions folder with [`ElementLabels::load`].
@@ -80,7 +80,7 @@ pub struct ElementLabels {
     /// The game's `index_target` annotations: where a custom block index
     /// points, which its definition doesn't say. Empty when the labels were
     /// not loaded from a folder.
-    index_targets: crate::index_targets::IndexTargets,
+    index_targets: crate::tag_files::tag_group_editing::block_index_targets::IndexTargets,
 }
 
 thread_local! {
@@ -328,8 +328,8 @@ impl From<std::io::Error> for ElementLabelsError {
     fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
-impl From<crate::definitions_folder::ReadError> for ElementLabelsError {
-    fn from(error: crate::definitions_folder::ReadError) -> Self {
+impl From<crate::tag_files::definitions_folder::ReadError> for ElementLabelsError {
+    fn from(error: crate::tag_files::definitions_folder::ReadError) -> Self {
         match error.into_io() {
             Ok(error) => Self::Io(error),
             Err((path, error)) => Self::Json(path, error),
@@ -344,8 +344,8 @@ impl ElementLabels {
     /// with no settings gets gen3's rules.
     pub fn load(game_dir: impl AsRef<Path>) -> Result<Self, ElementLabelsError> {
         let game_dir = game_dir.as_ref();
-        let meta_path = crate::definitions_folder::meta_path(game_dir);
-        let meta: Meta = crate::definitions_folder::read_meta(game_dir)?;
+        let meta_path = crate::tag_files::definitions_folder::meta_path(game_dir);
+        let meta: Meta = crate::tag_files::definitions_folder::read_meta(game_dir)?;
         let json = |error| ElementLabelsError::Json(meta_path.clone(), error);
         let (settings, shared) = match meta.element_labels {
             Some(value) => (
@@ -375,17 +375,17 @@ impl ElementLabels {
         // Exactly four bytes: `parse_group_tag` would pad a shorter one.
         for (group, name) in meta.tag_index {
             if group.len() == 4
-                && let Some(tag) = crate::fields::parse_group_tag(&group)
+                && let Some(tag) = crate::tag_files::tag_fields::parse_group_tag(&group)
             {
                 labels.group_names.insert(tag, name);
             }
         }
-        for group_file in crate::definitions_folder::group_files(game_dir)? {
+        for group_file in crate::tag_files::definitions_folder::group_files(game_dir)? {
             let group: GroupNames = group_file.read()?;
-            let crate::definitions_folder::GroupFile { path, stem: file } = group_file;
+            let crate::tag_files::definitions_folder::GroupFile { path, stem: file } = group_file;
             if let Some(parent) = &group.parent_tag
                 && parent.len() == 4
-                && let Some(tag) = crate::fields::parse_group_tag(parent)
+                && let Some(tag) = crate::tag_files::tag_fields::parse_group_tag(parent)
                 && let Some(parent_file) = labels.group_names.get(&tag)
             {
                 labels.parent_files.insert(file.clone(), parent_file.clone());
@@ -431,7 +431,7 @@ impl ElementLabels {
                     .filter(|field| field.field_type != "explanation")
                     .find_map(|field| {
                         let name = field.name.as_deref().unwrap_or("");
-                        let clean_name = crate::field_name::clean_field_name(name).into_owned();
+                        let clean_name = crate::tag_files::tag_field_names::clean_field_name(name).into_owned();
                         let occurrence = seen.entry(clean_name.clone()).or_default();
                         *occurrence += 1;
                         name.contains('^').then(|| Marker { occurrence: *occurrence - 1, clean_name })
@@ -445,7 +445,7 @@ impl ElementLabels {
             }
         }
         labels.index_targets =
-            crate::index_targets::IndexTargets::load(game_dir).map_err(ElementLabelsError::IndexTargets)?;
+            crate::tag_files::tag_group_editing::block_index_targets::IndexTargets::load(game_dir).map_err(ElementLabelsError::IndexTargets)?;
         Ok(labels)
     }
 
@@ -861,7 +861,7 @@ impl ElementLabels {
 
     /// The block a block-index field points into, and the structs that hold
     /// it (the tag's root first), found by the engine's resolver
-    /// ([`crate::index_targets::IndexTargets::resolve_field`]): a custom
+    /// ([`crate::tag_files::tag_group_editing::block_index_targets::IndexTargets::resolve_field`]): a custom
     /// index through its `index_target` annotation, a declared one the way
     /// `c_tag_block_resolver::find_block_recursive` searches. `chain` starts
     /// at the tag's root and ends with the struct holding `field`.
@@ -916,7 +916,7 @@ fn chain_path(chain: &[TagStruct<'_>]) -> Option<String> {
         if same_struct(*outer, *inner) {
             continue;
         }
-        path = crate::index_targets::join(&path, &locate(*outer, *inner)?);
+        path = crate::tag_files::tag_group_editing::block_index_targets::join(&path, &locate(*outer, *inner)?);
     }
     Some(path)
 }
@@ -926,7 +926,7 @@ fn chain_path(chain: &[TagStruct<'_>]) -> Option<String> {
 /// not searched, so the cost is the size of `outer`'s inline fields.
 fn locate(outer: TagStruct<'_>, inner: TagStruct<'_>) -> Option<String> {
     for field in outer.fields_all() {
-        let step = crate::index_targets::segment(field);
+        let step = crate::tag_files::tag_group_editing::block_index_targets::segment(field);
         if let Some(block) = field.as_block() {
             if let Some(index) = block.iter().position(|entry| same_struct(entry, inner)) {
                 return Some(format!("{step}[{index}]"));
@@ -936,7 +936,7 @@ fn locate(outer: TagStruct<'_>, inner: TagStruct<'_>) -> Option<String> {
                 return Some(step);
             }
             if let Some(rest) = locate(nested, inner) {
-                return Some(crate::index_targets::join(&step, &rest));
+                return Some(crate::tag_files::tag_group_editing::block_index_targets::join(&step, &rest));
             }
         } else if let Some(array) = field.as_array() {
             for index in 0..array.len() {
@@ -946,7 +946,7 @@ fn locate(outer: TagStruct<'_>, inner: TagStruct<'_>) -> Option<String> {
                     return Some(step);
                 }
                 if let Some(rest) = locate(entry, inner) {
-                    return Some(crate::index_targets::join(&step, &rest));
+                    return Some(crate::tag_files::tag_group_editing::block_index_targets::join(&step, &rest));
                 }
             }
         }
@@ -985,7 +985,7 @@ fn legacy_inline_old_string_id(field: TagField<'_>, holder: Option<&TagStruct<'_
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let text = std::str::from_utf8(&bytes[..end]).ok()?.trim();
     let printable = !text.is_empty() && text.bytes().all(|b| (0x20..=0x7e).contains(&b));
-    printable.then(|| TagFieldData::OldStringId(crate::fields::StringIdData { string: text.to_owned() }))
+    printable.then(|| TagFieldData::OldStringId(crate::tag_files::tag_fields::StringIdData { string: text.to_owned() }))
 }
 
 /// A tag path's file name: the text after the last `\`.
@@ -1215,7 +1215,7 @@ mod tests {
     fn classic_tag(game: &str, path: &std::path::Path) -> crate::TagFile {
         let group = path.extension().unwrap().to_string_lossy().into_owned();
         let layout = crate::TagLayout::from_json(format!("../definitions/{game}/{group}.json")).unwrap();
-        crate::classic::read_classic_tag_file(&std::fs::read(path).unwrap(), layout).unwrap()
+        crate::tag_files::tag_files_dx9::read_classic_tag_file(&std::fs::read(path).unwrap(), layout).unwrap()
     }
 
     fn label(rules: &ElementLabels, tag: &crate::TagFile, block: &str, index: i64) -> String {
@@ -1333,7 +1333,7 @@ mod tests {
     fn h3_patrol_points_take_their_target_points_label() {
         let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
         let rules = rules("halo3_mcc");
-        let targets = crate::index_targets::IndexTargets::load("../definitions/halo3_mcc").unwrap();
+        let targets = crate::tag_files::tag_group_editing::block_index_targets::IndexTargets::load("../definitions/halo3_mcc").unwrap();
         let mut checked = 0;
         for scenario in ["010_jungle", "020_base", "030_outskirts", "040_voi", "050_floodvoi", "070_waste", "100_citadel", "110_hc", "120_halo"] {
             let tag = crate::TagFile::read(tags.join(format!("levels/solo/{scenario}/{scenario}.scenario"))).unwrap();
@@ -1540,7 +1540,7 @@ mod tests {
     /// The folder is removed when the returned guard drops, failed asserts
     /// included.
     fn template_fixture() -> (crate::test_kits::TempDir, crate::TagFile) {
-        use crate::fields::TagFieldData as D;
+        use crate::tag_files::tag_fields::TagFieldData as D;
         let root = crate::test_kits::TempDir::new("element-label-templates");
         let game = root.join("halo3_mcc");
         std::fs::create_dir_all(&game).unwrap();
@@ -1662,7 +1662,7 @@ mod tests {
     /// occurrence (explanations left out), it still finds the field.
     #[test]
     fn a_marker_is_found_in_a_layout_missing_earlier_fields() {
-        use crate::fields::TagFieldData as D;
+        use crate::tag_files::tag_fields::TagFieldData as D;
         let root = crate::test_kits::TempDir::new("element-label-older-layout");
         let game = root.join("halo3_mcc");
         let older = root.join("older");

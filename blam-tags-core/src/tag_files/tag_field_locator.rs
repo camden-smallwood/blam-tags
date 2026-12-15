@@ -3,7 +3,7 @@
 //! A field path addresses a field somewhere in a tag's data tree, e.g.
 //! `damage sections#3[0]/instant responses#5`. [`TagFieldPath`] is the parsed,
 //! manipulable form; it round-trips to and from the `/`-separated string the
-//! resolver ([`crate::api::TagStruct::field_path`]) consumes.
+//! resolver ([`crate::tag_files::tag_groups::TagStruct::field_path`]) consumes.
 //!
 //! ## Segment grammar
 //!
@@ -12,7 +12,7 @@
 //! ```
 //! - `type:` — optional [`crate::TagFieldType`] filter (disambiguates fields
 //!   sharing a name). Populated only when the prefix names a real type.
-//! - `name` — the **clean** (markup-free) field name (see [`crate::field_name`]).
+//! - `name` — the **clean** (markup-free) field name (see [`crate::tag_files::tag_field_names`]).
 //!   Because clean names carry none of the grammar characters, a rendered
 //!   segment is always unambiguous to parse back.
 //! - `#ordinal` — the field's 0-based position in its struct
@@ -20,7 +20,7 @@
 //!   pins the exact field even when siblings share a name/type.
 //! - `[index]` — block / array element index.
 //!
-//! Parsing is tolerant (see `crate::path::parse_segment`): field-name markup
+//! Parsing is tolerant (see `crate::tag_files::tag_field_resolve::parse_segment`): field-name markup
 //! that reuses a grammar character (`ambient color:[0,255]`, `max sounds [1,16]`)
 //! is cleaned into the name rather than mis-read as a `type:`/`[index]` token.
 
@@ -29,8 +29,8 @@ use std::fmt;
 use std::str::Chars;
 use std::str::FromStr;
 
-use crate::api::TagField;
-use crate::field_name::clean_field_name;
+use crate::tag_files::tag_groups::TagField;
+use crate::tag_files::tag_field_names::clean_field_name;
 
 /// One `/`-separated component of a [`TagFieldPath`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -210,7 +210,7 @@ impl FromStr for TagFieldPath {
             .split('/')
             .filter(|s| !s.is_empty())
             .map(|segment| {
-                let (type_filter, name, ordinal, index) = crate::path::parse_segment(segment);
+                let (type_filter, name, ordinal, index) = crate::tag_files::tag_field_resolve::parse_segment(segment);
                 TagFieldPathSegment {
                     type_filter: type_filter.map(str::to_owned),
                     name: clean_field_name(name).into_owned(),

@@ -1,6 +1,6 @@
 //! Markers: the gen3 marker groups and the gbxmodel permutation markers, with their display names.
 
-use crate::api::TagStruct;
+use crate::tag_files::tag_groups::TagStruct;
 use crate::geometry::SCALE;
 
 use super::{JmsError, JmsMarker};

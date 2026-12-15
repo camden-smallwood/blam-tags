@@ -13,7 +13,7 @@
 //! The output [`Pose`] is the unit the JMA writer
 //! ([`super::jma`]) consumes.
 
-use crate::file::TagFile;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::math::{Matrix4, RealPoint3d, RealQuaternion};
 
 use super::{

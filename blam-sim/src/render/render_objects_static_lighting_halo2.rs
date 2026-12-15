@@ -48,7 +48,7 @@
 
 use std::collections::HashMap;
 
-use blam_tags::fields::TagFieldType;
+use blam_tags::tag_files::tag_fields::TagFieldType;
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
 use blam_tags::tag_function::h2::H2Function;
 use blam_tags::{TagFile, TagStruct};
@@ -210,7 +210,7 @@ fn function_named(s: &TagStruct<'_>, name: &str) -> MappingFunction {
     let f = s
         .fields()
         .filter(|f| f.field_type() == TagFieldType::Struct)
-        .find(|f| blam_tags::field_name::clean_field_name(f.name()).eq_ignore_ascii_case(name))?
+        .find(|f| blam_tags::tag_files::tag_field_names::clean_field_name(f.name()).eq_ignore_ascii_case(name))?
         .as_struct()?;
     let bytes = mapping_function_bytes(&f)?;
     H2Function::parse(&bytes).ok()

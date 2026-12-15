@@ -20,8 +20,8 @@
 //! Nothing here interprets what it copies. A field the schema does not describe
 //! as one of those is counted and reported rather than guessed at.
 
-use crate::api::TagStructMut;
-use crate::fields::TagFieldType;
+use crate::tag_files::tag_groups::TagStructMut;
+use crate::tag_files::tag_fields::TagFieldType;
 use crate::io::Endian;
 use crate::io::limits::{Depth, TooDeep};
 use crate::io::slice::{self, OutOfBounds};
@@ -129,7 +129,7 @@ fn read_struct_at(
     // Fields are addressed by position, never by name: a struct can declare
     // two fields with the same clean name, and a name lookup finds the first
     // for both, reading it twice and writing the second's value over it.
-    let values: Vec<(usize, crate::fields::TagFieldData)> = {
+    let values: Vec<(usize, crate::tag_files::tag_fields::TagFieldData)> = {
         let view = target.as_ref().over_raw(raw, Endian::Be);
         view.fields()
             .enumerate()
@@ -200,7 +200,7 @@ fn read_struct_at(
                         .definition()
                         .fields()
                         .nth(declared_index)
-                        .map(|field| crate::field_name::clean_field_name(field.name()).into_owned())
+                        .map(|field| crate::tag_files::tag_field_names::clean_field_name(field.name()).into_owned())
                         .unwrap_or_default();
                     return Err(ControlReadError::ImplausibleCount { field, count });
                 }
@@ -261,7 +261,7 @@ fn read_struct_at(
                 };
                 tally.data_bytes += bytes.len();
                 if let Some(mut field) = target.field_at_mut(ordinal)
-                    && field.set(crate::fields::TagFieldData::Data(bytes)).is_err()
+                    && field.set(crate::tag_files::tag_fields::TagFieldData::Data(bytes)).is_err()
                 {
                     tally.set_failed += 1;
                 }
@@ -308,7 +308,7 @@ fn read_tag_data(bytes: &[u8], at: usize) -> Result<(u32, FixupAddress), Control
 mod tests {
     use super::*;
     use crate::TagFile;
-    use crate::fields::TagFieldData;
+    use crate::tag_files::tag_fields::TagFieldData;
 
     /// Halo 3's `hs_source_files_block`: a 32-byte name at 0, a `data` field
     /// at 32, a block of 16-byte tag references at 52 (512 at most) and flags

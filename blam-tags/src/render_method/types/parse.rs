@@ -2,9 +2,9 @@
 //! types declared in the parent module, and the block readers they share.
 
 use super::*;
-use crate::api::{TagBlock, TagStruct};
-use crate::fields::TagFieldType;
-use crate::file::TagFile;
+use crate::tag_files::tag_groups::{TagBlock, TagStruct};
+use crate::tag_files::tag_fields::TagFieldType;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::math::ArgbColor;
 use crate::typed_enums::EnumRead;
 
@@ -259,7 +259,7 @@ impl RenderMethodOption {
 impl RenderMethodOptionParameter {
     fn from_struct(s: &TagStruct<'_>) -> Result<Self, RenderMethodError> {
         let default_color = match s.field("default color").and_then(|f| f.value()) {
-            Some(crate::fields::TagFieldData::ArgbColor(c)) => c,
+            Some(crate::tag_files::tag_fields::TagFieldData::ArgbColor(c)) => c,
             _ => ArgbColor(0),
         };
         Ok(Self {
@@ -309,7 +309,7 @@ impl RenderMethodTemplate {
 
         // Pick the source for each block: prefer top-level if non-empty,
         // else fall through to other_platforms[0].
-        let pick_block = |name: &str| -> Option<crate::api::TagBlock<'_>> {
+        let pick_block = |name: &str| -> Option<crate::tag_files::tag_groups::TagBlock<'_>> {
             let top = s.field(name).and_then(|f| f.as_block());
             if top.as_ref().is_some_and(|b| !b.is_empty()) {
                 return top;
@@ -532,8 +532,8 @@ impl RenderMethodParameter {
             real_parameter: s.read_real("real").unwrap_or(0.0),
             int_parameter: s.read_int_any("int/bool").unwrap_or(0) as i32,
             color_parameter: match s.field("color").and_then(|f| f.value()) {
-                Some(crate::fields::TagFieldData::ArgbColor(c)) => c,
-                Some(crate::fields::TagFieldData::RgbColor(c)) => ArgbColor(c.0 | 0xFF00_0000),
+                Some(crate::tag_files::tag_fields::TagFieldData::ArgbColor(c)) => c,
+                Some(crate::tag_files::tag_fields::TagFieldData::RgbColor(c)) => ArgbColor(c.0 | 0xFF00_0000),
                 _ => ArgbColor(0),
             },
             bitmap_flags: s.read_int_any("bitmap flags").unwrap_or(0) as i16,

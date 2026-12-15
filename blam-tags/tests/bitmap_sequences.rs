@@ -8,9 +8,9 @@
 mod common;
 
 use blam_tags::bitmap::{BitmapDefinition, BitmapSequence, BitmapSprite, GPU_PARTICLE_MOST_FRAMES};
-use blam_tags::classic::read_classic_tag_file;
-use blam_tags::file::TagFile;
-use blam_tags::layout::TagLayout;
+use blam_tags::tag_files::tag_files_dx9::read_classic_tag_file;
+use blam_tags::tag_files::single_tag_file::TagFile;
+use blam_tags::tag_files::tag_group_layout::TagLayout;
 
 fn load_halo_ce(rel: &str) -> Option<TagFile> {
     common::kit_classic_tag("BLAM_TEST_HCEEK", "haloce_mcc", "bitmap", rel)

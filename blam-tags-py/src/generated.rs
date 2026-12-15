@@ -33,7 +33,7 @@ fn __seq_to_array<T, const N: usize>(v: Vec<T>) -> PyResult<[T; N]> {
 /// decode the `u32` accessors for X360 / BE tags.
 #[pyclass(name = "ApiInteropData", module = "blam_tags", from_py_object, eq)]
 #[derive(Clone, PartialEq)]
-pub struct PyApiInteropData(pub blam_tags::fields::ApiInteropData);
+pub struct PyApiInteropData(pub blam_tags::tag_files::tag_fields::ApiInteropData);
 
 #[pymethods]
 impl PyApiInteropData {
@@ -46,22 +46,22 @@ impl PyApiInteropData {
     #[setter(endian)]
     fn set_endian(&mut self, value: PyEndian) { self.0.endian = blam_tags::io::Endian::from(value); }
     #[new]
-    fn new(raw: std::borrow::Cow<'_, [u8]>, endian: PyEndian) -> Self { Self(blam_tags::fields::ApiInteropData { raw: raw.into_owned(), endian: blam_tags::io::Endian::from(endian) }) }
+    fn new(raw: std::borrow::Cow<'_, [u8]>, endian: PyEndian) -> Self { Self(blam_tags::tag_files::tag_fields::ApiInteropData { raw: raw.into_owned(), endian: blam_tags::io::Endian::from(endian) }) }
     /// Parse a `ti][` payload (header already consumed). `endian` is
     /// the file's wire endian; the raw bytes are preserved verbatim.
     #[staticmethod]
-    fn from_bytes(payload: std::borrow::Cow<'_, [u8]>, endian: PyEndian) -> PyApiInteropData { PyApiInteropData(blam_tags::fields::ApiInteropData::from_bytes(&*payload, blam_tags::io::Endian::from(endian))) }
+    fn from_bytes(payload: std::borrow::Cow<'_, [u8]>, endian: PyEndian) -> PyApiInteropData { PyApiInteropData(blam_tags::tag_files::tag_fields::ApiInteropData::from_bytes(&*payload, blam_tags::io::Endian::from(endian))) }
     /// Serialize back to a `ti][` payload (caller writes the header).
     fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
     /// Reset pattern BCS writes on save: `{ descriptor=0,
     /// address=UINT_MAX, definition_address=0 }`. 12 bytes, LE.
     #[staticmethod]
-    fn reset() -> PyApiInteropData { PyApiInteropData(blam_tags::fields::ApiInteropData::reset()) }
+    fn reset() -> PyApiInteropData { PyApiInteropData(blam_tags::tag_files::tag_fields::ApiInteropData::reset()) }
     /// The bytes of `Self::reset` in `endian`: the one pattern every new
     /// interop value starts from, whether a converter resets it or a new tag,
     /// element or resource payload is built with it.
     #[staticmethod]
-    fn reset_bytes(endian: PyEndian) -> Vec<u8> { blam_tags::fields::ApiInteropData::reset_bytes(blam_tags::io::Endian::from(endian)) }
+    fn reset_bytes(endian: PyEndian) -> Vec<u8> { blam_tags::tag_files::tag_fields::ApiInteropData::reset_bytes(blam_tags::io::Endian::from(endian)) }
     /// `descriptor` field (u32 at offset 0), if the payload has the
     /// canonical 12-byte shape.
     fn descriptor(&self) -> Option<u32> { self.0.descriptor() }
@@ -1179,7 +1179,7 @@ impl PyShortBounds {
 /// Empty content represents `string_id::NONE`.
 #[pyclass(name = "StringIdData", module = "blam_tags", from_py_object, eq)]
 #[derive(Clone, PartialEq)]
-pub struct PyStringIdData(pub blam_tags::fields::StringIdData);
+pub struct PyStringIdData(pub blam_tags::tag_files::tag_fields::StringIdData);
 
 #[pymethods]
 impl PyStringIdData {
@@ -1188,10 +1188,10 @@ impl PyStringIdData {
     #[setter(string)]
     fn set_string(&mut self, value: String) { self.0.string = value; }
     #[new]
-    fn new(string: String) -> Self { Self(blam_tags::fields::StringIdData { string: string }) }
+    fn new(string: String) -> Self { Self(blam_tags::tag_files::tag_fields::StringIdData { string: string }) }
     /// Parse a `tgsi` payload (header already consumed).
     #[staticmethod]
-    fn from_bytes(payload: std::borrow::Cow<'_, [u8]>) -> PyStringIdData { PyStringIdData(blam_tags::fields::StringIdData::from_bytes(&*payload)) }
+    fn from_bytes(payload: std::borrow::Cow<'_, [u8]>) -> PyStringIdData { PyStringIdData(blam_tags::tag_files::tag_fields::StringIdData::from_bytes(&*payload)) }
     /// Serialize back to a `tgsi` payload (caller writes the header).
     fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
     fn __repr__(&self) -> String { "<StringIdData object>".to_string() }
@@ -1200,8 +1200,8 @@ impl PyStringIdData {
 
 /// Resolved type of a layout field.
 /// 
-/// Computed once per `blam_tags::layout::TagFieldLayout` during
-/// `blam_tags::layout::TagLayout::read` by `TagFieldType::from_name`, so
+/// Computed once per `blam_tags::tag_files::tag_group_layout::TagFieldLayout` during
+/// `blam_tags::tag_files::tag_group_layout::TagLayout::read` by `TagFieldType::from_name`, so
 /// the hot read/write paths can dispatch on an enum instead of comparing
 /// type-name strings on every field.
 /// 
@@ -1286,85 +1286,85 @@ pub enum PyTagFieldType {
     NonCacheRuntimeValue,
 }
 
-impl From<blam_tags::fields::TagFieldType> for PyTagFieldType {
-    fn from(v: blam_tags::fields::TagFieldType) -> Self {
+impl From<blam_tags::tag_files::tag_fields::TagFieldType> for PyTagFieldType {
+    fn from(v: blam_tags::tag_files::tag_fields::TagFieldType) -> Self {
         match v {
-            blam_tags::fields::TagFieldType::Unknown => Self::Unknown,
-            blam_tags::fields::TagFieldType::String => Self::String,
-            blam_tags::fields::TagFieldType::LongString => Self::LongString,
-            blam_tags::fields::TagFieldType::StringId => Self::StringId,
-            blam_tags::fields::TagFieldType::OldStringId => Self::OldStringId,
-            blam_tags::fields::TagFieldType::CharInteger => Self::CharInteger,
-            blam_tags::fields::TagFieldType::ShortInteger => Self::ShortInteger,
-            blam_tags::fields::TagFieldType::LongInteger => Self::LongInteger,
-            blam_tags::fields::TagFieldType::Int64Integer => Self::Int64Integer,
-            blam_tags::fields::TagFieldType::ByteInteger => Self::ByteInteger,
-            blam_tags::fields::TagFieldType::WordInteger => Self::WordInteger,
-            blam_tags::fields::TagFieldType::DwordInteger => Self::DwordInteger,
-            blam_tags::fields::TagFieldType::QwordInteger => Self::QwordInteger,
-            blam_tags::fields::TagFieldType::Angle => Self::Angle,
-            blam_tags::fields::TagFieldType::Tag => Self::Tag,
-            blam_tags::fields::TagFieldType::CharEnum => Self::CharEnum,
-            blam_tags::fields::TagFieldType::ShortEnum => Self::ShortEnum,
-            blam_tags::fields::TagFieldType::LongEnum => Self::LongEnum,
-            blam_tags::fields::TagFieldType::LongFlags => Self::LongFlags,
-            blam_tags::fields::TagFieldType::WordFlags => Self::WordFlags,
-            blam_tags::fields::TagFieldType::ByteFlags => Self::ByteFlags,
-            blam_tags::fields::TagFieldType::Point2d => Self::Point2d,
-            blam_tags::fields::TagFieldType::Rectangle2d => Self::Rectangle2d,
-            blam_tags::fields::TagFieldType::RgbColor => Self::RgbColor,
-            blam_tags::fields::TagFieldType::ArgbColor => Self::ArgbColor,
-            blam_tags::fields::TagFieldType::Real => Self::Real,
-            blam_tags::fields::TagFieldType::RealSlider => Self::RealSlider,
-            blam_tags::fields::TagFieldType::RealFraction => Self::RealFraction,
-            blam_tags::fields::TagFieldType::RealPoint2d => Self::RealPoint2d,
-            blam_tags::fields::TagFieldType::RealPoint3d => Self::RealPoint3d,
-            blam_tags::fields::TagFieldType::RealVector2d => Self::RealVector2d,
-            blam_tags::fields::TagFieldType::RealVector3d => Self::RealVector3d,
-            blam_tags::fields::TagFieldType::RealQuaternion => Self::RealQuaternion,
-            blam_tags::fields::TagFieldType::RealEulerAngles2d => Self::RealEulerAngles2d,
-            blam_tags::fields::TagFieldType::RealEulerAngles3d => Self::RealEulerAngles3d,
-            blam_tags::fields::TagFieldType::RealPlane2d => Self::RealPlane2d,
-            blam_tags::fields::TagFieldType::RealPlane3d => Self::RealPlane3d,
-            blam_tags::fields::TagFieldType::RealRgbColor => Self::RealRgbColor,
-            blam_tags::fields::TagFieldType::RealArgbColor => Self::RealArgbColor,
-            blam_tags::fields::TagFieldType::RealHsvColor => Self::RealHsvColor,
-            blam_tags::fields::TagFieldType::RealAhsvColor => Self::RealAhsvColor,
-            blam_tags::fields::TagFieldType::ShortIntegerBounds => Self::ShortIntegerBounds,
-            blam_tags::fields::TagFieldType::AngleBounds => Self::AngleBounds,
-            blam_tags::fields::TagFieldType::RealBounds => Self::RealBounds,
-            blam_tags::fields::TagFieldType::FractionBounds => Self::FractionBounds,
-            blam_tags::fields::TagFieldType::TagReference => Self::TagReference,
-            blam_tags::fields::TagFieldType::Block => Self::Block,
-            blam_tags::fields::TagFieldType::LongBlockFlags => Self::LongBlockFlags,
-            blam_tags::fields::TagFieldType::WordBlockFlags => Self::WordBlockFlags,
-            blam_tags::fields::TagFieldType::ByteBlockFlags => Self::ByteBlockFlags,
-            blam_tags::fields::TagFieldType::CharBlockIndex => Self::CharBlockIndex,
-            blam_tags::fields::TagFieldType::CustomCharBlockIndex => Self::CustomCharBlockIndex,
-            blam_tags::fields::TagFieldType::ShortBlockIndex => Self::ShortBlockIndex,
-            blam_tags::fields::TagFieldType::CustomShortBlockIndex => Self::CustomShortBlockIndex,
-            blam_tags::fields::TagFieldType::LongBlockIndex => Self::LongBlockIndex,
-            blam_tags::fields::TagFieldType::CustomLongBlockIndex => Self::CustomLongBlockIndex,
-            blam_tags::fields::TagFieldType::Data => Self::Data,
-            blam_tags::fields::TagFieldType::VertexBuffer => Self::VertexBuffer,
-            blam_tags::fields::TagFieldType::Pointer => Self::Pointer,
-            blam_tags::fields::TagFieldType::RealMatrix3x3 => Self::RealMatrix3x3,
-            blam_tags::fields::TagFieldType::Pad => Self::Pad,
-            blam_tags::fields::TagFieldType::UselessPad => Self::UselessPad,
-            blam_tags::fields::TagFieldType::Skip => Self::Skip,
-            blam_tags::fields::TagFieldType::Explanation => Self::Explanation,
-            blam_tags::fields::TagFieldType::Custom => Self::Custom,
-            blam_tags::fields::TagFieldType::Struct => Self::Struct,
-            blam_tags::fields::TagFieldType::Array => Self::Array,
-            blam_tags::fields::TagFieldType::PageableResource => Self::PageableResource,
-            blam_tags::fields::TagFieldType::ApiInterop => Self::ApiInterop,
-            blam_tags::fields::TagFieldType::Terminator => Self::Terminator,
-            blam_tags::fields::TagFieldType::NonCacheRuntimeValue => Self::NonCacheRuntimeValue,
+            blam_tags::tag_files::tag_fields::TagFieldType::Unknown => Self::Unknown,
+            blam_tags::tag_files::tag_fields::TagFieldType::String => Self::String,
+            blam_tags::tag_files::tag_fields::TagFieldType::LongString => Self::LongString,
+            blam_tags::tag_files::tag_fields::TagFieldType::StringId => Self::StringId,
+            blam_tags::tag_files::tag_fields::TagFieldType::OldStringId => Self::OldStringId,
+            blam_tags::tag_files::tag_fields::TagFieldType::CharInteger => Self::CharInteger,
+            blam_tags::tag_files::tag_fields::TagFieldType::ShortInteger => Self::ShortInteger,
+            blam_tags::tag_files::tag_fields::TagFieldType::LongInteger => Self::LongInteger,
+            blam_tags::tag_files::tag_fields::TagFieldType::Int64Integer => Self::Int64Integer,
+            blam_tags::tag_files::tag_fields::TagFieldType::ByteInteger => Self::ByteInteger,
+            blam_tags::tag_files::tag_fields::TagFieldType::WordInteger => Self::WordInteger,
+            blam_tags::tag_files::tag_fields::TagFieldType::DwordInteger => Self::DwordInteger,
+            blam_tags::tag_files::tag_fields::TagFieldType::QwordInteger => Self::QwordInteger,
+            blam_tags::tag_files::tag_fields::TagFieldType::Angle => Self::Angle,
+            blam_tags::tag_files::tag_fields::TagFieldType::Tag => Self::Tag,
+            blam_tags::tag_files::tag_fields::TagFieldType::CharEnum => Self::CharEnum,
+            blam_tags::tag_files::tag_fields::TagFieldType::ShortEnum => Self::ShortEnum,
+            blam_tags::tag_files::tag_fields::TagFieldType::LongEnum => Self::LongEnum,
+            blam_tags::tag_files::tag_fields::TagFieldType::LongFlags => Self::LongFlags,
+            blam_tags::tag_files::tag_fields::TagFieldType::WordFlags => Self::WordFlags,
+            blam_tags::tag_files::tag_fields::TagFieldType::ByteFlags => Self::ByteFlags,
+            blam_tags::tag_files::tag_fields::TagFieldType::Point2d => Self::Point2d,
+            blam_tags::tag_files::tag_fields::TagFieldType::Rectangle2d => Self::Rectangle2d,
+            blam_tags::tag_files::tag_fields::TagFieldType::RgbColor => Self::RgbColor,
+            blam_tags::tag_files::tag_fields::TagFieldType::ArgbColor => Self::ArgbColor,
+            blam_tags::tag_files::tag_fields::TagFieldType::Real => Self::Real,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealSlider => Self::RealSlider,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealFraction => Self::RealFraction,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealPoint2d => Self::RealPoint2d,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealPoint3d => Self::RealPoint3d,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealVector2d => Self::RealVector2d,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealVector3d => Self::RealVector3d,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealQuaternion => Self::RealQuaternion,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealEulerAngles2d => Self::RealEulerAngles2d,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealEulerAngles3d => Self::RealEulerAngles3d,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealPlane2d => Self::RealPlane2d,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealPlane3d => Self::RealPlane3d,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealRgbColor => Self::RealRgbColor,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealArgbColor => Self::RealArgbColor,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealHsvColor => Self::RealHsvColor,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealAhsvColor => Self::RealAhsvColor,
+            blam_tags::tag_files::tag_fields::TagFieldType::ShortIntegerBounds => Self::ShortIntegerBounds,
+            blam_tags::tag_files::tag_fields::TagFieldType::AngleBounds => Self::AngleBounds,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealBounds => Self::RealBounds,
+            blam_tags::tag_files::tag_fields::TagFieldType::FractionBounds => Self::FractionBounds,
+            blam_tags::tag_files::tag_fields::TagFieldType::TagReference => Self::TagReference,
+            blam_tags::tag_files::tag_fields::TagFieldType::Block => Self::Block,
+            blam_tags::tag_files::tag_fields::TagFieldType::LongBlockFlags => Self::LongBlockFlags,
+            blam_tags::tag_files::tag_fields::TagFieldType::WordBlockFlags => Self::WordBlockFlags,
+            blam_tags::tag_files::tag_fields::TagFieldType::ByteBlockFlags => Self::ByteBlockFlags,
+            blam_tags::tag_files::tag_fields::TagFieldType::CharBlockIndex => Self::CharBlockIndex,
+            blam_tags::tag_files::tag_fields::TagFieldType::CustomCharBlockIndex => Self::CustomCharBlockIndex,
+            blam_tags::tag_files::tag_fields::TagFieldType::ShortBlockIndex => Self::ShortBlockIndex,
+            blam_tags::tag_files::tag_fields::TagFieldType::CustomShortBlockIndex => Self::CustomShortBlockIndex,
+            blam_tags::tag_files::tag_fields::TagFieldType::LongBlockIndex => Self::LongBlockIndex,
+            blam_tags::tag_files::tag_fields::TagFieldType::CustomLongBlockIndex => Self::CustomLongBlockIndex,
+            blam_tags::tag_files::tag_fields::TagFieldType::Data => Self::Data,
+            blam_tags::tag_files::tag_fields::TagFieldType::VertexBuffer => Self::VertexBuffer,
+            blam_tags::tag_files::tag_fields::TagFieldType::Pointer => Self::Pointer,
+            blam_tags::tag_files::tag_fields::TagFieldType::RealMatrix3x3 => Self::RealMatrix3x3,
+            blam_tags::tag_files::tag_fields::TagFieldType::Pad => Self::Pad,
+            blam_tags::tag_files::tag_fields::TagFieldType::UselessPad => Self::UselessPad,
+            blam_tags::tag_files::tag_fields::TagFieldType::Skip => Self::Skip,
+            blam_tags::tag_files::tag_fields::TagFieldType::Explanation => Self::Explanation,
+            blam_tags::tag_files::tag_fields::TagFieldType::Custom => Self::Custom,
+            blam_tags::tag_files::tag_fields::TagFieldType::Struct => Self::Struct,
+            blam_tags::tag_files::tag_fields::TagFieldType::Array => Self::Array,
+            blam_tags::tag_files::tag_fields::TagFieldType::PageableResource => Self::PageableResource,
+            blam_tags::tag_files::tag_fields::TagFieldType::ApiInterop => Self::ApiInterop,
+            blam_tags::tag_files::tag_fields::TagFieldType::Terminator => Self::Terminator,
+            blam_tags::tag_files::tag_fields::TagFieldType::NonCacheRuntimeValue => Self::NonCacheRuntimeValue,
         }
     }
 }
 
-impl From<PyTagFieldType> for blam_tags::fields::TagFieldType {
+impl From<PyTagFieldType> for blam_tags::tag_files::tag_fields::TagFieldType {
     fn from(v: PyTagFieldType) -> Self {
         match v {
             PyTagFieldType::Unknown => Self::Unknown,
@@ -1453,24 +1453,24 @@ impl PyTagFieldType {
     /// checks that a known type's declared size matches this width, so the
     /// codec bounds itself by the larger of the two rather than trusting the
     /// file's number.
-    fn inline_width(&self) -> Option<usize> { blam_tags::fields::TagFieldType::from(*self).inline_width() }
+    fn inline_width(&self) -> Option<usize> { blam_tags::tag_files::tag_fields::TagFieldType::from(*self).inline_width() }
     /// `true` for the types that carry no user-visible value: pad,
     /// useless pad, skip, explanation and unknown.
     /// [`TagStruct::fields`](blam_tags::TagStruct::fields) and its mutable
     /// mirrors skip these;
     /// a terminator ends the walk before this is asked.
-    fn is_hidden(&self) -> bool { blam_tags::fields::TagFieldType::from(*self).is_hidden() }
+    fn is_hidden(&self) -> bool { blam_tags::tag_files::tag_fields::TagFieldType::from(*self).is_hidden() }
     /// Parse a field-type name string (as stored in the layout's
     /// `string_data`) into the dispatch enum. Unknown names are
     /// tolerated and returned as `TagFieldType::Unknown` — this is
     /// how we detect new or unhandled type names without panicking.
     #[staticmethod]
-    fn from_name(name: String) -> PyTagFieldType { PyTagFieldType::from(blam_tags::fields::TagFieldType::from_name(name.as_str())) }
+    fn from_name(name: String) -> PyTagFieldType { PyTagFieldType::from(blam_tags::tag_files::tag_fields::TagFieldType::from_name(name.as_str())) }
     /// The field-type name as the layout's `string_data` stores it — the
     /// inverse of `Self::from_name`. `TagFieldType::Unknown` reads as
     /// `"unknown"`.
-    fn name(&self) -> String { blam_tags::fields::TagFieldType::from(*self).name().to_string() }
-    fn __repr__(&self) -> String { format!("{:?}", blam_tags::fields::TagFieldType::from(*self)) }
+    fn name(&self) -> String { blam_tags::tag_files::tag_fields::TagFieldType::from(*self).name().to_string() }
+    fn __repr__(&self) -> String { format!("{:?}", blam_tags::tag_files::tag_fields::TagFieldType::from(*self)) }
 }
 
 /// Fixed 64-byte preamble at the start of every tag file.
@@ -1479,7 +1479,7 @@ impl PyTagFieldType {
 /// group_tag + group_version + checksum + signature`.
 #[pyclass(name = "TagFileHeader", module = "blam_tags", from_py_object)]
 #[derive(Clone)]
-pub struct PyTagFileHeader(pub blam_tags::file::TagFileHeader);
+pub struct PyTagFileHeader(pub blam_tags::tag_files::single_tag_file::TagFileHeader);
 
 #[pymethods]
 impl PyTagFileHeader {
@@ -1526,7 +1526,7 @@ impl PyTagFileHeader {
     #[setter(signature)]
     fn set_signature(&mut self, value: u32) { self.0.signature = value; }
     #[new]
-    fn new(pad: std::borrow::Cow<'_, [u8]>, build_version: i32, build_number: i32, version: u32, group_tag: u32, group_version: u32, checksum: u32, signature: u32) -> PyResult<Self> { Ok(Self(blam_tags::file::TagFileHeader { pad: __seq_to_array::<_, 36>(pad.into_owned())?, build_version: build_version, build_number: build_number, version: version, group_tag: group_tag, group_version: group_version, checksum: checksum, signature: signature })) }
+    fn new(pad: std::borrow::Cow<'_, [u8]>, build_version: i32, build_number: i32, version: u32, group_tag: u32, group_version: u32, checksum: u32, signature: u32) -> PyResult<Self> { Ok(Self(blam_tags::tag_files::single_tag_file::TagFileHeader { pad: __seq_to_array::<_, 36>(pad.into_owned())?, build_version: build_version, build_number: build_number, version: version, group_tag: group_tag, group_version: group_version, checksum: checksum, signature: signature })) }
     /// Read only the 64-byte header of a tag file on disk, and the byte order
     /// it is written in.
     /// 
@@ -1541,7 +1541,7 @@ impl PyTagFileHeader {
     /// classic (Halo CE / Halo 2) tag — those carry their signature elsewhere
     /// and have no MCC header to read.
     #[staticmethod]
-    fn peek(path: std::path::PathBuf) -> PyResult<(PyTagFileHeader, PyEndian)> { Ok({ let __t = blam_tags::file::TagFileHeader::peek(path).map_err(|e| crate::errors::TagReadError::new_err(e.to_string()))?; (PyTagFileHeader(__t.0), PyEndian::from(__t.1)) }) }
+    fn peek(path: std::path::PathBuf) -> PyResult<(PyTagFileHeader, PyEndian)> { Ok({ let __t = blam_tags::tag_files::single_tag_file::TagFileHeader::peek(path).map_err(|e| crate::errors::TagReadError::new_err(e.to_string()))?; (PyTagFileHeader(__t.0), PyEndian::from(__t.1)) }) }
     fn __repr__(&self) -> String { "<TagFileHeader object>".to_string() }
     fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<u8> = self.0.pad.to_vec(); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i32 = self.0.build_version; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i32 = self.0.build_number; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.version; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.group_tag; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.group_version; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.checksum; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.signature; v }, py)?]) }
 }
@@ -1555,7 +1555,7 @@ impl PyTagFileHeader {
 /// path, and a NUL; the NUL is stripped from the path held here.
 #[pyclass(name = "TagReferenceData", module = "blam_tags", from_py_object, eq)]
 #[derive(Clone, PartialEq)]
-pub struct PyTagReferenceData(pub blam_tags::fields::TagReferenceData);
+pub struct PyTagReferenceData(pub blam_tags::tag_files::tag_fields::TagReferenceData);
 
 #[pymethods]
 impl PyTagReferenceData {
@@ -1564,14 +1564,14 @@ impl PyTagReferenceData {
     #[setter(group_tag_and_name)]
     fn set_group_tag_and_name(&mut self, value: Option<(u32, String)>) { self.0.group_tag_and_name = value.map(|v| (v.0, v.1)); }
     #[new]
-    fn new(group_tag_and_name: Option<(u32, String)>) -> Self { Self(blam_tags::fields::TagReferenceData { group_tag_and_name: group_tag_and_name.map(|v| (v.0, v.1)) }) }
+    fn new(group_tag_and_name: Option<(u32, String)>) -> Self { Self(blam_tags::tag_files::tag_fields::TagReferenceData { group_tag_and_name: group_tag_and_name.map(|v| (v.0, v.1)) }) }
     /// Parse a `tgrf` payload (header already consumed). The 4-byte
     /// group tag prefix is read in the file's wire endian; the rest
     /// is the UTF-8 path. Bad UTF-8 in the path is decoded lossily
     /// (U+FFFD replacement) — preserves well-formed-input roundtrip
     /// while making the parser safe to feed corrupt bytes.
     #[staticmethod]
-    fn from_bytes(payload: std::borrow::Cow<'_, [u8]>, endian: PyEndian) -> PyTagReferenceData { PyTagReferenceData(blam_tags::fields::TagReferenceData::from_bytes(&*payload, blam_tags::io::Endian::from(endian))) }
+    fn from_bytes(payload: std::borrow::Cow<'_, [u8]>, endian: PyEndian) -> PyTagReferenceData { PyTagReferenceData(blam_tags::tag_files::tag_fields::TagReferenceData::from_bytes(&*payload, blam_tags::io::Endian::from(endian))) }
     /// Serialize back to a `tgrf` payload (caller writes the header). The
     /// group FOURCC is emitted in the file's wire `endian`, mirroring
     /// `Self::from_bytes`, so a re-serialized reference round-trips instead
@@ -1608,14 +1608,14 @@ impl PyUnknownGameId {
 /// right-padded with spaces to 4 bytes. Returns `None` if the input
 /// is longer than 4 bytes. Inverse of `format_group_tag`.
 #[pyfunction]
-pub fn parse_group_tag(s: String) -> Option<u32> { blam_tags::fields::parse_group_tag(s.as_str()) }
+pub fn parse_group_tag(s: String) -> Option<u32> { blam_tags::tag_files::tag_fields::parse_group_tag(s.as_str()) }
 
 /// Render a 4-byte group tag (stored as a BE-packed `u32` with
 /// trailing-space padding for short tags) as its ASCII form, with
 /// trailing spaces and NULs stripped. Matches the convention used
 /// throughout the tag-file wire format. Inverse of `parse_group_tag`.
 #[pyfunction]
-pub fn format_group_tag(tag: u32) -> String { blam_tags::fields::format_group_tag(tag) }
+pub fn format_group_tag(tag: u32) -> String { blam_tags::tag_files::tag_fields::format_group_tag(tag) }
 
 const _: fn() = || { let _ = std::mem::size_of::<PyTagBlock>(); };
 const _: fn() = || { let _ = std::mem::size_of::<PyTagField>(); };

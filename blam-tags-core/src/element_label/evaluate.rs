@@ -7,8 +7,8 @@ use super::template::{
     Template,
 };
 use super::{Context, ElementLabels};
-use crate::api::{TagBlock, TagField, TagStruct};
-use crate::fields::{TagFieldData, TagFieldType};
+use crate::tag_files::tag_groups::{TagBlock, TagField, TagStruct};
+use crate::tag_files::tag_fields::{TagFieldData, TagFieldType};
 
 /// A definition's label entry: its alternatives, in order, and its maps.
 #[derive(Debug, Clone, PartialEq)]

@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Context, Result};
-use blam_tags::classic::ClassicEngine;
+use blam_tags::tag_files::tag_files_dx9::ClassicEngine;
 use blam_tags::TagFile;
 
 use crate::context::CliContext;

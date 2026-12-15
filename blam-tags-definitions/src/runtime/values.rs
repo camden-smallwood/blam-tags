@@ -4,7 +4,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use blam_tags_core::TagField;
-use blam_tags_core::fields::TagFieldData;
+use blam_tags_core::tag_files::tag_fields::TagFieldData;
 
 use super::{DecodeContext, Path, TagDecode, absent, integer, mismatched, unknown_option};
 use super::fold;

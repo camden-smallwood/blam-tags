@@ -33,11 +33,11 @@
 //!
 //! ## Why this matters
 //!
-//! Field paths (`crate::field_path`) address fields by their *clean* name. If a
+//! Field paths (`crate::tag_files::tag_field_locator`) address fields by their *clean* name. If a
 //! raw name like `ambient color:[0,255]` or `max sounds [1,16]` reached the path
 //! layer verbatim, its `:`/`[`/`#` would collide with the path grammar's own
 //! `type:`, `[index]`, and `#ordinal` tokens. Cleaning both the stored name and
-//! the lookup query (see `crate::data::field_name_matches`) makes lookups
+//! the lookup query (see `crate::tag_files::tag_data::field_name_matches`) makes lookups
 //! markup-insensitive regardless of how a given tag happened to store its names.
 
 use std::borrow::Cow;
@@ -243,7 +243,7 @@ pub fn option_display_name(raw: &str) -> Cow<'_, str> {
 
 /// The bare addressable name for `raw` — markup stripped. Borrows when possible.
 ///
-/// This is the hot path used by `crate::data::field_name_matches` and the
+/// This is the hot path used by `crate::tag_files::tag_data::field_name_matches` and the
 /// path layer; keep it allocation-free for the common (no-`/`) case.
 pub fn clean_field_name(raw: &str) -> Cow<'_, str> {
     clean_name_cow(raw)
@@ -599,7 +599,7 @@ pub fn field_key(name: &str) -> String {
 
 /// [`field_key`] the long way, through the field-path parser.
 pub fn field_key_round_trip(name: &str) -> String {
-    crate::field_path::TagFieldPath::parse(name)
+    crate::tag_files::tag_field_locator::TagFieldPath::parse(name)
         .strip_node_indices()
         .to_string()
         .to_ascii_lowercase()

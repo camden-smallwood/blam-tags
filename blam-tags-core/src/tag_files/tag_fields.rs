@@ -8,20 +8,20 @@
 //! [`TagFieldData`] is the typed, per-field value representation
 //! produced by `deserialize_field` and consumed by `serialize_field`.
 //! It sits on top of the raw-data + sub-chunks roundtrip path in
-//! [`crate::data`] — sub-chunk payloads come in as `Vec<u8>` and already
+//! [`crate::tag_files::tag_data`] — sub-chunk payloads come in as `Vec<u8>` and already
 //! stripped of their outer chunk header, so the parse functions here
 //! operate on payload bytes rather than readers.
 
-use crate::data::TagSubChunkContent;
+use crate::tag_files::tag_data::TagSubChunkContent;
 use crate::io::Endian;
 use crate::io::slice;
-use crate::layout::{TagFieldLayout, TagLayout};
+use crate::tag_files::tag_group_layout::{TagFieldLayout, TagLayout};
 use crate::math;
 
 /// Resolved type of a layout field.
 ///
-/// Computed once per [`crate::layout::TagFieldLayout`] during
-/// [`crate::layout::TagLayout::read`] by [`TagFieldType::from_name`], so
+/// Computed once per [`crate::tag_files::tag_group_layout::TagFieldLayout`] during
+/// [`crate::tag_files::tag_group_layout::TagLayout::read`] by [`TagFieldType::from_name`], so
 /// the hot read/write paths can dispatch on an enum instead of comparing
 /// type-name strings on every field.
 ///
@@ -544,7 +544,7 @@ impl StringIdData {
 ///
 /// **Sub-chunk-bearing variants** (string_id, old_string_id,
 /// tag_reference, data) carry their parsed payload. Sub-chunk
-/// outer-header handling stays in [`crate::data`].
+/// outer-header handling stays in [`crate::tag_files::tag_data`].
 ///
 /// `PartialEq` compares reals by value, so a value holding a NaN is not
 /// equal to itself; a caller asking whether an edit changes the stored bytes
@@ -957,7 +957,7 @@ fn resolve_enum_name(layout: &TagLayout, field: &TagFieldLayout, value: i64) -> 
 /// `name` (case-sensitive) in an enum's or flags field's list, which for
 /// flags is its bit. The stored name matches first, so
 /// raw names keep working. Otherwise `name` matches an option's display
-/// name ([`crate::field_name::option_display_name`]: markup such as
+/// name ([`crate::tag_files::tag_field_names::option_display_name`]: markup such as
 /// `#help` or a trailing `!` left out) or its `{alias}`, which is how one
 /// game's name for an option reaches another's (ODST's
 /// `first person{first person only}`), unless two options match. `None` if
@@ -965,7 +965,7 @@ fn resolve_enum_name(layout: &TagLayout, field: &TagFieldLayout, value: i64) -> 
 pub(crate) fn find_option_index(layout: &TagLayout, field: &TagFieldLayout, name: &str) -> Option<u32> {
     let offsets = checked_string_list_offsets(layout, field)?;
     let names = offsets.iter().map(|&offset| layout.get_string(offset).unwrap_or(""));
-    let (bit, _) = crate::field_name::find_option(names, name, crate::field_name::NameTier::LOOKUP)?;
+    let (bit, _) = crate::tag_files::tag_field_names::find_option(names, name, crate::tag_files::tag_field_names::NameTier::LOOKUP)?;
     u32::try_from(bit).ok()
 }
 
@@ -1723,7 +1723,7 @@ mod tests {
     #[test]
     fn a_type_declared_narrower_than_its_wire_width_reads_as_absent() {
         let mut layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/device_control.json")).unwrap();
-        layout.field_types = vec![crate::layout::TagFieldTypeLayout { name_offset: 0, size: 4, needs_sub_chunk: 0 }];
+        layout.field_types = vec![crate::tag_files::tag_group_layout::TagFieldTypeLayout { name_offset: 0, size: 4, needs_sub_chunk: 0 }];
         let raw = [0u8; 8];
         for field_type in [TagFieldType::String, TagFieldType::RealPoint3d, TagFieldType::RealQuaternion] {
             let field = TagFieldLayout { name_offset: 0, type_index: 0, definition: 0, field_type, offset: 0 };
@@ -1786,13 +1786,13 @@ mod tests {
             field_type: TagFieldType::LongFlags, offset: 0,
         };
         for (first, count) in [(u32::MAX, 2), (1, u32::MAX), (1, 2), (3, 1)] {
-            layout.string_lists = vec![crate::layout::TagStringList { offset: 0, first, count }];
+            layout.string_lists = vec![crate::tag_files::tag_group_layout::TagStringList { offset: 0, first, count }];
             assert!(resolve_flag_names(&layout, &field, 2, 32).is_empty());
             assert_eq!(resolve_enum_name(&layout, &field, 1), None);
             assert_eq!(find_option_index(&layout, &field, "second"), None);
             assert_eq!(field_option_names(&layout, &field).count(), 0);
         }
-        layout.string_lists = vec![crate::layout::TagStringList { offset: 0, first: 0, count: 2 }];
+        layout.string_lists = vec![crate::tag_files::tag_group_layout::TagStringList { offset: 0, first: 0, count: 2 }];
         assert_eq!(resolve_flag_names(&layout, &field, 2, 32), vec![(1, "second".to_owned())]);
         assert_eq!(resolve_enum_name(&layout, &field, 1).as_deref(), Some("second"));
         assert_eq!(resolve_enum_name(&layout, &field, -1), None);
@@ -1809,7 +1809,7 @@ mod tests {
         let mut layout = TagLayout::from_json(crate::test_kits::definition("halo4_mcc/device_control.json")).unwrap();
         layout.string_data = b"first\0second\0".to_vec();
         layout.string_offsets = vec![0, 6];
-        layout.string_lists = vec![crate::layout::TagStringList { offset: 0, first: 0, count: 2 }];
+        layout.string_lists = vec![crate::tag_files::tag_group_layout::TagStringList { offset: 0, first: 0, count: 2 }];
         let field = TagFieldLayout {
             name_offset: 0, type_index: 0, definition: 0,
             field_type: TagFieldType::WordBlockFlags, offset: 0,
@@ -1844,7 +1844,7 @@ mod tests {
             })
             .collect();
         layout.string_lists =
-            vec![crate::layout::TagStringList { offset: 0, first: 0, count: options.len() as u32 }];
+            vec![crate::tag_files::tag_group_layout::TagStringList { offset: 0, first: 0, count: options.len() as u32 }];
         let field = TagFieldLayout {
             name_offset: 0, type_index: 0, definition: 0,
             field_type: TagFieldType::LongFlags, offset: 0,

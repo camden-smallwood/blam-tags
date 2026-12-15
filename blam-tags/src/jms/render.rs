@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
-use crate::api::TagStruct;
-use crate::fields::TagFieldData;
-use crate::file::TagFile;
+use crate::tag_files::tag_groups::TagStruct;
+use crate::tag_files::tag_fields::TagFieldData;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::geometry::{
     h2_part_triangles, part_index_range, mesh_is_triangle_strip, read_compression_bounds,
     read_mesh_indices_for, strip_to_list, strip_to_list_u32, CompressionBounds, SCALE,
@@ -375,13 +375,13 @@ impl MaterialTable {
 /// shares a vertex between ~6 triangles, so decoding per corner decoded (and
 /// looked up every field of) each vertex that many times.
 struct DecodedVertices<'a, 'b> {
-    block: crate::api::TagBlock<'a>,
+    block: crate::tag_files::tag_groups::TagBlock<'a>,
     bounds: &'b CompressionBounds,
     decoded: Vec<Option<JmsVertex>>,
 }
 
 impl<'a, 'b> DecodedVertices<'a, 'b> {
-    fn new(block: crate::api::TagBlock<'a>, bounds: &'b CompressionBounds) -> Self {
+    fn new(block: crate::tag_files::tag_groups::TagBlock<'a>, bounds: &'b CompressionBounds) -> Self {
         Self { block, bounds, decoded: vec![None; block.len()] }
     }
 

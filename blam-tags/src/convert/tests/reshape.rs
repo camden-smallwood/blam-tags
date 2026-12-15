@@ -10,7 +10,7 @@ fn a_flat_halo_2_vehicles_flags_stay_out_of_its_physics_block() {
     let definitions = locate_definitions_root();
     let mut source = TagFile::new_classic(
         definitions.join("halo2_mcc/vehicle.json"),
-        crate::classic::ClassicEngine::Halo2V4,
+        crate::tag_files::tag_files_dx9::ClassicEngine::Halo2V4,
     )
     .expect("a new Halo 2 vehicle");
     {

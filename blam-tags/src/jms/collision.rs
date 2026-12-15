@@ -1,6 +1,6 @@
 //! collision_model, model_collision_geometry and Halo CE structure-BSP collision walkers.
 
-use crate::file::TagFile;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::geometry::{walk_surface_ring, SCALE};
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
@@ -184,12 +184,12 @@ impl JmsFile {
     /// handled by the readers here, which accept either form.
     #[allow(clippy::too_many_arguments)]
     fn emit_collision_bsp(
-        surfaces: &crate::api::TagBlock<'_>,
-        edges: &crate::api::TagBlock<'_>,
-        bsp_verts: &crate::api::TagBlock<'_>,
+        surfaces: &crate::tag_files::tag_groups::TagBlock<'_>,
+        edges: &crate::tag_files::tag_groups::TagBlock<'_>,
+        bsp_verts: &crate::tag_files::tag_groups::TagBlock<'_>,
         node_idx: i16,
         bone_world: Option<(RealQuaternion, RealPoint3d)>,
-        materials_block: &crate::api::TagBlock<'_>,
+        materials_block: &crate::tag_files::tag_groups::TagBlock<'_>,
         cell_label: &str,
         // Each triangle's index into the old format's REGIONS; the modern
         // format carries the region in the material label and writes 0.

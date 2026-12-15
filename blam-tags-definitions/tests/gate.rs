@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use blam_tags_core::TagFile;
-use blam_tags_core::classic::read_classic_tag_file;
+use blam_tags_core::tag_files::tag_files_dx9::read_classic_tag_file;
 use blam_tags_core::game::GameId;
-use blam_tags_core::layout::TagLayout;
+use blam_tags_core::tag_files::tag_group_layout::TagLayout;
 
 /// `(env, game, definitions folder, classic)`: classic tags carry no layout,
 /// so theirs comes from the definitions.

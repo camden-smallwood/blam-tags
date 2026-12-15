@@ -271,7 +271,7 @@ fn for_each_struct_mut(
 
 /// Copy every field the two structs share, by name.
 ///
-/// Not [`crate::api::TagBlockMut::paste_element`]: the two blocks share a
+/// Not [`crate::tag_files::tag_groups::TagBlockMut::paste_element`]: the two blocks share a
 /// definition in the kit's schema but not necessarily in the tag's own, and a
 /// 2011 tag widens `hardware format` differently. Name and value, coerced to
 /// whatever width the destination declares, is the part that always holds.

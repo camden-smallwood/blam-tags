@@ -27,7 +27,7 @@
 //! matched in `object names` by `scenario object name`.
 
 use blam_tags::TagStruct;
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealQuaternion};
 
 use crate::objects::object_placement::ObjectType;

@@ -1,7 +1,7 @@
 //! Deep structural comparison between two games' layouts for the same tag
 //! group, and the layout-index translation a proven-identical pair permits.
 //!
-//! This is the *recursive* counterpart to [`crate::schema_compare`], which
+//! This is the *recursive* counterpart to [`crate::tag_files::schema_compare`], which
 //! compares root structs only. Both exist because they answer different
 //! questions at very different costs. `compare_root_layout` asks "does this tag
 //! look like the group we ship?" and is cheap enough to run on every import.
@@ -51,8 +51,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::definition::TagStructDefinition;
-use crate::fields::TagFieldType;
+use crate::tag_files::tag_group_definitions::TagStructDefinition;
+use crate::tag_files::tag_fields::TagFieldType;
 
 /// Source-to-target layout-index translation for a pair of struct trees proven
 /// wire-identical.
@@ -349,7 +349,7 @@ const UNKNOWN_TEMPLATE: u32 = 0;
 
 /// One field reduced to what the comparison actually looks at.
 struct WireField<'a> {
-    definition: crate::definition::TagFieldDefinition<'a>,
+    definition: crate::tag_files::tag_group_definitions::TagFieldDefinition<'a>,
     clean_name: String,
     class: WireClass,
 }
@@ -808,7 +808,7 @@ impl FieldVerdict {
 
 /// Former field names, keyed by containing struct GUID and current clean name.
 ///
-/// Layouts do not carry aliases. `crate::field_name::blay_field_name` strips `{alias}` when
+/// Layouts do not carry aliases. `crate::tag_files::tag_field_names::blay_field_name` strips `{alias}` when
 /// `TagLayout::from_json` builds a layout, deliberately, because that is what
 /// the toolset itself writes into a shipped tag's embedded layout. So the
 /// annotation survives only in the JSON schema, and only a caller who read the
@@ -846,7 +846,7 @@ impl AliasIndex {
         };
         let mut by_struct: HashMap<[u8; 16], HashMap<String, String>> = HashMap::new();
         Self::collect_aliases(&value, &mut by_struct);
-        for (_, ancestor) in crate::schema::ancestor_definitions(path) {
+        for (_, ancestor) in crate::tag_files::tag_group_table::ancestor_definitions(path) {
             Self::collect_aliases(&ancestor, &mut by_struct);
         }
         Self { by_struct }
@@ -867,7 +867,7 @@ impl AliasIndex {
                 let Some(raw) = field.get("name").and_then(serde_json::Value::as_str) else {
                     continue;
                 };
-                let parsed = crate::field_name::parse_field_name(raw);
+                let parsed = crate::tag_files::tag_field_names::parse_field_name(raw);
                 if let Some(alias) = parsed.alias {
                     by_struct
                         .entry(guid)
@@ -1349,7 +1349,7 @@ fn option_verdict<'n>(source: impl Iterator<Item = &'n str>, target: &[&str]) ->
         let paired = target.iter().enumerate().position(|(index, candidate)| {
             !taken[index]
                 && !candidate.trim().is_empty()
-                && crate::field_name::option_names_match(name, candidate)
+                && crate::tag_files::tag_field_names::option_names_match(name, candidate)
         });
         match paired {
             Some(target_index) => {
@@ -1400,7 +1400,7 @@ fn align_by_name(
     // field with an irreconcilable (or equivalent) type, which `verdict_for`
     // says, not a deletion plus an unrelated addition. Padding still pairs
     // only with padding; its names are the dumper's inventions.
-    crate::schema_compare::lcs_align(a.len(), b.len(), |i, j| {
+    crate::tag_files::schema_compare::lcs_align(a.len(), b.len(), |i, j| {
         a[i].clean_name == b[j].clean_name
             && ((a[i].class == WireClass::Padding) == (b[j].class == WireClass::Padding))
     })
@@ -1409,7 +1409,7 @@ fn align_by_name(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file::TagFile;
+    use crate::tag_files::single_tag_file::TagFile;
     use std::path::{Path, PathBuf};
 
     fn definitions() -> PathBuf {

@@ -12,7 +12,7 @@
 //! bug).
 //!
 //! The fix: resolve by NAME. The field decoder already resolves the
-//! embedded option/bit names ([`crate::fields::TagFieldData::CharEnum`] etc. carry
+//! embedded option/bit names ([`crate::tag_files::tag_fields::TagFieldData::CharEnum`] etc. carry
 //! `name` / `names`). We map those names onto a canonical Rust enum `T`
 //! whose variants + discriminants come from the authoritative
 //! `definitions/halo3_mcc/*.json` (`enums_flags`). The stored value is
@@ -91,7 +91,7 @@ where
         if let Ok(v) = name.parse::<T>() {
             return Some(v);
         }
-        // Then the folded match (`crate::field_name::NameTier::Folded`),
+        // Then the folded match (`crate::tag_files::tag_field_names::NameTier::Folded`),
         // mirroring `TagFieldNameInfo`: the text before the first markup
         // character (the tooltip, display name and units after it are
         // UI-only, carried in the source schema but not in tag files), with
@@ -101,7 +101,7 @@ where
         // `type` and `ngon`. An `{alternate name}` is cut too: only the
         // primary is canonical, and a tag may embed either form.
         T::VARIANTS.iter().copied().find(|variant| {
-            crate::field_name::names_match((*variant).into(), name, crate::field_name::NameTier::Folded)
+            crate::tag_files::tag_field_names::names_match((*variant).into(), name, crate::tag_files::tag_field_names::NameTier::Folded)
         })
     }
 

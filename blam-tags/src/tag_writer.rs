@@ -2,8 +2,8 @@
 //! schema. Crate-private: each importer surfaces failures through its own
 //! error type, which converts from [`MissingField`].
 
-use crate::api::{TagBlockMut, TagStructMut};
-use crate::fields::{StringIdData, TagFieldData};
+use crate::tag_files::tag_groups::{TagBlockMut, TagStructMut};
+use crate::tag_files::tag_fields::{StringIdData, TagFieldData};
 
 /// A field or block the schema was expected to have and didn't.
 pub(crate) struct MissingField(pub String);
@@ -202,13 +202,13 @@ pub(crate) fn set_model_node_links(
 #[cfg(test)]
 mod tests {
     use super::{group_by_region_permutation, node_links, try_set_flags, try_set_option, RootLinks};
-    use crate::fields::TagFieldData;
+    use crate::tag_files::tag_fields::TagFieldData;
 
     /// Enum options and flag bits are written by name, and a name the
     /// schema lacks writes nothing.
     #[test]
     fn options_and_flags_are_written_by_name() {
-        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
+        let mut tag = crate::tag_files::single_tag_file::TagFile::new(crate::test_kits::definition("halo3_mcc/render_model.json")).unwrap();
         {
             let mut root = tag.root_mut();
             let mut meshes = root.field_path_mut("render geometry/meshes").unwrap();

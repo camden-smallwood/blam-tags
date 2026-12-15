@@ -3,7 +3,7 @@
 //! any color to any color, short bounds to real bounds.
 
 use blam_tags_core::TagField;
-use blam_tags_core::fields::TagFieldData;
+use blam_tags_core::tag_files::tag_fields::TagFieldData;
 use blam_tags_core::math;
 
 use super::{DecodeContext, Path, TagDecode, absent, mismatched};

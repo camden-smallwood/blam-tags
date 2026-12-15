@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use crate::api::TagStruct;
+use crate::tag_files::tag_groups::TagStruct;
 use crate::io::Endian;
 use crate::TagFile;
 

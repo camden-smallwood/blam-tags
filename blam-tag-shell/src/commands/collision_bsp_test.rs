@@ -19,7 +19,7 @@ use blam_tags::TagFile;
 pub fn run(input: &str, rays: Option<usize>, verbose: bool) -> Result<()> {
     let path = PathBuf::from(input);
     let targets = if path.is_dir() {
-        blam_tags::fs::walk_files(&path, &blam_tags::fs::WalkOptions { extensions: &["collision_model"] })
+        blam_tags::tag_files::files::walk_files(&path, &blam_tags::tag_files::files::WalkOptions { extensions: &["collision_model"] })
     } else {
         vec![path]
     };

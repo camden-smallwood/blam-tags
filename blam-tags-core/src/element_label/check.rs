@@ -30,7 +30,7 @@ impl Schema {
         let mut groups = HashMap::new();
         let mut enums = std::collections::HashSet::new();
         let mut raw = Vec::new();
-        for group_file in crate::definitions_folder::group_files(game_dir)? {
+        for group_file in crate::tag_files::definitions_folder::group_files(game_dir)? {
             let value: Value = group_file.read()?;
             let file = group_file.stem;
             let map = |key: &str| -> HashMap<String, String> {
@@ -62,7 +62,7 @@ impl Schema {
                                 .filter_map(|f| {
                                     let name = f["name"].as_str()?;
                                     Some((
-                                        crate::field_name::clean_field_name(name).into_owned(),
+                                        crate::tag_files::tag_field_names::clean_field_name(name).into_owned(),
                                         f["type"].as_str().unwrap_or("").to_owned(),
                                         f["definition"].as_str().map(str::to_owned),
                                     ))
@@ -334,7 +334,7 @@ fn guarded_group(when: &str, group_files: &HashMap<String, String>) -> Option<St
 pub fn check(game_dir: impl AsRef<Path>, require_coverage: bool) -> Result<Vec<String>, ElementLabelsError> {
     let game_dir = game_dir.as_ref();
     let (schema, raw) = Schema::load(game_dir)?;
-    let meta: Value = crate::definitions_folder::read_meta(game_dir)?;
+    let meta: Value = crate::tag_files::definitions_folder::read_meta(game_dir)?;
     let shared_maps: Vec<String> =
         meta["element_labels"]["maps"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
     let shared_entries = meta["element_labels"]["entries"].as_object().cloned().unwrap_or_default();

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use super::{Context, Menu, MenuItem, StringEditors, TagSource};
-use crate::fields::TagFieldData;
+use crate::tag_files::tag_fields::TagFieldData;
 use crate::{TagFile, TagStruct};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -844,7 +844,7 @@ impl PostureFilter {
         'walk: for end in (1..segments.len()).rev() {
             let segment = segments[end - 1];
             let block = segment.split(['[', '#']).next().unwrap_or(segment);
-            match self.walk.iter().find(|(name, _)| crate::field_name::clean_field_name(name) == crate::field_name::clean_field_name(block)) {
+            match self.walk.iter().find(|(name, _)| crate::tag_files::tag_field_names::clean_field_name(name) == crate::tag_files::tag_field_names::clean_field_name(block)) {
                 Some((_, Some(field))) => {
                     let Some(element) = root.descend(&segments[..end].join("/")) else { break 'walk };
                     palette_index = element.field(field).and_then(|field| field.value()?.block_index());
@@ -1030,7 +1030,7 @@ impl When {
             TagFieldData::LongBlockIndex(v) => v.to_string(),
             other => match data_text(other) { Some(text) => text, None => return false },
         };
-        self.equals.iter().any(|wanted| crate::field_name::clean_field_name(wanted) == crate::field_name::clean_field_name(&text))
+        self.equals.iter().any(|wanted| crate::tag_files::tag_field_names::clean_field_name(wanted) == crate::tag_files::tag_field_names::clean_field_name(&text))
     }
 }
 
@@ -1062,12 +1062,12 @@ impl Choice {
         let blocks: Vec<String> = ctx
             .field_path
             .split('/')
-            .map(|segment| crate::field_name::clean_field_name(segment.split(['[', '#']).next().unwrap_or(segment)).into_owned())
+            .map(|segment| crate::tag_files::tag_field_names::clean_field_name(segment.split(['[', '#']).next().unwrap_or(segment)).into_owned())
             .collect();
         let edited = super::holder_of(ctx.tag.root(), ctx.field_path).map(|(holder, _)| holder);
         let case = self.cases.iter().find(|case| {
             let inside = match &case.inside {
-                Some(inside) => blocks.iter().any(|block| *block == crate::field_name::clean_field_name(inside)),
+                Some(inside) => blocks.iter().any(|block| *block == crate::tag_files::tag_field_names::clean_field_name(inside)),
                 None => true,
             };
             inside && case.when.as_ref().is_none_or(|when| when.holds(edited))
@@ -1102,9 +1102,9 @@ impl ObjectVariant {
         let segments: Vec<&str> = ctx.field_path.split('/').collect();
         let found = (1..segments.len()).rev().find_map(|end| {
             let segment = segments[end - 1];
-            let name = crate::field_name::clean_field_name(segment.split(['[', '#']).next().unwrap_or(segment)).into_owned();
+            let name = crate::tag_files::tag_field_names::clean_field_name(segment.split(['[', '#']).next().unwrap_or(segment)).into_owned();
             let palettes = if self.palettes.is_empty() { &editors.placement_palettes } else { &self.palettes };
-            let palette = palettes.iter().find(|(block, _)| crate::field_name::clean_field_name(block) == name)?.1;
+            let palette = palettes.iter().find(|(block, _)| crate::tag_files::tag_field_names::clean_field_name(block) == name)?.1;
             segment.contains('[').then(|| (segments[..end].join("/"), palette.clone()))
         });
         let Some((placement, palette)) = found else { return Menu::default() };
@@ -1251,7 +1251,7 @@ pub(crate) enum RelativeStep {
 
 /// A field path with its indices and ordinals taken out, as clean names.
 fn bare_path(path: &str) -> Vec<String> {
-    path.split('/').map(|segment| crate::field_name::clean_field_name(segment.split(['[', '#']).next().unwrap_or(segment)).into_owned()).collect()
+    path.split('/').map(|segment| crate::tag_files::tag_field_names::clean_field_name(segment.split(['[', '#']).next().unwrap_or(segment)).into_owned()).collect()
 }
 
 impl MarkerNames {
@@ -1303,8 +1303,8 @@ impl MarkerNames {
                                     let palettes = if palettes.is_empty() { &editors.placement_palettes } else { palettes };
                                     
                                     at.iter().rev().find_map(|segment| {
-                                        let name = crate::field_name::clean_field_name(segment.split(['[', '#']).next().unwrap_or(segment)).into_owned();
-                                        palettes.iter().find(|(placement, _)| crate::field_name::clean_field_name(placement) == name).map(|(_, palette)| palette.clone())
+                                        let name = crate::tag_files::tag_field_names::clean_field_name(segment.split(['[', '#']).next().unwrap_or(segment)).into_owned();
+                                        palettes.iter().find(|(placement, _)| crate::tag_files::tag_field_names::clean_field_name(placement) == name).map(|(_, palette)| palette.clone())
                                     })?
                                 }
                             };
@@ -1417,11 +1417,11 @@ pub(super) fn marker_hierarchy(ids: &[Vec<String>], depth: usize) -> Vec<MenuIte
 /// The element of `block` the edited field sits in.
 fn enclosing<'a>(ctx: &Context<'a>, block: &str) -> Option<TagStruct<'a>> {
     let segments: Vec<&str> = ctx.field_path.split('/').collect();
-    let wanted = crate::field_name::clean_field_name(block);
+    let wanted = crate::tag_files::tag_field_names::clean_field_name(block);
     for end in (1..segments.len()).rev() {
         let segment = segments[end - 1];
         let name = segment.split(['[', '#']).next().unwrap_or(segment);
-        if crate::field_name::clean_field_name(name) == wanted && segment.contains('[') {
+        if crate::tag_files::tag_field_names::clean_field_name(name) == wanted && segment.contains('[') {
             return ctx.tag.root().descend(&segments[..end].join("/"));
         }
     }

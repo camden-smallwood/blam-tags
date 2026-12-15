@@ -1,7 +1,7 @@
 //! physics_model walkers: the Havok shapes, their parent nodes, and the ragdoll and hinge constraints.
 
-use crate::api::TagStruct;
-use crate::file::TagFile;
+use crate::tag_files::tag_groups::TagStruct;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::geometry::SCALE;
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 

@@ -54,7 +54,7 @@ pub fn run(ctx: &CliContext, dir: &str, query: &str, filters: &FindFilters) -> R
         anyhow::bail!("`{dir}` is not a directory");
     }
     // Sorted, so the output diffs cleanly between machines.
-    let mut tag_paths = blam_tags::fs::walk_files(Path::new(dir), &blam_tags::fs::WalkOptions::default());
+    let mut tag_paths = blam_tags::tag_files::files::walk_files(Path::new(dir), &blam_tags::tag_files::files::WalkOptions::default());
     // `--group` by file extension, before anything is read, as `list` does
     // (accepting the long name or the 4-character tag).
     if let Some(group) = filters.group.as_deref() {

@@ -8,8 +8,8 @@
 //! older JMS/ASS versions; the gen3+ MCC engines (Halo 3, ODST, Reach,
 //! Halo 4, H2A) share one structure and one version pair.
 
-use crate::classic::ClassicEngine;
-use crate::file::TagFile;
+use crate::tag_files::tag_files_dx9::ClassicEngine;
+use crate::tag_files::single_tag_file::TagFile;
 
 /// The Halo game (engine generation) a tag belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,10 +136,10 @@ impl GameId {
     /// The classic engine this game's tags are written in: Halo CE's, or Halo
     /// 2's current (`Halo2V4`) layout, the one MCC's tools write. `None` for
     /// the games that are not [classic](GameId::is_classic).
-    pub fn classic_engine(self) -> Option<crate::classic::ClassicEngine> {
+    pub fn classic_engine(self) -> Option<crate::tag_files::tag_files_dx9::ClassicEngine> {
         match self {
-            GameId::HaloCe => Some(crate::classic::ClassicEngine::HaloCe),
-            GameId::Halo2 => Some(crate::classic::ClassicEngine::Halo2V4),
+            GameId::HaloCe => Some(crate::tag_files::tag_files_dx9::ClassicEngine::HaloCe),
+            GameId::Halo2 => Some(crate::tag_files::tag_files_dx9::ClassicEngine::Halo2V4),
             _ => None,
         }
     }

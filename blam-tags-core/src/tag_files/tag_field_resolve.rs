@@ -13,7 +13,7 @@
 //!   share a name across types.
 //! - `name` — field name, matched against the containing struct's fields
 //!   after cleaning Guerilla markup on both sides (see
-//!   `crate::data::field_name_matches`).
+//!   `crate::tag_files::tag_data::field_name_matches`).
 //! - `#ordinal` — optional 0-based field position within the containing
 //!   struct (`field_index - first_field_index`). When present, resolution
 //!   targets that exact field (Foundation-style positional addressing),
@@ -30,13 +30,13 @@
 //!
 //! Lookups return a `TagFieldCursor` / `TagFieldCursorMut` bundling the
 //! enclosing block's `raw_data` slice, the containing
-//! `crate::data::TagStructData`, and the final field's index. Read
+//! `crate::tag_files::tag_data::TagStructData`, and the final field's index. Read
 //! primitives via `TagFieldCursor::parse`; write via
 //! `TagFieldCursorMut::set`.
 
-use crate::data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
-use crate::fields::TagFieldType;
-use crate::layout::TagLayout;
+use crate::tag_files::tag_data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
+use crate::tag_files::tag_fields::TagFieldType;
+use crate::tag_files::tag_group_layout::TagLayout;
 
 /// Immutable cursor at a resolved field. `struct_raw` is the slice
 /// from the enclosing block's `raw_data` covering exactly the
@@ -77,7 +77,7 @@ fn split_path(path: &str) -> Option<(impl Iterator<Item = &str>, &str)> {
 
 /// Resolve `path` against a starting struct + raw slice and return a
 /// [`TagFieldCursor`] at the final field. Used by the facade's
-/// [`crate::api::TagStruct::field_path`]; callers at the tag root
+/// [`crate::tag_files::tag_groups::TagStruct::field_path`]; callers at the tag root
 /// pass `tag.tag_stream.data.elements[0]` and `element_raw(0)`.
 pub(crate) fn lookup_from_struct<'a>(
     layout: &'a TagLayout,
@@ -97,7 +97,7 @@ pub(crate) fn lookup_from_struct<'a>(
 ///
 /// Unlike [`lookup_from_struct`], there's no "final-segment lookup" —
 /// the caller just wants to *reach* a struct, not the field that
-/// points to it. Used by the facade's [`crate::api::TagStruct::descend`].
+/// points to it. Used by the facade's [`crate::tag_files::tag_groups::TagStruct::descend`].
 pub(crate) fn descend_from_struct<'a>(
     layout: &'a TagLayout,
     start_struct: &'a TagStructData,
@@ -297,7 +297,7 @@ fn names_a_field_type(prefix: &str) -> bool {
 /// - `[index]` — optional block/array element index.
 ///
 /// **`name` is returned raw** (markup and all); [`find_field_in_struct`] matches
-/// it through [`crate::data::field_name_matches`], which cleans both sides. So a
+/// it through [`crate::tag_files::tag_data::field_name_matches`], which cleans both sides. So a
 /// segment built from a raw name like `ambient color:[0,255]#5` still resolves.
 ///
 /// Parsing is **tolerant** (matching Foundation's `TagFieldPath.Parse`): each
@@ -358,7 +358,7 @@ fn split_trailing_index(segment: &str) -> (&str, Option<u32>) {
 }
 
 /// Whether `field`'s type is named `filter` (a path's `Type:` token).
-fn field_type_is(layout: &TagLayout, field: &crate::layout::TagFieldLayout, filter: &str) -> bool {
+fn field_type_is(layout: &TagLayout, field: &crate::tag_files::tag_group_layout::TagFieldLayout, filter: &str) -> bool {
     let type_name_offset = layout.field_types[field.type_index as usize].name_offset;
     layout.get_string(type_name_offset).unwrap_or("").eq_ignore_ascii_case(filter)
 }
@@ -393,7 +393,7 @@ fn find_field_in_struct(
         if within_struct && idx < layout.fields.len() {
             let field = &layout.fields[idx];
             let name_ok = field.field_type != TagFieldType::Terminator
-                && crate::data::field_name_matches(layout.get_string(field.name_offset), name);
+                && crate::tag_files::tag_data::field_name_matches(layout.get_string(field.name_offset), name);
             let container_ok = !require_container || field.field_type.is_container();
             // A `Type:` filter pins the type too: a stale ordinal landing on
             // a same-named field of another type falls through like any
@@ -408,12 +408,12 @@ fn find_field_in_struct(
         // or a name the struct repeats would otherwise resolve to the first
         // of them, and a write would edit a different field than the path
         // was built for.
-        let clean_name = crate::field_name::clean_field_name(name);
+        let clean_name = crate::tag_files::tag_field_names::clean_field_name(name);
         let candidates = (first_field_index..layout.fields.len())
             .take_while(|&index| layout.fields[index].field_type != TagFieldType::Terminator)
             .filter(|&index| {
                 let field = &layout.fields[index];
-                crate::data::layout_field_name_matches(layout, field.name_offset, &clean_name)
+                crate::tag_files::tag_data::layout_field_name_matches(layout, field.name_offset, &clean_name)
                     && type_filter.is_none_or(|filter| field_type_is(layout, field, filter))
                     && (!require_container || field.field_type.is_container())
             })
@@ -436,7 +436,7 @@ fn find_field_in_struct(
     // real struct of the same name (e.g. two "Mapping" fields), so an
     // intermediate segment must skip the leaf and resolve to the struct —
     // otherwise the descent hits a non-container and the whole path fails.
-    let clean_name = crate::field_name::clean_field_name(name);
+    let clean_name = crate::tag_files::tag_field_names::clean_field_name(name);
     let mut field_index = first_field_index;
 
     loop {
@@ -444,7 +444,7 @@ fn find_field_in_struct(
         if field.field_type == TagFieldType::Terminator {
             return None;
         }
-        if crate::data::layout_field_name_matches(layout, field.name_offset, &clean_name) {
+        if crate::tag_files::tag_data::layout_field_name_matches(layout, field.name_offset, &clean_name) {
             let type_ok = type_filter.is_none_or(|filter| field_type_is(layout, field, filter));
             if type_ok && (!require_container || field.field_type.is_container()) {
                 return Some(field_index);
@@ -554,8 +554,8 @@ mod tests {
     /// next struct's field of the same name.
     #[test]
     fn an_ordinal_past_the_terminator_does_not_reach_the_next_struct() {
-        use crate::fields::TagFieldType;
-        let layout = crate::layout::TagLayout::from_json(crate::test_kits::definition("halo4_mcc/device_control.json")).unwrap();
+        use crate::tag_files::tag_fields::TagFieldType;
+        let layout = crate::tag_files::tag_group_layout::TagLayout::from_json(crate::test_kits::definition("halo4_mcc/device_control.json")).unwrap();
         // A struct whose terminator has another struct's fields after it.
         let (struct_index, first, terminator) = (0..layout.struct_layouts.len())
             .find_map(|index| {
@@ -567,7 +567,7 @@ mod tests {
             .expect("a struct followed by another");
         let beyond = terminator + 1;
         let name = layout.get_string(layout.fields[beyond].name_offset).unwrap_or_default().to_owned();
-        let data = crate::data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
+        let data = crate::tag_files::tag_data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
         let found = super::find_field_in_struct(&layout, &data, &name, None, Some(beyond - first), false);
         assert!(
             found.is_none_or(|index| (first..terminator).contains(&index)),
@@ -579,12 +579,12 @@ mod tests {
     /// lands on a same-named field of another type does not resolve to it.
     #[test]
     fn a_positional_segment_still_honours_its_type_filter() {
-        let layout = crate::layout::TagLayout::from_json(crate::test_kits::definition("halo3_mcc/biped.json")).unwrap();
+        let layout = crate::tag_files::tag_group_layout::TagLayout::from_json(crate::test_kits::definition("halo3_mcc/biped.json")).unwrap();
         let struct_index = layout.block_layouts[0].struct_index as usize;
         let start = layout.struct_layouts[struct_index].first_field_index as usize;
         // The first named field, and its ordinal.
         let first = (start..layout.fields.len())
-            .take_while(|&i| layout.fields[i].field_type != crate::fields::TagFieldType::Terminator)
+            .take_while(|&i| layout.fields[i].field_type != crate::tag_files::tag_fields::TagFieldType::Terminator)
             .find(|&i| layout.get_string(layout.fields[i].name_offset).is_some_and(|name| !name.is_empty()))
             .expect("a named field");
         let ordinal = first - start;
@@ -594,7 +594,7 @@ mod tests {
             .get_string(layout.field_types[field.type_index as usize].name_offset)
             .unwrap_or_default();
         let other = if type_name.eq_ignore_ascii_case("block") { "struct" } else { "block" };
-        let data = crate::data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
+        let data = crate::tag_files::tag_data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
 
         let typed = super::find_field_in_struct(&layout, &data, &name, Some(type_name), Some(ordinal), false);
         assert_eq!(typed, Some(first), "the matching type resolves");
@@ -606,9 +606,9 @@ mod tests {
     /// through to the first unnamed field (a custom or pad) of the struct.
     #[test]
     fn an_empty_or_slash_terminated_path_resolves_to_nothing() {
-        let layout = crate::layout::TagLayout::from_json(crate::test_kits::definition("halo3_mcc/biped.json")).unwrap();
+        let layout = crate::tag_files::tag_group_layout::TagLayout::from_json(crate::test_kits::definition("halo3_mcc/biped.json")).unwrap();
         let struct_index = layout.block_layouts[0].struct_index as usize;
-        let mut data = crate::data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
+        let mut data = crate::tag_files::tag_data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
         let mut raw = vec![0u8; layout.struct_layouts[struct_index].size];
         for path in ["", "/", "unit/"] {
             assert!(super::lookup_from_struct(&layout, &data, &raw, path).is_none(), "{path:?} resolved");
@@ -627,8 +627,8 @@ mod tests {
     /// resolves to nothing rather than to the first unnamed field.
     #[test]
     fn a_stale_ordinal_on_an_unnamed_field_does_not_resolve() {
-        use crate::fields::TagFieldType;
-        let layout = crate::layout::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/weapon.json")).unwrap();
+        use crate::tag_files::tag_fields::TagFieldType;
+        let layout = crate::tag_files::tag_group_layout::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/weapon.json")).unwrap();
         let padding = |t: TagFieldType| {
             matches!(t, TagFieldType::Pad | TagFieldType::UselessPad | TagFieldType::Skip | TagFieldType::Explanation | TagFieldType::Custom | TagFieldType::Unknown)
         };
@@ -643,7 +643,7 @@ mod tests {
                     })
             })
             .expect("a Halo 2 weapon struct with an unnamed field");
-        let data = crate::data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
+        let data = crate::tag_files::tag_data::TagStructData::new_default(&layout, struct_index, crate::io::Endian::Le);
         assert_eq!(super::find_field_in_struct(&layout, &data, "", None, Some(9_999), false), None);
     }
 
@@ -708,8 +708,8 @@ mod tests {
             return None;
         }
         let bytes = std::fs::read(&tag_path).unwrap();
-        let layout = crate::layout::TagLayout::from_json(&definition).unwrap();
-        Some(crate::classic::read_classic_tag_file(&bytes, layout).unwrap())
+        let layout = crate::tag_files::tag_group_layout::TagLayout::from_json(&definition).unwrap();
+        Some(crate::tag_files::tag_files_dx9::read_classic_tag_file(&bytes, layout).unwrap())
     }
 
     /// Integration: `name#ordinal` positional resolution on a real H2 particle

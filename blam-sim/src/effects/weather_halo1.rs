@@ -20,7 +20,7 @@
 //!   a nearby `weather polyhedron`.
 
 use blam_tags::TagStruct;
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags_definitions::runtime::fold;
 
 use crate::render::render_fog_halo1::halo1_tag_ref_field;

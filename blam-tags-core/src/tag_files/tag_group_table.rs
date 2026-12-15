@@ -39,8 +39,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::fields::{RegistryKind, TagFieldType};
-use crate::layout::{
+use crate::tag_files::tag_fields::{RegistryKind, TagFieldType};
+use crate::tag_files::tag_group_layout::{
     TagArrayLayout, TagBlockLayout, TagFieldLayout, TagFieldTypeLayout, TagInteropLayout,
     TagLayout, TagLayoutHeader, TagResourceLayout, TagStringList, TagStructLayout,
     TagTemplateHole,
@@ -283,13 +283,13 @@ impl StringTable {
 /// Schema-side wrapper: a JSON-emitted group tag must be exactly 4
 /// ASCII chars (the dumper preserves Halo's right-space padding
 /// verbatim, e.g. `"rm  "`). Defers the actual u32 packing to
-/// [`crate::fields::parse_group_tag`] so the byte-fiddling lives in
+/// [`crate::tag_files::tag_fields::parse_group_tag`] so the byte-fiddling lives in
 /// one place — only the strict length check is layout-specific.
 fn parse_group_tag(s: &str) -> Result<u32, TagSchemaError> {
     if s.len() != 4 {
         return Err(TagSchemaError::BadGroupTag(s.to_owned()));
     }
-    crate::fields::parse_group_tag(s).ok_or_else(|| TagSchemaError::BadGroupTag(s.to_owned()))
+    crate::tag_files::tag_fields::parse_group_tag(s).ok_or_else(|| TagSchemaError::BadGroupTag(s.to_owned()))
 }
 
 fn parse_guid(s: &str) -> Result<[u8; 16], TagSchemaError> {
@@ -318,7 +318,7 @@ impl TagLayout {
     /// Returns `TagSchemaError::StructSizeMismatch` if the computed
     /// size of any struct disagrees with what the JSON's `size` field
     /// claims — that's our cross-check against the size column of
-    /// [`crate::fields`]' field-type table being wrong.
+    /// [`crate::tag_files::tag_fields`]' field-type table being wrong.
     pub fn from_json(path: impl AsRef<Path>) -> Result<Self, TagSchemaError> {
         Self::from_json_with_meta(path).map(|(l, _)| l)
     }
@@ -1227,7 +1227,7 @@ fn build_layout_from_schema(
             // of the schema wanted.
             let field_name_offset = match &field.name {
                 Some(n) if !explanation && !matches!(ty, TagFieldType::Custom) => {
-                    strings.intern(&crate::field_name::blay_field_name(n))
+                    strings.intern(&crate::tag_files::tag_field_names::blay_field_name(n))
                 }
                 _ => 0,
             };
@@ -1283,7 +1283,7 @@ fn build_layout_from_schema(
         .structs
         .values()
         .map(|s| match &s.tag {
-            Some(t) => crate::fields::parse_group_tag(t).ok_or_else(|| TagSchemaError::BadGroupTag(t.clone())),
+            Some(t) => crate::tag_files::tag_fields::parse_group_tag(t).ok_or_else(|| TagSchemaError::BadGroupTag(t.clone())),
             None => Ok(0),
         })
         .collect::<Result<_, _>>()?;
@@ -2068,7 +2068,7 @@ const ENGINE_INTEROP_NAME: &str = "blah";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::TagLayout;
+    use crate::tag_files::tag_group_layout::TagLayout;
 
     /// Every count a schema-built header holds is its table's length, after
     /// the engine-order re-emit too: none is set by hand to go stale.
@@ -2495,7 +2495,7 @@ mod tests {
         let ours = &ours[IDENTIFIER_END..];
 
         let mut compared = 0usize;
-        for path in crate::fs::walk_files(&tags, &crate::fs::WalkOptions::default()) {
+        for path in crate::tag_files::files::walk_files(&tags, &crate::tag_files::files::WalkOptions::default()) {
             if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("prefab")) {
                 continue;
             }
@@ -2587,7 +2587,7 @@ mod tests {
         };
         let read = |name: &str| {
             let bytes = std::fs::read(kit.join("tags/ai").join(name)).unwrap();
-            crate::classic::read_classic_tag_file(&bytes, layout.clone())
+            crate::tag_files::tag_files_dx9::read_classic_tag_file(&bytes, layout.clone())
         };
         // Ran off the end of the file: `Style control` was read as the
         // `Special movement` count.

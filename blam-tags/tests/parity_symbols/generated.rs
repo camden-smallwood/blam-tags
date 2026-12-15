@@ -51,14 +51,14 @@ pub fn bsp_to_ass() {
 
 pub fn classic_new() {
     let _ = blam_tags::TagFile::new_classic::<&str>;
-    use blam_tags::classic::NewClassicTagError as _;
+    use blam_tags::tag_files::tag_files_dx9::NewClassicTagError as _;
 }
 
 pub fn classic_read() {
-    let _ = blam_tags::classic::read_classic_tag_file::<blam_tags::TagLayout>;
-    use blam_tags::classic::ClassicEngine as _;
-    use blam_tags::classic::ClassicHeader as _;
-    let _ = blam_tags::classic::classic_roundtrip;
+    let _ = blam_tags::tag_files::tag_files_dx9::read_classic_tag_file::<blam_tags::TagLayout>;
+    use blam_tags::tag_files::tag_files_dx9::ClassicEngine as _;
+    use blam_tags::tag_files::tag_files_dx9::ClassicHeader as _;
+    let _ = blam_tags::tag_files::tag_files_dx9::classic_roundtrip;
     let _ = blam_tags::TagFile::classic_engine;
 }
 
@@ -184,8 +184,8 @@ pub fn jms_sources() {
 }
 
 pub fn layout_compare() {
-    let _ = blam_tags::schema_compare::compare_root_layout;
-    use blam_tags::schema_compare::LayoutComparison as _;
+    let _ = blam_tags::tag_files::schema_compare::compare_root_layout;
+    use blam_tags::tag_files::schema_compare::LayoutComparison as _;
 }
 
 pub fn math() {
@@ -259,9 +259,9 @@ pub fn resources() {
 }
 
 pub fn schema_compat() {
-    let _ = blam_tags::schema_compat::compare_group_layouts;
-    let _ = blam_tags::schema_compat::struct_trees_are_wire_identical;
-    use blam_tags::schema_compat::GroupComparison as _;
+    let _ = blam_tags::tag_files::schema_compat::compare_group_layouts;
+    let _ = blam_tags::tag_files::schema_compat::struct_trees_are_wire_identical;
+    use blam_tags::tag_files::schema_compat::GroupComparison as _;
 }
 
 #[cfg(feature = "audio")]

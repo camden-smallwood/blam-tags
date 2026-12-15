@@ -1,7 +1,7 @@
 //! Building a JMS from Campaign Evolved Unreal meshes fused with a classic `skeleton_model`.
 
 #[cfg(feature = "iostore")]
-use crate::file::TagFile;
+use crate::tag_files::single_tag_file::TagFile;
 #[cfg(feature = "iostore")]
 use crate::math::{Matrix4, RealPoint3d, RealQuaternion, RealVector3d};
 

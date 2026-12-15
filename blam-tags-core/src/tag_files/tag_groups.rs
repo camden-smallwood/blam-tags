@@ -1,5 +1,5 @@
 //! Façade API — concept-oriented access on top of the structural
-//! types in [`crate::data`] / [`crate::layout`] / `path`.
+//! types in [`crate::tag_files::tag_data`] / [`crate::tag_files::tag_group_layout`] / `path`.
 //!
 //! Entry points are reached from [`crate::TagFile`]:
 //! [`TagFile::root`][crate::TagFile::root] /
@@ -42,13 +42,13 @@
 //!     .delete_element(3).unwrap();
 //! ```
 
-use crate::data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
+use crate::tag_files::tag_data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
 use crate::io::Endian;
-use crate::fields::{
+use crate::tag_files::tag_fields::{
     field_option_names, find_option_index, TagFieldData, TagFieldType,
 };
-use crate::file::TagFile;
-use crate::layout::TagLayout;
+use crate::tag_files::single_tag_file::TagFile;
+use crate::tag_files::tag_group_layout::TagLayout;
 
 //================================================================================
 // Tag-level entry points
@@ -108,7 +108,7 @@ impl TagFile {
     }
 }
 
-pub(crate) fn stream_root(stream: &crate::stream::TagStream) -> Option<TagStruct<'_>> {
+pub(crate) fn stream_root(stream: &crate::tag_files::tag_group_stream_runtime::TagStream) -> Option<TagStruct<'_>> {
     let layout = &stream.layout;
     let block = &stream.data;
     let endian = block.endian;
@@ -117,7 +117,7 @@ pub(crate) fn stream_root(stream: &crate::stream::TagStream) -> Option<TagStruct
     Some(TagStruct { layout, struct_data, struct_raw, endian })
 }
 
-fn stream_root_mut(stream: &mut crate::stream::TagStream) -> Option<TagStructMut<'_>> {
+fn stream_root_mut(stream: &mut crate::tag_files::tag_group_stream_runtime::TagStream) -> Option<TagStructMut<'_>> {
     let layout = &stream.layout;
     let block = &mut stream.data;
     let endian = block.endian;
@@ -137,10 +137,10 @@ fn stream_root_mut(stream: &mut crate::stream::TagStream) -> Option<TagStructMut
 
 /// What kind of tag this is: the 4-byte group tag (e.g. `b"scnr"`)
 /// plus its group version. For the authoring-toolset build, format
-/// version, and checksum, read [`crate::file::TagFileHeader`]
+/// version, and checksum, read [`crate::tag_files::single_tag_file::TagFileHeader`]
 /// directly via `tag.header`.
 ///
-/// Use [`crate::fields::format_group_tag`] to render `tag` as ASCII.
+/// Use [`crate::tag_files::tag_fields::format_group_tag`] to render `tag` as ASCII.
 #[derive(Debug, Clone, Copy)]
 pub struct TagGroup {
     /// BE-packed 4-byte group tag — same representation as on disk.
@@ -190,7 +190,7 @@ impl<'a> TagStruct<'a> {
     }
 
     /// The schema side of this instance — the struct definition it
-    /// conforms to. Bridges to the [`crate::definition`] facade.
+    /// conforms to. Bridges to the [`crate::tag_files::tag_group_definitions`] facade.
     pub fn definition(&self) -> crate::TagStructDefinition<'a> {
         crate::TagStructDefinition::new(self.layout, self.struct_data.struct_index as usize)
     }
@@ -275,14 +275,14 @@ impl<'a> TagStruct<'a> {
         })
     }
 
-    /// The first field whose clean name ([`crate::field_name::clean_field_name`])
+    /// The first field whose clean name ([`crate::tag_files::tag_field_names::clean_field_name`])
     /// equals `clean` ignoring ASCII letter case, for a caller that knows a
     /// field by its shown name in any case. [`Self::field`] matches the clean
     /// name exactly. Allocates nothing for a name without `/`.
     pub fn field_ci(&self, clean: &str) -> Option<TagField<'a>> {
         self.fields().find(|field| {
             let name = field.name();
-            !name.is_empty() && crate::field_name::clean_field_name(name).eq_ignore_ascii_case(clean)
+            !name.is_empty() && crate::tag_files::tag_field_names::clean_field_name(name).eq_ignore_ascii_case(clean)
         })
     }
 
@@ -292,8 +292,8 @@ impl<'a> TagStruct<'a> {
         self.fields().find(|field| {
             let name = field.name();
             !name.is_empty()
-                && crate::field_name::contains_ignore_ascii_case(
-                    &crate::field_name::clean_field_name(name),
+                && crate::tag_files::tag_field_names::contains_ignore_ascii_case(
+                    &crate::tag_files::tag_field_names::clean_field_name(name),
                     needle,
                 )
         })
@@ -306,8 +306,8 @@ impl<'a> TagStruct<'a> {
         self.fields().find_map(|field| {
             let name = field.name();
             let matches = !name.is_empty()
-                && crate::field_name::contains_ignore_ascii_case(
-                    &crate::field_name::clean_field_name(name),
+                && crate::tag_files::tag_field_names::contains_ignore_ascii_case(
+                    &crate::tag_files::tag_field_names::clean_field_name(name),
                     needle,
                 );
             if matches { field.as_block() } else { None }
@@ -325,7 +325,7 @@ impl<'a> TagStruct<'a> {
     /// `"unit/seats[2]/variants[0]"` land inside the 0th variant of
     /// the 2nd seat.
     pub fn descend(&self, path: &str) -> Option<TagStruct<'a>> {
-        let (struct_data, struct_raw) = crate::path::descend_from_struct(
+        let (struct_data, struct_raw) = crate::tag_files::tag_field_resolve::descend_from_struct(
             self.layout, self.struct_data, self.struct_raw, path,
         )?;
         Some(TagStruct { layout: self.layout, struct_data, struct_raw, endian: self.endian })
@@ -333,10 +333,10 @@ impl<'a> TagStruct<'a> {
 
     /// Resolve a `/`-separated field path. Accepts optional
     /// `Type:name` filter and `[N]` block/array index per segment —
-    /// same grammar as `crate::path::lookup_from_struct`, documented on
-    /// the `crate::path` module.
+    /// same grammar as `crate::tag_files::tag_field_resolve::lookup_from_struct`, documented on
+    /// the `crate::tag_files::tag_field_resolve` module.
     pub fn field_path(&self, path: &str) -> Option<TagField<'a>> {
-        let cursor = crate::path::lookup_from_struct(
+        let cursor = crate::tag_files::tag_field_resolve::lookup_from_struct(
             self.layout, self.struct_data, self.struct_raw, path,
         )?;
         Some(TagField {
@@ -431,12 +431,12 @@ impl<'a> TagStruct<'a> {
     }
 
     /// An enum field's option as the editors show it
-    /// ([`crate::field_name::option_display_name`]), for code that reads
+    /// ([`crate::tag_files::tag_field_names::option_display_name`]), for code that reads
     /// an option by name: `read_enum_option("coordinate system").as_deref()
     /// == Some("world")`. [`Self::read_enum_name`] keeps the stored name.
     pub fn read_enum_option(&self, name: &str) -> Option<String> {
         let stored = self.field(name)?.enum_option()?;
-        Some(crate::field_name::option_display_name(stored).into_owned())
+        Some(crate::tag_files::tag_field_names::option_display_name(stored).into_owned())
     }
 
     /// Read the resolved `(bit, name)` pairs of the set bits of a flags
@@ -687,7 +687,7 @@ impl<'a> TagField<'a> {
     }
 
     /// The schema side of this field — its definition in the layout.
-    /// Bridges to the [`crate::definition`] facade.
+    /// Bridges to the [`crate::tag_files::tag_group_definitions`] facade.
     pub fn definition(&self) -> crate::TagFieldDefinition<'a> {
         crate::TagFieldDefinition::new(self.layout, self.field_index)
     }
@@ -724,21 +724,21 @@ impl<'a> TagField<'a> {
 
     /// The bare, addressable field name — Guerilla markup (`:units`, `#help`,
     /// `[range]`, `{alias}`, `*`/`!`/`^` flags) stripped. This is what field
-    /// paths use as a segment name. See [`crate::field_name`].
+    /// paths use as a segment name. See [`crate::tag_files::tag_field_names`].
     pub fn clean_name(&self) -> std::borrow::Cow<'a, str> {
-        crate::field_name::clean_field_name(self.name())
+        crate::tag_files::tag_field_names::clean_field_name(self.name())
     }
 
     /// The name to show a user: an `&` override or the authored label with
     /// literal bracket annotations, falling back to the clean name.
     pub fn display_name(&self) -> std::borrow::Cow<'a, str> {
-        crate::field_name::parse_field_name(self.name()).into_display()
+        crate::tag_files::tag_field_names::parse_field_name(self.name()).into_display()
     }
 
     /// Full markup decomposition of the raw name (clean name + units / range /
     /// description / display override / read-only / hidden / block-label flags).
-    pub fn name_info(&self) -> crate::field_name::FieldNameInfo<'a> {
-        crate::field_name::parse_field_name(self.name())
+    pub fn name_info(&self) -> crate::tag_files::tag_field_names::FieldNameInfo<'a> {
+        crate::tag_files::tag_field_names::parse_field_name(self.name())
     }
 
     /// The schema type's display name (e.g. `"short_integer"`).
@@ -786,20 +786,20 @@ impl<'a> TagField<'a> {
     }
 
     /// The stored name of the option an enum field holds, markup included
-    /// (see [`crate::field_name::option_display_name`] for the name to show),
+    /// (see [`crate::tag_files::tag_field_names::option_display_name`] for the name to show),
     /// borrowed from the layout: the name [`Self::value`] carries in its
     /// `name`. `None` for a field that is not an enum, for absent bytes, and
     /// for a value past the end of the option list.
     pub fn enum_option(&self) -> Option<&'a str> {
         let index = self.enum_index()?;
-        crate::fields::option_name(self.layout, &self.layout.fields[self.field_index], index)
+        crate::tag_files::tag_fields::option_name(self.layout, &self.layout.fields[self.field_index], index)
     }
 
     /// A flags field's stored bits, zero-extended from its width. `None` for
     /// a field that is not a (non-block) flags field, and when the field's
     /// bytes are not in this element. Reads no names, so it copies nothing.
     pub fn flag_bits(&self) -> Option<u64> {
-        crate::fields::flag_width(self.layout.fields[self.field_index].field_type)?;
+        crate::tag_files::tag_fields::flag_width(self.layout.fields[self.field_index].field_type)?;
         self.option_value().map(|bits| bits as u64)
     }
 
@@ -810,9 +810,9 @@ impl<'a> TagField<'a> {
     /// "no bit set" with [`Self::flag_bits`].
     pub fn flag_names(&self) -> impl Iterator<Item = (u32, &'a str)> + 'a {
         let field = &self.layout.fields[self.field_index];
-        let width = crate::fields::flag_width(field.field_type).unwrap_or(0);
+        let width = crate::tag_files::tag_fields::flag_width(field.field_type).unwrap_or(0);
         let bits = if width == 0 { 0 } else { self.flag_bits().unwrap_or(0) };
-        crate::fields::set_flag_names(self.layout, field, bits, width)
+        crate::tag_files::tag_fields::set_flag_names(self.layout, field, bits, width)
     }
 
     /// Whether bit `bit` of a flags field is set; false for a field that is
@@ -1050,7 +1050,7 @@ pub struct TagBlock<'a> {
 
 impl<'a> TagBlock<'a> {
     /// The schema side of this block — its block definition.
-    /// Bridges to the [`crate::definition`] facade.
+    /// Bridges to the [`crate::tag_files::tag_group_definitions`] facade.
     pub fn definition(&self) -> crate::TagBlockDefinition<'a> {
         crate::TagBlockDefinition::new(self.layout, self.block_data.block_index as usize)
     }
@@ -1204,7 +1204,7 @@ pub struct TagArray<'a> {
 
 impl<'a> TagArray<'a> {
     /// The schema side of this array — its array definition.
-    /// Bridges to the [`crate::definition`] facade.
+    /// Bridges to the [`crate::tag_files::tag_group_definitions`] facade.
     pub fn definition(&self) -> crate::TagArrayDefinition<'a> {
         crate::TagArrayDefinition::new(self.layout, self.array_layout_index as usize)
     }
@@ -1410,7 +1410,7 @@ impl<'a> TagResource<'a> {
     /// two schema files. Every tag embeds the layout current when it was saved,
     /// so the only authoritative answer for a given file comes from the file.
     pub fn layout_matches(&self, target: &crate::TagResourceDefinition<'_>) -> bool {
-        crate::schema_compat::struct_trees_are_wire_identical(
+        crate::tag_files::schema_compat::struct_trees_are_wire_identical(
             self.definition().struct_definition(),
             target.struct_definition(),
         )
@@ -1433,7 +1433,7 @@ pub enum TagResourceCopyError {
     XsyncNotSupported,
     /// The two resource definitions do not describe the same shape, so the
     /// bytes would be read at the wrong offsets on the other side.
-    LayoutMismatch(Box<crate::schema_compat::WireMismatch>),
+    LayoutMismatch(Box<crate::tag_files::schema_compat::WireMismatch>),
     /// A block's byte length disagrees with the destination's declared element
     /// size — the source was saved against a layout that drifted from the one
     /// its own schema now declares.
@@ -1521,7 +1521,7 @@ pub enum TagOptions<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct TagFlagOption<'a> {
     /// This bit's stored option name, markup included (see
-    /// [`crate::field_name::option_display_name`] for the name to show).
+    /// [`crate::tag_files::tag_field_names::option_display_name`] for the name to show).
     pub name: &'a str,
     /// Bit position (0-based).
     pub bit: u32,
@@ -1537,7 +1537,7 @@ pub struct TagFlag<'a> {
 
 impl<'a> TagFlag<'a> {
     /// This bit's stored option name, markup included (see
-    /// [`crate::field_name::option_display_name`] for the name to show).
+    /// [`crate::tag_files::tag_field_names::option_display_name`] for the name to show).
     pub fn name(&self) -> &'a str { self.field.flag_from_bit(self.bit) }
 
     /// Bit position (0-based) within the flags field.
@@ -1696,7 +1696,7 @@ impl<'a> TagStructMut<'a> {
     /// Resolve a `/`-separated field path. Mirrors
     /// [`TagStruct::field_path`].
     pub fn field_path_mut(&mut self, path: &str) -> Option<TagFieldMut<'_>> {
-        let cursor = crate::path::lookup_mut_from_struct(
+        let cursor = crate::tag_files::tag_field_resolve::lookup_mut_from_struct(
             self.layout, &mut *self.struct_data, &mut *self.struct_raw, path,
         )?;
         Some(TagFieldMut {
@@ -1979,7 +1979,7 @@ impl<'a> TagFieldMut<'a> {
             Some(entry) => entry.content = content,
             None => self
                 .struct_data
-                .push_sub_chunk(crate::data::TagSubChunkEntry { field_index: Some(field_index), content }),
+                .push_sub_chunk(crate::tag_files::tag_data::TagSubChunkEntry { field_index: Some(field_index), content }),
         }
     }
 
@@ -2024,13 +2024,13 @@ impl<'a> TagFieldMut<'a> {
             return Err(TagResourceCopyError::EndianMismatch);
         }
 
-        let map = crate::schema_compat::struct_trees_are_wire_identical(
+        let map = crate::tag_files::schema_compat::struct_trees_are_wire_identical(
             source.definition().struct_definition(),
             target.struct_definition(),
         )
         .map_err(|mismatch| TagResourceCopyError::LayoutMismatch(Box::new(mismatch)))?;
 
-        let retargeted = crate::data::retarget_struct_data(struct_data, &map, self.layout)?;
+        let retargeted = crate::tag_files::tag_data::retarget_struct_data(struct_data, &map, self.layout)?;
 
         // The eight inline bytes at the field's own offset are a runtime handle
         // stub the engine refills at load. Carrying them is the more faithful
@@ -2117,7 +2117,7 @@ impl<'a> TagFieldMut<'a> {
         // In the tag's own byte order, as the header struct reached through
         // `as_resource_struct_mut` is read and written.
         let struct_data =
-            crate::data::TagStructData::new_default(self.layout, struct_index, self.endian);
+            crate::tag_files::tag_data::TagStructData::new_default(self.layout, struct_index, self.endian);
         self.set_sub_chunk(TagSubChunkContent::Resource(Box::new(TagResourceChunk::Exploded {
             exploded: vec![0u8; struct_size],
             struct_data,
@@ -2171,7 +2171,7 @@ pub struct TagBlockMut<'a> {
 
 impl<'a> TagBlockMut<'a> {
     /// The schema side of this block — its block definition.
-    /// Bridges to the [`crate::definition`] facade.
+    /// Bridges to the [`crate::tag_files::tag_group_definitions`] facade.
     pub fn definition(&self) -> crate::TagBlockDefinition<'_> {
         crate::TagBlockDefinition::new(self.layout, self.block_data.block_index as usize)
     }
@@ -2360,7 +2360,7 @@ pub struct TagArrayMut<'a> {
 
 impl<'a> TagArrayMut<'a> {
     /// The schema side of this array — its array definition.
-    /// Bridges to the [`crate::definition`] facade.
+    /// Bridges to the [`crate::tag_files::tag_group_definitions`] facade.
     pub fn definition(&self) -> crate::TagArrayDefinition<'_> {
         crate::TagArrayDefinition::new(self.layout, self.array_layout_index as usize)
     }
@@ -2412,7 +2412,7 @@ impl<'a> TagArrayMut<'a> {
             return Err(TagIndexError::OutOfRange { index: hi, len: self.array_raw.len() / size.max(1) });
         }
         self.elements.swap(i, j);
-        crate::data::swap_element_bytes(&mut *self.array_raw, lo, hi, size);
+        crate::tag_files::tag_data::swap_element_bytes(&mut *self.array_raw, lo, hi, size);
         Ok(())
     }
 
@@ -2486,7 +2486,7 @@ pub struct TagFlagMut<'a> {
 
 impl<'a> TagFlagMut<'a> {
     /// This bit's stored option name, markup included (see
-    /// [`crate::field_name::option_display_name`] for the name to show).
+    /// [`crate::tag_files::tag_field_names::option_display_name`] for the name to show).
     pub fn name(&self) -> &str {
         self.field.as_ref().flag_from_bit(self.bit)
     }
@@ -2524,7 +2524,7 @@ impl<'a> TagField<'a> {
     /// [`TagFlagMut::name`].
     fn flag_from_bit(&self, bit: u32) -> &'a str {
         let field = &self.layout.fields[self.field_index];
-        let Some(&string_offset) = crate::fields::checked_string_list_offsets(self.layout, field)
+        let Some(&string_offset) = crate::tag_files::tag_fields::checked_string_list_offsets(self.layout, field)
             .and_then(|offsets| offsets.get(bit as usize)) else {
             return "";
         };
@@ -2608,7 +2608,7 @@ impl std::error::Error for TagIndexError {}
 
 #[cfg(test)]
 mod resource_copy_tests {
-    use crate::file::TagFile;
+    use crate::tag_files::single_tag_file::TagFile;
     use std::path::PathBuf;
 
     fn definitions() -> PathBuf {
@@ -2765,8 +2765,8 @@ mod resource_copy_tests {
 #[cfg(test)]
 mod set_type_tests {
     use super::TagSetError;
-    use crate::fields::TagFieldData;
-    use crate::file::TagFile;
+    use crate::tag_files::tag_fields::TagFieldData;
+    use crate::tag_files::single_tag_file::TagFile;
     use crate::math::Rectangle2d;
 
     /// A Halo 3 GUI model widget: its root holds `render depth bias`, a
@@ -2916,7 +2916,7 @@ mod set_type_tests {
 #[cfg(test)]
 mod enum_reads {
     use crate::EnumRead;
-    use crate::fields::TagFieldData;
+    use crate::tag_files::tag_fields::TagFieldData;
     use crate::TagFile;
 
     /// The typed half of a `beam_system`'s `profile shape`, whose layout options are
@@ -3183,7 +3183,7 @@ mod element_paste_tests {
         let struct_raw = &mut block.raw_data[0..start + 4];
         let mut root = TagStructMut { layout, struct_data, struct_raw, endian };
         let mut field = root.field_mut(&name).expect("the reference field");
-        let value = TagFieldData::TagReference(crate::fields::TagReferenceData {
+        let value = TagFieldData::TagReference(crate::tag_files::tag_fields::TagReferenceData {
             group_tag_and_name: Some((u32::from_be_bytes(*b"mode"), "objects\\x\\x".to_owned())),
         });
         assert!(matches!(field.set(value), Err(TagSetError::Absent)));
@@ -3282,7 +3282,7 @@ mod element_paste_tests {
 #[cfg(test)]
 mod by_name_writes {
     use super::TagSetError;
-    use crate::fields::TagFieldData;
+    use crate::tag_files::tag_fields::TagFieldData;
     use crate::TagFile;
 
     fn bitmap() -> TagFile {
@@ -3335,7 +3335,7 @@ mod by_name_writes {
 
 #[cfg(test)]
 mod name_lookup_tests {
-    use crate::file::TagFile;
+    use crate::tag_files::single_tag_file::TagFile;
 
     /// A Halo CE sound: its root holds `random pitch bounds` (real bounds)
     /// ahead of the `pitch ranges` block, and names carrying `:units#help`.

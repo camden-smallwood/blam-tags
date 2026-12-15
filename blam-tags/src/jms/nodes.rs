@@ -1,7 +1,7 @@
 //! Node lists: reading them from tags, chaining local to world, overlaying a skeleton, and the Campaign Evolved reorientation.
 
-use crate::api::TagStruct;
-use crate::file::TagFile;
+use crate::tag_files::tag_groups::TagStruct;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::geometry::SCALE;
 use crate::math::{RealPoint3d, RealQuaternion};
 

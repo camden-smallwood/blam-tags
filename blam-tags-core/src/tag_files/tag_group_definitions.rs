@@ -1,7 +1,7 @@
 //! Facade API — concept-oriented access over the schema types in
-//! [`crate::layout`].
+//! [`crate::tag_files::tag_group_layout`].
 //!
-//! Mirrors the data-side facade in [`crate::api`]: structural records
+//! Mirrors the data-side facade in [`crate::tag_files::tag_groups`]: structural records
 //! (`TagStructLayout`, `TagFieldLayout`, `TagBlockLayout`,
 //! `TagArrayLayout`, `TagResourceLayout`, `TagInteropLayout`) are
 //! wrapped by lightweight handles that carry a `&TagLayout` plus the
@@ -9,12 +9,12 @@
 //! ever touching `layout.fields[i].name_offset` /
 //! `layout.get_string(...)` / `layout.struct_layouts[j]` directly.
 //!
-//! Entry point: [`crate::file::TagFile::definitions`] returns a
+//! Entry point: [`crate::tag_files::single_tag_file::TagFile::definitions`] returns a
 //! [`TagDefinitions`] rooted at the tag's schema.
 
-use crate::fields::TagFieldType;
-use crate::file::TagFile;
-use crate::layout::TagLayout;
+use crate::tag_files::tag_fields::TagFieldType;
+use crate::tag_files::single_tag_file::TagFile;
+use crate::tag_files::tag_group_layout::TagLayout;
 
 impl TagFile {
     /// Schema facade — navigate the definitions tree without touching
@@ -46,7 +46,7 @@ impl<'a> TagDefinitions<'a> {
 //================================================================================
 
 /// A struct definition wrapper — bundles a [`TagLayout`] with a
-/// specific [`crate::layout::TagStructLayout`] index.
+/// specific [`crate::tag_files::tag_group_layout::TagStructLayout`] index.
 #[derive(Clone, Copy)]
 pub struct TagStructDefinition<'a> {
     layout: &'a TagLayout,
@@ -84,7 +84,7 @@ impl<'a> TagStructDefinition<'a> {
     ///
     /// A layout-local coordinate, not an identity: the same struct has
     /// different indices in two tags. Callers that need to *translate* between
-    /// two layouts (see [`crate::schema_compat`]) key on it; callers comparing
+    /// two layouts (see [`crate::tag_files::schema_compat`]) key on it; callers comparing
     /// two schemas should not.
     pub fn index(&self) -> usize {
         self.struct_index
@@ -145,7 +145,7 @@ impl<'a> TagFieldDefinition<'a> {
     /// the two are both `custom` and cannot otherwise be told apart. Always
     /// `None` for a layout that came from a tag's own `blay`, which does not
     /// record the provenance; see [`TagLayout::tmpl_holes`].
-    pub fn template_hole(&self) -> Option<crate::layout::TagTemplateHole> {
+    pub fn template_hole(&self) -> Option<crate::tag_files::tag_group_layout::TagTemplateHole> {
         self.layout.template_hole(self.field_index).copied()
     }
 
@@ -174,7 +174,7 @@ impl<'a> TagFieldDefinition<'a> {
 
     /// Bytes this field's *type* occupies in its containing struct's raw
     /// region. 0 for `pad`, `skip` and `custom`, whose width lives in the
-    /// field's own definition slot ([`crate::layout::TagFieldLayout::byte_width`]).
+    /// field's own definition slot ([`crate::tag_files::tag_group_layout::TagFieldLayout::byte_width`]).
     ///
     /// Read from the field *type* table rather than inferred from the type
     /// name, so `long integer` and `dword integer` — the same four bytes under
@@ -194,7 +194,7 @@ impl<'a> TagFieldDefinition<'a> {
     /// carried across would silently mean something else.
     pub fn option_names(&self) -> impl Iterator<Item = &'a str> + 'a {
         let record = &self.layout.fields[self.field_index];
-        crate::fields::field_option_names(self.layout, record)
+        crate::tag_files::tag_fields::field_option_names(self.layout, record)
     }
 
     /// `true` for pad / useless_pad / skip / explanation / unknown /

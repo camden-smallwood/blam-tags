@@ -47,7 +47,7 @@ pub(super) struct SchemaFieldAliases {
     pub(super) by_struct: HashMap<StructKey, HashMap<String, HashSet<String>>>,
     /// Cleaned field key -> the `:units` annotation the *schema* gives it.
     ///
-    /// A tag's own layout stores the display name only — `crate::field_name::blay_field_name`
+    /// A tag's own layout stores the display name only — `crate::tag_files::tag_field_names::blay_field_name`
     /// cuts at `:` and `#` — so by the time the converter sees a field, its unit
     /// is gone. The schema is the only place left that says whether `grenade
     /// angle` is degrees, and that is what decides an `angle`/`real` rescale.
@@ -83,7 +83,7 @@ pub(super) fn struct_definition_key(definition: crate::TagStructDefinition<'_>) 
     schema_struct_key(definition.guid(), definition.name())
 }
 
-pub(super) type CachedAliases = (crate::schema::DefinitionStamp, std::sync::Arc<SchemaFieldAliases>);
+pub(super) type CachedAliases = (crate::tag_files::tag_group_table::DefinitionStamp, std::sync::Arc<SchemaFieldAliases>);
 
 /// Alias tables already built, by canonical definition path — see
 /// [`SchemaFieldAliases::load_cached`].
@@ -106,7 +106,7 @@ impl SchemaFieldAliases {
         {
             return Ok(aliases.clone());
         }
-        let stamp = crate::schema::definition_stamp(&key);
+        let stamp = crate::tag_files::tag_group_table::definition_stamp(&key);
         let aliases = std::sync::Arc::new(Self::load(path)?);
         lock().insert(key, (stamp, aliases.clone()));
         Ok(aliases)
@@ -158,7 +158,7 @@ impl SchemaFieldAliases {
                 // The markers are presence-tested over the whole name, as the
                 // engine's own parse does: a `*` or `!` after a `:units`
                 // annotation (`mass:kg*!`) marks the field just the same.
-                let markup = crate::field_name::parse_field_name(name);
+                let markup = crate::tag_files::tag_field_names::parse_field_name(name);
                 if markup.read_only {
                     result
                         .editor_owned
@@ -288,7 +288,7 @@ pub(super) fn group_lineage(definitions_root: &Path, game: &str, groups: &GameTa
 /// sibling file name. Anything unresolvable is treated as "no parent", matching
 /// the engine's `merge_parent_schemas`.
 pub(super) fn ancestor_schemas(path: &Path) -> Vec<Value> {
-    crate::schema::ancestor_definitions(path)
+    crate::tag_files::tag_group_table::ancestor_definitions(path)
         .into_iter()
         .map(|(_, value)| value)
         .collect()

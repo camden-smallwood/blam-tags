@@ -1,5 +1,5 @@
 use super::JmsFile;
-use crate::file::TagFile;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::iostore::IoStoreArchive;
 
 /// Campaign Evolved's `pakchunk0-WinGDK.utoc`, named by `BLAM_TEST_CE_PAK0`.
@@ -171,7 +171,7 @@ fn pelican_collision_carries_a_posed_armature() {
 #[test]
 fn a_gen3_physics_sphere_exports_its_radius_and_its_centre() {
     use super::physics::{read_phmo_spheres, PhmoLayout};
-    use crate::fields::TagFieldData;
+    use crate::tag_files::tag_fields::TagFieldData;
     use crate::math::RealVector3d;
     use crate::TagFile;
     use std::collections::HashMap;
@@ -218,7 +218,7 @@ fn a_gen3_physics_sphere_exports_its_radius_and_its_centre() {
 /// body's node, with the shape types read by option name.
 #[test]
 fn a_shape_behind_a_list_takes_its_rigid_bodys_node() {
-    use crate::fields::TagFieldData;
+    use crate::tag_files::tag_fields::TagFieldData;
     use crate::tag_writer::try_set_option;
     use crate::TagFile;
     let mut tag = TagFile::new("../definitions/halo3_mcc/physics_model.json").expect("a physics_model");
@@ -251,7 +251,7 @@ fn a_shape_behind_a_list_takes_its_rigid_bodys_node() {
 #[test]
 fn an_h2_box_exports_its_stored_size_without_a_radius() {
     use super::physics::{read_phmo_boxes, PhmoLayout};
-    use crate::fields::TagFieldData;
+    use crate::tag_files::tag_fields::TagFieldData;
     use crate::math::{RealQuaternion, RealVector3d};
     use crate::TagFile;
     use std::collections::HashMap;

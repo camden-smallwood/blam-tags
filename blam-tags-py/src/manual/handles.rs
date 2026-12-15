@@ -1,6 +1,6 @@
 //! The hand-written half of the bindings: the borrowing facade.
 //!
-//! Every type in `blam_tags::api` borrows from the [`TagFile`] that owns it —
+//! Every type in `blam_tags::tag_files::tag_groups` borrows from the [`TagFile`] that owns it —
 //! `TagStruct<'a>` is three references — and PyO3 classes must be `'static`.
 //! So none of them can be wrapped directly.
 //!
@@ -38,7 +38,7 @@
 // (`PyBackedBytes`) owned; the shape is the binding layer's, not a choice here.
 #![allow(clippy::needless_pass_by_value)]
 
-use blam_tags::api::{TagArray, TagBlock, TagBlockElement, TagResource, TagStruct, TagStructMut};
+use blam_tags::tag_files::tag_groups::{TagArray, TagBlock, TagBlockElement, TagResource, TagStruct, TagStructMut};
 use blam_tags::{TagFieldPath, TagFieldPathSegment, TagFile};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -351,7 +351,7 @@ impl PyTagFile {
     /// The four-character group tag, e.g. `"bipd"`.
     #[getter]
     fn group_tag(&self) -> String {
-        blam_tags::fields::format_group_tag(self.0.group().tag)
+        blam_tags::tag_files::tag_fields::format_group_tag(self.0.group().tag)
     }
 
     /// The group's version number.
@@ -620,8 +620,8 @@ pub enum FlagRef {
 
 /// How many bits a flags value holds, block flags included; `None` for a
 /// value that is not flags.
-fn flags_width(value: &blam_tags::fields::TagFieldData) -> Option<u32> {
-    use blam_tags::fields::TagFieldData as D;
+fn flags_width(value: &blam_tags::tag_files::tag_fields::TagFieldData) -> Option<u32> {
+    use blam_tags::tag_files::tag_fields::TagFieldData as D;
     Some(match value {
         D::ByteFlags { .. } | D::ByteBlockFlags(_) => 8,
         D::WordFlags { .. } | D::WordBlockFlags(_) => 16,
@@ -632,7 +632,7 @@ fn flags_width(value: &blam_tags::fields::TagFieldData) -> Option<u32> {
 
 /// Refuse a bit index for a field that is not flags (`TypeError`) or past its
 /// width (`IndexError`).
-fn checked_flag_bit(value: Option<&blam_tags::fields::TagFieldData>, bit: u32) -> PyResult<()> {
+fn checked_flag_bit(value: Option<&blam_tags::tag_files::tag_fields::TagFieldData>, bit: u32) -> PyResult<()> {
     let width = value
         .and_then(flags_width)
         .ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("not a flags field"))?;
@@ -646,8 +646,8 @@ fn checked_flag_bit(value: Option<&blam_tags::fields::TagFieldData>, bit: u32) -
 
 /// The stored integer of an enum or flags value: an enum's signed, a flags
 /// mask's unsigned. `None` for anything else.
-fn raw_option_value(value: &blam_tags::fields::TagFieldData) -> Option<i64> {
-    use blam_tags::fields::TagFieldData as D;
+fn raw_option_value(value: &blam_tags::tag_files::tag_fields::TagFieldData) -> Option<i64> {
+    use blam_tags::tag_files::tag_fields::TagFieldData as D;
     Some(match *value {
         D::CharEnum { value, .. } => i64::from(value),
         D::ShortEnum { value, .. } => i64::from(value),
@@ -819,9 +819,9 @@ impl PyTagField {
         check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
         Ok(field.value().and_then(|v| match v {
-            blam_tags::fields::TagFieldData::ByteFlags { names, .. }
-            | blam_tags::fields::TagFieldData::WordFlags { names, .. }
-            | blam_tags::fields::TagFieldData::LongFlags { names, .. } => Some(names),
+            blam_tags::tag_files::tag_fields::TagFieldData::ByteFlags { names, .. }
+            | blam_tags::tag_files::tag_fields::TagFieldData::WordFlags { names, .. }
+            | blam_tags::tag_files::tag_fields::TagFieldData::LongFlags { names, .. } => Some(names),
             _ => None,
         }))
     }
@@ -833,13 +833,13 @@ impl PyTagField {
         check_generation(&file, self.generation, self.anchor, &self.path)?;
         let field = field_of!(file, self);
         Ok(field.options().map(|o| match o {
-            blam_tags::api::TagOptions::Enum { names, current } => PyTagOptions {
+            blam_tags::tag_files::tag_groups::TagOptions::Enum { names, current } => PyTagOptions {
                 is_enum: true,
                 names: names.iter().map(|s| s.to_string()).collect(),
                 current,
                 flags: Vec::new(),
             },
-            blam_tags::api::TagOptions::Flags(items) => PyTagOptions {
+            blam_tags::tag_files::tag_groups::TagOptions::Flags(items) => PyTagOptions {
                 is_enum: false,
                 names: items.iter().map(|f| f.name.to_string()).collect(),
                 current: None,
@@ -995,12 +995,12 @@ impl PyTagField {
 
 /// The schema's full enum option list for a field, in declaration order, so a
 /// name can be resolved to its index even when the stored value is different.
-fn enum_name_table(field: &blam_tags::api::TagField<'_>) -> Option<Vec<String>> {
+fn enum_name_table(field: &blam_tags::tag_files::tag_groups::TagField<'_>) -> Option<Vec<String>> {
     match field.options()? {
-        blam_tags::api::TagOptions::Enum { names, .. } => {
+        blam_tags::tag_files::tag_groups::TagOptions::Enum { names, .. } => {
             Some(names.iter().map(|s| s.to_string()).collect())
         }
-        blam_tags::api::TagOptions::Flags(_) => None,
+        blam_tags::tag_files::tag_groups::TagOptions::Flags(_) => None,
     }
 }
 
@@ -1315,7 +1315,7 @@ impl PyTagBlock {
     fn mutate<R>(
         &self,
         py: Python<'_>,
-        f: impl FnOnce(&mut blam_tags::api::TagBlockMut<'_>) -> PyResult<R>,
+        f: impl FnOnce(&mut blam_tags::tag_files::tag_groups::TagBlockMut<'_>) -> PyResult<R>,
     ) -> PyResult<R> {
         let mut file = self.tag.borrow_mut(py);
         check_generation(&file, self.generation, self.anchor, &self.path)?;

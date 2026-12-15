@@ -141,7 +141,7 @@ fn forge_halo_assembles() {
             .map(|b| {
                 b.iter()
                     .filter_map(|e| match e.field("registration point").and_then(|f| f.value()) {
-                        Some(blam_tags::fields::TagFieldData::Point2d(q)) => Some((q.x, q.y)),
+                        Some(blam_tags::tag_files::tag_fields::TagFieldData::Point2d(q)) => Some((q.x, q.y)),
                         _ => None,
                     })
                     .collect()

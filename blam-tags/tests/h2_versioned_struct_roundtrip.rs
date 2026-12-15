@@ -11,8 +11,8 @@
 
 mod common;
 
-use blam_tags::classic::read_classic_tag_file;
-use blam_tags::layout::TagLayout;
+use blam_tags::tag_files::tag_files_dx9::read_classic_tag_file;
+use blam_tags::tag_files::tag_group_layout::TagLayout;
 
 /// The Halo 2 kit's tags, from `BLAM_TEST_H2EK` (the kit root).
 fn tags() -> Option<std::path::PathBuf> {
@@ -25,11 +25,11 @@ fn layout(group: &str) -> Option<TagLayout> {
 
 /// `None` only when the kit is not configured; a named tag missing from the
 /// kit, or failing to read, fails the test instead of skipping it.
-fn load_h2(rel: &str, group: &str) -> Option<blam_tags::file::TagFile> {
+fn load_h2(rel: &str, group: &str) -> Option<blam_tags::tag_files::single_tag_file::TagFile> {
     common::kit_classic_tag("BLAM_TEST_H2EK", "halo2_mcc", group, rel)
 }
 
-fn reread(tag: &blam_tags::file::TagFile, group: &str) -> blam_tags::file::TagFile {
+fn reread(tag: &blam_tags::tag_files::single_tag_file::TagFile, group: &str) -> blam_tags::tag_files::single_tag_file::TagFile {
     let bytes = tag.write_to_bytes().expect("serialize classic tag");
     read_classic_tag_file(&bytes, layout(group).expect("layout")).expect("reread classic tag")
 }

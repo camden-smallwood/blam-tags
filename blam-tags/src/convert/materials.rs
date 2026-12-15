@@ -426,12 +426,12 @@ pub(super) fn report_materials_without_a_shader(target: &TagFile, context: &mut 
 /// converting into padding again.
 pub(super) fn build_target_from_definitions(schema_path: &Path, allow_template_hole: bool) -> Option<TagFile> {
     std::panic::catch_unwind(|| {
-        let layout = crate::layout::TagLayout::from_json(schema_path).ok()?;
+        let layout = crate::tag_files::tag_group_layout::TagLayout::from_json(schema_path).ok()?;
         if !allow_template_hole && layout.tmpl_holes.iter().any(|hole| hole.size > 0) {
             return None;
         }
         let mut target = TagFile::new(schema_path).ok()?;
-        crate::api::default_new_element_fields(target.root_mut());
+        crate::tag_files::tag_groups::default_new_element_fields(target.root_mut());
         Some(target)
     })
     .ok()

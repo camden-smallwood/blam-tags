@@ -10,10 +10,10 @@
 
 use std::mem::{size_of, size_of_val};
 
-use crate::data::{TagBlockData, TagBlockElements, TagResourceChunk, TagStructData, TagSubChunkContent, TagSubChunkEntry};
-use crate::file::{TagContainer, TagFile};
-use crate::layout::TagLayout;
-use crate::stream::TagStream;
+use crate::tag_files::tag_data::{TagBlockData, TagBlockElements, TagResourceChunk, TagStructData, TagSubChunkContent, TagSubChunkEntry};
+use crate::tag_files::single_tag_file::{TagContainer, TagFile};
+use crate::tag_files::tag_group_layout::TagLayout;
+use crate::tag_files::tag_group_stream_runtime::TagStream;
 
 /// The heap memory a [`TagFile`] holds, split by what a clone of it copies.
 ///
@@ -56,7 +56,7 @@ impl TagFile {
         }
         #[cfg(feature = "halo5")]
         if let TagContainer::Halo5(native) = &self.container {
-            size.native = size_of::<crate::halo5::NativeTag>() + native.heap_size();
+            size.native = size_of::<crate::tag_files::single_tag_file_halo5::NativeTag>() + native.heap_size();
         }
         let streams = [
             Some(&self.tag_stream),
@@ -101,7 +101,7 @@ fn elements_heap_size(elements: &TagBlockElements) -> usize {
 }
 
 fn struct_heap_size(structure: &TagStructData) -> usize {
-    structure.classic_struct_header.as_ref().map_or(0, |_| size_of::<crate::data::ClassicStructHeader>())
+    structure.classic_struct_header.as_ref().map_or(0, |_| size_of::<crate::tag_files::tag_data::ClassicStructHeader>())
         + slice_bytes::<TagSubChunkEntry>(&structure.sub_chunks)
         + structure.sub_chunks.iter().map(|entry| content_heap_size(&entry.content)).sum::<usize>()
 }

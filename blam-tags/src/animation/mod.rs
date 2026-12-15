@@ -42,9 +42,9 @@ pub use jma::{JmaHeader, JmaKind, JMA_ABSOLUTE_VERSION, JMA_FRAME_RATE, jma_vers
 pub use name::{base_state_candidates, AnimationName, AnimationStateType};
 pub use pose::{NodeTransform, OverlayDelta, Pose, Skeleton, SkeletonNode};
 
-use crate::api::TagStruct;
-use crate::fields::TagFieldData;
-use crate::file::TagFile;
+use crate::tag_files::tag_groups::TagStruct;
+use crate::tag_files::tag_fields::TagFieldData;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::math::{RealPoint3d, RealQuaternion};
 
 /// The games' reciprocal of `i16::MAX` (`0x38000100`, about 1/32767): Halo

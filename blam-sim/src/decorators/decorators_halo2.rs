@@ -24,7 +24,7 @@
 //! 2-h2 §4) is decoded by [`decode_placement`].
 
 use blam_tags::TagStruct;
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::TagRef;

@@ -25,7 +25,7 @@
 
 use blam_tags::TagStruct;
 use blam_tags::collision_codec::unpack_s15;
-use blam_tags::fields::{TagFieldData, TagFieldType};
+use blam_tags::tag_files::tag_fields::{TagFieldData, TagFieldType};
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPlane2d, RealPlane3d, RealPoint3d, RealVector3d};
 

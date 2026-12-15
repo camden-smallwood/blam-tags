@@ -124,10 +124,10 @@ impl TextSyntax {
     /// `_meta.json`'s `string_text`. A game with none, or with no
     /// `_meta.json`, reads `&&` and `&U+XXXX` and nothing else.
     pub fn load(game_dir: impl AsRef<Path>) -> Result<Self, TextSyntaxError> {
-        let path = crate::definitions_folder::meta_path(game_dir.as_ref());
-        let meta: MetaFile = crate::definitions_folder::read_meta(game_dir.as_ref()).map_err(|error| match error {
-            crate::definitions_folder::ReadError::Io(path, error) => TextSyntaxError::Io(path, error),
-            crate::definitions_folder::ReadError::Json(path, error) => TextSyntaxError::Json(path, error),
+        let path = crate::tag_files::definitions_folder::meta_path(game_dir.as_ref());
+        let meta: MetaFile = crate::tag_files::definitions_folder::read_meta(game_dir.as_ref()).map_err(|error| match error {
+            crate::tag_files::definitions_folder::ReadError::Io(path, error) => TextSyntaxError::Io(path, error),
+            crate::tag_files::definitions_folder::ReadError::Json(path, error) => TextSyntaxError::Json(path, error),
         })?;
         let Some(file) = meta.string_text else {
             return Ok(Self::unknown());

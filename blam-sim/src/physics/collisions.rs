@@ -4,7 +4,7 @@
 //! (P0); the body is package E-C's.
 
 use blam_tags::TagStruct;
-use blam_tags::fields::TagFieldType;
+use blam_tags::tag_files::tag_fields::TagFieldType;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 

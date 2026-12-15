@@ -93,7 +93,7 @@ fn face_normal_agreement(jms: &JmsFile) -> Option<f32> {
 /// `definitions/<game>/<group>.json`.
 fn read(path: &Path, game: &str) -> TagFile {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    if blam_tags::classic::ClassicHeader::parse(&bytes).is_some() {
+    if blam_tags::tag_files::tag_files_dx9::ClassicHeader::parse(&bytes).is_some() {
         return common::read_classic(game, "particle_model", path);
     }
     TagFile::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))

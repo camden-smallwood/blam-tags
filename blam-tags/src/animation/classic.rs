@@ -29,7 +29,7 @@
 //! @ 0x838186f0, `quaternion_decompress_6byte` @ 0x837959f0, the
 //! `animation_get_keyframe_*` family).
 
-use crate::file::TagFile;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::io::Endian;
 use crate::io::slice::{f32_at, i16_at, u16_at, u32_at};
 use crate::math::{RealPoint3d, RealQuaternion};
@@ -592,7 +592,7 @@ fn decode_keyframe_track<T: Copy>(
 
 /// Read a CE flag array's two `long_integer`s (low dword = nodes 0–31,
 /// high dword = nodes 32–63) into a 64-bit mask.
-fn read_flag_mask(elem: &crate::api::TagStruct<'_>, name: &str) -> u64 {
+fn read_flag_mask(elem: &crate::tag_files::tag_groups::TagStruct<'_>, name: &str) -> u64 {
     let Some(words) = elem.field(name).and_then(|f| f.as_array()) else { return 0 };
     let word = |i: usize| -> u64 {
         words.element(i)

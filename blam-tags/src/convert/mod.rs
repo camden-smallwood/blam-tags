@@ -4,10 +4,10 @@
 //! companion-tag synthesis and the conversion report. Presentation, kit mounting,
 //! dialog state and the bulk-conversion worker belong to the editor, not here.
 
-use crate::classic::{ClassicHeader, read_classic_tag_file};
-use crate::file::TagFileHeader;
+use crate::tag_files::tag_files_dx9::{ClassicHeader, read_classic_tag_file};
+use crate::tag_files::single_tag_file::TagFileHeader;
 // The MCC generation stamp is the tag-file layer's (`file`); conversion reads it here.
-pub use crate::file::{CAMPAIGN_EVOLVED_GAME, CAMPAIGN_EVOLVED_GENERATION, CLASSIC_CONVERSION_GAMES, apply_editing_kit_mcc_header};
+pub use crate::tag_files::single_tag_file::{CAMPAIGN_EVOLVED_GAME, CAMPAIGN_EVOLVED_GENERATION, CLASSIC_CONVERSION_GAMES, apply_editing_kit_mcc_header};
 use crate::game::GameId;
 use crate::{
     ApiInteropData, Endian, FunctionFlags, FunctionType, StringIdData, TagBlock, TagField,
@@ -60,8 +60,8 @@ pub use io::*;
 #[doc(hidden)]
 pub mod test_support;
 
-pub use crate::field_name::field_key as clean_field_key;
-use crate::field_name::{
+pub use crate::tag_files::tag_field_names::field_key as clean_field_key;
+use crate::tag_files::tag_field_names::{
     NameTier, field_key_round_trip as clean_field_key_round_trip, find_option, names_match,
     option_names_match,
 };
@@ -364,7 +364,7 @@ impl GameTagIndex {
         let key = fs::canonicalize(&path)
             .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
         let lock = || GAME_TAG_INDEXES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stamp = crate::schema::file_stamp(&key);
+        let stamp = crate::tag_files::tag_group_table::file_stamp(&key);
         if let Some((cached_stamp, index)) = lock().get(&key)
             && *cached_stamp == stamp
         {

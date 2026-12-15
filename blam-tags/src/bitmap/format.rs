@@ -222,15 +222,15 @@ impl BitmapFormat {
     /// Resolve the schema's `bitmap_formats` enum option name. Names
     /// match those in `definitions/<game>/bitmap.json` and are stable
     /// across halo3_mcc and haloreach_mcc. A marked-up name is read through
-    /// [`crate::field_name::option_display_name`], then its `{alias}`: Halo
+    /// [`crate::tag_files::tag_field_names::option_display_name`], then its `{alias}`: Halo
     /// 5's `bc1_unorm (dxt1){dxt1}` is the format its alias names. Halo 5
     /// writes a DXGI name with the legacy format's name in parentheses, the
     /// alias too, so an alias that is itself `bc4_unorm (dxt5a)` is the
     /// format its parenthesised name names (`dxt5a`).
     pub fn from_schema_name(name: &str) -> Option<Self> {
-        let alias = || crate::field_name::parse_field_name(name).alias;
+        let alias = || crate::tag_files::tag_field_names::parse_field_name(name).alias;
         Self::from_bare_name(name)
-            .or_else(|| Self::from_bare_name(&crate::field_name::option_display_name(name)))
+            .or_else(|| Self::from_bare_name(&crate::tag_files::tag_field_names::option_display_name(name)))
             .or_else(|| alias().and_then(Self::from_bare_name))
             .or_else(|| alias().and_then(legacy_name).and_then(Self::from_bare_name))
     }

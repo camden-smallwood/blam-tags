@@ -39,7 +39,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use blam_tags::bitmap::BitmapDefinition;
-use blam_tags::fields::TagFieldData;
+use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
 use blam_tags::{TagFile, TagStruct};

@@ -19,11 +19,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use blam_tags::classic::{ClassicEngine, read_classic_tag_file};
+use blam_tags::tag_files::tag_files_dx9::{ClassicEngine, read_classic_tag_file};
 use blam_tags::{TagFile, TagStruct};
-use blam_tags::fields::format_group_tag;
+use blam_tags::tag_files::tag_fields::format_group_tag;
 use blam_tags::game::GameId;
-use blam_tags::layout::TagLayout;
+use blam_tags::tag_files::tag_group_layout::TagLayout;
 use blam_tags_definitions::postprocess::{PostprocessReport, postprocess_group};
 use blam_tags_definitions::runtime::{DecodeContext, DecodeReport, Path as FieldPath, TagGroupValue, TagReference, TagStructDecode};
 

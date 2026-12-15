@@ -1,7 +1,7 @@
 //! Keeping block-index and block-flags fields on the elements they name when a
 //! block's elements are inserted, removed or reordered.
 //!
-//! [`crate::api::TagBlockMut`]'s element operations only move element data. A
+//! [`crate::tag_files::tag_groups::TagBlockMut`]'s element operations only move element data. A
 //! block index elsewhere in the tag (or inside the moved elements) still holds
 //! its old number afterwards, and so names a different element, or one past
 //! the end. [`remap_block_index_references`] rewrites every index and flags
@@ -9,7 +9,7 @@
 //! the operation moved the old elements. Editors and the shell share it, so a
 //! structural edit leaves the same tag whichever of them made it.
 
-use crate::index_targets::IndexTargets;
+use crate::tag_files::tag_group_editing::block_index_targets::IndexTargets;
 use crate::{TagFieldData, TagFieldType, TagFile, TagStruct};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -121,7 +121,7 @@ impl BlockElementRemap {
     }
 
     /// The element at `from` moved to `to`, the ones between closing up, as
-    /// [`crate::api::TagBlockMut::move_element`] does.
+    /// [`crate::tag_files::tag_groups::TagBlockMut::move_element`] does.
     pub fn moved(old_len: usize, from: usize, to: usize) -> Self {
         Self {
             old_to_new: (0..old_len)
@@ -286,7 +286,7 @@ fn collect_block_index_edits(
 ) {
     // The tag is only read while the walk runs, so each element's inline
     // search for a target is made once, not once per element beneath it.
-    let mut searches = crate::index_targets::InlineBlockSearches::default();
+    let mut searches = crate::tag_files::tag_group_editing::block_index_targets::InlineBlockSearches::default();
     for_each_struct(root, "", &mut |tag_struct, struct_path| {
         // New elements keep what they were given; existing references are
         // resolved against the same table the editor's picker uses.
@@ -343,7 +343,7 @@ fn collect_block_index_edits(
 pub fn clear_block_indices_past_the_end(tag: &mut TagFile, targets: &IndexTargets) -> Result<Vec<(String, String)>, String> {
     let root = tag.root();
     let mut cleared = Vec::new();
-    let mut searches = crate::index_targets::InlineBlockSearches::default();
+    let mut searches = crate::tag_files::tag_group_editing::block_index_targets::InlineBlockSearches::default();
     for_each_struct(root, "", &mut |tag_struct, struct_path| {
         for field in tag_struct.fields_all() {
             if !is_index_field(&field) {

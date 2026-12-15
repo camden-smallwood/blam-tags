@@ -93,7 +93,7 @@ impl IndexTargets {
     pub fn load(game_dir: impl AsRef<Path>) -> Result<Self, String> {
         let game_dir = game_dir.as_ref();
         let mut table = Self::default();
-        for group_file in crate::definitions_folder::group_files(game_dir).map_err(|e| e.to_string())? {
+        for group_file in crate::tag_files::definitions_folder::group_files(game_dir).map_err(|e| e.to_string())? {
             let group: Group = group_file.read().map_err(|e| e.to_string())?;
             let path = group_file.path;
             for (name, structure) in group.structs {
@@ -104,7 +104,7 @@ impl IndexTargets {
                         continue;
                     }
                     let clean =
-                        crate::field_name::clean_field_name(field.name.as_deref().unwrap_or(""))
+                        crate::tag_files::tag_field_names::clean_field_name(field.name.as_deref().unwrap_or(""))
                             .into_owned();
                     let occurrence = occurrences.entry(clean.clone()).or_default();
                     if let Some(rule) = field.index_target {

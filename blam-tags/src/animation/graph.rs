@@ -31,8 +31,8 @@
 //! Reference: `Ares/source/animations/animation_definitions.h:448-462`
 //! (older — newer MCC has the same shape with renamed fields).
 
-use crate::api::{TagBlock, TagStruct};
-use crate::file::TagFile;
+use crate::tag_files::tag_groups::{TagBlock, TagStruct};
+use crate::tag_files::single_tag_file::TagFile;
 
 /// Result of walking a jmad's `content/modes[]` tree. Names are
 /// resolved string-ids; -1 indices are kept as `None`.
@@ -392,7 +392,7 @@ mod tests {
 
     /// Add one element to each block named in `path` under `el`, nested, and
     /// hand the innermost to `leaf`.
-    fn nest(mut el: crate::api::TagStructMut<'_>, path: &[&str], leaf: &dyn Fn(crate::api::TagStructMut<'_>)) {
+    fn nest(mut el: crate::tag_files::tag_groups::TagStructMut<'_>, path: &[&str], leaf: &dyn Fn(crate::tag_files::tag_groups::TagStructMut<'_>)) {
         match path.split_first() {
             None => leaf(el),
             Some((name, rest)) => {
@@ -415,9 +415,9 @@ mod tests {
             let mut modes = root.field_path_mut("content/modes").unwrap();
             let mut modes = modes.as_block_mut().unwrap();
             let i = modes.add_element();
-            nest(modes.element_mut(i).unwrap(), path, &|mut transition: crate::api::TagStructMut<'_>| {
+            nest(modes.element_mut(i).unwrap(), path, &|mut transition: crate::tag_files::tag_groups::TagStructMut<'_>| {
                 // Halo 3 keeps the state in `state info`; Reach on the element.
-                let state = |el: &mut crate::api::TagStructMut<'_>, name: &str| {
+                let state = |el: &mut crate::tag_files::tag_groups::TagStructMut<'_>, name: &str| {
                     if el.field_path_mut("state info/state name").is_some() {
                         el.field_path_mut("state info/state name").unwrap().set(string_id(name)).unwrap();
                     } else {

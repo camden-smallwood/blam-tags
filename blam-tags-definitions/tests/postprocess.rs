@@ -52,8 +52,8 @@ fn rates(w: &WeaponDefinition) -> Vec<(&'static str, Option<f32>, f32)> {
 
 #[test]
 fn halo1_weapon_postprocess_fills_the_trigger_rates() {
-    use blam_tags_core::classic::read_classic_tag_file;
-    use blam_tags_core::layout::TagLayout;
+    use blam_tags_core::tag_files::tag_files_dx9::read_classic_tag_file;
+    use blam_tags_core::tag_files::tag_group_layout::TagLayout;
     let Some(root) = std::env::var_os("BLAM_TEST_HCEEK").map(PathBuf::from) else {
         eprintln!("skipped: no BLAM_TEST_HCEEK");
         return;

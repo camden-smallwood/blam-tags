@@ -878,7 +878,7 @@ pub(super) fn normalized_names_equal(left: &str, right: &str) -> bool {
 
 /// A rule's name as [`NameTier::Loose`] keys it, for the empty-name checks.
 pub(super) fn normalize_option_name(name: &str) -> std::borrow::Cow<'_, str> {
-    crate::field_name::option_key(name, NameTier::Loose)
+    crate::tag_files::tag_field_names::option_key(name, NameTier::Loose)
 }
 
 pub(super) fn guid_rule_matches(

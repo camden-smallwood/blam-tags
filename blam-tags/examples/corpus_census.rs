@@ -40,8 +40,8 @@ use blam_tags::convert::{
     analyze, clean_field_key, collect_reference_values, read_tag_for_conversion, ConversionIssueKind,
     ConversionOptions, GameTagIndex, LossPolicy, NativeTemplateIndex, ReferenceValue,
 };
-use blam_tags::fields::{TagFieldData, TagFieldType};
-use blam_tags::fs::{walk_files, WalkOptions};
+use blam_tags::tag_files::tag_fields::{TagFieldData, TagFieldType};
+use blam_tags::tag_files::files::{walk_files, WalkOptions};
 use blam_tags::material::{MaterialParameterType, MaterialShader};
 use blam_tags::{Endian, TagFieldPath, TagFile, TagLayout, TagStruct};
 

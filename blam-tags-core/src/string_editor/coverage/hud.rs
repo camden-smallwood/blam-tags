@@ -2,7 +2,7 @@
 //! Reach tags: each reads the string list the globals' HUD globals name.
 
 use super::{add, game_definitions, new_tag};
-use crate::fields::{TagFieldData, TagReferenceData};
+use crate::tag_files::tag_fields::{TagFieldData, TagReferenceData};
 use crate::game::GameId;
 use crate::string_editor::{Context, StringEditors, StringReferenceValidation, TagSource};
 use crate::TagFile;

@@ -350,7 +350,7 @@ pub(super) fn create_companion_tag(
                 schema.display()
             )
         })?;
-        crate::api::default_new_element_fields(tag.root_mut());
+        crate::tag_files::tag_groups::default_new_element_fields(tag.root_mut());
         (tag, None)
     };
     apply_editing_kit_mcc_header(&mut tag, context.target_game.as_str())?;

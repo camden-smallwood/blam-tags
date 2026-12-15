@@ -91,7 +91,7 @@ pub(super) struct KitTags {
 impl KitTags {
     pub fn new(tags: std::path::PathBuf, game: &'static str) -> Self {
         let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(format!("../definitions/{game}/_meta.json")).unwrap()).unwrap();
-        let names = meta["tag_index"].as_object().unwrap().iter().filter_map(|(tag, name)| Some((crate::fields::parse_group_tag(tag)?, name.as_str()?.to_owned()))).collect();
+        let names = meta["tag_index"].as_object().unwrap().iter().filter_map(|(tag, name)| Some((crate::tag_files::tag_fields::parse_group_tag(tag)?, name.as_str()?.to_owned()))).collect();
         KitTags { tags, game, names, classic: game == "halo2_mcc", cache: Default::default() }
     }
 
@@ -102,7 +102,7 @@ impl KitTags {
         let tag = if self.classic {
             let group = file.extension()?.to_string_lossy().into_owned();
             let layout = crate::TagLayout::from_json(format!("../definitions/{}/{group}.json", self.game)).ok()?;
-            crate::classic::read_classic_tag_file(&std::fs::read(file).ok()?, layout).ok()
+            crate::tag_files::tag_files_dx9::read_classic_tag_file(&std::fs::read(file).ok()?, layout).ok()
         } else {
             TagFile::read(file).ok()
         }
@@ -124,7 +124,7 @@ pub(super) fn editor_fields(editors: &StringEditors, root: TagStruct<'_>) -> Vec
     fn walk(editors: &StringEditors, holder: TagStruct<'_>, prefix: &str, out: &mut Vec<(String, String)>) {
         for field in holder.fields() {
             let name = field.name();
-            let segment = format!("{}#{}", crate::field_name::clean_field_name(name), field.ordinal());
+            let segment = format!("{}#{}", crate::tag_files::tag_field_names::clean_field_name(name), field.ordinal());
             let path = if prefix.is_empty() { segment } else { format!("{prefix}/{segment}") };
             if let Some(editor) = editors.editor_of(holder, field.ordinal()) {
                 out.push((path.clone(), editor.to_owned()));
@@ -204,8 +204,8 @@ fn sweep_kit_values() {
             for (path, editor) in editor_fields(&editors, tag.root()) {
                 let Some(field) = tag.root().field_path(&path) else { continue };
                 let value = match field.value() {
-                    Some(crate::fields::TagFieldData::StringId(id)) | Some(crate::fields::TagFieldData::OldStringId(id)) => id.string,
-                    Some(crate::fields::TagFieldData::String(s)) | Some(crate::fields::TagFieldData::LongString(s)) => s,
+                    Some(crate::tag_files::tag_fields::TagFieldData::StringId(id)) | Some(crate::tag_files::tag_fields::TagFieldData::OldStringId(id)) => id.string,
+                    Some(crate::tag_files::tag_fields::TagFieldData::String(s)) | Some(crate::tag_files::tag_fields::TagFieldData::LongString(s)) => s,
                     _ => continue,
                 };
                 if value.is_empty() {
@@ -213,7 +213,7 @@ fn sweep_kit_values() {
                 }
                 let ctx = Context { tag: &tag, tag_path: &rel, field_path: &path };
                 let menu = editors.menu(&editor, &ctx, &kit);
-                let count = counts.entry(format!("{editor} ({})", crate::fields::format_group_tag(tag.group().tag).trim())).or_default();
+                let count = counts.entry(format!("{editor} ({})", crate::tag_files::tag_fields::format_group_tag(tag.group().tag).trim())).or_default();
                 if menu.picks().is_empty() {
                     count.empty_menu += 1;
                     if count.samples.len() < 4 {
@@ -267,7 +267,7 @@ fn print_menu() {
             show(&item.children, depth + 1);
         }
     }
-    eprintln!("editor {editor}, group {}", crate::fields::format_group_tag(tag.group().tag));
+    eprintln!("editor {editor}, group {}", crate::tag_files::tag_fields::format_group_tag(tag.group().tag));
     show(&menu.items, 0);
     if let Some(note) = &menu.note { eprintln!("(note) {note}"); }
 }

@@ -103,26 +103,26 @@ pub fn kit(env: &str) -> Option<KitRoot> {
 /// Once the kit is there, a tag the suite names must be in it and must read:
 /// returning `None` for those too made a read regression look exactly like
 /// "no kit", and the suite passed having tested nothing.
-pub fn kit_tag(env: &str, rel: &str) -> Option<blam_tags::file::TagFile> {
+pub fn kit_tag(env: &str, rel: &str) -> Option<blam_tags::tag_files::single_tag_file::TagFile> {
     let path = kit(env)?.tags().join(rel);
-    Some(blam_tags::file::TagFile::read(&path).unwrap_or_else(|e| panic!("{env}: read {}: {e}", path.display())))
+    Some(blam_tags::tag_files::single_tag_file::TagFile::read(&path).unwrap_or_else(|e| panic!("{env}: read {}: {e}", path.display())))
 }
 
 /// A classic (Halo CE / Halo 2) tag from the kit named by `env`, read against
 /// `definitions/<game>/<group>.json`, on the same terms as [`kit_tag`].
-pub fn kit_classic_tag(env: &str, game: &str, group: &str, rel: &str) -> Option<blam_tags::file::TagFile> {
+pub fn kit_classic_tag(env: &str, game: &str, group: &str, rel: &str) -> Option<blam_tags::tag_files::single_tag_file::TagFile> {
     Some(read_classic(game, group, &kit(env)?.tags().join(rel)))
 }
 
 /// The classic (Halo CE / Halo 2) tag at `path`, read against
 /// `definitions/<game>/<group>.json`. Panics, naming the file, when either
 /// will not load: a classic tag carries no layout of its own.
-pub fn read_classic(game: &str, group: &str, path: &Path) -> blam_tags::file::TagFile {
+pub fn read_classic(game: &str, group: &str, path: &Path) -> blam_tags::tag_files::single_tag_file::TagFile {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let definition = definitions(game).join(format!("{group}.json"));
-    let layout = blam_tags::layout::TagLayout::from_json(&definition)
+    let layout = blam_tags::tag_files::tag_group_layout::TagLayout::from_json(&definition)
         .unwrap_or_else(|e| panic!("load {}: {e}", definition.display()));
-    blam_tags::classic::read_classic_tag_file(&bytes, layout)
+    blam_tags::tag_files::tag_files_dx9::read_classic_tag_file(&bytes, layout)
         .unwrap_or_else(|e| panic!("decode {}: {e}", path.display()))
 }
 
@@ -130,17 +130,17 @@ pub fn read_classic(game: &str, group: &str, path: &Path) -> blam_tags::file::Ta
 /// to case (`.JMS` and `.jms` both ship), sorted so a run is repeatable.
 /// Matched on the name rather than `Path::extension`, which reads the two
 /// kit files named exactly `.JMS` as having none. A missing `root` yields
-/// nothing. The engine's [`blam_tags::fs::walk_files`], so a symlinked folder
+/// nothing. The engine's [`blam_tags::tag_files::files::walk_files`], so a symlinked folder
 /// is not entered.
 pub fn walk(root: &Path, ext: &str) -> Vec<PathBuf> {
-    blam_tags::fs::walk_files(root, &blam_tags::fs::WalkOptions { extensions: &[ext] })
+    blam_tags::tag_files::files::walk_files(root, &blam_tags::tag_files::files::WalkOptions { extensions: &[ext] })
 }
 
 /// [`walk`], and a line for every folder it could not read, for a suite to
 /// whom a skipped folder is a count silently short.
 pub fn walk_reporting(root: &Path, ext: &str) -> (Vec<PathBuf>, Vec<String>) {
     let (files, unreadable) =
-        blam_tags::fs::walk_files_reporting(root, &blam_tags::fs::WalkOptions { extensions: &[ext] });
+        blam_tags::tag_files::files::walk_files_reporting(root, &blam_tags::tag_files::files::WalkOptions { extensions: &[ext] });
     let errors = unreadable
         .into_iter()
         .map(|(dir, error)| format!("{}: cannot be listed — {error}", dir.display()))
@@ -199,7 +199,7 @@ pub fn for_each_kit_source(
         for tag_path in tag_paths.iter().take(limit) {
             let Ok(tag) = blam_tags::TagFile::read(tag_path) else { continue };
             let Some(info) = tag.import_info() else { continue };
-            let Some(sources) = blam_tags::import_info::files(&info) else { continue };
+            let Some(sources) = blam_tags::tag_files::tag_import_definitions::files(&info) else { continue };
             let rel = tag_path.strip_prefix(&tags).unwrap_or(tag_path).display().to_string();
             for file in sources.iter().filter(|file| file.path.to_ascii_lowercase().ends_with(&suffix)) {
                 let Some(text) = file.decompress().ok().and_then(|bytes| String::from_utf8(bytes).ok()) else {
@@ -218,7 +218,7 @@ pub fn for_each_kit_source(
 /// missing, holds no `.jms` or more than one, or the file does not parse.
 pub fn source_jms(tag: &blam_tags::TagFile) -> Option<blam_tags::jms::JmsFile> {
     let info = tag.import_info()?;
-    let mut found: Vec<Vec<u8>> = blam_tags::import_info::files(&info)?
+    let mut found: Vec<Vec<u8>> = blam_tags::tag_files::tag_import_definitions::files(&info)?
         .iter()
         .filter(|file| file.path.to_ascii_lowercase().ends_with(".jms"))
         .filter_map(|file| file.decompress().ok())

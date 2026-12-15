@@ -142,7 +142,7 @@ fn tag_name(tags: &Path, path: &Path) -> String {
 fn sources(tag: &TagFile, ext: &str) -> Vec<(String, Result<String, String>)> {
     let suffix = format!(".{ext}");
     let Some(info) = tag.import_info() else { return Vec::new() };
-    let Some(files) = blam_tags::import_info::files(&info) else { return Vec::new() };
+    let Some(files) = blam_tags::tag_files::tag_import_definitions::files(&info) else { return Vec::new() };
     files
         .iter()
         .filter(|file| file.path.to_ascii_lowercase().ends_with(&suffix))

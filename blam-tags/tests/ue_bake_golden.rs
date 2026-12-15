@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-use blam_tags::fields::{StringIdData, TagFieldData};
+use blam_tags::tag_files::tag_fields::{StringIdData, TagFieldData};
 use blam_tags::iostore::asset::skeletal_mesh::{Influence, SkelBone, SkelSection, SkelVertex, SkeletalMesh};
 use blam_tags::iostore::asset::static_mesh::{StaticMesh, StaticVertex};
 use blam_tags::iostore::object::unversioned::MeshTransform;

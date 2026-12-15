@@ -2222,7 +2222,7 @@ fn write_materials(tag: &mut TagFile, plan: &MaterialPlan, report: &mut SbspRepo
             crate::tag_writer::set_required(
                 &mut e,
                 "render method",
-                TagFieldData::TagReference(crate::fields::TagReferenceData {
+                TagFieldData::TagReference(crate::tag_files::tag_fields::TagReferenceData {
                     group_tag_and_name: Some((shader.group_tag, shader.path.clone())),
                 }),
             )?;

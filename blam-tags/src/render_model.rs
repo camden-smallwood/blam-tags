@@ -23,9 +23,9 @@
 //! Targets H3 / Reach MCC tags where every render mesh stores its
 //! buffers inline under `render geometry/per mesh temporary[i]`.
 
-use crate::api::{TagField, TagStruct};
-use crate::fields::TagFieldData;
-use crate::file::TagFile;
+use crate::tag_files::tag_groups::{TagField, TagStruct};
+use crate::tag_files::tag_fields::TagFieldData;
+use crate::tag_files::single_tag_file::TagFile;
 use crate::game::Game;
 use crate::geometry::{
     h2_part_triangles, read_compression_bounds, read_mesh_indices, read_mesh_strip_indices, strip_to_list,
@@ -3275,9 +3275,9 @@ mod tests {
     /// section's rigid node is global, not remapped.
     #[test]
     fn a_halo2_section_skins_by_the_compound_node_and_a_rigid_one_by_its_global_node() {
-        use crate::fields::TagFieldData;
-        let mut tag = crate::file::TagFile::new(crate::test_kits::definition("halo2_mcc/render_model.json")).unwrap();
-        let classify = |tag: &mut crate::file::TagFile, class: &str| {
+        use crate::tag_files::tag_fields::TagFieldData;
+        let mut tag = crate::tag_files::single_tag_file::TagFile::new(crate::test_kits::definition("halo2_mcc/render_model.json")).unwrap();
+        let classify = |tag: &mut crate::tag_files::single_tag_file::TagFile, class: &str| {
             let mut root = tag.root_mut();
             let mut sections = root.field_mut("sections").unwrap();
             let mut sections = sections.as_block_mut().unwrap();
@@ -3310,7 +3310,7 @@ mod tests {
             let v = raw.add_element();
             raw.element_mut(v).unwrap().field_mut("adjusted compound node index").unwrap().set(TagFieldData::LongInteger(2)).unwrap();
         }
-        let influences = |tag: &crate::file::TagFile| {
+        let influences = |tag: &crate::tag_files::single_tag_file::TagFile| {
             let root = tag.root();
             let section = root.field_path("sections").and_then(|f| f.as_block()).and_then(|b| b.element(0)).unwrap();
             let vertex = section
@@ -3529,7 +3529,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/render_model.json"))
             .expect("render_model layout");
-        let tag = crate::classic::read_classic_tag_file(&bytes, layout).expect("decode h_turret_mp");
+        let tag = crate::tag_files::tag_files_dx9::read_classic_tag_file(&bytes, layout).expect("decode h_turret_mp");
 
         let model = RenderModel::from_tag(&tag).expect("read model");
         let meshes = RenderModel::derive_render_meshes(&tag).expect("derive meshes");
@@ -3567,7 +3567,7 @@ mod tests {
             .join(game)
             .join(format!("{group}.json"));
         let layout = crate::TagLayout::from_json(defs).expect("layout");
-        crate::classic::read_classic_tag_file(&bytes, layout)
+        crate::tag_files::tag_files_dx9::read_classic_tag_file(&bytes, layout)
             .unwrap_or_else(|e| panic!("decode {relative}: {e}"))
     }
 

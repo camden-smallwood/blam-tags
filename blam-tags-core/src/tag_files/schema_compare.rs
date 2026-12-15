@@ -20,9 +20,9 @@
 //! [`Drift`](LayoutSeverity::Drift) is a softer "same group, shape
 //! moved" signal.
 
-use crate::definition::{TagFieldDefinition, TagStructDefinition};
-use crate::fields::TagFieldType;
-use crate::file::TagFile;
+use crate::tag_files::tag_group_definitions::{TagFieldDefinition, TagStructDefinition};
+use crate::tag_files::tag_fields::TagFieldType;
+use crate::tag_files::single_tag_file::TagFile;
 
 /// One field reduced to a `(type_name, normalized_name)` tuple for
 /// set-style diffing. See [`field_key`] for the normalization rules.
