@@ -5,6 +5,7 @@ pub mod weather_halo1;
 #[allow(clippy::module_inception)]
 pub mod effects;
 pub mod particles;
+pub mod cheap_particles_reach;
 pub mod strips;
 pub mod lens_flares;
 pub mod lens_flares_gen3;
