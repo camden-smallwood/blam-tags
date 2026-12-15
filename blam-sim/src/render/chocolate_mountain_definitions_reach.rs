@@ -1,0 +1,124 @@
+//! Reach's chocolate mountain (haloreach.dll `0x1802A2148`, Sapien
+//! `0x140B326C0`): five values per object type (a minimum luminance, a
+//! contrast clamp, bounce to ambient and a bounce scale) applied on the
+//! object draw's dual vMF; Halo 3's and ODST's base is
+//! [`chocolate_mountain_definitions`](super::chocolate_mountain_definitions).
+
+use crate::render::chocolate_mountain_definitions::MountainData;
+
+/// What Reach's object draw makes of its record under the chocolate
+/// mountain: the dual vMF (fill moved), the bounce colour, and the scale
+/// the vMF colours and bounce take.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReachMountainLight {
+    pub dual_vmf: [[f32; 4]; 4],
+    pub bounce: [f32; 3],
+    pub scale: f32,
+}
+
+fn lum601(c: [f32; 3]) -> f32 {
+    c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114
+}
+
+/// Reach's per-type adjustment (haloreach.dll `0x1802A2148`), on the
+/// object draw's copy of its record (`dual_vmf` with `[0].w = 1` and
+/// `[2].w` the analytical light's share, as the pass reads it), `analytical`
+/// the record's analytical light colour, `bounce` its bounce colour,
+/// `distance` the object's LOD distance and `render_exposure` the view's:
+///
+/// 1. `t = clamp(d/22 − 3/22, 0, 1)`, contrast `c = max contrast + t · max
+///    contrast distant`; `min /= E` when above 0.
+/// 2. bounce to ambient above 1e-4: fill (`[3].rgb`) += it × bounce; then
+///    bounce ×= bounce scale.
+/// 3. `c` above 1e-4 (`0x18027F58C`): `v = (lum(A)·[2].w + [1].w·D) /
+///    max(1e-4, lum([3]) + (1 − [1].w)·D)`, `D = lum([1])` (Rec. 601);
+///    above `c`, `k = (1 − c/v)/c` and fill += `k·[1].rgb + k·[2].w·A`.
+/// 4. min above 1e-4 (`0x18027F4D0`): `L = ((fill + [1].rgb + [2].w·A) /
+///    2π)·(0.3, 0.59, 0.11)`, scale `max(min / max(L, 1e-4), 1)`; else 1.
+pub fn reach_mountain(data: MountainData, distance: f32, render_exposure: f32, dual_vmf: [[f32; 4]; 4], analytical: [f32; 3], bounce: [f32; 3]) -> ReachMountainLight {
+    let mut v = dual_vmf;
+    let t = (distance * 0.045_454_547 - 0.136_363_64).clamp(0.0, 1.0);
+    let contrast = t * data.max_contrast_distant + data.max_contrast;
+    let mut min = data.min_luminance;
+    if min > 0.0 && render_exposure > 0.0 {
+        min /= render_exposure;
+    }
+    if data.bounce_to_ambient > 0.000_1 {
+        for c in 0..3 {
+            v[3][c] += data.bounce_to_ambient * bounce[c];
+        }
+    }
+    let bounce = bounce.map(|b| b * data.bounce_scale);
+    let vis = v[2][3];
+    if contrast > 0.000_1 {
+        let dominant = [v[1][0], v[1][1], v[1][2]];
+        let d = lum601(dominant);
+        let ratio = (lum601(analytical) * vis + v[1][3] * d) / (lum601([v[3][0], v[3][1], v[3][2]]) + (1.0 - v[1][3]) * d).max(0.000_1);
+        if ratio > contrast {
+            let k = (1.0 - contrast / ratio) / contrast;
+            for c in 0..3 {
+                v[3][c] += k * dominant[c] + k * vis * analytical[c];
+            }
+        }
+    }
+    let mut scale = 1.0;
+    if min > 0.000_1 {
+        let sum: [f32; 3] = std::array::from_fn(|c| (v[3][c] + v[1][c] + vis * analytical[c]) * 0.159_154_94);
+        let l = sum[0] * 0.3 + sum[1] * 0.59 + sum[2] * 0.11;
+        scale = (min / l.max(0.000_1)).max(1.0);
+    }
+    ReachMountainLight { dual_vmf: v, bounce, scale }
+}
+
+/// The dual vMF a Reach pass reads after the scale (`0x180292274`): the two
+/// lobes' colours (`[1].rgb`, `[3].rgb`) × `scale`, directions and w kept.
+#[allow(clippy::needless_range_loop, reason = "the index reads parallel arrays")]
+pub fn reach_scaled_vmf(v: [[f32; 4]; 4], scale: f32) -> [[f32; 4]; 4] {
+    let mut out = v;
+    for lobe in [1, 3] {
+        for c in 0..3 {
+            out[lobe][c] *= scale;
+        }
+    }
+    out
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reach: forge_halo's scenery entry (−1, 0, 0, 0.5, 0.1) moves half the
+    /// bounce into the fill and keeps a tenth of it, with no scale; the
+    /// defaults with no tag (bounce to ambient 2) move twice the bounce.
+    #[test]
+    fn reach_moves_the_bounce_into_the_fill() {
+        let mut v = [[0.0; 4]; 4];
+        v[1] = [1.0, 1.0, 1.0, 0.5];
+        v[3] = [0.1, 0.1, 0.1, 0.0];
+        let scenery = MountainData { min_luminance: -1.0, max_contrast: 0.0, max_contrast_distant: 0.0, bounce_to_ambient: 0.5, bounce_scale: 0.1 };
+        let out = reach_mountain(scenery, 10.0, 1.0, v, [0.0; 3], [2.0, 2.0, 2.0]);
+        assert_eq!(out.scale, 1.0);
+        assert!((out.dual_vmf[3][0] - 1.1).abs() < 1e-6 && (out.bounce[0] - 0.2).abs() < 1e-6, "{out:?}");
+        let none = reach_mountain(MountainData::REACH_NONE, 10.0, 1.0, v, [0.0; 3], [2.0, 2.0, 2.0]);
+        assert!((none.dual_vmf[3][0] - 4.1).abs() < 1e-6 && none.bounce[0] == 2.0, "{none:?}");
+        // The minimum: a dark record raised to min / E over its luminance.
+        let dark = [[0.0, 0.0, 1.0, 1.0], [0.01, 0.01, 0.01, 0.5], [0.0, 0.0, 1.0, 0.0], [0.01, 0.01, 0.01, 0.0]];
+        let biped = MountainData { min_luminance: 0.4, max_contrast: 0.0, max_contrast_distant: 0.0, bounce_to_ambient: 0.0, bounce_scale: 1.0 };
+        let raised = reach_mountain(biped, 0.0, 2.0, dark, [0.0; 3], [0.0; 3]);
+        let l = 0.02 / (2.0 * std::f32::consts::PI);
+        assert!((raised.scale - 0.2 / l).abs() / raised.scale < 1e-4, "{raised:?}");
+        // The contrast clamp: a strong dominant lobe over a weak fill moves
+        // light into the fill until the ratio is the contrast.
+        let contrasty = [[0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 1.0, 0.0], [0.1, 0.1, 0.1, 0.0]];
+        let clamp = MountainData { min_luminance: -1.0, max_contrast: 2.0, max_contrast_distant: 1.0, bounce_to_ambient: 0.0, bounce_scale: 1.0 };
+        let near = reach_mountain(clamp, 0.0, 1.0, contrasty, [0.0; 3], [0.0; 3]);
+        // v = 1 / 0.1 = 10 > 2: k = (1 − 0.2)/2 = 0.4; fill 0.1 + 0.4.
+        assert!((near.dual_vmf[3][0] - 0.5).abs() < 1e-5, "{near:?}");
+        let far = reach_mountain(clamp, 25.0, 1.0, contrasty, [0.0; 3], [0.0; 3]);
+        // At 25 the distant term is whole: c = 3, k = (1 − 0.3)/3.
+        assert!((far.dual_vmf[3][0] - (0.1 + 0.7 / 3.0)).abs() < 1e-5, "{far:?}");
+        assert_eq!(reach_scaled_vmf(contrasty, 2.0)[1], [2.0, 2.0, 2.0, 1.0]);
+        assert_eq!(reach_scaled_vmf(contrasty, 2.0)[0], contrasty[0], "directions are not scaled");
+    }
+}
