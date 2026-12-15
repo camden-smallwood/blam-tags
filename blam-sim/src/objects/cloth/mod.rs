@@ -25,6 +25,8 @@ pub mod read;
 pub use read::*;
 pub mod sim;
 pub use sim::*;
+pub mod geometry;
+pub use geometry::*;
 pub mod cloth_rules_halo2;
 pub mod cloth_rules_halo3;
 pub mod cloth_rules_reach;
