@@ -11,6 +11,7 @@ pub mod decorator_tag_definitions_halo2;
 pub mod decorator_placement;
 pub mod decorator_placement_reach;
 pub mod decorator_set_model;
+pub mod decorator_set_patch;
 pub mod decorator_lod_reach;
 pub mod decorator_bake_halo4;
 

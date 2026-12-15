@@ -2006,6 +2006,61 @@ pub fn bsp_region_name(bsps: &[Option<String>], index: usize) -> String {
     if shared { reference.clone() } else { leaf }
 }
 
+
+/// A scenario opened on its own, at `path`: a composite of the structure
+/// BSPs in `selection` (indices into its `structure bsps`), each loaded
+/// render-only through `loader` and landing as one region, so the region
+/// list doubles as the per-BSP toggle. Nothing loads until something is
+/// selected: a campaign scenario's full BSP set is far too much to parse
+/// unasked. One BSP that will not read is noted, and the rest still show.
+pub fn scenario_object(
+    tag: &blam_tags::TagFile,
+    path: &str,
+    loader: Option<&crate::tag_files::tag_loader::TagLoader>,
+    selection: &[usize],
+) -> Result<crate::models::models::LoadedObject, String> {
+    use crate::geometry::derived_geometry::structure_bsp_geometry;
+    use crate::tag_files::object_load::load_guard::feature;
+    let bsps = scenario_bsp_paths(tag);
+    if bsps.is_empty() {
+        return Err("This scenario lists no structure BSPs.".to_owned());
+    }
+    let mut model = crate::models::models::LoadedRenderModel::default();
+    let mut notes = Vec::new();
+    if !selection.is_empty() {
+        let Some(loader) = loader else {
+            return Err("Scenario preview requires a loaded source.".to_owned());
+        };
+        model.bounds_min = [f32::INFINITY; 3];
+        model.bounds_max = [f32::NEG_INFINITY; 3];
+        for &index in selection {
+            let Some(Some(reference)) = bsps.get(index) else {
+                continue;
+            };
+            let read = || {
+                let tag = loader
+                    .load_once(reference, "scenario_structure_bsp", *b"sbsp")
+                    .map_err(|error| format!("Could not load {reference}: {error}"))?;
+                // Render only: no other layer is decoded, so none can fail.
+                structure_bsp_geometry(&tag, true, &mut Vec::new()).map_err(|error| format!("{reference}: {error}"))
+            };
+            match feature(&mut notes, reference, || Some(read())) {
+                Some(Ok(mut bsp)) => {
+                    rebrand_model_region(&mut bsp, &bsp_region_name(&bsps, index));
+                    crate::models::render_models_merge::merge_model_append(&mut model, &bsp);
+                }
+                Some(Err(error)) => notes.push(error),
+                None => {}
+            }
+        }
+        crate::models::render_models::zero_unreached_bounds(&mut model);
+    }
+    let mut object = crate::models::models::LoadedObject::new(path.to_owned(), model, Vec::new());
+    object.scenario_bsps = bsps;
+    object.notes = notes;
+    Ok(object)
+}
+
 #[cfg(test)]
 mod tests {
     use blam_tags::game::GameId;

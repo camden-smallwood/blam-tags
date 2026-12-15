@@ -1029,9 +1029,61 @@ pub fn vector3_to_array(v: RealVector3d) -> [f32; 3] {
     [v.i, v.j, v.k]
 }
 
+
+/// Halo CE's `gbxmodel` and a bare `render_model` opened on their own: they
+/// ARE the render geometry, with no `.model` wrapper naming them, so the tag
+/// itself loads. `game` is the kit's game, where known; `path` the tag's.
+pub fn render_model_object(
+    tag: &TagFile,
+    path: &str,
+    game: Option<GameId>,
+    detail_level: Option<usize>,
+) -> Result<crate::models::models::LoadedObject, String> {
+    let model = render_model_geometry_at(tag, game, detail_level)?;
+    if model.batches.is_empty() {
+        return Err("This render tag has no previewable draw batches.".to_owned());
+    }
+    Ok(crate::models::models::LoadedObject::new(path.to_owned(), model, Vec::new()))
+}
+
+/// A `particle_model` opened on its own. It carries its geometry inline with
+/// no wrapper, but it is not a render model: no regions, no permutations, no
+/// materials, no nodes. Its objects are the entries of the JMI the artist
+/// imported, so each becomes a region with its own toggle. `path` is the
+/// tag's; its objects are named after its stem ([`tag_stem`]).
+pub fn particle_model_object(tag: &TagFile, path: &str) -> Result<crate::models::models::LoadedObject, String> {
+    let model = particle_model_geometry(tag, &tag_stem(path))?;
+    if model.batches.is_empty() {
+        return Err("This particle_model has no previewable geometry.".to_owned());
+    }
+    Ok(crate::models::models::LoadedObject::new(path.to_owned(), model, Vec::new()))
+}
+
+/// A tag path's base name, which names gen3 particle objects (a `pmdf`
+/// stores no object names — see `blam_tags::particle_model`). Only the last
+/// extension goes, as the JMI extract's file stem drops it:
+/// `spark.v2.particle_model` names its objects `spark.v2`. `particle_model`
+/// when the path has no usable leaf.
+pub fn tag_stem(path: &str) -> String {
+    let name = path.rsplit_once('\\').map_or(path, |(_, name)| name);
+    // A dot that starts the name is not an extension.
+    let stem = match name.rfind('.') {
+        Some(dot) if dot > 0 => &name[..dot],
+        _ => name,
+    };
+    if stem.is_empty() { "particle_model" } else { stem }.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_particle_model_stem_drops_only_its_last_extension() {
+        assert_eq!(tag_stem("fx\\spark.v2.particle_model"), "spark.v2");
+        assert_eq!(tag_stem("fx\\spark.particle_model"), "spark");
+        assert_eq!(tag_stem(""), "particle_model");
+    }
 
     const MOST: usize = u32::MAX as usize;
 

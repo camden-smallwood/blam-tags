@@ -303,3 +303,7 @@ pub fn triangle_color(colors: &[[f32; 3]], corners: [u32; 3]) -> [u8; 3] {
     })
 }
 
+/// An `.imposter_model` opened on its own, at `path`.
+pub fn imposter_model_object(tag: &TagFile, path: &str) -> Result<crate::models::models::LoadedObject, String> {
+    Ok(crate::models::models::LoadedObject::new(path.to_owned(), imposter_model_geometry(tag)?, Vec::new()))
+}

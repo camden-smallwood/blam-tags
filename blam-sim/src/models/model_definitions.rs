@@ -199,3 +199,35 @@ pub fn model_skeleton(tags: &crate::tag_files::tag_loader::TagReread, model: &Ta
     let nodes = blam_tags::JmsFile::skeleton_rest_pose(&skeleton).ok()?;
     Some(ModelSkeleton { nodes, campaign_evolved: Some(skeleton) })
 }
+
+/// A `.model` (`model_tag`) loaded through `loader`: the render model it
+/// names (`render_tag`, at `render_path`) at `detail_level`, its LOD render
+/// model and imposter, the hologram and shield shaders it lays over that,
+/// and its variants and their instance groups, by `rules`. What its
+/// variants attach is the host's to add.
+///
+/// The collision and physics overlays are not built here: walking the
+/// collision BSP and tessellating the physics shapes is slow, and a toggle
+/// would rebuild the merge each time
+/// ([`crate::geometry::derived_geometry::model_overlays`] builds them once,
+/// after the load).
+pub fn model_object(
+    model_tag: &TagFile,
+    render_tag: &TagFile,
+    render_path: &str,
+    loader: Option<&TagLoader>,
+    rules: &crate::game::game_rules::LoadRules,
+    detail_level: Option<usize>,
+) -> Result<crate::models::models::LoadedObject, String> {
+    use crate::models::models::{read_model_variants, read_variant_instances};
+    let game = loader.and_then(TagLoader::game);
+    let mut model = crate::models::render_models::render_model_geometry_at(render_tag, game, detail_level)?;
+    if model.batches.is_empty() {
+        return Err("Referenced render_model has no previewable draw batches.".to_owned());
+    }
+    model.lod_model = append_lod_model(model_tag, loader, &mut model);
+    model.imposter = crate::models::imposter_models_reach::append_imposter(model_tag, loader, &mut model);
+    crate::models::model_definitions_halo2::add_overlay_shaders(model_tag, &mut model);
+    model.instances.variants = read_variant_instances(model_tag, &model.instances.names, rules.none_instance_takes_all);
+    Ok(crate::models::models::LoadedObject::new(render_path.to_owned(), model, read_model_variants(model_tag)))
+}

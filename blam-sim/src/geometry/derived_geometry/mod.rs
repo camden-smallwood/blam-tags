@@ -30,6 +30,7 @@ pub mod physics_models;
 pub use physics_models::*;
 pub mod structure_bsp;
 pub use structure_bsp::*;
+pub mod model_overlays;
 
 /// JMS and ASS positions are world units × 100 (centimetres); render_model
 /// previews are world units, and an overlay merged into one must agree.
@@ -237,3 +238,32 @@ pub fn append_jms_collision_by_material(preview: &mut LoadedRenderModel, jms: &J
     push_collision_surface_batches(preview, by_surface);
 }
 
+/// A collision or physics tag opened on its own, at `path`. Neither carries
+/// render geometry: collision BSPs are walked into triangles, physics
+/// primitives tessellated. Posed on `skeleton` (its owning `.model`'s, from
+/// [`crate::models::model_definitions::owning_model_skeleton`]) when one was
+/// found, unposed otherwise.
+pub fn collision_or_physics_object(
+    tag: &blam_tags::TagFile,
+    path: &str,
+    skeleton: Option<&crate::models::model_definitions::ModelSkeleton>,
+) -> Result<crate::models::models::LoadedObject, String> {
+    let nodes = skeleton.map(|skeleton| skeleton.nodes());
+    let model = if &tag.header.group_tag.to_be_bytes() == b"coll" {
+        collision_model_geometry(tag, nodes)?
+    } else {
+        physics_model_geometry(tag, nodes)?
+    };
+    Ok(crate::models::models::LoadedObject::new(path.to_owned(), model, Vec::new()))
+}
+
+/// A structure BSP opened on its own, at `path`: its own geometry, layered
+/// into `render` / `collision` / `portals` / `weather` regions so each is a
+/// toggle, with what would not read noted.
+pub fn structure_bsp_object(tag: &blam_tags::TagFile, path: &str) -> Result<crate::models::models::LoadedObject, String> {
+    let mut notes = Vec::new();
+    let model = structure_bsp_geometry(tag, false, &mut notes)?;
+    let mut object = crate::models::models::LoadedObject::new(path.to_owned(), model, Vec::new());
+    object.notes = notes;
+    Ok(object)
+}
