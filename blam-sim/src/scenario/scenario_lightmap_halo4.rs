@@ -15,7 +15,8 @@
 use blam_tags::game::GameId;
 
 use crate::geometry::geometry_sampling::StoredTexels;
-use crate::geometry::lightprobe_definitions::{StoredProbe, half_to_f32};
+use crate::geometry::lightprobe_definitions::StoredProbe;
+use blam_tags::math::half_to_f32;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{HALO4_TEXTURES, LightmapBsp, LightmapKind};
 use crate::structures::structures::StructureBspModel;

@@ -803,7 +803,7 @@ pub fn halo4_air_probes(level: &Level) -> Vec<Halo4AirProbe> {
                 bsp: b.index,
                 analytical_light_index: p.analytical_light_index,
                 sh,
-                visibility: crate::geometry::lightprobe_definitions::half_to_f32(p.analytical_visibility),
+                visibility: blam_tags::math::half_to_f32(p.analytical_visibility),
             });
         }
     }

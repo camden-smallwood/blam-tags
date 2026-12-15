@@ -9,6 +9,7 @@
 //! `0x18028048C`, 1-h3 §3.5).
 
 use blam_tags::render_model::PrtVertexType;
+use blam_tags::math::half_to_f32;
 
 /// A third-order spherical-harmonic probe, nine coefficients a channel.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -22,19 +23,6 @@ pub struct Sh9Rgb(pub [[f32; 9]; 3]);
 pub struct PrtStream {
     pub vertex_type: PrtVertexType,
     pub pca: Vec<u8>,
-}
-
-/// IEEE half to `f32`, as `half_to_real` does.
-pub fn half_to_f32(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = i32::from((bits >> 10) & 0x1F);
-    let mantissa = f32::from(bits & 0x3FF);
-    match exponent {
-        0 => sign * mantissa * 2f32.powi(-24),
-        31 if mantissa == 0.0 => sign * f32::INFINITY,
-        31 => f32::NAN,
-        _ => sign * (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
-    }
 }
 
 /// A Halo 3 / ODST probe: dominant light and nine SH terms a channel, the

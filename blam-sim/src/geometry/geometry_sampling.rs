@@ -35,7 +35,8 @@ use blam_tags::render_method::{ParameterSource, RenderMethod, RenderMethodDefini
 use blam_tags::{TagFile, TagStruct};
 
 use crate::geometry::geometry_definitions::{GeometrySource, LevelMesh};
-use crate::geometry::lightprobe_definitions::{HalfSh9Probe, Sh9Rgb, StoredProbe, half_to_f32};
+use blam_tags::math::half_to_f32;
+use crate::geometry::lightprobe_definitions::{HalfSh9Probe, Sh9Rgb, StoredProbe};
 use crate::physics::collision_bsp::{CollisionLayout, CollisionTestFlags};
 use crate::physics::collision_instanced_geometry::to_local;
 use crate::physics::collisions::LevelHit;

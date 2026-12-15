@@ -1243,7 +1243,7 @@ mod tests {
 /// which the bitmap and texture decoders each used to spell out their own way —
 /// `half::f16::to_f32` gives the same value for every one of the 65,536
 /// inputs, but quiets NaNs, and geometry read from a tag may be written back.
-pub(crate) fn half_to_f32(h: u16) -> f32 {
+pub fn half_to_f32(h: u16) -> f32 {
     let sign = (h as u32 & 0x8000) << 16;
     let exp = (h as u32 >> 10) & 0x1F;
     let mant = h as u32 & 0x3FF;
