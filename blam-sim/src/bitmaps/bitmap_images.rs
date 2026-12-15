@@ -855,3 +855,19 @@ pub fn array_layer_bytes<'a>(
         .get(start..start.checked_add(size as usize)?)
 }
 
+/// Reach's LOD bias for a map bound to `bitmap`: the parameter's own `(bitmap flags, bitmap
+/// sharpen mode)` when it names a bitmap of its own.
+pub fn reach_lod_bias_with(loader: &TagLoader, own: Option<(i16, i16)>, bitmap: &str) -> LodBias {
+    const SHARPEN: i16 = 0x20;
+    let mode = match own {
+        Some((flags, sharpen)) if flags & SHARPEN != 0 => (sharpen & 0xF) as u8,
+        _ => 10,
+    };
+    let by_height = loader
+        .load(bitmap, "bitmap", *b"bitm")
+        .ok()
+        .and_then(|tag| tag.root().read_enum_name("Usage"))
+        .is_some_and(|usage| usage.eq_ignore_ascii_case("self-illum map"));
+    LodBias { mode, by_height }
+}
+

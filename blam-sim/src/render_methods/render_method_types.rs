@@ -9,6 +9,12 @@ use std::sync::Arc;
 use blam_tags::render_method::dialect::RenderMethodDialect;
 use crate::bitmaps::bitmap_images::{Image, ImageTexels, Sampler};
 use crate::tag_files::extension::Extension;
+use crate::tag_files::tag_loader::TagLoader;
+use crate::bitmaps::bitmap_images::{Gen3Bitmap, read_gen3_bitmap};
+use blam_tags::TagStruct;
+use blam_tags::bitmap::SamplerKind;
+use blam_tags::render_method::{ParameterSource, RenderMethod, RenderMethodDefinition, ResolvedRenderMethod, ResolvedValue};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Gen3Value {
@@ -243,5 +249,106 @@ pub struct Gen3ShieldSettings {
     pub procedural: bool,
     pub values: Gen3Values,
     pub textures: Vec<Gen3Texture>,
+}
+
+/// A gen3 render method definition read by `loader`'s game's dialect
+/// (`render_method_definition` laid out as its tool lays it).
+pub fn read_gen3_definition(loader: &TagLoader, path: &str) -> Option<blam_tags::render_method::definition_gen3::Gen3Definition> {
+    let tag = loader.load(path, "render_method_definition", *b"rmdf").ok()?;
+    blam_tags::render_method::definition_gen3::Gen3Definition::read(tag.root(), path, loader.rules().render_method_dialect)
+}
+
+/// `c_render_method_shader::version_update`, which Reach runs on every
+/// `shader` it loads: older tags' options and parameters as the game draws
+/// them. Old Spartan helmets keep a `misc` option that would otherwise turn
+/// every map on them by a radian.
+pub fn shader_version_update(
+    method: &mut RenderMethod,
+    definition: &RenderMethodDefinition,
+) {
+    if method.class == blam_tags::render_method::RenderMethodClass::Shader {
+        method.version_update(definition);
+    }
+    // Reach's load postprocess (`sub_140B32C00` → `sub_140B33B60(method,
+    // 1)`, MCC Reach Sapien) then splits `specular_color_by_angle` into
+    // the tints and steepness the pixel shader reads (REACH-MISSING:
+    // forge_halo's far sea took the option defaults, white and mid grey,
+    // and glared).
+    method.specular_color_by_angle_to_components(definition);
+}
+
+/// The template a Reach shader names as its `reference`, which Reach's tool
+/// (`postprocess_as_child`, 0x141166270) lays under it before the bake. A
+/// shader naming itself has none, as tool refuses it.
+pub fn reference_shader(
+    loader: &TagLoader,
+    method: &RenderMethod,
+    own_path: &str,
+    definition: &RenderMethodDefinition,
+    cache: &mut HashMap<String, Option<Arc<RenderMethod>>>,
+) -> Option<Arc<RenderMethod>> {
+    let (group, path) = method.reference.as_ref()?;
+    if path.eq_ignore_ascii_case(own_path) {
+        return None;
+    }
+    cache
+        .entry(path.to_ascii_lowercase())
+        .or_insert_with(|| {
+            let extension = blam_tags::paths::group_tag_to_extension(*group)?;
+            let tag = loader.load(path, extension, group.to_be_bytes()).ok()?;
+            let mut reference = RenderMethod::from_tag(&tag).ok()?;
+            shader_version_update(&mut reference, definition);
+            Some(Arc::new(reference))
+        })
+        .clone()
+}
+
+/// A render method held inside another tag, resolved as the bake would.
+pub fn resolve_embedded_method(
+    loader: &TagLoader,
+    shader: TagStruct<'_>,
+) -> Option<ResolvedRenderMethod> {
+    let mut method = RenderMethod::from_struct(&shader).ok()?;
+    let definition = loader.render_method_definition(&method.definition_path)?;
+    if loader.rules().reference_shaders {
+        // The same definition brings a reference shader up the same way, so
+        // the load keeps what each definition's methods read.
+        let mut cache = loader.embedded_reference_shaders(&method.definition_path);
+        let reference = reference_shader(loader, &method, "", &definition, &mut cache);
+        drop(cache);
+        method.apply_reference_shader(&definition, reference.as_deref());
+    }
+    let resolved = ResolvedRenderMethod::resolve(&method, &definition, |option_path| {
+        loader
+            .render_method_option(option_path)
+            .map(|option| (*option).clone())
+    });
+    Some(resolved)
+}
+
+/// A map of a resolved method, with the sampler the bake gave it: the option's
+/// default wherever the shader's `bitmap flags` claim no field of it.
+pub fn read_resolved_map(
+    loader: &TagLoader,
+    resolved: &ResolvedRenderMethod,
+    name: &str,
+) -> Option<(Gen3Bitmap, Sampler)> {
+    let ParameterSource::Inline(ResolvedValue::Bitmap(binding)) = &resolved.find(name)?.source
+    else {
+        return None;
+    };
+    let bitmap = read_gen3_bitmap(
+        loader,
+        &binding.bitmap_path,
+        binding.bitmap_index,
+        SamplerKind::Texture2D,
+    )?;
+    let sampler = Sampler {
+        address: [binding.address_mode_x, binding.address_mode_y],
+        filter: binding.filter_mode,
+        mips: [None; 2],
+    }
+    .sampled_by(loader.game());
+    Some((bitmap, sampler))
 }
 

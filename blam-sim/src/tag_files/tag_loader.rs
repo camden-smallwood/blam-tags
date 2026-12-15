@@ -9,11 +9,8 @@
 //! load holds them (`tag_load` / `tag_unload`, reach-tool_faux
 //! `tag_groups.cpp`); a load here keeps its own handles, and the table
 //! ([`TagInstances`]) decides what outlives it.
-//!
-//! Decoding a sprite's shader the way a renderer uploads it is still the
-//! host's ([`HostDecode`]) until its resolution moves into the engine.
 
-use std::any::Any;
+
 use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -42,22 +39,6 @@ pub type ReferenceShaders = HashMap<String, Option<Arc<RenderMethod>>>;
 /// The load scope a read pins in, as the host finds it at each read (its
 /// scope follows the reading thread).
 pub type CurrentScope = fn() -> Option<LoadScope>;
-
-/// What the host still decodes for a load: sprite shaders as its renderer
-/// uploads them. Temporary: this moves into the engine with the sprite
-/// shader's resolution, and the trait goes with it.
-pub trait HostDecode: Send {
-    /// A particle's sprite shader read from its render method: the method
-    /// resolved and its maps decoded.
-    fn read_sprite_shader(&self, loader: &TagLoader, shader: blam_tags::TagStruct<'_>) -> Option<SpriteShader>;
-
-    /// The host itself, for its own state (what its decoding keeps per
-    /// load) through a loader.
-    fn as_any(&self) -> &dyn Any;
-
-    /// [`Self::as_any`], mutably.
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-}
 
 /// What a decode made only when first read (`Texels::lazy`) reads its tag
 /// again through, after its load has ended: the load's store, through its
@@ -109,7 +90,8 @@ pub struct TagLoader {
     rules: &'static SimRules,
     /// Whether the load reads for game shaders (see [`Self::game_shaders`]).
     game_shaders: bool,
-    host: Box<dyn HostDecode>,
+    /// What the host keeps per load beside the loader ([`Self::host_state`]).
+    host_state: Option<Box<dyn std::any::Any + Send>>,
     read: RefCell<HashMap<TagKey, Result<Arc<TagFile>, String>>>,
     /// The render methods' definitions and options parsed so far.
     definitions: RefCell<HashMap<String, Option<Arc<RenderMethodDefinition>>>>,
@@ -125,14 +107,13 @@ pub struct TagLoader {
 impl TagLoader {
     /// A load reading `backend` (with the group layouts under `definitions`,
     /// the folder holding each game's `definitions/<game>/`), by `rules`,
-    /// with `host` decoding what it still decodes. `game_shaders`: see
+    /// `game_shaders`: see
     /// [`Self::game_shaders`].
     pub fn new(
         backend: Arc<dyn TagFilesBackend>,
         definitions: impl Into<PathBuf>,
         rules: &'static SimRules,
         game_shaders: bool,
-        host: Box<dyn HostDecode>,
     ) -> Self {
         Self {
             backend,
@@ -140,7 +121,7 @@ impl TagLoader {
             instances: None,
             rules,
             game_shaders,
-            host,
+            host_state: None,
             read: RefCell::default(),
             definitions: RefCell::default(),
             options: RefCell::default(),
@@ -158,6 +139,24 @@ impl TagLoader {
         self
     }
 
+    /// The loader, keeping `state` for its host: what the host keeps per load
+    /// and finds again from a loader the engine hands back (a reader table
+    /// entry's caches).
+    pub fn with_host_state(mut self, state: Box<dyn std::any::Any + Send>) -> Self {
+        self.host_state = Some(state);
+        self
+    }
+
+    /// The host's per-load state ([`Self::with_host_state`]).
+    pub fn host_state(&self) -> Option<&(dyn std::any::Any + Send)> {
+        self.host_state.as_deref()
+    }
+
+    /// [`Self::host_state`], mutably.
+    pub fn host_state_mut(&mut self) -> Option<&mut (dyn std::any::Any + Send)> {
+        self.host_state.as_deref_mut()
+    }
+
     /// A handle a lazy decode reads its tag again through ([`TagReread`]).
     pub fn reread(&self) -> TagReread {
         TagReread { backend: Arc::clone(&self.backend), instances: self.instances.as_ref().map(|(instances, _)| instances.clone()) }
@@ -166,16 +165,6 @@ impl TagLoader {
     /// The store this load reads.
     pub fn backend(&self) -> &Arc<dyn TagFilesBackend> {
         &self.backend
-    }
-
-    /// The host's decoder, mutably, for its own state.
-    pub fn host_mut(&mut self) -> &mut dyn HostDecode {
-        &mut *self.host
-    }
-
-    /// The host's decoder, for its own state.
-    pub fn host(&self) -> &dyn HostDecode {
-        &*self.host
     }
 
     /// The store's game, where it says.
@@ -352,10 +341,11 @@ impl TagLoader {
         crate::bitmaps::bitmap_images::read_gen3_bitmap(self, path, index, kind)
     }
 
-    /// A particle's sprite shader read from its render method (the host's:
-    /// it resolves the method and decodes its maps).
+    /// A particle's sprite shader read from its render method: the method
+    /// resolved and its maps decoded
+    /// ([`read_sprite_shader`](crate::effects::particles::read_sprite_shader)).
     pub fn read_sprite_shader(&self, shader: blam_tags::TagStruct<'_>) -> Option<SpriteShader> {
-        self.host.read_sprite_shader(self, shader)
+        crate::effects::particles::read_sprite_shader(self, shader)
     }
 
     /// The folder holding each game's `definitions/<game>/`.

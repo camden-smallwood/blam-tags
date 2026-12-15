@@ -55,6 +55,11 @@ pub struct SimRules {
     /// Whether `y8` and `ay8` upload as R8_UNORM, read in red alone: Halo 4's
     /// (`halo4_tag_test` 0x141B7E080), whose DirectX 11 views have no swizzle.
     pub luminance_as_red: bool,
+    /// Whose tool lays out a render method's sources.
+    pub render_method_dialect: blam_tags::render_method::dialect::RenderMethodDialect,
+    /// Whether a render method takes its definition's version update and
+    /// its reference shader before it resolves, as Reach's tool does.
+    pub reference_shaders: bool,
 }
 
 impl SimRules {
@@ -71,5 +76,7 @@ impl SimRules {
         root_flare_on_node_zero: false,
         bitmap_texels: None,
         luminance_as_red: false,
+        render_method_dialect: blam_tags::render_method::dialect::RenderMethodDialect::Halo3,
+        reference_shaders: false,
     };
 }
