@@ -1,0 +1,239 @@
+//! Display geometry derived from non-render tags: collision models, physics
+//! models, structure BSPs and ASS scenes, as [`LoadedRenderModel`]s. It owns
+//! the conversion of blam-tags' JMS/ASS scenes and physics primitives;
+//! render_model decoding and drawing belong elsewhere.
+
+use crate::models::render_models::{Overflow, VertexBase};
+use crate::math::real_math::cross;
+use crate::math::real_math::length;
+use crate::math::real_math::minus;
+use crate::models::models::RenderModelLayer;
+use crate::models::models::LoadedRenderModel;
+use crate::models::models::RenderModelBatch;
+use crate::models::models::RenderModelMaterial;
+use crate::models::render_model_markers::RenderModelPreviewRegion;
+use crate::models::models::RenderModelVertex;
+use crate::models::render_models::{
+    empty_preview, expand_preview_bounds_local, zero_unreached_bounds,
+};
+use blam_tags::JmsFile;
+use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
+
+/// A derived surface's triangle corners, three per face, each a position
+/// and its normal.
+pub type CornerList = Vec<([f32; 3], [f32; 3])>;
+
+pub mod ass_scene;
+pub mod collision_models;
+pub use collision_models::*;
+pub mod physics_models;
+pub use physics_models::*;
+pub mod structure_bsp;
+pub use structure_bsp::*;
+
+/// JMS and ASS positions are world units × 100 (centimetres); render_model
+/// previews are world units, and an overlay merged into one must agree.
+const JMS_SCALE: f32 = 100.0;
+
+pub const COLLISION_REGION: &str = "collision";
+pub const PHYSICS_REGION: &str = "physics";
+
+/// Fixed overlay colors, chosen apart from the render palette so a collision
+/// or physics layer reads at a glance no matter what it overlaps.
+pub const COLLISION_COLOR: [u8; 3] = [0xED, 0x5E, 0xBE];
+pub const PHYSICS_COLOR: [u8; 3] = [0xFF, 0x56, 0x56];
+const PORTAL_COLOR: [u8; 3] = [120, 196, 176];
+const WEATHER_COLOR: [u8; 3] = [150, 168, 200];
+
+fn point(p: &RealPoint3d) -> [f32; 3] {
+    [p.x, p.y, p.z]
+}
+
+fn rotate(q: &RealQuaternion, v: [f32; 3]) -> [f32; 3] {
+    let r = q.rotate(RealVector3d {
+        i: v[0],
+        j: v[1],
+        k: v[2],
+    });
+    [r.i, r.j, r.k]
+}
+
+/// A JMS or ASS position, in centimetres, in world units.
+fn to_world(p: [f32; 3]) -> [f32; 3] {
+    [p[0] / JMS_SCALE, p[1] / JMS_SCALE, p[2] / JMS_SCALE]
+}
+
+/// `local` turned by `q`, then moved to `at`.
+fn place(q: &RealQuaternion, at: [f32; 3], local: [f32; 3]) -> [f32; 3] {
+    let r = rotate(q, local);
+    [r[0] + at[0], r[1] + at[1], r[2] + at[2]]
+}
+
+fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let n = cross(minus(b, a), minus(c, a));
+    let length = length(n);
+    if length <= f32::EPSILON {
+        [0.0, 0.0, 1.0]
+    } else {
+        [n[0] / length, n[1] / length, n[2] / length]
+    }
+}
+
+/// The layer a derived region draws on: collision and physics as the
+/// translucent overlays, whichever path (tag or ASS scene) built them.
+fn region_layer(region_name: &str) -> RenderModelLayer {
+    match region_name {
+        COLLISION_REGION => RenderModelLayer::Collision,
+        PHYSICS_REGION => RenderModelLayer::Physics,
+        _ => RenderModelLayer::Render,
+    }
+}
+
+/// Append `(position, normal)` triples — three per triangle, world units —
+/// as one region with one batch in `color`. The region gets a single
+/// `default` permutation, which is what makes the existing region list its
+/// on/off toggle.
+pub fn push_derived_batch(
+    preview: &mut LoadedRenderModel,
+    region_name: &str,
+    color: Option<[u8; 3]>,
+    triples: &[([f32; 3], [f32; 3])],
+) {
+    push_derived_surface_batch(preview, region_name, color, "", triples);
+}
+
+/// A collision layer's faces as one batch per collision material, each named
+/// by its material (`surface`) and coloured by it, as a `coll` tag's are
+/// ([`append_collision_jms`]): the Inspect box names the material under the
+/// pointer. All in the one `collision` region, whose toggle shows them all.
+fn push_collision_surface_batches(
+    preview: &mut LoadedRenderModel,
+    by_surface: Vec<(String, CornerList)>,
+) {
+    for (surface, triples) in by_surface {
+        let color = collision_material_color(&surface);
+        push_derived_surface_batch(preview, COLLISION_REGION, Some(color), &surface, &triples);
+    }
+}
+
+/// [`push_derived_batch`] with its material named `surface` (a collision
+/// material; empty for none).
+fn push_derived_surface_batch(
+    preview: &mut LoadedRenderModel,
+    region_name: &str,
+    color: Option<[u8; 3]>,
+    surface: &str,
+    triples: &[([f32; 3], [f32; 3])],
+) {
+    if triples.is_empty() {
+        return;
+    }
+    let Some(vertex_base) = VertexBase::of(
+        preview.vertices.len(),
+        triples.len(),
+        Overflow::RefusesAppend,
+    ) else {
+        return;
+    };
+    for (position, normal) in triples {
+        expand_preview_bounds_local(&mut preview.bounds_min, &mut preview.bounds_max, *position);
+        preview.vertices.push(RenderModelVertex {
+            position: *position,
+            normal: *normal,
+            ..Default::default()
+        });
+    }
+    let index_start = preview.indices.len() as u32;
+    preview
+        .indices
+        .extend((0..triples.len() as u32).map(|offset| vertex_base.offset(offset)));
+    let material_index = preview.materials.len().min(u16::MAX as usize) as u16;
+    preview.materials.push(RenderModelMaterial {
+        surface: surface.to_owned(),
+        ..Default::default()
+    });
+    preview.batches.push(RenderModelBatch {
+        region_name: region_name.to_owned(),
+        permutation_name: "default".to_owned(),
+        material_index,
+        index_start,
+        index_count: triples.len() as u32,
+        flat_color: color,
+        layer: region_layer(region_name),
+        outline: Default::default(),
+        sort_position: None,
+    });
+    ensure_region(preview, region_name);
+}
+
+fn ensure_region(preview: &mut LoadedRenderModel, region_name: &str) {
+    ensure_region_permutation(preview, region_name, "default");
+}
+
+fn ensure_region_permutation(
+    preview: &mut LoadedRenderModel,
+    region_name: &str,
+    permutation_name: &str,
+) {
+    match preview
+        .regions
+        .iter_mut()
+        .find(|region| region.name == region_name)
+    {
+        Some(region) => {
+            if !region
+                .permutations
+                .iter()
+                .any(|name| name == permutation_name)
+            {
+                region.permutations.push(permutation_name.to_owned());
+            }
+        }
+        None => preview.regions.push(RenderModelPreviewRegion {
+            name: region_name.to_owned(),
+            permutations: vec![permutation_name.to_owned()],
+        }),
+    }
+}
+
+fn finish_geometry(
+    mut preview: LoadedRenderModel,
+    what: &str,
+) -> Result<LoadedRenderModel, String> {
+    if preview.vertices.is_empty() {
+        return Err(format!("This {what} has no previewable geometry."));
+    }
+    zero_unreached_bounds(&mut preview);
+    Ok(preview)
+}
+
+/// A Halo CE structure BSP's collision JMS as the `collision` layer, a batch
+/// per collision material ([`push_collision_surface_batches`]), in the
+/// order each material is first met. A face whose material index names none
+/// takes no surface. Normals are the faces' own: the collision JMS writes a
+/// constant one.
+pub fn append_jms_collision_by_material(preview: &mut LoadedRenderModel, jms: &JmsFile) {
+    let mut by_surface: Vec<(String, CornerList)> = Vec::new();
+    for triangle in &jms.triangles {
+        let corners = triangle.v.map(|index| jms.vertices.get(index as usize));
+        let [Some(a), Some(b), Some(c)] = corners else {
+            continue;
+        };
+        let positions = [a, b, c].map(|vertex| to_world(point(&vertex.position)));
+        let normal = face_normal(positions[0], positions[1], positions[2]);
+        let surface = usize::try_from(triangle.material)
+            .ok()
+            .and_then(|index| jms.materials.get(index))
+            .map_or("", |material| material.name.as_str());
+        let slot = match by_surface.iter().position(|(name, _)| name == surface) {
+            Some(slot) => slot,
+            None => {
+                by_surface.push((surface.to_owned(), Vec::new()));
+                by_surface.len() - 1
+            }
+        };
+        by_surface[slot].1.extend(positions.map(|position| (position, normal)));
+    }
+    push_collision_surface_batches(preview, by_surface);
+}
+

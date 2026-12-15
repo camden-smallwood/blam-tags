@@ -11,6 +11,16 @@
 use blam_tags::RenderModel;
 use crate::models::models::{LoadedRenderModel, RenderModelVertex};
 
+/// How many nodes a skinned model may have: its skinning palette's length,
+/// three vec4 rows per node. A node index is a byte, so 256 covers every
+/// skeleton any graph can address (`model_constants.h`'s
+/// `MAXIMUM_NODES_PER_MODEL` is 255; Reach's halsey alone has 163 nodes,
+/// and a budget of 96 refused her animations). 768 vec4 rows sit well
+/// inside desktop uniform limits, whose practical floor is 1024 vec4. A
+/// model with more nodes is not skinned; a collision or physics part bound
+/// to a node past it is left out.
+pub const SKINNING_NODE_LIMIT: usize = 256;
+
 /// Which stream: what a pipeline asks for when it draws by one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VertexStreamKind {
@@ -268,4 +278,21 @@ mod tests {
         assert_eq!(base.checked_offset(2), None);
         assert_eq!(base.offset(1), u32::MAX);
     }
+}
+
+/// Whether the game's colour passes draw `part`. Halo 3's
+/// `part_is_renderable` (halo3.dll 0x18069EB90; Ares
+/// `render/render_mesh.cpp:414-423`) refuses a lightmap-only part (the
+/// invisible surfaces baked only to feed the lightmapper), and a part whose
+/// render method is NONE or names no shader. It is the only part-type test on
+/// the structure, object and instance paths, so the not-drawn and
+/// shadow-only types still draw.
+pub fn part_draws(
+    part: &blam_tags::render_model::RenderMeshPart,
+    materials: &[crate::models::models::RenderModelMaterial],
+) -> bool {
+    part.part_type != blam_tags::render_model::GeometryPartType::LightmapOnly
+        && materials
+            .get(usize::from(part.material_index))
+            .is_some_and(|material| !material.shader_path.trim().is_empty())
 }

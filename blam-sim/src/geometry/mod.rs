@@ -3,6 +3,7 @@
 //! Halo CE and Halo 2 geometry sits beside the generic reader with a game
 //! suffix.
 
+pub mod derived_geometry;
 pub mod geometry_definitions;
 pub mod geometry_definitions_halo1;
 pub mod geometry_definitions_halo2;
