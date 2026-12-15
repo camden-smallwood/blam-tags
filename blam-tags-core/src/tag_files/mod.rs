@@ -69,31 +69,41 @@ impl TagFileName {
     }
 }
 
-/// Why a store could not hand over a tag.
+/// Why a store could not hand over a tag. Each holds the store's own error,
+/// whole, so its message and the chain behind it read as the store said them.
 #[derive(Debug)]
 pub enum TagFilesError {
     /// The store has no tag of that name.
-    NotFound(String),
-    /// The store holds it, but it could not be read or parsed. The cause is
-    /// kept whole, so a caller can still look through its chain.
+    NotFound(Box<dyn std::error::Error + Send + Sync>),
+    /// The store holds it, but it could not be read or parsed.
     Unreadable(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl TagFilesError {
+    /// The store's error.
+    pub fn error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        match self {
+            TagFilesError::NotFound(error) | TagFilesError::Unreadable(error) => &**error,
+        }
+    }
+
+    /// The store's error, taken.
+    pub fn into_error(self) -> Box<dyn std::error::Error + Send + Sync> {
+        match self {
+            TagFilesError::NotFound(error) | TagFilesError::Unreadable(error) => error,
+        }
+    }
 }
 
 impl std::fmt::Display for TagFilesError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TagFilesError::NotFound(what) => write!(f, "{what}: no such tag"),
-            TagFilesError::Unreadable(error) => error.fmt(f),
-        }
+        std::fmt::Display::fmt(self.error(), f)
     }
 }
 
 impl std::error::Error for TagFilesError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            TagFilesError::NotFound(_) => None,
-            TagFilesError::Unreadable(error) => error.source(),
-        }
+        self.error().source()
     }
 }
 

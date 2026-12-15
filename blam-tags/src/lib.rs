@@ -95,6 +95,7 @@ pub mod render_method;
 pub mod material;
 pub mod models;
 pub mod weld;
+pub mod tag_file_backends;
 mod tag_writer;
 
 // Both of these carry their own `//!` docs. An outer doc comment here would be

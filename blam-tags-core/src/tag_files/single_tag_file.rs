@@ -120,23 +120,40 @@ impl TagFileHeader {
         let mut file = std::fs::File::open(path.as_ref())?;
         let mut bytes = [0u8; 64];
         file.read_exact(&mut bytes)?;
-        // The signature is stored big-endian, so the bytes on disk spell `BLAM`
-        // in a big-endian file and `MALB` in a little-endian one. That is the
-        // same discrimination `TagFile::read` makes, and the only one available
-        // before any field has been interpreted.
-        let endian = match &bytes[60..64] {
-            b"MALB" => Endian::Le,
-            b"BLAM" => Endian::Be,
-            got => {
-                return Err(TagReadError::BadChunkSignature {
-                    offset: 60,
-                    expected: *b"BLAM",
-                    got: [got[0], got[1], got[2], got[3]],
-                });
-            }
+        let Some(endian) = signature_endian(&bytes) else {
+            let got = &bytes[60..64];
+            return Err(TagReadError::BadChunkSignature {
+                offset: 60,
+                expected: *b"BLAM",
+                got: [got[0], got[1], got[2], got[3]],
+            });
         };
         let mut reader = std::io::BufReader::new(std::io::Cursor::new(&bytes[..]));
         Ok((Self::read(&mut reader, endian)?, endian))
+    }
+
+    /// What kind of tag file a file's first 64 bytes start, and its group
+    /// where the header names it; `None` for bytes that start no tag file.
+    ///
+    /// [`Self::peek`] for a caller sorting files rather than reading one:
+    /// classic (Halo CE / Halo 2) and Halo 5 tags are told apart here too,
+    /// where `peek` fails on them. A Halo 5 tag names its group by its file
+    /// extension only, so its kind carries none.
+    pub fn kind_of(bytes: &[u8; 64]) -> Option<TagFileKind> {
+        #[cfg(feature = "halo5")]
+        if crate::tag_files::single_tag_file_halo5::looks_like_halo5(bytes) {
+            return Some(TagFileKind::Halo5);
+        }
+        if let Some((classic, engine)) = crate::tag_files::tag_files_dx9::ClassicHeader::parse(bytes) {
+            return Some(TagFileKind::Classic { group_tag: u32::from_be_bytes(classic.group_tag), engine });
+        }
+        let endian = signature_endian(bytes)?;
+        let group = [bytes[48], bytes[49], bytes[50], bytes[51]];
+        let group_tag = match endian {
+            Endian::Le => u32::from_le_bytes(group),
+            Endian::Be => u32::from_be_bytes(group),
+        };
+        Some(TagFileKind::Mcc { group_tag, endian })
     }
 
     /// Write this header. Mirrors `TagFileHeader::read`: fixed 64-byte
@@ -153,6 +170,32 @@ impl TagFileHeader {
         writer.write_all(&self.signature.to_le_bytes())?;
         Ok(())
     }
+}
+
+/// The byte order an MCC tag file's header signature says: the signature is
+/// stored big-endian, so the bytes on disk spell `BLAM` in a big-endian file
+/// and `MALB` in a little-endian one. That is the same discrimination
+/// `TagFile::read` makes, and the only one available before any field has
+/// been interpreted.
+fn signature_endian(bytes: &[u8; 64]) -> Option<Endian> {
+    match &bytes[60..64] {
+        b"MALB" => Some(Endian::Le),
+        b"BLAM" => Some(Endian::Be),
+        _ => None,
+    }
+}
+
+/// The kinds of tag file [`TagFileHeader::kind_of`] tells apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagFileKind {
+    /// An MCC self-describing tag file, in its byte order.
+    Mcc { group_tag: u32, endian: Endian },
+    /// A classic (Halo CE / Halo 2) tag file, which needs its group's layout
+    /// to read.
+    Classic { group_tag: u32, engine: ClassicEngine },
+    /// An extracted Halo 5 tag, whose group is its file extension.
+    #[cfg(feature = "halo5")]
+    Halo5,
 }
 
 /// [`TagFile::unsaveable_reason`]'s answer for a tag read out of a monolithic

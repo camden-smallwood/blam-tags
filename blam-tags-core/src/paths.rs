@@ -96,6 +96,41 @@ pub fn relative_tag_path(rel: &Path) -> String {
         .join("\\")
 }
 
+/// The separator between a tag path's folders and its name, on every host.
+pub const SEPARATOR: char = '\\';
+
+/// `value` after `prefix`, when it starts with it in any ASCII letter case,
+/// as tag paths and the containers' package paths are compared. `None`, not
+/// a panic, when `prefix`'s length falls inside one of `value`'s characters.
+pub fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .filter(|candidate| candidate.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
+}
+
+/// `name` inside the folder `parent`; an empty `parent` is the top of the
+/// tags folder.
+pub fn join(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}{SEPARATOR}{name}")
+    }
+}
+
+/// The Unreal path a Campaign Evolved pak files a tag path under, beneath its
+/// `Tags` root: `objects\crate` is `objects/crate`. Unreal separates with `/`.
+pub fn to_unreal(path: &str) -> String {
+    path.split(SEPARATOR).filter(|segment| !segment.is_empty()).collect::<Vec<_>>().join("/")
+}
+
+/// The tag path for an Unreal path beneath a Campaign Evolved pak's `Tags`
+/// root: the inverse of [`to_unreal`].
+pub fn from_unreal(path: &str) -> String {
+    path.split('/').filter(|segment| !segment.is_empty()).collect::<Vec<_>>().join("\\")
+}
+
 /// Why a path read out of tag or package data cannot become a file inside an
 /// output folder. Callers that report a refusal should name the input they were
 /// given; the reason says what is wrong with it, not where it came from.
