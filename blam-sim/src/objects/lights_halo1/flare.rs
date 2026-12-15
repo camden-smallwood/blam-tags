@@ -63,7 +63,7 @@ pub struct CeFlare {
     pub scale_by_marker: bool,
 }
 
-pub fn read_flare(reader: &dyn TagLoader, path: &str) -> Option<CeFlare> {
+pub fn read_flare(reader: &TagLoader, path: &str) -> Option<CeFlare> {
     let tag = reader.load(path, "lens_flare", *b"lens").ok()?;
     let root = tag.root();
     let bitmap = root

@@ -160,7 +160,7 @@ const REACH_LOOK_AHEAD: f32 = 5.0;
 /// property authored forced-constant keeps its value; the kit's tags force
 /// none [inferred]).
 pub fn read_reach_collider(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     emitter: TagStruct<'_>,
     flagged: impl Fn(&str) -> bool,
     seeds: &mut SeedAllocator,
@@ -203,7 +203,7 @@ pub fn read_reach_collider(
 /// own the particle never sets), vehicles, bipeds; any of them sets the
 /// objects bit, so a collider of objects alone is a collider.
 pub fn read_collider(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     emitter: TagStruct<'_>,
     flagged: impl Fn(&str) -> bool,
     seeds: &mut SeedAllocator,
@@ -243,7 +243,7 @@ pub fn halo3_collider_objects(flagged: impl Fn(&str) -> bool) -> u32 {
 /// `collide with media` (`sub_53DF20`'s flag build). Scenery, vehicles and
 /// bipeds are objects the level's static collision does not hold.
 pub fn read_collider_of(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     movement: TagStruct<'_>,
     seeds: &mut SeedAllocator,
 ) -> Option<ParticleCollider> {
@@ -354,7 +354,7 @@ const REACH_WIND_DEFAULTS: [f32; 3] = [1.0, 0.0, 1.0];
 /// build, only leftover memory. The surface's wind stands in for it, which
 /// no Reach level provides (none).
 pub fn read_reach_wind(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     emitter: TagStruct<'_>,
     flagged: impl Fn(&str) -> bool,
     seeds: &mut SeedAllocator,
@@ -367,7 +367,7 @@ pub fn read_reach_wind(
 /// A Halo 2 `particle_physics`' `wind` movement, when its own flags name one
 /// (tool's postprocess, as [`read_h2_flock`]).
 pub fn read_h2_wind(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     movement: TagStruct<'_>,
     seeds: &mut SeedAllocator,
 ) -> Option<ParticleWind> {
@@ -427,7 +427,7 @@ pub const PUSH_OUT: f32 = 0.005;
 
 /// A Halo 3 or ODST emitter's `swarm` movement, when its flags name one.
 pub fn read_flock(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     emitter: TagStruct<'_>,
     flagged: impl Fn(&str) -> bool,
     seeds: &mut SeedAllocator,
@@ -476,7 +476,7 @@ pub fn read_flock(
 /// front faces), whose hit adds the surface's normal to the force (the
 /// result's `+40` plane normal).
 pub fn read_h2_flock(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     movement: TagStruct<'_>,
     seeds: &mut SeedAllocator,
 ) -> Option<ParticleFlock> {
@@ -910,7 +910,7 @@ const DEFAULT_TURBULENCE: &str = "fx\\bitmaps\\turbulence\\default_turbulence";
 /// table (0x1427E4208) fills in a missing parameter 0 with 1, 1 and 2 with 0,
 /// 3 with 1 and 4 with 0.3.
 pub fn read_turbulence(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     emitter: TagStruct<'_>,
     flagged: impl Fn(&str) -> bool,
     seeds: &mut SeedAllocator,

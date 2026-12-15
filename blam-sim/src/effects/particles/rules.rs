@@ -200,7 +200,7 @@ pub struct OwnParticleSystem {
     /// The system's look and emitters, from the system and its particle's
     /// path.
     pub read:
-        fn(&dyn crate::tag_files::tag_loader::TagLoader, TagStruct<'_>, &str) -> Option<SystemParts>,
+        fn(&crate::tag_files::tag_loader::TagLoader, TagStruct<'_>, &str) -> Option<SystemParts>,
     /// The postprocess' LOD: the raw four, whether it ignores the camera
     /// mode, and the emitters' rates.
     pub baked_lod:
@@ -425,7 +425,7 @@ fn collides(flagged: impl Fn(&str) -> bool) -> bool {
 /// (`sub_140A84700`): the emitter's own, else its template's and on up the
 /// template chain (`sub_140A848F0`), else a constant 1.
 pub fn movement_parameter(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     movement: TagStruct<'_>,
     kind: &str,
     id: i128,
@@ -436,7 +436,7 @@ pub fn movement_parameter(
 
 /// [`movement_parameter`], with the constant tool fills in where it differs.
 pub fn movement_parameter_or(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     movement: TagStruct<'_>,
     kind: &str,
     id: i128,
@@ -451,7 +451,7 @@ pub fn movement_parameter_or(
 const MOST_TEMPLATES: usize = 8;
 
 fn chained_parameter(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     holder: TagStruct<'_>,
     kind: &str,
     id: i128,

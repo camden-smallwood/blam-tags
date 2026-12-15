@@ -103,7 +103,7 @@ pub struct PointState {
     pub scaled: StateScales,
 }
 
-pub fn read_state(reader: &dyn TagLoader, state: TagStruct<'_>) -> PointState {
+pub fn read_state(reader: &TagLoader, state: TagStruct<'_>) -> PointState {
     let bounds = |name: &str| {
         let bounds = state.read_real_bounds(name);
         [bounds.lower, bounds.upper]
@@ -186,7 +186,7 @@ pub fn sequence_ranges(bitmap: &TagFile) -> Vec<[usize; 2]> {
         .collect()
 }
 
-pub fn read_contrail(reader: &dyn TagLoader, path: &str) -> Option<CeContrailDef> {
+pub fn read_contrail(reader: &TagLoader, path: &str) -> Option<CeContrailDef> {
     let tag = reader.load(path, "contrail", *b"cont").ok()?;
     let root = tag.root();
     let states: Vec<PointState> = elements(root, "point states")
@@ -229,7 +229,7 @@ pub fn read_contrail(reader: &dyn TagLoader, path: &str) -> Option<CeContrailDef
 
 /// The contrails among `object`'s attachments.
 pub fn read_ce_contrails(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &CeObjectMarkers,

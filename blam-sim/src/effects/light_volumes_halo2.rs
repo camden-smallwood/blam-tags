@@ -119,7 +119,7 @@ pub struct VolumeTag {
 /// The `light_volume` at `path`, its volumes read with the globals' glow
 /// (read once, on the first tag that loads, into `glow`).
 pub fn read_volume_tag(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
     glow: &mut Tried<Arc<Image>>,
 ) -> Option<VolumeTag> {
@@ -146,7 +146,7 @@ pub fn read_volume_tag(
 }
 
 pub fn read_volume(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     volume: TagStruct<'_>,
     glow: Option<&Arc<Image>>,
 ) -> Option<H2Volume> {
@@ -222,7 +222,7 @@ pub fn read_volume(
 }
 
 pub fn read_h2_bitmap(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
 ) -> Option<Arc<Image>> {
     reader.decode_image(path, SamplerKind::Texture2D, 0).map(Arc::new)
@@ -237,7 +237,7 @@ pub fn read_h2_bitmap(
 /// bright as the part's A and B scales; and the volume of each light an
 /// effect makes, at the light's one place.
 pub fn read_h2_light_volumes(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],

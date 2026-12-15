@@ -534,7 +534,7 @@ pub fn shows_to_no_unit(flagged: impl Fn(&[&str]) -> bool) -> bool {
 }
 
 pub fn read_screen_shader(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     element: TagStruct<'_>,
 ) -> Option<Gen3ScreenShaderRef> {
     let path = element
@@ -553,7 +553,7 @@ pub fn read_screen_shader(
 }
 
 pub fn read_definition(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     element: TagStruct<'_>,
     delay: f32,
     global: bool,
@@ -632,7 +632,7 @@ pub fn read_definition(
 /// referenced tag's first definition accumulated at full strength, before
 /// any placed effect, every view, wherever the camera is (no falloff, no
 /// lifetime, no flag test). None when the scenario names none.
-pub fn read_global_screen_effect(reader: &dyn TagLoader, scenario: TagStruct<'_>) -> Option<Gen3ScreenSettings> {
+pub fn read_global_screen_effect(reader: &TagLoader, scenario: TagStruct<'_>) -> Option<Gen3ScreenSettings> {
     let path = scenario.read_tag_ref_path("global screen effect").filter(|path| !path.is_empty())?;
     let tag = reader.load(&path, "area_screen_effect", *b"sefc").ok()?;
     let first = elements(tag.root(), "screen effects").into_iter().next()?;
@@ -642,7 +642,7 @@ pub fn read_global_screen_effect(reader: &dyn TagLoader, scenario: TagStruct<'_>
     Some(settings)
 }
 
-pub fn read_definitions(reader: &dyn TagLoader, root: TagStruct<'_>) -> Vec<Gen3ScreenDefinition> {
+pub fn read_definitions(reader: &TagLoader, root: TagStruct<'_>) -> Vec<Gen3ScreenDefinition> {
     let in_turn = has_flag(
         root,
         "global flags",
@@ -724,7 +724,7 @@ impl Gen3ScreenEffectAt {
     /// and running on: the harness's blur scene (`frame_cost_blur_space`),
     /// which no object of the kits plays at rest.
     #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
-    pub fn blurring_at(reader: &dyn TagLoader, path: &str, position: [f32; 3]) -> Option<Self> {
+    pub fn blurring_at(reader: &TagLoader, path: &str, position: [f32; 3]) -> Option<Self> {
         let tag = reader.load(path, "area_screen_effect", *b"sefc").ok()?;
         let mut definitions = read_definitions(reader, tag.root());
         definitions.retain(|definition| definition.settings.blur.iter().any(|blur| *blur > 0.0));
@@ -745,7 +745,7 @@ impl Gen3ScreenEffectAt {
     /// view with the motion suck, placed as [`Self::blurring_at`] places
     /// its blurring ones.
     #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
-    pub fn sucking_at(reader: &dyn TagLoader, path: &str, position: [f32; 3]) -> Option<Self> {
+    pub fn sucking_at(reader: &TagLoader, path: &str, position: [f32; 3]) -> Option<Self> {
         let tag = reader.load(path, "area_screen_effect", *b"sefc").ok()?;
         let mut definitions = read_definitions(reader, tag.root());
         definitions.retain(|definition| definition.settings.suck != 0.0);
@@ -860,7 +860,7 @@ impl Gen3ScreenEffectAt {
 }
 
 pub fn read_h3_screen_effects(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],

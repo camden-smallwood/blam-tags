@@ -87,7 +87,7 @@ pub struct H2LiquidAt {
 }
 
 pub fn read_arc(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     arc: TagStruct<'_>,
     glow: Option<&Arc<Image>>,
 ) -> Option<LiquidArc> {
@@ -139,7 +139,7 @@ pub fn read_arc(
 
 /// The attachment whose effect has a part of this `liquid`, and so runs it:
 /// `standard` ones start at nothing until `liquid_set_scale`.
-pub fn driver_of(reader: &dyn TagLoader, object: &TagFile, liquid: &str) -> Option<String> {
+pub fn driver_of(reader: &TagLoader, object: &TagFile, liquid: &str) -> Option<String> {
     let group = u32::from_be_bytes(*b"effe");
     let wanted = u32::from_be_bytes(*b"tdtl");
     attachments_of(object, group)
@@ -165,7 +165,7 @@ pub fn driver_of(reader: &dyn TagLoader, object: &TagFile, liquid: &str) -> Opti
 
 /// `liquid_new` for an object's `widgets`.
 pub fn read_h2_liquids(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],

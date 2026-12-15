@@ -380,7 +380,7 @@ pub fn sprite_corners(
 /// The antenna at `path`, on the first marker of its name, placed by
 /// `frame` (an attached object's lands on its parent).
 pub fn read_antenna<F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize)>(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
     markers: &[RenderModelPreviewMarker],
     frame: &F,
@@ -471,7 +471,7 @@ pub fn read_antenna<F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize)>(
 pub fn read_antennas<
     F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
 >(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     markers: &[RenderModelPreviewMarker],
     frame: &F,

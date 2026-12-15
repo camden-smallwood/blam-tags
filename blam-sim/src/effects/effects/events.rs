@@ -42,7 +42,7 @@ const MOST_NESTING: usize = 3;
 /// duration (Ares `effects.cpp` 5489-5541, 6088), after the events before it
 /// (none for parallel events) and its own delay.
 pub fn with_nested_effects(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     mut effects: Vec<ObjectEffect>,
 ) -> Vec<ObjectEffect> {
     let effect_group = u32::from_be_bytes(*b"effe");

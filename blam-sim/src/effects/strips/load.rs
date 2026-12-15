@@ -269,7 +269,7 @@ pub fn strip_fade(range: f32, cutoff: f32, scale: f32, by_range: bool) -> Option
 
 /// `beam` is a `beam_system`'s, else a `contrail_system`'s.
 pub fn read_strip_look(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     element: TagStruct<'_>,
     beam: bool,
 ) -> Option<StripLook> {
@@ -487,7 +487,7 @@ impl Gen3StripAt {
 /// The beams and contrails of an object's attached effects, one at each marker
 /// of a location.
 pub fn read_h3_strips(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &blam_tags::TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],
@@ -576,7 +576,7 @@ pub fn beam_end<'a>(
 
 /// The contrails an effect holds, as a particle starts them.
 pub fn read_carried_strips(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
 ) -> Vec<Gen3StripAt> {
     let mut strips = Vec::new();

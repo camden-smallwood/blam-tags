@@ -343,7 +343,7 @@ impl H3Light {
     }
 }
 
-fn read_h3_light(reader: &dyn TagLoader, path: &str) -> Option<H3LightTag> {
+fn read_h3_light(reader: &TagLoader, path: &str) -> Option<H3LightTag> {
     let tag = reader.load(path, "light", *b"ligh").ok()?;
     let root = tag.root();
     if has_flag(root, "flags", "render first person only") {
@@ -439,7 +439,7 @@ fn light_attachment_markers(
 /// [`light_attachment_markers`]), and those its attached effects make,
 /// `light_new_unattached` at each of a location's.
 pub fn read_h3_lights(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],

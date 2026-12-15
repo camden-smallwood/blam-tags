@@ -68,7 +68,7 @@ pub struct ParticleGlobalForce {
 /// emitter's own forces (none moves nothing: the kit's levels have no
 /// `EffectGlobalForceInstance`s).
 pub fn read_global_force(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     emitter: TagStruct<'_>,
     flagged: impl Fn(&str) -> bool,
     seeds: &mut SeedAllocator,

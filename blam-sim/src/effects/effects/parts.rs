@@ -181,7 +181,7 @@ pub fn part_location<'a>(
 
 /// Every effect `object` attaches that loads, held open.
 pub fn for_each_attached_effect(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     mut visit: impl for<'a> FnMut(&OpenEffect<'a>),
 ) {
@@ -213,7 +213,7 @@ pub fn for_each_attached_effect(
 
 /// Every part of every effect `object` attaches, with its effect held open.
 pub fn for_each_attached_part(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     mut visit: impl for<'a> FnMut(EffectPart<'a>),
 ) {

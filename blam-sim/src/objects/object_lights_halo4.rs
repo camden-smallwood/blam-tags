@@ -127,7 +127,7 @@ pub fn read_rgb(holder: TagStruct<'_>, name: &str) -> [f32; 3] {
     }
 }
 
-pub fn read_light_tag(reader: &dyn TagLoader, path: &str) -> Option<H4LightTag> {
+pub fn read_light_tag(reader: &TagLoader, path: &str) -> Option<H4LightTag> {
     let tag = reader.load(path, "light", *b"ligh").ok()?;
     let root = tag.root().descend("Midnight_Light_Parameters")?;
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
@@ -248,7 +248,7 @@ impl H4CheapLight {
 pub struct H4MarkerLight(pub Arc<H4LightTag>);
 
 /// The `light` tag at `path` as an effect's marker light.
-pub fn read_marker_light(reader: &dyn TagLoader, path: &str) -> Option<H4MarkerLight> {
+pub fn read_marker_light(reader: &TagLoader, path: &str) -> Option<H4MarkerLight> {
     read_light_tag(reader, path).map(|tag| H4MarkerLight(Arc::new(tag)))
 }
 
@@ -671,7 +671,7 @@ impl H4LitLight {
 /// each name, first-person-only lights left out of a third-person view.
 /// `lone_weapon` is a weapon opened on its own.
 pub fn read_h4_lights(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],
@@ -718,7 +718,7 @@ pub fn read_h4_lights(
     )
 }
 
-pub fn read_cheap_light(reader: &dyn TagLoader, path: &str) -> Option<H4CheapLight> {
+pub fn read_cheap_light(reader: &TagLoader, path: &str) -> Option<H4CheapLight> {
     let tag = reader.load(path, "cheap_light", *b"gldf").ok()?;
     let root = tag.root();
     let function = |name: &str| {

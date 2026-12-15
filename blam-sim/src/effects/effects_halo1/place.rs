@@ -80,7 +80,7 @@ impl crate::objects::object_functions::object_functions_halo1::ReadsOutputs for 
 
 /// The effects among `object`'s attachments.
 pub fn read_ce_effects(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &CeObjectMarkers,
@@ -134,7 +134,7 @@ pub fn locate(def: &CeEffectDef, markers: &CeObjectMarkers) -> Vec<Vec<CeLocatio
 /// makes them with `effect_new_from_object` on the object's markers: not
 /// looping, white, and deleted once their events have run.
 pub fn read_ce_event_effects(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &CeObjectMarkers,

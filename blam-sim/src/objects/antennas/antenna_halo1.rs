@@ -125,7 +125,7 @@ impl CeAntenna {
     }
 }
 
-pub fn read_antenna(reader: &dyn TagLoader, path: &str, markers: &CeObjectMarkers) -> Option<CeAntenna> {
+pub fn read_antenna(reader: &TagLoader, path: &str, markers: &CeObjectMarkers) -> Option<CeAntenna> {
     let tag = reader.load(path, "antenna", *b"ant!").ok()?;
     let root = tag.root();
     let name = root
@@ -199,7 +199,7 @@ pub fn read_antenna(reader: &dyn TagLoader, path: &str, markers: &CeObjectMarker
 
 /// The antennas among `object`'s widgets.
 pub fn read_ce_antennas(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     markers: &CeObjectMarkers,
 ) -> Vec<CeAntenna> {

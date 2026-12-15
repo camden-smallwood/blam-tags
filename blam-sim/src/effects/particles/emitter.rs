@@ -57,7 +57,7 @@ pub struct CustomPoint {
 }
 
 /// A `particle_emitter_custom_points`.
-fn read_custom_points(reader: &dyn TagLoader, emitter: TagStruct<'_>) -> Vec<CustomPoint> {
+fn read_custom_points(reader: &TagLoader, emitter: TagStruct<'_>) -> Vec<CustomPoint> {
     let path = emitter
         .read_tag_ref_path("custom shape")
         .filter(|path| !path.is_empty());
@@ -324,7 +324,7 @@ pub fn h3_emitter_bounding_radius(emitter: TagStruct<'_>, particle_radius: f32) 
 /// sets when `Model`'s first mesh has a vertex buffer, 0x1405C2810) the
 /// largest magnitude of its `compression info[0]` position bounds
 /// (0x1405C2760).
-pub fn h3_particle_radius(reader: &dyn TagLoader, particle: &str) -> f32 {
+pub fn h3_particle_radius(reader: &TagLoader, particle: &str) -> f32 {
     let quad = std::f32::consts::FRAC_1_SQRT_2;
     let Ok(tag) = reader.load(particle, "particle", *b"prt3") else { return quad };
     let Some(model) = tag.root().read_tag_ref_path("Model").filter(|model| !model.is_empty()) else { return quad };
@@ -428,7 +428,7 @@ pub type EmitterTermsReader =
 /// A Halo 3 or ODST emitter's `physics` movement, when its flags name one:
 /// gravity is parameter 0, air friction 1 and rotational friction 2.
 fn read_physics(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     emitter: TagStruct<'_>,
     flagged: impl Fn(&str) -> bool,
     seeds: &mut SeedAllocator,
@@ -446,7 +446,7 @@ fn read_physics(
 
 /// A Halo 2 `particle_physics`' physics movement, its own or its template's.
 pub fn read_movement(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     movement: TagStruct<'_>,
     seeds: &mut SeedAllocator,
 ) -> Option<ParticlePhysics> {
@@ -517,7 +517,7 @@ pub fn emitter_seed_order(later_postprocess: bool) -> [usize; 18] {
 /// A Halo 3, ODST or Reach emitter of `look`'s particles; `system_flagged`
 /// reads its system's flags.
 pub fn read_emitter(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     emitter: TagStruct<'_>,
     system_flagged: impl Fn(&str) -> bool,
     look: &ParticleLook,

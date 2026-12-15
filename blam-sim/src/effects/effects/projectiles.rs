@@ -353,7 +353,7 @@ pub fn part_velocity(part: TagStruct<'_>, frame: &MarkerFrame, motion: &Projecti
 /// The projectile parts of an object's attached effects, one at each marker
 /// of a location.
 pub fn read_projectile_parts(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &blam_tags::TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],

@@ -231,7 +231,7 @@ impl FlareImages {
     /// asking; none when it won't decode (asked again next time).
     pub fn slot(
         &mut self,
-        reader: &dyn crate::tag_files::tag_loader::TagLoader,
+        reader: &crate::tag_files::tag_loader::TagLoader,
         bitmap: &str,
         index: usize,
     ) -> Option<usize> {

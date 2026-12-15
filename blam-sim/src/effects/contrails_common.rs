@@ -53,7 +53,7 @@ pub fn scaled_by(value: f32, scaled: bool, scale: f32) -> f32 {
 /// A contrail's `bitmap`: each of its sequences as first image and count,
 /// and every image, by index. Nothing for no bitmap or one that will not load.
 pub fn contrail_frames(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     root: TagStruct<'_>,
 ) -> (Vec<[usize; 2]>, Vec<Option<Arc<Image>>>) {
     let Some(path) = root

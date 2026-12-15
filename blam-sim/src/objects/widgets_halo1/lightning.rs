@@ -79,7 +79,7 @@ pub struct CeLightningQuad {
 }
 
 pub fn read_lightning(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
     owner: u8,
     markers: &CeObjectMarkers,
@@ -163,7 +163,7 @@ pub fn read_lightning(
 
 /// The lightning among `object`'s widgets.
 pub fn read_ce_lightning(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &CeObjectMarkers,

@@ -206,7 +206,7 @@ pub fn rotation_function(root: TagStruct<'_>) -> CoronaRotation {
 }
 
 pub fn read_h3_flare(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
 ) -> Option<Gen3Flare> {
     let tag = reader.load(path, "lens_flare", *b"lens").ok()?;
@@ -297,7 +297,7 @@ pub fn read_h3_flare(
 
 /// An object's attached `lens_flare`s, at every marker of each name.
 pub fn read_h3_flares(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],

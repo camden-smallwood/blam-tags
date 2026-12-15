@@ -127,7 +127,7 @@ pub struct ReadLight {
 /// light, whether it lights the model on the sphere path, and its flare. `None`
 /// for a light the game makes nothing of in a third person view.
 pub fn read_h2_light(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
 ) -> Option<ReadLight> {
     let tag = reader.load(path, "light", *b"ligh").ok()?;
@@ -216,7 +216,7 @@ pub fn read_h2_light(
 /// The shape `sub_8EB100` and `sub_8E84F0` read from a frustum `light`, with
 /// tool's postprocess applied. A shadow's pass needs a map of the level from
 /// the light, which a preview has none of, so it lights without one.
-pub fn read_h2_frustum(reader: &dyn TagLoader, root: TagStruct<'_>) -> Option<H2Frustum> {
+pub fn read_h2_frustum(reader: &TagLoader, root: TagStruct<'_>) -> Option<H2Frustum> {
     let is =
         |field: &str, option: &str| root.field(field).is_some_and(|field| field.enum_is(option));
     // Orthogonal lights assert in `sub_946960`, so these are the frustums;

@@ -183,7 +183,7 @@ pub fn effect_size_scale(effect: TagStruct<'_>) -> f32 {
 /// scale ([`effect_size_scale`]): `c_particle_system::GetSizeScale` (X
 /// 0x834ED3A8) multiplies it by the system's own `size scale`.
 pub fn read_system_parts(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     system: TagStruct<'_>,
     effect_size: f32,
 ) -> Option<ParticleSystemParts> {
@@ -288,7 +288,7 @@ impl ParticleSystemParts {
     /// every system the event makes, which `event_create_particle_system`
     /// sets as the system's die-when-orphaned (`effects.cpp:4720`).
     /// Only where the game's rules say so ([`ParticleRules::orphan_flags`]).
-    pub fn dying_with(mut self, reader: &dyn TagLoader, event: TagStruct<'_>) -> Self {
+    pub fn dying_with(mut self, reader: &TagLoader, event: TagStruct<'_>) -> Self {
         if reader.rules().particles.orphan_flags {
             self.die_with_effect |= has_flag_labelled(event, "flags", &EVENT_DIE_WITH_EFFECT);
         }
@@ -301,7 +301,7 @@ pub const EVENT_DIE_WITH_EFFECT: [&str; 2] = ["particles die when effect ends", 
 
 /// The systems of the effects a look's particles start, and their events.
 fn read_attached_parts(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     look: &ParticleLook,
 ) -> Vec<(
     ParticleTrigger,
@@ -534,7 +534,7 @@ fn world_oriented_place(
 
 /// The systems of an object's attached effects, one at each marker of a location.
 pub fn read_particles(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],

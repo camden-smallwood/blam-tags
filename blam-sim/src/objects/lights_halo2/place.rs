@@ -103,7 +103,7 @@ pub struct H2LightsFound {
 /// What a light puts on the object: a sphere's light, a frustum's gel pass,
 /// and the flare `light_submit_lens_flares` submits for it.
 pub fn place_h2_light(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
     owner: u8,
     at: H2LightPlace,
@@ -172,7 +172,7 @@ pub fn place_h2_light(
 /// of their location: scale 1, tinted by the effect's color (its object's
 /// change color, or white).
 pub fn read_h2_flares(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],

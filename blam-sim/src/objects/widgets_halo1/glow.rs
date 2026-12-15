@@ -150,7 +150,7 @@ pub fn glow_sprite(
 }
 
 pub fn read_glow(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
     owner: u8,
     markers: &CeObjectMarkers,
@@ -275,7 +275,7 @@ pub fn read_glow(
 
 /// The glows among `object`'s widgets.
 pub fn read_ce_glows(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &CeObjectMarkers,

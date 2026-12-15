@@ -76,7 +76,7 @@ impl Gen3RippleAt {
 /// The ripple parts an object's attached effects run, one at each marker of
 /// a location.
 pub fn read_h3_ripples(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &blam_tags::TagFile,
     markers: &[RenderModelPreviewMarker],
     frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),

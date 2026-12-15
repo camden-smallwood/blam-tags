@@ -20,7 +20,7 @@ pub struct CeEffectLightDef {
 }
 
 pub fn read_effect_light(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
 ) -> Option<CeEffectLightDef> {
     let mut light = read_light_tag(reader, path)?;

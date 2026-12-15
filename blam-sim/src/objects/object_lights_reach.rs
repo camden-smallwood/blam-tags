@@ -73,7 +73,7 @@ pub struct ReachLightTag {
     pub destroy_after: f32,
 }
 
-pub fn read_light_tag(reader: &dyn TagLoader, path: &str) -> Option<ReachLightTag> {
+pub fn read_light_tag(reader: &TagLoader, path: &str) -> Option<ReachLightTag> {
     let tag = reader.load(path, "light", *b"ligh").ok()?;
     let root = tag.root();
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
@@ -326,7 +326,7 @@ impl ReachLight {
     /// `ligh` case (the 360's 0x82EB4FB8) makes it with
     /// `light_new_unattached` (0x82B73578) at the part's place, its forward
     /// and up the part's.
-    pub fn effect_light(reader: &dyn TagLoader, path: &str, place: &MarkerFrame) -> Option<Self> {
+    pub fn effect_light(reader: &TagLoader, path: &str, place: &MarkerFrame) -> Option<Self> {
         let tag = read_light_tag(reader, path)?;
         Some(Self {
             object: 0,
@@ -531,7 +531,7 @@ impl ReachLitLight {
 /// name (`light_new_attached`), first-person-only lights left out of a third
 /// person view.
 pub fn read_reach_lights(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],
@@ -576,7 +576,7 @@ pub fn read_reach_lights(
     )
 }
 
-pub fn read_cheap_light(reader: &dyn TagLoader, path: &str) -> Option<CheapLight> {
+pub fn read_cheap_light(reader: &TagLoader, path: &str) -> Option<CheapLight> {
     let tag = reader.load(path, "cheap_light", *b"gldf").ok()?;
     let root = tag.root();
     let function = |name: &str| {

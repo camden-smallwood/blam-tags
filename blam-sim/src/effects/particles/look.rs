@@ -114,7 +114,7 @@ pub trait ParticleMaterial: std::fmt::Debug + Send + Sync {
 /// its model's strip.
 pub type ParticleMaterialReader =
     fn(
-        &dyn crate::tag_files::tag_loader::TagLoader,
+        &crate::tag_files::tag_loader::TagLoader,
         TagStruct<'_>,
         Option<&blam_tags::ParticleModelStrip>,
     ) -> Result<Arc<dyn ParticleMaterial>, String>;
@@ -269,7 +269,7 @@ pub fn sprite_corner(
 /// `postprocess_frame_animation`: the quad from the first sequence's sprite at
 /// the starting frame, and the frames from `first + 1`'s, manual ones first.
 fn read_frames(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     shader: TagStruct<'_>,
     first: usize,
     offset: [f32; 2],
@@ -354,7 +354,7 @@ pub fn plate_aspect(plate: &BitmapDefinition) -> f32 {
 
 /// A `particle_model`'s meshes, each a triangle list, or why there are none.
 fn read_particle_mesh(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
 ) -> Result<Vec<Vec<blam_tags::ParticleVertex>>, String> {
     let tag = reader
@@ -379,7 +379,7 @@ fn read_particle_mesh(
     Ok(meshes)
 }
 
-pub fn read_look(reader: &dyn TagLoader, path: &str) -> Option<ParticleLook> {
+pub fn read_look(reader: &TagLoader, path: &str) -> Option<ParticleLook> {
     let tag = reader.load(path, "particle", *b"prt3").ok()?;
     let root = tag.root();
     // A model that will not read draws the particle as quads, said in the

@@ -269,7 +269,7 @@ pub fn leaf_plate_sprites(bitmap: &TagFile) -> Vec<(i16, [f32; 4])> {
 /// What an object's `leaf_system`s come to: at their marker, or the middle of
 /// the object as `object_get_bounding_sphere` has it.
 pub fn read_h3_leaves(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     markers: &[RenderModelPreviewMarker],
     middle: [f32; 3],

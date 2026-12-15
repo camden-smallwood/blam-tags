@@ -86,7 +86,7 @@ pub fn sequence_first_image(bitmap: &TagFile, sequence: usize) -> usize {
 }
 
 pub fn read_light_volume(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
     owner: u8,
     markers: &CeObjectMarkers,
@@ -145,7 +145,7 @@ pub fn read_light_volume(
 
 /// The light volumes among `object`'s widgets.
 pub fn read_ce_light_volumes(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &CeObjectMarkers,

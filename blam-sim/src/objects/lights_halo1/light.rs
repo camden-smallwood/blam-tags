@@ -394,7 +394,7 @@ impl crate::objects::object_functions::object_functions_halo1::ReadsOutputs for 
 /// origin when no marker is found), and `lights_preprocess_scene` draws its
 /// lens flare at every marker found, up to 8, none when none is.
 pub fn read_ce_lights(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &CeObjectMarkers,

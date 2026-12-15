@@ -66,7 +66,7 @@ pub struct CeSecondaryDraw {
 
 /// An effect shader's `bitmap` and how it is laid, by the field's name.
 pub fn read_secondary_map(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     holder: TagStruct<'_>,
     bitmap_field: &str,
 ) -> Option<Arc<CeSecondaryMap>> {
@@ -111,7 +111,7 @@ pub struct CeSpriteSheet {
 }
 
 pub fn read_sprite_sheet(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     bitmap_path: &str,
 ) -> Option<CeSpriteSheet> {
     let bitmap = reader.load(bitmap_path, "bitmap", *b"bitm").ok()?;

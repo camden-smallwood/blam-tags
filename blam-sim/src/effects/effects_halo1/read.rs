@@ -178,7 +178,7 @@ pub struct CeEffectCache {
 impl CeEffectCache {
     pub fn effect(
         &mut self,
-        reader: &dyn TagLoader,
+        reader: &TagLoader,
         path: &str,
     ) -> Option<Arc<CeEffectDef>> {
         if let Some(known) = self.effects.get(path) {
@@ -193,7 +193,7 @@ impl CeEffectCache {
     /// The particle system at `path`, read once.
     pub fn system(
         &mut self,
-        reader: &dyn TagLoader,
+        reader: &TagLoader,
         path: &str,
     ) -> Option<Arc<CePctlDef>> {
         self.systems
@@ -244,7 +244,7 @@ pub fn final_frame_step(once_per_frame: bool, rate_upper_raw: f32) -> f32 {
 }
 
 pub fn read_particle_def(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
     cache: &mut CeEffectCache,
 ) -> Option<CeParticleDef> {
@@ -489,7 +489,7 @@ pub fn direction_of(holder: TagStruct<'_>, name: &str) -> [f32; 3] {
 
 /// A particle's effect reference, where it names an effect.
 pub fn spawned_effect(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     root: TagStruct<'_>,
     name: &str,
     cache: &mut CeEffectCache,
@@ -501,7 +501,7 @@ pub fn spawned_effect(
 }
 
 pub fn read_effect_def(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
     cache: &mut CeEffectCache,
 ) -> Option<CeEffectDef> {

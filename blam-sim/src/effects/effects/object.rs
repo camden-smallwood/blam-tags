@@ -243,7 +243,7 @@ pub fn axes_of_vector(forward: [f32; 3]) -> [[f32; 3]; 3] {
 
 /// Every effect `object` and its `.model` name, attachments first.
 pub fn object_effects(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
 ) -> Vec<ObjectEffect> {
     let mut effects = Vec::new();

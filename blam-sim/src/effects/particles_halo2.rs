@@ -113,7 +113,7 @@ pub fn h2_particle_pass(template: &str) -> Option<(ParticleAlbedo, Gen3Blend, bo
 
 /// A Halo 2 system's look and emitters, for the particle reader's table.
 pub fn read_h2_system_parts(
-    reader: &dyn crate::tag_files::tag_loader::TagLoader,
+    reader: &crate::tag_files::tag_loader::TagLoader,
     system: TagStruct<'_>,
     path: &str,
 ) -> Option<(Arc<ParticleLook>, Vec<Arc<Emitter>>)> {
@@ -144,7 +144,7 @@ pub fn h2_baked_lod_of(
 /// A Halo 2 `.particle`, and the two properties of a quad that Halo 3 moved to
 /// its emitters.
 pub fn read_h2_look(
-    reader: &dyn crate::tag_files::tag_loader::TagLoader,
+    reader: &crate::tag_files::tag_loader::TagLoader,
     path: &str,
 ) -> Option<(ParticleLook, ParticleProperty, ParticleProperty)> {
     let tag = reader.load(path, "particle", *b"prt3").ok()?;
@@ -285,7 +285,7 @@ pub fn read_h2_look(
 /// A Halo 2 emitter: Halo 3's without what it added, its rates in ticks and
 /// degrees, and `size` and `rotation` scaled by the `.particle`'s.
 pub fn read_h2_emitter(
-    reader: &dyn crate::tag_files::tag_loader::TagLoader,
+    reader: &crate::tag_files::tag_loader::TagLoader,
     emitter: TagStruct<'_>,
     scale: ParticleProperty,
     rotation: ParticleProperty,

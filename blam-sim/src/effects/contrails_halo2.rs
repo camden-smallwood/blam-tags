@@ -182,7 +182,7 @@ impl ContrailShape {
     }
 }
 
-pub fn read_state(reader: &dyn TagLoader, state: TagStruct<'_>) -> Option<PointState> {
+pub fn read_state(reader: &TagLoader, state: TagStruct<'_>) -> Option<PointState> {
     let duration = state.read_real_bounds("duration");
     let transition = state.read_real_bounds("transition duration");
     let color = |name: &str| match state.field(name).and_then(|field| field.value()) {
@@ -229,7 +229,7 @@ pub fn blend_named(name: &str) -> Gen3Blend {
 }
 
 /// The contrail `path` names, if it has the two states a ribbon needs.
-pub fn read_contrail(reader: &dyn TagLoader, path: &str) -> Option<H2ContrailDef> {
+pub fn read_contrail(reader: &TagLoader, path: &str) -> Option<H2ContrailDef> {
     let tag = reader.load(path, "contrail", *b"cont").ok()?;
     let root = tag.root();
     let states: Vec<PointState> = elements(root, "point states")
@@ -279,7 +279,7 @@ pub fn read_contrail(reader: &dyn TagLoader, path: &str) -> Option<H2ContrailDef
 /// `object_attachment`s of group `cont`, at up to four markers of their
 /// name (`contrail_new`), or the object's origin for no name.
 pub fn read_h2_contrails(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &[RenderModelPreviewMarker],

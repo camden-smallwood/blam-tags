@@ -199,7 +199,7 @@ pub fn constants_of(holder: TagStruct<'_>) -> [f32; 3] {
     })
 }
 
-pub fn read_physics(reader: &dyn TagLoader, holder: TagStruct<'_>) -> Option<PointPhysics> {
+pub fn read_physics(reader: &TagLoader, holder: TagStruct<'_>) -> Option<PointPhysics> {
     let path = holder
         .read_tag_ref_path("point physics")
         .filter(|path| !path.is_empty())?;
@@ -208,7 +208,7 @@ pub fn read_physics(reader: &dyn TagLoader, holder: TagStruct<'_>) -> Option<Poi
 }
 
 pub fn read_pctl_def(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     path: &str,
 ) -> Option<CePctlDef> {
     let tag = reader.load(path, "particle_system", *b"pctl").ok()?;
@@ -311,7 +311,7 @@ pub fn read_pctl_def(
 
 /// The particle systems among the object's attachments.
 pub fn read_ce_particle_systems(
-    reader: &dyn TagLoader,
+    reader: &TagLoader,
     object: &TagFile,
     owner: u8,
     markers: &CeObjectMarkers,
