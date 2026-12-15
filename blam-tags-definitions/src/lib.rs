@@ -13,6 +13,7 @@
 //! let (weapon, report) = WeaponDefinition::decode_root(tag.root(), GameId::Halo3);
 //! ```
 
+pub mod new_procs;
 pub mod postprocess;
 pub mod runtime;
 pub mod upgrades;

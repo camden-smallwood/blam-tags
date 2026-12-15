@@ -17,6 +17,8 @@ blam-tags-model = { path = "../blam-tags-model" }
 serde_json = "1"
 
 [dev-dependencies]
+# Kit gating and the in-repo definitions (`test_kits`) for the new-proc tests.
+blam-tags-core = { path = "../blam-tags-core", features = ["test-kits"] }
 serde_json = "1"
 
 [lints]

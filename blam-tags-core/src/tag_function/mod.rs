@@ -294,6 +294,7 @@ pub use tables::{periodic_function_evaluate, transition_function_evaluate};
 
 pub mod curve;
 pub mod editor;
+pub mod editing_halo2;
 pub mod h2;
 pub use h2::{H2Function, H2FunctionError};
 

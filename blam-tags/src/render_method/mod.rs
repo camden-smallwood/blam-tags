@@ -50,6 +50,8 @@ mod bake;
 mod cbuffer;
 pub(crate) use cbuffer::baked_time_period;
 mod choices;
+pub mod editing;
+pub mod editing_halo2;
 #[cfg(test)]
 mod fixtures;
 mod reference;

@@ -93,6 +93,7 @@ pub mod monolithic;
 pub mod render_import;
 pub mod render_method;
 pub mod material;
+pub mod models;
 pub mod weld;
 mod tag_writer;
 
