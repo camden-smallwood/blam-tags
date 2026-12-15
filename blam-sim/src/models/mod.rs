@@ -2,6 +2,7 @@
 //! model's products: its geometry, materials, levels of detail and stand-ins.
 pub mod render_model_markers;
 #[allow(clippy::module_inception)]
+pub mod imposter_models_reach;
 pub mod models;
 pub mod model_definitions;
 pub mod render_model_definitions_dx9;
