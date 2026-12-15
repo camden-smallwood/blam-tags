@@ -447,6 +447,18 @@ pub fn camera_view_frame(camera: &OrbitProjection) -> ViewFrame {
     }
 }
 
+/// The world-space frame of `view`, as [`camera_view_frame`] gives the object
+/// view's: the eye, the forward axis, right (the view's first row) and up
+/// (right × forward), each unit length. Both the level's free camera (rows
+/// right, up, back) and the object view's (right, forward, up) agree.
+pub fn view_frame_of(view: &View) -> ViewFrame {
+    let m = &view.view;
+    let right = normalize([m[0][0], m[1][0], m[2][0]]);
+    let forward = normalize(view.forward);
+    let up = normalize(cross(right, forward));
+    ViewFrame { eye: view.position, forward, right, up }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::render::render_view::PartFollow;

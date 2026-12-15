@@ -1016,3 +1016,82 @@ pub fn add_screen_shader_materials(preview: &mut crate::models::models::LoadedRe
         rebuilt.push((key, Arc::clone(&effect.definitions)));
     }
 }
+
+// ---------------------------------------------------------------------------
+// A level's screen effects (Halo 3's, which Reach's and Halo 4's level
+// screens build on): every placed object's, sampled from the view each frame
+// over the scenario's global one (`screen_effect_sample`).
+
+use std::sync::{Mutex, PoisonError};
+
+use crate::render::camera_fx_settings::{CameraFxValues, ScreenFx};
+use crate::render::render_view::View;
+use crate::render::render_view::view_frame_of;
+
+/// One placed object's screen effects, in the world.
+pub struct LevelScreenPlacement {
+    pub effects: Vec<Gen3ScreenEffectAt>,
+    /// The object's function values (its own, owner 0).
+    pub values: Option<Arc<FunctionValues>>,
+}
+
+impl LevelScreenPlacement {
+    /// `effects` of an object `to_world` places, read in its space.
+    pub fn new(effects: &[Gen3ScreenEffectAt], to_world: &[f32; 12], values: Option<Arc<FunctionValues>>) -> Self {
+        Self { effects: effects.iter().map(|effect| effect.placed_in_world(to_world)).collect(), values }
+    }
+}
+
+/// A level's screen effects (module doc).
+pub struct Halo3LevelScreen {
+    /// The scenario's global screen effect, which every view starts from.
+    pub global: Option<Gen3ScreenSettings>,
+    pub placements: Vec<LevelScreenPlacement>,
+    /// Each placement's onsets, kept across views.
+    onsets: Mutex<Vec<EffectOnsets>>,
+}
+
+impl Halo3LevelScreen {
+    /// None when no placement has any and the scenario names no global one.
+    pub fn new(placements: Vec<LevelScreenPlacement>, global: Option<Gen3ScreenSettings>) -> Option<Self> {
+        let placements: Vec<_> = placements.into_iter().filter(|placement| !placement.effects.is_empty()).collect();
+        if placements.is_empty() && global.is_none() {
+            return None;
+        }
+        let onsets = Mutex::new(vec![EffectOnsets::default(); placements.len()]);
+        Some(Self { global, placements, onsets })
+    }
+
+    /// `placements` with the global screen effect of the scenario at
+    /// `scenario` (its path) read through `reader`.
+    pub fn read(placements: Vec<LevelScreenPlacement>, reader: &TagLoader, scenario: &str) -> Option<Self> {
+        let global = reader
+            .load(scenario, "scenario", *b"scnr")
+            .ok()
+            .and_then(|tag| read_global_screen_effect(reader, tag.root()));
+        Self::new(placements, global)
+    }
+
+    /// How many effects it holds.
+    pub fn len(&self) -> usize {
+        self.placements.iter().map(|placement| placement.effects.len()).sum()
+    }
+
+    /// `screen_effect_sample` from `view` at the level's clock `time`.
+    pub fn sample(&self, view: &View, time: f32) -> Gen3ScreenSettings {
+        let world = view_frame_of(view);
+        let mut onsets = self.onsets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut settings = self.global.unwrap_or_default();
+        for (placement, onsets) in self.placements.iter().zip(onsets.iter_mut()) {
+            let values = |object: u8| placement.values.as_deref().filter(|_| object == 0);
+            let (sampled, _) = gen3_screen_settings(&placement.effects, values, onsets, None, &world, time);
+            settings.merge(&sampled);
+        }
+        settings
+    }
+
+    /// `values` with what `view` sees of them at `time` ([`ScreenFx`]).
+    pub fn apply(&self, values: CameraFxValues, view: &View, time: f32) -> CameraFxValues {
+        CameraFxValues { screen: ScreenFx::from_settings(&self.sample(view, time)), ..values }
+    }
+}
