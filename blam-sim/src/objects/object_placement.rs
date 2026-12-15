@@ -279,7 +279,7 @@ fn try_create(
     if let Some(n) = p.name {
         names.insert(n, bsps);
     }
-    created.push(CreatedObject { placement: i as u32, bsps, device_position: device_position(m, p) });
+    created.push(CreatedObject { placement: i as u32, bsps, device_position: crate::devices::devices::device_position(m, p) });
 }
 
 /// Halo CE: created whatever its flags and BSP; it belongs to the active BSP
@@ -490,18 +490,6 @@ pub fn allowed_by_game_mode(family: LevelFamily, p: &Placement, f: &GameModeFilt
         return false;
     }
     true
-}
-
-fn device_position(m: &ScenarioModel, p: &Placement) -> Option<f32> {
-    if !p.kind.is_device() {
-        return None;
-    }
-    let d = p.device.as_ref()?;
-    Some(match d.position_group.and_then(|g| m.device_groups.get(g as usize)) {
-        Some(g) => g.initial_value,
-        None if d.initially_open => 1.0,
-        None => 0.0,
-    })
 }
 
 /// `object_placement_attach` for the BSPs in `mask` as they load, the tools'
