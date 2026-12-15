@@ -6,6 +6,8 @@
 
 pub mod shader_sources;
 pub mod shader_compiler_gen3;
+pub mod shader_compile_gen3;
+pub mod shader_prewarm_gen3;
 pub mod shader_define_gen3;
 pub mod shader_include_gen3;
 pub mod material_shader_halo4;

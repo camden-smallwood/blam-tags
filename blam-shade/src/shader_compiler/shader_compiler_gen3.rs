@@ -46,21 +46,6 @@ pub const VERTEX_TYPES: [(&str, &str); 5] = [
     ("s_flat_rigid_vertex", "deform_flat_rigid"),
 ];
 
-/// tool's name for an entry point, where the tag's enum spells it for people.
-pub fn entry_name(dialect: RenderMethodDialect, option: &str) -> &str {
-    match (dialect, option) {
-        (_, "vertex color lighting") => "static_per_vertex_color",
-        (_, "water tessellation") => "water_tessellation",
-        (_, "water shading") => "water_shading",
-        // Reach tool's `entry_point` table, `off_14290E110`.
-        (RenderMethodDialect::Reach, "imposter_static_lighting_sh") => "imposter_static_sh",
-        (RenderMethodDialect::Reach, "imposter_static_lighting_prt_ambient") => {
-            "imposter_static_prt_ambient"
-        }
-        (_, other) => other,
-    }
-}
-
 /// The function each stage compiles. Some entry points share one. Reach's
 /// are tool's `off_14290DCC0` (vertex) and `off_14290DBD0` (pixel).
 pub fn entry_functions(dialect: RenderMethodDialect, entry: &str) -> (String, String) {

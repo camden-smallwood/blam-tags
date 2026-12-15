@@ -2,6 +2,7 @@
 //! host reads them and hands over the text (Baboon's tag reader today, the
 //! renderer's later).
 
+use blam_tags::render_method::definition_gen3::Gen3Definition;
 use std::path::PathBuf;
 
 /// A kit's shader source, read by the host.
@@ -15,6 +16,11 @@ pub trait ShaderSources {
     /// files`): each `shader path` and its `shader data` (empty when the
     /// data is missing), in the tag's order, skipping any with no path; the
     /// read's error when the tag cannot be read.
+    /// The Halo 3 or Reach `render_method_definition` at `path` (a tag path
+    /// without its extension), read with
+    /// [`Gen3Definition::read`]; `None` when there is no such tag.
+    fn render_method_definition(&self, path: &str) -> Option<Gen3Definition>;
+
     fn material_shader_files(&self, path: &str) -> Result<Vec<(String, Vec<u8>)>, String>;
 
     /// The loose kit's tags folder, which keys the load's program memo and
