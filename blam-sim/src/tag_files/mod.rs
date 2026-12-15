@@ -26,6 +26,7 @@ use blam_tags::game::GameId;
 use blam_tags::tag_files::tag_group_layout::TagLayout;
 use blam_tags_definitions::postprocess::{PostprocessReport, postprocess_group};
 use blam_tags_definitions::runtime::{DecodeContext, DecodeReport, Path as FieldPath, TagGroupValue, TagReference, TagStructDecode};
+use blam_tags::tag_files::tag_group_table::TagGroupTable;
 
 /// A tag decoded through its group's type.
 #[derive(Debug)]
@@ -181,22 +182,9 @@ pub struct TagCache {
     provider: Box<dyn TagProvider>,
     /// The folder holding each game's `definitions/<game>/`.
     definitions: PathBuf,
-    /// Group tag (`weap`) → group name (`weapon`).
-    group_names: HashMap<String, String>,
+    /// The game's groups: a reference's group tag (`weap`) to its name (`weapon`).
+    groups: std::sync::Arc<TagGroupTable>,
     loaded: HashMap<(String, String), Result<Rc<LoadedTag>, TagLoadError>>,
-}
-
-/// The game's group tags by name, from its definitions' `_meta.json`.
-fn read_group_names(game: GameId, definitions: &Path) -> Result<HashMap<String, String>, String> {
-    let meta_path = definitions.join(game.as_str()).join("_meta.json");
-    let meta: serde_json::Value = std::fs::read(&meta_path)
-        .map_err(|e| format!("{}: {e}", meta_path.display()))
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", meta_path.display())))?;
-    Ok(meta
-        .get("tag_index")
-        .and_then(|v| v.as_object())
-        .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
-        .unwrap_or_default())
 }
 
 impl TagCache {
@@ -204,9 +192,12 @@ impl TagCache {
     /// holding each game's `definitions/<game>/`.
     pub fn new(game: GameId, tags: impl Into<PathBuf>, definitions: impl Into<PathBuf>) -> Result<TagCache, String> {
         let definitions = definitions.into();
-        let group_names = read_group_names(game, &definitions)?;
+        let groups = TagGroupTable::for_definitions(&definitions, game);
+        if groups.groups().next().is_none() {
+            return Err(format!("{}: no tag groups for {}", definitions.display(), game.as_str()));
+        }
         let provider = Box::new(KitFolder::new(game, tags, definitions.clone()));
-        Ok(TagCache { game, provider, definitions, group_names, loaded: HashMap::new() })
+        Ok(TagCache { game, provider, definitions, groups, loaded: HashMap::new() })
     }
 
     /// Tags read through `provider`, with `definitions` (the folder holding
@@ -215,8 +206,8 @@ impl TagCache {
     /// reported unknown by [`Self::get`]; [`Self::load`] still works by name.
     pub fn with_provider(provider: Box<dyn TagProvider>, definitions: PathBuf) -> Self {
         let game = provider.game();
-        let group_names = read_group_names(game, &definitions).unwrap_or_default();
-        TagCache { game, provider, definitions, group_names, loaded: HashMap::new() }
+        let groups = TagGroupTable::for_definitions(&definitions, game);
+        TagCache { game, provider, definitions, groups, loaded: HashMap::new() }
     }
 
     pub fn game(&self) -> GameId {
@@ -234,9 +225,8 @@ impl TagCache {
         if reference.path.is_empty() {
             return None;
         }
-        let tag = format_group_tag(group);
-        let Some(name) = self.group_names.get(&tag).cloned() else {
-            return Some(Err(TagLoadError::UnknownGroup(tag)));
+        let Some(name) = self.groups.name(group).map(str::to_owned) else {
+            return Some(Err(TagLoadError::UnknownGroup(format_group_tag(group))));
         };
         Some(self.load(&name, &reference.path))
     }
