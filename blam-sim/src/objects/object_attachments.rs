@@ -287,26 +287,7 @@ macro_rules! attached {
 }
 pub use crate::attached;
 
-#[cfg(test)]
-mod tests {
-    use crate::objects::object_attachments::MemoByPath;
 
-    /// A tag attached at several markers reads once, and another path reads
-    /// on its own (WP17a-22).
-    #[test]
-    fn a_path_asked_for_again_is_not_read_again() {
-        let mut memo = MemoByPath::default();
-        let mut reads = Vec::new();
-        for path in ["objects\\light\\a", "objects\\light\\a", "objects\\light\\b"] {
-            let read = memo.get_or_read(path, |path| {
-                reads.push(path.to_owned());
-                Some(path.len())
-            });
-            assert_eq!(read, Some(path.len()));
-        }
-        assert_eq!(reads, ["objects\\light\\a", "objects\\light\\b"]);
-    }
-}
 
 // What the gen3 games' attached-feature readers share: the skeleton every one
 // opens with and the effect reads Halo 3, ODST and Reach make alike (Halo 4
@@ -452,4 +433,25 @@ where
     preview.gen3.flares.extend(cx.named(flares));
     preview.gen3.flares.extend(crate::objects::object_lights_halo3::light_flares(&lights));
     preview.h3.lights.extend(lights);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::objects::object_attachments::MemoByPath;
+
+    /// A tag attached at several markers reads once, and another path reads
+    /// on its own (WP17a-22).
+    #[test]
+    fn a_path_asked_for_again_is_not_read_again() {
+        let mut memo = MemoByPath::default();
+        let mut reads = Vec::new();
+        for path in ["objects\\light\\a", "objects\\light\\a", "objects\\light\\b"] {
+            let read = memo.get_or_read(path, |path| {
+                reads.push(path.to_owned());
+                Some(path.len())
+            });
+            assert_eq!(read, Some(path.len()));
+        }
+        assert_eq!(reads, ["objects\\light\\a", "objects\\light\\b"]);
+    }
 }

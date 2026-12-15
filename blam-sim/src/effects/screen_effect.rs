@@ -1077,6 +1077,11 @@ impl Halo3LevelScreen {
         self.placements.iter().map(|placement| placement.effects.len()).sum()
     }
 
+    /// Whether it holds no placed effect (the global one alone).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// `screen_effect_sample` from `view` at the level's clock `time`.
     pub fn sample(&self, view: &View, time: f32) -> Gen3ScreenSettings {
         let world = view_frame_of(view);
