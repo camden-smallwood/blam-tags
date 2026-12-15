@@ -18,19 +18,9 @@ use crate::interface::{
     Varying, WgpuInterface, sampler_binding, texture_binding,
 };
 
-/// How a pass's alpha test compares, as the game's shader defines name it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlphaCompare {
-    Greater,
-    Less,
-    NotEqual,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AlphaTest {
-    pub compare: AlphaCompare,
-    pub reference: f32,
-}
+/// The alpha test a pass folds in is a format type (blam-tags
+/// `render_method`).
+pub use blam_tags::render_method::{AlphaCompare, AlphaTest};
 
 use blam_tags::bitmap::SamplerKind;
 

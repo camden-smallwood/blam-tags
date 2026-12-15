@@ -10,3 +10,4 @@ pub mod render_method_options_halo1;
 pub mod render_method_definitions_halo2;
 pub mod render_method_query;
 pub mod render_method_types;
+pub mod render_state_dx9;

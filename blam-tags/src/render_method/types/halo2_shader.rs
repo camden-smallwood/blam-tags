@@ -1,4 +1,5 @@
-//! The classic Halo 2 shader's parameter type.
+//! The classic Halo 2 shader's parameter type, and the alpha test a pass
+//! folds in.
 
 /// What a classic Halo 2 shader parameter holds: the halo2_mcc `type` enum
 /// of `shader_parameter_block` (`shader`) and its `shader_template`
@@ -14,6 +15,23 @@ pub enum Halo2ShaderParameterType {
     #[strum(serialize = "value")]  Value  = 1,
     #[strum(serialize = "color")]  Color  = 2,
     #[strum(serialize = "switch")] Switch = 3,
+}
+
+/// How a pass's alpha test compares, as the game's shader defines name it
+/// (`ALPHA_TEST_GREATER`, `_LESS`, `_NOT_EQUAL`): Halo 2's template passes
+/// and Halo CE's effects both fold one in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaCompare {
+    Greater,
+    Less,
+    NotEqual,
+}
+
+/// A pass's alpha test: how it compares, and against what.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlphaTest {
+    pub compare: AlphaCompare,
+    pub reference: f32,
 }
 
 #[cfg(test)]

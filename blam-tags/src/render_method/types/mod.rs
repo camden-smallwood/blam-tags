@@ -13,7 +13,7 @@ mod enums;
 mod halo2_shader;
 mod parse;
 pub use enums::*;
-pub use halo2_shader::Halo2ShaderParameterType;
+pub use halo2_shader::{AlphaCompare, AlphaTest, Halo2ShaderParameterType};
 
 // =============================================================================
 // Errors
