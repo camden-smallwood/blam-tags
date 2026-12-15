@@ -514,7 +514,7 @@ impl CameraFxLayer {
 /// `choose_valid_parameter` over the levels in order (cluster, scenario,
 /// default): the first whose struct does not say `use default`, else the
 /// last level present (taken whatever its flag).
-fn choose<T: Copy>(levels: &[Option<&CameraFxLayer>], get: impl Fn(&CameraFxLayer) -> Param<T>) -> Option<Param<T>> {
+pub(crate) fn choose<T: Copy>(levels: &[Option<&CameraFxLayer>], get: impl Fn(&CameraFxLayer) -> Param<T>) -> Option<Param<T>> {
     let mut chosen = None;
     for layer in levels.iter().flatten() {
         let p = get(layer);

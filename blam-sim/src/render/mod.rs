@@ -44,3 +44,4 @@ pub mod render_error_report;
 pub mod lighting_interface;
 pub mod chocolate_mountain_definitions;
 pub mod chocolate_mountain_definitions_reach;
+pub mod camera_fx_settings_odst;
