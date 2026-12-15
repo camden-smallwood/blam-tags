@@ -1945,37 +1945,6 @@ const _: fn() = || {
     send::<ScenarioModel>();
 };
 
-#[cfg(test)]
-mod tests {
-    use blam_tags::game::GameId;
-    use blam_tags::test_kits::{definitions_root, kit_tags};
-
-    use super::*;
-    use crate::tag_files::BackendTags;
-
-    /// Halo CE loads a level as Sapien opens it: the parent's placements only.
-    /// The control merges a10's children (x10's `pelican_astral`, x20's
-    /// `halo` ring), which the tag build's merge would place in the level.
-    #[test]
-    fn halo1_level_leaves_child_scenarios_unmerged() {
-        let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
-        let k = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
-        let path = "levels\\a10\\a10";
-        let places = |m: &ScenarioModel, tag: &str| m.placements.iter().any(|p| p.definition.as_ref().is_some_and(|d| d.path == tag));
-        let (pelican, ring) = ("vehicles\\pelican\\pelican_astral", "scenery\\halo\\halo");
-
-        let level = scenario_load(&k, path).expect("a10");
-        assert!(level.merges.sources.is_empty(), "{:?}", level.merges.sources.iter().map(|s| &s.path).collect::<Vec<_>>());
-        assert!(level.placements.iter().all(|p| p.source == PlacementSource::Scenario));
-        assert!(!places(&level, pelican) && !places(&level, ring));
-
-        let merged = scenario_load_with(&k, path, true).expect("a10 merged");
-        assert_eq!(merged.merges.sources.len(), 4);
-        assert!(places(&merged, pelican) && places(&merged, ring));
-        assert_eq!(merged.placements.iter().filter(|p| p.source == PlacementSource::Scenario).count(), level.placements.len());
-    }
-}
-
 /// The scenario's `structure bsps` block as backslash reference paths, in tag
 /// order. Elements whose reference is empty stay in the list as `None` so the
 /// panel's indices line up with the tag's.
@@ -2035,4 +2004,35 @@ pub fn bsp_region_name(bsps: &[Option<String>], index: usize) -> String {
                 .is_some_and(|path| bsp_display_name(path).eq_ignore_ascii_case(&leaf))
     });
     if shared { reference.clone() } else { leaf }
+}
+
+#[cfg(test)]
+mod tests {
+    use blam_tags::game::GameId;
+    use blam_tags::test_kits::{definitions_root, kit_tags};
+
+    use super::*;
+    use crate::tag_files::BackendTags;
+
+    /// Halo CE loads a level as Sapien opens it: the parent's placements only.
+    /// The control merges a10's children (x10's `pelican_astral`, x20's
+    /// `halo` ring), which the tag build's merge would place in the level.
+    #[test]
+    fn halo1_level_leaves_child_scenarios_unmerged() {
+        let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
+        let k = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
+        let path = "levels\\a10\\a10";
+        let places = |m: &ScenarioModel, tag: &str| m.placements.iter().any(|p| p.definition.as_ref().is_some_and(|d| d.path == tag));
+        let (pelican, ring) = ("vehicles\\pelican\\pelican_astral", "scenery\\halo\\halo");
+
+        let level = scenario_load(&k, path).expect("a10");
+        assert!(level.merges.sources.is_empty(), "{:?}", level.merges.sources.iter().map(|s| &s.path).collect::<Vec<_>>());
+        assert!(level.placements.iter().all(|p| p.source == PlacementSource::Scenario));
+        assert!(!places(&level, pelican) && !places(&level, ring));
+
+        let merged = scenario_load_with(&k, path, true).expect("a10 merged");
+        assert_eq!(merged.merges.sources.len(), 4);
+        assert!(places(&merged, pelican) && places(&merged, ring));
+        assert_eq!(merged.placements.iter().filter(|p| p.source == PlacementSource::Scenario).count(), level.placements.len());
+    }
 }
