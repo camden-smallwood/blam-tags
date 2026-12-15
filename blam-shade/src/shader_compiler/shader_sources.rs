@@ -17,8 +17,8 @@ pub trait ShaderSources {
     /// read's error when the tag cannot be read.
     fn material_shader_files(&self, path: &str) -> Result<Vec<(String, Vec<u8>)>, String>;
 
-    /// The loose kit's root folder, which keys the load's program memo and
+    /// The loose kit's tags folder, which keys the load's program memo and
     /// the disk cache; `None` for a source that is not a loose kit, whose
     /// translations are then made every time.
-    fn kit_root(&self) -> Option<PathBuf>;
+    fn loose_root(&self) -> Option<PathBuf>;
 }

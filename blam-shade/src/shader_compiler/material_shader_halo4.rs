@@ -16,8 +16,10 @@ use crate::hlsl::parse::{Program, parse};
 use crate::hlsl::pre::{Preprocessor, Token};
 use crate::shader_compiler::shader_sources::ShaderSources;
 
-/// `default_vs` of a full-screen pass: a triangle that covers the picture,
-/// the vertex text of Halo 4's screen-space passes.
+/// A full-screen triangle for an explicit shader's pass (the vertex text of
+/// Halo 4's screen-space passes), its texcoord running up the picture as
+/// GL's targets do: v is GL's t. Baboon's hologram screen rectangles are
+/// handed over in the same terms.
 pub const SCREEN_VERTEX: &str = include_str!("screen_halo4.vert");
 
 /// Where an `#include` falls back to when the including file's own folder
@@ -235,7 +237,7 @@ impl ExplicitStage {
 /// error is [`H4ShaderSource::read`]'s or the parse's, as before.
 pub fn h4_parsed(sources: &impl ShaderSources, path: &str) -> Result<std::sync::Arc<Program>, String> {
     use crate::hlsl::program_memo::memo_program;
-    let key = sources.kit_root().map(|root| format!("h4|{}|{path}", root.display()));
+    let key = sources.loose_root().map(|root| format!("h4|{}|{path}", root.display()));
     memo_program(key, || H4ShaderSource::read(sources, path)?.program(&H4_DEFINES))
 }
 

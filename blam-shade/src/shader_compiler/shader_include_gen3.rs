@@ -152,7 +152,7 @@ impl<S: ShaderSources> ShaderIncludes<S> {
             format!("{program}|{entry}|{stage:?}|{:?}|{:?}|{:?}{kind}{bias}", options.backend, options.sampler_states, options.integer_inputs)
         });
         // Kept on disk between runs too (TAG-LOAD step 3).
-        let kit = self.sources.kit_root();
+        let kit = self.sources.loose_root();
         let disk_key = key.clone();
         crate::hlsl::program_memo::memo_translation(key, || {
             crate::translate::translation_cache::get_or_make(disk_key.as_deref(), kit.as_deref(), || {
@@ -185,6 +185,6 @@ impl<S: ShaderSources> ShaderIncludes<S> {
     /// What [`Self::program`] keeps its program by: the kit, the dialect,
     /// `main` and `defines` (`None` for a source that is not a loose kit).
     pub fn program_key(&self, defines: &[(String, String)], main: &str) -> Option<String> {
-        self.sources.kit_root().map(|root| format!("gen3|{}|{:?}|{main}|{defines:?}", root.display(), self.dialect))
+        self.sources.loose_root().map(|root| format!("gen3|{}|{:?}|{main}|{defines:?}", root.display(), self.dialect))
     }
 }

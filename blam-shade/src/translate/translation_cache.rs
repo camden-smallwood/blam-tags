@@ -5,7 +5,7 @@
 //! A translation is a pure function of:
 //!
 //! - its program (the kit, the dialect, `main`, `defines`) and the entry,
-//!   stage and options: the memo's key ([`super::program_memo::memo_translation`]);
+//!   stage and options: the memo's key ([`crate::hlsl::program_memo::memo_translation`]);
 //! - the kit's `hlsl_include` files: a fingerprint of every one under
 //!   `shaders\` (path, size, modification time), so changing any include
 //!   misses every translation of that kit;
