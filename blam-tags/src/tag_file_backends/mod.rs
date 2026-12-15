@@ -378,7 +378,7 @@ impl TagFilesBackend for TagSource {
                     single_tag_file_backend::parse_loose_tag(&bytes, tag.group_tag, Some(extension), *game, definitions_root)
                 })()
                 .map(Arc::new)
-                .map_err(|error| backend_error(error.context(format!("failed to load {}", path.display()))))
+                .map_err(backend_error)
             }
             TagSource::SingleFile { path } => {
                 let root = Self::single_file_tags_root(path).ok_or_else(|| {

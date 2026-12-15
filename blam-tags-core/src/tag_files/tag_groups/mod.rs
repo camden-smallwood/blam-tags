@@ -41,6 +41,14 @@
 //!     .as_block_mut().unwrap()
 //!     .delete_element(3).unwrap();
 //! ```
+//!
+//! The instance layer sits here too, as in the tools' `tag_groups.cpp`:
+//! [`tag_instances`] (the instance table), [`tag_group_loading_interceptor`]
+//! (who answers a load first) and [`observers`] (who is told about loads).
+
+pub mod observers;
+pub mod tag_group_loading_interceptor;
+pub mod tag_instances;
 
 use crate::tag_files::tag_data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
 use crate::io::Endian;

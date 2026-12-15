@@ -113,7 +113,7 @@ impl std::error::Error for TagFilesError {
 /// of which `tag_files_set_backend` (0x140A13580) installs one.
 ///
 /// Every read is raw: a fresh parse, not kept. The instance table
-/// (`TagInstances`, in `tag_groups`) is what keeps tags; it
+/// ([`tag_groups::tag_instances::TagInstances`]) is what keeps tags; it
 /// reads through here.
 pub trait TagFilesBackend: Send + Sync {
     /// The game whose tags this store holds, where it says.
