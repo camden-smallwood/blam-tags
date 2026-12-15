@@ -4,5 +4,6 @@
 //! resolution, and the passes compiled from it, are not here.
 
 pub mod binding;
+pub mod resolve;
 pub mod slots;
 pub mod textures;
