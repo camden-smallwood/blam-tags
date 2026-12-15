@@ -60,7 +60,17 @@ pub struct SimRules {
     /// Whether a render method takes its definition's version update and
     /// its reference shader before it resolves, as Reach's tool does.
     pub reference_shaders: bool,
+    /// Reach's light volume postprocess: circular albedo, depth fade, LOD and
+    /// precompiled profiles.
+    pub light_volume_terms: bool,
+    /// A light volume's definition read the game's own way: Halo 4's, through
+    /// its `actual material`.
+    pub light_volume_reader: Option<LightVolumeReader>,
 }
+
+/// A light volume system's definition read from its element.
+pub type LightVolumeReader =
+    fn(&crate::tag_files::tag_loader::TagLoader, blam_tags::TagStruct<'_>) -> Option<crate::effects::light_volumes::Gen3VolumeDefinition>;
 
 impl SimRules {
     /// A game's with none of its own.
@@ -78,5 +88,7 @@ impl SimRules {
         luminance_as_red: false,
         render_method_dialect: blam_tags::render_method::dialect::RenderMethodDialect::Halo3,
         reference_shaders: false,
+        light_volume_terms: false,
+        light_volume_reader: None,
     };
 }
