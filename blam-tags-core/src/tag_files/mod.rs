@@ -29,6 +29,9 @@ pub mod tag_data;
 #[doc(hidden)]
 pub mod tag_field_resolve;
 pub mod tag_groups;
+pub mod tag_field_visitor;
+pub mod tag_group_dependencies;
+pub mod tag_dependency_definitions;
 pub mod files;
 pub mod tag_files_sync;
 

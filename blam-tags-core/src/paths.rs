@@ -700,9 +700,72 @@ pub fn group_tag_to_extension(group: u32) -> Option<&'static str> {
     })
 }
 
+/// The file extension of `group_tag`: `names`' name for it first (it covers
+/// every group of its game, `collision_model` and `physics_model` among
+/// them), then the built-in table ([`group_tag_to_extension`]).
+pub fn group_extension(names: &crate::text::TagNameIndex, group_tag: u32) -> Option<&str> {
+    names
+        .name_for(group_tag)
+        .or_else(|| group_tag_to_extension(group_tag))
+}
+
+/// `rel` without a trailing `.ext`, in any letter case: a reference that
+/// already carries its extension would otherwise get a second one appended.
+pub fn strip_extension_ignore_ascii_case<'a>(rel: &'a str, ext: &str) -> &'a str {
+    if ext.is_empty() {
+        return rel;
+    }
+    let Some(dot) = rel.len().checked_sub(ext.len() + 1) else {
+        return rel;
+    };
+    match rel.get(dot..) {
+        Some(tail) if tail.starts_with('.') && tail[1..].eq_ignore_ascii_case(ext) => &rel[..dot],
+        _ => rel,
+    }
+}
+
+/// The path a reference to the tag at `path` (a tag path that may carry its
+/// group's extension) names: `path` without `group_tag`'s extension
+/// ([`group_extension`]) where it ends in it, else without whatever
+/// extension its name ends in. A dot in a folder, or one that starts the
+/// name, is not an extension.
+pub fn reference_path_without_group_extension(
+    path: &str,
+    group_tag: u32,
+    names: &crate::text::TagNameIndex,
+) -> String {
+    if let Some(extension) = group_extension(names, group_tag) {
+        let stripped = strip_extension_ignore_ascii_case(path, extension);
+        if stripped.len() != path.len() {
+            return stripped.to_owned();
+        }
+    }
+    let start = path.rfind(SEPARATOR).map_or(0, |separator| separator + 1);
+    match path[start..].rfind('.') {
+        Some(dot) if dot > 0 => path[..start + dot].to_owned(),
+        _ => path.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the group's own extension is taken off a reference's path where
+    /// it ends in it (`decal.bitmap.bitmap`), in any case; otherwise the
+    /// name's last extension, never a dot in a folder or one starting the
+    /// name.
+    #[test]
+    fn a_reference_path_drops_only_its_groups_extension() {
+        let names = crate::text::TagNameIndex::default();
+        let bitmap = u32::from_be_bytes(*b"bitm");
+        assert_eq!(reference_path_without_group_extension(r"objects\decal.bitmap.bitmap", bitmap, &names), r"objects\decal.bitmap");
+        assert_eq!(reference_path_without_group_extension(r"objects\decal.BITMAP", bitmap, &names), r"objects\decal");
+        assert_eq!(reference_path_without_group_extension(r"objects\decal.model", bitmap, &names), r"objects\decal");
+        assert_eq!(reference_path_without_group_extension(r"a.b\.hidden", bitmap, &names), r"a.b\.hidden");
+        assert_eq!(strip_extension_ignore_ascii_case("x.bitmap", ""), "x.bitmap");
+        assert_eq!(strip_extension_ignore_ascii_case("bitmap", "bitmap"), "bitmap");
+    }
 
     /// One table over the cases every former sanitizer handled: a parent
     /// segment, a drive, a device name, trailing dots, a `:` inside a name,
