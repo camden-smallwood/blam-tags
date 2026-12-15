@@ -191,7 +191,7 @@ pub enum ModelErrorShape {
     Face(Vec<ModelErrorPoint>),
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 /// Resolved model variant with an explicit removed-vs-inherited region boundary.
 pub struct ModelVariant {
     pub name: String,
@@ -275,6 +275,47 @@ pub struct LoadedRenderModel {
     /// Halo CE's own features. Last, as its fields were: the load gate's
     /// lines for a group read as if its fields were inline here.
     pub ce: crate::objects::object_features_halo1::CeFeatures,
+}
+
+/// What loading a tag as an object produces, whatever its group: the loaded
+/// model, the variants it can be drawn in and the one it starts in, and what
+/// the object's own tags say of it (change colours, functions, shield), with
+/// what was left out and why. No Ares type holds all of it (the nearest is
+/// an object's datum beside its `render_model_instance`); the host keeps it
+/// with its own state per open tag.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedObject {
+    /// The render model's path (or the tag's own, for a tag drawn as its own
+    /// geometry), as shown.
+    pub render_model_path: String,
+    /// Shared, so a frame on another thread can keep the immutable geometry
+    /// without copying dense vertex and index buffers.
+    pub model: std::sync::Arc<LoadedRenderModel>,
+    pub variants: Vec<ModelVariant>,
+    /// The variant an object tag starts in, when it names one.
+    pub default_variant: Option<String>,
+    /// The object beside this model's change colours; empty otherwise.
+    pub change_colors: crate::objects::object_functions::ChangeColors,
+    /// Halo 2 and later: the functions of an opened object.
+    pub object_functions: Option<crate::objects::object_functions::ObjectFunctions>,
+    /// Halo 3 and ODST: what the object's model says of its shield, which a
+    /// play of its shield effects runs.
+    pub shield: Option<crate::objects::object_functions::ShieldRules>,
+    /// Scenario tags only: the `structure bsps` block's references (one per
+    /// element, `None` where the reference is empty). Empty for every other
+    /// tag group.
+    pub scenario_bsps: Vec<Option<String>>,
+    /// What the load left out, and why: a feature whose tags would not read,
+    /// a weapon that would not attach. The geometry is still there.
+    pub notes: Vec<String>,
+}
+
+impl LoadedObject {
+    /// `model`, loaded from `render_model_path`, in `variants`; nothing of
+    /// an object's own yet.
+    pub fn new(render_model_path: String, model: LoadedRenderModel, variants: Vec<ModelVariant>) -> Self {
+        Self { render_model_path, model: std::sync::Arc::new(model), variants, ..Self::default() }
+    }
 }
 
 // Reading a model's variants and instance groups off its tags.
