@@ -123,6 +123,106 @@ pub fn structure_bsp_build_cubemaps_from_scenario(
     Some(out)
 }
 
+// ---------------------------------------------------------------------------
+// The dynamic cubemaps a level's draws bind (Halo 3's
+// `render_method_submit_dynamic_cubemap` extern): each loaded BSP's bitmap,
+// what a part or an instance resolves to.
+
+use crate::scenario::scenario_constants::BspIndex;
+use crate::scenario::scenario_zone_state::Level;
+use crate::structures::structures::{InstanceInfo, StructureClusterInfo};
+use crate::tag_files::{BackendTags, TagRef};
+use blam_tags::bitmap::Bitmap;
+
+/// `rasterizer_globals` `default bitmaps[2]`: the default dynamic cube map.
+pub const DEFAULT_DYNAMIC_CUBE_MAP: &str = "shaders\\default_bitmaps\\bitmaps\\default_dynamic_cube_map";
+
+/// One loaded BSP's cubemap bitmap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BspCubemaps {
+    pub bsp: BspIndex,
+    /// The scenario BSP reference's `cubemap bitmap group reference`.
+    pub bitmap: Option<TagRef>,
+    /// Its image count, once read ([`Halo3Cubemaps::read_image_counts`]).
+    pub images: Option<usize>,
+}
+
+/// What a drawn thing binds as its two dynamic cubemaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CubemapChoice {
+    /// Image `image` of the bitmap at `path`.
+    Bitmap { path: String, image: u32 },
+    /// The default cube texture.
+    Default,
+}
+
+/// The level's cubemap bitmaps, per `Level::bsps` entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Halo3Cubemaps {
+    pub bsps: Vec<BspCubemaps>,
+}
+
+impl Halo3Cubemaps {
+    pub fn new(level: &Level) -> Self {
+        let bsps = level
+            .bsps
+            .iter()
+            .map(|b| BspCubemaps {
+                bsp: b.index,
+                bitmap: level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.cubemap_bitmaps.clone()),
+                images: None,
+            })
+            .collect();
+        Self { bsps }
+    }
+
+    /// Read each bitmap's image count (a bitmap that will not read keeps
+    /// `None`, and every index into it resolves to the default).
+    pub fn read_image_counts(&mut self, p: &BackendTags) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for b in &mut self.bsps {
+            let Some(r) = &b.bitmap else { continue };
+            match p.read_tag(&r.group, &r.path) {
+                Ok(tag) => match Bitmap::new(&tag) {
+                    Ok(bitmap) => b.images = Some(bitmap.len()),
+                    Err(error) => warnings.push(format!("{}: {error}", r.path)),
+                },
+                Err(error) => warnings.push(format!("{}: {error}", r.path)),
+            }
+        }
+        warnings
+    }
+
+    /// `render_method_submit_dynamic_cubemap`'s resolve: `index` of `bsp`'s
+    /// bitmap if the BSP is loaded, has a bitmap and `index` is below its
+    /// image count (unknown counts accept any index ≥ 0); else the default.
+    pub fn resolve(&self, bsp: BspIndex, index: Option<u16>) -> CubemapChoice {
+        let Some(index) = index else { return CubemapChoice::Default };
+        let Some(b) = self.bsps.iter().find(|b| b.bsp == bsp) else { return CubemapChoice::Default };
+        let Some(r) = &b.bitmap else { return CubemapChoice::Default };
+        if b.images.is_some_and(|n| usize::from(index) >= n) {
+            return CubemapChoice::Default;
+        }
+        CubemapChoice::Bitmap { path: r.path.clone(), image: u32::from(index) }
+    }
+}
+
+/// A cluster part's cubemap: entry 0 of the cluster's list (E-F's rebuilt
+/// lists when the scenario has cubemaps, else the sbsp's own); `None` for
+/// an empty list.
+pub fn structure_part_cubemap(lists: Option<&ClusterCubemaps>, cluster: &StructureClusterInfo, cluster_index: u16) -> Option<u16> {
+    match lists {
+        Some(lists) => lists.clusters.get(usize::from(cluster_index))?.first().map(|e| e.cubemap_bitmap_index),
+        None => cluster.cubemaps.first().and_then(|&(_, bitmap)| u16::try_from(bitmap).ok()),
+    }
+}
+
+/// An instance's cubemap: its stored `cubemap 0 bitmap index` as stored
+/// (a missing or negative one is 0, as the importer writes 0).
+pub fn instance_cubemap(instance: &InstanceInfo) -> u16 {
+    instance.cubemap_index.and_then(|i| u16::try_from(i).ok()).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +262,46 @@ mod tests {
         assert_eq!(r.clusters[0].len(), MAX_CUBEMAPS_PER_CLUSTER);
         assert_eq!(r.dropped, 2);
         assert_eq!(r.assigned_count(), MAX_CUBEMAPS_PER_CLUSTER);
+    }
+}
+
+#[cfg(test)]
+mod halo3_tests {
+    use super::*;
+
+    fn cubemaps() -> Halo3Cubemaps {
+        Halo3Cubemaps {
+            bsps: vec![
+                BspCubemaps { bsp: 0, bitmap: Some(TagRef { group: "bitmap".into(), path: "a_000_cubemaps".into() }), images: Some(3) },
+                BspCubemaps { bsp: 1, bitmap: None, images: None },
+                BspCubemaps { bsp: 2, bitmap: Some(TagRef { group: "bitmap".into(), path: "a_002_cubemaps".into() }), images: None },
+            ],
+        }
+    }
+
+    #[test]
+    fn the_extern_resolves_as_the_engine_does() {
+        let c = cubemaps();
+        assert_eq!(c.resolve(0, Some(2)), CubemapChoice::Bitmap { path: "a_000_cubemaps".into(), image: 2 });
+        assert_eq!(c.resolve(0, Some(3)), CubemapChoice::Default, "past the image count");
+        assert_eq!(c.resolve(0, None), CubemapChoice::Default, "an empty list");
+        assert_eq!(c.resolve(1, Some(0)), CubemapChoice::Default, "no bitmap on the BSP");
+        assert_eq!(c.resolve(5, Some(0)), CubemapChoice::Default, "a BSP not loaded");
+        assert_eq!(c.resolve(2, Some(9)), CubemapChoice::Bitmap { path: "a_002_cubemaps".into(), image: 9 }, "an unread count accepts it");
+    }
+
+    #[test]
+    fn parts_take_entry_zero_and_instances_their_stored_index() {
+        use crate::cubemaps::cubemap::ClusterCubemap;
+        use blam_tags::math::RealPoint3d;
+        let entry = |bitmap: u16| ClusterCubemap { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, scenario_cubemap_index: 0, cubemap_bitmap_index: bitmap };
+        let lists = ClusterCubemaps { clusters: vec![vec![entry(4), entry(1)], vec![]], assigned: Vec::new(), dropped: 0 };
+        let stored = StructureClusterInfo { cubemaps: vec![(7, 6)], ..Default::default() };
+        assert_eq!(structure_part_cubemap(Some(&lists), &stored, 0), Some(4), "entry 0, not the smallest");
+        assert_eq!(structure_part_cubemap(Some(&lists), &stored, 1), None);
+        assert_eq!(structure_part_cubemap(None, &stored, 0), Some(6), "without rebuilt lists, the sbsp's own");
+        let instance = InstanceInfo { cubemap_index: Some(5), ..Default::default() };
+        assert_eq!(instance_cubemap(&instance), 5);
+        assert_eq!(instance_cubemap(&InstanceInfo::default()), 0);
     }
 }
