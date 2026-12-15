@@ -169,3 +169,18 @@ pub fn color_map(loader: &TagLoader, baked: &BakedMaterial, bitmaps: &mut Bitmap
     };
     cached_bitmap(loader, &binding, bitmaps)
 }
+
+/// `rasterizer_globals`' explicit shader `index`: the path its `field`
+/// (`explicit vertex shader` or `explicit pixel shader`) names, or why there
+/// is none.
+pub fn explicit_shader_path(loader: &TagLoader, index: usize, field: &str) -> Result<String, String> {
+    let globals = loader
+        .load("globals\\rasterizer_globals", "rasterizer_globals", *b"rasg")
+        .map_err(|error| error.to_string())?;
+    let explicit = elements(globals.root(), "explicit shaders");
+    let entry = explicit.get(index).ok_or_else(|| format!("no explicit shader {index}"))?;
+    entry
+        .read_tag_ref_path(field)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| format!("no {field}"))
+}
