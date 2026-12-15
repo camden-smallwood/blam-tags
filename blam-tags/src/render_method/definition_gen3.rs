@@ -118,7 +118,7 @@ impl RenderMethodDefinition {
             .and_then(|kind| VERTEX_TYPE_OPTIONS.iter().position(|option| *option == kind))
             .unwrap_or(0);
         definition.name = name;
-        definition.path = path.to_owned();
+        path.clone_into(&mut definition.path);
         definition.dialect = dialect;
         definition.source_file = source_file;
         definition.entry_points = entry_points;
