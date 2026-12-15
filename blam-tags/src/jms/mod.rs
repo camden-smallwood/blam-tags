@@ -42,6 +42,7 @@ use crate::tag_files::tag_fields::TagFieldData;
 use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 mod collision;
+mod game;
 pub mod generation;
 mod markers;
 mod nodes;
@@ -64,6 +65,7 @@ pub(crate) use render::read_h2_vertex;
 #[cfg(feature = "iostore")]
 pub use ue::ue_bind_world;
 pub use write::JmsLayout;
+pub use game::{collision_jms_for_game, halo1_collision_jms, physics_jms_for_game};
 
 /// JMS export errors. Most failures during a corpus sweep land in
 /// `MissingField` (schema-shape variation) or `Io` (write-out).
