@@ -411,3 +411,41 @@ mod tests {
         assert!(d.visible_cells([4.0, -4.0, 4.0], &[[1.0, 0.0, 0.0, 50.0]]).is_empty());
     }
 }
+
+/// A decorator's geometry classification, by what its class draws (MCC
+/// `halo2_tag_test`'s `sub_94BB80`: a model draws through the rigid one, a
+/// screen-facing quad the seventh, an axis-rotating quad the eighth, a cross
+/// quad the first, and a decal `decorator_decal`'s first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecoratorSlot {
+    /// A cross quad: its corners baked in place.
+    World,
+    /// A model, placed by `c204` to `c206`.
+    Rigid,
+    ScreenFacing,
+    AxisRotating,
+    /// A floating or projected decal, through `decorator_decal`.
+    Decal,
+}
+
+impl DecoratorSlot {
+    /// Its element of the vertex shader's `geometry classifications dx9`.
+    pub fn classification(self) -> usize {
+        match self {
+            Self::World | Self::Decal => 0,
+            Self::Rigid => 1,
+            Self::ScreenFacing => 7,
+            Self::AxisRotating => 8,
+        }
+    }
+}
+
+/// Whether `path`, a pass's `vertex shader`, is a decorator's.
+pub fn is_decorator_vertex_shader(path: &str) -> bool {
+    let leaf = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    leaf == "decorator" || leaf == "decorator_decal"
+}

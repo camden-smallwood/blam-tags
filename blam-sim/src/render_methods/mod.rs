@@ -4,3 +4,4 @@
 //! (blam-render), never this crate's.
 
 pub mod render_method_options_halo1;
+pub mod render_method_definitions_halo2;

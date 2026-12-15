@@ -5,3 +5,4 @@ pub mod blend_screens_reach;
 pub mod animation_ik;
 pub mod ik_chains_reach;
 pub mod ik_sets_halo4;
+pub mod animation_pose_solver;
