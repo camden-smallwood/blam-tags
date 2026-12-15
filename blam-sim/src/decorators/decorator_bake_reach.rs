@@ -28,7 +28,7 @@
 // Instance bytes and terms are indexed as the engine's loops index them.
 #![allow(clippy::needless_range_loop)]
 
-use blam_tags::TagStruct;
+use blam_tags::{TagFile, TagStruct};
 use blam_tags::geometry::read_compression_bounds_at_path;
 use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
@@ -228,11 +228,13 @@ fn read_placements(d: &TagStruct<'_>, inputs: &mut ReachDecoratorInputs) {
     }
 }
 
-fn read_set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
-    let tag = read_tag(p, set, warnings)?;
+/// A `decorator_set` tag's own fields (the part of [`read_set_definition`]
+/// that needs no other tag; the render model's placements and bounds are
+/// left default).
+pub fn set_definition_from_tag(tag: &TagFile) -> ReachDecoratorSetDefinition {
     let root = tag.root();
     let real = |n: &str| root.read_real(n).unwrap_or(0.0);
-    let mut def = ReachDecoratorSetDefinition {
+    ReachDecoratorSetDefinition {
         render_model: tag_ref_field(&root, "Base"),
         lod_models: [tag_ref_field(&root, "Lod2"), tag_ref_field(&root, "Lod3"), tag_ref_field(&root, "Lod4")],
         texture: tag_ref_field(&root, "texture"),
@@ -252,7 +254,12 @@ fn read_set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec
         wave_flow: [real("wavelength X"), real("wavelength Y"), real("wave speed"), real("wave frequency")],
         contrast: [real("shaded dark"), real("shaded bright"), real("unused1")],
         ..ReachDecoratorSetDefinition::default()
-    };
+    }
+}
+
+fn read_set_definition(p: &mut dyn TagProvider, set: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
+    let tag = read_tag(p, set, warnings)?;
+    let mut def = set_definition_from_tag(&tag);
     drop(tag);
     let rm = def.render_model.as_ref().and_then(|r| read_tag(p, r, warnings))?;
     let root = rm.root();

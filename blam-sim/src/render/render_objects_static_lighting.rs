@@ -618,6 +618,23 @@ pub fn ravi_constants(l: &Sh9Light, scale: f32) -> [[f32; 4]; 10] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ravi_constants_pack_the_probe() {
+        use crate::geometry::lightprobe_definitions::Sh9Rgb;
+        let mut probe = [[0.0f32; 9]; 3];
+        for (c, channel) in probe.iter_mut().enumerate() {
+            for (t, v) in channel.iter_mut().enumerate() {
+                *v = (c * 10 + t) as f32;
+            }
+        }
+        let k = ravi_constants(&Sh9Light { sh: Sh9Rgb(probe), ..Sh9Light::default() }, 1.0);
+        assert_eq!(k[0], [0.0, 10.0, 20.0, 0.0]);
+        assert_eq!(k[1], [3.0, 1.0, -2.0, 0.0]);
+        assert_eq!(k[3], [23.0, 21.0, -22.0, 0.0]);
+        assert_eq!(k[4], [-4.0, 5.0, 7.0, 0.0]);
+        assert!((k[7][3] - 6.0 * 3f32.sqrt()).abs() < 1e-5);
+    }
+
     /// Reach places by the same basis: `matrix4x3_rotation_from_angles` in
     /// Reach MCC `reach_tag_test.exe` (0x1401BB470: `(matrix, yaw, pitch,
     /// roll)`, scale 1 at +0, forward +4, left +16, up +28, position 0),

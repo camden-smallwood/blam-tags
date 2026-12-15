@@ -704,6 +704,21 @@ fn first_active(g: &PortalGraph, active: BspMask) -> Option<&BspPortals> {
 /// (H3 MCC `0x1808A2F64` / `0x1808A2F68`).
 pub const DEFAULT_INSTANCE_FADE_PIXELS: (i16, i16) = (36, 30);
 
+/// The start and end pixels an instance fades between (the choice
+/// [`instance_fade`] makes): the engine's default, else the BSP's `default
+/// instance fade` when its start is above 0 and above its end, else the
+/// instance's own when its start is above 0 and at least its end.
+pub fn instance_fade_pixels(bsp_default: (i16, i16), own: (i16, i16)) -> (i16, i16) {
+    let mut range = DEFAULT_INSTANCE_FADE_PIXELS;
+    if bsp_default.0 > 0 && bsp_default.0 > bsp_default.1 {
+        range = bsp_default;
+    }
+    if own.0 > 0 && own.0 >= own.1 {
+        range = own;
+    }
+    range
+}
+
 /// An instance's fade, 0 to 1, at a projected diameter of `px_diameter`
 /// pixels, from its own fade range or its BSP's (36/30 px by default).
 ///
@@ -713,13 +728,7 @@ pub const DEFAULT_INSTANCE_FADE_PIXELS: (i16, i16) = (36, 30);
 /// `(diameter − end) / (start − end)`, clamped (Halo 3 and ODST, H3 MCC
 /// `0x180250E14`).
 pub fn instance_fade(px_diameter: f32, bsp_default: (i16, i16), own: (i16, i16)) -> f32 {
-    let (mut start, mut end) = DEFAULT_INSTANCE_FADE_PIXELS;
-    if bsp_default.0 > 0 && bsp_default.0 > bsp_default.1 {
-        (start, end) = bsp_default;
-    }
-    if own.0 > 0 && own.0 >= own.1 {
-        (start, end) = own;
-    }
+    let (start, end) = instance_fade_pixels(bsp_default, own);
     let (start, end) = (f32::from(start), f32::from(end));
     if start <= end {
         return if px_diameter >= start { 1.0 } else { 0.0 };
