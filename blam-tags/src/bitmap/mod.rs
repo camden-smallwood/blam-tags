@@ -43,6 +43,7 @@ pub mod decode;
 pub mod encode;
 pub mod format;
 pub mod layout;
+pub mod level;
 mod p8;
 pub use p8::P8Palette;
 pub mod tiff;
