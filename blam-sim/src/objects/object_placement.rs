@@ -682,7 +682,7 @@ mod tests {
         let mut bare = s.clone();
         bare.bounds = None;
         assert_eq!(halo1_bsps(&bare, active, &PositiveX(2)), BspMask::EMPTY);
-        let mut away = s.clone();
+        let mut away = s;
         away.rotation.yaw = 0.0;
         assert_eq!(halo1_bsps(&away, active, &PositiveX(2)), BspMask::EMPTY, "the offset point outside as well");
     }

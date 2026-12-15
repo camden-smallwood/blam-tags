@@ -95,7 +95,7 @@ impl Random {
     /// `_random_range` for integers: `low + ((high − low) · high16) >> 16`.
     pub fn random_range(&mut self, low: i16, high: i16) -> i16 {
         self.0 = lcg_step(self.0);
-        (i32::from(low) + ((i32::from(high) - i32::from(low)) * high_bits(self.0) as i32 >> 16)) as i16
+        (i32::from(low) + (((i32::from(high) - i32::from(low)) * high_bits(self.0) as i32) >> 16)) as i16
     }
 
     /// Halo CE's and Halo 2's `random_boolean`: true when the next state,

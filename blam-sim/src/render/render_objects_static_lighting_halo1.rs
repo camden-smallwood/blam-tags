@@ -926,10 +926,10 @@ mod tests {
     /// quaternion is the identity.
     #[test]
     fn a_root_node_rotation_carries_the_offset_as_the_game_does() {
-        let q = [-0.707_107, 0.0, 0.0, 0.707_107];
+        let q = [-std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2];
         let v = orientation_rotate(q, [-0.1, 0.45, 0.0]);
         assert!((v[0] + 0.1).abs() < 1e-5 && v[1].abs() < 1e-5 && (v[2] - 0.45).abs() < 1e-5, "{v:?}");
-        let conjugate = orientation_rotate([0.707_107, 0.0, 0.0, 0.707_107], [-0.1, 0.45, 0.0]);
+        let conjugate = orientation_rotate([std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2], [-0.1, 0.45, 0.0]);
         assert!((conjugate[2] + 0.45).abs() < 1e-5, "the other handedness goes down: {conjugate:?}");
         assert_eq!(orientation_rotate([0.0; 4], [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
     }
