@@ -2,7 +2,9 @@
 //! `object_new`'s attachments and widgets): what hangs on it, read as an
 //! attached object's are, and what only the opened object brings.
 
-use crate::models::models::LoadedRenderModel;
+use crate::models::models::{LoadedObject, LoadedRenderModel};
+use crate::tag_files::object_load::load_guard::{feature, feature_into};
+use blam_tags::game::GameId;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::models::render_models::expand_preview_bounds_local;
 use crate::objects::object_markers::{MarkerFrame, own_marker_frame_on};
@@ -240,4 +242,128 @@ pub struct AttachedObject {
     pub owner: u8,
     pub functions: crate::objects::object_functions::ObjectFunctions,
     pub change_colors: [[f32; 3]; 4],
+}
+
+/// A later object being loaded: the reader, the object's own tag, and the
+/// `.model` it names (whose model the load has already read).
+pub struct ObjectLoad<'a, R: ?Sized> {
+    pub reader: &'a R,
+    pub object: &'a TagFile,
+    pub model: &'a TagFile,
+}
+
+/// What a loaded unit holds: the primary in its right hand, the secondary in
+/// its left, and an earlier load's list of what it can hold, if any.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeldWeapons<'a> {
+    pub primary: Option<&'a str>,
+    pub secondary: Option<&'a str>,
+    pub equippable: Option<&'a [crate::units::unit_animation::Equippable]>,
+}
+
+impl<R: ObjectReader + ?Sized> ObjectLoad<'_, R> {
+    fn loader(&self) -> &TagLoader {
+        self.reader.borrow()
+    }
+
+    /// The object's change colors, then its functions and its shield, each
+    /// noted if its reader crashes. Game Shaders' alone
+    /// ([`TagLoader::game_shaders`]).
+    pub fn read_colors_and_functions(&self, loaded: &mut LoadedObject, notes: &mut Vec<String>) {
+        let Self { object, model, .. } = *self;
+        let reader = self.loader();
+        if !reader.game_shaders() {
+            return;
+        }
+        loaded.change_colors = feature(notes, "its change colors", || read_change_colors(object));
+        let functions =
+            || crate::objects::object_functions::read_object_functions_for(reader.game(), object, Some(model));
+        loaded.object_functions = feature(notes, "its functions", functions);
+        // The shield, which a play of its shield effects runs
+        // (`functions::shield`, confirmed per game in its MCC binaries).
+        loaded.shield = match reader.game() {
+            Some(GameId::Halo3 | GameId::Halo3Odst) => crate::objects::object_functions::read_halo3_shield_rules(model),
+            Some(GameId::HaloReach | GameId::Halo4) => crate::objects::object_functions::read_reach_shield_rules(model),
+            Some(GameId::Halo2) => crate::objects::object_functions::read_halo2_shield_rules(model),
+            _ => None,
+        };
+        // Under the names the Effects card lists them by.
+        if let Some(rules) = loaded.shield.as_mut() {
+            let effects = crate::effects::effects::object_effects(reader, object);
+            let listed: Vec<String> = effects.iter().map(|effect| effect.scale_by.clone()).collect();
+            rules.adopt_names(&listed, |path| {
+                effects.iter().find(|effect| effect.path.eq_ignore_ascii_case(path)).map(|effect| effect.scale_by.clone())
+            });
+        }
+    }
+
+    /// A Halo 3 or ODST object's change colors and functions, then its own
+    /// features ([`read_h3_object_features`]), each noted if its reader
+    /// crashes.
+    pub fn read_h3_features(&self, loaded: &mut LoadedObject, notes: &mut Vec<String>) {
+        self.read_colors_and_functions(loaded, notes);
+        let preview = Arc::make_mut(&mut loaded.model);
+        feature_into(notes, "its lights and effects", preview, |preview| {
+            read_h3_object_features(self.reader, self.object, self.model, preview, |cx, preview| {
+                read_extension_weapons(cx, preview)
+            });
+        });
+    }
+
+    /// What a biped holds: `held`'s primary in its right hand and secondary
+    /// in its left, each noted if it will not attach.
+    pub fn attach_unit_weapons(&self, loaded: &mut LoadedObject, notes: &mut Vec<String>, held: &HeldWeapons<'_>) {
+        let Self { reader, object, .. } = *self;
+        let legacy_weapon_ik = reader.load_rules().legacy_weapon_ik;
+        let is_biped = object.header.group_tag == u32::from_be_bytes(*b"bipd");
+        let weapons = feature(notes, "the unit's weapons", || {
+            is_biped.then(|| crate::units::units::unit_weapons(self.loader(), object, held.equippable))
+        });
+        if let Some(weapons) = weapons {
+            let preview = Arc::make_mut(&mut loaded.model);
+            let secondary = held.secondary;
+            for (path, left, owner) in [(held.primary, false, 1), (secondary, true, 2)] {
+                let Some(path) = path else {
+                    continue;
+                };
+                // `unit_apply_ik` leaves two weapons in their own hands.
+                let ik = (secondary.is_none() && legacy_weapon_ik).then_some(&weapons);
+                let attach = |preview: &mut LoadedRenderModel| {
+                    crate::units::units::attach_weapon(reader, object, path, left, owner, ik, preview)
+                };
+                // Outer `None` is a crash, which `feature_into` has already
+                // noted under the weapon's name: one note per failure.
+                let what = format!("the weapon {path}");
+                let attached = feature_into(notes, &what, preview, |preview| Some(attach(preview)));
+                if let Some(attached) = attached {
+                    if attached.is_none() {
+                        notes.push(format!("the weapon {path} could not be attached"));
+                    }
+                    loaded.attached.extend(attached);
+                }
+            }
+            loaded.weapons = Some(weapons);
+        }
+    }
+
+    /// What the object's variants attach. A placed object (`variant_children`
+    /// its placement's variant name) takes its variant's children alone, as
+    /// the game makes them (`object_create_children`, H2 MCC Sapien
+    /// 0x9CB360); with none, every variant's.
+    pub fn attach_variant_children(
+        &self,
+        loaded: &mut LoadedObject,
+        notes: &mut Vec<String>,
+        variant_children: Option<&str>,
+    ) {
+        let only = variant_children.map(|wanted| {
+            crate::models::models::placed_variant_index(&loaded.variants, wanted, loaded.default_variant.as_deref())
+        });
+        let preview = Arc::make_mut(&mut loaded.model);
+        let variants = &mut loaded.variants;
+        let attach = |preview: &mut LoadedRenderModel| {
+            crate::models::models::attach_variant_objects(self.reader, self.model, variants, preview, only)
+        };
+        loaded.attached.extend(feature_into(notes, "the variants' children", preview, attach));
+    }
 }

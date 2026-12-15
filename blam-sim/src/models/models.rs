@@ -305,6 +305,11 @@ pub struct LoadedObject {
     /// element, `None` where the reference is empty). Empty for every other
     /// tag group.
     pub scenario_bsps: Vec<Option<String>>,
+    /// Halo 2 and later units: what they can hold.
+    pub weapons: Option<crate::units::units::UnitWeapons>,
+    /// Halo 2 and later: the objects attached to this one (what a unit
+    /// holds, what its variants attach).
+    pub attached: Vec<crate::objects::objects::AttachedObject>,
     /// What the load left out, and why: a feature whose tags would not read,
     /// a weapon that would not attach. The geometry is still there.
     pub notes: Vec<String>,
