@@ -183,7 +183,8 @@ const HALO3_BLENDS: [Gen3Blend; 14] = [
 /// A decal's blend mode by its `blend_mode` option name, as the bake reads
 /// it (a prefix match in the table's order, `opaque` when none).
 pub fn decal_blend(options: &[(String, String)]) -> Gen3Blend {
-    let name = options.iter().find(|(category, _)| category == "blend_mode").map_or("opaque", |(_, option)| option.as_str());
+    let blend_mode = blam_sim::render_methods::render_method_definitions::RenderMethodCategory::BlendMode.name();
+    let name = options.iter().find(|(category, _)| category == blend_mode).map_or("opaque", |(_, option)| option.as_str());
     HALO3_BLENDS[blam_tags::render_method::BlendDialect::Halo3.mode_index(name)]
 }
 

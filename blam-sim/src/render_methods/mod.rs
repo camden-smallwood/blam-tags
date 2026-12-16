@@ -7,6 +7,7 @@ pub mod material_halo4;
 pub mod material_resolve;
 pub mod material_submit_halo4;
 pub mod render_method_options_halo1;
+pub mod render_method_definitions;
 pub mod render_method_definitions_halo2;
 pub mod render_method_query;
 pub mod render_method_types;

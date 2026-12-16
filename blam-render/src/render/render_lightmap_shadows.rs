@@ -1035,7 +1035,7 @@ impl MaterialPasses for PosedShadowGenerate {
 /// a material's own `shadow_generate` differs from the shared depth-only
 /// [`ShadowGenerateMaterial`].
 pub fn alpha_tested(definition: &blam_tags::render_method::RenderMethodDefinition, options: &[usize]) -> bool {
-    definition.chosen("alpha_test", options).is_some_and(|name| !matches!(name, "none" | "off"))
+    blam_sim::render_methods::render_method_definitions::RenderMethodOptions::new(definition, options).alpha_tested()
 }
 
 /// Whether `material` casts through its own [`SHADOW_GENERATE`] pass on

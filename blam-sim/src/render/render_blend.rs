@@ -76,7 +76,8 @@ pub trait RenderMethodDefinitionBlend {
 
 impl RenderMethodDefinitionBlend for RenderMethodDefinition {
     fn blend_of(&self, options: &[usize], glass: bool) -> Gen3Blend {
-        let Some(name) = self.chosen("blend_mode", options) else {
+        let chosen = crate::render_methods::render_method_definitions::RenderMethodOptions::new(self, options);
+        let Some(name) = chosen.name(crate::render_methods::render_method_definitions::RenderMethodCategory::BlendMode) else {
             return if glass && self.dialect == RenderMethodDialect::Reach {
                 Gen3Blend::AlphaBlend
             } else {

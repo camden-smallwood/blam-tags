@@ -136,16 +136,6 @@ impl RenderMethodDefinition {
         let option = options.get(category).copied().unwrap_or(0);
         Some(self.categories.get(category)?.options.get(option)?.option_name.as_str())
     }
-
-    /// A decal's `specular` option is `modulate`, rather than `leave`.
-    pub fn decal_modulates_specular(&self, options: &[usize]) -> bool {
-        self.chosen("specular", options) == Some("modulate")
-    }
-
-    /// A decal's `render_pass`: it goes on before the lights or after them.
-    pub fn after_lighting(&self, options: &[usize]) -> bool {
-        self.chosen("render_pass", options) == Some("post_lighting")
-    }
 }
 
 #[cfg(test)]
@@ -178,14 +168,15 @@ mod tests {
         }
     }
 
-    /// A decal leaves the albedo's specular mask unless its `specular` is
-    /// `modulate`; a definition without the category leaves it too.
+    /// A choice is found by its category's name and read as its option's
+    /// name; a category the definition lacks, or an index past its options,
+    /// reads as none.
     #[test]
-    fn only_a_decal_set_to_modulate_writes_the_specular_mask() {
-        let mut decal = definition();
-        decal.categories.push(category("specular", &["leave", "modulate"]));
-        assert!(!decal.decal_modulates_specular(&[0, 3, 0]));
-        assert!(decal.decal_modulates_specular(&[0, 3, 1]));
-        assert!(!definition().decal_modulates_specular(&[0, 3]));
+    fn a_choice_reads_by_the_categorys_name() {
+        let definition = definition();
+        assert_eq!(definition.chosen("blend_mode", &[0, 3]), Some("alpha_blend"));
+        assert_eq!(definition.chosen("blend_mode", &[0]), Some("opaque"), "a missing index is the first option");
+        assert_eq!(definition.chosen("specular", &[0, 3]), None);
+        assert_eq!(definition.chosen("albedo", &[7, 0]), None);
     }
 }
