@@ -703,6 +703,99 @@ pub fn object_flares(object: usize, flares: &[crate::objects::lights_halo2::H2Fl
     out
 }
 
+// The sun's glow square and fade (`suns_draw`, H2-SUN, `sub_952F70`; from
+// Baboon's next/games/halo2/sun_glow).
+
+/// `sub_937170`'s size argument (`0xEBC954`).
+pub const SUN_GLOW_SIZE: f32 = 64.0;
+
+/// The square as `sub_952F70` works it out for a view, in the game's NDC
+/// (y up).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SunGlowSquare {
+    pub centre: [f32; 2],
+    /// Half its width and height.
+    pub extent: [f32; 2],
+    /// The far plane's depth in the view's depth (wgpu's `0..1`).
+    pub depth: f32,
+    /// [`sun_glow_fade`] (before the sky fog).
+    pub fade: f32,
+}
+
+impl SunGlowSquare {
+    /// `[l, r, b, t]`.
+    pub fn sides(&self) -> [f32; 4] {
+        let ([x, y], [ex, ey]) = (self.centre, self.extent);
+        [x - ex, x + ex, y - ey, y + ey]
+    }
+
+    /// The square's pixels (`v64`: left, top, right, bottom; y down) in a
+    /// `size` view.
+    pub fn pixels(&self, size: [u32; 2]) -> [i32; 4] {
+        let [w, h] = size.map(|side| side.max(1) as f32);
+        let [l, r, b, t] = self.sides();
+        let (hw, hh) = ((size[0] / 2) as f32, (size[1] / 2) as f32);
+        [(w * l * 0.5 + hw) as i32, (h - (h * t * 0.5 + hh)) as i32, (w * r * 0.5 + hw) as i32, (h - (h * b * 0.5 + hh)) as i32]
+    }
+}
+
+fn unit(v: [f32; 3]) -> [f32; 3] {
+    let length = crate::math::real_math::dot(v, v).sqrt();
+    if (length - 0.0).abs() < 0.0001 { v } else { v.map(|c| c / length) }
+}
+
+/// `sub_442A20`: the fixed 35° (`qword_BB2F40`) worked through the 4:3 and
+/// 0.85 conversions, a full angle.
+fn reference_angle() -> f32 {
+    let four_thirds = 4.0f32 / 3.0;
+    let a = (35f32.to_radians().tan() / four_thirds).atan() * 2.0 * 0.785 * 0.5;
+    let b = (a.tan() / 0.85).atan();
+    (b.tan() * four_thirds).atan() * 2.0
+}
+
+/// The fade of a sun in direction `to_sun` from the eye (module doc), the
+/// view's own fields of view standing for the render camera's.
+pub fn sun_glow_fade(view: &crate::render::render_view::View, to_sun: [f32; 3]) -> f32 {
+    let four_thirds = 4.0f32 / 3.0;
+    let [w, h] = view.size.map(|side| side.max(1) as f32);
+    let aspect = w / h;
+    let cosine = crate::math::real_math::dot(unit(to_sun), unit(view.forward)).clamp(-1.0, 1.0);
+    let angle = cosine.acos();
+    let half_v = (1.0 / view.projection[1][1].abs().max(1e-6)).atan();
+    let half_h = (half_v.tan() * aspect).atan();
+    let a = reference_angle() * 0.5;
+    let p = (a.tan() / four_thirds).atan() * 2.0 * 0.785 * 0.5;
+    let q = (p.tan() * four_thirds).atan();
+    let reference = (q.sin().powi(2) + p.sin().powi(2)).sqrt();
+    let viewed = (half_h.sin().powi(2) + half_v.sin().powi(2)).sqrt();
+    let ratio = (reference / viewed * four_thirds / aspect).min(1.0);
+    let x = (ratio * angle.sin()).clamp(-1.0, 1.0);
+    let cos45 = std::f32::consts::FRAC_PI_4.cos();
+    ((x.asin().cos() - cos45) / (1.0 - cos45)).clamp(0.0, 1.0)
+}
+
+/// The square of a sun in direction `to_sun` from `view`'s eye, the far
+/// plane `z_far` away; `None` where the game draws none.
+pub fn sun_glow_square(view: &crate::render::render_view::View, to_sun: [f32; 3], z_far: f32) -> Option<SunGlowSquare> {
+    let d = unit(to_sun);
+    let along = crate::math::real_math::dot(d, unit(view.forward));
+    if along <= 0.0 {
+        return None;
+    }
+    let point: [f32; 3] = std::array::from_fn(|k| view.position[k] + d[k] * (z_far / along));
+    let c = view.clip(point);
+    if c[3] <= 0.0 {
+        return None;
+    }
+    let centre = [c[0] / c[3], c[1] / c[3]];
+    let extent = [view.projection[0][0].abs() * SUN_GLOW_SIZE / c[3], view.projection[1][1].abs() * SUN_GLOW_SIZE / c[3]];
+    let z = c[2] / c[3];
+    let depth = if view.depth == crate::render::render_view::DepthConvention::GlFixup { (z + 1.0) * 0.5 } else { z }.clamp(0.0, 1.0);
+    let square = SunGlowSquare { centre, extent, depth, fade: sun_glow_fade(view, to_sun) };
+    let [l, r, b, t] = square.sides();
+    (l < 1.0 && b < 1.0 && r > -1.0 && t > -1.0).then_some(square)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,5 +827,37 @@ mod tests {
         let identity = object_flare_submit(&parts, &crate::math::bounds::IDENTITY_TRANSFORM);
         assert_eq!((identity.position, identity.radius_scale), ([1.0, 0.0, 0.0], 3.0));
         assert_ne!(identity.position, submit.position);
+    }
+
+    fn sun_view(forward: [f32; 3], size: [u32; 2]) -> crate::render::render_view::View {
+        use crate::render::render_view::{DepthConvention, View, look_along, reversed_infinite_projection};
+        View {
+            position: [0.0; 3],
+            view: look_along([0.0; 3], forward, [0.0, 0.0, 1.0]),
+            projection: reversed_infinite_projection(1.0, size[0] as f32 / size[1] as f32, 0.05),
+            size,
+            forward,
+            depth: DepthConvention::Direct,
+        }
+    }
+
+    /// A sun straight ahead: its square is centred, `P₀₀·64/1024` by
+    /// `P₁₁·64/1024` in NDC, at full fade, its depth the far plane's (the
+    /// near over 1024 on the reversed infinite depth). Behind the eye, or
+    /// wholly off screen, there is none (the controls).
+    #[test]
+    fn a_sun_ahead_is_centred_at_full_fade() {
+        let v = sun_view([1.0, 0.0, 0.0], [2460, 1568]);
+        let s = sun_glow_square(&v, [1.0, 0.0, 0.0], 1024.0).expect("ahead");
+        assert!(s.centre[0].abs() < 1e-5 && s.centre[1].abs() < 1e-5, "{s:?}");
+        assert!((s.extent[0] - v.projection[0][0] * 64.0 / 1024.0).abs() < 1e-6, "{s:?}");
+        assert!((s.extent[1] - v.projection[1][1] * 64.0 / 1024.0).abs() < 1e-6, "{s:?}");
+        assert!((s.fade - 1.0).abs() < 1e-5, "{}", s.fade);
+        assert!((s.depth - 0.05 / 1024.0).abs() < 1e-6, "{}", s.depth);
+        assert!(sun_glow_square(&v, [-1.0, 0.0, 0.0], 1024.0).is_none(), "behind the eye");
+        assert!(sun_glow_square(&v, [1.0, 3.0, 0.0], 1024.0).is_none(), "off screen to the left");
+        // The square's pixels: centred, y down.
+        let [l, t, r, b] = s.pixels(v.size);
+        assert!(l < 1230 && r > 1230 && t < 784 && b > 784, "{:?}", [l, t, r, b]);
     }
 }
