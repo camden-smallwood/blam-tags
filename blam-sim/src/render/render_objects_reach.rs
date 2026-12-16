@@ -284,7 +284,24 @@ pub struct ReachLodView {
     /// The shadow scale `dword_180B44634`, which `sub_18028B3D0` adapts to
     /// the casters each frame (1.0 at the start).
     pub shadow_scale: f32,
+    /// A dead biped's, vehicle's or giant's ticks since it died (`game time
+    /// − unit.time_of_death`, unit `+0x320`, set by `unit_died`
+    /// `sub_180489AAC`, NONE from the unit's `new` `sub_18047D900`, never
+    /// reset; `ida_q3.md` §2); none for a living unit or another object.
+    /// A level preview has no deaths, so its callers pass none.
+    pub ticks_since_death: Option<u32>,
 }
+
+/// The dead unit's distance boost (`sub_18024B2F4` → `sub_18024B84C`):
+/// render-info byte 6 = `clamp(ticks, 0, 255)`, the scale `clamp(3 · byte
+/// / 255, 1, 1.5)`: 1 up to tick 85, 1.5 from tick 128. 1 with no death.
+pub fn reach_death_distance_boost(ticks_since_death: Option<u32>) -> f32 {
+    ticks_since_death.map_or(1.0, |ticks| (3.0 * ticks.min(255) as f32 / 255.0).clamp(1.0, 1.5))
+}
+
+/// The shadow scale's factor for a dead unit (render-info bit 0x20:
+/// `0.3`), 1 otherwise.
+const DEAD_SHADOW_SCALE: f32 = 0.3;
 
 /// `sub_18024B84C`'s alphas (output bytes `+0x89..+0x8E` over 255, kept as
 /// reals here), with `sub_18024A810`'s tessellation fade.
@@ -360,37 +377,39 @@ pub fn reach_shadow_fade(d: f32, shadow_fade: f32, scale: f32, camo: f32) -> f32
 /// `compute_lod_and_alpha` for a Reach object (`sub_18024B84C` M
 /// haloreach.dll, from `sub_18024A588`; `ida_q_reach.md` §4 and
 /// `ida_q2_reach_fade.md`), with `ramp` = [`reach_fade_ramp`]:
+/// - **boost**: a dead unit's `d' = d ·` [`reach_death_distance_boost`]
+///   for the model, imposter and detail ramps; `d' = d` otherwise;
 /// - **model**: `D = (g3 + disappear)·g1`, `B = (g3 + begin)·g1`, `α =
-///   clamp((d − D) / w, 0, 1)`, `w = B − D` below −1e-4, else −1e-4;
+///   clamp((d' − D) / w, 0, 1)`, `w = B − D` below −1e-4, else −1e-4;
 /// - **imposter** (an `imposter model` and policy not `never`), `v =
 ///   min(1.25 − 1.25·camo, 1)`: `always`, `imp = α·v` and the model alpha 0
 ///   (the jump to `xorps xmm9` at `0x18024BA7A`); `default`, `t =
-///   ramp(d, imposter render, 1, 1.5, g1)`, `imp = (1 − t)·α·v`, and the model
-///   alpha 0 when `t ≤ 0`;
-/// - **instance**: `min(model, ramp(d, instance disappear, 0.7, 4, g0))`;
-/// - **midrange / close detail**: `ramp(d, midrange|close, 0.5, 1, g2)` ×
+///   ramp(d', imposter render, 1, 1.5, g1)`, `imp = (1 − t)·α·v`, and the
+///   model alpha 0 when `t ≤ 0`;
+/// - **instance**: `min(model, ramp(d, instance disappear, 0.7, 4, g0))`
+///   (unboosted);
+/// - **midrange / close detail**: `ramp(d', midrange|close, 0.5, 1, g2)` ×
 ///   the final model alpha;
-/// - **shadow**: [`reach_shadow_fade`];
+/// - **shadow**: [`reach_shadow_fade`] at the unboosted `d`, its scale × 0.3
+///   for a dead unit;
 /// - **tessellation** (`sub_18024A810`): `1 − clamp((d − 0.6T) / (0.4T), 0,
 ///   1)` when `T > 1e-4 && T > d`, else 0;
 /// - with no render model (or one without meshes) every alpha is 0.
 ///
-/// Left out: the unit boost (render-info byte 4 bit 5: `d' = d ·
-/// clamp(3·ticks/255, 1, 1.5)` for the model, imposter and detail ramps
-/// and a 0.3 shadow scale), whose ticks count from a unit time stamp
-/// (`unit +0x320`) that was not identified, so `d' = d` here; the `flag`
-/// argument (its source untraced: it zeroes the model and makes the
-/// imposter whole); `sub_1800D4F4C`'s forced shadow (unidentified).
+/// Left out: the `flag` argument (its source untraced: it zeroes the model
+/// and makes the imposter whole); `sub_1800D4F4C`'s forced shadow
+/// (unidentified).
 pub fn reach_compute_lod_and_alpha(lod: &ReachModelLod, throttle: &ReachFadeThrottle, view: &ReachLodView) -> ReachLodAlphas {
     if !lod.render_model {
         return ReachLodAlphas::default();
     }
     let d = view.distance;
+    let boosted = d * reach_death_distance_boost(view.ticks_since_death);
     let g = throttle;
     let far = (g.imposter_cutoff + lod.disappear) * g.object;
     let near = (g.imposter_cutoff + lod.begin) * g.object;
     let width = if near - far < -LOD_EPSILON { near - far } else { -LOD_EPSILON };
-    let alpha = ((d - far) / width).clamp(0.0, 1.0);
+    let alpha = ((boosted - far) / width).clamp(0.0, 1.0);
     let mut model = alpha;
     let mut imposter = 0.0;
     if lod.has_imposter() {
@@ -399,7 +418,7 @@ pub fn reach_compute_lod_and_alpha(lod: &ReachModelLod, throttle: &ReachFadeThro
             imposter = alpha * v;
             model = 0.0;
         } else {
-            let t = reach_fade_ramp(d, lod.imposter_render, 1.0, 1.5, g.object);
+            let t = reach_fade_ramp(boosted, lod.imposter_render, 1.0, 1.5, g.object);
             imposter = (1.0 - t) * alpha * v;
             if t <= 0.0 {
                 model = 0.0;
@@ -407,14 +426,15 @@ pub fn reach_compute_lod_and_alpha(lod: &ReachModelLod, throttle: &ReachFadeThro
         }
     }
     let instance = model.min(reach_fade_ramp(d, lod.instance_disappear, 0.7, 4.0, g.instance));
-    let detail = |distance: f32| reach_fade_ramp(d, distance, 0.5, 1.0, g.detail) * model;
+    let detail = |distance: f32| reach_fade_ramp(boosted, distance, 0.5, 1.0, g.detail) * model;
+    let shadow_scale = if view.ticks_since_death.is_some() { view.shadow_scale * DEAD_SHADOW_SCALE } else { view.shadow_scale };
     let t = lod.tessellation_max;
     let tessellation = if t > LOD_EPSILON && t > d { 1.0 - ((d - 0.6 * t) / (0.4 * t)).clamp(0.0, 1.0) } else { 0.0 };
     ReachLodAlphas {
         model,
         instance,
         imposter,
-        shadow: reach_shadow_fade(d, lod.shadow_fade, view.shadow_scale, view.camo),
+        shadow: reach_shadow_fade(d, lod.shadow_fade, shadow_scale, view.camo),
         midrange: detail(lod.midrange_detail),
         close: detail(lod.close_detail),
         tessellation,
@@ -444,7 +464,27 @@ mod tests {
     const PLAIN: ReachFadeThrottle = ReachFadeThrottle { instance: 1.0, object: 1.0, detail: 1.0, imposter_cutoff: 0.0 };
 
     fn at(d: f32) -> ReachLodView {
-        ReachLodView { distance: d, camo: 0.0, shadow_scale: 1.0 }
+        ReachLodView { distance: d, camo: 0.0, shadow_scale: 1.0, ticks_since_death: None }
+    }
+
+    /// A dead unit's boost: 1 until 85 ticks after death, then up to 1.5 at
+    /// 128 and on; the model, imposter and detail ramps read `1.5 d`, the
+    /// instance ramp and the shadow the plain `d`, the shadow at 0.3 of its
+    /// distance. Control: no death, no boost.
+    #[test]
+    fn a_dead_unit_fades_by_its_boosted_distance() {
+        assert_eq!([None, Some(0), Some(85), Some(128), Some(10_000)].map(reach_death_distance_boost), [1.0, 1.0, 1.0, 1.5, 1.5]);
+        assert!((reach_death_distance_boost(Some(100)) - 300.0 / 255.0).abs() < 1e-6, "the ramp between");
+        let lod = lod(ReachImposterPolicy::Never, false);
+        let dead = |ticks| ReachLodView { ticks_since_death: Some(ticks), ..at(30.0) };
+        let living = reach_compute_lod_and_alpha(&lod, &PLAIN, &at(30.0));
+        assert_eq!(living.model, 1.0, "control: 30 is inside the begin fade");
+        let fresh = reach_compute_lod_and_alpha(&lod, &PLAIN, &dead(10));
+        assert_eq!(fresh, ReachLodAlphas { shadow: reach_shadow_fade(30.0, 30.0, 0.3, 0.0), ..living }, "before tick 85 only the shadow scale");
+        let settled = reach_compute_lod_and_alpha(&lod, &PLAIN, &dead(200));
+        assert!((settled.model - 0.5).abs() < 1e-4, "45 = 1.5 · 30, halfway down 40..50: {settled:?}");
+        assert_eq!(settled.instance, settled.model.min(reach_fade_ramp(30.0, 20.0, 0.7, 4.0, 1.0)), "the instance ramp unboosted");
+        assert_eq!(settled.shadow, reach_shadow_fade(30.0, 30.0, 0.3, 0.0));
     }
 
     /// The model fades linearly from begin to disappear; `always` hands the
