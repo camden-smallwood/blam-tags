@@ -35,7 +35,7 @@ pub const FADE: [f32; 2] = [2.0, -0.5];
 pub const DIRECT_FLOOR: f32 = 0.3;
 
 /// `RenderObjectGetShadowTypeFromObjectDefinition` (X360 0x83ABF928, MCC
-/// 0x1408A64A0) for the third-person path: a lightmap shadow (types 2, 3, 4).
+/// sapien 0x140BD48B0; [`halo4_shadow_type`]) for the third-person path: a lightmap shadow (types 2, 3, 4).
 /// `blob` is type 4, the game's blob shadow (`render_object_has_blob_shadow`):
 /// its own resolution-throttled pass (`render_third_person_shadows`
 /// 0x83A98D18, `compute_object_shadow_resolution`) and the apply without its

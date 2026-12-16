@@ -54,6 +54,16 @@
 //! ([`Halo2ShadowTracker`]). A still view takes its settled state
 //! ([`Halo2ShadowTracker::settle`], [`halo2_shadow_strengths`]: the four
 //! largest at their alpha, the rest 0).
+//!
+//! Checked against the game (`ida_q_halo2.md` §2): the mode rule, `!has
+//! parent`, the dead biped's two seconds, the 0.09 cut and the 32/4
+//! tracker match. Not modelled, none of which changes a level at rest
+//! without camouflage: the object flag veto (`obj[+6] & 1`, bit 16 of the
+//! `+4` flags, meaning not traced), which casts nothing; active camouflage,
+//! which multiplies the alpha by `1 − camo` (`unit[+764]`, and the `0x11000088`
+//! camo function on units); a child that casts nothing borrowing its
+//! ultimate parent's alpha (the draw then skips any child anyway); and the
+//! creature blob.
 
 use std::collections::HashMap;
 
