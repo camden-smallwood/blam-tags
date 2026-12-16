@@ -629,3 +629,64 @@ pub(crate) fn read_environment_objects(root: &TagStruct<'_>, game: GameId) -> Ve
         })
         .collect()
 }
+
+// ---------------------------------------------------------------------------
+// The camera outside the BSP (Ares `render/old_render_debug.cpp`'s
+// `render_debug_lost_camera` and `debug_structure_automatic`): the engine's
+// own tests; the drawing is blam-render's `render_debug_structure`.
+
+/// Whether Sapien would call the camera at `eye` lost: Halo CE and Halo 2
+/// when the point is in no leaf (`structure_bsp_leaf_index_from_point`,
+/// Halo 2 `render_structure_find_camera`), Halo 3 on when it is in no
+/// cluster (`c_world_view::get_starting_cluster`).
+pub fn camera_lost(level: &crate::scenario::scenario_zone_state::Level, eye: [f32; 3]) -> bool {
+    use crate::physics::collisions::LeafLocator as _;
+    let p = RealPoint3d { x: eye[0], y: eye[1], z: eye[2] };
+    match level.scenario.game {
+        GameId::HaloCe | GameId::Halo2 => level.collision.leaf_at(level.active, p).is_none(),
+        _ => level.collision.cluster_at(level.active, p).is_none(),
+    }
+}
+
+/// Whether `game`'s Sapien fills the invisible collision surfaces (Halo CE
+/// `0x53CEF5`, Halo 2 MCC `render_debug_polygon` `0x7FF360`).
+pub fn fills_invisible_surfaces(game: GameId) -> bool {
+    matches!(game, GameId::HaloCe | GameId::Halo2)
+}
+
+/// Whether `game`'s Sapien writes depth with the lost camera's lines (Halo 2
+/// only: `render_debug_begin` → `rasterizer_debug_begin(1)`).
+pub fn lines_write_depth(game: GameId) -> bool {
+    game == GameId::Halo2
+}
+
+/// The structure tags of `level`'s active BSPs.
+pub fn active_structures(level: &crate::scenario::scenario_zone_state::Level) -> Vec<TagRef> {
+    level
+        .bsps
+        .iter()
+        .filter(|b| level.active.contains(b.index))
+        .filter_map(|b| level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.clone()))
+        .collect()
+}
+
+/// The union of `structures`' `world bounds`; `None` when none reads or
+/// the union holds no x extent (Halo 3's `world_bounds.x1 > x0`).
+pub fn world_bounds(structures: &[TagRef], provider: &crate::tag_files::BackendTags) -> Option<crate::math::bounds::Aabb> {
+    use crate::math::bounds::Aabb;
+    let mut union = Aabb::EMPTY;
+    for r in structures {
+        let Ok(tag) = provider.read_tag(&r.group, &r.path) else { continue };
+        let root = tag.root();
+        let [x, y, z] = ["world bounds x", "world bounds y", "world bounds z"].map(|name| root.read_real_bounds(name));
+        union = union.union(Aabb { min: [x.lower, y.lower, z.lower], max: [x.upper, y.upper, z.upper] });
+    }
+    (union.max[0] > union.min[0]).then_some(union)
+}
+
+/// The cluster holding `p` among the level's active BSPs (the camera's,
+/// for the PVS debug).
+pub fn cluster_at(level: &crate::scenario::scenario_zone_state::Level, p: [f32; 3]) -> Option<crate::structures::structure_bsp_constants::ClusterReference> {
+    use crate::physics::collisions::LeafLocator as _;
+    level.collision.cluster_at(level.active, blam_tags::math::RealPoint3d { x: p[0], y: p[1], z: p[2] })
+}

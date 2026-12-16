@@ -11,8 +11,13 @@
 //! Halo 2 (MCC `0x529710`), Halo 3 (Ares, MCC `0x1801BD724`), ODST
 //! (`0x1406380F0`, portal test `0x140637620`), Reach and Halo 4.
 
+use std::collections::HashMap;
+
+use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint2d, RealPoint3d};
 
+use crate::math::bounds::BoundingSphere;
+use crate::scenario::scenario_constants::BspIndex;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::visibility::visibility_collection::{Portal, PortalGraph};
 use crate::visibility::visibility_projections_and_volumes::plane_distance;
@@ -128,6 +133,139 @@ pub(crate) fn convex_hull2d_test_circle(points: &[RealPoint2d], p: RealPoint2d, 
         }
     }
     true
+}
+
+/// The most clusters one object joins (`MAXIMUM_CLUSTERS_PER_DATUM`, Ares
+/// `cluster_partitions.cpp:42`).
+pub const MAXIMUM_CLUSTERS_PER_OBJECT: usize = 256;
+
+/// How far an object's centre is raised when it lies in no cluster
+/// (`k_soft_surface_maximum_sink`, Ares `objects.cpp:636`; the retry in
+/// `object_reconnect_to_map`).
+pub const SOFT_SURFACE_MAXIMUM_SINK: f32 = 0.2;
+
+/// `p` as the engine's point.
+pub fn engine_point(p: [f32; 3]) -> RealPoint3d {
+    RealPoint3d { x: p[0], y: p[1], z: p[2] }
+}
+
+/// Where an object is looked for when its bounding sphere's centre is in
+/// no cluster (`object_reconnect_to_map`, the location it hands
+/// `cluster_partition_reconnect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectLocationRetry {
+    /// Halo 2: at the object's position (MCC halo2_tag_test `0x8733E0`:
+    /// `scenario_location_from_point(object->bounding_sphere_center)`, and
+    /// on no cluster again from the position `object_set_position` stores).
+    /// An elevator whose sphere centre sinks into the floor under it is
+    /// still found from its origin in the shaft.
+    Position,
+    /// The centre raised [`SOFT_SURFACE_MAXIMUM_SINK`] (Ares
+    /// `objects.cpp:8417`, Halo 3 on).
+    SoftSurfaceSink,
+}
+
+impl ObjectLocationRetry {
+    /// The rule `game`'s `object_reconnect_to_map` follows.
+    pub fn for_game(game: GameId) -> Self {
+        if game == GameId::Halo2 { ObjectLocationRetry::Position } else { ObjectLocationRetry::SoftSurfaceSink }
+    }
+
+    /// The cluster an object with this sphere `centre` and `position` is
+    /// located in, by `locate` (the cluster holding a point).
+    pub fn locate(self, locate: &dyn Fn([f32; 3]) -> Option<ClusterReference>, centre: [f32; 3], position: [f32; 3]) -> Option<ClusterReference> {
+        locate(centre).or_else(|| match self {
+            ObjectLocationRetry::Position => locate(position),
+            ObjectLocationRetry::SoftSurfaceSink => locate([centre[0], centre[1], centre[2] + SOFT_SURFACE_MAXIMUM_SINK]),
+        })
+    }
+}
+
+/// Which clusters list each object's instances.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ObjectPartition {
+    /// Per cluster, the object instances it lists (scene instance indices,
+    /// in scene order).
+    pub clusters: HashMap<(BspIndex, u16), Vec<u32>>,
+    /// Each placed object instance's location cluster.
+    pub location: HashMap<u32, ClusterReference>,
+    /// Objects partitioned (instances sharing an object pick id are one).
+    pub objects: usize,
+    /// Objects whose centre is in no cluster: listed nowhere.
+    pub outside: usize,
+    /// Objects that reached more than [`MAXIMUM_CLUSTERS_PER_OBJECT`]
+    /// clusters (the engine's "touched too many clusters").
+    pub overflowed: usize,
+}
+
+/// A sphere holding both.
+pub fn merge_spheres(a: BoundingSphere, b: BoundingSphere) -> BoundingSphere {
+    let d: [f32; 3] = std::array::from_fn(|k| b.center[k] - a.center[k]);
+    let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if distance + b.radius <= a.radius {
+        return a;
+    }
+    if distance + a.radius <= b.radius {
+        return b;
+    }
+    let radius = (distance + a.radius + b.radius) * 0.5;
+    let t = (radius - a.radius) / distance.max(f32::MIN_POSITIVE);
+    BoundingSphere { center: std::array::from_fn(|k| a.center[k] + d[k] * t), radius }
+}
+
+/// One object to partition: its sphere, its position (its first
+/// instance's origin, or its ultimate parent's) and the scene instances
+/// that draw it.
+#[derive(Debug, Clone)]
+pub struct ObjectGroup {
+    pub sphere: BoundingSphere,
+    pub position: [f32; 3],
+    pub instances: Vec<u32>,
+}
+
+/// Locate and list each of `groups` (`object_reconnect_to_map` →
+/// `cluster_partition_reconnect`): `locate` gives the cluster holding a
+/// point (retried as `retry` says), and `reach(start, centre, radius, max)`
+/// the clusters the sphere reaches from there, at most
+/// [`MAXIMUM_CLUSTERS_PER_OBJECT`].
+///
+/// With `contact` (a sphere's contact cluster,
+/// `objects::objects::sphere_contact_cluster`), Halo 3's rule: a group is
+/// first located as `object_find_initial_location` (`0x14094B5E0`) does,
+/// before `retry`: the sphere's centre, else where the sphere touches the
+/// structure, else the position.
+pub fn partition_object_groups(
+    groups: Vec<ObjectGroup>,
+    retry: ObjectLocationRetry,
+    contact: Option<&dyn Fn([f32; 3], f32) -> Option<ClusterReference>>,
+    locate: &dyn Fn([f32; 3]) -> Option<ClusterReference>,
+    reach: &dyn Fn(ClusterReference, [f32; 3], f32, usize) -> Vec<ClusterReference>,
+) -> ObjectPartition {
+    let mut out = ObjectPartition { objects: groups.len(), ..ObjectPartition::default() };
+    for ObjectGroup { sphere, position, instances } in groups {
+        let initial = contact.and_then(|contact| {
+            locate(sphere.center).or_else(|| contact(sphere.center, sphere.radius)).or_else(|| locate(position))
+        });
+        let Some(start) = initial.or_else(|| retry.locate(locate, sphere.center, position)) else {
+            out.outside += 1;
+            continue;
+        };
+        let mut clusters = reach(start, sphere.center, sphere.radius, MAXIMUM_CLUSTERS_PER_OBJECT + 1);
+        if clusters.len() > MAXIMUM_CLUSTERS_PER_OBJECT {
+            out.overflowed += 1;
+            clusters.truncate(MAXIMUM_CLUSTERS_PER_OBJECT);
+        }
+        for &i in &instances {
+            out.location.insert(i, start);
+        }
+        for c in clusters {
+            out.clusters.entry((c.bsp, c.cluster)).or_default().extend_from_slice(&instances);
+        }
+    }
+    for list in out.clusters.values_mut() {
+        list.sort_unstable();
+    }
+    out
 }
 
 #[cfg(test)]

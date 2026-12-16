@@ -44,19 +44,19 @@
 //! audio blocks, Halo 4 (and H2AMP) rows only; see [`zone_set_pvs_generate`]
 //! for what is generated per game.
 
-use blam_tags::TagStruct;
+use blam_tags::{TagFile, TagStruct};
 use blam_tags::game::GameId;
 use blam_tags::math::RealPlane3d;
 use blam_tags::{TagFieldData, TagStructMut};
 use blam_tags_definitions::structures::structure_bsp_definitions::ClusterPortal;
 
-use crate::physics::collisions::LeafLocator;
+use crate::physics::collisions::{BspCollision, LeafLocator, LevelCollision};
 use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
 use crate::scenario::scenario_pvs::{CutsceneFlagInput, StoredBspPvs, StoredZoneSetPvs, rebuild_audio_clusters};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_seams::{SeamMap, SeamMapping};
-use crate::tag_files::decode_block;
-use crate::visibility::visibility_collection::{Portal, PortalGraph};
+use crate::tag_files::{BackendTags, decode_block};
+use crate::visibility::visibility_collection::{Portal, PortalGraph, portal_graph_build_with};
 
 /// `k_maximum_skies_visible_per_cluster` (tool `0x14098F620`: "cluster
 /// #%d#%d can see more than %d skies").
@@ -1043,6 +1043,114 @@ fn write_neighbors(e: &mut TagStructMut<'_>, neighbors: &[Vec<u8>]) {
 pub fn generated_bsps(pvs: &StoredZoneSetPvs) -> Vec<BspIndex> {
     let mask: BspMask = pvs.mask;
     mask.iter().collect()
+}
+
+
+/// The zone sets of a scenario `document`.
+pub fn zone_set_count(document: &TagFile) -> usize {
+    document.root().field("zone sets").and_then(|f| f.as_block()).map_or(0, |b| b.len())
+}
+
+/// Zone set `zone_set`'s `pvs index` (negative: none).
+pub fn zone_set_pvs_index(root: TagStruct<'_>, zone_set: usize) -> Option<i16> {
+    root.field("zone sets")?.as_block()?.element(zone_set).map(|e| e.read_block_index("pvs index"))
+}
+
+/// The BSPs zone set `zone_set` loads.
+fn zone_set_mask(root: TagStruct<'_>, zone_set: usize) -> Option<BspMask> {
+    let e = root.field("zone sets")?.as_block()?.element(zone_set)?;
+    Some(BspMask(e.read_int_any("bsp zone flags")? as u32))
+}
+
+/// What [`zone_sets_pvs_generate`] made: a copy of the scenario with each
+/// chosen zone set's PVS written into it, which `zone set pvs` elements it
+/// wrote (sorted; those at or past `original_len` are new), and per zone set
+/// what the log says (Sapien's "recomputing zone set (%d) pvs").
+pub struct ZoneSetsPvsWritten {
+    pub copy: TagFile,
+    pub written: Vec<usize>,
+    pub original_len: usize,
+    pub notes: Vec<String>,
+}
+
+/// Each of `zone_sets`' PVS generated from scenario `document` and its BSPs
+/// read through `provider` ([`zone_set_pvs_generate`] over the portal graph),
+/// written into a copy by [`zone_set_pvs_write`]. Refused (nothing
+/// generated) for a zone set past the block, one with no BSPs or whose BSPs
+/// would not read, and a game without a zone-set PVS (Halo CE and Halo 2).
+pub fn zone_sets_pvs_generate(document: &TagFile, game: GameId, provider: &BackendTags, zone_sets: &[usize]) -> Result<ZoneSetsPvsWritten, String> {
+    let root = document.root();
+    let count = zone_set_count(document);
+    let bsp_paths: Vec<Option<(String, String)>> = root
+        .field("structure bsps")
+        .and_then(|f| f.as_block())
+        .map(|b| {
+            b.iter()
+                .map(|e| e.read_tag_ref_path("structure bsp").filter(|p| !p.is_empty()).map(|p| ("scenario_structure_bsp".to_owned(), p)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let sky_count = root.field("skies").and_then(|f| f.as_block()).map_or(0, |b| b.len());
+    let default_skies: Vec<(BspIndex, Option<i16>)> = root
+        .field("structure bsps")
+        .and_then(|f| f.as_block())
+        .map(|b| b.iter().enumerate().map(|(i, e)| (i as BspIndex, e.field("default sky").map(|_| e.read_block_index("default sky")).filter(|&s| s >= 0))).collect())
+        .unwrap_or_default();
+    let cutscene_flags: Vec<CutsceneFlagInput> = root
+        .field("cutscene flags")
+        .and_then(|f| f.as_block())
+        .map(|b| {
+            b.iter()
+                .map(|e| CutsceneFlagInput { name: e.read_string_id("name").or_else(|| e.read_string("name")).unwrap_or_default(), position: e.read_point3d("position") })
+                .collect()
+        })
+        .unwrap_or_default();
+    let original_len = root.field("zone set pvs").and_then(|f| f.as_block()).map_or(0, |b| b.len());
+    let mut copy = document.clone();
+    let mut written: Vec<usize> = Vec::new();
+    let mut notes = Vec::new();
+    for &zone_set in zone_sets {
+        if zone_set >= count {
+            return Err(format!("zone set {zone_set} is past the scenario's {count}"));
+        }
+        let mask = zone_set_mask(document.root(), zone_set).ok_or_else(|| format!("zone set {zone_set} names no BSPs"))?;
+        let mut bsps: Vec<(BspIndex, TagFile)> = Vec::new();
+        let mut collision = LevelCollision::default();
+        for (i, path) in bsp_paths.iter().enumerate() {
+            let i = i as BspIndex;
+            if !mask.contains(i) {
+                continue;
+            }
+            let Some((group, path)) = path else { continue };
+            let tag = provider.read_tag(group, path).map_err(|e| format!("zone set {zone_set}: BSP {i} {path}: {e}"))?;
+            let bsp = BspCollision::from_structure_bsp(i, tag.root(), game).map_err(|e| format!("zone set {zone_set}: BSP {i} {path}: {e:?}"))?;
+            collision.insert(bsp);
+            bsps.push((i, tag));
+        }
+        if bsps.is_empty() {
+            return Err(format!("zone set {zone_set} loads no BSP"));
+        }
+        let planes = |i: BspIndex| collision.bsp(i).map_or(&[][..], |b| b.structure.planes.as_slice());
+        let graph_inputs: Vec<(BspIndex, TagStruct<'_>, &[RealPlane3d])> = bsps.iter().map(|(i, t)| (*i, t.root(), planes(*i))).collect();
+        let graph = portal_graph_build_with(game, &graph_inputs, None, None);
+        let inputs = PvsGenerateInputs {
+            game: Some(game),
+            plane_indices: bsps.iter().map(|(i, t)| (*i, portal_plane_indices(game, t.root()))).collect(),
+            sky_count,
+            default_skies: default_skies.clone(),
+            cutscene_flags: cutscene_flags.clone(),
+            context: PvsBuildContext::Game,
+        };
+        let generated = zone_set_pvs_generate(&graph, &inputs, Some(&collision)).ok_or_else(|| format!("{game:?} has no zone-set PVS"))?;
+        let clusters: usize = generated.pvs.bsps.iter().map(|b| b.cluster_pvs.len()).sum();
+        let index = zone_set_pvs_write(&mut copy.root_mut(), zone_set, &generated.pvs).map_err(|e| format!("zone set {zone_set}: {e:?}"))?;
+        notes.push(format!("recomputing zone set ({zone_set}) pvs: {clusters} clusters over {} BSPs, written to zone set pvs[{index}]", bsps.len()));
+        if !written.contains(&index) {
+            written.push(index);
+        }
+    }
+    written.sort_unstable();
+    Ok(ZoneSetsPvsWritten { copy, written, original_len, notes })
 }
 
 #[cfg(test)]

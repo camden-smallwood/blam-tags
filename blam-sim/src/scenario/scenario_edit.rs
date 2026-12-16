@@ -42,15 +42,18 @@
 use std::fmt::{self, Write as _};
 
 use blam_tags::game::GameId;
-use blam_tags::math::{RealEulerAngles3d, RealPoint3d};
+use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
 use blam_tags::{
-    TagBlockElement, TagFieldData, TagFieldDefinition, TagFieldPath, TagFile, TagStruct, TagStructDefinition, TagStructMut, clean_field_name,
+    TagBlockElement, TagFieldData, TagFieldDefinition, TagFieldPath, TagFieldType, TagFile, TagStruct, TagStructDefinition, TagStructMut, clean_field_name,
 };
 
 use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::{MergeLog, Placement, PlacementSource, ScenarioError, scenario_load};
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_subjects::{ElementIndex, NameField, Orientation, SubjectBlock, SubjectBlockId, row};
+use crate::math::real_math::{cross, dot};
+use crate::render::render_objects_static_lighting::euler_basis;
+use crate::scenario::scenario_subjects::{ElementIndex, NameField, Orientation, SubjectBlock, SubjectBlockId, SubjectOrientation, SubjectRef, row};
+use crate::scenario::structure_meta_halo4::rotation_to_angles;
 use crate::tag_files::BackendTags;
 
 // ---------------------------------------------------------------------------
@@ -719,6 +722,315 @@ pub fn scenario_model_document(tag: &TagFile, game: GameId) -> Result<crate::sce
 // ---------------------------------------------------------------------------
 // Tests
 
+// ---------------------------------------------------------------------------
+// The scenario editor's batches, engine half: transform writes (as field
+// paths and the field parser's text), mass transforms, new unique ids and
+// the fix-ups a copied element needs.
+
+/// One subject's new transform; `None` leaves that part as it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformEdit {
+    pub subject: SubjectRef,
+    pub position: Option<RealPoint3d>,
+    /// In the engine's reading of orientations (the subject table's); it is
+    /// written in the row's own storage, see [`orientation_edits`].
+    pub orientation: Option<SubjectOrientation>,
+    /// Placements only (Halo 2 on).
+    pub scale: Option<f32>,
+}
+
+/// Sapien's Transform objects (dialogs 20026–20028, ODST / Reach / Halo 4;
+/// undo labels "Mass Transform / Rotate / Reflect", `halo4.md` §2). The
+/// rotation's pivot and the reflection plane's meaning are not in the
+/// census: the rotation turns about the axis through the world origin, the
+/// reflection mirrors in the plane through `point` with `normal`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MassTransform {
+    Translate { offset: [f32; 3] },
+    Rotate { axis: [f32; 3], degrees: f32 },
+    Mirror { point: [f32; 3], normal: [f32; 3] },
+}
+
+/// A real as the field parser reads it back exactly: Rust's shortest
+/// round-trip form.
+fn real_text(v: f32) -> String {
+    format!("{v}")
+}
+
+/// An angle (radians) in the unit the field parser expects: degrees when
+/// `degrees` (the host's preference), else radians.
+fn angle_text(radians: f32, degrees: bool) -> String {
+    if degrees { real_text(radians.to_degrees()) } else { real_text(radians) }
+}
+
+fn point_text(p: RealPoint3d) -> String {
+    format!("{}, {}, {}", real_text(p.x), real_text(p.y), real_text(p.z))
+}
+
+fn vector_text(v: RealVector3d) -> String {
+    format!("{}, {}, {}", real_text(v.i), real_text(v.j), real_text(v.k))
+}
+
+fn euler_text(e: RealEulerAngles3d, components: usize, degrees: bool) -> String {
+    let parts = [e.yaw, e.pitch, e.roll];
+    parts[..components].iter().map(|&a| angle_text(a, degrees)).collect::<Vec<_>>().join(", ")
+}
+
+fn field_type_at(tag: &TagFile, path: &str) -> Option<TagFieldType> {
+    tag.root().field_path(path).map(|f| f.field_type())
+}
+
+
+/// One subject's field edits in `tag`, a tag of `role` (the scenario, or
+/// the resource tag holding it), as (field path, the field parser's text);
+/// angles in degrees when `degrees`, else radians.
+pub fn transform_edits(tag: &TagFile, game: GameId, role: TagRole, edit: &TransformEdit, degrees: bool) -> Result<Vec<(String, String)>, String> {
+    let (Some(block), Some(index)) = (edit.subject.block_id(), edit.subject.element_index()) else {
+        return Err("not an element".to_owned());
+    };
+    let paths = subject_paths(game, block, role).ok_or("its block has no row in this game")?;
+    let row = paths.row;
+    let mut out = Vec::new();
+    if let Some(p) = edit.position {
+        let field = row.position.ok_or_else(|| format!("{} keep their position in their shape", row.label))?;
+        out.push((paths.field_path(&index, field), point_text(p)));
+    }
+    if let Some(o) = &edit.orientation {
+        orientation_edits_at(tag, row, &|field| paths.field_path(&index, field), o, degrees, &mut out)?;
+    }
+    if let Some(scale) = edit.scale {
+        let SubjectRef::Placement { kind, block_index, .. } = edit.subject else {
+            return Err("only objects have a scale".to_owned());
+        };
+        let paths = placement_paths(tag.root().definition(), game, kind, role).map_err(|e| e.to_string())?;
+        let field = paths.scale.ok_or("objects of this game have no scale")?;
+        out.push((paths.field_path(block_index, field), real_text(scale)));
+    }
+    Ok(out)
+}
+
+/// An orientation's field edits, with the element's field paths from `path_of` (a
+/// resource tag names its blocks its own way).
+pub fn orientation_edits_at(
+    tag: &TagFile,
+    row: &SubjectBlock,
+    path_of: &dyn Fn(&str) -> String,
+    o: &SubjectOrientation,
+    degrees: bool,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let mismatch = |stored: &str| format!("{} store {stored}, not {}", row.label, orientation_name(o));
+    match row.orientation {
+        Orientation::Yaw(field) | Orientation::Euler2d(field) | Orientation::Euler3d(field) => {
+            let e = as_euler(o).ok_or_else(|| mismatch("euler angles"))?;
+            let path = path_of(field);
+            let input = match field_type_at(tag, &path) {
+                Some(TagFieldType::Angle) => angle_text(e.yaw, degrees),
+                Some(TagFieldType::RealEulerAngles2d) => euler_text(e, 2, degrees),
+                Some(TagFieldType::RealEulerAngles3d) => euler_text(e, 3, degrees),
+                other => return Err(format!("{path} is not a facing ({other:?})")),
+            };
+            out.push((path, input));
+        }
+        Orientation::YawPitch { yaw, pitch } => {
+            let e = as_euler(o).ok_or_else(|| mismatch("a yaw and a pitch"))?;
+            out.push((path_of(yaw), angle_text(e.yaw, degrees)));
+            out.push((path_of(pitch), angle_text(e.pitch, degrees)));
+        }
+        Orientation::Quaternion(field) => {
+            let SubjectOrientation::Quaternion(q) = o else { return Err(mismatch("a quaternion")) };
+            let input = format!("{}, {}, {}, {}", real_text(q.i), real_text(q.j), real_text(q.k), real_text(q.w));
+            out.push((path_of(field), input));
+        }
+        Orientation::Forward(field) => {
+            let (forward, _) = as_basis(o).ok_or_else(|| mismatch("a forward vector"))?;
+            out.push((path_of(field), vector_text(forward)));
+        }
+        Orientation::ForwardUp { forward, up } => {
+            let (f, u) = as_basis(o).ok_or_else(|| mismatch("a forward and an up vector"))?;
+            let u = u.ok_or_else(|| mismatch("a forward and an up vector"))?;
+            out.push((path_of(forward), vector_text(f)));
+            out.push((path_of(up), vector_text(u)));
+        }
+        Orientation::DecalYawPitch { yaw, pitch } => {
+            let SubjectOrientation::DecalYawPitch { yaw: y, pitch: p } = *o else { return Err(mismatch("a raw decal yaw and pitch")) };
+            out.push((path_of(yaw), y.to_string()));
+            out.push((path_of(pitch), p.to_string()));
+        }
+        Orientation::None | Orientation::Halo1TriggerVolume => return Err(format!("{} store no orientation of their own", row.label)),
+    }
+    Ok(())
+}
+
+fn orientation_name(o: &SubjectOrientation) -> &'static str {
+    match o {
+        SubjectOrientation::None => "no orientation",
+        SubjectOrientation::Euler(_) => "euler angles",
+        SubjectOrientation::Quaternion(_) => "a quaternion",
+        SubjectOrientation::Basis { .. } => "a forward/up basis",
+        SubjectOrientation::DecalYawPitch { .. } => "a raw decal yaw and pitch",
+    }
+}
+
+fn as_euler(o: &SubjectOrientation) -> Option<RealEulerAngles3d> {
+    match *o {
+        SubjectOrientation::Euler(e) => Some(e),
+        SubjectOrientation::Basis { forward, up: Some(up) } => Some(rotation_to_angles(basis_rows(forward.to_array(), up.to_array()))),
+        _ => None,
+    }
+}
+
+fn as_basis(o: &SubjectOrientation) -> Option<(RealVector3d, Option<RealVector3d>)> {
+    match *o {
+        SubjectOrientation::Basis { forward, up } => Some((forward, up)),
+        SubjectOrientation::Euler(e) => {
+            let [f, _, u] = euler_basis(e);
+            Some((vector(f), Some(vector(u))))
+        }
+        _ => None,
+    }
+}
+
+fn vector(v: [f32; 3]) -> RealVector3d {
+    RealVector3d { i: v[0], j: v[1], k: v[2] }
+}
+
+fn normalized(v: [f32; 3]) -> Option<[f32; 3]> {
+    let len = dot(v, v).sqrt();
+    (len > 1e-6).then(|| v.map(|c| c / len))
+}
+
+/// `euler_basis`' rows (forward, left, up) from a forward and an up: left
+/// is `up × forward`, as the engine's zero rotation has it.
+pub fn basis_rows(forward: [f32; 3], up: [f32; 3]) -> [[f32; 3]; 3] {
+    [forward, cross(up, forward), up]
+}
+
+/// P3-A's placement paths for `kind`, resolved in the scenario's own layout.
+pub fn scenario_placement_paths(tag: &TagFile, game: GameId, kind: ObjectType) -> Result<PlacementPaths, String> {
+    placement_paths(tag.root().definition(), game, kind, TagRole::Scenario).map_err(|e| e.to_string())
+}
+
+/// Hands out the unique ids new placements get, by Sapien's rule (P3-A's
+/// `next_unique_id`: the scenario's `object_salts[type]/salt`, then +1), and
+/// the salt writes that go with them. Several ids of one type in a batch take
+/// successive salts (`editor_unique_id`), and each salt is written once, at
+/// the value after the last one used.
+pub struct IdAlloc<'a> {
+    ctx: UniqueIdContext<'a>,
+    /// Per salt used: its positional path, the type index, the next salt.
+    salts: Vec<(String, u32, i32)>,
+}
+
+impl<'a> IdAlloc<'a> {
+    /// An allocator for a batch in the scenario at `scenario_path` (Halo 4's
+    /// unique-id hash takes the current layer's path; the scenario's is safe).
+    pub fn new(scenario_path: &'a str) -> Self {
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        IdAlloc { ctx: UniqueIdContext { time, layer_tag_path: scenario_path }, salts: Vec::new() }
+    }
+
+    /// The next id for a new `kind`; `None` in Halo CE (no object ids).
+    pub fn next(&mut self, tag: &TagFile, game: GameId, kind: ObjectType) -> Result<Option<i32>, String> {
+        let Some(probe) = next_unique_id(tag.root(), game, kind, &self.ctx).map_err(|e| e.to_string())? else { return Ok(None) };
+        if let Some(entry) = self.salts.iter_mut().find(|e| e.0 == probe.salt.positional_path) {
+            let id = editor_unique_id(game, entry.2, entry.1, &self.ctx).map_err(|e| e.to_string())?;
+            entry.2 += 1;
+            return Ok(Some(id));
+        }
+        // `object_salts[N]/salt`: N is the type index the id was made with.
+        let type_index = probe
+            .salt
+            .path
+            .split_once('[')
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .and_then(|(n, _)| n.parse().ok())
+            .ok_or_else(|| format!("{}: no type index", probe.salt.path))?;
+        self.salts.push((probe.salt.positional_path, type_index, probe.salt.value));
+        Ok(Some(probe.unique_id))
+    }
+
+    /// The salt writes (field path, value) on the scenario.
+    pub fn salt_edits(&self) -> Vec<(String, String)> {
+        self.salts.iter().map(|(path, _, next)| (path.clone(), next.to_string())).collect()
+    }
+}
+
+/// The values a copy of `subject`'s block changes once appended: a new
+/// unique id for a placement, and its object name cleared (`NONE`) unless
+/// `keep_name` (a name index names one object).
+pub fn copy_fixups(tag: &TagFile, game: GameId, block: SubjectBlockId, ids: &mut IdAlloc<'_>, keep_name: bool) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    if let SubjectBlockId::Object(kind) = block
+        && let Some(field) = scenario_placement_paths(tag, game, kind)?.unique_id
+        && let Some(id) = ids.next(tag, game, kind)?
+    {
+        out.push((field.to_owned(), id.to_string()));
+    }
+    if !keep_name
+        && let Some(NameField::ObjectName(field)) = row(game, block).and_then(|r| r.name)
+    {
+        out.push((field.to_owned(), "NONE".to_owned()));
+    }
+    Ok(out)
+}
+
+/// A rotation matrix (rows) turning `angle` radians about unit `axis`.
+fn axis_rotation(axis: [f32; 3], angle: f32) -> [[f32; 3]; 3] {
+    let [x, y, z] = axis;
+    let (s, c) = angle.sin_cos();
+    let t = 1.0 - c;
+    [
+        [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+        [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+        [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+    ]
+}
+
+fn apply(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
+}
+
+/// Where `op` takes a point, and the new rows of a basis (`None`: a
+/// translate leaves orientations).
+pub fn mass_point(op: MassTransform, p: [f32; 3]) -> [f32; 3] {
+    match op {
+        MassTransform::Translate { offset } => [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]],
+        MassTransform::Rotate { axis, degrees } => match normalized(axis) {
+            Some(axis) => apply(&axis_rotation(axis, degrees.to_radians()), p),
+            None => p,
+        },
+        MassTransform::Mirror { point, normal } => match normalized(normal) {
+            Some(n) => {
+                let d = dot([p[0] - point[0], p[1] - point[1], p[2] - point[2]], n);
+                [p[0] - 2.0 * d * n[0], p[1] - 2.0 * d * n[1], p[2] - 2.0 * d * n[2]]
+            }
+            None => p,
+        },
+    }
+}
+
+/// The orientation `op` gives an object turned by `e`: its forward and up
+/// turned (or mirrored) and left rebuilt as `up × forward`, so a mirrored
+/// object keeps a proper rotation. `None` for a translate.
+pub fn mass_rotation(op: MassTransform, e: RealEulerAngles3d) -> Option<RealEulerAngles3d> {
+    let [f, _, u] = euler_basis(e);
+    let turn = |v: [f32; 3]| -> [f32; 3] {
+        match op {
+            MassTransform::Translate { .. } => v,
+            MassTransform::Rotate { axis, degrees } => normalized(axis).map_or(v, |axis| apply(&axis_rotation(axis, degrees.to_radians()), v)),
+            MassTransform::Mirror { normal, .. } => normalized(normal).map_or(v, |n| {
+                let d = dot(v, n);
+                [v[0] - 2.0 * d * n[0], v[1] - 2.0 * d * n[1], v[2] - 2.0 * d * n[2]]
+            }),
+        }
+    };
+    match op {
+        MassTransform::Translate { .. } => None,
+        _ => Some(rotation_to_angles(basis_rows(turn(f), turn(u)))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use blam_tags::test_kits::{definition, definitions_root, kit_tags};
@@ -1019,5 +1331,35 @@ mod tests {
             Some(TagFieldData::ShortBlockIndex(i)) | Some(TagFieldData::ShortInteger(i)) => i as u16,
             other => panic!("palette index {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod transform_tests {
+    use super::*;
+
+    /// The basis inverse undoes the engine's basis; control: swapping yaw
+    /// and roll does not.
+    #[test]
+    fn the_basis_inverse_matches_the_engines_basis() {
+        for (yaw, pitch, roll) in [(0.3, -0.7, 1.1), (-2.0, 0.4, 0.0), (1.0, 1.2, -2.5)] {
+            let e = RealEulerAngles3d { yaw, pitch, roll };
+            let back = rotation_to_angles(euler_basis(e));
+            let (a, b) = (euler_basis(e), euler_basis(back));
+            for r in 0..3 {
+                for c in 0..3 {
+                    assert!((a[r][c] - b[r][c]).abs() < 1e-5, "{e:?} → {back:?}");
+                }
+            }
+            let swapped = euler_basis(RealEulerAngles3d { yaw: roll, pitch, roll: yaw });
+            assert!((0..3).any(|r| (0..3).any(|c| (a[r][c] - swapped[r][c]).abs() > 1e-3)));
+        }
+        // A quarter turn about z moves +x to +y and turns the yaw by 90°.
+        let op = MassTransform::Rotate { axis: [0.0, 0.0, 1.0], degrees: 90.0 };
+        let p = mass_point(op, [1.0, 0.0, 0.0]);
+        assert!(p[0].abs() < 1e-5 && (p[1] - 1.0).abs() < 1e-5, "{p:?}");
+        let turned = mass_rotation(op, RealEulerAngles3d { yaw: 0.0, pitch: 0.0, roll: 0.0 }).unwrap();
+        assert!((euler_basis(turned)[0][1] - 1.0).abs() < 1e-5, "forward is +y: {turned:?}");
+        assert!(mass_rotation(MassTransform::Translate { offset: [1.0, 0.0, 0.0] }, turned).is_none());
     }
 }

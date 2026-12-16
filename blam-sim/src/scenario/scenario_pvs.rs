@@ -434,6 +434,42 @@ pub fn audio_clusters_agree(g: &PortalGraph, a: &AudioClusters, b: &AudioCluster
     })
 }
 
+// ---------------------------------------------------------------------------
+// The PVS debug's cluster and its set
+
+/// The clusters `from`'s stored PVS row holds (doors open): the engine's
+/// bits. `None` when the level stores no PVS for it.
+pub fn pvs_set(level: &crate::scenario::scenario_zone_state::Level, from: ClusterReference) -> Option<Vec<ClusterReference>> {
+    level.portals.pvs_row(from)
+}
+
+/// Where the PVS debug takes its cluster from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PvsSource {
+    /// The cluster the camera stands in (the walk's start).
+    #[default]
+    Camera,
+    /// The first cluster in the selection (a structure click selects one).
+    Selection,
+    /// A cluster the card names.
+    Fixed(ClusterReference),
+}
+
+impl PvsSource {
+    /// The cluster it names now.
+    /// `selected` is the host's selection, in order.
+    pub fn resolve(self, camera: Option<ClusterReference>, selected: &[crate::scenario::scenario_subjects::SubjectRef]) -> Option<ClusterReference> {
+        match self {
+            PvsSource::Camera => camera,
+            PvsSource::Selection => selected.iter().find_map(|s| match *s {
+                crate::scenario::scenario_subjects::SubjectRef::Cluster { bsp, cluster } => Some(ClusterReference { bsp, cluster }),
+                _ => None,
+            }),
+            PvsSource::Fixed(c) => Some(c),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

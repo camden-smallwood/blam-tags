@@ -737,6 +737,89 @@ fn tag_ref_of(v: TagFieldData) -> Option<crate::tag_files::TagRef> {
     tag_ref(&blam_tags_definitions::runtime::TagReference { group: Some(group), path })
 }
 
+// ---------------------------------------------------------------- document readers the AI debug draw uses
+
+use blam_tags::TagField;
+
+fn p3(p: RealPoint3d) -> [f32; 3] {
+    [p.x, p.y, p.z]
+}
+
+/// A text field (string, long string or string id); `None` when empty.
+pub fn field_text(field: TagField<'_>) -> Option<String> {
+    match field.value()? {
+        TagFieldData::String(text) | TagFieldData::LongString(text) => Some(text),
+        TagFieldData::StringId(id) | TagFieldData::OldStringId(id) => Some(id.string),
+        _ => None,
+    }
+    .filter(|text| !text.is_empty())
+}
+
+pub fn text_of(element: TagStruct<'_>, name: &str) -> Option<String> {
+    element.field(name).and_then(field_text)
+}
+
+/// A block's elements under `root`, or none.
+pub fn block_elements<'a>(root: TagStruct<'a>, path: &str) -> Vec<TagStruct<'a>> {
+    root.field_path(path).and_then(|field| field.as_block()).map(|block| block.iter().collect()).unwrap_or_default()
+}
+
+/// The document's script point sets: per set, its points' positions.
+pub fn point_set_positions(root: TagStruct<'_>) -> Vec<Vec<[f32; 3]>> {
+    let Some(data) = root.field("scripting data").and_then(|f| f.as_block()).and_then(|b| b.element(0)) else { return Vec::new() };
+    block_elements(data, "point sets")
+        .into_iter()
+        .map(|set| block_elements(set, "points").into_iter().map(|p| p3(p.read_point3d("position"))).collect())
+        .collect()
+}
+
+/// One patrol: its owner's position (if it has one), the points in order,
+/// closed for a `loop` patrol.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatrolPath {
+    pub origin: Option<[f32; 3]>,
+    pub points: Vec<[f32; 3]>,
+    pub closed: bool,
+}
+
+fn patrol_of(owner: TagStruct<'_>, sets: &[Vec<[f32; 3]>], origin: Option<[f32; 3]>) -> Option<PatrolPath> {
+    let set = owner.read_block_index("point set");
+    let set = sets.get(usize::try_from(set).ok()?)?;
+    let points: Vec<[f32; 3]> =
+        block_elements(owner, "points").into_iter().filter_map(|p| usize::try_from(p.read_block_index("point")).ok()).filter_map(|i| set.get(i).copied()).collect();
+    if points.is_empty() {
+        return None;
+    }
+    let closed = owner.read_enum_name("patrol mode").as_deref() == Some("loop");
+    Some(PatrolPath { origin, points, closed })
+}
+
+/// Every patrol in the document, with the node key that lists its points:
+/// Halo 3 fire teams and their starting locations, ODST on cells and spawn
+/// points.
+pub fn patrol_paths(root: TagStruct<'_>, game: GameId) -> Vec<(&'static str, PatrolPath)> {
+    let sets = point_set_positions(root);
+    let mut out = Vec::new();
+    for squad in block_elements(root, "squads") {
+        if game == GameId::Halo3 {
+            for team in block_elements(squad, "fire-teams") {
+                out.extend(patrol_of(team, &sets, None).map(|p| ("ftpp", p)));
+                for location in block_elements(team, "starting locations") {
+                    out.extend(patrol_of(location, &sets, Some(p3(location.read_point3d("position")))).map(|p| ("ftpp", p)));
+                }
+            }
+        } else {
+            for cell in block_elements(squad, "designer/cells") {
+                out.extend(patrol_of(cell, &sets, None).map(|p| ("ftpp", p)));
+            }
+            for spawn in block_elements(squad, "spawn points") {
+                out.extend(patrol_of(spawn, &sets, Some(p3(spawn.read_point3d("position")))).map(|p| ("sppp", p)));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};

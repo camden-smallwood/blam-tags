@@ -5,3 +5,4 @@ pub mod game_rules;
 pub mod game_rules_gen3;
 pub mod game_counters;
 pub mod game_time_halo1;
+pub mod players;

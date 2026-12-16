@@ -1,9 +1,14 @@
-//! Ares `render/views/`: the views a frame renders (the player's view of a level, its ODST variant, an object's view), by game.
+//! Ares `render/views/`: the view (`c_view`) and its draws, the views a frame renders (the player's view of a level,
+//! its ODST and Reach variants, an object's view), the object viewer, and the present gate.
 
 pub mod object_view;
 pub mod object_view_reach;
+pub mod render_object_view;
+pub mod render_object_view_draws;
 pub mod render_player_view;
 pub mod render_player_view_odst;
 pub mod render_player_view_reach;
+pub mod render_view;
+pub mod render_view_present;
 #[cfg(test)]
 mod riverworld_cannon_tests;

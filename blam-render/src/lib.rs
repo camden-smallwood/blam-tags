@@ -3,16 +3,19 @@
 //! `render_methods`, `gpu_particle`, `effects`, `cubemaps`, `sky_atm`, `decorators`, `structures`, `main`
 //! (screenshots) and `cache`; the shot harness is behind `test-support`.
 
+pub mod ai;
 pub mod cache;
 pub mod cubemaps;
 pub mod decorators;
 pub mod effects;
 pub mod gpu_particle;
 pub mod main;
+pub mod objects;
 pub mod rasterizer;
 pub mod render;
 pub mod render_methods;
 pub mod sky_atm;
+pub mod sound;
 pub mod structures;
 #[cfg(any(test, feature = "test-support"))]
 pub mod harness;
