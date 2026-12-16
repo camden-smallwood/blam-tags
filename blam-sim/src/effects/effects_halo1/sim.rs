@@ -40,7 +40,7 @@ use crate::effects::effects_halo1::unattached_quads;
 use crate::effects::effects_halo1::unit_or_unchanged;
 use crate::effects::effects_halo1::update_unattached;
 use crate::effects::effects_halo1::UnattachedStart;
-use crate::math::real_math::rotate_about_scaled_last;
+use blam_tags::math::real_math::rotate_about_scaled_last;
 use blam_tags::TagStruct;
 use std::sync::Arc;
 use crate::physics::point_physics::Ground;

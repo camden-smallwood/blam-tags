@@ -110,7 +110,7 @@ use crate::render_methods::render_method_submit::MemberValue;
 use crate::render_methods::render_method_submit::write_member;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_states::ShaderId;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
@@ -427,9 +427,9 @@ pub fn strip_pass(shaders: &mut H4Shaders, material: &H4EffectMaterial, kind: St
 /// profiles and a point-to-point tracer's hold no other vector (a
 /// point-to-point tracer is stateless: no velocity).
 pub fn placed_strip(mut draw: StripDraw, transform: &[f32; 12]) -> StripDraw {
-    use blam_sim::math::bounds::normalize;
-    use blam_sim::math::bounds::transform_point;
-    use blam_sim::math::bounds::transform_vector;
+    use blam_tags::math::real_math::unit_or_unchanged as normalize;
+    use blam_tags::math::matrix_math::transform_point;
+    use blam_tags::math::matrix_math::transform_vector;
     for state in &mut draw.states {
         if state.len() >= 3 {
             let place = transform_point(transform, [0, 1, 2].map(|at| f32::from_bits(state[at])));

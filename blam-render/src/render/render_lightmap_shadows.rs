@@ -520,12 +520,12 @@ mod tests {
 use blam_sim::sky_atm::atmosphere::AtmosphereConstants;
 use crate::render::render_objects::Halo3LevelObjects;
 use blam_sim::render::render_lightmap_shadows::{OCTAGON_QUADS, SHADOW_RESOLUTION, ShadowBox, ShadowFrame, ShadowSettings, caster_box, shadow_view};
-use blam_sim::math::bounds::{cross, dot, length};
+use blam_tags::math::real_math::{cross, dot, length};
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::Mat4;
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::SphereTest;
-use blam_sim::math::bounds::sphere_test;
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::SphereTest;
+use blam_tags::math::real_math::sphere_test;
 use crate::render::render_visibility::ClusterVolume;
 use crate::render::render_visibility::RegionCluster;
 
@@ -618,7 +618,7 @@ use std::collections::HashMap;
 use crate::render::views::render_player_view::Halo3Layer;
 use crate::render::views::render_player_view::Halo3Slot;
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_visibility::instance_sphere;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_mesh::VertexAttribute;
@@ -1739,7 +1739,7 @@ impl Halo3LightingRig {
     }
 
     /// Every mirror whose original's sphere meets `planes`, layer-local.
-    pub fn mirrors_in(&self, planes: &[blam_sim::math::bounds::Plane]) -> Vec<u32> {
+    pub fn mirrors_in(&self, planes: &[blam_tags::math::real_math::Plane]) -> Vec<u32> {
         self.mirrors.iter().filter(|(_, s)| sphere_test(planes, s) != SphereTest::Outside).map(|(local, _)| *local).collect()
     }
 }
@@ -1987,7 +1987,7 @@ mod tests_shadows {
         // The box transform puts the unit corners on the box.
         let b = shadow_box([1.0, 2.0, 3.0], [0.0, 0.0, -1.0], 2.0, 1.0);
         let t = box_transform(&b);
-        let corner = blam_sim::math::bounds::transform_point(&t, [1.0, 1.0, 1.0]);
+        let corner = blam_tags::math::matrix_math::transform_point(&t, [1.0, 1.0, 1.0]);
         assert!((0..3).all(|k| (corner[k] - b.world([1.0, 1.0, 1.0])[k]).abs() < 1e-5));
         assert_eq!(RigTargets::halo3().base, 15, "after the level frame's fifteen targets");
         assert_eq!(RigTargets::halo3().flare_occlusion(), TargetRef::Frame(17));
@@ -1997,7 +1997,7 @@ mod tests_shadows {
     mod scenes {
         use std::sync::Arc;
 
-        use blam_sim::math::bounds::Aabb;
+        use blam_tags::math::real_math::Aabb;
         use crate::render::render_instance::DrawableTags;
         use blam_sim::visibility::visibility_collection::FadeRange;
         use crate::render::render_instance::Instance;
@@ -2161,7 +2161,7 @@ mod tests_shadows {
         let on_screen = (0.0..view.size[0] as f32).contains(&pixel[0]) && (0.0..view.size[1] as f32).contains(&pixel[1]);
         assert!(on_screen, "{p:?} lands at {pixel:?}, off the {:?} screen", view.size);
         let (x, y) = (pixel[0] as usize, pixel[1] as usize);
-        blam_tags::math::half_to_f32(shot.hdr[(y * view.size[0] as usize + x) * 4])
+        blam_tags::math::floating_point_tools::half_to_f32(shot.hdr[(y * view.size[0] as usize + x) * 4])
     }
 
     /// `harness::shot::shoot`, redrawn until a frame drew with no pipeline

@@ -75,7 +75,7 @@
 //! cluster, `object_find_initial_location`, is blam-sim's
 //! `objects::objects::sphere_contact_cluster`).
 
-use blam_sim::math::bounds::BoundingSphere;
+use blam_tags::math::real_math::BoundingSphere;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::PickId;
 
@@ -180,7 +180,7 @@ pub struct BakedGearMotion {
 fn node0_columns(rows: &[[f32; 4]]) -> [f32; 12] {
     match rows {
         [r0, r1, r2, ..] => [r0[0], r1[0], r2[0], r0[1], r1[1], r2[1], r0[2], r1[2], r2[2], r0[3], r1[3], r2[3]],
-        _ => blam_sim::math::bounds::IDENTITY_TRANSFORM,
+        _ => blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
     }
 }
 
@@ -188,13 +188,13 @@ impl BakedGearMotion {
     /// `animation` turning the instance placed at `placement`, whose vertices
     /// hold the rest pose `rest_rows` (empty: the default pose).
     pub fn new(placement: [f32; 12], rest_rows: &[[f32; 4]], animation: DeviceAnimation) -> Self {
-        Self { placement, rest_inverse: blam_sim::math::bounds::affine_inverse(&node0_columns(rest_rows)), animation }
+        Self { placement, rest_inverse: blam_tags::math::matrix_math::affine_inverse(&node0_columns(rest_rows)), animation }
     }
 }
 
 impl crate::render::render_scene::InstanceMotion for BakedGearMotion {
     fn transform_at(&self, time: f32) -> Option<[f32; 12]> {
-        use blam_sim::math::bounds::compose;
+        use blam_tags::math::matrix_math::compose;
         let turned = node0_columns(&self.animation.rows_at(time));
         Some(compose(&self.placement, &compose(&turned, &self.rest_inverse)))
     }
@@ -729,7 +729,7 @@ mod tests {
 // rest` lift.
 
 
-use blam_sim::math::bounds::compose;
+use blam_tags::math::matrix_math::compose;
 use blam_sim::objects::object_definitions::Halo3ObjectModel;
 use blam_sim::objects::object_placement::{Halo3ObjectInputs, LevelObject, LevelObjects, ObjectsLevel, SingleObjectRefusal, level_objects, single_object};
 use blam_sim::objects::object_rest_pose::{halo3_dead_rest_clip, takes_dead_rest_pose};
@@ -737,7 +737,7 @@ use blam_sim::scenario::scenario::ScenarioModel;
 use blam_sim::scenario::scenario_zone_state::Level;
 
 use blam_sim::models::models::RenderModelVertex;
-use blam_sim::math::bounds::normalize;
+use blam_tags::math::real_math::unit_or_unchanged;
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_instance::Instance;
 use crate::render::render_instance::InstanceLighting;
@@ -1094,7 +1094,7 @@ pub fn pose_preview_vertices(vertices: &[RenderModelVertex], rows: &[[f32; 4]]) 
                 return *vertex;
             }
             let p = vertex.position;
-            let turn = |v: [f32; 3]| normalize(std::array::from_fn(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2]));
+            let turn = |v: [f32; 3]| unit_or_unchanged(std::array::from_fn(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2]));
             RenderModelVertex {
                 position: std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]),
                 normal: turn(vertex.normal),
@@ -1254,7 +1254,7 @@ impl Halo3ObjectLightingContext {
 mod tests_objects {
     use super::*;
     
-    use blam_sim::math::bounds::*;
+    use blam_tags::math::real_math::*;
     use blam_sim::objects::object_definitions::*;
     use blam_sim::objects::object_placement::*;
     
@@ -1972,9 +1972,7 @@ mod single_object_tests {
     fn a_light_ray_meets_the_scenery_under_a_vehicle() {
         use blam_sim::physics::collision_models::ObjectCollision;
         use blam_sim::geometry::geometry_sampling::{SamplingOptions, level_sampling_load};
-        use blam_sim::render::render_objects_static_lighting::{
-            LightingSource, object_lighting_inputs_load, object_lighting_sampled, object_lighting_sampled_after, objects_lighting_sampled, stored_object_probe,
-        };
+        use blam_sim::render::render_objects_static_lighting::{LightingSource, object_lighting_inputs_load, object_lighting_sampled, object_lighting_sampled_after, objects_lighting_sampled, stored_object_probe};
         let Some((level, provider)) = kit_level(GameId::Halo3, "levels\\multi\\riverworld\\riverworld") else { return };
         let sampling = level_sampling_load(&provider, &level, SamplingOptions::default());
         let mut inputs = object_lighting_inputs_load(&provider, &level);
@@ -2189,7 +2187,7 @@ mod object_location_tests {
     use crate::main::main_game::load_level;
     use crate::render::render_objects::{AttachedBounds, attached_sphere};
     use blam_sim::objects::objects::OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE;
-    use blam_sim::math::bounds::BoundingSphere;
+    use blam_tags::math::real_math::BoundingSphere;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use crate::render::render_instance::PickId;
     use crate::render::render_objects::FunctionSlot;
@@ -2288,7 +2286,7 @@ mod object_location_tests {
     }
 
     fn object(at: [f32; 3], radius: f32, attachments: Vec<u32>, pick: u32) -> ObjectInstance {
-        let mut transform = blam_sim::math::bounds::IDENTITY_TRANSFORM;
+        let mut transform = blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
         transform[9..12].copy_from_slice(&at);
         ObjectInstance {
             model: ModelId(0),

@@ -100,7 +100,7 @@ use crate::render_methods::render_method_submit::SortLayer;
 use crate::render::render_mesh::VertexAttribute;
 use crate::render::render_mesh::VertexFormat;
 use crate::render::render_mesh::VertexLayout;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render_methods::render_method_submit::MaterialEntry;
@@ -421,7 +421,7 @@ impl MaterialPasses for H2TranslatedMaterial {
         if entry != self.entry {
             return Vec::new();
         }
-        let transform = draw.scene.placed(draw.instance).unwrap_or(blam_sim::math::bounds::IDENTITY_TRANSFORM);
+        let transform = draw.scene.placed(draw.instance).unwrap_or(blam_tags::math::matrix_math::IDENTITY_TRANSFORM);
         self.block_for(draw.view, &transform, draw.scene.constants.view.time, draw.instance)
     }
 

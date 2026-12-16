@@ -5,6 +5,7 @@
 //! [`chocolate_mountain_definitions`](super::chocolate_mountain_definitions).
 
 use crate::render::chocolate_mountain_definitions::MountainData;
+use blam_tags::math::color_math::luma_601;
 
 /// What Reach's object draw makes of its record under the chocolate
 /// mountain: the dual vMF (fill moved), the bounce colour, and the scale
@@ -14,10 +15,6 @@ pub struct ReachMountainLight {
     pub dual_vmf: [[f32; 4]; 4],
     pub bounce: [f32; 3],
     pub scale: f32,
-}
-
-fn lum601(c: [f32; 3]) -> f32 {
-    c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114
 }
 
 /// Reach's per-type adjustment (haloreach.dll `0x1802A2148`), on the
@@ -52,8 +49,8 @@ pub fn reach_mountain(data: MountainData, distance: f32, render_exposure: f32, d
     let vis = v[2][3];
     if contrast > 0.000_1 {
         let dominant = [v[1][0], v[1][1], v[1][2]];
-        let d = lum601(dominant);
-        let ratio = (lum601(analytical) * vis + v[1][3] * d) / (lum601([v[3][0], v[3][1], v[3][2]]) + (1.0 - v[1][3]) * d).max(0.000_1);
+        let d = luma_601(dominant);
+        let ratio = (luma_601(analytical) * vis + v[1][3] * d) / (luma_601([v[3][0], v[3][1], v[3][2]]) + (1.0 - v[1][3]) * d).max(0.000_1);
         if ratio > contrast {
             let k = (1.0 - contrast / ratio) / contrast;
             for c in 0..3 {

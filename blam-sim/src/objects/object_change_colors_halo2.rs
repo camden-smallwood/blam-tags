@@ -42,6 +42,7 @@
 //! weights count as 1 each here.
 
 use blam_tags::TagStruct;
+use blam_tags::math::color_math::rgb_colors_interpolate_halo2;
 
 use crate::geometry::geometry_sampling::{object_struct, read_tag};
 use crate::tag_files::{BackendTags, TagRef};
@@ -167,75 +168,6 @@ pub fn halo2_change_colors_load(p: &BackendTags, r: &TagRef, warnings: &mut Vec<
     Some(out)
 }
 
-/// `rgb_to_hsv` (M `0x4B7F40`): hue in 0..1.
-pub fn rgb_to_hsv(c: [f32; 3]) -> [f32; 3] {
-    let [r, g, b] = c;
-    let max = r.max(g.max(b));
-    let min = r.min(g.min(b));
-    let delta = max - min;
-    let s = if max == 0.0 { 0.0 } else { delta / max };
-    if s == 0.0 {
-        return [0.0, 0.0, max];
-    }
-    let h = if r == max {
-        (g - b) / delta
-    } else if g == max {
-        (b - r) / delta + 2.0
-    } else {
-        (r - g) / delta + 4.0
-    } / 6.0;
-    [if h < 0.0 { h + 1.0 } else { h }, s, max]
-}
-
-/// `hsv_to_rgb` (M `0x4B7BE0`).
-pub fn hsv_to_rgb(c: [f32; 3]) -> [f32; 3] {
-    let [h, s, v] = c;
-    if s == 0.0 {
-        return [v; 3];
-    }
-    let h6 = h * 6.0;
-    let mut sector = h6 as i32 - 1;
-    if (h6 as i32) as f32 <= h6 {
-        sector = h6 as i32;
-    }
-    let f = h6 - sector as f32;
-    let p = (1.0 - s) * v;
-    let q = (1.0 - s * f) * v;
-    let t = (1.0 - (1.0 - f) * s) * v;
-    match sector {
-        0 => [v, t, p],
-        1 => [q, v, p],
-        2 => [p, v, t],
-        3 => [p, q, v],
-        4 => [t, p, v],
-        _ => [v, p, q],
-    }
-}
-
-/// `rgb_colors_interpolate` (M `0x4B80C0`): `lower` to `upper` by `t`; in
-/// HSV when `hsv`, the hue the short way round unless `more_colors`.
-pub fn rgb_colors_interpolate(lower: [f32; 3], upper: [f32; 3], t: f32, hsv: bool, more_colors: bool) -> [f32; 3] {
-    let u = 1.0 - t;
-    if !hsv {
-        return std::array::from_fn(|k| lower[k] * u + upper[k] * t);
-    }
-    let a = rgb_to_hsv(lower);
-    let b = rgb_to_hsv(upper);
-    let (mut ha, mut hb) = (a[0], b[0]);
-    if ((ha - hb).abs() > 0.5) != more_colors {
-        if hb <= ha {
-            hb += 1.0;
-        } else {
-            ha += 1.0;
-        }
-    }
-    let mut h = ha * u + hb * t;
-    if h > 1.0 {
-        h -= 1.0;
-    }
-    hsv_to_rgb([h, a[1] * u + b[1] * t, a[2] * u + b[2] * t])
-}
-
 fn clamp01(c: [f32; 3]) -> [f32; 3] {
     c.map(|v| if v >= 0.0 { v.min(1.0) } else { 0.0 })
 }
@@ -274,7 +206,7 @@ pub fn choose_change_colors(definition: &Halo2ChangeColors, origin: [f32; 3], va
                 for (k, p) in fitting.iter().enumerate() {
                     running += weight(p);
                     if k == last || running >= target {
-                        chosen = rgb_colors_interpolate(p.lower, p.upper, r2, true, false);
+                        chosen = rgb_colors_interpolate_halo2(p.lower, p.upper, r2, true, false);
                         break;
                     }
                 }
@@ -309,7 +241,7 @@ pub fn compute_change_colors(definition: &Halo2ChangeColors, chosen: &[[f32; 3];
         for f in &color.functions {
             if let Some(name) = &f.scale_by {
                 let t = value(name).unwrap_or(0.0);
-                c = rgb_colors_interpolate(f.lower, f.upper, t, f.blend_in_hsv, f.more_colors);
+                c = rgb_colors_interpolate_halo2(f.lower, f.upper, t, f.blend_in_hsv, f.more_colors);
             }
         }
         for f in &color.functions {

@@ -61,7 +61,8 @@
 //! - `path` — `/`-separated path navigation (crate-internal).
 //! - [`stream`] — the `tag!` / `want` / `info` outer stream chunks.
 //! - [`io`] — primitive readers/writers + 12-byte chunk header helpers.
-//! - [`math`] — bounds, colors, vectors, points, euler angles.
+//! - [`math`] — the tag maths types and the engines' maths: real, matrix and
+//!   colour maths, halves and packed vectors.
 
 pub mod collision_codec;
 pub mod collision_import;

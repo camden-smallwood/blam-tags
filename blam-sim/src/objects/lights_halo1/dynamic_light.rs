@@ -8,15 +8,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::bitmaps::bitmap_images::{Image, decode_game_image};
-use crate::math::bounds::{normalize, transform_point, transform_vector};
-use crate::math::color_math::{RgbInterpolation, rgb_colors_interpolate};
+use blam_tags::math::real_math::unit_or_unchanged;
+use blam_tags::math::matrix_math::{transform_point, transform_vector};
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate};
 use crate::math::periodic_functions_halo1::periodic_evaluate;
 use crate::objects::lights_halo1::light::light_color;
 use crate::objects::object_attachments_halo1::{Halo1Attachment, halo1_gel_basis};
 use crate::objects::object_functions::object_functions_halo1::CeObjectFunctionState;
 use crate::objects::object_markers_halo1::CeObjectMarkers;
 use crate::render::render_globals_dx9::CE_POINT_LIGHT_ROWS;
-use crate::render::render_objects_static_lighting_halo1::brightness;
+use blam_tags::math::color_math::rgb_brightness_halo1;
 use crate::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, Halo1LightDefinition};
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_loader::TagLoader;
@@ -229,8 +230,8 @@ pub fn ce_object_lights(
             definition: definition.clone(),
             look: looks.get(reader, &attachment.tag.path),
             position: transform_point(transform, at.position),
-            forward: normalize(transform_vector(transform, at.axes[0])),
-            up: normalize(transform_vector(transform, at.axes[2])),
+            forward: unit_or_unchanged(transform_vector(transform, at.axes[0])),
+            up: unit_or_unchanged(transform_vector(transform, at.axes[2])),
             primary: attachment.primary_scale,
             change_color: attachment.change_color,
             change_colors,
@@ -257,7 +258,7 @@ pub fn ce_object_point_lights(lights: &[CeDynamicLight], object: usize, center: 
         if distance >= radius + reach {
             continue;
         }
-        let score = brightness([rows[2][0], rows[2][1], rows[2][2]]) * (1.0 - distance * distance / (radius * radius));
+        let score = rgb_brightness_halo1([rows[2][0], rows[2][1], rows[2][2]]) * (1.0 - distance * distance / (radius * radius));
         found.push((rows, score));
     }
     found.sort_by(|a, b| b.1.total_cmp(&a.1));

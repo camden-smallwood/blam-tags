@@ -57,9 +57,10 @@ use std::fmt;
 use blam_tags::TagStruct;
 
 use crate::physics::havok_tagfile::{Object, Tagfile, TagfileError, Value};
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::minus as sub;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus as sub;
+use blam_tags::math::real_math::quaternion_rotate;
 
 /// The ray layer of the geometry sampler (`PhysicsRayCastInput(.., 16)`, X
 /// `0x82AFAD18` `geometry_test_vector`; M `0x140598040`): `decal`.
@@ -400,28 +401,21 @@ impl QsTransform {
         QsTransform { translation: position, rotation: q.map(|c| c / l), scale: [scale; 3] }
     }
 
-    fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
-        let u = [q[0], q[1], q[2]];
-        let t = cross(u, v).map(|x| 2.0 * x);
-        let c = cross(u, t);
-        [v[0] + q[3] * t[0] + c[0], v[1] + q[3] * t[1] + c[1], v[2] + q[3] * t[2] + c[2]]
-    }
-
     pub fn to_world(&self, p: [f32; 3]) -> [f32; 3] {
-        let r = Self::rotate(self.rotation, [p[0] * self.scale[0], p[1] * self.scale[1], p[2] * self.scale[2]]);
+        let r = quaternion_rotate(self.rotation, [p[0] * self.scale[0], p[1] * self.scale[1], p[2] * self.scale[2]]);
         [r[0] + self.translation[0], r[1] + self.translation[1], r[2] + self.translation[2]]
     }
 
     pub fn to_local(&self, p: [f32; 3]) -> [f32; 3] {
         let q = self.rotation;
-        let r = Self::rotate([-q[0], -q[1], -q[2], q[3]], sub(p, self.translation));
+        let r = quaternion_rotate([-q[0], -q[1], -q[2], q[3]], sub(p, self.translation));
         [r[0] / self.scale[0], r[1] / self.scale[1], r[2] / self.scale[2]]
     }
 
     /// A local normal in world space (the inverse transpose: divided by the
     /// scale, then rotated), unit length.
     pub fn normal_to_world(&self, n: [f32; 3]) -> [f32; 3] {
-        let r = Self::rotate(self.rotation, [n[0] / self.scale[0], n[1] / self.scale[1], n[2] / self.scale[2]]);
+        let r = quaternion_rotate(self.rotation, [n[0] / self.scale[0], n[1] / self.scale[1], n[2] / self.scale[2]]);
         let l = dot(r, r).sqrt();
         if l > 0.0 { r.map(|x| x / l) } else { r }
     }

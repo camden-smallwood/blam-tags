@@ -112,14 +112,17 @@ use blam_tags::math::{RealMatrix4x3, RealPoint3d};
 use blam_tags::render_model::GeometryPartType;
 
 use crate::geometry::geometry_definitions::LevelMesh;
-use crate::geometry::geometry_sampling::{cross3, dot3, normalize3, quaternion_basis, transform_normal};
+use blam_tags::math::real_math::{cross, dot, unit_or_unchanged};
+use blam_tags::math::matrix_math::quaternion_basis;
+use crate::geometry::geometry_sampling::transform_normal;
 use crate::physics::collision_instanced_geometry::to_world;
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario::ScenarioDecal;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::minus as sub;
+use blam_tags::math::real_math::minus;
+use blam_tags::math::real_math::{distance, length, plus_scaled};
 
 /// `CreateFromScenario`'s limit on a level's static decals.
 pub const MAXIMUM_STATIC_DECALS: usize = 2048;
@@ -424,19 +427,6 @@ fn sphere_of(points: impl Iterator<Item = [f32; 3]>) -> Option<([f32; 3], f32)> 
     Some((c, r))
 }
 
-fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let d = sub(a, b);
-    dot3(d, d).sqrt()
-}
-
-fn add_scaled(a: [f32; 3], v: [f32; 3], k: f32) -> [f32; 3] {
-    [a[0] + v[0] * k, a[1] + v[1] * k, a[2] + v[2] * k]
-}
-
-fn magnitude(v: [f32; 3]) -> f32 {
-    dot3(v, v).sqrt()
-}
-
 /// Whether a part's triangles are in the decals' soup: drawn opaque parts.
 fn decalable_part(part_type: GeometryPartType) -> bool {
     !matches!(part_type, GeometryPartType::Transparent | GeometryPartType::LightmapOnly)
@@ -518,14 +508,14 @@ impl<'a> Halo4DecalGeometry<'a> {
 /// A triangle with its geometric normal turned to agree with its vertex
 /// normals; `None` when degenerate.
 pub fn source_triangle(points: [[f32; 3]; 3], normals: [[f32; 3]; 3], bsp: BspIndex) -> Option<DecalSourceTriangle> {
-    let g = cross3(sub(points[1], points[0]), sub(points[2], points[0]));
-    let length = magnitude(g);
+    let g = cross(minus(points[1], points[0]), minus(points[2], points[0]));
+    let length = length(g);
     if length <= 1e-12 || !length.is_finite() {
         return None;
     }
     let mut normal = [g[0] / length, g[1] / length, g[2] / length];
     let s = [normals[0][0] + normals[1][0] + normals[2][0], normals[0][1] + normals[1][1] + normals[2][1], normals[0][2] + normals[1][2] + normals[2][2]];
-    if dot3(normal, s) < 0.0 {
+    if dot(normal, s) < 0.0 {
         normal = [-normal[0], -normal[1], -normal[2]];
     }
     Some(DecalSourceTriangle { points, normal, bsp })
@@ -535,66 +525,66 @@ pub fn source_triangle(points: [[f32; 3]; 3], normals: [[f32; 3]; 3], bsp: BspIn
 /// closest point on a triangle).
 pub fn closest_distance(t: &[[f32; 3]; 3], p: [f32; 3]) -> f32 {
     let [a, b, c] = *t;
-    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
-    let (d1, d2) = (dot3(ab, ap), dot3(ac, ap));
+    let (ab, ac, ap) = (minus(b, a), minus(c, a), minus(p, a));
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
     if d1 <= 0.0 && d2 <= 0.0 {
         return distance(p, a);
     }
-    let bp = sub(p, b);
-    let (d3, d4) = (dot3(ab, bp), dot3(ac, bp));
+    let bp = minus(p, b);
+    let (d3, d4) = (dot(ab, bp), dot(ac, bp));
     if d3 >= 0.0 && d4 <= d3 {
         return distance(p, b);
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let v = d1 / (d1 - d3);
-        return distance(p, add_scaled(a, ab, v));
+        return distance(p, plus_scaled(a, ab, v));
     }
-    let cp = sub(p, c);
-    let (d5, d6) = (dot3(ab, cp), dot3(ac, cp));
+    let cp = minus(p, c);
+    let (d5, d6) = (dot(ab, cp), dot(ac, cp));
     if d6 >= 0.0 && d5 <= d6 {
         return distance(p, c);
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let w = d2 / (d2 - d6);
-        return distance(p, add_scaled(a, ac, w));
+        return distance(p, plus_scaled(a, ac, w));
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return distance(p, add_scaled(b, sub(c, b), w));
+        return distance(p, plus_scaled(b, minus(c, b), w));
     }
     let denom = 1.0 / (va + vb + vc);
     let (v, w) = (vb * denom, vc * denom);
-    distance(p, add_scaled(add_scaled(a, ab, v), ac, w))
+    distance(p, plus_scaled(plus_scaled(a, ab, v), ac, w))
 }
 
 /// Where along `origin + t·segment` (t in [0, 1]) the segment crosses the
 /// front of `triangle` (its normal against the segment), if it does.
 pub fn segment_hits_front(triangle: &DecalSourceTriangle, origin: [f32; 3], segment: [f32; 3]) -> Option<f32> {
-    if dot3(triangle.normal, segment) >= 0.0 {
+    if dot(triangle.normal, segment) >= 0.0 {
         return None;
     }
     let [a, b, c] = triangle.points;
-    let (e1, e2) = (sub(b, a), sub(c, a));
-    let h = cross3(segment, e2);
-    let det = dot3(e1, h);
+    let (e1, e2) = (minus(b, a), minus(c, a));
+    let h = cross(segment, e2);
+    let det = dot(e1, h);
     if det.abs() < 1e-12 {
         return None;
     }
     let f = 1.0 / det;
-    let s = sub(origin, a);
-    let u = f * dot3(s, h);
+    let s = minus(origin, a);
+    let u = f * dot(s, h);
     if !(0.0..=1.0).contains(&u) {
         return None;
     }
-    let q = cross3(s, e1);
-    let v = f * dot3(segment, q);
+    let q = cross(s, e1);
+    let v = f * dot(segment, q);
     if v < 0.0 || u + v > 1.0 {
         return None;
     }
-    let t = f * dot3(e2, q);
+    let t = f * dot(e2, q);
     (0.0..=1.0).contains(&t).then_some(t)
 }
 
@@ -609,14 +599,14 @@ pub struct DecalHit {
 impl Halo4DecalGeometry<'_> {
     /// The nearest front-face hit along `origin + t·segment`.
     pub fn cast(&self, origin: [f32; 3], segment: [f32; 3]) -> Option<DecalHit> {
-        let half = magnitude(segment) / 2.0;
-        let middle = add_scaled(origin, segment, 0.5);
+        let half = length(segment) / 2.0;
+        let middle = plus_scaled(origin, segment, 0.5);
         let mut best: Option<(f32, DecalHit)> = None;
         self.for_each_near(middle, half, &mut |triangle| {
             if let Some(t) = segment_hits_front(triangle, origin, segment)
                 && best.is_none_or(|(b, _)| t < b)
             {
-                best = Some((t, DecalHit { point: add_scaled(origin, segment, t), normal: triangle.normal, bsp: triangle.bsp }));
+                best = Some((t, DecalHit { point: plus_scaled(origin, segment, t), normal: triangle.normal, bsp: triangle.bsp }));
             }
         });
         best.map(|(_, hit)| hit)
@@ -672,9 +662,9 @@ impl DecalRand {
 
 /// `safe_generate_orthogonal_vector_up` (X `0x82B09868`).
 pub fn safe_generate_orthogonal_vector_up(forward: [f32; 3], hint: [f32; 3]) -> [f32; 3] {
-    let up = if dot3(hint, forward).abs() >= 0.9 { cross3(forward, [-1.0, 0.0, 0.0]) } else { cross3(forward, hint) };
-    let up = normalize3(up);
-    if magnitude(up) <= 0.995 || !up.iter().all(|v| v.is_finite()) { [0.0, 0.0, 1.0] } else { up }
+    let up = if dot(hint, forward).abs() >= 0.9 { cross(forward, [-1.0, 0.0, 0.0]) } else { cross(forward, hint) };
+    let up = unit_or_unchanged(up);
+    if length(up) <= 0.995 || !up.iter().all(|v| v.is_finite()) { [0.0, 0.0, 1.0] } else { up }
 }
 
 /// The box a decal clips to: its centre, axes and half-sizes.
@@ -701,7 +691,7 @@ impl DecalBox {
         for (axis, half) in self.planes() {
             for sign in [1.0f32, -1.0] {
                 // Keep `sign·(p − c)·axis ≤ half`.
-                let side = |p: [f32; 3]| half - sign * dot3(sub(p, self.centre), axis);
+                let side = |p: [f32; 3]| half - sign * dot(minus(p, self.centre), axis);
                 let input = std::mem::take(&mut out);
                 for (i, &p) in input.iter().enumerate() {
                     let q = input[(i + 1) % input.len()];
@@ -711,7 +701,7 @@ impl DecalBox {
                     }
                     if (sp >= 0.0) != (sq >= 0.0) {
                         let t = sp / (sp - sq);
-                        out.push(add_scaled(p, sub(q, p), t));
+                        out.push(plus_scaled(p, minus(q, p), t));
                     }
                 }
                 if out.len() < 3 {
@@ -727,44 +717,44 @@ impl DecalBox {
 /// rejected.
 pub fn setup_triangle(points: [[f32; 3]; 3], bx: &DecalBox, bias: f32) -> Option<[Halo4DecalVertex; 3]> {
     let [p0, p1, p2] = points;
-    let c = cross3(sub(p2, p0), sub(p1, p0));
-    if 0.5 * magnitude(c) < MINIMUM_TRIANGLE_AREA {
+    let c = cross(minus(p2, p0), minus(p1, p0));
+    if 0.5 * length(c) < MINIMUM_TRIANGLE_AREA {
         return None;
     }
     // The fan keeps the source triangle's winding reversed (`CollectHavokTriangles`
     // pushes v2, v1, v0), so this cross product is the source's normal.
-    let n = normalize3(c);
-    let mut t = cross3(n, bx.up);
-    if dot3(t, t) < 0.000_1 {
-        t = cross3(n, bx.left);
-        if dot3(t, t) < 0.000_1 {
+    let n = unit_or_unchanged(c);
+    let mut t = cross(n, bx.up);
+    if dot(t, t) < 0.000_1 {
+        t = cross(n, bx.left);
+        if dot(t, t) < 0.000_1 {
             return None;
         }
     }
-    let t = normalize3(t);
-    let b = cross3(t, n);
-    if dot3(b, b) < 0.000_1 {
+    let t = unit_or_unchanged(t);
+    let b = cross(t, n);
+    if dot(b, b) < 0.000_1 {
         return None;
     }
-    let b = normalize3(b);
+    let b = unit_or_unchanged(b);
     let [ex, ey] = bx.extents;
     let vertex = |p: [f32; 3]| {
-        let d = sub(p, bx.centre);
-        let u = (0.5 * (dot3(d, t) / ex + 1.0)).clamp(0.0, 1.0);
-        let v = (0.5 * (dot3(d, b) / ey + 1.0)).clamp(0.0, 1.0);
-        Halo4DecalVertex { position: add_scaled(p, bx.normal, bias), texcoord: [u, v], normal: n, tangent: t }
+        let d = minus(p, bx.centre);
+        let u = (0.5 * (dot(d, t) / ex + 1.0)).clamp(0.0, 1.0);
+        let v = (0.5 * (dot(d, b) / ey + 1.0)).clamp(0.0, 1.0);
+        Halo4DecalVertex { position: plus_scaled(p, bx.normal, bias), texcoord: [u, v], normal: n, tangent: t }
     };
     Some([vertex(p0), vertex(p1), vertex(p2)])
 }
 
 /// `BuildCheapQuadGeometry` (module doc): two triangles.
 pub fn cheap_quad(bx: &DecalBox, bias: f32) -> Vec<Halo4DecalVertex> {
-    let centre = add_scaled(bx.centre, bx.normal, bias);
+    let centre = plus_scaled(bx.centre, bx.normal, bias);
     let [ex, ey] = bx.extents;
     // The matrix (forward = normal, up = up) has left = up × normal.
-    let left = normalize3(cross3(bx.up, bx.normal));
-    let tangent = normalize3(cross3(bx.normal, bx.up));
-    let corner = |l: f32, u: f32, uv: [f32; 2]| Halo4DecalVertex { position: add_scaled(add_scaled(centre, left, l), bx.up, u), texcoord: uv, normal: bx.normal, tangent };
+    let left = unit_or_unchanged(cross(bx.up, bx.normal));
+    let tangent = unit_or_unchanged(cross(bx.normal, bx.up));
+    let corner = |l: f32, u: f32, uv: [f32; 2]| Halo4DecalVertex { position: plus_scaled(plus_scaled(centre, left, l), bx.up, u), texcoord: uv, normal: bx.normal, tangent };
     let q = [corner(-ex, -ey, [1.0, 0.0]), corner(ex, -ey, [0.0, 0.0]), corner(ex, ey, [0.0, 1.0]), corner(-ex, ey, [1.0, 1.0])];
     vec![q[0], q[1], q[2], q[0], q[2], q[3]]
 }
@@ -788,7 +778,7 @@ pub fn decal_radius(lower: f32, span: f32, rand: u32) -> f32 {
 /// point is in none.
 pub fn decal_hit_cluster(level: &Level, point: [f32; 3], normal: [f32; 3]) -> Option<(BspIndex, u16)> {
     let at = |k: f32| {
-        let p = add_scaled(point, normal, k);
+        let p = plus_scaled(point, normal, k);
         level.collision.cluster_at(level.active, RealPoint3d { x: p[0], y: p[1], z: p[2] }).map(|c| (c.bsp, c.cluster))
     };
     at(HIT_CLUSTER_OFFSET).or_else(|| at(0.0)).or_else(|| at(-HIT_CLUSTER_OFFSET))
@@ -798,14 +788,14 @@ pub fn decal_hit_cluster(level: &Level, point: [f32; 3], normal: [f32; 3]) -> Op
 /// `BuildDecalGeometry`, module doc).
 pub fn halo4_decal_meshes(geometry: &Halo4DecalGeometry<'_>, inputs: &Halo4DecalInputs, input: &Halo4DecalInput) -> Result<Vec<Halo4DecalMesh>, Halo4DecalMiss> {
     let system = inputs.system(&input.definition).ok_or(Halo4DecalMiss::NoSystem)?;
-    let direction = normalize3(input.direction);
+    let direction = unit_or_unchanged(input.direction);
     let forward = [direction[0] * RAY_LENGTH, direction[1] * RAY_LENGTH, direction[2] * RAY_LENGTH];
     let (hit, reversed) = match geometry.cast(input.origin, forward) {
         Some(hit) => (hit, false),
         None => (geometry.cast(input.origin, [-forward[0], -forward[1], -forward[2]]).ok_or(Halo4DecalMiss::NoHit)?, true),
     };
     let scale = if input.scale[0].abs() < 0.000_1 || input.scale[1].abs() < 0.000_1 { [1.0, 1.0] } else { input.scale };
-    let left = if magnitude(input.left) > 0.000_1 { input.left } else { safe_generate_orthogonal_vector_up(hit.normal, [0.0, 1.0, 0.0]) };
+    let left = if length(input.left) > 0.000_1 { input.left } else { safe_generate_orthogonal_vector_up(hit.normal, [0.0, 1.0, 0.0]) };
     let up = safe_generate_orthogonal_vector_up(hit.normal, left);
     let hit_cluster = decal_hit_cluster(geometry.level, hit.point, hit.normal);
     let fan_bias = {
@@ -831,7 +821,7 @@ pub fn halo4_decal_meshes(geometry: &Halo4DecalGeometry<'_>, inputs: &Halo4Decal
             let reach = (extents[0] * extents[0] + extents[1] * extents[1]).sqrt();
             let mut kept: Vec<DecalSourceTriangle> = Vec::new();
             geometry.for_each_near(hit.point, reach, &mut |triangle| {
-                if kept.len() < budget && dot3(triangle.normal, hit.normal).clamp(-1.0, 1.0).acos().to_degrees() < cull {
+                if kept.len() < budget && dot(triangle.normal, hit.normal).clamp(-1.0, 1.0).acos().to_degrees() < cull {
                     kept.push(*triangle);
                 }
             });
@@ -841,8 +831,8 @@ pub fn halo4_decal_meshes(geometry: &Halo4DecalGeometry<'_>, inputs: &Halo4Decal
                 // `SetupTriangle`'s cross product is the source's normal:
                 // here the order that gives the oriented normal.
                 let [a, b, c] = triangle.points;
-                let g = cross3(sub(b, a), sub(c, a));
-                let polygon = if dot3(g, triangle.normal) >= 0.0 { bx.clip(&[c, b, a]) } else { bx.clip(&[a, b, c]) };
+                let g = cross(minus(b, a), minus(c, a));
+                let polygon = if dot(g, triangle.normal) >= 0.0 { bx.clip(&[c, b, a]) } else { bx.clip(&[a, b, c]) };
                 for k in 2..polygon.len() {
                     if let Some(made) = setup_triangle([polygon[0], polygon[k - 1], polygon[k]], &bx, fan_bias) {
                         vertices.extend_from_slice(&made);

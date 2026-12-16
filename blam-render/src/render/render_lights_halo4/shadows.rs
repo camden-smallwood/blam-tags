@@ -90,10 +90,10 @@ use crate::rasterizer::rasterizer_states::DepthBiasKey;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::Plane;
-use blam_sim::math::bounds::SphereTest;
-use blam_sim::math::bounds::sphere_test;
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::Plane;
+use blam_tags::math::real_math::SphereTest;
+use blam_tags::math::real_math::sphere_test;
 use crate::render::render_visibility::instance_sphere;
 use crate::render::render_mesh::VertexFormat;
 use crate::render::render_mesh::VertexLayout;
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn the_layer_mirrors_what_the_lights_reach() {
         use crate::render::render_instance::PickId;
-        use blam_sim::math::bounds::Aabb;
+        use blam_tags::math::real_math::Aabb;
         use crate::render::render_mesh::VertexAttribute;
         let layout = VertexLayout { stride: 16, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32x4, offset: 0 }] };
         let mut scene = Scene::default();

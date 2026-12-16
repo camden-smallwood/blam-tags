@@ -7,9 +7,10 @@
 //! draws the screen.
 
 use crate::math::random_math::Random;
-use crate::math::real_math::dot as dot3;
+use blam_tags::math::real_math::dot as dot3;
 use crate::render::render_fog_halo1::{FogScreen, SLOT_PHASE};
 use crate::render::render_view::View;
+use blam_tags::math::real_math::unit2_or_x;
 
 /// The seed the state's generator starts from (the game's is the local,
 /// non-deterministic seed; any start gives the same kind of picture).
@@ -21,11 +22,6 @@ pub const FOG_SCREEN_SEED: u32 = 0x1234_5678;
 pub struct ViewFrame {
     pub axes: [[f32; 3]; 3],
     pub eye: [f32; 3],
-}
-
-fn normalize2(v: [f32; 2]) -> [f32; 2] {
-    let length = (v[0] * v[0] + v[1] * v[1]).sqrt();
-    if length < 0.0001 { [1.0, 0.0] } else { [v[0] / length, v[1] / length] }
 }
 
 impl ViewFrame {
@@ -135,14 +131,14 @@ impl FogScreenState {
             self.wind.last_tick = Some(tick);
             let w = screen.wind_acceleration_weight;
             let wind = &mut self.wind;
-            wind.dir = normalize2([wind.dir[0] * (1.0 - w) + wind.target_dir[0] * w, wind.dir[1] * (1.0 - w) + wind.target_dir[1] * w]);
+            wind.dir = unit2_or_x([wind.dir[0] * (1.0 - w) + wind.target_dir[0] * w, wind.dir[1] * (1.0 - w) + wind.target_dir[1] * w]);
             wind.speed = wind.speed * (1.0 - w) + wind.target_speed * w;
             if time - wind.time_of_last_change >= wind.period {
                 let p = self.random.next().powf(1.0 - screen.wind_perpendicular_weight);
                 let sign = if self.random.non_negative() { 1.0 } else { -1.0 };
                 let wind = &mut self.wind;
                 let [x, y] = wind.dir;
-                wind.target_dir = normalize2([x * (1.0 - p) - y * sign * p, y * (1.0 - p) + x * sign * p]);
+                wind.target_dir = unit2_or_x([x * (1.0 - p) - y * sign * p, y * (1.0 - p) + x * sign * p]);
                 wind.target_speed = self.random.range(screen.wind_velocity.0, screen.wind_velocity.1);
                 self.wind.time_of_last_change = time;
                 self.wind.period = self.random.range(screen.wind_period.0, screen.wind_period.1);

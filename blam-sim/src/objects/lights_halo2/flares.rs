@@ -300,7 +300,7 @@ impl H2FlareAt {
         let (position, forward) = posed_on(self.node, self.position, self.forward, bones);
         (
             position,
-            crate::math::real_math::unit_unless_under_micro(forward),
+            blam_tags::math::real_math::unit_unless_under_micro(forward),
         )
     }
 

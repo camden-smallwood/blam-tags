@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use blam_tags::animation::AnimationGroup;
-use blam_tags::math::Matrix4;
+use blam_tags::math::matrix_math::Matrix4;
 use blam_tags::{TagFile, TagStruct};
 
 use crate::models::render_model_markers::RenderModelPreviewNode;
@@ -19,7 +19,7 @@ use crate::animations::animation_ik::solve::two_bone_ik;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_fields::holder_of;
-use crate::math::real_math::rigid_inverse;
+use blam_tags::math::matrix_math::rigid_inverse;
 
 /// One point of an IK set: the `ik data` entry it names.
 #[derive(Debug, Clone, PartialEq)]

@@ -353,7 +353,7 @@ impl H2LevelEffectLight {
     /// What its passes read at the level's clock `time`, or none while it
     /// does not exist (`sub_8ED2A0` through the object preview's `lit`).
     pub fn draw_light(&self, time: f32) -> Option<H2DrawLight> {
-        use crate::math::bounds::transform_point;
+        use blam_tags::math::matrix_math::transform_point;
         let lit = self.point.lit(self.values.as_deref(), self.rows.as_deref(), time, 0.0)?;
         Some(H2DrawLight { position: transform_point(&self.transform, lit.position), radius: lit.radius, diffuse: lit.color, specular: lit.specular })
     }
@@ -361,7 +361,7 @@ impl H2LevelEffectLight {
     /// What a receiver's passes read at `time`: the light, or one that adds
     /// nothing (black, at its place) while it does not exist.
     pub fn draw_light_or_out(&self, time: f32) -> H2DrawLight {
-        use crate::math::bounds::transform_point;
+        use blam_tags::math::matrix_math::transform_point;
         self.draw_light(time).unwrap_or_else(|| H2DrawLight {
             position: transform_point(&self.transform, self.point.posed_position(self.rows.as_deref())),
             radius: 1.0,
@@ -373,8 +373,8 @@ impl H2LevelEffectLight {
 
 impl H2DynamicLight {
     /// Its sphere: the position and the shine's radius.
-    pub fn sphere(&self) -> crate::math::bounds::BoundingSphere {
-        crate::math::bounds::BoundingSphere { center: self.position, radius: self.shine.radius }
+    pub fn sphere(&self) -> blam_tags::math::real_math::BoundingSphere {
+        blam_tags::math::real_math::BoundingSphere { center: self.position, radius: self.shine.radius }
     }
 
     /// What its passes read (`rasterizer_light_begin`).
@@ -409,7 +409,7 @@ pub fn attachment_marker(markers: &[RenderModelPreviewMarker], name: &str) -> Op
 
 /// Whether the sphere at `center` of `radius` meets `bounds` placed by
 /// `transform` (the placed box's closest point).
-pub fn light_reaches(center: [f32; 3], radius: f32, bounds: &crate::math::bounds::Aabb, transform: &[f32; 12]) -> bool {
+pub fn light_reaches(center: [f32; 3], radius: f32, bounds: &blam_tags::math::real_math::Aabb, transform: &[f32; 12]) -> bool {
     if bounds.is_empty() {
         return false;
     }
@@ -436,11 +436,11 @@ mod level_light_tests {
     /// not; the box is placed by the transform first.
     #[test]
     fn spheres_meet_placed_boxes() {
-        let unit = crate::math::bounds::Aabb { min: [0.0; 3], max: [1.0; 3] };
-        let identity = crate::math::bounds::IDENTITY_TRANSFORM;
+        let unit = blam_tags::math::real_math::Aabb { min: [0.0; 3], max: [1.0; 3] };
+        let identity = blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
         assert!(light_reaches([2.0, 0.5, 0.5], 1.5, &unit, &identity));
         assert!(!light_reaches([3.0, 0.5, 0.5], 1.5, &unit, &identity), "the control: out of reach");
-        let moved = crate::math::bounds::translation([10.0, 0.0, 0.0]);
+        let moved = blam_tags::math::matrix_math::translation([10.0, 0.0, 0.0]);
         assert!(light_reaches([11.0, 0.5, 0.5], 0.1, &unit, &moved));
         assert!(!light_reaches([11.0, 0.5, 0.5], 0.1, &unit, &identity));
     }

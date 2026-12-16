@@ -128,7 +128,7 @@ use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_textures::TextureKind;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;

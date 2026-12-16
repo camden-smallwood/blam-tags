@@ -19,8 +19,9 @@ use std::collections::HashMap;
 use blam_tags::TagStruct;
 
 use crate::objects::object_placement::ObjectType;
-use crate::render::render_objects_static_lighting::euler_basis;
-use crate::scenario::scenario_lights::{OwnerTags, elements_of, normalize, with_element};
+use blam_tags::math::matrix_math::euler_basis;
+use crate::scenario::scenario_lights::{OwnerTags, elements_of, with_element};
+use blam_tags::math::real_math::unit_by_reciprocal_over_pico as normalize;
 use crate::scenario::scenario_subjects::{SubjectBlockId, SubjectOrientation, SubjectRef, SubjectTable};
 use crate::scenario::scenario_zone_state::Level;
 use crate::sound::sound_acoustics_definitions::{AcousticKind, AcousticTransition, AcousticVolume, acoustic_transitions, volume_of};

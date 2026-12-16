@@ -33,10 +33,12 @@
 //! structure placement, no attached block, and none of the 2,098 cutscene
 //! flags has a source BSP, so the deletions find nothing.
 
-use blam_tags::math::{RealArgbColor, RealEulerAngles3d, RealPoint3d, RealQuaternion};
+use blam_tags::math::matrix_math::rotation_to_angles;
+use blam_tags::math::matrix_math::quaternion_to_euler_angles;
+use blam_tags::math::{RealArgbColor, RealPoint3d};
 use blam_tags::{TagFieldData, TagStruct};
 
-use crate::geometry::geometry_sampling::quaternion_basis;
+use blam_tags::math::matrix_math::quaternion_basis;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::scenario::scenario_level_assembly_halo4::Halo4AttachedAtFlag;
 use crate::objects::object_placement::ObjectType;
@@ -99,62 +101,6 @@ pub struct StructureMetaMerge {
     /// `smet` tags read.
     pub tags_read: usize,
     pub warnings: Vec<String>,
-}
-
-/// A quaternion's yaw, pitch and roll (`quaternion_to_euler_angles`, M
-/// `0x1400B03B0` with ε = 0.0001).
-pub fn quaternion_to_euler(q: RealQuaternion) -> RealEulerAngles3d {
-    let (x, y, z, w) = (q.i, q.j, q.k, q.w);
-    let zz = z * z;
-    let xx = x * x;
-    let s = z * x - y * w;
-    let ww = w * w;
-    let yy = y * y;
-    let mut twice = s + s;
-    let xy2 = yy + xx;
-    let norm = (xy2 + zz) + ww;
-    if twice - -1.0 < 0.0 {
-        twice = -1.0;
-    }
-    if twice - 1.0 >= 0.0 {
-        twice = 1.0;
-    }
-    let mut ratio = twice / norm;
-    if ratio - -1.0 < 0.0 {
-        ratio = -1.0;
-    }
-    if ratio - 1.0 >= 0.0 {
-        ratio = 1.0;
-    }
-    let mut pitch = ratio.asin();
-    let (yaw, roll);
-    if 0.0001 <= (s.abs() - 0.5).abs() {
-        let r = x * w + z * y;
-        roll = (r + r).atan2((zz - xy2) + ww);
-        let a = z * w + x * y;
-        yaw = (a + a).atan2(((xx - yy) - zz) + ww);
-    } else {
-        roll = 0.0;
-        let sign = if s == 0.0 { 0.0 } else { s.signum() };
-        yaw = x.atan2(w) * (sign + sign);
-        pitch = sign * 1.570_796_4;
-    }
-    RealEulerAngles3d { yaw, pitch, roll }
-}
-
-/// A rotation's yaw, pitch and roll (`matrix4x3_rotation_to_angles`, M
-/// `0x1401EBC60`, Ares `math/matrix_math.cpp:297`), from forward, left, up.
-pub fn rotation_to_angles(basis: [[f32; 3]; 3]) -> RealEulerAngles3d {
-    let [forward, left, up] = basis;
-    let pitch = -up[0].clamp(-1.0, 1.0).asin();
-    let c = pitch.cos();
-    if c > 0.0001 {
-        let roll = (-(up[1] / c)).atan2(up[2] / c);
-        let yaw = (-(left[0] / c)).atan2(forward[0] / c);
-        RealEulerAngles3d { yaw, pitch, roll }
-    } else {
-        RealEulerAngles3d { yaw: forward[1].atan2(left[1]), pitch, roll: 0.0 }
-    }
 }
 
 /// The placement type a definition's group gives
@@ -240,7 +186,7 @@ fn add_flag(m: &mut ScenarioModel, e: &TagStruct<'_>, out: &mut StructureMetaMer
     m.cutscene_flags.push(CutsceneFlag {
         name: e.read_string("marker name").unwrap_or_default(),
         position: e.read_point3d("position"),
-        facing: quaternion_to_euler(e.read_quat("rotation")),
+        facing: quaternion_to_euler_angles(e.read_quat("rotation")),
     });
     out.flags_added += 1;
     (m.cutscene_flags.len() - 1) as u32
@@ -422,7 +368,7 @@ pub fn flag_vectors(facing: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 /// matrix (left = up × forward).
 pub fn flag_transform(position: [f32; 3], facing: [f32; 3]) -> [f32; 12] {
     let (forward, up) = flag_vectors(facing);
-    crate::math::bounds::frame([forward, crate::math::bounds::cross(up, forward), up], position, 1.0)
+    blam_tags::math::matrix_math::frame([forward, blam_tags::math::real_math::cross(up, forward), up], position, 1.0)
 }
 
 /// The flagged effects `EffectsSpawnScenarioEffects` creates, in list
@@ -493,26 +439,26 @@ mod flag_tests {
     /// and lays the waterfall's up sideways.
     #[test]
     fn valhalla_markers_face_as_the_game_turns_them() {
-        use crate::render::render_objects_static_lighting::euler_basis;
+        use blam_tags::math::matrix_math::euler_basis;
         use blam_tags::math::{RealEulerAngles3d, RealQuaternion};
         let near = |a: &[f32], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
         let launch_pad = RealQuaternion { i: -0.365283, j: -0.000000000000000022367137, k: -0.9308965, w: 0.00000000000000005700098 };
         let ridge = RealQuaternion { i: 0.30031478, j: -0.6461943, k: -0.63600403, w: 0.29621428 };
         let marker_2 = RealQuaternion { i: -0.13882121, j: -0.3378763, k: -0.35377556, w: 0.86105233 };
         for q in [launch_pad, ridge, marker_2] {
-            let a = quaternion_to_euler(q);
+            let a = quaternion_to_euler_angles(q);
             let t = flag_transform([0.0; 3], [a.yaw, a.pitch, a.roll]);
             let [forward, left, up] = quaternion_basis(q);
             assert!(near(&t[..3], forward), "forward {:?} vs the quaternion's {forward:?}", &t[..3]);
             assert!(near(&t[6..9], left), "up {:?} vs the quaternion's left {left:?}", &t[6..9]);
             assert!(near(&t[3..6], up.map(|v| -v)), "left {:?} vs the quaternion's down", &t[3..6]);
         }
-        let pad = quaternion_to_euler(launch_pad);
+        let pad = quaternion_to_euler_angles(launch_pad);
         let t = flag_transform([162.615, 93.3352, 6.0714], [pad.yaw, pad.pitch, pad.roll]);
         assert!(t[0] < -0.7 && t[2] > 0.6, "the launch pad points up and west: {:?}", &t[..3]);
         let control = euler_basis(RealEulerAngles3d { yaw: pad.yaw, pitch: pad.pitch, roll: pad.roll });
         assert!(control[0][2] < -0.6, "the control: the placements' basis points the pad down ({:?})", control[0]);
-        let a = quaternion_to_euler(ridge);
+        let a = quaternion_to_euler_angles(ridge);
         let t = flag_transform([0.0; 3], [a.yaw, a.pitch, a.roll]);
         assert!(t[8] > 0.99, "the ridge sheet's up is the world's: {:?}", &t[6..9]);
         let control = euler_basis(RealEulerAngles3d { yaw: a.yaw, pitch: a.pitch, roll: a.roll });

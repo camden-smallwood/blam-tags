@@ -31,6 +31,7 @@ use blam_tags::math::{RealPlane2d, RealPlane3d, RealPoint3d, RealVector3d};
 
 use crate::physics::bsp2d::{self, Bsp2dNode, Bsp2dRef, NONE};
 use crate::physics::bsp3d::{self, KdSupernode, plane3d_distance, xyz};
+use blam_tags::math::real_math::unit_above;
 
 /// A 3D BSP's nodes in the encoding the tag stores.
 #[derive(Debug, Clone)]
@@ -1101,12 +1102,6 @@ pub struct CollisionPlane {
 }
 
 impl CollisionPlane {
-    /// `v` at unit length, or `None` below 1e-6.
-    fn unit(v: [f32; 3]) -> Option<[f32; 3]> {
-        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        (l > 1e-6).then(|| [v[0] / l, v[1] / l, v[2] / l])
-    }
-
     /// A level plane (facing up) about `point`.
     pub fn level_at(name: String, point: [f32; 3]) -> CollisionPlane {
         CollisionPlane { name, point, normal: [0.0, 0.0, 1.0], half_extent: 2.0 }
@@ -1114,16 +1109,16 @@ impl CollisionPlane {
 
     /// Its normal at unit length (up when it has none).
     pub fn unit_normal(&self) -> [f32; 3] {
-        Self::unit(self.normal).unwrap_or([0.0, 0.0, 1.0])
+        unit_above(self.normal, 1e-6).unwrap_or([0.0, 0.0, 1.0])
     }
 
     /// The square's four corners, in order around it.
     pub fn corners(&self) -> [[f32; 3]; 4] {
-        let n = Self::unit(self.normal).unwrap_or([0.0, 0.0, 1.0]);
+        let n = unit_above(self.normal, 1e-6).unwrap_or([0.0, 0.0, 1.0]);
         // Any vector not along the normal gives the square's axes.
         let helper = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-        let u = Self::unit(crate::math::real_math::cross(helper, n)).unwrap_or([1.0, 0.0, 0.0]);
-        let v = crate::math::real_math::cross(n, u);
+        let u = unit_above(blam_tags::math::real_math::cross(helper, n), 1e-6).unwrap_or([1.0, 0.0, 0.0]);
+        let v = blam_tags::math::real_math::cross(n, u);
         let h = self.half_extent;
         let at = |a: f32, b: f32| std::array::from_fn(|i| self.point[i] + u[i] * a * h + v[i] * b * h);
         [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)]

@@ -517,9 +517,7 @@ pub fn lens_flare_stage_at(frame: &mut FrameDesc, view: View, instances: Vec<u32
 mod tests {
     use super::*;
 
-    fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-    }
+    use blam_tags::math::real_math::dot;
 
     /// Additive by alpha, RGB only, nothing culled or written to depth;
     /// the depth test only for reflections occluded by solid objects (the

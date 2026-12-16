@@ -19,15 +19,15 @@ use blam_sim::effects::effects::EffectOnsets;
 use blam_sim::effects::effects::projectiles::SetFlight;
 use blam_sim::objects::object_functions::FunctionValues;
 use blam_sim::render::render_view::View;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
-use blam_sim::math::bounds::affine_inverse;
-use blam_sim::math::bounds::dot;
-use blam_sim::math::bounds::length;
-use blam_sim::math::bounds::max_axis_scale;
-use blam_sim::math::bounds::normalize;
-use blam_sim::math::bounds::transform_point;
-use blam_sim::math::bounds::transform_vector;
-use blam_sim::math::bounds::translation;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::affine_inverse;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::length;
+use blam_tags::math::matrix_math::max_axis_scale;
+use blam_tags::math::real_math::unit_or_unchanged;
+use blam_tags::math::matrix_math::transform_point;
+use blam_tags::math::matrix_math::transform_vector;
+use blam_tags::math::matrix_math::translation;
 use blam_sim::sky_atm::atmosphere::{AtmosphereConstants, compute_scattering};
 use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::effects::particles::FieldWorld;
@@ -237,7 +237,7 @@ pub fn heap_camera_of(view: &View) -> blam_sim::effects::particles::collision_he
     let py = view.projection[1][1].abs();
     blam_sim::effects::particles::collision_heap::HeapCamera {
         position: view.position,
-        forward: normalize(view.forward),
+        forward: unit_or_unchanged(view.forward),
         vertical_fov: if py > 0.0 { 2.0 * (1.0 / py).atan() } else { std::f32::consts::FRAC_PI_2 },
         fov_scale: crate::decorators::decorators::camera_fov_scale(view),
     }
@@ -461,7 +461,7 @@ impl ParticleSet {
             return *view;
         }
         let inverse = affine_inverse(&self.transform);
-        let turn = |v: [f32; 3]| normalize(transform_vector(&inverse, v));
+        let turn = |v: [f32; 3]| unit_or_unchanged(transform_vector(&inverse, v));
         ViewFrame { eye: transform_point(&inverse, view.eye), forward: turn(view.forward), right: turn(view.right), up: turn(view.up) }
     }
 
@@ -686,9 +686,9 @@ fn place_corner(transform: &[f32; 12], corner: &mut ParticleCorner) {
 #[cfg(test)]
 mod set_tests {
     use super::*;
-    use blam_sim::math::bounds::cross;
+    use blam_tags::math::real_math::cross;
     use blam_sim::camera::flying_camera::FlyingCamera;
-    use blam_sim::math::bounds::scale_translation;
+    use blam_tags::math::matrix_math::scale_translation;
     use blam_tags::math::RealPoint3d;
 
     /// A Halo 3 look's corners, built at the object preview's fixed exposure,
@@ -768,7 +768,7 @@ mod set_tests {
         for (yaw, pitch) in [(0.0, 0.0), (0.9, -0.3), (-2.0, 0.6)] {
             let view = FlyingCamera { position: RealPoint3d { x: 3.0, y: -1.0, z: 7.0 }, yaw, pitch, fov_y: 1.0, speed: 1.0 }.view([640, 480]);
             let frame = view_frame_of(&view);
-            let right = normalize(cross(frame.forward, [0.0, 0.0, 1.0]));
+            let right = unit_or_unchanged(cross(frame.forward, [0.0, 0.0, 1.0]));
             assert!(close(frame.right, right), "{yaw} {pitch}: {:?} for {right:?}", frame.right);
             assert!(close(frame.up, cross(right, frame.forward)));
             assert!(frame.up[2] > 0.0, "up points up at a level pitch");
@@ -873,8 +873,8 @@ mod set_tests {
         let sparks = |set: &mut ParticleSet| {
             let origin = set.origin();
             let eye = [origin[0] + 1.5, origin[1] + 0.8, origin[2] + 1.2];
-            let forward = normalize([origin[0] - eye[0], origin[1] - eye[1], origin[2] + 1.0 - eye[2]]);
-            let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+            let forward = unit_or_unchanged([origin[0] - eye[0], origin[1] - eye[1], origin[2] + 1.0 - eye[2]]);
+            let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
             let view = ViewFrame { eye, forward, right, up: cross(right, forward) };
             set.quads(&view).into_iter().find(|quads| quads.system == 1).map_or(0, |quads| quads.corner_count())
         };
@@ -919,8 +919,8 @@ mod set_tests {
         let near = [-15.63, 11.66, 0.04];
         let far = [origin[0] + 40.0, origin[1], origin[2] + 5.0];
         let sparks = |set: &mut ParticleSet| {
-            let forward = normalize([origin[0] - near[0], origin[1] - near[1], origin[2] + 1.0 - near[2]]);
-            let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+            let forward = unit_or_unchanged([origin[0] - near[0], origin[1] - near[1], origin[2] + 1.0 - near[2]]);
+            let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
             let view = ViewFrame { eye: near, forward, right, up: cross(right, forward) };
             set.quads(&view).into_iter().find(|quads| quads.system == 1).map_or(0, |quads| quads.corner_count())
         };
@@ -970,8 +970,8 @@ mod set_tests {
         let (mut first, mut second) = (make(), make());
         assert_eq!(first.len(), second.len());
         let corners = |set: &mut ParticleSet, eye: [f32; 3]| {
-            let forward = normalize([0.0, 1.0, 0.5]);
-            let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+            let forward = unit_or_unchanged([0.0, 1.0, 0.5]);
+            let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
             let view = ViewFrame { eye, forward, right, up: cross(right, forward) };
             set.quads(&view).into_iter().map(|quads| quads.corners.iter().map(|c| format!("{:?}", c.place)).collect::<Vec<_>>()).collect::<Vec<_>>()
         };
@@ -1022,8 +1022,8 @@ mod set_tests {
         let set = sets.iter_mut().find(|s| s.name.contains("sparks_large")).expect("the sparks' set");
         let eye = [11.12, -4.60, 6.02];
         let origin = set.origin();
-        let forward = normalize(std::array::from_fn(|k| origin[k] - eye[k]));
-        let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+        let forward = unit_or_unchanged(std::array::from_fn(|k| origin[k] - eye[k]));
+        let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
         let view = ViewFrame { eye, forward, right, up: cross(right, forward) };
         let mut streaks = Vec::new();
         // Just after the first burst past the still (the passes are rolled
@@ -1079,8 +1079,8 @@ mod set_tests {
         let set = sets.iter_mut().find(|s| s.name.contains("sparks_large")).expect("the sparks' set");
         let origin = set.origin();
         let eye = [origin[0] + 3.0, origin[1], origin[2] + 1.0];
-        let forward = normalize([-3.0, 0.0, -1.0]);
-        let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+        let forward = unit_or_unchanged([-3.0, 0.0, -1.0]);
+        let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
         let view = ViewFrame { eye, forward, right, up: cross(right, forward) };
         // A layer built between bursts (1.4 s or more into a pass, every
         // orange spark of 0.8 to 1.3 s gone; the passes are rolled from the
@@ -1149,8 +1149,8 @@ mod set_tests {
             };
             let origin = set.origin();
             let eye = [origin[0] + 3.0, origin[1], origin[2] + 1.0];
-            let forward = normalize([-3.0, 0.0, 0.0]);
-            let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+            let forward = unit_or_unchanged([-3.0, 0.0, 0.0]);
+            let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
             let view = ViewFrame { eye, forward, right, up: cross(right, forward) };
             let still: Vec<usize> = set.quads(&view).iter().map(|q| q.corner_count()).collect();
             // `BABOON_CENSUS_TIME`: seconds past the still the live count is
@@ -1168,8 +1168,8 @@ mod set_tests {
                     let n: Vec<f32> = v.split(',').map(|n| n.trim().parse().expect("a number")).collect();
                     [n[0], n[1], n[2]]
                 });
-                let forward = normalize([origin[0] - eye[0], origin[1] - eye[1], origin[2] - eye[2]]);
-                let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+                let forward = unit_or_unchanged([origin[0] - eye[0], origin[1] - eye[1], origin[2] - eye[2]]);
+                let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
                 let view = ViewFrame { eye, forward, right, up: cross(right, forward) };
                 println!("  transform {:?}", set.transform);
                 println!("  lighting {:?}", &set.lighting[..3]);

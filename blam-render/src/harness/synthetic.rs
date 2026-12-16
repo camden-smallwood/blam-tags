@@ -35,7 +35,7 @@ use crate::rasterizer::rasterizer_states::ShaderStageDesc;
 #[cfg(test)]
 use crate::rasterizer::rasterizer_states::VertexBufferDesc;
 #[cfg(test)]
-use blam_tags::math::half_to_f32;
+use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::rasterizer::rasterizer_readback::read_back;
 #[cfg(test)]
 use crate::rasterizer::rasterizer_readback::read_back_depth;
@@ -1073,13 +1073,13 @@ fn mul(a: &M4, b: &M4) -> M4 {
 /// Column-major look-at, view space looking down -Z, world Z up.
 #[cfg(test)]
 fn look_at(eye: [f64; 3], target: [f64; 3]) -> M4 {
-    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    use blam_tags::math::real_math::v3::sub;
+    use blam_tags::math::real_math::v3::cross;
     let norm = |a: [f64; 3]| {
         let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
         [a[0] / l, a[1] / l, a[2] / l]
     };
-    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    use blam_tags::math::real_math::v3::dot;
     let f = norm(sub(target, eye));
     let s = norm(cross(f, [0.0, 0.0, 1.0]));
     let u = cross(s, f);

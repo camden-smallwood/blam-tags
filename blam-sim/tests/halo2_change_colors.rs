@@ -15,10 +15,8 @@
 //! Kit from `BLAM_TEST_H2EK` (root) through `blam_tags::test_kits`. Release
 //! only.
 
-use blam_sim::objects::object_change_colors_halo2::{
-    ChangeColorDefinition, ChangeColorFunction, ChangeColorPermutation, Halo2ChangeColors, choose_change_colors, compute_change_colors, halo2_change_colors_load,
-    hsv_to_rgb, rgb_colors_interpolate, rgb_to_hsv,
-};
+use blam_sim::objects::object_change_colors_halo2::{ChangeColorDefinition, ChangeColorFunction, ChangeColorPermutation, Halo2ChangeColors, choose_change_colors, compute_change_colors, halo2_change_colors_load};
+use blam_tags::math::color_math::{hsv_to_rgb_halo2, rgb_colors_interpolate_halo2, rgb_to_hsv_halo2};
 use blam_sim::tag_files::{BackendTags, TagRef};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -30,19 +28,19 @@ fn close(a: [f32; 3], b: [f32; 3]) -> bool {
 #[test]
 fn hsv_round_trips_and_takes_the_short_way() {
     for c in [[0.2, 0.5, 0.9], [1.0, 0.0, 0.0], [0.3, 0.3, 0.3], [0.9, 0.8, 0.1]] {
-        assert!(close(hsv_to_rgb(rgb_to_hsv(c)), c), "{c:?}");
+        assert!(close(hsv_to_rgb_halo2(rgb_to_hsv_halo2(c)), c), "{c:?}");
     }
     // Magenta-ish (hue 0.9) to orange (hue 0.08): the short way passes
     // through red (hue 0), the long way through green and blue.
-    let a = hsv_to_rgb([0.9, 1.0, 1.0]);
-    let b = hsv_to_rgb([0.08, 1.0, 1.0]);
-    let short = rgb_colors_interpolate(a, b, 0.5, true, false);
-    let long = rgb_colors_interpolate(a, b, 0.5, true, true);
-    let hue = |c| rgb_to_hsv(c)[0];
+    let a = hsv_to_rgb_halo2([0.9, 1.0, 1.0]);
+    let b = hsv_to_rgb_halo2([0.08, 1.0, 1.0]);
+    let short = rgb_colors_interpolate_halo2(a, b, 0.5, true, false);
+    let long = rgb_colors_interpolate_halo2(a, b, 0.5, true, true);
+    let hue = |c| rgb_to_hsv_halo2(c)[0];
     assert!(hue(short) < 0.02 || hue(short) > 0.98, "short way through red: {short:?}");
     assert!((hue(long) - 0.49).abs() < 0.02, "long way through cyan: {long:?}");
     // Linear (no HSV) is the plain mix.
-    assert!(close(rgb_colors_interpolate([0.0; 3], [1.0, 0.5, 0.0], 0.5, false, false), [0.5, 0.25, 0.0]));
+    assert!(close(rgb_colors_interpolate_halo2([0.0; 3], [1.0, 0.5, 0.0], 0.5, false, false), [0.5, 0.25, 0.0]));
 }
 
 fn permutation(weight: f32, value: f32, variant: &str) -> ChangeColorPermutation {

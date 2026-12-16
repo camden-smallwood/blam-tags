@@ -14,7 +14,8 @@
 //! ([`super::jma`]) consumes.
 
 use crate::tag_files::single_tag_file::TagFile;
-use crate::math::{Matrix4, RealPoint3d, RealQuaternion};
+use crate::math::matrix_math::Matrix4;
+use crate::math::{RealPoint3d, RealQuaternion};
 
 use super::{
     AnimationClip, BitArray, NodeFlags, ObjectSpaceParentNode, OrientationComponents, TOP_LEVEL_NAMES,

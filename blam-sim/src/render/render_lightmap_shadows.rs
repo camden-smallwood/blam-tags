@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use crate::math::bounds::{BoundingSphere, SphereTest, cross, dot, length, normalize, sphere_test};
+use blam_tags::math::real_math::{BoundingSphere, SphereTest, cross, dot, length, unit_or_unchanged as normalize, sphere_test};
 use crate::objects::object_placement::LevelObjects;
 use crate::render::render_objects_static_lighting::LightmapShadowMode;
 use crate::render::render_view::{DepthConvention, Mat4, View, look_along};

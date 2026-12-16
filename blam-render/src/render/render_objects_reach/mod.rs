@@ -30,7 +30,7 @@ use blam_sim::models::models::{RenderModelLayer, RenderModelMaterial, RenderMode
 use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::render::render_view::DepthConvention;
 use blam_sim::objects::object_definitions::Halo3ObjectModel;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::MaterialId;
 use crate::render::render_mesh::MeshDesc;

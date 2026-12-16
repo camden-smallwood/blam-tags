@@ -342,7 +342,7 @@ impl Shape {
                     c.y += v.y / n;
                     c.z += v.z / n;
                 }
-                let r = vertices.iter().map(|v| distance(*v, c)).fold(0.0, f32::max);
+                let r = vertices.iter().map(|v| v.distance_to(c)).fold(0.0, f32::max);
                 (c, r)
             }
             Kind::Sphere { radius } => (self.translation, *radius),
@@ -355,10 +355,6 @@ impl Shape {
             }
         }
     }
-}
-
-fn distance(a: RealPoint3d, b: RealPoint3d) -> f32 {
-    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
 }
 
 /// Volume, centroid and inertia of a convex hull, by decomposing it into
@@ -381,11 +377,7 @@ fn exact_hull_mass_props(
 ) -> Option<MassProps> {
     type V = [f64; 3];
     let p64 = |v: &RealPoint3d| -> V { [f64::from(v.x), f64::from(v.y), f64::from(v.z)] };
-    let sub = |a: V, b: V| -> V { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
-    let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let cross = |a: V, b: V| -> V {
-        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-    };
+    use crate::math::real_math::v3::{cross, dot, sub};
     if vertices.len() < 4 || planes.len() < 4 {
         return None;
     }
@@ -817,7 +809,7 @@ fn thicken(points: &[RealPoint3d], t: f32) -> Vec<RealPoint3d> {
     let p = |i: usize| -> [f64; 3] {
         [points[i].x as f64, points[i].y as f64, points[i].z as f64]
     };
-    use crate::math::v3::{cross, norm as len, sub};
+    use crate::math::real_math::v3::{cross, norm as len, sub};
 
     if points.len() < 3 {
         return points.to_vec();
@@ -1334,7 +1326,7 @@ fn bounding_sphere(spheres: impl Iterator<Item = (RealPoint3d, f32)> + Clone) ->
         centre.y += c.y / count;
         centre.z += c.z / count;
     }
-    let radius = spheres.map(|(c, r)| distance(c, centre) + r).fold(0.0, f32::max);
+    let radius = spheres.map(|(c, r)| c.distance_to(centre) + r).fold(0.0, f32::max);
     (centre, radius)
 }
 

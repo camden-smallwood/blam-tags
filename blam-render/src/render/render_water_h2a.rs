@@ -41,7 +41,7 @@ use crate::render::views::render_player_view::constant_texture;
 use crate::render_methods::render_method_submit::{MemberValue, write_member};
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::{PassState, SamplerState, ShaderId};
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_mesh::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;

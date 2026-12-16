@@ -2,7 +2,8 @@
 //! what attachments, effects and animation place things by (Ares
 //! `models/render_model_definitions`).
 
-use blam_tags::math::{Matrix4, RealPoint3d, RealQuaternion, RealVector3d};
+use blam_tags::math::matrix_math::Matrix4;
+use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 #[derive(Debug, Clone, Default)]
 pub struct RenderModelPreviewMarker {

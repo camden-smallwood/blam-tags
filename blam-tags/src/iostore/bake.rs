@@ -19,7 +19,9 @@ use std::collections::HashMap;
 use crate::iostore::asset::skeletal_mesh::SkelBone;
 use crate::iostore::object::unversioned::MeshTransform;
 use crate::jms::{UeMeshPart, UeStaticPart, UeWorldPart, ue_bind_world};
-use crate::math::{Matrix4, RealPoint3d, RealQuaternion, RealVector3d};
+use crate::math::matrix_math::Matrix4;
+use crate::math::real_math::length;
+use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 /// Unreal centimetres to JMS units: a JMS unit is 1/100 of a world unit, and a
 /// world unit is ten feet (304.8 cm).
@@ -219,10 +221,6 @@ fn section_material(material_names: &[String], index: u16) -> String {
     material_names.get(index as usize).cloned().unwrap_or_else(|| format!("material_{index}"))
 }
 
-fn length(v: [f32; 3]) -> f32 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-8)
-}
-
 /// Place every part on `skeleton` at `unit` per Unreal centimetre, in the
 /// order given: the skinned `parts`, then `static_parts`, then `world_parts`.
 ///
@@ -302,7 +300,7 @@ pub(crate) fn bake_ue_parts<'a>(
                     p = x.transform_point(v.position);
                     n = x.transform_dir(v.normal);
                 }
-                let nl = length(n);
+                let nl = length(n).max(1e-8);
                 BakedVertex { position: p, normal: [n[0] / nl, n[1] / nl, n[2] / nl], uv: v.uv, influences }
             })
             .collect();
@@ -376,7 +374,7 @@ pub(crate) fn bake_ue_parts<'a>(
                 let fv = face.transform_point(v.position);
                 let p = [node_pos[0] + fv[0] - anchor[0], node_pos[1] + fv[1] - anchor[1], node_pos[2] + fv[2] - anchor[2]];
                 let n = face.transform_dir(v.normal);
-                let nl = length(n);
+                let nl = length(n).max(1e-8);
                 BakedVertex { position: p, normal: [n[0] / nl, n[1] / nl, n[2] / nl], uv: v.uv, influences: vec![(node, 1.0)] }
             })
             .collect();

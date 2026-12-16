@@ -22,7 +22,7 @@
 //!   from the orbiting camera's own projection ([`View::of_orbit`]).
 
 use crate::camera::orbiting_camera::{OrbitProjection, eye_position, rotate_view_vector, unrotate_view_vector};
-use crate::math::bounds::{BoundingSphere, Plane, cross, dot, length, normalize, sub};
+use blam_tags::math::real_math::{BoundingSphere, Plane, cross, dot, length, unit_or_unchanged as normalize, minus as sub};
 
 /// Where the camera sits and faces: what sprites, flares and
 /// screen-facing quads are turned toward.
@@ -123,8 +123,8 @@ impl PlacementTurn {
     /// The turn and scale of `to_world` (its three axes, then its origin).
     pub fn of(to_world: &[f32; 12]) -> Self {
         let axis = |k: usize| [to_world[3 * k], to_world[3 * k + 1], to_world[3 * k + 2]];
-        let scale = crate::math::bounds::max_axis_scale(to_world);
-        let axes = std::array::from_fn(|k| crate::math::bounds::normalize(axis(k)));
+        let scale = blam_tags::math::matrix_math::max_axis_scale(to_world);
+        let axes = std::array::from_fn(|k| blam_tags::math::real_math::unit_or_unchanged(axis(k)));
         Self { axes, scale: if scale > 0.0 { scale } else { 1.0 } }
     }
 
@@ -498,7 +498,7 @@ mod tests {
 #[cfg(test)]
 mod projection_tests {
     use super::*;
-    use crate::math::bounds::plane_distance;
+    use blam_tags::math::real_math::plane_distance;
 
     fn looking_down_x() -> View {
         let position = [0.0, 0.0, 0.0];

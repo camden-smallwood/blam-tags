@@ -72,9 +72,11 @@
 //! using `+1` as the sign (no info loss for the JMS export path —
 //! downstream exporters recompute face normals anyway).
 
+use crate::math::real_math::cross;
 use super::MeshVertexType;
 use crate::typed_enums::SchemaEnum;
-use crate::math::{half_to_f32, RealVector3d};
+use crate::math::floating_point_tools::half_to_f32;
+use crate::math::unit_vector_quantization::{unpack_dec3n, unpack_dhen3n, unpack_udec4n};
 
 /// Decoded author-format vertex. Layout matches the fields the JMS
 /// exporter reads from `raw_vertex_block` (`crate::jms::read_vertex`).
@@ -169,11 +171,11 @@ fn decode_rigid_compressed(
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
         let off = i * 16;
-        let pos = read_udec4n(&bytes[off..off + 4]);
+        let pos = unpack_udec4n(be_word(&bytes[off..off + 4]));
         let u = read_ushortn(&bytes[off + 4..off + 6]);
         let v = read_ushortn(&bytes[off + 6..off + 8]);
-        let normal = read_dhen3n(&bytes[off + 8..off + 12]);
-        let tangent = read_dec3n(&bytes[off + 12..off + 16]);
+        let normal = unpack_dhen3n(be_word(&bytes[off + 8..off + 12]));
+        let tangent = unpack_dec3n(be_word(&bytes[off + 12..off + 16]));
         out.push(AuthorVertex {
             position: [pos[0], pos[1], pos[2]],
             normal,
@@ -202,11 +204,11 @@ fn decode_skinned_compressed(
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
         let off = i * 24;
-        let pos = read_udec4n(&bytes[off..off + 4]);
+        let pos = unpack_udec4n(be_word(&bytes[off..off + 4]));
         let u = read_ushortn(&bytes[off + 4..off + 6]);
         let v = read_ushortn(&bytes[off + 6..off + 8]);
-        let normal = read_dhen3n(&bytes[off + 8..off + 12]);
-        let tangent = read_dec3n(&bytes[off + 12..off + 16]);
+        let normal = unpack_dhen3n(be_word(&bytes[off + 8..off + 12]));
+        let tangent = unpack_dec3n(be_word(&bytes[off + 12..off + 16]));
         let idx = &bytes[off + 16..off + 20];
         let wts = &bytes[off + 20..off + 24];
         let mut node_sets = Vec::with_capacity(4);
@@ -245,8 +247,8 @@ fn decode_rigid(
         // sign — binormal cross product is sufficient.
         let u = read_ushortn(&bytes[off + 8..off + 10]);
         let v = read_ushortn(&bytes[off + 10..off + 12]);
-        let normal = read_dhen3n(&bytes[off + 12..off + 16]);
-        let tangent = read_dec3n(&bytes[off + 16..off + 20]);
+        let normal = unpack_dhen3n(be_word(&bytes[off + 12..off + 16]));
+        let tangent = unpack_dec3n(be_word(&bytes[off + 16..off + 20]));
         out.push(AuthorVertex {
             position: [px, py, pz],
             normal,
@@ -273,8 +275,8 @@ fn decode_skinned(
         let pz = read_ushortn(&bytes[off + 4..off + 6]);
         let u = read_ushortn(&bytes[off + 8..off + 10]);
         let v = read_ushortn(&bytes[off + 10..off + 12]);
-        let normal = read_dhen3n(&bytes[off + 12..off + 16]);
-        let tangent = read_dec3n(&bytes[off + 16..off + 20]);
+        let normal = unpack_dhen3n(be_word(&bytes[off + 12..off + 16]));
+        let tangent = unpack_dec3n(be_word(&bytes[off + 16..off + 20]));
         let idx = &bytes[off + 20..off + 24];
         let wts = &bytes[off + 24..off + 28];
         let mut node_sets = Vec::with_capacity(4);
@@ -311,8 +313,8 @@ fn decode_world(
         // bytes 12-15: FLOAT4 W component (unused for position)
         let u = read_half(&bytes[off + 16..off + 18]);
         let v = read_half(&bytes[off + 18..off + 20]);
-        let normal = read_dhen3n(&bytes[off + 20..off + 24]);
-        let tangent = read_dec3n(&bytes[off + 24..off + 28]);
+        let normal = unpack_dhen3n(be_word(&bytes[off + 20..off + 24]));
+        let tangent = unpack_dec3n(be_word(&bytes[off + 24..off + 28]));
         out.push(AuthorVertex {
             position: [px, py, pz],
             normal,
@@ -339,7 +341,7 @@ fn decode_decorator(
         let pz = read_ushortn(&bytes[off + 4..off + 6]);
         let u = read_ushortn(&bytes[off + 8..off + 10]);
         let v = read_ushortn(&bytes[off + 10..off + 12]);
-        let normal = read_dhen3n(&bytes[off + 12..off + 16]);
+        let normal = unpack_dhen3n(be_word(&bytes[off + 12..off + 16]));
         out.push(AuthorVertex {
             position: [px, py, pz],
             normal,
@@ -386,42 +388,9 @@ fn expect_stride(expected: u16, actual: u16) -> Result<(), VertexDecodeError> {
     }
 }
 
-/// `UDec4N` (H4 fmt 19) — 4-byte packed, 10/10/10 unsigned for XYZ
-/// (/ 1023) and 2 bits unsigned for W (/ 3).
-fn read_udec4n(bytes: &[u8]) -> [f32; 4] {
-    let v = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    [
-        (v  & 0x3FF) as f32 / 1023.0,
-        ((v >> 10) & 0x3FF) as f32 / 1023.0,
-        ((v >> 20) & 0x3FF) as f32 / 1023.0,
-        ((v >> 30) & 0x3)   as f32 / 3.0,
-    ]
-}
-
 /// Single `UShortN` (BE u16) normalized to `[0, 1]`.
 fn read_ushortn(bytes: &[u8]) -> f32 {
     u16::from_be_bytes([bytes[0], bytes[1]]) as f32 / 65535.0
-}
-
-/// `DHEN3N` (H4 fmt 14) — 4-byte packed, **signed** 10/11/11 in 2's
-/// complement, divisors 511 / 1023 / 1023. Output in `[-1, +1]`.
-fn read_dhen3n(bytes: &[u8]) -> [f32; 3] {
-    let v = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let xi = ((v << 22) as i32) >> 22; // bits  0..9  → signed 10
-    let yi = ((v << 11) as i32) >> 21; // bits 10..20 → signed 11
-    let zi = (v as i32) >> 21;         // bits 21..31 → signed 11
-    [xi as f32 / 511.0, yi as f32 / 1023.0, zi as f32 / 1023.0]
-}
-
-/// `DEC3N` (H4 fmt 17) — 4-byte packed, **signed** 10/10/10 in 2's
-/// complement (high 2 bits typically reserved / tangent sign).
-/// Divisor 511 for all three components. Output in `[-1, +1]`.
-fn read_dec3n(bytes: &[u8]) -> [f32; 3] {
-    let v = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let xi = ((v << 22) as i32) >> 22;  // bits  0..9  signed 10
-    let yi = ((v << 12) as i32) >> 22;  // bits 10..19 signed 10
-    let zi = ((v << 2)  as i32) >> 22;  // bits 20..29 signed 10
-    [xi as f32 / 511.0, yi as f32 / 511.0, zi as f32 / 511.0]
 }
 
 /// IEEE 754 binary16 (half) BE → f32.
@@ -430,16 +399,16 @@ fn read_half(bytes: &[u8]) -> f32 {
     half_to_f32(h)
 }
 
+/// A big-endian 32-bit word.
+fn be_word(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
 /// IEEE 754 binary32 (single) BE → f32.
 fn read_float(bytes: &[u8]) -> f32 {
     f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-/// Right-hand cross product, for binormal reconstruction.
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    let v = |c: [f32; 3]| RealVector3d { i: c[0], j: c[1], k: c[2] };
-    v(a).cross(v(b)).to_array()
-}
 
 #[cfg(test)]
 mod tests {
@@ -448,32 +417,32 @@ mod tests {
     #[test]
     fn dhen3n_unit_vectors_are_unit_length() {
         // +X: x=511 (signed 10-bit max), y=0, z=0 → packed = 0x000001FF
-        let n = read_dhen3n(&0x000001ffu32.to_be_bytes());
+        let n = unpack_dhen3n(be_word(&0x000001ffu32.to_be_bytes()));
         assert!((n[0] - 1.0).abs() < 1e-3, "got {:?}", n);
         assert!(n[1].abs() < 1e-3 && n[2].abs() < 1e-3, "got {:?}", n);
         // -X: x=-512 → packed = 0x00000200
-        let n = read_dhen3n(&0x00000200u32.to_be_bytes());
+        let n = unpack_dhen3n(be_word(&0x00000200u32.to_be_bytes()));
         assert!((n[0] + 1.0).abs() < 1e-2, "got {:?}", n);
     }
 
     #[test]
     fn dec3n_unit_vectors_are_unit_length() {
         // +X: x=511, y=0, z=0 → packed = 0x000001FF
-        let n = read_dec3n(&0x000001ffu32.to_be_bytes());
+        let n = unpack_dec3n(be_word(&0x000001ffu32.to_be_bytes()));
         assert!((n[0] - 1.0).abs() < 1e-3, "got {:?}", n);
         assert!(n[1].abs() < 1e-3 && n[2].abs() < 1e-3, "got {:?}", n);
         // +Y: y=511 in bits 10..19 → packed = 0x0007FC00
         // Actually: y * 1024 = 511 * 1024 = 0x7FC00
-        let n = read_dec3n(&0x0007fc00u32.to_be_bytes());
+        let n = unpack_dec3n(be_word(&0x0007fc00u32.to_be_bytes()));
         assert!((n[1] - 1.0).abs() < 1e-3, "got {:?}", n);
     }
 
     #[test]
     fn udec4n_decodes_corners() {
-        let z = read_udec4n(&[0; 4]);
+        let z = unpack_udec4n(be_word(&[0; 4]));
         assert_eq!(z, [0.0, 0.0, 0.0, 0.0]);
         // X=1023, W=3
-        let v = read_udec4n(&0xC00003FFu32.to_be_bytes());
+        let v = unpack_udec4n(be_word(&0xC00003FFu32.to_be_bytes()));
         assert!((v[0] - 1.0).abs() < 1e-3, "got {:?}", v);
         assert!((v[3] - 1.0).abs() < 1e-3, "got {:?}", v);
     }

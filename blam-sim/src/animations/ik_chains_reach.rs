@@ -16,7 +16,8 @@ use crate::animations::animation_ik::solve::two_bone_ik;
 use crate::animations::animation_ik::solve::unscaled;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
-use blam_tags::math::{Matrix4, RealPoint3d, RealQuaternion};
+use blam_tags::math::matrix_math::Matrix4;
+use blam_tags::math::{RealPoint3d, RealQuaternion};
 
 use crate::models::render_model_markers::RenderModelPreviewNode;
 

@@ -3,6 +3,7 @@
 //! buffers both serialize the same way, and the packed tangent-basis normal
 //! and half- or full-float UV their vertices decode from.
 
+use crate::math::real_math::unit_above;
 use anyhow::{anyhow, bail, Result};
 use half::f16;
 
@@ -190,11 +191,11 @@ pub(super) fn decode_normal(tan: &[u8], v: usize, elem: usize, high: bool) -> Op
         // FPackedRGBA16N: TangentX(8) + TangentZ(8), each 4×u16 → [-1,1].
         let z = tan.get(base.checked_add(8)?..)?.first_chunk::<6>()?;
         let c = |lo: u8, hi: u8| ((u16::from_le_bytes([lo, hi]) ^ 0x8000) as f32 / 32767.5) - 1.0;
-        Some(normalize([c(z[0], z[1]), c(z[2], z[3]), c(z[4], z[5])]))
+        Some(unit_above([c(z[0], z[1]), c(z[2], z[3]), c(z[4], z[5])], 1e-6).unwrap_or([0.0, 0.0, 1.0]))
     } else {
         // FPackedNormal: TangentX(4) + TangentZ(4), each 4×u8.
         let z = tan.get(base.checked_add(4)?..)?.first_chunk::<3>()?;
-        Some(normalize([packed_component(z[0]), packed_component(z[1]), packed_component(z[2])]))
+        Some(unit_above([packed_component(z[0]), packed_component(z[1]), packed_component(z[2])], 1e-6).unwrap_or([0.0, 0.0, 1.0]))
     }
 }
 
@@ -214,14 +215,6 @@ pub(super) fn decode_uv(uv: &[u8], item: usize, elem: usize) -> Option<[f32; 2]>
     }
 }
 
-fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 1e-6 {
-        [v[0] / len, v[1] / len, v[2] / len]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
-}
 
 #[cfg(test)]
 mod tests {

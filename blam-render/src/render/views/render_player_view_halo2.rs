@@ -257,7 +257,7 @@ use blam_sim::objects::object_placement_halo2::{object_group_tag, placement_tran
 use blam_sim::structures::structures_halo2::{H2Probe, h2_probes_of};
 use blam_sim::geometry::geometry_definitions_halo2::h2_prt_lighting;
 use crate::render::views::render_player_view::LevelSource;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::Instance;
 use crate::render::render_instance::InstanceLighting;
@@ -2890,7 +2890,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
                     let mesh = push_mesh(out, DECAL_LAYER, &mut local_mesh, decal_mesh(decal, id));
                     let instance = Instance {
                         mesh,
-                        transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                        transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                         lighting: InstanceLighting::None,
                         cubemap: None,
                         fade: FadeRange::default(),
@@ -2967,7 +2967,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
                 let mesh = push_mesh(out, DECAL_LAYER, &mut local_mesh, decal_mesh(&decal.mesh, id));
                 let instance = Instance {
                     mesh,
-                    transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                    transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                     lighting: InstanceLighting::None,
                     cubemap: None,
                     fade: FadeRange::default(),
@@ -3069,7 +3069,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
                 let mesh = push_mesh(out, WATER_LAYER, &mut local_mesh, water_mesh(&water, vec![part]));
                 let instance = Instance {
                     mesh,
-                    transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                    transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                     lighting: InstanceLighting::None,
                     cubemap: None,
                     fade: FadeRange::default(),
@@ -3217,7 +3217,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
                 let mesh = push_mesh(out, SKY_LAYER, &mut local_mesh, desc);
                 let instance = Instance {
                     mesh,
-                    transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                    transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                     lighting: InstanceLighting::None,
                     cubemap: None,
                     fade: FadeRange::default(),
@@ -3499,7 +3499,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
                             let mesh = push_mesh(out, WEATHER_LAYER, &mut local_mesh, mesh);
                             let instance = Instance {
                                 mesh,
-                                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                                 lighting: InstanceLighting::None,
                                 cubemap: None,
                                 fade: FadeRange::default(),
@@ -3549,7 +3549,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
             let mesh = push_mesh(out, LENS_FLARE_LAYER, local_mesh, mesh);
             let instance = Instance {
                 mesh,
-                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                 lighting: InstanceLighting::None,
                 cubemap: None,
                 fade: FadeRange::default(),
@@ -3703,7 +3703,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
                 for mesh in [square_mesh, halo_mesh] {
                     let instance = Instance {
                         mesh,
-                        transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                        transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                         lighting: InstanceLighting::None,
                         cubemap: None,
                         fade: FadeRange::default(),
@@ -3933,9 +3933,9 @@ pub fn place_dynamic_lights(level: &Level, source: &LevelSource, records: &[H2Ob
     use blam_sim::tag_files::{BackendTags, TagRef};
     use blam_sim::objects::lights_halo2::attachment_marker;
     use blam_sim::objects::lights_halo2::place::attachment_value;
-    use blam_sim::math::bounds::normalize;
-    use blam_sim::math::bounds::transform_point;
-    use blam_sim::math::bounds::transform_vector;
+    use blam_tags::math::real_math::unit_or_unchanged as normalize;
+    use blam_tags::math::matrix_math::transform_point;
+    use blam_tags::math::matrix_math::transform_vector;
     if level.scenario.light_volumes.is_empty() && records.is_empty() {
         return Vec::new();
     }

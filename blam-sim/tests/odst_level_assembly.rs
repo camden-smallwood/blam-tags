@@ -20,12 +20,11 @@
 //! Kit root from `BLAM_TEST_ODSTEK` through `blam_tags::test_kits`. Release
 //! only.
 
+use blam_tags::math::real_math::distance;
 use std::collections::{BTreeMap, HashMap};
 
 use blam_sim::decorators::decorator_bake::decode_scale;
-use blam_sim::decorators::decorator_build_odst::{
-    odst_decode_position, odst_decode_quaternion, odst_decorator_build, odst_decorator_inputs_load, odst_placement_transform,
-};
+use blam_sim::decorators::decorator_build_odst::{odst_decode_position, odst_decode_quaternion, odst_decorator_build, odst_decorator_inputs_load, odst_placement_transform};
 use blam_sim::geometry::geometry_sampling::{SamplingOptions, level_sampling_load};
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render::render_objects_static_lighting::{object_light_rays, object_lighting_inputs_load, object_lighting_traced, placement_bounding_sphere};
@@ -55,9 +54,6 @@ fn load(path: &str) -> Option<(BackendTags, Level)> {
 /// One set's transformed positions, scales and 1-wu grid.
 type TransformedSet = (Vec<[f32; 3]>, Vec<f32>, HashMap<(i32, i32, i32), Vec<usize>>);
 
-fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-}
 
 #[test]
 fn sc100_decorators_decode_back_to_their_placements() {
@@ -121,10 +117,10 @@ fn sc100_decorators_decode_back_to_their_placements() {
                 let bytes: [u8; 16] = buffer[at..at + 16].try_into().expect("16 bytes");
                 instances += 1;
                 let p = odst_decode_position(&bytes, g);
-                if dist(p, g.center) <= g.radius + 1e-3 {
+                if distance(p, g.center) <= g.radius + 1e-3 {
                     in_sphere += 1;
                 }
-                if dist(p, g.center) > g.radius * 0.5 {
+                if distance(p, g.center) > g.radius * 0.5 {
                     out_half += 1;
                 }
                 let cell = (p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32);
@@ -133,7 +129,7 @@ fn sc100_decorators_decode_back_to_their_placements() {
                     for dy in -1..=1 {
                         for dz in -1..=1 {
                             for &i in grid.get(&(cell.0 + dx, cell.1 + dy, cell.2 + dz)).into_iter().flatten() {
-                                let d = dist(p, pos[i]);
+                                let d = distance(p, pos[i]);
                                 if best.is_none_or(|(_, bd)| d < bd) {
                                     best = Some((i, d));
                                 }
@@ -280,7 +276,8 @@ fn h100_hub_opens_with_its_automatic_placements_alone() {
 /// (`light_decorators` off) each instance's colour is its linear tint.
 #[test]
 fn h100_decorators_are_lit_before_they_draw() {
-    use blam_sim::decorators::decorator_bake::{decode_rgbe, srgb_to_linear};
+    use blam_tags::math::floating_point_tools::decode_rgbe;
+    use blam_tags::math::color_math::srgb_to_linear;
     use blam_sim::decorators::decorator_build_odst::odst_decorators_light;
     let Some((kit, level)) = load(H100) else { return };
     let sampling = level_sampling_load(&kit, &level, SamplingOptions::default());

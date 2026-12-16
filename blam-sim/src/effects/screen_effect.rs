@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use crate::math::real_math::Rows;
-use crate::math::real_math::rows4_scaling;
-use crate::math::real_math::rows_product;
+use blam_tags::math::matrix_math::Rows;
+use blam_tags::math::matrix_math::rows4_scaling;
+use blam_tags::math::matrix_math::rows_product;
 
 use blam_tags::{TagFile, TagFunction, TagStruct};
 
@@ -774,7 +774,7 @@ impl Gen3ScreenEffectAt {
         let place = self.follow.place(self.node, position, None);
         Self {
             node: 0,
-            position: crate::math::bounds::transform_point(to_world, place),
+            position: blam_tags::math::matrix_math::transform_point(to_world, place),
             follow: PartFollow::Turned,
             ..self.clone()
         }

@@ -271,7 +271,7 @@ mod tests {
         let view = FlyingCamera::default().view([640, 480]);
         let camera = plate_camera(&view, 1024.0);
         assert!((camera.frustum_height * view.projection[1][1] - 2.0).abs() < 1e-5);
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        use blam_tags::math::real_math::dot;
         assert!(dot(camera.up, camera.forward).abs() < 1e-5 && (dot(camera.up, camera.up) - 1.0).abs() < 1e-4);
         assert_eq!((camera.position, camera.forward, camera.z_far), (view.position, view.forward, 1024.0));
     }

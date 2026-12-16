@@ -32,15 +32,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use blam_sim::effects::effect_scenery::placement_transform_of;
-use blam_sim::math::bounds::{Aabb, transform_point, transform_vector};
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::matrix_math::{transform_point, transform_vector};
 use blam_sim::scenario::scenario::{Placement, PlacementSource};
 use blam_sim::scenario::scenario_subjects::{SubjectBlockId, SubjectElement, SubjectOrientation, SubjectRef, SubjectShape};
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 
 use crate::render::render_debug::OverlayLines;
+use blam_tags::math::real_math::{cross, plus as add, scaled as scale, unit_by_reciprocal_above};
 use crate::render::render_debug_commands::{
-    DebugMarker, LabelRole, MARKER_HALF, OverlayOut, add, cross, facing, glyph_arrow, glyph_cylinder, glyph_diamond, glyph_polygon, normalized, scale,
+    DebugMarker, LabelRole, MARKER_HALF, OverlayOut, facing, glyph_arrow, glyph_cylinder, glyph_diamond, glyph_polygon,
 };
 use crate::render::render_instance::{DrawableTags, Instance};
 use crate::render::render_picking::Picked as PickKind;
@@ -169,9 +171,9 @@ pub fn basis(orientation: &SubjectOrientation) -> Option<[[f32; 3]; 3]> {
             Some([forward, left, up])
         }
         SubjectOrientation::Basis { forward, up } => {
-            let forward = normalized(vector(*forward))?;
-            let up = up.map(vector).and_then(normalized).unwrap_or([0.0, 0.0, 1.0]);
-            let left = normalized(cross(up, forward))?;
+            let forward = unit_by_reciprocal_above(vector(*forward), 1e-6)?;
+            let up = up.map(vector).and_then(|up| unit_by_reciprocal_above(up, 1e-6)).unwrap_or([0.0, 0.0, 1.0]);
+            let left = unit_by_reciprocal_above(cross(up, forward), 1e-6)?;
             Some([forward, left, cross(forward, left)])
         }
         SubjectOrientation::None | SubjectOrientation::DecalYawPitch { .. } => None,
@@ -336,7 +338,7 @@ pub fn draw<M: DebugMarker>(marker: Marker, elements: &[SubjectElement], hides: 
 fn flag(lines: &mut OverlayLines, p: [f32; 3], dir: [f32; 3], colour: [u8; 4]) -> [f32; 3] {
     let pole = MARKER_HALF * 5.0;
     let top = add(p, [0.0, 0.0, pole]);
-    let along = normalized([dir[0], dir[1], 0.0]).unwrap_or([1.0, 0.0, 0.0]);
+    let along = unit_by_reciprocal_above([dir[0], dir[1], 0.0], 1e-6).unwrap_or([1.0, 0.0, 0.0]);
     let tip = add(add(top, [0.0, 0.0, -pole * 0.2]), scale(along, pole * 0.5));
     let foot = add(top, [0.0, 0.0, -pole * 0.4]);
     lines.line(p, top, colour);
@@ -822,7 +824,7 @@ mod marker_tests {
 #[cfg(test)]
 mod object_tests {
     use super::*;
-    use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use crate::render::render_instance::{InstanceLighting, PickId};
     use crate::render::render_mesh::MeshId;

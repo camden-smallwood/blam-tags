@@ -19,10 +19,10 @@ use crate::objects::object_functions::FunctionValues;
 use crate::objects::object_functions::object_value;
 use crate::objects::object_attachments::attached;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::clamped_unit;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::minus;
+use blam_tags::math::real_math::clamped_unit;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus;
 
 pub mod cheap_particle_type_library;
 pub use cheap_particle_type_library::*;

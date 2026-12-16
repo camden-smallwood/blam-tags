@@ -69,14 +69,16 @@
 #![allow(clippy::needless_range_loop)]
 
 use blam_tags::{TagFunction, TagStruct};
-use blam_tags::math::RealPoint3d;
+use blam_tags::math::matrix_math::{matrix3x3_rotation_to_quaternion, quaternion_to_euler_angles};
+use blam_tags::math::{RealPoint3d, RealQuaternion};
 
 use crate::structures::structure_lighting_info_halo4::halo4_function_bytes;
 use crate::sky_atm::atmosphere_fog_halo4::{Halo4Atmosphere, halo4_atmosphere_weights};
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::distance;
 
 /// `c_patchy_fog::k_fog_sheet_types` (X `0x8202BFD4`).
 pub const FOG_SHEET_TYPES: u32 = 100;
@@ -485,66 +487,15 @@ pub fn sheet_offset(attribute: u32) -> [f32; 2] {
     [(index % FOG_SHEET_OFFSET_STEPS) as f32 * 0.1, (index / FOG_SHEET_OFFSET_STEPS) as f32 * 0.1]
 }
 
-/// `matrix3x3_rotation_to_quaternion` (X `0x82ADE088`): `m` the rows
-/// forward, left, up; `(x, y, z, w)` with `w ≥ 0`.
-pub fn matrix3x3_rotation_to_quaternion(m: [[f32; 3]; 3]) -> [f32; 4] {
-    let a = |k: usize| m[k / 3][k % 3];
-    let mut q = [0.0f32; 4];
-    let trace = a(0) + a(4) + a(8);
-    if trace <= 0.0 {
-        let mut i = usize::from(a(4) > a(0));
-        if a(8) > a(3 * i + i) {
-            i = 2;
-        }
-        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-        q[i] = 0.5 * (a(3 * i + i) - a(3 * j + j) - a(3 * k + k) + 1.0).sqrt();
-        let s = 0.25 / q[i];
-        q[3] = (a(3 * j + k) - a(3 * k + j)) * s;
-        q[j] = (a(3 * j + i) + a(3 * i + j)) * s;
-        q[k] = (a(3 * k + i) + a(3 * i + k)) * s;
-    } else {
-        q[3] = 0.5 * (trace + 1.0).sqrt();
-        let s = 0.25 / q[3];
-        q[0] = (a(5) - a(7)) * s;
-        q[1] = (a(6) - a(2)) * s;
-        q[2] = (a(1) - a(3)) * s;
-    }
-    if q[3] < 0.0 {
-        q = q.map(|v| -v);
-    }
-    q
-}
-
-/// `quaternion_to_euler_angles` (X `0x829FF280` → `_internal` `0x82CB34C8`,
-/// epsilon 1e−4): `[0]` yaw, `[1]` `asin(2(xz − yw) / |q|²)` (the turn up
-/// or down: `asin(f.z)`), `[2]` the turn about forward; at the poles `[2]` is
-/// 0 and `[0]` takes `2·sign·atan2(x, w)`.
-pub fn quaternion_to_euler_angles(q: [f32; 4]) -> [f32; 3] {
-    let [x, y, z, w] = q;
-    let (ww, xx, yy, zz) = (w * w, x * x, y * y, z * z);
-    let t = x * z - y * w;
-    let norm = xx + yy + zz + ww;
-    let mut out = [0.0f32; 3];
-    out[1] = ((2.0 * t).clamp(-1.0, 1.0) / norm).clamp(-1.0, 1.0).asin();
-    if (t.abs() - 0.5).abs() >= 1e-4 {
-        out[2] = (2.0 * (y * z + x * w)).atan2(-xx - yy + zz + ww);
-        out[0] = (2.0 * (x * y + z * w)).atan2(xx - yy - zz + ww);
-    } else {
-        let sign = if t == 0.0 { 0.0 } else { t.signum() };
-        out[2] = 0.0;
-        out[0] = sign * 2.0 * x.atan2(w);
-        out[1] = sign * std::f32::consts::FRAC_PI_2;
-    }
-    out
-}
-
 /// `find_euler_angles` (X `0x82978F70`): the basis forward, `left = up ×
 /// forward`, up as rows, to a quaternion, to Halo's angles
-/// ([`quaternion_to_euler_angles`]). A zero basis (the first view after a
+/// (`quaternion_to_euler_angles`). A zero basis (the first view after a
 /// clear) is not special: it reads as a half turn about forward.
 pub fn find_euler_angles(forward: [f32; 3], up: [f32; 3]) -> [f32; 3] {
     let left = cross(up, forward);
-    quaternion_to_euler_angles(matrix3x3_rotation_to_quaternion([forward, left, up]))
+    let [i, j, k, w] = matrix3x3_rotation_to_quaternion([forward, left, up]);
+    let angles = quaternion_to_euler_angles(RealQuaternion { i, j, k, w });
+    [angles.yaw, angles.pitch, angles.roll]
 }
 
 /// `c_patchy_fog` (Ares `render_patchy_fog.h`, 852 bytes).
@@ -716,18 +667,14 @@ impl Halo4PatchyFogState {
 
 /// `ps_material_generic_parameters[0]` for a part: `(max(0, d − r), d,
 /// d − r)`, `d` the eye's distance to the sphere's centre.
-pub fn part_distances(eye: [f32; 3], sphere: &crate::math::bounds::BoundingSphere) -> [f32; 4] {
+pub fn part_distances(eye: [f32; 3], sphere: &blam_tags::math::real_math::BoundingSphere) -> [f32; 4] {
     let d = distance(eye, sphere.center);
     [(d - sphere.radius).max(0.0), d, d - sphere.radius, 0.0]
 }
 
-fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-}
-
 /// The queue's flag 2: inside the sphere grown by the near and within the
 /// near of the box (`render_instance_part`, `sub_1400B3630`).
-pub fn camera_inside(eye: [f32; 3], near: f32, sphere: &crate::math::bounds::BoundingSphere, bounds: &crate::math::bounds::Aabb) -> bool {
+pub fn camera_inside(eye: [f32; 3], near: f32, sphere: &blam_tags::math::real_math::BoundingSphere, bounds: &blam_tags::math::real_math::Aabb) -> bool {
     if distance(eye, sphere.center) > sphere.radius + near {
         return false;
     }
@@ -936,7 +883,7 @@ mod tests {
     /// sphere the first is 0 (the control: outside it is the gap).
     #[test]
     fn part_distances_follow_render_instance_part() {
-        let sphere = crate::math::bounds::BoundingSphere { center: [10.0, 0.0, 0.0], radius: 4.0 };
+        let sphere = blam_tags::math::real_math::BoundingSphere { center: [10.0, 0.0, 0.0], radius: 4.0 };
         assert_eq!(part_distances([0.0; 3], &sphere), [6.0, 10.0, 6.0, 0.0]);
         assert_eq!(part_distances([9.0, 0.0, 0.0], &sphere), [0.0, 1.0, -3.0, 0.0]);
     }
@@ -945,8 +892,8 @@ mod tests {
     /// the controls: past the sphere, and inside the sphere but off the box.
     #[test]
     fn the_camera_is_inside_by_sphere_and_box() {
-        let sphere = crate::math::bounds::BoundingSphere { center: [0.0; 3], radius: 5.0 };
-        let bounds = crate::math::bounds::Aabb { min: [-1.0, -1.0, -1.0], max: [1.0, 1.0, 1.0] };
+        let sphere = blam_tags::math::real_math::BoundingSphere { center: [0.0; 3], radius: 5.0 };
+        let bounds = blam_tags::math::real_math::Aabb { min: [-1.0, -1.0, -1.0], max: [1.0, 1.0, 1.0] };
         assert!(camera_inside([0.5, 0.0, 0.0], 0.1, &sphere, &bounds));
         assert!(camera_inside([1.05, 0.0, 0.0], 0.1, &sphere, &bounds), "within the near of the box");
         assert!(!camera_inside([6.0, 0.0, 0.0], 0.1, &sphere, &bounds), "past the sphere");

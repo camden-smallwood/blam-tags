@@ -2135,10 +2135,10 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 #[cfg(test)]
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_mesh::VertexFormat;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;

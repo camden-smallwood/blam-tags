@@ -343,7 +343,7 @@ pub fn weather_still_population(system: &WeatherSystemDefinition, camera_z: f32,
                     let sprites = t.sequences.get(sequence).map_or(0, |s| s.0);
                     let sprite = rng.range(0.0, sprites as f32);
                     let u = rng.range(0.0, 1.0);
-                    let rgb = crate::structures::structure_runtime_decals_halo1::rgb_colors_interpolate(
+                    let rgb = blam_tags::math::color_math::rgb_colors_interpolate_halo1(
                         t.interpolate_in_hsv,
                         t.long_hue_path,
                         [t.color_lower[1], t.color_lower[2], t.color_lower[3]],
@@ -419,7 +419,7 @@ pub fn weather_sprites_for_view(
             }
         }
     }
-    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    use blam_tags::math::real_math::dot;
     let far_d = dot(forward, [camera[0] + forward[0] * w, camera[1] + forward[1] * w, camera[2] + forward[2] * w]);
     let inside = |p: [f32; 3]| dot(forward, p) - far_d < 0.0 && side_planes.iter().all(|q| q[0] * p[0] + q[1] * p[1] + q[2] * p[2] - q[3] < 0.0);
     let [fis, fie, fos, foe] = t.fade_distance;

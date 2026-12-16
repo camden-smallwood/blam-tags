@@ -32,6 +32,7 @@
 //! marker and part, and the pass): the game draws from the effect's random
 //! stream, which a preview cannot know.
 
+use blam_tags::math::real_math::rotate_about_scaled_last;
 use std::sync::Arc;
 
 use crate::structures::structure_runtime_decals_halo2::DecalRandom;
@@ -181,14 +182,6 @@ pub fn read_h2_effect_decals(
     found
 }
 
-/// `v` turned by `angle` about the unit `axis` (Rodrigues).
-fn turned(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
-    let (s, c) = angle.sin_cos();
-    let d = v[0] * axis[0] + v[1] * axis[1] + v[2] * axis[2];
-    let x = [axis[1] * v[2] - axis[2] * v[1], axis[2] * v[0] - axis[0] * v[2], axis[0] * v[1] - axis[1] * v[0]];
-    [0, 1, 2].map(|k| v[k] * c + x[k] * s + axis[k] * d * (1.0 - c))
-}
-
 impl H2EffectDecal {
     /// When its event makes it, from the effect's start to `until` (level
     /// clock seconds), at most `most`: each pass's start (`sub_7CF420`
@@ -222,7 +215,8 @@ impl H2EffectDecal {
             let z = 2.0 * random.real() - 1.0;
             let phi = std::f32::consts::TAU * random.real();
             let r = (1.0 - z * z).max(0.0).sqrt();
-            turned(forward, [r * phi.cos(), r * phi.sin(), z], cone)
+            let (sine, cosine) = cone.sin_cos();
+            rotate_about_scaled_last(forward, [r * phi.cos(), r * phi.sin(), z], sine, cosine)
         } else {
             forward
         };

@@ -26,6 +26,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use std::collections::HashMap;
+use blam_tags::math::color_math::rgb_luminance_halo3;
 
 use blam_tags::bitmap::decode::decode_to_rgba8;
 use blam_tags::bitmap::{Bitmap, BitmapFormat, P8Palette, subresource_offset};
@@ -35,7 +36,7 @@ use blam_tags::render_method::{ParameterSource, RenderMethod, RenderMethodDefini
 use blam_tags::{TagFile, TagStruct};
 
 use crate::geometry::geometry_definitions::{GeometrySource, LevelMesh};
-use blam_tags::math::half_to_f32;
+use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::geometry::lightprobe_definitions::{HalfSh9Probe, Sh9Rgb, StoredProbe};
 use crate::physics::collision_bsp::{CollisionLayout, CollisionTestFlags};
 use crate::physics::collision_instanced_geometry::to_local;
@@ -45,6 +46,7 @@ use crate::scenario::scenario_lightmap::{AirProbe, LightmapBsp, LightmapKind, Li
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::{LightmappingPolicy, tag_ref_field};
 use crate::tag_files::{BackendTags, TagRef};
+use blam_tags::math::real_math::{cross, dot, minus, unit_or_unchanged};
 
 // ---------------------------------------------------------------- lighting state
 
@@ -105,42 +107,11 @@ impl Sh9Light {
 
     /// The luminance of term 0.
     pub fn luminance0(&self) -> f32 {
-        luminance([self.sh.0[0][0], self.sh.0[1][0], self.sh.0[2][0]])
+        rgb_luminance_halo3([self.sh.0[0][0], self.sh.0[1][0], self.sh.0[2][0]])
     }
 }
 
-/// `0.212656 R + 0.715158 G + 0.0721856 B`.
-pub fn luminance(c: [f32; 3]) -> f32 {
-    0.212656 * c[0] + 0.715158 * c[1] + 0.0721856 * c[2]
-}
-
 // ---------------------------------------------------------------- SH math
-
-pub(crate) fn normalize3(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 0.0 { [v[0] / len, v[1] / len, v[2] / len] } else { v }
-}
-
-pub(crate) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-pub(crate) fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-/// A quaternion's forward, left and up, normalized by its squared length as
-/// the engine's `matrix3x3_rotation_from_quaternion` does (Ares
-/// `math/matrix_math.cpp:328`, `0x1802C64C0`).
-pub fn quaternion_basis(q: blam_tags::math::RealQuaternion) -> [[f32; 3]; 3] {
-    let n = q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w;
-    let s = if n > 0.0001 { 2.0 / n } else { 0.0 };
-    let (xs, ys, zs) = (q.i * s, q.j * s, q.k * s);
-    let (wx, wy, wz) = (q.w * xs, q.w * ys, q.w * zs);
-    let (xx, xy, xz) = (q.i * xs, q.i * ys, q.i * zs);
-    let (yy, yz, zz) = (q.j * ys, q.j * zs, q.k * zs);
-    [[1.0 - (yy + zz), xy + wz, xz - wy], [xy - wz, 1.0 - (xx + zz), yz + wx], [xz + wy, yz - wx, 1.0 - (xx + yy)]]
-}
 
 /// The order-3 basis at a direction (`sh_eval_direction`, Ares
 /// `math/spherical_harmonics.cpp:22`).
@@ -192,7 +163,7 @@ pub fn sh_eval_directional_light(d: [f32; 3], rgb: [f32; 3]) -> Sh9Rgb {
 pub fn find_dominant_light_direction(sh: &Sh9Rgb) -> [f32; 3] {
     let [r, g, b] = &sh.0;
     let l = |i: usize| 0.212656 * r[i] + 0.715158 * g[i] + 0.0721856 * b[i];
-    normalize3([-l(3), -l(1), l(2)])
+    unit_or_unchanged([-l(3), -l(1), l(2)])
 }
 
 /// `10 · (1 − Σ(I_g·Y_i − g_i)² / Σ 2g_i²)⁴`, 10 when the denominator is at
@@ -846,11 +817,11 @@ pub enum TestOutcome {
 pub fn point_in_triangle3d(point: [f32; 3], p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> (f32, f32, f32) {
     use crate::physics::bsp2d::{project_point, projection_axis, projection_sign};
     const EPS: f32 = 0.0001;
-    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    use blam_tags::math::real_math::minus as sub;
     let v3 = sub(point, p0);
     let e0 = sub(p1, p0);
     let e1 = sub(p2, p0);
-    let n = cross3(e0, e1);
+    let n = cross(e0, e1);
     let axis = projection_axis(n);
     let sign = projection_sign(n, axis, false);
     let cross2 = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
@@ -1002,9 +973,7 @@ pub fn eldo_instance_triangle(mesh: &LevelMesh, point: [f32; 3]) -> Option<u32> 
 /// `((p2 − p0) × n)·(q − p0)` and `(n × (p2 − p1))·(q − p1)` all ≥ 0; else
 /// `None`.
 fn eldo_plane_distance_inside(q: [f32; 3], p: [[f32; 3]; 3]) -> Option<f32> {
-    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let sub = minus;
     let (e1, e2, e3) = (sub(p[1], p[0]), sub(p[2], p[0]), sub(p[2], p[1]));
     let n = cross(e1, e2);
     let length = dot(n, n).sqrt();
@@ -1428,7 +1397,7 @@ pub fn sample_air_probes(level: &Level, zone_set_bsps: BspMask, point: RealPoint
             }
         }
     }
-    out.dominant_direction = normalize3(out.dominant_direction);
+    out.dominant_direction = unit_or_unchanged(out.dominant_direction);
     Some(out)
 }
 
@@ -1479,9 +1448,9 @@ mod tests {
         let p = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
         let q = [0.75, 0.75, 0.005];
         assert!(eldo_plane_distance_inside(q, p).is_some());
-        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-        let n = cross3(sub(p[1], p[0]), sub(p[2], p[0]));
-        let swapped = cross3(sub(p[2], p[1]), n);
+        use blam_tags::math::real_math::minus as sub;
+        let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+        let swapped = cross(sub(p[2], p[1]), n);
         let d = sub(q, p[1]);
         assert!(swapped[0] * d[0] + swapped[1] * d[1] + swapped[2] * d[2] < 0.0, "control: the swapped test rejects it");
     }
@@ -1501,7 +1470,7 @@ mod tests {
 
     #[test]
     fn a_directional_light_reads_back_its_direction_and_colour() {
-        let d = normalize3([0.3, -0.5, 0.8]);
+        let d = unit_or_unchanged([0.3, -0.5, 0.8]);
         let sh = sh_eval_directional_light(d, [2.0, 1.0, 0.5]);
         let (dir, intensity, contrast) = calculate_dominant_light_from_lightprobe(&sh);
         for k in 0..3 {
@@ -1512,7 +1481,7 @@ mod tests {
         assert!((intensity[0] / intensity[1] - 2.0).abs() < 1e-3);
         // The disagreeing case: the opposite light is found opposite.
         let back = find_dominant_light_direction(&sh_eval_directional_light([-d[0], -d[1], -d[2]], [1.0; 3]));
-        assert!(dot3(back, d) < -0.99);
+        assert!(dot(back, d) < -0.99);
     }
 
     #[test]

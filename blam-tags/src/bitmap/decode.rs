@@ -26,7 +26,8 @@
 
 use super::{BitmapError, BitmapFormat};
 use crate::io::slice;
-use crate::math::{clamp_unit_to_u8, half_to_f32};
+use crate::math::color_math::clamp_unit_to_u8;
+use crate::math::floating_point_tools::half_to_f32;
 
 /// Decode one mip level of the given format into RGBA8 (memory order
 /// `[R, G, B, A]`). Output length is always `width * height * 4`.

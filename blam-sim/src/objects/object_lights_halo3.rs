@@ -33,10 +33,10 @@ use crate::objects::light_definitions::SHADOWS_AND_GELS;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::tag_files::tag_loader::TagLoader;
 use crate::objects::object_attachments::attached;
-use crate::math::real_math::SMALLEST;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::unit_unless_under_micro;
+use blam_tags::math::real_math::SMALLEST;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::unit_unless_under_micro;
 use blam_tags::bitmap::SamplerKind;
 
 /// What `add_simple_light_to_draw_list` falls back on.

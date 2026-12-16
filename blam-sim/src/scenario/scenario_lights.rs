@@ -11,14 +11,15 @@
 //! `sound::sound_scenery`.
 
 use std::collections::HashMap;
+use blam_tags::math::real_math::unit_by_reciprocal_over_pico;
 
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::{TagFile, TagStruct};
 
-use crate::math::real_math::{cross, length, minus as sub, plus as add, scaled as scale};
+use blam_tags::math::real_math::{cross, minus as sub, plus as add, scaled as scale};
 use crate::physics::collision_bsp::CollisionTestFlags;
-use crate::render::render_objects_static_lighting::euler_basis;
+use blam_tags::math::matrix_math::euler_basis;
 use crate::scenario::scenario::PlacementSource;
 use blam_tags::game::GameFamily;
 use crate::scenario::scenario_resources::resource_references;
@@ -96,7 +97,7 @@ pub struct LightMarker {
 
 impl LightMarker {
     pub fn right(&self) -> [f32; 3] {
-        normalize(cross(self.forward, self.up))
+        unit_by_reciprocal_over_pico(cross(self.forward, self.up))
     }
 
     /// One line for the card: the shape, or why there is none.
@@ -394,8 +395,8 @@ pub fn read_lighting(level: &Level, table: &SubjectTable, p: &BackendTags) -> Li
                 name: e.name.clone(),
                 definition: definition.map(|d| d.path.clone()),
                 position: e.position.to_array(),
-                forward: normalize(forward),
-                up: normalize(up),
+                forward: unit_by_reciprocal_over_pico(forward),
+                up: unit_by_reciprocal_over_pico(up),
                 shape: custom.or_else(|| read.as_ref().map(|(shape, _)| *shape)),
                 custom_geometry: custom.is_some(),
                 gel: read.and_then(|(_, gel)| gel),
@@ -474,16 +475,10 @@ fn lighting_points(root: &TagStruct<'_>, block: &str) -> Vec<[f32; 3]> {
     elements_of(root, block).iter().flat_map(|bsp| elements_of(bsp, "lighting points").into_iter().map(|e| e.read_point3d("position").to_array()).collect::<Vec<_>>()).collect()
 }
 
-/// `a` at unit length; `a` itself when it has none.
-pub fn normalize(a: [f32; 3]) -> [f32; 3] {
-    let l = length(a);
-    if l > 1e-12 { scale(a, 1.0 / l) } else { a }
-}
-
 /// A unit vector perpendicular to `a`.
 pub fn any_perpendicular(a: [f32; 3]) -> [f32; 3] {
     let other = if a[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-    normalize(cross(cross(a, other), a))
+    unit_by_reciprocal_over_pico(cross(cross(a, other), a))
 }
 
 fn point(a: [f32; 3]) -> RealPoint3d {

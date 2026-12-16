@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 
 use blam_sim::camera::flying_camera::{FLYING_CAMERA_FOV_Y, FLYING_CAMERA_NEAR, FlyingCamera};
 use blam_sim::game::game_time::STILL_TIME;
-use blam_sim::math::bounds::BoundingSphere;
+use blam_tags::math::real_math::BoundingSphere;
 use blam_sim::physics::collisions::LeafLocator;
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_zone_state::Level;
@@ -252,7 +252,7 @@ mod glass_floor {
     use crate::main::main_game::LoadedLevel;
     use crate::main::main_game::load_level;
     use crate::render::render_structure::mesh_vertex_position;
-    use blam_sim::math::bounds::transform_point;
+    use blam_tags::math::matrix_math::transform_point;
     use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
     use crate::rasterizer::rasterizer_states::ShaderId;
     use crate::render_methods::render_method_submit::MaterialTexture;
@@ -583,7 +583,7 @@ mod sky_transparents {
     use crate::render::render_sky::SKY_TAGS;
     use crate::main::main_game::LevelRequest;
     use crate::main::main_game::load_level;
-    use blam_sim::math::bounds::transform_point;
+    use blam_tags::math::matrix_math::transform_point;
     use crate::render::render_mesh::PartKind;
     use crate::render::render_stages::TargetFormats;
     use crate::render::render::plan_frame;
@@ -684,7 +684,7 @@ mod zz_docks_probe {
     use crate::main::main_game::load_level;
     use crate::render::render_picking::ray_triangle;
     use crate::render::render_structure::mesh_vertex_position;
-    use blam_sim::math::bounds::transform_point;
+    use blam_tags::math::matrix_math::transform_point;
     use crate::render::render::vertex_kind;
     use blam_tags::game::GameId;
 
@@ -944,8 +944,8 @@ mod halo2_object_location {
     use super::*;
     use crate::main::main_game::LevelRequest;
     use crate::main::main_game::load_level;
-    use blam_sim::math::bounds::SphereTest;
-    use blam_sim::math::bounds::sphere_test;
+    use blam_tags::math::real_math::SphereTest;
+    use blam_tags::math::real_math::sphere_test;
 
     #[test]
     fn cyclotrons_elevator_draws_while_any_of_it_is_on_screen() {
@@ -1666,7 +1666,7 @@ mod frame_perf {
             FRAME_CACHES_OFF.set(false);
             // The HDR's non-finite pixels (what the composite clamps).
             let hdr = crate::rasterizer::rasterizer_readback::read_back_rgba16f(gpu, &targets.hdr);
-            let non_finite = hdr.chunks(4).filter(|p| p[..3].iter().any(|&h| !blam_tags::math::half_to_f32(h).is_finite())).count();
+            let non_finite = hdr.chunks(4).filter(|p| p[..3].iter().any(|&h| !blam_tags::math::floating_point_tools::half_to_f32(h).is_finite())).count();
             println!("frame caches: part {part:?} all off {all_off}: {non_finite} HDR pixels not finite");
             (first, second, pixels, frame, caches)
         };

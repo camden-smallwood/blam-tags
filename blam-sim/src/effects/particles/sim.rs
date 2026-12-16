@@ -19,7 +19,7 @@ use crate::game::game_time::TICKS_PER_SECOND;
 use crate::objects::object_functions::object_value;
 use crate::render::render_view::posed_on;
 use std::sync::Arc;
-use crate::math::real_math::length as length3;
+use blam_tags::math::real_math::length as length3;
 
 /// The generators `initialize_particle` draws from: the system's stream
 /// (`c_particle_system::real_internal_random_range`, the system's `+44`) and

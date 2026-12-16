@@ -29,13 +29,13 @@ pub(crate) static FUNCTION_TABLES: [u8; 18432] = *include_bytes!("function_table
 pub(super) const PERIODIC_SLIDE: u8 = 6;
 pub(super) const PERIODIC_SLIDE_VARIABLE_PERIOD: u8 = 7;
 
-const LUT_LEN: usize = 1024;
+pub(super) const LUT_LEN: usize = 1024;
 /// Transition LUT holds function types 1..=7 (row = type - 1).
-const TRANSITION_ROWS: usize = 7;
+pub(super) const TRANSITION_ROWS: usize = 7;
 /// Periodic LUT holds function types 1..=11 (row = type - 1).
-const PERIODIC_ROWS: usize = 11;
+pub(super) const PERIODIC_ROWS: usize = 11;
 /// Byte offset where the periodic rows begin within [`FUNCTION_TABLES`].
-const PERIODIC_BASE: usize = TRANSITION_ROWS * LUT_LEN; // 7168
+pub(super) const PERIODIC_BASE: usize = TRANSITION_ROWS * LUT_LEN; // 7168
 
 #[inline]
 pub(crate) fn lut(base: usize, k: usize) -> f32 {

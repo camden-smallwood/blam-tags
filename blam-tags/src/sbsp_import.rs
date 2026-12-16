@@ -2934,9 +2934,8 @@ mod split_tests {
             .and_then(|b| b.element(0))
             .and_then(|m| m.field("raw vertices").and_then(|f| f.as_block()).and_then(|b| b.element(0)))
             .expect("a raw vertex");
-        let length = |p: RealPoint3d| (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
-        assert!((length(raw.read_point3d("binormal")) - 1.0).abs() < 1e-3);
-        assert!((length(raw.read_point3d("tangent")) - 1.0).abs() < 1e-3);
+        assert!((raw.read_point3d("binormal").as_vector().length() - 1.0).abs() < 1e-3);
+        assert!((raw.read_point3d("tangent").as_vector().length() - 1.0).abs() < 1e-3);
         let color = raw.read_point3d("vertex color");
         assert_eq!((color.x, color.y, color.z), (0.25, 0.5, 0.75));
     }

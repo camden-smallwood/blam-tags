@@ -12,7 +12,7 @@
 //! `rotate x axis down`, which turns the model's x down the ground's slope.
 //! Reach's and Halo 4's `align random` turns up to a random direction.
 
-use crate::math::real_math::cross;
+use blam_tags::math::real_math::cross;
 use crate::math::random_math::Random;
 use super::decorator_placement::Placement;
 use super::decorator_tag_definitions::DecoratorSet;

@@ -23,13 +23,15 @@ use crate::objects::object_attachments::ObjectAttachment;
 use crate::objects::object_attachments::Placement;
 use crate::objects::object_attachments::read_attached_lights;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::cross;
-use crate::math::real_math::unit_unless_under_micro;
-use crate::math::bounds::{compose, normalize};
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::unit_unless_under_micro;
+use blam_tags::math::matrix_math::compose;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
 use crate::effects::effect_scenery::object_group_tag;
 use crate::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::objects::object_placement::{LevelObjects, ObjectType};
 use crate::scenario::scenario_zone_state::Level;
+use blam_tags::math::real_math::distance_squared;
 
 /// `light_update_state`'s range when no function names one.
 pub const DEFAULT_RANGE: f32 = 0.5;
@@ -902,7 +904,7 @@ pub fn reach_attached_lights(objects: &LevelObjects, reader: &TagLoader, level: 
             // world marker to the light's own position.
             let up = markers
                 .iter()
-                .min_by(|a, b| distance2(a.position, lit.position).total_cmp(&distance2(b.position, lit.position)))
+                .min_by(|a, b| distance_squared(a.position, lit.position).total_cmp(&distance_squared(b.position, lit.position)))
                 .map_or([0.0, 0.0, 1.0], |m| m.axes[2]);
             if draws_in_screen_space(&lit) {
                 counts.shine(light.scale_name());
@@ -1040,10 +1042,6 @@ fn effect_part_lights(objects: &LevelObjects, index: usize, tag: &blam_tags::Tag
     out
 }
 
-fn distance2(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (0..3).map(|k| (a[k] - b[k]).powi(2)).sum()
-}
-
 /// Whether any `light` this object attaches under the scale `scale` is
 /// `always on for weapon` (the reader keeps no flags, so the tag is asked).
 fn always_on_for_weapon(reader: &TagLoader, object: &blam_tags::TagFile, scale: &str) -> bool {
@@ -1059,7 +1057,7 @@ fn always_on_for_weapon(reader: &TagLoader, object: &blam_tags::TagFile, scale: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::bounds::frame;
+    use blam_tags::math::matrix_math::frame;
     use crate::objects::object_definitions::{Halo3ObjectModel, ModelMarker};
     use crate::objects::object_placement::LevelObject;
 

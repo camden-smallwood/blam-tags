@@ -21,7 +21,7 @@ use crate::effects::effects::read_part_placement;
 use crate::objects::object_functions::FunctionValues;
 use crate::objects::object_attachments::attached;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::length;
+use blam_tags::math::real_math::length;
 use crate::math::random_math::high16_over_65535;
 use crate::math::random_math::lcg_step;
 

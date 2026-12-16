@@ -19,7 +19,8 @@ use crate::scenario::scenario_zone_state::Level;
 use crate::objects::object_lights_halo4::H4LightFunction;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::cross;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::unit_above;
 
 /// `midnight_light_type_enum_definition`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -458,11 +459,6 @@ impl Halo4DynamicLight {
     }
 }
 
-fn normalize(v: [f32; 3]) -> Option<[f32; 3]> {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    (l > 1e-6).then(|| [v[0] / l, v[1] / l, v[2] / l])
-}
-
 /// The lights a BSP's `stli` creates (2-h4 §8.2): Dynamic instances with a
 /// valid definition; forward = −`up`, up = `forward` (a perpendicular when
 /// it is not one); Area and Sun as Point; colour × intensity; lights with
@@ -475,11 +471,11 @@ pub fn halo4_dynamic_lights(bsp: BspIndex, info: &Halo4LightingInfo) -> Vec<Halo
             continue;
         }
         let Some(def) = i.definition.and_then(|d| info.definitions.get(d as usize)) else { continue };
-        let forward = normalize([-i.up[0], -i.up[1], -i.up[2]]).unwrap_or([0.0, 0.0, -1.0]);
-        let mut up = normalize(i.forward).unwrap_or([0.0, 0.0, 1.0]);
+        let forward = unit_above([-i.up[0], -i.up[1], -i.up[2]], 1e-6).unwrap_or([0.0, 0.0, -1.0]);
+        let mut up = unit_above(i.forward, 1e-6).unwrap_or([0.0, 0.0, 1.0]);
         let d = forward[0] * up[0] + forward[1] * up[1] + forward[2] * up[2];
         if d.abs() > 1e-3 {
-            up = normalize(cross(cross(forward, up), forward)).unwrap_or([0.0, 0.0, 1.0]);
+            up = unit_above(cross(cross(forward, up), forward), 1e-6).unwrap_or([0.0, 0.0, 1.0]);
         }
         let light_type = match def.light_type {
             Halo4LightType::Area | Halo4LightType::Sun => Halo4LightType::Point,
@@ -569,7 +565,7 @@ mod tests {
 // next/games/halo4/forward_lights, the engine half): which Dynamic lights
 // draw forward, each spot's registers, reach and camera fade.
 
-use crate::math::bounds::BoundingSphere;
+use blam_tags::math::real_math::BoundingSphere;
 
 /// The angle falloff power (`MidnightLightFromDefinition` +112).
 pub const ANGLE_FALLOFF_POWER: f32 = 2.0;
@@ -727,7 +723,7 @@ pub fn h4_forward_spots<'a>(lights: impl IntoIterator<Item = &'a Halo4DynamicLig
 #[cfg(test)]
 mod forward_spot_tests {
     use super::*;
-    use crate::math::bounds::BoundingSphere;
+    use blam_tags::math::real_math::BoundingSphere;
 
     fn light(light_type: Halo4LightType, screenspace: bool, artistic: bool) -> Halo4DynamicLight {
         Halo4DynamicLight {

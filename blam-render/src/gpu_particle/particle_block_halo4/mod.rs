@@ -21,7 +21,8 @@ use blam_tags::TagStruct;
 use blam_tags::bitmap::BitmapDefinition;
 use blam_tags::render_method::AlphaBlendMode;
 
-use crate::gpu_particle::common_gpu::{pack_argb8, pack_dec3n, pack_half2, pack_ushort2n};
+use crate::gpu_particle::common_gpu::{pack_argb8, pack_half2, pack_ushort2n};
+use blam_tags::math::unit_vector_quantization::pack_dec3n;
 use crate::render_methods::render_method_submit_halo4::H4EffectMaterial;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_effect_material;
 

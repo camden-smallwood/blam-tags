@@ -80,7 +80,7 @@ use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_mesh::VertexAttribute;
 use crate::render::render_mesh::VertexFormat;
 use crate::render::render_mesh::VertexLayout;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -109,7 +109,7 @@ use crate::render::render_stages::TargetSet;
 use blam_shade::hlsl::emit::Stage;
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, WgpuInterface};
 use blam_tags::tag_file_backends::TagSource;
-use blam_sim::math::real_math::dot;
+use blam_tags::math::real_math::dot;
 
 /// A fog's triangles (entry `default`).
 pub const PLANAR_FOG: EntryName = EntryName("reach_planar_fog");
@@ -579,7 +579,7 @@ impl ReachPlanarFogs {
             let mut push = |mesh: MeshId, n: u32| {
                 scene.instances.push(Instance {
                     mesh,
-                    transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                    transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                     lighting: InstanceLighting::None,
                     cubemap: None,
                     fade: FadeRange::default(),

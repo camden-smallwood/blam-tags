@@ -13,7 +13,7 @@
 // `rasterizer_debug_begin(1)`), the others' do not.
 
 pub mod outside_bsp {
-    use blam_sim::math::bounds::Aabb;
+    use blam_tags::math::real_math::Aabb;
     use blam_sim::physics::collision_bsp::CollisionSurface;
     use blam_sim::scenario::scenario_zone_state::Level;
     use blam_sim::structures::structures::{fills_invisible_surfaces, lines_write_depth};
@@ -222,21 +222,21 @@ fn structure_point(p: blam_tags::math::RealPoint3d) -> [f32; 3] {
 /// Each cluster's world box: the union of its structure instances' boxes
 /// (every game draws its clusters as instances carrying their cluster);
 /// a cluster with none takes its sbsp `bounds` when they hold a volume.
-pub fn cluster_boxes(level: &blam_sim::scenario::scenario_zone_state::Level, scene: &crate::render::render_scene::Scene) -> std::collections::HashMap<blam_sim::structures::structure_bsp_constants::ClusterReference, blam_sim::math::bounds::Aabb> {
-    let mut out: std::collections::HashMap<blam_sim::structures::structure_bsp_constants::ClusterReference, blam_sim::math::bounds::Aabb> = std::collections::HashMap::new();
+pub fn cluster_boxes(level: &blam_sim::scenario::scenario_zone_state::Level, scene: &crate::render::render_scene::Scene) -> std::collections::HashMap<blam_sim::structures::structure_bsp_constants::ClusterReference, blam_tags::math::real_math::Aabb> {
+    let mut out: std::collections::HashMap<blam_sim::structures::structure_bsp_constants::ClusterReference, blam_tags::math::real_math::Aabb> = std::collections::HashMap::new();
     for instance in &scene.instances {
         let (Some((bsp, cluster)), true) = (instance.cluster, instance.tags.intersects(crate::render::render_instance::DrawableTags::STRUCTURE)) else { continue };
         let Some(mesh) = scene.meshes.get(instance.mesh.0 as usize) else { continue };
         let world = mesh.desc.bounds.transformed(&instance.transform);
-        let entry = out.entry(blam_sim::structures::structure_bsp_constants::ClusterReference { bsp, cluster }).or_insert(blam_sim::math::bounds::Aabb::EMPTY);
+        let entry = out.entry(blam_sim::structures::structure_bsp_constants::ClusterReference { bsp, cluster }).or_insert(blam_tags::math::real_math::Aabb::EMPTY);
         *entry = entry.union(world);
     }
     for b in &level.bsps {
         for (c, info) in b.structure.clusters.iter().enumerate() {
             let key = blam_sim::structures::structure_bsp_constants::ClusterReference { bsp: b.index, cluster: c as u16 };
-            let stored = blam_sim::math::bounds::Aabb { min: std::array::from_fn(|i| info.bounds[i].lower), max: std::array::from_fn(|i| info.bounds[i].upper) };
+            let stored = blam_tags::math::real_math::Aabb { min: std::array::from_fn(|i| info.bounds[i].lower), max: std::array::from_fn(|i| info.bounds[i].upper) };
             let volume = (0..3).all(|i| stored.max[i] > stored.min[i] && stored.max[i] < 1e18);
-            if volume && out.get(&key).is_none_or(blam_sim::math::bounds::Aabb::is_empty) {
+            if volume && out.get(&key).is_none_or(blam_tags::math::real_math::Aabb::is_empty) {
                 out.insert(key, stored);
             }
         }

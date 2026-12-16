@@ -249,7 +249,7 @@ impl MeshCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::math::bounds::Aabb;
+    use blam_tags::math::real_math::Aabb;
     use crate::render::render_mesh::StreamDesc;
     use crate::render::render_mesh::VertexLayout;
 

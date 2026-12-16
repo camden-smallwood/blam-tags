@@ -672,8 +672,8 @@ pub fn active_structures(level: &crate::scenario::scenario_zone_state::Level) ->
 
 /// The union of `structures`' `world bounds`; `None` when none reads or
 /// the union holds no x extent (Halo 3's `world_bounds.x1 > x0`).
-pub fn world_bounds(structures: &[TagRef], provider: &crate::tag_files::BackendTags) -> Option<crate::math::bounds::Aabb> {
-    use crate::math::bounds::Aabb;
+pub fn world_bounds(structures: &[TagRef], provider: &crate::tag_files::BackendTags) -> Option<blam_tags::math::real_math::Aabb> {
+    use blam_tags::math::real_math::Aabb;
     let mut union = Aabb::EMPTY;
     for r in structures {
         let Ok(tag) = provider.read_tag(&r.group, &r.path) else { continue };

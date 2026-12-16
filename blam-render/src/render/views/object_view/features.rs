@@ -106,7 +106,7 @@ use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::effects::effects::particle_stage;
 use crate::effects::particle_system::ParticleSet;
 use crate::render::render_instance::DrawableTags;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render::render_stages::TargetRef;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render::render_stages::ClearValues;
@@ -179,7 +179,7 @@ pub fn camo_behind_target(self_shadow: bool) -> TargetRef {
 /// `frame.background`, stored to the nearest byte), copied into an
 /// `SRGB8_ALPHA8` texture whose reads decode it to linear light.
 pub fn camo_behind_clear(background: [f32; 3]) -> [f64; 4] {
-    let [r, g, b] = background.map(|channel| f64::from(crate::render_methods::render_method_submit::srgb_to_linear((channel.clamp(0.0, 1.0) * 255.0).round() as u8)));
+    let [r, g, b] = background.map(|channel| f64::from(blam_tags::math::color_math::srgb_to_linear(f32::from((channel.clamp(0.0, 1.0) * 255.0).round() as u8) / 255.0)));
     [r, g, b, 1.0]
 }
 

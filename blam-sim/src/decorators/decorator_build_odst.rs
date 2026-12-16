@@ -47,17 +47,21 @@
 #![allow(clippy::needless_range_loop)]
 
 use blam_tags::TagStruct;
+use blam_tags::math::floating_point_tools::encode_rgbe_odst;
+use blam_tags::math::color_math::linear_to_srgb_odst;
 use blam_tags::geometry::read_compression_bounds_at_path;
 use blam_tags::math::{RealPoint3d, RealQuaternion};
 
-use crate::decorators::decorator_bake::{
-    BspDecorators, DecoratorGlobalTransform, DecoratorGroup, DecoratorGroups, GROUND_RAYS, HANGING_RAYS, InstancePlacement, LightSamplingPattern, srgb_to_linear,
-};
-use crate::geometry::geometry_sampling::{LevelSampling, SampleOutcome, dot3, quaternion_basis, ravi_order_3, read_tag, sample};
+use crate::decorators::decorator_bake::{BspDecorators, DecoratorGlobalTransform, DecoratorGroup, DecoratorGroups, GROUND_RAYS, HANGING_RAYS, InstancePlacement, LightSamplingPattern};
+use blam_tags::math::color_math::srgb_to_linear;
+use crate::geometry::geometry_sampling::{LevelSampling, SampleOutcome, ravi_order_3, read_tag, sample};
+use blam_tags::math::real_math::dot;
+use blam_tags::math::matrix_math::quaternion_basis;
 use crate::geometry::lightprobe_definitions::Sh9Rgb;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
+use blam_tags::math::real_math::basis_apply;
 
 // ---------------------------------------------------------------- inputs
 
@@ -282,31 +286,13 @@ pub fn odst_decorator_inputs_load(p: &BackendTags, level: &Level) -> OdstDecorat
 
 // ---------------------------------------------------------------- encoding
 
-/// `0x14062E4B0`: linear → sRGB, clamped to [0, 1].
-pub fn odst_linear_to_srgb(a: f32) -> f32 {
-    let x = a.max(0.0);
-    if x >= 1.0 {
-        // pow(1, k) = 1.
-        return 1.055 - 0.055;
-    }
-    if x < 0.003_130_8 {
-        return x * 12.92;
-    }
-    x.powf(0.416_666_66) * 1.055 - 0.055
-}
-
-fn rotate(q: RealQuaternion, v: [f32; 3]) -> [f32; 3] {
-    let [f, l, u] = quaternion_basis(q);
-    [0, 1, 2].map(|k| v[0] * f[k] + v[1] * l[k] + v[2] * u[k])
-}
-
 /// A placement's world position and scale after `0x140726DD0`: from
 /// `original point` / `original normal.i` when flag bit 1 is set, else as
 /// stored; plus the rotated instance offset; through the global axes; scale
 /// × the instance placement's, clamped to [0.001, 2].
 pub fn odst_placement_transform(pl: &OdstDecoratorPlacement, instance: &InstancePlacement, g: &DecoratorGlobalTransform) -> ([f32; 3], f32) {
     let (p, s) = if pl.flags & 2 != 0 { (pl.original_point, pl.original_scale) } else { (pl.position, pl.scale) };
-    let o = rotate(pl.rotation, instance.position);
+    let o = basis_apply(&quaternion_basis(pl.rotation), instance.position);
     let v = [o[0] + p.x, o[1] + p.y, o[2] + p.z];
     let position = [0, 1, 2].map(|k| g.offset[k] + v[0] * g.axes[0][k] + v[1] * g.axes[1][k] + v[2] * g.axes[2][k]);
     let scale = (s * instance.scale).max(0.001);
@@ -347,7 +333,7 @@ pub fn odst_encode_instance(
     let packed = c[0].wrapping_add(c[1].wrapping_add(c[2].wrapping_add(c[3] << 8) << 8) << 8);
     out[8..12].copy_from_slice(&packed.to_le_bytes());
     for k in 0..3 {
-        out[12 + k] = (odst_linear_to_srgb(tint[k]) * 255.0) as i32 as u8;
+        out[12 + k] = (linear_to_srgb_odst(tint[k]) * 255.0) as i32 as u8;
     }
     out[15] = ground_tint;
     out
@@ -571,7 +557,7 @@ pub fn odst_decorator_build(level: &Level, inputs: &OdstDecoratorInputs) -> Deco
                 let at = |q: [f32; 3]| collision.structure.bsp3d_test_point(RealPoint3d { x: q[0], y: q[1], z: q[2] });
                 let mut leaf = at(p);
                 if leaf.is_none() {
-                    let up = rotate(pl.rotation, [0.0, 0.0, 1.0]);
+                    let up = basis_apply(&quaternion_basis(pl.rotation), [0.0, 0.0, 1.0]);
                     for n in [2.0f32, 4.0, 8.0, 16.0] {
                         let d = n * 0.05 * def.model_radius;
                         leaf = at([up[0] * d + p[0], up[1] * d + p[1], up[2] * d + p[2]]);
@@ -665,46 +651,6 @@ pub fn odst_decorator_build(level: &Level, inputs: &OdstDecoratorInputs) -> Deco
 
 // ---------------------------------------------------------------- light
 
-/// The game's RGBE packing of a lit colour (`0x14092B010`'s tail): `m` the
-/// largest channel; zeros when `m ≤ 1e-32` (compared as a double);
-/// else from `frexp(m) = f·2^e`, `t = 2^e` and `E = 4e`, then `t ×=
-/// 2^-¼` once and, while `t > m`, again with `E −= 1` (so
-/// `E = ⌊4·log₂ m⌋ + 1` reached by float steps); rgb `trunc(clamp(c·255/2^(E/4), 0, 255))`,
-/// a `trunc(clamp(E + 127, 0, 255))`. The shader reads `rgb/255 ·
-/// 2^(a·63.75/255·… − 31.75)` = `rgb/255 · 2^(E/4)`.
-pub fn odst_encode_rgbe(c: [f32; 3]) -> [u8; 4] {
-    let m = c[0].max(c[1].max(c[2]));
-    if f64::from(m) <= 1e-32 {
-        return [0; 4];
-    }
-    let mut e = 0i32;
-    // frexp: m = f·2^e with f in [0.5, 1).
-    let mut f = f64::from(m);
-    while f >= 1.0 {
-        f *= 0.5;
-        e += 1;
-    }
-    while f < 0.5 {
-        f *= 2.0;
-        e -= 1;
-    }
-    let mut t = if e == 2 { 4.0f32 } else { 2f32.powf(e as f32) };
-    let mut big_e = 4 * e;
-    let step = 0.5f32.powf(0.25);
-    t *= step;
-    while t > m {
-        t *= step;
-        big_e -= 1;
-    }
-    let k = 255.0 / 2f32.powf(big_e as f32 * 0.25);
-    let ch = |v: f32| {
-        let v = (v * k).max(0.0);
-        (if 255.0 > v { v } else { 255.0 }) as i32 as u8
-    };
-    let a = ((big_e + 127) as f32).max(0.0);
-    [ch(c[0]), ch(c[1]), ch(c[2]), (if 255.0 > a { a } else { 255.0 }) as i32 as u8]
-}
-
 /// One packed instance lit in place (`decorator_light_instance`, ODST
 /// `atlas_tag_test` `0x14092B010`): `false` when no ray found light (the
 /// caller removes it). Halo 3's tool bake ([`crate::decorators::decorator_bake`]'s
@@ -744,9 +690,9 @@ pub fn odst_light_instance(
         let q = RealQuaternion { i: qb[0], j: qb[1], k: qb[2], w: qb[3] };
         let [bmin, bmax] = def.bounds;
         let d = [0, 1, 2].map(|k| bmax[k] - bmin[k]);
-        let centre_local = rotate(q, [0, 1, 2].map(|k| d[k] * 0.5 + bmin[k]));
+        let centre_local = basis_apply(&quaternion_basis(q), [0, 1, 2].map(|k| d[k] * 0.5 + bmin[k]));
         let centre = [0, 1, 2].map(|k| centre_local[k] * s + p[k]);
-        let r = dot3(d, d).sqrt() * 0.5;
+        let r = dot(d, d).sqrt() * 0.5;
         let floor = (r * 0.3).max(1e-4);
         let rays = match def.pattern {
             LightSamplingPattern::Ground => &GROUND_RAYS,
@@ -757,10 +703,10 @@ pub fn odst_light_instance(
         let mut sh = Sh9Rgb::default();
         let (mut albedo, mut normal, mut total) = ([0.0f32; 3], [0.0f32; 3], 0.0f32);
         for (start, dir, length) in rays {
-            let local = rotate(q, [0, 1, 2].map(|k| d[k] * start[k] + bmin[k]));
+            let local = basis_apply(&quaternion_basis(q), [0, 1, 2].map(|k| d[k] * start[k] + bmin[k]));
             let origin = [0, 1, 2].map(|k| local[k] * s + p[k]);
             let reach = r * length * s;
-            let v = rotate(q, *dir).map(|c| c * reach);
+            let v = basis_apply(&quaternion_basis(q), *dir).map(|c| c * reach);
             let mut hit = None;
             if def.dont_sample_light_through_geometry {
                 let to = [0, 1, 2].map(|k| origin[k] - centre[k]);
@@ -780,7 +726,7 @@ pub fn odst_light_instance(
                 continue;
             }
             let e = [p[0] - h.point.x, p[1] - h.point.y, p[2] - h.point.z];
-            let w = 1.0 / (dot3(e, e).sqrt() + floor);
+            let w = 1.0 / (dot(e, e).sqrt() + floor);
             for c in 0..3 {
                 for t in 0..9 {
                     sh.0[c][t] += h.light.sh.0[c][t] * w;
@@ -793,7 +739,7 @@ pub fn odst_light_instance(
         if total <= 0.0 {
             return false;
         }
-        let len = dot3(normal, normal).sqrt();
+        let len = dot(normal, normal).sqrt();
         let n = if len.abs() < 1e-4 { normal } else { normal.map(|c| c * (1.0 / len)) };
         let mut k = 1.0;
         if def.render_shader == 3 {
@@ -808,7 +754,7 @@ pub fn odst_light_instance(
     if def.render_shader == 3 {
         bytes[6] = (motion * 255.0) as i32 as u8;
     }
-    bytes[12..16].copy_from_slice(&odst_encode_rgbe(colour));
+    bytes[12..16].copy_from_slice(&encode_rgbe_odst(colour));
     true
 }
 
@@ -886,7 +832,7 @@ mod tests {
         assert_eq!((b[6], b[7], b[15]), (36, 5, 101));
         // w = √0.5 × 127 / √2 = 63.5 → floor(64.0) = 64, signed, no +127.
         assert_eq!(&b[8..12], &[0, 0, 0, 64]);
-        assert_eq!(b[12], (odst_linear_to_srgb(0.5) * 255.0) as u8);
+        assert_eq!(b[12], (linear_to_srgb_odst(0.5) * 255.0) as u8);
         // A negative component borrows from the next byte.
         let n = RealQuaternion { i: -1.0, j: 0.0, k: 0.0, w: 1.0 };
         let nb = odst_encode_instance([0.0; 3], [0.0; 3], [1.0; 3], 0, 0, n, 2.0, [0.0; 3], 0);
@@ -919,9 +865,9 @@ mod tests {
 
     #[test]
     fn srgb_matches_the_engine_curve() {
-        assert_eq!(odst_linear_to_srgb(-1.0), 0.0);
-        assert!((odst_linear_to_srgb(2.0) - 1.0).abs() < 1e-6);
-        assert!((odst_linear_to_srgb(0.002) - 0.02584).abs() < 1e-6);
-        assert!((odst_linear_to_srgb(0.5) - 0.735_356_6).abs() < 1e-4);
+        assert_eq!(linear_to_srgb_odst(-1.0), 0.0);
+        assert!((linear_to_srgb_odst(2.0) - 1.0).abs() < 1e-6);
+        assert!((linear_to_srgb_odst(0.002) - 0.02584).abs() < 1e-6);
+        assert!((linear_to_srgb_odst(0.5) - 0.735_356_6).abs() < 1e-4);
     }
 }

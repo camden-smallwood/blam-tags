@@ -118,7 +118,7 @@ use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::StageDesc;
 use blam_sim::render::render_view::{Mat4, look_along};
-use blam_sim::math::bounds::normalize;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
 use crate::render::render_structure_halo1::CeStructureMaterial;
 use crate::render::render_structure_halo1::MIRROR_COLOR;
 use crate::render::render_structure_halo1::MIRROR_DEPTH;

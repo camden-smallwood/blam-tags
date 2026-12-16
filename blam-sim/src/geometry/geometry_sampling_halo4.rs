@@ -26,7 +26,8 @@ use std::f32::consts::PI;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
 use crate::geometry::geometry_definitions::LevelMesh;
-use crate::geometry::geometry_sampling::{LevelSampling, StoredTexels, normalize3, point_in_triangle3d, read_tag, shade};
+use crate::geometry::geometry_sampling::{LevelSampling, StoredTexels, point_in_triangle3d, read_tag, shade};
+use blam_tags::math::real_math::unit_or_unchanged;
 use crate::physics::collision_bsp::CollisionTestFlags;
 use crate::physics::collision_instanced_geometry::to_local;
 use crate::physics::havok_environment_halo4::LAYER_DECAL;
@@ -40,12 +41,10 @@ use crate::scenario::scenario_lightmap_halo4::{
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_lighting_info_halo4::{Halo4AnalyticLight, Halo4LightingInfo, analytic_light_info, halo4_lighting_info_load};
 use crate::tag_files::BackendTags;
-use crate::math::real_math::cross as cross3;
-use crate::math::real_math::dot as dot3;
-use crate::math::real_math::minus as sub3;
-
-/// `linear_color_luminance` / the weights of M `0x140416BB0`.
-pub const LUMINANCE: [f32; 3] = [0.212671, 0.71516, 0.072169];
+use blam_tags::math::color_math::rgb_luminance_halo4;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus;
 
 /// The SH evaluation constants (`sh.fxh`; M `0x140416600` computes them as
 /// `√3/(3√π)`, `√15/(8√π)`, `√5/(16√π)` and `1/(2√π)`).
@@ -60,10 +59,6 @@ pub fn fc2() -> f32 {
 }
 pub fn fc3() -> f32 {
     5f32.sqrt() / (16.0 * PI.sqrt())
-}
-
-pub fn luminance(c: [f32; 3]) -> f32 {
-    c[0] * LUMINANCE[0] + c[1] * LUMINANCE[1] + c[2] * LUMINANCE[2]
 }
 
 /// M `0x140416600`: each channel's SH evaluated along `n` (the irradiance
@@ -100,7 +95,7 @@ pub type Lobe = ([f32; 3], [f32; 3]);
 pub fn sh_to_lobes(sh: &Sh27) -> (Lobe, Lobe) {
     let dirs = sh_lobe_directions(sh);
     let colours: [[f32; 3]; 3] = std::array::from_fn(|k| sh_evaluate(sh, dirs[k]));
-    let lum: [f32; 3] = std::array::from_fn(|k| luminance(colours[k]));
+    let lum: [f32; 3] = std::array::from_fn(|k| rgb_luminance_halo4(colours[k]));
     let (mut best, mut second) = (0usize, 1usize);
     if lum[1] > lum[0] {
         second = 0;
@@ -118,7 +113,7 @@ pub fn sh_to_lobes(sh: &Sh27) -> (Lobe, Lobe) {
 /// M `0x140417060`: the largest luminance of the three candidate lobes (the
 /// sample's +260).
 pub fn sh_peak_luminance(sh: &Sh27) -> f32 {
-    sh_lobe_directions(sh).iter().map(|d| luminance(sh_evaluate(sh, *d))).fold(0.0, f32::max)
+    sh_lobe_directions(sh).iter().map(|d| rgb_luminance_halo4(sh_evaluate(sh, *d))).fold(0.0, f32::max)
 }
 
 /// The real SH basis the engine's coefficients use (Condon–Shortley phase:
@@ -276,7 +271,7 @@ fn lobe_evaluate(dir: [f32; 4], colour: [f32; 3], n: [f32; 3]) -> [f32; 3] {
 /// `s_vmf_light::GetMaxEnergySH` (X): the luminance along the lobe's own
 /// direction.
 pub fn lobe_max_energy(dir: [f32; 4], colour: [f32; 3]) -> f32 {
-    luminance(lobe_evaluate(dir, colour, normalize3([dir[0], dir[1], dir[2]])))
+    rgb_luminance_halo4(lobe_evaluate(dir, colour, unit_or_unchanged([dir[0], dir[1], dir[2]])))
 }
 
 /// `s_vmf_light::RebalanceSH(normal, t)` (X, read; `t` = 0.2 from
@@ -286,7 +281,7 @@ pub fn lobe_max_energy(dir: [f32; 4], colour: [f32; 3]) -> f32 {
 pub fn rebalance_lobe(dir: [f32; 4], colour: [f32; 3], normal: [f32; 3], t: f32) -> [f32; 4] {
     let t = t.clamp(0.0, 1.0);
     let max = lobe_max_energy(dir, colour);
-    let dc = luminance(lobe_evaluate(dir, colour, [0.0; 3]));
+    let dc = rgb_luminance_halo4(lobe_evaluate(dir, colour, [0.0; 3]));
     let ratio = dc / max;
     if !(ratio > t && ratio < 1.0) {
         return dir;
@@ -524,10 +519,10 @@ fn best_triangle<'m>(runs: &[(u32, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m Le
 /// `PointDistanceFromLine` (X `0x83390F48`; inlined in M `0x1405942B0`):
 /// the closest point of the segment `origin + dir·[0, 1]` to `p`.
 fn point_distance_from_line(p: [f32; 3], origin: [f32; 3], dir: [f32; 3]) -> (f32, [f32; 3]) {
-    let v = sub3(p, origin);
-    let t = (dot3(dir, v) / dot3(dir, dir)).clamp(0.0, 1.0);
+    let v = minus(p, origin);
+    let t = (dot(dir, v) / dot(dir, dir)).clamp(0.0, 1.0);
     let q = [origin[0] + dir[0] * t, origin[1] + dir[1] * t, origin[2] + dir[2] * t];
-    (dot3(sub3(q, p), sub3(q, p)).sqrt(), q)
+    (dot(minus(q, p), minus(q, p)).sqrt(), q)
 }
 
 /// `PointDistanceFromTriangle` (M `0x1405942B0`, which does not decompile:
@@ -539,18 +534,18 @@ fn point_distance_from_line(p: [f32; 3], origin: [f32; 3], dir: [f32; 3]) -> (f3
 /// three edges (`((b − a) × (q − a))·n ≥ 0`, …); else the nearer of the
 /// edges the tests name (ties to the second).
 pub fn point_distance_from_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3], max: f32) -> (f32, [f32; 3]) {
-    let (ab, bc, ca) = (sub3(b, a), sub3(c, b), sub3(a, c));
-    let n = cross3(ab, bc);
-    let l = dot3(n, n).sqrt();
+    let (ab, bc, ca) = (minus(b, a), minus(c, b), minus(a, c));
+    let n = cross(ab, bc);
+    let l = dot(n, n).sqrt();
     let n = if l > 0.0 { n.map(|x| x / l) } else { n };
-    let d = dot3(a, n) - dot3(p, n);
+    let d = dot(a, n) - dot(p, n);
     if d.abs() > max {
         return (f32::MAX, p);
     }
     let q = [p[0] + n[0] * d, p[1] + n[1] * d, p[2] + n[2] * d];
-    let in0 = dot3(cross3(ab, sub3(q, a)), n) >= 0.0;
-    let in1 = dot3(cross3(bc, sub3(q, b)), n) >= 0.0;
-    let in2 = dot3(cross3(ca, sub3(q, c)), n) >= 0.0;
+    let in0 = dot(cross(ab, minus(q, a)), n) >= 0.0;
+    let in1 = dot(cross(bc, minus(q, b)), n) >= 0.0;
+    let in2 = dot(cross(ca, minus(q, c)), n) >= 0.0;
     let line_a = || point_distance_from_line(p, a, ab);
     let line_b = || point_distance_from_line(p, b, bc);
     let line_c = || point_distance_from_line(p, c, ca);
@@ -571,14 +566,14 @@ pub fn point_distance_from_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f
 /// |n|` and `|(p − a) × (b − a)| / |n|`; 0.5 and 0.5 for a degenerate
 /// triangle.
 pub fn calculate_barycentric(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> (f32, f32) {
-    let (d, e1, e2) = (sub3(p, a), sub3(b, a), sub3(c, a));
-    let n = cross3(e2, e1);
-    let area = dot3(n, n).sqrt();
+    let (d, e1, e2) = (minus(p, a), minus(b, a), minus(c, a));
+    let n = cross(e2, e1);
+    let area = dot(n, n).sqrt();
     if area == 0.0 {
         return (0.5, 0.5);
     }
-    let len = |v: [f32; 3]| dot3(v, v).sqrt();
-    (len(cross3(d, e2)) / area, len(cross3(d, e1)) / area)
+    let len = |v: [f32; 3]| dot(v, v).sqrt();
+    (len(cross(d, e2)) / area, len(cross(d, e1)) / area)
 }
 
 /// The instance branch of `geometry_test_collision_result` (M
@@ -712,7 +707,7 @@ pub fn halo4_sample(level: &Level, mappings: &LevelSampling, sampling: &Halo4Sam
                 shade(vx[0].normal.k, vx[1].normal.k, vx[2].normal.k, s, t),
             ];
             let m = &info.transform;
-            out.normal = normalize3([0, 1, 2].map(|k| {
+            out.normal = unit_or_unchanged([0, 1, 2].map(|k| {
                 let (f, l, u) = ([m.forward.i, m.forward.j, m.forward.k], [m.left.i, m.left.j, m.left.k], [m.up.i, m.up.j, m.up.k]);
                 n[0] * f[k] + n[1] * l[k] + n[2] * u[k]
             }));
@@ -742,7 +737,7 @@ pub fn halo4_sample(level: &Level, mappings: &LevelSampling, sampling: &Halo4Sam
             };
             let Some(mesh) = mesh_of(section) else { return (Halo4SampleOutcome::HitButFailure, None) };
             let vx = tri.map(|k| mesh.vertices[k]);
-            out.normal = normalize3([
+            out.normal = unit_or_unchanged([
                 shade(vx[0].normal.i, vx[1].normal.i, vx[2].normal.i, s, t),
                 shade(vx[0].normal.j, vx[1].normal.j, vx[2].normal.j, s, t),
                 shade(vx[0].normal.k, vx[1].normal.k, vx[2].normal.k, s, t),
@@ -803,7 +798,7 @@ pub fn halo4_air_probes(level: &Level) -> Vec<Halo4AirProbe> {
                 bsp: b.index,
                 analytical_light_index: p.analytical_light_index,
                 sh,
-                visibility: blam_tags::math::half_to_f32(p.analytical_visibility),
+                visibility: blam_tags::math::floating_point_tools::half_to_f32(p.analytical_visibility),
             });
         }
     }

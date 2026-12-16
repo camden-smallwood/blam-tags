@@ -210,8 +210,8 @@ pub fn model_transform(record: &Record, align_to_normal: bool, scale: f32, posit
         let n = record.normal();
         let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         let up = if length != 0.0 { n.map(|c| c / length) } else { n };
-        let along = crate::math::real_math::perpendicular(up);
-        let across = crate::math::real_math::cross(up, along);
+        let along = blam_tags::math::real_math::perpendicular(up);
+        let across = blam_tags::math::real_math::cross(up, along);
         [std::array::from_fn(|k| across[k] * sin + along[k] * cos), std::array::from_fn(|k| across[k] * cos - along[k] * sin), up]
     } else {
         [[cos, sin, 0.0], [-sin, cos, 0.0], [0.0, 0.0, 1.0]]

@@ -40,8 +40,8 @@ use blam_tags::math::{RealMatrix4x3, RealPoint3d};
 use blam_tags::render_model::GeometryPartType;
 
 #[cfg(test)]
-use blam_sim::math::bounds::transform_point;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::matrix_math::transform_point;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::Instance;
@@ -370,7 +370,7 @@ pub fn build_level_scene(level: &Level) -> LevelScene {
                 &mut scene,
                 Instance {
                     mesh,
-                    transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                    transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                     lighting: InstanceLighting::None,
                     cubemap: None,
                     fade: FadeRange::default(),
@@ -1086,7 +1086,7 @@ mod tests {
         let entry = MeshEntry { desc: mesh_desc(&mesh, 0) };
         let at = |t: [f32; 3], tags| Instance {
             mesh: MeshId(0),
-            transform: blam_sim::math::bounds::translation(t),
+            transform: blam_tags::math::matrix_math::translation(t),
             lighting: InstanceLighting::None,
             cubemap: None,
             fade: FadeRange::default(),
@@ -1103,21 +1103,21 @@ mod tests {
         // The structure's centre and its whole sphere are inside the view.
         let view = camera.view([320, 200]);
         let frustum = view.frustum();
-        let centre = blam_sim::math::bounds::BoundingSphere { center: [100.5, 0.5, 0.0], radius: 0.0 };
+        let centre = blam_tags::math::real_math::BoundingSphere { center: [100.5, 0.5, 0.0], radius: 0.0 };
         assert_eq!(
-            blam_sim::math::bounds::sphere_test(&frustum, &centre),
-            blam_sim::math::bounds::SphereTest::Inside
+            blam_tags::math::real_math::sphere_test(&frustum, &centre),
+            blam_tags::math::real_math::SphereTest::Inside
         );
-        let whole = blam_sim::math::bounds::BoundingSphere { radius: 0.7, ..centre };
+        let whole = blam_tags::math::real_math::BoundingSphere { radius: 0.7, ..centre };
         assert_eq!(
-            blam_sim::math::bounds::sphere_test(&frustum, &whole),
-            blam_sim::math::bounds::SphereTest::Inside
+            blam_tags::math::real_math::sphere_test(&frustum, &whole),
+            blam_tags::math::real_math::SphereTest::Inside
         );
         // A camera turned away must not see it: the check can disagree.
         let away = FlyingCamera { yaw: camera.yaw + std::f32::consts::PI, ..camera };
         assert_eq!(
-            blam_sim::math::bounds::sphere_test(&away.view([320, 200]).frustum(), &centre),
-            blam_sim::math::bounds::SphereTest::Outside
+            blam_tags::math::real_math::sphere_test(&away.view([320, 200]).frustum(), &centre),
+            blam_tags::math::real_math::SphereTest::Outside
         );
         let p = [camera.position.x, camera.position.y, camera.position.z];
         let to: [f32; 3] = std::array::from_fn(|i| [100.5, 0.5, 0.0][i] - p[i]);
@@ -1137,7 +1137,7 @@ mod tests {
         let mesh = triangle(MeshOwner::Cluster(0), 0, 0.0);
         let instance = |mesh: u32, pick: PickId| Instance {
             mesh: MeshId(mesh),
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             lighting: InstanceLighting::None,
             cubemap: None,
             fade: FadeRange::default(),

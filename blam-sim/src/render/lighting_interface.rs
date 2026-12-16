@@ -28,8 +28,9 @@
 //!   and_intensity`, §3.5).
 
 use crate::geometry::geometry_sampling::Sh9Light;
+use blam_tags::math::floating_point_tools::encode_rgbe_signed_pc;
 use crate::render::render_objects_static_lighting::ravi_constants;
-use blam_tags::math::half_to_f32;
+use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecordKind, PerVertexBlock, PerVertexEncoding};
 
 /// How a part is lit, which picks its static lighting entry.
@@ -195,60 +196,11 @@ pub fn per_vertex_attributes(block: &PerVertexBlock, vertex: usize) -> Option<[[
     }
     let words = block.halves.get(vertex * stride..vertex * stride + 15)?;
     let v = |k: usize| half_to_f32(words[k]);
-    let unorm = |rgb: [f32; 3]| rgbe_signed_pc(rgb).map(|b| f32::from(b) / 255.0);
+    let unorm = |rgb: [f32; 3]| encode_rgbe_signed_pc(rgb).map(|b| f32::from(b) / 255.0);
     let intensity = unorm([v(0), v(1), v(2)]);
     // Red terms at 3..7, green at 7..11, blue at 11..15.
     let term = |k: usize| unorm([v(3 + k), v(7 + k), v(11 + k)]);
     Some([intensity, term(0), term(1), term(2), term(3)])
-}
-
-/// One colour as MCC's per-vertex buffer stores it, the bytes `R8G8B8A8`
-/// reads (r, g, b, exponent): `real_rgb_color_to_pixel32_RGBE` with
-/// `values_can_be_negative` (Ares `math/color_math.cpp`, `0x1803ECAD0`:
-/// quarter-stop exponents, `r = round(|r| · 127 / 2^(e/4)) · sgn r`, the
-/// exponent `e` stored as `e`), then `pixel32_RGBE_platform_swizzle`'s PC
-/// branch (`0x1803ECFD0`: each signed byte + 127, wrapping). Below
-/// `1e-32` every channel and the exponent are 0 before the swizzle.
-pub fn rgbe_signed_pc(color: [f32; 3]) -> [u8; 4] {
-    let magnitude = color.map(f32::abs);
-    let max_channel = magnitude[0].max(magnitude[1]).max(magnitude[2]);
-    let (rgb, e) = if max_channel <= 1.0e-32 {
-        ([0i8; 3], 0i32 - 127)
-    } else {
-        // `frexp`: max = m · 2^exponent with m in [0.5, 1).
-        let (_, exponent) = frexp(max_channel);
-        let mut multiplier = 2f32.powi(exponent);
-        let mut exponent = exponent << 2;
-        let step = 0.5f32.powf(0.25);
-        while multiplier * step >= max_channel {
-            exponent -= 1;
-            multiplier *= step;
-        }
-        let scale = 127.0 / 2f32.powf(exponent as f32 / 4.0);
-        let channel = |k: usize| {
-            let c = (magnitude[k] * scale).clamp(0.0, 127.0);
-            let sign = if color[k] == 0.0 { 0.0 } else { color[k].signum() };
-            (c * sign + 0.5).floor() as i32 as i8
-        };
-        let e = (exponent as f32 + 127.0).clamp(0.0, 255.0) as i32 - 127;
-        ([channel(0), channel(1), channel(2)], e)
-    };
-    let swizzle = |b: i8| b.wrapping_add(127) as u8;
-    [swizzle(rgb[0]), swizzle(rgb[1]), swizzle(rgb[2]), swizzle(e as u8 as i8)]
-}
-
-/// C's `frexp` for a positive finite `x`: `(m, e)` with `x = m · 2^e`,
-/// `m` in `[0.5, 1)`.
-fn frexp(x: f32) -> (f32, i32) {
-    let bits = x.to_bits();
-    let biased = ((bits >> 23) & 0xFF) as i32;
-    if biased == 0 {
-        // Subnormal: scale into the normal range first.
-        let (m, e) = frexp(x * 2f32.powi(64));
-        return (m, e - 64);
-    }
-    let m = f32::from_bits((bits & 0x807F_FFFF) | (126 << 23));
-    (m, biased - 126)
 }
 
 /// The shader's unpack of one per-vertex `float4`: `v = 2v − 1`, then
@@ -264,6 +216,7 @@ pub fn unpack_per_vertex(v: [f32; 4]) -> [f32; 3] {
 mod tests {
 
     use super::*;
+    use blam_tags::math::floating_point_tools::frexp;
 
     #[test]
     fn each_lighting_draws_its_entry() {
@@ -366,9 +319,9 @@ mod tests {
     /// every channel 0 and the exponent at its floor (-127 → 0).
     #[test]
     fn the_rgbe_encoder_is_the_engines() {
-        assert_eq!(rgbe_signed_pc([-1.5, 0.0, 1.5]), [14, 127, 240, 130]);
-        assert_eq!(rgbe_signed_pc([0.0; 3]), [127, 127, 127, 0]);
-        assert_eq!(rgbe_signed_pc([1.0, 0.5, -0.25]), [254, 191, 95, 127]);
+        assert_eq!(encode_rgbe_signed_pc([-1.5, 0.0, 1.5]), [14, 127, 240, 130]);
+        assert_eq!(encode_rgbe_signed_pc([0.0; 3]), [127, 127, 127, 0]);
+        assert_eq!(encode_rgbe_signed_pc([1.0, 0.5, -0.25]), [254, 191, 95, 127]);
         assert_eq!(frexp(1.5), (0.75, 1));
         assert_eq!(frexp(0.5), (0.5, 0));
     }

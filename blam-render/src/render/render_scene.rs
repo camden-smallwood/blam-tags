@@ -3,7 +3,7 @@
 
 
 #[allow(unused_imports)]
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::rasterizer::rasterizer_constants::ConstantSets;
 use crate::render::render_instance::Instance;
 use crate::render_methods::render_method_submit::MaterialEntry;

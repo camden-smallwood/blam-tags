@@ -64,7 +64,7 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -355,7 +355,7 @@ pub fn h4_light_cones_layer(
         scene.meshes.push(MeshEntry { desc: cone_quad(material, cone.position, radius) });
         scene.instances.push(Instance {
             mesh: MeshId(scene.meshes.len() as u32 - 1),
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             lighting: InstanceLighting::None,
             cubemap: None,
             fade: FadeRange::default(),

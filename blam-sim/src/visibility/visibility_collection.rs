@@ -751,7 +751,7 @@ pub fn instance_fade_by_distance(distance: f32, transition_distance: f32, scale:
 
 // ---- Instance fades as the renderer applies them (from Baboon's next/scene/instance.rs) ----
 
-use crate::math::bounds::{length, sub, BoundingSphere};
+use blam_tags::math::real_math::{length, minus as sub, BoundingSphere};
 use crate::render::render_view::View;
 
 /// A fade by distance from the camera.

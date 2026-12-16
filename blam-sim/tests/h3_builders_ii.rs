@@ -15,16 +15,13 @@
 //! 237 decals, four decorator sets). Kit from `BLAM_TEST_H3EK` (root) through
 //! `blam_tags::test_kits`. Release only.
 
-use blam_sim::decorators::decorator_bake::{
-    DecoratorBakeOptions, DecoratorGroups, decode_position, decode_quaternion, decode_scale, decorator_bake, decorator_bake_inputs_load,
-};
-use blam_sim::geometry::geometry_sampling::{LevelSampling, SamplingOptions, TestOutcome, geometry_test_vector, level_sampling_load, quaternion_basis};
+use blam_sim::decorators::decorator_bake::{DecoratorBakeOptions, DecoratorGroups, decode_position, decode_quaternion, decode_scale, decorator_bake, decorator_bake_inputs_load};
+use blam_sim::geometry::geometry_sampling::{LevelSampling, SamplingOptions, TestOutcome, geometry_test_vector, level_sampling_load};
+use blam_tags::math::matrix_math::quaternion_basis;
 use blam_sim::objects::object_placement::{CreationOptions, ObjectType};
 use blam_sim::physics::collision_bsp::CollisionTestFlags;
 use blam_sim::physics::collisions::LeafLocator;
-use blam_sim::render::render_objects_static_lighting::{
-    LightingSource, ObjectLightingOptions, object_light_rays, object_lighting_inputs_load, object_lighting_traced, placement_bounding_sphere, stored_object_probe,
-};
+use blam_sim::render::render_objects_static_lighting::{LightingSource, ObjectLightingOptions, object_light_rays, object_lighting_inputs_load, object_lighting_traced, placement_bounding_sphere, stored_object_probe};
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::structures::structure_runtime_decals::{
     RuntimeDecal, decal_meshes, runtime_decal_inputs_load, runtime_decal_test_point, runtime_decals, structure_bsp_build_runtime_decals,
@@ -387,7 +384,8 @@ fn decorator_speed_work_changes_no_result() {
 /// lighter tint).
 #[test]
 fn unlit_decorators_carry_the_tint_as_rgbe() {
-    use blam_sim::decorators::decorator_bake::{decode_rgbe, linear_to_srgb, srgb_to_linear};
+    use blam_tags::math::floating_point_tools::decode_rgbe;
+    use blam_tags::math::color_math::{linear_to_srgb, srgb_to_linear};
     let Some((mut kit, level)) = guardian() else { return };
     let sampling = sampling(&mut kit, &level, SamplingOptions { albedo: false });
     let (inputs, unlit) = bake(&mut kit, &level, &sampling, false);

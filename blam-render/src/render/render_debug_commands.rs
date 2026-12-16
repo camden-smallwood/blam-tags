@@ -9,6 +9,7 @@
 //! The shared glyphs ([`glyph_diamond`] and the rest) keep markers alike
 //! across the debug builders.
 
+use blam_tags::math::real_math::{cross, plus as add, scaled as scale, unit_by_reciprocal_above};
 use blam_sim::scenario::scenario_subjects::SubjectRef;
 
 use crate::render::render_debug::{OverlayInput, OverlayLines};
@@ -114,23 +115,6 @@ pub const MARKER_HALF: f32 = 0.12;
 /// Segments in a circle.
 const CIRCLE_SEGMENTS: usize = 24;
 
-pub fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-pub fn scale(a: [f32; 3], s: f32) -> [f32; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-pub fn normalized(a: [f32; 3]) -> Option<[f32; 3]> {
-    let length = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    (length > 1e-6).then(|| scale(a, 1.0 / length))
-}
-
 /// The unit direction of a yaw and pitch (radians; yaw about +z from +x,
 /// pitch up).
 pub fn facing(yaw: f32, pitch: f32) -> [f32; 3] {
@@ -152,10 +136,10 @@ pub fn glyph_diamond(lines: &mut OverlayLines, at: [f32; 3], half: f32, colour: 
 
 /// A line from `at` along `dir` (a unit vector), `length` long, with a head.
 pub fn glyph_arrow(lines: &mut OverlayLines, at: [f32; 3], dir: [f32; 3], length: f32, colour: [u8; 4]) {
-    let Some(dir) = normalized(dir) else { return };
+    let Some(dir) = unit_by_reciprocal_above(dir, 1e-6) else { return };
     let tip = add(at, scale(dir, length));
     lines.line(at, tip, colour);
-    let side = normalized(cross([0.0, 0.0, 1.0], dir)).unwrap_or([0.0, 1.0, 0.0]);
+    let side = unit_by_reciprocal_above(cross([0.0, 0.0, 1.0], dir), 1e-6).unwrap_or([0.0, 1.0, 0.0]);
     let back = scale(dir, -length * 0.3);
     lines.line(tip, add(tip, add(back, scale(side, length * 0.15))), colour);
     lines.line(tip, add(tip, add(back, scale(side, -length * 0.15))), colour);

@@ -24,7 +24,7 @@ use crate::effects::particle_systems_halo1::PointPhysics;
 use crate::effects::particle_systems_halo1::ViewFrame;
 use crate::effects::particle_systems_halo1::cross;
 use crate::effects::particle_systems_halo1::posed_on;
-use crate::math::real_math::plus;
+use blam_tags::math::real_math::plus;
 use std::collections::VecDeque;
 use std::sync::Arc;
 

@@ -69,7 +69,7 @@ use crate::rasterizer::Filter;
 use crate::rasterizer::PassState;
 use crate::rasterizer::SamplerState;
 use crate::rasterizer::ShaderId;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;

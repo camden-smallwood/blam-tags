@@ -175,7 +175,7 @@ impl BloomGrading {
         let b = p.map(f32::floor);
         let f: [f32; 3] = std::array::from_fn(|k| p[k] - b[k]);
         let [x, y, z] = b.map(|v| v as i32);
-        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        use blam_tags::math::real_math::lerp;
         let plane = |z: i32| lerp(lerp(texel(x, y, z), texel(x + 1, y, z), f[0]), lerp(texel(x, y + 1, z), texel(x + 1, y + 1, z), f[0]), f[1]);
         lerp(plane(z), plane(z + 1), f[2])
     }

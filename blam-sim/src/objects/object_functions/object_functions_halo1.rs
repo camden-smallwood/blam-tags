@@ -8,7 +8,7 @@
 
 use blam_tags::{TagFieldData, TagFile, TagStruct};
 
-use crate::math::color_math::hsv_interpolate;
+use blam_tags::math::color_math::hsv_interpolate;
 use crate::tag_files::tag_fields::has_flag;
 use crate::game::game_time::TICKS_PER_SECOND;
 use crate::objects::object_functions::ChangeColors;

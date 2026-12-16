@@ -3,10 +3,8 @@
 use crate::objects::cloth::links::away_from_pole;
 use crate::objects::cloth::links::held_from_straight_up;
 use crate::objects::cloth::lcg_step;
-use crate::objects::cloth::minus;
-use crate::math::real_math::checked_unit;
-use crate::math::real_math::length;
-use crate::math::real_math::rotate_about;
+use blam_tags::math::real_math::checked_unit;
+use blam_tags::math::real_math::rotate_about;
 use crate::math::random_math::high16_over_65536;
 use crate::math::random_math::high16_times_inverse_65535;
 use crate::math::random_math::random_direction3d;
@@ -22,11 +20,6 @@ pub const PULL_MOST_PASSES: usize = 64;
 
 /// `real_vector3d_exclude_from_pole_by_angle`'s and the wind's own.
 pub const WIND_POLE_ANGLE: f32 = 20.0 * std::f32::consts::PI / 180.0;
-
-pub fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let between = minus(a, b);
-    length(between)
-}
 
 /// `rotate_vector_about_axis`.
 pub fn turned_about(vector: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {

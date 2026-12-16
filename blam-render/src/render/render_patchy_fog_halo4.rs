@@ -563,8 +563,8 @@ mod tests {
         use crate::sky_atm::atmosphere_fog_halo4::fog_quad;
         use crate::cache::{Budget, ResourceCaches};
         use crate::rasterizer::{Gpu, SceneTargets, read_back_rgba8};
-        use blam_sim::math::bounds::Aabb;
-        use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+        use blam_tags::math::real_math::Aabb;
+        use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
         use blam_sim::visibility::visibility_collection::FadeRange;
         use crate::render::render_instance::Instance;
         use crate::render::render_instance::InstanceLighting;
@@ -791,7 +791,7 @@ mod tests {
             scene.meshes.push(MeshEntry { desc: fog_quad(&[MaterialId(0)]) });
             scene.instances.push(Instance {
                 mesh: MeshId(0),
-                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                 lighting: InstanceLighting::None,
                 cubemap: None,
                 fade: FadeRange::default(),

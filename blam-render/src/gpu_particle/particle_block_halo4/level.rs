@@ -82,7 +82,7 @@ use crate::render::views::render_player_view::LevelSource;
 use crate::render_methods::render_method_submit_halo4::H4LevelGlobals;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 #[cfg(test)]
-use blam_sim::math::bounds::cross;
+use blam_tags::math::real_math::cross;
 use crate::render::render_scene::Scene;
 #[cfg(test)]
 use crate::render::render_visibility::VisibleSet;
@@ -484,7 +484,7 @@ mod tests {
     /// (10000).
     #[test]
     fn valhalla_launch_pad_beams_fade_with_distance() {
-        use blam_sim::scenario::structure_meta_halo4::quaternion_to_euler;
+        use blam_tags::math::matrix_math::quaternion_to_euler_angles;
         use blam_tags::math::RealQuaternion;
         let tags = blam_tags::test_kits::game_kit_tags(GameId::Halo4).unwrap_or_default();
         let file = tags.join("levels/firefight/ff92_valhalla/fx/energy/valhalla_launchpad_energy_rt.effect");
@@ -495,7 +495,7 @@ mod tests {
         let definitions = blam_tags::test_kits::definitions_root();
         let source = blam_tags::tag_file_backends::TagSource::LooseFolder { root: tags, game: Some(GameId::Halo4), definitions_root: definitions.clone() };
         let mut reader = FlagEffectReader::new(&crate::host::test_host(), &source, &definitions, GameId::Halo4);
-        let pad = quaternion_to_euler(RealQuaternion { i: 0.0, j: -0.365283, k: 0.0, w: 0.9308965 });
+        let pad = quaternion_to_euler_angles(RealQuaternion { i: 0.0, j: -0.365283, k: 0.0, w: 0.9308965 });
         let at = |path: &str| Halo4AttachedAtFlag { bsp: 0, position: [83.016685, 93.36719, 5.0813503], facing: [pad.yaw, pad.pitch, pad.roll], tag: TagRef { group: "effect".to_owned(), path: path.to_owned() } };
         let mut beams = reader.set(&at("levels\\firefight\\ff92_valhalla\\fx\\energy\\valhalla_launchpad_energy_rt"), 0).expect("the beams read");
         // The beams' event's four systems, the fill glow's (12 over 18) and
@@ -577,10 +577,10 @@ mod tests {
     #[test]
     fn valhalla_launch_pad_streams_stand_where_the_game_puts_them() {
         use blam_sim::render::render_view::ViewFrame;
-        use blam_sim::math::bounds::normalize;
-        use blam_sim::math::bounds::transform_point;
-        use blam_sim::math::bounds::transform_vector;
-        use blam_sim::render::render_objects_static_lighting::euler_basis;
+        use blam_tags::math::real_math::unit_or_unchanged;
+        use blam_tags::math::matrix_math::transform_point;
+        use blam_tags::math::matrix_math::transform_vector;
+        use blam_tags::math::matrix_math::euler_basis;
         use blam_tags::math::RealEulerAngles3d;
         // The most a stream drifts from its flag by the still: H4's
         // `particle_update` (the source in `particle_update.material_shader`)
@@ -592,7 +592,7 @@ mod tests {
         // strength of at most 0.05. Disabled velocity moves them not at all.
         const DRIFT: f32 = 0.5 * 1.732_051 * 0.05 * STILL_TIME;
         let Some((assembly, source)) = valhalla() else { return };
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        use blam_tags::math::real_math::dot;
         let pads = launch_pads(&assembly);
         assert_eq!(pads.len(), 4, "two launch pads a base, a flag each");
         let tag_source = source.tag_source();
@@ -614,7 +614,7 @@ mod tests {
                     for particle in &emitter.particles {
                         let local = turn(particle.position);
                         let at = transform_point(&transform, std::array::from_fn(|a| o[a] + local[a]));
-                        let way = normalize(transform_vector(&transform, turn(particle.velocity)));
+                        let way = unit_or_unchanged(transform_vector(&transform, turn(particle.velocity)));
                         let off = std::array::from_fn::<f32, 3, _>(|a| at[a] - position[a]);
                         assert!(dot(off, off).sqrt() <= DRIFT, "pad {position:?}: a stream at {at:?}, {} from the flag (turbulence allows {DRIFT})", dot(off, off).sqrt());
                         assert!(dot(way, forward) > 0.9999, "pad {position:?}: a stream along {way:?}, the game's {forward:?}");
@@ -646,7 +646,7 @@ mod tests {
     /// over 40), read from `eye`.
     fn stream_offsets(set: &mut ParticleSet, pad: [f32; 3], eye: [f32; 3]) -> Vec<f32> {
         use blam_sim::render::render_view::ViewFrame;
-        use blam_sim::math::bounds::transform_point;
+        use blam_tags::math::matrix_math::transform_point;
         let probe = ViewFrame { eye, forward: [-0.6, -0.6, -0.5], right: [0.707, -0.707, 0.0], up: [0.0, 0.0, 1.0] };
         let transform = set.transform;
         let streams: Vec<usize> = (0..set.len()).filter(|&k| set.system(k).far_fade == [25.0, 40.0]).collect();
@@ -1238,9 +1238,9 @@ mod tests {
                         if let Some(particle) = emitter.particles.first() {
                             let p = particle.position;
                             let local: [f32; 3] = std::array::from_fn(|a| o[a] + f[a] * p[0] + l[a] * p[1] + u[a] * p[2]);
-                            let world = blam_sim::math::bounds::transform_point(&transform, local);
+                            let world = blam_tags::math::matrix_math::transform_point(&transform, local);
                             let outside = planes.as_ref().map(|planes| planes.iter().map(|q| q[0] * world[0] + q[1] * world[1] + q[2] * world[2] - q[3]).collect::<Vec<f32>>());
-                            println!("  system {k}: drawn, emitter at {:?} (world {:?}), a particle at {world:?}, past the planes {outside:?}", o, blam_sim::math::bounds::transform_point(&transform, o));
+                            println!("  system {k}: drawn, emitter at {:?} (world {:?}), a particle at {world:?}, past the planes {outside:?}", o, blam_tags::math::matrix_math::transform_point(&transform, o));
                         }
                     }
                     emitters.len()
@@ -1566,9 +1566,9 @@ mod tests {
     #[test]
     fn valhalla_falls_particle_census() {
         use blam_sim::render::render_view::ViewFrame;
-        use blam_sim::math::bounds::normalize;
-        use blam_sim::math::bounds::transform_point;
-        use blam_sim::math::bounds::transform_vector;
+        use blam_tags::math::real_math::unit_or_unchanged;
+        use blam_tags::math::matrix_math::transform_point;
+        use blam_tags::math::matrix_math::transform_vector;
         let Some((assembly, source)) = valhalla() else { return };
         let tag_source = source.tag_source();
         let mut reader = FlagEffectReader::new(&crate::host::test_host(), &tag_source, &source.definitions_root, GameId::Halo4);
@@ -1584,8 +1584,8 @@ mod tests {
             let time: f32 = std::env::var("BABOON_FALLS_TIME").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(STILL_TIME);
             set.advance_to(time, eye);
             let origin = set.origin();
-            let forward = normalize([origin[0] - eye[0], origin[1] - eye[1], origin[2] - eye[2]]);
-            let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+            let forward = unit_or_unchanged([origin[0] - eye[0], origin[1] - eye[1], origin[2] - eye[2]]);
+            let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
             let probe = ViewFrame { eye, forward, right, up: cross(right, forward) };
             let transform = set.transform;
             println!("flag {index} at {:?} facing {:?}: {} systems, transform {transform:?}", flag.position, flag.facing, set.len());

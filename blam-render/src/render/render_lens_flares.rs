@@ -86,7 +86,7 @@ use std::sync::Arc;
 use crate::render::render_objects::Halo3LevelObjects;
 use blam_sim::render::render_lens_flares::{FlareOffset, FlareOwner, FlareSource, Halo3FlareTag, Halo3Flares, MAX_FLARES};
 use blam_sim::effects::lens_flares_gen3::MINIMUM_VISIBLE;
-use blam_sim::math::bounds::{dot, normalize};
+use blam_tags::math::real_math::{dot, unit_or_unchanged};
 use blam_sim::render::render_view::View;
 
 #[cfg(test)]
@@ -96,7 +96,7 @@ use crate::rasterizer::rasterizer_textures::GpuTexture;
 #[cfg(test)]
 use crate::rasterizer::rasterizer_errors::with_error_scope;
 #[cfg(test)]
-use blam_sim::math::bounds::BoundingSphere;
+use blam_tags::math::real_math::BoundingSphere;
 
 /// Taps a side: N×N per patch.
 pub const RESOLVE_TAPS: u32 = 16;
@@ -243,7 +243,7 @@ pub fn flare_probes(flares: &Halo3Flares, view: &View) -> Vec<FlareProbe> {
         }
         let to_eye: [f32; 3] = std::array::from_fn(|i| view.position[i] - source.position[i]);
         let offset = match tag.offset_direction {
-            FlareOffset::TowardViewer => normalize(to_eye),
+            FlareOffset::TowardViewer => unit_or_unchanged(to_eye),
             FlareOffset::MarkerForward => source.forward,
             FlareOffset::None => [0.0; 3],
         };
@@ -498,7 +498,7 @@ use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_mesh::VertexAttribute;
 use crate::render::render_mesh::VertexFormat;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -839,11 +839,11 @@ pub fn add_flare_quads(rig: &mut Halo3LightingRig, layer: &mut Halo3Layer, flare
             (layer.meshes.len() - 1) as u32
         });
         let k = s.scale.max(1e-6);
-        let f = normalize(s.forward);
+        let f = unit_or_unchanged(s.forward);
         let f = if dot(f, f) > 0.5 { f } else { [1.0, 0.0, 0.0] };
         let side = if f[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
-        let l = normalize(blam_sim::math::bounds::cross(side, f));
-        let u = blam_sim::math::bounds::cross(f, l);
+        let l = unit_or_unchanged(blam_tags::math::real_math::cross(side, f));
+        let u = blam_tags::math::real_math::cross(f, l);
         let p = s.position;
         layer.instances.push(Instance {
             mesh: MeshId(mesh),
@@ -1252,7 +1252,7 @@ use crate::render::render_sprite_dx9::QuadLook;
 use crate::render::render_sprite_dx9::flare_corners;
 use crate::render::render_sprite_dx9::quad_state;
 use crate::render::views::render_object_view::FramePass;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::StorageData;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_scene::Scene;

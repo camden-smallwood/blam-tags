@@ -26,9 +26,9 @@ use crate::render_methods::render_method_types::read_gen3_definition as read_h3_
 use crate::objects::object_attachments::attached;
 use crate::bitmaps::bitmap_images::Sampler;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::clamped_unit;
-use crate::math::real_math::cross;
-use crate::math::real_math::length;
+use blam_tags::math::real_math::clamped_unit;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::length;
 use crate::math::random_math::high16_over_65535;
 use crate::math::random_math::lcg_step;
 use crate::render::render_quads::AntennaQuad;

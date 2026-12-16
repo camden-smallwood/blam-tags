@@ -42,7 +42,7 @@ impl ParticleSystem {
             ..location
         };
         let (offset, turned) = if self.world {
-            ([0.0; 3], crate::math::real_math::IDENTITY3)
+            ([0.0; 3], blam_tags::math::real_math::IDENTITY3)
         } else {
             emitter_frame(emitter, origin, axes, &base)
         };

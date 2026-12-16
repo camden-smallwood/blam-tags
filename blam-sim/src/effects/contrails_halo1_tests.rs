@@ -55,11 +55,11 @@ use crate::tag_files::tag_options_halo1::FadeMode;
 #[allow(unused_imports)]
 use crate::tag_files::tag_fields::argb_alpha_first;
 #[allow(unused_imports)]
-use crate::math::real_math::cross;
+use blam_tags::math::real_math::cross;
 #[allow(unused_imports)]
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::dot;
 #[allow(unused_imports)]
-use crate::math::real_math::unit_or_up;
+use blam_tags::math::real_math::unit_or_up;
 #[allow(unused_imports)]
 use crate::physics::point_physics::PointPhysics;
 

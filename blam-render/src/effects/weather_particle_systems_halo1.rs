@@ -1,6 +1,7 @@
 //! Halo CE's weather particles on the GPU (Ares `effects/weather_particle_systems`, Halo 1): their look, strips and
 //! the feed and layer that draw them. The simulation is the engine's (`blam_sim::effects::weather_halo1`).
 
+use blam_tags::math::real_math::unit_or_unchanged;
 use std::sync::{Arc, Mutex, PoisonError};
 use blam_sim::effects::weather_halo1::{
     WeatherParticleType, WeatherPolyhedron, WeatherSimulation, WeatherSprite, WeatherTypePopulation, WeatherWind, WeatherWindState, weather_sprites_for_view, weather_still_population,
@@ -26,7 +27,7 @@ use blam_sim::render::render_view::view_frame_of;
 use blam_sim::render::render_view::ViewFrame;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::render::render_view::View;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::StorageData;
 use crate::render_methods::render_method_submit::MaterialId;
@@ -35,7 +36,7 @@ use blam_sim::effects::particles::sprite_frame;
 #[cfg(any(test, feature = "test-support"))]
 use blam_sim::effects::particles::ParticleCorner;
 use blam_tags::bitmap::SamplerKind;
-use blam_sim::math::real_math::cross as cross3;
+use blam_tags::math::real_math::cross as cross3;
 
 /// A weather type's look: its sprite bitmap, and its sequences' sprite
 /// frames (left, top, width, height).
@@ -94,11 +95,11 @@ pub fn ce_weather_strips(
         let Some(particle) = population.particles.get(sprite.particle) else { continue };
         let direction = if definition.render_direction_source == 1 { particle.acceleration } else { particle.velocity };
         let direction = if direction.iter().all(|&axis| axis == 0.0) { [0.0, 0.0, 1.0] } else { direction };
-        let to_particle = normalize_or(std::array::from_fn(|k| sprite.position[k] - view.eye[k]));
+        let to_particle = unit_or_unchanged(std::array::from_fn(|k| sprite.position[k] - view.eye[k]));
         let (across, up) = blam_sim::effects::effects_halo1::ce_sprite_basis(mode, direction, to_particle, view);
         let mut fade = sprite.fade;
         if mode != ParticleOrientation::ScreenFacing {
-            let normal = normalize_or(cross3(across, up));
+            let normal = unit_or_unchanged(cross3(across, up));
             let facing = (0..3).map(|k| to_particle[k] * normal[k]).sum::<f32>().abs();
             match fade_mode {
                 FadeMode::None => {}
@@ -127,11 +128,6 @@ pub fn ce_weather_strips(
     strips
 }
 
-fn normalize_or(v: [f32; 3]) -> [f32; 3] {
-    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if length > 0.0 { v.map(|axis| axis / length) } else { v }
-}
-
 /// [`ce_weather_strips`] as a triangle list (two a sprite).
 #[cfg(any(test, feature = "test-support"))]
 pub fn ce_weather_corners(
@@ -144,7 +140,7 @@ pub fn ce_weather_corners(
     let normal = view.forward.map(|axis| -axis);
     ce_weather_strips(definition, population, sprites, frames, view)
         .into_iter()
-        .flat_map(|(strip, color)| crate::effects::effect_scenery_halo1::ce_world_corners(strip, color, &blam_sim::math::bounds::IDENTITY_TRANSFORM, normal))
+        .flat_map(|(strip, color)| crate::effects::effect_scenery_halo1::ce_world_corners(strip, color, &blam_tags::math::matrix_math::IDENTITY_TRANSFORM, normal))
         .collect()
 }
 

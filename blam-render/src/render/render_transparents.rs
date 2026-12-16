@@ -435,7 +435,7 @@ mod tests {
     fn patchy_fog_queued_with_its_plane_takes_part_in_the_split() {
         use blam_sim::camera::flying_camera::FlyingCamera;
         use crate::render::render_mesh::PartKind;
-        use blam_sim::math::bounds::scale_translation;
+        use blam_tags::math::matrix_math::scale_translation;
         use crate::render_methods::render_method_submit::MaterialEntry;
         use crate::render_methods::render_method_submit::MaterialId;
         use crate::render::render_stages::DrawOrder;

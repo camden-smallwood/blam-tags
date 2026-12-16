@@ -699,7 +699,7 @@ pub fn available_layers(scene: &LevelScene) -> AvailableLayers {
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures {
     use super::*;
-    use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use crate::render::render_instance::Instance;
     use crate::render::render_instance::InstanceLighting;

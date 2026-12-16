@@ -51,9 +51,10 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use blam_sim::math::real_math::minus as sub;
-use blam_sim::math::real_math::plus as add;
-use blam_sim::math::real_math::scaled as scale;
+use blam_tags::math::real_math::minus as sub;
+use blam_tags::math::real_math::unit_above;
+use blam_tags::math::real_math::plus as add;
+use blam_tags::math::real_math::scaled as scale;
 use blam_sim::scenario::scenario::PlacementSource;
 use blam_sim::scenario::scenario_ai_shapes::{AiHint, AiShapes, AreaKind, HintKind, HintShape, block_elements, patrol_paths, text_of};
 use blam_sim::scenario::scenario_subjects::{
@@ -180,14 +181,9 @@ fn p3(p: RealPoint3d) -> [f32; 3] {
 fn element_facing(element: &SubjectElement) -> Option<[f32; 3]> {
     match &element.orientation {
         SubjectOrientation::Euler(e) => Some(facing(e.yaw, e.pitch)),
-        SubjectOrientation::Basis { forward, .. } => normalized([forward.i, forward.j, forward.k]),
+        SubjectOrientation::Basis { forward, .. } => unit_above([forward.i, forward.j, forward.k], 1e-6),
         _ => None,
     }
-}
-
-fn normalized(v: [f32; 3]) -> Option<[f32; 3]> {
-    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    (length > 1e-6).then(|| [v[0] / length, v[1] / length, v[2] / length])
 }
 
 fn mean(points: &[[f32; 3]]) -> Option<[f32; 3]> {
@@ -420,7 +416,7 @@ pub fn hint_node(kind: HintKind) -> &'static str {
 fn arrow_between(lines: &mut OverlayLines, a: [f32; 3], b: [f32; 3], colour: [u8; 4], bidirectional: bool) {
     let d = sub(b, a);
     let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let Some(dir) = normalized(d) else { return };
+    let Some(dir) = unit_above(d, 1e-6) else { return };
     glyph_arrow(lines, a, dir, length, colour);
     if bidirectional {
         glyph_arrow(lines, b, scale(dir, -1.0), length, colour);

@@ -761,7 +761,7 @@ mod tests {
         };
         let instance = |pick: u32, cluster| Instance {
             mesh: crate::render::render_mesh::MeshId(0),
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             lighting: crate::render::render_instance::InstanceLighting::None,
             cubemap: None,
             fade: Default::default(),
@@ -818,7 +818,7 @@ mod tests {
         let level = H4LevelLighting { bsps: HashMap::new(), instances: vec![None], sharpen_falloff: None, analytic: vec![Some(sun)], exposure: Arc::new(exposure) };
         let instance = Instance {
             mesh: crate::render::render_mesh::MeshId(0),
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             lighting: crate::render::render_instance::InstanceLighting::None,
             cubemap: None,
             fade: Default::default(),
@@ -1083,7 +1083,7 @@ use crate::render::render_objects::halo3_level_objects;
 use crate::render::render_objects::halo3_place_object_meshes;
 use blam_sim::objects::object_placement::Halo3ObjectInputs;
 use blam_sim::objects::object_definitions::{Halo3ObjectModel, halo3_object_definition};
-use blam_sim::math::bounds::compose;
+use blam_tags::math::matrix_math::compose;
 use crate::render::render_instance::DrawableTags;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::Instance;
@@ -1473,7 +1473,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
 
     // Each BSP instance's world sphere (the tag's), by scene index: the
     // volume fog's per-part constants (G-H4e, `games::halo4::volume_fog`).
-    let spheres: HashMap<u32, blam_sim::math::bounds::BoundingSphere> = scene
+    let spheres: HashMap<u32, blam_tags::math::real_math::BoundingSphere> = scene
         .origins
         .iter()
         .enumerate()
@@ -1481,7 +1481,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
             let InstanceOrigin::Instance { bsp, index: instance } = *origin else { return None };
             let info = level.bsps.iter().find(|b| b.index == bsp)?.structure.instances.get(usize::from(instance))?;
             let c = info.world_sphere_center;
-            Some((index as u32, blam_sim::math::bounds::BoundingSphere { center: [c.x, c.y, c.z], radius: info.world_sphere_radius }))
+            Some((index as u32, blam_tags::math::real_math::BoundingSphere { center: [c.x, c.y, c.z], radius: info.world_sphere_radius }))
         })
         .collect();
     let spheres = Arc::new(spheres);
@@ -3268,7 +3268,7 @@ pub fn add_skies(
         for (part, (mesh, node)) in meshes.build(scene, &model, &regions).into_iter().enumerate() {
             scene.instances.push(Instance {
                 mesh,
-                transform: compose(&blam_sim::math::bounds::IDENTITY_TRANSFORM, &node),
+                transform: compose(&blam_tags::math::matrix_math::IDENTITY_TRANSFORM, &node),
                 lighting: InstanceLighting::Probe(light),
                 cubemap: None,
                 fade: FadeRange::default(),

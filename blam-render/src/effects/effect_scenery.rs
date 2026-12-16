@@ -38,15 +38,15 @@ use blam_sim::effects::effects::projectiles::ProjectilePartAt;
 #[cfg(test)]
 use {blam_sim::camera::flying_camera::FlyingCamera, blam_sim::render::render_view::View};
 #[cfg(test)]
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 #[cfg(test)]
-use blam_sim::math::bounds::max_axis_scale;
+use blam_tags::math::matrix_math::max_axis_scale;
 #[cfg(test)]
-use blam_sim::math::bounds::normalize;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
 #[cfg(test)]
-use blam_sim::math::bounds::transform_point;
+use blam_tags::math::matrix_math::transform_point;
 #[cfg(test)]
-use blam_sim::math::bounds::transform_vector;
+use blam_tags::math::matrix_math::transform_vector;
 #[cfg(test)]
 use crate::render_methods::render_method_submit::StorageData;
 #[cfg(test)]
@@ -506,7 +506,7 @@ impl<'a> EffectSceneryLoader<'a> {
 mod tests {
     use super::*;
     use blam_sim::game::game_time::STILL_TIME;
-    use blam_sim::math::bounds::translation;
+    use blam_tags::math::matrix_math::translation;
     use blam_sim::objects::object_placement::CreationOptions;
     use blam_sim::scenario::scenario_zone_state::level_load;
 
@@ -871,7 +871,7 @@ mod tests {
         let Some((level, source)) = kit_level(GameId::Halo3, "levels\\multi\\salvation\\salvation") else { return };
         // The level's loader takes every attaching object (`HALO3_EFFECT_OBJECTS`), not only effect scenery.
         let sets = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3).with_objects(SceneryObjects::Attached).sets(&level, STILL_TIME, None);
-        let axis_length = |set: &ParticleSet, k: usize| blam_sim::math::bounds::length([set.transform[3 * k], set.transform[3 * k + 1], set.transform[3 * k + 2]]);
+        let axis_length = |set: &ParticleSet, k: usize| blam_tags::math::real_math::length([set.transform[3 * k], set.transform[3 * k + 1], set.transform[3 * k + 2]]);
         let holo = sets.iter().find(|set| set.name.contains("altar_holo")).expect("salvation's guardian hologram has trails");
         for k in 0..3 {
             assert!((axis_length(holo, k) - 1.0).abs() < 1e-4, "the scale-2 altar's particles run unscaled (axis {k}: {})", axis_length(holo, k));
@@ -1678,7 +1678,7 @@ mod tests {
             let layout = volume.at.layout(volume.values.as_deref(), None, &local, STILL_TIME, 0.0).expect("the volume draws");
             normalize(transform_vector(&volume.to_world, layout.direction))
         };
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        use blam_tags::math::real_math::dot;
         let loaded = loader.definition(path, "effect_scenery").expect("av_mancannon loads");
         let parts = loader.effect_parts(&level, STILL_TIME);
         let mut cannons = 0;
@@ -1745,7 +1745,7 @@ mod tests {
     fn parts_that_keep_the_worlds_axes_land_where_the_game_makes_them() {
         use blam_sim::render::render_view::PartFollow;
         let axes = [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]];
-        let to_world = blam_sim::math::bounds::frame(axes, [10.0, 20.0, 30.0], 2.0);
+        let to_world = blam_tags::math::matrix_math::frame(axes, [10.0, 20.0, 30.0], 2.0);
         let turn = PlacementTurn::of(&to_world);
         let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-4);
         let laid_out = [0.0, 0.906, 0.423];
@@ -1955,7 +1955,7 @@ mod tests {
             let first = [0, 1, 2].map(|at| f32::from_bits(draw.states[0][at]));
             let near = |p: [f32; 3]| (0..3).map(|k| (p[k] - origin[k]).powi(2)).sum::<f32>().sqrt();
             assert!(near(first) < 30.0, "a profile stands by its lift: {first:?} from {origin:?}");
-            let local = H4PlacedStrip { to_world: blam_sim::math::bounds::IDENTITY_TRANSFORM, ..placed };
+            let local = H4PlacedStrip { to_world: blam_tags::math::matrix_math::IDENTITY_TRANSFORM, ..placed };
             let at_origin = local.draw(&local_frame(&volume.to_world, &frame), STILL_TIME).expect("the same draw in its own space");
             let own = [0, 1, 2].map(|at| f32::from_bits(at_origin.states[0][at]));
             let from_origin = own.iter().map(|v| v * v).sum::<f32>().sqrt();

@@ -29,17 +29,20 @@
 #![allow(clippy::needless_range_loop)]
 
 use blam_tags::{TagFile, TagStruct};
+use blam_tags::math::unit_vector_quantization::{pack_uhend3n, unpack_uhend3n};
 use blam_tags::geometry::read_compression_bounds_at_path;
 use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 use crate::decorators::decorator_bake::{GROUND_RAYS, HANGING_RAYS};
-use crate::geometry::geometry_sampling::{LevelSampling, quaternion_basis, read_tag};
+use crate::geometry::geometry_sampling::{LevelSampling, read_tag};
+use blam_tags::math::matrix_math::quaternion_basis;
 use crate::geometry::geometry_sampling_reach::{ReachSampleOutcome, ReachSampling, reach_sample};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap_reach::{SKY_ANALYTICAL_LIGHT, VmfTerms};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
+use blam_tags::math::real_math::{basis_apply, normalize3d};
 
 /// One scenario decorator placement (80 bytes; M `0x140125FD0` offsets: type
 /// +12, motion +13, ground tint +14, flags +15, rotation +16, scale +32,
@@ -333,11 +336,6 @@ pub fn reach_decorator_inputs_load(p: &BackendTags, level: &Level) -> ReachDecor
 
 // ---------------------------------------------------------------- packing
 
-fn rotate(q: RealQuaternion, v: [f32; 3]) -> [f32; 3] {
-    let [f, l, u] = quaternion_basis(q);
-    [0, 1, 2].map(|k| v[0] * f[k] + v[1] * l[k] + v[2] * u[k])
-}
-
 /// `s_decorator_placement::adjust` (M `0x1403542F0`): from the originals
 /// when already adjusted; the type's instance placement position rotated by
 /// the placement and added; then through the global offset and axes; scale ×
@@ -345,26 +343,11 @@ fn rotate(q: RealQuaternion, v: [f32; 3]) -> [f32; 3] {
 /// scale.
 pub fn adjust_placement(p: &ReachDecoratorPlacement, instance_scale: f32, instance_position: [f32; 3], offset: [f32; 3], axes: [[f32; 3]; 3]) -> ([f32; 3], f32) {
     let (pos, scale) = if p.flags & 2 != 0 { (p.original_point, p.original_scale) } else { (p.position, p.scale) };
-    let r = rotate(p.rotation, instance_position);
+    let r = basis_apply(&quaternion_basis(p.rotation), instance_position);
     let q = [pos.x + r[0], pos.y + r[1], pos.z + r[2]];
     let world = [0, 1, 2].map(|k| offset[k] + q[0] * axes[0][k] + q[1] * axes[1][k] + q[2] * axes[2][k]);
     let s = (scale * instance_scale).max(0.001);
     (world, if s >= 2.0 { 2.0 } else { s })
-}
-
-/// UHenD3N (M `0x140410840`): each of x, y, z clamped to [0, 1]; x and y
-/// × 2047, z × 1023, truncated; `x | y << 11 | z << 22`.
-pub fn pack_uhend3n(v: [f32; 3]) -> u32 {
-    let c = |x: f32| x.clamp(0.0, 1.0);
-    let x = (c(v[0]) * 2047.0) as i32 as u32 & 0x7FF;
-    let y = (c(v[1]) * 2047.0) as i32 as u32 & 0x7FF;
-    let z = (c(v[2]) * 1023.0) as i32 as u32;
-    x | ((z << 11 | y) << 11)
-}
-
-/// What the shader decodes from UHenD3N.
-pub fn unpack_uhend3n(d: u32) -> [f32; 3] {
-    [(d & 0x7FF) as f32 / 2047.0, ((d >> 11) & 0x7FF) as f32 / 2047.0, ((d >> 22) & 0x3FF) as f32 / 1023.0]
 }
 
 /// One quaternion component's byte (M `0x140124B00`): `floor(clamp(c·127 /
@@ -546,7 +529,7 @@ pub fn reach_decorator_bake_threads(level: &Level, inputs: &ReachDecoratorInputs
                     continue;
                 };
                 let (position, scale) = adjust_placement(p, iscale, ipos, inputs.offset, inputs.axes);
-                let up = rotate(p.rotation, [0.0, 0.0, 1.0]);
+                let up = basis_apply(&quaternion_basis(p.rotation), [0.0, 0.0, 1.0]);
                 let cluster = cluster_at(position).or_else(|| {
                     (1..5).find_map(|j| {
                         let k = j as f32 * 0.05;
@@ -854,16 +837,6 @@ fn sh9_evaluate(n: [f32; 3], sh: &[f32; 9]) -> f32 {
         + (((x * x) - (y * y)) * sh[8]) * 0.136_568_46
 }
 
-/// Normalised unless shorter than 1e-4 (Sapien `0x140093E80`).
-fn normalize_or_keep(v: [f32; 3]) -> [f32; 3] {
-    let len = ((v[0] * v[0]) + (v[1] * v[1]) + (v[2] * v[2])).sqrt();
-    if len.abs() < 1e-4 {
-        return v;
-    }
-    let inv = 1.0 / len;
-    v.map(|c| c * inv)
-}
-
 /// The game's built-in sky when the scenario has none (Sapien
 /// `0x140B7BD50`, `xmmword_1421BC69C`..`6EC`): its default dual vMF, then the
 /// sun's direction and intensity.
@@ -1007,7 +980,7 @@ fn light_placement(
     let bmin = def.bounds.map(|b| b[0]);
     let d = [0, 1, 2].map(|k| def.bounds[k][1] - def.bounds[k][0]);
     let place = |local: [f32; 3]| {
-        let w = rotate(q, local);
+        let w = basis_apply(&quaternion_basis(q), local);
         [0, 1, 2].map(|k| w[k] * s + p[k])
     };
     let centre = place([0, 1, 2].map(|k| d[k] * 0.5 + bmin[k]));
@@ -1020,7 +993,7 @@ fn light_placement(
     for (start, dir, length) in rays {
         let origin = place([0, 1, 2].map(|k| d[k] * start[k] + bmin[k]));
         let reach = (r * length) * s;
-        let v = rotate(q, *dir).map(|c| c * reach);
+        let v = basis_apply(&quaternion_basis(q), *dir).map(|c| c * reach);
         if def.render_flags & 2 != 0 {
             last = sample_buffer(level, l, centre, [0, 1, 2].map(|k| origin[k] - centre[k]));
         }
@@ -1066,7 +1039,7 @@ fn light_placement(
             }
         }
     }
-    let n = normalize_or_keep(normal);
+    let n = normalize3d(normal).0;
     let light = [0, 1, 2].map(|c| {
         let v = sh9_evaluate(n, &sh[c]) / total;
         if v > 0.0 { v } else { 0.0 }

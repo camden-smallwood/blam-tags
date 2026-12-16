@@ -24,7 +24,7 @@ use crate::effects::effect_parts_halo2::H2EffectPart;
 use crate::effects::effect_parts_halo2::H2PartPlacement;
 use crate::objects::lights_halo2::AttachmentDraw;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::dot;
 use crate::render::render_quads::AntennaQuad;
 use crate::render::render_quads::facing_quad;
 use crate::render::render_quads::screen_axes;

@@ -134,7 +134,7 @@ use crate::render::render_mesh::VertexAttribute;
 use crate::render::render_mesh::VertexFormat;
 use crate::render::render_mesh::VertexLayout;
 use crate::render::render_mesh::layout_id_with;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -802,7 +802,7 @@ pub fn reach_decorators_layer(
                         // (module doc): the instance itself never fades.
                         scene.instances.push(Instance {
                             mesh: MeshId(scene.meshes.len() as u32 - 1),
-                            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                             lighting: InstanceLighting::None,
                             cubemap: None,
                             fade: FadeRange::default(),
@@ -1432,7 +1432,7 @@ mod tests {
                     for i in 0..usize::from(block.count) {
                         let at = block.byte_offset as usize + 16 * i;
                         let b = &buffer[at..at + 16];
-                        let u = blam_sim::decorators::decorator_bake_reach::unpack_uhend3n(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                        let u = blam_tags::math::unit_vector_quantization::unpack_uhend3n(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
                         let p: [f32; 3] = std::array::from_fn(|k| u[k] * block.bounds_size[k] + block.bounds_min[k]);
                         let k = match b[7] {
                             0 => 0,

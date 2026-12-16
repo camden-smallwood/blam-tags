@@ -63,12 +63,13 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
 use crate::visibility::visibility_collection::PortalGraph;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
 /// The game's `real_random` (the high 16 bits over 65535); a signed draw is
 /// `sub_497FE0(seed, 0, 15, −1, 1)`, read as a uniform −1..1 draw `[inferred:
 /// the bit-range arguments were not traced]`.
 use crate::math::random_math::Random;
+use blam_tags::math::real_math::checked_unit_or_unchanged;
 
 /// A weather particle system's `type`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -158,11 +159,6 @@ fn heading_pitch(heading: f32, pitch: f32) -> [f32; 3] {
     [heading.cos() * s, heading.sin() * s, (std::f32::consts::FRAC_PI_2 - pitch).cos()]
 }
 
-fn normalized(v: [f32; 3]) -> [f32; 3] {
-    let length = dot(v, v).sqrt();
-    if length.abs() >= 1e-4 { v.map(|c| c / length) } else { v }
-}
-
 /// The wind model's runtime state (the struct's pads), set up by the
 /// `weather_system` postprocess (`0x6B3980` → `sub_6D25B0` on `+0x18`) and
 /// stepped each frame before the plates and particles (`render_weather` →
@@ -212,8 +208,8 @@ impl WindState {
         let gusting = random.next();
         let cone = model.gust_cone_angle.tan();
         let angles = [random.range(-1.0, 1.0), random.range(-1.0, 1.0)];
-        let a = normalized(cross(gust, [0.0, 0.0, 1.0]));
-        let b = normalized(cross(a, gust));
+        let a = checked_unit_or_unchanged(cross(gust, [0.0, 0.0, 1.0]));
+        let b = checked_unit_or_unchanged(cross(a, gust));
         WindState {
             direction,
             min: model.primary_min_strength.min(max),
@@ -243,7 +239,7 @@ impl WindState {
         let [b, a] = self.across;
         let k0 = self.angles[0] * self.cone;
         let k1 = self.angles[1] * self.cone;
-        let gust = normalized(std::array::from_fn(|i| self.gust[i] + b[i] * k0 + a[i] * k1));
+        let gust = checked_unit_or_unchanged(std::array::from_fn(|i| self.gust[i] + b[i] * k0 + a[i] * k1));
         let k = self.gust_strength * self.gusting;
         for i in 0..3 {
             wind[i] += gust[i] * k;

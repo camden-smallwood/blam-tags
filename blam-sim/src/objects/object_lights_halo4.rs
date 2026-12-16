@@ -24,8 +24,8 @@ use crate::objects::object_attachments::ObjectAttachment;
 use crate::objects::object_attachments::Placement;
 use crate::objects::object_attachments::read_attached_lights;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::cross;
-use crate::math::real_math::unit_unless_under_micro;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::unit_unless_under_micro;
 
 pub const SMALLEST: f32 = 1e-4;
 /// An attached light's datum `+20`, which `light_new_attached` (X360
@@ -811,7 +811,7 @@ pub fn shadowed_technique(light: &Halo4DynamicLight, gobo: bool, shadow: bool) -
 /// `rotate_vector_about_axis` (X `0x82ADACC0`): `v` turned about the unit
 /// `axis` by the angle of `sine`, `cosine`: `c·v + (1 − c)(v·k)k − s(v × k)`.
 pub fn rotate_about_axis(v: [f32; 3], axis: [f32; 3], sine: f32, cosine: f32) -> [f32; 3] {
-    let along = (1.0 - cosine) * crate::math::real_math::dot(v, axis);
+    let along = (1.0 - cosine) * blam_tags::math::real_math::dot(v, axis);
     let across = cross(v, axis);
     std::array::from_fn(|k| cosine * v[k] + along * axis[k] - sine * across[k])
 }
@@ -969,7 +969,7 @@ pub fn h4_effect_cheap_lights(
     effect_hosts(objects, flags, reader, definitions, &mut |reader, tag, markers, scale_of, to_world| {
         effect_cheap_parts(reader, tag, markers, scale_of, &mut |mut light, fades| {
             if let Some(to_world) = to_world {
-                light.position = crate::math::bounds::transform_point(to_world, light.position);
+                light.position = blam_tags::math::matrix_math::transform_point(to_world, light.position);
             }
             out.push((light, fades));
         });
@@ -990,8 +990,8 @@ pub fn h4_effect_marker_lights(
     reader: &TagLoader,
     definitions: &std::path::Path,
 ) -> Vec<H4LitLight> {
-    use crate::math::bounds::transform_point;
-    use crate::math::bounds::transform_vector;
+    use blam_tags::math::matrix_math::transform_point;
+    use blam_tags::math::matrix_math::transform_vector;
     let mut out = Vec::new();
     effect_hosts(objects, flags, reader, definitions, &mut |reader, tag, markers, scale_of, to_world| {
         effect_parts_lasting(reader, tag, markers, scale_of, *b"ligh", &mut |part, _, place| {

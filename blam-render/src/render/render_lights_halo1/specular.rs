@@ -45,7 +45,7 @@ use std::sync::Arc;
 use blam_sim::objects::object_attachments_halo1::{
     HALO1_SPECULAR_RADIUS_SCALE, halo1_light_bounding_sphere, halo1_specular_is_point, halo1_specular_light_constants, halo1_specular_spot_light_constants,
 };
-use blam_sim::render::render_objects_static_lighting_halo1::brightness;
+use blam_tags::math::color_math::rgb_brightness_halo1;
 
 use crate::render::render_lights_halo1::LIGHT_PICK_KIND;
 use crate::render::render_lights_halo1::LIGHT_RECEIVER;
@@ -125,7 +125,7 @@ pub fn specular_multiplier(overbright: bool) -> f32 {
 /// light the scene drops (black, or no radius), which the pass's alpha test
 /// then drops pixel by pixel.
 pub fn specular_brightness(color: [f32; 3], radius: f32, surface: f32) -> f32 {
-    if radius <= 0.0 || color == [0.0; 3] { 0.0 } else { brightness(color) * surface }
+    if radius <= 0.0 || color == [0.0; 3] { 0.0 } else { rgb_brightness_halo1(color) * surface }
 }
 
 /// The pass's state (`0x84D940`): DESTALPHA, ONE on RGB, depth EQUAL and not

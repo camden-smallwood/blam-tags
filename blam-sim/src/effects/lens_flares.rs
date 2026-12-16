@@ -2,8 +2,8 @@
 //! occlusion from, and the quad it draws; and the gen3 games' corona turn.
 
 use crate::bitmaps::bitmap_images::Image;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
 use crate::render::render_view::ViewFrame;
 use crate::tag_files::tag_fields::elements;
 use crate::math::function_definitions::tag_function_at;

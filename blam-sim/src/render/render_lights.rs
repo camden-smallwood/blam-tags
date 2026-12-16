@@ -13,7 +13,7 @@
 //! sphere meets the view frustum). The lights themselves are
 //! [`objects::lights`](crate::objects::lights).
 
-use crate::math::bounds::{BoundingSphere, SphereTest, dot, length, normalize, sphere_test};
+use blam_tags::math::real_math::{BoundingSphere, SphereTest, dot, length, unit_or_unchanged as normalize, sphere_test};
 use crate::objects::lights::{Halo3Light, Halo3LightTag, Halo3Lights, OBJECT_FUNCTION_TIME};
 use crate::render::render_view::{DepthConvention, Mat4, View, look_along};
 
@@ -499,7 +499,7 @@ mod tests {
     use super::*;
     use crate::camera::flying_camera::FlyingCamera;
     use crate::objects::lights::*;
-    use crate::render::render_objects_static_lighting::euler_basis;
+    use blam_tags::math::matrix_math::euler_basis;
     use blam_tags::math::RealPoint3d;
 
     /// An effect's light part (s3d_turf's `sparks_large`: one event of 0.5

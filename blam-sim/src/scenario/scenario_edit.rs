@@ -50,10 +50,10 @@ use blam_tags::{
 use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::{MergeLog, Placement, PlacementSource, ScenarioError, scenario_load};
 use crate::scenario::scenario_constants::BspIndex;
-use crate::math::real_math::{cross, dot};
-use crate::render::render_objects_static_lighting::euler_basis;
+use blam_tags::math::real_math::{cross, dot};
+use blam_tags::math::matrix_math::euler_basis;
 use crate::scenario::scenario_subjects::{ElementIndex, NameField, Orientation, SubjectBlock, SubjectBlockId, SubjectOrientation, SubjectRef, row};
-use crate::scenario::structure_meta_halo4::rotation_to_angles;
+use blam_tags::math::matrix_math::rotation_to_angles;
 use crate::tag_files::BackendTags;
 
 // ---------------------------------------------------------------------------

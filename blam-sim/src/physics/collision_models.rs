@@ -44,11 +44,11 @@ use blam_tags::{TagFile, TagStruct};
 use crate::effects::effect_scenery::placement_transform_of;
 use crate::effects::effect_scenery::runs_at_rest;
 use crate::effects::effect_scenery::object_group_tag;
-use crate::math::bounds::affine_inverse;
+use blam_tags::math::matrix_math::affine_inverse;
 use crate::tag_files::tag_fields::elements;
-use crate::math::bounds::normalize;
-use crate::math::bounds::transform_point;
-use crate::math::bounds::transform_vector;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::matrix_math::transform_point;
+use blam_tags::math::matrix_math::transform_vector;
 use blam_tags::game::GameId;
 use blam_tags::tag_file_backends::TagSource;
 
@@ -183,7 +183,7 @@ impl ObjectColliders for ObjectCollision {
     }
 }
 
-const IDENTITY: [f32; 12] = crate::math::bounds::IDENTITY_TRANSFORM;
+const IDENTITY: [f32; 12] = blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 
 /// `a · b` for column-major affine matrices (axes, then the translation).
 fn compose(a: &[f32; 12], b: &[f32; 12]) -> [f32; 12] {

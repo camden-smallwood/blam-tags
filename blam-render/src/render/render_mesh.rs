@@ -6,8 +6,8 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::BoundingSphere;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::real_math::BoundingSphere;
 use crate::render_methods::render_method_submit::MaterialId;
 use crate::rasterizer::VertexLayoutId;
 use crate::rasterizer::rasterizer_states::VertexBufferDesc;

@@ -23,9 +23,9 @@ pub enum Picked {
 }
 
 
-use blam_sim::math::bounds::{max_axis_scale, transform_point};
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::real_math::{cross, dot, minus as sub, plus as add3, scaled as scale3};
+use blam_tags::math::matrix_math::{max_axis_scale, transform_point};
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::real_math::{cross, dot, minus as sub, plus as add3, scaled as scale3};
 use blam_sim::scenario::scenario_subjects::SubjectRef;
 
 use crate::render::render_debug_commands::DebugMarker;
@@ -206,7 +206,8 @@ pub fn skin_point(bones: &[[f32; 4]], p: [f32; 3], nodes: [f32; 4], weights: [f3
 #[cfg(any(test, feature = "test-support"))]
 pub fn stacked_test_scene() -> LevelScene {
     use std::sync::Arc;
-    use blam_sim::math::bounds::{Aabb, translation};
+    use blam_tags::math::real_math::Aabb;
+    use blam_tags::math::matrix_math::translation;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use crate::render::render_instance::{Instance, InstanceLighting, PickId};
     use crate::render::render_mesh::{MeshEntry, MeshId, MeshPart, PartKind, VertexLayout};
@@ -481,7 +482,7 @@ impl DebugMarker for AnalyticSubject {
 
 #[cfg(test)]
 mod tests {
-    use blam_sim::math::bounds::translation;
+    use blam_tags::math::matrix_math::translation;
 
     use super::*;
     use crate::render::render_instance::{Instance, PickId};

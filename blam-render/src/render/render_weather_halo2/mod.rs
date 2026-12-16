@@ -362,7 +362,7 @@ mod tests {
     fn the_camera_and_the_roles_follow_the_view_and_the_type() {
         let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([640, 480]);
         let camera = weather_camera(&view);
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        use blam_tags::math::real_math::dot;
         assert!(dot(camera.forward, camera.up).abs() < 1e-5 && (dot(camera.up, camera.up) - 1.0).abs() < 1e-4);
         assert!((camera.pixel_scale - view.projection[1][1] * 240.0).abs() < 1e-3);
         assert!((camera.frustum_height * view.projection[1][1] - 2.0).abs() < 1e-5);

@@ -35,8 +35,8 @@
 //!   `ceil((side + 1) / 8) · 8` again clamped; MCC's high quality doubles it
 //!   over a 1600 surface (M, the GL preview's `ReachShadowCamera`).
 //! - **Direction** (`calculate_shadow_direction`, X `0x827401A8`, 2-reach
-//!   §2.6 step 4): `−normalize(L·m·brightness(L) + dir0·brightness(c0) +
-//!   dir1·brightness(c1))` of the object's raw sample, down when degenerate.
+//!   §2.6 step 4): `−unit_or_unchanged(L·m·luma_601(L) + dir0·luma_601(c0) +
+//!   dir1·luma_601(c1))` of the object's raw sample, down when degenerate.
 //! - **Bias** (`model_postprocess`, X `0x831E9CF8`): the model's `shadow
 //!   depth compare bias` and `shadow slope scale bias` turned from degrees to
 //!   radians (81° → 1.414); a slope of 0 takes 0.002 / 1.414.
@@ -78,6 +78,7 @@
 //! view.
 
 use std::collections::HashMap;
+use blam_tags::math::color_math::luma_601;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -112,9 +113,13 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::SphereTest;
-use blam_sim::math::bounds::sphere_test;
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::SphereTest;
+use blam_tags::math::real_math::sphere_test;
+#[cfg(test)]
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::length;
+use blam_tags::math::real_math::unit_or_unchanged;
 use crate::render::render_picking::Picked;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -153,9 +158,6 @@ pub(crate) use crate::render::render_lightmap_shadows::SHADOW_MAP_FORMAT as MAP_
 pub(crate) use crate::render::render_lightmap_shadows::DRAW_HEADER_WGSL;
 pub(crate) use crate::render::render_lightmap_shadows::RECORDS_WGSL;
 pub(crate) use crate::render::render_lightmap_shadows::WORLD_AT_WGSL;
-#[cfg(test)]
-use blam_sim::math::real_math::dot;
-use blam_sim::math::real_math::length;
 
 /// `shadow_increase_distance_scale`, `shadow_reduce_distance_scale`,
 /// `shadow_drastic_distance_scale` (X `0x852106C4`, `0x852106C0`,
@@ -190,11 +192,6 @@ pub const GENERATE: EntryName = crate::render::render_lightmap_shadows::SHADOW_G
 pub const APPLY: EntryName = EntryName("reach_shadow_apply");
 /// The pick kind of a shadow prism (the rig's kinds are 10–12).
 const PRISM_PICK_KIND: u8 = 11;
-
-fn normalize(a: [f32; 3]) -> [f32; 3] {
-    let l = length(a);
-    if l > 0.0 { a.map(|v| v / l) } else { a }
-}
 
 /// `c_visibility_collection::compute_alpha_fade_from_distance2` (X):
 /// `saturate((D·s − d) / max(D·s·percentage, band))`.
@@ -279,21 +276,16 @@ pub fn shadow_filter(resolution: f32, cinematic: bool) -> ReachShadowFilter {
     }
 }
 
-/// The sRGB-weighted brightness the shadow direction weighs by.
-fn brightness(c: [f32; 3]) -> f32 {
-    0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
-}
-
 /// `calculate_shadow_direction` of a raw sample (terms: dir0 + mask, colour
 /// 0, dir1, colour 1) and its analytical light (a position light points
 /// from itself to `center` `[inferred]`): from the light toward the object.
 pub fn reach_shadow_direction(terms: &VmfTerms, light: Option<AnalyticalLight>, center: [f32; 3]) -> [f32; 3] {
     let mask = terms[0][3];
     let lobe = |row: usize| [terms[row][0], terms[row][1], terms[row][2]];
-    let mut sum: [f32; 3] = std::array::from_fn(|i| lobe(0)[i] * brightness(lobe(1)) + lobe(2)[i] * brightness(lobe(3)));
+    let mut sum: [f32; 3] = std::array::from_fn(|i| lobe(0)[i] * luma_601(lobe(1)) + lobe(2)[i] * luma_601(lobe(3)));
     if let Some(l) = light {
-        let toward = if l.directional { normalize(l.vector) } else { normalize(std::array::from_fn(|i| l.vector[i] - center[i])) };
-        let weight = mask * brightness(l.colour);
+        let toward = if l.directional { unit_or_unchanged(l.vector) } else { unit_or_unchanged(std::array::from_fn(|i| l.vector[i] - center[i])) };
+        let weight = mask * luma_601(l.colour);
         sum = std::array::from_fn(|i| sum[i] + toward[i] * weight);
     }
     let l = length(sum);
@@ -544,7 +536,7 @@ pub fn reach_shadow_objects(objects: &Halo3LevelObjects, assembly: &ReachLevelAs
 /// Object `index`'s box along `direction` (Halo 3's, over its family).
 pub fn reach_caster_box(objects: &Halo3LevelObjects, index: usize, direction: [f32; 3], radius: f32) -> ShadowBox {
     let o = &objects.objects[index];
-    let forward = normalize(direction);
+    let forward = unit_or_unchanged(direction);
     // The root's own sphere is `radius` (the starting radius); children add
     // theirs.
     let family: Vec<BoundingSphere> = objects.objects.iter().filter(|c| c.root as usize == index).map(|c| c.sphere).collect();
@@ -1162,7 +1154,7 @@ pub fn apply_stage(mask: TargetRef, view: &View, visible: Vec<(u32, f32)>) -> St
 pub fn occlusion_capsule(p1: [f32; 3], p2: [f32; 3], radius: f32) -> [[f32; 4]; 2] {
     let axis: [f32; 3] = std::array::from_fn(|i| p1[i] - p2[i]);
     let half = length(axis) * 0.5;
-    let unit = normalize(axis);
+    let unit = unit_or_unchanged(axis);
     [[(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5, (p1[2] + p2[2]) * 0.5, radius], [unit[0], unit[1], unit[2], half]]
 }
 
@@ -1777,7 +1769,7 @@ impl ReachSsao {
             scene.meshes.push(MeshEntry { desc: mesh });
             scene.instances.push(Instance {
                 mesh: MeshId((scene.meshes.len() - 1) as u32),
-                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                 lighting: InstanceLighting::None,
                 cubemap: None,
                 fade: FadeRange::default(),
@@ -2269,7 +2261,7 @@ mod tests {
         use blam_sim::models::models::RenderModelMaterial;
         use crate::rasterizer::rasterizer_shader_definitions::StageSource;
         use blam_sim::render::render_view::DepthConvention;
-        use blam_sim::math::bounds::Aabb;
+        use blam_tags::math::real_math::Aabb;
         use crate::render::render_stages::TargetRef;
         let Some(source) = blam_sim::tag_files::test_kits::kit_source(blam_tags::game::GameId::HaloReach) else {
             eprintln!("no Reach kit, skipped");

@@ -11,12 +11,12 @@
 //! Which a view draws, and how, is
 //! [`render_lights`](crate::render::render_lights).
 
-use crate::math::bounds::{BoundingSphere, dot, length, normalize};
+use blam_tags::math::real_math::{BoundingSphere, dot, length, unit_or_unchanged as normalize};
 use crate::math::function_definitions::NamedFunction;
 use crate::objects::object_definitions::{elements, has_flag, tag_ref};
 use crate::objects::object_placement::LevelObjects;
 use crate::render::render_lights::{LightFades, ONE_TICK_HALF};
-use crate::render::render_objects_static_lighting::euler_basis;
+use blam_tags::math::matrix_math::euler_basis;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{BackendTags, TagRef};

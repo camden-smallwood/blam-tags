@@ -19,8 +19,8 @@ use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
 use crate::rasterizer::Gpu;
 use crate::rasterizer::SceneTargets;
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::transform_point;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::matrix_math::transform_point;
 
 /// One end of a line: a world point and its colour (sRGB-encoded, alpha
 /// the line's opacity).

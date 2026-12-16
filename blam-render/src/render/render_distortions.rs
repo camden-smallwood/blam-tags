@@ -304,8 +304,8 @@ mod tests {
     use crate::effects::particle_emitter::pack_corners;
     use crate::effects::particle_emitter::screen_constants;
     use blam_sim::render::render_view::view_frame_of;
-    use blam_tags::math::half_to_f32;
-    use blam_sim::math::bounds::Aabb;
+    use blam_tags::math::floating_point_tools::half_to_f32;
+    use blam_tags::math::real_math::Aabb;
     use crate::render_methods::render_method_submit::StorageData;
     use crate::render_methods::render_method_submit::MaterialEntry;
     use crate::render_methods::render_method_submit::MaterialId;

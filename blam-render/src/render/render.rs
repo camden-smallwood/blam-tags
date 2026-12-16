@@ -126,11 +126,11 @@ use crate::rasterizer::SceneTargets;
 use crate::rasterizer::TargetSetId;
 use crate::rasterizer::VertexLayoutId;
 use crate::rasterizer::with_error_scope;
-use blam_sim::math::bounds::dot;
-use blam_sim::math::bounds::length;
-use blam_sim::math::bounds::normalize;
-use blam_sim::math::bounds::transform_point;
-use blam_sim::math::bounds::transform_vector;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::length;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::matrix_math::transform_point;
+use blam_tags::math::matrix_math::transform_vector;
 use crate::render::render_visibility::instance_sphere;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
@@ -2016,8 +2016,8 @@ pub mod tests {
     use crate::rasterizer::rasterizer_states::BlendKey;
     use crate::rasterizer::rasterizer_states::CullKey;
     use crate::rasterizer::ShaderId;
-    use blam_sim::math::bounds::Aabb;
-    use blam_sim::math::bounds::scale_translation;
+    use blam_tags::math::real_math::Aabb;
+    use blam_tags::math::matrix_math::scale_translation;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use crate::render::render_instance::Instance;
     use crate::render::render_instance::InstanceLighting;
@@ -2587,8 +2587,8 @@ mod gpu_gates {
     use crate::rasterizer::TextureKind;
     use crate::rasterizer::read_back_rgba8;
     use crate::rasterizer::with_error_scope;
-    use blam_sim::math::bounds::Aabb;
-    use blam_sim::math::bounds::scale_translation;
+    use blam_tags::math::real_math::Aabb;
+    use blam_tags::math::matrix_math::scale_translation;
     use crate::render::render_visibility::cull;
     use crate::render_methods::render_method_submit::MaterialEntry;
     use crate::render_methods::render_method_submit::MaterialPasses;
@@ -3894,11 +3894,11 @@ use crate::cache::texture_cache::TextureKey;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::ShaderId;
 #[cfg(test)]
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 #[cfg(test)]
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 #[cfg(test)]
-use blam_sim::math::bounds::cross;
+use blam_tags::math::real_math::cross;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
 use crate::render::render_mesh::VertexAttribute;
@@ -4461,7 +4461,7 @@ mod tests_halo3 {
         // Without its record the structure part sorts from its mesh centre
         // (5): the record is what put it first.
         scene.meshes[0].desc.parts[0].sort = None;
-        scene.instances[1].transform = blam_sim::math::bounds::translation([20.0, 0.0, 0.0]);
+        scene.instances[1].transform = blam_tags::math::matrix_math::translation([20.0, 0.0, 0.0]);
         let plan = plan_frame(&frame, &scene, &vis, &v, &TargetFormats::scene(&frame));
         let order: Vec<u32> = plan.stages[0].batches.iter().map(|b| b.mesh.0).collect();
         assert_eq!(order, vec![1, 0]);
@@ -4839,8 +4839,8 @@ pub mod gpu_test {
     use crate::rasterizer::rasterizer_states::ShaderId;
     use crate::rasterizer::rasterizer_readback::read_back_rgba8;
     use crate::rasterizer::rasterizer_errors::with_error_scope;
-    use blam_sim::math::bounds::Aabb;
-    use blam_sim::math::bounds::translation;
+    use blam_tags::math::real_math::Aabb;
+    use blam_tags::math::matrix_math::translation;
     use crate::render::render_visibility::cull;
     use crate::render_methods::render_method_submit::MaterialTexture;
     use crate::render::render_instance::DrawableTags;

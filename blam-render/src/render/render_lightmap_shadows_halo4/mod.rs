@@ -74,7 +74,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::render::render_objects_static_lighting_halo4::{Halo4ObjectLight, ShadowType, halo4_shadow_type};
-use blam_sim::render::render_lightmap_shadows_halo4::{FADE, SHADOW_SIDE, VSM, caster_view, knockout, shadow_direction, shadow_reach, normalize};
+use blam_sim::render::render_lightmap_shadows_halo4::{FADE, SHADOW_SIDE, VSM, caster_view, knockout, shadow_direction, shadow_reach};
+use blam_tags::math::real_math::unit_above;
 
 use crate::render_methods::render_method_submit::NORMAL_TARGET;
 use crate::render::views::render_player_view_halo4::SHADOW_MASK_TARGET;
@@ -99,10 +100,10 @@ use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::SphereTest;
-use blam_sim::math::bounds::sphere_test;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::SphereTest;
+use blam_tags::math::real_math::sphere_test;
 use crate::render::render_picking::Picked;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -136,8 +137,8 @@ use crate::render::render_stages::StageKind;
 use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetDesc;
 use crate::render::render_stages::TargetSet;
-use blam_sim::math::real_math::cross;
-use blam_sim::math::real_math::dot;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
 
 
 /// The object view's self shadow (Baboon's `object_shadow`): its own
@@ -778,7 +779,7 @@ pub fn h4_object_shadows_layer(
         let mut caster = H4Caster {
             object: index as u32,
             blob,
-            direction: normalize(direction).unwrap_or([0.0, 0.0, -1.0]),
+            direction: unit_above(direction, 1e-6).unwrap_or([0.0, 0.0, -1.0]),
             knockout: light.map_or(0.0, knockout),
             sphere: BoundingSphere { center, radius },
             view,
@@ -853,7 +854,7 @@ mod tests {
             variant: String::new(),
             permutations: Vec::new(),
             change_colors: [[1.0; 3]; 4],
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             sphere: BoundingSphere { center: [at, 0.0, 0.0], radius: 1.0 },
             parent: None,
             root,
@@ -872,7 +873,7 @@ mod tests {
         for k in 0..2u32 {
             scene.instances.push(Instance {
                 mesh: MeshId(0),
-                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                 lighting: InstanceLighting::None,
                 cubemap: None,
                 fade: FadeRange::default(),

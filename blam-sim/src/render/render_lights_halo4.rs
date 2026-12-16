@@ -5,16 +5,12 @@
 //! half; the generate pass, the Poisson constants and the layer are
 //! blam-render's `render::render_lights_halo4::shadows`).
 
-use crate::math::bounds::Plane;
-use crate::math::real_math::{cross, dot};
+use blam_tags::math::real_math::Plane;
+use blam_tags::math::real_math::{cross, dot};
 use crate::render::render_view::{DepthConvention, Mat4, View};
 use crate::structures::structure_lighting_info_halo4::Halo4DynamicLight;
 use crate::tag_files::tag_loader::TagLoader;
-
-fn normalize(v: [f32; 3]) -> Option<[f32; 3]> {
-    let l = dot(v, v).sqrt();
-    (l > 1e-6).then(|| v.map(|c| c / l))
-}
+use blam_tags::math::real_math::unit_above;
 
 /// The light's reach (the render geometry's +124): the attenuation end of an
 /// artistic light, else `ComputePhysicalRadius`'s `√(max |c| / π)`.
@@ -45,9 +41,9 @@ impl H4ShadowFrame {
     /// `gobo_aspect` the render geometry's +108 ([`gobo_aspect`]). `None`
     /// for a degenerate frame (no forward, up along it, no reach).
     pub fn of(light: &Halo4DynamicLight, gobo_aspect: f32, resolution: u32) -> Option<Self> {
-        let forward = normalize(light.forward)?;
-        let x = normalize(cross(forward, light.up))?;
-        let y = normalize(cross(x, forward))?;
+        let forward = unit_above(light.forward, 1e-6)?;
+        let x = unit_above(cross(forward, light.up), 1e-6)?;
+        let y = unit_above(cross(x, forward), 1e-6)?;
         let z = forward.map(|c| -c);
         // The geometry's direction (+84, the forward) in view space.
         let (dx, dy, dz) = (dot(x, forward), dot(y, forward), dot(z, forward));

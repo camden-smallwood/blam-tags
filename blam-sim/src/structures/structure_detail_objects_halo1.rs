@@ -11,6 +11,7 @@
 //! instances and counts all are.
 
 use blam_tags::TagStruct;
+use blam_tags::math::color_math::rgb_colors_interpolate_halo1_sapien;
 use super::detail_object_definitions_halo1::DetailType;
 use crate::models::render_models::{Overflow, VertexBase, expand_preview_bounds_local};
 use crate::models::models::LoadedRenderModel;
@@ -185,7 +186,7 @@ pub fn detail_object_color(
     light: f32,
 ) -> [f32; 3] {
     let mixed = if kind.hsv {
-        hsv_mix(kind.colors, along, kind.more_colors)
+        rgb_colors_interpolate_halo1_sapien(kind.colors, along, kind.more_colors)
     } else {
         std::array::from_fn(|channel| {
             kind.colors[0][channel] + (kind.colors[1][channel] - kind.colors[0][channel]) * along
@@ -200,57 +201,6 @@ pub fn detail_object_color(
         (base * tint).clamp(0.0, 1.0)
     });
     rgb565(color)
-}
-
-/// `sub_578670` in HSV: the hue the short way round the wheel, or with
-/// `...more colors` the long way.
-fn hsv_mix(colors: [[f32; 3]; 2], along: f32, more_colors: bool) -> [f32; 3] {
-    let [mut first, mut second] = colors.map(to_hsv);
-    if ((first[0] - second[0]).abs() > 0.5) != more_colors {
-        if first[0] < second[0] {
-            first[0] += 1.0;
-        } else {
-            second[0] += 1.0;
-        }
-    }
-    let mut mixed: [f32; 3] =
-        std::array::from_fn(|at| first[at] + (second[at] - first[at]) * along);
-    if mixed[0] > 1.0 {
-        mixed[0] -= 1.0;
-    }
-    from_hsv(mixed)
-}
-
-fn to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
-    let most = r.max(g).max(b);
-    let least = r.min(g).min(b);
-    let span = most - least;
-    let hue = if span <= 0.0 {
-        0.0
-    } else if most == r {
-        ((g - b) / span).rem_euclid(6.0) / 6.0
-    } else if most == g {
-        ((b - r) / span + 2.0) / 6.0
-    } else {
-        ((r - g) / span + 4.0) / 6.0
-    };
-    [hue, if most > 0.0 { span / most } else { 0.0 }, most]
-}
-
-fn from_hsv([hue, saturation, value]: [f32; 3]) -> [f32; 3] {
-    let sixth = (hue * 6.0).rem_euclid(6.0);
-    let chroma = value * saturation;
-    let x = chroma * (1.0 - ((sixth % 2.0) - 1.0).abs());
-    let [r, g, b] = match sixth as u32 {
-        0 => [chroma, x, 0.0],
-        1 => [x, chroma, 0.0],
-        2 => [0.0, chroma, x],
-        3 => [0.0, x, chroma],
-        4 => [x, 0.0, chroma],
-        _ => [chroma, 0.0, x],
-    };
-    let least = value - chroma;
-    [r + least, g + least, b + least]
 }
 
 /// A colour kept in RGB565 as Sapien packs it (each channel cut to its
@@ -411,12 +361,12 @@ mod tests {
     #[test]
     fn hsv_takes_the_way_round_the_flag_names() {
         let colors = [[1.0, 0.0, 0.0], [1.0, 0.0, 1.0]];
-        let short = hsv_mix(colors, 0.5, false);
+        let short = rgb_colors_interpolate_halo1_sapien(colors, 0.5, false);
         assert!(
             short[1] < 0.01 && short[0] > 0.9 && short[2] > 0.4,
             "{short:?}"
         );
-        let long = hsv_mix(colors, 0.5, true);
+        let long = rgb_colors_interpolate_halo1_sapien(colors, 0.5, true);
         assert!(long[1] > 0.9, "the long way crosses green: {long:?}");
     }
 

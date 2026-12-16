@@ -9,9 +9,9 @@ use blam_tags::{NodeTransform, OverlayDelta, Pose, Skeleton, TagFile, TagStruct}
 
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::minus;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus;
 use crate::math::function_definitions::tag_function_at;
 
 /// The weights' `EPS`.

@@ -9,7 +9,7 @@ use blam_sim::effects::tracer_properties_halo4::{RANDOM_U_OFFSET, RANDOM_V_OFFSE
 use blam_sim::effects::tracers_halo4::{
     H4TracerAt, H4TracerDefinition, H4TracerField, ProfileState, TracerFrame, TracerPath, percentile_step, profile_count,
 };
-use blam_sim::math::real_math::length;
+use blam_tags::math::real_math::length;
 use blam_sim::objects::object_functions::FunctionValues;
 use blam_sim::tag_files::extension::Extension;
 use crate::gpu_particle::common_gpu::{pack_argb8, pack_half2, pack_ushort2n};

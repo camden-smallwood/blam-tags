@@ -179,15 +179,14 @@ pub fn scaled_sphere(
     root_skinning: Option<[[f32; 4]; 3]>,
     scaled_skinning: Option<[[f32; 4]; 3]>,
 ) -> ([f32; 3], f32) {
-    use blam_sim::math::real_math::IDENTITY;
-    use blam_sim::math::real_math::place_of;
-    use blam_sim::math::real_math::rigid_inverse;
-    use blam_tags::math::Matrix4;
+    use blam_tags::math::matrix_math::place_of;
+    use blam_tags::math::matrix_math::rigid_inverse;
+    use blam_tags::math::matrix_math::Matrix4;
     let rows = |rows: [[f32; 4]; 3]| Matrix4 {
         m: [rows[0], rows[1], rows[2], [0.0, 0.0, 0.0, 1.0]],
     };
     // Node 0's world matrix is its skinning matrix times its bind pose.
-    let bind = root_inverse_bind.map_or(IDENTITY, |inverse| rigid_inverse(&rows(inverse)));
+    let bind = root_inverse_bind.map_or(Matrix4::IDENTITY, |inverse| rigid_inverse(&rows(inverse)));
     let world = root_skinning.map_or(bind, |skinning| rows(skinning) * bind);
     let point = Matrix4 {
         m: [

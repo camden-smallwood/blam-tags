@@ -26,10 +26,11 @@
 //! X / M reads) are what is ported.
 
 use blam_tags::TagFile;
+use blam_tags::math::floating_point_tools::f32_to_half;
 use blam_tags::bitmap::Bitmap;
 
 use crate::geometry::geometry_sampling::StoredTexels;
-use blam_tags::math::half_to_f32;
+use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::geometry::lightprobe_definitions::{DualVmfProbe, StoredProbe};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, PerVertexBlock, PerVertexEncoding};
@@ -108,10 +109,7 @@ pub fn construct_analytical_light_from_dualvmf(t: &VmfTerms, light_direction: [f
     let s = (s0 + s1).max(1e-5);
     let a = (light_colour[0] + light_colour[1] + light_colour[2]) * m;
     let k = if s + a <= 1e-4 { m } else { (a / (s + a)).min(m) };
-    let normalize = |v: [f32; 3]| {
-        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if l > 0.0 { v.map(|c| c / l) } else { v }
-    };
+    use blam_tags::math::real_math::unit_or_unchanged as normalize;
     let vmf_dir = normalize([0, 1, 2].map(|c| t[0][c] * s0 / s + t[2][c] * s1 / s));
     let vmf_colour = [0, 1, 2].map(|c| t[1][c] * s0 / s + t[3][c] * s1 / s);
     let dir = normalize([0, 1, 2].map(|c| vmf_dir[c] * (1.0 - k) + light_direction[c] * k));
@@ -120,38 +118,6 @@ pub fn construct_analytical_light_from_dualvmf(t: &VmfTerms, light_direction: [f
 }
 
 // ---------------------------------------------------------------- per vertex
-
-/// `real_to_half` with round to nearest even, for the run-time record's
-/// `hdr scale` (tool stores the half, the renderer reads it back).
-pub fn f32_to_half(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x7F_FFFF;
-    if exp == 0xFF {
-        return sign | 0x7C00 | if mant != 0 { 0x200 } else { 0 };
-    }
-    let e = exp - 127 + 15;
-    if e >= 0x1F {
-        return sign | 0x7C00;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        let m = mant | 0x80_0000;
-        let shift = (14 - e) as u32;
-        let half = m >> shift;
-        let rem = m & ((1 << shift) - 1);
-        let mid = 1 << (shift - 1);
-        let round = u32::from(rem > mid || (rem == mid && half & 1 == 1));
-        return sign | (half + round) as u16;
-    }
-    let half = ((e as u32) << 10) | (mant >> 13);
-    let rem = mant & 0x1FFF;
-    let round = u32::from(rem > 0x1000 || (rem == 0x1000 && half & 1 == 1));
-    sign | (half + round) as u16
-}
 
 /// One `converted lightprobe` (9 shorts) packed as tool packs it (faux
 /// `scenario_lightmap_definitions.cpp:110-121`): the dword

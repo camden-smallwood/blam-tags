@@ -6,6 +6,7 @@
 //! `gl/texture.rs:142-173`). Textures therefore share sampler objects by
 //! state: two states that make the same wgpu sampler get the same `Arc`.
 
+use blam_tags::math::color_math::luma_601;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -125,7 +126,7 @@ fn lod_clamps(lod: [Option<u8>; 2]) -> (f32, f32) {
 fn border_color(rgba: [f32; 4]) -> wgpu::SamplerBorderColor {
     if rgba[3] < 0.5 {
         wgpu::SamplerBorderColor::TransparentBlack
-    } else if rgba[0] * 0.299 + rgba[1] * 0.587 + rgba[2] * 0.114 >= 0.5 {
+    } else if luma_601([rgba[0], rgba[1], rgba[2]]) >= 0.5 {
         wgpu::SamplerBorderColor::OpaqueWhite
     } else {
         wgpu::SamplerBorderColor::OpaqueBlack

@@ -53,9 +53,10 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::minus as sub;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus as sub;
+use blam_tags::math::real_math::unit_above_or_unchanged;
 
 /// One baked runtime decal (16 bytes in the sbsp).
 #[derive(Debug, Clone, PartialEq)]
@@ -239,11 +240,6 @@ pub struct Halo2DecalMesh {
     pub triangles: Vec<[u16; 3]>,
     /// Collision surfaces the flood clipped.
     pub surfaces: usize,
-}
-
-fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let l = dot(v, v).sqrt();
-    if l > 1e-6 { v.map(|c| c / l) } else { v }
 }
 
 fn xyz(p: RealPoint3d) -> [f32; 3] {
@@ -448,10 +444,10 @@ fn decal_chain_on(
         let projected = sub(local_dir, normal.map(|c| c * dot(local_dir, normal)));
         let aligned = def.no_random_rotation && dot(local_dir, normal) < 0.0 && dot(projected, projected) > 1e-8;
         let reference = if normal[2].abs() < 0.99 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-        let base_u = normalize(cross(reference, normal));
+        let base_u = unit_above_or_unchanged(cross(reference, normal), 1e-6);
         let base_v = cross(normal, base_u);
         let (u, w) = if aligned {
-            let u = normalize(projected);
+            let u = unit_above_or_unchanged(projected, 1e-6);
             (u, cross(normal, u))
         } else {
             let a = rng.real() * std::f32::consts::TAU;
@@ -725,8 +721,8 @@ pub fn place_effect_decals(level: &Level, definitions: &HashMap<String, Halo2Dec
     for (born, at, pass) in passes {
         let H2DecalPartAt { part, transform, rows, scale } = &parts[at];
         let (position, forward) = crate::render::render_view::posed_on(part.node, part.position, part.forward, *rows);
-        let origin = crate::math::bounds::transform_point(transform, position);
-        let forward = crate::math::bounds::normalize(crate::math::bounds::transform_vector(transform, forward));
+        let origin = blam_tags::math::matrix_math::transform_point(transform, position);
+        let forward = blam_tags::math::real_math::unit_or_unchanged(blam_tags::math::matrix_math::transform_vector(transform, forward));
         let Some(roll) = part.roll(pass, *scale, forward) else { continue };
         let request = Halo2EffectDecalRequest {
             definition: TagRef { group: "decal".to_owned(), path: part.decal.clone() },

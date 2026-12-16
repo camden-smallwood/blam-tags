@@ -274,7 +274,7 @@ pub fn light_stages(rig: &Halo3LightingRig, instance_base: u32, frame: &RigFrame
 mod tests {
     use blam_sim::objects::lights::*;
     use blam_sim::render::render_lights::*;
-    use blam_sim::math::bounds::*;
+    use blam_tags::math::real_math::*;
     use blam_sim::camera::flying_camera::FlyingCamera;
     use blam_tags::math::RealPoint3d;
 

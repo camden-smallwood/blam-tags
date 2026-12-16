@@ -1,8 +1,8 @@
 //! Halo CE's lens flares: what `attachments_new` hangs on an object as a
 //! `light`, and the sprites `rasterizer_lens_flares_draw` makes of one.
 
-use crate::math::color_math::rgb_colors_interpolate;
-use crate::math::color_math::RgbInterpolation;
+use blam_tags::math::color_math::rgb_colors_interpolate;
+use blam_tags::math::color_math::RgbInterpolation;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::function_slot_of;
 use crate::tag_files::tag_fields::has_flag;
@@ -15,10 +15,10 @@ use crate::render::render_view::posed_on;
 use crate::math::periodic_functions_halo1::periodic_evaluate;
 use crate::math::function_definitions_halo1::transition_evaluate;
 use crate::tag_files::tag_fields::argb;
-use crate::math::real_math::UNSET;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::lerp;
+use blam_tags::math::real_math::UNSET;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::lerp;
 
 pub mod light;
 pub use light::*;

@@ -751,7 +751,7 @@ fn append_instances_to_model(
         };
         let scale = placement.scale;
         let axes = [placement.forward, placement.left, placement.up].map(vector3_to_array);
-        let turned = |vector: [f32; 3]| crate::math::real_math::basis_apply(&axes, vector);
+        let turned = |vector: [f32; 3]| blam_tags::math::real_math::basis_apply(&axes, vector);
         let direction = |vector: [f32; 3]| turned(vector).map(|value| value * scale.signum());
         let origin = point3_to_array(placement.position);
         // Each vertex the triangles name is added once, numbered from 0 in
@@ -931,7 +931,7 @@ pub fn skeleton_nodes(
         .zip(&world)
         .map(|(node, (world_rot, world_trans))| {
             let bind_world =
-                blam_tags::math::Matrix4::from_loc_rot_scale(*world_trans, *world_rot, 1.0);
+                blam_tags::math::matrix_math::Matrix4::from_loc_rot_scale(*world_trans, *world_rot, 1.0);
             let inverse = bind_world.inverse();
             RenderModelPreviewNode {
                 name: node.name.clone(),

@@ -316,7 +316,7 @@ fn level_mesh(
 // light by `static_sh`. The client (`sub_1404019F0`) clamps the gray to 0..1.
 
 use crate::tag_files::tag_fields::elements;
-use crate::math::real_math::rows_product;
+use blam_tags::math::matrix_math::rows_product;
 use blam_tags::RenderModel;
 
 /// The most any vertex carries: quadratic's nine.

@@ -54,7 +54,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_sim::geometry::geometry_sampling::quaternion_basis;
+use blam_tags::math::matrix_math::quaternion_basis;
 use blam_sim::physics::collision_bsp::CollisionTestFlags;
 use blam_sim::physics::collisions::LeafLocator;
 use blam_sim::scenario::scenario_zone_state::Level;
@@ -71,8 +71,8 @@ use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::DepthBiasKey;
 use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::rasterizer::rasterizer_states::PassState;
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_sim::visibility::visibility_collection::DistanceFade;
 use crate::render::render_picking::Picked;
 use crate::render::render_instance::DrawableTags;

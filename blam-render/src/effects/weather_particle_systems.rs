@@ -16,7 +16,7 @@ use blam_sim::effects::effects::marker_name;
 use blam_sim::tag_files::tag_loader::TagLoader;
 #[cfg(test)]
 use blam_sim::render::render_view::View;
-use blam_sim::math::bounds::translation;
+use blam_tags::math::matrix_math::translation;
 use crate::render::render_scene::Scene;
 use blam_sim::effects::particles::read_particles;
 #[cfg(test)]
@@ -39,7 +39,7 @@ pub use blam_sim::objects::object_definitions::stand_in_object;
 pub fn weather_shelter_from_scene(scene: &Scene) -> WeatherShelter {
     use crate::render::render_structure::mesh_vertex_position;
     use crate::render::render_instance::DrawableTags;
-    use blam_sim::math::bounds::transform_point;
+    use blam_tags::math::matrix_math::transform_point;
     use crate::render::render_mesh::PartKind;
     let mut triangles = Vec::new();
     for instance in &scene.instances {

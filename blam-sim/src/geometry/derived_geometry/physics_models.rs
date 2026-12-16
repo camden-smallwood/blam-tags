@@ -2,9 +2,9 @@
 
 use crate::models::render_models::SKINNING_NODE_LIMIT;
 use crate::models::models::LoadedRenderModel;
-use crate::math::real_math::cross;
-use crate::math::real_math::length;
-use crate::math::real_math::minus;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::length;
+use blam_tags::math::real_math::minus;
 use blam_tags::jms::physics_jms_for_game;
 use crate::models::models::{BatchOutline, RenderModelLayer, RenderModelBatch, RenderModelMaterial, RenderModelVertex};
 use blam_tags::TagFile;

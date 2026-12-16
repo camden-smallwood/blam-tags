@@ -72,7 +72,8 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::real_math::unit_above_or_unchanged;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
@@ -101,7 +102,7 @@ use crate::render::render_stages::StageKind;
 use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
-use blam_sim::math::real_math::cross;
+use blam_tags::math::real_math::cross;
 pub(crate) use crate::render::render_lightmap_shadows::position_layout;
 pub(crate) use crate::render::render_lightmap_shadows::CASTS as RERENDER_SHADOW_TAGS;
 
@@ -150,11 +151,6 @@ pub struct ReachLightCounts {
     pub bake_only: usize,
     /// Screen-space lights with no definition or no colour.
     pub dark: usize,
-}
-
-fn normalize(a: [f32; 3]) -> [f32; 3] {
-    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    if l > 1e-6 { a.map(|v| v / l) } else { a }
 }
 
 /// The cone a definition gives (spot and circle only).
@@ -233,9 +229,9 @@ fn screen_light(light: &MaxLight, info: &blam_sim::structures::structure_lightin
     if color.iter().map(|c| c.abs()).sum::<f32>() <= 1e-4 {
         return None;
     }
-    let forward = normalize([light.forward.i, light.forward.j, light.forward.k]);
-    let up = normalize([light.up.i, light.up.j, light.up.k]);
-    let left = normalize(cross(up, forward));
+    let forward = unit_above_or_unchanged([light.forward.i, light.forward.j, light.forward.k], 1e-6);
+    let up = unit_above_or_unchanged([light.up.i, light.up.j, light.up.k], 1e-6);
+    let left = unit_above_or_unchanged(cross(up, forward), 1e-6);
     let far = definition.far_attenuation_bounds;
     let [cutoff, ratio, power] = light_cone(definition.light_type, definition.shape, definition.hotspot_size, definition.hotspot_cutoff_size, definition.hotspot_falloff_speed);
     let span = far.upper - far.lower;
@@ -570,7 +566,7 @@ impl ReachLights {
             scene.meshes.push(MeshEntry { desc: screen_triangle(MaterialId((scene.materials.len() - 1) as u32)) });
             scene.instances.push(Instance {
                 mesh: MeshId((scene.meshes.len() - 1) as u32),
-                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                 lighting: InstanceLighting::None,
                 cubemap: None,
                 fade: FadeRange::default(),
@@ -687,8 +683,8 @@ pub fn reach_simple_lights(assembly: &ReachLevelAssembly, kind: MaxLightKind) ->
                 bsp: light.bsp,
                 instance: light.instance,
                 position: [light.origin.x, light.origin.y, light.origin.z],
-                forward: normalize([light.forward.i, light.forward.j, light.forward.k]),
-                up: normalize([light.up.i, light.up.j, light.up.k]),
+                forward: unit_above_or_unchanged([light.forward.i, light.forward.j, light.forward.k], 1e-6),
+                up: unit_above_or_unchanged([light.up.i, light.up.j, light.up.k], 1e-6),
                 color,
                 cone: inline_cone(inline.cone, inline.falloff),
                 far: [inline.range.lower, inline.range.upper],

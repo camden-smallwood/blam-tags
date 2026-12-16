@@ -39,6 +39,7 @@ use crate::structures::structures::{
     StructureBspModel, structure_bsp_read, tag_ref_field,
 };
 use crate::tag_files::{BackendTags, TagRef};
+use blam_tags::math::real_math::basis_apply;
 
 /// A merge stops appending a prefab's meshes once the level would hold this
 /// many (`Prefab: Skipping %s's %d meshes, we already have %d/%d.`).
@@ -211,16 +212,9 @@ pub fn matrix_identity() -> RealMatrix4x3 {
     }
 }
 
-/// `m`'s rotation applied to `v` (columns forward, left, up).
-fn rotate(m: &RealMatrix4x3, v: [f32; 3]) -> [f32; 3] {
-    let col = |c: &RealVector3d| [c.i, c.j, c.k];
-    let (f, l, u) = (col(&m.forward), col(&m.left), col(&m.up));
-    [0, 1, 2].map(|k| f[k] * v[0] + l[k] * v[1] + u[k] * v[2])
-}
-
 /// `matrix4x3_transform_point`: scale · (rotation · p) + position.
 pub fn matrix_transform_point(m: &RealMatrix4x3, p: RealPoint3d) -> RealPoint3d {
-    let r = rotate(m, [p.x, p.y, p.z]);
+    let r = basis_apply(&[m.forward.to_array(), m.left.to_array(), m.up.to_array()], [p.x, p.y, p.z]);
     RealPoint3d { x: m.scale * r[0] + m.position.x, y: m.scale * r[1] + m.position.y, z: m.scale * r[2] + m.position.z }
 }
 
@@ -229,9 +223,9 @@ pub fn matrix_multiply(a: &RealMatrix4x3, b: &RealMatrix4x3) -> RealMatrix4x3 {
     let v = |r: [f32; 3]| RealVector3d { i: r[0], j: r[1], k: r[2] };
     RealMatrix4x3 {
         scale: a.scale * b.scale,
-        forward: v(rotate(a, [b.forward.i, b.forward.j, b.forward.k])),
-        left: v(rotate(a, [b.left.i, b.left.j, b.left.k])),
-        up: v(rotate(a, [b.up.i, b.up.j, b.up.k])),
+        forward: v(basis_apply(&[a.forward.to_array(), a.left.to_array(), a.up.to_array()], [b.forward.i, b.forward.j, b.forward.k])),
+        left: v(basis_apply(&[a.forward.to_array(), a.left.to_array(), a.up.to_array()], [b.left.i, b.left.j, b.left.k])),
+        up: v(basis_apply(&[a.forward.to_array(), a.left.to_array(), a.up.to_array()], [b.up.i, b.up.j, b.up.k])),
         position: matrix_transform_point(a, b.position),
     }
 }

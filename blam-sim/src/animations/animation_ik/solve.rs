@@ -6,19 +6,20 @@ use std::sync::Arc;
 
 use blam_tags::TagFile;
 use blam_tags::animation::AnimationGroup;
-use blam_tags::math::{Matrix4, RealPoint3d};
+use blam_tags::math::matrix_math::Matrix4;
+use blam_tags::math::RealPoint3d;
 
 use crate::models::render_model_markers::RenderModelPreviewNode;
-use crate::math::real_math::axis_of;
-use crate::math::real_math::matrix_of;
-use crate::math::real_math::place_of;
-use crate::math::real_math::rigid_inverse;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::minus;
-use crate::math::real_math::plus;
-use crate::math::real_math::scaled;
-use crate::math::real_math::unit_by_reciprocal;
+use blam_tags::math::matrix_math::axis_of;
+use blam_tags::math::matrix_math::matrix_of;
+use blam_tags::math::matrix_math::place_of;
+use blam_tags::math::matrix_math::rigid_inverse;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus;
+use blam_tags::math::real_math::plus;
+use blam_tags::math::real_math::scaled;
+use blam_tags::math::real_math::unit_by_reciprocal;
 
 /// What a clip solves after its sampled pose and the held weapon's IK, read
 /// from its graph by a game's reader: Halo 4's IK sets, Reach's IK chains.
@@ -357,6 +358,7 @@ pub fn read_pose_solvers(
 
 #[cfg(test)]
 mod tests {
+    use blam_tags::math::real_math::distance;
     use crate::animations::animation_ik::solve::*;
     use blam_tags::math::RealQuaternion;
 
@@ -387,11 +389,6 @@ mod tests {
 
     fn at(place: [f32; 3]) -> Matrix4 {
         matrix_of([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], place)
-    }
-
-    fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-        let gap = minus(a, b);
-        dot(gap, gap).sqrt()
     }
 
     /// A root, a shoulder, an upper arm and forearm of 1 each along x, a

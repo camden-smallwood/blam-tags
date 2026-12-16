@@ -245,11 +245,8 @@ pub fn widescreen(size: [u32; 2]) -> bool {
 pub fn water_transform(water: &Halo2Water, camera: &WaterCamera) -> [f32; 12] {
     let d = (camera.position[2] - water.height).abs().max(1e-4);
     let up = [0.0, 0.0, 1.0f32];
-    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let normalize = |v: [f32; 3]| {
-        let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if (length - 0.0).abs() >= 1e-4 { v.map(|c| c / length) } else { v }
-    };
+    use blam_tags::math::real_math::cross;
+    use blam_tags::math::real_math::checked_unit_or_unchanged as normalize;
     let left = normalize(cross(up, camera.forward));
     let forward = normalize(cross(left, up));
     let fov = if water.fov == 0.0 { 1.0 } else { water.fov };

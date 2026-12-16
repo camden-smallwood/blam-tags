@@ -31,7 +31,7 @@ use crate::render::render_objects::Halo3LevelObjects;
 use crate::render::render_picking::PickHit;
 use crate::render::render_structure::LevelScene;
 use crate::render::render_picking::Picked as PickKind;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
