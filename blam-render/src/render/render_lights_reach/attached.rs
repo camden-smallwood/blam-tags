@@ -134,7 +134,7 @@ pub fn cheap_screen_light(lit: &ReachLitLight, near_fading: f32) -> ReachScreenL
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
     
@@ -192,7 +192,7 @@ pub mod tests {
         zone_set: Option<&str>,
         options: &blam_sim::objects::object_placement::CreationOptions,
     ) -> Option<(Halo3LevelObjects, TagSource)> {
-        use blam_sim::objects::object_placement::halo3_level_objects;
+        use crate::render::render_objects::halo3_level_objects;
         use blam_sim::objects::object_placement::Halo3ObjectInputs;
         use blam_sim::scenario::scenario_zone_sets::BspSelection;
         use blam_sim::scenario::scenario_zone_state::level_load;

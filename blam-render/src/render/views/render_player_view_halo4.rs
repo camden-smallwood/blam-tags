@@ -56,7 +56,10 @@ use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::BitmapSource;
 use crate::rasterizer::{DEPTH_CLEAR, SamplerState};
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_scene::{DrawableTags, EntryName, Instance, VisibleSet};
+use crate::render::render_instance::DrawableTags;
+use crate::render_methods::render_method_submit::EntryName;
+use crate::render::render_scene::Instance;
+use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::TargetRef;
 use crate::render::{ClearValues, DrawOrder, FrameDesc, PassFilter, Select, StageDesc, StageKind, StageView, TargetDesc, TargetSet};
 
@@ -755,14 +758,14 @@ mod tests {
             exposure: Arc::new(H4Exposure::new(2.0, 1.0)),
         };
         let instance = |pick: u32, cluster| Instance {
-            mesh: crate::render::render_scene::MeshId(0),
+            mesh: crate::render::render_mesh::MeshId(0),
             transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
-            lighting: crate::render::render_scene::InstanceLighting::None,
+            lighting: crate::render::render_instance::InstanceLighting::None,
             cubemap: None,
             fade: Default::default(),
             cluster,
             tags: DrawableTags::INSTANCE,
-            pick: crate::render::render_scene::PickId(pick),
+            pick: crate::render::render_instance::PickId(pick),
         };
         let view = View::default();
         let lit = instance(0, Some((0, 0)));
@@ -812,14 +815,14 @@ mod tests {
         let sun = Halo4AnalyticLight { vector: [0.0, 0.0, 1.0], colour: [1.0; 3], is_sun: true, index: 0xFFFF };
         let level = H4LevelLighting { bsps: HashMap::new(), instances: vec![None], sharpen_falloff: None, analytic: vec![Some(sun)], exposure: Arc::new(exposure) };
         let instance = Instance {
-            mesh: crate::render::render_scene::MeshId(0),
+            mesh: crate::render::render_mesh::MeshId(0),
             transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
-            lighting: crate::render::render_scene::InstanceLighting::None,
+            lighting: crate::render::render_instance::InstanceLighting::None,
             cubemap: None,
             fade: Default::default(),
             cluster: None,
             tags: DrawableTags::INSTANCE,
-            pick: crate::render::render_scene::PickId(0),
+            pick: crate::render::render_instance::PickId(0),
         };
         assert_eq!(level.global("ps_boolean_using_analytic_light", &View::default(), Some(&instance)), Some(Gen3Value::Integer(0)));
     }
@@ -976,7 +979,7 @@ use blam_sim::tag_files::tag_fields::elements;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::effects::screen_effect::Gen3ScreenSettings;
 use blam_sim::render::render_blend::Gen3Blend;
-use blam_sim::render_methods::render_method_types::Gen3Material;
+use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render::camera_fx_settings_halo4::read_h4_color_grading;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_material;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_water_material;
@@ -1074,7 +1077,7 @@ use crate::render::render_objects_halo4::level_object_change_colors;
 use crate::render::render_objects_halo4::level_object_lights;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Vertex;
-use blam_sim::objects::object_placement::halo3_level_objects;
+use crate::render::render_objects::halo3_level_objects;
 use crate::render::render_objects::halo3_place_object_meshes;
 use blam_sim::objects::object_placement::Halo3ObjectInputs;
 use blam_sim::objects::object_definitions::{Halo3ObjectModel, halo3_object_definition};
@@ -1711,7 +1714,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         // Devices at their position (built into their meshes), and the gear
         // machines turning on the clock (`halo3::device_animation`).
         let device_animations: crate::render::render_objects::DeviceAnimations =
-            blam_sim::devices::devices::halo3_device_poses(&tag_source, &provider, &mut objects, &mut notes).into();
+            crate::render::render_objects::halo3_device_poses(&tag_source, &provider, &mut objects, &mut notes).into();
         let (attached, turning, attached_counts) = blam_sim::objects::object_lights_halo4::h4_attached_lights(&objects, &tag_source, &device_animations);
         turning_lights = turning;
         notes.push(format!("attached lights: {}", attached_counts.summary()));
@@ -1869,7 +1872,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
                 &mut shaders,
                 &object_lighting,
                 // The level throttle's `object fade modifier` as tag_test uses it.
-                crate::effects::particle_system::level_throttle_real(&reader, &level.scenario.path, "object fade modifier").unwrap_or(1.0),
+                blam_sim::render::rasterizer_performance_throttles::level_throttle_real(&reader, &level.scenario.path, "object fade modifier").unwrap_or(1.0),
                 &mut notes,
             );
             name_layer(scene, OBJECT_IMPOSTER_LAYER, first_instance..scene.scene.instances.len() as u32, first_mesh);
@@ -2242,7 +2245,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         let lod = {
             use crate::structures::structure_instance_imposters_reach::HALO4_TAG_IO_FADE_MODIFIER;
             use crate::structures::structure_instance_imposters_reach::mcc_instance_lod_modifier;
-            let tag = crate::effects::particle_system::level_throttle_real(&reader, &level.scenario.path, "IO fade modifier");
+            let tag = blam_sim::render::rasterizer_performance_throttles::level_throttle_real(&reader, &level.scenario.path, "IO fade modifier");
             mcc_instance_lod_modifier(blam_sim::structures::structure_instance_imposters_reach::ImposterRules::Halo4, tag.unwrap_or(HALO4_TAG_IO_FADE_MODIFIER))
         };
         let faded = apply_instance_fades(&mut scene.scene, &scene.origins, level, &found, lod);
@@ -2318,7 +2321,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
     let grading = post
         .grading
         .as_deref()
-        .and_then(|path| crate::render_methods::read_gen3_bitmap(&reader, path, 0, blam_tags::bitmap::SamplerKind::Volume))
+        .and_then(|path| blam_sim::bitmaps::bitmap_images::read_gen3_bitmap(&reader, path, 0, blam_tags::bitmap::SamplerKind::Volume))
         .or_else(|| read_h4_color_grading(&reader))
         .map(|(image, ..)| image);
     let size = grading.as_deref().and_then(|image| match image {

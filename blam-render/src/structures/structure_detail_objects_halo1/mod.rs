@@ -193,7 +193,7 @@ mod tests {
 }
 
 use blam_sim::render::render_layers_dx9::Dx9Layer;
-use blam_sim::render_methods::material_resolve::slots::ResolvedMaterial;
+use crate::render_methods::render_method_submit::ResolvedMaterial;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use blam_sim::decorators::decorator_tag_definitions::DecoratorShader;
 use blam_tags::TagFile;

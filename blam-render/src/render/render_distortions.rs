@@ -590,7 +590,7 @@ mod tests {
         use crate::harness::device;
         use crate::harness::shot::shoot_into;
         use crate::render::render_debug_structure::DebugColour;
-        use crate::render::render::engine_point;
+        use blam_sim::structures::cluster_partitions::engine_point;
         use crate::render::render_visibility::visible_level;
         use crate::main::main_game::LevelRequest;
         use crate::main::main_game::load_level;

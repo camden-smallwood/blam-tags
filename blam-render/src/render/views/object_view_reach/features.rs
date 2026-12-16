@@ -1481,7 +1481,7 @@ mod gate {
     use blam_sim::models::model_features::paths::{GEN3_CHEAP_EMITTERS, GEN3_FLARES, GEN3_LIGHT_VOLUMES, GEN3_SCREEN_EFFECTS, GEN3_STRIPS};
     use blam_sim::tag_files::test_kits::kit_source;
     use crate::harness::object_shot::SHOT_SIZE;
-    use crate::harness::object_shot::Shot;
+    use crate::harness::shot::Shot;
     use crate::harness::object_shot::ShotOptions;
     use crate::harness::object_shot::shot_frame;
     use crate::harness::object_goldens::golden_pixels;

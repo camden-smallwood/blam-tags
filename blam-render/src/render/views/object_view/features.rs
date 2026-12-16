@@ -858,7 +858,7 @@ pub mod gate {
     use super::*;
     use blam_sim::tag_files::test_kits::kit_source;
     use crate::harness::object_shot::SHOT_SIZE;
-    use crate::harness::object_shot::Shot;
+    use crate::harness::shot::Shot;
     use crate::harness::object_shot::ShotOptions;
     use crate::harness::object_shot::shot_frame;
     use crate::harness::object_goldens::golden_pixels;

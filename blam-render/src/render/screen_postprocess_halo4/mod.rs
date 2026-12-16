@@ -54,7 +54,7 @@ pub use object_bloom::*;
 use std::sync::Arc;
 
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderStage, StageSource};
-use crate::render::render_scene::DrawableTags;
+use crate::render::render_instance::DrawableTags;
 use crate::render::render_stages::TargetRef;
 use crate::render::{PassFilter, Select, StageDesc, StageKind, TargetDesc, TargetSet};
 

@@ -1711,7 +1711,7 @@ pub(crate) mod tests {
         use super::*;
         #[cfg_attr(not(target_os = "macos"), allow(unused_imports, reason = "used only by the macOS-only tests"))]
         use crate::harness::object_shot::SHOT_SIZE;
-        use crate::harness::object_shot::Shot;
+        use crate::harness::shot::Shot;
         use crate::harness::object_shot::ShotOptions;
         use blam_tags::game::GameId;
 

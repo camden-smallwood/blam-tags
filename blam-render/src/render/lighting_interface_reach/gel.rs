@@ -38,7 +38,7 @@ impl ReachGel {
 /// (image 0, wrapped, trilinear), `skies[0]`'s scale, speed, direction
 /// (scale 1, speed 0, direction 0 without skies).
 pub fn reach_gel_load(source: &blam_tags::tag_file_backends::TagSource, scenario: &blam_tags::TagFile, warnings: &mut Vec<String>) -> Arc<ReachGel> {
-    use crate::render_methods::read_gen3_bitmap;
+    use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
     use blam_tags::bitmap::SamplerKind;
     let root = scenario.root();
     let mut out = ReachGel { scale: 1.0, ..ReachGel::default() };

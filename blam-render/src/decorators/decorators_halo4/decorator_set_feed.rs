@@ -50,7 +50,7 @@ use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 use blam_sim::decorators::decorator_tag_definitions::DecoratorSet;
 use crate::decorators::decorator_instances::InstanceLayout;
 use blam_sim::bitmaps::bitmap_images::Image;
-use blam_sim::models::models::ModelGpuFrame;
+use crate::render::render::ModelGpuFrame;
 use blam_sim::effects::screen_effect::Gen3ScreenSettings;
 use blam_sim::tag_files::tag_loader::TagLoader as TagReader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;

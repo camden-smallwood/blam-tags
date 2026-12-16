@@ -572,7 +572,7 @@ mod gate {
     use blam_sim::effects::screen_effect::Gen3ScreenSettings;
     use blam_sim::tag_files::test_kits::kit_source;
     use crate::harness::object_shot::SHOT_SIZE;
-    use crate::harness::object_shot::Shot;
+    use crate::harness::shot::Shot;
     use crate::harness::object_shot::ShotOptions;
     use crate::harness::object_shot::shot_frame;
     use crate::cache::cache_budget::Budget;

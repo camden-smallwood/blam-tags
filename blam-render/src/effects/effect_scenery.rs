@@ -46,7 +46,7 @@ use crate::render::render_transparents_halo1::sprite_records;
 use blam_sim::effects::particles::particle_ground;
 use blam_tags::game::GameId;
 use blam_tags::tag_file_backends::TagSource;
-pub use blam_sim::structures::structure_runtime_decals_halo1::CeLiveDecals;
+pub use crate::effects::decals_halo1::live::CeLiveDecals;
 use crate::effects::effect_scenery_halo1::BEHIND_EYE;
 use crate::effects::effect_scenery_halo1::CeFeedState;
 use crate::effects::effect_scenery_halo1::CePartKey;
@@ -617,8 +617,8 @@ impl<'a> EffectSceneryLoader<'a> {
     /// `time`, each with its `Level::objects` index: function values for the
     /// object's own (owner 0).
     pub fn effect_parts(&mut self, level: &Level, time: f32) -> Vec<(usize, crate::gpu_particle::light_volume_gpu::LevelPart)> {
-        use crate::gpu_particle::beam_gpu::LevelBeam;
-        use crate::gpu_particle::contrail_gpu::LevelContrail;
+        use crate::gpu_particle::light_volume_gpu::LevelBeam;
+        use crate::gpu_particle::light_volume_gpu::LevelContrail;
         use crate::gpu_particle::light_volume_gpu::LevelFlights;
         use crate::gpu_particle::light_volume_gpu::LevelPart;
         use crate::gpu_particle::light_volume_gpu::LevelVolume;
@@ -1256,9 +1256,9 @@ mod tests {
             if sets.is_empty() {
                 continue;
             }
-            let keys = blam_sim::structures::structure_runtime_decals_halo1::live_decal_keys(loader.decal_inputs.as_deref().expect("the sets' decal definitions"));
+            let keys = crate::effects::decals_halo1::live::live_decal_keys(loader.decal_inputs.as_deref().expect("the sets' decal definitions"));
             let cache = loader.decal_cache.clone().expect("the sets' decal cache");
-            let live = blam_sim::structures::structure_runtime_decals_halo1::CeLiveDecals::new(keys.clone(), Vec::new(), Arc::clone(&cache));
+            let live = crate::effects::decals_halo1::live::CeLiveDecals::new(keys.clone(), Vec::new(), Arc::clone(&cache));
             live.advance(&sets);
             let at_still = live.counts().0;
             for set in &mut sets {
@@ -1274,7 +1274,7 @@ mod tests {
             // Per cluster: with the cells the decals stand in, every decal
             // goes to its cluster's batch and none to a key's batch of no
             // cluster; control: with none known, all go to those.
-            let clustered = blam_sim::structures::structure_runtime_decals_halo1::CeLiveDecals::new(keys, CeLiveDecals::cells_of(&sets), Arc::clone(&cache));
+            let clustered = crate::effects::decals_halo1::live::CeLiveDecals::new(keys, CeLiveDecals::cells_of(&sets), Arc::clone(&cache));
             clustered.advance(&sets);
             let bytes = |live: &CeLiveDecals, with_cell: bool| -> usize { live.keys().into_iter().filter(|((_, cell), _)| cell.is_some() == with_cell).map(|(_, at)| live.records(at).bytes.len()).sum() };
             assert!(bytes(&clustered, true) > 0 && bytes(&clustered, false) == 0, "each decal in its cluster's batch");

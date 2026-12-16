@@ -53,7 +53,7 @@ use crate::render::render_transparents_halo1::effect_sprite;
 use crate::render::render_transparents_halo1::sprite_records;
 use crate::effects::particle_emitter::PARTICLE_ENTRY;
 use blam_sim::render::render_fog_halo1::{FogVertexConstants, vertex_fog_survival};
-pub use blam_sim::structures::structure_runtime_decals_halo1::CeLiveDecals;
+pub use crate::effects::decals_halo1::live::CeLiveDecals;
 
 /// What makes a set's effects' decals on `collision` (CE-FX-AUDIT;
 /// `decal_new` with `a5` 0, MCC tag_test `0x5209D0`): the request carried
@@ -356,7 +356,7 @@ const DECAL_PROBE_SECONDS: f32 = 10.0;
 /// batch for each cluster they land in.
 pub fn ce_probe_decal_cells(
     sets: &[CeScenerySet],
-) -> Vec<(blam_sim::structures::structure_runtime_decals_halo1::LiveDecalKey, (u8, u16))> {
+) -> Vec<(crate::effects::decals_halo1::live::LiveDecalKey, (u8, u16))> {
     let copies: Vec<CeScenerySet> = sets
         .iter()
         .filter(|set| set.decal_maker.is_some())

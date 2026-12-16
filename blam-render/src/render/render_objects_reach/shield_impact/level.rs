@@ -171,7 +171,7 @@ pub fn place_level_shields(
     out
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
 
@@ -187,7 +187,7 @@ pub mod tests {
         scenario: &str,
         placed: &[(blam_sim::objects::object_placement::ObjectType, &str, &str)],
     ) -> Option<(Halo3LevelObjects, TagSource, Vec<usize>)> {
-        use blam_sim::objects::object_placement::halo3_level_objects;
+        use crate::render::render_objects::halo3_level_objects;
         use blam_sim::objects::object_placement::Halo3ObjectInputs;
         use blam_sim::objects::object_placement::{CreationOptions, ObjectType, objects_create_from_scenario};
         use blam_sim::scenario::scenario_zone_state::level_load;

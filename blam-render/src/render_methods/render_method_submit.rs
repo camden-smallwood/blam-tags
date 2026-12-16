@@ -3334,7 +3334,7 @@ use crate::rasterizer::rasterizer_shader_definitions::compile_passes;
 
 use blam_sim::render::render_blend::RenderMethodDefinitionBlend;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
-use blam_sim::bitmaps::bitmap_texels::Values;
+use blam_sim::render_methods::material_resolve::binding::Values;
 use blam_sim::tag_files::tag_loader::TagReader;
 use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
 use blam_sim::render_methods::render_method_query::gen3_extern_bitmap;

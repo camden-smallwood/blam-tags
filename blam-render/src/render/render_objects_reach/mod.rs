@@ -225,7 +225,7 @@ impl<'a> ReachObjectMeshes<'a> {
     /// memo (LOAD-PERF F): its entries on the skinned vertex, with its
     /// sampler states. Changes nothing it gets; outside a load's memo,
     /// nothing runs.
-    fn prewarm(&mut self, methods: &[Result<RenderMethod, String>], textures: &[crate::rasterizer::rasterizer_textures::ResolvedMaterial]) {
+    fn prewarm(&mut self, methods: &[Result<RenderMethod, String>], textures: &[crate::render_methods::render_method_submit::ResolvedMaterial]) {
         use crate::rasterizer::rasterizer_shader_definitions::Halo3Shaders;
         if blam_shade::hlsl::program_memo::current().is_none() {
             return;
@@ -247,7 +247,7 @@ impl<'a> ReachObjectMeshes<'a> {
                 passes.extend(Halo3Shaders::prewarm_pass(&definition, &options, entry, vertex, &states));
             }
         }
-        blam_shade::shader_compiler::shader_include_gen3::prewarm_passes(self.source, &passes);
+        blam_shade::shader_compiler::shader_prewarm_gen3::prewarm_passes(self.source, &passes);
     }
 
     fn try_build(&mut self, scene: &mut Scene, model: &Halo3ObjectModel, regions: &RegionMask, pose: Option<&[[f32; 4]]>) -> Result<Vec<(MeshId, [f32; 12])>, String> {

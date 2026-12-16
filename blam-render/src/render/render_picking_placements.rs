@@ -27,7 +27,7 @@ use blam_sim::scenario::scenario_zone_state::Level;
 
 use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::scenario::scenario_subjects::SubjectRef;
-use blam_sim::objects::object_placement::Halo3LevelObjects;
+use crate::render::render_objects::Halo3LevelObjects;
 use crate::render::render_picking::PickHit;
 use crate::render::render_structure::LevelScene;
 use crate::render::render_picking::Picked as PickKind;

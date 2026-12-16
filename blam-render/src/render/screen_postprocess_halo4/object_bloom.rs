@@ -32,7 +32,14 @@ use crate::render::screen_postprocess_halo2::{screen_instance, screen_layout};
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::{PassState, SamplerState, ShaderId};
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_scene::{DrawContext, DrawableTags, EntryName, Instance, MaterialPasses, MeshId, PassRef, VertexKind};
+use crate::render_methods::render_method_submit::DrawContext;
+use crate::render::render_instance::DrawableTags;
+use crate::render_methods::render_method_submit::EntryName;
+use crate::render::render_scene::Instance;
+use crate::render_methods::render_method_submit::MaterialPasses;
+use crate::render::render_mesh::MeshId;
+use crate::render_methods::render_method_submit::PassRef;
+use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_stages::TargetRef;
 use crate::render::{PassFilter, Select, StageDesc, StageKind, TargetSet};
 use blam_shade::interface::{

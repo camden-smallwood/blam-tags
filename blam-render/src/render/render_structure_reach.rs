@@ -578,7 +578,7 @@ impl ReachStructureBuilder {
                 }
             }
         }
-        blam_shade::shader_compiler::shader_include_gen3::prewarm_passes(&self.source, &passes);
+        blam_shade::shader_compiler::shader_prewarm_gen3::prewarm_passes(&self.source, &passes);
     }
 
     fn method(&self, reader: &TagReader, caches: &mut crate::rasterizer::rasterizer_shader_definitions::ResolveCaches, reference: &TagRef) -> Result<Method, String> {

@@ -207,7 +207,7 @@ mod tests {
         use crate::render::render_layer_filter::layered_frame;
         use crate::render::render_layer_filter::visible_level_layered;
         use crate::render::render_debug_structure::DebugColour;
-        use crate::render::render_debug_structure::LevelMoment;
+        use crate::render::render::LevelMoment;
         use crate::render::render::advance_level;
         use crate::main::main_game::LevelRequest;
         use crate::main::main_game::load_level;

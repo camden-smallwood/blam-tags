@@ -9,16 +9,16 @@
 //! `material_shader` carries.
 
 use blam_sim::render::render_blend::Gen3Blend;
-use blam_sim::render_methods::render_method_types::Gen3Material;
+use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3MaterialDialect;
 use blam_sim::render_methods::render_method_types::Gen3MaterialExtension;
 use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
-use blam_shade::shader_compiler::shader_include_gen3::Gen3Sources;
+use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
 use blam_sim::render_methods::render_method_types::Gen3Texture;
 use blam_shade::shader_compiler::shader_compiler_gen3::reflection_of;
 use blam_shade::shader_compiler::material_shader_halo4::{H4_DEFINES, H4ShaderSource, reflect_pass};
 use blam_sim::tag_files::tag_loader::TagLoader;
-use blam_sim::render_methods::material_resolve::slots::ResolvedMaterial;
+use crate::render_methods::render_method_submit::ResolvedMaterial;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use blam_sim::decorators::decorator_tag_definitions::DecoratorShader;
 use crate::structures::structure_detail_objects_halo1::DetailFacing;

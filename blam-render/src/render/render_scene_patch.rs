@@ -376,7 +376,7 @@ struct H3Adapter<'l> {
     provider: blam_sim::tag_files::BackendTags,
     /// The last build's object table (the loaded one with the family
     /// spliced in) and the family's slots in it, for [`ObjectBuilder::commit`].
-    pending: Option<(blam_sim::objects::object_placement::Halo3LevelObjects, Vec<u32>)>,
+    pending: Option<(crate::render::render_objects::Halo3LevelObjects, Vec<u32>)>,
 }
 
 impl<'l> H3Adapter<'l> {
@@ -403,7 +403,7 @@ impl ObjectBuilder for H3Adapter<'_> {
     /// blam-sim's sampler reads the placement from the loaded `Level`.
     fn build(&mut self, request: &ObjectBuildRequest<'_>) -> Result<SceneParts, String> {
         use blam_sim::render::render_view::DepthConvention;
-        use blam_sim::devices::devices::halo3_device_poses;
+        use crate::render::render_objects::halo3_device_poses;
         use crate::render_methods::render_method_submit::Halo3LevelObjectState;
         use crate::render::views::object_view::Halo3ObjectMeshes;
         use crate::render::render_objects::{halo3_dead_rest_poses, halo3_place_object_meshes, halo3_single_object};

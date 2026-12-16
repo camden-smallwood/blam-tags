@@ -62,7 +62,7 @@ use crate::render::lighting_interface_halo4::h4_frame_value;
 use blam_sim::tag_files::tag_loader::TagLoader as TagReader;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
-use blam_sim::objects::object_placement::Halo3LevelObjects;
+use crate::render::render_objects::Halo3LevelObjects;
 use blam_sim::objects::object_definitions::Halo3ObjectModel;
 use crate::render_methods::render_method_submit_reach::NodeMaps;
 use crate::render::views::object_view_reach::split_by_node_maps;
@@ -357,7 +357,7 @@ impl<'a> H4ObjectMeshes<'a> {
     }
 
     /// Every material built poses the level's turning devices per draw.
-    pub fn set_device_animations(&self, devices: &blam_sim::devices::devices::DeviceAnimations) {
+    pub fn set_device_animations(&self, devices: &crate::render::render_objects::DeviceAnimations) {
         for (_, _, material) in self.materials.values().flatten() {
             material.set_device_animations(Arc::clone(devices));
         }

@@ -477,7 +477,7 @@ impl<'a> CeObjectBuilder<'a> {
                 let base = root
                     .read_tag_ref_path("base map")
                     .filter(|p| !p.is_empty())
-                    .and_then(|p| blam_sim::render_methods::material_resolve::resolve::decode_image(&self.reader, &p, blam_tags::bitmap::SamplerKind::Texture2D, 0))
+                    .and_then(|p| blam_sim::bitmaps::bitmap_images::decode_image(&self.reader, &p, blam_tags::bitmap::SamplerKind::Texture2D, 0))
                     .map(Arc::new);
                 let made = Arc::new(CeShadowMapMaterial::new(
                     &source,

@@ -319,7 +319,7 @@ impl LevelCloth {
     pub fn of_placed(
         source: &blam_tags::tag_file_backends::TagSource,
         game: blam_tags::game::GameId,
-        placed: &[blam_sim::objects::object_placement::PlacedCloth],
+        placed: &[crate::render::render_objects::PlacedCloth],
         scene: &Scene,
         stride: u64,
         index_offset: usize,
@@ -378,7 +378,7 @@ mod tests {
 
     use crate::render::render::ModelGpuFrame;
     use blam_sim::tag_files::test_kits::kit_source;
-    use crate::harness::object_shot::Shot;
+    use crate::harness::shot::Shot;
     use crate::harness::object_shot::ShotOptions;
     use crate::harness::object_shot::shot_frame;
     use crate::cache::cache_budget::Budget;

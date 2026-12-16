@@ -400,7 +400,7 @@ mod fragment_tests {
 // an object's overlay and damage shaders share with every material of it,
 // the object lightmap's fallback, and the preview's shadow passes.
 
-use blam_sim::render_methods::material_resolve::slots::ResolvedMaterial;
+use crate::render_methods::render_method_submit::ResolvedMaterial;
 use blam_sim::models::models::RenderModelMaterial;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;

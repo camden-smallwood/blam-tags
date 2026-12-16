@@ -544,11 +544,11 @@ pub fn takes_transparent_fog(method: &RenderMethod) -> bool {
 
 /// The value of transparent fog constant `name` ([`is_transparent_fog_constant`])
 /// with `fog`: the enable bool off without it.
-pub fn reach_transparent_fog(name: &str, fog: Option<&super::screen_fog::FogValues>) -> Option<Gen3Value> {
+pub fn reach_transparent_fog(name: &str, fog: Option<&crate::sky_atm::atmosphere_fog_reach::FogValues>) -> Option<Gen3Value> {
     if name == "k_vs_boolean_enable_atm_fog" {
         return Some(Gen3Value::Integer(i32::from(fog.is_some())));
     }
-    match super::screen_fog::fog_member(name, fog?)? {
+    match crate::sky_atm::atmosphere_fog_reach::fog_member(name, fog?)? {
         crate::render_methods::render_method_submit::MemberValue::Value(value) => Some(value),
         _ => None,
     }
@@ -562,7 +562,7 @@ pub fn bind_fog_table(interface: &WgpuInterface, textures: &mut [MaterialTexture
     bindings.sort_by_key(|binding| binding.binding);
     for (binding, texture) in bindings.iter().zip(textures.iter_mut()) {
         if engine_name(&binding.name).ends_with("atm_fog_table") && binding.kind == InterfaceTextureKind::D2 {
-            *texture = MaterialTexture::frame(super::level_frame::FOG_TABLE_TARGET, SamplerState::bilinear_clamp());
+            *texture = MaterialTexture::frame(crate::render::views::render_player_view_reach::FOG_TABLE_TARGET, SamplerState::bilinear_clamp());
         }
     }
 }
@@ -878,7 +878,7 @@ pub struct ReachMaterial {
     node_maps: Mutex<Option<Arc<NodeMaps>>>,
     lights: Mutex<Option<Arc<[ReachObjectLighting]>>>,
     /// The level's cloud gels ([`Self::set_gel`]).
-    gel: Mutex<Option<Arc<super::gel::ReachGel>>>,
+    gel: Mutex<Option<Arc<crate::render::lighting_interface_reach::ReachGel>>>,
     /// A level instance's analytical light: scene instance → light table
     /// index ([`Self::set_instance_lights`]); instances not named read the
     /// sky's.
@@ -912,7 +912,7 @@ pub struct ReachMaterial {
     scene_behind: Mutex<Option<crate::render::render_stages::TargetRef>>,
     /// The view's atmosphere fog ([`Self::set_fog`]): the transparents'
     /// own vertex fog reads it.
-    fog: Mutex<Option<super::screen_fog::FogValues>>,
+    fog: Mutex<Option<crate::sky_atm::atmosphere_fog_reach::FogValues>>,
     /// The method's `shader flags` lack `don't fog me`: its transparent
     /// draws take the view's fog ([`Self::set_fog`]).
     fogged: bool,
@@ -969,7 +969,7 @@ impl ReachMaterial {
 
     /// The level's inline lights (the static passes' `simple_lights`), its
     /// re-render lights (the [`DYNAMIC_LIGHT`] draws) and their shadow map.
-    pub fn set_simple_lights(&self, inline: Option<Arc<super::lights::ReachInlineLights>>, rerender: Option<Arc<super::lights::ReachRerenderLights>>, map: Option<crate::render::render_stages::TargetRef>) {
+    pub fn set_simple_lights(&self, inline: Option<Arc<crate::render::render_lights_reach::ReachInlineLights>>, rerender: Option<Arc<crate::render::render_lights_reach::ReachRerenderLights>>, map: Option<crate::render::render_stages::TargetRef>) {
         *self.simple_lights.lock().unwrap_or_else(PoisonError::into_inner) = SimpleLightBindings { inline, rerender, map };
     }
 
@@ -1220,9 +1220,9 @@ impl ReachMaterial {
             // the decal system off it; its albedo decals test mode 31.
             let mut state = state;
             if entry == ALBEDO && spec.vertex == Halo3Vertex::Skinned {
-                state.stencil = super::level_frame::reach_stencil_mode(16);
+                state.stencil = crate::render::views::render_player_view_reach::reach_stencil_mode(16);
             } else if entry == DECAL {
-                state.stencil = super::level_frame::reach_stencil_mode(31);
+                state.stencil = crate::render::views::render_player_view_reach::reach_stencil_mode(31);
             }
             let pass = PassRef { vertex, fragment, layout, interface: Some(interface.clone()), state };
             passes.push(EntryPass { entry, pass, interface });
@@ -1368,7 +1368,7 @@ impl ReachMaterial {
             .or(tree)
             .or_else(|| values.globals.get(name).cloned())
             .or_else(|| self.gen3.values.get(name).cloned())
-            .or_else(|| crate::render_methods::unbound_xform(name));
+            .or_else(|| blam_sim::render_methods::render_method_query::unbound_xform(name));
         for animation in self.gen3.animations.iter().filter(|animation| animation.uniform == name) {
             let mut slot = match value {
                 Some(Gen3Value::Floats(slot)) => slot,
@@ -1466,7 +1466,7 @@ impl ReachMaterial {
     /// FALLS-3: the view's atmosphere fog (the screen fog's values;
     /// `None` with no fog), which a pass drawn among the transparents takes
     /// in its vertex stage ([`reach_transparent_fog`]).
-    pub fn set_fog(&self, fog: Option<super::screen_fog::FogValues>) {
+    pub fn set_fog(&self, fog: Option<crate::sky_atm::atmosphere_fog_reach::FogValues>) {
         *self.fog.lock().unwrap_or_else(PoisonError::into_inner) = fog;
     }
 
@@ -1478,7 +1478,7 @@ impl ReachMaterial {
 
     /// The level's cloud gels: a draw whose light reads a sky's gel binds
     /// its texture and `p_analytical_gel_xform` (`super::gel`).
-    pub fn set_gel(&self, gel: Arc<super::gel::ReachGel>) {
+    pub fn set_gel(&self, gel: Arc<crate::render::lighting_interface_reach::ReachGel>) {
         *self.gel.lock().unwrap_or_else(PoisonError::into_inner) = Some(gel);
     }
 
@@ -1607,7 +1607,7 @@ impl ReachMaterial {
                     // An omni uber light (`set_lightmap_analytical_light_constants`
                     // binds its position; the shader's omni branch).
                     "k_ps_bool_is_uber_light_directional" if omni => Some(Gen3Value::Integer(0)),
-                    "shadow_mask_enabled" if shadow_mask.is_some() && canonical(entry) != super::level_frame::SINGLE_PASS && canonical(entry) != super::level_frame::SINGLE_PASS_FAR => Some(Gen3Value::Integer(1)),
+                    "shadow_mask_enabled" if shadow_mask.is_some() && canonical(entry) != crate::render::views::render_player_view_reach::SINGLE_PASS && canonical(entry) != crate::render::views::render_player_view_reach::SINGLE_PASS_FAR => Some(Gen3Value::Integer(1)),
                     // Ahead of `reach_level_global`, which answers
                     // `simple_light_count` 0.
                     _ => simple_light_global(name, entry, &simple_lights)

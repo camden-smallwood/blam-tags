@@ -90,7 +90,7 @@ use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_tags::render_model::GeometryPartType;
 
-use crate::render::render::material_colour;
+use crate::render::render_debug_structure::material_colour;
 use crate::render::render_structure::InstanceOrigin;
 use crate::render::render_structure::LevelScene;
 use crate::render::render_structure::MeshOrigin;
@@ -115,7 +115,7 @@ use crate::render::render_water_reach::reach_underwater_fog;
 use crate::render::render_water_reach::reach_water_layer_with;
 use blam_sim::structures::structure_runtime_decals::runtime_decal_inputs_load;
 use crate::render::render_objects::PlacedObjects;
-use blam_sim::objects::object_placement::halo3_level_objects;
+use crate::render::render_objects::halo3_level_objects;
 use crate::render::render_objects::halo3_place_object_meshes;
 use blam_sim::objects::object_placement::Halo3ObjectInputs;
 use blam_sim::objects::object_definitions::{Halo3ObjectModel, halo3_object_definition};
@@ -863,7 +863,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     // Devices at their position (built into their meshes), and the gear
     // machines turning on the clock (`halo3::device_animation`).
     let device_animations: crate::render::render_objects::DeviceAnimations =
-        blam_sim::devices::devices::halo3_device_poses(&tag_source, &provider, &mut objects, &mut notes).into();
+        crate::render::render_objects::halo3_device_poses(&tag_source, &provider, &mut objects, &mut notes).into();
     // The scenario's chocolate mountain (each object's type's adjustment).
     let mountain = {
         let mut warnings = Vec::new();
@@ -1308,7 +1308,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             use crate::decorators::decorators_reach::TAG_DECORATOR_THROTTLE;
             use crate::decorators::decorators_reach::mcc_decorator_throttle;
             let reader = blam_sim::tag_files::tag_loader::TagReader::new(&tag_source);
-            let tag = crate::effects::particle_system::level_throttle_real(&reader, &level.scenario.path, "decorator fade dist scale");
+            let tag = blam_sim::render::rasterizer_performance_throttles::level_throttle_real(&reader, &level.scenario.path, "decorator fade dist scale");
             mcc_decorator_throttle(tag.unwrap_or(TAG_DECORATOR_THROTTLE), MCC_VIDEO_SETTING)
         };
         let built = reach_decorators_layer(&mut out.scene, &assembly.decorators, &provider, &tag_source, &mut shaders, sun, stops, &wind, throttle);
@@ -1341,7 +1341,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             use crate::structures::structure_instance_imposters_reach::REACH_TAG_INSTANCE_LOD_MODIFIER;
             use crate::structures::structure_instance_imposters_reach::mcc_instance_lod_modifier;
             let reader = blam_sim::tag_files::tag_loader::TagReader::new(&tag_source);
-            let tag = crate::effects::particle_system::level_throttle_real(&reader, &level.scenario.path, "structure instance lod modifier");
+            let tag = blam_sim::render::rasterizer_performance_throttles::level_throttle_real(&reader, &level.scenario.path, "structure instance lod modifier");
             mcc_instance_lod_modifier(blam_sim::structures::structure_instance_imposters_reach::ImposterRules::Reach, tag.unwrap_or(REACH_TAG_INSTANCE_LOD_MODIFIER))
         };
         let faded = apply_instance_fades(&mut out.scene, &out.origins, level, &found, lod);
@@ -1410,7 +1410,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         // structure designs' water (`reach::ripples`, Reach's own volumes)
         // feed the ripple ring; its two surfaces follow the patchy fog's.
         let ripples = {
-            use blam_sim::effects::effect_scenery::EffectSceneryLoader;
+            use crate::effects::effect_scenery::EffectSceneryLoader;
             use crate::render::render_water_reach::reach_ripples_load;
             let volumes = water.volumes.clone();
             notes.extend(volumes.warnings.iter().map(|w| format!("ripples: {w}")));
@@ -1492,7 +1492,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     let mut effect_instances: Vec<u32> = Vec::new();
     let (effect_scenery, effect_feeds, effect_parts, effect_cheap, screen_effects) = {
         use crate::effects::effects::EffectsLayer;
-        use blam_sim::effects::effect_scenery::EffectSceneryLoader;
+        use crate::effects::effect_scenery::EffectSceneryLoader;
         use crate::effects::effect_scenery_halo1::object_cluster;
         use crate::effects::effect_scenery_halo1::place_in_cluster;
         use blam_sim::game::game_time::STILL_TIME;

@@ -53,7 +53,7 @@ use crate::render_methods::render_method_submit_halo4::H4LevelGlobals;
 use super::across_source;
 use super::down_source;
 use blam_sim::render::render_lightmap_shadows_halo4::SHADOW_SIDE;
-use blam_sim::models::models::ModelGpuFrame;
+use crate::render::render::ModelGpuFrame;
 use crate::rasterizer::hlsl_constant_mapping_gen3::camera_to_world;
 use crate::rasterizer::hlsl_constant_mapping_gen3::view_projection;
 #[cfg(test)]

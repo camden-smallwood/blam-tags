@@ -54,7 +54,7 @@ use crate::render_methods::render_method_submit_halo1::materials::image_texture;
 use crate::render_methods::render_method_submit_halo1::materials::solid;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::tag_files::tag_loader::TagReader;
-use blam_sim::render_methods::material_resolve::resolve::decode_image;
+use blam_sim::bitmaps::bitmap_images::decode_image;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;

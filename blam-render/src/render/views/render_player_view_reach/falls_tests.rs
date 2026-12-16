@@ -525,7 +525,7 @@ mod tests {
     /// instances, and those the walk reaches come before any it does not.
     #[test]
     fn forge_halo_443_instances_follow_the_game_collection_order() {
-        use crate::render::render::walk_region;
+        use crate::render::render_visibility::walk_region;
         use crate::render::render_instance::DrawableTags;
         let Some(loaded) = forge_halo() else { return };
         let reach = loaded.scene.reach.as_ref().expect("a Reach part");
@@ -855,7 +855,7 @@ mod tests {
     /// collecting clusters are printed (the check that they can differ).
     #[test]
     fn forge_halo_instances_draw_with_their_collecting_cluster() {
-        use crate::render::render::walk_region;
+        use crate::render::render_visibility::walk_region;
         use crate::render::render_instance::DrawableTags;
         let Some(loaded) = forge_halo() else { return };
         let scene = &loaded.scene.scene;

@@ -891,7 +891,10 @@ mod kit {
     use crate::effects::tracers_halo4::picture::*;
     use super::*;
     use blam_sim::tag_files::test_kits::kit_source;
-    use crate::harness::object_shot::{SHOT_SIZE, Shot, ShotOptions, shot_frame};
+    use crate::harness::object_shot::SHOT_SIZE;
+    use crate::harness::shot::Shot;
+    use crate::harness::object_shot::ShotOptions;
+    use crate::harness::object_shot::shot_frame;
     use crate::harness::object_goldens::golden_pixels;
     use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
     use crate::rasterizer::rasterizer_render_targets::SceneTargets;

@@ -474,7 +474,7 @@ mod tests {
     #[test]
     fn riverworld_spawn_sees_its_sky_through_the_rebuilt_attached_cluster() {
         use blam_sim::camera::flying_camera::FlyingCamera;
-        use crate::render::render_debug_structure::walk_projection;
+        use crate::render::render_visibility::walk_projection;
         use crate::render::render_structure::point3d;
         use blam_sim::visibility::visibility_collection::{CameraClusterState, VisibilityRules, starting_cluster};
         use blam_sim::visibility::visibility_portal_activation::PortalActivity;

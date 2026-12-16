@@ -55,7 +55,15 @@ use crate::rasterizer::{PassState, SamplerState, ShaderId};
 use blam_sim::math::bounds::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_mesh::{VertexAttribute, VertexFormat, VertexLayout};
-use crate::render::render_scene::{DrawContext, EntryName, MaterialId, MaterialPasses, MeshDesc, MeshPart, PartKind, PassRef, VertexKind};
+use crate::render_methods::render_method_submit::DrawContext;
+use crate::render_methods::render_method_submit::EntryName;
+use crate::render_methods::render_method_submit::MaterialId;
+use crate::render_methods::render_method_submit::MaterialPasses;
+use crate::render::render_mesh::MeshDesc;
+use crate::render::render_mesh::MeshPart;
+use crate::render::render_mesh::PartKind;
+use crate::render_methods::render_method_submit::PassRef;
+use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_stages::TargetRef;
 
 /// The table's entries (mixed, separate; each plain or function-blended)

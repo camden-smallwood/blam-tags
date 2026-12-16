@@ -3719,12 +3719,12 @@ use crate::effects::particle_emitter::PARTICLE_ENTRY;
 use crate::render::render_transparents::SortedEntry;
 use crate::render::render_transparents::ViewSorted;
 use crate::render::render_transparents::sort_effects;
-use blam_sim::effects::effect_scenery::EffectSceneryLoader;
-use crate::effects::effect_scenery_halo1::SceneryObjects;
+use crate::effects::effect_scenery::EffectSceneryLoader;
+use crate::effects::effect_scenery::SceneryObjects;
 use crate::effects::particle_system::ParticleSet;
 use blam_sim::game::game_time::STILL_TIME;
 use blam_sim::sky_atm::atmosphere::halo3_weather;
-use crate::effects::weather_particle_systems_halo1::weather_set;
+use crate::effects::weather_particle_systems::weather_set;
 use blam_sim::sky_atm::atmosphere::skya_weather_effects;
 use crate::render::render_distortions::DistortionResolution;
 use crate::render::render_distortions::DistortionTargets;
@@ -4778,8 +4778,8 @@ mod tests_halo3_compose {
     fn patchy_fog_sorts_its_distance_ahead_of_each_view() {
         use blam_sim::camera::flying_camera::FlyingCamera;
         use crate::render::render_patchy_fog::patchy_fog_quad;
-        use blam_sim::render::render_transparents::SortKey;
-        use blam_sim::render::render_transparents::back_to_front;
+        use crate::render::render_sort::SortKey;
+        use crate::render::render_sort::back_to_front;
         use blam_tags::math::RealPoint3d;
         let built = FlyingCamera { position: RealPoint3d { x: -40.0, y: -6.0, z: 2.0 }, yaw: 0.2, pitch: 0.1, fov_y: 1.2, speed: 1.0 }.view([1280, 720]);
         let view = FlyingCamera { position: RealPoint3d { x: -0.18, y: 0.45, z: 17.29 }, yaw: 3.30, pitch: -0.25, fov_y: 1.2, speed: 1.0 }.view([2460, 1568]);
@@ -4971,7 +4971,7 @@ mod tests_halo3_compose {
         use crate::harness::device;
         use crate::harness::shot::shoot_into;
         use crate::render::render_debug_structure::DebugColour;
-        use crate::render::render_debug_structure::engine_point;
+        use blam_sim::structures::cluster_partitions::engine_point;
         use crate::render::render_visibility::visible_level;
         use crate::main::main_game::LevelRequest;
         use crate::main::main_game::load_level;
@@ -5077,7 +5077,7 @@ mod tests_halo3_compose {
         use crate::harness::device;
         use crate::harness::shot::shoot_into;
         use crate::render::render_debug_structure::DebugColour;
-        use crate::render::render_debug_structure::engine_point;
+        use blam_sim::structures::cluster_partitions::engine_point;
         use crate::render::render_visibility::visible_level;
         use crate::main::main_game::LevelRequest;
         use crate::main::main_game::LoadedLevel;
@@ -5893,9 +5893,9 @@ mod tests_halo3_compose {
         use blam_sim::camera::flying_camera::FlyingCamera;
         use crate::render::views::render_player_view::TRANSPARENTS_STAGE;
         use crate::render::render_debug_structure::DebugColour;
-        use crate::render::render_debug_structure::LevelMoment;
+        use crate::render::render::LevelMoment;
         use crate::render::render::advance_level;
-        use crate::render::render_debug_structure::engine_point;
+        use blam_sim::structures::cluster_partitions::engine_point;
         use crate::render::render_visibility::visible_level;
         use crate::main::main_game::LevelRequest;
         use crate::main::main_game::load_level;
@@ -5906,7 +5906,7 @@ mod tests_halo3_compose {
         use blam_sim::math::bounds::transform_point;
         use crate::render::render_stages::TargetFormats;
         use crate::render::render::plan_frame;
-        use blam_sim::render::render_transparents::SortKey;
+        use crate::render::render_sort::SortKey;
         use blam_tags::game::GameId;
         const SIZE: [u32; 2] = [1280, 720];
         const SPLASH: [f32; 3] = [-7.5, 5.9, -10.0];
@@ -6207,7 +6207,7 @@ mod gate {
     use blam_sim::camera::orbiting_camera::eye_position;
     use blam_sim::render::render_view::camera_view_frame;
     use crate::harness::object_shot::SHOT_SIZE;
-    use crate::harness::object_shot::Shot;
+    use crate::harness::shot::Shot;
     use crate::harness::object_shot::ShotOptions;
     use blam_sim::render::render_view::View;
     use crate::effects::effects::EffectsLayer;
@@ -6857,7 +6857,7 @@ mod tests_object_picture {
     mod gpu {
         use super::super::*;
         use blam_sim::tag_files::test_kits::kit_source;
-        use crate::harness::object_shot::Shot;
+        use crate::harness::shot::Shot;
         use crate::harness::object_shot::ShotOptions;
         use crate::harness::object_shot::shot_frame;
         use crate::harness::device::gpu_for;

@@ -61,9 +61,9 @@ use crate::render::views::render_player_view::add_halo3_distortion;
 use crate::render::render_lens_flares::Halo3ObjectFlares;
 use crate::render::views::object_view::Halo3ObjectScene;
 use crate::render::views::object_view::halo3_object_scene_with;
-use crate::render::vision_mode_odst::Halo3PictureEffects;
-use crate::render::vision_mode_odst::add_picture_stages;
-use crate::render::vision_mode_odst::picture_mask_pass;
+use crate::render::views::render_player_view::Halo3PictureEffects;
+use crate::render::views::render_player_view::add_picture_stages;
+use crate::render::views::render_player_view::picture_mask_pass;
 use crate::render::screen_postprocess::Halo3ScreenEffects;
 use crate::render::screen_postprocess::add_screen_stages;
 use crate::render::screen_postprocess::Halo3ScreenShaders;
@@ -448,7 +448,7 @@ struct Halo3Draw {
 /// 2's composite and Halo 4's hologram combine are translated shaders,
 /// whose reads keep the chain's size.
 const HALO3_BLOOM: &[BloomSite] = &[BloomSite { key: "halo3 bloom", is_chain: crate::render::views::object_view::features::is_bloom_stage, per_pixel: true }];
-const REACH_BLOOM: &[BloomSite] = &[BloomSite { key: "reach bloom", is_chain: crate::render::views::render_player_view_reach::is_bloom_stage, per_pixel: true }];
+const REACH_BLOOM: &[BloomSite] = &[BloomSite { key: "reach bloom", is_chain: crate::render::screen_postprocess_reach::is_bloom_stage, per_pixel: true }];
 const H4_BLOOM: &[BloomSite] = &[
     BloomSite { key: "halo4 bloom", is_chain: crate::render::screen_postprocess_halo4::is_bloom_stage, per_pixel: true },
     BloomSite { key: "halo4 hologram bloom", is_chain: crate::render::render_holograms_halo4::is_hologram_bloom_stage, per_pixel: false },

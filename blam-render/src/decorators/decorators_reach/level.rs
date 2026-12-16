@@ -1046,7 +1046,7 @@ mod tests {
     #[test]
     fn forge_halo_wind_constants_follow_the_game() {
         use crate::decorators::decorators_halo4::H4DecoratorWind;
-        use crate::decorators::decorators_halo4::WIND_STEP;
+        use blam_sim::scenario::wind_halo4::WIND_STEP;
         use blam_sim::scenario::wind_halo4::WindRule;
         use blam_tags::game::GameId;
         let tags = blam_tags::test_kits::game_kit_tags(GameId::HaloReach).unwrap_or_default();

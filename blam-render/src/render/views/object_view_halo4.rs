@@ -84,8 +84,8 @@ use crate::gpu_particle::particle_block_halo4::H4ObjectParticles;
 use crate::gpu_particle::particle_block_halo4::object_particle_stage;
 use crate::render::render_lens_flares_halo4::{FLARE_STAGE, H4ObjectFlares, add_flares};
 use crate::render::render_holograms_halo4::{H4ObjectHolograms, hologram_targets};
-use crate::render::render_lights_halo4::screen::H4ObjectLights;
-use crate::render::render_lights_halo4::screen::lights_stage;
+use crate::render::render_lights_halo4::screen::object_view::H4ObjectLights;
+use crate::render::render_lights_halo4::screen::object_view::lights_stage;
 use crate::render::render_lightmap_shadows_halo4::H4SelfShadow;
 use crate::render::render_lightmap_shadows_halo4::SHADOWED_LIGHTMAP_SCALE;
 use crate::render::render_lightmap_shadows_halo4::self_shadow_targets;
@@ -527,7 +527,7 @@ pub fn h4_skinned_vertices(vertices: &[RenderModelVertex], spare: usize) -> Resu
 /// by it. A test's control (`level_frame::vertex_alpha_control`) builds
 /// them all with w 1, as before.
 pub fn h4_vertex_alpha(preview: &blam_sim::models::models::LoadedRenderModel, index: usize) -> f32 {
-    if let Some(w) = crate::render::views::render_player_view_halo4::vertex_alpha_control::forced() {
+    if let Some(w) = crate::render::render_structure_halo4::vertex_alpha_control::forced() {
         return w;
     }
     preview.h4.vertex_alpha.get(index).copied().unwrap_or(1.0)

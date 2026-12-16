@@ -363,7 +363,7 @@ fn water_flipbook(reader: &TagReader, shader_path: &str, name: &str, bitmap: &st
     let animation = IndexAnimation::read(shader.root(), template.as_ref().map(|t| t.root()), name)?;
     let count = reader.load(bitmap, "bitmap", *b"bitm").ok()?.root().field("bitmaps").and_then(|f| f.as_block()).map_or(0, |b| b.len());
     let frames: Vec<MaterialTexture> = (0..count)
-        .filter_map(|i| blam_sim::render_methods::material_resolve::resolve::decode_game_image(reader, bitmap, blam_tags::bitmap::SamplerKind::Texture2D, i))
+        .filter_map(|i| blam_sim::bitmaps::bitmap_images::decode_game_image(reader, bitmap, blam_tags::bitmap::SamplerKind::Texture2D, i))
         .filter_map(|image| signed_texture(&image))
         .collect();
     (frames.len() == count && count > 1).then_some(WaterFlipbook { slot, frames, animation })
@@ -500,7 +500,7 @@ pub fn signed_texture(image: &Arc<blam_sim::bitmaps::bitmap_images::Image>) -> O
     // H4-WARTHOG: the top is read when the texture is made, from the
     // bitmap's own top level at full size where its decode came from one
     // (its stored blocks, decoded signed), else from the decode.
-    let blocks = blam_sim::bitmaps::bitmap_images::stored_blocks(image).filter(|blocks| !blocks.cube);
+    let blocks = blam_sim::bitmaps::bitmap_stored::stored_blocks(image).filter(|blocks| !blocks.cube);
     Some(MaterialTexture { key, sampler, source: Arc::new(SignedSource { blocks, _image: Arc::clone(image) }) })
 }
 
@@ -661,7 +661,7 @@ fn translated_layer_passes(
             &psh,
             cases.clone(),
             specular,
-            |p, kind| blam_sim::render_methods::material_resolve::resolve::decode_game_image(reader, p, kind, 0),
+            |p, kind| blam_sim::bitmaps::bitmap_images::decode_game_image(reader, p, kind, 0),
             |name| scales.scale(name),
             Some((stage, source)),
         )

@@ -133,7 +133,7 @@ use blam_shade::interface::{TextureKind as InterfaceTextureKind, UniformBlock, V
 use crate::render::render_objects_halo4::H4ObjectMeshes;
 use blam_sim::effects::effect_scenery::object_group_tag;
 use blam_sim::objects::lights::OBJECT_FUNCTION_TIME;
-use blam_sim::objects::object_placement::Halo3LevelObjects;
+use crate::render::render_objects::Halo3LevelObjects;
 use crate::render::render_objects::region_mask;
 use blam_sim::effects::cheap_attachments_halo4::{h4_always_shield, h4_effect_shield_parts};
 use blam_sim::visibility::visibility_collection::FadeRange;

@@ -84,10 +84,24 @@ use blam_sim::math::bounds::Aabb;
 use blam_sim::math::bounds::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::{MaterialTexture, StorageData};
 use crate::render::render_mesh::{VertexAttribute, VertexFormat, VertexLayout};
-use crate::render::render_scene::{
-    DrawContext, DrawableTags, EntryName, FadeRange, Instance, InstanceLighting, MaterialEntry, MaterialId, MaterialPasses, MeshDesc, MeshEntry, MeshId, MeshPart, PartKind,
-    PassRef, PickId, Scene, VertexKind,
-};
+use crate::render_methods::render_method_submit::DrawContext;
+use crate::render::render_instance::DrawableTags;
+use crate::render_methods::render_method_submit::EntryName;
+use blam_sim::visibility::visibility_collection::FadeRange;
+use crate::render::render_scene::Instance;
+use crate::render::render_instance::InstanceLighting;
+use crate::render::render_scene::MaterialEntry;
+use crate::render_methods::render_method_submit::MaterialId;
+use crate::render_methods::render_method_submit::MaterialPasses;
+use crate::render::render_mesh::MeshDesc;
+use crate::render::render_scene::MeshEntry;
+use crate::render::render_mesh::MeshId;
+use crate::render::render_mesh::MeshPart;
+use crate::render::render_mesh::PartKind;
+use crate::render_methods::render_method_submit::PassRef;
+use crate::render::render_instance::PickId;
+use crate::render::render_scene::Scene;
+use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_stages::TargetRef;
 use crate::render::{PassFilter, Select, StageDesc, StageKind, TargetDesc, TargetSet};
 use blam_shade::hlsl::parse::TextureKind as ParseTextureKind;

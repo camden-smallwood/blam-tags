@@ -892,8 +892,8 @@ mod tests {
     }
 }
 
-use crate::geometry::geometry_sampling::DEFAULT_PROBE;
-use crate::geometry::geometry_sampling::dominant_light;
+use crate::render::render_objects_static_lighting::DEFAULT_PROBE;
+use crate::render::render_objects_static_lighting::dominant_light;
 use crate::geometry::geometry_sampling::sh_eval_direction;
 use crate::decorators::decorator_placement::Placement;
 

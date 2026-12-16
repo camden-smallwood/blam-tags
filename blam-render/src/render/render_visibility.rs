@@ -667,7 +667,7 @@ fn walk_level(
 /// lists it in, by its attached sphere
 /// ([`crate::render::render_objects::AttachedBounds`]).
 fn halo3_shadow_collection_of(level: &Level, scene: &LevelScene, region: Option<&VisibilityRegionView>) {
-    use blam_sim::render::render_lightmap_shadows::halo3_shadow_collection;
+    use crate::render::render_lightmap_shadows::halo3_shadow_collection;
     use crate::render::render_instance::PickId;
     let Some(halo3) = &scene.halo3 else { return };
     let Some(rig) = &halo3.rig else { return };

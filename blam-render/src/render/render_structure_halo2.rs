@@ -127,7 +127,7 @@ use blam_sim::render::pass_animation_dx9::animation_function;
 use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;
 use blam_sim::tag_files::tag_loader::TagReader;
 use blam_sim::bitmaps::bitmap_images::Image;
-use blam_sim::render_methods::material_resolve::resolve::decode_image;
+use blam_sim::bitmaps::bitmap_images::decode_image;
 use blam_tags::bitmap::SamplerKind;
 use blam_shade::translate::translate_halo2::{PixelShaderOptions, translate};
 use blam_sim::render::render_primitive_halo2::{BitmapScales, H2LevelUse, H2LightmapMode, H2ShadowLayers, world_lightmap_kind};

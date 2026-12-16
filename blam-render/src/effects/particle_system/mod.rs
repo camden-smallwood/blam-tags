@@ -835,7 +835,7 @@ mod set_tests {
     /// control: a probe of zeros packs to zeros, not to these.
     #[test]
     fn default_lighting_is_the_preview_probe_packed() {
-        use blam_sim::geometry::geometry_sampling::DEFAULT_PROBE;
+        use blam_sim::render::render_objects_static_lighting::DEFAULT_PROBE;
         let engine = blam_sim::geometry::geometry_sampling::DEFAULT_LIGHTPROBE;
         assert_eq!(engine, DEFAULT_PROBE, "the engine's default probe is the GL preview's");
         let lighting = default_probe_lighting();

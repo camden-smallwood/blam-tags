@@ -73,7 +73,7 @@ use crate::effects::effects::EffectsLayer;
 use crate::effects::effects::LayerCounts;
 #[cfg(test)]
 use crate::effects::effects::particle_stage;
-use blam_sim::effects::effect_scenery::EffectSceneryLoader;
+use crate::effects::effect_scenery::EffectSceneryLoader;
 use crate::effects::particle_system::ParticleSet;
 use blam_sim::game::game_time::STILL_TIME;
 use blam_sim::objects::object_definitions::stand_in_object;

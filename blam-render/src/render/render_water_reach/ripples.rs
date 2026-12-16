@@ -69,7 +69,7 @@ use crate::rasterizer::rasterizer_shader_definitions_reach::ReachExplicit;
 use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use blam_sim::effects::effect_scenery::EffectSceneryLoader;
+use crate::effects::effect_scenery::EffectSceneryLoader;
 use blam_sim::effects::ripples::Halo3Ripples;
 use crate::render::render::ExplicitMaterial;
 use crate::render::render_water::RIPPLE_APPLY_ENTRY;

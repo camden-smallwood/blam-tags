@@ -1841,8 +1841,8 @@ mod tests {
     #[test]
     fn sort_biases_order_systems_as_the_engine_does() {
         use blam_sim::render::render_quads::layered_distance;
-        use blam_sim::render::render_transparents::SortKey;
-        use blam_sim::render::render_transparents::back_to_front;
+        use crate::render::render_sort::SortKey;
+        use crate::render::render_sort::back_to_front;
         let view = free_view(DepthConvention::Direct);
         let place: [f32; 3] = std::array::from_fn(|k| view.position[k] + 8.0 * view.forward[k]);
         let order = |offsets: [f32; 2]| back_to_front(&offsets.map(|offset| SortKey::new(&view, SortLayer::NORMAL, place, offset)));
@@ -1977,7 +1977,7 @@ mod gate {
     use crate::render::lighting_interface_halo4::h4_frame_values;
     use blam_sim::tag_files::test_kits::kit_source;
     use crate::harness::object_shot::SHOT_SIZE;
-    use crate::harness::object_shot::Shot;
+    use crate::harness::shot::Shot;
     use crate::harness::object_shot::ShotOptions;
     use crate::harness::object_shot::shot_frame;
     use crate::harness::object_goldens::golden_pixels;

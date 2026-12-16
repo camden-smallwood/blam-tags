@@ -12,7 +12,7 @@ use blam_sim::render::pass_animation_dx9::{Dx9AnimatedRow, Dx9Animation, Dx9RowF
 use blam_sim::render::render_globals_dx9::{DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRECT_VECTOR, DX9_TEXTURE_ROWS, fill_components};
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render_methods::material_resolve::binding::{SlotBitmap, cached_bitmap};
-use blam_sim::render_methods::material_resolve::resolve::decode_image;
+use blam_sim::bitmaps::bitmap_images::decode_image;
 use blam_sim::render_methods::material_resolve::slots::SLOT_PARAMETERS;
 use blam_sim::render_methods::material_resolve::textures::{DetailComposition, DetailFunction};
 use blam_sim::render_methods::render_method_definitions_halo2::passes::{

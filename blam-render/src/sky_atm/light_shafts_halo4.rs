@@ -50,7 +50,13 @@ use crate::render_methods::render_method_submit::{MemberValue, write_member};
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::{Filter, PassState, SamplerState, ShaderId};
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_scene::{DrawContext, DrawableTags, EntryName, MaterialPasses, PassRef, VertexKind, VisibleSet};
+use crate::render_methods::render_method_submit::DrawContext;
+use crate::render::render_instance::DrawableTags;
+use crate::render_methods::render_method_submit::EntryName;
+use crate::render_methods::render_method_submit::MaterialPasses;
+use crate::render_methods::render_method_submit::PassRef;
+use crate::render_methods::render_method_submit::VertexKind;
+use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::TargetRef;
 use crate::render::{PassFilter, Select, StageDesc, StageKind, StageView, TargetDesc, TargetSet};
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, WgpuInterface};
@@ -506,7 +512,7 @@ mod tests {
     #[test]
     fn the_sun_lands_on_the_quads_texcoords() {
         use crate::sky_atm::atmosphere_fog_halo4::fog_quad;
-        use crate::render::render_scene::MaterialId;
+        use crate::render_methods::render_method_submit::MaterialId;
         let view = level_view();
         let quad = fog_quad(&[MaterialId(0)]);
         // (clip y, texcoord v) of each corner: floats 1 and 3 of 8.

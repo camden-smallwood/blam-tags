@@ -1975,7 +1975,7 @@ pub fn move_frame_copy_after_water(frame: &mut FrameDesc) {
 /// object's sphere reaches from the one holding its centre. An object in no
 /// cluster is left out (the game draws it nowhere).
 pub fn object_cluster_lists(level: &Level, scene: &crate::render::render_scene::Scene, objects: Range<u32>) -> Vec<(u32, Vec<(BspIndex, u16)>)> {
-    let partition = blam_sim::structures::cluster_partitions::level_object_partition(level, scene);
+    let partition = crate::render::render_visibility::level_object_partition(level, scene);
     let mut lists: std::collections::BTreeMap<u32, Vec<(BspIndex, u16)>> = std::collections::BTreeMap::new();
     for (&cluster, instances) in &partition.clusters {
         for &instance in instances.iter().filter(|i| objects.contains(i)) {
@@ -2215,7 +2215,7 @@ pub fn push_mesh(out: &mut LevelScene, layer: u16, local: &mut u16, desc: MeshDe
 /// noted.
 pub fn h2_turn_gears(b: &mut H2ObjectBuilder<'_>, level: &Level, machines: &[(u32, usize, bool)], out: &mut LevelScene) {
     use crate::render::render_objects::BakedGearMotion;
-    use blam_sim::devices::devices::position_clip;
+    use crate::render::render_objects::position_clip;
     use blam_sim::devices::devices::{DeviceAnimation, GEAR_VELOCITY_EPSILON, device_rest_ratio, gear_rates, gear_velocity, gear_wrap};
     for &(at, i, posed) in machines {
         let Some(object) = level.objects.get(i) else { continue };
@@ -3311,9 +3311,9 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
     // `H2LevelOptions::particles`).
     let (effects, effect_counts, effect_feeds, effect_clusters, expensive_effects) = {
         use crate::effects::effects::EffectsLayer;
-        use blam_sim::effects::effect_scenery::EffectSceneryLoader;
+        use crate::effects::effect_scenery::EffectSceneryLoader;
         use crate::effects::effect_scenery_halo1::name_layer_origins;
-        use blam_sim::effects::effect_scenery::object_cluster;
+        use crate::effects::effect_scenery_halo1::object_cluster;
         use crate::effects::effect_scenery_halo1::place_in_cluster;
         use blam_sim::game::game_time::STILL_TIME;
         use crate::effects::particle_system::default_probe_lighting;
@@ -3389,7 +3389,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
     // object the game creates at load.
     let sprites = {
         use crate::effects::effect_scenery_halo1::name_layer_origins;
-        use blam_sim::effects::effect_scenery::object_cluster;
+        use crate::effects::effect_scenery_halo1::object_cluster;
         use blam_sim::effects::effect_scenery::runs_at_rest;
         use crate::effects::light_volumes_halo2::Halo2LevelSprites;
         use crate::effects::light_volumes_halo2::LevelSpriteSource;

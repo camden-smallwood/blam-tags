@@ -35,7 +35,7 @@ use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::tag_files::BackendTags;
 
 
-use blam_sim::effects::effect_scenery::EffectSceneryLoader;
+use crate::effects::effect_scenery::EffectSceneryLoader;
 use crate::render::render_stages::TargetRef;
 use blam_tags::tag_file_backends::TagSource;
 
@@ -2741,9 +2741,9 @@ pub mod level_tests {
     use crate::rasterizer::rasterizer_render_targets::SceneTargets;
     use crate::harness::shot::shoot_into;
     use crate::render::render_debug_structure::DebugColour;
-    use crate::render::render_debug_structure::LevelMoment;
+    use crate::render::render::LevelMoment;
     use crate::render::render::advance_level;
-    use crate::render::render_debug_structure::engine_point;
+    use blam_sim::structures::cluster_partitions::engine_point;
     use crate::render::render::scene_at;
     use crate::render::render_visibility::visible_level;
     use crate::main::main_game::LevelRequest;
