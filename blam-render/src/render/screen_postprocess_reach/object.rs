@@ -175,6 +175,20 @@ fn vs_composite(@location(0) position: vec3<f32>) -> VsOut {
     return out;
 }
 
+fn bloom_at(uv: vec2<f32>) -> vec3<f32> {
+    let size = vec2<i32>(textureDimensions(bloom));
+    let p = uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let base = floor(p);
+    let f = p - base;
+    let i0 = vec2<i32>(base);
+    let hi = size - vec2<i32>(1);
+    let a = textureLoad(bloom, clamp(i0, vec2<i32>(0), hi), 0).rgb;
+    let b = textureLoad(bloom, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0), hi), 0).rgb;
+    let c = textureLoad(bloom, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0), hi), 0).rgb;
+    let d = textureLoad(bloom, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0), hi), 0).rgb;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 @fragment
 fn fs_composite(i: VsOut) -> @location(0) vec4<f32> {
     let frag = i.clip.xy;
