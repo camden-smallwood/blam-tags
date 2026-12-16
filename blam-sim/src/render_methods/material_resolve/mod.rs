@@ -5,5 +5,6 @@
 
 pub mod binding;
 pub mod resolve;
+pub mod resolve_halo2;
 pub mod slots;
 pub mod textures;

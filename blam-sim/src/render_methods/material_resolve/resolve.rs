@@ -72,6 +72,9 @@ pub struct DescriptionCaches {
     /// with the H3+ meaning on a collision, and Halo CE's
     /// `shader_transparent_meter` (`smet`) is Halo 4's `structure_meta` there.
     pub kit_names: Option<blam_tags::text::TagNameIndex>,
+    /// Halo 2's shader templates' parameter defaults, by template path.
+    /// 1,637 shaders share a few dozen templates; `tex_bump` alone serves 296.
+    pub h2_templates: HashMap<String, Option<Arc<crate::render_methods::render_method_definitions_halo2::template::H2TemplateDefaults>>>,
 }
 
 impl DescriptionCaches {
