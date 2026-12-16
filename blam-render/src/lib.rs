@@ -9,6 +9,7 @@ pub mod decorators;
 pub mod effects;
 pub mod gpu_particle;
 pub mod main;
+pub mod objects;
 pub mod rasterizer;
 pub mod render;
 pub mod render_methods;
