@@ -99,7 +99,7 @@
 //!
 //! Objects' change colours and functions (W9b): each object chooses its
 //! four colours as `object_new` does (`object_choose_change_colors`, the
-//! engine's `object_change_colors_halo2`: the placement's overrides, else a
+//! engine's `object_change_colors`: the placement's overrides, else a
 //! pick hashed from its origin among the permutations of its variant), and
 //! each draw works them by the object's function values
 //! (`object_compute_change_colors`), which the passes' animations also
@@ -190,7 +190,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use blam_sim::objects::object_change_colors_halo2::{Halo2ChangeColors, choose_change_colors, halo2_change_colors_load};
+use blam_sim::objects::object_change_colors::{Halo2ChangeColors, choose_change_colors, halo2_change_colors_load};
 use blam_sim::objects::object_placement::{CreatedObject, ObjectType};
 use blam_sim::scenario::scenario::Placement;
 use blam_sim::objects::object_rest_pose_halo2::{Halo2RestPose, Halo2UnitWeapon, halo2_initial_weapon, halo2_placement_rest_pose};
@@ -252,7 +252,7 @@ use blam_sim::objects::object_rest_pose_halo2::posed_markers;
 use blam_sim::objects::objects_halo2::H2ObjectState;
 use blam_sim::scenario::scenario_fog_halo2::{PlanarFlags, RASTERIZER_FOG_PLANAR_SEPARATE_ENABLED, cluster_in_planar_fog, planar_split_instances};
 use blam_sim::decorators::decorators_halo2::gather_decorators;
-use blam_sim::objects::object_change_colors_halo2::placement_change_colors;
+use blam_sim::objects::object_change_colors::placement_change_colors;
 use blam_sim::objects::object_placement_halo2::{object_group_tag, placement_transform};
 use blam_sim::structures::structures_halo2::{H2Probe, h2_probes_of};
 use blam_sim::geometry::geometry_definitions_halo2::h2_prt_lighting;

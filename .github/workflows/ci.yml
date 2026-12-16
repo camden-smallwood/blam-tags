@@ -12,6 +12,12 @@ env:
   # CMake. Its CMakeLists targets an old CMake; let the runners' CMake 4.x
   # configure it.
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  # blam-render's GPU tests (and blam-shade's DXBC GPU checks) skip: the
+  # runners have a software or virtual adapter at best, and the picture
+  # goldens are per adapter and kept locally. They take the no-adapter path
+  # (`blam_render::rasterizer::rasterizer::gpu_tests_skipped`); everything
+  # CPU-side still runs.
+  BLAM_SKIP_GPU_TESTS: "1"
 
 jobs:
   # Enforced: the workspace is at zero clippy warnings, and any new warning
@@ -96,6 +102,14 @@ jobs:
           cargo doc --no-deps --workspace
         env:
           RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links
+
+      # The renderer builds CPU-only: wgpu and naga compile with no adapter,
+      # and so does its shot harness (`test-support`), which a host's tests
+      # and the local picture gates use.
+      - name: Build blam-render
+        run: |
+          cargo build -p blam-render
+          cargo build -p blam-render --features test-support
 
       # The optional capabilities must stay optional.
       - name: Build without default features

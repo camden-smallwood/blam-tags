@@ -90,6 +90,15 @@ pub trait RenderHost: TagReads + Send + Sync {
         settings: &ObjectLoadSettings,
     ) -> Result<Arc<dyn HostObject>, String>;
 
+    /// `reference`'s tag through the host's shared parse (Baboon's tag
+    /// store, where every reader of a tag shares one parse): what the texture
+    /// cache's bursts read bitmaps through
+    /// ([`crate::cache::texture_cache_burst_tags`]). With no store of its
+    /// own, read from `source`'s backend ([`backend_tag`]).
+    fn read_shared_tag(&self, source: &TagSource, reference: &str, extension: &str, group: [u8; 4]) -> Result<Arc<TagFile>, String> {
+        backend_tag(source, reference, extension, group)
+    }
+
     /// `materials` resolved through `reader`, sharing `caches`
     /// ([`crate::render_methods::render_method_resolve`]).
     fn resolve_model_textures(&self, reader: &TagLoader, caches: &mut ResolveCaches, materials: &[RenderModelMaterial]) -> Vec<ResolvedMaterial> {
@@ -280,6 +289,13 @@ impl std::fmt::Debug for Host {
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_host() -> Host {
     Host::engine()
+}
+
+/// `reference`'s tag read from `source`'s backend, parsed afresh.
+pub fn backend_tag(source: &TagSource, reference: &str, extension: &str, group: [u8; 4]) -> Result<Arc<TagFile>, String> {
+    use blam_tags::tag_files::{TagFileName, TagFilesBackend as _};
+    let name = TagFileName::new(u32::from_be_bytes(group), extension, reference.replace('/', "\\"));
+    source.load_from_backend(&name).map_err(|error| error.to_string())
 }
 
 /// A loader over `source` with no host: its files, with the definitions it

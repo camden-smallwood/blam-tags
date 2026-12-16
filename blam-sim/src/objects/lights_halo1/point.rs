@@ -58,7 +58,7 @@ pub fn point_light_rows(
 
 /// The game's two-slot keep (`0x7F94E0`): append while a slot is free, else
 /// replace the first lowest-scored slot when `score` is strictly greater.
-fn keep_light<T>(slots: &mut Vec<(T, f32)>, light: T, score: f32) {
+pub(crate) fn keep_light<T>(slots: &mut Vec<(T, f32)>, light: T, score: f32) {
     if slots.len() < 2 {
         slots.push((light, score));
         return;

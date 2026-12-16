@@ -1,4 +1,4 @@
-//! W9b's change colour gates (`object_change_colors_halo2`):
+//! W9b's change colour gates (`object_change_colors`):
 //!
 //! - the HSV pair round-trips, and the short-way hue interpolation crosses
 //!   red where the long way does not (the control);
@@ -15,8 +15,11 @@
 //! Kit from `BLAM_TEST_H2EK` (root) through `blam_tags::test_kits`. Release
 //! only.
 
-use blam_sim::objects::object_change_colors_halo2::{ChangeColorDefinition, ChangeColorFunction, ChangeColorPermutation, Halo2ChangeColors, choose_change_colors, compute_change_colors, halo2_change_colors_load};
+use blam_sim::objects::object_change_colors::{
+    ChangeColorDefinition, ChangeColorFunction, Halo2ChangeColors, choose_change_colors, compute_change_colors, halo2_change_colors_load,
+};
 use blam_tags::math::color_math::{hsv_to_rgb_halo2, rgb_colors_interpolate_halo2, rgb_to_hsv_halo2};
+use blam_sim::objects::object_definitions::InitialPermutation;
 use blam_sim::tag_files::{BackendTags, TagRef};
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
@@ -43,8 +46,8 @@ fn hsv_round_trips_and_takes_the_short_way() {
     assert!(close(rgb_colors_interpolate_halo2([0.0; 3], [1.0, 0.5, 0.0], 0.5, false, false), [0.5, 0.25, 0.0]));
 }
 
-fn permutation(weight: f32, value: f32, variant: &str) -> ChangeColorPermutation {
-    ChangeColorPermutation { weight, lower: [value, 0.0, 0.0], upper: [value, 0.0, 0.0], variant: variant.to_owned() }
+fn permutation(weight: f32, value: f32, variant: &str) -> InitialPermutation {
+    InitialPermutation { weight, lower: [value, 0.0, 0.0], upper: [value, 0.0, 0.0], variant: variant.to_owned() }
 }
 
 #[test]

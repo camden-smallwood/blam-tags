@@ -26,8 +26,9 @@ use crate::tag_files::{BackendTags, TagRef};
 #[allow(unused_imports, reason = "doc links")]
 use crate::objects::object_placement::LevelObjects;
 
-/// One `object_change_color_initial_permutation`.
-#[derive(Debug, Clone, PartialEq)]
+/// One `object_change_color_initial_permutation` (32 bytes in a Halo 2
+/// tag): what [`initial_change_color`](crate::objects::object_change_colors::initial_change_color) picks among.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct InitialPermutation {
     pub weight: f32,
     pub lower: [f32; 3],
@@ -101,7 +102,7 @@ pub struct Halo3ObjectDefinition {
     pub change_colors: Vec<Vec<InitialPermutation>>,
     /// Whether a placement picks among [`Self::change_colors`] by its
     /// position, as Halo 3's `object_set_initial_change_colors` does
-    /// ([`seeded_change_color`](crate::objects::object_change_colors::seeded_change_color); Halo 3 and ODST). Else each colour's first
+    /// ([`initial_change_color`](crate::objects::object_change_colors::initial_change_color); Halo 3 and ODST). Else each colour's first
     /// fitting permutation's lower bound.
     pub seeded_change_colors: bool,
     pub attachments: Vec<ObjectAttachment>,

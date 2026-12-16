@@ -2143,6 +2143,34 @@ mod level_object_tests {
         assert!(picked.iter().zip(red).all(|(a, b)| (a - b).abs() < 1e-5), "only red fits: {picked:?}");
     }
 
+    /// Halo 3 picks as Halo 2 does, with the game's rules
+    /// (`recheck-2026-12-14/ida_change_colors.md`: Sapien `0x140954B90`, the
+    /// object postprocess `0x1409AB180`, string-id interning `0x1403E4670`):
+    /// a block whose weights are all 0 picks evenly (it used to give white);
+    /// a negative weight beside a positive one counts as 0; variant names
+    /// match as string ids (case and space/hyphen folded; they used to match
+    /// case-sensitively). Controls: a variant of another name still does not
+    /// fit, and the unseeded stand-in is unchanged.
+    #[test]
+    fn halo3_change_colors_follow_the_games_rules() {
+        let flat = |weight: f32, c: [f32; 3], variant: &str| InitialPermutation { weight, lower: c, upper: c, variant: variant.into() };
+        let (red, green) = ([0.5, 0.0, 0.0], [0.0, 0.5, 0.0]);
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        let seeded = |colors: Vec<InitialPermutation>| Halo3ObjectDefinition { change_colors: vec![colors], seeded_change_colors: true, ..Default::default() };
+        // At the origin colour 0's draw is 0: the first fitting entry wins.
+        let zero = seeded(vec![flat(0.0, red, ""), flat(0.0, green, "")]);
+        assert!(close(definition_change_colors(Some(&zero), "", Some([0.0; 3]))[0], red), "all-zero weights pick, not white");
+        let negative = seeded(vec![flat(-1.0, green, ""), flat(1.0, red, "")]);
+        assert!(close(definition_change_colors(Some(&negative), "", Some([0.0; 3]))[0], green), "-1 counts as 0, not against the sum");
+        let named = seeded(vec![flat(1.0, red, "Blue Team")]);
+        assert!(close(definition_change_colors(Some(&named), "blue_team", Some([0.0; 3]))[0], red), "string-id match");
+        assert!(close(definition_change_colors(Some(&named), "BLUE-TEAM", Some([0.0; 3]))[0], red), "string-id match, hyphen");
+        assert_eq!(definition_change_colors(Some(&named), "red_team", Some([0.0; 3]))[0], [1.0; 3], "control: another variant");
+        assert_eq!(definition_change_colors(Some(&named), "", Some([0.0; 3]))[0], [1.0; 3], "control: no variant takes only unnamed ones");
+        let unseeded = Halo3ObjectDefinition { seeded_change_colors: false, ..zero };
+        assert_eq!(definition_change_colors(Some(&unseeded), "", Some([0.0; 3]))[0], red, "control: the unseeded stand-in");
+    }
+
     #[test]
     fn the_nearest_cubemap_of_the_cluster_wins() {
         use crate::cubemaps::cubemap::ClusterCubemap;

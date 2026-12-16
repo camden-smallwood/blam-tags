@@ -74,7 +74,7 @@ impl Gpu {
     /// adapter a test gets doesn't depend on `WGPU_BACKEND`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn windowless() -> Result<Gpu, GpuError> {
-        // CI skips the GPU tests (`BABOON_SKIP_GPU_TESTS`): its runners have
+        // CI skips the GPU tests (`gpu_tests_skipped`): its runners have
         // a software or virtual adapter at best, so they take the no-adapter
         // path Linux's runner already takes.
         #[cfg(any(test, feature = "test-support"))]
@@ -218,11 +218,12 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-/// Whether the tests are told to run without a GPU (`BABOON_SKIP_GPU_TESTS`,
-/// set by CI).
+/// Whether the tests are told to run without a GPU (`BLAM_SKIP_GPU_TESTS`,
+/// set by the engine's CI, or the old `BABOON_SKIP_GPU_TESTS`, set by
+/// Baboon's): every GPU test then takes the no-adapter path and skips.
 #[cfg(any(test, feature = "test-support"))]
 pub fn gpu_tests_skipped() -> bool {
-    std::env::var_os("BABOON_SKIP_GPU_TESTS").is_some_and(|value| !value.is_empty())
+    ["BLAM_SKIP_GPU_TESTS", "BABOON_SKIP_GPU_TESTS"].into_iter().any(|var| std::env::var_os(var).is_some_and(|value| !value.is_empty()))
 }
 
 #[cfg(test)]

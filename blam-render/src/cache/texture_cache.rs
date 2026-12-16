@@ -143,10 +143,10 @@ struct DecodeJobs {
 }
 
 impl Decoder {
-    fn new(threads: usize, hook: Option<&crate::rasterizer::rasterizer_states::DoneHook>) -> Self {
+    fn new(threads: usize, hook: Option<&crate::rasterizer::rasterizer_states::DoneHook>, host: Option<crate::host::Host>) -> Self {
         let jobs: Arc<(std::sync::Mutex<DecodeJobs>, std::sync::Condvar)> = Arc::default();
         let done: Arc<std::sync::Mutex<Vec<Decoded>>> = Arc::default();
-        let burst: Arc<crate::cache::texture_cache_burst_tags::BurstTags> = Arc::default();
+        let burst = Arc::new(crate::cache::texture_cache_burst_tags::BurstTags::reading_through(host));
         let workers = (0..threads.max(1))
             .map(|n| {
                 let (jobs, done, hook, burst) = (Arc::clone(&jobs), Arc::clone(&done), hook.cloned(), Arc::clone(&burst));
@@ -283,7 +283,16 @@ impl TextureCache {
     /// decoded is [`Refusal::Pending`], and its draw waits. Decoded
     /// textures upload at the start of a frame ([`Self::upload_decoded`]).
     pub fn decode_on_workers(&mut self, threads: usize, hook: Option<&crate::rasterizer::rasterizer_states::DoneHook>) {
-        self.decoder = Some(Decoder::new(threads, hook));
+        self.decoder = Some(Decoder::new(threads, hook, self.burst.host().cloned()));
+    }
+
+    /// Read the bitmap tags of this cache's texture loads through `host`'s
+    /// shared read ([`crate::host::RenderHost::read_shared_tag`]) rather
+    /// than each source's backend: the app passes its own, as it passes it
+    /// to its loads. Call before [`Self::decode_on_workers`], whose workers
+    /// take the host this cache has then.
+    pub fn read_tags_through(&mut self, host: crate::host::Host) {
+        self.burst = Arc::new(crate::cache::texture_cache_burst_tags::BurstTags::reading_through(Some(host)));
     }
 
     /// Textures being decoded or waiting for their upload.

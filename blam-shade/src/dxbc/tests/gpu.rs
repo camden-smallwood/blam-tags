@@ -37,8 +37,10 @@ struct Gpu {
 }
 
 fn gpu() -> Option<Gpu> {
-    if std::env::var_os("BABOON_SKIP_GPU_TESTS").is_some_and(|value| !value.is_empty()) {
-        eprintln!("skip: BABOON_SKIP_GPU_TESTS");
+    // CI has no adapter to trust: `BLAM_SKIP_GPU_TESTS` (the engine's CI)
+    // or the old `BABOON_SKIP_GPU_TESTS` (Baboon's) skips.
+    if ["BLAM_SKIP_GPU_TESTS", "BABOON_SKIP_GPU_TESTS"].into_iter().any(|var| std::env::var_os(var).is_some_and(|value| !value.is_empty())) {
+        eprintln!("skip: GPU tests skipped (BLAM_SKIP_GPU_TESTS)");
         return None;
     }
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
