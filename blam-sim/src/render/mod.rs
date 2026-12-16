@@ -17,6 +17,7 @@ pub mod render_water_halo2;
 pub mod render_weather_halo2;
 pub mod render_fog_halo1;
 pub mod render_fog_screen_halo1;
+pub mod render_sky_halo1;
 pub mod render_objects_static_lighting_halo1;
 pub mod render_objects_static_lighting_halo4;
 pub mod render_view;
