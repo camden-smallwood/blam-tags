@@ -17,7 +17,7 @@ use blam_tags::typed_enums::SchemaEnum;
 use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::geometry::geometry_definitions::Mesh as MeshRecord;
 use blam_tags_definitions::geometry::geometry_definitions_new::GeometryMaterial;
-use blam_tags_definitions::runtime::{FlagStorage, TagFlags, TagOptionList, TagReference};
+use blam_tags_definitions::runtime::{FlagStorage, TagFlags, TagOptionList, TagReference, TypedTagBlock};
 use blam_tags_definitions::structures::instanced_geometry_definitions::StructureInstancedGeometryInstance;
 use blam_tags_definitions::structures::structure_bsp_definitions::{
     StructureCluster, StructureEnvironmentObject, StructureEnvironmentObjectPaletteEntry, StructureMarker as MarkerRecord,
@@ -616,7 +616,7 @@ pub(crate) fn read_environment_objects(root: &TagStruct<'_>, game: GameId) -> Ve
     objects
         .into_iter()
         .map(|o| {
-            let entry = o.palette_index.index.and_then(|i| palette.get(i as usize));
+            let entry = TypedTagBlock::new(&palette).get(o.palette_index);
             EnvironmentObject {
                 name: o.name,
                 rotation: o.rotation,

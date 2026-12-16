@@ -140,6 +140,65 @@ impl<T> TagDecode for TagBlockIndex<T> {
     }
 }
 
+/// A tag's block of `T` read through its typed indices (Ares
+/// `c_typed_tag_block`): the elements a generated struct decoded, looked up
+/// by the [`TagBlockIndex<T>`] fields that point into them, so a block index
+/// cannot reach into a block of another type.
+pub struct TypedTagBlock<'a, T> {
+    elements: &'a [T],
+}
+
+impl<'a, T> TypedTagBlock<'a, T> {
+    pub fn new(elements: &'a [T]) -> Self {
+        TypedTagBlock { elements }
+    }
+
+    pub fn len(&self) -> usize {
+        self.elements.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.elements.is_empty()
+    }
+
+    /// The element `index` names; `None` for NONE or past the end.
+    pub fn get(&self, index: TagBlockIndex<T>) -> Option<&'a T> {
+        self.elements.get(usize::try_from(index.index?).ok()?)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'a, T> {
+        self.elements.iter()
+    }
+}
+
+impl<T> Clone for TypedTagBlock<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for TypedTagBlock<'_, T> {}
+
+impl<'a, T> From<&'a [T]> for TypedTagBlock<'a, T> {
+    fn from(elements: &'a [T]) -> Self {
+        Self::new(elements)
+    }
+}
+
+impl<'a, T> From<&'a Vec<T>> for TypedTagBlock<'a, T> {
+    fn from(elements: &'a Vec<T>) -> Self {
+        Self::new(elements)
+    }
+}
+
+impl<'a, T> IntoIterator for TypedTagBlock<'a, T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.elements.iter()
+    }
+}
+
 /// What `#[tag_enum]` / `#[tag_flags]` implement: a merged option list, its
 /// variants in definition order, and each game's names and values for them.
 pub trait TagOptionList: Copy + 'static {
@@ -371,5 +430,21 @@ impl<E: TagOptionList, S: FlagStorage> TagDecode for TagFlags<E, S> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_block_reads_through_its_indices() {
+        let elements = vec![10, 20, 30];
+        let block = TypedTagBlock::from(&elements);
+        assert_eq!(block.len(), 3);
+        assert_eq!(block.get(TagBlockIndex::new(Some(1))), Some(&20));
+        assert_eq!(block.get(TagBlockIndex::new(Some(3))), None, "past the end");
+        assert_eq!(block.get(TagBlockIndex::new(None)), None, "NONE");
+        assert_eq!(block.iter().sum::<i32>(), 60);
     }
 }
