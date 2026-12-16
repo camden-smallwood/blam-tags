@@ -1,6 +1,9 @@
 //! Object type definitions and their part chains, the object datum, functions, attachments and widgets (Ares `objects/`).
 
 pub mod object_placement;
+pub mod object_definitions;
+pub mod object_change_colors;
+pub mod object_rest_pose;
 #[allow(clippy::module_inception)]
 pub mod objects;
 pub mod object_definitions_reach;

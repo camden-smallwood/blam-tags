@@ -33,6 +33,33 @@ pub fn max_axis_scale(m: &[f32; 12]) -> f32 {
     (0..3).map(|axis| length([m[axis * 3], m[axis * 3 + 1], m[axis * 3 + 2]])).fold(0.0, f32::max)
 }
 
+/// `a ∘ b`: `b` first, then `a`.
+pub fn compose(a: &[f32; 12], b: &[f32; 12]) -> [f32; 12] {
+    let turn = |v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|r| a[r] * v[0] + a[3 + r] * v[1] + a[6 + r] * v[2]) };
+    let column = |c: usize| [b[c * 3], b[c * 3 + 1], b[c * 3 + 2]];
+    let (x, y, z, t) = (turn(column(0)), turn(column(1)), turn(column(2)), turn(column(3)));
+    [x[0], x[1], x[2], y[0], y[1], y[2], z[0], z[1], z[2], t[0] + a[9], t[1] + a[10], t[2] + a[11]]
+}
+
+/// The inverse of an affine `m`, or the identity where it is singular.
+pub fn affine_inverse(m: &[f32; 12]) -> [f32; 12] {
+    let (a, b, c) = ([m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]);
+    let det = dot(a, cross(b, c));
+    if det.abs() < 1e-20 {
+        return IDENTITY_TRANSFORM;
+    }
+    // The rows of the inverse of the matrix whose columns are a, b, c.
+    let rows = [cross(b, c), cross(c, a), cross(a, b)].map(|r| r.map(|x| x / det));
+    let t = [m[9], m[10], m[11]];
+    std::array::from_fn(|i| if i < 9 { rows[i % 3][i / 3] } else { -dot(rows[i - 9], t) })
+}
+
+/// A frame from axes (each scaled by `scale`) and an origin.
+pub fn frame(axes: [[f32; 3]; 3], origin: [f32; 3], scale: f32) -> [f32; 12] {
+    let [x, y, z] = axes.map(|a| a.map(|v| v * scale));
+    [x[0], x[1], x[2], y[0], y[1], y[2], z[0], z[1], z[2], origin[0], origin[1], origin[2]]
+}
+
 pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -172,6 +199,40 @@ pub fn sphere_test(planes: &[Plane], sphere: &BoundingSphere) -> SphereTest {
 #[cfg(test)]
 mod tests {
     use crate::math::bounds::*;
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4)
+    }
+
+    #[test]
+    fn transforms_compose_and_invert() {
+        use crate::render::render_objects_static_lighting::euler_basis;
+        use blam_tags::math::RealEulerAngles3d;
+        let a = frame(euler_basis(RealEulerAngles3d { yaw: 0.7, pitch: -0.3, roll: 1.1 }), [3.0, -2.0, 5.0], 2.0);
+        let b = frame(euler_basis(RealEulerAngles3d { yaw: -1.2, pitch: 0.4, roll: 0.0 }), [1.0, 0.5, -0.25], 1.0);
+        let p = [0.3, -0.7, 1.9];
+        let ab = compose(&a, &b);
+        assert!(close(transform_point(&ab, p), transform_point(&a, transform_point(&b, p))));
+        let back = compose(&affine_inverse(&a), &a);
+        assert!(close(transform_point(&back, p), p), "a⁻¹ ∘ a is the identity");
+        // Must disagree: the order matters.
+        assert!(!close(transform_point(&compose(&b, &a), p), transform_point(&ab, p)));
+    }
+
+    /// An affine inverse undoes its matrix; a singular one gives the identity.
+    #[test]
+    fn affine_inverse_undoes_the_placement() {
+        let mut m = scale_translation(2.0, [5.0, -3.0, 1.0]);
+        // A quarter turn about z, at scale 2.
+        m[0] = 0.0;
+        m[1] = 2.0;
+        m[3] = -2.0;
+        m[4] = 0.0;
+        let inverse = affine_inverse(&m);
+        let p = [0.7, -1.2, 4.0];
+        assert!(close(transform_point(&inverse, transform_point(&m, p)), p));
+        assert_eq!(affine_inverse(&[0.0; 12]), IDENTITY_TRANSFORM);
+    }
 
     #[test]
     fn transforms_place_points_boxes_and_spheres() {

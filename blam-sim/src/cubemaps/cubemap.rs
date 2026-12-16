@@ -223,6 +223,43 @@ pub fn instance_cubemap(instance: &InstanceInfo) -> u16 {
     instance.cubemap_index.and_then(|i| u16::try_from(i).ok()).unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// A placed object's dynamic cubemap
+
+/// An object's dynamic cubemap: both maps the same entry, blend 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectCubemap {
+    pub bsp: BspIndex,
+    pub cluster: u16,
+    /// The image of the BSP's `cubemap bitmap group reference`.
+    pub bitmap_index: u16,
+    pub scenario_cubemap: u16,
+}
+
+/// The cluster holding `p`: the first active BSP with a leaf there
+/// (`scenario_cluster_reference_from_point`).
+pub fn cluster_at(level: &Level, p: [f32; 3]) -> Option<(BspIndex, u16)> {
+    let point = RealPoint3d { x: p[0], y: p[1], z: p[2] };
+    let (bsp, leaf) = level.collision.leaf_at(level.active, point)?;
+    let cluster = level.collision.bsp(bsp)?.cluster_of_leaf(leaf)?;
+    Some((bsp, cluster))
+}
+
+/// The nearest entry of `cluster`'s list (squared distance, first strictly
+/// smallest), as `c_dynamic_cubemap_sample` searches it.
+pub fn nearest_cluster_cubemap(lists: &ClusterCubemaps, cluster: u16, at: [f32; 3]) -> Option<(u16, u16)> {
+    let list = lists.clusters.get(usize::from(cluster))?;
+    let mut best: Option<(f32, u16, u16)> = None;
+    for entry in list {
+        let p = entry.position.to_array();
+        let d = (0..3).map(|i| (p[i] - at[i]) * (p[i] - at[i])).sum::<f32>();
+        if best.is_none_or(|(b, _, _)| d < b) {
+            best = Some((d, entry.cubemap_bitmap_index, entry.scenario_cubemap_index));
+        }
+    }
+    best.map(|(_, bitmap, scenario)| (bitmap, scenario))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

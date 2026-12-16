@@ -611,6 +611,90 @@ pub fn ravi_constants(l: &Sh9Light, scale: f32) -> [[f32; 4]; 10] {
     out.map(|v| v.map(|x| x * scale))
 }
 
+// ---------------------------------------------------------------------------
+// A placed object's light and lightmap shadow
+
+/// `lightmap shadow mode` (`lightmap_shadow_mode_enum`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LightmapShadowMode {
+    #[default]
+    Default,
+    Never,
+    Always,
+    Blur,
+}
+
+impl LightmapShadowMode {
+    /// The definition's `lightmap shadow mode`.
+    pub fn read(object: &TagStruct<'_>) -> Self {
+        match object.read_enum_option("lightmap shadow mode").as_deref() {
+            Some("never") => Self::Never,
+            Some("always") => Self::Always,
+            Some("blur") => Self::Blur,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// `render_object_has_lightmap_shadow` (Ares
+/// `render_objects_static_lighting.cpp:645`, G `0x18028B22C`): a root
+/// object without the shadowless datum flag nor the definition's `does not
+/// cast shadow`; `default` casts for bipeds, vehicles and weapons, `never`
+/// never, `always` and `blur` for every type but equipment, projectiles and
+/// sound scenery.
+pub fn casts_lightmap_shadow(kind: ObjectType, mode: LightmapShadowMode, does_not_cast_shadow: bool) -> bool {
+    if does_not_cast_shadow {
+        return false;
+    }
+    match mode {
+        LightmapShadowMode::Default => matches!(kind, ObjectType::Biped | ObjectType::Vehicle | ObjectType::Weapon),
+        LightmapShadowMode::Never => false,
+        // Projectiles are never placed, so no type here names one.
+        LightmapShadowMode::Always | LightmapShadowMode::Blur => {
+            !matches!(kind, ObjectType::Equipment | ObjectType::SoundScenery)
+        }
+    }
+}
+
+/// One object's lighting, as its draws read it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Halo3ObjectLight {
+    pub sample: Sh9Light,
+    /// `p/v_lighting_constant_0..9` at scale 1; a draw under the chocolate
+    /// mountain takes [`Self::constants_at`].
+    pub constants: [[f32; 4]; 10],
+    /// The drawn object's type's `min luminance` in the level's chocolate
+    /// mountain (`chocolate_mountain::chocolate_mountain_load`); 0 (off)
+    /// without one. The object's own type, its ultimate parent's light (H3
+    /// Sapien `0x140815750`).
+    pub mountain_min_luminance: f32,
+    /// The direction the shadow falls: `normalize(−dominant)`, `(0, 0, −1)`
+    /// under 0.01, then `k = min(−|k|, −0.1)` (`object_refresh_lighting`,
+    /// Ares `render_objects_static_lighting.cpp:1313`, G `0x18028C2C4`).
+    pub shadow_direction: [f32; 3],
+}
+
+impl Halo3ObjectLight {
+    pub fn new(sample: Sh9Light) -> Self {
+        let d = sample.dominant_direction;
+        let mut shadow = if crate::math::bounds::length(d) < 0.01 { [0.0, 0.0, -1.0] } else { crate::math::bounds::normalize(d.map(|v| -v)) };
+        shadow[2] = (-shadow[2].abs()).min(-0.1);
+        Self { sample, constants: ravi_constants(&sample, 1.0), shadow_direction: shadow, mountain_min_luminance: 0.0 }
+    }
+
+    /// The ravi constants a draw sets from a view of render exposure `e`
+    /// (`m_render_exposure`): scaled by the chocolate mountain
+    /// (`chocolate_mountain::halo3_lighting_scale`) when this light's
+    /// minimum is above 0, else [`Self::constants`].
+    pub fn constants_at(&self, render_exposure: f32) -> [[f32; 4]; 10] {
+        use crate::render::chocolate_mountain_definitions::{halo3_lighting_scale, halo3_mountain_scale};
+        let scale = halo3_lighting_scale(halo3_mountain_scale(self.mountain_min_luminance, render_exposure), &self.sample);
+        if scale == 1.0 { self.constants } else { ravi_constants(&self.sample, scale) }
+    }
+}
+
+/// One created object, drawn or not.
+
 #[cfg(test)]
 mod tests {
     use super::*;
