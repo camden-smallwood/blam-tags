@@ -43,6 +43,7 @@ pub mod render_hud_camera_view_odst;
 pub mod render_active_camo_reach;
 pub mod render_active_camo_halo4;
 pub mod render_shield_reach;
+pub mod screen_postprocess_reach;
 pub mod render_shield_halo4;
 pub mod render_lens_flares_halo4;
 pub mod render_error_report;

@@ -22,7 +22,8 @@ use std::sync::Arc;
 /// What an object's load reads through: the load's [`TagLoader`], the kit's
 /// game's load rules, and the per-game readers of what an attached object
 /// brings, which the host dispatches by game while some games' readers are
-/// still its own (Halo 3's and ODST's are [`read_h3_attached_features`](crate::objects::object_attachments::read_h3_attached_features)).
+/// still its own (Halo 3's and ODST's are [`read_h3_attached_features`](crate::objects::object_attachments::read_h3_attached_features),
+/// Reach's [`read_reach_attached_features`](crate::objects::object_attachments_reach::read_reach_attached_features)).
 pub trait ObjectReader: Borrow<TagLoader> {
     /// The kit's game's load rules.
     fn load_rules(&self) -> &LoadRules;
@@ -45,6 +46,20 @@ pub trait ObjectReader: Borrow<TagLoader> {
 
 /// Where an opened object's own markers are placed: on their nodes' binds.
 pub type OwnMarkerFrame<'a> = &'a dyn Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize);
+
+/// What Halo 4's and Reach's own-object loads start from: the unit's markers
+/// its IK sets and chains place (set on `preview`), then a copy of its
+/// markers and `object_get_bounding_sphere`'s middle, as the leaves take it.
+pub fn own_load_start(preview: &mut LoadedRenderModel) -> (Vec<RenderModelPreviewMarker>, [f32; 3]) {
+    let own = |frame: &MarkerFrame| (frame.axes, frame.position);
+    preview.gen3.ik_markers = crate::animations::animation_ik::solve::ik_markers(
+        &preview.markers,
+        crate::animations::animation_ik::solve::IkHolder::Unit,
+        own,
+        None,
+    );
+    (preview.markers.clone(), crate::camera::orbiting_camera::model_center(preview))
+}
 
 /// A Halo 3 or ODST object's own shield, lights, flares, light volumes,
 /// particles, strips, screen effects, antennas, cloth, extension weapons and

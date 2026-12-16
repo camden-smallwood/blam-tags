@@ -1,7 +1,7 @@
 //! Antennas: the lines of sprites a `widget` hangs from a marker, and the
 //! sprite sizing and quads every game's share. Halo 2's and Halo 3's are read
 //! here; Reach's (and so Halo 4's), whose far end its [`spring`] moves, in
-//! `reach::antennas`; Halo CE's own in `ce::antennas`.
+//! [`antenna_reach`]; Halo CE's own in `ce::antennas`.
 
 use crate::objects::object_markers::markers_named;
 use std::sync::Arc;
@@ -33,6 +33,7 @@ use spring::posed_marker;
 
 pub mod spring;
 pub mod antenna_halo1;
+pub mod antenna_reach;
 
 /// The first sprite of an antenna vertex's sequence, as `antenna_new` and
 /// `get_vertex_scale_by_distance` size it.

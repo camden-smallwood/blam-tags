@@ -6,6 +6,7 @@ pub mod object_change_colors;
 pub mod object_rest_pose;
 #[allow(clippy::module_inception)]
 pub mod objects;
+pub mod objects_reach;
 pub mod object_definitions_reach;
 pub mod object_change_colors_halo2;
 pub mod object_attachments_halo1;
@@ -14,6 +15,7 @@ pub mod object_rest_pose_halo2;
 pub mod object_lod_halo4;
 pub mod object_markers;
 pub mod object_attachments;
+pub mod object_attachments_reach;
 pub mod object_functions;
 pub mod function_exports_halo2;
 pub mod light_definitions;
