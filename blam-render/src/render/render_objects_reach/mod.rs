@@ -507,7 +507,7 @@ mod tests {
         };
         let changed = super::apply_detail_culls(&mut scene, &objects, placed.instances.clone(), builder.detail_culls());
         let pick = objects.instances[objects.instance(object).expect("drawn") as usize].pick;
-        let mine: Vec<u32> = placed.instances.clone().filter(|&i| scene.instances[i as usize].pick == pick).collect();
+        let mine: Vec<u32> = placed.instances.filter(|&i| scene.instances[i as usize].pick == pick).collect();
         let cull_of = |i: u32| builder.detail_culls().get(&scene.instances[i as usize].mesh.0).copied();
         let plain: Vec<u32> = mine.iter().copied().filter(|&i| cull_of(i).is_none()).collect();
         let medium: Vec<u32> = mine.iter().copied().filter(|&i| cull_of(i).is_some_and(|c| c.medium && !c.close)).collect();
