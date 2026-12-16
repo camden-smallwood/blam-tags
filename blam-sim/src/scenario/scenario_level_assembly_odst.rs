@@ -131,48 +131,14 @@ impl OdstLevelAssembly {
 
 // ---------------------------------------------------------------- VISR
 
-/// One VISR distance setting (`falloff for on_foot` …).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct VisionFalloff {
-    pub radius: f32,
-    pub ping_speed: f32,
-    pub ping_width: f32,
-    pub ping_falloff: f32,
-    pub ping_delay: f32,
-}
-
-/// One VISR class's colours: 0 weapons, equipment, vehicles and devices; 1
-/// friendly bipeds; 2 enemy bipeds; 3 terminals; 4 everything else (the
-/// world: stencil 254 → index 4).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct VisionClassColors {
-    /// `default color n/Mapping/data`: a function's bytes, for the function
-    /// reader.
-    pub default_color: Vec<u8>,
-    /// `ping color n/Mapping/data`.
-    pub ping_color: Vec<u8>,
-    pub alpha: f32,
-    pub intensity: f32,
-    pub ping_intensity: f32,
-}
-
-/// A `vision_mode` tag's values.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct VisionModeSettings {
-    pub global_flags: u16,
-    /// On foot, in a vehicle, flying camera.
-    pub falloffs: [VisionFalloff; 3],
-    pub classes: [VisionClassColors; 5],
-    pub mask_bitmap: Option<TagRef>,
-}
-
 /// The level's vision mode.
 #[derive(Debug, Clone)]
 pub struct VisionModeInUse {
     pub tag: TagRef,
     /// The scenario's `vision mode override` (else the rasterizer globals').
     pub from_scenario: bool,
-    pub settings: VisionModeSettings,
+    /// Read as `vision_mode_set_shader_constants` reads it ([`VisionMode`]).
+    pub settings: VisionMode,
     /// Its `camera fx overlay`, through tool's cfxs postprocess.
     pub camera_fx_overlay: Option<CameraFxTag>,
 }
@@ -270,31 +236,6 @@ pub fn odst_visr_classes(p: &BackendTags, level: &Level, allies: &[(u8, u8)], wa
         .collect()
 }
 
-fn read_vision_mode(root: &TagStruct<'_>) -> VisionModeSettings {
-    let real = |n: &str| root.read_real(n).unwrap_or(0.0);
-    let falloff = |k: &str| VisionFalloff {
-        radius: real(&format!("{k}_radius")),
-        ping_speed: real(&format!("{k} ping speed")),
-        ping_width: real(&format!("{k} ping width")),
-        ping_falloff: real(&format!("{k} ping falloff")),
-        ping_delay: real(&format!("{k} ping delay")),
-    };
-    let data = |path: String| root.field_path(&path).and_then(|f| f.as_data()).map(<[u8]>::to_vec).unwrap_or_default();
-    let class = |n: usize| VisionClassColors {
-        default_color: data(format!("default color {n}/Mapping/data")),
-        ping_color: data(format!("ping color {n}/Mapping/data")),
-        alpha: real(&format!("alpha {n}")),
-        intensity: real(&format!("intensity {n}")),
-        ping_intensity: real(&format!("ping intensity {n}")),
-    };
-    VisionModeSettings {
-        global_flags: root.read_int_any("global flags").unwrap_or(0) as u16,
-        falloffs: [falloff("on_foot"), falloff("in_vehicle"), falloff("flying_camera")],
-        classes: [class(0), class(1), class(2), class(3), class(4)],
-        mask_bitmap: tag_ref_field(root, "mask bitmap"),
-    }
-}
-
 /// The level's vision mode: the scenario's `vision mode override`, else
 /// globals → `rasterizer_globals_ref` → `Vision Mode Settings`
 /// (`vision_mode_get_globals`; 1-odst §5.1).
@@ -313,7 +254,7 @@ pub fn odst_vision_mode_load(p: &BackendTags, scenario_path: &str, game: GameId,
         }
     };
     let vm = read_tag(p, &tag, warnings)?;
-    let settings = read_vision_mode(&vm.root());
+    let settings = VisionMode::from_root(vm.root());
     let overlay_ref = tag_ref_field(&vm.root(), "camera fx overlay");
     drop(vm);
     let camera_fx_overlay = overlay_ref.and_then(|r| {
@@ -447,9 +388,11 @@ pub struct PingSettings {
 }
 
 impl PingSettings {
-    /// `C = speed·delay + width + radius`: the distance one cycle covers.
+    /// `C = speed·delay + (width + radius)`: the distance one cycle covers,
+    /// added in the game's order (atlas_tag_test `0x14059C370`,
+    /// `ida_q_halo3_odst.md`).
     pub fn cycle(&self) -> f32 {
-        self.speed * self.delay + self.width + self.radius
+        self.speed * self.delay + (self.width + self.radius)
     }
 
     /// The phase a still view holds: past the first ping (`[1, 2)`), the
@@ -488,8 +431,13 @@ impl std::fmt::Debug for VisionModeClass {
 }
 
 /// A `vision_mode` tag's settings as the composite's constants read them
-/// (the colour functions parsed; [`VisionModeSettings`] is the assembly's
-/// raw read of the same tag).
+/// (the colour functions parsed): the game's read (`vision_mode_set_shader_
+/// constants`, atlas_tag_test `0x14059C370`, `ida_q_halo3_odst.md` "ODST:
+/// VISR"), the overlapping dimming factor included. The one read: the
+/// level assembly keeps it too. The ODST definitions name some fields with
+/// a trailing `!` (`overlapping dimming factor n!`), the layout's markup,
+/// so each real is read by its clean name or with the `!`. Whether MCC's
+/// ODST dll lays this out as atlas_tag_test does is not verified.
 #[derive(Debug, Clone, Default)]
 pub struct VisionMode {
     /// On foot, in a vehicle, flying camera.
@@ -497,9 +445,6 @@ pub struct VisionMode {
     /// Weapons/equipment/vehicles/devices, friendly bipeds, enemy bipeds,
     /// terminals, everything else.
     pub classes: [VisionModeClass; 5],
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub mask_bitmap: Option<String>,
     #[allow(dead_code)]
     pub camera_fx_overlay: Option<String>,
