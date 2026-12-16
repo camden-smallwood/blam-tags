@@ -432,7 +432,7 @@ pub fn vertex_fog_survival(c: &FogVertexConstants, p: [f32; 3]) -> f32 {
 // ---------------------------------------------------------------- fog screen
 
 /// The fog screen's per-slot phase table (MCC `0xB341C0`).
-const SLOT_PHASE: [f32; 4] = [0.0, 0.7135, 0.3422, 0.5798];
+pub const SLOT_PHASE: [f32; 4] = [0.0, 0.7135, 0.3422, 0.5798];
 
 /// The fog screen's eye density (`local_fog_eye_density`, 3-ce §A.1.3): 0 at
 /// `start distance from fog plane` above the plane, 1 at the opaque depth
