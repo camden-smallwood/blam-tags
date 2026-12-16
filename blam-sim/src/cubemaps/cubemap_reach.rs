@@ -267,6 +267,28 @@ pub fn instance_cubemap_sample(lists: &ReachClusterCubemaps, centre: RealPoint3d
     best.map(|(_, s)| s)
 }
 
+/// A Reach level's cubemaps by checksum, as a draw chooses among them
+/// ([`structure_bsp_build_cubemaps_from_scenario_reach`]): per BSP its
+/// cubemap bitmap and each cluster's image. A draw's image is its
+/// instance's own (`cubemap sample 0` of a placed instance, a cluster's
+/// first list element), else its cluster's; with no bitmap or image, the
+/// default cube.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReachCubemapChoices {
+    /// `(bsp, bitmap path, image per cluster)`.
+    pub bsps: Vec<(u8, Option<String>, Vec<Option<u16>>)>,
+}
+
+impl ReachCubemapChoices {
+    /// The bitmap and image `instance` binds, `None` for the default cube.
+    pub fn choice(&self, cluster: Option<(u8, u16)>, own: Option<u16>) -> Option<(&str, u16)> {
+        let (bsp, cluster) = cluster?;
+        let (_, path, clusters) = self.bsps.iter().find(|(b, _, _)| *b == bsp)?;
+        let image = own.or_else(|| clusters.get(usize::from(cluster)).copied().flatten())?;
+        Some((path.as_deref()?, image))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +363,20 @@ mod tests {
         let s = instance_cubemap_sample(&lists, p(10.5, 0.0, 0.0), Some(1), None).unwrap();
         assert_eq!(s.bitmap_index, 1);
         assert!(instance_cubemap_sample(&lists, p(0.0, 0.0, 0.0), None, None).is_none());
+    }
+
+    /// A draw takes its instance's own image, else its cluster's; another
+    /// BSP, a cluster with no list, or a BSP with no bitmap take the default
+    /// cube (the control: the cluster fallback is not the instance's image).
+    #[test]
+    fn cubemaps_follow_the_instance_then_the_cluster() {
+        let table = ReachCubemapChoices { bsps: vec![(0, Some("c".to_owned()), vec![Some(4), None]), (1, None, vec![Some(2)])] };
+        assert_eq!(table.choice(Some((0, 0)), Some(7)), Some(("c", 7)));
+        assert_eq!(table.choice(Some((0, 0)), None), Some(("c", 4)));
+        assert_ne!(table.choice(Some((0, 0)), None), table.choice(Some((0, 0)), Some(7)));
+        assert_eq!(table.choice(Some((0, 1)), None), None, "no list");
+        assert_eq!(table.choice(Some((1, 0)), Some(1)), None, "no bitmap");
+        assert_eq!(table.choice(Some((5, 0)), Some(1)), None, "unknown BSP");
+        assert_eq!(table.choice(None, Some(1)), None, "no cluster");
     }
 }

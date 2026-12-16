@@ -168,6 +168,37 @@ impl Gen3Animation {
     }
 }
 
+// ------------------------------------------------ the tree animation timer
+
+/// Game ticks a second for the tree animation timer (`game_tick_rate()`,
+/// the native 60 of Halo 3 and ODST).
+const HALO3_TICK_RATE: f32 = 60.0;
+
+/// Halo 3's and ODST's `tree animation timer` extern at `time` seconds
+/// (REACH-WIND): `frac(game_time_get() · game_tick_length() · 0.6)`,
+/// worked out again only when the tick changes (MCC halo3_sapien
+/// `0x14081BA07`, case 49; halo3.dll `0x180289057`; ODST sapien
+/// `0x1408A5433`, case 48): a 0..1 saw that wraps every 1⅔ s, held for a
+/// tick. Unfilled, the foliage's `g_tree_animation_coeff` stayed 0 and
+/// the trees held still.
+pub fn halo3_tree_animation_timer(time: f32) -> f32 {
+    let ticks = (f64::from(time) * f64::from(HALO3_TICK_RATE)).floor();
+    let scaled = (ticks as f32) * (1.0 / HALO3_TICK_RATE) * 0.6;
+    scaled - scaled.floor()
+}
+
+/// Reach's `tree animation timer` extern at `time` seconds (REACH-WIND). MCC
+/// Reach (haloreach.dll `0x18026268A`; Sapien's extern switch
+/// `0x140B593D0`, case 29): `((N mod 0x19999) / 2¹⁶) · 0.625`, `N` the
+/// render clock's 16.16 seconds (`+= (int)(dt·65536)` a frame, dll
+/// `0x180285BFC` / Sapien `0x140B87330`, `dt` the frame's game time): a
+/// 0..1 saw that wraps every 1.6 s. Here `N` is `time`'s (the game's
+/// per-frame truncation drifts it by under 1/65536 s a frame).
+pub fn reach_tree_animation_timer(time: f32) -> f32 {
+    let n = ((f64::from(time) * 65536.0).floor() as i64).rem_euclid(1 << 32) as u32;
+    (n % 0x19999) as f32 * (1.0 / 65536.0) * 0.625
+}
+
 #[cfg(test)]
 mod tests {
     use crate::render::parameter_animation_gen3::*;
@@ -193,5 +224,30 @@ mod tests {
         };
         assert_eq!(animation.frame(0, 0.5, 0, None), 0);
     }
-}
 
+    /// REACH-WIND: the `tree animation timer` is MCC Reach's
+    /// `((N mod 0x19999) / 2¹⁶) · 0.625` of the 16.16 render clock, a saw
+    /// that wraps every 104857/65536 s; Halo 3's is `frac(ticks/60 · 0.6)`.
+    /// Control: the two games' saws differ.
+    #[test]
+    fn the_tree_animation_timer_is_the_games_saw() {
+        let expect = |time: f32| {
+            let n = (f64::from(time) * 65536.0).floor() as u64;
+            (n % 104_857) as f32 / 65536.0 * 0.625
+        };
+        for time in [0.0f32, 0.25, 0.8, 1.3, 1.599, 1.6, 2.4, 37.75, 1000.0] {
+            let got = reach_tree_animation_timer(time);
+            assert!((got - expect(time)).abs() < 1e-6, "{time}: {got} against {}", expect(time));
+            assert!((0.0..1.0).contains(&got), "{time}: {got}");
+        }
+        assert_eq!(reach_tree_animation_timer(0.0), 0.0);
+        assert!((reach_tree_animation_timer(0.8) - 0.5).abs() < 1e-4, "half way at 0.8 s");
+        // One period on: 104857 / 65536 s.
+        let period = 104_857.0 / 65536.0;
+        assert!((reach_tree_animation_timer(0.3 + period) - reach_tree_animation_timer(0.3)).abs() < 1e-4);
+        // Control: Halo 3's timer is another saw (0.6 a second, per tick).
+        let h3 = halo3_tree_animation_timer;
+        assert!((h3(0.5) - 0.3).abs() < 1e-5 && (h3(1.0) - 0.6).abs() < 1e-5 && (h3(2.0) - 0.2).abs() < 1e-4);
+        assert!((reach_tree_animation_timer(1.0) - h3(1.0)).abs() > 0.01, "the games' timers differ");
+    }
+}

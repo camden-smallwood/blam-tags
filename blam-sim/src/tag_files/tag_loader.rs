@@ -353,3 +353,53 @@ impl TagLoader {
         &self.definitions_root
     }
 }
+
+// ------------------------------------------------ Reach's render methods
+
+/// The render method at `path` as a Reach material resolves before it
+/// translates: `version_update` (Reach runs
+/// it on every `shader` it loads; old Spartan helmets keep a `misc` option
+/// that otherwise turns every map on them by a radian) and the `reference`
+/// template laid under it (tool's `postprocess_as_child`, 0x141166270).
+/// Reading the tag's own options alone translates another permutation
+/// (the spartans gate's helmet).
+pub fn reach_read_method(reader: &TagLoader, path: &str, extension: &str, group: u32) -> Result<RenderMethod, String> {
+    use crate::render_methods::render_method_types::{reference_shader, shader_version_update};
+    let tag = reader.load(path, extension, group.to_be_bytes()).map_err(|error| format!("{path}: {error}"))?;
+    let mut method = RenderMethod::from_tag(&tag).map_err(|error| format!("{path}: {error:?}"))?;
+    if reader.rules().reference_shaders
+        && let Some(definition) = reader.render_method_definition(&method.definition_path)
+    {
+        shader_version_update(&mut method, &definition);
+        let mut cache = HashMap::new();
+        let reference = reference_shader(reader, &method, path, &definition, &mut cache);
+        method.apply_reference_shader(&definition, reference.as_deref());
+        // After the reference merge, as the load postprocess runs it
+        // (`shader_version_update`).
+        method.specular_color_by_angle_to_components(&definition);
+    }
+    Ok(method)
+}
+
+/// The texture uniforms of `method` whose parameter is the engine's
+/// `dynamic environment map 1` / `2` extern (`UserParameterTexture_<name>`),
+/// which a level draw takes from its instance's cubemap
+/// (`render_method_submit_dynamic_cubemap`, M `0x140809250`), as Halo 3's
+/// level draws find them.
+pub fn reach_dynamic_cubemaps(reader: &TagLoader, method: &RenderMethod) -> Vec<String> {
+    use blam_tags::render_method::{ParameterSource, ResolvedRenderMethod};
+    let Some(definition) = reader.render_method_definition(&method.definition_path) else { return Vec::new() };
+    let resolved = ResolvedRenderMethod::resolve(method, &definition, |path| reader.render_method_option(path).map(|option| (*option).clone()));
+    resolved
+        .parameters
+        .iter()
+        .filter(|parameter| match &parameter.source {
+            ParameterSource::Extern(source) => {
+                let source: &'static str = source.into();
+                source.starts_with("dynamic environment map")
+            }
+            ParameterSource::Inline(_) => false,
+        })
+        .map(|parameter| format!("UserParameterTexture_{}", parameter.name))
+        .collect()
+}
