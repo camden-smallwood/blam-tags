@@ -235,7 +235,7 @@ pub fn fade_band(fade: &FadeRange, view: &View) -> Option<f32> {
     match fade.distance? {
         DistanceFade::Transition { complete, lod: m } => Some((0.15 * complete * m.map_or(1.0, |m| instance_lod_scale(view, m))).min(3.0)),
         DistanceFade::Linear { begin, disappear } | DistanceFade::LinearFrom { begin, disappear, .. } => Some(disappear - begin),
-        DistanceFade::ObjectLod { begin, disappear, .. } | DistanceFade::ObjectDetail { begin, disappear, .. } | DistanceFade::SphereLod { begin, disappear } => Some((disappear - begin) / lod),
+        DistanceFade::ObjectLod { begin, disappear, .. } | DistanceFade::ObjectDetail { begin, disappear, .. } | DistanceFade::ObjectImposter { begin, disappear, .. } | DistanceFade::ObjectInstances { begin, disappear, .. } | DistanceFade::SphereLod { begin, disappear } => Some((disappear - begin) / lod),
         DistanceFade::Halo3Decorator { .. } => Some(0.0),
     }
 }

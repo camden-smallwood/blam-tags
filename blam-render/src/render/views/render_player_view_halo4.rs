@@ -3257,7 +3257,7 @@ pub fn add_skies(
             continue;
         };
         let variant = definition.variant("");
-        let regions = RegionMask { permutations: model.region_permutations(variant) };
+        let regions = RegionMask { permutations: model.region_permutations(variant), instances: 0 };
         let first = scene.instances.len() as u32;
         for (part, (mesh, node)) in meshes.build(scene, &model, &regions).into_iter().enumerate() {
             scene.instances.push(Instance {

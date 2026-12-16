@@ -367,6 +367,9 @@ pub struct ImposterGeometry {
     pub vertices: Arc<[u8]>,
     pub indices: Arc<[u32]>,
     pub spans: Vec<Vec<Option<(u32, u32)>>>,
+    /// Per `impo` mesh, its part 0's span (Reach indexes the imposter's
+    /// meshes by its render model's mesh index: `render_objects_reach::imposters`).
+    pub mesh_spans: Vec<Option<(u32, u32)>>,
     pub bounds: Aabb,
     /// At most one node map: `vs_render_rigid_imposter`.
     pub rigid: bool,
@@ -456,6 +459,7 @@ pub fn read_imposter_geometry_for(impo: &TagFile, packing: ObjectImposterPacking
         vertices: Arc::from(object_imposter_vertices_for(&records, packing)),
         indices: Arc::from(indices),
         spans,
+        mesh_spans,
         bounds,
         rigid: elements(root, "node maps").len() <= 1,
         brightness: root.read_real("brightness adjustment").unwrap_or(0.0) + 1.0,

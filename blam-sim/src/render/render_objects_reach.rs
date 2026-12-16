@@ -65,18 +65,98 @@ pub const REACH_OBJECT_FADE_MODIFIER: f32 = 3.0;
 /// step not in haloreach.dll ([`reach_model_lod_postprocess`], X360 cite).
 pub fn reach_object_fade(begin: f32, disappear: f32, m: f32, sphere: &BoundingSphere) -> ObjectFade {
     let (b, d) = (begin * m, disappear * m);
-    ObjectFade::Reach { center: sphere.center, radius: sphere.radius, begin: b.min(d - 0.000_1), disappear: d, midrange: f32::INFINITY, close: f32::INFINITY }
+    ObjectFade::Reach {
+        center: sphere.center,
+        radius: sphere.radius,
+        begin: b.min(d - 0.000_1),
+        disappear: d,
+        midrange: f32::INFINITY,
+        close: f32::INFINITY,
+        imposter: ReachImposterSwap::None,
+        instance: f32::INFINITY,
+    }
 }
 
 /// `fade` with the midrange and close detail distances of `lod` (the
 /// object's own model's); another rule unchanged.
 pub fn with_reach_details(fade: ObjectFade, lod: Option<&ReachModelLod>) -> ObjectFade {
     match (fade, lod) {
-        (ObjectFade::Reach { center, radius, begin, disappear, .. }, Some(lod)) => {
-            ObjectFade::Reach { center, radius, begin, disappear, midrange: lod.midrange_detail, close: lod.close_detail }
-        }
+        (ObjectFade::Reach { center, radius, begin, disappear, imposter, .. }, Some(lod)) => ObjectFade::Reach {
+            center,
+            radius,
+            begin,
+            disappear,
+            midrange: lod.midrange_detail,
+            close: lod.close_detail,
+            imposter,
+            instance: lod.instance_disappear,
+        },
         _ => fade,
     }
+}
+
+/// How an object's model hands over to its imposter (`sub_18024B84C`, M
+/// haloreach.dll; [`reach_compute_lod_and_alpha`]), where an imposter is
+/// drawn for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum ReachImposterSwap {
+    /// No imposter: the model keeps its distance fade.
+    #[default]
+    None,
+    /// Policy `always`: the imposter takes the model's alpha, the model 0.
+    Always,
+    /// Policy `default`: `far` the imposter render distance times the
+    /// throttle's object fade modifier (`R·g1`). With `t = clamp((far − d) /
+    /// (min(1.5, far) + 1e-4), 0, 1)` the imposter is `(1 − t)·α` and the
+    /// model `α` while `t > 0`, 0 from there.
+    Past { far: f32 },
+}
+
+impl ReachImposterSwap {
+    /// The hand-over of `lod` at the throttle's object fade modifier `m`,
+    /// when its imposter `drawn` (an imposter model that loaded and a policy
+    /// other than `never`); none otherwise.
+    pub fn of(lod: &ReachModelLod, m: f32, drawn: bool) -> Self {
+        if !drawn || !lod.has_imposter() {
+            return Self::None;
+        }
+        match lod.policy {
+            ReachImposterPolicy::Always => Self::Always,
+            _ => Self::Past { far: lod.imposter_render * m },
+        }
+    }
+
+    /// `t` of the `default` ramp at LOD distance `d` (1 near, 0 past `far`);
+    /// 1 for [`Self::None`], 0 for [`Self::Always`].
+    fn ramp(self, d: f32) -> f32 {
+        match self {
+            Self::None => 1.0,
+            Self::Always => 0.0,
+            // `reach_fade_ramp(d, R, 1, 1.5, g1)` with `far = R·g1`.
+            Self::Past { far } => ((far - d) / (1.5_f32.min(far) + LOD_EPSILON)).clamp(0.0, 1.0),
+        }
+    }
+
+    /// The model's alpha under the hand-over, `alpha` its distance fade.
+    pub fn model(self, d: f32, alpha: f32) -> f32 {
+        if self.ramp(d) <= 0.0 { 0.0 } else { alpha }
+    }
+
+    /// The imposter's alpha (no camouflage: `v = 1`), `alpha` the model's
+    /// distance fade; 0 without an imposter.
+    pub fn imposter(self, d: f32, alpha: f32) -> f32 {
+        match self {
+            Self::None => 0.0,
+            _ => (1.0 - self.ramp(d)) * alpha,
+        }
+    }
+}
+
+/// The instance placements' alpha (`sub_18024B84C`'s instance byte):
+/// `min(model, ramp(d, instance disappear, 0.7, 4, g0))`, `model` the model
+/// alpha after the imposter hand-over, `d` unboosted, `g0` MCC's.
+pub fn reach_instance_alpha(d: f32, instance_disappear: f32, model: f32) -> f32 {
+    model.min(reach_fade_ramp(d, instance_disappear, 0.7, 4.0, ReachFadeThrottle::MCC.instance))
 }
 
 /// An alpha as `sub_18024B84C` stores it: `(int)(alpha · 255)`, truncated.
@@ -306,36 +386,38 @@ const DEAD_SHADOW_SCALE: f32 = 0.3;
 /// `sub_18024B84C`'s alphas (output bytes `+0x89..+0x8E` over 255, kept as
 /// reals here), with `sub_18024A810`'s tessellation fade.
 ///
-/// Where the object renderer reads them (MCC reach_tag_test, its
-/// visibility record the bytes at `+137..+142`), and what the renderer
-/// here does with each:
+/// Where the object renderer reads them (MCC haloreach.dll, the visibility
+/// record's bytes at `+137..+142`; `ida_q4_reach_imposters.md`), and what
+/// the renderer here does with each:
 /// - **model** (`+137`): the object draws only with it above 0
-///   (`sub_140880850`), stippled by its byte
-///   (`c_object_renderer::setup_per_object_render_state` →
-///   `sub_14089C690`). Drawn: [`reach_object_fade`]'s fade, the same
-///   value while no imposter stands in. The imposter's hand-over (the
-///   model 0 under `always`, and past the imposter ramp under `default`)
-///   is not applied, as no Reach object imposter is drawn (Halo 4's
-///   `model_fade` keeps the model likewise where its imposter is not
-///   drawn): applied alone it would leave nothing in the object's place.
+///   (`sub_18029A960`). MCC sets no stipple on any object draw
+///   (`setup_per_object_render_state` `sub_1802993E8` always passes fade
+///   byte 255); the model's fade here is [`reach_object_fade`]'s, with the
+///   imposter's hand-over where an imposter is drawn
+///   ([`ReachImposterSwap::model`]: 0 under `always`, and past the
+///   imposter ramp under `default`).
 /// - **instance** (`+138`, `min(model, instance groups')`): the object's
-///   instance placements draw only with it above 0 (`sub_140880850` →
-///   `sub_1408826D0`), under the model's fade byte. The level objects here
-///   draw no instance placements (their batches have no region, so
-///   `ReachObjectMeshes`' region filter leaves them out): nothing to gate.
-/// - **imposter** (`+139`): the imposter draws inverted at `255 −` it
-///   (`setup_per_object_render_state`, the imposter detail level;
-///   `sub_1408823C0`). No Reach object imposter is drawn; the value is
-///   ready where one would be (as `render_objects_halo4::imposters` draws
-///   Halo 4's).
+///   chosen instance placements draw only with it above 0
+///   (`sub_18029A960` → `sub_18029A238`). Drawn: the placements' own mesh
+///   at [`reach_instance_alpha`] (`DistanceFade::ObjectInstances`).
+/// - **imposter** (`+139`): whole (255) in the single-pass lighting pass,
+///   blended over the model below that in the static-lighting pass
+///   (`sub_18029A73C`). Drawn: [`ReachImposterSwap::imposter`]
+///   (`DistanceFade::ObjectImposter`, blam-render
+///   `render_objects_reach::imposters`).
 /// - **shadow** (`+140`): the lightmap shadow's fade
 ///   (`render_lightmap_shadows_reach`).
 /// - **midrange / close** (`+141`, `+142`): a byte of 0 skips the parts
 ///   flagged `draw cull distance medium` / `close` (`sub_140882B90`,
 ///   [`reach_detail_part_draws`]); the parts that draw take the model's
 ///   fade. Drawn: `DistanceFade::ObjectDetail`.
-/// - **tessellation** (`out+0x48`): the renderer here does not tessellate
-///   Reach objects; nothing reads it.
+/// - **tessellation** (`out+0x48`, written by `sub_18024A810`; MCC
+///   reach_tag_test `sub_1406EE6D0` → render info `+0x48`): computed but
+///   unused. MCC Reach does not tessellate objects: reach_tag_test's shader
+///   profiles are only `vs/ps/cs_5_0` (`0x142059F00`), it makes no HS/DS
+///   context calls, its topology table (`0x142058FE8`) has no patch lists
+///   and `render_tessellated_mesh` (`0x1420579E8`) is unreferenced
+///   (`ida_q4_reach_tessellation.md`). Nothing reads it here.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ReachLodAlphas {
     pub model: f32,
@@ -546,6 +628,31 @@ mod tests {
         assert!(reach_detail_part_draws(1.0 / 255.0, 0.0, medium), "a byte of 1 draws; the close alpha does not cull a medium part");
         assert!(!reach_detail_part_draws(0.99 / 255.0, 1.0, medium), "a byte of 0 culls");
         assert!(reach_detail_part_draws(0.0, 0.0, crate::models::models::DetailCull::default()), "control: no flag, no cull");
+    }
+
+    /// The hand-over the renderer draws ([`ReachImposterSwap`] over the
+    /// distance fade, the instance alpha after it) gives
+    /// `reach_compute_lod_and_alpha`'s model, imposter and instance alphas
+    /// at every distance, for each policy at MCC's throttle. Control: an
+    /// imposter not drawn hands nothing over.
+    #[test]
+    fn the_drawn_hand_over_is_the_games() {
+        let m = REACH_OBJECT_FADE_MODIFIER;
+        for policy in [ReachImposterPolicy::Default, ReachImposterPolicy::Never, ReachImposterPolicy::Always] {
+            let own = lod(policy, true);
+            let swap = ReachImposterSwap::of(&own, m, true);
+            for d in [0.0, 5.0, 28.0, 29.2, 29.9, 30.1, 45.0, 59.0, 61.0, 121.0, 135.0, 149.0, 151.0] {
+                let game = reach_compute_lod_and_alpha(&own, &ReachFadeThrottle::MCC, &at(d));
+                let (b, far) = (own.begin * m, own.disappear * m);
+                let alpha = if d >= far { 0.0 } else { ((far - d) / (far - b)).clamp(0.0, 1.0) };
+                let model = swap.model(d, alpha);
+                assert!((model - game.model).abs() < 1e-4, "{policy:?} model at {d}: {model} vs {game:?}");
+                assert!((swap.imposter(d, alpha) - game.imposter).abs() < 1e-4, "{policy:?} imposter at {d}");
+                assert!((reach_instance_alpha(d, own.instance_disappear, model) - game.instance).abs() < 1e-4, "{policy:?} instance at {d}");
+            }
+        }
+        assert_eq!(ReachImposterSwap::of(&lod(ReachImposterPolicy::Always, true), m, false), ReachImposterSwap::None, "control");
+        assert_eq!(ReachImposterSwap::None.model(1000.0, 0.5), 0.5);
     }
 
     /// The coverage is `reach_object_fade`'s distance fade, whatever the

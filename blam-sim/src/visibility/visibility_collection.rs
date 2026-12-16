@@ -791,14 +791,24 @@ pub enum DistanceFade {
     /// (`sub_18014E9E0` M haloreach.dll, the camera collection's LOD at
     /// +12; [`collection_lod_scale`]), the centre and radius the root
     /// object's bounding sphere, whatever part is drawn.
-    ObjectLod { center: [f32; 3], radius: f32, begin: f32, disappear: f32 },
+    /// `imposter`: the hand-over to the object's imposter, which takes the
+    /// model to 0 past it ([`ReachImposterSwap::model`](crate::render::render_objects_reach::ReachImposterSwap::model)).
+    ObjectLod { center: [f32; 3], radius: f32, begin: f32, disappear: f32, imposter: crate::render::render_objects_reach::ReachImposterSwap },
     /// A Reach object's part flagged `draw cull distance medium` or
     /// `close`: [`Self::ObjectLod`]'s alpha, 0 where a detail alpha it is
     /// flagged for stores a 0 byte
     /// ([`reach_detail_part_draws`](crate::render::render_objects_reach::reach_detail_part_draws));
     /// `midrange` and `close` the object's detail distances, `cull` the
     /// part's flags.
-    ObjectDetail { center: [f32; 3], radius: f32, begin: f32, disappear: f32, midrange: f32, close: f32, cull: crate::models::models::DetailCull },
+    ObjectDetail { center: [f32; 3], radius: f32, begin: f32, disappear: f32, midrange: f32, close: f32, cull: crate::models::models::DetailCull, imposter: crate::render::render_objects_reach::ReachImposterSwap },
+    /// A Reach object's imposter: [`ReachImposterSwap::imposter`](crate::render::render_objects_reach::ReachImposterSwap::imposter)
+    /// of [`Self::ObjectLod`]'s distance fade.
+    ObjectImposter { center: [f32; 3], radius: f32, begin: f32, disappear: f32, imposter: crate::render::render_objects_reach::ReachImposterSwap },
+    /// A Reach object's instance placements:
+    /// [`reach_instance_alpha`](crate::render::render_objects_reach::reach_instance_alpha)
+    /// over [`Self::ObjectLod`]'s model alpha, `instance` the object's own
+    /// model's instance disappear distance.
+    ObjectInstances { center: [f32; 3], radius: f32, begin: f32, disappear: f32, imposter: crate::render::render_objects_reach::ReachImposterSwap, instance: f32 },
     /// Halo 4 object models: the `Linear` rule over the LOD distance of the
     /// sphere `alpha` is given, `max(0, |centre − eye| − radius) ·
     /// collection_lod_scale(view)` (`c_visibility_collection::
@@ -871,9 +881,31 @@ impl FadeRange {
         match fade {
             ObjectFade::None => FadeRange::default(),
             ObjectFade::Halo3 { begin, disappear } => FadeRange::halo3_object(begin, disappear),
-            ObjectFade::Reach { center, radius, begin, disappear, .. } => {
-                FadeRange { distance: Some(DistanceFade::ObjectLod { center, radius, begin, disappear }), ..FadeRange::default() }
+            ObjectFade::Reach { center, radius, begin, disappear, imposter, .. } => {
+                FadeRange { distance: Some(DistanceFade::ObjectLod { center, radius, begin, disappear, imposter }), ..FadeRange::default() }
             }
+        }
+    }
+
+    /// A Reach object's imposter's fade ([`DistanceFade::ObjectImposter`]);
+    /// `None` for another rule.
+    pub fn of_object_imposter(fade: crate::render::render_objects::ObjectFade) -> Option<FadeRange> {
+        match fade {
+            crate::render::render_objects::ObjectFade::Reach { center, radius, begin, disappear, imposter, .. } => {
+                Some(FadeRange { distance: Some(DistanceFade::ObjectImposter { center, radius, begin, disappear, imposter }), ..FadeRange::default() })
+            }
+            _ => None,
+        }
+    }
+
+    /// A Reach object's instance placements' fade
+    /// ([`DistanceFade::ObjectInstances`]); another rule, the object's.
+    pub fn of_object_instances(fade: crate::render::render_objects::ObjectFade) -> FadeRange {
+        match fade {
+            crate::render::render_objects::ObjectFade::Reach { center, radius, begin, disappear, imposter, instance, .. } => {
+                FadeRange { distance: Some(DistanceFade::ObjectInstances { center, radius, begin, disappear, imposter, instance }), ..FadeRange::default() }
+            }
+            _ => FadeRange::of_object(fade),
         }
     }
 
@@ -883,8 +915,8 @@ impl FadeRange {
     pub fn of_object_part(fade: crate::render::render_objects::ObjectFade, cull: Option<crate::models::models::DetailCull>) -> FadeRange {
         use crate::render::render_objects::ObjectFade;
         match (fade, cull) {
-            (ObjectFade::Reach { center, radius, begin, disappear, midrange, close }, Some(cull)) => {
-                FadeRange { distance: Some(DistanceFade::ObjectDetail { center, radius, begin, disappear, midrange, close, cull }), ..FadeRange::default() }
+            (ObjectFade::Reach { center, radius, begin, disappear, midrange, close, imposter, .. }, Some(cull)) => {
+                FadeRange { distance: Some(DistanceFade::ObjectDetail { center, radius, begin, disappear, midrange, close, cull, imposter }), ..FadeRange::default() }
             }
             _ => FadeRange::of_object(fade),
         }
@@ -924,21 +956,36 @@ impl FadeRange {
                     let lod = (d - sphere.radius).max(0.0) * collection_lod_scale(view);
                     linear_fade(lod, begin, disappear)
                 }
-                DistanceFade::ObjectLod { center, radius, begin, disappear } => {
-                    let lod = (length(sub(center, view.position)) - radius).max(0.0) * collection_lod_scale(view);
-                    linear_fade(lod, begin, disappear)
+                DistanceFade::ObjectLod { center, radius, begin, disappear, imposter } => {
+                    let lod = object_lod_distance(view, center, radius);
+                    imposter.model(lod, linear_fade(lod, begin, disappear))
                 }
-                DistanceFade::ObjectDetail { center, radius, begin, disappear, midrange, close, cull } => {
+                DistanceFade::ObjectDetail { center, radius, begin, disappear, midrange, close, cull, imposter } => {
                     use crate::render::render_objects_reach::{reach_detail_alpha, reach_detail_part_draws};
-                    let lod = (length(sub(center, view.position)) - radius).max(0.0) * collection_lod_scale(view);
-                    let model = linear_fade(lod, begin, disappear);
+                    let lod = object_lod_distance(view, center, radius);
+                    let model = imposter.model(lod, linear_fade(lod, begin, disappear));
                     let draws = reach_detail_part_draws(reach_detail_alpha(lod, midrange, model), reach_detail_alpha(lod, close, model), cull);
                     if draws { model } else { 0.0 }
+                }
+                DistanceFade::ObjectImposter { center, radius, begin, disappear, imposter } => {
+                    let lod = object_lod_distance(view, center, radius);
+                    imposter.imposter(lod, linear_fade(lod, begin, disappear))
+                }
+                DistanceFade::ObjectInstances { center, radius, begin, disappear, imposter, instance } => {
+                    let lod = object_lod_distance(view, center, radius);
+                    let model = imposter.model(lod, linear_fade(lod, begin, disappear));
+                    crate::render::render_objects_reach::reach_instance_alpha(lod, instance, model)
                 }
             };
         }
         alpha
     }
+}
+
+/// A Reach object's LOD distance from `view`: `max(0, |centre − eye| −
+/// radius) · collection_lod_scale(view)` (`sub_18014E9E0`).
+pub fn object_lod_distance(view: &View, center: [f32; 3], radius: f32) -> f32 {
+    (length(sub(center, view.position)) - radius).max(0.0) * collection_lod_scale(view)
 }
 
 /// Whole to `begin`, nothing from `disappear`, linear between.

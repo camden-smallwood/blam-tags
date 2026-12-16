@@ -285,6 +285,9 @@ pub struct ReachPart {
     pub screen_effects: Option<Arc<crate::render::screen_postprocess_reach::ReachLevelScreen>>,
     /// The instance imposters (W8), made per view.
     pub imposters: Option<Arc<crate::structures::structure_instance_imposters_reach::ReachImposters>>,
+    /// The placed objects' imposters, chosen per view
+    /// (`render_objects_reach::imposters`).
+    pub object_imposters: Option<Arc<crate::render::render_objects_reach::imposters::ReachObjectImposters>>,
     /// The instance groups' MOPPs: the static lighting's instanced geometry
     /// in the game's collection order (`games::reach::instance_order`,
     /// applied by `debug_frame::walk_level`).
@@ -545,6 +548,9 @@ impl ReachPart {
             if let Some(imposters) = &self.imposters {
                 imposters.set_exposure_stops(stops);
             }
+            if let Some(imposters) = &self.object_imposters {
+                imposters.set_exposure_stops(stops);
+            }
             if let Some(lighting) = &self.lighting {
                 lighting.lights.set_exposure(stops_exposure(stops)[0]);
             }
@@ -573,6 +579,12 @@ impl ReachPart {
         if let (Some(imposters), Some(view)) = (&self.imposters, view.as_ref()) {
             let clusters = self.frame_clusters.lock().ok().and_then(|held| held.clone());
             stages.extend(imposters.stages_in(view, clusters.as_deref()));
+        }
+        // After the instance imposters (`c_imposter_renderer::render`,
+        // M `sub_18025AFFC`).
+        if let (Some(imposters), Some(view)) = (&self.object_imposters, view.as_ref()) {
+            let clusters = self.frame_clusters.lock().ok().and_then(|held| held.clone());
+            stages.extend(imposters.stages(view, clusters.as_deref()));
         }
         if let (Some(decorators), Some(view)) = (&self.decorator_view, view.as_ref()) {
             *decorators.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*view);
@@ -1068,6 +1080,10 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     let sky_follow: crate::render_methods::render_method_submit_reach::SkyFollow;
     let placed;
     let level_shields;
+    // The objects' imposters, read before the models are meshed: an object
+    // with one hands its model over by its policy.
+    let (mut object_imposters, mut object_imposters_built) = crate::render::render_objects_reach::imposters::ReachObjectImposters::load(&source.host, &tag_source, &mut objects, &mut notes);
+    let object_imposter_stages;
     {
         let mut builder = ReachObjectMeshes::new(&source.host, &tag_source, &mut shaders, DepthConvention::Direct);
         let first_mesh = out.scene.meshes.len() as u32;
@@ -1076,7 +1092,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             placed = halo3_place_object_meshes(&mut out.scene, &objects, &mut build);
         }
         // Their parts flagged for the midrange or close detail fade by it.
-        crate::render::render_objects_reach::apply_detail_culls(&mut out.scene, &objects, placed.instances.clone(), builder.detail_culls());
+        crate::render::render_objects_reach::apply_detail_culls(&mut out.scene, &objects, placed.instances.clone(), builder.detail_culls(), builder.instance_meshes());
         // The placed cloth, stepped on the level's clock (`effects::cloth`):
         // Reach's records, the node indices 48 bytes in.
         out.cloth = crate::objects::cloth::LevelCloth::of_placed(&source.host,
@@ -1122,6 +1138,14 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         notes.extend(level_shields.notes.iter().map(|note| format!("effect shields: {note}")));
         let table: Arc<[ReachObjectLighting]> = Arc::from(lights.as_slice());
         builder.finish(&table, Some(&cubemaps));
+        let first_instance = out.scene.instances.len() as u32;
+        let first_mesh = out.scene.meshes.len() as u32;
+        let drawn;
+        (object_imposter_stages, drawn) = object_imposters.place(&mut out.scene, &objects, &tag_source, builder.shaders().0, &table, &mut notes);
+        object_imposters_built.drawn = drawn;
+        name_layer(out, layers.len() as u16, first_instance..out.scene.instances.len() as u32, first_mesh);
+        layers.push("reach object imposters");
+        notes.push(format!("object imposters: {object_imposters_built:?}"));
         object_materials.extend(builder.materials());
         if device_animations.iter().any(Option::is_some) {
             for material in &object_materials {
@@ -1183,6 +1207,11 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     // 4. The screen fog (stage 12): the fog table, then the strip.
     let mut stages = vec![(ReachSlot::Albedo, albedo_decals_stage(LEVEL_TAGS))];
     let mut layer_shaders: Vec<ShaderStage> = level_shields.shaders.clone();
+    for stage in object_imposter_stages {
+        if !layer_shaders.iter().any(|known| known.id() == stage.id()) {
+            layer_shaders.push(stage);
+        }
+    }
     let cluster_atmosphere = cluster.and_then(|c| assembly.cluster_atmosphere(c));
     let eye = blam_tags::math::RealPoint3d { x: camera.position.x, y: camera.position.y, z: camera.position.z };
     let with_lights = assembly.atmosphere.sample(cluster_atmosphere, eye).is_some_and(|(_, _, constants)| constants.fog_type == 2);
@@ -1740,6 +1769,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         fog_hidden: Default::default(),
         screen_effects,
         imposters,
+        object_imposters: (!object_imposters.entries.is_empty()).then(|| Arc::new(object_imposters)),
         instance_order,
         patchy,
         flocks,
@@ -1824,7 +1854,7 @@ fn add_skies(level: &Level, provider: &mut blam_sim::tag_files::BackendTags, sce
             continue;
         };
         let variant = definition.variant("");
-        let regions = RegionMask { permutations: model.region_permutations(variant) };
+        let regions = RegionMask { permutations: model.region_permutations(variant), instances: 0 };
         let first = scene.instances.len() as u32;
         for (part, (mesh, node)) in meshes.build(scene, &model, &regions).into_iter().enumerate() {
             let transform = blam_tags::math::matrix_math::compose(&IDENTITY_TRANSFORM, &node);
@@ -1972,6 +2002,7 @@ mod tests {
             fog_hidden: Default::default(),
             screen_effects: None,
             imposters: None,
+            object_imposters: None,
             instance_order: None,
             patchy: None,
             flocks: None,
@@ -3151,6 +3182,7 @@ mod tests {
             fog_hidden: Default::default(),
             screen_effects: None,
             imposters: None,
+            object_imposters: None,
             instance_order: None,
             patchy: None,
             flocks: None,

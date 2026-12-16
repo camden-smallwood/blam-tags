@@ -76,6 +76,9 @@ pub struct ReachObjectMeshes<'a> {
     /// `close`, by scene mesh: [`apply_detail_culls`] fades their
     /// instances by the detail rule.
     culls: HashMap<u32, DetailCull>,
+    /// The meshes built of instance placements, by scene mesh:
+    /// [`apply_detail_culls`] fades their instances by the instance alpha.
+    instance_meshes: std::collections::HashSet<u32>,
     pub notes: Vec<String>,
     resolve_reader: TagLoader,
     resolve_caches: crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
@@ -93,6 +96,7 @@ impl<'a> ReachObjectMeshes<'a> {
             maps: NodeMaps::new(),
             takes_shield: HashMap::new(),
             culls: HashMap::new(),
+            instance_meshes: std::collections::HashSet::new(),
             notes: Vec::new(),
             resolve_reader: crate::host::loader_for(host, source, true),
             resolve_caches: crate::host::resolve_caches(source),
@@ -275,20 +279,42 @@ impl<'a> ReachObjectMeshes<'a> {
             };
             model.regions[at].1.get(chosen).is_some_and(|name| name.eq_ignore_ascii_case(permutation))
         };
-        // Its instance placements' batches (no region, `instances_batch`)
-        // are not drawn: `drawn` finds no region of theirs.
+        // Its instance placements (`instances_batch`: no region of their
+        // own): those the variant chose that a drawn permutation's
+        // `instance mask` allows (`RenderModelInstances::visible`).
+        let shown: Vec<(&str, &str)> = model
+            .regions
+            .iter()
+            .enumerate()
+            .filter_map(|(at, (region, permutations))| {
+                let chosen = match regions.permutations.get(at) {
+                    Some(Some(index)) => usize::from(*index),
+                    Some(None) => return None,
+                    None => 0,
+                };
+                Some((region.as_str(), permutations.get(chosen)?.as_str()))
+            })
+            .collect();
+        let placements = preview.instances.visible(regions.instances, shown.iter().copied());
+        let placement_of = |index: usize| preview.instances.batches.get(&index).copied();
         let batches: Vec<_> = preview
             .batches
             .iter()
             .enumerate()
-            .filter(|(_, batch)| matches!(batch.layer, RenderModelLayer::Render) && drawn(&batch.region_name, &batch.permutation_name))
+            .filter(|(index, batch)| {
+                matches!(batch.layer, RenderModelLayer::Render)
+                    && match placement_of(*index) {
+                        Some(placement) => blam_sim::models::models::RenderModelInstances::has(placements, placement),
+                        None => drawn(&batch.region_name, &batch.permutation_name),
+                    }
+            })
             .collect();
         let wanted: Vec<usize> = batches.iter().map(|(_, batch)| usize::from(batch.material_index)).collect();
         self.build_materials(scene, preview, &wanted);
         // The parts, grouped by the detail alphas that cull them (none
-        // first): each group a mesh of its own, so its instance fades by
-        // its own rule ([`apply_detail_culls`]).
-        let mut groups: Vec<(Option<DetailCull>, Vec<MeshPart>)> = vec![(None, Vec::new())];
+        // first), the instance placements apart: each group a mesh of its
+        // own, so its instance fades by its own rule ([`apply_detail_culls`]).
+        let mut groups: Vec<(PartFade, Vec<MeshPart>)> = vec![(PartFade::Model(None), Vec::new())];
         let mut slots = DEFAULT_NODE_SLOTS;
         for (index, batch) in batches {
             let Some(material) = preview.materials.get(usize::from(batch.material_index)) else { continue };
@@ -303,20 +329,26 @@ impl<'a> ReachObjectMeshes<'a> {
                 kind: if *blended { PartKind::Transparent } else { PartKind::Opaque },
                 sort: batch.sort_position.map(|place| SortPoint { position: place.point, farther: 0.0, plane: None }),
             };
-            let cull = preview.detail_culls.get(&index).copied();
-            match groups.iter_mut().find(|(c, _)| *c == cull) {
+            let fade = if placement_of(index).is_some() { PartFade::Instances } else { PartFade::Model(preview.detail_culls.get(&index).copied()) };
+            match groups.iter_mut().find(|(c, _)| *c == fade) {
                 Some((_, parts)) => parts.push(part),
-                None => groups.push((cull, vec![part])),
+                None => groups.push((fade, vec![part])),
             }
         }
         let mut out = Vec::new();
-        for (cull, parts) in groups {
+        for (fade, parts) in groups {
             if parts.is_empty() {
                 continue;
             }
             let mesh = self.push_mesh(scene, source_vertices, &preview.indices, parts, slots, (bounds_min, bounds_max))?;
-            if let Some(cull) = cull {
-                self.culls.insert(mesh.0, cull);
+            match fade {
+                PartFade::Model(Some(cull)) => {
+                    self.culls.insert(mesh.0, cull);
+                }
+                PartFade::Model(None) => {}
+                PartFade::Instances => {
+                    self.instance_meshes.insert(mesh.0);
+                }
             }
             out.push((mesh, IDENTITY_FRAME));
         }
@@ -354,24 +386,45 @@ impl<'a> ReachObjectMeshes<'a> {
     pub fn detail_culls(&self) -> &HashMap<u32, DetailCull> {
         &self.culls
     }
+
+    /// The meshes of instance placements built so far, by scene mesh.
+    pub fn instance_meshes(&self) -> &std::collections::HashSet<u32> {
+        &self.instance_meshes
+    }
+}
+
+/// Which alpha a group of a model's parts draws at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartFade {
+    /// The model's, culled by the detail alphas of these flags.
+    Model(Option<DetailCull>),
+    /// The instance placements' (`sub_18024B84C`'s instance byte).
+    Instances,
 }
 
 /// The detail-culled parts' fade (`culls`, [`ReachObjectMeshes::detail_culls`])
-/// on the objects' instances `instances` of `scene` (as
-/// `halo3_place_object_meshes` placed them from `objects`): Reach's object
-/// renderer leaves a part flagged `draw cull distance medium` or `close`
-/// out once the object's midrange or close detail alpha stores 0
-/// (`FadeRange::of_object_part`); the rest keep the object's fade.
-/// Returns how many instances it changed.
-pub fn apply_detail_culls(scene: &mut Scene, objects: &crate::render::render_objects::Halo3LevelObjects, instances: std::ops::Range<u32>, culls: &HashMap<u32, DetailCull>) -> usize {
+/// and the instance placements' (`instance_meshes`,
+/// [`ReachObjectMeshes::instance_meshes`]) on the objects' instances
+/// `instances` of `scene` (as `halo3_place_object_meshes` placed them from
+/// `objects`): Reach's object renderer leaves a part flagged `draw cull
+/// distance medium` or `close` out once the object's midrange or close
+/// detail alpha stores 0 (`FadeRange::of_object_part`); the rest keep the
+/// object's fade. Its instance placements draw at the instance alpha
+/// (`FadeRange::of_object_instances`). Returns how many instances it
+/// changed.
+pub fn apply_detail_culls(scene: &mut Scene, objects: &crate::render::render_objects::Halo3LevelObjects, instances: std::ops::Range<u32>, culls: &HashMap<u32, DetailCull>, instance_meshes: &std::collections::HashSet<u32>) -> usize {
     use blam_sim::visibility::visibility_collection::FadeRange;
     let mut changed = 0;
     for index in instances {
         let Some(instance) = scene.instances.get_mut(index as usize) else { continue };
-        let Some(&cull) = culls.get(&instance.mesh.0) else { continue };
+        let cull = culls.get(&instance.mesh.0).copied();
+        let placements = instance_meshes.contains(&instance.mesh.0);
+        if cull.is_none() && !placements {
+            continue;
+        }
         let crate::render::render_picking::Picked::Object(object) = instance.pick.decode() else { continue };
         let Some(object) = objects.objects.get(object as usize) else { continue };
-        instance.fade = FadeRange::of_object_part(object.fade, Some(cull));
+        instance.fade = if placements { FadeRange::of_object_instances(object.fade) } else { FadeRange::of_object_part(object.fade, cull) };
         changed += 1;
     }
     changed
@@ -465,6 +518,91 @@ mod tests {
         assert_eq!(wet.dim_point_light, 0.5, "control");
     }
 
+    /// With the Reach kit: a placed marine (its render model's instance
+    /// placements are its gear; its default variant's instance group
+    /// chooses some) draws the chosen placements its permutations allow as
+    /// a mesh of their own at the instance alpha (`sub_18024B84C`'s
+    /// instance byte, `sub_18029A960`'s gate): `min(model, ramp(d, instance
+    /// disappear, 0.7, 4))`, so the gear goes at the instance distance while
+    /// the body stays; with the imposter's hand-over the gear goes with the
+    /// model. Control: the body's parts keep the model's fade.
+    #[test]
+    fn kit_marine_gear_fades_at_the_instance_distance() {
+        use blam_sim::objects::object_placement::ObjectType;
+        use blam_sim::render::render_objects::ObjectFade;
+        use blam_sim::render::render_objects_reach::{ReachFadeThrottle, ReachImposterPolicy, ReachImposterSwap, ReachLodView, REACH_OBJECT_FADE_MODIFIER, reach_compute_lod_and_alpha};
+        use blam_sim::render::render_view::DepthConvention;
+        use blam_sim::visibility::visibility_collection::{FadeRange, collection_lod_scale};
+        use crate::render::render_objects::halo3_place_object_meshes;
+        use crate::render::render_scene::Scene;
+        let path = "objects\\characters\\marine\\marine";
+        let placing = crate::render::render_objects_reach::shield_impact::level::tests::kit_objects_placing(
+            blam_tags::game::GameId::HaloReach,
+            "levels\\multi\\35_island\\35_island",
+            &[(ObjectType::Biped, "biped", path)],
+        );
+        let Some((objects, source, added)) = placing else { return };
+        let object = added[0];
+        let chosen = objects.chosen_instances(object);
+        let lod = objects.definition_of(object).and_then(|d| d.reach_lod).expect("a Reach model");
+        eprintln!("NOTE marine: variant {:?}, chosen {chosen:#x}, {lod:?}", objects.objects[object].variant);
+        assert_ne!(chosen, 0, "the variant's instance group chooses gear");
+        let ObjectFade::Reach { center, radius, begin, disappear, instance, .. } = objects.objects[object].fade else { panic!("a Reach fade") };
+        assert_eq!(instance, lod.instance_disappear);
+        let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&crate::host::test_host(), &source);
+        let mut scene = Scene::default();
+        let mut builder = super::ReachObjectMeshes::new(&crate::host::test_host(), &source, &mut shaders, DepthConvention::Direct);
+        let placed = {
+            let mut build = |s: &mut Scene, m: &_, r: &_, pose: Option<&[[f32; 4]]>| builder.build_posed(s, m, r, pose);
+            halo3_place_object_meshes(&mut scene, &objects, &mut build)
+        };
+        super::apply_detail_culls(&mut scene, &objects, placed.instances.clone(), builder.detail_culls(), builder.instance_meshes());
+        let pick = objects.instances[objects.instance(object).expect("drawn") as usize].pick;
+        let mine: Vec<u32> = placed.instances.filter(|&i| scene.instances[i as usize].pick == pick).collect();
+        let gear: Vec<u32> = mine.iter().copied().filter(|&i| builder.instance_meshes().contains(&scene.instances[i as usize].mesh.0)).collect();
+        let body: Vec<u32> = mine.iter().copied().filter(|&i| !builder.instance_meshes().contains(&scene.instances[i as usize].mesh.0) && !builder.detail_culls().contains_key(&scene.instances[i as usize].mesh.0)).collect();
+        assert!(!gear.is_empty() && !body.is_empty(), "gear {gear:?} body {body:?}");
+        let view_at = |lod: f32| {
+            let camera = |x: f32| blam_sim::camera::flying_camera::FlyingCamera { position: blam_tags::math::RealPoint3d { x, y: center[1], z: center[2] }, yaw: 0.0, pitch: 0.0, fov_y: 1.2, speed: 1.0 }.view([640, 360]);
+            let k = collection_lod_scale(&camera(0.0));
+            camera(center[0] - radius - lod / k)
+        };
+        let alpha = |i: u32, lod: f32| {
+            let sphere = crate::render::render_visibility::instance_sphere(&scene, i).expect("a sphere");
+            scene.instances[i as usize].fade.alpha(&view_at(lod), &sphere)
+        };
+        // MCC's alphas, the model unhanded (no imposter loaded here).
+        let game = |d: f32| {
+            let own = blam_sim::render::render_objects_reach::ReachModelLod { begin: begin / REACH_OBJECT_FADE_MODIFIER, disappear: disappear / REACH_OBJECT_FADE_MODIFIER, policy: ReachImposterPolicy::Never, ..lod };
+            reach_compute_lod_and_alpha(&own, &ReachFadeThrottle::MCC, &ReachLodView { distance: d, camo: 0.0, shadow_scale: 1.0, ticks_since_death: None })
+        };
+        assert!(instance + 1.0 < begin, "the gear goes before the body fades");
+        for d in [instance - 5.0, instance - 1.0, instance + 0.5, begin - 1.0] {
+            let expected = game(d);
+            eprintln!("NOTE d {d}: {expected:?}");
+            for &i in &gear {
+                assert!((alpha(i, d) - expected.instance).abs() < 1e-3, "gear at {d}: {} vs {}", alpha(i, d), expected.instance);
+            }
+            for &i in &body {
+                assert!((alpha(i, d) - expected.model).abs() < 1e-3, "control: the body at {d}");
+            }
+        }
+        assert_eq!(alpha(gear[0], instance + 0.5), 0.0, "past the instance distance the gear is gone");
+        assert!(alpha(body[0], instance + 0.5) > 0.0, "the body stays");
+        // With the imposter's hand-over the gear goes with the model.
+        let far = lod.imposter_render * REACH_OBJECT_FADE_MODIFIER;
+        let mut fade = objects.objects[object].fade;
+        if let ObjectFade::Reach { imposter, .. } = &mut fade {
+            *imposter = ReachImposterSwap::Past { far };
+        }
+        let handed = FadeRange::of_object_instances(fade);
+        let sphere = crate::render::render_visibility::instance_sphere(&scene, gear[0]).expect("a sphere");
+        if far + 0.5 < instance {
+            assert_eq!(handed.alpha(&view_at(far + 0.5), &sphere), 0.0, "the model handed over takes its gear");
+        }
+        assert!(handed.alpha(&view_at(far - 2.0), &sphere) > 0.0);
+    }
+
     /// With the Reach kit: a placed `generator_x_large` (a machine whose
     /// render model flags parts `draw cull distance medium` and `close`,
     /// its model's detail distances all unset, so `model_postprocess_lod`'s
@@ -493,7 +631,7 @@ mod tests {
         let Some((objects, source, added)) = placing else { return };
         assert_eq!(added.len(), 1, "the placed generator is created");
         let object = added[0];
-        let ObjectFade::Reach { center, radius, begin, disappear, midrange, close } = objects.objects[object].fade else {
+        let ObjectFade::Reach { center, radius, begin, disappear, midrange, close, .. } = objects.objects[object].fade else {
             panic!("a Reach fade: {:?}", objects.objects[object].fade);
         };
         eprintln!("NOTE generator: begin {begin} disappear {disappear} midrange {midrange} close {close} radius {radius}");
@@ -505,7 +643,7 @@ mod tests {
             let mut build = |s: &mut Scene, m: &_, r: &_, pose: Option<&[[f32; 4]]>| builder.build_posed(s, m, r, pose);
             halo3_place_object_meshes(&mut scene, &objects, &mut build)
         };
-        let changed = super::apply_detail_culls(&mut scene, &objects, placed.instances.clone(), builder.detail_culls());
+        let changed = super::apply_detail_culls(&mut scene, &objects, placed.instances.clone(), builder.detail_culls(), builder.instance_meshes());
         let pick = objects.instances[objects.instance(object).expect("drawn") as usize].pick;
         let mine: Vec<u32> = placed.instances.filter(|&i| scene.instances[i as usize].pick == pick).collect();
         let cull_of = |i: u32| builder.detail_culls().get(&scene.instances[i as usize].mesh.0).copied();
@@ -546,4 +684,5 @@ mod tests {
     }
 }
 
+pub mod imposters;
 pub mod shield_impact;

@@ -28,6 +28,21 @@ pub struct RenderModelInstances {
     pub empty_regions: std::collections::BTreeSet<String>,
 }
 
+impl RenderModelInstances {
+    /// `model_compute_instance_bitfield_visible`: of the placements
+    /// `chosen` (the variant's instance group's), those some drawn
+    /// `(region, permutation)` allows by its `instance mask`.
+    pub fn visible<'a>(&self, chosen: u128, drawn: impl IntoIterator<Item = (&'a str, &'a str)>) -> u128 {
+        chosen & drawn.into_iter().filter_map(|(region, permutation)| self.masks.get(region)?.get(permutation)).fold(0, |mask, permutation| mask | permutation)
+    }
+
+    /// Whether placement `index` is in `mask` (a mask holds 128; one past
+    /// them is never chosen).
+    pub fn has(mask: u128, index: usize) -> bool {
+        u32::try_from(index).ok().and_then(|shift| mask.checked_shr(shift)).unwrap_or(0) & 1 != 0
+    }
+}
+
 /// Which detail alphas cull a part (its `part flags`' `draw cull distance
 /// medium` and `draw cull distance close`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

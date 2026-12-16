@@ -24,8 +24,12 @@ pub enum ObjectFade {
     /// `midrange` and `close`: the object's own model's midrange and close
     /// detail disappear distances (postprocessed), which cull the parts
     /// flagged for them ([`render_objects_reach::reach_detail_part_draws`](super::render_objects_reach::reach_detail_part_draws));
-    /// infinite where unknown.
-    Reach { center: [f32; 3], radius: f32, begin: f32, disappear: f32, midrange: f32, close: f32 },
+    /// infinite where unknown. `imposter`: how the model hands over to its
+    /// imposter, where one is drawn ([`render_objects_reach::ReachImposterSwap`](super::render_objects_reach::ReachImposterSwap)).
+    /// `instance`: the object's own model's instance disappear distance
+    /// (postprocessed), which fades its instance placements; infinite where
+    /// unknown.
+    Reach { center: [f32; 3], radius: f32, begin: f32, disappear: f32, midrange: f32, close: f32, imposter: super::render_objects_reach::ReachImposterSwap, instance: f32 },
 }
 
 /// MCC's `object fade modifier`: the throttle's (1 in

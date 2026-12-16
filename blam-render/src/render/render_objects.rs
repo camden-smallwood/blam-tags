@@ -96,6 +96,10 @@ pub struct ObjectId(pub u32);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegionMask {
     pub permutations: Vec<Option<u16>>,
+    /// The render model's instance placements the object's variant chose
+    /// (`LevelObjects::chosen_instances`), bit `i` placement `i`; which of
+    /// them draw is the permutations' masks' say.
+    pub instances: u128,
 }
 
 /// Where an object's function values sit in the scene's function table.
@@ -740,7 +744,7 @@ use blam_sim::geometry::geometry_sampling::Sh9Light;
 /// The permutation each region of `object`'s model draws, as the scene's
 /// mask.
 pub fn region_mask(object: &LevelObject) -> RegionMask {
-    RegionMask { permutations: object.permutations.clone() }
+    RegionMask { permutations: object.permutations.clone(), instances: 0 }
 }
 
 /// The level's objects as the renderer holds them: the engine's object list
@@ -1044,7 +1048,7 @@ pub struct PlacedCloth {
 impl Eq for PlacedCloth {}
 
 /// Meshes built, by model and region mask.
-type BuiltMeshes = HashMap<(u32, Vec<Option<u16>>), Vec<(MeshId, [f32; 12])>>;
+type BuiltMeshes = HashMap<(u32, Vec<Option<u16>>, u128), Vec<(MeshId, [f32; 12])>>;
 
 /// `vertices` (the preview's, naming the skeleton's nodes) skinned on the
 /// CPU by `rows` (three a node, object space), as the games' skinned vertex
@@ -1139,14 +1143,14 @@ pub fn halo3_place_object_meshes_except(scene: &mut Scene, objects: &Halo3LevelO
             continue;
         }
         let (Some(instance), Some(model)) = (objects.instance(index), object.model) else { continue };
-        let regions = region_mask(object);
+        let regions = RegionMask { instances: objects.chosen_instances(index), ..region_mask(object) };
         let Some(model_data) = objects.models.get(model as usize) else { continue };
         // A stored pose is built into a mesh of the object's own
         // ([`pose_preview_vertices`]); the rest share one per model and mask.
         let pieces = match &object.pose {
             Some(rows) => meshes(scene, model_data, &regions, Some(rows)),
             None => {
-                let key = (model, object.permutations.clone());
+                let key = (model, object.permutations.clone(), regions.instances);
                 built.entry(key).or_insert_with(|| meshes(scene, model_data, &regions, None)).clone()
             }
         };

@@ -48,6 +48,9 @@ pub const SCREEN_LAYOUT: VertexLayoutId = VertexLayoutId(0x0400);
 pub const TINY_POSITION_LAYOUT: VertexLayoutId = VertexLayoutId(0x0401);
 /// `s_instance_imposter_vertex` (vertex type 26).
 pub const INSTANCE_IMPOSTER_LAYOUT: VertexLayoutId = VertexLayoutId(0x0402);
+/// `s_object_imposter_vertex` (`_vertex_type_object_imposter`), as Halo 4's
+/// object imposters lay it (`render_objects_halo4::imposters::OBJECT_IMPOSTER_ATTRIBUTES`).
+pub const OBJECT_IMPOSTER_LAYOUT: VertexLayoutId = VertexLayoutId(0x0404);
 /// The decorators' own fetch (`//@generate decorator`: "defined as 'world'
 /// vertex type, even though it really doesn't have a vertex type").
 pub const DECORATOR_LAYOUT: VertexLayoutId = VertexLayoutId(0x0403);
@@ -57,6 +60,7 @@ fn explicit_layout(shader: ReachExplicit) -> VertexLayoutId {
     match shader {
         ReachExplicit::ShadowApply(_) => TINY_POSITION_LAYOUT,
         ReachExplicit::InstanceImposter(_) => INSTANCE_IMPOSTER_LAYOUT,
+        ReachExplicit::ObjectImposter(_) => OBJECT_IMPOSTER_LAYOUT,
         ReachExplicit::Decorator(_) => DECORATOR_LAYOUT,
         ReachExplicit::ShieldImpact(_) => crate::render_methods::render_method_submit_reach::reach_skinned_layout().id(),
         ReachExplicit::WaterRipple(_) | ReachExplicit::ScreenAtmFog(_) | ReachExplicit::ShadowSinglePassApply | ReachExplicit::PatchyFog(_) | ReachExplicit::PlanarFog(_) => SCREEN_LAYOUT,
@@ -333,6 +337,10 @@ pub enum ReachExplicit {
     PlanarFog(&'static str),
     /// Explicit 117: `default` the polygon, `albedo` the atlas card.
     InstanceImposter(&'static str),
+    /// `explicit\render_imposter` (`//@generate object_imposter`), an
+    /// object's imposter: `default` the lit polygon into the accumulation
+    /// and the normal.
+    ObjectImposter(&'static str),
     /// A decorator set's shader, `shaders\decorators\<file>` (the
     /// `render shader` option's, `get_decorator_explicit_shader`).
     Decorator(&'static str),
@@ -376,6 +384,7 @@ impl ReachExplicit {
             Self::PatchyFog(_) => "explicit\\patchy_fog",
             Self::PlanarFog(_) => "explicit\\planar_fog",
             Self::InstanceImposter(_) => "explicit\\render_instance_imposter",
+            Self::ObjectImposter(_) => "explicit\\render_imposter",
             Self::Decorator(file) => file,
             Self::WaterRipple(_) => "water\\water_ripple",
             Self::ShieldImpact(false) => "explicit\\shield_impact",
@@ -390,6 +399,7 @@ impl ReachExplicit {
             | Self::PatchyFog(entry)
             | Self::PlanarFog(entry)
             | Self::InstanceImposter(entry)
+            | Self::ObjectImposter(entry)
             | Self::WaterRipple(entry) => entry,
             Self::ShadowSinglePassApply | Self::ShadowApply(_) | Self::Decorator(_) | Self::ShieldImpact(_) => "default",
         }
@@ -411,6 +421,7 @@ impl ReachExplicit {
         match self {
             Self::ShadowApply(_) => ("s_tiny_position_vertex", "deform_tiny_position"),
             Self::InstanceImposter(_) => ("s_instance_imposter_vertex", "deform_world"),
+            Self::ObjectImposter(_) => ("s_object_imposter_vertex", "deform_object_imposter"),
             Self::Decorator(_) => ("s_world_vertex", "deform_world"),
             // `//@generate ripple`: its own input struct, the corners from
             // `SV_VertexID` alone.
@@ -457,7 +468,7 @@ pub fn translate_explicit(sources: &mut Gen3Sources, shader: ReachExplicit, stat
 
 /// Every explicit shader [`ReachExplicit`] names, for the gates.
 /// Every explicit shader [`ReachExplicit`] names, for the gate.
-pub const EXPLICIT: [ReachExplicit; 20] = [
+pub const EXPLICIT: [ReachExplicit; 21] = [
     ReachExplicit::ScreenAtmFog("albedo"),
     ReachExplicit::ScreenAtmFog("default"),
     ReachExplicit::ScreenAtmFog("static_sh"),
@@ -475,6 +486,7 @@ pub const EXPLICIT: [ReachExplicit; 20] = [
     ReachExplicit::PlanarFog("albedo"),
     ReachExplicit::InstanceImposter("default"),
     ReachExplicit::InstanceImposter("albedo"),
+    ReachExplicit::ObjectImposter("default"),
     ReachExplicit::WaterRipple("shadow_apply"),
     ReachExplicit::WaterRipple("albedo"),
     ReachExplicit::WaterRipple("dynamic_light"),

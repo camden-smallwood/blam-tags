@@ -770,6 +770,17 @@ impl LevelObjects {
         self.definitions.get(d as usize)
     }
 
+    /// The render model instance placements object `index`'s variant's
+    /// instance group chooses ([`Halo3ObjectDefinition::variant_instances`]),
+    /// as `model_select_initial_instances` sets the object's bitfield at its
+    /// creation (`ida_q4_reach_imposters.md` §B): a NONE group all, no
+    /// variant none; a `choose one` group, which the game rolls, its
+    /// likeliest member `[deviation: no roll]`.
+    pub fn chosen_instances(&self, index: usize) -> u128 {
+        let Some(object) = self.objects.get(index) else { return 0 };
+        self.definition_of(index).and_then(|d| d.variant_instances.get(d.variant_index(&object.variant)?).copied()).unwrap_or(0)
+    }
+
     /// What object `index`'s placement gives its functions at rest
     /// ([`halo3_rest_inputs`]): its index for the handle, its variant, its
     /// device state.
@@ -1920,6 +1931,7 @@ mod level_object_tests {
         Halo3ObjectModel {
             render_model: "m".into(),
             lod_render_model: None,
+            instance_names: Vec::new(),
             regions: vec![
                 ("body".into(), vec!["~damaged".into(), "base".into()]),
                 ("hat".into(), vec!["red".into(), "blue".into()]),
@@ -1969,6 +1981,7 @@ mod level_object_tests {
         let m = Halo3ObjectModel {
             render_model: "mongoose".into(),
             lod_render_model: None,
+            instance_names: Vec::new(),
             regions: vec![
                 ("default".into(), vec!["default".into(), "destroyed".into()]),
                 ("hull_front".into(), vec!["major".into(), "default".into(), "medium".into(), "destroyed".into()]),
@@ -2177,7 +2190,7 @@ mod level_object_tests {
         let turret_ref = TagReference { group: Some(u32::from_be_bytes(*b"vehi")), path: "turret".into() };
         let loop_ref = TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "loop".into() };
         let marker = |group: &str, at: [f32; 3]| ModelMarker { group: group.into(), region: None, permutation: None, frame: frame(identity, at, 1.0) };
-        let model = |name: &str, markers: Vec<ModelMarker>| Halo3ObjectModel { render_model: name.into(), lod_render_model: None, regions: Vec::new(), markers, missing_marker_gives_none: false, nodes: Vec::new() };
+        let model = |name: &str, markers: Vec<ModelMarker>| Halo3ObjectModel { render_model: name.into(), lod_render_model: None, instance_names: Vec::new(), regions: Vec::new(), markers, missing_marker_gives_none: false, nodes: Vec::new() };
         let child = |r: &TagReference, marker: &str| VariantObject { parent_marker: "turret".into(), child_marker: marker.into(), child_variant: String::new(), child: r.clone() };
         let hog = Halo3ObjectDefinition {
             model: Some(0),

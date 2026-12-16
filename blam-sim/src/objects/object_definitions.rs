@@ -94,6 +94,13 @@ pub struct Halo3ObjectDefinition {
     /// [`reach_compute_lod_and_alpha`](crate::render::render_objects_reach::reach_compute_lod_and_alpha)
     /// turns into the object's alphas; none for the other games.
     pub reach_lod: Option<crate::render::render_objects_reach::ReachModelLod>,
+    /// Reach: the model's `imposter model` path (`hlmt +0x40`), where set.
+    pub imposter_model: Option<String>,
+    /// Per model variant (tag order, [`Self::variant_index`]'s), the render
+    /// model's instance placements its instance group chooses
+    /// ([`read_variant_instances`](crate::models::models::read_variant_instances),
+    /// by [`Halo3ObjectModel::instance_names`]).
+    pub variant_instances: Vec<u128>,
     /// A name the model lacks retries with the `default model variant`
     /// (Reach and Halo 4); Halo 3 leaves it none.
     pub unknown_variant_takes_default: bool,
@@ -194,6 +201,9 @@ pub struct Halo3ObjectModel {
     /// 0x82B45B00) returns no marker for a missing name; Halo 3's returns the
     /// root node.
     pub missing_marker_gives_none: bool,
+    /// The render model's `instance placements` names, in tag order: what
+    /// an instance group's members match (`read_variant_instances`).
+    pub instance_names: Vec<String>,
     /// The render model's skeleton (parent-local defaults and inverse
     /// binds), for a stored pose ([`stored_pose_rows`](crate::objects::object_rest_pose::stored_pose_rows)).
     pub nodes: Vec<RenderModelPreviewNode>,
@@ -473,10 +483,17 @@ impl ObjectTables {
             }
             let render = tag_ref(&m, "render model");
             let lod = tag_ref(&m, "lod_render_model").map(|r| r.path);
-            drop(model_tag);
+            if p.game() == blam_tags::game::GameId::HaloReach {
+                out.imposter_model = m.read_tag_ref_path("imposter model").map(|path| path.trim().to_owned()).filter(|path| !path.is_empty());
+            }
             if let Some(render) = render {
                 out.model = self.model(p, &render, lod);
             }
+            let names = out.model.and_then(|index| self.models.get(index as usize)).map(|model| model.instance_names.as_slice()).unwrap_or_default();
+            if !names.is_empty() {
+                out.variant_instances = crate::models::models::read_variant_instances(&model_tag, names, crate::game::game_rules::LoadRules::of_game(Some(p.game())).none_instance_takes_all);
+            }
+            drop(model_tag);
         }
         Some(out)
     }
@@ -545,6 +562,7 @@ fn object_model(model: &RenderModel, path: &str, lod: Option<String>) -> Halo3Ob
             .collect(),
         markers,
         missing_marker_gives_none: false,
+        instance_names: model.instance_placements.iter().map(|placement| placement.name.clone()).collect(),
         nodes: skeleton_nodes(&model.nodes),
     }
 }

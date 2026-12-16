@@ -566,6 +566,25 @@ pub fn bind_fog_table(interface: &WgpuInterface, textures: &mut [MaterialTexture
     }
 }
 
+/// A level object's light as its draw sets it, where it has a chocolate
+/// mountain (`None` otherwise: the light as sampled): the mountain at the
+/// view's render exposure (`stops`) and the object's LOD distance (its
+/// `instance`'s fade's; 0 without one, as the game's other callers pass).
+pub fn reach_object_light_drawn(light: &ReachObjectLighting, instance: Option<&crate::render::render_instance::Instance>, view: &View, stops: f32) -> Option<ReachObjectLighting> {
+    use blam_sim::visibility::visibility_collection::DistanceFade;
+    light.mountain?;
+    let distance = match instance.and_then(|i| i.fade.distance) {
+        Some(
+            DistanceFade::ObjectLod { center, radius, .. }
+            | DistanceFade::ObjectDetail { center, radius, .. }
+            | DistanceFade::ObjectImposter { center, radius, .. }
+            | DistanceFade::ObjectInstances { center, radius, .. },
+        ) => blam_sim::visibility::visibility_collection::object_lod_distance(view, center, radius),
+        _ => 0.0,
+    };
+    Some(blam_sim::render::render_objects_static_lighting_reach::reach_object_draw_light(light, distance, stops_exposure(stops)[2]))
+}
+
 /// What a Reach level's globals hold for an object drawn from `view`, lit by
 /// `light` (its probe; the default sample's where it has none), by uniform
 /// name: `reach_frame_value`'s rules with a level's light in place of the
@@ -1534,19 +1553,7 @@ impl ReachMaterial {
         // mountain at the view's render exposure and the object's LOD
         // distance (its fade's; 0 without one, as the game's other callers
         // pass), then the bounce constants.
-        let drawn = light.filter(|l| l.mountain.is_some()).map(|l| {
-            let distance = match instance.and_then(|i| i.fade.distance) {
-                Some(
-                    blam_sim::visibility::visibility_collection::DistanceFade::ObjectLod { center, radius, .. }
-                    | blam_sim::visibility::visibility_collection::DistanceFade::ObjectDetail { center, radius, .. },
-                ) => {
-                    let d = [0, 1, 2].map(|k| center[k] - view.position[k]);
-                    ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() - radius).max(0.0) * blam_sim::visibility::visibility_collection::collection_lod_scale(view)
-                }
-                _ => 0.0,
-            };
-            blam_sim::render::render_objects_static_lighting_reach::reach_object_draw_light(l, distance, stops_exposure(stops)[2])
-        });
+        let drawn = light.and_then(|l| reach_object_light_drawn(l, instance, view, stops));
         let light = drawn.as_ref().or(light);
         // The sky light's cloud gel: its texture and transform, only where
         // the sky has one (MCC sets the transform only with a gel bound).
