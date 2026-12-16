@@ -31,3 +31,4 @@ pub mod effect;
 pub use effect::*;
 pub mod dynamic_light;
 pub mod level_flare;
+pub mod sun_glow;
