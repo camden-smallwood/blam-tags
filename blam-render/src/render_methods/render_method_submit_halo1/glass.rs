@@ -11,7 +11,7 @@ use crate::render_methods::render_method_submit_halo1::base::GLASS_TINT_FILE;
 use crate::render_methods::render_method_submit_halo1::base::GREY;
 use crate::render_methods::render_method_submit_halo1::base::SECOND_LIGHT_COLOR;
 use crate::render_methods::render_method_submit_halo1::base::SECOND_LIGHT_DIRECTION;
-use crate::render_methods::render_method_submit_halo1::base::ShaderFlags;
+use blam_sim::render::render_method_resolve_halo1::ShaderFlags;
 use crate::render_methods::render_method_submit_halo1::base::SimplePass;
 use crate::render_methods::render_method_submit_halo1::base::WHITE;
 use crate::render_methods::render_method_submit_halo1::base::flat;

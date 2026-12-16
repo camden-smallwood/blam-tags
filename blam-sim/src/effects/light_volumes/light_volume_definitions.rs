@@ -1,6 +1,9 @@
 //! Reading a light volume definition, and the volumes on an object's markers.
 
 use crate::render::render_blend::RenderMethodDefinitionBlend;
+use crate::render_methods::render_method_definitions::{
+    DepthFadeOption, LightVolumeAlbedo, RenderMethodCategory as Category, RenderMethodOptions,
+};
 #[allow(unused_imports)]
 use crate::effects::light_volumes::light_volume_properties::VolumePropertyExt;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
@@ -175,17 +178,12 @@ pub fn read_definition(
         .iter()
         .map(|option| option.read_int_any("short").unwrap_or(0).max(0) as usize)
         .collect();
-    let chosen = |category: &str| {
-        definition
-            .chosen(category, &options)
-            .unwrap_or_default()
-            .to_owned()
-    };
+    let chosen = RenderMethodOptions::new(&definition, &options);
     let resolved = resolve_embedded_method(reader, shader);
     let resolved_real =
         |name: &str, default: f32| inline_real(resolved.as_ref(), name).unwrap_or(default);
     // `lights__light_volume.hlsl` l.288–296; `albedo_circular.render_method_option`'s defaults.
-    let circular = (own_terms && chosen("albedo") == "circular").then(|| {
+    let circular = (own_terms && chosen.is(Category::Albedo, LightVolumeAlbedo::Circular)).then(|| {
         [
             resolved_real("center_offset", 1.1),
             resolved_real("falloff", 2.0),
@@ -221,7 +219,7 @@ pub fn read_definition(
     let blend = definition.blend(&options);
     // `depth_fade_on.render_method_option`'s range. `biased`'s option tag is
     // not in the kit, and no volume uses it.
-    let depth_fade = (own_terms && chosen("depth_fade") == "on" && blend != AlphaBlendMode::Opaque)
+    let depth_fade = (own_terms && chosen.is(Category::DepthFade, DepthFadeOption::On) && blend != AlphaBlendMode::Opaque)
         .then(|| resolved_real("depth_fade_range", 0.1).max(1e-4));
     let flagged = |wanted: &str| has_flag(element, "flags", wanted);
     let lod = if own_terms {
@@ -247,7 +245,7 @@ pub fn read_definition(
         effect_material: None,
         // Halo 3's `light_volume_fx.hlsl` l.152–158 and Reach's
         // `lights\light_volume.hlsl` l.287–296 (RH-FX) alike.
-        fog: chosen("fog") == "on",
+        fog: chosen.on(Category::Fog),
         ..properties
     });
     if precompiled {

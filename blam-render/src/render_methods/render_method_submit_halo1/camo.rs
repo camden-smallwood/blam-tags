@@ -17,9 +17,8 @@ use blam_sim::bitmaps::bitmap_images::Image;
 use crate::render_methods::render_method_submit_halo1::PASS_GLSL_VERSION;
 use blam_tags::bitmap::SamplerKind;
 use crate::render_methods::render_method_submit_halo1::TagLoader;
-use blam_sim::tag_files::tag_fields::has_flag;
+use blam_sim::render::render_active_camo_halo1::CeActiveCamo;
 use blam_shade::translate::translate_halo1::translate_fx;
-use blam_sim::tag_files::tag_fields as fields;
 use std::sync::Arc;
 
 /// What `globals` gives every object's active camouflage.
@@ -34,7 +33,7 @@ pub struct CeCamoSettings {
     pub distortion: Option<String>,
 }
 
-/// `globals\globals`'s rasterizer data, and the kit's shader for it, or why
+/// `globals\globals`'s rasterizer data ([`CeActiveCamo`]), and the kit's shader for it, or why
 /// there is none, for the footer: without it Active Camo draws the plain
 /// model.
 pub fn read_ce_camo_settings(
@@ -42,14 +41,7 @@ pub fn read_ce_camo_settings(
 ) -> Result<CeCamoSettings, String> {
     let directory = shader_directory(reader)
         .ok_or_else(|| "the shader source is read from an editing kit's folder".to_owned())?;
-    let globals = reader
-        .load("globals\\globals", "globals", *b"matg")
-        .map_err(|error| format!("active camo reads globals\\globals: {error}"))?;
-    let root = globals.root();
-    let data = root
-        .descend("rasterizer data[0]")
-        .ok_or_else(|| "active camo reads globals\\globals's rasterizer data, which has none".to_owned())?;
-    let tint = data.read_rgb("tint color");
+    let camo = CeActiveCamo::read(reader)?;
     let read = |name: &str| read_shader_source(&directory, name);
     let shader = translate_fx(CAMO_FILE, PASS_GLSL_VERSION, &[], read)
         .map_err(|error| source_error(&directory, &error))?;
@@ -58,7 +50,7 @@ pub fn read_ce_camo_settings(
             .register(name)
             .ok_or_else(|| format!("the active camo shader has no {name}"))
     };
-    let entry = if has_flag(data, "flags", "tint edge density") {
+    let entry = if camo.tint_edge_density {
         "main_T0_P1(i)"
     } else {
         "main_T0_P0(i)"
@@ -67,10 +59,10 @@ pub fn read_ce_camo_settings(
         fragment: shader.entry(entry),
         effect_register: register("c_effect_intensity")?,
         screen_register: register("c_split_screen_offset_and_scale")?,
-        refraction: data.read_real("refraction amount").unwrap_or(0.0),
-        falloff: data.read_real("distance falloff").unwrap_or(0.0),
-        tint: [tint.red, tint.green, tint.blue],
-        distortion: fields::ref_path(data, "active camouflage distortion"),
+        refraction: camo.refraction,
+        falloff: camo.falloff,
+        tint: camo.tint,
+        distortion: camo.distortion,
     })
 }
 

@@ -21,7 +21,7 @@ use crate::objects::object_functions::FunctionValues;
 use crate::render::rasterizer_glow::read_glow;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::tag_files::tag_loader::TagLoader;
-use crate::effects::light_volumes_halo2::read_h2_bitmap;
+use crate::bitmaps::bitmap_images::read_bitmap_2d;
 use crate::objects::lights_halo2::attachment_value;
 use crate::objects::object_attachments::attached;
 use crate::objects::object_markers::MarkerFrame;
@@ -110,7 +110,7 @@ pub fn read_arc(
         .read_tag_ref_path("bitmap")
         .filter(|path| !path.is_empty());
     let bitmap = own
-        .and_then(|path| read_h2_bitmap(reader, &path))
+        .and_then(|path| read_bitmap_2d(reader, &path, 0))
         .or_else(|| glow.cloned());
     Some(LiquidArc {
         sprites,

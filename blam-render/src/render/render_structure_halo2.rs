@@ -1359,7 +1359,7 @@ impl H2LevelResolver {
             let frames: Vec<(Arc<Image>, Option<Arc<[Image]>>)> = (0..count)
                 .filter_map(|index| {
                     let image = Arc::new(decode_image(&self.reader, path, kind, index)?);
-                    let mips = blam_sim::bitmaps::bitmap_stored::stored_levels(&image).unwrap_or_else(|| blam_sim::bitmaps::bitmap_images::bitmap_stored_levels_lazy(&self.reader, path, &tag, index, &image));
+                    let mips = blam_sim::bitmaps::bitmap_images::bitmap_stored_mips(&self.reader, path, &tag, index, &image);
                     Some((image, Some(mips)))
                 })
                 .collect();

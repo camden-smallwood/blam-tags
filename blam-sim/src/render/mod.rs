@@ -16,6 +16,7 @@ pub mod pass_animation_dx9;
 pub mod pass_animation_halo1;
 pub mod rasterizer_glow;
 pub mod rasterizer_performance_throttles;
+pub mod render_active_camo_halo1;
 pub mod render_active_camo_halo4;
 pub mod render_active_camo_reach;
 pub mod render_blend_dx9;

@@ -14,6 +14,10 @@ use crate::bitmaps::bitmap_images::read_gen3_bitmap;
 use crate::render_methods::render_method_types::{read_gen3_definition, read_resolved_map, resolve_embedded_method};
 use crate::tag_files::tag_loader::TagLoader;
 use crate::render::render_blend::RenderMethodDefinitionBlend;
+use crate::render_methods::render_method_definitions::{
+    BlendModeOption, DepthFadeOption, ParticleLightingOption, ParticleSelfIllumination, RenderMethodCategory as Category,
+    RenderMethodOptions, SpecializedRendering, WarpOption,
+};
 
 /// `map_to_vector3d_range` (`function_fx.hlsl`), as the kit's PC source
 /// computes it in single precision: the cosine of the ends' `safe_normalize`
@@ -431,12 +435,7 @@ pub fn read_sprite_shader(
         .iter()
         .map(|option| option.read_int_any("short").unwrap_or(0).max(0) as usize)
         .collect();
-    let chosen = |category: &str| {
-        definition
-            .chosen(category, &options)
-            .unwrap_or_default()
-            .to_owned()
-    };
+    let chosen = RenderMethodOptions::new(&definition, &options);
     let reach_method = loader.rules().particles.later_render_method;
     let resolved = resolve_embedded_method(loader, shader);
     let resolved_real =
@@ -453,7 +452,8 @@ pub fn read_sprite_shader(
             parameter_at_rest(shader, name).unwrap_or(default)
         }
     };
-    let add = (chosen("self_illumination") == "constant_color")
+    let add = chosen
+        .is(Category::SelfIllumination, ParticleSelfIllumination::ConstantColor)
         .then_some(shader)
         .and_then(|shader| {
             if reach_method {
@@ -468,21 +468,24 @@ pub fn read_sprite_shader(
         .unwrap_or([0.0; 3]);
     let ([base_map, alpha_map, palette_map, second_map], samplers) =
         read_maps(loader, shader, resolved.as_ref());
-    let depth_fade = chosen("depth_fade");
+    let depth_fade = chosen.get::<DepthFadeOption>(Category::DepthFade);
     // `compute_depth_fade`: Reach's `low_res` is `on` on DirectX 11, its
     // four taps being the 360's alone, and `palette_shift` fades as `on` does.
     let fades = if reach_method {
-        matches!(depth_fade.as_str(), "on" | "low_res" | "palette_shift")
+        matches!(
+            depth_fade,
+            Some(DepthFadeOption::On | DepthFadeOption::LowRes | DepthFadeOption::PaletteShift)
+        )
     } else {
-        depth_fade == "on"
+        depth_fade == Some(DepthFadeOption::On)
     };
-    let albedo = ParticleAlbedo::named(&chosen("albedo"));
+    let albedo = ParticleAlbedo::named(chosen.name(Category::Albedo).unwrap_or_default());
     Some(SpriteShader {
         albedo,
         blend: definition.blend(&options),
-        black_point: chosen("black_point") == "on",
-        frame_blend: chosen("frame_blend") == "on",
-        depth_fade: (fades && chosen("blend_mode") != "opaque").then(|| {
+        black_point: chosen.on(Category::BlackPoint),
+        frame_blend: chosen.on(Category::FrameBlend),
+        depth_fade: (fades && !chosen.is(Category::BlendMode, BlendModeOption::Opaque)).then(|| {
             let range = if reach_method {
                 resolved_real("depth_fade_range", 0.1)
             } else {
@@ -494,16 +497,17 @@ pub fn read_sprite_shader(
         add_at_illum: false,
         unit_particle_alpha: false,
         alpha_test: false,
-        lit_pixels: chosen("lighting") == "per_pixel_ravi_order_3",
+        lit_pixels: chosen.is(Category::Lighting, ParticleLightingOption::PerPixelRaviOrder3),
         sort_layer: gen3_sort_layer(shader),
-        distortion: chosen("specialized_rendering")
-            .starts_with("distortion")
+        distortion: chosen
+            .get::<SpecializedRendering>(Category::SpecializedRendering)
+            .is_some_and(SpecializedRendering::is_distortion)
             .then(|| at_rest_or_resolved("distortion_scale", 1.0)),
-        lighting: match chosen("lighting").as_str() {
-            "per_vertex_ravi_order_0" => ParticleLighting::Ambient,
-            "per_pixel_ravi_order_3" => ParticleLighting::Directional,
-            "per_vertex_ambient" => ParticleLighting::PerVertexAmbient,
-            "per_pixel_smooth" => ParticleLighting::PerPixelSmooth,
+        lighting: match chosen.get(Category::Lighting) {
+            Some(ParticleLightingOption::PerVertexRaviOrder0) => ParticleLighting::Ambient,
+            Some(ParticleLightingOption::PerPixelRaviOrder3) => ParticleLighting::Directional,
+            Some(ParticleLightingOption::PerVertexAmbient) => ParticleLighting::PerVertexAmbient,
+            Some(ParticleLightingOption::PerPixelSmooth) => ParticleLighting::PerPixelSmooth,
             // `smoke_lighting` draws normals into the low-res transparency
             // buffer, and `lit_particle_overdraw_apply.hlsl` lights that in a
             // pass of its own, whose compositing was not read: it draws unlit.
@@ -523,10 +527,10 @@ pub fn read_sprite_shader(
             resolved_real("contrast_offset", 0.5),
         ],
         // `warp_sphere.render_method_option`'s default.
-        sphere_warp: (reach_method && chosen("warp") == "sphere")
+        sphere_warp: (reach_method && chosen.is(Category::Warp, WarpOption::Sphere))
             .then(|| resolved_real("sphere_warp_scale", 0.41)),
         // `depth_fade_palette_shift.render_method_option`'s default.
-        palette_shift: (reach_method && depth_fade == "palette_shift")
+        palette_shift: (reach_method && depth_fade == Some(DepthFadeOption::PaletteShift))
             .then(|| resolved_real("palette_shift_amount", 0.5)),
         plasma_second_sprite: reach_method
             && matches!(
@@ -534,8 +538,8 @@ pub fn read_sprite_shader(
                 ParticleAlbedo::PalettePlasma | ParticleAlbedo::Palette2dPlasma
             ),
         // Reach's particle `fog` was not read: only Halo 3's and ODST's.
-        fog: !reach_method && chosen("fog") == "on",
-        reach_fog: reach_method && chosen("fog") == "on",
+        fog: !reach_method && chosen.on(Category::Fog),
+        reach_fog: reach_method && chosen.on(Category::Fog),
         lod_bias: if reach_method {
             SPRITE_MAPS.map(|name| reach_sprite_lod_bias(loader, shader, resolved.as_ref(), name))
         } else {

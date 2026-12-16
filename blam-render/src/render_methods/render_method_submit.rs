@@ -1947,7 +1947,7 @@ impl Halo3Material {
             let state = PassState { stencil: object_albedo_stencil(), ..pass_state(ALBEDO, gen3.blend, two_sided) };
             wanted.push((ALBEDO, "albedo", state));
         }
-        if decal && !definition.after_lighting(&options) {
+        if decal && !blam_sim::render_methods::render_method_definitions::RenderMethodOptions::new(&definition, &options).after_lighting() {
             // `render_albedo_decals` draws the lit pass over the albedo.
             wanted.push((DECAL, lit, decal_pass_state(gen3.blend, two_sided)));
         } else {

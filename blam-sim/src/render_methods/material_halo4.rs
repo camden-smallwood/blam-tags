@@ -156,6 +156,82 @@ pub fn bake_material(
     bake(material, shader, &|path: &str| (lookup.borrow_mut())(path))
 }
 
+/// A Halo 4 `material` as its passes are chosen from it: baked over its
+/// shader, with what its shader's flags and its own make of it.
+pub struct H4MaterialDescription {
+    /// The material baked over its shader ([`bake_material`]).
+    pub baked: BakedMaterial,
+    /// A decal shader's one technique (`techniques_decals.fxh`) writes the
+    /// albedo target.
+    pub decal: bool,
+    pub hologram: bool,
+    pub blended_hologram: bool,
+    /// A decal the material puts after the lights (`materialFlags` bit 1,
+    /// `decal post lighting`); ahead of them otherwise.
+    pub after_lighting: bool,
+    /// The scene blend: the baked mode's ([`h4_blend`]), but opaque for a
+    /// hologram (below).
+    pub blend: Gen3Blend,
+}
+
+impl H4MaterialDescription {
+    /// `material` (rooted at `root`) baked over `shader`, each bitmap's kind
+    /// looked up once into `kinds`.
+    pub fn describe(
+        loader: &TagLoader,
+        root: blam_tags::TagStruct<'_>,
+        material: &Material,
+        shader: &MaterialShader,
+        kinds: &mut HashMap<String, Option<bool>>,
+    ) -> Self {
+        use blam_tags::material::shader_flags;
+        let baked = bake_material(loader, material, shader, kinds);
+        let decal = shader.flags & shader_flags::IS_DECAL != 0;
+        let hologram = shader.flags & shader_flags::IS_HOLOGRAM != 0;
+        let blended_hologram = shader.flags & shader_flags::IS_BLENDED_HOLOGRAM != 0;
+        // Outside a cinematic `GetHologramTransparentMode` (X360 0x83B2E7B8)
+        // returns `g_disableHologramOrderIndependentTransparency`, which is 1, so
+        // `handle_object_part` (0x83B2EB80) draws every hologram not on layer 3
+        // in pass 0 (opaque, depth written, back faces culled, blended ones
+        // clipped at 1, through pass 16's entry, `single_pass_single_probe`), and
+        // draws the blended ones whose own blend is not opaque again in pass 2
+        // (`RenderHolograms`, 0x829B63C8, "hologram_blended"). The scene blend is
+        // forced opaque here because passes 0, 2 and 3 set their own states; the
+        // baked mode stays on the submit for passes 2 and 3.
+        let blend = if hologram || blended_hologram {
+            Gen3Blend::Opaque
+        } else {
+            h4_blend(baked.alpha_blend_mode)
+        };
+        let after_lighting = decal && crate::tag_files::tag_fields::has_flag(root, "flags", "decal post lighting");
+        Self { baked, decal, hologram, blended_hologram, after_lighting, blend }
+    }
+
+    /// Either kind of hologram.
+    pub fn any_hologram(&self) -> bool {
+        self.hologram || self.blended_hologram
+    }
+
+    /// `opaque_alpha_blend` also draws in the transparent pass, through a
+    /// single-pass entry under `alpha_blend` (`material_submit_volatile_per_shader`,
+    /// X360 0x83B08008), for the edges its opaque pass clipped away; not a
+    /// hologram's.
+    pub fn draws_fringe(&self) -> bool {
+        self.baked.alpha_blend_mode == AlphaBlendMode::OpaqueAlphaBlend && !self.any_hologram()
+    }
+
+    /// How `handle_object_part` clips it: a blended hologram below full
+    /// alpha, a plain one as a hologram.
+    pub fn hologram_clip(&self) -> Option<crate::render_methods::material_submit_halo4::HologramKind> {
+        use crate::render_methods::material_submit_halo4::HologramKind;
+        if self.blended_hologram {
+            Some(HologramKind::Blended)
+        } else {
+            self.hologram.then_some(HologramKind::Plain)
+        }
+    }
+}
+
 /// The baked material's `color_map`, which a slot-drawn material shows,
 /// decoded once into `bitmaps`.
 pub fn color_map(loader: &TagLoader, baked: &BakedMaterial, bitmaps: &mut BitmapCache) -> Option<TextureImage> {

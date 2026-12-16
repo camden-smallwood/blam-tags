@@ -41,6 +41,7 @@ use std::collections::HashMap;
 use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 use crate::math::random_math::Random;
+use crate::render_methods::render_method_definitions::{BlendModeOption, DecalBumpMapping, RenderMethodCategory as Category, RenderMethodOptions};
 use blam_tags::render_method::{ParameterSource, RenderMethod, RenderMethodOption, ResolvedValue};
 use blam_tags::{TagFile, TagStruct};
 
@@ -182,10 +183,6 @@ impl RuntimeDecalInputs {
     }
 }
 
-fn option_set(names: &[(String, String)], category: &str, option: &str) -> bool {
-    names.iter().any(|(c, o)| c == category && o == option)
-}
-
 /// One `decals[]` element with its runtime fields derived.
 fn decal_definition(
     p: &BackendTags,
@@ -216,19 +213,21 @@ fn decal_definition(
     };
     out.render_method_definition.clone_from(&rm.definition_path);
     let Some((rmdf, resolved)) = resolve_render_method(p, &rm, rmops) else { return out };
+    let indices: Vec<usize> = (0..rmdf.categories.len()).map(|i| rm.options.get(i).copied().unwrap_or(0).max(0) as usize).collect();
+    let chosen = RenderMethodOptions::new(&rmdf, &indices);
     out.options = rmdf
         .categories
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            let chosen = rm.options.get(i).copied().unwrap_or(0).max(0) as usize;
-            (c.category_name.clone(), c.options.get(chosen).map(|o| o.option_name.clone()).unwrap_or_default())
-        })
+        .map(|(i, c)| (c.category_name.clone(), c.options.get(indices[i]).map(|o| o.option_name.clone()).unwrap_or_default()))
         .collect();
-    out.pass = if option_set(&out.options, "render_pass", "post_lighting") { DecalPass::PostStaticLighting } else { DecalPass::PostAlbedo };
-    out.bump_modulate = option_set(&out.options, "bump_mapping", "standard");
-    out.additive = ["additive", "add_src_times_srcalpha", "add_src_times_dstalpha"].iter().any(|o| option_set(&out.options, "blend_mode", o));
-    if option_set(&out.options, "specular", "modulate") {
+    out.pass = if chosen.after_lighting() { DecalPass::PostStaticLighting } else { DecalPass::PostAlbedo };
+    out.bump_modulate = chosen.is(Category::BumpMapping, DecalBumpMapping::Standard);
+    out.additive = matches!(
+        chosen.get(Category::BlendMode),
+        Some(BlendModeOption::Additive | BlendModeOption::AddSrcTimesSrcAlpha | BlendModeOption::AddSrcTimesDstAlpha)
+    );
+    if chosen.decal_modulates_specular() {
         out.specular_modulate = true;
         if let Some(ParameterSource::Inline(ResolvedValue::Real(v))) = resolved.find("specular_multiplier").map(|p| &p.source) {
             out.specular_multiplier = v.clamp(0.0, 1.0);

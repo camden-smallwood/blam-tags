@@ -12,6 +12,23 @@ pub struct CeMaterialLook {
     pub permutation: usize,
 }
 
+/// A Halo CE shader's flags by name. Its root holds a `flags` field per
+/// section (the shader's own and its kind's) and sometimes `extra flags`,
+/// whose options don't repeat, so a name is asked of each.
+#[derive(Clone, Copy)]
+pub struct ShaderFlags<'a>(TagStruct<'a>);
+
+impl<'a> ShaderFlags<'a> {
+    pub fn of(root: TagStruct<'a>) -> Self {
+        Self(root)
+    }
+
+    /// Whether the option `name` is set in any of the root's flags.
+    pub fn has(&self, name: &str) -> bool {
+        has_flag_in_any(self.0, "flags", name) || has_flag_in_any(self.0, "extra flags", name)
+    }
+}
+
 use crate::bitmaps::bitmap_texels::TextureImage;
 use crate::render_methods::material_resolve::binding::{BitmapCache, SlotBitmap, cached_bitmap};
 use crate::render_methods::material_resolve::slots::TextureSlot;
@@ -49,7 +66,8 @@ pub fn resolve_halo1_slots(
     image_counts: &mut HashMap<String, usize>,
     bitmaps: &mut BitmapCache,
 ) -> MaterialTextures {
-    let has = |flag: &str| has_flag_in_any(root, "flags", flag) || has_flag_in_any(root, "extra flags", flag);
+    let flags = ShaderFlags::of(root);
+    let has = |flag: &str| flags.has(flag);
     // Both scale fields store 0 for "unset" (the cyborg ships `detail map
     // v-scale` 0): `scale_or_one` reads that as 1.
     let mut bind = |path: Option<String>, scale: [f32; 2]| -> Option<TextureImage> {

@@ -10,7 +10,7 @@ use blam_tags::{TagFile, TagFunction, TagStruct};
 
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
-use crate::bitmaps::bitmap_images::Image;
+use crate::bitmaps::bitmap_images::{Image, read_bitmap_2d};
 use crate::math::function_definitions::function_of;
 use crate::render::render_view::posed_on;
 use crate::effects::effects::for_each_attached_part;
@@ -28,7 +28,6 @@ use blam_tags::math::real_math::dot;
 use crate::render::render_quads::AntennaQuad;
 use crate::render::render_quads::facing_quad;
 use crate::render::render_quads::screen_axes;
-use blam_tags::bitmap::SamplerKind;
 
 /// `sprites[256]`.
 pub const MOST_SPRITES: usize = 256;
@@ -164,7 +163,7 @@ pub fn read_volume(
         .read_tag_ref_path("bitmap")
         .filter(|path| !path.is_empty());
     let bitmap = match own {
-        Some(path) => reader.decode_image(&path, SamplerKind::Texture2D, 0).map(Arc::new),
+        Some(path) => read_bitmap_2d(reader, &path, 0),
         None => glow.cloned(),
     };
     let count = volume
@@ -219,13 +218,6 @@ pub fn read_volume(
         aspect,
         bitmap,
     })
-}
-
-pub fn read_h2_bitmap(
-    reader: &TagLoader,
-    path: &str,
-) -> Option<Arc<Image>> {
-    reader.decode_image(path, SamplerKind::Texture2D, 0).map(Arc::new)
 }
 
 /// `render_submit_object_attachments`: one at every marker of the name. Then

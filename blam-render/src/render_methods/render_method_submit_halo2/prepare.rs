@@ -12,21 +12,18 @@ use blam_sim::decorators::decorators_halo2::{DecoratorSlot, is_decorator_vertex_
 use blam_sim::render::pass_animation_dx9::{Dx9AnimatedRow, Dx9Animation, Dx9RowForm};
 use blam_sim::render::render_globals_dx9::{DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRECT_VECTOR, DX9_TEXTURE_ROWS, fill_components};
 use blam_sim::render::render_layers_dx9::Dx9Layer;
-use blam_sim::render_methods::material_resolve::binding::{SlotBitmap, cached_bitmap};
+use blam_sim::render_methods::material_resolve::resolve_halo2::{H2ShaderDescription, H2ShaderTemplate, describe_h2_shader};
 use blam_sim::bitmaps::bitmap_images::decode_image;
-use blam_sim::render_methods::material_resolve::slots::SLOT_PARAMETERS;
-use blam_sim::render_methods::material_resolve::textures::{DetailComposition, DetailFunction};
 use blam_sim::render_methods::render_method_definitions_halo2::passes::{
     ACTIVE_CAMO_AMOUNT, ACTIVE_CAMO_BUMP, CAMERA_FEEDS, LIGHT_FALLOFF, LIGHT_GEL, TEXACCUM_TARGET, VECTOR_NORMALIZATION,
     change_color_channel, extern_value, h2_pass_needs_frame_texture, reads_frame_copy, resolve_h2_layer_passes,
 };
 use blam_sim::render_methods::render_method_definitions_halo2::template::{
-    H2TemplateDefaults, cached_h2_template, h2_bitmap_scale, h2_shader_parameters, h2_stored_mips,
+    H2TemplateDefaults, h2_bitmap_scale, h2_stored_mips,
 };
 use blam_sim::render_methods::render_method_definitions_halo2::{
     ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, RegisterBank,
 };
-use blam_sim::tag_files::tag_fields::has_flag;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_tags::{TagFile, TagStruct};
 use blam_tags::bitmap::SamplerKind;
@@ -501,9 +498,6 @@ fn scale_row(row: &mut [f32; 4], components: ComponentMask, [x, y]: [f32; 2]) ->
 /// What a resolve keeps of Halo 2's across a model's materials.
 #[derive(Default)]
 pub struct H2ResolveCaches {
-    /// Shader templates' parameter defaults, by template path. 1,637 shaders
-    /// share a few dozen templates; `tex_bump` alone serves 296.
-    pub templates: HashMap<String, Option<Arc<H2TemplateDefaults>>>,
     /// The kit's `global shader`, read at most once; see
     /// [`prepare_h2_camo_passes`].
     pub camo_shader: blam_sim::tag_files::lazy::Tried<Arc<TagFile>>,
@@ -513,12 +507,9 @@ pub struct H2ResolveCaches {
     pub stored_mips: HashMap<(String, SamplerKind), Option<Arc<[Image]>>>,
 }
 
-/// Halo 2's `shader` names its bitmaps in a `parameters` block, by the same
-/// names Halo 3's render methods use (`base_map` 1,161 of the 1,637 shaders
-/// halo2_mcc render_models use, `bump_map` 917, `detail_map` 528). What a
-/// shader leaves out, its template's `categories[]/parameters[]` defaults:
-/// `gray_50_percent` for `base_map`, `default_detail` at scale 16 for
-/// `detail_map`, as the game does.
+/// A Halo 2 `shader` described by the simulation
+/// ([`describe_h2_shader`]: its template, parameters and slot maps) and its
+/// layers' passes prepared from that.
 pub fn resolve_h2_shader(
     reader: &TagLoader,
     shader: &TagFile,
@@ -526,62 +517,9 @@ pub fn resolve_h2_shader(
     // A decorator's: which classification of its vertex shader draws it.
     decorator: Option<DecoratorSlot>,
 ) -> ResolvedMaterial {
-    let root = shader.root();
-    let template = root
-        .read_tag_ref_path("template")
-        .filter(|path| !path.is_empty())
-        .and_then(|path| cached_h2_template(reader, &path, &mut caches.h2.templates));
-    let parameters = h2_shader_parameters(root);
-
-    let mut textures = ResolvedMaterial::from(blam_sim::render_methods::material_resolve::textures::MaterialTextures {
-        // Halo 2 combines on the stored values, as every pre-sRGB engine did.
-        detail: DetailComposition {
-            function: DetailFunction::BiasedMultiply,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    for (slot, name) in SLOT_PARAMETERS {
-        let authored = parameters.get(name);
-        let defaults = template
-            .as_ref()
-            .and_then(|template| template.parameters.get(name));
-        let path = authored
-            .and_then(|parameter| parameter.read_tag_ref_path("bitmap"))
-            .filter(|path| !path.is_empty())
-            .or_else(|| defaults.map(|defaults| defaults.default_bitmap.clone()))
-            .filter(|path| !path.is_empty());
-        let Some(path) = path else {
-            continue;
-        };
-        let scale = h2_bitmap_scale(authored, defaults, template.is_some());
-        let binding = SlotBitmap {
-            path,
-            image_index: 0,
-            // Halo 2 shaders carry no address mode; its samplers wrap.
-            repeat_x: true,
-            repeat_y: true,
-            scale,
-        };
-        textures.set(slot, cached_bitmap(reader, &binding, &mut caches.description.bitmaps));
-    }
-    // Inferred from the templates rather than read from their passes: the
-    // `*alpha_test*` templates that declare no `alpha_test_map`
-    // (`tex_alpha_test`, `tex_bump_alpha_test_single_pass`, ...) can only be
-    // cutting out on the base map's alpha.
-    if template
-        .as_ref()
-        .is_some_and(|template| template.alpha_tested)
-    {
-        textures.alpha_test_from_base();
-    }
-    // Without the template, what the shader authors still resolves; what is
-    // lost is the defaults, the same as a render method without its definition.
-    textures.used_shader_parameters_only = template.is_none();
-    // The game skips the specular pass for a shader with no specular type.
-    let has_specular = !root
-        .field("specular type")
-        .is_some_and(|field| field.enum_is("none"));
+    let H2ShaderDescription { source: described, textures: slots, has_specular, active_camo, template_path } =
+        describe_h2_shader(reader, shader.root(), &mut caches.description);
+    let mut textures = ResolvedMaterial::from(slots);
     for layer in Dx9Layer::ALL {
         if (layer == Dx9Layer::LightSpecular && !has_specular) || layer.tag_name().is_empty() {
             continue;
@@ -591,8 +529,8 @@ pub fn resolve_h2_shader(
             .any(|layer| !textures.dx9_layers[*layer as usize].is_empty());
         let source = H2ShaderSource {
             shader,
-            parameters: &parameters,
-            template: template.as_deref(),
+            parameters: &described.parameters,
+            template: described.template.as_deref(),
         };
         let request = H2LayerRequest {
             layer,
@@ -603,16 +541,7 @@ pub fn resolve_h2_shader(
         let prepared = prepare_h2_passes(reader, source, caches, request);
         textures.dx9_layers[layer as usize] = keep_passes(&mut textures, layer, prepared);
     }
-    if !has_flag(root, "flags", "no active camo") {
-        const BUMP: &str = "active_camo_bump_map";
-        let bump = parameters
-            .get(BUMP)
-            .and_then(|parameter| parameter.read_tag_ref_path("bitmap"))
-            .filter(|path| !path.is_empty())
-            .or_else(|| {
-                let defaults = template.as_ref()?.parameters.get(BUMP)?;
-                Some(defaults.default_bitmap.clone()).filter(|path| !path.is_empty())
-            });
+    if let Some(bump) = active_camo {
         let prepared = prepare_h2_camo_passes(reader, bump, caches);
         textures.dx9_layers[Dx9Layer::ActiveCamo as usize] =
             keep_passes(&mut textures, Dx9Layer::ActiveCamo, prepared);
@@ -621,8 +550,7 @@ pub fn resolve_h2_shader(
     // overlay does, and is only off for want of a player. Without them, and
     // with no slots, it is bare.
     if textures.slots.iter().all(Option::is_none) {
-        let template = root.read_tag_ref_path("template").unwrap_or_default();
-        let leaf = blam_tags::paths::name(&template);
+        let leaf = blam_tags::paths::name(&template_path);
         let reason = format!("its template ({leaf}) uses none of the maps this preview draws");
         if textures.dx9_layers.iter().all(Vec::is_empty) {
             textures.error = Some(reason);
@@ -675,16 +603,11 @@ fn prepare_h2_camo_passes(
     let Some(shader) = shader else {
         return Ok(Vec::new());
     };
-    let root = shader.root();
-    let template = root
-        .read_tag_ref_path("template")
-        .filter(|path| !path.is_empty())
-        .and_then(|path| cached_h2_template(reader, &path, &mut caches.h2.templates));
-    let parameters = h2_shader_parameters(root);
+    let described = H2ShaderTemplate::read(reader, shader.root(), &mut caches.description.h2_templates);
     let source = H2ShaderSource {
         shader: &shader,
-        parameters: &parameters,
-        template: template.as_deref(),
+        parameters: &described.parameters,
+        template: described.template.as_deref(),
     };
     let request = H2LayerRequest {
         layer: Dx9Layer::ActiveCamo,
