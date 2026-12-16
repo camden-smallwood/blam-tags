@@ -2961,6 +2961,10 @@ where
             // Triangle-strip (object render_model) meshes: de-strip per subpart
             // into a fresh triangle-list buffer. These carry no structure-surface
             // mapping, so the reassembled order is never indexed by the sampler.
+            // Each subpart counts its odd triangles from its own start, where the
+            // game counts from the part's: the same while every subpart starts
+            // an even number of indices in, as every kit's do
+            // (`strip_parity_tests`).
             let emit_range = |start_i: i128, count_i: i128, indices: &mut Vec<u32>| {
                 if count_i <= 0 { return; }
                 let start = crate::geometry::index_start(start_i);
@@ -4062,5 +4066,87 @@ mod vertex_binding_tests {
             }
         }
         println!("{} render models, {vertices} vertices: by name {by_name:?}, by index {by_index:?}", models.len());
+    }
+}
+
+#[cfg(test)]
+mod strip_parity_tests {
+    use super::*;
+
+    /// The gen3 strip decoders (`derive_render_meshes`' `emit_range`,
+    /// `ass.rs`, `jms/render.rs`) de-strip each subpart on its own, so a
+    /// subpart's odd triangles count from the subpart's `index start`. The
+    /// game draws a part's strip (or contiguous subparts merged) as one D3D11
+    /// `TRIANGLESTRIP` (Ares `render_mesh_part_default`), counting parity from
+    /// the start of that range (`ida_q2_strips.md`). The two agree while every
+    /// subpart starts an even number of indices into its part, which the tools
+    /// keep: over every Halo 3, ODST, Reach and Halo 4 kit render model and
+    /// BSP (2026-12-16 census) no strip subpart starts at an odd offset, even
+    /// where the gaps between subparts are odd, and no BSP mesh is a strip.
+    /// This checks the invariant over the kits' `objects` render models.
+    /// Control: the check counts the subparts it saw at a nonzero offset.
+    #[test]
+    fn every_strip_subpart_starts_at_even_parity_in_its_part() {
+        let mut checked = (0usize, 0usize);
+        for var in ["BLAM_TEST_H3EK", crate::test_kits::ODST_KIT, "BLAM_TEST_HREK", "BLAM_TEST_H4EK"] {
+            let Some(tags) = crate::test_kits::kit_tags(var) else { continue };
+            let mut folders = vec![tags.join("objects")];
+            while let Some(folder) = folders.pop() {
+                let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+                for path in entries.flatten().map(|e| e.path()) {
+                    if path.is_dir() {
+                        folders.push(path);
+                        continue;
+                    }
+                    if !path.extension().is_some_and(|e| e == "render_model") {
+                        continue;
+                    }
+                    let Ok(tag) = TagFile::read(&path) else { continue };
+                    let root = tag.root();
+                    let (Some(meshes), Some(pmts)) = (
+                        root.field_path("render geometry/meshes").and_then(|f| f.as_block()),
+                        root.field_path("render geometry/per mesh temporary").and_then(|f| f.as_block()),
+                    ) else {
+                        continue;
+                    };
+                    for mi in 0..meshes.len() {
+                        let (Some(mesh), Some(pmt)) = (meshes.element(mi), pmts.element(mi)) else { continue };
+                        if !crate::geometry::mesh_is_triangle_strip(&mesh, &pmt) {
+                            continue;
+                        }
+                        let (Some(parts), Some(subparts)) =
+                            (mesh.field("parts").and_then(|f| f.as_block()), mesh.field("subparts").and_then(|f| f.as_block()))
+                        else {
+                            continue;
+                        };
+                        for pi in 0..parts.len() {
+                            let part = parts.element(pi).unwrap();
+                            let part_start = crate::geometry::index_start(part.read_int_any("index start").unwrap_or(0));
+                            let first = part.read_int_any("subpart start").unwrap_or(0).max(0) as usize;
+                            let count = part.read_int_any("subpart count").unwrap_or(0).max(0) as usize;
+                            for si in first..first + count {
+                                let Some(subpart) = subparts.element(si) else { break };
+                                let start = crate::geometry::index_start(subpart.read_int_any("index start").unwrap_or(0));
+                                // A subpart outside its part (a few in Halo 3 and ODST) has no parity in it.
+                                let Some(offset) = start.checked_sub(part_start) else { continue };
+                                checked.0 += 1;
+                                if offset != 0 {
+                                    checked.1 += 1;
+                                }
+                                assert!(
+                                    offset % 2 == 0,
+                                    "{}: mesh {mi} part {pi} subpart {si} starts {offset} indices into its part",
+                                    path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("{} strip subparts, {} at a nonzero offset, all even", checked.0, checked.1);
+        if checked.0 > 0 {
+            assert!(checked.1 > 0, "control: subparts past their part's start were seen");
+        }
     }
 }
