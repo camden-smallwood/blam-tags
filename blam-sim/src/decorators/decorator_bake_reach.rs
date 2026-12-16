@@ -42,7 +42,7 @@ use crate::scenario::scenario_lightmap_reach::{SKY_ANALYTICAL_LIGHT, VmfTerms};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use blam_tags::math::real_math::{basis_apply, normalize3d};
+use blam_tags::math::real_math::basis_apply;
 
 /// One scenario decorator placement (80 bytes; M `0x140125FD0` offsets: type
 /// +12, motion +13, ground tint +14, flags +15, rotation +16, scale +32,

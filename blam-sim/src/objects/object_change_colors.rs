@@ -48,6 +48,7 @@ use crate::geometry::geometry_sampling::{object_struct, read_tag};
 use crate::objects::object_definitions::{Halo3ObjectDefinition, InitialPermutation};
 use crate::scenario::scenario::Placement;
 use crate::tag_files::{BackendTags, TagRef};
+use blam_tags::math::color_math::rgb_colors_interpolate_halo2;
 
 /// Halo 3's placements (Ares `objects.cpp:5989`): the colours of `active
 /// change colors`, else the definition's ([`definition_change_colors`])
