@@ -31,7 +31,7 @@
 //! order (the game's `qsort` is not stable; this sort is).
 
 use std::collections::HashMap;
-use blam_tags::math::color_math::rgb_colors_interpolate_halo1;
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use std::f32::consts::TAU;
 
 use blam_tags::TagFile;
@@ -1009,7 +1009,10 @@ fn decal_new_along(
         let decay = rng.real(definition.decay_time.0, definition.decay_time.1);
         let i_t = rng.real(definition.intensity.0, definition.intensity.1);
         let c_t = rng.real(0.0, 1.0);
-        let rgb = rgb_colors_interpolate_halo1(definition.interpolate_in_hsv, definition.more_colors, definition.color_lower, definition.color_upper, c_t);
+        let flags = RgbInterpolation { hsv: definition.interpolate_in_hsv, long_way: definition.more_colors };
+        // A hue of exactly 1 writes nothing in the game (ida_q_halo1.md §1);
+        // the buffer's prior value is not traced, `color_lower` stands in.
+        let rgb = rgb_colors_interpolate_halo1(flags, definition.color_lower, definition.color_upper, c_t, definition.color_lower);
         let a = ((i_t * 255.0) as i32 & 0xFF) as u32;
         let alpha = !((255 * a + 127) >> 8) as u8;
         let byte = |v: f32| ((v * 255.0) as i32 & 0xFF) as u8;
@@ -1463,11 +1466,12 @@ mod tests {
 
     #[test]
     fn colours_interpolate_in_rgb_and_hsv() {
-        assert_eq!(rgb_colors_interpolate_halo1(false, false, [0.0; 3], [1.0; 3], 0.5), [0.5; 3]);
+        let flags = |hsv, long_way| RgbInterpolation { hsv, long_way };
+        assert_eq!(rgb_colors_interpolate_halo1(flags(false, false), [0.0; 3], [1.0; 3], 0.5, [0.0; 3]), [0.5; 3]);
         // Red to blue the short way round passes magenta, not green.
-        let mid = rgb_colors_interpolate_halo1(true, false, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5);
+        let mid = rgb_colors_interpolate_halo1(flags(true, false), [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5, [0.0; 3]);
         assert!(mid[1] < 0.01 && mid[0] > 0.9 && mid[2] > 0.9, "{mid:?}");
-        let long = rgb_colors_interpolate_halo1(true, true, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5);
+        let long = rgb_colors_interpolate_halo1(flags(true, true), [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5, [0.0; 3]);
         assert!(long[1] > 0.9, "{long:?}");
     }
 }

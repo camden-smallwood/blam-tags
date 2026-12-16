@@ -12,7 +12,7 @@
 //! in one.
 
 use crate::math::random_math_halo1::CeRandom;
-use blam_tags::math::color_math::rgb_colors_interpolate;
+use blam_tags::math::color_math::rgb_colors_interpolate_halo1;
 use blam_tags::math::color_math::RgbInterpolation;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::function_slot_of;

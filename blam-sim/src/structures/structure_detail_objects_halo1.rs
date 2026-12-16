@@ -11,7 +11,7 @@
 //! instances and counts all are.
 
 use blam_tags::TagStruct;
-use blam_tags::math::color_math::rgb_colors_interpolate_halo1_sapien;
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use super::detail_object_definitions_halo1::DetailType;
 use crate::models::render_models::{Overflow, VertexBase, expand_preview_bounds_local};
 use crate::models::models::LoadedRenderModel;
@@ -185,13 +185,11 @@ pub fn detail_object_color(
     // The Lighting card's level, of the ground light's stand-in.
     light: f32,
 ) -> [f32; 3] {
-    let mixed = if kind.hsv {
-        rgb_colors_interpolate_halo1_sapien(kind.colors, along, kind.more_colors)
-    } else {
-        std::array::from_fn(|channel| {
-            kind.colors[0][channel] + (kind.colors[1][channel] - kind.colors[0][channel]) * along
-        })
-    };
+    // Sapien's `sub_578670` is tag_test's `rgb_colors_interpolate` line for
+    // line (ida_q_halo1.md §1). A hue of exactly 1 writes nothing there; the
+    // buffer's prior value is not traced, the least colour stands in.
+    let flags = RgbInterpolation { hsv: kind.hsv, long_way: kind.more_colors };
+    let mixed = rgb_colors_interpolate_halo1(flags, kind.colors[0], kind.colors[1], along, kind.colors[0]);
     let [ambient_alpha, ambient @ ..] = kind.ambient;
     let color: [f32; 3] = std::array::from_fn(|channel| {
         let base = ambient[channel] * ambient_alpha + (1.0 - ambient_alpha) * GROUND_LIGHT * light;
@@ -361,12 +359,13 @@ mod tests {
     #[test]
     fn hsv_takes_the_way_round_the_flag_names() {
         let colors = [[1.0, 0.0, 0.0], [1.0, 0.0, 1.0]];
-        let short = rgb_colors_interpolate_halo1_sapien(colors, 0.5, false);
+        let blend = |long_way| rgb_colors_interpolate_halo1(RgbInterpolation { hsv: true, long_way }, colors[0], colors[1], 0.5, [0.0; 3]);
+        let short = blend(false);
         assert!(
             short[1] < 0.01 && short[0] > 0.9 && short[2] > 0.4,
             "{short:?}"
         );
-        let long = rgb_colors_interpolate_halo1_sapien(colors, 0.5, true);
+        let long = blend(true);
         assert!(long[1] > 0.9, "the long way crosses green: {long:?}");
     }
 

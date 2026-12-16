@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::bitmaps::bitmap_images::{Image, decode_image};
 use blam_tags::math::matrix_math::{transform_point, transform_vector};
-use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate};
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use crate::math::periodic_functions_halo1::periodic_evaluate;
 use blam_tags::math::real_math::{cross, dot, lerp, minus as sub};
 use crate::objects::lights_halo1::dynamic_light::{CeDynamicLight, CeLightLooks};
@@ -311,7 +311,10 @@ pub fn reflection_color(reflection: &CeFlareReflection, source: [f32; 3], time: 
     let mut dimmed = 1.0;
     if !reflection.animation_function.is_constant() && reflection.animation_period != 0.0 {
         let u = periodic_evaluate(reflection.animation_function, (reflection.animation_phase + time) / reflection.animation_period);
-        let rgb = rgb_colors_interpolate(reflection.interpolation, [reflection.lower[0], reflection.lower[1], reflection.lower[2]], [reflection.upper[0], reflection.upper[1], reflection.upper[2]], u);
+        let lower = [reflection.lower[0], reflection.lower[1], reflection.lower[2]];
+        // At a hue of exactly 1 the game writes nothing (ida_q_halo1.md §1);
+        // its buffer's prior value is not traced, so `lower` stands in.
+        let rgb = rgb_colors_interpolate_halo1(reflection.interpolation, lower, [reflection.upper[0], reflection.upper[1], reflection.upper[2]], u, lower);
         dimmed = lerp(reflection.lower[3], reflection.upper[3], u);
         color = std::array::from_fn(|c| color[c] * rgb[c]);
     }

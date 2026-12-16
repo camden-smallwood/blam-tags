@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::bitmaps::bitmap_images::{Image, decode_game_image};
 use blam_tags::math::real_math::unit_or_unchanged;
 use blam_tags::math::matrix_math::{transform_point, transform_vector};
-use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate};
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use crate::math::periodic_functions_halo1::periodic_evaluate;
 use crate::objects::lights_halo1::light::light_color;
 use crate::objects::object_attachments_halo1::{Halo1Attachment, halo1_gel_basis};
@@ -159,7 +159,9 @@ impl CeDynamicLight {
         }
         if self.fixed.is_some() || self.live.is_some() {
             let rgb = |c: [f32; 4]| [c[1], c[2], c[3]];
-            return rgb_colors_interpolate(self.look.interpolation, rgb(d.color_lower), rgb(d.color_upper), self.value(time));
+            // A hue of exactly 1 keeps the light's colour (ida_q_halo1.md
+            // §1); `lower` stands in for it, as in `light_color`.
+            return rgb_colors_interpolate_halo1(self.look.interpolation, rgb(d.color_lower), rgb(d.color_upper), self.value(time), rgb(d.color_lower));
         }
         let change = self.change_color.map_or([1.0; 3], |k| self.change_colors[usize::from(k)]);
         light_color(self.look.interpolation, rgba(d.color_lower), rgba(d.color_upper), change, self.value(time))

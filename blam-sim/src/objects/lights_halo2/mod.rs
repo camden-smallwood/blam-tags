@@ -3,7 +3,7 @@
 //! [`crate::objects::lights_halo1`], but the sums are not: brightness, color and rotation
 //! animate, occlusion comes in two sizes, and the pixel shader adds a highlight.
 
-use blam_tags::math::color_math::rgb_colors_interpolate;
+use blam_tags::math::color_math::rgb_colors_interpolate_halo2;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_fields::has_flag_in_any;

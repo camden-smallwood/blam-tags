@@ -3,8 +3,6 @@
 
 // The imports the module these tests were written in had.
 #[allow(unused_imports)]
-use blam_tags::math::color_math::rgb_colors_interpolate;
-#[allow(unused_imports)]
 use blam_tags::math::color_math::RgbInterpolation;
 #[allow(unused_imports)]
 use crate::tag_files::tag_fields::elements;

@@ -15,7 +15,7 @@ use crate::objects::widgets_halo1::elements;
 use crate::objects::widgets_halo1::function_slot_of;
 use crate::objects::widgets_halo1::has_flag;
 use crate::objects::widgets_halo1::posed_on;
-use crate::objects::widgets_halo1::rgb_colors_interpolate;
+use crate::objects::widgets_halo1::rgb_colors_interpolate_halo1;
 use crate::objects::widgets_halo1::RgbInterpolation;
 use blam_tags::bitmap::BitmapDefinition;
 use blam_tags::{TagFile, TagStruct};
@@ -237,11 +237,14 @@ impl CeLightVolume {
                 } else {
                     x
                 };
-                let rgb = rgb_colors_interpolate(
+                // A hue of exactly 1 writes nothing in the game (ida_q_halo1.md
+                // §1); the buffer's prior value is not traced, `hither` stands in.
+                let rgb = rgb_colors_interpolate_halo1(
                     self.interpolation,
                     [hither[0], hither[1], hither[2]],
                     [yon[0], yon[1], yon[2]],
                     color_at,
+                    [hither[0], hither[1], hither[2]],
                 );
                 let alpha =
                     ((1.0 - brightness_at) * hither[3] + yon[3] * brightness_at) * brightness;

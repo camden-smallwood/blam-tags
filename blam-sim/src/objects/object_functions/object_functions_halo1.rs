@@ -8,7 +8,7 @@
 
 use blam_tags::{TagFieldData, TagFile, TagStruct};
 
-use blam_tags::math::color_math::hsv_interpolate;
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use crate::tag_files::tag_fields::has_flag;
 use crate::game::game_time::TICKS_PER_SECOND;
 use crate::objects::object_functions::ChangeColors;
@@ -510,7 +510,10 @@ pub fn ce_change_color(
     for entry in permutations {
         running += weight(entry) / total;
         if pick <= running {
-            return hsv_interpolate(entry.lower, entry.upper, u, false)
+            // A hue of exactly 1 writes nothing in the game (ida_q_halo1.md
+            // §1); the buffer's prior value is not traced, `lower` stands in.
+            let hsv = RgbInterpolation { hsv: true, long_way: false };
+            return rgb_colors_interpolate_halo1(hsv, entry.lower, entry.upper, u, entry.lower)
                 .map(|value| value.clamp(0.0, 1.0));
         }
     }

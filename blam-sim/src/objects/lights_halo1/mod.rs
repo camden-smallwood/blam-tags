@@ -1,7 +1,7 @@
 //! Halo CE's lens flares: what `attachments_new` hangs on an object as a
 //! `light`, and the sprites `rasterizer_lens_flares_draw` makes of one.
 
-use blam_tags::math::color_math::rgb_colors_interpolate;
+use blam_tags::math::color_math::rgb_colors_interpolate_halo1;
 use blam_tags::math::color_math::RgbInterpolation;
 use crate::tag_files::tag_fields::function_slot_of;
 use crate::tag_files::tag_fields::has_flag;

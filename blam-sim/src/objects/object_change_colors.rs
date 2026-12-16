@@ -48,7 +48,7 @@ use crate::geometry::geometry_sampling::{object_struct, read_tag};
 use crate::objects::object_definitions::{Halo3ObjectDefinition, InitialPermutation};
 use crate::scenario::scenario::Placement;
 use crate::tag_files::{BackendTags, TagRef};
-use blam_tags::math::color_math::rgb_colors_interpolate_halo2;
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo2};
 
 /// Halo 3's placements (Ares `objects.cpp:5989`): the colours of `active
 /// change colors`, else the definition's ([`definition_change_colors`])
@@ -227,7 +227,7 @@ pub fn initial_change_color(permutations: &[InitialPermutation], variant: Option
             for (k, p) in fitting.iter().enumerate() {
                 running += weight(p);
                 if k == last || running >= target {
-                    chosen = rgb_colors_interpolate_halo2(p.lower, p.upper, r2, true, false);
+                    chosen = rgb_colors_interpolate_halo2(RgbInterpolation { hsv: true, long_way: false }, p.lower, p.upper, r2);
                     break;
                 }
             }
@@ -275,7 +275,7 @@ pub fn compute_change_colors(definition: &Halo2ChangeColors, chosen: &[[f32; 3];
         for f in &color.functions {
             if let Some(name) = &f.scale_by {
                 let t = value(name).unwrap_or(0.0);
-                c = rgb_colors_interpolate_halo2(f.lower, f.upper, t, f.blend_in_hsv, f.more_colors);
+                c = rgb_colors_interpolate_halo2(RgbInterpolation { hsv: f.blend_in_hsv, long_way: f.more_colors }, f.lower, f.upper, t);
             }
         }
         for f in &color.functions {

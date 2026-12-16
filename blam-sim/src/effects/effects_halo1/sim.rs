@@ -35,7 +35,7 @@ use crate::effects::effects_halo1::dot;
 use crate::effects::effects_halo1::new_unattached;
 use crate::effects::effects_halo1::perpendicular;
 use crate::effects::effects_halo1::posed_on;
-use crate::effects::effects_halo1::rgb_colors_interpolate;
+use crate::effects::effects_halo1::rgb_colors_interpolate_halo1;
 use crate::effects::effects_halo1::unattached_quads;
 use crate::effects::effects_halo1::unit_or_unchanged;
 use crate::effects::effects_halo1::update_unattached;
@@ -1459,11 +1459,14 @@ pub fn generate_particles(
                     random.next()
                 };
                 let [low, high] = entry.tint;
-                let rgb = rgb_colors_interpolate(
+                // A hue of exactly 1 writes nothing in the game (ida_q_halo1.md
+                // §1); the buffer's prior value is not traced, `low` stands in.
+                let rgb = rgb_colors_interpolate_halo1(
                     entry.flags.tint_interpolation,
                     [low[0], low[1], low[2]],
                     [high[0], high[1], high[2]],
                     mix,
+                    [low[0], low[1], low[2]],
                 );
                 let tinted = if entry.flags.tint_from_object {
                     std::array::from_fn(|channel| rgb[channel] * running.color[channel])

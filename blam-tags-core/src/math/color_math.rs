@@ -11,61 +11,6 @@ pub fn clamp_unit_to_u8(value: f32) -> u8 {
     (clamped * 255.0 + 0.5) as u8
 }
 
-pub fn rgb_to_hsv([red, green, blue]: [f32; 3]) -> [f32; 3] {
-    let high = red.max(green).max(blue);
-    let span = high - red.min(green).min(blue);
-    let hue = if span == 0.0 {
-        0.0
-    } else if high == red {
-        ((green - blue) / span).rem_euclid(6.0)
-    } else if high == green {
-        (blue - red) / span + 2.0
-    } else {
-        (red - green) / span + 4.0
-    };
-    [hue / 6.0, if high == 0.0 { 0.0 } else { span / high }, high]
-}
-
-pub fn hsv_to_rgb([hue, saturation, value]: [f32; 3]) -> [f32; 3] {
-    let sector = hue.rem_euclid(1.0) * 6.0;
-    let whole = sector.floor();
-    let part = sector - whole;
-    let (low, falling, rising) = (
-        value * (1.0 - saturation),
-        value * (1.0 - saturation * part),
-        value * (1.0 - saturation * (1.0 - part)),
-    );
-    match whole as u8 {
-        0 => [value, rising, low],
-        1 => [falling, value, low],
-        2 => [low, value, rising],
-        3 => [low, falling, value],
-        4 => [rising, low, value],
-        _ => [value, low, falling],
-    }
-}
-
-/// `rgb_colors_interpolate` with its HSV flag: the short way round the hue,
-/// or the long way with its `...more colors` flag.
-pub fn hsv_interpolate(
-    lower: [f32; 3],
-    upper: [f32; 3],
-    u: f32,
-    long_way: bool,
-) -> [f32; 3] {
-    let (mut from, mut to) = (rgb_to_hsv(lower), rgb_to_hsv(upper));
-    if ((from[0] - to[0]).abs() > 0.5) != long_way {
-        if from[0] >= to[0] {
-            to[0] += 1.0;
-        } else {
-            from[0] += 1.0;
-        }
-    }
-    hsv_to_rgb(std::array::from_fn(|channel| {
-        from[channel] * (1.0 - u) + to[channel] * u
-    }))
-}
-
 /// `rgb_colors_interpolate`'s flags, from a tag's two options: whether to
 /// blend in HSV (the game's bit 0), and whether the long way round the hue
 /// wheel (bit 1, which only counts in HSV).
@@ -75,19 +20,130 @@ pub struct RgbInterpolation {
     pub long_way: bool,
 }
 
-/// `rgb_colors_interpolate`: in HSV, the short or long way round the hue, as
-/// `flags` say, or straight across RGB.
-pub fn rgb_colors_interpolate(
+/// `real_rgb_color_to_real_hsv_color`, the same in Halo CE (tag_test
+/// `0x4E6B80`, Sapien `sub_578280`) and Halo 2 (`0x4B7F40`): hue in 0..1,
+/// 0 when the saturation is 0; a tiny negative hue can round to exactly 1
+/// after its `+ 1`, as in the games.
+pub fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
+    let max = r.max(g.max(b));
+    let min = r.min(g.min(b));
+    let delta = max - min;
+    let s = if max == 0.0 { 0.0 } else { delta / max };
+    if s == 0.0 {
+        return [0.0, 0.0, max];
+    }
+    let h = if r == max {
+        (g - b) / delta
+    } else if g == max {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    } / 6.0;
+    [if h < 0.0 { h + 1.0 } else { h }, s, max]
+}
+
+/// The games' hsv→rgb up to its sector switch: `Err(())` for sector 6 (a
+/// hue of exactly 1, which the games do not wrap), where they part.
+fn hsv_to_rgb_sector([h, s, v]: [f32; 3]) -> Result<[f32; 3], [f32; 3]> {
+    if s == 0.0 {
+        return Ok([v; 3]);
+    }
+    let h6 = h * 6.0;
+    let mut sector = h6 as i32 - 1;
+    if (h6 as i32) as f32 <= h6 {
+        sector = h6 as i32;
+    }
+    let f = h6 - sector as f32;
+    let p = (1.0 - s) * v;
+    let q = (1.0 - s * f) * v;
+    let t = (1.0 - (1.0 - f) * s) * v;
+    match sector {
+        0 => Ok([v, t, p]),
+        1 => Ok([q, v, p]),
+        2 => Ok([p, v, t]),
+        3 => Ok([p, q, v]),
+        4 => Ok([t, p, v]),
+        5 => Ok([v, p, q]),
+        // Case 5's arithmetic, which Halo 2 falls into.
+        _ => Err([v, p, q]),
+    }
+}
+
+/// Halo CE's hsv→rgb (inlined in tag_test's `rgb_colors_interpolate`
+/// `0x4E6DC0`; Sapien `sub_5783C0`): `None` at a hue of exactly 1 (sector
+/// 6), where the game's switch has no case and writes nothing, so the
+/// caller's colour keeps the value it held.
+pub fn hsv_to_rgb_halo1(hsv: [f32; 3]) -> Option<[f32; 3]> {
+    hsv_to_rgb_sector(hsv).ok()
+}
+
+/// Halo 2's `hsv_to_rgb` (`0x4B7BE0`), which Halo 3 shares
+/// (ida_change_colors.md): at a hue of exactly 1 it asserts `unreachable`
+/// and falls through into case 5 with f = 0, giving (v, p, v).
+pub fn hsv_to_rgb_halo2(hsv: [f32; 3]) -> [f32; 3] {
+    hsv_to_rgb_sector(hsv).unwrap_or_else(|case_5| case_5)
+}
+
+/// `rgb_colors_interpolate`'s HSV blend, the same in Halo CE (`0x4E6DC0`)
+/// and Halo 2 (`0x4B80C0`): the hue the short way round unless
+/// `long_way` (`hb <= ha` gets the `+ 1`), each channel `a*(1-t) + b*t`,
+/// and a hue past 1 (not at it) brought back by one.
+fn hsv_blend(lower: [f32; 3], upper: [f32; 3], t: f32, long_way: bool) -> [f32; 3] {
+    let u = 1.0 - t;
+    let a = rgb_to_hsv(lower);
+    let b = rgb_to_hsv(upper);
+    let (mut ha, mut hb) = (a[0], b[0]);
+    if ((ha - hb).abs() > 0.5) != long_way {
+        if hb <= ha {
+            hb += 1.0;
+        } else {
+            ha += 1.0;
+        }
+    }
+    let mut h = ha * u + hb * t;
+    if h > 1.0 {
+        h -= 1.0;
+    }
+    [h, a[1] * u + b[1] * t, a[2] * u + b[2] * t]
+}
+
+/// `rgb_colors_interpolate`'s RGB blend: `a*(1-t) + b*t`, as both games
+/// round it.
+pub fn rgb_blend(lower: [f32; 3], upper: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|k| lower[k] * (1.0 - t) + upper[k] * t)
+}
+
+/// Halo CE's `rgb_colors_interpolate` (tag_test `0x4E6DC0`, Sapien
+/// `sub_578670`): `lower` to `upper` by `t`, in HSV when `flags.hsv`. An
+/// HSV blend landing on a hue of exactly 1 writes nothing in the game
+/// (ida_q_halo1.md §1), so the result is then `previous`, the colour the
+/// caller's buffer held.
+pub fn rgb_colors_interpolate_halo1(
     flags: RgbInterpolation,
     lower: [f32; 3],
     upper: [f32; 3],
-    u: f32,
+    t: f32,
+    previous: [f32; 3],
 ) -> [f32; 3] {
-    if flags.hsv {
-        hsv_interpolate(lower, upper, u, flags.long_way)
-    } else {
-        std::array::from_fn(|channel| lower[channel] * (1.0 - u) + upper[channel] * u)
+    if !flags.hsv {
+        return rgb_blend(lower, upper, t);
     }
+    hsv_to_rgb_halo1(hsv_blend(lower, upper, t, flags.long_way)).unwrap_or(previous)
+}
+
+/// Halo 2's `rgb_colors_interpolate` (`0x4B80C0`), which Halo 3 shares:
+/// `lower` to `upper` by `t`, in HSV when `flags.hsv`, the hue the short way
+/// round unless `flags.long_way`.
+pub fn rgb_colors_interpolate_halo2(
+    flags: RgbInterpolation,
+    lower: [f32; 3],
+    upper: [f32; 3],
+    t: f32,
+) -> [f32; 3] {
+    if !flags.hsv {
+        return rgb_blend(lower, upper, t);
+    }
+    hsv_to_rgb_halo2(hsv_blend(lower, upper, t, flags.long_way))
 }
 
 //================================================================================
@@ -155,223 +211,42 @@ pub fn color_degamma(value: f32) -> f32 {
     value.clamp(0.0, 1.0).powf(2.2)
 }
 
-//================================================================================
-// Per-game HSV (not merged: the games' edge cases are being read in the binaries)
-//================================================================================
-
-/// `real_rgb_color_to_real_hsv_color` (MCC `0x4E6B80`).
-pub fn rgb_to_hsv_halo1(c: [f32; 3]) -> [f32; 3] {
-    let max = c[0].max(c[1]).max(c[2]);
-    let min = c[0].min(c[1]).min(c[2]);
-    let s = if max == 0.0 { 0.0 } else { (max - min) / max };
-    if s == 0.0 {
-        return [0.0, 0.0, max];
-    }
-    let delta = max - min;
-    let sector = if max == c[0] {
-        (c[1] - c[2]) / delta
-    } else if max == c[1] {
-        (c[2] - c[0]) / delta + 2.0
-    } else {
-        (c[0] - c[1]) / delta + 4.0
-    };
-    let mut h = sector / 6.0;
-    if h < 0.0 {
-        h += 1.0;
-    }
-    [h, s, max]
-}
-
-/// `real_hsv_color_to_real_rgb_color` (MCC Halo CE).
-pub fn hsv_to_rgb_halo1(c: [f32; 3]) -> [f32; 3] {
-    let [h, s, v] = c;
-    if s == 0.0 {
-        return [v; 3];
-    }
-    let i = (6.0 * h).floor();
-    let f = 6.0 * h - i;
-    let p = (1.0 - s) * v;
-    let q = (1.0 - s * f) * v;
-    let w = (1.0 - (1.0 - f) * s) * v;
-    match (i as i32).rem_euclid(6) {
-        0 => [v, w, p],
-        1 => [q, v, p],
-        2 => [p, v, w],
-        3 => [p, q, v],
-        4 => [w, p, v],
-        _ => [v, p, q],
-    }
-}
-
-/// `rgb_colors_interpolate` (MCC `0x4E6DC0`, 3-ce §E.4.8).
-pub fn rgb_colors_interpolate_halo1(hsv: bool, more_colors: bool, lower: [f32; 3], upper: [f32; 3], t: f32) -> [f32; 3] {
-    if !hsv {
-        return [0, 1, 2].map(|k| lower[k] * (1.0 - t) + upper[k] * t);
-    }
-    let (mut a, mut b) = (rgb_to_hsv_halo1(lower), rgb_to_hsv_halo1(upper));
-    if ((a[0] - b[0]).abs() > 0.5) != more_colors {
-        if a[0] < b[0] {
-            a[0] += 1.0;
-        } else {
-            b[0] += 1.0;
-        }
-    }
-    let mut c = [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t);
-    if c[0] > 1.0 {
-        c[0] -= 1.0;
-    }
-    hsv_to_rgb_halo1(c)
-}
-
-
-/// `rgb_to_hsv` (M `0x4B7F40`): hue in 0..1.
-pub fn rgb_to_hsv_halo2(c: [f32; 3]) -> [f32; 3] {
-    let [r, g, b] = c;
-    let max = r.max(g.max(b));
-    let min = r.min(g.min(b));
-    let delta = max - min;
-    let s = if max == 0.0 { 0.0 } else { delta / max };
-    if s == 0.0 {
-        return [0.0, 0.0, max];
-    }
-    let h = if r == max {
-        (g - b) / delta
-    } else if g == max {
-        (b - r) / delta + 2.0
-    } else {
-        (r - g) / delta + 4.0
-    } / 6.0;
-    [if h < 0.0 { h + 1.0 } else { h }, s, max]
-}
-
-/// `hsv_to_rgb` (M `0x4B7BE0`).
-pub fn hsv_to_rgb_halo2(c: [f32; 3]) -> [f32; 3] {
-    let [h, s, v] = c;
-    if s == 0.0 {
-        return [v; 3];
-    }
-    let h6 = h * 6.0;
-    let mut sector = h6 as i32 - 1;
-    if (h6 as i32) as f32 <= h6 {
-        sector = h6 as i32;
-    }
-    let f = h6 - sector as f32;
-    let p = (1.0 - s) * v;
-    let q = (1.0 - s * f) * v;
-    let t = (1.0 - (1.0 - f) * s) * v;
-    match sector {
-        0 => [v, t, p],
-        1 => [q, v, p],
-        2 => [p, v, t],
-        3 => [p, q, v],
-        4 => [t, p, v],
-        _ => [v, p, q],
-    }
-}
-
-/// `rgb_colors_interpolate` (M `0x4B80C0`): `lower` to `upper` by `t`; in
-/// HSV when `hsv`, the hue the short way round unless `more_colors`.
-pub fn rgb_colors_interpolate_halo2(lower: [f32; 3], upper: [f32; 3], t: f32, hsv: bool, more_colors: bool) -> [f32; 3] {
-    let u = 1.0 - t;
-    if !hsv {
-        return std::array::from_fn(|k| lower[k] * u + upper[k] * t);
-    }
-    let a = rgb_to_hsv_halo2(lower);
-    let b = rgb_to_hsv_halo2(upper);
-    let (mut ha, mut hb) = (a[0], b[0]);
-    if ((ha - hb).abs() > 0.5) != more_colors {
-        if hb <= ha {
-            hb += 1.0;
-        } else {
-            ha += 1.0;
-        }
-    }
-    let mut h = ha * u + hb * t;
-    if h > 1.0 {
-        h -= 1.0;
-    }
-    hsv_to_rgb_halo2([h, a[1] * u + b[1] * t, a[2] * u + b[2] * t])
-}
-
-
-/// Halo CE Sapien's RGB to HSV, for its detail objects.
-pub fn rgb_to_hsv_halo1_sapien([r, g, b]: [f32; 3]) -> [f32; 3] {
-    let most = r.max(g).max(b);
-    let least = r.min(g).min(b);
-    let span = most - least;
-    let hue = if span <= 0.0 {
-        0.0
-    } else if most == r {
-        ((g - b) / span).rem_euclid(6.0) / 6.0
-    } else if most == g {
-        ((b - r) / span + 2.0) / 6.0
-    } else {
-        ((r - g) / span + 4.0) / 6.0
-    };
-    [hue, if most > 0.0 { span / most } else { 0.0 }, most]
-}
-
-/// Halo CE Sapien's HSV to RGB, for its detail objects.
-pub fn hsv_to_rgb_halo1_sapien([hue, saturation, value]: [f32; 3]) -> [f32; 3] {
-    let sixth = (hue * 6.0).rem_euclid(6.0);
-    let chroma = value * saturation;
-    let x = chroma * (1.0 - ((sixth % 2.0) - 1.0).abs());
-    let [r, g, b] = match sixth as u32 {
-        0 => [chroma, x, 0.0],
-        1 => [x, chroma, 0.0],
-        2 => [0.0, chroma, x],
-        3 => [0.0, x, chroma],
-        4 => [x, 0.0, chroma],
-        _ => [chroma, 0.0, x],
-    };
-    let least = value - chroma;
-    [r + least, g + least, b + least]
-}
-
-/// `sub_578670` in HSV: the hue the short way round the wheel, or with
-/// `...more colors` the long way.
-pub fn rgb_colors_interpolate_halo1_sapien(colors: [[f32; 3]; 2], along: f32, more_colors: bool) -> [f32; 3] {
-    let [mut first, mut second] = colors.map(rgb_to_hsv_halo1_sapien);
-    if ((first[0] - second[0]).abs() > 0.5) != more_colors {
-        if first[0] < second[0] {
-            first[0] += 1.0;
-        } else {
-            second[0] += 1.0;
-        }
-    }
-    let mut mixed: [f32; 3] =
-        std::array::from_fn(|at| first[at] + (second[at] - first[at]) * along);
-    if mixed[0] > 1.0 {
-        mixed[0] -= 1.0;
-    }
-    hsv_to_rgb_halo1_sapien(mixed)
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const HSV: RgbInterpolation = RgbInterpolation { hsv: true, long_way: false };
+    const LONG: RgbInterpolation = RgbInterpolation { hsv: true, long_way: true };
+
     #[test]
     fn ce_colors_blend_the_short_way_round_the_hue() {
+        let blend = |lower, upper, flags| rgb_colors_interpolate_halo1(flags, lower, upper, 0.5, [-1.0; 3]);
         // Red and a red just shy of the wrap meet near red, not across cyan.
-        let mixed = hsv_interpolate([1.0, 0.0, 0.0], [1.0, 0.0, 0.2], 0.5, false);
+        let mixed = blend([1.0, 0.0, 0.0], [1.0, 0.0, 0.2], HSV);
         assert!(mixed[0] > 0.99 && mixed[1] < 0.01, "{mixed:?}");
         // Unlike an RGB blend, yellow keeps its brightness between red and green.
-        let middle = hsv_interpolate([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5, false);
-        assert!(
-            (middle[0] - 1.0).abs() < 1e-5 && (middle[1] - 1.0).abs() < 1e-5,
-            "{middle:?}"
-        );
+        let middle = blend([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], HSV);
+        assert!((middle[0] - 1.0).abs() < 1e-5 && (middle[1] - 1.0).abs() < 1e-5, "{middle:?}");
         // The long way from red to green goes through blue.
-        let long = hsv_interpolate([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5, true);
+        let long = blend([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], LONG);
         assert!(long[2] > 0.99 && long[1] < 0.01, "{long:?}");
         // A color survives the trip.
         let color = [0.34, 0.4, 0.15];
-        let back = hsv_to_rgb(rgb_to_hsv(color));
-        assert!(
-            color.iter().zip(back).all(|(a, b)| (a - b).abs() < 1e-5),
-            "{back:?}"
-        );
+        let back = hsv_to_rgb_halo2(rgb_to_hsv(color));
+        assert!(color.iter().zip(back).all(|(a, b)| (a - b).abs() < 1e-5), "{back:?}");
+    }
+
+    /// A hue of exactly 1: Halo CE writes
+    /// nothing (tag_test `0x4E6DC0`, Sapien `0x5783C0`), Halo 2 gives
+    /// case 5's (v, p, v) (`0x4B7BE0`).
+    #[test]
+    fn a_hue_of_exactly_one_is_each_games_own() {
+        assert_eq!(hsv_to_rgb_halo1([1.0, 1.0, 1.0]), None);
+        assert_eq!(hsv_to_rgb_halo2([1.0, 1.0, 0.5]), [0.5, 0.0, 0.5]);
+        // Magenta (hue 5/6) and yellow (1/6) meet the short way at 1.
+        let (magenta, yellow) = ([1.0, 0.0, 1.0], [1.0, 1.0, 0.0]);
+        assert_eq!(hsv_blend(magenta, yellow, 0.5, false)[0], 1.0);
+        assert_eq!(rgb_colors_interpolate_halo1(HSV, magenta, yellow, 0.5, [0.25; 3]), [0.25; 3]);
+        assert_eq!(rgb_colors_interpolate_halo2(HSV, magenta, yellow, 0.5), [1.0, 0.0, 1.0]);
     }
 }

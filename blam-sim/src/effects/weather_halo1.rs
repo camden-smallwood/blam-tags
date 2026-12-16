@@ -343,12 +343,16 @@ pub fn weather_still_population(system: &WeatherSystemDefinition, camera_z: f32,
                     let sprites = t.sequences.get(sequence).map_or(0, |s| s.0);
                     let sprite = rng.range(0.0, sprites as f32);
                     let u = rng.range(0.0, 1.0);
+                    let lower = [t.color_lower[1], t.color_lower[2], t.color_lower[3]];
+                    // A hue of exactly 1 writes nothing in the game
+                    // (ida_q_halo1.md §1); the buffer's prior value is not
+                    // traced, `lower` stands in.
                     let rgb = blam_tags::math::color_math::rgb_colors_interpolate_halo1(
-                        t.interpolate_in_hsv,
-                        t.long_hue_path,
-                        [t.color_lower[1], t.color_lower[2], t.color_lower[3]],
+                        blam_tags::math::color_math::RgbInterpolation { hsv: t.interpolate_in_hsv, long_way: t.long_hue_path },
+                        lower,
                         [t.color_upper[1], t.color_upper[2], t.color_upper[3]],
                         u,
+                        lower,
                     );
                     let alpha = rng.range(t.color_lower[0], t.color_upper[0]);
                     WeatherParticle {

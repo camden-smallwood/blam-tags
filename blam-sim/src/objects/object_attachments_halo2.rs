@@ -53,7 +53,7 @@ use blam_tags::TagStruct;
 use blam_tags::math::RealEulerAngles3d;
 
 use crate::geometry::geometry_sampling::{object_struct, read_tag};
-use blam_tags::math::color_math::rgb_colors_interpolate_halo2;
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo2};
 use crate::render::render_objects_static_lighting_halo2::rotate_euler;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
@@ -278,8 +278,9 @@ impl Halo2LightDefinition {
     /// `sub_8ED2A0` at `value` (module doc): `None` while the light is out
     /// (size not above 0, every colour black) or reaches nothing.
     pub fn shine(&self, value: f32) -> Option<Halo2LightShine> {
-        let diffuse = rgb_colors_interpolate_halo2(self.diffuse[0], self.diffuse[1], value, self.hsv, self.more_colors).map(|c| c.clamp(0.0, 1.0));
-        let specular = rgb_colors_interpolate_halo2(self.specular[0], self.specular[1], value, self.hsv, self.more_colors).map(|c| c.clamp(0.0, 1.0));
+        let flags = RgbInterpolation { hsv: self.hsv, long_way: self.more_colors };
+        let diffuse = rgb_colors_interpolate_halo2(flags, self.diffuse[0], self.diffuse[1], value).map(|c| c.clamp(0.0, 1.0));
+        let specular = rgb_colors_interpolate_halo2(flags, self.specular[0], self.specular[1], value).map(|c| c.clamp(0.0, 1.0));
         let brightness = (lerp(self.brightness, value) * 2.0).clamp(0.0, 4.0);
         let size = lerp(self.size, value);
         let lit = diffuse.iter().chain(&specular).any(|c| *c != 0.0);

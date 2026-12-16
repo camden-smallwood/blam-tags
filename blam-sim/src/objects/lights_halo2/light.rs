@@ -22,7 +22,7 @@ use crate::objects::lights_halo2::attached;
 use crate::objects::lights_halo2::cross;
 use crate::objects::lights_halo2::has_flag;
 use crate::objects::lights_halo2::posed_on;
-use crate::objects::lights_halo2::rgb_colors_interpolate;
+use crate::objects::lights_halo2::rgb_colors_interpolate_halo2;
 use crate::objects::lights_halo2::RgbInterpolation;
 use blam_tags::{TagFunction, TagStruct};
 use std::sync::Arc;
@@ -264,7 +264,7 @@ impl H2Light {
     /// bounds' alphas are 1 here, so a change color adds nothing.
     pub fn diffuse_at(&self, value: f32, time: f32) -> Option<[f32; 3]> {
         let at = |[lower, upper]: [[f32; 3]; 2]| {
-            rgb_colors_interpolate(self.interpolation, lower, upper, value)
+            rgb_colors_interpolate_halo2(self.interpolation, lower, upper, value)
         };
         let (mut diffuse, specular) = (at(self.diffuse), at(self.specular));
         if let Some(function) = &self.color_animation {
@@ -298,7 +298,7 @@ impl H2Light {
     pub fn shine(&self, value: f32, time: f32) -> Option<Shine> {
         let diffuse = self.diffuse_at(value, time)?;
         let specular =
-            rgb_colors_interpolate(self.interpolation, self.specular[0], self.specular[1], value);
+            rgb_colors_interpolate_halo2(self.interpolation, self.specular[0], self.specular[1], value);
         let brightness = self.shining(value, time);
         let size = (1.0 - value) * self.size[0] + value * self.size[1];
         Some(Shine {

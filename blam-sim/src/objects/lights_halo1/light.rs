@@ -19,7 +19,7 @@ use crate::objects::lights_halo1::dot;
 use crate::objects::lights_halo1::function_slot_of;
 use crate::objects::lights_halo1::lerp;
 use crate::objects::lights_halo1::posed_on;
-use crate::objects::lights_halo1::rgb_colors_interpolate;
+use crate::objects::lights_halo1::rgb_colors_interpolate_halo1;
 use std::sync::Arc;
 
 /// A light on an object, at one of the markers of its name.
@@ -35,7 +35,7 @@ pub struct CeLight {
     pub change_color: Option<usize>,
     pub lower: [f32; 4],
     pub upper: [f32; 4],
-    /// `interpolation flags`, for [`rgb_colors_interpolate`].
+    /// `interpolation flags`, for [`rgb_colors_interpolate_halo1`].
     pub interpolation: RgbInterpolation,
     /// `lights_preprocess_scene` submits it to light models.
     pub dynamic: bool,
@@ -71,7 +71,10 @@ pub fn light_color(
     change: [f32; 3],
     value: f32,
 ) -> [f32; 3] {
-    let color = rgb_colors_interpolate(flags, rgb_of(lower), rgb_of(upper), value);
+    // `lights_preprocess_scene` interpolates into the light's own colour,
+    // which a hue of exactly 1 leaves as it was (ida_q_halo1.md §1); the
+    // previous colour is not kept here, so `lower` stands in (unverified).
+    let color = rgb_colors_interpolate_halo1(flags, rgb_of(lower), rgb_of(upper), value, rgb_of(lower));
     if lower[3] <= 0.0001 && upper[3] <= 0.0001 {
         return std::array::from_fn(|channel| color[channel] * change[channel]);
     }
@@ -142,11 +145,14 @@ impl CeLight {
     pub fn color(&self, value: f32, change_colors: &[[f32; 3]; 4]) -> [f32; 3] {
         // `rgb_colors_interpolate`, for a light `light_new_unattached` made.
         if self.fixed.is_some() {
-            return rgb_colors_interpolate(
+            // At a hue of exactly 1 the light keeps its colour (see
+            // [`light_color`]); `lower` stands in for it.
+            return rgb_colors_interpolate_halo1(
                 self.interpolation,
                 rgb_of(self.lower),
                 rgb_of(self.upper),
                 value,
+                rgb_of(self.lower),
             );
         }
         let change = self
