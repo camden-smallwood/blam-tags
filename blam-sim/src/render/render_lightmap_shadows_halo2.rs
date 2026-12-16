@@ -66,6 +66,7 @@ use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
 use blam_tags::math::real_math::plus;
 use blam_tags::math::real_math::scaled;
+use blam_tags::math::real_math::unit_above;
 
 /// Target 10's side at the top quality (`Q/4`, Q = 1024; the apply's own
 /// comment: "a largest shadow map buffer (which is 256px)").
@@ -408,11 +409,6 @@ pub fn halo2_shadow_tracker_frames(from: f32, to: f32) -> usize {
     (frame(to) - frame(from)).max(0) as usize
 }
 
-fn normalized(v: [f32; 3]) -> Option<[f32; 3]> {
-    let l = dot(v, v).sqrt();
-    (l > 1e-6).then(|| v.map(|c| c / l))
-}
-
 /// The vertex constants the two shadow vertex shaders read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Halo2ShadowConstants {
@@ -468,14 +464,14 @@ impl Halo2LightmapShadow {
     /// The light of a caster at `center` with radii `radius` (r) and
     /// `lateral` (R), down `direction`; `None` for no direction.
     pub fn new(center: [f32; 3], radius: f32, lateral: f32, direction: [f32; 3]) -> Option<Self> {
-        let forward = normalized(direction)?;
+        let forward = unit_above(direction, 1e-6)?;
         let (r, lateral) = (radius.max(MIN_RADIUS), lateral.max(MIN_RADIUS));
         let m = forward[0].abs().max(forward[1].abs()) + EXTENT_LEAD * r;
         let falloff = m - r;
         let cutoff = EXTENT_TAIL * r + m - r;
         let near_width = lateral * 2.0;
         let k = if forward[1].abs() >= 0.9 { [-1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-        let up = normalized(cross(forward, k))?;
+        let up = unit_above(cross(forward, k), 1e-6)?;
         let left = cross(forward, up);
         let tan_half = (FAKE_LIGHT_FIELD_OF_VIEW * 0.5).tan();
         let apex_back = (near_width / tan_half) * 0.5;

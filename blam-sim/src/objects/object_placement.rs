@@ -2123,7 +2123,7 @@ mod level_object_tests {
         let mut def = Halo3ObjectDefinition { change_colors: vec![vec![flat(red), green.clone(), flat(blue)]], seeded_change_colors: true, ..Default::default() };
         let at = [-3.392_881_6, -25.074_514, 2.119_607];
         let picked = definition_change_colors(Some(&def), "", Some(at))[0];
-        let expected = crate::objects::object_change_colors_halo2::rgb_colors_interpolate(green.lower, green.upper, 0.074_514_39, true, false);
+        let expected = blam_tags::math::color_math::rgb_colors_interpolate_halo2(green.lower, green.upper, 0.074_514_39, true, false);
         assert!(picked.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-4), "green: {picked:?} vs {expected:?}");
         assert!(picked[1] > picked[0] && picked[1] > picked[2], "olive: {picked:?}");
         // The pick goes through HSV and back, so a picked red comes back

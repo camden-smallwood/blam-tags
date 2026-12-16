@@ -63,6 +63,6 @@ pub fn seeded_change_color(permutations: &[InitialPermutation], variant: &str, [
         *at + 1 == last || running >= target
     });
     let Some((_, chosen)) = chosen else { return [1.0; 3] };
-    let color = crate::objects::object_change_colors_halo2::rgb_colors_interpolate(chosen.lower, chosen.upper, between, true, false);
+    let color = blam_tags::math::color_math::rgb_colors_interpolate_halo2(chosen.lower, chosen.upper, between, true, false);
     color.map(|c| c.clamp(0.0, 1.0))
 }

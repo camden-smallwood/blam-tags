@@ -4835,7 +4835,7 @@ mod tests_halo3_compose {
         // planar quad at texcoord t is the bilinear blend.
         let at = |t: [f32; 2]| -> ([f32; 3], [f32; 2]) {
             let (u, v) = ((t[0] + 1.0) / 2.0, (t[1] + 1.0) / 2.0);
-            let lerp = |a: [f32; 3], b: [f32; 3], s: f32| -> [f32; 3] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * s) };
+            use blam_tags::math::real_math::lerp_points as lerp;
             let bottom = lerp(corner(1), corner(2), u);
             let top = lerp(corner(0), corner(3), u);
             (lerp(bottom, top, v), t)
@@ -4884,7 +4884,7 @@ mod tests_halo3_compose {
         let point = |quad: &crate::render::render_mesh::MeshDesc, t: [f32; 2]| -> [f32; 3] {
             let corner = |i: usize| -> [f32; 3] { std::array::from_fn(|k| f32::from_le_bytes(quad.vertices[i * 24 + k * 4..i * 24 + k * 4 + 4].try_into().expect("four bytes"))) };
             let (u, v) = ((t[0] + 1.0) / 2.0, (t[1] + 1.0) / 2.0);
-            let lerp = |a: [f32; 3], b: [f32; 3], s: f32| -> [f32; 3] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * s) };
+            use blam_tags::math::real_math::lerp_points as lerp;
             lerp(lerp(corner(1), corner(2), u), lerp(corner(0), corner(3), u), v)
         };
         let ray = |p: [f32; 3], eye: [f32; 3]| -> [f32; 3] {
@@ -5910,7 +5910,7 @@ mod tests_halo3_compose {
         use blam_tags::math::real_math::dot;
         use blam_tags::math::real_math::length;
         use blam_tags::math::real_math::plane_distance;
-        use blam_tags::math::real_math::minus as sub;
+        use blam_tags::math::real_math::minus;
         use blam_tags::math::matrix_math::transform_point;
         use crate::render::render_stages::TargetFormats;
         use crate::render::render::plan_frame;
@@ -5959,7 +5959,7 @@ mod tests_halo3_compose {
         let sort_point = |entry: &(u32, u32, u32)| transform_point(&scene.instances[entry.0 as usize].transform, part_of(entry).sort.map_or([0.0; 3], |s| s.position));
         let sheet: Vec<usize> = (0..drawn.len()).filter(|&k| waterfall(part_of(&drawn[k]).material.0)).collect();
         let splash: Vec<usize> = (0..drawn.len())
-            .filter(|&k| scene.instances[drawn[k].0 as usize].tags.intersects(DrawableTags::PARTICLES) && length(sub(sort_point(&drawn[k]), SPLASH)) < 2.5)
+            .filter(|&k| scene.instances[drawn[k].0 as usize].tags.intersects(DrawableTags::PARTICLES) && length(minus(sort_point(&drawn[k]), SPLASH)) < 2.5)
             .collect();
         println!("shared sort: {} records, {} of the waterfall, {} of the splash", drawn.len(), sheet.len(), splash.len());
         assert!(!sheet.is_empty() && !splash.is_empty(), "the pool and its splash are in the shared sort");

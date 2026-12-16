@@ -2,7 +2,8 @@
 //! `s_material_postprocess_definition::UpdateRelatedPostprocessProperties`,
 //! as MCC's tag_test runs them at load (0x140881FD0 and 0x140881B90).
 
-use super::submit::{color_degamma, degamma_lanes, scalar_lanes};
+use crate::math::color_math::color_degamma;
+use super::submit::{degamma_lanes, scalar_lanes};
 use super::{
     Material, MaterialAlphaBlendMode, MaterialFunctionParameter, MaterialFunctionType, MaterialParameter, MaterialParameterType, MaterialShader,
     bitmap_flags, shader_flags,

@@ -21,17 +21,7 @@ use blam_tags::iostore::object::usmap::Usmap;
 use blam_tags::iostore::world::World;
 use blam_tags::iostore::package::zen::FZenPackageHeader;
 
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
+use blam_tags::math::real_math::{cross, dot, minus as sub, plus};
 
 /// The triangle's face normal (unnormalized) from three positions.
 fn face(positions: [[f32; 3]; 3]) -> [f32; 3] {
@@ -39,7 +29,7 @@ fn face(positions: [[f32; 3]; 3]) -> [f32; 3] {
 }
 
 fn sum(normals: impl IntoIterator<Item = [f32; 3]>) -> [f32; 3] {
-    normals.into_iter().fold([0.0; 3], |t, n| [t[0] + n[0], t[1] + n[1], t[2] + n[2]])
+    normals.into_iter().fold([0.0; 3], plus)
 }
 
 /// A sorted edge between two canonical vertex ids, packed into one key.

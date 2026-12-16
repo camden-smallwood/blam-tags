@@ -795,12 +795,9 @@ mod tests {
     fn the_reflection_view_is_render_waters_edit_of_world_to_view() {
         use blam_sim::camera::flying_camera::FlyingCamera;
         use blam_tags::math::RealPoint3d;
-        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let normalize = |v: [f32; 3]| {
-            let l = dot(v, v).sqrt();
-            v.map(|c| c / l)
-        };
+        use blam_tags::math::real_math::cross;
+        use blam_tags::math::real_math::dot;
+        use blam_tags::math::real_math::unit_unchecked as normalize;
         let old = |view: &View, height: f32| {
             let mut out = *view;
             let dz = 2.0 * (view.position[2] - height);

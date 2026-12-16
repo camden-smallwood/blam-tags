@@ -57,6 +57,7 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_seams::{SeamMap, SeamMapping};
 use crate::tag_files::{BackendTags, decode_block};
 use crate::visibility::visibility_collection::{Portal, PortalGraph, portal_graph_build_with};
+use blam_tags::math::real_math::minus;
 
 /// `k_maximum_skies_visible_per_cluster` (tool `0x14098F620`: "cluster
 /// #%d#%d can see more than %d skies").
@@ -779,8 +780,8 @@ fn separate(a: &Winding, i: usize, b: &Winding, j: usize, target: &mut Vec<Point
         count - 1
     };
     let p0 = a.points[i];
-    let e1 = sub(b.points[j], p0);
-    let e2 = sub(a.points[k], p0);
+    let e1 = minus(b.points[j], p0);
+    let e2 = minus(a.points[k], p0);
     let ny = e1[0] * e2[2] - e1[2] * e2[0];
     let nx = e1[2] * e2[1] - e1[1] * e2[2];
     let nz = e1[1] * e2[0] - e1[0] * e2[1];
@@ -820,10 +821,6 @@ fn separate(a: &Winding, i: usize, b: &Winding, j: usize, target: &mut Vec<Point
     }
     *target = clip_offset(target, [nx, ny, nz, d])?;
     Some(())
-}
-
-fn sub(a: Point, b: Point) -> Point {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 enum Clip {
@@ -871,7 +868,7 @@ fn clip_polygon(points: &[Point], plane: [f32; 4]) -> Clip {
             if out.len() == MAXIMUM_WINDING_POINTS {
                 return Clip::Overflow;
             }
-            let e = sub(prev, v);
+            let e = minus(prev, v);
             let denom = (e[0] * nx + e[1] * ny) + e[2] * nz;
             let mut t = if denom == 0.0 { 0.0 } else { -((((ny * v[1]) + (nx * v[0])) + (nz * v[2])) - d) / denom };
             t = t.max(0.0);

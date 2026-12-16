@@ -1,6 +1,7 @@
 //! Halo CE's weather particles on the GPU (Ares `effects/weather_particle_systems`, Halo 1): their look, strips and
 //! the feed and layer that draw them. The simulation is the engine's (`blam_sim::effects::weather_halo1`).
 
+use blam_tags::math::real_math::unit_or_unchanged;
 use std::sync::{Arc, Mutex, PoisonError};
 use blam_sim::effects::weather_halo1::{
     WeatherParticleType, WeatherPolyhedron, WeatherSimulation, WeatherSprite, WeatherTypePopulation, WeatherWind, WeatherWindState, weather_sprites_for_view, weather_still_population,
@@ -94,11 +95,11 @@ pub fn ce_weather_strips(
         let Some(particle) = population.particles.get(sprite.particle) else { continue };
         let direction = if definition.render_direction_source == 1 { particle.acceleration } else { particle.velocity };
         let direction = if direction.iter().all(|&axis| axis == 0.0) { [0.0, 0.0, 1.0] } else { direction };
-        let to_particle = normalize_or(std::array::from_fn(|k| sprite.position[k] - view.eye[k]));
+        let to_particle = unit_or_unchanged(std::array::from_fn(|k| sprite.position[k] - view.eye[k]));
         let (across, up) = blam_sim::effects::effects_halo1::ce_sprite_basis(mode, direction, to_particle, view);
         let mut fade = sprite.fade;
         if mode != ParticleOrientation::ScreenFacing {
-            let normal = normalize_or(cross3(across, up));
+            let normal = unit_or_unchanged(cross3(across, up));
             let facing = (0..3).map(|k| to_particle[k] * normal[k]).sum::<f32>().abs();
             match fade_mode {
                 FadeMode::None => {}
@@ -125,11 +126,6 @@ pub fn ce_weather_strips(
         strips.push(([corner(-1.0, -1.0), corner(1.0, -1.0), corner(-1.0, 1.0), corner(1.0, 1.0)], color));
     }
     strips
-}
-
-fn normalize_or(v: [f32; 3]) -> [f32; 3] {
-    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if length > 0.0 { v.map(|axis| axis / length) } else { v }
 }
 
 /// [`ce_weather_strips`] as a triangle list (two a sprite).

@@ -43,6 +43,7 @@
 //! instance's placement and its probe ([`Halo3Material::set_lights`]).
 
 use crate::host::RenderLoader as _;
+use blam_tags::math::color_math::{linear_to_srgb, srgb_to_linear};
 use std::sync::Arc;
 
 use crate::render::render_scene::Scene;
@@ -1135,19 +1136,6 @@ pub fn baked_sampler(sampler: Sampler) -> SamplerState {
     SamplerState { address: [u, v, u], filter, anisotropy, border, lod: sampler.mips }
 }
 
-/// sRGB-encoded byte to linear light.
-pub fn srgb_to_linear(byte: u8) -> f32 {
-    let c = f32::from(byte) / 255.0;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-}
-
-/// Linear light to an sRGB-encoded byte.
-fn linear_to_srgb(value: f32) -> u8 {
-    let c = value.clamp(0.0, 1.0);
-    let encoded = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-    (encoded * 255.0).round() as u8
-}
-
 /// The next level of an RGBA8 image, `width` by `height`: each texel the
 /// mean of the up to four it covers, as `glGenerateMipmap` box-filters,
 /// sRGB texels in linear light and signed ones (already as two's complement
@@ -1162,7 +1150,7 @@ pub fn next_level(rgba: &[u8], width: usize, height: usize, texels: ImageTexels)
             for channel in 0..4 {
                 let samples = ys.iter().flat_map(|&sy| xs.iter().map(move |&sx| rgba[(sy * width + sx) * 4 + channel]));
                 let value = match texels {
-                    ImageTexels::Srgb if channel < 3 => linear_to_srgb(samples.map(srgb_to_linear).sum::<f32>() / 4.0),
+                    ImageTexels::Srgb if channel < 3 => (linear_to_srgb(samples.map(|byte| srgb_to_linear(f32::from(byte) / 255.0)).sum::<f32>() / 4.0) * 255.0).round() as u8,
                     ImageTexels::Signed => {
                         let sum: f32 = samples.map(|byte| f32::from(byte as i8)).sum();
                         ((sum / 4.0).round().clamp(-128.0, 127.0) as i8) as u8

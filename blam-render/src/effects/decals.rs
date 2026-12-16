@@ -54,7 +54,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_sim::geometry::geometry_sampling::quaternion_basis;
+use blam_tags::math::matrix_math::quaternion_basis;
 use blam_sim::physics::collision_bsp::CollisionTestFlags;
 use blam_sim::physics::collisions::LeafLocator;
 use blam_sim::scenario::scenario_zone_state::Level;

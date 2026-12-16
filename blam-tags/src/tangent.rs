@@ -123,26 +123,11 @@ pub fn build(
         .collect()
 }
 
-/// `v` at unit length, or zero at or below a length of 1e-20.
-///
-/// Not [`RealVector3d::normalized`], whose floor is 1e-12: a tangent between
-/// the two is real (an H3EK digest found 21 render imports, `hev_door` and
-/// `pelican` among them, whose output changed when the floor rose and those
-/// vertices fell back to the arbitrary basis).
-fn unit_or_zero(v: RealVector3d) -> RealVector3d {
-    let l = v.length();
-    if l > 1e-20 {
-        RealVector3d { i: v.i / l, j: v.j / l, k: v.k / l }
-    } else {
-        RealVector3d::ZERO
-    }
-}
-
 /// Gram-Schmidt the accumulated tangent against the normal, then rebuild
 /// the bitangent as `cross(n, t)`, negated when the accumulated bitangent
 /// disagrees with it (a mirrored UV mapping).
 fn orthonormalise(n: RealVector3d, t: RealVector3d, b: RealVector3d) -> TangentBasis {
-    let tangent = unit_or_zero(t - n * n.dot(t));
+    let tangent = (t - n * n.dot(t)).unit_or_zero();
     if tangent == RealVector3d::ZERO {
         // A vertex no triangle contributed to, or a fully degenerate
         // one. Fall back to any basis perpendicular to the normal rather
@@ -152,8 +137,8 @@ fn orthonormalise(n: RealVector3d, t: RealVector3d, b: RealVector3d) -> TangentB
         } else {
             RealVector3d { i: 0.0, j: 1.0, k: 0.0 }
         };
-        let t = unit_or_zero(axis.cross(n));
-        let bt = unit_or_zero(n.cross(t));
+        let t = axis.cross(n).unit_or_zero();
+        let bt = n.cross(t).unit_or_zero();
         return TangentBasis { tangent: t, bitangent: bt };
     }
 
@@ -281,9 +266,8 @@ mod tests {
         let (pos, mut nrm, tex, tri) = flat_quad();
         nrm[0] = v(0.0, 0.0, 0.0);
         let b = build(&pos, &nrm, &tex, &tri);
-        let len = |q: RealVector3d| (q.i * q.i + q.j * q.j + q.k * q.k).sqrt();
-        assert!((len(b[0].tangent) - 1.0).abs() < 1e-5, "{:?}", b[0]);
-        assert!((len(b[0].bitangent) - 1.0).abs() < 1e-5, "{:?}", b[0]);
+        assert!((b[0].tangent.length() - 1.0).abs() < 1e-5, "{:?}", b[0]);
+        assert!((b[0].bitangent.length() - 1.0).abs() < 1e-5, "{:?}", b[0]);
     }
 
     /// A tangent of length 1e-15 is a direction, not a degenerate vertex:

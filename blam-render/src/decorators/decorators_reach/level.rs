@@ -1432,7 +1432,7 @@ mod tests {
                     for i in 0..usize::from(block.count) {
                         let at = block.byte_offset as usize + 16 * i;
                         let b = &buffer[at..at + 16];
-                        let u = blam_sim::decorators::decorator_bake_reach::unpack_uhend3n(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                        let u = blam_tags::math::unit_vector_quantization::unpack_uhend3n(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
                         let p: [f32; 3] = std::array::from_fn(|k| u[k] * block.bounds_size[k] + block.bounds_min[k]);
                         let k = match b[7] {
                             0 => 0,

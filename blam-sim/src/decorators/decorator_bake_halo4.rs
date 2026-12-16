@@ -11,14 +11,14 @@
 #![allow(clippy::needless_range_loop)]
 
 use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
+use blam_tags::math::floating_point_tools::encode_rgbk_halo4;
 
 use crate::decorators::decorator_bake::{GROUND_RAYS, HANGING_RAYS};
 use blam_tags::TagFile;
 use blam_tags::geometry::read_compression_bounds_at_path;
 
-use crate::decorators::decorator_bake_reach::{
-    DecoratorLod, ReachDecoratorInputs, ReachDecoratorPlacement, ReachDecoratorSetDefinition, ReachDecoratorSetInput, pack_uhend3n, tint_byte,
-};
+use crate::decorators::decorator_bake_reach::{DecoratorLod, ReachDecoratorInputs, ReachDecoratorPlacement, ReachDecoratorSetDefinition, ReachDecoratorSetInput, tint_byte};
+use blam_tags::math::unit_vector_quantization::pack_uhend3n;
 use crate::geometry::geometry_sampling::read_tag;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
@@ -27,6 +27,7 @@ use crate::geometry::geometry_sampling_halo4::{Halo4Sample, Halo4SampleOutcome, 
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap_halo4::{Halo4Vmf, Sh27};
 use crate::scenario::scenario_zone_state::Level;
+use blam_tags::math::real_math::quaternion_rotate;
 
 /// Per scenario BSP: the values the decorator light reads from its
 /// `structure bsps[i]` entry.
@@ -77,21 +78,12 @@ pub struct Halo4Decorators {
     pub warnings: Vec<String>,
 }
 
-fn rotate(q: RealQuaternion, v: [f32; 3]) -> [f32; 3] {
-    let (x, y, z, w) = (q.i, q.j, q.k, q.w);
-    let u = [x, y, z];
-    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let t = cross(u, v).map(|c| 2.0 * c);
-    let c = cross(u, t);
-    [v[0] + w * t[0] + c[0], v[1] + w * t[1] + c[1], v[2] + w * t[2] + c[2]]
-}
-
 /// `s_decorator_placement::adjust` (M `0x140450690`) on a placement whose
 /// flag bit 1 is clear (every kit placement): position += rotation · the
 /// instance placement's position; then the global transform; scale ×= the
 /// instance's, clamped to `[0.001, 5]` (Reach clamps to 2).
 pub fn halo4_adjust_placement(p: &ReachDecoratorPlacement, instance_scale: f32, instance_position: [f32; 3], offset: [f32; 3], axes: [[f32; 3]; 3]) -> ([f32; 3], f32) {
-    let r = rotate(p.rotation, instance_position);
+    let r = quaternion_rotate(p.rotation.to_array(), instance_position);
     let local = [p.position.x + r[0], p.position.y + r[1], p.position.z + r[2]];
     let world = std::array::from_fn(|k| offset[k] + local[0] * axes[0][k] + local[1] * axes[1][k] + local[2] * axes[2][k]);
     (world, (p.scale * instance_scale).clamp(0.001, 5.0))
@@ -110,15 +102,6 @@ pub fn halo4_pack_quaternion(q: RealQuaternion, scale: f32) -> [u8; 4] {
         d = d.wrapping_shl(8).wrapping_add(c(v));
     }
     d.to_le_bytes()
-}
-
-/// The RGBk colour bytes: `K = floor(clamp(max, 0, 31.75)·8 + 1)/8`; RGB
-/// `c·255/K`, the fourth `K·8`.
-pub fn halo4_pack_rgbk(c: [f32; 3]) -> [u8; 4] {
-    let m = c[0].max(c[1]).max(c[2]).clamp(0.0, 31.75);
-    let k = (m * 8.0 + 1.0).floor() / 8.0;
-    let b = |v: f32| (v * 255.0 / k).clamp(0.0, 255.0) as u8;
-    [b(c[0]), b(c[1]), b(c[2]), (k * 8.0) as u8]
 }
 
 /// A lobe pair as linear SH (`s_lightmap_sample::ConvertLinearSHToQuadraticSH`,
@@ -210,7 +193,7 @@ fn block_bounds(members: &[usize], built: &[Built], inputs: &[ReachDecoratorPlac
                 if corner & 2 != 0 { bmax[1] } else { bmin[1] },
                 if corner & 4 != 0 { bmax[2] } else { bmin[2] },
             ];
-            let w = rotate(q, v.map(|x| x * b.scale));
+            let w = quaternion_rotate(q.to_array(), v.map(|x| x * b.scale));
             for k in 0..3 {
                 lo[k] = lo[k].min(b.position[k] + w[k]);
                 hi[k] = hi[k].max(b.position[k] + w[k]);
@@ -410,7 +393,7 @@ fn light_placement(
     };
     let tint = [12, 13, 14].map(|i| tint_linear(bytes[i]));
     let g = f32::from(bytes[15]) / 255.0;
-    let u = crate::decorators::decorator_bake_reach::unpack_uhend3n(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    let u = blam_tags::math::unit_vector_quantization::unpack_uhend3n(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
     let position: [f32; 3] = std::array::from_fn(|k| u[k] * block_size[k] + block_min[k]);
     let qc = [11, 10, 9, 8].map(|i| (f32::from(bytes[i] as i8) * 5f32.sqrt()) / 127.0);
     let scale = ((qc[1] * qc[1] + qc[0] * qc[0]) + qc[2] * qc[2]) + qc[3] * qc[3];
@@ -425,7 +408,7 @@ fn light_placement(
     let rows = if def.hanging { &HANGING_RAYS } else { &GROUND_RAYS };
     let check_clear = def.render_flags & 2 != 0;
     let centre_world = {
-        let w = rotate(rotation, c.map(|x| x * scale));
+        let w = quaternion_rotate(rotation.to_array(), c.map(|x| x * scale));
         RealPoint3d { x: position[0] + w[0], y: position[1] + w[1], z: position[2] + w[2] }
     };
     let mut sum_sh = [[0.0f32; 9]; 3];
@@ -440,7 +423,7 @@ fn light_placement(
     let mut last: Option<Halo4Sample> = None;
     for (point, dir, length) in rows.iter() {
         let local: [f32; 3] = std::array::from_fn(|k| bmin[k] + point[k] * (bmax[k] - bmin[k]));
-        let w = rotate(rotation, local.map(|x| x * scale));
+        let w = quaternion_rotate(rotation.to_array(), local.map(|x| x * scale));
         let start = RealPoint3d { x: position[0] + w[0], y: position[1] + w[1], z: position[2] + w[2] };
         let cast = |from: RealPoint3d, v: RealVector3d| {
             // Any outcome but 0 is a miss here (M `0x140BEB55D` tests the
@@ -455,7 +438,7 @@ fn light_placement(
             last = cast(centre_world, v);
         }
         if last.is_none() {
-            let d = rotate(rotation, *dir).map(|x| x * length * r * scale);
+            let d = quaternion_rotate(rotation.to_array(), *dir).map(|x| x * length * r * scale);
             last = cast(start, RealVector3d { i: d[0], j: d[1], k: d[2] });
         }
         let Some(s) = last.as_ref() else { continue };
@@ -559,7 +542,7 @@ pub fn halo4_decorator_bake_threads(level: &Level, inputs: &ReachDecoratorInputs
                     continue;
                 };
                 let (position, scale) = halo4_adjust_placement(p, iscale, ipos, inputs.offset, axes);
-                let up = rotate(p.rotation, [0.0, 0.0, 1.0]);
+                let up = quaternion_rotate(p.rotation.to_array(), [0.0, 0.0, 1.0]);
                 let leaf = (0..5).find_map(|n| {
                     let k = 0.05 * n as f32;
                     collision.structure.bsp3d_test_point(RealPoint3d { x: position[0] + up[0] * k, y: position[1] + up[1] * k, z: position[2] + up[2] * k })
@@ -625,7 +608,7 @@ pub fn halo4_decorator_bake_threads(level: &Level, inputs: &ReachDecoratorInputs
                 let mut bytes = *bytes;
                 bytes[4] = sun;
                 bytes[5] = 0;
-                bytes[12..16].copy_from_slice(&halo4_pack_rgbk(colour));
+                bytes[12..16].copy_from_slice(&encode_rgbk_halo4(colour));
                 buffer.extend_from_slice(&bytes);
             }
             bsp_out.placed += built.len();
@@ -647,9 +630,9 @@ mod tests {
     #[test]
     fn rgbk_and_quaternion_packing() {
         // max 1 → K = floor(9)/8 = 1.125.
-        assert_eq!(halo4_pack_rgbk([1.0, 0.5, 0.0]), [226, 113, 0, 9]);
+        assert_eq!(encode_rgbk_halo4([1.0, 0.5, 0.0]), [226, 113, 0, 9]);
         // A bright colour keeps its ratio through K.
-        let b = halo4_pack_rgbk([20.0, 10.0, 0.0]);
+        let b = encode_rgbk_halo4([20.0, 10.0, 0.0]);
         assert_eq!(b[3], 161);
         // Identity rotation at scale 1: w = round(127/√5) = 57.
         let q = halo4_pack_quaternion(RealQuaternion { i: 0.0, j: 0.0, k: 0.0, w: 1.0 }, 1.0);

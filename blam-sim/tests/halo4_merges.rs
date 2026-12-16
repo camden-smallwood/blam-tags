@@ -14,9 +14,9 @@ use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::physics::collision_bsp::CollisionBspModel;
 use blam_sim::scenario::scenario::{ObjectIdSource, scenario_load};
 use blam_sim::scenario::scenario_lightmap::lightmap_bsp_validity;
-use blam_sim::scenario::structure_meta_halo4::quaternion_to_euler;
+use blam_tags::math::matrix_math::quaternion_to_euler_angles;
 use blam_tags::math::matrix_math::rotation_to_angles;
-use blam_sim::geometry::geometry_sampling::quaternion_basis;
+use blam_tags::math::matrix_math::quaternion_basis;
 use blam_sim::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4, structure_instance_groups_read_halo4};
 use blam_sim::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, structure_bsp_prefab_merge_halo4};
 use blam_sim::structures::structures::structure_bsp_read;
@@ -319,7 +319,7 @@ fn halo4_quaternion_angles_agree() {
     let diff = |a: blam_tags::math::RealEulerAngles3d, b: blam_tags::math::RealEulerAngles3d| wrap(a.yaw - b.yaw).max(wrap(a.pitch - b.pitch)).max(wrap(a.roll - b.roll));
     // A yaw of 0.7 about z.
     let (s, c) = (0.35f32.sin(), 0.35f32.cos());
-    let yaw = quaternion_to_euler(RealQuaternion { i: 0.0, j: 0.0, k: s, w: c });
+    let yaw = quaternion_to_euler_angles(RealQuaternion { i: 0.0, j: 0.0, k: s, w: c });
     assert!((yaw.yaw - 0.7).abs() < 1e-5 && yaw.pitch.abs() < 1e-6 && yaw.roll.abs() < 1e-6, "{yaw:?}");
 
     let (mut worst, mut direct_differs) = (0f32, 0);
@@ -335,7 +335,7 @@ fn halo4_quaternion_angles_agree() {
             continue;
         }
         let q = RealQuaternion { i: i / n, j: j / n, k: k / n, w: w / n };
-        let a = quaternion_to_euler(q);
+        let a = quaternion_to_euler_angles(q);
         if a.pitch.abs() > 1.3 {
             continue;
         }

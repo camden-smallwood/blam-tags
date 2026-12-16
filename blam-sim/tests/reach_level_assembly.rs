@@ -18,19 +18,18 @@
 //! Kit from `BLAM_TEST_HREK` (root) through `blam_tags::test_kits`. Release
 //! only. Thresholds are from the research facts named; the rest prints.
 
+use blam_tags::math::real_math::{dot, unit_or_unchanged};
 use std::collections::{BTreeMap, HashSet};
 
 use blam_sim::cubemaps::cubemap_reach::{cubemap_position_checksum, registration_point};
-use blam_sim::decorators::decorator_bake_reach::unpack_uhend3n;
+use blam_tags::math::unit_vector_quantization::unpack_uhend3n;
 use blam_sim::geometry::geometry_sampling::{SamplingOptions, level_sampling_load};
 use blam_sim::geometry::geometry_sampling_reach::{ReachSampleOutcome, reach_sample, reach_sampling_load};
 use blam_sim::objects::object_placement::{CreationOptions, ObjectType};
 use blam_tags::math::matrix_math::euler_basis;
 use blam_sim::render::render_objects_static_lighting_reach::{ReachDefinitionLighting, reach_object_rays};
 use blam_sim::scenario::scenario_level_assembly_reach::{ReachLevelAssembly, reach_level_assembly};
-use blam_sim::scenario::scenario_lightmap_reach::{
-    ReachInstanceLighting, SKY_ANALYTICAL_LIGHT, VmfTerms, decode_dual_vmf_texel, decompress_per_vertex, fetch_per_vertex_bytes, reach_probe,
-};
+use blam_sim::scenario::scenario_lightmap_reach::{ReachInstanceLighting, SKY_ANALYTICAL_LIGHT, VmfTerms, decode_dual_vmf_texel, decompress_per_vertex, fetch_per_vertex_bytes, reach_probe};
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::structures::structure_lighting_info_reach::structure_lighting_info_read;
 use blam_sim::tag_files::BackendTags;
@@ -103,14 +102,6 @@ fn print(name: &str, level: &Level, a: &ReachLevelAssembly) {
     }
 }
 
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let l = dot(v, v).sqrt();
-    if l > 0.0 { v.map(|c| c / l) } else { v }
-}
 
 fn mean(v: &[f32]) -> f32 {
     if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 }
@@ -215,7 +206,7 @@ fn forge_halo_assembles() {
             if j >= buffer.probes {
                 continue;
             }
-            let n = normalize([0, 1, 2].map(|k| {
+            let n = unit_or_unchanged([0, 1, 2].map(|k| {
                 let (f, l, u) = ([m.forward.i, m.forward.j, m.forward.k], [m.left.i, m.left.j, m.left.k], [m.up.i, m.up.j, m.up.k]);
                 v.normal.i * f[k] + v.normal.j * l[k] + v.normal.k * u[k]
             }));
@@ -246,7 +237,7 @@ fn forge_halo_assembles() {
                 continue;
             }
             for v in &mesh.vertices {
-                let nrm = normalize([v.normal.i, v.normal.j, v.normal.k]);
+                let nrm = unit_or_unchanged([v.normal.i, v.normal.j, v.normal.k]);
                 let uv = [v.lightmap_texcoord.x, v.lightmap_texcoord.y];
                 if let (Some(t), Some(f)) = (terms(uv), terms([uv[0], 1.0 - uv[1]])) {
                     right.push(dot([t[0][0], t[0][1], t[0][2]], nrm));
@@ -353,7 +344,7 @@ fn m35_assembles() {
                     let packed = u32::from_le_bytes([buffer[at], buffer[at + 1], buffer[at + 2], buffer[at + 3]]);
                     let t = unpack_uhend3n(packed);
                     let decode = |min: [f32; 3], size: [f32; 3]| [0, 1, 2].map(|c| min[c] + size[c] * t[c]);
-                    let dist = |p: [f32; 3], c: [f32; 3]| dot([p[0] - c[0], p[1] - c[1], p[2] - c[2]], [p[0] - c[0], p[1] - c[1], p[2] - c[2]]).sqrt();
+                    use blam_tags::math::real_math::distance as dist;
                     total += 1;
                     // The 11/11/10-bit position is within a cell of the
                     // placement: size/1023 at most.

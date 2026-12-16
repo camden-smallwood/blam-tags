@@ -32,7 +32,7 @@ pub fn screen_light_of(lit: &ReachLitLight, up: [f32; 3]) -> Option<ReachScreenL
     let forward = normalize(lit.forward);
     let left = normalize(cross(normalize(up), forward));
     let up = cross(forward, left);
-    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    use blam_tags::math::real_math::dot;
     // A frustum's rows are `0.5·(forward − up·cot/height)` and
     // `0.5·(forward − left·cot)`: the tangent is `1 / cot`, the height scale
     // the ratio of the two.

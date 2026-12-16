@@ -114,7 +114,7 @@ use crate::rasterizer::rasterizer_textures::TextureKind;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::real_math::unit_or_unchanged;
 use blam_tags::math::matrix_math::transform_point;
 use blam_tags::math::matrix_math::transform_vector;
 use blam_tags::math::matrix_math::translation;
@@ -1243,7 +1243,7 @@ fn probe_frames(origin: [f32; 3]) -> Vec<ViewFrame> {
     axes.iter()
         .map(|&forward: &[f32; 3]| {
             let lift = if forward[2].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
-            let right = normalize(cross(forward, lift));
+            let right = unit_or_unchanged(cross(forward, lift));
             let up = cross(right, forward);
             ViewFrame { eye: std::array::from_fn(|k| origin[k] - forward[k] * 6.0), forward, right, up }
         })
@@ -1491,7 +1491,7 @@ mod tests {
         use blam_sim::game::game_time::STILL_TIME;
         use crate::gpu_particle::particle_block_halo4::level::FlagEffectReader;
         use blam_sim::scenario::scenario_level_assembly_halo4::Halo4AttachedAtFlag;
-        use blam_sim::scenario::structure_meta_halo4::quaternion_to_euler;
+        use blam_tags::math::matrix_math::quaternion_to_euler_angles;
         use blam_sim::tag_files::TagRef;
         use blam_tags::math::RealQuaternion;
         use blam_tags::game::GameId;
@@ -1503,7 +1503,7 @@ mod tests {
         }
         let definitions = blam_tags::test_kits::definitions_root();
         let source = blam_tags::tag_file_backends::TagSource::LooseFolder { root: tags, game: Some(GameId::Halo4), definitions_root: definitions.clone() };
-        let facing = quaternion_to_euler(RealQuaternion { i: -0.61626303, j: 0.35773712, k: 0.6910157, w: 0.12141341 });
+        let facing = quaternion_to_euler_angles(RealQuaternion { i: -0.61626303, j: 0.35773712, k: 0.6910157, w: 0.12141341 });
         let flag = Halo4AttachedAtFlag {
             bsp: 0,
             position: [170.44547, 114.713806, 23.97546],
@@ -1581,7 +1581,7 @@ mod tests {
         let (_, camera_to_world) = camera_matrices(view.forward, row(1), view.position);
         let constants = fade_constants(&m, &camera_to_world);
         assert_eq!(constants[2], 1.0, "whole pixels");
-        let forward = normalize(view.forward);
+        let forward = unit_or_unchanged(view.forward);
         for distance in [0.5f32, 3.0, 40.0, 300.0] {
             let p: [f32; 3] = std::array::from_fn(|k| view.position[k] + forward[k] * distance + 0.3 * row(0)[k]);
             let clip: [f32; 4] = std::array::from_fn(|j| (0..3).map(|i| m[i * 4 + j] * p[i]).sum::<f32>() + m[12 + j]);

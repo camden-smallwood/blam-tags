@@ -42,6 +42,7 @@ use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{BackendTags, TagRef};
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::{perpendicular, plus_scaled, unit_unless_tiny};
 
 /// One element of an object definition's `attachments`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,16 +125,6 @@ pub fn halo1_device_power(model: &ScenarioModel, placement: &Placement) -> Optio
     })
 }
 
-fn add_scaled(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
-    [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k]
-}
-
-/// `v` normalised when longer than 0.0001 (`normalize3d`), else as it is.
-fn normalized(v: [f32; 3]) -> [f32; 3] {
-    let l = dot(v, v).sqrt();
-    if l < 0.0001 { v } else { v.map(|c| c / l) }
-}
-
 /// The sphere a dynamic light gathers structure surfaces in (MCC
 /// `0x7FC690`): its whole radius round it with a cutoff of 90° or more; a
 /// sphere of radius `r·sin c` round `p + f·r·cos c` from 45°; `r / cos c` long
@@ -149,10 +140,10 @@ pub fn halo1_light_bounding_sphere(position: [f32; 3], forward: [f32; 3], radius
     // MCC `0x7F83C0`).
     let (sin, cos) = cutoff.sin_cos();
     if cutoff >= FRAC_PI_4 {
-        (add_scaled(position, forward, cos * radius), sin * radius)
+        (plus_scaled(position, forward, cos * radius), sin * radius)
     } else {
         let r = radius / cos;
-        (add_scaled(position, forward, r), r)
+        (plus_scaled(position, forward, r), r)
     }
 }
 
@@ -182,7 +173,7 @@ pub fn halo1_gel_basis(forward: [f32; 3], up: [f32; 3], yaw: f32, pitch: f32, ro
     let m = halo1_rotation_from_angles(yaw, pitch, roll);
     let f = transform_normal(&m, forward);
     let u = transform_normal(&m, up);
-    [f, normalized(cross(f, u)), u]
+    [f, unit_unless_tiny(cross(f, u)), u]
 }
 
 /// `environment_diffuse_light.vsh`'s c13–c17 (MCC `0x847FA0`): the light's
@@ -216,7 +207,7 @@ pub const HALO1_SPECULAR_RADIUS_SCALE: f32 = 2.0;
 pub fn halo1_specular_spot_light_constants(position: [f32; 3], forward: [f32; 3], up: [f32; 3], radius: f32) -> [[f32; 4]; 5] {
     let r = HALO1_SPECULAR_RADIUS_SCALE * radius;
     let half = r - r * 0.5;
-    let side = normalized(cross(forward, up));
+    let side = unit_unless_tiny(cross(forward, up));
     let neg = |v: [f32; 3]| [-v[0], -v[1], -v[2], 1.0];
     [
         [position[0], position[1], position[2], 0.5 / r],
@@ -233,17 +224,6 @@ pub fn halo1_specular_is_point(light: &Halo1LightDefinition) -> bool {
     light.cos_falloff == -1.0 || (light.primary_cube_map.is_none() && light.secondary_cube_map.is_none())
 }
 
-/// `perpendicular3d` (MCC): a vector at right angles to `v`, dropping its
-/// smallest component.
-pub fn halo1_perpendicular(v: [f32; 3]) -> [f32; 3] {
-    let [ax, ay, az] = v.map(f32::abs);
-    if ay < ax || az < ax {
-        if az < ay { [v[1], -v[0], 0.0] } else { [-v[2], 0.0, v[0]] }
-    } else {
-        [0.0, v[2], -v[1]]
-    }
-}
-
 /// An object's shadow matrix (MCC `0x82FDE0`): origin the bounding-sphere
 /// centre, up the `shadow vector`, forward its perpendicular normalised,
 /// left `up × forward` (`matrix4x3_from_point_and_vectors`).
@@ -258,7 +238,7 @@ pub struct Halo1ShadowMatrix {
 
 impl Halo1ShadowMatrix {
     pub fn new(center: [f32; 3], radius: f32, shadow_vector: [f32; 3]) -> Self {
-        let forward = normalized(halo1_perpendicular(shadow_vector));
+        let forward = unit_unless_tiny(perpendicular(shadow_vector));
         Self { forward, left: cross(shadow_vector, forward), up: shadow_vector, position: center, radius }
     }
 
@@ -366,17 +346,17 @@ mod tests {
         let at = |row: [f32; 4], p: [f32; 3]| row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3];
         // The centre lands at the map's middle; the forward edge at u = 1.
         assert!((at(c[0], m.position) - 0.5).abs() < 1e-6 && (at(c[1], m.position) - 0.5).abs() < 1e-6);
-        let edge = add_scaled(m.position, m.forward, 0.5);
+        let edge = plus_scaled(m.position, m.forward, 0.5);
         assert!((at(c[0], edge) - 1.0).abs() < 1e-5);
         // Fade forward is 1 at 4r down the shadow vector; reverse 1 at 0.5r up.
-        assert!((at(c[2], add_scaled(m.position, m.up, 2.0)) - 1.0).abs() < 1e-5);
-        assert!((at(c[3], add_scaled(m.position, m.up, -0.25)) - 1.0).abs() < 1e-5);
+        assert!((at(c[2], plus_scaled(m.position, m.up, 2.0)) - 1.0).abs() < 1e-5);
+        assert!((at(c[3], plus_scaled(m.position, m.up, -0.25)) - 1.0).abs() < 1e-5);
         assert!(m.box_contains([10.0, 0.0, 0.5]));
         // The control: above the reverse limit is outside.
         assert!(!m.box_contains([10.0, 0.0, 2.3]));
         // The map's own projection: the centre at clip 0, the left edge at 1.
         let map = m.map_constants();
-        assert!(at(map[0], m.position).abs() < 1e-6 && (at(map[1], add_scaled(m.position, m.left, 0.5)) - 1.0).abs() < 1e-5);
+        assert!(at(map[0], m.position).abs() < 1e-6 && (at(map[1], plus_scaled(m.position, m.left, 0.5)) - 1.0).abs() < 1e-5);
     }
 
     #[test]
@@ -405,7 +385,7 @@ mod tests {
     #[test]
     fn perpendiculars_are_at_right_angles() {
         for v in [[0.0, 0.0, -1.0], [0.6, 0.0, -0.8], [0.1, 0.9, 0.3], [1.0, 0.0, 0.0]] {
-            let p = halo1_perpendicular(v);
+            let p = perpendicular(v);
             assert!(dot(p, v).abs() < 1e-6 && dot(p, p) > 0.0, "{v:?} {p:?}");
         }
     }

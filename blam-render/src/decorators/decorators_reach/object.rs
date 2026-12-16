@@ -284,7 +284,7 @@ mod tests {
     use blam_sim::decorators::decorator_tag_definitions::DecoratorMesh;
     use blam_sim::decorators::decorator_tag_definitions::DecoratorType;
     use blam_sim::decorators::decorator_placement_reach::Layout;
-    use blam_sim::decorators::decorator_bake_reach::unpack_uhend3n;
+    use blam_tags::math::unit_vector_quantization::unpack_uhend3n;
 
     fn two_types() -> DecoratorSet {
         let quad = DecoratorMesh {

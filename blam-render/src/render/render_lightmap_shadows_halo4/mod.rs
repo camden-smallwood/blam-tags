@@ -74,7 +74,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::render::render_objects_static_lighting_halo4::{Halo4ObjectLight, ShadowType, halo4_shadow_type};
-use blam_sim::render::render_lightmap_shadows_halo4::{FADE, SHADOW_SIDE, VSM, caster_view, knockout, shadow_direction, shadow_reach, normalize};
+use blam_sim::render::render_lightmap_shadows_halo4::{FADE, SHADOW_SIDE, VSM, caster_view, knockout, shadow_direction, shadow_reach};
+use blam_tags::math::real_math::unit_above;
 
 use crate::render_methods::render_method_submit::NORMAL_TARGET;
 use crate::render::views::render_player_view_halo4::SHADOW_MASK_TARGET;
@@ -778,7 +779,7 @@ pub fn h4_object_shadows_layer(
         let mut caster = H4Caster {
             object: index as u32,
             blob,
-            direction: normalize(direction).unwrap_or([0.0, 0.0, -1.0]),
+            direction: unit_above(direction, 1e-6).unwrap_or([0.0, 0.0, -1.0]),
             knockout: light.map_or(0.0, knockout),
             sphere: BoundingSphere { center, radius },
             view,

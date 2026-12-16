@@ -267,10 +267,7 @@ pub struct CollisionReport {
 
 // ------------------------------------------------------------- geometry
 
-use crate::math::real_math::v3::{cross as cross3, dot as dot3, sub as sub3, V3};
-fn len3(a: V3) -> f64 {
-    dot3(a, a).sqrt()
-}
+use crate::math::real_math::v3::{cross as cross3, dot as dot3, norm as len3, sub as sub3, V3};
 
 /// One collision surface: a polygon, its plane, and its edge ring.
 #[derive(Debug, Clone)]

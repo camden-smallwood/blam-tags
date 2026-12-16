@@ -229,10 +229,10 @@ fn decal_mesh_gate(kit: &mut BackendTags, name: &str, level: &Level, a: &Halo1Le
         for (tri, plane) in m.indices.as_chunks::<3>().0.iter().zip(&m.triangle_planes) {
             let p = |i: u32| m.vertices[i as usize].position;
             let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
-            let sub = |u: [f32; 3], v: [f32; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
-            let length = |u: [f32; 3]| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+            use blam_tags::math::real_math::minus as sub;
+            use blam_tags::math::real_math::{cross, length};
             let (e0, e1) = (sub(b, a), sub(c, a));
-            let x = [e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0]];
+            let x = cross(e0, e1);
             let area = length(x) * 0.5;
             if area < 1e-9 {
                 continue; // the fan's closing degenerate triangle

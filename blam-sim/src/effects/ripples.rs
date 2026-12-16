@@ -124,6 +124,7 @@ use crate::game::game_time::STILL_TIME;
 use crate::math::random_math::Random;
 use crate::physics::water_physics::{GAME_TICK_RATE, WaterVolumes, game_ticks};
 use crate::tag_files::BackendTags;
+use blam_tags::math::real_math::length;
 
 /// `k_real_epsilon`.
 const REAL_EPSILON: f32 = 0.0001;
@@ -296,10 +297,6 @@ pub struct RippleParticle {
     pub func_foam: i32,
 }
 
-fn magnitude(v: [f32; 3]) -> f32 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-}
-
 impl RippleParticle {
     /// `initialize`'s empty slot: `life = −1`.
     pub const DEAD: RippleParticle = RippleParticle {
@@ -338,7 +335,7 @@ impl RippleParticle {
         let water = event.water_velocity.map(|x| x * 0.03);
         let object = event.object_velocity.map(|x| x * 0.03);
         let mut shock = [object[0] - water[0], object[1] - water[1], object[2] - water[2]];
-        let impact = (magnitude(object) + magnitude(shock)) * 25.0;
+        let impact = (length(object) + length(shock)) * 25.0;
         let impact = ((impact - 1.0) * definition.speed_bias + 1.0).sqrt();
         let amplitude = definition.amplitude * 10.0;
         let spread = definition.spread * RIPPLE_TIME_PER_FRAME;
@@ -348,7 +345,7 @@ impl RippleParticle {
         let life_random = random(0.0, 1.0);
         let duration = (definition.duration_max - definition.duration_min) * (life_random * life_random) + definition.duration_min;
         // `normalize3d`: a vector shorter than `k_real_epsilon` is kept.
-        let length = magnitude(shock);
+        let length = length(shock);
         if length.abs() >= REAL_EPSILON {
             shock = shock.map(|v| v / length);
         }

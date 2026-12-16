@@ -19,15 +19,13 @@
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
 use crate::geometry::geometry_definitions::LevelMesh;
-use crate::geometry::geometry_sampling::{LevelSampling, StoredTexels, normalize3, part_material, point_in_triangle3d, read_tag, render_model_of, sample_diffuse_textures, shade};
+use crate::geometry::geometry_sampling::{LevelSampling, StoredTexels, part_material, point_in_triangle3d, read_tag, render_model_of, sample_diffuse_textures, shade};
+use blam_tags::math::real_math::unit_or_unchanged;
 use crate::physics::collision_bsp::CollisionTestFlags;
 use crate::physics::collision_instanced_geometry::to_local;
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
-use crate::scenario::scenario_lightmap_reach::{
-    DIFFUSE_TABLE, DIRECTION_LUT, ReachBspLighting, ReachInstanceLighting, ReachSkyLighting, SKY_ANALYTICAL_LIGHT, VmfTerms, decode_dual_vmf_texel,
-    direction_lut_read, fetch_per_vertex_bytes, reach_bsp_lighting, reach_probe, reach_sky_lighting,
-};
+use crate::scenario::scenario_lightmap_reach::{DIFFUSE_TABLE, DIRECTION_LUT, ReachBspLighting, ReachInstanceLighting, ReachSkyLighting, SKY_ANALYTICAL_LIGHT, VmfTerms, decode_dual_vmf_texel, direction_lut_read, fetch_per_vertex_bytes, reach_bsp_lighting, reach_probe, reach_sky_lighting};
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{BackendTags, TagRef};
 
@@ -469,7 +467,7 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
             ];
             out.surface_normal = n;
             let m = &info.transform;
-            out.normal = normalize3([0, 1, 2].map(|k| {
+            out.normal = unit_or_unchanged([0, 1, 2].map(|k| {
                 let (f, l, u) = ([m.forward.i, m.forward.j, m.forward.k], [m.left.i, m.left.j, m.left.k], [m.up.i, m.up.j, m.up.k]);
                 n[0] * f[k] + n[1] * l[k] + n[2] * u[k]
             }));
@@ -518,7 +516,7 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
                 shade(vx[0].normal.j, vx[1].normal.j, vx[2].normal.j, s, t),
                 shade(vx[0].normal.k, vx[1].normal.k, vx[2].normal.k, s, t),
             ];
-            out.normal = normalize3(out.surface_normal);
+            out.normal = unit_or_unchanged(out.surface_normal);
             out.analytical_light_index = SKY_ANALYTICAL_LIGHT | (default_sky as i32 & 0xFF);
             // The part holding the triangle's last index (the run's own
             // index-buffer position, as `find_render_method_index_from_collision`
@@ -593,7 +591,7 @@ pub fn blend_air_probes(near: &[(f32, VmfTerms, i32)]) -> Option<(VmfTerms, i32)
         }
     }
     for k in [0, 2] {
-        let d = normalize3([out[k][0], out[k][1], out[k][2]]);
+        let d = unit_or_unchanged([out[k][0], out[k][1], out[k][2]]);
         out[k][..3].copy_from_slice(&d);
     }
     let heaviest = weights.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i);

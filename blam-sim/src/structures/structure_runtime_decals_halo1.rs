@@ -31,6 +31,7 @@
 //! order (the game's `qsort` is not stable; this sort is).
 
 use std::collections::HashMap;
+use blam_tags::math::color_math::rgb_colors_interpolate_halo1;
 use std::f32::consts::TAU;
 
 use blam_tags::TagFile;
@@ -46,6 +47,7 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
+use blam_tags::math::real_math::{cross, dot, minus, normalize3d, perpendicular, plus, rotate_about_by_matrix, scaled};
 
 /// `π/127` (MCC `0xA9A478`).
 const YAW_STEP: f32 = 0.024_736_95;
@@ -336,42 +338,6 @@ impl DecalRandom {
 
 type V3 = [f32; 3];
 
-fn dot(a: V3, b: V3) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn add(a: V3, b: V3) -> V3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn scale(a: V3, k: f32) -> V3 {
-    [a[0] * k, a[1] * k, a[2] * k]
-}
-
-/// `normalize3d`: `(v, length)`, `v` unchanged below 0.0001.
-fn normalize(v: V3) -> (V3, f32) {
-    let len = dot(v, v).sqrt();
-    if len < 0.0001 { (v, len) } else { (scale(v, 1.0 / len), len) }
-}
-
-/// `perpendicular3d` (MCC `0x7B7C80`).
-pub fn perpendicular3d(v: V3) -> V3 {
-    let (ax, ay, az) = (v[0].abs(), v[1].abs(), v[2].abs());
-    if ay < ax || az < ax {
-        if az < ay { [v[1], -v[0], 0.0] } else { [-v[2], 0.0, v[0]] }
-    } else {
-        [0.0, v[2], -v[1]]
-    }
-}
-
 /// `angle_between_normals3d`: 0 when bitwise equal, else the arc cosine of
 /// the clamped dot.
 fn angle_between_normals(a: V3, b: V3) -> f32 {
@@ -422,7 +388,7 @@ impl DecalProjection {
         let axis = projection_axis(up);
         let sign = up[axis] > 0.0;
         let [x0, x1, y0, y1] = extent;
-        let corner = |ex: f32, ey: f32| add(add(basis.position, scale(basis.forward, ex)), scale(basis.left, ey));
+        let corner = |ex: f32, ey: f32| plus(plus(basis.position, scaled(basis.forward, ex)), scaled(basis.left, ey));
         let points = [corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1)].map(|c| project(c, axis, sign));
         let u_axis = [points[1][0] - points[0][0], points[1][1] - points[0][1]];
         let v_axis = [points[3][0] - points[0][0], points[3][1] - points[0][1]];
@@ -449,7 +415,7 @@ pub fn decal_wrap_parameters(kind: u8) -> (f32, f32, f32, bool) {
 /// `fast_vector_intersects_sphere` (MCC `0x7B6A10`): whether the segment from
 /// `a` along `v` comes within `r` of `c`.
 pub fn fast_vector_intersects_sphere(a: V3, v: V3, c: V3, r: f32) -> bool {
-    let d = sub(a, c);
+    let d = minus(a, c);
     let b = dot(v, d);
     let cc = dot(d, d) - r * r;
     let aa = dot(v, v);
@@ -586,7 +552,7 @@ struct Flood<'a> {
 impl Flood<'_> {
     fn enqueue(&mut self, e: &RingEdge) {
         if self.queue.len() < MAXIMUM_QUEUE
-            && fast_vector_intersects_sphere(e.a, sub(e.b, e.a), self.center, self.exclusion)
+            && fast_vector_intersects_sphere(e.a, minus(e.b, e.a), self.center, self.exclusion)
             && let Ok(n) = usize::try_from(e.neighbour)
             && !self.queue.contains(&n)
         {
@@ -652,21 +618,12 @@ impl Flood<'_> {
             pos[j] = p[1];
             pos[proj.axis] = if n_s[proj.axis].abs() >= 0.0001 { ((d_s - n_s[i] * p[0]) - n_s[j] * p[1]) / n_s[proj.axis] } else { 0.0 };
             if flags & (1 << k) == 0 {
-                pos = add(pos, scale(n_s, SURFACE_OFFSET));
+                pos = plus(pos, scaled(n_s, SURFACE_OFFSET));
             }
             self.geometry.vertices.push((pos, [u, v]));
         }
         self.geometry.polygons.push((first_vertex, poly.len(), n_s, d_s));
     }
-}
-
-/// `matrix4x3_rotation_from_axis_and_angle` (MCC `0x7B2770`) applied to `v`.
-fn rotate(axis: V3, s: f32, c: f32, v: V3) -> V3 {
-    let [x, y, z] = axis;
-    let forward = [(1.0 - x * x) * c + x * x, x * y * (1.0 - c) + z * s, z * x * (1.0 - c) - y * s];
-    let left = [x * y * (1.0 - c) - z * s, (1.0 - y * y) * c + y * y, z * y * (1.0 - c) + x * s];
-    let up = [z * x * (1.0 - c) + y * s, z * y * (1.0 - c) - x * s, (1.0 - z * z) * c + z * z];
-    add(add(scale(forward, v[0]), scale(left, v[1])), scale(up, v[2]))
 }
 
 /// The game's fan over one clipped polygon (E.4.7): `(b, b+k, b+k+1)` and
@@ -684,7 +641,7 @@ pub fn halo1_decal_polygon_fan(corners: &[[f32; 3]], normal: [f32; 3]) -> (Vec<u
     let origin = corners.first().copied().unwrap_or_default();
     let mut newell = [0.0f32; 3];
     for (i, &p) in corners.iter().enumerate() {
-        newell = add(newell, cross(sub(p, origin), sub(corners[(i + 1) % count], origin)));
+        newell = plus(newell, cross(minus(p, origin), minus(corners[(i + 1) % count], origin)));
     }
     let polygon = dot(newell, normal);
     let reverse = polygon < 0.0;
@@ -696,7 +653,7 @@ pub fn halo1_decal_polygon_fan(corners: &[[f32; 3]], normal: [f32; 3]) -> (Vec<u
         let fan = [0, k, k + 1, 0, k + 1, if k + 2 < n { k + 2 } else { 0 }];
         for tri in fan.as_chunks::<3>().0 {
             let [p0, p1, p2] = [tri[0], tri[1], tri[2]].map(|i| corners[i as usize]);
-            let facing = dot(cross(sub(p1, p0), sub(p2, p0)), normal);
+            let facing = dot(cross(minus(p1, p0), minus(p2, p0)), normal);
             against += usize::from(facing != 0.0 && (facing < 0.0) != (polygon < 0.0));
             if reverse {
                 out.extend_from_slice(&[tri[0], tri[2], tri[1]]);
@@ -899,7 +856,7 @@ fn decal_new_along(
     let leaf_at = |p: V3| bsp.bsp3d_test_point(RealPoint3d { x: p[0], y: p[1], z: p[2] });
     let mut leaf = leaf_at(origin);
     if leaf != Some(hit.leaf) {
-        origin = add(origin, scale(n, 0.000_244_140_62));
+        origin = plus(origin, scaled(n, 0.000_244_140_62));
         leaf = leaf_at(origin);
         let along = dot(n, dir).abs();
         let step = if along == 0.0 { 0.03125 } else { 0.000_244_140_62 / along };
@@ -907,7 +864,7 @@ fn decal_new_along(
             if leaf.is_some() {
                 break;
             }
-            origin = sub(origin, scale(dir, step));
+            origin = minus(origin, scaled(dir, step));
             leaf = leaf_at(origin);
         }
     }
@@ -978,7 +935,7 @@ fn decal_new_along(
                     }
                 }
                 let Some((_, _, sn, a, b)) = best else { continue };
-                let (axis, len) = normalize(sub(b, a));
+                let (axis, len) = normalize3d(minus(b, a));
                 let p1 = if len <= 0.0 {
                     p0
                 } else {
@@ -986,8 +943,8 @@ fn decal_new_along(
                     let sgn = if dot(cross(sn, pn), axis) < 0.0 { 1.0 } else { -1.0 };
                     let angle = sgn * angle_between_normals(sn, pn);
                     let (s, c) = (f64::from(angle).sin() as f32, f64::from(angle).cos() as f32);
-                    let r = |v: V3| rotate(axis, s, c, v);
-                    let folded = DecalBasis { forward: r(basis.forward), left: r(basis.left), up: r(basis.up), position: add(r(sub(origin, a)), a) };
+                    let r = |v: V3| rotate_about_by_matrix(v, axis, s, c);
+                    let folded = DecalBasis { forward: r(basis.forward), left: r(basis.left), up: r(basis.up), position: plus(r(minus(origin, a)), a) };
                     bbox_min = [0, 1, 2].map(|k| bbox_min[k].min(folded.up[k]));
                     bbox_max = [0, 1, 2].map(|k| bbox_max[k].max(folded.up[k]));
                     DecalProjection::new(folded, extent)
@@ -1003,14 +960,14 @@ fn decal_new_along(
         }
         // E.4.7: the offset, uv packing and fans.
         let span_ok = (0..3).all(|k| bbox_max[k] - bbox_min[k] <= 0.5);
-        let offset = if span_ok { scale(normalize(add(bbox_min, bbox_max)).0, SURFACE_OFFSET) } else { [0.0; 3] };
+        let offset = if span_ok { scaled(normalize3d(plus(bbox_min, bbox_max)).0, SURFACE_OFFSET) } else { [0.0; 3] };
         let [u0, u1, v0, v1] = uv_rect;
         let pack = |t: f32| ((t * 255.0).clamp(0.0, 254.0) + 0.5).floor() / 255.0;
         let vertices: Vec<Halo1DecalVertex> = geometry
             .vertices
             .iter()
             .map(|&(p, t)| Halo1DecalVertex {
-                position: add(p, offset),
+                position: plus(p, offset),
                 texcoord: [pack((t[0] * (u1 - u0) + u0).clamp(0.0, 1.0)), pack((t[1] * (v1 - v0) + v0).clamp(0.0, 1.0))],
             })
             .collect();
@@ -1052,7 +1009,7 @@ fn decal_new_along(
         let decay = rng.real(definition.decay_time.0, definition.decay_time.1);
         let i_t = rng.real(definition.intensity.0, definition.intensity.1);
         let c_t = rng.real(0.0, 1.0);
-        let rgb = rgb_colors_interpolate(definition.interpolate_in_hsv, definition.more_colors, definition.color_lower, definition.color_upper, c_t);
+        let rgb = rgb_colors_interpolate_halo1(definition.interpolate_in_hsv, definition.more_colors, definition.color_lower, definition.color_upper, c_t);
         let a = ((i_t * 255.0) as i32 & 0xFF) as u32;
         let alpha = !((255 * a + 127) >> 8) as u8;
         let byte = |v: f32| ((v * 255.0) as i32 & 0xFF) as u8;
@@ -1094,7 +1051,7 @@ fn decal_new_along(
 fn decal_basis(rng: &mut DecalRandom, d: &Halo1DecalDefinition, dir: V3, n: V3, origin: V3) -> DecalBasis {
     let (c, s, p, q) = if !d.no_random_rotation || dot(dir, n) >= -0.0001 {
         let a = (rng.step() as f32 * 1.525_902_2e-5) * TAU;
-        let p = perpendicular3d(n);
+        let p = perpendicular(n);
         (f64::from(a).cos() as f32, f64::from(a).sin() as f32, p, cross(n, p))
     } else if !d.snap_to_axis {
         let p = cross(n, dir);
@@ -1102,21 +1059,21 @@ fn decal_basis(rng: &mut DecalRandom, d: &Halo1DecalDefinition, dir: V3, n: V3, 
     } else {
         let k = projection_axis(dir);
         let a = axis_vector(k, if dir[k] <= 0.0 { -1.0 } else { 1.0 });
-        let a2 = normalize(if dot(n, dir) <= 0.0 { sub(a, n) } else { add(a, n) }).0;
+        let a2 = normalize3d(if dot(n, dir) <= 0.0 { minus(a, n) } else { plus(a, n) }).0;
         let mut p = cross(n, a2);
         let mut q = cross(n, p);
         if dot(p, p) < 0.0001 || dot(q, q) < 0.0001 {
-            let t = sub(dir, scale(n, dot(n, dir)));
+            let t = minus(dir, scaled(n, dot(n, dir)));
             let k = projection_axis(t);
             let a = axis_vector(k, if t[k] > 0.0 { 1.0 } else { -1.0 });
-            let a2 = normalize(if dot(a, n) <= 0.0 { sub(a, n) } else { add(a, n) }).0;
+            let a2 = normalize3d(if dot(a, n) <= 0.0 { minus(a, n) } else { plus(a, n) }).0;
             p = cross(n, a2);
             q = cross(n, p);
         }
         (-1.0, 0.0, p, q)
     };
-    let (p, q) = (normalize(p).0, normalize(q).0);
-    DecalBasis { forward: sub(scale(q, c), scale(p, s)), left: add(scale(q, s), scale(p, c)), up: n, position: origin }
+    let (p, q) = (normalize3d(p).0, normalize3d(q).0);
+    DecalBasis { forward: minus(scaled(q, c), scaled(p, s)), left: plus(scaled(q, s), scaled(p, c)), up: n, position: origin }
 }
 
 /// E.4.3: `(uv rect (u0, u1, v0, v1), extent (x0, x1, y0, y1), image)`.
@@ -1140,69 +1097,6 @@ fn decal_extent(d: &Halo1DecalDefinition, sequence: i32, radius: f32) -> ([f32; 
         _ => 1.0,
     };
     ([0.0, 1.0, 0.0, 1.0], [-radius, radius, -radius * aspect, radius * aspect], 0)
-}
-
-/// `real_rgb_color_to_real_hsv_color` (MCC `0x4E6B80`).
-fn rgb_to_hsv(c: V3) -> V3 {
-    let max = c[0].max(c[1]).max(c[2]);
-    let min = c[0].min(c[1]).min(c[2]);
-    let s = if max == 0.0 { 0.0 } else { (max - min) / max };
-    if s == 0.0 {
-        return [0.0, 0.0, max];
-    }
-    let delta = max - min;
-    let sector = if max == c[0] {
-        (c[1] - c[2]) / delta
-    } else if max == c[1] {
-        (c[2] - c[0]) / delta + 2.0
-    } else {
-        (c[0] - c[1]) / delta + 4.0
-    };
-    let mut h = sector / 6.0;
-    if h < 0.0 {
-        h += 1.0;
-    }
-    [h, s, max]
-}
-
-fn hsv_to_rgb(c: V3) -> V3 {
-    let [h, s, v] = c;
-    if s == 0.0 {
-        return [v; 3];
-    }
-    let i = (6.0 * h).floor();
-    let f = 6.0 * h - i;
-    let p = (1.0 - s) * v;
-    let q = (1.0 - s * f) * v;
-    let w = (1.0 - (1.0 - f) * s) * v;
-    match (i as i32).rem_euclid(6) {
-        0 => [v, w, p],
-        1 => [q, v, p],
-        2 => [p, v, w],
-        3 => [p, q, v],
-        4 => [w, p, v],
-        _ => [v, p, q],
-    }
-}
-
-/// `rgb_colors_interpolate` (MCC `0x4E6DC0`, 3-ce §E.4.8).
-pub fn rgb_colors_interpolate(hsv: bool, more_colors: bool, lower: V3, upper: V3, t: f32) -> V3 {
-    if !hsv {
-        return [0, 1, 2].map(|k| lower[k] * (1.0 - t) + upper[k] * t);
-    }
-    let (mut a, mut b) = (rgb_to_hsv(lower), rgb_to_hsv(upper));
-    if ((a[0] - b[0]).abs() > 0.5) != more_colors {
-        if a[0] < b[0] {
-            a[0] += 1.0;
-        } else {
-            b[0] += 1.0;
-        }
-    }
-    let mut c = [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t);
-    if c[0] > 1.0 {
-        c[0] -= 1.0;
-    }
-    hsv_to_rgb(c)
 }
 
 /// Every runtime decal of every loaded BSP and its geometry.
@@ -1503,7 +1397,7 @@ mod tests {
     #[test]
     fn the_perpendicular_is_perpendicular() {
         for v in [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.3, -0.9, 0.1], [0.0, 1.0, 0.0]] {
-            let p = perpendicular3d(v);
+            let p = perpendicular(v);
             assert!(dot(p, v).abs() < 1e-6 && dot(p, p) > 0.0, "{v:?}");
         }
     }
@@ -1569,11 +1463,11 @@ mod tests {
 
     #[test]
     fn colours_interpolate_in_rgb_and_hsv() {
-        assert_eq!(rgb_colors_interpolate(false, false, [0.0; 3], [1.0; 3], 0.5), [0.5; 3]);
+        assert_eq!(rgb_colors_interpolate_halo1(false, false, [0.0; 3], [1.0; 3], 0.5), [0.5; 3]);
         // Red to blue the short way round passes magenta, not green.
-        let mid = rgb_colors_interpolate(true, false, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5);
+        let mid = rgb_colors_interpolate_halo1(true, false, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5);
         assert!(mid[1] < 0.01 && mid[0] > 0.9 && mid[2] > 0.9, "{mid:?}");
-        let long = rgb_colors_interpolate(true, true, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5);
+        let long = rgb_colors_interpolate_halo1(true, true, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5);
         assert!(long[1] > 0.9, "{long:?}");
     }
 }

@@ -31,6 +31,7 @@ use crate::effects::effect_scenery::object_group_tag;
 use crate::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::objects::object_placement::{LevelObjects, ObjectType};
 use crate::scenario::scenario_zone_state::Level;
+use blam_tags::math::real_math::distance_squared;
 
 /// `light_update_state`'s range when no function names one.
 pub const DEFAULT_RANGE: f32 = 0.5;
@@ -903,7 +904,7 @@ pub fn reach_attached_lights(objects: &LevelObjects, reader: &TagLoader, level: 
             // world marker to the light's own position.
             let up = markers
                 .iter()
-                .min_by(|a, b| distance2(a.position, lit.position).total_cmp(&distance2(b.position, lit.position)))
+                .min_by(|a, b| distance_squared(a.position, lit.position).total_cmp(&distance_squared(b.position, lit.position)))
                 .map_or([0.0, 0.0, 1.0], |m| m.axes[2]);
             if draws_in_screen_space(&lit) {
                 counts.shine(light.scale_name());
@@ -1039,10 +1040,6 @@ fn effect_part_lights(objects: &LevelObjects, index: usize, tag: &blam_tags::Tag
         }
     });
     out
-}
-
-fn distance2(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (0..3).map(|k| (a[k] - b[k]).powi(2)).sum()
 }
 
 /// Whether any `light` this object attaches under the scale `scale` is

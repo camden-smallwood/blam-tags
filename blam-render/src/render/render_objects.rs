@@ -737,7 +737,7 @@ use blam_sim::scenario::scenario::ScenarioModel;
 use blam_sim::scenario::scenario_zone_state::Level;
 
 use blam_sim::models::models::RenderModelVertex;
-use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::real_math::unit_or_unchanged;
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_instance::Instance;
 use crate::render::render_instance::InstanceLighting;
@@ -1094,7 +1094,7 @@ pub fn pose_preview_vertices(vertices: &[RenderModelVertex], rows: &[[f32; 4]]) 
                 return *vertex;
             }
             let p = vertex.position;
-            let turn = |v: [f32; 3]| normalize(std::array::from_fn(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2]));
+            let turn = |v: [f32; 3]| unit_or_unchanged(std::array::from_fn(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2]));
             RenderModelVertex {
                 position: std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]),
                 normal: turn(vertex.normal),

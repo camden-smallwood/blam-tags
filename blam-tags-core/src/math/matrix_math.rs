@@ -348,6 +348,93 @@ pub fn euler_basis(rotation: RealEulerAngles3d) -> [[f32; 3]; 3] {
     ]
 }
 
+/// A quaternion's forward, left and up, normalized by its squared length as
+/// the engine's `matrix3x3_rotation_from_quaternion` does (Ares
+/// `math/matrix_math.cpp:328`, `0x1802C64C0`).
+pub fn quaternion_basis(q: RealQuaternion) -> [[f32; 3]; 3] {
+    let n = q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w;
+    let s = if n > 0.0001 { 2.0 / n } else { 0.0 };
+    let (xs, ys, zs) = (q.i * s, q.j * s, q.k * s);
+    let (wx, wy, wz) = (q.w * xs, q.w * ys, q.w * zs);
+    let (xx, xy, xz) = (q.i * xs, q.i * ys, q.i * zs);
+    let (yy, yz, zz) = (q.j * ys, q.j * zs, q.k * zs);
+    [[1.0 - (yy + zz), xy + wz, xz - wy], [xy - wz, 1.0 - (xx + zz), yz + wx], [xz + wy, yz - wx, 1.0 - (xx + yy)]]
+}
+
+/// A quaternion's yaw, pitch and roll: Halo 4's `quaternion_to_euler_angles`
+/// (M `0x1400B03B0`, X `0x829FF280` → `_internal` `0x82CB34C8`, ε = 0.0001);
+/// at the poles roll is 0 and yaw `2·sign·atan2(x, w)`.
+pub fn quaternion_to_euler_angles(q: RealQuaternion) -> RealEulerAngles3d {
+    let (x, y, z, w) = (q.i, q.j, q.k, q.w);
+    let zz = z * z;
+    let xx = x * x;
+    let s = z * x - y * w;
+    let ww = w * w;
+    let yy = y * y;
+    let mut twice = s + s;
+    let xy2 = yy + xx;
+    let norm = (xy2 + zz) + ww;
+    if twice - -1.0 < 0.0 {
+        twice = -1.0;
+    }
+    if twice - 1.0 >= 0.0 {
+        twice = 1.0;
+    }
+    let mut ratio = twice / norm;
+    if ratio - -1.0 < 0.0 {
+        ratio = -1.0;
+    }
+    if ratio - 1.0 >= 0.0 {
+        ratio = 1.0;
+    }
+    let mut pitch = ratio.asin();
+    let (yaw, roll);
+    if 0.0001 <= (s.abs() - 0.5).abs() {
+        let r = x * w + z * y;
+        roll = (r + r).atan2((zz - xy2) + ww);
+        let a = z * w + x * y;
+        yaw = (a + a).atan2(((xx - yy) - zz) + ww);
+    } else {
+        roll = 0.0;
+        let sign = if s == 0.0 { 0.0 } else { s.signum() };
+        yaw = x.atan2(w) * (sign + sign);
+        pitch = sign * 1.570_796_4;
+    }
+    RealEulerAngles3d { yaw, pitch, roll }
+}
+
+
+/// `matrix3x3_rotation_to_quaternion` (X `0x82ADE088`): `m` the rows
+/// forward, left, up; `(x, y, z, w)` with `w ≥ 0`.
+pub fn matrix3x3_rotation_to_quaternion(m: [[f32; 3]; 3]) -> [f32; 4] {
+    let a = |k: usize| m[k / 3][k % 3];
+    let mut q = [0.0f32; 4];
+    let trace = a(0) + a(4) + a(8);
+    if trace <= 0.0 {
+        let mut i = usize::from(a(4) > a(0));
+        if a(8) > a(3 * i + i) {
+            i = 2;
+        }
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        q[i] = 0.5 * (a(3 * i + i) - a(3 * j + j) - a(3 * k + k) + 1.0).sqrt();
+        let s = 0.25 / q[i];
+        q[3] = (a(3 * j + k) - a(3 * k + j)) * s;
+        q[j] = (a(3 * j + i) + a(3 * i + j)) * s;
+        q[k] = (a(3 * k + i) + a(3 * i + k)) * s;
+    } else {
+        q[3] = 0.5 * (trace + 1.0).sqrt();
+        let s = 0.25 / q[3];
+        q[0] = (a(5) - a(7)) * s;
+        q[1] = (a(6) - a(2)) * s;
+        q[2] = (a(1) - a(3)) * s;
+    }
+    if q[3] < 0.0 {
+        q = q.map(|v| -v);
+    }
+    q
+}
+
+
 /// A rotation's yaw, pitch and roll (`matrix4x3_rotation_to_angles`, M
 /// `0x1401EBC60`, Ares `math/matrix_math.cpp:297`), from forward, left, up.
 pub fn rotation_to_angles(basis: [[f32; 3]; 3]) -> RealEulerAngles3d {

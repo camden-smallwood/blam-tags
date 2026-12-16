@@ -52,9 +52,7 @@ use crate::effects::weather_halo1::{
 use crate::geometry::geometry_sampling::{object_struct, read_tag};
 use crate::physics::collisions::LeafLocator;
 use crate::render::render_fog_halo1::{halo1_tag_ref_field, AtmosphericFog, FogDefinition, FogScreen, Halo1FogInputs, Halo1ViewFog, PlanarFogSource, fog_definition_read, halo1_view_fog};
-use crate::render::render_objects_static_lighting_halo1::{
-    Halo1LightingBsp, Halo1ObjectLight, RenderLighting, halo1_definition_flags_load, halo1_object_lighting,
-};
+use crate::render::render_objects_static_lighting_halo1::{Halo1LightingBsp, Halo1ObjectLight, RenderLighting, halo1_definition_flags_load, halo1_object_lighting};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
@@ -416,7 +414,7 @@ pub struct Halo1MirrorCamera {
 
 /// The camera a mirror of plane `(n, d)` renders from.
 pub fn halo1_render_camera_mirror(position: [f32; 3], forward: [f32; 3], up: [f32; 3], plane: [f32; 4]) -> Halo1MirrorCamera {
-    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    use blam_tags::math::real_math::dot;
     let original = plane;
     let mut n = [plane[0], plane[1], plane[2]];
     let mut d = plane[3];

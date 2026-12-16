@@ -8,7 +8,8 @@
 //! sound_acoustics_definitions}`'s; the toggles are the host's.
 
 use blam_tags::math::real_math::{cross, plus as add, scaled as scale};
-use blam_sim::scenario::scenario_lights::{any_perpendicular, normalize};
+use blam_sim::scenario::scenario_lights::any_perpendicular;
+use blam_tags::math::real_math::unit_by_reciprocal_over_pico as normalize;
 use blam_sim::scenario::scenario_subjects::SubjectRef;
 use blam_sim::sound::sound_acoustics_definitions::{AcousticKind, AcousticTransition, AcousticVolume, VolumeShape};
 use blam_sim::sound::sound_scenery::{SoundData, SoundSceneryMarker, SoundVolume};

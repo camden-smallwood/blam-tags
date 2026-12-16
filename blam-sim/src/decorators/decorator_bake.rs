@@ -26,10 +26,15 @@
 #![allow(clippy::needless_range_loop)]
 
 use blam_tags::TagStruct;
+use blam_tags::math::floating_point_tools::encode_rgbe_halo3;
+use blam_tags::math::color_math::{linear_to_srgb, srgb_to_linear};
 use blam_tags::geometry::read_compression_bounds_at_path;
 use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
-use crate::geometry::geometry_sampling::{LevelSampling, SampleOutcome, dot3, normalize3, quaternion_basis, ravi_order_3, read_tag, sample};
+use crate::geometry::geometry_sampling::{LevelSampling, SampleOutcome, ravi_order_3, read_tag, sample};
+use blam_tags::math::real_math::{dot, unit_or_unchanged};
+use blam_tags::math::matrix_math::quaternion_basis;
+use blam_tags::math::real_math::basis_apply;
 use crate::geometry::lightprobe_definitions::Sh9Rgb;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
@@ -333,19 +338,6 @@ pub struct DecoratorGroups {
 
 // ---------------------------------------------------------------- encoding
 
-/// The linear → sRGB curve the unlit colour goes through `[inferred: the
-/// standard piecewise sRGB curve]`.
-pub fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
-}
-
-/// The inverse of [`linear_to_srgb`].
-pub fn srgb_to_linear(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-}
-
 /// An instance before it is packed.
 #[derive(Debug, Clone, Copy)]
 struct Instance {
@@ -385,27 +377,6 @@ pub fn encode_instance(position: [f32; 3], bounds_min: [f32; 3], bounds_scale: [
     out
 }
 
-/// The RGBE colour of a lit instance (T `0x140C4AF00` step 7): `m = max`;
-/// `E = floor(4·log2 m) + 1`; rgb `trunc(clamp(c·255/2^(E/4), 0, 255))`;
-/// a `clamp(E + 127, 0, 255)`; zeros when `m ≤ 1e-32`. The shader reads
-/// `rgb/255 · 2^(a/4 − 31.75)`.
-pub fn encode_rgbe(c: [f32; 3]) -> [u8; 4] {
-    let m = c[0].max(c[1]).max(c[2]);
-    if m <= 1e-32 {
-        return [0; 4];
-    }
-    let e = (4.0 * m.log2()).floor() + 1.0;
-    let scale = 255.0 / 2f32.powf(e / 4.0);
-    let ch = |v: f32| (v * scale).clamp(0.0, 255.0) as u8;
-    [ch(c[0]), ch(c[1]), ch(c[2]), (e + 127.0).clamp(0.0, 255.0) as u8]
-}
-
-/// What the shader reads back from an RGBE colour.
-pub fn decode_rgbe(b: [u8; 4]) -> [f32; 3] {
-    let k = 2f32.powf(f32::from(b[3]) / 4.0 - 31.75);
-    [0, 1, 2].map(|i| f32::from(b[i]) / 255.0 * k)
-}
-
 /// A packed instance's quaternion as the shader decodes it, `b/255·2 − 1`.
 pub fn decode_quaternion(b: [u8; 4]) -> [f32; 4] {
     b.map(|v| f32::from(v) / 255.0 * 2.0 - 1.0)
@@ -441,11 +412,6 @@ pub const HANGING_RAYS: [([f32; 3], [f32; 3], f32); 10] = [
     ([0.5, 0.5, 0.9], [0.0, 0.0, -1.0], 2.0),
 ];
 
-fn rotate(q: RealQuaternion, v: [f32; 3]) -> [f32; 3] {
-    let [f, l, u] = quaternion_basis(q);
-    [0, 1, 2].map(|k| v[0] * f[k] + v[1] * l[k] + v[2] * u[k])
-}
-
 fn point(p: [f32; 3]) -> RealPoint3d {
     RealPoint3d { x: p[0], y: p[1], z: p[2] }
 }
@@ -464,11 +430,11 @@ fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDef
     let g = f32::from(bytes[15]) / 255.0;
     let [bmin, bmax] = def.bounds;
     let d = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
-    let r = dot3(d, d).sqrt() / 2.0;
+    let r = dot(d, d).sqrt() / 2.0;
     // The model box's centre, where the `dont sample light through
     // geometry` test starts (T `0x140C4AF00`: `p + R(bmin + d/2)·s`).
     let centre = {
-        let c = rotate(q, [0, 1, 2].map(|k| d[k] * 0.5 + bmin[k]));
+        let c = basis_apply(&quaternion_basis(q), [0, 1, 2].map(|k| d[k] * 0.5 + bmin[k]));
         [0, 1, 2].map(|k| c[k] * s + p[k])
     };
     let rays = match def.pattern {
@@ -481,9 +447,9 @@ fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDef
     let mut total = 0.0f32;
     for (start, dir, length) in rays {
         let local = [0, 1, 2].map(|k| bmin[k] + d[k] * start[k]);
-        let rl = rotate(q, local);
+        let rl = basis_apply(&quaternion_basis(q), local);
         let origin = [0, 1, 2].map(|k| p[k] + rl[k] * s);
-        let rv = rotate(q, *dir);
+        let rv = basis_apply(&quaternion_basis(q), *dir);
         let v = rv.map(|c| c * r * length * s);
         // `dont sample light through geometry`: a hit between the centre
         // and the ray's origin is taken first.
@@ -508,7 +474,7 @@ fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDef
             continue;
         }
         let e = [h.point.x - p[0], h.point.y - p[1], h.point.z - p[2]];
-        let w = 1.0 / (dot3(e, e).sqrt() + (0.3 * r).max(1e-4));
+        let w = 1.0 / (dot(e, e).sqrt() + (0.3 * r).max(1e-4));
         for c in 0..3 {
             for t in 0..9 {
                 sh.0[c][t] += h.light.sh.0[c][t] * w;
@@ -521,7 +487,7 @@ fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDef
     if total <= 0.0 {
         return None;
     }
-    let n = normalize3(normal);
+    let n = unit_or_unchanged(normal);
     let mut k = 1.0;
     let mut motion = None;
     if def.render_shader == 3 {
@@ -533,7 +499,7 @@ fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDef
     }
     let light = [0, 1, 2].map(|c| (ravi_order_3(n, &sh.0[c]) * k / total).max(0.0));
     let colour = [0, 1, 2].map(|c| ((albedo[c] / total) * g + tint[c] * (1.0 - g)) * light[c]);
-    Some((encode_rgbe(colour), motion))
+    Some((encode_rgbe_halo3(colour), motion))
 }
 
 /// The tool's unlit path (T `0x140C4AF00` with lighting off, the BSP
@@ -542,7 +508,7 @@ fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDef
 /// ground mix; a sun-only set's motion byte 0.
 fn unlit_instance(def: &DecoratorSetDefinition, bytes: &[u8; 16]) -> ([u8; 4], Option<u8>) {
     let tint = [0, 1, 2].map(|k| srgb_to_linear(f32::from(bytes[12 + k]) / 255.0));
-    (encode_rgbe(tint), (def.render_shader == 3).then_some(0))
+    (encode_rgbe_halo3(tint), (def.render_shader == 3).then_some(0))
 }
 
 /// A group under construction.
@@ -625,7 +591,7 @@ fn group_bounds(instances: &[Instance], model_r: f32) -> ([f32; 3], [f32; 3], [f
     let sphere_of = |a: &Instance, b: &Instance| {
         let (ra, rb) = (model_r * a.scale, model_r * b.scale);
         let ab = [b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]];
-        let len = dot3(ab, ab).sqrt();
+        let len = dot(ab, ab).sqrt();
         let radius = (len + ra + rb) / 2.0;
         // The centre on a→b where the two spheres' far sides are equidistant
         // `[inferred: 2-h3 §5.3 prints the fraction without its ½]`.
@@ -642,7 +608,7 @@ fn group_bounds(instances: &[Instance], model_r: f32) -> ([f32; 3], [f32; 3], [f
     };
     for i in instances {
         let e = [i.position[0] - center[0], i.position[1] - center[1], i.position[2] - center[2]];
-        let dist = dot3(e, e).sqrt();
+        let dist = dot(e, e).sqrt();
         let reach = model_r * i.scale + dist;
         if reach > radius {
             let new_radius = (radius + reach) / 2.0;
@@ -685,11 +651,11 @@ pub fn decorator_bake_threads(level: &Level, sampling: &LevelSampling, inputs: &
                 };
                 let ip = def.instance_placements[mesh as usize];
                 let g = inputs.layers.get(pl.layer as usize).copied().unwrap_or_default();
-                let local = rotate(pl.rotation, ip.position);
+                let local = basis_apply(&quaternion_basis(pl.rotation), ip.position);
                 let v = [pl.position.x + local[0], pl.position.y + local[1], pl.position.z + local[2]];
                 let position = [0, 1, 2].map(|k| g.offset[k] + g.axes[0][k] * v[0] + g.axes[1][k] * v[1] + g.axes[2][k] * v[2]);
                 let scale = (pl.scale * ip.scale).clamp(0.001, 2.0);
-                let up = rotate(pl.rotation, [0.0, 0.0, 1.0]);
+                let up = basis_apply(&quaternion_basis(pl.rotation), [0.0, 0.0, 1.0]);
                 let leaf = (0..5).find_map(|step| {
                     let nudge = 0.05 * step as f32;
                     collision.structure.bsp3d_test_point(point([0, 1, 2].map(|k| position[k] + up[k] * nudge)))
@@ -877,6 +843,7 @@ pub fn placement_light(placement: &Placement, light: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::math::floating_point_tools::decode_rgbe;
 
     #[test]
     fn an_instance_packs_as_the_tool_packs_it() {
@@ -903,9 +870,9 @@ mod tests {
 
     #[test]
     fn rgbe_floors_and_truncates() {
-        assert_eq!(encode_rgbe([0.0; 3]), [0; 4]);
+        assert_eq!(encode_rgbe_halo3([0.0; 3]), [0; 4]);
         // m = 1: E = floor(0) + 1 = 1; 255 / 2^(1/4) = 214.4 → 214.
-        let b = encode_rgbe([1.0, 0.5, 0.0]);
+        let b = encode_rgbe_halo3([1.0, 0.5, 0.0]);
         assert_eq!(b, [214, 107, 0, 128]);
         let back = decode_rgbe(b);
         // The shader's exponent bias is 31.75 + 127/4, so a = 128 reads 2^(−31.75 + 32).

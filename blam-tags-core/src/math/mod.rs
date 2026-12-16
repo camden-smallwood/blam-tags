@@ -15,14 +15,28 @@
 //! Same shape for the 2D pair. `RealQuaternion` carries the
 //! non-overridden `Default` (zero quat) — use the explicit
 //! [`RealQuaternion::IDENTITY`] const when you mean rotation-identity.
-
+//!
+//! The maths itself is in the submodules, after Ares' `math/`: the
+//! engines' one vocabulary, which every crate calls instead of a private
+//! `dot`, `normalize` or half decoder. Where the games disagree (a unit
+//! rule's threshold, an HSV edge, an RGBE packing) each disagreeing form is
+//! a named function of its own.
+//!
+//! - [`real_math`]: vectors, points, quaternions, planes, bounds — the
+//!   `Real*` operators and methods, and the same on `[f32; 3]` arrays.
+//! - [`matrix_math`]: [`matrix_math::Matrix4`], plain row matrices, the
+//!   12-float frames objects are placed by, euler angles and quaternions to
+//!   and from a basis.
+//! - [`color_math`]: colour interpolation and HSV, brightness and
+//!   luminance, sRGB and gamma.
+//! - [`floating_point_tools`]: halves and shared-exponent colours.
+//! - [`unit_vector_quantization`]: packed unit vectors.
 
 pub mod color_math;
 pub mod floating_point_tools;
 pub mod matrix_math;
 pub mod real_math;
 pub mod unit_vector_quantization;
-
 
 /// Bounds (min/max pair).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

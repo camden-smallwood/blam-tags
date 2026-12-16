@@ -418,14 +418,6 @@ pub struct MaxLight {
     pub inline: Option<InlineLightParameters>,
 }
 
-fn neg(v: RealVector3d) -> RealVector3d {
-    RealVector3d { i: -v.i, j: -v.j, k: -v.k }
-}
-
-fn cross(a: RealVector3d, b: RealVector3d) -> RealVector3d {
-    RealVector3d { i: a.j * b.k - a.k * b.j, j: a.k * b.i - a.i * b.k, k: a.i * b.j - a.j * b.i }
-}
-
 /// The inline parameters of a definition.
 pub fn inline_light_parameters(d: &GenericLightDefinition) -> InlineLightParameters {
     let cone = (d.light_type != GenericLightType::Omni).then(|| {
@@ -451,8 +443,8 @@ pub fn lights_add_max_light_in_lighting_info(bsp: BspIndex, info: &StructureLigh
             continue;
         }
         let definition = info.definition_of(i);
-        let forward = neg(i.up);
-        let up = cross(forward, i.forward);
+        let forward = -i.up;
+        let up = forward.cross(i.forward);
         let color = definition.map_or(RealRgbColor::default(), |d| RealRgbColor {
             red: d.color.red * d.intensity,
             green: d.color.green * d.intensity,
@@ -503,7 +495,7 @@ pub fn uber_light(info: &StructureLightingInfo, instance: u32) -> Option<([f32; 
     let d = info.definition_of(i)?;
     let directional = d.light_type == GenericLightType::Directional;
     let v = if directional {
-        let f = neg(i.up);
+        let f = -i.up;
         [f.i, f.j, f.k]
     } else {
         [i.origin.x, i.origin.y, i.origin.z]

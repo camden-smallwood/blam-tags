@@ -44,13 +44,16 @@ use crate::math::random_math::Random;
 use blam_tags::render_method::{ParameterSource, RenderMethod, RenderMethodOption, ResolvedValue};
 use blam_tags::{TagFile, TagStruct};
 
-use crate::geometry::geometry_sampling::{LevelSampling, cross3, dot3, normalize3, quaternion_basis, read_tag, resolve_render_method};
+use crate::geometry::geometry_sampling::{LevelSampling, read_tag, resolve_render_method};
+use blam_tags::math::real_math::{cross, dot, unit_or_unchanged};
+use blam_tags::math::matrix_math::quaternion_basis;
 use crate::physics::collision_bsp::{CollisionBspModel, CollisionSurface, CollisionTestFlags};
 use crate::physics::collision_instanced_geometry::{to_local, to_world};
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{BackendTags, TagRef};
+use blam_tags::math::real_math::rotate_about_by_matrix;
 
 // ---------------------------------------------------------------- the bake
 
@@ -372,23 +375,13 @@ impl Projection {
     fn inverse_point(&self, p: [f32; 3]) -> [f32; 3] {
         let d = [p[0] - self.position[0], p[1] - self.position[1], p[2] - self.position[2]];
         let inv = if self.scale != 0.0 { 1.0 / self.scale } else { 1.0 };
-        [dot3(d, self.forward) * inv, dot3(d, self.left) * inv, dot3(d, self.up) * inv]
+        [dot(d, self.forward) * inv, dot(d, self.left) * inv, dot(d, self.up) * inv]
     }
 
     fn point(&self, l: [f32; 3]) -> [f32; 3] {
         let s = self.scale;
         [0, 1, 2].map(|k| self.position[k] + s * (l[0] * self.forward[k] + l[1] * self.left[k] + l[2] * self.up[k]))
     }
-}
-
-fn rotate_about(axis: [f32; 3], sine: f32, cosine: f32, v: [f32; 3]) -> [f32; 3] {
-    // `matrix4x3_rotation_from_axis_and_angle` (Ares `math/matrix_math.cpp:140`).
-    let (x, y, z) = (axis[0], axis[1], axis[2]);
-    let c1 = 1.0 - cosine;
-    let forward = [x * x + cosine * (1.0 - x * x), x * y * c1 + sine * z, z * x * c1 - sine * y];
-    let left = [x * y * c1 - sine * z, y * y + cosine * (1.0 - y * y), y * z * c1 + sine * x];
-    let up = [z * x * c1 + sine * y, y * z * c1 - sine * x, z * z + cosine * (1.0 - z * z)];
-    [0, 1, 2].map(|k| v[0] * forward[k] + v[1] * left[k] + v[2] * up[k])
 }
 
 /// A neighbouring surface the walk reached: the surface, the plane it lies
@@ -405,39 +398,39 @@ struct Fold {
 /// `0x18039E510`): `None` when the surface faces away past the cull angle;
 /// the projection folded about the shared edge past the clamp angle.
 fn build_projection(mut m: Projection, fold: &Fold, cull_cos: f32, clamp_cos: f32, left_handed: bool) -> Option<Projection> {
-    let dot = dot3(m.forward, fold.normal);
-    if -dot < cull_cos {
+    let facing = dot(m.forward, fold.normal);
+    if -facing < cull_cos {
         return None;
     }
     if left_handed {
-        m.left = normalize3(cross3(m.forward, m.up));
-        m.up = cross3(m.left, m.forward);
+        m.left = unit_or_unchanged(cross(m.forward, m.up));
+        m.up = cross(m.left, m.forward);
     } else {
-        m.left = normalize3(cross3(m.up, m.forward));
-        m.up = cross3(m.forward, m.left);
+        m.left = unit_or_unchanged(cross(m.up, m.forward));
+        m.up = cross(m.forward, m.left);
     }
-    if -dot < clamp_cos {
-        let along = dot3(m.forward, fold.axis);
+    if -facing < clamp_cos {
+        let along = dot(m.forward, fold.axis);
         let mut new_forward = [0, 1, 2].map(|k| fold.axis[k] * along - fold.normal[k] * clamp_cos);
-        let n_cross_axis = cross3(fold.normal, fold.axis);
-        let rotation_sign = if dot3(m.forward, n_cross_axis) >= 0.0 { 1.0 } else { -1.0 };
-        let last = rotation_sign * (1.0 - dot3(new_forward, new_forward).clamp(0.0, 1.0)).sqrt();
+        let n_cross_axis = cross(fold.normal, fold.axis);
+        let rotation_sign = if dot(m.forward, n_cross_axis) >= 0.0 { 1.0 } else { -1.0 };
+        let last = rotation_sign * (1.0 - dot(new_forward, new_forward).clamp(0.0, 1.0)).sqrt();
         new_forward = [0, 1, 2].map(|k| new_forward[k] + n_cross_axis[k] * last);
-        let old = cross3(fold.axis, m.forward);
-        let new = cross3(fold.axis, new_forward);
-        let old_len = dot3(old, old);
-        let fold_cos = if old_len > 0.0 { dot3(old, new) / old_len } else { 1.0 };
+        let old = cross(fold.axis, m.forward);
+        let new = cross(fold.axis, new_forward);
+        let old_len = dot(old, old);
+        let fold_cos = if old_len > 0.0 { dot(old, new) / old_len } else { 1.0 };
         let fold_sin = -rotation_sign * (1.0 - (fold_cos * fold_cos).clamp(0.0, 1.0)).sqrt();
         let rel = [0, 1, 2].map(|k| m.position[k] - fold.origin[k]);
-        let moved = rotate_about(fold.axis, fold_sin, fold_cos, rel);
+        let moved = rotate_about_by_matrix(rel, fold.axis, fold_sin, fold_cos);
         m.position = [0, 1, 2].map(|k| moved[k] + fold.origin[k]);
-        m.forward = rotate_about(fold.axis, fold_sin, fold_cos, m.forward);
-        m.left = rotate_about(fold.axis, fold_sin, fold_cos, m.left);
-        m.up = rotate_about(fold.axis, fold_sin, fold_cos, m.up);
+        m.forward = rotate_about_by_matrix(m.forward, fold.axis, fold_sin, fold_cos);
+        m.left = rotate_about_by_matrix(m.left, fold.axis, fold_sin, fold_cos);
+        m.up = rotate_about_by_matrix(m.up, fold.axis, fold_sin, fold_cos);
         // Renormalized (the builder's needs-renormalize flag is set at init).
-        m.forward = normalize3(m.forward);
-        m.left = normalize3(cross3(m.up, m.forward));
-        m.up = normalize3(cross3(m.forward, m.left));
+        m.forward = unit_or_unchanged(m.forward);
+        m.left = unit_or_unchanged(cross(m.up, m.forward));
+        m.up = unit_or_unchanged(cross(m.forward, m.left));
         if left_handed {
             m.left = [-m.left[0], -m.left[1], -m.left[2]];
         }
@@ -579,15 +572,15 @@ fn build_mesh(
         let (pos, fwd) = to_local(t, desired.position, desired.forward);
         let (_, up) = to_local(t, desired.position, desired.up);
         desired.position = [pos.x, pos.y, pos.z];
-        desired.forward = normalize3([fwd.i, fwd.j, fwd.k]);
-        desired.up = normalize3([up.i, up.j, up.k]);
-        desired.left = normalize3(cross3(desired.up, desired.forward));
+        desired.forward = unit_or_unchanged([fwd.i, fwd.j, fwd.k]);
+        desired.up = unit_or_unchanged([up.i, up.j, up.k]);
+        desired.left = unit_or_unchanged(cross(desired.up, desired.forward));
         desired.scale = 1.0 / t.scale;
     }
     let (normal, d) = surface_normal(model, hit.surface)?;
-    let mut axis = normalize3(cross3(desired.forward, normal));
-    if !axis.iter().all(|v| v.is_finite()) || dot3(axis, axis) < 0.5 {
-        axis = normalize3(cross3(desired.up, normal));
+    let mut axis = unit_or_unchanged(cross(desired.forward, normal));
+    if !axis.iter().all(|v| v.is_finite()) || dot(axis, axis) < 0.5 {
+        axis = unit_or_unchanged(cross(desired.up, normal));
     }
     let cull_cos = decal.cull_angle.to_radians().cos();
     let clamp_cos = decal.clamp_angle.to_radians().cos();
@@ -666,8 +659,8 @@ fn build_mesh(
             let texcoord = [(i / 2) as f32, (i % 2) as f32];
             let tp = [0.0, 2.0 * texture_scale[0] * (texcoord[0] - 0.5), 2.0 * texture_scale[1] * (texcoord[1] - 0.5)];
             let mut p = first_projection.point(tp);
-            let denom = dot3(normal, first_projection.forward);
-            let t = if denom != 0.0 { (d - dot3(normal, p)) / denom } else { 0.0 };
+            let denom = dot(normal, first_projection.forward);
+            let t = if denom != 0.0 { (d - dot(normal, p)) / denom } else { 0.0 };
             p = [0, 1, 2].map(|k| p[k] + first_projection.forward[k] * t + normal[k] * 0.001);
             let n = to_world_normal(normal);
             let up = to_world_normal(first_projection.up);
@@ -702,8 +695,8 @@ fn build_mesh(
     let out = welded
         .into_iter()
         .map(|(_, mut v, _)| {
-            v.normal = to_world_normal(normalize3(v.normal));
-            v.binormal = to_world_normal(normalize3(v.binormal));
+            v.normal = to_world_normal(unit_or_unchanged(v.normal));
+            v.binormal = to_world_normal(unit_or_unchanged(v.binormal));
             let p = to_world_point([v.position.x, v.position.y, v.position.z]);
             v.position = arr_point(p);
             tangent_frame(v)
@@ -721,8 +714,8 @@ fn arr_point(p: [f32; 3]) -> RealPoint3d {
 /// (`build_tangent_frame`, Ares `decals.cpp:3398`): tangent = normal ×
 /// binormal, binormal = tangent × normal.
 fn tangent_frame(mut v: DecalVertex) -> DecalVertex {
-    v.tangent = normalize3(cross3(v.normal, v.binormal));
-    v.binormal = normalize3(cross3(v.tangent, v.normal));
+    v.tangent = unit_or_unchanged(cross(v.normal, v.binormal));
+    v.binormal = unit_or_unchanged(cross(v.tangent, v.normal));
     v
 }
 
@@ -763,7 +756,7 @@ fn opposing_fold(
         }
     }
     let a = [start.x, start.y, start.z];
-    let axis = normalize3([end.x - start.x, end.y - start.y, end.z - start.z]);
+    let axis = unit_or_unchanged([end.x - start.x, end.y - start.y, end.z - start.z]);
     Some(Fold { surface: opposite, normal, origin: a, axis })
 }
 
@@ -790,10 +783,10 @@ pub fn decal_meshes(level: &Level, sampling: &LevelSampling, system: &DecalSyste
     let mut random = Random(rd.scenario_decal.wrapping_mul(0x9E37_79B9) | 1);
     let m = quaternion_basis(rd.rotation);
     let mut forward = [-m[2][0], -m[2][1], -m[2][2]];
-    forward = if dot3(forward, forward) > 0.0 { normalize3(forward) } else { [1.0, 0.0, 0.0] };
-    let up = normalize3([-m[0][0], -m[0][1], -m[0][2]]);
-    let left = normalize3(cross3(up, forward));
-    let up = cross3(forward, left);
+    forward = if dot(forward, forward) > 0.0 { unit_or_unchanged(forward) } else { [1.0, 0.0, 0.0] };
+    let up = unit_or_unchanged([-m[0][0], -m[0][1], -m[0][2]]);
+    let left = unit_or_unchanged(cross(up, forward));
+    let up = cross(forward, left);
     let mut projection = Projection { forward, left, up, position: [rd.position.x, rd.position.y, rd.position.z], scale: 1.0 };
     let rotation = if system.flags.random_rotation { random.real_random_range(0.0, std::f32::consts::TAU) } else { 0.0 };
     let u_mirror = system.flags.random_u_mirror && random.random_boolean();
@@ -820,7 +813,7 @@ pub fn decal_meshes(level: &Level, sampling: &LevelSampling, system: &DecalSyste
             .filter(|d| {
                 let q = d.hit_point;
                 let e = [q.x - hit.point[0], q.y - hit.point[1], q.z - hit.point[2]];
-                dot3(e, e).sqrt() < reach
+                dot(e, e).sqrt() < reach
             })
             .count();
         if near as i32 >= system.max_overlapping {
@@ -923,7 +916,7 @@ mod tests {
         let n = [80f32.to_radians().sin(), 0.0, 80f32.to_radians().cos()];
         let wall = Fold { surface: 1, normal: n, origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
         let f = build_projection(m, &wall, cull, clamp, false).unwrap();
-        let angle = (-dot3(f.forward, n)).acos().to_degrees();
+        let angle = (-dot(f.forward, n)).acos().to_degrees();
         assert!((angle - 75.0).abs() < 0.1, "{angle}");
         // The disagreeing case: a surface facing away is culled.
         let away = Fold { surface: 2, normal: [0.0, 0.0, -1.0], origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };

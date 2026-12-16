@@ -36,9 +36,12 @@
 //! steps its placements no more coarsely than a block.
 
 use blam_sim::decorators::decorator_placement::Placement;
-use blam_sim::decorators::decorator_bake::{encode_instance, encode_rgbe};
-use blam_sim::decorators::decorator_bake_halo4::{halo4_pack_quaternion, halo4_pack_rgbk};
-use blam_sim::decorators::decorator_bake_reach::{pack_quaternion, pack_uhend3n};
+use blam_sim::decorators::decorator_bake::encode_instance;
+use blam_tags::math::floating_point_tools::encode_rgbe_halo3;
+use blam_sim::decorators::decorator_bake_halo4::halo4_pack_quaternion;
+use blam_tags::math::floating_point_tools::encode_rgbk_halo4;
+use blam_sim::decorators::decorator_bake_reach::pack_quaternion;
+use blam_tags::math::unit_vector_quantization::pack_uhend3n;
 use blam_tags::math::RealQuaternion;
 
 /// One packed instance's size.
@@ -167,7 +170,7 @@ pub fn pack(
             match layout {
                 InstanceLayout::Halo3 => {
                     let mut bytes = encode_instance(placement.position, low, scale, motion, type_byte, rotation, placement.scale, [0.0; 3], 0);
-                    bytes[12..16].copy_from_slice(&encode_rgbe(light));
+                    bytes[12..16].copy_from_slice(&encode_rgbe_halo3(light));
                     packed.bytes.extend_from_slice(&bytes);
                 }
                 InstanceLayout::Reach | InstanceLayout::Halo4 => {
@@ -176,10 +179,10 @@ pub fn pack(
                     packed.bytes.extend_from_slice(&[FULL_SUN, 0, motion, type_byte]);
                     if layout == InstanceLayout::Reach {
                         packed.bytes.extend_from_slice(&pack_quaternion(rotation, placement.scale).to_le_bytes());
-                        packed.bytes.extend_from_slice(&encode_rgbe(light));
+                        packed.bytes.extend_from_slice(&encode_rgbe_halo3(light));
                     } else {
                         packed.bytes.extend_from_slice(&halo4_pack_quaternion(rotation, placement.scale));
-                        packed.bytes.extend_from_slice(&halo4_pack_rgbk(light));
+                        packed.bytes.extend_from_slice(&encode_rgbk_halo4(light));
                     }
                 }
             }

@@ -73,6 +73,7 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
 use blam_tags::math::real_math::Aabb;
+use blam_tags::math::real_math::unit_above_or_unchanged;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
@@ -152,11 +153,6 @@ pub struct ReachLightCounts {
     pub dark: usize,
 }
 
-fn normalize(a: [f32; 3]) -> [f32; 3] {
-    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    if l > 1e-6 { a.map(|v| v / l) } else { a }
-}
-
 /// The cone a definition gives (spot and circle only).
 pub fn light_cone(light_type: GenericLightType, shape: GenericLightShape, size: f32, cutoff: f32, falloff: f32) -> [f32; 3] {
     if light_type != GenericLightType::Spot || shape != GenericLightShape::Circle {
@@ -233,9 +229,9 @@ fn screen_light(light: &MaxLight, info: &blam_sim::structures::structure_lightin
     if color.iter().map(|c| c.abs()).sum::<f32>() <= 1e-4 {
         return None;
     }
-    let forward = normalize([light.forward.i, light.forward.j, light.forward.k]);
-    let up = normalize([light.up.i, light.up.j, light.up.k]);
-    let left = normalize(cross(up, forward));
+    let forward = unit_above_or_unchanged([light.forward.i, light.forward.j, light.forward.k], 1e-6);
+    let up = unit_above_or_unchanged([light.up.i, light.up.j, light.up.k], 1e-6);
+    let left = unit_above_or_unchanged(cross(up, forward), 1e-6);
     let far = definition.far_attenuation_bounds;
     let [cutoff, ratio, power] = light_cone(definition.light_type, definition.shape, definition.hotspot_size, definition.hotspot_cutoff_size, definition.hotspot_falloff_speed);
     let span = far.upper - far.lower;
@@ -687,8 +683,8 @@ pub fn reach_simple_lights(assembly: &ReachLevelAssembly, kind: MaxLightKind) ->
                 bsp: light.bsp,
                 instance: light.instance,
                 position: [light.origin.x, light.origin.y, light.origin.z],
-                forward: normalize([light.forward.i, light.forward.j, light.forward.k]),
-                up: normalize([light.up.i, light.up.j, light.up.k]),
+                forward: unit_above_or_unchanged([light.forward.i, light.forward.j, light.forward.k], 1e-6),
+                up: unit_above_or_unchanged([light.up.i, light.up.j, light.up.k], 1e-6),
                 color,
                 cone: inline_cone(inline.cone, inline.falloff),
                 far: [inline.range.lower, inline.range.upper],

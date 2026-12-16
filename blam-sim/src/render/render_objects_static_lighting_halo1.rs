@@ -26,6 +26,7 @@
 //! devices and placed equipment set it; `cast shadow by default` clears it).
 
 use std::collections::HashMap;
+use blam_tags::math::color_math::rgb_brightness_halo1;
 use std::f32::consts::FRAC_1_SQRT_2;
 
 use blam_tags::bitmap::decode::decode_to_rgba8;
@@ -130,11 +131,6 @@ impl RenderLighting {
     }
 }
 
-/// `real_rgb_color_brightness` (MCC `0x4E6B40`).
-pub fn brightness(c: [f32; 3]) -> f32 {
-    c[1] * 0.587 + c[0] * 0.299 + c[2] * 0.114
-}
-
 fn saturate(v: f32) -> f32 {
     if v >= 0.0 { v.min(1.0) } else { 0.0 }
 }
@@ -173,7 +169,7 @@ fn normalize3d(v: &mut [f32; 3]) -> f32 {
 /// `r` of accuracy `a`, and lightmap colour `l`. `flags` bit 2 is the object
 /// tag's `brighter than it should be`.
 pub fn build_distant_lights(flags: u8, n: [f32; 3], d: [f32; 3], r: [f32; 3], a: f32, l: [f32; 3]) -> RenderLighting {
-    let b = brightness(l);
+    let b = rgb_brightness_halo1(l);
     let secondary = SECONDARY_SCALE * b;
     let dir0 = r.map(|v| -v);
     let tint_rgb = [0, 1, 2].map(|k| saturate(d[k] * 3.0 + 0.5) * saturate(l[k] + l[k] + 0.25));
@@ -454,7 +450,7 @@ impl Halo1LightingBsp {
 /// it in the projection along the normal's dominant axis. `(s, t)` weigh `p1`
 /// and `p2`.
 pub fn point_in_render_triangle(p: [f32; 3], p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> Option<(f32, f32)> {
-    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    use blam_tags::math::real_math::minus as sub;
     let v = sub(p, p0);
     let e0 = sub(p1, p0);
     let e1 = sub(p2, p0);
@@ -816,9 +812,9 @@ pub fn halo1_casts_shadow(kind: ObjectType, f: &Halo1DefinitionFlags) -> bool {
 }
 
 /// The shadow's strength (2-ce §3.1): `clamp01((lod_pixels − 30)/15) ×
-/// clamp01((1 − brightness(shadow colour) − 0.19)/0.11)`; 0 means none.
+/// clamp01((1 − rgb_brightness_halo1(shadow colour) − 0.19)/0.11)`; 0 means none.
 pub fn halo1_shadow_fade(lod_pixels: f32, shadow_color: [f32; 3]) -> f32 {
-    let darkness = 1.0 - brightness(shadow_color);
+    let darkness = 1.0 - rgb_brightness_halo1(shadow_color);
     if lod_pixels <= 30.0 || darkness <= 0.19 {
         return 0.0;
     }
@@ -973,7 +969,7 @@ pub fn object_may_cast_shadow(casts_shadow: bool, hidden: bool, has_parent: bool
 /// Whether a caster may ever cast: its shadow colour is dark enough
 /// (`1 − brightness > 0.19`).
 pub fn dark_enough(shadow_color: [f32; 3]) -> bool {
-    1.0 - brightness(shadow_color) > 0.19
+    1.0 - rgb_brightness_halo1(shadow_color) > 0.19
 }
 
 #[cfg(test)]

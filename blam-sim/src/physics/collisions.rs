@@ -15,6 +15,7 @@ use crate::physics::havok_environment_halo4::{HavokGroupFilter, HavokHit};
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use blam_tags::math::real_math::{cross, dot, minus as sub};
 use crate::structures::structure_bsp_constants::ClusterReference;
+use blam_tags::math::real_math::plus_scaled;
 
 /// Finds the cluster holding a point.
 pub trait LeafLocator {
@@ -313,10 +314,6 @@ pub struct Prism {
     pub points: Vec<[f32; 3]>,
 }
 
-fn along(p: [f32; 3], v: [f32; 3], t: f32) -> [f32; 3] {
-    [p[0] + v[0] * t, p[1] + v[1] * t, p[2] + v[2] * t]
-}
-
 fn xyz(p: RealPoint3d) -> [f32; 3] {
     [p.x, p.y, p.z]
 }
@@ -340,7 +337,7 @@ fn prism_of(bsp: &CollisionBspModel, s: u32, matrix: Option<&RealMatrix4x3>) -> 
             let (f, l, u) = (m.forward, m.left, m.up);
             [f.i * v[0] + l.i * v[1] + u.i * v[2], f.j * v[0] + l.j * v[1] + u.j * v[2], f.k * v[0] + l.k * v[1] + u.k * v[2]]
         };
-        points = points.into_iter().map(|p| along(xyz(m.position), turn(p), m.scale)).collect();
+        points = points.into_iter().map(|p| plus_scaled(xyz(m.position), turn(p), m.scale)).collect();
         normal = turn(normal);
     }
     let d = dot(normal, points[0]);
@@ -392,7 +389,7 @@ fn prism_test_vector(prism: &Prism, p: [f32; 3], v: [f32; 3]) -> Option<f32> {
     if !(0.0..=1.0).contains(&t) {
         return None;
     }
-    let hit = along(p, v, t);
+    let hit = plus_scaled(p, v, t);
     // Inside every edge, the polygon's winding about its normal.
     let count = prism.points.len();
     (0..count)
@@ -406,7 +403,7 @@ fn prism_test_vector(prism: &Prism, p: [f32; 3], v: [f32; 3]) -> Option<f32> {
 /// `collision_features_test_vector`: the nearest front-on crossing of the
 /// prisms along `v` from `p`, its point.
 fn features_test_vector(prisms: &[Prism], p: [f32; 3], v: [f32; 3]) -> Option<[f32; 3]> {
-    prisms.iter().filter_map(|prism| prism_test_vector(prism, p, v)).fold(None, |best: Option<f32>, t| Some(best.map_or(t, |b| b.min(t)))).map(|t| along(p, v, t))
+    prisms.iter().filter_map(|prism| prism_test_vector(prism, p, v)).fold(None, |best: Option<f32>, t| Some(best.map_or(t, |b| b.min(t)))).map(|t| plus_scaled(p, v, t))
 }
 
 /// `collision_get_unobstructed_point` over `prisms`: the new centre and
@@ -419,7 +416,7 @@ pub fn unobstructed_point(prisms: &[Prism], center: [f32; 3], radius: f32) -> ([
     let (mut clear_sum, mut clear_count, mut clear_radius) = ([0.0f32; 3], 0usize, radius);
     for prism in prisms {
         let plane_distance = dot(prism.normal, center) - prism.d;
-        let test_point = along(center, prism.normal, -plane_distance);
+        let test_point = plus_scaled(center, prism.normal, -plane_distance);
         let mut inside = true;
         let mut closest = test_point;
         let mut closest_distance = f32::MAX;
@@ -435,7 +432,7 @@ pub fn unobstructed_point(prisms: &[Prism], center: [f32; 3], radius: f32) -> ([
             }
             // Sic: the game's perpendicular is not unit length.
             let perpendicular = cross(edge, prism.normal);
-            let edge_point = along(test_point, perpendicular, -dot(to_point, perpendicular));
+            let edge_point = plus_scaled(test_point, perpendicular, -dot(to_point, perpendicular));
             let distance_along = dot(sub(edge_point, point), edge);
             let length2 = dot(edge, edge);
             let possible = if distance_along <= 0.0 {
@@ -473,24 +470,24 @@ pub fn unobstructed_point(prisms: &[Prism], center: [f32; 3], radius: f32) -> ([
         }
         let (bracket0, bracket1) = if on_surface {
             let reach = prism.normal.map(|axis| axis * radius);
-            (features_test_vector(prisms, center, reach).unwrap_or_else(|| along(center, reach, 1.0)), center)
+            (features_test_vector(prisms, center, reach).unwrap_or_else(|| plus_scaled(center, reach, 1.0)), center)
         } else {
             let out = ray.map(|axis| axis * radius);
             let back = ray.map(|axis| -axis * radius);
             (
-                features_test_vector(prisms, center, out).unwrap_or_else(|| along(center, out, 1.0)),
-                features_test_vector(prisms, center, back).unwrap_or_else(|| along(center, back, 1.0)),
+                features_test_vector(prisms, center, out).unwrap_or_else(|| plus_scaled(center, out, 1.0)),
+                features_test_vector(prisms, center, back).unwrap_or_else(|| plus_scaled(center, back, 1.0)),
             )
         };
         let midpoint = std::array::from_fn(|axis| (bracket0[axis] + bracket1[axis]) * 0.5);
         let gap = sub(bracket0, midpoint);
         let midpoint_radius = dot(gap, gap).sqrt();
         if on_surface {
-            surface_sum = along(surface_sum, midpoint, 1.0);
+            surface_sum = plus_scaled(surface_sum, midpoint, 1.0);
             surface_radius = surface_radius.min(midpoint_radius);
             surface_count += 1;
         } else {
-            clear_sum = along(clear_sum, midpoint, 1.0);
+            clear_sum = plus_scaled(clear_sum, midpoint, 1.0);
             clear_radius = clear_radius.min(midpoint_radius);
             clear_count += 1;
         }

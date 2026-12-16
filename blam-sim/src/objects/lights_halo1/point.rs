@@ -8,7 +8,7 @@ use crate::objects::lights_halo1::argb;
 use crate::objects::lights_halo1::dot;
 use crate::objects::lights_halo1::has_flag;
 use crate::objects::lights_halo1::RgbInterpolation;
-use crate::render::render_objects_static_lighting_halo1::brightness;
+use blam_tags::math::color_math::rgb_brightness_halo1;
 use std::sync::Arc;
 
 pub use crate::render::render_globals_dx9::CE_POINT_LIGHT_ROWS;
@@ -46,7 +46,7 @@ pub fn point_light_rows(
         if distance >= radius + reach {
             continue;
         }
-        let score = brightness([rows[2][0], rows[2][1], rows[2][2]]) * (1.0 - distance * distance / (radius * radius));
+        let score = rgb_brightness_halo1([rows[2][0], rows[2][1], rows[2][2]]) * (1.0 - distance * distance / (radius * radius));
         keep_light(&mut slots, rows, score);
     }
     let mut out = [[0.0; 4]; CE_POINT_LIGHT_ROWS];

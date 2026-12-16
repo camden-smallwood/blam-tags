@@ -23,7 +23,7 @@ use blam_tags::tag_function::transition_function_evaluate;
 use crate::effects::lens_flares::{OcclusionOffset, occlusion_inner_scale};
 use crate::game::game_rules::SimRules;
 use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, compose};
-use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::real_math::unit_or_unchanged;
 use crate::objects::lights::{Halo3Lights, OBJECT_FUNCTION_TIME};
 use crate::objects::object_definitions::{elements, halo3_object_definition, has_flag, tag_ref};
 use crate::objects::object_placement::LevelObjects;
@@ -328,7 +328,7 @@ impl EffectFlarePart {
             Some(placed) => (placed.point(part.position), placed.direction(part.axes[0])),
             None => (part.position, part.axes[0]),
         };
-        Some((transform_point(&to_world, position), normalize(transform_vector(&to_world, forward))))
+        Some((transform_point(&to_world, position), unit_or_unchanged(transform_vector(&to_world, forward))))
     }
 }
 
@@ -473,7 +473,7 @@ pub fn flare_sources_with(
                     owner: FlareOwner::Object { object: object_index as u32, attachment: attachment_index as u32 },
                     tag,
                     position: [at[9], at[10], at[11]],
-                    forward: normalize([at[0], at[1], at[2]]),
+                    forward: unit_or_unchanged([at[0], at[1], at[2]]),
                     tint: attachment.change_color.and_then(|c| object.change_colors.get(c).copied()).unwrap_or([1.0; 3]),
                     scale,
                 });
@@ -532,7 +532,7 @@ pub fn sky_flare_sources(level: &Level, table: &mut FlareTable, out: &mut Halo3F
                 owner: FlareOwner::Sky { sky: sky_index as u32, attachment: attachment_index as u32 },
                 tag,
                 position: [at[9], at[10], at[11]],
-                forward: normalize([at[0], at[1], at[2]]),
+                forward: unit_or_unchanged([at[0], at[1], at[2]]),
                 tint: [1.0; 3],
                 scale: 1.0,
             });

@@ -4,6 +4,7 @@
 //! renderer's.
 
 use crate::render::render_objects_static_lighting_halo2::Halo2RenderLighting;
+use blam_tags::math::color_math::luma_601;
 use crate::scenario::scenario_fog_halo2::Halo2RenderFog;
 
 /// An object lighting extern's value (2-h2-placed §2.1, `rasterizer_get_
@@ -15,7 +16,6 @@ use crate::scenario::scenario_fog_halo2::Halo2RenderFog;
 pub fn object_extern_value(name: &str, record: Option<&Halo2RenderLighting>, specular_brightness: f32) -> Option<[f32; 4]> {
     let clamp = |c: [f32; 3]| c.map(|v| v.clamp(0.0, 1.0));
     let rgb = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
-    let luminance = |c: [f32; 3]| (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]).clamp(0.0, 1.0);
     if name == "GLOBAL lightmap shadow darkening" {
         return Some([1.0; 4]);
     }
@@ -34,7 +34,7 @@ pub fn object_extern_value(name: &str, record: Option<&Halo2RenderLighting>, spe
         "LIGHTMAP object specular color" => rgb(clamp(r.primary_color.map(|c| c * specular_brightness))),
         "LIGHTMAP object specular color times one half" => rgb(clamp(r.primary_color.map(|c| c * specular_brightness * 0.5))),
         "LIGHTMAP object ambient color" | "LIGHTMAP object ambient factor" => rgb(clamp(r.ambient)),
-        "LIGHTMAP object env brightness" => [luminance(std::array::from_fn(|i| r.ambient[i] + r.primary_color[i])); 4],
+        "LIGHTMAP object env brightness" => [luma_601(std::array::from_fn(|i| r.ambient[i] + r.primary_color[i])).clamp(0.0, 1.0); 4],
         _ => return None,
     })
 }

@@ -16,6 +16,7 @@ use blam_tags::math::real_math::unit_or_unchanged;
 use crate::render::render_lightmap_shadows::ShadowBox;
 use crate::render::render_objects_static_lighting_halo4::Halo4ObjectLight;
 use crate::render::render_view::{DepthConvention, Mat4, View, look_along};
+use blam_tags::math::real_math::unit_above;
 
 /// `set_depth_biases(DynamicLightShadowBias, DynamicLightShadowSlopeScaledBias)`
 /// (X .data 0x86E98CA4/A8): the generate's biases, whatever the model sets.
@@ -142,11 +143,6 @@ pub const SHADOW_SIDE: u32 = 264;
 /// `object_shadow_visible`'s 1.2 on a biped's reach ([`shadow_reach`]).
 pub const BOX_DIAMETERS: f32 = 1.2;
 
-pub fn normalize(v: [f32; 3]) -> Option<[f32; 3]> {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    (l > 1e-6).then(|| v.map(|c| c / l))
-}
-
 /// `s_dual_vmf_basis::GetLobeDirection` (X `0x8299BF20`): each lobe's
 /// direction (coefficients 0 and 2) weighted by its colour's brightness
 /// (coefficients 1 and 3), summed, not normalized.
@@ -164,10 +160,10 @@ pub fn shadow_direction(light: &Halo4ObjectLight) -> [f32; 3] {
     let towards = light.sample.as_ref().and_then(|sample| {
         let analytic = sample.analytic?;
         let to = if analytic.is_sun {
-            normalize(analytic.vector)?
+            unit_above(analytic.vector, 1e-6)?
         } else {
             let p = [sample.position.x, sample.position.y, sample.position.z];
-            normalize(std::array::from_fn(|k| analytic.vector[k] - p[k]))?
+            unit_above(std::array::from_fn(|k| analytic.vector[k] - p[k]), 1e-6)?
         };
         let to = if to[2] < 0.0 { [0.0, 0.0, 1.0] } else { to };
         let [r, g, b] = analytic.colour;
@@ -176,7 +172,7 @@ pub fn shadow_direction(light: &Halo4ObjectLight) -> [f32; 3] {
     });
     let towards = towards.unwrap_or([0.0; 3]);
     let mixed: [f32; 3] = std::array::from_fn(|k| lobe[k] + (towards[k] - lobe[k]) * visibility);
-    normalize(mixed).map_or([0.0, 0.0, -1.0], |d| d.map(|c| -c))
+    unit_above(mixed, 1e-6).map_or([0.0, 0.0, -1.0], |d| d.map(|c| -c))
 }
 
 /// The knockout (module doc): the sun visibility / 0.95 in a BSP with a sun,
@@ -192,11 +188,11 @@ pub fn knockout(light: &Halo4ObjectLight) -> f32 {
 }
 
 /// The light frame `object_shadow_visible` (X `0x83A98470`) builds about
-/// `d` (from the light): `up = normalize(d × left3d)`, `d × backward3d`
+/// `d` (from the light): `up = unit_above(d × left3d, 1e-6)`, `d × backward3d`
 /// when `|left3d · d| ≥ 0.9`; and `up × d`.
 fn light_axes(d: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let side = if dot(d, [0.0, 1.0, 0.0]).abs() >= 0.9 { [-1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-    let up = normalize(cross(d, side)).unwrap_or([0.0, 0.0, 1.0]);
+    let up = unit_above(cross(d, side), 1e-6).unwrap_or([0.0, 0.0, 1.0]);
     (up, cross(up, d))
 }
 
@@ -210,7 +206,7 @@ fn light_axes(d: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 /// `[guard: the game divides by −d.z]`.
 pub fn shadow_reach(biped: bool, direction: [f32; 3], radius: f32) -> f32 {
     let r = radius.max(2e-4);
-    let d = normalize(direction).unwrap_or([0.0, 0.0, -1.0]);
+    let d = unit_above(direction, 1e-6).unwrap_or([0.0, 0.0, -1.0]);
     let fall = -d[2];
     if !biped || fall <= 1e-4 {
         return 3.0 * r;
@@ -226,7 +222,7 @@ pub fn shadow_reach(biped: bool, direction: [f32; 3], radius: f32) -> f32 {
 /// (`object_shadow_visible`: centred `reach / 2` along the light, half
 /// lengths `reach / 2`, `r`, `r`), from the centre to `reach` past it.
 pub fn caster_view(direction: [f32; 3], center: [f32; 3], radius: f32, reach: f32) -> (View, ShadowBox) {
-    let d = normalize(direction).unwrap_or([0.0, 0.0, -1.0]);
+    let d = unit_above(direction, 1e-6).unwrap_or([0.0, 0.0, -1.0]);
     let r = radius.max(2e-4);
     let (up, left) = light_axes(d);
     let reach = reach.max(r);
@@ -302,7 +298,7 @@ mod level_tests {
         assert!((shadow_reach(true, down, 0.5) - 0.6).abs() < 1e-6, "{}", shadow_reach(true, down, 0.5));
         let slant = [0.0, 0.6, -0.8];
         let biped = shadow_reach(true, slant, 0.5);
-        // |left3d · d| = 0.6 < 0.9: up = normalize(d × left3d) = (1, 0, 0), up × d = (0, 0.8, 0.6).
+        // |left3d · d| = 0.6 < 0.9: up = unit_above(d × left3d, 1e-6) = (1, 0, 0), up × d = (0, 0.8, 0.6).
         assert!((biped - 1.2 * (0.6 * 0.5 + 0.5) / 0.8).abs() < 1e-4, "{biped}");
         assert!(biped > shadow_reach(true, down, 0.5), "a slanting light reaches further");
         assert_ne!(biped, shadow_reach(false, slant, 0.5), "the control: the biped's rule is its own");

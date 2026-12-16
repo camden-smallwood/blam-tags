@@ -1,7 +1,7 @@
 //! A sheet's grid, links, pins and spheres.
 
 use crate::objects::cloth::rules::ClothGame;
-use crate::objects::cloth::wind::distance;
+use blam_tags::math::real_math::distance;
 use crate::objects::cloth::wind::turned_about;
 use crate::objects::cloth::cross;
 use crate::objects::cloth::dot;

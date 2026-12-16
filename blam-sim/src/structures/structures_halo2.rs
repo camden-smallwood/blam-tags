@@ -525,8 +525,8 @@ pub fn h2_probes_of(root: &blam_tags::TagStruct<'_>) -> Vec<H2Probe> {
 /// them, clamped, lerps the coefficients and the bump direction. `None`
 /// with no probes (the game's green stand-in from below is not taken).
 pub fn h2_probe_sample(probes: &[H2Probe], at: [f32; 3]) -> Option<([[f32; 9]; 3], [f32; 3])> {
-    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    use blam_tags::math::real_math::minus as sub;
+    use blam_tags::math::real_math::dot;
     let distance = |p: &H2Probe| dot(sub(p.point, at), sub(p.point, at));
     let (first, p0) = probes.iter().enumerate().fold(None, |best: Option<(usize, &H2Probe)>, (i, p)| match best {
         Some((_, b)) if distance(b) <= distance(p) => best,

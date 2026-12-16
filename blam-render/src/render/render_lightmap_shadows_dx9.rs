@@ -101,10 +101,7 @@ pub fn shadow_matrix(
         .sqrt()
         .max(1e-4)
         * 0.55;
-    let unit = |v: [f32; 3]| {
-        let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-        [v[0] / length, v[1] / length, v[2] / length]
-    };
+    use blam_tags::math::real_math::clamped_unit as unit;
     let forward = toward.map(|value| -value);
     let right = unit(cross(forward, [0.0, 0.0, 1.0]));
     let up = cross(right, forward);

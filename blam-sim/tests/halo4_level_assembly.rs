@@ -19,9 +19,10 @@
 //! only. Nothing here has been run by its author (no build in the round):
 //! thresholds come from the research facts named; the rest prints.
 
+use blam_tags::math::real_math::{clamped_unit_at, dot};
 use std::collections::BTreeSet;
 
-use blam_sim::decorators::decorator_bake_reach::unpack_uhend3n;
+use blam_tags::math::unit_vector_quantization::unpack_uhend3n;
 use blam_sim::geometry::geometry_sampling_halo4::{Halo4Sampling, halo4_air_probes, halo4_blend_air_probes, halo4_sampling_load};
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render::render_objects_static_lighting_halo4::Halo4LightingSource;
@@ -103,14 +104,6 @@ fn print(name: &str, level: &Level, a: &Halo4LevelAssembly) {
     }
 }
 
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let l = dot(v, v).sqrt().max(1e-9);
-    v.map(|c| c / l)
-}
 
 /// For per-pixel instances: how many vertices' texel lobe-0 directions face
 /// their world normals, at the UVs as stored and flipped in v.
@@ -131,10 +124,10 @@ fn texel_facing(level: &Level, sampling: &Halo4Sampling) -> (usize, usize, usize
             for (k, v) in mesh.vertices.iter().enumerate().step_by(7) {
                 let Some(uv) = uvs.get(k) else { continue };
                 let n = v.normal;
-                let world = normalize([0, 1, 2].map(|c| {
+                let world = clamped_unit_at([0, 1, 2].map(|c| {
                     let (f, l, u) = ([m.forward.i, m.forward.j, m.forward.k], [m.left.i, m.left.j, m.left.k], [m.up.i, m.up.j, m.up.k]);
                     n.i * f[c] + n.j * l[c] + n.k * u[c]
-                }));
+                }), 1e-9);
                 let a = halo4_per_pixel_sample(&bs.texels, [uv.x, uv.y]);
                 let f = halo4_per_pixel_sample(&bs.texels, [uv.x, 1.0 - uv.y]);
                 tested += 1;
@@ -169,9 +162,9 @@ fn warhouse_assembles() {
     // The stli sun instance's −up is the light direction; +up is not.
     let info = &a.lighting_info.iter().find(|(b, _)| *b == sun_bsp.index).expect("the sun BSP's stli").1;
     let sun_instance = info.instances.iter().find(|i| i.definition.and_then(|d| info.definitions.get(d as usize)).is_some_and(|d| d.sun)).expect("an instance whose definition has `sun`");
-    let neg_up = normalize(sun_instance.up.map(|c| -c));
-    assert!(dot(neg_up, normalize(sun_dir)) > 0.999, "−up {neg_up:?} vs sun {sun_dir:?}");
-    assert!(dot(normalize(sun_instance.up), normalize(sun_dir)) < 0.0);
+    let neg_up = clamped_unit_at(sun_instance.up.map(|c| -c), 1e-9);
+    assert!(dot(neg_up, clamped_unit_at(sun_dir, 1e-9)) > 0.999, "−up {neg_up:?} vs sun {sun_dir:?}");
+    assert!(dot(clamped_unit_at(sun_instance.up, 1e-9), clamped_unit_at(sun_dir, 1e-9)) < 0.0);
 
     // 363 instances, 6 Dynamic → 6 Spot lights, screen-space, one gobo.
     let all: usize = a.lighting_info.iter().map(|(_, i)| i.instances.len()).sum();
@@ -256,12 +249,11 @@ fn gore_valley_probes_and_decorators() {
                 let word = u32::from_le_bytes(buffer[at..at + 4].try_into().unwrap());
                 let rel = unpack_uhend3n(word);
                 let p: [f32; 3] = std::array::from_fn(|c| block.bounds_min[c] + rel[c] * block.bounds_size[c]);
-                let dist = |c: [f32; 3]| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt();
                 members += 1;
-                inside += usize::from(dist(block.center) <= block.radius + 0.01);
+                inside += usize::from(blam_tags::math::real_math::distance(p, block.center) <= block.radius + 0.01);
                 if let Some(o) = other {
                     other_members += 1;
-                    other_inside += usize::from(dist(o.center) <= o.radius + 0.01);
+                    other_inside += usize::from(blam_tags::math::real_math::distance(p, o.center) <= o.radius + 0.01);
                 }
             }
         }

@@ -86,7 +86,7 @@ use std::sync::Arc;
 use crate::render::render_objects::Halo3LevelObjects;
 use blam_sim::render::render_lens_flares::{FlareOffset, FlareOwner, FlareSource, Halo3FlareTag, Halo3Flares, MAX_FLARES};
 use blam_sim::effects::lens_flares_gen3::MINIMUM_VISIBLE;
-use blam_tags::math::real_math::{dot, unit_or_unchanged as normalize};
+use blam_tags::math::real_math::{dot, unit_or_unchanged};
 use blam_sim::render::render_view::View;
 
 #[cfg(test)]
@@ -243,7 +243,7 @@ pub fn flare_probes(flares: &Halo3Flares, view: &View) -> Vec<FlareProbe> {
         }
         let to_eye: [f32; 3] = std::array::from_fn(|i| view.position[i] - source.position[i]);
         let offset = match tag.offset_direction {
-            FlareOffset::TowardViewer => normalize(to_eye),
+            FlareOffset::TowardViewer => unit_or_unchanged(to_eye),
             FlareOffset::MarkerForward => source.forward,
             FlareOffset::None => [0.0; 3],
         };
@@ -599,7 +599,7 @@ fn vs_resolve(@location(0) position: vec3<f32>, @builtin(instance_index) i: u32)
 fn fs_resolve(i: VsOut) -> @location(0) vec4<f32> {{
     var dir = vec3<f32>(0.0);
     if (draw.modes.x < 0.5) {{
-        dir = normalize(draw.eye.xyz - i.center);
+        dir = unit_or_unchanged(draw.eye.xyz - i.center);
     }} else if (draw.modes.x < 1.5) {{
         dir = i.forward;
     }}
@@ -839,10 +839,10 @@ pub fn add_flare_quads(rig: &mut Halo3LightingRig, layer: &mut Halo3Layer, flare
             (layer.meshes.len() - 1) as u32
         });
         let k = s.scale.max(1e-6);
-        let f = normalize(s.forward);
+        let f = unit_or_unchanged(s.forward);
         let f = if dot(f, f) > 0.5 { f } else { [1.0, 0.0, 0.0] };
         let side = if f[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
-        let l = normalize(blam_tags::math::real_math::cross(side, f));
+        let l = unit_or_unchanged(blam_tags::math::real_math::cross(side, f));
         let u = blam_tags::math::real_math::cross(f, l);
         let p = s.position;
         layer.instances.push(Instance {

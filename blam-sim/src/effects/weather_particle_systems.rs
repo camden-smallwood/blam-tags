@@ -50,7 +50,7 @@ impl WeatherTile {
     /// The tile from `eye` looking along `forward` with `up`, for a system
     /// whose LOD runs from `near` to `far`.
     pub fn new(eye: [f32; 3], forward: [f32; 3], up: [f32; 3], [near, far]: [f32; 2], lens: TileLens) -> Self {
-        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        use blam_tags::math::real_math::cross;
         let left = cross(up, forward);
         let length = (left[0] * left[0] + left[1] * left[1] + left[2] * left[2]).sqrt().max(1e-12);
         let left = left.map(|v| v / length);

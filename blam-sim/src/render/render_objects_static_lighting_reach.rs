@@ -29,7 +29,7 @@ use crate::scenario::scenario_lightmap_reach::{VmfTerms, reach_probe};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use blam_tags::math::real_math::scaled as scale;
+use blam_tags::math::real_math::scaled;
 use blam_tags::math::real_math::unit_or_unchanged;
 use crate::render::render_exposure::{DEFAULT_DUAL_VMF, DEFAULT_LIGHT_COLOR, DEFAULT_LIGHT_DIRECTION};
 use crate::scenario::scenario_level_assembly_reach::ReachLevelAssembly;
@@ -171,21 +171,21 @@ pub fn reach_object_rays(kind: ObjectType, d: &ReachDefinitionLighting, up: [f32
     let r = radius.max(0.05);
     let big_r = r.max(0.4);
     let (down, z) = ([0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
-    let neg_up = scale(up, -1.0);
+    let neg_up = scaled(up, -1.0);
     if d.search_cardinal_on_failure {
-        return RAYCAST_SIDEWAYS.iter().map(|v| ([0.0; 3], scale(*v, r))).collect();
+        return RAYCAST_SIDEWAYS.iter().map(|v| ([0.0; 3], scaled(*v, r))).collect();
     }
     if d.always_on_ceiling {
-        return vec![(scale(down, 0.1 * r), scale(z, 3.0 * big_r))];
+        return vec![(scaled(down, 0.1 * r), scaled(z, 3.0 * big_r))];
     }
     if d.flying {
-        return vec![([0.0; 3], scale(down, 2.0 * big_r)), ([0.0; 3], scale(z, 2.0 * big_r))];
+        return vec![([0.0; 3], scaled(down, 2.0 * big_r)), ([0.0; 3], scaled(z, 2.0 * big_r))];
     }
     if matches!(kind, ObjectType::Scenery | ObjectType::Biped) {
-        return vec![([0.0; 3], scale(neg_up, 3.0 * big_r)), (scale(up, r), scale(neg_up, 4.0 * big_r)), (scale(z, r), scale(down, 10.0 * big_r))];
+        return vec![([0.0; 3], scaled(neg_up, 3.0 * big_r)), (scaled(up, r), scaled(neg_up, 4.0 * big_r)), (scaled(z, r), scaled(down, 10.0 * big_r))];
     }
     let lift = if kind == ObjectType::Vehicle && r > 2.0 && big_vehicle_center { 0.1 * r } else { r };
-    vec![(scale(z, lift), scale(down, 10.0 * big_r))]
+    vec![(scaled(z, lift), scaled(down, 10.0 * big_r))]
 }
 
 /// The object's lighting (2-reach §2.3, first match wins).

@@ -25,6 +25,7 @@ use crate::tag_files::tag_fields::{argb, elements, has_flag, has_flag_in_any};
 use crate::tag_files::tag_loader::TagLoader;
 use crate::tag_files::tag_options_halo1::{CeOption as _, PeriodicFunction};
 use blam_tags::bitmap::SamplerKind;
+use blam_tags::math::real_math::unit_unless_tiny;
 
 /// The view's right, up and back axes (the frustum's view-to-world axes,
 /// back the negated forward).
@@ -34,11 +35,6 @@ pub fn view_axes(view: &View) -> [[f32; 3]; 3] {
     let forward = blam_tags::math::real_math::unit_or_unchanged(view.forward);
     let up = blam_tags::math::real_math::cross(right, forward);
     [right, up, forward.map(|x| -x)]
-}
-
-fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let length = dot(v, v).sqrt();
-    if length < 0.0001 { v } else { v.map(|c| c / length) }
 }
 
 /// `rotation function` (`sub_839370`'s switch, 0–4).
@@ -260,7 +256,7 @@ pub struct FlareCamera {
 impl FlareCamera {
     pub fn of(view: &View) -> Self {
         let [right, up, back] = view_axes(view);
-        Self { eye: view.position, forward: normalize(view.forward), right, up, back }
+        Self { eye: view.position, forward: unit_unless_tiny(view.forward), right, up, back }
     }
 }
 
@@ -331,7 +327,7 @@ pub fn ce_flare_sprites(tag: &CeFlareTag, source: &FlareSource, view: &View, tim
     let base = source.color[3] * fade;
     let corona = corona_turn(tag.rotation_function, forward, to_flare, &camera) * tag.rotation_scale;
     let screen_angle = dot(to_flare, camera.right).atan2(dot(to_flare, camera.up));
-    let toward = normalize(to_flare);
+    let toward = unit_unless_tiny(to_flare);
     let span = tag.cos_falloff - tag.cos_cutoff;
     let slope = if span != 0.0 { 1.0 / span } else { 0.0 };
     let offset = -(tag.cos_cutoff * slope);
@@ -503,8 +499,8 @@ pub fn ce_object_light_flares(
                     definition: definition.clone(),
                     look: looks.get(reader, &attachment.tag.path),
                     position: transform_point(transform, at.position),
-                    forward: normalize(transform_vector(transform, at.axes[0])),
-                    up: normalize(transform_vector(transform, at.axes[2])),
+                    forward: unit_unless_tiny(transform_vector(transform, at.axes[0])),
+                    up: unit_unless_tiny(transform_vector(transform, at.axes[2])),
                     primary: attachment.primary_scale,
                     change_color: attachment.change_color,
                     change_colors,

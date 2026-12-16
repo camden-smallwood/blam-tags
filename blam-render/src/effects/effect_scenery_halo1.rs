@@ -36,7 +36,7 @@ use crate::render::render_structure::MeshOrigin;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::matrix_math::max_axis_scale;
-use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::real_math::unit_or_unchanged;
 use blam_tags::math::matrix_math::transform_point;
 use blam_tags::math::matrix_math::transform_vector;
 use crate::render_methods::render_method_submit::MaterialEntry;
@@ -173,7 +173,7 @@ pub fn local_frame(to_world: &[f32; 12], world: &ViewFrame) -> ViewFrame {
         return *world;
     }
     let inverse = affine_inverse(to_world);
-    let turn = |v: [f32; 3]| normalize(transform_vector(&inverse, v));
+    let turn = |v: [f32; 3]| unit_or_unchanged(transform_vector(&inverse, v));
     ViewFrame { eye: transform_point(&inverse, world.eye), forward: turn(world.forward), right: turn(world.right), up: turn(world.up) }
 }
 
@@ -317,8 +317,8 @@ pub fn ce_effect_lights(
                 .clone();
             let Some(definition) = definition else { continue };
             let (position, forward) = posed_on(place.node, place.position, place.forward, None);
-            let forward = normalize(transform_vector(&set.transform, forward));
-            let up = normalize(transform_vector(&set.transform, blam_tags::math::real_math::perpendicular(forward)));
+            let forward = unit_or_unchanged(transform_vector(&set.transform, forward));
+            let up = unit_or_unchanged(transform_vector(&set.transform, blam_tags::math::real_math::perpendicular(forward)));
             let live = Arc::new(CeLiveLight::default());
             live.set(set.effects.light_values_at(&set.preview.ce.effects, &place).get(rank).copied());
             out.lights.push(CeDynamicLight {

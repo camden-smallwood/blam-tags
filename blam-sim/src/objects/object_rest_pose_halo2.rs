@@ -93,7 +93,7 @@ use crate::scenario::scenario::Placement;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
 use crate::animations::animation_playback::PreviewAnimationEntry;
-use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::real_math::unit_or_unchanged;
 use blam_tags::math::matrix_math::{transform_point, transform_vector};
 use blam_tags::math::real_math::unit_unless_under_micro;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
@@ -469,7 +469,7 @@ pub fn suspension_bytes(
     transform: &[f32; 12],
     ground: &mut dyn FnMut([f32; 3], [f32; 3]) -> GroundRay,
 ) -> Vec<u8> {
-    let up = normalize(transform_vector(transform, [0.0, 0.0, 1.0]));
+    let up = unit_or_unchanged(transform_vector(transform, [0.0, 0.0, 1.0]));
     suspensions
         .iter()
         .map(|suspension| {

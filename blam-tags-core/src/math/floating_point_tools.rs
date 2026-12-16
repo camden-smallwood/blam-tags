@@ -35,6 +35,165 @@ pub fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// The RGBE colour of a lit instance (T `0x140C4AF00` step 7): `m = max`;
+/// `E = floor(4·log2 m) + 1`; rgb `trunc(clamp(c·255/2^(E/4), 0, 255))`;
+/// a `clamp(E + 127, 0, 255)`; zeros when `m ≤ 1e-32`. The shader reads
+/// `rgb/255 · 2^(a/4 − 31.75)`.
+pub fn encode_rgbe_halo3(c: [f32; 3]) -> [u8; 4] {
+    let m = c[0].max(c[1]).max(c[2]);
+    if m <= 1e-32 {
+        return [0; 4];
+    }
+    let e = (4.0 * m.log2()).floor() + 1.0;
+    let scale = 255.0 / 2f32.powf(e / 4.0);
+    let ch = |v: f32| (v * scale).clamp(0.0, 255.0) as u8;
+    [ch(c[0]), ch(c[1]), ch(c[2]), (e + 127.0).clamp(0.0, 255.0) as u8]
+}
+
+
+/// What the shader reads back from an RGBE colour.
+pub fn decode_rgbe(b: [u8; 4]) -> [f32; 3] {
+    let k = 2f32.powf(f32::from(b[3]) / 4.0 - 31.75);
+    [0, 1, 2].map(|i| f32::from(b[i]) / 255.0 * k)
+}
+
+
+/// The game's RGBE packing of a lit colour (`0x14092B010`'s tail): `m` the
+/// largest channel; zeros when `m ≤ 1e-32` (compared as a double);
+/// else from `frexp(m) = f·2^e`, `t = 2^e` and `E = 4e`, then `t ×=
+/// 2^-¼` once and, while `t > m`, again with `E −= 1` (so
+/// `E = ⌊4·log₂ m⌋ + 1` reached by float steps); rgb `trunc(clamp(c·255/2^(E/4), 0, 255))`,
+/// a `trunc(clamp(E + 127, 0, 255))`. The shader reads `rgb/255 ·
+/// 2^(a·63.75/255·… − 31.75)` = `rgb/255 · 2^(E/4)`.
+pub fn encode_rgbe_odst(c: [f32; 3]) -> [u8; 4] {
+    let m = c[0].max(c[1].max(c[2]));
+    if f64::from(m) <= 1e-32 {
+        return [0; 4];
+    }
+    let mut e = 0i32;
+    // frexp: m = f·2^e with f in [0.5, 1).
+    let mut f = f64::from(m);
+    while f >= 1.0 {
+        f *= 0.5;
+        e += 1;
+    }
+    while f < 0.5 {
+        f *= 2.0;
+        e -= 1;
+    }
+    let mut t = if e == 2 { 4.0f32 } else { 2f32.powf(e as f32) };
+    let mut big_e = 4 * e;
+    let step = 0.5f32.powf(0.25);
+    t *= step;
+    while t > m {
+        t *= step;
+        big_e -= 1;
+    }
+    let k = 255.0 / 2f32.powf(big_e as f32 * 0.25);
+    let ch = |v: f32| {
+        let v = (v * k).max(0.0);
+        (if 255.0 > v { v } else { 255.0 }) as i32 as u8
+    };
+    let a = ((big_e + 127) as f32).max(0.0);
+    [ch(c[0]), ch(c[1]), ch(c[2]), (if 255.0 > a { a } else { 255.0 }) as i32 as u8]
+}
+
+
+/// The RGBk colour bytes: `K = floor(clamp(max, 0, 31.75)·8 + 1)/8`; RGB
+/// `c·255/K`, the fourth `K·8`.
+pub fn encode_rgbk_halo4(c: [f32; 3]) -> [u8; 4] {
+    let m = c[0].max(c[1]).max(c[2]).clamp(0.0, 31.75);
+    let k = (m * 8.0 + 1.0).floor() / 8.0;
+    let b = |v: f32| (v * 255.0 / k).clamp(0.0, 255.0) as u8;
+    [b(c[0]), b(c[1]), b(c[2]), (k * 8.0) as u8]
+}
+
+
+/// One colour as MCC's per-vertex buffer stores it, the bytes `R8G8B8A8`
+/// reads (r, g, b, exponent): `real_rgb_color_to_pixel32_RGBE` with
+/// `values_can_be_negative` (Ares `math/color_math.cpp`, `0x1803ECAD0`:
+/// quarter-stop exponents, `r = round(|r| · 127 / 2^(e/4)) · sgn r`, the
+/// exponent `e` stored as `e`), then `pixel32_RGBE_platform_swizzle`'s PC
+/// branch (`0x1803ECFD0`: each signed byte + 127, wrapping). Below
+/// `1e-32` every channel and the exponent are 0 before the swizzle.
+pub fn encode_rgbe_signed_pc(color: [f32; 3]) -> [u8; 4] {
+    let magnitude = color.map(f32::abs);
+    let max_channel = magnitude[0].max(magnitude[1]).max(magnitude[2]);
+    let (rgb, e) = if max_channel <= 1.0e-32 {
+        ([0i8; 3], 0i32 - 127)
+    } else {
+        // `frexp`: max = m · 2^exponent with m in [0.5, 1).
+        let (_, exponent) = frexp(max_channel);
+        let mut multiplier = 2f32.powi(exponent);
+        let mut exponent = exponent << 2;
+        let step = 0.5f32.powf(0.25);
+        while multiplier * step >= max_channel {
+            exponent -= 1;
+            multiplier *= step;
+        }
+        let scale = 127.0 / 2f32.powf(exponent as f32 / 4.0);
+        let channel = |k: usize| {
+            let c = (magnitude[k] * scale).clamp(0.0, 127.0);
+            let sign = if color[k] == 0.0 { 0.0 } else { color[k].signum() };
+            (c * sign + 0.5).floor() as i32 as i8
+        };
+        let e = (exponent as f32 + 127.0).clamp(0.0, 255.0) as i32 - 127;
+        ([channel(0), channel(1), channel(2)], e)
+    };
+    let swizzle = |b: i8| b.wrapping_add(127) as u8;
+    [swizzle(rgb[0]), swizzle(rgb[1]), swizzle(rgb[2]), swizzle(e as u8 as i8)]
+}
+
+
+/// C's `frexp` for a positive finite `x`: `(m, e)` with `x = m · 2^e`,
+/// `m` in `[0.5, 1)`.
+pub fn frexp(x: f32) -> (f32, i32) {
+    let bits = x.to_bits();
+    let biased = ((bits >> 23) & 0xFF) as i32;
+    if biased == 0 {
+        // Subnormal: scale into the normal range first.
+        let (m, e) = frexp(x * 2f32.powi(64));
+        return (m, e - 64);
+    }
+    let m = f32::from_bits((bits & 0x807F_FFFF) | (126 << 23));
+    (m, biased - 126)
+}
+
+
+/// `real_to_half`: binary32 → binary16, rounding to nearest even (NaN keeps
+/// a quiet payload, overflow goes to infinity). Reach's lightmap `hdr scale`
+/// and Halo 4's GPU particle state (HLSL `f32tof16`).
+pub fn f32_to_half(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x7F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if mant != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1F {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = m >> shift;
+        let rem = m & ((1 << shift) - 1);
+        let mid = 1 << (shift - 1);
+        let round = u32::from(rem > mid || (rem == mid && half & 1 == 1));
+        return sign | (half + round) as u16;
+    }
+    let half = ((e as u32) << 10) | (mant >> 13);
+    let rem = mant & 0x1FFF;
+    let round = u32::from(rem > 0x1000 || (rem == 0x1000 && half & 1 == 1));
+    sign | (half + round) as u16
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

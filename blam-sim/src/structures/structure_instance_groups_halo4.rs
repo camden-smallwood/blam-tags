@@ -32,6 +32,7 @@ use blam_tags::math::RealPoint3d;
 use crate::structures::structure_prefabs_halo4::StructurePrefabMerge;
 use crate::structures::structures::{StructureBspModel, first_int};
 use blam_tags::math::real_math::plus as add3;
+use blam_tags::math::real_math::distance;
 
 /// The clusters a group's instances lie in: one bit per cluster below 256
 /// (`MAXIMUM_CLUSTERS_PER_STRUCTURE`).
@@ -120,11 +121,6 @@ fn metric(c: [f32; 3], cr: f32, e: &Entry) -> f32 {
     let (dy, dx, dz) = (c[1] - e.p[1], c[0] - e.p[0], c[2] - e.p[2]);
     let dr = e.radius - cr;
     ((dy * dy + dx * dx) + dz * dz) + (dr * RADIUS_WEIGHT) * dr
-}
-
-fn length(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-    ((dy * dy + dx * dx) + dz * dz).sqrt()
 }
 
 fn xyz(p: RealPoint3d) -> [f32; 3] {
@@ -431,7 +427,7 @@ pub fn group_sphere(members: &[([f32; 3], f32, f32)]) -> ([f32; 3], f32, f32) {
             break;
         }
     }
-    let outside = members.iter().any(|&(mc, mr, _)| length(mc, c) + mr > r * 1.0001);
+    let outside = members.iter().any(|&(mc, mr, _)| distance(mc, c) + mr > r * 1.0001);
     if !outside && let Some(k) = last {
         let (mc, mr, _) = members[k];
         let mut d = [mc[0] - c[0], mc[1] - c[1], mc[2] - c[2]];
@@ -448,8 +444,8 @@ pub fn group_sphere(members: &[([f32; 3], f32, f32)]) -> ([f32; 3], f32, f32) {
                 if q == k {
                     continue;
                 }
-                if mr + 0.001 < length(oc, mc) + or {
-                    let s = (r - length(oc, c)) - or;
+                if mr + 0.001 < distance(oc, mc) + or {
+                    let s = (r - distance(oc, c)) - or;
                     if best_slack > s {
                         best_slack = s;
                         best = Some(q);
@@ -469,7 +465,7 @@ pub fn group_sphere(members: &[([f32; 3], f32, f32)]) -> ([f32; 3], f32, f32) {
         }
     }
     let r = r.max(0.0) + 0.001;
-    let centrifugal = members.iter().fold(0f32, |m, &(mc, _, _)| length(mc, c).max(m));
+    let centrifugal = members.iter().fold(0f32, |m, &(mc, _, _)| distance(mc, c).max(m));
     (c, r, centrifugal)
 }
 

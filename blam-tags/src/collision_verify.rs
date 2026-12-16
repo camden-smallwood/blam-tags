@@ -947,15 +947,7 @@ pub fn bsp3d_depth(nodes: &[i64]) -> usize {
 
 // -------------------------------------------------------------- the test
 
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
+use crate::math::real_math::{cross, dot, minus as sub};
 
 /// Where a ray meets a polygon, if it does.
 ///

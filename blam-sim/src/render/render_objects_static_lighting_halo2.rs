@@ -47,6 +47,7 @@
 //! the over-time interpolation (a level at rest snaps to its first sample).
 
 use std::collections::HashMap;
+use blam_tags::math::color_math::rgb_luminance_halo2;
 
 use blam_tags::tag_files::tag_fields::TagFieldType;
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
@@ -63,8 +64,9 @@ use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapReco
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::{LightmappingPolicy, tag_ref_field};
 use crate::tag_files::{BackendTags, TagRef};
-use blam_tags::math::real_math::length as length3;
-use blam_tags::math::real_math::scaled as scale3;
+use blam_tags::math::real_math::length;
+use blam_tags::math::real_math::scaled;
+use blam_tags::math::real_math::unit_by_reciprocal;
 
 // ---------------------------------------------------------------- the record
 
@@ -277,17 +279,9 @@ pub fn chocolate_mountain_load(p: &BackendTags, level: &Level, warnings: &mut Ve
 
 // ---------------------------------------------------------------- the mapping
 
-fn luminance(c: [f32; 3]) -> f32 {
-    c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11
-}
-
 fn clamp3(c: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> [f32; 3] {
     // `lo <= c ? min(hi, c) : lo`, as the game's per-channel test.
     [0, 1, 2].map(|i| if lo[i] <= c[i] { hi[i].min(c[i]) } else { lo[i] })
-}
-
-fn neg3(v: [f32; 3]) -> [f32; 3] {
-    v.map(|x| -x)
 }
 
 /// `object_lighting_exclude_from_up` (M `0x8FFBF0`): `|z|` is limited to
@@ -320,11 +314,6 @@ pub fn rotate_about_up(v: [f32; 3], angle: f32) -> [f32; 3] {
     [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]]
 }
 
-fn normalize_or_keep(v: [f32; 3]) -> [f32; 3] {
-    let l = length3(v);
-    if l >= 1e-4 { scale3(v, 1.0 / l) } else { v }
-}
-
 /// `object_lighting_from_radiosity` (M `0x8FC300`) for Halo 2 object type
 /// index `type_index` (biped 0 … creature 12). With an element of `global`
 /// for the type, `object_lighting_apply_global_lighting` (M `0x8FCD70`):
@@ -350,8 +339,8 @@ fn normalize_or_keep(v: [f32; 3]) -> [f32; 3] {
 /// scale factors after the decompiled part, 2-h2 §2.4]`. The three colours
 /// end clamped to [0, 1].
 pub fn object_lighting_from_radiosity(r: &Halo2Radiosity, global: Option<&ChocolateMountain>, type_index: u32) -> Halo2RenderLighting {
-    let a = length3(r.incident);
-    let n = normalize_or_keep(r.incident);
+    let a = length(r.incident);
+    let n = unit_by_reciprocal(r.incident);
     let d = r.diffuse;
     let mut out = Halo2RenderLighting::null();
     out.accuracy = a;
@@ -360,37 +349,37 @@ pub fn object_lighting_from_radiosity(r: &Halo2Radiosity, global: Option<&Chocol
         let l = r.lightmap.map(|c| c + e.brightness_offset);
         let primary = clamp3(l, e.primary_min, e.primary_max);
         let dir = exclude_from_up(n, e.primary_exclusion_angle.to_radians());
-        out.primary_direction = neg3(dir);
+        out.primary_direction = dir.map(|x| -x);
         let lm = clamp3(l, e.secondary_min_lightmap, e.secondary_max_lightmap);
         let df = clamp3(d, e.secondary_min_diffuse, e.secondary_max_diffuse);
         let secondary = [0, 1, 2].map(|i| lm[i] * df[i] * a2 + primary[i] * (1.0 - a2));
         out.secondary_direction = rotate_about_up(dir, e.secondary_z_rotation.to_radians());
         let ambient = clamp3(l, e.ambient_min, e.ambient_max);
-        let mut shadow = neg3(n);
+        let mut shadow = n.map(|x| -x);
         if shadow[2] > -0.75 {
             shadow[2] = shadow[2].clamp(-1.0, -0.75);
-            shadow = normalize_or_keep(shadow);
+            shadow = unit_by_reciprocal(shadow);
         }
         out.shadow_direction = shadow;
-        out.shadow_opacity = evaluate(&e.shadow_function, (2.0 * luminance(d)).clamp(0.0, 1.0));
+        out.shadow_opacity = evaluate(&e.shadow_function, (2.0 * rgb_luminance_halo2(d)).clamp(0.0, 1.0));
         let fp = evaluate(&e.primary_function, a);
         let fs = evaluate(&e.secondary_function, a);
-        out.primary_color = scale3(primary, fp);
-        out.secondary_color = scale3(secondary, fs);
-        let fa = evaluate(&e.ambient_function, luminance(l)) * 1.4 * (1.0 - (0.1 * a + 0.6));
-        out.ambient = scale3(ambient, fa);
+        out.primary_color = scaled(primary, fp);
+        out.secondary_color = scaled(secondary, fs);
+        let fa = evaluate(&e.ambient_function, rgb_luminance_halo2(l)) * 1.4 * (1.0 - (0.1 * a + 0.6));
+        out.ambient = scaled(ambient, fa);
     } else {
         let l = r.lightmap;
         let dir = exclude_from_up(n, 15.0);
-        out.primary_direction = neg3(dir);
+        out.primary_direction = dir.map(|x| -x);
         let dd = d.map(|c| c.clamp(0.25, 0.75));
         let lit = [0, 1, 2].map(|i| (2.0 * (2.0 * l[i] * dd[i]).clamp(0.0, 1.0)).max(0.0));
-        out.primary_color = scale3(l, 0.4 + 0.05 * a);
+        out.primary_color = scaled(l, 0.4 + 0.05 * a);
         out.secondary_color = [0, 1, 2].map(|i| (l[i] * (1.0 - a2) + lit[i] * a2) * (0.4 - 0.05 * a));
         out.secondary_direction = rotate_about_up(dir, 5.0f32.to_radians());
         let k = if type_index <= 2 { 1.18 } else { 0.75 };
-        out.ambient = scale3(l, (1.0 - (0.1 * a + 0.6)) * (0.7 + (k - 0.7) * luminance(l)));
-        out.shadow_direction = normalize_or_keep([-n[0], -n[1], -2.0 * n[2]]);
+        out.ambient = scaled(l, (1.0 - (0.1 * a + 0.6)) * (0.7 + (k - 0.7) * rgb_luminance_halo2(l)));
+        out.shadow_direction = unit_by_reciprocal([-n[0], -n[1], -2.0 * n[2]]);
         out.shadow_opacity = 1.0;
     }
     out.primary_color = out.primary_color.map(|c| c.clamp(0.0, 1.0));

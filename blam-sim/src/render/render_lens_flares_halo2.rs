@@ -52,6 +52,7 @@ use crate::tag_files::{BackendTags, TagRef};
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
 use blam_tags::math::real_math::minus as sub;
+use blam_tags::math::real_math::unit_unless_tiny;
 
 /// `k_maximum_lens_flares_per_sky`.
 pub const MAXIMUM_LENS_FLARES_PER_SKY: usize = 64;
@@ -739,11 +740,6 @@ impl SunGlowSquare {
     }
 }
 
-fn unit(v: [f32; 3]) -> [f32; 3] {
-    let length = blam_tags::math::real_math::dot(v, v).sqrt();
-    if (length - 0.0).abs() < 0.0001 { v } else { v.map(|c| c / length) }
-}
-
 /// `sub_442A20`: the fixed 35° (`qword_BB2F40`) worked through the 4:3 and
 /// 0.85 conversions, a full angle.
 fn reference_angle() -> f32 {
@@ -759,7 +755,7 @@ pub fn sun_glow_fade(view: &crate::render::render_view::View, to_sun: [f32; 3]) 
     let four_thirds = 4.0f32 / 3.0;
     let [w, h] = view.size.map(|side| side.max(1) as f32);
     let aspect = w / h;
-    let cosine = blam_tags::math::real_math::dot(unit(to_sun), unit(view.forward)).clamp(-1.0, 1.0);
+    let cosine = blam_tags::math::real_math::dot(unit_unless_tiny(to_sun), unit_unless_tiny(view.forward)).clamp(-1.0, 1.0);
     let angle = cosine.acos();
     let half_v = (1.0 / view.projection[1][1].abs().max(1e-6)).atan();
     let half_h = (half_v.tan() * aspect).atan();
@@ -777,8 +773,8 @@ pub fn sun_glow_fade(view: &crate::render::render_view::View, to_sun: [f32; 3]) 
 /// The square of a sun in direction `to_sun` from `view`'s eye, the far
 /// plane `z_far` away; `None` where the game draws none.
 pub fn sun_glow_square(view: &crate::render::render_view::View, to_sun: [f32; 3], z_far: f32) -> Option<SunGlowSquare> {
-    let d = unit(to_sun);
-    let along = blam_tags::math::real_math::dot(d, unit(view.forward));
+    let d = unit_unless_tiny(to_sun);
+    let along = blam_tags::math::real_math::dot(d, unit_unless_tiny(view.forward));
     if along <= 0.0 {
         return None;
     }

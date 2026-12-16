@@ -358,6 +358,7 @@ pub fn read_pose_solvers(
 
 #[cfg(test)]
 mod tests {
+    use blam_tags::math::real_math::distance;
     use crate::animations::animation_ik::solve::*;
     use blam_tags::math::RealQuaternion;
 
@@ -388,11 +389,6 @@ mod tests {
 
     fn at(place: [f32; 3]) -> Matrix4 {
         matrix_of([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], place)
-    }
-
-    fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-        let gap = minus(a, b);
-        dot(gap, gap).sqrt()
     }
 
     /// A root, a shoulder, an upper arm and forearm of 1 each along x, a

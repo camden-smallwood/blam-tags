@@ -1755,9 +1755,9 @@ mod tests {
             }
             interpolated_position(&copy)
         };
-        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        use blam_tags::math::real_math::minus as sub;
+        use blam_tags::math::real_math::cross;
+        use blam_tags::math::real_math::dot;
         let base = cross(sub(at(CORNER_BC[1]), at(CORNER_BC[0])), sub(at(CORNER_BC[2]), at(CORNER_BC[0])));
         for triangle in indices.chunks(3) {
             let p: Vec<[f32; 3]> = triangle.iter().map(|&i| at(vertices[usize::from(i)])).collect();

@@ -8,6 +8,7 @@
 //! 0x1408C9E60, which agree.
 
 use super::{BakedMaterial, MaterialFunctionParameter, MaterialFunctionType, MaterialOutputModifier, MaterialParameterType};
+use crate::math::color_math::color_degamma;
 use crate::tag_function::FunctionType;
 
 /// What a material's functions read: the drawn object's function values by
@@ -86,11 +87,6 @@ fn evaluate(function: &MaterialFunctionParameter, context: &impl FunctionContext
         }
     }
     Some((value, range, scale, offset))
-}
-
-/// `color_degamma` (MCC `sub_14041A4E0`): clamped to 0..1, then x^2.2.
-pub fn color_degamma(value: f32) -> f32 {
-    value.clamp(0.0, 1.0).powf(2.2)
 }
 
 /// A color function's three lanes, red, green and blue, each through

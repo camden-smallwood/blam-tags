@@ -44,10 +44,7 @@ use blam_tags::TagStruct;
 use blam_tags::tag_files::tag_fields::TagFieldType;
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
 
-use crate::geometry::geometry_sampling::{
-    LevelSampling, SampleOutcome, Sh9Light, default_sky_lightprobe, geometry_test_flags, level_airprobes, object_struct, read_tag, sample,
-    sample_air_probes,
-};
+use crate::geometry::geometry_sampling::{LevelSampling, SampleOutcome, Sh9Light, default_sky_lightprobe, geometry_test_flags, level_airprobes, object_struct, read_tag, sample, sample_air_probes};
 use crate::objects::object_placement::{CreatedObject, ObjectKinds, ObjectType};
 use crate::physics::collisions::{LeafLocator, ObjectColliders, ObjectHit};
 use crate::scenario::scenario::{Placement, PlacementSource};
@@ -57,7 +54,7 @@ use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use blam_tags::math::real_math::scaled as scale;
+use blam_tags::math::real_math::scaled;
 
 /// What an object's definition says about its lighting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -281,23 +278,23 @@ enum DistantResult {
 /// flag).
 fn ray_set(kind: ObjectType, dead: bool, up: [f32; 3], flying: bool, sideways: bool, radius: f32, big_vehicle_center: bool) -> Vec<([f32; 3], [f32; 3])> {
     if sideways {
-        return RAYCAST_SIDEWAYS.iter().map(|v| (scale(*v, -0.001), *v)).collect();
+        return RAYCAST_SIDEWAYS.iter().map(|v| (scaled(*v, -0.001), *v)).collect();
     }
     let r = radius.max(0.05);
     let big_r = r.max(0.4);
     let (down, z) = ([0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
-    let neg_up = scale(up, -1.0);
+    let neg_up = scaled(up, -1.0);
     if flying {
-        vec![([0.0; 3], scale(down, big_r * 2.0)), ([0.0; 3], scale(z, big_r * 2.0))]
+        vec![([0.0; 3], scaled(down, big_r * 2.0)), ([0.0; 3], scaled(z, big_r * 2.0))]
     } else if kind == ObjectType::Biped && dead {
-        let v1 = scale(neg_up, big_r * 3.0);
-        vec![(scale(z, r), scale(down, big_r * 10.0)), (scale(v1, -0.01), v1), (scale(up, r), scale(neg_up, big_r * 4.0))]
+        let v1 = scaled(neg_up, big_r * 3.0);
+        vec![(scaled(z, r), scaled(down, big_r * 10.0)), (scaled(v1, -0.01), v1), (scaled(up, r), scaled(neg_up, big_r * 4.0))]
     } else if matches!(kind, ObjectType::Scenery | ObjectType::Biped) {
-        let v0 = scale(neg_up, big_r * 3.0);
-        vec![(scale(v0, -0.01), v0), (scale(up, r), scale(neg_up, big_r * 4.0)), (scale(z, r), scale(down, big_r * 10.0))]
+        let v0 = scaled(neg_up, big_r * 3.0);
+        vec![(scaled(v0, -0.01), v0), (scaled(up, r), scaled(neg_up, big_r * 4.0)), (scaled(z, r), scaled(down, big_r * 10.0))]
     } else {
         let lift = if kind == ObjectType::Vehicle && r > 2.0 && big_vehicle_center { r * 0.1 } else { r };
-        vec![(scale(z, lift), scale(down, big_r * 10.0))]
+        vec![(scaled(z, lift), scaled(down, big_r * 10.0))]
     }
 }
 

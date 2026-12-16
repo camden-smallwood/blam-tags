@@ -903,7 +903,7 @@ mod tests_level {
     #[test]
     fn the_centre_ray_is_forward_and_the_edge_leans_by_the_half_angle() {
         let camera = FlyingCamera { position: engine_point([1.0, 2.0, 3.0]), yaw: 0.8, pitch: -0.3, fov_y: 1.0, speed: 1.0 };
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        use blam_tags::math::real_math::dot;
         let size = [300, 200];
         let (origin, dir) = camera_ray(&camera, size, [0.0, 0.0]);
         assert_eq!(origin, [1.0, 2.0, 3.0]);

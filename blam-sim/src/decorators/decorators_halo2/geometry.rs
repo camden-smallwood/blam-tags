@@ -20,6 +20,7 @@ use crate::decorators::decorator_set_model::{PERMUTATION, type_name};
 use crate::models::render_models_dx9::DecoratorStreamVertex;
 use crate::decorators::decorator_tag_definitions_halo2::{ClassKind, Halo2Set, Permutation, Plate, Sprite, WHOLE_IMAGE};
 use super::placement::Record;
+use blam_tags::math::real_math::nonzero_unit;
 
 /// Shader references' group.
 const SHADER_GROUP: [u8; 4] = *b"shad";
@@ -305,7 +306,7 @@ fn model(
     let scale = record.scale(permutation.scale);
     let (sin, cos) = record.yaw().sin_cos();
     let [forward, left, up] = if permutation.align_to_normal {
-        let up = normalized(record.normal());
+        let up = nonzero_unit(record.normal()).unwrap_or([0.0, 0.0, 1.0]);
         let along = perpendicular(up);
         let across = cross(up, along);
         let forward = std::array::from_fn(|axis| across[axis] * sin + along[axis] * cos);
@@ -394,11 +395,11 @@ fn quad(
     let [left, right, top, bottom] = sprite.bounds;
     let origin = record.position();
     let axis = if permutation.align_to_normal {
-        normalized(record.normal())
+        nonzero_unit(record.normal()).unwrap_or([0.0, 0.0, 1.0])
     } else {
         [0.0, 0.0, 1.0]
     };
-    let side = normalized(cross(axis, EYE_FORWARD));
+    let side = nonzero_unit(cross(axis, EYE_FORWARD)).unwrap_or([0.0, 0.0, 1.0]);
     let (sin, cos) = record.yaw().sin_cos();
     let planes: &[[[f32; 3]; 2]] = match kind {
         ClassKind::ScreenFacingQuad => &[[EYE_RIGHT.map(|value| -value), EYE_UP]],
@@ -495,11 +496,3 @@ fn decal(
     }
 }
 
-fn normalized(vector: [f32; 3]) -> [f32; 3] {
-    let length = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if length > 0.0 {
-        vector.map(|value| value / length)
-    } else {
-        [0.0, 0.0, 1.0]
-    }
-}

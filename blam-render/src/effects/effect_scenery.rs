@@ -1678,7 +1678,7 @@ mod tests {
             let layout = volume.at.layout(volume.values.as_deref(), None, &local, STILL_TIME, 0.0).expect("the volume draws");
             normalize(transform_vector(&volume.to_world, layout.direction))
         };
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        use blam_tags::math::real_math::dot;
         let loaded = loader.definition(path, "effect_scenery").expect("av_mancannon loads");
         let parts = loader.effect_parts(&level, STILL_TIME);
         let mut cannons = 0;

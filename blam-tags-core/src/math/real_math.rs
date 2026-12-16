@@ -575,6 +575,82 @@ pub fn unit_or_up(a: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// [`checked_unit`], or as it is (a NaN length too).
+pub fn checked_unit_or_unchanged(a: [f32; 3]) -> [f32; 3] {
+    checked_unit(a).unwrap_or(a)
+}
+
+/// As it is under a length of 1e-4, else divided by its length; a NaN
+/// length divides. Halo CE's flares and Halo 2's lens flares.
+pub fn unit_unless_tiny(a: [f32; 3]) -> [f32; 3] {
+    let length = length(a);
+    if length < 0.0001 {
+        a
+    } else {
+        a.map(|axis| axis / length)
+    }
+}
+
+/// `normalize3d`: times the reciprocal of its length, or as it is under a
+/// length of 1e-4 (a NaN length multiplies), and the length. Halo CE's
+/// decals; Reach's decorator bake (Sapien `0x140093E80`) keeps the vector.
+pub fn normalize3d(a: [f32; 3]) -> ([f32; 3], f32) {
+    let length = length(a);
+    if length < 0.0001 {
+        (a, length)
+    } else {
+        (scaled(a, 1.0 / length), length)
+    }
+}
+
+/// Divided by its length, or `[1, 0]` under a length of 1e-4 (a NaN length
+/// divides). Halo CE's screen fog.
+pub fn unit2_or_x(a: [f32; 2]) -> [f32; 2] {
+    let length = (a[0] * a[0] + a[1] * a[1]).sqrt();
+    if length < 0.0001 {
+        [1.0, 0.0]
+    } else {
+        [a[0] / length, a[1] / length]
+    }
+}
+
+/// Times the reciprocal of its length above 1e-12, or as it is (a NaN
+/// length too). The sound scenery's and light placement's directions.
+pub fn unit_by_reciprocal_over_pico(a: [f32; 3]) -> [f32; 3] {
+    let length = length(a);
+    if length > 1e-12 {
+        scaled(a, 1.0 / length)
+    } else {
+        a
+    }
+}
+
+/// How far `a` is from `b`: the length of `a − b`.
+pub fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    length(minus(a, b))
+}
+
+/// The square of how far `a` is from `b`.
+pub fn distance_squared(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let between = minus(a, b);
+    dot(between, between)
+}
+
+/// `a + b·k`.
+pub fn plus_scaled(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
+    std::array::from_fn(|axis| a[axis] + b[axis] * k)
+}
+
+/// `v` turned by the quaternion `q` (`[i, j, k, w]`): with `u` its vector
+/// part and `t = 2(u × v)`, `v + w·t + u × t`, summed left to right. Halo 4's
+/// decorator placements and Havok's shapes.
+pub fn quaternion_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let u = [q[0], q[1], q[2]];
+    let t = cross(u, v).map(|x| 2.0 * x);
+    let c = cross(u, t);
+    [v[0] + q[3] * t[0] + c[0], v[1] + q[3] * t[1] + c[1], v[2] + q[3] * t[2] + c[2]]
+}
+
 /// `perpendicular3d`: a vector square to `a`, from its two largest parts.
 /// Halo 2's, ties included (halo2_tag_test `sub_41E220`, which its decal
 /// and decorator model builders call), and Halo 3's, ties included (MCC
@@ -641,6 +717,23 @@ pub fn rotate_about_scaled_last(
     })
 }
 
+/// `vector` through `matrix4x3_rotation_from_axis_and_angle` (Ares
+/// `math/matrix_math.cpp:140`): the turn about the unit `axis` built as a
+/// matrix first, then applied. Halo CE's and Halo 3's decals.
+pub fn rotate_about_by_matrix(
+    vector: [f32; 3],
+    axis: [f32; 3],
+    sine: f32,
+    cosine: f32,
+) -> [f32; 3] {
+    let (x, y, z) = (axis[0], axis[1], axis[2]);
+    let c1 = 1.0 - cosine;
+    let forward = [x * x + cosine * (1.0 - x * x), x * y * c1 + sine * z, z * x * c1 - sine * y];
+    let left = [x * y * c1 - sine * z, y * y + cosine * (1.0 - y * y), y * z * c1 + sine * x];
+    let up = [z * x * c1 + sine * y, y * z * c1 - sine * x, z * z + cosine * (1.0 - z * z)];
+    [0, 1, 2].map(|k| vector[0] * forward[k] + vector[1] * left[k] + vector[2] * up[k])
+}
+
 /// The axes of no turn, as rows.
 pub const IDENTITY3: [[f32; 3]; 3] =
     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -649,6 +742,67 @@ pub const IDENTITY3: [[f32; 3]; 3] =
 /// left to right.
 pub fn basis_apply(axes: &[[f32; 3]; 3], [x, y, z]: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|axis| axes[0][axis] * x + axes[1][axis] * y + axes[2][axis] * z)
+}
+
+/// Divided by its length when that is over `floor`, else none (NaN
+/// included). With 1e-6: the AI debug draw's facings, and with
+/// `.unwrap_or` straight up Campaign Evolved's Unreal vertex normals.
+pub fn unit_above(a: [f32; 3], floor: f32) -> Option<[f32; 3]> {
+    let length = length(a);
+    (length > floor).then(|| a.map(|axis| axis / length))
+}
+
+/// Divided by its length when that is over `floor`, else as it is (NaN
+/// included): [`unit_above`] keeping a short vector. Reach's screen-space
+/// light frames (1e-6).
+pub fn unit_above_or_unchanged(a: [f32; 3], floor: f32) -> [f32; 3] {
+    unit_above(a, floor).unwrap_or(a)
+}
+
+/// Times the reciprocal of its length when that is over `floor`, else none
+/// (NaN included): [`unit_above`] with a multiply in place of the divide,
+/// which can round differently. The debug glyphs (1e-6) and the editor's
+/// gizmo (1e-8).
+pub fn unit_by_reciprocal_above(a: [f32; 3], floor: f32) -> Option<[f32; 3]> {
+    let length = length(a);
+    (length > floor).then(|| scaled(a, 1.0 / length))
+}
+
+/// Divided by its length, with no guard: a zero vector gives NaN. Halo 2's
+/// water reflection frame and sky-flare rays.
+pub fn unit_unchecked(a: [f32; 3]) -> [f32; 3] {
+    let length = length(a);
+    a.map(|axis| axis / length)
+}
+
+/// `a + (b − a)·t` on each axis: [`lerp`] for points. The player view
+/// tests' blends across a planar quad.
+pub fn lerp_points(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|axis| lerp(a[axis], b[axis], t))
+}
+
+/// Divided by its length, or by `floor` when that is shorter: [`clamped_unit`]
+/// with another floor (a NaN length divides by `floor`). The viewport's
+/// camera axes (`f32::MIN_POSITIVE`).
+pub fn clamped_unit_at(a: [f32; 3], floor: f32) -> [f32; 3] {
+    let length = length(a).max(floor);
+    a.map(|axis| axis / length)
+}
+
+impl RealVector3d {
+    /// Divided by its length above 1e-20, else zero: tool's tangent frames.
+    /// Not [`RealVector3d::normalized`], whose floor is 1e-12: a tangent
+    /// between the two is real (an H3EK digest found 21 render imports,
+    /// `hev_door` and `pelican` among them, whose output changed when the
+    /// floor rose and those vertices fell back to the arbitrary basis).
+    pub fn unit_or_zero(self) -> Self {
+        let l = self.length();
+        if l > 1e-20 {
+            RealVector3d { i: self.i / l, j: self.j / l, k: self.k / l }
+        } else {
+            RealVector3d::ZERO
+        }
+    }
 }
 
 //================================================================================

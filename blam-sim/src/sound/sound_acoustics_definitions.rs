@@ -12,7 +12,8 @@ use blam_tags::game::GameId;
 
 use blam_tags::math::real_math::{cross, dot, minus as sub, plus as add, scaled as scale};
 use blam_tags::math::matrix_math::euler_basis;
-use crate::scenario::scenario_lights::{elements_of, normalize};
+use crate::scenario::scenario_lights::elements_of;
+use blam_tags::math::real_math::unit_by_reciprocal_over_pico as normalize;
 use crate::scenario::scenario_resources::resource_references;
 use crate::scenario::scenario_subjects::{SubjectBlockId, SubjectElement, SubjectOrientation, SubjectRef, SubjectShape};
 use crate::scenario::scenario_zone_state::Level;

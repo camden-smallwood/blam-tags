@@ -27,7 +27,7 @@ use blam_tags::math::real_math::Aabb;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
-use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::real_math::unit_or_unchanged;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
 use crate::render::render_mesh::VertexFormat;
@@ -221,7 +221,7 @@ pub fn halo3_relative_turn(last_forward: [f32; 3], last_up: [f32; 3], forward: [
     let relative = |v: [f32; 3]| [dot(last_forward, v), dot(last_left, v), dot(last_up, v)];
     let (f, u) = (relative(forward), relative(up));
     let left = cross(u, f);
-    let q = blam_sim::sky_atm::patchy_fog_halo4::matrix3x3_rotation_to_quaternion([f, left, u]);
+    let q = blam_tags::math::matrix_math::matrix3x3_rotation_to_quaternion([f, left, u]);
     halo3_quaternion_to_euler(q)
 }
 
@@ -243,7 +243,7 @@ impl PatchyFogState {
     pub fn advance(&mut self, view: &View, wind: [f32; 3], spacing: f32, dt: f32) {
         let spacing = spacing.max(1e-3);
         let forward = view.forward;
-        let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+        let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
         let up = cross(right, forward);
         let (movement, turn) = match self.last {
             Some((eye, last_forward, last_up)) => (std::array::from_fn(|k| view.position[k] - eye[k]), halo3_relative_turn(last_forward, last_up, forward, up)),
@@ -372,7 +372,7 @@ pub fn patchy_fog_layout() -> VertexLayout {
 /// `eye + forward × sort distance`.
 pub fn patchy_fog_quad(view: &View, sort_distance: f32) -> MeshDesc {
     let forward = view.forward;
-    let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+    let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
     let up = cross(right, forward);
     let p = &view.projection;
     let (tx, ty) = (1.0 / p[0][0], 1.0 / p[1][1]);
@@ -406,7 +406,7 @@ pub fn patchy_fog_quad(view: &View, sort_distance: f32) -> MeshDesc {
 /// construction): `eye + forward + right · x · tan_x + up · y · tan_y`.
 pub fn patchy_fog_frame(view: &View) -> blam_sim::render::render_view::Mat4 {
     let forward = view.forward;
-    let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+    let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
     let up = cross(right, forward);
     let p = &view.projection;
     let (tx, ty) = (1.0 / p[0][0], 1.0 / p[1][1]);

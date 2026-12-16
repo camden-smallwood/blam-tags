@@ -300,12 +300,9 @@ pub fn sky_transform(scale: f32, rotation: f32, movement: f32, camera: [f32; 3])
 /// The view's right, up and back (toward the viewer) axes in the world.
 pub fn view_axes(view: &View) -> ([f32; 3], [f32; 3], [f32; 3]) {
     let f = view.forward;
-    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let normalize = |v: [f32; 3]| {
-        let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if length > 1e-6 { v.map(|c| c / length) } else { [0.0, -1.0, 0.0] }
-    };
-    let right = normalize(cross(f, [0.0, 0.0, 1.0]));
+    use blam_tags::math::real_math::cross;
+    use blam_tags::math::real_math::unit_above;
+    let right = unit_above(cross(f, [0.0, 0.0, 1.0]), 1e-6).unwrap_or([0.0, -1.0, 0.0]);
     let up = cross(right, f);
     (right, up, f.map(|c| -c))
 }

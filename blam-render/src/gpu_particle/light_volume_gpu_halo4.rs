@@ -12,7 +12,8 @@ use blam_sim::objects::object_functions::FunctionValues;
 use blam_sim::render::render_view::ViewFrame;
 use blam_tags::TagStruct;
 
-use crate::gpu_particle::common_gpu::{f32_to_f16, pack_argb8};
+use blam_tags::math::floating_point_tools::f32_to_half;
+use crate::gpu_particle::common_gpu::pack_argb8;
 use crate::render_methods::render_method_submit_halo4::H4EffectMaterial;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_effect_material;
 
@@ -69,7 +70,7 @@ pub trait H4LightVolume {
 /// thickness and intensity as halves, the colour as ARGB8, the pad 0.
 pub fn pack_profile_state(state: &H4ProfileState) -> [u32; 8] {
     let [x, y, z] = state.position.map(f32::to_bits);
-    let misc = f32_to_f16(state.thickness) | (f32_to_f16(state.intensity) << 16);
+    let misc = u32::from(f32_to_half(state.thickness)) | (u32::from(f32_to_half(state.intensity)) << 16);
     [
         x,
         y,

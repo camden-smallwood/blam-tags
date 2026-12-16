@@ -29,7 +29,7 @@
 //! in-place write.
 
 use super::editor::color_slots;
-use super::tables::{lut, PERIODIC_SLIDE, PERIODIC_SLIDE_VARIABLE_PERIOD};
+use super::tables::{lut, LUT_LEN, PERIODIC_BASE, PERIODIC_ROWS, PERIODIC_SLIDE, PERIODIC_SLIDE_VARIABLE_PERIOD, TRANSITION_ROWS};
 use super::{ColorGraphType, FunctionType};
 
 /// Size of the fixed header + union that precedes the graph data.
@@ -51,10 +51,6 @@ const DEFAULT_POINT_COUNT: [usize; 11] = [0, 0, 0, 0, 2, 4, 16, 4, 16, 0, 4];
 
 
 const EPSILON: f32 = 0.000_1;
-const LUT_LEN: usize = 1024;
-const TRANSITION_ROWS: usize = 7;
-const PERIODIC_BASE: usize = TRANSITION_ROWS * LUT_LEN;
-const PERIODIC_ROWS: usize = 11;
 
 /// Every function type, in Guerilla's picker order (the MCC tool's string list
 /// @0x101A4F0 names them in type order).
