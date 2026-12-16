@@ -2,6 +2,7 @@
 //! sheets' constants are `render_patchy_fog.cpp:294-412`'s).
 
 use crate::render::render_transparents::TRANSPARENT_ENTRY;
+use blam_sim::sky_atm::patchy_fog_halo4::{sheet_attribute, step_first_sheet};
 use crate::render::render::ExplicitMaterial;
 use crate::render::render::Layer;
 use crate::render::render::LayerMaterials;
@@ -178,7 +179,8 @@ impl PatchyFogWeighted {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatchyFogState {
     pub distance_to_first_sheet: f32,
-    pub starting_sheet: u32,
+    /// Signed, as the game keeps it (a net retreat past 0 goes negative).
+    pub starting_sheet: i32,
     pub roll: f32,
     pub lateral: [f32; 100],
     pub vertical: [f32; 100],
@@ -229,8 +231,10 @@ impl PatchyFogState {
     /// One frame of `dt` seconds (D.5.3, `render_patchy_fog.cpp`): the eye's
     /// movement less the wind's drift, split along the view; the first
     /// sheet moves by the forward part and is kept within one sheet
-    /// spacing of the near plane, whole sheets stepping the attribute index
-    /// (mod 100); each sheet's noise offset moves by the sideways and
+    /// spacing of the near plane, the whole sheets it moves by stepping the
+    /// attribute index at once with the game's signed `% 100`
+    /// ([`step_first_sheet`], halo3.dll `0x18029D34E`, `ida_q_halo3_odst.md`:
+    /// after a retreat past sheet 0 the draw reads attribute 95, not 99); each sheet's noise offset moves by the sideways and
     /// upward parts over the spacing, and by the camera's turn since the
     /// last frame (`d_theta = −yaw`, `d_phi = −roll`, whole: Halo 3 and
     /// ODST (`atlas_tag_test` `0x14095C870`) damp nothing, unlike Reach and
@@ -256,18 +260,11 @@ impl PatchyFogState {
         let (forward_motion, upward_motion, rightward_motion) = (dot(net, forward), dot(net, up), dot(net, right));
         self.distance_to_first_sheet -= forward_motion;
         let near = PATCHY_FOG_NEAR;
-        while self.distance_to_first_sheet < near {
-            self.distance_to_first_sheet += spacing;
-            self.starting_sheet = (self.starting_sheet + 1) % 100;
-        }
-        while self.distance_to_first_sheet > near + spacing {
-            self.distance_to_first_sheet -= spacing;
-            self.starting_sheet = (self.starting_sheet + 99) % 100;
-        }
+        step_first_sheet(&mut self.distance_to_first_sheet, &mut self.starting_sheet, near, spacing);
         let (c, s) = (self.roll.cos(), self.roll.sin());
         let basis = [c, s, -s, c];
         for i in 0..8 {
-            let attr = ((self.starting_sheet + i) % 100) as usize;
+            let attr = sheet_attribute(self.starting_sheet, i) as usize;
             let scale = (self.distance_to_first_sheet + i as f32 * spacing) / spacing;
             self.lateral[attr] += (rightward_motion / spacing) * basis[0] + (upward_motion / spacing) * basis[2];
             self.vertical[attr] += (rightward_motion / spacing) * basis[1] + (upward_motion / spacing) * basis[3];
@@ -341,7 +338,7 @@ pub fn patchy_fog_constants(
     let p = &view.projection;
     let (half_fov_x, half_fov_y) = ((1.0 / p[0][0]).atan(), (1.0 / p[1][1]).atan());
     for i in 0..8u32 {
-        let attr = ((state.starting_sheet + i) % 100) as usize;
+        let attr = sheet_attribute(state.starting_sheet, i) as usize;
         let scale = depth(i) / s;
         let t = (attr * 77) % 100;
         let hash = [(t % 10) as f32 / 10.0, (t / 10) as f32 / 10.0];

@@ -85,6 +85,32 @@ pub const FOG_SHEET_OFFSET_STEPS: u32 = 10;
 /// Sheets drawn (`render_patchy_fog`: `num_of_sheets_to_draw` 8).
 pub const SHEETS: usize = 8;
 
+/// `c_patchy_fog::evaluate_shader_constants`' sheet step, the same in Halo 3
+/// (halo3.dll `0x18029D34E..0x18029D3D1`, `ida_q_halo3_odst.md` "stand-in
+/// generators"), Reach and Halo 4: the first sheet's distance is kept
+/// within one `spacing` past `near`, the whole sheets it moves by taken at
+/// once (`ceil` forward, `floor` back) and the starting attribute stepped
+/// by `(int)(count + 1e-6)` with a **signed** `% 100`, so a net retreat past
+/// 0 leaves it negative. The draw reads `(start + i)` as an unsigned `% 100`
+/// ([`sheet_attribute`]).
+pub fn step_first_sheet(distance_to_first_sheet: &mut f32, starting_sheet: &mut i32, near: f32, spacing: f32) {
+    if *distance_to_first_sheet < near {
+        let advance = ((near - *distance_to_first_sheet) / spacing).ceil();
+        *distance_to_first_sheet += advance * spacing;
+        *starting_sheet = starting_sheet.wrapping_add((advance + 1e-6) as i32) % FOG_SHEET_TYPES as i32;
+    } else if *distance_to_first_sheet > spacing + near {
+        let retreat = ((*distance_to_first_sheet - near) / spacing).floor();
+        *distance_to_first_sheet -= retreat * spacing;
+        *starting_sheet = starting_sheet.wrapping_sub((retreat + 1e-6) as i32) % FOG_SHEET_TYPES as i32;
+    }
+}
+
+/// Sheet `index`'s attribute: `(start + index)` as an unsigned `% 100`
+/// (2³² mod 100 is 96, so a start of −1 reads attribute 95 at sheet 0).
+pub fn sheet_attribute(starting_sheet: i32, index: u32) -> u32 {
+    (starting_sheet.wrapping_add(index as i32) as u32) % FOG_SHEET_TYPES
+}
+
 /// The motion scales of `evaluate_shader_constants` (X `0x86E99CD8…`).
 const FORWARD_SCALE: f32 = 1.0;
 const UP_SCALE: f32 = 0.85;
@@ -617,17 +643,7 @@ impl Halo4PatchyFogState {
         self.distance_to_first_sheet -= forward_motion;
         let total_depth = dist * n as f32;
         let near = view.near;
-        if self.distance_to_first_sheet >= near {
-            if self.distance_to_first_sheet > dist + near {
-                let retreat = ((self.distance_to_first_sheet - near) / dist).floor();
-                self.distance_to_first_sheet -= retreat * dist;
-                self.starting_sheet_attribute = (self.starting_sheet_attribute - (retreat + 1e-6) as i32) % FOG_SHEET_TYPES as i32;
-            }
-        } else {
-            let advance = ((near - self.distance_to_first_sheet) / dist).ceil();
-            self.distance_to_first_sheet += advance * dist;
-            self.starting_sheet_attribute = (self.starting_sheet_attribute + (advance + 1e-6) as i32) % FOG_SHEET_TYPES as i32;
-        }
+        step_first_sheet(&mut self.distance_to_first_sheet, &mut self.starting_sheet_attribute, near, dist);
         let first = if self.closest_fog_z > self.distance_to_first_sheet { ((self.closest_fog_z - self.distance_to_first_sheet) / dist).ceil() as i32 } else { 0 };
         let fade_z = near.max(self.closest_fog_z);
         let nearest = ((self.distance_to_first_sheet + first as f32 * dist - fade_z) / dist).min(1.0);
@@ -658,7 +674,7 @@ impl Halo4PatchyFogState {
         let k_repeat = (1.0 / p.inverse_repeat) / std::f32::consts::TAU;
         for j in 0..n {
             let sheet = first + j as i32;
-            let attribute = (self.starting_sheet_attribute.wrapping_add(sheet) as u32) % FOG_SHEET_TYPES;
+            let attribute = sheet_attribute(self.starting_sheet_attribute, sheet as u32);
             let offset = sheet_offset(attribute);
             let sheet_distance = self.distance_to_first_sheet + sheet as f32 * dist;
             let scale = sheet_distance / dist;
@@ -750,6 +766,26 @@ pub fn camera_inside(eye: [f32; 3], near: f32, sphere: &crate::math::bounds::Bou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The game's sheet step (halo3.dll `0x18029D34E`, `ida_q_halo3_odst.md`):
+    /// a retreat of one sheet from attribute 0 leaves −1, which the draw
+    /// reads as attribute 95 (not 99: 2³² mod 100 is 96); whole sheets move
+    /// at once; a distance within one spacing past near steps nothing (the
+    /// control).
+    #[test]
+    fn the_sheet_step_keeps_the_games_signed_index() {
+        let (mut distance, mut start) = (6.0, 0);
+        step_first_sheet(&mut distance, &mut start, 1.0, 4.0);
+        assert_eq!((distance, start), (2.0, -1));
+        assert_eq!(sheet_attribute(start, 0), 95);
+        assert_eq!(sheet_attribute(start, 1), 0);
+        let (mut distance, mut start) = (-7.5, 98);
+        step_first_sheet(&mut distance, &mut start, 1.0, 4.0);
+        assert_eq!((distance, start), (4.5, 1), "three sheets forward at once, wrapping");
+        let (mut distance, mut start) = (3.0, 7);
+        step_first_sheet(&mut distance, &mut start, 1.0, 4.0);
+        assert_eq!((distance, start), (3.0, 7));
+    }
 
     fn params() -> Halo4PatchyParameters {
         Halo4PatchyParameters {

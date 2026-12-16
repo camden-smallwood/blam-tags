@@ -422,15 +422,7 @@ pub fn patchy_constants(inputs: &PatchyInputs, camera: &PatchyCamera, history: &
     let upward_motion = dot(net, camera.up) * UPWARD_DAMPING;
     let rightward_motion = dot(net, right) * RIGHTWARD_DAMPING;
     history.distance_to_first_sheet -= forward_motion;
-    if history.distance_to_first_sheet < near {
-        let advance = ((near - history.distance_to_first_sheet) / spacing).ceil();
-        history.distance_to_first_sheet += advance * spacing;
-        history.starting_sheet = history.starting_sheet.wrapping_add((advance + 0.000_001) as i32) % SHEET_TYPES as i32;
-    } else if history.distance_to_first_sheet > spacing + near {
-        let retreat = ((history.distance_to_first_sheet - near) / spacing).floor();
-        history.distance_to_first_sheet -= retreat * spacing;
-        history.starting_sheet = history.starting_sheet.wrapping_sub((retreat + 0.000_001) as i32) % SHEET_TYPES as i32;
-    }
+    blam_sim::sky_atm::patchy_fog_halo4::step_first_sheet(&mut history.distance_to_first_sheet, &mut history.starting_sheet, near, spacing);
     let first = if history.closest_fog_z > history.distance_to_first_sheet { ((history.closest_fog_z - history.distance_to_first_sheet) / spacing).ceil() as u32 } else { 0 };
     let fade_z = near.max(history.closest_fog_z);
     let nearest = ((history.distance_to_first_sheet + first as f32 * spacing - fade_z) / spacing).min(1.0);
@@ -452,7 +444,7 @@ pub fn patchy_constants(inputs: &PatchyInputs, camera: &PatchyCamera, history: &
     let periodicity = inputs.repeat / std::f32::consts::TAU;
     for j in 0..SHEETS {
         let index = first + j as u32;
-        let attribute = (history.starting_sheet.wrapping_add(index as i32) as u32) % SHEET_TYPES;
+        let attribute = blam_sim::sky_atm::patchy_fog_halo4::sheet_attribute(history.starting_sheet, index);
         let offset = sheet_offset(attribute);
         let depth = history.distance_to_first_sheet + index as f32 * spacing;
         let scale = depth / spacing;
