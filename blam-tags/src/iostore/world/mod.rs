@@ -1029,7 +1029,7 @@ mod tests {
     /// Two exports that share a base name and differ only in number key apart.
     #[test]
     fn an_export_key_keeps_the_object_names_number() {
-        let package = include_bytes!("../../tests/fixtures/ce/text.uasset");
+        let package = include_bytes!("../../../tests/fixtures/ce/text.uasset");
         let mut header = FZenPackageHeader::deserialize(
             &mut Cursor::new(&package[..]),
             None,
