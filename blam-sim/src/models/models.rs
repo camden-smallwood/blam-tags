@@ -554,8 +554,13 @@ pub fn read_model_variants(
 /// One `instance groups` entry of a `.model`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InstanceGroup {
+    /// `choice` is `choose all members` (1); otherwise one member is rolled.
     choose_all: bool,
     members: Vec<InstanceGroupMember>,
+    /// `total probability`: the sum of the members' valid probabilities,
+    /// which [`postprocess_instance_groups`] sets as tool's
+    /// `model_postprocess_instances` does.
+    total_probability: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -580,46 +585,96 @@ fn member_mask(member: &InstanceGroupMember, placements: &[String]) -> u128 {
         .fold(0, |mask, (index, _)| mask | 1 << index)
 }
 
-/// `model_instance_group_choose_instances`, which rolls for a `choose one`
-/// group. A preview shows its likeliest member, the first breaking a tie.
-///
-/// The masks only ever join, so the result is every chosen member's mask
-/// across the groups reachable from `group`: each group is walked once,
-/// which ends cycles and keeps a group named many times from fanning out.
-fn instance_group_mask(groups: &[InstanceGroup], group: usize, placements: &[String]) -> u128 {
-    let mut visited = vec![false; groups.len()];
-    let mut pending = vec![group];
-    let mut mask = 0;
-    while let Some(index) = pending.pop() {
-        let Some(group) = groups.get(index) else {
-            continue;
-        };
-        if std::mem::replace(&mut visited[index], true) {
-            continue;
+/// What MCC Reach tool's `model_postprocess_instances` (`0x140B65BD0`) does to
+/// the groups before the game reads them: per group in order, with a fresh
+/// set, `instance_groups_fix_recursive_definitions` (`0x140B64020`) cuts every
+/// subgroup link to a group already reached from that group (the set is
+/// never cleared on the way back, so a group named twice keeps only its
+/// first link, and a cycle ends); then a probability that is not finite or
+/// is below 0 becomes 0, and `total probability` is the sum.
+fn postprocess_instance_groups(groups: &mut [InstanceGroup]) {
+    fn fix_recursive(groups: &mut [InstanceGroup], index: usize, reached: &mut [bool]) {
+        reached[index] = true;
+        for member in 0..groups[index].members.len() {
+            let Some(subgroup) = groups[index].members[member].subgroup else {
+                continue;
+            };
+            match reached.get(subgroup) {
+                Some(false) => fix_recursive(groups, subgroup, reached),
+                // Reached already, or past the block: NONE.
+                _ => groups[index].members[member].subgroup = None,
+            }
         }
-        let likeliest = group
-            .members
-            .iter()
-            .filter(|member| member.probability > 0.0)
-            .fold(None::<&InstanceGroupMember>, |best, member| match best {
-                Some(best) if best.probability >= member.probability => Some(best),
-                _ => Some(member),
-            });
-        let chosen: Vec<_> = if group.choose_all {
-            group.members.iter().collect()
-        } else {
-            likeliest.into_iter().collect()
-        };
-        for member in chosen {
+    }
+    for index in 0..groups.len() {
+        fix_recursive(groups, index, &mut vec![false; groups.len()]);
+        let group = &mut groups[index];
+        group.total_probability = 0.0;
+        for member in &mut group.members {
+            if !(member.probability.is_finite() && member.probability >= 0.0) {
+                member.probability = 0.0;
+            }
+            group.total_probability += member.probability;
+        }
+    }
+}
+
+/// The seed of the stand-in roll ([`instance_group_choose`]); the game's own
+/// is not reproducible.
+pub const INSTANCE_CHOICE_STAND_IN_SEED: u32 = 0;
+
+/// `model_instance_group_choose_instances` (MCC haloreach.dll `sub_1801CC08C`,
+/// X360 `0x8320E3A8`) for a postprocessed `group`
+/// ([`postprocess_instance_groups`], which leaves no cycle): roll
+/// `real_random_range(0, total probability)`, then walk the members in order,
+/// subtracting each one's probability until the roll is below one, which is
+/// chosen and ends the walk; `choose all members` takes every member (the
+/// roll is still drawn). A chosen member adds its placements and, first, its
+/// subgroup's choice.
+///
+/// The game rolls the *local* random seed (`get_local_random_seed_address`,
+/// M `dword_182D533EC`), which `random_math_initialize` (M `sub_1800A746C`)
+/// seeds from `time64 ^ rand() ^ …` (M `sub_1800A7510`) and every local draw
+/// advances; so `random` here is a stand-in, seeded by the caller
+/// (`ida_q5_instance_choice.md`).
+fn instance_group_choose(
+    groups: &[InstanceGroup],
+    group: usize,
+    placements: &[String],
+    random: &mut crate::math::random_math::Random,
+) -> u128 {
+    let Some(group) = groups.get(group) else {
+        return 0;
+    };
+    let mut roll = random.real_random_range(0.0, group.total_probability);
+    let mut mask = 0;
+    for member in &group.members {
+        if group.choose_all || roll < member.probability {
+            if let Some(subgroup) = member.subgroup {
+                mask |= instance_group_choose(groups, subgroup, placements, random);
+            }
             mask |= member_mask(member, placements);
-            pending.extend(member.subgroup);
+            if !group.choose_all {
+                return mask;
+            }
+        } else {
+            roll -= member.probability;
         }
     }
     mask
 }
 
-/// What a variant's instance group chooses. With none, Reach's
-/// `model_instance_group_choose_instances` (X360 0x8320E3A8) sets every bit,
+/// `model_select_initial_instances` for one variant's `group`, rolled from
+/// its own [`INSTANCE_CHOICE_STAND_IN_SEED`] (`[deviation: the game rolls
+/// its clock-seeded local seed once per created object]`).
+fn instance_group_mask(groups: &[InstanceGroup], group: usize, placements: &[String]) -> u128 {
+    let mut random = crate::math::random_math::Random(INSTANCE_CHOICE_STAND_IN_SEED);
+    instance_group_choose(groups, group, placements, &mut random)
+}
+
+/// What a variant's instance group chooses ([`instance_group_mask`]). With
+/// none, Reach's `model_instance_group_choose_instances` (X360 0x8320E3A8,
+/// MCC haloreach.dll `sub_1801CC08C`) sets every bit,
 /// leaving the permutations' masks to decide
 /// (`model_compute_instance_bitfield_visible`); Halo 3's
 /// `model_select_initial_instances` (March 2007 X360 0x82BE8720) leaves none.
@@ -636,21 +691,11 @@ fn variant_instance_mask(
     }
 }
 
-/// What each variant chooses of `placements`, in the tag's order; a NONE
-/// group takes them all where `takes_all` (`GameRules::none_instance_takes_all`).
-pub fn read_variant_instances(
-    tag: &TagFile,
-    placements: &[String],
-    takes_all: bool,
-) -> Vec<u128> {
+/// The `.model`'s `instance groups`, postprocessed as tool leaves them
+/// ([`postprocess_instance_groups`]).
+fn read_instance_groups(tag: &TagFile) -> Vec<InstanceGroup> {
     let root = tag.root();
-    let Some(variants) = root
-        .field_path("variants")
-        .and_then(|field| field.as_block())
-    else {
-        return Vec::new();
-    };
-    let groups: Vec<InstanceGroup> =
+    let mut groups: Vec<InstanceGroup> =
         crate::tag_files::tag_fields::elements(root, "instance groups")
             .iter()
             .map(|group| InstanceGroup {
@@ -666,8 +711,28 @@ pub fn read_variant_instances(
                         probability: member.read_real("probability").unwrap_or(0.0),
                     })
                     .collect(),
+                total_probability: 0.0,
             })
             .collect();
+    postprocess_instance_groups(&mut groups);
+    groups
+}
+
+/// What each variant chooses of `placements`, in the tag's order; a NONE
+/// group takes them all where `takes_all` (`GameRules::none_instance_takes_all`).
+pub fn read_variant_instances(
+    tag: &TagFile,
+    placements: &[String],
+    takes_all: bool,
+) -> Vec<u128> {
+    let root = tag.root();
+    let Some(variants) = root
+        .field_path("variants")
+        .and_then(|field| field.as_block())
+    else {
+        return Vec::new();
+    };
+    let groups = read_instance_groups(tag);
     (0..variants.len())
         .map(|index| {
             let group = variants
@@ -990,6 +1055,7 @@ mod tests {
             InstanceGroup {
                 choose_all: true,
                 members: vec![member(None, "shin_guard", 0.0), member(Some(1), "", 0.0)],
+                total_probability: 0.0,
             },
             InstanceGroup {
                 choose_all: false,
@@ -998,17 +1064,21 @@ mod tests {
                     member(None, "hand", 0.6),
                     member(None, "shin", 0.6),
                 ],
+                total_probability: 0.0,
             },
             InstanceGroup {
                 choose_all: false,
                 members: vec![member(None, "wrist", 0.0)],
+                total_probability: 0.0,
             },
         ];
+        let mut groups = groups.to_vec();
+        postprocess_instance_groups(&mut groups);
         assert_eq!(instance_group_mask(&groups, 0, &placements), 0b0111);
         assert_eq!(
             instance_group_mask(&groups, 1, &placements),
             0b0100,
-            "the first of the likeliest"
+            "the stand-in seed rolls 0.307 of 1.3: past the wrist's 0.1, in the hand's 0.6"
         );
         assert_eq!(
             instance_group_mask(&groups, 2, &placements),
@@ -1019,8 +1089,9 @@ mod tests {
     }
 
     /// Forty groups, each naming the next three times, would be 3^40 walks
-    /// if each naming were walked again; the last group's choice still comes
-    /// through, and a group naming itself ends.
+    /// if each naming were walked again; tool's postprocess keeps only each
+    /// group's first link, the last group's choice still comes through, and
+    /// a group naming itself ends.
     #[test]
     fn a_group_named_many_times_is_walked_once() {
         let placements: Vec<_> = ["%knife"].map(str::to_owned).into();
@@ -1034,6 +1105,7 @@ mod tests {
                         probability: 0.0,
                     })
                     .collect(),
+                total_probability: 0.0,
             })
             .collect();
         groups.push(InstanceGroup {
@@ -1045,7 +1117,9 @@ mod tests {
                     probability: 0.0,
                 },
             ],
+            total_probability: 0.0,
         });
+        postprocess_instance_groups(&mut groups);
         assert_eq!(instance_group_mask(&groups, 0, &placements), 0b1);
     }
 
@@ -1061,6 +1135,7 @@ mod tests {
                 instances: "knife".to_owned(),
                 probability: 0.0,
             }],
+            total_probability: 0.0,
         }];
         assert_eq!(
             variant_instance_mask(&groups, None, &placements, true),
@@ -1079,6 +1154,115 @@ mod tests {
             variant_instance_mask(&groups, Some(0), &placements, false),
             0b10
         );
+    }
+
+    /// The roll is `real_random_range(0, total)` (high 16 bits times the
+    /// `f32` nearest 1/65535): over every high-16 value the members of a
+    /// `choose one` group are chosen in proportion to their probabilities,
+    /// and only the roll of exactly the total falls past them all.
+    #[test]
+    fn a_choose_one_group_is_chosen_in_proportion_to_its_probabilities() {
+        let placements: Vec<_> = ["%a", "%b", "%c"].map(str::to_owned).into();
+        let member = |instances: &str, probability| InstanceGroupMember {
+            subgroup: None,
+            instances: instances.to_owned(),
+            probability,
+        };
+        let mut groups = vec![InstanceGroup {
+            choose_all: false,
+            members: vec![member("a", 1.0), member("b", 2.0), member("c", 1.0)],
+            total_probability: 0.0,
+        }];
+        postprocess_instance_groups(&mut groups);
+        assert_eq!(groups[0].total_probability, 4.0);
+        // The state before one whose high 16 bits are `high`: the step
+        // inverted with the multiplier's inverse modulo 2^32.
+        let inverse = (0..5).fold(1_664_525u32, |inverse, _| {
+            inverse.wrapping_mul(2u32.wrapping_sub(1_664_525u32.wrapping_mul(inverse)))
+        });
+        assert_eq!(inverse.wrapping_mul(1_664_525), 1);
+        let mut counts = [0usize; 4];
+        for high in 0..=u16::MAX {
+            let state = (u32::from(high) << 16).wrapping_sub(1_013_904_223).wrapping_mul(inverse);
+            let mut random = crate::math::random_math::Random(state);
+            let mask = instance_group_choose(&groups, 0, &placements, &mut random);
+            counts[match mask {
+                0b001 => 0,
+                0b010 => 1,
+                0b100 => 2,
+                _ => 3,
+            }] += 1;
+        }
+        assert_eq!(counts, [16_384, 32_768, 16_383, 1]);
+    }
+
+    /// Tool's postprocess: a group reached twice from one root keeps its
+    /// first link, a cycle is cut, a negative or non-finite probability is 0,
+    /// and the total is the sum of what is left.
+    #[test]
+    fn the_postprocess_cuts_repeated_links_and_invalid_probabilities() {
+        let member = |subgroup, probability| InstanceGroupMember {
+            subgroup,
+            instances: String::new(),
+            probability,
+        };
+        let group = |members| InstanceGroup {
+            choose_all: true,
+            members,
+            total_probability: 9.0,
+        };
+        let mut groups = vec![
+            group(vec![member(Some(1), 1.0), member(Some(2), -1.0)]),
+            group(vec![member(Some(2), f32::NAN)]),
+            group(vec![member(Some(0), 0.5), member(Some(7), 0.25)]),
+        ];
+        postprocess_instance_groups(&mut groups);
+        let links: Vec<Vec<Option<usize>>> = groups
+            .iter()
+            .map(|group| group.members.iter().map(|member| member.subgroup).collect())
+            .collect();
+        assert_eq!(links, [vec![Some(1), None], vec![Some(2)], vec![None, None]]);
+        let totals: Vec<f32> = groups.iter().map(|group| group.total_probability).collect();
+        assert_eq!(totals, [1.0, 0.0, 0.75]);
+    }
+
+    /// Kit (Halo 3 brute; Reach's kit has no `choose one` group a variant
+    /// uses, and Halo 3's `model_instance_group_choose_instances`, MCC
+    /// halo3.dll `sub_180247D50`, is Reach's): the `jumppack` variant's
+    /// group 16 takes all of the knee armour, the jump pack and one roll of
+    /// group 4's three shin guards. Over many seeds each guard is rolled; the
+    /// stand-in seed's second draw, 0.279 · 0.9, is below the first's 0.3.
+    #[test]
+    fn kit_h3_brute_jumppack_rolls_one_shin_guard() {
+        let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_H3EK") else { return };
+        let brute = |extension: &str| {
+            TagFile::read(tags.join(format!("objects/characters/brute/brute.{extension}"))).expect("the brute reads")
+        };
+        let (model, render) = (brute("model"), brute("render_model"));
+        let placements: Vec<String> = crate::tag_files::tag_fields::elements(render.root(), "instance placements")
+            .iter()
+            .map(|placement| placement.read_string_id("name").unwrap_or_default())
+            .collect();
+        let bit = |name: &str| 1u128 << placements.iter().position(|found| found == name).expect(name);
+        let always = ["%knee_armor_minor_right", "%knee_armor_minor_left", "%jumppack_brace_left", "%jumppack_brace_right", "%jumppack_rear_flaps_left", "%jumppack_rear_flaps_right"]
+            .map(bit)
+            .into_iter()
+            .fold(0, |mask, bit| mask | bit);
+        let guards = ["%shin_guard_minor_left", "%shin_guard_minor_right"].map(bit);
+        // `shin_guard_minor` (the third member) names both guards.
+        let both = guards[0] | guards[1];
+        let variants = read_variant_instances(&model, &placements, false);
+        assert_eq!(variants[2], always | guards[0], "the stand-in roll takes the first member");
+        let groups = read_instance_groups(&model);
+        let mut seen = [false; 3];
+        for seed in 0..256 {
+            let mask = instance_group_choose(&groups, 16, &placements, &mut crate::math::random_math::Random(seed));
+            assert_eq!(mask & !both, always, "seed {seed}");
+            let rolled = mask & both;
+            let member = [guards[0], guards[1], both].iter().position(|&choice| choice == rolled).expect("one member");
+            seen[member] = true;
+        }
+        assert_eq!(seen, [true; 3]);
     }
 
     #[test]

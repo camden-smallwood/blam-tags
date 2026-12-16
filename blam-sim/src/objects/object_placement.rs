@@ -774,8 +774,10 @@ impl LevelObjects {
     /// instance group chooses ([`Halo3ObjectDefinition::variant_instances`]),
     /// as `model_select_initial_instances` sets the object's bitfield at its
     /// creation (`ida_q4_reach_imposters.md` §B): a NONE group all, no
-    /// variant none; a `choose one` group, which the game rolls, its
-    /// likeliest member `[deviation: no roll]`.
+    /// variant none; a `choose one` group rolled by member probability as
+    /// the game rolls it, from a fixed stand-in seed rather than the game's
+    /// clock-seeded local seed, so every object of a variant shows the same
+    /// choice (`ida_q5_instance_choice.md`).
     pub fn chosen_instances(&self, index: usize) -> u128 {
         let Some(object) = self.objects.get(index) else { return 0 };
         self.definition_of(index).and_then(|d| d.variant_instances.get(d.variant_index(&object.variant)?).copied()).unwrap_or(0)
