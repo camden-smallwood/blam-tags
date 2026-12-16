@@ -38,6 +38,7 @@ use std::collections::{HashMap, HashSet};
 use blam_sim::objects::object_placement::CreatedObject;
 use blam_sim::physics::collisions::LeafLocator as _;
 use blam_sim::scenario::scenario::Placement;
+pub use blam_sim::scenario::scenario_edit_sync::{PatchKind, PlacedChange};
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::structures::cluster_partitions::structure_clusters_in_sphere;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
@@ -502,29 +503,6 @@ fn same_device(a: &Placement, b: &Placement) -> bool {
 
 // ---------------------------------------------------------------------------
 // Patching
-
-/// How a changed placement is shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PatchKind {
-    /// Position or rotation: its instances move.
-    Transform,
-    /// Anything that changes what is drawn: the builder builds it again.
-    Rebuild,
-    /// The edit leaves it on no active BSP: Sapien deletes the object
-    /// (`editor::sync::creation_change`), so its instances retire.
-    Retire,
-}
-
-/// One placement the document changed.
-#[derive(Debug, Clone)]
-pub struct PlacedChange {
-    /// Its `ScenarioModel::placements` index (the loaded and the document's
-    /// lists hold the same subjects in the same order).
-    pub placement: u32,
-    /// The document's value.
-    pub document: Placement,
-    pub kind: PatchKind,
-}
 
 /// What a patch reads.
 pub struct PatchInput<'a> {
