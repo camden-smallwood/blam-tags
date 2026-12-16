@@ -22,7 +22,7 @@ use blam_tags::bitmap::BitmapDefinition;
 use blam_tags::material::MaterialAlphaBlendMode;
 
 use crate::gpu_particle::common_gpu::{pack_argb8, pack_dec3n, pack_half2, pack_ushort2n};
-use blam_sim::render_methods::material_halo4::H4EffectMaterial;
+use crate::render_methods::render_method_submit_halo4::H4EffectMaterial;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_effect_material;
 
 pub mod level;

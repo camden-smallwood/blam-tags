@@ -13,7 +13,7 @@ use blam_sim::math::real_math::length;
 use blam_sim::objects::object_functions::FunctionValues;
 use blam_sim::tag_files::extension::Extension;
 use crate::gpu_particle::common_gpu::{pack_argb8, pack_half2, pack_ushort2n};
-use blam_sim::render_methods::material_halo4::H4EffectMaterial;
+use crate::render_methods::render_method_submit_halo4::H4EffectMaterial;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_effect_material;
 
 /// The resolve of a tracer's `actual material` through the load's effect

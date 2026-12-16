@@ -225,8 +225,8 @@ impl H4FogPass {
             }
         };
         let reader = blam_sim::tag_files::tag_loader::TagReader::new(source);
-        let vertex_path = blam_shade::shader_compiler::material_shader_halo4::h4_explicit_path(&reader, index, blam_shade::shader_compiler::material_shader_halo4::ExplicitStage::Vertex)?;
-        let pixel_path = blam_shade::shader_compiler::material_shader_halo4::h4_explicit_path(&reader, index, blam_shade::shader_compiler::material_shader_halo4::ExplicitStage::Pixel)?;
+        let vertex_path = crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path(&reader, index, blam_shade::shader_compiler::material_shader_halo4::ExplicitStage::Vertex)?;
+        let pixel_path = crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path(&reader, index, blam_shade::shader_compiler::material_shader_halo4::ExplicitStage::Pixel)?;
         let (made, vertex, fragment, interface) = crate::decorators::decorators_halo4::translated_pass_by(
             shaders,
             &vertex_path,

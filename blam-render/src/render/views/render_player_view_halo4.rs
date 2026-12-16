@@ -46,8 +46,8 @@ use crate::render_methods::render_method_submit_halo4::{H4LevelGlobals, lit_bsp}
 use crate::render::views::object_view_halo4::COMPOSITE;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render::camera_fx_settings_halo4::H4_DARK_MULTIPLIER;
-use blam_sim::render::render_objects_static_lighting_halo4::H4_DEFAULT_VMF;
-use blam_sim::render::camera_fx_settings_halo4::H4_PREVIEW_STOPS;
+use blam_sim::scenario::scenario_lightmap_halo4::DEFAULT_LIGHTING as H4_DEFAULT_VMF;
+use blam_sim::render::camera_fx_settings_halo4::H4_OBJECT_VIEW_STOPS;
 use blam_sim::render::camera_fx_settings_halo4::h4_exposure;
 use crate::render::lighting_interface_halo4::h4_frame_value;
 use blam_sim::render::render_objects_static_lighting_halo4::h4_illum_scale;
@@ -340,10 +340,10 @@ impl H4Exposure {
         }
     }
 
-    /// The object preview's camera fx (`H4_PREVIEW_STOPS`): where a level
+    /// The object preview's camera fx (`H4_OBJECT_VIEW_STOPS`): where a level
     /// has no camera fx at all.
     pub fn preview() -> Self {
-        Self::new(H4_PREVIEW_STOPS, h4_illum_scale(H4_PREVIEW_STOPS))
+        Self::new(H4_OBJECT_VIEW_STOPS, h4_illum_scale(H4_OBJECT_VIEW_STOPS))
     }
 
     /// This view's exposure.
@@ -895,7 +895,7 @@ pub mod level_compose {
 //!    executor binds no second stream yet), the others share one copy per
 //!    (mesh, entry).
 //! 4. **The frame.** `h4_level_frame` with Halo 4's composite on the screen
-//!    quad (the preview's camera fx: `H4_PREVIEW_STOPS`, the filmic curve,
+//!    quad (the preview's camera fx: `H4_OBJECT_VIEW_STOPS`, the filmic curve,
 //!    `globals\defaults\default`'s grading).
 //!
 //! 5. **Decorators** (H4-C, `games::halo4::decorators`): H4-A's rebuilt
@@ -1016,7 +1016,7 @@ use crate::render::views::render_player_view_halo4::frame_targets;
 use blam_sim::render::render_lens_flares_halo4::{halo4_effect_flag_flares, halo4_flare_sources};
 use crate::render::render_lights_halo4::forward::H4ForwardGlobals;
 use crate::render::render_lights_halo4::forward::H4ForwardLights;
-use crate::render::render_lights_halo4::forward::H4ForwardSpot;
+use blam_sim::structures::structure_lighting_info_halo4::H4ForwardSpot;
 use crate::render::render_lights_halo4::forward::forward_gobo_textures;
 use crate::render::render_lights_halo4::forward::h4_forward_layer;
 use blam_sim::structures::structure_lighting_info_halo4::h4_forward_spots;
@@ -1058,7 +1058,7 @@ use crate::sky_atm::atmosphere_fog_halo4::fog_quad;
 use crate::render::views::render_player_view_halo4::FOG_TABLE_TARGET;
 use crate::render::render_lights_halo4::shadows::H4LightShadow;
 use crate::render::render_lights_halo4::shadows::H4LightShadows;
-use crate::render::render_lights_halo4::shadows::gobo_aspect;
+use blam_sim::render::render_lights_halo4::gobo_aspect;
 use crate::render::render_lights_halo4::shadows::h4_light_shadows_layer;
 use crate::render::render_lights_halo4::screen::H4Gobo;
 use crate::render::render_lights_halo4::screen::H4ScreenLight;

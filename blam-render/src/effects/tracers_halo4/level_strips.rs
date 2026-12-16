@@ -61,7 +61,7 @@ use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 use blam_sim::render::render_view::ViewFrame;
 use blam_sim::objects::object_functions::FunctionValues;
 use blam_sim::effects::light_volumes::Gen3LightVolumeAt;
-use blam_sim::render_methods::material_halo4::H4EffectMaterial;
+use crate::render_methods::render_method_submit_halo4::H4EffectMaterial;
 use blam_sim::render_methods::material_submit_halo4::DrawnObject;
 use blam_sim::render_methods::material_submit_halo4::H4Draw;
 use blam_sim::effects::tracers_halo4::H4TracerAt;

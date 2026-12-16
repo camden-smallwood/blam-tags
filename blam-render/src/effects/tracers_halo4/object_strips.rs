@@ -88,7 +88,7 @@ use crate::rasterizer::hlsl_constant_mapping_gen3::camera_to_world;
 use crate::rasterizer::hlsl_constant_mapping_gen3::view_projection;
 use blam_sim::render_methods::render_method_types::{Gen3Value, Gen3Values};
 use crate::render::lighting_interface_halo4::h4_frame_values;
-use blam_sim::render_methods::material_halo4::H4EffectMaterial;
+use crate::render_methods::render_method_submit_halo4::H4EffectMaterial;
 use blam_sim::render_methods::material_submit_halo4::DrawnObject;
 use blam_sim::render_methods::material_submit_halo4::H4Draw;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;

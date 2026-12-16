@@ -102,7 +102,7 @@ use crate::rasterizer::hlsl_constant_mapping_gen3::camera_to_world;
 use crate::rasterizer::hlsl_constant_mapping_gen3::view_projection;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use crate::render::color_grading_halo4::h4_grading_scale_offset;
-use crate::render::lighting_interface_halo4::H4_DARK_MULTIPLIER;
+use blam_sim::render::camera_fx_settings_halo4::H4_DARK_MULTIPLIER;
 use blam_sim::render::camera_fx_settings_halo4::H4_FILMIC_CURVE;
 use blam_sim::render::camera_fx_settings_halo4::h4_filmic_params;
 use crate::render::lighting_interface_halo4::h4_frame_values;

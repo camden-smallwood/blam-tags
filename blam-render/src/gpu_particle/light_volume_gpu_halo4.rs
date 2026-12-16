@@ -13,7 +13,7 @@ use blam_sim::render::render_view::ViewFrame;
 use blam_tags::TagStruct;
 
 use crate::gpu_particle::common_gpu::{f32_to_f16, pack_argb8};
-use blam_sim::render_methods::material_halo4::H4EffectMaterial;
+use crate::render_methods::render_method_submit_halo4::H4EffectMaterial;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_effect_material;
 
 /// `c_light_volume_definition::postprocess_block_proc` (MCC 0x1403ABF50):

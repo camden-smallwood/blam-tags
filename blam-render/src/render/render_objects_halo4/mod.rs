@@ -57,7 +57,7 @@ use blam_sim::models::models::LoadedRenderModel;
 use blam_sim::models::models::{RenderModelLayer, RenderModelMaterial};
 use blam_sim::render::render_blend::Gen3Blend;
 use blam_sim::render_methods::render_method_types::Gen3Value;
-use blam_sim::render::render_objects_static_lighting_halo4::H4_DEFAULT_VMF;
+use blam_sim::scenario::scenario_lightmap_halo4::DEFAULT_LIGHTING as H4_DEFAULT_VMF;
 use crate::render::lighting_interface_halo4::h4_frame_value;
 use blam_sim::tag_files::tag_loader::TagLoader as TagReader;
 use blam_sim::render::render_view::View;
