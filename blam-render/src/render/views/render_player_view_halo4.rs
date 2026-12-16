@@ -1739,7 +1739,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         // H4-FX-2: the started effects' cheap particles (`cpem` parts).
         {
             use blam_sim::effects::cheap_attachments_halo4::h4_cheap_hosts;
-            use blam_render::effects::cheap_particle_emitters_reach::{CheapExposure, ReachLevelCheap};
+            use crate::effects::cheap_particle_emitters_reach::{CheapExposure, ReachLevelCheap};
             let hosts = h4_cheap_hosts(&objects, assembly, &flags, &host.loader(&tag_source), &source.definitions_root);
             let exposure = CheapExposure::Halo4(lighting.exposure.clone());
             // The emitters' instances join the effects layer, keeping
@@ -1795,7 +1795,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
             &mut scene.scene,
             &objects,
             &mut builder,
-            &tag_source,
+            &host.loader(&tag_source),
             crate::render::views::render_player_view_halo4::TRANSPARENT,
         );
         notes.extend(level_shields.notes.iter().map(|note| format!("shields: {note}")));
