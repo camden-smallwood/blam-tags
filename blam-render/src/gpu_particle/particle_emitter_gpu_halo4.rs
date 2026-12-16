@@ -165,7 +165,7 @@ pub const DEFAULT_LIGHTING: [[f32; 4]; 4] =
 
 /// The system postprocess's far fade when the tag has none (the GL
 /// preview's `NO_FAR_FADE`, which it draws every system with).
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 const NO_FAR_FADE: [f32; 2] = [1e-4, 10_000.0];
 
 // ---------------------------------------------------------------- the mesh

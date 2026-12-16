@@ -473,12 +473,6 @@ pub fn h4_level_screen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera::flying_camera::FlyingCamera;
-    use blam_tags::math::RealPoint3d;
-
-    fn camera_at(place: [f32; 3]) -> View {
-        FlyingCamera { position: RealPoint3d { x: place[0], y: place[1], z: place[2] }, yaw: 0.0, pitch: 0.0, fov_y: 1.2, speed: 1.0 }.view([64, 64])
-    }
 
     fn definition() -> H4ScreenDefinition {
         H4ScreenDefinition {

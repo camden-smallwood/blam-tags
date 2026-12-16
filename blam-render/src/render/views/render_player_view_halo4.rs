@@ -38,7 +38,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use blam_sim::scenario::scenario_lightmap_halo4::{Halo4BspLighting, Halo4Entry, Halo4InstanceLighting};
+use blam_sim::scenario::scenario_lightmap_halo4::{Halo4BspLighting, Halo4InstanceLighting};
+#[cfg(test)]
+use blam_sim::scenario::scenario_lightmap_halo4::Halo4Entry;
 use blam_sim::structures::structure_lighting_info_halo4::Halo4AnalyticLight;
 use blam_tags::bitmap::BitmapFormat;
 

@@ -91,7 +91,6 @@ mod tests {
     #[test]
     fn screen_effects_add_their_stops() {
         use blam_sim::tag_files::test_kits::kit_source;
-        use blam_sim::tag_files::tag_loader::TagLoader;
         use blam_tags::game::GameId;
         assert_eq!(view_stops(1.0, None), 1.0, "control: no screen effect");
         let Some(source) = kit_source(GameId::Halo3) else {

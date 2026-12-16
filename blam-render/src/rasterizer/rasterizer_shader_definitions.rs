@@ -1168,34 +1168,12 @@ mod tests_halo3 {
 
 use crate::render_methods::render_method_submit::LIT_ENTRIES;
 use crate::render_methods::render_method_submit::POSTPROCESS_SINGLE_PASS;
-use crate::render_methods::render_method_submit::parameter_pass;
 // (split from Baboon `app/model_preview/gen3/materials/prepare.rs`)
 
-use blam_sim::render_methods::material_resolve::binding::Values;
 use blam_sim::tag_files::tag_loader::TagLoader;
-use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
-use blam_sim::render_methods::render_method_query::gen3_extern_bitmap;
-use blam_sim::render_methods::render_method_query::gen3_extern_change_color;
-use blam_sim::render_methods::render_method_query::gen3_parameter_value;
-use blam_sim::render_methods::render_method_query::gen3_xform;
-use crate::render_methods::render_method_submit::default_environment_maps;
-use crate::render_methods::render_method_submit::gen3_shield;
-use blam_sim::render::parameter_animation_gen3::Gen3Animated;
-use blam_sim::render::parameter_animation_gen3::Gen3Animation;
-use blam_sim::render::parameter_animation_gen3::Gen3Clock;
-use crate::render_methods::render_method_submit::Gen3Material;
 use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
-use blam_sim::render_methods::render_method_types::Gen3Texture;
-use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_tags::render_method::dialect::RenderMethodDialect;
-use blam_sim::bitmaps::bitmap_images::Sampler;
-use blam_tags::bitmap::SamplerKind;
-use blam_shade::hlsl::parse::TextureKind as ParsedTextureKind;
-use blam_sim::tag_files::tag_fields::elements;
-use blam_tags::render_method::{
-    ParameterSource, RenderMethod, RenderMethodAnimatedParameterType, RenderMethodBitmapExternMode,
-    RenderMethodParameterType, ResolvedValue,
-};
+use blam_tags::render_method::RenderMethod;
 
 /// What a render method's definition compiles to for its options: its
 /// passes, and the flags its blend and family set.

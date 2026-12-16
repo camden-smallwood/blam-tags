@@ -216,7 +216,6 @@ mod tests {
     use blam_sim::scenario::scenario_level_assembly_odst::{PingSettings, vision_mode_path, visr_mask_and_pulse};
     use blam_sim::tag_files::test_kits::kit_root;
     use blam_sim::tag_files::test_kits::kit_source_at;
-    use blam_sim::tag_files::tag_loader::TagLoader;
     use blam_sim::render::render_view::{look_along, reversed_infinite_projection};
     use blam_tags::game::GameId;
 

@@ -133,7 +133,6 @@ use crate::render::render_water::screen_strip_layout;
 use crate::render::render_water::underwater_fog_state;
 use crate::render::render_water::underwater_fog_textures;
 use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;

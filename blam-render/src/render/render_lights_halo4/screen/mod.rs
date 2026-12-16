@@ -531,7 +531,6 @@ mod tests {
         assert_eq!(still.light_for([0.0; 3], 0.5).color, still.light_for([0.0; 3], 2.0).color, "the control");
         assert_eq!(still.light_for([0.0; 3], 2.0).color, [2.0, 1.0, 0.5]);
     }
-    use blam_sim::structures::structure_lighting_info_halo4::Halo4LightDefinition;
 
 
 

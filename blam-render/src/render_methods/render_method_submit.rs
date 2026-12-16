@@ -3331,7 +3331,6 @@ mod tests_halo3 {
 use crate::rasterizer::rasterizer_shader_definitions::compile_passes;
 // A material prepared for draw: its passes compiled, their values, textures and animations bound.
 
-use blam_sim::render::render_blend::RenderMethodDefinitionBlend;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use blam_sim::render_methods::material_resolve::binding::Values;
 use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
@@ -3343,7 +3342,6 @@ use blam_sim::render_methods::render_method_query::gen3_xform;
 
 use blam_sim::render::parameter_animation_gen3::Gen3Animation;
 use blam_sim::render::parameter_animation_gen3::Gen3Clock;
-use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
 use blam_tags::render_method::dialect::RenderMethodDialect;
 use blam_tags::bitmap::SamplerKind;
 use blam_shade::hlsl::parse::TextureKind as ParsedTextureKind;

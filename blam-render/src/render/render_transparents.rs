@@ -25,69 +25,39 @@
 //!   (`queue_patchy_fog`: the render camera's `position + forward ×
 //!   transparent sort distance`), for a quad built once, for another camera.
 
+#[cfg(test)]
 use crate::render::render::FrameSlot;
+#[cfg(test)]
 use crate::render::render::LayerStage;
+#[cfg(test)]
 use crate::render::render::LayerTargets;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use blam_tags::TagStruct;
 
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use crate::cache::texture_cache::TextureKey;
 use blam_sim::render::render_view::View;
-use crate::rasterizer::rasterizer_states::BlendKey;
-use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::rasterizer_states::PassState;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
-use crate::rasterizer::rasterizer_states::VertexLayoutId;
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
-use blam_sim::math::bounds::cross;
-use blam_sim::math::bounds::dot;
-use blam_sim::math::bounds::normalize;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
-use blam_sim::visibility::visibility_collection::FadeRange;
-use crate::render::render_instance::Instance;
-use crate::render::render_instance::InstanceLighting;
-use crate::render_methods::render_method_submit::MaterialEntry;
-use crate::render_methods::render_method_submit::MaterialId;
 use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render::render_mesh::MeshDesc;
-use crate::render::render_mesh::MeshEntry;
-use crate::render::render_mesh::MeshId;
-use crate::render::render_mesh::MeshPart;
+#[cfg(test)]
 use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
-use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
-use crate::render::render_mesh::SortPoint;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_mesh::VertexLayout;
+#[cfg(test)]
 use crate::render::render_stages::StageDesc;
-use crate::render::render_stages::TargetRef;
-use crate::render::render_stages::TargetSet;
 #[cfg(test)]
 use crate::render::render_stages::DrawOrder;
+#[cfg(test)]
 use crate::render::render_stages::PassFilter;
+#[cfg(test)]
 use crate::render::render_stages::Select;
+#[cfg(test)]
 use crate::render::render_stages::StageKind;
-use blam_shade::hlsl::emit::Stage;
-use crate::render::views::render_player_view::BlockValue;
-use crate::render::views::render_player_view::Halo3LevelState;
-use crate::render::views::render_player_view::Halo3ViewGlobals;
-use crate::render::views::render_player_view::halo3_global;
-use crate::render::views::render_player_view::write_block;
-use crate::rasterizer::rasterizer_shader_definitions::Halo3Explicit;
-use crate::rasterizer::rasterizer_shader_definitions::Halo3Shaders;
-use crate::rasterizer::rasterizer_shader_definitions::Halo3Vertex;
 
 // ---------------------------------------------------------------- tags
 

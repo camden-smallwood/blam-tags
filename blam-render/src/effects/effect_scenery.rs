@@ -3,77 +3,99 @@
 //! tracers, ripples and screen effects. Its rules are the engine's (`blam_sim::effects::effect_scenery`); the
 //! loader itself stays here while the sets it builds are this crate's (`ParticleSet`).
 
+#[cfg(test)]
 use crate::effects::particle_emitter_material::CornerFeed as _;
 use blam_sim::effects::effect_scenery::object_group_tag;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use blam_sim::objects::object_placement::ObjectType;
+#[cfg(test)]
 use blam_sim::physics::collisions::LeafLocator as _;
 use blam_sim::scenario::scenario::Placement;
 use blam_sim::scenario::scenario_zone_state::Level;
+#[cfg(test)]
 use blam_tags::math::RealPoint3d;
 use crate::effects::particle_system::ParticleSet;
 use crate::effects::particle_system::SetFlight;
+#[cfg(test)]
 use blam_sim::render::render_view::view_frame_of;
+#[cfg(test)]
 use blam_sim::render::render_blend_halo1::FramebufferBlend;
-use blam_sim::effects::effects_halo1::CeParticleField;
-use blam_sim::render::render_objects_static_lighting_halo1::light_particle;
-use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1BspAssembly, Halo1LevelAssembly};
+use blam_sim::scenario::scenario_level_assembly_halo1::Halo1LevelAssembly;
+#[cfg(test)]
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
+#[cfg(test)]
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::render::render_view::PlacementTurn;
 use blam_sim::effects::strips::Gen3StripAt;
 use blam_sim::effects::effects::projectiles::ProjectilePartAt;
 use blam_sim::models::models::LoadedRenderModel;
+#[cfg(test)]
 use {blam_sim::camera::flying_camera::FlyingCamera, blam_sim::render::render_view::View};
+#[cfg(test)]
 use blam_sim::math::bounds::IDENTITY_TRANSFORM;
 use blam_sim::math::bounds::max_axis_scale;
 use blam_sim::math::bounds::normalize;
 use blam_sim::math::bounds::transform_point;
+#[cfg(test)]
 use blam_sim::math::bounds::transform_vector;
-use crate::render_methods::render_method_submit::MaterialEntry;
+#[cfg(test)]
 use crate::render_methods::render_method_submit::StorageData;
-use crate::render_methods::render_method_submit::MaterialId;
+#[cfg(test)]
 use crate::render::render_scene::Scene;
+#[cfg(test)]
 use blam_sim::effects::particles::ParticleCorner;
 use blam_sim::effects::particles::ParticleSystem;
-use crate::render::views::render_player_view_halo1::level_view::CeLevelView;
-use crate::render::render_transparents_halo1::CeFedSprites;
-use crate::render::render_transparents_halo1::CeObjectSprite;
-use crate::render::render_transparents_halo1::RunLook;
+#[cfg(test)]
 use crate::render::render_transparents_halo1::effect_sprite;
-use crate::render::render_transparents_halo1::sprite_records;
 use blam_sim::effects::particles::particle_ground;
 use blam_tags::game::GameId;
 use blam_tags::tag_file_backends::TagSource;
 pub use crate::effects::decals_halo1::live::CeLiveDecals;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::BEHIND_EYE;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::CeFeedState;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::CePartKey;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::CeQuad;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::CeSceneryLayer;
 use crate::effects::effect_scenery_halo1::CeScenerySet;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::GROUP_PARTICLE;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::GROUP_SYSTEM;
 use blam_sim::effects::effect_scenery_halo2::H2LevelWind;
 use blam_sim::effects::effect_scenery_halo2::H2Media;
 use blam_sim::effects::effect_scenery_halo2::LevelSurface;
 use blam_sim::effects::effect_scenery::SceneryFunctions;
 use crate::effects::effect_scenery_halo1::ce_decal_maker;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::ce_effect_lights;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::ce_in_current;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::ce_order_batches;
 use crate::effects::effect_scenery_halo1::ce_particle_light;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::ce_region_fog;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::ce_underwater;
 use crate::effects::effect_scenery_halo1::ce_water;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::ce_world_corners;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::fog_sprite;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::local_frame;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::object_cluster;
 use blam_sim::effects::effect_scenery::placement_transform_of;
 use blam_sim::effects::effect_scenery::runs_at_rest;
+#[cfg(test)]
 use crate::effects::effect_scenery_halo1::screen_diameter;
 use blam_sim::effects::effect_scenery::starts_effects_at_rest;
 

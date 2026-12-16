@@ -8,7 +8,6 @@ use blam_sim::render::render_objects_static_lighting::probe_heading;
 use blam_sim::render::render_objects_static_lighting::turned_probe;
 use blam_sim::camera::orbiting_camera::camera_light;
 use crate::render::render::ModelGpuFrame;
-use blam_sim::geometry::geometry_definitions::second_order_rotation;
 
 #[allow(unused_imports)]
 use blam_sim::render::render_exposure::H3_RENDER_EXPOSURE;

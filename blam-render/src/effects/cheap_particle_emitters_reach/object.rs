@@ -2,7 +2,6 @@
 //! and pass, drawn in the object view's sprite set (`gpu_particle::light_volume_gpu_reach::ReachObjectSprites`).
 //! Reach + Halo 4 share the cheap particles: this is `_reach` (the earlier game).
 
-use crate::gpu_particle::light_volume_gpu_halo4::H4LightVolume as _;
 use crate::rasterizer::rasterizer_textures::StoredBlocksTexture as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use blam_tags::bitmap::SubresourceOrder;
@@ -30,7 +29,7 @@ use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
 use blam_shade::interface::{SamplerBinding, StorageBinding, TextureBinding, TextureKind as InterfaceTextureKind, WgpuInterface, sampler_binding, texture_binding};
-use crate::gpu_particle::light_volume_gpu_reach::{CHEAP, empty_storage, position};
+use crate::gpu_particle::light_volume_gpu_reach::{CHEAP, empty_storage};
 
 // ------------------------------------------------------------------ cheap
 

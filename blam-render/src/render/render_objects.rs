@@ -955,7 +955,6 @@ pub fn halo3_single_object(
 /// decode, the clip's solvers) from the biped's definition, once per
 /// definition. What cannot be posed keeps the default pose, noted.
 pub fn halo3_dead_rest_poses(source: &blam_tags::tag_file_backends::TagSource, game: blam_tags::game::GameId, m: &ScenarioModel, objects: &mut Halo3LevelObjects, notes: &mut Vec<String>) {
-    use blam_tags::text::TagNameIndex;
     let placed_dead = |object: &LevelObject| m.placements.get(object.placement as usize).is_some_and(|p| p.flags.dead && p.parent.is_none());
     let wanted: Vec<usize> = (0..objects.objects.len()).filter(|&i| takes_dead_rest_pose(game, placed_dead(&objects.objects[i]), &objects.objects[i])).collect();
     if wanted.is_empty() {
@@ -1583,7 +1582,6 @@ mod single_object_tests {
     
     
     
-    use blam_sim::objects::object_placement::*;
     
     
     
@@ -2053,7 +2051,6 @@ mod single_object_tests {
 mod mcc_fade_tests {
     use super::*;
     
-    use blam_sim::math::bounds::*;
     
     
     

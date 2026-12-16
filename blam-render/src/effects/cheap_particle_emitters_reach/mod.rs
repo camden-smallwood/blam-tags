@@ -29,7 +29,6 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_sim::render::render_exposure::stops_exposure;
-use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::cache::texture_cache::OwnedTexture;

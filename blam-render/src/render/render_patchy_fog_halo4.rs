@@ -42,7 +42,6 @@ use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path;
-use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::constant_texture;

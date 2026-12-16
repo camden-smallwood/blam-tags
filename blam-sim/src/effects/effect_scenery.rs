@@ -26,12 +26,10 @@ pub fn object_group_tag(group: &str) -> Option<[u8; 4]> {
     })
 }
 
-use std::sync::{Arc, Mutex, PoisonError};
-use crate::physics::collisions::LeafLocator as _;
+use std::sync::Arc;
 use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_zone_state::Level;
 use crate::objects::object_attachments::attachment_refs;
-use {crate::camera::flying_camera::FlyingCamera, crate::render::render_view::View};
 use crate::objects::object_placement::placement_transform;
 use blam_tags::game::GameId;
 

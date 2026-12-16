@@ -393,7 +393,7 @@ fn stored_offset(shape: &Shape, layers: u32, slot: u32, level: u32, level_bytes:
 }
 
 /// The engine's own offsets, to keep [`stored_offset`] honest in tests.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn engine_offset(format: BitmapFormat, shape: &Shape, layers: u32, slot: u32, level: u32) -> u64 {
     blam_tags::bitmap::subresource_offset(format, shape.width, shape.height, shape.stored_mips, layers, shape.order, slot, level)
 }
@@ -694,7 +694,6 @@ impl StoredBlocksTexture for StoredBlocks {
 #[cfg(test)]
 mod tests_halo3 {
     use super::*;
-    use blam_sim::tag_files::tag_loader::TagLoader;
     use std::sync::Arc;
     use blam_tags::bitmap::SamplerKind;
     use blam_sim::tag_files::test_kits::kit_source;

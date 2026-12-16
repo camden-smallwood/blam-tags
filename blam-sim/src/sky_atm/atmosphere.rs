@@ -1289,7 +1289,6 @@ pub fn halo3_weather(assembly: &Halo3LevelAssembly, effects: &[Option<TagRef>], 
 #[cfg(test)]
 mod weather_tests {
     use super::*;
-    use crate::effects::weather_halo1::WeatherSystemDefinition;
 
     fn tag(path: &str) -> TagRef {
         TagRef { group: "effect".into(), path: path.into() }

@@ -8,7 +8,6 @@ use crate::tag_files::tag_fields::{elements, has_flag};
 use crate::effects::tracer_properties_halo4::TracerPropertyExt;
 use crate::effects::tracer_properties_halo4::INVALID;
 use crate::effects::tracer_properties_halo4::MOST_PROFILES;
-use crate::effects::tracer_properties_halo4::ORIGIN_FADED;
 use crate::effects::tracer_properties_halo4::PROFILE_RANDOM;
 use crate::effects::tracer_properties_halo4::TRACER_RANDOM;
 use crate::effects::tracer_properties_halo4::TRACER_SEED_1;
@@ -21,7 +20,6 @@ use super::*;
 use crate::math::random_math::indexed_seeds;
 use blam_tags::TagFunction;
 use blam_tags::tag_function::{FunctionEncoding, FunctionType, H2Function};
-use std::sync::Arc;
 
 fn function(kind: FunctionType, low: f32, high: f32) -> TagFunction {
     let mut function = H2Function::new(kind);

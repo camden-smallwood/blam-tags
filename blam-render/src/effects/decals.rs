@@ -75,7 +75,6 @@ use blam_sim::math::bounds::Aabb;
 use blam_sim::math::bounds::IDENTITY_TRANSFORM;
 use blam_sim::visibility::visibility_collection::DistanceFade;
 use crate::render::render_picking::Picked;
-use crate::render::render_mesh::VertexFormat;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;

@@ -91,7 +91,9 @@ use blam_sim::render::render_view::View;
 
 #[cfg(test)]
 use crate::rasterizer::rasterizer::Gpu;
+#[cfg(test)]
 use crate::rasterizer::rasterizer_textures::GpuTexture;
+#[cfg(test)]
 use crate::rasterizer::rasterizer_errors::with_error_scope;
 #[cfg(test)]
 use blam_sim::math::bounds::BoundingSphere;

@@ -30,7 +30,6 @@ use crate::structures::structure_detail_objects_halo1::level::ce_place_detail_in
 use crate::render::render_structure_halo1::CeStructureBuilder;
 use blam_sim::decorators::decorator_tag_definitions::DecoratorSet;
 use crate::render::render::ModelGpuFrame;
-use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::decorators::decorators::draw_from_direct_view;
 use crate::decorators::decorators::shown_types;
@@ -38,8 +37,6 @@ use crate::rasterizer::DEPTH_CLEAR;
 use crate::render::views::render_object_view::ObjectDraw;
 use crate::render::render_scene::Scene;
 use crate::render::render_visibility::VisibleSet;
-#[cfg(test)]
-use crate::render::render_instance::DrawableTags;
 use crate::render::render_stages::DrawOrder;
 use crate::render::render_stages::PassFilter;
 use crate::render::render_stages::Select;

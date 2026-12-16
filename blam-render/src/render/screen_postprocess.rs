@@ -2129,7 +2129,6 @@ use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3Texture;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render_methods::render_method_types::SCENE_LDR_TEXTURE;
-use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::render::render_view::DepthConvention;
 use blam_sim::tag_files::tag_loader::reach_read_method;
 use crate::rasterizer::rasterizer_states::PassState;

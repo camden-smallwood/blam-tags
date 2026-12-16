@@ -51,8 +51,6 @@ use std::sync::Arc;
 use blam_sim::structures::structure_runtime_decals_halo4::{Halo4DecalInputs, Halo4DecalMesh, Halo4Decals};
 
 use crate::decorators::decorators_halo4::share_slot_samplers;
-#[cfg(test)]
-use crate::decorators::decorators_halo4::translated_pass;
 use crate::render_methods::render_method_submit::ALBEDO_TARGET;
 use crate::render::views::render_player_view_halo4::H4Exposure;
 use crate::render::views::render_player_view_halo4::H4Slot;
@@ -73,7 +71,6 @@ use blam_sim::render_methods::material_submit_halo4::H4Draw;
 use blam_sim::render_methods::material_submit_halo4::blend_constant;
 use blam_sim::render_methods::material_halo4::h4_blend;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_effect_material;
-use blam_sim::tag_files::tag_loader::TagLoader as TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::effects::decals::DECAL_FLOAT_BIAS;
 use crate::render::views::render_player_view::constant_texture;
@@ -83,7 +80,6 @@ use crate::render_methods::render_method_submit::material_texture;
 use crate::render_methods::render_method_submit::pass_state;
 use crate::render_methods::render_method_submit::sampler_groups;
 use crate::render_methods::render_method_submit::write_member;
-use crate::render::render_layer_filter::pick_kind;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::DepthBiasKey;

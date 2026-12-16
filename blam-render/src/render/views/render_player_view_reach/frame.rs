@@ -33,9 +33,12 @@
 //! (`RGBA16F`), where the game's is `R11G11B10F`: wider, and nothing reads
 //! its alpha in the game (the composite reads it only where nothing drew).
 
+#[cfg(test)]
 use std::sync::Arc;
 
+#[cfg(test)]
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
+#[cfg(test)]
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use crate::rasterizer::rasterizer_states::ShaderId;
@@ -53,7 +56,7 @@ use crate::render::render_stages::StageKind;
 use crate::render::render_stages::TargetDesc;
 use crate::render::render_stages::TargetSet;
 pub(crate) use crate::render::views::render_player_view::SCENE_DRAWABLES as LEVEL_TAGS;
-use crate::render::screen_postprocess_reach::{BLOOM_RESULT, ReachBloomChain, reach_bloom_chain};
+use crate::render::screen_postprocess_reach::{BLOOM_RESULT, ReachBloomChain};
 
 /// Stage 2: opaque parts' `shadow_generate`, depth only.
 pub const Z_PREPASS: EntryName = EntryName("reach_z_prepass");

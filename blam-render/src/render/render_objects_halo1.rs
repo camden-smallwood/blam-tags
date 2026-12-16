@@ -55,15 +55,14 @@ use std::sync::Arc;
 
 use blam_sim::objects::object_placement::CreatedObject;
 use blam_sim::scenario::scenario::Placement;
-use blam_sim::objects::object_attachments_halo1::{Halo1Attachment, Halo1ShadowMatrix};
+use blam_sim::objects::object_attachments_halo1::Halo1ShadowMatrix;
 use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, halo1_camera_cluster};
 use blam_sim::scenario::scenario_zone_state::Level;
-use blam_sim::tag_files::BackendTags;
 
 use blam_sim::objects::lights_halo1::dynamic_light::{CeDynamicLight, CeLightLooks, ce_object_lights, ce_object_point_lights};
 use blam_sim::objects::lights_halo1::level_flare::{CeLightFlare, ce_object_light_flares};
 use blam_sim::objects::object_definitions_halo1::{DefinitionFacts, ce_region_permutation, change_colors, definition_facts, function_state};
-use blam_sim::render::render_objects_static_lighting_halo1::{CeObjectLighting, Halo1LightingBsp, Halo1ObjectLight, halo1_definition_flags_read, halo1_object_light_at};
+use blam_sim::render::render_objects_static_lighting_halo1::{Halo1LightingBsp, Halo1ObjectLight, halo1_definition_flags_read, halo1_object_light_at};
 use blam_sim::render::render_sky_halo1::{CeSkyAnimation, SkyAnimationRead, animation_weights, scenery_draw, scenery_permutation};
 use crate::render::render_picking::skinned_vertex_position;
 use blam_tags::math::RealPoint3d;

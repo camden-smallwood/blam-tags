@@ -227,10 +227,6 @@ pub fn validate_h2_stages(stages: &H2Stages) -> Result<(), String> {
 mod tests {
     use super::*;
     use super::validate_h2_stages as validate;
-    use blam_shade::link_dx9::BLOCK_OPENING;
-
-
-    const VERTEX: &str = "#version 330\nin vec3 a_position;\nin vec2 a_texcoord;\nuniform vec3 u_center;\nuniform vec4 u_bones[6];\nout vec2 v_uv;\nvec4 clip_position(vec3 p) { return vec4(p - u_center, 1.0); }\ninvariant gl_Position;\nout vec4 v_tc0;\nout float v_fog;\nuniform vec4 u_texture_rows[10];\nvoid main() {\n    vec3 position = a_position;\n    gl_Position = clip_position(position);\n    v_tc0 = vec4(a_texcoord, 0.0, 1.0) * u_texture_rows[0];\n    v_fog = 1.0;\n}\n";
 
     const PIXEL: &str = "#version 330\nin vec4 v_color0;\nin vec4 v_tc0;\nin float v_fog;\nout vec4 out_color;\nuniform vec4 c1;\nuniform sampler2D s0;\nvec4 pixel_main() {\n    return texture(s0, v_tc0.xy) * c1;\n}\nvoid main() { out_color = pixel_main(); }\n";
 
@@ -292,7 +288,6 @@ mod tests {
         use blam_shade::translate::decorator_vertex_shaders_halo2::decorator_vertex_source;
         use blam_sim::decorators::decorators_halo2::DecoratorSlot;
         use blam_sim::tag_files::test_kits::kit_source;
-        use blam_sim::tag_files::tag_loader::TagLoader;
         use blam_tags::game::GameId;
         use blam_shade::hlsl::emit::Stage;
         use blam_shade::hlsl::naga_check::naga_check;

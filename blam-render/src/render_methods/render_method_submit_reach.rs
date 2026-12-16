@@ -2210,7 +2210,6 @@ mod tests {
     /// split resolves to the defaults.
     #[test]
     fn forge_halo_far_sea_takes_its_specular_color_by_angle() {
-        use blam_sim::tag_files::tag_loader::TagLoader;
         use blam_tags::render_method::{ParameterSource, RenderMethod, ResolvedRenderMethod, ResolvedValue};
         let Some(source) = blam_sim::tag_files::test_kits::kit_source(blam_tags::game::GameId::HaloReach) else {
             eprintln!("no Reach kit, skipped");

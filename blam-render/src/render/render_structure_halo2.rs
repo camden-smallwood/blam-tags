@@ -124,7 +124,6 @@ use crate::render_methods::render_method_submit_halo2::prepare_draw_pass_stored;
 use blam_sim::render_methods::render_method_definitions_halo2::passes::resolve_h2_layer_passes;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use crate::render_methods::render_method_submit_dx9::PASS_GLSL_VERSION;
-use blam_sim::render::pass_animation_dx9::animation_function;
 use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::bitmaps::bitmap_images::Image;

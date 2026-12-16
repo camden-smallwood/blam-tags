@@ -367,7 +367,6 @@ pub fn read_h2_attached_features<F, R>(
     R: crate::objects::objects::ObjectReader + ?Sized,
 {
     use crate::objects::object_attachments::named;
-    use std::borrow::Borrow;
     let crate::tag_files::object_load::load_cx::LoadCx {
         reader,
         object,

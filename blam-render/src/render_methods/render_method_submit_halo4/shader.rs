@@ -4,7 +4,6 @@
 //! the engine's (`blam_sim::render_methods::material_halo4`).
 
 use crate::host::RenderLoader;
-use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
 use blam_shade::hlsl::parse::Program;
 use blam_shade::hlsl::emit::Stage;

@@ -797,7 +797,6 @@ mod tests {
         use blam_sim::tag_files::tag_fields::object_block;
         use blam_sim::tag_files::test_kits::kit_root;
         use blam_sim::tag_files::test_kits::kit_source_at;
-        use blam_sim::tag_files::tag_loader::TagLoader;
         use blam_tags::game::GameId;
         use blam_shade::interface::{TextureOrigin, texture_binding_name};
         let root = kit_root(GameId::HaloReach)?;
@@ -943,7 +942,6 @@ mod tests {
     fn a_halogram_reads_no_opacity_texture_and_glass_still_does() {
         use blam_sim::tag_files::test_kits::kit_root;
         use blam_sim::tag_files::test_kits::kit_source_at;
-        use blam_sim::tag_files::tag_loader::TagLoader;
         use blam_tags::game::GameId;
         let Some(root) = kit_root(GameId::HaloReach) else { return };
         let source = kit_source_at(&root, GameId::HaloReach);

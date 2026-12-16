@@ -69,7 +69,6 @@ use crate::render::render_structure_halo1::put_view;
 use crate::render::render_structure_halo1::structure_layout;
 use crate::render::render_structure_halo1::texture_or;
 use crate::render::render_structure_halo1::wrap;
-use blam_sim::tag_files::tag_options_halo1::CeOption;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::bitmaps::bitmap_images::decode_game_image;

@@ -9,6 +9,8 @@ pub mod cubemaps;
 pub mod decorators;
 pub mod effects;
 pub mod gpu_particle;
+// The explicit path keeps rustc from taking Ares' `main` module for a binary root (`special_module_name`).
+#[path = "main/mod.rs"]
 pub mod main;
 pub mod objects;
 pub mod rasterizer;

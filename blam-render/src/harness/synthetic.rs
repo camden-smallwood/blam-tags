@@ -8,31 +8,47 @@
 //! samplers, and a moved quad for determinism. The scenes port the proof
 //! round's (research 3, sections 3c, 3d, 3e, 3f, 3i, 6).
 
-use crate::rasterizer::rasterizer_textures::StoredBlocksTexture as _;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use blam_tags::bitmap::format::mip_extent;
-use blam_tags::bitmap::{BitmapFormat, P8Palette, SubresourceOrder};
+use blam_tags::bitmap::{BitmapFormat, P8Palette};
+#[cfg(test)]
+use blam_tags::bitmap::SubresourceOrder;
+#[cfg(test)]
 use wgpu::util::DeviceExt as _;
 
+#[cfg(test)]
 use crate::harness::device::gpu_for;
+#[cfg(test)]
 use crate::harness::gates::Golden;
+#[cfg(test)]
 use crate::harness::gates::check_golden;
+#[cfg(test)]
 use crate::harness::gates::compare;
 use crate::harness::gates::compare_f32;
+#[cfg(test)]
 use crate::harness::gates::sha256_hex;
+#[cfg(test)]
 use crate::harness::shot::shoot_into;
 use crate::rasterizer::rasterizer_states::ShaderStageDesc;
+#[cfg(test)]
 use crate::rasterizer::rasterizer_states::VertexBufferDesc;
+#[cfg(test)]
 use blam_tags::math::half_to_f32;
 use crate::rasterizer::rasterizer_readback::read_back;
+#[cfg(test)]
 use crate::rasterizer::rasterizer_readback::read_back_depth;
+#[cfg(test)]
 use crate::rasterizer::rasterizer_render_targets::depth_format;
+#[cfg(test)]
 use crate::rasterizer::rasterizer_textures::upload_raw;
+#[cfg(test)]
 use crate::rasterizer::CompareKey;
 use crate::rasterizer::CullKey;
+#[cfg(test)]
 use crate::rasterizer::DEPTH_CLEAR;
+#[cfg(test)]
 use crate::rasterizer::Filter;
 use crate::rasterizer::FrameUniforms;
 use crate::rasterizer::Gpu;
@@ -42,25 +58,34 @@ use crate::rasterizer::PipelineCache;
 use crate::rasterizer::PipelineDesc;
 use crate::rasterizer::PipelineKey;
 use crate::rasterizer::PipelineState;
+#[cfg(test)]
 use crate::rasterizer::PolygonKey;
+#[cfg(test)]
 use crate::rasterizer::SamplerCache;
+#[cfg(test)]
 use crate::rasterizer::SamplerState;
+#[cfg(test)]
 use crate::rasterizer::SceneTargets;
 use crate::rasterizer::ShaderId;
 use crate::rasterizer::TargetSetId;
 use crate::rasterizer::TextureKind;
 use crate::rasterizer::TextureUpload;
+#[cfg(test)]
 use crate::rasterizer::UploadError;
 use crate::rasterizer::VertexLayoutId;
 use crate::rasterizer::upload_texture;
+#[cfg(test)]
 use crate::rasterizer::with_error_scope;
+#[cfg(test)]
 use crate::render::FrameStats;
 
 // ---------------------------------------------------------------- helpers
 
 /// A deterministic byte source.
+#[cfg(test)]
 struct Lcg(u64);
 
+#[cfg(test)]
 impl Lcg {
     fn next(&mut self) -> u32 {
         self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -76,6 +101,7 @@ impl Lcg {
     }
 }
 
+#[cfg(test)]
 fn floats_to_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -154,6 +180,7 @@ fn uniform_resource(uniforms: &FrameUniforms) -> wgpu::BindingResource<'_> {
     })
 }
 
+#[cfg(test)]
 fn depth_attachment(view: &wgpu::TextureView, format: wgpu::TextureFormat, load: wgpu::LoadOp<f32>) -> wgpu::RenderPassDepthStencilAttachment<'_> {
     wgpu::RenderPassDepthStencilAttachment {
         view,
@@ -188,6 +215,7 @@ fn pass<'a>(
     })
 }
 
+#[cfg(test)]
 const FULLSCREEN_WGSL: &str = r"
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -384,6 +412,7 @@ fn the_target_pool_keeps_three_sizes() {
 
 // ---------------------------------------------------------- reversed depth
 
+#[cfg(test)]
 const REVZ_WGSL: &str = r"
 struct Camera { projection: mat4x4<f32> }
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -396,16 +425,24 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec3<f3
 }
 ";
 
+#[cfg(test)]
 const REVZ_NEAR: f32 = 0.01;
+#[cfg(test)]
 const REVZ_FAR: f32 = 1e5;
+#[cfg(test)]
 const REVZ_DISTANCE: f32 = 10_000.0;
 /// Depth runs DISTANCE ± TILT across the quads.
+#[cfg(test)]
 const REVZ_TILT: f32 = 50.0;
+#[cfg(test)]
 const REVZ_EXTENT: f32 = 0.4;
+#[cfg(test)]
 const REVZ_SIZE: u32 = 256;
+#[cfg(test)]
 const REVZ_WINDOW: std::ops::Range<u32> = 83..173;
 
 /// Column-major, view space looking down -Z, clip z in 0..1; far 1e5.
+#[cfg(test)]
 fn revz_projection(reversed: bool) -> [f32; 16] {
     let focal = 1.0 / 30.0_f32.to_radians().tan();
     let (n, f) = (REVZ_NEAR, REVZ_FAR);
@@ -415,6 +452,7 @@ fn revz_projection(reversed: bool) -> [f32; 16] {
 
 /// A quad over NDC ±EXTENT, `left` units away at its left edge and `right`
 /// at its right; position and colour per vertex.
+#[cfg(test)]
 fn revz_quad(left: f32, right: f32, color: [f32; 3]) -> Vec<f32> {
     let focal = 1.0 / 30.0_f32.to_radians().tan();
     let ray = REVZ_EXTENT / focal;
@@ -428,6 +466,7 @@ fn revz_quad(left: f32, right: f32, color: [f32; 3]) -> Vec<f32> {
 
 /// Draw the near (red) and far (green) quads `s` apart in the given order;
 /// the picture, and pixels in the window not showing the near quad.
+#[cfg(test)]
 fn revz_draw(gpu: &Gpu, cache: &PipelineCache, reversed: bool, s: f32, near_first: bool) -> (Vec<u8>, usize) {
     let near = revz_quad(REVZ_DISTANCE - REVZ_TILT, REVZ_DISTANCE + REVZ_TILT, [1.0, 0.0, 0.0]);
     let far = revz_quad(REVZ_DISTANCE - REVZ_TILT + s, REVZ_DISTANCE + REVZ_TILT + s, [0.0, 1.0, 0.0]);
@@ -794,6 +833,7 @@ fn uploads_refuse_what_they_cannot_hold() {
 
 // ------------------------------------------------------------- instances
 
+#[cfg(test)]
 const INSTANCES_WGSL: &str = r"
 struct Out { @builtin(position) position: vec4<f32>, @location(0) @interpolate(flat) id: u32 }
 @vertex fn vs(@location(0) id: u32) -> Out {
@@ -808,9 +848,11 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) @interpolate(f
 }
 ";
 
+#[cfg(test)]
 const INSTANCE_SIZE: [u32; 2] = [512, 400];
 
 /// Draw `ids` as one instanced point draw, each on pixel `id`.
+#[cfg(test)]
 fn draw_instances(gpu: &Gpu, cache: &PipelineCache, ids: &[u32]) -> Vec<u8> {
     let buffer = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("instances"),
@@ -849,6 +891,7 @@ fn draw_instances(gpu: &Gpu, cache: &PipelineCache, ids: &[u32]) -> Vec<u8> {
 
 /// Covered pixels, and covered pixels whose colour isn't their own index
 /// or lie at or past `n`.
+#[cfg(test)]
 fn instance_errors(pixels: &[u8], n: usize) -> (usize, usize) {
     let mut covered = 0;
     let mut wrong = 0;
@@ -894,6 +937,7 @@ fn two_hundred_thousand_instances_draw_in_one_call() {
 
 // ---------------------------------------------------- equal-depth multipass
 
+#[cfg(test)]
 const PASS_A_GLSL: &str = "#version 450 core
 INVARIANTlayout(std140, set = 0, binding = 0) uniform U_vert {
     mat4x4 View_Projection;
@@ -922,6 +966,7 @@ void main() {
 /// The proof's `B2` stage (rigid): the same position expression inside
 /// fog, extrusion, shadow projection, an `fma` and a light loop, with the
 /// block's members in another order.
+#[cfg(test)]
 const PASS_B_GLSL: &str = "#version 450 core
 INVARIANTlayout(std140, set = 0, binding = 0) uniform U_vert {
     vec4 v_lighting_constant_0;
@@ -990,6 +1035,7 @@ void main() {
 }
 ";
 
+#[cfg(test)]
 const PASS_B_FRAGMENT_GLSL: &str = "#version 450 core
 layout(location = 0) in vec4 v_TEXCOORD0;
 layout(location = 1) in vec4 v_TEXCOORD1;
@@ -1005,11 +1051,15 @@ void main() {
 }
 ";
 
+#[cfg(test)]
 const EQ_GRID: u32 = 160;
+#[cfg(test)]
 const EQ_SIZE: u32 = 512;
 
+#[cfg(test)]
 type M4 = [[f64; 4]; 4];
 
+#[cfg(test)]
 fn mul(a: &M4, b: &M4) -> M4 {
     let mut out = [[0.0; 4]; 4];
     for (c, column) in out.iter_mut().enumerate() {
@@ -1021,6 +1071,7 @@ fn mul(a: &M4, b: &M4) -> M4 {
 }
 
 /// Column-major look-at, view space looking down -Z, world Z up.
+#[cfg(test)]
 fn look_at(eye: [f64; 3], target: [f64; 3]) -> M4 {
     let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -1041,15 +1092,18 @@ fn look_at(eye: [f64; 3], target: [f64; 3]) -> M4 {
 }
 
 /// Reversed depth with a far plane, column-major.
+#[cfg(test)]
 fn reversed_projection(fov_y_degrees: f64, near: f64, far: f64) -> M4 {
     let focal = 1.0 / (fov_y_degrees.to_radians() / 2.0).tan();
     [[focal, 0.0, 0.0, 0.0], [0.0, focal, 0.0, 0.0], [0.0, 0.0, near / (far - near), -1.0], [0.0, 0.0, near * far / (far - near), 0.0]]
 }
 
+#[cfg(test)]
 fn m4_f32(m: &M4) -> Vec<f32> {
     m.iter().flatten().map(|&v| v as f32).collect()
 }
 
+#[cfg(test)]
 struct EqMesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -1060,6 +1114,7 @@ struct EqMesh {
 
 /// A bumpy slanted sheet from 2 to 900 units ahead, positions compressed to
 /// 0..1 as the game stores them; position, texcoord, normal (32 bytes).
+#[cfg(test)]
 fn eq_mesh(gpu: &Gpu) -> EqMesh {
     let mut rng = Lcg(42);
     let n = EQ_GRID as usize;
@@ -1112,6 +1167,7 @@ fn eq_mesh(gpu: &Gpu) -> EqMesh {
 }
 
 /// Write `values` at byte `offset` of `block`.
+#[cfg(test)]
 fn put(block: &mut [u8], offset: usize, values: &[f32]) {
     for (i, v) in values.iter().enumerate() {
         block[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
@@ -1120,6 +1176,7 @@ fn put(block: &mut [u8], offset: usize, values: &[f32]) {
 
 /// Pixels pass A covered, and pixels of those pass B (`Equal`, another
 /// pipeline and stage) left undrawn, for one camera.
+#[cfg(test)]
 fn eq_holes(gpu: &Gpu, cache: &PipelineCache, mesh: &EqMesh, invariant: bool, eye: [f64; 3], target: [f64; 3]) -> (usize, usize) {
     let view = look_at(eye, target);
     let vp = mul(&reversed_projection(60.0, 0.4, 2000.0), &view);
@@ -1269,9 +1326,12 @@ fn equal_depth_multipass_needs_invariant_position() {
 
 // ------------------------------------------------- textures and samplers
 
+#[cfg(test)]
 const TEXTURES: u32 = 24;
+#[cfg(test)]
 const SAMPLERS: u32 = 16;
 
+#[cfg(test)]
 fn many_textures_fragment() -> String {
     use std::fmt::Write as _;
     let mut s = String::from("#version 450 core\n");
@@ -1289,6 +1349,7 @@ fn many_textures_fragment() -> String {
     s
 }
 
+#[cfg(test)]
 const FULLSCREEN_GLSL: &str = "#version 450 core
 void main() {
     int i = int(gl_VertexIndex);
@@ -1298,6 +1359,7 @@ void main() {
 ";
 
 /// Draw the 24-texture stage with samplers `states[k]`: one pixel a texture.
+#[cfg(test)]
 fn draw_many_textures(gpu: &Gpu, cache: &PipelineCache, samplers: &mut SamplerCache, states: &[SamplerState]) -> Vec<u8> {
     let mut entries = Vec::new();
     for i in 0..TEXTURES {
@@ -1362,6 +1424,7 @@ fn draw_many_textures(gpu: &Gpu, cache: &PipelineCache, samplers: &mut SamplerCa
 
 /// What pixel `i` should read: texel 0 through a point sampler, three
 /// quarters of texel 0 and a quarter of texel 1 through a bilinear one.
+#[cfg(test)]
 fn many_textures_expected(point: impl Fn(u32) -> bool) -> Vec<u8> {
     (0..TEXTURES)
         .flat_map(|i| {
@@ -1400,6 +1463,7 @@ fn a_stage_binds_more_than_sixteen_textures_through_shared_samplers() {
 
 // ------------------------------------------------- determinism and targets
 
+#[cfg(test)]
 const QUAD_WGSL: &str = r"
 struct U { angle: f32, scale: f32, pad0: f32, pad1: f32 }
 @group(0) @binding(0) var<uniform> u: U;
@@ -1421,6 +1485,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
 }
 ";
 
+#[cfg(test)]
 const TONEMAP_WGSL: &str = r"
 @group(0) @binding(0) var hdr: texture_2d<f32>;
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -1435,11 +1500,13 @@ const TONEMAP_WGSL: &str = r"
 }
 ";
 
+#[cfg(test)]
 const QUAD_SIZE: [u32; 2] = [160, 120];
 
 /// A trilinear-mipmapped quad, rotated by `angle`, into the scene's HDR
 /// target (values above 1), then tone-mapped and sRGB-encoded into its LDR
 /// target in a second pass.
+#[cfg(test)]
 fn draw_quad(gpu: &Gpu, cache: &PipelineCache, samplers: &mut SamplerCache, texture: &GpuTexture, angle: f32) -> crate::harness::shot::Shot {
     let targets = SceneTargets::new(gpu, QUAD_SIZE);
     let mut uniforms = FrameUniforms::default();
@@ -1512,12 +1579,14 @@ fn draw_quad(gpu: &Gpu, cache: &PipelineCache, samplers: &mut SamplerCache, text
     })
 }
 
+#[cfg(test)]
 fn targets_hdr_format() -> wgpu::TextureFormat {
     crate::rasterizer::rasterizer_render_targets::HDR_FORMAT
 }
 
 /// A mipmapped BGRA8 checker whose levels differ in colour, so trilinear
 /// filtering shows in the picture.
+#[cfg(test)]
 fn checker(size: u32, mips: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     for level in 0..mips {

@@ -68,6 +68,7 @@ use blam_sim::render::render_lens_flares_halo2::{FlareCamera, SkyLensFlare, sky_
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
+#[cfg(test)]
 use blam_sim::render::render_view::DepthConvention;
 use crate::sky_atm::atmosphere_fog_reach::screen_quad_layout;
 use crate::sky_atm::atmosphere_fog_reach::screen_quad_mesh;
@@ -102,7 +103,9 @@ use crate::render::render_stages::StageDesc;
 use crate::render_methods::render_method_submit_halo2::H2_TARGET_FORMAT;
 use crate::render::screen_postprocess_halo2::H2_SCREEN;
 use crate::render::screen_postprocess_halo2::LINEAR_CLAMP;
-use blam_sim::render::render_lens_flares_halo2::{SUN_GLOW_SIZE, SunGlowSquare, sun_glow_fade, sun_glow_square};
+use blam_sim::render::render_lens_flares_halo2::{SUN_GLOW_SIZE, SunGlowSquare, sun_glow_square};
+#[cfg(test)]
+use blam_sim::render::render_lens_flares_halo2::sun_glow_fade;
 
 /// The mask pass (`clear_alpha` is the stage's clear).
 pub const SUN_GLOW_MASK_ENTRY: EntryName = EntryName("h2 sun glow mask");

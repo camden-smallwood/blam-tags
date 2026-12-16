@@ -254,7 +254,7 @@ use blam_sim::scenario::scenario_fog_halo2::{PlanarFlags, RASTERIZER_FOG_PLANAR_
 use blam_sim::decorators::decorators_halo2::gather_decorators;
 use blam_sim::objects::object_change_colors_halo2::placement_change_colors;
 use blam_sim::objects::object_placement_halo2::{object_group_tag, placement_transform};
-use blam_sim::structures::structures_halo2::{H2Probe, h2_probe_sample, h2_probes_of};
+use blam_sim::structures::structures_halo2::{H2Probe, h2_probes_of};
 use blam_sim::geometry::geometry_definitions_halo2::h2_prt_lighting;
 use crate::render::views::render_player_view::LevelSource;
 use blam_sim::math::bounds::Aabb;

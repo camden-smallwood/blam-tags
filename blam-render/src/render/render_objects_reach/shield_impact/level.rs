@@ -17,7 +17,6 @@ use crate::render::render_objects_reach::shield_impact::shield_mesh;
 use crate::render::render_objects_reach::ReachObjectMeshes;
 use blam_sim::effects::cheap_attachments_reach::{EffectShieldPart, always_shield, effect_shield_parts};
 use blam_sim::objects::lights::OBJECT_FUNCTION_TIME;
-use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::effects::effect_scenery::object_group_tag;
 use crate::render::render_objects::Halo3LevelObjects;

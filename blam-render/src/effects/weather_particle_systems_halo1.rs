@@ -7,6 +7,7 @@ use blam_sim::effects::weather_halo1::{
 };
 use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1BspAssembly, Halo1LevelAssembly};
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
+#[cfg(test)]
 use blam_sim::tag_files::TagRef;
 use blam_tags::bitmap::BitmapDefinition;
 use crate::effects::effects::add_part;

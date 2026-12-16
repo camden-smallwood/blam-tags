@@ -22,8 +22,6 @@ use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::render_methods::render_method_submit::ResolvedMaterial;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use blam_sim::decorators::decorator_tag_definitions::DecoratorShader;
-use crate::structures::structure_detail_objects_halo1::DetailFacing;
-use crate::structures::structure_detail_objects_halo1::detail_object_pass;
 use blam_tags::game::GameId;
 use blam_tags::bitmap::SamplerKind;
 use blam_shade::hlsl::emit::Stage;

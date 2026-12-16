@@ -87,7 +87,9 @@ use crate::rasterizer::rasterizer_textures::StoredBlocksTexture as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_sim::render::render_water_halo2::{Halo2Water, ROW, WaterCamera, water_grid, water_transform};
+use blam_sim::render::render_water_halo2::{Halo2Water, water_grid};
+#[cfg(test)]
+use blam_sim::render::render_water_halo2::{WaterCamera, water_transform};
 use blam_tags::TagStruct;
 
 use crate::decorators::decorators_halo2::DecoratorVertex;

@@ -75,8 +75,6 @@ use blam_sim::render::render_view::{MAT4_IDENTITY, Mat4};
 use crate::render::views::render_player_view::BitmapSource;
 use crate::render::render_lightmap_shadows::invert4;
 use crate::rasterizer::rasterizer_states::BlendKey;
-use crate::rasterizer::rasterizer_states::CompareKey;
-use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;

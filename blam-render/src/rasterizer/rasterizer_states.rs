@@ -704,7 +704,7 @@ impl PipelineCache {
     }
 
     /// Whether `key` is held, noting no use (a test's look).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn has(&self, key: &PipelineKey) -> bool {
         self.shared.states().contains_key(key)
     }

@@ -42,7 +42,6 @@ use blam_sim::decorators::decorator_bake::{baked_light, placement_light};
 use blam_sim::decorators::decorator_lod_reach::blocks;
 use crate::render::render::ModelGpuFrame;
 use blam_sim::effects::screen_effect::Gen3ScreenSettings;
-use blam_sim::tag_files::tag_loader::TagLoader as TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderCache, ShaderStage};
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::BitmapSource;

@@ -62,54 +62,46 @@
 //! (`ParticleMaterial` holds them).
 
 use crate::gpu_particle::light_volume_gpu_halo4::H4LightVolume as _;
-use crate::rasterizer::rasterizer_textures::StoredBlocksTexture as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(test)]
 use blam_tags::bitmap::SubresourceOrder;
 
 use blam_sim::objects::antennas::spring::AntennaSprings;
 use blam_sim::models::model_features::paths;
 use blam_sim::render::render_quads::AntennaQuad;
-use blam_sim::render::render_quads::GlobalSortLayer;
 use blam_sim::render::render_view::camera_view_frame;
 use blam_sim::effects::effects::EffectOnsets;
 use crate::render::render::ModelGpuFrame;
-use blam_sim::objects::object_functions::FunctionValues;
-use blam_sim::effects::strips::Gen3StripAt;
 use blam_sim::effects::strips::Gen3StripField;
 use crate::render::lighting_interface::gen3_lighting_constants;
 use blam_sim::render::render_exposure::stops_exposure;
 use blam_sim::render::render_blend::Gen3Blend;
 use blam_sim::effects::cheap_particles_reach::CheapField;
+#[cfg(test)]
 use blam_sim::effects::cheap_particles_reach::CheapRenderTexture;
-use blam_sim::effects::particles::ParticleDraw;
 use blam_sim::effects::particles::ParticleField;
 use blam_sim::effects::particles::SimFrame;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
+#[cfg(test)]
 use crate::cache::texture_cache::OwnedTexture;
-use crate::cache::texture_cache::TextureKey;
-use crate::cache::texture_cache::TextureSource;
-use blam_sim::render::render_view::View;
 use crate::effects::effects::particle_stage;
-use crate::effects::particle_emitter_material::CornerFeed;
 use crate::effects::particle_emitter_material::MaterialFeed;
 use crate::effects::particle_emitter_material::ParticleMaterial;
 use crate::effects::particle_emitter_material::map_texture;
 use crate::effects::particle_emitter::depth_terms;
-use crate::effects::particle_emitter::pack_corners;
 use crate::effects::particle_emitter::particle_layout;
-use blam_sim::render::render_view::view_frame_of;
 use crate::render_methods::render_method_submit::pass_state;
 use crate::render_methods::render_method_submit_halo1::image_texture;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
+#[cfg(test)]
 use crate::rasterizer::rasterizer_textures::TextureKind;
 use blam_sim::math::bounds::Aabb;
 use blam_sim::math::bounds::IDENTITY_TRANSFORM;
@@ -143,9 +135,10 @@ use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::StageKind;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
-use blam_shade::interface::{SamplerBinding, StorageBinding, TextureBinding, TextureKind as InterfaceTextureKind, WgpuInterface, sampler_binding, texture_binding};
 pub(crate) use crate::gpu_particle::light_volume_gpu::sort_layer_of;
-use crate::effects::cheap_particle_emitters_reach::{CHEAP_WGSL, CheapPart, cheap_state, cheap_texture_bytes};
+use crate::effects::cheap_particle_emitters_reach::CheapPart;
+#[cfg(test)]
+use crate::effects::cheap_particle_emitters_reach::{CHEAP_WGSL, cheap_state, cheap_texture_bytes};
 use crate::gpu_particle::contrail_gpu_reach::{StripFeed, StripState};
 
 /// The antennas' entry and stage.

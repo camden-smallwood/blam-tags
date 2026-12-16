@@ -2,10 +2,12 @@
 //! decorators. The games' fade rules are the engine's
 //! (`blam_sim::visibility::visibility_collection`).
 
+#[cfg(test)]
 use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::length;
+#[cfg(any(test, feature = "test-support"))]
 use blam_sim::math::bounds::sub;
 use crate::render::render_mesh::MeshId;
+#[cfg(any(test, feature = "test-support"))]
 use blam_sim::render::render_view::View;
 use blam_sim::visibility::visibility_collection::FadeRange;
 #[cfg(any(test, feature = "test-support"))]

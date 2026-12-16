@@ -1360,7 +1360,6 @@ mod tests {
     #[test]
     fn foliage_casts_through_its_own_alpha_tested_shadow_generate() {
         use blam_sim::models::models::RenderModelMaterial;
-        use blam_sim::tag_files::tag_loader::TagLoader;
         use crate::render::render_lightmap_shadows::SHADOW_GENERATE;
         use blam_tags::game::GameId;
         let Some(source) = blam_sim::tag_files::test_kits::kit_source(GameId::Halo4) else {

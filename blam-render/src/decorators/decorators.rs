@@ -576,7 +576,6 @@ use blam_sim::decorators::decorator_bake::baked_light;
 use crate::decorators::decorator_instances::pack;
 use blam_sim::decorators::decorator_bake::placement_light;
 use crate::render::render::ModelGpuFrame;
-use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::scenario::wind_halo4::WindRule;

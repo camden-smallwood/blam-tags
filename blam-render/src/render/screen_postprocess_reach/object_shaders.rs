@@ -21,7 +21,6 @@ use crate::gpu_particle::light_volume_gpu_reach::put_target;
 use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
 use crate::render::render::ModelGpuFrame;
 use blam_sim::effects::screen_effect::Gen3ScreenShader;
-use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::render::render_view::DepthConvention;
 use crate::render_methods::render_method_submit::sampler_groups;
 use crate::render::screen_postprocess::SCREEN_COPY_FORMAT;

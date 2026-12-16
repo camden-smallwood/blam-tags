@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use crate::render::render_view::View;
-use crate::math::real_math::cross as cross3;
 
 /// `render_setup_tiling_constants`' smallest vertical field of view
 /// (`standard_vertical_field_of_view`, MCC `0x1821D88CC`), radians.
@@ -234,7 +233,6 @@ impl<'a> OcclusionMap<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effects::weather_halo1::WeatherSystemDefinition;
 
     /// `wrap_to_tile`: a point inside the box stays put; one outside comes
     /// back inside, moved by whole box sizes along its axes; the box is the

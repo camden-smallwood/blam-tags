@@ -16,8 +16,6 @@ use blam_tags::TagFile;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_tags::bitmap::SamplerKind;
 use blam_sim::render::render_method_resolve_halo1::{halo1_bitmap_count, halo1_image_index, resolve_halo1_slots};
-#[cfg(test)]
-use blam_sim::render::render_method_resolve_halo1::ModelShaderScales;
 use std::collections::HashMap;
 
 /// What a resolve keeps of Halo CE's across a model's materials.

@@ -71,7 +71,9 @@
 
 use std::sync::Arc;
 
-use blam_sim::structures::structure_lighting_info_halo4::{H4ForwardSpot, Halo4DynamicLight, Halo4GoboTile, Halo4LightType, draws_forward};
+use blam_sim::structures::structure_lighting_info_halo4::{H4ForwardSpot, Halo4GoboTile};
+#[cfg(test)]
+use blam_sim::structures::structure_lighting_info_halo4::{Halo4DynamicLight, Halo4LightType};
 
 use crate::render_methods::render_method_submit_halo4::H4LevelGlobals;
 

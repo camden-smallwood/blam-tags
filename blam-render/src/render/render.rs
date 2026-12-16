@@ -584,7 +584,7 @@ fn cluster_two_pass_keys(scene: &Scene, items: &[Item]) -> Vec<(u8, u32, u8)> {
             }
             #[cfg(any(test, feature = "test-support"))]
             let own = OWN_CLUSTER_KEYS.with(std::cell::Cell::get);
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-support")))]
             let own = false;
             let cluster = if instanced && !own { next_structure[i].or(instance.cluster) } else { instance.cluster };
             let rank = cluster.map_or(u32::MAX, |cluster| {
@@ -1674,7 +1674,7 @@ pub fn run_frame(
         });
         #[cfg(any(test, feature = "test-support"))]
         let timing = STAGE_TIMER.with_borrow_mut(|timer| timer.as_mut().and_then(|timer| timer.next(stage.name)));
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let timing: Option<(wgpu::QuerySet, u32)> = None;
         let timestamp_writes = timing.as_ref().map(|(set, at)| wgpu::RenderPassTimestampWrites {
             query_set: set,
@@ -3854,6 +3854,7 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) colour: vec4<f32> 
 }
 
 
+#[cfg(test)]
 use crate::render::render_transparents::TRANSPARENT_ENTRY;
 #[cfg(test)]
 use crate::render::render_transparents::TransparentCount;
@@ -3861,49 +3862,73 @@ use crate::render::render_transparents::TransparentCount;
 use crate::render::render_transparents::structure_transparents;
 #[cfg(test)]
 use crate::render::render_transparents::transparents_stage;
+#[cfg(test)]
 use crate::render::render_patchy_fog::PATCHY_FOG;
+#[cfg(test)]
 use crate::render::render_patchy_fog::PATCHY_FOG_STRIDE;
+#[cfg(test)]
 use crate::render::render_patchy_fog::PATCHY_FOG_WINDOW_BOUNDS;
-use crate::render::render_patchy_fog::PatchyFog;
+#[cfg(test)]
 use crate::render::render_patchy_fog::PatchyFogGlobals;
+#[cfg(test)]
 use crate::render::render_patchy_fog::PatchyFogSetting;
+#[cfg(test)]
 use crate::render::render_patchy_fog::PatchyFogState;
+#[cfg(test)]
 use crate::render::render_patchy_fog::PatchyFogWeighted;
+#[cfg(test)]
 use crate::render::render_patchy_fog::inverse_z_transform;
+#[cfg(test)]
 use crate::render::render_patchy_fog::multiply_add_blend;
+#[cfg(test)]
 use crate::render::render_patchy_fog::patchy_fog_constants;
+#[cfg(test)]
 use crate::render::render_patchy_fog::patchy_fog_layout;
+#[cfg(test)]
 use crate::render::render_patchy_fog::patchy_fog_quad;
 use std::sync::Mutex;
 
-use blam_tags::TagStruct;
 
 use crate::cache::texture_cache::TextureKey;
-use crate::rasterizer::rasterizer_states::BlendKey;
+#[cfg(test)]
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::ShaderId;
+#[cfg(test)]
 use blam_sim::math::bounds::Aabb;
+#[cfg(test)]
 use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+#[cfg(test)]
 use blam_sim::math::bounds::cross;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
 use crate::render::render_mesh::VertexAttribute;
 use crate::render::render_mesh::VertexFormat;
 use crate::render_methods::render_method_submit::EntryName;
+#[cfg(test)]
 use blam_sim::visibility::visibility_collection::FadeRange;
+#[cfg(test)]
 use crate::render::render_instance::Instance;
+#[cfg(test)]
 use crate::render::render_instance::InstanceLighting;
 use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::MaterialPasses;
+#[cfg(test)]
 use crate::render::render_mesh::MeshDesc;
+#[cfg(test)]
 use crate::render::render_mesh::MeshEntry;
+#[cfg(test)]
 use crate::render::render_mesh::MeshPart;
+#[cfg(test)]
 use crate::render::render_mesh::PartKind;
+#[cfg(test)]
 use crate::render::render_instance::PickId;
+#[cfg(test)]
 use crate::render::render_mesh::SortPoint;
+#[cfg(test)]
 use crate::render::render_mesh::VertexLayout;
 #[cfg(test)]
 use crate::render::render_stages::PassFilter;
+#[cfg(test)]
 use crate::render::render_stages::Select;
 use blam_shade::hlsl::emit::Stage;
 use crate::render::views::render_player_view::BlockValue;

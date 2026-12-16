@@ -16,7 +16,6 @@
 //! variant's child whose definition attaches none of its own.
 
 use crate::render::render_lights_reach::ReachScreenLight;
-use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::render::render_objects::Halo3LevelObjects;
 use blam_sim::math::bounds::cross;
 use blam_sim::math::bounds::normalize;

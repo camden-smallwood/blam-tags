@@ -377,7 +377,6 @@ impl ReachPart {
     /// (0x83037398) keeps the main view collection's first met, and
     /// `expand_sky_object_into_real_object` (0x83036a18) draws that one.
     pub fn keep_visible_sky(&self, level: &Level, visible: &mut crate::render::render_visibility::VisibleSet, clusters: &[ClusterReference]) {
-        use crate::render::render_sky;
         crate::render::render_sky::keep_visible_sky(visible, &self.skies, blam_sim::scenario::scenario_sky::visible_sky(level, clusters));
     }
 

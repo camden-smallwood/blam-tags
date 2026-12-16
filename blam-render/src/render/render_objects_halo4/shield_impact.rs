@@ -87,7 +87,6 @@ use crate::render_methods::render_method_submit_halo4::{H4_SKINNED_STRIDE, h4_sk
 use crate::render::views::object_view_halo4::h4_skinned_vertices;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 use crate::render::render::ModelGpuFrame;
-use blam_sim::objects::damage_reach::SHIELD_DAMAGE;
 use crate::rasterizer::hlsl_constant_mapping_gen3::{camera_to_world, view_projection};
 use blam_sim::render_methods::render_method_types::{Gen3Texture, Gen3Value};
 use blam_sim::render::render_shield_reach::draws_shield;
@@ -102,8 +101,8 @@ use crate::render::screen_postprocess_halo2::screen_instance;
 use crate::render_methods::render_method_submit::{MemberValue, node_rows, patch_stage, write_member};
 use crate::render_methods::render_method_submit_reach::mapped_pose;
 use crate::render::views::object_view_reach::split_by_node_maps;
-use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
-use crate::rasterizer::rasterizer_states::PassState;
+#[cfg(test)]
+use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
 use blam_sim::math::bounds::Aabb;

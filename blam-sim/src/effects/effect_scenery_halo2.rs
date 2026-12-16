@@ -2,11 +2,10 @@
 //! wind): the level's structure, instances, water, Halo 2's media planes and winds, and its placed objects.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use crate::physics::collisions::LeafLocator as _;
 use blam_tags::math::RealPoint3d;
 use crate::math::bounds::affine_inverse;
-use {crate::camera::flying_camera::FlyingCamera, crate::render::render_view::View};
 use crate::math::bounds::normalize;
 use crate::math::bounds::transform_point;
 use crate::math::bounds::transform_vector;
@@ -323,10 +322,6 @@ pub struct H2LevelWind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::game_time::STILL_TIME;
-    use crate::math::bounds::translation;
-    use crate::objects::object_placement::CreationOptions;
-    use crate::scenario::scenario_zone_state::level_load;
 
     /// H2-FX-AUDIT: a Halo 2 media plane is met where the ray crosses it,
     /// at `−d / s`, its normal facing the start; a cluster's fog plane is

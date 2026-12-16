@@ -82,7 +82,6 @@ use crate::render::render_lights_halo4::screen::LIGHT;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
-use blam_sim::render::render_view::{DepthConvention, Mat4};
 use crate::render::screen_postprocess_halo2::screen_instance;
 use crate::render::screen_postprocess_halo2::screen_quad;
 use crate::rasterizer::rasterizer_states::CompareKey;
@@ -125,8 +124,6 @@ use crate::render::render_stages::StageKind;
 use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetDesc;
 use crate::render::render_stages::TargetSet;
-use blam_sim::math::real_math::cross;
-use blam_sim::math::real_math::dot;
 
 /// `get_resoultion_from_quality(2)` (M `0x140EB3390`): every non-cinematic
 /// light map.

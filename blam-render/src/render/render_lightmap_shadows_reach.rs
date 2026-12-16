@@ -89,7 +89,6 @@ use blam_sim::tag_files::BackendTags;
 
 use crate::render::views::render_player_view_reach::ReachSlot;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::{DepthConvention, MAT4_IDENTITY, Mat4};
 use crate::render::render_objects::Halo3LevelObjects;
@@ -2268,7 +2267,6 @@ mod tests {
         use blam_sim::tag_files::tag_loader::reach_read_method;
         use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
         use blam_sim::models::models::RenderModelMaterial;
-        use blam_sim::tag_files::tag_loader::TagLoader;
         use crate::rasterizer::rasterizer_shader_definitions::StageSource;
         use blam_sim::render::render_view::DepthConvention;
         use blam_sim::math::bounds::Aabb;
@@ -2364,7 +2362,6 @@ mod tests {
         use blam_sim::tag_files::tag_loader::reach_read_method;
         use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
         use blam_sim::models::models::RenderModelMaterial;
-        use blam_sim::tag_files::tag_loader::TagLoader;
         use crate::rasterizer::rasterizer_shader_definitions::StageSource;
         use blam_sim::render::render_view::DepthConvention;
         use crate::rasterizer::rasterizer_shader_definitions::Halo3Vertex;

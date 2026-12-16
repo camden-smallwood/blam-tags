@@ -1,7 +1,6 @@
 //! A level's performance throttle (Ares `rasterizer/rasterizer_performance_throttles.cpp`): the
 //! particle terms of its current entry, and MCC's video-setting scale of the effect LOD distance.
 
-use std::sync::Arc;
 
 /// The particle terms of a level's current performance throttle, as
 /// `c_performance_throttles::update_current_performance_throttles` picks it
@@ -79,10 +78,6 @@ pub fn level_throttle_real(reader: &crate::tag_files::tag_loader::TagLoader, sce
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::bounds::cross;
-    use crate::camera::flying_camera::FlyingCamera;
-    use crate::math::bounds::scale_translation;
-    use blam_tags::math::RealPoint3d;
 
     /// With the Reach and Halo 3 kits: a level's throttle is entry 0 of its
     /// scenario's `performance throttles` (`level_particle_throttle`).

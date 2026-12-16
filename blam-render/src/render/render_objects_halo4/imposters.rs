@@ -72,7 +72,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use blam_sim::geometry::geometry_sampling::object_struct;
-use blam_sim::objects::object_lod_halo4::{EPSILON, H4ModelLodRead, Halo4ImposterPolicy, Halo4ModelLod, Halo4ModelLodFields, halo4_lod_distance, halo4_model_bounding_radius, impo_matches, read_model_lod, region_meshes};
+use blam_sim::objects::object_lod_halo4::{EPSILON, Halo4ImposterPolicy, Halo4ModelLod, Halo4ModelLodFields, halo4_lod_distance, impo_matches, read_model_lod, region_meshes};
 use blam_tags::{TagFieldData, TagFile};
 
 use crate::decorators::decorators_halo4::h4_stencil_mode;
@@ -87,7 +87,6 @@ use blam_sim::render_methods::render_method_types::Gen3Value;
 use crate::render::lighting_interface_halo4::h4_frame_value;
 use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path;
-use blam_sim::tag_files::tag_loader::TagLoader as TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::constant_texture;

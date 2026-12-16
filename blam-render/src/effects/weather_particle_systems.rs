@@ -2,28 +2,34 @@
 //! particle set, started at the camera. The tile and the shelter are the engine's
 //! (`blam_sim::effects::weather_particle_systems`).
 
+#[cfg(test)]
 use crate::effects::particle_emitter_material::CornerFeed as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use crate::effects::particle_system::ParticleSet;
+#[cfg(test)]
 use blam_sim::render::render_view::view_frame_of;
 use blam_sim::tag_files::tag_fields::elements;
 use blam_sim::objects::object_markers::MarkerFrame;
 use blam_sim::models::render_model_markers::RenderModelPreviewMarker;
 use blam_sim::effects::effects::marker_name;
 use blam_sim::tag_files::tag_loader::TagLoader;
+#[cfg(test)]
 use blam_sim::render::render_view::View;
 use blam_sim::math::bounds::translation;
-use crate::render_methods::render_method_submit::MaterialId;
 use crate::render::render_scene::Scene;
 use blam_sim::effects::particles::read_particles;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use blam_sim::effects::particles::ParticleCorner;
 use blam_tags::game::GameId;
+#[cfg(test)]
 use blam_sim::effects::weather_particle_systems::OcclusionMap;
+#[cfg(test)]
 use blam_sim::effects::weather_particle_systems::TileLens;
 use blam_sim::effects::weather_particle_systems::WeatherShelter;
+#[cfg(test)]
 use blam_sim::effects::weather_particle_systems::WeatherTile;
+#[cfg(test)]
 use blam_sim::sky_atm::atmosphere::halo3_weather;
 pub use blam_sim::objects::object_definitions::stand_in_object;
 
@@ -126,7 +132,6 @@ pub fn weather_set(reader: &TagLoader, definitions: &Path, game: GameId, effect:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::effects::weather_halo1::WeatherSystemDefinition;
 
     /// The user's s3d_turf view (camera (10.82, −2.60, 2.64), cluster 43,
     /// up the street): snow_turf's flakes fill the tile in front of the
