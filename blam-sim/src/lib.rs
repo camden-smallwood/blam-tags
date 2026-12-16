@@ -59,6 +59,7 @@
 //!   per-tick input and read a view of its state.
 //! - Deterministic: a fixed tick, seeded random numbers, no wall clock.
 
+pub mod ai;
 pub mod animations;
 pub mod bitmaps;
 pub mod camera;

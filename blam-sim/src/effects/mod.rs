@@ -28,3 +28,5 @@ pub mod contrails_halo1;
 pub mod effects_halo1;
 pub mod decals_halo2;
 pub mod lens_flares_halo4;
+pub mod effect_scenery_halo2;
+pub mod weather_particle_systems;
