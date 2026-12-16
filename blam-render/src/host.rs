@@ -6,7 +6,10 @@
 //!
 //! The host installs one [`RenderHost`] at startup ([`install`]); until it
 //! does (the engine's own tests), [`EngineHost`] reads each source's files
-//! directly and refuses what only a host does.
+//! directly, loads objects, decodes their animations and resolves their
+//! materials as the engine does ([`crate::objects::object_load`],
+//! [`crate::render_methods::render_method_resolve`]), and refuses what only a
+//! host does (posing a Halo 2 object by its animation player).
 //!
 //! Every loader the renderer reads through is made by [`loader_for`]: the
 //! host's [`TagLoader`] with the renderer's per-load state ([`LoadState`]) as
@@ -102,7 +105,8 @@ pub trait RenderHost: Send + Sync {
     }
 
     /// The object `tag` (listed as `entry`) loaded as the host's object view
-    /// loads it.
+    /// loads it; with no host of its own, the engine's load
+    /// ([`crate::objects::object_load`]).
     fn load_object(
         &self,
         tag: &TagFile,
@@ -111,14 +115,13 @@ pub trait RenderHost: Send + Sync {
         source: &TagSource,
         settings: &ObjectLoadSettings,
     ) -> Result<Arc<dyn HostObject>, String> {
-        let _ = (tag, names, source, settings);
-        Err(format!("{}: no host to load objects", entry.display_path))
+        crate::objects::object_load::load_host_object(tag, entry, names, source, settings)
     }
 
-    /// `materials` resolved through `reader`, sharing `caches`.
+    /// `materials` resolved through `reader`, sharing `caches`
+    /// ([`crate::render_methods::render_method_resolve`]).
     fn resolve_model_textures(&self, reader: &TagLoader, caches: &mut ResolveCaches, materials: &[RenderModelMaterial]) -> Vec<ResolvedMaterial> {
-        let _ = (reader, caches);
-        materials.iter().map(|_| ResolvedMaterial::failed("no host to resolve materials")).collect()
+        crate::render_methods::render_method_resolve::resolve_model_textures_with(reader, caches, materials)
     }
 
     /// Halo 2: `object` (of `tag`, listed as `entry`, shown in variant
@@ -158,8 +161,7 @@ pub trait RenderHost: Send + Sync {
     /// The animations the object listed as `entry` plays, as the host's
     /// player lists them.
     fn list_model_animations(&self, source: &TagSource, entry: &TagEntry) -> Result<Vec<blam_sim::animations::animation_playback::PreviewAnimationEntry>, String> {
-        let _ = source;
-        Err(format!("{}: no host to list animations", entry.display_path))
+        crate::objects::object_load::list_model_animations(source, entry)
     }
 
     /// Animation `index` of the object listed as `entry`, decoded with
@@ -171,8 +173,7 @@ pub trait RenderHost: Send + Sync {
         index: usize,
         layers: &[blam_sim::units::unit_animation::PoseLayer],
     ) -> Result<blam_sim::animations::animation_pose::DecodedAnimationPose, String> {
-        let _ = (source, index, layers);
-        Err(format!("{}: no host to decode animations", entry.display_path))
+        crate::objects::object_load::decode_held_animation(source, entry, index, layers)
     }
 
     /// `overlays` (animation index, ratio) laid at rest over the object's
@@ -183,8 +184,7 @@ pub trait RenderHost: Send + Sync {
         entry: &TagEntry,
         overlays: &[(usize, f32)],
     ) -> Result<blam_sim::animations::animation_pose::DecodedAnimationPose, String> {
-        let _ = (source, overlays);
-        Err(format!("{}: no host to decode animations", entry.display_path))
+        crate::objects::object_load::decode_overlays_at_rest(source, entry, overlays)
     }
 
     /// Frame `frame` of overlay animation `index` laid over `frames`
@@ -198,8 +198,7 @@ pub trait RenderHost: Send + Sync {
         skeleton_names: &[String],
         frames: &mut [Vec<blam_sim::animations::animation_pose::PreviewNodeTransform>],
     ) -> Result<(), String> {
-        let _ = (source, index, frame, skeleton_names, frames);
-        Err(format!("{}: no host to lay overlays", entry.display_path))
+        crate::objects::object_load::lay_overlay_frame(source, entry, index, frame, skeleton_names, frames)
     }
 
     /// A fresh load identity, from the same counter as the host's object
@@ -224,7 +223,8 @@ pub trait RenderHost: Send + Sync {
     }
 }
 
-/// No host: each source's own files, nothing only a host does.
+/// No host: each source's own files, the engine's loads, nothing only a
+/// host does.
 pub struct EngineHost;
 
 impl RenderHost for EngineHost {}
