@@ -16,6 +16,7 @@ pub mod lens_flares;
 pub mod lens_flares_gen3;
 pub mod ripples;
 pub mod screen_effect;
+pub mod screen_effect_halo4;
 pub mod particles_halo2;
 pub mod effect_parts_halo2;
 pub mod light_volumes_halo2;
