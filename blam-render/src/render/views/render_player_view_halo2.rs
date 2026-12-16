@@ -487,7 +487,7 @@ pub fn z_target_stage(near: f32, z_far: f32, z_near: f32) -> ShaderStage {
 @group(0) @binding(0) var scene_depth: texture_2d<f32>;
 
 @fragment
-pub fn fs_h2_z_target(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
+fn fs_h2_z_target(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
     let depth = textureLoad(scene_depth, vec2<i32>(frag.xy), 0).r;
     if (depth <= 0.0) {{
         return vec4<f32>(1.0);

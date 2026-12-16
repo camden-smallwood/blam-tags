@@ -812,6 +812,7 @@ mod marker_tests {
         assert!(near(b[0], [0.0, 1.0, 0.0]) && near(b[1], [-1.0, 0.0, 0.0]) && near(b[2], [0.0, 0.0, 1.0]), "{b:?}");
         assert!(basis(&SubjectOrientation::DecalYawPitch { yaw: 3, pitch: 4 }).is_none(), "control: raw decal angles give none");
     }
+}
 
 #[cfg(test)]
 mod object_tests {

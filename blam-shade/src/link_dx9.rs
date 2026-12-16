@@ -148,6 +148,7 @@ vec4 baboon_clip(vec3 p) {
     clip.y = -clip.y;
     return clip;
 }
+";
 
 /// What the self-shadow caster's clip write goes through (SW-H2b): the GL
 /// preview's orthographic light clip (`dx9::shadow::shadow_matrix`, `w` 1)
@@ -161,6 +162,7 @@ vec4 baboon_shadow_clip(vec4 clip) {
     clip.y = -clip.y;
     return clip;
 }
+";
 
 /// Where a linked stage turns its clip position's y over.
 ///
@@ -202,6 +204,7 @@ vec4 baboon_clip(vec3 p) {
     }
     return clip;
 }
+";
 
 /// [`BABOON_SHADOW_CLIP`] without the y turn, for [`ClipTurn::AfterMain`].
 pub const BABOON_SHADOW_CLIP_HELD: &str = "\
@@ -209,6 +212,7 @@ vec4 baboon_shadow_clip(vec4 clip) {
     clip.z = (clip.w - clip.z) * 0.5;
     return clip;
 }
+";
 
 /// The `main` a [`ClipTurn::AfterMain`] stage ends with: the GL stage's
 /// own, then the renderer's y turn.
@@ -216,6 +220,7 @@ pub const TURN_AFTER_MAIN: &str = "void main() {
     h2_stage_main();
     gl_Position.y = -gl_Position.y;
 }
+";
 
 /// A pass's two stages as linked text, and the one interface they share.
 #[derive(Debug, Clone)]
@@ -436,6 +441,7 @@ vec4 baboon_translated_clip(vec4 clip) {
     clip.y = -clip.y;
     return clip;
 }
+";
 
 /// D3D's value for an input no stream feeds: `(0, 0, 0, 1)`.
 fn unfed_default(ty: &str) -> &'static str {
@@ -470,6 +476,7 @@ vec4 baboon_translated_clip(vec4 clip) {
     }
     return clip;
 }
+";
 
 /// [`link_translated`] for a stage that projects screen texcoords from its
 /// clip position (the water's `oT1`/`oT2`: `((x + w), (w − y)) / 2w` through
