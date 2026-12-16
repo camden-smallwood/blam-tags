@@ -2164,7 +2164,7 @@ impl Halo3Material {
     }
 
     /// Whether it draws the object's lights ([`DYNAMIC_LIGHTS`]).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn lights_dynamically(&self) -> bool {
         self.entry_pass(DYNAMIC_LIGHT).is_some()
@@ -2245,7 +2245,7 @@ impl Halo3Material {
     }
 
     /// The entries it draws, with the render-method entry each translates.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn entries(&self) -> &[(EntryName, String)] {
         &self.entries
     }

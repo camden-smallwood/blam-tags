@@ -894,7 +894,7 @@ impl MaterialPasses for ClockedDecorator {
 pub struct Halo3DecoratorSetDraw {
     pub scene: Scene,
     /// The decorator stage the layer made, retargeted to this frame.
-    stages: Vec<StageDesc>,
+    pub stages: Vec<StageDesc>,
     material_stages: Vec<ShaderStage>,
     pub clock: Arc<DecoratorClock>,
     visible: Mutex<VisibleSet>,

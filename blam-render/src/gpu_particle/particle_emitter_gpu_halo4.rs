@@ -1038,7 +1038,7 @@ impl H4Feed {
 
 /// What every slot of one particle tag's systems shares: the render (the GL
 /// preview's resolve of the particle), the pass and its textures.
-struct SharedPass {
+pub struct SharedPass {
     render: Arc<dyn blam_sim::effects::particles::ParticleMaterial>,
     constants: ParticleConstants,
     pass: ParticlePass,

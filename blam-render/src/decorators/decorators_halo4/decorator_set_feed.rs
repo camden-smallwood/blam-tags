@@ -124,7 +124,7 @@ pub struct H4DecoratorSetDraw {
     wind: Arc<H4DecoratorWind>,
     composite: Arc<H4Composite>,
     visible: Mutex<VisibleSet>,
-    notes: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 /// `frame`'s set drawn as a level draws its decorators, or why not; `None`

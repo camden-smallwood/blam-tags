@@ -981,7 +981,7 @@ impl Halo3LevelState {
     /// (`ExposureMeter::settle`): `measure(e)` draws the view at `e` stops
     /// and reads its exposure surface. Returns the settled stops; `None`
     /// for a fixed level (nothing metered).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn settle_exposure(&self, mut measure: impl FnMut(f32) -> Option<f32>) -> Option<f32> {
         let exposure = self.view().camera_fx.exposure;
         if !exposure.auto {

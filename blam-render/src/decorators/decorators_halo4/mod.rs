@@ -424,7 +424,7 @@ pub struct H4DecoratorWind {
     pub fallback: Option<MaterialTexture>,
     /// The clocks the draws step: one per moment asked for, at most
     /// [`WIND_CLOCKS`] ([`Self::constants_at`]).
-    pub(crate) clocks: std::sync::Mutex<Vec<H4WindClock>>,
+    pub clocks: std::sync::Mutex<Vec<H4WindClock>>,
 }
 
 /// The most wind clocks one level keeps: a view each (a split shows the

@@ -1312,7 +1312,7 @@ impl ReachMaterial {
         self.albedo_decal
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn entries(&self) -> &[(EntryName, String)] {
         &self.entries

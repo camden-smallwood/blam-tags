@@ -230,7 +230,7 @@ impl H2SpriteFeed {
 
     /// This frame's runs drawn, the quads they hold, and the runs past the
     /// slots.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn counts(&self) -> (usize, usize, usize) {
         self.quads.counts()
     }

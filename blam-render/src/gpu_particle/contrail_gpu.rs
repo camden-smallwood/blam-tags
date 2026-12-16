@@ -140,7 +140,7 @@ impl StripFeed {
     }
 
     /// The corners each part drew at its last view, in part order.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn drawn(&self) -> Vec<usize> {
         self.lock().cache.iter().map(|cached| cached.as_ref().map_or(0, |(_, _, corners)| *corners)).collect()
     }
@@ -266,7 +266,7 @@ impl Halo3ObjectStrips {
     }
 
     /// The parts, and the corners they drew at their last view.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn counts(&self) -> (usize, usize) {
         let drawn = self.feed.drawn();

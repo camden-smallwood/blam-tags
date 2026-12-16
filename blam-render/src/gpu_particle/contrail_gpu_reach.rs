@@ -117,7 +117,7 @@ pub struct StripFeed {
 
 impl StripFeed {
     /// Corners drawn at the last view.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn drawn_corners(&self) -> usize {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).corners

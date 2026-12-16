@@ -136,7 +136,7 @@ pub enum TrailLayout {
     Capacity,
     /// The frame's own count at attach, as GL draws it (the GPU test's
     /// twin; a tracer drawing nothing then is left out).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(target_os = "linux", allow(dead_code, reason = "used only by the macOS and Windows tests"))]
     Exact,
 }
@@ -482,7 +482,7 @@ impl H4ObjectTrails {
             }
             let profiles = match layout {
                 TrailLayout::Capacity => TRAIL_PROFILES,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 TrailLayout::Exact => match sim.clone().draw(frame, index) {
                     Some(draw) => draw.states.len().min(TRAIL_PROFILES),
                     None => continue,
@@ -555,7 +555,7 @@ impl H4ObjectTrails {
     }
 
     /// The simulation as it stands (a twin picks it up).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(target_os = "linux", allow(dead_code, reason = "used only by the macOS and Windows tests"))]
     pub fn sim(&self) -> TrailSim {
         self.sim.lock().unwrap_or_else(PoisonError::into_inner).clone()

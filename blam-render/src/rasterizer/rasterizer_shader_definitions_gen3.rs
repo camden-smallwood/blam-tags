@@ -143,7 +143,7 @@ impl Gen3Sources {
     /// [`Self::translate_entry_for`]'s two stages reflected for the wgpu back
     /// end (`reflect`: no text, so past the sampler limit too): what a
     /// sweep groups sampler states by.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn reflect_entry_for(&mut self, definition: &RenderMethodDefinition, options: &[usize], entry: &str, vertex_type: usize, own_albedo: bool) -> Result<(Translated, Translated), String> {
         let wgpu = TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() };
         self.compiler.stages(true, definition, options, entry, vertex_type, own_albedo, wgpu)

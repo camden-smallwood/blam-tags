@@ -497,7 +497,7 @@ impl ReachPart {
     /// (`ExposureMeter::settle`): `measure(e)` draws the view at `e` stops
     /// and reads its exposure surface. Returns the settled stops; `None`
     /// for a fixed level.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn settle_exposure(&self, mut measure: impl FnMut(f32) -> Option<f32>) -> Option<f32> {
         let cluster = self.frame_cluster.lock().ok().and_then(|held| *held).or(self.view_table.start);

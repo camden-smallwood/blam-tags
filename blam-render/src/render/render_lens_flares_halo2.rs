@@ -350,7 +350,7 @@ pub struct H2LensFlareMaterial {
     definition: Arc<LensFlareDefinition>,
     reflection: usize,
     stage: H2ScreenStage,
-    vertex: ShaderStage,
+    pub vertex: ShaderStage,
     fragment: ShaderStage,
     pass_ref: PassRef,
     textures: Vec<MaterialTexture>,

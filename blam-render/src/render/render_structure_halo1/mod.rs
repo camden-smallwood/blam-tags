@@ -426,9 +426,9 @@ struct SelfIllumination {
 
 /// One structure pass of a material: its pass, textures, and its block
 /// with everything but what changes per draw.
-struct StructurePass {
-    entry: EntryName,
-    linked: Arc<CeLinkedPass>,
+pub struct StructurePass {
+    pub entry: EntryName,
+    pub linked: Arc<CeLinkedPass>,
     pass: PassRef,
     textures: Vec<MaterialTexture>,
     block: Vec<u8>,
@@ -564,7 +564,7 @@ pub struct CeSpecularLook {
 /// An opaque `shader_environment` on structure: its lightmap and diffuse
 /// passes.
 pub struct CeStructureMaterial {
-    passes: Vec<StructurePass>,
+    pub passes: Vec<StructurePass>,
     // Unread outside its Debug report, or kept as the game lays it out
     // (GL removal P5 dead-code sweep).
     #[allow(dead_code)]

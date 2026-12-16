@@ -855,7 +855,7 @@ impl H4Material {
         self.gen3.blend != Gen3Blend::Opaque
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn entries(&self) -> &[(EntryName, String)] {
         &self.entries

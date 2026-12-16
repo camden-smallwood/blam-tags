@@ -223,7 +223,7 @@ pub struct ViewportResources {
     /// A validation error making a view's targets; nothing is drawn after.
     target_failure: Option<String>,
     /// B-2's caches, made the first time a level is drawn.
-    caches: Option<ResourceCaches>,
+    pub caches: Option<ResourceCaches>,
     /// A validation error drawing a level, by view: that view draws its
     /// level no more; another view (another game in a split) still draws.
     level_failures: HashMap<u64, String>,
@@ -432,14 +432,14 @@ impl ViewportResources {
 
     /// How many entries each shared cache holds (`None` before the first
     /// level or object frame made them).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(target_os = "linux", allow(dead_code, reason = "used only by the macOS and Windows tests"))]
     pub fn cache_sizes(&self) -> Option<crate::cache::cache_budget::CacheSizes> {
         self.caches.as_ref().map(ResourceCaches::sizes)
     }
 
     /// The views drawn for tab `owner`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(target_os = "linux", allow(dead_code, reason = "used only by the macOS and Windows tests"))]
     pub fn views_of(&self, owner: u64) -> usize {
         self.views.values().filter(|view| view.owner == Some(owner)).count()
@@ -615,13 +615,13 @@ impl ViewportResources {
 
     /// Pipelines B-2's caches are still building (a level draw skips what
     /// waits on one).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pipelines_pending(&self) -> usize {
         self.caches.as_ref().map_or(0, |caches| caches.pipelines.pending())
     }
 
     /// What the last level frame did.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn last_stats(&self) -> Option<&FrameStats> {
         self.last_stats.as_ref()
     }
@@ -630,40 +630,40 @@ impl ViewportResources {
     /// waited on a pipeline and none is still being built. A frame drawn
     /// while pipelines build leaves those draws out (the picture is the
     /// clear colour until they land).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn level_settled(&self) -> bool {
         self.pipelines_pending() == 0 && self.last_stats.as_ref().is_some_and(|stats| stats.draws_waiting == 0)
     }
 
     /// The view time (`ViewConstants::time`) the last level frame drew its
     /// scene at: the moment the panel's clock handed it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(target_os = "linux", allow(dead_code, reason = "used only by the macOS and Windows tests"))]
     pub fn last_level_time(&self) -> Option<f32> {
         self.last_level_time
     }
 
     /// Why a level could not be drawn in some view, if so.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn level_failure(&self) -> Option<&str> {
         self.level_failures.values().next().map(String::as_str)
     }
 
     /// Why view `view`'s level could not be drawn, if so.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn level_failure_of(&self, view: u64) -> Option<&str> {
         self.level_failures.get(&view).map(String::as_str)
     }
 
     /// Views with targets alive.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(target_os = "linux", allow(dead_code, reason = "used only by the macOS and Windows tests"))]
     pub fn view_count(&self) -> usize {
         self.views.len()
     }
 
     /// A view's targets, for read-back in tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn targets(&self, view: u64) -> Option<&SceneTargets> {
         self.views.get(&view).map(|view| &view.targets)
     }
@@ -1119,13 +1119,13 @@ impl ViewportResources {
     }
 
     /// The views with targets alive.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn view_ids(&self) -> Vec<u64> {
         self.views.keys().copied().collect()
     }
 
     /// Whether the pipelines the caches were asked for are all built.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pipelines_idle(&self) -> bool {
         self.pipelines_pending() == 0
     }

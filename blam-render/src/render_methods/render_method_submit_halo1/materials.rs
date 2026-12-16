@@ -553,11 +553,11 @@ pub fn object_rows(t: &[f32; 12]) -> [[f32; 4]; 3] {
 
 /// One dx9 pass as a wgpu material.
 pub struct CePassMaterial {
-    entry: EntryName,
+    pub entry: EntryName,
     pass: PassRef,
     vertex: ShaderStage,
     fragment: ShaderStage,
-    block: UniformBlock,
+    pub block: UniformBlock,
     textures: Vec<MaterialTexture>,
     draw: Dx9DrawPass,
     values: Mutex<Arc<CeObjectValues>>,

@@ -2761,7 +2761,7 @@ impl Halo4Part {
     /// (`H4ExposureMeter::settle`): `measure(e)` draws the view with the
     /// meter at `e` and reads its exposure surface. The settled stops;
     /// `None` for a fixed level.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn settle_exposure(&self, mut measure: impl FnMut(f32) -> Option<f32>) -> Option<f32> {
         use blam_sim::render::camera_fx_settings_halo4::H4ExposureMeter;
         let (exposure, _) = self.metered_exposure()?;

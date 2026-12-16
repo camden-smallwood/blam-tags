@@ -193,7 +193,7 @@ pub struct SpriteKinds {
 
 impl SpriteKinds {
     pub const ALL: Self = Self { volumes: true, strips: true, antennas: true, cheap: true };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub const NONE: Self = Self { volumes: false, strips: false, antennas: false, cheap: false };
 }
@@ -663,7 +663,7 @@ impl ReachObjectSprites {
     }
 
     /// The strips' corners at the last view, for a gate's notes.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn strip_corners(&self) -> usize {
         self.strips.as_ref().map_or(0, |(feed, _)| feed.drawn_corners())

@@ -296,13 +296,13 @@ impl H4FogPass {
 
     /// The control's switch: give the apply the turned matrix (`true`), or
     /// the game's (`false`, the default).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_turned(&self, turned: bool) {
         self.turned.store(turned, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Blocks written with the turned matrix so far.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn turned_blocks(&self) -> usize {
         self.turned_blocks.load(std::sync::atomic::Ordering::Relaxed)
     }

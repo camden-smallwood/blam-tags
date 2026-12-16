@@ -653,7 +653,7 @@ pub struct H4ObjectFeatures {
 
 impl H4ObjectFeatures {
     /// The plain look: none of them.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub const PLAIN: Self = Self { self_shadow: false, lights: false, bloom: false, camo: false, shield: false, particles: false, strips: false, trails: false, flares: false, holograms: false };
 
     /// As the GL preview decides them for `frame`: the self shadow when the

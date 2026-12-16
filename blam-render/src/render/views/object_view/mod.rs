@@ -836,12 +836,12 @@ pub struct Halo3ObjectMeshes<'a> {
     names: Option<std::rc::Rc<blam_tags::text::TagNameIndex>>,
     /// Each render model loaded, by path (once, whatever masks its
     /// placements draw), or `None` where it did not load.
-    models: HashMap<String, Option<std::rc::Rc<LoadedModel>>>,
+    pub models: HashMap<String, Option<std::rc::Rc<LoadedModel>>>,
     /// Each render method built, by path and whether it is built for a
     /// vertex-coloured mesh ([`Halo3MaterialExtras::vertex_color`]): its
     /// scene material and whether it blends, or `None` where it did not
     /// build.
-    materials: HashMap<(String, bool), Option<(MaterialId, bool)>>,
+    pub materials: HashMap<(String, bool), Option<(MaterialId, bool)>>,
     /// What was left out, and why.
     pub notes: Vec<String>,
     /// Where the builds' time went.
@@ -852,15 +852,15 @@ pub struct Halo3ObjectMeshes<'a> {
     resolve_reader: TagLoader,
     resolve_caches: crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
     /// Each material built, for the tests to read its entries.
-    #[cfg(test)]
-    built: Vec<(MaterialId, Arc<Halo3Material>)>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub built: Vec<(MaterialId, Arc<Halo3Material>)>,
 }
 
 /// A render model as the object preview loads it, and its vertices and
 /// indices as every mesh of it shares them (one GPU upload: the mesh cache
 /// keys by these arrays).
-struct LoadedModel {
-    preview: Arc<blam_sim::models::models::LoadedRenderModel>,
+pub struct LoadedModel {
+    pub preview: Arc<blam_sim::models::models::LoadedRenderModel>,
     vertices: Arc<[u8]>,
     indices: Arc<[u32]>,
     /// The vertex colour stream ([`vertex_color_bytes`]) when a mesh is
@@ -930,7 +930,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
             stats: Halo3ObjectMeshStats::default(),
             resolve_reader: crate::host::loader_for(source, true),
             resolve_caches: crate::host::resolve_caches(source),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             built: Vec::new(),
         }
     }
@@ -951,7 +951,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
 
     /// `model` under `regions` into `scene`: its mesh and any material not
     /// yet built; the mesh with its node frame (none when nothing draws).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn build(&mut self, scene: &mut Scene, model: &Halo3ObjectModel, regions: &RegionMask) -> Vec<(MeshId, [f32; 12])> {
         self.build_posed(scene, model, regions, None)
     }
@@ -1068,7 +1068,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
                     }
                     let blended = made.blended();
                     let made = Arc::new(made);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     self.built.push((MaterialId(scene.materials.len() as u32), Arc::clone(&made)));
                     scene.materials.push(MaterialEntry { passes: made });
                     self.stats.materials_built += 1;
