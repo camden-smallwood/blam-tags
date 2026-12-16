@@ -63,3 +63,6 @@ pub mod particle;
 pub mod simulations;
 #[cfg(any(test, feature = "test-support"))]
 pub use draw::*;
+
+#[cfg(test)]
+mod tests;

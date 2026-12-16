@@ -16,6 +16,7 @@ pub mod rasterizer_sampler_state_cache;
 pub mod rasterizer_shader_definitions;
 pub mod rasterizer_shader_definitions_dx9;
 pub mod rasterizer_shader_definitions_gen3;
+pub mod rasterizer_shader_definitions_halo1;
 pub mod rasterizer_shader_definitions_halo2;
 pub mod rasterizer_shader_definitions_halo4;
 pub mod rasterizer_shader_definitions_odst;

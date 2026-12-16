@@ -488,3 +488,111 @@ pub fn identity_map_rows() -> [[f32; 4]; DX9_TEXTURE_ROWS] {
         _ => [0.0; 4],
     })
 }
+
+// A Halo CE pass that draws one digit of a number, by an object output.
+
+/// A `numeric` shader: its first map holds digits, and which one draws comes
+/// from an object output, as `rasterizer_dx9_transparent_chicago_draw` has it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CeNumeric {
+    /// The first map, whose images are the digits.
+    pub map: String,
+    /// How many digits it holds, the base of the count.
+    pub count: usize,
+    /// `numeric counter limit`.
+    pub limit: i32,
+    /// The digit of this pass.
+    pub digit: usize,
+    /// The material's permutation: which place of the number it shows.
+    pub place: usize,
+    /// `numeric countdown timer`: it reads a clock only scripts set, not the
+    /// object. A preview has no script, so that stays at its zero.
+    pub timer: bool,
+}
+
+impl CeNumeric {
+    fn number(&self, outputs: &[f32; 4]) -> i32 {
+        // Eight images mean a different output from the usual ten.
+        let output = outputs[if self.count == 8 { 3 } else { 0 }];
+        // A limit below zero (a definitions set reading the byte as signed)
+        // counts nothing, rather than panicking `clamp`.
+        let limit = self.limit.max(0);
+        ((output * limit as f32 + 0.5).floor() as i32).clamp(0, limit)
+    }
+
+    /// The pass's numeric digits, if it is a numeric display's.
+    pub fn of(
+        numeric: Option<&std::sync::Arc<dyn crate::render::pass_animation_dx9::PassVisibility>>,
+    ) -> Option<&Self> {
+        numeric?.as_any().downcast_ref()
+    }
+}
+
+impl crate::render::pass_animation_dx9::PassVisibility for CeNumeric {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn shows(&self, outputs: &[f32; 4]) -> bool {
+        if self.timer {
+            return self.digit == 0;
+        }
+        let base = self.count.max(1) as i32;
+        let mut number = self.number(outputs);
+        for _ in 0..self.place {
+            number /= base;
+        }
+        (number % base) as usize == self.digit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_numeric_pass_shows_its_digit_of_its_place() {
+        use crate::render::pass_animation_dx9::PassVisibility as _;
+        let digit = |digit, place| CeNumeric {
+            map: String::new(),
+            count: 10,
+            limit: 60,
+            digit,
+            place,
+            timer: false,
+        };
+        let digit_at = |value| digit(value, 1);
+        // Half of 60 is 30, read off the first output for ten images.
+        let outputs = [0.5, 0.0, 0.0, 0.0];
+        assert!(digit(0, 0).shows(&outputs));
+        assert!(digit(3, 1).shows(&outputs));
+        assert!(!digit(3, 0).shows(&outputs));
+        assert!(digit(0, 2).shows(&outputs));
+        // Eight images read the fourth output instead.
+        let octal = CeNumeric {
+            count: 8,
+            ..digit(1, 0)
+        };
+        assert!(octal.shows(&[0.0, 0.0, 0.0, 1.0 / 60.0]));
+        assert!(!octal.shows(&[1.0 / 60.0, 0.0, 0.0, 0.0]));
+        // A countdown ignores the object, and with no script stays at zero.
+        let timer = |digit| CeNumeric {
+            timer: true,
+            ..digit_at(digit)
+        };
+        assert!(timer(0).shows(&outputs));
+        assert!(!timer(3).shows(&outputs));
+        // The limit is a byte to 255: half of it rounds to 128.
+        let wide = |value, place| CeNumeric {
+            limit: 255,
+            ..digit(value, place)
+        };
+        assert!(wide(8, 0).shows(&outputs) && wide(2, 1).shows(&outputs) && wide(1, 2).shows(&outputs));
+        // One read as signed, 255 as -1, counts nothing rather than panicking.
+        let signed = CeNumeric {
+            limit: -1,
+            ..digit(0, 0)
+        };
+        assert!(signed.shows(&outputs) && signed.shows(&[1.0, 0.0, 0.0, 0.0]));
+    }
+}

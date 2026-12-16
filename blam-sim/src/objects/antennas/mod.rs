@@ -493,3 +493,6 @@ pub fn read_antennas<
 
 attached!(keeps function: Antenna);
 
+
+#[cfg(test)]
+mod antenna_halo1_tests;

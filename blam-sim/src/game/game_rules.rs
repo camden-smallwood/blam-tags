@@ -333,3 +333,7 @@ pub fn is_halo4_engine(game: blam_tags::game::GameId) -> bool {
     use blam_tags::game::GameId;
     matches!(game, GameId::Halo4 | GameId::Halo2Amp)
 }
+
+/// Halo CE's loads: an object names its gbxmodel and attaches nothing by the
+/// later games' readers; materials resolve to textures.
+pub const HALO1_LOAD_RULES: LoadRules = LoadRules { textures: true, ..LoadRules::DEFAULT };

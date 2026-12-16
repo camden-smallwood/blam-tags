@@ -310,6 +310,9 @@ pub struct LoadedObject {
     /// Halo 2 and later: the objects attached to this one (what a unit
     /// holds, what its variants attach).
     pub attached: Vec<crate::objects::objects::AttachedObject>,
+    /// An opened Halo CE object's own: its functions, what it brings with it
+    /// and what it can hold ([`load_ce_object`](crate::objects::objects_halo1::load_ce_object)).
+    pub ce: crate::objects::objects_halo1::CeObjectData,
     /// What the load left out, and why: a feature whose tags would not read,
     /// a weapon that would not attach. The geometry is still there.
     pub notes: Vec<String>,

@@ -18,12 +18,14 @@
 
 pub mod cheap_particle_emitters_reach;
 pub mod decals;
+pub mod decals_halo1;
 pub mod decals_halo2;
 pub mod decals_halo4;
 pub mod effect_scenery;
 pub mod effect_scenery_halo1;
 #[allow(clippy::module_inception, reason = "Ares `effects/effects`, as blam-sim's `effects::effects`")]
 pub mod effects;
+pub mod effects_halo1;
 pub mod light_volumes_halo2;
 pub mod particle_emitter;
 pub mod particle_emitter_material;

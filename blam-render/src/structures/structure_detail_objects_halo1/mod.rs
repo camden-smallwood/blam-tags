@@ -9,6 +9,14 @@
 //! `detail_object_build_vertices` and the begin fill (`c13` to `c18`, every
 //! type's from `c19` with no cap, then a sprite's from `c29`, over the types
 //! past the tenth as in the game).
+//!
+//! [`level`]: a level's detail objects (the cluster palette, placed and drawn);
+//! [`object`]: a detail object collection's own view.
+
+pub mod level;
+pub mod object;
+pub use level::*;
+pub use object::*;
 
 use blam_sim::render::render_blend_dx9::Dx9Blend;
 use blam_sim::render::render_blend_dx9::Dx9BlendEquation;

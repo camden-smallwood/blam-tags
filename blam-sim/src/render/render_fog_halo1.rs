@@ -432,7 +432,7 @@ pub fn vertex_fog_survival(c: &FogVertexConstants, p: [f32; 3]) -> f32 {
 // ---------------------------------------------------------------- fog screen
 
 /// The fog screen's per-slot phase table (MCC `0xB341C0`).
-const SLOT_PHASE: [f32; 4] = [0.0, 0.7135, 0.3422, 0.5798];
+pub const SLOT_PHASE: [f32; 4] = [0.0, 0.7135, 0.3422, 0.5798];
 
 /// The fog screen's eye density (`local_fog_eye_density`, 3-ce §A.1.3): 0 at
 /// `start distance from fog plane` above the plane, 1 at the opaque depth
@@ -536,6 +536,19 @@ pub fn fog_screen_still_frame(view: &Halo1ViewFog, screen: &FogScreen, eye_densi
         ramp_floor: if screen.density.1 != 0.0 { screen.density.0 / screen.density.1 } else { 0.0 },
         multipass: screen.density.0 != screen.density.1,
     })
+}
+
+/// `globals\\globals`' `rasterizer data` `atmospheric fog density` and
+/// `planar fog density` maps.
+pub fn read_fog_maps(reader: &crate::tag_files::tag_loader::TagLoader) -> Result<[std::sync::Arc<crate::bitmaps::bitmap_images::Image>; 2], String> {
+    let globals = reader.load("globals\\globals", "globals", *b"matg").map_err(|error| error.to_string())?;
+    let data = crate::tag_files::tag_fields::elements(globals.root(), "rasterizer data");
+    let first = data.first().ok_or("globals has no rasterizer data")?;
+    let map = |name: &str| -> Result<std::sync::Arc<crate::bitmaps::bitmap_images::Image>, String> {
+        let path = first.read_tag_ref_path(name).filter(|path| !path.is_empty()).ok_or_else(|| format!("rasterizer data has no {name}"))?;
+        crate::bitmaps::bitmap_images::decode_game_image(reader, &path, blam_tags::bitmap::SamplerKind::Texture2D, 0).ok_or_else(|| format!("{path} did not decode"))
+    };
+    Ok([map("atmospheric fog density")?, map("planar fog density")?])
 }
 
 #[cfg(test)]

@@ -16,3 +16,4 @@ pub mod water_physics_reach;
 pub mod water_physics_h2a;
 pub mod point_physics;
 pub mod collision_models;
+pub mod collision_models_halo1;

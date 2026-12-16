@@ -15,6 +15,9 @@ serde_json = "1"
 # preview code kept under `cfg(test)` (recorders, fixtures, timing logs).
 # Baboon turns it on from its dev-dependencies, so release builds leave it out.
 test-support = []
+# Campaign Evolved's Unreal models (`models::models_campaign_evolved`), read
+# through blam-tags' IoStore mount.
+iostore = ["blam-tags/iostore"]
 
 [dev-dependencies]
 # Kit gating (`test_kits::kit_tags`) for the kit tests.

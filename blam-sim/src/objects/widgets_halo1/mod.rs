@@ -41,3 +41,6 @@ pub mod lightning;
 pub use lightning::*;
 pub mod glow;
 pub use glow::*;
+
+#[cfg(test)]
+mod lightning_tests;
