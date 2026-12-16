@@ -7,6 +7,7 @@
 
 pub mod translate_halo1;
 pub mod translate_halo2;
+pub mod translate_reach;
 pub mod translation_cache;
 
 use std::collections::HashMap;

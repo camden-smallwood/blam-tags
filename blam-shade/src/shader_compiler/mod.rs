@@ -12,3 +12,4 @@ pub mod shader_define_gen3;
 pub mod shader_include_gen3;
 pub mod material_shader_halo4;
 pub mod global_shaders_halo4;
+pub mod global_shaders_reach;
