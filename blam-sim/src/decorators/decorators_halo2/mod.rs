@@ -374,6 +374,14 @@ pub fn decode_placement(group: u32, g: &DecoratorGroup, p: &RawPlacement, corner
     }
 }
 
+/// `decorator_visibility_gather` for `view`: the instances of every leaf
+/// the octree's gather keeps (camera ± 40 wu, the frustum's planes turned
+/// inward as `visible_cells` takes them, at most 256 leaves).
+pub fn gather_decorators(octree: &Halo2Decorators, cells: &std::collections::HashMap<u16, Vec<u32>>, view: &crate::render::render_view::View) -> Vec<u32> {
+    let planes: Vec<[f32; 4]> = view.frustum().iter().map(|p| [-p[0], -p[1], -p[2], -p[3]]).collect();
+    octree.visible_cells(view.position, &planes).into_iter().flat_map(|(cell, _)| cells.get(&cell).into_iter().flatten().copied()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +421,22 @@ mod tests {
         assert!(d.visible_cells([100.0, 0.0, 0.0], &[]).is_empty());
         // A plane that faces away rejects it.
         assert!(d.visible_cells([4.0, -4.0, 4.0], &[[1.0, 0.0, 0.0, 50.0]]).is_empty());
+    }
+
+    /// The gather keeps a leaf the camera looks at from 3 wu (the controls:
+    /// from 100 wu away, or looking away, it keeps none).
+    #[test]
+    fn the_gather_keeps_the_leaves_in_view() {
+        use crate::decorators::decorators_halo2::{DecoratorCell, Halo2Decorators};
+        use crate::camera::flying_camera::FlyingCamera;
+        let mut root = DecoratorCell { children: [-1; 8], ..DecoratorCell::default() };
+        root.children[7] = 1;
+        let octree = Halo2Decorators { grid_origin: [0.0; 3], cell_count_per_dimension: 2, cells: vec![root, DecoratorCell::default()], ..Halo2Decorators::default() };
+        let cells = std::collections::HashMap::from([(1u16, vec![42u32])]);
+        let at = |x: f32, yaw: f32| FlyingCamera { position: blam_tags::math::RealPoint3d { x, y: 4.0, z: 4.0 }, yaw, pitch: 0.0, fov_y: 0.0, speed: 1.0 }.view([64, 64]);
+        assert_eq!(gather_decorators(&octree, &cells, &at(1.0, 0.0)), vec![42], "leaf (0..8)³ ahead");
+        assert!(gather_decorators(&octree, &cells, &at(-100.0, 0.0)).is_empty(), "outside the 40 wu box");
+        assert!(gather_decorators(&octree, &cells, &at(-10.0, std::f32::consts::PI)).is_empty(), "behind the camera");
     }
 }
 

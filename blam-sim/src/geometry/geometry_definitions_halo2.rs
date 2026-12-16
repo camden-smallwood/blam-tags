@@ -507,6 +507,35 @@ pub fn h2_prt_lights() -> [H2PrtLight; 2] {
     })
 }
 
+/// What a PRT object's `sh prt` passes read (F16 H2-MAT,
+/// `prt_build_cluster_constants` M `0x6CB6E0`, `prt_setup_draw` M
+/// `0x6CC030`): its clusters projected from the level probe at its origin
+/// (rotated into the model's frame), and that probe's `bump direction`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct H2PrtLighting {
+    pub clusters: Vec<[f32; 4]>,
+    pub light: [f32; 3],
+}
+
+/// A PRT object's lighting (F16 H2-MAT, `prt_build_cluster_constants` M
+/// `0x6CB6E0`): the probe sample at its origin, rotated into the model's
+/// frame by its placement's rotation, projected on every cluster; the
+/// probe's bump direction as `c68`. `[divergence: the game samples at each
+/// section's node and rotates by that node; a level object at rest is
+/// sampled at its origin with its placement's rotation]`.
+pub fn h2_prt_lighting(prt: &H2Prt, probes: &[crate::structures::structures_halo2::H2Probe], transform: &[f32; 12]) -> Option<H2PrtLighting> {
+    let (sh, bump) = crate::structures::structures_halo2::h2_probe_sample(probes, [transform[9], transform[10], transform[11]])?;
+    let axis = |c: usize| {
+        let v = [transform[3 * c], transform[3 * c + 1], transform[3 * c + 2]];
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+        v.map(|x| x / l)
+    };
+    let [x, y, z] = [axis(0), axis(1), axis(2)];
+    let rotation = [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]];
+    let local = sh_rotate(&sh, rotation);
+    Some(H2PrtLighting { clusters: prt.clusters_from_sh(&local), light: bump })
+}
+
 #[cfg(test)]
 mod prt_tests {
     use super::*;

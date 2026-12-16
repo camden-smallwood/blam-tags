@@ -1088,6 +1088,72 @@ pub fn gamma(o: &BloomOverride) -> f32 {
     if g < 0.1 { 1.0 } else { g }
 }
 
+// The planar fog layer's section flags (from Baboon's next/level/halo2_compose).
+
+/// `objects` (instance, the clusters listing it) for the planar fog `tag`
+/// (`None`: no cluster is in it). Objects take the structure's flags
+/// (`visibility_collection_get_section_flags`, Sapien `0x673E70`, called
+/// for objects by `0x6732C0`), their `0x400` set when any cluster listing
+/// them is in this fog (the object walk `0x6746F0`, from `0x671700`, ORs
+/// `0x400` per cluster by `structure_cluster_in_planar_fog`).
+pub fn planar_split_instances(fog: &Halo2FogLevel, tag: Option<&str>, flags: PlanarFlags, structure: &[(u32, BspIndex, u16)], objects: &[(u32, Vec<(BspIndex, u16)>)]) -> [Vec<u32>; 3] {
+    let in_fog = |bsp: BspIndex, cluster: u16| tag.is_some_and(|tag| cluster_in_planar_fog(fog, bsp, cluster, tag));
+    let structure = structure.iter().map(|&(instance, bsp, cluster)| (instance, in_fog(bsp, cluster)));
+    let objects = objects.iter().map(|(instance, clusters)| (*instance, clusters.iter().any(|&(bsp, cluster)| in_fog(bsp, cluster))));
+    let mut out = [Vec::new(), Vec::new(), Vec::new()];
+    for (instance, inside) in structure.chain(objects) {
+        if let Some(implementation) = flags.implementation(inside) {
+            out[implementation].push(instance);
+        }
+    }
+    out
+}
+
+/// `rasterizer_fog_planar_separate_enabled` (`byte_EB9FFA`): 1 in the
+/// image, a console global nothing else writes.
+pub const RASTERIZER_FOG_PLANAR_SEPARATE_ENABLED: bool = true;
+
+/// The view's planar fog state the section flags read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanarFlags {
+    pub separate: bool,
+    pub above: bool,
+    pub extends: bool,
+}
+
+impl PlanarFlags {
+    /// A section's implementation (`None`: no `0x80`, not drawn in layer
+    /// 16) by whether its cluster is in this fog (see `planar_split`).
+    pub fn implementation(self, inside: bool) -> Option<usize> {
+        if self.separate {
+            return inside.then_some(2);
+        }
+        Some(if self.above && !inside && !self.extends { 1 } else { 0 })
+    }
+}
+
+/// `structure_cluster_in_planar_fog` (M `0x4C30C0`, 3-h2-carryover §2.2):
+/// the cluster's `planar fog designator` is set and names the fog `path`
+/// (bit 7 clear: a planar fog palette index; set: `fog planes[designator &
+/// 0x7F]`'s palette index).
+pub fn cluster_in_planar_fog(fog: &Halo2FogLevel, bsp: BspIndex, cluster: u16, path: &str) -> bool {
+    let Some(b) = fog.bsp(bsp) else { return false };
+    let Some(c) = b.clusters.get(usize::from(cluster)) else { return false };
+    let designator = c.planar_fog_designator as u8;
+    if designator == 0xFF {
+        return false;
+    }
+    let palette = if designator & 0x80 != 0 {
+        match b.fog_planes.get(usize::from(designator & 0x7F)).map(|plane| plane.planar_fog) {
+            Some(index) if index >= 0 => index as usize,
+            _ => return false,
+        }
+    } else {
+        usize::from(designator)
+    };
+    fog.planar_palette.get(palette).and_then(Option::as_ref).is_some_and(|p| p.tag.path.eq_ignore_ascii_case(path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,5 +1303,72 @@ mod tests {
         // lerp(1, 0.05, 0.5) = 0.525.
         assert!((gamma(&o) - 0.525).abs() < 1e-6);
         assert_eq!(gamma(&BloomOverride { amount: 1.0, gamma_power: 0.05, ..o }), 1.0);
+    }
+
+    /// A cluster is in a planar fog when its designator names that fog,
+    /// directly or through a fog plane; the split puts a cluster outside
+    /// the fog, eye above, under implementation 1, and inside under 0 (the
+    /// control: with the eye below, both are 0).
+    #[test]
+    fn planar_fog_follows_the_section_flags() {
+        use crate::scenario::scenario_fog_halo2::{ClusterFog, FogPlane, Halo2FogBsp, PlanarFog};
+        use crate::tag_files::TagRef;
+        let tag = TagRef { group: "planar_fog".into(), path: "fog\\deep".into() };
+        let cluster = |designator: i8| ClusterFog { sky: -1, visible_sky: -1, atmospheric_fog: -1, planar_fog_designator: designator, visible_fog_plane: -1 };
+        let level = Halo2FogLevel {
+            planar_palette: vec![Some(PlanarFog { tag, ..PlanarFog::default() })],
+            bsps: vec![Halo2FogBsp {
+                index: 0,
+                clusters: vec![cluster(0), cluster(-1), cluster(0x80u8 as i8)],
+                fog_planes: vec![FogPlane { planar_fog: 0, plane: Default::default() }],
+                ..Halo2FogBsp::default()
+            }],
+            ..Halo2FogLevel::default()
+        };
+        assert!(cluster_in_planar_fog(&level, 0, 0, "FOG\\DEEP"));
+        assert!(!cluster_in_planar_fog(&level, 0, 1, "fog\\deep"));
+        assert!(cluster_in_planar_fog(&level, 0, 2, "fog\\deep"), "through fog plane 0");
+        assert!(!cluster_in_planar_fog(&level, 0, 0, "fog\\other"));
+        // The flags: outside and above → 1, inside → 0; eye below → 0 for
+        // both (the control); separate mode → 2 inside, nothing outside.
+        let plain = PlanarFlags { separate: false, above: true, extends: false };
+        assert_eq!((plain.implementation(false), plain.implementation(true)), (Some(1), Some(0)));
+        let below = PlanarFlags { above: false, ..plain };
+        assert_eq!((below.implementation(false), below.implementation(true)), (Some(0), Some(0)));
+        let extends = PlanarFlags { extends: true, ..plain };
+        assert_eq!(extends.implementation(false), Some(0));
+        let separate = PlanarFlags { separate: true, ..plain };
+        assert_eq!((separate.implementation(false), separate.implementation(true)), (None, Some(2)));
+    }
+
+    /// Objects draw the planar fog layer as the structure does (06b's crates
+    /// stayed unfogged in planar fog mode): an object listed in a cluster in
+    /// the fog is inside (implementation 0 with the eye above), one listed
+    /// only outside takes implementation 1, one listed in both is inside, and
+    /// separate mode keeps only the inside one. The control: with no object
+    /// lists (the old split) no object instance is drawn by any
+    /// implementation, while the structure's split is unchanged.
+    #[test]
+    fn objects_take_the_planar_fog_layer_by_their_clusters() {
+        use crate::scenario::scenario_fog_halo2::{ClusterFog, Halo2FogBsp, PlanarFog};
+        use crate::tag_files::TagRef;
+        let tag = TagRef { group: "planar_fog".into(), path: "fog\\deep".into() };
+        let cluster = |designator: i8| ClusterFog { sky: -1, visible_sky: -1, atmospheric_fog: -1, planar_fog_designator: designator, visible_fog_plane: -1 };
+        let level = Halo2FogLevel {
+            planar_palette: vec![Some(PlanarFog { tag, ..PlanarFog::default() })],
+            bsps: vec![Halo2FogBsp { index: 0, clusters: vec![cluster(0), cluster(-1)], ..Halo2FogBsp::default() }],
+            ..Halo2FogLevel::default()
+        };
+        let structure = [(1, 0, 0), (2, 0, 1)];
+        let objects = vec![(10, vec![(0, 0)]), (11, vec![(0, 1)]), (12, vec![(0, 1), (0, 0)])];
+        let above = PlanarFlags { separate: false, above: true, extends: false };
+        let split = planar_split_instances(&level, Some("fog\\deep"), above, &structure, &objects);
+        assert_eq!(split, [vec![1, 10, 12], vec![2, 11], vec![]]);
+        let separate = PlanarFlags { separate: true, ..above };
+        assert_eq!(planar_split_instances(&level, Some("fog\\deep"), separate, &structure, &objects), [vec![], vec![], vec![1, 10, 12]]);
+        // No planar fog tag: nothing is inside.
+        assert_eq!(planar_split_instances(&level, None, above, &structure, &objects), [vec![], vec![1, 2, 10, 11, 12], vec![]]);
+        // The control: without the object lists only the structure splits.
+        assert_eq!(planar_split_instances(&level, Some("fog\\deep"), above, &structure, &[]), [vec![1], vec![2], vec![]]);
     }
 }
