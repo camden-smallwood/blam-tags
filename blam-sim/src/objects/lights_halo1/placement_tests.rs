@@ -41,8 +41,6 @@ use crate::math::real_math::lerp;
 #[allow(unused_imports)]
 use crate::objects::lights_halo1::light::*;
 #[allow(unused_imports)]
-use crate::objects::lights_halo1::flare::*;
-#[allow(unused_imports)]
 use crate::objects::lights_halo1::point::*;
 #[allow(unused_imports)]
 use crate::objects::lights_halo1::effect::*;
@@ -56,12 +54,6 @@ use crate::objects::object_markers_halo1::CeFound;
 use crate::objects::object_markers_halo1::CeMarker;
 #[allow(unused_imports)]
 use crate::objects::object_markers_halo1::CeObjectMarkers;
-#[allow(unused_imports)]
-use crate::objects::lights_halo1::flare::BrightnessScale;
-#[allow(unused_imports)]
-use crate::objects::lights_halo1::flare::CeFlare;
-#[allow(unused_imports)]
-use crate::objects::lights_halo1::flare::CoronaRotation;
 #[allow(unused_imports)]
 use crate::tag_files::tag_options_halo1::CeOption;
 #[allow(unused_imports)]

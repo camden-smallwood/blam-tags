@@ -90,7 +90,8 @@ pub struct CeFlareReflection {
     pub animation_phase: f32,
 }
 
-/// A `lens_flare` tag as the draw reads it.
+/// A `lens_flare` tag as the draw reads it: the one reader, for a level's
+/// flares and an object's lights' alike.
 #[derive(Debug, Clone)]
 pub struct CeFlareTag {
     // Unread outside its Debug report, or kept as the game lays it out
@@ -118,9 +119,12 @@ pub struct CeFlareTag {
     pub scale_by_marker: bool,
     pub rotation_function: CeCoronaRotation,
     /// +132: radians a whole turn (0 and 360 read as 2π, as the GL preview's
-    /// reader takes the tool's postprocess).
+    /// reader takes the tool's postprocess; the draw multiplies the stored
+    /// value, and whether tool rewrites 0 and 360 is not checked,
+    /// `ida_q_halo1.md` §2 (c)).
     pub rotation_scale: f32,
-    /// +160, +164.
+    /// +160, +164: reflection 0's stretch (0 read as 1, unchecked as the
+    /// rotation scale is).
     pub corona_scale: [f32; 2],
     pub reflections: Vec<CeFlareReflection>,
     pub images: Vec<Arc<Image>>,
@@ -262,9 +266,22 @@ impl FlareCamera {
         let [right, up, back] = view_axes(view);
         Self { eye: view.position, forward: normalize(view.forward), right, up, back }
     }
+
+    /// An object frame's view axes as given (back the negated forward), for
+    /// [`crate::objects::lights_halo1::CeLight::sprites`].
+    pub fn of_frame(view: &crate::render::render_view::ViewFrame) -> Self {
+        Self { eye: view.eye, forward: view.forward, right: view.right, up: view.up, back: view.forward.map(|x| -x) }
+    }
 }
 
-/// `sub_839370`: the corona's turn, in turns.
+/// `sub_839370` (MCC tag_test, asserts `rasterizer_lights.c` line 118,
+/// `ida_q_halo1.md` §2): the corona's turn, in turns. `g = cross(f, A)`;
+/// `none` 0, otherwise `atan2(sine, cos) / 2π` (0 when the sine is 0) with
+/// rotation A `(dot(cross(g,f), cam.fwd), −dot(f, cam.fwd))`, B `(−dot(f, A),
+/// dot(f, C))`, rotation-translation `(dot(cross(g,f), to), −dot(to, f))`,
+/// translation `(dot(to, A), −dot(to, C))`; A the camera's right and C its
+/// back (inferred from the formula, not traced to `_rasterizer_window_begin`).
+/// The one copy: the object lights' flares turn by it too.
 pub fn corona_turn(function: CeCoronaRotation, forward: [f32; 3], to_flare: [f32; 3], camera: &FlareCamera) -> f32 {
     let along = cross(cross(forward, camera.right), forward);
     let (sine, cosine) = match function {
@@ -275,6 +292,34 @@ pub fn corona_turn(function: CeCoronaRotation, forward: [f32; 3], to_flare: [f32
         CeCoronaRotation::Translation => (dot(to_flare, camera.right), -dot(to_flare, camera.back)),
     };
     if sine == 0.0 { 0.0 } else { sine.atan2(cosine) / std::f32::consts::TAU }
+}
+
+/// A reflection's colour as `rasterizer_lens_flares_draw` (MCC tag_test
+/// `0x839E40`, `ida_q_halo1.md` §2) works it: `(rgb, tint factor, alpha
+/// scale)`. Only when the **tint** (`+64..+76`) is all zero does it take the
+/// source's colour, tint factor 1 (its bounds are not tested). Otherwise
+/// the colour is the tint's, its factor the tint's alpha; an animated
+/// reflection (an `animation function` other than `one`/`zero`) multiplies
+/// the tint by `rgb_colors_interpolate(lower, upper, u)` and its alpha by
+/// `lerp(lower.a, upper.a, u)`, `u` the function at `(phase + time) /
+/// period`. The game asserts the period is not 0; a period of 0 here
+/// leaves the reflection unanimated (unverified what tool's postprocess
+/// does with one). The colour and factor are clamped to `[0, 1]`, as the
+/// draw packs them.
+pub fn reflection_color(reflection: &CeFlareReflection, source: [f32; 3], time: f32) -> ([f32; 3], f32, f32) {
+    if reflection.tint == [0.0; 4] {
+        return (source.map(|c| c.clamp(0.0, 1.0)), 1.0, 1.0);
+    }
+    let [r, g, b, a] = reflection.tint;
+    let mut color = [r, g, b];
+    let mut dimmed = 1.0;
+    if !reflection.animation_function.is_constant() && reflection.animation_period != 0.0 {
+        let u = periodic_evaluate(reflection.animation_function, (reflection.animation_phase + time) / reflection.animation_period);
+        let rgb = rgb_colors_interpolate(reflection.interpolation, [reflection.lower[0], reflection.lower[1], reflection.lower[2]], [reflection.upper[0], reflection.upper[1], reflection.upper[2]], u);
+        dimmed = lerp(reflection.lower[3], reflection.upper[3], u);
+        color = std::array::from_fn(|c| color[c] * rgb[c]);
+    }
+    (color.map(|c| c.clamp(0.0, 1.0)), a.clamp(0.0, 1.0), dimmed)
 }
 
 /// One reflection's sprite before occlusion.
@@ -371,21 +416,8 @@ pub fn ce_flare_sprites(tag: &CeFlareTag, source: &FlareSource, view: &View, tim
         if reflection.radius_by_depth {
             radius *= depth;
         }
-        // The colour: the source's (tint factor 1) or the reflection's own.
-        let none = [0.0f32; 4];
-        let (color, tint) = if reflection.tint == none && reflection.lower == none && reflection.upper == none {
-            ([source.color[0], source.color[1], source.color[2]], 1.0)
-        } else {
-            let [r, g, b, a] = reflection.tint;
-            let mut color = [r, g, b];
-            if !reflection.animation_function.is_constant() && reflection.animation_period != 0.0 {
-                let u = periodic_evaluate(reflection.animation_function, (reflection.animation_phase + time) / reflection.animation_period);
-                let rgb = rgb_colors_interpolate(reflection.interpolation, [reflection.lower[0], reflection.lower[1], reflection.lower[2]], [reflection.upper[0], reflection.upper[1], reflection.upper[2]], u);
-                alpha *= lerp(reflection.lower[3], reflection.upper[3], u);
-                color = std::array::from_fn(|c| color[c] * rgb[c]);
-            }
-            (color, a)
-        };
+        let (color, tint, dimmed) = reflection_color(reflection, [source.color[0], source.color[1], source.color[2]], time);
+        alpha *= dimmed;
         let at: [f32; 3] = std::array::from_fn(|c| position[c] + mirror[c] * reflection.position);
         let Some((center, clip_w)) = to_pixels(view, at) else { continue };
         if radius <= 0.0 {
@@ -401,8 +433,8 @@ pub fn ce_flare_sprites(tag: &CeFlareTag, source: &FlareSource, view: &View, tim
             center,
             corners: [[-sx * a36, -sy * a35], [sx * a35, -sy * a36], [-sx * a35, sy * a36], [sx * a36, sy * a35]],
             alpha,
-            color: color.map(|c| c.clamp(0.0, 1.0)),
-            tint: tint.clamp(0.0, 1.0),
+            color,
+            tint,
             by_occlusion: reflection.radius_by_occlusion,
             image: reflection.image,
         });

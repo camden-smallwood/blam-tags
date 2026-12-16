@@ -9,8 +9,9 @@
 //! none for a first-person flare or a black light), its share measured
 //! (`flare_seen`: 1 for `no occlusion test`, MCC tag_test `sub_839E40`),
 //! then `CeLight::sprites` (`rasterizer_lens_flares_draw`) with the share,
-//! each sprite through the plain colour-times-map branch with `SRC_ALPHA,
-//! ONE`, no depth test. The sprites are worked here with the share at 1 and
+//! each sprite through Halo CE's `fx/widget_sprite.psh` `main_T0_P0` branch
+//! (`rgb = t⁶ · tint + c · t`, `a = c.a · t.a`, the tint factor the
+//! reflection's: `QuadFlare::sixth`) with `SRC_ALPHA, ONE`, no depth test. The sprites are worked here with the share at 1 and
 //! the share applied on the GPU (`sprite_quads`' module doc: alpha linear
 //! in it, the radius by `(o + 1) / 2` under `radius scaled by occlusion`).
 //! That flag is the reflection's own and not in the sprite the light hands
@@ -66,7 +67,7 @@ pub fn ce_flare_quads(frame: &ModelGpuFrame, made: &[CeLight]) -> Vec<QuadSprite
             // The GL draws a sprite only where its map uploaded.
             let Some(image) = flare.images.get(sprite.image).filter(|image| image.whole()) else { continue };
             let grows = aligned && grows_with_share(sprite, &probes[index]);
-            let parts = QuadFlare { center: sprite.center, factor: OcclusionFactor::Chained, grows, highlight: None, occlusion };
+            let parts = QuadFlare { center: sprite.center, factor: OcclusionFactor::Chained, grows, highlight: None, sixth: sprite.tint.map(|[factor, _]| factor), occlusion };
             quads.push(flare_quad(sprite, Arc::clone(image), &view, parts));
         }
     }

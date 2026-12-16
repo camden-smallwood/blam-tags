@@ -1,7 +1,7 @@
 //! Point lights, baked to the register rows the shader passes read.
 
 use crate::tag_files::tag_loader::TagLoader;
-use crate::objects::lights_halo1::flare::read_flare;
+use crate::objects::lights_halo1::level_flare::read_ce_flare;
 use crate::objects::lights_halo1::light::CeLight;
 use crate::objects::lights_halo1::UNSET;
 use crate::objects::lights_halo1::argb;
@@ -104,7 +104,7 @@ pub fn read_light_tag(reader: &TagLoader, path: &str) -> Option<CeLight> {
         .read_tag_ref_path("lens flare")
         .filter(|flare| !flare.is_empty());
     let flare = flare_path
-        .and_then(|flare| read_flare(reader, &flare))
+        .and_then(|flare| read_ce_flare(reader, &flare).ok())
         .map(Arc::new);
     // Tags on disk lack what tool's postprocess gives them for the game.
     let modifier = root.read_real_bounds("radius modifier");
