@@ -1085,6 +1085,51 @@ fn halo2_v1_child(word: i16) -> i32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Collision planes (a debug view's own planes: Sapien keeps them in a prefs
+// file, `map_editor_collision_planes`, format [U])
+
+/// One collision plane: a square of `half_extent` about `point`, facing
+/// `normal` (unit). Sapien's own record (`editor_collision_plane_block`,
+/// kept in a prefs file) is [U]; this is Baboon's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollisionPlane {
+    pub name: String,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub half_extent: f32,
+}
+
+impl CollisionPlane {
+    /// `v` at unit length, or `None` below 1e-6.
+    fn unit(v: [f32; 3]) -> Option<[f32; 3]> {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (l > 1e-6).then(|| [v[0] / l, v[1] / l, v[2] / l])
+    }
+
+    /// A level plane (facing up) about `point`.
+    pub fn level_at(name: String, point: [f32; 3]) -> CollisionPlane {
+        CollisionPlane { name, point, normal: [0.0, 0.0, 1.0], half_extent: 2.0 }
+    }
+
+    /// Its normal at unit length (up when it has none).
+    pub fn unit_normal(&self) -> [f32; 3] {
+        Self::unit(self.normal).unwrap_or([0.0, 0.0, 1.0])
+    }
+
+    /// The square's four corners, in order around it.
+    pub fn corners(&self) -> [[f32; 3]; 4] {
+        let n = Self::unit(self.normal).unwrap_or([0.0, 0.0, 1.0]);
+        // Any vector not along the normal gives the square's axes.
+        let helper = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let u = Self::unit(crate::math::real_math::cross(helper, n)).unwrap_or([1.0, 0.0, 0.0]);
+        let v = crate::math::real_math::cross(n, u);
+        let h = self.half_extent;
+        let at = |a: f32, b: f32| std::array::from_fn(|i| self.point[i] + u[i] * a * h + v[i] * b * h);
+        [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

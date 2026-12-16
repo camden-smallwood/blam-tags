@@ -683,3 +683,10 @@ pub fn world_bounds(structures: &[TagRef], provider: &crate::tag_files::BackendT
     }
     (union.max[0] > union.min[0]).then_some(union)
 }
+
+/// The cluster holding `p` among the level's active BSPs (the camera's,
+/// for the PVS debug).
+pub fn cluster_at(level: &crate::scenario::scenario_zone_state::Level, p: [f32; 3]) -> Option<crate::structures::structure_bsp_constants::ClusterReference> {
+    use crate::physics::collisions::LeafLocator as _;
+    level.collision.cluster_at(level.active, blam_tags::math::RealPoint3d { x: p[0], y: p[1], z: p[2] })
+}

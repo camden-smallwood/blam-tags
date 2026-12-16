@@ -349,3 +349,297 @@ mod tests {
         assert!(cluster_palettes_build(None, 2, &b).is_none());
     }
 }
+
+// ---------------------------------------------------------------------------
+// The cluster palette table the debug views and the clusters card read: every
+// active cluster's entry of each palette, as the game reads it (Halo CE /
+// Halo 2 from each sbsp's `clusters`, Halo 3 on from the scenario's cluster
+// data by `cluster_palettes_build`, with all six per-cluster blocks where
+// `cluster_palettes` carries three).
+
+/// The palettes a row holds, one slot per [`ClusterPaletteKind`].
+pub const PALETTE_SLOTS: usize = ClusterPaletteKind::ALL.len();
+
+/// One cluster's palette entries, by [`ClusterPaletteKind::slot`]; `None` is
+/// NONE (unpainted) or a palette the game does not have.
+pub type ClusterPaletteRow = [Option<u32>; PALETTE_SLOTS];
+
+/// One active BSP's rows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BspPaletteRows {
+    pub bsp: crate::scenario::scenario_constants::BspIndex,
+    /// Halo 3 on: the scenario's cluster data was stale for this BSP, so
+    /// clusters took the element of the nearest centroid (tool's rule).
+    pub stale: bool,
+    /// Per cluster, in the BSP's order.
+    pub clusters: Vec<ClusterPaletteRow>,
+}
+
+/// Every active cluster's palette entries, and the entries' names.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClusterPaletteTable {
+    pub game: Option<GameId>,
+    pub bsps: Vec<BspPaletteRows>,
+    /// Per palette slot: the entries' names, in palette order, where read
+    /// (an entry past the list is shown by its index).
+    pub names: [Vec<String>; PALETTE_SLOTS],
+    /// What could not be read, for the card and the log.
+    pub notes: Vec<String>,
+    /// Whether the table was read with a tag provider (Halo CE and Halo 2
+    /// need one for their sbsp palettes; without, only the engine model's
+    /// weather is known).
+    pub with_provider: bool,
+}
+
+/// How many clusters take each entry of one palette, and how many take
+/// none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaletteCounts {
+    pub entries: std::collections::BTreeMap<u32, usize>,
+    pub unpainted: usize,
+}
+
+impl ClusterPaletteTable {
+    /// The entry of `kind` that cluster `c` takes.
+    pub fn entry(&self, c: crate::structures::structure_bsp_constants::ClusterReference, kind: ClusterPaletteKind) -> Option<u32> {
+        self.row(c).and_then(|row| row[kind.slot()])
+    }
+
+    /// Cluster `c`'s row.
+    pub fn row(&self, c: crate::structures::structure_bsp_constants::ClusterReference) -> Option<&ClusterPaletteRow> {
+        self.bsps.iter().find(|b| b.bsp == c.bsp)?.clusters.get(usize::from(c.cluster))
+    }
+
+    /// Every cluster and its row.
+    pub fn clusters(&self) -> impl Iterator<Item = (crate::structures::structure_bsp_constants::ClusterReference, &ClusterPaletteRow)> + '_ {
+        self.bsps
+            .iter()
+            .flat_map(|b| b.clusters.iter().enumerate().map(move |(c, row)| (crate::structures::structure_bsp_constants::ClusterReference { bsp: b.bsp, cluster: c as u16 }, row)))
+    }
+
+    /// How many clusters take each entry of `kind`.
+    pub fn counts(&self, kind: ClusterPaletteKind) -> PaletteCounts {
+        let mut out = PaletteCounts::default();
+        for (_, row) in self.clusters() {
+            match row[kind.slot()] {
+                Some(e) => *out.entries.entry(e).or_default() += 1,
+                None => out.unpainted += 1,
+            }
+        }
+        out
+    }
+
+    /// The clusters that take no entry of `kind`.
+    pub fn unpainted(&self, kind: ClusterPaletteKind) -> Vec<crate::structures::structure_bsp_constants::ClusterReference> {
+        self.clusters().filter(|(_, row)| row[kind.slot()].is_none()).map(|(c, _)| c).collect()
+    }
+
+    /// Entry `index` of `kind` as the card names it.
+    pub fn entry_name(&self, kind: ClusterPaletteKind, index: u32) -> String {
+        match self.names[kind.slot()].get(index as usize).filter(|n| !n.is_empty()) {
+            Some(name) => format!("{index}: {name}"),
+            None => format!("{index}"),
+        }
+    }
+
+    /// The table of `level`'s active BSPs. `provider` reads the Halo CE and
+    /// Halo 2 sbsps (and Halo 2's scenario, for its atmospheric fog names);
+    /// without one those games fall back to the engine model's per-cluster
+    /// weather. Halo 3 on read only the level.
+    pub fn read(level: &crate::scenario::scenario_zone_state::Level, provider: Option<&crate::tag_files::BackendTags>) -> ClusterPaletteTable {
+        let game = level.scenario.game;
+        let mut table = ClusterPaletteTable { game: Some(game), with_provider: provider.is_some(), ..Default::default() };
+        match game {
+            GameId::HaloCe | GameId::Halo2 => {
+                for b in &level.bsps {
+                    let reference = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref());
+                    let read = match (provider, reference) {
+                        (Some(p), Some(r)) => match p.read_tag(&r.group, &r.path) {
+                            Ok(tag) => Some(read_sbsp_palettes(game, tag.root())),
+                            Err(error) => {
+                                table.notes.push(format!("BSP {}: {} would not read: {error}", b.index, r.path));
+                                None
+                            }
+                        },
+                        _ => None,
+                    };
+                    match read {
+                        Some((clusters, names)) => {
+                            for (slot, list) in names.into_iter().enumerate() {
+                                if table.names[slot].is_empty() {
+                                    table.names[slot] = list;
+                                }
+                            }
+                            table.bsps.push(BspPaletteRows { bsp: b.index, stale: false, clusters });
+                        }
+                        None => table.bsps.push(BspPaletteRows { bsp: b.index, stale: false, clusters: model_rows(b) }),
+                    }
+                }
+                if table.with_provider && game == GameId::Halo2 {
+                    let path = level.scenario.path.clone();
+                    if let Some(p) = provider
+                        && let Ok(tag) = p.read_tag("scenario", &path)
+                    {
+                        table.names[ClusterPaletteKind::AtmosphericFog.slot()] = palette_names(tag.root(), "atmospheric fog palette");
+                    }
+                } else if !table.with_provider {
+                    table.notes.push("Read without the kit's tags: only each cluster's weather (and Halo 2's atmospheric fog) is known.".to_owned());
+                }
+            }
+            _ => {
+                for b in &level.bsps {
+                    let data = level.scenario.cluster_data.get(usize::from(b.index));
+                    let (stale, clusters) = cluster_data_rows(data, b);
+                    table.bsps.push(BspPaletteRows { bsp: b.index, stale, clusters });
+                }
+                let file = |r: &crate::tag_files::TagRef| r.path.rsplit('\\').next().unwrap_or(&r.path).to_owned();
+                table.names[ClusterPaletteKind::Weather.slot()] = level.scenario.weather_palette.iter().map(file).collect();
+                table.names[ClusterPaletteKind::Atmosphere.slot()] = level.scenario.atmosphere_palette.iter().map(file).collect();
+                table.names[ClusterPaletteKind::CameraFx.slot()] = level.scenario.camera_fx_palette.iter().map(file).collect();
+                // Acoustics names: not on the engine model ([U] until a reader
+                // keeps the acoustics palette); entries show by index.
+            }
+        }
+        table
+    }
+}
+
+/// A NONE-able index as read: negative is NONE.
+fn index_of(v: Option<i128>) -> Option<u32> {
+    v.and_then(|v| u32::try_from(v).ok())
+}
+
+/// The names of `block`'s elements (`name`), in order.
+fn palette_names(root: TagStruct<'_>, block: &str) -> Vec<String> {
+    let Some(block) = root.field(block).and_then(|f| f.as_block()) else { return Vec::new() };
+    block.iter().map(|e| e.read_string("name").unwrap_or_default()).collect()
+}
+
+/// The sbsp's per-cluster palette fields (Halo CE: `fog`, `background
+/// sound`, `sound environment`, `weather`; Halo 2: `background sound`,
+/// `sound environment`, `weather`, `scenario atmospheric fog index`), and
+/// the sbsp palettes' names.
+pub fn read_sbsp_palettes(game: GameId, root: TagStruct<'_>) -> (Vec<ClusterPaletteRow>, [Vec<String>; PALETTE_SLOTS]) {
+    use ClusterPaletteKind::*;
+    let fields: &[(ClusterPaletteKind, &str)] = match game {
+        GameId::HaloCe => &[(Fog, "fog"), (BackgroundSound, "background sound"), (SoundEnvironment, "sound environment"), (Weather, "weather")],
+        GameId::Halo2 => &[
+            (BackgroundSound, "background sound"),
+            (SoundEnvironment, "sound environment"),
+            (Weather, "weather"),
+            (AtmosphericFog, "scenario atmospheric fog index"),
+        ],
+        _ => &[],
+    };
+    let rows = root
+        .field("clusters")
+        .and_then(|f| f.as_block())
+        .map(|clusters| {
+            clusters
+                .iter()
+                .map(|cluster| {
+                    let mut row: ClusterPaletteRow = [None; PALETTE_SLOTS];
+                    for &(kind, field) in fields {
+                        row[kind.slot()] = index_of(cluster.read_int_any(field));
+                    }
+                    row
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut names: [Vec<String>; PALETTE_SLOTS] = Default::default();
+    let palettes: &[(ClusterPaletteKind, &str)] = match game {
+        GameId::HaloCe => &[
+            (Fog, "fog palette"),
+            (BackgroundSound, "background sound palette"),
+            (SoundEnvironment, "sound environment palette"),
+            (Weather, "weather palette"),
+        ],
+        GameId::Halo2 => &[(BackgroundSound, "background sound palette"), (SoundEnvironment, "sound environment palette"), (Weather, "weather palette")],
+        _ => &[],
+    };
+    for &(kind, block) in palettes {
+        names[kind.slot()] = palette_names(root, block);
+    }
+    (rows, names)
+}
+
+/// Without the sbsp: the engine model's per-cluster weather (Halo CE and
+/// Halo 2 read it from the sbsp's `weather`) and Halo 2's atmospheric fog.
+fn model_rows(b: &crate::scenario::scenario_zone_state::LoadedBsp) -> Vec<ClusterPaletteRow> {
+    b.structure
+        .clusters
+        .iter()
+        .map(|c| {
+            let mut row: ClusterPaletteRow = [None; PALETTE_SLOTS];
+            row[ClusterPaletteKind::Weather.slot()] = c.weather.and_then(|w| u32::try_from(w).ok());
+            if b.structure.game == GameId::Halo2 {
+                // The model's `atmosphere` is Halo 2's `scenario atmospheric fog index`.
+                row[ClusterPaletteKind::AtmosphericFog.slot()] = c.atmosphere.and_then(|a| u32::try_from(a).ok());
+            }
+            row
+        })
+        .collect()
+}
+
+/// Halo 3 on: each cluster's element of the scenario's cluster data, by
+/// tool's rule (`cluster_palettes_build`), with all six per-cluster blocks
+/// (the engine's `cluster_palettes` adapter carries three). With no element
+/// for the BSP, the sbsp's stored atmosphere, camera fx and weather (as
+/// tool leaves them).
+fn cluster_data_rows(data: Option<&crate::scenario::scenario::ScenarioClusterData>, b: &crate::scenario::scenario_zone_state::LoadedBsp) -> (bool, Vec<ClusterPaletteRow>) {
+    use ClusterPaletteKind::*;
+    let bounds: Vec<ClusterBounds> = b
+        .structure
+        .clusters
+        .iter()
+        .map(|c| ClusterBounds { x: (c.bounds[0].lower, c.bounds[0].upper), y: (c.bounds[1].lower, c.bounds[1].upper), z: (c.bounds[2].lower, c.bounds[2].upper) })
+        .collect();
+    let widen = |v: &[Option<u16>]| v.iter().map(|i| i.map(u32::from)).collect::<Vec<_>>();
+    let source = data.filter(|d| !d.centroids.is_empty()).map(|d| ClusterDataSource {
+        bsp_checksum: d.bsp_checksum,
+        centroids: d.centroids.clone(),
+        acoustics: widen(&d.acoustics),
+        background_sounds: widen(&d.background_sounds),
+        sound_environments: widen(&d.sound_environments),
+        weather: widen(&d.weather),
+        atmospheric: widen(&d.atmosphere),
+        camera_fx: widen(&d.camera_fx),
+    });
+    match cluster_palettes_build(source.as_ref(), b.structure.import_checksum as i32, &bounds) {
+        Some(built) => {
+            let rows = built
+                .clusters
+                .iter()
+                .map(|e| {
+                    let mut row: ClusterPaletteRow = [None; PALETTE_SLOTS];
+                    row[Acoustics.slot()] = e.acoustics;
+                    row[BackgroundSound.slot()] = e.background_sound;
+                    row[SoundEnvironment.slot()] = e.sound_environment;
+                    row[Weather.slot()] = e.weather;
+                    row[Atmosphere.slot()] = e.atmosphere.map(u32::from);
+                    row[CameraFx.slot()] = e.camera_fx.map(u32::from);
+                    row
+                })
+                .collect();
+            (built.stale, rows)
+        }
+        None => {
+            let stored = |v: Option<i16>| v.and_then(|i| u32::try_from(i).ok());
+            let rows = b
+                .structure
+                .clusters
+                .iter()
+                .map(|c| {
+                    let mut row: ClusterPaletteRow = [None; PALETTE_SLOTS];
+                    row[Weather.slot()] = stored(c.weather);
+                    // Stored as bytes: 0xFF is NONE.
+                    row[Atmosphere.slot()] = stored(c.atmosphere).filter(|&a| a != 0xFF);
+                    row[CameraFx.slot()] = stored(c.camera_fx).filter(|&a| a != 0xFF);
+                    row
+                })
+                .collect();
+            (false, rows)
+        }
+    }
+}
