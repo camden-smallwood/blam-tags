@@ -2086,7 +2086,7 @@ pub struct Materials {
 }
 
 /// An object definition's tag and its object preview, as a load reads them once.
-type DefinitionPreview = Arc<(blam_tags::TagFile, Arc<dyn crate::host::HostObject>)>;
+type DefinitionPreview = Arc<(blam_tags::TagFile, Arc<dyn blam_sim::tag_files::object_load::HostObject>)>;
 
 /// One mesh part per pass of `path`'s shader resolved for `level_use` in
 /// `mode`, over `index_start..+index_count`: `(part, binds the lightmap)`.

@@ -17,7 +17,7 @@ use blam_tags::TagFile;
 use blam_tags::tag_file_backends::{TagEntry, TagSource};
 use blam_tags::text::TagNameIndex;
 
-use crate::host::HostObject;
+use blam_sim::tag_files::object_load::HostObject;
 
 /// An object [`load_object`] loaded, as the renderer holds it.
 pub struct EngineObject {

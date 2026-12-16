@@ -3727,7 +3727,7 @@ use crate::render::render_transparents::SortedEntry;
 use crate::render::render_transparents::ViewSorted;
 use crate::render::render_transparents::sort_effects;
 use crate::effects::effect_scenery::EffectSceneryLoader;
-use crate::effects::effect_scenery::SceneryObjects;
+use blam_sim::effects::effect_scenery::SceneryObjects;
 use crate::effects::particle_system::ParticleSet;
 use blam_sim::game::game_time::STILL_TIME;
 use blam_sim::sky_atm::atmosphere::halo3_weather;

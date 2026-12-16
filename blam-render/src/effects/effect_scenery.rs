@@ -1,17 +1,22 @@
-//! Effect scenery's attached effects, loaded as the object view loads the object (Ares `effects/effect_scenery`):
-//! the loader that reads a level's placed objects' effects into running particle sets, light volumes, beams,
-//! tracers, ripples and screen effects. Its rules are the engine's (`blam_sim::effects::effect_scenery`); the
-//! loader itself stays here while the sets it builds are this crate's (`ParticleSet`).
+//! Effect scenery's attached effects as running sets (Ares `effects/effect_scenery`): a level's placed
+//! objects' particle sets, light volumes, beams, tracers, ripples and screen effects. What exists when is the
+//! engine's (`blam_sim::effects::effect_scenery::EffectScenery`: which objects, which attachments start, the
+//! projectiles their parts fire); this builds the sets (`ParticleSet`) and what they meet from those decisions.
 
 #[cfg(test)]
 use crate::effects::particle_emitter_material::CornerFeed as _;
-use blam_sim::effects::effect_scenery::object_group_tag;
+use blam_sim::effects::effect_scenery::{EffectScenery, PlacedScenery, ProjectileFeatures, SceneryObjects, particle_space, placed_by};
+#[cfg(test)]
+use blam_sim::effects::effect_scenery::{LoadedScenery, object_group_tag};
+use crate::host::RenderObjects;
+#[cfg(test)]
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(test)]
 use blam_sim::objects::object_placement::ObjectType;
 #[cfg(test)]
 use blam_sim::physics::collisions::LeafLocator as _;
+#[cfg(test)]
 use blam_sim::scenario::scenario::Placement;
 use blam_sim::scenario::scenario_zone_state::Level;
 #[cfg(test)]
@@ -30,13 +35,15 @@ use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::render::render_view::PlacementTurn;
 use blam_sim::effects::strips::Gen3StripAt;
 use blam_sim::effects::effects::projectiles::ProjectilePartAt;
-use blam_sim::models::models::LoadedRenderModel;
 #[cfg(test)]
 use {blam_sim::camera::flying_camera::FlyingCamera, blam_sim::render::render_view::View};
 #[cfg(test)]
 use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+#[cfg(test)]
 use blam_sim::math::bounds::max_axis_scale;
+#[cfg(test)]
 use blam_sim::math::bounds::normalize;
+#[cfg(test)]
 use blam_sim::math::bounds::transform_point;
 #[cfg(test)]
 use blam_sim::math::bounds::transform_vector;
@@ -49,7 +56,6 @@ use blam_sim::effects::particles::ParticleCorner;
 use blam_sim::effects::particles::ParticleSystem;
 #[cfg(test)]
 use crate::render::render_transparents_halo1::effect_sprite;
-use blam_sim::effects::particles::particle_ground;
 use blam_tags::game::GameId;
 use blam_tags::tag_file_backends::TagSource;
 pub use crate::effects::decals_halo1::live::CeLiveDecals;
@@ -71,7 +77,6 @@ use crate::effects::effect_scenery_halo1::GROUP_SYSTEM;
 use blam_sim::effects::effect_scenery_halo2::H2LevelWind;
 use blam_sim::effects::effect_scenery_halo2::H2Media;
 use blam_sim::effects::effect_scenery_halo2::LevelSurface;
-use blam_sim::effects::effect_scenery::SceneryFunctions;
 use crate::effects::effect_scenery_halo1::ce_decal_maker;
 #[cfg(test)]
 use crate::effects::effect_scenery_halo1::ce_effect_lights;
@@ -94,151 +99,19 @@ use crate::effects::effect_scenery_halo1::local_frame;
 #[cfg(test)]
 use crate::effects::effect_scenery_halo1::object_cluster;
 use blam_sim::effects::effect_scenery::placement_transform_of;
+#[cfg(test)]
 use blam_sim::effects::effect_scenery::runs_at_rest;
 #[cfg(test)]
 use crate::effects::effect_scenery_halo1::screen_diameter;
-use blam_sim::effects::effect_scenery::starts_effects_at_rest;
 
-/// Which created objects a level reads attached effects from (module doc).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SceneryObjects {
-    /// The effect scenery objects (`efsc`), whatever they attach.
-    EffectScenery,
-    /// Every created object whose definition attaches an effect (Halo CE:
-    /// or a particle system) with no `primary scale`.
-    Attached,
-}
-
-impl SceneryObjects {
-    /// FX's rule for Halo 3 and ODST (effect scenery); every attaching
-    /// object for Reach, Halo 4, Halo 2 and Halo CE (module doc).
-    pub fn of_game(game: GameId) -> Self {
-        match game {
-            GameId::Halo3 | GameId::Halo3Odst => Self::EffectScenery,
-            _ => Self::Attached,
-        }
-    }
-
-    /// Whether objects of `kind` are read.
-    pub fn takes(self, kind: ObjectType) -> bool {
-        match self {
-            Self::EffectScenery => kind == ObjectType::EffectScenery,
-            Self::Attached => true,
-        }
-    }
-}
-
-/// `parts` on an object placed with `turn`: each that kept the world's axes
-/// when its effect was made taken back through the turn by `place` (the
-/// part's `placed_by`, [`PartFollow::placed_by`](blam_sim::render::render_view::PartFollow::placed_by)), so `to_world` lands it
-/// where the game makes it; the rest shared as they are.
-fn placed_by<T>(parts: &[Arc<T>], turn: &PlacementTurn, place: impl Fn(&T, &PlacementTurn) -> Option<T>) -> Vec<Arc<T>> {
-    parts.iter().map(|part| place(part, turn).map_or_else(|| Arc::clone(part), Arc::new)).collect()
-}
-
-/// The space an object's particle `systems` run in, and the systems in it,
-/// for a placement `to_world`. Halo 3 drops a placement's scale from its
-/// particles: a location's matrix carries the object's scale only in its
-/// position (`node × marker`, Ares `render_models.cpp:237`), and MCC Sapien's
-/// `c_particle_emitter::calc_matrix` (0x1407A0410) copies it unscaled into
-/// the emitter, whose spawn turns offsets and velocities by its 3×3 alone
-/// (Ares `particle_emitter.cpp:652`) and whose draw uploads only its
-/// forward, left, up and position (0x1408313B5: `+4`, `+0x10`, `+0x1C`,
-/// `+0x28`, never the scale at `+0`). So a scale-2 altar's trails travel and
-/// size as a scale-1 one's, from twice as far off its origin. Reach's MCC
-/// Sapien does the same (`calc_matrix` 0x1409661E0, upload 0x140B8B4CE);
-/// ODST is taken as Halo 3's (its engine, not read). Halo 4's GPU draw
-/// uploads the same four rows (0x140C66372), but another of its draws reads
-/// the matrix whole (0x140C63391), so Halo 4, and Halo 2 and Halo CE, keep
-/// the scaled space.
-fn particle_space(game: GameId, to_world: [f32; 12], systems: Vec<Arc<ParticleSystem>>) -> ([f32; 12], Vec<Arc<ParticleSystem>>) {
-    let scale = max_axis_scale(&to_world);
-    if !matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach) || scale <= 0.0 || (scale - 1.0).abs() < 1e-6 {
-        return (to_world, systems);
-    }
-    let mut space = to_world;
-    for k in 0..3 {
-        let axis = normalize([to_world[3 * k], to_world[3 * k + 1], to_world[3 * k + 2]]);
-        space[3 * k..3 * k + 3].copy_from_slice(&axis);
-    }
-    let systems = systems
-        .into_iter()
-        .map(|system| {
-            let mut placed = (*system).clone();
-            placed.position = system.position.map(|v| v * scale);
-            Arc::new(placed)
-        })
-        .collect();
-    (space, systems)
-}
-
-/// A definition as the object preview loads it: its gen3/Halo 2 systems,
-/// its Halo CE effects (when it has any), and where its particles land.
-#[derive(Default)]
-struct LoadedScenery {
-    systems: Vec<Arc<ParticleSystem>>,
-    /// Its started attachments' light volumes (`event_generate_part`'s
-    /// `ltvl` parts), the same attachments as `systems`.
-    volumes: Vec<blam_sim::effects::light_volumes::Gen3LightVolumeAt>,
-    /// Its started attachments' beams (`beam` parts); a contrail on a still
-    /// object draws nothing.
-    beams: Vec<Arc<blam_sim::effects::strips::Gen3StripAt>>,
-    /// Halo 4: its started attachments' point-to-point tracers (`trac`
-    /// parts, RH-FX); a trailing one on a still object draws nothing.
-    tracers: Vec<blam_sim::effects::tracers_halo4::H4TracerAt>,
-    ce: Option<Arc<LoadedRenderModel>>,
-    ground: f32,
-    /// The gen3 games: what decides, per placement, which of its effect
-    /// attachments start ([`SceneryFunctions`]).
-    functions: Option<SceneryFunctions>,
-    /// Halo 3, ODST: its started attachments' water ripple parts (`rwrd`,
-    /// H3-RIPPLE), the same attachments as `systems`.
-    ripples: Vec<blam_sim::effects::ripples::Gen3RippleAt>,
-    /// Halo 3, ODST: its started attachments' area screen effects (`sefc`
-    /// parts, H3-SCREENFX), the same attachments as `systems`.
-    screens: Vec<blam_sim::effects::screen_effect::Gen3ScreenEffectAt>,
-    /// Halo 3, ODST: its started attachments' parts that fire projectiles
-    /// (`event_generate_part`'s object case, PROJ), the same attachments as
-    /// `systems`.
-    projectiles: Vec<Arc<blam_sim::effects::effects::projectiles::ProjectilePartAt>>,
-}
-
-/// What a projectile's own attachments draw as it flies (PROJ): their
-/// effects' particle systems, light volumes and contrails, at its origin. A projectile has no
-/// model (riverworld's `tower_pulse.projectile`), so it is not loaded as an
-/// object preview: its attachments are read alone, and every location lands
-/// on its origin (`part_markers`: no marker answers, the effect's own point).
-/// Only the attachments `attachments_new` starts at rest: an unset primary
-/// scale (one read from a function of the projectile is not traced).
-#[derive(Default)]
-struct ProjectileFeatures {
-    systems: Vec<Arc<ParticleSystem>>,
-    volumes: Vec<blam_sim::effects::light_volumes::Gen3LightVolumeAt>,
-    contrails: Vec<Arc<blam_sim::effects::strips::Gen3StripAt>>,
-    /// Its lens flare parts: the flare, its effect's events and the part's.
-    flares: Vec<(String, Arc<blam_sim::effects::effects::EffectTimes>, usize)>,
-}
-
-/// A read object of a level: its `Level::objects` index, placement,
-/// definition path and loaded definition, and (Halo 3, ODST) the function
-/// values its systems read.
-struct Placed<'l> {
-    index: usize,
-    placement: &'l Placement,
-    path: &'l str,
-    loaded: Rc<LoadedScenery>,
-    values: Option<blam_sim::objects::object_functions::FunctionValues>,
-}
-
-/// Loads object definitions once each, and places them (module doc).
+/// A level's placed objects' effects as running sets (module doc): the
+/// simulation's decisions ([`EffectScenery`]: which objects, which of their
+/// attachments start, the projectiles they fire), and what the sets built
+/// from them meet: the level's collision, water, Halo 2's media and winds,
+/// the placed objects, Reach's and Halo 4's collision heap, and Halo CE's
+/// decals. Its decisions are reached through it (`Deref`).
 pub struct EffectSceneryLoader<'a> {
-    source: &'a TagSource,
-    game: GameId,
-    objects: SceneryObjects,
-    names: Option<Rc<blam_tags::text::TagNameIndex>>,
-    loaded: HashMap<(String, String), Option<Rc<LoadedScenery>>>,
-    /// The projectiles effect parts fire, read once each (PROJ).
-    projectiles: HashMap<String, Rc<ProjectileFeatures>>,
+    scenery: EffectScenery<'a>,
     /// The level's collision, once read ([`Self::level_collision`]).
     collision: Option<Arc<blam_sim::physics::collisions::LevelCollision>>,
     /// Halo CE: the decal definitions the last [`Self::ce_sets`]' effects
@@ -246,8 +119,6 @@ pub struct EffectSceneryLoader<'a> {
     pub decal_inputs: Option<Arc<blam_sim::structures::structure_runtime_decals_halo1::Halo1DecalInputs>>,
     /// Halo CE: the decal vertex cache and `decals` array those makers share.
     pub decal_cache: Option<Arc<blam_sim::structures::structure_runtime_decals_halo1::CeDecalCache>>,
-    /// Read objects whatever they start at rest (a test's).
-    pub every_object: bool,
     /// Halo 3 and ODST: the level's water, which colliders that `collide
     /// with media` meet ([`LevelSurface::with_water`]).
     water: Option<Arc<blam_sim::physics::water_physics::WaterVolumes>>,
@@ -261,17 +132,27 @@ pub struct EffectSceneryLoader<'a> {
     /// Reach and Halo 4: the level view's collision heap
     /// ([`Self::with_collision_heap`]).
     heap: Option<Arc<blam_sim::effects::particles::collision_heap::CollisionHeap>>,
-    /// The kit's root folder as the kit names it ([`Self::with_kit_root`]).
-    kit_root: Option<std::path::PathBuf>,
-    /// What did not load, and why.
-    pub notes: Vec<String>,
+}
+
+impl<'a> std::ops::Deref for EffectSceneryLoader<'a> {
+    type Target = EffectScenery<'a>;
+
+    fn deref(&self) -> &EffectScenery<'a> {
+        &self.scenery
+    }
+}
+
+impl std::ops::DerefMut for EffectSceneryLoader<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.scenery
+    }
 }
 
 impl<'a> EffectSceneryLoader<'a> {
     /// A loader reading `source` (a loose kit) of `game`, its objects
     /// [`SceneryObjects::of_game`].
     pub fn new(source: &'a TagSource, game: GameId) -> Self {
-        Self { source, game, objects: SceneryObjects::of_game(game), names: None, loaded: HashMap::new(), projectiles: HashMap::new(), collision: None, decal_inputs: None, decal_cache: None, every_object: false, water: None, h2_media: None, h2_wind: None, object_colliders: None, heap: None, kit_root: None, notes: Vec::new() }
+        Self { scenery: EffectScenery::new(source, game), collision: None, decal_inputs: None, decal_cache: None, water: None, h2_media: None, h2_wind: None, object_colliders: None, heap: None }
     }
 
     /// The level surface a set placed by `to_world` meets (as the loader's
@@ -302,7 +183,7 @@ impl<'a> EffectSceneryLoader<'a> {
     /// tags folder's parent), where Halo CE's Game Shaders find the kit's
     /// shader source.
     pub fn with_kit_root(mut self, kit_root: Option<std::path::PathBuf>) -> Self {
-        self.kit_root = kit_root;
+        self.scenery.kit_root = kit_root;
         self
     }
 
@@ -333,200 +214,26 @@ impl<'a> EffectSceneryLoader<'a> {
 
     /// The same loader reading `objects` instead.
     pub fn with_objects(mut self, objects: SceneryObjects) -> Self {
-        self.objects = objects;
+        self.scenery.objects = objects;
         self
     }
 
-    /// `path` of `group` as the object preview loads it, once.
-    fn definition(&mut self, path: &str, group: &str) -> Option<Rc<LoadedScenery>> {
-        let key = (path.to_ascii_lowercase(), group.to_owned());
-        if let Some(known) = self.loaded.get(&key) {
-            return known.clone();
-        }
-        let loaded = match self.load(path, group) {
-            Ok(loaded) => Some(Rc::new(loaded)),
-            Err(why) => {
-                self.notes.push(format!("{group} {path}: {why}"));
-                None
-            }
-        };
-        self.loaded.insert(key, loaded.clone());
-        loaded
+    /// `path` of `group` as the object view loads it, once
+    /// ([`EffectScenery::definition`]).
+    #[cfg(test)]
+    fn definition(&mut self, path: &str, group: &str) -> Option<std::rc::Rc<LoadedScenery>> {
+        self.scenery.definition(&RenderObjects, path, group)
     }
 
-    fn load(&mut self, path: &str, group: &str) -> Result<LoadedScenery, String> {
-        let group_tag = object_group_tag(group).ok_or_else(|| format!("`{group}` is not an object group"))?;
-        let root = self.source.loose_root().ok_or("only a loose kit's objects are read")?;
-        let tag = crate::host::host().read_tag(self.source, path, group, group_tag).map_err(|error| error.to_string())?;
-        // Effect scenery is read whatever it attaches (FX's rule); another
-        // object only when it starts something at rest: the gen3 games by
-        // its functions' values ([`SceneryFunctions`]), placement by
-        // placement; other games while a scale is unset.
-        let rest_game = blam_sim::objects::object_functions::RestGame::of(self.game);
-        // Halo 2 the same way (H2-FX-AUDIT): `sub_7D2530` (MCC
-        // halo2_mcc_tool) runs an attached effect while
-        // `object_get_function_value` (0xA75D90) answers its A scale active,
-        // through the type's exports (`sub_A68160`: device `power` 1 at
-        // rest, `body_vitality` 1 with a body; `h2::function_exports`) and
-        // the object's functions.
-        let halo2 = self.game == GameId::Halo2;
-        let functions = if self.objects == SceneryObjects::Attached && (rest_game.is_some() || halo2) {
-            let model = blam_sim::tag_files::tag_fields::object_reference(&tag, "model")
-                .filter(|path| !path.is_empty())
-                .and_then(|path| crate::host::host().read_tag(self.source, &path, "model", *b"hlmt").ok());
-            let functions = match rest_game {
-                Some(rest_game) => SceneryFunctions::read(rest_game, &tag, model.as_ref()),
-                None => SceneryFunctions::read_halo2(&tag, model.as_ref()),
-            };
-            if !functions.may_start() {
-                return Ok(LoadedScenery::default());
-            }
-            Some(functions)
-        } else {
-            if self.objects == SceneryObjects::Attached && !self.every_object && !starts_effects_at_rest(&tag, self.game) {
-                return Ok(LoadedScenery::default());
-            }
-            None
-        };
-        if self.names.is_none() {
-            let definitions = self.source.definitions_root().ok_or("the source names no definitions")?;
-            let names = blam_tags::tag_file_backends::single_tag_file_backend::game_group_names(definitions, self.game).map_err(|error| error.to_string())?;
-            self.names = Some(Rc::new(names));
-        }
-        let names = self.names.clone().ok_or("no tag names")?;
-        let key = format!("{path}.{group}");
-        let entry = blam_tags::tag_file_backends::TagEntry {
-            display_path: key.clone(),
-            group_tag: u32::from_be_bytes(group_tag),
-            group_name: Some(blam_tags::tag_file_backends::intern_group_name(group)),
-            location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
-            key,
-        };
-        let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, kit_root: self.kit_root.clone(), ..Default::default() };
-        let loaded = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
-        let data = loaded.object();
-        let features = &data.model.ce;
-        let ce = (!features.effects.is_empty() || !features.particle_systems.is_empty() || !features.contrails.is_empty()).then(|| Arc::clone(&data.model));
-        let mut systems = data.model.particles.clone();
-        let mut volumes = data.model.gen3.light_volumes.clone();
-        let mut beams: Vec<_> = data.model.gen3.strips.iter().filter(|strip| strip.is_beam()).cloned().collect();
-        let mut tracers: Vec<_> = data.model.h4.tracers.iter().filter(|tracer| !tracer.trails()).cloned().collect();
-        if let Some(functions) = &functions {
-            tracers.retain(|tracer| functions.scales.iter().any(|scale| scale == tracer.scale_name()));
-            // A volume or beam of an attachment that starts, as a system's.
-            volumes.retain(|volume| functions.scales.iter().any(|scale| scale == volume.scale_name()));
-            beams.retain(|beam| functions.scales.iter().any(|scale| scale == beam.scale_name()));
-            // Only the attachments start with the object (`attachments_new`,
-            // Ares `objects.cpp:10430`): the object's and model's event effects
-            // (a turret's `transition effect`, damage effects) wait on their
-            // events, which a level at rest never sends. A child goes with
-            // the system before it that starts it.
-            let mut kept = true;
-            systems.retain(|system| {
-                if !system.is_child() {
-                    kept = functions.scales.iter().any(|scale| scale == system.scale_name());
-                }
-                kept
-            });
-        }
-        // H3-RIPPLE: a ripple part of an attachment that starts, as a system's.
-        let mut ripples = data.model.gen3.ripples.clone();
-        if let Some(functions) = &functions {
-            ripples.retain(|ripple| functions.scales.iter().any(|scale| scale == ripple.scale_name()));
-        }
-        // H3-SCREENFX: a screen effect of an attachment that starts, as a system's.
-        let mut screens = data.model.gen3.screen_effects.clone();
-        if let Some(functions) = &functions {
-            screens.retain(|screen| functions.scales.iter().any(|scale| scale == screen.scale_name()));
-        }
-        // PROJ: the parts that fire projectiles, at the object's own markers.
-        let mut projectiles = Vec::new();
-        if matches!(self.game, GameId::Halo3 | GameId::Halo3Odst) {
-            let reader = crate::host::loader(self.source);
-            // On the object's own markers with their nodes' binds, as its
-            // other parts (`read_h3_object_features`).
-            let nodes = &data.model.nodes;
-            let own = |marker: &blam_sim::models::render_model_markers::RenderModelPreviewMarker| {
-                blam_sim::objects::object_markers::own_marker_frame_on(marker, nodes)
-            };
-            projectiles = blam_sim::effects::effects::projectiles::read_projectile_parts(&reader, &tag, 0, &data.model.markers, own);
-            if let Some(functions) = &functions {
-                projectiles.retain(|part| functions.scales.contains(&part.scale_by));
-            }
-        }
-        let projectiles = projectiles.into_iter().map(Arc::new).collect();
-        Ok(LoadedScenery { systems, volumes, beams, tracers, ce, ground: particle_ground(&data.model), functions, ripples, screens, projectiles })
+    /// A projectile's features, read once ([`EffectScenery::projectile`]).
+    fn projectile(&mut self, path: &str) -> std::rc::Rc<ProjectileFeatures> {
+        self.scenery.projectile(&RenderObjects, path)
     }
 
-    /// A projectile's [`ProjectileFeatures`], read once.
-    fn projectile(&mut self, path: &str) -> Rc<ProjectileFeatures> {
-        let key = path.to_ascii_lowercase();
-        if let Some(known) = self.projectiles.get(&key) {
-            return Rc::clone(known);
-        }
-        let read = match crate::host::host().read_tag(self.source, path, "projectile", *b"proj") {
-            Ok(tag) => {
-                let reader = crate::host::loader_for(self.source, true);
-                let own = blam_sim::objects::object_markers::own_marker_frame;
-                let unscaled = |name: &str| name.is_empty();
-                let mut volumes = blam_sim::effects::light_volumes::read_h3_light_volumes(&reader, &tag, 0, &[], own);
-                volumes.retain(|volume| unscaled(volume.scale_name()));
-                let strips = blam_sim::effects::strips::read_h3_strips(&reader, &tag, 0, &[], own);
-                let contrails = strips.into_iter().filter(|strip| !strip.is_beam() && unscaled(strip.scale_name())).map(Arc::new).collect();
-                // A child system goes with the system before it that starts it.
-                let mut kept = true;
-                let mut systems = blam_sim::effects::particles::read_particles(&reader, &tag, 0, &[], own);
-                systems.retain(|system| {
-                    if !system.is_child() {
-                        kept = unscaled(system.scale_name());
-                    }
-                    kept
-                });
-                let systems = systems.into_iter().map(Arc::new).collect();
-                let mut flares = Vec::new();
-                let flare_group = u32::from_be_bytes(*b"lens");
-                blam_sim::effects::effects::for_each_attached_part(&reader, &tag, |part| {
-                    if part.group == flare_group && unscaled(&part.effect.scale_by) {
-                        flares.push((part.path.clone(), Arc::clone(&part.times), part.event));
-                    }
-                });
-                ProjectileFeatures { systems, volumes, contrails, flares }
-            }
-            Err(error) => {
-                self.notes.push(format!("projectile {path}: {error}"));
-                ProjectileFeatures::default()
-            }
-        };
-        let read = Rc::new(read);
-        self.projectiles.insert(key, Rc::clone(&read));
-        read
-    }
-
-    /// Every created object of `level` this loader reads, with its
-    /// placement, definition path and loaded definition.
-    /// With `only`, just the created objects it names (`Level::objects` indices).
-    fn placed<'l>(&mut self, level: &'l Level, time: f32, only: Option<&[u32]>) -> Vec<Placed<'l>> {
-        let mut out = Vec::new();
-        for (index, object) in level.objects.iter().enumerate() {
-            if only.is_some_and(|only| !only.contains(&(index as u32))) {
-                continue;
-            }
-            let Some(placement) = level.scenario.placements.get(object.placement as usize) else { continue };
-            if !self.objects.takes(placement.kind) || !runs_at_rest(self.game, placement) {
-                continue;
-            }
-            let Some(definition) = placement.definition.as_ref().filter(|d| !d.path.is_empty()) else { continue };
-            let Some(loaded) = self.definition(&definition.path, &definition.group) else { continue };
-            let values = match &loaded.functions {
-                Some(functions) => match functions.values_if_started(level, index, placement, time) {
-                    Some(values) => Some(values),
-                    None => continue,
-                },
-                None => None,
-            };
-            out.push(Placed { index, placement, path: definition.path.as_str(), loaded, values });
-        }
-        out
+    /// The read objects of `level` that start effects at `time`
+    /// ([`EffectScenery::placed`]).
+    fn placed<'l>(&mut self, level: &'l Level, time: f32, only: Option<&[u32]>) -> Vec<PlacedScenery<'l>> {
+        self.scenery.placed(&RenderObjects, level, time, only)
     }
 
     /// The level's structure for Halo 3's, ODST's and Halo 2's colliders
@@ -536,7 +243,7 @@ impl<'a> EffectSceneryLoader<'a> {
     fn level_collision(&mut self, level: &Level) -> Option<Arc<blam_sim::physics::collisions::LevelCollision>> {
         // Reach's colliders meet the level as its view's heap picks them
         // (REACH-FX-AUDIT, `with_budget`).
-        if !matches!(self.game, GameId::Halo3 | GameId::Halo3Odst | GameId::Halo2 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) {
+        if !matches!(self.scenery.game(), GameId::Halo3 | GameId::Halo3Odst | GameId::Halo2 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) {
             return None;
         }
         Some(Arc::clone(self.collision.get_or_insert_with(|| Arc::new(level.collision.clone()))))
@@ -552,9 +259,9 @@ impl<'a> EffectSceneryLoader<'a> {
     }
 
     fn sets_where(&mut self, level: &Level, time: f32, eye: Option<[f32; 3]>, only: Option<&[u32]>) -> Vec<ParticleSet> {
-        let game = self.game;
+        let game = self.scenery.game();
         let mut sets = Vec::new();
-        for Placed { index, placement, path, loaded, values } in self.placed(level, time, only) {
+        for PlacedScenery { index, placement, path, loaded, values } in self.placed(level, time, only) {
             let to_world = placement_transform_of(game, placement);
             let turn = PlacementTurn::of(&to_world);
             // PROJ: each projectile part's own effect's systems, a set per
@@ -605,7 +312,7 @@ impl<'a> EffectSceneryLoader<'a> {
     /// colliders meet them; none where the game's meet no level.
     fn set_surface(&mut self, level: &Level, to_world: [f32; 12], index: usize) -> Option<Arc<dyn blam_sim::effects::particles::ParticleSurface>> {
         let collision = self.level_collision(level)?;
-        let mut surface = if self.game == GameId::Halo2 {
+        let mut surface = if self.scenery.game() == GameId::Halo2 {
             let mut surface = LevelSurface::halo2(collision, level.active, to_world);
             if let Some(media) = &self.h2_media {
                 surface = surface.with_h2_media(Arc::clone(media));
@@ -645,9 +352,9 @@ impl<'a> EffectSceneryLoader<'a> {
         use crate::gpu_particle::light_volume_gpu::LevelFlights;
         use crate::gpu_particle::light_volume_gpu::LevelPart;
         use crate::gpu_particle::light_volume_gpu::LevelVolume;
-        let game = self.game;
+        let game = self.scenery.game();
         let mut out = Vec::new();
-        for Placed { index, placement, loaded, values, .. } in self.placed(level, time, None) {
+        for PlacedScenery { index, placement, loaded, values, .. } in self.placed(level, time, None) {
             let to_world = placement_transform_of(game, placement);
             let values = values.map(Arc::new);
             let own = |object: u8| values.clone().filter(|_| object == 0);
@@ -682,9 +389,9 @@ impl<'a> EffectSceneryLoader<'a> {
     pub fn projectile_flares(&mut self, level: &Level, time: f32) -> Vec<crate::render::render_lens_flares::ProjectileFlare> {
         use crate::render::render_lens_flares::ProjectileFlare;
         use crate::gpu_particle::light_volume_gpu::LevelFlights;
-        let game = self.game;
+        let game = self.scenery.game();
         let mut out = Vec::new();
-        for Placed { index, placement, loaded, .. } in self.placed(level, time, None) {
+        for PlacedScenery { index, placement, loaded, .. } in self.placed(level, time, None) {
             let to_world = placement_transform_of(game, placement);
             let parts = placed_by(&loaded.projectiles, &PlacementTurn::of(&to_world), ProjectilePartAt::placed_by);
             for (number, part) in parts.iter().enumerate() {
@@ -704,36 +411,14 @@ impl<'a> EffectSceneryLoader<'a> {
     /// object's own function values.
     #[allow(clippy::type_complexity, reason = "a one-off type, spelled where it is used")]
     pub fn effect_tracers(&mut self, level: &Level, time: f32) -> Vec<(usize, blam_sim::effects::tracers_halo4::H4TracerAt, [f32; 12], Option<Arc<blam_sim::objects::object_functions::FunctionValues>>)> {
-        let game = self.game;
-        let mut out = Vec::new();
-        for Placed { index, placement, loaded, values, .. } in self.placed(level, time, None) {
-            let to_world = placement_transform_of(game, placement);
-            let values = values.map(Arc::new);
-            let turn = PlacementTurn::of(&to_world);
-            for tracer in &loaded.tracers {
-                let placed = tracer.placed_by(&turn).unwrap_or_else(|| tracer.clone());
-                out.push((index, placed, to_world, values.clone().filter(|_| tracer.object == 0)));
-            }
-        }
-        out
+        self.scenery.effect_tracers(&RenderObjects, level, time)
     }
 
     /// The water ripple parts (`rwrd`) of every read object of `level` that
     /// starts any (Halo 3, ODST: `next::games::halo3::ripples`), at `time`,
     /// each with its `Level::objects` index and its origin in the world.
     pub fn ripple_parts(&mut self, level: &Level, time: f32) -> Vec<(usize, blam_sim::effects::ripples::Gen3RippleAt, [f32; 3])> {
-        let game = self.game;
-        let mut out = Vec::new();
-        for Placed { index, placement, loaded, .. } in self.placed(level, time, None) {
-            let to_world = placement_transform_of(game, placement);
-            let turn = PlacementTurn::of(&to_world);
-            for ripple in &loaded.ripples {
-                let ripple = ripple.placed_by(&turn).unwrap_or_else(|| ripple.clone());
-                let origin = transform_point(&to_world, ripple.origin());
-                out.push((index, ripple, origin));
-            }
-        }
-        out
+        self.scenery.ripple_parts(&RenderObjects, level, time)
     }
 
     /// The area screen effects of every read object of `level` that starts
@@ -741,16 +426,7 @@ impl<'a> EffectSceneryLoader<'a> {
     /// at `time`, each placement's in the world with its function values
     /// (owner 0).
     pub fn screen_effects(&mut self, level: &Level, time: f32) -> Vec<blam_sim::effects::screen_effect::LevelScreenPlacement> {
-        use blam_sim::effects::screen_effect::LevelScreenPlacement;
-        let game = self.game;
-        let mut out = Vec::new();
-        for Placed { placement, loaded, values, .. } in self.placed(level, time, None) {
-            if loaded.screens.is_empty() {
-                continue;
-            }
-            out.push(LevelScreenPlacement::new(&loaded.screens, &placement_transform_of(game, placement), values.map(Arc::new)));
-        }
-        out
+        self.scenery.screen_effects(&RenderObjects, level, time)
     }
 
     /// Halo CE: a set for every read object of `level` whose definition
@@ -759,11 +435,11 @@ impl<'a> EffectSceneryLoader<'a> {
     /// are lit by the structure under them ([`ce_particle_light`]); without,
     /// grey, as in an object preview.
     pub fn ce_sets(&mut self, level: &Level, time: f32, assembly: Option<&Arc<Halo1LevelAssembly>>) -> Vec<CeScenerySet> {
-        let game = self.game;
+        let game = self.scenery.game();
         let collision = assembly.map(|_| Arc::clone(self.collision.get_or_insert_with(|| Arc::new(level.collision.clone()))));
         let mut sets = Vec::new();
         let mut landed = Vec::new();
-        for Placed { index, placement, path, loaded, .. } in self.placed(level, time, None) {
+        for PlacedScenery { index, placement, path, loaded, .. } in self.placed(level, time, None) {
             let Some(preview) = &loaded.ce else { continue };
             let transform = placement_transform_of(game, placement);
             let mut set = CeScenerySet::new(format!("{path} (object {index})"), Arc::clone(preview), transform, loaded.ground, index as u64);
@@ -816,8 +492,8 @@ impl<'a> EffectSceneryLoader<'a> {
             }
         }
         let mut inputs = Halo1DecalInputs::default();
-        if let blam_tags::tag_file_backends::TagSource::LooseFolder { root, definitions_root, .. } = self.source {
-            let provider = crate::host::host().loose_tags(root, self.game, definitions_root);
+        if let blam_tags::tag_file_backends::TagSource::LooseFolder { root, definitions_root, .. } = self.scenery.source() {
+            let provider = crate::host::host().loose_tags(root, self.scenery.game(), definitions_root);
             halo1_decal_inputs_add(&provider, &mut inputs, paths.into_iter().map(|path| blam_sim::tag_files::TagRef { group: "decal".to_owned(), path }));
         }
         inputs
@@ -947,7 +623,7 @@ mod tests {
                     places
                 })
                 .collect();
-            (sets.len(), systems, clustered, corners, loader.notes, unplaced)
+            (sets.len(), systems, clustered, corners, std::mem::take(&mut loader.notes), unplaced)
         };
         let (count, systems, clustered, first, notes, unplaced) = quads(STILL_TIME);
         let total: usize = first.iter().map(Vec::len).sum();
@@ -1041,7 +717,7 @@ mod tests {
             let sets = loader.ce_sets(&level, time, None);
             println!("{scenario}: {} Halo CE effect scenery sets; notes {:?}", sets.len(), loader.notes);
             let found = !sets.is_empty();
-            let notes = loader.notes;
+            let notes = std::mem::take(&mut loader.notes);
             last = Some((level, source, sets, notes));
             if found {
                 break;

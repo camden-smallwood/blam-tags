@@ -16,17 +16,16 @@
 //! its host state, which [`RenderLoader`] reads back: the source, the kit's
 //! root, the game's gen3 rules and the material resolver's caches.
 
-use std::any::Any;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use blam_sim::game::game_rules::SimRules;
 use blam_sim::game::game_rules_gen3::Gen3Rules;
-use blam_sim::models::models::{LoadedObject, RenderModelMaterial, RenderModelVertex};
+use blam_sim::models::models::{RenderModelMaterial, RenderModelVertex};
 use blam_sim::objects::object_rest_pose_halo2::{GroundRay, Halo2RestPose};
 use blam_sim::tag_files::BackendTags;
-use blam_sim::tag_files::object_load::ObjectLoadSettings;
+use blam_sim::tag_files::object_load::{HostObject, ObjectHost, ObjectLoadSettings};
 use blam_sim::tag_files::tag_reads::TagReads;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_tags::TagFile;
@@ -36,16 +35,6 @@ use blam_tags::text::TagNameIndex;
 
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use crate::render_methods::render_method_submit::ResolvedMaterial;
-
-/// An object the host loaded ([`RenderHost::load_object`]): what the load
-/// produced, and the identity of this load (what running effects and
-/// function inputs belong to). The host's own record of it is reached by
-/// [`Self::as_any`].
-pub trait HostObject: Send + Sync {
-    fn object(&self) -> &LoadedObject;
-    fn geometry_id(&self) -> u64;
-    fn as_any(&self) -> &dyn Any;
-}
 
 /// A Halo 2 object posed at rest ([`RenderHost::rest_skinning`]).
 #[derive(Debug, Clone, Default)]
@@ -202,6 +191,37 @@ pub trait RenderHost: TagReads + Send + Sync {
     fn skin_vertices(&self, vertices: &[RenderModelVertex], rows: &[[f32; 4]]) -> (Vec<RenderModelVertex>, [f32; 3], [f32; 3]) {
         let _ = rows;
         (vertices.to_vec(), [0.0; 3], [0.0; 3])
+    }
+}
+
+/// The installed host as the simulation's object host: loaders the renderer
+/// makes ([`loader_for`]), objects loaded as the host loads them.
+pub struct RenderObjects;
+
+impl TagReads for RenderObjects {
+    fn read_tag(&self, source: &TagSource, reference: &str, extension: &str, group: [u8; 4]) -> anyhow::Result<TagFile> {
+        host().read_tag(source, reference, extension, group)
+    }
+
+    fn definitions_root(&self) -> PathBuf {
+        host().definitions_root()
+    }
+}
+
+impl ObjectHost for RenderObjects {
+    fn loader(&self, source: &TagSource, game_shaders: bool) -> TagLoader {
+        loader_for(source, game_shaders)
+    }
+
+    fn load_object(
+        &self,
+        tag: &TagFile,
+        entry: &TagEntry,
+        names: &TagNameIndex,
+        source: &TagSource,
+        settings: &ObjectLoadSettings,
+    ) -> Result<Arc<dyn HostObject>, String> {
+        host().load_object(tag, entry, names, source, settings)
     }
 }
 
