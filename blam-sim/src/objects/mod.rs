@@ -17,6 +17,7 @@ pub mod object_attachments;
 pub mod object_functions;
 pub mod function_exports_halo2;
 pub mod light_definitions;
+pub mod lights;
 pub mod object_lights_reach;
 pub mod object_lights_halo4;
 pub mod object_lights_halo3;
