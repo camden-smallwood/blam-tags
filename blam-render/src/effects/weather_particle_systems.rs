@@ -4,7 +4,6 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use blam_tags::{TagFieldData, TagFile, TagReferenceData};
 use crate::effects::particle_system::ParticleSet;
 use blam_sim::render::render_view::view_frame_of;
 use blam_sim::tag_files::tag_fields::elements;
@@ -25,26 +24,7 @@ use blam_sim::effects::weather_particle_systems::TileLens;
 use blam_sim::effects::weather_particle_systems::WeatherShelter;
 use blam_sim::effects::weather_particle_systems::WeatherTile;
 use blam_sim::sky_atm::atmosphere::halo3_weather;
-
-/// An object of `game` that attaches `effect` and nothing else: the object
-/// definition from the game's schema under `definitions`, one `attachments`
-/// element whose type is the effect, at no marker, under no function.
-pub fn stand_in_object(definitions: &Path, game: GameId, effect: &str) -> Result<TagFile, String> {
-    let schema = definitions.join(game.as_str()).join("object.json");
-    let mut tag = TagFile::new(&schema).map_err(|error| format!("{}: {error}", schema.display()))?;
-    {
-        let mut root = tag.root_mut();
-        let mut field = root.field_mut("attachments").ok_or("the object definition has no attachments")?;
-        let mut block = field.as_block_mut().ok_or("the object's attachments are not a block")?;
-        block.add_element();
-    }
-    tag.root_mut()
-        .field_path_mut("attachments[0]/type")
-        .ok_or("an attachment has no type")?
-        .set(TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"effe"), effect.to_owned())) }))
-        .map_err(|_| "the attachment's type would not take the effect".to_owned())?;
-    Ok(tag)
-}
+pub use blam_sim::objects::object_definitions::stand_in_object;
 
 /// A marker at the object's origin for each name `effect`'s locations use
 /// (and the attachment's own, no name), so every location lands there.

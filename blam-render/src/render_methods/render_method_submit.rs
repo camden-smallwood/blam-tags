@@ -477,7 +477,17 @@ pub fn compile_object_passes(reader: &TagLoader, preview: &LoadedRenderModel) ->
     let mut passes = ObjectPasses::default();
     crate::render::render_lights_halo4::read_h4_light_passes(reader, preview, &mut passes.h4_light_passes);
     if !preview.h4.flares.is_empty() {
-        passes.h4_flare_pass = blam_shade::shader_compiler::global_shaders_halo4::h4_flare_pass(reader)
+        // `rasterizer_globals`' explicit 46; both stages are usually the one
+        // effect, parsed once a load either way.
+        let flare_pass = || {
+            use crate::rasterizer::rasterizer_shader_definitions_halo4::{h4_explicit_path, h4_program};
+            use blam_shade::shader_compiler::global_shaders_halo4::{LENS_FLARE, h4_flare_pass};
+            use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
+            let vertex = h4_program(reader, &h4_explicit_path(reader, LENS_FLARE, ExplicitStage::Vertex)?)?;
+            let pixel = h4_program(reader, &h4_explicit_path(reader, LENS_FLARE, ExplicitStage::Pixel)?)?;
+            h4_flare_pass(&vertex, &pixel, blam_sim::models::render_models::SKINNING_NODE_LIMIT)
+        };
+        passes.h4_flare_pass = flare_pass()
             .map_err(|error| reader.note(format!("Halo 4 lens flare pass not translated: {error}")))
             .ok()
             .map(Arc::new);

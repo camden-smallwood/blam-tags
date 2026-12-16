@@ -210,7 +210,9 @@ fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, cancel
         timings.step("scene build and dressing");
         (None, scene, None)
     } else if matches!(level.scenario.game, GameId::Halo4 | GameId::Halo2Amp) {
-        let scene = crate::render::views::render_player_view_halo4::build_halo4_level_scene(&level, &source);
+        // MERGE(ws-int pass 2): Halo 4's build takes the host's `&dyn H4LevelHost` (Baboon's `BaboonH4Host`):
+        // plumb it in through the request at compile-fix.
+        let scene = crate::render::views::render_player_view_halo4::build_halo4_level_scene(&level, &source, h4_host);
         timings.step("scene build and dressing");
         (None, scene, None)
     } else if level.scenario.game == GameId::Halo2 {
