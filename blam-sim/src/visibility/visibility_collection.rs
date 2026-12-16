@@ -747,6 +747,212 @@ pub fn instance_fade_by_distance(distance: f32, transition_distance: f32, scale:
     ((d - distance) / band).clamp(0.0, 1.0)
 }
 
+
+// ---- Instance fades as the renderer applies them (from Baboon's next/scene/instance.rs) ----
+
+use crate::math::bounds::{length, sub, BoundingSphere};
+use crate::render::render_view::View;
+
+/// A fade by distance from the camera.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DistanceFade {
+    /// Reach and Halo 4 instances: full until `complete − band`, nothing at
+    /// `complete`, with band `min(0.15·complete, 3) + 1e-4`
+    /// (`compute_alpha_fade_from_distance`, Reach MCC `0x140364CF0`,
+    /// 5-reach-visibility-sapien §A4; Halo 4 `visibility_instance_fade_or_imposter_r4`
+    /// `0x14077E0F0`, 5-h4-visibility-sapien §A.4). `complete` is the
+    /// instance's `imposter transition complete distance` as the engine
+    /// rebuilds it. `lod`: the throttle's modifier as MCC applies it
+    /// ([`collection_lod_scale`]); `complete` is multiplied by
+    /// `lod / collection_lod_scale(view)` before the band is taken
+    /// (`fade(d, D, 0.15, 3, s)` = clamp((D·s − d)/(min(0.15·D·s, 3) + 1e-4))).
+    /// `None` takes `s` = 1 (the rule without a view's LOD).
+    Transition { complete: f32, lod: Option<f32> },
+    /// Halo 3 objects: full at `begin`, nothing from `disappear`
+    /// (`visibility_render_objects_compute_lod_transparency`, Ares
+    /// `visibility/visibility_render_objects.cpp:299`, 2-h3-placed §11).
+    Linear { begin: f32, disappear: f32 },
+    /// The [`Self::Linear`] rule over the distance from `center` rather than
+    /// from the drawn sphere's centre: Halo 3's decal systems, measured from
+    /// the system's centre, its primary collision's point
+    /// (`c_decal_system::get_distance_fade`, MCC halo3.dll `0x1801C1B54`
+    /// reading the point `c_decal_system::collide` stores at +0x44,
+    /// `0x1801C13E2`; Ares `decals.cpp:2931`).
+    LinearFrom { center: [f32; 3], begin: f32, disappear: f32 },
+    /// Halo 3 decorator blocks: whole up to
+    /// `(1 − early_cull)(S·end + radius)` from the eye, nothing past it,
+    /// `S` the view's decorator distance scale (throttle, fov and
+    /// resolution; `decorators::decorator_draw::decorator_cull_distance`,
+    /// `c_structure_renderer::render_decorators`, MCC `0x18027F8B4`).
+    Halo3Decorator { end: f32, radius: f32, early_cull: f32 },
+    /// Reach objects: the `Linear` rule over the object's LOD distance
+    /// `max(0, |centre − eye| − radius) · collection_lod_scale(view)`
+    /// (`sub_18014E9E0` M haloreach.dll, the camera collection's LOD at
+    /// +12; [`collection_lod_scale`]), the centre and radius the root
+    /// object's bounding sphere, whatever part is drawn.
+    ObjectLod { center: [f32; 3], radius: f32, begin: f32, disappear: f32 },
+    /// Halo 4 object models: the `Linear` rule over the LOD distance of the
+    /// sphere `alpha` is given, `max(0, |centre − eye| − radius) ·
+    /// collection_lod_scale(view)` (`c_visibility_collection::
+    /// bounding_sphere_compute_lod_distance`, MCC tag_test `0x140495580`:
+    /// the distance less the radius times the collection's +28, the LOD
+    /// `c_player_view::compute_visibility` hands it).
+    SphereLod { begin: f32, disappear: f32 },
+}
+
+/// Where an instance fades. The pixel rule is on when `start_px > 0` and
+/// `start_px >= end_px`, as `c_visibility_collection::compute_instance_alpha`
+/// tests (Ares `visibility_collection_structure.cpp:450`, MCC `0x180510710`);
+/// [`FadeRange::default`] never fades.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FadeRange {
+    /// Projected sphere diameter, in pixels, at and above which the
+    /// instance is whole.
+    pub start_px: f32,
+    /// Projected diameter at and below which it is gone.
+    pub end_px: f32,
+    /// Truncate the projected size to whole pixels first, as the instance
+    /// rule does (`static_cast<long>`); the object size rule does not.
+    pub whole_pixels: bool,
+    pub distance: Option<DistanceFade>,
+}
+
+impl FadeRange {
+
+    /// A Halo 3 or ODST instance's fade, chosen as `compute_instance_alpha`
+    /// chooses it: the instance's own `fade pixels start/end` if
+    /// `start > 0 && start >= end`, else the scenario BSP reference's
+    /// `default instance fade start/end pixels` if `start > 0 && start > end`,
+    /// else the engine defaults.
+    pub fn halo3_instance(instance: (i16, i16), bsp: (i16, i16)) -> FadeRange {
+        let (start, end) = instance_fade_pixels(bsp, instance);
+        FadeRange { start_px: f32::from(start), end_px: f32::from(end), whole_pixels: true, distance: None }
+    }
+
+    /// A Reach or Halo 4 instance's fade over its transition distance,
+    /// without the view's LOD scale (`s` = 1).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn transition(complete: f32) -> FadeRange {
+        FadeRange { distance: Some(DistanceFade::Transition { complete, lod: None }), ..FadeRange::default() }
+    }
+
+    /// [`Self::transition`] scaled per view as MCC scales it: `lod` the
+    /// throttle's modifier after MCC's video setting ([`collection_lod_scale`]).
+    pub fn transition_lod(complete: f32, lod: f32) -> FadeRange {
+        FadeRange { distance: Some(DistanceFade::Transition { complete, lod: Some(lod) }), ..FadeRange::default() }
+    }
+
+    /// A Halo 3 object's fade from its model's `begin fade distance` and
+    /// `disappear distance`: linear between them when
+    /// `disappear > 0 && disappear − begin > 0.0001`, else by size,
+    /// `clamp((pixels − 30) / 6)` (2-h3-placed §11).
+    pub fn halo3_object(begin: f32, disappear: f32) -> FadeRange {
+        if disappear > 0.0 && disappear - begin > 0.0001 {
+            FadeRange { distance: Some(DistanceFade::Linear { begin, disappear }), ..FadeRange::default() }
+        } else {
+            FadeRange { start_px: 36.0, end_px: 30.0, whole_pixels: false, distance: None }
+        }
+    }
+
+    /// A placed object's fade by the engine's numbers
+    /// (`render::render_objects::ObjectFade`): none, Halo 3's
+    /// ([`Self::halo3_object`]) or Reach's LOD-distance rule
+    /// ([`DistanceFade::ObjectLod`]).
+    pub fn of_object(fade: blam_sim::render::render_objects::ObjectFade) -> FadeRange {
+        use blam_sim::render::render_objects::ObjectFade;
+        match fade {
+            ObjectFade::None => FadeRange::default(),
+            ObjectFade::Halo3 { begin, disappear } => FadeRange::halo3_object(begin, disappear),
+            ObjectFade::Reach { center, radius, begin, disappear } => {
+                FadeRange { distance: Some(DistanceFade::ObjectLod { center, radius, begin, disappear }), ..FadeRange::default() }
+            }
+        }
+    }
+
+    /// The alpha of something bounded by `sphere` (world space) seen from
+    /// `view`: 0 is not drawn, 1 whole.
+    pub fn alpha(&self, view: &View, sphere: &BoundingSphere) -> f32 {
+        let mut alpha = 1.0;
+        if self.start_px > 0.0 && self.start_px >= self.end_px {
+            let mut pixels = view.sphere_pixels(sphere);
+            if self.whole_pixels {
+                // The throttle's `instance_fade_modifier` is 1 in the preview.
+                pixels = pixels.trunc();
+            }
+            alpha = if self.start_px != self.end_px {
+                ((pixels - self.end_px) / (self.start_px - self.end_px)).clamp(0.0, 1.0)
+            } else if pixels >= self.start_px {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        if let Some(fade) = self.distance {
+            let d = length(sub(sphere.center, view.position));
+            alpha *= match fade {
+                DistanceFade::Transition { complete, lod } => {
+                    instance_fade_by_distance(d, complete, lod.map_or(1.0, |lod| instance_lod_scale(view, lod)))
+                }
+                DistanceFade::Halo3Decorator { end, radius, early_cull } => {
+                    let cull = crate::decorators::decorator_draw::decorator_cull_distance(view, end, radius, early_cull);
+                    if d > cull { 0.0 } else { 1.0 }
+                }
+                DistanceFade::Linear { begin, disappear } => linear_fade(d, begin, disappear),
+                DistanceFade::LinearFrom { center, begin, disappear } => linear_fade(length(sub(center, view.position)), begin, disappear),
+                DistanceFade::SphereLod { begin, disappear } => {
+                    let lod = (d - sphere.radius).max(0.0) * collection_lod_scale(view);
+                    linear_fade(lod, begin, disappear)
+                }
+                DistanceFade::ObjectLod { center, radius, begin, disappear } => {
+                    let lod = (length(sub(center, view.position)) - radius).max(0.0) * collection_lod_scale(view);
+                    linear_fade(lod, begin, disappear)
+                }
+            };
+        }
+        alpha
+    }
+}
+
+/// Whole to `begin`, nothing from `disappear`, linear between.
+fn linear_fade(d: f32, begin: f32, disappear: f32) -> f32 {
+    if d >= disappear {
+        0.0
+    } else {
+        ((disappear - d) / (disappear - begin)).clamp(0.0, 1.0)
+    }
+}
+
+/// The visibility collection's LOD scale for a whole-screen view, as Reach
+/// and Halo 4 MCC compute it: `render_camera_build_projection` stores
+/// `1 / max(0.001, (vertical fov / 0.86) · (backbuffer height div window
+/// height) · stereo)` at projection +0xC0 (Reach MCC `0x1802884BC`, Halo 4
+/// MCC tag_test `render_camera_build_projection` `0x1408ACBB0`; the
+/// backbuffer height global is 1080 by default and the window is the whole
+/// backbuffer, so the integer ratio is 1); `c_player_view::compute_visibility`
+/// passes `1 / max(that, 1e-4)` to the collection (Halo 4 MCC `0x1408B57F0`).
+pub fn collection_lod_scale(view: &View) -> f32 {
+    let py = view.projection[1][1].abs();
+    let vfov = if py > 0.0 { 2.0 * (1.0 / py).atan() } else { std::f32::consts::FRAC_PI_2 };
+    (vfov / COLLECTION_FOV_DIVISOR).max(0.001)
+}
+
+/// The divisor of the vertical field of view in [`collection_lod_scale`]
+/// (Reach MCC `0x180A8AE7C`, Halo 4 MCC tag_test `0x141B75E7C`: 0.86).
+pub const COLLECTION_FOV_DIVISOR: f32 = 0.86;
+
+/// What an instance's transition distance (and an instance group's
+/// imposter distance) is multiplied by for `view`: the throttle's modifier
+/// `lod` over [`collection_lod_scale`]. Reach MCC: the collector's
+/// `structure instance lod modifier / collection lod` (`sub_18022607C`),
+/// read by `compute_alpha_fade_from_distance` (`0x18014EA48`) and the group
+/// test (`sub_18022684C`). Halo 4 MCC tag_test: `IO fade modifier · (1 /
+/// collection lod) · 1.0` (`visibility_instance_fade_or_imposter_r4`
+/// `0x14077E0F0`).
+pub fn instance_lod_scale(view: &View, lod: f32) -> f32 {
+    lod / collection_lod_scale(view)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

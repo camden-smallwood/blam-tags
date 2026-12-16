@@ -49,3 +49,25 @@ pub use vertices::*;
 pub mod live;
 pub use live::*;
 pub mod emitter_terms_halo4;
+
+/// Where particles land: the grid, or under the object if that hangs below
+/// it. It depends on the mesh alone, so it is found when the mesh uploads.
+pub fn particle_ground(preview: &crate::models::models::LoadedRenderModel) -> f32 {
+    preview.vertices.iter().map(|vertex| vertex.position[2]).fold(0.0, f32::min)
+}
+
+#[cfg(test)]
+mod particle_ground_tests {
+    use super::particle_ground;
+    use crate::models::models::{LoadedRenderModel, RenderModelVertex};
+
+    /// Particles land on the grid, or under the object where it hangs below.
+    #[test]
+    fn particles_land_on_the_grid_or_under_the_object() {
+        let vertex = |z: f32| RenderModelVertex { position: [0.0, 0.0, z], ..Default::default() };
+        let mut preview = LoadedRenderModel { vertices: vec![vertex(1.0), vertex(3.0)], ..Default::default() };
+        assert_eq!(particle_ground(&preview), 0.0);
+        preview.vertices.push(vertex(-2.5));
+        assert_eq!(particle_ground(&preview), -2.5);
+    }
+}
