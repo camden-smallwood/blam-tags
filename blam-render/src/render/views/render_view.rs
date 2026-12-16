@@ -1240,13 +1240,3 @@ mod tests {
             .expect("the viewport's WGSL validates");
     }
 }
-
-/// The live level clock through the panel as the app runs it (F11-CLOCK; the
-/// user's case: riverworld held still with Animate ticked). `draw_panel` runs
-/// pass after pass under egui and egui-wgpu, each pass at a later egui time,
-/// with riverworld loaded into the tab's state and the camera over its
-/// water; each pass is painted as eframe paints (the callbacks' `prepare`,
-/// then egui's pass). With Animate off (the control, which must hold) two
-/// passes half a second apart draw the same moment and the same picture;
-/// with Animate on the panel's clock reaches the executor (the view time the
-/// level frame drew at follows the egui time) and the view's picture changes

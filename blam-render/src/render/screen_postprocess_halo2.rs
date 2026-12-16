@@ -124,7 +124,7 @@ use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetDesc;
 use crate::render::render_stages::TargetSet;
 use crate::render::render::HEADER_BYTES;
-use blam_tags::tag_source::TagSource;
+use blam_tags::tag_file_backends::TagSource;
 
 /// The tag of the screen quad's instance ([`DrawableTags::SCREEN`]).
 pub const H2_SCREEN: DrawableTags = DrawableTags::SCREEN;

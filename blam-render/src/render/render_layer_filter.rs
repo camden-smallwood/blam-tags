@@ -293,7 +293,7 @@ impl LevelGame {
     }
 }
 
-fn pick_kind(pick: PickId) -> u32 {
+pub(crate) fn pick_kind(pick: PickId) -> u32 {
     pick.0 >> 28
 }
 

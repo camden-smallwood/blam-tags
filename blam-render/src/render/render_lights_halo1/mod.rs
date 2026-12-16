@@ -71,7 +71,7 @@ use crate::render::render_structure_halo1::texture_or;
 use crate::render::render_structure_halo1::wrap;
 use blam_sim::tag_files::tag_options_halo1::CeOption;
 use blam_sim::bitmaps::bitmap_images::Image;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::bitmaps::bitmap_images::decode_game_image;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_states::BlendKey;
@@ -210,7 +210,7 @@ impl MaterialPasses for CeLightReceiverMaterial {
 }
 
 /// `globals\globals`' `rasterizer data` texture `name`, decoded as `kind`.
-pub fn rasterizer_data_map(reader: &TagReader, name: &str, kind: SamplerKind) -> Result<Arc<Image>, String> {
+pub fn rasterizer_data_map(reader: &TagLoader, name: &str, kind: SamplerKind) -> Result<Arc<Image>, String> {
     let globals = reader.load("globals\\globals", "globals", *b"matg").map_err(|error| error.to_string())?;
     let data = blam_sim::tag_files::tag_fields::elements(globals.root(), "rasterizer data");
     let first = data.first().ok_or("globals has no rasterizer data")?;

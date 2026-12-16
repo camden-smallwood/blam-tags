@@ -45,7 +45,8 @@ use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d};
 
 use blam_sim::structures::cluster_partitions::{MAXIMUM_CLUSTERS_PER_OBJECT, ObjectLocationRetry};
-use crate::render::render_visibility::{VisibleLevel, engine_point};
+use crate::render::render_visibility::VisibleLevel;
+use blam_sim::structures::cluster_partitions::engine_point;
 use crate::render::render::scene_at;
 use crate::main::main_game::LoadedLevel;
 use crate::render::render_structure::{LevelScene, ReplacedInstances, SceneParts, replace_instances};

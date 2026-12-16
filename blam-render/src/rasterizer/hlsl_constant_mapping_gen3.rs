@@ -19,7 +19,7 @@ pub const HALF_LENS: f32 = 30.0 * std::f32::consts::PI / 180.0;
 
 /// `clip_position` as the matrix `mul(position, View_Projection)` wants: GLSL's
 /// columns are HLSL's rows here, so this is a plain column matrix.
-pub fn view_projection(camera: &ModelGpuCamera) -> [f32; 16] {
+pub fn view_projection(camera: &OrbitProjection) -> [f32; 16] {
     let scale = camera.scale;
     let clip = |vector: [f32; 3], offset: [f32; 3]| {
         let view = rotate_view_vector(camera.yaw, camera.pitch, vector);

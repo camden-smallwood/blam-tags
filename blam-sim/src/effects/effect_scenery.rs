@@ -83,7 +83,7 @@ pub fn runs_at_rest(_game: GameId, placement: &Placement) -> bool {
 /// Whether `object` attaches something it starts at rest: an `effect`
 /// (Halo CE: or a `particle_system`) whose `primary scale` is unset (a
 /// string id from Halo 2 on; Halo CE's `none` of `A out`..`D out`).
-fn starts_effects_at_rest(object: &blam_tags::TagFile, game: GameId) -> bool {
+pub fn starts_effects_at_rest(object: &blam_tags::TagFile, game: GameId) -> bool {
     let effect = u32::from_be_bytes(*b"effe");
     let system = u32::from_be_bytes(*b"pctl");
     let contrail = u32::from_be_bytes(*b"cont");
@@ -100,20 +100,20 @@ fn starts_effects_at_rest(object: &blam_tags::TagFile, game: GameId) -> bool {
 /// while its primary scale is unset or on (`object_get_function_value`'s
 /// active), and the effect reads the scale's value as its scale A.
 #[derive(Default)]
-struct SceneryFunctions {
+pub struct SceneryFunctions {
     /// None for a definition with no `functions` block: only an unset
     /// scale (`""`, `one`) reads on.
-    functions: Option<Arc<crate::objects::object_functions::ObjectFunctions>>,
+    pub functions: Option<Arc<crate::objects::object_functions::ObjectFunctions>>,
     /// Each effect attachment's primary scale.
-    scales: Vec<String>,
+    pub scales: Vec<String>,
     /// The model's variant names, and the definition's default variant.
-    variants: Vec<String>,
-    default_variant: String,
+    pub variants: Vec<String>,
+    pub default_variant: String,
 }
 
 impl SceneryFunctions {
     /// For `object` (its `model`'s variants, damage info), `game`'s rules.
-    fn read(game: crate::objects::object_functions::RestGame, object: &blam_tags::TagFile, model: Option<&blam_tags::TagFile>) -> Self {
+    pub fn read(game: crate::objects::object_functions::RestGame, object: &blam_tags::TagFile, model: Option<&blam_tags::TagFile>) -> Self {
         use crate::tag_files::tag_fields::elements;
         let effect = u32::from_be_bytes(*b"effe");
         Self {
@@ -126,7 +126,7 @@ impl SceneryFunctions {
 
     /// Halo 2's: the object's functions with its type's exports
     /// (`read_object_functions`, which takes `h2::function_exports`).
-    fn read_halo2(object: &blam_tags::TagFile, model: Option<&blam_tags::TagFile>) -> Self {
+    pub fn read_halo2(object: &blam_tags::TagFile, model: Option<&blam_tags::TagFile>) -> Self {
         use crate::tag_files::tag_fields::elements;
         let effect = u32::from_be_bytes(*b"effe");
         Self {
@@ -143,7 +143,7 @@ impl SceneryFunctions {
     /// device state), so each placement is asked. Loading the systems is
     /// what this saves for every vehicle and weapon whose effects wait on
     /// a driver or a trigger.
-    fn may_start(&self) -> bool {
+    pub fn may_start(&self) -> bool {
         if self.scales.iter().any(|name| name.is_empty() || name == "one") {
             return true;
         }
@@ -160,7 +160,7 @@ impl SceneryFunctions {
     /// What one placement gives the functions (`halo3_rest_inputs`): `object`
     /// its `Level::objects` index, its variant (`model_find_variant_by_name`:
     /// an empty name the default, still empty the first) and device state.
-    fn inputs(&self, level: &Level, object: usize, placement: &Placement) -> crate::objects::object_functions::FunctionValues {
+    pub fn inputs(&self, level: &Level, object: usize, placement: &Placement) -> crate::objects::object_functions::FunctionValues {
         use crate::objects::object_functions::DeviceRestValues;
         use crate::objects::object_functions::halo3_rest_inputs;
         let name = placement.variant.as_deref().filter(|v| !v.is_empty()).unwrap_or(self.default_variant.as_str());
@@ -172,7 +172,7 @@ impl SceneryFunctions {
     }
 
     /// Each scale's value and whether it is on, at `time`.
-    fn scale(&self, name: &str, inputs: &crate::objects::object_functions::FunctionValues, time: f32, object: usize) -> (f32, bool) {
+    pub fn scale(&self, name: &str, inputs: &crate::objects::object_functions::FunctionValues, time: f32, object: usize) -> (f32, bool) {
         match &self.functions {
             Some(functions) => functions.at_rest(name, inputs, time, object as u32),
             None if name.is_empty() || name == "one" => (1.0, true),
@@ -184,7 +184,7 @@ impl SceneryFunctions {
     /// effect attachments starts: every name the functions make or read and
     /// every scale, a scale that is off read as 0 (its effect never
     /// started).
-    fn values_if_started(&self, level: &Level, object: usize, placement: &Placement, time: f32) -> Option<crate::objects::object_functions::FunctionValues> {
+    pub fn values_if_started(&self, level: &Level, object: usize, placement: &Placement, time: f32) -> Option<crate::objects::object_functions::FunctionValues> {
         let inputs = self.inputs(level, object, placement);
         let states: Vec<(f32, bool)> = self.scales.iter().map(|name| self.scale(name, &inputs, time, object)).collect();
         if !states.iter().any(|(_, on)| *on) {

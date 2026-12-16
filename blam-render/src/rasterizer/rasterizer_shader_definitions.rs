@@ -21,6 +21,7 @@
 //! sampler states); its stages are kept by [`ShaderId`] (a hash of the
 //! linked source), which the renderer's shader cache turns into modules.
 
+use crate::host::RenderLoader as _;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -32,6 +33,40 @@ use crate::rasterizer::PipelineKey;
 use crate::rasterizer::ShaderId;
 use blam_shade::interface::{TextureKind, sampler_binding, texture_binding};
 use crate::cache::cache_budget::Owners;
+
+/// Loaders shared across one model's materials (moved from the host's
+/// material resolver; made by [`crate::host::resolve_caches`]).
+///
+/// A render_model's materials overwhelmingly share a render-method definition
+/// and its options — all seven of masterchief's resolve through
+/// `shaders\shader.render_method_definition` — so caching across the batch
+/// turns N of those reads into one.
+#[derive(Default)]
+pub struct ResolveCaches {
+    /// Halo 4's: its material shaders, bitmap kinds, hologram screens and
+    /// camo texture.
+    pub h4: crate::render_methods::render_method_submit_halo4::H4ResolveCaches,
+    pub gen3_shield: blam_sim::tag_files::lazy::Tried<Arc<blam_sim::render_methods::render_method_types::Gen3Shield>>,
+    pub gen3_sources: Option<crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources>,
+    pub definitions: HashMap<String, Option<Arc<blam_tags::render_method::RenderMethodDefinition>>>,
+    pub options: HashMap<String, Option<Arc<blam_tags::render_method::RenderMethodOption>>>,
+    /// Reach's reference shaders by path; Spartan armor shares a few.
+    pub references: HashMap<String, Option<Arc<blam_tags::render_method::RenderMethod>>>,
+    /// Decoded bitmaps by `(path, image index)`. Shared maps are common —
+    /// masterchief's visor variants all reach for the same detail map.
+    pub bitmaps: HashMap<(String, i16), Option<blam_sim::bitmaps::bitmap_texels::TextureImage>>,
+    /// Halo 2's: its shader templates and the kit's camo shader.
+    pub h2: crate::render_methods::render_method_submit_halo2::prepare::H2ResolveCaches,
+    /// Pass maps by path and shape; a shader samples each in only one shape.
+    /// By path, shape and image.
+    pub dx9_images: HashMap<(String, blam_tags::bitmap::SamplerKind, usize), Option<Arc<blam_sim::bitmaps::bitmap_images::Image>>>,
+    /// Halo CE's: its camouflage, bitmap image counts and model shader.
+    pub ce: crate::render_methods::render_method_submit_halo1::resolve::CeResolveCaches,
+    /// The kit's own group → extension names. The cross-game table answers
+    /// with the H3+ meaning on a collision, and Halo CE's
+    /// `shader_transparent_meter` (`smet`) is Halo 4's `structure_meta` there.
+    pub kit_names: Option<blam_tags::text::TagNameIndex>,
+}
 
 /// A stage's source.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -460,8 +495,6 @@ mod view_slot_tests {
     }
 }
 
-// ---- merged from the other branch (add/add) ----
-
 use blam_sim::render::render_blend::RenderMethodDefinitionBlend;
 use blam_sim::render::render_lightmap_shadows::ShadowApplyQuality;
 
@@ -850,7 +883,7 @@ mod tests_halo3 {
     use super::*;
     use blam_sim::tag_files::test_kits::kit_root;
     use blam_sim::tag_files::test_kits::kit_source_at;
-    use blam_sim::tag_files::tag_loader::TagReader;
+    use blam_sim::tag_files::tag_loader::TagLoader;
     use blam_tags::game::GameId;
     use blam_shade::hlsl::naga_check::{block_disagreement, naga_check};
     use blam_tags::render_method::RenderMethod;
@@ -870,7 +903,7 @@ mod tests_halo3 {
     ];
 
     /// A render method by its tag reference: definition path and options.
-    fn method(reader: &TagReader, group: u32, path: &str) -> Option<RenderMethod> {
+    fn method(reader: &TagLoader, group: u32, path: &str) -> Option<RenderMethod> {
         let extension = blam_tags::paths::group_tag_to_extension(group)?;
         let tag = reader.load(path, extension, group.to_be_bytes()).ok()?;
         RenderMethod::from_tag(&tag).ok()
@@ -907,7 +940,7 @@ mod tests_halo3 {
             return;
         };
         let source = kit_source_at(&root, GameId::Halo3);
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let Ok(scenario) = reader.load("levels\\solo\\040_voi\\040_voi", "scenario", *b"scnr") else {
             eprintln!("kit skipped: no levels\\solo\\040_voi\\040_voi.scenario");
             return;
@@ -1078,7 +1111,7 @@ mod tests_halo3 {
             return;
         };
         let source = kit_source_at(&root, GameId::Halo3);
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let path = "levels\\multi\\riverworld\\shaders\\riverworld_water_rough";
         let Some(found) = method(&reader, u32::from_be_bytes(*b"rmw "), path) else {
             eprintln!("kit skipped: no {path}.shader_water");
@@ -1139,7 +1172,7 @@ use crate::render_methods::render_method_submit::parameter_pass;
 // (split from Baboon `app/model_preview/gen3/materials/prepare.rs`)
 
 use blam_sim::render_methods::material_resolve::binding::Values;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
 use blam_sim::render_methods::render_method_query::gen3_extern_bitmap;
 use blam_sim::render_methods::render_method_query::gen3_extern_change_color;
@@ -1167,25 +1200,25 @@ use blam_tags::render_method::{
 /// What a render method's definition compiles to for its options: its
 /// passes, and the flags its blend and family set.
 pub struct CompiledPasses {
-    dialect: RenderMethodDialect,
-    blend: Gen3Blend,
-    decal: bool,
-    decal_modulates_specular: bool,
-    after_lighting: bool,
+    pub(crate) dialect: RenderMethodDialect,
+    pub(crate) blend: Gen3Blend,
+    pub(crate) decal: bool,
+    pub(crate) decal_modulates_specular: bool,
+    pub(crate) after_lighting: bool,
     /// Whether the definition is `screen`'s, which its clock follows.
-    screen: bool,
-    lit: Arc<Gen3Pass>,
-    albedo: Option<Arc<Gen3Pass>>,
-    camo: Option<Arc<Gen3Pass>>,
-    shadow_generate: Option<Arc<Gen3Pass>>,
-    dynamic_light: Option<Arc<Gen3Pass>>,
-    prt: [Option<Arc<Gen3Pass>>; 3],
+    pub(crate) screen: bool,
+    pub(crate) lit: Arc<Gen3Pass>,
+    pub(crate) albedo: Option<Arc<Gen3Pass>>,
+    pub(crate) camo: Option<Arc<Gen3Pass>>,
+    pub(crate) shadow_generate: Option<Arc<Gen3Pass>>,
+    pub(crate) dynamic_light: Option<Arc<Gen3Pass>>,
+    pub(crate) prt: [Option<Arc<Gen3Pass>>; 3],
 }
 
 /// The method's definition read, and each entry point it draws through
 /// compiled for its options: their wgpu reflections (GL removal P4).
 pub fn compile_passes(
-    reader: &TagReader,
+    reader: &TagLoader,
     method: &RenderMethod,
     caches: &mut ResolveCaches,
 ) -> Result<CompiledPasses, String> {
@@ -1215,7 +1248,7 @@ pub fn compile_passes(
         .ok_or("no lit entry point")?;
     let opaque = blend == Gen3Blend::Opaque;
     let dialect = sources.dialect();
-    let rules = reader.rules().gen3;
+    let rules = reader.render_rules().gen3;
     let has = |entry: &str| definition.entry_points.iter().any(|known| known == entry);
     // See `Gen3Rules::single_pass_entries`.
     let single_pass_entries =

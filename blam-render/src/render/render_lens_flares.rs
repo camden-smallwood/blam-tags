@@ -106,7 +106,7 @@ pub const RESOLVE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float
 /// `render_lens_flares::halo3_flare_sources`, under the kit's game's
 /// simulation rules).
 pub fn halo3_flare_sources(level: &Level, objects: &Halo3LevelObjects, lights: &Halo3Lights, time: f32, p: &BackendTags) -> Halo3Flares {
-    blam_sim::render::render_lens_flares::halo3_flare_sources(level, objects, lights, time, p, &blam_sim::game::game_rules(Some(p.game())).sim)
+    blam_sim::render::render_lens_flares::halo3_flare_sources(level, objects, lights, time, p, crate::host::render_sim_rules(Some(p.game())))
 }
 
 /// A `lens_flare` part of a projectile's own effect (PROJ): its projectiles
@@ -1160,7 +1160,7 @@ mod tests {
         assert!(lit.is_empty(), "no parked vehicle makes a flare at rest: {lit:?}");
 
         // Control: the same attachments with every function on draw.
-        let forced = flare_sources_with(&level, &objects, &Halo3Lights::default(), 0.0, &provider, &blam_sim::game::game_rules(Some(provider.game())).sim, true, &|_: usize, _: &str| (1.0, true));
+        let forced = flare_sources_with(&level, &objects, &Halo3Lights::default(), 0.0, &provider, crate::host::render_sim_rules(Some(provider.game())), true, &|_: usize, _: &str| (1.0, true));
         let lit = on_vehicles(&forced);
         println!("with every function on: {} flares on vehicles: {lit:?}", lit.len());
         for vehicle in ["objects\\vehicles\\warthog\\warthog", "objects\\vehicles\\mongoose\\mongoose", "objects\\vehicles\\banshee\\banshee"] {
@@ -1704,7 +1704,7 @@ impl Halo3ObjectFlares {
     }
 
     /// The flares drawing this bake, and how many take a test.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn counts(&self) -> (usize, usize) {
         let state = self.feed.lock();
@@ -1718,7 +1718,7 @@ impl Halo3ObjectFlares {
 
     /// Fix each patch's share on the CPU (the gates' count of the drawn
     /// depth, FL-CORE's `count_patch`) in place of the resolve's.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn fix_shares(&self, shares: Vec<Option<f32>>) {
         let mut state = self.feed.lock();
@@ -1904,87 +1904,6 @@ mod tests_object_flares {
     }
 }
 
-/// The flare gate: the Warthog (its running headlights) and the Sentinel
-/// constructor (its eye light's flare), each flare's scale forced on. The
-/// share is FL-CORE's CPU count (`count_patch`) of the depth the object
-/// frame drew, fixed into the draw; the GPU resolve has FL-CORE's own GPU
-/// test, and the host runs it ([`Halo3ObjectFlares::frame_pass`]).
-///
-/// The constructor is looked at from in front (yaw −1). Its `eyelight`
-/// flare (`fx\eyelight\eyelight`) has a falloff angle of 60° and a cutoff
-/// of 120° about its marker's forward, which is the body's +x (the marker
-/// turns 15° about y, undoing `root_body`'s rest turn). The shots' usual
-/// yaw (0.6, pitch 0.25) puts the eye at (−0.55, −0.80, 0.25) of the
-/// way out, 123° off that forward: past the cutoff, so
-/// `lens_flare_evaluate_parameters`' cone (Ares `render_lens_flares.cpp`
-/// 831-866; `Gen3FlareAt::parameters` here and in the GL) leaves it no
-/// brightness, and neither picture drew it (switch failures 5: the off
-/// control matched 100%). From yaw −1 the eye is 35° off (51° turned by
-/// the control's 0.3), inside the falloff.
-#[cfg(all(test, target_os = "macos"))]
-mod gate {
-    use crate::gpu_particle::light_volume_gpu::sprite_gate::Attached;
-    use crate::gpu_particle::light_volume_gpu::sprite_gate::SpriteCase;
-    use crate::gpu_particle::light_volume_gpu::sprite_gate::run_sprite_cases;
-    use super::*;
-    use crate::harness::object_shot::SHOT_SIZE;
-    use crate::rasterizer::rasterizer_occlusion_queries::count_patch;
-    use crate::rasterizer::rasterizer_readback::read_back_depth;
-    use crate::rasterizer::rasterizer::Gpu;
-    use crate::rasterizer::rasterizer_render_targets::SceneTargets;
-    use blam_tags::game::GameId;
-
-    fn flare_scales(frame: &ModelGpuFrame) -> Vec<String> {
-        frame.preview.gen3.flares.iter().flat_map(|at| at.scale_names().map(str::to_owned)).filter(|name| !name.is_empty()).collect()
-    }
-
-    fn attach(built: &mut crate::render::views::object_view::Halo3ObjectScene, frame: &ModelGpuFrame) -> Result<Attached, String> {
-        let flares = Arc::new(Halo3ObjectFlares::attach(frame, &mut built.scene).ok_or_else(|| "the object has no flares".to_owned())?);
-        let mut notes = flares.notes.clone();
-        notes.push(format!("{} flares", frame.preview.gen3.flares.len()));
-        let (baked, staged, counted, fixed) = (Arc::clone(&flares), Arc::clone(&flares), Arc::clone(&flares), Arc::clone(&flares));
-        Ok(Attached {
-            instances: flares.visible(),
-            bake: Box::new(move |frame: &ModelGpuFrame| baked.bake(frame, SHOT_SIZE)),
-            stages: Box::new(move |desc: &mut FrameDesc| staged.add_flare_stage(desc)),
-            off_stages: None,
-            drawn: Box::new(move || counted.counts().0),
-            between: Some(Box::new(move |gpu: &Gpu, targets: &SceneTargets, view: &View| {
-                let depth = read_back_depth(gpu, &targets.depth);
-                let size = targets.size;
-                let at = |texel: [i32; 2]| depth.get(texel[1] as usize * size[0] as usize + texel[0] as usize).copied().unwrap_or(0.0);
-                let shares = fixed.patches().iter().map(|patch| count_patch(at, size, patch, view.depth).and_then(|counts| counts.share())).collect();
-                fixed.fix_shares(shares);
-            })),
-            notes,
-        })
-    }
-
-    #[test]
-    fn halo3_object_flares_match_the_gl_preview() {
-        run_sprite_cases(
-            "halo3_object_flares_match_the_gl_preview",
-            GameId::Halo3,
-            &[
-                SpriteCase { model: "objects\\vehicles\\warthog\\warthog", kind: "vehicle", keep: &["gen3.flares"], force: flare_scales, time: 0.0, yaw: 0.6, aim: None },
-                SpriteCase {
-                    model: "objects\\levels\\multi\\s3d_edge\\sentinel_edge\\sentinel_constructor_edge",
-                    kind: "creature",
-                    keep: &["gen3.flares"],
-                    force: flare_scales,
-                    time: 0.0,
-                    // In front, inside its flare's cone (the gate's doc).
-                    yaw: -1.0,
-                    aim: None,
-                },
-            ],
-            &attach,
-        );
-    }
-}
-
-// ---- merged from the other branch (add/add) ----
-
 use blam_sim::render::render_view::DepthConvention;
 
 /// Taps a side the gen3 games and Halo 2 take (Halo 3's resolve, proven in
@@ -2145,7 +2064,7 @@ fn flare_occlusion_visible(taps: vec3<f32>) -> f32 {{
 }
 
 #[cfg(test)]
-mod tests {
+mod tests_occlusion {
     use super::*;
 
     fn wall(texel: [i32; 2]) -> f32 {
@@ -2205,7 +2124,7 @@ mod tests {
     fn the_patch_holds_for_the_object_view() {
         use blam_sim::camera::orbiting_camera::OrbitProjection;
         const SIZE: [u32; 2] = [800, 600];
-        let camera = ModelGpuCamera {
+        let camera = OrbitProjection {
             center: [1.0, -2.0, 0.5],
             scale: 1.0,
             yaw: 0.6,

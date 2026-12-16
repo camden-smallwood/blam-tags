@@ -13,7 +13,7 @@ use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use blam_sim::bitmaps::bitmap_images::decode_game_image;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_tags::TagFile;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_tags::bitmap::SamplerKind;
 use blam_sim::render::render_method_resolve_halo1::{halo1_bitmap_count, halo1_image_index, resolve_halo1_slots};
 #[cfg(test)]
@@ -56,7 +56,7 @@ use std::sync::Arc;
 /// transparent families are effects drawn blended; the preview draws opaque,
 /// so they stay untextured rather than turning into solid quads.
 pub fn resolve_ce_shader(
-    reader: &TagReader,
+    reader: &TagLoader,
     shader: &TagFile,
     group: [u8; 4],
     permutation: usize,
@@ -146,7 +146,7 @@ pub fn resolve_ce_shader(
 
 /// Split each numeric pass into one per digit its bitmap holds.
 fn expand_ce_digits(
-    reader: &TagReader,
+    reader: &TagLoader,
     passes: Vec<Dx9DrawPass>,
     place: usize,
     caches: &mut ResolveCaches,
@@ -186,7 +186,7 @@ fn expand_ce_digits(
 /// Image `index` of the bitmap at `path`, decoded in `kind`'s shape once into
 /// `images`.
 fn cached_dx9_image(
-    reader: &TagReader,
+    reader: &TagLoader,
     images: &mut HashMap<(String, SamplerKind, usize), Option<Arc<Image>>>,
     path: &str,
     kind: SamplerKind,

@@ -3,6 +3,7 @@
 //! tracers, ripples and screen effects. Its rules are the engine's (`blam_sim::effects::effect_scenery`); the
 //! loader itself stays here while the sets it builds are this crate's (`ParticleSet`).
 
+use crate::effects::particle_emitter_material::CornerFeed as _;
 use blam_sim::effects::effect_scenery::object_group_tag;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -37,7 +38,7 @@ use crate::render_methods::render_method_submit::MaterialId;
 use crate::render::render_scene::Scene;
 use blam_sim::effects::particles::ParticleCorner;
 use blam_sim::effects::particles::ParticleSystem;
-use crate::render::views::render_player_view_halo1::CeLevelView;
+use crate::render::views::render_player_view_halo1::level_view::CeLevelView;
 use crate::render::render_transparents_halo1::CeFedSprites;
 use crate::render::render_transparents_halo1::CeObjectSprite;
 use crate::render::render_transparents_halo1::RunLook;
@@ -212,7 +213,7 @@ pub struct EffectSceneryLoader<'a> {
     source: &'a TagSource,
     game: GameId,
     objects: SceneryObjects,
-    names: Option<Rc<crate::core::format::TagNameIndex>>,
+    names: Option<Rc<blam_tags::text::TagNameIndex>>,
     loaded: HashMap<(String, String), Option<Rc<LoadedScenery>>>,
     /// The projectiles effect parts fire, read once each (PROJ).
     projectiles: HashMap<String, Rc<ProjectileFeatures>>,
@@ -332,10 +333,9 @@ impl<'a> EffectSceneryLoader<'a> {
     }
 
     fn load(&mut self, path: &str, group: &str) -> Result<LoadedScenery, String> {
-        use crate::core::format::TagNameIndexExt as _;
         let group_tag = object_group_tag(group).ok_or_else(|| format!("`{group}` is not an object group"))?;
         let root = self.source.loose_root().ok_or("only a loose kit's objects are read")?;
-        let tag = crate::app::export::load_referenced_tag_from_source(self.source, path, group, group_tag).map_err(|error| error.to_string())?;
+        let tag = crate::host::host().read_tag(self.source, path, group, group_tag).map_err(|error| error.to_string())?;
         // Effect scenery is read whatever it attaches (FX's rule); another
         // object only when it starts something at rest: the gen3 games by
         // its functions' values ([`SceneryFunctions`]), placement by
@@ -351,7 +351,7 @@ impl<'a> EffectSceneryLoader<'a> {
         let functions = if self.objects == SceneryObjects::Attached && (rest_game.is_some() || halo2) {
             let model = blam_sim::tag_files::tag_fields::object_reference(&tag, "model")
                 .filter(|path| !path.is_empty())
-                .and_then(|path| crate::app::export::load_referenced_tag_from_source(self.source, &path, "model", *b"hlmt").ok());
+                .and_then(|path| crate::host::host().read_tag(self.source, &path, "model", *b"hlmt").ok());
             let functions = match rest_game {
                 Some(rest_game) => SceneryFunctions::read(rest_game, &tag, model.as_ref()),
                 None => SceneryFunctions::read_halo2(&tag, model.as_ref()),
@@ -368,7 +368,7 @@ impl<'a> EffectSceneryLoader<'a> {
         };
         if self.names.is_none() {
             let definitions = self.source.definitions_root().ok_or("the source names no definitions")?;
-            let names = crate::core::format::TagNameIndex::load_game(definitions, self.game).map_err(|error| error.to_string())?;
+            let names = blam_tags::tag_file_backends::single_tag_file_backend::game_group_names(definitions, self.game).map_err(|error| error.to_string())?;
             self.names = Some(Rc::new(names));
         }
         let names = self.names.clone().ok_or("no tag names")?;
@@ -380,8 +380,9 @@ impl<'a> EffectSceneryLoader<'a> {
             location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
             key,
         };
-        let settings = blam_sim::geometry::derived_geometry::PreviewLoadSettings { game_shaders: true, kit_root: self.kit_root.clone(), ..Default::default() };
-        let data = blam_sim::tag_files::object_load::load_model_preview(&tag, &entry, &names, Some(self.source), &settings)?;
+        let settings = crate::host::ObjectLoadSettings { game_shaders: true, kit_root: self.kit_root.clone(), ..Default::default() };
+        let loaded = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
+        let data = loaded.object();
         let features = &data.model.ce;
         let ce = (!features.effects.is_empty() || !features.particle_systems.is_empty() || !features.contrails.is_empty()).then(|| Arc::clone(&data.model));
         let mut systems = data.model.particles.clone();
@@ -419,7 +420,7 @@ impl<'a> EffectSceneryLoader<'a> {
         // PROJ: the parts that fire projectiles, at the object's own markers.
         let mut projectiles = Vec::new();
         if matches!(self.game, GameId::Halo3 | GameId::Halo3Odst) {
-            let reader = blam_sim::tag_files::tag_loader::TagLoader::new(self.source);
+            let reader = crate::host::loader(self.source);
             // On the object's own markers with their nodes' binds, as its
             // other parts (`read_h3_object_features`).
             let nodes = &data.model.nodes;
@@ -441,9 +442,9 @@ impl<'a> EffectSceneryLoader<'a> {
         if let Some(known) = self.projectiles.get(&key) {
             return Rc::clone(known);
         }
-        let read = match crate::app::export::load_referenced_tag_from_source(self.source, path, "projectile", *b"proj") {
+        let read = match crate::host::host().read_tag(self.source, path, "projectile", *b"proj") {
             Ok(tag) => {
-                let reader = blam_sim::tag_files::tag_loader::TagLoader::with_game_shaders(self.source, true);
+                let reader = crate::host::loader_for(self.source, true);
                 let own = blam_sim::objects::object_markers::own_marker_frame;
                 let unscaled = |name: &str| name.is_empty();
                 let mut volumes = blam_sim::effects::light_volumes::read_h3_light_volumes(&reader, &tag, 0, &[], own);
@@ -794,7 +795,7 @@ impl<'a> EffectSceneryLoader<'a> {
         }
         let mut inputs = Halo1DecalInputs::default();
         if let blam_tags::tag_file_backends::TagSource::LooseFolder { root, definitions_root, .. } = self.source {
-            let provider = crate::core::source::store::loose_tags(root, self.game, definitions_root);
+            let provider = crate::host::host().loose_tags(root, self.game, definitions_root);
             halo1_decal_inputs_add(&provider, &mut inputs, paths.into_iter().map(|path| blam_sim::tag_files::TagRef { group: "decal".to_owned(), path }));
         }
         inputs
@@ -885,7 +886,7 @@ mod tests {
             return None;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, game, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, game, &definitions);
         let Ok(level) = level_load(&provider, scenario, selection, &CreationOptions::default()) else { panic!("the level loads") };
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, game);
         Some((level, source))
@@ -1038,12 +1039,12 @@ mod tests {
     /// grey).
     #[test]
     fn ce_a30_spray_is_a_lit_fogged_zsprite() {
-        use crate::render::views::render_player_view_halo1::CeLevelView;
+        use crate::render::views::render_player_view_halo1::level_view::CeLevelView;
         use blam_sim::scenario::scenario_level_assembly_halo1::halo1_level_assembly;
         let Some((level, source)) = kit_level(GameId::HaloCe, "levels\\a30\\a30") else { return };
         let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::HaloCe);
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::HaloCe, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::HaloCe, &definitions);
         let assembly = Arc::new(halo1_level_assembly(&level, &provider));
         let mut loader = EffectSceneryLoader::new(&source, GameId::HaloCe);
         let mut sets = loader.ce_sets(&level, STILL_TIME, Some(&assembly));
@@ -1106,7 +1107,7 @@ mod tests {
     fn ce_x10_space_battle_lights_join_the_dynamic_lights() {
         use blam_sim::objects::lights_halo1::dynamic_light::CeLightLooks;
         let Some((level, source)) = kit_level(GameId::HaloCe, "levels\\a10\\x10") else { return };
-        let reader = blam_sim::tag_files::tag_loader::TagLoader::new(&source);
+        let reader = crate::host::loader(&source);
         let mut loader = EffectSceneryLoader::new(&source, GameId::HaloCe);
         let placement = level
             .scenario
@@ -1155,7 +1156,7 @@ mod tests {
         for set in &mut sets {
             set.advance_to(STILL_TIME + 1.0);
         }
-        let a30_reader = blam_sim::tag_files::tag_loader::TagLoader::new(&a30_source);
+        let a30_reader = crate::host::loader(&a30_source);
         assert!(ce_effect_lights(&sets, &a30_reader, &mut CeLightLooks::default()).lights.is_empty(), "control: a30's effects make no lights");
     }
 
@@ -1199,7 +1200,7 @@ mod tests {
         let Some((level, _)) = kit_level(GameId::Halo3, "levels\\multi\\guardian\\guardian") else { return };
         let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::Halo3);
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
         let assembly = blam_sim::scenario::scenario_level_assembly::halo3_level_assembly(&level, &provider);
         let mut by_source: HashMap<String, (usize, usize)> = HashMap::new();
         for light in &assembly.object_lights {
@@ -1248,7 +1249,7 @@ mod tests {
                 return;
             }
             let Some((level, source)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kit_level_in(GameId::HaloCe, scenario, selection))).ok().flatten() else { continue };
-            let provider = crate::core::source::store::loose_tags(&tags, GameId::HaloCe, &definitions);
+            let provider = crate::host::host().loose_tags(&tags, GameId::HaloCe, &definitions);
             let assembly = Arc::new(halo1_level_assembly(&level, &provider));
             let mut loader = EffectSceneryLoader::new(&source, GameId::HaloCe);
             let mut sets = loader.ce_sets(&level, STILL_TIME, Some(&assembly));
@@ -1375,7 +1376,7 @@ mod tests {
         let Some((level, _)) = kit_level(GameId::HaloCe, "levels\\b30\\b30") else { return };
         let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::HaloCe);
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::HaloCe, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::HaloCe, &definitions);
         let assembly = Arc::new(halo1_level_assembly(&level, &provider));
         let collision = Arc::new(level.collision.clone());
         let mut found = None;
@@ -1428,7 +1429,7 @@ mod tests {
         let Some((level, _)) = kit_level(GameId::HaloCe, "levels\\b30\\b30") else { return };
         let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::HaloCe);
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::HaloCe, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::HaloCe, &definitions);
         let assembly = halo1_level_assembly(&level, &provider);
         let mut checked = 0;
         for bsp in &assembly.bsps {
@@ -1503,7 +1504,7 @@ mod tests {
         let level = {
             let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::Halo2);
             let definitions = blam_tags::test_kits::definitions_root();
-            let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo2, &definitions);
+            let provider = crate::host::host().loose_tags(&tags, GameId::Halo2, &definitions);
             let options = CreationOptions { not_automatically: true, ..CreationOptions::default() };
             level_load(&provider, "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa", None, &options).expect("03a loads")
         };
@@ -1875,7 +1876,7 @@ mod tests {
         // rig would have drawn it.
         let definitions = blam_tags::test_kits::definitions_root();
         let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::Halo3);
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
         let parts = loader.projectile_flares(&level, STILL_TIME);
         let mut flares = blam_sim::render::render_lens_flares::Halo3Flares::default();
         let moving = crate::render::render_lens_flares::add_projectile_flares(&mut flares, &parts, &provider);
@@ -2162,7 +2163,7 @@ mod tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::HaloReach, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::HaloReach, &definitions);
         let options = CreationOptions { not_automatically: true, ..CreationOptions::default() };
         let Ok(level) = level_load(&provider, scenario, None, &options) else { panic!("the level loads") };
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::HaloReach);
@@ -2201,7 +2202,7 @@ mod tests {
         }
         println!("dlc_invasion: {} area screen effects at {places:?}", places.len());
         assert!(!places.is_empty(), "the cave fog starts an area screen effect");
-        let screen = ReachLevelScreen::new(Halo3LevelScreen::read(placements, &blam_sim::tag_files::tag_loader::TagLoader::new(&source), &level.scenario.path).expect("screen effects"), STILL_TIME);
+        let screen = ReachLevelScreen::new(Halo3LevelScreen::read(placements, &crate::host::loader(&source), &level.scenario.path).expect("screen effects"), STILL_TIME);
         let seen = |at: [f32; 3]| {
             let settings = screen.settings(&behind(at).view([640, 360]));
             (ReachCompositeSettings::from_screen(&settings), settings.stops())

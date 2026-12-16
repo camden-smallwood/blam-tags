@@ -27,7 +27,7 @@ use crate::render::views::object_view_reach::split_by_node_maps;
 use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
 use blam_sim::models::models::LoadedRenderModel;
 use blam_sim::models::models::{RenderModelLayer, RenderModelMaterial, RenderModelVertex};
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::render::render_view::DepthConvention;
 use blam_sim::objects::object_definitions::Halo3ObjectModel;
 use blam_sim::math::bounds::Aabb;
@@ -72,7 +72,7 @@ pub struct ReachObjectMeshes<'a> {
     /// of its render method's flags), by shader path.
     takes_shield: HashMap<String, bool>,
     pub notes: Vec<String>,
-    resolve_reader: TagReader,
+    resolve_reader: TagLoader,
     resolve_caches: crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
 }
 
@@ -88,8 +88,8 @@ impl<'a> ReachObjectMeshes<'a> {
             maps: NodeMaps::new(),
             takes_shield: HashMap::new(),
             notes: Vec::new(),
-            resolve_reader: TagReader::with_game_shaders(source, true),
-            resolve_caches: blam_sim::render_methods::material_resolve::resolve::resolve_caches(source),
+            resolve_reader: crate::host::loader_for(source, true),
+            resolve_caches: crate::host::resolve_caches(source),
         }
     }
 
@@ -142,9 +142,6 @@ impl<'a> ReachObjectMeshes<'a> {
     }
 
     fn load_model(&mut self, path: &str) -> Result<Rc<LoadedModel>, String> {
-        // STAGE7-SEAM: Baboon's `core::format::TagNameIndexExt` and `app::export::load_referenced_tag_from_source`
-        // (a loose kit's referenced tag, read with the game's names) are the host's.
-        use crate::core::format::TagNameIndexExt as _;
         // A placed object's cloth, as a model of its own (`effects::cloth`).
         if let Some((group, object)) = crate::objects::cloth::cloth_object_of(path) {
             let preview = crate::objects::cloth::load_cloth_preview(self.source, blam_tags::game::GameId::HaloReach, group, object)?;
@@ -153,11 +150,11 @@ impl<'a> ReachObjectMeshes<'a> {
         let root = self.source.loose_root().ok_or("only a loose kit's objects are read")?;
         if self.names.is_none() {
             let definitions = self.source.definitions_root().ok_or("the source names no definitions")?;
-            let names = blam_tags::text::TagNameIndex::load_game(definitions, blam_tags::game::GameId::HaloReach).map_err(|error| error.to_string())?;
+            let names = blam_tags::tag_file_backends::single_tag_file_backend::game_group_names(definitions, blam_tags::game::GameId::HaloReach).map_err(|error| error.to_string())?;
             self.names = Some(Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = crate::app::export::load_referenced_tag_from_source(self.source, path, "render_model", *b"mode").map_err(|error| error.to_string())?;
+        let tag = crate::host::host().read_tag(self.source, path, "render_model", *b"mode").map_err(|error| error.to_string())?;
         let key = format!("{path}.render_model");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),
@@ -166,9 +163,9 @@ impl<'a> ReachObjectMeshes<'a> {
             location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
             key,
         };
-        let settings = blam_sim::tag_files::object_load::PreviewLoadSettings { game_shaders: true, ..Default::default() };
-        let data = blam_sim::tag_files::object_load::load_model_preview(&tag, &entry, &names, Some(self.source), &settings)?;
-        Ok(Rc::new(LoadedModel { preview: data.object.model }))
+        let settings = crate::host::ObjectLoadSettings { game_shaders: true, ..Default::default() };
+        let data = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
+        Ok(Rc::new(LoadedModel { preview: data.object().model.clone() }))
     }
 
     fn build_materials(&mut self, scene: &mut Scene, preview: &LoadedRenderModel, wanted: &[usize]) {
@@ -184,8 +181,8 @@ impl<'a> ReachObjectMeshes<'a> {
             return;
         }
         let subset: Vec<RenderModelMaterial> = fresh.iter().map(|&index| preview.materials[index].clone()).collect();
-        let textures = blam_sim::render_methods::material_resolve::resolve::resolve_model_textures_with(&self.resolve_reader, &mut self.resolve_caches, &subset);
-        let reader = TagReader::new(self.source);
+        let textures = crate::host::host().resolve_model_textures(&self.resolve_reader, &mut self.resolve_caches, &subset);
+        let reader = crate::host::loader(self.source);
         // Each method read once, then the passes `ReachMaterial::new` asks
         // for translated ahead on several threads (LOAD-PERF F).
         let methods: Vec<Result<RenderMethod, String>> = subset.iter().map(|material| read_method(&reader, material)).collect();
@@ -247,7 +244,7 @@ impl<'a> ReachObjectMeshes<'a> {
                 passes.extend(Halo3Shaders::prewarm_pass(&definition, &options, entry, vertex, &states));
             }
         }
-        blam_shade::shader_compiler::shader_prewarm_gen3::prewarm_passes(self.source, &passes);
+        crate::rasterizer::rasterizer_shader_definitions_gen3::prewarm_passes(self.source, &passes);
     }
 
     fn try_build(&mut self, scene: &mut Scene, model: &Halo3ObjectModel, regions: &RegionMask, pose: Option<&[[f32; 4]]>) -> Result<Vec<(MeshId, [f32; 12])>, String> {
@@ -381,7 +378,7 @@ impl ReachObjectMeshes<'_> {
 }
 
 /// `material`'s render method as the GL preview translates it.
-fn read_method(reader: &TagReader, material: &RenderModelMaterial) -> Result<RenderMethod, String> {
+fn read_method(reader: &TagLoader, material: &RenderModelMaterial) -> Result<RenderMethod, String> {
     let extension = blam_tags::paths::group_tag_to_extension(material.shader_group).ok_or_else(|| format!("no extension for group {:08x}", material.shader_group))?;
     blam_sim::tag_files::tag_loader::reach_read_method(reader, &material.shader_path, extension, material.shader_group)
 }

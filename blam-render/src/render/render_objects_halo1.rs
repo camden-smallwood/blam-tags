@@ -96,7 +96,8 @@ use blam_sim::render::render_transparents_dx9::sort_points;
 use crate::render_methods::render_method_submit_dx9::Dx9DrawPass;
 use crate::render_methods::render_method_submit_dx9::Dx9Fragment;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
+use crate::host::RenderLoader as _;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use crate::render_methods::render_method_submit::skinned_layout;
 use blam_sim::objects::object_placement::placement_transform;
@@ -173,7 +174,7 @@ pub struct CeLevelObjects {
 pub struct CeObjectBuilder<'a> {
     source: &'a TagSource,
     names: Option<Rc<blam_tags::text::TagNameIndex>>,
-    reader: TagReader,
+    reader: TagLoader,
     caches: ResolveCaches,
     models: HashMap<String, Option<Rc<LoadedModel>>>,
     /// (model, sky, variant, modifier shader) → its mesh, or nothing when no
@@ -212,8 +213,12 @@ impl<'a> CeObjectBuilder<'a> {
         Self {
             source,
             names: None,
-            reader: TagReader::with_game_shaders(source, true).with_kit_root(kit_root),
-            caches: blam_sim::render_methods::material_resolve::resolve::resolve_caches(source),
+            reader: {
+                let mut reader = crate::host::loader_for(source, true);
+                crate::host::set_kit_root(&mut reader, kit_root);
+                reader
+            },
+            caches: crate::host::resolve_caches(source),
             models: HashMap::new(),
             meshes: HashMap::new(),
             shadow_meshes: HashMap::new(),
@@ -242,15 +247,14 @@ impl<'a> CeObjectBuilder<'a> {
     }
 
     fn load_model(&mut self, path: &str) -> Result<LoadedModel, String> {
-        use crate::core::format::TagNameIndexExt as _;
         let root = self.source.loose_root().ok_or("only a loose kit's objects are read")?;
         if self.names.is_none() {
             let definitions = self.source.definitions_root().ok_or("the source names no definitions")?;
-            let names = blam_tags::text::TagNameIndex::load_game(definitions, blam_tags::game::GameId::HaloCe).map_err(|error| error.to_string())?;
+            let names = blam_tags::tag_file_backends::single_tag_file_backend::game_group_names(definitions, blam_tags::game::GameId::HaloCe).map_err(|error| error.to_string())?;
             self.names = Some(Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = crate::app::export::load_referenced_tag_from_source(self.source, path, "gbxmodel", *b"mod2").map_err(|error| error.to_string())?;
+        let tag = crate::host::host().read_tag(self.source, path, "gbxmodel", *b"mod2").map_err(|error| error.to_string())?;
         let key = format!("{path}.gbxmodel");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),
@@ -259,10 +263,11 @@ impl<'a> CeObjectBuilder<'a> {
             location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
             key,
         };
-        let settings = blam_sim::tag_files::object_load::PreviewLoadSettings { game_shaders: true, kit_root: self.reader.kit_root(), ..Default::default() };
-        let data = blam_sim::tag_files::object_load::load_model_preview(&tag, &entry, &names, Some(self.source), &settings)?;
-        let vertices = object_vertices(&data.model.vertices)?;
-        Ok(LoadedModel { vertices: Arc::from(vertices), indices: Arc::from(data.model.indices.as_slice()), preview: data.object.model })
+        let settings = crate::host::ObjectLoadSettings { game_shaders: true, kit_root: self.reader.kit_root(), ..Default::default() };
+        let data = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
+        let model = &data.object().model;
+        let vertices = object_vertices(&model.vertices)?;
+        Ok(LoadedModel { vertices: Arc::from(vertices), indices: Arc::from(model.indices.as_slice()), preview: model.clone() })
     }
 
     /// The scene materials of `preview`'s materials the drawn batches name:
@@ -277,7 +282,7 @@ impl<'a> CeObjectBuilder<'a> {
         // transparent passes to every material's hologram layer
         // (`share_object_layers`), drawn over each part.
         subset.extend(modifier.cloned());
-        let resolved = blam_sim::render_methods::material_resolve::resolve::resolve_model_textures_with(&self.reader, &mut self.caches, &subset);
+        let resolved = crate::host::host().resolve_model_textures(&self.reader, &mut self.caches, &subset);
         let layout = skinned_layout().id();
         let outputs = [0.0f32; 4];
         let shows = |pass: &&Dx9DrawPass| pass.numeric.as_ref().is_none_or(|numeric| numeric.shows(&outputs));
@@ -398,7 +403,7 @@ impl<'a> CeObjectBuilder<'a> {
 
     /// The reader every model and shader is read through.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn reader(&self) -> &TagReader {
+    pub fn reader(&self) -> &TagLoader {
         &self.reader
     }
 

@@ -594,10 +594,8 @@ use std::collections::HashMap;
 use crate::objects::object_placement::ObjectType;
 #[cfg(any(test, feature = "test-support"))]
 use crate::scenario::scenario_constants::BspMask;
-#[cfg(any(test, feature = "test-support"))]
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::TagRef;
-#[cfg(any(test, feature = "test-support"))]
 use crate::tag_files::BackendTags;
 use blam_tags::TagStruct;
 #[cfg(any(test, feature = "test-support"))]

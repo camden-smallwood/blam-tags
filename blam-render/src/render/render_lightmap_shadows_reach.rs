@@ -2268,7 +2268,7 @@ mod tests {
         use blam_sim::tag_files::tag_loader::reach_read_method;
         use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
         use blam_sim::models::models::RenderModelMaterial;
-        use blam_sim::tag_files::tag_loader::TagReader;
+        use blam_sim::tag_files::tag_loader::TagLoader;
         use crate::rasterizer::rasterizer_shader_definitions::StageSource;
         use blam_sim::render::render_view::DepthConvention;
         use blam_sim::math::bounds::Aabb;
@@ -2277,12 +2277,12 @@ mod tests {
             eprintln!("no Reach kit, skipped");
             return;
         };
-        let reader = TagReader::new(&source);
-        let mut caches = blam_sim::render_methods::material_resolve::resolve::resolve_caches(&source);
+        let reader = crate::host::loader(&source);
+        let mut caches = crate::host::resolve_caches(&source);
         let mut shaders = ReachShaders::new(&source);
         let mut build = |path: &str, group: [u8; 4], extension: &str| -> Arc<ReachMaterial> {
             let wanted = RenderModelMaterial { shader_path: path.to_owned(), shader_group: u32::from_be_bytes(group), ..Default::default() };
-            let resolved = blam_sim::render_methods::material_resolve::resolve::resolve_model_textures_with(&reader, &mut caches, &[wanted]).remove(0);
+            let resolved = crate::host::host().resolve_model_textures(&reader, &mut caches, &[wanted]).remove(0);
             let gen3 = resolved.gen3.unwrap_or_else(|| panic!("{path}: {:?}", resolved.description.error));
             let method = reach_read_method(&reader, path, extension, u32::from_be_bytes(group)).unwrap_or_else(|e| panic!("{path}: {e}"));
             Arc::new(ReachMaterial::new(&mut shaders, &method, gen3, DepthConvention::Direct, false).unwrap_or_else(|e| panic!("{path}: {e}")))
@@ -2364,7 +2364,7 @@ mod tests {
         use blam_sim::tag_files::tag_loader::reach_read_method;
         use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
         use blam_sim::models::models::RenderModelMaterial;
-        use blam_sim::tag_files::tag_loader::TagReader;
+        use blam_sim::tag_files::tag_loader::TagLoader;
         use crate::rasterizer::rasterizer_shader_definitions::StageSource;
         use blam_sim::render::render_view::DepthConvention;
         use crate::rasterizer::rasterizer_shader_definitions::Halo3Vertex;
@@ -2375,12 +2375,12 @@ mod tests {
             eprintln!("no Reach kit, skipped");
             return;
         };
-        let reader = TagReader::new(&source);
-        let mut caches = blam_sim::render_methods::material_resolve::resolve::resolve_caches(&source);
+        let reader = crate::host::loader(&source);
+        let mut caches = crate::host::resolve_caches(&source);
         let mut shaders = ReachShaders::new(&source);
         let mut read = |path: &str, group: [u8; 4], extension: &str| {
             let wanted = RenderModelMaterial { shader_path: path.to_owned(), shader_group: u32::from_be_bytes(group), ..Default::default() };
-            let resolved = blam_sim::render_methods::material_resolve::resolve::resolve_model_textures_with(&reader, &mut caches, &[wanted]).remove(0);
+            let resolved = crate::host::host().resolve_model_textures(&reader, &mut caches, &[wanted]).remove(0);
             let gen3 = resolved.gen3.unwrap_or_else(|| panic!("{path}: {:?}", resolved.description.error));
             let method = reach_read_method(&reader, path, extension, u32::from_be_bytes(group)).unwrap_or_else(|e| panic!("{path}: {e}"));
             (method, gen3)

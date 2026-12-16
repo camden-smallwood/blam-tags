@@ -577,7 +577,13 @@ mod tests {
         let _ = shoot_from(&loaded, gpu, &mut caches, at, &[], true);
         let picture = shoot_from(&loaded, gpu, &mut caches, at, &[], true);
         if let Ok(dir) = std::env::var("BABOON_TEST_SHOT_DIR") {
-            crate::harness::object_shot::save_png(&std::path::Path::new(&dir).join("forge_halo-455.png"), &picture, SHOT);
+            // Saved upright (the renderer stores the bottom row first), as
+            // Baboon's `object_shot::save_png` saves a shot.
+            let path = std::path::Path::new(&dir).join("forge_halo-455.png");
+            std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("{dir}: {error}"));
+            let row = SHOT[0] as usize * 4;
+            let upright: Vec<u8> = picture.chunks_exact(row).rev().flatten().copied().collect();
+            image::save_buffer(&path, &upright, SHOT[0], SHOT[1], image::ExtendedColorType::Rgba8).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         }
         // Mean r + g + b over a box (rows top down) of the 1476 × 946 shot.
         let mean = |(x0, x1, y0, y1): (usize, usize, usize, usize)| {

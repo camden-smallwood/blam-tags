@@ -63,7 +63,7 @@ use crate::rasterizer::hlsl_constant_mapping_gen3::HALF_LENS;
 use crate::rasterizer::hlsl_constant_mapping_gen3::camera_to_world;
 use crate::rasterizer::hlsl_constant_mapping_gen3::view_projection;
 use blam_sim::render_methods::render_method_types::Gen3Value;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
@@ -94,12 +94,8 @@ use crate::render::render_scene::Scene;
 use crate::render::render_mesh::SortPoint;
 use crate::render_methods::render_method_submit::StorageData;
 use crate::render_methods::render_method_submit::VertexKind;
-pub(crate) use crate::render::screen_postprocess::literal;
+pub(crate) use crate::render::views::object_view::literal;
 pub(crate) use crate::render::views::object_view::names_past;
-pub(crate) use crate::render::views::object_view::HUE;
-#[cfg(test)]
-#[cfg_attr(not(target_os = "macos"), allow(unused_imports, reason = "used only by the macOS-only tests"))]
-use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::DrawOrder;
 use crate::render::render_stages::FrameDesc;
@@ -152,6 +148,8 @@ pub fn reach_composite_stage(settings: &ReachCompositeSettings) -> ShaderStage {
         r#"
 @group(0) @binding(0) var accumulation: texture_2d<f32>;
 @group(0) @binding(1) var scene_depth: texture_2d<f32>;
+
+const HUE: mat4x4<f32> = mat4x4<f32>({c0}, {c1}, {c2}, {c3});
 
 @fragment
 fn fs_reach_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
@@ -434,7 +432,7 @@ pub fn split_by_node_maps(vertices: &[RenderModelVertex], indices: &[u32], parts
 
 /// `material`'s render method as the GL preview translates it (version
 /// update and reference template: `blam_sim::tag_files::tag_loader::reach_read_method`).
-fn read_method(reader: &TagReader, material: &RenderModelMaterial) -> Result<RenderMethod, String> {
+fn read_method(reader: &TagLoader, material: &RenderModelMaterial) -> Result<RenderMethod, String> {
     let extension = blam_tags::paths::group_tag_to_extension(material.shader_group).ok_or_else(|| format!("no extension for group {:08x}", material.shader_group))?;
     blam_sim::tag_files::tag_loader::reach_read_method(reader, &material.shader_path, extension, material.shader_group)
 }
@@ -547,7 +545,7 @@ fn prt_bytes(coefficients: &[[f32; blam_sim::geometry::geometry_definitions::COE
 /// too ([`ObjectShield`]).
 pub fn reach_object_scene(source: &TagSource, frame: &ModelGpuFrame, shaders: &mut ReachShaders, depth: DepthConvention) -> Result<ReachObjectScene, String> {
     let textures = frame.textures.as_ref().ok_or("the preview's materials are not resolved")?;
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let mut notes = Vec::new();
     let mut materials: Vec<(usize, Arc<ReachMaterial>)> = Vec::new();
     let mut by_preview: HashMap<usize, MaterialId> = HashMap::new();
@@ -712,7 +710,7 @@ impl ReachObjectScene {
     /// globals (`reach_frame_values`), the camera's matrices, the pose, the
     /// owner's change colours and functions, and `bound_sphere` from the
     /// preview's bounds.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn bake(&self, frame: &ModelGpuFrame, size: [u32; 2], screen: &Gen3ScreenSettings) {
         self.bake_with(frame, size, screen, &ObjectFrameGlobals::default());
@@ -883,197 +881,6 @@ mod tests {
         assert_eq!(float(second, 12), 0.0, "mirrored: w = 0");
         assert_eq!((float(second, 48), float(second, 64)), (69.0, 1.0));
         assert!(reach_skinned_vertices(&[vertex([0.0, 1.0, 0.0], [69.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])], 69).is_err());
-    }
-}
-
-/// The gate: Reach objects drawn by the GL preview and by this frame from the
-/// same loaded frame and camera, in the plain look (PRT off, the object's
-/// Reach lights and cheap lights dropped from both, no bloom, shadow or
-/// camo), compared pixel by pixel as B-5's gate compares Halo 3's: a pixel
-/// matches when every channel is within one 8-bit step; over the pixels
-/// either picture draws at least [`DRAWN_MATCH`] must match. The control,
-/// which must fail it, is the frame from a camera turned 0.3 radians.
-#[cfg(all(test, target_os = "macos"))]
-mod gate {
-    use super::*;
-    use blam_sim::tag_files::test_kits::kit_source;
-    use crate::harness::object_shot::SHOT_SIZE;
-    use crate::harness::shot::Shot;
-    use crate::harness::object_shot::ShotOptions;
-    use crate::harness::object_shot::shot_frame;
-    use crate::harness::object_goldens::golden_pixels;
-    use crate::cache::cache_budget::Budget;
-    use crate::cache::ResourceCaches;
-    use blam_sim::render::render_view::View;
-    use crate::rasterizer::Gpu;
-    use crate::rasterizer::rasterizer_render_targets::SceneTargets;
-    use crate::harness::device;
-    use crate::harness::gates::compare;
-    use crate::harness::shot::shoot_into;
-    use crate::render::render::FrameStats;
-    use crate::render::render::run_frame;
-    use blam_tags::game::GameId;
-
-    const DRAWN_MATCH: f64 = 0.98;
-    const TOLERANCE: f32 = 1.5 / 255.0;
-
-    const OBJECTS: [(&str, &str); 2] = [("objects\\characters\\spartans\\spartans", "biped"), ("objects\\vehicles\\human\\warthog\\warthog", "vehicle")];
-
-    fn draw_scene(gpu: &Gpu, caches: &mut ResourceCaches, desc: &FrameDesc, scene: &Scene, view: &View) -> (Vec<u8>, FrameStats) {
-        let targets = SceneTargets::new(gpu, SHOT_SIZE);
-        let visible = VisibleSet { instances: vec![(0, 1.0)], objects: Vec::new() };
-        let mut last = None;
-        for _ in 0..8 {
-            let shot = shoot_into(gpu, &targets, |encoder| run_frame(gpu, desc, scene, &visible, caches, view, encoder, &targets));
-            let settled = shot.stats.draws_waiting == 0 && caches.pipelines.pending() == 0;
-            last = Some((shot.ldr, shot.stats));
-            if settled {
-                break;
-            }
-            caches.pipelines.wait_idle();
-        }
-        last.expect("at least one round")
-    }
-
-    fn drawn_match(gl: &[u8], wgpu: &[u8], background: [u8; 3]) -> (usize, usize) {
-        let drawn = |pixel: &[u8]| pixel[..3].iter().zip(background).any(|(channel, clear)| channel.abs_diff(clear) > 1);
-        let (mut union, mut matched) = (0, 0);
-        for (a, b) in gl.as_chunks::<4>().0.iter().zip(wgpu.as_chunks::<4>().0.iter()) {
-            if drawn(a) || drawn(b) {
-                union += 1;
-                if a.iter().zip(b).all(|(x, y)| f32::from(x.abs_diff(*y)) / 255.0 <= TOLERANCE) {
-                    matched += 1;
-                }
-            }
-        }
-        (union, matched)
-    }
-
-    /// Per scene material, how many drawn pixels differ where removing that
-    /// material changes the wgpu picture (what to look at first).
-    #[allow(clippy::too_many_arguments)]
-    fn breakdown(model: &str, built: &ReachObjectScene, frame: &ModelGpuFrame, gpu: &Gpu, caches: &mut ResourceCaches, desc: &FrameDesc, view: &View, gl: &[u8], ours: &[u8]) {
-        let tolerance = (TOLERANCE * 255.0).floor() as u8;
-        let differs = |at: usize| gl[at * 4..at * 4 + 4].iter().zip(&ours[at * 4..at * 4 + 4]).any(|(x, y)| x.abs_diff(*y) > tolerance);
-        let mut counted = vec![false; ours.len() / 4];
-        for material in 0..built.materials.len() as u32 {
-            let desc_mesh = &built.scene.meshes[0].desc;
-            let parts = desc_mesh.parts.iter().filter(|part| part.material.0 != material).cloned().collect();
-            let scene = Scene {
-                meshes: vec![MeshEntry { desc: MeshDesc { parts, ..desc_mesh.clone() } }],
-                instances: built.scene.instances.clone(),
-                objects: Vec::new(),
-                materials: built.materials.iter().map(|(_, material)| MaterialEntry { passes: material.clone() }).collect(),
-                constants: Default::default(),
-                bounds: built.scene.bounds,
-                moving: Default::default(),
-            };
-            let (missing, _) = draw_scene(gpu, caches, desc, &scene, view);
-            let mut owned_differing = 0;
-            for (at, seen) in counted.iter_mut().enumerate() {
-                if !*seen && ours[at * 4..at * 4 + 4] != missing[at * 4..at * 4 + 4] {
-                    *seen = true;
-                    if differs(at) {
-                        owned_differing += 1;
-                    }
-                }
-            }
-            if owned_differing > 0 {
-                let (index, material) = &built.materials[material as usize];
-                let path = frame.preview.materials.get(*index).map_or("?", |known| known.shader_path.as_str());
-                eprintln!("NOTE {model}:   {owned_differing} differing pixels: {path} {:?}", material.entries());
-            }
-        }
-    }
-
-    #[test]
-    fn reach_objects_match_the_gl_preview() {
-        let Some(source) = kit_source(GameId::HaloReach) else {
-            eprintln!("reach_objects_match_the_gl_preview: kit skipped (no Reach kit)");
-            return;
-        };
-        let Some(gpu) = device::gpu_for("reach_objects_match_the_gl_preview") else {
-            return;
-        };
-        let mut failures = Vec::new();
-        for (model, kind) in OBJECTS {
-            let shot = Shot { model: model.to_owned(), shaders: true, lights: true, yaw: 0.6, pitch: 0.25, kind: Some(kind.to_owned()) };
-            let mut options = ShotOptions::new(GameId::HaloReach);
-            options.no_prt = true;
-            options.dropped = vec!["reach.lights".to_owned(), "reach.cheap_lights".to_owned()];
-            let loaded = shot_frame(&source, &shot, &options);
-            let frame = &loaded.frame;
-            let mut shaders = ReachShaders::new(&source);
-            let built = match reach_object_scene(&source, frame, &mut shaders, DepthConvention::GlFixup) {
-                Ok(built) => built,
-                Err(why) => {
-                    failures.push(format!("{model}: the scene did not build: {why}"));
-                    continue;
-                }
-            };
-            for note in &built.notes {
-                eprintln!("NOTE {model}: {note}");
-            }
-            eprintln!(
-                "NOTE {model}: {} materials, {} parts, {} screen effects",
-                built.materials.len(),
-                built.scene.meshes[0].desc.parts.len(),
-                frame.preview.gen3.screen_effects.len()
-            );
-            let screen = Gen3ScreenSettings::default();
-            built.bake(frame, SHOT_SIZE, &screen);
-            let background = frame.background;
-            let view = View::of_orbit(&frame.camera, SHOT_SIZE);
-            let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
-            built.register(&mut caches.shaders);
-            let composite = caches.shaders.register(reach_composite_stage(&ReachCompositeSettings::from_screen(&screen)));
-            let desc = reach_object_frame(composite, background);
-            let (ours, stats) = draw_scene(gpu, &mut caches, &desc, &built.scene, &view);
-            let gl = golden_pixels("reach_objects", &shot, &options, &ours);
-            eprintln!(
-                "NOTE {model}: {} draws, {} waiting, {} failed, {} without pass, {} layout mismatches, {} missing textures, errors {:?}",
-                stats.draws, stats.draws_waiting, stats.pipelines_failed, stats.parts_without_pass, stats.layout_mismatches, stats.missing_textures, stats.errors
-            );
-            let background_bytes = background.map(|channel| (channel * 255.0).round() as u8);
-            let whole = compare(&gl, &ours, TOLERANCE);
-            let (union, matched) = drawn_match(&gl, &ours, background_bytes);
-            let drawn = matched as f64 / union.max(1) as f64;
-            eprintln!(
-                "NOTE {model}: {} of {} pixels within {TOLERANCE}, largest {:.4}; drawn: {matched} of {union} ({:.2}%)",
-                whole.pixels - whole.differing,
-                whole.pixels,
-                whole.max,
-                100.0 * drawn
-            );
-            let mut turned = frame.clone();
-            turned.camera.yaw += 0.3;
-            built.bake(&turned, SHOT_SIZE, &screen);
-            let (control, _) = draw_scene(gpu, &mut caches, &desc, &built.scene, &View::of_orbit(&turned.camera, SHOT_SIZE));
-            built.bake(frame, SHOT_SIZE, &screen);
-            let (control_union, control_matched) = drawn_match(&gl, &control, background_bytes);
-            let control_drawn = control_matched as f64 / control_union.max(1) as f64;
-            eprintln!("NOTE {model}: control (turned 0.3 rad) drawn match {:.2}%", 100.0 * control_drawn);
-            if stats.draws > 0 && drawn < DRAWN_MATCH {
-                breakdown(model, &built, frame, gpu, &mut caches, &desc, &view, &gl, &ours);
-            }
-            if stats.draws == 0 {
-                failures.push(format!("{model}: the wgpu picture drew nothing"));
-                continue;
-            }
-            if stats.pipelines_failed > 0 || !stats.errors.is_empty() {
-                failures.push(format!("{model}: {} pipelines failed: {:?}", stats.pipelines_failed, stats.errors));
-            }
-            if union < 1000 {
-                failures.push(format!("{model}: only {union} pixels drawn"));
-            }
-            if drawn < DRAWN_MATCH {
-                failures.push(format!("{model}: {:.2}% of drawn pixels match, under {:.0}%", 100.0 * drawn, 100.0 * DRAWN_MATCH));
-            }
-            if control_drawn >= DRAWN_MATCH {
-                failures.push(format!("{model}: the turned control matched {:.2}%: the gate cannot tell a wrong picture", 100.0 * control_drawn));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
 

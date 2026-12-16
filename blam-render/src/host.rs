@@ -1,0 +1,434 @@
+//! What the renderer asks of its host: how a load reads tags (the host's
+//! instance table and open documents), and the few things only the host
+//! does — loading an object as its object view loads one, resolving a
+//! model's materials through its editor caches, posing a Halo 2 object at
+//! rest through its animation player.
+//!
+//! The host installs one [`RenderHost`] at startup ([`install`]); until it
+//! does (the engine's own tests), [`EngineHost`] reads each source's files
+//! directly and refuses what only a host does.
+//!
+//! Every loader the renderer reads through is made by [`loader_for`]: the
+//! host's [`TagLoader`] with the renderer's per-load state ([`LoadState`]) as
+//! its host state, which [`RenderLoader`] reads back: the source, the kit's
+//! root, the game's gen3 rules and the material resolver's caches.
+
+use std::any::Any;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use blam_sim::game::game_rules::SimRules;
+use blam_sim::game::game_rules_gen3::Gen3Rules;
+use blam_sim::models::models::{LoadedObject, RenderModelMaterial, RenderModelVertex};
+use blam_sim::objects::object_rest_pose_halo2::{GroundRay, Halo2RestPose};
+use blam_sim::tag_files::BackendTags;
+use blam_sim::tag_files::tag_loader::TagLoader;
+use blam_tags::TagFile;
+use blam_tags::game::GameId;
+use blam_tags::tag_file_backends::{TagEntry, TagSource};
+use blam_tags::text::TagNameIndex;
+
+use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
+use crate::render_methods::render_method_submit::ResolvedMaterial;
+
+/// How an object loads for the renderer's level and object views.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectLoadSettings {
+    /// Whether what only Game Shaders draws is read.
+    pub game_shaders: bool,
+    /// The editing kit's root folder, where its shader sources live.
+    pub kit_root: Option<PathBuf>,
+    /// Halo 2: attach only this variant's children (an object placed in a
+    /// level); `None` attaches every variant's.
+    pub variant_children: Option<String>,
+}
+
+/// An object the host loaded ([`RenderHost::load_object`]): what the load
+/// produced, and the identity of this load (what running effects and
+/// function inputs belong to). The host's own record of it is reached by
+/// [`Self::as_any`].
+pub trait HostObject: Send + Sync {
+    fn object(&self) -> &LoadedObject;
+    fn geometry_id(&self) -> u64;
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// A Halo 2 object posed at rest ([`RenderHost::rest_skinning`]).
+#[derive(Debug, Clone, Default)]
+pub struct RestSkinning {
+    /// Three rows per render-model node (`world × inverse bind`).
+    pub rows: Vec<[f32; 4]>,
+    /// The clip (or overlays) laid.
+    pub clip: String,
+    pub frame: f32,
+}
+
+/// What the renderer asks of its host (module doc).
+pub trait RenderHost: Send + Sync {
+    /// A loader over `source`: the host's instance table, definitions and
+    /// rules, Game Shaders as `game_shaders` says. [`loader_for`] adds the
+    /// renderer's state.
+    fn loader(&self, source: &TagSource, game_shaders: bool) -> TagLoader {
+        engine_loader(source, game_shaders)
+    }
+
+    /// `game`'s gen3 rules for a load of `source`.
+    fn gen3_rules(&self, game: Option<GameId>) -> Gen3Rules {
+        Gen3Rules::of_game(game)
+    }
+
+    /// The definitions folder (each game's `definitions/<game>/`) for a
+    /// source that names none.
+    fn definitions_root(&self) -> PathBuf {
+        PathBuf::new()
+    }
+
+    /// The loose kit folder `tags`'s tags as the level readers read them
+    /// (the host's open documents in place of their files).
+    fn loose_tags(&self, tags: &Path, game: GameId, definitions: &Path) -> BackendTags {
+        BackendTags::kit_folder(game, tags, definitions)
+    }
+
+    /// `source`'s tags as the level readers read them (the host's open
+    /// documents in place of their files).
+    fn source_tags(&self, source: TagSource, game: GameId, definitions: &Path) -> BackendTags {
+        BackendTags::new(Arc::new(source), game, definitions)
+    }
+
+    /// `reference`'s tag as the host's export reads it.
+    fn read_tag(&self, source: &TagSource, reference: &str, extension: &str, group: [u8; 4]) -> anyhow::Result<TagFile> {
+        engine_read_tag(source, reference, extension, group)
+    }
+
+    /// The object `tag` (listed as `entry`) loaded as the host's object view
+    /// loads it.
+    fn load_object(
+        &self,
+        tag: &TagFile,
+        entry: &TagEntry,
+        names: &TagNameIndex,
+        source: &TagSource,
+        settings: &ObjectLoadSettings,
+    ) -> Result<Arc<dyn HostObject>, String> {
+        let _ = (tag, names, source, settings);
+        Err(format!("{}: no host to load objects", entry.display_path))
+    }
+
+    /// `materials` resolved through `reader`, sharing `caches`.
+    fn resolve_model_textures(&self, reader: &TagLoader, caches: &mut ResolveCaches, materials: &[RenderModelMaterial]) -> Vec<ResolvedMaterial> {
+        let _ = (reader, caches);
+        materials.iter().map(|_| ResolvedMaterial::failed("no host to resolve materials")).collect()
+    }
+
+    /// Halo 2: `object` (of `tag`, listed as `entry`, shown in variant
+    /// `variant`) posed by `rest`'s clip through the host's player.
+    #[allow(clippy::too_many_arguments)]
+    fn rest_skinning(
+        &self,
+        source: &TagSource,
+        entry: &TagEntry,
+        tag: &TagFile,
+        object: &dyn HostObject,
+        variant: Option<usize>,
+        rest: &Halo2RestPose,
+    ) -> Result<RestSkinning, String> {
+        let _ = (source, entry, tag, object, variant);
+        Err(format!("{}: no host to pose objects", rest.key()))
+    }
+
+    /// Halo 2: [`Self::rest_skinning`] for a vehicle, laying its overlays at
+    /// rest (its suspensions cast by `ground` from `transform`).
+    #[allow(clippy::too_many_arguments)]
+    fn vehicle_rest_skinning(
+        &self,
+        source: &TagSource,
+        entry: &TagEntry,
+        tag: &TagFile,
+        object: &dyn HostObject,
+        variant: Option<usize>,
+        rest: &Halo2RestPose,
+        transform: &[f32; 12],
+        ground: &mut dyn FnMut([f32; 3], [f32; 3]) -> GroundRay,
+    ) -> Result<RestSkinning, String> {
+        let _ = (source, entry, tag, object, variant, transform, ground);
+        Err(format!("{}: no host to pose objects", rest.key()))
+    }
+
+    /// The animations the object listed as `entry` plays, as the host's
+    /// player lists them.
+    fn list_model_animations(&self, source: &TagSource, entry: &TagEntry) -> Result<Vec<blam_sim::animations::animation_playback::PreviewAnimationEntry>, String> {
+        let _ = source;
+        Err(format!("{}: no host to list animations", entry.display_path))
+    }
+
+    /// Animation `index` of the object listed as `entry`, decoded with
+    /// `layers` held over it, as the host's player decodes it.
+    fn decode_held_animation(
+        &self,
+        source: &TagSource,
+        entry: &TagEntry,
+        index: usize,
+        layers: &[blam_sim::units::unit_animation::PoseLayer],
+    ) -> Result<blam_sim::animations::animation_pose::DecodedAnimationPose, String> {
+        let _ = (source, index, layers);
+        Err(format!("{}: no host to decode animations", entry.display_path))
+    }
+
+    /// `overlays` (animation index, ratio) laid at rest over the object's
+    /// default pose.
+    fn decode_overlays_at_rest(
+        &self,
+        source: &TagSource,
+        entry: &TagEntry,
+        overlays: &[(usize, f32)],
+    ) -> Result<blam_sim::animations::animation_pose::DecodedAnimationPose, String> {
+        let _ = (source, overlays);
+        Err(format!("{}: no host to decode animations", entry.display_path))
+    }
+
+    /// Frame `frame` of overlay animation `index` laid over `frames`
+    /// (nodes named by `skeleton_names`).
+    fn lay_overlay_frame(
+        &self,
+        source: &TagSource,
+        entry: &TagEntry,
+        index: usize,
+        frame: usize,
+        skeleton_names: &[String],
+        frames: &mut [Vec<blam_sim::animations::animation_pose::PreviewNodeTransform>],
+    ) -> Result<(), String> {
+        let _ = (source, index, frame, skeleton_names, frames);
+        Err(format!("{}: no host to lay overlays", entry.display_path))
+    }
+
+    /// A fresh load identity, from the same counter as the host's object
+    /// loads ([`HostObject::geometry_id`]).
+    fn next_geometry_id(&self) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The batches of `object` shown in `variant`, as the host's object view
+    /// selects them.
+    fn visible_batches(&self, object: &dyn HostObject, variant: Option<usize>) -> Vec<usize> {
+        let _ = variant;
+        (0..object.object().model.batches.len()).collect()
+    }
+
+    /// `vertices` placed by `rows` (positions and tangent frame), and their
+    /// bounds.
+    fn skin_vertices(&self, vertices: &[RenderModelVertex], rows: &[[f32; 4]]) -> (Vec<RenderModelVertex>, [f32; 3], [f32; 3]) {
+        let _ = rows;
+        (vertices.to_vec(), [0.0; 3], [0.0; 3])
+    }
+}
+
+/// No host: each source's own files, nothing only a host does.
+pub struct EngineHost;
+
+impl RenderHost for EngineHost {}
+
+static HOST: OnceLock<Box<dyn RenderHost>> = OnceLock::new();
+
+/// Make `host` the renderer's host, once, before anything draws. A second
+/// install is ignored.
+pub fn install(host: Box<dyn RenderHost>) {
+    let _ = HOST.set(host);
+}
+
+/// The installed host, or [`EngineHost`].
+pub fn host() -> &'static dyn RenderHost {
+    match HOST.get() {
+        Some(host) => host.as_ref(),
+        None => &EngineHost,
+    }
+}
+
+/// A loader over `source` with no host: its files, with the definitions it
+/// names, by its game's simulation rules ([`render_sim_rules`]).
+pub fn engine_loader(source: &TagSource, game_shaders: bool) -> TagLoader {
+    let definitions = source.definitions_root().map(Path::to_path_buf).unwrap_or_default();
+    TagLoader::new(Arc::new(source.clone()), definitions, render_sim_rules(source.game()), game_shaders)
+}
+
+/// `reference`'s tag read from `source`'s own store.
+pub fn engine_read_tag(source: &TagSource, reference: &str, extension: &str, group: [u8; 4]) -> anyhow::Result<TagFile> {
+    use blam_tags::tag_files::TagFilesBackend as _;
+    let name = blam_tags::tag_files::TagFileName::new(u32::from_be_bytes(group), extension, reference.replace('/', "\\"));
+    let tag = source.load_from_backend(&name).map_err(|error| anyhow::anyhow!("read {reference}.{extension} failed: {error}"))?;
+    Ok(Arc::unwrap_or_clone(tag))
+}
+
+/// `game`'s simulation rules with the renderer's material hooks: Halo 4's
+/// and Halo 2 Anniversary's particles read their materials and light volumes
+/// their definitions through the renderer's effect material caches.
+pub fn render_sim_rules(game: Option<GameId>) -> &'static SimRules {
+    use blam_sim::effects::particles::ParticleRules;
+    use blam_sim::game::game_rules::{HALO2AMP_SIM_RULES, HALO4_SIM_RULES};
+    const fn with_material_hooks(sim: SimRules) -> SimRules {
+        SimRules {
+            particles: ParticleRules { read_material: Some(crate::gpu_particle::particle_block_halo4::read_h4_particle_material), ..sim.particles },
+            light_volume_reader: Some(crate::gpu_particle::light_volume_gpu_halo4::read_h4_definition),
+            ..sim
+        }
+    }
+    static HALO4: SimRules = with_material_hooks(HALO4_SIM_RULES);
+    static HALO2AMP: SimRules = with_material_hooks(HALO2AMP_SIM_RULES);
+    match game {
+        Some(GameId::Halo4) => &HALO4,
+        Some(GameId::Halo2Amp) => &HALO2AMP,
+        _ => SimRules::of_game(game),
+    }
+}
+
+/// The renderer's half of a load, kept as its loader's host state.
+pub struct LoadState {
+    source: TagSource,
+    /// See [`RenderLoader::kit_root`].
+    kit_root: Option<PathBuf>,
+    gen3: Gen3Rules,
+    /// See [`RenderLoader::with_resolve_caches`]; made on first use.
+    resolve_caches: RefCell<Option<Box<ResolveCaches>>>,
+}
+
+/// A loader for everything the renderer reads from `source`: the host's
+/// ([`RenderHost::loader`]) with the renderer's state.
+pub fn loader_for(source: &TagSource, game_shaders: bool) -> TagLoader {
+    let host = host();
+    let state = LoadState { source: source.clone(), kit_root: None, gen3: host.gen3_rules(source.game()), resolve_caches: RefCell::new(None) };
+    host.loader(source, game_shaders).with_host_state(Box::new(state))
+}
+
+/// [`loader_for`] with Game Shaders.
+pub fn loader(source: &TagSource) -> TagLoader {
+    loader_for(source, true)
+}
+
+/// The rules a load reads by: the simulation's ([`TagLoader::rules`]) and the
+/// gen3 renderer's.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderRules {
+    pub sim: &'static SimRules,
+    pub gen3: Gen3Rules,
+}
+
+/// What the renderer keeps beside a loader [`loader_for`] made, asked of the
+/// loader itself (a loader the simulation hands back is one the renderer
+/// made).
+pub trait RenderLoader {
+    /// The source the load reads.
+    fn source(&self) -> &TagSource;
+
+    /// The editing kit's root folder: the one the host named
+    /// ([`set_kit_root`]), or else its tags folder's parent, as a kit is laid
+    /// out by default. `None` for a source that isn't a loose folder.
+    fn kit_root(&self) -> Option<PathBuf>;
+
+    /// `use_caches` over the caches this load's materials share, so a
+    /// shader every particle, tracer or light volume names is read and
+    /// parsed once per load. A use inside another gets fresh caches rather
+    /// than a borrow panic.
+    fn with_resolve_caches<R>(&self, use_caches: impl FnOnce(&mut ResolveCaches) -> R) -> R;
+
+    /// The rules the load reads by.
+    fn render_rules(&self) -> RenderRules;
+}
+
+fn state(loader: &TagLoader) -> &LoadState {
+    loader.host_state().and_then(|state| state.downcast_ref()).expect("a renderer's loader carries its load state (host::loader_for)")
+}
+
+/// Name the editing kit's root folder for the load `loader` reads.
+pub fn set_kit_root(loader: &mut TagLoader, kit_root: Option<PathBuf>) {
+    let state: &mut LoadState =
+        loader.host_state_mut().and_then(|state| state.downcast_mut()).expect("a renderer's loader carries its load state (host::loader_for)");
+    state.kit_root = kit_root;
+}
+
+impl RenderLoader for TagLoader {
+    fn source(&self) -> &TagSource {
+        &state(self).source
+    }
+
+    fn kit_root(&self) -> Option<PathBuf> {
+        let state = state(self);
+        let root = state.source.loose_root()?;
+        state.kit_root.clone().or_else(|| root.parent().map(Path::to_path_buf))
+    }
+
+    fn with_resolve_caches<R>(&self, use_caches: impl FnOnce(&mut ResolveCaches) -> R) -> R {
+        match state(self).resolve_caches.try_borrow_mut() {
+            Ok(mut caches) => use_caches(caches.get_or_insert_with(Default::default)),
+            Err(_) => use_caches(&mut Default::default()),
+        }
+    }
+
+    fn render_rules(&self) -> RenderRules {
+        let gen3 = self.host_state().and_then(|state| state.downcast_ref::<LoadState>()).map_or_else(|| Gen3Rules::of_game(self.game()), |state| state.gen3);
+        RenderRules { sim: self.rules(), gen3 }
+    }
+}
+
+/// blam-shade reads a kit's shader source through a load's loader: the
+/// `hlsl_include` tags, the sources a `material_shader` embeds, and the loose
+/// kit's tags folder that keys the memo and the disk cache.
+pub struct LoaderSources<L: std::borrow::Borrow<TagLoader> = TagLoader>(pub L);
+
+impl<L: std::borrow::Borrow<TagLoader>> std::ops::Deref for LoaderSources<L> {
+    type Target = TagLoader;
+
+    fn deref(&self) -> &TagLoader {
+        self.0.borrow()
+    }
+}
+
+impl<L: std::borrow::Borrow<TagLoader>> blam_shade::ShaderSources for LoaderSources<L> {
+    fn hlsl_include(&self, path: &str) -> Option<Vec<u8>> {
+        let tag = self.load(path, "hlsl_include", *b"hlsl").ok()?;
+        Some(tag.root().field("include file")?.as_data()?.to_vec())
+    }
+
+    fn render_method_definition(&self, path: &str) -> Option<blam_tags::render_method::RenderMethodDefinition> {
+        blam_sim::render_methods::render_method_types::read_gen3_definition(self, path)
+    }
+
+    fn material_shader_files(&self, path: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let tag = self.load(path, "material_shader", *b"mats").map_err(|error| error.to_string())?;
+        Ok(blam_sim::tag_files::tag_fields::elements(tag.root(), "source shader files")
+            .into_iter()
+            .filter_map(|file| {
+                let name = file.read_long_string("shader path")?;
+                let data = file.field("shader data").and_then(|field| field.as_data().map(<[u8]>::to_vec)).unwrap_or_default();
+                Some((name, data))
+            })
+            .collect())
+    }
+
+    fn loose_root(&self) -> Option<PathBuf> {
+        (**self).source_if_known().and_then(|source| source.loose_root().map(Path::to_path_buf))
+    }
+}
+
+/// [`RenderLoader::source`] for a loader that may carry no load state.
+trait SourceIfKnown {
+    fn source_if_known(&self) -> Option<&TagSource>;
+}
+
+impl SourceIfKnown for TagLoader {
+    fn source_if_known(&self) -> Option<&TagSource> {
+        self.host_state().and_then(|state| state.downcast_ref::<LoadState>()).map(|state| &state.source)
+    }
+}
+
+/// The caches one model's resolve shares across its materials, with the
+/// kit's own group names.
+pub fn resolve_caches(source: &TagSource) -> ResolveCaches {
+    ResolveCaches {
+        kit_names: source
+            .definitions_root()
+            .zip(source.game())
+            .and_then(|(definitions_root, game)| blam_tags::tag_file_backends::single_tag_file_backend::game_group_names(definitions_root, game).ok()),
+        ..Default::default()
+    }
+}

@@ -53,7 +53,7 @@ use crate::render_methods::render_method_submit_halo1::materials::clamp_bilinear
 use crate::render_methods::render_method_submit_halo1::materials::image_texture;
 use crate::render_methods::render_method_submit_halo1::materials::solid;
 use blam_sim::bitmaps::bitmap_images::Image;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::bitmaps::bitmap_images::decode_image;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
@@ -236,7 +236,7 @@ pub fn fog_screen_for(view_state: &CeLevelView, maps: &[Vec<Arc<Image>>], view: 
 impl CeFogScreen {
     /// The material for `view`'s level: every fog tag's screen `map` decoded
     /// (all its bitmaps), and the globals' planar fog density map.
-    pub fn new(reader: &TagReader, view: Arc<CeLevelView>, notes: &mut Vec<String>) -> Self {
+    pub fn new(reader: &TagLoader, view: Arc<CeLevelView>, notes: &mut Vec<String>) -> Self {
         let maps = view
             .assembly
             .fogs
@@ -391,7 +391,7 @@ pub struct PlacedFogScreen {
 }
 
 /// Adds the screen's quad and material to `scene`.
-pub fn ce_place_fog_screen(reader: &TagReader, view: Arc<CeLevelView>, scene: &mut Scene, notes: &mut Vec<String>) -> PlacedFogScreen {
+pub fn ce_place_fog_screen(reader: &TagLoader, view: Arc<CeLevelView>, scene: &mut Scene, notes: &mut Vec<String>) -> PlacedFogScreen {
     let material = Arc::new(CeFogScreen::new(reader, view, notes));
     let id = MaterialId(scene.materials.len() as u32);
     scene.materials.push(MaterialEntry { passes: material.clone() });

@@ -156,6 +156,25 @@ pub fn load_level_cancellable(request: LevelRequest, creation: &CreationOptions,
     load_level_through(request, creation, cancel, provider, true)
 }
 
+/// Halo 4's level dress reads through the installed host ([`crate::host::host`]):
+/// the level's tags as its loose kit's, a loader with Game Shaders, a bitmap
+/// read as the host's export reads it.
+struct InstalledH4Host;
+
+impl crate::render::views::render_player_view_halo4::H4LevelHost for InstalledH4Host {
+    fn level_tags(&self, source: &LevelSource) -> BackendTags {
+        crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root)
+    }
+
+    fn loader(&self, source: &blam_tags::tag_file_backends::TagSource) -> blam_sim::tag_files::tag_loader::TagLoader {
+        crate::host::loader(source)
+    }
+
+    fn bitmap_loads(&self, source: &blam_tags::tag_file_backends::TagSource, path: &str) -> bool {
+        crate::host::host().read_tag(source, path, "bitmap", *b"bitm").is_ok()
+    }
+}
+
 fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, cancel: &std::sync::atomic::AtomicBool, mut provider: BackendTags) -> LevelLoadResult {
     let stopped = || -> Result<(), String> {
         if cancel.load(Ordering::Relaxed) { Err(LOAD_CANCELLED.to_owned()) } else { Ok(()) }
@@ -210,9 +229,7 @@ fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, cancel
         timings.step("scene build and dressing");
         (None, scene, None)
     } else if matches!(level.scenario.game, GameId::Halo4 | GameId::Halo2Amp) {
-        // MERGE(ws-int pass 2): Halo 4's build takes the host's `&dyn H4LevelHost` (Baboon's `BaboonH4Host`):
-        // plumb it in through the request at compile-fix.
-        let scene = crate::render::views::render_player_view_halo4::build_halo4_level_scene(&level, &source, h4_host);
+        let scene = crate::render::views::render_player_view_halo4::build_halo4_level_scene(&level, &source, &InstalledH4Host);
         timings.step("scene build and dressing");
         (None, scene, None)
     } else if level.scenario.game == GameId::Halo2 {

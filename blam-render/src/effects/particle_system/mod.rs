@@ -898,7 +898,7 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, "levels\\multi\\cyberdyne\\cyberdyne", None, &CreationOptions::default()).expect("cyberdyne loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
         let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3);
@@ -944,7 +944,7 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, "levels\\multi\\cyberdyne\\cyberdyne", None, &CreationOptions::default()).expect("cyberdyne loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
         let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3);
@@ -997,7 +997,7 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, "levels\\multi\\riverworld\\riverworld", None, &CreationOptions::default()).expect("riverworld loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
         let make = || EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS).sets(&level, STILL_TIME, None);
@@ -1048,7 +1048,7 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, "levels\\multi\\s3d_turf\\s3d_turf", None, &CreationOptions::default()).expect("the map loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
         let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
@@ -1105,7 +1105,7 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, "levels\\multi\\s3d_turf\\s3d_turf", None, &CreationOptions::default()).expect("the map loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
         let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
@@ -1163,7 +1163,7 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, &format!("levels\\multi\\{map}\\{map}"), None, &CreationOptions::default()).expect("the map loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
         let placed: Vec<usize> = level.scenario.placements.iter().enumerate().filter(|(_, p)| p.kind == ObjectType::EffectScenery).map(|(i, _)| i).collect();
@@ -1223,5 +1223,3 @@ mod set_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod tests;

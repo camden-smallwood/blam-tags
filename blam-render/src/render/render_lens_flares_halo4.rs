@@ -97,7 +97,7 @@ use blam_sim::models::model_features::paths;
 use blam_sim::render::render_view::camera_view_frame;
 use crate::render::render::ModelGpuFrame;
 use blam_sim::render_methods::render_method_types::{Gen3Texture, Gen3Value};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use blam_sim::effects::lens_flares_halo4::H4FlareDraw;
 use blam_sim::effects::lens_flares_halo4::{H4FlareView, H4OcclusionRule, H4ReflectionDraw};
 use crate::render::lighting_interface_halo4::h4_frame_values;
@@ -252,7 +252,7 @@ pub fn counted_visibility(passed: f32, expected: f32) -> f32 {
     passed / expected.max(FEWEST_SAMPLES)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 /// The CPU twin of the GPU's occlusion: `draws` at `visibility`, as the GL
 /// preview's `H4FlareAt::draws` makes them (the kit test proves the two
 /// agree).
@@ -285,7 +285,7 @@ pub fn occluded(draws: &[H4ReflectionDraw], rule: H4OcclusionRule, visibility: f
 /// The camera as the flares read it (the GL preview's `project`): a point's
 /// normalized device position and the projection's scale there, or none
 /// behind the eye.
-fn project(camera: &ModelGpuCamera, eye: [f32; 3], forward: [f32; 3], point: [f32; 3]) -> Option<([f32; 2], [f32; 2])> {
+pub fn project(camera: &ModelGpuCamera, eye: [f32; 3], forward: [f32; 3], point: [f32; 3]) -> Option<([f32; 2], [f32; 2])> {
     let clip = clip_position(camera, point);
     let depth: f32 = (0..3).map(|axis| (point[axis] - eye[axis]) * forward[axis]).sum();
     if clip[3] <= 1e-6 || depth <= 1e-6 {
@@ -880,261 +880,6 @@ mod tests {
     fn the_flare_pass_validates() {
         let module = naga::front::wgsl::parse_str(&flare_source()).expect("the flare WGSL parses");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).expect("the flare WGSL validates");
-    }
-}
-
-/// The kit checks: the GPU's twin agrees with the GL preview's draws, and
-/// the gate against the GL picture.
-#[cfg(all(test, any(target_os = "macos", windows)))]
-mod kit {
-    use crate::render::views::object_view_halo4::{H4ObjectFeatures, H4ObjectScene};
-    use crate::effects::tracers_halo4::picture::*;
-    use super::*;
-    use blam_sim::tag_files::test_kits::kit_source;
-    use crate::harness::object_shot::SHOT_SIZE;
-    use crate::harness::shot::Shot;
-    use crate::harness::object_shot::ShotOptions;
-    use crate::harness::object_shot::shot_frame;
-    use crate::harness::object_goldens::golden_pixels;
-    use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
-    use crate::rasterizer::rasterizer_render_targets::SceneTargets;
-    use crate::rasterizer::rasterizer_readback::read_back_rgba8;
-    use crate::harness::device;
-    use crate::render::views::render_object_view::{ObjectDraw, draw_with_frame};
-    use crate::render::render_visibility::VisibleSet;
-    use crate::render::render::FrameStats;
-    use blam_tags::game::GameId;
-    use blam_tags::tag_source::TagSource;
-
-    /// The Jackal (its sniper eye: `h4::flares`' kit test) and the forge's
-    /// white light, each with the yaw it is shot from.
-    ///
-    /// The Jackal is seen from in front (S4-H4): its eye flares face the
-    /// way it does (+x, the marker's forward) and go out past their 25°
-    /// cone (`H4FlareAt::draws`, `cutoff`). At the shared yaw of 0.6 the eye
-    /// sits at (−sin 0.6, −cos 0.6), behind its left shoulder, so neither
-    /// picture drew a flare (switch-failures-4: 0 patches, 0 of 25
-    /// reflections, the flares changed 0 pixels, flares off matched as
-    /// well as on). Yaw −π/2 puts the eye on +x (`eye_position`: view
-    /// (0, −d, 0) unrotated); 0.15 off it keeps the turned control (0.3 rad
-    /// more) a different picture.
-    ///
-    /// Each candidate names the model variant it is shot in (F5-H4RE). The
-    /// Jackal's `fx_sniper_eye` markers (all four flares' and the glow's
-    /// marker) are the `armor_pieces` region's `sniper` and `sniper_0x`
-    /// permutations' alone (`marker groups[16]`: region 1, permutations 1,
-    /// 16 to 19), and `object_get_markers_by_string_id` finds only the shown
-    /// permutations' markers (`FeatureShown`), so under the default variant
-    /// `minor` the game makes no sniper eye flare, and neither preview drew
-    /// one (switch-failures-5: 0 patches, 0 of 25 reflections, after the
-    /// yaw fix). The model's `sniper` variant shows permutation 1.
-    const CANDIDATES: [(&str, &str, f32, Option<&str>); 2] = [
-        ("objects\\characters\\storm_jackal\\storm_jackal", "biped", -std::f32::consts::FRAC_PI_2 + 0.15, Some("sniper")),
-        ("objects\\levels\\forge\\ff_light_white\\ff_light_white", "crate", 0.6, None),
-    ];
-
-    fn options(variant: Option<&str>) -> ShotOptions {
-        let mut options = ShotOptions::new(GameId::Halo4);
-        options.dropped = PLAIN_DROPPED.iter().filter(|name| **name != "h4.flares").map(|name| (*name).to_owned()).collect();
-        options.variant = variant.map(str::to_owned);
-        options
-    }
-
-    fn shot(model: &str, kind: &str, yaw: f32) -> Shot {
-        Shot { model: model.to_owned(), shaders: true, lights: true, yaw, pitch: 0.1, kind: Some(kind.to_owned()) }
-    }
-
-    /// The GPU's twin (`occluded` of the opacity-1 draws) is the GL
-    /// preview's `draws` at every visibility, on every flare of the
-    /// candidates (the control: at the least visibility both are empty).
-    #[test]
-    fn the_occlusion_twin_is_the_gl_previews_draws() {
-        let Some(source) = kit_source(GameId::Halo4) else {
-            eprintln!("the_occlusion_twin_is_the_gl_previews_draws: kit skipped (no Halo 4 kit)");
-            return;
-        };
-        let mut compared = 0;
-        let mut failures = Vec::new();
-        for (model, kind, yaw, variant) in CANDIDATES {
-            let loaded = shot_frame(&source, &shot(model, kind, yaw), &options(variant));
-            let frame = &loaded.frame;
-            let camera = &frame.camera;
-            let eyes = camera_view_frame(camera);
-            let projector = |point: [f32; 3]| project(camera, eyes.eye, eyes.forward, point);
-            let view = H4FlareView { eye: eyes.eye, forward: eyes.forward, right: eyes.right, up: eyes.up, viewport: SHOT_SIZE.map(|side| side as f32), project: &projector };
-            let bones = frame.bones.as_ref().map(|bones| bones.as_slice());
-            eprintln!("NOTE {model}: {} flares", frame.preview.h4.flares.len());
-            for (index, at) in frame.preview.h4.flares.iter().enumerate() {
-                let values = frame.function_values_of_object(at.object);
-                let colors = frame.change_colors_of_object(at.object);
-                let base = at.reflection_draws(values, &colors, bones, &view, frame.time);
-                for visibility in [0.04, 0.06, 0.2, 0.4, 1.0] {
-                    let theirs = at.draws(values, &colors, bones, &view, frame.time, visibility);
-                    let ours = occluded(&base, at.occlusion_rule(), visibility);
-                    compared += 1;
-                    let close = |a: &[f32; 4], b: &[f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-5 * x.abs().max(y.abs()).max(1.0));
-                    let same = theirs.len() == ours.len()
-                        && theirs.iter().zip(&ours).all(|(a, b)| {
-                            a.image == b.image && a.mirror == b.mirror && a.flip == b.flip && close(&a.center_rotation, &b.center_rotation) && close(&a.scale, &b.scale) && close(&a.modulation, &b.modulation) && close(&a.tint, &b.tint) && close(&a.origin_bounds, &b.origin_bounds)
-                        });
-                    if !same {
-                        failures.push(format!("{model} flare {index} at {visibility}: GL {theirs:?}, ours {ours:?}"));
-                    }
-                }
-            }
-        }
-        eprintln!("NOTE {compared} flare visibilities compared");
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    /// The object frame as the host's `H4Draw` draws it, its flares
-    /// attached by the frame itself (the hookup in notes-of-h4.md) and their
-    /// resolve encoded where `frame_passes` asks.
-    struct FlaredDraw {
-        built: H4ObjectScene,
-    }
-
-    impl ObjectDraw for FlaredDraw {
-        fn name(&self) -> &'static str {
-            "Halo 4 with flares"
-        }
-        fn scene(&self) -> &Scene {
-            &self.built.scene
-        }
-        fn visible(&self) -> VisibleSet {
-            self.built.visible()
-        }
-        fn register(&self, cache: &mut ShaderCache) {
-            self.built.register(cache);
-        }
-        fn bake(&self, frame: &ModelGpuFrame, size: [u32; 2]) {
-            self.built.bake(frame, size);
-        }
-        fn frame_desc(&self, frame: &ModelGpuFrame, _size: [u32; 2]) -> FrameDesc {
-            self.built.frame_desc(frame.background)
-        }
-        fn frame_passes(&self, frame: &ModelGpuFrame, _size: [u32; 2]) -> Vec<(usize, Arc<dyn FramePass>)> {
-            self.built.frame_passes(frame.background)
-        }
-        fn notes(&self) -> &[String] {
-            &self.built.notes
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
-    /// `frame`'s object frame, its flares on when `flared`, as the host
-    /// draws it; redrawn while pipelines build.
-    fn picture(source: &TagSource, gpu: &'static crate::rasterizer::rasterizer::Gpu, frame: &ModelGpuFrame, flared: bool) -> Result<(Vec<u8>, FrameStats, Vec<String>), String> {
-        let mut shaders = H4Shaders::new(source);
-        let features = H4ObjectFeatures { flares: flared && H4ObjectFeatures::of(frame).flares, ..H4ObjectFeatures::of(frame) };
-        let built = object_scene(source, frame, &mut shaders, features)?;
-        let draw = Arc::new(FlaredDraw { built });
-        let shared: Arc<dyn ObjectDraw> = draw.clone();
-        let mut caches = caches(gpu);
-        shared.register(&mut caches.shaders);
-        let targets = SceneTargets::new(gpu, SHOT_SIZE);
-        let mut last = None;
-        for _ in 0..8 {
-            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("flare gate") });
-            let stats = draw_with_frame(gpu, std::slice::from_ref(&shared), frame, &mut caches, &mut encoder, &targets);
-            gpu.queue.submit([encoder.finish()]);
-            let settled = stats.draws_waiting == 0 && caches.pipelines.pending() == 0;
-            last = Some((read_back_rgba8(gpu, &targets.ldr), stats));
-            if settled {
-                break;
-            }
-            caches.pipelines.wait_idle();
-        }
-        let (pixels, stats) = last.expect("at least one round");
-        let mut notes = draw.built.notes.clone();
-        if let Some(flares) = &draw.built.flares {
-            notes.push(format!("{} patches, {} of {} reflections draw", flares.patches().len(), flares.materials.iter().filter(|material| material.draws()).count(), flares.materials.len()));
-        }
-        Ok((pixels, stats, notes))
-    }
-
-    /// The gate (switch3.md): the GL picture with the object's flares
-    /// against this one (≥98% of drawn pixels within 1.5/255); controls: the
-    /// flares left out must disagree on a candidate, the camera turned 0.3
-    /// rad must not match, and the flares must change at least 100 pixels.
-    #[test]
-    fn halo4_object_flares_match_the_gl_preview() {
-        const NAME: &str = "halo4_object_flares_match_the_gl_preview";
-        let Some(source) = kit_source(GameId::Halo4) else {
-            eprintln!("{NAME}: kit skipped (no Halo 4 kit)");
-            return;
-        };
-        let Some(gpu) = device::gpu_for(NAME) else { return };
-        let mut failures = Vec::new();
-        let mut shown = 0;
-        for (model, kind, yaw, variant) in CANDIDATES {
-            let shot = shot(model, kind, yaw);
-            let options = options(variant);
-            let loaded = shot_frame(&source, &shot, &options);
-            let frame = &loaded.frame;
-            if let Some(name) = variant
-                && !loaded.data.variants.iter().any(|known| known.name == name)
-            {
-                failures.push(format!("{model}: no variant {name}"));
-                continue;
-            }
-            if frame.preview.h4.flares.is_empty() {
-                eprintln!("NOTE {NAME} {model}: no flares: skipped");
-                continue;
-            }
-            let background = frame.background.map(|channel| (channel * 255.0).round() as u8);
-            let (ours, stats, notes) = match picture(&source, gpu, frame, true) {
-                Ok(made) => made,
-                Err(why) => {
-                    failures.push(format!("{model}: the scene did not build: {why}"));
-                    continue;
-                }
-            };
-            let gl = golden_pixels(NAME, &shot, &options, &ours);
-            for note in &notes {
-                eprintln!("NOTE {NAME} {model}: {note}");
-            }
-            eprintln!("NOTE {NAME} {model}: {} draws, {} failed, errors {:?}", stats.draws, stats.pipelines_failed, stats.errors);
-            let off = picture(&source, gpu, frame, false).map(|(pixels, ..)| pixels);
-            let mut turned = frame.clone();
-            turned.camera.yaw += 0.3;
-            let turned = picture(&source, gpu, &turned, true).map(|(pixels, ..)| pixels);
-            let (union, drawn) = drawn_match(&gl, &ours, background);
-            let off_drawn = off.as_deref().map_or(1.0, |pixels| drawn_match(&gl, pixels, background).1);
-            let turned_drawn = turned.as_deref().map_or(1.0, |pixels| drawn_match(&gl, pixels, background).1);
-            let flare_pixels = off.as_deref().map_or(Vec::new(), |pixels| changed(&ours, pixels));
-            eprintln!(
-                "NOTE {NAME} {model}: drawn match {:.2}% of {union}; flares off {:.2}%; turned {:.2}%; the flares change {} pixels, {:.2}% match there",
-                100.0 * drawn,
-                100.0 * off_drawn,
-                100.0 * turned_drawn,
-                flare_pixels.len(),
-                100.0 * match_over(&gl, &ours, &flare_pixels)
-            );
-            if stats.pipelines_failed > 0 || !stats.errors.is_empty() {
-                failures.push(format!("{model}: {} pipelines failed: {:?}", stats.pipelines_failed, stats.errors));
-            }
-            if drawn < DRAWN_MATCH {
-                failures.push(format!("{model}: {:.2}% of drawn pixels match with the flares, under {:.0}%", 100.0 * drawn, 100.0 * DRAWN_MATCH));
-            }
-            if turned_drawn >= DRAWN_MATCH {
-                failures.push(format!("{model}: the turned control matched {:.2}%", 100.0 * turned_drawn));
-            }
-            if off.is_err() || turned.is_err() {
-                failures.push(format!("{model}: a control did not build"));
-            }
-            if off_drawn < DRAWN_MATCH && flare_pixels.len() >= FEWEST_FEATURE_PIXELS {
-                shown += 1;
-            } else {
-                eprintln!("NOTE {NAME} {model}: without the flares the picture still matches, or they change too little: it shows too little here");
-            }
-        }
-        if shown == 0 {
-            failures.push("no candidate shows the flares: the off control never disagreed".to_owned());
-        }
-        assert!(failures.is_empty(), "{NAME}: {}", failures.join("\n"));
     }
 }
 

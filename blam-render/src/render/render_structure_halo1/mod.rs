@@ -51,6 +51,7 @@
 pub mod receivers;
 pub use receivers::*;
 
+use crate::host::RenderLoader;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -96,12 +97,12 @@ use blam_sim::tag_files::tag_fields::scale_or_one;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::models::models::RenderModelVertex;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use blam_sim::bitmaps::bitmap_images::decode_game_image;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::mat_row;
@@ -778,7 +779,7 @@ fn structure_shader_group(group: &str) -> Option<[u8; 4]> {
 
 /// Every structure material of one BSP, built.
 pub struct CeStructureBuilder {
-    pub reader: TagReader,
+    pub reader: TagLoader,
     pub shaders: CeStructureShaders,
     images: HashMap<(String, SamplerKind, usize), Option<Arc<Image>>>,
     resolve: ResolveCaches,
@@ -798,12 +799,12 @@ impl CeStructureBuilder {
     /// A builder reading `source`'s tags and its kit's shader source; `None`
     /// for a source with no kit root (a packed map).
     pub fn new(source: &TagSource) -> Option<Self> {
-        Self::with_reader(TagReader::new(source))
+        Self::with_reader(crate::host::loader(source))
     }
 
     /// [`Self::new`] over `reader`, whose kit root
-    /// ([`TagReader::kit_root`]) names where the shader source is.
-    pub fn with_reader(reader: TagReader) -> Option<Self> {
+    /// ([`TagLoader::kit_root`]) names where the shader source is.
+    pub fn with_reader(reader: TagLoader) -> Option<Self> {
         let root = reader.kit_root()?;
         Some(Self {
             reader,

@@ -1771,7 +1771,7 @@ impl Halo3ScreenEffects {
     /// The `shader_screen`s drawing at the frame's end that the last bake
     /// left undrawn: every one without screen shader materials, else those
     /// [`Self::bake_shaders`] placed none for.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn screen_shaders(&self) -> usize {
         let ends = self.lock().shaders.iter().filter(|shader| shader.at_frame_end()).count();
         self.shaders.as_ref().map_or(ends, |own| own.shaders.undrawn())
@@ -2129,7 +2129,7 @@ use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3Texture;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render_methods::render_method_types::SCENE_LDR_TEXTURE;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::render::render_view::DepthConvention;
 use blam_sim::tag_files::tag_loader::reach_read_method;
 use crate::rasterizer::rasterizer_states::PassState;
@@ -2789,7 +2789,7 @@ pub struct Halo3ScreenShaders {
 impl Halo3ScreenShaders {
     /// `frame`'s screen shaders in `scene`; none without any.
     pub fn attach(source: &TagSource, shaders: &mut Halo3Shaders, scene: &mut Scene, frame: &ModelGpuFrame, depth: DepthConvention) -> Option<Self> {
-        let reader = TagReader::new(source);
+        let reader = crate::host::loader(source);
         let group = u32::from_be_bytes(*b"rmss");
         let layout = skinned_layout();
         let built = ScreenShaders::build(scene, frame, &layout, |index, gen3| {
@@ -3025,194 +3025,6 @@ mod tests_object_screen_shaders {
         assert_ne!(screen_pass_state(Gen3Blend::AlphaBlend).blend[0], opaque.blend[0]);
     }
 }
-
-/// The Halo 3/ODST screen shader gate (macOS, the GL oracle). ODST's only
-/// objects whose effects carry a `shader_screen` at rest are its player
-/// bipeds (`odst_recon`'s `vision_mode` effect, attachment 1): its
-/// definitions `vision_duration` (VISR, `flashlight_intensity`),
-/// `vision_noise` (`fx\screen_fx\screen_shaders\vision_mode`, the same
-/// input), `odst_damage_stamina` and `odst_damage_health`
-/// (`vision_mode_damage` / `_health`, by those functions, ranged by
-/// `flashlight_intensity`). VISR's outline is not on the object frame, so
-/// the case keeps the flashlight off and forces `odst_damage_stamina` to 1:
-/// `vision_mode_damage` draws with no VISR. Halo 3's definitions name no
-/// shader (nothing to gate). The pixels our stages change must match the GL
-/// picture where they changed, and the frame without them must not; the
-/// whole picture at 98 % of drawn pixels; the turned camera must fail.
-#[cfg(all(test, target_os = "macos"))]
-mod gate {
-    use crate::render::views::object_view::features::Halo3ObjectFeatures;
-    use crate::render::views::object_view::features::halo3_featured_object_frame;
-    use crate::render::views::object_view::features::halo3_frame_lights;
-    use crate::render::views::object_view::halo3_object_scene_with;
-    use crate::render::screen_postprocess::Halo3ScreenEffects;
-    use crate::render::screen_postprocess::add_screen_stages;
-    use super::*;
-    use blam_sim::models::model_features::paths::{ANTENNAS, GEN3_CHEAP_EMITTERS, GEN3_FLARES, GEN3_LIGHT_VOLUMES, GEN3_STRIPS, H3_LIGHTS, PARTICLES};
-    use blam_sim::tag_files::test_kits::kit_source;
-    use crate::harness::object_shot::SHOT_SIZE;
-    use crate::harness::shot::Shot;
-    use crate::harness::object_shot::ShotOptions;
-    use crate::harness::object_shot::shot_frame;
-    use crate::cache::cache_budget::Budget;
-    use crate::cache::ResourceCaches;
-    use blam_sim::render::render_view::View;
-    use crate::render_methods::render_method_submit::Halo3MaterialExtras;
-    use crate::rasterizer::rasterizer::Gpu;
-    use crate::rasterizer::rasterizer_render_targets::SceneTargets;
-    use crate::harness::device;
-    use crate::harness::object_goldens::golden_pixels;
-    use crate::harness::shot::shoot_into;
-    use crate::render::render_visibility::VisibleSet;
-    use crate::render::render::FrameStats;
-    use crate::render::render::run_frame;
-    use blam_tags::game::GameId;
-
-    const DRAWN_MATCH: f64 = 0.98;
-    const TOLERANCE: f32 = 1.5 / 255.0;
-    const STAGE_PIXELS: usize = 200;
-
-    fn matches(a: &[u8], b: &[u8]) -> bool {
-        a.iter().zip(b).all(|(x, y)| f32::from(x.abs_diff(*y)) / 255.0 <= TOLERANCE)
-    }
-
-    fn drawn_match(gl: &[u8], wgpu: &[u8], background: [u8; 3]) -> f64 {
-        let drawn = |pixel: &[u8]| pixel[..3].iter().zip(background).any(|(channel, clear)| channel.abs_diff(clear) > 1);
-        let (mut union, mut matched) = (0usize, 0usize);
-        for (a, b) in gl.as_chunks::<4>().0.iter().zip(wgpu.as_chunks::<4>().0.iter()) {
-            if drawn(a) || drawn(b) {
-                union += 1;
-                matched += usize::from(matches(a, b));
-            }
-        }
-        matched as f64 / union.max(1) as f64
-    }
-
-    /// The object of `frame` through the featured frame as the host draws
-    /// it (the screen sampled, its composite settings, the blur), with the
-    /// screen shaders when `shaders` (turned 0.3 rad when asked): the
-    /// picture, the stats and notes.
-    fn ours(source: &TagSource, gpu: &Gpu, frame: &ModelGpuFrame, shaders_on: bool, turned: bool) -> Result<(Vec<u8>, FrameStats, Vec<String>), String> {
-        let mut shaders = Halo3Shaders::new(source);
-        let mut built = halo3_object_scene_with(source, frame, &mut shaders, DepthConvention::GlFixup, Halo3MaterialExtras::FEATURED)?;
-        let attached = if shaders_on { Halo3ScreenShaders::attach(source, &mut shaders, &mut built.scene, frame, DepthConvention::GlFixup) } else { None };
-        let mut notes: Vec<String> = attached.iter().flat_map(|own| own.shaders.notes.iter().cloned()).collect();
-        let screen = Halo3ScreenEffects::with_shaders(attached);
-        let mut shown = frame.clone();
-        if turned {
-            shown.camera.yaw += 0.3;
-        }
-        let lights = halo3_frame_lights(&shown);
-        screen.sample(&shown);
-        screen.bake_shaders(&shown, SHOT_SIZE);
-        built.bake_lit(&shown, SHOT_SIZE, &lights);
-        notes.push(format!("frame-end screen shaders undrawn: {}", screen.screen_shaders()));
-        let features = Halo3ObjectFeatures { particles: false, ..Halo3ObjectFeatures::of(&built, &shown, lights.len()) };
-        let mut desc = halo3_featured_object_frame(&features, &screen.composite_settings(), shown.background, SHOT_SIZE);
-        screen.add_shader_stages(&mut desc);
-        add_screen_stages(&mut desc, screen.blur());
-        let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
-        built.register(&mut caches.shaders);
-        let mut visible: VisibleSet = built.visible();
-        visible.instances.extend(screen.shader_instances());
-        let view = View::of_orbit(&shown.camera, SHOT_SIZE);
-        let targets = SceneTargets::new(gpu, SHOT_SIZE);
-        let mut last = None;
-        for _ in 0..8 {
-            let shot = shoot_into(gpu, &targets, |encoder| run_frame(gpu, &desc, &built.scene, &visible, &mut caches, &view, encoder, &targets));
-            let settled = shot.stats.draws_waiting == 0 && caches.pipelines.pending() == 0;
-            last = Some((shot.ldr, shot.stats));
-            if settled {
-                break;
-            }
-            caches.pipelines.wait_idle();
-        }
-        let (pixels, stats) = last.expect("at least one round");
-        Ok((pixels, stats, notes))
-    }
-
-    #[test]
-    fn odst_object_screen_shaders_match_the_gl_preview() {
-        let name = "odst_object_screen_shaders_match_the_gl_preview";
-        let Some(source) = kit_source(GameId::Halo3Odst) else {
-            eprintln!("{name}: kit skipped (no ODST kit)");
-            return;
-        };
-        let Some(gpu) = device::gpu_for(name) else {
-            return;
-        };
-        let cases = [("objects\\characters\\odst_recon\\odst_recon", "biped")];
-        let mut failures = Vec::new();
-        let mut gated = 0usize;
-        for (model, kind) in cases {
-            let shot = Shot { model: model.to_owned(), shaders: true, lights: true, yaw: 0.6, pitch: 0.25, kind: Some(kind.to_owned()) };
-            let mut options = ShotOptions::new(GameId::Halo3Odst);
-            options.no_prt = true;
-            options.dropped = [PARTICLES, ANTENNAS, GEN3_CHEAP_EMITTERS, GEN3_FLARES, GEN3_LIGHT_VOLUMES, GEN3_STRIPS, H3_LIGHTS].map(str::to_owned).into();
-            options.forced = vec![("odst_damage_stamina".to_owned(), 1.0), ("flashlight_intensity".to_owned(), 0.0)];
-            let frame = shot_frame(&source, &shot, &options).frame;
-            let (with, stats, notes) = match ours(&source, gpu, &frame, true, false) {
-                Ok(drawn) => drawn,
-                Err(why) => {
-                    failures.push(format!("{model}: the scene did not build: {why}"));
-                    continue;
-                }
-            };
-            let gl = golden_pixels("odst_object_screen_shaders", &shot, &options, &with);
-            let Ok((without, _, _)) = ours(&source, gpu, &frame, false, false) else { continue };
-            let Ok((turned, _, _)) = ours(&source, gpu, &frame, true, true) else { continue };
-            let background = frame.background.map(|channel| (channel * 255.0).round() as u8);
-            let drawn = drawn_match(&gl, &with, background);
-            let turned = drawn_match(&gl, &turned, background);
-            let (mut changed, mut on_matched, mut off_matched) = (0usize, 0usize, 0usize);
-            for ((a, b), g) in with.as_chunks::<4>().0.iter().zip(without.as_chunks::<4>().0.iter()).zip(gl.as_chunks::<4>().0.iter()) {
-                if !matches(a, b) {
-                    changed += 1;
-                    on_matched += usize::from(matches(a, g));
-                    off_matched += usize::from(matches(b, g));
-                }
-            }
-            eprintln!(
-                "NOTE {name} {model}: {} draws, {} failed, errors {:?}; drawn match {:.2}%; stage pixels {changed}: with matches GL at {on_matched}, without at {off_matched}; turned {:.2}%; {}",
-                stats.draws,
-                stats.pipelines_failed,
-                stats.errors,
-                100.0 * drawn,
-                100.0 * turned,
-                notes.join("; ")
-            );
-            if stats.draws == 0 || stats.pipelines_failed > 0 || !stats.errors.is_empty() {
-                failures.push(format!("{model}: {} draws, {} pipelines failed: {:?}", stats.draws, stats.pipelines_failed, stats.errors));
-            }
-            if !notes.iter().any(|note| note.ends_with("undrawn: 0")) {
-                failures.push(format!("{model}: a frame-end screen shader was left undrawn ({})", notes.join("; ")));
-            }
-            if changed < STAGE_PIXELS {
-                eprintln!("NOTE {name} {model}: the screen shaders change only {changed} pixels here: not shown by this object");
-                continue;
-            }
-            gated += 1;
-            if drawn < DRAWN_MATCH {
-                failures.push(format!("{model}: {:.2}% of drawn pixels match, under {:.0}%", 100.0 * drawn, 100.0 * DRAWN_MATCH));
-            }
-            if turned >= DRAWN_MATCH {
-                failures.push(format!("{model}: the turned control matched {:.2}%", 100.0 * turned));
-            }
-            if on_matched * 2 < changed {
-                failures.push(format!("{model}: with the screen shaders only {on_matched} of the {changed} pixels they change match GL"));
-            }
-            if off_matched * 2 >= changed {
-                failures.push(format!("{model}: without the screen shaders {off_matched} of the {changed} pixels they change still match GL: the gate cannot see them"));
-            }
-        }
-        if gated == 0 {
-            failures.push(format!("{name}: no kit object shows a screen shader: the gate checks nothing"));
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-}
-
-// ---- merged from the other branch (add/add) ----
 
 use crate::rasterizer::rasterizer_textures::GpuTexture;
 

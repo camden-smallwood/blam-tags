@@ -19,3 +19,4 @@ pub mod sound;
 pub mod structures;
 #[cfg(any(test, feature = "test-support"))]
 pub mod harness;
+pub mod host;

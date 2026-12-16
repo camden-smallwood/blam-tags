@@ -16,7 +16,7 @@ use crate::effects::effect_scenery_halo1::fog_sprite;
 use crate::effects::particle_emitter::PARTICLE_ENTRY;
 use blam_sim::render::render_blend_halo1::FramebufferBlend;
 use blam_sim::bitmaps::bitmap_images::Image;
-use crate::render::views::render_player_view_halo1::CeLevelView;
+use crate::render::views::render_player_view_halo1::level_view::CeLevelView;
 use crate::render::render_transparents_halo1::CeFedSprites;
 use crate::render::render_transparents_halo1::RunLook;
 use crate::render::render_transparents_halo1::effect_sprite;

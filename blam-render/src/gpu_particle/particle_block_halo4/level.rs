@@ -46,6 +46,7 @@
 //! stage draws one entry); flags whose BSP activates later (a zone switch)
 //! are not started.
 
+use crate::host::RenderLoader as _;
 use crate::gpu_particle::light_volume_gpu_halo4::H4LightVolume as _;
 use std::collections::HashMap;
 use std::path::Path;
@@ -64,7 +65,7 @@ use blam_sim::tag_files::tag_fields::elements;
 use blam_sim::objects::object_markers::MarkerFrame;
 use blam_sim::models::render_model_markers::RenderModelPreviewMarker;
 use blam_sim::effects::effects::marker_name;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
 use crate::gpu_particle::particle_emitter_gpu_halo4::H4Counts;
@@ -108,7 +109,7 @@ pub const FLAG_LOAD_BASE: u64 = 1 << 32;
 /// (`next::effects::systems::level_particle_throttle`). z11_valhalla's
 /// `default_mp_big` entry 0 has scale 1 and `disable particles continue
 /// offscreen`.
-pub fn h4_particle_throttle(reader: &TagReader, scenario: &str) -> ParticleThrottle {
+pub fn h4_particle_throttle(reader: &TagLoader, scenario: &str) -> ParticleThrottle {
     blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(reader, scenario, blam_sim::game::game_rules::halo4_engine_game(reader.source().game()))
 }
 
@@ -125,7 +126,7 @@ type SystemsByEffect = HashMap<String, Result<Vec<Arc<ParticleSystem>>, String>>
 /// Reads flagged effects' systems, each effect's locations and systems
 /// once.
 pub struct FlagEffectReader<'a> {
-    reader: TagReader,
+    reader: TagLoader,
     definitions: &'a Path,
     game: GameId,
     names: HashMap<String, Result<Vec<String>, String>>,
@@ -134,7 +135,7 @@ pub struct FlagEffectReader<'a> {
 
 impl<'a> FlagEffectReader<'a> {
     pub fn new(source: &blam_tags::tag_file_backends::TagSource, definitions: &'a Path, game: GameId) -> Self {
-        Self { reader: TagReader::new(source), definitions, game, names: HashMap::new(), systems: HashMap::new() }
+        Self { reader: crate::host::loader(source), definitions, game, names: HashMap::new(), systems: HashMap::new() }
     }
 
     /// `effect`'s location names (and the attachment's own, no name), once.
@@ -395,7 +396,7 @@ pub fn h4_effects_layer(
     }
 
     // Every set pulses under the scenario's throttle.
-    let throttle = h4_particle_throttle(&TagReader::new(&tag_source), &level.scenario.path);
+    let throttle = h4_particle_throttle(&crate::host::loader(&tag_source), &level.scenario.path);
     // (H3, ODST and Reach levels set theirs where their sets are composed.)
     for set in &mut sets {
         set.set_throttle(throttle);
@@ -543,7 +544,7 @@ mod tests {
             return None;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo4, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo4, &definitions);
         let level = level_load(&provider, "levels\\multi\\z11_valhalla\\z11_valhalla", None, &CreationOptions::default()).expect("z11_valhalla loads");
         let options = Halo4AssemblyOptions { object_lighting: false, decorators: false, light_decorators: false };
         let assembly = halo4_level_assembly_with(&level, &provider, &options);
@@ -756,9 +757,9 @@ mod tests {
         use blam_sim::structures::cluster_partitions::engine_point;
         let Some((assembly, source)) = valhalla() else { return };
         let tag_source = source.tag_source();
-        let throttle = h4_particle_throttle(&TagReader::new(&tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
+        let throttle = h4_particle_throttle(&crate::host::loader(&tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
         assert_eq!(throttle, ParticleThrottle::of(1.0, true), "default_mp_big's entry 0");
-        assert_eq!(h4_particle_throttle(&TagReader::new(&tag_source), "levels\\multi\\no_such_level\\no_such_level"), ParticleThrottle::NONE, "the control: no scenario: the rasterizer globals' `globals\\defaults\\default` entry 0 (scale 1, motion blur off only)");
+        assert_eq!(h4_particle_throttle(&crate::host::loader(&tag_source), "levels\\multi\\no_such_level\\no_such_level"), ParticleThrottle::NONE, "the control: no scenario: the rasterizer globals' `globals\\defaults\\default` entry 0 (scale 1, motion blur off only)");
         let pad = centre_west_pad(&assembly);
         let at = pad.1.position;
         let mut reader = FlagEffectReader::new(&tag_source, &source.definitions_root, GameId::Halo4);
@@ -1154,7 +1155,7 @@ mod tests {
         use blam_sim::structures::cluster_partitions::engine_point;
         let Some((assembly, source)) = valhalla() else { return };
         let tag_source = source.tag_source();
-        let throttle = h4_particle_throttle(&TagReader::new(&tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
+        let throttle = h4_particle_throttle(&crate::host::loader(&tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
         let (index, pad) = launch_pads(&assembly).into_iter().enumerate().find(|(_, flag)| (flag.position[0] - 164.2566).abs() < 1e-3).expect("the south-east launch pad");
         let at = pad.position;
         let eye = [165.56, 90.32, 6.97];
@@ -1194,7 +1195,7 @@ mod tests {
         use blam_sim::structures::cluster_partitions::engine_point;
         let Some((assembly, source)) = valhalla() else { return };
         let tag_source = source.tag_source();
-        let throttle = h4_particle_throttle(&TagReader::new(&tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
+        let throttle = h4_particle_throttle(&crate::host::loader(&tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
         let spawned = spawned_flag_effects(&assembly.effects);
         let (index, falls) = spawned.iter().enumerate().find(|(_, flag)| flag.tag.path.to_ascii_lowercase().ends_with("main_falls")).expect("the falls' flag");
         let top = falls.position;
@@ -1319,7 +1320,7 @@ mod tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo4, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo4, &definitions);
         let level = level_load(&provider, "levels\\multi\\ca_warhouse\\ca_warhouse", None, &CreationOptions::default()).expect("ca_warhouse loads");
         let options = Halo4AssemblyOptions { object_lighting: false, decorators: false, light_decorators: false };
         let assembly = halo4_level_assembly_with(&level, &provider, &options);
@@ -1534,7 +1535,7 @@ mod tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo4, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo4, &definitions);
         let level = level_load(&provider, "levels\\multi\\z05_cliffside\\z05_cliffside", None, &CreationOptions::default()).expect("z05_cliffside loads");
         let lit = halo4_level_assembly_with(&level, &provider, &Halo4AssemblyOptions { object_lighting: true, decorators: false, light_decorators: false });
         assert_eq!(lit.effect_samples.len(), lit.effects.len());

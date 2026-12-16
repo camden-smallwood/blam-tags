@@ -61,7 +61,7 @@ use blam_sim::objects::lights_halo1::level_flare::{CeFlareTag, FlareCamera, Flar
 use blam_sim::objects::lights_halo1::sun_glow::{SunGlowSquare, draws_sun_glow, sun_glow_quad, sun_glow_square};
 use crate::render_methods::render_method_submit_halo1::materials::image_texture;
 use blam_sim::bitmaps::bitmap_images::Image;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
@@ -581,7 +581,7 @@ impl CeSunGlow {
 /// The sun glows of `flares` (every source whose tag draws one) placed into
 /// `scene`: one material, a square mesh and a sixteen-quad mesh, two
 /// instances a sun. `None` (noted) without the `glow` bitmap.
-pub fn ce_place_sun_glow(reader: &TagReader, flares: &Arc<FlareTable>, scene: &mut Scene) -> CeSunGlow {
+pub fn ce_place_sun_glow(reader: &TagLoader, flares: &Arc<FlareTable>, scene: &mut Scene) -> CeSunGlow {
     let mut out = CeSunGlow::default();
     let suns: Vec<usize> = flares.sources.iter().enumerate().filter(|(_, source)| flares.tags.get(source.tag).is_some_and(draws_sun_glow)).map(|(i, _)| i).collect();
     if suns.is_empty() {

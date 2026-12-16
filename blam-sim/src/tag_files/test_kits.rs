@@ -44,25 +44,10 @@ pub fn kit_source_at(root: impl Into<PathBuf>, game: GameId) -> TagSource {
     TagSource::LooseFolder { root: root.into(), game: Some(game), definitions_root: definitions_root() }
 }
 
-/// The simulation's rules for `game` (none of its own for a game without).
-pub fn sim_rules(game: Option<GameId>) -> &'static SimRules {
-    use crate::game::game_rules::{HALO2AMP_SIM_RULES, HALO3_SIM_RULES, HALO4_SIM_RULES, ODST_SIM_RULES, REACH_SIM_RULES};
-    use crate::game::game_rules_halo2::HALO2_SIM_RULES;
-    match game {
-        Some(GameId::Halo2) => &HALO2_SIM_RULES,
-        Some(GameId::Halo3) => &HALO3_SIM_RULES,
-        Some(GameId::Halo3Odst) => &ODST_SIM_RULES,
-        Some(GameId::HaloReach) => &REACH_SIM_RULES,
-        Some(GameId::Halo4) => &HALO4_SIM_RULES,
-        Some(GameId::Halo2Amp) => &HALO2AMP_SIM_RULES,
-        _ => &SimRules::DEFAULT,
-    }
-}
-
 /// A loader reading `source` with Game Shaders on, by its game's simulation
-/// rules ([`sim_rules`]).
+/// rules ([`SimRules::of_game`]).
 pub fn kit_loader(source: &TagSource) -> TagLoader {
-    kit_loader_with(source, sim_rules(source.game()), true)
+    kit_loader_with(source, SimRules::of_game(source.game()), true)
 }
 
 /// A loader reading `source` by `rules`, Game Shaders as `game_shaders` says.

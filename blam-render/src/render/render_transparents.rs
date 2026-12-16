@@ -162,7 +162,6 @@ pub fn structure_transparents(scene: &Scene) -> TransparentCount {
     count
 }
 
-// ---- merged from the other branch (add/add) ----
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -481,7 +480,7 @@ mod tests {
         use crate::render::render_stages::FrameDesc;
         use crate::render::render_stages::StageDesc;
         use crate::render::render_stages::TargetRef;
-        use crate::render::render_plain;
+        use crate::render::render_plain as plain;
         use crate::render::render_visibility::VisibleSet;
         struct Biased(f32);
         impl MaterialPasses for Biased {

@@ -2,6 +2,7 @@
 //! and the pixel and vertex constants it uploads, and a shader resolved over
 //! its template's defaults to the passes and textures the renderer draws.
 
+use crate::host::RenderLoader as _;
 use blam_shade::translate::SamplerBinding;
 use blam_shade::translate::decorator_vertex_shaders_halo2::decorator_vertex_source;
 use blam_shade::translate::translate_halo2::{ConstantBinding, PixelShaderOptions, translate};
@@ -26,7 +27,7 @@ use blam_sim::render_methods::render_method_definitions_halo2::{
     ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, RegisterBank,
 };
 use blam_sim::tag_files::tag_fields::has_flag;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_tags::{TagFile, TagStruct};
 use blam_tags::bitmap::SamplerKind;
 use std::collections::HashMap;
@@ -519,7 +520,7 @@ pub struct H2ResolveCaches {
 /// `gray_50_percent` for `base_map`, `default_detail` at scale 16 for
 /// `detail_map`, as the game does.
 pub fn resolve_h2_shader(
-    reader: &TagReader,
+    reader: &TagLoader,
     shader: &TagFile,
     caches: &mut ResolveCaches,
     // A decorator's: which classification of its vertex shader draws it.
@@ -653,7 +654,7 @@ fn keep_passes(
 /// `rasterizer_visible_section_build_rendered_geometry`): `globals.globals`'
 /// `global shader`, which reads the bump of the shader it replaced.
 fn prepare_h2_camo_passes(
-    reader: &TagReader,
+    reader: &TagLoader,
     bump: Option<String>,
     caches: &mut ResolveCaches,
 ) -> Result<Vec<Dx9DrawPass>, String> {
@@ -722,7 +723,7 @@ struct H2LayerRequest {
 /// frame texture this preview does not draw: both are what the preview
 /// does, not failures.
 fn prepare_h2_passes(
-    reader: &TagReader,
+    reader: &TagLoader,
     source: H2ShaderSource<'_, '_>,
     caches: &mut ResolveCaches,
     request: H2LayerRequest,
@@ -860,7 +861,7 @@ mod keep_passes_tests {
 /// levels the bitmap stores past it ([`h2_stored_mips`]); each read once per
 /// resolve, however many passes bind it.
 pub fn cached_h2_map(
-    reader: &TagReader,
+    reader: &TagLoader,
     caches: &mut ResolveCaches,
     path: &str,
     kind: SamplerKind,

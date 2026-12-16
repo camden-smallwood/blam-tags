@@ -86,7 +86,7 @@ impl ReachShaders {
 
     /// The reader its explicit sources came through, for what a pass binds
     /// from tags (a method's parameter bitmaps: `ReachMaterial`).
-    pub fn reader(&self) -> &blam_sim::tag_files::tag_loader::TagReader {
+    pub fn reader(&self) -> &blam_sim::tag_files::tag_loader::TagLoader {
         self.sources.reader()
     }
 
@@ -138,13 +138,13 @@ mod tests {
     use super::*;
     use blam_sim::tag_files::test_kits::kit_root;
     use blam_sim::tag_files::test_kits::kit_source_at;
-    use blam_sim::tag_files::tag_loader::TagReader;
+    use blam_sim::tag_files::tag_loader::TagLoader;
     use blam_tags::game::GameId;
     use blam_shade::hlsl::naga_check::{block_disagreement, naga_check};
     use blam_tags::render_method::RenderMethod;
     use std::collections::{BTreeMap, BTreeSet};
 
-    fn method(reader: &TagReader, group: u32, path: &str) -> Option<RenderMethod> {
+    fn method(reader: &TagLoader, group: u32, path: &str) -> Option<RenderMethod> {
         let extension = blam_tags::paths::group_tag_to_extension(group)?;
         let tag = reader.load(path, extension, group.to_be_bytes()).ok()?;
         RenderMethod::from_tag(&tag).ok()
@@ -173,7 +173,7 @@ mod tests {
             return;
         };
         let source = kit_source_at(&root, GameId::HaloReach);
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let Ok(scenario) = reader.load("levels\\multi\\20_sword_slayer\\20_sword_slayer", "scenario", *b"scnr") else {
             eprintln!("kit skipped: no levels\\multi\\20_sword_slayer\\20_sword_slayer.scenario");
             return;

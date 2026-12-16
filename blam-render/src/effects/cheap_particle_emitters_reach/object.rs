@@ -134,12 +134,12 @@ impl TextureSource for CheapSource {
 
 /// The cheap particles' one batch.
 pub struct CheapPart {
-    texture: MaterialTexture,
-    interface: Arc<WgpuInterface>,
-    state: PassState,
-    records: Mutex<(StorageData, [f32; 2])>,
-    vertex: ShaderStage,
-    fragment: ShaderStage,
+    pub(crate) texture: MaterialTexture,
+    pub(crate) interface: Arc<WgpuInterface>,
+    pub(crate) state: PassState,
+    pub(crate) records: Mutex<(StorageData, [f32; 2])>,
+    pub(crate) vertex: ShaderStage,
+    pub(crate) fragment: ShaderStage,
 }
 
 /// `CheapGl::draw`'s state: premultiplied, tested at or nearer and not
@@ -150,7 +150,7 @@ pub fn cheap_state() -> PassState {
 }
 
 impl CheapPart {
-    fn new(render: &CheapRenderTexture, library: usize) -> Self {
+    pub(crate) fn new(render: &CheapRenderTexture, library: usize) -> Self {
         let interface = WgpuInterface {
             textures: vec![TextureBinding { name: "render".to_owned(), kind: InterfaceTextureKind::D2Array, binding: texture_binding(0), sampler_slot: 0 }],
             samplers: vec![SamplerBinding { slot: 0, binding: sampler_binding(0) }],

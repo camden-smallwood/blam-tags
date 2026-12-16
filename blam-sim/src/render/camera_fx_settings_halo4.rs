@@ -154,7 +154,7 @@ impl Default for H4ExposureMeter {
 
 impl H4ExposureMeter {
     /// A meter holding `e` (a still view drawn at `e` while settling).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn at(e: f32) -> Self {
         let mut meter = Self::default();
         meter.hold(e);
@@ -240,7 +240,7 @@ impl H4ExposureMeter {
     /// The exposure a still view settles at: `measure(e)` is the exposure
     /// surface of the view drawn at `e`; the same search as [`Self::snap`],
     /// drawn at once. The meter holds the result.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn settle(&mut self, exposure: &Exposure, mut measure: impl FnMut(f32) -> Option<f32>) -> f32 {
         let mut bracket = Bracket::default();
         let mut e = self.exposure;

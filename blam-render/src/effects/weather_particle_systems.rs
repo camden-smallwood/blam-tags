@@ -2,6 +2,7 @@
 //! particle set, started at the camera. The tile and the shelter are the engine's
 //! (`blam_sim::effects::weather_particle_systems`).
 
+use crate::effects::particle_emitter_material::CornerFeed as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use crate::effects::particle_system::ParticleSet;
@@ -146,7 +147,7 @@ mod tests {
         }
         let definitions = blam_tags::test_kits::definitions_root();
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
-        let reader = TagLoader::new(&source);
+        let reader = crate::host::loader(&source);
         let effect = "fx\\scenery_fx\\weather\\snow\\snow_turf\\snow_turf";
         let camera = FlyingCamera { position: RealPoint3d { x: 10.82, y: -2.60, z: 2.64 }, yaw: 1.57, pitch: 0.3, fov_y: 0.0, speed: 1.0 };
         let view = camera.view([1280, 720]);
@@ -273,7 +274,7 @@ mod tests {
         }
         let definitions = blam_tags::test_kits::definitions_root();
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
-        let reader = TagLoader::new(&source);
+        let reader = crate::host::loader(&source);
         let turf = weather_set(&reader, &definitions, GameId::Halo3, "fx\\scenery_fx\\weather\\snow\\snow_turf\\snow_turf", [0.0; 3]).expect("turf's snow reads");
         assert!(!turf.systems().iter().any(|s| s.weather_occluded()), "s3d_turf's snow is not occluded in the game either");
         let effect = "levels\\dlc\\sidewinder\\sky\\snow_sidewinder";
@@ -332,7 +333,7 @@ mod tests {
             selection: None,
         };
         let loaded = load_level(request).expect("snowbound loads");
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
         let assembly = halo3_level_assembly(&loaded.level, &provider);
         let skya = assembly.atmosphere.as_ref().expect("snowbound has an atmosphere").tag.clone();
         let skya = provider.read_tag(&skya.group, &skya.path).expect("the sky reads");
@@ -354,7 +355,7 @@ mod tests {
         println!("snowbound: {} settings with weather, {weathered} clusters weathered, {clear} clear", effects.iter().flatten().count());
         let snow = first.expect("some cluster of snowbound starts its weather");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
-        let reader = TagLoader::new(&source);
+        let reader = crate::host::loader(&source);
         let camera = [0.0, 0.0, 10.0];
         let mut set = weather_set(&reader, &definitions, GameId::Halo3, &snow.effect.path, camera).expect("the snow reads");
         set.advance_still(STILL_TIME);

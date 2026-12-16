@@ -16,7 +16,7 @@ use crate::render_methods::render_method_submit_halo1::Dx9VertexStage;
 use blam_sim::bitmaps::bitmap_images::Image;
 use crate::render_methods::render_method_submit_halo1::PASS_GLSL_VERSION;
 use blam_tags::bitmap::SamplerKind;
-use crate::render_methods::render_method_submit_halo1::TagReader;
+use crate::render_methods::render_method_submit_halo1::TagLoader;
 use blam_sim::tag_files::tag_fields::has_flag;
 use blam_shade::translate::translate_halo1::translate_fx;
 use blam_sim::tag_files::tag_fields as fields;
@@ -38,7 +38,7 @@ pub struct CeCamoSettings {
 /// there is none, for the footer: without it Active Camo draws the plain
 /// model.
 pub fn read_ce_camo_settings(
-    reader: &TagReader,
+    reader: &TagLoader,
 ) -> Result<CeCamoSettings, String> {
     let directory = shader_directory(reader)
         .ok_or_else(|| "the shader source is read from an editing kit's folder".to_owned())?;

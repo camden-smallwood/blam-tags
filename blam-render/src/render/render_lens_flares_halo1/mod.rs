@@ -90,16 +90,16 @@ use blam_sim::objects::lights_halo1::level_flare::{
 };
 use crate::render_methods::render_method_submit_halo1::materials::image_texture;
 use crate::render_methods::render_method_submit_halo1::materials::solid;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
 use crate::render::render_lens_flares::flare_taps_wgsl;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::render_lens_flares::OcclusionPatch;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::render_lens_flares::project;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::render_lens_flares::flare_taps;
 use crate::sky_atm::atmosphere_fog_reach::screen_quad_layout;
 use crate::rasterizer::rasterizer_states::BlendKey;
@@ -431,7 +431,7 @@ impl CeFlares {
 /// The flares of `assembly` and of the objects' `lights` placed into
 /// `scene`: one material and one mesh (a quad a reflection) per flare tag,
 /// one instance per source.
-pub fn ce_place_flares(reader: &TagReader, assembly: &Halo1LevelAssembly, lights: Vec<CeLightFlare>, scene: &mut Scene) -> CeFlares {
+pub fn ce_place_flares(reader: &TagLoader, assembly: &Halo1LevelAssembly, lights: Vec<CeLightFlare>, scene: &mut Scene) -> CeFlares {
     let mut out = CeFlares::default();
     let mut tags: Vec<CeFlareTag> = Vec::new();
     let mut by_path: std::collections::HashMap<String, Option<usize>> = std::collections::HashMap::new();
@@ -556,6 +556,8 @@ mod tests {
     use crate::render::render_lens_flares_halo1::*;
     use blam_sim::objects::lights_halo1::level_flare::{CeCoronaRotation, CeFlareReflection, CeOcclusionOffset};
     use blam_sim::render::render_view::{DepthConvention, look_along, reversed_infinite_projection};
+    use blam_sim::math::color_math::RgbInterpolation;
+    use blam_sim::tag_files::tag_options_halo1::PeriodicFunction;
 
     fn view(forward: [f32; 3]) -> View {
         View {

@@ -122,7 +122,12 @@ fn every_stage_source_has_a_main_and_goes_through_the_shader_dump() {
         assert!(source.contains("void main"), "{stage:?} has no main");
         record_source(&source);
     }
-    for (name, pass) in crate::render::render_lightmap_shadows::shadow_passes() {
+    // The shadow passes every lit material draws: dx9's own, then Halo 2's
+    // gel mask and Halo 3's shadow apply (Baboon's `load::games::shadow_passes`).
+    let mut shadow_passes = crate::render::render_lightmap_shadows_dx9::dx9_shadow_passes().to_vec();
+    shadow_passes.push(crate::render::render_lights_halo2::gel_mask_pass());
+    shadow_passes.push(crate::render::render_lightmap_shadows::shadow_apply_pass());
+    for (name, pass) in shadow_passes {
         assert!(pass.fragment.contains("void main"), "{name:?} has no main");
         record_source(&pass.fragment);
     }

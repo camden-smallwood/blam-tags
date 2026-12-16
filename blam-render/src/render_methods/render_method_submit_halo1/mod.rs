@@ -10,7 +10,7 @@
 use blam_sim::math::random_math::high16_times_inverse_65535;
 #[allow(unused_imports)]
 use blam_sim::math::random_math::lcg_step;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 
 use blam_sim::tag_files::tag_fields::argb;
 use blam_sim::tag_files::tag_fields::has_flag;

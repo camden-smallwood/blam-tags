@@ -142,7 +142,7 @@ pub const SHADOW_SIDE: u32 = 264;
 /// `object_shadow_visible`'s 1.2 on a biped's reach ([`shadow_reach`]).
 pub const BOX_DIAMETERS: f32 = 1.2;
 
-fn normalize(v: [f32; 3]) -> Option<[f32; 3]> {
+pub fn normalize(v: [f32; 3]) -> Option<[f32; 3]> {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     (l > 1e-6).then(|| v.map(|c| c / l))
 }

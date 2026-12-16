@@ -215,7 +215,7 @@ pub const PATHFINDING_BLOCKED_COLOUR: [u8; 4] = [255, 96, 96, 220];
 pub const PATHFINDING_LINK_COLOUR: [u8; 4] = [255, 255, 255, 220];
 
 /// A point as an array.
-fn structure_structure_point(p: blam_tags::math::RealPoint3d) -> [f32; 3] {
+fn structure_point(p: blam_tags::math::RealPoint3d) -> [f32; 3] {
     [p.x, p.y, p.z]
 }
 

@@ -87,7 +87,7 @@ use blam_sim::render_methods::render_method_types::Gen3Value;
 use crate::render::lighting_interface_halo4::h4_frame_value;
 use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path;
-use blam_sim::tag_files::tag_loader::TagLoader as TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader as TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::constant_texture;
@@ -554,7 +554,7 @@ impl MaterialPasses for H4ObjectImposterMaterial {
 /// vertex stage's path (so a gate can name the file).
 pub fn h4_object_imposter_pass(shaders: &mut H4Shaders, source: &TagSource, technique: &str) -> Result<(PassRef, Arc<WgpuInterface>, Vec<ShaderStage>, String), String> {
     let layout = object_imposter_layout_for(ObjectImposterPacking::of(source.game()))?;
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let vertex_path = h4_explicit_path(&reader, OBJECT_IMPOSTER_EXPLICIT, ExplicitStage::Vertex)?;
     let pixel_path = h4_explicit_path(&reader, OBJECT_IMPOSTER_EXPLICIT, ExplicitStage::Pixel)?;
     let (stages, vertex, fragment, interface) =
@@ -716,7 +716,7 @@ pub fn h4_object_imposters_layer(
 ) -> (H4ObjectImposters, H4ObjectImpostersBuilt) {
     let mut built = H4ObjectImpostersBuilt::default();
     let mut out = H4ObjectImposters::default();
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let packing = ObjectImposterPacking::of(source.game());
     let layout = match object_imposter_layout_for(packing) {
         Ok(layout) => Some(layout),

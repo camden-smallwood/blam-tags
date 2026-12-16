@@ -62,7 +62,7 @@ use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_stages::TargetRef;
 use blam_shade::dxbc::{Library, Role};
-use blam_tags::tag_source::TagSource;
+use blam_tags::tag_file_backends::TagSource;
 
 /// Target 19 (`target_active_camo`, the patchy layers) in the level frame's
 /// target list: after the water reflection's 8.

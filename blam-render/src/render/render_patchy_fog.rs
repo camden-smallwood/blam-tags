@@ -207,7 +207,7 @@ pub struct PatchyFogState {
     pub vertical: [f32; 100],
     /// The last frame's eye, forward and up (`m_last_eye_position`,
     /// `m_last_forward`, `m_last_up`); `None` before the first frame.
-    last: Option<([f32; 3], [f32; 3], [f32; 3])>,
+    pub(crate) last: Option<([f32; 3], [f32; 3], [f32; 3])>,
 }
 
 impl Default for PatchyFogState {

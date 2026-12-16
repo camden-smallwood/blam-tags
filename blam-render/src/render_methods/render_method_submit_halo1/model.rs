@@ -36,7 +36,7 @@ use blam_sim::bitmaps::bitmap_images::Image;
 use crate::render_methods::render_method_submit_halo1::PASS_GLSL_VERSION;
 use blam_sim::render::pass_animation_dx9::PassAnimation;
 use blam_tags::bitmap::SamplerKind;
-use crate::render_methods::render_method_submit_halo1::TagReader;
+use crate::render_methods::render_method_submit_halo1::TagLoader;
 use blam_shade::translate::translate_halo1::TranslatedFxShader;
 use blam_shade::translate::translate_halo1::translate_fx;
 use blam_sim::tag_files::tag_fields as fields;
@@ -48,7 +48,7 @@ pub type CeModelCommon = Arc<TranslatedFxShader>;
 
 /// `model_common.h` from the kit's `shaders\fx` folder, under the kit root,
 /// or why it can't be.
-pub fn read_common(reader: &TagReader) -> Result<CeModelCommon, String> {
+pub fn read_common(reader: &TagLoader) -> Result<CeModelCommon, String> {
     let directory = shader_directory(reader)
         .ok_or_else(|| "the shader source is read from an editing kit's folder".to_owned())?;
     let read = |name: &str| read_shader_source(&directory, name);
@@ -235,7 +235,7 @@ pub fn layer_extension(group: [u8; 4]) -> Option<&'static str> {
 /// The passes of a `shader_model` or `shader_environment`, empty for any other
 /// group and where the kit has no shaders, which keeps the slots drawing.
 pub fn ce_model_passes(
-    reader: &TagReader,
+    reader: &TagLoader,
     root: TagStruct<'_>,
     group: [u8; 4],
     flags: &ShaderFlags<'_>,

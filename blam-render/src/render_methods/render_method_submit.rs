@@ -42,6 +42,7 @@
 //! ([`Halo3Material::set_object`]); a level draw takes the view, the
 //! instance's placement and its probe ([`Halo3Material::set_lights`]).
 
+use crate::host::RenderLoader as _;
 use std::sync::Arc;
 
 use crate::render::render_scene::Scene;
@@ -495,8 +496,6 @@ pub fn compile_object_passes(reader: &TagLoader, preview: &LoadedRenderModel) ->
     passes.reach_light_passes = crate::render::render_lights_reach::read_reach_light_passes(reader, preview);
     passes
 }
-
-// ---- merged from the other branch (add/add) ----
 
 use crate::rasterizer::rasterizer_textures::StoredBlocksTexture as _;
 use std::collections::HashMap;
@@ -3335,7 +3334,6 @@ use crate::rasterizer::rasterizer_shader_definitions::compile_passes;
 use blam_sim::render::render_blend::RenderMethodDefinitionBlend;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use blam_sim::render_methods::material_resolve::binding::Values;
-use blam_sim::tag_files::tag_loader::TagReader;
 use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
 use blam_sim::render_methods::render_method_query::gen3_extern_bitmap;
 use blam_sim::render_methods::render_method_query::gen3_extern_change_color;
@@ -3363,7 +3361,7 @@ pub const POSTPROCESS_SINGLE_PASS: i32 = 1 << 0;
 pub const LIT_ENTRIES: [&str; 3] = ["static_sh", "static_per_vertex", "default"];
 
 pub fn prepare_gen3_material(
-    reader: &TagReader,
+    reader: &TagLoader,
     values: &Values<'_>,
     caches: &mut ResolveCaches,
 ) -> Result<Gen3Material, String> {
@@ -3394,7 +3392,7 @@ pub fn prepare_gen3_material(
     if takes_shield_impact(
         compiled.blend,
         compiled.decal,
-        reader.rules().sim.render_method_dialect == RenderMethodDialect::Halo3,
+        reader.render_rules().sim.render_method_dialect == RenderMethodDialect::Halo3,
     ) {
         material.shield = gen3_shield(reader, caches);
     }
@@ -3412,7 +3410,7 @@ pub fn prepare_gen3_material(
     for pass in &passes {
         bind_pass_values(values, pass, &mut material);
         bind_pass_textures(reader, values, pass, &mut material);
-        if reader.rules().gen3.environment_maps {
+        if reader.render_rules().gen3.environment_maps {
             default_environment_maps(reader, pass, &mut material);
         }
     }
@@ -3426,7 +3424,7 @@ pub fn prepare_gen3_material(
 /// a volume), which a sampler of the kit's sources declares alike. With
 /// `environment_maps` (Reach), the rasterizer's two dynamic cube maps too,
 /// which [`default_environment_maps`] binds by name.
-pub fn parameter_pass(reader: &TagReader, values: &Values<'_>) -> Gen3Pass {
+pub fn parameter_pass(reader: &TagLoader, values: &Values<'_>) -> Gen3Pass {
     use blam_shade::hlsl::parse::{Scalar, Type};
     let mut uniforms = Vec::new();
     let mut textures = Vec::new();
@@ -3452,7 +3450,7 @@ pub fn parameter_pass(reader: &TagReader, values: &Values<'_>) -> Gen3Pass {
             uniforms.push((xform, Type::Vector(Scalar::Float, 4)));
         }
     }
-    if reader.rules().gen3.environment_maps {
+    if reader.render_rules().gen3.environment_maps {
         for name in ["GlobalTexture_dynamic_environment_map_0", "GlobalTexture_dynamic_environment_map_1"] {
             textures.push((name.to_owned(), ParsedTextureKind::Cube));
         }
@@ -3462,7 +3460,7 @@ pub fn parameter_pass(reader: &TagReader, values: &Values<'_>) -> Gen3Pass {
 
 /// The shape of the bitmap a user texture `uniform` binds: a cube map, a
 /// volume, else flat.
-pub fn bitmap_shape(reader: &TagReader, values: &Values<'_>, uniform: &str) -> ParsedTextureKind {
+pub fn bitmap_shape(reader: &TagLoader, values: &Values<'_>, uniform: &str) -> ParsedTextureKind {
     let Some((path, index, _)) = parameter_bitmap(values, uniform) else { return ParsedTextureKind::Flat };
     let Ok(tag) = reader.load(&path, "bitmap", *b"bitm") else { return ParsedTextureKind::Flat };
     let images = elements(tag.root(), "bitmaps*");
@@ -3513,8 +3511,8 @@ pub fn material_passes(material: &Gen3Material) -> Vec<Arc<Gen3Pass>> {
 }
 
 /// Which clock the material's animated parameters run by.
-pub fn animation_clock(reader: &TagReader, screen: bool) -> Gen3Clock {
-    let rules = reader.rules().gen3;
+pub fn animation_clock(reader: &TagLoader, screen: bool) -> Gen3Clock {
+    let rules = reader.render_rules().gen3;
     if screen {
         rules.screen_clock
     } else {
@@ -3610,7 +3608,7 @@ pub fn bind_pass_values(values: &Values<'_>, pass: &Gen3Pass, material: &mut Gen
 /// The bitmaps `pass`'s user textures bind, each once, with an animated one's
 /// frames.
 pub fn bind_pass_textures(
-    reader: &TagReader,
+    reader: &TagLoader,
     values: &Values<'_>,
     pass: &Gen3Pass,
     material: &mut Gen3Material,
@@ -3628,7 +3626,7 @@ pub fn bind_pass_textures(
         // each postprocess texture a mode (Reach tool 0x1411623C0) and the
         // submit sets it before binding the bitmap or the extern
         // (haloreach.dll 0x1802637F4).
-        if reader.rules().sim.render_method_dialect == RenderMethodDialect::Reach
+        if reader.render_rules().sim.render_method_dialect == RenderMethodDialect::Reach
             && let Some(name) = uniform.strip_prefix("UserParameterTexture_")
         {
             let bound = parameter_bitmap(values, uniform).map(|(path, _, _)| path).unwrap_or_default();
@@ -3650,7 +3648,7 @@ pub fn bind_pass_textures(
 /// `global_shader_options`' default bitmap), or an extern's bitmap. `None`
 /// for any other name, or a parameter that binds no bitmap.
 pub fn parameter_texture(
-    reader: &TagReader,
+    reader: &TagLoader,
     values: &Values<'_>,
     uniform: &str,
     kind: ParsedTextureKind,
@@ -3694,7 +3692,7 @@ pub fn parameter_texture(
 /// 0x20, else 10 (bias −0.5); the submit (haloreach.dll 0x1802637F4) moves
 /// a self-illum bitmap's (usage 5) by the window height
 /// ([`LodBias::at`](blam_sim::bitmaps::bitmap_images::LodBias::at)).
-pub fn reach_lod_bias(reader: &TagReader, method: &RenderMethod, name: &str, bitmap: &str) -> blam_sim::bitmaps::bitmap_images::LodBias {
+pub fn reach_lod_bias(reader: &TagLoader, method: &RenderMethod, name: &str, bitmap: &str) -> blam_sim::bitmaps::bitmap_images::LodBias {
     let own = method.parameters.iter().find(|parameter| parameter.parameter_name == name && !parameter.bitmap_path.is_empty());
     reach_lod_bias_with(reader, own.map(|parameter| (parameter.bitmap_flags, parameter.bitmap_sharpen_mode)), bitmap)
 }
@@ -3728,7 +3726,7 @@ pub fn parameter_bitmap(values: &Values<'_>, uniform: &str) -> Option<(String, i
 /// `method`'s resolved parameter values, as [`prepare_gen3_material`]'s
 /// resolve gives them (its definition's options and
 /// `global_shader_options` defaults over the method's own).
-pub fn resolved_method(reader: &TagReader, method: &RenderMethod) -> Option<blam_tags::render_method::ResolvedRenderMethod> {
+pub fn resolved_method(reader: &TagLoader, method: &RenderMethod) -> Option<blam_tags::render_method::ResolvedRenderMethod> {
     let definition = reader.render_method_definition(&method.definition_path)?;
     Some(blam_tags::render_method::ResolvedRenderMethod::resolve(method, &definition, |path| {
         reader.render_method_option(path).map(|option| (*option).clone())
@@ -3740,7 +3738,7 @@ pub fn resolved_method(reader: &TagReader, method: &RenderMethod) -> Option<blam
 /// preview's images cannot hold (a 2D array), which the caller binds by
 /// path.
 pub fn parameter_bitmaps(
-    reader: &TagReader,
+    reader: &TagLoader,
     method: &RenderMethod,
     uniforms: &[String],
 ) -> Vec<(String, String, i16, Option<Sampler>)> {
@@ -3776,7 +3774,7 @@ pub enum ParameterBinding {
 /// definition does not read.
 #[cfg(test)]
 pub fn parameter_binding(
-    reader: &TagReader,
+    reader: &TagLoader,
     method: &RenderMethod,
     uniform: &str,
 ) -> Option<ParameterBinding> {
@@ -3805,7 +3803,7 @@ pub fn parameter_binding(
 /// over its definition, `global_shader_options` included. Names that are
 /// not user textures, or that bind no bitmap, are left out.
 pub fn parameter_textures(
-    reader: &TagReader,
+    reader: &TagLoader,
     method: &RenderMethod,
     uniforms: &[(String, ParsedTextureKind)],
     animations: &[Gen3Animation],
@@ -3858,7 +3856,7 @@ mod reach_lod_bias_tests {
     #[test]
     fn reach_textures_take_mode_10_unless_the_shader_sharpens_them() {
         let Some(source) = blam_sim::tag_files::test_kits::kit_source(blam_tags::game::GameId::HaloReach) else { return };
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let path = "objects\\cinematics\\headset\\shaders\\headset";
         let tag = reader.load(path, "shader", *b"rmsh").expect("the headset shader reads");
         let method = RenderMethod::from_tag(&tag).expect("a render method");
@@ -3893,7 +3891,7 @@ pub use blam_sim::render_methods::render_method_types::{
 /// level, `render_method_submit_dynamic_cubemap` (MCC `sub_140817F70`) binds
 /// `rasterizer_globals`' default bitmap 2 to both, clamped, trilinear.
 pub fn default_environment_maps(
-    reader: &TagReader,
+    reader: &TagLoader,
     pass: &Gen3Pass,
     material: &mut Gen3Material,
 ) {
@@ -3935,7 +3933,7 @@ use blam_sim::render_methods::render_method_types::Gen3Shield;
 /// The global settings a model that names none of its own uses (the wgpu
 /// draw translates `shield_impact.hlsl` itself).
 pub fn gen3_shield(
-    reader: &TagReader,
+    reader: &TagLoader,
     caches: &mut ResolveCaches,
 ) -> Option<Arc<Gen3Shield>> {
     caches
@@ -3953,7 +3951,6 @@ pub fn gen3_shield(
 
 use blam_tags::render_method::dialect::Gen3Dialect;
 use blam_sim::render_methods::render_method_types::{Gen3MaterialDialect, Gen3MaterialExtension, Gen3Values};
-#[cfg(test)]
 
 /// A shader's passes and everything they read.
 #[derive(Debug)]
@@ -4050,6 +4047,7 @@ impl Gen3Material {
 
 #[cfg(test)]
 mod scene_tests {
+    use super::Gen3Material;
     use blam_sim::render::render_blend::*;
     use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
     use blam_shade::hlsl::parse::TextureKind;

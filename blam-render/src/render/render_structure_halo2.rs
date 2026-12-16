@@ -70,6 +70,7 @@
 //! (recorded per constant component, [`H2LevelPass::object_externs`];
 //! 2-h2-placed §2.1).
 
+use crate::host::RenderLoader;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use blam_sim::geometry::geometry_definitions::LevelMesh;
@@ -112,7 +113,7 @@ use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render::HEADER_BYTES;
-use blam_tags::tag_source::TagSource;
+use blam_tags::tag_file_backends::TagSource;
 use std::fmt::Write as _;
 use blam_tags::{TagFile, TagStruct};
 use blam_sim::render_methods::render_method_definitions_halo2::Dx9ParameterValue;
@@ -125,7 +126,7 @@ use blam_sim::render::render_layers_dx9::Dx9Layer;
 use crate::render_methods::render_method_submit_dx9::PASS_GLSL_VERSION;
 use blam_sim::render::pass_animation_dx9::animation_function;
 use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::bitmaps::bitmap_images::decode_image;
 use blam_tags::bitmap::SamplerKind;
@@ -1204,7 +1205,7 @@ void main() {
 
 /// Resolves level shaders, each (path, use, mode) once.
 pub struct H2LevelResolver {
-    reader: TagReader,
+    reader: TagLoader,
     /// Each pass map and its stored levels (`h2_stored_mips`), by path and shape.
     images: HashMap<(String, SamplerKind), Option<H2Map>>,
     shaders: HashMap<(String, H2LevelUse, H2LightmapMode), Arc<H2LevelShader>>,
@@ -1213,8 +1214,8 @@ pub struct H2LevelResolver {
 }
 
 impl H2LevelResolver {
-    pub fn new(source: &blam_tags::tag_source::TagSource) -> Self {
-        Self { reader: TagReader::new(source), images: HashMap::new(), shaders: HashMap::new(), shadow_layers: HashMap::new() }
+    pub fn new(source: &blam_tags::tag_file_backends::TagSource) -> Self {
+        Self { reader: crate::host::loader(source), images: HashMap::new(), shaders: HashMap::new(), shadow_layers: HashMap::new() }
     }
 
     /// `path`'s (a `shader` tag) shadow layers ([`H2ShadowLayers`]); none for
@@ -1249,7 +1250,7 @@ impl H2LevelResolver {
     }
 
     /// The reader, for a model load sharing its reads.
-    pub fn reader(&self) -> &TagReader {
+    pub fn reader(&self) -> &TagLoader {
         &self.reader
     }
 
@@ -1564,14 +1565,20 @@ pub fn world_lightmap_stage(vertex_shader: &str) -> Option<(Dx9VertexStage, Stri
 /// mask over the surface's own texture coordinates (`c172`, `c18`). The
 /// stage links turned in its bank (`shaders::level_pass_stages`). `None`
 /// for any other vertex shader, or when the kit's cannot be read.
-pub fn water_pool_static_stage(reader: &TagReader, vertex_shader: &str) -> Option<(Dx9VertexStage, Arc<str>)> {
+pub fn water_pool_static_stage(reader: &TagLoader, vertex_shader: &str) -> Option<(Dx9VertexStage, Arc<str>)> {
     use blam_shade::translate::decorator_vertex_shaders_halo2::decorator_vertex_source;
     use blam_sim::decorators::decorators_halo2::DecoratorSlot;
     let leaf = vertex_shader.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
     if !matches!(leaf.trim_end_matches(".vertex_shader"), "water_pool" | "water_pool_static") {
         return None;
     }
-    decorator_vertex_source(reader, vertex_shader, DecoratorSlot::World).ok().map(|source| (Dx9VertexStage::Water, source))
+    let slot = DecoratorSlot::World;
+    reader
+        .load(vertex_shader, "vertex_shader", *b"vrtx")
+        .map_err(|error| format!("{vertex_shader}: {error}"))
+        .and_then(|tag| decorator_vertex_source(&tag, vertex_shader, slot.classification(), &slot))
+        .ok()
+        .map(|source| (Dx9VertexStage::Water, source))
 }
 
 /// A PRT pass's level stage (F16 H2-MAT): the GL preview's `prt` /

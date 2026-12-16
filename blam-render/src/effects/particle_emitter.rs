@@ -959,7 +959,7 @@ mod tests {
         const SIZE: [u32; 2] = [800, 600];
         let fit = 300.0;
         for (clip_offset, scale) in [([0.0, 0.0], 1.0), ([0.0, 0.0], 3.5), ([0.1, -0.05], 1.7)] {
-            let camera = ModelGpuCamera {
+            let camera = OrbitProjection {
                 center: [1.0, -2.0, 0.5],
                 scale,
                 yaw: 0.6,
@@ -1015,7 +1015,7 @@ mod tests {
         use blam_sim::effects::particles::screen_lean;
         const SIZE: [u32; 2] = [1000, 760];
         let fit = 300.0;
-        let camera = ModelGpuCamera {
+        let camera = OrbitProjection {
             center: [1.0, -2.0, 0.5],
             scale: 1.7,
             yaw: 0.6,

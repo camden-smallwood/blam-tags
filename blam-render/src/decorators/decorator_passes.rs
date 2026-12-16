@@ -8,6 +8,7 @@
 //! their `hlsl_include` tags, Halo 4's from the source its
 //! `material_shader` carries.
 
+use crate::host::RenderLoader as _;
 use blam_sim::render::render_blend::Gen3Blend;
 use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3MaterialDialect;
@@ -56,7 +57,7 @@ pub fn resolve_decorator_material(
 
 /// The bitmap at `path` as the base map and the map that cuts it out (the
 /// engine's [`decorator_cutout`](blam_sim::decorators::decorator_placement::decorator_cutout)).
-fn cutout(reader: &TagLoader, path: &str, caches: &mut ResolveCaches) -> ResolvedMaterial {
+pub(crate) fn cutout(reader: &TagLoader, path: &str, caches: &mut ResolveCaches) -> ResolvedMaterial {
     blam_sim::decorators::decorator_placement::decorator_cutout(reader, path, &mut caches.bitmaps).into()
 }
 
@@ -145,7 +146,7 @@ const HALO_4_DECORATORS: &str = "shaders\\material_shaders\\explicit_shaders\\de
 /// carries: `_default`'s `decorator` pass, its uniforms and textures (no
 /// text; the wgpu decorator draws translate their own).
 fn halo_4_pass(reader: &TagLoader, file: &str) -> Result<Arc<Gen3Pass>, String> {
-    let source = H4ShaderSource::read(reader, &format!("{HALO_4_DECORATORS}\\{file}"))?;
+    let source = H4ShaderSource::read(&crate::host::LoaderSources(reader), &format!("{HALO_4_DECORATORS}\\{file}"))?;
     let program = source.program(&H4_DEFINES)?;
     let vertex = reflect_pass(&program, "_default", "decorator", Stage::Vertex)?;
     let pixel = reflect_pass(&program, "_default", "decorator", Stage::Pixel)?;

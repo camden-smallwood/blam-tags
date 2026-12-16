@@ -1360,19 +1360,19 @@ mod tests {
     #[test]
     fn foliage_casts_through_its_own_alpha_tested_shadow_generate() {
         use blam_sim::models::models::RenderModelMaterial;
-        use blam_sim::tag_files::tag_loader::TagReader;
+        use blam_sim::tag_files::tag_loader::TagLoader;
         use crate::render::render_lightmap_shadows::SHADOW_GENERATE;
         use blam_tags::game::GameId;
         let Some(source) = blam_sim::tag_files::test_kits::kit_source(GameId::Halo4) else {
             eprintln!("no Halo 4 kit, skipped");
             return;
         };
-        let reader = TagReader::with_game_shaders(&source, true);
-        let mut caches = crate::rasterizer::rasterizer_shader_definitions::resolve_caches(&source);
+        let reader = crate::host::loader_for(&source, true);
+        let mut caches = crate::host::resolve_caches(&source);
         let mut shaders = H4Shaders::new(&source);
         let mut build = |path: &str| -> H4Material {
             let wanted = RenderModelMaterial { shader_path: path.to_owned(), shader_group: u32::from_be_bytes(*b"mat "), ..Default::default() };
-            let resolved = blam_sim::render_methods::material_resolve::resolve::resolve_model_textures_with(&reader, &mut caches, &[wanted]).remove(0);
+            let resolved = crate::host::host().resolve_model_textures(&reader, &mut caches, &[wanted]).remove(0);
             let gen3 = resolved.gen3.unwrap_or_else(|| panic!("{path}: {:?}", resolved.description.error));
             let tag = reader.load(path, "material", *b"mat ").expect("the material reads");
             let shader = blam_tags::material::Material::from_tag(&tag).shader;

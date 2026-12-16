@@ -802,7 +802,7 @@ pub fn hologram_stages(base: u32, scissor: [u32; 4]) -> Vec<StageDesc> {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests_screen {
     use super::*;
 
     fn wgsl_of(stage: &ShaderStage) -> &str {
@@ -962,7 +962,7 @@ mod tests {
             eprintln!("the_hologram_screen_passes_validate_and_name_their_targets: kit skipped (no Halo 4 kit)");
             return;
         };
-        let reader = blam_sim::tag_files::tag_loader::TagLoader::new(&source);
+        let reader = crate::host::loader(&source);
         let mut shaders = H4Shaders::new(&source);
         let mut checked = 0;
         for (index, label, wanted) in [(POSTPROCESS_HOLOGRAM, "combine", vec!["ps_surface_sampler_texture", "ps_bloom_sampler_texture"]), (HOLOGRAM_COMPOSITE, "composite", vec!["source_samplerTexture"])] {

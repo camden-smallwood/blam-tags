@@ -551,11 +551,11 @@ pub fn halo3_decorators(
 //   preview holds it.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
-use blam_sim::decorators::decorator_bake::{BspDecorators, DecoratorBakeInputs, DecoratorGroup, DecoratorGroups, DecoratorSetDefinition, DecoratorSetInput};
+use blam_sim::decorators::decorator_bake::DecoratorSetDefinition;
 use blam_tags::math::{RealPoint2d, RealPoint3d, RealVector3d};
-use blam_tags::render_model::{DecoratorSubpartGeometry, RenderVertex};
+use blam_tags::render_model::RenderVertex;
 
 
 use crate::render::views::render_player_view::BitmapSource;
@@ -576,7 +576,7 @@ use blam_sim::decorators::decorator_bake::baked_light;
 use crate::decorators::decorator_instances::pack;
 use blam_sim::decorators::decorator_bake::placement_light;
 use crate::render::render::ModelGpuFrame;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::scenario::wind_halo4::WindRule;
@@ -920,7 +920,7 @@ pub fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> R
     let shader = set.shader.ok_or("its render shader is an option this build does not know")?;
     let render_shader = render_shader_index(shader).ok_or_else(|| format!("{} is no Halo 3 decorator shader", shader.name()))?;
     let path = frame.preview.materials.first().map(|material| material.shader_path.clone()).unwrap_or_default();
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let tag = reader.load(&path, "decorator_set", *b"dctr").map_err(|error| format!("{path}: {error}"))?;
     let texture = tag.root().read_tag_ref_path("texture").map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
     let shown = shown_types(set, frame);
@@ -934,7 +934,7 @@ pub fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> R
         let game = frame.preview.game.unwrap_or(GameId::Halo3);
         let definitions = match source {
             TagSource::LooseFolder { definitions_root, .. } => definitions_root.clone(),
-            _ => blam_tags::test_kits::definitions_root(),
+            _ => crate::host::host().definitions_root(),
         };
         let provider = blam_sim::tag_files::BackendTags::new(std::sync::Arc::new(source.clone()), game, &definitions);
         let mut texture = |path: &str| materials.bitmap(path, bilinear);

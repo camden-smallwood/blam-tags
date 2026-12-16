@@ -3,8 +3,8 @@
 //! techniques reflect to. Its entry points, blend and sampler options are
 //! the engine's (`blam_sim::render_methods::material_halo4`).
 
-use blam_sim::tag_files::tag_loader::PreviewLoader;
-use blam_sim::tag_files::tag_loader::TagReader;
+use crate::host::RenderLoader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
 use blam_shade::hlsl::parse::Program;
 use blam_shade::hlsl::emit::Stage;
@@ -49,7 +49,7 @@ pub struct LazyProgram {
 impl LazyProgram {
     /// The parsed effect.
     pub(crate) fn get(&self) -> Result<Arc<Program>, String> {
-        self.parsed.get_or_init(|| blam_shade::shader_compiler::material_shader_halo4::h4_parsed(&TagReader::new(&self.source), &self.path)).clone()
+        self.parsed.get_or_init(|| blam_shade::shader_compiler::material_shader_halo4::h4_parsed(&crate::host::LoaderSources(crate::host::loader(&self.source)), &self.path)).clone()
     }
 
     /// `make`'s translation from this effect, kept on disk between runs

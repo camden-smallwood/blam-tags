@@ -53,7 +53,6 @@ use crate::rasterizer::rasterizer_states::DepthBiasKey;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
-#[cfg(test)]
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
@@ -2177,7 +2176,7 @@ mod tests_shadows {
         let gpu = crate::harness::device::gpu().expect("a windowless adapter");
         let targets = crate::rasterizer::rasterizer_render_targets::SceneTargets::new(gpu, view.size);
         let mut caches = ResourceCaches::new(gpu, Budget::UNLIMITED);
-        let visible = crate::render::render_visibility(scene, view, None);
+        let visible = crate::render::render_visibility::cull(scene, view, None);
         for _ in 0..16 {
             let shot = crate::harness::shot::shoot_into(gpu, &targets, |encoder| {
                 crate::render::render::run_frame(gpu, frame, scene, &visible, &mut caches, view, encoder, &targets)
@@ -2605,7 +2604,7 @@ mod tests_shadows {
 
     /// Object materials from a kit, as the level's object builder makes them.
     struct KitObjects {
-        reader: blam_sim::tag_files::tag_loader::TagReader,
+        reader: blam_sim::tag_files::tag_loader::TagLoader,
         caches: crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
         shaders: crate::rasterizer::rasterizer_shader_definitions::Halo3Shaders,
     }
@@ -2613,8 +2612,8 @@ mod tests_shadows {
     impl KitObjects {
         fn new(source: &blam_tags::tag_file_backends::TagSource) -> Self {
             Self {
-                reader: blam_sim::tag_files::tag_loader::TagReader::new(source),
-                caches: blam_sim::render_methods::material_resolve::resolve::resolve_caches(source),
+                reader: crate::host::loader(source),
+                caches: crate::host::resolve_caches(source),
                 shaders: crate::rasterizer::rasterizer_shader_definitions::Halo3Shaders::new(source),
             }
         }
@@ -2628,7 +2627,7 @@ mod tests_shadows {
             use blam_sim::render::render_view::DepthConvention;
             use crate::render_methods::render_method_submit::Halo3Material;
             let wanted = RenderModelMaterial { shader_path: path.to_owned(), shader_group: u32::from_be_bytes(group), ..Default::default() };
-            let resolved = blam_sim::render_methods::material_resolve::resolve::resolve_model_textures_with(&self.reader, &mut self.caches, &[wanted]).remove(0);
+            let resolved = crate::host::host().resolve_model_textures(&self.reader, &mut self.caches, &[wanted]).remove(0);
             let gen3 = resolved.gen3.unwrap_or_else(|| panic!("{path}: {:?}", resolved.description.error));
             let tag = self.reader.load(path, extension, group).unwrap_or_else(|e| panic!("{path}: {e}"));
             let method = blam_tags::render_method::RenderMethod::from_tag(&tag).unwrap_or_else(|e| panic!("{path}: {e:?}"));

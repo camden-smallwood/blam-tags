@@ -6,7 +6,7 @@ use crate::render_methods::render_method_submit::ResolvedMaterial;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use blam_sim::bitmaps::bitmap_texels::TextureImage;
 use blam_sim::render_methods::material_resolve::slots::TextureSlot;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_tags::TagFile;
 use super::shader::{
     ENTRY_ALBEDO, ENTRY_DEFAULT, ENTRY_SINGLE_PASS_SINGLE_PROBE, ENTRY_STATIC_PROBE, H4Shader,
@@ -52,7 +52,7 @@ pub struct H4ResolveCaches {
 /// One of `rasterizer_globals`' explicit shaders that is a `material`, baked
 /// as any material is, its one pass (`screen`) over the picture.
 fn screen_material(
-    reader: &TagReader,
+    reader: &TagLoader,
     path: &str,
     caches: &mut ResolveCaches,
 ) -> Result<H4ScreenMaterial, String> {
@@ -116,7 +116,7 @@ fn screen_material(
 /// `rasterizer_globals`' explicit shaders 22 ("postprocess hologram") and 24
 /// ("hologram composite"), whose pixel shaders are `material`s, read once.
 fn hologram_post(
-    reader: &TagReader,
+    reader: &TagLoader,
     caches: &mut ResolveCaches,
 ) -> Result<Arc<H4HologramPost>, Arc<str>> {
     const POSTPROCESS_HOLOGRAM: usize = 22;
@@ -253,12 +253,12 @@ pub(crate) fn bake_material(
 }
 
 /// The baked material's `color_map`, which the plain shaded preview shows.
-fn color_map(reader: &TagReader, baked: &BakedMaterial, caches: &mut ResolveCaches) -> Option<TextureImage> {
+fn color_map(reader: &TagLoader, baked: &BakedMaterial, caches: &mut ResolveCaches) -> Option<TextureImage> {
     blam_sim::render_methods::material_halo4::color_map(reader, baked, &mut caches.bitmaps)
 }
 
 pub fn resolve_h4_material(
-    reader: &TagReader,
+    reader: &TagLoader,
     tag: &TagFile,
     caches: &mut ResolveCaches,
 ) -> ResolvedMaterial {
@@ -267,7 +267,7 @@ pub fn resolve_h4_material(
         return ResolvedMaterial::failed("the material names no material shader");
     }
     // Without Game Shaders only the colour map draws: no effect to parse and
-    // no pass to translate (see `TagReader::game_shaders`).
+    // no pass to translate (see `TagLoader::game_shaders`).
     if !reader.game_shaders() {
         let shader = match reader.load(&material.shader, "material_shader", *b"mats") {
             Ok(tag) => MaterialShader::from_tag(&tag),
@@ -481,7 +481,7 @@ pub fn resolve_h4_material(
 /// `0x1408A0010`). `lit` names `wanted` alone and has no sources: nothing
 /// draws it.
 pub fn resolve_h4_water_material(
-    reader: &TagReader,
+    reader: &TagLoader,
     tag: &TagFile,
     caches: &mut ResolveCaches,
     wanted: Vec<(String, TextureKind)>,

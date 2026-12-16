@@ -99,9 +99,9 @@ use crate::render::render_plain_object::grid_stage;
 use crate::render::render_plain_object::helper_stages;
 use crate::render::render_plain_object::plain_object_frame;
 use crate::render::render_plain_object::plain_object_scene;
-use crate::render::render::ModelRenderMode;
+use crate::render::render::RenderMode;
 use blam_tags::game::GameId;
-use blam_tags::tag_source::TagSource;
+use blam_tags::tag_file_backends::TagSource;
 
 use crate::render::views::render_object_view::FramePass;
 use crate::render::views::render_object_view::FramePassCx;
@@ -153,7 +153,7 @@ pub struct ObjectSceneKey {
     pub visible: Vec<usize>,
     pub overlay: Vec<usize>,
     pub highlight: Vec<usize>,
-    pub render_mode: ModelRenderMode,
+    pub render_mode: RenderMode,
     /// Game Shaders, default lights, PRT, camo, self shadow, bloom,
     /// backfaces, grid, light follows camera, and whether a source was given.
     pub flags: [bool; 10],

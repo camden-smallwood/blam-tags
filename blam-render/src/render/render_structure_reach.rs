@@ -51,7 +51,7 @@ use crate::render_methods::render_method_submit_reach::decal_entries;
 use crate::render_methods::render_method_submit_reach::handedness_w;
 use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
 use blam_sim::models::models::RenderModelMaterial;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::cache::texture_cache::OwnedTexture;
 use crate::cache::texture_cache::TextureKey;
 use crate::cache::texture_cache::TextureSource;
@@ -460,8 +460,8 @@ impl ReachStructureBuilder {
     /// `shaders` translate.
     pub fn finish(mut self, shaders: &mut ReachShaders, bindings: &[BspBindings], sky_lights: &[(u8, u32)]) -> (Vec<StructureMaterial>, StructureBuildStats) {
         let requests = std::mem::take(&mut self.requests);
-        let reader = TagReader::with_game_shaders(&self.source, true);
-        let mut caches = blam_sim::render_methods::material_resolve::resolve::resolve_caches(&self.source);
+        let reader = crate::host::loader_for(&self.source, true);
+        let mut caches = crate::host::resolve_caches(&self.source);
         let mut methods: HashMap<String, Option<Arc<Method>>> = HashMap::new();
         let mut level_bindings: HashMap<(u8, ReachPartLighting), Arc<ReachLevelBindings>> = HashMap::new();
         let mut out = Vec::with_capacity(requests.len());
@@ -528,7 +528,7 @@ impl ReachStructureBuilder {
     /// the key [`Self::finish`] keeps them under.
     fn resolve_methods(
         &self,
-        reader: &TagReader,
+        reader: &TagLoader,
         caches: &mut crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
         requests: &[(StructureKey, Option<TagRef>, [f32; 4])],
     ) -> HashMap<String, Result<Arc<Method>, String>> {
@@ -578,13 +578,13 @@ impl ReachStructureBuilder {
                 }
             }
         }
-        blam_shade::shader_compiler::shader_prewarm_gen3::prewarm_passes(&self.source, &passes);
+        crate::rasterizer::rasterizer_shader_definitions_gen3::prewarm_passes(&self.source, &passes);
     }
 
-    fn method(&self, reader: &TagReader, caches: &mut crate::rasterizer::rasterizer_shader_definitions::ResolveCaches, reference: &TagRef) -> Result<Method, String> {
+    fn method(&self, reader: &TagLoader, caches: &mut crate::rasterizer::rasterizer_shader_definitions::ResolveCaches, reference: &TagRef) -> Result<Method, String> {
         let group = self.names.group_tag_for(&reference.group).ok_or_else(|| format!("{}: unknown group {}", reference.path, reference.group))?;
         let preview = RenderModelMaterial { shader_path: reference.path.clone(), shader_group: group, ..Default::default() };
-        let resolved = blam_sim::render_methods::material_resolve::resolve::resolve_model_textures_with(reader, caches, std::slice::from_ref(&preview));
+        let resolved = crate::host::host().resolve_model_textures(reader, caches, std::slice::from_ref(&preview));
         let gen3 = resolved.first().and_then(|r| r.gen3.clone()).ok_or_else(|| format!("{}: no gen3 material", reference.path))?;
         let method = blam_sim::tag_files::tag_loader::reach_read_method(reader, &reference.path, &reference.group, group)?;
         let dynamic = blam_sim::tag_files::tag_loader::reach_dynamic_cubemaps(reader, &method);
@@ -754,7 +754,7 @@ mod tests {
         let lut = material.parameter_texture("UserParameterTexture_g_direction_lut").expect("the LUT is a parameter texture");
         let blam_sim::bitmaps::bitmap_images::Image::Flat(image) = &*lut.image else { panic!("a flat LUT") };
         assert_eq!((image.width, image.height), (92, 1));
-        let tag = blam_sim::tag_files::tag_loader::TagReader::new(&source).load("rasterizer\\direction_lut_1002", "bitmap", *b"bitm").unwrap();
+        let tag = crate::host::loader(&source).load("rasterizer\\direction_lut_1002", "bitmap", *b"bitm").unwrap();
         let expected = blam_sim::scenario::scenario_lightmap_reach::direction_lut_read(&tag).unwrap()[16];
         // The decode biases each signed word's high byte by 128.
         let channel = |c: usize| (f32::from(image.rgba[16 * 4 + c]) - 128.0) / 127.0;
@@ -771,7 +771,7 @@ mod tests {
     /// `render_methods/render_method_submit.cpp` 1917-1945: an extern is
     /// filled at draw time by `set_dynamic_extern_texture`; a `NONE`
     /// reference with no extern binds nothing).
-    fn game_leaves_unbound(reader: &blam_sim::tag_files::tag_loader::TagReader, method: &blam_tags::render_method::RenderMethod, uniform: &str) -> Option<&'static str> {
+    fn game_leaves_unbound(reader: &blam_sim::tag_files::tag_loader::TagLoader, method: &blam_tags::render_method::RenderMethod, uniform: &str) -> Option<&'static str> {
         use crate::render_methods::render_method_submit::ParameterBinding;
         use crate::render_methods::render_method_submit::parameter_binding;
         // `shadow_generate.fx`: a dynamic light entry declares it
@@ -797,12 +797,12 @@ mod tests {
         use blam_sim::tag_files::tag_fields::object_block;
         use blam_sim::tag_files::test_kits::kit_root;
         use blam_sim::tag_files::test_kits::kit_source_at;
-        use blam_sim::tag_files::tag_loader::TagReader;
+        use blam_sim::tag_files::tag_loader::TagLoader;
         use blam_tags::game::GameId;
         use blam_shade::interface::{TextureOrigin, texture_binding_name};
         let root = kit_root(GameId::HaloReach)?;
         let source = kit_source_at(&root, GameId::HaloReach);
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let Ok(scenario) = reader.load(level, "scenario", *b"scnr") else {
             eprintln!("kit skipped: no {level}.scenario");
             return None;
@@ -865,10 +865,10 @@ mod tests {
                 materials.push((label, game, method));
             }
         }
-        let mut caches = blam_sim::render_methods::material_resolve::resolve::resolve_caches(&source);
+        let mut caches = crate::host::resolve_caches(&source);
         for (group, extension, path) in &objects {
             let preview = blam_sim::models::models::RenderModelMaterial { shader_path: path.clone(), shader_group: *group, ..Default::default() };
-            let resolved = blam_sim::render_methods::material_resolve::resolve::resolve_model_textures_with(&reader, &mut caches, std::slice::from_ref(&preview));
+            let resolved = crate::host::host().resolve_model_textures(&reader, &mut caches, std::slice::from_ref(&preview));
             let Some(gen3) = resolved.first().and_then(|r| r.gen3.clone()) else { continue };
             let Ok(read) = blam_sim::tag_files::tag_loader::reach_read_method(&reader, path, extension, *group) else { continue };
             let Ok(made) = crate::render_methods::render_method_submit_reach::ReachMaterial::new(&mut shaders, &read, gen3, blam_sim::render::render_view::DepthConvention::Direct, false) else { continue };
@@ -943,18 +943,18 @@ mod tests {
     fn a_halogram_reads_no_opacity_texture_and_glass_still_does() {
         use blam_sim::tag_files::test_kits::kit_root;
         use blam_sim::tag_files::test_kits::kit_source_at;
-        use blam_sim::tag_files::tag_loader::TagReader;
+        use blam_sim::tag_files::tag_loader::TagLoader;
         use blam_tags::game::GameId;
         let Some(root) = kit_root(GameId::HaloReach) else { return };
         let source = kit_source_at(&root, GameId::HaloReach);
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&source);
-        let mut caches = blam_sim::render_methods::material_resolve::resolve::resolve_caches(&source);
+        let mut caches = crate::host::resolve_caches(&source);
         let mut build = |path: &str, group: &[u8; 4]| {
             let group = u32::from_be_bytes(*group);
             let extension = blam_tags::paths::group_tag_to_extension(group).expect("a render method group");
             let preview = blam_sim::models::models::RenderModelMaterial { shader_path: path.to_owned(), shader_group: group, ..Default::default() };
-            let resolved = blam_sim::render_methods::material_resolve::resolve::resolve_model_textures_with(&reader, &mut caches, std::slice::from_ref(&preview));
+            let resolved = crate::host::host().resolve_model_textures(&reader, &mut caches, std::slice::from_ref(&preview));
             let gen3 = resolved.first().and_then(|r| r.gen3.clone()).unwrap_or_else(|| panic!("{path}: no gen3 material"));
             let method = blam_sim::tag_files::tag_loader::reach_read_method(&reader, path, extension, group).unwrap();
             crate::render_methods::render_method_submit_reach::ReachMaterial::new(&mut shaders, &method, gen3, blam_sim::render::render_view::DepthConvention::Direct, false).unwrap()

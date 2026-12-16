@@ -74,7 +74,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::render::render_objects_static_lighting_halo4::{Halo4ObjectLight, ShadowType, halo4_shadow_type};
-use blam_sim::render::render_lightmap_shadows_halo4::{FADE, SHADOW_SIDE, VSM, caster_view, knockout, shadow_direction, shadow_reach};
+use blam_sim::render::render_lightmap_shadows_halo4::{FADE, SHADOW_SIDE, VSM, caster_view, knockout, shadow_direction, shadow_reach, normalize};
 
 use crate::render_methods::render_method_submit::NORMAL_TARGET;
 use crate::render::views::render_player_view_halo4::SHADOW_MASK_TARGET;

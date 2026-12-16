@@ -144,6 +144,23 @@ impl LoadRules {
 /// to textures.
 pub const HALO3_LOAD_RULES: LoadRules = LoadRules { unit_weapons: true, textures: true, ..LoadRules::DEFAULT };
 
+impl SimRules {
+    /// `game`'s rules (none of its own for Halo CE, Campaign Evolved, a game
+    /// the source does not name, or one without).
+    pub fn of_game(game: Option<blam_tags::game::GameId>) -> &'static SimRules {
+        use blam_tags::game::GameId;
+        match game {
+            Some(GameId::Halo2) => &crate::game::game_rules_halo2::HALO2_SIM_RULES,
+            Some(GameId::Halo3) => &HALO3_SIM_RULES,
+            Some(GameId::Halo3Odst) => &ODST_SIM_RULES,
+            Some(GameId::HaloReach) => &REACH_SIM_RULES,
+            Some(GameId::Halo4) => &HALO4_SIM_RULES,
+            Some(GameId::Halo2Amp) => &HALO2AMP_SIM_RULES,
+            _ => &SimRules::DEFAULT,
+        }
+    }
+}
+
 /// Halo 3's simulation, which ODST's starts from.
 pub const HALO3_SIM_RULES: SimRules = SimRules {
     particles: ParticleRules {

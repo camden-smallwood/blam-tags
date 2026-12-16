@@ -42,7 +42,7 @@ use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::constant_texture;
@@ -172,7 +172,7 @@ impl H4PatchyPass {
     /// `technique` (`albedo`: pass 1; `_default`: pass 2) of explicit 56 for
     /// `entry`, the noise bitmap `noise`, the buffers at `buffers`.
     pub fn new(shaders: &mut H4Shaders, source: &blam_tags::tag_file_backends::TagSource, entry: EntryName, technique: &str, noise: MaterialTexture, buffers: [TargetRef; 2]) -> Result<Self, String> {
-        let reader = TagReader::new(source);
+        let reader = crate::host::loader(source);
         let vertex_path = h4_explicit_path(&reader, PATCHY_FOG_EXPLICIT, ExplicitStage::Vertex)?;
         let pixel_path = h4_explicit_path(&reader, PATCHY_FOG_EXPLICIT, ExplicitStage::Pixel)?;
         let (stages, vertex, fragment, interface) =
@@ -567,12 +567,12 @@ mod tests {
         use blam_sim::math::bounds::Aabb;
         use blam_sim::math::bounds::IDENTITY_TRANSFORM;
         use blam_sim::visibility::visibility_collection::FadeRange;
-        use crate::render::render_scene::Instance;
+        use crate::render::render_instance::Instance;
         use crate::render::render_instance::InstanceLighting;
-        use crate::render::render_scene::MaterialEntry;
+        use crate::render_methods::render_method_submit::MaterialEntry;
         use crate::render_methods::render_method_submit::MaterialId;
         use crate::render::render_mesh::MeshDesc;
-        use crate::render::render_scene::MeshEntry;
+        use crate::render::render_mesh::MeshEntry;
         use crate::render::render_mesh::MeshId;
         use crate::render::render_mesh::MeshPart;
         use crate::render::render_mesh::PartKind;
@@ -734,11 +734,11 @@ mod tests {
         use crate::cache::{Budget, ResourceCaches};
         use crate::rasterizer::{Gpu, SceneTargets, TextureKind, read_back_rgba8};
         use blam_sim::visibility::visibility_collection::FadeRange;
-        use crate::render::render_scene::Instance;
+        use crate::render::render_instance::Instance;
         use crate::render::render_instance::InstanceLighting;
-        use crate::render::render_scene::MaterialEntry;
+        use crate::render_methods::render_method_submit::MaterialEntry;
         use crate::render_methods::render_method_submit::MaterialId;
-        use crate::render::render_scene::MeshEntry;
+        use crate::render::render_mesh::MeshEntry;
         use crate::render::render_mesh::MeshId;
         use crate::render::render_instance::PickId;
         use crate::render::render_scene::Scene;

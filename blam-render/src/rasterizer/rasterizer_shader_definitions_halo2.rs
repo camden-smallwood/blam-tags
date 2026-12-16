@@ -211,9 +211,22 @@ pub fn turn_bank_clip(bank: &mut [[f32; 4]]) {
     }
 }
 
+/// Both stages through naga as wgpu takes them.
+#[cfg(any(test, feature = "test-support"))]
+pub fn validate_h2_stages(stages: &H2Stages) -> Result<(), String> {
+    use blam_shade::hlsl::emit::Stage;
+    use blam_shade::hlsl::naga_check::naga_check;
+    for (stage, kind) in [(&stages.vertex, Stage::Vertex), (&stages.fragment, Stage::Pixel)] {
+        let StageSource::Glsl { source, .. } = &stage.source else { return Err("not GLSL".to_owned()) };
+        naga_check(source, kind).map_err(|why| format!("{kind:?}: {why}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::validate_h2_stages as validate;
     use blam_shade::link_dx9::BLOCK_OPENING;
 
 
@@ -279,7 +292,7 @@ mod tests {
         use blam_shade::translate::decorator_vertex_shaders_halo2::decorator_vertex_source;
         use blam_sim::decorators::decorators_halo2::DecoratorSlot;
         use blam_sim::tag_files::test_kits::kit_source;
-        use blam_sim::tag_files::tag_loader::TagReader;
+        use blam_sim::tag_files::tag_loader::TagLoader;
         use blam_tags::game::GameId;
         use blam_shade::hlsl::emit::Stage;
         use blam_shade::hlsl::naga_check::naga_check;
@@ -287,7 +300,7 @@ mod tests {
             eprintln!("kit_decorator_stages_link_translated: kit skipped (no Halo 2 kit)");
             return;
         };
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let mut linked = 0;
         for slot in [DecoratorSlot::World, DecoratorSlot::Rigid, DecoratorSlot::ScreenFacing, DecoratorSlot::AxisRotating] {
             let path = "rasterizer\\vertex_shaders_dx9\\decorator";
@@ -401,70 +414,5 @@ mod tests {
         assert!(caster.contains(BABOON_SHADOW_CLIP_HELD) && caster.matches("gl_Position.y = -gl_Position.y;").count() == 1);
     }
 
-    /// The fix-up: under `GlFixup` near (z = -w) lands on 1 and far on 0; a
 
-    #[test]
-    fn kit_object_passes_link_and_validate_in_naga() {
-        use crate::render::views::object_view_halo2::H2FrameOptions;
-        use crate::render::views::object_view_halo2::h2_object_layers;
-        use blam_sim::tag_files::test_kits::kit_source;
-        use blam_tags::game::GameId;
-        let Some(source) = kit_source(GameId::Halo2) else {
-            eprintln!("kit_object_passes_link_and_validate_in_naga: kit skipped (no Halo 2 kit)");
-            return;
-        };
-        let (mut linked, mut refused, mut failures) = (0usize, 0usize, Vec::new());
-        let mut seen = std::collections::HashSet::new();
-        // The layers the object frame draws (both lighting looks).
-        use blam_sim::render::render_layers_dx9::Dx9Layer;
-        let mut layers: Vec<_> = h2_object_layers(H2FrameOptions { default_lights: true, prt: false, self_shadow: false }).into_iter().map(|(layer, _)| layer).collect();
-        // The object path's lightmap, and SW-H2b's: PRT, the self shadow, the
-        // gel lights and the bloom layers.
-        layers.extend([
-            Dx9Layer::ObjectLightmap,
-            Dx9Layer::Prt,
-            Dx9Layer::ShadowCaster,
-            Dx9Layer::ShadowMask,
-            Dx9Layer::GelMask,
-            Dx9Layer::LightGel,
-            Dx9Layer::LightFrustum,
-            Dx9Layer::Bloom,
-            Dx9Layer::HologramBloom,
-        ]);
-        for (model, kind) in crate::render::views::object_view_halo2::GATE_OBJECTS {
-            let frame = crate::render::views::object_view_halo2::tests::kit_frame(&source, model, kind);
-            for material in frame.textures.as_ref().unwrap().iter() {
-                for &layer in &layers {
-                    for pass in &material.dx9_layers[layer as usize] {
-                        if !seen.insert((pass.stage, pass.fragment.key())) {
-                            continue;
-                        }
-                        if refused_stage(pass.stage).is_some() || pass.vertex_source.is_some() {
-                            refused += 1;
-                            continue;
-                        }
-                        match pass_stages(pass).and_then(|stages| validate(&stages)) {
-                            Ok(()) => linked += 1,
-                            Err(why) => failures.push(format!("{model} {layer:?} {:?}: {why}", pass.stage)),
-                        }
-                    }
-                }
-            }
-        }
-        eprintln!("NOTE halo 2 object passes: {linked} linked and valid, {refused} refused, {} failed", failures.len());
-        assert!(linked > 0, "no pass linked");
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    /// Both stages through naga as wgpu takes them, and every writer a wgpu
-
-    pub(crate) fn validate(stages: &H2Stages) -> Result<(), String> {
-        use blam_shade::hlsl::emit::Stage;
-        use blam_shade::hlsl::naga_check::naga_check;
-        for (stage, kind) in [(&stages.vertex, Stage::Vertex), (&stages.fragment, Stage::Pixel)] {
-            let StageSource::Glsl { source, .. } = &stage.source else { return Err("not GLSL".to_owned()) };
-            naga_check(source, kind).map_err(|why| format!("{kind:?}: {why}"))?;
-        }
-        Ok(())
-    }
 }

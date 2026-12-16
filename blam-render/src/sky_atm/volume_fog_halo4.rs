@@ -80,7 +80,7 @@ use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::constant_texture;
@@ -96,7 +96,7 @@ use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
-use crate::render::render_scene::Instance;
+use crate::render::render_instance::Instance;
 use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
@@ -271,7 +271,7 @@ struct ExplicitPass {
 }
 
 fn explicit_pass(shaders: &mut H4Shaders, source: &blam_tags::tag_file_backends::TagSource, technique: &str) -> Result<ExplicitPass, String> {
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let vertex_path = h4_explicit_path(&reader, VOLUME_FOG_EXPLICIT, ExplicitStage::Vertex)?;
     let pixel_path = h4_explicit_path(&reader, VOLUME_FOG_EXPLICIT, ExplicitStage::Pixel)?;
     let group = |name: &str| u32::from(name.contains("depth"));

@@ -45,7 +45,7 @@ use crate::render_methods::render_method_submit::MaterialId;
 use crate::render::render_scene::Scene;
 use blam_sim::effects::particles::ParticleCorner;
 use blam_sim::bitmaps::bitmap_group_halo1::CeSecondaryDraw;
-use crate::render::views::render_player_view_halo1::CeLevelView;
+use crate::render::views::render_player_view_halo1::level_view::CeLevelView;
 use crate::render::render_transparents_halo1::CeFedSprites;
 use crate::render::render_transparents_halo1::CeObjectSprite;
 use crate::render::render_transparents_halo1::RunLook;
@@ -144,7 +144,7 @@ const PROBE_MOMENTS: [f32; 3] = [1.0, 3.0, 6.0];
 
 /// What a sphere behind the eye covers on screen, for
 /// `render_frustum_sphere_diameter_in_pixels`: drawn, at its own size.
-const BEHIND_EYE: f32 = 1.0e6;
+pub(crate) const BEHIND_EYE: f32 = 1.0e6;
 
 /// A build_sprite strip's corners (left bottom, right bottom, right top,
 /// left top: `sprite_vertices`' 00, 01, 11, 10) as two triangles, each
@@ -158,7 +158,7 @@ const STRIP_UNITS: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.
 /// how many pixels across a sphere of `radius` at `center` (world space)
 /// covers in `view`, `right` its right axis, `half_width` half the
 /// viewport's width. Behind the eye: [`BEHIND_EYE`].
-fn screen_diameter(view: &View, center: [f32; 3], right: [f32; 3], radius: f32, half_width: f32) -> f32 {
+pub(crate) fn screen_diameter(view: &View, center: [f32; 3], right: [f32; 3], radius: f32, half_width: f32) -> f32 {
     let middle = view.clip(center);
     let side = view.clip(std::array::from_fn(|k| center[k] + right[k] * radius));
     if middle[3] <= 1.0e-6 || side[3] <= 1.0e-6 {
@@ -211,7 +211,7 @@ pub fn ce_fog_region(assembly: &Halo1LevelAssembly, cluster: ClusterReference, p
 }
 
 /// A BSP's fog region's fog, through its fog palette entry.
-fn ce_region_fog<'a>(assembly: &'a Halo1LevelAssembly, bsp: &Halo1BspAssembly, region: u16) -> Option<&'a blam_sim::render::render_fog_halo1::FogDefinition> {
+pub(crate) fn ce_region_fog<'a>(assembly: &'a Halo1LevelAssembly, bsp: &Halo1BspAssembly, region: u16) -> Option<&'a blam_sim::render::render_fog_halo1::FogDefinition> {
     let palette = bsp.fog_regions.get(usize::from(region))?.fog_palette?;
     assembly.fogs.get(bsp.fog_palette.get(usize::from(palette)).copied().flatten()?)
 }
@@ -446,11 +446,11 @@ pub struct CePartKey {
 /// [`CePartKey::group`]'s first field: which of `ce_groups`' sources.
 const GROUP_EFFECT_SYSTEM: u8 = 0;
 
-const GROUP_SYSTEM: u8 = 1;
+pub(crate) const GROUP_SYSTEM: u8 = 1;
 
 const GROUP_CONTRAIL: u8 = 2;
 
-const GROUP_PARTICLE: u8 = 3;
+pub(crate) const GROUP_PARTICLE: u8 = 3;
 
 /// One Halo CE sprite in the world, and what it draws with.
 pub struct CeQuad {
@@ -482,28 +482,28 @@ pub struct CeScenerySet {
     pub object: Option<u32>,
     /// The object's space to the world.
     pub transform: [f32; 12],
-    preview: Arc<LoadedRenderModel>,
+    pub(crate) preview: Arc<LoadedRenderModel>,
     /// Every effect its effects can run, by `def_key`.
-    defs: HashMap<usize, Arc<CeEffectDef>>,
+    pub(crate) defs: HashMap<usize, Arc<CeEffectDef>>,
     pub effects: CeParticleField,
-    systems: CeParticleSystemField,
+    pub(crate) systems: CeParticleSystemField,
     /// Its contrails (`contrail_new` on its markers, `contrails_update`).
-    contrails: blam_sim::effects::contrails_halo1::CeContrailField,
+    pub(crate) contrails: blam_sim::effects::contrails_halo1::CeContrailField,
     /// What lights what its effects make (a level's structure).
-    light: Option<CeParticleLight>,
+    pub(crate) light: Option<CeParticleLight>,
     /// What its particles land on (a level's structure).
-    surface: Option<Arc<dyn blam_sim::effects::particles::ParticleSurface>>,
+    pub(crate) surface: Option<Arc<dyn blam_sim::effects::particles::ParticleSurface>>,
     /// The level's water.
-    water: Option<blam_sim::effects::effects_halo1::CeWater>,
+    pub(crate) water: Option<blam_sim::effects::effects_halo1::CeWater>,
     /// What makes its effects' decals on the level's structure.
-    decal_maker: Option<blam_sim::effects::effects_halo1::CeDecalMaker>,
-    ground: f32,
-    load: u64,
-    time: f32,
+    pub(crate) decal_maker: Option<blam_sim::effects::effects_halo1::CeDecalMaker>,
+    pub(crate) ground: f32,
+    pub(crate) load: u64,
+    pub(crate) time: f32,
 }
 
 impl CeScenerySet {
-    fn new(name: String, preview: Arc<LoadedRenderModel>, transform: [f32; 12], ground: f32, load: u64) -> Self {
+    pub(crate) fn new(name: String, preview: Arc<LoadedRenderModel>, transform: [f32; 12], ground: f32, load: u64) -> Self {
         let defs = reachable_defs(&preview.ce.effects).into_iter().map(|def| (def_key(&def), def)).collect();
         Self { name, object: None, transform, preview, defs, effects: CeParticleField::default(), systems: CeParticleSystemField::default(), contrails: Default::default(), light: None, surface: None, water: None, decal_maker: None, ground, load, time: 0.0 }
     }
@@ -521,7 +521,7 @@ impl CeScenerySet {
     }
 
     /// Its simulations take its light and surface.
-    fn lit_and_landed(&mut self) {
+    pub(crate) fn lit_and_landed(&mut self) {
         self.effects.set_light(self.light.clone());
         self.effects.set_surface(self.surface.clone());
         self.systems.set_surface(self.surface.clone());
@@ -631,25 +631,25 @@ impl CeScenerySet {
 
 /// The sets' corners for the views they are drawn from, by part.
 pub struct CeSceneryFeed {
-    state: Mutex<CeFeedState>,
+    pub(crate) state: Mutex<CeFeedState>,
 }
 
 #[allow(clippy::type_complexity, reason = "a one-off type, spelled where it is used")]
-struct CeFeedState {
-    sets: Vec<CeScenerySet>,
+pub(crate) struct CeFeedState {
+    pub(crate) sets: Vec<CeScenerySet>,
     /// (set, key) → part index.
-    parts: HashMap<(usize, CePartKey), usize>,
-    view: Option<View>,
-    data: Vec<StorageData>,
+    pub(crate) parts: HashMap<(usize, CePartKey), usize>,
+    pub(crate) view: Option<View>,
+    pub(crate) data: Vec<StorageData>,
     /// Per (set, group), the mean of its sprites' strip corners in `view`
     /// (`build_sprites_end`'s centroid), for every part of the group.
-    centroids: HashMap<(usize, (u8, usize, usize, usize)), [f32; 3]>,
+    pub(crate) centroids: HashMap<(usize, (u8, usize, usize, usize)), [f32; 3]>,
     /// The level's view fog, where the layer stands in a level.
-    fog: Option<Arc<CeLevelView>>,
+    pub(crate) fog: Option<Arc<CeLevelView>>,
     /// The sets' effect lights on the level clock ([`ce_effect_lights`]).
-    lights: Vec<CeLightSlot>,
+    pub(crate) lights: Vec<CeLightSlot>,
     /// The sets' effect decals on the level clock ([`CeLiveDecals`]).
-    decals: Option<Arc<CeLiveDecals>>,
+    pub(crate) decals: Option<Arc<CeLiveDecals>>,
 }
 
 impl CeSceneryFeed {

@@ -324,6 +324,13 @@ impl LoadedObject {
     pub fn new(render_model_path: String, model: LoadedRenderModel, variants: Vec<ModelVariant>) -> Self {
         Self { render_model_path, model: std::sync::Arc::new(model), variants, ..Self::default() }
     }
+
+    /// The variant shown first: the object's `default variant` by name, else
+    /// one called `default`, else the first; none without variants.
+    pub fn default_variant_index(&self) -> Option<usize> {
+        let named = |name: &str| self.variants.iter().position(|v| v.name.eq_ignore_ascii_case(name));
+        self.default_variant.as_deref().and_then(named).or_else(|| named("default")).or((!self.variants.is_empty()).then_some(0))
+    }
 }
 
 // Reading a model's variants and instance groups off its tags.

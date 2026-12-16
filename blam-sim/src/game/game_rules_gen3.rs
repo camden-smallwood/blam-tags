@@ -31,3 +31,23 @@ impl Gen3Rules {
         environment_maps: false,
     };
 }
+
+impl Gen3Rules {
+    /// `game`'s: ODST's clocks, Reach's clocks, single-pass entries, shadow
+    /// generate pass and environment maps; Halo 3's for every other game.
+    pub const fn of_game(game: Option<blam_tags::game::GameId>) -> Self {
+        use crate::render::parameter_animation_gen3::Gen3Clock;
+        use blam_tags::game::GameId;
+        match game {
+            Some(GameId::Halo3Odst) => Self { clock: Gen3Clock::ScaledIndexShift, screen_clock: Gen3Clock::ScaledIndexScreen, ..Self::DEFAULT },
+            Some(GameId::HaloReach) => Self {
+                clock: Gen3Clock::PeriodicIndexShift,
+                screen_clock: Gen3Clock::PeriodicIndexShift,
+                single_pass_entries: true,
+                shadow_generate: true,
+                environment_maps: true,
+            },
+            _ => Self::DEFAULT,
+        }
+    }
+}

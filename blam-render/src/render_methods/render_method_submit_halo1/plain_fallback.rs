@@ -10,7 +10,7 @@ use std::sync::Arc;
 use blam_sim::tag_files::tag_fields::elements;
 use blam_sim::tag_files::tag_fields::ref_path;
 use blam_sim::bitmaps::bitmap_images::Image;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::PassState;
 use crate::rasterizer::ShaderId;
@@ -47,7 +47,7 @@ pub const SHADER_GROUPS: [(&str, [u8; 4]); 9] = [
 /// The map a plain fallback of `shader` (of group `tag`) shows: its `base
 /// map` (an environment, a model, water), `diffuse map` (glass), `map` (a
 /// meter), or its first `maps` element's (generic, chicago).
-pub fn fallback_map(reader: &TagReader, tag: [u8; 4], shader: &str) -> Option<String> {
+pub fn fallback_map(reader: &TagLoader, tag: [u8; 4], shader: &str) -> Option<String> {
     let (group, _) = SHADER_GROUPS.iter().find(|(_, group)| *group == tag)?;
     let tag = reader.load(shader, group, tag).ok()?;
     let root = tag.root();

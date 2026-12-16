@@ -43,7 +43,7 @@ pub fn reach_gel_load(source: &blam_tags::tag_file_backends::TagSource, scenario
     let root = scenario.root();
     let mut out = ReachGel { scale: 1.0, ..ReachGel::default() };
     let Some(skies) = root.field("skies").and_then(|f| f.as_block()) else { return Arc::new(out) };
-    let reader = blam_sim::tag_files::tag_loader::TagReader::new(source);
+    let reader = crate::host::loader(source);
     for (k, sky) in skies.iter().enumerate() {
         if k == 0 {
             out.scale = sky.read_real("cloud scale").unwrap_or(0.0);

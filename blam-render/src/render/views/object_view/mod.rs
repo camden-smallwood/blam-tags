@@ -70,7 +70,7 @@ use blam_sim::objects::damage_reach::gen3_bound_sphere;
 use blam_sim::objects::damage_reach::gen3_shield_quantities;
 use blam_sim::objects::damage_reach::gen3_shield_showing;
 use blam_sim::objects::damage_reach::object_shield_of;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
@@ -391,7 +391,7 @@ pub fn skinned_vertices(vertices: &[RenderModelVertex], spare: usize) -> Result<
 }
 
 /// `material`'s render method, read from the kit.
-fn read_method(reader: &TagReader, material: &RenderModelMaterial) -> Result<RenderMethod, String> {
+fn read_method(reader: &TagLoader, material: &RenderModelMaterial) -> Result<RenderMethod, String> {
     let extension = blam_tags::paths::group_tag_to_extension(material.shader_group)
         .ok_or_else(|| format!("no extension for group {:08x}", material.shader_group))?;
     let tag = reader.load(&material.shader_path, extension, material.shader_group.to_be_bytes()).map_err(|error| error.to_string())?;
@@ -469,7 +469,7 @@ fn part_middle(vertices: &[RenderModelVertex], indices: &[u32], start: u32, coun
 /// material with a gen3 shader becomes a [`Halo3Material`] built for
 /// `depth`; a batch whose material has none, or whose material does not
 /// build, is left out and noted.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
 pub fn halo3_object_scene(source: &TagSource, frame: &ModelGpuFrame, shaders: &mut Halo3Shaders, depth: DepthConvention) -> Result<Halo3ObjectScene, String> {
     halo3_object_scene_with(source, frame, shaders, depth, Halo3MaterialExtras::default())
@@ -485,7 +485,7 @@ pub fn halo3_object_scene_with(
     extras: Halo3MaterialExtras,
 ) -> Result<Halo3ObjectScene, String> {
     let textures = frame.textures.as_ref().ok_or("the preview's materials are not resolved")?;
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let mut notes = Vec::new();
     // `gen3_lit_pass`: the frame's PRT (`frame.prt`, the preview's
     // coefficients), which the materials then read beside the vertex.
@@ -660,7 +660,7 @@ impl Halo3ObjectScene {
 
     /// How many blended parts the camo sort splits (0 unless the materials
     /// were built with camo and one draws it).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn camo_sorted_parts(&self) -> usize {
         self.camo_sorted.len()
@@ -673,7 +673,7 @@ impl Halo3ObjectScene {
     }
 
     /// How many of them draw ahead of the camo as last baked.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn parts_behind_camo(&self) -> usize {
         self.camo_sorted.iter().filter(|sorted| sorted.part.behind()).count()
@@ -690,7 +690,7 @@ impl Halo3ObjectScene {
     /// pose, the owner's change colours and function values, the engine's
     /// globals (`plain_frame_values`), and `bound_sphere` from the preview's
     /// bounds (the GL preview's fallback for an object with no sphere).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn bake(&self, frame: &ModelGpuFrame, size: [u32; 2]) {
         self.bake_lit(frame, size, &Arc::from([]));
@@ -849,7 +849,7 @@ pub struct Halo3ObjectMeshes<'a> {
     /// One reader and one set of resolve caches for every model of the
     /// level: each bitmap decoded, each GL pass translated and the kit's
     /// names read once (`resolve_model_textures_with`).
-    resolve_reader: TagReader,
+    resolve_reader: TagLoader,
     resolve_caches: crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
     /// Each material built, for the tests to read its entries.
     #[cfg(test)]
@@ -928,8 +928,8 @@ impl<'a> Halo3ObjectMeshes<'a> {
             materials: HashMap::new(),
             notes: Vec::new(),
             stats: Halo3ObjectMeshStats::default(),
-            resolve_reader: TagReader::with_game_shaders(source, true),
-            resolve_caches: blam_sim::render_methods::material_resolve::resolve::resolve_caches(source),
+            resolve_reader: crate::host::loader_for(source, true),
+            resolve_caches: crate::host::resolve_caches(source),
             #[cfg(test)]
             built: Vec::new(),
         }
@@ -1008,8 +1008,9 @@ impl<'a> Halo3ObjectMeshes<'a> {
             location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
             key,
         };
-        let settings = blam_sim::geometry::derived_geometry::PreviewLoadSettings { game_shaders: true, ..Default::default() };
-        let data = blam_sim::tag_files::object_load::load_model_preview(&tag, &entry, &names, Some(self.source), &settings)?;
+        let settings = crate::host::ObjectLoadSettings { game_shaders: true, ..Default::default() };
+        let loaded = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
+        let data = loaded.object();
         // Halo 3's `Nodes[70]`: the last slot is the spare.
         let vertices = skinned_vertices(&data.model.vertices, DEFAULT_NODE_SLOTS - 1)?;
         self.stats.models_loaded += 1;
@@ -1017,7 +1018,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
             vertices: Arc::from(vertices),
             indices: Arc::from(data.model.indices.as_slice()),
             vertex_colors: vertex_color_bytes(&data.model),
-            preview: data.object.model,
+            preview: Arc::clone(&data.model),
         }))
     }
 
@@ -1038,11 +1039,11 @@ impl<'a> Halo3ObjectMeshes<'a> {
         }
         let subset: Vec<_> = fresh.iter().map(|&(index, _)| preview.materials[index].clone()).collect();
         let started = std::time::Instant::now();
-        let textures = blam_sim::render_methods::material_resolve::resolve::resolve_model_textures_with(&self.resolve_reader, &mut self.resolve_caches, &subset);
+        let textures = crate::host::host().resolve_model_textures(&self.resolve_reader, &mut self.resolve_caches, &subset);
         self.stats.resolve += started.elapsed();
         self.stats.materials_resolved += subset.len() as u32;
         let started = std::time::Instant::now();
-        let reader = TagReader::new(self.source);
+        let reader = crate::host::loader(self.source);
         for ((material, resolved), &(_, colored)) in subset.iter().zip(&textures).zip(&fresh) {
             let (shaders, depth) = (&mut *self.shaders, self.depth);
             // A decal part draws: its pre-lighting pass in the level's
@@ -1158,337 +1159,4 @@ impl<'a> Halo3ObjectMeshes<'a> {
     }
 }
 
-/// The gate (B-5): each Halo 3 object of the GL preview's `PIXEL_SET` drawn
-/// by the GL preview and by this frame, from the same loaded frame and
-/// camera, in the `plain` look with PRT off (not ported), compared pixel by
-/// pixel. A pixel matches when every channel is within one 8-bit step: the
-/// pictures are read back as bytes, so a float rounding that lands on the
-/// neighbouring byte is the finest difference this can see (the proof
-/// round's 1e-3 compared float targets). The first run at 1e-3 found
-/// 10,062 of phantom's 10,214 misses at exactly 1 byte, GL brighter and
-/// darker alike. Over the pixels either picture draws (not the cleared
-/// background), at least [`DRAWN_MATCH`] must match; the fraction over the
-/// whole picture is printed beside it.
-/// The control, which must fail the same threshold, is the frame drawn with
-/// the camera turned 0.3 radians: a mis-posed object.
-#[cfg(all(test, target_os = "macos"))]
-mod gate {
-    use super::*;
-    use blam_sim::tag_files::test_kits::kit_source;
-    use crate::harness::object_shot::SHOT_SIZE;
-    use crate::harness::shot::Shot;
-    use crate::harness::object_shot::ShotOptions;
-    use crate::harness::object_shot::shot_frame;
-    use crate::harness::object_goldens::golden_pixels;
-    use crate::cache::cache_budget::Budget;
-    use crate::cache::ResourceCaches;
-    use blam_sim::render::render_view::View;
-    use crate::rasterizer::rasterizer::Gpu;
-    use crate::rasterizer::rasterizer_render_targets::SceneTargets;
-    use crate::harness::device;
-    use crate::harness::gates::compare;
-    use crate::harness::shot::shoot_into;
-    use crate::render::render::FrameStats;
-    use crate::render::render::run_frame;
-    use blam_tags::game::GameId;
-
-    /// The share of drawn pixels that must match.
-    const DRAWN_MATCH: f64 = 0.98;
-    /// A pixel matches within this, per channel, in 0..1: one byte step
-    /// (1/255) with room for the comparison's own float rounding.
-    const TOLERANCE: f32 = 1.5 / 255.0;
-
-    const OBJECTS: [(&str, &str); 2] = [("objects\\characters\\masterchief\\masterchief", "biped"), ("objects\\vehicles\\phantom\\phantom", "vehicle")];
-
-    /// The object frame's caches for `built`, its stages registered, and
-    /// the frame compositing over `background`.
-    fn caches_for(gpu: &Gpu, built: &Halo3ObjectScene, background: [f32; 3]) -> (ResourceCaches, FrameDesc) {
-        let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
-        built.register(&mut caches.shaders);
-        let composite = caches.shaders.register(composite_stage(&CompositeSettings::default()));
-        (caches, halo3_object_frame(composite, background))
-    }
-
-    /// `scene` drawn by `desc` from `view`, redrawn until a frame draws with
-    /// nothing waiting and nothing pending (as `harness::shot::shoot`).
-    fn draw_scene(gpu: &Gpu, caches: &mut ResourceCaches, desc: &FrameDesc, scene: &Scene, view: &View) -> (Vec<u8>, FrameStats) {
-        let targets = SceneTargets::new(gpu, SHOT_SIZE);
-        let visible = VisibleSet { instances: vec![(0, 1.0)], objects: Vec::new() };
-        let mut last = None;
-        for _ in 0..8 {
-            let shot = shoot_into(gpu, &targets, |encoder| run_frame(gpu, desc, scene, &visible, caches, view, encoder, &targets));
-            // Settled only once a frame drew with nothing waiting: a frame
-            // whose pipelines finished just after it skipped those draws.
-            let settled = shot.stats.draws_waiting == 0 && caches.pipelines.pending() == 0;
-            last = Some((shot.ldr, shot.stats));
-            if settled {
-                break;
-            }
-            caches.pipelines.wait_idle();
-        }
-        last.expect("at least one round")
-    }
-
-    /// `built`'s scene with the parts of scene material `left` taken out.
-    fn without(built: &Halo3ObjectScene, left: u32) -> Scene {
-        let desc = &built.scene.meshes[0].desc;
-        let parts = desc.parts.iter().filter(|part| part.material.0 != left).cloned().collect();
-        Scene {
-            meshes: vec![MeshEntry { desc: MeshDesc { parts, ..desc.clone() } }],
-            instances: built.scene.instances.clone(),
-            objects: Vec::new(),
-            materials: built.materials.iter().map(|(_, material)| MaterialEntry { passes: material.clone() }).collect(),
-            constants: Default::default(),
-            bounds: built.scene.bounds,
-            moving: Default::default(),
-        }
-    }
-
-    /// The largest channel difference of two pixels, in bytes.
-    fn pixel_diff(a: &[u8], b: &[u8]) -> u8 {
-        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
-    }
-
-    /// Where the drawn pixels that do not match lie, printed: a histogram
-    /// of their largest channel difference; whether the GL picture is the
-    /// brighter (light the wgpu frame does not draw: object lights, effects);
-    /// and, by scene material, how many of its pixels differ and how many of
-    /// those sit on an edge (a neighbour owned by another material or by
-    /// nothing: rasterization). A pixel's owner is the material whose
-    /// removal changes the wgpu picture there (`owners`, one per pixel;
-    /// `u32::MAX` for none).
-    fn breakdown(model: &str, built: &Halo3ObjectScene, frame: &ModelGpuFrame, gl: &[u8], ours: &[u8], owners: &[u32], background: [u8; 3]) {
-        let [width, height] = SHOT_SIZE.map(|side| side as usize);
-        let drawn = |pixel: &[u8]| pixel[..3].iter().zip(background).any(|(channel, clear)| channel.abs_diff(clear) > 1);
-        let tolerance = (TOLERANCE * 255.0).floor() as u8;
-        let mut histogram = [0usize; 6];
-        let (mut brighter, mut darker) = (0usize, 0usize);
-        // Per owner: pixels owned, differing, differing on an edge, largest difference.
-        let mut by_owner: HashMap<u32, [usize; 4]> = HashMap::new();
-        for y in 0..height {
-            for x in 0..width {
-                let at = y * width + x;
-                let (a, b) = (&gl[at * 4..at * 4 + 4], &ours[at * 4..at * 4 + 4]);
-                let owner = owners[at];
-                let entry = by_owner.entry(owner).or_insert([0; 4]);
-                entry[0] += 1;
-                if !(drawn(a) || drawn(b)) {
-                    continue;
-                }
-                let diff = pixel_diff(a, b);
-                if diff <= tolerance {
-                    continue;
-                }
-                let bucket = match diff {
-                    1 => 0,
-                    2 => 1,
-                    3..=4 => 2,
-                    5..=8 => 3,
-                    9..=16 => 4,
-                    _ => 5,
-                };
-                histogram[bucket] += 1;
-                let sum = |pixel: &[u8]| pixel[..3].iter().map(|&c| u32::from(c)).sum::<u32>();
-                if sum(a) > sum(b) {
-                    brighter += 1;
-                } else {
-                    darker += 1;
-                }
-                let edge = (y.saturating_sub(1)..(y + 2).min(height))
-                    .any(|ny| (x.saturating_sub(1)..(x + 2).min(width)).any(|nx| owners[ny * width + nx] != owner));
-                entry[1] += 1;
-                if edge {
-                    entry[2] += 1;
-                }
-                entry[3] = entry[3].max(usize::from(diff));
-            }
-        }
-        eprintln!(
-            "NOTE {model}: differing drawn pixels by largest byte difference: 1: {}, 2: {}, 3-4: {}, 5-8: {}, 9-16: {}, 17+: {}; GL brighter {brighter}, darker {darker}",
-            histogram[0], histogram[1], histogram[2], histogram[3], histogram[4], histogram[5]
-        );
-        let mut rows: Vec<_> = by_owner.into_iter().filter(|(_, counts)| counts[1] > 0).collect();
-        rows.sort_by_key(|(_, counts)| std::cmp::Reverse(counts[1]));
-        for (owner, [owned, differing, edge, largest]) in rows.into_iter().take(20) {
-            let name = built
-                .materials
-                .get(owner as usize)
-                .and_then(|(index, material)| Some(format!("{} {:?}", frame.preview.materials.get(*index)?.shader_path, material.entries())))
-                .unwrap_or_else(|| "(no wgpu material: background, or what only GL draws)".to_owned());
-            eprintln!("NOTE {model}:   {differing} differ ({edge} on edges, largest {largest}) of {owned} pixels: {name}");
-        }
-    }
-
-    /// How many pixels either picture draws, and how many of those match.
-    fn drawn_match(gl: &[u8], wgpu: &[u8], background: [u8; 3]) -> (usize, usize) {
-        let drawn = |pixel: &[u8]| pixel[..3].iter().zip(background).any(|(channel, clear)| channel.abs_diff(clear) > 1);
-        let mut union = 0;
-        let mut matched = 0;
-        for (a, b) in gl.as_chunks::<4>().0.iter().zip(wgpu.as_chunks::<4>().0.iter()) {
-            if drawn(a) || drawn(b) {
-                union += 1;
-                if a.iter().zip(b).all(|(x, y)| f32::from(x.abs_diff(*y)) / 255.0 <= TOLERANCE) {
-                    matched += 1;
-                }
-            }
-        }
-        (union, matched)
-    }
-
-    #[test]
-    fn halo3_objects_match_the_gl_preview() {
-        let Some(source) = kit_source(GameId::Halo3) else {
-            eprintln!("halo3_objects_match_the_gl_preview: kit skipped (no Halo 3 kit)");
-            return;
-        };
-        let Some(gpu) = device::gpu_for("halo3_objects_match_the_gl_preview") else {
-            return;
-        };
-        let mut failures = Vec::new();
-        for (model, kind) in OBJECTS {
-            let shot = Shot { model: model.to_owned(), shaders: true, lights: true, yaw: 0.6, pitch: 0.25, kind: Some(kind.to_owned()) };
-            let mut options = ShotOptions::new(GameId::Halo3);
-            options.no_prt = true;
-            let loaded = shot_frame(&source, &shot, &options);
-            let frame = &loaded.frame;
-            let mut shaders = Halo3Shaders::new(&source);
-            let built = match halo3_object_scene(&source, frame, &mut shaders, DepthConvention::GlFixup) {
-                Ok(built) => built,
-                Err(why) => {
-                    failures.push(format!("{model}: the scene did not build: {why}"));
-                    continue;
-                }
-            };
-            for note in &built.notes {
-                eprintln!("NOTE {model}: {note}");
-            }
-            eprintln!("NOTE {model}: {} materials, {} parts, {} object lights in the preview", built.materials.len(), built.scene.meshes[0].desc.parts.len(), frame.preview.h3.lights.len());
-            built.bake(frame, SHOT_SIZE);
-            let background = frame.background;
-            let view = View::of_orbit(&frame.camera, SHOT_SIZE);
-            let (mut caches, desc) = caches_for(gpu, &built, background);
-            let (ours, stats) = draw_scene(gpu, &mut caches, &desc, &built.scene, &view);
-            let gl = golden_pixels("halo3_objects", &shot, &options, &ours);
-            eprintln!(
-                "NOTE {model}: {} draws, {} waiting, {} failed, {} without pass, {} layout mismatches, {} missing textures, errors {:?}",
-                stats.draws, stats.draws_waiting, stats.pipelines_failed, stats.parts_without_pass, stats.layout_mismatches, stats.missing_textures, stats.errors
-            );
-            let background_bytes = background.map(|channel| (channel * 255.0).round() as u8);
-            let whole = compare(&gl, &ours, TOLERANCE);
-            let (union, matched) = drawn_match(&gl, &ours, background_bytes);
-            let drawn = matched as f64 / union.max(1) as f64;
-            eprintln!(
-                "NOTE {model}: {} of {} pixels within {TOLERANCE} ({:.2}%), largest {:.4}; drawn: {matched} of {union} ({:.2}%)",
-                whole.pixels - whole.differing,
-                whole.pixels,
-                100.0 * (whole.pixels - whole.differing) as f64 / whole.pixels as f64,
-                whole.max,
-                100.0 * drawn
-            );
-            // The control: the same frame from a camera turned 0.3 radians.
-            let mut turned = frame.clone();
-            turned.camera.yaw += 0.3;
-            built.bake(&turned, SHOT_SIZE);
-            let (control, _) = draw_scene(gpu, &mut caches, &desc, &built.scene, &View::of_orbit(&turned.camera, SHOT_SIZE));
-            built.bake(frame, SHOT_SIZE);
-            let (control_union, control_matched) = drawn_match(&gl, &control, background_bytes);
-            let control_drawn = control_matched as f64 / control_union.max(1) as f64;
-            eprintln!("NOTE {model}: control (turned 0.3 rad) drawn match {:.2}%", 100.0 * control_drawn);
-            // Who owns each pixel: the first material whose removal changes it.
-            if stats.draws > 0 && drawn < 1.0 {
-                let mut owners = vec![u32::MAX; ours.len() / 4];
-                for material in 0..built.materials.len() as u32 {
-                    let (missing, _) = draw_scene(gpu, &mut caches, &desc, &without(&built, material), &view);
-                    for (at, owner) in owners.iter_mut().enumerate() {
-                        if *owner == u32::MAX && ours[at * 4..at * 4 + 4] != missing[at * 4..at * 4 + 4] {
-                            *owner = material;
-                        }
-                    }
-                }
-                breakdown(model, &built, frame, &gl, &ours, &owners, background_bytes);
-            }
-            if stats.draws == 0 {
-                failures.push(format!("{model}: the wgpu picture drew nothing ({} parts, {} materials)", built.scene.meshes[0].desc.parts.len(), built.materials.len()));
-                continue;
-            }
-            if stats.pipelines_failed > 0 || !stats.errors.is_empty() {
-                failures.push(format!("{model}: {} pipelines failed: {:?}", stats.pipelines_failed, stats.errors));
-            }
-            if union < 1000 {
-                failures.push(format!("{model}: only {union} pixels drawn"));
-            }
-            if drawn < DRAWN_MATCH {
-                failures.push(format!("{model}: {:.2}% of drawn pixels match, under {:.0}%", 100.0 * drawn, 100.0 * DRAWN_MATCH));
-            }
-            if control_drawn >= DRAWN_MATCH {
-                failures.push(format!("{model}: the turned control matched {:.2}%: the gate cannot tell a wrong picture", 100.0 * control_drawn));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-}
-
-// ---- from Baboon app/model_preview/next/games/odst/object_frame.rs
-
-// ODST's object view on the wgpu renderer: ODST's objects draw through
-// Halo 3's object frame and materials, unchanged, as the GL preview draws
-// them through `H3Game` (`renderer::game`: `Halo3 | Halo3Odst` route to
-// Halo 3's game, `load::games` swapping in `ODST_RULES` alone). Nothing of
-// the level's ODST differences reaches an object view: the `stipple` fade
-// is the level's instance fade. VISR over an object (a screen effect's
-// `vision mode`, or the View menu's toggle) is Halo 3's object frame's
-// too (`halo3::object_picture`).
-//
-// What is here is the gate (SW-H3): ODST kit objects of its own drawn by
-// the GL preview and by Halo 3's featured object frame
-// (`halo3::object_features`, plain look: PRT, bloom and the object's
-// lights off, sprite features dropped on both sides), compared as B-5's
-// Halo 3 gate compares; and (SW-H3c) the same objects with their PRT
-// passes on.
-
-#[cfg(all(test, target_os = "macos"))]
-mod gate_odst_object_frame {
-    use crate::render::views::object_view::features::gate::Proves;
-    use crate::render::views::object_view::features::gate::run_cases;
-    use blam_tags::game::GameId;
-
-    /// The Rookie's armour (ODST's own biped) and the Olifaunt (a vehicle
-    /// only ODST ships), each at least [`DRAWN_MATCH`](crate::render::views::object_view::features::gate::DRAWN_MATCH)
-    /// of its drawn pixels within one byte step; the control, the camera
-    /// turned 0.3 radians, must fail.
-    #[test]
-    fn odst_objects_match_the_gl_preview() {
-        run_cases(
-            "odst_objects_match_the_gl_preview",
-            GameId::Halo3Odst,
-            &[("objects\\characters\\odst\\odst", "biped", Proves::Plain), ("objects\\vehicles\\olifaunt\\olifaunt", "vehicle", Proves::Plain)],
-        );
-    }
-
-    /// The PRT passes on ODST's own objects (SW-H3c): the Rookie bakes PRT
-    /// ambient on every mesh, the Olifaunt PRT quadratic. Controls: the
-    /// camera turned, and the scene built without its PRT passes.
-    #[test]
-    fn odst_object_prt_matches_the_gl_preview() {
-        run_cases(
-            "odst_object_prt_matches_the_gl_preview",
-            GameId::Halo3Odst,
-            &[("objects\\characters\\odst\\odst", "biped", Proves::Prt), ("objects\\vehicles\\olifaunt\\olifaunt", "vehicle", Proves::Prt)],
-        );
-    }
-
-    /// The shield impact at half damage (S2-H3) on ODST's own units: the
-    /// Brute, whose model's override (`brute_3p_shield_impact`) asks for
-    /// procedural UVs, so it draws `shield_impact_procedural_uv`; and the
-    /// Engineer, whose override (`engineer_3p_shield_impact`) does not, so
-    /// it draws `shield_impact`. Controls: the camera turned, and the shield
-    /// stage off.
-    #[test]
-    fn odst_object_shield_matches_the_gl_preview() {
-        run_cases(
-            "odst_object_shield_matches_the_gl_preview",
-            GameId::Halo3Odst,
-            &[("objects\\characters\\brute\\brute", "biped", Proves::Shield), ("objects\\characters\\engineer\\engineer", "biped", Proves::Shield)],
-        );
-    }
-}
+pub mod features;

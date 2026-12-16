@@ -606,8 +606,6 @@ mod levels_tests {
     }
 }
 
-// ---- merged from the other branch (add/add) ----
-
 use blam_sim::bitmaps::bitmap_images::ImageTexels;
 
 pub use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
@@ -696,7 +694,7 @@ impl StoredBlocksTexture for StoredBlocks {
 #[cfg(test)]
 mod tests_halo3 {
     use super::*;
-    use blam_sim::tag_files::tag_loader::TagReader;
+    use blam_sim::tag_files::tag_loader::TagLoader;
     use std::sync::Arc;
     use blam_tags::bitmap::SamplerKind;
     use blam_sim::tag_files::test_kits::kit_source;
@@ -712,7 +710,7 @@ mod tests_halo3 {
         let Some(source) = kit_source(GameId::Halo3) else {
             return;
         };
-        let reader = TagReader::with_game_shaders(&source, true);
+        let reader = crate::host::loader_for(&source, true);
         let stored = |path: &str| {
             let (_, _, mips) = read_gen3_bitmap(&reader, path, 0, SamplerKind::Texture2D).unwrap();
             mips.map(|mips| mips.len())
@@ -728,7 +726,7 @@ mod tests_halo3 {
         let Some(source) = kit_source(GameId::Halo3) else {
             return;
         };
-        let reader = TagReader::with_game_shaders(&source, true);
+        let reader = crate::host::loader_for(&source, true);
         let path = "objects\\characters\\elite\\bitmaps\\newelitehead_diffuse";
         let first = read_gen3_bitmap(&reader, path, 0, SamplerKind::Texture2D);
         let second = read_gen3_bitmap(&reader, path, 0, SamplerKind::Texture2D);

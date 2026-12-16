@@ -155,7 +155,7 @@ use crate::render::render_sun_glow_halo1::CeSunGlow;
 use crate::render::render_sun_glow_halo1::ce_place_sun_glow;
 use crate::render::render_sun_glow_halo1::ce_sun_glow_stages;
 use crate::render::render_visibility::VisibleSet;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 
 /// The pick kind of a decal batch's instances.
@@ -522,7 +522,7 @@ pub fn oblique(projection: &Mat4, view: &Mat4, plane: [f32; 4]) -> Mat4 {
 /// centre names and that has a system, built at that centre (the
 /// population fills a box around the camera and is drawn around each
 /// view's eye; its height fade takes the building centre's height).
-fn build_weather(assembly: &Halo1LevelAssembly, reader: &TagReader, part: &mut CeLevelPart, structure_instances: u32, notes: &mut Vec<String>, fog: &Arc<CeLevelView>) -> Vec<CeWeatherLayer> {
+fn build_weather(assembly: &Halo1LevelAssembly, reader: &TagLoader, part: &mut CeLevelPart, structure_instances: u32, notes: &mut Vec<String>, fog: &Arc<CeLevelView>) -> Vec<CeWeatherLayer> {
     let mut tried: std::collections::HashSet<(usize, u16)> = std::collections::HashSet::new();
     let mut places: Vec<(ClusterReference, [f32; 3])> = Vec::new();
     for index in 0..structure_instances as usize {
@@ -617,7 +617,7 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
             }
             structure_instances = part.scene.instances.len() as u32;
             timings.step("ce structure (lightmap, diffuse, fog, transparents)");
-            let mut provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
+            let mut provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
             let mut object_builder = CeObjectBuilder::in_kit(&tag_source, source.kit_root.clone());
             object_builder.fog = Some(Arc::clone(&view));
             object_builder.integrated_lights_on = options.integrated_lights_on;

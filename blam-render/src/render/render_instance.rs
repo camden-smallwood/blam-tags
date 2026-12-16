@@ -8,6 +8,8 @@ use blam_sim::math::bounds::sub;
 use crate::render::render_mesh::MeshId;
 use blam_sim::render::render_view::View;
 use blam_sim::visibility::visibility_collection::FadeRange;
+#[cfg(any(test, feature = "test-support"))]
+use blam_sim::visibility::visibility_collection::{DistanceFade, collection_lod_scale, instance_lod_scale};
 use crate::render::render_picking::Picked;
 
 /// What picking names: the kind in the top four bits, the index below.

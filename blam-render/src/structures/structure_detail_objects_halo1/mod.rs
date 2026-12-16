@@ -18,6 +18,7 @@ pub mod object;
 pub use level::*;
 pub use object::*;
 
+use crate::host::RenderLoader as _;
 use blam_sim::render::render_blend_dx9::Dx9Blend;
 use blam_sim::render::render_blend_dx9::Dx9BlendEquation;
 use blam_sim::render::render_blend_dx9::Dx9BlendFactor;

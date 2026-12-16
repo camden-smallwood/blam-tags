@@ -3,7 +3,7 @@
 //! reader) and kept for the next material of their template.
 
 use blam_sim::models::render_models::SKINNING_NODE_LIMIT;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_tags::tag_file_backends::TagSource;
 use blam_shade::hlsl::emit::Translated;
 use blam_shade::hlsl::emit::{Backend, Stage, TranslateOptions};
@@ -40,7 +40,7 @@ struct PassKey {
 /// A kit's sources, read once.
 pub struct Gen3Sources {
     /// Its includes and definitions, read through its own reader.
-    compiler: Gen3Compiler<TagReader>,
+    compiler: Gen3Compiler<crate::host::LoaderSources>,
     /// Each pass asked for, or why it could not be made: a template that
     /// fails to preprocess or translate fails the same way for every
     /// material that asks, so the failure is kept too.
@@ -50,9 +50,9 @@ pub struct Gen3Sources {
 impl Gen3Sources {
     pub fn new(source: &TagSource) -> Self {
         /* the host installs the translation cache policy (Baboon: common::shader_cache_policy::install) */ ();
-        let dialect = blam_sim::game::game_rules(source.game()).sim.render_method_dialect;
+        let dialect = crate::host::render_sim_rules(source.game()).render_method_dialect;
         Self {
-            compiler: Gen3Compiler::new(TagReader::new(source), dialect),
+            compiler: Gen3Compiler::new(crate::host::LoaderSources(crate::host::loader(source)), dialect),
             passes: HashMap::new(),
         }
     }
@@ -163,7 +163,7 @@ impl Gen3Sources {
 
     /// The reader its definitions and files came through (its render method
     /// definitions, options and bitmaps are kept there too).
-    pub fn reader(&self) -> &TagReader {
+    pub fn reader(&self) -> &TagLoader {
         self.compiler.sources()
     }
 
@@ -245,7 +245,7 @@ mod include_patch_tests {
             eprintln!("skipping: no Halo 3 kit");
             return;
         };
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let read = |name: &str| {
             let tag = reader.load(&include_tag(RenderMethodDialect::Halo3, name), "hlsl_include", *b"hlsl").expect(name);
             String::from_utf8_lossy(tag.root().field("include file").unwrap().as_data().unwrap()).into_owned()
@@ -277,7 +277,7 @@ mod prewarm_tests {
             eprintln!("skipping: no Halo 3 kit");
             return;
         };
-        let reader = blam_sim::tag_files::tag_loader::TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let definition = Arc::new(read_h3_definition(&reader, "shaders\\shader").expect("the shader definition"));
         let root = source.loose_root().expect("a loose kit").to_path_buf();
         let mut templates: Vec<String> = std::fs::read_dir(root.join("shaders/shader_templates"))

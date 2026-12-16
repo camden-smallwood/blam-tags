@@ -16,7 +16,7 @@
 //! variant's child whose definition attaches none of its own.
 
 use crate::render::render_lights_reach::ReachScreenLight;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::render::render_objects::Halo3LevelObjects;
 use blam_sim::math::bounds::cross;
 use blam_sim::math::bounds::normalize;
@@ -70,7 +70,7 @@ pub fn screen_light_of(lit: &ReachLitLight, up: [f32; 3]) -> Option<ReachScreenL
 /// light part marked `offset origin away from geometry` off the geometry;
 /// none leaves it where it is.
 pub fn reach_attached_lights(objects: &Halo3LevelObjects, source: &TagSource, level: Option<&blam_sim::scenario::scenario_zone_state::Level>) -> (Vec<ReachScreenLight>, AttachedLightCounts, Vec<crate::render::render_lights_reach::ReachSimpleLight>) {
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let (lights, counts) = blam_sim::objects::object_lights_reach::reach_attached_lights(objects, &reader, level);
     let mut out = Vec::new();
     let mut inline = Vec::new();
@@ -356,7 +356,7 @@ pub mod tests {
         use blam_sim::objects::object_lights_reach::ReachLight;
         let Some(root) = blam_sim::tag_files::test_kits::kit_root(blam_tags::game::GameId::HaloReach) else { return };
         let source = blam_sim::tag_files::test_kits::kit_source_at(&root, blam_tags::game::GameId::HaloReach);
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let place = MarkerFrame { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], position: [0.0; 3], node: 0, bind: None };
         let warthog = ReachLight::effect_light(&reader, "objects\\vehicles\\human\\warthog\\fx\\destruction\\body_destroyed", &place).expect("the light reads");
         assert_eq!(warthog.destroy_after(), 20.0);

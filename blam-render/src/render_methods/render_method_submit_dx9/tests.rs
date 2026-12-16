@@ -1,5 +1,7 @@
 use blam_sim::objects::object_functions::object_input;
 use super::*;
+use blam_sim::objects::object_functions::FunctionValues;
+use blam_sim::render::pass_animation_dx9::{Dx9AnimationKind, Dx9RowForm};
 use blam_tags::TagFunction;
 use std::sync::Arc;
 

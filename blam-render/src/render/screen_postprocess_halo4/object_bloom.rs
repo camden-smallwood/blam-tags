@@ -35,7 +35,7 @@ use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
-use crate::render::render_scene::Instance;
+use crate::render::render_instance::Instance;
 use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render::render_mesh::MeshId;
 use crate::render_methods::render_method_submit::PassRef;

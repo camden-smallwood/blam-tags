@@ -35,7 +35,7 @@ use crate::render_methods::render_method_submit_halo4::H4LevelGlobals;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 use blam_sim::tag_files::tag_fields::elements;
 use blam_sim::render_methods::render_method_types::Gen3Value;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::physics::water_physics_h2a::{H2aWaterVolume, camera_volume};
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
@@ -49,7 +49,7 @@ use crate::render::render_mesh::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
-use crate::render::render_scene::Instance;
+use crate::render::render_instance::Instance;
 use crate::render_methods::render_method_submit::MaterialId;
 use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render::render_mesh::MeshDesc;
@@ -153,7 +153,7 @@ impl H2aUnderwaterPass {
     pub fn new(shaders: &mut H4Shaders, source: &TagSource, exposure: Arc<H4Exposure>) -> Result<Self, String> {
         use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
         use crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path;
-        let reader = TagReader::new(source);
+        let reader = crate::host::loader(source);
         let vertex_path = h4_explicit_path(&reader, UNDERWATER_EXPLICIT, ExplicitStage::Vertex)?;
         let pixel_path = h4_explicit_path(&reader, UNDERWATER_EXPLICIT, ExplicitStage::Pixel)?;
         let group = |name: &str| -> u32 {

@@ -6,5 +6,7 @@
 //! `structures::structure_lighting_info_halo4`, `render::render_lights_halo4`).
 
 pub mod forward;
+pub mod light_programs;
+pub use light_programs::read_h4_light_passes;
 pub mod screen;
 pub mod shadows;

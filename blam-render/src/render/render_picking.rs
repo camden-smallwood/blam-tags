@@ -22,7 +22,6 @@ pub enum Picked {
     Other(u8, u32),
 }
 
-// ---- merged from the other branch (add/add) ----
 
 use blam_sim::math::bounds::{max_axis_scale, transform_point};
 use blam_sim::math::bounds::Aabb;

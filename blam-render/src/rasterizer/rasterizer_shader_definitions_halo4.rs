@@ -25,10 +25,11 @@
 //! explicit shaders' paths ([`h4_explicit_path`]) and their parsed effects,
 //! once a load ([`h4_program`]), are here too.
 
+use crate::host::RenderLoader as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::Halo3Stage;
 use crate::rasterizer::rasterizer_states::{PassState, ShaderId, VertexLayoutId};
 use crate::render_methods::render_method_submit::PassRef;
@@ -87,7 +88,7 @@ struct ExplicitKey {
 
 /// A Halo 4 kit's passes for the wgpu renderer, translated on first ask.
 pub struct H4Shaders {
-    reader: TagReader,
+    reader: TagLoader,
     programs: HashMap<String, Result<Arc<Program>, Arc<str>>>,
     stages: HashMap<ShaderId, Halo3Stage>,
     passes: HashMap<PassKey, Result<PassRef, Arc<str>>>,
@@ -99,7 +100,7 @@ pub struct H4Shaders {
 
 impl H4Shaders {
     pub fn new(source: &TagSource) -> Self {
-        Self { reader: TagReader::new(source), programs: HashMap::new(), stages: HashMap::new(), passes: HashMap::new(), explicit: HashMap::new() }
+        Self { reader: crate::host::loader(source), programs: HashMap::new(), stages: HashMap::new(), passes: HashMap::new(), explicit: HashMap::new() }
     }
 
     /// The `material_shader` at `path`, parsed with Halo 4's defines, once.
@@ -107,7 +108,7 @@ impl H4Shaders {
         if let Some(known) = self.programs.get(path) {
             return known.clone().map_err(|error| error.to_string());
         }
-        let program = h4_parsed(&self.reader, path)
+        let program = h4_parsed(&crate::host::LoaderSources(&self.reader), path)
             .map_err(|error| Arc::<str>::from(format!("{path}: {error}")));
         self.programs.insert(path.to_owned(), program.clone());
         program.map_err(|error| error.to_string())
@@ -189,7 +190,7 @@ impl H4Shaders {
 /// `rasterizer_globals`' explicit shader `index`: the path its `stage`
 /// names, or why there is none.
 pub fn h4_explicit_path(
-    reader: &TagReader,
+    reader: &TagLoader,
     index: usize,
     stage: ExplicitStage,
 ) -> Result<String, String> {
@@ -201,11 +202,11 @@ pub fn h4_explicit_path(
 /// through the reader's `with_resolve_caches`), so explicit shaders the light,
 /// shield and flare passes share (or one pass names for both stages) parse
 /// once.
-pub fn h4_program(reader: &TagReader, path: &str) -> Result<std::sync::Arc<Program>, String> {
+pub fn h4_program(reader: &TagLoader, path: &str) -> Result<std::sync::Arc<Program>, String> {
     if let Some(known) = reader.with_resolve_caches(|caches| caches.h4.programs.get(path).cloned()) {
         return known.map_err(|error| error.to_string());
     }
-    let program = h4_parsed(reader, path).map_err(std::sync::Arc::<str>::from);
+    let program = h4_parsed(&crate::host::LoaderSources(reader), path).map_err(std::sync::Arc::<str>::from);
     reader.with_resolve_caches(|caches| caches.h4.programs.insert(path.to_owned(), program.clone()));
     program.map_err(|error| error.to_string())
 }
@@ -307,7 +308,7 @@ mod tests {
                 continue;
             }
             let program = match H4ShaderSource::read(
-                &TagReader::new(&source),
+                &crate::host::LoaderSources(crate::host::loader(&source)),
                 tag,
             )
             .and_then(|shader| shader.program(&H4_DEFINES))
@@ -360,7 +361,7 @@ mod tests {
         for path in ["gobo_specular", "pointphysicallycorrect"] {
             let path = format!("shaders\\material_shaders\\explicit_shaders\\lighting\\{path}");
             let program = H4ShaderSource::read(
-                &TagReader::new(&source),
+                &crate::host::LoaderSources(crate::host::loader(&source)),
                 &path,
             )
             .unwrap()
@@ -409,7 +410,7 @@ mod tests {
             };
             let path = format!("shaders\\material_shaders\\fx\\{stem}");
             let program = match H4ShaderSource::read(
-                &TagReader::new(&source),
+                &crate::host::LoaderSources(crate::host::loader(&source)),
                 &path,
             )
             .and_then(|shader| shader.program(&H4_DEFINES))

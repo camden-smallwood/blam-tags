@@ -159,7 +159,7 @@ mod tests {
     use super::*;
     use blam_sim::tag_files::test_kits::kit_root;
     use blam_sim::tag_files::test_kits::kit_source_at;
-    use blam_sim::tag_files::tag_loader::TagReader;
+    use blam_sim::tag_files::tag_loader::TagLoader;
     use blam_tags::game::GameId;
     use blam_shade::hlsl::naga_check::{block_disagreement, naga_check};
     use blam_tags::render_method::RenderMethod;
@@ -186,7 +186,7 @@ mod tests {
 
     /// Every render method of `scenario`'s BSPs' materials: tag path →
     /// (definition path, options). `None` when the scenario is missing.
-    fn level_methods(reader: &TagReader, scenario: &str) -> Option<(usize, LevelMethods)> {
+    fn level_methods(reader: &TagLoader, scenario: &str) -> Option<(usize, LevelMethods)> {
         let scenario = reader.load(scenario, "scenario", *b"scnr").ok()?;
         let mut methods = BTreeMap::new();
         let mut bsps = 0;
@@ -215,7 +215,7 @@ mod tests {
     fn level_passes_validate(scenario: &str, name: &str) {
         let Some(root) = kit_root(GameId::Halo3Odst) else { return };
         let source = kit_source_at(&root, GameId::Halo3Odst);
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let Some((bsps, methods)) = level_methods(&reader, scenario) else {
             blam_tags::test_kits::skip_missing("BLAM_TEST_ODSTEK", &root.join(format!("{scenario}.scenario")));
             return;

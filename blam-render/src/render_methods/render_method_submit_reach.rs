@@ -40,6 +40,7 @@
 //!   `default_dynamic_light_ps`; `shadows\shadow_generate.hlsl` names the
 //!   sampler); the gel reads white.
 
+use crate::host::RenderLoader as _;
 use blam_sim::cubemaps::cubemap_reach::ReachCubemapChoices;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1163,7 +1164,7 @@ impl ReachMaterial {
         if self.gen3.blend != Gen3Blend::Opaque || self.gen3.decal || self.albedo_decal || !definition.entry_points.iter().any(|e| e == "shadow_generate") || self.entry_pass(SHADOW_GENERATE).is_some() {
             return false;
         }
-        let state = super::shadows::shadow_generate_state(0.0, 0.0);
+        let state = crate::render::render_lightmap_shadows_reach::shadow_generate_state(0.0, 0.0);
         if alpha_tested(definition, &options) {
             let groups = sampler_groups(&self.gen3);
             let states: Vec<(&str, u32)> = groups.iter().map(|(name, id)| (name.as_str(), *id)).collect();
@@ -2159,7 +2160,7 @@ mod tests {
             eprintln!("skipping: no Reach kit");
             return;
         };
-        let reader = blam_sim::tag_files::tag_loader::TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let option = reader.render_method_option("shaders\\screen_options\\illum_palettized_depth_fade").expect("the option");
         let extern_of = |name: &str| {
             let parameter = option.parameters.iter().find(|p| p.parameter_name == name).unwrap_or_else(|| panic!("{name}"));
@@ -2183,7 +2184,7 @@ mod tests {
             eprintln!("skipping: no Reach kit");
             return;
         };
-        let reader = blam_sim::tag_files::tag_loader::TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         for option in ["material_flat", "material_specular", "material_translucent"] {
             let option = reader.render_method_option(&format!("shaders\\foliage_options\\{option}")).expect("the option");
             let parameter = option.parameters.iter().find(|p| p.parameter_name == TREE_ANIMATION_COEFF.trim_start_matches("UserParameter_")).expect("g_tree_animation_coeff");
@@ -2209,13 +2210,13 @@ mod tests {
     /// split resolves to the defaults.
     #[test]
     fn forge_halo_far_sea_takes_its_specular_color_by_angle() {
-        use blam_sim::tag_files::tag_loader::TagReader;
+        use blam_sim::tag_files::tag_loader::TagLoader;
         use blam_tags::render_method::{ParameterSource, RenderMethod, ResolvedRenderMethod, ResolvedValue};
         let Some(source) = blam_sim::tag_files::test_kits::kit_source(blam_tags::game::GameId::HaloReach) else {
             eprintln!("no Reach kit, skipped");
             return;
         };
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let path = "levels\\multi\\forge_halo\\shaders\\forge_halo_terrain_water";
         let color = |method: &RenderMethod, name: &str| -> [f32; 3] {
             let definition = reader.render_method_definition(&method.definition_path).expect("the definition");

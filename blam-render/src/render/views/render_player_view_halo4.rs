@@ -58,7 +58,7 @@ use crate::rasterizer::{DEPTH_CLEAR, SamplerState};
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
-use crate::render::render_scene::Instance;
+use crate::render::render_instance::Instance;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::TargetRef;
 use crate::render::{ClearValues, DrawOrder, FrameDesc, PassFilter, Select, StageDesc, StageKind, StageView, TargetDesc, TargetSet};
@@ -984,7 +984,7 @@ use blam_sim::render::camera_fx_settings_halo4::read_h4_color_grading;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_material;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_water_material;
 use blam_sim::tag_files::tag_loader::TagLoader;
-use crate::rasterizer::rasterizer_textures::resolve_caches;
+use crate::host::resolve_caches;
 use blam_sim::render::render_view::DepthConvention;
 use crate::render::screen_postprocess_halo2::screen_instance;
 use crate::render::screen_postprocess_halo2::screen_quad;
@@ -1715,16 +1715,16 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         // machines turning on the clock (`halo3::device_animation`).
         let device_animations: crate::render::render_objects::DeviceAnimations =
             crate::render::render_objects::halo3_device_poses(&tag_source, &provider, &mut objects, &mut notes).into();
-        let (attached, turning, attached_counts) = blam_sim::objects::object_lights_halo4::h4_attached_lights(&objects, &tag_source, &device_animations);
+        let (attached, turning, attached_counts) = blam_sim::objects::object_lights_halo4::h4_attached_lights(&objects, &reader, &device_animations);
         turning_lights = turning;
         notes.push(format!("attached lights: {}", attached_counts.summary()));
         attached_lights = attached;
         let flags = blam_sim::scenario::structure_meta_halo4::spawned_flag_effects(&assembly.effects);
-        effect_cheap_lights = blam_sim::objects::object_lights_halo4::h4_effect_cheap_lights(&objects, &flags, &tag_source, &source.definitions_root);
+        effect_cheap_lights = blam_sim::objects::object_lights_halo4::h4_effect_cheap_lights(&objects, &flags, &reader, &source.definitions_root);
         notes.push(format!("effect cheap lights: {}", effect_cheap_lights.len()));
         // H4-FX-2: the started effects' `ligh` marker lights, drawn with the
         // attached ones (`attached_lights::h4_effect_marker_lights`).
-        let marker_lights = blam_sim::objects::object_lights_halo4::h4_effect_marker_lights(&objects, &flags, &tag_source, &source.definitions_root);
+        let marker_lights = blam_sim::objects::object_lights_halo4::h4_effect_marker_lights(&objects, &flags, &reader, &source.definitions_root);
         notes.push(format!("effect marker lights: {}", marker_lights.len()));
         attached_lights.extend(marker_lights);
         // H4-FX-3: the started effects' area screen effects (`sefc` parts)
@@ -1732,7 +1732,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         screen_effects = blam_sim::effects::screen_effect_halo4::h4_level_screen(
             &objects,
             &flags,
-            &tag_source,
+            &reader,
             &source.definitions_root,
             &level.scenario.path,
             blam_sim::game::game_time::STILL_TIME,
@@ -1892,7 +1892,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         step("halo4 object shadows", &mut timings);
 
         // 9. Lens flares: the flags' and the attachments'.
-        let mut sources = halo4_flare_sources(level, &objects, &assembly.lens_flares, &provider, &blam_sim::game::game_rules::rules(Some(provider.game())).sim);
+        let mut sources = halo4_flare_sources(level, &objects, &assembly.lens_flares, &provider, crate::host::render_sim_rules(Some(provider.game())));
         halo4_effect_flag_flares(&mut sources, &assembly.effects, &provider);
         notes.extend(sources.warnings.iter().take(20).map(|w| format!("flares: {w}")));
         stats.flare_sources = sources.sources.len();
@@ -1942,8 +1942,8 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
             // A gobo whose bitmap does not load is none (the game's −1 index).
             let gobo = H4Gobo::of(light, &tag_source, |path| host.bitmap_loads(&tag_source, path));
             // A shadowed screen-space spot reads its map (G-H4f, `games::halo4::light_shadows`).
-            let shadow = if light.definition.shadows { H4LightShadow::of(light, gobo_aspect(&tag_source, light)) } else { None };
-            match H4ScreenLight::new(&mut shaders, &tag_source, lit, shadowed_technique(light, gobo.is_some(), shadow.is_some())) {
+            let shadow = if light.definition.shadows { H4LightShadow::of(light, gobo_aspect(&reader, light)) } else { None };
+            match H4ScreenLight::new(&mut shaders, &reader, lit, shadowed_technique(light, gobo.is_some(), shadow.is_some())) {
                 Ok(made) => {
                     stats.gobos += usize::from(gobo.is_some());
                     built.push(made.with_exposure(lighting.exposure.clone()).with_gobo(gobo).with_shadow(shadow));
@@ -1956,7 +1956,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         }
         for lit in attached_lights {
             let technique = lit.technique();
-            match H4ScreenLight::new(&mut shaders, &tag_source, lit, technique) {
+            match H4ScreenLight::new(&mut shaders, &reader, lit, technique) {
                 Ok(made) => built.push(made.with_exposure(lighting.exposure.clone())),
                 Err(why) => {
                     stats.lights_left_out += 1;
@@ -1966,7 +1966,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         }
         for turning in turning_lights {
             let technique = turning.built.technique();
-            match H4ScreenLight::new(&mut shaders, &tag_source, turning.built, technique) {
+            match H4ScreenLight::new(&mut shaders, &reader, turning.built, technique) {
                 Ok(made) => built.push(made.with_exposure(lighting.exposure.clone()).with_relight(turning.relight)),
                 Err(why) => {
                     stats.lights_left_out += 1;
@@ -1976,7 +1976,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         }
         for (lit, fades) in effect_cheap_lights {
             let technique = lit.technique();
-            match H4ScreenLight::new(&mut shaders, &tag_source, lit, technique) {
+            match H4ScreenLight::new(&mut shaders, &reader, lit, technique) {
                 Ok(made) => built.push(made.with_exposure(lighting.exposure.clone()).with_cheap_fades(fades)),
                 Err(why) => {
                     stats.lights_left_out += 1;
@@ -2285,7 +2285,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         && !assembly.light_cones.is_empty()
     {
         let (first_mesh, first_instance) = (scene.scene.meshes.len() as u32, scene.scene.instances.len() as u32);
-        let built = h4_light_cones_layer(&mut scene.scene, &assembly.light_cones, &tag_source, &mut shaders, &lighting.exposure);
+        let built = h4_light_cones_layer(&mut scene.scene, &assembly.light_cones, &reader, &mut shaders, &lighting.exposure);
         name_layer(scene, 5, first_instance..scene.scene.instances.len() as u32, first_mesh);
         stats.light_cones = built.cones;
         stats.light_cones_left_out = built.left_out;
@@ -2581,7 +2581,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
     let exposure_stages = match (&bloom, &camera_fx) {
         (Some(_), Some(fx)) => {
             use crate::render::screen_postprocess_halo4::bloom_mini;
-            use crate::render::screen_postprocess_halo4::h4_exposure_stage;
+            use crate::render::screen_postprocess_halo4::exposure::h4_exposure_stage;
             use crate::render::render_stages::TargetRef;
             let target = TargetRef::Frame(frame.targets.len() as u32);
             frame.targets.push(crate::render::render_stages::TargetDesc {
@@ -2899,7 +2899,7 @@ impl Halo4Part {
             // The camera cluster's sensitivity.
             let cluster = self.cluster.lock().ok().and_then(|held| *held);
             let chosen = exposure.stage(fx.entry_index(cluster)).clone();
-            if let Some(stage) = frame.stages.iter_mut().find(|s| s.name == crate::render::screen_postprocess_halo4::H4_EXPOSURE_STAGE) {
+            if let Some(stage) = frame.stages.iter_mut().find(|s| s.name == crate::render::screen_postprocess_halo4::exposure::H4_EXPOSURE_STAGE) {
                 *stage = chosen;
             }
         }

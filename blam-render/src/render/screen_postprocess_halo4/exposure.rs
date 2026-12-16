@@ -125,8 +125,4 @@ mod tests {
         assert_ne!(exposure_shader(0.3).id(), shader.id());
         assert_eq!(H4_EXPOSURE_WEIGHTS[5 * 18 + 8], 255);
     }
-
-    /// `calculate_new_value`'s movement: relative, the step is `(t − e) ·
-    /// blend`, never past `maximum change`; absolute, the whole way up to
-    /// it. The must-disagree case: Halo 3's rule (`min(blend, |e − t|·0.05)`
 }

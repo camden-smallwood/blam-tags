@@ -42,7 +42,7 @@ use blam_sim::tag_files::tag_fields::elements;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderStage, StageSource};
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::{BitmapSource, constant_texture};
@@ -164,7 +164,7 @@ pub struct ShaftMaterial {
 
 /// Explicit 209's material (`globals\materials\light_shafts`): its shader's
 /// path and parameters.
-pub fn shaft_material(reader: &TagReader) -> Result<(String, ShaftMaterial), String> {
+pub fn shaft_material(reader: &TagLoader) -> Result<(String, ShaftMaterial), String> {
     let path = h4_explicit_path(reader, LIGHT_SHAFTS_EXPLICIT, ExplicitStage::Pixel)?;
     let tag = reader.load(&path, "material", *b"mat ").map_err(|e| format!("{path}: {e}"))?;
     let shader = blam_tags::material::Material::from_tag(&tag).shader;
@@ -216,7 +216,7 @@ pub struct H4ShaftPass {
 impl H4ShaftPass {
     /// Pass `kind` reading `source`, its targets from frame target `base`.
     pub fn new(shaders: &mut H4Shaders, tag_source: &TagSource, kind: ShaftPassKind, base: u32) -> Result<Self, String> {
-        let reader = TagReader::new(tag_source);
+        let reader = crate::host::loader(tag_source);
         let (path, technique, material) = match kind {
             ShaftPassKind::Downsample => (h4_explicit_path(&reader, BLOOM_DOWNSAMPLE_EXPLICIT, ExplicitStage::Pixel)?, 3, ShaftMaterial::default()),
             ShaftPassKind::Extract => {
@@ -613,7 +613,7 @@ mod tests {
             eprintln!("halo4_light_shaft_passes_validate_in_naga: kit skipped (no Halo 4 kit)");
             return;
         };
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let (shader, material) = shaft_material(&reader).expect("explicit 209's material");
         eprintln!("NOTE explicit 209: {shader}, {material:?}");
         assert!(shader.contains("volumetric_light_shafts"));

@@ -1,6 +1,6 @@
 //! An effect's material: its shader resolved for the effect passes.
 
-use blam_sim::tag_files::tag_loader::PreviewLoader;
+use crate::host::RenderLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use super::shader::{ENTRY_DEFAULT, H4Shader, read_shader};
 use super::resolve::{Frames, bake_material, baked_texture};
@@ -49,7 +49,7 @@ impl H4EffectMaterial {
 
 /// Bake `material` and translate its `_default` technique's `vertex_pass`
 /// with its `_default` pixel shader, through the load's caches
-/// ([`TagReader::with_resolve_caches`]): a shader every particle, tracer or
+/// ([`TagLoader::with_resolve_caches`]): a shader every particle, tracer or
 /// light volume of the load names is read and parsed once.
 pub fn resolve_h4_effect_material(
     reader: &blam_sim::tag_files::tag_loader::TagLoader,

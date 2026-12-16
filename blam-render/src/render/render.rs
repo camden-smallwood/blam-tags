@@ -98,7 +98,7 @@ use crate::render::render_stages::StageKind;
 use crate::render::render_stages::TargetFormats;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
-use crate::render::render_plain;
+use crate::render::render_plain as plain;
 use crate::render::render_sort::SortKey;
 use crate::render::render_sort::back_to_front_split;
 use crate::cache::ResourceCaches;
@@ -187,7 +187,7 @@ pub fn frame_caches_off(part: &str) -> bool {
         let listed = LISTED.get_or_init(|| std::env::var("BABOON_FRAME_OFF").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default());
         FRAME_CACHES_OFF.get() || FRAME_PART_OFF.get() == Some(part) || listed.iter().any(|p| p == part)
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         let _ = part;
         false
@@ -1774,7 +1774,6 @@ pub fn run_frame(
 
 use blam_sim::camera::orbiting_camera::OrbitProjection as ModelGpuCamera;
 use blam_sim::models::models::{LoadedRenderModel, RenderModelLayer};
-use blam_sim::objects::object_functions::has_effects;
 use blam_sim::objects::objects_halo1::CeFrame;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use crate::render::render_halo2::H2Frame;
@@ -1977,7 +1976,7 @@ impl ModelGpuFrame {
         }
         // What draws, lights or simulates outside the passes runs whatever
         // the passes do.
-        if self.object_moves && has_effects(&self.preview) {
+        if self.object_moves && self.preview.any_feature(|list| !list.is_empty()) {
             return true;
         }
         let Some(textures) = self.textures.as_ref() else {
@@ -3854,11 +3853,13 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) colour: vec4<f32> 
     }
 }
 
-// ---- merged from the other branch (add/add) ----
 
 use crate::render::render_transparents::TRANSPARENT_ENTRY;
+#[cfg(test)]
 use crate::render::render_transparents::TransparentCount;
+#[cfg(test)]
 use crate::render::render_transparents::structure_transparents;
+#[cfg(test)]
 use crate::render::render_transparents::transparents_stage;
 use crate::render::render_patchy_fog::PATCHY_FOG;
 use crate::render::render_patchy_fog::PATCHY_FOG_STRIDE;
@@ -5007,7 +5008,6 @@ struct TwoOut {
     }
 }
 
-// ---- merged from the other branch (add/add) ----
 
 
 use blam_sim::camera::flying_camera::FlyingCamera;

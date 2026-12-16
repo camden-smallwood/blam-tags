@@ -28,30 +28,30 @@ use crate::gpu_particle::light_volume_gpu_reach::{STRIP_CORNERS, empty_storage};
 /// field and the particle field whose tracks carried strips follow, and the
 /// frame they were stepped to.
 pub struct StripState {
-    strips: Vec<Arc<Gen3StripAt>>,
-    field: Gen3StripField,
-    tracks: ParticleField,
-    track_onsets: EffectOnsets,
-    onsets: EffectOnsets,
+    pub(crate) strips: Vec<Arc<Gen3StripAt>>,
+    pub(crate) field: Gen3StripField,
+    pub(crate) tracks: ParticleField,
+    pub(crate) track_onsets: EffectOnsets,
+    pub(crate) onsets: EffectOnsets,
     /// Each strip's onset and whether it shows, this frame.
-    drawn: Vec<(f32, bool)>,
-    values: HashMap<u8, FunctionValues>,
-    bones: Option<Arc<Vec<[f32; 4]>>>,
-    lighting: [[f32; 4]; 10],
-    stops: f32,
-    time: f32,
+    pub(crate) drawn: Vec<(f32, bool)>,
+    pub(crate) values: HashMap<u8, FunctionValues>,
+    pub(crate) bones: Option<Arc<Vec<[f32; 4]>>>,
+    pub(crate) lighting: [[f32; 4]; 10],
+    pub(crate) stops: f32,
+    pub(crate) time: f32,
     /// The corners at the last view asked, per strip.
-    view: Option<View>,
-    parts: Vec<StorageData>,
+    pub(crate) view: Option<View>,
+    pub(crate) parts: Vec<StorageData>,
     /// Corners drawn at the last view.
-    corners: usize,
+    pub(crate) corners: usize,
 }
 
 impl StripState {
     /// The strips stepped to `frame` (`advance_particles`, then
     /// `advance_strips`), each one's onset and showing read as `draw_strip`
     /// reads them.
-    fn advance(&mut self, frame: &ModelGpuFrame, stops: f32) {
+    pub(crate) fn advance(&mut self, frame: &ModelGpuFrame, stops: f32) {
         let view = camera_view_frame(&frame.camera);
         let bones = frame.bones.as_ref().map(|bones| bones.as_slice());
         let values = |object: u8| frame.function_values_of_object(object);
@@ -112,7 +112,7 @@ impl StripState {
 
 /// The strips' corner feed (`CornerFeed`), part `i` strip `i`.
 pub struct StripFeed {
-    state: Mutex<StripState>,
+    pub(crate) state: Mutex<StripState>,
 }
 
 impl StripFeed {

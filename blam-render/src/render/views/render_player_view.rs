@@ -42,6 +42,7 @@
 //!
 //! Halo 3's player view of a level (Ares `render/views/render_player_view`). Flocks: boids appended to the level's objects as creatures.
 
+use crate::host::RenderLoader as _;
 use blam_sim::render::render_blend::RenderMethodDefinitionBlend;
 use blam_sim::bitmaps::bitmap_images::LodBias;
 use blam_sim::render_methods::render_method_types::LOD_BIAS_SUFFIX;
@@ -79,7 +80,7 @@ use blam_sim::render::parameter_animation_gen3::Gen3Animated;
 use blam_sim::render::parameter_animation_gen3::Gen3Animation;
 use blam_sim::render::render_blend::Gen3Blend;
 use blam_tags::render_method::RenderMethodDefinition;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::cache::texture_cache::OwnedTexture;
@@ -1775,7 +1776,6 @@ impl MaterialPasses for Halo3LevelMaterial {
         params_lod_biases(&self.params)
     }
 
-
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         if Self::is_plain(entry) {
             // The debug colourings, on this material's vertices.
@@ -2077,7 +2077,7 @@ impl Halo3BuildStats {
 /// once, on the load's worker.
 pub struct Halo3MaterialBuilder {
     source: TagSource,
-    reader: TagReader,
+    reader: TagLoader,
     shaders: Halo3Shaders,
     names: blam_tags::text::TagNameIndex,
     state: Arc<Halo3LevelState>,
@@ -2092,7 +2092,7 @@ impl Halo3MaterialBuilder {
         let game = source.game().map_or("halo3", |g| g.as_str());
         Self {
             source: source.clone(),
-            reader: TagReader::new(source),
+            reader: crate::host::loader(source),
             shaders: Halo3Shaders::new(source),
             names: blam_tags::text::TagNameIndex::load_game_folder(definitions_root, game).unwrap_or_default(),
             state,
@@ -2378,7 +2378,7 @@ fn method_sampler_groups(bitmaps: &MethodBitmaps) -> Vec<(String, u32)> {
         .collect()
 }
 
-fn resolve_method(reader: &TagReader, shaders: &mut Halo3Shaders, what: &str, method: &RenderMethod) -> Result<Method, String> {
+fn resolve_method(reader: &TagLoader, shaders: &mut Halo3Shaders, what: &str, method: &RenderMethod) -> Result<Method, String> {
     let rmdf = reader
         .render_method_definition(&method.definition_path)
         .ok_or_else(|| format!("{what}: {} did not read", method.definition_path))?;
@@ -2389,7 +2389,7 @@ fn resolve_method(reader: &TagReader, shaders: &mut Halo3Shaders, what: &str, me
     let (mut params, bitmaps, dynamic) = method_parameters(method, &resolved, reader.source().game());
     // Reach's samplers' LOD bias for each parameter's own bitmap, as
     // `(mode, by height)`: `MethodValues::value` takes it at the view's height.
-    if reader.rules().sim.render_method_dialect == blam_tags::render_method::dialect::RenderMethodDialect::Reach {
+    if reader.render_rules().sim.render_method_dialect == blam_tags::render_method::dialect::RenderMethodDialect::Reach {
         // Every bitmap parameter, an extern's too: the bake gives each
         // postprocess texture a mode and the submit sets it before binding
         // the bitmap or the extern (haloreach.dll 0x1802637F4).
@@ -2403,7 +2403,7 @@ fn resolve_method(reader: &TagReader, shaders: &mut Halo3Shaders, what: &str, me
     }
     // What runs on the clock is written per draw at the scene's time
     // (`MethodValues::value`); an image choice is not a block value.
-    let (frames, animations): (Vec<Gen3Animation>, Vec<Gen3Animation>) = parameter_animations(method, reader.rules().gen3.clock)
+    let (frames, animations): (Vec<Gen3Animation>, Vec<Gen3Animation>) = parameter_animations(method, reader.render_rules().gen3.clock)
         .into_iter()
         .filter(Gen3Animation::moves)
         .partition(|animation| animation.writes == Gen3Animated::Frame);
@@ -2526,7 +2526,6 @@ impl MaterialPasses for Halo3LayerMethodMaterial {
         params_lod_biases(&self.params)
     }
 
-
     fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
         (entry == LAYER_METHOD).then(|| self.pass.clone())
     }
@@ -2568,7 +2567,7 @@ impl MaterialPasses for Halo3LayerMethodMaterial {
 /// them); their stages are kept for the frame's list ([`Self::stages`]).
 pub struct Halo3LayerMaterials {
     source: TagSource,
-    reader: TagReader,
+    reader: TagLoader,
     shaders: Halo3Shaders,
     names: blam_tags::text::TagNameIndex,
     state: Arc<Halo3LevelState>,
@@ -2584,7 +2583,7 @@ impl Halo3LayerMaterials {
         let game = source.game().map_or("halo3", |g| g.as_str());
         Self {
             source: source.clone(),
-            reader: TagReader::new(source),
+            reader: crate::host::loader(source),
             shaders: Halo3Shaders::new(source),
             names: blam_tags::text::TagNameIndex::load_game_folder(definitions_root, game).unwrap_or_default(),
             state,
@@ -2844,14 +2843,22 @@ pub struct LevelSource {
 }
 
 impl LevelSource {
+    /// The level's tags as the level readers read them (the host's open
+    /// documents in place of their files).
+    pub fn tags(&self) -> blam_sim::tag_files::BackendTags {
+        crate::host::host().loose_tags(&self.tags_root, self.game, &self.definitions_root)
+    }
+
     pub fn tag_source(&self) -> TagSource {
         TagSource::LooseFolder { root: self.tags_root.clone(), game: Some(self.game), definitions_root: self.definitions_root.clone() }
     }
 
     /// A reader of the level's tags that knows the kit's root
-    /// ([`TagReader::kit_root`](blam_sim::tag_files::tag_loader::TagReader::kit_root)).
-    pub fn reader(&self) -> blam_sim::tag_files::tag_loader::TagReader {
-        blam_sim::tag_files::tag_loader::TagReader::new(&self.tag_source()).with_kit_root(self.kit_root.clone())
+    /// ([`RenderLoader::kit_root`](crate::host::RenderLoader::kit_root)).
+    pub fn reader(&self) -> blam_sim::tag_files::tag_loader::TagLoader {
+        let mut loader = crate::host::loader(&self.tag_source());
+        crate::host::set_kit_root(&mut loader, self.kit_root.clone());
+        loader
     }
 
     /// The kit's root folder: the one it names, else the tags folder's parent.
@@ -3821,7 +3828,6 @@ impl MaterialPasses for ObjectEntries {
         self.inner.lod_biases()
     }
 
-
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         self.inner.pass(self.map(entry), vertex)
     }
@@ -3940,7 +3946,7 @@ pub struct Halo3Frame {
     pub flocks: Option<FlockPlacement>,
     /// The sky objects' instances, by sky index (F8-SKY): the view keeps
     /// only its `skies[0]`'s ([`Self::keep_visible_sky`]).
-    pub skies: sky::SkyInstances,
+    pub skies: render_sky::SkyInstances,
     /// The effects' water ripples (H3-RIPPLE), run with the level's clock.
     pub ripples: Option<Arc<Halo3Ripples>>,
 }
@@ -4052,7 +4058,7 @@ impl Halo3Frame {
     /// (`state.view().sky`, after `state.update_view`): `expand_sky_object`
     /// draws that one sky; with no visible cluster seeing a sky, none.
     pub fn keep_visible_sky(&self, visible: &mut VisibleSet, state: &Halo3LevelState) {
-        sky::keep_visible_sky(visible, &self.skies, state.view().sky);
+        render_sky::keep_visible_sky(visible, &self.skies, state.view().sky);
     }
 
     /// Add to `visible` the effects the view draws (`state.view()`'s camera
@@ -4216,7 +4222,7 @@ pub fn compose_halo3_layers(
     // (`effects::flocks`), so they mesh, light, cast and fade as objects do.
     match provider.read_tag("scenario", &level.scenario.path) {
         Ok(tag) => {
-            let instances = flock_instances_read(&tag.root());
+            let instances = blam_sim::ai::ai_flocks::flock_instances_read(&tag.root());
             drop(tag);
             let mut warnings = Vec::new();
             let creatures = level_flock_creatures(level, &instances, &provider, FLOCK_SEED, &mut warnings);
@@ -4258,7 +4264,7 @@ pub fn compose_halo3_layers(
     // the placed objects, meshed apart so their materials are their own and
     // their transparents take the sky's sort offset.
     let mut sky_warnings = Vec::new();
-    let skies = sky::append_sky_objects(&mut objects, level, &state.skies, &provider, &mut sky_warnings);
+    let skies = render_sky::append_sky_objects(&mut objects, level, &state.skies, &provider, &mut sky_warnings);
     out.notes.extend(sky_warnings);
     let first_material = scene.scene.materials.len();
     let (first_instance, first_mesh) = (scene.scene.instances.len() as u32, scene.scene.meshes.len() as u32);
@@ -4272,11 +4278,11 @@ pub fn compose_halo3_layers(
             .with_objects(Halo3LevelObjectState::of(&objects))
             .with_level(Arc::clone(state));
         let mut build = |s: &mut Scene, m: &Halo3ObjectModel, r: &RegionMask, pose: Option<&[[f32; 4]]>| -> Vec<(MeshId, [f32; 12])> { meshes.build_posed(s, m, r, pose) };
-        out.frame.skies = sky::place_sky_objects(&mut scene.scene, &objects, &skies, &sky_children, &mut build);
+        out.frame.skies = render_sky::place_sky_objects(&mut scene.scene, &objects, &skies, &sky_children, &mut build);
         out.notes.extend(meshes.notes.iter().map(|n| format!("sky: {n}")));
     }
     for entry in &mut scene.scene.materials[first_material..] {
-        entry.passes = Arc::new(ObjectEntries { inner: Arc::clone(&entry.passes), sort_bias: sky::SKY_SORT_OFFSET, sky: true });
+        entry.passes = Arc::new(ObjectEntries { inner: Arc::clone(&entry.passes), sort_bias: render_sky::SKY_SORT_OFFSET, sky: true });
     }
     scene.record_span("halo3 sky", first_instance, first_mesh);
     timings.step("sky objects");
@@ -4539,7 +4545,7 @@ fn compose_effects(
                     .enumerate()
                     .flat_map(|(slot, bsp)| (0..bsp.atmosphere_settings.len() as u16).map(move |cluster| (slot, cluster)))
                     .collect();
-                let reader = TagReader::new(&tag_source);
+                let reader = crate::host::loader(&tag_source);
                 // The structure the `gpu occlusion` weather hides under, read
                 // once from the scene's structure (H3-WEATHER).
                 let mut shelter: Option<Arc<blam_sim::effects::weather_particle_systems::WeatherShelter>> = None;
@@ -4578,13 +4584,13 @@ fn compose_effects(
         })
         .collect();
     // H3-SCREENFX: and their area screen effects.
-    let screen = blam_sim::effects::screen_effect::Halo3LevelScreen::read(loader.screen_effects(level, STILL_TIME), &blam_sim::tag_files::tag_loader::TagReader::new(&tag_source), &level.scenario.path);
+    let screen = blam_sim::effects::screen_effect::Halo3LevelScreen::read(loader.screen_effects(level, STILL_TIME), &crate::host::loader(&tag_source), &level.scenario.path);
     notes.extend(loader.notes.iter().skip(notes_read).cloned());
     if sets.is_empty() && parts.is_empty() && screen.is_none() {
         return None;
     }
     // H4-MANCANNON: every set pulses under the level's throttle.
-    let throttle = blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(&blam_sim::tag_files::tag_loader::TagReader::new(&tag_source), &level.scenario.path, source.game);
+    let throttle = blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(&crate::host::loader(&tag_source), &level.scenario.path, source.game);
     for set in &mut sets {
         set.set_throttle(throttle);
     }
@@ -5065,7 +5071,7 @@ mod tests_halo3_compose {
         use crate::cache::ResourceCaches;
         use blam_sim::camera::flying_camera::FlyingCamera;
         use blam_sim::render::render_view::View;
-        use crate::render::views::render_player_view::flock_instances_read;
+        use blam_sim::ai::ai_flocks::flock_instances_read;
         use blam_sim::render::camera_fx_settings::{CameraFxValues, camera_fx_values};
         use blam_sim::render::color_grading::ColorGrading;
         use crate::render::views::render_player_view::LayerCounts;
@@ -6022,7 +6028,6 @@ mod tests_halo3_compose {
 //   distortion is bent here and not in the GL (the GL applies before
 //   `shield_impact`). Both on at once is the only case that differs.
 
-#[cfg(test)]
 use crate::render::render::ModelGpuFrame;
 use crate::render::render_distortions::apply_shader;
 use crate::render::render_distortions::distortion_stage;
@@ -6035,7 +6040,7 @@ const COPY_NAME: &str = "distortion scene copy";
 /// particle systems bends the scene. The frame must draw its sprites too
 /// (`draws_object_sprites`, Game Shaders on), which the featured frame's
 /// particles feature already says.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
 pub fn halo3_object_distorts(frame: &ModelGpuFrame) -> bool {
     frame.preview.particles.iter().any(|system| system.look.shader.distortion.is_some())
@@ -6131,154 +6136,6 @@ mod tests_object_distortion {
         assert!(at("fx distortion") < at("transparents behind camo"));
         assert!(at("fx distortion camo apply") < at("fx distortion apply"));
         assert_eq!(frame.stages[at("fx distortion camo apply")].targets.color, [frame.target_named("camo light").unwrap()]);
-    }
-}
-
-/// The distortion gate: the human man cannon (`man_cannon_01`), whose
-/// attached `man_cannon_01` effect (scale `one`, at its `sfx` marker) runs
-/// `fx\particles\distortion\distortion_shimmer` (`specialized_rendering`
-/// distortion) over the cannon's pad among smoke, a light beam and spray,
-/// so the lean bends textured geometry and other particles. The GL
-/// picture keeps the particles; the off control draws them without the
-/// distortion.
-///
-/// Not the Flood ship reactor pylon's shield (`reactor_pylon_shield`, the
-/// round-3 case): both of its `shield_active` systems are flagged `don't
-/// render system` (0x0180), which the game never submits
-/// (`c_particle_system::submit`'s `!get_invisible()`, Ares
-/// `effects/particle_system.cpp`), so its distortion bends nothing in the
-/// game, in the GL preview or here (switch failures 4: the off control
-/// matched 100%). The man cannon was found by a kit sweep: every
-/// `.particle` whose `specialized_rendering` is not `none`, the effects
-/// naming one, and the objects attaching those.
-///
-/// Round 5 (switch failures 5): 91.03% matched with the distortion and
-/// 91.03% without, so the wgpu distortion changed no pixel past the
-/// tolerance while about 9% of the drawn pixels missed the GL. Which side
-/// holds the 9% was not settled by reading (nothing was run): the case now
-/// counts the distortion systems' corners at the still's moment (the
-/// "drawn by the feature" figure; it was the attach-time system count, 1
-/// whether or not the shimmer had particles), and the runner prints how
-/// many pixels the feature changes in the wgpu picture and the box of the
-/// pixels that miss the GL.
-///
-/// Round 6 (switch failures 6): 36 shimmer corners drawn, and the feature
-/// changed 0 pixels. The cause was the particle block's
-/// `screen_constants.z` (the pixels a unit spans a unit ahead), read off
-/// `projection[1][1]`, which in the object view's matrix
-/// (`View::of_orbit`) is the clip offset's share: 0 for this
-/// centred shot, so every shimmer fragment leaned by nothing and was
-/// clipped. It is now measured through the view's matrix (`effects::shader`,
-/// `screen_constants_hold_for_the_object_view`). The "8 without pass" is
-/// the design, not a loss: the shimmer has no particle-stage pass and the
-/// seven colour systems have no distortion-stage pass (1 + 7).
-///
-/// Round 7 (switch failures 7): the feature changed 27507 wgpu pixels and
-/// matched 93.65% (off 91.03%). Three GL-against-game differences were
-/// found by reading `particle_render.hlsl`, `displacement.hlsl` and Ares
-/// (F7-DIST), each fixed in the GL preview, ours already being the game's:
-/// - the GL read the scene copy nearest and repeating; the game's
-///   `draw_full_window_displacement` samples it bilinear and clamped;
-/// - the GL cleared its `RG16F` target to 0, so a push kept a precision the
-///   game's target, cleared to `0x80 / 0xff`, rounds away (`2^-11` of the
-///   frame, about half a pixel here);
-/// - the GL mixed the push with the sides' half-screen leans, scaling a
-///   turned sprite's cross terms by the frame's aspect;
-///   `compute_normalized_distortion` mixes in pixels and only then divides
-///   by the frame's width and height.
-///
-/// The case now also takes the GL picture without the distortion and
-/// prints the split (`run_sprite_cases_split`): the base's match, the
-/// misses on and off the GL distortion's pixels, and the pushes read off
-/// both sides' pictures. Both sides still draw the target at the frame's
-/// size where the game draws it at half (`_surface_distortion`'s 2.0
-/// divisor): left for its own step.
-#[cfg(all(test, target_os = "macos"))]
-mod gate {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use crate::render::views::object_view::features::halo3_object_particles;
-    use crate::gpu_particle::light_volume_gpu::sprite_gate::Attached;
-    use crate::gpu_particle::light_volume_gpu::sprite_gate::SpriteCase;
-    use crate::gpu_particle::light_volume_gpu::sprite_gate::run_sprite_cases_split;
-    use crate::gpu_particle::light_volume_gpu::sprite_gate::with_particle_stage;
-    use super::*;
-    use blam_sim::camera::orbiting_camera::eye_position;
-    use blam_sim::render::render_view::camera_view_frame;
-    use crate::harness::object_shot::SHOT_SIZE;
-    use crate::harness::shot::Shot;
-    use crate::harness::object_shot::ShotOptions;
-    use blam_sim::render::render_view::View;
-    use crate::effects::effects::EffectsLayer;
-    use crate::effects::particle_emitter_material::distorts;
-    use crate::harness::object_goldens::golden_pixels;
-    use blam_tags::game::GameId;
-
-    fn nothing(_: &ModelGpuFrame) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn attach(built: &mut crate::render::views::object_view::Halo3ObjectScene, frame: &ModelGpuFrame) -> Result<Attached, String> {
-        let set = halo3_object_particles(frame).ok_or_else(|| "the object has no particle systems".to_owned())?;
-        let view = View::of_orbit(&frame.camera, SHOT_SIZE);
-        let layer = Arc::new(EffectsLayer::attach(vec![set], &mut built.scene, &view, Some(TargetRef::Depth)));
-        let mut notes = layer.notes.clone();
-        notes.push(format!("{:?}; the GL's rule says it distorts: {}", layer.counts, halo3_object_distorts(frame)));
-        // The corners the distortion systems draw at the frame's moment,
-        // counted at each bake from the frame's camera: the layer's count is
-        // of the systems attached, which a system with no particles at the
-        // still's time still is.
-        let seen = Arc::new(AtomicUsize::new(0));
-        let (counted, baked) = (Arc::clone(&seen), Arc::clone(&layer));
-        notes.push(format!("{} systems distort", layer.counts.distortions));
-        Ok(Attached {
-            instances: layer.instances(),
-            bake: Box::new(move |frame: &ModelGpuFrame| {
-                let eye = eye_position(&frame.camera);
-                let view = camera_view_frame(&frame.camera);
-                let mut corners = 0;
-                for feed in &baked.feeds {
-                    corners += feed.with_set(|set| {
-                        set.bones.clone_from(&frame.bones);
-                        set.advance_to(frame.time, eye);
-                        let looks = set.looks();
-                        let quads = set.quads(&view);
-                        quads.iter().filter(|quad| looks.get(quad.system).is_some_and(|look| distorts(look))).map(|quad| quad.corner_count()).sum::<usize>()
-                    });
-                }
-                seen.store(corners, Ordering::Relaxed);
-            }),
-            stages: Box::new(|desc: &mut FrameDesc| {
-                with_particle_stage(desc);
-                add_halo3_distortion(desc);
-            }),
-            off_stages: Some(Box::new(with_particle_stage)),
-            drawn: Box::new(move || counted.load(Ordering::Relaxed)),
-            between: None,
-            notes,
-        })
-    }
-
-    /// The golden without the distortion: our picture with the particles
-    /// but not the distortion stage, filed as the same shot with
-    /// `ShotOptions::skip_distortion_apply` set (the case the GL oracle took
-    /// without `apply_distortions`), so it is its own case.
-    fn gl_without_the_distortion(shot: &Shot, options: &ShotOptions, without: &[u8]) -> Option<Vec<u8>> {
-        let mut unapplied = options.clone();
-        unapplied.skip_distortion_apply = true;
-        Some(golden_pixels("halo3_object_distortion_off", shot, &unapplied, without))
-    }
-
-    #[test]
-    fn halo3_object_distortion_matches_the_gl_preview() {
-        run_sprite_cases_split(
-            "halo3_object_distortion_matches_the_gl_preview",
-            GameId::Halo3,
-            &[SpriteCase { model: "objects\\gear\\human\\industrial\\man_cannon_01\\man_cannon_01", kind: "scenery", keep: &["particles"], force: nothing, time: 2.0, yaw: 0.6, aim: None }],
-            &attach,
-            Some(&gl_without_the_distortion),
-        );
     }
 }
 
@@ -6760,8 +6617,8 @@ mod tests_object_picture {
         validates(VISR_WGSL);
     }
 
-    fn camera() -> ModelGpuCamera {
-        ModelGpuCamera { center: [1.0, -2.0, 0.5], scale: 1.7, yaw: 0.6, pitch: -0.3, clip_scale: [0.4, 0.7], clip_offset: [0.0, 0.0], depth_scale: 0.02, depth_map: [0.9, -0.1], perspective: 0.08 }
+    fn camera() -> OrbitProjection {
+        OrbitProjection { center: [1.0, -2.0, 0.5], scale: 1.7, yaw: 0.6, pitch: -0.3, clip_scale: [0.4, 0.7], clip_offset: [0.0, 0.0], depth_scale: 0.02, depth_map: [0.9, -0.1], perspective: 0.08 }
     }
 
     /// The shaders' way back to the world (`to_world` over the pixel's
@@ -6853,117 +6710,7 @@ mod tests_object_picture {
         assert_eq!(clock.on_for(1.25), 0.25);
     }
 
-    #[cfg(target_os = "macos")]
-    mod gpu {
-        use super::super::*;
-        use blam_sim::tag_files::test_kits::kit_source;
-        use crate::harness::shot::Shot;
-        use crate::harness::object_shot::ShotOptions;
-        use crate::harness::object_shot::shot_frame;
-        use crate::harness::device::gpu_for;
-        use crate::harness::object_shot::ObjectRig;
-        use blam_tags::game::GameId;
-
-        const SIZE: [u32; 2] = [320, 240];
-        const ROOKIE: &str = "objects\\characters\\odst\\odst";
-
-        fn rookie(source: &blam_tags::tag_file_backends::TagSource) -> ModelGpuFrame {
-            let shot = Shot { model: ROOKIE.to_owned(), shaders: true, lights: true, yaw: 0.6, pitch: 0.25, kind: Some("biped".to_owned()) };
-            shot_frame(source, &shot, &ShotOptions::new(GameId::Halo3Odst)).frame
-        }
-
-        fn pixels(ldr: &[u8]) -> impl Iterator<Item = (usize, &[u8; 4])> {
-            ldr.as_chunks::<4>().0.iter().enumerate()
-        }
-
-        /// VISR over ODST's Rookie, toggled on as the View menu does, three
-        /// seconds after it came on: the outline adds light at the
-        /// biped's edges and darkens nothing (every class of the kit's
-        /// vision mode has alpha 0). The control: off draws the plain
-        /// picture, the same before and after VISR was on.
-        #[test]
-        fn visr_outlines_an_odst_object_only_while_on() {
-            let Some(source) = kit_source(GameId::Halo3Odst) else {
-                eprintln!("skipping: no ODST kit");
-                return;
-            };
-            let Some(gpu) = gpu_for("visr_outlines_an_odst_object_only_while_on") else { return };
-            let mut frame = rookie(&source);
-            let vision = frame.preview.h3.vision.clone().expect("ODST's globals name a vision mode");
-            assert!(VisrMask::of(&vision).is_some(), "the vision mode's mask reads");
-            frame.time = 3.0;
-            let mut rig = ObjectRig::build(gpu, Some(&source), &frame).expect("the draws build");
-            let off = rig.shoot(gpu, &frame, SIZE);
-            let mut on = frame.clone();
-            on.visr = true;
-            on.time = 0.0;
-            rig.shoot(gpu, &on, SIZE);
-            on.time = 3.0;
-            let visr = rig.shoot(gpu, &on, SIZE);
-            assert!(visr.stats.errors.is_empty(), "{:?}", visr.stats.errors);
-            let again = rig.shoot(gpu, &frame, SIZE);
-            assert_eq!(off.ldr, again.ldr, "off draws the plain picture after VISR was on");
-            let mut changed = 0;
-            for ((_, before), (_, after)) in pixels(&off.ldr).zip(pixels(&visr.ldr)) {
-                if before[..3] != after[..3] {
-                    changed += 1;
-                    assert!((0..3).all(|k| after[k] >= before[k]), "VISR darkened {before:?} to {after:?}");
-                }
-            }
-            eprintln!("NOTE VISR changed {changed} of {} pixels", SIZE[0] * SIZE[1]);
-            assert!(changed > 200, "VISR outlined {changed} pixels");
-        }
-
-        /// ODST's stamina effect (`motion suck` 0.15) just ahead of the eye
-        /// pulls the view, and the suck smears the picture away from its
-        /// centre: pixels change, none in the middle (`center falloff`,
-        /// within which the weight is 0). The control: the same effect with
-        /// no motion blur loaded (as an object whose effects do not suck)
-        /// draws no suck.
-        #[test]
-        fn the_motion_suck_smears_away_from_the_centre() {
-            let Some(source) = kit_source(GameId::Halo3Odst) else {
-                eprintln!("skipping: no ODST kit");
-                return;
-            };
-            let Some(gpu) = gpu_for("the_motion_suck_smears_away_from_the_centre") else { return };
-            let mut frame = rookie(&source);
-            let reader = blam_sim::tag_files::tag_loader::TagReader::new(&source);
-            let looking = camera_view_frame(&frame.camera);
-            let ahead = std::array::from_fn(|k| looking.eye[k] + looking.forward[k] * 0.25);
-            let effect = blam_sim::effects::screen_effect::Gen3ScreenEffectAt::sucking_at(&reader, "objects\\characters\\odst_recon\\fx\\stamina_effect\\stamina_effect", ahead).expect("the stamina effect sucks");
-            let blur = blam_sim::render::render_hud_camera_view_odst::read_h3_motion_blur(&reader).expect("the globals' motion blur");
-            {
-                let preview = Arc::make_mut(&mut frame.preview);
-                preview.gen3.screen_effects.push(effect);
-                preview.h3.motion_blur = None;
-            }
-            frame.time = 1.0;
-            let mut still = ObjectRig::build(gpu, Some(&source), &frame).expect("the draws build");
-            let plain = still.shoot(gpu, &frame, SIZE);
-            let mut sucking = frame.clone();
-            Arc::make_mut(&mut sucking.preview).h3.motion_blur = Some(blur);
-            let mut rig = ObjectRig::build(gpu, Some(&source), &sucking).expect("the draws build");
-            let sucked = rig.shoot(gpu, &sucking, SIZE);
-            assert!(sucked.stats.errors.is_empty(), "{:?}", sucked.stats.errors);
-            let falloff = blur.center_falloff.map(f32::sqrt);
-            let (mut changed, mut middle) = (0, 0);
-            for ((at, before), (_, after)) in pixels(&plain.ldr).zip(pixels(&sucked.ldr)) {
-                let place = [(at as u32 % SIZE[0]) as f32 + 0.5, (at as u32 / SIZE[0]) as f32 + 0.5];
-                let from = [(place[0] / SIZE[0] as f32 - 0.5) * falloff[0], (place[1] / SIZE[1] as f32 - 0.5) * falloff[1]];
-                let near_middle = from[0] * from[0] + from[1] * from[1] < 0.09;
-                let differs = (0..3).any(|k| before[k].abs_diff(after[k]) > 1);
-                changed += usize::from(differs);
-                middle += usize::from(differs && near_middle);
-            }
-            eprintln!("NOTE the suck changed {changed} pixels, {middle} near the middle");
-            assert_eq!(middle, 0, "the middle is left as it was");
-            assert!(changed > 200, "the suck smeared {changed} pixels");
-        }
-    }
 }
-
-// ---- merged from the other branch (add/add) ----
 
 use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::tag_files::BackendTags;

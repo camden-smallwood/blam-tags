@@ -30,7 +30,7 @@ use crate::structures::structure_detail_objects_halo1::level::ce_place_detail_in
 use crate::render::render_structure_halo1::CeStructureBuilder;
 use blam_sim::decorators::decorator_tag_definitions::DecoratorSet;
 use crate::render::render::ModelGpuFrame;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::decorators::decorators::draw_from_direct_view;
 use crate::decorators::decorators::shown_types;
@@ -124,7 +124,7 @@ fn build(source: Option<&TagSource>, frame: &ModelGpuFrame, set: &DecoratorSet, 
     let source = source.ok_or("no editing kit to read the detail object shaders from")?;
     let mut builder = CeStructureBuilder::new(source).ok_or("the detail object shaders need a loose kit")?;
     let path = frame.preview.materials.first().map(|material| material.shader_path.clone()).unwrap_or_default();
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let tag = reader.load(&path, "detail_object_collection", *b"dobc").map_err(|error| format!("{path}: {error}"))?;
     let palette = assembly_collection(&tag, &path, collection, set.layout.fade);
     let instances = baked_instances(collection, &shown_types(set, frame));

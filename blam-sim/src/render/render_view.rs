@@ -246,6 +246,9 @@ pub fn posed_part(
 /// A 4x4 matrix, column major: `m[column][row]`.
 pub type Mat4 = [[f32; 4]; 4];
 
+/// The depth buffer's units: a 24-bit depth's steps (the depth bias's unit).
+pub const DEPTH_UNITS: f32 = (1 << 24) as f32;
+
 pub const MAT4_IDENTITY: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
 /// `a · b`.

@@ -101,7 +101,7 @@ use blam_shade::dxbc::{Library, Role};
 use blam_shade::interface::{
     Attribute, SamplerBinding, StorageBinding, TextureBinding, TextureKind as InterfaceTextureKind, UniformBlock, ValueType, sampler_binding, texture_binding,
 };
-use blam_tags::tag_source::TagSource;
+use blam_tags::tag_file_backends::TagSource;
 
 /// The lens flare stage's entry.
 pub const LENS_FLARE_ENTRY: EntryName = EntryName("h2 lens flares");

@@ -40,7 +40,7 @@ use crate::render_methods::render_method_submit_halo1::Dx9VertexStage;
 use blam_sim::render::render_blend_halo1::FramebufferBlend;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_tags::bitmap::SamplerKind;
-use crate::render_methods::render_method_submit_halo1::TagReader;
+use crate::render_methods::render_method_submit_halo1::TagLoader;
 use blam_sim::tag_files::tag_fields::argb;
 use blam_sim::tag_files::tag_fields::has_flag;
 use blam_sim::tag_files::tag_fields as fields;
@@ -545,7 +545,7 @@ fn chicago_pass(
 /// not be translated. An extra layer that cannot be is left out, and why is
 /// added to `layer_errors`, for the footer to say.
 pub fn ce_transparent_passes(
-    reader: &TagReader,
+    reader: &TagLoader,
     root: TagStruct<'_>,
     group: [u8; 4],
     bitmap: &mut impl FnMut(&str, SamplerKind) -> Option<Arc<Image>>,
@@ -608,7 +608,7 @@ impl LayerWalk {
 }
 
 fn ce_transparent_passes_walking(
-    reader: &TagReader,
+    reader: &TagLoader,
     root: TagStruct<'_>,
     group: [u8; 4],
     bitmap: &mut impl FnMut(&str, SamplerKind) -> Option<Arc<Image>>,

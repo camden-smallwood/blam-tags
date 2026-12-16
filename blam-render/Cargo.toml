@@ -11,15 +11,25 @@ blam-shade = { path = "../blam-shade" }
 wgpu = { version = "30", default-features = false, features = ["dx12", "glsl", "metal", "parking_lot", "static-dxc", "std", "vulkan", "wgsl"] }
 naga = { version = "=30.0.0", features = ["glsl-in", "wgsl-in", "msl-out", "spv-out", "hlsl-out", "wgsl-out"] }
 bytemuck = { version = "1", features = ["derive"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The shot harness's golden hashes (`harness::gates`, test-support).
+sha2 = { version = "0.10", optional = true }
+# The shot harness writes its pictures (`harness::gates`, test-support).
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
 [features]
 # The shot harness and goldens, for this crate's tests and a host's.
-test-support = ["blam-sim/test-support", "blam-shade/test-support"]
+test-support = ["blam-sim/test-support", "blam-shade/test-support", "dep:sha2", "dep:image"]
 
 [dev-dependencies]
 blam-tags = { path = "../blam-tags", features = ["test-kits"] }
 blam-sim = { path = "../blam-sim", features = ["test-support"] }
 blam-shade = { path = "../blam-shade", features = ["test-support"] }
+sha2 = "0.10"
+# Kit tests that write their pictures for a look.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [lints]
 workspace = true

@@ -87,7 +87,6 @@ use crate::render::render_stages::TargetSet;
 use blam_sim::render::render_exposure::REACH_DARK_MULTIPLIER;
 use blam_sim::render::screen_postprocess_reach::{reach_composite_gamma, reach_noise_offset, reach_noise_params};
 use blam_shade::interface::TextureKind as InterfaceTextureKind;
-pub(crate) use crate::render::views::object_view::bloom_at;
 
 /// The composite's entry.
 pub const SCREEN_COMPOSITE: EntryName = EntryName("reach_object_screen_composite");

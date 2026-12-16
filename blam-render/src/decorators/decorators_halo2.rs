@@ -91,7 +91,7 @@ use crate::render_methods::render_method_submit_dx9::Dx9DrawPass;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::decorators::decorators_halo2::DecoratorSlot;
 use blam_sim::render::render_primitive_halo2::H2LevelUse;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use crate::rasterizer::rasterizer_states::ShaderId;
@@ -132,7 +132,7 @@ use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::FrameDesc;
-use blam_tags::tag_source::TagSource;
+use blam_tags::tag_file_backends::TagSource;
 
 /// Bytes of one [`decorator_layout`] vertex.
 pub const DECORATOR_STRIDE: u32 = 136;
@@ -457,7 +457,7 @@ pub fn class_slot(kind: ClassKind) -> DecoratorSlot {
 
 /// A shader's transparent sort layer from its flags (M `0x6BD3F0`, as
 /// `level_resolve` reads it).
-fn sort_layer_of(reader: &TagReader, shader: &str) -> u8 {
+fn sort_layer_of(reader: &TagLoader, shader: &str) -> u8 {
     let Ok(tag) = reader.load(shader, "shader", *b"shad") else { return 3 };
     let flags: Vec<String> = tag.root().read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
     let has = |name: &str| flags.iter().any(|n| n == name);
@@ -505,7 +505,7 @@ type LayerPasses = Arc<Vec<(Dx9Layer, Dx9DrawPass)>>;
 
 /// Builds the materials of each (shader, slot, fade), pass by pass.
 struct DecoratorMaterials<'a> {
-    reader: &'a TagReader,
+    reader: &'a TagLoader,
     caches: crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
     rows: H2DecoratorRows,
     passes: HashMap<(String, DecoratorSlot), LayerPasses>,
@@ -762,7 +762,7 @@ pub fn set_preview_drawables(
     light: f32,
     fade: bool,
     shown: &[bool],
-    reader: &TagReader,
+    reader: &TagLoader,
     scene: &mut Vec<MaterialEntry>,
     rows: &H2DecoratorRows,
     notes: &mut Vec<String>,
@@ -798,7 +798,7 @@ pub fn set_preview_drawables(
 /// Every placement of `decorators` as meshes, materials (pushed into
 /// `scene`) and instances (module doc). `rows` receives nothing here: the
 /// caller fills it from the instances' `rows` once they are numbered.
-pub fn decorator_drawables(decorators: &Halo2Decorators, reader: &TagReader, scene: &mut Vec<MaterialEntry>, rows: &H2DecoratorRows, notes: &mut Vec<String>) -> DecoratorDrawables {
+pub fn decorator_drawables(decorators: &Halo2Decorators, reader: &TagLoader, scene: &mut Vec<MaterialEntry>, rows: &H2DecoratorRows, notes: &mut Vec<String>) -> DecoratorDrawables {
     let mut out = DecoratorDrawables::default();
     let root = root_corner(decorators);
     let mut sets: HashMap<u8, Option<SetEntry>> = HashMap::new();
@@ -883,7 +883,7 @@ mod tests {
             eprintln!("kit_water_named_constants_reach_the_block: kit skipped (no Halo 2 kit)");
             return;
         };
-        let reader = blam_sim::tag_files::tag_loader::TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let Ok(bsp) = reader.load("scenarios\\solo\\03a_oldmombasa\\earthcity_2", "scenario_structure_bsp", *b"sbsp") else {
             eprintln!("kit_water_named_constants_reach_the_block: no earthcity_2");
             return;
@@ -983,7 +983,7 @@ mod tests {
             return;
         };
         let source = blam_sim::tag_files::test_kits::kit_source_at(root, GameId::Halo2);
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let Ok(tag) = reader.load("scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa", "scenario", *b"scnr") else {
             eprintln!("kit_decorators_build: no 03a scenario");
             return;
@@ -1066,7 +1066,7 @@ pub fn h2_decorator_set_draw(source: Option<&TagSource>, frame: &ModelGpuFrame) 
     let set = halo2_set(frame)?;
     let Some(source) = source else { return Some(Err("no editing kit to read the decorator shaders from".to_owned())) };
     let halo2 = set.halo2.as_ref()?;
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let rows: H2DecoratorRows = Arc::new(OnceLock::new());
     let mut materials = Vec::new();
     let mut notes = Vec::new();

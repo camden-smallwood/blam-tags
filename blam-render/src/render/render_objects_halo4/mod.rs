@@ -59,7 +59,7 @@ use blam_sim::render::render_blend::Gen3Blend;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::scenario::scenario_lightmap_halo4::DEFAULT_LIGHTING as H4_DEFAULT_VMF;
 use crate::render::lighting_interface_halo4::h4_frame_value;
-use blam_sim::tag_files::tag_loader::TagLoader as TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader as TagLoader;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
 use crate::render::render_objects::Halo3LevelObjects;
@@ -194,7 +194,7 @@ impl H4DynamicCubemaps {
         }
         let source = self.source.as_ref()?;
         Some(MaterialTexture {
-            key: crate::cubemaps::cubemap::texture_key(&source.tags_root, &choice),
+            key: crate::cubemaps::cubemap::cubemap_texture_key(&source.tags_root, &choice),
             sampler: cubemap_sampler(),
             source: Arc::new(CubemapSource { tags_root: source.tags_root.clone(), game: source.game, definitions_root: source.definitions_root.clone(), choice }),
         })
@@ -305,8 +305,8 @@ pub struct H4ObjectMeshes<'a> {
     /// entry ([`crate::render_methods::render_method_submit_halo4::SPOTLIGHT`]): set when the level has
     /// forward spots (`crate::render::render_lights_halo4::forward`).
     pub spotlight: bool,
-    resolve_reader: TagReader,
-    resolve_caches: blam_sim::render_methods::material_resolve::slots::ResolveCaches,
+    resolve_reader: TagLoader,
+    resolve_caches: crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
     /// Whether each material (by shader path) takes a shield
     /// (`gen3::shield::draws_shield`), for [`Self::shield_source`].
     takes_shield: HashMap<String, bool>,
@@ -323,8 +323,8 @@ impl<'a> H4ObjectMeshes<'a> {
             maps: NodeMaps::new(),
             notes: Vec::new(),
             spotlight: false,
-            resolve_reader: TagReader::with_game_shaders(source, true),
-            resolve_caches: blam_sim::render_methods::material_resolve::slots::resolve_caches(source),
+            resolve_reader: crate::host::loader_for(source, true),
+            resolve_caches: crate::host::resolve_caches(source),
             takes_shield: HashMap::new(),
         }
     }
@@ -400,14 +400,13 @@ impl<'a> H4ObjectMeshes<'a> {
             return crate::objects::cloth::load_cloth_preview(self.source, blam_sim::game::game_rules::halo4_engine_game(self.source.game()), group, object).map(Arc::new);
         }
         let root = self.source.loose_root().ok_or("only a loose kit's objects are read")?;
-        use crate::core::format::TagNameIndexExt as _;
         if self.names.is_none() {
             let definitions = self.source.definitions_root().ok_or("the source names no definitions")?;
-            let names = blam_tags::text::TagNameIndex::load_game(definitions, blam_sim::game::game_rules::halo4_engine_game(self.source.game())).map_err(|error| error.to_string())?;
+            let names = blam_tags::tag_file_backends::single_tag_file_backend::game_group_names(definitions, blam_sim::game::game_rules::halo4_engine_game(self.source.game())).map_err(|error| error.to_string())?;
             self.names = Some(Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = crate::app::export::load_referenced_tag_from_source(self.source, path, "render_model", *b"mode").map_err(|error| error.to_string())?;
+        let tag = crate::host::host().read_tag(self.source, path, "render_model", *b"mode").map_err(|error| error.to_string())?;
         let key = format!("{path}.render_model");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),
@@ -416,9 +415,9 @@ impl<'a> H4ObjectMeshes<'a> {
             location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
             key,
         };
-        let settings = blam_sim::geometry::derived_geometry::PreviewLoadSettings { game_shaders: true, ..Default::default() };
-        let data = blam_sim::geometry::derived_geometry::load_model_preview(&tag, &entry, &names, Some(self.source), &settings)?;
-        Ok(data.object.model)
+        let settings = crate::host::ObjectLoadSettings { game_shaders: true, ..Default::default() };
+        let data = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
+        Ok(data.object().model.clone())
     }
 
     fn build_materials(&mut self, scene: &mut Scene, preview: &LoadedRenderModel, wanted: &[usize]) {
@@ -434,7 +433,7 @@ impl<'a> H4ObjectMeshes<'a> {
             return;
         }
         let subset: Vec<RenderModelMaterial> = fresh.iter().map(|&index| preview.materials[index].clone()).collect();
-        let textures = blam_sim::render_methods::material_resolve::slots::resolve_model_textures_with(&self.resolve_reader, &mut self.resolve_caches, &subset);
+        let textures = crate::host::host().resolve_model_textures(&self.resolve_reader, &mut self.resolve_caches, &subset);
         for (material, resolved) in subset.iter().zip(&textures) {
             let takes = resolved.gen3.as_ref().is_some_and(|gen3| blam_sim::render::render_shield_reach::draws_shield(resolved.shield_only, resolved.never_shield, gen3.decal));
             self.takes_shield.insert(material.shader_path.clone(), takes);
@@ -685,7 +684,7 @@ mod tests {
         };
         let at = |cluster: Option<(u8, u16)>, cubemap: Option<u16>| Instance { cluster, cubemap, ..instance(InstanceLighting::Probe(0)) };
         let bound = cubemaps.texture(Some(&at(Some((0, 1)), None))).expect("the BSP's cube");
-        assert_eq!(bound.key, crate::cubemaps::cubemap::texture_key(&source.tags_root, &CubemapChoice::Bitmap { path: cube.path, image: 0 }));
+        assert_eq!(bound.key, crate::cubemaps::cubemap::cubemap_texture_key(&source.tags_root, &CubemapChoice::Bitmap { path: cube.path, image: 0 }));
         assert_eq!(bound.sampler, cubemap_sampler());
         assert!(cubemaps.texture(Some(&at(None, None))).is_none(), "control: no cluster");
         assert!(cubemaps.texture(Some(&at(Some((1, 0)), None))).is_none(), "control: a BSP without a cubemap");

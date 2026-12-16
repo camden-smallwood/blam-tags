@@ -72,7 +72,7 @@ use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
 use blam_shade::dxbc::{Library, Role};
 use blam_shade::interface::{Attribute, StorageBinding, UniformBlock, ValueType};
-use blam_tags::tag_source::TagSource;
+use blam_tags::tag_file_backends::TagSource;
 
 /// The weather stage's entry.
 pub const WEATHER_ENTRY: EntryName = EntryName("h2 weather");

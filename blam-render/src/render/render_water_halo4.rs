@@ -73,7 +73,7 @@ use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_water_material;
 use blam_sim::render_methods::material_submit_halo4::{DrawnObject, H4Draw};
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::{BitmapSource, constant_texture};
@@ -88,13 +88,13 @@ use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
-use crate::render::render_scene::Instance;
+use crate::render::render_instance::Instance;
 use crate::render::render_instance::InstanceLighting;
-use crate::render::render_scene::MaterialEntry;
+use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::MaterialId;
 use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render::render_mesh::MeshDesc;
-use crate::render::render_scene::MeshEntry;
+use crate::render::render_mesh::MeshEntry;
 use crate::render::render_mesh::MeshId;
 use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
@@ -493,7 +493,7 @@ pub fn water_wanted(interface: &WgpuInterface) -> Vec<(String, ParseTextureKind)
 /// water pass is translated first for the samplers it names, the material
 /// baked for those (`resolve_h4_water_material`, entry 2's phases), then
 /// the pass again in the material's sampler groups.
-fn resolve_water(reader: &TagReader, source: &TagSource, caches: &mut crate::rasterizer::rasterizer_shader_definitions::ResolveCaches, shaders: &mut H4Shaders, path: &str) -> Result<ResolvedWater, String> {
+fn resolve_water(reader: &TagLoader, source: &TagSource, caches: &mut crate::rasterizer::rasterizer_shader_definitions::ResolveCaches, shaders: &mut H4Shaders, path: &str) -> Result<ResolvedWater, String> {
     let tag = reader.load(path, "material", *b"mat ").map_err(|e| format!("{path}: {e}"))?;
     let shader = blam_tags::material::Material::from_tag(&tag).shader;
     let (_, _, named, _) = h4_water_passes(shaders, &shader, Vec::new()).map_err(|e| format!("{path}: {e}"))?;
@@ -526,8 +526,8 @@ pub fn h4_water_layer(
     shaders: &mut H4Shaders,
     level: Option<&Arc<dyn H4LevelGlobals>>,
 ) -> (H4Water, H4WaterBuilt) {
-    let reader = TagReader::new(source);
-    let mut caches = crate::rasterizer::rasterizer_shader_definitions::resolve_caches(source);
+    let reader = crate::host::loader(source);
+    let mut caches = crate::host::resolve_caches(source);
     let made = H4Water::default();
     let mut built = H4WaterBuilt::default();
     let mut instances = Vec::new();
@@ -772,8 +772,8 @@ mod tests {
             eprintln!("valhallas_river_binds_its_wave_arrays: kit skipped (no Halo 4 kit)");
             return;
         };
-        let reader = TagReader::new(&source);
-        let mut caches = crate::rasterizer::rasterizer_shader_definitions::resolve_caches(&source);
+        let reader = crate::host::loader(&source);
+        let mut caches = crate::host::resolve_caches(&source);
         let mut shaders = H4Shaders::new(&source);
         let (_, _, _, interface, _, arrays) = resolve_water(&reader, &source, &mut caches, &mut shaders, "levels\\multi\\z11_valhalla\\materials\\valhalla_water_river").expect("the river resolves");
         let wanted: Vec<&str> = interface.textures.iter().filter(|b| b.kind == InterfaceTextureKind::D2Array).map(|b| b.name.as_str()).collect();

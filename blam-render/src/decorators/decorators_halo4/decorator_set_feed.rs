@@ -52,7 +52,7 @@ use crate::decorators::decorator_instances::InstanceLayout;
 use blam_sim::bitmaps::bitmap_images::Image;
 use crate::render::render::ModelGpuFrame;
 use blam_sim::effects::screen_effect::Gen3ScreenSettings;
-use blam_sim::tag_files::tag_loader::TagLoader as TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader as TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use blam_sim::render::render_view::View;
 use crate::render::screen_postprocess_halo2::screen_instance;
@@ -67,6 +67,7 @@ use crate::decorators::decorators_reach::HALO4_WHOLE_END;
 use crate::decorators::decorators_reach::pack_blocks;
 use crate::decorators::decorators_reach::preview_definition;
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
+use crate::render::render_visibility::cull;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::render::views::render_object_view::ObjectDraw;
@@ -143,7 +144,7 @@ fn add_quad(scene: &mut Scene, mesh: crate::render::render_mesh::MeshDesc) -> u3
 
 fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Result<H4DecoratorSetDraw, String> {
     let path = frame.preview.materials.first().map(|material| material.shader_path.clone()).unwrap_or_default();
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let tag = reader.load(&path, "decorator_set", *b"dctr").map_err(|error| format!("{path}: {error}"))?;
     let definition = preview_definition(blam_sim::decorators::decorator_bake_reach::set_definition_from_tag(&tag), set, HALO4_WHOLE_END);
     let size = set.detail.as_ref().map_or(definition.cull_block_size, |detail| detail.block_size);
@@ -157,9 +158,9 @@ fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Resul
     let game = frame.preview.game.unwrap_or(GameId::Halo4);
     let definitions_root = match source {
         TagSource::LooseFolder { definitions_root, .. } => definitions_root.clone(),
-        _ => crate::core::bundled::locate_definitions_root(),
+        _ => crate::host::host().definitions_root(),
     };
-    let provider = crate::core::source::store::source_tags(source.clone(), game, &definitions_root);
+    let provider = crate::host::host().source_tags(source.clone(), game, &definitions_root);
     let sampler = SamplerState { filter: Filter::Bilinear, ..SamplerState::wrap() };
     let mut texture = |path: &str| Some(BitmapSource { source: source.clone(), path: path.to_owned(), image: 0, kind: InterfaceTextureKind::D2 }.texture(sampler));
     // Each level's distance measured through the preview's lens, as the GL

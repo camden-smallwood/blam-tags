@@ -1024,16 +1024,6 @@ mod tests {
         assert!(drawn(31.0, DECORATOR_THROTTLE));
     }
 
-    /// Forge World's decorators sway in its wind on the scene clock
-    /// (Reach's rule, module doc); controls in
-    /// [`wind_moves_decorators`](crate::decorators::decorators_halo4::wind_moves_decorators).
-    #[test]
-    fn reach_decorators_sway_in_the_levels_wind() {
-        use blam_sim::scenario::wind_halo4::WindRule;
-        use crate::decorators::decorators_halo4::wind_moves_decorators;
-        let _ = wind_moves_decorators(blam_tags::game::GameId::HaloReach, "levels\\multi\\forge_halo\\forge_halo", WindRule::Reach);
-    }
-
     /// REACH-WIND: forge_halo's wind constants at a moment are MCC Reach's
     /// `s_wind_definition::update` (haloreach.dll `0x18077EC2C`, Sapien
     /// `0x14064D900`) stepped frame by frame, ported here from the
@@ -1053,7 +1043,7 @@ mod tests {
         let tags = blam_tags::test_kits::game_kit_tags(GameId::HaloReach).unwrap_or_default();
         let scenario = "levels\\multi\\forge_halo\\forge_halo";
         if !tags.join("levels/multi/forge_halo/forge_halo.scenario").is_file() {
-            blam_tags::test_kits::skip_missing_kit_file("HaloReach", &tags.join("levels/multi/forge_halo/forge_halo.scenario"));
+            crate::render::render::level_tests::skip_missing_kit_file("HaloReach", &tags.join("levels/multi/forge_halo/forge_halo.scenario"));
             return;
         }
         let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &blam_tags::test_kits::definitions_root());

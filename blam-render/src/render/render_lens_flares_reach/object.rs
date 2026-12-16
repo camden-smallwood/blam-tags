@@ -618,28 +618,3 @@ mod tests {
         assert_eq!(frame.targets.len(), index as usize + 1);
     }
 }
-
-/// The flare gate (macOS, the GL oracle): the GL preview's flares against
-/// these, resolved by FL-CORE between the cheap particles and the flares.
-#[cfg(all(test, target_os = "macos"))]
-mod gate {
-    use crate::gpu_particle::light_volume_gpu_reach::SpriteKinds;
-    use crate::gpu_particle::light_volume_gpu_reach::gate::Case;
-    use crate::gpu_particle::light_volume_gpu_reach::gate::Ours;
-    use crate::gpu_particle::light_volume_gpu_reach::gate::gate;
-    use blam_sim::models::model_features::paths::GEN3_FLARES;
-    use crate::render::views::object_view_reach::features::ObjectFeatureSwitches;
-
-    /// The warthog's brake lights (`brakelights` forced on, its lens flares),
-    /// a steady blue flare's effect scenery, and Beaver Creek's sun flare.
-    /// Controls: the camera turned, and the object without its flares.
-    #[test]
-    fn reach_object_flares_match_the_gl_preview() {
-        let cases = [
-            Case { model: "objects\\vehicles\\human\\warthog\\warthog", kind: "vehicle", forced: &[("brakelights", 1.0)], time: None, framed: None },
-            Case { model: "fx\\fx_library\\ambient\\lens_flares\\light_steady\\light_steady_blue_sm", kind: "effect_scenery", forced: &[], time: Some(2.0), framed: None },
-            Case { model: "levels\\dlc\\cex_beaver_creek\\fx\\sun_flare", kind: "effect_scenery", forced: &[], time: Some(2.0), framed: None },
-        ];
-        gate("reach_object_flares_match_the_gl_preview", GEN3_FLARES, &cases, |turned| Ours { switches: ObjectFeatureSwitches::default(), sprites: SpriteKinds::NONE, flares: true, post: false, turned });
-    }
-}

@@ -1,8 +1,9 @@
 //! Reach's `light_apply` passes, translated once per model for its screen-space lights (their translation is
 //! `rasterizer::rasterizer_shader_definitions_reach`).
 
+use crate::host::RenderLoader;
 use blam_sim::models::models::LoadedRenderModel;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use std::sync::Arc;
 
 use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
@@ -12,7 +13,7 @@ use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
 /// `render_screenspace_light_callback`'s `99 + combo`, gels aside: the
 /// `light_apply` passes the object's lights draw with, compiled once.
 pub fn read_reach_light_passes(
-    reader: &TagReader,
+    reader: &TagLoader,
     preview: &LoadedRenderModel,
 ) -> Vec<Option<Arc<Gen3Pass>>> {
     let lit = !(preview.reach.lights.is_empty() && preview.reach.cheap_lights.is_empty());

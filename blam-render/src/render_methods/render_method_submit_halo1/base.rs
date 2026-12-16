@@ -1,5 +1,6 @@
 //! What every Halo CE shader pass builds from: the kit's shader files, the default lights, flags, plain maps and simple passes.
 
+use crate::host::RenderLoader as _;
 use blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS;
 use blam_sim::render::render_blend_dx9::Dx9Blend;
 use blam_sim::render::render_blend_dx9::Dx9BlendEquation;
@@ -14,7 +15,7 @@ use crate::render_methods::render_method_submit_halo1::Dx9VertexStage;
 use blam_sim::bitmaps::bitmap_images::Image;
 use crate::render_methods::render_method_submit_halo1::PASS_GLSL_VERSION;
 use blam_tags::bitmap::SamplerKind;
-use crate::render_methods::render_method_submit_halo1::TagReader;
+use crate::render_methods::render_method_submit_halo1::TagLoader;
 use blam_shade::translate::translate_halo1::TranslatedFxShader;
 use blam_sim::tag_files::tag_fields::has_flag_in_any;
 use blam_shade::translate::translate_halo1::translate_fx;
@@ -146,7 +147,7 @@ impl CeShaderSource<'_> {
 /// Where the editing kit keeps the shader source Game Shaders translate:
 /// `shaders\fx` in the kit's root folder, the one the kit names when its
 /// tags folder is elsewhere (`monaco\tags`, say).
-pub fn shader_directory(reader: &TagReader) -> Option<std::path::PathBuf> {
+pub fn shader_directory(reader: &TagLoader) -> Option<std::path::PathBuf> {
     Some(reader.kit_root()?.join("shaders").join("fx"))
 }
 

@@ -17,7 +17,7 @@ use crate::render::render_objects_reach::shield_impact::shield_mesh;
 use crate::render::render_objects_reach::ReachObjectMeshes;
 use blam_sim::effects::cheap_attachments_reach::{EffectShieldPart, always_shield, effect_shield_parts};
 use blam_sim::objects::lights::OBJECT_FUNCTION_TIME;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::effects::effect_scenery::object_group_tag;
 use crate::render::render_objects::Halo3LevelObjects;
@@ -65,7 +65,7 @@ pub fn place_level_shields(
     source: &TagSource,
     entry: crate::render_methods::render_method_submit::EntryName,
 ) -> ReachLevelShields {
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let stops = Arc::new(AtomicU32::new(0.0f32.to_bits()));
     let first = scene.instances.len() as u32;
     let mut out = ReachLevelShields { materials: Vec::new(), stops: Arc::clone(&stops), instances: first..first, shaders: Vec::new(), notes: Vec::new() };
@@ -283,7 +283,7 @@ pub mod tests {
         let holograms = |o: &crate::render::render_objects::Halo3LevelObjects| (0..o.objects.len()).filter(|&i| o.definition_of(i).is_some_and(|d| d.tag.path.ends_with("m52_club_hologram"))).count();
         assert_eq!(holograms(&at_load), 0, "control: the hologram is not created at load");
         assert!(holograms(&objects) > 0, "the option creates the scripted hologram");
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let mut found = Vec::new();
         for index in 0..objects.objects.len() {
             let Some(definition) = objects.definition_of(index) else { continue };
@@ -341,7 +341,7 @@ pub mod tests {
             eprintln!("a_render_always_shield_shows_on_its_object_at_rest: kit skipped (no Reach kit)");
             return;
         };
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let bubble = reader.load("objects\\equipment\\drop_shield\\drop_shield_shield\\drop_shield_shield", "equipment", *b"eqip").expect("the drop shield's bubble");
         let (shield, path) = always_shield(&reader, &bubble).expect("the bubble's shield renders always");
         assert_eq!(path, "fx\\shield_impacts\\drop_shield");
@@ -366,7 +366,7 @@ pub mod tests {
             eprintln!("the_kits_spawn_camo_follows_the_events_age: kit skipped (no Reach kit)");
             return;
         };
-        let reader = TagReader::new(&source);
+        let reader = crate::host::loader(&source);
         let bipeds = CamoEffect::read(&reader, "fx\\fx_library\\object_spawn\\object_spawn_bipeds").expect("the bipeds' camo");
         let weapons = CamoEffect::read(&reader, "fx\\fx_library\\object_spawn\\object_spawn_weapons").expect("the weapons' camo");
         assert!(bipeds.children && !weapons.children, "Flags 1 and 0");

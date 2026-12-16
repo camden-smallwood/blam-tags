@@ -42,7 +42,7 @@ use blam_sim::decorators::decorator_bake::{baked_light, placement_light};
 use blam_sim::decorators::decorator_lod_reach::blocks;
 use crate::render::render::ModelGpuFrame;
 use blam_sim::effects::screen_effect::Gen3ScreenSettings;
-use blam_sim::tag_files::tag_loader::TagLoader as TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader as TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderCache, ShaderStage};
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::BitmapSource;
@@ -183,7 +183,7 @@ pub fn reach_decorator_set_draw(source: &TagSource, frame: &ModelGpuFrame) -> Op
 
 fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Result<ReachDecoratorSetDraw, String> {
     let path = frame.preview.materials.first().map(|material| material.shader_path.clone()).unwrap_or_default();
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let tag = reader.load(&path, "decorator_set", *b"dctr").map_err(|error| format!("{path}: {error}"))?;
     let definition = preview_definition(blam_sim::decorators::decorator_bake_reach::set_definition_from_tag(&tag), set, REACH_WHOLE_END);
     let decorators = set_blocks(set, &shown_types(set, frame), definition);
@@ -191,9 +191,9 @@ fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Resul
     // MERGE(ws-int pass 2): STAGE7 seam (core::bundled, core::source::store), as decorator_set_feed.
     let definitions = match source {
         TagSource::LooseFolder { definitions_root, .. } => definitions_root.clone(),
-        _ => crate::core::bundled::locate_definitions_root(),
+        _ => crate::host::host().definitions_root(),
     };
-    let provider = crate::core::source::store::source_tags(source.clone(), game, &definitions);
+    let provider = crate::host::host().source_tags(source.clone(), game, &definitions);
     let sampler = SamplerState { filter: Filter::Bilinear, ..SamplerState::wrap() };
     let mut texture = |path: &str| Some(BitmapSource { source: source.clone(), path: path.to_owned(), image: 0, kind: InterfaceTextureKind::D2 }.texture(sampler));
     // Each level's distance measured through the preview's lens, as the GL

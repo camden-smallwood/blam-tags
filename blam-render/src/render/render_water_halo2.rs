@@ -82,6 +82,7 @@
 //! `[inferred: the order of the pass's row writes against
 //! render_water_set_constants']`.
 
+use crate::host::RenderLoader;
 use crate::rasterizer::rasterizer_textures::StoredBlocksTexture as _;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -95,7 +96,7 @@ use crate::render_methods::render_method_submit_dx9::Dx9DrawPass;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render::pass_animation_dx9::animation_function;
 use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::render::render_view::View;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
@@ -286,7 +287,7 @@ impl crate::render_methods::render_method_submit::MaterialPasses for H2WaterAlph
 
 /// Whether the template `template` has a pass on the `water edge blend`
 /// layer (LOD 0's `pass[i].layer`), which fills render layer 6.
-pub fn template_has_water_edge_blend(reader: &TagReader, template: &str) -> bool {
+pub fn template_has_water_edge_blend(reader: &TagLoader, template: &str) -> bool {
     let Ok(tag) = reader.load(template, "shader_template", *b"stem") else { return false };
     let Some(lod) = tag.root().field("LODs").and_then(|f| f.as_block()).and_then(|b| b.element(0)) else { return false };
     lod.field("pass").and_then(|f| f.as_block()).is_some_and(|passes| passes.iter().any(|p| p.read_enum_option("layer").as_deref() == Some(WATER_EDGE_BLEND_LAYER)))
@@ -356,7 +357,7 @@ impl WaterFlipbook {
 /// The `bitmap index` flipbook of `slot`'s bitmap parameter `name` in
 /// `shader_path` (its images each a signed texture), when the shader animates
 /// it and the template lets it.
-fn water_flipbook(reader: &TagReader, shader_path: &str, name: &str, bitmap: &str, slot: u32) -> Option<WaterFlipbook> {
+fn water_flipbook(reader: &TagLoader, shader_path: &str, name: &str, bitmap: &str, slot: u32) -> Option<WaterFlipbook> {
     use crate::render::render_structure_halo2::IndexAnimation;
     let shader = reader.load(shader_path, "shader", *b"shad").ok()?;
     let template = shader.root().read_tag_ref_path("template").filter(|p| !p.is_empty()).and_then(|t| reader.load(&t, "shader_template", *b"stem").ok());
@@ -401,7 +402,7 @@ impl WaterPass {
 }
 
 /// The pass of [`WaterPass`].
-pub fn water_pass(reader: &TagReader, shader_path: &str) -> Result<WaterPass, String> {
+pub fn water_pass(reader: &TagLoader, shader_path: &str) -> Result<WaterPass, String> {
     use blam_sim::decorators::decorators_halo2::DecoratorSlot;
     let mut passes = translated_layer_passes(reader, shader_path, Dx9Layer::Lightmap.tag_name(), DecoratorSlot::Rigid, Some(1))?;
     let (drawn, path, implementation, named) = passes.pop().ok_or_else(|| format!("{shader_path}: no render layer 3 pass"))?;
@@ -443,7 +444,7 @@ pub fn water_pass(reader: &TagReader, shader_path: &str) -> Result<WaterPass, St
 pub const SIGNED_FORMATS: [&str; 3] = ["v8u8", "q8w8v8u8", "v16u16"];
 
 /// The shader's bitmap parameters: name to bitmap path.
-fn shader_bitmaps(reader: &TagReader, shader_path: &str) -> HashMap<String, String> {
+fn shader_bitmaps(reader: &TagLoader, shader_path: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Ok(shader) = reader.load(shader_path, "shader", *b"shad") else { return out };
     if let Some(block) = shader.root().field("parameters").and_then(|f| f.as_block()) {
@@ -456,7 +457,7 @@ fn shader_bitmaps(reader: &TagReader, shader_path: &str) -> HashMap<String, Stri
 }
 
 /// The format of a bitmap tag's first image.
-fn bitmap_format(reader: &TagReader, path: &str) -> Option<String> {
+fn bitmap_format(reader: &TagLoader, path: &str) -> Option<String> {
     let tag = reader.load(path, "bitmap", *b"bitm").ok()?;
     tag.root().field("bitmaps").and_then(|f| f.as_block()).and_then(|b| b.element(0)).and_then(|image| image.read_enum_option("format"))
 }
@@ -615,7 +616,7 @@ pub const WATER_EDGE_BLEND_LAYER: &str = "water edge blend";
 /// row), translated. The pass (`water_edge_blend.shader_pass`) writes alpha
 /// alone (`channels` 2), unblended, depth `default transparent`: the mask the
 /// water's `dstalpha` blend reads.
-pub fn water_edge_blend_passes(reader: &TagReader, shader_path: &str) -> Result<Vec<Dx9DrawPass>, String> {
+pub fn water_edge_blend_passes(reader: &TagLoader, shader_path: &str) -> Result<Vec<Dx9DrawPass>, String> {
     use blam_sim::decorators::decorators_halo2::DecoratorSlot;
     Ok(translated_layer_passes(reader, shader_path, WATER_EDGE_BLEND_LAYER, DecoratorSlot::World, None)?.into_iter().map(|(pass, _, _, _)| pass).collect())
 }
@@ -626,7 +627,7 @@ pub fn water_edge_blend_passes(reader: &TagReader, shader_path: &str) -> Result<
 /// `(pass, shader_pass path, implementation, named registers)`.
 #[allow(clippy::type_complexity, reason = "a one-off type, spelled where it is used")]
 fn translated_layer_passes(
-    reader: &TagReader,
+    reader: &TagLoader,
     shader_path: &str,
     layer: &str,
     slot: blam_sim::decorators::decorators_halo2::DecoratorSlot,

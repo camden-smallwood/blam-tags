@@ -378,7 +378,7 @@ impl ReachPart {
     /// `expand_sky_object_into_real_object` (0x83036a18) draws that one.
     pub fn keep_visible_sky(&self, level: &Level, visible: &mut crate::render::render_visibility::VisibleSet, clusters: &[ClusterReference]) {
         use crate::render::render_sky;
-        sky::keep_visible_sky(visible, &self.skies, blam_sim::scenario::scenario_sky::visible_sky(level, clusters));
+        crate::render::render_sky::keep_visible_sky(visible, &self.skies, blam_sim::scenario::scenario_sky::visible_sky(level, clusters));
     }
 
     /// Add to the culled set what the sorted transparents draw from it
@@ -826,8 +826,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     let mut timings = Timings::start();
     let mut notes: Vec<String> = assembly.warnings.iter().map(|w| format!("assembly: {w}")).collect();
     let tag_source = source.tag_source();
-    // STAGE7-SEAM: Baboon's instance-backed provider (`core::source::store::loose_tags`): the host should hand it in.
-    let mut provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
+    let mut provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
     let mut shaders = ReachShaders::new(&tag_source);
 
     // The light table: the objects' (by object index), the sky's, then the
@@ -840,7 +839,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     // falls back).
     let flocks = {
         use crate::render::views::render_player_view::append_flock_creatures;
-        use crate::render::views::render_player_view::flock_instances_read;
+        use blam_sim::ai::ai_flocks::flock_instances_read;
         use blam_sim::ai::ai_flocks::level_flock_creatures;
         match provider.read_tag("scenario", &level.scenario.path) {
             Ok(tag) => {
@@ -1188,7 +1187,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     {
         // What the started effects' camo parts leave (REACH-SHIELDCAMO):
         // reported; the level frame draws no active camo pass.
-        let camo = blam_sim::effects::cheap_attachments_reach::level_camo(&objects, &blam_sim::tag_files::tag_loader::TagReader::new(&tag_source));
+        let camo = blam_sim::effects::cheap_attachments_reach::level_camo(&objects, &crate::host::loader(&tag_source));
         if !camo.by_object.is_empty() {
             notes.push(format!("effect camo: {} objects take active camo at rest, not drawn (the level frame has no active camo pass): {:?}", camo.by_object.len(), camo.by_object));
         }
@@ -1307,7 +1306,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             use crate::decorators::decorators_reach::MCC_VIDEO_SETTING;
             use crate::decorators::decorators_reach::TAG_DECORATOR_THROTTLE;
             use crate::decorators::decorators_reach::mcc_decorator_throttle;
-            let reader = blam_sim::tag_files::tag_loader::TagReader::new(&tag_source);
+            let reader = crate::host::loader(&tag_source);
             let tag = blam_sim::render::rasterizer_performance_throttles::level_throttle_real(&reader, &level.scenario.path, "decorator fade dist scale");
             mcc_decorator_throttle(tag.unwrap_or(TAG_DECORATOR_THROTTLE), MCC_VIDEO_SETTING)
         };
@@ -1340,7 +1339,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         let lod = {
             use crate::structures::structure_instance_imposters_reach::REACH_TAG_INSTANCE_LOD_MODIFIER;
             use crate::structures::structure_instance_imposters_reach::mcc_instance_lod_modifier;
-            let reader = blam_sim::tag_files::tag_loader::TagReader::new(&tag_source);
+            let reader = crate::host::loader(&tag_source);
             let tag = blam_sim::render::rasterizer_performance_throttles::level_throttle_real(&reader, &level.scenario.path, "structure instance lod modifier");
             mcc_instance_lod_modifier(blam_sim::structures::structure_instance_imposters_reach::ImposterRules::Reach, tag.unwrap_or(REACH_TAG_INSTANCE_LOD_MODIFIER))
         };
@@ -1349,7 +1348,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             use blam_sim::tag_files::tag_fields::elements;
             use blam_sim::tag_files::tag_fields::has_flag;
             use crate::render::render_visibility_reach::ReachInstanceOrder;
-            let reader = blam_sim::tag_files::tag_loader::TagReader::new(&tag_source);
+            let reader = crate::host::loader(&tag_source);
             // Sapien `0x140A564E0`: the throttle's flag masks decorator-type groups.
             let disable_decorator_type = blam_sim::render::rasterizer_performance_throttles::level_throttles_tag(&reader, &level.scenario.path)
                 .is_some_and(|tag| elements(tag.root(), "Performance Throttles").into_iter().next().is_some_and(|first| has_flag(first, "flags", "disable decorator type instances")));
@@ -1468,7 +1467,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         let mut warnings = Vec::new();
         let weather = reach_weather_load(&provider, level, &mut warnings);
         let occluders: Arc<[blam_sim::effects::rain_reach::RainOccluder]> = Arc::from(rain_occluders_load(&provider, level, &mut warnings));
-        let reader = blam_sim::tag_files::tag_loader::TagReader::new(&tag_source);
+        let reader = crate::host::loader(&tag_source);
         let view = camera.view([1280, 720]);
         let params = weather.sample(view.position);
         let (first_instance, first_mesh) = (out.scene.instances.len() as u32, out.scene.meshes.len() as u32);
@@ -1513,7 +1512,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             set.stops = stops;
         }
         // H4-MANCANNON: every set pulses under the level's throttle.
-        let throttle = blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(&blam_sim::tag_files::tag_loader::TagReader::new(&tag_source), &level.scenario.path, source.game);
+        let throttle = blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(&crate::host::loader(&tag_source), &level.scenario.path, source.game);
         for set in &mut sets {
             set.set_throttle(throttle);
         }
@@ -1617,7 +1616,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         let screen_effects = {
             use blam_sim::effects::screen_effect::Halo3LevelScreen;
             use crate::render::screen_postprocess_reach::ReachLevelScreen;
-            Halo3LevelScreen::read(loader.screen_effects(level, STILL_TIME), &blam_sim::tag_files::tag_loader::TagReader::new(&tag_source), &level.scenario.path).map(|screen| {
+            Halo3LevelScreen::read(loader.screen_effects(level, STILL_TIME), &crate::host::loader(&tag_source), &level.scenario.path).map(|screen| {
                 let screen = ReachLevelScreen::new(screen, STILL_TIME);
                 notes.push(format!("effect scenery: {} area screen effects", screen.len()));
                 Arc::new(screen)
@@ -1630,7 +1629,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     // 6. Lighting: flares (which read the objects), lights, then shadows
     // (which take them).
     let frame_count = frame_targets().len() as u32;
-    let (flare_sources, riding) = reach_flare_sources(level, &objects, assembly, &provider, &blam_sim::game::game_rules(Some(provider.game())).sim);
+    let (flare_sources, riding) = reach_flare_sources(level, &objects, assembly, &provider, crate::host::render_sim_rules(Some(provider.game())));
     notes.extend(flare_sources.warnings.iter().map(|w| format!("flares: {w}")));
     let (flare_base, flare_mesh) = (out.scene.instances.len() as u32, out.scene.meshes.len() as u32);
     let (flares, flare_layer) = ReachFlares::new(flare_sources, riding, &tag_source, frame_count, flare_base);
@@ -3454,7 +3453,7 @@ mod tests {
     /// same frame drawn twice) does not.
     #[test]
     fn ivory_tower_flocks_are_placed_and_drawn() {
-        use crate::render::views::render_player_view::flock_instances_read;
+        use blam_sim::ai::ai_flocks::flock_instances_read;
         let Some((level, scene, gpu)) = load_reach("levels\\multi\\52_ivory_tower\\52_ivory_tower") else { return };
         let part = scene.reach.as_ref().expect("a Reach part");
         let flocks = part.flocks.as_ref().expect("composing reads the flocks");

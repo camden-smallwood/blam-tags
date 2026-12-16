@@ -138,8 +138,6 @@ pub struct ObjectInstance {
     pub fade: FadeRange,
 }
 
-// ---- merged from the other branch (add/add) ----
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -237,25 +235,24 @@ pub fn position_clip(source: &blam_tags::tag_file_backends::TagSource, definitio
 /// with a power clip and no position clip: its default pose with the power
 /// laid over it, one frame.
 pub fn device_clip(source: &blam_tags::tag_file_backends::TagSource, definition: &TagRef, power: bool) -> Result<Option<PositionClip>, String> {
-    use blam_sim::animations::animation_data::RestOverlay;
-    use blam_sim::animations::animation_data::decode_held_animation;
-    use blam_sim::animations::animation_data::decode_overlays_at_rest;
-    use blam_sim::animations::animation_definitions::list_model_animations;
+    // STAGE7-SEAM: the animation decoders are the host's (Baboon's
+    // `model_preview::animation`), requested on `RenderHost`.
+    let host = crate::host::host();
     let entry = loose_definition_entry(source, definition, device_group_tag(&definition.group))?;
-    let Ok(clips) = list_model_animations(source, &entry) else { return Ok(None) };
+    let Ok(clips) = host.list_model_animations(source, &entry) else { return Ok(None) };
     let find = |name: &str| clips.iter().position(|clip| clip.playable && clip.name == name);
     let power_clip = if power { find(DEVICE_POWER_ANIMATION).map(|index| (index, clips[index].kind)) } else { None };
     let decoded = match (find(DEVICE_POSITION_ANIMATION), power_clip) {
         (Some(index), _) => {
-            let mut decoded = decode_held_animation(source, &entry, index, &[])?;
+            let mut decoded = host.decode_held_animation(source, &entry, index, &[])?;
             if let Some((power, kind)) = power_clip {
                 lay_power_rest_frame(source, &entry, power, kind, &decoded.skeleton_names, &mut decoded.frames)?;
             }
             decoded
         }
-        (None, Some((power, "JMO"))) => decode_overlays_at_rest(source, &entry, &[RestOverlay { animation_index: power, ratio: 0.0 }])?,
+        (None, Some((power, "JMO"))) => host.decode_overlays_at_rest(source, &entry, &[(power, 0.0)])?,
         (None, Some((power, kind))) => {
-            let mut decoded = decode_held_animation(source, &entry, power, &[])?;
+            let mut decoded = host.decode_held_animation(source, &entry, power, &[])?;
             if is_replacement(kind) {
                 return Err(format!("`{DEVICE_POWER_ANIMATION}` is a replacement ({kind}), not laid"));
             }
@@ -289,15 +286,14 @@ fn lay_power_rest_frame(
     skeleton_names: &[String],
     frames: &mut [Vec<PreviewNodeTransform>],
 ) -> Result<(), String> {
-    use blam_sim::animations::animation_data::decode_held_animation;
-    use blam_sim::animations::animation_data::lay_overlay_frame;
+    let host = crate::host::host();
     if kind == "JMO" {
-        return lay_overlay_frame(source, entry, power, 0, skeleton_names, frames);
+        return host.lay_overlay_frame(source, entry, power, 0, skeleton_names, frames);
     }
     if is_replacement(kind) {
         return Err(format!("`{DEVICE_POWER_ANIMATION}` is a replacement ({kind}), not laid"));
     }
-    let base = decode_held_animation(source, entry, power, &[])?;
+    let base = host.decode_held_animation(source, entry, power, &[])?;
     let first = base.frames.first().ok_or_else(|| format!("`{DEVICE_POWER_ANIMATION}` has no frames"))?;
     lay_base_frame(skeleton_names, frames, &base.skeleton_names, first);
     Ok(())
@@ -1020,19 +1016,12 @@ pub fn dead_rest_rows(
     definition: &TagRef,
     rest: &blam_sim::objects::object_rest_pose_halo2::Halo2RestPose,
 ) -> Result<Vec<[f32; 4]>, String> {
-    use blam_sim::geometry::derived_geometry::PreviewLoadSettings;
-    use blam_sim::tag_files::object_load::load_model_preview;
-    // stage-7 compile-fix: the preview's player (selection, state, the export read) is Baboon's; this
-    // dead-rest sampling needs an engine-side player before it builds here.
-    use crate::app::model_preview::selection::default_variant_index;
-    use crate::app::model_preview::selection::reset_model_preview_selection;
-    use crate::app::model_preview::state::ModelPreviewState;
-    let tag = crate::app::export::load_referenced_tag_from_source(source, &definition.path, &definition.group, *b"bipd").map_err(|e| format!("{e:#}"))?;
+    let host = crate::host::host();
+    let tag = host.read_tag(source, &definition.path, &definition.group, *b"bipd").map_err(|e| format!("{e:#}"))?;
     let entry = loose_definition_entry(source, definition, *b"bipd")?;
-    let data = load_model_preview(&tag, &entry, names, Some(source), &PreviewLoadSettings::default())?;
-    let mut state = ModelPreviewState::default();
-    reset_model_preview_selection(&mut state, &data, default_variant_index(&data));
-    Ok(blam_sim::objects::object_rest_pose_halo2::rest_skinning(source, &entry, &tag, &data, &mut state, rest)?.rows)
+    let data = host.load_object(&tag, &entry, names, source, &crate::host::ObjectLoadSettings::default())?;
+    let variant = data.object().default_variant_index();
+    Ok(host.rest_skinning(source, &entry, &tag, data.as_ref(), variant, rest)?.rows)
 }
 
 
@@ -1320,7 +1309,7 @@ mod tests_objects {
             placement: ([0.0; 3], 0.0, pitch),
             world_oriented,
         };
-        let sim = |game| blam_sim::game::game_rules(Some(game)).sim;
+        let sim = |game| crate::host::render_sim_rules(Some(game));
         let place = |marker: &str, world_oriented: bool, game| part(marker, world_oriented).world_place(&objects, 0, "fx", &sim(game)).expect("placed");
         let (at, forward) = place("up", false, GameId::Halo3);
         assert!(close(at, [10.0, 20.0, 30.0]) && close(forward, [s, 0.0, c]), "{at:?} {forward:?}");
@@ -2139,8 +2128,6 @@ mod mcc_fade_tests {
         assert_eq!(FadeRange::of_object(reach_object_fade(b, d, REACH_OBJECT_FADE_MODIFIER, &sphere(200.0))).alpha(&view, &probe), 0.0, "control: the LOD distance");
     }
 }
-
-// ---- merged from the other branch (add/add) ----
 
 
 use blam_sim::objects::objects::OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE;

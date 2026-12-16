@@ -403,7 +403,6 @@ mod fragment_tests {
 use crate::render_methods::render_method_submit::ResolvedMaterial;
 use blam_sim::models::models::RenderModelMaterial;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
-use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;
 
 /// Every resolved material's DX9 layers, finished once the model's are all
 /// resolved.

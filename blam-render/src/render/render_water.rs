@@ -148,12 +148,12 @@ pub fn wire_ripples(ripples: &Halo3Ripples, setup: &mut WaterSetup, p: &BackendT
 // water never reads them (interaction stays off, as the engine's is for
 // calm water).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use blam_sim::geometry::geometry_definitions::{LevelMesh, MeshOwner};
 use blam_sim::scenario::scenario_constants::BspIndex;
-use blam_sim::physics::water_physics::{DEFAULT_UNDERWATER_FOG_COLOR, DEFAULT_UNDERWATER_MURKINESS, Underwater, WaterVolumes, game_ticks};
-use blam_sim::effects::ripples::{RIPPLE_PARTICLE_BYTES, RippleRules, RippleState};
+use blam_sim::physics::water_physics::{DEFAULT_UNDERWATER_FOG_COLOR, DEFAULT_UNDERWATER_MURKINESS, Underwater, game_ticks};
+use blam_sim::effects::ripples::{RIPPLE_PARTICLE_BYTES, RippleState};
 use blam_tags::TagStruct;
 
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
@@ -2055,7 +2055,7 @@ mod tests {
     #[test]
     fn the_camera_under_water_flips_the_cull_and_the_switch() {
         use crate::render::render::gpu_test::ahead;
-        use crate::render::render_plain;
+        use crate::render::render_plain as plain;
         let inner: Arc<dyn MaterialPasses> =
             Arc::new(LayerMaterial::new(Arc::new(NamedTexture), VertexLayout::plain().id(), WATER_ENTRY, water_state(), plain::MATERIAL));
         let cull_and_switch = |center: [f32; 3], with_state: bool| {
@@ -2386,7 +2386,7 @@ mod tests {
     /// block without the switch, and no block, read as flat.
     #[test]
     fn tessellation_follows_the_pass_and_the_game() {
-        use crate::render::render_plain;
+        use crate::render::render_plain as plain;
         let layer = |inner: Arc<dyn MaterialPasses>| LayerMaterial::new(inner, water_layout().id(), WATER_ENTRY, water_state(), plain::MATERIAL);
         assert!(can_displace(&layer(Arc::new(WithBlock(vec![member("k_is_water_tessellated", ValueType::Int, 0)])))));
         assert!(!can_displace(&layer(Arc::new(WithBlock(vec![member("k_is_lightmap_exist", ValueType::Int, 0)])))));

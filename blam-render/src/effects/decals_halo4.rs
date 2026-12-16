@@ -73,7 +73,7 @@ use blam_sim::render_methods::material_submit_halo4::H4Draw;
 use blam_sim::render_methods::material_submit_halo4::blend_constant;
 use blam_sim::render_methods::material_halo4::h4_blend;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_effect_material;
-use blam_sim::tag_files::tag_loader::TagLoader as TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader as TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::effects::decals::DECAL_FLOAT_BIAS;
 use crate::render::views::render_player_view::constant_texture;
@@ -254,7 +254,7 @@ struct DecalDefinition {
 
 /// The material of `decal` of the system at `path` (module doc).
 fn read_definition(shaders: &mut H4Shaders, source: &TagSource, path: &str, decal: usize, post_lighting: bool, fade_time: f32) -> Result<DecalDefinition, String> {
-    let reader = TagReader::new(source);
+    let reader = crate::host::loader(source);
     let tag = reader.load(path, "decal_system", *b"decs").map_err(|e| format!("{path}: {e}"))?;
     let root = tag.root();
     let element = root.field("decals").and_then(|f| f.as_block()).and_then(|b| b.element(decal)).ok_or_else(|| format!("{path}: no decal {decal}"))?;
@@ -497,7 +497,7 @@ pub fn h4_decals_layer(scene: &mut Scene, decals: &Halo4Decals, inputs: &Halo4De
             fade: FadeRange::default(),
             cluster: mesh.hit_cluster,
             tags: if mesh.post_lighting { DrawableTags::DECAL_LIT } else { DrawableTags::DECAL },
-            pick: PickId::new(pick_kind::DECAL, mesh.scenario_decal),
+            pick: PickId::new(crate::render::render::pick_kind::DECAL, mesh.scenario_decal),
         });
         built.decals += 1;
         built.triangles += count as usize / 3;

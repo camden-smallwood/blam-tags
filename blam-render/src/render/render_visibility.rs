@@ -427,7 +427,6 @@ mod tests {
     }
 }
 
-// ---- merged from the other branch (add/add) ----
 
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
