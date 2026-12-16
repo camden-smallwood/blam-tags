@@ -7,3 +7,4 @@ pub mod ik_chains_reach;
 pub mod ik_sets_halo4;
 pub mod animation_pose_solver;
 pub mod animation_data_halo1;
+pub mod model_animations;

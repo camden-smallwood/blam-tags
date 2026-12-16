@@ -140,6 +140,23 @@ impl LoadRules {
     };
 }
 
+impl LoadRules {
+    /// `game`'s loads' rules: Halo 2 Anniversary's are Halo 4's; none of
+    /// their own for Campaign Evolved, Halo 5 or a game the source does not
+    /// name.
+    pub fn of_game(game: Option<blam_tags::game::GameId>) -> &'static LoadRules {
+        use blam_tags::game::GameId;
+        match game {
+            Some(GameId::HaloCe) => &HALO1_LOAD_RULES,
+            Some(GameId::Halo2) => &crate::game::game_rules_halo2::HALO2_LOAD_RULES,
+            Some(GameId::Halo3 | GameId::Halo3Odst) => &HALO3_LOAD_RULES,
+            Some(GameId::HaloReach) => &REACH_LOAD_RULES,
+            Some(GameId::Halo4 | GameId::Halo2Amp) => &HALO4_LOAD_RULES,
+            _ => &LoadRules::DEFAULT,
+        }
+    }
+}
+
 /// Halo 3's and ODST's loads: a unit holds its weapons, and materials resolve
 /// to textures.
 pub const HALO3_LOAD_RULES: LoadRules = LoadRules { unit_weapons: true, textures: true, ..LoadRules::DEFAULT };
