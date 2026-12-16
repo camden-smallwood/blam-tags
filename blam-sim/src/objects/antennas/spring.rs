@@ -210,9 +210,11 @@ mod tests {
         );
         let flat = settled(&warthog(Some(steel())), [1.0, 0.0, 0.0], 600);
         assert!(
-            (flat[0] - 0.3976).abs() < 2e-4
+            // MCC's step, a 60th of a second, sags it a quarter as far as
+            // the 360's 0.0333 did (−0.041).
+            (flat[0] - 0.39985).abs() < 2e-4
                 && flat[1].abs() < 1e-6
-                && (flat[2] + 0.041).abs() < 5e-4,
+                && (flat[2] + 0.010416).abs() < 5e-4,
             "{flat:?}"
         );
         let weightless = settled(&warthog(None), [1.0, 0.0, 0.0], 600);

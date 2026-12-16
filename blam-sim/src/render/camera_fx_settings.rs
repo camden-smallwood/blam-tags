@@ -1368,7 +1368,9 @@ mod camera_fx_values_tests {
     /// 0.05)` of the way, never past it, and reaches it in the limit.
     #[test]
     fn the_live_meter_reads_three_frames_back_and_blends() {
-        let auto = Exposure { auto: true, stops: 0.0, min: -3.0, max: 3.0, brightness: -4.0, blend_speed: 0.02, delay: 1.0 / 30.0 };
+        // A delay of one tick at MCC's 60 searches the newest target alone
+        // (1/30 would search two, the empty history's 0 among them).
+        let auto = Exposure { auto: true, stops: 0.0, min: -3.0, max: 3.0, brightness: -4.0, blend_speed: 0.02, delay: 1.0 / 60.0 };
         let mut meter = ExposureMeter::default();
         // No surface for the first frames: `prev + brightness` clamped (−3).
         meter.update(&auto);
