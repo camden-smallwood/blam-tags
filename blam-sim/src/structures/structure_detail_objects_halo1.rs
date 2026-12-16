@@ -381,9 +381,30 @@ pub fn bake_halo_ce(
     preview
 }
 
+/// The camera's cell (`int(camera / 8 − 0.5)`, truncated).
+pub fn camera_cell(camera: [f32; 3]) -> [i32; 3] {
+    camera.map(|axis| (axis / 8.0 - 0.5) as i32)
+}
+
+/// Whether `cell` is drawn from a camera in `camera` (within one on every
+/// axis).
+pub fn cell_drawn(cell: [i16; 3], camera: [i32; 3]) -> bool {
+    (0..3).all(|k| (i32::from(cell[k]) - camera[k]).abs() <= 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The camera's cell truncates `camera / 8 − 0.5`, and the window is
+    /// one cell each way; a cell two away is not drawn.
+    #[test]
+    fn the_cell_window_follows_the_camera() {
+        assert_eq!(camera_cell([20.0, -3.0, 4.1]), [2, 0, 0]);
+        assert!(cell_drawn([3, 1, 0], [2, 0, 0]));
+        assert!(!cell_drawn([4, 0, 0], [2, 0, 0]), "two cells off");
+        assert!(!cell_drawn([2, 0, 2], [2, 0, 0]), "two cells up");
+    }
 
     /// Without `...more colors` the hue takes the short way round: red to
     /// magenta through the pinks, not the greens; with it, the long way.
