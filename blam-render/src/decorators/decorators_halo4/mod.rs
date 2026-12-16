@@ -110,6 +110,10 @@
 //! 0x80. Its pixel stage writes `(UnpackRGBk(albedo) · shadow · exposure.r,
 //! 0)`.
 
+/// The decorator-set view's feed of this layer (Baboon's `object_decorators`).
+pub mod decorator_set_feed;
+pub use decorator_set_feed::*;
+
 use std::sync::Arc;
 
 use blam_sim::decorators::decorator_draw_halo4::{DecoratorLods, block_culled, decorator_lod, decorator_sun, decorator_tan_half_fov, fov_pixel_linear_scale_of, lod_draw, lod_scale};
@@ -129,7 +133,7 @@ use blam_sim::render_methods::render_method_types::Gen3Value;
 use crate::render::lighting_interface_halo4::h4_frame_value;
 use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
 use blam_shade::shader_compiler::material_shader_halo4::h4_explicit_path;
-use blam_sim::tag_files::tag_loader::TagReader;
+use blam_sim::tag_files::tag_loader::TagLoader as TagReader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
