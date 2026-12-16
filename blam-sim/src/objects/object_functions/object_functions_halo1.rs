@@ -521,3 +521,21 @@ pub fn ce_change_colors(colors: &ChangeColors) -> [[f32; 3]; 4] {
     std::array::from_fn(|channel| ce_change_color(&colors[channel], channel))
 }
 
+/// A level object's functions at rest (`object_compute_function_values`,
+/// over [`CeObjectFunctions`]): its inputs as the type's
+/// `*_export_function_values` leave them (a device's power and position as
+/// the scenario places it), and its clock offset (57 ticks per object, as
+/// the game offsets each datum).
+#[derive(Debug, Clone)]
+pub struct CeObjectFunctionState {
+    pub functions: CeObjectFunctions,
+    pub inputs: [f32; 4],
+    pub clock_offset: f32,
+}
+
+impl CeObjectFunctionState {
+    /// `A out`…`D out` at scene time `time`.
+    pub fn outputs(&self, time: f32) -> [f32; 4] {
+        self.functions.outputs(&self.inputs, time + self.clock_offset)
+    }
+}
