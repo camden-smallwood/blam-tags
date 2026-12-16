@@ -311,7 +311,7 @@ mod tests {
             blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
             return;
         }
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &blam_tags::test_kits::definitions_root());
+        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, blam_tags::test_kits::definitions_root());
         let drips = RippleDefinition::load(&provider, "fx\\water_ripples\\large_drips").expect("large_drips reads");
         assert_eq!((drips.flags, drips.radius, drips.amplitude, drips.duration_min, drips.duration_max), (0xF, 0.15, 0.1, 2.5, 3.0));
         assert_eq!((drips.foam_out_radius, drips.foam_duration, drips.foam_fade_function), (0.3, 0.65, 3), "the foam after Reach's extra word");

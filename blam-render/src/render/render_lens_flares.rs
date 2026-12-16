@@ -1666,7 +1666,7 @@ impl Halo3ObjectFlares {
             pick: PickId::NONE,
         });
         let mut notes = Vec::new();
-        if flares.len() > MAX_FLARES as usize {
+        if flares.len() > MAX_FLARES {
             notes.push(format!("{} flares; the resolve counts the first {MAX_FLARE_QUERIES} patches", flares.len()));
         }
         Some(Self { feed, instance: scene.instances.len() as u32 - 1, pass: Mutex::new(None), notes })
@@ -1690,7 +1690,7 @@ impl Halo3ObjectFlares {
         let mut patches = Vec::new();
         for (index, at) in frame.preview.gen3.flares.iter().enumerate() {
             let draw = flare_draw(frame, index, at, &view, bones, &pixels, &mut state.onsets, |patch| {
-                if patches.len() >= MAX_FLARES as usize {
+                if patches.len() >= MAX_FLARES {
                     return None;
                 }
                 patches.push(FlarePatch::sprite(&gpu_view, &view, patch));

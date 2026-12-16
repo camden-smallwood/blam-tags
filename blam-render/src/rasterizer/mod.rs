@@ -5,6 +5,7 @@
 pub mod dx9;
 pub mod hlsl_constant_mapping_gen3;
 pub mod hlsl_constant_mapping_halo4;
+#[allow(clippy::module_inception)] // Ares' own file name inside its folder
 pub mod rasterizer;
 pub mod rasterizer_constants;
 pub mod rasterizer_dynamic_buffer;

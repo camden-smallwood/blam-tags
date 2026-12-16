@@ -399,7 +399,7 @@ mod tests {
                 blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
                 return;
             }
-            let provider = blam_sim::tag_files::BackendTags::kit_folder(blam_tags::game::GameId::HaloReach, &tags, &blam_tags::test_kits::definitions_root());
+            let provider = blam_sim::tag_files::BackendTags::kit_folder(blam_tags::game::GameId::HaloReach, &tags, blam_tags::test_kits::definitions_root());
             let weather = reach_weather_load_path(&provider, scenario, &mut Vec::new());
             assert_eq!(weather.sample([0.0, 0.0, 0.0]).dim_point_light, 1.0, "{scenario}");
         }

@@ -1309,7 +1309,7 @@ mod tests_objects {
             world_oriented,
         };
         let sim = |game| crate::host::render_sim_rules(Some(game));
-        let place = |marker: &str, world_oriented: bool, game| part(marker, world_oriented).world_place(&objects, 0, "fx", &sim(game)).expect("placed");
+        let place = |marker: &str, world_oriented: bool, game| part(marker, world_oriented).world_place(&objects, 0, "fx", sim(game)).expect("placed");
         let (at, forward) = place("up", false, GameId::Halo3);
         assert!(close(at, [10.0, 20.0, 30.0]) && close(forward, [s, 0.0, c]), "{at:?} {forward:?}");
         let (at, forward) = place("up", false, GameId::Halo4);

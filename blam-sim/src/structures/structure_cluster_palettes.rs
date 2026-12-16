@@ -413,8 +413,6 @@ impl ClusterPaletteKind {
     }
 }
 
-/// The level's debug frame for `colour`: B-2's plain frame, no wireframe.
-
 #[cfg(test)]
 mod tests {
     use super::*;

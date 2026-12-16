@@ -999,7 +999,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
             self.names = Some(std::rc::Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = blam_tags::TagFile::read(&root.join(format!("{path}.render_model").replace('\\', "/"))).map_err(|error| error.to_string())?;
+        let tag = blam_tags::TagFile::read(root.join(format!("{path}.render_model").replace('\\', "/"))).map_err(|error| error.to_string())?;
         let key = format!("{path}.render_model");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),

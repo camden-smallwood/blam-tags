@@ -2,6 +2,7 @@
 
 pub mod decorator_instances;
 pub mod decorator_passes;
+#[allow(clippy::module_inception)] // Ares' own file name inside its folder
 pub mod decorators;
 pub mod decorators_halo2;
 pub mod decorators_halo4;

@@ -85,16 +85,6 @@ pub const H2_VARYINGS: [(&str, &str); 11] = [
 /// prt.glsl`, the GL preview's attributes 14 and 15, fed by `H2PrtStream`),
 /// at the level's lightmap UV and radiosity locations, which no object stage
 /// reads (SW-H2b; SW-H2 renamed them in `materials` instead).
-
-/// The GL prelude's attributes (`renderer/shaders/model.vert`) by semantic:
-/// the preview's own vertex, which [`h2_skinned_layout`](crate::render_methods::render_method_submit_halo2::h2_skinned_layout) lays out.
-/// The last three are the level's world lightmap stages' (LV-2,
-/// `h2::shader::level_resolve`): the lightmap UV, the incident radiosity and
-/// the bucket colour, which `structure::h2_level_layout` lays out.
-/// The last two are the PRT stages' cluster and weights (`dx9/stage/shaders/
-/// prt.glsl`, the GL preview's attributes 14 and 15, fed by `H2PrtStream`),
-/// at the level's lightmap UV and radiosity locations, which no object stage
-/// reads (SW-H2b; SW-H2 renamed them in `materials` instead).
 pub const H2_ATTRIBUTES: [(&str, &str); 12] = [
     ("a_position", "POSITION0"),
     ("a_normal", "NORMAL0"),
@@ -109,9 +99,6 @@ pub const H2_ATTRIBUTES: [(&str, &str); 12] = [
     ("a_prt_cluster", "TEXCOORD1"),
     ("a_prt_weights", "TEXCOORD2"),
 ];
-
-/// The header the executor writes first in every block
-/// (`stages/executor.rs`, `header`), as block members.
 
 /// The header the executor writes first in every block
 /// (blam-render `render::render`'s `HEADER_BYTES`, 96 bytes), as block
@@ -592,11 +579,6 @@ mod tests {
     /// vertex stage's uniforms and the pixel stage's; inputs and outputs at
     /// their semantics' locations; the prelude's own output a private
     /// global; the clip write through `baboon_clip`, placed before `main`.
-
-    /// One block in both stages: the header first, then the bias, the
-    /// vertex stage's uniforms and the pixel stage's; inputs and outputs at
-    /// their semantics' locations; the prelude's own output a private
-    /// global; the clip write through `baboon_clip`, placed before `main`.
     #[test]
     fn a_pass_links_into_one_block_and_fixed_locations() {
         let linked = link(VERTEX, PIXEL).unwrap();
@@ -628,9 +610,6 @@ mod tests {
         assert_eq!(linked.interface.textures.len(), 1);
         assert_eq!(linked.interface.attributes.len(), 2);
     }
-
-    /// The controls: an attribute no stream feeds, a stage that never goes
-    /// through `clip_position`, and a uniform the two stages declare with
 
     /// The controls: an attribute no stream feeds, a stage that never goes
     /// through `clip_position`, and a uniform the two stages declare with

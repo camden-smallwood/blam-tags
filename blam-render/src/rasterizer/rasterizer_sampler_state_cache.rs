@@ -154,6 +154,12 @@ impl SamplerCache {
         self.samplers.len()
     }
 
+    /// Whether it holds none ([`Self::len`] is zero).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
 }
 
 #[cfg(test)]

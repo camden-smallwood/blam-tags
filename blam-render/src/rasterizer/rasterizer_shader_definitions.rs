@@ -232,6 +232,12 @@ impl ShaderCache {
         self.stages.len()
     }
 
+    /// Whether it holds none ([`Self::len`] is zero).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// [`Self::standard_layout_with`] where texture `i` is sampled through
     /// sampler slot `slots[i]` (`TextureBinding::sampler_slot`): one sampler
     /// entry a slot, not a texture.

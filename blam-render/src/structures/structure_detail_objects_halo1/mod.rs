@@ -168,31 +168,6 @@ fn pixel_reading(pixel: &str, vertex: &str) -> Result<String, String> {
     Ok(pixel.replace("S0Tex", "s0"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A translated pixel stage takes what the vertex stage writes whole and
-    /// reads its first components, and samples the pass's first unit.
-    #[test]
-    fn the_pixel_stage_reads_what_the_vertex_stage_writes() {
-        let vertex = "out vec4 v_TEXCOORD0;\nvoid main() {\n    v_TEXCOORD0 = vec4(1.0);\n}\n";
-        let pixel = "in vec2 v_TEXCOORD0;\nuniform sampler2D S0Tex;\nvoid main() {\n    vec2 hlsl_p0;\n    hlsl_p0 = v_TEXCOORD0;\n}\n";
-        let read = pixel_reading(pixel, vertex).unwrap();
-        assert!(
-            read.contains("in vec4 v_TEXCOORD0;") && read.contains("hlsl_p0 = v_TEXCOORD0.xy;"),
-            "{read}"
-        );
-        assert!(read.contains("uniform sampler2D s0;"), "{read}");
-        let clamped =
-            clamped_colors("out vec4 v_COLOR0;\nvoid main() {\n    v_COLOR0 = vec4(2.0);\n}\n");
-        assert!(
-            clamped.ends_with("    v_COLOR0 = clamp(v_COLOR0, 0.0, 1.0);\n}\n"),
-            "{clamped}"
-        );
-    }
-}
-
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use crate::render_methods::render_method_submit::ResolvedMaterial;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
@@ -228,4 +203,29 @@ pub fn resolve_detail_object_material(
         }
     }
     textures
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A translated pixel stage takes what the vertex stage writes whole and
+    /// reads its first components, and samples the pass's first unit.
+    #[test]
+    fn the_pixel_stage_reads_what_the_vertex_stage_writes() {
+        let vertex = "out vec4 v_TEXCOORD0;\nvoid main() {\n    v_TEXCOORD0 = vec4(1.0);\n}\n";
+        let pixel = "in vec2 v_TEXCOORD0;\nuniform sampler2D S0Tex;\nvoid main() {\n    vec2 hlsl_p0;\n    hlsl_p0 = v_TEXCOORD0;\n}\n";
+        let read = pixel_reading(pixel, vertex).unwrap();
+        assert!(
+            read.contains("in vec4 v_TEXCOORD0;") && read.contains("hlsl_p0 = v_TEXCOORD0.xy;"),
+            "{read}"
+        );
+        assert!(read.contains("uniform sampler2D s0;"), "{read}");
+        let clamped =
+            clamped_colors("out vec4 v_COLOR0;\nvoid main() {\n    v_COLOR0 = vec4(2.0);\n}\n");
+        assert!(
+            clamped.ends_with("    v_COLOR0 = clamp(v_COLOR0, 0.0, 1.0);\n}\n"),
+            "{clamped}"
+        );
+    }
 }

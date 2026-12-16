@@ -277,10 +277,6 @@ mod tests {
         assert!(link(&renamed, PIXEL).is_err());
     }
 
-    /// A translated stage links: the engine bank joins the block, fed
-    /// inputs sit at their locations, unfed ones become D3D's default, the
-    /// clip write goes through the translated fix-up, and it validates in
-
     /// The kit's decorator vertex shader, translated for each class, links
     /// and validates (`h2::shader::decorator_stage`'s translation).
     #[test]
@@ -311,13 +307,6 @@ mod tests {
         }
         eprintln!("NOTE {linked} decorator classifications linked and valid");
     }
-
-    /// The self shadow's stages (SW-H2b) link from the GL preview's own
-    /// text: the caster's clip write goes through `baboon_shadow_clip`
-    /// (defined before `main`), the mask reads the map turned back into GL's
-    /// depth, and both validate in naga; the gel mask's output is placed.
-    /// The controls: a caster whose write is not the GL preview's, and a
-    /// mask whose read is not, are refused; the shadow clip stores GL's
 
     /// The self shadow's stages (SW-H2b) link from the GL preview's own
     /// text: the caster's clip write goes through `baboon_shadow_clip`
@@ -358,14 +347,6 @@ mod tests {
         assert_eq!((clip(-1.0), clip(1.0)), (1.0, 0.0));
         assert!(BABOON_SHADOW_CLIP.contains("clip.z = (clip.w - clip.z) * 0.5;") && BABOON_SHADOW_CLIP.contains("clip.y = -clip.y;"));
     }
-
-    /// SW-H2CE: an object stage that reads its clip position (the texaccum
-    /// read of `LightmapTarget`) reads GL's, before the y turn, which comes
-    /// once, after the GL `main` (renamed `h2_stage_main`); the clip
-    /// function holds y; the stage validates in naga. F3-H2CE: the level
-    /// path's link of the same pass, and of a world lightmap stage written
-    /// from `LightmapTarget`, does the same. The control: the same pass
-    /// turned in its clip function (`ClipTurn::InClip`), whose read lands
 
     /// SW-H2CE: an object stage that reads its clip position (the texaccum
     /// read of `LightmapTarget`) reads GL's, before the y turn, which comes

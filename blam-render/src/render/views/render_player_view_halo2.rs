@@ -2082,8 +2082,11 @@ pub struct Materials {
     /// Each object definition's tag and object preview, read once per load
     /// (POP-IN): a vehicle at rest and a per-vertex lit scenery build their
     /// own mesh per placement, and each read the whole preview again.
-    previews: HashMap<String, Arc<(blam_tags::TagFile, Arc<dyn crate::host::HostObject>)>>,
+    previews: HashMap<String, DefinitionPreview>,
 }
+
+/// An object definition's tag and its object preview, as a load reads them once.
+type DefinitionPreview = Arc<(blam_tags::TagFile, Arc<dyn crate::host::HostObject>)>;
 
 /// One mesh part per pass of `path`'s shader resolved for `level_use` in
 /// `mode`, over `index_start..+index_count`: `(part, binds the lightmap)`.

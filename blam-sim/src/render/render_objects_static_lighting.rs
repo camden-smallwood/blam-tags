@@ -693,90 +693,6 @@ impl Halo3ObjectLight {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ravi_constants_pack_the_probe() {
-        use crate::geometry::lightprobe_definitions::Sh9Rgb;
-        let mut probe = [[0.0f32; 9]; 3];
-        for (c, channel) in probe.iter_mut().enumerate() {
-            for (t, v) in channel.iter_mut().enumerate() {
-                *v = (c * 10 + t) as f32;
-            }
-        }
-        let k = ravi_constants(&Sh9Light { sh: Sh9Rgb(probe), ..Sh9Light::default() }, 1.0);
-        assert_eq!(k[0], [0.0, 10.0, 20.0, 0.0]);
-        assert_eq!(k[1], [3.0, 1.0, -2.0, 0.0]);
-        assert_eq!(k[3], [23.0, 21.0, -22.0, 0.0]);
-        assert_eq!(k[4], [-4.0, 5.0, 7.0, 0.0]);
-        assert!((k[7][3] - 6.0 * 3f32.sqrt()).abs() < 1e-5);
-    }
-
-    /// Reach places by the same basis: `matrix4x3_rotation_from_angles` in
-    /// Reach MCC `reach_tag_test.exe` (0x1401BB470: `(matrix, yaw, pitch,
-    /// roll)`, scale 1 at +0, forward +4, left +16, up +28, position 0),
-    /// written out as the decompiled stores, agrees with `euler_basis` on
-    /// forge_halo's `forge_falls_close01_falls` placement (yaw −0.806, pitch
-    /// 0.160, roll −0.164). The control: the yaw and roll swapped (another
-    /// Euler order) disagrees.
-    #[test]
-    fn reach_places_by_the_same_basis() {
-        let reach = |yaw: f32, pitch: f32, roll: f32| -> [[f32; 3]; 3] {
-            let (v5, v6) = (roll.cos(), roll.sin());
-            let (v7, v8) = (pitch.cos(), pitch.sin());
-            let (v9, v10) = (yaw.cos(), yaw.sin());
-            [
-                [v9 * v7, v10 * v5 - v8 * v6 * v9, v8 * v5 * v9 + v10 * v6],
-                [-(v10 * v7), v8 * v6 * v10 + v9 * v5, v9 * v6 - v8 * v5 * v10],
-                [-v8, -(v7 * v6), v7 * v5],
-            ]
-        };
-        let (yaw, pitch, roll) = (-0.806_445_7, 0.159_634_52, -0.164_299_32);
-        let ours = euler_basis(RealEulerAngles3d { yaw, pitch, roll });
-        let near = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-6);
-        assert!(near(ours, reach(yaw, pitch, roll)), "{ours:?}");
-        assert!(!near(ours, reach(roll, pitch, yaw)), "control: another order disagrees");
-    }
-
-    #[test]
-    fn a_yawed_placement_turns_its_bounding_offset() {
-        let position = RealPoint3d { x: 10.0, y: 0.0, z: 0.0 };
-        let rotation = RealEulerAngles3d { yaw: std::f32::consts::FRAC_PI_2, pitch: 0.0, roll: 0.0 };
-        let (c, r) = bounding_sphere(position, rotation, 2.0, Some((RealPoint3d { x: 1.0, y: 0.0, z: 0.5 }, 3.0)));
-        assert!((c.x - 10.0).abs() < 1e-5 && (c.y - 2.0).abs() < 1e-5 && (c.z - 1.0).abs() < 1e-5, "{c:?}");
-        assert_eq!(r, 6.0);
-        // The disagreeing case: no bounds read is the position, radius 0.
-        assert_eq!(bounding_sphere(position, rotation, 2.0, None), (position, 0.0));
-    }
-
-    #[test]
-    fn scenery_rays_go_down_the_object_first() {
-        let up = [0.0, 0.0, 1.0];
-        let rays = ray_set(ObjectType::Scenery, false, up, false, false, 1.0, false);
-        assert_eq!(rays.len(), 3);
-        assert_eq!(rays[0].1, [0.0, 0.0, -3.0]);
-        assert_eq!(rays[2].1, [0.0, 0.0, -10.0]);
-        // Anything else casts one ray from above.
-        assert_eq!(ray_set(ObjectType::Weapon, false, up, false, false, 1.0, false), vec![([0.0, 0.0, 1.0], [0.0, 0.0, -10.0])]);
-        assert_eq!(ray_set(ObjectType::Weapon, false, up, false, true, 1.0, false).len(), 9);
-    }
-
-    #[test]
-    fn the_constants_follow_the_engine_packing() {
-        let mut l = Sh9Light::default();
-        for t in 0..9 {
-            l.sh.0[0][t] = t as f32;
-        }
-        let c = ravi_constants(&l, 2.0);
-        assert_eq!(c[0], [0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(c[1], [6.0, 2.0, -4.0, 0.0]);
-        assert_eq!(c[4], [-8.0, 10.0, 14.0, 0.0]);
-        assert_eq!(c[7][0], -16.0);
-    }
-}
-
 // The default probe of an object with no level around it, turned to follow the camera, its dominant light and the
 // lighting constants the passes read (from Baboon's `gen3/probe.rs`). `sh_eval_direction` here is the same basis as
 // `geometry_sampling::sh_eval_direction` with rounded constants (they differ in the last bits): kept apart until the
@@ -910,4 +826,88 @@ pub fn turned_probe(angle: f32) -> [[f32; 9]; 3] {
 pub fn probe_heading() -> f32 {
     let mean = |at: usize| DEFAULT_PROBE.iter().map(|channel| channel[at]).sum::<f32>() / 3.0;
     (-mean(1)).atan2(-mean(3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ravi_constants_pack_the_probe() {
+        use crate::geometry::lightprobe_definitions::Sh9Rgb;
+        let mut probe = [[0.0f32; 9]; 3];
+        for (c, channel) in probe.iter_mut().enumerate() {
+            for (t, v) in channel.iter_mut().enumerate() {
+                *v = (c * 10 + t) as f32;
+            }
+        }
+        let k = ravi_constants(&Sh9Light { sh: Sh9Rgb(probe), ..Sh9Light::default() }, 1.0);
+        assert_eq!(k[0], [0.0, 10.0, 20.0, 0.0]);
+        assert_eq!(k[1], [3.0, 1.0, -2.0, 0.0]);
+        assert_eq!(k[3], [23.0, 21.0, -22.0, 0.0]);
+        assert_eq!(k[4], [-4.0, 5.0, 7.0, 0.0]);
+        assert!((k[7][3] - 6.0 * 3f32.sqrt()).abs() < 1e-5);
+    }
+
+    /// Reach places by the same basis: `matrix4x3_rotation_from_angles` in
+    /// Reach MCC `reach_tag_test.exe` (0x1401BB470: `(matrix, yaw, pitch,
+    /// roll)`, scale 1 at +0, forward +4, left +16, up +28, position 0),
+    /// written out as the decompiled stores, agrees with `euler_basis` on
+    /// forge_halo's `forge_falls_close01_falls` placement (yaw −0.806, pitch
+    /// 0.160, roll −0.164). The control: the yaw and roll swapped (another
+    /// Euler order) disagrees.
+    #[test]
+    fn reach_places_by_the_same_basis() {
+        let reach = |yaw: f32, pitch: f32, roll: f32| -> [[f32; 3]; 3] {
+            let (v5, v6) = (roll.cos(), roll.sin());
+            let (v7, v8) = (pitch.cos(), pitch.sin());
+            let (v9, v10) = (yaw.cos(), yaw.sin());
+            [
+                [v9 * v7, v10 * v5 - v8 * v6 * v9, v8 * v5 * v9 + v10 * v6],
+                [-(v10 * v7), v8 * v6 * v10 + v9 * v5, v9 * v6 - v8 * v5 * v10],
+                [-v8, -(v7 * v6), v7 * v5],
+            ]
+        };
+        let (yaw, pitch, roll) = (-0.806_445_7, 0.159_634_52, -0.164_299_32);
+        let ours = euler_basis(RealEulerAngles3d { yaw, pitch, roll });
+        let near = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-6);
+        assert!(near(ours, reach(yaw, pitch, roll)), "{ours:?}");
+        assert!(!near(ours, reach(roll, pitch, yaw)), "control: another order disagrees");
+    }
+
+    #[test]
+    fn a_yawed_placement_turns_its_bounding_offset() {
+        let position = RealPoint3d { x: 10.0, y: 0.0, z: 0.0 };
+        let rotation = RealEulerAngles3d { yaw: std::f32::consts::FRAC_PI_2, pitch: 0.0, roll: 0.0 };
+        let (c, r) = bounding_sphere(position, rotation, 2.0, Some((RealPoint3d { x: 1.0, y: 0.0, z: 0.5 }, 3.0)));
+        assert!((c.x - 10.0).abs() < 1e-5 && (c.y - 2.0).abs() < 1e-5 && (c.z - 1.0).abs() < 1e-5, "{c:?}");
+        assert_eq!(r, 6.0);
+        // The disagreeing case: no bounds read is the position, radius 0.
+        assert_eq!(bounding_sphere(position, rotation, 2.0, None), (position, 0.0));
+    }
+
+    #[test]
+    fn scenery_rays_go_down_the_object_first() {
+        let up = [0.0, 0.0, 1.0];
+        let rays = ray_set(ObjectType::Scenery, false, up, false, false, 1.0, false);
+        assert_eq!(rays.len(), 3);
+        assert_eq!(rays[0].1, [0.0, 0.0, -3.0]);
+        assert_eq!(rays[2].1, [0.0, 0.0, -10.0]);
+        // Anything else casts one ray from above.
+        assert_eq!(ray_set(ObjectType::Weapon, false, up, false, false, 1.0, false), vec![([0.0, 0.0, 1.0], [0.0, 0.0, -10.0])]);
+        assert_eq!(ray_set(ObjectType::Weapon, false, up, false, true, 1.0, false).len(), 9);
+    }
+
+    #[test]
+    fn the_constants_follow_the_engine_packing() {
+        let mut l = Sh9Light::default();
+        for t in 0..9 {
+            l.sh.0[0][t] = t as f32;
+        }
+        let c = ravi_constants(&l, 2.0);
+        assert_eq!(c[0], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(c[1], [6.0, 2.0, -4.0, 0.0]);
+        assert_eq!(c[4], [-8.0, 10.0, 14.0, 0.0]);
+        assert_eq!(c[7][0], -16.0);
+    }
 }

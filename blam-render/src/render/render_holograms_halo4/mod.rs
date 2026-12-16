@@ -659,7 +659,7 @@ impl H4ObjectHolograms {
         let owner = frame.preview.materials.get(first).map_or(0, |material| material.object);
         let at = |k: u32| TargetRef::Frame(base + k);
         let combine = H4ScreenPass::new(
-            &reader,
+            reader,
             shaders,
             POSTPROCESS_HOLOGRAM,
             &post.combine,
@@ -668,7 +668,7 @@ impl H4ObjectHolograms {
             &[("ps_surface_sampler_texture", at(SURFACE)), ("ps_bloom_sampler_texture", hologram_bloom_result(base + BLOOM))],
             "halo4 hologram combine",
         );
-        let composite = H4ScreenPass::new(&reader, shaders, HOLOGRAM_COMPOSITE, &post.composite, LIT, composite_state(), &[("source_samplerTexture", at(COMBINED))], "halo4 hologram composite");
+        let composite = H4ScreenPass::new(reader, shaders, HOLOGRAM_COMPOSITE, &post.composite, LIT, composite_state(), &[("source_samplerTexture", at(COMBINED))], "halo4 hologram composite");
         let (combine, composite) = match (combine, composite) {
             (Ok(combine), Ok(composite)) => (Arc::new(combine), Arc::new(composite)),
             (combine, composite) => {

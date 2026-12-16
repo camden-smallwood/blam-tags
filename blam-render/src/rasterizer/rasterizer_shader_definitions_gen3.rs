@@ -49,7 +49,7 @@ pub struct Gen3Sources {
 
 impl Gen3Sources {
     pub fn new(source: &TagSource) -> Self {
-        /* the host installs the translation cache policy (Baboon: common::shader_cache_policy::install) */ ();
+        // The host installs the translation cache policy (Baboon: common::shader_cache_policy::install).
         let dialect = crate::host::render_sim_rules(source.game()).render_method_dialect;
         Self {
             compiler: Gen3Compiler::new(crate::host::LoaderSources(crate::host::loader(source)), dialect),

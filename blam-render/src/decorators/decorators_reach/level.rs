@@ -1046,8 +1046,8 @@ mod tests {
             crate::render::render::level_tests::skip_missing_kit_file("HaloReach", &tags.join("levels/multi/forge_halo/forge_halo.scenario"));
             return;
         }
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &blam_tags::test_kits::definitions_root());
-        let read = |rule| H4DecoratorWind::read_gen3(&blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &blam_tags::test_kits::definitions_root()), scenario, rule, &mut |_| None);
+        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, blam_tags::test_kits::definitions_root());
+        let read = |rule| H4DecoratorWind::read_gen3(&blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, blam_tags::test_kits::definitions_root()), scenario, rule, &mut |_| None);
         let winds = H4DecoratorWind::read_gen3(&provider, scenario, WindRule::Reach, &mut |_| None);
         let wind = std::sync::Arc::clone(&winds.by_bsp.iter().find(|(bsp, _)| *bsp == 0).expect("BSP 0 names forge_halo_wind").1);
         assert_eq!(wind.gust_size, 25.0);
@@ -1191,7 +1191,7 @@ mod tests {
             let started = std::time::Instant::now();
             let loaded = load_level(request).expect("forge_halo loads");
             println!("forge_halo loaded in {:.2?}", started.elapsed());
-            let provider = blam_sim::tag_files::BackendTags::kit_folder(game, &blam_tags::test_kits::game_kit_tags(game).unwrap_or_default(), &blam_tags::test_kits::definitions_root());
+            let provider = blam_sim::tag_files::BackendTags::kit_folder(game, blam_tags::test_kits::game_kit_tags(game).unwrap_or_default(), blam_tags::test_kits::definitions_root());
             let decorators = reach_level_assembly(&loaded.level, &provider).decorators;
             // The pine set's subparts as the layer meshes them.
             let model = decorators
@@ -1360,7 +1360,7 @@ mod tests {
             let Some((loaded, _, _)) = forge_halo() else { return };
             let level = &loaded.level;
             let game = GameId::HaloReach;
-            let provider = blam_sim::tag_files::BackendTags::kit_folder(game, &blam_tags::test_kits::game_kit_tags(game).unwrap_or_default(), &blam_tags::test_kits::definitions_root());
+            let provider = blam_sim::tag_files::BackendTags::kit_folder(game, blam_tags::test_kits::game_kit_tags(game).unwrap_or_default(), blam_tags::test_kits::definitions_root());
             let mappings = level_sampling_load(&provider, level, SamplingOptions { albedo: false });
             let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
             let (mut hits, mut contained, mut control_contained) = (0, 0, 0);

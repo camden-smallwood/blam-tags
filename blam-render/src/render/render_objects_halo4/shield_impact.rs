@@ -690,11 +690,11 @@ pub fn place_h4_level_shields(
         let Some(group) = object_group_tag(&definition.tag.group) else { continue };
         let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
         let values = || objects.function_values_at_rest(index, &[], OBJECT_FUNCTION_TIME);
-        for part in h4_effect_shield_parts(objects, index, &tag, &reader) {
+        for part in h4_effect_shield_parts(objects, index, &tag, reader) {
             let source = H4LevelShieldSource { own: false, age: part.part.age, scale: part.scale, point: part.part.point, values: values() };
             jobs.push((index, part.part.path, source));
         }
-        if let Some((_, path)) = h4_always_shield(&reader, &tag) {
+        if let Some((_, path)) = h4_always_shield(reader, &tag) {
             let source = H4LevelShieldSource { own: true, age: 0.0, scale: 1.0, point: object.sphere.center, values: values() };
             owns.push((index, path, source));
         }
@@ -707,7 +707,7 @@ pub fn place_h4_level_shields(
             out.notes.push(format!("object {index}: a shield on an object with no model"));
             continue;
         };
-        let Some(shield) = read.entry(path.clone()).or_insert_with(|| blam_sim::render::render_shield_halo4::read_h4_shield_at(&reader, &path)).clone() else {
+        let Some(shield) = read.entry(path.clone()).or_insert_with(|| blam_sim::render::render_shield_halo4::read_h4_shield_at(reader, &path)).clone() else {
             out.notes.push(format!("{path}: did not read"));
             continue;
         };
@@ -729,7 +729,7 @@ pub fn place_h4_level_shields(
             }
         };
         let (own, age, scale) = (shield_source.own, shield_source.age, shield_source.scale);
-        let material = match H4ShieldMaterial::level_shield(shield, builder.shaders(), &reader, DepthConvention::Direct, entry, shield_source) {
+        let material = match H4ShieldMaterial::level_shield(shield, builder.shaders(), reader, DepthConvention::Direct, entry, shield_source) {
             Ok(material) => material,
             Err(why) => {
                 out.notes.push(format!("{path}: the shield pass does not translate: {why}"));

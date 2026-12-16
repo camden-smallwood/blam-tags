@@ -623,6 +623,11 @@ impl DebugModels {
         self.by_definition.len()
     }
 
+    /// Whether it holds none ([`Self::len`] is zero).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
 }
 
 /// Every shown placement's `part` edges, placed.

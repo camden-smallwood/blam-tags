@@ -1153,8 +1153,6 @@ impl ViewportResources {
     }
 }
 
-/// The callback for egui's painter: `view` drawn into `rect`.
-
 /// A panic's message, for the view's failure note.
 fn panic_detail(panic: &(dyn std::any::Any + Send)) -> &str {
     panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&'static str>().copied()).unwrap_or("no message")

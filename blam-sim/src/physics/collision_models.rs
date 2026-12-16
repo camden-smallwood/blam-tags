@@ -141,7 +141,7 @@ impl ObjectCollision {
         self.placed.len()
     }
 
-    #[cfg(test)]
+    /// Whether no BSPs are placed.
     pub fn is_empty(&self) -> bool {
         self.placed.is_empty()
     }

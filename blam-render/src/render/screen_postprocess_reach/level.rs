@@ -57,6 +57,11 @@ impl ReachLevelScreen {
         self.screen.len()
     }
 
+    /// Whether it holds none ([`Self::len`] is zero).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Sample at the level's clock `time`.
     pub fn advance_to(&self, time: f32) {
         *self.time.lock().unwrap_or_else(PoisonError::into_inner) = time;

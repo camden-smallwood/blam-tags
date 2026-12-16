@@ -2558,7 +2558,7 @@ mod tests {
             blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &tags);
             return;
         }
-        let mut provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &blam_tags::test_kits::definitions_root());
+        let mut provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, blam_tags::test_kits::definitions_root());
         let parallax = sky_camera_parallax(&mut provider, corvette).expect("the corvette sky attaches to the camera");
         assert!((parallax - 0.6).abs() < 1e-6, "{parallax}");
         assert_eq!(sky_camera_parallax(&mut provider, "levels\\multi\\forge_halo\\sky_halo\\sky_halo"), None, "control: forge_halo's sky");
@@ -3457,7 +3457,7 @@ mod tests {
         let part = scene.reach.as_ref().expect("a Reach part");
         let flocks = part.flocks.as_ref().expect("composing reads the flocks");
         let tags = blam_tags::test_kits::game_kit_tags(GameId::HaloReach).unwrap_or_default();
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &blam_tags::test_kits::definitions_root());
+        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, blam_tags::test_kits::definitions_root());
         let tag = provider.read_tag("scenario", &level.scenario.path).expect("the scenario reads");
         let instances = flock_instances_read(&tag.root());
         let expected: usize = instances

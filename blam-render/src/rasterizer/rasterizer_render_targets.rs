@@ -124,6 +124,12 @@ impl TargetPool {
         self.entries.len()
     }
 
+    /// Whether it holds none ([`Self::len`] is zero).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Whether targets of `size` are held.
     #[cfg(any(test, feature = "test-support"))]
     pub fn holds(&self, size: [u32; 2]) -> bool {

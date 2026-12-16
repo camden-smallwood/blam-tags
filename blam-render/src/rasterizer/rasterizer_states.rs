@@ -764,6 +764,11 @@ impl PipelineCache {
         self.shared.states().len()
     }
 
+    /// Whether it holds none ([`Self::len`] is zero).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Requests not yet built.
     pub fn pending(&self) -> usize {
         self.shared.pending.load(Ordering::SeqCst)

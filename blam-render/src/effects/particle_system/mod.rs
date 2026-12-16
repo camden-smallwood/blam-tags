@@ -425,6 +425,11 @@ impl ParticleSet {
         self.systems.len()
     }
 
+    /// Whether it holds none ([`Self::len`] is zero).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// The time it was last run to.
     pub fn time(&self) -> f32 {
         self.time

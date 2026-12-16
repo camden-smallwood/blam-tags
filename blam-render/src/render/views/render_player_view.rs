@@ -5515,7 +5515,7 @@ mod tests_halo3_compose {
             let halo3 = loaded.scene.halo3.as_ref().expect("a Halo 3 frame");
             let flocks = halo3.frame.flocks.as_ref().expect("composing reads the flocks");
             let tags = blam_tags::test_kits::game_kit_tags(GameId::Halo3).unwrap_or_default();
-            let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::Halo3, &tags, &blam_tags::test_kits::definitions_root());
+            let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::Halo3, &tags, blam_tags::test_kits::definitions_root());
             let tag = provider.read_tag("scenario", &loaded.level.scenario.path).expect("the scenario reads");
             let instances = flock_instances_read(&tag.root());
             let expected: usize = instances
