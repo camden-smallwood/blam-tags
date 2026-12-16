@@ -27,6 +27,7 @@
 pub mod dxbc;
 pub mod hlsl;
 pub mod interface;
+pub mod link_dx9;
 pub mod shader_compiler;
 pub mod translate;
 

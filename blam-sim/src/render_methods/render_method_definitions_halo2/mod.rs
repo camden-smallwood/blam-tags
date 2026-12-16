@@ -11,7 +11,15 @@ use crate::render::render_layers_dx9::Dx9Layer;
 use crate::render_methods::render_state_dx9::{Dx9Cull, Dx9Depth};
 use blam_tags::render_method::AlphaTest;
 
+pub mod externs;
 pub mod passes;
+pub mod template;
+
+pub use passes::extern_value;
+pub use template::*;
+
+#[cfg(test)]
+mod tests;
 
 /// How a Halo 2 material is drawn, beside its shader.
 #[derive(Debug, Clone, Default)]
