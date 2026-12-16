@@ -562,6 +562,130 @@ pub fn halo2_shadow_blur_kernel(pass: usize, side: u32) -> [[f32; 4]; 4] {
     [[-h, -h, 0.25, a], [h, -h, 0.25, a], [h, h, 0.25, a], [-h, h, 0.25, a]]
 }
 
+/// The horizontal field of view the LOD distance is scaled against
+/// (`field_of_view_scale = horizontal fov / default`, Ares `observer.cpp`
+/// 2380) `[inferred: 70°, the units' default camera field of view]`.
+pub const DEFAULT_HORIZONTAL_FIELD_OF_VIEW: f32 = 70.0 * std::f32::consts::PI / 180.0;
+
+/// One placed caster as the engine chooses it: what the view's collect and
+/// the tracker read. A renderer pairs it with its own draws.
+#[derive(Debug, Clone)]
+pub struct Halo2ShadowCaster {
+    /// Its `Level::objects` index and its drawn instance.
+    // Unread outside its Debug report, or kept as the game lays it out
+    // (GL removal P5 dead-code sweep).
+    #[allow(dead_code)]
+    pub object: usize,
+    pub instance: u32,
+    pub light: Halo2LightmapShadow,
+    pub casting: Halo2ShadowCasting,
+    /// Its bounding radius and its record's shadow opacity.
+    pub radius: f32,
+    pub opacity: f32,
+}
+
+/// The view's field-of-view scale (Ares' `observer_result.field_of_view_scale`
+/// `[inferred: Halo 2's default field of view]`): the view's horizontal field
+/// of view over [`DEFAULT_HORIZONTAL_FIELD_OF_VIEW`].
+pub fn field_of_view_scale(view: &crate::render::render_view::View) -> f32 {
+    let p = view.projection[0][0];
+    if p > 0.0 { 2.0 * (1.0 / p).atan() / DEFAULT_HORIZONTAL_FIELD_OF_VIEW } else { 1.0 }
+}
+
+/// The view's collect (`render_lightmap_shadows_collect` M `0x6B8BA0`):
+/// each caster the view sees (its instance in `visible` when given, else
+/// its sphere in the frustum) whose shadow fade is above 0, keyed by its
+/// caster index, its alpha the fade and its size the tracker's key.
+pub fn caster_candidates<C: std::borrow::Borrow<Halo2ShadowCaster>>(
+    casters: &[C],
+    view: &crate::render::render_view::View,
+    visible: Option<&std::collections::HashSet<u32>>,
+) -> Vec<Halo2ShadowCandidate> {
+    let planes = view.frustum();
+    let scale = field_of_view_scale(view);
+    let mut out = Vec::new();
+    for (k, caster) in casters.iter().enumerate() {
+        let caster = caster.borrow();
+        let c = caster.light.center;
+        let seen = match visible {
+            Some(visible) => visible.contains(&caster.instance),
+            None => !planes.iter().any(|p| p[0] * c[0] + p[1] * c[1] + p[2] * c[2] - p[3] > caster.radius),
+        };
+        if !seen {
+            continue;
+        }
+        let d: [f32; 3] = std::array::from_fn(|i| c[i] - view.position[i]);
+        let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let fade = halo2_shadow_fade(&caster.casting, caster.radius, distance * scale);
+        if fade <= 0.0 {
+            continue;
+        }
+        // The tracker's key (`sub_6A92D0`): the size over the view depth.
+        let size = halo2_shadow_projected_size(caster.radius, d[0] * view.forward[0] + d[1] * view.forward[1] + d[2] * view.forward[2]);
+        out.push(Halo2ShadowCandidate { key: k, alpha: fade, size });
+    }
+    out
+}
+
+/// Each caster's drawn alpha (`render_lightmap_shadow_object` M
+/// `0x6BA7F0`): its fade this frame (`collected`) × the tracker's strength
+/// × its record's opacity, 0 at or below the 0.09 cut. The fade counts
+/// twice for a caster that joined faded (its strength starts at its fade),
+/// as in the game.
+pub fn tracked_alphas<C: std::borrow::Borrow<Halo2ShadowCaster>>(
+    casters: &[C],
+    collected: &[Halo2ShadowCandidate],
+    tracker: &Halo2ShadowTracker,
+) -> Vec<f32> {
+    let mut out = vec![0.0; casters.len()];
+    for (k, strength) in tracker.strengths() {
+        let (Some(caster), Some(fade)) = (casters.get(k), collected.iter().find(|c| c.key == k).map(|c| c.alpha)) else { continue };
+        out[k] = halo2_lightmap_shadow_alpha(fade * strength, caster.borrow().opacity).unwrap_or(0.0);
+    }
+    out
+}
+
+/// Each caster's settled alpha from `view` (a still; 0 casts nothing).
+pub fn caster_alphas<C: std::borrow::Borrow<Halo2ShadowCaster>>(casters: &[C], view: &crate::render::render_view::View) -> Vec<f32> {
+    let mut tracker = Halo2ShadowTracker::default();
+    let collected = caster_candidates(casters, view, None);
+    tracker.settle(&collected);
+    tracked_alphas(casters, &collected, &tracker)
+}
+
+#[cfg(test)]
+mod caster_tests {
+    use super::*;
+    use crate::camera::flying_camera::FlyingCamera;
+
+    fn caster(center: [f32; 3]) -> Halo2ShadowCaster {
+        Halo2ShadowCaster {
+            object: 0,
+            instance: 0,
+            light: Halo2LightmapShadow::new(center, 0.5, 0.5, [0.0, 0.0, -1.0]).unwrap(),
+            casting: Halo2ShadowCasting { shadow_fade_distance: 5, ..Halo2ShadowCasting::default() },
+            radius: 0.5,
+            opacity: 1.0,
+        }
+    }
+
+    /// A caster in front of the camera casts at full strength; one behind it
+    /// does not (the control); only the four largest of six cast.
+    #[test]
+    fn casters_in_view_cast() {
+        let view = FlyingCamera::default().view([640, 360]);
+        let ahead: [f32; 3] = std::array::from_fn(|k| view.position[k] + view.forward[k] * 5.0);
+        let behind: [f32; 3] = std::array::from_fn(|k| view.position[k] - view.forward[k] * 5.0);
+        let alphas = caster_alphas(&[caster(ahead), caster(behind)], &view);
+        assert!((alphas[0] - 1.0).abs() < 1e-6, "{alphas:?}");
+        assert_eq!(alphas[1], 0.0, "the control: behind the eye");
+        let six: Vec<Halo2ShadowCaster> = (1..=6).map(|k| caster(std::array::from_fn(|i| view.position[i] + view.forward[i] * (2.0 + k as f32)))).collect();
+        let alphas = caster_alphas(&six, &view);
+        assert_eq!(alphas.iter().filter(|a| **a > 0.0).count(), 4);
+        assert_eq!(alphas[4], 0.0, "the farther two fade out");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
