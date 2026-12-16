@@ -18,6 +18,9 @@ use blam_tags_definitions::scenario::scenario_definitions::ScenarioSkyReference;
 use crate::scenario::scenario::{ScenarioModel, tag_ref};
 use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily, ZoneSetIndex};
 use crate::tag_files::{TagRef, decode_block};
+use crate::objects::object_placement::LevelObjects;
+use crate::scenario::scenario_zone_state::Level;
+use crate::structures::structure_bsp_constants::ClusterReference;
 
 /// One of the scenario's skies.
 #[derive(Debug, Clone, Default)]
@@ -77,4 +80,56 @@ fn zone_set_bsp_row(m: &ScenarioModel, zone_set: ZoneSetIndex, bsp: BspIndex) ->
     // `count_bits(zone_set->bsp_zone_flags & VMASK(bsp))`.
     let below = if bsp == 0 { 0 } else { z.bsps.0 & ((1u32 << bsp) - 1) };
     pvs.bsp_pvs.get(below.count_ones() as usize)
+}
+
+// ---------------------------------------------------------------------------
+// The sky a view draws and the objects that hang from a sky
+
+/// The frame's `skies[0]`, as a `ScenarioModel::skies` index: the attached
+/// sky of the first cluster, in the walk's order, that has one. The sky
+/// object lives only in its attached clusters, and the camera collection
+/// keeps the first sky object it meets walking the region's clusters
+/// (`collect_objects_and_lights_from_regions`, MCC `0x180252100`). A
+/// cluster's visible sky index (which tool widens over every cluster that
+/// can see a sky cluster) does not make the sky draw.
+pub fn visible_sky(level: &Level, clusters: &[ClusterReference]) -> Option<u16> {
+    let count = level.scenario.skies.len();
+    clusters.iter().find_map(|c| {
+        let cluster = level.portals.bsp(c.bsp)?.clusters.get(usize::from(c.cluster))?;
+        cluster.attached_sky.and_then(|s| u16::try_from(s).ok()).filter(|s| usize::from(*s) < count)
+    })
+}
+
+/// The placed objects that hang from a sky object, each with that sky's
+/// index: every object whose ultimate parent's placement names a scenario
+/// sky as its `parent object` (`build_objects` attached it at the sky's
+/// marker; no created object holds the name). Construct's waterfalls
+/// (`070_waste\sky\waterfall`) hang from its sky's `waterfall` marker.
+///
+/// The game draws them with the sky, not as objects of the level's
+/// clusters: `scenario_objects_synchronize_parent_placement` attaches them
+/// to the sky object; the cluster walk never lists them (a child is no
+/// root of the cluster partition); `expand_sky_object` adds the sky as a
+/// root, never faded (`lod_transparency` 255, radius 999999), and
+/// `object_add_to_items` walks its `first_child_object_index` chain with
+/// the sky's per-child frustum test (Ares
+/// `visibility_collection_objects.cpp:240-560`); `submit_object_hierarchy`
+/// takes `is_sky` from the root, so every part of the hierarchy draws in
+/// the sky's passes with the `+100000` transparent offset, under the
+/// root's lighting (`render_context->lighting = root_object_lighting`,
+/// `render_objects.cpp:719-750`).
+pub fn sky_children(level: &Level, objects: &LevelObjects) -> Vec<(u32, u16)> {
+    let skies = &level.scenario.skies;
+    let mut out = Vec::new();
+    for (index, object) in objects.objects.iter().enumerate() {
+        let Some(root) = objects.objects.get(object.root as usize) else { continue };
+        // A sky parent resolves to no object: the root keeps `parent` None.
+        if root.parent.is_some() {
+            continue;
+        }
+        let Some(parent) = level.scenario.placements.get(root.placement as usize).and_then(|p| p.parent.as_ref()) else { continue };
+        let Some(sky) = skies.iter().position(|s| s.name == Some(parent.name)).and_then(|k| u16::try_from(k).ok()) else { continue };
+        out.push((index as u32, sky));
+    }
+    out
 }

@@ -940,6 +940,67 @@ pub fn flock_boids(flocks: &[Flock], active: BspMask, seed: u64) -> Vec<BoidSpaw
     out
 }
 
+// ---------------------------------------------------------------------------
+// A scenario sky's light: the parts' default lighting and the sun
+// (`get_sun_constants_from_sky`, Ares `atmosphere.cpp:353`)
+
+use crate::geometry::geometry_sampling::{Sh9Light, render_model_default_lightprobe, render_model_of};
+use crate::geometry::lightprobe_definitions::Sh9Rgb;
+use crate::render::lighting_interface::ProbeLighting;
+
+/// What a scenario sky lights the level with.
+#[derive(Debug, Clone, Default)]
+pub struct SkyLight {
+    /// The render model's default lightprobe.
+    pub probe: Option<Sh9Rgb>,
+    /// `(intensity, direction toward the sun)` from the last `sky lights`
+    /// element.
+    pub sun: Option<([f32; 3], [f32; 3])>,
+}
+
+impl SkyLight {
+    /// The parts' default lighting under this sky
+    /// (`setup_default_lighting`).
+    pub fn default_lighting(&self) -> ProbeLighting {
+        match self.probe {
+            Some(probe) => ProbeLighting::from_light(&Sh9Light::from_sh(probe)),
+            None => ProbeLighting::engine_default(),
+        }
+    }
+}
+
+/// Every scenario sky's light, read through `provider` (the sky scenery,
+/// its model, its render model); a sky that will not read lights nothing
+/// and leaves a warning.
+pub fn sky_lights(level: &Level, provider: &BackendTags, warnings: &mut Vec<String>) -> Vec<SkyLight> {
+    level
+        .scenario
+        .skies
+        .iter()
+        .map(|sky| {
+            let Some(render_model) = sky.sky.as_ref().and_then(|s| render_model_of(provider, s, warnings)) else {
+                return SkyLight::default();
+            };
+            let root = render_model.root();
+            let sun = root.field("sky lights").and_then(|f| f.as_block()).and_then(|b| b.element(b.len().checked_sub(1)?)).map(|l| {
+                let d = l.read_vec3("direction");
+                let i = l.read_vec3("intensity");
+                let k = l.read_real("solid angle").unwrap_or(0.0) * 0.2;
+                ([i.i * k, i.j * k, i.k * k], [d.i, d.j, d.k])
+            });
+            SkyLight { probe: render_model_default_lightprobe(&root), sun }
+        })
+        .collect()
+}
+
+/// The sun the atmosphere uses with the camera in `camera_bsp`: the BSP's
+/// `default sky`'s (D.3.2), `None` where it has none (the caller's white
+/// straight down).
+pub fn camera_bsp_sun(level: &Level, skies: &[SkyLight], camera_bsp: Option<u8>) -> Option<([f32; 3], [f32; 3])> {
+    let bsp = level.scenario.bsps.get(usize::from(camera_bsp?))?;
+    skies.get(usize::from(bsp.default_sky?))?.sun
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
