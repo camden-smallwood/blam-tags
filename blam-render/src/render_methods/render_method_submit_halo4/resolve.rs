@@ -254,7 +254,7 @@ pub(crate) fn bake_material(
 
 /// The baked material's `color_map`, which the plain shaded preview shows.
 fn color_map(reader: &TagLoader, baked: &BakedMaterial, caches: &mut ResolveCaches) -> Option<TextureImage> {
-    blam_sim::render_methods::material_halo4::color_map(reader, baked, &mut caches.bitmaps)
+    blam_sim::render_methods::material_halo4::color_map(reader, baked, &mut caches.description.bitmaps)
 }
 
 pub fn resolve_h4_material(

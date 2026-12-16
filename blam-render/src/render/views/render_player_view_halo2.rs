@@ -4485,7 +4485,8 @@ pub fn model_mesh(
     notes: &mut Vec<String>,
     mut on_list_0: Option<&mut dyn FnMut(&str) -> bool>,
 ) -> Result<BuiltModel, String> {
-    use crate::host::{ObjectLoadSettings, host};
+    use crate::host::host;
+    use blam_sim::tag_files::object_load::ObjectLoadSettings;
     use blam_tags::tag_file_backends::TagEntry;
     use blam_tags::tag_file_backends::TagEntryLocation;
     use blam_tags::tag_file_backends::intern_group_name;

@@ -29,6 +29,15 @@ pub fn h4_tracer_material(
     }
 }
 
+/// [`h4_tracer_material`] as the simulation's rules hook
+/// ([`blam_sim::game::game_rules::SimRules::tracer_material`]).
+pub fn read_h4_tracer_material(
+    reader: &blam_sim::tag_files::tag_loader::TagLoader,
+    material: &blam_tags::material::Material,
+) -> Result<Box<dyn Extension>, String> {
+    h4_tracer_material(reader)(material)
+}
+
 /// `RawTracerProfileState`'s sixteen words (`tracer_parameters.fxh`).
 pub fn pack_profile(profile: &ProfileState) -> [u32; 16] {
     let [x, y, z] = profile.position.map(f32::to_bits);

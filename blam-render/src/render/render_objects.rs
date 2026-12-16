@@ -1018,7 +1018,7 @@ pub fn dead_rest_rows(
     let host = crate::host::host();
     let tag = host.read_tag(source, &definition.path, &definition.group, *b"bipd").map_err(|e| format!("{e:#}"))?;
     let entry = loose_definition_entry(source, definition, *b"bipd")?;
-    let data = host.load_object(&tag, &entry, names, source, &crate::host::ObjectLoadSettings::default())?;
+    let data = host.load_object(&tag, &entry, names, source, &blam_sim::tag_files::object_load::ObjectLoadSettings::default())?;
     let variant = data.object().default_variant_index();
     Ok(host.rest_skinning(source, &entry, &tag, data.as_ref(), variant, rest)?.rows)
 }

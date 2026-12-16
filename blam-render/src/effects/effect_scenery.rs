@@ -17,7 +17,7 @@ use blam_sim::scenario::scenario_zone_state::Level;
 #[cfg(test)]
 use blam_tags::math::RealPoint3d;
 use crate::effects::particle_system::ParticleSet;
-use crate::effects::particle_system::SetFlight;
+use blam_sim::effects::effects::projectiles::SetFlight;
 #[cfg(test)]
 use blam_sim::render::render_view::view_frame_of;
 #[cfg(test)]
@@ -402,7 +402,7 @@ impl<'a> EffectSceneryLoader<'a> {
             location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
             key,
         };
-        let settings = crate::host::ObjectLoadSettings { game_shaders: true, kit_root: self.kit_root.clone(), ..Default::default() };
+        let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, kit_root: self.kit_root.clone(), ..Default::default() };
         let loaded = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
         let data = loaded.object();
         let features = &data.model.ce;

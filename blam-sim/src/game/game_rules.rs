@@ -67,11 +67,20 @@ pub struct SimRules {
     /// A light volume's definition read the game's own way: Halo 4's, through
     /// its `actual material`.
     pub light_volume_reader: Option<LightVolumeReader>,
+    /// A Halo 4 tracer's `actual material` resolved to what draws it (a
+    /// renderer's compiled pass); `None` leaves every tracer unresolved.
+    pub tracer_material: Option<TracerMaterialReader>,
 }
 
 /// A light volume system's definition read from its element.
 pub type LightVolumeReader =
     fn(&crate::tag_files::tag_loader::TagLoader, blam_tags::TagStruct<'_>) -> Option<crate::effects::light_volumes::Gen3VolumeDefinition>;
+
+/// A Halo 4 tracer's material resolved through the load's loader.
+pub type TracerMaterialReader = fn(
+    &crate::tag_files::tag_loader::TagLoader,
+    &blam_tags::material::Material,
+) -> Result<Box<dyn crate::tag_files::extension::Extension>, String>;
 
 impl SimRules {
     /// A game's with none of its own.
@@ -91,6 +100,7 @@ impl SimRules {
         reference_shaders: false,
         light_volume_terms: false,
         light_volume_reader: None,
+        tracer_material: None,
     };
 }
 

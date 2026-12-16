@@ -163,7 +163,7 @@ impl<'a> ReachObjectMeshes<'a> {
             location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
             key,
         };
-        let settings = crate::host::ObjectLoadSettings { game_shaders: true, ..Default::default() };
+        let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, ..Default::default() };
         let data = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
         Ok(Rc::new(LoadedModel { preview: data.object().model.clone() }))
     }

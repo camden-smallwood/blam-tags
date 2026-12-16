@@ -48,13 +48,11 @@ pub struct ResolveCaches {
     pub h4: crate::render_methods::render_method_submit_halo4::H4ResolveCaches,
     pub gen3_shield: blam_sim::tag_files::lazy::Tried<Arc<blam_sim::render_methods::render_method_types::Gen3Shield>>,
     pub gen3_sources: Option<crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources>,
-    pub definitions: HashMap<String, Option<Arc<blam_tags::render_method::RenderMethodDefinition>>>,
-    pub options: HashMap<String, Option<Arc<blam_tags::render_method::RenderMethodOption>>>,
-    /// Reach's reference shaders by path; Spartan armor shares a few.
-    pub references: HashMap<String, Option<Arc<blam_tags::render_method::RenderMethod>>>,
-    /// Decoded bitmaps by `(path, image index)`. Shared maps are common —
-    /// masterchief's visor variants all reach for the same detail map.
-    pub bitmaps: HashMap<(String, i16), Option<blam_sim::bitmaps::bitmap_texels::TextureImage>>,
+    /// What the materials' descriptions share
+    /// ([`blam_sim::render_methods::material_resolve::resolve::DescriptionCaches`]):
+    /// render method definitions, options and reference shaders, decoded
+    /// bitmaps and the kit's own group names.
+    pub description: blam_sim::render_methods::material_resolve::resolve::DescriptionCaches,
     /// Halo 2's: its shader templates and the kit's camo shader.
     pub h2: crate::render_methods::render_method_submit_halo2::prepare::H2ResolveCaches,
     /// Pass maps by path and shape; a shader samples each in only one shape.
@@ -62,10 +60,6 @@ pub struct ResolveCaches {
     pub dx9_images: HashMap<(String, blam_tags::bitmap::SamplerKind, usize), Option<Arc<blam_sim::bitmaps::bitmap_images::Image>>>,
     /// Halo CE's: its camouflage, bitmap image counts and model shader.
     pub ce: crate::render_methods::render_method_submit_halo1::resolve::CeResolveCaches,
-    /// The kit's own group → extension names. The cross-game table answers
-    /// with the H3+ meaning on a collision, and Halo CE's
-    /// `shader_transparent_meter` (`smet`) is Halo 4's `structure_meta` there.
-    pub kit_names: Option<blam_tags::text::TagNameIndex>,
 }
 
 /// A stage's source.

@@ -203,7 +203,7 @@ pub fn load_cloth_preview(source: &blam_tags::tag_file_backends::TagSource, game
         location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
         key,
     };
-    let settings = crate::host::ObjectLoadSettings { game_shaders: true, ..Default::default() };
+    let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, ..Default::default() };
     let data = crate::host::host().load_object(&tag, &entry, &names, source, &settings)?;
     blam_sim::objects::cloth::cloth_only_preview(&data.object().model).ok_or_else(|| "no cloth hangs on its markers".to_owned())
 }

@@ -63,7 +63,7 @@ pub fn resolve_ce_shader(
     let root = shader.root();
     let flags = crate::render_methods::render_method_submit_halo1::ShaderFlags::of(root);
     let mut textures: ResolvedMaterial =
-        resolve_halo1_slots(reader, root, group, permutation, &mut caches.ce.image_counts, &mut caches.bitmaps).into();
+        resolve_halo1_slots(reader, root, group, permutation, &mut caches.ce.image_counts, &mut caches.description.bitmaps).into();
     let mut common = caches.ce.model_common.take();
     let mut bitmap = |path: &str, kind: SamplerKind| {
         let image = halo1_image_index(reader, path, permutation, &mut caches.ce.image_counts);

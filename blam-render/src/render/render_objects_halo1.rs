@@ -262,7 +262,7 @@ impl<'a> CeObjectBuilder<'a> {
             location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
             key,
         };
-        let settings = crate::host::ObjectLoadSettings { game_shaders: true, kit_root: self.reader.kit_root(), ..Default::default() };
+        let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, kit_root: self.reader.kit_root(), ..Default::default() };
         let data = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
         let model = &data.object().model;
         let vertices = object_vertices(&model.vertices)?;

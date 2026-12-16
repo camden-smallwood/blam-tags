@@ -191,7 +191,7 @@ pub fn add_projectile_flares(flares: &mut Halo3Flares, parts: &[ProjectileFlare]
             },
         };
         let falloff = flares.tags[tag as usize].falloff;
-        let slots = crate::effects::particle_system::SetFlight::slots_for(&flare.flights.part);
+        let slots = blam_sim::effects::effects::projectiles::SetFlight::slots_for(&flare.flights.part);
         for slot in 0..slots {
             moving.push((flares.sources.len() as u32, Arc::new(ProjectileFlareMotion {
                 flights: Arc::clone(&flare.flights),

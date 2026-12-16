@@ -56,7 +56,7 @@ pub fn resolve_decorator_material(
 /// The bitmap at `path` as the base map and the map that cuts it out (the
 /// engine's [`decorator_cutout`](blam_sim::decorators::decorator_placement::decorator_cutout)).
 pub(crate) fn cutout(reader: &TagLoader, path: &str, caches: &mut ResolveCaches) -> ResolvedMaterial {
-    blam_sim::decorators::decorator_placement::decorator_cutout(reader, path, &mut caches.bitmaps).into()
+    blam_sim::decorators::decorator_placement::decorator_cutout(reader, path, &mut caches.description.bitmaps).into()
 }
 
 /// The set's explicit shader, compiled from the kit's source, with its

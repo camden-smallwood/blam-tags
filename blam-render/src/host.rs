@@ -26,6 +26,8 @@ use blam_sim::game::game_rules_gen3::Gen3Rules;
 use blam_sim::models::models::{LoadedObject, RenderModelMaterial, RenderModelVertex};
 use blam_sim::objects::object_rest_pose_halo2::{GroundRay, Halo2RestPose};
 use blam_sim::tag_files::BackendTags;
+use blam_sim::tag_files::object_load::ObjectLoadSettings;
+use blam_sim::tag_files::tag_reads::TagReads;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_tags::TagFile;
 use blam_tags::game::GameId;
@@ -34,26 +36,6 @@ use blam_tags::text::TagNameIndex;
 
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use crate::render_methods::render_method_submit::ResolvedMaterial;
-
-/// How an object loads for the renderer's level and object views. The
-/// default is a load of everything, Game Shaders' share too (as the object
-/// view's own default load).
-#[derive(Debug, Clone)]
-pub struct ObjectLoadSettings {
-    /// Whether what only Game Shaders draws is read.
-    pub game_shaders: bool,
-    /// The editing kit's root folder, where its shader sources live.
-    pub kit_root: Option<PathBuf>,
-    /// Halo 2: attach only this variant's children (an object placed in a
-    /// level); `None` attaches every variant's.
-    pub variant_children: Option<String>,
-}
-
-impl Default for ObjectLoadSettings {
-    fn default() -> Self {
-        Self { game_shaders: true, kit_root: None, variant_children: None }
-    }
-}
 
 /// An object the host loaded ([`RenderHost::load_object`]): what the load
 /// produced, and the identity of this load (what running effects and
@@ -75,8 +57,11 @@ pub struct RestSkinning {
     pub frame: f32,
 }
 
-/// What the renderer asks of its host (module doc).
-pub trait RenderHost: Send + Sync {
+/// What the renderer asks of its host (module doc). Its tag reads
+/// ([`TagReads`]: a tag as the host's export reads it, the definitions
+/// folder) are the simulation's, which the loads it hands objects to read
+/// through.
+pub trait RenderHost: TagReads + Send + Sync {
     /// A loader over `source`: the host's instance table, definitions and
     /// rules, Game Shaders as `game_shaders` says. [`loader_for`] adds the
     /// renderer's state.
@@ -89,12 +74,6 @@ pub trait RenderHost: Send + Sync {
         Gen3Rules::of_game(game)
     }
 
-    /// The definitions folder (each game's `definitions/<game>/`) for a
-    /// source that names none.
-    fn definitions_root(&self) -> PathBuf {
-        PathBuf::new()
-    }
-
     /// The loose kit folder `tags`'s tags as the level readers read them
     /// (the host's open documents in place of their files).
     fn loose_tags(&self, tags: &Path, game: GameId, definitions: &Path) -> BackendTags {
@@ -105,11 +84,6 @@ pub trait RenderHost: Send + Sync {
     /// documents in place of their files).
     fn source_tags(&self, source: TagSource, game: GameId, definitions: &Path) -> BackendTags {
         BackendTags::new(Arc::new(source), game, definitions)
-    }
-
-    /// `reference`'s tag as the host's export reads it.
-    fn read_tag(&self, source: &TagSource, reference: &str, extension: &str, group: [u8; 4]) -> anyhow::Result<TagFile> {
-        engine_read_tag(source, reference, extension, group)
     }
 
     /// The object `tag` (listed as `entry`) loaded as the host's object view
@@ -169,7 +143,7 @@ pub trait RenderHost: Send + Sync {
     /// The animations the object listed as `entry` plays, as the host's
     /// player lists them.
     fn list_model_animations(&self, source: &TagSource, entry: &TagEntry) -> Result<Vec<blam_sim::animations::animation_playback::PreviewAnimationEntry>, String> {
-        crate::objects::object_load::list_model_animations(source, entry)
+        blam_sim::tag_files::object_load::list_model_animations(self, source, entry)
     }
 
     /// Animation `index` of the object listed as `entry`, decoded with
@@ -181,7 +155,7 @@ pub trait RenderHost: Send + Sync {
         index: usize,
         layers: &[blam_sim::units::unit_animation::PoseLayer],
     ) -> Result<blam_sim::animations::animation_pose::DecodedAnimationPose, String> {
-        crate::objects::object_load::decode_held_animation(source, entry, index, layers)
+        blam_sim::tag_files::object_load::decode_held_animation(self, source, entry, index, layers)
     }
 
     /// `overlays` (animation index, ratio) laid at rest over the object's
@@ -192,7 +166,7 @@ pub trait RenderHost: Send + Sync {
         entry: &TagEntry,
         overlays: &[(usize, f32)],
     ) -> Result<blam_sim::animations::animation_pose::DecodedAnimationPose, String> {
-        crate::objects::object_load::decode_overlays_at_rest(source, entry, overlays)
+        blam_sim::tag_files::object_load::decode_overlays_at_rest(self, source, entry, overlays)
     }
 
     /// Frame `frame` of overlay animation `index` laid over `frames`
@@ -206,7 +180,7 @@ pub trait RenderHost: Send + Sync {
         skeleton_names: &[String],
         frames: &mut [Vec<blam_sim::animations::animation_pose::PreviewNodeTransform>],
     ) -> Result<(), String> {
-        crate::objects::object_load::lay_overlay_frame(source, entry, index, frame, skeleton_names, frames)
+        blam_sim::tag_files::object_load::lay_overlay_frame(self, source, entry, index, frame, skeleton_names, frames)
     }
 
     /// A fresh load identity, from the same counter as the host's object
@@ -235,6 +209,8 @@ pub trait RenderHost: Send + Sync {
 /// host does.
 pub struct EngineHost;
 
+impl TagReads for EngineHost {}
+
 impl RenderHost for EngineHost {}
 
 static HOST: OnceLock<Box<dyn RenderHost>> = OnceLock::new();
@@ -256,31 +232,28 @@ pub fn host() -> &'static dyn RenderHost {
 /// A loader over `source` with no host: its files, with the definitions it
 /// names, by its game's simulation rules ([`render_sim_rules`]).
 pub fn engine_loader(source: &TagSource, game_shaders: bool) -> TagLoader {
-    let definitions = source.definitions_root().map(Path::to_path_buf).unwrap_or_default();
-    TagLoader::new(Arc::new(source.clone()), definitions, render_sim_rules(source.game()), game_shaders)
+    blam_sim::tag_files::tag_reads::source_loader(source, render_sim_rules(source.game()), game_shaders)
 }
 
-/// `reference`'s tag read from `source`'s own store.
-pub fn engine_read_tag(source: &TagSource, reference: &str, extension: &str, group: [u8; 4]) -> anyhow::Result<TagFile> {
-    use blam_tags::tag_files::TagFilesBackend as _;
-    let name = blam_tags::tag_files::TagFileName::new(u32::from_be_bytes(group), extension, reference.replace('/', "\\"));
-    let tag = source.load_from_backend(&name).map_err(|error| anyhow::anyhow!("read {reference}.{extension} failed: {error}"))?;
-    Ok(Arc::unwrap_or_clone(tag))
+/// `sim` with the renderer's material hooks: Halo 4's and Halo 2
+/// Anniversary's particles read their materials, light volumes their
+/// definitions and tracers their materials through the renderer's effect
+/// material caches.
+pub const fn with_material_hooks(sim: SimRules) -> SimRules {
+    use blam_sim::effects::particles::ParticleRules;
+    SimRules {
+        particles: ParticleRules { read_material: Some(crate::gpu_particle::particle_block_halo4::read_h4_particle_material), ..sim.particles },
+        light_volume_reader: Some(crate::gpu_particle::light_volume_gpu_halo4::read_h4_definition),
+        tracer_material: Some(crate::gpu_particle::tracer_gpu_halo4::read_h4_tracer_material),
+        ..sim
+    }
 }
 
 /// `game`'s simulation rules with the renderer's material hooks: Halo 4's
 /// and Halo 2 Anniversary's particles read their materials and light volumes
 /// their definitions through the renderer's effect material caches.
 pub fn render_sim_rules(game: Option<GameId>) -> &'static SimRules {
-    use blam_sim::effects::particles::ParticleRules;
     use blam_sim::game::game_rules::{HALO2AMP_SIM_RULES, HALO4_SIM_RULES};
-    const fn with_material_hooks(sim: SimRules) -> SimRules {
-        SimRules {
-            particles: ParticleRules { read_material: Some(crate::gpu_particle::particle_block_halo4::read_h4_particle_material), ..sim.particles },
-            light_volume_reader: Some(crate::gpu_particle::light_volume_gpu_halo4::read_h4_definition),
-            ..sim
-        }
-    }
     static HALO4: SimRules = with_material_hooks(HALO4_SIM_RULES);
     static HALO2AMP: SimRules = with_material_hooks(HALO2AMP_SIM_RULES);
     match game {
@@ -433,10 +406,7 @@ impl SourceIfKnown for TagLoader {
 /// kit's own group names.
 pub fn resolve_caches(source: &TagSource) -> ResolveCaches {
     ResolveCaches {
-        kit_names: source
-            .definitions_root()
-            .zip(source.game())
-            .and_then(|(definitions_root, game)| blam_tags::tag_file_backends::single_tag_file_backend::game_group_names(definitions_root, game).ok()),
+        description: blam_sim::render_methods::material_resolve::resolve::DescriptionCaches::for_source(source),
         ..Default::default()
     }
 }

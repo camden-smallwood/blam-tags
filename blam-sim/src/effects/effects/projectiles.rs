@@ -391,6 +391,46 @@ pub fn read_projectile_parts(
     parts
 }
 
+/// What a set of a projectile's own effect's systems follows: one of
+/// `slots` sets of a projectile part, it shows every `slots`-th flight from
+/// `slot`, on a clock started when that flight was fired, its systems on
+/// the flight's pose ([`FlightPose`]). The slots let the last flight's
+/// particles live on while the next flies.
+#[derive(Debug, Clone)]
+pub struct SetFlight {
+    pub part: Arc<ProjectilePartAt>,
+    pub slot: usize,
+    pub slots: usize,
+    /// The flight it shows at its time, by its index among the part's.
+    pub current: Option<(usize, Flight)>,
+}
+
+impl SetFlight {
+    pub fn new(part: Arc<ProjectilePartAt>, slot: usize, slots: usize) -> Self {
+        Self { part, slot, slots, current: None }
+    }
+
+    /// The slots a part needs for no flight's particles to be cut short by
+    /// the next one's in the same slot while that one flies: one per flight
+    /// in the air at once, and one more, so a flight's particles last a
+    /// whole period after it.
+    pub fn slots_for(part: &ProjectilePartAt) -> usize {
+        use crate::effects::particles::PRE_ROLL;
+        let flights = part.flights(-PRE_ROLL, 600.0);
+        let lifetime = flights.first().map_or(0.0, |flight| flight.lifetime());
+        match flights.get(..2) {
+            Some([first, second]) if second.fired > first.fired => (lifetime / (second.fired - first.fired)).ceil() as usize + 1,
+            _ => 1,
+        }
+    }
+
+    /// The flight this slot shows at `time` (the last of its own fired by then).
+    pub fn at(&self, time: f32) -> Option<(usize, Flight)> {
+        use crate::effects::particles::PRE_ROLL;
+        self.part.flights(-PRE_ROLL, time).into_iter().enumerate().rfind(|(index, _)| index % self.slots == self.slot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

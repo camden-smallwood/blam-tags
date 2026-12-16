@@ -563,7 +563,7 @@ pub fn resolve_h2_shader(
             repeat_y: true,
             scale,
         };
-        textures.set(slot, cached_bitmap(reader, &binding, &mut caches.bitmaps));
+        textures.set(slot, cached_bitmap(reader, &binding, &mut caches.description.bitmaps));
     }
     // Inferred from the templates rather than read from their passes: the
     // `*alpha_test*` templates that declare no `alpha_test_map`

@@ -1027,7 +1027,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
             location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
             key,
         };
-        let settings = crate::host::ObjectLoadSettings { game_shaders: true, ..Default::default() };
+        let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, ..Default::default() };
         let loaded = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
         let data = loaded.object();
         // Halo 3's `Nodes[70]`: the last slot is the spare.
