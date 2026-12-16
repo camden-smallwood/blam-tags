@@ -261,3 +261,75 @@ pub const REACH_AND_HALO4_PARTICLES: ParticleRules = ParticleRules {
     bakes_event_durations: false,
     ..ParticleRules::DEFAULT
 };
+
+/// Halo 4's loads: a unit holds its weapons (a `weapon specific markers`
+/// entry naming the hand's marker first), a `none` instance takes every
+/// permutation, its weapons carry IK markers, and materials resolve to
+/// textures.
+pub const HALO4_LOAD_RULES: LoadRules = LoadRules {
+    unit_weapons: true,
+    legacy_weapon_ik: false,
+    none_instance_takes_all: true,
+    weapon_hand_marker: Some(crate::units::units_halo4::weapon_specific_marker),
+    ik_markers_on_weapons: true,
+    textures: true,
+};
+
+/// Halo 4's particles: Reach's simulation, with terms of its own. A
+/// material's read is the host's ([`ParticleRules::read_material`]).
+pub const HALO4_PARTICLES: ParticleRules = ParticleRules {
+    read_emitter_terms: Some(crate::effects::particles::emitter_terms_halo4::read_h4_emitter_terms),
+    cheap_turbulence_types: true,
+    cheap_type_offset: 128,
+    cheap_needs_event_duration: false,
+    swarm_avoidance_layer: Some(27),
+    ..REACH_AND_HALO4_PARTICLES
+};
+
+/// Halo 4's simulation. Its particle materials and light volume
+/// definitions resolve through the host's material hooks
+/// (`read_material`, `light_volume_reader`).
+pub const HALO4_SIM_RULES: SimRules = SimRules {
+    particles: HALO4_PARTICLES,
+    // `effect_new_looping` (X 0x82F08FB0): `up`/`gravity` at the object's origin,
+    // looked up before markers (`effect_build_locations` 0x82F0F9D0).
+    effect_vectors: true,
+    effect_vectors_at_origin: true,
+    // Their up set in the world (`build_gravity_effect_vectors`, MCC
+    // sapien 0x140645570; `effect_marker_list_get_marker` 0x14064E210).
+    effect_vector_up_in_world: true,
+    bitmap_texels: Some(crate::bitmaps::bitmap_images::ImageTexels::of_halo4),
+    luminance_as_red: true,
+    // Halo 4's tag_test lays a template under a shader as Reach's tool
+    // does (`get_reference_shader`, 0x14087ABE0).
+    reference_shaders: true,
+    ..SimRules::DEFAULT
+};
+
+/// Halo 2 Anniversary multiplayer's simulation: Halo 4's (its engine), but
+/// its effect postprocess bakes an event's duration that can be 0 to a tick,
+/// as Halo 3's does (halo2a_tag_test `sub_1403ABE40`, read for the
+/// low-severity audit, 41ee870c), where Halo 4's `fix_events` is empty.
+pub const HALO2AMP_SIM_RULES: SimRules = SimRules {
+    particles: ParticleRules { bakes_event_durations: true, ..HALO4_PARTICLES },
+    ..HALO4_SIM_RULES
+};
+
+/// Which Halo 4-engine game a kit is, for the readers that need its own
+/// definitions: Halo 2 Anniversary multiplayer (`halo2a_tag_test`, a direct
+/// descendant of Halo 4's engine) or Halo 4 itself. Every Halo 4 path is
+/// reached only for these two, so any other kit is Halo 4's.
+pub fn halo4_engine_game(kit: Option<blam_tags::game::GameId>) -> blam_tags::game::GameId {
+    use blam_tags::game::GameId;
+    match kit {
+        Some(GameId::Halo2Amp) => GameId::Halo2Amp,
+        _ => GameId::Halo4,
+    }
+}
+
+/// Whether `game` draws through the Halo 4 paths: Halo 4 and Halo 2
+/// Anniversary multiplayer.
+pub fn is_halo4_engine(game: blam_tags::game::GameId) -> bool {
+    use blam_tags::game::GameId;
+    matches!(game, GameId::Halo4 | GameId::Halo2Amp)
+}

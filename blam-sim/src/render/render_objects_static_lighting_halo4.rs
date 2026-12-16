@@ -692,3 +692,191 @@ mod tests {
         assert!(!halo3, "the control: Halo 3 casts no crate");
     }
 }
+
+// Halo 4's default lighting around an object with no level (from Baboon's
+// h4/lighting): the cleared probe, Light Follows Camera's turned lobes and the
+// self-illumination scale. The lobes are `scenario_lightmap_halo4::
+// DEFAULT_LIGHTING` (`s_dual_vmf_basis::SetDefaultLighting`, X360 0x82A3CF50,
+// MCC `sub_1408E6B70`).
+
+
+/// `real_rgb_lightprobe::clear` then `SetLightmapSHConstants(probe, NULL, 0)`
+/// (X360 0x82A7EEB0): a cleared quadratic probe, and `[7].w` = 1 because its
+/// confidence is not.
+pub fn default_sh() -> Vec<[f32; 4]> {
+    let mut sh = vec![[0.0; 4]; 8];
+    sh[7] = [0.0, 0.0, -1.0, 1.0];
+    sh
+}
+
+/// The preview camera fx's `self_illum_preferred` (+1.5) and
+/// `self_illum_scale` "exposure change" (0): self-illumination, and the
+/// hologram composite, hold +1.5 stops whatever the scene's exposure.
+pub const SELF_ILLUM_PREFERRED: f32 = 1.5;
+
+pub const SELF_ILLUM_CHANGE: f32 = 0.0;
+
+/// `get_illum_render_scale` (X360 0x829A1D50): `2^(v87 - stops)`, with
+/// `update` (0x83A963A0) leaving `v87 = (stops - preferred) · change +
+/// preferred`. Self-illumination, and the hologram composite, follow the
+/// scene's exposure only by `change`.
+pub fn h4_illum_scale(stops: f32) -> f32 {
+    let illum_stops = (stops - SELF_ILLUM_PREFERRED) * SELF_ILLUM_CHANGE + SELF_ILLUM_PREFERRED;
+    (illum_stops - stops).exp2()
+}
+
+/// Light Follows Camera, the preview's own: the default lobes turned as one,
+/// by the shortest rotation that takes straight up to halfway between up and
+/// `to_camera` (unit, from the object toward the eye). The bright lobe then
+/// comes from above the viewer's shoulder and the dim one from opposite it;
+/// their colours and the energy stay the game's. Halo 4's lobes are both
+/// vertical, so the turn about the vertical that Halo 3 and Reach use would
+/// change nothing.
+pub fn h4_turned_vmf(to_camera: [f32; 3]) -> [[f32; 4]; 4] {
+    let up = [0.0, 0.0, 1.0];
+    let half = [to_camera[0], to_camera[1], to_camera[2] + 1.0];
+    let length = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
+    // Looking straight up from below leaves nothing to lean toward.
+    if length < 1e-4 {
+        return DEFAULT_LIGHTING;
+    }
+    let target = half.map(|axis| axis / length);
+    // Rodrigues' rotation from `up` to `target`.
+    let cos = target[2];
+    let axis = [
+        up[1] * target[2] - up[2] * target[1],
+        up[2] * target[0] - up[0] * target[2],
+        0.0,
+    ];
+    let turn = |v: [f32; 4]| -> [f32; 4] {
+        let k = axis;
+        let cross = [
+            k[1] * v[2] - k[2] * v[1],
+            k[2] * v[0] - k[0] * v[2],
+            k[0] * v[1] - k[1] * v[0],
+        ];
+        let dot = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+        let factor = if cos > -1.0 + 1e-6 {
+            1.0 / (1.0 + cos)
+        } else {
+            0.0
+        };
+        let rotated: [f32; 3] =
+            std::array::from_fn(|i| v[i] * cos + cross[i] + k[i] * dot * factor);
+        [rotated[0], rotated[1], rotated[2], v[3]]
+    };
+    let mut lobes = DEFAULT_LIGHTING;
+    lobes[0] = turn(lobes[0]);
+    lobes[2] = turn(lobes[2]);
+    lobes
+}
+
+/// The light a white surface takes from the default lobes: `VMFDiffuse` for
+/// a probe with a white shadow mask, before exposure.
+#[cfg(test)]
+fn default_irradiance(normal: [f32; 3]) -> [f32; 3] {
+    let sh7 = default_sh()[7][3];
+    let linear = |lobe: [f32; 4], color: [f32; 4]| {
+        let dot = 0.325_735 * (lobe[0] * normal[0] + lobe[1] * normal[1] + lobe[2] * normal[2])
+            + 0.282_094_8 * lobe[3];
+        let scale = (dot * sh7).clamp(0.0, 1.0);
+        [color[0] * scale, color[1] * scale, color[2] * scale]
+    };
+    let [direct, indirect] = [
+        linear(DEFAULT_LIGHTING[0], DEFAULT_LIGHTING[1]),
+        linear(DEFAULT_LIGHTING[2], DEFAULT_LIGHTING[3]),
+    ];
+    std::array::from_fn(|channel| direct[channel] + indirect[channel])
+}
+
+#[cfg(test)]
+mod default_lighting_tests {
+    use super::*;
+    use crate::render::camera_fx_settings_halo4::h4_exposure;
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3)
+    }
+
+    /// `lighting.md`'s figures: lit from straight above, a little from below.
+    #[test]
+    fn the_default_lobes_light_from_above() {
+        assert!(
+            close(
+                default_irradiance([0.0, 0.0, 1.0]),
+                [1.0618, 1.0618, 1.0618]
+            ),
+            "{:?}",
+            default_irradiance([0.0, 0.0, 1.0])
+        );
+        assert!(
+            close(
+                default_irradiance([0.0, 0.0, -1.0]),
+                [0.3170, 0.2853, 0.2853]
+            ),
+            "{:?}",
+            default_irradiance([0.0, 0.0, -1.0])
+        );
+        assert!(
+            close(
+                default_irradiance([1.0, 0.0, 0.0]),
+                [0.1410, 0.1354, 0.1354]
+            ),
+            "{:?}",
+            default_irradiance([1.0, 0.0, 0.0])
+        );
+        // Not Reach's: its default probe lights the side far more.
+        assert!(default_irradiance([1.0, 0.0, 0.0])[0] < 0.2);
+    }
+
+    #[test]
+    fn following_the_camera_leans_the_light_toward_it_and_keeps_its_strength() {
+        let length = |v: [f32; 4]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        // A camera off to +x, level with the object.
+        let turned = h4_turned_vmf([1.0, 0.0, 0.0]);
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (turned[0][0] - half).abs() < 1e-5 && (turned[0][2] - half).abs() < 1e-5,
+            "{:?}",
+            turned[0]
+        );
+        assert!((length(turned[0]) - 1.0).abs() < 1e-5);
+        assert!(
+            (length(turned[2]) - 0.8).abs() < 1e-5,
+            "the dim lobe keeps its size"
+        );
+        assert!(
+            turned[2][0] < 0.0 && turned[2][2] < 0.0,
+            "and turns opposite: {:?}",
+            turned[2]
+        );
+        assert_eq!(turned[1], DEFAULT_LIGHTING[1]);
+        assert_eq!(turned[3], DEFAULT_LIGHTING[3]);
+        // From straight above there is nothing to turn.
+        let above = h4_turned_vmf([0.0, 0.0, 1.0]);
+        assert!(
+            above
+                .iter()
+                .zip(DEFAULT_LIGHTING)
+                .all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6))
+        );
+        // Whatever faces the camera now takes more light than it did.
+        let facing = |lobes: &[[f32; 4]; 4]| 0.325_735 * lobes[0][0] + 0.282_094_8 * lobes[0][3];
+        assert!(facing(&turned) > facing(&DEFAULT_LIGHTING));
+    }
+
+    /// With no exposure change, self-illumination holds its preferred stops
+    /// whatever the scene's: `illum · e` is `2^1.5 / 1.4938` at any stops.
+    #[test]
+    fn self_illumination_holds_its_preferred_exposure() {
+        let held = 1.5f32.exp2() * h4_exposure(0.0);
+        for stops in [-2.0, 0.0, 1.0, 2.0] {
+            let self_illum = h4_illum_scale(stops) * h4_exposure(stops);
+            assert!((self_illum - held).abs() < 1e-5, "{stops}: {self_illum}");
+        }
+        assert!(
+            h4_illum_scale(2.0) < h4_illum_scale(0.0),
+            "it takes back what the scene's exposure adds"
+        );
+    }
+}

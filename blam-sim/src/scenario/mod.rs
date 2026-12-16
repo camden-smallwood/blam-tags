@@ -39,3 +39,4 @@ pub mod wind_definitions;
 pub mod wind_halo2;
 pub mod scenario_edit_sync;
 pub mod scenario_lights;
+pub mod wind_halo4;

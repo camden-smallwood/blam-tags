@@ -78,7 +78,7 @@ use blam_sim::render::render_quads::GlobalSortLayer;
 use blam_sim::render::render_view::ViewFrame;
 use blam_sim::render_methods::render_method_types::{Gen3Texture, Gen3Value, Gen3Values};
 use crate::gpu_particle::particle_block_halo4::H4EmitterDraw;
-use blam_sim::effects::particles::particle_definitions_halo4::H4ParticleRender;
+use crate::gpu_particle::particle_block_halo4::H4ParticleRender;
 use crate::gpu_particle::particle_block_halo4::custom_vert_registers;
 use crate::render::lighting_interface_halo4::h4_frame_value;
 use blam_sim::render_methods::material_submit_halo4::DrawnObject;
@@ -1489,13 +1489,13 @@ mod tests {
     #[test]
     fn a_still_view_follows_the_level_clock() {
         use blam_sim::game::game_time::STILL_TIME;
-        use blam_sim::scenario::structure_meta_halo4::FlagEffectReader;
+        use crate::gpu_particle::particle_block_halo4::level::FlagEffectReader;
         use blam_sim::scenario::scenario_level_assembly_halo4::Halo4AttachedAtFlag;
         use blam_sim::scenario::structure_meta_halo4::quaternion_to_euler;
         use blam_sim::tag_files::TagRef;
         use blam_tags::math::RealQuaternion;
         use blam_tags::game::GameId;
-        let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::Halo4);
+        let tags = blam_tags::test_kits::game_kit_tags(GameId::Halo4).unwrap_or_default();
         let file = tags.join("levels/firefight/ff92_valhalla/fx/waterfall/main_falls.effect");
         if !file.exists() {
             blam_tags::test_kits::skip_missing("BLAM_TEST_H4EK", &file);
@@ -1967,7 +1967,7 @@ mod tests {
 mod gate {
     use super::*;
     use blam_sim::camera::orbiting_camera::PERSPECTIVE_FOV_Y;
-    use blam_sim::camera::orbiting_camera::model_center_radius;
+    use blam_sim::camera::orbiting_camera::model_center_radius as preview_center_radius;
     use blam_sim::render::render_view::camera_view_frame;
     use crate::render::render::ModelGpuFrame;
     use blam_sim::objects::object_functions::FunctionValues;

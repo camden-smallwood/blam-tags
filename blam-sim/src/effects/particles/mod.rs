@@ -49,6 +49,7 @@ pub use vertices::*;
 pub mod live;
 pub use live::*;
 pub mod emitter_terms_halo4;
+pub mod particle_definitions_halo4;
 
 /// Where particles land: the grid, or under the object if that hangs below
 /// it. It depends on the mesh alone, so it is found when the mesh uploads.

@@ -564,3 +564,250 @@ mod tests {
         assert!(analytic_light_info(9, Some(&i), sun).is_none());
     }
 }
+
+// Halo 4's forward spots as their pass reads them (from Baboon's
+// next/games/halo4/forward_lights, the engine half): which Dynamic lights
+// draw forward, each spot's registers, reach and camera fade.
+
+use crate::math::bounds::BoundingSphere;
+
+/// The angle falloff power (`MidnightLightFromDefinition` +112).
+pub const ANGLE_FALLOFF_POWER: f32 = 2.0;
+
+/// The smallest ramp a distance or cone falloff divides by `[inferred]`.
+const FORWARD_SMALLEST: f32 = 1e-4;
+
+/// Whether a Dynamic light draws forward (module doc): a spot, not
+/// screen-space, artistic.
+pub fn draws_forward(light: &Halo4DynamicLight) -> bool {
+    light.light_type == Halo4LightType::Spot && !light.definition.screenspace && light.definition.artistic
+}
+
+/// One forward spot as its pass reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H4ForwardSpot {
+    pub position: [f32; 3],
+    /// Unit, the way the spot points.
+    pub forward: [f32; 3],
+    /// Colour × intensity.
+    pub colour: [f32; 3],
+    pub start: f32,
+    pub end: f32,
+    /// Whole cone angles, radians; the inner no wider than the outer.
+    pub inner: f32,
+    pub outer: f32,
+    pub specular: f32,
+    pub diffuse: f32,
+    /// The camera fade's start and end (`ApplyThrottles`).
+    pub camera_fade: (f32, f32),
+    pub ignore_objects: bool,
+    /// The stli instance, for notes.
+    pub instance: u32,
+    /// The gobo it projects (the compose clears it when the bitmap does not
+    /// load).
+    pub gobo: Option<H4ForwardGobo>,
+}
+
+/// A forward spot's gobo: its bitmap, tile behaviour and rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H4ForwardGobo {
+    pub path: String,
+    pub tile: Halo4GoboTile,
+    pub rows: [[f32; 4]; 3],
+}
+
+impl H4ForwardGobo {
+    /// `ps_dynamic_light_gobo_rotation` as the block's `float4x3` holds it:
+    /// its four HLSL rows, row `i` = `(rows[0][i], rows[1][i], rows[2][i])`
+    /// (the registers are its columns).
+    pub fn rotation(&self) -> Vec<[f32; 4]> {
+        (0..4).map(|i| [self.rows[0][i], self.rows[1][i], self.rows[2][i], 0.0]).collect()
+    }
+}
+
+impl H4ForwardSpot {
+    /// The spot of `light`, or `None` when it does not draw forward, adds no
+    /// light (too dark, `light_color_too_dark`), or takes light away
+    /// (`SetBlendReturnColor`'s subtract, not drawn here: no kit forward
+    /// spot is negative).
+    pub fn of(light: &Halo4DynamicLight) -> Option<Self> {
+        if !draws_forward(light) || light.colour.iter().map(|c| c.abs()).sum::<f32>() <= FORWARD_SMALLEST || light.colour.iter().any(|c| *c < 0.0) {
+            return None;
+        }
+        let d = &light.definition;
+        let end = d.attenuation_end;
+        let outer = d.outer_cone.to_radians();
+        if end <= FORWARD_SMALLEST || outer <= FORWARD_SMALLEST {
+            return None;
+        }
+        Some(Self {
+            position: light.position,
+            forward: light.forward,
+            colour: light.colour,
+            start: d.attenuation_start.min(end),
+            end,
+            inner: d.inner_cone.to_radians().min(outer),
+            outer,
+            specular: if d.specular { 1.0 } else { 0.0 },
+            diffuse: if d.diffuse { 1.0 } else { 0.0 },
+            camera_fade: d.camera_fade,
+            ignore_objects: d.ignore_dynamic_objects,
+            instance: light.instance,
+            gobo: d.gobo.as_ref().map(|gobo| H4ForwardGobo { path: gobo.path.clone(), tile: d.gobo_placement.tile, rows: crate::objects::object_lights_halo4::gobo_rows(light) }),
+        })
+    }
+
+    /// The light's reach: its position and attenuation end.
+    pub fn sphere(&self) -> BoundingSphere {
+        BoundingSphere { center: self.position, radius: self.end }
+    }
+
+    /// `ApplyThrottles`' camera fade from `eye`: 1 inside the start, 0 at
+    /// or past a non-zero end, linear between.
+    pub fn camera_fade(&self, eye: [f32; 3]) -> f32 {
+        let (start, end) = self.camera_fade;
+        let distance = (0..3).map(|k| (self.position[k] - eye[k]).powi(2)).sum::<f32>().sqrt();
+        if end != 0.0 && distance >= end {
+            return 0.0;
+        }
+        if distance > start && end > start { 1.0 - (distance - start) / (end - start) } else { 1.0 }
+    }
+
+    /// `ps_dynamic_lights[5]` (module doc), the colour scaled by `fade`.
+    pub fn registers(&self, fade: f32) -> [[f32; 4]; 5] {
+        let [x, y, z] = self.position;
+        let [fx, fy, fz] = self.forward;
+        let [r, g, b] = self.colour.map(|c| c * fade);
+        let cutoff = (self.outer * 0.5).cos();
+        let spread = (self.inner * 0.5).cos() - cutoff;
+        let angle_ratio = if spread <= FORWARD_SMALLEST { f32::MAX } else { 1.0 / spread };
+        let far_ratio = 1.0 / (self.end - self.start).max(FORWARD_SMALLEST);
+        [
+            [x, y, z, 0.0],
+            [-fx, -fy, -fz, self.specular],
+            [r, g, b, self.diffuse / std::f32::consts::PI],
+            [cutoff, angle_ratio, ANGLE_FALLOFF_POWER, 0.0],
+            [self.end * self.end, self.end, far_ratio, 0.0],
+        ]
+    }
+
+    /// Whether a sphere can take this spot's light: it meets the reach and
+    /// the cone widened by the sphere's angular size.
+    pub fn reaches(&self, sphere: &BoundingSphere) -> bool {
+        let d: [f32; 3] = std::array::from_fn(|k| sphere.center[k] - self.position[k]);
+        let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if distance > self.end + sphere.radius {
+            return false;
+        }
+        if distance <= sphere.radius {
+            return true;
+        }
+        let along = (d[0] * self.forward[0] + d[1] * self.forward[1] + d[2] * self.forward[2]) / distance;
+        let widened = (self.outer * 0.5 + (sphere.radius / distance).clamp(-1.0, 1.0).asin()).min(std::f32::consts::PI);
+        along >= widened.cos()
+    }
+}
+
+/// The spots among `lights` that draw forward, with what was left out and
+/// why (one note per light).
+pub fn h4_forward_spots<'a>(lights: impl IntoIterator<Item = &'a Halo4DynamicLight>, notes: &mut Vec<String>) -> Vec<H4ForwardSpot> {
+    let mut spots = Vec::new();
+    for light in lights {
+        if !draws_forward(light) {
+            continue;
+        }
+        match H4ForwardSpot::of(light) {
+            Some(spot) => spots.push(spot),
+            None => notes.push(format!("forward spot {} left out: no light, no reach, or negative", light.instance)),
+        }
+    }
+    spots
+}
+
+#[cfg(test)]
+mod forward_spot_tests {
+    use super::*;
+    use crate::math::bounds::BoundingSphere;
+
+    fn light(light_type: Halo4LightType, screenspace: bool, artistic: bool) -> Halo4DynamicLight {
+        Halo4DynamicLight {
+            bsp: 0,
+            instance: 3,
+            position: [1.0, 2.0, 3.0],
+            forward: [0.0, 0.0, -1.0],
+            up: [1.0, 0.0, 0.0],
+            light_type,
+            definition: Halo4LightDefinition {
+                light_type,
+                screenspace,
+                artistic,
+                attenuation_start: 2.0,
+                attenuation_end: 10.0,
+                inner_cone: 30.0,
+                outer_cone: 60.0,
+                specular: true,
+                diffuse: true,
+                ..Halo4LightDefinition::default()
+            },
+            colour: [2.0, 1.0, 0.5],
+            screen_space: light_type == Halo4LightType::Point || screenspace,
+        }
+    }
+
+    /// `RenderSpotlight`'s branch: an artistic spot that is not screen-space
+    /// draws forward; the controls (a point light, a screen-space spot, a
+    /// physically correct spot) do not.
+    #[test]
+    fn only_artistic_non_screen_spots_draw_forward() {
+        assert!(draws_forward(&light(Halo4LightType::Spot, false, true)));
+        assert!(!draws_forward(&light(Halo4LightType::Point, false, true)));
+        assert!(!draws_forward(&light(Halo4LightType::Spot, true, true)));
+        assert!(!draws_forward(&light(Halo4LightType::Spot, false, false)), "physically correct spots take the screen-space pass");
+    }
+
+    /// The five registers: position, −forward with the specular, colour
+    /// with diffuse / π, the cone terms, the reach. The control: a closed
+    /// cone (inner = outer) divides by nothing and takes `FLT_MAX`.
+    #[test]
+    fn the_registers_follow_set_light_pixel_shader_constants() {
+        let spot = H4ForwardSpot::of(&light(Halo4LightType::Spot, false, true)).expect("a forward spot");
+        let r = spot.registers(1.0);
+        assert_eq!(r[0], [1.0, 2.0, 3.0, 0.0]);
+        assert_eq!(r[1], [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(&r[2][..3], &[2.0, 1.0, 0.5]);
+        assert!((r[2][3] - 1.0 / std::f32::consts::PI).abs() < 1e-6);
+        let cutoff = 30f32.to_radians().cos();
+        assert!((r[3][0] - cutoff).abs() < 1e-6);
+        assert!((r[3][1] - 1.0 / (15f32.to_radians().cos() - cutoff)).abs() < 1e-3);
+        assert_eq!(r[3][2], ANGLE_FALLOFF_POWER);
+        assert_eq!(r[4], [100.0, 10.0, 1.0 / 8.0, 0.0]);
+        let closed = H4ForwardSpot { inner: spot.outer, ..spot.clone() };
+        assert_eq!(closed.registers(1.0)[3][1], f32::MAX);
+        assert_eq!(spot.registers(0.5)[2][0], 1.0, "the camera fade scales the colour");
+    }
+
+    /// A sphere under the cone and inside the reach is lit; the controls,
+    /// one behind the spot and one past its end, are not.
+    #[test]
+    fn the_reach_is_the_cone_and_the_end() {
+        let spot = H4ForwardSpot::of(&light(Halo4LightType::Spot, false, true)).expect("a forward spot");
+        let at = |center: [f32; 3], radius| BoundingSphere { center, radius };
+        assert!(spot.reaches(&at([1.0, 2.0, -3.0], 0.5)), "below the spot, in the cone");
+        assert!(!spot.reaches(&at([1.0, 2.0, 9.0], 0.5)), "behind it");
+        assert!(!spot.reaches(&at([1.0, 2.0, -20.0], 0.5)), "past its end");
+        assert!(spot.reaches(&at([1.0, 2.0, 3.0], 0.1)), "around the light itself");
+    }
+
+    /// The camera fade: whole inside the start, half way at the middle, none
+    /// at the end; a zero end never fades (the control).
+    #[test]
+    fn the_camera_fade_follows_apply_throttles() {
+        let spot = H4ForwardSpot { camera_fade: (10.0, 20.0), ..H4ForwardSpot::of(&light(Halo4LightType::Spot, false, true)).expect("a spot") };
+        let eye = |d: f32| [1.0 + d, 2.0, 3.0];
+        assert_eq!(spot.camera_fade(eye(5.0)), 1.0);
+        assert!((spot.camera_fade(eye(15.0)) - 0.5).abs() < 1e-6);
+        assert_eq!(spot.camera_fade(eye(20.0)), 0.0);
+        let never = H4ForwardSpot { camera_fade: (0.0, 0.0), ..spot };
+        assert_eq!(never.camera_fade(eye(500.0)), 1.0);
+    }
+}

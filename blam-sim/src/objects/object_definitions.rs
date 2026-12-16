@@ -574,3 +574,24 @@ fn quaternion_frame(q: blam_tags::math::RealQuaternion, t: RealPoint3d) -> [f32;
     let axis = |i: f32, j: f32, k: f32| (q * RealVector3d { i, j, k }).to_array();
     frame([axis(1.0, 0.0, 0.0), axis(0.0, 1.0, 0.0), axis(0.0, 0.0, 1.0)], t.to_array(), 1.0)
 }
+
+/// An object of `game` that attaches `effect` and nothing else: the object
+/// definition from the game's schema under `definitions`, one `attachments`
+/// element whose type is the effect, at no marker, under no function.
+pub fn stand_in_object(definitions: &std::path::Path, game: blam_tags::game::GameId, effect: &str) -> Result<blam_tags::TagFile, String> {
+    use blam_tags::{TagFieldData, TagFile, TagReferenceData};
+    let schema = definitions.join(game.as_str()).join("object.json");
+    let mut tag = TagFile::new(&schema).map_err(|error| format!("{}: {error}", schema.display()))?;
+    {
+        let mut root = tag.root_mut();
+        let mut field = root.field_mut("attachments").ok_or("the object definition has no attachments")?;
+        let mut block = field.as_block_mut().ok_or("the object's attachments are not a block")?;
+        block.add_element();
+    }
+    tag.root_mut()
+        .field_path_mut("attachments[0]/type")
+        .ok_or("an attachment has no type")?
+        .set(TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"effe"), effect.to_owned())) }))
+        .map_err(|_| "the attachment's type would not take the effect".to_owned())?;
+    Ok(tag)
+}

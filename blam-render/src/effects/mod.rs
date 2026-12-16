@@ -18,6 +18,7 @@
 
 pub mod cheap_particle_emitters_reach;
 pub mod decals;
+pub mod decals_halo4;
 pub mod effect_scenery;
 pub mod effect_scenery_halo1;
 #[allow(clippy::module_inception, reason = "Ares `effects/effects`, as blam-sim's `effects::effects`")]
@@ -26,6 +27,7 @@ pub mod particle_emitter;
 pub mod particle_emitter_material;
 pub mod particle_system;
 pub mod rain_reach;
+pub mod tracers_halo4;
 pub mod weather_particle_systems;
 pub mod weather_particle_systems_halo1;
 

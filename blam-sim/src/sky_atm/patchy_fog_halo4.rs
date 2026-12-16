@@ -711,6 +711,42 @@ impl Halo4PatchyFogState {
     }
 }
 
+// A Halo 4 volume-fog part's distances and the camera's inside test
+// (`render_instance_part`), from Baboon's next/games/halo4/volume_fog.
+
+/// `ps_material_generic_parameters[0]` for a part: `(max(0, d − r), d,
+/// d − r)`, `d` the eye's distance to the sphere's centre.
+pub fn part_distances(eye: [f32; 3], sphere: &crate::math::bounds::BoundingSphere) -> [f32; 4] {
+    let d = distance(eye, sphere.center);
+    [(d - sphere.radius).max(0.0), d, d - sphere.radius, 0.0]
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// The queue's flag 2: inside the sphere grown by the near and within the
+/// near of the box (`render_instance_part`, `sub_1400B3630`).
+pub fn camera_inside(eye: [f32; 3], near: f32, sphere: &crate::math::bounds::BoundingSphere, bounds: &crate::math::bounds::Aabb) -> bool {
+    if distance(eye, sphere.center) > sphere.radius + near {
+        return false;
+    }
+    let gap: f32 = (0..3)
+        .map(|k| {
+            let outside = if eye[k] > bounds.max[k] {
+                eye[k] - bounds.max[k]
+            } else if eye[k] < bounds.min[k] {
+                bounds.min[k] - eye[k]
+            } else {
+                0.0
+            };
+            outside * outside
+        })
+        .sum();
+    near * near >= gap
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,5 +930,26 @@ mod tests {
         let angle = |b: [f32; 4]| b[1].atan2(b[0]);
         let d = (angle(rolled.texcoord_basis) - angle(start.texcoord_basis)).rem_euclid(std::f32::consts::TAU);
         assert!((d - turn).abs() < 1e-4 || (d - (std::f32::consts::TAU - turn)).abs() < 1e-4, "the roll turns the basis by {d}");
+    }
+
+    /// The part constants are `(max(0, d − r), d, d − r)`; inside the
+    /// sphere the first is 0 (the control: outside it is the gap).
+    #[test]
+    fn part_distances_follow_render_instance_part() {
+        let sphere = crate::math::bounds::BoundingSphere { center: [10.0, 0.0, 0.0], radius: 4.0 };
+        assert_eq!(part_distances([0.0; 3], &sphere), [6.0, 10.0, 6.0, 0.0]);
+        assert_eq!(part_distances([9.0, 0.0, 0.0], &sphere), [0.0, 1.0, -3.0, 0.0]);
+    }
+
+    /// Inside: within radius + near of the centre and the near of the box;
+    /// the controls: past the sphere, and inside the sphere but off the box.
+    #[test]
+    fn the_camera_is_inside_by_sphere_and_box() {
+        let sphere = crate::math::bounds::BoundingSphere { center: [0.0; 3], radius: 5.0 };
+        let bounds = crate::math::bounds::Aabb { min: [-1.0, -1.0, -1.0], max: [1.0, 1.0, 1.0] };
+        assert!(camera_inside([0.5, 0.0, 0.0], 0.1, &sphere, &bounds));
+        assert!(camera_inside([1.05, 0.0, 0.0], 0.1, &sphere, &bounds), "within the near of the box");
+        assert!(!camera_inside([6.0, 0.0, 0.0], 0.1, &sphere, &bounds), "past the sphere");
+        assert!(!camera_inside([3.0, 0.0, 0.0], 0.1, &sphere, &bounds), "in the sphere, off the box");
     }
 }

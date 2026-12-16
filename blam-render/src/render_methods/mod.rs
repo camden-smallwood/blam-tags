@@ -2,4 +2,5 @@
 
 pub mod render_method_submit;
 pub mod render_method_submit_dx9;
+pub mod render_method_submit_halo4;
 pub mod render_method_submit_reach;

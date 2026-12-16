@@ -179,6 +179,59 @@ pub fn stops_alt_exposure(stops: f32) -> [f32; 4] {
     [illum, illum * exposure / HDR_TARGET_DARK, exposure, 0.0]
 }
 
+// ---------------------------------------------------------------------------
+// Halo 4's effect lightprobe
+
+/// `effect_lightprobe_setup_lighting_constants` (X 0x82A13950): the four
+/// vectors a lit Halo 4 particle (`LightingPerParticle` / `LightingSmooth`,
+/// `set_particle_lightmap_lit` in `c_particle_definition::postprocess` X
+/// 0x831F0A18) reads at VS 252 / PS 204 (`vsLighting*`, `psLighting*`), from
+/// its effect's lightprobe sample (`sample`; `None` lights as
+/// `s_lightmap_sample::SetDefaultLighting`). With the sample's dual vMF `v`
+/// (`s_lightmap_sample` floats 0–15) and its analytic light (floats 16–21,
+/// `s_analytical_light::clear`: up and black when there is none):
+///
+/// - bright direction: the analytic light's vector (`get_bright_direction`
+///   X 0x82B61550);
+/// - bright colour: `(v1·v0.w + v3 + v3.w·analytic) / π` (`get_bright_color`
+///   X 0x829C5448);
+/// - dark colour: `(v3 + v1·(1 − v0.w)) / π` (`get_dark_color` X 0x82B61458);
+/// - ambient: a pure air-probe sample's SH DC terms plus `v1.w·analytic`
+///   (`ConvertAirProbeSampleToAmbient` X 0x834E0288), else `v0.w·v1 + v2.w·v3
+///   + v1.w·analytic` (`ConvertLinearSHToAmbient(.., true)` X 0x82B4C8A0).
+///
+/// Every `w` is 0 (the constant block is zeroed first).
+pub fn effect_lighting_constants(sample: Option<&crate::geometry::geometry_sampling_halo4::Halo4Sample>) -> [[f32; 4]; 4] {
+    use crate::scenario::scenario_lightmap_halo4::DEFAULT_LIGHTING;
+    let vmf = sample.map_or(DEFAULT_LIGHTING, |s| s.vmf);
+    let (direction, analytic) = sample.and_then(|s| s.analytic).map_or(([0.0, 0.0, 1.0], [0.0; 3]), |light| (light.vector, light.colour));
+    let rgb = |row: usize| [vmf[row][0], vmf[row][1], vmf[row][2]];
+    let (c0, c1) = (rgb(1), rgb(3));
+    let pi = std::f32::consts::PI;
+    let bright: [f32; 3] = std::array::from_fn(|k| (c0[k] * vmf[0][3] + c1[k] + vmf[3][3] * analytic[k]) / pi);
+    let dark: [f32; 3] = std::array::from_fn(|k| (c1[k] + c0[k] * (1.0 - vmf[0][3])) / pi);
+    let ambient: [f32; 3] = match sample.filter(|s| s.pure_air_probe) {
+        Some(s) => std::array::from_fn(|k| s.sh[k][0] + vmf[1][3] * analytic[k]),
+        None => std::array::from_fn(|k| vmf[0][3] * c0[k] + vmf[2][3] * c1[k] + vmf[1][3] * analytic[k]),
+    };
+    let w = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+    [w(direction), w(bright), w(dark), w(ambient)]
+}
+
+/// `s_lightmap_sample::get_intensity(sample, true)` (MCC 0x1408E71A0), as
+/// `EffectsSubmitCheapAttachment` (MCC 0x14036B960) reads the effect
+/// lightprobe's for a `cpem` part: with the sample's dual
+/// vMF `v` and analytic colour `a`, per channel `v0.w·v1 + v2.w·v3 + v1.w·a`,
+/// weighed 0.3, 0.59, 0.11. `None` reads the default lighting (as
+/// [`effect_lighting_constants`]).
+pub fn effect_probe_intensity(sample: Option<&crate::geometry::geometry_sampling_halo4::Halo4Sample>) -> f32 {
+    use crate::scenario::scenario_lightmap_halo4::DEFAULT_LIGHTING;
+    let vmf = sample.map_or(DEFAULT_LIGHTING, |s| s.vmf);
+    let analytic = sample.and_then(|s| s.analytic).map_or([0.0; 3], |light| light.colour);
+    let rgb: [f32; 3] = std::array::from_fn(|k| vmf[0][3] * vmf[1][k] + vmf[2][3] * vmf[3][k] + vmf[1][3] * analytic[k]);
+    rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11
+}
+
 #[cfg(test)]
 mod tests {
     use crate::render::render_exposure::REACH_DARK_MULTIPLIER;

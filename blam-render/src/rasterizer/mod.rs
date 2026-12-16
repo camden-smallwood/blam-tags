@@ -4,6 +4,7 @@
 
 pub mod dx9;
 pub mod hlsl_constant_mapping_gen3;
+pub mod hlsl_constant_mapping_halo4;
 pub mod rasterizer;
 pub mod rasterizer_constants;
 pub mod rasterizer_dynamic_buffer;
@@ -14,6 +15,7 @@ pub mod rasterizer_render_targets;
 pub mod rasterizer_sampler_state_cache;
 pub mod rasterizer_shader_definitions;
 pub mod rasterizer_shader_definitions_gen3;
+pub mod rasterizer_shader_definitions_halo4;
 pub mod rasterizer_shader_definitions_odst;
 pub mod rasterizer_shader_definitions_reach;
 pub mod rasterizer_shader_include;
