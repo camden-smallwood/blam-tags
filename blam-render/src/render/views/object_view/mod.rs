@@ -80,7 +80,7 @@ use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_states::ShaderId;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::render::views::render_player_view::EXPOSURE_TARGET_NAME;
 use crate::cache::ResourceCaches;
-use blam_tags::math::half_to_f32;
+use blam_tags::math::floating_point_tools::half_to_f32;
 #[cfg(any(test, feature = "test-support"))]
 use crate::rasterizer::rasterizer_readback::read_back_rgba16f;
 use crate::rasterizer::rasterizer::Gpu;

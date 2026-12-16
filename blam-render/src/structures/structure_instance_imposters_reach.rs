@@ -98,15 +98,15 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render::render_structure::InstanceOrigin;
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::SphereTest;
-use blam_sim::math::bounds::sphere_test;
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::SphereTest;
+use blam_tags::math::real_math::sphere_test;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_mesh::VertexAttribute;
 use crate::render::render_mesh::VertexFormat;
 use crate::render::render_mesh::VertexLayout;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -409,7 +409,7 @@ pub fn place_imposters(
             let scene_index = scene.instances.len() as u32;
             scene.instances.push(Instance {
                 mesh: MeshId(scene.meshes.len() as u32 - 1),
-                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                 lighting: InstanceLighting::None,
                 cubemap: None,
                 fade: FadeRange::default(),

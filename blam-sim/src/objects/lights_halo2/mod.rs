@@ -3,7 +3,7 @@
 //! [`crate::objects::lights_halo1`], but the sums are not: brightness, color and rotation
 //! animate, occlusion comes in two sizes, and the pixel shader adds a highlight.
 
-use crate::math::color_math::rgb_colors_interpolate;
+use blam_tags::math::color_math::rgb_colors_interpolate;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_fields::has_flag_in_any;
@@ -18,14 +18,14 @@ use crate::effects::effects::part_markers;
 use crate::objects::object_functions::FunctionValues;
 use crate::objects::object_functions::object_input;
 use crate::objects::object_attachments::attached;
-use crate::math::color_math::RgbInterpolation;
+use blam_tags::math::color_math::RgbInterpolation;
 use crate::effects::lens_flares::FlareSprite;
 use crate::effects::lens_flares::OcclusionOffset;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::UNSET;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::lerp;
+use blam_tags::math::real_math::UNSET;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::lerp;
 use crate::math::random_math::lcg_step;
 use crate::effects::effect_parts_halo2::H2EffectLight;
 use crate::effects::effect_parts_halo2::H2EffectPart;

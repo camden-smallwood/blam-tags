@@ -25,7 +25,7 @@ use blam_sim::decorators::decorator_bake_reach::unpack_uhend3n;
 use blam_sim::geometry::geometry_sampling::{SamplingOptions, level_sampling_load};
 use blam_sim::geometry::geometry_sampling_reach::{ReachSampleOutcome, reach_sample, reach_sampling_load};
 use blam_sim::objects::object_placement::{CreationOptions, ObjectType};
-use blam_sim::render::render_objects_static_lighting::euler_basis;
+use blam_tags::math::matrix_math::euler_basis;
 use blam_sim::render::render_objects_static_lighting_reach::{ReachDefinitionLighting, reach_object_rays};
 use blam_sim::scenario::scenario_level_assembly_reach::{ReachLevelAssembly, reach_level_assembly};
 use blam_sim::scenario::scenario_lightmap_reach::{

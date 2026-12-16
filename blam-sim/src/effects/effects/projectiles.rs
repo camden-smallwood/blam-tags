@@ -39,7 +39,7 @@ use crate::effects::effects::placement::{part_frame, read_part_placement};
 use crate::effects::effects::times::{EffectTimes, ONE_TICK};
 use crate::effects::effects::{MarkerFrame, has_flag};
 use crate::game::game_time::TICKS_PER_SECOND;
-use crate::math::real_math::{cross, dot, perpendicular, unit_by_reciprocal};
+use blam_tags::math::real_math::{cross, dot, perpendicular, unit_by_reciprocal};
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::physics::point_physics::GRAVITY;
 use crate::render::render_view::{PartFollow, PlacementTurn};

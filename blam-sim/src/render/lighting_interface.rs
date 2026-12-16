@@ -29,7 +29,7 @@
 
 use crate::geometry::geometry_sampling::Sh9Light;
 use crate::render::render_objects_static_lighting::ravi_constants;
-use blam_tags::math::half_to_f32;
+use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecordKind, PerVertexBlock, PerVertexEncoding};
 
 /// How a part is lit, which picks its static lighting entry.

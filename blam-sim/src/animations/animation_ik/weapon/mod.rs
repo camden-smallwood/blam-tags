@@ -2,21 +2,21 @@
 //! weapon, as `inverse_kinematics_adjust_matrices` does, and the clips the
 //! game keeps them on through.
 
-use blam_tags::math::Matrix4;
+use blam_tags::math::matrix_math::Matrix4;
 
 use crate::objects::object_markers::MarkerFrame;
 use crate::objects::object_markers::attach_point;
 use crate::objects::object_markers::attach_vector;
-use crate::math::real_math::axis_of;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::matrix_of;
-use crate::math::real_math::minus;
-use crate::math::real_math::place_of;
-use crate::math::real_math::plus;
-use crate::math::real_math::rigid_inverse;
-use crate::math::real_math::scaled;
-use crate::math::real_math::unit_by_reciprocal;
+use blam_tags::math::matrix_math::axis_of;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::matrix_math::matrix_of;
+use blam_tags::math::real_math::minus;
+use blam_tags::math::matrix_math::place_of;
+use blam_tags::math::real_math::plus;
+use blam_tags::math::matrix_math::rigid_inverse;
+use blam_tags::math::real_math::scaled;
+use blam_tags::math::real_math::unit_by_reciprocal;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::models::render_model_markers::RenderModelPreviewNode;
 

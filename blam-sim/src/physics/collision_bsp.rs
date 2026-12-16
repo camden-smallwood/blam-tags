@@ -1122,8 +1122,8 @@ impl CollisionPlane {
         let n = Self::unit(self.normal).unwrap_or([0.0, 0.0, 1.0]);
         // Any vector not along the normal gives the square's axes.
         let helper = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-        let u = Self::unit(crate::math::real_math::cross(helper, n)).unwrap_or([1.0, 0.0, 0.0]);
-        let v = crate::math::real_math::cross(n, u);
+        let u = Self::unit(blam_tags::math::real_math::cross(helper, n)).unwrap_or([1.0, 0.0, 0.0]);
+        let v = blam_tags::math::real_math::cross(n, u);
         let h = self.half_extent;
         let at = |a: f32, b: f32| std::array::from_fn(|i| self.point[i] + u[i] * a * h + v[i] * b * h);
         [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)]

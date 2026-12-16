@@ -62,10 +62,10 @@ use crate::render::render_objects_static_lighting_halo2::rotate_euler;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::plus;
-use crate::math::real_math::scaled;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::plus;
+use blam_tags::math::real_math::scaled;
 
 /// Target 10's side at the top quality (`Q/4`, Q = 1024; the apply's own
 /// comment: "a largest shadow map buffer (which is 256px)").

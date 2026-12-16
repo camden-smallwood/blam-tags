@@ -32,7 +32,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use blam_sim::effects::effect_scenery::placement_transform_of;
-use blam_sim::math::bounds::{Aabb, transform_point, transform_vector};
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::matrix_math::{transform_point, transform_vector};
 use blam_sim::scenario::scenario::{Placement, PlacementSource};
 use blam_sim::scenario::scenario_subjects::{SubjectBlockId, SubjectElement, SubjectOrientation, SubjectRef, SubjectShape};
 use blam_tags::TagStruct;
@@ -822,7 +823,7 @@ mod marker_tests {
 #[cfg(test)]
 mod object_tests {
     use super::*;
-    use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use crate::render::render_instance::{InstanceLighting, PickId};
     use crate::render::render_mesh::MeshId;

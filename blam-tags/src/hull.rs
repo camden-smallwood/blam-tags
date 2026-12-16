@@ -145,7 +145,7 @@ impl std::fmt::Display for HullError {
 
 impl std::error::Error for HullError {}
 
-use crate::math::v3::{cross, dot, norm, sub, V3};
+use crate::math::real_math::v3::{cross, dot, norm, sub, V3};
 
 /// One triangular face of the working hull.
 #[derive(Clone, Copy)]

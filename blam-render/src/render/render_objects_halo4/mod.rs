@@ -67,7 +67,7 @@ use blam_sim::objects::object_definitions::Halo3ObjectModel;
 use crate::render_methods::render_method_submit_reach::NodeMaps;
 use crate::render::views::object_view_reach::split_by_node_maps;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render::render_instance::Instance;
@@ -597,7 +597,7 @@ mod tests {
     fn instance(lighting: InstanceLighting) -> Instance {
         Instance {
             mesh: MeshId(0),
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             lighting,
             cubemap: None,
             fade: Default::default(),

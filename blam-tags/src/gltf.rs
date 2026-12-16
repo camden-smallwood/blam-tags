@@ -68,7 +68,8 @@ use crate::io::Endian;
 use crate::io::slice;
 
 use crate::jms::{JmsFile, JmsMarker, JmsMaterial, JmsNode, JmsTriangle, JmsVertex};
-use crate::math::{Matrix4, RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
+use crate::math::matrix_math::Matrix4;
+use crate::math::{RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
 
 /// Multiply glTF metres by this to get JMS units, assuming Halo's world
 /// unit of 3.048 m (ten feet). `100 / 3.048`.

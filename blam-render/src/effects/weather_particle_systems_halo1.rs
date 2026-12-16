@@ -26,7 +26,7 @@ use blam_sim::render::render_view::view_frame_of;
 use blam_sim::render::render_view::ViewFrame;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::render::render_view::View;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::StorageData;
 use crate::render_methods::render_method_submit::MaterialId;
@@ -35,7 +35,7 @@ use blam_sim::effects::particles::sprite_frame;
 #[cfg(any(test, feature = "test-support"))]
 use blam_sim::effects::particles::ParticleCorner;
 use blam_tags::bitmap::SamplerKind;
-use blam_sim::math::real_math::cross as cross3;
+use blam_tags::math::real_math::cross as cross3;
 
 /// A weather type's look: its sprite bitmap, and its sequences' sprite
 /// frames (left, top, width, height).
@@ -144,7 +144,7 @@ pub fn ce_weather_corners(
     let normal = view.forward.map(|axis| -axis);
     ce_weather_strips(definition, population, sprites, frames, view)
         .into_iter()
-        .flat_map(|(strip, color)| crate::effects::effect_scenery_halo1::ce_world_corners(strip, color, &blam_sim::math::bounds::IDENTITY_TRANSFORM, normal))
+        .flat_map(|(strip, color)| crate::effects::effect_scenery_halo1::ce_world_corners(strip, color, &blam_tags::math::matrix_math::IDENTITY_TRANSFORM, normal))
         .collect()
 }
 

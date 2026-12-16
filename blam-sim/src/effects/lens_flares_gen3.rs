@@ -36,9 +36,9 @@ use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::tag_files::tag_loader::TagLoader;
 use crate::render::render_exposure::H3_RENDER_EXPOSURE;
 use crate::objects::object_attachments::attached;
-use crate::math::real_math::SMALLEST;
-use crate::math::real_math::dot;
-use crate::math::real_math::unit_by_reciprocal;
+use blam_tags::math::real_math::SMALLEST;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::unit_by_reciprocal;
 use blam_tags::bitmap::SamplerKind;
 
 /// A `lens_flare`'s first reflection, the only one H3 draws.

@@ -63,8 +63,8 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
 use crate::visibility::visibility_collection::PortalGraph;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
 /// The game's `real_random` (the high 16 bits over 65535); a signed draw is
 /// `sub_497FE0(seed, 0, 15, −1, 1)`, read as a uniform −1..1 draw `[inferred:
 /// the bit-range arguments were not traced]`.

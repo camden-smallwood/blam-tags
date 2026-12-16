@@ -8,10 +8,10 @@ use crate::game::game_clock::SimClock;
 use crate::game::game_clock::resume_point;
 use crate::render::render_view::posed_on;
 use crate::objects::antennas::Antenna;
-use crate::math::real_math::length;
-use crate::math::real_math::minus;
-use crate::math::real_math::plus;
-use crate::math::real_math::scaled;
+use blam_tags::math::real_math::length;
+use blam_tags::math::real_math::minus;
+use blam_tags::math::real_math::plus;
+use blam_tags::math::real_math::scaled;
 use crate::physics::point_physics::PointPhysics;
 
 /// The step `antennas_update` hands every antenna, whatever the tick's length:
@@ -167,7 +167,7 @@ pub fn posed_marker(
     let (place, forward) = posed_on(node, position, forward, bones);
     (
         place,
-        crate::math::real_math::unit_by_reciprocal_or_unchanged(forward),
+        blam_tags::math::real_math::unit_by_reciprocal_or_unchanged(forward),
     )
 }
 

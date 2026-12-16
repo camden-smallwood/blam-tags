@@ -46,14 +46,14 @@
 
 use std::collections::HashMap;
 use crate::physics::collision_bsp::CollisionTestFlags;
-use crate::render::render_objects_static_lighting::euler_basis;
+use blam_tags::math::matrix_math::euler_basis;
 use crate::scenario::scenario_constants::BspMask;
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{BackendTags, TagRef};
 use blam_tags::TagStruct;
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
 use crate::sky_atm::atmosphere::FlockRandom;
-use crate::math::bounds::frame;
+use blam_tags::math::matrix_math::frame;
 
 /// A flock source (`flock_source_block`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

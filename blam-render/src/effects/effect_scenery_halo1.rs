@@ -11,7 +11,7 @@ use crate::effects::effects::add_part;
 use crate::effects::effects::corner_capacity;
 use crate::effects::effects::placeholder_mesh;
 use crate::effects::particle_emitter_material::CornerFeed;
-use blam_sim::math::bounds::affine_inverse;
+use blam_tags::math::matrix_math::affine_inverse;
 use blam_sim::render::render_view::view_frame_of;
 use blam_sim::render::render_blend_halo1::FramebufferBlend;
 use blam_sim::effects::effects_halo1::CeAdvanceTo;
@@ -33,12 +33,12 @@ use {blam_sim::camera::flying_camera::FlyingCamera, blam_sim::render::render_vie
 use crate::render::render_structure::InstanceOrigin;
 use crate::render::render_structure::LevelScene;
 use crate::render::render_structure::MeshOrigin;
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
-use blam_sim::math::bounds::max_axis_scale;
-use blam_sim::math::bounds::normalize;
-use blam_sim::math::bounds::transform_point;
-use blam_sim::math::bounds::transform_vector;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::max_axis_scale;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::matrix_math::transform_point;
+use blam_tags::math::matrix_math::transform_vector;
 use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::StorageData;
 use crate::render_methods::render_method_submit::MaterialId;
@@ -318,7 +318,7 @@ pub fn ce_effect_lights(
             let Some(definition) = definition else { continue };
             let (position, forward) = posed_on(place.node, place.position, place.forward, None);
             let forward = normalize(transform_vector(&set.transform, forward));
-            let up = normalize(transform_vector(&set.transform, blam_sim::math::real_math::perpendicular(forward)));
+            let up = normalize(transform_vector(&set.transform, blam_tags::math::real_math::perpendicular(forward)));
             let live = Arc::new(CeLiveLight::default());
             live.set(set.effects.light_values_at(&set.preview.ce.effects, &place).get(rank).copied());
             out.lights.push(CeDynamicLight {

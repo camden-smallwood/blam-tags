@@ -13,7 +13,7 @@ use crate::effects::particles::{
 };
 use crate::objects::object_attachments::attached;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::{clamped_unit, cross, dot, minus};
+use blam_tags::math::real_math::{clamped_unit, cross, dot, minus};
 use crate::math::random_math::{high24_over_2_24, lcg_step};
 
 pub mod load;

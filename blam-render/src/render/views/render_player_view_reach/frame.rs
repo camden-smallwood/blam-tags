@@ -732,7 +732,7 @@ mod tests {
     #[test]
     fn a_card_over_the_ground_leaves_the_ground_where_its_alpha_clips() {
         use crate::rasterizer::rasterizer_states::PassState;
-        use blam_sim::math::bounds::scale_translation;
+        use blam_tags::math::matrix_math::scale_translation;
         use crate::render_methods::render_method_submit::MaterialEntry;
         use crate::render_methods::render_method_submit::MaterialId;
         use crate::render_methods::render_method_submit::MaterialPasses;

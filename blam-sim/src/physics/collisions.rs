@@ -13,7 +13,7 @@ use crate::physics::collision_bsp::{CollisionBspModel, CollisionError, Collision
 use crate::physics::collision_instanced_geometry::InstancedGeometry;
 use crate::physics::havok_environment_halo4::{HavokGroupFilter, HavokHit};
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
-use crate::math::real_math::{cross, dot, minus as sub};
+use blam_tags::math::real_math::{cross, dot, minus as sub};
 use crate::structures::structure_bsp_constants::ClusterReference;
 
 /// Finds the cluster holding a point.

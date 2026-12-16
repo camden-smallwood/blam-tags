@@ -40,9 +40,9 @@ use crate::scenario::scenario_lightmap_halo4::{
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_lighting_info_halo4::{Halo4AnalyticLight, Halo4LightingInfo, analytic_light_info, halo4_lighting_info_load};
 use crate::tag_files::BackendTags;
-use crate::math::real_math::cross as cross3;
-use crate::math::real_math::dot as dot3;
-use crate::math::real_math::minus as sub3;
+use blam_tags::math::real_math::cross as cross3;
+use blam_tags::math::real_math::dot as dot3;
+use blam_tags::math::real_math::minus as sub3;
 
 /// `linear_color_luminance` / the weights of M `0x140416BB0`.
 pub const LUMINANCE: [f32; 3] = [0.212671, 0.71516, 0.072169];
@@ -803,7 +803,7 @@ pub fn halo4_air_probes(level: &Level) -> Vec<Halo4AirProbe> {
                 bsp: b.index,
                 analytical_light_index: p.analytical_light_index,
                 sh,
-                visibility: blam_tags::math::half_to_f32(p.analytical_visibility),
+                visibility: blam_tags::math::floating_point_tools::half_to_f32(p.analytical_visibility),
             });
         }
     }

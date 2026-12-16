@@ -49,9 +49,9 @@ use blam_tags::TagStruct;
 
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::minus as sub;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus as sub;
 
 /// `k_maximum_lens_flares_per_sky`.
 pub const MAXIMUM_LENS_FLARES_PER_SKY: usize = 64;
@@ -669,12 +669,12 @@ pub struct H2ObjectFlare {
 pub fn object_flare_submit(parts: &crate::objects::lights_halo2::H2FlareSubmitParts, transform: &[f32; 12]) -> LensFlareSubmit {
     LensFlareSubmit {
         flare: TagRef { group: "lens_flare".to_owned(), path: parts.path.clone() },
-        position: crate::math::bounds::transform_point(transform, parts.position),
-        forward: crate::math::bounds::normalize(crate::math::bounds::transform_vector(transform, parts.forward)),
+        position: blam_tags::math::matrix_math::transform_point(transform, parts.position),
+        forward: blam_tags::math::real_math::unit_or_unchanged(blam_tags::math::matrix_math::transform_vector(transform, parts.forward)),
         brightness: parts.brightness,
         scale: parts.value,
         color: parts.color,
-        radius_scale: parts.radius_scale * crate::math::bounds::max_axis_scale(transform),
+        radius_scale: parts.radius_scale * blam_tags::math::matrix_math::max_axis_scale(transform),
     }
 }
 
@@ -740,7 +740,7 @@ impl SunGlowSquare {
 }
 
 fn unit(v: [f32; 3]) -> [f32; 3] {
-    let length = crate::math::real_math::dot(v, v).sqrt();
+    let length = blam_tags::math::real_math::dot(v, v).sqrt();
     if (length - 0.0).abs() < 0.0001 { v } else { v.map(|c| c / length) }
 }
 
@@ -759,7 +759,7 @@ pub fn sun_glow_fade(view: &crate::render::render_view::View, to_sun: [f32; 3]) 
     let four_thirds = 4.0f32 / 3.0;
     let [w, h] = view.size.map(|side| side.max(1) as f32);
     let aspect = w / h;
-    let cosine = crate::math::real_math::dot(unit(to_sun), unit(view.forward)).clamp(-1.0, 1.0);
+    let cosine = blam_tags::math::real_math::dot(unit(to_sun), unit(view.forward)).clamp(-1.0, 1.0);
     let angle = cosine.acos();
     let half_v = (1.0 / view.projection[1][1].abs().max(1e-6)).atan();
     let half_h = (half_v.tan() * aspect).atan();
@@ -778,7 +778,7 @@ pub fn sun_glow_fade(view: &crate::render::render_view::View, to_sun: [f32; 3]) 
 /// plane `z_far` away; `None` where the game draws none.
 pub fn sun_glow_square(view: &crate::render::render_view::View, to_sun: [f32; 3], z_far: f32) -> Option<SunGlowSquare> {
     let d = unit(to_sun);
-    let along = crate::math::real_math::dot(d, unit(view.forward));
+    let along = blam_tags::math::real_math::dot(d, unit(view.forward));
     if along <= 0.0 {
         return None;
     }
@@ -824,7 +824,7 @@ mod tests {
         assert_eq!(submit.forward, [0.0, 1.0, 0.0]);
         assert_eq!(submit.radius_scale, 6.0);
         assert_eq!((submit.brightness, submit.scale, submit.color), (1.0, 0.5, [1.0, 0.5, 0.25]));
-        let identity = object_flare_submit(&parts, &crate::math::bounds::IDENTITY_TRANSFORM);
+        let identity = object_flare_submit(&parts, &blam_tags::math::matrix_math::IDENTITY_TRANSFORM);
         assert_eq!((identity.position, identity.radius_scale), ([1.0, 0.0, 0.0], 3.0));
         assert_ne!(identity.position, submit.position);
     }

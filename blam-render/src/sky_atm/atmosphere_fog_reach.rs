@@ -57,7 +57,7 @@ use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_mesh::VertexAttribute;
 use crate::render::render_mesh::VertexFormat;
 use crate::render::render_mesh::VertexLayout;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render_methods::render_method_submit::MaterialId;

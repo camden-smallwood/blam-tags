@@ -74,7 +74,7 @@ use crate::rasterizer::TextureKind;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_mesh::VertexAttribute;
 use crate::render::render_mesh::VertexFormat;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;

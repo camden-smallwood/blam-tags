@@ -2804,7 +2804,7 @@ mod tests_halo3 {
         use blam_sim::objects::object_placement::LevelObject;
         use blam_sim::devices::devices::DeviceRest;
         use crate::render::render_instance::PickId;
-        use blam_sim::math::bounds::BoundingSphere;
+        use blam_tags::math::real_math::BoundingSphere;
         let object = |colour: f32, device: Option<DeviceRest>| LevelObject {
             created: 0,
             placement: 0,

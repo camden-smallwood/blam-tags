@@ -9,10 +9,10 @@ use crate::tag_files::tag_fields::object_block;
 use crate::render::render_view::posed_on;
 use crate::effects::effects::marker_name;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::minus;
-use crate::math::real_math::unit_or_unchanged;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus;
+use blam_tags::math::real_math::unit_or_unchanged;
 use crate::math::random_math::lcg_step;
 
 pub mod rules;

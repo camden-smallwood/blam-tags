@@ -23,9 +23,10 @@ use crate::objects::object_attachments::ObjectAttachment;
 use crate::objects::object_attachments::Placement;
 use crate::objects::object_attachments::read_attached_lights;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::cross;
-use crate::math::real_math::unit_unless_under_micro;
-use crate::math::bounds::{compose, normalize};
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::unit_unless_under_micro;
+use blam_tags::math::matrix_math::compose;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
 use crate::effects::effect_scenery::object_group_tag;
 use crate::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::objects::object_placement::{LevelObjects, ObjectType};
@@ -1059,7 +1060,7 @@ fn always_on_for_weapon(reader: &TagLoader, object: &blam_tags::TagFile, scale: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::bounds::frame;
+    use blam_tags::math::matrix_math::frame;
     use crate::objects::object_definitions::{Halo3ObjectModel, ModelMarker};
     use crate::objects::object_placement::LevelObject;
 

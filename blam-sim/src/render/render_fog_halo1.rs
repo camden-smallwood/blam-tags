@@ -27,7 +27,7 @@ use blam_tags_definitions::runtime::fold;
 
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::TagRef;
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::dot;
 
 /// A Halo CE tag reference. The shared FOURCC table resolves five CE groups
 /// to the later game that reuses the FOURCC (`fog ` → `planar_fog`, `rain` →

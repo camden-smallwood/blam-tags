@@ -8,9 +8,9 @@ use crate::render::render_objects_static_lighting::LightmapShadowMode;
 use crate::render::render_objects_static_lighting_reach::reach_casts_lightmap_shadow;
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_fields::object_block;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::unit_or_unchanged;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::unit_or_unchanged;
 
 /// `model_postprocess`' biases for a model whose `shadow slope scale bias` is
 /// 0 (X 0x831E9CF8, MCC reach_tag_test 0x140283E60): 0.002 and 1.414. The

@@ -12,11 +12,11 @@ use crate::tag_files::tag_fields::elements;
 #[allow(unused_imports)]
 use crate::tag_files::tag_fields::has_flag;
 #[allow(unused_imports)]
-use crate::math::real_math::cross;
+use blam_tags::math::real_math::cross;
 #[allow(unused_imports)]
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::dot;
 #[allow(unused_imports)]
-use crate::math::real_math::minus;
+use blam_tags::math::real_math::minus;
 #[allow(unused_imports)]
 use crate::math::function_definitions::tag_function_at;
 

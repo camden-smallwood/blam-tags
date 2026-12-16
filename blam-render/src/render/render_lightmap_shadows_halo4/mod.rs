@@ -99,10 +99,10 @@ use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::SphereTest;
-use blam_sim::math::bounds::sphere_test;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::SphereTest;
+use blam_tags::math::real_math::sphere_test;
 use crate::render::render_picking::Picked;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -136,8 +136,8 @@ use crate::render::render_stages::StageKind;
 use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetDesc;
 use crate::render::render_stages::TargetSet;
-use blam_sim::math::real_math::cross;
-use blam_sim::math::real_math::dot;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
 
 
 /// The object view's self shadow (Baboon's `object_shadow`): its own
@@ -853,7 +853,7 @@ mod tests {
             variant: String::new(),
             permutations: Vec::new(),
             change_colors: [[1.0; 3]; 4],
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             sphere: BoundingSphere { center: [at, 0.0, 0.0], radius: 1.0 },
             parent: None,
             root,
@@ -872,7 +872,7 @@ mod tests {
         for k in 0..2u32 {
             scene.instances.push(Instance {
                 mesh: MeshId(0),
-                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                 lighting: InstanceLighting::None,
                 cubemap: None,
                 fade: FadeRange::default(),

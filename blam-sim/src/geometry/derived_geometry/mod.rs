@@ -4,9 +4,9 @@
 //! render_model decoding and drawing belong elsewhere.
 
 use crate::models::render_models::{Overflow, VertexBase};
-use crate::math::real_math::cross;
-use crate::math::real_math::length;
-use crate::math::real_math::minus;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::length;
+use blam_tags::math::real_math::minus;
 use crate::models::models::RenderModelLayer;
 use crate::models::models::LoadedRenderModel;
 use crate::models::models::RenderModelBatch;

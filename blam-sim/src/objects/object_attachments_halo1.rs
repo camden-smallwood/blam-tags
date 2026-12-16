@@ -40,8 +40,8 @@ use crate::scenario::scenario::{Placement, ScenarioModel};
 use crate::scenario::scenario_level_assembly_halo1::Halo1LightDefinition;
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
 
 /// One element of an object definition's `attachments`.
 #[derive(Debug, Clone, PartialEq, Eq)]

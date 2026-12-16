@@ -3,7 +3,9 @@
 #[cfg(feature = "iostore")]
 use crate::tag_files::single_tag_file::TagFile;
 #[cfg(feature = "iostore")]
-use crate::math::{Matrix4, RealPoint3d, RealQuaternion, RealVector3d};
+use crate::math::matrix_math::Matrix4;
+#[cfg(feature = "iostore")]
+use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 use super::JmsFile;
 #[cfg(feature = "iostore")]

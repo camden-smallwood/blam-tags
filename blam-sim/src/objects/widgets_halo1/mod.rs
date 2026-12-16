@@ -3,8 +3,8 @@
 //! `widgets` block and drawn as screen-facing sprites.
 
 use crate::math::random_math_halo1::CeRandom;
-use crate::math::color_math::rgb_colors_interpolate;
-use crate::math::color_math::RgbInterpolation;
+use blam_tags::math::color_math::rgb_colors_interpolate;
+use blam_tags::math::color_math::RgbInterpolation;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::function_slot;
 use crate::tag_files::tag_fields::function_slot_of;
@@ -15,9 +15,9 @@ use crate::render::render_view::ViewFrame;
 use crate::render::render_view::posed_on;
 use crate::render::render_blend_halo1::FramebufferBlend;
 use crate::tag_files::tag_fields::argb;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::nonzero_unit;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::nonzero_unit;
 use crate::render::render_quads::AntennaQuad;
 
 /// The paths of `object`'s widgets of `group`, in the order its `widgets`

@@ -7,7 +7,7 @@
 //! draws the screen.
 
 use crate::math::random_math::Random;
-use crate::math::real_math::dot as dot3;
+use blam_tags::math::real_math::dot as dot3;
 use crate::render::render_fog_halo1::{FogScreen, SLOT_PHASE};
 use crate::render::render_view::View;
 

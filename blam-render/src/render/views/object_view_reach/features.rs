@@ -142,7 +142,7 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
@@ -177,7 +177,7 @@ use blam_sim::objects::object_lights_reach::inline_rows;
 use blam_sim::render::render_lightmap_shadows_reach::ReachShadowCamera;
 use blam_sim::render::render_lightmap_shadows_reach::ReachShadowFilter;
 use blam_sim::render::render_lightmap_shadows_reach::hull_planes;
-use blam_sim::math::real_math::length;
+use blam_tags::math::real_math::length;
 
 /// The object's own instance in a [`ReachObjectScene`].
 const OBJECT_INSTANCE: u32 = 0;

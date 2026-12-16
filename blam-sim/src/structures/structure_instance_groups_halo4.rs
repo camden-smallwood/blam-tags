@@ -31,7 +31,7 @@ use blam_tags::math::RealPoint3d;
 
 use crate::structures::structure_prefabs_halo4::StructurePrefabMerge;
 use crate::structures::structures::{StructureBspModel, first_int};
-use crate::math::real_math::plus as add3;
+use blam_tags::math::real_math::plus as add3;
 
 /// The clusters a group's instances lie in: one bit per cluster below 256
 /// (`MAXIMUM_CLUSTERS_PER_STRUCTURE`).

@@ -49,7 +49,7 @@ use crate::effects::effects::particle_stage;
 use crate::effects::particle_system::ParticleSet;
 use crate::render_methods::render_method_submit_halo4::H4ObjectValues;
 use crate::render::render_scene::Scene;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::TargetRef;
 

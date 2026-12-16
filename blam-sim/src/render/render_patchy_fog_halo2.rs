@@ -52,7 +52,7 @@ use blam_tags::tag_files::tag_fields::TagFieldData;
 use crate::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog};
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::dot;
 
 /// The phases of the four layers' noise animation (M `0xD80880`).
 pub const LAYER_PHASES: [f32; 4] = [0.0, 0.7135, 0.3422, 0.5798];

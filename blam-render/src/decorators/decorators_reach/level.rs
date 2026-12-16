@@ -134,7 +134,7 @@ use crate::render::render_mesh::VertexAttribute;
 use crate::render::render_mesh::VertexFormat;
 use crate::render::render_mesh::VertexLayout;
 use crate::render::render_mesh::layout_id_with;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -802,7 +802,7 @@ pub fn reach_decorators_layer(
                         // (module doc): the instance itself never fades.
                         scene.instances.push(Instance {
                             mesh: MeshId(scene.meshes.len() as u32 - 1),
-                            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                             lighting: InstanceLighting::None,
                             cubemap: None,
                             fade: FadeRange::default(),

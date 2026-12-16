@@ -9,7 +9,7 @@ use crate::effects::lens_flares_halo4::{FEWEST_SAMPLES, MINIMUM_VISIBLE};
 use crate::effects::lens_flares::corona_rotation;
 use crate::objects::object_functions::{FunctionValues, object_value};
 use crate::effects::lens_flares::OcclusionOffset;
-use crate::math::real_math::{dot, unit_unless_under_micro};
+use blam_tags::math::real_math::{dot, unit_unless_under_micro};
 use crate::render::render_view::posed_on;
 use blam_tags::TagFunction;
 use blam_tags::tag_function::transition_function_evaluate;

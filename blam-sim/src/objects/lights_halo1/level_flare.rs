@@ -11,10 +11,10 @@
 use std::sync::Arc;
 
 use crate::bitmaps::bitmap_images::{Image, decode_image};
-use crate::math::bounds::{transform_point, transform_vector};
-use crate::math::color_math::{RgbInterpolation, rgb_colors_interpolate};
+use blam_tags::math::matrix_math::{transform_point, transform_vector};
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate};
 use crate::math::periodic_functions_halo1::periodic_evaluate;
-use crate::math::real_math::{cross, dot, lerp, minus as sub};
+use blam_tags::math::real_math::{cross, dot, lerp, minus as sub};
 use crate::objects::lights_halo1::dynamic_light::{CeDynamicLight, CeLightLooks};
 use crate::objects::object_attachments_halo1::Halo1Attachment;
 use crate::objects::object_functions::object_functions_halo1::CeObjectFunctionState;
@@ -30,9 +30,9 @@ use blam_tags::bitmap::SamplerKind;
 /// back the negated forward).
 pub fn view_axes(view: &View) -> [[f32; 3]; 3] {
     let m = view.view;
-    let right = crate::math::bounds::normalize([m[0][0], m[1][0], m[2][0]]);
-    let forward = crate::math::bounds::normalize(view.forward);
-    let up = crate::math::bounds::cross(right, forward);
+    let right = blam_tags::math::real_math::unit_or_unchanged([m[0][0], m[1][0], m[2][0]]);
+    let forward = blam_tags::math::real_math::unit_or_unchanged(view.forward);
+    let up = blam_tags::math::real_math::cross(right, forward);
     [right, up, forward.map(|x| -x)]
 }
 

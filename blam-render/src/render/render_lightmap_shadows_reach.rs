@@ -112,9 +112,9 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::SphereTest;
-use blam_sim::math::bounds::sphere_test;
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::SphereTest;
+use blam_tags::math::real_math::sphere_test;
 use crate::render::render_picking::Picked;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -154,8 +154,8 @@ pub(crate) use crate::render::render_lightmap_shadows::DRAW_HEADER_WGSL;
 pub(crate) use crate::render::render_lightmap_shadows::RECORDS_WGSL;
 pub(crate) use crate::render::render_lightmap_shadows::WORLD_AT_WGSL;
 #[cfg(test)]
-use blam_sim::math::real_math::dot;
-use blam_sim::math::real_math::length;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::length;
 
 /// `shadow_increase_distance_scale`, `shadow_reduce_distance_scale`,
 /// `shadow_drastic_distance_scale` (X `0x852106C4`, `0x852106C0`,
@@ -1777,7 +1777,7 @@ impl ReachSsao {
             scene.meshes.push(MeshEntry { desc: mesh });
             scene.instances.push(Instance {
                 mesh: MeshId((scene.meshes.len() - 1) as u32),
-                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                 lighting: InstanceLighting::None,
                 cubemap: None,
                 fade: FadeRange::default(),
@@ -2269,7 +2269,7 @@ mod tests {
         use blam_sim::models::models::RenderModelMaterial;
         use crate::rasterizer::rasterizer_shader_definitions::StageSource;
         use blam_sim::render::render_view::DepthConvention;
-        use blam_sim::math::bounds::Aabb;
+        use blam_tags::math::real_math::Aabb;
         use crate::render::render_stages::TargetRef;
         let Some(source) = blam_sim::tag_files::test_kits::kit_source(blam_tags::game::GameId::HaloReach) else {
             eprintln!("no Reach kit, skipped");

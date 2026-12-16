@@ -395,8 +395,8 @@ mod level_tests {
     use crate::main::main_game::load_level;
     use crate::main::main_game::load_level_with;
     use crate::render::render_structure::aim_at_bounds;
-    use blam_sim::math::bounds::Aabb;
-    use blam_sim::math::bounds::transform_point;
+    use blam_tags::math::real_math::Aabb;
+    use blam_tags::math::matrix_math::transform_point;
     use crate::render::render::run_frame;
     use blam_tags::game::GameId;
 

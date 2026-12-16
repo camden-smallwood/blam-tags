@@ -10,7 +10,7 @@ use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
 
 use crate::camera::observer::ObserverResult;
-use crate::math::bounds::{Aabb, cross, dot, length, normalize, sub};
+use blam_tags::math::real_math::{Aabb, cross, dot, length, unit_or_unchanged as normalize, minus as sub};
 use crate::render::render_view::{DepthConvention, View, look_along, reversed_infinite_projection};
 
 /// The flying camera's near plane, world units (about 3 cm). Depth is
@@ -218,7 +218,7 @@ impl FlyingCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::bounds::plane_distance;
+    use blam_tags::math::real_math::plane_distance;
 
     #[test]
     fn axes_follow_halo() {

@@ -53,9 +53,9 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::minus as sub;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus as sub;
 
 /// One baked runtime decal (16 bytes in the sbsp).
 #[derive(Debug, Clone, PartialEq)]
@@ -725,8 +725,8 @@ pub fn place_effect_decals(level: &Level, definitions: &HashMap<String, Halo2Dec
     for (born, at, pass) in passes {
         let H2DecalPartAt { part, transform, rows, scale } = &parts[at];
         let (position, forward) = crate::render::render_view::posed_on(part.node, part.position, part.forward, *rows);
-        let origin = crate::math::bounds::transform_point(transform, position);
-        let forward = crate::math::bounds::normalize(crate::math::bounds::transform_vector(transform, forward));
+        let origin = blam_tags::math::matrix_math::transform_point(transform, position);
+        let forward = blam_tags::math::real_math::unit_or_unchanged(blam_tags::math::matrix_math::transform_vector(transform, forward));
         let Some(roll) = part.roll(pass, *scale, forward) else { continue };
         let request = Halo2EffectDecalRequest {
             definition: TagRef { group: "decal".to_owned(), path: part.decal.clone() },

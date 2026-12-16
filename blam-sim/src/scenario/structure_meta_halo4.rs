@@ -33,6 +33,7 @@
 //! structure placement, no attached block, and none of the 2,098 cutscene
 //! flags has a source BSP, so the deletions find nothing.
 
+use blam_tags::math::matrix_math::rotation_to_angles;
 use blam_tags::math::{RealArgbColor, RealEulerAngles3d, RealPoint3d, RealQuaternion};
 use blam_tags::{TagFieldData, TagStruct};
 
@@ -140,21 +141,6 @@ pub fn quaternion_to_euler(q: RealQuaternion) -> RealEulerAngles3d {
         pitch = sign * 1.570_796_4;
     }
     RealEulerAngles3d { yaw, pitch, roll }
-}
-
-/// A rotation's yaw, pitch and roll (`matrix4x3_rotation_to_angles`, M
-/// `0x1401EBC60`, Ares `math/matrix_math.cpp:297`), from forward, left, up.
-pub fn rotation_to_angles(basis: [[f32; 3]; 3]) -> RealEulerAngles3d {
-    let [forward, left, up] = basis;
-    let pitch = -up[0].clamp(-1.0, 1.0).asin();
-    let c = pitch.cos();
-    if c > 0.0001 {
-        let roll = (-(up[1] / c)).atan2(up[2] / c);
-        let yaw = (-(left[0] / c)).atan2(forward[0] / c);
-        RealEulerAngles3d { yaw, pitch, roll }
-    } else {
-        RealEulerAngles3d { yaw: forward[1].atan2(left[1]), pitch, roll: 0.0 }
-    }
 }
 
 /// The placement type a definition's group gives
@@ -422,7 +408,7 @@ pub fn flag_vectors(facing: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 /// matrix (left = up × forward).
 pub fn flag_transform(position: [f32; 3], facing: [f32; 3]) -> [f32; 12] {
     let (forward, up) = flag_vectors(facing);
-    crate::math::bounds::frame([forward, crate::math::bounds::cross(up, forward), up], position, 1.0)
+    blam_tags::math::matrix_math::frame([forward, blam_tags::math::real_math::cross(up, forward), up], position, 1.0)
 }
 
 /// The flagged effects `EffectsSpawnScenarioEffects` creates, in list
@@ -493,7 +479,7 @@ mod flag_tests {
     /// and lays the waterfall's up sideways.
     #[test]
     fn valhalla_markers_face_as_the_game_turns_them() {
-        use crate::render::render_objects_static_lighting::euler_basis;
+        use blam_tags::math::matrix_math::euler_basis;
         use blam_tags::math::{RealEulerAngles3d, RealQuaternion};
         let near = |a: &[f32], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
         let launch_pad = RealQuaternion { i: -0.365283, j: -0.000000000000000022367137, k: -0.9308965, w: 0.00000000000000005700098 };

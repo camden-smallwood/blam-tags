@@ -1,324 +1,11 @@
-//! Math and color types used in tag data.
-//!
-//! Each type mirrors a Halo engine `real_*` struct exactly — same
-//! field names, same wire layout. Inherent impls + standard `Ops`
-//! traits provide the algebra; **point-vs-vector semantics are
-//! enforced**:
-//!
-//! - `RealPoint3d + RealVector3d → RealPoint3d` (translate a point)
-//! - `RealPoint3d - RealPoint3d → RealVector3d` (displacement)
-//! - `RealPoint3d - RealVector3d → RealPoint3d` (translate back)
-//! - `RealPoint3d + RealPoint3d` is **not implemented** (mathematically
-//!   undefined; if you need it, convert one side to a vector
-//!   explicitly via `as_vector()`).
-//!
-//! Same shape for the 2D pair. `RealQuaternion` carries the
-//! non-overridden `Default` (zero quat) — use the explicit
-//! [`RealQuaternion::IDENTITY`] const when you mean rotation-identity.
+//! Real vector, point, quaternion and plane maths (Ares `math/real_math`):
+//! the operators and methods of the `Real*` types, and the same maths on
+//! plain `[f32; 3]` arrays for callers that hold them.
 
 use std::ops::{Add, Mul, Neg, Sub};
 
-/// Bounds (min/max pair).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Bounds<T> {
-    pub lower: T,
-    pub upper: T,
-}
-
-/// Bounds of two i16 values (min/max).
-pub type ShortBounds = Bounds<i16>;
-/// Bounds of two angle values in radians (min/max).
-pub type AngleBounds = Bounds<f32>;
-/// Bounds of two real values (min/max).
-pub type RealBounds = Bounds<f32>;
-/// Bounds of two fraction values (min/max).
-pub type FractionBounds = Bounds<f32>;
-
-impl Bounds<f32> {
-    /// `true` iff `value` lies on the closed interval `[lower, upper]`.
-    pub fn contains(&self, value: f32) -> bool {
-        value >= self.lower && value <= self.upper
-    }
-
-    /// `upper - lower`. Negative if the bounds are inverted.
-    pub fn range(&self) -> f32 {
-        self.upper - self.lower
-    }
-}
-
-/// 8-bit-per-channel RGB color, packed into a single `u32`. The engine
-/// accesses each channel via bit shifts / masks — this is deliberately
-/// not split into separate byte fields to match the on-disk layout.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RgbColor(pub u32);
-
-/// 8-bit-per-channel ARGB color, packed into a single `u32`. The engine
-/// accesses each channel via bit shifts / masks — this is deliberately
-/// not split into separate byte fields to match the on-disk layout.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ArgbColor(pub u32);
-
-/// 2D point (integer).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Point2d {
-    pub x: i16,
-    pub y: i16,
-}
-
-/// 2D rectangle (integer).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Rectangle2d {
-    pub top: i16,
-    pub left: i16,
-    pub bottom: i16,
-    pub right: i16,
-}
-
-/// 2D point (float).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealPoint2d {
-    pub x: f32,
-    pub y: f32,
-}
-
-/// 3D point (float).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealPoint3d {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-}
-
-/// 2D vector (float).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealVector2d {
-    pub i: f32,
-    pub j: f32,
-}
-
-/// 3D vector (float).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealVector3d {
-    pub i: f32,
-    pub j: f32,
-    pub k: f32,
-}
-
-/// Quaternion. **Note**: the derived `Default` returns the zero quat
-/// `(0, 0, 0, 0)`, **not** the identity. Use [`RealQuaternion::IDENTITY`]
-/// when you mean a no-op rotation.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealQuaternion {
-    pub i: f32,
-    pub j: f32,
-    pub k: f32,
-    pub w: f32,
-}
-
-/// 2D euler angles.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealEulerAngles2d {
-    pub yaw: f32,
-    pub pitch: f32,
-}
-
-/// 3D euler angles.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealEulerAngles3d {
-    pub yaw: f32,
-    pub pitch: f32,
-    pub roll: f32,
-}
-
-/// 2D plane.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealPlane2d {
-    pub i: f32,
-    pub j: f32,
-    pub d: f32,
-}
-
-/// 3D plane.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealPlane3d {
-    pub i: f32,
-    pub j: f32,
-    pub k: f32,
-    pub d: f32,
-}
-
-/// `real_rectangle2d` — engine source `math/real_math.h:239-250` (16 B).
-///
-/// Two intervals (`[x0,x1] × [y0,y1]`) packed as four floats. Engine uses
-/// this for frustum bounds in screen / projection space.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-#[repr(C)]
-pub struct RealRectangle2d {
-    pub x0: f32,
-    pub x1: f32,
-    pub y0: f32,
-    pub y1: f32,
-}
-
-const _: () = assert!(std::mem::size_of::<RealRectangle2d>() == 16);
-
-/// `real_rectangle3d` — engine source `math/real_math.h:253-266` (24 B).
-///
-/// Three intervals (`[x0,x1] × [y0,y1] × [z0,z1]`).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-#[repr(C)]
-pub struct RealRectangle3d {
-    pub x0: f32,
-    pub x1: f32,
-    pub y0: f32,
-    pub y1: f32,
-    pub z0: f32,
-    pub z1: f32,
-}
-
-const _: () = assert!(std::mem::size_of::<RealRectangle3d>() == 24);
-
-/// `real_matrix4x3` — engine source `math/real_math.h:198-215` (52 B).
-///
-/// Affine TRS-style transform. Engine layout: `scale` at +0, then 3 basis
-/// vectors (`forward`/`left`/`up`, each `real_vector3d` = 12 B), then
-/// `position` (`real_point3d`, 12 B). Inner union with `n[4][3]` /
-/// `matrix3x3` / `basis[3]+origin` — same bytes, different views; we expose
-/// only the named-field form because the union views are aliases over the
-/// same bytes and Rust callers can recompute them trivially.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-#[repr(C)]
-pub struct RealMatrix4x3 {
-    pub scale: f32,
-    pub forward: RealVector3d,
-    pub left: RealVector3d,
-    pub up: RealVector3d,
-    pub position: RealPoint3d,
-}
-
-const _: () = assert!(std::mem::size_of::<RealMatrix4x3>() == 52);
-
-/// RGB color (float, 0.0–1.0).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealRgbColor {
-    pub red: f32,
-    pub green: f32,
-    pub blue: f32,
-}
-
-/// ARGB color (float, 0.0–1.0).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealArgbColor {
-    pub alpha: f32,
-    pub red: f32,
-    pub green: f32,
-    pub blue: f32,
-}
-
-/// HSV color (float).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealHsvColor {
-    pub hue: f32,
-    pub saturation: f32,
-    pub value: f32,
-}
-
-/// AHSV color (float).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RealAhsvColor {
-    pub alpha: f32,
-    pub hue: f32,
-    pub saturation: f32,
-    pub value: f32,
-}
-
-/// Engine `real_orientation` (`math/real_math.h`, 32 bytes). A
-/// quaternion+point+scale triplet — the canonical "local TRS in one
-/// struct" used by the animation system. Stored verbatim in
-/// `render_model.runtime_node_orientations!` (one entry per node, the
-/// bind-pose snapshot tool.exe bakes at cache-compile time) and copied
-/// into per-object `node_orientations` buffers at spawn.
-///
-/// Layout (matches engine `real_orientation`):
-/// - `rotation` (quat) @ +0  (16 bytes)
-/// - `translation` (point) @ +0x10 (12 bytes)
-/// - `scale` (f32) @ +0x1C (4 bytes)
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RealOrientation {
-    pub rotation: RealQuaternion,
-    pub translation: RealPoint3d,
-    pub scale: f32,
-}
-
-impl RealOrientation {
-    /// Identity TRS — zero translation, identity rotation, unit scale.
-    /// Mirrors engine `global_identity_orientation`.
-    pub const IDENTITY: Self = Self {
-        rotation: RealQuaternion::IDENTITY,
-        translation: RealPoint3d::ZERO,
-        scale: 1.0,
-    };
-
-    /// Does this orientation move what it places, past `tolerance` on any
-    /// component: a scale off 1, a translation off 0, or a rotation off
-    /// identity (either sign of `w`)?
-    pub fn moves(&self, tolerance: f32) -> bool {
-        let q = &self.rotation;
-        let t = &self.translation;
-        (self.scale - 1.0).abs() > tolerance
-            || t.x.abs() > tolerance
-            || t.y.abs() > tolerance
-            || t.z.abs() > tolerance
-            || q.i.abs() > tolerance
-            || q.j.abs() > tolerance
-            || q.k.abs() > tolerance
-            || (q.w.abs() - 1.0).abs() > tolerance
-    }
-
-    /// `self` applied after `child`: the orientation of something placed
-    /// at `child` relative to a frame that sits at `self`. Rotations
-    /// multiply with `self` on the left, scales multiply, and the child's
-    /// translation is turned and scaled by `self` before `self`'s own is
-    /// added. This is the engine's orientation product as tool uses it to
-    /// chain an ASS instance onto its parent and its pivot onto it.
-    pub fn multiply(self, child: Self) -> Self {
-        let t = child.translation;
-        let turned = self.rotation.rotate(RealVector3d { i: t.x, j: t.y, k: t.z });
-        RealOrientation {
-            rotation: self.rotation * child.rotation,
-            translation: RealPoint3d {
-                x: self.translation.x + self.scale * turned.i,
-                y: self.translation.y + self.scale * turned.j,
-                z: self.translation.z + self.scale * turned.k,
-            },
-            scale: self.scale * child.scale,
-        }
-    }
-
-    /// The orientation that undoes this one: `self.multiply(self.inverse())`
-    /// is identity. The rotation is conjugated (a unit quaternion's
-    /// inverse), the scale inverted, and the translation turned back and
-    /// scaled down.
-    pub fn inverse(self) -> Self {
-        let rotation = self.rotation.conjugate();
-        let scale = if self.scale == 0.0 { 0.0 } else { self.scale.recip() };
-        let t = self.translation;
-        let back = rotation.rotate(RealVector3d { i: t.x, j: t.y, k: t.z });
-        RealOrientation {
-            rotation,
-            translation: RealPoint3d { x: -scale * back.i, y: -scale * back.j, z: -scale * back.k },
-            scale,
-        }
-    }
-}
-
-impl Default for RealOrientation {
-    /// Identity (`IDENTITY`) — engines treat a zero-quat orientation as
-    /// undefined, so the default must be a valid TRS.
-    fn default() -> Self {
-        Self::IDENTITY
-    }
-}
+use super::matrix_math::{max_axis_scale, transform_point};
+use super::{RealPlane3d, RealPoint2d, RealPoint3d, RealQuaternion, RealVector2d, RealVector3d};
 
 //================================================================================
 // RealVector2d / RealVector3d
@@ -754,272 +441,340 @@ impl RealPlane3d {
     }
 }
 
-//================================================================================
-// Matrix4 — affine 4×4 transform (column-vector convention, `M * v`)
-//================================================================================
+/// `[f64; 3]` vector arithmetic for the importers' exact-geometry passes
+/// (convex hulls, collision BSP planes), which work in double precision.
+pub mod v3 {
+    pub type V3 = [f64; 3];
 
-/// A 4×4 transform matrix, row-major (`m[row][col]`), applied to column
-/// vectors (`M * v`) — the same convention as Blender's `mathutils.Matrix`
-/// (so `A * B` then decompose matches Foundry's `A @ B`). Used for the
-/// object-space pose-overlay corrections, which need full forward-kinematic
-/// matrices (translation + rotation + uniform scale) per bone.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Matrix4 {
-    pub m: [[f32; 4]; 4],
-}
-
-impl Default for Matrix4 {
-    fn default() -> Self { Self::IDENTITY }
-}
-
-impl Matrix4 {
-    pub const IDENTITY: Self = Self {
-        m: [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-    };
-
-    /// The translation column (`m[*][3]`).
-    pub fn translation(&self) -> [f32; 3] {
-        [self.m[0][3], self.m[1][3], self.m[2][3]]
+    pub fn sub(a: V3, b: V3) -> V3 {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
     }
 
-    /// Build `T * R * S` from a translation, rotation quaternion and a
-    /// **uniform** scale — Blender's `Matrix.LocRotScale(loc, rot,
-    /// Vector.Fill(3, scale))`.
-    pub fn from_loc_rot_scale(t: RealPoint3d, q: RealQuaternion, s: f32) -> Self {
-        // The rotation's columns, `c[col][row]`.
-        let c = q.normalized().to_basis_columns();
-        Self {
-            m: [
-                [c[0][0] * s, c[1][0] * s, c[2][0] * s, t.x],
-                [c[0][1] * s, c[1][1] * s, c[2][1] * s, t.y],
-                [c[0][2] * s, c[1][2] * s, c[2][2] * s, t.z],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-        }
+    pub fn cross(a: V3, b: V3) -> V3 {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
     }
 
-    /// Transform a point (`M · [p, 1]`).
-    pub fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
-        let m = &self.m;
-        [
-            m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
-            m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
-            m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
-        ]
+    pub fn dot(a: V3, b: V3) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     }
 
-    /// Transform a direction by the upper-left 3×3 (`M · [d, 0]`): no
-    /// translation, and any scale is kept, so a caller that wants a unit
-    /// vector renormalizes.
-    pub fn transform_dir(&self, d: [f32; 3]) -> [f32; 3] {
-        let m = &self.m;
-        [
-            m[0][0] * d[0] + m[0][1] * d[1] + m[0][2] * d[2],
-            m[1][0] * d[0] + m[1][1] * d[1] + m[1][2] * d[2],
-            m[2][0] * d[0] + m[2][1] * d[1] + m[2][2] * d[2],
-        ]
-    }
-
-    /// Affine inverse. Assumes the bottom row is `[0,0,0,1]` (always true
-    /// for products of `from_loc_rot_scale` matrices). Inverts the upper
-    /// 3×3 via its adjugate and back-transforms the translation.
-    pub fn inverse(&self) -> Self {
-        let a = &self.m;
-        let (a00, a01, a02) = (a[0][0], a[0][1], a[0][2]);
-        let (a10, a11, a12) = (a[1][0], a[1][1], a[1][2]);
-        let (a20, a21, a22) = (a[2][0], a[2][1], a[2][2]);
-        let det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20)
-            + a02 * (a10 * a21 - a11 * a20);
-        if det.abs() < 1e-20 {
-            return Self::IDENTITY;
-        }
-        let inv = 1.0 / det;
-        // Inverse of the 3×3 (transpose of cofactor matrix × 1/det).
-        let i00 = (a11 * a22 - a12 * a21) * inv;
-        let i01 = (a02 * a21 - a01 * a22) * inv;
-        let i02 = (a01 * a12 - a02 * a11) * inv;
-        let i10 = (a12 * a20 - a10 * a22) * inv;
-        let i11 = (a00 * a22 - a02 * a20) * inv;
-        let i12 = (a02 * a10 - a00 * a12) * inv;
-        let i20 = (a10 * a21 - a11 * a20) * inv;
-        let i21 = (a01 * a20 - a00 * a21) * inv;
-        let i22 = (a00 * a11 - a01 * a10) * inv;
-        let (tx, ty, tz) = (a[0][3], a[1][3], a[2][3]);
-        // -inv3x3 * t
-        let nx = -(i00 * tx + i01 * ty + i02 * tz);
-        let ny = -(i10 * tx + i11 * ty + i12 * tz);
-        let nz = -(i20 * tx + i21 * ty + i22 * tz);
-        Self {
-            m: [
-                [i00, i01, i02, nx],
-                [i10, i11, i12, ny],
-                [i20, i21, i22, nz],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-        }
-    }
-
-    /// Decompose into `(translation, rotation, uniform_scale)`. The
-    /// uniform scale is the mean of the three column lengths (mirrors
-    /// Foundry's `(scale.x + scale.y + scale.z) / 3`).
-    pub fn decompose(&self) -> (RealPoint3d, RealQuaternion, f32) {
-        let a = &self.m;
-        let t = RealPoint3d { x: a[0][3], y: a[1][3], z: a[2][3] };
-        // Column lengths = per-axis scale.
-        let sx = (a[0][0] * a[0][0] + a[1][0] * a[1][0] + a[2][0] * a[2][0]).sqrt();
-        let sy = (a[0][1] * a[0][1] + a[1][1] * a[1][1] + a[2][1] * a[2][1]).sqrt();
-        let sz = (a[0][2] * a[0][2] + a[1][2] * a[1][2] + a[2][2] * a[2][2]).sqrt();
-        let scale = (sx + sy + sz) / 3.0;
-        // Normalized rotation matrix columns.
-        let (ix, iy, iz) = (safe_div(sx), safe_div(sy), safe_div(sz));
-        let r00 = a[0][0] * ix; let r01 = a[0][1] * iy; let r02 = a[0][2] * iz;
-        let r10 = a[1][0] * ix; let r11 = a[1][1] * iy; let r12 = a[1][2] * iz;
-        let r20 = a[2][0] * ix; let r21 = a[2][1] * iy; let r22 = a[2][2] * iz;
-        let column = |i, j, k| RealVector3d { i, j, k };
-        let q = RealQuaternion::from_basis_columns(
-            column(r00, r10, r20),
-            column(r01, r11, r21),
-            column(r02, r12, r22),
-        )
-        .normalized();
-        (t, q, scale)
-    }
-}
-
-fn safe_div(s: f32) -> f32 {
-    if s.abs() < 1e-12 { 0.0 } else { 1.0 / s }
-}
-
-impl Mul for Matrix4 {
-    type Output = Self;
-    fn mul(self, rhs: Self) -> Self {
-        let mut out = [[0.0f32; 4]; 4];
-        for (r, out_row) in out.iter_mut().enumerate() {
-            for (c, out_cell) in out_row.iter_mut().enumerate() {
-                *out_cell = self.m[r][0] * rhs.m[0][c]
-                    + self.m[r][1] * rhs.m[1][c]
-                    + self.m[r][2] * rhs.m[2][c]
-                    + self.m[r][3] * rhs.m[3][c];
-            }
-        }
-        Self { m: out }
+    pub fn norm(a: V3) -> f64 {
+        dot(a, a).sqrt()
     }
 }
 
 //================================================================================
-// Tests
+// [f32; 3] arrays
 //================================================================================
+
+// The ways to make a vector unit length are kept apart, each under a name
+// that says what it does with a short vector: the games disagree there, in
+// the comparison, the threshold, whether they divide or multiply by the
+// reciprocal, and what comes back. The tests pin each one's bits.
+
+pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub fn plus(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| a[axis] + b[axis])
+}
+
+pub fn minus(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| a[axis] - b[axis])
+}
+
+pub fn scaled(a: [f32; 3], by: f32) -> [f32; 3] {
+    a.map(|axis| axis * by)
+}
+
+pub fn length(a: [f32; 3]) -> f32 {
+    dot(a, a).sqrt()
+}
+
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Divided by its length, or as it is when it has none.
+pub fn unit_or_unchanged(a: [f32; 3]) -> [f32; 3] {
+    let length = length(a);
+    if length > 0.0 {
+        a.map(|axis| axis / length)
+    } else {
+        a
+    }
+}
+
+/// As it is under a length of 1e-6, else divided by its length. Unlike
+/// [`unit_or_unchanged`], a NaN length divides.
+pub fn unit_unless_under_micro(a: [f32; 3]) -> [f32; 3] {
+    let length = length(a);
+    if length < 1e-6 {
+        a
+    } else {
+        a.map(|axis| axis / length)
+    }
+}
+
+/// Times the reciprocal of its length from 1e-4 on, or as it is below.
+pub fn unit_by_reciprocal(a: [f32; 3]) -> [f32; 3] {
+    let length = length(a);
+    if length >= 0.0001 {
+        scaled(a, 1.0 / length)
+    } else {
+        a
+    }
+}
+
+/// Times the reciprocal of its length, or as it is when it has none: what
+/// [`unit_or_unchanged`] does, with the game's multiply in place of its
+/// divide, which can round differently.
+pub fn unit_by_reciprocal_or_unchanged(a: [f32; 3]) -> [f32; 3] {
+    let length = length(a);
+    if length > 0.0 {
+        scaled(a, 1.0 / length)
+    } else {
+        a
+    }
+}
+
+/// Divided by its length from 1e-4 on, or none below.
+pub fn checked_unit(a: [f32; 3]) -> Option<[f32; 3]> {
+    let length = length(a);
+    (length >= 0.0001).then(|| a.map(|axis| axis / length))
+}
+
+/// Divided by its length, or none when it has none.
+pub fn nonzero_unit(a: [f32; 3]) -> Option<[f32; 3]> {
+    let length = length(a);
+    (length > 0.0).then(|| a.map(|axis| axis / length))
+}
+
+/// Divided by its length, or by 1e-6 when that is shorter.
+pub fn clamped_unit(a: [f32; 3]) -> [f32; 3] {
+    let length = length(a).max(1e-6);
+    a.map(|axis| axis / length)
+}
+
+/// Divided by its length above 1e-4, or straight up below.
+pub fn unit_or_up(a: [f32; 3]) -> [f32; 3] {
+    let length = length(a);
+    if length > 0.0001 {
+        a.map(|axis| axis / length)
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// `perpendicular3d`: a vector square to `a`, from its two largest parts.
+/// Halo 2's, ties included (halo2_tag_test `sub_41E220`, which its decal
+/// and decorator model builders call), and Halo 3's, ties included (MCC
+/// halo3.dll 0x18009F954; Ares `real_math.cpp` 318).
+pub fn perpendicular(a: [f32; 3]) -> [f32; 3] {
+    let [x, y, z] = a.map(f32::abs);
+    if x > y || x > z {
+        if y > z {
+            [a[1], -a[0], 0.0]
+        } else {
+            [-a[2], 0.0, a[0]]
+        }
+    } else {
+        [0.0, a[2], -a[1]]
+    }
+}
+
+/// The least a length, cone or power is taken to be (`_real_epsilon`).
+pub const SMALLEST: f32 = 1e-6;
+
+/// Tool's postprocess takes bounds all under this as unset.
+pub const UNSET: f32 = 0.0001;
+
+/// `rotate_vector_about_axis`: `vector` turned about the unit `axis` by the
+/// angle whose sine and cosine are given (Rodrigues), summed as
+/// `v·cos + (axis × v)·sin + axis·(axis·v)(1 − cos)`. Halo 2 and Halo 3's
+/// cloth, winds and leaves.
+pub fn rotate_about(
+    vector: [f32; 3],
+    axis: [f32; 3],
+    sine: f32,
+    cosine: f32,
+) -> [f32; 3] {
+    let along = dot(axis, vector) * (1.0 - cosine);
+    let across = cross(axis, vector);
+    std::array::from_fn(|at| vector[at] * cosine + across[at] * sine + axis[at] * along)
+}
+
+/// [`rotate_about`] with the terms summed axis first, as Reach's antennas
+/// have it (`sub_421A90`): `axis·(axis·v)(1 − cos) + v·cos + (axis × v)·sin`.
+pub fn rotate_about_axis_first(
+    vector: [f32; 3],
+    axis: [f32; 3],
+    sine: f32,
+    cosine: f32,
+) -> [f32; 3] {
+    let along = dot(vector, axis) * (1.0 - cosine);
+    let across = cross(axis, vector);
+    std::array::from_fn(|i| axis[i] * along + vector[i] * cosine + across[i] * sine)
+}
+
+/// [`rotate_about`] with `1 − cos` applied last, after `axis·(axis·v)`, as
+/// Halo CE's effects have it.
+pub fn rotate_about_scaled_last(
+    vector: [f32; 3],
+    axis: [f32; 3],
+    sine: f32,
+    cosine: f32,
+) -> [f32; 3] {
+    let along = dot(axis, vector);
+    let across = cross(axis, vector);
+    std::array::from_fn(|at| {
+        vector[at] * cosine + across[at] * sine + axis[at] * along * (1.0 - cosine)
+    })
+}
+
+/// The axes of no turn, as rows.
+pub const IDENTITY3: [[f32; 3]; 3] =
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// `vector` in the basis `axes`: `axes[0]·x + axes[1]·y + axes[2]·z`, summed
+/// left to right.
+pub fn basis_apply(axes: &[[f32; 3]; 3], [x, y, z]: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| axes[0][axis] * x + axes[1][axis] * y + axes[2][axis] * z)
+}
+
+//================================================================================
+// Bounds, spheres and planes
+//================================================================================
+
+
+/// An axis-aligned box.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Aabb {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl Aabb {
+    /// A box holding nothing: the identity of [`Aabb::union`].
+    pub const EMPTY: Aabb = Aabb { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] };
+
+    /// Whether the box holds no point.
+    pub fn is_empty(&self) -> bool {
+        (0..3).any(|i| self.min[i] > self.max[i])
+    }
+
+    /// The box around `points`; [`Aabb::EMPTY`] for none.
+    pub fn from_points(points: impl IntoIterator<Item = [f32; 3]>) -> Aabb {
+        points.into_iter().fold(Aabb::EMPTY, Aabb::with_point)
+    }
+
+    /// The box grown to hold `p`.
+    pub fn with_point(self, p: [f32; 3]) -> Aabb {
+        Aabb {
+            min: std::array::from_fn(|i| self.min[i].min(p[i])),
+            max: std::array::from_fn(|i| self.max[i].max(p[i])),
+        }
+    }
+
+    /// The box around both.
+    pub fn union(self, other: Aabb) -> Aabb {
+        Aabb {
+            min: std::array::from_fn(|i| self.min[i].min(other.min[i])),
+            max: std::array::from_fn(|i| self.max[i].max(other.max[i])),
+        }
+    }
+
+    pub fn center(&self) -> [f32; 3] {
+        std::array::from_fn(|i| (self.min[i] + self.max[i]) * 0.5)
+    }
+
+    /// Half the diagonal: the radius of the sphere about the centre that
+    /// holds the box.
+    pub fn radius(&self) -> f32 {
+        if self.is_empty() { 0.0 } else { length(minus(self.max, self.min)) * 0.5 }
+    }
+
+    /// The box around this box's eight corners placed by `m`.
+    pub fn transformed(&self, m: &[f32; 12]) -> Aabb {
+        if self.is_empty() {
+            return *self;
+        }
+        Aabb::from_points((0..8).map(|corner| {
+            let p = std::array::from_fn(|i| if corner & (1 << i) != 0 { self.max[i] } else { self.min[i] });
+            transform_point(m, p)
+        }))
+    }
+
+    /// The sphere about the centre that holds the box.
+    pub fn sphere(&self) -> BoundingSphere {
+        BoundingSphere { center: self.center(), radius: self.radius() }
+    }
+}
+
+/// A bounding sphere.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BoundingSphere {
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
+impl BoundingSphere {
+    /// The sphere placed by `m`: its centre moved, its radius grown by `m`'s
+    /// longest axis.
+    pub fn transformed(&self, m: &[f32; 12]) -> BoundingSphere {
+        BoundingSphere { center: transform_point(m, self.center), radius: self.radius * max_axis_scale(m) }
+    }
+}
+
+/// A plane as the engine stores it (`real_plane3d`): a unit normal and `d`,
+/// a point's distance being `n·p − d`. Culling planes face out of the volume
+/// they bound, so a positive distance is outside.
+pub type Plane = [f32; 4];
+
+/// `p`'s signed distance from `plane`.
+pub fn plane_distance(plane: &Plane, p: [f32; 3]) -> f32 {
+    plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] - plane[3]
+}
+
+/// Where a sphere is against a convex volume of outward planes, as
+/// `visibility_volume_test_sphere` answers (5-h3-visibility-sapien §A4):
+/// outside if some plane's distance exceeds the radius, fully inside if
+/// every distance is below minus the radius.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SphereTest {
+    Outside,
+    Partial,
+    Inside,
+}
+
+/// [`SphereTest`] of `sphere` against the volume bounded by `planes`.
+pub fn sphere_test(planes: &[Plane], sphere: &BoundingSphere) -> SphereTest {
+    let mut inside = true;
+    for plane in planes {
+        let d = plane_distance(plane, sphere.center);
+        if d > sphere.radius {
+            return SphereTest::Outside;
+        }
+        if d >= -sphere.radius {
+            inside = false;
+        }
+    }
+    if inside { SphereTest::Inside } else { SphereTest::Partial }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn half_to_f32_known_values() {
-        assert!((half_to_f32(0x3C00) - 1.0).abs() < 1e-6);
-        assert!((half_to_f32(0xBC00) + 1.0).abs() < 1e-6);
-        assert_eq!(half_to_f32(0x0000), 0.0);
-    }
-
-    /// Every subnormal half, against the closed form `mantissa * 2^-24`.
-    ///
-    /// The old exponent accumulator was unsigned and counted downwards, so any
-    /// half needing two or more normalizing shifts — 0x01FF and below, three
-    /// quarters of the subnormal range — overflowed `e + 127` and panicked
-    /// under `debug-assertions`. Reading a Halo 4 monolithic build's render
-    /// geometry hit it; release builds wrapped back to the right answer, which
-    /// is exactly why it survived. Exhaustive because the range is 1023 values
-    /// wide and the failure was a function of the shift count, not of any one
-    /// value.
-    #[test]
-    fn every_subnormal_half_converts() {
-        let scale = 2f32.powi(-24);
-        for mant in 1..=0x3FFu16 {
-            let expected = mant as f32 * scale;
-            assert_eq!(half_to_f32(mant), expected, "half 0x{mant:04X}");
-            assert_eq!(
-                half_to_f32(mant | 0x8000),
-                -expected,
-                "negative half 0x{mant:04X}"
-            );
-        }
-        // The extremes: ten shifts (the deepest, and the first to panic) and
-        // one shift (the largest subnormal, which always worked).
-        assert_eq!(half_to_f32(0x0001), scale);
-        assert_eq!(half_to_f32(0x03FF), 1023.0 * scale);
-    }
-
-    #[test]
-    fn matrix4_loc_rot_scale_round_trips() {
-        let t = RealPoint3d { x: 1.5, y: -2.0, z: 0.25 };
-        let q = (RealQuaternion { i: 0.1, j: 0.3, k: -0.2, w: 0.9 }).normalized();
-        let s = 1.7_f32;
-        let (dt, dq, ds) = Matrix4::from_loc_rot_scale(t, q, s).decompose();
-        assert!((dt.x - t.x).abs() < 1e-4 && (dt.y - t.y).abs() < 1e-4 && (dt.z - t.z).abs() < 1e-4);
-        assert!((ds - s).abs() < 1e-4, "scale {ds} vs {s}");
-        // Quaternion equal up to sign.
-        let dot = dq.i * q.i + dq.j * q.j + dq.k * q.k + dq.w * q.w;
-        assert!((dot.abs() - 1.0).abs() < 1e-4, "quat dot {dot}");
-    }
-
-    #[test]
-    fn matrix4_inverse_is_identity() {
-        let t = RealPoint3d { x: 3.0, y: 1.0, z: -4.0 };
-        let q = (RealQuaternion { i: 0.2, j: -0.4, k: 0.1, w: 0.8 }).normalized();
-        let m = Matrix4::from_loc_rot_scale(t, q, 2.0);
-        let id = m * m.inverse();
-        // Matrix coordinates: `r == c` is the point of the check.
-        #[allow(clippy::needless_range_loop)]
-        for r in 0..4 {
-            for c in 0..4 {
-                let want = if r == c { 1.0 } else { 0.0 };
-                assert!((id.m[r][c] - want).abs() < 1e-4, "[{r}][{c}]={}", id.m[r][c]);
-            }
-        }
-    }
-
-    /// The matrix's rotation is the quaternion's own 3×3, bit for bit, and
-    /// `transform_point`/`transform_dir` apply it the way `rotate_point` does
-    /// (plus the translation for a point). One quaternion-to-matrix, used
-    /// everywhere.
-    #[test]
-    fn matrix4_rotation_is_the_quaternions_basis() {
-        let t = RealPoint3d { x: 3.0, y: 1.0, z: -4.0 };
-        let q = (RealQuaternion { i: 0.2, j: -0.4, k: 0.1, w: 0.8 }).normalized();
-        let m = Matrix4::from_loc_rot_scale(t, q, 1.0);
-        // `from_loc_rot_scale` normalizes its quaternion, which can move an
-        // already-unit one by an ulp; compare against that one.
-        let q = q.normalized();
-        let c = q.to_basis_columns();
-        for (col, column) in c.iter().enumerate() {
-            for (row, value) in column.iter().enumerate() {
-                assert_eq!(m.m[row][col].to_bits(), value.to_bits(), "[{row}][{col}]");
-            }
-        }
-        let p = RealPoint3d { x: 0.5, y: -1.25, z: 2.0 };
-        let r = q.rotate_point(p);
-        assert_eq!(m.transform_dir(p.to_array()), r.to_array());
-        assert_eq!(m.transform_point(p.to_array()), [r.x + t.x, r.y + t.y, r.z + t.z]);
-    }
-
-    /// `decompose` extracts the rotation with `from_basis_columns` and
-    /// normalizes it: the same quaternion, up to sign.
-    #[test]
-    fn matrix4_decompose_uses_the_basis_extraction() {
-        let q = (RealQuaternion { i: -0.6, j: 0.1, k: 0.3, w: 0.2 }).normalized();
-        let m = Matrix4::from_loc_rot_scale(RealPoint3d::default(), q, 1.0);
-        let (_, dq, _) = m.decompose();
-        let c = q.to_basis_columns();
-        let col = |c: [f32; 3]| RealVector3d { i: c[0], j: c[1], k: c[2] };
-        let direct = RealQuaternion::from_basis_columns(col(c[0]), col(c[1]), col(c[2])).normalized();
-        assert!(quat_approx_eq(dq, direct), "{dq:?} vs {direct:?}");
-        assert!((dq.dot(q).abs() - 1.0).abs() < 1e-5, "{dq:?} vs {q:?}");
-    }
+    use crate::math::*;
 
     fn approx_eq(a: f32, b: f32) -> bool { (a - b).abs() < 1e-5 }
     fn vec3_approx_eq(a: RealVector3d, b: RealVector3d) -> bool {
@@ -1028,6 +783,7 @@ mod tests {
     fn quat_approx_eq(a: RealQuaternion, b: RealQuaternion) -> bool {
         approx_eq(a.i, b.i) && approx_eq(a.j, b.j) && approx_eq(a.k, b.k) && approx_eq(a.w, b.w)
     }
+
 
     // --- vectors --------------------------------------------------------
 
@@ -1220,87 +976,132 @@ mod tests {
         assert_eq!(RealPlane3d::triple_intersection(p1, p2, p3), None);
     }
 
-    // --- bounds ---------------------------------------------------------
+    // --- arrays ---------------------------------------------------------
 
-    #[test]
-    fn bounds_contains_endpoints() {
-        let b = Bounds { lower: 1.0_f32, upper: 5.0 };
-        assert!(b.contains(1.0));
-        assert!(b.contains(3.0));
-        assert!(b.contains(5.0));
-        assert!(!b.contains(0.999));
-        assert!(!b.contains(5.001));
+
+    fn bits(a: [f32; 3]) -> [u32; 3] {
+        a.map(f32::to_bits)
     }
 
-    #[test]
-    fn bounds_range_is_upper_minus_lower() {
-        assert_eq!(Bounds { lower: 1.0_f32, upper: 5.0 }.range(), 4.0);
+    fn bits_of(a: Option<[f32; 3]>) -> Option<[u32; 3]> {
+        a.map(bits)
     }
-}
 
-/// IEEE 754 binary16 → binary32, exactly: zero, subnormals, infinity, and
-/// NaN with its payload kept. Built from the bits rather than through `powi`,
-/// which the bitmap and texture decoders each used to spell out their own way —
-/// `half::f16::to_f32` gives the same value for every one of the 65,536
-/// inputs, but quiets NaNs, and geometry read from a tag may be written back.
-pub fn half_to_f32(h: u16) -> f32 {
-    let sign = (h as u32 & 0x8000) << 16;
-    let exp = (h as u32 >> 10) & 0x1F;
-    let mant = h as u32 & 0x3FF;
-    let bits = match exp {
-        0 => {
-            if mant == 0 { sign }
-            else {
-                // Subnormal: shift the mantissa up until it is normalized, and
-                // let the exponent walk DOWN with it — one step per leading
-                // zero, so it goes negative for all but the largest subnormals.
-                //
-                // Signed because it is signed: as a `u32` this counted down
-                // through `wrapping_sub`, and `e + 127` then overflowed for any
-                // half needing two or more shifts. Release builds wrapped
-                // straight back to the intended value and never noticed;
-                // overflow-checked (dev/test) builds panicked. Reading a Halo 4
-                // monolithic build's render geometry is what found it.
-                let mut m = mant;
-                let mut e = 1i32;
-                while (m & 0x400) == 0 { m <<= 1; e -= 1; }
-                sign | (((e + 127 - 15) as u32) << 23) | ((m & 0x3FF) << 13)
-            }
+    const ZERO: [f32; 3] = [0.0; 3];
+    const TINY: [f32; 3] = [1e-7, 0.0, 0.0];
+    const NAN: [f32; 3] = [f32::NAN, 0.0, 0.0];
+    /// Between 1e-6 and 1e-4: some rules divide it, some leave it.
+    const SHORT: [f32; 3] = [1e-5, 0.0, 0.0];
+    const LONG: [f32; 3] = [3.0, 4.0, 12.0];
+
+    /// Halo 2's `perpendicular3d` (`sub_41E220`): up gives +y, which the
+    /// decorators' decal and aligned-model frames start from.
+    #[test]
+    fn rotations_that_look_alike_disagree() {
+        // A quarter turn about a unit axis lands square to it either way.
+        let axis = [0.0, 0.0, 1.0];
+        for rotate in [rotate_about, rotate_about_axis_first, rotate_about_scaled_last] {
+            let turned = rotate([1.0, 0.0, 0.0], axis, 1.0, 0.0);
+            assert!((turned[1] - 1.0).abs() < 1e-6 && turned[0].abs() < 1e-6);
         }
-        0x1F => sign | 0x7F800000 | (mant << 13),
-        _    => sign | ((exp + 127 - 15) << 23) | (mant << 13),
-    };
-    f32::from_bits(bits)
-}
-
-/// Clamp a linear float channel to `[0, 1]` and scale to 8 bits, NaN to 0.
-///
-/// HDR formats have no single correct 8-bit answer; the classic bitmap
-/// decoders and the Campaign Evolved texture decoder share this one so the
-/// two viewers agree.
-pub fn clamp_unit_to_u8(value: f32) -> u8 {
-    let clamped = if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) };
-    (clamped * 255.0 + 0.5) as u8
-}
-
-/// `[f64; 3]` vector arithmetic for the importers' exact-geometry passes
-/// (convex hulls, collision BSP planes), which work in double precision.
-pub mod v3 {
-    pub type V3 = [f64; 3];
-
-    pub fn sub(a: V3, b: V3) -> V3 {
-        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+        // The three orders round differently somewhere, which is why they are kept.
+        let mut seed = 1u32;
+        let mut draw = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); // the games' LCG step
+            (seed >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0
+        };
+        let (mut first, mut last) = (false, false);
+        for _ in 0..4096 {
+            let vector = [draw(), draw(), draw()];
+            let axis = unit_or_unchanged([draw(), draw(), draw()]);
+            let (sine, cosine) = (draw() * 3.0).sin_cos();
+            let plain = bits(rotate_about(vector, axis, sine, cosine));
+            first |= plain != bits(rotate_about_axis_first(vector, axis, sine, cosine));
+            last |= plain != bits(rotate_about_scaled_last(vector, axis, sine, cosine));
+        }
+        assert!(first && last, "axis first {first}, scaled last {last}");
     }
 
-    pub fn cross(a: V3, b: V3) -> V3 {
-        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    #[test]
+    fn perpendicular_follows_halo_2s_branches() {
+        assert_eq!(perpendicular([0.0, 0.0, 1.0]), [0.0, 1.0, -0.0]);
+        assert_eq!(perpendicular([1.0, 0.0, 0.0]), [-0.0, 0.0, 1.0]);
+        assert_eq!(perpendicular([2.0, 3.0, 1.0]), [3.0, -2.0, 0.0]);
     }
 
-    pub fn dot(a: V3, b: V3) -> f64 {
-        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    #[test]
+    fn each_unit_rule_keeps_its_bits_at_the_edges() {
+        let divided = LONG.map(|axis| axis / 13.0);
+        assert_eq!(bits(unit_or_unchanged(ZERO)), bits(ZERO));
+        assert_eq!(bits(unit_or_unchanged(TINY)), bits([1.0, 0.0, 0.0]));
+        assert_eq!(
+            bits(unit_or_unchanged(NAN)),
+            bits(NAN),
+            "a NaN length leaves it as it is"
+        );
+        assert_eq!(bits(unit_or_unchanged(LONG)), bits(divided));
+
+        assert_eq!(bits(unit_unless_under_micro(TINY)), bits(TINY));
+        assert!(
+            unit_unless_under_micro(NAN)[1].is_nan(),
+            "a NaN length divides, NaN everywhere"
+        );
+        assert_eq!(bits(unit_unless_under_micro(SHORT)), bits([1.0, 0.0, 0.0]));
+
+        assert_eq!(bits(unit_by_reciprocal(SHORT)), bits(SHORT));
+        assert_eq!(
+            bits(unit_by_reciprocal(LONG)),
+            bits(scaled(LONG, 1.0 / 13.0))
+        );
+
+        assert_eq!(checked_unit(SHORT), None);
+        assert_eq!(bits_of(checked_unit(LONG)), Some(bits(divided)));
+        assert_eq!(checked_unit(NAN), None);
+
+        assert_eq!(nonzero_unit(ZERO), None);
+        assert_eq!(bits_of(nonzero_unit(TINY)), Some(bits([1.0, 0.0, 0.0])));
+
+        assert_eq!(bits(clamped_unit(ZERO)), bits(ZERO));
+        assert_eq!(bits(clamped_unit(TINY)), bits([1e-7 / 1e-6, 0.0, 0.0]));
+        // NaN max 1e-6 is 1e-6: the NaN axis stays NaN and the rest divide.
+        let clamped = clamped_unit(NAN);
+        assert!(clamped[0].is_nan());
+        assert_eq!([clamped[1].to_bits(), clamped[2].to_bits()], [0, 0]);
+
+        assert_eq!(bits(unit_or_up(SHORT)), bits([0.0, 0.0, 1.0]));
+        assert_eq!(bits(unit_or_up(LONG)), bits(divided));
     }
 
-    pub fn norm(a: V3) -> f64 {
-        dot(a, a).sqrt()
+    /// Rules that look alike give different bits, which is why they are kept.
+    #[test]
+    fn rules_that_look_alike_disagree() {
+        assert_ne!(
+            bits(unit_or_unchanged(SHORT)),
+            bits(unit_by_reciprocal(SHORT))
+        );
+        assert_ne!(
+            bits(unit_or_unchanged(TINY)),
+            bits(unit_unless_under_micro(TINY))
+        );
+        assert_ne!(bits(clamped_unit(TINY)), bits(unit_or_unchanged(TINY)));
+        assert_ne!(bits(unit_or_up(SHORT)), bits(unit_or_unchanged(SHORT)));
+        // Dividing and multiplying by the reciprocal part in the last bit.
+        let skew = [0.1, 0.7, 0.3];
+        assert_ne!(
+            bits(unit_or_unchanged(skew)),
+            bits(unit_by_reciprocal(skew))
+        );
+    }
+
+    #[test]
+    fn a_square_vector_comes_from_the_two_largest_parts() {
+        assert_eq!(perpendicular([0.0, 0.0, -1.0]), [0.0, -1.0, -0.0]);
+        assert_eq!(perpendicular([1.0, 0.0, 0.0]), [-0.0, 0.0, 1.0]);
+        assert_eq!(perpendicular([0.6, 0.8, 0.0]), [0.8, -0.6, 0.0]);
+        for a in [[0.3, -0.5, 0.8], [-0.9, 0.1, 0.2], [0.0, 1.0, 0.0]] {
+            let b = perpendicular(a);
+            assert!(dot(a, b).abs() < 1e-6);
+            assert!(dot(b, b) > 0.0);
+        }
     }
 }

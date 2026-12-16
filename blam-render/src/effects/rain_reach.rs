@@ -59,7 +59,7 @@ use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use crate::rasterizer::rasterizer_states::ShaderId;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -74,8 +74,8 @@ use crate::render_methods::render_method_submit::VertexKind;
 use blam_sim::effects::particles::ParticleCorner;
 use blam_sim::effects::particles::SpriteShader;
 use blam_tags::bitmap::SamplerKind;
-use blam_sim::math::real_math::cross;
-use blam_sim::math::real_math::length;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::length;
 
 /// What the layer never draws, whatever the rain (module doc).
 pub const NOT_DRAWN: &str = "rain: splashes and ripples (from earlier frames' depth and normals), the rain sheet (absent from MCC's frame), light volumes and wetness are not drawn";

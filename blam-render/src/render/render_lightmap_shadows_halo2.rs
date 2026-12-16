@@ -524,7 +524,7 @@ impl MaterialPasses for H2ShadowApplyMaterial {
             return Vec::new();
         }
         // A moving instance (a turning gear) where it is this frame.
-        let transform = draw.scene.placed(draw.instance).unwrap_or(blam_sim::math::bounds::IDENTITY_TRANSFORM);
+        let transform = draw.scene.placed(draw.instance).unwrap_or(blam_tags::math::matrix_math::IDENTITY_TRANSFORM);
         self.block_for(&transform, self.shared.caster_of(draw.instance))
     }
 
@@ -568,7 +568,7 @@ pub fn shadow_mesh_over(source: &MeshDesc, ranges: &[(u32, u32)], material: Mate
 }
 
 /// Whether the world box `bounds` (placed) meets the shadow's box.
-pub fn box_meets(light: &Halo2LightmapShadow, bounds: &blam_sim::math::bounds::Aabb) -> bool {
+pub fn box_meets(light: &Halo2LightmapShadow, bounds: &blam_tags::math::real_math::Aabb) -> bool {
     if bounds.is_empty() {
         return false;
     }
@@ -703,7 +703,7 @@ mod tests {
         assert_eq!(s.depth_compare.function(), wgpu::CompareFunction::Equal);
         assert!(!s.depth_write);
         // No caster: alpha 0 in c1.
-        let bytes = material.block_for(&blam_sim::math::bounds::IDENTITY_TRANSFORM, None);
+        let bytes = material.block_for(&blam_tags::math::matrix_math::IDENTITY_TRANSFORM, None);
         let c1 = block.members.iter().find(|m| m.name == "c1").unwrap();
         let at = c1.offset as usize - HEADER_BYTES + 12;
         assert_eq!(f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()), 0.0);
@@ -806,9 +806,9 @@ mod tests {
     #[test]
     fn meshes_and_boxes() {
         let light = Halo2LightmapShadow::new([0.0; 3], 0.5, 0.5, [0.0, 0.0, -1.0]).unwrap();
-        let floor = blam_sim::math::bounds::Aabb { min: [-2.0, -2.0, -0.6], max: [2.0, 2.0, -0.4] };
+        let floor = blam_tags::math::real_math::Aabb { min: [-2.0, -2.0, -0.6], max: [2.0, 2.0, -0.4] };
         assert!(box_meets(&light, &floor));
-        let far = blam_sim::math::bounds::Aabb { min: [-2.0, -2.0, -9.0], max: [2.0, 2.0, -8.0] };
+        let far = blam_tags::math::real_math::Aabb { min: [-2.0, -2.0, -9.0], max: [2.0, 2.0, -8.0] };
         assert!(!box_meets(&light, &far), "the control: below the cutoff");
     }
 }

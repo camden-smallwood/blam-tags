@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::bitmaps::bitmap_images::{Image, decode_game_image};
-use crate::math::bounds::{normalize, transform_point, transform_vector};
-use crate::math::color_math::{RgbInterpolation, rgb_colors_interpolate};
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::matrix_math::{transform_point, transform_vector};
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate};
 use crate::math::periodic_functions_halo1::periodic_evaluate;
 use crate::objects::lights_halo1::light::light_color;
 use crate::objects::object_attachments_halo1::{Halo1Attachment, halo1_gel_basis};

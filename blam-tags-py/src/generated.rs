@@ -309,7 +309,7 @@ impl PyGameId {
 /// matrices (translation + rotation + uniform scale) per bone.
 #[pyclass(name = "Matrix4", module = "blam_tags", from_py_object, eq)]
 #[derive(Clone, Copy, PartialEq)]
-pub struct PyMatrix4(pub blam_tags::math::Matrix4);
+pub struct PyMatrix4(pub blam_tags::math::matrix_math::Matrix4);
 
 #[pymethods]
 impl PyMatrix4 {
@@ -318,17 +318,17 @@ impl PyMatrix4 {
     #[setter(m)]
     fn set_m(&mut self, value: Vec<Vec<f32>>) -> PyResult<()> { self.0.m = __seq_to_array::<_, 4>(value.into_iter().map(|v| Ok(__seq_to_array::<_, 4>(v)?)).collect::<PyResult<Vec<_>>>()?)?; Ok(()) }
     #[new]
-    fn new(m: Vec<Vec<f32>>) -> PyResult<Self> { Ok(Self(blam_tags::math::Matrix4 { m: __seq_to_array::<_, 4>(m.into_iter().map(|v| Ok(__seq_to_array::<_, 4>(v)?)).collect::<PyResult<Vec<_>>>()?)? })) }
+    fn new(m: Vec<Vec<f32>>) -> PyResult<Self> { Ok(Self(blam_tags::math::matrix_math::Matrix4 { m: __seq_to_array::<_, 4>(m.into_iter().map(|v| Ok(__seq_to_array::<_, 4>(v)?)).collect::<PyResult<Vec<_>>>()?)? })) }
     #[classattr]
     #[allow(non_snake_case)]
-    fn IDENTITY() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::Matrix4::IDENTITY))?.into_any())) }
+    fn IDENTITY() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::matrix_math::Matrix4::IDENTITY))?.into_any())) }
     /// The translation column (`m[*][3]`).
     fn translation(&self) -> Vec<f32> { self.0.translation().to_vec() }
     /// Build `T * R * S` from a translation, rotation quaternion and a
     /// **uniform** scale — Blender's `Matrix.LocRotScale(loc, rot,
     /// Vector.Fill(3, scale))`.
     #[staticmethod]
-    fn from_loc_rot_scale(t: PyRealPoint3d, q: PyRealQuaternion, s: f32) -> PyMatrix4 { PyMatrix4(blam_tags::math::Matrix4::from_loc_rot_scale(t.0, q.0, s)) }
+    fn from_loc_rot_scale(t: PyRealPoint3d, q: PyRealQuaternion, s: f32) -> PyMatrix4 { PyMatrix4(blam_tags::math::matrix_math::Matrix4::from_loc_rot_scale(t.0, q.0, s)) }
     /// Affine inverse. Assumes the bottom row is `[0,0,0,1]` (always true
     /// for products of `from_loc_rot_scale` matrices). Inverts the upper
     /// 3×3 via its adjugate and back-transforms the translation.

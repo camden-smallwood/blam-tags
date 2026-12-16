@@ -70,7 +70,7 @@ use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::DepthConvention;
 use crate::render::views::object_view::halo3_object_frame;
 use crate::rasterizer::rasterizer_states::ShaderId;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::prt_stream;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;

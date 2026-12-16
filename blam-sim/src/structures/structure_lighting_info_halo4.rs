@@ -19,7 +19,7 @@ use crate::scenario::scenario_zone_state::Level;
 use crate::objects::object_lights_halo4::H4LightFunction;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::cross;
+use blam_tags::math::real_math::cross;
 
 /// `midnight_light_type_enum_definition`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -569,7 +569,7 @@ mod tests {
 // next/games/halo4/forward_lights, the engine half): which Dynamic lights
 // draw forward, each spot's registers, reach and camera fade.
 
-use crate::math::bounds::BoundingSphere;
+use blam_tags::math::real_math::BoundingSphere;
 
 /// The angle falloff power (`MidnightLightFromDefinition` +112).
 pub const ANGLE_FALLOFF_POWER: f32 = 2.0;
@@ -727,7 +727,7 @@ pub fn h4_forward_spots<'a>(lights: impl IntoIterator<Item = &'a Halo4DynamicLig
 #[cfg(test)]
 mod forward_spot_tests {
     use super::*;
-    use crate::math::bounds::BoundingSphere;
+    use blam_tags::math::real_math::BoundingSphere;
 
     fn light(light_type: Halo4LightType, screenspace: bool, artistic: bool) -> Halo4DynamicLight {
         Halo4DynamicLight {

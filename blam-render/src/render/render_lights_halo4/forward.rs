@@ -80,9 +80,9 @@ use crate::render_methods::render_method_submit_halo4::H4LevelGlobals;
 use crate::render_methods::render_method_submit_halo4::SPOTLIGHT;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render::render_view::View;
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::SphereTest;
-use blam_sim::math::bounds::sphere_test;
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::SphereTest;
+use blam_tags::math::real_math::sphere_test;
 use crate::render::render_picking::Picked;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
@@ -395,7 +395,7 @@ mod tests {
         let globals = H4ForwardGlobals::wrap(Arc::new(Level), &spots);
         let original = Instance {
             mesh: crate::render::render_mesh::MeshId(0),
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             lighting: crate::render::render_instance::InstanceLighting::None,
             cubemap: None,
             fade: Default::default(),

@@ -55,10 +55,10 @@
 use std::collections::HashMap;
 
 use crate::render::render_scene::Scene;
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::Plane;
-use blam_sim::math::bounds::SphereTest;
-use blam_sim::math::bounds::sphere_test;
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::Plane;
+use blam_tags::math::real_math::SphereTest;
+use blam_tags::math::real_math::sphere_test;
 use crate::render::render_instance::DrawableTags;
 use blam_sim::render::render_view::View;
 
@@ -243,8 +243,8 @@ mod tests {
 
     use super::*;
     use blam_sim::camera::flying_camera::FlyingCamera;
-    use blam_sim::math::bounds::Aabb;
-    use blam_sim::math::bounds::translation;
+    use blam_tags::math::real_math::Aabb;
+    use blam_tags::math::matrix_math::translation;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use crate::render::render_instance::Instance;
     use crate::render::render_instance::InstanceLighting;
@@ -916,7 +916,7 @@ mod tests_level {
 
     /// A unit box mesh (sphere radius √3).
     fn unit_mesh() -> crate::render::render_mesh::MeshEntry {
-        use blam_sim::math::bounds::Aabb;
+        use blam_tags::math::real_math::Aabb;
         use crate::render::render_mesh::MeshDesc;
         use crate::render::render_mesh::MeshEntry;
         use crate::render::render_mesh::VertexLayout;
@@ -938,7 +938,7 @@ mod tests_level {
         use crate::render::render_mesh::MeshId;
         Instance {
             mesh: MeshId(0),
-            transform: blam_sim::math::bounds::translation(at),
+            transform: blam_tags::math::matrix_math::translation(at),
             lighting: InstanceLighting::None,
             cubemap: None,
             fade: FadeRange::default(),
@@ -1022,7 +1022,7 @@ mod tests_level {
     /// the object nowhere.
     #[test]
     fn halo2_locates_an_object_from_its_position_when_its_centre_is_outside() {
-        use blam_sim::math::bounds::Aabb;
+        use blam_tags::math::real_math::Aabb;
         use crate::render::render_mesh::MeshDesc;
         use crate::render::render_mesh::MeshEntry;
         use crate::render::render_instance::PickId;

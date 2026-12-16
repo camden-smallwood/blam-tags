@@ -5,8 +5,8 @@
 //! `flag_set_trailing_shape`, `flag_tesselate_region`, `flag_update_attachment`,
 //! `flag_update`, `flags_update`, `flag_render` and `flag_render_proper`.
 
-use crate::math::real_math::cross;
-use crate::math::real_math::length;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::length;
 
 use crate::render::render_view::posed_on;
 use crate::game::game_clock::SimClock;
@@ -171,7 +171,7 @@ impl RunningFlag {
                         let neighbour = self.points[nx as usize * height + ny as usize].place;
                         let mut away: [f32; 3] =
                             std::array::from_fn(|axis| place[axis] - neighbour[axis]);
-                        let distance = crate::math::real_math::length(away);
+                        let distance = blam_tags::math::real_math::length(away);
                         if distance.abs() >= 0.0001 {
                             away = away.map(|axis| axis / distance);
                         }

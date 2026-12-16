@@ -57,9 +57,9 @@ use std::fmt;
 use blam_tags::TagStruct;
 
 use crate::physics::havok_tagfile::{Object, Tagfile, TagfileError, Value};
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::minus as sub;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus as sub;
 
 /// The ray layer of the geometry sampler (`PhysicsRayCastInput(.., 16)`, X
 /// `0x82AFAD18` `geometry_test_vector`; M `0x140598040`): `decal`.

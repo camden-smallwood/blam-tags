@@ -424,7 +424,7 @@ pub fn h4_level_screen(
     use crate::effects::effects::part_frame;
     use crate::effects::effects::read_part_placement;
     use crate::objects::object_lights_reach::world_frame;
-    use crate::math::bounds::transform_point;
+    use blam_tags::math::matrix_math::transform_point;
     let group = u32::from_be_bytes(*b"sefc");
     let mut placed = Vec::new();
     let mut read: Vec<(String, Option<Arc<H4AreaScreenEffect>>)> = Vec::new();

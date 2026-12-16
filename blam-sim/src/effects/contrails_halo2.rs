@@ -37,10 +37,10 @@ use crate::objects::attachment_markers_halo2::h2_markers;
 use crate::objects::lights_halo2::attachment_value;
 use crate::objects::object_attachments::attached;
 use crate::objects::object_markers::MarkerFrame;
-use crate::math::real_math::checked_unit;
-use crate::math::real_math::cross;
-use crate::math::real_math::unit_or_up;
-use crate::math::real_math::unit_unless_under_micro;
+use blam_tags::math::real_math::checked_unit;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::unit_or_up;
+use blam_tags::math::real_math::unit_unless_under_micro;
 use crate::math::random_math::high16_over_65536;
 use crate::math::random_math::lcg_step;
 

@@ -3,9 +3,9 @@
 //! (`blam_sim::visibility::visibility_collection`).
 
 #[cfg(test)]
-use blam_sim::math::bounds::BoundingSphere;
+use blam_tags::math::real_math::BoundingSphere;
 #[cfg(any(test, feature = "test-support"))]
-use blam_sim::math::bounds::sub;
+use blam_tags::math::real_math::minus as sub;
 use crate::render::render_mesh::MeshId;
 #[cfg(any(test, feature = "test-support"))]
 use blam_sim::render::render_view::View;
@@ -329,7 +329,7 @@ mod tests {
     /// than 0.25/1.5.
     #[test]
     fn the_path_detector_finds_a_cut_and_not_a_band() {
-        use blam_sim::math::bounds::Aabb;
+        use blam_tags::math::real_math::Aabb;
         use crate::render::render_mesh::MeshDesc;
         use crate::render::render_mesh::MeshEntry;
         use crate::render::render_mesh::MeshId;
@@ -340,7 +340,7 @@ mod tests {
         scene.meshes.push(MeshEntry { desc });
         let at = |fade: FadeRange| Instance {
             mesh: MeshId(0),
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             lighting: InstanceLighting::None,
             cubemap: None,
             fade,

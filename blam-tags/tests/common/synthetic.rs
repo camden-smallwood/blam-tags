@@ -8,11 +8,7 @@
 //! Everything is derived from a counter, so a tag is the same on every run.
 
 use blam_tags::tag_files::tag_files_dx9::ClassicEngine;
-use blam_tags::math::{
-    ArgbColor, Bounds, Point2d, RealAhsvColor, RealArgbColor, RealEulerAngles2d, RealEulerAngles3d,
-    RealHsvColor, RealPlane2d, RealPlane3d, RealPoint2d, RealPoint3d, RealQuaternion,
-    RealRgbColor, RealVector2d, RealVector3d, Rectangle2d, RgbColor,
-};
+use blam_tags::math::{ArgbColor, Bounds, Point2d, RealAhsvColor, RealArgbColor, RealEulerAngles2d, RealEulerAngles3d, RealHsvColor, RealPlane2d, RealPlane3d, RealPoint2d, RealPoint3d, RealQuaternion, RealRgbColor, RealVector2d, RealVector3d, Rectangle2d, RgbColor};
 use blam_tags::{
     ApiInteropData, StringIdData, TagField, TagFieldData, TagFieldMut, TagFieldType, TagFile,
     TagReferenceData, TagStruct, TagStructMut,

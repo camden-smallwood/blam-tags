@@ -592,14 +592,14 @@ mod tests {
         let t = shadow_projection(&m, &placement);
         let rows = m.map_constants();
         let local = [0.2, -0.1, 0.3];
-        let world = blam_sim::math::bounds::transform_point(&placement, local);
-        let mapped = blam_sim::math::bounds::transform_point(&t, local);
+        let world = blam_tags::math::matrix_math::transform_point(&placement, local);
+        let mapped = blam_tags::math::matrix_math::transform_point(&t, local);
         for k in 0..2 {
             let want = rows[k][0] * world[0] + rows[k][1] * world[1] + rows[k][2] * world[2] + rows[k][3];
             assert!((mapped[k] - want).abs() < 1e-5, "{k}: {} vs {want}", mapped[k]);
         }
         // The object's origin lands at the map's centre.
-        let origin = blam_sim::math::bounds::transform_point(&t, [0.0; 3]);
+        let origin = blam_tags::math::matrix_math::transform_point(&t, [0.0; 3]);
         assert!(origin[0].abs() < 1e-6 && origin[1].abs() < 1e-6);
         // The control: the placement alone is not the projection.
         assert!((world[0] - mapped[0]).abs() > 1.0);

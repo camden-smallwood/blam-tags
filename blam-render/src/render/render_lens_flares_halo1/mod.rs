@@ -108,8 +108,8 @@ use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::PassState;
 use crate::rasterizer::SamplerState;
 use crate::rasterizer::ShaderId;
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_mesh::MeshDesc;
 use crate::render::render_mesh::MeshPart;
@@ -137,8 +137,8 @@ use crate::render::render_stages::StageKind;
 use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
-use blam_sim::math::real_math::dot;
-use blam_sim::math::real_math::minus as sub;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::minus as sub;
 
 /// The lens flare stage's entry.
 pub const LENS_FLARE: EntryName = EntryName("ce lens flare");
@@ -556,7 +556,7 @@ mod tests {
     use crate::render::render_lens_flares_halo1::*;
     use blam_sim::objects::lights_halo1::level_flare::{CeCoronaRotation, CeFlareReflection, CeOcclusionOffset};
     use blam_sim::render::render_view::{DepthConvention, look_along, reversed_infinite_projection};
-    use blam_sim::math::color_math::RgbInterpolation;
+    use blam_tags::math::color_math::RgbInterpolation;
     use blam_sim::tag_files::tag_options_halo1::PeriodicFunction;
 
     fn view(forward: [f32; 3]) -> View {

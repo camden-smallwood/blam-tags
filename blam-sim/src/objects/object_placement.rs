@@ -70,14 +70,16 @@ use blam_tags::math::RealPoint3d;
 use crate::cubemaps::cubemap::{ClusterCubemaps, ObjectCubemap, cluster_at, nearest_cluster_cubemap};
 use crate::devices::devices::{DeviceRest, device_rest};
 use crate::geometry::geometry_sampling::Sh9Light;
-use crate::math::bounds::{BoundingSphere, IDENTITY_TRANSFORM, compose, affine_inverse, frame, transform_point};
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, compose, affine_inverse, frame, transform_point};
 use crate::models::render_model_markers::skin_rows;
 use crate::objects::object_change_colors::{definition_change_colors, object_change_colors};
 use crate::objects::object_definitions::{Halo3ObjectDefinition, Halo3ObjectModel, ObjectTables, VariantChild, VariantObject, object_type_of_group};
 use crate::objects::object_functions::{DeviceRestValues, FunctionValues, halo3_rest_inputs};
 use crate::objects::object_rest_pose::stored_poses;
 use crate::render::render_objects::{ObjectFade, object_fade};
-use crate::render::render_objects_static_lighting::{Halo3ObjectLight, casts_lightmap_shadow, euler_basis};
+use crate::render::render_objects_static_lighting::{Halo3ObjectLight, casts_lightmap_shadow};
+use blam_tags::math::matrix_math::euler_basis;
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::BackendTags;
 
@@ -902,7 +904,7 @@ fn ultimate_parent(objects: &[LevelObject], index: usize) -> usize {
 /// A world sphere from a definition's bounds under `transform`.
 pub fn world_sphere(transform: &[f32; 12], definition: Option<&Halo3ObjectDefinition>) -> BoundingSphere {
     let (offset, radius) = definition.map_or(([0.0; 3], 0.0), |d| (d.bounding_offset, d.bounding_radius));
-    let scale = crate::math::bounds::max_axis_scale(transform);
+    let scale = blam_tags::math::matrix_math::max_axis_scale(transform);
     BoundingSphere { center: transform_point(transform, offset), radius: radius * scale }
 }
 

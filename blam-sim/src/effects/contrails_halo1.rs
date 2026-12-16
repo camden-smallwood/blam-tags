@@ -34,9 +34,9 @@ use crate::render::render_blend_halo1::FramebufferBlend;
 use crate::tag_files::tag_options_halo1::CeOption;
 use crate::tag_files::tag_options_halo1::FadeMode;
 use crate::tag_files::tag_fields::argb_alpha_first;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::unit_or_up;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::unit_or_up;
 use crate::physics::point_physics::PointPhysics;
 
 /// A generous bound; the game's is a shared pool.

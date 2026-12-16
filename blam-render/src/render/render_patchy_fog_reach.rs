@@ -80,10 +80,10 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
-use blam_sim::math::bounds::cross;
-use blam_sim::math::bounds::dot;
-use blam_sim::math::bounds::normalize;
-use blam_sim::math::bounds::sub;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::real_math::minus as sub;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
@@ -840,7 +840,7 @@ impl ReachPatchyFog {
         scene.meshes.push(MeshEntry { desc: mesh });
         scene.instances.push(Instance {
             mesh: MeshId((scene.meshes.len() - 1) as u32),
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             lighting: InstanceLighting::None,
             cubemap: None,
             fade: FadeRange::default(),
@@ -1233,7 +1233,7 @@ mod tests {
             scene.meshes.push(MeshEntry { desc: mesh });
             scene.instances.push(Instance {
                 mesh: MeshId(0),
-                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                 lighting: InstanceLighting::None,
                 cubemap: None,
                 fade: FadeRange::default(),

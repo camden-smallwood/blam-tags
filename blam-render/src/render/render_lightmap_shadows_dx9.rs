@@ -72,7 +72,7 @@ pub fn dx9_shadow_passes() -> [(Dx9Layer, Dx9DrawPass); 2] {
 // borrow.
 
 use blam_sim::models::models::LoadedRenderModel;
-use blam_sim::math::real_math::cross;
+use blam_tags::math::real_math::cross;
 use blam_sim::render::render_lights_dx9::DEFAULT_LIGHTS;
 use blam_sim::render::render_lights_dx9::light_direction;
 use crate::render::render::ModelGpuFrame;

@@ -74,7 +74,8 @@
 
 use super::MeshVertexType;
 use crate::typed_enums::SchemaEnum;
-use crate::math::{half_to_f32, RealVector3d};
+use crate::math::floating_point_tools::half_to_f32;
+use crate::math::RealVector3d;
 
 /// Decoded author-format vertex. Layout matches the fields the JMS
 /// exporter reads from `raw_vertex_block` (`crate::jms::read_vertex`).

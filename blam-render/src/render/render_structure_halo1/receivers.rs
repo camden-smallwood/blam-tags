@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use crate::render::render_structure_halo1::STRUCTURE_STRIDE;
 use crate::render::render_structure_halo1::structure_layout;
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render::render_instance::DrawableTags;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::Instance;

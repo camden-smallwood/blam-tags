@@ -3,7 +3,7 @@
 //! ([`render_objects`](super::render_objects)).
 
 use super::render_objects::ObjectFade;
-use crate::math::bounds::BoundingSphere;
+use blam_tags::math::real_math::BoundingSphere;
 
 /// A Reach model's `(begin fade distance, disappear distance)` as
 /// `model_postprocess_lod` (X `0x831EA968`) leaves them, `radius` the

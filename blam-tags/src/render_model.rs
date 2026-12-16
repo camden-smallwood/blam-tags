@@ -31,9 +31,7 @@ use crate::geometry::{
     h2_part_triangles, read_compression_bounds, read_mesh_indices, read_mesh_strip_indices, strip_to_list,
     strip_to_list_u32, CompressionBounds,
 };
-use crate::math::{
-    RealOrientation, RealPlane3d, RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d,
-};
+use crate::math::{RealOrientation, RealPlane3d, RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
 use crate::typed_enums::{Enum, Flags};
 
 //================================================================================

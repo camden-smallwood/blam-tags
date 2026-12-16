@@ -19,7 +19,8 @@ use std::collections::HashMap;
 use crate::iostore::asset::skeletal_mesh::SkelBone;
 use crate::iostore::object::unversioned::MeshTransform;
 use crate::jms::{UeMeshPart, UeStaticPart, UeWorldPart, ue_bind_world};
-use crate::math::{Matrix4, RealPoint3d, RealQuaternion, RealVector3d};
+use crate::math::matrix_math::Matrix4;
+use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 /// Unreal centimetres to JMS units: a JMS unit is 1/100 of a world unit, and a
 /// world unit is ten feet (304.8 cm).

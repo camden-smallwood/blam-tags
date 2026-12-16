@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use crate::physics::collisions::LeafLocator as _;
 use blam_tags::math::RealPoint3d;
-use crate::math::bounds::affine_inverse;
-use crate::math::bounds::normalize;
-use crate::math::bounds::transform_point;
-use crate::math::bounds::transform_vector;
+use blam_tags::math::matrix_math::affine_inverse;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::matrix_math::transform_point;
+use blam_tags::math::matrix_math::transform_vector;
 
 /// A level's structure and instanced geometry as a set's colliders meet it
 /// (FX-AUDIT): `update_particles_collider` (halo3.dll 0x180270AF8) casts
@@ -139,7 +139,7 @@ impl crate::effects::particles::ParticleSurface for LevelSurface {
         };
         let fraction = |point: [f32; 3]| {
             let d: [f32; 3] = std::array::from_fn(|k| point[k] - from[k]);
-            crate::math::real_math::dot(d, d)
+            blam_tags::math::real_math::dot(d, d)
         };
         match level {
             Some((l, water)) if fraction(l.point) <= fraction(object.point) => Some((l, water)),
@@ -171,7 +171,7 @@ impl crate::effects::particles::ParticleSurface for LevelSurface {
             let water = h2.test_vector(&self.collision, self.active, start, along);
             let fraction = |point: [f32; 3]| {
                 let d: [f32; 3] = std::array::from_fn(|k| point[k] - from[k]);
-                crate::math::real_math::dot(d, d)
+                blam_tags::math::real_math::dot(d, d)
             };
             let water = water.map(|(point, normal)| crate::effects::particles::SurfaceHit {
                 point: transform_point(&self.from_world, point),

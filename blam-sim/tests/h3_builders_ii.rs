@@ -22,9 +22,7 @@ use blam_sim::geometry::geometry_sampling::{LevelSampling, SamplingOptions, Test
 use blam_sim::objects::object_placement::{CreationOptions, ObjectType};
 use blam_sim::physics::collision_bsp::CollisionTestFlags;
 use blam_sim::physics::collisions::LeafLocator;
-use blam_sim::render::render_objects_static_lighting::{
-    LightingSource, ObjectLightingOptions, object_light_rays, object_lighting_inputs_load, object_lighting_traced, placement_bounding_sphere, stored_object_probe,
-};
+use blam_sim::render::render_objects_static_lighting::{LightingSource, ObjectLightingOptions, object_light_rays, object_lighting_inputs_load, object_lighting_traced, placement_bounding_sphere, stored_object_probe};
 use blam_sim::scenario::scenario_zone_state::{Level, level_load};
 use blam_sim::structures::structure_runtime_decals::{
     RuntimeDecal, decal_meshes, runtime_decal_inputs_load, runtime_decal_test_point, runtime_decals, structure_bsp_build_runtime_decals,

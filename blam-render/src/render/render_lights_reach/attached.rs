@@ -17,8 +17,8 @@
 
 use crate::render::render_lights_reach::ReachScreenLight;
 use crate::render::render_objects::Halo3LevelObjects;
-use blam_sim::math::bounds::cross;
-use blam_sim::math::bounds::normalize;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
 use blam_sim::objects::object_lights_reach::{AttachedLit, AttachedLightCounts, ReachLightMethod, ReachLitLight, cheap_exposure_ratio};
 use blam_tags::tag_file_backends::TagSource;
 

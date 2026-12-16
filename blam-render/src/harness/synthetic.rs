@@ -35,7 +35,7 @@ use crate::rasterizer::rasterizer_states::ShaderStageDesc;
 #[cfg(test)]
 use crate::rasterizer::rasterizer_states::VertexBufferDesc;
 #[cfg(test)]
-use blam_tags::math::half_to_f32;
+use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::rasterizer::rasterizer_readback::read_back;
 #[cfg(test)]
 use crate::rasterizer::rasterizer_readback::read_back_depth;

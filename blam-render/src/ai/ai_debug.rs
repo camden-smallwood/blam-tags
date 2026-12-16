@@ -51,9 +51,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use blam_sim::math::real_math::minus as sub;
-use blam_sim::math::real_math::plus as add;
-use blam_sim::math::real_math::scaled as scale;
+use blam_tags::math::real_math::minus as sub;
+use blam_tags::math::real_math::plus as add;
+use blam_tags::math::real_math::scaled as scale;
 use blam_sim::scenario::scenario::PlacementSource;
 use blam_sim::scenario::scenario_ai_shapes::{AiHint, AiShapes, AreaKind, HintKind, HintShape, block_elements, patrol_paths, text_of};
 use blam_sim::scenario::scenario_subjects::{

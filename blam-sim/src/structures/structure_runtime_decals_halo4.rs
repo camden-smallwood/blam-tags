@@ -119,7 +119,7 @@ use crate::scenario::scenario::ScenarioDecal;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::minus as sub;
+use blam_tags::math::real_math::minus as sub;
 
 /// `CreateFromScenario`'s limit on a level's static decals.
 pub const MAXIMUM_STATIC_DECALS: usize = 2048;

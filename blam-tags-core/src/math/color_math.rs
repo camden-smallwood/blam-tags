@@ -1,5 +1,15 @@
-//! Colour maths the engines share: `rgb_colors_interpolate` and its HSV
-//! conversions.
+//! Colour maths (Ares `math/color_math`): `rgb_colors_interpolate` and its
+//! HSV conversions, and a channel to a byte.
+
+/// Clamp a linear float channel to `[0, 1]` and scale to 8 bits, NaN to 0.
+///
+/// HDR formats have no single correct 8-bit answer; the classic bitmap
+/// decoders and the Campaign Evolved texture decoder share this one so the
+/// two viewers agree.
+pub fn clamp_unit_to_u8(value: f32) -> u8 {
+    let clamped = if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) };
+    (clamped * 255.0 + 0.5) as u8
+}
 
 pub fn rgb_to_hsv([red, green, blue]: [f32; 3]) -> [f32; 3] {
     let high = red.max(green).max(blue);
@@ -82,7 +92,7 @@ pub fn rgb_colors_interpolate(
 
 #[cfg(test)]
 mod tests {
-    use crate::math::color_math::*;
+    use super::*;
 
     #[test]
     fn ce_colors_blend_the_short_way_round_the_hue() {

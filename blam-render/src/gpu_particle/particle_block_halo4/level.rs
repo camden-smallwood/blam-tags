@@ -82,7 +82,7 @@ use crate::render::views::render_player_view::LevelSource;
 use crate::render_methods::render_method_submit_halo4::H4LevelGlobals;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 #[cfg(test)]
-use blam_sim::math::bounds::cross;
+use blam_tags::math::real_math::cross;
 use crate::render::render_scene::Scene;
 #[cfg(test)]
 use crate::render::render_visibility::VisibleSet;
@@ -577,10 +577,10 @@ mod tests {
     #[test]
     fn valhalla_launch_pad_streams_stand_where_the_game_puts_them() {
         use blam_sim::render::render_view::ViewFrame;
-        use blam_sim::math::bounds::normalize;
-        use blam_sim::math::bounds::transform_point;
-        use blam_sim::math::bounds::transform_vector;
-        use blam_sim::render::render_objects_static_lighting::euler_basis;
+        use blam_tags::math::real_math::unit_or_unchanged as normalize;
+        use blam_tags::math::matrix_math::transform_point;
+        use blam_tags::math::matrix_math::transform_vector;
+        use blam_tags::math::matrix_math::euler_basis;
         use blam_tags::math::RealEulerAngles3d;
         // The most a stream drifts from its flag by the still: H4's
         // `particle_update` (the source in `particle_update.material_shader`)
@@ -646,7 +646,7 @@ mod tests {
     /// over 40), read from `eye`.
     fn stream_offsets(set: &mut ParticleSet, pad: [f32; 3], eye: [f32; 3]) -> Vec<f32> {
         use blam_sim::render::render_view::ViewFrame;
-        use blam_sim::math::bounds::transform_point;
+        use blam_tags::math::matrix_math::transform_point;
         let probe = ViewFrame { eye, forward: [-0.6, -0.6, -0.5], right: [0.707, -0.707, 0.0], up: [0.0, 0.0, 1.0] };
         let transform = set.transform;
         let streams: Vec<usize> = (0..set.len()).filter(|&k| set.system(k).far_fade == [25.0, 40.0]).collect();
@@ -1238,9 +1238,9 @@ mod tests {
                         if let Some(particle) = emitter.particles.first() {
                             let p = particle.position;
                             let local: [f32; 3] = std::array::from_fn(|a| o[a] + f[a] * p[0] + l[a] * p[1] + u[a] * p[2]);
-                            let world = blam_sim::math::bounds::transform_point(&transform, local);
+                            let world = blam_tags::math::matrix_math::transform_point(&transform, local);
                             let outside = planes.as_ref().map(|planes| planes.iter().map(|q| q[0] * world[0] + q[1] * world[1] + q[2] * world[2] - q[3]).collect::<Vec<f32>>());
-                            println!("  system {k}: drawn, emitter at {:?} (world {:?}), a particle at {world:?}, past the planes {outside:?}", o, blam_sim::math::bounds::transform_point(&transform, o));
+                            println!("  system {k}: drawn, emitter at {:?} (world {:?}), a particle at {world:?}, past the planes {outside:?}", o, blam_tags::math::matrix_math::transform_point(&transform, o));
                         }
                     }
                     emitters.len()
@@ -1566,9 +1566,9 @@ mod tests {
     #[test]
     fn valhalla_falls_particle_census() {
         use blam_sim::render::render_view::ViewFrame;
-        use blam_sim::math::bounds::normalize;
-        use blam_sim::math::bounds::transform_point;
-        use blam_sim::math::bounds::transform_vector;
+        use blam_tags::math::real_math::unit_or_unchanged as normalize;
+        use blam_tags::math::matrix_math::transform_point;
+        use blam_tags::math::matrix_math::transform_vector;
         let Some((assembly, source)) = valhalla() else { return };
         let tag_source = source.tag_source();
         let mut reader = FlagEffectReader::new(&crate::host::test_host(), &tag_source, &source.definitions_root, GameId::Halo4);

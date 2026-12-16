@@ -1708,7 +1708,7 @@ impl MethodValues<'_> {
             return Some(found.clone());
         }
         if name == "Nodes" {
-            let rows = instance.map_or_else(|| node_rows(&blam_sim::math::bounds::IDENTITY_TRANSFORM), |i| node_rows(&i.transform));
+            let rows = instance.map_or_else(|| node_rows(&blam_tags::math::matrix_math::IDENTITY_TRANSFORM), |i| node_rows(&i.transform));
             return Some(BlockValue::Floats(rows.to_vec()));
         }
         if name.contains("lighting_constant_") || name.starts_with("k_ps_dominant_light") {
@@ -3256,11 +3256,11 @@ mod tests {
     /// the transform's point.
     #[test]
     fn node_rows_transform_like_the_instance() {
-        let t = blam_sim::math::bounds::scale_translation(2.0, [10.0, 20.0, 30.0]);
+        let t = blam_tags::math::matrix_math::scale_translation(2.0, [10.0, 20.0, 30.0]);
         let rows = node_rows(&t);
         let p = [1.0f32, 2.0, 3.0, 1.0];
         let moved: Vec<f32> = rows.iter().map(|r| r.iter().zip(p).map(|(a, b)| a * b).sum()).collect();
-        assert_eq!(moved, blam_sim::math::bounds::transform_point(&t, [1.0, 2.0, 3.0]).to_vec());
+        assert_eq!(moved, blam_tags::math::matrix_math::transform_point(&t, [1.0, 2.0, 3.0]).to_vec());
     }
 
     /// The pass's view-projection is the camera's with clip y turned over
@@ -3411,12 +3411,12 @@ mod tests {
         let mut scene = Halo3Scene::default();
         scene.scene.meshes.push(cube(MaterialId(0), crate::render::render_mesh::PartKind::Opaque, 1.0));
         scene.scene.materials.push(material([1.0; 4]));
-        scene.scene.instances.push(place(0, blam_sim::math::bounds::IDENTITY_TRANSFORM, 0));
+        scene.scene.instances.push(place(0, blam_tags::math::matrix_math::IDENTITY_TRANSFORM, 0));
         let layer = Halo3Layer {
             name: "test",
             meshes: vec![cube(MaterialId(0), crate::render::render_mesh::PartKind::Opaque, 2.0)],
             materials: vec![material([0.0, 1.0, 0.0, 1.0])],
-            instances: vec![place(0, blam_sim::math::bounds::IDENTITY_TRANSFORM, 9)],
+            instances: vec![place(0, blam_tags::math::matrix_math::IDENTITY_TRANSFORM, 9)],
             stages: vec![(Halo3Slot::Water, draw_stage("water", vec![TargetRef::Hdr], PassFilter::All, EntryName("water"), DrawOrder::StateSorted))],
             ..Default::default()
         };
@@ -3543,7 +3543,7 @@ mod tests {
         };
         let instance = |cluster: Option<(u8, u16)>, cubemap: Option<u16>| Instance {
             mesh: MeshId(0),
-            transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
             lighting: InstanceLighting::None,
             cubemap,
             fade: FadeRange::default(),
@@ -4615,7 +4615,7 @@ mod tests_halo3_compose {
     use crate::render::render::tests::material;
     use crate::render::render::tests::place;
     use crate::render::render_mesh::PartKind;
-    use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 
     /// F11-OBJECTS: riverworld's man cannons (plain scenery attaching an
     /// unscaled effect) get particle sets under the compose's rule
@@ -4728,7 +4728,7 @@ mod tests_halo3_compose {
         use crate::render::views::render_player_view::SCENE_DRAWABLES;
         use crate::render::views::render_player_view::TRANSPARENTS_STAGE;
         use crate::render::views::render_player_view::halo3_frame;
-        use blam_sim::math::bounds::translation;
+        use blam_tags::math::matrix_math::translation;
         use crate::render_methods::render_method_submit::MaterialEntry;
         use crate::render_methods::render_method_submit::MaterialId;
         use crate::render::render_stages::TargetFormats;
@@ -5068,7 +5068,7 @@ mod tests_halo3_compose {
 
     mod w4 {
         use crate::render::views::render_player_view::tests_halo3_compose::*;
-        use blam_sim::math::bounds::Aabb;
+        use blam_tags::math::real_math::Aabb;
         use crate::cache::cache_budget::Budget;
         use crate::cache::ResourceCaches;
         use blam_sim::camera::flying_camera::FlyingCamera;
@@ -5907,11 +5907,11 @@ mod tests_halo3_compose {
         use crate::render::render_visibility::visible_level;
         use crate::main::main_game::LevelRequest;
         use crate::main::main_game::load_level;
-        use blam_sim::math::bounds::dot;
-        use blam_sim::math::bounds::length;
-        use blam_sim::math::bounds::plane_distance;
-        use blam_sim::math::bounds::sub;
-        use blam_sim::math::bounds::transform_point;
+        use blam_tags::math::real_math::dot;
+        use blam_tags::math::real_math::length;
+        use blam_tags::math::real_math::plane_distance;
+        use blam_tags::math::real_math::minus as sub;
+        use blam_tags::math::matrix_math::transform_point;
         use crate::render::render_stages::TargetFormats;
         use crate::render::render::plan_frame;
         use crate::render::render_sort::SortKey;
@@ -6720,9 +6720,9 @@ use blam_sim::objects::object_placement::LevelObject;
 use blam_sim::render::render_objects_static_lighting::{Halo3ObjectLight, casts_lightmap_shadow};
 use blam_sim::cubemaps::cubemap::{cluster_at, nearest_cluster_cubemap, ObjectCubemap};
 use blam_sim::objects::object_definitions::halo3_object_definition;
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::max_axis_scale;
-use blam_sim::math::bounds::transform_point;
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::matrix_math::max_axis_scale;
+use blam_tags::math::matrix_math::transform_point;
 use blam_sim::render::render_objects::ObjectFade;
 use blam_sim::ai::ai_flocks::FlockCreature;
 

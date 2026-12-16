@@ -1,6 +1,6 @@
 //! An effect particle's sprite quad and its basis.
 
-use crate::math::real_math::rotate_about_scaled_last;
+use blam_tags::math::real_math::rotate_about_scaled_last;
 use crate::effects::effects_halo1::CeSecondaryDraw;
 use crate::effects::effects_halo1::FramebufferBlend;
 use crate::effects::effects_halo1::ViewFrame;

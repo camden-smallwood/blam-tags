@@ -7,7 +7,7 @@
 //! What is drawn is read by `blam_sim::scenario::scenario_lights`; the
 //! toggles are the host's.
 
-use blam_sim::math::real_math::{minus as sub, plus as add, scaled as scale};
+use blam_tags::math::real_math::{minus as sub, plus as add, scaled as scale};
 use blam_sim::scenario::scenario_lights::{LightMarker, LightShape, LightingData, ProbeKind, ProbeMarker, frustum_quad};
 use blam_sim::scenario::scenario_subjects::SubjectRef;
 
@@ -57,7 +57,7 @@ pub fn polyline_loop(lines: &mut OverlayLines, points: &[[f32; 3]], colour: [u8;
 
 /// A world-axis box of half edge `half` round `c`.
 pub fn small_box(lines: &mut OverlayLines, c: [f32; 3], half: f32, colour: [u8; 4]) {
-    lines.aabb(&blam_sim::math::bounds::Aabb { min: sub(c, [half; 3]), max: add(c, [half; 3]) }, colour);
+    lines.aabb(&blam_tags::math::real_math::Aabb { min: sub(c, [half; 3]), max: add(c, [half; 3]) }, colour);
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +170,7 @@ pub fn part_out(data: &LightingData, part: Part, hidden: &dyn Fn(&SubjectRef) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::math::real_math::{dot, length};
+    use blam_tags::math::real_math::{dot, length};
     use blam_sim::scenario::scenario_subjects::{ElementIndex, SubjectBlockId, SubjectSource};
 
     fn light(shape: Option<LightShape>) -> LightMarker {

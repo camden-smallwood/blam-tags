@@ -63,8 +63,8 @@ use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapReco
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::{LightmappingPolicy, tag_ref_field};
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::length as length3;
-use crate::math::real_math::scaled as scale3;
+use blam_tags::math::real_math::length as length3;
+use blam_tags::math::real_math::scaled as scale3;
 
 // ---------------------------------------------------------------- the record
 
@@ -903,11 +903,11 @@ pub fn halo2_object_definition_read(p: &BackendTags, r: &TagRef, warnings: &mut 
 /// `object_placement_data_new_from_scenario_object` `0x9DB180` through
 /// `0x58A480`): yaw about world Z, then pitch about world Y, then roll about
 /// world X, the same matrix as the later games'
-/// [`euler_basis`](crate::render::render_objects_static_lighting::euler_basis).
+/// [`euler_basis`](blam_tags::math::matrix_math::euler_basis).
 /// Forward is therefore not `(cy·cp, sy·cp, sp)` once roll and yaw are both
 /// set: a truck placed at pitch 1.18, roll −π/2 lies on its side.
 pub fn rotate_euler(e: RealEulerAngles3d, v: [f32; 3]) -> [f32; 3] {
-    let [forward, left, up] = crate::render::render_objects_static_lighting::euler_basis(e);
+    let [forward, left, up] = blam_tags::math::matrix_math::euler_basis(e);
     [0, 1, 2].map(|k| forward[k] * v[0] + left[k] * v[1] + up[k] * v[2])
 }
 

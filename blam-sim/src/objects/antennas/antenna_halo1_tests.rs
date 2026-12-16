@@ -23,11 +23,11 @@ use crate::tag_files::tag_fields::object_block;
 #[allow(unused_imports)]
 use crate::bitmaps::bitmap_images::Image;
 #[allow(unused_imports)]
-use crate::math::real_math::cross;
+use blam_tags::math::real_math::cross;
 #[allow(unused_imports)]
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::dot;
 #[allow(unused_imports)]
-use crate::math::real_math::nonzero_unit;
+use blam_tags::math::real_math::nonzero_unit;
 #[allow(unused_imports)]
 use crate::render::render_quads::AntennaQuad;
 #[allow(unused_imports)]

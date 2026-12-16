@@ -111,13 +111,13 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_textures::TextureKind;
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
-use blam_sim::math::bounds::cross;
-use blam_sim::math::bounds::normalize;
-use blam_sim::math::bounds::transform_point;
-use blam_sim::math::bounds::transform_vector;
-use blam_sim::math::bounds::translation;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::matrix_math::transform_point;
+use blam_tags::math::matrix_math::transform_vector;
+use blam_tags::math::matrix_math::translation;
 use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
@@ -1277,7 +1277,7 @@ fn reach_of(draws: &[Arc<H4EmitterDraw>], model_extent: f32, rest: [f32; 3]) -> 
             let local = [f32::from_bits(state[0]), f32::from_bits(state[1]), f32::from_bits(state[2])];
             points.push(std::array::from_fn(|k| position[k] + forward[k] * local[0] + left[k] * local[1] + up[k] * local[2]));
             let size = f32::from_bits(state[3]).abs();
-            let aspect = blam_tags::math::half_to_f32((state[5] >> 16) as u16).abs().max(1.0);
+            let aspect = blam_tags::math::floating_point_tools::half_to_f32((state[5] >> 16) as u16).abs().max(1.0);
             grow = grow.max(size * aspect * model_extent.max(2.0));
         }
     }
@@ -1858,10 +1858,10 @@ mod tests {
     /// aspect); the control: a sign bit flips the value.
     #[test]
     fn halves_read_as_the_shader_reads_them() {
-        assert_eq!(blam_tags::math::half_to_f32(0x3C00), 1.0);
-        assert_eq!(blam_tags::math::half_to_f32(0x3800), 0.5);
-        assert_eq!(blam_tags::math::half_to_f32(1), 2f32.powi(-24), "the smallest subnormal");
-        assert_eq!(blam_tags::math::half_to_f32(0xC000), -2.0);
+        assert_eq!(blam_tags::math::floating_point_tools::half_to_f32(0x3C00), 1.0);
+        assert_eq!(blam_tags::math::floating_point_tools::half_to_f32(0x3800), 0.5);
+        assert_eq!(blam_tags::math::floating_point_tools::half_to_f32(1), 2f32.powi(-24), "the smallest subnormal");
+        assert_eq!(blam_tags::math::floating_point_tools::half_to_f32(0xC000), -2.0);
     }
 
     /// With `BLAM_TEST_H4EK`: the kit's particle material shaders' `particle`

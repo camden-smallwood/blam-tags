@@ -169,8 +169,8 @@ use crate::sky_atm::atmosphere_fog_reach::screen_fog_stage;
 use crate::sky_atm::atmosphere_fog_reach::screen_quad_mesh;
 use crate::rasterizer::rasterizer_shader_definitions_reach::ReachExplicit;
 use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::Instance;
@@ -1838,7 +1838,7 @@ fn add_skies(level: &Level, provider: &mut blam_sim::tag_files::BackendTags, sce
         let regions = RegionMask { permutations: model.region_permutations(variant) };
         let first = scene.instances.len() as u32;
         for (part, (mesh, node)) in meshes.build(scene, &model, &regions).into_iter().enumerate() {
-            let transform = blam_sim::math::bounds::compose(&IDENTITY_TRANSFORM, &node);
+            let transform = blam_tags::math::matrix_math::compose(&IDENTITY_TRANSFORM, &node);
             scene.instances.push(Instance {
                 mesh,
                 transform,
@@ -2192,7 +2192,7 @@ mod tests {
             let index = *desc.indices.get((part.index_start + k) as usize)? as usize;
             let p = crate::render::render_water_reach::reach_water_vertex_position(desc, index)
                 .unwrap_or_else(|| crate::render::render_structure::mesh_vertex_position(desc, index));
-            Some(blam_sim::math::bounds::transform_point(&instance.transform, p))
+            Some(blam_tags::math::matrix_math::transform_point(&instance.transform, p))
         };
         let (a, b, c) = (at(0)?, at(1)?, at(2)?);
         let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
@@ -2562,7 +2562,7 @@ mod tests {
         let parallax = sky_camera_parallax(&mut provider, corvette).expect("the corvette sky attaches to the camera");
         assert!((parallax - 0.6).abs() < 1e-6, "{parallax}");
         assert_eq!(sky_camera_parallax(&mut provider, "levels\\multi\\forge_halo\\sky_halo\\sky_halo"), None, "control: forge_halo's sky");
-        let start = blam_sim::math::bounds::translation([1.0, 2.0, 3.0]);
+        let start = blam_tags::math::matrix_math::translation([1.0, 2.0, 3.0]);
         let (root, camera) = ([1.0, 2.0, 3.0], [11.0, 2.0, -7.0]);
         assert_eq!(&sky_follow_transform(start, root, 0.0, camera)[9..], &[11.0, 2.0, -7.0]);
         assert_eq!(&sky_follow_transform(start, root, 1.0, camera)[9..], &[1.0, 2.0, 3.0]);

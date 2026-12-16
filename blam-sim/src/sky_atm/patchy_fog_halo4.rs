@@ -75,8 +75,8 @@ use crate::structures::structure_lighting_info_halo4::halo4_function_bytes;
 use crate::sky_atm::atmosphere_fog_halo4::{Halo4Atmosphere, halo4_atmosphere_weights};
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
 
 /// `c_patchy_fog::k_fog_sheet_types` (X `0x8202BFD4`).
 pub const FOG_SHEET_TYPES: u32 = 100;
@@ -716,7 +716,7 @@ impl Halo4PatchyFogState {
 
 /// `ps_material_generic_parameters[0]` for a part: `(max(0, d − r), d,
 /// d − r)`, `d` the eye's distance to the sphere's centre.
-pub fn part_distances(eye: [f32; 3], sphere: &crate::math::bounds::BoundingSphere) -> [f32; 4] {
+pub fn part_distances(eye: [f32; 3], sphere: &blam_tags::math::real_math::BoundingSphere) -> [f32; 4] {
     let d = distance(eye, sphere.center);
     [(d - sphere.radius).max(0.0), d, d - sphere.radius, 0.0]
 }
@@ -727,7 +727,7 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// The queue's flag 2: inside the sphere grown by the near and within the
 /// near of the box (`render_instance_part`, `sub_1400B3630`).
-pub fn camera_inside(eye: [f32; 3], near: f32, sphere: &crate::math::bounds::BoundingSphere, bounds: &crate::math::bounds::Aabb) -> bool {
+pub fn camera_inside(eye: [f32; 3], near: f32, sphere: &blam_tags::math::real_math::BoundingSphere, bounds: &blam_tags::math::real_math::Aabb) -> bool {
     if distance(eye, sphere.center) > sphere.radius + near {
         return false;
     }
@@ -936,7 +936,7 @@ mod tests {
     /// sphere the first is 0 (the control: outside it is the gap).
     #[test]
     fn part_distances_follow_render_instance_part() {
-        let sphere = crate::math::bounds::BoundingSphere { center: [10.0, 0.0, 0.0], radius: 4.0 };
+        let sphere = blam_tags::math::real_math::BoundingSphere { center: [10.0, 0.0, 0.0], radius: 4.0 };
         assert_eq!(part_distances([0.0; 3], &sphere), [6.0, 10.0, 6.0, 0.0]);
         assert_eq!(part_distances([9.0, 0.0, 0.0], &sphere), [0.0, 1.0, -3.0, 0.0]);
     }
@@ -945,8 +945,8 @@ mod tests {
     /// the controls: past the sphere, and inside the sphere but off the box.
     #[test]
     fn the_camera_is_inside_by_sphere_and_box() {
-        let sphere = crate::math::bounds::BoundingSphere { center: [0.0; 3], radius: 5.0 };
-        let bounds = crate::math::bounds::Aabb { min: [-1.0, -1.0, -1.0], max: [1.0, 1.0, 1.0] };
+        let sphere = blam_tags::math::real_math::BoundingSphere { center: [0.0; 3], radius: 5.0 };
+        let bounds = blam_tags::math::real_math::Aabb { min: [-1.0, -1.0, -1.0], max: [1.0, 1.0, 1.0] };
         assert!(camera_inside([0.5, 0.0, 0.0], 0.1, &sphere, &bounds));
         assert!(camera_inside([1.05, 0.0, 0.0], 0.1, &sphere, &bounds), "within the near of the box");
         assert!(!camera_inside([6.0, 0.0, 0.0], 0.1, &sphere, &bounds), "past the sphere");

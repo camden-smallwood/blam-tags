@@ -4,9 +4,9 @@
 #[allow(unused_imports)]
 use crate::math::random_math_halo1::CeRandom;
 #[allow(unused_imports)]
-use crate::math::color_math::rgb_colors_interpolate;
+use blam_tags::math::color_math::rgb_colors_interpolate;
 #[allow(unused_imports)]
-use crate::math::color_math::RgbInterpolation;
+use blam_tags::math::color_math::RgbInterpolation;
 #[allow(unused_imports)]
 use crate::tag_files::tag_fields::elements;
 #[allow(unused_imports)]
@@ -68,13 +68,13 @@ use crate::game::game_time_halo1::STEP;
 #[allow(unused_imports)]
 use crate::tag_files::tag_fields::argb;
 #[allow(unused_imports)]
-use crate::math::real_math::perpendicular;
+use blam_tags::math::real_math::perpendicular;
 #[allow(unused_imports)]
-use crate::math::real_math::cross;
+use blam_tags::math::real_math::cross;
 #[allow(unused_imports)]
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::dot;
 #[allow(unused_imports)]
-use crate::math::real_math::unit_or_unchanged;
+use blam_tags::math::real_math::unit_or_unchanged;
 #[allow(unused_imports)]
 use crate::effects::effects_halo1::read::*;
 #[allow(unused_imports)]

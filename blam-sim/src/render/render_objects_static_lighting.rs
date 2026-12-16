@@ -36,6 +36,7 @@
 // SH terms are indexed by channel and term.
 #![allow(clippy::needless_range_loop)]
 
+use blam_tags::math::matrix_math::euler_basis;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -56,7 +57,7 @@ use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::{BackendTags, TagRef};
-use crate::math::real_math::scaled as scale;
+use blam_tags::math::real_math::scaled as scale;
 
 /// What an object's definition says about its lighting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -232,18 +233,6 @@ pub fn object_lighting_inputs_load(p: &BackendTags, level: &Level) -> ObjectLigh
         objects: None,
         warnings,
     }
-}
-
-/// Forward, left and up from yaw, pitch and roll (H3 G `0x1800A1540`).
-pub fn euler_basis(rotation: RealEulerAngles3d) -> [[f32; 3]; 3] {
-    let (sy, cy) = rotation.yaw.sin_cos();
-    let (sp, cp) = rotation.pitch.sin_cos();
-    let (sr, cr) = rotation.roll.sin_cos();
-    [
-        [cy * cp, sy * cr - sp * sr * cy, sp * cr * cy + sy * sr],
-        [-sy * cp, sp * sr * sy + cy * cr, cy * sr - sp * cr * sy],
-        [-sp, -cp * sr, cp * cr],
-    ]
 }
 
 /// An object's bounding sphere in the world (`object_get_bounding_sphere`):
@@ -677,7 +666,7 @@ pub struct Halo3ObjectLight {
 impl Halo3ObjectLight {
     pub fn new(sample: Sh9Light) -> Self {
         let d = sample.dominant_direction;
-        let mut shadow = if crate::math::bounds::length(d) < 0.01 { [0.0, 0.0, -1.0] } else { crate::math::bounds::normalize(d.map(|v| -v)) };
+        let mut shadow = if blam_tags::math::real_math::length(d) < 0.01 { [0.0, 0.0, -1.0] } else { blam_tags::math::real_math::unit_or_unchanged(d.map(|v| -v)) };
         shadow[2] = (-shadow[2].abs()).min(-0.1);
         Self { sample, constants: ravi_constants(&sample, 1.0), shadow_direction: shadow, mountain_min_luminance: 0.0 }
     }

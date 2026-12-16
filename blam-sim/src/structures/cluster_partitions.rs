@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint2d, RealPoint3d};
 
-use crate::math::bounds::BoundingSphere;
+use blam_tags::math::real_math::BoundingSphere;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::visibility::visibility_collection::{Portal, PortalGraph};

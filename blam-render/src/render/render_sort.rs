@@ -20,13 +20,13 @@
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::mat_row;
 use crate::render::render_mesh::SortPlane;
-use blam_sim::math::bounds::Plane;
-use blam_sim::math::bounds::cross;
-use blam_sim::math::bounds::dot;
-use blam_sim::math::bounds::length;
-use blam_sim::math::bounds::normalize;
-use blam_sim::math::bounds::plane_distance;
-use blam_sim::math::bounds::sub;
+use blam_tags::math::real_math::Plane;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::length;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::real_math::plane_distance;
+use blam_tags::math::real_math::minus as sub;
 use crate::render_methods::render_method_submit::SortLayer;
 
 /// One transparent element's sort key.

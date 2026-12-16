@@ -7,8 +7,8 @@
 //! eye looking along +Y.
 
 use crate::models::render_models::{Overflow, VertexBase, expand_preview_bounds_local};
-use crate::math::real_math::cross;
-use crate::math::real_math::perpendicular;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::perpendicular;
 use crate::render_methods::render_method_definitions_halo2::H2MaterialLook;
 use crate::decorators::decorators_halo2::DecoratorSlot;
 use crate::models::models::LoadedRenderModel;

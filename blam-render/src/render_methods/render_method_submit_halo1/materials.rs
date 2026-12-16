@@ -922,7 +922,7 @@ impl CePassMaterial {
         let transform = if values.sky {
             sky_transform(view.position)
         } else {
-            draw.scene.placed(draw.instance).unwrap_or(blam_sim::math::bounds::IDENTITY_TRANSFORM)
+            draw.scene.placed(draw.instance).unwrap_or(blam_tags::math::matrix_math::IDENTITY_TRANSFORM)
         };
         for (row, values) in object_rows(&transform).iter().enumerate() {
             put(&mut bytes, block, "u_object", row as u32, values);
@@ -1025,7 +1025,7 @@ impl CePassMaterial {
                 .instances
                 .get(draw.instance as usize)
                 .and_then(|instance| draw.scene.meshes.get(instance.mesh.0 as usize))
-                .map_or(view.position, |mesh| blam_sim::math::bounds::transform_point(&transform, mesh.desc.bounds.center()));
+                .map_or(view.position, |mesh| blam_tags::math::matrix_math::transform_point(&transform, mesh.desc.bounds.center()));
             let constants = source.fog(view).object_fog_constants(center);
             for (register, value) in registers.iter().zip(constants) {
                 put_register(&mut bytes, block, *register, value);

@@ -12,8 +12,8 @@
 //! in one.
 
 use crate::math::random_math_halo1::CeRandom;
-use crate::math::color_math::rgb_colors_interpolate;
-use crate::math::color_math::RgbInterpolation;
+use blam_tags::math::color_math::rgb_colors_interpolate;
+use blam_tags::math::color_math::RgbInterpolation;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::function_slot_of;
 use crate::tag_files::tag_fields::has_flag;
@@ -44,10 +44,10 @@ use crate::game::game_time_halo1::CeTicks;
 use crate::game::game_time_halo1::PRE_ROLL;
 use crate::game::game_time_halo1::STEP;
 use crate::tag_files::tag_fields::argb;
-use crate::math::real_math::perpendicular;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::unit_or_unchanged;
+use blam_tags::math::real_math::perpendicular;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::unit_or_unchanged;
 
 pub mod read;
 pub use read::*;

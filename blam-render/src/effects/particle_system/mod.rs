@@ -19,15 +19,15 @@ use blam_sim::effects::effects::EffectOnsets;
 use blam_sim::effects::effects::projectiles::SetFlight;
 use blam_sim::objects::object_functions::FunctionValues;
 use blam_sim::render::render_view::View;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
-use blam_sim::math::bounds::affine_inverse;
-use blam_sim::math::bounds::dot;
-use blam_sim::math::bounds::length;
-use blam_sim::math::bounds::max_axis_scale;
-use blam_sim::math::bounds::normalize;
-use blam_sim::math::bounds::transform_point;
-use blam_sim::math::bounds::transform_vector;
-use blam_sim::math::bounds::translation;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::matrix_math::affine_inverse;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::length;
+use blam_tags::math::matrix_math::max_axis_scale;
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_tags::math::matrix_math::transform_point;
+use blam_tags::math::matrix_math::transform_vector;
+use blam_tags::math::matrix_math::translation;
 use blam_sim::sky_atm::atmosphere::{AtmosphereConstants, compute_scattering};
 use blam_sim::render::render_blend::Gen3Blend;
 use blam_sim::effects::particles::FieldWorld;
@@ -686,9 +686,9 @@ fn place_corner(transform: &[f32; 12], corner: &mut ParticleCorner) {
 #[cfg(test)]
 mod set_tests {
     use super::*;
-    use blam_sim::math::bounds::cross;
+    use blam_tags::math::real_math::cross;
     use blam_sim::camera::flying_camera::FlyingCamera;
-    use blam_sim::math::bounds::scale_translation;
+    use blam_tags::math::matrix_math::scale_translation;
     use blam_tags::math::RealPoint3d;
 
     /// A Halo 3 look's corners, built at the object preview's fixed exposure,

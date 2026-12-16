@@ -22,9 +22,9 @@ use crate::bitmaps::bitmap_group_halo1::CeSecondaryMap;
 use crate::bitmaps::bitmap_group_halo1::CeSpriteSheet;
 use crate::bitmaps::bitmap_group_halo1::read_secondary_map;
 use crate::bitmaps::bitmap_group_halo1::read_sprite_sheet;
-use crate::math::real_math::cross;
-use crate::math::real_math::dot;
-use crate::math::real_math::unit_or_unchanged;
+use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::dot;
+use blam_tags::math::real_math::unit_or_unchanged;
 use crate::physics::point_physics::PointPhysics;
 
 pub mod read;

@@ -12,7 +12,8 @@ use super::skeletal_mesh::{SkelBone, SkelVertex, SkeletalMesh};
 use super::static_mesh::{StaticMesh, StaticVertex};
 use crate::iostore::bake::{UE_CM_TO_JMS, is_degenerate_triangle, ue_normal_to_jms, ue_point_to_jms};
 use crate::jms::{JmsFile, JmsMaterial, JmsNode, JmsTriangle, JmsVertex, ue_bind_world};
-use crate::math::{Matrix4, RealPoint2d, RealPoint3d, RealQuaternion};
+use crate::math::matrix_math::Matrix4;
+use crate::math::{RealPoint2d, RealPoint3d, RealQuaternion};
 
 const PSK_VERSION: i32 = 20_220_723;
 

@@ -29,7 +29,7 @@ use blam_tags::TagFile;
 use blam_tags::bitmap::Bitmap;
 
 use crate::geometry::geometry_sampling::StoredTexels;
-use blam_tags::math::half_to_f32;
+use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::geometry::lightprobe_definitions::{DualVmfProbe, StoredProbe};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, PerVertexBlock, PerVertexEncoding};

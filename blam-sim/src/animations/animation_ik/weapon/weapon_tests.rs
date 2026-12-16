@@ -2,7 +2,7 @@
 
 // The imports the module these tests were written in had.
 #[allow(unused_imports)]
-use blam_tags::math::Matrix4;
+use blam_tags::math::matrix_math::Matrix4;
 #[allow(unused_imports)]
 use crate::objects::object_markers::MarkerFrame;
 #[allow(unused_imports)]
@@ -10,25 +10,25 @@ use crate::objects::object_markers::attach_point;
 #[allow(unused_imports)]
 use crate::objects::object_markers::attach_vector;
 #[allow(unused_imports)]
-use crate::math::real_math::axis_of;
+use blam_tags::math::matrix_math::axis_of;
 #[allow(unused_imports)]
-use crate::math::real_math::cross;
+use blam_tags::math::real_math::cross;
 #[allow(unused_imports)]
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::dot;
 #[allow(unused_imports)]
-use crate::math::real_math::matrix_of;
+use blam_tags::math::matrix_math::matrix_of;
 #[allow(unused_imports)]
-use crate::math::real_math::minus;
+use blam_tags::math::real_math::minus;
 #[allow(unused_imports)]
-use crate::math::real_math::place_of;
+use blam_tags::math::matrix_math::place_of;
 #[allow(unused_imports)]
-use crate::math::real_math::plus;
+use blam_tags::math::real_math::plus;
 #[allow(unused_imports)]
-use crate::math::real_math::rigid_inverse;
+use blam_tags::math::matrix_math::rigid_inverse;
 #[allow(unused_imports)]
-use crate::math::real_math::scaled;
+use blam_tags::math::real_math::scaled;
 #[allow(unused_imports)]
-use crate::math::real_math::unit_by_reciprocal;
+use blam_tags::math::real_math::unit_by_reciprocal;
 #[allow(unused_imports)]
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 #[allow(unused_imports)]
@@ -36,7 +36,6 @@ use crate::models::render_model_markers::RenderModelPreviewNode;
 
 #[allow(unused_imports)]
 use crate::animations::animation_ik::weapon::*;
-use crate::math::real_math::IDENTITY;
 
 fn at(x: f32, y: f32, z: f32) -> Matrix4 {
     matrix_of(MarkerFrame::ORIGIN.axes, [x, y, z])
@@ -105,9 +104,9 @@ fn ik_belongs_to_the_held_weapons_clips() {
         hand: 2,
         elbow: 1,
         shoulder: 0,
-        hand_from_marker: IDENTITY,
+        hand_from_marker: Matrix4::IDENTITY,
         weapon_node: 3,
-        grip: IDENTITY,
+        grip: Matrix4::IDENTITY,
         carried: Vec::new(),
     };
     assert!(ik.runs_through("stand rifle idle"));

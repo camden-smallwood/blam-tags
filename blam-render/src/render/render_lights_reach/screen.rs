@@ -72,7 +72,7 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
@@ -101,7 +101,7 @@ use crate::render::render_stages::StageKind;
 use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
-use blam_sim::math::real_math::cross;
+use blam_tags::math::real_math::cross;
 pub(crate) use crate::render::render_lightmap_shadows::position_layout;
 pub(crate) use crate::render::render_lightmap_shadows::CASTS as RERENDER_SHADOW_TAGS;
 
@@ -570,7 +570,7 @@ impl ReachLights {
             scene.meshes.push(MeshEntry { desc: screen_triangle(MaterialId((scene.materials.len() - 1) as u32)) });
             scene.instances.push(Instance {
                 mesh: MeshId((scene.meshes.len() - 1) as u32),
-                transform: blam_sim::math::bounds::IDENTITY_TRANSFORM,
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
                 lighting: InstanceLighting::None,
                 cubemap: None,
                 fade: FadeRange::default(),

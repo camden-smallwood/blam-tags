@@ -16,9 +16,9 @@ use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::{TagFile, TagStruct};
 
-use crate::math::real_math::{cross, length, minus as sub, plus as add, scaled as scale};
+use blam_tags::math::real_math::{cross, length, minus as sub, plus as add, scaled as scale};
 use crate::physics::collision_bsp::CollisionTestFlags;
-use crate::render::render_objects_static_lighting::euler_basis;
+use blam_tags::math::matrix_math::euler_basis;
 use crate::scenario::scenario::PlacementSource;
 use crate::scenario::scenario_constants::LevelFamily;
 use crate::scenario::scenario_resources::resource_references;

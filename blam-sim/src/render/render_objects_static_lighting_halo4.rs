@@ -21,7 +21,8 @@ use crate::geometry::geometry_sampling_halo4::{
     fc0, fc1, fc2, fc3, Halo4AirProbe, Halo4Sample, Halo4Sampling, halo4_air_probes, halo4_blend_air_probes, halo4_sample, halo4_sample_one_air_probe, remove_hemisphere_from_sh,
 };
 use crate::objects::object_placement::{CreatedObject, ObjectType};
-use crate::render::render_objects_static_lighting::{LightmapShadowMode, euler_basis, object_lighting_inputs_load};
+use crate::render::render_objects_static_lighting::{LightmapShadowMode, object_lighting_inputs_load};
+use blam_tags::math::matrix_math::euler_basis;
 use crate::render::render_objects_static_lighting_reach::{ReachDefinitionLighting, reach_object_rays};
 use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_lightmap_halo4::{DEFAULT_LIGHTING, Halo4Vmf, MINIMUM_DIRECT_UNDER_SHADOW, SUN_ANALYTICAL_LIGHT, Sh27};

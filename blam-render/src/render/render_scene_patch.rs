@@ -54,12 +54,12 @@ use blam_sim::render::render_view::View;
 use crate::render::render_picking_placements::{PlacementIndex, halo3_list_placements, object_pick_placements};
 use blam_sim::scenario::scenario_subjects::SubjectRef;
 use blam_sim::effects::effect_scenery::placement_transform_of;
-use blam_sim::math::bounds::{compose, affine_inverse};
-use blam_sim::math::bounds::BoundingSphere;
-use blam_sim::math::bounds::SphereTest;
-use blam_sim::math::bounds::max_axis_scale;
-use blam_sim::math::bounds::sphere_test;
-use blam_sim::math::bounds::transform_point;
+use blam_tags::math::matrix_math::{compose, affine_inverse};
+use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::SphereTest;
+use blam_tags::math::matrix_math::max_axis_scale;
+use blam_tags::math::real_math::sphere_test;
+use blam_tags::math::matrix_math::transform_point;
 use crate::render::render_visibility::instance_sphere;
 use crate::render::render_picking::Picked;
 use crate::render::render_instance::{DrawableTags, PickId};
@@ -954,7 +954,7 @@ mod tests {
     use blam_tags::render_model::GeometryPartType;
 
     use crate::render::render_structure::{aim_at_bounds, test_triangle, vertex_bytes};
-    use blam_sim::math::bounds::Aabb;
+    use blam_tags::math::real_math::Aabb;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use crate::render::render_instance::Instance;
     use crate::render::render_instance::InstanceLighting;
@@ -1039,8 +1039,8 @@ mod tests {
         c.parent = Some(ParentRef { name: 0, ..Default::default() });
         let placements = vec![a, b, c];
         let t = |p: &Placement| placement_transform_of(game, p);
-        let up = compose(&t(&placements[0]), &blam_sim::math::bounds::translation([0.0, 0.0, 1.0]));
-        let child = compose(&t(&placements[0]), &blam_sim::math::bounds::translation([2.0, 0.0, 0.0]));
+        let up = compose(&t(&placements[0]), &blam_tags::math::matrix_math::translation([0.0, 0.0, 1.0]));
+        let child = compose(&t(&placements[0]), &blam_tags::math::matrix_math::translation([2.0, 0.0, 0.0]));
         let scene = Scene {
             meshes: vec![mesh()],
             instances: vec![

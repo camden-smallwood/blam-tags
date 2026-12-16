@@ -32,7 +32,7 @@
 //! shafts`, `ps_scale.a` = 1) in place of entry 0 for the small add.
 
 use crate::sky_atm::patchy_fog_halo4::{Halo4FogExtrasBlend, Halo4LightShaft};
-use crate::math::real_math::length;
+use blam_tags::math::real_math::length;
 
 /// Where the shafts stream from this view.
 #[derive(Debug, Clone, Copy, PartialEq)]

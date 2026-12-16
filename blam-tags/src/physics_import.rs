@@ -817,7 +817,7 @@ fn thicken(points: &[RealPoint3d], t: f32) -> Vec<RealPoint3d> {
     let p = |i: usize| -> [f64; 3] {
         [points[i].x as f64, points[i].y as f64, points[i].z as f64]
     };
-    use crate::math::v3::{cross, norm as len, sub};
+    use crate::math::real_math::v3::{cross, norm as len, sub};
 
     if points.len() < 3 {
         return points.to_vec();

@@ -10,8 +10,8 @@
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 
-use crate::math::real_math::{cross, dot, minus as sub, plus as add, scaled as scale};
-use crate::render::render_objects_static_lighting::euler_basis;
+use blam_tags::math::real_math::{cross, dot, minus as sub, plus as add, scaled as scale};
+use blam_tags::math::matrix_math::euler_basis;
 use crate::scenario::scenario_lights::{elements_of, normalize};
 use crate::scenario::scenario_resources::resource_references;
 use crate::scenario::scenario_subjects::{SubjectBlockId, SubjectElement, SubjectOrientation, SubjectRef, SubjectShape};
@@ -173,7 +173,7 @@ pub fn acoustic_transitions(level: &Level, game: GameId, p: &BackendTags, warnin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::real_math::length;
+    use blam_tags::math::real_math::length;
 
     /// A transition's rectangle is `2·half width` by `2·half height` about
     /// its centre, perpendicular to its forward.

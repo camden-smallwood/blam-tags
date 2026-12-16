@@ -22,7 +22,8 @@ use blam_tags::tag_function::transition_function_evaluate;
 
 use crate::effects::lens_flares::{OcclusionOffset, occlusion_inner_scale};
 use crate::game::game_rules::SimRules;
-use crate::math::bounds::{IDENTITY_TRANSFORM, compose, normalize};
+use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, compose};
+use blam_tags::math::real_math::unit_or_unchanged as normalize;
 use crate::objects::lights::{Halo3Lights, OBJECT_FUNCTION_TIME};
 use crate::objects::object_definitions::{elements, halo3_object_definition, has_flag, tag_ref};
 use crate::objects::object_placement::LevelObjects;
@@ -291,8 +292,8 @@ impl EffectFlarePart {
         use crate::objects::object_markers::MarkerFrame;
         use crate::render::render_view::PartFollow;
         use crate::render::render_view::PlacementTurn;
-        use crate::math::bounds::transform_point;
-        use crate::math::bounds::transform_vector;
+        use blam_tags::math::matrix_math::transform_point;
+        use blam_tags::math::matrix_math::transform_vector;
         let effect = ObjectEffect {
             path: String::new(),
             marker: attachment_marker.to_owned(),

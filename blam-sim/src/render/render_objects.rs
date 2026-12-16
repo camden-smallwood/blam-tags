@@ -5,7 +5,7 @@
 //! [`ObjectFade`] into its alpha rule; Reach's rule is
 //! [`render_objects_reach`](super::render_objects_reach).
 
-use crate::math::bounds::BoundingSphere;
+use blam_tags::math::real_math::BoundingSphere;
 
 /// A placed object's fade, as numbers: which rule its alpha follows and its
 /// distances (world units, the modifier applied).

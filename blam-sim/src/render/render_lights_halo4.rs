@@ -5,8 +5,8 @@
 //! half; the generate pass, the Poisson constants and the layer are
 //! blam-render's `render::render_lights_halo4::shadows`).
 
-use crate::math::bounds::Plane;
-use crate::math::real_math::{cross, dot};
+use blam_tags::math::real_math::Plane;
+use blam_tags::math::real_math::{cross, dot};
 use crate::render::render_view::{DepthConvention, Mat4, View};
 use crate::structures::structure_lighting_info_halo4::Halo4DynamicLight;
 use crate::tag_files::tag_loader::TagLoader;

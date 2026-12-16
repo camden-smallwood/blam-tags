@@ -4,7 +4,7 @@
 //! whose lens flare has `occlusion radius` 50 or the `sun` flag. The host
 //! draws the mask, copy, blur and glow passes.
 
-use crate::math::real_math::dot;
+use blam_tags::math::real_math::dot;
 use crate::objects::lights_halo1::level_flare::{CeFlareTag, FlareSource};
 use crate::render::render_view::{DepthConvention, View};
 

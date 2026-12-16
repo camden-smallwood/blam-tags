@@ -166,8 +166,8 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
-use blam_sim::math::bounds::Aabb;
-use blam_sim::math::bounds::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
 use crate::render::render_mesh::StreamStep;
@@ -2712,7 +2712,7 @@ mod tests {
             let written = picture.as_chunks::<4>().0.iter().filter(|p| p.iter().any(|&b| b != 0)).count();
             let height = caches.meshes.frame.target_nth(&gpu, wgpu::TextureFormat::Rg16Float, [RIPPLE_BUFFER_SIZE; 2], 0);
             let height = crate::rasterizer::rasterizer_readback::read_back(&gpu, &height.texture, wgpu::TextureAspect::All, 0, 0);
-            let half = |k: usize| blam_tags::math::half_to_f32(u16::from_le_bytes([height[k], height[k + 1]]));
+            let half = |k: usize| blam_tags::math::floating_point_tools::half_to_f32(u16::from_le_bytes([height[k], height[k + 1]]));
             let centre = ((400 * RIPPLE_BUFFER_SIZE + 400) * 4) as usize;
             println!("  h {h}: {written} of {} slope pixels written; height at the centre {:?}", picture.len() / 4, [half(centre), half(centre + 2)]);
             (<[u8; 4]>::try_from(&picture[at..at + 4]).unwrap(), stats)

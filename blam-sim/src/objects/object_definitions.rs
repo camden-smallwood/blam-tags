@@ -14,7 +14,7 @@ use blam_tags::math::RealPoint3d;
 use blam_tags::{RenderModel, TagStruct};
 
 use crate::geometry::geometry_sampling::object_struct;
-use crate::math::bounds::{IDENTITY_TRANSFORM, compose, frame};
+use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, compose, frame};
 use crate::models::models::{ModelVariant, read_model_variants};
 use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::models::render_models::{node_world_transforms, skeleton_nodes};

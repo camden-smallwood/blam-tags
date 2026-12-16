@@ -9,7 +9,7 @@
 //! `0x18028048C`, 1-h3 §3.5).
 
 use blam_tags::render_model::PrtVertexType;
-use blam_tags::math::half_to_f32;
+use blam_tags::math::floating_point_tools::half_to_f32;
 
 /// A third-order spherical-harmonic probe, nine coefficients a channel.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

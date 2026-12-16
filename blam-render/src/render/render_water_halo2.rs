@@ -105,7 +105,7 @@ use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::render::render_stages::TargetRef;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use blam_sim::math::bounds::Aabb;
+use blam_tags::math::real_math::Aabb;
 use crate::render::render_mesh::MeshDesc;
 use crate::render::render_mesh::MeshPart;
 
