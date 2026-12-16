@@ -4547,7 +4547,7 @@ fn compose_effects(
                     match weather_set(&reader, &source.definitions_root, source.game, &weather.effect.path, built.position) {
                         Ok(mut set) => {
                             if set.systems().iter().any(|system| system.weather_occluded()) {
-                                let shared = shelter.get_or_insert_with(|| Arc::new(blam_sim::effects::weather_particle_systems::WeatherShelter::from_scene(scene)));
+                                let shared = shelter.get_or_insert_with(|| Arc::new(crate::effects::weather_particle_systems::weather_shelter_from_scene(scene)));
                                 set.shelter = Some(Arc::clone(shared));
                             }
                             set.advance_still(STILL_TIME);

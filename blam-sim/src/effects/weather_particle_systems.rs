@@ -3,8 +3,6 @@
 
 use std::collections::HashMap;
 use crate::render::render_view::View;
-use blam_render::render_methods::render_method_submit::MaterialId;
-use blam_render::render::render_scene::Scene;
 use crate::math::real_math::cross as cross3;
 
 /// `render_setup_tiling_constants`' smallest vertical field of view
@@ -131,35 +129,6 @@ impl WeatherShelter {
             }
         }
         Self { triangles, cells }
-    }
-
-    /// The structure's and instanced geometry's opaque triangles in `scene`
-    /// (its instances tagged structure or instance, not water; parts drawn
-    /// opaque; instanced streams left out).
-    pub fn from_scene(scene: &Scene) -> Self {
-        use blam_render::render::render_structure::mesh_vertex_position;
-        use blam_render::render::render_instance::DrawableTags;
-        use crate::math::bounds::transform_point;
-        use blam_render::render::render_mesh::PartKind;
-        let mut triangles = Vec::new();
-        for instance in &scene.instances {
-            if !instance.tags.intersects(DrawableTags(DrawableTags::STRUCTURE.0 | DrawableTags::INSTANCE.0)) || instance.tags.intersects(DrawableTags::WATER) {
-                continue;
-            }
-            let Some(entry) = scene.meshes.get(instance.mesh.0 as usize) else { continue };
-            let desc = &entry.desc;
-            if desc.stream_instances().is_some() {
-                continue;
-            }
-            for part in desc.parts.iter().filter(|part| part.kind == PartKind::Opaque) {
-                let start = part.index_start as usize;
-                let end = (start + part.index_count as usize).min(desc.indices.len());
-                for tri in desc.indices.get(start..end).unwrap_or(&[]).as_chunks::<3>().0 {
-                    triangles.push(std::array::from_fn(|k| transform_point(&instance.transform, mesh_vertex_position(desc, tri[k] as usize))));
-                }
-            }
-        }
-        Self::from_triangles(triangles)
     }
 
     /// The highest surface at `(x, y)` between `low` and `high` (the

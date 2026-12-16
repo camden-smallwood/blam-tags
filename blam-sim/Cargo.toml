@@ -14,7 +14,7 @@ serde_json = "1"
 # What a host's own tests reach across the crate line: helpers the moved
 # preview code kept under `cfg(test)` (recorders, fixtures, timing logs).
 # Baboon turns it on from its dev-dependencies, so release builds leave it out.
-test-support = []
+test-support = ["blam-tags/test-kits"]
 # Campaign Evolved's Unreal models (`models::models_campaign_evolved`), read
 # through blam-tags' IoStore mount.
 iostore = ["blam-tags/iostore"]

@@ -40,7 +40,7 @@ pub struct RenderModelPreviewRegion {
 }
 
 /// Which permutation of a region is shown, and whether the region is.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRegionSelection {
     pub enabled: bool,
     pub permutation: String,

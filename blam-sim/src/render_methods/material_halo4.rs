@@ -217,9 +217,8 @@ mod tests {
     /// both ends open.
     #[test]
     fn h2amp_foam_colour_maps_take_their_mip_range_as_lod_clamps() {
-        use crate::tag_files::tag_loader::TagReader;
         let Some(source) = crate::tag_files::test_kits::kit_source(blam_tags::game::GameId::Halo2Amp) else { return };
-        let reader = TagReader::new(&source);
+        let reader = crate::tag_files::test_kits::kit_loader(&source);
         let mut kinds = HashMap::new();
         let mut samplers = |path: &str| -> Vec<(String, Sampler, u8)> {
             let tag = reader.load(path, "material", *b"mat ").expect("the material reads");

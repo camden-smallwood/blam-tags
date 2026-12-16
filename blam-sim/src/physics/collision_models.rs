@@ -265,14 +265,18 @@ fn permutation_bsps(permutation: TagStruct<'_>) -> Vec<(usize, Arc<CollisionBspM
 /// model.
 fn read_definition(source: &TagSource, game: GameId, path: &str, group: &str) -> Result<Option<DefinitionCollision>, String> {
     let group_tag = object_group_tag(group).ok_or_else(|| format!("`{group}` is not an object group"))?;
-    let load = |path: &str, group: &str, tag: [u8; 4]| crate::app::export::load_referenced_tag_from_source(source, path, group, tag).map_err(|e| e.to_string());
+    // The store's own read (its backend, no instance table).
+    let load = |path: &str, group: &str, tag: [u8; 4]| {
+        use blam_tags::tag_files::TagFilesBackend as _;
+        source.load_from_backend(&blam_tags::tag_files::TagFileName::new(u32::from_be_bytes(tag), group, path.replace('/', "\\"))).map_err(|e| e.to_string())
+    };
     let object = load(path, group, group_tag)?;
     let Some(model_path) = crate::tag_files::tag_fields::object_reference(&object, "model").filter(|p| !p.is_empty()) else { return Ok(None) };
     let model = load(&model_path, "model", *b"hlmt")?;
     let Some(collision_path) = model.root().read_tag_ref_path("collision model").filter(|p| !p.is_empty()) else { return Ok(None) };
     let collision = load(&collision_path, "collision_model", *b"coll")?;
     let render = model.root().read_tag_ref_path("render model").filter(|p| !p.is_empty()).and_then(|p| load(&p, "render_model", *b"mode").ok());
-    let rest = render.as_ref().map(rest_nodes).unwrap_or_default();
+    let rest = render.as_deref().map(rest_nodes).unwrap_or_default();
     let nodes: Vec<[f32; 12]> = elements(collision.root(), "nodes")
         .iter()
         .enumerate()
@@ -351,7 +355,7 @@ mod tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::core::source::store::loose_tags(&tags, GameId::Halo2, &definitions);
+        let provider = crate::tag_files::BackendTags::kit_folder(GameId::Halo2, &tags, &definitions);
         let level = level_load(&provider, scenario, None, &CreationOptions::default()).expect("03a loads");
         let source = crate::tag_files::test_kits::kit_source_at(&tags, GameId::Halo2);
         let collision = ObjectCollision::build(&level, &source, GameId::Halo2);

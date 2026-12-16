@@ -224,6 +224,7 @@ pub fn model_transform(record: &Record, align_to_normal: bool, scale: f32, posit
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::RawPlacement;
 
     /// A record decodes as the game's `sub_6AFBB0` and `sub_6AFC50` do:
     /// flat ground's normal to its nearest steps, a place back within a

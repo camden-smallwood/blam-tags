@@ -409,3 +409,5 @@ pub mod lazy;
 pub mod extension;
 pub mod tag_options_halo1;
 pub mod object_load;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_kits;

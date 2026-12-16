@@ -1012,6 +1012,7 @@ mod tests {
     #[test]
     fn mcc_scales_the_decorator_distances() {
         assert_eq!(mcc_decorator_throttle(1.0, MCC_VIDEO_SETTING), DECORATOR_THROTTLE);
+        assert_eq!(mcc_decorator_throttle(7.0, MCC_VIDEO_SETTING), 8.0, "m05's 7 clamps to 8");
         assert_eq!((mcc_decorator_throttle(1.0, 0), mcc_decorator_throttle(1.0, 1), mcc_decorator_throttle(4.0, 2)), (0.5, 1.0, 8.0));
         let lod = |start: f32, end: f32| DecoratorLod { start, end, scale: 0.0, offset: 0.0 };
         let definition = ReachDecoratorSetDefinition { lods: [lod(2.0, 3.0), lod(28.0, 30.0), lod(0.0, 0.0), lod(0.0, 0.0)], ..Default::default() };

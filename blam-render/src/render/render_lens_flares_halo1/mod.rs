@@ -589,6 +589,44 @@ mod tests {
         }
     }
 
+    fn reflection(position: f32, brightness: [f32; 2], scaled_by: usize) -> CeFlareReflection {
+        CeFlareReflection {
+            align_with_screen_center: false,
+            radius_by_depth: false,
+            radius_by_occlusion: false,
+            image: None,
+            position,
+            rotation_offset: 0.0,
+            radius: [1.0, 2.0],
+            brightness,
+            brightness_scaled_by: scaled_by,
+            tint: [0.0; 4],
+            lower: [0.0; 4],
+            upper: [0.0; 4],
+            interpolation: RgbInterpolation { hsv: false, long_way: false },
+            animation_function: PeriodicFunction::One,
+            animation_period: 0.0,
+            animation_phase: 0.0,
+        }
+    }
+
+    /// A tinted reflection's block is one 112-byte sprite record, and the
+    /// flare WGSL parses and validates (the sprite colours themselves are
+    /// blam-sim's `a_tinted_reflection_takes_its_own_colour`).
+    #[test]
+    fn a_tinted_reflections_block_and_the_flare_wgsl() {
+        let v = view([1.0, 0.0, 0.0]);
+        let mut tinted = reflection(0.0, [1.0, 1.0], 0);
+        tinted.tint = [0.2, 0.4, 0.6, 0.3];
+        let t = tag(vec![reflection(0.0, [1.0, 1.0], 0), tinted]);
+        let source = FlareSource { place: FlarePlace::Sky { direction: [1.0, 0.0, 0.0] }, tag: 0, color: [1.0, 0.5, 0.25, 1.0], value: 1.0, scale: 1.0, sky: Some(0) };
+        let block = flare_block(&t, &source, 1, &v, 0.0);
+        assert_eq!(block.len(), 112);
+        let source = flare_wgsl();
+        let module = naga::front::wgsl::parse_str(&source).expect("the flare WGSL parses");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("the flare WGSL validates");
+    }
+
     /// CE's occlusion share is the gen3 games' (passed over every tap, the
     /// expected count the unclipped rectangle, 0x862CB0): open, 1; behind a
     /// nearer wall, 0; a square centred on the screen's right edge, half

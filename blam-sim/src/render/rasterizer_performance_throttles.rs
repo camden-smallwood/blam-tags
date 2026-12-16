@@ -94,12 +94,11 @@ mod tests {
     fn a_levels_particle_throttle_is_its_scenarios_first_entry() {
         use crate::tag_files::test_kits::kit_root;
         use crate::tag_files::test_kits::kit_source_at;
-        use crate::tag_files::tag_loader::TagLoader;
         use crate::effects::particles::ParticleThrottle;
         use blam_tags::game::GameId;
         if let Some(root) = kit_root(GameId::HaloReach) {
             let source = kit_source_at(&root, GameId::HaloReach);
-            let reader = TagLoader::new(&source);
+            let reader = crate::tag_files::test_kits::kit_loader(&source);
             let corvette = level_particle_throttle(&reader, "levels\\firefight\\ff45_corvette\\ff45_corvette", GameId::HaloReach);
             assert!((corvette.lod_distance_scale - 1.0 / (0.9 * 3.0)).abs() < 1e-4, "{corvette:?}");
             assert!(!corvette.continue_offscreen_disabled, "Reach's throttles have no such flag");
@@ -107,29 +106,25 @@ mod tests {
         }
         if let Some(root) = kit_root(GameId::Halo3) {
             let source = kit_source_at(&root, GameId::Halo3);
-            let reader = TagLoader::new(&source);
+            let reader = crate::tag_files::test_kits::kit_loader(&source);
             assert_eq!(level_particle_throttle(&reader, "levels\\multi\\riverworld\\riverworld", GameId::Halo3), ParticleThrottle::of(3.0, false), "riverworld's entry 0 is 1, MCC's 3");
         }
     }
 
     /// With the Reach kit: the level throttle's reals are the scenario's
     /// own entry 0. m05 sets `decorator fade dist scale` 7 (MCC: ×3 into
-    /// [0, 8] = 8), m70 0.95; the control: a scenario without one falls back
+    /// [0, 8] = 8: blam-render's Reach decorator tests), m70 0.95; the control: a scenario without one falls back
     /// to the rasterizer globals' default (1).
     #[test]
     fn a_levels_throttle_reals_are_its_scenarios() {
         use crate::tag_files::test_kits::kit_root;
         use crate::tag_files::test_kits::kit_source_at;
-        use crate::tag_files::tag_loader::TagLoader;
-        use blam_render::decorators::decorators_reach::MCC_VIDEO_SETTING;
-        use blam_render::decorators::decorators_reach::mcc_decorator_throttle;
         use blam_tags::game::GameId;
         let Some(root) = kit_root(GameId::HaloReach) else { return };
         let source = kit_source_at(&root, GameId::HaloReach);
-        let reader = TagLoader::new(&source);
+        let reader = crate::tag_files::test_kits::kit_loader(&source);
         let field = "decorator fade dist scale";
         assert_eq!(level_throttle_real(&reader, "levels\\solo\\m05\\m05", field), Some(7.0));
-        assert_eq!(mcc_decorator_throttle(7.0, MCC_VIDEO_SETTING), 8.0);
         assert_eq!(level_throttle_real(&reader, "levels\\solo\\m70\\m70", field), Some(0.95));
         assert_eq!(level_throttle_real(&reader, "levels\\no_such\\level", field), Some(1.0), "the control: the default throttle");
     }

@@ -14,6 +14,7 @@ pub mod decorator_set_model;
 pub mod decorator_set_patch;
 pub mod decorator_lod_reach;
 pub mod decorator_bake_halo4;
+pub mod decorator_draw;
 pub mod decorator_draw_halo4;
 pub mod decorators_halo4;
 

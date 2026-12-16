@@ -3,8 +3,8 @@
 
 #[cfg(test)]
 mod tests {
-    use blam_sim::objects::object_placement::{CreationOptions, ObjectType};
-    use blam_sim::scenario::scenario_zone_state::level_load;
+    use crate::objects::object_placement::{CreationOptions, ObjectType};
+    use crate::scenario::scenario_zone_state::level_load;
 
     use blam_tags::game::GameId;
 
@@ -14,7 +14,7 @@ mod tests {
     /// `0x1409618B0`) and draws them. Control: marker 38 moved far below the world is still not created.
     #[test]
     fn riverworld_respawn_markers_are_created() {
-        use blam_sim::objects::object_placement::objects_create_from_scenario;
+        use crate::objects::object_placement::objects_create_from_scenario;
         let tags = blam_tags::test_kits::game_kit_tags(GameId::Halo3).unwrap_or_default();
         let file = tags.join("levels/multi/riverworld/riverworld.scenario");
         if !file.exists() {
@@ -22,7 +22,7 @@ mod tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::Halo3, &tags, &definitions);
+        let provider = crate::tag_files::BackendTags::kit_folder(GameId::Halo3, &tags, &definitions);
         let options = CreationOptions::default();
         let level = level_load(&provider, "levels\\multi\\riverworld\\riverworld", None, &options).expect("riverworld loads");
         let marker = |block: u32| {

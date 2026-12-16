@@ -20,7 +20,7 @@ use crate::render::render_objects_static_lighting_halo1::brightness;
 use crate::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, Halo1LightDefinition};
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_loader::TagLoader;
-use crate::tag_files::tag_options_halo1::PeriodicFunction;
+use crate::tag_files::tag_options_halo1::{CeOption as _, PeriodicFunction};
 use blam_tags::bitmap::SamplerKind;
 
 /// What a `light` tag adds to CE-E's definition for drawing it: the colour

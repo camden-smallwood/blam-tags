@@ -66,11 +66,10 @@ use crate::effects::effects::EffectTimes;
 use crate::effects::effects::ONE_TICK;
 use crate::effects::screen_effect::Gen3ScreenSettings;
 use crate::effects::screen_effect::read_h4_screen_settings;
-use crate::tag_files::tag_loader::TagReader;
+use crate::tag_files::tag_loader::TagLoader;
 use crate::render::render_view::View;
 use crate::render::render_view::view_frame_of;
 use crate::render::camera_fx_settings::CameraFxValues;
-use blam_tags::tag_file_backends::TagSource;
 
 /// `k_real_epsilon` in `evaluate_falloff` (M 0x1403BD2D0's `0.000099999997`).
 const REAL_EPSILON: f32 = 1.0e-4;
@@ -251,7 +250,7 @@ pub struct H4AreaScreenEffect {
 
 impl H4AreaScreenEffect {
     /// The tag at `path`, None where it does not load or no definition renders.
-    pub fn read(reader: &TagReader, path: &str) -> Option<Arc<Self>> {
+    pub fn read(reader: &TagLoader, path: &str) -> Option<Arc<Self>> {
         let tag = reader.load(path, "area_screen_effect", *b"sefc").ok()?;
         let root = tag.root();
         let in_turn = has_flag(root, "global flags", "play sequentially - ignore delay settings");
@@ -410,9 +409,9 @@ pub fn h4_view_exposure(values: &CameraFxValues, stops: f32) -> (f32, f32) {
 /// Every screen effect datum the started effects of a level make at rest
 /// (module doc), with the scenario's global effect.
 pub fn h4_level_screen(
-    objects: &crate::objects::object_placement::Halo3LevelObjects,
+    objects: &crate::objects::object_placement::LevelObjects,
     flags: &[&crate::scenario::scenario_level_assembly_halo4::Halo4AttachedAtFlag],
-    source: &TagSource,
+    reader: &TagLoader,
     definitions: &std::path::Path,
     scenario: &str,
     time: f32,
@@ -424,7 +423,7 @@ pub fn h4_level_screen(
     let group = u32::from_be_bytes(*b"sefc");
     let mut placed = Vec::new();
     let mut read: Vec<(String, Option<Arc<H4AreaScreenEffect>>)> = Vec::new();
-    crate::objects::object_lights_halo4::effect_hosts(objects, flags, source, definitions, &mut |reader, tag, markers, scale_of, to_world| {
+    crate::objects::object_lights_halo4::effect_hosts(objects, flags, reader, definitions, &mut |reader, tag, markers, scale_of, to_world| {
         crate::effects::effects::for_each_attached_part(reader, tag, |part| {
             if part.group != group || part.effect.once {
                 return;
@@ -461,13 +460,12 @@ pub fn h4_level_screen(
             }
         });
     });
-    let reader = TagReader::new(source);
     let global = reader
         .load(scenario, "scenario", *b"scnr")
         .ok()
         .and_then(|tag| tag.root().read_tag_ref_path("global screen effect"))
         .filter(|path| !path.is_empty())
-        .and_then(|path| H4AreaScreenEffect::read(&reader, &path))
+        .and_then(|path| H4AreaScreenEffect::read(reader, &path))
         .map(|effect| effect.as_global());
     H4LevelScreen::new(placed, global, time)
 }

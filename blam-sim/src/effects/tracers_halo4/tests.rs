@@ -312,7 +312,7 @@ fn two_tracers_get_different_seeds_inside_the_unit_range() {
 /// name fails here; `has_flag` alone would read it as never set.
 #[test]
 fn appearance_flags_are_the_definitions_options_at_their_places() {
-    let path = crate::core::bundled::locate_definitions_root().join("halo4_mcc/tracer_system.json");
+    let path = blam_tags::test_kits::definitions_root().join("halo4_mcc/tracer_system.json");
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect("the tracer definitions"))
             .expect("JSON");

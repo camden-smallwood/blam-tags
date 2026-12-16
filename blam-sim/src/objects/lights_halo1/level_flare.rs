@@ -23,7 +23,7 @@ use crate::render::render_view::View;
 use crate::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, SKY_LIGHT_FLARE_DISTANCE};
 use crate::tag_files::tag_fields::{argb, elements, has_flag, has_flag_in_any};
 use crate::tag_files::tag_loader::TagLoader;
-use crate::tag_files::tag_options_halo1::PeriodicFunction;
+use crate::tag_files::tag_options_halo1::{CeOption as _, PeriodicFunction};
 use blam_tags::bitmap::SamplerKind;
 
 /// The view's right, up and back axes (the frustum's view-to-world axes,
@@ -704,11 +704,6 @@ mod tests {
         let sprites = ce_flare_sprites(&t, &source, &v, 0.0);
         assert_eq!((sprites[0].color, sprites[0].tint), ([1.0, 0.5, 0.25], 1.0));
         assert_eq!((sprites[1].color, sprites[1].tint), ([0.2, 0.4, 0.6], 0.3));
-        let block = flare_block(&t, &source, 1, &v, 0.0);
-        assert_eq!(block.len(), 112);
-        let source = flare_wgsl();
-        let module = naga::front::wgsl::parse_str(&source).expect("the flare WGSL parses");
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("the flare WGSL validates");
     }
 
     /// The occlusion square moves toward the viewer by its radius, or along
