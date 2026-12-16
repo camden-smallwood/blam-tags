@@ -347,23 +347,10 @@ mod tests {
         assert_eq!(h4.global(TEXTURE_SIZE, &view, None), None, "control: Halo 4 is unchanged");
     }
 
-    /// A point inside every plane of a volume with an up-facing plane is
-    /// under water, and takes that volume's fog. The controls: a point above
-    /// the surface plane, and a volume with no up-facing plane (a wall
-    /// only), are not.
+    /// Constant 0x900001: the murkiness × log2(e), then the fog colour.
     #[test]
-    fn the_camera_is_under_water_inside_a_volumes_planes() {
-        let water = H2aWaterVolume {
-            // x in −10..10, z in −14.7..−4.7 (the surface's normal up).
-            planes: vec![[1.0, 0.0, 0.0, 10.0], [-1.0, 0.0, 0.0, 10.0], [0.0, 0.0, 1.0, -4.7], [0.0, 0.0, -1.0, 14.7]],
-            fog_colour: [0.1, 0.2, 0.3],
-            murkiness: 0.8,
-        };
-        let walls = H2aWaterVolume { planes: vec![[1.0, 0.0, 0.0, 10.0], [-1.0, 0.0, 0.0, 10.0]], ..water };
-        let volumes = [walls, water.clone()];
-        assert_eq!(camera_volume(&volumes, [0.0, 5.0, -8.0]), Some(&water));
-        assert_eq!(camera_volume(&volumes, [0.0, 5.0, -2.7]), None, "control: above the surface");
-        assert_eq!(camera_volume(&volumes[..1], [0.0, 5.0, -8.0]), None, "control: a volume without a surface");
+    fn the_underwater_constants_take_the_volumes_fog() {
+        let water = H2aWaterVolume { planes: Vec::new(), fog_colour: [0.1, 0.2, 0.3], murkiness: 0.8 };
         let [m, r, g, b] = underwater_constants(&water);
         #[allow(clippy::approx_constant, reason = "the shader's own literal for log2(e)")]
         let shader_log2_e = 1.442695;

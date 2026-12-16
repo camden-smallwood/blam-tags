@@ -42,7 +42,7 @@ use blam_tags::game::GameId;
 pub fn placement_transform_of(game: GameId, placement: &Placement) -> [f32; 12] {
     if game == GameId::Halo2 {
         let p = placement.position;
-        crate::objects::object_placement::placement_transform([p.x, p.y, p.z], placement.rotation, placement.scale_or_one())
+        crate::objects::object_placement_halo2::placement_transform([p.x, p.y, p.z], placement.rotation, placement.scale_or_one())
     } else {
         placement_transform(placement)
     }
