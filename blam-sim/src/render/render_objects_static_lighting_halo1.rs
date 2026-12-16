@@ -959,9 +959,45 @@ impl CeObjectLighting {
     }
 }
 
+/// Whether an object may cast a shadow by its object flags, as `render_object`
+/// (MCC `0x82FDE0`) tests them before its size and darkness: `0x40000` clear
+/// (`casts_shadow`, `halo1_casts_shadow`), and not hidden (flag bit 0,
+/// which `object_set_visibility`, X360 `HCEX_Release` `0x836EF1F0`, sets
+/// while the object is not visible; `object_new` hides an object whose
+/// definition has no model) unless it has a parent (object + 212 in MCC
+/// is not NONE). Not ported: the first-person player unit's skip.
+pub fn object_may_cast_shadow(casts_shadow: bool, hidden: bool, has_parent: bool) -> bool {
+    casts_shadow && (!hidden || has_parent)
+}
+
+/// Whether a caster may ever cast: its shadow colour is dark enough
+/// (`1 − brightness > 0.19`).
+pub fn dark_enough(shadow_color: [f32; 3]) -> bool {
+    1.0 - brightness(shadow_color) > 0.19
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bright lighting under an object never casts; a dark one does.
+    /// `render_object`'s flag gate: a hidden object with no parent casts
+    /// nothing; the control, the same object attached to a parent, or
+    /// shown, casts; flag `0x40000` stops either.
+    #[test]
+    fn a_hidden_object_without_a_parent_casts_no_shadow() {
+        assert!(!object_may_cast_shadow(true, true, false), "hidden, no parent");
+        assert!(object_may_cast_shadow(true, true, true), "control: hidden with a parent casts");
+        assert!(object_may_cast_shadow(true, false, false), "control: shown casts");
+        assert!(!object_may_cast_shadow(false, false, true), "flag 0x40000 set");
+    }
+
+    #[test]
+    fn only_dark_shadow_colours_cast() {
+        assert!(!dark_enough([1.0; 3]));
+        assert!(!dark_enough([0.85; 3]));
+        assert!(dark_enough([0.5; 3]));
+    }
 
     /// The cryotube's root node, `(−0.707107, 0, 0, 0.707107)`, carries its
     /// `bounding offset` (−0.1, 0.45, 0) to (−0.1, 0, 0.45): up, as the
