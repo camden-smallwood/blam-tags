@@ -19,6 +19,8 @@ use crate::tag_files::tag_options_halo1::CeOption;
 use crate::tag_files::tag_options_halo1::ce_options;
 use crate::math::random_math_halo1::CeRandom;
 
+pub mod geometry;
+
 /// The time `flag_render` gives the update that settles a flag first.
 pub const SETTLE: f32 = 5.0;
 /// The radius `flag_update` gives each point.
