@@ -1,0 +1,1 @@
+//! Decorators on the GPU (Ares draws them inside `render_structure`; a Rust module here).
