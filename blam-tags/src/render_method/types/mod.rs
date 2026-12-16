@@ -47,17 +47,19 @@ impl std::fmt::Display for RenderMethodError {
 impl std::error::Error for RenderMethodError {}
 
 // =============================================================================
-// TagBlockIndex — bit-packed (start_index : 10, count : 6)
+// TagBlockRange — bit-packed (start_index : 10, count : 6)
 // =============================================================================
 
-/// 16-bit packed `(count, start_index)` reference into another tag
-/// block. The runtime spells this `s_tag_block_index` with bitfields
+/// 16-bit packed `(count, start_index)` range of another tag block's
+/// elements. Bungie spells this `s_tag_block_index` (Ares
+/// `render_methods/render_method_definitions.h:120`) with bitfields
 /// `start_index : 10; count : 6;` — equivalently
-/// `count = packed >> 10`, `start = packed & 0x3FF`.
+/// `count = packed >> 10`, `start = packed & 0x3FF`. Named a range here: an
+/// element index is the generated `TagBlockIndex<T>`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct TagBlockIndex(pub u16);
+pub struct TagBlockRange(pub u16);
 
-impl TagBlockIndex {
+impl TagBlockRange {
     /// Pack `start` and `count`, which must fit their 10 and 6 bits; out of
     /// range is a debug-build panic, and in release the high bits are lost.
     /// Use [`Self::try_new`] where the values come from tag data.
@@ -127,14 +129,14 @@ pub struct RenderMethodRoutingInfo {
 // =============================================================================
 
 /// Per-pass index table inside a [`RenderMethodPostprocessDefinition`]
-/// (6 bytes). Three `TagBlockIndex` slices into bitmaps, vertex real
+/// (6 bytes). Three `TagBlockRange` slices into bitmaps, vertex real
 /// constants, and pixel real constants — postprocess only ever needs
 /// these three (other constant types are pre-baked).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderMethodPostprocessPass {
-    pub bitmaps: TagBlockIndex,
-    pub vertex_real_constants: TagBlockIndex,
-    pub pixel_real_constants: TagBlockIndex,
+    pub bitmaps: TagBlockRange,
+    pub vertex_real_constants: TagBlockRange,
+    pub pixel_real_constants: TagBlockRange,
 }
 
 /// Per-pass index table inside a [`RenderMethodTemplate`] (32 bytes
@@ -146,18 +148,18 @@ pub struct RenderMethodPostprocessPass {
 /// different submit function per slot.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderMethodTemplatePass {
-    pub bitmaps:                       TagBlockIndex,
-    pub vertex_real_constants:         TagBlockIndex,
-    pub vertex_int_constants:          TagBlockIndex,
-    pub vertex_bool_constants:         TagBlockIndex,
-    pub pixel_real_constants:          TagBlockIndex,
-    pub pixel_int_constants:           TagBlockIndex,
-    pub pixel_bool_constants:          TagBlockIndex,
-    pub extern_bitmaps:                TagBlockIndex,
-    pub extern_vertex_real_constants:  TagBlockIndex,
-    pub extern_vertex_int_constants:   TagBlockIndex,
-    pub extern_pixel_real_constants:   TagBlockIndex,
-    pub extern_pixel_int_constants:    TagBlockIndex,
+    pub bitmaps:                       TagBlockRange,
+    pub vertex_real_constants:         TagBlockRange,
+    pub vertex_int_constants:          TagBlockRange,
+    pub vertex_bool_constants:         TagBlockRange,
+    pub pixel_real_constants:          TagBlockRange,
+    pub pixel_int_constants:           TagBlockRange,
+    pub pixel_bool_constants:          TagBlockRange,
+    pub extern_bitmaps:                TagBlockRange,
+    pub extern_vertex_real_constants:  TagBlockRange,
+    pub extern_vertex_int_constants:   TagBlockRange,
+    pub extern_pixel_real_constants:   TagBlockRange,
+    pub extern_pixel_int_constants:    TagBlockRange,
     /// Registers in the pass's pixel and vertex parameter cbuffers. Halo 4
     /// and H2A passes have no such fields, so both read as 0 there and the
     /// packers size the buffer from the routing instead.
@@ -190,7 +192,7 @@ pub struct RenderMethodPostprocessTexture {
     /// live. `bitmap_path` still binds whenever there is not.
     pub extern_texture_mode: Option<RenderMethodBitmapExternMode>,
     pub texture_transform_constant_index: i8,
-    pub texture_transform_overlay_indices: TagBlockIndex,
+    pub texture_transform_overlay_indices: TagBlockRange,
 }
 
 /// One `locked parameters` element of a template: the parameter, by name and
@@ -340,8 +342,8 @@ pub struct RenderMethodPostprocessDefinition {
     /// Bool constants are packed one bit per parameter into a single
     /// `u32` (Ares: `m_bool_constants`).
     pub bool_constants: u32,
-    /// One `TagBlockIndex` per [`EntryPoint`], indexing into `passes`.
-    pub entry_points: Vec<TagBlockIndex>,
+    /// One `TagBlockRange` per [`EntryPoint`], indexing into `passes`.
+    pub entry_points: Vec<TagBlockRange>,
     pub passes: Vec<RenderMethodPostprocessPass>,
     pub routing_info: Vec<RenderMethodRoutingInfo>,
     pub overlays: Vec<RenderMethodAnimatedParameter>,
@@ -366,11 +368,11 @@ pub struct RenderMethodPostprocessDefinition {
 pub struct RenderMethodTemplate {
     pub vertex_shader_path: String,
     pub pixel_shader_path: String,
-    /// One `TagBlockIndex` per entry point, indexing into `passes`; a
+    /// One `TagBlockRange` per entry point, indexing into `passes`; a
     /// count of 0 is an entry point the template doesn't support. (The
     /// template's `available entry points` flags say the same and are not
     /// read: Halo 3's 18 names couldn't hold Reach's 30.)
-    pub entry_points: Vec<TagBlockIndex>,
+    pub entry_points: Vec<TagBlockRange>,
     pub passes: Vec<RenderMethodTemplatePass>,
     pub routing_info: Vec<RenderMethodRoutingInfo>,
     /// Name table for float (real) constants. Index from a routing

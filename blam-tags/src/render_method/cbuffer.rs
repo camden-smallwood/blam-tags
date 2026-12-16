@@ -45,7 +45,7 @@ use crate::tag_function::TagFunction;
 
 use super::types::{
     RenderMethod, RenderMethodAnimatedParameterType, RenderMethodOptionParameter,
-    RenderMethodParameter, RenderMethodParameterType, RenderMethodTemplate, TagBlockIndex,
+    RenderMethodParameter, RenderMethodParameterType, RenderMethodTemplate, TagBlockRange,
 };
 use crate::math::ArgbColor;
 
@@ -664,7 +664,7 @@ fn pack_cbuffer_at_time(
     stage: Stage,
 ) -> Option<ResolvedCbuffer> {
     // Look up the entry_point → pass mapping. `entry_points[ep]` is a
-    // TagBlockIndex; `.start()` is the pass index. `.count() == 0` means
+    // TagBlockRange; `.start()` is the pass index. `.count() == 0` means
     // the entry point isn't supported by this rmt2.
     let entry_block = rmt2.entry_points.get(entry_point)?;
     if entry_block.count() == 0 {
@@ -672,7 +672,7 @@ fn pack_cbuffer_at_time(
     }
     let pass = rmt2.passes.get(entry_block.start() as usize)?;
 
-    let (routing_block, parameters_size, expected_pool): (TagBlockIndex, u16, u8) = match stage {
+    let (routing_block, parameters_size, expected_pool): (TagBlockRange, u16, u8) = match stage {
         Stage::Pixel => (
             pass.pixel_real_constants,
             pass.pixel_parameters_size,
