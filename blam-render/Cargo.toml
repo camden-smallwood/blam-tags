@@ -1,0 +1,25 @@
+[package]
+name = "blam-render"
+version = "0.1.0"
+edition = "2024"
+description = "Draws what blam-sim describes, with wgpu: the rasterizer, the render passes, the caches and the shot harness. No UI."
+
+[dependencies]
+blam-tags = { path = "../blam-tags" }
+blam-sim = { path = "../blam-sim" }
+blam-shade = { path = "../blam-shade" }
+wgpu = { version = "30", default-features = false, features = ["dx12", "glsl", "metal", "parking_lot", "static-dxc", "std", "vulkan", "wgsl"] }
+naga = { version = "=30.0.0", features = ["glsl-in", "wgsl-in", "msl-out", "spv-out", "hlsl-out", "wgsl-out"] }
+bytemuck = { version = "1", features = ["derive"] }
+
+[features]
+# The shot harness and goldens, for this crate's tests and a host's.
+test-support = ["blam-sim/test-support", "blam-shade/test-support"]
+
+[dev-dependencies]
+blam-tags = { path = "../blam-tags", features = ["test-kits"] }
+blam-sim = { path = "../blam-sim", features = ["test-support"] }
+blam-shade = { path = "../blam-shade", features = ["test-support"] }
+
+[lints]
+workspace = true
