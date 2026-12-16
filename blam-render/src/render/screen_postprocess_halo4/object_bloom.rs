@@ -28,7 +28,8 @@ use std::sync::Arc;
 use crate::render::screen_postprocess_halo4::{BLOOM_DIVISORS, H4BloomChain, H4BloomSettings, h4_bloom_chain, pass_shader};
 use crate::render::views::object_view_halo4::composite_vertex_stage;
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderCache, ShaderStage, StageSource};
-use crate::render::screen_postprocess_halo2::{screen_instance, screen_layout};
+use crate::render::screen_postprocess_halo2::screen_instance;
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::{PassState, SamplerState, ShaderId};
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -252,7 +253,7 @@ impl H4BloomCurve {
     pub fn new(settings: &H4BloomSettings, base: u32, grading: MaterialTexture, grading_scale: [f32; 3], grading_offset: [f32; 3]) -> Self {
         let vertex = composite_vertex_stage();
         let fragment = curve_fragment_stage(settings, grading_scale, grading_offset);
-        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_layout().id(), interface: Some(Arc::new(curve_interface())), state: curve_state() };
+        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_quad_layout().id(), interface: Some(Arc::new(curve_interface())), state: curve_state() };
         let textures = vec![MaterialTexture::frame(TargetRef::Frame(base + TEMP), SamplerState::point_clamp()), MaterialTexture::frame(TargetRef::Hdr, SamplerState::point_clamp()), grading];
         Self { vertex, fragment, pass, textures }
     }

@@ -170,7 +170,7 @@ pub fn skinned_vertex_position(desc: &MeshDesc, i: usize, bones: &[[f32; 4]]) ->
     let position = mesh_vertex_position(desc, i);
     let read = |semantic: &str| -> Option<[f32; 4]> {
         let location = blam_shade::hlsl::wgpu_layout::attribute_location(semantic)?;
-        let attribute = desc.layout.attributes.iter().find(|a| a.location == location && a.format == crate::render::render_mesh::VertexFormat::Float32x4)?;
+        let attribute = desc.layout.attributes.iter().find(|a| a.location == location && a.format == crate::rasterizer::rasterizer_vertex_definitions::VertexFormat::Float32x4)?;
         let at = i * desc.layout.stride as usize + attribute.offset as usize;
         let bytes = desc.vertices.get(at..at + 16)?;
         Some(std::array::from_fn(|k| f32::from_le_bytes([bytes[4 * k], bytes[4 * k + 1], bytes[4 * k + 2], bytes[4 * k + 3]])))
@@ -210,7 +210,8 @@ pub fn stacked_test_scene() -> LevelScene {
     use blam_tags::math::matrix_math::translation;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use crate::render::render_instance::{Instance, InstanceLighting, PickId};
-    use crate::render::render_mesh::{MeshEntry, MeshId, MeshPart, PartKind, VertexLayout};
+    use crate::render::render_mesh::{MeshEntry, MeshId, MeshPart, PartKind};
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
     // `VertexLayout::plain`: position, normal, lightmap texcoord.
     let mut vertices = Vec::new();
     for [x, y] in [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]] {

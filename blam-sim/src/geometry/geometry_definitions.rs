@@ -5,10 +5,8 @@
 
 use blam_tags::game::GameId;
 use blam_tags::geometry::{CompressionBounds, read_compression_bounds_at_path};
-use blam_tags::math::{RealPoint2d, RealPoint3d, RealVector3d};
 use blam_tags::render_model::{
-    GeometryPartType, IndexFormatPolicy, MeshVertexType, PrtVertexType, RenderMesh, RenderMeshSubpart, SortingPosition,
-    extract_render_geometry_meshes_at_with,
+    IndexFormatPolicy, MeshPartFlags, MeshVertexType, PrtVertexType, RenderMesh, extract_render_geometry_meshes_at_with,
 };
 use blam_tags::typed_enums::SchemaEnum;
 use blam_tags::{TagFile, TagStruct};
@@ -37,17 +35,29 @@ pub struct LevelGeometry {
     pub meshes: Vec<LevelMesh>,
 }
 
-/// One mesh.
+/// One mesh: the one [`RenderMesh`] (vertices, indices, parts with their
+/// flags, subparts, vertex type) and where the level places it. Not a second
+/// mesh type: it derefs to its [`RenderMesh`].
 #[derive(Debug, Clone, Default)]
 pub struct LevelMesh {
-    pub vertices: Vec<LevelVertex>,
-    pub indices: Vec<u32>,
-    pub parts: Vec<LevelPart>,
-    pub subparts: Vec<RenderMeshSubpart>,
-    pub vertex_type: MeshVertexType,
+    pub mesh: RenderMesh,
     pub prt: Option<PrtStream>,
     pub owner: MeshOwner,
     pub per_vertex_lighting_offset: Option<u32>,
+}
+
+impl std::ops::Deref for LevelMesh {
+    type Target = RenderMesh;
+
+    fn deref(&self) -> &RenderMesh {
+        &self.mesh
+    }
+}
+
+impl std::ops::DerefMut for LevelMesh {
+    fn deref_mut(&mut self) -> &mut RenderMesh {
+        &mut self.mesh
+    }
 }
 
 /// Whose mesh it is.
@@ -63,69 +73,20 @@ impl Default for MeshOwner {
     }
 }
 
-/// One vertex, decompressed.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct LevelVertex {
-    pub position: RealPoint3d,
-    pub texcoord: RealPoint2d,
-    pub normal: RealVector3d,
-    pub tangent: RealVector3d,
-    pub binormal: RealVector3d,
-    pub lightmap_texcoord: RealPoint2d,
-    pub color: RealVector3d,
-    /// The raw vertex's `texcoord1`, the second UV (Halo 4 and H2AMP; zero
-    /// before), decompressed as `texcoord` is ([`RenderVertex::texcoord1`]).
-    /// Halo 4's `s_world_vertex` and `s_rigid_vertex` carry it at
-    /// `TEXCOORD5`, and materials read it as `texcoord.zw` (`uv2`).
-    ///
-    /// [`RenderVertex::texcoord1`]: blam_tags::render_model::RenderVertex::texcoord1
-    pub texcoord1: RealPoint2d,
-}
-
-/// One draw range.
-#[derive(Debug, Clone, Copy)]
-pub struct LevelPart {
-    pub material: u16,
-    pub index_start: u32,
-    pub index_count: u32,
-    pub part_type: GeometryPartType,
-    pub part_flags: PartFlagsByName,
-    pub sort: Option<SortingPosition>,
-}
-
-/// A part's flags, read by option name. Fields beyond these: E-B.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PartFlagsByName {
-    pub is_water_surface: bool,
-    pub per_vertex_lightmap_part: bool,
-    /// Reach / Halo 4 `transparent` (`is transparent`).
-    pub transparent: bool,
-    pub cannot_render_single_pass: bool,
-    pub cannot_render_two_pass: bool,
-    pub subparts_has_uberlights_info: bool,
-    pub has_transparent_sorting_plane: bool,
-    pub ignored_by_lightmapper: bool,
-    /// Halo 2 `override triangle list` (every kit structure part has it,
-    /// 5-h2 §C1).
-    pub override_triangle_list: bool,
-}
-
-impl PartFlagsByName {
-    /// A gen3 part's flags from its mesh record.
-    fn of<E: blam_tags_definitions::runtime::TagOptionList, S: blam_tags_definitions::runtime::FlagStorage>(
-        flags: &blam_tags_definitions::runtime::TagFlags<E, S>,
-    ) -> Self {
-        PartFlagsByName {
-            is_water_surface: flag_named(flags, "is water surface"),
-            per_vertex_lightmap_part: flag_named(flags, "per vertex lightmap part"),
-            transparent: flag_named(flags, "transparent") || flag_named(flags, "is transparent"),
-            cannot_render_single_pass: flag_named(flags, "cannot render single pass render") || flag_named(flags, "cannot single pass render"),
-            cannot_render_two_pass: flag_named(flags, "cannot render two pass") || flag_named(flags, "cannot two pass"),
-            subparts_has_uberlights_info: flag_named(flags, "subparts has uberlights info"),
-            has_transparent_sorting_plane: flag_named(flags, "has transparent sorting plane"),
-            ignored_by_lightmapper: flag_named(flags, "ignored by lightmapper"),
-            override_triangle_list: false,
-        }
+/// A gen3 part's flags from its mesh record, read by option name.
+fn part_flags_of<E: blam_tags_definitions::runtime::TagOptionList, S: blam_tags_definitions::runtime::FlagStorage>(
+    flags: &blam_tags_definitions::runtime::TagFlags<E, S>,
+) -> MeshPartFlags {
+    MeshPartFlags {
+        is_water_surface: flag_named(flags, "is water surface"),
+        per_vertex_lightmap_part: flag_named(flags, "per vertex lightmap part"),
+        transparent: flag_named(flags, "transparent") || flag_named(flags, "is transparent"),
+        cannot_render_single_pass: flag_named(flags, "cannot render single pass render") || flag_named(flags, "cannot single pass render"),
+        cannot_render_two_pass: flag_named(flags, "cannot render two pass") || flag_named(flags, "cannot two pass"),
+        subparts_has_uberlights_info: flag_named(flags, "subparts has uberlights info"),
+        has_transparent_sorting_plane: flag_named(flags, "has transparent sorting plane"),
+        ignored_by_lightmapper: flag_named(flags, "ignored by lightmapper"),
+        override_triangle_list: false,
     }
 }
 
@@ -262,49 +223,17 @@ fn read_prt_streams(root: &TagStruct<'_>, geometry: &str, records: &[MeshRecord]
 /// A decoded mesh with its parts' flags attached (the derived layer drops
 /// them, 01 §A2).
 fn level_mesh(
-    mesh: RenderMesh,
+    mut mesh: RenderMesh,
     record: Option<&MeshRecord>,
     prt: Option<PrtStream>,
     owner: MeshOwner,
     per_vertex_lighting_offset: Option<u32>,
 ) -> LevelMesh {
-    let vertices = mesh
-        .vertices
-        .iter()
-        .map(|v| LevelVertex {
-            position: v.position,
-            texcoord: v.texcoord,
-            normal: v.normal,
-            tangent: v.tangent,
-            binormal: v.binormal,
-            lightmap_texcoord: v.lightmap_texcoord,
-            color: v.vert_color,
-            texcoord1: v.texcoord1,
-        })
-        .collect();
-    let parts = mesh
-        .parts
-        .iter()
-        .enumerate()
-        .map(|(pi, p)| LevelPart {
-            material: p.material_index,
-            index_start: p.index_start,
-            index_count: p.index_count,
-            part_type: p.part_type,
-            part_flags: record.and_then(|r| r.parts.get(pi)).map(|r| PartFlagsByName::of(&r.flags)).unwrap_or_default(),
-            sort: p.sort_position,
-        })
-        .collect();
-    LevelMesh {
-        vertices,
-        indices: mesh.indices,
-        parts,
-        subparts: mesh.subparts,
-        vertex_type: record.and_then(|r| r.vertex_type.name()).and_then(MeshVertexType::from_schema_name).unwrap_or_default(),
-        prt,
-        owner,
-        per_vertex_lighting_offset,
+    for (pi, part) in mesh.parts.iter_mut().enumerate() {
+        part.flags = record.and_then(|r| r.parts.get(pi)).map(|r| part_flags_of(&r.flags)).unwrap_or_default();
     }
+    mesh.vertex_type = record.and_then(|r| r.vertex_type.name()).and_then(MeshVertexType::from_schema_name).unwrap_or_default();
+    LevelMesh { mesh, prt, owner, per_vertex_lighting_offset }
 }
 
 // Halo 3's baked occlusion: each mesh's `PRT vertex type` picks an entry point

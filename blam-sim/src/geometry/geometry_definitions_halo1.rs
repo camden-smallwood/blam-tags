@@ -13,7 +13,7 @@
 
 use blam_tags::math::{RealPoint2d, RealPoint3d, RealVector3d};
 
-use crate::geometry::geometry_definitions::LevelVertex;
+use blam_tags::render_model::RenderVertex;
 
 /// Bytes a rendered vertex.
 pub const RENDERED_VERTEX_SIZE: usize = 56;
@@ -48,24 +48,24 @@ fn f32_at(blob: &[u8], at: usize) -> f32 {
 }
 
 /// Vertex `v` of a material's blob. The texcoord is as stored (V down, as
-/// the game samples it). [`LevelVertex::color`] is the lightmap vertex's
+/// the game samples it). [`RenderVertex::vert_color`] is the lightmap vertex's
 /// incident radiosity vector, not unit length (its squared length is the
 /// "radiosity accuracy", 1-ce §3.3); zero with no lightmap stream.
-pub fn blob_vertex(blob: &[u8], count: usize, layout: BlobLayout, v: usize) -> LevelVertex {
+pub fn blob_vertex(blob: &[u8], count: usize, layout: BlobLayout, v: usize) -> RenderVertex {
     let o = v * RENDERED_VERTEX_SIZE;
     let f = |k: usize| f32_at(blob, o + 4 * k);
-    let mut out = LevelVertex {
+    let mut out = RenderVertex {
         position: RealPoint3d { x: f(0), y: f(1), z: f(2) },
         normal: RealVector3d { i: f(3), j: f(4), k: f(5) },
         binormal: RealVector3d { i: f(6), j: f(7), k: f(8) },
         tangent: RealVector3d { i: f(9), j: f(10), k: f(11) },
         texcoord: RealPoint2d { x: f(12), y: f(13) },
-        ..LevelVertex::default()
+        ..RenderVertex::default()
     };
     if layout == BlobLayout::WithLightmap {
         let l = count * RENDERED_VERTEX_SIZE + v * LIGHTMAP_VERTEX_SIZE;
         let g = |k: usize| f32_at(blob, l + 4 * k);
-        out.color = RealVector3d { i: g(0), j: g(1), k: g(2) };
+        out.vert_color = RealVector3d { i: g(0), j: g(1), k: g(2) };
         out.lightmap_texcoord = RealPoint2d { x: g(3), y: g(4) };
     }
     out

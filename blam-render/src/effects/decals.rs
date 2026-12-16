@@ -89,7 +89,7 @@ use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
 use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_stages::DrawOrder;
 use crate::render::render_stages::PassFilter;
 use crate::render::render_stages::Select;
@@ -110,7 +110,7 @@ use crate::render::render::LayerOutput;
 use crate::render::render::LayerStage;
 use crate::render::render::LayerTargets;
 use crate::render::render::MethodRef;
-use crate::render::render::attribute;
+use crate::rasterizer::rasterizer_vertex_definitions::attribute;
 use crate::render::render::pick_kind;
 use crate::render::render::push_f32s;
 
@@ -128,8 +128,8 @@ pub const DECAL_VERTEX_BYTES: u32 = 56;
 /// `s_world_vertex` on PC (`hlsl_vertex_types_fx:39`), floats, at the
 /// semantics' fixed locations.
 pub fn decal_layout() -> VertexLayout {
-    use crate::render::render_mesh::VertexFormat::Float32x2;
-    use crate::render::render_mesh::VertexFormat::Float32x3;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat::Float32x2;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat::Float32x3;
     VertexLayout {
         stride: DECAL_VERTEX_BYTES,
         attributes: vec![

@@ -101,7 +101,7 @@ use crate::render::render_lens_flares::OcclusionPatch;
 use crate::render::render_lens_flares::project;
 #[cfg(any(test, feature = "test-support"))]
 use crate::render::render_lens_flares::flare_taps;
-use crate::sky_atm::atmosphere_fog_reach::screen_quad_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;

@@ -33,7 +33,7 @@ use crate::render::render_distortions::distortion_state;
 use crate::render::render_distortions::frame_copy_sampler;
 use crate::effects::particle_emitter::PARTICLE_ENTRY;
 use crate::effects::particle_emitter::fragment_stage;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::effects::particle_emitter::stage_ids;
 use crate::effects::particle_emitter::vertex_stage;
 use blam_sim::bitmaps::bitmap_images::Image;
@@ -220,7 +220,7 @@ impl MaterialPasses for ParticleMaterial {
         } else {
             return None;
         };
-        Some(PassRef { vertex: self.stages.0, fragment: Some(self.stages.1), layout: particle_layout().id(), interface: None, state })
+        Some(PassRef { vertex: self.stages.0, fragment: Some(self.stages.1), layout: placeholder_layout().id(), interface: None, state })
     }
 
     fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {

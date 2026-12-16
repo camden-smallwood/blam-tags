@@ -92,7 +92,7 @@ use crate::effects::particle_emitter_material::MaterialFeed;
 use crate::effects::particle_emitter_material::ParticleMaterial;
 use crate::effects::particle_emitter_material::map_texture;
 use crate::effects::particle_emitter::depth_terms;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render_methods::render_method_submit::pass_state;
 use crate::render_methods::render_method_submit_halo1::image_texture;
 use crate::rasterizer::rasterizer_states::BlendKey;
@@ -381,7 +381,7 @@ impl QuadPart {
 impl MaterialPasses for QuadPart {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        (entry == self.entry).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: particle_layout().id(), interface: None, state: self.state.clone() })
+        (entry == self.entry).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: self.state.clone() })
     }
 
     /// The map, and the depth the fade reads.
@@ -424,7 +424,7 @@ fn add_placeholder(scene: &mut Scene, material: Arc<dyn MaterialPasses>, indices
     let id = MaterialId(scene.materials.len() as u32);
     scene.materials.push(MaterialEntry { passes: material });
     let mesh = MeshDesc {
-        layout: particle_layout(),
+        layout: placeholder_layout(),
         vertices: Arc::from(vec![0u8; indices as usize * 4]),
         indices: Arc::from((0..indices).collect::<Vec<u32>>()),
         parts: vec![MeshPart { index_start: 0, index_count: indices, material: id, kind: PartKind::Transparent, sort: Some(SortPoint { position: sort, farther: 0.0, plane: None }) }],

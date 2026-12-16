@@ -174,7 +174,7 @@ impl MaterialPasses for LightApplyMaterial {
         (entry == LIGHT_APPLY).then(|| PassRef {
             vertex: self.vertex.id(),
             fragment: Some(self.fragment.id()),
-            layout: crate::render::render_lightmap_shadows::position_layout().id(),
+            layout: crate::rasterizer::rasterizer_vertex_definitions::position_layout().id(),
             interface: None,
             state: light_apply_state(),
         })

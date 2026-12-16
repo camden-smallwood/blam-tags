@@ -577,7 +577,7 @@ mod tests {
         use crate::render::render_mesh::PartKind;
         use crate::render::render_instance::PickId;
         use crate::render::render_scene::Scene;
-        use crate::render::render_mesh::VertexLayout;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
         use crate::render::render_stages::ClearValues;
         use crate::render::render_plain::{self as plain, PlainColour, PlainMaterial, plain_frame};
         use crate::render::{FrameDesc, run_frame};

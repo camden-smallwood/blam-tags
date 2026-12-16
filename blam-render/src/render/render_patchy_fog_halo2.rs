@@ -45,7 +45,7 @@ use crate::render::screen_postprocess_halo2::H2ScreenStage;
 use crate::render::screen_postprocess_halo2::LINEAR_CLAMP;
 use crate::render::screen_postprocess_halo2::ScreenCoord;
 use crate::render::screen_postprocess_halo2::ScreenVertex;
-use crate::render::screen_postprocess_halo2::screen_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use crate::render::screen_postprocess_halo2::screen_stage;
 use crate::render::screen_postprocess_halo2::screen_state;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
@@ -226,7 +226,7 @@ impl H2PatchyMaterial {
             PatchyPass::Layers => screen_state(BlendKey::NONE, wgpu::CompareFunction::Always),
             PatchyPass::Composite => screen_state(fog_blend().0, wgpu::CompareFunction::Always),
         };
-        let pass_ref = PassRef { vertex: stage.vertex.id(), fragment: Some(stage.fragment.id()), layout: screen_layout().id(), interface: Some(stage.interface.clone()), state };
+        let pass_ref = PassRef { vertex: stage.vertex.id(), fragment: Some(stage.fragment.id()), layout: screen_quad_layout().id(), interface: Some(stage.interface.clone()), state };
         Ok(Self { entry, pass, stage, pass_ref, shared, source })
     }
 

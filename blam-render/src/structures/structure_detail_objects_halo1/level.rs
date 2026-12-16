@@ -49,9 +49,9 @@ use crate::rasterizer::ShaderId;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -79,7 +79,6 @@ use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
 use crate::render::render_stages::StageDesc;
 use crate::render::render_visibility::VisibleSet;
-use blam_shade::hlsl::wgpu_layout::attribute_location;
 use blam_shade::interface::TextureKind as InterfaceTextureKind;
 use blam_tags::bitmap::SamplerKind;
 
@@ -112,7 +111,7 @@ const CORNERS: [[f32; 4]; 4] = [[1.0, 1.0, 0.5, 0.0], [0.0, 1.0, -0.5, 0.0], [0.
 /// The detail-object vertex at the fixed locations the translated stages
 /// read: `POSITION0`, `COLOR0`, `COLOR1`.
 pub fn detail_layout() -> VertexLayout {
-    let at = |semantic: &str| attribute_location(semantic).expect("a semantic of the fixed table");
+    let at = crate::rasterizer::rasterizer_vertex_definitions::location;
     VertexLayout {
         stride: DETAIL_STRIDE,
         attributes: vec![

@@ -170,8 +170,8 @@ use blam_tags::math::real_math::Aabb;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
-use crate::render::render_mesh::StreamStep;
-use crate::render::render_mesh::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::StreamStep;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
 use crate::render::render_mesh::layout_id_with;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
@@ -193,7 +193,7 @@ use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::StorageData;
 use crate::render::render_mesh::StreamDesc;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_stages::DrawOrder;
 use crate::render::render_stages::PassFilter;
 use crate::render::render_stages::Select;
@@ -221,7 +221,7 @@ use crate::render::render::LayerOutput;
 use crate::render::render::LayerStage;
 use crate::render::render::LayerTargets;
 use crate::render::render::MethodRef;
-use crate::render::render::attribute;
+use crate::rasterizer::rasterizer_vertex_definitions::attribute;
 use crate::render::render::missing_texture;
 use crate::render::render::pick_kind;
 use crate::render::render::push_f32s;
@@ -317,9 +317,9 @@ pub const WATER_VERTEX_BYTES: u32 = 240;
 /// `PC_WATER_TESSELLATION`, `water_fx:188-208`), every attribute float, at
 /// its semantic's fixed location.
 pub fn water_layout() -> VertexLayout {
-    use crate::render::render_mesh::VertexFormat::Float32x2;
-    use crate::render::render_mesh::VertexFormat::Float32x3;
-    use crate::render::render_mesh::VertexFormat::Float32x4;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat::Float32x2;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat::Float32x3;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat::Float32x4;
     let mut attributes = Vec::new();
     for (i, semantic) in ["POSITION0", "POSITION1", "POSITION2", "POSITION3", "POSITION4", "POSITION5", "POSITION6", "POSITION7", "TEXCOORD0"]
         .into_iter()
@@ -1554,8 +1554,8 @@ pub fn halo3_water_with(
             };
             let part = usize::from(water_part.part);
             let Some(record) = mesh.parts.get(part) else { continue };
-            let made_material = *made.entry((bsp.index, record.material)).or_insert_with(|| {
-                let method = bsp.structure.materials.get(usize::from(record.material))?;
+            let made_material = *made.entry((bsp.index, record.material_index)).or_insert_with(|| {
+                let method = bsp.structure.materials.get(usize::from(record.material_index))?;
                 // Water's definition has one vertex type, `water`; S-2 ignores
                 // the one asked for.
                 let (inner, inner_entry) =
@@ -1571,7 +1571,7 @@ pub fn halo3_water_with(
                 Some((id, tessellated))
             });
             let Some((material, tessellated)) = made_material else {
-                out.notes.push(format!("water: bsp {} material {} gave no material", bsp.index, record.material));
+                out.notes.push(format!("water: bsp {} material {} gave no material", bsp.index, record.material_index));
                 continue;
             };
             let pad = if tessellated { displacement_reach(water) } else { 0.0 };
@@ -1644,11 +1644,11 @@ mod tests {
     use blam_sim::physics::water_physics::*;
     use blam_sim::effects::ripples::*;
 
-    use blam_sim::geometry::geometry_definitions::{LevelPart, LevelVertex};
+    use blam_tags::render_model::{RenderMeshPart, RenderVertex};
     use blam_tags::math::{RealPoint2d, RealPoint3d, RealVector3d};
 
-    fn vertex(x: f32, y: f32, z: f32) -> LevelVertex {
-        LevelVertex {
+    fn vertex(x: f32, y: f32, z: f32) -> RenderVertex {
+        RenderVertex {
             position: RealPoint3d { x, y, z },
             texcoord: RealPoint2d { x: x * 0.1, y: y * 0.1 },
             tangent: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
@@ -1658,14 +1658,14 @@ mod tests {
         }
     }
 
-    fn part(material: u16, index_start: u32, index_count: u32) -> LevelPart {
-        LevelPart {
-            material,
+    fn part(material: u16, index_start: u32, index_count: u32) -> RenderMeshPart {
+        RenderMeshPart {
+            material_index: material,
             index_start,
             index_count,
             part_type: blam_tags::render_model::GeometryPartType::OpaqueNonShadowing,
-            part_flags: Default::default(),
-            sort: None,
+            sort_position: None,
+            flags: Default::default(),
         }
     }
 
@@ -1673,9 +1673,12 @@ mod tests {
     /// whose second is opaque (0..3).
     fn mesh() -> (LevelMesh, MeshWater) {
         let mesh = LevelMesh {
-            vertices: vec![vertex(0.0, 0.0, 0.0), vertex(1.0, 0.0, 0.0), vertex(0.0, 1.0, 0.0), vertex(1.0, 1.0, 0.5)],
-            indices: vec![0, 1, 2, 0, 1, 2, 1, 3, 2],
-            parts: vec![part(0, 3, 6), part(1, 0, 3)],
+            mesh: blam_tags::render_model::RenderMesh {
+                vertices: vec![vertex(0.0, 0.0, 0.0), vertex(1.0, 0.0, 0.0), vertex(0.0, 1.0, 0.0), vertex(1.0, 1.0, 0.5)],
+                indices: vec![0, 1, 2, 0, 1, 2, 1, 3, 2],
+                parts: vec![part(0, 3, 6), part(1, 0, 3)],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let water = MeshWater {

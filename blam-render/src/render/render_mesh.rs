@@ -11,124 +11,11 @@ use blam_tags::math::real_math::BoundingSphere;
 use crate::render_methods::render_method_submit::MaterialId;
 use crate::rasterizer::VertexLayoutId;
 use crate::rasterizer::rasterizer_states::VertexBufferDesc;
+use crate::rasterizer::rasterizer_vertex_definitions::{StreamStep, VertexLayout};
 
 /// A mesh's index in [`Scene::meshes`](crate::render::render_scene::Scene::meshes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MeshId(pub u32);
-
-/// A vertex attribute's format. The renderer's own list, so layouts hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VertexFormat {
-    Float32,
-    Float32x2,
-    Float32x3,
-    Float32x4,
-    Unorm8x4,
-    Snorm8x4,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
-    Snorm16x2,
-    #[allow(dead_code)]
-    Snorm16x4,
-    #[allow(dead_code)]
-    Unorm16x2,
-    #[allow(dead_code)]
-    Unorm16x4,
-    #[allow(dead_code)]
-    Uint8x4,
-    #[allow(dead_code)]
-    Uint16x4,
-    Uint32,
-}
-
-impl VertexFormat {
-    pub fn wgpu(self) -> wgpu::VertexFormat {
-        match self {
-            Self::Float32 => wgpu::VertexFormat::Float32,
-            Self::Float32x2 => wgpu::VertexFormat::Float32x2,
-            Self::Float32x3 => wgpu::VertexFormat::Float32x3,
-            Self::Float32x4 => wgpu::VertexFormat::Float32x4,
-            Self::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
-            Self::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
-            Self::Snorm16x2 => wgpu::VertexFormat::Snorm16x2,
-            Self::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
-            Self::Unorm16x2 => wgpu::VertexFormat::Unorm16x2,
-            Self::Unorm16x4 => wgpu::VertexFormat::Unorm16x4,
-            Self::Uint8x4 => wgpu::VertexFormat::Uint8x4,
-            Self::Uint16x4 => wgpu::VertexFormat::Uint16x4,
-            Self::Uint32 => wgpu::VertexFormat::Uint32,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn size(self) -> u32 {
-        self.wgpu().size() as u32
-    }
-}
-
-/// One attribute of a vertex buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VertexAttribute {
-    /// The shader location.
-    pub location: u32,
-    pub format: VertexFormat,
-    /// Byte offset in the vertex.
-    pub offset: u32,
-}
-
-/// A vertex layout: one interleaved buffer.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct VertexLayout {
-    pub stride: u32,
-    pub attributes: Vec<VertexAttribute>,
-}
-
-impl VertexLayout {
-    /// The layout every Phase 1 mesh uses and `stages/plain.rs` reads:
-    /// position (0), normal (1) and lightmap coordinate (2), all floats,
-    /// 32 bytes (the level scene's `LEVEL_VERTEX_STRIDE` records).
-    pub fn plain() -> Self {
-        let attribute = |location, format, offset| VertexAttribute { location, format, offset };
-        Self {
-            stride: 32,
-            attributes: vec![
-                attribute(0, VertexFormat::Float32x3, 0),
-                attribute(1, VertexFormat::Float32x3, 12),
-                attribute(2, VertexFormat::Float32x2, 24),
-            ],
-        }
-    }
-
-    /// The layout's id: a stable hash of its stride and attributes.
-    pub fn id(&self) -> VertexLayoutId {
-        let mut hasher = std::hash::DefaultHasher::new();
-        self.hash(&mut hasher);
-        VertexLayoutId(hasher.finish() as u32)
-    }
-
-    /// The layout as a pipeline's vertex buffer.
-    pub fn buffer_desc(&self) -> VertexBufferDesc {
-        self.buffer_desc_stepped(StreamStep::Vertex)
-    }
-
-    /// The layout as a pipeline's vertex buffer read once per `step`.
-    pub fn buffer_desc_stepped(&self, step: StreamStep) -> VertexBufferDesc {
-        VertexBufferDesc {
-            stride: u64::from(self.stride),
-            step: step.wgpu(),
-            attributes: self
-                .attributes
-                .iter()
-                .map(|a| wgpu::VertexAttribute {
-                    format: a.format.wgpu(),
-                    offset: u64::from(a.offset),
-                    shader_location: a.location,
-                })
-                .collect(),
-        }
-    }
-}
 
 /// What an extra stream carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,23 +29,6 @@ pub enum StreamKind {
     Prt,
     /// A baked colour a vertex (Halo 3's `mesh has vertex color`).
     VertexColor,
-}
-
-/// How often a bound stream advances: once a vertex, or once an instance
-/// of the draw (`D3DSTREAMSOURCE_INSTANCEDATA`, `D3D11_INPUT_PER_INSTANCE_DATA`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StreamStep {
-    Vertex,
-    Instance,
-}
-
-impl StreamStep {
-    pub fn wgpu(self) -> wgpu::VertexStepMode {
-        match self {
-            Self::Vertex => wgpu::VertexStepMode::Vertex,
-            Self::Instance => wgpu::VertexStepMode::Instance,
-        }
-    }
 }
 
 /// An extra vertex stream: lightmap UV, per-vertex probe, PRT, or a
@@ -318,6 +188,7 @@ impl MeshEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rasterizer::rasterizer_vertex_definitions::{VertexAttribute, VertexFormat};
 
     #[test]
     fn layouts_with_the_same_attributes_share_an_id() {
@@ -340,7 +211,7 @@ mod tests {
 
     fn bc_mesh(streams: Vec<StreamDesc>) -> MeshDesc {
         MeshDesc {
-            layout: VertexLayout { stride: 12, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 }] },
+            layout: crate::rasterizer::rasterizer_vertex_definitions::position_layout(),
             vertices: Arc::from(vec![0u8; 36]),
             indices: Arc::from(vec![0u32, 1, 2]),
             parts: Vec::new(),

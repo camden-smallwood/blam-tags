@@ -269,7 +269,7 @@ fn count(model: &StructureBspModel, geometry: &LevelGeometry, lightmap: Option<&
         let vertices = mesh.vertices.len() as u32;
         c.bad_indices += mesh.indices.iter().filter(|&&i| i >= vertices).count();
         for p in &mesh.parts {
-            if p.material as usize >= model.materials.len() {
+            if p.material_index as usize >= model.materials.len() {
                 c.material_out_of_range += 1;
             }
             if p.index_start as usize + p.index_count as usize > mesh.indices.len() {
@@ -281,7 +281,7 @@ fn count(model: &StructureBspModel, geometry: &LevelGeometry, lightmap: Option<&
         let Some(mesh) = cluster.mesh.and_then(|m| geometry.meshes.get(m as usize)) else { continue };
         for p in &mesh.parts {
             c.drawn_parts += 1;
-            let k = cluster_part_lighting(model.game, lightmap, ci, p, model.materials.get(p.material as usize));
+            let k = cluster_part_lighting(model.game, lightmap, ci, p, model.materials.get(p.material_index as usize));
             c.kind(k, 1);
         }
     }
@@ -816,7 +816,7 @@ fn halo1_clusters_keep_their_own_surfaces() {
         .sum();
     assert!(shared_triangles > 0 && shared_triangles <= s.shared_surfaces, "{shared_triangles} shared triangles, {} extra memberships", s.shared_surfaces);
     // a30_a lightmaps[0]/materials[0], vertex 0 (1-ce §2.2).
-    let first = &g.meshes.iter().flat_map(|m| m.parts.iter().map(move |p| (m, p))).find(|(_, p)| p.material == 0).unwrap();
+    let first = &g.meshes.iter().flat_map(|m| m.parts.iter().map(move |p| (m, p))).find(|(_, p)| p.material_index == 0).unwrap();
     let v = first.0.vertices.iter().find(|v| (v.position.x - 86.204).abs() < 1e-3);
     assert!(v.is_some(), "a30_a material 0's first vertex decodes little-endian");
     // Unlit materials (the `bitmap = −1` lightmap) take default lighting.

@@ -403,7 +403,7 @@ impl H2LensFlareMaterial {
         let pass_ref = PassRef {
             vertex: vertex.id(),
             fragment: Some(fragment.id()),
-            layout: crate::effects::particle_emitter::particle_layout().id(),
+            layout: crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout().id(),
             interface: Some(Arc::new(interface)),
             state: lens_flare_state(r.flags & reflection_flags::OCCLUDED_BY_SOLID_OBJECTS != 0),
         };

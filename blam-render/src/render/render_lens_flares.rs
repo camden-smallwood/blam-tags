@@ -74,6 +74,7 @@
 
 #[cfg(test)]
 use std::borrow::Cow;
+use crate::rasterizer::rasterizer_vertex_definitions::position_texcoord_layout;
 
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::tag_files::BackendTags;
@@ -496,8 +497,6 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
 use blam_tags::math::real_math::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -515,7 +514,6 @@ use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_mesh::VertexLayout;
 use crate::render::render_stages::ClearValues;
 use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::TargetRef;
@@ -719,22 +717,12 @@ pub fn flare_quad(material: MaterialId) -> MeshDesc {
     let corners = [([-1.0f32, -1.0], [0.0f32, 1.0]), ([1.0, -1.0], [1.0, 1.0]), ([1.0, 1.0], [1.0, 0.0]), ([-1.0, 1.0], [0.0, 0.0])];
     let vertices: Vec<u8> = corners.iter().flat_map(|(p, uv)| [p[0], p[1], 0.0, uv[0], uv[1]]).flat_map(|v| v.to_le_bytes()).collect();
     MeshDesc {
-        layout: flare_layout(),
+        layout: position_texcoord_layout(),
         vertices: std::sync::Arc::from(vertices),
         indices: std::sync::Arc::from(vec![0u32, 1, 2, 0, 2, 3]),
         parts: vec![MeshPart { index_start: 0, index_count: 6, material, kind: PartKind::Opaque, sort: None }],
         streams: Vec::new(),
         bounds: Aabb { min: [-1.0, -1.0, 0.0], max: [1.0, 1.0, 0.0] },
-    }
-}
-
-fn flare_layout() -> VertexLayout {
-    VertexLayout {
-        stride: 20,
-        attributes: vec![
-            VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 },
-            VertexAttribute { location: 2, format: VertexFormat::Float32x2, offset: 12 },
-        ],
     }
 }
 
@@ -781,7 +769,7 @@ impl MaterialPasses for FlareMaterial {
         } else {
             return None;
         };
-        Some(PassRef { vertex: stages.0.id(), fragment: Some(stages.1.id()), layout: flare_layout().id(), interface: None, state })
+        Some(PassRef { vertex: stages.0.id(), fragment: Some(stages.1.id()), layout: position_texcoord_layout().id(), interface: None, state })
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
@@ -1247,7 +1235,7 @@ use crate::rasterizer::rasterizer_occlusion_queries::MAX_FLARES as MAX_FLARE_QUE
 use crate::rasterizer::rasterizer_occlusion_queries::flare_counts_wgsl;
 use crate::rasterizer::rasterizer_occlusion_queries::result_target;
 use crate::effects::particle_emitter_material::map_texture;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render::render_sprite_dx9::QuadLook;
 use crate::render::render_sprite_dx9::flare_corners;
 use crate::render::render_sprite_dx9::quad_state;
@@ -1584,7 +1572,7 @@ impl MaterialPasses for Halo3FlareMaterial {
             return None;
         }
         self.feed.storage(self.index)?;
-        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: particle_layout().id(), interface: None, state: self.state.clone() })
+        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: self.state.clone() })
     }
 
     /// Its map, and the resolve's result target.
@@ -1653,7 +1641,7 @@ impl Halo3ObjectFlares {
         }
         let reach = 1.0e5;
         scene.meshes.push(MeshEntry {
-            desc: MeshDesc { layout: particle_layout(), vertices: Arc::from(vec![0u8; 6 * 4]), indices: Arc::from(indices), parts, streams: Vec::new(), bounds: Aabb { min: [-reach; 3], max: [reach; 3] } },
+            desc: MeshDesc { layout: placeholder_layout(), vertices: Arc::from(vec![0u8; 6 * 4]), indices: Arc::from(indices), parts, streams: Vec::new(), bounds: Aabb { min: [-reach; 3], max: [reach; 3] } },
         });
         scene.instances.push(Instance {
             mesh: MeshId(scene.meshes.len() as u32 - 1),

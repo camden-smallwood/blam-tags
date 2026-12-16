@@ -68,7 +68,7 @@ use blam_sim::bitmaps::bitmap_images::Image;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
-use crate::render_methods::render_method_submit::skinned_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;

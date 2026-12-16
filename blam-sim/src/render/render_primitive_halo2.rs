@@ -254,13 +254,13 @@ pub fn section_part_draws(p: &BackendTags, bsp: &LoadedBsp, shaders: &mut Halo2S
             if matches!(part.part_type, GeometryPartType::OpaqueNotDrawn | GeometryPartType::LightmapOnly) {
                 continue;
             }
-            let shader = bsp.structure.materials.get(usize::from(part.material)).filter(|r| !r.path.is_empty()).and_then(|r| shaders.get(p, r));
-            let c = part.sort.as_ref().map_or([0.0; 3], |s| [s.position.x, s.position.y, s.position.z]);
+            let shader = bsp.structure.materials.get(usize::from(part.material_index)).filter(|r| !r.path.is_empty()).and_then(|r| shaders.get(p, r));
+            let c = part.sort_position.as_ref().map_or([0.0; 3], |s| [s.position.x, s.position.y, s.position.z]);
             out.push(SectionPartDraw {
                 kind,
                 mesh: mesh_index,
                 part: pi as u16,
-                material: part.material,
+                material: part.material_index,
                 shader,
                 lightmap_mode: mode,
                 lightmap_image,

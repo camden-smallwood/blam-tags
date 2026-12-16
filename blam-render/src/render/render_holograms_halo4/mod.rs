@@ -94,7 +94,8 @@ use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderCache, ShaderStage, StageSource};
 use blam_sim::render::render_view::View;
 use crate::gpu_particle::particle_emitter_gpu_halo4::{bound_texture, sampler_groups};
-use crate::render::screen_postprocess_halo2::{screen_instance, screen_layout, screen_quad};
+use crate::render::screen_postprocess_halo2::{screen_instance, screen_quad};
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use crate::render_methods::render_method_submit::{MemberValue, write_member};
 use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey};
 use crate::rasterizer::rasterizer_render_targets::DEPTH_FORMAT;
@@ -386,7 +387,7 @@ impl H4HologramCurve {
     pub fn new(base: u32) -> Self {
         let vertex = curve_vertex_stage();
         let fragment = curve_fragment_stage();
-        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_layout().id(), interface: Some(Arc::new(curve_interface())), state: replacing_state() };
+        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_quad_layout().id(), interface: Some(Arc::new(curve_interface())), state: replacing_state() };
         let textures = vec![MaterialTexture::frame(TargetRef::Frame(base + TEMP), SamplerState::point_clamp()), MaterialTexture::frame(TargetRef::Hdr, SamplerState::point_clamp())];
         Self { vertex, fragment, pass, textures, scale: Mutex::new([HOLOGRAM_BLOOM.highlight, HOLOGRAM_BLOOM.inherent, HOLOGRAM_BLOOM.self_illum, 1.0]) }
     }

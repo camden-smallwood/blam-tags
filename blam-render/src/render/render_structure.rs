@@ -57,7 +57,7 @@ use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
 use crate::render::render_mesh::SortPlane;
 use crate::render::render_mesh::SortPoint;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_visibility::VisibleSet;
 
 use crate::render::render_debug_structure::{DebugColour, debug_frame, material_colour};
@@ -315,9 +315,9 @@ fn mesh_desc(mesh: &LevelMesh, material_base: u32) -> MeshDesc {
         .map(|part| MeshPart {
             index_start: part.index_start,
             index_count: part.index_count,
-            material: MaterialId(material_base + u32::from(part.material)),
-            kind: if part.part_flags.transparent { PartKind::Transparent } else { PartKind::Opaque },
-            sort: part.sort.map(|s| SortPoint { position: [s.position.x, s.position.y, s.position.z], farther: 0.0, plane: None }),
+            material: MaterialId(material_base + u32::from(part.material_index)),
+            kind: if part.flags.transparent { PartKind::Transparent } else { PartKind::Opaque },
+            sort: part.sort_position.map(|s| SortPoint { position: [s.position.x, s.position.y, s.position.z], farther: 0.0, plane: None }),
         })
         .collect();
     MeshDesc {
@@ -345,7 +345,7 @@ pub fn build_level_scene(level: &Level) -> LevelScene {
         material_base.push((bsp.index, base_material));
         cluster_counts.push((bsp.index, bsp.structure.clusters.len() as u16));
         let materials = bsp.structure.materials.len().max(
-            bsp.geometry.meshes.iter().flat_map(|m| m.parts.iter()).map(|p| usize::from(p.material) + 1).max().unwrap_or(0),
+            bsp.geometry.meshes.iter().flat_map(|m| m.parts.iter()).map(|p| usize::from(p.material_index) + 1).max().unwrap_or(0),
         );
         for material in 0..materials {
             let colour = material_colour(base_material + material as u32);
@@ -578,16 +578,16 @@ fn odst_visr(source: &LevelSource, odst: &OdstLevelAssembly, notes: &mut Vec<Str
 /// layer: `render_cluster_mesh_part` skips them, 1-h3 §2.3) with the
 /// record's plane and radius, which `add_element` takes for the plane split
 /// (Ares `render_structure.cpp:483, 586`).
-fn halo3_parts(mesh: &LevelMesh, mut material: impl FnMut(&blam_sim::geometry::geometry_definitions::LevelPart) -> u32) -> Vec<MeshPart> {
+fn halo3_parts(mesh: &LevelMesh, mut material: impl FnMut(&blam_tags::render_model::RenderMeshPart) -> u32) -> Vec<MeshPart> {
     mesh.parts
         .iter()
-        .filter(|part| part.part_type != GeometryPartType::LightmapOnly && !part.part_flags.is_water_surface)
+        .filter(|part| part.part_type != GeometryPartType::LightmapOnly && !part.flags.is_water_surface)
         .map(|part| MeshPart {
             index_start: part.index_start,
             index_count: part.index_count,
             material: MaterialId(material(part)),
-            kind: if part.part_flags.transparent { PartKind::Transparent } else { PartKind::Opaque },
-            sort: part.sort.map(|s| SortPoint { position: [s.position.x, s.position.y, s.position.z], farther: 0.0, plane: Some(SortPlane { plane: [s.plane.i, s.plane.j, s.plane.k, s.plane.d], radius: s.radius }) }),
+            kind: if part.flags.transparent { PartKind::Transparent } else { PartKind::Opaque },
+            sort: part.sort_position.map(|s| SortPoint { position: [s.position.x, s.position.y, s.position.z], farther: 0.0, plane: Some(SortPlane { plane: [s.plane.i, s.plane.j, s.plane.k, s.plane.d], radius: s.radius }) }),
         })
         .collect()
 }
@@ -689,19 +689,19 @@ fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assemb
                     .and_then(|b| lightmap?.per_vertex.get(usize::from(b)))
                     .filter(|b| b.vertex_count() == mesh.vertices.len());
                 let parts = halo3_parts(mesh, |part| {
-                    let kind = cluster_part_lighting(game, lightmap, usize::from(cluster), part, material_ref(part.material));
+                    let kind = cluster_part_lighting(game, lightmap, usize::from(cluster), part, material_ref(part.material_index));
                     let mut lighting = Halo3Lighting::from_record(kind, None);
                     if lighting == Halo3Lighting::PerVertex && per_vertex.is_none() {
                         lighting = Halo3Lighting::Default;
                     }
                     builder.request(MaterialAsk {
                         bsp: bsp_index,
-                        material: part.material,
-                        method: material_ref(part.material),
+                        material: part.material_index,
+                        method: material_ref(part.material_index),
                         lighting,
                         vertex: VertexKind::World,
                         per_vertex_layout: per_vertex.is_some(),
-                        colour: colour(part.material),
+                        colour: colour(part.material_index),
                     })
                 });
                 let (layout, vertices) = match per_vertex {
@@ -761,12 +761,12 @@ fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assemb
                 let parts = halo3_parts(mesh, |part| {
                     builder.request(MaterialAsk {
                         bsp: bsp_index,
-                        material: part.material,
-                        method: material_ref(part.material),
+                        material: part.material_index,
+                        method: material_ref(part.material_index),
                         lighting,
                         vertex: VertexKind::Rigid,
                         per_vertex_layout: per_vertex.is_some(),
-                        colour: colour(part.material),
+                        colour: colour(part.material_index),
                     })
                 });
                 instance.mesh = match (per_vertex, uvs) {
@@ -827,7 +827,7 @@ fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assemb
         source.game,
         &composed.placed.cloth,
         &out.scene,
-        u64::from(crate::render_methods::render_method_submit::SKINNED_STRIDE),
+        u64::from(crate::rasterizer::rasterizer_vertex_definitions::SKINNED_STRIDE),
         56,
         |spare, _| Box::new(move |vertices, _| crate::render::views::object_view::skinned_vertices(vertices, spare)),
         &mut composed.notes,
@@ -1022,18 +1022,21 @@ pub(crate) fn test_triangle(
     offset: f32,
     part_type: GeometryPartType,
 ) -> LevelMesh {
-    use blam_sim::geometry::geometry_definitions::{LevelPart, LevelVertex};
+    use blam_tags::render_model::{RenderMesh, RenderMeshPart, RenderVertex};
     use blam_tags::math::{RealPoint2d, RealVector3d};
-    let v = |x: f32, y: f32| LevelVertex {
+    let v = |x: f32, y: f32| RenderVertex {
         position: RealPoint3d { x: x + offset, y, z: 0.0 },
         normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
         lightmap_texcoord: RealPoint2d { x, y },
         ..Default::default()
     };
     LevelMesh {
-        vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)],
-        indices: vec![0, 1, 2],
-        parts: vec![LevelPart { material, index_start: 0, index_count: 3, part_type, part_flags: Default::default(), sort: None }],
+        mesh: RenderMesh {
+            vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)],
+            indices: vec![0, 1, 2],
+            parts: vec![RenderMeshPart { material_index: material, index_start: 0, index_count: 3, part_type, sort_position: None, flags: Default::default() }],
+            ..Default::default()
+        },
         owner,
         ..Default::default()
     }

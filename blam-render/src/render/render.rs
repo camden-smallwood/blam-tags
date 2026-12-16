@@ -2031,7 +2031,7 @@ pub mod tests {
     use crate::render::render_mesh::MeshPart;
     use crate::render::render_mesh::PartKind;
     use crate::render::render_mesh::SortPoint;
-    use crate::render::render_mesh::VertexLayout;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
     use crate::render_methods::render_method_submit::EntryName;
     use crate::render::render_stages::ClearValues;
     use crate::render::render_stages::PassFilter;
@@ -2605,7 +2605,7 @@ mod gpu_gates {
     use crate::render::render_mesh::MeshEntry;
     use crate::render::render_mesh::MeshPart;
     use crate::render::render_mesh::PartKind;
-    use crate::render::render_mesh::VertexLayout;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
     use crate::render::render_plain::PlainColour;
     use crate::render::render_plain::PlainMaterial;
     use crate::render::render_plain::plain_frame;
@@ -3375,7 +3375,7 @@ struct Record { row0: vec4<f32>, row1: vec4<f32>, row2: vec4<f32>, fade: vec4<f3
             (entry == plain::MATERIAL).then(|| crate::render_methods::render_method_submit::PassRef {
                 vertex: self.vertex.id(),
                 fragment: Some(self.fragment.id()),
-                layout: crate::render::render_mesh::VertexLayout::plain().id(),
+                layout: crate::rasterizer::rasterizer_vertex_definitions::VertexLayout::plain().id(),
                 interface: Some(Arc::new(interface)),
                 state: plain::opaque_state(),
             })
@@ -3496,9 +3496,9 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) colour: vec4<f32> 
     }
 
     /// The corners and colour at locations 1-4, from byte `at`.
-    fn triangle_attributes(at: u32) -> Vec<crate::render::render_mesh::VertexAttribute> {
-        use crate::render::render_mesh::VertexAttribute;
-        use crate::render::render_mesh::VertexFormat;
+    fn triangle_attributes(at: u32) -> Vec<crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute> {
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
         let mut attributes: Vec<VertexAttribute> = (0..3).map(|k| VertexAttribute { location: 1 + k, format: VertexFormat::Float32x3, offset: at + 12 * k }).collect();
         attributes.push(VertexAttribute { location: 4, format: VertexFormat::Float32x4, offset: at + 36 });
         attributes
@@ -3522,8 +3522,8 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) colour: vec4<f32> 
     /// The engine's water patch per triangle, expanded on the CPU: each patch
     /// vertex carries its triangle's corners and colour, then its `bc`.
     fn expanded_patches(triangles: &[[f32; 13]]) -> MeshDesc {
-        use crate::render::render_mesh::VertexAttribute;
-        use crate::render::render_mesh::VertexFormat;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
         let (patch, patch_indices) = crate::render::render_water::water_patch();
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
@@ -3551,8 +3551,6 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) colour: vec4<f32> 
     /// One shared patch (`bc` per vertex) and the triangles as a
     /// per-instance stream.
     fn instanced_patches(triangles: &[[f32; 13]]) -> MeshDesc {
-        use crate::render::render_mesh::VertexAttribute;
-        use crate::render::render_mesh::VertexFormat;
         use crate::render::render_mesh::StreamDesc;
         let (patch, patch_indices) = crate::render::render_water::water_patch();
         let vertices: Vec<u8> = patch.iter().flat_map(|bc| floats(&bc[..])).collect();
@@ -3560,7 +3558,7 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) colour: vec4<f32> 
         let stream: Vec<u8> = triangles.iter().flat_map(|t| floats(&t[..])).collect();
         let index_count = indices.len() as u32;
         MeshDesc {
-            layout: VertexLayout { stride: 12, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 }] },
+            layout: crate::rasterizer::rasterizer_vertex_definitions::position_layout(),
             vertices: Arc::from(vertices),
             indices: Arc::from(indices),
             parts: vec![MeshPart { index_start: 0, index_count, material: MaterialId(0), kind: PartKind::Opaque, sort: None }],
@@ -3901,8 +3899,6 @@ use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::cross;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
 use crate::render_methods::render_method_submit::EntryName;
 #[cfg(test)]
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -3925,7 +3921,7 @@ use crate::render::render_instance::PickId;
 #[cfg(test)]
 use crate::render::render_mesh::SortPoint;
 #[cfg(test)]
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 #[cfg(test)]
 use crate::render::render_stages::PassFilter;
 #[cfg(test)]
@@ -4328,17 +4324,6 @@ impl MaterialPasses for ExplicitMaterial {
     fn sort_layer(&self) -> SortLayer {
         self.layer
     }
-}
-
-/// `attribute`'s fixed location (`core::hlsl::wgpu`'s table, by canonical
-/// semantic).
-pub fn location(semantic: &str) -> u32 {
-    blam_shade::hlsl::wgpu_layout::attribute_location(semantic).unwrap_or_else(|| panic!("{semantic} has no fixed location"))
-}
-
-/// A vertex attribute at `semantic`'s fixed location.
-pub fn attribute(semantic: &str, format: VertexFormat, offset: u32) -> VertexAttribute {
-    VertexAttribute { location: location(semantic), format, offset }
 }
 
 /// Little-endian `f32`s.
@@ -4859,7 +4844,7 @@ pub mod gpu_test {
     use crate::render::render_instance::PickId;
     use crate::render::render_scene::Scene;
     use crate::render_methods::render_method_submit::VertexKind;
-    use crate::render::render_mesh::VertexLayout;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
     use crate::render::render_stages::ClearValues;
     use crate::render::render_stages::FrameDesc;
     use crate::render::render_stages::StageDesc;

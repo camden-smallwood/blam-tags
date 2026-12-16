@@ -26,11 +26,11 @@
 //!   (`shader_type_is_transparent`): `shader_environment` is the opaque one.
 
 use blam_tags::game::GameId;
-use blam_tags::render_model::{GeometryPartType, MeshVertexType};
+use blam_tags::render_model::{GeometryPartType, MeshPartFlags, MeshVertexType, RenderMesh, RenderMeshPart, RenderVertex};
 use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::structures::structure_bsp_definitions::{StructureCluster, StructureMarker as MarkerRecord};
 
-use crate::geometry::geometry_definitions::{GeometrySource, LevelGeometry, LevelMesh, LevelPart, LevelVertex, MeshOwner, PartFlagsByName};
+use crate::geometry::geometry_definitions::{GeometrySource, LevelGeometry, LevelMesh, MeshOwner};
 use crate::geometry::geometry_definitions_halo1::{BlobLayout, blob_layout, blob_vertex};
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecord, LightmapRecordKind};
 use crate::structures::structures::{
@@ -201,11 +201,11 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
     let mut mesh_infos = Vec::with_capacity(cluster_count);
     let mut shared_parts: Vec<Vec<SharedParts>> = vec![Vec::new(); cluster_count];
     for (ci, (per_material, shared_sets)) in tris.into_iter().zip(shared_by_cluster).enumerate() {
-        let mut vertices: Vec<LevelVertex> = Vec::new();
+        let mut vertices: Vec<RenderVertex> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         let mut parts = Vec::new();
         let mut remaps: Vec<Option<Vec<u32>>> = vec![None; materials.len()];
-        let mut add = |per_material: Vec<Vec<[u16; 3]>>, vertices: &mut Vec<LevelVertex>, indices: &mut Vec<u32>, parts: &mut Vec<LevelPart>| {
+        let mut add = |per_material: Vec<Vec<[u16; 3]>>, vertices: &mut Vec<RenderVertex>, indices: &mut Vec<u32>, parts: &mut Vec<RenderMeshPart>| {
             for (mi, list) in per_material.into_iter().enumerate() {
                 if list.is_empty() {
                     continue;
@@ -224,13 +224,13 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
                     }
                 }
                 let transparent = m.shader.group != "shader_environment";
-                parts.push(LevelPart {
-                    material: mi as u16,
+                parts.push(RenderMeshPart {
+                    material_index: mi as u16,
                     index_start,
                     index_count: indices.len() as u32 - index_start,
                     part_type: if transparent { GeometryPartType::Transparent } else { GeometryPartType::OpaqueShadowCasting },
-                    part_flags: PartFlagsByName { transparent, ..PartFlagsByName::default() },
-                    sort: None,
+                    sort_position: None,
+                    flags: MeshPartFlags { transparent, ..MeshPartFlags::default() },
                 });
             }
         };
@@ -242,11 +242,7 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
         }
         mesh_infos.push(MeshInfo { vertex_type: MeshVertexType::World, part_count: parts.len() as u32, ..MeshInfo::default() });
         meshes.push(LevelMesh {
-            vertices,
-            indices,
-            parts,
-            subparts: Vec::new(),
-            vertex_type: MeshVertexType::World,
+            mesh: RenderMesh::new(vertices, indices, parts, None),
             prt: None,
             owner: MeshOwner::Cluster(ci as u16),
             per_vertex_lighting_offset: None,

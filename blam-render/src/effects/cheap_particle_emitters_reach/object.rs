@@ -12,7 +12,7 @@ use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::cache::texture_cache::OwnedTexture;
 use crate::cache::texture_cache::TextureKey;
 use crate::cache::texture_cache::TextureSource;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render_methods::render_method_submit::pass_state;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;
@@ -176,7 +176,7 @@ impl MaterialPasses for CheapPart {
         (entry == CHEAP).then(|| PassRef {
             vertex: self.vertex.id(),
             fragment: Some(self.fragment.id()),
-            layout: particle_layout().id(),
+            layout: placeholder_layout().id(),
             interface: Some(Arc::clone(&self.interface)),
             state: self.state.clone(),
         })

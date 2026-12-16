@@ -865,7 +865,7 @@ fn xyz(p: RealPoint3d) -> [f32; 3] {
 /// (`find_render_method_index_from_collision`, Ares `:392`).
 pub(crate) fn part_material(mesh: &LevelMesh, last: u32) -> Option<u16> {
     let l = last;
-    mesh.parts.iter().find(|p| l >= p.index_start && l < p.index_start + p.index_count).map(|p| p.material)
+    mesh.parts.iter().find(|p| l >= p.index_start && l < p.index_start + p.index_count).map(|p| p.material_index)
 }
 
 /// One per-vertex probe: dominant intensity, then four terms a channel.
@@ -1413,12 +1413,12 @@ mod tests {
     /// 0.7 in z or farther than 0.1 from it.
     #[test]
     fn the_eldo_search_takes_the_upward_triangle_under_the_point() {
-        let vertex = |x: f32, y: f32, z: f32, nz: f32| crate::geometry::geometry_definitions::LevelVertex {
+        let vertex = |x: f32, y: f32, z: f32, nz: f32| blam_tags::render_model::RenderVertex {
             position: RealPoint3d { x, y, z },
             normal: RealVector3d { i: (1.0 - nz * nz).sqrt(), j: 0.0, k: nz },
             ..Default::default()
         };
-        let mesh = LevelMesh {
+        let mesh = blam_tags::render_model::RenderMesh {
             vertices: vec![
                 vertex(0.0, 0.0, 0.0, 1.0),
                 vertex(1.0, 0.0, 0.0, 1.0),
@@ -1429,16 +1429,17 @@ mod tests {
             ],
             // The floor's two triangles, then a wall standing on x = 0.
             indices: vec![0, 1, 2, 2, 1, 3, 0, 2, 4, 4, 2, 5],
-            parts: vec![crate::geometry::geometry_definitions::LevelPart {
-                material: 0,
+            parts: vec![blam_tags::render_model::RenderMeshPart {
+                material_index: 0,
                 index_start: 0,
                 index_count: 12,
                 part_type: blam_tags::render_model::GeometryPartType::OpaqueShadowCasting,
-                part_flags: Default::default(),
-                sort: None,
+                sort_position: None,
+                flags: Default::default(),
             }],
             ..Default::default()
         };
+        let mesh = LevelMesh { mesh, ..Default::default() };
         assert_eq!(eldo_instance_triangle(&mesh, [0.25, 0.25, 0.005]), Some(2), "the first floor triangle");
         assert_eq!(eldo_instance_triangle(&mesh, [0.75, 0.75, 0.005]), Some(5), "the second floor triangle");
         assert_eq!(eldo_instance_triangle(&mesh, [0.75, 0.75, 0.2]), None, "farther than 0.1 from the floor");

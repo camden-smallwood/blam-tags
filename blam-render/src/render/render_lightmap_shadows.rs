@@ -33,12 +33,13 @@
 //! object view put on the spare node rides its identity rows, as the dx9
 //! stages leave an unweighted vertex where it is).
 
+use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
 use std::sync::Arc;
 
 use crate::render_methods::render_method_submit::Halo3ObjectValues;
 use crate::render_methods::render_method_submit::NORMAL_TARGET;
 use crate::render_methods::render_method_submit::node_rows;
-use crate::render_methods::render_method_submit::skinned_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 
 use crate::render::render_lightmap_shadows_dx9::shadow_matrix;
 use crate::render::render::ModelGpuFrame;
@@ -212,7 +213,7 @@ pub fn patch_self_shadow_generate(stage: &str) -> Result<String, String> {
 /// caster (`vs_generate`, no fragment stage), and the apply (`vs_apply`,
 /// `fs_apply`: `shadow_apply.glsl`).
 pub fn self_shadow_source(depth: DepthConvention) -> String {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table");
+    let at = crate::rasterizer::rasterizer_vertex_definitions::location;
     let (position, indices, weights) = (at("POSITION0"), at("BLENDINDICES0"), at("BLENDWEIGHT0"));
     // As `patch_stage` follows a translated stage's `gl_Position`.
     let fixup = if depth == DepthConvention::GlFixup { "    c.z = (c.w - c.z) * 0.5;\n" } else { "" };
@@ -621,8 +622,7 @@ use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use blam_tags::math::real_math::Aabb;
 use crate::render::render_visibility::instance_sphere;
 use crate::render_methods::render_method_submit::DrawContext;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::Instance;
 use crate::render::render_instance::InstanceLighting;
@@ -637,7 +637,7 @@ use crate::render::render_mesh::PartKind;
 use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::StageView;
 #[cfg(test)]
@@ -739,11 +739,6 @@ pub fn mat4_floats(m: &Mat4) -> impl Iterator<Item = f32> + '_ {
 /// A stage of `source`'s entry `entry`.
 pub fn wgsl_stage(label: &'static str, source: &Arc<str>, entry: &str) -> ShaderStage {
     ShaderStage { label, source: StageSource::Wgsl(source.clone()), entry: entry.to_owned() }
-}
-
-/// A position-only layout (location 0, `Float32x3`).
-pub fn position_layout() -> VertexLayout {
-    VertexLayout { stride: 12, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 }] }
 }
 
 /// A closed mesh with outward faces (counter-clockwise seen from outside,
@@ -1856,7 +1851,7 @@ mod tests_shadows {
     /// beside it.
     fn skinned_scene() -> Scene {
         let mut scene = scenes::ground_and_cube();
-        let layout = crate::render_methods::render_method_submit::skinned_layout();
+        let layout = crate::rasterizer::rasterizer_vertex_definitions::skinned_layout();
         let cube = &mut scene.meshes[1].desc;
         cube.vertices = Arc::from(vec![0u8; 24 * layout.stride as usize]);
         cube.layout = layout;
@@ -2011,7 +2006,7 @@ mod tests_shadows {
         use crate::render::render_mesh::PartKind;
         use crate::render::render_instance::PickId;
         use crate::render::render_scene::Scene;
-        use crate::render::render_mesh::VertexLayout;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
         use crate::render::render_plain::PlainMaterial;
 
         fn mesh(quads: &[([f32; 3], [[f32; 3]; 4])]) -> MeshDesc {
@@ -2398,7 +2393,7 @@ mod tests_shadows {
         use crate::render::views::render_player_view::MaterialAsk;
         use crate::render::views::render_player_view::base_layout;
         use blam_sim::render::lighting_interface::Halo3Lighting;
-        use crate::render_methods::render_method_submit::skinned_layout;
+        use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
         let Some(source) = blam_sim::tag_files::test_kits::kit_source(game) else {
             eprintln!("no {game:?} kit, skipped");
             return;
@@ -2507,8 +2502,8 @@ mod tests_shadows {
     /// with `material` on the quad: the rig's generate and apply stages
     /// drawn on the GPU.
     fn quad_shadow_coverage(material: Arc<dyn MaterialPasses>) -> f32 {
-        use crate::render_methods::render_method_submit::SKINNED_STRIDE;
-        use crate::render_methods::render_method_submit::skinned_layout;
+        use crate::rasterizer::rasterizer_vertex_definitions::SKINNED_STRIDE;
+        use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
         let mut scene = scenes::ground_and_cube();
         let h = 0.6f32;
         let mut vertices = Vec::new();

@@ -56,7 +56,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use blam_sim::geometry::geometry_definitions::{LevelGeometry, LevelVertex, MeshOwner};
+use blam_sim::geometry::geometry_definitions::{LevelGeometry, MeshOwner};
+
+use blam_tags::render_model::RenderVertex;
 use blam_sim::render::render_fog_halo1::Halo1ViewFog;
 use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1Material, Halo1ShaderFacts, Halo1ShaderType};
 use blam_sim::scenario::scenario_lightmap::{LightmapBsp, LightmapKind};
@@ -106,7 +108,7 @@ use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::mat_row;
-use crate::render_methods::render_method_submit::skinned_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;
@@ -119,9 +121,8 @@ use blam_tags::math::real_math::Aabb;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -153,7 +154,6 @@ use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
 use crate::render::render_stages::FrameDesc;
 use crate::render::render_stages::StageDesc;
-use blam_shade::hlsl::wgpu_layout::attribute_location;
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, UniformBlock, WgpuInterface};
 use blam_tags::bitmap::SamplerKind;
 use blam_shade::translate::Target;
@@ -230,8 +230,7 @@ pub const STRUCTURE_STRIDE: u32 = 76;
 /// lightmap texcoord (`TEXCOORD1`) (stream 1), at the fixed locations the
 /// translated stages read them by semantic.
 pub fn structure_layout() -> VertexLayout {
-    let at = |semantic: &str| attribute_location(semantic).expect("a semantic of the fixed table");
-    let attribute = |semantic: &str, format, offset| VertexAttribute { location: at(semantic), format, offset };
+    use crate::rasterizer::rasterizer_vertex_definitions::attribute;
     VertexLayout {
         stride: STRUCTURE_STRIDE,
         attributes: vec![
@@ -248,7 +247,7 @@ pub fn structure_layout() -> VertexLayout {
 
 /// `vertices` as [`structure_layout`] records (texcoords as stored: V down,
 /// as the game samples them).
-pub fn structure_vertices(vertices: &[LevelVertex]) -> Vec<u8> {
+pub fn structure_vertices(vertices: &[RenderVertex]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(vertices.len() * STRUCTURE_STRIDE as usize);
     for v in vertices {
         for value in [
@@ -266,9 +265,9 @@ pub fn structure_vertices(vertices: &[LevelVertex]) -> Vec<u8> {
             v.tangent.k,
             v.texcoord.x,
             v.texcoord.y,
-            v.color.i,
-            v.color.j,
-            v.color.k,
+            v.vert_color.i,
+            v.vert_color.j,
+            v.vert_color.k,
             v.lightmap_texcoord.x,
             v.lightmap_texcoord.y,
         ] {
@@ -1586,7 +1585,7 @@ pub fn ce_mirror_glass_stage() -> StageDesc {
 
 /// `vertices` in the object stages' records: the structure's own vertex as
 /// the preview's (no skin, no weights), for the transparent passes.
-fn transparent_vertices(vertices: &[LevelVertex]) -> Result<Vec<u8>, String> {
+fn transparent_vertices(vertices: &[RenderVertex]) -> Result<Vec<u8>, String> {
     let preview: Vec<RenderModelVertex> = vertices
         .iter()
         .map(|v| RenderModelVertex {
@@ -1605,7 +1604,7 @@ fn transparent_vertices(vertices: &[LevelVertex]) -> Result<Vec<u8>, String> {
 /// The mean of the vertices a part's triangles name: where a transparent
 /// structure part sorts from when the material's `centroid` (1-ce §8.2) is
 /// not at hand.
-fn part_centroid(vertices: &[LevelVertex], indices: &[u32]) -> [f32; 3] {
+fn part_centroid(vertices: &[RenderVertex], indices: &[u32]) -> [f32; 3] {
     let mut sum = [0.0f64; 3];
     for &index in indices {
         if let Some(v) = vertices.get(index as usize) {
@@ -1749,10 +1748,11 @@ pub fn ce_bsp_structure(
 /// the parts' ranges rebased.
 fn compact_parts(
     mesh: &blam_sim::geometry::geometry_definitions::LevelMesh,
-    parts: &[blam_sim::geometry::geometry_definitions::LevelPart],
+    parts: &[blam_tags::render_model::RenderMeshPart],
 ) -> blam_sim::geometry::geometry_definitions::LevelMesh {
     let mut remap: HashMap<u32, u32> = HashMap::new();
-    let mut out = blam_sim::geometry::geometry_definitions::LevelMesh { owner: mesh.owner, vertex_type: mesh.vertex_type, ..Default::default() };
+    let mut out = blam_sim::geometry::geometry_definitions::LevelMesh { owner: mesh.owner, ..Default::default() };
+    out.vertex_type = mesh.vertex_type;
     for level_part in parts {
         let start = out.indices.len() as u32;
         let range = level_part.index_start as usize..(level_part.index_start + level_part.index_count) as usize;
@@ -1763,7 +1763,8 @@ fn compact_parts(
             });
             out.indices.push(slot);
         }
-        out.parts.push(blam_sim::geometry::geometry_definitions::LevelPart { index_start: start, index_count: out.indices.len() as u32 - start, ..*level_part });
+        let index_count = out.indices.len() as u32 - start;
+        out.parts.push(blam_tags::render_model::RenderMeshPart { index_start: start, index_count, ..*level_part });
     }
     out
 }
@@ -1778,7 +1779,7 @@ fn ce_cluster_group(
     mesh_index: usize,
     mesh: &blam_sim::geometry::geometry_definitions::LevelMesh,
     cluster: u16,
-    level_parts: &[blam_sim::geometry::geometry_definitions::LevelPart],
+    level_parts: &[blam_tags::render_model::RenderMeshPart],
     built: &[Built],
     materials: Option<&[Halo1Material]>,
     part: &mut CeLevelPart,
@@ -1790,7 +1791,7 @@ fn ce_cluster_group(
     let mut transparent = Vec::new();
     for level_part in level_parts {
         let range = level_part.index_start..level_part.index_start + level_part.index_count;
-        match built.get(usize::from(level_part.material)) {
+        match built.get(usize::from(level_part.material_index)) {
             Some(Built::Opaque(material)) => opaque.push(MeshPart {
                 index_start: range.start,
                 index_count: level_part.index_count,
@@ -1799,7 +1800,7 @@ fn ce_cluster_group(
                 sort: None,
             }),
             Some(Built::Transparent(materials_built)) => {
-                let stored = materials.and_then(|materials| materials.get(usize::from(level_part.material))).map(|m| m.centroid);
+                let stored = materials.and_then(|materials| materials.get(usize::from(level_part.material_index))).map(|m| m.centroid);
                 let position = stored.unwrap_or_else(|| {
                     let indices = mesh.indices.get(range.start as usize..range.end as usize).unwrap_or(&[]);
                     part_centroid(&mesh.vertices, indices)

@@ -59,6 +59,7 @@
 //!   normal's z 0, the reflection and fresnel off the horizon, and shifted the
 //!   refraction a constant 6% of the screen, streaking the bottom edge).
 
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -83,7 +84,6 @@ use crate::rasterizer::{PassState, SamplerState, ShaderId};
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::{MaterialTexture, StorageData};
-use crate::render::render_mesh::{VertexAttribute, VertexFormat, VertexLayout};
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -131,20 +131,13 @@ pub fn water_scene_copy_target() -> TargetDesc {
     TargetDesc { name: "water_scene_copy", format: wgpu::TextureFormat::Rgba16Float, size: None }
 }
 
-/// The placeholder vertex: one float the water stage never reads (it reads
-/// the storage buffer by vertex index).
-pub fn water_layout() -> VertexLayout {
-    let location = blam_shade::hlsl::wgpu_layout::attribute_location("POSITION0").expect("a semantic of the fixed table");
-    VertexLayout { stride: 4, attributes: vec![VertexAttribute { location, format: VertexFormat::Float32, offset: 0 }] }
-}
-
 /// `part`'s mesh on `material`: indices `0..3T`, the placeholder vertices,
 /// the triangles' bounds.
 pub fn water_mesh(part: &Halo4WaterPart, material: MaterialId) -> MeshDesc {
     let count = (part.triangles.len() * 3) as u32;
     let bounds = part.bounds().map_or(Aabb { min: [0.0; 3], max: [0.0; 3] }, |(min, max)| Aabb { min, max });
     MeshDesc {
-        layout: water_layout(),
+        layout: placeholder_layout(),
         vertices: Arc::from(vec![0u8; count.max(1) as usize * 4]),
         indices: Arc::from((0..count).collect::<Vec<u32>>()),
         parts: vec![MeshPart { index_start: 0, index_count: count, material, kind: PartKind::Opaque, sort: None }],
@@ -228,7 +221,7 @@ pub fn h4_water_passes(shaders: &mut H4Shaders, shader: &str, material_groups: V
     if interface.buffers.is_empty() {
         return Err(format!("{shader}: the water vertex stage reads no structured buffer"));
     }
-    let layout = water_layout().id();
+    let layout = placeholder_layout().id();
     let colour = PassRef { vertex, fragment: Some(fragment), layout, interface: Some(interface.clone()), state: water_state() };
     let depth = PassRef { vertex, fragment: None, layout, interface: Some(interface.clone()), state: water_depth_state() };
     Ok((colour, depth, interface, stages))

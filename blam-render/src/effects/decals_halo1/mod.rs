@@ -44,9 +44,9 @@ use crate::rasterizer::ShaderId;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -65,7 +65,6 @@ use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
-use blam_shade::hlsl::wgpu_layout::attribute_location;
 use blam_shade::interface::TextureKind as InterfaceTextureKind;
 use blam_tags::bitmap::SamplerKind;
 
@@ -104,7 +103,7 @@ pub fn decal_entry(layer: u8) -> EntryName {
 /// 20-byte `d3dve_decal` packs colour and uv into bytes; these are their
 /// values as the shader receives them.
 pub fn decal_layout() -> VertexLayout {
-    let at = |semantic: &str| attribute_location(semantic).expect("a semantic of the fixed table");
+    let at = crate::rasterizer::rasterizer_vertex_definitions::location;
     VertexLayout {
         stride: DECAL_STRIDE,
         attributes: vec![

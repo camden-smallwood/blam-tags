@@ -622,7 +622,7 @@ fn render_method_of(mesh: &LevelMesh, lasts: &[u32]) -> Option<u16> {
     mesh.parts
         .iter()
         .filter(|p| lasts.iter().any(|&l| l >= p.index_start && l < p.index_start + p.index_count))
-        .map(|p| p.material)
+        .map(|p| p.material_index)
         .find(|&m| m != u16::MAX)
 }
 
@@ -747,7 +747,7 @@ pub fn halo4_sample(level: &Level, mappings: &LevelSampling, sampling: &Halo4Sam
                 .parts
                 .iter()
                 .find(|p| (p.index_start..p.index_start + p.index_count).contains(&last))
-                .is_some_and(|p| p.part_flags.per_vertex_lightmap_part);
+                .is_some_and(|p| p.flags.per_vertex_lightmap_part);
             if per_vertex_part {
                 let off = lm.clusters.get(usize::from(section)).map_or(0, |c| i64::from(c.pervertex_offset));
                 let [a, b, c] = tri.map(|k| halo4_per_vertex_sample(&bs.texels, k as i64 + off));

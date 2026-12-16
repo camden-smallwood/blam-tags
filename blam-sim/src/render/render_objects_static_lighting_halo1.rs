@@ -37,7 +37,7 @@ use blam_tags::math::RealPoint3d;
 use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::runtime::fold;
 
-use crate::geometry::geometry_definitions::LevelVertex;
+use blam_tags::render_model::RenderVertex;
 use crate::geometry::geometry_definitions_halo1::{BlobLayout, blob_layout, blob_vertex};
 use crate::geometry::geometry_sampling::{object_struct, read_tag};
 use crate::objects::object_placement::{CreatedObject, ObjectType};
@@ -269,7 +269,7 @@ struct SampleMaterial {
     permutation: i16,
     first_surface: usize,
     surface_count: usize,
-    vertices: Vec<LevelVertex>,
+    vertices: Vec<RenderVertex>,
 }
 
 /// What `lights_distant_lighting_at_point` reads from one BSP: its default
@@ -561,18 +561,18 @@ pub fn lights_distant_lighting_at_point(bsp: &Halo1LightingBsp, collision: &BspC
     let Some(v) = tri.iter().map(|&i| m.vertices.get(usize::from(i))).collect::<Option<Vec<_>>>() else { return (false, start) };
     let (s, t) = (hit.s, hit.t);
     let blend = |a: f32, b: f32, c: f32| (b - a) * s + a + (c - a) * t;
-    let blend2 = |f: &dyn Fn(&LevelVertex) -> [f32; 2]| {
+    let blend2 = |f: &dyn Fn(&RenderVertex) -> [f32; 2]| {
         let (a, b, c) = (f(v[0]), f(v[1]), f(v[2]));
         [blend(a[0], b[0], c[0]), blend(a[1], b[1], c[1])]
     };
-    let d = base.pixel(blend2(&|x: &LevelVertex| [x.texcoord.x, x.texcoord.y]));
-    let l = page.pixel(blend2(&|x: &LevelVertex| [x.lightmap_texcoord.x, x.lightmap_texcoord.y]));
-    let normal = |x: &LevelVertex| [x.normal.i, x.normal.j, x.normal.k];
+    let d = base.pixel(blend2(&|x: &RenderVertex| [x.texcoord.x, x.texcoord.y]));
+    let l = page.pixel(blend2(&|x: &RenderVertex| [x.lightmap_texcoord.x, x.lightmap_texcoord.y]));
+    let normal = |x: &RenderVertex| [x.normal.i, x.normal.j, x.normal.k];
     let (n0, n1, n2) = (normal(v[0]), normal(v[1]), normal(v[2]));
     let mut n = [0, 1, 2].map(|k| blend(n0[k], n1[k], n2[k]));
     normalize3d(&mut n);
-    let radiosity = |x: &LevelVertex| {
-        let mut r = [x.color.i, x.color.j, x.color.k];
+    let radiosity = |x: &RenderVertex| {
+        let mut r = [x.vert_color.i, x.vert_color.j, x.vert_color.k];
         let len = normalize3d(&mut r);
         (r, len)
     };
@@ -899,15 +899,15 @@ pub fn light_particle(bsp: &Halo1LightingBsp, collision: &BspCollision, point: [
     let Some(v) = tri.iter().map(|&i| m.vertices.get(usize::from(i))).collect::<Option<Vec<_>>>() else { return (GREY, GREY) };
     let (s, t) = (hit.s, hit.t);
     let blend = |a: f32, b: f32, c: f32| (b - a) * s + a + (c - a) * t;
-    let blend2 = |f: &dyn Fn(&LevelVertex) -> [f32; 2]| {
+    let blend2 = |f: &dyn Fn(&RenderVertex) -> [f32; 2]| {
         let (a, b, c) = (f(v[0]), f(v[1]), f(v[2]));
         [blend(a[0], b[0], c[0]), blend(a[1], b[1], c[1])]
     };
     let light = bsp
         .lightmap_pages
         .get(&m.lightmap_bitmap)
-        .map_or(GREY, |page| page.pixel(blend2(&|x: &LevelVertex| [x.lightmap_texcoord.x, x.lightmap_texcoord.y])).map(|c| (c + 0.1).min(1.0)));
-    let diffuse = base.pixel(blend2(&|x: &LevelVertex| [x.texcoord.x, x.texcoord.y]));
+        .map_or(GREY, |page| page.pixel(blend2(&|x: &RenderVertex| [x.lightmap_texcoord.x, x.lightmap_texcoord.y])).map(|c| (c + 0.1).min(1.0)));
+    let diffuse = base.pixel(blend2(&|x: &RenderVertex| [x.texcoord.x, x.texcoord.y]));
     (light, diffuse)
 }
 

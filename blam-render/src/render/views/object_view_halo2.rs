@@ -104,11 +104,12 @@
 //! [`MAX_POINT_LIGHTS`] and gel lights past [`MAX_GEL_LIGHTS`], and
 //! decorators.
 
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::objects::cloth::ClothPatch;
-use crate::render_methods::render_method_submit::SKINNED_STRIDE;
+use crate::rasterizer::rasterizer_vertex_definitions::SKINNED_STRIDE;
 use crate::render_methods::render_method_submit_halo2::FRAME_COPY_TARGET;
 use crate::render_methods::render_method_submit_halo2::H2_TARGET_FORMAT;
 use crate::render_methods::render_method_submit_halo2::H2PassMaterial;
@@ -117,8 +118,7 @@ use crate::render_methods::render_method_submit_halo2::SHADOW_MAP_SIDE;
 use crate::render_methods::render_method_submit_halo2::SHADOW_MAP_TARGET;
 use crate::render_methods::render_method_submit_halo2::TEXACCUM_TARGET;
 use crate::render_methods::render_method_submit_halo2::h2_prt_stream;
-use crate::render_methods::render_method_submit_halo2::h2_skinned_layout;
-use crate::render_methods::render_method_submit_halo2::h2_vertices;
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_vertex_bytes;
 use crate::render_methods::render_method_submit_halo2::object_pass_stages;
 use crate::render_methods::render_method_submit_halo2::stencil_equal;
 use crate::render_methods::render_method_submit_halo2::stencil_mark;
@@ -873,7 +873,7 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
     // The PRT stream, bound beside the vertex while PRT draws.
     let streams: Vec<StreamDesc> =
         h2.prt.as_ref().filter(|_| options.prt).map(|prt| h2_prt_stream(&prt.vertices, frame.preview.vertices.len())).into_iter().collect();
-    let layout = layout_id_with(&h2_skinned_layout(), &streams);
+    let layout = layout_id_with(&skinned_layout(), &streams);
     let drawn = drawn_layers(options, camouflaged, DrawnExtras { point_lights: &lights, gel_lights: gels, bloom: bloom.is_some() });
     let mut point_lights: Vec<PointLightSlot> = lights.iter().map(|&(light, _)| PointLightSlot { light, diffuse: Vec::new(), specular: Vec::new() }).collect();
     let mut gel_lights: Vec<GelLightSlot> = (0..gels).map(|light| GelLightSlot { light, materials: Vec::new() }).collect();
@@ -990,8 +990,8 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
     }
     let bounds = Aabb { min: frame.preview.bounds_min, max: frame.preview.bounds_max };
     let mesh = MeshDesc {
-        layout: h2_skinned_layout(),
-        vertices: Arc::from(h2_vertices(&frame.preview.vertices)),
+        layout: skinned_layout(),
+        vertices: Arc::from(skinned_vertex_bytes(&frame.preview.vertices)),
         indices: Arc::from(frame.preview.indices.as_slice()),
         parts,
         streams,
@@ -1066,7 +1066,7 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
         particles,
         particle_systems,
         slots,
-        cloth: ClothPatch::new(frame, None, u64::from(SKINNED_STRIDE), Box::new(|vertices, _| Ok(h2_vertices(vertices)))),
+        cloth: ClothPatch::new(frame, None, u64::from(SKINNED_STRIDE), Box::new(|vertices, _| Ok(skinned_vertex_bytes(vertices)))),
     })
 }
 

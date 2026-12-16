@@ -43,6 +43,7 @@
 //! ([`SelfShadowMask`]) and `ps_bsp_lightmap_scale_constants` =
 //! `(0, DIRECT_FLOOR, 0, 0)` (the GL preview's `lit_values`).
 
+use crate::render::render_lightmap_shadows::wgsl_stage;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::render_methods::render_method_submit_halo4::H4Material;
@@ -67,11 +68,10 @@ use blam_sim::render::render_lightmap_shadows_halo4::SLOPE_BIAS;
 use blam_sim::render::render_lightmap_shadows_halo4::VSM;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::{DepthConvention, MAT4_IDENTITY, Mat4};
 use crate::render::screen_postprocess_halo2::screen_instance;
-use crate::render::screen_postprocess_halo2::screen_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use crate::render::screen_postprocess_halo2::screen_quad;
 use crate::render_methods::render_method_submit::node_rows;
 use crate::render::render_lightmap_shadows::SHADOW_MAP_FORMAT;
@@ -99,7 +99,7 @@ use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_visibility::VisibleSet;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::ClearValues;
 use crate::render::render_stages::PassFilter;
@@ -153,7 +153,7 @@ pub fn generate_view(camera: &H4ShadowCamera) -> View {
 /// nodes of three rows each, placed by the instance, into the light's clip
 /// space, `y = −y` as every renderer stage.
 pub fn generate_source(rows: usize) -> String {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table");
+    let at = crate::rasterizer::rasterizer_vertex_definitions::location;
     let last = (rows / 3).max(1) - 1;
     format!(
         r"struct Draw {{
@@ -313,10 +313,6 @@ pub fn apply_state() -> PassState {
     }
 }
 
-fn wgsl_stage(label: &'static str, source: &Arc<str>, entry: &str) -> ShaderStage {
-    ShaderStage { label, source: StageSource::Wgsl(source.clone()), entry: entry.to_owned() }
-}
-
 /// The object's depth from the light: its parts on the Halo 4 skinned
 /// vertex, posed by the bake.
 pub struct H4SelfShadowGenerate {
@@ -431,7 +427,7 @@ impl H4SelfShadowApply {
 impl MaterialPasses for H4SelfShadowApply {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        (entry == SELF_SHADOW_APPLY).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: screen_layout().id(), interface: None, state: apply_state() })
+        (entry == SELF_SHADOW_APPLY).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: screen_quad_layout().id(), interface: None, state: apply_state() })
     }
 
     /// The scene depth, the normal buffer, the blurred moments (all read by

@@ -176,7 +176,7 @@ fn best_triangle<'m>(runs: &[(u32, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m Le
 
 /// The hit's albedo (module doc): the material of the part holding index
 /// `last`, sampled at the triangle's interpolated texture coordinate.
-fn hit_albedo(mappings: &LevelSampling, maps: &crate::geometry::geometry_sampling::BspSampling, mesh: &LevelMesh, last: u32, vx: &[crate::geometry::geometry_definitions::LevelVertex; 3], s: f32, t: f32) -> [f32; 3] {
+fn hit_albedo(mappings: &LevelSampling, maps: &crate::geometry::geometry_sampling::BspSampling, mesh: &LevelMesh, last: u32, vx: &[blam_tags::render_model::RenderVertex; 3], s: f32, t: f32) -> [f32; 3] {
     let uv = [shade(vx[0].texcoord.x, vx[1].texcoord.x, vx[2].texcoord.x, s, t), shade(vx[0].texcoord.y, vx[1].texcoord.y, vx[2].texcoord.y, s, t)];
     sample_diffuse_textures(maps, &mappings.textures, part_material(mesh, last), uv)
 }
@@ -525,7 +525,7 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
                 .parts
                 .iter()
                 .find(|p| (p.index_start..p.index_start + p.index_count).contains(&last))
-                .is_some_and(|p| p.part_flags.per_vertex_lightmap_part);
+                .is_some_and(|p| p.flags.per_vertex_lightmap_part);
             let terms = if per_vertex_part {
                 bs.lighting.clusters.get(usize::from(section)).copied().flatten().and_then(|c| {
                     cluster_probe_index(tri[per_vertex_corner(s, t)], c.offset).and_then(|probe| per_vertex_terms(bs, c.block, probe))

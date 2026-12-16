@@ -59,7 +59,7 @@ use blam_sim::objects::object_lights_halo4::{GOBO_SPECULAR, H4LitLight, POINT_PH
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::render::screen_postprocess_halo2::screen_instance;
-use crate::render::screen_postprocess_halo2::screen_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use crate::render::screen_postprocess_halo2::screen_quad;
 use crate::render::views::render_player_view::constant_texture;
 use crate::render_methods::render_method_submit::MemberValue;
@@ -252,7 +252,7 @@ impl MaterialPasses for H4ObjectLightSlot {
         Some(PassRef {
             vertex: self.passes.vertex.id(),
             fragment: Some(fragment.id()),
-            layout: screen_layout().id(),
+            layout: screen_quad_layout().id(),
             interface: Some(interface.clone()),
             state: object_light_state(slot.light.blend() == H4LightBlend::Subtract),
         })

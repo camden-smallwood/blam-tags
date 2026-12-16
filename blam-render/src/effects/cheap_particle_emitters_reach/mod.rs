@@ -37,7 +37,7 @@ use crate::cache::texture_cache::TextureSource;
 use blam_sim::render::render_view::View;
 use crate::effects::effects::add_part;
 use crate::effects::effects::placeholder_mesh;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use blam_sim::render::render_view::view_frame_of;
 use crate::render::render_objects::Halo3LevelObjects;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
@@ -225,7 +225,7 @@ pub struct CheapLevelPart {
 impl MaterialPasses for CheapLevelPart {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        (entry == CHEAP_ENTRY).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: particle_layout().id(), interface: Some(Arc::clone(&self.interface)), state: self.state.clone() })
+        (entry == CHEAP_ENTRY).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: Some(Arc::clone(&self.interface)), state: self.state.clone() })
     }
 
     fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {

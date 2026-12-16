@@ -56,9 +56,6 @@ use blam_sim::render::render_view::mat_vec;
 use blam_sim::render::render_view::DepthConvention;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::EntryName;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
 use blam_sim::effects::particles::ParticleAlbedo;
 use blam_sim::effects::particles::ParticleCorner;
 use blam_sim::effects::particles::SpriteShader;
@@ -178,12 +175,6 @@ pub fn unit_spans(view: &View) -> [f32; 2] {
         (high[at] / high[3] - low[at] / low[3]).abs()
     };
     [span(frame.right, 0), span(frame.up, 1)]
-}
-
-/// The placeholder mesh's layout: one float per index, which the vertex
-/// stage does not read (it reads the draw's corners by `vertex_index`).
-pub fn particle_layout() -> VertexLayout {
-    VertexLayout { stride: 4, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32, offset: 0 }] }
 }
 
 /// `corner` appended to `out` in [`CORNER_OFFSETS`]' order.
@@ -790,7 +781,7 @@ mod tests {
         let firsts: Vec<f32> = CORNER_OFFSETS.iter().map(|&offset| float_at(CORNER_FLOATS + offset)).collect();
         assert_eq!(firsts, vec![1.0, 4.0, 6.0, 8.0, 10.0, 14.0, 17.0, 20.0, 23.0, 26.0], "the second corner's fields");
         // The placeholder mesh carries one float an index.
-        assert_eq!(particle_layout().stride, 4);
+        assert_eq!(crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout().stride, 4);
     }
 
     /// The block is the WGSL struct's size after the header, the albedo

@@ -3817,7 +3817,7 @@ pub fn structure_mesh(
             placement: H2Placement::Instance,
             index_start: part.index_start,
             index_count: part.index_count,
-            sort: part.sort.map(|s| SortPoint { position: [s.position.x, s.position.y, s.position.z], farther: 0.0, plane: None }),
+            sort: part.sort_position.map(|s| SortPoint { position: [s.position.x, s.position.y, s.position.z], farther: 0.0, plane: None }),
             prt: false,
             hologram: false,
         };

@@ -75,7 +75,7 @@ use crate::gpu_particle::particle_emitter_gpu_halo4::model_indices;
 use crate::gpu_particle::particle_emitter_gpu_halo4::object_effect_value;
 use crate::effects::effects::add_part;
 use crate::effects::effect_scenery_halo1::local_frame;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use blam_sim::render::render_view::view_frame_of;
 use crate::render_methods::render_method_submit::camera_matrices;
 use crate::rasterizer::rasterizer_states::ShaderId;
@@ -213,7 +213,7 @@ impl MaterialPasses for H4LevelStripMaterial {
         (entry == PARTICLE_ENTRY).then(|| PassRef {
             vertex: self.shared.pass.vertex.id(),
             fragment: Some(self.shared.pass.fragment.id()),
-            layout: particle_layout().id(),
+            layout: placeholder_layout().id(),
             interface: Some(Arc::clone(&self.shared.pass.interface)),
             state: self.shared.state.clone(),
         })

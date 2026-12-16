@@ -192,7 +192,7 @@ pub enum InstanceLighting {
 #[derive(Debug, Clone)]
 pub struct Instance {
     pub mesh: MeshId,
-    /// A 4x3 matrix, column major (see `blam_sim::math::bounds`).
+    /// A 4x3 matrix, column major (see `blam_tags::math::matrix_math`).
     pub transform: [f32; 12],
     pub lighting: InstanceLighting,
     pub cubemap: Option<u16>,

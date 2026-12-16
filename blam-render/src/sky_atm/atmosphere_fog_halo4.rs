@@ -54,7 +54,7 @@ use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
 use crate::rasterizer::{PassState, SamplerState, ShaderId};
 use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::{VertexAttribute, VertexFormat, VertexLayout};
+use crate::rasterizer::rasterizer_vertex_definitions::{VertexAttribute, VertexFormat, VertexLayout};
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render_methods::render_method_submit::MaterialId;
@@ -136,7 +136,7 @@ const FOG_STRIDE: u32 = 32;
 
 /// `s_screen_vertex`: position (2), texcoord (2), colour (4).
 pub fn fog_layout() -> VertexLayout {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table");
+    let at = crate::rasterizer::rasterizer_vertex_definitions::location;
     VertexLayout {
         stride: FOG_STRIDE,
         attributes: vec![

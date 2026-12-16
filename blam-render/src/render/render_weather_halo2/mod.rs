@@ -241,7 +241,7 @@ impl H2WeatherMaterial {
         let pass_ref = PassRef {
             vertex: vertex.id(),
             fragment: Some(stage.fragment.id()),
-            layout: crate::effects::particle_emitter::particle_layout().id(),
+            layout: crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout().id(),
             interface: Some(Arc::new(interface)),
             state: weather_state(),
         };

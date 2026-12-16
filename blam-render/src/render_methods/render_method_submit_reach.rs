@@ -85,9 +85,8 @@ use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
 use crate::render_methods::render_method_submit::StorageData;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render::render_instance::InstanceLighting;
@@ -300,8 +299,7 @@ pub const REACH_SKINNED_STRIDE: u32 = 80;
 /// declaration as the translated stages read it, `float4 node_weights`), all
 /// floats, the position's w the binormal's handedness. 80 bytes.
 pub fn reach_skinned_layout() -> VertexLayout {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table");
-    let attribute = |semantic: &str, format, offset| VertexAttribute { location: at(semantic), format, offset };
+    use crate::rasterizer::rasterizer_vertex_definitions::attribute;
     VertexLayout {
         stride: REACH_SKINNED_STRIDE,
         attributes: vec![

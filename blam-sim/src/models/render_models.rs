@@ -1273,6 +1273,7 @@ mod geometry_tests {
             index_count: 3,
             part_type: GeometryPartType::OpaqueNonShadowing,
             sort_position: None,
+            flags: Default::default(),
         };
         let mesh = RenderMesh {
             vertices: vec![
@@ -1287,6 +1288,7 @@ mod geometry_tests {
             rigid_node_index: None,
             use_region_index_for_sorting: false,
             has_vertex_color: false,
+            vertex_type: Default::default(),
         };
         let mut preview = empty_preview();
 
@@ -1342,6 +1344,7 @@ mod geometry_tests {
             index_count: 3,
             part_type: GeometryPartType::Transparent,
             sort_position,
+            flags: Default::default(),
         };
         let mesh = |by_region| {
             let mut mesh = RenderMesh::new(
@@ -1401,6 +1404,7 @@ mod geometry_tests {
             index_count: 3,
             part_type,
             sort_position: None,
+            flags: Default::default(),
         };
         let material = |shader: &str| RenderModelMaterial {
             shader_path: shader.to_owned(),

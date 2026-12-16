@@ -105,7 +105,7 @@ use crate::gpu_particle::particle_emitter_gpu_halo4::sampler_groups;
 use crate::gpu_particle::particle_emitter_gpu_halo4::translate_effect_pass;
 use crate::gpu_particle::particle_emitter_gpu_halo4::write_floats;
 use crate::effects::effects::add_part;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render_methods::render_method_submit::MemberValue;
 use crate::render_methods::render_method_submit::write_member;
 use crate::rasterizer::rasterizer_states::PassState;
@@ -551,7 +551,7 @@ impl MaterialPasses for H4StripMaterial {
         (entry == STRIP_ENTRY).then(|| PassRef {
             vertex: self.shared.pass.vertex.id(),
             fragment: Some(self.shared.pass.fragment.id()),
-            layout: particle_layout().id(),
+            layout: placeholder_layout().id(),
             interface: Some(Arc::clone(&self.shared.pass.interface)),
             state: self.shared.state.clone(),
         })
@@ -621,7 +621,7 @@ pub fn sort_layer_of(layer: GlobalSortLayer) -> SortLayer {
 /// transparent part sorting from `origin` (`list` the strips' triangles).
 pub fn strip_mesh(list: Vec<u32>, vertices: usize, material: MaterialId, origin: [f32; 3], bounds: Aabb) -> MeshDesc {
     MeshDesc {
-        layout: particle_layout(),
+        layout: placeholder_layout(),
         vertices: Arc::from(vec![0u8; vertices * 4]),
         parts: vec![MeshPart { index_start: 0, index_count: list.len() as u32, material, kind: PartKind::Transparent, sort: Some(SortPoint { position: origin, farther: 0.0, plane: None }) }],
         indices: Arc::from(list),

@@ -117,7 +117,7 @@ use crate::cache::texture_cache::TextureKey;
 use crate::cache::texture_cache::TextureSource;
 use blam_sim::render::render_view::DepthConvention;
 use crate::render::screen_postprocess_halo2::screen_instance;
-use crate::render::screen_postprocess_halo2::screen_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use crate::render::screen_postprocess_halo2::screen_quad;
 use crate::render::views::object_view::composite_state;
 use crate::render::views::object_view::halo3_object_frame;
@@ -407,7 +407,7 @@ impl H4Composite {
         let pass = PassRef {
             vertex: vertex.id(),
             fragment: Some(fragment.id()),
-            layout: screen_layout().id(),
+            layout: screen_quad_layout().id(),
             interface: Some(Arc::new(composite_interface_with(bloom.is_some()))),
             state: composite_state(),
         };
