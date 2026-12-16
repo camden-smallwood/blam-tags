@@ -35,8 +35,10 @@ use blam_tags::text::TagNameIndex;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use crate::render_methods::render_method_submit::ResolvedMaterial;
 
-/// How an object loads for the renderer's level and object views.
-#[derive(Debug, Clone, Default)]
+/// How an object loads for the renderer's level and object views. The
+/// default is a load of everything, Game Shaders' share too (as the object
+/// view's own default load).
+#[derive(Debug, Clone)]
 pub struct ObjectLoadSettings {
     /// Whether what only Game Shaders draws is read.
     pub game_shaders: bool,
@@ -45,6 +47,12 @@ pub struct ObjectLoadSettings {
     /// Halo 2: attach only this variant's children (an object placed in a
     /// level); `None` attaches every variant's.
     pub variant_children: Option<String>,
+}
+
+impl Default for ObjectLoadSettings {
+    fn default() -> Self {
+        Self { game_shaders: true, kit_root: None, variant_children: None }
+    }
 }
 
 /// An object the host loaded ([`RenderHost::load_object`]): what the load
