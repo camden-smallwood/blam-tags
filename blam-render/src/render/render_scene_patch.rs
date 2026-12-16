@@ -216,7 +216,8 @@ impl<'l> CeAdapter<'l> {
 
 impl ObjectBuilder for CeAdapter<'_> {
     fn build(&mut self, request: &ObjectBuildRequest<'_>) -> Result<SceneParts, String> {
-        use crate::render::render_objects_halo1::{CeObjectBuilder, CeObjectCaches, CeObjectLighting, ce_build_level_object};
+        use crate::render::render_objects_halo1::{CeObjectBuilder, CeObjectCaches, ce_build_level_object};
+        use blam_sim::render::render_objects_static_lighting_halo1::CeObjectLighting;
         let level = &self.loaded.level;
         let ce = self.loaded.scene.ce.as_ref().ok_or("not a Halo CE level")?;
         let assembly = &ce.view.assembly;

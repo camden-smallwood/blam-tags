@@ -275,13 +275,13 @@ pub fn ce_water(
 pub fn ce_effect_lights(
     sets: &[CeScenerySet],
     reader: &blam_sim::tag_files::tag_loader::TagLoader,
-    looks: &mut blam_sim::objects::lights_halo1::light::CeLightLooks,
+    looks: &mut blam_sim::objects::lights_halo1::dynamic_light::CeLightLooks,
 ) -> CeEffectLights {
     use blam_sim::scenario::scenario_level_assembly_halo1::halo1_light_definition_read;
     use blam_sim::effects::effects_halo1::CeParticleField;
     use blam_sim::render::render_view::posed_on;
-    use blam_sim::objects::lights_halo1::light::CeDynamicLight;
-    use blam_sim::objects::lights_halo1::light::CeLiveLight;
+    use blam_sim::objects::lights_halo1::dynamic_light::CeDynamicLight;
+    use blam_sim::objects::lights_halo1::dynamic_light::CeLiveLight;
     let mut definitions: HashMap<String, Option<blam_sim::scenario::scenario_level_assembly_halo1::Halo1LightDefinition>> = HashMap::new();
     let mut out = CeEffectLights::default();
     for (at, set) in sets.iter().enumerate() {
@@ -379,7 +379,7 @@ pub fn ce_probe_decal_cells(
 /// keeps them up to date from ([`CeSceneryFeed::set_light_slots`]).
 #[derive(Default)]
 pub struct CeEffectLights {
-    pub lights: Vec<blam_sim::objects::lights_halo1::light::CeDynamicLight>,
+    pub lights: Vec<blam_sim::objects::lights_halo1::dynamic_light::CeDynamicLight>,
     pub slots: Vec<CeLightSlot>,
 }
 
@@ -390,7 +390,7 @@ pub struct CeLightSlot {
     pub place: blam_sim::effects::effects_halo1::CeLightPlace,
     /// Which of the place's lights, newest first.
     pub rank: usize,
-    pub live: Arc<blam_sim::objects::lights_halo1::light::CeLiveLight>,
+    pub live: Arc<blam_sim::objects::lights_halo1::dynamic_light::CeLiveLight>,
 }
 
 /// Each slot's light as its set has it now.

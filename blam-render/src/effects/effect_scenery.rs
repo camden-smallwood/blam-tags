@@ -1104,7 +1104,7 @@ mod tests {
     /// light parts, gives none at rest.
     #[test]
     fn ce_x10_space_battle_lights_join_the_dynamic_lights() {
-        use blam_sim::objects::lights_halo1::light::CeLightLooks;
+        use blam_sim::objects::lights_halo1::dynamic_light::CeLightLooks;
         let Some((level, source)) = kit_level(GameId::HaloCe, "levels\\a10\\x10") else { return };
         let reader = blam_sim::tag_files::tag_loader::TagLoader::new(&source);
         let mut loader = EffectSceneryLoader::new(&source, GameId::HaloCe);
