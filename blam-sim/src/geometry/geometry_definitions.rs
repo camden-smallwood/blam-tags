@@ -87,6 +87,8 @@ fn part_flags_of<E: blam_tags_definitions::runtime::TagOptionList, S: blam_tags_
         has_transparent_sorting_plane: flag_named(flags, "has transparent sorting plane"),
         ignored_by_lightmapper: flag_named(flags, "ignored by lightmapper"),
         override_triangle_list: false,
+        draw_cull_distance_medium: flag_named(flags, "draw cull distance medium"),
+        draw_cull_distance_close: flag_named(flags, "draw cull distance close"),
     }
 }
 

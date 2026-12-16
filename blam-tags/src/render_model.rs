@@ -873,7 +873,8 @@ pub struct RenderMeshPart {
     /// [`RenderMesh`] is self-contained — no second walk of the raw
     /// `Geometry.part_sorting_position` block needed.
     pub sort_position: Option<SortingPosition>,
-    /// The part's `flags`, where a reader sets them (level meshes); empty
+    /// The part's `flags`, where a reader sets them (level meshes; the
+    /// gen3 render-model decoders carry the detail-cull bits); empty
     /// otherwise.
     pub flags: MeshPartFlags,
 }
@@ -894,6 +895,25 @@ pub struct MeshPartFlags {
     /// Halo 2 `override triangle list` (every kit structure part has it,
     /// 5-h2 §C1).
     pub override_triangle_list: bool,
+    /// Reach / Halo 4 `draw cull distance medium`: the object renderer
+    /// leaves the part out once the object's midrange detail alpha is 0.
+    pub draw_cull_distance_medium: bool,
+    /// Reach / Halo 4 `draw cull distance close`: likewise by the close
+    /// detail alpha.
+    pub draw_cull_distance_close: bool,
+}
+
+impl MeshPartFlags {
+    /// A gen3 render geometry part's `part flags`, by option name, as far
+    /// as the render-model decoders carry them: the two detail-cull bits.
+    pub fn of_part_detail(part: &TagStruct<'_>) -> Self {
+        let flags: Flags<PartFlags, u32> = part.flags_named("part flags").unwrap_or_default();
+        MeshPartFlags {
+            draw_cull_distance_medium: flags.contains(PartFlags::DrawCullDistanceMedium),
+            draw_cull_distance_close: flags.contains(PartFlags::DrawCullDistanceClose),
+            ..MeshPartFlags::default()
+        }
+    }
 }
 
 /// Per-subpart triangle-list geometry, decorator-specific. Each subpart
@@ -2955,7 +2975,7 @@ where
                 let sort_position = if transparent_sorting_index >= 0 {
                     sort_positions.get(transparent_sorting_index as usize).copied()
                 } else { None };
-                parts.push(RenderMeshPart { material_index, index_start, index_count, part_type, sort_position, flags: MeshPartFlags::default() });
+                parts.push(RenderMeshPart { material_index, index_start, index_count, part_type, sort_position, flags: MeshPartFlags::of_part_detail(&part) });
             }
         } else {
             // Triangle-strip (object render_model) meshes: de-strip per subpart
@@ -3016,7 +3036,7 @@ where
                     index_count: part_index_count,
                     part_type,
                     sort_position,
-                    flags: MeshPartFlags::default(),
+                    flags: MeshPartFlags::of_part_detail(&part),
                 });
             }
         }

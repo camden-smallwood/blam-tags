@@ -1075,6 +1075,8 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             let mut build = |s: &mut Scene, m: &Halo3ObjectModel, r: &RegionMask, pose: Option<&[[f32; 4]]>| -> Vec<(MeshId, [f32; 12])> { builder.build_posed(s, m, r, pose) };
             placed = halo3_place_object_meshes(&mut out.scene, &objects, &mut build);
         }
+        // Their parts flagged for the midrange or close detail fade by it.
+        crate::render::render_objects_reach::apply_detail_culls(&mut out.scene, &objects, placed.instances.clone(), builder.detail_culls());
         // The placed cloth, stepped on the level's clock (`effects::cloth`):
         // Reach's records, the node indices 48 bytes in.
         out.cloth = crate::objects::cloth::LevelCloth::of_placed(&source.host,

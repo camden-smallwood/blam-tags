@@ -21,7 +21,11 @@ pub enum ObjectFade {
     Halo3 { begin: f32, disappear: f32 },
     /// Reach's: the linear rule over the object's LOD distance from its root
     /// object's sphere ([`render_objects_reach::reach_object_fade`](super::render_objects_reach::reach_object_fade)).
-    Reach { center: [f32; 3], radius: f32, begin: f32, disappear: f32 },
+    /// `midrange` and `close`: the object's own model's midrange and close
+    /// detail disappear distances (postprocessed), which cull the parts
+    /// flagged for them ([`render_objects_reach::reach_detail_part_draws`](super::render_objects_reach::reach_detail_part_draws));
+    /// infinite where unknown.
+    Reach { center: [f32; 3], radius: f32, begin: f32, disappear: f32, midrange: f32, close: f32 },
 }
 
 /// MCC's `object fade modifier`: the throttle's (1 in

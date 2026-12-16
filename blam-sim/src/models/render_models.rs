@@ -905,6 +905,9 @@ fn append_render_mesh_to_model(
             if mesh.has_vertex_color {
                 preview.h3.vertex_color_batches.push(preview.batches.len());
             }
+            if let Some(cull) = crate::models::models::DetailCull::of_part(&part.flags) {
+                preview.detail_culls.insert(preview.batches.len(), cull);
+            }
             preview.batches.push(RenderModelBatch {
                 region_name: region_name.to_owned(),
                 permutation_name: permutation_name.to_owned(),

@@ -57,6 +57,9 @@ pub fn merge_model_append(
         if let Some(&placement) = src.instances.batches.get(&source_index) {
             dst.instances.batches.insert(dst.batches.len(), placement);
         }
+        if let Some(&cull) = src.detail_culls.get(&source_index) {
+            dst.detail_culls.insert(dst.batches.len(), cull);
+        }
         dst.indices.extend(
             src.indices[start..end]
                 .iter()

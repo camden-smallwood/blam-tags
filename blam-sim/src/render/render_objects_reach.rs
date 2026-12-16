@@ -65,7 +65,41 @@ pub const REACH_OBJECT_FADE_MODIFIER: f32 = 3.0;
 /// step not in haloreach.dll ([`reach_model_lod_postprocess`], X360 cite).
 pub fn reach_object_fade(begin: f32, disappear: f32, m: f32, sphere: &BoundingSphere) -> ObjectFade {
     let (b, d) = (begin * m, disappear * m);
-    ObjectFade::Reach { center: sphere.center, radius: sphere.radius, begin: b.min(d - 0.000_1), disappear: d }
+    ObjectFade::Reach { center: sphere.center, radius: sphere.radius, begin: b.min(d - 0.000_1), disappear: d, midrange: f32::INFINITY, close: f32::INFINITY }
+}
+
+/// `fade` with the midrange and close detail distances of `lod` (the
+/// object's own model's); another rule unchanged.
+pub fn with_reach_details(fade: ObjectFade, lod: Option<&ReachModelLod>) -> ObjectFade {
+    match (fade, lod) {
+        (ObjectFade::Reach { center, radius, begin, disappear, .. }, Some(lod)) => {
+            ObjectFade::Reach { center, radius, begin, disappear, midrange: lod.midrange_detail, close: lod.close_detail }
+        }
+        _ => fade,
+    }
+}
+
+/// An alpha as `sub_18024B84C` stores it: `(int)(alpha · 255)`, truncated.
+pub fn reach_lod_byte(alpha: f32) -> u8 {
+    (alpha * 255.0) as u8
+}
+
+/// The midrange or close detail alpha at LOD distance `d` (unboosted)
+/// under the drawn model alpha `model`: `ramp(d, detail, 0.5, 1, g2) ·
+/// model` ([`reach_compute_lod_and_alpha`]'s, the throttle MCC's).
+pub fn reach_detail_alpha(d: f32, detail: f32, model: f32) -> f32 {
+    reach_fade_ramp(d, detail, 0.5, 1.0, ReachFadeThrottle::MCC.detail) * model
+}
+
+/// Whether a model part whose flags `cull` names draws (MCC reach_tag_test
+/// `sub_140882B90`, the object renderer's part loop): with the midrange
+/// alpha's byte 0 the parts flagged `draw cull distance medium` (`0x10`)
+/// are skipped, with the close alpha's byte 0 those flagged `draw cull
+/// distance close` (`0x20`). A drawn part takes the object's own fade (the
+/// model alpha's byte, `c_object_renderer::setup_per_object_render_state`),
+/// not its detail alpha.
+pub fn reach_detail_part_draws(midrange: f32, close: f32, cull: crate::models::models::DetailCull) -> bool {
+    !(cull.medium && reach_lod_byte(midrange) == 0) && !(cull.close && reach_lod_byte(close) == 0)
 }
 
 /// `ε` of `sub_18024B84C` and its ramp.
@@ -99,11 +133,11 @@ impl ReachImposterPolicy {
 /// `instance disappear distance` +0x74, `midrange detail disappear
 /// distance` +0x78, `close detail disappear distance` +0x7C, `tessellation
 /// max draw distance` +0x80 (`animation lod distance` +0x60 and `imposter
-/// quality` +0x6C are not read). The begin and disappear distances and
-/// the shadow fade distance are as `model_postprocess_lod` (X `0x831EA968`)
-/// leaves them ([`reach_model_lod_postprocess`],
-/// [`reach_model_shadow_fade_distance`]); the others as stored (what the
-/// postprocess does with them was not read).
+/// quality` +0x6C are not read). Every one is as `model_postprocess_lod`
+/// leaves it (MCC reach_tag_test `0x140285BD0`, the last call of
+/// `model_postprocess`; X `0x831EA968`): [`reach_model_lod_postprocess`],
+/// [`reach_model_shadow_fade_distance`] and
+/// [`reach_model_detail_postprocess`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ReachModelLod {
     pub begin: f32,
@@ -130,15 +164,26 @@ impl ReachModelLod {
         let real = |name: &str| model.read_real(name).unwrap_or(0.0);
         let (begin, disappear) = reach_model_lod_postprocess(real("begin fade distance"), real("disappear distance"), radius);
         let set = |name: &str| model.read_tag_ref_path(name).is_some_and(|path| !path.trim().is_empty());
+        let detail = reach_model_detail_postprocess(
+            ReachModelDetailFields {
+                imposter_render: real("imposter render distance"),
+                instance_disappear: real("instance disappear distance"),
+                midrange_detail: real("midrange detail disappear distance"),
+                close_detail: real("close detail disappear distance"),
+                tessellation_max: real("tessellation max draw distance"),
+            },
+            begin,
+            radius,
+        );
         Self {
             begin,
             disappear,
             shadow_fade: reach_model_shadow_fade_distance(real("disappear distance"), real("begin fade distance"), real("shadow fade distance"), radius),
-            imposter_render: real("imposter render distance"),
-            instance_disappear: real("instance disappear distance"),
-            midrange_detail: real("midrange detail disappear distance"),
-            close_detail: real("close detail disappear distance"),
-            tessellation_max: real("tessellation max draw distance"),
+            imposter_render: detail.imposter_render,
+            instance_disappear: detail.instance_disappear,
+            midrange_detail: detail.midrange_detail,
+            close_detail: detail.close_detail,
+            tessellation_max: detail.tessellation_max,
             policy: ReachImposterPolicy::from_name(model.read_enum_option("imposter policy").as_deref()),
             imposter_model: set("imposter model"),
             render_model,
@@ -167,6 +212,41 @@ pub fn reach_model_shadow_fade_distance(disappear: f32, begin: f32, shadow: f32,
         (false, false) => 2.0,
     };
     if shadow <= LOD_EPSILON { begin * 0.75 } else { shadow }
+}
+
+/// The `.model` distances past the fade's that `model_postprocess_lod`
+/// fills in (as stored in, as it leaves them out).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ReachModelDetailFields {
+    pub imposter_render: f32,
+    pub instance_disappear: f32,
+    pub midrange_detail: f32,
+    pub close_detail: f32,
+    pub tessellation_max: f32,
+}
+
+/// The rest of `model_postprocess_lod` (MCC reach_tag_test `0x140285BD0`,
+/// read in the disassembly), each field "unset" at `≤ 1e-4`, `begin` the
+/// postprocessed begin fade distance, `radius` the runtime bounding radius
+/// (`hlmt +0x210`):
+/// - imposter render: unset, `max(min(0.4·begin, 25·radius), 6)`;
+/// - instance disappear: unset, `max(min(0.7·begin, 50·radius), 10)`;
+/// - midrange detail: `min(imposter render, it)`, unset `0.25 ·` imposter
+///   render; close detail likewise with `0.08`;
+/// - tessellation max draw distance: unset, `3·radius`.
+///
+/// Halo 4's is the same ([`crate::objects::object_lod_halo4`]).
+pub fn reach_model_detail_postprocess(fields: ReachModelDetailFields, begin: f32, radius: f32) -> ReachModelDetailFields {
+    let unset = |v: f32| v <= LOD_EPSILON;
+    let imposter_render = if unset(fields.imposter_render) { (0.4 * begin).min(25.0 * radius).max(6.0) } else { fields.imposter_render };
+    let detail = |set: f32, share: f32| imposter_render.min(if unset(set) { share * imposter_render } else { set });
+    ReachModelDetailFields {
+        imposter_render,
+        instance_disappear: if unset(fields.instance_disappear) { (0.7 * begin).min(50.0 * radius).max(10.0) } else { fields.instance_disappear },
+        midrange_detail: detail(fields.midrange_detail, 0.25),
+        close_detail: detail(fields.close_detail, 0.08),
+        tessellation_max: if unset(fields.tessellation_max) { 3.0 * radius } else { fields.tessellation_max },
+    }
 }
 
 /// The performance throttle's fade terms `sub_18024B84C` reads
@@ -208,6 +288,37 @@ pub struct ReachLodView {
 
 /// `sub_18024B84C`'s alphas (output bytes `+0x89..+0x8E` over 255, kept as
 /// reals here), with `sub_18024A810`'s tessellation fade.
+///
+/// Where the object renderer reads them (MCC reach_tag_test, its
+/// visibility record the bytes at `+137..+142`), and what the renderer
+/// here does with each:
+/// - **model** (`+137`): the object draws only with it above 0
+///   (`sub_140880850`), stippled by its byte
+///   (`c_object_renderer::setup_per_object_render_state` →
+///   `sub_14089C690`). Drawn: [`reach_object_fade`]'s fade, the same
+///   value while no imposter stands in. The imposter's hand-over (the
+///   model 0 under `always`, and past the imposter ramp under `default`)
+///   is not applied, as no Reach object imposter is drawn (Halo 4's
+///   `model_fade` keeps the model likewise where its imposter is not
+///   drawn): applied alone it would leave nothing in the object's place.
+/// - **instance** (`+138`, `min(model, instance groups')`): the object's
+///   instance placements draw only with it above 0 (`sub_140880850` →
+///   `sub_1408826D0`), under the model's fade byte. The level objects here
+///   draw no instance placements (their batches have no region, so
+///   `ReachObjectMeshes`' region filter leaves them out): nothing to gate.
+/// - **imposter** (`+139`): the imposter draws inverted at `255 −` it
+///   (`setup_per_object_render_state`, the imposter detail level;
+///   `sub_1408823C0`). No Reach object imposter is drawn; the value is
+///   ready where one would be (as `render_objects_halo4::imposters` draws
+///   Halo 4's).
+/// - **shadow** (`+140`): the lightmap shadow's fade
+///   (`render_lightmap_shadows_reach`).
+/// - **midrange / close** (`+141`, `+142`): a byte of 0 skips the parts
+///   flagged `draw cull distance medium` / `close` (`sub_140882B90`,
+///   [`reach_detail_part_draws`]); the parts that draw take the model's
+///   fade. Drawn: `DistanceFade::ObjectDetail`.
+/// - **tessellation** (`out+0x48`): the renderer here does not tessellate
+///   Reach objects; nothing reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ReachLodAlphas {
     pub model: f32,
@@ -376,6 +487,25 @@ mod tests {
         assert_eq!(reach_shadow_fade(4.0, 5.0, 1.0, 0.2), 0.0, "camouflage takes it out at 0.2");
         let none = ReachModelLod { render_model: false, ..lod(ReachImposterPolicy::Default, true) };
         assert_eq!(reach_compute_lod_and_alpha(&none, &PLAIN, &at(1.0)), ReachLodAlphas::default(), "control");
+    }
+
+    /// `model_postprocess_lod`'s rest (reach_tag_test `0x140285BD0`): unset
+    /// distances take their defaults from the begin fade and the radius,
+    /// the details never past the imposter render distance; set ones stay.
+    /// The detail cull: a flagged part goes once its alpha's byte is 0.
+    #[test]
+    fn the_postprocess_fills_the_detail_distances() {
+        let unset = reach_model_detail_postprocess(ReachModelDetailFields::default(), 100.0, 0.5);
+        assert_eq!(unset, ReachModelDetailFields { imposter_render: 12.5, instance_disappear: 25.0, midrange_detail: 3.125, close_detail: 1.0, tessellation_max: 1.5 });
+        let floors = reach_model_detail_postprocess(ReachModelDetailFields::default(), 10.0, 0.01);
+        assert_eq!((floors.imposter_render, floors.instance_disappear), (6.0, 10.0), "the floors");
+        let set = ReachModelDetailFields { imposter_render: 9.0, instance_disappear: 15.0, midrange_detail: 20.0, close_detail: 5.0, tessellation_max: 7.0 };
+        let kept = reach_model_detail_postprocess(set, 100.0, 0.5);
+        assert_eq!(kept, ReachModelDetailFields { midrange_detail: 9.0, ..set }, "set values stay, the details at most the imposter's");
+        let medium = crate::models::models::DetailCull { medium: true, close: false };
+        assert!(reach_detail_part_draws(1.0 / 255.0, 0.0, medium), "a byte of 1 draws; the close alpha does not cull a medium part");
+        assert!(!reach_detail_part_draws(0.99 / 255.0, 1.0, medium), "a byte of 0 culls");
+        assert!(reach_detail_part_draws(0.0, 0.0, crate::models::models::DetailCull::default()), "control: no flag, no cull");
     }
 
     /// The coverage is `reach_object_fade`'s distance fade, whatever the

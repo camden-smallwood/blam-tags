@@ -1056,6 +1056,8 @@ fn build_objects(edited: ObjectsLevel<'_>, inputs: &Halo3ObjectInputs<'_>, p: &B
             object.parent.is_none() && def.is_some_and(|d| casts_lightmap_shadow(object.kind, d.lightmap_shadow_mode, d.does_not_cast_shadow));
         let root_def = root_definition.and_then(|d| tables.definitions.get(d as usize));
         object.fade = root_def.map_or(ObjectFade::Halo3 { begin: 0.0, disappear: 0.0 }, |d| object_fade(d.fade, d.reach_fade, m.game, &root_spheres[index]));
+        // Its own model's detail distances cull its own parts (Reach).
+        object.fade = crate::render::render_objects_reach::with_reach_details(object.fade, def.and_then(|d| d.reach_lod.as_ref()));
         let center = object.sphere.center;
         if let Some((bsp, cluster)) = cluster_at(level, center) {
             object.cluster = Some((bsp, cluster));

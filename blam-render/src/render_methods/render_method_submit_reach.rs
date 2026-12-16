@@ -1536,7 +1536,10 @@ impl ReachMaterial {
         // pass), then the bounce constants.
         let drawn = light.filter(|l| l.mountain.is_some()).map(|l| {
             let distance = match instance.and_then(|i| i.fade.distance) {
-                Some(blam_sim::visibility::visibility_collection::DistanceFade::ObjectLod { center, radius, .. }) => {
+                Some(
+                    blam_sim::visibility::visibility_collection::DistanceFade::ObjectLod { center, radius, .. }
+                    | blam_sim::visibility::visibility_collection::DistanceFade::ObjectDetail { center, radius, .. },
+                ) => {
                     let d = [0, 1, 2].map(|k| center[k] - view.position[k]);
                     ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() - radius).max(0.0) * blam_sim::visibility::visibility_collection::collection_lod_scale(view)
                 }

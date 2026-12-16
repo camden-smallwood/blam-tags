@@ -28,6 +28,22 @@ pub struct RenderModelInstances {
     pub empty_regions: std::collections::BTreeSet<String>,
 }
 
+/// Which detail alphas cull a part (its `part flags`' `draw cull distance
+/// medium` and `draw cull distance close`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct DetailCull {
+    pub medium: bool,
+    pub close: bool,
+}
+
+impl DetailCull {
+    /// A part's, from its flags; `None` when neither bit is set.
+    pub fn of_part(flags: &blam_tags::render_model::MeshPartFlags) -> Option<Self> {
+        let cull = DetailCull { medium: flags.draw_cull_distance_medium, close: flags.draw_cull_distance_close };
+        (cull.medium || cull.close).then_some(cull)
+    }
+}
+
 /// One vertex as the renderer consumes it. `#[repr(C)]` because the whole
 /// buffer is uploaded as raw bytes; the renderer's attribute offsets are
 /// hand-written to match this order and a test pins them.
@@ -254,6 +270,12 @@ pub struct LoadedRenderModel {
     pub particles: Vec<std::sync::Arc<crate::effects::particles::ParticleSystem>>,
     pub cloth: Vec<crate::objects::cloth::ClothAt>,
     pub instances: RenderModelInstances,
+    /// The batches whose part carries Reach's (and Halo 4's) `draw cull
+    /// distance medium` or `close` flag, by batch index: the object
+    /// renderer leaves such a part out once the object's midrange or close
+    /// detail alpha's byte is 0
+    /// ([`crate::render::render_objects_reach::reach_detail_part_draws`]).
+    pub detail_culls: std::collections::BTreeMap<usize, DetailCull>,
     /// Antennas, on the markers of the opened object.
     pub antennas: Vec<crate::objects::antennas::Antenna>,
     /// An opened decorator set, whose placements its batches bake.

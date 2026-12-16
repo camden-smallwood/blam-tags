@@ -792,6 +792,13 @@ pub enum DistanceFade {
     /// +12; [`collection_lod_scale`]), the centre and radius the root
     /// object's bounding sphere, whatever part is drawn.
     ObjectLod { center: [f32; 3], radius: f32, begin: f32, disappear: f32 },
+    /// A Reach object's part flagged `draw cull distance medium` or
+    /// `close`: [`Self::ObjectLod`]'s alpha, 0 where a detail alpha it is
+    /// flagged for stores a 0 byte
+    /// ([`reach_detail_part_draws`](crate::render::render_objects_reach::reach_detail_part_draws));
+    /// `midrange` and `close` the object's detail distances, `cull` the
+    /// part's flags.
+    ObjectDetail { center: [f32; 3], radius: f32, begin: f32, disappear: f32, midrange: f32, close: f32, cull: crate::models::models::DetailCull },
     /// Halo 4 object models: the `Linear` rule over the LOD distance of the
     /// sphere `alpha` is given, `max(0, |centre − eye| − radius) ·
     /// collection_lod_scale(view)` (`c_visibility_collection::
@@ -864,9 +871,22 @@ impl FadeRange {
         match fade {
             ObjectFade::None => FadeRange::default(),
             ObjectFade::Halo3 { begin, disappear } => FadeRange::halo3_object(begin, disappear),
-            ObjectFade::Reach { center, radius, begin, disappear } => {
+            ObjectFade::Reach { center, radius, begin, disappear, .. } => {
                 FadeRange { distance: Some(DistanceFade::ObjectLod { center, radius, begin, disappear }), ..FadeRange::default() }
             }
+        }
+    }
+
+    /// [`Self::of_object`] for a part of the object whose flags name `cull`
+    /// (Reach's detail-culled parts, [`DistanceFade::ObjectDetail`]); any
+    /// other rule, or no cull, the object's.
+    pub fn of_object_part(fade: crate::render::render_objects::ObjectFade, cull: Option<crate::models::models::DetailCull>) -> FadeRange {
+        use crate::render::render_objects::ObjectFade;
+        match (fade, cull) {
+            (ObjectFade::Reach { center, radius, begin, disappear, midrange, close }, Some(cull)) => {
+                FadeRange { distance: Some(DistanceFade::ObjectDetail { center, radius, begin, disappear, midrange, close, cull }), ..FadeRange::default() }
+            }
+            _ => FadeRange::of_object(fade),
         }
     }
 
@@ -907,6 +927,13 @@ impl FadeRange {
                 DistanceFade::ObjectLod { center, radius, begin, disappear } => {
                     let lod = (length(sub(center, view.position)) - radius).max(0.0) * collection_lod_scale(view);
                     linear_fade(lod, begin, disappear)
+                }
+                DistanceFade::ObjectDetail { center, radius, begin, disappear, midrange, close, cull } => {
+                    use crate::render::render_objects_reach::{reach_detail_alpha, reach_detail_part_draws};
+                    let lod = (length(sub(center, view.position)) - radius).max(0.0) * collection_lod_scale(view);
+                    let model = linear_fade(lod, begin, disappear);
+                    let draws = reach_detail_part_draws(reach_detail_alpha(lod, midrange, model), reach_detail_alpha(lod, close, model), cull);
+                    if draws { model } else { 0.0 }
                 }
             };
         }
