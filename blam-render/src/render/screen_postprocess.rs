@@ -1694,7 +1694,7 @@ mod tests {
 //   them, [`Halo3ScreenEffects::bake_shaders`] places them each bake, and
 //   [`Halo3ScreenEffects::add_shader_stages`] puts their slots after the
 //   composite ([`add_screen_stages`] then puts the blur after them).
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use crate::render::views::object_view::CompositeSettings;
 

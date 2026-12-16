@@ -470,7 +470,6 @@ use blam_tags::render_method::RenderMethodDefinition;
 use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
 use blam_shade::shader_compiler::shader_define_gen3::base_defines;
 use crate::rasterizer::rasterizer_states::PassState;
-use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
@@ -1158,7 +1157,7 @@ use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_tags::render_method::dialect::RenderMethodDialect;
 use blam_sim::bitmaps::bitmap_images::Sampler;
 use blam_tags::bitmap::SamplerKind;
-use blam_shade::hlsl::parse::TextureKind;
+use blam_shade::hlsl::parse::TextureKind as ParsedTextureKind;
 use blam_sim::tag_files::tag_fields::elements;
 use blam_tags::render_method::{
     ParameterSource, RenderMethod, RenderMethodAnimatedParameterType, RenderMethodBitmapExternMode,

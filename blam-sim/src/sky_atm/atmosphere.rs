@@ -1270,3 +1270,49 @@ mod tests_weather {
         assert!((800..1200).contains(&low), "{low}");
     }
 }
+
+use crate::scenario::scenario_level_assembly::Halo3LevelAssembly;
+
+/// The weather `change_pvs` starts for the `active` clusters (each a slot in
+/// the assembly's BSPs and a cluster index), where `setting` gives a
+/// cluster's atmosphere setting index: one effect per distinct setting that
+/// has one, in the order first met.
+pub fn weather_for_clusters(setting: impl Fn(usize, u16) -> Option<u16>, effects: &[Option<TagRef>], active: &[(usize, u16)]) -> Vec<WeatherEffect> {
+    weather_effects(effects, active.iter().map(|&(bsp, cluster)| setting(bsp, cluster)))
+}
+
+/// [`weather_for_clusters`] over a Halo 3 or ODST assembly's per-cluster
+/// settings (E-H's `atmosphere_settings`).
+pub fn halo3_weather(assembly: &Halo3LevelAssembly, effects: &[Option<TagRef>], active: &[(usize, u16)]) -> Vec<WeatherEffect> {
+    let setting = |bsp: usize, cluster: u16| assembly.bsps.get(bsp).and_then(|b| b.atmosphere_settings.get(usize::from(cluster)).copied().flatten());
+    weather_for_clusters(setting, effects, active)
+}
+
+#[cfg(test)]
+mod weather_tests {
+    use super::*;
+    use crate::effects::weather_halo1::WeatherSystemDefinition;
+
+    fn tag(path: &str) -> TagRef {
+        TagRef { group: "effect".into(), path: path.into() }
+    }
+
+    /// Weather starts for the clusters the PVS holds whose setting has an
+    /// effect, once per setting, and for no other: a PVS of unweathered
+    /// clusters starts none, and a cluster outside the PVS adds nothing.
+    #[test]
+    fn weather_draws_where_the_active_clusters_say() {
+        // BSP slot 0: clusters 0 and 1 snow (setting 1), 2 clear (setting 0),
+        // 3 none; slot 1: cluster 0 rain (setting 2).
+        let settings: Vec<Vec<Option<u16>>> = vec![vec![Some(1), Some(1), Some(0), None], vec![Some(2)]];
+        let setting = |bsp: usize, cluster: u16| settings.get(bsp).and_then(|b| b.get(usize::from(cluster)).copied().flatten());
+        let effects = vec![None, Some(tag("snow")), Some(tag("rain"))];
+        let snow = weather_for_clusters(setting, &effects, &[(0, 0), (0, 1), (0, 2)]);
+        assert_eq!(snow, vec![WeatherEffect { setting: 1, effect: tag("snow") }], "two snowy clusters start one snow");
+        assert!(weather_for_clusters(setting, &effects, &[(0, 2), (0, 3)]).is_empty(), "clear clusters start nothing");
+        let both = weather_for_clusters(setting, &effects, &[(1, 0), (0, 3), (0, 1)]);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].effect, tag("rain"), "in the order first met");
+        assert!(weather_for_clusters(setting, &effects, &[(0, 9), (5, 0)]).is_empty(), "no such cluster, no weather");
+    }
+}

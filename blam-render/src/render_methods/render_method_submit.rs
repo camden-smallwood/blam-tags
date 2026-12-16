@@ -490,7 +490,7 @@ pub fn compile_object_passes(reader: &TagLoader, preview: &LoadedRenderModel) ->
 
 use crate::rasterizer::rasterizer_textures::StoredBlocksTexture as _;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use blam_sim::sky_atm::atmosphere::AtmosphereConstants;
 use crate::render::views::render_player_view::Fog;
@@ -521,16 +521,12 @@ use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::DepthBiasKey;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
-use crate::rasterizer::rasterizer_states::PassState;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::rasterizer::rasterizer_textures::TextureKind;
 
 use crate::render::render_mesh::VertexAttribute;
 use crate::render::render_mesh::VertexFormat;
 use crate::render::render_mesh::VertexLayout;
-use crate::rasterizer::rasterizer_states::ShaderId;
-use crate::rasterizer::rasterizer_states::VertexLayoutId;
 use crate::render::render_mesh::StreamKind;
 use crate::render::render_mesh::layout_id_with;
 use crate::render::render_instance::InstanceLighting;
@@ -538,7 +534,7 @@ use crate::render::render_mesh::StreamDesc;
 use crate::render::render_mesh::StreamStep;
 use crate::render::render::HEADER_BYTES;
 use blam_shade::hlsl::emit::Stage;
-use blam_shade::interface::{TextureBinding, TextureKind as InterfaceTextureKind, UniformBlock, UniformMember, ValueType, WgpuInterface};
+use blam_shade::interface::{TextureBinding, TextureKind as InterfaceTextureKind, UniformBlock, UniformMember, ValueType};
 #[cfg(test)]
 use crate::render::screen_postprocess::PostChainOf as _;
 
@@ -3345,7 +3341,7 @@ use blam_tags::bitmap::SamplerKind;
 use blam_shade::hlsl::parse::TextureKind as ParsedTextureKind;
 use blam_sim::tag_files::tag_fields::elements;
 use blam_tags::render_method::{
-    ParameterSource, RenderMethod, RenderMethodAnimatedParameterType, RenderMethodBitmapExternMode,
+    ParameterSource, RenderMethodAnimatedParameterType, RenderMethodBitmapExternMode,
     RenderMethodParameterType, ResolvedValue,
 };
 
@@ -3875,7 +3871,6 @@ mod reach_lod_bias_tests {
 // A gen3 material's default environment maps, bound to its pass. Resolving
 // the render method is the engine's (`render_method_types`).
 
-use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
 
 // A render method's resolve (Reach's version update and reference shader,
 // an embedded method, a resolved map) is the engine's.
@@ -3947,7 +3942,7 @@ pub fn gen3_shield(
 // A material's passes and what they bind: textures, values and the shield.
 
 use blam_tags::render_method::dialect::Gen3Dialect;
-use blam_sim::render_methods::render_method_types::{Gen3MaterialDialect, Gen3MaterialExtension, Gen3Shield, Gen3Texture, Gen3Values};
+use blam_sim::render_methods::render_method_types::{Gen3MaterialDialect, Gen3MaterialExtension, Gen3Values};
 #[cfg(test)]
 
 /// A shader's passes and everything they read.

@@ -3873,17 +3873,14 @@ use crate::render::render_patchy_fog::multiply_add_blend;
 use crate::render::render_patchy_fog::patchy_fog_constants;
 use crate::render::render_patchy_fog::patchy_fog_layout;
 use crate::render::render_patchy_fog::patchy_fog_quad;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use blam_tags::TagStruct;
 
 use crate::cache::texture_cache::TextureKey;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::rasterizer_states::PassState;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
-use crate::rasterizer::rasterizer_states::VertexLayoutId;
 use blam_sim::math::bounds::Aabb;
 use blam_sim::math::bounds::IDENTITY_TRANSFORM;
 use blam_sim::math::bounds::cross;
@@ -5012,14 +5009,13 @@ struct TwoOut {
 
 // ---- merged from the other branch (add/add) ----
 
-use std::sync::Arc;
 
 use blam_sim::camera::flying_camera::FlyingCamera;
 use blam_sim::game::game_time::STILL_TIME;
 
 use crate::render::render_debug_structure::DebugColour;
 use crate::render::render_structure::LevelScene;
-use crate::render::render_visibility::{VisibleSet, fov_y};
+use crate::render::render_visibility::fov_y;
 
 /// The longest step the live clock takes in one frame, seconds: a frame
 /// after a pause (the panel hidden, the app idle) steps this far, not the

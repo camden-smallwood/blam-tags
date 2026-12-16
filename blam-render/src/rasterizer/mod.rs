@@ -2,11 +2,13 @@
 //!
 //! Clip space follows OpenGL (`FrontFace::Cw`), depth is reversed.
 
+pub mod dx9;
 pub mod hlsl_constant_mapping_gen3;
 pub mod rasterizer;
 pub mod rasterizer_constants;
 pub mod rasterizer_dynamic_buffer;
 pub mod rasterizer_errors;
+pub mod rasterizer_occlusion_queries;
 pub mod rasterizer_readback;
 pub mod rasterizer_render_targets;
 pub mod rasterizer_sampler_state_cache;
