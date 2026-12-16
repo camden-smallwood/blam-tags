@@ -111,17 +111,17 @@ pub struct CeDetailSetDraw {
 
 /// `frame`'s collection drawn as a level draws its detail objects, or why
 /// not; `None` where `frame` is no detail object collection.
-pub fn ce_detail_set_draw(source: Option<&TagSource>, frame: &ModelGpuFrame) -> Option<Result<CeDetailSetDraw, String>> {
+pub fn ce_detail_set_draw(host: &crate::host::Host, source: Option<&TagSource>, frame: &ModelGpuFrame) -> Option<Result<CeDetailSetDraw, String>> {
     let set = ce_collection(frame)?;
     let collection = set.halo_ce.as_ref()?;
-    Some(build(source, frame, set, collection))
+    Some(build(host, source, frame, set, collection))
 }
 
-fn build(source: Option<&TagSource>, frame: &ModelGpuFrame, set: &DecoratorSet, collection: &blam_sim::structures::detail_object_definitions_halo1::HaloCeCollection) -> Result<CeDetailSetDraw, String> {
+fn build(host: &crate::host::Host, source: Option<&TagSource>, frame: &ModelGpuFrame, set: &DecoratorSet, collection: &blam_sim::structures::detail_object_definitions_halo1::HaloCeCollection) -> Result<CeDetailSetDraw, String> {
     let source = source.ok_or("no editing kit to read the detail object shaders from")?;
-    let mut builder = CeStructureBuilder::new(source).ok_or("the detail object shaders need a loose kit")?;
+    let mut builder = CeStructureBuilder::new(host, source).ok_or("the detail object shaders need a loose kit")?;
     let path = frame.preview.materials.first().map(|material| material.shader_path.clone()).unwrap_or_default();
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(host, source);
     let tag = reader.load(&path, "detail_object_collection", *b"dobc").map_err(|error| format!("{path}: {error}"))?;
     let palette = assembly_collection(&tag, &path, collection, set.layout.fade);
     let instances = baked_instances(collection, &shown_types(set, frame));

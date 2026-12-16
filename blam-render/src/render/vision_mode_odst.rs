@@ -318,7 +318,7 @@ mod tests {
     fn the_kit_vision_mode_reads() {
         let Some(root) = kit_root(GameId::Halo3Odst) else { return };
         let source = kit_source_at(&root, GameId::Halo3Odst);
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let globals = reader.load("globals\\rasterizer_globals", "rasterizer_globals", *b"rasg").ok();
         let mut paths = Vec::new();
         for scenario in ["levels\\atlas\\h100\\h100", "levels\\atlas\\sc100\\sc100", "levels\\atlas\\l200\\l200"] {

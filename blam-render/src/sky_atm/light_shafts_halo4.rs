@@ -216,7 +216,7 @@ pub struct H4ShaftPass {
 impl H4ShaftPass {
     /// Pass `kind` reading `source`, its targets from frame target `base`.
     pub fn new(shaders: &mut H4Shaders, tag_source: &TagSource, kind: ShaftPassKind, base: u32) -> Result<Self, String> {
-        let reader = crate::host::loader(tag_source);
+        let reader = crate::host::loader(shaders.host(), tag_source);
         let (path, technique, material) = match kind {
             ShaftPassKind::Downsample => (h4_explicit_path(&reader, BLOOM_DOWNSAMPLE_EXPLICIT, ExplicitStage::Pixel)?, 3, ShaftMaterial::default()),
             ShaftPassKind::Extract => {
@@ -613,11 +613,11 @@ mod tests {
             eprintln!("halo4_light_shaft_passes_validate_in_naga: kit skipped (no Halo 4 kit)");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let (shader, material) = shaft_material(&reader).expect("explicit 209's material");
         eprintln!("NOTE explicit 209: {shader}, {material:?}");
         assert!(shader.contains("volumetric_light_shafts"));
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         for kind in [ShaftPassKind::Extract, ShaftPassKind::Downsample, ShaftPassKind::March] {
             let pass = H4ShaftPass::new(&mut shaders, &source, kind, 10).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
             let members: Vec<String> = pass.interface.block.as_ref().map(|b| b.members.iter().map(|m| m.name.clone()).collect()).unwrap_or_default();

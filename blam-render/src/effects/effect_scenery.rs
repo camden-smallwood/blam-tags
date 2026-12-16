@@ -112,6 +112,8 @@ use crate::effects::effect_scenery_halo1::screen_diameter;
 /// decals. Its decisions are reached through it (`Deref`).
 pub struct EffectSceneryLoader<'a> {
     scenery: EffectScenery<'a>,
+    /// The host objects load and tags read through.
+    host: crate::host::Host,
     /// The level's collision, once read ([`Self::level_collision`]).
     collision: Option<Arc<blam_sim::physics::collisions::LevelCollision>>,
     /// Halo CE: the decal definitions the last [`Self::ce_sets`]' effects
@@ -151,8 +153,8 @@ impl std::ops::DerefMut for EffectSceneryLoader<'_> {
 impl<'a> EffectSceneryLoader<'a> {
     /// A loader reading `source` (a loose kit) of `game`, its objects
     /// [`SceneryObjects::of_game`].
-    pub fn new(source: &'a TagSource, game: GameId) -> Self {
-        Self { scenery: EffectScenery::new(source, game), collision: None, decal_inputs: None, decal_cache: None, water: None, h2_media: None, h2_wind: None, object_colliders: None, heap: None }
+    pub fn new(host: &crate::host::Host, source: &'a TagSource, game: GameId) -> Self {
+        Self { scenery: EffectScenery::new(source, game), host: host.clone(), collision: None, decal_inputs: None, decal_cache: None, water: None, h2_media: None, h2_wind: None, object_colliders: None, heap: None }
     }
 
     /// The level surface a set placed by `to_world` meets (as the loader's
@@ -222,18 +224,18 @@ impl<'a> EffectSceneryLoader<'a> {
     /// ([`EffectScenery::definition`]).
     #[cfg(test)]
     fn definition(&mut self, path: &str, group: &str) -> Option<std::rc::Rc<LoadedScenery>> {
-        self.scenery.definition(&RenderObjects, path, group)
+        self.scenery.definition(&RenderObjects(&self.host), path, group)
     }
 
     /// A projectile's features, read once ([`EffectScenery::projectile`]).
     fn projectile(&mut self, path: &str) -> std::rc::Rc<ProjectileFeatures> {
-        self.scenery.projectile(&RenderObjects, path)
+        self.scenery.projectile(&RenderObjects(&self.host), path)
     }
 
     /// The read objects of `level` that start effects at `time`
     /// ([`EffectScenery::placed`]).
     fn placed<'l>(&mut self, level: &'l Level, time: f32, only: Option<&[u32]>) -> Vec<PlacedScenery<'l>> {
-        self.scenery.placed(&RenderObjects, level, time, only)
+        self.scenery.placed(&RenderObjects(&self.host), level, time, only)
     }
 
     /// The level's structure for Halo 3's, ODST's and Halo 2's colliders
@@ -411,14 +413,14 @@ impl<'a> EffectSceneryLoader<'a> {
     /// object's own function values.
     #[allow(clippy::type_complexity, reason = "a one-off type, spelled where it is used")]
     pub fn effect_tracers(&mut self, level: &Level, time: f32) -> Vec<(usize, blam_sim::effects::tracers_halo4::H4TracerAt, [f32; 12], Option<Arc<blam_sim::objects::object_functions::FunctionValues>>)> {
-        self.scenery.effect_tracers(&RenderObjects, level, time)
+        self.scenery.effect_tracers(&RenderObjects(&self.host), level, time)
     }
 
     /// The water ripple parts (`rwrd`) of every read object of `level` that
     /// starts any (Halo 3, ODST: `next::games::halo3::ripples`), at `time`,
     /// each with its `Level::objects` index and its origin in the world.
     pub fn ripple_parts(&mut self, level: &Level, time: f32) -> Vec<(usize, blam_sim::effects::ripples::Gen3RippleAt, [f32; 3])> {
-        self.scenery.ripple_parts(&RenderObjects, level, time)
+        self.scenery.ripple_parts(&RenderObjects(&self.host), level, time)
     }
 
     /// The area screen effects of every read object of `level` that starts
@@ -426,7 +428,7 @@ impl<'a> EffectSceneryLoader<'a> {
     /// at `time`, each placement's in the world with its function values
     /// (owner 0).
     pub fn screen_effects(&mut self, level: &Level, time: f32) -> Vec<blam_sim::effects::screen_effect::LevelScreenPlacement> {
-        self.scenery.screen_effects(&RenderObjects, level, time)
+        self.scenery.screen_effects(&RenderObjects(&self.host), level, time)
     }
 
     /// Halo CE: a set for every read object of `level` whose definition
@@ -493,7 +495,7 @@ impl<'a> EffectSceneryLoader<'a> {
         }
         let mut inputs = Halo1DecalInputs::default();
         if let blam_tags::tag_file_backends::TagSource::LooseFolder { root, definitions_root, .. } = self.scenery.source() {
-            let provider = crate::host::host().loose_tags(root, self.scenery.game(), definitions_root);
+            let provider = self.host.loose_tags(root, self.scenery.game(), definitions_root);
             halo1_decal_inputs_add(&provider, &mut inputs, paths.into_iter().map(|path| blam_sim::tag_files::TagRef { group: "decal".to_owned(), path }));
         }
         inputs
@@ -584,7 +586,7 @@ mod tests {
             return None;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, game, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, game, &definitions);
         let Ok(level) = level_load(&provider, scenario, selection, &CreationOptions::default()) else { panic!("the level loads") };
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, game);
         Some((level, source))
@@ -602,7 +604,7 @@ mod tests {
     fn sets_run_to_one_moment(game: GameId, scenario: &str) {
         let Some((level, source)) = kit_level(game, scenario) else { return };
         let quads = |time: f32| {
-            let mut loader = EffectSceneryLoader::new(&source, game);
+            let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, game);
             let mut sets = loader.sets(&level, time, None);
             let systems: usize = sets.iter().map(ParticleSet::len).sum();
             let clustered = sets.iter().filter(|set| object_cluster(&level, set.object).is_some()).count();
@@ -642,7 +644,7 @@ mod tests {
     /// The names of the sets `objects` reads in `level`, and which are
     /// vehicles' (`Level::objects` index in the name).
     fn set_names(level: &Level, source: &TagSource, game: GameId, objects: SceneryObjects) -> (Vec<String>, usize) {
-        let mut loader = EffectSceneryLoader::new(source, game).with_objects(objects);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), source, game).with_objects(objects);
         let names: Vec<String> = loader.sets(level, STILL_TIME, None).into_iter().map(|set| set.name).collect();
         let vehicles = level
             .objects
@@ -713,7 +715,7 @@ mod tests {
         let mut last = None;
         for scenario in ["levels\\a10\\a10", "levels\\b40\\b40"] {
             let (level, source) = kit_level(GameId::HaloCe, scenario)?;
-            let mut loader = EffectSceneryLoader::new(&source, GameId::HaloCe);
+            let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloCe);
             let sets = loader.ce_sets(&level, time, None);
             println!("{scenario}: {} Halo CE effect scenery sets; notes {:?}", sets.len(), loader.notes);
             let found = !sets.is_empty();
@@ -742,9 +744,9 @@ mod tests {
         let Some((level, source)) = kit_level(GameId::HaloCe, "levels\\a30\\a30") else { return };
         let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::HaloCe);
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::HaloCe, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::HaloCe, &definitions);
         let assembly = Arc::new(halo1_level_assembly(&level, &provider));
-        let mut loader = EffectSceneryLoader::new(&source, GameId::HaloCe);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloCe);
         let mut sets = loader.ce_sets(&level, STILL_TIME, Some(&assembly));
         let spray = sets.iter().position(|set| set.name.contains("spray_emitter_medium")).expect("a30 places the waterfall spray");
         let view = FlyingCamera { position: RealPoint3d { x: 56.41, y: -58.18, z: 63.96 }, yaw: 1.75, pitch: -0.3, fov_y: 1.2, speed: 1.0 }.view([1280, 800]);
@@ -805,8 +807,8 @@ mod tests {
     fn ce_x10_space_battle_lights_join_the_dynamic_lights() {
         use blam_sim::objects::lights_halo1::dynamic_light::CeLightLooks;
         let Some((level, source)) = kit_level(GameId::HaloCe, "levels\\a10\\x10") else { return };
-        let reader = crate::host::loader(&source);
-        let mut loader = EffectSceneryLoader::new(&source, GameId::HaloCe);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloCe);
         let placement = level
             .scenario
             .placements
@@ -850,11 +852,11 @@ mod tests {
             }
         }
         let Some((a30, a30_source)) = kit_level(GameId::HaloCe, "levels\\a30\\a30") else { return };
-        let mut sets = EffectSceneryLoader::new(&a30_source, GameId::HaloCe).ce_sets(&a30, STILL_TIME, None);
+        let mut sets = EffectSceneryLoader::new(&crate::host::test_host(), &a30_source, GameId::HaloCe).ce_sets(&a30, STILL_TIME, None);
         for set in &mut sets {
             set.advance_to(STILL_TIME + 1.0);
         }
-        let a30_reader = crate::host::loader(&a30_source);
+        let a30_reader = crate::host::loader(&crate::host::test_host(), &a30_source);
         assert!(ce_effect_lights(&sets, &a30_reader, &mut CeLightLooks::default()).lights.is_empty(), "control: a30's effects make no lights");
     }
 
@@ -868,7 +870,7 @@ mod tests {
     fn kit_halo3_scaled_placement_keeps_its_particles_unscaled() {
         let Some((level, source)) = kit_level(GameId::Halo3, "levels\\multi\\salvation\\salvation") else { return };
         // The level's loader takes every attaching object (`HALO3_EFFECT_OBJECTS`), not only effect scenery.
-        let sets = EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(SceneryObjects::Attached).sets(&level, STILL_TIME, None);
+        let sets = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3).with_objects(SceneryObjects::Attached).sets(&level, STILL_TIME, None);
         let axis_length = |set: &ParticleSet, k: usize| blam_sim::math::bounds::length([set.transform[3 * k], set.transform[3 * k + 1], set.transform[3 * k + 2]]);
         let holo = sets.iter().find(|set| set.name.contains("altar_holo")).expect("salvation's guardian hologram has trails");
         for k in 0..3 {
@@ -898,7 +900,7 @@ mod tests {
         let Some((level, _)) = kit_level(GameId::Halo3, "levels\\multi\\guardian\\guardian") else { return };
         let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::Halo3);
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo3, &definitions);
         let assembly = blam_sim::scenario::scenario_level_assembly::halo3_level_assembly(&level, &provider);
         let mut by_source: HashMap<String, (usize, usize)> = HashMap::new();
         for light in &assembly.object_lights {
@@ -947,9 +949,9 @@ mod tests {
                 return;
             }
             let Some((level, source)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kit_level_in(GameId::HaloCe, scenario, selection))).ok().flatten() else { continue };
-            let provider = crate::host::host().loose_tags(&tags, GameId::HaloCe, &definitions);
+            let provider = crate::host::test_host().loose_tags(&tags, GameId::HaloCe, &definitions);
             let assembly = Arc::new(halo1_level_assembly(&level, &provider));
-            let mut loader = EffectSceneryLoader::new(&source, GameId::HaloCe);
+            let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloCe);
             let mut sets = loader.ce_sets(&level, STILL_TIME, Some(&assembly));
             sets.retain(|set| set.name.contains("glowingdrip"));
             if sets.is_empty() {
@@ -1028,7 +1030,7 @@ mod tests {
     #[test]
     fn ce_level_contrails_draw_where_their_markers_are() {
         let Some((_, source)) = kit_level(GameId::HaloCe, "levels\\a10\\a10") else { return };
-        let mut loader = EffectSceneryLoader::new(&source, GameId::HaloCe);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloCe);
         loader.every_object = true;
         let banshee = loader.definition("vehicles\\banshee\\banshee", "vehicle").expect("the banshee loads");
         let preview = banshee.ce.as_ref().expect("the banshee's contrails are read");
@@ -1055,7 +1057,7 @@ mod tests {
             for bsp in 0..11u8 {
                 let selection = Some(blam_sim::scenario::scenario_zone_sets::BspSelection::SingleBsp(bsp));
                 let Some((level, source)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kit_level_in(GameId::HaloCe, "levels\\b40\\b40_cinema", selection))).ok().flatten() else { continue };
-                let sets = EffectSceneryLoader::new(&source, GameId::HaloCe).ce_sets(&level, STILL_TIME, None);
+                let sets = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloCe).ce_sets(&level, STILL_TIME, None);
                 assert!(!sets.iter().any(|set| set.name.contains("holo halo ring")), "BSP {bsp}: the ring's contrails find no markers");
             }
         }
@@ -1074,7 +1076,7 @@ mod tests {
         let Some((level, _)) = kit_level(GameId::HaloCe, "levels\\b30\\b30") else { return };
         let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::HaloCe);
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::HaloCe, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::HaloCe, &definitions);
         let assembly = Arc::new(halo1_level_assembly(&level, &provider));
         let collision = Arc::new(level.collision.clone());
         let mut found = None;
@@ -1127,7 +1129,7 @@ mod tests {
         let Some((level, _)) = kit_level(GameId::HaloCe, "levels\\b30\\b30") else { return };
         let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::HaloCe);
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::HaloCe, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::HaloCe, &definitions);
         let assembly = halo1_level_assembly(&level, &provider);
         let mut checked = 0;
         for bsp in &assembly.bsps {
@@ -1167,7 +1169,7 @@ mod tests {
             sets.iter_mut().map(|set| set.quads(&behind(set.origin()).view([640, 360])).iter().flat_map(|q| q.corners.iter().map(|c| c.place)).collect()).collect()
         };
         let Some((level, source, mut sets, _)) = ce_level_with_sets(STILL_TIME) else { return };
-        let gen3 = EffectSceneryLoader::new(&source, GameId::HaloCe).sets(&level, STILL_TIME, None).len();
+        let gen3 = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloCe).sets(&level, STILL_TIME, None).len();
         let first = places(&mut sets);
         let count = sets.len();
         let total: usize = first.iter().map(Vec::len).sum();
@@ -1202,11 +1204,11 @@ mod tests {
         let level = {
             let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::Halo2);
             let definitions = blam_tags::test_kits::definitions_root();
-            let provider = crate::host::host().loose_tags(&tags, GameId::Halo2, &definitions);
+            let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo2, &definitions);
             let options = CreationOptions { not_automatically: true, ..CreationOptions::default() };
             level_load(&provider, "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa", None, &options).expect("03a loads")
         };
-        let sets = EffectSceneryLoader::new(&source, GameId::Halo2).sets(&level, STILL_TIME, None);
+        let sets = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo2).sets(&level, STILL_TIME, None);
         let started: Vec<u32> = sets.iter().filter_map(|set| set.object).collect();
         let object_of = |placement: usize| level.objects.iter().position(|o| o.placement as usize == placement).map(|i| i as u32);
         let placement = level.scenario.object_names.iter().find(|n| n.name == "e2_hunter_smoke").and_then(|n| n.placement).expect("03a names it") as usize;
@@ -1236,7 +1238,7 @@ mod tests {
             .filter_map(|bsp| kit_level_in(GameId::Halo2, scenario, Some(blam_sim::scenario::scenario_zone_sets::BspSelection::SingleBsp(bsp as u8))))
             .find(|(level, _)| holds(level))
             .expect("some BSP of 06a holds the watchtowers");
-        let sets = EffectSceneryLoader::new(&source, GameId::Halo2).sets(&level, STILL_TIME, None);
+        let sets = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo2).sets(&level, STILL_TIME, None);
         let started: Vec<u32> = sets.iter().filter_map(|set| set.object).collect();
         let of = |level: &Level, needle: &str| -> Vec<u32> {
             level.objects.iter().enumerate()
@@ -1248,7 +1250,7 @@ mod tests {
         println!("06a: {} sets; towers {towers:?}", sets.len());
         assert!(!towers.is_empty() && towers.iter().all(|t| started.contains(t)), "every watchtower starts its antigravity particles");
         // Control, in the initial BSP: plasma pistols placed at load.
-        let first_sets = EffectSceneryLoader::new(&source, GameId::Halo2).sets(&first, STILL_TIME, None);
+        let first_sets = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo2).sets(&first, STILL_TIME, None);
         let first_started: Vec<u32> = first_sets.iter().filter_map(|set| set.object).collect();
         let pistols = of(&first, "plasma_pistol");
         println!("plasma pistols {pistols:?}");
@@ -1265,7 +1267,7 @@ mod tests {
     #[test]
     fn ce_script_created_objects_start_no_effects_at_rest() {
         let Some((level, source)) = kit_level(GameId::HaloCe, "levels\\a10\\a10") else { return };
-        let sets = EffectSceneryLoader::new(&source, GameId::HaloCe).ce_sets(&level, STILL_TIME, None);
+        let sets = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloCe).ce_sets(&level, STILL_TIME, None);
         let started: Vec<u32> = sets.iter().filter_map(|set| set.object).collect();
         let object_of = |placement: usize| level.objects.iter().position(|o| o.placement as usize == placement).map(|i| i as u32);
         let named = |name: &str| {
@@ -1513,7 +1515,7 @@ mod tests {
         use crate::gpu_particle::light_volume_gpu::LevelPart;
         use crate::render::views::render_player_view::HALO3_EFFECT_OBJECTS;
         let Some((level, source)) = kit_level(GameId::Halo3, "levels\\multi\\riverworld\\riverworld") else { return };
-        let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
         let parts = loader.effect_parts(&level, STILL_TIME);
         let contrails: Vec<_> = parts.iter().filter_map(|(_, part)| match part { LevelPart::Contrail(contrail) => Some(contrail), _ => None }).collect();
         let flying: Vec<_> = parts.iter().filter_map(|(_, part)| match part { LevelPart::Volume(volume) if volume.flights.is_some() => Some(volume), _ => None }).collect();
@@ -1574,7 +1576,7 @@ mod tests {
         // rig would have drawn it.
         let definitions = blam_tags::test_kits::definitions_root();
         let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::Halo3);
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo3, &definitions);
         let parts = loader.projectile_flares(&level, STILL_TIME);
         let mut flares = blam_sim::render::render_lens_flares::Halo3Flares::default();
         let moving = crate::render::render_lens_flares::add_projectile_flares(&mut flares, &parts, &provider);
@@ -1619,7 +1621,7 @@ mod tests {
         use crate::gpu_particle::light_volume_gpu::LevelPart;
         use crate::render::views::render_player_view::HALO3_EFFECT_OBJECTS;
         let Some((level, source)) = kit_level(GameId::Halo3, "levels\\multi\\guardian\\guardian") else { return };
-        let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
         let parts = loader.effect_parts(&level, STILL_TIME);
         let volumes: Vec<_> = parts.iter().filter_map(|(_, part)| match part { LevelPart::Volume(volume) => Some(volume), _ => None }).collect();
         println!("guardian: {} effect parts, {} light volumes", parts.len(), volumes.len());
@@ -1662,7 +1664,7 @@ mod tests {
         use crate::gpu_particle::light_volume_gpu::LevelVolume;
         use crate::render::views::render_player_view::HALO3_EFFECT_OBJECTS;
         let Some((level, source)) = kit_level(GameId::Halo3, "levels\\multi\\s3d_avalanche\\s3d_avalanche") else { return };
-        let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
         let path = "levels\\multi\\s3d_avalanche\\fx\\mancannon\\av_mancannon";
         let pitch = 65f32.to_radians();
         let machines: Vec<[f32; 3]> = level.scenario.placements.iter()
@@ -1787,7 +1789,7 @@ mod tests {
         use crate::render::render_stages::TargetRef;
         let floats = |data: StorageData| data.bytes.chunks(4).map(|word| f32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<f32>>();
         let Some((level, source)) = kit_level(GameId::HaloReach, "levels\\multi\\45_aftship\\45_aftship") else { return };
-        let mut loader = EffectSceneryLoader::new(&source, GameId::HaloReach);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloReach);
         let parts = loader.effect_parts(&level, STILL_TIME);
         let volumes = parts.iter().filter(|(_, part)| matches!(part, LevelPart::Volume(_))).count();
         println!("45_aftship: {} effect parts, {volumes} light volumes", parts.len());
@@ -1835,7 +1837,7 @@ mod tests {
         assert!(drawn > 0, "some volume draws from behind it");
 
         let Some((level, source)) = kit_level(GameId::HaloReach, "levels\\dlc\\cex_beaver_creek\\cex_beaver_creek") else { return };
-        let mut loader = EffectSceneryLoader::new(&source, GameId::HaloReach);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloReach);
         let parts = loader.effect_parts(&level, STILL_TIME);
         let beams: Vec<[f32; 3]> = parts.iter().filter_map(|(_, part)| match part { LevelPart::Beam(beam) => Some(beam.origin()), _ => None }).collect();
         println!("cex_beaver_creek: {} effect parts, {} beams", parts.len(), beams.len());
@@ -1861,13 +1863,13 @@ mod tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::HaloReach, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::HaloReach, &definitions);
         let options = CreationOptions { not_automatically: true, ..CreationOptions::default() };
         let Ok(level) = level_load(&provider, scenario, None, &options) else { panic!("the level loads") };
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::HaloReach);
         let scripted = |index: u32| level.scenario.placements[level.objects[index as usize].placement as usize].flags.not_automatically;
         let made_scripted = level.objects.iter().filter(|o| level.scenario.placements[o.placement as usize].flags.not_automatically).count();
-        let mut loader = EffectSceneryLoader::new(&source, GameId::HaloReach);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloReach);
         let sets = loader.sets(&level, STILL_TIME, None);
         let started: Vec<u32> = sets.iter().filter_map(|set| set.object).collect();
         println!("ff45_corvette with the option: {made_scripted} scripted objects made; {} sets", sets.len());
@@ -1889,7 +1891,7 @@ mod tests {
         use crate::render::screen_postprocess_reach::ReachLevelScreen;
         use crate::render::views::object_view_reach::ReachCompositeSettings;
         let Some((level, source)) = kit_level(GameId::HaloReach, "levels\\multi\\dlc\\dlc_invasion\\dlc_invasion") else { return };
-        let mut loader = EffectSceneryLoader::new(&source, GameId::HaloReach);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloReach);
         let placements = loader.screen_effects(&level, STILL_TIME);
         let places: Vec<[f32; 3]> = placements.iter().flat_map(|placement| placement.effects.iter().map(|effect| effect.place())).collect();
         let reaches: Vec<f32> = placements.iter().flat_map(|placement| placement.effects.iter().map(|effect| effect.reach())).collect();
@@ -1900,7 +1902,7 @@ mod tests {
         }
         println!("dlc_invasion: {} area screen effects at {places:?}", places.len());
         assert!(!places.is_empty(), "the cave fog starts an area screen effect");
-        let screen = ReachLevelScreen::new(Halo3LevelScreen::read(placements, &crate::host::loader(&source), &level.scenario.path).expect("screen effects"), STILL_TIME);
+        let screen = ReachLevelScreen::new(Halo3LevelScreen::read(placements, &crate::host::loader(&crate::host::test_host(), &source), &level.scenario.path).expect("screen effects"), STILL_TIME);
         let seen = |at: [f32; 3]| {
             let settings = screen.settings(&behind(at).view([640, 360]));
             (ReachCompositeSettings::from_screen(&settings), settings.stops())
@@ -1930,7 +1932,7 @@ mod tests {
         use crate::effects::tracers_halo4::H4LevelStrip;
         use crate::effects::tracers_halo4::H4PlacedStrip;
         let Some((level, source)) = kit_level(GameId::Halo4, "levels\\firefight\\ff87_chopperbowl\\ff87_chopperbowl") else { return };
-        let mut loader = EffectSceneryLoader::new(&source, GameId::Halo4);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo4);
         let parts = loader.effect_parts(&level, STILL_TIME);
         let volumes: Vec<_> = parts
             .into_iter()

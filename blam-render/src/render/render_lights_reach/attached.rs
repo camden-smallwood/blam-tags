@@ -68,8 +68,8 @@ pub fn screen_light_of(lit: &ReachLitLight, up: [f32; 3]) -> Option<ReachScreenL
 /// (`simple_lights`) list. `level` (its collision and active BSPs) moves a
 /// light part marked `offset origin away from geometry` off the geometry;
 /// none leaves it where it is.
-pub fn reach_attached_lights(objects: &Halo3LevelObjects, source: &TagSource, level: Option<&blam_sim::scenario::scenario_zone_state::Level>) -> (Vec<ReachScreenLight>, AttachedLightCounts, Vec<crate::render::render_lights_reach::ReachSimpleLight>) {
-    let reader = crate::host::loader(source);
+pub fn reach_attached_lights(host: &crate::host::Host, objects: &Halo3LevelObjects, source: &TagSource, level: Option<&blam_sim::scenario::scenario_zone_state::Level>) -> (Vec<ReachScreenLight>, AttachedLightCounts, Vec<crate::render::render_lights_reach::ReachSimpleLight>) {
+    let reader = crate::host::loader(host, source);
     let (lights, counts) = blam_sim::objects::object_lights_reach::reach_attached_lights(objects, &reader, level);
     let mut out = Vec::new();
     let mut inline = Vec::new();
@@ -246,7 +246,7 @@ pub mod tests {
                 assert!(moved > 0.1, "the gun sits at the warthog's marker, off its origin");
             }
         }
-        let (lights, counts, inline) = reach_attached_lights(&objects, &source, None);
+        let (lights, counts, inline) = reach_attached_lights(&crate::host::test_host(), &objects, &source, None);
         println!("35_island attached lights: {}; lit {:?}; dark {:?}", counts.summary(), counts.lit_scales, counts.dark_scales);
         assert!(counts.dark_scales.iter().any(|s| s == "driver_seat_power"), "parked vehicles' driver lights are placed, and dark");
         assert!(!counts.lit_scales.iter().any(|s| s == "driver_seat_power" || s == "gunner_seat_power" || s == "illumination"), "nobody drives or fires: {:?}", counts.lit_scales);
@@ -310,7 +310,7 @@ pub mod tests {
             (0..objects.objects.len()).filter(|&i| objects.definition_of(i).is_some_and(|d| d.tag.path.contains("\\ambient\\") && d.tag.path.contains("fire"))).count()
         };
         let Some((objects, source)) = kit_objects_with(blam_tags::game::GameId::HaloReach, "levels\\solo\\m20\\m20", Some("zoneset_interior"), &CreationOptions::default()) else { return };
-        let (lights, counts, inline) = reach_attached_lights(&objects, &source, None);
+        let (lights, counts, inline) = reach_attached_lights(&crate::host::test_host(), &objects, &source, None);
         println!("m20 zoneset_interior: {} fires; {}", fires(&objects), counts.summary());
         assert!(fires(&objects) >= 5, "the interior's fires are created");
         assert!(counts.effect_cheap >= 5, "the fires place cheap lights: {}", counts.effect_cheap);
@@ -320,7 +320,7 @@ pub mod tests {
         assert!(lights.iter().all(|l| l.attenuation[0] > 0.0));
 
         let Some((courtyard, source)) = kit_objects(blam_tags::game::GameId::HaloReach, "levels\\firefight\\ff20_courtyard\\ff20_courtyard") else { return };
-        let (_, counts, _) = reach_attached_lights(&courtyard, &source, None);
+        let (_, counts, _) = reach_attached_lights(&crate::host::test_host(), &courtyard, &source, None);
         println!("ff20_courtyard: {} fires; {}", fires(&courtyard), counts.summary());
         assert_eq!((fires(&courtyard), counts.effect_cheap), (0, 0), "control: ff20's BSPs hold none of the fires");
     }
@@ -334,12 +334,12 @@ pub mod tests {
     #[test]
     fn kit_headlong_fires_make_inline_effect_lights() {
         let Some((objects, source)) = kit_objects(blam_tags::game::GameId::HaloReach, "levels\\dlc\\cex_headlong\\cex_headlong") else { return };
-        let (_, counts, inline) = reach_attached_lights(&objects, &source, None);
+        let (_, counts, inline) = reach_attached_lights(&crate::host::test_host(), &objects, &source, None);
         println!("cex_headlong: {}; {} inline", counts.summary(), inline.len());
         assert!(!inline.is_empty(), "the fires light their places");
         assert!(inline.iter().all(|light| light.color.iter().any(|c| *c > 0.0) && light.far[1] > 0.0));
         let Some((objects, source)) = kit_objects(blam_tags::game::GameId::HaloReach, "levels\\multi\\30_settlement\\30_settlement") else { return };
-        let (_, counts, inline) = reach_attached_lights(&objects, &source, None);
+        let (_, counts, inline) = reach_attached_lights(&crate::host::test_host(), &objects, &source, None);
         assert_eq!((counts.effect_lights, inline.len()), (0, 0), "the control: no effect light part at rest");
     }
 
@@ -355,7 +355,7 @@ pub mod tests {
         use blam_sim::objects::object_lights_reach::ReachLight;
         let Some(root) = blam_sim::tag_files::test_kits::kit_root(blam_tags::game::GameId::HaloReach) else { return };
         let source = blam_sim::tag_files::test_kits::kit_source_at(&root, blam_tags::game::GameId::HaloReach);
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let place = MarkerFrame { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], position: [0.0; 3], node: 0, bind: None };
         let warthog = ReachLight::effect_light(&reader, "objects\\vehicles\\human\\warthog\\fx\\destruction\\body_destroyed", &place).expect("the light reads");
         assert_eq!(warthog.destroy_after(), 20.0);

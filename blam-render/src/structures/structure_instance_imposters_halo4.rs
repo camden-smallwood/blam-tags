@@ -211,7 +211,7 @@ impl MaterialPasses for H4ImposterMaterial {
 /// and patched, on the imposter layout in the imposter state; the paths it
 /// read (so a gate can name the file).
 pub fn h4_imposter_pass(shaders: &mut H4Shaders, source: &TagSource, technique: &str) -> Result<(PassRef, Arc<WgpuInterface>, Vec<ShaderStage>, String), String> {
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(shaders.host(), source);
     let vertex_path = h4_explicit_path(&reader, INSTANCE_IMPOSTER_EXPLICIT, ExplicitStage::Vertex)?;
     let pixel_path = h4_explicit_path(&reader, INSTANCE_IMPOSTER_EXPLICIT, ExplicitStage::Pixel)?;
     let (stages, vertex, fragment, interface) =

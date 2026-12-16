@@ -53,7 +53,7 @@ impl ReachScreenShaders {
     /// `frame`'s screen shader materials translated and attached to `scene`
     /// (module doc); none when the preview has none.
     pub fn attach(source: &TagSource, shaders: &mut ReachShaders, scene: &mut Scene, frame: &ModelGpuFrame, depth: DepthConvention) -> Option<Self> {
-        let reader = crate::host::loader(source);
+        let reader = crate::host::loader(shaders.host(), source);
         let group = u32::from_be_bytes(*b"rmss");
         let layout = reach_skinned_layout();
         let built = ScreenShaders::build(scene, frame, &layout, |index, gen3| {

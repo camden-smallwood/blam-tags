@@ -2227,7 +2227,7 @@ pub fn h2_turn_gears(b: &mut H2ObjectBuilder<'_>, level: &Level, machines: &[(u3
         if velocity.abs() <= GEAR_VELOCITY_EPSILON {
             continue;
         }
-        let clip = match position_clip(b.tag_source, definition) {
+        let clip = match position_clip(&b.host, b.tag_source, definition) {
             Ok(Some(clip)) => clip,
             Ok(None) => continue,
             Err(why) => {
@@ -2264,6 +2264,8 @@ pub type ObjectModel = Option<(MeshId, Option<blam_sim::objects::object_function
 /// ([`Self::for_patch`]). Each object goes through
 /// [`h2_build_level_object`], the call the level build's loop makes.
 pub struct H2ObjectBuilder<'a> {
+    /// The host the level is read and drawn for.
+    host: crate::host::Host,
     tag_source: &'a TagSource,
     definitions_root: std::path::PathBuf,
     rest_poses: bool,
@@ -2298,6 +2300,7 @@ impl<'a> H2ObjectBuilder<'a> {
     fn new(tag_source: &'a TagSource, source: &LevelSource, materials: Materials, rest_poses: bool) -> Self {
         Self {
             tag_source,
+            host: source.host.clone(),
             definitions_root: source.definitions_root.clone(),
             rest_poses,
             materials,
@@ -2309,7 +2312,7 @@ impl<'a> H2ObjectBuilder<'a> {
             object_failures: HashMap::new(),
             pose_failures: HashMap::new(),
             change_definitions: HashMap::new(),
-            change_provider: crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root),
+            change_provider: source.tags(),
             change_warnings: Vec::new(),
             probes: HashMap::new(),
             shader_layers: Default::default(),
@@ -2328,7 +2331,7 @@ impl<'a> H2ObjectBuilder<'a> {
             // The level build's planar fog materials: an object built alone
             // gets the fog parts the level build gave it.
             fog: out.halo2.as_ref().map_or([None; 3], |part| part.fog_materials),
-            resolver: H2LevelResolver::new(tag_source),
+            resolver: H2LevelResolver::new(&source.host, tag_source),
             built: HashMap::new(),
             failures: HashMap::new(),
             instances,
@@ -2512,7 +2515,7 @@ pub fn build_object(
                 let shader = blam_sim::tag_files::TagRef { group: "shader".into(), path: path.into() };
                 layers.get(provider, &shader).and_then(|i| layers.shaders.get(i as usize)).is_some_and(|info| info.opaque_layers())
             };
-            let model = match model_mesh(b.tag_source, &b.definitions_root, &request, &mut b.materials, scene_materials, &mut b.notes, Some(&mut on_list_0)) {
+            let model = match model_mesh(&b.host, b.tag_source, &b.definitions_root, &request, &mut b.materials, scene_materials, &mut b.notes, Some(&mut on_list_0)) {
                 Ok(model) => {
                     b.counts.object_parts += model.parts;
                     b.counts.object_fog_parts += model.fog_parts;
@@ -2591,7 +2594,7 @@ pub fn build_object(
     // F16 H2-MAT: a PRT model's clusters lit at the probe its origin samples.
     let prt = light_data.prt.as_ref().and_then(|prt| {
         let bsp = cluster.map(|(bsp, _)| bsp).or_else(|| level.bsps.first().map(|b| b.index))?;
-        let probes = b.probes.entry(bsp).or_insert_with(|| Arc::new(h2_lighting_environments(b.tag_source, level, bsp))).clone();
+        let probes = b.probes.entry(bsp).or_insert_with(|| Arc::new(h2_lighting_environments(&b.host, b.tag_source, level, bsp))).clone();
         h2_prt_lighting(prt, &probes, &transform).map(Arc::new)
     });
     b.counts.prt_objects += usize::from(prt.is_some());
@@ -2609,7 +2612,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
     let mut data: HashMap<u32, H2InstanceData> = HashMap::new();
     let mut materials = Materials {
         fog: [None; 3],
-        resolver: H2LevelResolver::new(&tag_source),
+        resolver: H2LevelResolver::new(&source.host, &tag_source),
         built: HashMap::new(),
         failures: HashMap::new(),
         instances: Arc::clone(&instances),
@@ -2867,7 +2870,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         use crate::effects::decals_halo2::DECAL_SAMPLER;
         use crate::effects::decals_halo2::H2DecalMaterial;
         use crate::effects::decals_halo2::decal_mesh;
-        let provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
+        let provider = source.tags();
         let mut warnings = Vec::new();
         let definitions = blam_sim::structures::structure_runtime_decals_halo2::halo2_decal_definitions_load(&provider, level, &mut warnings);
         notes.extend(warnings);
@@ -2945,7 +2948,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
             notes.push(format!("effect colonies: {colonies} colony parts make nothing (the `colonies` global is off at load)"));
         }
         if !parts.is_empty() {
-            let provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
+            let provider = source.tags();
             let mut warnings = Vec::new();
             let mut definitions = HashMap::new();
             let heads: Vec<blam_sim::tag_files::TagRef> = parts.iter().map(|p| blam_sim::tag_files::TagRef { group: "decal".to_owned(), path: p.part.decal.clone() }).collect();
@@ -3209,7 +3212,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
             vehicle: None,
             per_vertex: None,
         };
-        match model_mesh(&tag_source, &source.definitions_root, &request, &mut materials, &mut scene_materials, &mut notes, None) {
+        match model_mesh(&source.host, &tag_source, &source.definitions_root, &request, &mut materials, &mut scene_materials, &mut notes, None) {
             Ok(BuiltModel { desc, parts, .. }) => {
                 let mesh = push_mesh(out, SKY_LAYER, &mut local_mesh, desc);
                 let instance = Instance {
@@ -3260,7 +3263,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         tags.extend(fog.skies.iter().flatten().filter_map(|sky| sky.patchy.as_ref().and_then(|p| p.tag.clone())));
         tags.extend(fog.planar_palette.iter().flatten().filter_map(|planar| planar.patchy.as_ref().and_then(|(p, _)| p.tag.clone())));
         if !tags.is_empty() {
-            let provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
+            let provider = source.tags();
             for tag in tags {
                 let key = tag.path.to_ascii_lowercase();
                 if patchy_definitions.contains_key(&key) {
@@ -3318,7 +3321,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         // fog planes whose fog names a global material (`H2Media`).
         let media = {
             use blam_sim::effects::effect_scenery_halo2::h2_media_planes;
-            let provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
+            let provider = source.tags();
             let materials: Vec<String> = provider
                 .read_tag("globals", "globals\\globals")
                 .ok()
@@ -3339,7 +3342,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         let objects = blam_sim::physics::collision_models::ObjectCollision::build(level, &tag_source, source.game);
         notes.push(format!("effect scenery: {} object collision BSPs placed", objects.len()));
         notes.extend(objects.notes.iter().take(8).map(|n| format!("object collision: {n}")));
-        let mut loader = EffectSceneryLoader::new(&tag_source, source.game).with_h2_media(Arc::new(media)).with_object_collision(Arc::new(objects));
+        let mut loader = EffectSceneryLoader::new(&source.host, &tag_source, source.game).with_h2_media(Arc::new(media)).with_object_collision(Arc::new(objects));
         if let Some(wind) = wind {
             loader = loader.with_h2_wind(Arc::new(wind));
         }
@@ -3450,7 +3453,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         }
         counts.weather_entries = palette.len();
         if !palette.is_empty() {
-            let provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
+            let provider = source.tags();
             for entry in palette {
                 let reference = &level.scenario.weather_palette[entry];
                 let system = match halo2_weather_system_load(&provider, reference) {
@@ -3530,7 +3533,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         use crate::render::render_lens_flares_halo2::H2LensFlareMaterial;
         use crate::render::render_lens_flares_halo2::SPRITE_CORNERS;
         use crate::render::screen_postprocess_halo2::H2_SCREEN;
-        let provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
+        let provider = source.tags();
         let mut definitions: HashMap<String, Option<Arc<LensFlareDefinition>>> = HashMap::new();
         // One reflection's material, its placeholder sprite mesh (the
         // stage sets the corners) and its instance, for a sky's flare and a
@@ -3858,7 +3861,7 @@ pub fn h2_level_wind(level: &Level, source: &LevelSource, notes: &mut Vec<String
     use blam_sim::scenario::wind_halo2::H2Wind;
     use blam_sim::scenario::wind_halo2::WindDefinition;
     use blam_sim::scenario::wind_halo2::WindEntry;
-    let provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
+    let provider = source.tags();
     let scenario = provider.read_tag("scenario", &level.scenario.path).ok()?;
     let mut merges = blam_sim::scenario::scenario::MergeLog::default();
     let resources = blam_sim::scenario::scenario_resources::load_resources(&provider, scenario.root(), &mut merges);
@@ -3936,7 +3939,7 @@ pub fn place_dynamic_lights(level: &Level, source: &LevelSource, records: &[H2Ob
     if level.scenario.light_volumes.is_empty() && records.is_empty() {
         return Vec::new();
     }
-    let provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
+    let provider = source.tags();
     let mut warnings = Vec::new();
     let mut known: HashMap<String, Option<Arc<Halo2LightDefinition>>> = HashMap::new();
     /// `tag`'s definition, read once.
@@ -4200,7 +4203,7 @@ pub fn place_lightmap_shadows(
         notes.push("lightmap shadows: no structure part is lightmapped, so no object casts (`render_lightmap_shadows`)".to_owned());
         return (shared, None);
     }
-    let provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
+    let provider = source.tags();
     let mut warnings = Vec::new();
     let castings = halo2_shadow_castings_load(&provider, level, &mut warnings);
     notes.extend(warnings.into_iter().map(|w| format!("lightmap shadows: {w}")));
@@ -4373,10 +4376,10 @@ pub struct ModelRequest<'a> {
 /// its `texture_camera` variant's `holo_cam`), other objects in the game,
 /// which the bucket does not light: they read zero (H2-HOLO). `None` when
 /// the model has more vertices than the preview or the bucket runs short.
-pub fn scenery_vertex_lighting(tag_source: &TagSource, render_model_path: &str, count: usize, bucket: SceneryBucket<'_>) -> Option<Vec<([f32; 3], [f32; 3])>> {
+pub fn scenery_vertex_lighting(host: &crate::host::Host, tag_source: &TagSource, render_model_path: &str, count: usize, bucket: SceneryBucket<'_>) -> Option<Vec<([f32; 3], [f32; 3])>> {
     use crate::render::render_structure_halo2::bucket_vertex;
     let path = render_model_path.strip_suffix(".render_model").unwrap_or(render_model_path);
-    let tag = crate::host::host().read_tag(tag_source, path, "render_model", *b"mode").ok()?;
+    let tag = host.read_tag(tag_source, path, "render_model", *b"mode").ok()?;
     let model = blam_tags::RenderModel::from_tag(&tag).ok()?;
     let meshes = blam_tags::RenderModel::derive_render_meshes(&tag).ok()?;
     let mut out = Vec::with_capacity(count);
@@ -4477,6 +4480,7 @@ thread_local! {
 /// the view's split picks the one that draws).
 #[allow(clippy::too_many_arguments)]
 pub fn model_mesh(
+    host: &crate::host::Host,
     tag_source: &TagSource,
     definitions_root: &std::path::Path,
     request: &ModelRequest<'_>,
@@ -4485,7 +4489,6 @@ pub fn model_mesh(
     notes: &mut Vec<String>,
     mut on_list_0: Option<&mut dyn FnMut(&str) -> bool>,
 ) -> Result<BuiltModel, String> {
-    use crate::host::host;
     use blam_sim::tag_files::object_load::ObjectLoadSettings;
     use blam_tags::tag_file_backends::TagEntry;
     use blam_tags::tag_file_backends::TagEntryLocation;
@@ -4515,15 +4518,15 @@ pub fn model_mesh(
         materials.previews.clear();
     }
     let (memo, geometry_id) = match materials.previews.get(&memo_key) {
-        Some(memo) => (Arc::clone(memo), host().next_geometry_id()),
+        Some(memo) => (Arc::clone(memo), host.next_geometry_id()),
         None => {
             // Counted as it starts: an ask that fails read too.
             #[cfg(any(test, feature = "test-support"))]
             PREVIEW_READS.set(PREVIEW_READS.get() + 1);
-            let tag = host().read_tag(tag_source, path, request.extension, request.group).map_err(|e| format!("{e:#}"))?;
+            let tag = host.read_tag(tag_source, path, request.extension, request.group).map_err(|e| format!("{e:#}"))?;
             let names = blam_tags::tag_file_backends::single_tag_file_backend::game_group_names(definitions_root, blam_tags::game::GameId::Halo2).map_err(|e| format!("tag names: {e:#}"))?;
             let settings = ObjectLoadSettings { variant_children, ..ObjectLoadSettings::default() };
-            let loaded = host().load_object(&tag, &entry, &names, tag_source, &settings)?;
+            let loaded = host.load_object(&tag, &entry, &names, tag_source, &settings)?;
             let geometry_id = loaded.geometry_id();
             let memo = Arc::new((tag, loaded));
             materials.previews.insert(memo_key, Arc::clone(&memo));
@@ -4540,14 +4543,14 @@ pub fn model_mesh(
     let pose = request.rest.map(|rest| match &request.vehicle {
         Some(vehicle) => {
             let mut ground = |start: [f32; 3], vector: [f32; 3]| vehicle_ground(vehicle.level, start, vector);
-            host().vehicle_rest_skinning(tag_source, &entry, tag, loaded, variant, rest, &vehicle.transform, &mut ground)
+            host.vehicle_rest_skinning(tag_source, &entry, tag, loaded, variant, rest, &vehicle.transform, &mut ground)
         }
-        None => host().rest_skinning(tag_source, &entry, tag, loaded, variant, rest),
+        None => host.rest_skinning(tag_source, &entry, tag, loaded, variant, rest),
     });
     let preview = &data.model;
     let (posed_vertices, posed_bounds) = match &pose {
         Some(Ok(skinning)) => {
-            let (vertices, min, max) = host().skin_vertices(&preview.vertices, &skinning.rows);
+            let (vertices, min, max) = host.skin_vertices(&preview.vertices, &skinning.rows);
             (Some(vertices), Aabb { min, max })
         }
         _ => (None, Aabb { min: preview.bounds_min, max: preview.bounds_max }),
@@ -4561,7 +4564,7 @@ pub fn model_mesh(
     let prt = preview.h2.prt.as_ref().filter(|_| request.level_use == H2LevelUse::Object && request.per_vertex.is_none()).map(|prt| Arc::new(prt.clone()));
     // F16 H2-MAT: a per-vertex scenery's colour and incident direction per
     // preview vertex, from its bucket by section.
-    let lit = request.per_vertex.and_then(|bucket| scenery_vertex_lighting(tag_source, &data.render_model_path, preview.vertices.len(), bucket));
+    let lit = request.per_vertex.and_then(|bucket| scenery_vertex_lighting(host, tag_source, &data.render_model_path, preview.vertices.len(), bucket));
     if request.per_vertex.is_some() && lit.is_none() {
         notes.push(format!("{path}: its per-vertex bucket does not fit the model; drawn dynamic"));
     }
@@ -4573,7 +4576,7 @@ pub fn model_mesh(
     if traced {
         let section_vertices: Option<Vec<usize>> = (|| {
             let model_path = data.render_model_path.strip_suffix(".render_model").unwrap_or(&data.render_model_path);
-            let tag = host().read_tag(tag_source, model_path, "render_model", *b"mode").ok()?;
+            let tag = host.read_tag(tag_source, model_path, "render_model", *b"mode").ok()?;
             Some(blam_tags::RenderModel::derive_render_meshes(&tag).ok()?.iter().map(|mesh| mesh.vertices.len()).collect())
         })();
         eprintln!(
@@ -4599,7 +4602,7 @@ pub fn model_mesh(
     let mut parts = Vec::new();
     let mut fog = Vec::new();
     let mut batches = Vec::new();
-    for batch_index in host().visible_batches(loaded, variant) {
+    for batch_index in host.visible_batches(loaded, variant) {
         let Some(batch) = preview.batches.get(batch_index) else { continue };
         let Some(material) = preview.materials.get(usize::from(batch.material_index)) else { continue };
         if material.shader_path.is_empty() || batch.index_count == 0 || u64::from(batch.index_start) + u64::from(batch.index_count) > preview.indices.len() as u64 {
@@ -4739,11 +4742,11 @@ pub struct BuiltModel {
 /// `bsp`'s lightmap's `lightmap groups[0]/lighting environments`
 /// (`global_structure_lightmap_get` + 128, element 0, + 84): empty when the
 /// BSP names no lightmap or the tag does not read.
-pub fn h2_lighting_environments(tag_source: &TagSource, level: &Level, bsp: BspIndex) -> Vec<H2Probe> {
+pub fn h2_lighting_environments(host: &crate::host::Host, tag_source: &TagSource, level: &Level, bsp: BspIndex) -> Vec<H2Probe> {
     let Some(path) = level.scenario.bsps.get(usize::from(bsp)).and_then(|b| b.lightmap.as_ref()).map(|r| r.path.clone()).filter(|p| !p.is_empty()) else {
         return Vec::new();
     };
-    let Ok(tag) = crate::host::host().read_tag(tag_source, &path, "scenario_structure_lightmap", *b"ltmp") else { return Vec::new() };
+    let Ok(tag) = host.read_tag(tag_source, &path, "scenario_structure_lightmap", *b"ltmp") else { return Vec::new() };
     h2_probes_of(&tag.root())
 }
 

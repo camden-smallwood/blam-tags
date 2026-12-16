@@ -909,17 +909,17 @@ pub fn targets() -> LayerTargets {
 
 /// `frame`'s set drawn as the level draws a set's groups (module doc), or
 /// why not; `None` where `frame` is no Halo 3 or ODST decorator set.
-pub fn halo3_decorator_set_draw(source: &TagSource, frame: &ModelGpuFrame) -> Option<Result<Halo3DecoratorSetDraw, String>> {
+pub fn halo3_decorator_set_draw(host: &crate::host::Host, source: &TagSource, frame: &ModelGpuFrame) -> Option<Result<Halo3DecoratorSetDraw, String>> {
     let set = gen3_set(frame)?;
-    Some(build(source, frame, set))
+    Some(build(host, source, frame, set))
 }
 
-pub fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Result<Halo3DecoratorSetDraw, String> {
+pub fn build(host: &crate::host::Host, source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Result<Halo3DecoratorSetDraw, String> {
     let odst = frame.preview.game == Some(GameId::Halo3Odst);
     let shader = set.shader.ok_or("its render shader is an option this build does not know")?;
     let render_shader = render_shader_index(shader).ok_or_else(|| format!("{} is no Halo 3 decorator shader", shader.name()))?;
     let path = frame.preview.materials.first().map(|material| material.shader_path.clone()).unwrap_or_default();
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(host, source);
     let tag = reader.load(&path, "decorator_set", *b"dctr").map_err(|error| format!("{path}: {error}"))?;
     let texture = tag.root().read_tag_ref_path("texture").map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
     let shown = shown_types(set, frame);
@@ -933,7 +933,7 @@ pub fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> R
         let game = frame.preview.game.unwrap_or(GameId::Halo3);
         let definitions = match source {
             TagSource::LooseFolder { definitions_root, .. } => definitions_root.clone(),
-            _ => crate::host::host().definitions_root(),
+            _ => host.definitions_root(),
         };
         let provider = blam_sim::tag_files::BackendTags::new(std::sync::Arc::new(source.clone()), game, &definitions);
         let mut texture = |path: &str| materials.bitmap(path, bilinear);
@@ -941,7 +941,7 @@ pub fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> R
     };
     materials.gust = wind.texture_at(None);
     let clock = Arc::new(DecoratorClock::new(Some(wind), set.layout.sway));
-    let mut shaders = Halo3Shaders::new(source);
+    let mut shaders = Halo3Shaders::new(host, source);
     let mut scene = Scene::default();
     let layer = halo3_decorators(&mut scene, &groups, &inputs, &models, &mut shaders, &mut materials, &targets(), &None, &|_, _| Some(SUN), odst, None);
     for entry in &mut scene.materials {

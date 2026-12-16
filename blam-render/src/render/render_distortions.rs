@@ -609,7 +609,7 @@ mod tests {
         };
         let mut found = None;
         for scenario in levels {
-            let request = LevelRequest {
+            let request = LevelRequest { host: crate::host::test_host(),
                 tags_root: tags.clone(),
                 kit_root: None,
                 game: GameId::Halo3,

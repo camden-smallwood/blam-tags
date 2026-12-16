@@ -95,8 +95,8 @@ pub struct OdstShaders {
 }
 
 impl OdstShaders {
-    pub fn new(source: &TagSource) -> Self {
-        Self { halo3: Halo3Shaders::new(source), sources: Gen3Sources::new(source), stages: HashMap::new(), passes: HashMap::new() }
+    pub fn new(host: &crate::host::Host, source: &TagSource) -> Self {
+        Self { halo3: Halo3Shaders::new(host, source), sources: Gen3Sources::new(host, source), stages: HashMap::new(), passes: HashMap::new() }
     }
 
     /// Every entry but `stipple`: Halo 3's translation, unchanged.
@@ -215,12 +215,12 @@ mod tests {
     fn level_passes_validate(scenario: &str, name: &str) {
         let Some(root) = kit_root(GameId::Halo3Odst) else { return };
         let source = kit_source_at(&root, GameId::Halo3Odst);
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let Some((bsps, methods)) = level_methods(&reader, scenario) else {
             blam_tags::test_kits::skip_missing("BLAM_TEST_ODSTEK", &root.join(format!("{scenario}.scenario")));
             return;
         };
-        let mut shaders = OdstShaders::new(&source);
+        let mut shaders = OdstShaders::new(&crate::host::test_host(), &source);
         let (mut passes, mut stipples, mut without, mut halo3_refusals) = (0usize, 0usize, 0usize, 0usize);
         let mut failures = Vec::new();
         let mut pairs = BTreeSet::new();
@@ -361,14 +361,14 @@ mod tests {
     fn stipple_is_odst_only_and_translated_once() {
         if let Some(root) = kit_root(GameId::Halo3) {
             let source = kit_source_at(&root, GameId::Halo3);
-            let mut shaders = OdstShaders::new(&source);
+            let mut shaders = OdstShaders::new(&crate::host::test_host(), &source);
             let definition = shaders.definition("shaders\\shader").expect("Halo 3's shader definition reads");
             let refused = shaders.stipple_pass(&definition, &[0; 32], Halo3Vertex::Rigid).unwrap_err();
             assert!(refused.contains("no stipple entry"), "{refused}");
         }
         let Some(root) = kit_root(GameId::Halo3Odst) else { return };
         let source = kit_source_at(&root, GameId::Halo3Odst);
-        let mut shaders = OdstShaders::new(&source);
+        let mut shaders = OdstShaders::new(&crate::host::test_host(), &source);
         let definition = shaders.definition("shaders\\shader").expect("ODST's shader definition reads");
         assert!(definition.entry_points.iter().any(|e| e == STIPPLE_ENTRY), "ODST's shader lists stipple: {:?}", definition.entry_points);
         let pass = shaders.stipple_pass(&definition, &[0; 32], Halo3Vertex::Rigid).unwrap();

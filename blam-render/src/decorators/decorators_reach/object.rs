@@ -175,14 +175,14 @@ pub struct ReachDecoratorSetDraw {
 
 /// `frame`'s set drawn as a level draws a set's blocks, or why not; `None`
 /// where `frame` is no Reach decorator set.
-pub fn reach_decorator_set_draw(source: &TagSource, frame: &ModelGpuFrame) -> Option<Result<ReachDecoratorSetDraw, String>> {
+pub fn reach_decorator_set_draw(host: &crate::host::Host, source: &TagSource, frame: &ModelGpuFrame) -> Option<Result<ReachDecoratorSetDraw, String>> {
     let set = gen3_set(frame)?;
-    Some(build(source, frame, set))
+    Some(build(host, source, frame, set))
 }
 
-fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Result<ReachDecoratorSetDraw, String> {
+fn build(host: &crate::host::Host, source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Result<ReachDecoratorSetDraw, String> {
     let path = frame.preview.materials.first().map(|material| material.shader_path.clone()).unwrap_or_default();
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(host, source);
     let tag = reader.load(&path, "decorator_set", *b"dctr").map_err(|error| format!("{path}: {error}"))?;
     let definition = preview_definition(blam_sim::decorators::decorator_bake_reach::set_definition_from_tag(&tag), set, REACH_WHOLE_END);
     let decorators = set_blocks(set, &shown_types(set, frame), definition);
@@ -190,9 +190,9 @@ fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Resul
     // MERGE(ws-int pass 2): STAGE7 seam (core::bundled, core::source::store), as decorator_set_feed.
     let definitions = match source {
         TagSource::LooseFolder { definitions_root, .. } => definitions_root.clone(),
-        _ => crate::host::host().definitions_root(),
+        _ => host.definitions_root(),
     };
-    let provider = crate::host::host().source_tags(source.clone(), game, &definitions);
+    let provider = host.source_tags(source.clone(), game, &definitions);
     let sampler = SamplerState { filter: Filter::Bilinear, ..SamplerState::wrap() };
     let mut texture = |path: &str| Some(BitmapSource { source: source.clone(), path: path.to_owned(), image: 0, kind: InterfaceTextureKind::D2 }.texture(sampler));
     // Each level's distance measured through the preview's lens, as the GL
@@ -200,7 +200,7 @@ fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Resul
     let lens = (blam_sim::camera::orbiting_camera::PERSPECTIVE_FOV_Y * 0.5).tan();
     let wind = Arc::new(H4DecoratorWind::read_gen3(&provider, "", WindRule::Reach, &mut texture).with_lens(lens));
     let clock = Arc::new(DecoratorClock::new(Some(Arc::clone(&wind)), set.layout.sway));
-    let mut shaders = ReachShaders::new(source);
+    let mut shaders = ReachShaders::new(host, source);
     let mut scene = Scene::default();
     let built = reach_decorators_layer(&mut scene, &decorators, &provider, source, &mut shaders, SUN, Gen3ScreenSettings::default().stops(), &wind, crate::decorators::decorators_reach::DECORATOR_THROTTLE);
     for entry in &mut scene.materials {

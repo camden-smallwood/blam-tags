@@ -189,12 +189,12 @@ pub fn cloth_object_of(model_path: &str) -> Option<(&str, &str)> {
 /// preview loads it, the cloth its widgets and attachments hang
 /// (`cloth::read_cloth`), as a model of its own
 /// ([`blam_sim::objects::cloth::cloth_only_preview`]).
-pub fn load_cloth_preview(source: &blam_tags::tag_file_backends::TagSource, game: blam_tags::game::GameId, group: &str, path: &str) -> Result<LoadedRenderModel, String> {
+pub fn load_cloth_preview(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, game: blam_tags::game::GameId, group: &str, path: &str) -> Result<LoadedRenderModel, String> {
     let root = source.loose_root().ok_or("only a loose kit's objects are read")?;
     let definitions = source.definitions_root().ok_or("the source names no definitions")?;
     let names = blam_tags::tag_file_backends::single_tag_file_backend::game_group_names(definitions, game).map_err(|error| error.to_string())?;
     let group_tag = names.group_tag_for(group).ok_or_else(|| format!("no group for {group}"))?;
-    let tag = crate::host::host().read_tag(source, path, group, group_tag.to_be_bytes()).map_err(|error| error.to_string())?;
+    let tag = host.read_tag(source, path, group, group_tag.to_be_bytes()).map_err(|error| error.to_string())?;
     let key = format!("{path}.{group}");
     let entry = blam_tags::tag_file_backends::TagEntry {
         display_path: key.clone(),
@@ -204,7 +204,7 @@ pub fn load_cloth_preview(source: &blam_tags::tag_file_backends::TagSource, game
         key,
     };
     let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, ..Default::default() };
-    let data = crate::host::host().load_object(&tag, &entry, &names, source, &settings)?;
+    let data = host.load_object(&tag, &entry, &names, source, &settings)?;
     blam_sim::objects::cloth::cloth_only_preview(&data.object().model).ok_or_else(|| "no cloth hangs on its markers".to_owned())
 }
 
@@ -316,6 +316,7 @@ impl LevelCloth {
     /// read goes into `notes`.
     #[allow(clippy::too_many_arguments, reason = "the game's record layout and encoder")]
     pub fn of_placed(
+        host: &crate::host::Host,
         source: &blam_tags::tag_file_backends::TagSource,
         game: blam_tags::game::GameId,
         placed: &[crate::render::render_objects::PlacedCloth],
@@ -330,7 +331,7 @@ impl LevelCloth {
         for cloth in placed {
             let preview = previews
                 .entry(format!("{}.{}", cloth.tag.path, cloth.tag.group))
-                .or_insert_with(|| match load_cloth_preview(source, game, &cloth.tag.group, &cloth.tag.path) {
+                .or_insert_with(|| match load_cloth_preview(host, source, game, &cloth.tag.group, &cloth.tag.path) {
                     Ok(preview) => Some(Arc::new(preview)),
                     Err(why) => {
                         notes.push(format!("cloth {}: {why}", cloth.tag.path));
@@ -440,7 +441,7 @@ mod level_tests {
                 blam_tags::test_kits::skip_missing(kit, &file);
                 continue;
             }
-            let request = || LevelRequest { tags_root: tags.clone(), kit_root: None, game, definitions_root: blam_tags::test_kits::definitions_root(), scenario: scenario.to_owned(), document: None, selection: None };
+            let request = || LevelRequest { host: crate::host::test_host(), tags_root: tags.clone(), kit_root: None, game, definitions_root: blam_tags::test_kits::definitions_root(), scenario: scenario.to_owned(), document: None, selection: None };
             // The control: as the game loads the menu, the script's flag is
             // not there, nor its cloth.
             match load_level(request()) {

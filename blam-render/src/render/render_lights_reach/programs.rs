@@ -20,7 +20,7 @@ pub fn read_reach_light_passes(
     if !lit {
         return Vec::new();
     }
-    let mut sources = Gen3Sources::new(reader.source());
+    let mut sources = Gen3Sources::new(crate::host::RenderLoader::host(reader), reader.source());
     let files = [
         "light_apply",
         "light_apply_frustum",

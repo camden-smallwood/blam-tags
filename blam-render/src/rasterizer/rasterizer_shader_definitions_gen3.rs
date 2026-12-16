@@ -21,8 +21,8 @@ pub use blam_sim::render_methods::render_method_types::read_gen3_definition as r
 
 /// [`blam_shade::shader_compiler::shader_prewarm_gen3::prewarm_passes`],
 /// each thread reading `source` through its own [`Gen3Sources`].
-pub fn prewarm_passes(source: &TagSource, passes: &[PrewarmPass]) -> usize {
-    blam_shade::shader_compiler::shader_prewarm_gen3::prewarm_passes(|| Gen3Sources::new(source).compiler, passes)
+pub fn prewarm_passes(host: &crate::host::Host, source: &TagSource, passes: &[PrewarmPass]) -> usize {
+    blam_shade::shader_compiler::shader_prewarm_gen3::prewarm_passes(|| Gen3Sources::new(host, source).compiler, passes)
 }
 
 /// What a pass is compiled from: its template, its options in both stages,
@@ -48,11 +48,11 @@ pub struct Gen3Sources {
 }
 
 impl Gen3Sources {
-    pub fn new(source: &TagSource) -> Self {
+    pub fn new(host: &crate::host::Host, source: &TagSource) -> Self {
         // The host installs the translation cache policy (Baboon: common::shader_cache_policy::install).
         let dialect = crate::host::render_sim_rules(source.game()).render_method_dialect;
         Self {
-            compiler: Gen3Compiler::new(crate::host::LoaderSources(crate::host::loader(source)), dialect),
+            compiler: Gen3Compiler::new(crate::host::LoaderSources(crate::host::loader(host, source)), dialect),
             passes: HashMap::new(),
         }
     }
@@ -167,6 +167,11 @@ impl Gen3Sources {
         self.compiler.sources()
     }
 
+    /// The host its reader was made for.
+    pub fn host(&self) -> &crate::host::Host {
+        crate::host::RenderLoader::host(self.reader())
+    }
+
     /// An entry point's pass, kept for the next material of its template:
     /// its wgpu reflection (uniforms and textures, no text).
     pub fn pass(
@@ -245,7 +250,7 @@ mod include_patch_tests {
             eprintln!("skipping: no Halo 3 kit");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let read = |name: &str| {
             let tag = reader.load(&include_tag(RenderMethodDialect::Halo3, name), "hlsl_include", *b"hlsl").expect(name);
             String::from_utf8_lossy(tag.root().field("include file").unwrap().as_data().unwrap()).into_owned()
@@ -277,7 +282,7 @@ mod prewarm_tests {
             eprintln!("skipping: no Halo 3 kit");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let definition = Arc::new(read_h3_definition(&reader, "shaders\\shader").expect("the shader definition"));
         let root = source.loose_root().expect("a loose kit").to_path_buf();
         let mut templates: Vec<String> = std::fs::read_dir(root.join("shaders/shader_templates"))
@@ -302,14 +307,14 @@ mod prewarm_tests {
                 })
             })
             .collect();
-        assert_eq!(prewarm_passes(&source, &passes), 0, "control: no memo, nothing runs");
+        assert_eq!(prewarm_passes(&crate::host::test_host(), &source, &passes), 0, "control: no memo, nothing runs");
         let plain: Vec<_> = passes
             .iter()
-            .map(|p| Gen3Sources::new(&source).translate_entry_for(p.backend, &[], &p.definition, &p.options, &p.entry, p.vertex_type, p.own_albedo).map(|(v, f)| (v.source, f.source)))
+            .map(|p| Gen3Sources::new(&crate::host::test_host(), &source).translate_entry_for(p.backend, &[], &p.definition, &p.options, &p.entry, p.vertex_type, p.own_albedo).map(|(v, f)| (v.source, f.source)))
             .collect();
         let (asked, stats) = with_load_memo(|| {
-            assert!(prewarm_passes(&source, &passes) > 0, "the prewarm translated nothing");
-            let mut sources = Gen3Sources::new(&source);
+            assert!(prewarm_passes(&crate::host::test_host(), &source, &passes) > 0, "the prewarm translated nothing");
+            let mut sources = Gen3Sources::new(&crate::host::test_host(), &source);
             passes
                 .iter()
                 .map(|p| sources.translate_entry_for(p.backend, &[], &p.definition, &p.options, &p.entry, p.vertex_type, p.own_albedo).map(|(v, f)| (v.source, f.source)))

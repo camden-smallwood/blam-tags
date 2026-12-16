@@ -151,7 +151,7 @@ impl H2aUnderwaterPass {
     pub fn new(shaders: &mut H4Shaders, source: &TagSource, exposure: Arc<H4Exposure>) -> Result<Self, String> {
         use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
         use crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path;
-        let reader = crate::host::loader(source);
+        let reader = crate::host::loader(shaders.host(), source);
         let vertex_path = h4_explicit_path(&reader, UNDERWATER_EXPLICIT, ExplicitStage::Vertex)?;
         let pixel_path = h4_explicit_path(&reader, UNDERWATER_EXPLICIT, ExplicitStage::Pixel)?;
         let group = |name: &str| -> u32 {

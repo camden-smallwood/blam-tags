@@ -553,7 +553,7 @@ impl MaterialPasses for H4ObjectImposterMaterial {
 /// vertex stage's path (so a gate can name the file).
 pub fn h4_object_imposter_pass(shaders: &mut H4Shaders, source: &TagSource, technique: &str) -> Result<(PassRef, Arc<WgpuInterface>, Vec<ShaderStage>, String), String> {
     let layout = object_imposter_layout_for(ObjectImposterPacking::of(source.game()))?;
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(shaders.host(), source);
     let vertex_path = h4_explicit_path(&reader, OBJECT_IMPOSTER_EXPLICIT, ExplicitStage::Vertex)?;
     let pixel_path = h4_explicit_path(&reader, OBJECT_IMPOSTER_EXPLICIT, ExplicitStage::Pixel)?;
     let (stages, vertex, fragment, interface) =
@@ -715,7 +715,7 @@ pub fn h4_object_imposters_layer(
 ) -> (H4ObjectImposters, H4ObjectImpostersBuilt) {
     let mut built = H4ObjectImpostersBuilt::default();
     let mut out = H4ObjectImposters::default();
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(shaders.host(), source);
     let packing = ObjectImposterPacking::of(source.game());
     let layout = match object_imposter_layout_for(packing) {
         Ok(layout) => Some(layout),

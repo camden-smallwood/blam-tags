@@ -127,9 +127,9 @@ pub struct H4DecoratorSetDraw {
 
 /// `frame`'s set drawn as a level draws its decorators, or why not; `None`
 /// where `frame` is no Halo 4 decorator set.
-pub fn h4_decorator_set_draw(source: &TagSource, frame: &ModelGpuFrame) -> Option<Result<H4DecoratorSetDraw, String>> {
+pub fn h4_decorator_set_draw(host: &crate::host::Host, source: &TagSource, frame: &ModelGpuFrame) -> Option<Result<H4DecoratorSetDraw, String>> {
     let set = gen3_set(frame)?;
-    Some(build(source, frame, set))
+    Some(build(host, source, frame, set))
 }
 
 /// `material` on its own screen quad in `scene`; the quad's instance.
@@ -140,9 +140,9 @@ fn add_quad(scene: &mut Scene, mesh: crate::render::render_mesh::MeshDesc) -> u3
     scene.instances.len() as u32 - 1
 }
 
-fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Result<H4DecoratorSetDraw, String> {
+fn build(host: &crate::host::Host, source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Result<H4DecoratorSetDraw, String> {
     let path = frame.preview.materials.first().map(|material| material.shader_path.clone()).unwrap_or_default();
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(host, source);
     let tag = reader.load(&path, "decorator_set", *b"dctr").map_err(|error| format!("{path}: {error}"))?;
     let definition = preview_definition(blam_sim::decorators::decorator_bake_reach::set_definition_from_tag(&tag), set, HALO4_WHOLE_END);
     let size = set.detail.as_ref().map_or(definition.cull_block_size, |detail| detail.block_size);
@@ -156,9 +156,9 @@ fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Resul
     let game = frame.preview.game.unwrap_or(GameId::Halo4);
     let definitions_root = match source {
         TagSource::LooseFolder { definitions_root, .. } => definitions_root.clone(),
-        _ => crate::host::host().definitions_root(),
+        _ => host.definitions_root(),
     };
-    let provider = crate::host::host().source_tags(source.clone(), game, &definitions_root);
+    let provider = host.source_tags(source.clone(), game, &definitions_root);
     let sampler = SamplerState { filter: Filter::Bilinear, ..SamplerState::wrap() };
     let mut texture = |path: &str| Some(BitmapSource { source: source.clone(), path: path.to_owned(), image: 0, kind: InterfaceTextureKind::D2 }.texture(sampler));
     // Each level's distance measured through the preview's lens, as the GL
@@ -167,7 +167,7 @@ fn build(source: &TagSource, frame: &ModelGpuFrame, set: &DecoratorSet) -> Resul
     let wind = Arc::new(H4DecoratorWind::read_gen3(&provider, "", WindRule::Reach, &mut texture).with_lens(lens));
     let clock = Arc::new(DecoratorClock::new(Some(Arc::clone(&wind)), set.layout.sway));
     let exposure = Arc::new(H4Exposure::preview());
-    let mut shaders = H4Shaders::new(source);
+    let mut shaders = H4Shaders::new(host, source);
     let mut scene = Scene::default();
     let built = h4_decorators_layer(&mut scene, &bsps, &definitions, &provider, source, &mut shaders, &|_| Some(PREVIEW_BAKED_SUN), PREVIEW_THROTTLE, &wind, &exposure);
     for entry in &mut scene.materials {

@@ -864,10 +864,10 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, "levels\\multi\\cyberdyne\\cyberdyne", None, &CreationOptions::default()).expect("cyberdyne loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
-        let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3);
         let lifts: Vec<ParticleSet> = loader.sets(&level, STILL_TIME, None).into_iter().filter(|set| set.name.to_ascii_lowercase().contains("airlift")).collect();
         assert_eq!(lifts.len(), 2, "two lifts; notes {:?}", loader.notes);
         let sparks = |set: &mut ParticleSet| {
@@ -910,10 +910,10 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, "levels\\multi\\cyberdyne\\cyberdyne", None, &CreationOptions::default()).expect("cyberdyne loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
-        let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3);
         let lift = loader.sets(&level, STILL_TIME, None).into_iter().find(|set| set.name.to_ascii_lowercase().contains("airlift")).expect("a lift");
         let origin = lift.origin();
         let near = [-15.63, 11.66, 0.04];
@@ -963,10 +963,10 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, "levels\\multi\\riverworld\\riverworld", None, &CreationOptions::default()).expect("riverworld loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
-        let make = || EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS).sets(&level, STILL_TIME, None);
+        let make = || EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS).sets(&level, STILL_TIME, None);
         let (mut first, mut second) = (make(), make());
         assert_eq!(first.len(), second.len());
         let corners = |set: &mut ParticleSet, eye: [f32; 3]| {
@@ -1014,10 +1014,10 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, "levels\\multi\\s3d_turf\\s3d_turf", None, &CreationOptions::default()).expect("the map loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
-        let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
         let mut sets = loader.sets(&level, STILL_TIME, None);
         let set = sets.iter_mut().find(|s| s.name.contains("sparks_large")).expect("the sparks' set");
         let eye = [11.12, -4.60, 6.02];
@@ -1071,10 +1071,10 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, "levels\\multi\\s3d_turf\\s3d_turf", None, &CreationOptions::default()).expect("the map loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
-        let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
         let mut sets = loader.sets(&level, STILL_TIME, None);
         let set = sets.iter_mut().find(|s| s.name.contains("sparks_large")).expect("the sparks' set");
         let origin = set.origin();
@@ -1129,13 +1129,13 @@ mod set_tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo3, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo3, &definitions);
         let level = level_load(&provider, &format!("levels\\multi\\{map}\\{map}"), None, &CreationOptions::default()).expect("the map loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
         let placed: Vec<usize> = level.scenario.placements.iter().enumerate().filter(|(_, p)| p.kind == ObjectType::EffectScenery).map(|(i, _)| i).collect();
         let created: Vec<(usize, u32)> = level.objects.iter().enumerate().filter(|(_, o)| level.scenario.placements[o.placement as usize].kind == ObjectType::EffectScenery).map(|(i, o)| (i, o.placement)).collect();
         println!("{map}: {} effect scenery placements, {} created", placed.len(), created.len());
-        let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3).with_objects(HALO3_EFFECT_OBJECTS);
         let mut sets = loader.sets(&level, STILL_TIME, None);
         println!("notes {:?}", loader.notes);
         for &placement in &placed {

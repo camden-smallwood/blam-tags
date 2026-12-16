@@ -2160,7 +2160,7 @@ mod tests {
             eprintln!("skipping: no Reach kit");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let option = reader.render_method_option("shaders\\screen_options\\illum_palettized_depth_fade").expect("the option");
         let extern_of = |name: &str| {
             let parameter = option.parameters.iter().find(|p| p.parameter_name == name).unwrap_or_else(|| panic!("{name}"));
@@ -2184,7 +2184,7 @@ mod tests {
             eprintln!("skipping: no Reach kit");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         for option in ["material_flat", "material_specular", "material_translucent"] {
             let option = reader.render_method_option(&format!("shaders\\foliage_options\\{option}")).expect("the option");
             let parameter = option.parameters.iter().find(|p| p.parameter_name == TREE_ANIMATION_COEFF.trim_start_matches("UserParameter_")).expect("g_tree_animation_coeff");
@@ -2215,7 +2215,7 @@ mod tests {
             eprintln!("no Reach kit, skipped");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let path = "levels\\multi\\forge_halo\\shaders\\forge_halo_terrain_water";
         let color = |method: &RenderMethod, name: &str| -> [f32; 3] {
             let definition = reader.render_method_definition(&method.definition_path).expect("the definition");

@@ -485,7 +485,7 @@ pub fn halo3_object_scene_with(
     extras: Halo3MaterialExtras,
 ) -> Result<Halo3ObjectScene, String> {
     let textures = frame.textures.as_ref().ok_or("the preview's materials are not resolved")?;
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(shaders.host(), source);
     let mut notes = Vec::new();
     // `gen3_lit_pass`: the frame's PRT (`frame.prt`, the preview's
     // coefficients), which the materials then read beside the vertex.
@@ -934,7 +934,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
     /// A builder reading `source` (a loose kit), translating through
     /// `shaders` for `depth` (a level view: `Direct`), its materials lit by
     /// `lights` (B-7's `Halo3LevelObjects::lights`, by probe index).
-    pub fn new(source: &'a TagSource, shaders: &'a mut Halo3Shaders, depth: DepthConvention, lights: Option<Arc<[Halo3ObjectLight]>>) -> Self {
+    pub fn new(host: &crate::host::Host, source: &'a TagSource, shaders: &'a mut Halo3Shaders, depth: DepthConvention, lights: Option<Arc<[Halo3ObjectLight]>>) -> Self {
         Self {
             source,
             shaders,
@@ -947,7 +947,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
             materials: HashMap::new(),
             notes: Vec::new(),
             stats: Halo3ObjectMeshStats::default(),
-            resolve_reader: crate::host::loader_for(source, true),
+            resolve_reader: crate::host::loader_for(host, source, true),
             resolve_caches: crate::host::resolve_caches(source),
             #[cfg(any(test, feature = "test-support"))]
             built: Vec::new(),
@@ -1003,7 +1003,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
     fn load_model(&mut self, path: &str) -> Result<std::rc::Rc<LoadedModel>, String> {
         // A placed object's cloth, as a model of its own (`effects::cloth`).
         if let Some((group, object)) = crate::objects::cloth::cloth_object_of(path) {
-            let preview = crate::objects::cloth::load_cloth_preview(self.source, blam_tags::game::GameId::Halo3, group, object)?;
+            let preview = crate::objects::cloth::load_cloth_preview(crate::host::RenderLoader::host(&self.resolve_reader), self.source, blam_tags::game::GameId::Halo3, group, object)?;
             return Ok(std::rc::Rc::new(LoadedModel {
                 vertices: Arc::from(skinned_vertices(&preview.vertices, DEFAULT_NODE_SLOTS - 1)?),
                 indices: Arc::from(preview.indices.as_slice()),
@@ -1028,7 +1028,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
             key,
         };
         let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, ..Default::default() };
-        let loaded = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
+        let loaded = crate::host::RenderLoader::host(&self.resolve_reader).load_object(&tag, &entry, &names, self.source, &settings)?;
         let data = loaded.object();
         // Halo 3's `Nodes[70]`: the last slot is the spare.
         let vertices = skinned_vertices(&data.model.vertices, DEFAULT_NODE_SLOTS - 1)?;
@@ -1058,11 +1058,11 @@ impl<'a> Halo3ObjectMeshes<'a> {
         }
         let subset: Vec<_> = fresh.iter().map(|&(index, _)| preview.materials[index].clone()).collect();
         let started = std::time::Instant::now();
-        let textures = crate::host::host().resolve_model_textures(&self.resolve_reader, &mut self.resolve_caches, &subset);
+        let textures = crate::host::RenderLoader::host(&self.resolve_reader).resolve_model_textures(&self.resolve_reader, &mut self.resolve_caches, &subset);
         self.stats.resolve += started.elapsed();
         self.stats.materials_resolved += subset.len() as u32;
         let started = std::time::Instant::now();
-        let reader = crate::host::loader(self.source);
+        let reader = crate::host::loader(crate::host::RenderLoader::host(&self.resolve_reader), self.source);
         for ((material, resolved), &(_, colored)) in subset.iter().zip(&textures).zip(&fresh) {
             let (shaders, depth) = (&mut *self.shaders, self.depth);
             // A decal part draws: its pre-lighting pass in the level's

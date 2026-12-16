@@ -478,9 +478,9 @@ mod tests {
             blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
             return;
         }
-        let source = LevelSource { tags_root: tags, game: GameId::HaloReach, definitions_root: blam_tags::test_kits::definitions_root(), kit_root: None };
-        let provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
-        let reader = crate::host::loader(&source.tag_source());
+        let source = LevelSource { host: crate::host::test_host(), tags_root: tags, game: GameId::HaloReach, definitions_root: blam_tags::test_kits::definitions_root(), kit_root: None };
+        let provider = crate::host::test_host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
+        let reader = crate::host::loader(&crate::host::test_host(), &source.tag_source());
         let mut warnings = Vec::new();
 
         // The control level: m10 at load does not rain.

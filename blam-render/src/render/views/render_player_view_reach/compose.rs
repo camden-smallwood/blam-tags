@@ -825,8 +825,8 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     let mut timings = Timings::start();
     let mut notes: Vec<String> = assembly.warnings.iter().map(|w| format!("assembly: {w}")).collect();
     let tag_source = source.tag_source();
-    let mut provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
-    let mut shaders = ReachShaders::new(&tag_source);
+    let mut provider = source.tags();
+    let mut shaders = ReachShaders::new(&source.host, &tag_source);
 
     // The light table: the objects' (by object index), the sky's, then the
     // instances' probes as the structure walk finds them.
@@ -861,7 +861,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     // Devices at their position (built into their meshes), and the gear
     // machines turning on the clock (`halo3::device_animation`).
     let device_animations: crate::render::render_objects::DeviceAnimations =
-        crate::render::render_objects::halo3_device_poses(&tag_source, &provider, &mut objects, &mut notes).into();
+        crate::render::render_objects::halo3_device_poses(&source.host, &tag_source, &provider, &mut objects, &mut notes).into();
     // The scenario's chocolate mountain (each object's type's adjustment).
     let mountain = {
         let mut warnings = Vec::new();
@@ -1082,7 +1082,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     let placed;
     let level_shields;
     {
-        let mut builder = ReachObjectMeshes::new(&tag_source, &mut shaders, DepthConvention::Direct);
+        let mut builder = ReachObjectMeshes::new(&source.host, &tag_source, &mut shaders, DepthConvention::Direct);
         let first_mesh = out.scene.meshes.len() as u32;
         {
             let mut build = |s: &mut Scene, m: &Halo3ObjectModel, r: &RegionMask, pose: Option<&[[f32; 4]]>| -> Vec<(MeshId, [f32; 12])> { builder.build_posed(s, m, r, pose) };
@@ -1090,7 +1090,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         }
         // The placed cloth, stepped on the level's clock (`effects::cloth`):
         // Reach's records, the node indices 48 bytes in.
-        out.cloth = crate::objects::cloth::LevelCloth::of_placed(
+        out.cloth = crate::objects::cloth::LevelCloth::of_placed(&source.host,
             &tag_source,
             blam_tags::game::GameId::HaloReach,
             &placed.cloth,
@@ -1121,7 +1121,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         // The objects' started effects' shield parts (REACH-SHIELDCAMO), in
         // the transparents stage.
         let first_mesh = out.scene.meshes.len() as u32;
-        level_shields = crate::render::render_objects_reach::shield_impact::place_level_shields(
+        level_shields = crate::render::render_objects_reach::shield_impact::place_level_shields(&source.host,
             &mut out.scene,
             &objects,
             &mut builder,
@@ -1161,7 +1161,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             let mut warnings = Vec::new();
             match provider.read_tag("scenario", &level.scenario.path) {
                 Ok(tag) => {
-                    let gel = crate::render::lighting_interface_reach::reach_gel_load(&tag_source, &tag, &mut warnings);
+                    let gel = crate::render::lighting_interface_reach::reach_gel_load(&source.host, &tag_source, &tag, &mut warnings);
                     notes.push(format!("gel: {gel:?}"));
                     for material in structure_materials.iter().chain(&object_materials) {
                         material.set_gel(Arc::clone(&gel));
@@ -1186,7 +1186,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     {
         // What the started effects' camo parts leave (REACH-SHIELDCAMO):
         // reported; the level frame draws no active camo pass.
-        let camo = blam_sim::effects::cheap_attachments_reach::level_camo(&objects, &crate::host::loader(&tag_source));
+        let camo = blam_sim::effects::cheap_attachments_reach::level_camo(&objects, &crate::host::loader(&source.host, &tag_source));
         if !camo.by_object.is_empty() {
             notes.push(format!("effect camo: {} objects take active camo at rest, not drawn (the level frame has no active camo pass): {:?}", camo.by_object.len(), camo.by_object));
         }
@@ -1305,7 +1305,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             use crate::decorators::decorators_reach::MCC_VIDEO_SETTING;
             use crate::decorators::decorators_reach::TAG_DECORATOR_THROTTLE;
             use crate::decorators::decorators_reach::mcc_decorator_throttle;
-            let reader = crate::host::loader(&tag_source);
+            let reader = crate::host::loader(&source.host, &tag_source);
             let tag = blam_sim::render::rasterizer_performance_throttles::level_throttle_real(&reader, &level.scenario.path, "decorator fade dist scale");
             mcc_decorator_throttle(tag.unwrap_or(TAG_DECORATOR_THROTTLE), MCC_VIDEO_SETTING)
         };
@@ -1338,7 +1338,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         let lod = {
             use crate::structures::structure_instance_imposters_reach::REACH_TAG_INSTANCE_LOD_MODIFIER;
             use crate::structures::structure_instance_imposters_reach::mcc_instance_lod_modifier;
-            let reader = crate::host::loader(&tag_source);
+            let reader = crate::host::loader(&source.host, &tag_source);
             let tag = blam_sim::render::rasterizer_performance_throttles::level_throttle_real(&reader, &level.scenario.path, "structure instance lod modifier");
             mcc_instance_lod_modifier(blam_sim::structures::structure_instance_imposters_reach::ImposterRules::Reach, tag.unwrap_or(REACH_TAG_INSTANCE_LOD_MODIFIER))
         };
@@ -1347,7 +1347,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             use blam_sim::tag_files::tag_fields::elements;
             use blam_sim::tag_files::tag_fields::has_flag;
             use crate::render::render_visibility_reach::ReachInstanceOrder;
-            let reader = crate::host::loader(&tag_source);
+            let reader = crate::host::loader(&source.host, &tag_source);
             // Sapien `0x140A564E0`: the throttle's flag masks decorator-type groups.
             let disable_decorator_type = blam_sim::render::rasterizer_performance_throttles::level_throttles_tag(&reader, &level.scenario.path)
                 .is_some_and(|tag| elements(tag.root(), "Performance Throttles").into_iter().next().is_some_and(|first| has_flag(first, "flags", "disable decorator type instances")));
@@ -1387,7 +1387,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     // water read their method's own values and the view's).
     let water_ripples = {
         let targets = reach_layer_targets();
-        let mut materials = Halo3LayerMaterials::new(&tag_source, &source.definitions_root, Arc::clone(&layer_state));
+        let mut materials = Halo3LayerMaterials::new(&source.host, &tag_source, &source.definitions_root, Arc::clone(&layer_state));
         let mut systems = runtime_decal_inputs_load(&provider, level);
         reach_decal_specular_writes(&mut systems);
         let decals = halo3_decals_layer(&assembly.decals, &systems, &mut materials, &targets);
@@ -1415,7 +1415,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             if volumes.instances.is_empty() {
                 None
             } else {
-                let mut loader = EffectSceneryLoader::new(&tag_source, source.game);
+                let mut loader = EffectSceneryLoader::new(&source.host, &tag_source, source.game);
                 let ripples = reach_ripples_load(&mut loader, level, &provider, &volumes, &mut notes);
                 notes.extend(loader.notes.iter().map(|n| format!("ripples: {n}")));
                 ripples
@@ -1466,7 +1466,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         let mut warnings = Vec::new();
         let weather = reach_weather_load(&provider, level, &mut warnings);
         let occluders: Arc<[blam_sim::effects::rain_reach::RainOccluder]> = Arc::from(rain_occluders_load(&provider, level, &mut warnings));
-        let reader = crate::host::loader(&tag_source);
+        let reader = crate::host::loader(&source.host, &tag_source);
         let view = camera.view([1280, 720]);
         let params = weather.sample(view.position);
         let (first_instance, first_mesh) = (out.scene.instances.len() as u32, out.scene.meshes.len() as u32);
@@ -1501,7 +1501,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         let heap = Arc::new(blam_sim::effects::particles::collision_heap::CollisionHeap::default());
         let object_colliders: Arc<dyn blam_sim::physics::collisions::ObjectColliders> =
             Arc::new(blam_sim::physics::collision_models::ObjectCollision::build(level, &tag_source, source.game));
-        let mut loader = EffectSceneryLoader::new(&tag_source, source.game).with_collision_heap(Arc::clone(&heap)).with_object_collision(object_colliders);
+        let mut loader = EffectSceneryLoader::new(&source.host, &tag_source, source.game).with_collision_heap(Arc::clone(&heap)).with_object_collision(object_colliders);
         let mut sets = loader.sets(level, STILL_TIME, None);
         notes.extend(loader.notes.iter().map(|n| format!("effect scenery: {n}")));
         let clusters: Vec<Option<(u8, u16)>> = sets.iter().map(|set| object_cluster(level, set.object)).collect();
@@ -1511,7 +1511,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             set.stops = stops;
         }
         // H4-MANCANNON: every set pulses under the level's throttle.
-        let throttle = blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(&crate::host::loader(&tag_source), &level.scenario.path, source.game);
+        let throttle = blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(&crate::host::loader(&source.host, &tag_source), &level.scenario.path, source.game);
         for set in &mut sets {
             set.set_throttle(throttle);
         }
@@ -1564,7 +1564,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
                 let created = objects.objects.get(index)?.created;
                 crate::gpu_particle::light_volume_gpu_reach::effect_probe(&objects, assembly, level, created).map(|probe| probe.intensity())
             };
-            ReachLevelCheap::attach(&objects, &tag_source, &mut out.scene, stops, STILL_TIME, &intensity_of).map(|cheap| {
+            ReachLevelCheap::attach(&source.host, &objects, &tag_source, &mut out.scene, stops, STILL_TIME, &intensity_of).map(|cheap| {
                 for (&instance, &cluster) in cheap.instances.iter().zip(&cheap.clusters) {
                     place_in_cluster(&mut out.scene, &[instance], cluster);
                 }
@@ -1615,7 +1615,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
         let screen_effects = {
             use blam_sim::effects::screen_effect::Halo3LevelScreen;
             use crate::render::screen_postprocess_reach::ReachLevelScreen;
-            Halo3LevelScreen::read(loader.screen_effects(level, STILL_TIME), &crate::host::loader(&tag_source), &level.scenario.path).map(|screen| {
+            Halo3LevelScreen::read(loader.screen_effects(level, STILL_TIME), &crate::host::loader(&source.host, &tag_source), &level.scenario.path).map(|screen| {
                 let screen = ReachLevelScreen::new(screen, STILL_TIME);
                 notes.push(format!("effect scenery: {} area screen effects", screen.len()));
                 Arc::new(screen)
@@ -1639,7 +1639,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     let (mut screen, counts) = reach_screen_lights(assembly);
     // The objects' attached lights that shine at rest
     // (`games::reach::attached_lights`), drawn as the `stli` ones are.
-    let (attached, attached_counts, effect_inline) = crate::render::render_lights_reach::reach_attached_lights(&objects, &tag_source, Some(level));
+    let (attached, attached_counts, effect_inline) = crate::render::render_lights_reach::reach_attached_lights(&source.host, &objects, &tag_source, Some(level));
     notes.push(format!("attached lights: {}", attached_counts.summary()));
     screen.extend(attached);
     let (first_instance, first_mesh) = (out.scene.instances.len() as u32, out.scene.meshes.len() as u32);
@@ -2250,7 +2250,7 @@ mod tests {
             blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
             return;
         }
-        let source = LevelSource { tags_root: tags, game: GameId::HaloReach, definitions_root: blam_tags::test_kits::definitions_root(), kit_root: None };
+        let source = LevelSource { host: crate::host::test_host(), tags_root: tags, game: GameId::HaloReach, definitions_root: blam_tags::test_kits::definitions_root(), kit_root: None };
         let provider = blam_sim::tag_files::BackendTags::kit_folder(source.game, &source.tags_root, &source.definitions_root);
         let level = level_load(&provider, scenario, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{scenario}: {e:?}"));
         let assembly = reach_level_assembly(&level, &provider);
@@ -2475,7 +2475,7 @@ mod tests {
             blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
             return None;
         }
-        let source = LevelSource { tags_root: tags, game: GameId::HaloReach, definitions_root: blam_tags::test_kits::definitions_root(), kit_root: None };
+        let source = LevelSource { host: crate::host::test_host(), tags_root: tags, game: GameId::HaloReach, definitions_root: blam_tags::test_kits::definitions_root(), kit_root: None };
         let provider = blam_sim::tag_files::BackendTags::kit_folder(source.game, &source.tags_root, &source.definitions_root);
         let level = level_load(&provider, scenario, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{scenario}: {e:?}"));
         let assembly = reach_level_assembly(&level, &provider);

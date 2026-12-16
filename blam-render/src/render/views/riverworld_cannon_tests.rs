@@ -33,7 +33,7 @@ mod tests {
             blam_tags::test_kits::skip_missing("BLAM_TEST_H3EK", &file);
             return None;
         }
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game,

@@ -787,8 +787,8 @@ mod kit {
             eprintln!("the_halo4_shield_pass_validates_in_naga: kit skipped (no Halo 4 kit)");
             return;
         };
-        let mut shaders = H4Shaders::new(&source);
-        let reader = crate::host::loader(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let pass = translate_shield_pass(&mut shaders, &reader, &[], DepthConvention::GlFixup).unwrap_or_else(|why| panic!("{why}"));
         // The stages as drawn carry the executor's header members first in
         // their block (`patch_stage`), which the interface leaves out (the

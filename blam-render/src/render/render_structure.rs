@@ -538,7 +538,7 @@ fn odst_wrap(materials: &mut [MaterialEntry], built: &[Option<BuiltMethod>], sou
         notes.push("odst: no dither bitmap (default bitmaps[9]); faded instances draw whole".to_owned());
         return 0;
     };
-    let mut shaders = OdstShaders::new(&tag_source);
+    let mut shaders = OdstShaders::new(&source.host, &tag_source);
     let mut wrapped = 0;
     for (entry, method) in materials.iter_mut().zip(built) {
         let Some(method) = method.as_ref().filter(|m| !m.transparent) else { continue };
@@ -632,7 +632,7 @@ fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assemb
     state.source = Some(source.clone());
     let state = Arc::new(state);
     timings.step("level state (skies, cubemap counts)");
-    let mut builder = Halo3MaterialBuilder::new(&source.tag_source(), &source.definitions_root, Arc::clone(&state));
+    let mut builder = Halo3MaterialBuilder::new(&source.host, &source.tag_source(), &source.definitions_root, Arc::clone(&state));
     let game = level.scenario.game;
     let mut meshes: Vec<MeshEntry> = Vec::new();
     let mut mesh_origins: Vec<MeshOrigin> = Vec::new();
@@ -821,7 +821,7 @@ fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assemb
     }
     // The placed cloth, stepped on the level's clock (`effects::cloth`):
     // Halo 3's records, the node indices 56 bytes in.
-    out.cloth = crate::objects::cloth::LevelCloth::of_placed(
+    out.cloth = crate::objects::cloth::LevelCloth::of_placed(&source.host,
         &source.tag_source(),
         source.game,
         &composed.placed.cloth,

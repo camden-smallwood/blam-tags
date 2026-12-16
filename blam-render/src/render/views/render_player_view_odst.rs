@@ -229,7 +229,7 @@ mod tests {
         // Per frame: the stops the frame was built at, its threshold
         // constants, and the stops without the meter's value.
         let run = |moving: bool| -> Vec<(f32, Vec<[f32; 4]>, f32)> {
-            let loaded = load_level(LevelRequest {
+            let loaded = load_level(LevelRequest { host: crate::host::test_host(),
                 tags_root: tags.clone(),
                 kit_root: None,
                 game,

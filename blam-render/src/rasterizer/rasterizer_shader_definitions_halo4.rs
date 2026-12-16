@@ -99,8 +99,13 @@ pub struct H4Shaders {
 }
 
 impl H4Shaders {
-    pub fn new(source: &TagSource) -> Self {
-        Self { reader: crate::host::loader(source), programs: HashMap::new(), stages: HashMap::new(), passes: HashMap::new(), explicit: HashMap::new() }
+    pub fn new(host: &crate::host::Host, source: &TagSource) -> Self {
+        Self { reader: crate::host::loader(host, source), programs: HashMap::new(), stages: HashMap::new(), passes: HashMap::new(), explicit: HashMap::new() }
+    }
+
+    /// The host its reader was made for.
+    pub fn host(&self) -> &crate::host::Host {
+        crate::host::RenderLoader::host(&self.reader)
     }
 
     /// The `material_shader` at `path`, parsed with Halo 4's defines, once.
@@ -251,7 +256,7 @@ mod tests {
             eprintln!("halo4_blinn_passes_validate_in_naga: kit skipped (no Halo 4 kit)");
             return;
         };
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         let layout = VertexLayoutId(1);
         // The engine's textures share their two samplers, as the materials
         // bind them (`engine_sampler_groups`).
@@ -308,7 +313,7 @@ mod tests {
                 continue;
             }
             let program = match H4ShaderSource::read(
-                &crate::host::LoaderSources(crate::host::loader(&source)),
+                &crate::host::LoaderSources(crate::host::loader(&crate::host::test_host(), &source)),
                 tag,
             )
             .and_then(|shader| shader.program(&H4_DEFINES))
@@ -361,7 +366,7 @@ mod tests {
         for path in ["gobo_specular", "pointphysicallycorrect"] {
             let path = format!("shaders\\material_shaders\\explicit_shaders\\lighting\\{path}");
             let program = H4ShaderSource::read(
-                &crate::host::LoaderSources(crate::host::loader(&source)),
+                &crate::host::LoaderSources(crate::host::loader(&crate::host::test_host(), &source)),
                 &path,
             )
             .unwrap()
@@ -410,7 +415,7 @@ mod tests {
             };
             let path = format!("shaders\\material_shaders\\fx\\{stem}");
             let program = match H4ShaderSource::read(
-                &crate::host::LoaderSources(crate::host::loader(&source)),
+                &crate::host::LoaderSources(crate::host::loader(&crate::host::test_host(), &source)),
                 &path,
             )
             .and_then(|shader| shader.program(&H4_DEFINES))

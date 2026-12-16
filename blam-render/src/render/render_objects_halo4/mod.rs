@@ -313,7 +313,7 @@ pub struct H4ObjectMeshes<'a> {
 }
 
 impl<'a> H4ObjectMeshes<'a> {
-    pub fn new(source: &'a TagSource, shaders: &'a mut H4Shaders) -> Self {
+    pub fn new(host: &crate::host::Host, source: &'a TagSource, shaders: &'a mut H4Shaders) -> Self {
         Self {
             source,
             shaders,
@@ -323,7 +323,7 @@ impl<'a> H4ObjectMeshes<'a> {
             maps: NodeMaps::new(),
             notes: Vec::new(),
             spotlight: false,
-            resolve_reader: crate::host::loader_for(source, true),
+            resolve_reader: crate::host::loader_for(host, source, true),
             resolve_caches: crate::host::resolve_caches(source),
             takes_shield: HashMap::new(),
         }
@@ -397,7 +397,7 @@ impl<'a> H4ObjectMeshes<'a> {
     fn load_model(&mut self, path: &str) -> Result<Arc<LoadedRenderModel>, String> {
         // A placed object's cloth, as a model of its own (`effects::cloth`).
         if let Some((group, object)) = crate::objects::cloth::cloth_object_of(path) {
-            return crate::objects::cloth::load_cloth_preview(self.source, blam_sim::game::game_rules::halo4_engine_game(self.source.game()), group, object).map(Arc::new);
+            return crate::objects::cloth::load_cloth_preview(crate::host::RenderLoader::host(&self.resolve_reader), self.source, blam_sim::game::game_rules::halo4_engine_game(self.source.game()), group, object).map(Arc::new);
         }
         let root = self.source.loose_root().ok_or("only a loose kit's objects are read")?;
         if self.names.is_none() {
@@ -406,7 +406,7 @@ impl<'a> H4ObjectMeshes<'a> {
             self.names = Some(Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = crate::host::host().read_tag(self.source, path, "render_model", *b"mode").map_err(|error| error.to_string())?;
+        let tag = crate::host::RenderLoader::host(&self.resolve_reader).read_tag(self.source, path, "render_model", *b"mode").map_err(|error| error.to_string())?;
         let key = format!("{path}.render_model");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),
@@ -416,7 +416,7 @@ impl<'a> H4ObjectMeshes<'a> {
             key,
         };
         let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, ..Default::default() };
-        let data = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
+        let data = crate::host::RenderLoader::host(&self.resolve_reader).load_object(&tag, &entry, &names, self.source, &settings)?;
         Ok(data.object().model.clone())
     }
 
@@ -433,7 +433,7 @@ impl<'a> H4ObjectMeshes<'a> {
             return;
         }
         let subset: Vec<RenderModelMaterial> = fresh.iter().map(|&index| preview.materials[index].clone()).collect();
-        let textures = crate::host::host().resolve_model_textures(&self.resolve_reader, &mut self.resolve_caches, &subset);
+        let textures = crate::host::RenderLoader::host(&self.resolve_reader).resolve_model_textures(&self.resolve_reader, &mut self.resolve_caches, &subset);
         for (material, resolved) in subset.iter().zip(&textures) {
             let takes = resolved.gen3.as_ref().is_some_and(|gen3| blam_sim::render::render_shield_reach::draws_shield(resolved.shield_only, resolved.never_shield, gen3.decal));
             self.takes_shield.insert(material.shader_path.clone(), takes);
@@ -676,7 +676,7 @@ mod tests {
     fn objects_bind_their_bsps_cubemap() {
         use blam_sim::cubemaps::cubemap::BspCubemaps;
         use blam_sim::tag_files::TagRef;
-        let source = LevelSource { tags_root: "/h2a/tags".into(), game: blam_tags::game::GameId::Halo2Amp, definitions_root: "/defs".into(), kit_root: None };
+        let source = LevelSource { host: crate::host::test_host(), tags_root: "/h2a/tags".into(), game: blam_tags::game::GameId::Halo2Amp, definitions_root: "/defs".into(), kit_root: None };
         let cube = TagRef { group: "bitmap".into(), path: "levels\\sway\\ca_relic\\textures\\ca_relic_cubemap".into() };
         let cubemaps = H4DynamicCubemaps {
             cubemaps: Halo3Cubemaps { bsps: vec![BspCubemaps { bsp: 0, bitmap: Some(cube.clone()), images: Some(1) }, BspCubemaps { bsp: 1, bitmap: None, images: None }] },

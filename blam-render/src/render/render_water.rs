@@ -1784,7 +1784,7 @@ mod tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags.clone(),
             kit_root: None,
             game: GameId::Halo3,
@@ -2235,7 +2235,7 @@ mod tests {
                 murkiness_scale: None,
             };
             let frame = Arc::new(WaterFrame::new(WaterSetup { volumes, state: Some(state), ..WaterSetup::default() }));
-            let mut shaders = Halo3Shaders::new(&source);
+            let mut shaders = Halo3Shaders::new(&crate::host::test_host(), &source);
             let mut scene = Scene {
                 materials: vec![MaterialEntry { passes: Arc::new(PlainMaterial::new([0.0, 1.0, 0.0, 1.0])) }],
                 meshes: vec![boxed(MaterialId(0), 1.0)],
@@ -2314,7 +2314,7 @@ mod tests {
         let Some(root) = kit_root(GameId::HaloReach) else { return };
         let Some(gpu) = gpu() else { return };
         let source = kit_source_at(&root, GameId::HaloReach);
-        let mut shaders = ReachShaders::new(&source);
+        let mut shaders = ReachShaders::new(&crate::host::test_host(), &source);
         let pass = shaders.explicit(ReachExplicit::WaterRipple("shadow_apply"), &[]).unwrap_or_else(|error| panic!("Reach's underwater fog translates: {error}"));
         let (out, mut caches) = setup(&gpu);
         let targets = LayerTargets { albedo: vec![TargetRef::Frame(1)], lit: vec![TargetRef::Hdr], depth: TargetRef::Depth, scene_copy: TargetRef::Frame(0) };
@@ -2487,7 +2487,7 @@ mod tests {
         }
         let Some(gpu) = gpu() else { return };
         let definitions = blam_tags::test_kits::definitions_root();
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags.clone(),
             kit_root: None,
             game: GameId::Halo3,
@@ -2510,7 +2510,7 @@ mod tests {
         use crate::render::views::render_player_view::SCENE_COPY;
         let targets = LayerTargets { albedo: vec![ALBEDO_TARGET, NORMAL_TARGET], lit: vec![TargetRef::Hdr], depth: TargetRef::Depth, scene_copy: SCENE_COPY };
         let build = |expanded: bool| {
-            let mut materials = Halo3LayerMaterials::new(&source, &definitions, Arc::clone(&state));
+            let mut materials = Halo3LayerMaterials::new(&crate::host::test_host(), &source, &definitions, Arc::clone(&state));
             let setup = WaterSetup { switches: WaterSwitches::for_game(GameId::Halo3), expanded, ..WaterSetup::default() };
             let mut scene = Scene::default();
             let out = halo3_water_with(&mut scene, &loaded.level, &inputs, &mut materials, &targets, &Arc::new(WaterFrame::new(setup)));
@@ -2671,7 +2671,7 @@ mod tests {
         let source = kit_source_at(&root, GameId::Halo3);
         let (out, mut caches) = setup(&gpu);
         let frame = Arc::new(WaterFrame::new(WaterSetup::default()));
-        let mut shaders = Halo3Shaders::new(&source);
+        let mut shaders = Halo3Shaders::new(&crate::host::test_host(), &source);
         let mut scene = Scene::default();
         let (stages, notes) = ripple_passes(&mut scene, &mut shaders, &frame, TargetRef::Frame(0), None);
         println!("ripple passes: {} drawables; notes {notes:?}", scene.instances.len());
@@ -2773,7 +2773,7 @@ pub mod level_tests {
             blam_tags::test_kits::skip_missing("BLAM_TEST_H3EK", &path);
             return None;
         }
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo3,

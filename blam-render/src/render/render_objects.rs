@@ -217,8 +217,8 @@ fn device_group_tag(group: &str) -> [u8; 4] {
 
 /// The decoded `device:position` clip of the device `definition`; `Ok(None)`
 /// when its graph has none (the game sets up no channel then).
-pub fn position_clip(source: &blam_tags::tag_file_backends::TagSource, definition: &TagRef) -> Result<Option<PositionClip>, String> {
-    device_clip(source, definition, false)
+pub fn position_clip(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, definition: &TagRef) -> Result<Option<PositionClip>, String> {
+    device_clip(host, source, definition, false)
 }
 
 /// [`position_clip`], and when `power` the device's [`DEVICE_POWER_ANIMATION`]
@@ -234,10 +234,9 @@ pub fn position_clip(source: &blam_tags::tag_file_backends::TagSource, definitio
 /// `0x1404BAC30` ratio 0). How it lays: [`lay_power_rest_frame`]. A device
 /// with a power clip and no position clip: its default pose with the power
 /// laid over it, one frame.
-pub fn device_clip(source: &blam_tags::tag_file_backends::TagSource, definition: &TagRef, power: bool) -> Result<Option<PositionClip>, String> {
+pub fn device_clip(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, definition: &TagRef, power: bool) -> Result<Option<PositionClip>, String> {
     // STAGE7-SEAM: the animation decoders are the host's (Baboon's
     // `model_preview::animation`), requested on `RenderHost`.
-    let host = crate::host::host();
     let entry = loose_definition_entry(source, definition, device_group_tag(&definition.group))?;
     let Ok(clips) = host.list_model_animations(source, &entry) else { return Ok(None) };
     let find = |name: &str| clips.iter().position(|clip| clip.playable && clip.name == name);
@@ -246,7 +245,7 @@ pub fn device_clip(source: &blam_tags::tag_file_backends::TagSource, definition:
         (Some(index), _) => {
             let mut decoded = host.decode_held_animation(source, &entry, index, &[])?;
             if let Some((power, kind)) = power_clip {
-                lay_power_rest_frame(source, &entry, power, kind, &decoded.skeleton_names, &mut decoded.frames)?;
+                lay_power_rest_frame(host, source, &entry, power, kind, &decoded.skeleton_names, &mut decoded.frames)?;
             }
             decoded
         }
@@ -279,6 +278,7 @@ pub fn device_clip(source: &blam_tags::tag_file_backends::TagSource, definition:
 /// weight 1 from `device_preprocess_node_orientations` `0x1412BD250`)
 /// ([`lay_base_frame`]). A replacement is not laid (`Err`).
 fn lay_power_rest_frame(
+    host: &crate::host::Host,
     source: &blam_tags::tag_file_backends::TagSource,
     entry: &blam_tags::tag_file_backends::TagEntry,
     power: usize,
@@ -286,7 +286,6 @@ fn lay_power_rest_frame(
     skeleton_names: &[String],
     frames: &mut [Vec<PreviewNodeTransform>],
 ) -> Result<(), String> {
-    let host = crate::host::host();
     if kind == "JMO" {
         return host.lay_overlay_frame(source, entry, power, 0, skeleton_names, frames);
     }
@@ -315,7 +314,7 @@ fn lays_power(source: &blam_tags::tag_file_backends::TagSource) -> bool {
 /// each powered gear machine whose velocity moves it is returned, by object
 /// index, to pose per draw. Each definition is read and decoded once; what
 /// cannot be decoded is noted and keeps the default pose.
-pub fn halo3_device_poses(source: &blam_tags::tag_file_backends::TagSource, p: &BackendTags, objects: &mut Halo3LevelObjects, notes: &mut Vec<String>) -> Vec<Option<Arc<DeviceAnimation>>> {
+pub fn halo3_device_poses(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, p: &BackendTags, objects: &mut Halo3LevelObjects, notes: &mut Vec<String>) -> Vec<Option<Arc<DeviceAnimation>>> {
     let mut rates: HashMap<TagRef, Option<(f32, f32, bool)>> = HashMap::new();
     let mut clips: HashMap<TagRef, Option<PositionClip>> = HashMap::new();
     let mut out = vec![None; objects.objects.len()];
@@ -330,11 +329,11 @@ pub fn halo3_device_poses(source: &blam_tags::tag_file_backends::TagSource, p: &
         let Some(definition) = objects.definition_of(index) else { continue };
         let tag = definition.tag.clone();
         // A power clip that cannot be laid leaves the position's pose.
-        let clip = clips.entry(tag.clone()).or_insert_with(|| match device_clip(source, &tag, power) {
+        let clip = clips.entry(tag.clone()).or_insert_with(|| match device_clip(host, source, &tag, power) {
             Ok(clip) => clip,
             Err(why) => {
                 notes.push(format!("device pose: {}: {why}", tag.path));
-                if power { position_clip(source, &tag).ok().flatten() } else { None }
+                if power { position_clip(host, source, &tag).ok().flatten() } else { None }
             }
         });
         let Some(clip) = clip.clone() else { continue };
@@ -381,7 +380,7 @@ mod tests {
         let mut objects = crate::render::render_objects::halo3_level_objects(&level, &Default::default(), &provider);
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
         let mut notes = Vec::new();
-        let animations = halo3_device_poses(&source, &provider, &mut objects, &mut notes);
+        let animations = halo3_device_poses(&crate::host::test_host(), &source, &provider, &mut objects, &mut notes);
         let path = |i: usize| objects.definition_of(i).map_or(String::new(), |d| d.tag.path.clone());
         let fans: Vec<usize> = (0..objects.objects.len()).filter(|&i| path(i).ends_with("jump_fan")).collect();
         assert_eq!(fans.len(), 2, "two jump fans; notes {notes:?}");
@@ -416,7 +415,7 @@ mod tests {
         let (_, model) = blam_sim::objects::object_definitions::halo3_object_definition(&provider, &tag, &mut warnings).expect("the door reads");
         let model = model.expect("the door has a model");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
-        let clip = position_clip(&source, &tag).expect("decodes").expect("the door has a `device:position`");
+        let clip = position_clip(&crate::host::test_host(), &source, &tag).expect("decodes").expect("the door has a `device:position`");
         let rest = |position: f32, reversed: bool| {
             let ratio = device_rest_ratio(&blam_sim::devices::devices::DeviceRest { position, power: 1.0, reversed });
             DeviceAnimation::new(&model.nodes, &clip.0, &clip.1, ratio, 0.0).rows_at(0.0)
@@ -446,7 +445,7 @@ mod tests {
         let (_, model) = blam_sim::objects::object_definitions::halo3_object_definition(&provider, &tag, &mut warnings).expect("the machine reads");
         let model = model.expect("a model");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, game);
-        let clip = position_clip(&source, &tag).expect("decodes").expect("a `device:position`");
+        let clip = position_clip(&crate::host::test_host(), &source, &tag).expect("decodes").expect("a `device:position`");
         let turning = DeviceAnimation::new(&model.nodes, &clip.0, &clip.1, 0.0, powered);
         assert_ne!(turning.rows_at(0.0), turning.rows_at(seconds * 0.25), "it turns");
         let still = DeviceAnimation::new(&model.nodes, &clip.0, &clip.1, 0.0, 0.0);
@@ -515,7 +514,7 @@ mod tests {
         let (powered, depowered, drops) = gear_rates(&provider, &tag(wheel)).expect("a gear");
         assert!((powered - 1.0 / 30.0).abs() < 1e-6 && depowered == 0.0 && !drops, "{powered} {depowered} {drops}");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo2);
-        let clip = position_clip(&source, &tag(wheel)).expect("decodes").expect("a `device:position`");
+        let clip = position_clip(&crate::host::test_host(), &source, &tag(wheel)).expect("decodes").expect("a `device:position`");
         assert_eq!((clip.0.len(), clip.1.len()), (1, 5), "one node, five frames");
         assert_ne!(clip.1[0][0].rotation, clip.1[2][0].rotation, "the wheel turns over the clip");
         let gate = "scenarios\\objects\\multi\\zanzibar\\house_gate\\house_gate";
@@ -579,7 +578,7 @@ mod tests {
             let mut warnings = Vec::new();
             let (_, model) = blam_sim::objects::object_definitions::halo3_object_definition(&provider, &tag, &mut warnings).expect("reads");
             let model = model.expect("a model");
-            let clip = device_clip(&source, &tag, power).expect("decodes").expect("a device clip");
+            let clip = device_clip(&crate::host::test_host(), &source, &tag, power).expect("decodes").expect("a device clip");
             DeviceAnimation::new(&model.nodes, &clip.0, &clip.1, 0.0, 0.0).rows_at(0.0)
         };
         assert_ne!(rows(bfg, true), rows(bfg, false), "the power clip's first frame moves the bfg");
@@ -633,7 +632,7 @@ mod tests {
         let tag = TagRef { group: "device_machine".to_owned(), path: path.to_owned() };
         // Each frame as plain numbers (the transforms are not comparable).
         let frames = |power: bool| -> Vec<Vec<[f32; 8]>> {
-            let clip = device_clip(&source, &tag, power).expect("decodes").expect("a clip");
+            let clip = device_clip(&crate::host::test_host(), &source, &tag, power).expect("decodes").expect("a clip");
             let row = |t: &PreviewNodeTransform| {
                 let (r, p) = (t.rotation, t.translation);
                 [r[0], r[1], r[2], r[3], p[0], p[1], p[2], t.scale]
@@ -672,7 +671,7 @@ mod tests {
         assert!(!panels.is_empty(), "ff82_scurve places its control panels");
         let stored: Vec<bool> = panels.iter().map(|&i| objects.objects[i].pose.is_some()).collect();
         let mut notes = Vec::new();
-        let animations = halo3_device_poses(&source, &provider, &mut objects, &mut notes);
+        let animations = halo3_device_poses(&crate::host::test_host(), &source, &provider, &mut objects, &mut notes);
         println!("notes: {notes:?}; stored poses before: {stored:?}");
         // The table `halo4_compose` hands the object materials: an initially
         // off panel's draws read `power` 0, where the old `functions: None`
@@ -692,7 +691,7 @@ mod tests {
             let tag = objects.definition_of(i).expect("a definition").tag.clone();
             let ratio = device_rest_ratio(&device);
             let rows = |power: bool| {
-                let clip = device_clip(&source, &tag, power).expect("decodes").expect("a clip");
+                let clip = device_clip(&crate::host::test_host(), &source, &tag, power).expect("decodes").expect("a clip");
                 DeviceAnimation::new(&model.nodes, &clip.0, &clip.1, ratio, 0.0).rows_at(0.0)
             };
             let (powered, old) = (rows(true), rows(false));
@@ -954,7 +953,7 @@ pub fn halo3_single_object(
 /// (`games::halo2::rest_pose::rest_skinning`: the graph's search, the
 /// decode, the clip's solvers) from the biped's definition, once per
 /// definition. What cannot be posed keeps the default pose, noted.
-pub fn halo3_dead_rest_poses(source: &blam_tags::tag_file_backends::TagSource, game: blam_tags::game::GameId, m: &ScenarioModel, objects: &mut Halo3LevelObjects, notes: &mut Vec<String>) {
+pub fn halo3_dead_rest_poses(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, game: blam_tags::game::GameId, m: &ScenarioModel, objects: &mut Halo3LevelObjects, notes: &mut Vec<String>) {
     let placed_dead = |object: &LevelObject| m.placements.get(object.placement as usize).is_some_and(|p| p.flags.dead && p.parent.is_none());
     let wanted: Vec<usize> = (0..objects.objects.len()).filter(|&i| takes_dead_rest_pose(game, placed_dead(&objects.objects[i]), &objects.objects[i])).collect();
     if wanted.is_empty() {
@@ -976,7 +975,7 @@ pub fn halo3_dead_rest_poses(source: &blam_tags::tag_file_backends::TagSource, g
         let rows = by_definition
             .entry(tag_ref.path.to_ascii_lowercase())
             .or_insert_with(|| {
-                let made = dead_rest_rows(source, &names, &tag_ref, &rest);
+                let made = dead_rest_rows(host, source, &names, &tag_ref, &rest);
                 match made {
                     Ok(rows) => Some(Arc::from(rows)),
                     Err(why) => {
@@ -1010,12 +1009,12 @@ pub fn loose_definition_entry(source: &blam_tags::tag_file_backends::TagSource, 
 /// The skinning rows (object space, three a render-model node) of the biped
 /// `definition` in `rest`, through the object preview's player.
 pub fn dead_rest_rows(
+    host: &crate::host::Host,
     source: &blam_tags::tag_file_backends::TagSource,
     names: &blam_tags::text::TagNameIndex,
     definition: &TagRef,
     rest: &blam_sim::objects::object_rest_pose_halo2::Halo2RestPose,
 ) -> Result<Vec<[f32; 4]>, String> {
-    let host = crate::host::host();
     let tag = host.read_tag(source, &definition.path, &definition.group, *b"bipd").map_err(|e| format!("{e:#}"))?;
     let entry = loose_definition_entry(source, definition, *b"bipd")?;
     let data = host.load_object(&tag, &entry, names, source, &blam_sim::tag_files::object_load::ObjectLoadSettings::default())?;
@@ -2225,7 +2224,7 @@ mod object_location_tests {
             blam_tags::test_kits::skip_missing("BLAM_TEST_H3EK", &file);
             return None;
         }
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game,

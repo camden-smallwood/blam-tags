@@ -883,7 +883,7 @@ mod tests {
             eprintln!("kit_water_named_constants_reach_the_block: kit skipped (no Halo 2 kit)");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let Ok(bsp) = reader.load("scenarios\\solo\\03a_oldmombasa\\earthcity_2", "scenario_structure_bsp", *b"sbsp") else {
             eprintln!("kit_water_named_constants_reach_the_block: no earthcity_2");
             return;
@@ -983,7 +983,7 @@ mod tests {
             return;
         };
         let source = blam_sim::tag_files::test_kits::kit_source_at(root, GameId::Halo2);
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let Ok(tag) = reader.load("scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa", "scenario", *b"scnr") else {
             eprintln!("kit_decorators_build: no 03a scenario");
             return;
@@ -1062,11 +1062,11 @@ pub struct H2DecoratorSetDraw {
 
 /// `frame`'s set drawn as a level draws a set's placements, or why not;
 /// `None` where `frame` is no Halo 2 decorator set.
-pub fn h2_decorator_set_draw(source: Option<&TagSource>, frame: &ModelGpuFrame) -> Option<Result<H2DecoratorSetDraw, String>> {
+pub fn h2_decorator_set_draw(host: &crate::host::Host, source: Option<&TagSource>, frame: &ModelGpuFrame) -> Option<Result<H2DecoratorSetDraw, String>> {
     let set = halo2_set(frame)?;
     let Some(source) = source else { return Some(Err("no editing kit to read the decorator shaders from".to_owned())) };
     let halo2 = set.halo2.as_ref()?;
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(host, source);
     let rows: H2DecoratorRows = Arc::new(OnceLock::new());
     let mut materials = Vec::new();
     let mut notes = Vec::new();

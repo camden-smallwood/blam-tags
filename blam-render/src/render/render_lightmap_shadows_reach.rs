@@ -2275,12 +2275,12 @@ mod tests {
             eprintln!("no Reach kit, skipped");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let mut caches = crate::host::resolve_caches(&source);
-        let mut shaders = ReachShaders::new(&source);
+        let mut shaders = ReachShaders::new(&crate::host::test_host(), &source);
         let mut build = |path: &str, group: [u8; 4], extension: &str| -> Arc<ReachMaterial> {
             let wanted = RenderModelMaterial { shader_path: path.to_owned(), shader_group: u32::from_be_bytes(group), ..Default::default() };
-            let resolved = crate::host::host().resolve_model_textures(&reader, &mut caches, &[wanted]).remove(0);
+            let resolved = crate::host::test_host().resolve_model_textures(&reader, &mut caches, &[wanted]).remove(0);
             let gen3 = resolved.gen3.unwrap_or_else(|| panic!("{path}: {:?}", resolved.description.error));
             let method = reach_read_method(&reader, path, extension, u32::from_be_bytes(group)).unwrap_or_else(|e| panic!("{path}: {e}"));
             Arc::new(ReachMaterial::new(&mut shaders, &method, gen3, DepthConvention::Direct, false).unwrap_or_else(|e| panic!("{path}: {e}")))
@@ -2372,12 +2372,12 @@ mod tests {
             eprintln!("no Reach kit, skipped");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let mut caches = crate::host::resolve_caches(&source);
-        let mut shaders = ReachShaders::new(&source);
+        let mut shaders = ReachShaders::new(&crate::host::test_host(), &source);
         let mut read = |path: &str, group: [u8; 4], extension: &str| {
             let wanted = RenderModelMaterial { shader_path: path.to_owned(), shader_group: u32::from_be_bytes(group), ..Default::default() };
-            let resolved = crate::host::host().resolve_model_textures(&reader, &mut caches, &[wanted]).remove(0);
+            let resolved = crate::host::test_host().resolve_model_textures(&reader, &mut caches, &[wanted]).remove(0);
             let gen3 = resolved.gen3.unwrap_or_else(|| panic!("{path}: {:?}", resolved.description.error));
             let method = reach_read_method(&reader, path, extension, u32::from_be_bytes(group)).unwrap_or_else(|e| panic!("{path}: {e}"));
             (method, gen3)

@@ -250,7 +250,7 @@ pub struct DecalDefinition {
 
 /// The material of `decal` of the system at `path` (module doc).
 pub fn read_definition(shaders: &mut H4Shaders, source: &TagSource, path: &str, decal: usize, post_lighting: bool, fade_time: f32) -> Result<DecalDefinition, String> {
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(shaders.host(), source);
     let tag = reader.load(path, "decal_system", *b"decs").map_err(|e| format!("{path}: {e}"))?;
     let root = tag.root();
     let element = root.field("decals").and_then(|f| f.as_block()).and_then(|b| b.element(decal)).ok_or_else(|| format!("{path}: no decal {decal}"))?;

@@ -80,8 +80,13 @@ pub struct ReachShaders {
 }
 
 impl ReachShaders {
-    pub fn new(source: &TagSource) -> Self {
-        Self { methods: Halo3Shaders::new(source), sources: Gen3Sources::new(source), stages: HashMap::new(), explicit: HashMap::new() }
+    pub fn new(host: &crate::host::Host, source: &TagSource) -> Self {
+        Self { methods: Halo3Shaders::new(host, source), sources: Gen3Sources::new(host, source), stages: HashMap::new(), explicit: HashMap::new() }
+    }
+
+    /// The host its readers were made for.
+    pub fn host(&self) -> &crate::host::Host {
+        self.sources.host()
     }
 
     /// The reader its explicit sources came through, for what a pass binds
@@ -173,12 +178,12 @@ mod tests {
             return;
         };
         let source = kit_source_at(&root, GameId::HaloReach);
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let Ok(scenario) = reader.load("levels\\multi\\20_sword_slayer\\20_sword_slayer", "scenario", *b"scnr") else {
             eprintln!("kit skipped: no levels\\multi\\20_sword_slayer\\20_sword_slayer.scenario");
             return;
         };
-        let mut shaders = ReachShaders::new(&source);
+        let mut shaders = ReachShaders::new(&crate::host::test_host(), &source);
         let mut methods: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
         let mut bsps = 0;
         for bsp in blam_sim::tag_files::tag_fields::elements(scenario.root(), "structure bsps") {
@@ -252,7 +257,7 @@ mod tests {
             return;
         };
         let source = kit_source_at(&root, GameId::HaloReach);
-        let mut shaders = ReachShaders::new(&source);
+        let mut shaders = ReachShaders::new(&crate::host::test_host(), &source);
         let definition = shaders.definition("shaders\\shader").expect("Reach's shader definition reads");
         let options = vec![0; 32];
         let albedo = shaders.method_pass(&definition, &options, "albedo", Halo3Vertex::World, &[]).unwrap();

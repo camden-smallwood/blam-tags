@@ -40,28 +40,30 @@ impl HostObject for EngineObject {
 }
 
 /// `tag` (listed as `entry`) loaded from `source` as `settings` say, with a
-/// fresh load identity from the host's counter.
+/// fresh load identity from `host`'s counter.
 pub fn load_host_object(
+    host: &crate::host::Host,
     tag: &TagFile,
     entry: &TagEntry,
     names: &TagNameIndex,
     source: &TagSource,
     settings: &ObjectLoadSettings,
 ) -> Result<Arc<dyn HostObject>, String> {
-    let object = load_object(tag, entry, names, source, settings)?;
-    Ok(Arc::new(EngineObject { object, geometry_id: crate::host::host().next_geometry_id() }))
+    let object = load_object(host, tag, entry, names, source, settings)?;
+    Ok(Arc::new(EngineObject { object, geometry_id: host.next_geometry_id() }))
 }
 
 /// `tag` (listed as `entry`) loaded from `source` as `settings` say, through
 /// a loader the renderer made, reading what it names through the host.
 pub fn load_object(
+    host: &crate::host::Host,
     tag: &TagFile,
     entry: &TagEntry,
     names: &TagNameIndex,
     source: &TagSource,
     settings: &ObjectLoadSettings,
 ) -> Result<LoadedObject, String> {
-    let mut loader = crate::host::loader_for(source, settings.game_shaders);
+    let mut loader = crate::host::loader_for(host, source, settings.game_shaders);
     crate::host::set_kit_root(&mut loader, settings.kit_root.clone());
-    blam_sim::tag_files::object_load::load_object(crate::host::host(), loader, tag, entry, names, source, settings)
+    blam_sim::tag_files::object_load::load_object(&**host, loader, tag, entry, names, source, settings)
 }

@@ -545,7 +545,7 @@ fn prt_bytes(coefficients: &[[f32; blam_sim::geometry::geometry_definitions::COE
 /// too ([`ObjectShield`]).
 pub fn reach_object_scene(source: &TagSource, frame: &ModelGpuFrame, shaders: &mut ReachShaders, depth: DepthConvention) -> Result<ReachObjectScene, String> {
     let textures = frame.textures.as_ref().ok_or("the preview's materials are not resolved")?;
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(shaders.host(), source);
     let mut notes = Vec::new();
     let mut materials: Vec<(usize, Arc<ReachMaterial>)> = Vec::new();
     let mut by_preview: HashMap<usize, MaterialId> = HashMap::new();

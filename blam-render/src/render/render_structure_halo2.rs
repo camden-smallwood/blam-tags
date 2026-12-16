@@ -1213,8 +1213,8 @@ pub struct H2LevelResolver {
 }
 
 impl H2LevelResolver {
-    pub fn new(source: &blam_tags::tag_file_backends::TagSource) -> Self {
-        Self { reader: crate::host::loader(source), images: HashMap::new(), shaders: HashMap::new(), shadow_layers: HashMap::new() }
+    pub fn new(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource) -> Self {
+        Self { reader: crate::host::loader(host, source), images: HashMap::new(), shaders: HashMap::new(), shadow_layers: HashMap::new() }
     }
 
     /// `path`'s (a `shader` tag) shadow layers ([`H2ShadowLayers`]); none for

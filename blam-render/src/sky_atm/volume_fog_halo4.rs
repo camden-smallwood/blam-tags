@@ -270,7 +270,7 @@ struct ExplicitPass {
 }
 
 fn explicit_pass(shaders: &mut H4Shaders, source: &blam_tags::tag_file_backends::TagSource, technique: &str) -> Result<ExplicitPass, String> {
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(shaders.host(), source);
     let vertex_path = h4_explicit_path(&reader, VOLUME_FOG_EXPLICIT, ExplicitStage::Vertex)?;
     let pixel_path = h4_explicit_path(&reader, VOLUME_FOG_EXPLICIT, ExplicitStage::Pixel)?;
     let group = |name: &str| u32::from(name.contains("depth"));
@@ -738,7 +738,7 @@ mod tests {
             eprintln!("halo4_volume_fog_passes_validate_in_naga: kit skipped (no Halo 4 kit)");
             return;
         };
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         let apply = H4VolumeFogApply::new(&mut shaders, &source).unwrap_or_else(|e| panic!("apply: {e}"));
         let fix = H4VolumeFogFixPass::new(&mut shaders, &source).unwrap_or_else(|e| panic!("fix: {e}"));
         for (name, pass) in [("apply", &apply.explicit), ("fix", &fix.0)] {

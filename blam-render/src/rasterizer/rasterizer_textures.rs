@@ -709,7 +709,7 @@ mod tests_halo3 {
         let Some(source) = kit_source(GameId::Halo3) else {
             return;
         };
-        let reader = crate::host::loader_for(&source, true);
+        let reader = crate::host::loader_for(&crate::host::test_host(), &source, true);
         let stored = |path: &str| {
             let (_, _, mips) = read_gen3_bitmap(&reader, path, 0, SamplerKind::Texture2D).unwrap();
             mips.map(|mips| mips.len())
@@ -725,7 +725,7 @@ mod tests_halo3 {
         let Some(source) = kit_source(GameId::Halo3) else {
             return;
         };
-        let reader = crate::host::loader_for(&source, true);
+        let reader = crate::host::loader_for(&crate::host::test_host(), &source, true);
         let path = "objects\\characters\\elite\\bitmaps\\newelitehead_diffuse";
         let first = read_gen3_bitmap(&reader, path, 0, SamplerKind::Texture2D);
         let second = read_gen3_bitmap(&reader, path, 0, SamplerKind::Texture2D);

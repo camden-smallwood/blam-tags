@@ -821,7 +821,7 @@ mod kit {
             eprintln!("the_halo4_light_volume_pass_translates_for_wgpu: kit skipped (no Halo 4 kit)");
             return;
         };
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         let mut failures = Vec::new();
         for (shader, pass, buffer) in [
             ("shaders\\material_shaders\\fx\\light_volume_smooth", "light_volume", "vs_light_volume_state_buffer"),

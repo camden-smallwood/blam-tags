@@ -4615,7 +4615,7 @@ mod tests_halo3 {
         let targets = LayerTargets { albedo: vec![TargetRef::Frame(0)], lit: vec![TargetRef::Hdr], depth: TargetRef::Depth, scene_copy: TargetRef::Frame(0) };
         let view = ahead();
         let mut run = |fog: Option<[f32; 4]>| {
-            let mut shaders = Halo3Shaders::new(&source);
+            let mut shaders = Halo3Shaders::new(&crate::host::test_host(), &source);
             let mut scene = Scene {
                 materials: vec![
                     MaterialEntry { passes: Arc::new(PlainMaterial::new([0.0, 1.0, 0.0, 1.0])) },

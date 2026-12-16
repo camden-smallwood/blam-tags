@@ -526,7 +526,7 @@ pub fn h4_water_layer(
     shaders: &mut H4Shaders,
     level: Option<&Arc<dyn H4LevelGlobals>>,
 ) -> (H4Water, H4WaterBuilt) {
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(shaders.host(), source);
     let mut caches = crate::host::resolve_caches(source);
     let made = H4Water::default();
     let mut built = H4WaterBuilt::default();
@@ -704,7 +704,7 @@ mod tests {
             eprintln!("halo4_water_entry_two_validates_in_naga: kit skipped (no Halo 4 kit)");
             return;
         };
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         for path in ["shaders\\material_shaders\\materials\\water\\water", "shaders\\material_shaders\\materials\\water\\water_lighting"] {
             let program = shaders.program(path).unwrap_or_else(|e| panic!("{path}: {e}"));
             let names: Vec<Vec<&str>> = program.techniques.iter().map(|t| t.passes.iter().map(|(n, _)| &**n).collect()).collect();
@@ -772,9 +772,9 @@ mod tests {
             eprintln!("valhallas_river_binds_its_wave_arrays: kit skipped (no Halo 4 kit)");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let mut caches = crate::host::resolve_caches(&source);
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         let (_, _, _, interface, _, arrays) = resolve_water(&reader, &source, &mut caches, &mut shaders, "levels\\multi\\z11_valhalla\\materials\\valhalla_water_river").expect("the river resolves");
         let wanted: Vec<&str> = interface.textures.iter().filter(|b| b.kind == InterfaceTextureKind::D2Array).map(|b| b.name.as_str()).collect();
         println!("array bindings {wanted:?}, bound {:?}", arrays.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());

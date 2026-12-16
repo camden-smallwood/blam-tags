@@ -171,7 +171,7 @@ impl H4PatchyPass {
     /// `technique` (`albedo`: pass 1; `_default`: pass 2) of explicit 56 for
     /// `entry`, the noise bitmap `noise`, the buffers at `buffers`.
     pub fn new(shaders: &mut H4Shaders, source: &blam_tags::tag_file_backends::TagSource, entry: EntryName, technique: &str, noise: MaterialTexture, buffers: [TargetRef; 2]) -> Result<Self, String> {
-        let reader = crate::host::loader(source);
+        let reader = crate::host::loader(shaders.host(), source);
         let vertex_path = h4_explicit_path(&reader, PATCHY_FOG_EXPLICIT, ExplicitStage::Vertex)?;
         let pixel_path = h4_explicit_path(&reader, PATCHY_FOG_EXPLICIT, ExplicitStage::Pixel)?;
         let (stages, vertex, fragment, interface) =
@@ -623,7 +623,7 @@ mod tests {
             pick: PickId(mesh + 1),
         };
         let buffers = [TargetRef::Frame(0), TargetRef::Frame(1)];
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         let mut shoot = |fog: Option<bool>| -> Vec<u8> {
             let mut scene = Scene::default();
             scene.materials.push(MaterialEntry { passes: Arc::new(PlainMaterial::new([0.0, 1.0, 0.0, 1.0])) });
@@ -770,7 +770,7 @@ mod tests {
         };
         const SIZE: [u32; 2] = [32, 16];
         let view = blam_sim::camera::flying_camera::FlyingCamera { fov_y: 1.0, ..Default::default() }.view(SIZE);
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         let top_row = |rows: [u8; 2], y_scale: [[f32; 4]; 4], shaders: &mut H4Shaders| -> Vec<u8> {
             let noise = MaterialTexture { key: TextureKey::new(&format!("test\\rows {rows:?}"), 0), sampler: SamplerState::point_clamp(), source: Arc::new(Rows(rows)) };
             let pass = H4PatchyPass::new(shaders, &source, PATCHY_PREPASS, "albedo", noise, [TargetRef::Ldr, TargetRef::Frame(0)]).expect("the prepass translates");
@@ -845,7 +845,7 @@ mod tests {
             eprintln!("halo4_patchy_fog_passes_validate_in_naga: kit skipped (no Halo 4 kit)");
             return;
         };
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         let noise = constant_texture(blam_shade::interface::TextureKind::D2, [255; 4]);
         let buffers = [TargetRef::Frame(0), TargetRef::Frame(1)];
         for (entry, technique, wanted) in [(PATCHY_PREPASS, "albedo", "k_ps_texcoord_offsets"), (PATCHY_APPLY, "_default", "k_ps_depth_fade_scales")] {

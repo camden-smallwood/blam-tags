@@ -2088,12 +2088,12 @@ pub struct Halo3MaterialBuilder {
 }
 
 impl Halo3MaterialBuilder {
-    pub fn new(source: &TagSource, definitions_root: &Path, state: Arc<Halo3LevelState>) -> Self {
+    pub fn new(host: &crate::host::Host, source: &TagSource, definitions_root: &Path, state: Arc<Halo3LevelState>) -> Self {
         let game = source.game().map_or("halo3", |g| g.as_str());
         Self {
             source: source.clone(),
-            reader: crate::host::loader(source),
-            shaders: Halo3Shaders::new(source),
+            reader: crate::host::loader(host, source),
+            shaders: Halo3Shaders::new(host, source),
             names: blam_tags::text::TagNameIndex::load_game_folder(definitions_root, game).unwrap_or_default(),
             state,
             requests: Vec::new(),
@@ -2160,7 +2160,7 @@ impl Halo3MaterialBuilder {
                 }
             }
         }
-        crate::rasterizer::rasterizer_shader_definitions_gen3::prewarm_passes(&self.source, &passes);
+        crate::rasterizer::rasterizer_shader_definitions_gen3::prewarm_passes(crate::host::RenderLoader::host(&self.reader), &self.source, &passes);
     }
 
     fn read_method(&mut self, reference: &TagRef) -> Result<Method, String> {
@@ -2579,12 +2579,12 @@ pub struct Halo3LayerMaterials {
 }
 
 impl Halo3LayerMaterials {
-    pub fn new(source: &TagSource, definitions_root: &Path, state: Arc<Halo3LevelState>) -> Self {
+    pub fn new(host: &crate::host::Host, source: &TagSource, definitions_root: &Path, state: Arc<Halo3LevelState>) -> Self {
         let game = source.game().map_or("halo3", |g| g.as_str());
         Self {
             source: source.clone(),
-            reader: crate::host::loader(source),
-            shaders: Halo3Shaders::new(source),
+            reader: crate::host::loader(host, source),
+            shaders: Halo3Shaders::new(host, source),
             names: blam_tags::text::TagNameIndex::load_game_folder(definitions_root, game).unwrap_or_default(),
             state,
             made: HashMap::new(),
@@ -2840,13 +2840,15 @@ pub struct LevelSource {
     /// Game Shaders find `shaders\fx`, Halo 2 its DXBC library). `None`:
     /// the tags folder's parent, as a kit is laid out by default.
     pub kit_root: Option<PathBuf>,
+    /// The host the level is read and drawn for.
+    pub host: crate::host::Host,
 }
 
 impl LevelSource {
     /// The level's tags as the level readers read them (the host's open
     /// documents in place of their files).
     pub fn tags(&self) -> blam_sim::tag_files::BackendTags {
-        crate::host::host().loose_tags(&self.tags_root, self.game, &self.definitions_root)
+        self.host.loose_tags(&self.tags_root, self.game, &self.definitions_root)
     }
 
     pub fn tag_source(&self) -> TagSource {
@@ -2856,7 +2858,7 @@ impl LevelSource {
     /// A reader of the level's tags that knows the kit's root
     /// ([`RenderLoader::kit_root`](crate::host::RenderLoader::kit_root)).
     pub fn reader(&self) -> blam_sim::tag_files::tag_loader::TagLoader {
-        let mut loader = crate::host::loader(&self.tag_source());
+        let mut loader = crate::host::loader(&self.host, &self.tag_source());
         crate::host::set_kit_root(&mut loader, self.kit_root.clone());
         loader
     }
@@ -3054,7 +3056,7 @@ mod tests {
             return;
         }
         let load = |name: &str| {
-            load_level(LevelRequest {
+            load_level(LevelRequest { host: crate::host::test_host(),
                 tags_root: tags.clone(),
                 kit_root: None,
                 game: GameId::Halo3,
@@ -3536,7 +3538,7 @@ mod tests {
             cubemaps: Halo3Cubemaps {
                 bsps: vec![BspCubemaps { bsp: 0, bitmap: Some(TagRef { group: "bitmap".into(), path: "a\\cubes".into() }), images: Some(3) }],
             },
-            source: Some(LevelSource { tags_root: PathBuf::from("/nowhere"), game: blam_tags::game::GameId::Halo3, definitions_root: PathBuf::from("/nowhere"), kit_root: None }),
+            source: Some(LevelSource { host: crate::host::test_host(), tags_root: PathBuf::from("/nowhere"), game: blam_tags::game::GameId::Halo3, definitions_root: PathBuf::from("/nowhere"), kit_root: None }),
             ..Default::default()
         };
         let instance = |cluster: Option<(u8, u16)>, cubemap: Option<u16>| Instance {
@@ -4217,7 +4219,7 @@ pub fn compose_halo3_layers(
     out.notes.extend(objects.warnings.iter().cloned());
     // A placed-dead biped with no stored pose freezes in its idle frame 0
     // (`objects::halo3_dead_rest_clip`).
-    crate::render::render_objects::halo3_dead_rest_poses(&tag_source, source.game, &level.scenario, &mut objects, &mut out.notes);
+    crate::render::render_objects::halo3_dead_rest_poses(&source.host, &tag_source, source.game, &level.scenario, &mut objects, &mut out.notes);
     // The flocks' settled boids, creatures beside the placed objects
     // (`effects::flocks`), so they mesh, light, cast and fade as objects do.
     match provider.read_tag("scenario", &level.scenario.path) {
@@ -4237,15 +4239,15 @@ pub fn compose_halo3_layers(
     let sky_children = blam_sim::scenario::scenario_sky::sky_children(level, &objects);
     let first_material = scene.scene.materials.len();
     let (first_instance, first_mesh) = (scene.scene.instances.len() as u32, scene.scene.meshes.len() as u32);
-    let mut shaders = Halo3Shaders::new(&tag_source);
+    let mut shaders = Halo3Shaders::new(&source.host, &tag_source);
     // Devices at their position (built into their meshes), and the gear
     // machines turning on the clock (the cyberdyne jump fans).
-    let device_animations = crate::render::render_objects::halo3_device_poses(&tag_source, &provider, &mut objects, &mut out.notes);
+    let device_animations = crate::render::render_objects::halo3_device_poses(&source.host, &tag_source, &provider, &mut objects, &mut out.notes);
     {
         // Each object's change colours, sphere, device values and turning
         // pose reach its draws through its instance's pick id (B-5's shared
         // materials).
-        let mut meshes = Halo3ObjectMeshes::new(&tag_source, &mut shaders, DepthConvention::Direct, Some(Arc::from(objects.lights.clone())))
+        let mut meshes = Halo3ObjectMeshes::new(&source.host, &tag_source, &mut shaders, DepthConvention::Direct, Some(Arc::from(objects.lights.clone())))
             .with_objects(Halo3LevelObjectState::of_animated(&objects, &device_animations))
             // Placed objects fog and expose as the level's view does, as the
             // sky does (every render method's fog, `render_method_submit`).
@@ -4274,7 +4276,7 @@ pub fn compose_halo3_layers(
         // method does (`render_method_submit_volatile_per_shader`):
         // riverworld's dome takes `haze_skydome` (setting 1), its blue
         // (F10-SKYATM).
-        let mut meshes = Halo3ObjectMeshes::new(&tag_source, &mut shaders, DepthConvention::Direct, Some(Arc::from(objects.lights.clone())))
+        let mut meshes = Halo3ObjectMeshes::new(&source.host, &tag_source, &mut shaders, DepthConvention::Direct, Some(Arc::from(objects.lights.clone())))
             .with_objects(Halo3LevelObjectState::of(&objects))
             .with_level(Arc::clone(state));
         let mut build = |s: &mut Scene, m: &Halo3ObjectModel, r: &RegionMask, pose: Option<&[[f32; 4]]>| -> Vec<(MeshId, [f32; 12])> { meshes.build_posed(s, m, r, pose) };
@@ -4289,8 +4291,8 @@ pub fn compose_halo3_layers(
 
     // 2. B-8's layers.
     let targets = layer_targets();
-    let mut materials = Halo3LayerMaterials::new(&tag_source, &source.definitions_root, Arc::clone(state));
-    let mut explicit = Halo3Shaders::new(&tag_source);
+    let mut materials = Halo3LayerMaterials::new(&source.host, &tag_source, &source.definitions_root, Arc::clone(state));
+    let mut explicit = Halo3Shaders::new(&source.host, &tag_source);
     let water = water_inputs_load(&provider, level);
     // W5: the tessellated patch, under-water fog and the cull flip.
     let mut water_setup = WaterSetup { volumes: water_volumes_load(&provider, level), state: Some(Arc::clone(state)), ..WaterSetup::default() };
@@ -4309,7 +4311,7 @@ pub fn compose_halo3_layers(
                 Arc::new(built)
             }
         };
-    let mut effect_loader = EffectSceneryLoader::new(&tag_source, source.game)
+    let mut effect_loader = EffectSceneryLoader::new(&source.host, &tag_source, source.game)
         .with_objects(HALO3_EFFECT_OBJECTS)
         .with_water(Arc::new(water_setup.volumes.clone()))
         .with_object_collision(placed_objects);
@@ -4545,7 +4547,7 @@ fn compose_effects(
                     .enumerate()
                     .flat_map(|(slot, bsp)| (0..bsp.atmosphere_settings.len() as u16).map(move |cluster| (slot, cluster)))
                     .collect();
-                let reader = crate::host::loader(&tag_source);
+                let reader = crate::host::loader(&source.host, &tag_source);
                 // The structure the `gpu occlusion` weather hides under, read
                 // once from the scene's structure (H3-WEATHER).
                 let mut shelter: Option<Arc<blam_sim::effects::weather_particle_systems::WeatherShelter>> = None;
@@ -4584,13 +4586,13 @@ fn compose_effects(
         })
         .collect();
     // H3-SCREENFX: and their area screen effects.
-    let screen = blam_sim::effects::screen_effect::Halo3LevelScreen::read(loader.screen_effects(level, STILL_TIME), &crate::host::loader(&tag_source), &level.scenario.path);
+    let screen = blam_sim::effects::screen_effect::Halo3LevelScreen::read(loader.screen_effects(level, STILL_TIME), &crate::host::loader(&source.host, &tag_source), &level.scenario.path);
     notes.extend(loader.notes.iter().skip(notes_read).cloned());
     if sets.is_empty() && parts.is_empty() && screen.is_none() {
         return None;
     }
     // H4-MANCANNON: every set pulses under the level's throttle.
-    let throttle = blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(&crate::host::loader(&tag_source), &level.scenario.path, source.game);
+    let throttle = blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(&crate::host::loader(&source.host, &tag_source), &level.scenario.path, source.game);
     for set in &mut sets {
         set.set_throttle(throttle);
     }
@@ -4638,7 +4640,7 @@ mod tests_halo3_compose {
         let level = level_load(&provider, "levels\\multi\\riverworld\\riverworld", None, &CreationOptions::default()).expect("riverworld loads");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
         let names = |objects: SceneryObjects| -> Vec<String> {
-            let mut loader = EffectSceneryLoader::new(&source, GameId::Halo3).with_objects(objects);
+            let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::Halo3).with_objects(objects);
             let sets = loader.sets(&level, STILL_TIME, None);
             println!("riverworld {objects:?}: {} sets; notes {:?}; names {:?}", sets.len(), loader.notes, sets.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
             sets.into_iter().map(|s| s.name.to_ascii_lowercase()).collect()
@@ -4994,7 +4996,7 @@ mod tests_halo3_compose {
         let Some(gpu) = device::gpu_for("spacecamp_particles_change_the_level_picture") else {
             return;
         };
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo3,
@@ -5104,7 +5106,7 @@ mod tests_halo3_compose {
                 return None;
             }
             let gpu = device::gpu_for(test)?;
-            let request = LevelRequest {
+            let request = LevelRequest { host: crate::host::test_host(),
                 tags_root: tags,
                 kit_root: None,
                 game: GameId::Halo3,
@@ -5923,7 +5925,7 @@ mod tests_halo3_compose {
             blam_tags::test_kits::skip_missing("BLAM_TEST_H3EK", &file);
             return;
         }
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo3,

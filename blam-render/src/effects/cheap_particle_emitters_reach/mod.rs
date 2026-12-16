@@ -278,14 +278,15 @@ impl ReachLevelCheap {
     /// its own, run to `time`; none when none does.
     /// `intensity_of` gives object `index`'s effect lightprobe intensity
     /// (`ProbeParticleLight::intensity` of its sample), none for 1.
-    pub fn attach(objects: &Halo3LevelObjects, source: &TagSource, scene: &mut Scene, stops: f32, time: f32, intensity_of: &dyn Fn(usize) -> Option<f32>) -> Option<Self> {
-        let hosts = object_hosts(objects, &crate::host::loader(source), intensity_of);
-        Self::attach_hosts(objects, hosts, source, scene, stops, time, CheapExposure::Reach)
+    pub fn attach(host: &crate::host::Host, objects: &Halo3LevelObjects, source: &TagSource, scene: &mut Scene, stops: f32, time: f32, intensity_of: &dyn Fn(usize) -> Option<f32>) -> Option<Self> {
+        let hosts = object_hosts(objects, &crate::host::loader(host, source), intensity_of);
+        Self::attach_hosts(host, objects, hosts, source, scene, stops, time, CheapExposure::Reach)
     }
 
     /// [`Self::attach`] for any `hosts`, drawn at `exposure`.
-    pub fn attach_hosts(objects: &Halo3LevelObjects, hosts: Vec<CheapHost>, source: &TagSource, scene: &mut Scene, stops: f32, time: f32, exposure: CheapExposure) -> Option<Self> {
-        let reader = crate::host::loader(source);
+    #[allow(clippy::too_many_arguments, reason = "the renderer's host beside the cheap hosts and the level's draw inputs")]
+    pub fn attach_hosts(host: &crate::host::Host, objects: &Halo3LevelObjects, hosts: Vec<CheapHost>, source: &TagSource, scene: &mut Scene, stops: f32, time: f32, exposure: CheapExposure) -> Option<Self> {
+        let reader = crate::host::loader(host, source);
         let mut held = Vec::new();
         let mut kept = Vec::new();
         let mut render: Option<(CheapRenderTexture, usize)> = None;

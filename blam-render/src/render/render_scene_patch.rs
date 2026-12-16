@@ -225,7 +225,7 @@ impl ObjectBuilder for CeAdapter<'_> {
         let lighting = self.lighting.get_or_insert_with(|| CeObjectLighting::new(level, &self.provider));
         let light = lighting.sample(level, assembly, &self.provider, request.placement, request.object);
         // A fresh builder: the object built alone, as the level build builds it.
-        let mut builder = CeObjectBuilder::in_kit(&self.tag_source, self.loaded.source.kit_root.clone());
+        let mut builder = CeObjectBuilder::in_kit(&self.loaded.source.host, &self.tag_source, self.loaded.source.kit_root.clone());
         builder.fog = Some(std::sync::Arc::clone(&ce.view));
         let mut caches = CeObjectCaches::default();
         let mut scratch = Scene::default();
@@ -432,13 +432,13 @@ impl ObjectBuilder for H3Adapter<'_> {
             return Err("it hangs from a sky".to_owned());
         }
         let mut notes = Vec::new();
-        halo3_dead_rest_poses(&self.tag_source, self.loaded.source.game, &scenario, &mut single.objects, &mut notes);
-        let animations = halo3_device_poses(&self.tag_source, &self.provider, &mut single.objects, &mut notes);
+        halo3_dead_rest_poses(&self.loaded.source.host, &self.tag_source, self.loaded.source.game, &scenario, &mut single.objects, &mut notes);
+        let animations = halo3_device_poses(&self.loaded.source.host, &self.tag_source, &self.provider, &mut single.objects, &mut notes);
         let mut table = rig.objects.clone();
         single.splice_into(&mut table);
         let slots = single.instance_slots(&rig.objects);
-        let mut shaders = Halo3Shaders::new(&self.tag_source);
-        let mut meshes = Halo3ObjectMeshes::new(&self.tag_source, &mut shaders, DepthConvention::Direct, Some(std::sync::Arc::from(table.lights.clone())))
+        let mut shaders = Halo3Shaders::new(&self.loaded.source.host, &self.tag_source);
+        let mut meshes = Halo3ObjectMeshes::new(&self.loaded.source.host, &self.tag_source, &mut shaders, DepthConvention::Direct, Some(std::sync::Arc::from(table.lights.clone())))
             .with_objects(Halo3LevelObjectState::of_animated(&table, &animations))
             .with_level(std::sync::Arc::clone(&part.state));
         let mut scratch = Scene::default();

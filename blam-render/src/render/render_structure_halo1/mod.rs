@@ -804,8 +804,8 @@ pub struct CeStructureBuilder {
 impl CeStructureBuilder {
     /// A builder reading `source`'s tags and its kit's shader source; `None`
     /// for a source with no kit root (a packed map).
-    pub fn new(source: &TagSource) -> Option<Self> {
-        Self::with_reader(crate::host::loader(source))
+    pub fn new(host: &crate::host::Host, source: &TagSource) -> Option<Self> {
+        Self::with_reader(crate::host::loader(host, source))
     }
 
     /// [`Self::new`] over `reader`, whose kit root

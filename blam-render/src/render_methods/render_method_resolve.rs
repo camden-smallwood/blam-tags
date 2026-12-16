@@ -91,7 +91,7 @@ pub fn shadow_passes() -> Vec<(Dx9Layer, Dx9DrawPass)> {
 
 fn resolve_one_material(reader: &TagLoader, material: &RenderModelMaterial, caches: &mut ResolveCaches) -> ResolvedMaterial {
     let source = reader.source().clone();
-    match describe_material(crate::host::host(), reader, &source, material, &mut caches.description) {
+    match describe_material(&**reader.host(), reader, &source, material, &mut caches.description) {
         MaterialDescription::Failed(textures) => (*textures).into(),
         MaterialDescription::Own { shader, group, kind } => resolve_own_shader(reader, &shader, group, kind, material, caches),
         MaterialDescription::RenderMethod { shader, mut description } => {

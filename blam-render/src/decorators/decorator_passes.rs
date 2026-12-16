@@ -79,7 +79,7 @@ fn game_material(
     } else {
         let sources = caches
             .gen3_sources
-            .get_or_insert_with(|| Gen3Sources::new(reader.source()));
+            .get_or_insert_with(|| Gen3Sources::new(crate::host::RenderLoader::host(reader), reader.source()));
         (
             sources.decorator_pass(shader.source_file())?,
             sources.dialect().into(),

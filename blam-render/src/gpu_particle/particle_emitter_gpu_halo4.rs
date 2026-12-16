@@ -1510,7 +1510,7 @@ mod tests {
             facing: [facing.yaw, facing.pitch, facing.roll],
             tag: TagRef { group: "effect".to_owned(), path: "levels\\firefight\\ff92_valhalla\\fx\\waterfall\\main_falls".to_owned() },
         };
-        let set = FlagEffectReader::new(&source, &definitions, GameId::Halo4).set(&flag, 0).expect("main_falls reads");
+        let set = FlagEffectReader::new(&crate::host::test_host(), &source, &definitions, GameId::Halo4).set(&flag, 0).expect("main_falls reads");
         let system = (0..set.len()).find(|&k| set.own_material(k)).expect("an own-material system");
         let systems = set.len();
         let set_feed = Arc::new(SetFeed::new(set));
@@ -1881,7 +1881,7 @@ mod tests {
             eprintln!("halo4_particle_passes_translate_and_validate: kit skipped (no Halo 4 kit)");
             return;
         };
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         let mut failures = Vec::new();
         let mut passes = 0;
         for name in ["particle_base", "particle_base_alpha_map", "particle_palettized", "particle_palettized_alpha_map", "particle_multiply_mask"] {

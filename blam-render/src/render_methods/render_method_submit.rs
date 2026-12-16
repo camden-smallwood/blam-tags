@@ -3854,7 +3854,7 @@ mod reach_lod_bias_tests {
     #[test]
     fn reach_textures_take_mode_10_unless_the_shader_sharpens_them() {
         let Some(source) = blam_sim::tag_files::test_kits::kit_source(blam_tags::game::GameId::HaloReach) else { return };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let path = "objects\\cinematics\\headset\\shaders\\headset";
         let tag = reader.load(path, "shader", *b"rmsh").expect("the headset shader reads");
         let method = RenderMethod::from_tag(&tag).expect("a render method");

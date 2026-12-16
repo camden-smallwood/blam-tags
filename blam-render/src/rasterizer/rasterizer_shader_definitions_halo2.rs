@@ -291,7 +291,7 @@ mod tests {
             eprintln!("kit_decorator_stages_link_translated: kit skipped (no Halo 2 kit)");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let mut linked = 0;
         for slot in [DecoratorSlot::World, DecoratorSlot::Rigid, DecoratorSlot::ScreenFacing, DecoratorSlot::AxisRotating] {
             let path = "rasterizer\\vertex_shaders_dx9\\decorator";

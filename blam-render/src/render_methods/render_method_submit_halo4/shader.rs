@@ -32,7 +32,7 @@ pub(crate) fn read_shader(reader: &blam_sim::tag_files::tag_loader::TagLoader, p
         .map_err(|error| error.to_string())?;
     Ok(H4Shader {
         shader: MaterialShader::from_tag(&tag),
-        program: LazyProgram { source: reader.source().clone(), path: path.to_owned(), parsed: std::sync::OnceLock::new() },
+        program: LazyProgram { host: reader.host().clone(), source: reader.source().clone(), path: path.to_owned(), parsed: std::sync::OnceLock::new() },
         passes: HashMap::new(),
     })
 }
@@ -40,6 +40,7 @@ pub(crate) fn read_shader(reader: &blam_sim::tag_files::tag_loader::TagLoader, p
 /// A `material_shader`'s effect, parsed with Halo 4's defines the first
 /// time it is asked for ([`blam_shade::shader_compiler::material_shader_halo4::h4_parsed`]: once a load).
 pub struct LazyProgram {
+    host: crate::host::Host,
     source: blam_tags::tag_file_backends::TagSource,
     path: String,
     parsed: std::sync::OnceLock<Result<Arc<Program>, String>>,
@@ -48,7 +49,7 @@ pub struct LazyProgram {
 impl LazyProgram {
     /// The parsed effect.
     pub(crate) fn get(&self) -> Result<Arc<Program>, String> {
-        self.parsed.get_or_init(|| blam_shade::shader_compiler::material_shader_halo4::h4_parsed(&crate::host::LoaderSources(crate::host::loader(&self.source)), &self.path)).clone()
+        self.parsed.get_or_init(|| blam_shade::shader_compiler::material_shader_halo4::h4_parsed(&crate::host::LoaderSources(crate::host::loader(&self.host, &self.source)), &self.path)).clone()
     }
 
     /// `make`'s translation from this effect, kept on disk between runs

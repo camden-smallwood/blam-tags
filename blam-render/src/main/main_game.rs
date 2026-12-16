@@ -43,6 +43,8 @@ pub struct LevelRequest {
     pub document: Option<TagFile>,
     /// `None`: Sapien's initial selection.
     pub selection: Option<BspSelection>,
+    /// The host the level is read and drawn for.
+    pub host: crate::host::Host,
 }
 
 /// A loaded level and its scene.
@@ -156,22 +158,22 @@ pub fn load_level_cancellable(request: LevelRequest, creation: &CreationOptions,
     load_level_through(request, creation, cancel, provider, true)
 }
 
-/// Halo 4's level dress reads through the installed host ([`crate::host::host`]):
-/// the level's tags as its loose kit's, a loader with Game Shaders, a bitmap
-/// read as the host's export reads it.
-struct InstalledH4Host;
+/// Halo 4's level dress reads through the level's host: the level's tags as
+/// its loose kit's, a loader with Game Shaders, a bitmap read as the host's
+/// export reads it.
+struct LevelH4Host(crate::host::Host);
 
-impl crate::render::views::render_player_view_halo4::H4LevelHost for InstalledH4Host {
+impl crate::render::views::render_player_view_halo4::H4LevelHost for LevelH4Host {
     fn level_tags(&self, source: &LevelSource) -> BackendTags {
-        crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root)
+        source.tags()
     }
 
     fn loader(&self, source: &blam_tags::tag_file_backends::TagSource) -> blam_sim::tag_files::tag_loader::TagLoader {
-        crate::host::loader(source)
+        crate::host::loader(&self.0, source)
     }
 
     fn bitmap_loads(&self, source: &blam_tags::tag_file_backends::TagSource, path: &str) -> bool {
-        crate::host::host().read_tag(source, path, "bitmap", *b"bitm").is_ok()
+        self.0.read_tag(source, path, "bitmap", *b"bitm").is_ok()
     }
 }
 
@@ -181,7 +183,7 @@ pub fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, ca
     };
     stopped()?;
     let started = Instant::now();
-    let LevelRequest { tags_root, kit_root, game, definitions_root, scenario, document, selection } = request;
+    let LevelRequest { tags_root, kit_root, game, definitions_root, scenario, document, selection, host } = request;
     if let Some(document) = document {
         provider = provider.with_document("scenario", &scenario, document);
     }
@@ -212,7 +214,7 @@ pub fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, ca
     // The game frame's assembly (every builder: object lighting, decals,
     // decorators), materials and layers are read and translated here, on
     // the worker.
-    let source = LevelSource { tags_root, game, definitions_root, kit_root };
+    let source = LevelSource { tags_root, game, definitions_root, kit_root, host: host.clone() };
     let (assembly, mut scene, odst) = if level.scenario.game == GameId::Halo3Odst {
         // ODST (O-E): ODST's assembly over what the scenario places.
         let warnings = Vec::new();
@@ -229,7 +231,7 @@ pub fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, ca
         timings.step("scene build and dressing");
         (None, scene, None)
     } else if matches!(level.scenario.game, GameId::Halo4 | GameId::Halo2Amp) {
-        let scene = crate::render::views::render_player_view_halo4::build_halo4_level_scene(&level, &source, &InstalledH4Host);
+        let scene = crate::render::views::render_player_view_halo4::build_halo4_level_scene(&level, &source, &LevelH4Host(host));
         timings.step("scene build and dressing");
         (None, scene, None)
     } else if level.scenario.game == GameId::Halo2 {

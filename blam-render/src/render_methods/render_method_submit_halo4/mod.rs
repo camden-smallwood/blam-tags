@@ -1366,12 +1366,12 @@ mod tests {
             eprintln!("no Halo 4 kit, skipped");
             return;
         };
-        let reader = crate::host::loader_for(&source, true);
+        let reader = crate::host::loader_for(&crate::host::test_host(), &source, true);
         let mut caches = crate::host::resolve_caches(&source);
-        let mut shaders = H4Shaders::new(&source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         let mut build = |path: &str| -> H4Material {
             let wanted = RenderModelMaterial { shader_path: path.to_owned(), shader_group: u32::from_be_bytes(*b"mat "), ..Default::default() };
-            let resolved = crate::host::host().resolve_model_textures(&reader, &mut caches, &[wanted]).remove(0);
+            let resolved = crate::host::test_host().resolve_model_textures(&reader, &mut caches, &[wanted]).remove(0);
             let gen3 = resolved.gen3.unwrap_or_else(|| panic!("{path}: {:?}", resolved.description.error));
             let tag = reader.load(path, "material", *b"mat ").expect("the material reads");
             let shader = blam_tags::material::Material::from_tag(&tag).shader;

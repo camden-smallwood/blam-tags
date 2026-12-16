@@ -102,7 +102,7 @@ mod tests {
             eprintln!("screen_effects_add_their_stops: kit skipped (no Halo 3 kit)");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let scenario = reader.load("levels\\dlc\\descent\\descent", "scenario", *b"scnr").expect("descent");
         let global = blam_sim::effects::screen_effect::read_global_screen_effect(&reader, scenario.root()).expect("descent's global screen effect");
         assert!((global.stops() - 0.15).abs() < 1e-5, "descent's boost: {}", global.stops());

@@ -335,7 +335,7 @@ pub struct H4StipplePass {
 impl H4StipplePass {
     /// The four passes (one translation, four states).
     pub fn all(shaders: &mut H4Shaders, source: &TagSource) -> Result<Vec<Self>, String> {
-        let reader = crate::host::loader(source);
+        let reader = crate::host::loader(shaders.host(), source);
         let vertex_path = h4_explicit_path(&reader, 45, ExplicitStage::Vertex)?;
         let pixel_path = h4_explicit_path(&reader, 45, ExplicitStage::Pixel)?;
         let (stages, vertex, fragment, interface) = translated_pass(shaders, &vertex_path, &pixel_path, "_default", ("screen", "screen"), &[], &|_| 0, "halo4 stencil stipple")?;
@@ -839,7 +839,7 @@ pub struct H4SinglePassComposite {
 
 impl H4SinglePassComposite {
     pub fn new(shaders: &mut H4Shaders, source: &TagSource) -> Result<Self, String> {
-        let reader = crate::host::loader(source);
+        let reader = crate::host::loader(shaders.host(), source);
         let vertex_path = h4_explicit_path(&reader, SINGLE_PASS_APPLY_EXPLICIT, ExplicitStage::Vertex)?;
         let pixel_path = h4_explicit_path(&reader, SINGLE_PASS_APPLY_EXPLICIT, ExplicitStage::Pixel)?;
         let (stages, vertex, fragment, interface) = translated_pass(shaders, &vertex_path, &pixel_path, "_default", ("screen", "screen"), &[], &|_| 0, "halo4 single-pass composite")?;
@@ -941,7 +941,7 @@ fn set_draw(p: &BackendTags, source: &TagSource, shaders: &mut H4Shaders, set: O
         geometries[k + 1] = lod.as_ref().and_then(|r| p.read_tag(&r.group, &r.path).ok()).and_then(|t| extract_decorator_subparts(&t));
     }
     let index = *DECORATOR_EXPLICIT.get(usize::from(definition.render_shader)).ok_or_else(|| format!("render shader {} is no Halo 4 option", definition.render_shader))?;
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(shaders.host(), source);
     let vertex_path = h4_explicit_path(&reader, index, ExplicitStage::Vertex)?;
     let pixel_path = h4_explicit_path(&reader, index, ExplicitStage::Pixel)?;
     let (stages, vertex, fragment, interface) =

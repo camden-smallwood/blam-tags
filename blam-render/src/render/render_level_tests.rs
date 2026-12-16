@@ -118,7 +118,7 @@ mod level_time {
             return;
         }
         let Some(gpu) = crate::harness::device::gpu_for("riverworld_water_moves_with_the_level_clock") else { return };
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo3,
@@ -195,7 +195,7 @@ mod level_time {
         let Some(gpu) = crate::harness::device::gpu_for("sanctuary_wet_rocks_do_not_flicker_on_their_second_uv") else { return };
         let load = |zero: bool| {
             second_uv_control::set_zero(zero);
-            let loaded = load_level(LevelRequest {
+            let loaded = load_level(LevelRequest { host: crate::host::test_host(),
                 tags_root: tags.clone(),
                 kit_root: None,
                 game: GameId::Halo2Amp,
@@ -377,7 +377,7 @@ mod glass_floor {
             blam_tags::test_kits::skip_missing("BLAM_TEST_H3EK", &file);
             return;
         }
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo3,
@@ -476,7 +476,7 @@ mod glass_floor {
             blam_tags::test_kits::skip_missing("BLAM_TEST_H3EK", &file);
             return;
         }
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo3,
@@ -600,7 +600,7 @@ mod sky_transparents {
             blam_tags::test_kits::skip_missing("BLAM_TEST_H3EK", &file);
             return;
         }
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo3,
@@ -696,7 +696,7 @@ mod zz_docks_probe {
             eprintln!("skipping: set BLAM_TEST_H3EK to a Halo 3 kit's tags folder");
             return;
         }
-        let request = LevelRequest { tags_root: tags, kit_root: None, game: GameId::Halo3, definitions_root: blam_tags::test_kits::definitions_root(), scenario, document: None, selection: None };
+        let request = LevelRequest { host: crate::host::test_host(), tags_root: tags, kit_root: None, game: GameId::Halo3, definitions_root: blam_tags::test_kits::definitions_root(), scenario, document: None, selection: None };
         let loaded = load_level(request).expect("the level loads");
         let scene = &loaded.scene.scene;
         let cam: Vec<f32> = std::env::var("ZZ_CAM").unwrap_or("-20.74,-1.00,0.10,0.6,0.1".into()).split(',').map(|s| s.parse().unwrap()).collect();
@@ -789,7 +789,7 @@ mod auto_exposure {
             return;
         }
         let Some(gpu) = crate::harness::device::gpu_for("construct_settles_at_the_games_fixed_point") else { return };
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo3,
@@ -885,7 +885,7 @@ mod bsp_switch {
         let targets = SceneTargets::new(gpu, SIZE);
         let mut caches = ResourceCaches::new(gpu, Budget::default());
         for bsp in [0u8, 1, 0, 1, 0] {
-            let request = LevelRequest {
+            let request = LevelRequest { host: crate::host::test_host(),
                 tags_root: super::kit_tags(GameId::Halo2),
                 kit_root: None,
                 game: GameId::Halo2,
@@ -955,7 +955,7 @@ mod halo2_object_location {
             blam_tags::test_kits::skip_missing("BLAM_TEST_H2EK", &file);
             return;
         }
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo2,
@@ -1044,7 +1044,7 @@ mod live_post {
             return;
         }
         let Some(gpu) = crate::harness::device::gpu_for("a_turning_live_view_asks_for_no_new_pipelines_as_its_exposure_moves") else { return };
-        let loaded = load_level(LevelRequest {
+        let loaded = load_level(LevelRequest { host: crate::host::test_host(),
             tags_root: root,
             kit_root: None,
             game: GameId::Halo3,
@@ -1164,7 +1164,7 @@ mod lod_bias_walk {
             return None;
         }
         device::gpu_for(test)?;
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game,
@@ -1332,7 +1332,7 @@ mod frame_perf {
     const QUERIES: u32 = 1024;
 
     fn load(game: GameId, scenario: &str, selection: Option<blam_sim::scenario::scenario_zone_sets::BspSelection>) -> std::sync::Arc<LoadedLevel> {
-        load_level(LevelRequest {
+        load_level(LevelRequest { host: crate::host::test_host(),
             tags_root: super::kit_tags(game),
             kit_root: None,
             game,

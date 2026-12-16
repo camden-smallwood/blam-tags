@@ -375,7 +375,7 @@ mod tests {
         let volumes = reach_water_volumes_load(&provider, &level);
         assert_eq!(volumes.instances.len(), 219, "the design's water instances; warnings {:?}", volumes.warnings);
         assert!(water_volumes_load(&provider, &level).instances.is_empty(), "control: Halo 3's reader finds no Reach water");
-        let mut loader = EffectSceneryLoader::new(&source, GameId::HaloReach);
+        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloReach);
         let mut notes = Vec::new();
         let ripples = reach_ripples_load(&mut loader, &level, &provider, &volumes, &mut notes).unwrap_or_else(|| panic!("the pipe's part over the water; notes {notes:?}"));
         assert_eq!(ripples.sources.len(), 1, "{notes:?}");
@@ -409,7 +409,7 @@ mod tests {
         use blam_tags::game::GameId;
         let Some(root) = kit_root(GameId::HaloReach) else { return };
         let source = kit_source_at(&root, GameId::HaloReach);
-        let mut shaders = ReachShaders::new(&source);
+        let mut shaders = ReachShaders::new(&crate::host::test_host(), &source);
         let frame = Arc::new(WaterFrame::new(WaterSetup::default()));
         let passes = ReachRipplePasses::build(&mut shaders, &frame, TargetRef::Frame(0), None);
         assert!(passes.notes.is_empty(), "{:?}", passes.notes);

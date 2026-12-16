@@ -58,13 +58,14 @@ pub struct ReachLevelShields {
 /// part's age and point, an instance at the object's placement. `entry` is
 /// the stage entry the shields answer (the transparents').
 pub fn place_level_shields(
+    host: &crate::host::Host,
     scene: &mut Scene,
     objects: &Halo3LevelObjects,
     builder: &mut ReachObjectMeshes<'_>,
     source: &TagSource,
     entry: crate::render_methods::render_method_submit::EntryName,
 ) -> ReachLevelShields {
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(host, source);
     let stops = Arc::new(AtomicU32::new(0.0f32.to_bits()));
     let first = scene.instances.len() as u32;
     let mut out = ReachLevelShields { materials: Vec::new(), stops: Arc::clone(&stops), instances: first..first, shaders: Vec::new(), notes: Vec::new() };
@@ -241,10 +242,10 @@ pub mod tests {
         let Some((objects, source, added)) = kit_objects_placing(blam_tags::game::GameId::HaloReach, "levels\\multi\\35_island\\35_island", &[(ObjectType::Equipment, "equipment", bubble)]) else { return };
         assert_eq!(added.len(), 1, "the placed bubble is created");
         let place = |objects: &Halo3LevelObjects| {
-            let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&source);
+            let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&crate::host::test_host(), &source);
             let mut scene = Scene::default();
-            let mut builder = ReachObjectMeshes::new(&source, &mut shaders, DepthConvention::Direct);
-            let shields = place_level_shields(&mut scene, objects, &mut builder, &source, crate::render::views::render_player_view_reach::TRANSPARENT);
+            let mut builder = ReachObjectMeshes::new(&crate::host::test_host(), &source, &mut shaders, DepthConvention::Direct);
+            let shields = place_level_shields(&crate::host::test_host(), &mut scene, objects, &mut builder, &source, crate::render::views::render_player_view_reach::TRANSPARENT);
             (scene, shields)
         };
         let (scene, shields) = place(&objects);
@@ -282,7 +283,7 @@ pub mod tests {
         let holograms = |o: &crate::render::render_objects::Halo3LevelObjects| (0..o.objects.len()).filter(|&i| o.definition_of(i).is_some_and(|d| d.tag.path.ends_with("m52_club_hologram"))).count();
         assert_eq!(holograms(&at_load), 0, "control: the hologram is not created at load");
         assert!(holograms(&objects) > 0, "the option creates the scripted hologram");
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let mut found = Vec::new();
         for index in 0..objects.objects.len() {
             let Some(definition) = objects.definition_of(index) else { continue };
@@ -302,10 +303,10 @@ pub mod tests {
             let away = (0..3).map(|k| (part.point[k] - origin[k]).powi(2)).sum::<f32>().sqrt();
             assert!(away <= object.sphere.radius.max(1.0), "at its root: {away} from the origin");
         }
-        let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&source);
+        let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&crate::host::test_host(), &source);
         let mut scene = Scene::default();
-        let mut builder = ReachObjectMeshes::new(&source, &mut shaders, DepthConvention::Direct);
-        let shields = place_level_shields(&mut scene, &objects, &mut builder, &source, crate::render::views::render_player_view_reach::TRANSPARENT);
+        let mut builder = ReachObjectMeshes::new(&crate::host::test_host(), &source, &mut shaders, DepthConvention::Direct);
+        let shields = place_level_shields(&crate::host::test_host(), &mut scene, &objects, &mut builder, &source, crate::render::views::render_player_view_reach::TRANSPARENT);
         eprintln!("NOTE m52 shields: {:?}", shields.notes);
         // The effects' shields come first; any object's own (render
         // always) after them.
@@ -340,7 +341,7 @@ pub mod tests {
             eprintln!("a_render_always_shield_shows_on_its_object_at_rest: kit skipped (no Reach kit)");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let bubble = reader.load("objects\\equipment\\drop_shield\\drop_shield_shield\\drop_shield_shield", "equipment", *b"eqip").expect("the drop shield's bubble");
         let (shield, path) = always_shield(&reader, &bubble).expect("the bubble's shield renders always");
         assert_eq!(path, "fx\\shield_impacts\\drop_shield");
@@ -365,7 +366,7 @@ pub mod tests {
             eprintln!("the_kits_spawn_camo_follows_the_events_age: kit skipped (no Reach kit)");
             return;
         };
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let bipeds = CamoEffect::read(&reader, "fx\\fx_library\\object_spawn\\object_spawn_bipeds").expect("the bipeds' camo");
         let weapons = CamoEffect::read(&reader, "fx\\fx_library\\object_spawn\\object_spawn_weapons").expect("the weapons' camo");
         assert!(bipeds.children && !weapons.children, "Flags 1 and 0");

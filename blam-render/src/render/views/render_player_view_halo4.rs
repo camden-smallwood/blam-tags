@@ -1392,7 +1392,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
     let tag_source = source.tag_source();
     let reader = host.loader(&tag_source);
     let mut caches = resolve_caches(&tag_source);
-    let mut shaders = H4Shaders::new(&tag_source);
+    let mut shaders = H4Shaders::new(&source.host, &tag_source);
     let mut notes = Vec::new();
     let mut stats = Halo4ComposeStats::default();
 
@@ -1716,7 +1716,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         // Devices at their position (built into their meshes), and the gear
         // machines turning on the clock (`halo3::device_animation`).
         let device_animations: crate::render::render_objects::DeviceAnimations =
-            crate::render::render_objects::halo3_device_poses(&tag_source, &provider, &mut objects, &mut notes).into();
+            crate::render::render_objects::halo3_device_poses(&source.host, &tag_source, &provider, &mut objects, &mut notes).into();
         let (attached, turning, attached_counts) = blam_sim::objects::object_lights_halo4::h4_attached_lights(&objects, &reader, &device_animations);
         turning_lights = turning;
         notes.push(format!("attached lights: {}", attached_counts.summary()));
@@ -1750,7 +1750,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
             // `origins` one per instance (every later `name_layer` names a
             // range only from where `origins` stands).
             let (cheap_instance, cheap_mesh) = (scene.scene.instances.len() as u32, scene.scene.meshes.len() as u32);
-            effect_cheap = ReachLevelCheap::attach_hosts(&objects, hosts, &tag_source, &mut scene.scene, lighting.exposure.stops(), blam_sim::game::game_time::STILL_TIME, exposure).map(|cheap| {
+            effect_cheap = ReachLevelCheap::attach_hosts(&source.host, &objects, hosts, &tag_source, &mut scene.scene, lighting.exposure.stops(), blam_sim::game::game_time::STILL_TIME, exposure).map(|cheap| {
                 notes.extend(cheap.notes.iter().cloned());
                 Arc::new(cheap)
             });
@@ -1759,7 +1759,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         let mut lights = level_object_lights(&objects, &assembly.object_lights);
         let sky_light = lights.len() as u32;
         lights.push(H4PassLight::sky());
-        let mut builder = H4ObjectMeshes::new(&tag_source, &mut shaders);
+        let mut builder = H4ObjectMeshes::new(&source.host, &tag_source, &mut shaders);
         builder.spotlight = !spots.is_empty();
         let layer = 1u16;
         let first_mesh = scene.scene.meshes.len() as u32;
@@ -1773,6 +1773,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         // cloth's own preview, `h4_vertex_extra`, by the run's preview
         // indices), the node indices 64 bytes in.
         scene.cloth = crate::objects::cloth::LevelCloth::of_placed(
+            &source.host,
             &tag_source,
             level.scenario.game,
             &placed.cloth,

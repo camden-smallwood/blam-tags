@@ -460,7 +460,7 @@ impl ReachStructureBuilder {
     /// `shaders` translate.
     pub fn finish(mut self, shaders: &mut ReachShaders, bindings: &[BspBindings], sky_lights: &[(u8, u32)]) -> (Vec<StructureMaterial>, StructureBuildStats) {
         let requests = std::mem::take(&mut self.requests);
-        let reader = crate::host::loader_for(&self.source, true);
+        let reader = crate::host::loader_for(shaders.host(), &self.source, true);
         let mut caches = crate::host::resolve_caches(&self.source);
         let mut methods: HashMap<String, Option<Arc<Method>>> = HashMap::new();
         let mut level_bindings: HashMap<(u8, ReachPartLighting), Arc<ReachLevelBindings>> = HashMap::new();
@@ -578,13 +578,13 @@ impl ReachStructureBuilder {
                 }
             }
         }
-        crate::rasterizer::rasterizer_shader_definitions_gen3::prewarm_passes(&self.source, &passes);
+        crate::rasterizer::rasterizer_shader_definitions_gen3::prewarm_passes(shaders.host(), &self.source, &passes);
     }
 
     fn method(&self, reader: &TagLoader, caches: &mut crate::rasterizer::rasterizer_shader_definitions::ResolveCaches, reference: &TagRef) -> Result<Method, String> {
         let group = self.names.group_tag_for(&reference.group).ok_or_else(|| format!("{}: unknown group {}", reference.path, reference.group))?;
         let preview = RenderModelMaterial { shader_path: reference.path.clone(), shader_group: group, ..Default::default() };
-        let resolved = crate::host::host().resolve_model_textures(reader, caches, std::slice::from_ref(&preview));
+        let resolved = crate::host::RenderLoader::host(reader).resolve_model_textures(reader, caches, std::slice::from_ref(&preview));
         let gen3 = resolved.first().and_then(|r| r.gen3.clone()).ok_or_else(|| format!("{}: no gen3 material", reference.path))?;
         let method = blam_sim::tag_files::tag_loader::reach_read_method(reader, &reference.path, &reference.group, group)?;
         let dynamic = blam_sim::tag_files::tag_loader::reach_dynamic_cubemaps(reader, &method);
@@ -738,7 +738,7 @@ mod tests {
         use blam_tags::game::GameId;
         let Some(root) = kit_root(GameId::HaloReach) else { return };
         let source = kit_source_at(&root, GameId::HaloReach);
-        let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&source);
+        let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&crate::host::test_host(), &source);
         let mut builder = ReachStructureBuilder::new(&source, &blam_tags::test_kits::definitions_root());
         let rocks = TagRef { group: "shader_terrain".to_owned(), path: "levels\\multi\\forge_halo\\shaders\\forge_halo_rocks".to_owned() };
         let per_vertex = builder.request(0, 0, Some(&rocks), ReachPartLighting::PerVertex { block: 0 }, Halo3Vertex::Rigid, false, [1.0; 4]);
@@ -754,7 +754,7 @@ mod tests {
         let lut = material.parameter_texture("UserParameterTexture_g_direction_lut").expect("the LUT is a parameter texture");
         let blam_sim::bitmaps::bitmap_images::Image::Flat(image) = &*lut.image else { panic!("a flat LUT") };
         assert_eq!((image.width, image.height), (92, 1));
-        let tag = crate::host::loader(&source).load("rasterizer\\direction_lut_1002", "bitmap", *b"bitm").unwrap();
+        let tag = crate::host::loader(&crate::host::test_host(), &source).load("rasterizer\\direction_lut_1002", "bitmap", *b"bitm").unwrap();
         let expected = blam_sim::scenario::scenario_lightmap_reach::direction_lut_read(&tag).unwrap()[16];
         // The decode biases each signed word's high byte by 128.
         let channel = |c: usize| (f32::from(image.rgba[16 * 4 + c]) - 128.0) / 127.0;
@@ -801,7 +801,7 @@ mod tests {
         use blam_shade::interface::{TextureOrigin, texture_binding_name};
         let root = kit_root(GameId::HaloReach)?;
         let source = kit_source_at(&root, GameId::HaloReach);
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let Ok(scenario) = reader.load(level, "scenario", *b"scnr") else {
             eprintln!("kit skipped: no {level}.scenario");
             return None;
@@ -840,7 +840,7 @@ mod tests {
         }
         unique(&mut objects);
 
-        let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&source);
+        let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&crate::host::test_host(), &source);
         let mut materials: Vec<(String, Arc<crate::render_methods::render_method_submit_reach::ReachMaterial>, Arc<blam_tags::render_method::RenderMethod>)> = Vec::new();
         let mut builder = ReachStructureBuilder::new(&source, &blam_tags::test_kits::definitions_root()).with_dynamic_lights(true);
         let lightings = [ReachPartLighting::PerVertex { block: 0 }, ReachPartLighting::PerPixel, ReachPartLighting::Probe, ReachPartLighting::Default];
@@ -867,7 +867,7 @@ mod tests {
         let mut caches = crate::host::resolve_caches(&source);
         for (group, extension, path) in &objects {
             let preview = blam_sim::models::models::RenderModelMaterial { shader_path: path.clone(), shader_group: *group, ..Default::default() };
-            let resolved = crate::host::host().resolve_model_textures(&reader, &mut caches, std::slice::from_ref(&preview));
+            let resolved = crate::host::test_host().resolve_model_textures(&reader, &mut caches, std::slice::from_ref(&preview));
             let Some(gen3) = resolved.first().and_then(|r| r.gen3.clone()) else { continue };
             let Ok(read) = blam_sim::tag_files::tag_loader::reach_read_method(&reader, path, extension, *group) else { continue };
             let Ok(made) = crate::render_methods::render_method_submit_reach::ReachMaterial::new(&mut shaders, &read, gen3, blam_sim::render::render_view::DepthConvention::Direct, false) else { continue };
@@ -945,14 +945,14 @@ mod tests {
         use blam_tags::game::GameId;
         let Some(root) = kit_root(GameId::HaloReach) else { return };
         let source = kit_source_at(&root, GameId::HaloReach);
-        let reader = crate::host::loader(&source);
-        let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&crate::host::test_host(), &source);
         let mut caches = crate::host::resolve_caches(&source);
         let mut build = |path: &str, group: &[u8; 4]| {
             let group = u32::from_be_bytes(*group);
             let extension = blam_tags::paths::group_tag_to_extension(group).expect("a render method group");
             let preview = blam_sim::models::models::RenderModelMaterial { shader_path: path.to_owned(), shader_group: group, ..Default::default() };
-            let resolved = crate::host::host().resolve_model_textures(&reader, &mut caches, std::slice::from_ref(&preview));
+            let resolved = crate::host::test_host().resolve_model_textures(&reader, &mut caches, std::slice::from_ref(&preview));
             let gen3 = resolved.first().and_then(|r| r.gen3.clone()).unwrap_or_else(|| panic!("{path}: no gen3 material"));
             let method = blam_sim::tag_files::tag_loader::reach_read_method(&reader, path, extension, group).unwrap();
             crate::render_methods::render_method_submit_reach::ReachMaterial::new(&mut shaders, &method, gen3, blam_sim::render::render_view::DepthConvention::Direct, false).unwrap()

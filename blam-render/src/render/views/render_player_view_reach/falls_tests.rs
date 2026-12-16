@@ -20,7 +20,7 @@ mod tests {
     fn forge_halo() -> Option<std::sync::Arc<LoadedLevel>> {
         std::env::var("BLAM_TEST_HREK").ok()?;
         let game = GameId::HaloReach;
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: blam_tags::test_kits::game_kit_tags(game).unwrap_or_default(),
             kit_root: None,
             game,

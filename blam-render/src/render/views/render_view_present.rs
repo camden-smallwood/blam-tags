@@ -378,7 +378,7 @@ mod pop_in_tests {
     }
 
     fn load(game: GameId, scenario: &str, selection: Option<blam_sim::scenario::scenario_zone_sets::BspSelection>) -> Arc<LoadedLevel> {
-        load_level(LevelRequest {
+        load_level(LevelRequest { host: crate::host::test_host(),
             tags_root: crate::render::render::level_tests::kit_tags(game),
             kit_root: None,
             game,

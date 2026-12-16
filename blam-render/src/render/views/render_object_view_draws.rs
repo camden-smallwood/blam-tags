@@ -259,12 +259,13 @@ pub type ObjectDraws = (Vec<Arc<dyn ObjectDraw>>, Vec<String>);
 /// 4) draw plainly. `previous` are the draws built before for the same
 /// view, whose simulations a Halo CE scene carries on.
 pub fn build_object_draws(
+    host: &crate::host::Host,
     source: Option<&TagSource>,
     frame: &ModelGpuFrame,
     previous: &[Arc<dyn ObjectDraw>],
 ) -> Result<ObjectDraws, String> {
     let mut notes = Vec::new();
-    let game = match game_draw(source, frame, previous) {
+    let game = match game_draw(host, source, frame, previous) {
         Some(Ok(draw)) if draw.scene().meshes.first().is_some_and(|mesh| !mesh.desc.parts.is_empty()) => Some(draw),
         Some(Ok(draw)) => {
             notes.extend(draw.notes().iter().cloned());
@@ -303,7 +304,7 @@ pub fn build_object_draws(
 
 /// The game's object frame for `frame`, or `None` where the GL preview would
 /// not draw the game's passes (or the game needs the kit and there is none).
-fn game_draw(source: Option<&TagSource>, frame: &ModelGpuFrame, previous: &[Arc<dyn ObjectDraw>]) -> Option<Result<Arc<dyn ObjectDraw>, String>> {
+fn game_draw(host: &crate::host::Host, source: Option<&TagSource>, frame: &ModelGpuFrame, previous: &[Arc<dyn ObjectDraw>]) -> Option<Result<Arc<dyn ObjectDraw>, String>> {
     if !draws_game_passes(frame) {
         return None;
     }
@@ -312,22 +313,22 @@ fn game_draw(source: Option<&TagSource>, frame: &ModelGpuFrame, previous: &[Arc<
         ObjectRoute::Plain => return None,
         // A Halo CE detail object collection opened on its own
         // (`object_detail_objects`).
-        ObjectRoute::HaloCe if ce_collection(frame).is_some() => ce_detail_set_draw(source, frame)?.map(|draw| Arc::new(draw) as Arc<dyn ObjectDraw>),
+        ObjectRoute::HaloCe if ce_collection(frame).is_some() => ce_detail_set_draw(host, source, frame)?.map(|draw| Arc::new(draw) as Arc<dyn ObjectDraw>),
         ObjectRoute::HaloCe => {
             let before = previous.iter().find_map(|draw| draw.as_any().downcast_ref::<CeDraw>()).map(|draw| &draw.built);
             ce_object_scene_after(frame, before).map(|built| Arc::new(CeDraw { built }) as Arc<dyn ObjectDraw>)
         }
         // A Halo 2 decorator set opened on its own (`object_decorators`).
-        ObjectRoute::Halo2 if halo2_set(frame).is_some() => h2_decorator_set_draw(source, frame)?.map(|draw| Arc::new(draw) as Arc<dyn ObjectDraw>),
+        ObjectRoute::Halo2 if halo2_set(frame).is_some() => h2_decorator_set_draw(host, source, frame)?.map(|draw| Arc::new(draw) as Arc<dyn ObjectDraw>),
         ObjectRoute::Halo2 => h2_object_scene_with(frame, source).map(|built| Arc::new(H2Draw { built }) as Arc<dyn ObjectDraw>),
         ObjectRoute::Halo3 => {
             let source = source?;
             // A Halo 3 or ODST decorator set opened on its own: its patch,
             // as the level draws a set's groups (`object_decorators`).
-            if let Some(built) = halo3_decorator_set_draw(source, frame) {
+            if let Some(built) = halo3_decorator_set_draw(host, source, frame) {
                 return Some(built.map(|draw| Arc::new(draw) as Arc<dyn ObjectDraw>));
             }
-            let mut shaders = Halo3Shaders::new(source);
+            let mut shaders = Halo3Shaders::new(host, source);
             let extras = Halo3MaterialExtras::FEATURED;
             halo3_object_scene_with(source, frame, &mut shaders, depth, extras).map(|mut built| {
                 // The object's particle systems in the scene, as SW-H3's
@@ -363,10 +364,10 @@ fn game_draw(source: Option<&TagSource>, frame: &ModelGpuFrame, previous: &[Arc<
         ObjectRoute::Reach => {
             let source = source?;
             // A Reach decorator set opened on its own (`object_decorators`).
-            if let Some(built) = reach_decorator_set_draw(source, frame) {
+            if let Some(built) = reach_decorator_set_draw(host, source, frame) {
                 return Some(built.map(|draw| Arc::new(draw) as Arc<dyn ObjectDraw>));
             }
-            let mut shaders = ReachShaders::new(source);
+            let mut shaders = ReachShaders::new(host, source);
             let screen = Gen3ScreenSettings::default();
             reach_object_scene(source, frame, &mut shaders, depth).map(|mut built| {
                 let mut features = ReachObjectFeatures::build(&mut built, frame, ObjectFeatureSwitches::of_frame(frame));
@@ -383,10 +384,10 @@ fn game_draw(source: Option<&TagSource>, frame: &ModelGpuFrame, previous: &[Arc<
         ObjectRoute::Halo4 => {
             let source = source?;
             // A Halo 4 decorator set opened on its own (`object_decorators`).
-            if let Some(built) = h4_decorator_set_draw(source, frame) {
+            if let Some(built) = h4_decorator_set_draw(host, source, frame) {
                 return Some(built.map(|draw| Arc::new(draw) as Arc<dyn ObjectDraw>));
             }
-            let mut shaders = H4Shaders::new(source);
+            let mut shaders = H4Shaders::new(host, source);
             let grading = frame.preview.h4.color_grading.as_ref().and_then(|(image, ..)| match &**image {
                 Image::Volume { width, height, depth, .. } => Some([*width, *height, *depth]),
                 _ => None,

@@ -764,7 +764,7 @@ pub fn h4_object_scene_with(
     features: H4ObjectFeatures,
 ) -> Result<H4ObjectScene, String> {
     let textures = frame.textures.as_ref().ok_or("the preview's materials are not resolved")?;
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(shaders.host(), source);
     let mut notes = Vec::new();
     let mut materials: Vec<(usize, Arc<H4Material>)> = Vec::new();
     let mut by_preview: HashMap<usize, MaterialId> = HashMap::new();
@@ -939,7 +939,7 @@ pub fn h4_object_scene_with(
     }
 
     // The object's lights: a slot each on their quad.
-    let lights = if features.lights { H4ObjectLights::new(shaders, &crate::host::loader(source), frame, &mut notes) } else { None };
+    let lights = if features.lights { H4ObjectLights::new(shaders, &crate::host::loader(shaders.host(), source), frame, &mut notes) } else { None };
     if let Some(lights) = &lights {
         let first = scene_materials.len() as u32;
         scene_materials.extend(lights.slots.iter().map(|slot| MaterialEntry { passes: slot.clone() }));
@@ -971,7 +971,7 @@ pub fn h4_object_scene_with(
     let mut scene = Scene { meshes, instances, objects: Vec::new(), materials: scene_materials, constants: Default::default(), bounds, moving: Default::default() };
 
     // The shield: its own mesh of the parts that take it.
-    let shield = if features.shield { H4ObjectShield::new(&crate::host::loader(source), frame, shaders, depth, MaterialId(scene.materials.len() as u32), &mut notes) } else { None };
+    let shield = if features.shield { H4ObjectShield::new(&crate::host::loader(shaders.host(), source), frame, shaders, depth, MaterialId(scene.materials.len() as u32), &mut notes) } else { None };
     if let Some(shield) = &shield {
         scene.materials.push(MaterialEntry { passes: shield.material.clone() });
         let mesh = MeshId(scene.meshes.len() as u32);
@@ -1017,7 +1017,7 @@ pub fn h4_object_scene_with(
 
     // The holograms' targets after the flares' result.
     let hologram_base = camo_target_index.map_or(next_target, |at| at + 1) + u32::from(flares.is_some());
-    let holograms = if hologram_materials.is_empty() { None } else { H4ObjectHolograms::attach(&crate::host::loader(source), frame, &mut scene, shaders, hologram_base, &hologram_materials, &mut notes) };
+    let holograms = if hologram_materials.is_empty() { None } else { H4ObjectHolograms::attach(&crate::host::loader(shaders.host(), source), frame, &mut scene, shaders, hologram_base, &hologram_materials, &mut notes) };
     if let Some(holograms) = &holograms {
         extra.extend(holograms.instances);
     } else if features.holograms {

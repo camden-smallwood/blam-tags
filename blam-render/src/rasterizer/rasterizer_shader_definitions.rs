@@ -711,8 +711,13 @@ fn entry_state(entry: &str) -> PassState {
 }
 
 impl Halo3Shaders {
-    pub fn new(source: &TagSource) -> Self {
-        Self { sources: Gen3Sources::new(source), stages: HashMap::new(), passes: HashMap::new() }
+    pub fn new(host: &crate::host::Host, source: &TagSource) -> Self {
+        Self { sources: Gen3Sources::new(host, source), stages: HashMap::new(), passes: HashMap::new() }
+    }
+
+    /// The host its sources' reader was made for.
+    pub fn host(&self) -> &crate::host::Host {
+        self.sources.host()
     }
 
     /// The render method definition at `path`, read once.
@@ -940,12 +945,12 @@ mod tests_halo3 {
             return;
         };
         let source = kit_source_at(&root, GameId::Halo3);
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let Ok(scenario) = reader.load("levels\\solo\\040_voi\\040_voi", "scenario", *b"scnr") else {
             eprintln!("kit skipped: no levels\\solo\\040_voi\\040_voi.scenario");
             return;
         };
-        let mut shaders = Halo3Shaders::new(&source);
+        let mut shaders = Halo3Shaders::new(&crate::host::test_host(), &source);
         let mut methods: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
         let mut decals: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
         let mut bsps = 0;
@@ -1078,7 +1083,7 @@ mod tests_halo3 {
             return;
         };
         let source = kit_source_at(&root, GameId::Halo3);
-        let mut shaders = Halo3Shaders::new(&source);
+        let mut shaders = Halo3Shaders::new(&crate::host::test_host(), &source);
         for entry in [WaterRippleEntry::Underwater, WaterRippleEntry::Slope] {
             let pass = shaders.explicit(Halo3Explicit::WaterRipple(entry), &[]).unwrap_or_else(|error| panic!("{entry:?}: {error}"));
             validate(&shaders, &pass).unwrap_or_else(|error| panic!("{entry:?}: {error}"));
@@ -1111,13 +1116,13 @@ mod tests_halo3 {
             return;
         };
         let source = kit_source_at(&root, GameId::Halo3);
-        let reader = crate::host::loader(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
         let path = "levels\\multi\\riverworld\\shaders\\riverworld_water_rough";
         let Some(found) = method(&reader, u32::from_be_bytes(*b"rmw "), path) else {
             eprintln!("kit skipped: no {path}.shader_water");
             return;
         };
-        let mut shaders = Halo3Shaders::new(&source);
+        let mut shaders = Halo3Shaders::new(&crate::host::test_host(), &source);
         let definition = shaders.definition(&found.definition_path).expect("water's definition reads");
         let pass = shaders.method_pass(&definition, &options_of(&found), "static_per_vertex", Halo3Vertex::World, &[]).unwrap();
         assert_eq!(pass.layout, WATER_LAYOUT);
@@ -1142,7 +1147,7 @@ mod tests_halo3 {
             return;
         };
         let source = kit_source_at(&root, GameId::Halo3);
-        let mut shaders = Halo3Shaders::new(&source);
+        let mut shaders = Halo3Shaders::new(&crate::host::test_host(), &source);
         let definition = shaders.definition("shaders\\shader").expect("Halo 3's shader definition reads");
         // Every category at its first option (extra entries are ignored).
         let options = vec![0; 32];
@@ -1202,7 +1207,7 @@ pub fn compile_passes(
 ) -> Result<CompiledPasses, String> {
     let sources = caches
         .gen3_sources
-        .get_or_insert_with(|| Gen3Sources::new(reader.source()));
+        .get_or_insert_with(|| Gen3Sources::new(crate::host::RenderLoader::host(reader), reader.source()));
     // A level load translates no entry here (LOAD-PERF E3): each pass is
     // kept empty, for what the material draws through, and the bindings
     // come from its parameters ([`parameter_pass`]).

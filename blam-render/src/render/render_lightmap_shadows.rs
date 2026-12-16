@@ -2416,7 +2416,7 @@ mod tests_shadows {
         assert!(solid_object.pass(SHADOW_GENERATE, VertexKind::Rigid).is_none(), "control: alpha test off, no own pass");
         // The level materials (instanced geometry).
         let state = Arc::new(Halo3LevelState::default());
-        let mut builder = Halo3MaterialBuilder::new(&source, &blam_tags::test_kits::definitions_root(), state);
+        let mut builder = Halo3MaterialBuilder::new(&crate::host::test_host(), &source, &blam_tags::test_kits::definitions_root(), state);
         let refs = [(leaf, foliage.1), (solid, shader.1)].map(|(path, group)| blam_sim::tag_files::TagRef { group: group.to_owned(), path: path.to_owned() });
         for (k, method) in refs.iter().enumerate() {
             builder.request(MaterialAsk { bsp: 0, material: k as u16, method: Some(method), lighting: Halo3Lighting::Default, vertex: VertexKind::Rigid, per_vertex_layout: false, colour: [1.0; 4] });
@@ -2612,9 +2612,9 @@ mod tests_shadows {
     impl KitObjects {
         fn new(source: &blam_tags::tag_file_backends::TagSource) -> Self {
             Self {
-                reader: crate::host::loader(source),
+                reader: crate::host::loader(&crate::host::test_host(), source),
                 caches: crate::host::resolve_caches(source),
-                shaders: crate::rasterizer::rasterizer_shader_definitions::Halo3Shaders::new(source),
+                shaders: crate::rasterizer::rasterizer_shader_definitions::Halo3Shaders::new(&crate::host::test_host(), source),
             }
         }
 
@@ -2627,7 +2627,7 @@ mod tests_shadows {
             use blam_sim::render::render_view::DepthConvention;
             use crate::render_methods::render_method_submit::Halo3Material;
             let wanted = RenderModelMaterial { shader_path: path.to_owned(), shader_group: u32::from_be_bytes(group), ..Default::default() };
-            let resolved = crate::host::host().resolve_model_textures(&self.reader, &mut self.caches, &[wanted]).remove(0);
+            let resolved = crate::host::test_host().resolve_model_textures(&self.reader, &mut self.caches, &[wanted]).remove(0);
             let gen3 = resolved.gen3.unwrap_or_else(|| panic!("{path}: {:?}", resolved.description.error));
             let tag = self.reader.load(path, extension, group).unwrap_or_else(|e| panic!("{path}: {e}"));
             let method = blam_tags::render_method::RenderMethod::from_tag(&tag).unwrap_or_else(|e| panic!("{path}: {e:?}"));

@@ -37,13 +37,13 @@ impl ReachGel {
 /// The level's gel from its scenario's `skies`: each sky's `cloud texture`
 /// (image 0, wrapped, trilinear), `skies[0]`'s scale, speed, direction
 /// (scale 1, speed 0, direction 0 without skies).
-pub fn reach_gel_load(source: &blam_tags::tag_file_backends::TagSource, scenario: &blam_tags::TagFile, warnings: &mut Vec<String>) -> Arc<ReachGel> {
+pub fn reach_gel_load(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, scenario: &blam_tags::TagFile, warnings: &mut Vec<String>) -> Arc<ReachGel> {
     use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
     use blam_tags::bitmap::SamplerKind;
     let root = scenario.root();
     let mut out = ReachGel { scale: 1.0, ..ReachGel::default() };
     let Some(skies) = root.field("skies").and_then(|f| f.as_block()) else { return Arc::new(out) };
-    let reader = crate::host::loader(source);
+    let reader = crate::host::loader(host, source);
     for (k, sky) in skies.iter().enumerate() {
         if k == 0 {
             out.scale = sky.read_real("cloud scale").unwrap_or(0.0);
@@ -91,7 +91,7 @@ mod tests {
             }
             let tag = provider.read_tag("scenario", scenario).expect(scenario);
             let mut warnings = Vec::new();
-            let gel = reach_gel_load(&source, &tag, &mut warnings);
+            let gel = reach_gel_load(&crate::host::test_host(), &source, &tag, &mut warnings);
             println!("{scenario}: {gel:?} {warnings:?}");
             assert!(warnings.is_empty(), "{scenario}: {warnings:?}");
             Some(gel)

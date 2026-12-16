@@ -201,19 +201,19 @@ pub struct CeObjectBuilder<'a> {
 impl<'a> CeObjectBuilder<'a> {
     /// [`Self::in_kit`] for a kit laid out by default.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn new(source: &'a TagSource) -> Self {
-        Self::in_kit(source, None)
+    pub fn new(host: &crate::host::Host, source: &'a TagSource) -> Self {
+        Self::in_kit(host, source, None)
     }
 
     /// A builder reading `source`, for a kit whose root folder is `kit_root`
     /// (`None`: the tags folder's parent), where Game Shaders find Halo CE's
     /// shader source.
-    pub fn in_kit(source: &'a TagSource, kit_root: Option<std::path::PathBuf>) -> Self {
+    pub fn in_kit(host: &crate::host::Host, source: &'a TagSource, kit_root: Option<std::path::PathBuf>) -> Self {
         Self {
             source,
             names: None,
             reader: {
-                let mut reader = crate::host::loader_for(source, true);
+                let mut reader = crate::host::loader_for(host, source, true);
                 crate::host::set_kit_root(&mut reader, kit_root);
                 reader
             },
@@ -253,7 +253,7 @@ impl<'a> CeObjectBuilder<'a> {
             self.names = Some(Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = crate::host::host().read_tag(self.source, path, "gbxmodel", *b"mod2").map_err(|error| error.to_string())?;
+        let tag = crate::host::RenderLoader::host(&self.reader).read_tag(self.source, path, "gbxmodel", *b"mod2").map_err(|error| error.to_string())?;
         let key = format!("{path}.gbxmodel");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),
@@ -263,7 +263,7 @@ impl<'a> CeObjectBuilder<'a> {
             key,
         };
         let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, kit_root: self.reader.kit_root(), ..Default::default() };
-        let data = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
+        let data = crate::host::RenderLoader::host(&self.reader).load_object(&tag, &entry, &names, self.source, &settings)?;
         let model = &data.object().model;
         let vertices = object_vertices(&model.vertices)?;
         Ok(LoadedModel { vertices: Arc::from(vertices), indices: Arc::from(model.indices.as_slice()), preview: model.clone() })
@@ -281,7 +281,7 @@ impl<'a> CeObjectBuilder<'a> {
         // transparent passes to every material's hologram layer
         // (`share_object_layers`), drawn over each part.
         subset.extend(modifier.cloned());
-        let resolved = crate::host::host().resolve_model_textures(&self.reader, &mut self.caches, &subset);
+        let resolved = crate::host::RenderLoader::host(&self.reader).resolve_model_textures(&self.reader, &mut self.caches, &subset);
         let layout = skinned_layout().id();
         let outputs = [0.0f32; 4];
         let shows = |pass: &&Dx9DrawPass| pass.numeric.as_ref().is_none_or(|numeric| numeric.shows(&outputs));

@@ -4,21 +4,24 @@
 //! model's materials through its editor caches, posing a Halo 2 object at
 //! rest through its animation player.
 //!
-//! The host installs one [`RenderHost`] at startup ([`install`]); until it
-//! does (the engine's own tests), [`EngineHost`] reads each source's files
-//! directly, loads objects, decodes their animations and resolves their
-//! materials as the engine does ([`crate::objects::object_load`],
+//! There is no installed host: whoever starts a load or a draw passes a
+//! [`Host`] handle (Baboon its own; the engine's tests [`test_host`]), and it
+//! travels with the load: in each loader's state ([`RenderLoader::host`])
+//! and in a level's [`LevelSource`](crate::render::views::render_player_view::LevelSource).
+//! [`EngineHost`] reads each source's files directly, loads objects, decodes
+//! their animations and resolves their materials as the engine does
+//! ([`crate::objects::object_load`],
 //! [`crate::render_methods::render_method_resolve`]), and refuses what only a
 //! host does (posing a Halo 2 object by its animation player).
 //!
 //! Every loader the renderer reads through is made by [`loader_for`]: the
 //! host's [`TagLoader`] with the renderer's per-load state ([`LoadState`]) as
-//! its host state, which [`RenderLoader`] reads back: the source, the kit's
-//! root, the game's gen3 rules and the material resolver's caches.
+//! its host state, which [`RenderLoader`] reads back: the host, the source,
+//! the kit's root, the game's gen3 rules and the material resolver's caches.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use blam_sim::game::game_rules::SimRules;
 use blam_sim::game::game_rules_gen3::Gen3Rules;
@@ -76,8 +79,8 @@ pub trait RenderHost: TagReads + Send + Sync {
     }
 
     /// The object `tag` (listed as `entry`) loaded as the host's object view
-    /// loads it; with no host of its own, the engine's load
-    /// ([`crate::objects::object_load`]).
+    /// loads it ([`EngineHost`]'s: the engine's load,
+    /// [`crate::objects::object_load`]).
     fn load_object(
         &self,
         tag: &TagFile,
@@ -85,9 +88,7 @@ pub trait RenderHost: TagReads + Send + Sync {
         names: &TagNameIndex,
         source: &TagSource,
         settings: &ObjectLoadSettings,
-    ) -> Result<Arc<dyn HostObject>, String> {
-        crate::objects::object_load::load_host_object(tag, entry, names, source, settings)
-    }
+    ) -> Result<Arc<dyn HostObject>, String>;
 
     /// `materials` resolved through `reader`, sharing `caches`
     /// ([`crate::render_methods::render_method_resolve`]).
@@ -194,23 +195,23 @@ pub trait RenderHost: TagReads + Send + Sync {
     }
 }
 
-/// The installed host as the simulation's object host: loaders the renderer
-/// makes ([`loader_for`]), objects loaded as the host loads them.
-pub struct RenderObjects;
+/// A host as the simulation's object host: loaders the renderer makes
+/// ([`loader_for`]), objects loaded as the host loads them.
+pub struct RenderObjects<'h>(pub &'h Host);
 
-impl TagReads for RenderObjects {
+impl TagReads for RenderObjects<'_> {
     fn read_tag(&self, source: &TagSource, reference: &str, extension: &str, group: [u8; 4]) -> anyhow::Result<TagFile> {
-        host().read_tag(source, reference, extension, group)
+        self.0.read_tag(source, reference, extension, group)
     }
 
     fn definitions_root(&self) -> PathBuf {
-        host().definitions_root()
+        self.0.definitions_root()
     }
 }
 
-impl ObjectHost for RenderObjects {
+impl ObjectHost for RenderObjects<'_> {
     fn loader(&self, source: &TagSource, game_shaders: bool) -> TagLoader {
-        loader_for(source, game_shaders)
+        loader_for(self.0, source, game_shaders)
     }
 
     fn load_object(
@@ -221,7 +222,7 @@ impl ObjectHost for RenderObjects {
         source: &TagSource,
         settings: &ObjectLoadSettings,
     ) -> Result<Arc<dyn HostObject>, String> {
-        host().load_object(tag, entry, names, source, settings)
+        self.0.load_object(tag, entry, names, source, settings)
     }
 }
 
@@ -231,22 +232,54 @@ pub struct EngineHost;
 
 impl TagReads for EngineHost {}
 
-impl RenderHost for EngineHost {}
-
-static HOST: OnceLock<Box<dyn RenderHost>> = OnceLock::new();
-
-/// Make `host` the renderer's host, once, before anything draws. A second
-/// install is ignored.
-pub fn install(host: Box<dyn RenderHost>) {
-    let _ = HOST.set(host);
+impl RenderHost for EngineHost {
+    fn load_object(
+        &self,
+        tag: &TagFile,
+        entry: &TagEntry,
+        names: &TagNameIndex,
+        source: &TagSource,
+        settings: &ObjectLoadSettings,
+    ) -> Result<Arc<dyn HostObject>, String> {
+        crate::objects::object_load::load_host_object(&Host::engine(), tag, entry, names, source, settings)
+    }
 }
 
-/// The installed host, or [`EngineHost`].
-pub fn host() -> &'static dyn RenderHost {
-    match HOST.get() {
-        Some(host) => host.as_ref(),
-        None => &EngineHost,
+/// The renderer's host as its callers pass it (module doc): shared, cheap
+/// to clone, reached as the [`RenderHost`] it holds.
+#[derive(Clone)]
+pub struct Host(Arc<dyn RenderHost>);
+
+impl Host {
+    /// A handle on `host`.
+    pub fn new(host: impl RenderHost + 'static) -> Self {
+        Self(Arc::new(host))
     }
+
+    /// The engine's own host ([`EngineHost`]).
+    pub fn engine() -> Self {
+        Self::new(EngineHost)
+    }
+}
+
+impl std::ops::Deref for Host {
+    type Target = dyn RenderHost;
+
+    fn deref(&self) -> &(dyn RenderHost + 'static) {
+        &*self.0
+    }
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Host")
+    }
+}
+
+/// The host the engine's own tests pass: [`EngineHost`].
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_host() -> Host {
+    Host::engine()
 }
 
 /// A loader over `source` with no host: its files, with the definitions it
@@ -285,6 +318,7 @@ pub fn render_sim_rules(game: Option<GameId>) -> &'static SimRules {
 
 /// The renderer's half of a load, kept as its loader's host state.
 pub struct LoadState {
+    host: Host,
     source: TagSource,
     /// See [`RenderLoader::kit_root`].
     kit_root: Option<PathBuf>,
@@ -295,15 +329,14 @@ pub struct LoadState {
 
 /// A loader for everything the renderer reads from `source`: the host's
 /// ([`RenderHost::loader`]) with the renderer's state.
-pub fn loader_for(source: &TagSource, game_shaders: bool) -> TagLoader {
-    let host = host();
-    let state = LoadState { source: source.clone(), kit_root: None, gen3: host.gen3_rules(source.game()), resolve_caches: RefCell::new(None) };
+pub fn loader_for(host: &Host, source: &TagSource, game_shaders: bool) -> TagLoader {
+    let state = LoadState { host: host.clone(), source: source.clone(), kit_root: None, gen3: host.gen3_rules(source.game()), resolve_caches: RefCell::new(None) };
     host.loader(source, game_shaders).with_host_state(Box::new(state))
 }
 
 /// [`loader_for`] with Game Shaders.
-pub fn loader(source: &TagSource) -> TagLoader {
-    loader_for(source, true)
+pub fn loader(host: &Host, source: &TagSource) -> TagLoader {
+    loader_for(host, source, true)
 }
 
 /// The rules a load reads by: the simulation's ([`TagLoader::rules`]) and the
@@ -318,6 +351,9 @@ pub struct RenderRules {
 /// loader itself (a loader the simulation hands back is one the renderer
 /// made).
 pub trait RenderLoader {
+    /// The host the load was made for ([`loader_for`]).
+    fn host(&self) -> &Host;
+
     /// The source the load reads.
     fn source(&self) -> &TagSource;
 
@@ -348,6 +384,10 @@ pub fn set_kit_root(loader: &mut TagLoader, kit_root: Option<PathBuf>) {
 }
 
 impl RenderLoader for TagLoader {
+    fn host(&self) -> &Host {
+        &state(self).host
+    }
+
     fn source(&self) -> &TagSource {
         &state(self).source
     }

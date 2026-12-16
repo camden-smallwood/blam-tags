@@ -741,7 +741,7 @@ mod kit {
             eprintln!("the_reach_shield_pass_validates_in_naga: kit skipped (no Reach kit)");
             return;
         };
-        let mut shaders = ReachShaders::new(&source);
+        let mut shaders = ReachShaders::new(&crate::host::test_host(), &source);
         for procedural in [false, true] {
             let made = translate_shield(&mut shaders, procedural, DepthConvention::GlFixup);
             let (vertex, fragment, interface) = match made {

@@ -134,8 +134,8 @@ pub struct FlagEffectReader<'a> {
 }
 
 impl<'a> FlagEffectReader<'a> {
-    pub fn new(source: &blam_tags::tag_file_backends::TagSource, definitions: &'a Path, game: GameId) -> Self {
-        Self { reader: crate::host::loader(source), definitions, game, names: HashMap::new(), systems: HashMap::new() }
+    pub fn new(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, definitions: &'a Path, game: GameId) -> Self {
+        Self { reader: crate::host::loader(host, source), definitions, game, names: HashMap::new(), systems: HashMap::new() }
     }
 
     /// `effect`'s location names (and the attachment's own, no name), once.
@@ -319,7 +319,7 @@ pub fn h4_effects_layer(
     let heap = Arc::new(blam_sim::effects::particles::collision_heap::CollisionHeap::default());
     let object_colliders: Arc<dyn blam_sim::physics::collisions::ObjectColliders> =
         Arc::new(blam_sim::physics::collision_models::ObjectCollision::build(level, &tag_source, source.game));
-    let mut loader = EffectSceneryLoader::new(&tag_source, source.game).with_collision_heap(Arc::clone(&heap)).with_object_collision(object_colliders);
+    let mut loader = EffectSceneryLoader::new(&source.host, &tag_source, source.game).with_collision_heap(Arc::clone(&heap)).with_object_collision(object_colliders);
     for mut set in loader.sets(level, STILL_TIME, None) {
         let object = set.object.unwrap_or(u32::MAX);
         if let Some(light) = assembly.object_lights.get(object as usize) {
@@ -361,7 +361,7 @@ pub fn h4_effects_layer(
         .map(|flag| assembly.effects.iter().position(|known| std::ptr::eq(known, *flag)).and_then(|at| assembly.effect_samples.get(at)).and_then(Option::as_ref))
         .collect();
     (counts.flags, counts.flags_spawned) = (assembly.effects.len(), spawned.len());
-    let mut reader = FlagEffectReader::new(&tag_source, &source.definitions_root, source.game);
+    let mut reader = FlagEffectReader::new(&source.host, &tag_source, &source.definitions_root, source.game);
     let mut failed: Vec<String> = Vec::new();
     for (index, flag) in spawned.iter().enumerate() {
         match reader.strips(flag) {
@@ -396,7 +396,7 @@ pub fn h4_effects_layer(
     }
 
     // Every set pulses under the scenario's throttle.
-    let throttle = h4_particle_throttle(&crate::host::loader(&tag_source), &level.scenario.path);
+    let throttle = h4_particle_throttle(&crate::host::loader(shaders.host(), &tag_source), &level.scenario.path);
     // (H3, ODST and Reach levels set theirs where their sets are composed.)
     for set in &mut sets {
         set.set_throttle(throttle);
@@ -494,7 +494,7 @@ mod tests {
         }
         let definitions = blam_tags::test_kits::definitions_root();
         let source = blam_tags::tag_file_backends::TagSource::LooseFolder { root: tags, game: Some(GameId::Halo4), definitions_root: definitions.clone() };
-        let mut reader = FlagEffectReader::new(&source, &definitions, GameId::Halo4);
+        let mut reader = FlagEffectReader::new(&crate::host::test_host(), &source, &definitions, GameId::Halo4);
         let pad = quaternion_to_euler(RealQuaternion { i: 0.0, j: -0.365283, k: 0.0, w: 0.9308965 });
         let at = |path: &str| Halo4AttachedAtFlag { bsp: 0, position: [83.016685, 93.36719, 5.0813503], facing: [pad.yaw, pad.pitch, pad.roll], tag: TagRef { group: "effect".to_owned(), path: path.to_owned() } };
         let mut beams = reader.set(&at("levels\\firefight\\ff92_valhalla\\fx\\energy\\valhalla_launchpad_energy_rt"), 0).expect("the beams read");
@@ -544,11 +544,11 @@ mod tests {
             return None;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo4, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo4, &definitions);
         let level = level_load(&provider, "levels\\multi\\z11_valhalla\\z11_valhalla", None, &CreationOptions::default()).expect("z11_valhalla loads");
         let options = Halo4AssemblyOptions { object_lighting: false, decorators: false, light_decorators: false };
         let assembly = halo4_level_assembly_with(&level, &provider, &options);
-        Some((assembly, LevelSource { tags_root: tags, game: GameId::Halo4, definitions_root: definitions, kit_root: None }))
+        Some((assembly, LevelSource { host: crate::host::test_host(), tags_root: tags, game: GameId::Halo4, definitions_root: definitions, kit_root: None }))
     }
 
     /// The launch pads' flagged effects, in spawn order.
@@ -596,7 +596,7 @@ mod tests {
         let pads = launch_pads(&assembly);
         assert_eq!(pads.len(), 4, "two launch pads a base, a flag each");
         let tag_source = source.tag_source();
-        let mut reader = FlagEffectReader::new(&tag_source, &source.definitions_root, GameId::Halo4);
+        let mut reader = FlagEffectReader::new(&crate::host::test_host(), &tag_source, &source.definitions_root, GameId::Halo4);
         let mut sizes: Vec<f32> = Vec::new();
         let mut turned_away = 0;
         for (index, pad) in pads.iter().enumerate() {
@@ -685,7 +685,7 @@ mod tests {
         let pads = launch_pads(&assembly);
         let (index, pad) = pads.iter().enumerate().find(|(_, flag)| (flag.position[0] - 83.016_685).abs() < 1e-3).expect("the centre west launch pad");
         let tag_source = source.tag_source();
-        let mut reader = FlagEffectReader::new(&tag_source, &source.definitions_root, GameId::Halo4);
+        let mut reader = FlagEffectReader::new(&crate::host::test_host(), &tag_source, &source.definitions_root, GameId::Halo4);
         let mut set = reader.set(pad, index).expect("the launch pad reads");
         let at = pad.position;
         let near = [at[0] + 3.0, at[1] + 3.0, at[2] + 2.0];
@@ -757,12 +757,12 @@ mod tests {
         use blam_sim::structures::cluster_partitions::engine_point;
         let Some((assembly, source)) = valhalla() else { return };
         let tag_source = source.tag_source();
-        let throttle = h4_particle_throttle(&crate::host::loader(&tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
+        let throttle = h4_particle_throttle(&crate::host::loader(&crate::host::test_host(), &tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
         assert_eq!(throttle, ParticleThrottle::of(1.0, true), "default_mp_big's entry 0");
-        assert_eq!(h4_particle_throttle(&crate::host::loader(&tag_source), "levels\\multi\\no_such_level\\no_such_level"), ParticleThrottle::NONE, "the control: no scenario: the rasterizer globals' `globals\\defaults\\default` entry 0 (scale 1, motion blur off only)");
+        assert_eq!(h4_particle_throttle(&crate::host::loader(&crate::host::test_host(), &tag_source), "levels\\multi\\no_such_level\\no_such_level"), ParticleThrottle::NONE, "the control: no scenario: the rasterizer globals' `globals\\defaults\\default` entry 0 (scale 1, motion blur off only)");
         let pad = centre_west_pad(&assembly);
         let at = pad.1.position;
-        let mut reader = FlagEffectReader::new(&tag_source, &source.definitions_root, GameId::Halo4);
+        let mut reader = FlagEffectReader::new(&crate::host::test_host(), &tag_source, &source.definitions_root, GameId::Halo4);
         let towards = (-3.0f32).atan2(-3.0);
         let camera = |yaw: f32| FlyingCamera { position: engine_point([at[0] + 3.0, at[1] + 3.0, at[2] + 2.0]), yaw, pitch: -0.3, fov_y: 0.0, speed: 1.0 };
         assert_eq!(streams_after(&mut reader, pad, throttle, camera(towards), 2), 4, "the control: in view, the streams stay");
@@ -783,7 +783,7 @@ mod tests {
         let tag_source = source.tag_source();
         let pad = centre_west_pad(&assembly);
         let at = pad.1.position;
-        let mut reader = FlagEffectReader::new(&tag_source, &source.definitions_root, GameId::Halo4);
+        let mut reader = FlagEffectReader::new(&crate::host::test_host(), &tag_source, &source.definitions_root, GameId::Halo4);
         // 30 units east, looking back at the pad.
         let camera = FlyingCamera { position: engine_point([at[0] + 30.0, at[1], at[2]]), yaw: std::f32::consts::PI, pitch: 0.0, fov_y: 0.0, speed: 1.0 };
         assert_eq!(streams_after(&mut reader, pad, ParticleThrottle::NONE, camera, 2), 4, "no throttling: within the LOD at 30");
@@ -825,7 +825,7 @@ mod tests {
             return;
         }
         let Some(gpu) = device::gpu_for("valhalla_launch_pad_streaks_lie_along_the_launch_line") else { return };
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo4,
@@ -982,7 +982,7 @@ mod tests {
         // Off the launch lines after `seconds` on the clock watching the
         // pads, with or without one frame looking away 2 s before the end.
         let stray = |look_away: bool| -> (usize, usize) {
-            let request = LevelRequest {
+            let request = LevelRequest { host: crate::host::test_host(),
                 tags_root: tags.clone(),
                 kit_root: None,
                 game: GameId::Halo4,
@@ -1103,7 +1103,7 @@ mod tests {
         let near = FlyingCamera { position: engine_point([pad[0] + 3.0, pad[1] + 3.0, pad[2] + 2.0]), yaw: towards, pitch: -0.3, fov_y: 0.0, speed: 1.0 };
         let far = FlyingCamera { position: engine_point([pad[0] + 80.0, pad[1], pad[2] + 2.0]), yaw: std::f32::consts::PI, pitch: 0.0, fov_y: 0.0, speed: 1.0 };
         let streams = |camera: FlyingCamera| -> Vec<f32> {
-            let request = LevelRequest {
+            let request = LevelRequest { host: crate::host::test_host(),
                 tags_root: tags.clone(),
                 kit_root: None,
                 game: GameId::Halo4,
@@ -1155,7 +1155,7 @@ mod tests {
         use blam_sim::structures::cluster_partitions::engine_point;
         let Some((assembly, source)) = valhalla() else { return };
         let tag_source = source.tag_source();
-        let throttle = h4_particle_throttle(&crate::host::loader(&tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
+        let throttle = h4_particle_throttle(&crate::host::loader(&crate::host::test_host(), &tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
         let (index, pad) = launch_pads(&assembly).into_iter().enumerate().find(|(_, flag)| (flag.position[0] - 164.2566).abs() < 1e-3).expect("the south-east launch pad");
         let at = pad.position;
         let eye = [165.56, 90.32, 6.97];
@@ -1171,7 +1171,7 @@ mod tests {
             }
             yaw
         };
-        let mut reader = FlagEffectReader::new(&tag_source, &source.definitions_root, GameId::Halo4);
+        let mut reader = FlagEffectReader::new(&crate::host::test_host(), &tag_source, &source.definitions_root, GameId::Halo4);
         assert_eq!(streams_after(&mut reader, (index, pad), throttle, camera(turned(0.3)), 2), 4, "0.3 past the edge, inside the game's sphere: kept");
         assert_eq!(streams_after(&mut reader, (index, pad), throttle, camera(turned(0.6)), 2), 0, "the control: 0.6 past it, released");
     }
@@ -1195,7 +1195,7 @@ mod tests {
         use blam_sim::structures::cluster_partitions::engine_point;
         let Some((assembly, source)) = valhalla() else { return };
         let tag_source = source.tag_source();
-        let throttle = h4_particle_throttle(&crate::host::loader(&tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
+        let throttle = h4_particle_throttle(&crate::host::loader(&crate::host::test_host(), &tag_source), "levels\\multi\\z11_valhalla\\z11_valhalla");
         let spawned = spawned_flag_effects(&assembly.effects);
         let (index, falls) = spawned.iter().enumerate().find(|(_, flag)| flag.tag.path.to_ascii_lowercase().ends_with("main_falls")).expect("the falls' flag");
         let top = falls.position;
@@ -1204,7 +1204,7 @@ mod tests {
         let yaw = (foot[1] - eye[1]).atan2(foot[0] - eye[0]);
         let camera = |pitch: f32| FlyingCamera { position: engine_point(eye), yaw, pitch, fov_y: 0.0, speed: 1.0 };
         let past = |pitch: f32, p: [f32; 3]| camera(pitch).view([640, 408]).frustum().iter().map(|q| q[0] * p[0] + q[1] * p[1] + q[2] * p[2] - q[3]).fold(f32::MIN, f32::max);
-        let mut reader = FlagEffectReader::new(&tag_source, &source.definitions_root, GameId::Halo4);
+        let mut reader = FlagEffectReader::new(&crate::host::test_host(), &tag_source, &source.definitions_root, GameId::Halo4);
         // The game's sphere for these emitters (ranged self-acceleration 0..1
         // less air friction 0.5 makes it ≈13.8, gravity not in it).
         let radius = {
@@ -1280,7 +1280,7 @@ mod tests {
             parts: H4ParticleParts::attach(
                 &EffectsLayer::attach(Vec::new(), &mut Scene::default(), &View::default(), None),
                 &mut Scene::default(),
-                &mut H4Shaders::new(&blam_tags::tag_file_backends::TagSource::LooseFolder { root: std::path::PathBuf::new(), game: Some(GameId::Halo4), definitions_root: std::path::PathBuf::new() }),
+                &mut H4Shaders::new(&crate::host::test_host(), &blam_tags::tag_file_backends::TagSource::LooseFolder { root: std::path::PathBuf::new(), game: Some(GameId::Halo4), definitions_root: std::path::PathBuf::new() }),
                 &View::default(),
                 None,
                 DepthConvention::Direct,
@@ -1320,7 +1320,7 @@ mod tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo4, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo4, &definitions);
         let level = level_load(&provider, "levels\\multi\\ca_warhouse\\ca_warhouse", None, &CreationOptions::default()).expect("ca_warhouse loads");
         let options = Halo4AssemblyOptions { object_lighting: false, decorators: false, light_decorators: false };
         let assembly = halo4_level_assembly_with(&level, &provider, &options);
@@ -1329,9 +1329,9 @@ mod tests {
         println!("ca_warhouse: {} flagged effects, {} spawned", assembly.effects.len(), spawned.len());
         assert!(!spawned.is_empty(), "ca_warhouse starts no flagged effect");
         assert_eq!(spawned_flag_effects(&doubled).len(), spawned.len(), "the doubled list starts no more");
-        let source = LevelSource { tags_root: tags, game: GameId::Halo4, definitions_root: definitions.clone(), kit_root: None };
+        let source = LevelSource { host: crate::host::test_host(), tags_root: tags, game: GameId::Halo4, definitions_root: definitions.clone(), kit_root: None };
         let tag_source = source.tag_source();
-        let mut reader = FlagEffectReader::new(&tag_source, &definitions, GameId::Halo4);
+        let mut reader = FlagEffectReader::new(&crate::host::test_host(), &tag_source, &definitions, GameId::Halo4);
         let (mut read, mut own, mut live, mut failures) = (0usize, 0usize, 0usize, Vec::new());
         for (index, flag) in spawned.iter().enumerate() {
             let mut set = match reader.set(flag, index) {
@@ -1389,7 +1389,7 @@ mod tests {
             return;
         }
         let Some(gpu) = device::gpu_for("warhouse_particles_change_the_level_picture") else { return };
-        let request = LevelRequest {
+        let request = LevelRequest { host: crate::host::test_host(),
             tags_root: tags,
             kit_root: None,
             game: GameId::Halo4,
@@ -1535,7 +1535,7 @@ mod tests {
             return;
         }
         let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::host::host().loose_tags(&tags, GameId::Halo4, &definitions);
+        let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo4, &definitions);
         let level = level_load(&provider, "levels\\multi\\z05_cliffside\\z05_cliffside", None, &CreationOptions::default()).expect("z05_cliffside loads");
         let lit = halo4_level_assembly_with(&level, &provider, &Halo4AssemblyOptions { object_lighting: true, decorators: false, light_decorators: false });
         assert_eq!(lit.effect_samples.len(), lit.effects.len());
@@ -1571,7 +1571,7 @@ mod tests {
         use blam_sim::math::bounds::transform_vector;
         let Some((assembly, source)) = valhalla() else { return };
         let tag_source = source.tag_source();
-        let mut reader = FlagEffectReader::new(&tag_source, &source.definitions_root, GameId::Halo4);
+        let mut reader = FlagEffectReader::new(&crate::host::test_host(), &tag_source, &source.definitions_root, GameId::Halo4);
         let spawned = spawned_flag_effects(&assembly.effects);
         let falls: Vec<(usize, &&Halo4AttachedAtFlag)> = spawned.iter().enumerate().filter(|(_, f)| f.tag.path.to_ascii_lowercase().ends_with("main_falls")).collect();
         println!("main_falls flags: {:?}", falls.iter().map(|(_, f)| (f.position, f.facing)).collect::<Vec<_>>());

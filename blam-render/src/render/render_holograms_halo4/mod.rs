@@ -962,8 +962,8 @@ mod tests_screen {
             eprintln!("the_hologram_screen_passes_validate_and_name_their_targets: kit skipped (no Halo 4 kit)");
             return;
         };
-        let reader = crate::host::loader(&source);
-        let mut shaders = H4Shaders::new(&source);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         let mut checked = 0;
         for (index, label, wanted) in [(POSTPROCESS_HOLOGRAM, "combine", vec!["ps_surface_sampler_texture", "ps_bloom_sampler_texture"]), (HOLOGRAM_COMPOSITE, "composite", vec!["source_samplerTexture"])] {
             let material = blam_sim::render_methods::material_halo4::explicit_shader_path(&reader, index, ExplicitStage::Pixel.field()).expect("the explicit material");

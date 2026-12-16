@@ -77,7 +77,7 @@ pub struct ReachObjectMeshes<'a> {
 }
 
 impl<'a> ReachObjectMeshes<'a> {
-    pub fn new(source: &'a TagSource, shaders: &'a mut ReachShaders, depth: DepthConvention) -> Self {
+    pub fn new(host: &crate::host::Host, source: &'a TagSource, shaders: &'a mut ReachShaders, depth: DepthConvention) -> Self {
         Self {
             source,
             shaders,
@@ -88,7 +88,7 @@ impl<'a> ReachObjectMeshes<'a> {
             maps: NodeMaps::new(),
             takes_shield: HashMap::new(),
             notes: Vec::new(),
-            resolve_reader: crate::host::loader_for(source, true),
+            resolve_reader: crate::host::loader_for(host, source, true),
             resolve_caches: crate::host::resolve_caches(source),
         }
     }
@@ -144,7 +144,7 @@ impl<'a> ReachObjectMeshes<'a> {
     fn load_model(&mut self, path: &str) -> Result<Rc<LoadedModel>, String> {
         // A placed object's cloth, as a model of its own (`effects::cloth`).
         if let Some((group, object)) = crate::objects::cloth::cloth_object_of(path) {
-            let preview = crate::objects::cloth::load_cloth_preview(self.source, blam_tags::game::GameId::HaloReach, group, object)?;
+            let preview = crate::objects::cloth::load_cloth_preview(crate::host::RenderLoader::host(&self.resolve_reader), self.source, blam_tags::game::GameId::HaloReach, group, object)?;
             return Ok(Rc::new(LoadedModel { preview: Arc::new(preview) }));
         }
         let root = self.source.loose_root().ok_or("only a loose kit's objects are read")?;
@@ -154,7 +154,7 @@ impl<'a> ReachObjectMeshes<'a> {
             self.names = Some(Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = crate::host::host().read_tag(self.source, path, "render_model", *b"mode").map_err(|error| error.to_string())?;
+        let tag = crate::host::RenderLoader::host(&self.resolve_reader).read_tag(self.source, path, "render_model", *b"mode").map_err(|error| error.to_string())?;
         let key = format!("{path}.render_model");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),
@@ -164,7 +164,7 @@ impl<'a> ReachObjectMeshes<'a> {
             key,
         };
         let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, ..Default::default() };
-        let data = crate::host::host().load_object(&tag, &entry, &names, self.source, &settings)?;
+        let data = crate::host::RenderLoader::host(&self.resolve_reader).load_object(&tag, &entry, &names, self.source, &settings)?;
         Ok(Rc::new(LoadedModel { preview: data.object().model.clone() }))
     }
 
@@ -181,8 +181,8 @@ impl<'a> ReachObjectMeshes<'a> {
             return;
         }
         let subset: Vec<RenderModelMaterial> = fresh.iter().map(|&index| preview.materials[index].clone()).collect();
-        let textures = crate::host::host().resolve_model_textures(&self.resolve_reader, &mut self.resolve_caches, &subset);
-        let reader = crate::host::loader(self.source);
+        let textures = crate::host::RenderLoader::host(&self.resolve_reader).resolve_model_textures(&self.resolve_reader, &mut self.resolve_caches, &subset);
+        let reader = crate::host::loader(crate::host::RenderLoader::host(&self.resolve_reader), self.source);
         // Each method read once, then the passes `ReachMaterial::new` asks
         // for translated ahead on several threads (LOAD-PERF F).
         let methods: Vec<Result<RenderMethod, String>> = subset.iter().map(|material| read_method(&reader, material)).collect();
@@ -244,7 +244,7 @@ impl<'a> ReachObjectMeshes<'a> {
                 passes.extend(Halo3Shaders::prewarm_pass(&definition, &options, entry, vertex, &states));
             }
         }
-        crate::rasterizer::rasterizer_shader_definitions_gen3::prewarm_passes(self.source, &passes);
+        crate::rasterizer::rasterizer_shader_definitions_gen3::prewarm_passes(crate::host::RenderLoader::host(&self.resolve_reader), self.source, &passes);
     }
 
     fn try_build(&mut self, scene: &mut Scene, model: &Halo3ObjectModel, regions: &RegionMask, pose: Option<&[[f32; 4]]>) -> Result<Vec<(MeshId, [f32; 12])>, String> {

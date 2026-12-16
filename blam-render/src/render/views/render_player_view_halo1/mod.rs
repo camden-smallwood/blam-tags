@@ -615,8 +615,8 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
             }
             structure_instances = part.scene.instances.len() as u32;
             timings.step("ce structure (lightmap, diffuse, fog, transparents)");
-            let mut provider = crate::host::host().loose_tags(&source.tags_root, source.game, &source.definitions_root);
-            let mut object_builder = CeObjectBuilder::in_kit(&tag_source, source.kit_root.clone());
+            let mut provider = source.tags();
+            let mut object_builder = CeObjectBuilder::in_kit(&source.host, &tag_source, source.kit_root.clone());
             object_builder.fog = Some(Arc::clone(&view));
             object_builder.integrated_lights_on = options.integrated_lights_on;
             objects = ce_place_level_objects(level, &assembly, &mut object_builder, &mut provider, &mut part.scene);
@@ -624,7 +624,7 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
             // Effect scenery's sets run to the still first (CE-FX-AUDIT): the
             // lights their effects hold join the dynamic lights, and the
             // decals they made (`decal` parts) join the structure's.
-            let mut loader = crate::effects::effect_scenery::EffectSceneryLoader::new(&tag_source, source.game).with_kit_root(source.kit_root.clone());
+            let mut loader = crate::effects::effect_scenery::EffectSceneryLoader::new(&source.host, &tag_source, source.game).with_kit_root(source.kit_root.clone());
             let sets = loader.ce_sets(level, blam_sim::game::game_time::STILL_TIME, Some(&assembly));
             let effect_light_slots;
             // The clusters the effects' decals land in (copies run on).
