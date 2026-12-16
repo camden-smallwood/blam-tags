@@ -246,6 +246,9 @@ pub struct ViewportResources {
     /// Texture decoders, when textures decode off the UI thread
     /// ([`Self::decode_textures_on_workers`]).
     decoders: usize,
+    /// Whose shared read the caches' texture loads read bitmap tags through
+    /// ([`Self::read_tags_through`]).
+    tag_host: Option<crate::host::Host>,
     /// Tabs closed whose views and cache entries are still to be let go
     /// of ([`Self::release_queue`]): taken at the next prepare, or at once
     /// by the host when it can reach the renderer.
@@ -398,6 +401,7 @@ impl ViewportResources {
             overlay: None,
             repaint: None,
             decoders: 0,
+            tag_host: None,
             released: Arc::default(),
         }
     }
@@ -462,6 +466,16 @@ impl ViewportResources {
         }
     }
 
+    /// Read the caches' bitmap tags through `host`'s shared read
+    /// ([`crate::cache::texture_cache::TextureCache::read_tags_through`]):
+    /// the app's. Call before [`Self::decode_textures_on_workers`].
+    pub fn read_tags_through(&mut self, host: crate::host::Host) {
+        if let Some(caches) = &mut self.caches {
+            caches.textures.read_tags_through(host.clone());
+        }
+        self.tag_host = Some(host);
+    }
+
     /// Call `hook` whenever one of the caches' pipelines finishes building
     /// (the app's asks egui to repaint): a view drawn while its pipelines
     /// build is drawn again as each lands, rather than staying as the clear
@@ -475,9 +489,12 @@ impl ViewportResources {
 }
 
 /// New caches on `gpu`, their pipeline workers calling `repaint` as each
-/// pipeline lands.
-fn new_caches(gpu: &Gpu, repaint: Option<&crate::rasterizer::rasterizer_states::DoneHook>, decoders: usize) -> ResourceCaches {
+/// pipeline lands, their bitmap tags read through `tag_host`.
+fn new_caches(gpu: &Gpu, repaint: Option<&crate::rasterizer::rasterizer_states::DoneHook>, decoders: usize, tag_host: Option<&crate::host::Host>) -> ResourceCaches {
     let mut caches = ResourceCaches::new(gpu, Budget::default());
+    if let Some(host) = tag_host {
+        caches.textures.read_tags_through(host.clone());
+    }
     if let Some(hook) = repaint {
         caches.pipelines.on_done(Arc::clone(hook));
     }
@@ -825,7 +842,7 @@ impl ViewportResources {
             };
             let overlay = &mut self.overlay;
             let gpu = &self.gpu;
-            let caches = self.caches.get_or_insert_with(|| new_caches(gpu, self.repaint.as_ref(), self.decoders));
+            let caches = self.caches.get_or_insert_with(|| new_caches(gpu, self.repaint.as_ref(), self.decoders, self.tag_host.as_ref()));
             caches.set_owner(call.owner);
             caches.set_view(Some(call.view));
             let camera_view = level.camera.view(view.targets.size);
@@ -1067,7 +1084,7 @@ impl ViewportResources {
             return;
         }
         let gpu = &self.gpu;
-        let caches = self.caches.get_or_insert_with(|| new_caches(gpu, self.repaint.as_ref(), self.decoders));
+        let caches = self.caches.get_or_insert_with(|| new_caches(gpu, self.repaint.as_ref(), self.decoders, self.tag_host.as_ref()));
         // Its stages are the tab's, as what its frame takes is.
         caches.set_owner(owner);
         if self.registered_draws.insert(object.draws_id) {

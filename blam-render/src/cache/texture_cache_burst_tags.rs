@@ -17,35 +17,21 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::host::Host;
+
 use blam_tags::TagFile;
 
 use blam_tags::tag_file_backends::TagSource;
-use blam_tags::tag_files::{TagFileName, TagFilesBackend};
 
-/// A host's read of a tag that shares one parse with every other reader of
-/// it (Baboon's tag store), given the source, the reference, its extension
-/// and group.
-pub type SharedTagRead = fn(&TagSource, &str, &str, [u8; 4]) -> Result<Arc<TagFile>, String>;
-
-static SHARED_READ: OnceLock<SharedTagRead> = OnceLock::new();
-
-/// Install the host's shared read ([`SharedTagRead`]) once at startup; a
-/// second install is ignored. Without one, bitmap tags are read straight
-/// from the source's backend.
-pub fn install_shared_read(read: SharedTagRead) {
-    let _ = SHARED_READ.set(read);
-}
-
-/// The bitmap tag `path` of `source`, through the host's shared read where
-/// one is installed.
-fn read_bitmap_tag(source: &TagSource, path: &str) -> Result<Arc<TagFile>, String> {
-    match SHARED_READ.get() {
-        Some(read) => read(source, path, "bitmap", *b"bitm").map_err(|error| format!("{path}: {error}")),
-        None => {
-            let name = TagFileName::new(u32::from_be_bytes(*b"bitm"), "bitmap", path.replace('/', "\\"));
-            source.load_from_backend(&name).map_err(|error| format!("{path}: {error}"))
-        }
+/// The bitmap tag `path` of `source`, through `host`'s shared read
+/// ([`RenderHost::read_shared_tag`](crate::host::RenderHost::read_shared_tag))
+/// where the burst has a host, else straight from the source's backend.
+fn read_bitmap_tag(host: Option<&Host>, source: &TagSource, path: &str) -> Result<Arc<TagFile>, String> {
+    match host {
+        Some(host) => host.read_shared_tag(source, path, "bitmap", *b"bitm"),
+        None => crate::host::backend_tag(source, path, "bitmap", *b"bitm"),
     }
+    .map_err(|error| format!("{path}: {error}"))
 }
 
 /// A tag read once for a burst: the read's result, which every load in the
@@ -55,12 +41,27 @@ type Slot = Arc<OnceLock<Result<Arc<TagFile>, String>>>;
 /// The bitmap tags one burst of texture decodes has read.
 #[derive(Default)]
 pub struct BurstTags {
+    /// Whose shared read the burst's loads read through
+    /// ([`Self::reading_through`]); none reads each source's backend.
+    host: Option<Host>,
     slots: Mutex<HashMap<String, Slot>>,
     /// Tags read, for tests and measurements.
     reads: std::sync::atomic::AtomicUsize,
 }
 
 impl BurstTags {
+    /// A burst whose loads read their bitmap tags through `host`'s shared
+    /// read (the cache's owner passes it, as it passes the host to its
+    /// loads).
+    pub fn reading_through(host: Option<Host>) -> Self {
+        Self { host, ..Self::default() }
+    }
+
+    /// The host the burst reads through, if any.
+    pub fn host(&self) -> Option<&Host> {
+        self.host.as_ref()
+    }
+
     /// Let go of every tag read so far: the burst is over.
     pub fn clear(&self) {
         self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
@@ -99,10 +100,10 @@ pub fn within<R>(burst: &Arc<BurstTags>, work: impl FnOnce() -> R) -> R {
 /// The bitmap tag `path` of `source`, read through this thread's burst if it
 /// has one (shared with the burst's other loads), else read afresh.
 pub fn bitmap_tag(source: &TagSource, path: &str) -> Result<Arc<TagFile>, String> {
-    let read = || read_bitmap_tag(source, path);
     let Some(burst) = CURRENT.with(|current| current.borrow().clone()) else {
-        return read();
+        return read_bitmap_tag(None, source, path);
     };
+    let read = || read_bitmap_tag(burst.host.as_ref(), source, path);
     let key = format!("{}|{}", source.root_path().display(), path.replace('/', "\\").to_ascii_lowercase());
     let slot = Arc::clone(burst.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_default());
     slot.get_or_init(|| {
