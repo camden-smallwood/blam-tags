@@ -13,9 +13,11 @@
 //!   tag's bounds by the attachment's change colour; radius `radius ×
 //!   lerp(radius modifier)` (`lights_preprocess_scene` MCC `0x7FB590`).
 //! - **Objects** (`find_point_lights_for_object_in_cluster` MCC `0x7F94E0`,
-//!   2-ce §2.7): the two lights reaching the object's sphere (`d < radius +
-//!   object radius`) with the best `brightness(colour) × (1 − d²/r²)`,
-//!   skipping its own under `don't light own object`; c15–c20 of the model
+//!   2-ce §2.7): two lights reaching the object's sphere (`d < radius +
+//!   object radius`) scored `brightness(colour) × (1 − d²/r²)`, kept in two
+//!   slots in the order found (a later light replacing the lowest-scored
+//!   slot when it scores higher; no sort), skipping its own under `don't
+//!   light own object`; c15–c20 of the model
 //!   stages ([`ce_object_point_lights`](blam_sim::objects::lights_halo1::dynamic_light::ce_object_point_lights)).
 //! - **Structure** (`lights_render_diffuse` MCC `0x7FC690`): per light the
 //!   surfaces in its sphere ([`halo1_light_bounding_sphere`]) redrawn by

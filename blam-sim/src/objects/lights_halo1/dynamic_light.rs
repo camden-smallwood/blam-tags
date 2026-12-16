@@ -243,10 +243,14 @@ pub fn ce_object_lights(
 }
 
 /// `lights_prepare_for_object_dynamic` for object `object` whose sphere is
-/// at `center` of `reach` (2-ce §2.7): the two lights with the best score,
-/// as the model stages' six rows; unused rows zero.
+/// at `center` of `reach` (2-ce §2.7): two lights kept as the game keeps
+/// them (`find_point_lights_for_object_in_cluster` `0x7F94E0`,
+/// [`point_light_rows`](crate::objects::lights_halo1::point::point_light_rows)'s
+/// keep: found order, a later light replacing the lowest-scored slot only
+/// when it scores higher; no sort), as the model stages' six rows in slot
+/// order; unused rows zero. `lights` is in discovery order.
 pub fn ce_object_point_lights(lights: &[CeDynamicLight], object: usize, center: [f32; 3], reach: f32, time: f32) -> [[f32; 4]; CE_POINT_LIGHT_ROWS] {
-    let mut found: Vec<([[f32; 4]; 3], f32)> = Vec::new();
+    let mut found: Vec<([[f32; 4]; 3], f32)> = Vec::with_capacity(2);
     for light in lights {
         if light.definition.dont_light_own_object && light.object == object {
             continue;
@@ -258,11 +262,10 @@ pub fn ce_object_point_lights(lights: &[CeDynamicLight], object: usize, center: 
             continue;
         }
         let score = brightness([rows[2][0], rows[2][1], rows[2][2]]) * (1.0 - distance * distance / (radius * radius));
-        found.push((rows, score));
+        crate::objects::lights_halo1::point::keep_light(&mut found, rows, score);
     }
-    found.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut out = [[0.0; 4]; CE_POINT_LIGHT_ROWS];
-    for (index, (rows, _)) in found.iter().take(2).enumerate() {
+    for (index, (rows, _)) in found.iter().enumerate() {
         out[index * 3..index * 3 + 3].copy_from_slice(rows);
     }
     out
@@ -343,8 +346,11 @@ mod tests {
         assert_eq!(light_color(flat, [1.0, 0.5, 0.0, 1.0], [1.0, 0.5, 0.0, 1.0], [0.5, 1.0, 1.0], 0.5), [1.0, 0.5, 0.0]);
     }
 
-    /// An object takes the two brightest lights that reach it; one out of
-    /// reach, and its own under `don't light own object`, are left out.
+    /// An object takes two lights that reach it, kept as the game keeps them
+    /// (`0x7F94E0`, settled in stage 1's IDA pass): in the order found, not
+    /// sorted (this used to sort, brightest first); a later light replaces the
+    /// lowest-scored slot only when it scores higher. One out of reach, and
+    /// its own under `don't light own object`, are left out.
     #[test]
     fn objects_take_the_two_best_lights_in_reach() {
         let mut near = light([0.0, 1.0, 1.0, 1.0], 10.0);
@@ -356,15 +362,27 @@ mod tests {
         let mut own = light([0.0, 1.0, 1.0, 1.0], 10.0);
         own.object = 7;
         own.definition.dont_light_own_object = true;
-        let rows = ce_object_point_lights(&[dim.clone(), far, near, own.clone()], 7, [0.0; 3], 0.5, 0.0);
-        assert_eq!(rows[0][..3], [2.0, 0.0, 0.0], "the brightest first");
-        assert_eq!(rows[0][3], 0.01, "1 / r²");
-        assert_eq!(rows[3][..3], [1.0, 0.0, 0.0], "then the dim one");
-        // The control: for another object its own light counts and wins.
-        let other = ce_object_point_lights(&[dim, own], 3, [0.0; 3], 0.5, 0.0);
-        assert_eq!(other[0][..3], [0.0, 0.0, 0.0]);
-        assert_eq!(other[0][3], 0.01);
-        assert_eq!(other[2][..3], [1.0, 1.0, 1.0]);
+        let rows = ce_object_point_lights(&[dim.clone(), far, near.clone(), own.clone()], 7, [0.0; 3], 0.5, 0.0);
+        assert_eq!(rows[0][..3], [1.0, 0.0, 0.0], "the dim one, found first, keeps slot 0");
+        assert_eq!(rows[3][..3], [2.0, 0.0, 0.0], "then the bright one");
+        assert_eq!(rows[3][3], 0.01, "1 / r²");
+        // The control: for another object its own light counts.
+        let other = ce_object_point_lights(&[dim.clone(), own.clone()], 3, [0.0; 3], 0.5, 0.0);
+        assert_eq!(other[0][..3], [1.0, 0.0, 0.0]);
+        assert_eq!(other[3][..3], [0.0, 0.0, 0.0]);
+        assert_eq!(other[3][3], 0.01);
+        assert_eq!(other[5][..3], [1.0, 1.0, 1.0]);
+        // A third light that scores higher replaces the lowest slot (dim's);
+        // one scoring lower than both is dropped.
+        let third = ce_object_point_lights(&[dim.clone(), near.clone(), own], 3, [0.0; 3], 0.5, 0.0);
+        assert_eq!(third[0][..3], [0.0, 0.0, 0.0], "own replaced dim in slot 0");
+        assert_eq!(third[3][..3], [2.0, 0.0, 0.0]);
+        let mut dimmer = dim.clone();
+        dimmer.definition.color_lower = [0.0, 0.1, 0.1, 0.1];
+        dimmer.definition.color_upper = [0.0, 0.1, 0.1, 0.1];
+        let kept = ce_object_point_lights(&[near, dim, dimmer], 7, [0.0; 3], 0.5, 0.0);
+        assert_eq!(kept[0][..3], [2.0, 0.0, 0.0]);
+        assert_eq!(kept[3][..3], [1.0, 0.0, 0.0], "the dimmer third is dropped");
     }
 
     /// A light whose `primary scale` reads an object without functions
