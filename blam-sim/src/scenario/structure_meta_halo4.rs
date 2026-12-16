@@ -37,6 +37,8 @@ use blam_tags::math::{RealArgbColor, RealEulerAngles3d, RealPoint3d, RealQuatern
 use blam_tags::{TagFieldData, TagStruct};
 
 use crate::geometry::geometry_sampling::quaternion_basis;
+use crate::models::render_model_markers::RenderModelPreviewMarker;
+use crate::scenario::scenario_level_assembly_halo4::Halo4AttachedAtFlag;
 use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::{
     BspPolicy, CutsceneFlag, DeviceData, MergeSource, ObjectIdSource, ObjectName, Placement, PlacementFlags, PlacementSource, ScenarioModel,
@@ -389,5 +391,144 @@ fn copy_airprobes(root: &TagStruct<'_>, bsp: BspIndex, out: &mut StructureMetaMe
             name: e.read_string_id("airprobe name").unwrap_or_default(),
             bsp,
         });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The effects `structure_meta` starts at its cutscene flags
+// (`EffectsSpawnScenarioEffects`): which start, and their frame and markers
+
+const IDENTITY_AXES: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// The forward and up `EffectsSpawnScenarioEffects` hands its effect
+/// vector from a flag's facing (yaw, pitch, roll):
+/// `Vectors3dFromEulerAngles3dYPR` (X 0x829F8A40, M 0x1400A8660). The
+/// facing comes from the marker's quaternion (`quaternion_to_euler`), whose
+/// roll sits a quarter turn off the quaternion's own up: this "up" is the
+/// quaternion's left, and the game keeps it.
+pub fn flag_vectors(facing: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let [yaw, pitch, roll] = facing;
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let (sr, cr) = roll.sin_cos();
+    let forward = [cp * cy, cp * sy, sp];
+    let up = [-sr * cy * sp - cr * sy, -sr * sy * sp + cr * cy, sr * cp];
+    (forward, up)
+}
+
+/// A flag's frame at its position, scale 1: the effect vector's forward and
+/// up ([`flag_vectors`]) through `matrix4x3_from_point_and_vectors`, as
+/// `effect_marker_list_get_marker` (X 0x82F10CD0) builds each location's
+/// matrix (left = up × forward).
+pub fn flag_transform(position: [f32; 3], facing: [f32; 3]) -> [f32; 12] {
+    let (forward, up) = flag_vectors(facing);
+    crate::math::bounds::frame([forward, crate::math::bounds::cross(up, forward), up], position, 1.0)
+}
+
+/// The flagged effects `EffectsSpawnScenarioEffects` creates, in list
+/// order: each with a tag, unless one of the same tag (letter case folded)
+/// already stands at the same point [the point comparison's tolerance is
+/// not read: exact].
+pub fn spawned_flag_effects(effects: &[Halo4AttachedAtFlag]) -> Vec<&Halo4AttachedAtFlag> {
+    let mut spawned: Vec<&Halo4AttachedAtFlag> = Vec::new();
+    for effect in effects {
+        if effect.tag.path.is_empty() {
+            continue;
+        }
+        let standing = spawned.iter().any(|known| known.position == effect.position && known.tag.path.eq_ignore_ascii_case(&effect.tag.path));
+        if !standing {
+            spawned.push(effect);
+        }
+    }
+    spawned
+}
+
+/// The markers an effect started at a flag locates at, in the flag's space:
+/// every location name in `names` at the flag's origin along the flag's own
+/// axes. The spawn's one effect vector is the flag, so no name (`gravity`
+/// and `up` included) finds another (module doc).
+pub fn flag_markers(names: &[String]) -> Vec<RenderModelPreviewMarker> {
+    names
+        .iter()
+        .map(|name| RenderModelPreviewMarker {
+            name: name.clone(),
+            node_index: 0,
+            position: [0.0; 3],
+            axes: IDENTITY_AXES,
+            scale: 1.0,
+            only_under: None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+
+    /// A flag's frame stands at the flag and turns by its facing as the
+    /// game's spawn does (`Vectors3dFromEulerAngles3dYPR`, then left = up ×
+    /// forward): no facing looks down +x with up on +y; a quarter yaw turns
+    /// forward onto +y (the control: the unturned forward stays on +x).
+    #[test]
+    fn a_flag_places_and_turns_its_effect() {
+        let still = flag_transform([1.0, 2.0, 3.0], [0.0; 3]);
+        assert_eq!(&still[9..], &[1.0, 2.0, 3.0]);
+        assert_eq!(&still[..3], &[1.0, 0.0, 0.0]);
+        assert_eq!(&still[6..9], &[0.0, 1.0, 0.0], "up of no facing is +y");
+        assert_eq!(&still[3..6], &[0.0, 0.0, -1.0], "left = up × forward");
+        let turned = flag_transform([0.0; 3], [std::f32::consts::FRAC_PI_2, 0.0, 0.0]);
+        assert!(turned[0].abs() < 1e-6 && (turned[1] - 1.0).abs() < 1e-6, "forward {:?}", &turned[..3]);
+        assert!((turned[6] + 1.0).abs() < 1e-6, "up onto −x: {:?}", &turned[6..9]);
+        assert_ne!(still[..3], turned[..3]);
+    }
+
+    /// z11_valhalla's `structure_meta` markers (quaternions copied from the
+    /// kit tag) through the cutscene flag's facing (`quaternion_to_euler`)
+    /// and the spawn's vectors: forward is the quaternion's forward, the
+    /// effect's up the quaternion's left, its left the quaternion's down.
+    /// The east launch pad (`fx_launchpad_rt_04`) points up and west, away
+    /// from its base at x 162; the waterfall ridge's sheet stands upright.
+    /// The control: the placements' `euler_basis` of the same facing points
+    /// the launch pad down into its base (the reported backwards man cannon)
+    /// and lays the waterfall's up sideways.
+    #[test]
+    fn valhalla_markers_face_as_the_game_turns_them() {
+        use crate::render::render_objects_static_lighting::euler_basis;
+        use blam_tags::math::{RealEulerAngles3d, RealQuaternion};
+        let near = |a: &[f32], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+        let launch_pad = RealQuaternion { i: -0.365283, j: -0.000000000000000022367137, k: -0.9308965, w: 0.00000000000000005700098 };
+        let ridge = RealQuaternion { i: 0.30031478, j: -0.6461943, k: -0.63600403, w: 0.29621428 };
+        let marker_2 = RealQuaternion { i: -0.13882121, j: -0.3378763, k: -0.35377556, w: 0.86105233 };
+        for q in [launch_pad, ridge, marker_2] {
+            let a = quaternion_to_euler(q);
+            let t = flag_transform([0.0; 3], [a.yaw, a.pitch, a.roll]);
+            let [forward, left, up] = quaternion_basis(q);
+            assert!(near(&t[..3], forward), "forward {:?} vs the quaternion's {forward:?}", &t[..3]);
+            assert!(near(&t[6..9], left), "up {:?} vs the quaternion's left {left:?}", &t[6..9]);
+            assert!(near(&t[3..6], up.map(|v| -v)), "left {:?} vs the quaternion's down", &t[3..6]);
+        }
+        let pad = quaternion_to_euler(launch_pad);
+        let t = flag_transform([162.615, 93.3352, 6.0714], [pad.yaw, pad.pitch, pad.roll]);
+        assert!(t[0] < -0.7 && t[2] > 0.6, "the launch pad points up and west: {:?}", &t[..3]);
+        let control = euler_basis(RealEulerAngles3d { yaw: pad.yaw, pitch: pad.pitch, roll: pad.roll });
+        assert!(control[0][2] < -0.6, "the control: the placements' basis points the pad down ({:?})", control[0]);
+        let a = quaternion_to_euler(ridge);
+        let t = flag_transform([0.0; 3], [a.yaw, a.pitch, a.roll]);
+        assert!(t[8] > 0.99, "the ridge sheet's up is the world's: {:?}", &t[6..9]);
+        let control = euler_basis(RealEulerAngles3d { yaw: a.yaw, pitch: a.pitch, roll: a.roll });
+        assert!(control[2][2].abs() < 0.1, "the control: the placements' basis lays it sideways ({:?})", control[2]);
+    }
+
+    /// Every location, `gravity` included, sits at the flag's origin on the
+    /// flag's own axes: the spawn's one effect vector is the flag, and a
+    /// name no vector carries falls back to it (`effect_build_locations`).
+    #[test]
+    fn every_location_takes_the_flag() {
+        let names = vec![String::new(), "Gravity".to_owned(), "up".to_owned(), "smoke_marker".to_owned()];
+        let markers = flag_markers(&names);
+        assert_eq!(markers.len(), 4);
+        assert!(markers.iter().all(|m| m.position == [0.0; 3] && m.scale == 1.0 && m.axes == IDENTITY_AXES));
+        assert_eq!(markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["", "Gravity", "up", "smoke_marker"]);
+        assert!(flag_markers(&[]).is_empty(), "the control: no names, no markers");
     }
 }
