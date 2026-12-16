@@ -498,7 +498,7 @@ mod view_slot_tests {
 use blam_sim::render::render_blend::RenderMethodDefinitionBlend;
 use blam_sim::render::render_lightmap_shadows::ShadowApplyQuality;
 
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_tags::render_method::RenderMethodDefinition;
 use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
 use blam_shade::shader_compiler::shader_define_gen3::base_defines;
@@ -761,7 +761,7 @@ impl Halo3Shaders {
             options: options.to_vec(),
             entry: entry.to_owned(),
             vertex_type: vertex.index(),
-            own_albedo: definition.blend(options) != Gen3Blend::Opaque,
+            own_albedo: definition.blend(options) != AlphaBlendMode::Opaque,
             backend: Backend::Wgpu450,
             states: states.iter().map(|(name, id)| ((*name).to_owned(), *id)).collect(),
         })
@@ -793,7 +793,7 @@ impl Halo3Shaders {
         if let Some(known) = self.passes.get(&key) {
             return known.clone().map_err(|error| error.to_string());
         }
-        let own_albedo = definition.blend(options) != Gen3Blend::Opaque;
+        let own_albedo = definition.blend(options) != AlphaBlendMode::Opaque;
         let layout = if water { WATER_LAYOUT } else { halo3_layout(vertex) };
         let made = self
             .sources
@@ -1184,7 +1184,7 @@ use blam_tags::render_method::RenderMethod;
 /// passes, and the flags its blend and family set.
 pub struct CompiledPasses {
     pub(crate) dialect: RenderMethodDialect,
-    pub(crate) blend: Gen3Blend,
+    pub(crate) blend: AlphaBlendMode,
     pub(crate) decal: bool,
     pub(crate) decal_modulates_specular: bool,
     pub(crate) after_lighting: bool,
@@ -1229,7 +1229,7 @@ pub fn compile_passes(
         .chain(&["albedo"])
         .find(|entry| definition.entry_points.iter().any(|known| known == *entry))
         .ok_or("no lit entry point")?;
-    let opaque = blend == Gen3Blend::Opaque;
+    let opaque = blend == AlphaBlendMode::Opaque;
     let dialect = sources.dialect();
     let rules = reader.render_rules().gen3;
     let has = |entry: &str| definition.entry_points.iter().any(|known| known == entry);

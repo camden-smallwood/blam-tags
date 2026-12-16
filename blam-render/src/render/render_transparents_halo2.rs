@@ -50,7 +50,7 @@ use blam_sim::render::render_quads::AntennaQuad;
 use blam_sim::render::render_view::camera_view_frame;
 use blam_sim::effects::effects::EffectOnsets;
 use crate::render::render::ModelGpuFrame;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::effects::contrails_halo2::H2ContrailField;
 use blam_sim::effects::contrails_halo2::H2ContrailQuad;
 use blam_sim::objects::lights_halo2::AttachmentDraw;
@@ -144,7 +144,7 @@ impl H2SpriteSimulations {
             let colors = frame.change_colors_of_object(at.object);
             for volume in at.volumes() {
                 let Some(image) = uploadable(volume.bitmap()) else { continue };
-                let look = QuadLook::Widget(if volume.fuzzy() { Gen3Blend::Additive } else { Gen3Blend::PreMultiplied });
+                let look = QuadLook::Widget(if volume.fuzzy() { AlphaBlendMode::Additive } else { AlphaBlendMode::PreMultipliedAlpha });
                 let draw = AttachmentDraw { values, change_colors: &colors, bones, view: &view, time, onset };
                 at.quads(volume, draw, &mut self.volume_quads);
                 quads.extend(self.volume_quads.iter().map(|quad| plain_quad(&image, look, quad.corners, [quad.color; 4])));
@@ -158,7 +158,7 @@ impl H2SpriteSimulations {
             for arc in at.arcs() {
                 let Some(image) = uploadable(arc.bitmap()) else { continue };
                 at.quads(arc, values, bones, &view, time, &mut self.liquid);
-                let look = QuadLook::Widget(Gen3Blend::PreMultiplied);
+                let look = QuadLook::Widget(AlphaBlendMode::PreMultipliedAlpha);
                 quads.extend(self.liquid.quads.iter().map(|quad| plain_quad(&image, look, quad.corners, [quad.color; 4])));
             }
         }
@@ -185,7 +185,7 @@ impl H2SpriteSimulations {
                 continue;
             }
             let Some(image) = uploadable(Some(&antenna.image)) else { continue };
-            let look = if antenna.has_spring() { QuadLook::Widget(Gen3Blend::AlphaBlend) } else { QuadLook::Antenna };
+            let look = if antenna.has_spring() { QuadLook::Widget(AlphaBlendMode::AlphaBlend) } else { QuadLook::Antenna };
             quads.extend(antenna.quads(bones, &view, None).iter().map(|quad| plain_quad(&image, look, quad.corners, [quad.color; 4])));
         }
         for (index, at) in h2.flares.iter().enumerate() {

@@ -117,15 +117,16 @@ impl H4ShaderSource {
 /// which effect shaders compare `vs_alpha_blend_mode` and
 /// `ps_alpha_blend_mode` against (`blend_modes.fxh`) [inferred: the engine's
 /// compile passes them]. Built once from the engine's
-/// [`MaterialAlphaBlendMode`](blam_tags::material::MaterialAlphaBlendMode),
-/// whose options are the definitions' by name and order; its strings live
+/// [`AlphaBlendMode`](blam_tags::render_method::AlphaBlendMode), whose
+/// first [`HALO4_COUNT`](blam_tags::render_method::AlphaBlendMode::HALO4_COUNT)
+/// options are the definitions' by name and order; its strings live
 /// for the process.
 pub static H4_DEFINES: std::sync::LazyLock<Vec<(&'static str, &'static str)>> =
     std::sync::LazyLock::new(|| {
         use blam_tags::SchemaEnum;
-        use blam_tags::material::MaterialAlphaBlendMode;
+        use blam_tags::render_method::AlphaBlendMode;
         std::iter::once(("DX_VERSION", "11"))
-            .chain(MaterialAlphaBlendMode::variants().iter().map(|&mode| {
+            .chain(AlphaBlendMode::variants()[..AlphaBlendMode::HALO4_COUNT].iter().map(|&mode| {
                 let name: &'static str = format!("BLEND_MODE_{}", mode.schema_name()).leak();
                 let index: &'static str = mode.to_index().to_string().leak();
                 (name, index)
@@ -343,10 +344,10 @@ mod tests {
     #[test]
     fn every_blend_mode_is_defined_by_its_name_and_index() {
         use blam_tags::SchemaEnum;
-        use blam_tags::material::MaterialAlphaBlendMode as Mode;
-        assert_eq!(H4_DEFINES.len(), 1 + Mode::variants().len());
+        use blam_tags::render_method::AlphaBlendMode as Mode;
+        assert_eq!(H4_DEFINES.len(), 1 + Mode::HALO4_COUNT);
         assert_eq!(H4_DEFINES[0], ("DX_VERSION", "11"));
-        for &mode in Mode::variants() {
+        for &mode in &Mode::variants()[..Mode::HALO4_COUNT] {
             let name = format!("BLEND_MODE_{}", mode.schema_name());
             let index = (mode as u8).to_string();
             assert!(

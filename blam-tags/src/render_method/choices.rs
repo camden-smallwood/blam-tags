@@ -18,7 +18,7 @@
 //! position. It is the canonical home for what protomorph previously did
 //! locally in its `CategoryChoices`.
 
-use super::bake::BlendDialect;
+use super::dialect::RenderMethodDialect;
 use super::types::{AlphaBlendMode, RenderMethod, RenderMethodDefinition};
 
 /// One resolved category choice.
@@ -96,7 +96,7 @@ impl RenderMethodChoices {
 
     /// Resolve the `blend_mode` category to the runtime [`AlphaBlendMode`]
     /// **by name** (order- and drift-proof), by the same rule the bake uses
-    /// ([`BlendDialect::mode_index`]): the first table entry the name starts
+    /// ([`RenderMethodDialect::mode_index`]): the first table entry the name starts
     /// with, so H3's `add_src_times_srcalpha_accum_alpha` is
     /// `add_src_times_srcalpha` and Reach's `alpha_blend_constant` is
     /// `alpha_blend`, and a name matching nothing is `opaque`, as the engine
@@ -104,7 +104,7 @@ impl RenderMethodChoices {
     /// for Reach's own modes past Halo 3's thirteen (`minimum`,
     /// `apply_shadow_into_shadow_mask`, ...), which [`AlphaBlendMode`] does
     /// not hold.
-    pub fn blend_mode(&self, dialect: BlendDialect) -> Option<AlphaBlendMode> {
+    pub fn blend_mode(&self, dialect: RenderMethodDialect) -> Option<AlphaBlendMode> {
         let index = dialect.mode_index(self.get("blend_mode")?);
         AlphaBlendMode::from_index(index as i128)
     }
@@ -132,14 +132,14 @@ mod tests {
     #[test]
     fn blend_mode_names_resolve_by_prefix_as_the_bake_reads_them() {
         let accum = choosing("add_src_times_srcalpha_accum_alpha");
-        assert_eq!(accum.blend_mode(BlendDialect::Halo3), Some(AlphaBlendMode::AddSrcTimesSrcAlpha));
+        assert_eq!(accum.blend_mode(RenderMethodDialect::Halo3), Some(AlphaBlendMode::AddSrcTimesSrcAlpha));
         let constant = choosing("alpha_blend_constant");
-        assert_eq!(constant.blend_mode(BlendDialect::Reach), Some(AlphaBlendMode::AlphaBlend));
-        assert_eq!(choosing("minimum").blend_mode(BlendDialect::Reach), None);
+        assert_eq!(constant.blend_mode(RenderMethodDialect::Reach), Some(AlphaBlendMode::AlphaBlend));
+        assert_eq!(choosing("minimum").blend_mode(RenderMethodDialect::Reach), None);
         // Both games compare case and all (H3 tool `blend_mode_from_string`
         // is a `strncmp` loop), so a capitalised name matches nothing.
-        assert_eq!(choosing("ADDITIVE").blend_mode(BlendDialect::Halo3), Some(AlphaBlendMode::Opaque));
-        assert_eq!(choosing("ADDITIVE").blend_mode(BlendDialect::Reach), Some(AlphaBlendMode::Opaque));
-        assert_eq!(RenderMethodChoices { choices: Vec::new() }.blend_mode(BlendDialect::Halo3), None);
+        assert_eq!(choosing("ADDITIVE").blend_mode(RenderMethodDialect::Halo3), Some(AlphaBlendMode::Opaque));
+        assert_eq!(choosing("ADDITIVE").blend_mode(RenderMethodDialect::Reach), Some(AlphaBlendMode::Opaque));
+        assert_eq!(RenderMethodChoices { choices: Vec::new() }.blend_mode(RenderMethodDialect::Halo3), None);
     }
 }

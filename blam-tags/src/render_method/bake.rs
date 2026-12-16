@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 
+use super::dialect::RenderMethodDialect;
+
 use crate::typed_enums::Enum;
 
 use super::types::{
@@ -18,7 +20,7 @@ use super::types::{
     RenderMethodClass, RenderMethodDefinitionCategory, RenderMethodOption,
     RenderMethodOptionParameter, RenderMethodParameter, RenderMethodParameterType,
     RenderMethodPostprocessDefinition, RenderMethodPostprocessTexture, RenderMethodTemplate,
-    TagBlockIndex,
+    TagBlockRange,
 };
 
 use super::cbuffer::{
@@ -35,7 +37,7 @@ pub enum BakeError {
     /// `bool_constants` u32. The engine has the same assert.
     TooManyBooleanConstants,
     /// A packed index the bake writes does not fit its field: a
-    /// `TagBlockIndex` start past 1023 or count past 63, or an overlay index
+    /// `TagBlockRange` start past 1023 or count past 63, or an overlay index
     /// past 255 in a routing entry's one-byte source. Only a pathological
     /// tag (over a thousand overlays or routing entries) gets here.
     IndexOverflow,
@@ -59,7 +61,7 @@ impl std::error::Error for BakeError {}
 // Animated overlay split — sub_140C4F690
 // =============================================================================
 
-/// Per-rmop-parameter overlay TagBlockIndex (start: index into
+/// Per-rmop-parameter overlay TagBlockRange (start: index into
 /// [`RenderMethodPostprocessDefinition::overlays`], count: how many).
 #[derive(Debug, Clone, Default)]
 struct OverlayMap {
@@ -68,13 +70,13 @@ struct OverlayMap {
     /// into `real_constants` Stage 2 instead.
     overlays: Vec<RenderMethodAnimatedParameter>,
     /// Indexed by rmop-chain position: (overlay_start, overlay_count)
-    /// packed as a [`TagBlockIndex`] (start:10 / count:6) ready to write
+    /// packed as a [`TagBlockRange`] (start:10 / count:6) ready to write
     /// into a texture_constant's `texture_transform_overlay_index`.
-    per_rmop_param: Vec<TagBlockIndex>,
+    per_rmop_param: Vec<TagBlockRange>,
 }
 
 impl OverlayMap {
-    fn for_rmop_param(&self, idx: usize) -> TagBlockIndex {
+    fn for_rmop_param(&self, idx: usize) -> TagBlockRange {
         self.per_rmop_param
             .get(idx)
             .copied()
@@ -94,7 +96,7 @@ fn split_animated_parameters(
     rmop_chain: &[RenderMethodOptionParameter],
 ) -> Result<OverlayMap, BakeError> {
     let mut overlays: Vec<RenderMethodAnimatedParameter> = Vec::new();
-    let mut per_rmop_param: Vec<TagBlockIndex> = Vec::with_capacity(rmop_chain.len());
+    let mut per_rmop_param: Vec<TagBlockRange> = Vec::with_capacity(rmop_chain.len());
 
     for op in rmop_chain {
         let start = overlays.len();
@@ -118,9 +120,9 @@ fn split_animated_parameters(
         // is also zero. Avoids leaking the "next overlay slot" into idle
         // texture entries' texture_transform_overlay_index.
         let packed = if count == 0 {
-            TagBlockIndex::default()
+            TagBlockRange::default()
         } else {
-            TagBlockIndex::try_new(start, count).ok_or(BakeError::IndexOverflow)?
+            TagBlockRange::try_new(start, count).ok_or(BakeError::IndexOverflow)?
         };
         per_rmop_param.push(packed);
     }
@@ -245,7 +247,7 @@ pub(super) fn bake_texture(
         comparison_function: op.default_comparison_function.get(),
         extern_texture_mode: None,
         texture_transform_constant_index: -1,
-        texture_transform_overlay_indices: TagBlockIndex::default(),
+        texture_transform_overlay_indices: TagBlockRange::default(),
     };
     if let Some(rm) = rm.filter(|rm| !rm.bitmap_path.is_empty()) {
         let set = |flag: i16| rm.bitmap_flags & flag != 0;
@@ -305,7 +307,7 @@ fn bake_texture_constant(
             comparison_function: BitmapComparisonFunction::Never,
             extern_texture_mode: None,
             texture_transform_constant_index: -1,
-            texture_transform_overlay_indices: TagBlockIndex::default(),
+            texture_transform_overlay_indices: TagBlockRange::default(),
         };
     };
     let mut texture = bake_texture(op, find_rmsh_override(rmsh, op));
@@ -538,20 +540,14 @@ pub const REACH_BLEND_MODES: [&str; 18] = [
     "minimum",
 ];
 
-/// Which game's rule turns the chosen `blend_mode` option into a blend mode.
-/// Both compare the name as a prefix, case and all, first match wins: Halo 3
-/// and ODST against [`BLEND_MODES`] (H3 tool `blend_mode_from_string`, a
-/// `strncmp` loop), Reach against its longer [`REACH_BLEND_MODES`]; Reach also gives
-/// `shader_glass` alpha blend when its definition has no `blend_mode`
-/// category (ManagedBlam Reach `c_render_method::postprocess`, sub_1807F2490).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BlendDialect {
-    #[default]
-    Halo3,
-    Reach,
-}
-
-impl BlendDialect {
+/// Each game's rule for turning the chosen `blend_mode` option into a blend
+/// mode. Both compare the name as a prefix, case and all, first match wins:
+/// Halo 3 and ODST against [`BLEND_MODES`] (H3 tool `blend_mode_from_string`,
+/// a `strncmp` loop), Reach against its longer [`REACH_BLEND_MODES`]; Reach
+/// also gives `shader_glass` alpha blend when its definition has no
+/// `blend_mode` category (ManagedBlam Reach `c_render_method::postprocess`,
+/// sub_1807F2490).
+impl RenderMethodDialect {
     /// The option name's index into this dialect's table: the first entry
     /// the name starts with, or 0 (`opaque`) when none does.
     pub fn mode_index(self, option_name: &str) -> usize {
@@ -585,7 +581,7 @@ pub fn resolve_reach_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefiniti
     let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories.get(at)?.options.get(o)) else {
         return 0;
     };
-    BlendDialect::Reach.mode_index(&option.option_name) as i32
+    RenderMethodDialect::Reach.mode_index(&option.option_name) as i32
 }
 
 /// The chosen `blend_mode` option as an index into [`BLEND_MODES`], which is
@@ -599,7 +595,7 @@ pub fn resolve_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefinition) ->
     let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories.get(at)?.options.get(o)) else {
         return 0;
     };
-    BlendDialect::Halo3.mode_index(&option.option_name) as i32
+    RenderMethodDialect::Halo3.mode_index(&option.option_name) as i32
 }
 
 // =============================================================================
@@ -617,7 +613,7 @@ pub fn resolve_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefinition) ->
 /// - `type_specific`     ← rmt2's original `source_index` (rmt2 param table idx)
 ///
 /// Returns the count of entries appended; caller packs `(start, count)`
-/// into a TagBlockIndex for the per-pass field.
+/// into a TagBlockRange for the per-pass field.
 /// What every pass's routing is filtered against: the template's routing table, the
 /// option parameters and their index by name, and the overlays they made.
 #[derive(Clone, Copy)]
@@ -639,7 +635,7 @@ struct RoutingFilter {
 fn filter_routing_pass(
     pp_routing_info: &mut Vec<super::types::RenderMethodRoutingInfo>,
     sources: RoutingSources<'_>,
-    rmt2_pass_field: TagBlockIndex,
+    rmt2_pass_field: TagBlockRange,
     rmt2_param_names: &[String],
     filter: RoutingFilter,
 ) -> Result<usize, BakeError> {
@@ -683,7 +679,7 @@ fn filter_routing_pass(
 
 /// Mirror of `sub_140C4D8D0`. Inherits `entry_points` and `passes` *count*
 /// from the rmt2 template, then rebuilds `routing_info` and each pass's
-/// 3 TagBlockIndex fields by filtering rmt2.routing_info via
+/// 3 TagBlockRange fields by filtering rmt2.routing_info via
 /// [`filter_routing_pass`] per (pass × field-category).
 ///
 /// **Gated on overlay count**: the engine only runs this whole block
@@ -701,7 +697,7 @@ fn filter_routing_pass(
 /// - **pixel_real**:    same as vertex_real
 ///
 /// The output `pp.routing_info` is populated in entry-point traversal
-/// order (not rmt2.passes order) — each pass's TagBlockIndex slice is
+/// order (not rmt2.passes order) — each pass's TagBlockRange slice is
 /// contiguous in the final routing_info block.
 fn populate_routing_from_rmt2(
     pp: &mut RenderMethodPostprocessDefinition,
@@ -791,11 +787,11 @@ fn populate_routing_from_rmt2(
             // Engine semantic (mirrors sub_140C4F690 overlay packing):
             // when `count == 0`, the start field is also zero. Avoids
             // leaking the "next free routing slot" into idle pass fields.
-            fn pack(start: usize, count: usize) -> Result<TagBlockIndex, BakeError> {
+            fn pack(start: usize, count: usize) -> Result<TagBlockRange, BakeError> {
                 if count == 0 {
-                    Ok(TagBlockIndex::default())
+                    Ok(TagBlockRange::default())
                 } else {
-                    TagBlockIndex::try_new(start, count).ok_or(BakeError::IndexOverflow)
+                    TagBlockRange::try_new(start, count).ok_or(BakeError::IndexOverflow)
                 }
             }
             let Some(pass_slot) = pp.passes.get_mut(pass_idx) else { continue };
@@ -830,7 +826,7 @@ impl RenderMethod {
         rmdf: &RenderMethodDefinition,
         rmt2: &RenderMethodTemplate,
         load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
-        dialect: BlendDialect,
+        dialect: RenderMethodDialect,
         eval_time: f32,
     ) -> Result<(), BakeError> {
         self.bake_with_ctx(rmdf, rmt2, load_rmop, dialect, &DefaultEvalContext { eval_time })
@@ -846,7 +842,7 @@ impl RenderMethod {
         rmdf: &RenderMethodDefinition,
         rmt2: &RenderMethodTemplate,
         load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
-        dialect: BlendDialect,
+        dialect: RenderMethodDialect,
         ctx: &dyn RenderMethodEvalContext,
     ) -> Result<(), BakeError> {
         // Idempotency: bail if the rmsh already carries baked data. Skips
@@ -1158,8 +1154,8 @@ mod tests {
     /// capitalised option name matches nothing and bakes as `opaque`.
     #[test]
     fn halo3_matches_case_and_all() {
-        assert_eq!(BlendDialect::Halo3.mode_index("Alpha_blend"), 0);
-        assert_eq!(BlendDialect::Halo3.mode_index("alpha_blend"), 3);
+        assert_eq!(RenderMethodDialect::Halo3.mode_index("Alpha_blend"), 0);
+        assert_eq!(RenderMethodDialect::Halo3.mode_index("alpha_blend"), 3);
     }
 
     #[test]
@@ -1194,7 +1190,7 @@ mod tests {
         }
     }
 
-    fn baked_blend_mode(mut rmsh: RenderMethod, rmdf: &RenderMethodDefinition, dialect: BlendDialect) -> i32 {
+    fn baked_blend_mode(mut rmsh: RenderMethod, rmdf: &RenderMethodDefinition, dialect: RenderMethodDialect) -> i32 {
         rmsh.postprocess_definition = Some(RenderMethodPostprocessDefinition {
             template_path: r"shaders\shader_templates\_0".to_owned(),
             ..Default::default()
@@ -1210,16 +1206,16 @@ mod tests {
     fn a_reach_bake_uses_reachs_blend_table() {
         let mut rmdf = definition(0, "", &[&["minimum", "apply_shadow_into_shadow_mask"]]);
         rmdf.categories[0].category_name = "blend_mode".to_owned();
-        assert_eq!(baked_blend_mode(method(&[0]), &rmdf, BlendDialect::Reach), 17);
-        assert_eq!(baked_blend_mode(method(&[1]), &rmdf, BlendDialect::Reach), 13);
-        assert_eq!(baked_blend_mode(method(&[0]), &rmdf, BlendDialect::Halo3), 0);
+        assert_eq!(baked_blend_mode(method(&[0]), &rmdf, RenderMethodDialect::Reach), 17);
+        assert_eq!(baked_blend_mode(method(&[1]), &rmdf, RenderMethodDialect::Reach), 13);
+        assert_eq!(baked_blend_mode(method(&[0]), &rmdf, RenderMethodDialect::Halo3), 0);
 
         let plain = definition(0, "", &[&["a"]]);
         let mut glass = method(&[0]);
         glass.group_tag = u32::from_be_bytes(*b"rmgl");
         glass.class = RenderMethodClass::Glass;
-        assert_eq!(baked_blend_mode(glass.clone(), &plain, BlendDialect::Reach), 3);
-        assert_eq!(baked_blend_mode(glass, &plain, BlendDialect::Halo3), 0);
+        assert_eq!(baked_blend_mode(glass.clone(), &plain, RenderMethodDialect::Reach), 3);
+        assert_eq!(baked_blend_mode(glass, &plain, RenderMethodDialect::Halo3), 0);
     }
 
     #[test]
@@ -1239,10 +1235,10 @@ mod tests {
     fn block_index_packing_matches_engine() {
         // shrine_clouds_sandstorm detail_map: overlays start=0, count=2
         // → tagtool dumps `TextureTransformOverlayIndices.Integer 2048` = 0x800.
-        let bi = TagBlockIndex::new(0, 2);
+        let bi = TagBlockRange::new(0, 2);
         assert_eq!(bi.0, 0x800);
         // detail_map2: start=2, count=2 → tagtool dumps 2050 = 0x802.
-        let bi = TagBlockIndex::new(2, 2);
+        let bi = TagBlockRange::new(2, 2);
         assert_eq!(bi.0, 0x802);
     }
 
@@ -1250,10 +1246,10 @@ mod tests {
     /// with its high bits lost.
     #[test]
     fn block_index_refuses_what_its_fields_cannot_hold() {
-        assert_eq!(TagBlockIndex::try_new(2, 2), Some(TagBlockIndex::new(2, 2)));
-        assert_eq!(TagBlockIndex::try_new(1023, 63), Some(TagBlockIndex::new(1023, 63)));
-        assert_eq!(TagBlockIndex::try_new(1024, 1), None);
-        assert_eq!(TagBlockIndex::try_new(0, 64), None);
-        assert_eq!(TagBlockIndex::try_new(70_000, 1), None);
+        assert_eq!(TagBlockRange::try_new(2, 2), Some(TagBlockRange::new(2, 2)));
+        assert_eq!(TagBlockRange::try_new(1023, 63), Some(TagBlockRange::new(1023, 63)));
+        assert_eq!(TagBlockRange::try_new(1024, 1), None);
+        assert_eq!(TagBlockRange::try_new(0, 64), None);
+        assert_eq!(TagBlockRange::try_new(70_000, 1), None);
     }
 }

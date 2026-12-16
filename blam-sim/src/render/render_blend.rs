@@ -2,66 +2,12 @@
 
 use blam_tags::render_method::RenderMethodDefinition;
 use blam_tags::render_method::dialect::RenderMethodDialect;
-use blam_tags::render_method::{BLEND_MODES, BlendDialect};
-
-/// `global_render_method`'s `blend_mode`, in its option order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Gen3Blend {
-    Opaque,
-    Additive,
-    Multiply,
-    AlphaBlend,
-    DoubleMultiply,
-    PreMultiplied,
-    Maximum,
-    MultiplyAdd,
-    AddSrcTimesDstAlpha,
-    AddSrcTimesSrcAlpha,
-    InvAlphaBlend,
-    MotionBlurStatic,
-    MotionBlurInhibit,
-    AddSrcTimesSrcAlphaAccumAlpha,
-}
-
-impl Gen3Blend {
-    /// In `BLEND_MODES`' order.
-    pub const ALL: [Self; BLEND_MODES.len()] = [
-        Self::Opaque,
-        Self::Additive,
-        Self::Multiply,
-        Self::AlphaBlend,
-        Self::DoubleMultiply,
-        Self::PreMultiplied,
-        Self::Maximum,
-        Self::MultiplyAdd,
-        Self::AddSrcTimesDstAlpha,
-        Self::AddSrcTimesSrcAlpha,
-        Self::InvAlphaBlend,
-        Self::MotionBlurStatic,
-        Self::MotionBlurInhibit,
-        Self::AddSrcTimesSrcAlphaAccumAlpha,
-    ];
-
-    /// How many of Reach's `blend_mode` entries it shares with Halo 3: those
-    /// up to `motion_blur_inhibit`. The rest are Reach's own.
-    const REACH_SHARED: usize = Self::MotionBlurInhibit as usize + 1;
-
-    /// Reach's `blend_mode` entry `index`. Its own entries (past
-    /// `motion_blur_inhibit`) are offered as options by no Reach definition,
-    /// so none reach here, and one that did draws opaque.
-    pub fn from_reach_index(index: usize) -> Self {
-        if index < Self::REACH_SHARED {
-            Self::ALL[index]
-        } else {
-            Self::Opaque
-        }
-    }
-}
+use blam_tags::render_method::AlphaBlendMode;
 
 /// The blend a render method definition's `blend_mode` choice bakes to.
 pub trait RenderMethodDefinitionBlend {
     /// The `blend_mode` category's choice, for a method held in another tag.
-    fn blend(&self, options: &[usize]) -> Gen3Blend {
+    fn blend(&self, options: &[usize]) -> AlphaBlendMode {
         self.blend_of(options, false)
     }
 
@@ -71,23 +17,22 @@ pub trait RenderMethodDefinitionBlend {
     /// `get_alpha_blend_mode_by_name` (0x141167210) alike, each against its
     /// own table. Without the category Reach blends `shader_glass` and
     /// nothing else.
-    fn blend_of(&self, options: &[usize], glass: bool) -> Gen3Blend;
+    fn blend_of(&self, options: &[usize], glass: bool) -> AlphaBlendMode;
 }
 
 impl RenderMethodDefinitionBlend for RenderMethodDefinition {
-    fn blend_of(&self, options: &[usize], glass: bool) -> Gen3Blend {
+    fn blend_of(&self, options: &[usize], glass: bool) -> AlphaBlendMode {
         let Some(name) = self.chosen("blend_mode", options) else {
             return if glass && self.dialect == RenderMethodDialect::Reach {
-                Gen3Blend::AlphaBlend
+                AlphaBlendMode::AlphaBlend
             } else {
-                Gen3Blend::Opaque
+                AlphaBlendMode::Opaque
             };
         };
+        let index = self.dialect.mode_index(name);
         match self.dialect {
-            RenderMethodDialect::Halo3 => Gen3Blend::ALL[BlendDialect::Halo3.mode_index(name)],
-            RenderMethodDialect::Reach => {
-                Gen3Blend::from_reach_index(BlendDialect::Reach.mode_index(name))
-            }
+            RenderMethodDialect::Halo3 => AlphaBlendMode::HALO3_TABLE[index],
+            RenderMethodDialect::Reach => AlphaBlendMode::from_reach_index(index),
         }
     }
 }
@@ -126,18 +71,18 @@ mod definition_blend_tests {
     fn reach_reads_blend_names_minding_case_and_blends_glass_without_a_category() {
         let mut reach = definition();
         reach.categories[1].options[1].option_name = "ADDITIVE".to_owned();
-        assert_eq!(reach.blend(&[0, 1]), Gen3Blend::Opaque, "Reach minds case");
-        assert_eq!(reach.blend(&[0, 3]), Gen3Blend::AlphaBlend);
+        assert_eq!(reach.blend(&[0, 1]), AlphaBlendMode::Opaque, "Reach minds case");
+        assert_eq!(reach.blend(&[0, 3]), AlphaBlendMode::AlphaBlend);
         // Halo 3's `blend_mode_from_string` is a `strncmp` loop: it minds
         // case too (E08a-14).
         reach.dialect = RenderMethodDialect::Halo3;
-        assert_eq!(reach.blend(&[0, 1]), Gen3Blend::Opaque, "Halo 3 minds case too");
+        assert_eq!(reach.blend(&[0, 1]), AlphaBlendMode::Opaque, "Halo 3 minds case too");
 
         let mut glass = definition();
         glass.categories.truncate(1);
-        assert_eq!(glass.blend_of(&[0], true), Gen3Blend::AlphaBlend);
-        assert_eq!(glass.blend_of(&[0], false), Gen3Blend::Opaque);
+        assert_eq!(glass.blend_of(&[0], true), AlphaBlendMode::AlphaBlend);
+        assert_eq!(glass.blend_of(&[0], false), AlphaBlendMode::Opaque);
         glass.dialect = RenderMethodDialect::Halo3;
-        assert_eq!(glass.blend_of(&[0], true), Gen3Blend::Opaque);
+        assert_eq!(glass.blend_of(&[0], true), AlphaBlendMode::Opaque);
     }
 }

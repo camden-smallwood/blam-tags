@@ -21,7 +21,7 @@ use crate::render::render_exposure::stops_alt_exposure;
 use crate::effects::particles::inline_real;
 use crate::effects::strips::EPSILON;
 use crate::render::render_exposure::H3_RENDER_EXPOSURE as FIXED_EXPOSURE;
-use crate::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::render_methods::render_method_types::read_gen3_definition as read_h3_definition;
 use crate::objects::object_attachments::attached;
 use crate::bitmaps::bitmap_images::Sampler;
@@ -157,7 +157,7 @@ impl Gen3LightVolumeAt {
         self.definition.sort_layer
     }
 
-    pub fn blend(&self) -> Gen3Blend {
+    pub fn blend(&self) -> AlphaBlendMode {
         self.definition.blend
     }
 

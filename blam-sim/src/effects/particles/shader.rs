@@ -2,7 +2,7 @@
 
 use crate::effects::particles::look::{AlbedoConstants, ParticleAlbedo, ParticleLighting};
 use crate::effects::particles::{
-    FIXED_EXPOSURE, FunctionValues, Gen3Bitmap, Gen3Blend, Sampler, dot, elements, stops_alt_exposure,
+    FIXED_EXPOSURE, FunctionValues, Gen3Bitmap, AlphaBlendMode, Sampler, dot, elements, stops_alt_exposure,
     stops_exposure, tag_function_at, ViewFrame,
 };
 use blam_tags::render_method::{
@@ -86,7 +86,7 @@ pub fn editable_vector(radius: f32, yaw: f32, pitch: f32) -> [f32; 3] {
 #[derive(Debug)]
 pub struct SpriteShader {
     pub albedo: ParticleAlbedo,
-    pub blend: Gen3Blend,
+    pub blend: AlphaBlendMode,
     pub black_point: bool,
     pub frame_blend: bool,
     /// `depth_fade_range`, with the `depth_fade` option on.
@@ -177,7 +177,7 @@ impl SpriteShader {
     }
 
     /// What a leaf draws with: only a map, cut out at half its alpha.
-    pub fn plain(blend: Gen3Blend) -> Self {
+    pub fn plain(blend: AlphaBlendMode) -> Self {
         Self {
             albedo: ParticleAlbedo::Diffuse,
             blend,
@@ -209,7 +209,7 @@ impl SpriteShader {
         }
     }
 
-    pub fn alpha_tested(blend: Gen3Blend, base_map: Gen3Bitmap) -> Self {
+    pub fn alpha_tested(blend: AlphaBlendMode, base_map: Gen3Bitmap) -> Self {
         // `leaf_system_render_opaque` binds its plate clamped and bilinear.
         let plate = Sampler {
             address: [BitmapAddressMode::Clamp; 2],
@@ -226,7 +226,7 @@ impl SpriteShader {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn blank() -> Self {
-        Self::plain(Gen3Blend::Additive)
+        Self::plain(AlphaBlendMode::Additive)
     }
 }
 
@@ -390,16 +390,16 @@ pub struct ParticleDraw<'a> {
 /// at the area screen effects' `stops`. Beams and contrails take the same
 /// (`effects__beam.hlsl` and `effects__contrail_render.hlsl`, l.258–269).
 pub fn particle_exposure(
-    blend: Gen3Blend,
+    blend: AlphaBlendMode,
     exposed: bool,
     reach_exposure_stops: bool,
     stops: f32,
 ) -> f32 {
-    if blend == Gen3Blend::Multiply || !exposed {
+    if blend == AlphaBlendMode::Multiply || !exposed {
         1.0
     } else if !reach_exposure_stops {
         FIXED_EXPOSURE
-    } else if matches!(blend, Gen3Blend::Additive | Gen3Blend::AddSrcTimesSrcAlpha) {
+    } else if matches!(blend, AlphaBlendMode::Additive | AlphaBlendMode::AddSrcTimesSrcAlpha) {
         stops_alt_exposure(stops)[1]
     } else {
         stops_exposure(stops)[0]

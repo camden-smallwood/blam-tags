@@ -16,6 +16,10 @@
 //! display spelling (curly-brace alternates included) listed as an
 //! alias, so a reordered enum still resolves.
 
+use blam_tags_definitions::bitmaps::bitmap_group_tag_definition::BitmapGroupForceBitmapFormat;
+use blam_tags_definitions::bitmaps::bitmap_tag_definition::BitmapDataBlockDefFormat;
+use blam_tags_definitions::runtime::{TagOptionList, UnmappedOption};
+
 /// A bitmap pixel format, one variant per `bitmap_formats` option this
 /// reader knows (see the module doc for the options it does not) — see
 /// [`Self::from_schema_name`].
@@ -781,6 +785,32 @@ pub fn mip_extent(size: u32, level: u32) -> u32 {
     size.checked_shr(level).unwrap_or(0).max(1)
 }
 
+// --- the generated option lists, by option name ---
+
+/// A bitmap data block's `format` (every game's `bitmap_formats` list, merged)
+/// by its option name ([`BitmapFormat::from_schema_name`]). An option with no
+/// variant (Halo 2's float formats, the `unused1`/`unused5` slots) is an
+/// [`UnmappedOption`].
+impl TryFrom<BitmapDataBlockDefFormat> for BitmapFormat {
+    type Error = UnmappedOption;
+
+    fn try_from(option: BitmapDataBlockDefFormat) -> Result<Self, UnmappedOption> {
+        BitmapFormat::from_schema_name(option.name()).ok_or(UnmappedOption(option.name()))
+    }
+}
+
+/// A bitmap's `force bitmap format` (Halo 3's, ODST's, Reach's, Halo 4's and
+/// Halo 2 Anniversary MP's `bitmap_usage_format_def`, merged) by its option
+/// name. Reach's and later games' own options (`HALF Monochrome`, `DXT5 red`,
+/// ...) have no variant and are an [`UnmappedOption`].
+impl TryFrom<BitmapGroupForceBitmapFormat> for BitmapForceFormat {
+    type Error = UnmappedOption;
+
+    fn try_from(option: BitmapGroupForceBitmapFormat) -> Result<Self, UnmappedOption> {
+        option.name().parse().map_err(|_| UnmappedOption(option.name()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,5 +853,30 @@ mod tests {
             BitmapFormat::A8r8g8b8.surface_bytes(1, 1, 128),
             one_texel * 128
         );
+    }
+
+    /// Every generated `bitmap_formats` option converts by name, but the
+    /// ones the module doc names as having no variant.
+    #[test]
+    fn every_generated_format_option_converts_by_name() {
+        let unmapped: Vec<&str> = BitmapDataBlockDefFormat::VARIANTS
+            .iter()
+            .filter_map(|&option| BitmapFormat::try_from(option).err().map(|UnmappedOption(name)| name))
+            .collect();
+        assert_eq!(unmapped, ["unused5", "unused1", "argbfp32", "rgbfp32", "rgbfp16"]);
+        let dxt5 = BitmapDataBlockDefFormat::VARIANTS.iter().find(|option| option.name() == "dxt5").copied().unwrap();
+        assert_eq!(BitmapFormat::try_from(dxt5), Ok(BitmapFormat::Dxt5));
+    }
+
+    /// Halo 3's `force bitmap format` options all convert; Reach's own do not.
+    #[test]
+    fn force_format_options_convert_by_name() {
+        let unmapped: Vec<&str> = BitmapGroupForceBitmapFormat::VARIANTS
+            .iter()
+            .filter_map(|&option| BitmapForceFormat::try_from(option).err().map(|UnmappedOption(name)| name))
+            .collect();
+        assert!(!unmapped.contains(&"DXN Compressed Normals (better)"));
+        assert!(unmapped.contains(&"DXT5 red"));
+        assert_eq!(BitmapGroupForceBitmapFormat::VARIANTS.len() - unmapped.len(), <BitmapForceFormat as strum::VariantArray>::VARIANTS.len());
     }
 }

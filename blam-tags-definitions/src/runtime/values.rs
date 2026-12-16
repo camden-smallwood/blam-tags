@@ -154,6 +154,12 @@ pub trait TagOptionList: Copy + 'static {
 
     fn index(self) -> u32;
 
+    /// The option's display name, as the definitions spell it: what a
+    /// concept enum converts it by.
+    fn name(self) -> &'static str {
+        Self::NAMES[self.index() as usize]
+    }
+
     /// The variant a game's option resolves to. A tag that names its options
     /// is remapped by name, and a name the game's list doesn't have resolves
     /// to nothing — tool drops such a bit and zeroes such an enum
@@ -168,6 +174,19 @@ pub trait TagOptionList: Copy + 'static {
         usize::try_from(value).ok().and_then(|i| values.get(i)).copied()
     }
 }
+
+/// A generated option the concept enum it converts to has no variant for, by
+/// its display name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnmappedOption(pub &'static str);
+
+impl fmt::Display for UnmappedOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "option `{}` has no variant", self.0)
+    }
+}
+
+impl std::error::Error for UnmappedOption {}
 
 /// Storage for a [`TagEnum`]: the engine's `c_enum` type parameter.
 pub trait EnumStorage: Copy + Default + fmt::Debug + PartialEq {

@@ -49,7 +49,7 @@ use crate::gpu_particle::light_volume_gpu_halo4::H4LightVolume as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_sim::effects::strips::Gen3StripField;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
@@ -270,9 +270,9 @@ pub fn volume_records(corners: &[[f32; 5]; 4], color: [f32; 4], to_world: &[f32;
 /// The volume's draw constants after the depth terms: its shape (`circular`'s
 /// centre offset and falloff, the depth fade's range, the multiply), then
 /// the fog where the volume's `fog` is on and the view has one.
-pub fn volume_constants(circular: Option<[f32; 2]>, fade: Option<f32>, blend: Gen3Blend, fogs: bool, fog: Option<ReachParticleFog>) -> Vec<f32> {
+pub fn volume_constants(circular: Option<[f32; 2]>, fade: Option<f32>, blend: AlphaBlendMode, fogs: bool, fog: Option<ReachParticleFog>) -> Vec<f32> {
     let [centre, falloff] = circular.unwrap_or([0.0; 2]);
-    let mut out = vec![centre, falloff, fade.unwrap_or(0.0), f32::from(blend == Gen3Blend::Multiply)];
+    let mut out = vec![centre, falloff, fade.unwrap_or(0.0), f32::from(blend == AlphaBlendMode::Multiply)];
     let fog = fog.filter(|_| fogs);
     out.extend_from_slice(&[f32::from(fog.is_some()), fog.map_or(0.0, |fog| fog.exposure), 0.0, 0.0]);
     let lut = fog.map_or([[0.0; 4]; 4], |fog| fog.lut);
@@ -417,7 +417,7 @@ pub struct ReachVolumeMaterial {
     sort_layer: SortLayer,
     circular: Option<[f32; 2]>,
     fade: Option<f32>,
-    blend: Gen3Blend,
+    blend: AlphaBlendMode,
     fogs: bool,
     feed: Arc<ReachPartFeed>,
     part: usize,
@@ -670,15 +670,15 @@ mod tests {
     #[test]
     fn only_a_fogging_volume_takes_the_views_fog() {
         let fog = ReachParticleFog { lut: [[1.0, 2.0, 3.0, 4.0], [5.0; 4], [6.0; 4], [7.0; 4]], light: [[8.0; 4], [9.0; 4], [10.0; 4]], exposure: 0.5 };
-        let on = volume_constants(Some([1.1, 2.0]), Some(0.3), Gen3Blend::Additive, true, Some(fog));
+        let on = volume_constants(Some([1.1, 2.0]), Some(0.3), AlphaBlendMode::Additive, true, Some(fog));
         assert_eq!(on.len(), 4 + 4 + 28);
         assert_eq!(&on[..4], &[1.1, 2.0, 0.3, 0.0]);
         assert_eq!(&on[4..6], &[1.0, 0.5]);
         assert_eq!(&on[8..12], &[1.0, 2.0, 3.0, 4.0]);
-        let off = volume_constants(Some([1.1, 2.0]), Some(0.3), Gen3Blend::Additive, false, Some(fog));
+        let off = volume_constants(Some([1.1, 2.0]), Some(0.3), AlphaBlendMode::Additive, false, Some(fog));
         assert_eq!(&off[4..6], &[0.0, 0.0], "control: fog off sends none");
         assert!(off[8..].iter().all(|value| *value == 0.0));
-        let multiply = volume_constants(None, None, Gen3Blend::Multiply, true, None);
+        let multiply = volume_constants(None, None, AlphaBlendMode::Multiply, true, None);
         assert_eq!(&multiply[..6], &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0], "a multiply, no fog without a view's");
     }
 }

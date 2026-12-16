@@ -23,7 +23,7 @@ pub struct H4EffectMaterial {
     /// Each sampler's bitmap; a texture array's carries every image in
     /// `frames`, its layers in order.
     pub textures: Vec<Gen3Texture>,
-    pub blend_mode: blam_tags::material::MaterialAlphaBlendMode,
+    pub blend_mode: blam_tags::render_method::AlphaBlendMode,
     /// The first bitmap in postprocess order, which the particle reads its
     /// sprites and tight bounds from (`postprocess_frame_animation`).
     pub first_bitmap: Option<String>,

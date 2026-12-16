@@ -409,18 +409,31 @@ impl BitmapComparisonFunction {
 }
 
 /// Runtime rasterizer alpha-blend mode — Bungie `e_alpha_blend_mode`
-/// (`rasterizer.h`). This is the value the rasterizer switches on in
+/// (`rasterizer.h`), the one blend-mode concept every gen3 and gen4 game
+/// shares. This is the value the rasterizer switches on in
 /// `c_rasterizer::set_alpha_blend_mode_no_cache @ dllcache 0x18066E930`
 /// (decompile-verified 2026-06-10), **not** the authored `blend_mode`
 /// shader-category index — the tool BAKES the category choice into this
 /// enum at the `rmt2` pass `alpha blend mode` field and the rmsh
 /// postprocess `blend mode` field.
 ///
+/// The variants are the union of every game's list, by option name:
+/// Halo 3's and ODST's thirteen runtime modes come first (`opaque` ..
+/// `motion_blur_inhibit`), every later game's list starts with them; Halo 4's
+/// and Halo 2 Anniversary MP's `alpha_blend_mode_enum` (`rasterizer_states.cpp`,
+/// a `material`'s `alpha blend mode`) adds twelve more, of which Reach's tool
+/// table ([`REACH_BLEND_MODES`](crate::render_method::REACH_BLEND_MODES)) holds
+/// the first five; Halo 3's `blend_mode_from_string` table
+/// ([`BLEND_MODES`](crate::render_method::BLEND_MODES)) ends with
+/// [`Self::AddSrcTimesSrcAlphaAccumAlpha`], which no other list has. The
+/// discriminants are Halo 4's values (and so Halo 3's and Reach's, which are
+/// its prefixes); the one variant only Halo 3's table names comes last.
+///
 /// The strum names match the `blend_mode` render-method category's
 /// option names exactly, but the engine reads an authored choice by
 /// prefix through a per-game table, so resolve one with
-/// [`RenderMethodChoices::blend_mode`](crate::render_method::RenderMethodChoices::blend_mode) or [`BlendDialect`](crate::render_method::BlendDialect)
-/// rather than by exact name; [`Self::from_index`] decodes the baked `i32`.
+/// [`RenderMethodChoices::blend_mode`](crate::render_method::RenderMethodChoices::blend_mode) or [`RenderMethodDialect`](crate::render_method::dialect::RenderMethodDialect)
+/// rather than by exact name; [`Self::from_index`] decodes Halo 3's baked `i32`.
 ///
 /// Value order cross-checked against the dllcache packed-state words:
 /// options 5 and 7 (`pre_multiplied_alpha`, `multiply_add`) share one
@@ -440,37 +453,115 @@ pub enum AlphaBlendMode {
     Additive = 1,
     #[strum(serialize = "multiply")]
     Multiply = 2,
-    #[strum(serialize = "alpha_blend", serialize = "alpha blend")]
+    #[strum(to_string = "alpha_blend", serialize = "alpha blend")]
     AlphaBlend = 3,
-    #[strum(serialize = "double_multiply", serialize = "double multiply")]
+    #[strum(to_string = "double_multiply", serialize = "double multiply")]
     DoubleMultiply = 4,
-    #[strum(serialize = "pre_multiplied_alpha", serialize = "pre multiplied alpha")]
+    #[strum(to_string = "pre_multiplied_alpha", serialize = "pre multiplied alpha")]
     PreMultipliedAlpha = 5,
     #[strum(serialize = "maximum")]
     Maximum = 6,
-    #[strum(serialize = "multiply_add", serialize = "multiply add")]
+    #[strum(to_string = "multiply_add", serialize = "multiply add")]
     MultiplyAdd = 7,
-    #[strum(serialize = "add_src_times_dstalpha", serialize = "add src times dstalpha")]
+    #[strum(to_string = "add_src_times_dstalpha", serialize = "add src times dstalpha")]
     AddSrcTimesDstAlpha = 8,
-    #[strum(serialize = "add_src_times_srcalpha", serialize = "add src times srcalpha")]
+    #[strum(to_string = "add_src_times_srcalpha", serialize = "add src times srcalpha")]
     AddSrcTimesSrcAlpha = 9,
-    #[strum(serialize = "inv_alpha_blend", serialize = "inv alpha blend")]
+    #[strum(to_string = "inv_alpha_blend", serialize = "inv alpha blend")]
     InvAlphaBlend = 10,
-    #[strum(serialize = "motion_blur_static", serialize = "motion blur static")]
+    #[strum(to_string = "motion_blur_static", serialize = "motion blur static")]
     MotionBlurStatic = 11,
-    #[strum(serialize = "motion_blur_inhibit", serialize = "motion blur inhibit")]
+    #[strum(to_string = "motion_blur_inhibit", serialize = "motion blur inhibit")]
     MotionBlurInhibit = 12,
+    #[strum(serialize = "apply_shadow_into_shadow_mask")]
+    ApplyShadowIntoShadowMask = 13,
+    #[strum(serialize = "alpha_blend_constant")]
+    AlphaBlendConstant = 14,
+    #[strum(serialize = "overdraw_apply")]
+    OverdrawApply = 15,
+    #[strum(serialize = "wet_screen_effect")]
+    WetScreenEffect = 16,
+    #[strum(serialize = "minimum")]
+    Minimum = 17,
+    #[strum(serialize = "revsubtract")]
+    RevSubtract = 18,
+    #[strum(serialize = "forge_lightmap")]
+    ForgeLightmap = 19,
+    #[strum(serialize = "forge_lightmap_inv")]
+    ForgeLightmapInv = 20,
+    #[strum(serialize = "replace_all_channels")]
+    ReplaceAllChannels = 21,
+    #[strum(serialize = "alpha_blend_max")]
+    AlphaBlendMax = 22,
+    #[strum(serialize = "opaque_alpha_blend")]
+    OpaqueAlphaBlend = 23,
+    #[strum(serialize = "alpha_blend_additive_transparent")]
+    AlphaBlendAdditiveTransparent = 24,
+    /// The last entry of Halo 3's `blend_mode_from_string` table. The table
+    /// is read by prefix and `add_src_times_srcalpha` comes first, so no
+    /// option name reaches it there.
+    #[strum(serialize = "add_src_times_srcalpha_accum_alpha")]
+    AddSrcTimesSrcAlphaAccumAlpha = 25,
 }
 
 impl AlphaBlendMode {
+    /// How many modes Halo 3's runtime enum has: the ones every game's list
+    /// starts with.
     pub const COUNT: usize = 13;
 
+    /// How many modes Halo 4's and Halo 2 Anniversary MP's
+    /// `alpha_blend_mode_enum` has: the first this many variants, in order.
+    pub const HALO4_COUNT: usize = 25;
+
+    /// Halo 3's `blend_mode_from_string` table ([`BLEND_MODES`](crate::render_method::BLEND_MODES)),
+    /// in its order.
+    pub const HALO3_TABLE: [Self; 14] = [
+        Self::Opaque,
+        Self::Additive,
+        Self::Multiply,
+        Self::AlphaBlend,
+        Self::DoubleMultiply,
+        Self::PreMultipliedAlpha,
+        Self::Maximum,
+        Self::MultiplyAdd,
+        Self::AddSrcTimesDstAlpha,
+        Self::AddSrcTimesSrcAlpha,
+        Self::InvAlphaBlend,
+        Self::MotionBlurStatic,
+        Self::MotionBlurInhibit,
+        Self::AddSrcTimesSrcAlphaAccumAlpha,
+    ];
+
     /// Decode the BAKED runtime index (rmt2 pass `alpha blend mode` /
-    /// postprocess `blend mode` — plain integers, no embedded name).
+    /// postprocess `blend mode` — plain integers, no embedded name) of
+    /// Halo 3's enum: one of its [`Self::COUNT`] modes.
     /// For the AUTHORED category choice, resolve by name via
     /// [`RenderMethodChoices::blend_mode`](crate::render_method::RenderMethodChoices::blend_mode) instead.
     pub fn from_index(i: i128) -> Option<Self> {
-        <Self as num_traits::FromPrimitive>::from_i128(i)
+        usize::try_from(i).ok().filter(|&i| i < Self::COUNT).map(|i| Self::HALO3_TABLE[i])
+    }
+
+    /// Reach's `blend_mode` table entry `index` ([`REACH_BLEND_MODES`](crate::render_method::REACH_BLEND_MODES)).
+    /// Its own entries (past `motion_blur_inhibit`) are offered as options by
+    /// no Reach definition, so none reach here, and one that did draws opaque.
+    pub fn from_reach_index(index: usize) -> Self {
+        if index < Self::COUNT {
+            Self::HALO3_TABLE[index]
+        } else {
+            Self::Opaque
+        }
+    }
+}
+
+/// A Halo 4 or Halo 2 Anniversary MP `material`'s `alpha blend mode` (the
+/// generated `alpha_blend_mode_enum`) by its option name. Every option has a
+/// variant; one a later definition adds is an [`UnmappedOption`](blam_tags_definitions::runtime::UnmappedOption).
+impl TryFrom<blam_tags_definitions::dx9::materials::material::MaterialStructAlphaBlendMode> for AlphaBlendMode {
+    type Error = blam_tags_definitions::runtime::UnmappedOption;
+
+    fn try_from(option: blam_tags_definitions::dx9::materials::material::MaterialStructAlphaBlendMode) -> Result<Self, Self::Error> {
+        use blam_tags_definitions::runtime::TagOptionList;
+        option.name().parse().map_err(|_| blam_tags_definitions::runtime::UnmappedOption(option.name()))
     }
 }
 

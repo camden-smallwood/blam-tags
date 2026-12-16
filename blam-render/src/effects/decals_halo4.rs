@@ -61,7 +61,7 @@ use crate::render_methods::render_method_submit_halo4::h4_level_layout;
 use crate::render_methods::render_method_submit_halo4::normal_axis;
 use crate::render_methods::render_method_submit_halo4::write_mat3;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3MaterialDialect;
 use blam_sim::render_methods::render_method_types::Gen3Value;
@@ -176,8 +176,8 @@ pub fn decal_stencil_passes(value: u32) -> bool {
 
 /// `RenderDecals`' state for a material of `blend` (module doc); the lit
 /// call writes the accumulation's RGB alone.
-pub fn h4_decal_state(blend: Gen3Blend, post_lighting: bool) -> PassState {
-    let key = if blend == Gen3Blend::Opaque { BlendKey::NONE } else { pass_state(LIT, blend, true).blend[0] };
+pub fn h4_decal_state(blend: AlphaBlendMode, post_lighting: bool) -> PassState {
+    let key = if blend == AlphaBlendMode::Opaque { BlendKey::NONE } else { pass_state(LIT, blend, true).blend[0] };
     let rgb = wgpu::ColorWrites::COLOR.bits() as u8;
     let rg = (wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN).bits() as u8;
     PassState {
@@ -236,7 +236,7 @@ pub fn decal_vertices(mesh: &Halo4DecalMesh) -> Vec<u8> {
 /// its call's state.
 pub struct DecalDefinition {
     gen3: Arc<Gen3Material>,
-    blend_mode: blam_tags::material::MaterialAlphaBlendMode,
+    blend_mode: blam_tags::render_method::AlphaBlendMode,
     entry: EntryName,
     pass: PassRef,
     pub interface: Arc<WgpuInterface>,
@@ -523,14 +523,14 @@ mod tests {
     /// clear) and not over a decorator's (0xAF), the control.
     #[test]
     fn the_state_is_render_decals() {
-        let albedo = h4_decal_state(Gen3Blend::AlphaBlend, false);
+        let albedo = h4_decal_state(AlphaBlendMode::AlphaBlend, false);
         assert!(!albedo.depth_write && albedo.cull == CullKey::NONE && albedo.bias.state().slope_scale > 0.0);
         assert_eq!(albedo.bias.state().constant, DECAL_FLOAT_BIAS, "toward the camera by Halo 3's measured constant");
         assert_eq!(albedo.write_mask[..2], [wgpu::ColorWrites::COLOR.bits() as u8, 0b0011]);
-        assert_eq!(h4_decal_state(Gen3Blend::AlphaBlend, true).write_mask, [wgpu::ColorWrites::COLOR.bits() as u8, 0, 0, 0]);
+        assert_eq!(h4_decal_state(AlphaBlendMode::AlphaBlend, true).write_mask, [wgpu::ColorWrites::COLOR.bits() as u8, 0, 0, 0]);
         assert!(albedo.blend[0].state().is_some());
-        assert!(h4_decal_state(Gen3Blend::Opaque, false).blend[0].state().is_none());
-        assert_ne!(albedo.blend[0], h4_decal_state(Gen3Blend::Multiply, false).blend[0]);
+        assert!(h4_decal_state(AlphaBlendMode::Opaque, false).blend[0].state().is_none());
+        assert_ne!(albedo.blend[0], h4_decal_state(AlphaBlendMode::Multiply, false).blend[0]);
         let stencil = albedo.stencil.state();
         assert_eq!((stencil.front.compare, stencil.read_mask, stencil.write_mask), (wgpu::CompareFunction::NotEqual, 0x20, 0));
         assert!(decal_stencil_passes(0x0F) && decal_stencil_passes(0x00));

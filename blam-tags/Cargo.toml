@@ -5,6 +5,9 @@ edition = "2024"
 
 [dependencies]
 blam-tags-core = { path = "../blam-tags-core" }
+# The generated per-game option lists the concept enums (`bitmap::BitmapFormat`,
+# `render_method::AlphaBlendMode`, ...) convert from, by option name.
+blam-tags-definitions = { path = "../blam-tags-definitions" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tiff = "0.9"

@@ -232,7 +232,7 @@ mod tests {
             if definition.name == "water" {
                 continue;
             }
-            let opaque = blam_sim::render::render_blend::RenderMethodDefinitionBlend::blend(&*definition, options) == blam_sim::render::render_blend::Gen3Blend::Opaque;
+            let opaque = blam_sim::render::render_blend::RenderMethodDefinitionBlend::blend(&*definition, options) == blam_tags::render_method::AlphaBlendMode::Opaque;
             for vertex in [Halo3Vertex::World, Halo3Vertex::Rigid] {
                 for entry in LEVEL_ENTRIES.iter().filter(|e| definition.entry_points.iter().any(|k| k == *e)) {
                     match shaders.halo3().method_pass(&definition, options, entry, vertex, &[]) {

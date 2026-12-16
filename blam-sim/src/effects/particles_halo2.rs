@@ -6,7 +6,7 @@ use blam_tags::TagStruct;
 
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
-use crate::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::effects::particles::AlbedoConstants;
 use crate::effects::particles::Billboard;
 use crate::effects::particles::EmissionShape;
@@ -92,19 +92,19 @@ pub fn read_h2_frames(
 
 /// `effect_shader_*`'s pixel stage and blend, by the template that names the
 /// pass, by name alone: the distortion one lives under `particle\` too.
-pub fn h2_particle_pass(template: &str) -> Option<(ParticleAlbedo, Gen3Blend, bool)> {
+pub fn h2_particle_pass(template: &str) -> Option<(ParticleAlbedo, AlphaBlendMode, bool)> {
     use ParticleAlbedo::{BrightTint, Diffuse, FrameDistortion, MultiplyAdd};
     Some(
         match template.rsplit(['\\', '/']).next().unwrap_or_default() {
-            "particle_additive" => (Diffuse, Gen3Blend::AddSrcTimesSrcAlpha, false),
-            "particle_additive_tint" => (BrightTint, Gen3Blend::AddSrcTimesSrcAlpha, false),
-            "particle_alpha_blend" => (Diffuse, Gen3Blend::AlphaBlend, false),
-            "particle_alpha_blend_tint" => (BrightTint, Gen3Blend::AlphaBlend, false),
-            "particle_alpha_multiply_add" => (MultiplyAdd, Gen3Blend::PreMultiplied, false),
+            "particle_additive" => (Diffuse, AlphaBlendMode::AddSrcTimesSrcAlpha, false),
+            "particle_additive_tint" => (BrightTint, AlphaBlendMode::AddSrcTimesSrcAlpha, false),
+            "particle_alpha_blend" => (Diffuse, AlphaBlendMode::AlphaBlend, false),
+            "particle_alpha_blend_tint" => (BrightTint, AlphaBlendMode::AlphaBlend, false),
+            "particle_alpha_multiply_add" => (MultiplyAdd, AlphaBlendMode::PreMultipliedAlpha, false),
             // Its alpha test passes anything above nothing, which the albedo does.
-            "particle_alpha_blend_distortion" => (FrameDistortion, Gen3Blend::AlphaBlend, false),
+            "particle_alpha_blend_distortion" => (FrameDistortion, AlphaBlendMode::AlphaBlend, false),
             "particle_alpha_test_no_lighting_fixed_for_glass" => {
-                (Diffuse, Gen3Blend::AlphaBlend, true)
+                (Diffuse, AlphaBlendMode::AlphaBlend, true)
             }
             _ => return None,
         },

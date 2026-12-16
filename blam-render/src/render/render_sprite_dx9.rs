@@ -55,7 +55,7 @@ use blam_sim::camera::orbiting_camera::PERSPECTIVE_NEAR_FRACTION;
 use blam_sim::effects::lens_flares::FlareSprite;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::render::render_view::ViewFrame;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
@@ -117,7 +117,7 @@ const BLENDED: EntryName = EntryName("sprite quads");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuadLook {
     /// `gen3_set_blend(blend)` under the widgets' depth state.
-    Widget(Gen3Blend),
+    Widget(AlphaBlendMode),
     /// The flares' `SRC_ALPHA, ONE` into colour, depth tested or not.
     Flare { depth_tested: bool },
     /// A dx9 antenna's (`draw_antennas` outside gen3, SW-H2CE): `SRC_ALPHA,
@@ -733,7 +733,7 @@ mod tests {
         let xs: Vec<f32> = out.chunks(RECORD_FLOATS).map(|record| record[0]).collect();
         assert_eq!(xs, [-2.0, 2.0, -2.0, -2.0, 2.0, 2.0], "the strip's two triangles");
         let mut plain_out = Vec::new();
-        quad_records(&plain(&image(), QuadLook::Widget(Gen3Blend::Additive)), &mut plain_out);
+        quad_records(&plain(&image(), QuadLook::Widget(AlphaBlendMode::Additive)), &mut plain_out);
         assert_eq!((plain_out[3], plain_out[6]), (0.0, -1.0), "the control: a plain quad");
     }
 
@@ -742,8 +742,8 @@ mod tests {
     #[test]
     fn runs_split_at_a_change_and_the_feed_counts_them() {
         let (a, b) = (image(), image());
-        let add = QuadLook::Widget(Gen3Blend::Additive);
-        let over = QuadLook::Widget(Gen3Blend::PreMultiplied);
+        let add = QuadLook::Widget(AlphaBlendMode::Additive);
+        let over = QuadLook::Widget(AlphaBlendMode::PreMultipliedAlpha);
         let quads = vec![plain(&a, add), plain(&a, add), plain(&a, over), plain(&b, over)];
         let runs = quad_runs(&quads);
         assert_eq!(runs.iter().map(|run| run.quads).collect::<Vec<_>>(), [2, 1, 1]);
@@ -763,14 +763,14 @@ mod tests {
     /// it says so.
     #[test]
     fn states_follow_the_gl_draws() {
-        let premultiplied = quad_state(QuadLook::Widget(Gen3Blend::PreMultiplied));
-        let additive = quad_state(QuadLook::Widget(Gen3Blend::Additive));
+        let premultiplied = quad_state(QuadLook::Widget(AlphaBlendMode::PreMultipliedAlpha));
+        let additive = quad_state(QuadLook::Widget(AlphaBlendMode::Additive));
         assert_eq!(premultiplied.write_mask[0], wgpu::ColorWrites::ALL.bits() as u8);
         assert_eq!(additive.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
         assert!(!premultiplied.depth_write && !additive.depth_write);
         assert_eq!(additive.depth_compare, CompareKey::new(wgpu::CompareFunction::GreaterEqual));
         assert_eq!(additive.cull, CullKey::NONE);
-        let opaque = quad_state(QuadLook::Widget(Gen3Blend::Opaque));
+        let opaque = quad_state(QuadLook::Widget(AlphaBlendMode::Opaque));
         assert!(!opaque.depth_write, "the widgets' state writes no depth, whatever the blend");
         let flare = quad_state(QuadLook::Flare { depth_tested: false });
         assert_eq!(flare.depth_compare, CompareKey::new(wgpu::CompareFunction::Always));
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(antenna.blend[0], BlendKey::new(Some(wgpu::BlendState { color: over, alpha: over })));
         assert_eq!(antenna.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
         assert_eq!((antenna.depth_write, antenna.depth_compare), (false, CompareKey::new(wgpu::CompareFunction::GreaterEqual)));
-        assert_ne!(quad_state(QuadLook::Widget(Gen3Blend::AlphaBlend)).write_mask[0], antenna.write_mask[0]);
+        assert_ne!(quad_state(QuadLook::Widget(AlphaBlendMode::AlphaBlend)).write_mask[0], antenna.write_mask[0]);
     }
 
     /// The share counts the pixels whose centres the rectangle covers: a
@@ -823,7 +823,7 @@ mod tests {
         assert_eq!(slots.materials.len(), QUAD_SLOTS);
         assert_eq!(scene.instances[slots.instance as usize].tags, DrawableTags::OBJECT);
         assert!(slots.materials[0].pass(entry, VertexKind::World).is_none());
-        slots.feed.set(&[plain(&image(), QuadLook::Widget(Gen3Blend::Additive))]);
+        slots.feed.set(&[plain(&image(), QuadLook::Widget(AlphaBlendMode::Additive))]);
         assert!(slots.materials[0].pass(entry, VertexKind::World).is_some());
         assert!(slots.materials[1].pass(entry, VertexKind::World).is_none(), "the second slot has no run");
         assert!(slots.materials[0].pass(EntryName("other"), VertexKind::World).is_none());

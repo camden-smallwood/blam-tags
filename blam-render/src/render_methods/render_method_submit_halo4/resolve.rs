@@ -13,7 +13,7 @@ use super::shader::{
     h4_blend, h4_sampler, read_shader,
 };
 use crate::render_methods::render_method_submit::Gen3Material;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::render_methods::render_method_types::{Gen3MaterialDialect, Gen3Texture};
 use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
 use blam_sim::render_methods::material_submit_halo4::{H4HologramPost, H4ScreenMaterial, H4Submit, HologramKind};
@@ -314,11 +314,11 @@ pub fn resolve_h4_material(
     // forced opaque here because passes 0, 2 and 3 set their own states; the
     // baked mode stays on the submit for passes 2 and 3.
     let blend = if hologram || blended_hologram {
-        Gen3Blend::Opaque
+        AlphaBlendMode::Opaque
     } else {
         blend
     };
-    let opaque = blend == Gen3Blend::Opaque;
+    let opaque = blend == AlphaBlendMode::Opaque;
     let single_pass = |shader: &mut H4Shader| {
         shader
             .pass("single_pass_single_probe")
@@ -351,7 +351,7 @@ pub fn resolve_h4_material(
     // `opaque_alpha_blend` also draws in the transparent pass, through a
     // single-pass entry under `alpha_blend` (`material_submit_volatile_per_shader`,
     // X360 0x83B08008), for the edges its opaque pass clipped away.
-    let fringe = (baked.alpha_blend_mode == blam_tags::material::MaterialAlphaBlendMode::OpaqueAlphaBlend
+    let fringe = (baked.alpha_blend_mode == blam_tags::render_method::AlphaBlendMode::OpaqueAlphaBlend
         && albedo.is_some()
         && !hologram
         && !blended_hologram)

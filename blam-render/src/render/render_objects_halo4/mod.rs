@@ -55,7 +55,7 @@ use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Vertex;
 use blam_sim::models::models::LoadedRenderModel;
 use blam_sim::models::models::{RenderModelLayer, RenderModelMaterial};
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::scenario::scenario_lightmap_halo4::DEFAULT_LIGHTING as H4_DEFAULT_VMF;
 use crate::render::lighting_interface_halo4::h4_frame_value;
@@ -274,8 +274,8 @@ type Built = (MaterialId, bool, Arc<H4Material>);
 /// `static_probe` (opaque; `select_mesh_entry_point_for_pass` with the
 /// object's probe), `single_pass_single_probe` among the transparents
 /// (blended), the GL preview's choices where those are missing.
-pub fn object_level_entries(blend: Gen3Blend, has: &mut dyn FnMut(&str) -> bool) -> Vec<(EntryName, &'static str)> {
-    if blend == Gen3Blend::Opaque {
+pub fn object_level_entries(blend: AlphaBlendMode, has: &mut dyn FnMut(&str) -> bool) -> Vec<(EntryName, &'static str)> {
+    if blend == AlphaBlendMode::Opaque {
         let mut wanted = Vec::new();
         if has("albedo") && has("static_probe") {
             wanted.push((ALBEDO, "albedo"));
@@ -442,7 +442,7 @@ impl<'a> H4ObjectMeshes<'a> {
                 let shader = blam_tags::material::Material::from_tag(&tag).shader;
                 let shaders = &mut *self.shaders;
                 let mut wanted = object_level_entries(gen3.blend, &mut |technique| shaders.has_technique(&shader, technique));
-                if self.spotlight && gen3.blend == Gen3Blend::Opaque && shaders.has_technique(&shader, "midnight_spotlight") {
+                if self.spotlight && gen3.blend == AlphaBlendMode::Opaque && shaders.has_technique(&shader, "midnight_spotlight") {
                     wanted.push((crate::render_methods::render_method_submit_halo4::SPOTLIGHT, "midnight_spotlight"));
                 }
                 // The shader's own alpha-tested shadow pass, where it has one.
@@ -699,9 +699,9 @@ mod tests {
     /// single pass (the control: with it, it does not).
     #[test]
     fn object_entries_follow_the_level_passes() {
-        assert_eq!(object_level_entries(Gen3Blend::Opaque, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
-        assert_eq!(object_level_entries(Gen3Blend::Opaque, &mut |t| t != "static_probe"), vec![(STATIC_LIGHTING, "single_pass_single_probe")]);
-        assert_eq!(object_level_entries(Gen3Blend::AlphaBlend, &mut |_| true), vec![(TRANSPARENT, "single_pass_single_probe")]);
-        assert_eq!(object_level_entries(Gen3Blend::Additive, &mut |_| false), vec![(TRANSPARENT, "albedo")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, &mut |t| t != "static_probe"), vec![(STATIC_LIGHTING, "single_pass_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::AlphaBlend, &mut |_| true), vec![(TRANSPARENT, "single_pass_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Additive, &mut |_| false), vec![(TRANSPARENT, "albedo")]);
     }
 }

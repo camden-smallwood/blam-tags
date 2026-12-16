@@ -73,7 +73,7 @@ use crate::gpu_particle::light_volume_gpu_halo4::H4LightVolume as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use blam_tags::material::MaterialAlphaBlendMode;
+use blam_tags::render_method::AlphaBlendMode;
 
 use crate::render_methods::render_method_submit_halo4::H4ObjectValues;
 use crate::render_methods::render_method_submit_halo4::LIT;
@@ -394,7 +394,7 @@ struct StripFrame {
     values: H4ObjectValues,
     functions: Gen3Values,
     baked: Gen3Values,
-    mode: MaterialAlphaBlendMode,
+    mode: AlphaBlendMode,
     draw: StripDraw,
     states: StorageData,
 }

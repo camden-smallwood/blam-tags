@@ -65,7 +65,7 @@ use blam_sim::structures::structure_runtime_decals::{
 };
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::DepthBiasKey;
@@ -161,30 +161,11 @@ pub fn strip_triangles(strip: &[u16]) -> Vec<u32> {
     out
 }
 
-/// `blend_mode_from_string`'s modes (`e_render_method_blend_mode` order,
-/// blam_tags `BLEND_MODES`).
-const HALO3_BLENDS: [Gen3Blend; 14] = [
-    Gen3Blend::Opaque,
-    Gen3Blend::Additive,
-    Gen3Blend::Multiply,
-    Gen3Blend::AlphaBlend,
-    Gen3Blend::DoubleMultiply,
-    Gen3Blend::PreMultiplied,
-    Gen3Blend::Maximum,
-    Gen3Blend::MultiplyAdd,
-    Gen3Blend::AddSrcTimesDstAlpha,
-    Gen3Blend::AddSrcTimesSrcAlpha,
-    Gen3Blend::InvAlphaBlend,
-    Gen3Blend::MotionBlurStatic,
-    Gen3Blend::MotionBlurInhibit,
-    Gen3Blend::AddSrcTimesSrcAlphaAccumAlpha,
-];
-
 /// A decal's blend mode by its `blend_mode` option name, as the bake reads
 /// it (a prefix match in the table's order, `opaque` when none).
-pub fn decal_blend(options: &[(String, String)]) -> Gen3Blend {
+pub fn decal_blend(options: &[(String, String)]) -> AlphaBlendMode {
     let name = options.iter().find(|(category, _)| category == "blend_mode").map_or("opaque", |(_, option)| option.as_str());
-    HALO3_BLENDS[blam_tags::render_method::BlendDialect::Halo3.mode_index(name)]
+    AlphaBlendMode::HALO3_TABLE[blam_tags::render_method::dialect::RenderMethodDialect::Halo3.mode_index(name)]
 }
 
 /// The decals' constant bias on the reversed float depth: one wgpu step is
@@ -245,10 +226,10 @@ pub const TO_CONSTANT: wgpu::BlendComponent = wgpu::BlendComponent {
 };
 
 /// The state a decal's (first) draw is in (module doc).
-pub fn decal_state(blend: Gen3Blend, pass: DecalPass, specular_modulate: bool) -> PassState {
+pub fn decal_state(blend: AlphaBlendMode, pass: DecalPass, specular_modulate: bool) -> PassState {
     // The method's blend as an object's blended pass takes it.
-    let blended = pass_state(LIT, if blend == Gen3Blend::Opaque { Gen3Blend::AlphaBlend } else { blend }, true);
-    let mut blend_keys = if blend == Gen3Blend::Opaque { PassState::default().blend } else { blended.blend };
+    let blended = pass_state(LIT, if blend == AlphaBlendMode::Opaque { AlphaBlendMode::AlphaBlend } else { blend }, true);
+    let mut blend_keys = if blend == AlphaBlendMode::Opaque { PassState::default().blend } else { blended.blend };
     let rgb = wgpu::ColorWrites::COLOR.bits() as u8;
     let all = wgpu::ColorWrites::ALL.bits() as u8;
     let specular = specular_modulate && pass == DecalPass::PostAlbedo;
@@ -267,7 +248,7 @@ pub fn decal_state(blend: Gen3Blend, pass: DecalPass, specular_modulate: bool) -
 /// channel, `alpha_blend`.
 pub fn decal_bump_state() -> PassState {
     // `_alpha_blend_alpha_blend`, as an object's blended pass takes it.
-    let alpha = pass_state(LIT, Gen3Blend::AlphaBlend, true).blend[0];
+    let alpha = pass_state(LIT, AlphaBlendMode::AlphaBlend, true).blend[0];
     // H3-FERNS diagnostic (tests only): `BABOON_DECAL_BUMP_BLEND=none`
     // writes the bump pass's normal unblended.
     #[cfg(test)]

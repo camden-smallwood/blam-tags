@@ -105,7 +105,7 @@ pub fn depth_constants(view: &View) -> [f32; 4] {
 /// One `licn`: its resolved material, pass and fades, made once.
 struct ConeDefinition {
     gen3: Arc<Gen3Material>,
-    blend_mode: blam_tags::material::MaterialAlphaBlendMode,
+    blend_mode: blam_tags::render_method::AlphaBlendMode,
     pass: PassRef,
     interface: Arc<WgpuInterface>,
     stages: Arc<[ShaderStage]>,

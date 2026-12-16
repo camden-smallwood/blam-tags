@@ -291,7 +291,7 @@ mod tests {
     use super::*;
     use blam_sim::bitmaps::bitmap_images::Image;
     use blam_sim::bitmaps::bitmap_images::ImageTexels;
-    use blam_sim::render::render_blend::Gen3Blend;
+    use blam_tags::render_method::AlphaBlendMode;
     use blam_sim::bitmaps::bitmap_texels::TextureImage;
     use blam_sim::camera::flying_camera::FlyingCamera;
     use crate::effects::effects::add_part;
@@ -400,7 +400,7 @@ mod tests {
     /// A look that distorts by `scale` (or draws colour with `None`) by the
     /// unsigned map `texel`.
     fn look_of(scale: Option<f32>, texel: [u8; 2]) -> SpriteShader {
-        let mut look = SpriteShader::plain(Gen3Blend::Additive);
+        let mut look = SpriteShader::plain(AlphaBlendMode::Additive);
         look.distortion = scale;
         look.base_map = Some(unsigned_map(texel));
         look

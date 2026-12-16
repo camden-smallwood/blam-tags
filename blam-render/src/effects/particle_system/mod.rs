@@ -29,7 +29,7 @@ use blam_sim::math::bounds::transform_point;
 use blam_sim::math::bounds::transform_vector;
 use blam_sim::math::bounds::translation;
 use blam_sim::sky_atm::atmosphere::{AtmosphereConstants, compute_scattering};
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::effects::particles::FieldWorld;
 use blam_sim::effects::particles::ParticleCorner;
 use blam_sim::effects::particles::ParticleDraw;
@@ -131,11 +131,11 @@ pub fn fog_corner(atmosphere: &AtmosphereConstants, eye: [f32; 3], exposure: f32
 /// otherwise, and by nothing under `multiply`. Reach's, Halo 2's and
 /// unexposed looks keep theirs.
 pub fn view_exposure_scale(look: &ParticleLook, [exposure, illum]: [f32; 2]) -> f32 {
-    if !look.exposed || look.later_look || look.shader.blend == Gen3Blend::Multiply {
+    if !look.exposed || look.later_look || look.shader.blend == AlphaBlendMode::Multiply {
         return 1.0;
     }
     let fixed = particle_exposure(look.shader.blend, look.exposed, look.later_look, 0.0);
-    let wanted = if matches!(look.shader.blend, Gen3Blend::Additive | Gen3Blend::AddSrcTimesSrcAlpha) { illum } else { exposure };
+    let wanted = if matches!(look.shader.blend, AlphaBlendMode::Additive | AlphaBlendMode::AddSrcTimesSrcAlpha) { illum } else { exposure };
     wanted / fixed
 }
 
@@ -631,7 +631,7 @@ impl ParticleSet {
                 // `inscatter * v_exposure.x`, whatever the blend.
                 let exposure = match self.exposure {
                     Some([exposure, _]) if look.exposed && !look.later_look => exposure,
-                    _ => particle_exposure(Gen3Blend::AlphaBlend, look.exposed, look.later_look, self.stops),
+                    _ => particle_exposure(AlphaBlendMode::AlphaBlend, look.exposed, look.later_look, self.stops),
                 };
                 for corner in &mut corners {
                     fog_corner(atmosphere, view.eye, exposure, corner);
@@ -701,20 +701,20 @@ mod set_tests {
     #[test]
     fn halo3_particles_stand_at_the_views_exposure() {
         use blam_sim::render::render_exposure::H3_RENDER_EXPOSURE;
-        let look = |blend: Gen3Blend, exposed: bool, later: bool| ParticleLook {
+        let look = |blend: AlphaBlendMode, exposed: bool, later: bool| ParticleLook {
             exposed,
             later_look: later,
             shader: Arc::new(SpriteShader::plain(blend)),
             ..ParticleLook::for_test()
         };
         let terms = [5.4, 2.7];
-        let spark = view_exposure_scale(&look(Gen3Blend::AddSrcTimesSrcAlpha, true, false), terms);
-        let steam = view_exposure_scale(&look(Gen3Blend::AlphaBlend, true, false), terms);
+        let spark = view_exposure_scale(&look(AlphaBlendMode::AddSrcTimesSrcAlpha, true, false), terms);
+        let steam = view_exposure_scale(&look(AlphaBlendMode::AlphaBlend, true, false), terms);
         assert!((spark * H3_RENDER_EXPOSURE - 2.7).abs() < 1e-5, "the spark at V_ILLUM_EXPOSURE: {spark}");
         assert!((steam * H3_RENDER_EXPOSURE - 5.4).abs() < 1e-5, "the steam at v_exposure.x: {steam}");
-        assert_eq!(view_exposure_scale(&look(Gen3Blend::Multiply, true, false), terms), 1.0, "a multiply is not exposed");
-        assert_eq!(view_exposure_scale(&look(Gen3Blend::AlphaBlend, false, false), terms), 1.0, "control: unexposed");
-        assert_eq!(view_exposure_scale(&look(Gen3Blend::AlphaBlend, true, true), terms), 1.0, "control: Reach's");
+        assert_eq!(view_exposure_scale(&look(AlphaBlendMode::Multiply, true, false), terms), 1.0, "a multiply is not exposed");
+        assert_eq!(view_exposure_scale(&look(AlphaBlendMode::AlphaBlend, false, false), terms), 1.0, "control: unexposed");
+        assert_eq!(view_exposure_scale(&look(AlphaBlendMode::AlphaBlend, true, true), terms), 1.0, "control: Reach's");
     }
 
     /// `fog` `on` (s3d_turf's steam and smoke): a corner twenty units off

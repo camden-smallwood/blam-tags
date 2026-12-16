@@ -2124,7 +2124,7 @@ use crate::rasterizer::rasterizer_shader_definitions::Halo3Vertex;
 use blam_sim::objects::object_functions::FunctionValues;
 use crate::rasterizer::hlsl_constant_mapping_gen3::plain_frame_values;
 use blam_sim::render::parameter_animation_gen3::Gen3Animated;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3Texture;
 use blam_sim::render_methods::render_method_types::Gen3Value;
@@ -2377,7 +2377,7 @@ pub fn insert_slot_stages(frame: &mut FrameDesc, at: usize, slots: usize, target
 /// The state a screen shader's pass draws under: the method's blend as
 /// `gen3_set_blend` sets it (colour, alpha unless the blend adds light: the
 /// lit pass's [`pass_state`]), nothing culled, no depth.
-pub fn screen_pass_state(blend: Gen3Blend) -> PassState {
+pub fn screen_pass_state(blend: AlphaBlendMode) -> PassState {
     let mut state = pass_state(LIT, blend, true);
     state.depth_write = false;
     state
@@ -3016,12 +3016,12 @@ mod tests_object_screen_shaders {
     /// (`gen3_set_blend`'s mask), an opaque one writes it.
     #[test]
     fn the_pass_blends_as_gen3_set_blend() {
-        let opaque = screen_pass_state(Gen3Blend::Opaque);
+        let opaque = screen_pass_state(AlphaBlendMode::Opaque);
         assert!(!opaque.depth_write);
         assert_eq!(opaque.write_mask[0], wgpu::ColorWrites::ALL.bits() as u8);
-        let additive = screen_pass_state(Gen3Blend::Additive);
+        let additive = screen_pass_state(AlphaBlendMode::Additive);
         assert_eq!(additive.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
-        assert_ne!(screen_pass_state(Gen3Blend::AlphaBlend).blend[0], opaque.blend[0]);
+        assert_ne!(screen_pass_state(AlphaBlendMode::AlphaBlend).blend[0], opaque.blend[0]);
     }
 }
 

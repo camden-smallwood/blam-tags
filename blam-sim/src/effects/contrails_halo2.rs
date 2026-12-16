@@ -26,7 +26,7 @@ use crate::bitmaps::bitmap_images::Image;
 use crate::render::render_view::ViewFrame;
 use crate::render::render_view::posed_on;
 use crate::objects::object_functions::FunctionValues;
-use crate::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::game::game_clock::SimClock;
 use crate::game::game_clock::frame_steps;
@@ -136,7 +136,7 @@ pub struct H2ContrailDef {
     pub last_point_unfaded: bool,
     pub edge_fades_slowly: bool,
     pub fade_mode: FadeMode,
-    pub blend: Gen3Blend,
+    pub blend: AlphaBlendMode,
     /// `dont't inherit object change color`.
     pub own_color: bool,
     pub states: Vec<PointState>,
@@ -216,15 +216,15 @@ pub fn read_state(reader: &TagLoader, state: TagStruct<'_>) -> Option<PointState
 
 /// What `framebuffer blend function` names. `subtract`, `component min` and
 /// the two constant color blends have no blend here, and draw as alpha blend.
-pub fn blend_named(name: &str) -> Gen3Blend {
+pub fn blend_named(name: &str) -> AlphaBlendMode {
     match name {
-        "add" => Gen3Blend::Additive,
-        "multiply" => Gen3Blend::Multiply,
-        "double multiply" => Gen3Blend::DoubleMultiply,
-        "alpha-multiply add" => Gen3Blend::PreMultiplied,
-        "component max" => Gen3Blend::Maximum,
-        "none" => Gen3Blend::Opaque,
-        _ => Gen3Blend::AlphaBlend,
+        "add" => AlphaBlendMode::Additive,
+        "multiply" => AlphaBlendMode::Multiply,
+        "double multiply" => AlphaBlendMode::DoubleMultiply,
+        "alpha-multiply add" => AlphaBlendMode::PreMultipliedAlpha,
+        "component max" => AlphaBlendMode::Maximum,
+        "none" => AlphaBlendMode::Opaque,
+        _ => AlphaBlendMode::AlphaBlend,
     }
 }
 
@@ -454,7 +454,7 @@ impl H2ContrailAt {
         &self.def.frames
     }
 
-    pub fn blend(&self) -> Gen3Blend {
+    pub fn blend(&self) -> AlphaBlendMode {
         self.def.blend
     }
 }

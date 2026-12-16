@@ -1,7 +1,7 @@
 //! A light volume's animated properties: their inputs, states and seeds.
 
 use super::light_volume_definitions::Gen3VolumeDefinition;
-use super::{Gen3Blend, high16_over_65535, lcg_step};
+use super::{AlphaBlendMode, high16_over_65535, lcg_step};
 use crate::effects::particles::EditableProperty;
 use crate::effects::particles::PropertyInput;
 use blam_tags::TagStruct;
@@ -276,7 +276,7 @@ impl VolumeProperties {
             alpha,
             intensity,
             brightness_ratio,
-            blend: Gen3Blend::Additive,
+            blend: AlphaBlendMode::Additive,
             bitmap: None,
             sampler: None,
             sort_layer: crate::render::render_quads::GlobalSortLayer::Normal,

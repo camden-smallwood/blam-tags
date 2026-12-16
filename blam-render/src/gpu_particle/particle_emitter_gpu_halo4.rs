@@ -63,7 +63,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_tags::bitmap::SubresourceOrder;
-use blam_tags::material::MaterialAlphaBlendMode;
+use blam_tags::render_method::AlphaBlendMode;
 
 use crate::effects::effects::EffectsLayer;
 use crate::effects::effects::SetFeed;
@@ -203,8 +203,8 @@ pub fn shader_particle(index: u32, vertex_count: u32, billboard: bool) -> (i32, 
 /// `h4::effects::gl::effect_blend` sets it: the colour's source and
 /// destination factors and equation, `None` with blending off. `MAX`/`MIN`
 /// ignore their factors in GL; wgpu asks for `One` with them.
-pub fn effect_blend(mode: MaterialAlphaBlendMode) -> Option<wgpu::BlendState> {
-    use MaterialAlphaBlendMode as Mode;
+pub fn effect_blend(mode: AlphaBlendMode) -> Option<wgpu::BlendState> {
+    use AlphaBlendMode as Mode;
     use wgpu::{BlendFactor as F, BlendOperation as O};
     let (src_factor, dst_factor, operation) = match mode {
         Mode::Opaque | Mode::OpaqueAlphaBlend => return None,
@@ -214,7 +214,9 @@ pub fn effect_blend(mode: MaterialAlphaBlendMode) -> Option<wgpu::BlendState> {
         Mode::PreMultipliedAlpha | Mode::MultiplyAdd => (F::One, F::OneMinusSrcAlpha, O::Add),
         Mode::Maximum => (F::One, F::One, O::Max),
         Mode::AddSrcTimesDstAlpha => (F::DstAlpha, F::One, O::Add),
-        Mode::AddSrcTimesSrcAlpha => (F::SrcAlpha, F::One, O::Add),
+        // Halo 3's table's last entry is no Halo 4 option; it draws as the
+        // entry it extends, as Halo 3's does.
+        Mode::AddSrcTimesSrcAlpha | Mode::AddSrcTimesSrcAlphaAccumAlpha => (F::SrcAlpha, F::One, O::Add),
         Mode::InvAlphaBlend => (F::OneMinusSrcAlpha, F::SrcAlpha, O::Add),
         Mode::Minimum => (F::One, F::One, O::Min),
         Mode::RevSubtract => (F::One, F::One, O::ReverseSubtract),
@@ -238,7 +240,7 @@ pub fn effect_blend(mode: MaterialAlphaBlendMode) -> Option<wgpu::BlendState> {
 /// `H4EffectGl::begin`'s state for `mode`: its blend, depth tested and not
 /// written, both faces, colour without alpha (`color_mask(true, true, true,
 /// false)`).
-pub fn particle_state(mode: MaterialAlphaBlendMode) -> PassState {
+pub fn particle_state(mode: AlphaBlendMode) -> PassState {
     let mut state = PassState::blended(BlendKey::new(effect_blend(mode)));
     state.depth_write = false;
     state.cull = CullKey::NONE;
@@ -732,7 +734,7 @@ struct DrawValues<'a> {
     values: &'a H4ObjectValues,
     functions: &'a Gen3Values,
     baked: &'a Gen3Values,
-    mode: MaterialAlphaBlendMode,
+    mode: AlphaBlendMode,
     depth_fade: bool,
     /// The level's globals and the draw's view, in a level.
     level: Option<(&'a dyn H4LevelGlobals, &'a View)>,
@@ -820,7 +822,7 @@ fn shared_value(name: &str, values: &DrawValues<'_>) -> Option<Gen3Value> {
 /// [`shared_value`]'s rule for the other state-strip effects
 /// (`games::halo4::object_strips`), `values` the view's, `functions` the
 /// material's per-draw values, `baked` its bake, `mode` its blend.
-pub fn object_effect_value(name: &str, values: &H4ObjectValues, functions: &Gen3Values, baked: &Gen3Values, mode: MaterialAlphaBlendMode) -> Option<Gen3Value> {
+pub fn object_effect_value(name: &str, values: &H4ObjectValues, functions: &Gen3Values, baked: &Gen3Values, mode: AlphaBlendMode) -> Option<Gen3Value> {
     shared_value(name, &DrawValues { values, functions, baked, mode, depth_fade: true, level: None })
 }
 
@@ -832,7 +834,7 @@ pub fn level_effect_value(
     values: &H4ObjectValues,
     functions: &Gen3Values,
     baked: &Gen3Values,
-    mode: MaterialAlphaBlendMode,
+    mode: AlphaBlendMode,
     level: (&dyn H4LevelGlobals, &View),
 ) -> Option<Gen3Value> {
     shared_value(name, &DrawValues { values, functions, baked, mode, depth_fade: true, level: Some(level) })
@@ -1625,7 +1627,7 @@ mod tests {
     /// take the GL equation with `One` factors.
     #[test]
     fn particle_states_follow_begin() {
-        use MaterialAlphaBlendMode as Mode;
+        use AlphaBlendMode as Mode;
         let alpha = particle_state(Mode::AlphaBlend);
         assert!(!alpha.depth_write);
         assert_eq!(alpha.cull, CullKey::NONE);
@@ -1708,7 +1710,7 @@ mod tests {
         let values = H4ObjectValues { view_projection: std::array::from_fn(|i| vp[i / 4][i % 4]), camera_to_world, time: 2.0, ..H4ObjectValues::default() };
         let functions = Gen3Values::new();
         let baked = Gen3Values::new();
-        let shared = DrawValues { values: &values, functions: &functions, baked: &baked, mode: MaterialAlphaBlendMode::AlphaBlend, depth_fade: true, level: None };
+        let shared = DrawValues { values: &values, functions: &functions, baked: &baked, mode: AlphaBlendMode::AlphaBlend, depth_fade: true, level: None };
         let bytes = block_bytes(&block, &test_constants(), &draw, NO_FAR_FADE, &shared, &DEFAULT_LIGHTING);
         assert_eq!([float(&bytes, 0), float(&bytes, 4), float(&bytes, 8), float(&bytes, 12)], [1.0, 4.0, 7.0, 10.0], "row 0: each axis's x and the position's");
         assert_eq!(float(&bytes, 32 + 12), 12.0);
@@ -1719,7 +1721,7 @@ mod tests {
         assert_eq!(float(&bytes, 80), constants[0]);
         assert_eq!(float(&bytes, 88), 1.0);
         assert!(float(&bytes, 96).is_nan() && float(&bytes, 108).is_nan());
-        assert_eq!(float(&bytes, 124), blend_constant(MaterialAlphaBlendMode::AlphaBlend)[3]);
+        assert_eq!(float(&bytes, 124), blend_constant(AlphaBlendMode::AlphaBlend)[3]);
         assert_eq!(u32::from_le_bytes(bytes[128..132].try_into().unwrap()), 1);
         assert_eq!([float(&bytes, 144), float(&bytes, 148), float(&bytes, 152), float(&bytes, 156)], [1.0, 1.0, 0.0, 1.0], "the unit quad's last two corners");
         assert_eq!(&bytes[160..176], &[0u8; 16], "a uniform no one sets stays zero");
@@ -1742,7 +1744,7 @@ mod tests {
     }
 
     fn level_values<'a>(values: &'a H4ObjectValues, maps: &'a Gen3Values, level: Option<(&'a dyn H4LevelGlobals, &'a View)>) -> DrawValues<'a> {
-        DrawValues { values, functions: maps, baked: maps, mode: MaterialAlphaBlendMode::Additive, depth_fade: false, level }
+        DrawValues { values, functions: maps, baked: maps, mode: AlphaBlendMode::Additive, depth_fade: false, level }
     }
 
     /// In a level the engine's globals are the level's: the exposure the

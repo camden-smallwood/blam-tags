@@ -5,7 +5,7 @@
 use crate::rasterizer::rasterizer_textures::StoredBlocksTexture as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use blam_tags::bitmap::SubresourceOrder;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::effects::cheap_particles_reach::CheapRenderTexture;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
@@ -144,7 +144,7 @@ pub struct CheapPart {
 /// `CheapGl::draw`'s state: premultiplied, tested at or nearer and not
 /// written, both faces, every channel written.
 pub fn cheap_state() -> PassState {
-    let base = pass_state(CHEAP, Gen3Blend::PreMultiplied, true);
+    let base = pass_state(CHEAP, AlphaBlendMode::PreMultipliedAlpha, true);
     PassState { depth_write: false, depth_compare: CompareKey::new(wgpu::CompareFunction::GreaterEqual), cull: CullKey::NONE, write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4], ..base }
 }
 

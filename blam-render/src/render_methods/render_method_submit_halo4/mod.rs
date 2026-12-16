@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::rasterizer::rasterizer_shader_definitions_halo4::{H4Shaders, H4Vertex};
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::objects::object_functions::FunctionValues;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render_methods::render_method_types::Gen3Values;
@@ -137,9 +137,9 @@ pub const ALBEDO_DECAL: EntryName = EntryName("halo4_albedo_decal");
 /// shaders write only target 0. When a shader writes target 1 (`o_target1`,
 /// `DECAL_OUTPUT_NORMAL`), its RGB is written too. Cull follows the model
 /// (mode 2 is the object passes' own).
-pub fn albedo_decal_state(blend: Gen3Blend, two_sided: bool, writes_normal: bool) -> crate::rasterizer::rasterizer_states::PassState {
+pub fn albedo_decal_state(blend: AlphaBlendMode, two_sided: bool, writes_normal: bool) -> crate::rasterizer::rasterizer_states::PassState {
     use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
-    let key = if blend == Gen3Blend::Opaque { BlendKey::NONE } else { pass_state(LIT, blend, two_sided).blend[0] };
+    let key = if blend == AlphaBlendMode::Opaque { BlendKey::NONE } else { pass_state(LIT, blend, two_sided).blend[0] };
     let rgb = wgpu::ColorWrites::COLOR.bits() as u8;
     crate::rasterizer::rasterizer_states::PassState {
         blend: [key; 4],
@@ -181,7 +181,7 @@ const HOLOGRAM_TECHNIQUE: &str = "single_pass_single_probe";
 /// blend (`blend`, `gen3_set_blend`: alpha masked where it only adds),
 /// depth tested and not written. Back faces are culled unless `two_sided`
 /// (`gen3_set_cull`) in every pass.
-pub fn hologram_state(entry: EntryName, blend: Option<Gen3Blend>, two_sided: bool) -> crate::rasterizer::rasterizer_states::PassState {
+pub fn hologram_state(entry: EntryName, blend: Option<AlphaBlendMode>, two_sided: bool) -> crate::rasterizer::rasterizer_states::PassState {
     use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
     if entry == HOLOGRAM_BLEND {
         let color = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
@@ -192,9 +192,9 @@ pub fn hologram_state(entry: EntryName, blend: Option<Gen3Blend>, two_sided: boo
         };
     }
     if entry == HOLOGRAM_POST_BLOOM {
-        return pass_state(LIT, blend.unwrap_or(Gen3Blend::AlphaBlend), two_sided);
+        return pass_state(LIT, blend.unwrap_or(AlphaBlendMode::AlphaBlend), two_sided);
     }
-    pass_state(LIT, Gen3Blend::Opaque, two_sided)
+    pass_state(LIT, AlphaBlendMode::Opaque, two_sided)
 }
 
 /// A hologram's entries (S4-H4), as `RenderHolograms` sorts its parts
@@ -493,7 +493,7 @@ pub fn h4_entries(gen3: &Gen3Material, has: &mut dyn FnMut(&str) -> bool) -> Res
     if gen3.decal {
         return Ok(vec![(ALBEDO_DECAL, "_default")]);
     }
-    let opaque = gen3.blend == Gen3Blend::Opaque;
+    let opaque = gen3.blend == AlphaBlendMode::Opaque;
     let mut entries = Vec::new();
     if gen3.albedo.is_some() && opaque {
         entries.push((ALBEDO, "albedo"));
@@ -708,7 +708,7 @@ impl H4Material {
             let (layout, fed) = if vertex == H4Vertex::Skinned { (h4_skinned_layout(), SKINNED_SEMANTICS) } else { (h4_level_layout(), LEVEL_SEMANTICS) };
             for &(entry, technique) in wanted {
                 let (vertex_id, fragment, interface) = translate_entry(shaders, shader, technique, vertex, &layout, fed, &states, depth, &mut stages)?;
-                let blend = if entry == FRINGE { Gen3Blend::AlphaBlend } else { gen3.blend };
+                let blend = if entry == FRINGE { AlphaBlendMode::AlphaBlend } else { gen3.blend };
                 let mut state = if entry == SPOTLIGHT {
                     spotlight_state(two_sided)
                 } else if entry == ALBEDO_DECAL {
@@ -764,7 +764,7 @@ impl H4Material {
         use crate::render::render_lightmap_shadows::{SHADOW_GENERATE, shadow_generate_state};
         const TECHNIQUE: &str = "shadow_generate";
         // Only opaque parts cast (the caster mirrors take opaque parts).
-        if self.gen3.blend != Gen3Blend::Opaque || !shaders.has_technique(shader, TECHNIQUE) {
+        if self.gen3.blend != AlphaBlendMode::Opaque || !shaders.has_technique(shader, TECHNIQUE) {
             return self;
         }
         let groups = material_sampler_groups(&self.gen3);
@@ -826,7 +826,7 @@ impl H4Material {
     /// Whether its parts cast the object's self shadow: opaque, not a decal,
     /// with a `shadow_generate` pass (the GL preview's `shadow_casters`).
     pub fn casts_shadow(&self) -> bool {
-        !self.hologram && self.gen3.blend == Gen3Blend::Opaque && !self.gen3.decal && self.gen3.shadow_generate.is_some()
+        !self.hologram && self.gen3.blend == AlphaBlendMode::Opaque && !self.gen3.decal && self.gen3.shadow_generate.is_some()
     }
 
     /// Whether it has a camo pass ([`Self::with_camo`]).
@@ -852,7 +852,7 @@ impl H4Material {
 
     /// Whether its lit parts draw among the transparents.
     pub fn blended(&self) -> bool {
-        self.gen3.blend != Gen3Blend::Opaque
+        self.gen3.blend != AlphaBlendMode::Opaque
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1545,19 +1545,19 @@ mod tests {
     fn an_object_decal_draws_under_render_albedos_state() {
         use crate::rasterizer::rasterizer_states::{CullKey, DepthBiasKey, StencilKey};
         let rgb = wgpu::ColorWrites::COLOR.bits() as u8;
-        let state = albedo_decal_state(Gen3Blend::AlphaBlend, false, false);
+        let state = albedo_decal_state(AlphaBlendMode::AlphaBlend, false, false);
         assert!(!state.depth_write);
         assert_eq!(state.bias, DepthBiasKey::default());
         assert_eq!(state.cull, CullKey::BACK);
         assert_eq!(state.write_mask, [rgb, 0, 0, 0]);
-        assert_eq!(state.blend[0], pass_state(LIT, Gen3Blend::AlphaBlend, false).blend[0]);
-        assert_eq!(albedo_decal_state(Gen3Blend::AlphaBlend, true, true).write_mask, [rgb, rgb, 0, 0]);
-        assert_eq!(albedo_decal_state(Gen3Blend::AlphaBlend, true, true).cull, CullKey::NONE);
+        assert_eq!(state.blend[0], pass_state(LIT, AlphaBlendMode::AlphaBlend, false).blend[0]);
+        assert_eq!(albedo_decal_state(AlphaBlendMode::AlphaBlend, true, true).write_mask, [rgb, rgb, 0, 0]);
+        assert_eq!(albedo_decal_state(AlphaBlendMode::AlphaBlend, true, true).cull, CullKey::NONE);
         let stencil = state.stencil.state();
         assert_eq!((stencil.front.compare, stencil.read_mask, stencil.write_mask), (wgpu::CompareFunction::NotEqual, 0x80, 0));
         let passes = |value: u32| value & stencil.read_mask != ALBEDO_DECAL_STENCIL_REFERENCE & stencil.read_mask;
         assert!(passes(0) && passes(0x3F) && !passes(0x80));
-        let lit = pass_state(LIT, Gen3Blend::AlphaBlend, false);
+        let lit = pass_state(LIT, AlphaBlendMode::AlphaBlend, false);
         assert_ne!(lit.write_mask, state.write_mask);
         assert_eq!(lit.stencil, StencilKey::NONE);
     }
@@ -1582,7 +1582,7 @@ mod tests {
     #[test]
     fn the_hologram_states_follow_generate_holograms() {
         use crate::rasterizer::rasterizer_states::CullKey;
-        let opaque = hologram_state(HOLOGRAM_OPAQUE, Some(Gen3Blend::Additive), false);
+        let opaque = hologram_state(HOLOGRAM_OPAQUE, Some(AlphaBlendMode::Additive), false);
         assert!(opaque.depth_write && opaque.blend[0].state().is_none());
         assert_eq!(opaque.cull, CullKey::BACK);
         let max = hologram_state(HOLOGRAM_BLEND, None, false);
@@ -1593,8 +1593,8 @@ mod tests {
         assert!(!max.depth_write);
         assert_eq!(max.write_mask[0], wgpu::ColorWrites::ALL.bits() as u8);
         assert_eq!(hologram_state(HOLOGRAM_BLEND, None, true).cull, CullKey::NONE);
-        let additive = hologram_state(HOLOGRAM_POST_BLOOM, Some(Gen3Blend::Additive), false);
-        let alpha = hologram_state(HOLOGRAM_POST_BLOOM, Some(Gen3Blend::AlphaBlend), false);
+        let additive = hologram_state(HOLOGRAM_POST_BLOOM, Some(AlphaBlendMode::Additive), false);
+        let alpha = hologram_state(HOLOGRAM_POST_BLOOM, Some(AlphaBlendMode::AlphaBlend), false);
         assert!(!additive.depth_write && additive.blend[0].state().is_some());
         assert_eq!(additive.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
         assert_eq!(alpha.write_mask[0], wgpu::ColorWrites::ALL.bits() as u8);

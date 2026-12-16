@@ -13,7 +13,7 @@ use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::object_block;
 use crate::effects::effects::marker_name;
 use crate::render::render_exposure::H3_RENDER_EXPOSURE as FIXED_EXPOSURE;
-use crate::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::effects::particles::ParticleCorner;
 use crate::effects::particles::SpriteShader;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
@@ -355,7 +355,7 @@ pub fn read_h3_leaves(
             .iter()
             .map(|&index| {
                 reader.read_gen3_bitmap(&plate, index, SamplerKind::Texture2D)
-                    .map(|map| Arc::new(SpriteShader::alpha_tested(Gen3Blend::AlphaBlend, map)))
+                    .map(|map| Arc::new(SpriteShader::alpha_tested(AlphaBlendMode::AlphaBlend, map)))
             })
             .collect();
         if looks.iter().all(Option::is_none) {
