@@ -100,7 +100,7 @@ pub fn detail_object_pass(
     pass.textures = vec![Dx9DrawTexture::image(
         0,
         SamplerKind::Texture2D,
-        reader.decode_image(plate, SamplerKind::Texture2D, 0).map(Arc::new),
+        blam_sim::bitmaps::bitmap_images::read_bitmap_2d(reader, plate, 0),
     )];
     Ok(pass)
 }

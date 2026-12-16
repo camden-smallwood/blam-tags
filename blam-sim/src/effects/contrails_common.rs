@@ -17,7 +17,6 @@ use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
 use crate::bitmaps::bitmap_images::Image;
 use crate::math::real_math::dot;
-use blam_tags::bitmap::SamplerKind;
 
 /// What a contrail's root `scale flags` scale by its function value (Halo
 /// CE: its density), by name; ranges as their lower bound and delta.
@@ -68,7 +67,7 @@ pub fn contrail_frames(
     let sequences = crate::effects::contrails_halo1::sequence_ranges(&bitmap);
     let count = elements(bitmap.root(), "bitmaps").len();
     let images = (0..count)
-        .map(|index| reader.decode_image(&path, SamplerKind::Texture2D, index).map(Arc::new))
+        .map(|index| crate::bitmaps::bitmap_images::read_bitmap_2d(reader, &path, index))
         .collect();
     (sequences, images)
 }

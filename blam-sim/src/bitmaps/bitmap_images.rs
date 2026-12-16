@@ -447,7 +447,10 @@ pub const MAX_TEXTURE_EDGE: u32 = 1024;
 /// Always known: none for a bitmap built without mips, and a flat decoded
 /// below its tag's size (above `MAX_TEXTURE_EDGE`) continues from its level
 /// where before it fell back to a generated chain, as a volume did.
-fn gen3_stored_mips(loader: &TagLoader, path: &str, tag: &TagFile, index: usize, image: &Image) -> Arc<[Image]> {
+///
+/// Every game's binding reads them so: a gen3 pass's map
+/// ([`read_gen3_bitmap`]), a Halo 2 pass's and its flipbook frames.
+pub fn bitmap_stored_mips(loader: &TagLoader, path: &str, tag: &TagFile, index: usize, image: &Image) -> Arc<[Image]> {
     stored_levels(image)
         .unwrap_or_else(|| bitmap_stored_levels_lazy(loader, path, tag, index, image))
 }
@@ -535,7 +538,7 @@ fn decode_gen3_bitmap(
         });
         let mut mips: Option<Vec<Image>> = tag
             .as_ref()
-            .map(|tag| gen3_stored_mips(loader, path, tag, index.max(0) as usize, &image).to_vec());
+            .map(|tag| bitmap_stored_mips(loader, path, tag, index.max(0) as usize, &image).to_vec());
         let alpha = format == Some(blam_tags::bitmap::BitmapFormat::A8);
         let red = loader.rules().luminance_as_red
             && matches!(
@@ -813,6 +816,13 @@ pub fn bitmap_stored_levels_lazy(loader: &TagLoader, path: &str, tag: &blam_tags
         }
         _ => bitmap_stored_levels(tag, index, image),
     }
+}
+
+/// Image `index` of the bitmap at `path` as a 2D image, in a shared `Arc`:
+/// how a texture with no pass binding reads its bitmap (a light volume's, a
+/// liquid's, the globals' glow, a detail object plate).
+pub fn read_bitmap_2d(loader: &TagLoader, path: &str, index: usize) -> Option<Arc<Image>> {
+    decode_image(loader, path, SamplerKind::Texture2D, index).map(Arc::new)
 }
 
 /// [`decode_image`] in a shared `Arc`, with the levels its bitmap stores

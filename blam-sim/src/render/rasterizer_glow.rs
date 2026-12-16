@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use crate::tag_files::tag_fields::elements;
 use crate::bitmaps::bitmap_images::Image;
-use blam_tags::bitmap::SamplerKind;
 use crate::tag_files::tag_loader::TagLoader;
 
 /// `globals`' `rasterizer data`, whose `glow` stands in for a Halo CE or
@@ -17,5 +16,5 @@ pub fn read_glow(reader: &TagLoader) -> Option<Arc<Image>> {
         .first()?
         .read_tag_ref_path("glow")
         .filter(|path| !path.is_empty())?;
-    reader.decode_image(&path, SamplerKind::Texture2D, 0).map(Arc::new)
+    crate::bitmaps::bitmap_images::read_bitmap_2d(reader, &path, 0)
 }

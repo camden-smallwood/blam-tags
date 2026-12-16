@@ -4,8 +4,7 @@
 //! template; and the levels a pass's map stores past its top.
 
 use super::passes::template_takes_animation;
-use crate::bitmaps::bitmap_images::{Image, bitmap_stored_levels_lazy};
-use crate::bitmaps::bitmap_stored::stored_levels;
+use crate::bitmaps::bitmap_images::Image;
 use crate::render::pass_animation_dx9::animation_function;
 use crate::tag_files::tag_loader::TagLoader;
 use blam_tags::TagStruct;
@@ -171,8 +170,5 @@ pub fn h2_stored_mips(
     image: &Image,
 ) -> Option<Arc<[Image]>> {
     let tag = reader.load(path, "bitmap", *b"bitm").ok()?;
-    Some(
-        stored_levels(image)
-            .unwrap_or_else(|| bitmap_stored_levels_lazy(reader, path, &tag, 0, image)),
-    )
+    Some(crate::bitmaps::bitmap_images::bitmap_stored_mips(reader, path, &tag, 0, image))
 }
