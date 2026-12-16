@@ -645,3 +645,94 @@ pub fn scenario_light_lens_flares(level: &crate::scenario::scenario_zone_state::
     }
     out
 }
+
+/// The moment an object's flares are worked at (the dynamic lights' too).
+pub const OBJECT_FLARE_TIME: f32 = 0.0;
+/// `render_submit_object_attachments`' cap on an object's `lens_flare`
+/// attachment flares (S `0x8208A0`).
+pub const MAXIMUM_ATTACHMENT_FLARES_PER_OBJECT: usize = 64;
+
+/// One flare an object submits at rest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H2ObjectFlare {
+    /// [`Level::objects`](crate::scenario::scenario_zone_state::Level)'s index.
+    pub object: usize,
+    /// Which of its model's flares (the object preview's `h2.flares`).
+    pub flare: usize,
+    /// A `lens_flare` attachment's (not a light's or an effect's).
+    pub attachment: bool,
+    pub submit: LensFlareSubmit,
+}
+
+/// `parts` (model space) placed by the object's `transform`: the submit
+/// `lens_flare_submit` is handed.
+pub fn object_flare_submit(parts: &crate::objects::lights_halo2::H2FlareSubmitParts, transform: &[f32; 12]) -> LensFlareSubmit {
+    LensFlareSubmit {
+        flare: TagRef { group: "lens_flare".to_owned(), path: parts.path.clone() },
+        position: crate::math::bounds::transform_point(transform, parts.position),
+        forward: crate::math::bounds::normalize(crate::math::bounds::transform_vector(transform, parts.forward)),
+        brightness: parts.brightness,
+        scale: parts.value,
+        color: parts.color,
+        radius_scale: parts.radius_scale * crate::math::bounds::max_axis_scale(transform),
+    }
+}
+
+/// Object `object`'s flares at rest (module doc): `flares` its model's
+/// (the object preview's reading), `rows` its rest pose's skinning rows
+/// (none: the default pose), `transform` its placement, `state` its
+/// functions and change colours. A flare that is out at rest (its light
+/// dark, its effect's event not begun) submits nothing; past
+/// [`MAXIMUM_ATTACHMENT_FLARES_PER_OBJECT`] attachment flares, none more.
+pub fn object_flares(object: usize, flares: &[crate::objects::lights_halo2::H2FlareAt], rows: Option<&[[f32; 4]]>, transform: &[f32; 12], state: Option<&crate::objects::objects_halo2::H2ObjectState>) -> Vec<H2ObjectFlare> {
+    let mut attached = 0usize;
+    let mut out = Vec::new();
+    for (index, at) in flares.iter().enumerate() {
+        let names: Vec<&str> = at.input_names().into_iter().filter(|name| !name.is_empty()).collect();
+        let values = state.and_then(|state| state.values(OBJECT_FLARE_TIME, &names));
+        let colors = state.map_or([[1.0; 3]; 4], |state| state.change_colors(values.as_deref()));
+        let Some(parts) = at.submit_parts(values.as_deref(), &colors, rows, OBJECT_FLARE_TIME, 0.0) else { continue };
+        if parts.attachment {
+            if attached == MAXIMUM_ATTACHMENT_FLARES_PER_OBJECT {
+                continue;
+            }
+            attached += 1;
+        }
+        out.push(H2ObjectFlare { object, flare: index, attachment: parts.attachment, submit: object_flare_submit(&parts, transform) });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The submit takes the object's placement: moved, turned, its forward
+    /// unit, the radius scale grown by the object's scale; the flare is the
+    /// `lens_flare` of the path. The control: the identity placement leaves
+    /// the model-space values.
+    #[test]
+    fn a_submit_is_placed_by_its_object() {
+        let parts = crate::objects::lights_halo2::H2FlareSubmitParts {
+            path: "effects\\lens_flares\\fire_looping_medium".to_owned(),
+            position: [1.0, 0.0, 0.0],
+            forward: [1.0, 0.0, 0.0],
+            brightness: 1.0,
+            value: 0.5,
+            color: [1.0, 0.5, 0.25],
+            radius_scale: 3.0,
+            attachment: true,
+        };
+        // A quarter turn about z, scale 2, at (10, 20, 30).
+        let transform = [0.0, 2.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 10.0, 20.0, 30.0];
+        let submit = object_flare_submit(&parts, &transform);
+        assert_eq!(submit.flare, TagRef { group: "lens_flare".to_owned(), path: parts.path.clone() });
+        assert_eq!(submit.position, [10.0, 22.0, 30.0]);
+        assert_eq!(submit.forward, [0.0, 1.0, 0.0]);
+        assert_eq!(submit.radius_scale, 6.0);
+        assert_eq!((submit.brightness, submit.scale, submit.color), (1.0, 0.5, [1.0, 0.5, 0.25]));
+        let identity = object_flare_submit(&parts, &crate::math::bounds::IDENTITY_TRANSFORM);
+        assert_eq!((identity.position, identity.radius_scale), ([1.0, 0.0, 0.0], 3.0));
+        assert_ne!(identity.position, submit.position);
+    }
+}
