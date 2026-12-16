@@ -6,6 +6,10 @@
 //! `rasterizer\rasterizer_lights.cpp`, read in MCC `halo2_tag_test.exe`,
 //! M addresses).
 //!
+//! - **What hangs on an object** ([`read_h2_attached_features`],
+//!   [`read_h2_extension_weapon_features`]): its flares, lights, antennas,
+//!   particles, light volumes, contrails, liquids, cloth and extension
+//!   weapons, as the object preview loads them (from Baboon's `h2/attached`).
 //! - **Attachments** (`object_new` → the attachments' creation, the model
 //!   for which is CE's `object_attachments_halo1`): each element of the
 //!   object definition's `attachments`: the tag (`type`), its `marker`, the
@@ -348,6 +352,134 @@ pub fn halo2_scenario_lights(level: &Level) -> Vec<Halo2ScenarioLight> {
             Some(Halo2ScenarioLight { index, tag, position: [light.position.x, light.position.y, light.position.z], forward, up, lightmaps_only: light.lightmaps_only })
         })
         .collect()
+}
+
+/// What hangs on a Halo 2 object, its own or one attached to another: its
+/// flares and lights, antennas (its own only), particle systems, light
+/// volumes, contrails, liquids, cloth and extension weapons, at `cx`'s markers
+/// as its frame places them. An attached object's carry its name, which its
+/// owner's panel plays its event effects by.
+pub fn read_h2_attached_features<F, R>(
+    cx: &crate::tag_files::object_load::load_cx::LoadCx<'_, F, R>,
+    preview: &mut crate::models::models::LoadedRenderModel,
+) where
+    F: Fn(&crate::models::render_model_markers::RenderModelPreviewMarker) -> (crate::objects::object_markers::MarkerFrame, usize),
+    R: crate::objects::objects::ObjectReader + ?Sized,
+{
+    use crate::objects::object_attachments::named;
+    use std::borrow::Borrow;
+    let crate::tag_files::object_load::load_cx::LoadCx {
+        reader,
+        object,
+        owner,
+        markers,
+        frame,
+        name,
+    } = *cx;
+    let reader: &crate::tag_files::tag_loader::TagLoader = reader.borrow();
+    // Without Game Shaders, the cloth alone (`TagLoader::game_shaders`).
+    if !reader.game_shaders() {
+        crate::objects::cloth::read_cloth(cx, preview, crate::objects::cloth::ClothGame::Halo2, [0.0; 3]);
+        return;
+    }
+    extend_h2_flares(cx, preview);
+    // `object_attach_antennas` runs for the object itself; what it holds
+    // brings none.
+    if name.is_none() {
+        preview.antennas = crate::objects::antennas::read_antennas(reader, object, markers, frame, None);
+        // The object's own effects' decal parts, which only a level places.
+        preview.h2.effect_decals = crate::effects::decals_halo2::read_h2_effect_decals(reader, object, markers, frame);
+    }
+    // Particle systems carry the held object's event effects (`firing
+    // effect` and the rest), which its owner's panel plays by name.
+    let particles = crate::effects::particles::read_particles(reader, object, owner, markers, frame);
+    preview.particles.extend(named(particles, name).map(std::sync::Arc::new));
+    extend_h2_volumes_and_contrails(cx, preview);
+    let liquids = crate::effects::liquid_halo2::read_h2_liquids(reader, object, owner, markers, frame);
+    preview.h2.liquids.extend(named(liquids, name));
+    crate::objects::cloth::read_cloth(cx, preview, crate::objects::cloth::ClothGame::Halo2, [0.0; 3]);
+    crate::objects::objects::read_extension_weapons(cx, preview);
+}
+
+/// `cx`'s object's flares, point lights and gel lights, under its name.
+fn extend_h2_flares<F, R>(
+    cx: &crate::tag_files::object_load::load_cx::LoadCx<'_, F, R>,
+    preview: &mut crate::models::models::LoadedRenderModel,
+) where
+    F: Fn(&crate::models::render_model_markers::RenderModelPreviewMarker) -> (crate::objects::object_markers::MarkerFrame, usize),
+    R: std::borrow::Borrow<crate::tag_files::tag_loader::TagLoader> + ?Sized,
+{
+    use crate::objects::object_attachments::named;
+    let crate::tag_files::object_load::load_cx::LoadCx {
+        reader,
+        object,
+        owner,
+        markers,
+        frame,
+        name,
+    } = *cx;
+    let crate::objects::lights_halo2::H2LightsFound {
+        flares,
+        points,
+        gels,
+    } = crate::objects::lights_halo2::read_h2_flares(reader.borrow(), object, owner, markers, frame);
+    preview.h2.flares.extend(named(flares, name));
+    preview.h2.point_lights.extend(named(points, name));
+    preview.h2.gel_lights.extend(named(gels, name));
+}
+
+/// `cx`'s object's light volumes and contrails, under its name.
+fn extend_h2_volumes_and_contrails<F, R>(
+    cx: &crate::tag_files::object_load::load_cx::LoadCx<'_, F, R>,
+    preview: &mut crate::models::models::LoadedRenderModel,
+) where
+    F: Fn(&crate::models::render_model_markers::RenderModelPreviewMarker) -> (crate::objects::object_markers::MarkerFrame, usize),
+    R: std::borrow::Borrow<crate::tag_files::tag_loader::TagLoader> + ?Sized,
+{
+    use crate::objects::object_attachments::named;
+    let crate::tag_files::object_load::load_cx::LoadCx {
+        reader,
+        object,
+        owner,
+        markers,
+        frame,
+        name,
+    } = *cx;
+    let reader: &crate::tag_files::tag_loader::TagLoader = reader.borrow();
+    let volumes = crate::effects::light_volumes_halo2::read_h2_light_volumes(reader, object, owner, markers, frame);
+    preview.h2.light_volumes.extend(named(volumes, name));
+    let contrails = crate::effects::contrails_halo2::read_h2_contrails(reader, object, owner, markers, frame);
+    preview.h2.contrails.extend(named(contrails, name));
+}
+
+/// What a Halo 2 unit's `extension of parent` weapon (`cx`'s object) plays at
+/// the unit's markers: its particles, flares and lights, light volumes and
+/// contrails, under the name `cx` gives.
+pub fn read_h2_extension_weapon_features<F, R>(
+    cx: &crate::tag_files::object_load::load_cx::LoadCx<'_, F, R>,
+    preview: &mut crate::models::models::LoadedRenderModel,
+) where
+    F: Fn(&crate::models::render_model_markers::RenderModelPreviewMarker) -> (crate::objects::object_markers::MarkerFrame, usize),
+    R: std::borrow::Borrow<crate::tag_files::tag_loader::TagLoader> + ?Sized,
+{
+    use crate::objects::object_attachments::named;
+    let crate::tag_files::object_load::load_cx::LoadCx {
+        reader,
+        object: weapon,
+        owner,
+        markers,
+        frame,
+        name: within,
+    } = *cx;
+    let reader: &crate::tag_files::tag_loader::TagLoader = reader.borrow();
+    // Game Shaders' alone (`TagLoader::game_shaders`).
+    if !reader.game_shaders() {
+        return;
+    }
+    let particles = crate::effects::particles::read_particles(reader, weapon, owner, markers, frame);
+    preview.particles.extend(named(particles, within).map(std::sync::Arc::new));
+    extend_h2_flares(cx, preview);
+    extend_h2_volumes_and_contrails(cx, preview);
 }
 
 #[cfg(test)]

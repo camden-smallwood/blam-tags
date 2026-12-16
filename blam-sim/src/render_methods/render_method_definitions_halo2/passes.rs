@@ -646,6 +646,45 @@ pub fn read_custom_channels(implementation: TagStruct<'_>) -> Option<[bool; 4]> 
     )
 }
 
+/// A `source extern`'s value where nothing at runtime gives it one: the
+/// default light's lightmap terms (the specular colour scaled by the shader's
+/// `lightmap specular brightness`), white for a change colour, a full camo
+/// amount, else black with an opaque alpha.
+pub fn extern_value(name: &str, specular_brightness: f32) -> [f32; 4] {
+    use crate::render::render_globals_dx9::{
+        DEFAULT_AMBIENT, DEFAULT_DIRECT_COLOR, DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRECT_COLOR, DEFAULT_INDIRECT_VECTOR,
+    };
+    let [r, g, b, a] = DEFAULT_DIRECT_COLOR;
+    match name {
+        // The luminance of ambient plus direct; see `rasterizer_get_value_extern`.
+        "LIGHTMAP object env brightness" => {
+            let [ambient, ..] = DEFAULT_AMBIENT;
+            let luminance = 0.299 * (r + ambient) + 0.587 * (g + ambient) + 0.114 * (b + ambient);
+            [luminance.clamp(0.0, 1.0); 4]
+        }
+        "LIGHTMAP object specular color" => [
+            r * specular_brightness,
+            g * specular_brightness,
+            b * specular_brightness,
+            a,
+        ],
+        "LIGHTMAP object specular color times one half" => {
+            let half = specular_brightness * 0.5;
+            [r * half, g * half, b * half, a]
+        }
+        "LIGHTMAP object ambient color" => DEFAULT_AMBIENT,
+        "LIGHTMAP object direct color" => DEFAULT_DIRECT_COLOR,
+        "LIGHTMAP object direct vector" => DEFAULT_DIRECT_VECTOR,
+        "LIGHTMAP object indirect color" => DEFAULT_INDIRECT_COLOR,
+        "LIGHTMAP object indirect vector" => DEFAULT_INDIRECT_VECTOR,
+        // White is the game's own answer when an object allows no colors.
+        _ if name.starts_with("OBJECT change color") => [1.0; 4],
+        // A pass's own value for it comes from the frame; see `camo_amounts`.
+        ACTIVE_CAMO_AMOUNT => [1.0; 4],
+        _ => [0.0, 0.0, 0.0, 1.0],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::cull_from_mode;

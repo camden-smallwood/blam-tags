@@ -1029,6 +1029,77 @@ pub fn instance_local(level: &Level, bsp: BspIndex, instance: u16, p: [f32; 3]) 
     Some([q.x, q.y, q.z])
 }
 
+/// A Halo 2 level's object-lighting context (P3-F1, `Send`): each active
+/// BSP's lightmap sampler (`halo2_sampling_load`, one BSP at a time as the
+/// assembly builds it), the placed definitions as the lighting reads them
+/// (one an edit brings in is read on demand), the global lighting
+/// (`chocolate_mountain`), and the shaders' diffuse maps sampled
+/// (`Halo2AssemblyOptions::default`). [`Self::sample`] is the engine's
+/// `halo2_object_light` over them, so for the level the assembly built it
+/// equals `object_lights[index]`.
+pub struct H2ObjectLighting {
+    sampling: Halo2Sampling,
+    definitions: HashMap<String, Halo2ObjectDefinition>,
+    global: Option<ChocolateMountain>,
+    warnings: Vec<String>,
+}
+
+impl H2ObjectLighting {
+    /// What `halo2_level_assembly_with` reads for the object lights of
+    /// `level`, read again through `p`.
+    pub fn new(level: &Level, p: &BackendTags) -> Self {
+        let mut warnings = Vec::new();
+        let mut sampling = Halo2Sampling::default();
+        for b in &level.bsps {
+            let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.structure.clone()) else { continue };
+            match p.read_tag(&r.group, &r.path) {
+                Ok(tag) => {
+                    let one = halo2_sampling_load(p, level, &[(b.index, &tag)]);
+                    sampling.bsps.extend(one.bsps);
+                    sampling.warnings.extend(one.warnings);
+                }
+                Err(e) => warnings.push(format!("bsp {} {}: {e}", b.index, r.path)),
+            }
+        }
+        warnings.append(&mut sampling.warnings);
+        let global = chocolate_mountain_load(p, level, &mut warnings);
+        let definitions = halo2_object_definitions_load(p, level, &mut warnings);
+        Self { sampling, definitions, global, warnings }
+    }
+
+    /// The lighting of the object `object` creates from `placement`
+    /// (`halo2_object_light_at`): the lightmap sample under it through the
+    /// global lighting. For the level's own
+    /// (`level.scenario.placements[object.placement]`, `level.objects[i]`)
+    /// it is the assembly's `object_lights[i]`.
+    pub fn sample(&mut self, level: &Level, p: &BackendTags, placement: &crate::scenario::scenario::Placement, object: &CreatedObject) -> Halo2ObjectLight {
+        if let Some(r) = placement.definition.as_ref() {
+            let key = r.path.to_ascii_lowercase();
+            if !self.definitions.contains_key(&key) {
+                let read = halo2_object_definition_read(p, r, &mut self.warnings);
+                self.definitions.insert(key, read);
+            }
+        }
+        let mut diffuse = |r: &TagRef| shader_diffuse_map(p, r);
+        halo2_object_light_at(level, placement, &mut self.sampling, &mut diffuse, &self.definitions, self.global.as_ref(), object)
+    }
+
+    /// [`Self::sample`] for the level's own object `index`; `None` past the
+    /// level's objects or for an object whose placement is missing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sample_level_object(&mut self, level: &Level, p: &BackendTags, index: usize) -> Option<Halo2ObjectLight> {
+        let object = level.objects.get(index)?;
+        let placement = level.scenario.placements.get(object.placement as usize)?;
+        Some(self.sample(level, p, placement, object))
+    }
+
+    /// What would not read (a BSP, a lightmap page, a definition).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

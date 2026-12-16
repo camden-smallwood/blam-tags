@@ -287,3 +287,179 @@ pub fn read_h2_flares(
     });
     found
 }
+
+// A Halo 2 level's dynamic lights as `render_lights` hands them to their
+// passes (W9d; moved from Baboon's next/games/halo2/dynamic_lights): the
+// scenario's `light volumes` and placed objects' `light` attachments
+// (`object_attachments_halo2`), and the lights effects' `light` parts make
+// on level objects (H2-FX-AUDIT).
+
+/// What a dynamic light hands its passes (W9d, `rasterizer_light_begin` M
+/// `0x947870`): its position and radius (the light stages' `to_light ×
+/// −0.5/radius + 0.5` into the `LIGHT falloff` volume, as the GL preview's
+/// `Dx9Light`), and its colours (`LIGHT diffuse color`, `LIGHT specular
+/// color`), each already scaled by its brightness.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct H2DrawLight {
+    pub position: [f32; 3],
+    pub radius: f32,
+    pub diffuse: [f32; 3],
+    pub specular: [f32; 3],
+}
+
+/// One dynamic light placed in the level.
+#[derive(Debug, Clone)]
+pub struct H2DynamicLight {
+    pub source: crate::objects::object_attachments_halo2::Halo2LightSource,
+    pub definition: Arc<crate::objects::object_attachments_halo2::Halo2LightDefinition>,
+    pub position: [f32; 3],
+    // Unread outside its Debug report, or kept as the game lays it out
+    // (GL removal P5 dead-code sweep).
+    #[allow(dead_code)]
+    pub forward: [f32; 3],
+    /// The value its colours and size interpolate by (1 for a scenario
+    /// light).
+    #[allow(dead_code)]
+    pub value: f32,
+    pub shine: crate::objects::object_attachments_halo2::Halo2LightShine,
+    #[allow(dead_code)]
+    pub cluster: (crate::scenario::scenario_constants::BspIndex, u16),
+    /// An effect's light (H2-FX-AUDIT): lit on the level's clock by its
+    /// effect's events ([`H2LevelEffectLight`]); its `shine` then holds only
+    /// the largest radius it reaches, for what it is drawn on.
+    pub effect: Option<Arc<H2LevelEffectLight>>,
+}
+
+/// A light an effect's `light` part makes on a level object
+/// (`effect_generate_part` MCC halo2_mcc_tool `0x7CEB90` → `sub_A861F0`):
+/// the object preview's reading of it, attached to its object's node unless
+/// the part is `never attached to object` or `offset origin away from
+/// geometry (lights)` (`sub_7CF420` passes either as unattached), valued
+/// on the level's clock by `H2EffectLight::value` (it comes on with its
+/// event, falls off over its `duration` and goes out after; with none it
+/// stays), at the object's values at rest.
+#[derive(Debug, Clone)]
+pub struct H2LevelEffectLight {
+    pub point: crate::objects::lights_halo2::H2PointLight,
+    /// The object's function values at rest (its `primary scale`).
+    pub values: Option<Arc<crate::objects::object_functions::FunctionValues>>,
+    /// The object's rest-pose skinning rows.
+    pub rows: Option<Arc<[[f32; 4]]>>,
+    /// The object's placement.
+    pub transform: [f32; 12],
+}
+
+impl H2LevelEffectLight {
+    /// What its passes read at the level's clock `time`, or none while it
+    /// does not exist (`sub_8ED2A0` through the object preview's `lit`).
+    pub fn draw_light(&self, time: f32) -> Option<H2DrawLight> {
+        use crate::math::bounds::transform_point;
+        let lit = self.point.lit(self.values.as_deref(), self.rows.as_deref(), time, 0.0)?;
+        Some(H2DrawLight { position: transform_point(&self.transform, lit.position), radius: lit.radius, diffuse: lit.color, specular: lit.specular })
+    }
+
+    /// What a receiver's passes read at `time`: the light, or one that adds
+    /// nothing (black, at its place) while it does not exist.
+    pub fn draw_light_or_out(&self, time: f32) -> H2DrawLight {
+        use crate::math::bounds::transform_point;
+        self.draw_light(time).unwrap_or_else(|| H2DrawLight {
+            position: transform_point(&self.transform, self.point.posed_position(self.rows.as_deref())),
+            radius: 1.0,
+            diffuse: [0.0; 3],
+            specular: [0.0; 3],
+        })
+    }
+}
+
+impl H2DynamicLight {
+    /// Its sphere: the position and the shine's radius.
+    pub fn sphere(&self) -> crate::math::bounds::BoundingSphere {
+        crate::math::bounds::BoundingSphere { center: self.position, radius: self.shine.radius }
+    }
+
+    /// What its passes read (`rasterizer_light_begin`).
+    pub fn draw_light(&self) -> H2DrawLight {
+        H2DrawLight { position: self.position, radius: self.shine.radius, diffuse: self.shine.diffuse, specular: self.shine.specular }
+    }
+
+    /// Whether it leaves object `object` unlit (`ignore parent object`:
+    /// "don't illuminate or shadow the single object we are attached to").
+    pub fn ignores_object(&self, object: usize) -> bool {
+        use crate::objects::object_attachments_halo2::light_flags;
+        let parent = match self.source {
+            crate::objects::object_attachments_halo2::Halo2LightSource::Object { object: own, .. } => own == object,
+            // An unattached effect light has no parent object.
+            crate::objects::object_attachments_halo2::Halo2LightSource::Effect { object: own, attached, .. } => attached && own == object,
+            crate::objects::object_attachments_halo2::Halo2LightSource::Scenario(_) => false,
+        };
+        parent && self.definition.has(light_flags::IGNORE_PARENT_OBJECT)
+    }
+}
+
+/// The marker an attachment light hangs on (`object_get_markers_by_string_id`
+/// taking the first, the GL preview's `h2_markers`): the first called
+/// `name`, letter case aside; the origin for an empty name; none for a name
+/// the model lacks.
+pub fn attachment_marker(markers: &[RenderModelPreviewMarker], name: &str) -> Option<([f32; 3], [f32; 3])> {
+    if name.is_empty() {
+        return Some(([0.0; 3], [1.0, 0.0, 0.0]));
+    }
+    markers.iter().find(|m| m.name.eq_ignore_ascii_case(name)).map(|m| (m.position, m.axes[0]))
+}
+
+/// Whether the sphere at `center` of `radius` meets `bounds` placed by
+/// `transform` (the placed box's closest point).
+pub fn light_reaches(center: [f32; 3], radius: f32, bounds: &crate::math::bounds::Aabb, transform: &[f32; 12]) -> bool {
+    if bounds.is_empty() {
+        return false;
+    }
+    let placed = bounds.transformed(transform);
+    let mut d2 = 0.0;
+    for k in 0..3 {
+        let d = if center[k] < placed.min[k] {
+            placed.min[k] - center[k]
+        } else if center[k] > placed.max[k] {
+            center[k] - placed.max[k]
+        } else {
+            0.0
+        };
+        d2 += d * d;
+    }
+    d2 <= radius * radius
+}
+
+#[cfg(test)]
+mod level_light_tests {
+    use super::*;
+
+    /// A sphere meets a box it touches; the control: past its reach it does
+    /// not; the box is placed by the transform first.
+    #[test]
+    fn spheres_meet_placed_boxes() {
+        let unit = crate::math::bounds::Aabb { min: [0.0; 3], max: [1.0; 3] };
+        let identity = crate::math::bounds::IDENTITY_TRANSFORM;
+        assert!(light_reaches([2.0, 0.5, 0.5], 1.5, &unit, &identity));
+        assert!(!light_reaches([3.0, 0.5, 0.5], 1.5, &unit, &identity), "the control: out of reach");
+        let moved = crate::math::bounds::translation([10.0, 0.0, 0.0]);
+        assert!(light_reaches([11.0, 0.5, 0.5], 0.1, &unit, &moved));
+        assert!(!light_reaches([11.0, 0.5, 0.5], 0.1, &unit, &identity));
+    }
+
+    /// The first marker of the name, letter case aside; the origin for none;
+    /// nothing for a name the model lacks (the control).
+    #[test]
+    fn markers_are_found_by_name() {
+        let marker = |name: &str, x: f32| RenderModelPreviewMarker {
+            name: name.to_owned(),
+            node_index: 0,
+            position: [x, 0.0, 0.0],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            scale: 1.0,
+            only_under: None,
+        };
+        let markers = [marker("Driver_Enter", 1.0), marker("driver_enter", 2.0)];
+        assert_eq!(attachment_marker(&markers, "driver_enter").map(|m| m.0[0]), Some(1.0));
+        assert_eq!(attachment_marker(&markers, "").map(|m| m.0), Some([0.0; 3]));
+        assert!(attachment_marker(&markers, "exhaust").is_none());
+    }
+}

@@ -3,5 +3,6 @@
 pub mod decorator_instances;
 pub mod decorator_passes;
 pub mod decorators;
+pub mod decorators_halo2;
 pub mod decorators_halo4;
 pub mod decorators_reach;

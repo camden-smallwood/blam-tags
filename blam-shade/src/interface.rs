@@ -211,3 +211,115 @@ mod texture_name_tests {
         assert_eq!(texture_binding_name("my_GlobalTexture_x"), (TextureOrigin::Bare, "my_GlobalTexture_x"));
     }
 }
+
+/// Where the DXBC translator first puts a pixel shader's textures and
+/// samplers, out of the way of `cb0` (binding 0), before [`remap`] moves
+/// them (Halo 2's full-screen passes).
+pub const TRANSLATED_BINDINGS: crate::dxbc::Bindings = crate::dxbc::Bindings { group: 0, constant_buffer_base: 0, texture_base: 64, sampler_base: 96 };
+
+/// A translated pixel shader moved to the standard layout: each `t<n>` to
+/// the next texture place in declaration order, each `s<n>` beside the
+/// texture of its slot (else to a free place), `cb0` kept at group 0
+/// binding 0; another constant buffer, or more samplers than textures, is
+/// refused. Returns the text and the texture slot each place `k` holds.
+pub fn remap(translation: &crate::dxbc::wgsl::Translation) -> Result<(String, Vec<u32>), String> {
+    let group = TRANSLATED_BINDINGS.group;
+    if let Some(cb) = translation.constant_buffers.iter().find(|cb| cb.slot != 0) {
+        return Err(format!("constant buffer cb{} (only cb0 is bound)", cb.slot));
+    }
+    if translation.samplers.len() > translation.textures.len() {
+        return Err(format!("{} samplers for {} textures", translation.samplers.len(), translation.textures.len()));
+    }
+    let mut text = translation.wgsl.clone();
+    let mut swap = |from: String, to: String| -> Result<(), String> {
+        if text.matches(&from).count() != 1 {
+            return Err(format!("the translation does not declare `{from}` once"));
+        }
+        text = text.replace(&from, &to);
+        Ok(())
+    };
+    let slots: Vec<u32> = translation.textures.iter().map(|texture| texture.slot).collect();
+    for (k, texture) in translation.textures.iter().enumerate() {
+        swap(
+            format!("@group({group}) @binding({}) var t{}: texture_2d<f32>;", texture.binding, texture.slot),
+            format!("@group(1) @binding({}) var t{}: texture_2d<f32>;", texture_binding(k as u32), texture.slot),
+        )?;
+    }
+    let mut taken = vec![false; slots.len()];
+    let mut places = vec![None; translation.samplers.len()];
+    for (at, sampler) in translation.samplers.iter().enumerate() {
+        if let Some(k) = slots.iter().position(|slot| *slot == sampler.slot).filter(|k| !taken[*k]) {
+            taken[k] = true;
+            places[at] = Some(k);
+        }
+    }
+    for (at, sampler) in translation.samplers.iter().enumerate() {
+        let k = match places[at] {
+            Some(k) => k,
+            None => {
+                let k = taken.iter().position(|used| !used).ok_or("no free place for a sampler")?;
+                taken[k] = true;
+                k
+            }
+        };
+        swap(
+            format!("@group({group}) @binding({}) var s{}: sampler;", sampler.binding, sampler.slot),
+            format!("@group(1) @binding({}) var s{}: sampler;", sampler_binding(k as u32), sampler.slot),
+        )?;
+    }
+    Ok((text, slots))
+}
+
+#[cfg(test)]
+mod remap_tests {
+    use super::*;
+    use crate::dxbc::wgsl::{ConstantBufferUse, ResourceUse, Translation};
+    use std::fmt::Write as _;
+
+    fn translation(textures: &[u32], samplers: &[u32], cbs: &[u32]) -> Translation {
+        let mut wgsl = String::new();
+        for cb in cbs {
+            let _ = writeln!(wgsl, "@group(0) @binding({cb}) var<uniform> cb{cb}: Cb{cb};");
+        }
+        for t in textures {
+            let _ = writeln!(wgsl, "@group(0) @binding({}) var t{t}: texture_2d<f32>;", 64 + t);
+        }
+        for s in samplers {
+            let _ = writeln!(wgsl, "@group(0) @binding({}) var s{s}: sampler;", 96 + s);
+        }
+        Translation {
+            wgsl,
+            stage: crate::dxbc::Stage::Pixel,
+            entry: "ps_main",
+            constant_buffers: cbs.iter().map(|slot| ConstantBufferUse { slot: *slot, rows: 2, binding: *slot }).collect(),
+            textures: textures.iter().map(|slot| ResourceUse { slot: *slot, binding: 64 + slot }).collect(),
+            samplers: samplers.iter().map(|slot| ResourceUse { slot: *slot, binding: 96 + slot }).collect(),
+            varyings: Vec::new(),
+            vertex_inputs: Vec::new(),
+            color_outputs: vec![0],
+        }
+    }
+
+    /// The atmospheric pass's `t0`/`t2` with `s0`/`s2` land on places 0 and
+    /// 1, each sampler beside its own texture; `cb0` stays put.
+    #[test]
+    fn remap_moves_textures_to_places_and_samplers_beside_them() {
+        let (text, slots) = remap(&translation(&[0, 2], &[2, 0], &[0])).unwrap();
+        assert_eq!(slots, [0, 2]);
+        assert!(text.contains("@group(0) @binding(0) var<uniform> cb0"));
+        assert!(text.contains("@group(1) @binding(0) var t0:") && text.contains("@group(1) @binding(2) var t2:"), "{text}");
+        assert!(text.contains("@group(1) @binding(1) var s0:") && text.contains("@group(1) @binding(3) var s2:"), "{text}");
+        assert!(!text.contains("@binding(6") && !text.contains("@binding(9"), "nothing left at the translator's places");
+        // A sampler with no texture of its slot takes a free place.
+        let (shared, _) = remap(&translation(&[1, 3], &[0], &[])).unwrap();
+        assert!(shared.contains("@group(1) @binding(1) var s0:"), "{shared}");
+    }
+
+    /// The controls: another constant buffer, and more samplers than
+    /// textures, are refused.
+    #[test]
+    fn remap_refuses_what_the_layout_cannot_hold() {
+        assert!(remap(&translation(&[0], &[0], &[1])).is_err());
+        assert!(remap(&translation(&[0], &[0, 1], &[0])).is_err());
+    }
+}

@@ -2,11 +2,13 @@
 //! its ODST and Reach variants, an object's view), the object viewer, and the present gate.
 
 pub mod object_view;
+pub mod object_view_halo2;
 pub mod object_view_halo4;
 pub mod object_view_reach;
 pub mod render_object_view;
 pub mod render_object_view_draws;
 pub mod render_player_view;
+pub mod render_player_view_halo2;
 pub mod render_player_view_halo4;
 pub mod render_player_view_odst;
 pub mod render_player_view_reach;

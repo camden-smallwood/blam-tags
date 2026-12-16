@@ -1,11 +1,11 @@
-//! Halo 2 Anniversary multiplayer's water volumes: a scenario's
-//! `structure_design` water instances and the one the camera is in
-//! (`c_water_renderer::setup_for_frame`). Reach reads the same block with
-//! more of it (`water_physics_reach`); these keep only what H2AMP's
-//! underwater pass reads.
+//! Halo 2 Anniversary MP's water volumes (`structure_design`'s `physics /
+//! water instances block`) and the one the camera is in
+//! (`c_water_renderer::setup_for_frame`; from Baboon's
+//! `next/games/halo4/h2a_water`). Halo 4's water physics share the layout;
+//! only Halo 2 Anniversary MP's renderer reads it for the underwater pass.
 
 use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_loader::TagReader;
+use crate::tag_files::tag_loader::TagLoader;
 
 /// One `structure_design` water volume (`physics / water instances block`):
 /// its planes, fog colour and murkiness.
@@ -19,7 +19,7 @@ pub struct H2aWaterVolume {
 
 /// The scenario's water volumes: every `structure designs[]` tag's
 /// `physics / water instances block`, in order.
-pub fn read_water_volumes(reader: &TagReader, scenario: &str) -> Vec<H2aWaterVolume> {
+pub fn read_water_volumes(reader: &TagLoader, scenario: &str) -> Vec<H2aWaterVolume> {
     let Ok(scenario) = reader.load(scenario, "scenario", *b"scnr") else { return Vec::new() };
     let mut out = Vec::new();
     for design in elements(scenario.root(), "structure designs") {
@@ -59,4 +59,26 @@ pub fn camera_volume(volumes: &[H2aWaterVolume], p: [f32; 3]) -> Option<&H2aWate
     })
 }
 
-/// Constant 0x900001 (`WaterRipplePS` c1): the murkiness × log2(e)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A point inside every plane of a volume with an up-facing plane is
+    /// under water. The controls: a point above
+    /// the surface plane, and a volume with no up-facing plane (a wall
+    /// only), are not.
+    #[test]
+    fn the_camera_is_under_water_inside_a_volumes_planes() {
+        let water = H2aWaterVolume {
+            // x in −10..10, z in −14.7..−4.7 (the surface's normal up).
+            planes: vec![[1.0, 0.0, 0.0, 10.0], [-1.0, 0.0, 0.0, 10.0], [0.0, 0.0, 1.0, -4.7], [0.0, 0.0, -1.0, 14.7]],
+            fog_colour: [0.1, 0.2, 0.3],
+            murkiness: 0.8,
+        };
+        let walls = H2aWaterVolume { planes: vec![[1.0, 0.0, 0.0, 10.0], [-1.0, 0.0, 0.0, 10.0]], ..water };
+        let volumes = [walls, water.clone()];
+        assert_eq!(camera_volume(&volumes, [0.0, 5.0, -8.0]), Some(&water));
+        assert_eq!(camera_volume(&volumes, [0.0, 5.0, -2.7]), None, "control: above the surface");
+        assert_eq!(camera_volume(&volumes[..1], [0.0, 5.0, -8.0]), None, "control: a volume without a surface");
+    }
+}

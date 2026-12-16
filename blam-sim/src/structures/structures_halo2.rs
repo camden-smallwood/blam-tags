@@ -473,3 +473,120 @@ fn read_lightmap(group: Option<&TagStruct<'_>>, model: &StructureBspModel, avail
         triangle_mapping: Vec::new(),
     }
 }
+
+// A lightmap's `lighting environments` as `prt_sample_lightprobes` reads them
+// (F16 H2-MAT; from Baboon's next/level/halo2_compose). The lightmap read
+// above keeps their coefficients alone (`Sh9Rgb`).
+
+/// One of a Halo 2 lightmap's `lighting environments` (F16 H2-MAT): its
+/// `sample_point`, its order-3 SH (red, green, blue) and its `bump
+/// direction`, what `prt_sample_lightprobes` (M `0x6CA4C0`) reads of the
+/// 220-byte element (+0, +12/+48/+84, +164).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct H2Probe {
+    pub point: [f32; 3],
+    pub sh: [[f32; 9]; 3],
+    pub bump: [f32; 3],
+}
+
+/// The probes of a lightmap tag's root: `lightmap groups[0]/lighting
+/// environments` (`global_structure_lightmap_get` + 128, element 0, + 84).
+pub fn h2_probes_of(root: &blam_tags::TagStruct<'_>) -> Vec<H2Probe> {
+    fn field<'a>(s: &blam_tags::TagStruct<'a>, name: &str) -> Option<blam_tags::TagField<'a>> {
+        s.field(name).or_else(|| s.field(&format!("{name}*")))
+    }
+    let Some(group) = field(root, "lightmap groups").and_then(|f| f.as_block()).and_then(|b| b.element(0)) else { return Vec::new() };
+    let Some(block) = field(&group, "lighting environments").and_then(|f| f.as_block()) else { return Vec::new() };
+    block
+        .iter()
+        .map(|env| {
+            let point = |name: &str| {
+                let p = env.read_point3d(name);
+                if p == blam_tags::math::RealPoint3d::ZERO { env.read_point3d(&format!("{name}*")) } else { p }
+            };
+            let p = point("sample_point");
+            let b = env.read_vec3("bump direction");
+            let mut sh = [[0.0f32; 9]; 3];
+            for (channel, name) in sh.iter_mut().zip(["red coefficients", "green coefficients", "blue coefficients"]) {
+                if let Some(array) = field(&env, name).and_then(|f| f.as_array()) {
+                    for (k, slot) in channel.iter_mut().enumerate() {
+                        *slot = array.element(k).and_then(|e| e.fields().next().and_then(|f| e.read_real(f.name()))).unwrap_or(0.0);
+                    }
+                }
+            }
+            H2Probe { point: [p.x, p.y, p.z], sh, bump: [b.i, b.j, b.k] }
+        })
+        .collect()
+}
+
+/// `prt_sample_lightprobes` (M `0x6CA4C0`) at `at`: one probe as it is;
+/// else the nearest, and the nearest of those on the far side of `at` from
+/// it (`(at − p)·(at − p0) ≤ 0`); `at` projected on the segment between
+/// them, clamped, lerps the coefficients and the bump direction. `None`
+/// with no probes (the game's green stand-in from below is not taken).
+pub fn h2_probe_sample(probes: &[H2Probe], at: [f32; 3]) -> Option<([[f32; 9]; 3], [f32; 3])> {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let distance = |p: &H2Probe| dot(sub(p.point, at), sub(p.point, at));
+    let (first, p0) = probes.iter().enumerate().fold(None, |best: Option<(usize, &H2Probe)>, (i, p)| match best {
+        Some((_, b)) if distance(b) <= distance(p) => best,
+        _ => Some((i, p)),
+    })?;
+    if probes.len() == 1 {
+        return Some((p0.sh, p0.bump));
+    }
+    let away = sub(at, p0.point);
+    let p1 = probes
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| *i != first && dot(sub(at, p.point), away) <= 0.0)
+        .fold(None, |best: Option<&H2Probe>, (_, p)| match best {
+            Some(b) if distance(b) <= distance(p) => best,
+            _ => Some(p),
+        });
+    let Some(p1) = p1 else { return Some((p0.sh, p0.bump)) };
+    let span = sub(p0.point, p1.point);
+    let length = dot(span, span);
+    let t = if length.sqrt() > 1e-4 { dot(span, sub(p0.point, at)) / length } else { 0.0 };
+    if t <= 0.0 {
+        return Some((p0.sh, p0.bump));
+    }
+    if t >= 1.0 {
+        return Some((p1.sh, p1.bump));
+    }
+    let lerp = |a: f32, b: f32| (b - a) * t + a;
+    let sh = std::array::from_fn(|c| std::array::from_fn(|k| lerp(p0.sh[c][k], p1.sh[c][k])));
+    let bump = std::array::from_fn(|k| lerp(p0.bump[k], p1.bump[k]));
+    Some((sh, bump))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// F16 H2-MAT: `prt_sample_lightprobes`' choice: one probe as it is;
+    /// between the nearest and the nearest across from it, a lerp by the
+    /// projection; past either end, that probe alone; the control, no
+    /// probes, samples nothing.
+    #[test]
+    fn prt_probe_sampling_follows_the_game() {
+        let probe = |x: f32, red: f32, bump: [f32; 3]| {
+            let mut sh = [[0.0; 9]; 3];
+            sh[0][0] = red;
+            H2Probe { point: [x, 0.0, 0.0], sh, bump }
+        };
+        let a = probe(0.0, 1.0, [0.0, 0.0, 1.0]);
+        let b = probe(10.0, 3.0, [1.0, 0.0, 0.0]);
+        assert_eq!(h2_probe_sample(&[], [0.0; 3]), None);
+        assert_eq!(h2_probe_sample(&[b], [-50.0, 0.0, 0.0]).map(|(sh, _)| sh[0][0]), Some(3.0));
+        // 4 from a, 6 from b: a is nearest, b across; t = 0.4.
+        let (sh, bump) = h2_probe_sample(&[a, b], [4.0, 0.0, 0.0]).unwrap();
+        assert!((sh[0][0] - 1.8).abs() < 1e-5 && (bump[0] - 0.4).abs() < 1e-5 && (bump[2] - 0.6).abs() < 1e-5);
+        // Outside the pair on a's side: no probe across, a alone.
+        assert_eq!(h2_probe_sample(&[a, b], [-3.0, 0.0, 0.0]).map(|(sh, _)| sh[0][0]), Some(1.0));
+        // A third probe on the same side as b but farther is not chosen.
+        let c = probe(30.0, 9.0, [0.0; 3]);
+        let (sh, _) = h2_probe_sample(&[c, a, b], [4.0, 0.0, 0.0]).unwrap();
+        assert!((sh[0][0] - 1.8).abs() < 1e-5);
+    }
+}

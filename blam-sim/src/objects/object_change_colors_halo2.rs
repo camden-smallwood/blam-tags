@@ -323,6 +323,19 @@ pub fn compute_change_colors(definition: &Halo2ChangeColors, chosen: &[[f32; 3];
     out
 }
 
+/// A placement's change colour overrides as `object_new` hands them to
+/// `object_choose_change_colors`: the mask of `active change colors` and the
+/// colours. The scenario reader keeps the colours with white where a bit is
+/// clear and drops the mask, so a white slot is read as a clear bit
+/// (`[inferred]`: a placement that sets a bit and stores pure white then
+/// picks; the reader's mask is requested in notes-w9b.md).
+pub fn placement_change_colors(colors: Option<&[blam_tags::math::RealRgbColor; 4]>) -> (u8, [[f32; 3]; 4]) {
+    let Some(colors) = colors else { return (0, [[1.0; 3]; 4]) };
+    let overrides = colors.map(|c| [c.red, c.green, c.blue]);
+    let mask = overrides.iter().enumerate().filter(|(_, c)| **c != [1.0; 3]).fold(0u8, |m, (i, _)| m | (1 << i));
+    (mask, overrides)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +369,18 @@ mod tests {
         assert_eq!(pick(vec![permutation(1.0, blue, "Blue Team")], Some("blue_team")), blue);
         assert_eq!(pick(vec![permutation(1.0, blue, "blue-team")], Some("BLUE TEAM")), blue);
         assert_eq!(pick(vec![permutation(1.0, blue, "red_team")], Some("blue_team")), [1.0; 3]);
+    }
+
+    /// A placement's colours become overrides where they are not white;
+    /// the control: no colours, no mask (every colour is picked).
+    #[test]
+    fn placement_overrides_read_white_as_clear() {
+        use blam_tags::math::RealRgbColor;
+        let c = |red, green, blue| RealRgbColor { red, green, blue };
+        let colors = [c(0.5, 0.1, 0.0), c(1.0, 1.0, 1.0), c(1.0, 1.0, 1.0), c(0.0, 0.0, 1.0)];
+        let (mask, overrides) = placement_change_colors(Some(&colors));
+        assert_eq!(mask, 0b1001);
+        assert_eq!(overrides[0], [0.5, 0.1, 0.0]);
+        assert_eq!(placement_change_colors(None).0, 0);
     }
 }

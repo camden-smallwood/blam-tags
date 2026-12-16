@@ -6,6 +6,7 @@
 //! the statement rewriting that turns HLSL lines into GLSL.
 
 pub mod translate_halo1;
+pub mod decorator_vertex_shaders_halo2;
 pub mod translate_halo2;
 pub mod translation_cache;
 
