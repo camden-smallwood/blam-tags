@@ -25,6 +25,11 @@ use crate::objects::object_attachments::read_attached_lights;
 use crate::objects::object_markers::MarkerFrame;
 use crate::math::real_math::cross;
 use crate::math::real_math::unit_unless_under_micro;
+use crate::math::bounds::{compose, normalize};
+use crate::effects::effect_scenery::object_group_tag;
+use crate::objects::lights::OBJECT_FUNCTION_TIME;
+use crate::objects::object_placement::{LevelObjects, ObjectType};
+use crate::scenario::scenario_zone_state::Level;
 
 /// `light_update_state`'s range when no function names one.
 pub const DEFAULT_RANGE: f32 = 0.5;
@@ -636,3 +641,488 @@ pub fn light_axes(forward: [f32; 3], up: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     (left, up)
 }
 
+// ---------------------------------------------------- a level's attached lights
+//
+// The `light`s a Reach level's objects attach, which the level draws as
+// screen-space lights beside the `stli` ones.
+//
+// `attachments_new` (the 360's 0x82B64148) gives every created object its
+// attached lights, one per marker of the attachment's name
+// (`light_new_attached`), and `attachments_update` (0x82B64898, run at
+// once) keeps a light while its attachment is `force always on`, its
+// `primary scale` is unset, or `object_get_function_value` answers for the
+// scale, deleting the rest. `light_update_state` (0x82B75170) then scales
+// the intensity by the scale's value, and `light_update_active_status`
+// (0x82B756B0) leaves a light of colour 0 inactive, and one on a weapon
+// with no parent inactive unless its tag is `always on for weapon`. So at
+// rest a light shines exactly while its scale is on: the warthog's
+// headlights and dashboard (`driver_seat_power`, unpowered with nobody in
+// the seat) stay dark. The scale's value is the object's at rest
+// (`LevelObjects::function_values_at_rest`, Reach's exporters).
+//
+// Each light is `ReachLight::lit` at its marker in the world: the
+// renderer makes it a screen-space light (the volume's origin, the light's
+// axes, its colour, intensity and scale in, attenuation and cone, a
+// frustum's half-angle tangent and height scale read back from its
+// rotation rows).
+//
+// Cheap lights (RH-FX): those an object attaches, shining while their
+// scale is on, and those its started effects' `gldf` parts place
+// (`effect_cheap_lights`, reach_tag_test 0x140372B60), each a sphere
+// whose colour is exposed whole (`cheap_exposure_ratio`), an effect's
+// fading out near the eye by its `closeup fading distance`. A still holds
+// their functions and events at the still's moment.
+//
+// Markers (`internal_object_get_markers_by_string_id`, 0x82B45B00): every
+// marker of the name the object's regions draw (at most
+// `MOST_MARKERS`); none of the name gives the root node only for an
+// empty name or `root`, and nothing for any other name (Halo 3's falls
+// back to the root node for any name; Reach's returns no marker). Halo 4's
+// rule is the same.
+//
+// Not drawn: `Inline` lights (the static pass's `simple_lights`, which
+// the level fills from `stli` alone), `Re-render` lights (no kit object at
+// rest has one), the
+// per-view priority throttle's fade (each draws at full while among the
+// nearest `max screenspace dynamic lights`), and lights on a model
+// variant's child whose definition attaches none of its own.
+
+/// One light an object's attachments or started effects shine with at rest
+/// ([`reach_attached_lights`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttachedLit {
+    /// A cheap light the object attaches, or one its started effects' `gldf`
+    /// parts place, fading out within `near_fading` of the eye (an effect's
+    /// `closeup fading distance`; 0 for an attached one).
+    Cheap { lit: ReachLitLight, near_fading: f32 },
+    /// A light a started effect's `ligh` part makes, with its marker's up;
+    /// `Inline` ones join the level's inline list.
+    EffectPart { lit: ReachLitLight, up: [f32; 3] },
+    /// A light the object attaches that shines in screen space
+    /// ([`draws_in_screen_space`]), with the up of the marker it hangs on.
+    Attached { lit: ReachLitLight, up: [f32; 3] },
+}
+
+/// Whether a lit light draws as a screen-space light: a tag light whose
+/// method is `Screenspace` (a cheap light draws as its own sphere).
+pub fn draws_in_screen_space(lit: &ReachLitLight) -> bool {
+    lit.method == ReachLightMethod::Screenspace && !lit.cheap
+}
+
+/// `light_new_attached`'s marker buffer: at most 8 markers of a name.
+pub const MOST_MARKERS: usize = 8;
+
+/// What [`reach_attached_lights`] made, and what it left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttachedLightCounts {
+    /// Objects read (with a definition).
+    pub objects: usize,
+    /// Lights placed (one per marker).
+    pub placed: usize,
+    /// Lights left dark: a scale off, no colour, a loose weapon's.
+    pub dark: usize,
+    /// Lights that draw otherwise (inline, re-render).
+    pub other_methods: usize,
+    /// The `primary scale` of each light that shines, and of each left
+    /// dark, in order (what the tests read).
+    pub lit_scales: Vec<String>,
+    pub dark_scales: Vec<String>,
+    /// Cheap lights the objects attach that shine at rest, and those their
+    /// started effects' `gldf` parts place (RH-FX).
+    pub cheap: usize,
+    pub effect_cheap: usize,
+    /// Lights its started effects' `ligh` parts make that shine at rest
+    /// (REACH-FX-AUDIT).
+    pub effect_lights: usize,
+}
+
+impl AttachedLightCounts {
+    /// One line for the compose's notes.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} objects, {} placed, {} shine, {} dark, {} drawn otherwise; cheap lights: {} attached, {} of effects",
+            self.objects,
+            self.placed,
+            self.lit_scales.len(),
+            self.dark,
+            self.other_methods,
+            self.cheap,
+            self.effect_cheap
+        )
+    }
+
+    pub fn shine(&mut self, scale: &str) {
+        self.lit_scales.push(scale.to_owned());
+    }
+
+    pub fn darken(&mut self, scale: &str) {
+        self.dark += 1;
+        self.dark_scales.push(scale.to_owned());
+    }
+}
+
+/// The world frames of `name`'s markers on object `index` (module doc):
+/// each marker of the group whose region draws its permutation, at most
+/// [`MOST_MARKERS`]; with none, the root node for an empty name or `root`,
+/// else nothing. An object with no model has only its root.
+pub fn world_markers(objects: &LevelObjects, index: usize, name: &str) -> Vec<RenderModelPreviewMarker> {
+    let Some(object) = objects.objects.get(index) else { return Vec::new() };
+    let model = object.model.and_then(|m| objects.models.get(m as usize));
+    let mut frames: Vec<[f32; 12]> = model
+        .map(|model| {
+            model
+                .markers
+                .iter()
+                .filter(|m| !name.is_empty() && m.group.eq_ignore_ascii_case(name))
+                .filter(|m| match m.region {
+                    Some(region) => {
+                        let drawn = object.permutations.get(usize::from(region)).copied().flatten();
+                        drawn.is_some() && (m.permutation.is_none() || drawn == m.permutation)
+                    }
+                    None => true,
+                })
+                .take(MOST_MARKERS)
+                .map(|m| compose(&object.transform, &m.frame))
+                .collect()
+        })
+        .unwrap_or_default();
+    if frames.is_empty() && (name.is_empty() || name.eq_ignore_ascii_case("root")) {
+        frames.push(object.transform);
+    }
+    frames.into_iter().map(|frame| world_marker(name, &frame)).collect()
+}
+
+/// A world frame as a preview marker named `name` (axes unit length).
+fn world_marker(name: &str, frame: &[f32; 12]) -> RenderModelPreviewMarker {
+    let axis = |c: usize| normalize([frame[c * 3], frame[c * 3 + 1], frame[c * 3 + 2]]);
+    RenderModelPreviewMarker {
+        name: name.to_owned(),
+        node_index: 0,
+        position: [frame[9], frame[10], frame[11]],
+        axes: [axis(0), axis(1), axis(2)],
+        scale: 1.0,
+        only_under: None,
+    }
+}
+
+/// A world marker as the attach readers' frame: already in the world.
+pub fn world_frame(marker: &RenderModelPreviewMarker) -> (MarkerFrame, usize) {
+    (MarkerFrame { axes: marker.axes, position: marker.position, node: 0, bind: None }, 0)
+}
+
+/// Every marker object `index`'s attachments name, in the world: the
+/// attachment readers' marker list.
+pub fn attachment_markers(objects: &LevelObjects, index: usize, tag: &blam_tags::TagFile) -> Vec<RenderModelPreviewMarker> {
+    let mut names: Vec<String> = Vec::new();
+    for (_, _, attachment) in crate::objects::object_attachments::attachment_refs(tag) {
+        let marker = crate::effects::effects::marker_name(attachment, "marker");
+        let marker = if marker.is_empty() { "root".to_owned() } else { marker };
+        if !names.iter().any(|known| known.eq_ignore_ascii_case(&marker)) {
+            names.push(marker);
+        }
+    }
+    names.iter().flat_map(|name| world_markers(objects, index, name)).collect()
+}
+
+/// [`attachment_markers`] and every marker the locations of the effects
+/// object `index` attaches name, in the world: what its effects' parts
+/// resolve their locations among (`effect_build_locations`). An effect
+/// scenery's fire names its location `marker`, which no attachment does.
+pub fn effect_markers(objects: &LevelObjects, index: usize, tag: &blam_tags::TagFile, reader: &TagLoader) -> Vec<RenderModelPreviewMarker> {
+    let mut markers = attachment_markers(objects, index, tag);
+    let mut names: Vec<String> = Vec::new();
+    crate::effects::effects::for_each_attached_effect(reader, tag, |open| {
+        for location in &open.locations {
+            let name = crate::effects::effects::marker_name(*location, "marker name");
+            if !name.is_empty() && !names.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+                names.push(name);
+            }
+        }
+    });
+    for name in names {
+        if !markers.iter().any(|known| known.name.eq_ignore_ascii_case(&name)) {
+            markers.extend(world_markers(objects, index, &name));
+        }
+    }
+    markers
+}
+
+/// Every attached light of `objects` that shines at rest (the section's
+/// doc), in the order the level lists them, with what was placed and left
+/// dark. An effect part's light may be `Inline` (REACH-FX-AUDIT), for the
+/// level's inline (`simple_lights`) list. `level` (its collision and active
+/// BSPs) moves a light part marked `offset origin away from geometry` off
+/// the geometry ([`level_unobstructed_point`](crate::physics::collisions::level_unobstructed_point));
+/// none leaves it where it is.
+pub fn reach_attached_lights(objects: &LevelObjects, reader: &TagLoader, level: Option<&Level>) -> (Vec<AttachedLit>, AttachedLightCounts) {
+    let mut counts = AttachedLightCounts::default();
+    let mut out = Vec::new();
+    for (index, object) in objects.objects.iter().enumerate() {
+        let Some(definition) = objects.definition_of(index) else { continue };
+        let Some(group) = object_group_tag(&definition.tag.group) else { continue };
+        let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
+        counts.objects += 1;
+        let markers = attachment_markers(objects, index, &tag);
+        let (lights, cheap) = read_reach_lights(reader, &tag, 0, &markers, world_frame);
+        // RH-FX: the cheap lights it attaches (`render_object_attachments`'
+        // `gldf`, shining while their scale is on), and those its started
+        // effects' `gldf` parts place.
+        for light in &cheap {
+            let wanted: Vec<String> = light.inputs().filter(|n| !n.is_empty()).map(str::to_owned).collect();
+            let values = objects.function_values_at_rest(index, &wanted, OBJECT_FUNCTION_TIME);
+            if let Some(lit) = light.lit(Some(&values), &object.change_colors, None, OBJECT_FUNCTION_TIME) {
+                counts.cheap += 1;
+                out.push(AttachedLit::Cheap { lit, near_fading: 0.0 });
+            }
+        }
+        for (lit, near_fading) in effect_cheap_lights(objects, index, &tag, reader) {
+            counts.effect_cheap += 1;
+            out.push(AttachedLit::Cheap { lit, near_fading });
+        }
+        // REACH-FX-AUDIT: the lights its started effects' `ligh` parts make.
+        for (lit, up) in effect_part_lights(objects, index, &tag, reader, level) {
+            counts.effect_lights += 1;
+            out.push(AttachedLit::EffectPart { lit, up });
+        }
+        // `light_update_active_status`: a weapon lying loose.
+        let loose_weapon = object.kind == ObjectType::Weapon && object.parent.is_none();
+        for light in lights {
+            counts.placed += 1;
+            if loose_weapon && !always_on_for_weapon(reader, &tag, light.scale_name()) {
+                counts.darken(light.scale_name());
+                continue;
+            }
+            let wanted: Vec<String> = light.inputs().filter(|n| !n.is_empty()).map(str::to_owned).collect();
+            let values = objects.function_values_at_rest(index, &wanted, OBJECT_FUNCTION_TIME);
+            let Some(lit) = light.lit(Some(&values), &object.change_colors, None, OBJECT_FUNCTION_TIME) else {
+                counts.darken(light.scale_name());
+                continue;
+            };
+            // The marker's up the reader placed the light by: the nearest
+            // world marker to the light's own position.
+            let up = markers
+                .iter()
+                .min_by(|a, b| distance2(a.position, lit.position).total_cmp(&distance2(b.position, lit.position)))
+                .map_or([0.0, 0.0, 1.0], |m| m.axes[2]);
+            if draws_in_screen_space(&lit) {
+                counts.shine(light.scale_name());
+                out.push(AttachedLit::Attached { lit, up });
+            } else {
+                counts.other_methods += 1;
+            }
+        }
+    }
+    (out, counts)
+}
+
+/// How much brighter a cheap light's colour is exposed than a tag light's:
+/// `render_cheap_screenspace_lights` takes the exposure whole, a tag light
+/// `g_exposure.r` (the exposure over the HDR target's dark multiple). The screen lights' material
+/// exposes every colour by `g_exposure.r`, so a cheap light's carries the
+/// ratio.
+pub fn cheap_exposure_ratio() -> f32 {
+    let [scaled, _, whole, _] = crate::render::render_exposure::stops_exposure(0.0);
+    whole / scaled
+}
+
+/// The cheap lights object `index`'s started effects place at rest
+/// (reach_tag_test 0x140372B60, run every frame over each live effect: for
+/// each running event's `gldf` part, at each of its location's markers, a
+/// cheap screen-space light of the part's colour × intensity, radius and
+/// falloff, each function at the event's age over its duration, faded by
+/// its `closeup fading distance`). An effect starts while
+/// its attachment's primary scale is unset or on (`attachments_update`);
+/// an event effect (`once`) waits on its event, which a level at rest
+/// never sends. Markers follow Reach's rule ([`world_markers`]).
+fn effect_cheap_lights(objects: &LevelObjects, index: usize, tag: &blam_tags::TagFile, reader: &TagLoader) -> Vec<(ReachLitLight, f32)> {
+    use crate::objects::object_functions::object_value;
+    let Some(object) = objects.objects.get(index) else { return Vec::new() };
+    let cheap_group = u32::from_be_bytes(*b"gldf");
+    let markers = effect_markers(objects, index, tag, reader);
+    let mut out = Vec::new();
+    crate::effects::effects::for_each_attached_part(reader, tag, |part| {
+        if part.group != cheap_group || part.effect.once {
+            return;
+        }
+        let scale = part.effect.scale_by.as_str();
+        if !scale.is_empty() {
+            let values = objects.function_values_at_rest(index, &[scale.to_owned()], OBJECT_FUNCTION_TIME);
+            if object_value(Some(&values), scale) <= 0.0 {
+                return;
+            }
+        }
+        // The part's event is running and lasts (`*(event + 0x10) > 0`, its
+        // duration); its functions read the event's age over its duration
+        // (`*(event + 0xC) / *(event + 0x10)`), the range input 1
+        // (0x140372E0C–0x140372E1D), not the clock.
+        if part.times.duration(part.event).is_none_or(|duration| duration <= 0.0) {
+            return;
+        }
+        let Some(age) = part.times.age(part.event, OBJECT_FUNCTION_TIME) else { return };
+        let Some(light) = crate::objects::object_lights_reach::read_cheap_light(reader, &part.path) else { return };
+        for marker in part.effect.locations(&markers, &part.marker, &world_frame) {
+            let placed = light.placed_at(marker.position);
+            // No object scale reaches it (`lit` takes its input as the
+            // functions' input: here the event's age).
+            if let Some(lit) = placed.lit(None, &object.change_colors, None, age) {
+                out.push((lit, light.near_fading));
+            }
+        }
+    });
+    out
+}
+
+/// The lights the started effects of object `index` make with their `ligh`
+/// parts (REACH-FX-AUDIT), shining at the still. `event_generate_part`'s
+/// `ligh` case (the 360's 0x82EB4FB8) makes one with `light_new_unattached`
+/// (0x82B73578) at each of the part's locations as its event's pass starts
+/// (`effect_start_event` → `event_generate_parts`), only while the event has
+/// not run already unless the part is `create even when event loops back to
+/// self` ([`EffectLightClock`], Halo 3's rule, which Reach's code shares:
+/// `effect_start_event` 0x82EB1890 sets the running bit after the parts).
+/// Each is valued by [`ReachLight::lit_effect`]; an effect starts while its
+/// attachment's primary scale is unset or on, and an event effect waits on
+/// its event, which a level at rest never sends.
+fn effect_part_lights(objects: &LevelObjects, index: usize, tag: &blam_tags::TagFile, reader: &TagLoader, level: Option<&Level>) -> Vec<(ReachLitLight, [f32; 3])> {
+    use crate::effects::effects::part_frame;
+    use crate::effects::effects::read_part_placement;
+    use crate::objects::object_functions::object_value;
+    use crate::objects::lights::EffectLightClock;
+    use crate::objects::object_lights_reach::ReachLight;
+    let light_group = u32::from_be_bytes(*b"ligh");
+    let markers = effect_markers(objects, index, tag, reader);
+    let mut out = Vec::new();
+    crate::effects::effects::for_each_attached_part(reader, tag, |part| {
+        if part.group != light_group || part.effect.once {
+            return;
+        }
+        let scale = part.effect.scale_by.as_str();
+        if !scale.is_empty() {
+            let values = objects.function_values_at_rest(index, &[scale.to_owned()], OBJECT_FUNCTION_TIME);
+            if object_value(Some(&values), scale) <= 0.0 {
+                return;
+            }
+        }
+        let Ok(effect) = reader.load(&part.effect.path, "effect", *b"effe") else { return };
+        let reuse = !crate::tag_files::tag_fields::has_flag(effect.root(), "flags", "do not re-use parts when looping");
+        let every_pass = crate::tag_files::tag_fields::has_flag(part.part, "flags", "create even when event loops back to self");
+        let clock = EffectLightClock { times: std::sync::Arc::clone(&part.times), event: part.event, first_only: reuse && !every_pass && part.times.loops_back_to_itself(part.event) };
+        let (offset, yaw, pitch) = read_part_placement(part.part);
+        for marker in part.effect.locations(&markers, &part.marker, &world_frame) {
+            let (place, node) = world_frame(&marker);
+            let (place, _, _) = part.placed(place, node);
+            let mut place = part_frame(&place, offset, yaw, pitch);
+            // `offset origin away from geometry`: a radius drawn from the
+            // part's `radius modifier bounds` (from the global seed: a light
+            // part makes its effect deterministic, so the preview's stand-in
+            // stream draws it), the origin moved off what that sphere meets.
+            if let Some(level) = level
+                && crate::tag_files::tag_fields::has_flag(part.part, "flags", "offset origin away from geometry (lights)")
+            {
+                let bounds = part.part.read_real_bounds("radius modifier bounds");
+                let seed = crate::effects::effects::effect_seed(effect.root(), &part.effect.path) ^ (part.event as u32).wrapping_mul(0x9E37_79B9);
+                let radius = crate::math::random_math::Random(seed).range(bounds.lower, bounds.upper);
+                let (center, _, _) = crate::physics::collisions::level_unobstructed_point(&level.collision, level.active, place.position, radius);
+                place.position = center;
+            }
+            let Some(light) = ReachLight::effect_light(reader, &part.path, &place) else { continue };
+            if light.first_person_only() {
+                continue;
+            }
+            let Some(age) = clock.age(OBJECT_FUNCTION_TIME, light.destroy_after()) else { continue };
+            let wanted: Vec<String> = light.inputs().filter(|n| !n.is_empty()).map(str::to_owned).collect();
+            let values = objects.function_values_at_rest(index, &wanted, OBJECT_FUNCTION_TIME);
+            if let Some(lit) = light.lit_effect(Some(&values), age) {
+                out.push((lit, place.axes[2]));
+            }
+        }
+    });
+    out
+}
+
+fn distance2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|k| (a[k] - b[k]).powi(2)).sum()
+}
+
+/// Whether any `light` this object attaches under the scale `scale` is
+/// `always on for weapon` (the reader keeps no flags, so the tag is asked).
+fn always_on_for_weapon(reader: &TagLoader, object: &blam_tags::TagFile, scale: &str) -> bool {
+    let light = u32::from_be_bytes(*b"ligh");
+    crate::objects::object_attachments::attachments_of(object, light).any(|(path, attachment)| {
+        attachment.read_string_id("primary scale").unwrap_or_default() == scale
+            && reader
+                .load(&path, "light", *b"ligh")
+                .is_ok_and(|tag| crate::tag_files::tag_fields::has_flag(tag.root(), "flags", "always on for weapon"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::bounds::frame;
+    use crate::objects::object_definitions::{Halo3ObjectModel, ModelMarker};
+    use crate::objects::object_placement::LevelObject;
+
+    fn one_object(markers: Vec<ModelMarker>) -> LevelObjects {
+        let transform = frame([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], [10.0, 0.0, 0.0], 1.0);
+        LevelObjects {
+            objects: vec![LevelObject {
+                created: 0,
+                placement: 0,
+                kind: ObjectType::Vehicle,
+                definition: None,
+                model: Some(0),
+                name: None,
+                variant: String::new(),
+                permutations: vec![Some(0)],
+                change_colors: [[1.0; 3]; 4],
+                transform,
+                sphere: Default::default(),
+                parent: None,
+                root: 0,
+                bsps: Default::default(),
+                cluster: None,
+                device: None,
+                light: 0,
+                casts_shadow: false,
+                cubemap: None,
+                fade: Default::default(),
+                pose: None,
+            }],
+            definitions: Vec::new(),
+            models: vec![Halo3ObjectModel { regions: vec![("hull".to_owned(), vec!["base".to_owned()])], markers, ..Halo3ObjectModel::default() }],
+            lights: Vec::new(),
+            variant_children: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn marker(group: &str, at: [f32; 3], region: Option<u16>, permutation: Option<u16>) -> ModelMarker {
+        ModelMarker { group: group.to_owned(), region, permutation, frame: frame([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], at, 1.0) }
+    }
+
+    /// Every marker of the name the regions draw lands in the world (the
+    /// object turned a quarter about z); one under a permutation not drawn
+    /// does not; a missing name gives nothing (Reach's rule; the control:
+    /// Halo 3's lookup gives the root node), and `root` or no name the
+    /// object's origin.
+    #[test]
+    fn markers_follow_reachs_lookup() {
+        let objects = one_object(vec![
+            marker("headlight", [1.0, 0.0, 0.0], None, None),
+            marker("headlight", [2.0, 0.0, 0.0], Some(0), Some(0)),
+            marker("headlight", [3.0, 0.0, 0.0], Some(0), Some(1)),
+        ]);
+        let found = world_markers(&objects, 0, "headlight");
+        assert_eq!(found.len(), 2, "the third's permutation is not drawn");
+        assert!((found[0].position[0] - 10.0).abs() < 1e-5 && (found[0].position[1] - 1.0).abs() < 1e-5, "{:?}", found[0].position);
+        assert!((found[1].position[1] - 2.0).abs() < 1e-5);
+        assert!(world_markers(&objects, 0, "brakelight").is_empty(), "no marker of the name: none");
+        assert!(objects.models[0].marker("brakelight", &objects.objects[0].permutations).is_some(), "the control: Halo 3's lookup gives the root node");
+        for root in ["", "root"] {
+            let at = world_markers(&objects, 0, root);
+            assert_eq!(at.len(), 1);
+            assert_eq!(at[0].position, [10.0, 0.0, 0.0]);
+        }
+    }
+}
