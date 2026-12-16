@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use crate::render::views::render_player_view::EXPOSURE_TARGET_NAME;
 use crate::cache::ResourceCaches;
 use blam_tags::math::half_to_f32;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::rasterizer::rasterizer_readback::read_back_rgba16f;
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_textures::GpuTexture;
@@ -38,7 +38,7 @@ pub fn exposure_texture(gpu: &Gpu, caches: &mut ResourceCaches, frame: &FrameDes
 
 /// The exposure surface `frame` last drew (its red: the metered log2
 /// intensity), read now, waiting for the GPU. For stills and tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn read_exposure(gpu: &Gpu, caches: &mut ResourceCaches, frame: &FrameDesc, size: [u32; 2]) -> Option<f32> {
     let texture = exposure_texture(gpu, caches, frame, size)?;
     let halves = read_back_rgba16f(gpu, &texture);

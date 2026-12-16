@@ -1906,7 +1906,7 @@ impl std::fmt::Debug for Halo3Material {
 
 /// Tests' before/after shots: set, materials built after it cast their self
 /// shadow through the depth-only caster, as before the own pass.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub static SELF_SHADOW_OWN_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The entry the GL preview lights a method with (`compile_passes`): the
@@ -2109,9 +2109,9 @@ impl Halo3Material {
         // 10, the method's own `shadow_generate`): where the method built
         // its alpha-tested pass, the self shadow casts through it too.
         let mut self_shadow_own = None;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let own_off = SELF_SHADOW_OWN_OFF.load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let own_off = false;
         if self_shadow.is_some() && !own_off && passes.iter().any(|pass: &EntryPass| pass.entry == crate::render::render_lightmap_shadows::SHADOW_GENERATE) {
             let mut build = || -> Result<(EntryPass, Vec<ShaderStage>), String> {

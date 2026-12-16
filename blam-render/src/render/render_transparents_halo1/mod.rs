@@ -121,9 +121,9 @@ pub const CE_SORT_BIAS: f32 = 0.25;
 /// The zsprite stream's corners in `build_sprite`'s vertex order (left
 /// bottom, right bottom, right top, left top), as the GL preview pairs them
 /// with a sprite's strip corners.
-const ZSPRITE_UNITS: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]];
+pub const ZSPRITE_UNITS: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]];
 /// A strip quad's two triangles, each wound as the strip winds it.
-const STRIP_TRIANGLES: [usize; 6] = [0, 1, 2, 2, 1, 3];
+pub const STRIP_TRIANGLES: [usize; 6] = [0, 1, 2, 2, 1, 3];
 
 /// What a run of sprites draws with.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -167,7 +167,7 @@ impl CeSpriteGroup {
 
 /// Which source a sprite group comes from, in the groups' keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum SpriteSource {
+pub enum SpriteSource {
     Lightning,
     EffectSystem,
     System,
@@ -177,7 +177,7 @@ enum SpriteSource {
 }
 
 /// The mean of the quads' corners: `build_sprites_end`'s centroid.
-fn mean_corner<'a>(quads: impl Iterator<Item = &'a [[f32; 5]; 4]>) -> [f32; 3] {
+pub fn mean_corner<'a>(quads: impl Iterator<Item = &'a [[f32; 5]; 4]>) -> [f32; 3] {
     let (mut sum, mut count) = ([0.0f32; 3], 0.0f32);
     for corner in quads.flatten() {
         for axis in 0..3 {
@@ -203,13 +203,13 @@ fn bounds_middle<'a>(quads: impl Iterator<Item = &'a [[f32; 5]; 4]>) -> [f32; 3]
 /// Sprites gathered into the groups the game submits them in, in the order
 /// each group first appears (the GL preview's `CeSpriteGroups`).
 #[derive(Default)]
-struct Groups {
+pub struct Groups {
     groups: Vec<(bool, bool, Vec<CeObjectSprite>)>,
     by_key: HashMap<(SpriteSource, usize, usize), usize>,
 }
 
 impl Groups {
-    fn push(&mut self, key: (SpriteSource, usize, usize), sort_bias: bool, by_bounds: bool, sprite: CeObjectSprite) {
+    pub fn push(&mut self, key: (SpriteSource, usize, usize), sort_bias: bool, by_bounds: bool, sprite: CeObjectSprite) {
         let at = *self.by_key.entry(key).or_insert_with(|| {
             self.groups.push((sort_bias, by_bounds, Vec::new()));
             self.groups.len() - 1
@@ -217,7 +217,7 @@ impl Groups {
         self.groups[at].2.push(sprite);
     }
 
-    fn finish(self) -> Vec<CeSpriteGroup> {
+    pub fn finish(self) -> Vec<CeSpriteGroup> {
         self.groups
             .into_iter()
             .map(|(sort_bias, by_bounds, sprites)| {
@@ -788,7 +788,7 @@ pub fn sprite_state(look: RunLook) -> PassState {
 }
 
 /// `kind` of the block: blend number, nonlinear, mode, plain.
-fn kind_of(look: RunLook) -> [f32; 4] {
+pub fn kind_of(look: RunLook) -> [f32; 4] {
     match look {
         RunLook::Effect { blend, nonlinear, mode } => [blend.shader_number() as f32, if nonlinear { 1.0 } else { 0.0 }, mode as f32, 0.0],
         RunLook::Plain { .. } => [0.0, 0.0, 0.0, 1.0],

@@ -763,7 +763,7 @@ fn angle_text(radians: f32, degrees: bool) -> String {
     if degrees { real_text(radians.to_degrees()) } else { real_text(radians) }
 }
 
-fn point_text(p: RealPoint3d) -> String {
+pub fn point_text(p: RealPoint3d) -> String {
     format!("{}, {}, {}", real_text(p.x), real_text(p.y), real_text(p.z))
 }
 

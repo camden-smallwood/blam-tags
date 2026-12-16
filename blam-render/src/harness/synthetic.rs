@@ -614,7 +614,7 @@ fn storage_slot(kind: TextureKind, layer: u32) -> u32 {
 /// Upload `upload` and fetch it back; compare each subresource with the CPU
 /// decode of `reference` (the same bytes, or the unflipped ones for the
 /// control). Pixels beyond `tol`, and the GPU format chosen.
-fn bitmap_differences(gpu: &Gpu, cache: &PipelineCache, up: &TextureUpload<'_>, reference: &[u8], tol: f32) -> (usize, wgpu::TextureFormat) {
+pub fn bitmap_differences(gpu: &Gpu, cache: &PipelineCache, up: &TextureUpload<'_>, reference: &[u8], tol: f32) -> (usize, wgpu::TextureFormat) {
     let texture = upload_texture(gpu, up).unwrap_or_else(|error| panic!("{:?}: {error}", up.format));
     let volume = matches!(up.kind, TextureKind::D3(_));
     let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {

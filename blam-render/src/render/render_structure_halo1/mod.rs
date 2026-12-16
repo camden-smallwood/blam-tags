@@ -655,7 +655,7 @@ pub fn normalization() -> MaterialTexture {
 
 /// The engine's detail-function file part: 0 `bias_mul` (double/biased
 /// multiply), 1 `mul`, 2 `bias_add`.
-fn function_name(option: Option<&str>) -> &'static str {
+pub fn function_name(option: Option<&str>) -> &'static str {
     match option {
         Some("multiply") => "mul",
         Some("double/biased add") => "bias_add",
@@ -667,7 +667,7 @@ fn function_name(option: Option<&str>) -> &'static str {
 /// a multiply, grey under the biased ones). The game binds `rasterizer
 /// data`'s default 2D bitmap by the stage's usage; which colour that is was
 /// inferred, not read (1-ce §2.5).
-fn neutral(function: &str) -> [u8; 4] {
+pub fn neutral(function: &str) -> [u8; 4] {
     if function == "mul" { [255; 4] } else { [128, 128, 128, 255] }
 }
 

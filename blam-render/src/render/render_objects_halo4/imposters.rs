@@ -249,7 +249,7 @@ fn unorm(x: f32) -> f32 {
 
 /// The object imposter vertex layout for Halo 4, at the translator's
 /// locations; why not when a semantic has none.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn object_imposter_layout() -> Result<VertexLayout, String> {
     object_imposter_layout_for(ObjectImposterPacking::Halo4)
 }
@@ -393,7 +393,7 @@ fn argb(element: &blam_tags::TagStruct<'_>, name: &str) -> [f32; 4] {
 /// imposter data`, each permutation's mesh's part 0. Why not when no
 /// permutation has a mesh with vertices and indices (the postprocess's
 /// "all vertex or index buffers … are empty").
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn read_imposter_geometry(impo: &TagFile) -> Result<ImposterGeometry, String> {
     read_imposter_geometry_for(impo, ObjectImposterPacking::Halo4)
 }

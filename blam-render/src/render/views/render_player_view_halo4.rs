@@ -271,21 +271,21 @@ impl H4ViewAtmosphere {
 /// A test's control: level transparents and particles drawn without the
 /// view's atmosphere, as before H4-FALLS, on this thread only.
 pub mod atmosphere_control {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     thread_local! {
         static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Whether this thread's level draws ignore the view's atmosphere.
     pub fn off() -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         return OFF.with(std::cell::Cell::get);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         false
     }
 
     /// Draw (`true`) or stop drawing (`false`) without the atmosphere.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_off(off: bool) {
         OFF.with(|cell| cell.set(off));
     }
@@ -527,22 +527,22 @@ impl H4LevelLighting {
 /// `ps_model_sh_lighting` (row 7 `w` 1, no SH) as before
 /// [`probe_sh_constants`] was bound, on this thread only.
 pub mod control {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     thread_local! {
         static CLEARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Whether this thread's probe instances read the cleared probe's SH.
     pub fn cleared_probe_sh() -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         return CLEARED.with(std::cell::Cell::get);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         false
     }
 
     /// Give (`true`) or stop giving (`false`) probe instances the cleared
     /// probe's SH on this thread's draws.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn clear_probe_sh(cleared: bool) {
         CLEARED.with(|cell| cell.set(cleared));
     }

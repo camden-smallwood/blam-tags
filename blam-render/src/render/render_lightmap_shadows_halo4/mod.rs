@@ -171,7 +171,7 @@ pub const H4_SHADOW_APPLY: EntryName = EntryName("halo4_shadow_apply");
 /// or past the darkness cut (`darkness > 0.001`). `Off` draws as the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub enum ShadowApplyProbe {
     Off = 0,
     Rasterized = 1,
@@ -181,10 +181,10 @@ pub enum ShadowApplyProbe {
     PastDarkness = 5,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl ShadowApplyProbe {
     /// Every checkpoint, in fragment order.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub const CHECKPOINTS: [Self; 5] = [Self::Rasterized, Self::PastDepth, Self::PastSides, Self::PastEnds, Self::PastDarkness];
 }
 
@@ -253,7 +253,7 @@ impl H4ObjectShadows {
     /// apply writes (0, 0, 0, 0) instead of its darkening at a checkpoint of
     /// the fragment stage, so a gate counting the pixels each changes finds
     /// the step that drops them. See [`ShadowApplyProbe`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_probe(&self, probe: ShadowApplyProbe) {
         self.probe.store(probe as u32, Ordering::Relaxed);
     }

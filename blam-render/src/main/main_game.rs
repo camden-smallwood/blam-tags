@@ -175,7 +175,7 @@ impl crate::render::views::render_player_view_halo4::H4LevelHost for InstalledH4
     }
 }
 
-fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, cancel: &std::sync::atomic::AtomicBool, mut provider: BackendTags) -> LevelLoadResult {
+pub fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, cancel: &std::sync::atomic::AtomicBool, mut provider: BackendTags) -> LevelLoadResult {
     let stopped = || -> Result<(), String> {
         if cancel.load(Ordering::Relaxed) { Err(LOAD_CANCELLED.to_owned()) } else { Ok(()) }
     };

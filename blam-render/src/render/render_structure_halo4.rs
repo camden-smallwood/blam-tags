@@ -59,7 +59,7 @@ pub fn vertex_alpha(vertex: &blam_sim::geometry::geometry_definitions::LevelVert
 /// as before [`vertex_alpha`], on this thread only (a level loads on its
 /// caller's thread).
 pub mod vertex_alpha_control {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     thread_local! {
         static FORCED: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
     }
@@ -67,21 +67,21 @@ pub mod vertex_alpha_control {
     /// The w this thread's level vertices are forced to, if any (a test's
     /// control).
     pub fn forced() -> Option<f32> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         return FORCED.with(std::cell::Cell::get);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         None
     }
 
     /// Build (`true`) or stop building (`false`) this thread's level
     /// vertices with w 1.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_opaque(opaque: bool) {
         set_forced(opaque.then_some(1.0));
     }
 
     /// Build this thread's level vertices with w `w` (`None`: their own).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_forced(w: Option<f32>) {
         FORCED.with(|cell| cell.set(w));
     }

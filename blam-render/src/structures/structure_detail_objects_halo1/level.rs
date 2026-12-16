@@ -99,7 +99,7 @@ const TYPE_DATA: u32 = 19;
 const EYE_XFORM: u32 = 27;
 const FRAME_DATA: u32 = 29;
 /// The register array's size (`k_max_vertex_shader_constants`).
-const REGISTERS: u32 = 218;
+pub const REGISTERS: u32 = 218;
 /// Types fit between c19 and the eye rows at c27.
 const MAXIMUM_TYPES: usize = (EYE_XFORM - TYPE_DATA) as usize;
 

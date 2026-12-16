@@ -79,8 +79,8 @@ pub const DECAL_LATE: EntryName = EntryName("ce decals primary, secondary");
 /// Decal layer water (4): after the water groups (pass 19).
 pub const DECAL_WATER: EntryName = EntryName("ce decals water");
 
-const DECAL_VERTEX: &str = "decal.vsh";
-const DECAL_PIXEL: &str = "decal_shader.psh";
+pub const DECAL_VERTEX: &str = "decal.vsh";
+pub const DECAL_PIXEL: &str = "decal_shader.psh";
 
 /// The decal layer `alpha-tested`.
 const ALPHA_TESTED_LAYER: u8 = 3;

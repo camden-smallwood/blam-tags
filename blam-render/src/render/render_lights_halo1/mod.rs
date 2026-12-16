@@ -100,8 +100,8 @@ pub const LIGHT_RECEIVER: DrawableTags = DrawableTags::LIGHT_VOLUME;
 /// Their pick kind (as Halo 3's light volumes).
 pub const LIGHT_PICK_KIND: u8 = 12;
 
-const DIFFUSE_LIGHT_VERTEX: &str = "environment_diffuse_light.vsh";
-const DIFFUSE_LIGHT_PIXEL: &str = "env_diffuse_lights.psh";
+pub const DIFFUSE_LIGHT_VERTEX: &str = "environment_diffuse_light.vsh";
+pub const DIFFUSE_LIGHT_PIXEL: &str = "env_diffuse_lights.psh";
 /// `FAKELIGHT_OFFSET`: c13–c17.
 const LIGHT_REGISTERS: u32 = 13;
 

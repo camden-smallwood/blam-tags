@@ -366,7 +366,7 @@ pub fn classify(tags: DrawableTags, pick: PickId, halo4: bool) -> Option<Layer> 
 
 /// The tags of a copy of another instance (caster mirrors, Halo 4's
 /// forward-lit duplicates): it carries the original's pick.
-const COPY_TAGS: DrawableTags = DrawableTags::SHADOW_CASTER
+pub const COPY_TAGS: DrawableTags = DrawableTags::SHADOW_CASTER
     .union(DrawableTags::H4_SHADOW_MIRROR)
     .union(DrawableTags::H4_LIGHT_SHADOW_MIRROR)
     .union(DrawableTags::H4_FORWARD_LIGHT);
@@ -694,20 +694,18 @@ pub fn available_layers(scene: &LevelScene) -> AvailableLayers {
     AvailableLayers { mask, visr }
 }
 
-#[cfg(test)]
-mod tests {
+/// The tests' scene of one instance of each kind a level draws, and the
+/// filter and visible set they run (also Baboon's Layers card test).
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures {
     use super::*;
-    use crate::render::render_visibility::LevelWalk;
     use blam_sim::math::bounds::IDENTITY_TRANSFORM;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use crate::render::render_instance::Instance;
     use crate::render::render_instance::InstanceLighting;
     use crate::render::render_mesh::MeshId;
-    use crate::render::render_stages::ClearValues;
-    use crate::render::render_stages::Select;
-    use crate::render::render_stages::StageView;
 
-    fn instance(tags: DrawableTags, pick: PickId) -> Instance {
+    pub fn instance(tags: DrawableTags, pick: PickId) -> Instance {
         Instance {
             mesh: MeshId(0),
             transform: IDENTITY_TRANSFORM,
@@ -722,7 +720,7 @@ mod tests {
 
     /// One instance of each kind a level draws, with the layer it must
     /// belong to (the weather particle is told apart by the weather set).
-    fn cases() -> Vec<(Instance, Option<Layer>)> {
+    pub fn cases() -> Vec<(Instance, Option<Layer>)> {
         type T = DrawableTags;
         vec![
             (instance(T::STRUCTURE, PickId(0)), Some(Layer::Structure)),                         // 0
@@ -753,19 +751,29 @@ mod tests {
         ]
     }
 
-    const WEATHER: u32 = 21;
+    pub const WEATHER: u32 = 21;
 
-    fn scene() -> Scene {
+    pub fn scene() -> Scene {
         Scene { instances: cases().into_iter().map(|(i, _)| i).collect(), ..Scene::default() }
     }
 
-    fn filter(layers: LevelLayers) -> LayerFilter {
+    pub fn filter(layers: LevelLayers) -> LayerFilter {
         LayerFilter::with(LevelGame::Halo3, layers, HashSet::from([WEATHER]))
     }
 
-    fn every_instance(scene: &Scene) -> VisibleSet {
+    pub fn every_instance(scene: &Scene) -> VisibleSet {
         VisibleSet { instances: (0..scene.instances.len() as u32).map(|i| (i, 1.0)).collect(), objects: Vec::new() }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::fixtures::*;
+    use crate::render::render_visibility::LevelWalk;
+    use crate::render::render_stages::ClearValues;
+    use crate::render::render_stages::Select;
+    use crate::render::render_stages::StageView;
 
     #[test]
     fn each_instance_belongs_to_its_layer() {

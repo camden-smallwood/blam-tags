@@ -537,7 +537,7 @@ pub struct H4ObjectValues {
 /// (`_render_method_extern_texture_dynamic_environment_map_0`, extern 26).
 pub const H4_DYNAMIC_CUBEMAP: &str = "dynamic_environment_map_0";
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Test control: draws on this thread keep each dynamic-cubemap
     /// sampler's own bitmap (the binding before F15 H2A-VEH).
@@ -546,11 +546,11 @@ thread_local! {
 
 /// Whether [`OWN_REFLECTION`] is set (never outside tests).
 fn own_reflection_forced() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         OWN_REFLECTION.with(std::cell::Cell::get)
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         false
     }

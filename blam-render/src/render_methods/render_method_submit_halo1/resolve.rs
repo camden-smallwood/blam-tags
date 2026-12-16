@@ -145,7 +145,7 @@ pub fn resolve_ce_shader(
 }
 
 /// Split each numeric pass into one per digit its bitmap holds.
-fn expand_ce_digits(
+pub fn expand_ce_digits(
     reader: &TagLoader,
     passes: Vec<Dx9DrawPass>,
     place: usize,

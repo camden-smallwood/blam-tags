@@ -125,7 +125,7 @@ pub const DECORATOR_VERTEX_BYTES: u32 = 56;
 /// `uint4 instance_position_int : TEXCOORD1` (as four floats of the
 /// words' values; module docs), quaternion `TEXCOORD2` and colour
 /// `TEXCOORD3`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn decorator_layout() -> VertexLayout {
     decorator_layout_for(false)
 }

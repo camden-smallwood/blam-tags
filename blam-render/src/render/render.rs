@@ -4800,7 +4800,7 @@ mod tests_halo3 {
 /// What B-8's GPU gates share: a windowless device, the scene targets, a
 /// frame run to completion in a validation error scope, plain-layout boxes,
 /// and a two-output plain material (a decal's second draw writes target 1).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod gpu_test {
     use std::sync::Arc;
 

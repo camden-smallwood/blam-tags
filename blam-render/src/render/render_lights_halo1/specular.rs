@@ -97,15 +97,15 @@ use blam_tags::bitmap::SamplerKind;
 /// The dynamic lights' specular pass on structure (pass 12).
 pub const LIGHT_SPECULAR: EntryName = EntryName("ce dynamic light specular");
 
-const POINT_VERTEX: &str = "environment_specular_light.vsh";
-const SPOT_VERTEX: &str = "environment_specular_spot_light.vsh";
+pub const POINT_VERTEX: &str = "environment_specular_light.vsh";
+pub const SPOT_VERTEX: &str = "environment_specular_spot_light.vsh";
 /// Effect 41 and, under `bump map is specular mask`, 40.
-const BUMPED_PIXEL: &str = "env_spec_light_bumped.psh";
-const FLAT_PIXEL: &str = "env_spec_light_flat.psh";
+pub const BUMPED_PIXEL: &str = "env_spec_light_bumped.psh";
+pub const FLAT_PIXEL: &str = "env_spec_light_flat.psh";
 /// The technique-0 passes `rasterizer_dx11_effect_beginpass` takes: 0 for a
 /// spot light, 1 for a point light.
-const SPOT_ENTRY: &str = "main_T0_P0";
-const POINT_ENTRY: &str = "main_T0_P1";
+pub const SPOT_ENTRY: &str = "main_T0_P0";
+pub const POINT_ENTRY: &str = "main_T0_P1";
 /// `FAKELIGHT_OFFSET`: c13–c17.
 const LIGHT_REGISTERS: u32 = 13;
 

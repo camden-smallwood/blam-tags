@@ -280,7 +280,7 @@ pub fn decal_mesh(decal: &Halo2DecalMesh, material: MaterialId) -> MeshDesc {
 
 /// The unit right-hand normal of the triangle `a b c` (`(b − a) × (c − a)`);
 /// `None` for a degenerate one.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn right_hand_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<[f32; 3]> {
     let (u, w) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
     let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
@@ -290,7 +290,7 @@ pub fn right_hand_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<[f32; 
 
 /// The right-hand normal of `decal`'s first triangle (a gate's camera faces
 /// it; its winding is checked against the structure's).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn decal_normal(decal: &Halo2DecalMesh) -> Option<[f32; 3]> {
     let t = decal.triangles.first()?;
     let p = |i: u16| decal.vertices.get(usize::from(i)).map(|v| v.position);

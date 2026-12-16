@@ -92,7 +92,7 @@ pub const PALETTE_KEY_BSP: u8 = 0xFE;
 pub const PVS_KEY_BSP: u8 = 0xFD;
 
 /// The instances a colouring recolours: the level's own geometry.
-const STRUCTURE_TAGS: crate::render::render_instance::DrawableTags = crate::render::render_instance::DrawableTags::STRUCTURE.union(crate::render::render_instance::DrawableTags::INSTANCE);
+pub const STRUCTURE_TAGS: crate::render::render_instance::DrawableTags = crate::render::render_instance::DrawableTags::STRUCTURE.union(crate::render::render_instance::DrawableTags::INSTANCE);
 
 /// `scene` with every structure instance's cluster replaced by `key` of its
 /// cluster (`None` draws the cluster shader's grey), and every other

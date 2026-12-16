@@ -136,21 +136,21 @@ pub const DECAL_MODEL_WORLD: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0
 /// A test's control: the block as it was before [`DECAL_MODEL_WORLD`] was
 /// bound (the matrix left zero), on this thread only.
 pub mod control {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     thread_local! {
         static ZEROED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Whether this thread's decal blocks leave the model world matrix zero.
     pub fn model_world_zeroed() -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         return ZEROED.with(std::cell::Cell::get);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         false
     }
 
     /// Leave (`true`) or bind (`false`) the matrix on this thread's draws.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn zero_model_world(zeroed: bool) {
         ZEROED.with(|cell| cell.set(zeroed));
     }
@@ -238,12 +238,12 @@ pub fn decal_vertices(mesh: &Halo4DecalMesh) -> Vec<u8> {
 
 /// One decal definition's material, made once: resolved, translated, in
 /// its call's state.
-struct DecalDefinition {
+pub struct DecalDefinition {
     gen3: Arc<Gen3Material>,
     blend_mode: blam_tags::material::MaterialAlphaBlendMode,
     entry: EntryName,
     pass: PassRef,
-    interface: Arc<WgpuInterface>,
+    pub interface: Arc<WgpuInterface>,
     stages: Arc<[ShaderStage]>,
     fade_time: f32,
     // Unread outside its Debug report, or kept as the game lays it out
@@ -253,7 +253,7 @@ struct DecalDefinition {
 }
 
 /// The material of `decal` of the system at `path` (module doc).
-fn read_definition(shaders: &mut H4Shaders, source: &TagSource, path: &str, decal: usize, post_lighting: bool, fade_time: f32) -> Result<DecalDefinition, String> {
+pub fn read_definition(shaders: &mut H4Shaders, source: &TagSource, path: &str, decal: usize, post_lighting: bool, fade_time: f32) -> Result<DecalDefinition, String> {
     let reader = crate::host::loader(source);
     let tag = reader.load(path, "decal_system", *b"decs").map_err(|e| format!("{path}: {e}"))?;
     let root = tag.root();
@@ -305,9 +305,9 @@ fn read_definition(shaders: &mut H4Shaders, source: &TagSource, path: &str, deca
 
 /// One decal definition as a material: every mesh of it shares it.
 pub struct H4DecalMaterial {
-    definition: Arc<DecalDefinition>,
+    pub definition: Arc<DecalDefinition>,
     /// The view's exposure (the level's camera fx per cluster).
-    exposure: Arc<H4Exposure>,
+    pub exposure: Arc<H4Exposure>,
 }
 
 impl H4DecalMaterial {
@@ -317,7 +317,7 @@ impl H4DecalMaterial {
     }
 
     /// The block for `view` at the clock's `time`.
-    fn block_at(&self, view: &View, time: f32) -> Vec<u8> {
+    pub fn block_at(&self, view: &View, time: f32) -> Vec<u8> {
         let Some(block) = self.definition.interface.block.as_ref() else { return Vec::new() };
         let mut bytes = vec![0u8; block.size as usize];
         let vp = view.view_projection();

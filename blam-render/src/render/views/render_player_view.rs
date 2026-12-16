@@ -1259,22 +1259,22 @@ pub fn kind_mismatches() -> Vec<(String, String, String)> {
 /// one-layer array (Halo 4's per-vertex AO read sun 1), on this thread only
 /// (a cache without decode workers loads on its caller's thread).
 pub mod bitmap_control {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     thread_local! {
         static WHITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Whether this thread's 2D-as-array bindings load white.
     pub fn white_2d_as_array() -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         return WHITE.with(std::cell::Cell::get);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         false
     }
 
     /// Load (`true`) or stop loading (`false`) this thread's 2D-as-array
     /// bindings white.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_white_2d_as_array(white: bool) {
         WHITE.with(|cell| cell.set(white));
     }
@@ -2352,7 +2352,7 @@ pub struct BuiltMethod {
 /// The sampler groups a level layer pass of `method` binds with
 /// ([`method_sampler_groups`] of [`method_parameters`]' bitmaps), for the
 /// sampler sweep (`harness::sampler_sweep`).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn level_sampler_groups(method: &RenderMethod, resolved: &ResolvedRenderMethod, game: Option<blam_tags::game::GameId>) -> Vec<(String, u32)> {
     method_sampler_groups(&method_parameters(method, resolved, game).1)
 }
@@ -3742,9 +3742,9 @@ use crate::render::render_distortions::half_distortion_stage;
 use blam_sim::ai::ai_flocks::level_flock_creatures;
 
 use blam_sim::render::render_objects_static_lighting::ravi_constants;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// ODST-PURPLE's control: the decorators get the sky's sun as
     /// `sky::SkyLight::sun` stores it, `(intensity, direction)`, the order
@@ -3758,7 +3758,7 @@ pub const FLOCK_SEED: u64 = 0x0F10_C4B0_1D5E_ED00;
 
 /// Drawables of each kind in a scene (instances by tag).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct LayerCounts {
     pub objects: usize,
     pub decals: usize,
@@ -3767,11 +3767,11 @@ pub struct LayerCounts {
     pub patchy_fog: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl LayerCounts {
     /// The instances of `scene` whose tags are each kind's (`instances`:
     /// which to count; all when `None`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn of(scene: &Scene, instances: Option<&[u32]>) -> Self {
         let mut out = Self::default();
         let mut count = |tags: DrawableTags| {
@@ -4338,9 +4338,9 @@ pub fn compose_halo3_layers(
     // direction)` (`sky::SkyLight::sun`); passed as it was, the sun's
     // direction became its colour: sc110's (−0.39, −0.59, 0.71) drew the
     // `still + sun light only` decorators (tire, kelp, rocks) violet.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let as_stored = DECORATOR_SUN_AS_STORED.get();
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let as_stored = false;
     let sun = |bsp: u8, cluster: u16| {
         let sky = level.portals.visible_sky(blam_sim::structures::structure_bsp_constants::ClusterReference { bsp, cluster });

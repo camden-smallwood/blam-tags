@@ -133,9 +133,9 @@ const HIGHLIGHT_FILL_COLOUR: [u8; 3] = [255, 176, 32];
 /// `draw_material_highlight`'s edges.
 const HIGHLIGHT_EDGE_COLOUR: [u8; 3] = [255, 255, 255];
 /// `draw_batches`' wire colour over a dark background.
-const WIRE_ON_DARK: [u8; 3] = [190, 205, 215];
+pub const WIRE_ON_DARK: [u8; 3] = [190, 205, 215];
 /// `draw_batches`' wire colour over a light background.
-const WIRE_ON_LIGHT: [u8; 3] = [38, 55, 65];
+pub const WIRE_ON_LIGHT: [u8; 3] = [38, 55, 65];
 /// `begin_drawing`'s world X axis.
 const GRID_X_AXIS: [f32; 3] = [0.72, 0.42, 0.42];
 /// `begin_drawing`'s world Y axis.
@@ -491,7 +491,7 @@ const IMAGE_DOWN_TAG: &str = "<plain object image, ties down>";
 /// `glGenerateMipmap` breaks ties by the driver's own rule, which no rule
 /// reproduces: notes-lv-2-halo2.md, "mip hypothesis measured").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotTies {
+pub enum SlotTies {
     Up,
     #[cfg_attr(not(test), allow(dead_code))]
     Down,
@@ -597,7 +597,7 @@ fn slot_sampler(image: &TextureImage) -> SamplerState {
 /// Render Backfaces, and the colours the background picks (the wire's, the
 /// grid's minor lines), so a camera, pose, theme or backfaces change needs
 /// no rebuild.
-struct Live {
+pub struct Live {
     bones: StorageData,
     animated: bool,
     backfaces: bool,
@@ -606,7 +606,7 @@ struct Live {
 }
 
 impl Live {
-    fn of(frame: &ModelGpuFrame) -> Self {
+    pub fn of(frame: &ModelGpuFrame) -> Self {
         let wire = unit(if background_is_dark(frame.background) { WIRE_ON_DARK } else { WIRE_ON_LIGHT });
         Self { backfaces: frame.show_backfaces, wire, grid: grid_line_color(frame.background), ..Self::posed(frame.bones.as_deref()) }
     }
@@ -625,7 +625,7 @@ impl Live {
 
 /// A colour a material draws in: its own, or one the background picks.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Tone {
+pub enum Tone {
     Fixed([f32; 3]),
     /// `draw_batches`' wire colour for the background.
     Wire,
@@ -635,7 +635,7 @@ enum Tone {
 
 /// What a material draws as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Role {
+pub enum Role {
     /// A model or overlay batch: shaded, wire, overlay depth and faces.
     Model,
     /// A hovered batch: the highlight's depth, fill and edges.
@@ -645,7 +645,7 @@ enum Role {
 }
 
 /// A material's slots, when the frame's textures are resolved.
-struct Slots {
+pub struct Slots {
     images: [Option<TextureImage>; SLOT_COUNT],
     detail: DetailComposition,
     ties: SlotTies,
@@ -660,17 +660,17 @@ impl Slots {
 }
 
 /// One batch class's material: its role, outline, colours and slots.
-struct PlainObjectMaterial {
-    role: Role,
-    outline: BatchOutline,
+pub struct PlainObjectMaterial {
+    pub role: Role,
+    pub outline: BatchOutline,
     /// A collision or physics batch: drawn both sides, edges in its colour.
-    overlay: bool,
+    pub overlay: bool,
     /// The fill's colour (`u_base_color` of a shaded draw), 0..1.
-    colour: Tone,
+    pub colour: Tone,
     /// The edges' colour.
-    wire: Tone,
-    slots: Option<Slots>,
-    live: Arc<RwLock<Live>>,
+    pub wire: Tone,
+    pub slots: Option<Slots>,
+    pub live: Arc<RwLock<Live>>,
 }
 
 /// The tint passes' blend: GL's `CONSTANT_ALPHA, ONE_MINUS_CONSTANT_ALPHA`,
@@ -686,16 +686,16 @@ fn constant_blend() -> BlendKey {
 
 /// What one entry of a material draws: its state, fragment, whether it
 /// samples the slots, `u_unlit` and `u_base_color`.
-struct EntryDraw {
-    state: PassState,
+pub struct EntryDraw {
+    pub state: PassState,
     fragment: ShaderId,
     samples: bool,
     unlit: f32,
-    colour: [f32; 3],
+    pub colour: [f32; 3],
 }
 
 impl PlainObjectMaterial {
-    fn entry(&self, entry: EntryName) -> Option<EntryDraw> {
+    pub fn entry(&self, entry: EntryName) -> Option<EntryDraw> {
         let lines = self.outline == BatchOutline::Lines;
         let hidden = self.outline == BatchOutline::Hidden;
         // Back faces culled unless Render Backfaces is on.
@@ -903,7 +903,7 @@ fn outline_code(outline: BatchOutline) -> u8 {
     }
 }
 
-fn unit(bytes: [u8; 3]) -> [f32; 3] {
+pub fn unit(bytes: [u8; 3]) -> [f32; 3] {
     bytes.map(|byte| f32::from(byte) / 255.0)
 }
 
@@ -1045,7 +1045,7 @@ pub fn plain_object_scene(frame: &ModelGpuFrame) -> PlainObjectScene {
 
 /// [`plain_object_scene`] with the slots' generated levels breaking halves
 /// by `ties`.
-fn plain_object_scene_tied(frame: &ModelGpuFrame, ties: SlotTies) -> PlainObjectScene {
+pub fn plain_object_scene_tied(frame: &ModelGpuFrame, ties: SlotTies) -> PlainObjectScene {
     let live = Arc::new(RwLock::new(Live::of(frame)));
     let mut builder = Builder { frame, ties, live: Arc::clone(&live), keys: HashMap::new(), materials: Vec::new() };
     let preview = &frame.preview;
