@@ -4,6 +4,7 @@ pub mod weather_halo1;
 // Ares names the folder and its `effects.cpp` alike.
 #[allow(clippy::module_inception)]
 pub mod effects;
+pub mod effect_scenery;
 pub mod particles;
 pub mod cheap_particles_reach;
 pub mod light_volumes;
