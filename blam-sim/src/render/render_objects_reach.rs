@@ -57,27 +57,337 @@ pub const REACH_OBJECT_FADE_MODIFIER: f32 = 3.0;
 /// (`sub_18024B2F4` → `sub_18014E9E0`), `sphere` the root object's. This
 /// matches the game (`ida_q_reach.md` §4).
 ///
-/// Not modelled (`sub_18024B84C`'s other outputs, `ida_q_reach.md` §4;
-/// their inputs are render-info bytes and a policy whose sources were not
-/// traced, so they stay out): with `ramp(d, D, a, b, g) = clamp((D·g − d) /
-/// (min(b, D·g·a) + 1e-4), 0, 1)` (`sub_18014EA48`) and the throttle's `g0`
-/// instance, `g1` object, `g2` detail fade modifiers and `g3` imposter
-/// cutoff offset —
-/// - the distance boost `d' = d · clamp(3·byte6/255, 1, 1.5)` under
-///   render-info byte 4 bit 5 (the model alpha above takes `d'`);
-/// - the imposter hand-over (`policy` not never): always, `imp = α·v22`;
-///   else `t = ramp(d', imposter render, 1, 1.5, g1)`, `imp = (1 − t)·α·v22`
-///   and the model alpha 0 when `t ≤ 0`, `v22 = min(1.25 − 1.25·byte8/255,
-///   1)`;
-/// - the instance groups' `min(α, ramp(d, instance disappear, 0.7, 4, g0))`;
-/// - the midrange and close detail `ramp(d', midrange|close, 0.5, 1, g2)·α`;
-/// - the shadow fade `clamp((S − d) / max(0.15·S, 1.5), 0, 1)` with `S =
-///   shadow fade · (0.3 under bit 5)`, 1 when `sub_1800D4F4C()` is nonzero,
-///   times `1 − clamp(5·byte8/255, 0, 1)`.
+/// Its other outputs are [`reach_compute_lod_and_alpha`]'s; the drawn
+/// coverage, the model's alpha or its imposter's where an imposter stands in,
+/// is this one ([`ReachLodAlphas::coverage`]).
 ///
 /// Reach has no discrete model LOD; `model_postprocess_lod` is a tag-build
 /// step not in haloreach.dll ([`reach_model_lod_postprocess`], X360 cite).
 pub fn reach_object_fade(begin: f32, disappear: f32, m: f32, sphere: &BoundingSphere) -> ObjectFade {
     let (b, d) = (begin * m, disappear * m);
     ObjectFade::Reach { center: sphere.center, radius: sphere.radius, begin: b.min(d - 0.000_1), disappear: d }
+}
+
+/// `ε` of `sub_18024B84C` and its ramp.
+const LOD_EPSILON: f32 = 0.000_1;
+
+/// A Reach model's `imposter policy` (`hlmt +0x6E`): `default` 0, `never`
+/// 1, `always` 2.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReachImposterPolicy {
+    #[default]
+    Default,
+    Never,
+    Always,
+}
+
+impl ReachImposterPolicy {
+    /// The tag's option name (others default).
+    pub fn from_name(name: Option<&str>) -> Self {
+        match name {
+            Some("never") => Self::Never,
+            Some("always") => Self::Always,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// The `.model` (`hlmt`) distances `sub_18024B84C` and `sub_18024A810`
+/// read (M haloreach.dll, `ida_q2_reach_fade.md`), by offset: `disappear
+/// distance` +0x58, `begin fade distance` +0x5C, `shadow fade distance`
+/// +0x64, `imposter render distance` +0x68, `imposter policy` +0x6E,
+/// `instance disappear distance` +0x74, `midrange detail disappear
+/// distance` +0x78, `close detail disappear distance` +0x7C, `tessellation
+/// max draw distance` +0x80 (`animation lod distance` +0x60 and `imposter
+/// quality` +0x6C are not read). The begin and disappear distances and
+/// the shadow fade distance are as `model_postprocess_lod` (X `0x831EA968`)
+/// leaves them ([`reach_model_lod_postprocess`],
+/// [`reach_model_shadow_fade_distance`]); the others as stored (what the
+/// postprocess does with them was not read).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ReachModelLod {
+    pub begin: f32,
+    pub disappear: f32,
+    pub shadow_fade: f32,
+    pub imposter_render: f32,
+    pub instance_disappear: f32,
+    pub midrange_detail: f32,
+    pub close_detail: f32,
+    pub tessellation_max: f32,
+    pub policy: ReachImposterPolicy,
+    /// The `imposter model` (+0x40, its index at +0x4C) is set.
+    pub imposter_model: bool,
+    /// The `render model` (+0, index +0x0C) is set and its render geometry
+    /// has meshes (`render_model +0x68` > 0, `sub_18024A9F0`): with none
+    /// every alpha stays 0.
+    pub render_model: bool,
+}
+
+impl ReachModelLod {
+    /// The fields of a `.model`'s root, `radius` the model's runtime
+    /// bounding radius (`model_postprocess_bounding_sphere`).
+    pub fn read(model: blam_tags::TagStruct<'_>, radius: f32, render_model: bool) -> Self {
+        let real = |name: &str| model.read_real(name).unwrap_or(0.0);
+        let (begin, disappear) = reach_model_lod_postprocess(real("begin fade distance"), real("disappear distance"), radius);
+        let set = |name: &str| model.read_tag_ref_path(name).is_some_and(|path| !path.trim().is_empty());
+        Self {
+            begin,
+            disappear,
+            shadow_fade: reach_model_shadow_fade_distance(real("disappear distance"), real("begin fade distance"), real("shadow fade distance"), radius),
+            imposter_render: real("imposter render distance"),
+            instance_disappear: real("instance disappear distance"),
+            midrange_detail: real("midrange detail disappear distance"),
+            close_detail: real("close detail disappear distance"),
+            tessellation_max: real("tessellation max draw distance"),
+            policy: ReachImposterPolicy::from_name(model.read_enum_option("imposter policy").as_deref()),
+            imposter_model: set("imposter model"),
+            render_model,
+        }
+    }
+
+    /// "Has an imposter" (`sub_18024B84C`): an `imposter model` and a policy
+    /// other than `never`.
+    pub fn has_imposter(&self) -> bool {
+        self.imposter_model && self.policy != ReachImposterPolicy::Never
+    }
+}
+
+/// `model_postprocess_lod` (X `0x831EA968`) for the shadow fade distance:
+/// with neither `disappear distance` nor `begin fade distance` set, the
+/// disappear is `max(100 · runtime bounding radius, 25)` (2.5 with no
+/// radius, the begin 2) and the begin 0.8 of it; with one set, the other
+/// from it (begin 0.8 · disappear, disappear 1.2 · begin); a `shadow fade
+/// distance` of 0 is 0.75 · begin.
+pub fn reach_model_shadow_fade_distance(disappear: f32, begin: f32, shadow: f32, runtime_radius: f32) -> f32 {
+    let (has_begin, has_disappear) = (begin > LOD_EPSILON, disappear > LOD_EPSILON);
+    let begin = match (has_begin, has_disappear) {
+        (true, _) => begin,
+        (false, true) => 0.8 * disappear,
+        (false, false) if runtime_radius >= LOD_EPSILON => 0.8 * (100.0 * runtime_radius).max(25.0),
+        (false, false) => 2.0,
+    };
+    if shadow <= LOD_EPSILON { begin * 0.75 } else { shadow }
+}
+
+/// The performance throttle's fade terms `sub_18024B84C` reads
+/// (`xmmword_180CA0250`, copied from `performance_throttles` +16..+28 by
+/// `sub_180270258`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReachFadeThrottle {
+    /// `g0`, `instance fade modifier`.
+    pub instance: f32,
+    /// `g1`, `object fade modifier`.
+    pub object: f32,
+    /// `g2`, `object detail fade modifier`.
+    pub detail: f32,
+    /// `g3`, `object imposter cutoff offset`.
+    pub imposter_cutoff: f32,
+}
+
+impl ReachFadeThrottle {
+    /// MCC's at its default video setting: the object fade modifier
+    /// [`REACH_OBJECT_FADE_MODIFIER`]; the tags' 1 for the instance and
+    /// detail modifiers and 0 offset \[unverified: whether the video
+    /// setting scales those two was not read\].
+    pub const MCC: Self = Self { instance: 1.0, object: REACH_OBJECT_FADE_MODIFIER, detail: 1.0, imposter_cutoff: 0.0 };
+}
+
+/// What one object's view brings to [`reach_compute_lod_and_alpha`] beside
+/// its model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReachLodView {
+    /// The LOD distance `max(0, |centre − eye| − radius) · K`
+    /// (`sub_18014E9E0`), unboosted.
+    pub distance: f32,
+    /// Render-info byte 8 over 255: the active camouflage (`sub_18024B1E8`).
+    pub camo: f32,
+    /// The shadow scale `dword_180B44634`, which `sub_18028B3D0` adapts to
+    /// the casters each frame (1.0 at the start).
+    pub shadow_scale: f32,
+}
+
+/// `sub_18024B84C`'s alphas (output bytes `+0x89..+0x8E` over 255, kept as
+/// reals here), with `sub_18024A810`'s tessellation fade.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ReachLodAlphas {
+    pub model: f32,
+    /// `min(model, instance groups' fade)`.
+    pub instance: f32,
+    pub imposter: f32,
+    pub shadow: f32,
+    pub midrange: f32,
+    pub close: f32,
+    pub tessellation: f32,
+}
+
+impl ReachLodAlphas {
+    /// What is drawn of the object: its model's alpha, or its imposter's
+    /// where that stands in. Without camouflage it is the distance fade
+    /// alone, [`reach_object_fade`]'s.
+    pub fn coverage(&self) -> f32 {
+        self.model.max(self.imposter)
+    }
+}
+
+/// `sub_18014EA48`, `compute_alpha_fade_from_distance`: `clamp((D·g − d) /
+/// (min(b, D·g·a) + 1e-4), 0, 1)`.
+pub fn reach_fade_ramp(d: f32, distance: f32, a: f32, b: f32, g: f32) -> f32 {
+    let far = distance * g;
+    ((far - d) / (b.min(far * a) + LOD_EPSILON)).clamp(0.0, 1.0)
+}
+
+/// The shadow's fade (`sub_18024B84C`): `clamp((S − d) / max(0.15·S, 1.5),
+/// 0, 1)` with `S = scale · shadow fade distance` and `d` the unboosted LOD
+/// distance, times `1 − clamp(5·camo, 0, 1)`. The floor is 1.5
+/// (`0x3FC00000` in the disassembly; Hex-Rays prints 2.0, `ida_q2_reach_fade.md`).
+pub fn reach_shadow_fade(d: f32, shadow_fade: f32, scale: f32, camo: f32) -> f32 {
+    let s = scale * shadow_fade;
+    let width = (0.15 * s).max(1.5);
+    ((s - d) / width).clamp(0.0, 1.0) * (1.0 - (5.0 * camo).clamp(0.0, 1.0))
+}
+
+/// `compute_lod_and_alpha` for a Reach object (`sub_18024B84C` M
+/// haloreach.dll, from `sub_18024A588`; `ida_q_reach.md` §4 and
+/// `ida_q2_reach_fade.md`), with `ramp` = [`reach_fade_ramp`]:
+/// - **model**: `D = (g3 + disappear)·g1`, `B = (g3 + begin)·g1`, `α =
+///   clamp((d − D) / w, 0, 1)`, `w = B − D` below −1e-4, else −1e-4;
+/// - **imposter** (an `imposter model` and policy not `never`), `v =
+///   min(1.25 − 1.25·camo, 1)`: `always`, `imp = α·v` and the model alpha 0
+///   (the jump to `xorps xmm9` at `0x18024BA7A`); `default`, `t =
+///   ramp(d, imposter render, 1, 1.5, g1)`, `imp = (1 − t)·α·v`, and the model
+///   alpha 0 when `t ≤ 0`;
+/// - **instance**: `min(model, ramp(d, instance disappear, 0.7, 4, g0))`;
+/// - **midrange / close detail**: `ramp(d, midrange|close, 0.5, 1, g2)` ×
+///   the final model alpha;
+/// - **shadow**: [`reach_shadow_fade`];
+/// - **tessellation** (`sub_18024A810`): `1 − clamp((d − 0.6T) / (0.4T), 0,
+///   1)` when `T > 1e-4 && T > d`, else 0;
+/// - with no render model (or one without meshes) every alpha is 0.
+///
+/// Left out: the unit boost (render-info byte 4 bit 5: `d' = d ·
+/// clamp(3·ticks/255, 1, 1.5)` for the model, imposter and detail ramps
+/// and a 0.3 shadow scale), whose ticks count from a unit time stamp
+/// (`unit +0x320`) that was not identified, so `d' = d` here; the `flag`
+/// argument (its source untraced: it zeroes the model and makes the
+/// imposter whole); `sub_1800D4F4C`'s forced shadow (unidentified).
+pub fn reach_compute_lod_and_alpha(lod: &ReachModelLod, throttle: &ReachFadeThrottle, view: &ReachLodView) -> ReachLodAlphas {
+    if !lod.render_model {
+        return ReachLodAlphas::default();
+    }
+    let d = view.distance;
+    let g = throttle;
+    let far = (g.imposter_cutoff + lod.disappear) * g.object;
+    let near = (g.imposter_cutoff + lod.begin) * g.object;
+    let width = if near - far < -LOD_EPSILON { near - far } else { -LOD_EPSILON };
+    let alpha = ((d - far) / width).clamp(0.0, 1.0);
+    let mut model = alpha;
+    let mut imposter = 0.0;
+    if lod.has_imposter() {
+        let v = (1.25 - 1.25 * view.camo).min(1.0);
+        if lod.policy == ReachImposterPolicy::Always {
+            imposter = alpha * v;
+            model = 0.0;
+        } else {
+            let t = reach_fade_ramp(d, lod.imposter_render, 1.0, 1.5, g.object);
+            imposter = (1.0 - t) * alpha * v;
+            if t <= 0.0 {
+                model = 0.0;
+            }
+        }
+    }
+    let instance = model.min(reach_fade_ramp(d, lod.instance_disappear, 0.7, 4.0, g.instance));
+    let detail = |distance: f32| reach_fade_ramp(d, distance, 0.5, 1.0, g.detail) * model;
+    let t = lod.tessellation_max;
+    let tessellation = if t > LOD_EPSILON && t > d { 1.0 - ((d - 0.6 * t) / (0.4 * t)).clamp(0.0, 1.0) } else { 0.0 };
+    ReachLodAlphas {
+        model,
+        instance,
+        imposter,
+        shadow: reach_shadow_fade(d, lod.shadow_fade, view.shadow_scale, view.camo),
+        midrange: detail(lod.midrange_detail),
+        close: detail(lod.close_detail),
+        tessellation,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lod(policy: ReachImposterPolicy, imposter_model: bool) -> ReachModelLod {
+        ReachModelLod {
+            begin: 40.0,
+            disappear: 50.0,
+            shadow_fade: 30.0,
+            imposter_render: 10.0,
+            instance_disappear: 20.0,
+            midrange_detail: 8.0,
+            close_detail: 4.0,
+            tessellation_max: 10.0,
+            policy,
+            imposter_model,
+            render_model: true,
+        }
+    }
+
+    const PLAIN: ReachFadeThrottle = ReachFadeThrottle { instance: 1.0, object: 1.0, detail: 1.0, imposter_cutoff: 0.0 };
+
+    fn at(d: f32) -> ReachLodView {
+        ReachLodView { distance: d, camo: 0.0, shadow_scale: 1.0 }
+    }
+
+    /// The model fades linearly from begin to disappear; `always` hands the
+    /// whole of it to the imposter and draws the model at 0; `default` keeps
+    /// the model until the imposter ramp runs out, then the imposter alone.
+    /// Either way the coverage is the distance fade's. Control: `never`, or
+    /// no imposter model, keeps the model.
+    #[test]
+    fn the_imposter_policy_hands_the_model_over() {
+        let plain = reach_compute_lod_and_alpha(&lod(ReachImposterPolicy::Default, false), &PLAIN, &at(45.0));
+        assert!((plain.model - 0.5).abs() < 1e-4 && plain.imposter == 0.0, "{plain:?}");
+        let always = reach_compute_lod_and_alpha(&lod(ReachImposterPolicy::Always, true), &PLAIN, &at(45.0));
+        assert_eq!(always.model, 0.0, "`always` draws no model");
+        assert!((always.imposter - 0.5).abs() < 1e-4);
+        let near = reach_compute_lod_and_alpha(&lod(ReachImposterPolicy::Default, true), &PLAIN, &at(5.0));
+        assert_eq!((near.model, near.imposter), (1.0, 0.0), "inside the imposter distance, the model");
+        let far = reach_compute_lod_and_alpha(&lod(ReachImposterPolicy::Default, true), &PLAIN, &at(20.0));
+        assert_eq!((far.model, far.imposter), (0.0, 1.0), "past it, the imposter");
+        let never = reach_compute_lod_and_alpha(&lod(ReachImposterPolicy::Never, true), &PLAIN, &at(20.0));
+        assert_eq!((never.model, never.imposter), (1.0, 0.0), "control: `never`");
+    }
+
+    /// The instance groups, details and tessellation fade by their own
+    /// distances under the model; the shadow by its own, its floor 1.5.
+    /// Control: no render model, nothing.
+    #[test]
+    fn the_other_alphas_take_their_own_distances() {
+        let a = reach_compute_lod_and_alpha(&lod(ReachImposterPolicy::Never, false), &PLAIN, &at(7.5));
+        assert_eq!(a.model, 1.0);
+        assert_eq!(a.instance, 1.0, "instance: 20 with a 4 band");
+        assert!((a.midrange - 0.5 / (1.0 + LOD_EPSILON)).abs() < 1e-5, "midrange: 8 with a 1 band: {a:?}");
+        assert_eq!(a.close, 0.0, "past the close detail");
+        assert!((a.tessellation - 0.625).abs() < 1e-5, "a 0.375 of the way down the 0.4 T band: {}", a.tessellation);
+        let near = reach_compute_lod_and_alpha(&lod(ReachImposterPolicy::Never, false), &PLAIN, &at(5.0));
+        assert_eq!(near.tessellation, 1.0, "below 0.6 T");
+        assert_eq!(reach_compute_lod_and_alpha(&lod(ReachImposterPolicy::Never, false), &PLAIN, &at(11.0)).tessellation, 0.0, "past T");
+        assert_eq!(a.shadow, 1.0);
+        assert!((reach_shadow_fade(29.25, 30.0, 1.0, 0.0) - 0.75 / 4.5).abs() < 1e-5, "the 0.15 · S band");
+        assert!((reach_shadow_fade(4.25, 5.0, 1.0, 0.0) - 0.5).abs() < 1e-5, "the 1.5 floor");
+        assert_eq!(reach_shadow_fade(4.0, 5.0, 1.0, 0.2), 0.0, "camouflage takes it out at 0.2");
+        let none = ReachModelLod { render_model: false, ..lod(ReachImposterPolicy::Default, true) };
+        assert_eq!(reach_compute_lod_and_alpha(&none, &PLAIN, &at(1.0)), ReachLodAlphas::default(), "control");
+    }
+
+    /// The coverage is `reach_object_fade`'s distance fade, whatever the
+    /// policy.
+    #[test]
+    fn the_coverage_is_the_distance_fade() {
+        for policy in [ReachImposterPolicy::Default, ReachImposterPolicy::Never, ReachImposterPolicy::Always] {
+            for d in [0.0, 12.0, 41.0, 45.0, 49.0, 51.0] {
+                let alphas = reach_compute_lod_and_alpha(&lod(policy, true), &PLAIN, &at(d));
+                let linear = if d >= 50.0 { 0.0 } else { ((50.0 - d) / 10.0).clamp(0.0, 1.0) };
+                assert!((alphas.coverage() - linear).abs() < 1e-4, "{policy:?} at {d}: {alphas:?}");
+            }
+        }
+    }
 }

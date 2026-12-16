@@ -19,7 +19,6 @@ use crate::models::models::{ModelVariant, read_model_variants};
 use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::models::render_models::{node_world_transforms, skeleton_nodes};
 use crate::objects::object_functions::ObjectFunctions;
-use crate::render::render_objects_reach::reach_model_lod_postprocess;
 use crate::render::render_objects_static_lighting::LightmapShadowMode;
 use crate::tag_files::BackendTags;
 use blam_tags_definitions::runtime::TagReference;
@@ -86,11 +85,15 @@ pub struct Halo3ObjectDefinition {
     pub default_variant: String,
     pub variants: Vec<ModelVariant>,
     /// The model's `begin fade distance` and `disappear distance` (Reach's
-    /// after `model_postprocess_lod`: [`reach_model_lod_postprocess`]).
+    /// after `model_postprocess_lod`: [`reach_model_lod_postprocess`](crate::render::render_objects_reach::reach_model_lod_postprocess)).
     pub fade: (f32, f32),
     /// `fade` follows Reach's object fade ([`reach_object_fade`](crate::render::render_objects_reach::reach_object_fade)), not Halo
     /// 3's.
     pub reach_fade: bool,
+    /// Reach's model distances and imposter policy, which
+    /// [`reach_compute_lod_and_alpha`](crate::render::render_objects_reach::reach_compute_lod_and_alpha)
+    /// turns into the object's alphas; none for the other games.
+    pub reach_lod: Option<crate::render::render_objects_reach::ReachModelLod>,
     /// A name the model lacks retries with the `default model variant`
     /// (Reach and Halo 4); Halo 3 leaves it none.
     pub unknown_variant_takes_default: bool,
@@ -432,7 +435,12 @@ impl ObjectTables {
             out.fade = (m.read_real("begin fade distance").unwrap_or(0.0), m.read_real("disappear distance").unwrap_or(0.0));
             if p.game() == blam_tags::game::GameId::HaloReach {
                 let radius = model.as_ref().map_or(0.0, |model| crate::objects::object_definitions_reach::model_runtime_bounding_sphere(p, &model.path).1);
-                out.fade = reach_model_lod_postprocess(out.fade.0, out.fade.1, radius);
+                // A render model is taken to have meshes once it is named
+                // (`sub_18024A9F0` also asks for its mesh count) [inferred].
+                let render_model = m.read_tag_ref_path("render model").is_some_and(|path| !path.trim().is_empty());
+                let lod = crate::render::render_objects_reach::ReachModelLod::read(m, radius, render_model);
+                out.fade = (lod.begin, lod.disappear);
+                out.reach_lod = Some(lod);
                 out.reach_fade = true;
             }
             out.reduce_to_l1 = m.read_real("reduce to L1").unwrap_or(0.0);

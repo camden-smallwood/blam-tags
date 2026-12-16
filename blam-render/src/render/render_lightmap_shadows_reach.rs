@@ -21,10 +21,13 @@
 //!
 //! - **Who casts** (2-reach §3, X `0x827501C0`): root objects; `default`
 //!   casts for bipeds and vehicles only (Halo 3 adds weapons).
-//! - **Fade** (`compute_lod_and_alpha`, X `0x83070C08`): shadow alpha =
-//!   `fade2(d, model shadow fade distance, 0.15, 2.0, shadow_fade_distance_scale)
-//!   × (1 − saturate(5·k))`, a byte; a caster draws when the byte is over 10
-//!   (`render_third_person_shadows`, X `0x82735130`). Halo 3 fades from
+//! - **Fade** (MCC `sub_18024B84C`, `blam_sim::render::render_objects_reach::
+//!   reach_shadow_fade`): shadow alpha = `clamp((S − d) / max(0.15·S, 1.5),
+//!   0, 1) × (1 − saturate(5·k))`, `S` the model's shadow fade distance times
+//!   the budget's scale, `d` the object's LOD distance `max(0, |centre − eye|
+//!   − radius) · K`, a byte; a caster draws when the byte is over 10
+//!   (`render_third_person_shadows`, X `0x82735130`). The X360's
+//!   `compute_lod_and_alpha` (X `0x83070C08`) floors the band at 2. Halo 3 fades from
 //!   `reduce to L1` over 7 radii and scales by the lighting's contrast.
 //! - **The budget** (`render`, X `0x82734530`): the scale is multiplied (0.9
 //!   past twice the throttle's `max shadow casting objects`, 0.985 past it,
@@ -83,6 +86,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use blam_sim::objects::object_definitions_reach::model_runtime_bounding_sphere;
+use blam_sim::render::render_objects_reach::{reach_model_shadow_fade_distance, reach_shadow_fade};
+use blam_sim::visibility::visibility_collection::collection_lod_scale;
 use blam_sim::scenario::scenario_level_assembly_reach::{AnalyticalLight, ReachLevelAssembly};
 use blam_sim::scenario::scenario_lightmap_reach::VmfTerms;
 use blam_sim::scenario::scenario_zone_state::Level;
@@ -193,23 +198,11 @@ pub const APPLY: EntryName = EntryName("reach_shadow_apply");
 /// The pick kind of a shadow prism (the rig's kinds are 10–12).
 const PRISM_PICK_KIND: u8 = 11;
 
-/// `c_visibility_collection::compute_alpha_fade_from_distance2` (X):
-/// `saturate((D·s − d) / max(D·s·percentage, band))`.
-pub fn fade_from_distance2(distance: f32, fade_distance: f32, percentage: f32, band: f32, scale: f32) -> f32 {
-    let far = fade_distance * scale;
-    let width = (far * percentage).max(band);
-    if width <= 0.0 {
-        return 0.0;
-    }
-    ((far - distance) / width).clamp(0.0, 1.0)
-}
-
-/// The shadow alpha byte `compute_lod_and_alpha` writes (a7[4]): the fade
-/// at the model's shadow fade distance, × `1 − saturate(5k)`, truncated.
+/// The shadow alpha byte `sub_18024B84C` writes (output `+0x8C`): the fade
+/// at the model's shadow fade distance from the LOD distance `distance`
+/// ([`reach_shadow_fade`]), truncated.
 pub fn shadow_alpha_byte(distance: f32, shadow_fade_distance: f32, scale: f32, transparency: f32) -> u8 {
-    let fade = fade_from_distance2(distance, shadow_fade_distance, 0.15, 2.0, scale);
-    let alpha = fade * (1.0 - (5.0 * transparency).clamp(0.0, 1.0));
-    (alpha * 255.0) as u8
+    (reach_shadow_fade(distance, shadow_fade_distance, scale, transparency) * 255.0) as u8
 }
 
 /// One frame of `render`'s budget: the scale after `count` casters drew
@@ -455,24 +448,6 @@ pub fn model_shadow_biases(slope_degrees: f32, depth: f32) -> (f32, f32) {
     if slope_degrees == 0.0 { (0.002, DEFAULT_SLOPE_BIAS) } else { (depth, slope_degrees * (std::f32::consts::PI / 180.0)) }
 }
 
-/// `model_postprocess_lod` (X `0x831EA968`) for the shadow fade distance:
-/// with neither `disappear distance` nor `begin fade distance` set, the
-/// disappear is `max(100 · runtime bounding radius, 25)` (2.5 with no
-/// radius, the begin 2) and the begin 0.8 of it; with one set, the other
-/// from it (begin 0.8 · disappear, disappear 1.2 · begin); a `shadow fade
-/// distance` of 0 is 0.75 · begin.
-pub fn model_shadow_fade_distance(disappear: f32, begin: f32, shadow: f32, runtime_radius: f32) -> f32 {
-    const E: f32 = 0.000_1;
-    let (has_begin, has_disappear) = (begin > E, disappear > E);
-    let begin = match (has_begin, has_disappear) {
-        (true, _) => begin,
-        (false, true) => 0.8 * disappear,
-        (false, false) if runtime_radius >= E => 0.8 * (100.0 * runtime_radius).max(25.0),
-        (false, false) => 2.0,
-    };
-    if shadow <= E { begin * 0.75 } else { shadow }
-}
-
 /// The model's runtime bounding radius (`model_postprocess_bounding_sphere`,
 /// X `0x831F0530`, M `0x140284710`): blam-sim's port, which reads the render
 /// model's first compression bounds' sphere.
@@ -494,7 +469,7 @@ fn model_shadow(p: &BackendTags, group: &str, path: &str) -> Option<ModelShadow>
     let shadow = root.read_real("shadow fade distance").unwrap_or(0.0);
     drop(tag);
     let radius = runtime_bounding_radius(p, &model);
-    Some(ModelShadow { fade_distance: model_shadow_fade_distance(disappear, begin, shadow, radius), depth_bias, slope_bias, runtime_radius: radius })
+    Some(ModelShadow { fade_distance: reach_model_shadow_fade_distance(disappear, begin, shadow, radius), depth_bias, slope_bias, runtime_radius: radius })
 }
 
 /// Per object of `objects` (by index), its part in the shadows: who casts,
@@ -582,7 +557,8 @@ pub fn reach_shadow_casters(objects: &Halo3LevelObjects, shadow: &[ReachShadowOb
         .collect();
     let alpha_of = |index: usize, scale: f32| -> u8 {
         let o = &objects.objects[index];
-        let distance = length(std::array::from_fn(|k| o.sphere.center[k] - view.position[k]));
+        // The LOD distance from the object's sphere (`sub_18014E9E0`).
+        let distance = (length(std::array::from_fn(|k| o.sphere.center[k] - view.position[k])) - shadow[index].radius).max(0.0) * collection_lod_scale(view);
         shadow_alpha_byte(distance, shadow[index].fade_distance, scale, 0.0)
     };
     let fade_scale = settle_fade_scale(settings.max_casters, 2000, |s| candidates.iter().filter(|&&i| alpha_of(i, s) > ALPHA_BYTE_MIN).count());
@@ -1890,17 +1866,18 @@ mod tests {
     use super::*;
 
     /// Full inside the fade distance less its band, linear over
-    /// `max(0.15·D, 2)`, gone past D; the camo term takes it out at 0.2; the
-    /// byte truncates. Control: Halo 3's rule (7 radii past `reduce to L1`)
-    /// gives another byte at the same distance.
+    /// `max(0.15·D, 1.5)`, gone past D; the camo term takes it out at 0.2;
+    /// the byte truncates. Control: Halo 3's rule (7 radii past `reduce to
+    /// L1`) gives another byte at the same distance.
     #[test]
     fn the_shadow_alpha_follows_reachs_fade() {
         // D = 20: band max(3, 2) = 3; full to 17, gone at 20.
         assert_eq!(shadow_alpha_byte(10.0, 20.0, 1.0, 0.0), 255);
         assert_eq!(shadow_alpha_byte(18.5, 20.0, 1.0, 0.0), 127);
         assert_eq!(shadow_alpha_byte(20.0, 20.0, 1.0, 0.0), 0);
-        // D = 5: band 2 (0.75 is under it).
-        assert_eq!(shadow_alpha_byte(4.0, 5.0, 1.0, 0.0), 127);
+        // D = 5: band 1.5 (0.75 is under it), MCC's floor (the X360's is 2).
+        assert_eq!(shadow_alpha_byte(4.25, 5.0, 1.0, 0.0), 127);
+        assert_eq!(shadow_alpha_byte(3.5, 5.0, 1.0, 0.0), 255, "control: full 1.5 in, not 2");
         // A smaller scale pulls it in.
         assert_eq!(shadow_alpha_byte(10.0, 20.0, 0.5, 0.0), 0);
         assert_eq!(shadow_alpha_byte(10.0, 20.0, 1.0, 0.2), 0, "5k saturates at 0.2");
@@ -1914,14 +1891,14 @@ mod tests {
     /// control: the raw 0 casts nothing at any distance).
     #[test]
     fn an_unset_shadow_fade_distance_comes_from_the_lod() {
-        assert_eq!(model_shadow_fade_distance(0.0, 75.0, 0.0, 1.0), 56.25, "the spartan: 0.75 · 75");
-        assert!((model_shadow_fade_distance(100.0, 0.0, 0.0, 1.0) - 60.0).abs() < 1e-4, "begin 0.8 · disappear");
-        assert!((model_shadow_fade_distance(0.0, 0.0, 0.0, 2.0) - 120.0).abs() < 1e-4, "0.75 · 0.8 · 100r");
-        assert!((model_shadow_fade_distance(0.0, 0.0, 0.0, 0.1) - 15.0).abs() < 1e-4, "the 25 floor");
-        assert_eq!(model_shadow_fade_distance(0.0, 0.0, 0.0, 0.0), 1.5);
-        assert_eq!(model_shadow_fade_distance(0.0, 75.0, 30.0, 1.0), 30.0, "a set value stands");
+        assert_eq!(reach_model_shadow_fade_distance(0.0, 75.0, 0.0, 1.0), 56.25, "the spartan: 0.75 · 75");
+        assert!((reach_model_shadow_fade_distance(100.0, 0.0, 0.0, 1.0) - 60.0).abs() < 1e-4, "begin 0.8 · disappear");
+        assert!((reach_model_shadow_fade_distance(0.0, 0.0, 0.0, 2.0) - 120.0).abs() < 1e-4, "0.75 · 0.8 · 100r");
+        assert!((reach_model_shadow_fade_distance(0.0, 0.0, 0.0, 0.1) - 15.0).abs() < 1e-4, "the 25 floor");
+        assert_eq!(reach_model_shadow_fade_distance(0.0, 0.0, 0.0, 0.0), 1.5);
+        assert_eq!(reach_model_shadow_fade_distance(0.0, 75.0, 30.0, 1.0), 30.0, "a set value stands");
         assert_eq!(shadow_alpha_byte(20.0, 0.0, 1.0, 0.0), 0, "the raw 0: the control");
-        assert!(shadow_alpha_byte(20.0, model_shadow_fade_distance(0.0, 75.0, 0.0, 1.0), 1.0, 0.0) > ALPHA_BYTE_MIN);
+        assert!(shadow_alpha_byte(20.0, reach_model_shadow_fade_distance(0.0, 75.0, 0.0, 1.0), 1.0, 0.0) > ALPHA_BYTE_MIN);
     }
 
     /// The slope is stored in degrees and handed over in radians: the kit's 81
