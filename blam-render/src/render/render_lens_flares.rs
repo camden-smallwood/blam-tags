@@ -599,7 +599,7 @@ fn vs_resolve(@location(0) position: vec3<f32>, @builtin(instance_index) i: u32)
 fn fs_resolve(i: VsOut) -> @location(0) vec4<f32> {{
     var dir = vec3<f32>(0.0);
     if (draw.modes.x < 0.5) {{
-        dir = unit_or_unchanged(draw.eye.xyz - i.center);
+        dir = normalize(draw.eye.xyz - i.center);
     }} else if (draw.modes.x < 1.5) {{
         dir = i.forward;
     }}
