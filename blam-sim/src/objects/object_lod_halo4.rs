@@ -179,6 +179,65 @@ pub fn halo4_stipple_level(alpha: f32) -> u8 {
     ((alpha.clamp(0.0, 1.0) * 255.0) as u8) >> 4
 }
 
+/// Whether the `impo`'s regions and permutations lie as the render
+/// model's, with equal mesh indices (`model_postprocess_lod`): each list
+/// holds per region its permutations' `(mesh index, mesh count)`.
+pub fn impo_matches(render: &[Vec<(i64, i64)>], impo: &[Vec<(i64, i64)>]) -> bool {
+    render.len() == impo.len() && render.iter().zip(impo).all(|(r, i)| r.len() == i.len() && r.iter().zip(i).all(|(a, b)| a.0 == b.0))
+}
+
+/// Each region's permutations' `(mesh index, mesh count)` of a geometry's
+/// owner (`regions` of a `render_model` or an `impo`).
+pub fn region_meshes(tag: &blam_tags::TagFile) -> Vec<Vec<(i64, i64)>> {
+    crate::tag_files::tag_fields::elements(tag.root(), "regions")
+        .into_iter()
+        .map(|region| {
+            crate::tag_files::tag_fields::elements(region, "permutations")
+                .into_iter()
+                .map(|p| (p.read_int_any("mesh index").map_or(-1, |v| v as i64), p.read_int_any("mesh count").map_or(0, |v| v as i64)))
+                .collect()
+        })
+        .collect()
+}
+
+/// A `.model`'s LOD inputs: the distances, the radius from its render
+/// model, the policy, its `imposter model` path.
+#[derive(Debug, Clone, Default)]
+pub struct H4ModelLodRead {
+    pub fields: Halo4ModelLodFields,
+    pub radius: f32,
+    pub policy: Halo4ImposterPolicy,
+    pub imposter: Option<String>,
+}
+
+/// `model`'s LOD inputs (`render` its render model, for the radius).
+pub fn read_model_lod(model: &blam_tags::TagFile, render: Option<&blam_tags::TagFile>) -> H4ModelLodRead {
+    let m = model.root();
+    let real = |name: &str| m.read_real(name).unwrap_or(0.0);
+    let fields = Halo4ModelLodFields {
+        begin_fade: real("begin fade distance"),
+        disappear: real("disappear distance"),
+        shadow_fade: real("shadow fade distance"),
+        imposter_render: real("imposter render distance"),
+        instance_disappear: real("instance disappear distance"),
+        midrange_detail: real("midrange detail disappear distance"),
+        close_detail: real("close detail disappear distance"),
+        tessellation_max: real("tessellation max draw distance"),
+    };
+    // By the option's name (the policy enum's `default` / `never` / `always`).
+    let policy = match m.read_enum_option("imposter policy").as_deref() {
+        Some("never") => Halo4ImposterPolicy::Never,
+        Some("always") => Halo4ImposterPolicy::Always,
+        _ => Halo4ImposterPolicy::Default,
+    };
+    let radius = render.map_or(0.0, |render| {
+        let b = blam_tags::geometry::read_compression_bounds_at_path(&render.root(), "render geometry", 0);
+        halo4_model_bounding_radius([b.px_min, b.px_max, b.py_min, b.py_max, b.pz_min, b.pz_max])
+    });
+    let imposter = m.read_tag_ref_with_group("imposter model").map(|(_, path)| path.trim().to_owned()).filter(|path| !path.is_empty());
+    H4ModelLodRead { fields, radius, policy, imposter }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
