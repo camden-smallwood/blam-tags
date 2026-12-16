@@ -279,6 +279,18 @@ pub enum MeshVertexType {
     #[strum(serialize = "skinned compressed")] SkinnedCompressed = 57,
 }
 
+/// A mesh's `vertex type` (the generated `vertex_type`, every gen3 game's
+/// list merged) by its option name. Every option has a variant; one a later
+/// definition adds is an [`UnmappedOption`](blam_tags_definitions::runtime::UnmappedOption).
+impl TryFrom<blam_tags_definitions::geometry::geometry_definitions::MeshVertexType> for MeshVertexType {
+    type Error = blam_tags_definitions::runtime::UnmappedOption;
+
+    fn try_from(option: blam_tags_definitions::geometry::geometry_definitions::MeshVertexType) -> Result<Self, Self::Error> {
+        use blam_tags_definitions::runtime::TagOptionList;
+        option.name().parse().map_err(|_| blam_tags_definitions::runtime::UnmappedOption(option.name()))
+    }
+}
+
 impl MeshVertexType {
     /// A vertex type whose mesh is bound whole to its `rigid node index`,
     /// its raw vertices' influences palette-local rather than the node to
@@ -3267,6 +3279,17 @@ fn region_token(name: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// Every generated mesh `vertex type` option converts to the one
+    /// vertex-type enum by name.
+    #[test]
+    fn every_generated_vertex_type_option_converts_by_name() {
+        use blam_tags_definitions::geometry::geometry_definitions::MeshVertexType as Generated;
+        use blam_tags_definitions::runtime::{TagOptionList, UnmappedOption};
+        let unmapped: Vec<&str> =
+            Generated::VARIANTS.iter().filter_map(|&option| MeshVertexType::try_from(option).err().map(|UnmappedOption(name)| name)).collect();
+        assert_eq!(unmapped, Vec::<&str>::new());
+    }
+
     use super::*;
     use crate::math::{RealPoint3d, RealQuaternion};
 
