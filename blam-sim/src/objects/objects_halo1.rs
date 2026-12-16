@@ -386,3 +386,40 @@ pub fn event_plays(
         scales,
     }
 }
+
+/// What a frame holds of Halo CE's: each object's state, its point lights and
+/// the panel's plays of its event effects.
+#[derive(Clone, Default)]
+pub struct CeFrame {
+    /// Each object's `A out` to `D out` and change colors this frame, the
+    /// opened one first. Empty with none.
+    pub objects: Vec<CeObjectState>,
+    /// Each object's point lights this frame, in step with `objects`.
+    pub points: Vec<[[f32; 4]; crate::objects::lights_halo1::CE_POINT_LIGHT_ROWS]>,
+    /// The panel's plays of the event effects.
+    pub plays: crate::effects::effects_halo1::CeEventPlays,
+}
+
+impl CeFrame {
+    /// `object`'s `A out` to `D out` this frame; none for one it has not.
+    pub fn outputs_of(&self, object: u8) -> Option<[f32; 4]> {
+        self.objects.get(object as usize).map(|state| state.outputs)
+    }
+
+    /// `object`'s outputs and change colors this frame; for one it has not,
+    /// zero outputs and white change colors.
+    pub fn state_of(&self, object: u8) -> ([f32; 4], [[f32; 3]; 4]) {
+        let state = self.objects.get(usize::from(object));
+        (
+            state.map_or([0.0; 4], |state| state.outputs),
+            state.map_or([[1.0; 3]; 4], |state| state.change_colors),
+        )
+    }
+
+    /// `object`'s change colors this frame; none for one it has not.
+    pub fn change_colors_of(&self, object: u8) -> Option<[[f32; 3]; 4]> {
+        self.objects
+            .get(object as usize)
+            .map(|state| state.change_colors)
+    }
+}
