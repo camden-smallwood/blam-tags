@@ -328,7 +328,8 @@ impl Halo2Decorators {
     }
 }
 
-fn rgb_of_word(w: u32) -> [f32; 3] {
+/// `pixel32_to_real_rgb_color`.
+pub fn rgb_of_word(w: u32) -> [f32; 3] {
     [((w >> 16) & 0xFF) as f32 / 255.0, ((w >> 8) & 0xFF) as f32 / 255.0, (w & 0xFF) as f32 / 255.0]
 }
 
