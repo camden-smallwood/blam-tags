@@ -27,8 +27,10 @@
 //!   first, + the screen angle with `align rotation with screen center`);
 //!   the first reflection stretched by the flare's horizontal and vertical
 //!   scale; colour the source's with a tint factor 1 when the reflection's
-//!   tint and bounds are all zero, else its tint (times its animated colour)
-//!   with the tint's alpha as the factor.
+//!   tint alone is zero (its bounds are not tested), else its tint (times
+//!   its animated colour, its alpha times the bounds' animated alpha) with
+//!   the tint's alpha as the factor (`level_flare::reflection_color`,
+//!   `ida_q_halo1.md` §2).
 //! - **Sprite** (`rasterizer_dx9_widgets.c`, `sub_8620E0` type 5 and
 //!   `sub_862470`): its centre and radius projected to pixels, the corners
 //!   rotated in pixel space then stretched; `fx/widget_sprite.psh`

@@ -62,6 +62,9 @@ fn type_key(k: ObjectType) -> &'static str {
         ObjectType::ArgDevice => "arg devices",
         ObjectType::Dispenser => "dispensers",
         ObjectType::Spawner => "spawners",
+        ObjectType::Garbage => "garbage",
+        ObjectType::Projectile => "projectiles",
+        ObjectType::Placeholder => "placeholders",
     }
 }
 

@@ -51,22 +51,10 @@ pub struct Halo2EnvironmentObject {
 }
 
 /// An object group tag as an object type (`object_type_from_group_tag`
-/// M `0x8D92A0`).
+/// M `0x8D92A0`, Halo 2's table: garbage and projectiles too,
+/// `ida_q_halo2.md` §4).
 pub fn object_type_of_group(tag: u32) -> Option<ObjectType> {
-    Some(match &tag.to_be_bytes() {
-        b"bipd" => ObjectType::Biped,
-        b"vehi" => ObjectType::Vehicle,
-        b"weap" => ObjectType::Weapon,
-        b"eqip" => ObjectType::Equipment,
-        b"scen" => ObjectType::Scenery,
-        b"mach" => ObjectType::Machine,
-        b"ctrl" => ObjectType::Control,
-        b"lifi" => ObjectType::LightFixture,
-        b"ssce" => ObjectType::SoundScenery,
-        b"bloc" => ObjectType::Crate,
-        b"crea" => ObjectType::Creature,
-        _ => return None,
-    })
+    crate::objects::object_types::object_type_from_group_tag(blam_tags::game::GameId::Halo2, tag.to_be_bytes())
 }
 
 /// An sbsp's `environment objects` with their palette's definitions.
@@ -151,7 +139,7 @@ fn apply(m: &mut ScenarioModel, placement: usize, o: &Halo2EnvironmentObject) {
 pub fn scenario_structure_objects_sync_halo2(m: &mut ScenarioModel, bsp: BspIndex, objects: &[Halo2EnvironmentObject]) -> EnvironmentSync {
     let mut out = EnvironmentSync { bsp, ..EnvironmentSync::default() };
     let mut taken = vec![false; objects.len()];
-    for &t in ObjectType::creation_order(m.family) {
+    for t in ObjectType::creation_order(m.game) {
         // The sync.
         for i in 0..m.placements.len() {
             let p = &m.placements[i];
@@ -241,7 +229,8 @@ mod tests {
     fn group_tags_map_to_types() {
         assert_eq!(object_type_of_group(u32::from_be_bytes(*b"mach")), Some(ObjectType::Machine));
         assert_eq!(object_type_of_group(u32::from_be_bytes(*b"scen")), Some(ObjectType::Scenery));
-        assert_eq!(object_type_of_group(u32::from_be_bytes(*b"proj")), None);
+        assert_eq!(object_type_of_group(u32::from_be_bytes(*b"proj")), Some(ObjectType::Projectile), "Halo 2 has projectiles (M 0xEAB48C, ida_q_halo2.md section 4)");
+        assert_eq!(object_type_of_group(u32::from_be_bytes(*b"term")), None);
     }
 
     /// The angles read back through the placement matrix give the

@@ -211,6 +211,9 @@ pub fn object_type_option(kind: ObjectType) -> &'static str {
         ObjectType::ArgDevice => "arg_device",
         ObjectType::Dispenser => "dispenser",
         ObjectType::Spawner => "spawner",
+        ObjectType::Garbage => "garbage",
+        ObjectType::Projectile => "projectile",
+        ObjectType::Placeholder => "placeholder",
     }
 }
 

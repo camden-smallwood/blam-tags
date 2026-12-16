@@ -142,6 +142,8 @@ pub struct FlareSprite {
     /// Halo 2: how strongly the map's brightest parts run to white.
     pub highlight: Option<f32>,
     /// Halo 3: how the map's own color adds, and the power that takes it to.
+    /// Halo CE: the tint factor and 6 (`fx/widget_sprite.psh` `main_T0_P0`,
+    /// `rgb = t⁶ · factor + c · t`).
     pub tint: Option<[f32; 2]>,
     /// Halo 2: whether the world's depth hides it.
     pub depth_tested: bool,

@@ -15,8 +15,7 @@ use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_fields::has_flag_in_any;
 #[allow(unused_imports)]
 use crate::effects::lens_flares::FlareSprite;
-#[allow(unused_imports)]
-use crate::effects::lens_flares::OcclusionOffset;
+use crate::objects::lights_halo1::level_flare::{CeCoronaRotation, CeFlareReflection, CeFlareTag, CeOcclusionOffset, FlareCamera, corona_turn};
 #[allow(unused_imports)]
 use crate::bitmaps::bitmap_images::Image;
 #[allow(unused_imports)]
@@ -40,8 +39,6 @@ use blam_tags::math::real_math::lerp;
 #[allow(unused_imports)]
 use crate::objects::lights_halo1::light::*;
 #[allow(unused_imports)]
-use crate::objects::lights_halo1::flare::*;
-#[allow(unused_imports)]
 use crate::objects::lights_halo1::point::*;
 #[allow(unused_imports)]
 use crate::objects::lights_halo1::effect::*;
@@ -59,20 +56,20 @@ pub(crate) const VIEW: ViewFrame = ViewFrame {
     up: [0.0, 0.0, 1.0],
 };
 
-fn reflection(position: f32) -> CeReflection {
-    CeReflection {
+fn reflection(position: f32) -> CeFlareReflection {
+    CeFlareReflection {
         align_with_screen_center: false,
-        radius_not_scaled_by_distance: false,
-        radius_scaled_by_occlusion: false,
-        image: 0,
+        radius_by_depth: false,
+        radius_by_occlusion: false,
+        image: Some(0),
         position,
-        rotation: 0.0,
+        rotation_offset: 0.0,
         radius: [0.1, 0.5],
         brightness: [1.0, 1.0],
-        brightness_scaled_by: BrightnessScale::None,
-        tint: NO_COLOR,
-        lower: NO_COLOR,
-        upper: NO_COLOR,
+        brightness_scaled_by: 0,
+        tint: [0.0; 4],
+        lower: [0.0; 4],
+        upper: [0.0; 4],
         interpolation: RgbInterpolation::default(),
         animation_function: PeriodicFunction::One,
         animation_period: 0.0,
@@ -80,7 +77,7 @@ fn reflection(position: f32) -> CeReflection {
     }
 }
 
-fn light(reflections: Vec<CeReflection>) -> CeLight {
+fn light(reflections: Vec<CeFlareReflection>) -> CeLight {
     CeLight {
         object: 0,
         node: 0,
@@ -98,18 +95,22 @@ fn light(reflections: Vec<CeReflection>) -> CeLight {
         radius_bounds: [1.0, 1.0],
         cone: None,
         fixed: None,
-        flare: Some(Arc::new(CeFlare {
-            cones: [1.0, 1.0],
-            fade: [0.0, 0.0],
+        flare: Some(Arc::new(CeFlareTag {
+            path: String::new(),
+            cos_falloff: 1.0,
+            cos_cutoff: 1.0,
+            near_fade: 0.0,
+            far_fade: 0.0,
             corona_scale: [2.0, 1.0],
-            rotation_function: CoronaRotation::None,
+            rotation_function: CeCoronaRotation::None,
             rotation_scale: std::f32::consts::TAU,
             occlusion_radius: 0.1,
-            occlusion_offset: OcclusionOffset::TowardViewer,
+            occlusion_offset: CeOcclusionOffset::TowardViewer,
             reflections,
             images: Vec::new(),
             no_occlusion_test: false,
             first_person_only: false,
+            sun: false,
             scale_by_marker: false,
         })),
     }
@@ -255,9 +256,9 @@ fn the_occlusion_patch_sits_where_the_flare_says() {
             .unwrap()
             .center
     };
-    assert_eq!(patch(OcclusionOffset::TowardViewer), [1.0, -0.1, 0.0]);
-    assert!((patch(OcclusionOffset::MarkerForward)[1] + 0.141_421_4).abs() < 1e-6);
-    assert_eq!(patch(OcclusionOffset::None), [1.0, 0.0, 0.0]);
+    assert_eq!(patch(CeOcclusionOffset::TowardViewer), [1.0, -0.1, 0.0]);
+    assert!((patch(CeOcclusionOffset::MarkerForward)[1] + 0.141_421_4).abs() < 1e-6);
+    assert_eq!(patch(CeOcclusionOffset::None), [1.0, 0.0, 0.0]);
     // A dark light tests nothing.
     assert!(
         light(Vec::new())
@@ -270,15 +271,16 @@ fn the_occlusion_patch_sits_where_the_flare_says() {
 fn a_corona_turns_with_how_the_light_faces_the_view() {
     // Seen head on, the light points straight back at the viewer.
     let facing = [0.0, -1.0, 0.0];
-    assert_eq!(corona_rotation(CoronaRotation::None, facing, [0.0, 1.0, 0.0], &VIEW), 0.0);
-    assert_eq!(corona_rotation(CoronaRotation::RotationA, facing, [0.0, 1.0, 0.0], &VIEW), 0.0);
+    let camera = FlareCamera::of_frame(&VIEW);
+    assert_eq!(corona_turn(CeCoronaRotation::None, facing, [0.0, 1.0, 0.0], &camera), 0.0);
+    assert_eq!(corona_turn(CeCoronaRotation::RotationA, facing, [0.0, 1.0, 0.0], &camera), 0.0);
     // Turned a quarter away to the right, the share is a quarter turn.
-    let sideways = corona_rotation(CoronaRotation::RotationB, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &VIEW);
+    let sideways = corona_turn(CeCoronaRotation::RotationB, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &camera);
     assert!((sideways.abs() - 0.25).abs() < 1e-5, "{sideways}");
     // Only the first reflection, the corona, carries it.
     let mut turning = light(vec![reflection(0.0), reflection(0.0)]);
     let flare = Arc::make_mut(turning.flare.as_mut().unwrap());
-    flare.rotation_function = CoronaRotation::RotationB;
+    flare.rotation_function = CeCoronaRotation::RotationB;
     turning.forward = [1.0, 0.0, 0.0];
     let drawn = sprites(&turning, 1.0);
     assert!(drawn[0].rotation.abs() > 1.0);
@@ -293,7 +295,7 @@ fn no_source_reads_full() {
 }
 
 /// `light` with its flare changed by `change`.
-fn with_flare(change: impl FnOnce(&mut CeFlare)) -> CeLight {
+fn with_flare(change: impl FnOnce(&mut CeFlareTag)) -> CeLight {
     let mut light = light(vec![reflection(0.0), reflection(0.0)]);
     let mut flare = (**light.flare.as_ref().unwrap()).clone();
     change(&mut flare);
@@ -355,6 +357,34 @@ fn the_first_reflection_dims_the_rest() {
     let light = light(vec![first, reflection(0.0)]);
     let drawn = sprites(&light, 1.0);
     assert_eq!((drawn[0].alpha, drawn[1].alpha), (0.5, 0.5));
+}
+
+/// `rasterizer_lens_flares_draw` (MCC tag_test `0x839E40`, `ida_q_halo1.md`
+/// §2): a reflection takes the light's colour only when its tint alone is
+/// zero, so a zero tint with bounds set still takes the light's (the old
+/// three-field test gave black); a tinted one hands its tint and the tint's
+/// alpha on as the factor, not blended on the CPU; an animated one
+/// multiplies the tint by its bounds and its alpha by their alphas.
+#[test]
+fn a_reflection_takes_the_lights_colour_only_when_its_tint_is_zero() {
+    let mut bounded = reflection(0.0);
+    bounded.lower = [0.5, 0.5, 0.5, 1.0];
+    bounded.upper = [0.5, 0.5, 0.5, 1.0];
+    let drawn = sprites(&light(vec![bounded.clone()]), 1.0);
+    assert_eq!((drawn[0].color, drawn[0].tint), ([1.0, 0.5, 0.0], Some([1.0, CE_FLARE_TINT_POWER])));
+    let mut tinted = bounded;
+    tinted.tint = [0.2, 0.4, 0.6, 0.3];
+    let drawn = sprites(&light(vec![tinted.clone()]), 1.0);
+    assert_eq!((drawn[0].color, drawn[0].tint), ([0.2, 0.4, 0.6], Some([0.3, CE_FLARE_TINT_POWER])));
+    // Animated, the bounds equal so any `u` reads them: the tint times
+    // 0.5, the alpha times 0.5.
+    let mut animated = tinted;
+    animated.animation_function = PeriodicFunction::Cosine;
+    animated.animation_period = 1.0;
+    animated.lower = [0.5, 0.5, 0.5, 0.5];
+    animated.upper = [0.5, 0.5, 0.5, 0.5];
+    let drawn = sprites(&light(vec![animated]), 1.0);
+    assert!((drawn[0].color[0] - 0.1).abs() < 1e-6 && (drawn[0].alpha - 0.5).abs() < 1e-6, "{:?}", drawn[0]);
 }
 
 #[test]

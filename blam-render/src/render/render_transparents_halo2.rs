@@ -207,7 +207,7 @@ impl H2SpriteSimulations {
                 let Some(image) = uploadable(at.flare.images.get(sprite.image)) else { continue };
                 let probe = if aligned { self.flare_probes.get(at_sprite) } else { None };
                 let (factor, grows) = read_probe(sprite, probe);
-                let parts = QuadFlare { center: sprite.center, factor, grows, highlight: sprite.highlight, occlusion };
+                let parts = QuadFlare { center: sprite.center, factor, grows, highlight: sprite.highlight, sixth: None, occlusion };
                 quads.push(flare_quad(sprite, image, &view, parts));
             }
         }

@@ -863,8 +863,9 @@ pub const EXPOSURE_QUEUE: usize = 3;
 
 /// The game tick rate the adaptation's history counts in
 /// (`game_seconds_to_ticks_real`): Halo 3's 30 [inferred: MCC's game tick
-/// rate for Halo 3; a `auto-exposure delay` under two ticks searches one
-/// either way].
+/// rate for Halo 3, which is the run time's and not found in halo3.dll,
+/// `game_rules::game_tick_rate`; a `auto-exposure delay` under two ticks
+/// searches one either way].
 const EXPOSURE_TICK_RATE: f32 = 30.0;
 
 /// An auto level's exposure (`c_exposure`, its update

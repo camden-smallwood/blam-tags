@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 
 use blam_sim::effects::effect_scenery::{EffectScenery, SceneryObjects};
-use blam_sim::effects::effect_scenery::object_group_tag;
+use blam_sim::objects::object_types::object_group_tag;
 use blam_sim::game::game_time::STILL_TIME;
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render_methods::material_resolve::resolve::{DescriptionCaches, MaterialDescription, describe_material};
@@ -43,7 +43,7 @@ fn halo3_kit(path: &str) -> Option<(std::path::PathBuf, TagSource)> {
 
 /// The list entry of `path` (no extension) of `group` in the loose kit at `tags`.
 fn entry(tags: &std::path::Path, path: &str, group: &str) -> TagEntry {
-    let group_tag = object_group_tag(group).map_or(u32::from_be_bytes(*b"bipd"), u32::from_be_bytes);
+    let group_tag = object_group_tag(GameId::Halo3, group).map_or(u32::from_be_bytes(*b"bipd"), u32::from_be_bytes);
     let key = format!("{path}.{group}");
     TagEntry {
         display_path: key.clone(),
@@ -100,7 +100,7 @@ fn a_levels_placed_objects_load_and_decide_their_effects_without_a_renderer() {
     let (mut loaded, mut failed) = (0, Vec::new());
     for object in &level.objects {
         let Some(definition) = level.scenario.placements.get(object.placement as usize).and_then(|p| p.definition.as_ref()) else { continue };
-        let Some(group) = object_group_tag(&definition.group) else { continue };
+        let Some(group) = object_group_tag(GameId::Halo3, &definition.group) else { continue };
         if definition.path.is_empty() || !seen.insert((definition.path.to_ascii_lowercase(), definition.group.clone())) {
             continue;
         }

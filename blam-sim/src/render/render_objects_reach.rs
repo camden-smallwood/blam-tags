@@ -54,7 +54,29 @@ pub const REACH_OBJECT_FADE_MODIFIER: f32 = 3.0;
 /// 0 in the tags), alpha = `clamp((d − D) / w, 0, 1)` with `w = B − D` when
 /// below −1e-4, else −1e-4 (a cut at `D`); `d` the object's LOD distance,
 /// `max(0, |centre − eye| − radius)` times the collection's LOD
-/// (`sub_18024B2F4` → `sub_18014E9E0`), `sphere` the root object's.
+/// (`sub_18024B2F4` → `sub_18014E9E0`), `sphere` the root object's. This
+/// matches the game (`ida_q_reach.md` §4).
+///
+/// Not modelled (`sub_18024B84C`'s other outputs, `ida_q_reach.md` §4;
+/// their inputs are render-info bytes and a policy whose sources were not
+/// traced, so they stay out): with `ramp(d, D, a, b, g) = clamp((D·g − d) /
+/// (min(b, D·g·a) + 1e-4), 0, 1)` (`sub_18014EA48`) and the throttle's `g0`
+/// instance, `g1` object, `g2` detail fade modifiers and `g3` imposter
+/// cutoff offset —
+/// - the distance boost `d' = d · clamp(3·byte6/255, 1, 1.5)` under
+///   render-info byte 4 bit 5 (the model alpha above takes `d'`);
+/// - the imposter hand-over (`policy` not never): always, `imp = α·v22`;
+///   else `t = ramp(d', imposter render, 1, 1.5, g1)`, `imp = (1 − t)·α·v22`
+///   and the model alpha 0 when `t ≤ 0`, `v22 = min(1.25 − 1.25·byte8/255,
+///   1)`;
+/// - the instance groups' `min(α, ramp(d, instance disappear, 0.7, 4, g0))`;
+/// - the midrange and close detail `ramp(d', midrange|close, 0.5, 1, g2)·α`;
+/// - the shadow fade `clamp((S − d) / max(0.15·S, 1.5), 0, 1)` with `S =
+///   shadow fade · (0.3 under bit 5)`, 1 when `sub_1800D4F4C()` is nonzero,
+///   times `1 − clamp(5·byte8/255, 0, 1)`.
+///
+/// Reach has no discrete model LOD; `model_postprocess_lod` is a tag-build
+/// step not in haloreach.dll ([`reach_model_lod_postprocess`], X360 cite).
 pub fn reach_object_fade(begin: f32, disappear: f32, m: f32, sphere: &BoundingSphere) -> ObjectFade {
     let (b, d) = (begin * m, disappear * m);
     ObjectFade::Reach { center: sphere.center, radius: sphere.radius, begin: b.min(d - 0.000_1), disappear: d }

@@ -59,7 +59,16 @@ use crate::render::render_stages::TargetRef;
 use crate::render::{PassFilter, Select, StageDesc, StageKind, TargetDesc, TargetSet};
 
 /// The seven surfaces' divisors of the frame, in [`bloom_targets`] order:
-/// temp, small, small2, tiny, tiny2, mini, mini2.
+/// temp, small, small2, tiny, tiny2, mini, mini2. The game's
+/// (`g_surface_group_descriptions` MCC `0x1427831B0`, 103 entries of 88
+/// bytes: `accum_LDR_temp` 2, `aux_small`/`aux_small2` 4, `aux_tiny`/`tiny2`
+/// 16, `aux_mini`/`mini2` 64; `sub_140C53A50` sizes each `(int)floorf(side
+/// / div + 0.5)`; `ida_q_halo4.md` §3). None sets a fixed-size bit, so Halo
+/// 4 has no fixed high-resolution sizes as Reach does
+/// (`screen_postprocess_reach::bloom::bloom_surface_sizes`): the two are
+/// each their own game's, and stay apart. [`TargetDesc::divided`]'s `max(1)`
+/// is ours (the game has no clamp; it only matters below 32 pixels). The
+/// `0x20` four-specialization variants were not traced.
 pub const BLOOM_DIVISORS: [u32; 7] = [2, 4, 4, 16, 16, 64, 64];
 
 const TEMP: u32 = 0;

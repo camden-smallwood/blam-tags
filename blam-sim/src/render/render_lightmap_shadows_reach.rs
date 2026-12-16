@@ -3,7 +3,6 @@
 
 use blam_tags::TagFile;
 
-use crate::objects::object_placement::ObjectType;
 use crate::render::render_objects_static_lighting::LightmapShadowMode;
 use crate::render::render_objects_static_lighting_reach::reach_casts_lightmap_shadow;
 use crate::tag_files::tag_fields::has_flag;
@@ -39,7 +38,7 @@ pub struct ReachShadowCaster {
 /// ([`reach_casts_lightmap_shadow`]), with its model's biases.
 pub fn reach_shadow_caster(object: &TagFile, model: &TagFile) -> Option<ReachShadowCaster> {
     let holder = object_block(object, "lightmap shadow mode")?;
-    let kind = ObjectType::from_group_tag(object.group().tag.to_be_bytes())?;
+    let kind = crate::objects::object_types::object_type_from_group_tag(blam_tags::game::GameId::HaloReach, object.group().tag.to_be_bytes())?;
     let mode = LightmapShadowMode::read(&holder);
     reach_casts_lightmap_shadow(kind, mode, has_flag(holder, "flags", "does not cast shadow")).then_some(())?;
     // `render_third_person_shadows`: the model's own pair as

@@ -4,6 +4,7 @@
 //! `rasterizer_globals`' explicit shader 187 `gobo_specular` (artistic) or
 //! 204 `pointphysicallycorrect`, added into the light.
 
+use crate::game::game_rules::{game_tick_rate, halo4_engine_game};
 use crate::game::game_time::TICKS_PER_SECOND;
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -180,6 +181,12 @@ pub struct H4Light {
     /// for weapon`.
     pub lone_weapon: bool,
     pub tag: Arc<H4LightTag>,
+    /// The game's ticks a second, which the light's age counts its creation
+    /// tick in: [`game_tick_rate`](crate::game::game_rules::game_tick_rate)
+    /// where the binary proves it (Halo 4 MCC, 60), else the authored 30
+    /// ([`TICKS_PER_SECOND`](crate::game::game_time::TICKS_PER_SECOND)),
+    /// which Halo 2 Anniversary multiplayer keeps, unverified.
+    pub tick_rate: f32,
 }
 
 /// A `cheap_light` at a marker (`render_object_attachments`' `gldf`).
@@ -374,8 +381,11 @@ impl H4Light {
         }
         // `light_update_state` (X360 0x84AC6788): the intensity on the
         // light's age in seconds, from game ticks less its creation tick,
-        // through `EvaluateFunction` when it names a driver.
-        let age = (time * TICKS_PER_SECOND - ATTACHED_CREATION_TICK) / TICKS_PER_SECOND;
+        // through `EvaluateFunction` when it names a driver. Halo 4 MCC's
+        // ticks are 60 a second (`ida_q_halo4.md` §2), so the creation tick
+        // −1 is a 60th of a second back, not the X360's 30th; Halo 2
+        // Anniversary multiplayer keeps 30, its binary not read.
+        let age = (time * self.tick_rate - ATTACHED_CREATION_TICK) / self.tick_rate;
         let named = !tag.intensity.input.is_empty() || !tag.intensity.range.is_empty();
         // `light_update_state` hands `EvaluateIntensity` the light's age, and
         // `GetFunctionInput` (X360 0x84BCA380) reads an unnamed input as the
@@ -678,6 +688,7 @@ pub fn read_h4_lights(
     frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
     lone_weapon: bool,
 ) -> (Vec<H4Light>, Vec<H4CheapLight>) {
+    let tick_rate = game_tick_rate(halo4_engine_game(reader.game())).unwrap_or(TICKS_PER_SECOND);
     read_attached_lights(
         object,
         markers,
@@ -699,6 +710,7 @@ pub fn read_h4_lights(
                     change_color: attachment.change_color,
                     lone_weapon,
                     tag: Arc::clone(tag),
+                    tick_rate,
                 }
             },
             place_cheap: |attachment: &ObjectAttachment, placement: Placement, read: &H4CheapLight| {
@@ -760,7 +772,7 @@ attached!(H4Light, H4CheapLight);
 // next/games/halo4/{attached_lights, lights} (engine halves).
 
 use crate::devices::devices::{DeviceAnimation, DeviceFunctions};
-use crate::effects::effect_scenery::object_group_tag;
+use crate::objects::object_types::object_group_tag;
 use crate::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::objects::object_lights_reach::{AttachedLightCounts, attachment_markers, world_frame};
 use crate::objects::object_placement::{LevelObjects, ObjectType};
@@ -870,7 +882,7 @@ pub fn h4_attached_lights(
     let mut turning_out = Vec::new();
     for (index, object) in objects.objects.iter().enumerate() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(&definition.tag.group) else { continue };
+        let Some(group) = object_group_tag(blam_tags::game::GameId::Halo4, &definition.tag.group) else { continue };
         let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
         counts.objects += 1;
         let markers = attachment_markers(objects, index, &tag);
@@ -1027,7 +1039,7 @@ pub fn effect_hosts(
     use crate::objects::object_lights_reach::effect_markers;
     for index in 0..objects.objects.len() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(&definition.tag.group) else { continue };
+        let Some(group) = object_group_tag(blam_tags::game::GameId::Halo4, &definition.tag.group) else { continue };
         let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
         let markers = effect_markers(objects, index, &tag, reader);
         let scale_of = |name: &str| {

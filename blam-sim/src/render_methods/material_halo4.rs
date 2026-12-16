@@ -171,7 +171,7 @@ pub struct H4MaterialDescription {
     pub after_lighting: bool,
     /// The scene blend: the baked mode's ([`h4_blend`]), but opaque for a
     /// hologram (below).
-    pub blend: Gen3Blend,
+    pub blend: AlphaBlendMode,
 }
 
 impl H4MaterialDescription {
@@ -199,7 +199,7 @@ impl H4MaterialDescription {
         // forced opaque here because passes 0, 2 and 3 set their own states; the
         // baked mode stays on the submit for passes 2 and 3.
         let blend = if hologram || blended_hologram {
-            Gen3Blend::Opaque
+            AlphaBlendMode::Opaque
         } else {
             h4_blend(baked.alpha_blend_mode)
         };

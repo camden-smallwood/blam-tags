@@ -5,22 +5,11 @@
 //! [`object_placement`](crate::objects::object_placement).
 
 /// A Halo 2 object definition group's tag (the definitions' group names
-/// the scenario's palettes reference).
+/// the scenario's palettes reference): Halo 2's `object_type_definitions`
+/// (M `0xEAB48C`, [`object_types`](crate::objects::object_types)), which
+/// has sound scenery and projectiles.
 pub fn object_group_tag(group: &str) -> Option<[u8; 4]> {
-    Some(match group {
-        "biped" => *b"bipd",
-        "vehicle" => *b"vehi",
-        "weapon" => *b"weap",
-        "equipment" => *b"eqip",
-        "scenery" => *b"scen",
-        "crate" => *b"bloc",
-        "creature" => *b"crea",
-        "device_machine" => *b"mach",
-        "device_control" => *b"ctrl",
-        "device_light_fixture" => *b"lifi",
-        "garbage" => *b"garb",
-        _ => return None,
-    })
+    crate::objects::object_types::object_group_tag(blam_tags::game::GameId::Halo2, group)
 }
 
 /// A placement's transform: forward, left and up from its yaw, pitch and

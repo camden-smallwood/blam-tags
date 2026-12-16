@@ -672,27 +672,10 @@ pub struct H4ObjectToImpose {
     pub light: u32,
 }
 
-/// The four-character group of an object definition's group name.
-pub fn object_group_tag(group: &str) -> Option<[u8; 4]> {
-    Some(*match group {
-        "scenery" => b"scen",
-        "biped" => b"bipd",
-        "vehicle" => b"vehi",
-        "weapon" => b"weap",
-        "equipment" => b"eqip",
-        "crate" => b"bloc",
-        "device_machine" => b"mach",
-        "device_control" => b"ctrl",
-        "device_terminal" => b"term",
-        "device_dispenser" => b"dspn",
-        "sound_scenery" => b"ssce",
-        "effect_scenery" => b"efsc",
-        "creature" => b"crea",
-        "giant" => b"gint",
-        "projectile" => b"proj",
-        "spawner" => b"spnr",
-        _ => return None,
-    })
+/// The four-character group of a Halo 4 object definition's group name
+/// (Halo 4's `object_type_definitions`, `blam_sim::objects::object_types`).
+fn object_group_tag(group: &str) -> Option<[u8; 4]> {
+    blam_sim::objects::object_types::object_group_tag(blam_tags::game::GameId::Halo4, group)
 }
 
 type MadePass = Result<(PassRef, Arc<WgpuInterface>, Arc<[ShaderStage]>), String>;

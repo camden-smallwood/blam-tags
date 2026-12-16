@@ -1039,7 +1039,7 @@ fn light_placement(
             }
         }
     }
-    let n = normalize3d(normal).0;
+    let n = blam_tags::math::real_math::unit_unless_under_1e_4(normal);
     let light = [0, 1, 2].map(|c| {
         let v = sh9_evaluate(n, &sh[c]) / total;
         if v > 0.0 { v } else { 0.0 }

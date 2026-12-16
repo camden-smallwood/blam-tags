@@ -1982,13 +1982,10 @@ mod tests {
             ids.sort();
             ids.dedup();
             assert_eq!(ids.len(), n, "{}: an id has two rows", game.as_str());
-            // Every object type the engine creates has its row (Halo 3 shares
-            // ODST's creation table, whose arg devices it has no block for).
-            let family = game.family().expect("a level family");
-            for &kind in ObjectType::creation_order(family) {
-                if game == GameId::Halo3 && kind == ObjectType::ArgDevice {
-                    continue;
-                }
+            // Every object type the engine creates has its row (each game's
+            // own creation table: Halo 3's has no arg device,
+            // ida_q_halo3_odst.md).
+            for kind in ObjectType::creation_order(game) {
                 assert!(row(game, SubjectBlockId::Object(kind)).is_some(), "{}: no row for {kind:?}", game.as_str());
             }
         }

@@ -579,12 +579,18 @@ impl ShadowType {
     }
 }
 
-/// `RenderObjectGetShadowTypeFromObjectDefinition` (X360 `0x83ABF928`, MCC
-/// `0x1408A64A0`) with no cinematic and no object flags: by object type,
+/// `RenderObjectGetShadowTypeFromObjectDefinition` (X360 `0x83ABF928`; MCC
+/// sapien `0x140BD48B0`, its object-index twin `0x140BD4780`; the older
+/// `0x1408A64A0` cite does not resolve in sapien and is likely tag_test's)
+/// with no cinematic and no object flags, which matches the game case by
+/// case (`ida_q_halo4.md` §1): by object type,
 /// `default` gives bipeds and vehicles both shadows, weapons and crates the
 /// blob, machines the dynamic one; `always` and `blur` both shadows for
-/// every type but equipment, projectiles (no placed type) and sound
-/// scenery; `never` and `does not cast shadow` none. No mode gives type 3.
+/// every type but equipment, projectiles and sound scenery (the type
+/// bits 3, 5 and 10, `ida_q_halo4.md` §1); `never` and `does not cast shadow` none. No mode gives type 3.
+/// Not modelled: the object data flag 14 (`0x4000`), which also gives
+/// none, and the cinematic override (under a cinematic, object flag 19
+/// gives 2, or 1 when `CinematicGetDisableLightmapShadows`).
 /// Halo 3's rule is [`casts_lightmap_shadow`](crate::render::render_objects_static_lighting::casts_lightmap_shadow).
 pub fn halo4_shadow_type(kind: ObjectType, mode: LightmapShadowMode, does_not_cast_shadow: bool) -> ShadowType {
     if does_not_cast_shadow {
@@ -597,7 +603,7 @@ pub fn halo4_shadow_type(kind: ObjectType, mode: LightmapShadowMode, does_not_ca
             ObjectType::Machine => ShadowType::Dynamic,
             _ => ShadowType::None,
         },
-        LightmapShadowMode::Always | LightmapShadowMode::Blur if !matches!(kind, ObjectType::Equipment | ObjectType::SoundScenery) => ShadowType::DynamicAndLightmap,
+        LightmapShadowMode::Always | LightmapShadowMode::Blur if !matches!(kind, ObjectType::Equipment | ObjectType::Projectile | ObjectType::SoundScenery) => ShadowType::DynamicAndLightmap,
         _ => ShadowType::None,
     }
 }

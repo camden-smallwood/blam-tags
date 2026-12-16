@@ -5,7 +5,6 @@
 
 use blam_tags::TagFile;
 
-use crate::objects::object_placement::ObjectType;
 use crate::render::render_objects_static_lighting::LightmapShadowMode;
 use crate::render::render_objects_static_lighting_halo4::{ShadowType, halo4_shadow_type};
 use crate::tag_files::tag_fields::has_flag;
@@ -37,7 +36,7 @@ pub const FADE: [f32; 2] = [2.0, -0.5];
 pub const DIRECT_FLOOR: f32 = 0.3;
 
 /// `RenderObjectGetShadowTypeFromObjectDefinition` (X360 0x83ABF928, MCC
-/// 0x1408A64A0) for the third-person path: a lightmap shadow (types 2, 3, 4).
+/// sapien 0x140BD48B0; [`halo4_shadow_type`]) for the third-person path: a lightmap shadow (types 2, 3, 4).
 /// `blob` is type 4, the game's blob shadow (`render_object_has_blob_shadow`):
 /// its own resolution-throttled pass (`render_third_person_shadows`
 /// 0x83A98D18, `compute_object_shadow_resolution`) and the apply without its
@@ -49,7 +48,7 @@ pub struct H4ShadowCaster {
 
 pub fn h4_shadow_caster(object: &TagFile) -> Option<H4ShadowCaster> {
     let holder = object_block(object, "lightmap shadow mode")?;
-    let kind = ObjectType::from_group_tag(object.group().tag.to_be_bytes()).map_or(ShadowType::None, |kind| {
+    let kind = crate::objects::object_types::object_type_from_group_tag(blam_tags::game::GameId::Halo4, object.group().tag.to_be_bytes()).map_or(ShadowType::None, |kind| {
         halo4_shadow_type(kind, LightmapShadowMode::read(&holder), has_flag(holder, "flags", "does not cast shadow"))
     });
     kind.has_lightmap().then_some(H4ShadowCaster {

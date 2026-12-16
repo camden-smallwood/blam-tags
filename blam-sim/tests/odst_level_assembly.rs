@@ -231,7 +231,7 @@ fn sc100_assembles() {
         vm.tag.path,
         vm.from_scenario,
         vm.camera_fx_overlay.as_ref().map(|o| (o.tag.path.as_str(), &o.filled)),
-        vm.settings.mask_bitmap.as_ref().map(|r| r.path.as_str()),
+        vm.settings.mask_bitmap.as_deref(),
         vm.settings.classes.iter().map(|c| c.alpha).collect::<Vec<_>>(),
         a.assembly.steps
     );

@@ -12,8 +12,9 @@
 //!   in the view's plane about its centre, each brought to the centre's clip
 //!   `w` and depth (`corner_scale`: a corner's `w` held at
 //!   [`PERSPECTIVE_NEAR_FRACTION`] at least).
-//! - **Fragment** (`flare.frag`): colour times map (`u_highlight < 0`), or
-//!   Halo 2's highlight branch (`sub_92E4A0`'s pixel shader): `rgb = (1 − c) ·
+//! - **Fragment** (`flare.frag`): colour times map (`u_highlight < 0`),
+//!   Halo CE's `fx/widget_sprite.psh` `main_T0_P0` (`rgb = t⁶ · tint + c ·
+//!   t`, `a = c.a · t.a`, [`QuadFlare::sixth`]), or Halo 2's highlight branch (`sub_92E4A0`'s pixel shader): `rgb = (1 − c) ·
 //!   h · t⁶ + t · c`, `a = c.a`. Neither game's quads take the tint, disc or
 //!   depth fade branches.
 //! - **State.** A plain quad blends as `gen3_set_blend` sets it (the alpha
@@ -161,6 +162,11 @@ pub struct QuadFlare {
     pub grows: bool,
     /// Halo 2's highlight (`1 − modulation`); none draws colour times map.
     pub highlight: Option<f32>,
+    /// Halo CE's tint factor: `fx/widget_sprite.psh` `main_T0_P0` (the
+    /// level's flares draw it too, `render_lens_flares_halo1`), `rgb = t⁶ ·
+    /// factor + c · t`, `a = c.a · t.a`. Rides in the outer patch corner's
+    /// `w` (below 0: none).
+    pub sixth: Option<f32>,
     /// The outer patch and the inner one chained under it; none for a flare
     /// that takes no test (both shares 1).
     pub occlusion: Option<(QuadPatch, Option<QuadPatch>)>,
@@ -227,7 +233,8 @@ pub fn quad_records(quad: &QuadSprite, out: &mut Vec<f32>) {
         Some(patch) => ([patch.center[0], patch.center[1], patch.center[2], 1.0], [patch.corner[0], patch.corner[1], patch.corner[2], 0.0]),
         None => ([0.0; 4], [0.0; 4]),
     };
-    let (outer_center, outer_corner) = patch(outer);
+    let (outer_center, mut outer_corner) = patch(outer);
+    outer_corner[3] = quad.flare.as_ref().and_then(|flare| flare.sixth).unwrap_or(-1.0);
     let (inner_center, inner_corner) = patch(inner);
     for corner in STRIP_TRIANGLES {
         let [x, y, z, u, v] = quad.corners[corner];
@@ -342,6 +349,7 @@ struct Record {{
     center: vec4<f32>,
     // w: 1 when the patch is tested.
     outer: vec4<f32>,
+    // w: Halo CE's tint factor (below 0: none).
     outer_corner: vec4<f32>,
     inner: vec4<f32>,
     inner_corner: vec4<f32>,
@@ -356,6 +364,7 @@ struct VsOut {{
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) highlight: f32,
+    @location(3) @interpolate(flat) sixth: f32,
 }};
 
 fn buffer_depth(clip: vec4<f32>) -> f32 {{
@@ -412,6 +421,7 @@ fn vs_quad(@location(0) unused: f32, @builtin(vertex_index) index: u32) -> VsOut
     out.uv = vec2<f32>(0.0);
     out.color = vec4<f32>(0.0);
     out.highlight = -1.0;
+    out.sixth = -1.0;
     if (index >= arrayLength(&records)) {{
         return out;
     }}
@@ -460,14 +470,20 @@ fn vs_quad(@location(0) unused: f32, @builtin(vertex_index) index: u32) -> VsOut
     out.uv = r.uv.xy;
     out.color = color;
     out.highlight = r.uv.z;
+    out.sixth = r.outer_corner.w;
     return out;
 }}
 
-// `flare.frag`: colour times map, or Halo 2's highlight.
+// `flare.frag`: colour times map, Halo CE's `main_T0_P0`, or Halo 2's
+// highlight.
 @fragment
 fn fs_quad(i: VsOut) -> @location(0) vec4<f32> {{
     let t = textureSample(map, map_sampler, i.uv);
     let c = i.color;
+    if (i.sixth >= 0.0) {{
+        let t2 = t.rgb * t.rgb;
+        return vec4<f32>(t2 * t2 * t2 * i.sixth + c.rgb * t.rgb, c.a * t.a);
+    }}
     if (i.highlight < 0.0) {{
         return vec4<f32>(c.rgb * t.rgb, c.a * t.a);
     }}
@@ -718,7 +734,7 @@ mod tests {
     fn records_carry_the_flare_and_its_patches() {
         let view = looking_along_y();
         let patch = QuadPatch { center: [0.0, 9.0, 0.0], corner: [0.5, 9.0, 0.5] };
-        let flare = QuadFlare { center: [0.0; 3], factor: OcclusionFactor::Outer, grows: true, highlight: None, occlusion: Some((patch, None)) };
+        let flare = QuadFlare { center: [0.0; 3], factor: OcclusionFactor::Outer, grows: true, highlight: None, sixth: None, occlusion: Some((patch, None)) };
         let quad = flare_quad(&sprite(0.0), image(), &view, flare);
         assert_eq!(quad.look, QuadLook::Flare { depth_tested: true });
         let mut out = Vec::new();
@@ -729,6 +745,7 @@ mod tests {
         assert_eq!(&first[8..12], &[1.0, 0.5, 0.25, 0.75]);
         assert_eq!(&first[12..16], &[0.0, 10.0, 0.0, 1.0], "the sprite's centre, growing");
         assert_eq!(&first[16..20], &[0.0, 9.0, 0.0, 1.0], "the outer patch, tested");
+        assert_eq!(first[23], -1.0, "no Halo CE tint factor");
         assert_eq!(first[27], 0.0, "no inner patch");
         let xs: Vec<f32> = out.chunks(RECORD_FLOATS).map(|record| record[0]).collect();
         assert_eq!(xs, [-2.0, 2.0, -2.0, -2.0, 2.0, 2.0], "the strip's two triangles");

@@ -313,7 +313,7 @@ fn copy_objects(m: &mut ScenarioModel, root: &TagStruct<'_>, bsp: BspIndex, sour
 /// placement of a later type in creation order); returns its index, with
 /// every later index in the object names moved up by one.
 fn insert_placement(m: &mut ScenarioModel, p: Placement) -> usize {
-    let order = ObjectType::creation_order(m.family);
+    let order = ObjectType::creation_order(m.game);
     let rank = |k: ObjectType| order.iter().position(|&o| o == k).unwrap_or(order.len());
     let mine = rank(p.kind);
     let at = m.placements.iter().position(|q| rank(q.kind) > mine).unwrap_or(m.placements.len());
