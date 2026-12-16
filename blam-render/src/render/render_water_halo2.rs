@@ -650,7 +650,11 @@ fn translated_layer_passes(
     for pass in passes.iter().take(limit.unwrap_or(usize::MAX)) {
         let file = kit.join("rasterizer").join("pixel_shaders_dx9").join(pass.pixel_shader_file());
         let psh = String::from_utf8_lossy(&std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?).into_owned();
-        let source = decorator_vertex_source(reader, &pass.vertex_shader, slot)?;
+        let path = &pass.vertex_shader;
+        let source = reader
+            .load(path, "vertex_shader", *b"vrtx")
+            .map_err(|error| format!("{path}: {error}"))
+            .and_then(|tag| decorator_vertex_source(&tag, path, slot.classification(), &slot))?;
         let stage = Dx9VertexStage::from_path(&pass.vertex_shader).unwrap_or(Dx9VertexStage::Default);
         let drawn = prepare_draw_pass(
             pass,
