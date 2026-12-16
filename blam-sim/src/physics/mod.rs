@@ -13,4 +13,5 @@ pub mod havok_environment_halo4;
 pub mod havok_tagfile;
 pub mod water_physics;
 pub mod water_physics_reach;
+pub mod water_physics_h2a;
 pub mod point_physics;
