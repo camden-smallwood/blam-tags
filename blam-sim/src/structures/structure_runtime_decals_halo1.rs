@@ -875,6 +875,11 @@ fn decal_new_along(
     let mut out = Vec::new();
     let mut inherited: Option<Inherited> = None;
     let mut definition = first;
+    // `decal_new_from_collision`'s stack colour (`var_6164`), which a hue of
+    // exactly 1 leaves holding the chain's previous decal's colour
+    // (`ida_q2_ce_hsv.md`, tag_test `0x522B38`); undefined before the first,
+    // black here.
+    let mut color = [0.0; 3];
     for _ in 0..16 {
         let (basis, sequence, radius) = match inherited {
             Some(i) => (i.basis, i.sequence, i.radius),
@@ -1011,9 +1016,8 @@ fn decal_new_along(
         let i_t = rng.real(definition.intensity.0, definition.intensity.1);
         let c_t = rng.real(0.0, 1.0);
         let flags = RgbInterpolation { hsv: definition.interpolate_in_hsv, long_way: definition.more_colors };
-        // A hue of exactly 1 writes nothing in the game (ida_q_halo1.md §1);
-        // the buffer's prior value is not traced, `color_lower` stands in.
-        let rgb = rgb_colors_interpolate_halo1(flags, definition.color_lower, definition.color_upper, c_t, definition.color_lower);
+        rgb_colors_interpolate_halo1(flags, definition.color_lower, definition.color_upper, c_t, &mut color);
+        let rgb = color;
         let a = ((i_t * 255.0) as i32 & 0xFF) as u32;
         let alpha = !((255 * a + 127) >> 8) as u8;
         let byte = |v: f32| ((v * 255.0) as i32 & 0xFF) as u8;
@@ -1468,11 +1472,16 @@ mod tests {
     #[test]
     fn colours_interpolate_in_rgb_and_hsv() {
         let flags = |hsv, long_way| RgbInterpolation { hsv, long_way };
-        assert_eq!(rgb_colors_interpolate_halo1(flags(false, false), [0.0; 3], [1.0; 3], 0.5, [0.0; 3]), [0.5; 3]);
+        let blend = |flags, lower, upper| {
+            let mut out = [0.0; 3];
+            rgb_colors_interpolate_halo1(flags, lower, upper, 0.5, &mut out);
+            out
+        };
+        assert_eq!(blend(flags(false, false), [0.0; 3], [1.0; 3]), [0.5; 3]);
         // Red to blue the short way round passes magenta, not green.
-        let mid = rgb_colors_interpolate_halo1(flags(true, false), [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5, [0.0; 3]);
+        let mid = blend(flags(true, false), [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         assert!(mid[1] < 0.01 && mid[0] > 0.9 && mid[2] > 0.9, "{mid:?}");
-        let long = rgb_colors_interpolate_halo1(flags(true, true), [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5, [0.0; 3]);
+        let long = blend(flags(true, true), [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         assert!(long[1] > 0.9, "{long:?}");
     }
 }

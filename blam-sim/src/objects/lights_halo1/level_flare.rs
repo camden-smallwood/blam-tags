@@ -295,11 +295,13 @@ pub fn corona_turn(function: CeCoronaRotation, forward: [f32; 3], to_flare: [f32
 /// reflection (an `animation function` other than `one`/`zero`) multiplies
 /// the tint by `rgb_colors_interpolate(lower, upper, u)` and its alpha by
 /// `lerp(lower.a, upper.a, u)`, `u` the function at `(phase + time) /
-/// period`. The game asserts the period is not 0; a period of 0 here
+/// period`, into `animated`, the draw's stack colour (`var_74`), which a hue
+/// of exactly 1 leaves holding the previous animated reflection's colour
+/// (`ida_q2_ce_hsv.md`, tag_test `0x83A4E0`). The game asserts the period is not 0; a period of 0 here
 /// leaves the reflection unanimated (unverified what tool's postprocess
 /// does with one). The colour and factor are clamped to `[0, 1]`, as the
 /// draw packs them.
-pub fn reflection_color(reflection: &CeFlareReflection, source: [f32; 3], time: f32) -> ([f32; 3], f32, f32) {
+pub fn reflection_color(reflection: &CeFlareReflection, source: [f32; 3], time: f32, animated: &mut [f32; 3]) -> ([f32; 3], f32, f32) {
     if reflection.tint == [0.0; 4] {
         return (source.map(|c| c.clamp(0.0, 1.0)), 1.0, 1.0);
     }
@@ -309,9 +311,8 @@ pub fn reflection_color(reflection: &CeFlareReflection, source: [f32; 3], time: 
     if !reflection.animation_function.is_constant() && reflection.animation_period != 0.0 {
         let u = periodic_evaluate(reflection.animation_function, (reflection.animation_phase + time) / reflection.animation_period);
         let lower = [reflection.lower[0], reflection.lower[1], reflection.lower[2]];
-        // At a hue of exactly 1 the game writes nothing (ida_q_halo1.md §1);
-        // its buffer's prior value is not traced, so `lower` stands in.
-        let rgb = rgb_colors_interpolate_halo1(reflection.interpolation, lower, [reflection.upper[0], reflection.upper[1], reflection.upper[2]], u, lower);
+        rgb_colors_interpolate_halo1(reflection.interpolation, lower, [reflection.upper[0], reflection.upper[1], reflection.upper[2]], u, animated);
+        let rgb = *animated;
         dimmed = lerp(reflection.lower[3], reflection.upper[3], u);
         color = std::array::from_fn(|c| color[c] * rgb[c]);
     }
@@ -390,6 +391,9 @@ pub fn ce_flare_sprites(tag: &CeFlareTag, source: &FlareSource, view: &View, tim
     let [w, h] = view.size.map(|side| side.max(1) as f32);
     let mut running = base;
     let mut sprites = Vec::new();
+    // The draw's stack colour the animated reflections interpolate into
+    // ([`reflection_color`]): undefined before the first, black here.
+    let mut animated = [0.0; 3];
     for (k, reflection) in tag.reflections.iter().enumerate() {
         let scale = scales[reflection.brightness_scaled_by.min(3)];
         let mut alpha = lerp(reflection.brightness[0], reflection.brightness[1], source.value) * scale * running;
@@ -412,7 +416,7 @@ pub fn ce_flare_sprites(tag: &CeFlareTag, source: &FlareSource, view: &View, tim
         if reflection.radius_by_depth {
             radius *= depth;
         }
-        let (color, tint, dimmed) = reflection_color(reflection, [source.color[0], source.color[1], source.color[2]], time);
+        let (color, tint, dimmed) = reflection_color(reflection, [source.color[0], source.color[1], source.color[2]], time, &mut animated);
         alpha *= dimmed;
         let at: [f32; 3] = std::array::from_fn(|c| position[c] + mirror[c] * reflection.position);
         let Some((center, clip_w)) = to_pixels(view, at) else { continue };
@@ -539,6 +543,7 @@ pub fn ce_object_light_flares(
                     functions: functions.cloned(),
                     fixed: None,
                     live: None,
+                    held: crate::objects::lights_halo1::HeldLightColor::default(),
                 },
                 // A placed object has no scale of its own in Halo CE: the
                 // marker's world scale is its own.
@@ -627,6 +632,7 @@ mod tests {
                 functions: None,
                 fixed: None,
                 live: None,
+                held: crate::objects::lights_halo1::HeldLightColor::default(),
             },
             marker_scale,
         }

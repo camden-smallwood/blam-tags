@@ -12,6 +12,7 @@ use blam_tags::math::real_math::unit_or_unchanged;
 use blam_tags::math::matrix_math::{transform_point, transform_vector};
 use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use crate::math::periodic_functions_halo1::periodic_evaluate;
+use crate::objects::lights_halo1::HeldLightColor;
 use crate::objects::lights_halo1::light::light_color;
 use crate::objects::object_attachments_halo1::{Halo1Attachment, halo1_gel_basis};
 use crate::objects::object_functions::object_functions_halo1::CeObjectFunctionState;
@@ -115,6 +116,8 @@ pub struct CeDynamicLight {
     /// An effect's light on the level clock: the value the light at its
     /// place has now, none while there is none (it then lights nothing).
     pub live: Option<Arc<CeLiveLight>>,
+    /// Its colour from frame to frame, as its datum keeps it.
+    pub held: HeldLightColor,
 }
 
 /// An effect light's place on the level clock (CE-FX-AUDIT): what the
@@ -157,14 +160,18 @@ impl CeDynamicLight {
         if !self.present() {
             return [0.0; 3];
         }
-        if self.fixed.is_some() || self.live.is_some() {
-            let rgb = |c: [f32; 4]| [c[1], c[2], c[3]];
-            // A hue of exactly 1 keeps the light's colour (ida_q_halo1.md
-            // §1); `lower` stands in for it, as in `light_color`.
-            return rgb_colors_interpolate_halo1(self.look.interpolation, rgb(d.color_lower), rgb(d.color_upper), self.value(time), rgb(d.color_lower));
-        }
         let change = self.change_color.map_or([1.0; 3], |k| self.change_colors[usize::from(k)]);
-        light_color(self.look.interpolation, rgba(d.color_lower), rgba(d.color_upper), change, self.value(time))
+        let value = self.value(time);
+        self.held.frame([value, change[0], change[1], change[2]], |mut held| {
+            if self.fixed.is_some() || self.live.is_some() {
+                let rgb = |c: [f32; 4]| [c[1], c[2], c[3]];
+                // `light_new_unattached`'s: into the light's colour, kept at a
+                // hue of exactly 1 ([`HeldLightColor`]).
+                rgb_colors_interpolate_halo1(self.look.interpolation, rgb(d.color_lower), rgb(d.color_upper), value, &mut held);
+                return held;
+            }
+            light_color(self.look.interpolation, rgba(d.color_lower), rgba(d.color_upper), change, value, held)
+        })
     }
 
     /// `radius × lerp(radius modifier)`.
@@ -240,6 +247,7 @@ pub fn ce_object_lights(
             functions: functions.cloned(),
             fixed: None,
             live: None,
+            held: crate::objects::lights_halo1::HeldLightColor::default(),
         });
     }
     out
@@ -333,6 +341,7 @@ mod tests {
             up: [0.0, 0.0, 1.0],
             fixed: None,
             live: None,
+            held: crate::objects::lights_halo1::HeldLightColor::default(),
             primary: None,
             change_color: None,
             change_colors: [[1.0; 3]; 4],
@@ -345,8 +354,8 @@ mod tests {
     #[test]
     fn light_colours_follow_the_bounds_alphas() {
         let flat = RgbInterpolation { hsv: false, long_way: false };
-        assert_eq!(light_color(flat, [1.0, 0.5, 0.0, 0.0], [1.0, 0.5, 0.0, 0.0], [0.5, 1.0, 1.0], 0.5), [0.5, 0.5, 0.0]);
-        assert_eq!(light_color(flat, [1.0, 0.5, 0.0, 1.0], [1.0, 0.5, 0.0, 1.0], [0.5, 1.0, 1.0], 0.5), [1.0, 0.5, 0.0]);
+        assert_eq!(light_color(flat, [1.0, 0.5, 0.0, 0.0], [1.0, 0.5, 0.0, 0.0], [0.5, 1.0, 1.0], 0.5, [0.0; 3]), [0.5, 0.5, 0.0]);
+        assert_eq!(light_color(flat, [1.0, 0.5, 0.0, 1.0], [1.0, 0.5, 0.0, 1.0], [0.5, 1.0, 1.0], 0.5, [0.0; 3]), [1.0, 0.5, 0.0]);
     }
 
     /// An object takes two lights that reach it, kept as the game keeps them

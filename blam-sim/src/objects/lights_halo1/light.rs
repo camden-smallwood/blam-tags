@@ -20,6 +20,7 @@ use crate::objects::lights_halo1::function_slot_of;
 use crate::objects::lights_halo1::lerp;
 use crate::objects::lights_halo1::posed_on;
 use crate::objects::lights_halo1::rgb_colors_interpolate_halo1;
+use crate::objects::lights_halo1::HeldLightColor;
 use std::sync::Arc;
 
 /// A light on an object, at one of the markers of its name.
@@ -51,6 +52,8 @@ pub struct CeLight {
     /// A light an effect made: the value its age gives it, in place of a
     /// function's, and a color of the bounds alone.
     pub fixed: Option<f32>,
+    /// Its colour from frame to frame, as its datum keeps it.
+    pub held: HeldLightColor,
 }
 
 /// The power `fx/widget_sprite.psh` `main_T0_P0` takes a flare's map to
@@ -62,19 +65,20 @@ pub fn rgb_of(color: [f32; 4]) -> [f32; 3] {
     [color[0], color[1], color[2]]
 }
 
-/// `rgb_colors_interpolate_and_scale`: the bounds' alphas say how much of the
-/// color the change color tints.
+/// `rgb_colors_interpolate_and_scale` (tag_test `sub_4E7030`): the bounds'
+/// alphas say how much of the color the change color tints. It works in the
+/// light's own colour, `held` its colour of the frame before
+/// ([`HeldLightColor`]), which a hue of exactly 1 leaves to be blended again.
 pub fn light_color(
     flags: RgbInterpolation,
     lower: [f32; 4],
     upper: [f32; 4],
     change: [f32; 3],
     value: f32,
+    held: [f32; 3],
 ) -> [f32; 3] {
-    // `lights_preprocess_scene` interpolates into the light's own colour,
-    // which a hue of exactly 1 leaves as it was (ida_q_halo1.md §1); the
-    // previous colour is not kept here, so `lower` stands in (unverified).
-    let color = rgb_colors_interpolate_halo1(flags, rgb_of(lower), rgb_of(upper), value, rgb_of(lower));
+    let mut color = held;
+    rgb_colors_interpolate_halo1(flags, rgb_of(lower), rgb_of(upper), value, &mut color);
     if lower[3] <= 0.0001 && upper[3] <= 0.0001 {
         return std::array::from_fn(|channel| color[channel] * change[channel]);
     }
@@ -143,22 +147,18 @@ impl CeLight {
     }
 
     pub fn color(&self, value: f32, change_colors: &[[f32; 3]; 4]) -> [f32; 3] {
-        // `rgb_colors_interpolate`, for a light `light_new_unattached` made.
-        if self.fixed.is_some() {
-            // At a hue of exactly 1 the light keeps its colour (see
-            // [`light_color`]); `lower` stands in for it.
-            return rgb_colors_interpolate_halo1(
-                self.interpolation,
-                rgb_of(self.lower),
-                rgb_of(self.upper),
-                value,
-                rgb_of(self.lower),
-            );
-        }
         let change = self
             .change_color
             .map_or([1.0; 3], |index| change_colors[index]);
-        light_color(self.interpolation, self.lower, self.upper, change, value)
+        self.held.frame([value, change[0], change[1], change[2]], |mut held| {
+            // `rgb_colors_interpolate`, for a light `light_new_unattached`
+            // made: into the light's colour, kept at a hue of exactly 1.
+            if self.fixed.is_some() {
+                rgb_colors_interpolate_halo1(self.interpolation, rgb_of(self.lower), rgb_of(self.upper), value, &mut held);
+                return held;
+            }
+            light_color(self.interpolation, self.lower, self.upper, change, value, held)
+        })
     }
 
     /// `rasterizer_set_model_lighting_point_light`, in the form
@@ -257,6 +257,9 @@ impl CeLight {
         let corona = corona_turn(flare.rotation_function, forward, to_light, &FlareCamera::of_frame(view));
         let mut brightness = fade * occlusion;
         let mut sprites = Vec::new();
+        // The draw's stack colour the animated reflections interpolate into
+        // ([`reflection_color`]): undefined before the first, black here.
+        let mut animated = [0.0; 3];
         for (index, reflection) in flare.reflections.iter().enumerate() {
             let scale = scales[reflection.brightness_scaled_by.min(3)];
             let mut alpha = lerp(reflection.brightness[0], reflection.brightness[1], value)
@@ -288,7 +291,7 @@ impl CeLight {
             } else {
                 [1.0; 2]
             };
-            let (color, tint, dimmed) = reflection_color(reflection, color, time);
+            let (color, tint, dimmed) = reflection_color(reflection, color, time, &mut animated);
             alpha *= dimmed;
             // A reflection whose image did not decode draws nothing, but
             // has dimmed the rest as the game's does.
@@ -360,6 +363,7 @@ pub fn read_ce_lights(
             change_color: function_slot_of(attachment, "change color"),
             dynamic,
             flare: template.flare.clone().filter(|_| flare),
+            held: HeldLightColor::default(),
             ..template.clone()
         }));
     }

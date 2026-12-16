@@ -1356,6 +1356,10 @@ pub fn generate_particles(
         running.time / running.duration
     };
     let event = &def.events[running.event];
+    // The particle creation's stack colour (`var_58`, tag_test `sub_525640`
+    // at `0x5260C8`): a hue of exactly 1 leaves the previous particle's
+    // (`ida_q2_ce_hsv.md`); undefined before the first, black here.
+    let mut held = [0.0; 3];
     'entries: for (at, entry) in event.particles.iter().enumerate() {
         let count = running.counts.get(at).copied().unwrap_or(0.0);
         let due = (integral(entry.distribution, fraction) * count) as i32
@@ -1459,15 +1463,14 @@ pub fn generate_particles(
                     random.next()
                 };
                 let [low, high] = entry.tint;
-                // A hue of exactly 1 writes nothing in the game (ida_q_halo1.md
-                // §1); the buffer's prior value is not traced, `low` stands in.
-                let rgb = rgb_colors_interpolate_halo1(
+                rgb_colors_interpolate_halo1(
                     entry.flags.tint_interpolation,
                     [low[0], low[1], low[2]],
                     [high[0], high[1], high[2]],
                     mix,
-                    [low[0], low[1], low[2]],
+                    &mut held,
                 );
+                let rgb = held;
                 let tinted = if entry.flags.tint_from_object {
                     std::array::from_fn(|channel| rgb[channel] * running.color[channel])
                 } else {

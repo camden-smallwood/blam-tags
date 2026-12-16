@@ -41,6 +41,8 @@ pub fn scatter_halo_ce(
     let points = usize::try_from(steps.saturating_mul(steps)).unwrap_or(usize::MAX);
     let mut taken = std::collections::HashSet::new();
     let mut instances = Vec::with_capacity(layout.count.min(points));
+    // The bake's colour buffer, from one object to the next.
+    let mut mixed = [0.0; 3];
     while instances.len() < layout.count.min(points) {
         let point = [
             (random.next() * steps as f32) as i64 - half,
@@ -63,7 +65,7 @@ pub fn scatter_halo_ce(
             ((random.bits() as usize % sprites) & 0xF) % sprites
         };
         // Sapien's one draw of its colour's place between least and most.
-        let color = detail_object_color(&collection.types[type_index], random.next(), layout.light);
+        let color = detail_object_color(&collection.types[type_index], random.next(), layout.light, &mut mixed);
         instances.push(Instance {
             type_index,
             frame,

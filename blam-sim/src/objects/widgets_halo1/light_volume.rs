@@ -215,6 +215,12 @@ impl CeLightVolume {
             return Vec::new();
         }
         let last = (self.count - 1).max(1) as f32;
+        // The draw's stack colour each point interpolates into: a hue of
+        // exactly 1 leaves the previous point's (`ida_q2_ce_hsv.md`, the
+        // per-point loop `sub_80FF60` at tag_test `0x81039E`, taken to be
+        // `light_volume_render`'s [inferred]); undefined before the first,
+        // black here.
+        let mut held = [0.0; 3];
         (0..self.count)
             .map(|at| {
                 let mut x = at as f32 / last;
@@ -237,15 +243,14 @@ impl CeLightVolume {
                 } else {
                     x
                 };
-                // A hue of exactly 1 writes nothing in the game (ida_q_halo1.md
-                // §1); the buffer's prior value is not traced, `hither` stands in.
-                let rgb = rgb_colors_interpolate_halo1(
+                rgb_colors_interpolate_halo1(
                     self.interpolation,
                     [hither[0], hither[1], hither[2]],
                     [yon[0], yon[1], yon[2]],
                     color_at,
-                    [hither[0], hither[1], hither[2]],
+                    &mut held,
                 );
+                let rgb = held;
                 let alpha =
                     ((1.0 - brightness_at) * hither[3] + yon[3] * brightness_at) * brightness;
                 let along = frame.length * x + frame.offset;

@@ -6,6 +6,7 @@ use crate::effects::lens_flares::FlareSprite;
 use crate::objects::lights_halo1::level_flare::{CeCoronaRotation, CeFlareReflection, CeFlareTag, CeOcclusionOffset, FlareCamera, corona_turn};
 use crate::render::render_view::ViewFrame;
 use crate::objects::lights_halo1::light::*;
+use crate::objects::lights_halo1::HeldLightColor;
 use crate::objects::lights_halo1::point::*;
 use crate::objects::lights_halo1::effect::*;
 
@@ -61,6 +62,7 @@ fn light(reflections: Vec<CeFlareReflection>) -> CeLight {
         radius_bounds: [1.0, 1.0],
         cone: None,
         fixed: None,
+        held: HeldLightColor::default(),
         flare: Some(Arc::new(CeFlareTag {
             path: String::new(),
             cos_falloff: 1.0,
@@ -355,9 +357,9 @@ fn a_reflection_takes_the_lights_colour_only_when_its_tint_is_zero() {
 
 #[test]
 fn a_change_color_tints_by_the_bounds_alpha() {
-    assert_eq!(light_color(RgbInterpolation::default(), [1.0; 4], [1.0; 4], [0.5; 3], 1.0), [1.0; 3]);
+    assert_eq!(light_color(RgbInterpolation::default(), [1.0; 4], [1.0; 4], [0.5; 3], 1.0, [0.0; 3]), [1.0; 3]);
     let unset = [1.0, 1.0, 1.0, 0.0];
-    assert_eq!(light_color(RgbInterpolation::default(), unset, unset, [0.5; 3], 1.0), [0.5; 3]);
+    assert_eq!(light_color(RgbInterpolation::default(), unset, unset, [0.5; 3], 1.0, [0.0; 3]), [0.5; 3]);
 }
 
 #[test]
@@ -378,4 +380,26 @@ fn an_effects_light_fades_by_its_age_and_then_is_gone() {
     // Its color is the bounds' alone, whatever the change colors say.
     let light = made(0).unwrap();
     assert_eq!(light.color(0.5, &[[0.0; 3]; 4]), [0.5, 0.25, 0.0]);
+}
+
+/// A hue of exactly 1 writes nothing into the light's colour
+/// (`ida_q2_ce_hsv.md`): a new light is black there, and a light that was
+/// lit keeps its colour of the frame before. Control: one frame's several
+/// readers agree, and any other hue is written.
+#[test]
+fn a_hue_of_one_keeps_the_lights_colour_of_the_frame_before() {
+    let hsv = |light: CeLight| CeLight {
+        lower: [1.0, 0.0, 1.0, 1.0],
+        upper: [1.0, 1.0, 0.0, 1.0],
+        interpolation: RgbInterpolation { hsv: true, long_way: false },
+        ..light
+    };
+    let none = [[0.0; 3]; 4];
+    let fresh = hsv(light(Vec::new()));
+    assert_eq!(fresh.color(0.5, &none), [0.0; 3], "a new light starts black");
+    let lit = hsv(light(Vec::new()));
+    let before = lit.color(0.25, &none);
+    assert_ne!(before, [0.0; 3], "control: another hue is written");
+    assert_eq!(lit.color(0.25, &none), before, "control: one frame, one colour");
+    assert_eq!(lit.color(0.5, &none), before, "the frame before's colour");
 }

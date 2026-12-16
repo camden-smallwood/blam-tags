@@ -143,6 +143,7 @@ pub fn read_light_tag(reader: &TagLoader, path: &str) -> Option<CeLight> {
         cone: baked_cone(angle("falloff angle"), angle("cutoff angle")),
         flare,
         fixed: None,
+        held: crate::objects::lights_halo1::HeldLightColor::default(),
     })
 }
 

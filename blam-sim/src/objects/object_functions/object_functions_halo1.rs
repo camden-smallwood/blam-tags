@@ -492,6 +492,10 @@ pub fn read_ce_object_functions(object: &TagFile) -> Option<CeObjectFunctions> {
     })
 }
 
+/// The change colour `object_placement_data_new` (tag_test `sub_805740`)
+/// gives a placement: white (`0xA4781C`), unless its caller sets one.
+pub const PLACEMENT_CHANGE_COLOR: [f32; 3] = [1.0; 3];
+
 /// `object_choose_random_change_colors` for an object at the world's origin,
 /// where its hash of the position leaves only the channel. White with no
 /// permutation, as an unplaced object has.
@@ -510,11 +514,16 @@ pub fn ce_change_color(
     for entry in permutations {
         running += weight(entry) / total;
         if pick <= running {
-            // A hue of exactly 1 writes nothing in the game (ida_q_halo1.md
-            // §1); the buffer's prior value is not traced, `lower` stands in.
+            // `sub_800830` (tag_test `0x8009CA`, from `object_new_with_
+            // datum_role_control`) interpolates into the object's change
+            // colour, which the placement's has just filled: white
+            // (`object_placement_data_new` `sub_805740`), as an unplaced
+            // object's. A hue of exactly 1 writes nothing and leaves it
+            // (`ida_q2_ce_hsv.md`).
             let hsv = RgbInterpolation { hsv: true, long_way: false };
-            return rgb_colors_interpolate_halo1(hsv, entry.lower, entry.upper, u, entry.lower)
-                .map(|value| value.clamp(0.0, 1.0));
+            let mut color = PLACEMENT_CHANGE_COLOR;
+            rgb_colors_interpolate_halo1(hsv, entry.lower, entry.upper, u, &mut color);
+            return color.map(|value| value.clamp(0.0, 1.0));
         }
     }
     [1.0; 3]

@@ -59,6 +59,10 @@ impl CeEffectLightDef {
             position,
             forward,
             fixed: Some(value),
+            // Made again each frame here, so its colour starts each frame
+            // as a new light's, black, where the game's datum would keep the
+            // frame before's (only a hue of exactly 1 reads it).
+            held: crate::objects::lights_halo1::HeldLightColor::default(),
             ..self.light.clone()
         })
     }

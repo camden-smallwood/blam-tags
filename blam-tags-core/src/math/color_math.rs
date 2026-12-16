@@ -114,21 +114,24 @@ pub fn rgb_blend(lower: [f32; 3], upper: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 /// Halo CE's `rgb_colors_interpolate` (tag_test `0x4E6DC0`, Sapien
-/// `sub_578670`): `lower` to `upper` by `t`, in HSV when `flags.hsv`. An
-/// HSV blend landing on a hue of exactly 1 writes nothing in the game
-/// (ida_q_halo1.md §1), so the result is then `previous`, the colour the
-/// caller's buffer held.
+/// `sub_578670`): `lower` to `upper` by `t` into `out`, in HSV when
+/// `flags.hsv`. An HSV blend landing on a hue of exactly 1 writes nothing in
+/// the game (ida_q_halo1.md §1), so `out` then keeps what it held: each
+/// caller hands in its own buffer, whose value there is the call site's
+/// (`ida_q2_ce_hsv.md`: a light's colour of the frame before, an object's
+/// placement change colour, a loop's previous colour).
 pub fn rgb_colors_interpolate_halo1(
     flags: RgbInterpolation,
     lower: [f32; 3],
     upper: [f32; 3],
     t: f32,
-    previous: [f32; 3],
-) -> [f32; 3] {
+    out: &mut [f32; 3],
+) {
     if !flags.hsv {
-        return rgb_blend(lower, upper, t);
+        *out = rgb_blend(lower, upper, t);
+    } else if let Some(rgb) = hsv_to_rgb_halo1(hsv_blend(lower, upper, t, flags.long_way)) {
+        *out = rgb;
     }
-    hsv_to_rgb_halo1(hsv_blend(lower, upper, t, flags.long_way)).unwrap_or(previous)
 }
 
 /// Halo 2's `rgb_colors_interpolate` (`0x4B80C0`), which Halo 3 shares:
@@ -220,7 +223,11 @@ mod tests {
 
     #[test]
     fn ce_colors_blend_the_short_way_round_the_hue() {
-        let blend = |lower, upper, flags| rgb_colors_interpolate_halo1(flags, lower, upper, 0.5, [-1.0; 3]);
+        let blend = |lower, upper, flags| {
+            let mut out = [-1.0; 3];
+            rgb_colors_interpolate_halo1(flags, lower, upper, 0.5, &mut out);
+            out
+        };
         // Red and a red just shy of the wrap meet near red, not across cyan.
         let mixed = blend([1.0, 0.0, 0.0], [1.0, 0.0, 0.2], HSV);
         assert!(mixed[0] > 0.99 && mixed[1] < 0.01, "{mixed:?}");
@@ -246,7 +253,11 @@ mod tests {
         // Magenta (hue 5/6) and yellow (1/6) meet the short way at 1.
         let (magenta, yellow) = ([1.0, 0.0, 1.0], [1.0, 1.0, 0.0]);
         assert_eq!(hsv_blend(magenta, yellow, 0.5, false)[0], 1.0);
-        assert_eq!(rgb_colors_interpolate_halo1(HSV, magenta, yellow, 0.5, [0.25; 3]), [0.25; 3]);
+        let mut held = [0.25; 3];
+        rgb_colors_interpolate_halo1(HSV, magenta, yellow, 0.5, &mut held);
+        assert_eq!(held, [0.25; 3], "nothing written: the buffer keeps its value");
+        rgb_colors_interpolate_halo1(HSV, magenta, yellow, 0.25, &mut held);
+        assert_ne!(held, [0.25; 3], "control: any other hue is written");
         assert_eq!(rgb_colors_interpolate_halo2(HSV, magenta, yellow, 0.5), [1.0, 0.0, 1.0]);
     }
 }

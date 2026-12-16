@@ -178,18 +178,23 @@ const GROUND_COLOR: f32 = 0.5;
 /// A detail object's colour as Sapien bakes it (`sub_423590`): between the
 /// type's least and most colour at `along`, in HSV where it says so, lit by
 /// the ground's light and its ambient colour, tinted by the ground's colour
-/// but for its override, and kept in RGB565.
+/// but for its override, and kept in RGB565. `mixed` is the bake's colour
+/// buffer, carried from one object to the next.
 pub fn detail_object_color(
     kind: &DetailType,
     along: f32,
     // The Lighting card's level, of the ground light's stand-in.
     light: f32,
+    mixed: &mut [f32; 3],
 ) -> [f32; 3] {
     // Sapien's `sub_578670` is tag_test's `rgb_colors_interpolate` line for
-    // line (ida_q_halo1.md §1). A hue of exactly 1 writes nothing there; the
-    // buffer's prior value is not traced, the least colour stands in.
+    // line (ida_q_halo1.md §1). A hue of exactly 1 writes nothing there and
+    // `mixed` keeps the previous object's colour, as the game's stack-local
+    // loop buffers do (`ida_q2_ce_hsv.md`; this bake site itself, Sapien
+    // `sub_423590`, was not traced); before the first object it is black.
     let flags = RgbInterpolation { hsv: kind.hsv, long_way: kind.more_colors };
-    let mixed = rgb_colors_interpolate_halo1(flags, kind.colors[0], kind.colors[1], along, kind.colors[0]);
+    rgb_colors_interpolate_halo1(flags, kind.colors[0], kind.colors[1], along, mixed);
+    let mixed = *mixed;
     let [ambient_alpha, ambient @ ..] = kind.ambient;
     let color: [f32; 3] = std::array::from_fn(|channel| {
         let base = ambient[channel] * ambient_alpha + (1.0 - ambient_alpha) * GROUND_LIGHT * light;
@@ -359,7 +364,11 @@ mod tests {
     #[test]
     fn hsv_takes_the_way_round_the_flag_names() {
         let colors = [[1.0, 0.0, 0.0], [1.0, 0.0, 1.0]];
-        let blend = |long_way| rgb_colors_interpolate_halo1(RgbInterpolation { hsv: true, long_way }, colors[0], colors[1], 0.5, [0.0; 3]);
+        let blend = |long_way| {
+            let mut out = [0.0; 3];
+            rgb_colors_interpolate_halo1(RgbInterpolation { hsv: true, long_way }, colors[0], colors[1], 0.5, &mut out);
+            out
+        };
         let short = blend(false);
         assert!(
             short[1] < 0.01 && short[0] > 0.9 && short[2] > 0.4,

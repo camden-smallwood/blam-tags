@@ -334,6 +334,7 @@ pub fn ce_effect_lights(
                 functions: None,
                 fixed: None,
                 live: Some(Arc::clone(&live)),
+                held: blam_sim::objects::lights_halo1::HeldLightColor::default(),
             });
             out.slots.push(CeLightSlot { set: at, place, rank, live });
             }
