@@ -31,6 +31,8 @@ pub mod tracer_states;
 pub use tracer_states::*;
 pub mod tracer_trails;
 pub use tracer_trails::*;
+#[cfg(test)]
+mod tests;
 
 // A Halo 4 tracer on an object, and reading the tracers an object carries.
 

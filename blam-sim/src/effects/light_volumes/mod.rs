@@ -38,6 +38,7 @@ pub mod light_volume_properties;
 pub use light_volume_properties::*;
 pub mod light_volume_definitions;
 pub mod light_volume_definitions_reach;
+pub mod light_volumes_halo4;
 pub use light_volume_definitions::*;
 
 // A light volume evaluated for a frame: its profile layout, quads and draws.

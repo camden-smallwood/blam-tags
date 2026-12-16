@@ -49,3 +49,4 @@ pub use vertices::*;
 pub mod live;
 pub use live::*;
 pub mod emitter_terms_halo4;
+pub mod particle_definitions_halo4;
