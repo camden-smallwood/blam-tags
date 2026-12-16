@@ -17,9 +17,7 @@ use crate::render_methods::render_method_submit_halo1::PASS_GLSL_VERSION;
 use blam_tags::bitmap::SamplerKind;
 use crate::render_methods::render_method_submit_halo1::TagLoader;
 use blam_shade::translate::translate_halo1::TranslatedFxShader;
-use blam_sim::tag_files::tag_fields::has_flag_in_any;
 use blam_shade::translate::translate_halo1::translate_fx;
-use blam_tags::TagStruct;
 use std::sync::Arc;
 
 pub const COMMON_FILE: &str = "model_common.h";
@@ -149,23 +147,6 @@ impl CeShaderSource<'_> {
 /// tags folder is elsewhere (`monaco\tags`, say).
 pub fn shader_directory(reader: &TagLoader) -> Option<std::path::PathBuf> {
     Some(reader.kit_root()?.join("shaders").join("fx"))
-}
-
-/// A Halo CE shader's flags by name. Its root holds a `flags` field per
-/// section (the shader's own and its kind's) and sometimes `extra flags`,
-/// whose options don't repeat, so a name is asked of each.
-#[derive(Clone, Copy)]
-pub struct ShaderFlags<'a>(TagStruct<'a>);
-
-impl<'a> ShaderFlags<'a> {
-    pub fn of(root: TagStruct<'a>) -> Self {
-        Self(root)
-    }
-
-    /// Whether the option `name` is set in any of the root's flags.
-    pub fn has(&self, name: &str) -> bool {
-        has_flag_in_any(self.0, "flags", name) || has_flag_in_any(self.0, "extra flags", name)
-    }
 }
 
 /// A pass of the shaders below: nothing but what differs.

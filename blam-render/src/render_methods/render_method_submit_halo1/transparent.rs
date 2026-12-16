@@ -14,7 +14,7 @@ use crate::render_methods::render_method_submit_halo1::base::CHICAGO_FILE;
 use crate::render_methods::render_method_submit_halo1::base::CeShaderSource;
 use crate::render_methods::render_method_submit_halo1::base::CeTranslated;
 use crate::render_methods::render_method_submit_halo1::base::GENERIC_FILE;
-use crate::render_methods::render_method_submit_halo1::base::ShaderFlags;
+use blam_sim::render::render_method_resolve_halo1::ShaderFlags;
 use crate::render_methods::render_method_submit_halo1::base::flat;
 use crate::render_methods::render_method_submit_halo1::base::shader_directory;
 use crate::render_methods::render_method_submit_halo1::base::source_error;

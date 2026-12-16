@@ -88,7 +88,7 @@ use crate::rasterizer::rasterizer_shader_definitions_halo1::link_halo1;
 use crate::rasterizer::rasterizer_shader_definitions_halo1::read_source;
 use blam_sim::tag_files::tag_options_halo1::CeOption;
 use blam_sim::tag_files::tag_options_halo1::PeriodicFunction;
-use crate::render_methods::render_method_submit_halo1::ShaderFlags;
+use blam_sim::render::render_method_resolve_halo1::ShaderFlags;
 use blam_sim::math::periodic_functions_halo1::periodic_evaluate;
 use crate::render_methods::render_method_submit_halo1::resolve::resolve_ce_shader;
 use blam_sim::tag_files::tag_fields::ref_path;

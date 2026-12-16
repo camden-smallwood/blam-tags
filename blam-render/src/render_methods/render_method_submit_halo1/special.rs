@@ -8,7 +8,7 @@ use blam_sim::render::pass_animation_halo1::function_source;
 use blam_sim::render::pass_animation_halo1::nonzero;
 use crate::render_methods::render_method_submit_halo1::base::METER_FILE;
 use crate::render_methods::render_method_submit_halo1::base::PLASMA_FILE;
-use crate::render_methods::render_method_submit_halo1::base::ShaderFlags;
+use blam_sim::render::render_method_resolve_halo1::ShaderFlags;
 use crate::render_methods::render_method_submit_halo1::base::SimplePass;
 use crate::render_methods::render_method_submit_halo1::base::WATER_OPACITY_FILE;
 use crate::render_methods::render_method_submit_halo1::base::WATER_REFLECTION_FILE;
