@@ -2,6 +2,9 @@
 
 pub mod render_holograms_halo4;
 pub mod render_lens_flares_halo4;
+pub mod lighting_interface_halo4;
+pub mod render_light_cones_halo4;
+pub mod render_lights_halo4;
 pub mod render_lightmap_shadows_halo4;
 pub mod render_objects_halo4;
 pub mod color_grading_halo4;
