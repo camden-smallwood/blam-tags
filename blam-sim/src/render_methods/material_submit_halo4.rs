@@ -571,7 +571,7 @@ mod tests {
             GameId::Halo2Amp => "BLAM_TEST_H2AEK",
             _ => "BLAM_TEST_H4EK",
         };
-        let root = std::env::var_os(variable).filter(|value| !value.is_empty()).map(std::path::PathBuf::from);
+        let root = std::env::var_os(variable).filter(|value| !value.is_empty()).and_then(|_| blam_tags::test_kits::kit_tags(variable));
         match root {
             Some(root) if root.is_dir() => Some(root),
             _ => {

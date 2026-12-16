@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn reach_transparent_fog_follows_dont_fog_me() {
         use crate::render_methods::render_method_submit_reach::takes_transparent_fog;
-        let Some(tags) = std::env::var("BLAM_TEST_HREK").ok().map(std::path::PathBuf::from) else { return };
+        let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
         let method = |path: &str| {
             let file = tags.join(format!("{path}.shader"));
             let tag = blam_tags::TagFile::read(&file).unwrap_or_else(|e| panic!("{path}: {e:?}"));

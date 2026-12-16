@@ -1595,8 +1595,7 @@ mod tests {
     /// owes what the OpenGL one delivers.
     #[test]
     fn wgpu_every_kit_fx_file_validates_in_naga() {
-        let Ok(root) = std::env::var("BLAM_TEST_HCEEK") else {
-            eprintln!("skipping: BLAM_TEST_HCEEK is not set");
+        let Some(root) = blam_tags::test_kits::kit_tags("BLAM_TEST_HCEEK") else {
             return;
         };
         if std::process::Command::new("glslangValidator").arg("--version").output().is_err() {

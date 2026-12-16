@@ -226,7 +226,7 @@ shell = ["new"]
 python = ["TagFile.new"]
 
 [engine.classic-new]
-symbols = ["blam_tags::TagFile::new_classic::<&str>", "blam_tags::classic::NewClassicTagError"]
+symbols = ["blam_tags::TagFile::new_classic::<&str>", "blam_tags::tag_files::tag_files_dx9::NewClassicTagError"]
 shell_gap = "`new` builds MCC tags only; nothing creates a Halo CE or Halo 2 tag."
 python_gap = "TagFile.new builds MCC tags only; new_classic is not bound."
 
@@ -236,7 +236,7 @@ shell = ["header"]
 python = ["TagFileHeader.peek", "TagFile.group_tag", "TagFile.group_version"]
 
 [engine.classic-read]
-symbols = ["blam_tags::classic::read_classic_tag_file::<blam_tags::TagLayout>", "blam_tags::classic::ClassicEngine", "blam_tags::classic::ClassicHeader", "blam_tags::classic::classic_roundtrip", "blam_tags::TagFile::classic_engine"]
+symbols = ["blam_tags::tag_files::tag_files_dx9::read_classic_tag_file::<blam_tags::TagLayout>", "blam_tags::tag_files::tag_files_dx9::ClassicEngine", "blam_tags::tag_files::tag_files_dx9::ClassicHeader", "blam_tags::tag_files::tag_files_dx9::classic_roundtrip", "blam_tags::TagFile::classic_engine"]
 shell = ["inspect"]
 python_gap = "TagFile.read reads MCC-layout tags only; nothing binds read_classic_tag_file, which needs a layout from --game."
 
@@ -316,12 +316,12 @@ python_gap = "rebuild_dependency_list is not bound."
 # --- schemas -----------------------------------------------------------------
 
 [engine.layout-compare]
-symbols = ["blam_tags::schema_compare::compare_root_layout", "blam_tags::schema_compare::LayoutComparison"]
+symbols = ["blam_tags::tag_files::schema_compare::compare_root_layout", "blam_tags::tag_files::schema_compare::LayoutComparison"]
 shell = ["layout-diff"]
 python_gap = "Module `schema_compare` is not bound."
 
 [engine.schema-compat]
-symbols = ["blam_tags::schema_compat::compare_group_layouts", "blam_tags::schema_compat::struct_trees_are_wire_identical", "blam_tags::schema_compat::GroupComparison"]
+symbols = ["blam_tags::tag_files::schema_compat::compare_group_layouts", "blam_tags::tag_files::schema_compat::struct_trees_are_wire_identical", "blam_tags::tag_files::schema_compat::GroupComparison"]
 shell_gap = "No command compares two games' layouts for a group."
 python_gap = "Module `schema_compat` is not bound."
 

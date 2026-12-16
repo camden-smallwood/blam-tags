@@ -3,7 +3,7 @@
 //! The blobs are Bungie's compiled code and are never checked in. They come
 //! from the study's local folder (todo/scenario-preview/h2/dxbc, one file per
 //! copy, named by address) when it is there, else from the Halo 2 kit's
-//! `halo2_tag_test.exe` (the kit root is the parent of `BLAM_TEST_H2EK`).
+//! `halo2_tag_test.exe` (in the kit root `BLAM_TEST_H2EK` names).
 //! With neither, the corpus tests print a skip.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,10 +22,10 @@ mod formulas;
 mod gpu;
 mod interp;
 
-/// The `BLAM_TEST_H2EK` kit's `tags` folder as the variable names it, or a
+/// The `BLAM_TEST_H2EK` kit's `tags` folder ([`test_kits::kit_tags`]), or a
 /// placeholder that does not exist when it is unset.
 fn h2ek_tags() -> PathBuf {
-    std::env::var_os("BLAM_TEST_H2EK").map_or_else(|| PathBuf::from("<set BLAM_TEST_H2EK>"), PathBuf::from)
+    test_kits::kit_tags("BLAM_TEST_H2EK").unwrap_or_else(|| PathBuf::from("<set BLAM_TEST_H2EK>"))
 }
 
 fn study_dir(relative: &str) -> PathBuf {
