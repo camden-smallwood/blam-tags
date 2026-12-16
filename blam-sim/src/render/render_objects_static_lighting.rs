@@ -679,11 +679,11 @@ impl Halo3ObjectLight {
 }
 
 // The default probe of an object with no level around it, turned to follow the camera, its dominant light and the
-// lighting constants the passes read (from Baboon's `gen3/probe.rs`). `sh_eval_direction` here is the same basis as
-// `geometry_sampling::sh_eval_direction` with rounded constants (they differ in the last bits): kept apart until the
-// two are settled against the game.
+// lighting constants the passes read (from Baboon's `gen3/probe.rs`). The basis is `geometry_sampling::sh_eval_direction`,
+// the game's computed one (halo3.dll `sub_18026A5B0`, ida_q_halo3_odst.md).
 
 use crate::geometry::geometry_definitions::second_order_rotation;
+use crate::geometry::geometry_sampling::sh_eval_direction;
 
 /// `c_geometry_sampler::m_default_lightprobe_sample`, the first nine terms of
 /// each channel: the light of an object with no level around it.
@@ -768,24 +768,6 @@ pub fn dominant_light(
         [intensity[0], intensity[1], intensity[2], 1.0],
         contrast,
     )
-}
-
-/// `sh_eval_direction`: the probe's nine terms toward the unit `direction`,
-/// in the probe's order.
-pub fn sh_eval_direction([x, y, z]: [f32; 3]) -> [f32; 9] {
-    let (first, second) = (0.488_603, 0.546_274);
-    let root = 3f32.sqrt();
-    [
-        0.282_095,
-        -first * y,
-        first * z,
-        -first * x,
-        second * 2.0 * x * y,
-        -second * 2.0 * y * z,
-        second * (3.0 * z * z - 1.0) / root,
-        -second * 2.0 * x * z,
-        second * (x * x - y * y),
-    ]
 }
 
 pub fn gen3_shadow_alpha(contrast: f32) -> f32 {

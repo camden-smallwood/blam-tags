@@ -114,7 +114,8 @@ impl Sh9Light {
 // ---------------------------------------------------------------- SH math
 
 /// The order-3 basis at a direction (`sh_eval_direction`, Ares
-/// `math/spherical_harmonics.cpp:22`).
+/// `math/spherical_harmonics.cpp:22`; halo3.dll `sub_18026A5B0`, which works
+/// the factors out with `sqrtf` at run time, in this order: ida_q_halo3_odst.md).
 pub fn sh_eval_direction(d: [f32; 3]) -> [f32; 9] {
     let (x, y, z) = (d[0], d[1], d[2]);
     let t2 = 1.0 / std::f32::consts::PI.sqrt();
@@ -127,19 +128,22 @@ pub fn sh_eval_direction(d: [f32; 3]) -> [f32; 9] {
         -t5 * x / 2.0,
         t13 * (y * x) / 2.0,
         -t13 * y * z / 2.0,
-        5f32.sqrt() * (3.0 * z * z - 1.0) * t2 / 4.0,
+        5f32.sqrt() * (z * z * 3.0 - 1.0) * t2 / 4.0,
         -t13 * (x * z) / 2.0,
         15f32.sqrt() * (x * x - y * y) * t2 / 4.0,
     ]
 }
 
 /// Irradiance along a normal from nine terms (`ravi_order_3`, Ares
-/// `math/spherical_harmonics.cpp:859`).
+/// `math/spherical_harmonics.cpp:859`), as halo3.dll `0x18026AD1C` computes
+/// it: its constants (0.282095 rounded, 0x3EA6C6C5, 0x3DA17B0B) and its
+/// grouping of the linear term, `z·c2 − (y·c1 + x·c3)` (ida_q_halo3_odst.md).
 pub fn ravi_order_3(n: [f32; 3], c: &[f32; 9]) -> f32 {
     let (x, y, z) = (n[0], n[1], n[2]);
-    let quadratic = x * y * c[4] - y * z * c[5] - x * z * c[7];
-    let linear = -x * c[3] - y * c[1] + z * c[2];
-    0.282095 * c[0] + 0.32573527 * linear + 0.2731369 * quadratic + 0.078847975 * ((3.0 * z * z - 1.0) * c[6]) + 0.13656846 * ((x * x - y * y) * c[8])
+    let quadratic = ((y * x) * c[4] - (z * y) * c[5]) - (z * x) * c[7];
+    let linear = (z * c[2]) - ((y * c[1]) + (x * c[3]));
+    ((quadratic * 0.273_136_9 + (linear * 0.325_735_24 + c[0] * 0.282_095)) + ((((z * 3.0) * z) - 1.0) * c[6]) * 0.078_847_97)
+        + (((x * x) - (y * y)) * c[8]) * 0.136_568_46
 }
 
 /// A directional light of colour `rgb` from `d` as nine terms a channel:
