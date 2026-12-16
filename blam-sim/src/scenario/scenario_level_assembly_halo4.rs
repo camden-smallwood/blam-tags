@@ -622,6 +622,69 @@ impl Halo4ObjectLightingSampler {
     }
 }
 
+// ---------------------------------------------------------------------------
+// A light cone's draw values (`LightConeInstance::RenderCallback`, M
+// `0x1403AE0F0`; the host's light cone layer draws them)
+
+/// What a cone's `licn` gives its draw (`light_cone_struct_definition`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LightConeFades {
+    /// `angle fade range`, `angle fade cutoff`, degrees.
+    pub angle_range: f32,
+    pub angle_cutoff: f32,
+    /// `far fade range`, `far fade cutoff`, world units.
+    pub far_range: f32,
+    pub far_cutoff: f32,
+}
+
+impl LightConeFades {
+    /// A `licn`'s fades (`light_cone_struct_definition`).
+    pub fn read(root: &TagStruct<'_>) -> Self {
+        let real = |name: &str| root.read_real(name).unwrap_or(0.0);
+        Self { angle_range: real("angle fade range"), angle_cutoff: real("angle fade cutoff"), far_range: real("far fade range"), far_cutoff: real("far fade cutoff") }
+    }
+}
+
+/// The forward of a flag's facing (yaw, pitch, roll), as
+/// `RenderCallback`'s call (M `0x1400A8660`) builds it [the body is not
+/// read: the engine's yaw–pitch convention].
+pub fn cone_forward(facing: [f32; 3]) -> [f32; 3] {
+    let [yaw, pitch, _] = facing;
+    [yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin()]
+}
+
+/// `I` for a camera `distance` from the flag (module doc), `curve` the
+/// intensity curve's value (1 without one); at or under 1e-4 the cone draws
+/// nothing.
+pub fn cone_intensity(intensity: f32, curve: f32, fades: &LightConeFades, distance: f32) -> f32 {
+    let mut i = (if intensity <= 1e-4 { 1.0 } else { intensity }) * curve;
+    if fades.far_cutoff > 1e-4 {
+        i *= ((fades.far_cutoff - distance) / fades.far_range).clamp(0.0, 1.0);
+    }
+    i
+}
+
+/// The five vectors at id 0x790000 for `cone` seen from `eye`; `None` when
+/// it draws nothing.
+pub fn cone_constants(cone: &Halo4LightCone, curve: f32, fades: &LightConeFades, eye: [f32; 3]) -> Option<[[f32; 4]; 5]> {
+    let [x, y, z] = cone.position;
+    let distance = ((eye[0] - x).powi(2) + (eye[1] - y).powi(2) + (eye[2] - z).powi(2)).sqrt();
+    let i = cone_intensity(cone.intensity, curve, fades, distance);
+    if i <= 1e-4 {
+        return None;
+    }
+    let [a, r, g, b] = cone.color;
+    let f = cone_forward(cone.facing);
+    let radians = std::f32::consts::PI / 180.0;
+    Some([
+        [x, y, z, 0.0],
+        [f[0], f[1], f[2], 0.0],
+        [i * r, i * g, i * b, a],
+        [cone.width, cone.length, 0.0, 0.0],
+        [fades.angle_range * radians, fades.angle_cutoff * radians, 0.0, 0.0],
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +696,51 @@ mod tests {
         // Halo 3's helper answers for Halo 3 only.
         assert!(!e.bloom_override_applies(GameId::Halo4));
         assert!(!halo4_bloom_override_applies(&CameraFxPaletteEntry::default()));
+    }
+
+    fn cone(intensity: f32) -> Halo4LightCone {
+        Halo4LightCone {
+            bsp: 0,
+            position: [10.0, 0.0, 0.0],
+            facing: [0.0, 0.0, 0.0],
+            light_cone: None,
+            color: [0.5, 1.0, 0.5, 0.25],
+            length: 4.0,
+            width: 2.0,
+            intensity,
+            intensity_curve: None,
+        }
+    }
+
+    /// The constants as `RenderCallback` lays them: position, forward,
+    /// colour × I with alpha unscaled, (width, length), the angles in
+    /// radians; a zero intensity reads as 1 (the control: 0.5 halves it).
+    #[test]
+    fn constants_follow_the_render_callback() {
+        let fades = LightConeFades { angle_range: 90.0, angle_cutoff: 45.0, ..LightConeFades::default() };
+        let c = cone_constants(&cone(0.0), 1.0, &fades, [0.0; 3]).unwrap();
+        assert_eq!(c[0], [10.0, 0.0, 0.0, 0.0]);
+        assert_eq!(c[1], [1.0, 0.0, 0.0, 0.0], "yaw 0, pitch 0 looks down x");
+        assert_eq!(c[2], [1.0, 0.5, 0.25, 0.5], "a ≤ 1e-4 intensity is 1; alpha unscaled");
+        assert_eq!(c[3], [2.0, 4.0, 0.0, 0.0], "size = (width, length)");
+        assert!((c[4][0] - std::f32::consts::FRAC_PI_2).abs() < 1e-6 && (c[4][1] - std::f32::consts::FRAC_PI_4).abs() < 1e-6);
+        let half = cone_constants(&cone(0.5), 1.0, &fades, [0.0; 3]).unwrap();
+        assert_eq!(half[2][0], 0.5);
+        let up = cone_forward([0.0, std::f32::consts::FRAC_PI_2, 0.0]);
+        assert!(up[2] > 0.999, "pitch up looks up");
+    }
+
+    /// The far fade: whole inside `cutoff − range`, none past the cutoff
+    /// (the cone draws nothing), off when the cutoff is 0 (the control).
+    #[test]
+    fn the_far_fade_cuts_distant_cones() {
+        let fades = LightConeFades { far_range: 10.0, far_cutoff: 50.0, ..LightConeFades::default() };
+        assert_eq!(cone_intensity(2.0, 1.0, &fades, 30.0), 2.0);
+        assert_eq!(cone_intensity(2.0, 1.0, &fades, 45.0), 1.0);
+        assert_eq!(cone_intensity(2.0, 0.25, &fades, 30.0), 0.5, "the curve scales it");
+        assert_eq!(cone_intensity(0.0, 0.25, &fades, 30.0), 0.25, "a ≤ 1e-4 intensity is 1 before the curve");
+        assert!(cone_constants(&cone(2.0), 0.0, &fades, [10.0, 0.0, 0.0]).is_none(), "a curve at 0 draws nothing");
+        assert!(cone_constants(&cone(2.0), 1.0, &fades, [70.0, 0.0, 0.0]).is_none(), "60 wu away: past the cutoff");
+        assert_eq!(cone_intensity(2.0, 1.0, &LightConeFades::default(), 1e6), 2.0);
     }
 }
