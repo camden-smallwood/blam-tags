@@ -144,8 +144,7 @@ mod tests {
         use blam_tags::math::RealPoint2d;
         use crate::render::views::object_view_halo4::second_uv_control;
         let vertex = RenderVertex { texcoord: RealPoint2d { x: 0.5, y: 0.25 }, texcoord1: RealPoint2d { x: 3.5, y: -0.75 }, ..RenderVertex::default() };
-        let mut mesh = LevelMesh::default();
-        mesh.vertices = vec![vertex];
+        let mesh = LevelMesh { mesh: blam_tags::render_model::RenderMesh { vertices: vec![vertex], ..Default::default() }, ..LevelMesh::default() };
         let float = |bytes: &[u8], at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let bytes = level_vertices(&mesh, None);
         assert_eq!(bytes.len(), H4_LEVEL_STRIDE as usize);

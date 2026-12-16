@@ -926,13 +926,12 @@ mod tests {
         let layout = h2_level_layout();
         assert_eq!(layout.attributes.last().map(|a| a.offset + 12), Some(H2_LEVEL_STRIDE));
         assert!(layout.attributes.iter().all(|a| a.location < 16));
-        let mut mesh = LevelMesh::default();
-        mesh.vertices = vec![RenderVertex {
+        let mesh = LevelMesh { mesh: blam_tags::render_model::RenderMesh { vertices: vec![RenderVertex {
             position: RealPoint3d { x: 1.0, y: 2.0, z: 3.0 },
             lightmap_texcoord: RealPoint2d { x: 0.25, y: 0.75 },
             vert_color: RealVector3d { i: 0.0, j: 0.6, k: 0.8 },
             ..RenderVertex::default()
-        }];
+        }], ..Default::default() }, ..LevelMesh::default() };
         let bytes = structure_vertex_bytes(&mesh, None);
         assert_eq!(bytes.len(), H2_LEVEL_STRIDE as usize);
         assert_eq!((float(&bytes, 0), float(&bytes, 8)), (1.0, 3.0));
@@ -952,8 +951,7 @@ mod tests {
         let block = PerVertexBlock { halves, stride: 12, has_color: true, has_incident_direction: true, ..PerVertexBlock::default() };
         assert_eq!(bucket_vertex(&block, 0), Some(([0.5, 0.25, 0.125], [0.0, 0.0, 1.0])));
         assert_eq!(bucket_vertex(&block, 1), None);
-        let mut mesh = LevelMesh::default();
-        mesh.vertices = vec![RenderVertex { vert_color: RealVector3d { i: 1.0, j: 0.0, k: 0.0 }, ..RenderVertex::default() }];
+        let mesh = LevelMesh { mesh: blam_tags::render_model::RenderMesh { vertices: vec![RenderVertex { vert_color: RealVector3d { i: 1.0, j: 0.0, k: 0.0 }, ..RenderVertex::default() }], ..Default::default() }, ..LevelMesh::default() };
         let bytes = structure_vertex_bytes(&mesh, Some((&block, 0)));
         assert_eq!((float(&bytes, 96), float(&bytes, 104), float(&bytes, 108)), (0.0, 1.0, 0.5));
         let past = structure_vertex_bytes(&mesh, Some((&block, 1)));
