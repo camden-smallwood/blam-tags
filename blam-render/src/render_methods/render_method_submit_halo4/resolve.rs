@@ -1,6 +1,5 @@
 //! A Halo 4 material resolved for draw, with the screen and hologram materials.
 
-use blam_sim::tag_files::tag_fields::has_flag;
 use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
 use crate::render_methods::render_method_submit::ResolvedMaterial;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
@@ -16,18 +15,18 @@ use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render::render_blend::Gen3Blend;
 use blam_sim::render_methods::render_method_types::{Gen3MaterialDialect, Gen3Texture};
 use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
-use blam_sim::render_methods::material_submit_halo4::{H4HologramPost, H4ScreenMaterial, H4Submit, HologramKind};
+use blam_sim::render_methods::material_submit_halo4::{H4HologramPost, H4ScreenMaterial, H4Submit};
 use blam_sim::bitmaps::bitmap_images::Sampler;
 use blam_tags::bitmap::SamplerKind;
 use blam_shade::hlsl::emit::Stage;
 use blam_shade::hlsl::parse::TextureKind;
 use blam_sim::tag_files::tag_fields::elements;
 use blam_tags::material::{
-    BakedMaterial, BakedTexture, Material, MaterialShader, shader_flags,
+    BakedMaterial, BakedTexture, Material, MaterialShader,
 };
 use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
 use std::collections::HashMap;
-use blam_sim::render_methods::material_halo4::bitmap_frames;
+use blam_sim::render_methods::material_halo4::{H4MaterialDescription, bitmap_frames};
 use std::sync::Arc;
 
 /// What a resolve keeps of Halo 4's across a model's materials.
@@ -296,28 +295,8 @@ pub fn resolve_h4_material(
             return ResolvedMaterial::failed(format!("Halo 4 material shader not read: {error}"));
         }
     };
-    let baked = bake_material(reader, &material, &shader.shader, caches);
-    let blend = h4_blend(baked.alpha_blend_mode);
-    // A decal shader's one technique (`techniques_decals.fxh`) writes the
-    // albedo target, ahead of the lights unless the material puts it after
-    // (`materialFlags` bit 1, `decal post lighting`).
-    let decal = shader.shader.flags & shader_flags::IS_DECAL != 0;
-    let hologram = shader.shader.flags & shader_flags::IS_HOLOGRAM != 0;
-    let blended_hologram = shader.shader.flags & shader_flags::IS_BLENDED_HOLOGRAM != 0;
-    // Outside a cinematic `GetHologramTransparentMode` (X360 0x83B2E7B8)
-    // returns `g_disableHologramOrderIndependentTransparency`, which is 1, so
-    // `handle_object_part` (0x83B2EB80) draws every hologram not on layer 3
-    // in pass 0 (opaque, depth written, back faces culled, blended ones
-    // clipped at 1, through pass 16's entry, `single_pass_single_probe`), and
-    // draws the blended ones whose own blend is not opaque again in pass 2
-    // (`RenderHolograms`, 0x829B63C8, "hologram_blended"). The scene blend is
-    // forced opaque here because passes 0, 2 and 3 set their own states; the
-    // baked mode stays on the submit for passes 2 and 3.
-    let blend = if hologram || blended_hologram {
-        Gen3Blend::Opaque
-    } else {
-        blend
-    };
+    let description = H4MaterialDescription::describe(reader, tag.root(), &material, &shader.shader, &mut caches.h4.bitmap_kinds);
+    let H4MaterialDescription { decal, hologram, blended_hologram, blend, .. } = description;
     let opaque = blend == Gen3Blend::Opaque;
     let single_pass = |shader: &mut H4Shader| {
         shader
@@ -348,24 +327,14 @@ pub fn resolve_h4_material(
                 .or_else(|| shader.pass("albedo").map(|pass| (pass, ENTRY_ALBEDO))),
         )
     };
-    // `opaque_alpha_blend` also draws in the transparent pass, through a
-    // single-pass entry under `alpha_blend` (`material_submit_volatile_per_shader`,
-    // X360 0x83B08008), for the edges its opaque pass clipped away.
-    let fringe = (baked.alpha_blend_mode == blam_tags::material::MaterialAlphaBlendMode::OpaqueAlphaBlend
-        && albedo.is_some()
-        && !hologram
-        && !blended_hologram)
+    // `opaque_alpha_blend`'s fringe, over an albedo pass.
+    let fringe = (description.draws_fringe() && albedo.is_some())
         .then(|| shader.pass("single_pass_single_probe"))
         .flatten();
     let mut textures = ResolvedMaterial::default();
     let result = match lit {
         Some((lit, lit_entry)) => {
-            // `handle_object_part` clips a blended hologram below full alpha.
-            let clip = if blended_hologram {
-                Some(HologramKind::Blended)
-            } else {
-                hologram.then_some(HologramKind::Plain)
-            };
+            let clip = description.hologram_clip();
             // A hologram whose screen materials do not read draws in the
             // ordinary scene, opaque; the panel says why.
             let post = match clip.map(|_| hologram_post(reader, caches)) {
@@ -378,7 +347,7 @@ pub fn resolve_h4_material(
                 None => None,
             };
             let submit =
-                H4Submit::new(baked.clone(), ENTRY_ALBEDO, lit_entry, clip).with_post(post);
+                H4Submit::new(description.baked.clone(), ENTRY_ALBEDO, lit_entry, clip).with_post(post);
             let values = submit.baked_values();
             let mut h3 = Gen3Material {
                 dialect: Gen3MaterialDialect::Halo4(Arc::new(submit)),
@@ -388,8 +357,8 @@ pub fn resolve_h4_material(
                 screen_maps: Vec::new(),
                 decal,
                 decal_modulates_specular: false,
-                after_lighting: decal && has_flag(tag.root(), "flags", "decal post lighting"),
-                sort_layer: baked.sort_layer,
+                after_lighting: description.after_lighting,
+                sort_layer: description.baked.sort_layer,
                 prt: [None, None, None],
                 camo: shader.pass("active_camo"),
                 shadow_generate: shader.pass("shadow_generate").filter(|_| opaque),
@@ -409,7 +378,7 @@ pub fn resolve_h4_material(
                 .flatten()
                 .flat_map(|pass| pass.textures.iter().cloned())
                 .collect();
-            for texture in &baked.textures {
+            for texture in &description.baked.textures {
                 let Some((read, count)) =
                     baked_texture(reader, texture, &wanted, &h3.textures, Frames::Indexed)
                 else {
@@ -463,7 +432,7 @@ pub fn resolve_h4_material(
         None => Err("no object pass compiled".to_owned()),
     };
     // The plain shaded preview still shows the colour map.
-    textures.set(TextureSlot::Base, color_map(reader, &baked, caches));
+    textures.set(TextureSlot::Base, color_map(reader, &description.baked, caches));
     match result {
         Ok(h3) => textures.gen3 = Some(Arc::new(h3)),
         Err(error) => textures.error = Some(format!("Halo 4 material not drawn: {error}")),
