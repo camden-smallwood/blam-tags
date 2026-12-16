@@ -364,7 +364,8 @@ pub const HALO2AMP_SIM_RULES: SimRules = SimRules {
 /// tick, effects with dt 1/30 (`ida_q_halo1.md` §4).
 pub const HALO1_TICK_RATE: f32 = 30.0;
 
-/// MCC's game tick rate for Halo 2, Halo 3, ODST, Reach and Halo 4: each
+/// MCC's game tick rate for Halo 2, Halo 3, ODST, Reach, Halo 4 and Halo 2
+/// Anniversary multiplayer: each
 /// game's `game_options_new` writes `game_options.game_tick_rate` beside
 /// `k_initial_random_seed` (30888), and every one writes 60
 /// (`ida_q2_tickrate.md`): Halo 2 `0x46A5C0` (halo2_tag_test; options +8 =
@@ -376,16 +377,17 @@ pub const HALO1_TICK_RATE: f32 = 30.0;
 /// `0x14052E600` (sapien; `(int)(sub_140BD2530() + 0.5) / interval`, 60 /
 /// 1, `ida_q_halo4.md` §2). `game_time_initialize` makes `tick_length = 1 /
 /// rate` (Halo 2 `0x4CF680`, Reach `sub_18005C338`, Ares `game_time.cpp:266`).
-/// The Xbox builds ran 30; MCC's Halo 2 and ODST game dlls are not in the
-/// kits, so for those two the tag_test builds stand in.
+/// Halo 2 Anniversary multiplayer: `game_options_new` `0x14013ABE0`
+/// (halo2a_tag_test; options +12 = `sub_1400B9F60()`, `round(60.0)`, 60 if
+/// not positive; `game_tick_rate_scalar_get` `sub_1400C5950` = rate / 30;
+/// `ida_q3.md` §1).
+/// The Xbox builds ran 30; MCC's Halo 2, ODST and Halo 2 Anniversary MP
+/// game dlls are not in the kits, so for those the tag_test builds stand in.
 pub const MCC_TICK_RATE: f32 = 60.0;
 
-/// `game`'s game tick rate: Halo CE 30; Halo 2, Halo 3, ODST, Reach and Halo
-/// 4 MCC's 60 ([`MCC_TICK_RATE`]). `None` for Halo 2 Anniversary
-/// multiplayer: it runs on a descendant of Halo 4's engine, but its own
-/// binary (`halo2a_tag_test`) was not read for its rate, and Halo 4's proves
-/// only Halo 4's; its systems keep the rate they had (the authored 30 for an
-/// attached light's age), unverified.
+/// `game`'s game tick rate: Halo CE 30; Halo 2, Halo 3, ODST, Reach, Halo 4
+/// and Halo 2 Anniversary multiplayer MCC's 60 ([`MCC_TICK_RATE`]). `None`
+/// for a game not read.
 /// Every game's authored times stay 30 Hz units
 /// ([`AUTHORED_TICK_RATE`](crate::game::game_time::AUTHORED_TICK_RATE)),
 /// scaled by [`game_tick_rate_scalar`] where the game turns one into ticks
@@ -395,7 +397,7 @@ pub fn game_tick_rate(game: blam_tags::game::GameId) -> Option<f32> {
     use blam_tags::game::GameId;
     match game {
         GameId::HaloCe => Some(HALO1_TICK_RATE),
-        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 => Some(MCC_TICK_RATE),
+        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => Some(MCC_TICK_RATE),
         _ => None,
     }
 }
@@ -429,3 +431,17 @@ pub fn is_halo4_engine(game: blam_tags::game::GameId) -> bool {
 /// Halo CE's loads: an object names its gbxmodel and attaches nothing by the
 /// later games' readers; materials resolve to textures.
 pub const HALO1_LOAD_RULES: LoadRules = LoadRules { textures: true, ..LoadRules::DEFAULT };
+
+#[cfg(test)]
+mod tests {
+    /// Halo 2 Anniversary multiplayer runs MCC's 60 (halo2a_tag_test
+    /// `game_options_new` `0x14013ABE0`), a scalar of 2 over the authored
+    /// 30. Control: Halo CE's 30.
+    #[test]
+    fn halo2_anniversary_mp_ticks_at_sixty() {
+        use blam_tags::game::GameId;
+        assert_eq!(super::game_tick_rate(GameId::Halo2Amp), Some(60.0));
+        assert_eq!(super::game_tick_rate_scalar(60.0), 2.0);
+        assert_eq!(super::game_tick_rate(GameId::HaloCe), Some(30.0), "control");
+    }
+}

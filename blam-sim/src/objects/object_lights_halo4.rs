@@ -183,9 +183,9 @@ pub struct H4Light {
     pub tag: Arc<H4LightTag>,
     /// The game's ticks a second, which the light's age counts its creation
     /// tick in: [`game_tick_rate`](crate::game::game_rules::game_tick_rate)
-    /// where the binary proves it (Halo 4 MCC, 60), else the authored 30
-    /// ([`AUTHORED_TICK_RATE`](crate::game::game_time::AUTHORED_TICK_RATE)),
-    /// which Halo 2 Anniversary multiplayer keeps, unverified.
+    /// (Halo 4 and Halo 2 Anniversary multiplayer MCC, 60), else the
+    /// authored 30
+    /// ([`AUTHORED_TICK_RATE`](crate::game::game_time::AUTHORED_TICK_RATE)).
     pub tick_rate: f32,
 }
 
