@@ -2309,6 +2309,7 @@ impl<'a> H2ObjectBuilder<'a> {
             object_failures: HashMap::new(),
             pose_failures: HashMap::new(),
             change_definitions: HashMap::new(),
+            // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
             change_provider: crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root),
             change_warnings: Vec::new(),
             probes: HashMap::new(),
@@ -2867,6 +2868,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         use crate::effects::decals_halo2::DECAL_SAMPLER;
         use crate::effects::decals_halo2::H2DecalMaterial;
         use crate::effects::decals_halo2::decal_mesh;
+        // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
         let provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
         let mut warnings = Vec::new();
         let definitions = blam_sim::structures::structure_runtime_decals_halo2::halo2_decal_definitions_load(&provider, level, &mut warnings);
@@ -2945,6 +2947,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
             notes.push(format!("effect colonies: {colonies} colony parts make nothing (the `colonies` global is off at load)"));
         }
         if !parts.is_empty() {
+            // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
             let provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
             let mut warnings = Vec::new();
             let mut definitions = HashMap::new();
@@ -3260,6 +3263,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         tags.extend(fog.skies.iter().flatten().filter_map(|sky| sky.patchy.as_ref().and_then(|p| p.tag.clone())));
         tags.extend(fog.planar_palette.iter().flatten().filter_map(|planar| planar.patchy.as_ref().and_then(|(p, _)| p.tag.clone())));
         if !tags.is_empty() {
+            // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
             let provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
             for tag in tags {
                 let key = tag.path.to_ascii_lowercase();
@@ -3318,6 +3322,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         // fog planes whose fog names a global material (`H2Media`).
         let media = {
             use blam_sim::effects::effect_scenery_halo2::h2_media_planes;
+            // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
             let provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
             let materials: Vec<String> = provider
                 .read_tag("globals", "globals\\globals")
@@ -3450,6 +3455,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         }
         counts.weather_entries = palette.len();
         if !palette.is_empty() {
+            // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
             let provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
             for entry in palette {
                 let reference = &level.scenario.weather_palette[entry];
@@ -3530,6 +3536,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         use crate::render::render_lens_flares_halo2::H2LensFlareMaterial;
         use crate::render::render_lens_flares_halo2::SPRITE_CORNERS;
         use crate::render::screen_postprocess_halo2::H2_SCREEN;
+        // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
         let provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
         let mut definitions: HashMap<String, Option<Arc<LensFlareDefinition>>> = HashMap::new();
         // One reflection's material, its placeholder sprite mesh (the
@@ -3858,6 +3865,7 @@ pub fn h2_level_wind(level: &Level, source: &LevelSource, notes: &mut Vec<String
     use blam_sim::scenario::wind_halo2::H2Wind;
     use blam_sim::scenario::wind_halo2::WindDefinition;
     use blam_sim::scenario::wind_halo2::WindEntry;
+    // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
     let provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
     let scenario = provider.read_tag("scenario", &level.scenario.path).ok()?;
     let mut merges = blam_sim::scenario::scenario::MergeLog::default();
@@ -3936,6 +3944,7 @@ pub fn place_dynamic_lights(level: &Level, source: &LevelSource, records: &[H2Ob
     if level.scenario.light_volumes.is_empty() && records.is_empty() {
         return Vec::new();
     }
+    // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
     let provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
     let mut warnings = Vec::new();
     let mut known: HashMap<String, Option<Arc<Halo2LightDefinition>>> = HashMap::new();
@@ -4200,6 +4209,7 @@ pub fn place_lightmap_shadows(
         notes.push("lightmap shadows: no structure part is lightmapped, so no object casts (`render_lightmap_shadows`)".to_owned());
         return (shared, None);
     }
+    // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
     let provider = crate::core::source::store::loose_tags(&source.tags_root, source.game, &source.definitions_root);
     let mut warnings = Vec::new();
     let castings = halo2_shadow_castings_load(&provider, level, &mut warnings);
@@ -4376,6 +4386,7 @@ pub struct ModelRequest<'a> {
 pub fn scenery_vertex_lighting(tag_source: &TagSource, render_model_path: &str, count: usize, bucket: SceneryBucket<'_>) -> Option<Vec<([f32; 3], [f32; 3])>> {
     use crate::render::render_structure_halo2::bucket_vertex;
     let path = render_model_path.strip_suffix(".render_model").unwrap_or(render_model_path);
+    // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
     let tag = crate::app::export::load_referenced_tag_from_source(tag_source, path, "render_model", *b"mode").ok()?;
     let model = blam_tags::RenderModel::from_tag(&tag).ok()?;
     let meshes = blam_tags::RenderModel::derive_render_meshes(&tag).ok()?;
@@ -4488,9 +4499,12 @@ pub fn model_mesh(
     use blam_sim::models::models::visible_batch_indices;
     use blam_sim::geometry::derived_geometry::PreviewLoadSettings;
     use blam_sim::tag_files::object_load::load_model_preview;
+    // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
     use crate::app::model_preview::selection::reset_model_preview_selection; // TODO(h2): unresolved home
+    // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
     use crate::app::model_preview::state::ModelPreviewState; // TODO(h2): unresolved home
     use blam_tags::text::TagNameIndex;
+    // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
     use crate::core::format::TagNameIndexExt as _; // TODO(h2): unresolved home
     use blam_tags::tag_source::TagEntry;
     use blam_tags::tag_source::TagEntryLocation;
@@ -4525,6 +4539,7 @@ pub fn model_mesh(
             // Counted as it starts: an ask that fails read too.
             #[cfg(any(test, feature = "test-support"))]
             PREVIEW_READS.set(PREVIEW_READS.get() + 1);
+            // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
             let tag = crate::app::export::load_referenced_tag_from_source(tag_source, path, request.extension, request.group).map_err(|e| format!("{e:#}"))?;
             let names = TagNameIndex::load_game(definitions_root, blam_tags::game::GameId::Halo2).map_err(|e| format!("tag names: {e:#}"))?;
             let settings = PreviewLoadSettings { variant_children, ..PreviewLoadSettings::default() };
@@ -4578,6 +4593,7 @@ pub fn model_mesh(
     if traced {
         let section_vertices: Option<Vec<usize>> = (|| {
             let model_path = data.render_model_path.strip_suffix(".render_model").unwrap_or(&data.render_model_path);
+            // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
             let tag = crate::app::export::load_referenced_tag_from_source(tag_source, model_path, "render_model", *b"mode").ok()?;
             Some(blam_tags::RenderModel::derive_render_meshes(&tag).ok()?.iter().map(|mesh| mesh.vertices.len()).collect())
         })();
@@ -4697,6 +4713,7 @@ pub fn level_variant_index(data: &blam_sim::models::models::ModelPreviewData, na
         return blam_sim::models::models::placed_variant_index(&data.variants, name.unwrap_or_default(), data.default_variant.as_deref());
     }
     let named = name.and_then(|name| data.variants.iter().position(|v| v.name.eq_ignore_ascii_case(name)));
+    // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
     named.or(crate::app::model_preview::selection::default_variant_index(data))
 }
 
@@ -4748,6 +4765,7 @@ pub fn h2_lighting_environments(tag_source: &TagSource, level: &Level, bsp: BspI
     let Some(path) = level.scenario.bsps.get(usize::from(bsp)).and_then(|b| b.lightmap.as_ref()).map(|r| r.path.clone()).filter(|p| !p.is_empty()) else {
         return Vec::new();
     };
+    // STAGE7-SEAM: Baboon code (provider, export loader, selection, preview state): the host should hand it in.
     let Ok(tag) = crate::app::export::load_referenced_tag_from_source(tag_source, &path, "scenario_structure_lightmap", *b"ltmp") else { return Vec::new() };
     h2_probes_of(&tag.root())
 }
