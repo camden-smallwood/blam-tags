@@ -16,10 +16,11 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use blam_tags::render_method::{
-    BitmapAddressMode, BitmapFilterMode, BlendDialect, RenderMethod, RenderMethodDefinition,
+    BitmapAddressMode, BitmapFilterMode, RenderMethod, RenderMethodDefinition,
     RenderMethodOption, RenderMethodTemplate,
 };
 use blam_tags::TagFile;
+use blam_tags::render_method::dialect::RenderMethodDialect;
 
 fn tags_root() -> Option<PathBuf> {
     common::kit("BLAM_TEST_H3EK").map(|kit| kit.tags())
@@ -75,7 +76,7 @@ fn bake_shrine_clouds_sandstorm(tags: &Path) -> (RenderMethod, RenderMethodTempl
         "shaders/shader_templates/_6_0_0_0_0_0_0_3_0_0_0_0_0.render_method_template",
     )))
     .expect("parse rmt2 for shrine_clouds_sandstorm");
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(tags, p), BlendDialect::Halo3, 0.0)
+    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(tags, p), RenderMethodDialect::Halo3, 0.0)
         .expect("bake should succeed");
     (rmsh, rmt2)
 }
@@ -339,7 +340,7 @@ fn bake_for(tags: &Path, rmsh_rel: &str, rmt2_rel: &str) -> RenderMethod {
     let rmdf_rel = format!("{}.render_method_definition", rmsh.definition_path.replace('\\', "/"));
     let rmdf = RenderMethodDefinition::from_tag(&load_tag(&tags.join(&rmdf_rel))).unwrap();
     let rmt2 = RenderMethodTemplate::from_tag(&load_tag(&tags.join(rmt2_rel))).unwrap();
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(tags, p), BlendDialect::Halo3, 0.0).unwrap();
+    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(tags, p), RenderMethodDialect::Halo3, 0.0).unwrap();
     rmsh
 }
 
@@ -596,11 +597,11 @@ fn bake_is_idempotent() {
     )))
     .unwrap();
 
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), BlendDialect::Halo3, 0.0).unwrap();
+    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), RenderMethodDialect::Halo3, 0.0).unwrap();
     let first = rmsh.postprocess_definition.clone().unwrap();
 
     // Second bake call should be a no-op (idempotency guard).
-    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), BlendDialect::Halo3, 0.0).unwrap();
+    rmsh.bake(&rmdf, &rmt2, |p| load_rmop(&tags, p), RenderMethodDialect::Halo3, 0.0).unwrap();
     let second = rmsh.postprocess_definition.clone().unwrap();
 
     assert_eq!(first.real_constants, second.real_constants);

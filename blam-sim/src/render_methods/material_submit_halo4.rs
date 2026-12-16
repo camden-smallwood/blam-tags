@@ -3,9 +3,10 @@
 //! `material::update_constants`), and a hologram's light rig.
 
 use blam_tags::material::{
-    BakedMaterial, FunctionContext, MaterialAlphaBlendMode, PIXEL_REGISTERS, TEXTURE_TRANSFORM_REGISTERS, VERTEX_REGISTERS,
+    BakedMaterial, FunctionContext, PIXEL_REGISTERS, TEXTURE_TRANSFORM_REGISTERS, VERTEX_REGISTERS,
     postprocess_flags, update_constants,
 };
+use blam_tags::render_method::AlphaBlendMode;
 
 use std::sync::Arc;
 
@@ -51,7 +52,7 @@ pub enum H4Draw {
 /// `alpha_blend_additive_transparent`. Alpha-clipped shaders
 /// (`srf_char_hair`) clip below near-white under w = 1 and above it under
 /// w = −1, so one material's opaque and blended halves meet.
-pub fn blend_constant(state_mode: MaterialAlphaBlendMode) -> [f32; 4] {
+pub fn blend_constant(state_mode: AlphaBlendMode) -> [f32; 4] {
     blend_constant_in_view(state_mode, false)
 }
 
@@ -67,8 +68,8 @@ pub fn blend_constant(state_mode: MaterialAlphaBlendMode) -> [f32; 4] {
 /// the single-pass and particle VS scale theirs by y). z and w as
 /// [`blend_constant`]. Written to the VS's and the PS's constant (ids
 /// `0x1A0000`, `0x210008`).
-pub fn blend_constant_in_view(state_mode: MaterialAlphaBlendMode, atmosphere: bool) -> [f32; 4] {
-    use MaterialAlphaBlendMode as Mode;
+pub fn blend_constant_in_view(state_mode: AlphaBlendMode, atmosphere: bool) -> [f32; 4] {
+    use AlphaBlendMode as Mode;
     let (x, y) = if atmosphere {
         match state_mode {
             Mode::Additive | Mode::AddSrcTimesSrcAlpha | Mode::AlphaBlendAdditiveTransparent => (1.0, 0.0),
@@ -128,7 +129,7 @@ pub struct H4Submit {
     albedo_phases: u8,
     lit_phases: u8,
     /// `alpha_blend_mode` as baked, the state its own pass draws under.
-    alpha_blend_mode: MaterialAlphaBlendMode,
+    alpha_blend_mode: AlphaBlendMode,
     /// For a hologram, which kind: the alpha its pass 0 clips below.
     hologram: Option<HologramKind>,
     /// For a hologram, the screen materials its picture goes through.
@@ -282,8 +283,8 @@ impl H4Submit {
     /// passes 1 to 3, or none for an opaque one, which `handle_object_part`
     /// leaves out of them; the scene's blend is forced opaque for every
     /// hologram, as passes 0 and 2 set their own states.
-    pub fn hologram_blend(&self) -> Option<crate::render::render_blend::Gen3Blend> {
-        (self.alpha_blend_mode != MaterialAlphaBlendMode::Opaque)
+    pub fn hologram_blend(&self) -> Option<blam_tags::render_method::AlphaBlendMode> {
+        (self.alpha_blend_mode != AlphaBlendMode::Opaque)
             .then(|| crate::render_methods::material_halo4::h4_blend(self.alpha_blend_mode))
     }
 
@@ -371,24 +372,24 @@ impl H4Submit {
 
     /// The phases `draw`'s functions run for and the blend state the game
     /// sets for it.
-    fn phases_and_state(&self, draw: H4Draw) -> (u8, MaterialAlphaBlendMode) {
+    fn phases_and_state(&self, draw: H4Draw) -> (u8, AlphaBlendMode) {
         match draw {
             H4Draw::Albedo => (self.albedo_phases, self.alpha_blend_mode),
             H4Draw::Lit => (self.lit_phases, self.alpha_blend_mode),
             H4Draw::Fringe => (
                 // `single_pass_single_probe`, the fringe's entry.
                 blam_tags::material::entry_point_phase_mask(crate::render_methods::material_halo4::ENTRY_SINGLE_PASS_SINGLE_PROBE),
-                MaterialAlphaBlendMode::AlphaBlend,
+                AlphaBlendMode::AlphaBlend,
             ),
-            H4Draw::HologramOpaque => (self.lit_phases, MaterialAlphaBlendMode::Opaque),
-            H4Draw::HologramBlend => (self.lit_phases, MaterialAlphaBlendMode::AlphaBlendMax),
+            H4Draw::HologramOpaque => (self.lit_phases, AlphaBlendMode::Opaque),
+            H4Draw::HologramBlend => (self.lit_phases, AlphaBlendMode::AlphaBlendMax),
             H4Draw::HologramPostBloom => (self.lit_phases, self.alpha_blend_mode),
         }
     }
 
     /// The blend state the game sets for `draw` (`set_alpha_blend_mode`'s
     /// argument, [`blend_constant_in_view`]).
-    pub fn blend_state(&self, draw: H4Draw) -> MaterialAlphaBlendMode {
+    pub fn blend_state(&self, draw: H4Draw) -> AlphaBlendMode {
         self.phases_and_state(draw).1
     }
 
@@ -606,13 +607,13 @@ mod tests {
     /// leaves an opaque one out.
     #[test]
     fn a_post_bloom_hologram_draws_by_its_own_blend() {
-        use crate::render::render_blend::Gen3Blend;
+        use blam_tags::render_method::AlphaBlendMode;
         let mut baked = BakedMaterial::default();
         let opaque = H4Submit::new(baked.clone(), 1, 23, Some(HologramKind::Blended));
         assert_eq!(opaque.hologram_blend(), None, "an opaque hologram skips passes 2 and 3");
-        baked.alpha_blend_mode = MaterialAlphaBlendMode::AlphaBlend;
+        baked.alpha_blend_mode = AlphaBlendMode::AlphaBlend;
         let blended = H4Submit::new(baked, 1, 23, Some(HologramKind::Blended));
-        assert_eq!(blended.hologram_blend(), Some(Gen3Blend::AlphaBlend));
+        assert_eq!(blended.hologram_blend(), Some(AlphaBlendMode::AlphaBlend));
         let object = DrawnObject {
             values: None,
             time: 0.0,
@@ -621,7 +622,7 @@ mod tests {
         let drawn = blended.draw_values(H4Draw::HologramPostBloom, &object, IDENTITY);
         assert!(matches!(
             drawn.get("ps_material_blend_constant"),
-            Some(Gen3Value::Floats(constant)) if *constant == blend_constant(MaterialAlphaBlendMode::AlphaBlend)
+            Some(Gen3Value::Floats(constant)) if *constant == blend_constant(AlphaBlendMode::AlphaBlend)
         ));
         let pass_zero = blended.draw_values(H4Draw::HologramOpaque, &object, IDENTITY);
         assert_ne!(
@@ -748,7 +749,7 @@ mod tests {
     /// multiplies set z.
     #[test]
     fn the_blend_constant_follows_the_state_drawn() {
-        use MaterialAlphaBlendMode as Mode;
+        use AlphaBlendMode as Mode;
         assert_eq!(blend_constant(Mode::OpaqueAlphaBlend), [0.0, 1.0, 0.0, 1.0]);
         assert_eq!(blend_constant(Mode::AlphaBlend), [0.0, 1.0, 0.0, -1.0]);
         assert_eq!(blend_constant(Mode::AlphaBlendAdditiveTransparent), [0.0, 1.0, 0.0, -1.0]);
@@ -764,7 +765,7 @@ mod tests {
     /// with no fog every state's x is 0 and y 1.
     #[test]
     fn the_fogged_blend_constant_drops_the_additive_inscatter() {
-        use MaterialAlphaBlendMode as Mode;
+        use AlphaBlendMode as Mode;
         assert_eq!(blend_constant_in_view(Mode::AlphaBlend, true), [1.0, 1.0, 0.0, -1.0]);
         assert_eq!(blend_constant_in_view(Mode::Additive, true), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(blend_constant_in_view(Mode::AddSrcTimesSrcAlpha, true), [1.0, 0.0, 0.0, 1.0]);
@@ -785,14 +786,14 @@ mod tests {
     /// the PS's was already written.
     #[test]
     fn the_draw_writes_both_blend_constants() {
-        let baked = BakedMaterial { alpha_blend_mode: MaterialAlphaBlendMode::AlphaBlend, ..Default::default() };
+        let baked = BakedMaterial { alpha_blend_mode: AlphaBlendMode::AlphaBlend, ..Default::default() };
         let submit = H4Submit::new(baked, 1, 23, None);
         let object = DrawnObject { values: None, time: 0.0, owner: 0 };
         let drawn = submit.draw_values(H4Draw::Lit, &object, IDENTITY);
-        let expected = Gen3Value::Floats(blend_constant(MaterialAlphaBlendMode::AlphaBlend));
+        let expected = Gen3Value::Floats(blend_constant(AlphaBlendMode::AlphaBlend));
         assert_eq!(drawn.get("ps_material_blend_constant"), Some(&expected));
         assert_eq!(drawn.get("vs_material_blend_constant"), Some(&expected));
-        assert_eq!(submit.blend_state(H4Draw::Fringe), MaterialAlphaBlendMode::AlphaBlend);
+        assert_eq!(submit.blend_state(H4Draw::Fringe), AlphaBlendMode::AlphaBlend);
     }
 
     /// F15 H2A-VEH: the scorpion chassis' `reflection_map` (bitmap flag

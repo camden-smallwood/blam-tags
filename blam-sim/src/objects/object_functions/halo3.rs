@@ -15,7 +15,7 @@
 //! Reach `object_get_function_value` 0x82B4B2C0, Halo 4 0x82A92870, which
 //! asks its `function switches` after the functions, before the parent) and
 //! hash `random_constant` the same way; their object parts claim names of
-//! their own ([`RestGame`]: Reach `object_compute_function_value`
+//! their own ([`Halo3TypeExports::game`]: Reach `object_compute_function_value`
 //! 0x82B52C00, Halo 4 0x82BD95E0). Their unit parts gate the seat powers as
 //! Halo 3's does (Reach `unit_compute_function_value` 0x82BA2670, Halo 4
 //! 0x82A7B660: claimed only with the seat's power-valid bit) and their
@@ -33,30 +33,7 @@ use crate::objects::object_functions::read::{FunctionValues, TypeExporter};
 use crate::tag_files::tag_fields::{elements, object_block};
 use crate::math::random_math::{high16_over_65535, lcg_step};
 use blam_tags::TagFile;
-
-/// Whose `object_compute_function_value` an object's own part follows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestGame {
-    /// Halo 3 and ODST (`OBJECT_REST`).
-    Halo3,
-    /// Reach (`REACH_OBJECT_REST`).
-    Reach,
-    /// Halo 4 (`HALO4_OBJECT_REST`).
-    Halo4,
-}
-
-impl RestGame {
-    /// The rules of `game`, none for a game before Halo 3.
-    pub fn of(game: blam_tags::game::GameId) -> Option<Self> {
-        use blam_tags::game::GameId;
-        match game {
-            GameId::Halo3 | GameId::Halo3Odst => Some(Self::Halo3),
-            GameId::HaloReach => Some(Self::Reach),
-            GameId::Halo4 | GameId::Halo2Amp => Some(Self::Halo4),
-            _ => None,
-        }
-    }
-}
+use blam_tags::game::GameFamily;
 
 /// The game seconds an object has stood at rest when the level is still:
 /// the still's moment ([`STILL_TIME`](crate::game::game_time::STILL_TIME)).
@@ -443,8 +420,10 @@ const CREATURE_REST: &[(&str, f32)] = &[("shooting", 0.0)];
 /// and what of its definition and model decides the rest.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Halo3TypeExports {
-    /// Whose object part comes first.
-    pub game: RestGame,
+    /// Whose object part comes first: a gen3 family's (Halo 3 and ODST's
+    /// `OBJECT_REST`, Reach's `REACH_OBJECT_REST`, Halo 4's
+    /// `HALO4_OBJECT_REST`).
+    pub game: GameFamily,
     pub kind: Halo3Kind,
     /// The model's damage info has a body / a shield
     /// (`object_initialize_vitality`, Ares `damage.cpp:636`).
@@ -462,7 +441,7 @@ pub struct Halo3TypeExports {
 
 impl Halo3TypeExports {
     /// For `object` of `game` (its group decides the parts) and its `model`.
-    pub fn of(game: RestGame, object: &TagFile, model: Option<&TagFile>) -> Self {
+    pub fn of(game: GameFamily, object: &TagFile, model: Option<&TagFile>) -> Self {
         let kind = Halo3Kind::of_group(object.header.group_tag);
         let damage = model.and_then(|model| elements(model.root(), "new damage info").first().copied());
         // Halo 3 holds the maximums in the damage info itself; Reach and
@@ -493,9 +472,9 @@ impl Halo3TypeExports {
 
     fn tables(&self) -> Vec<&'static [(&'static str, f32)]> {
         let mut tables = vec![match self.game {
-            RestGame::Halo3 => OBJECT_REST,
-            RestGame::Reach => REACH_OBJECT_REST,
-            RestGame::Halo4 => HALO4_OBJECT_REST,
+            GameFamily::Reach => REACH_OBJECT_REST,
+            GameFamily::Halo4 => HALO4_OBJECT_REST,
+            GameFamily::Halo3 | GameFamily::Halo1 | GameFamily::Halo2 => OBJECT_REST,
         }];
         if self.kind.is_unit() {
             tables.push(UNIT_REST);
@@ -503,7 +482,7 @@ impl Halo3TypeExports {
         match self.kind {
             Halo3Kind::Biped => {
                 tables.push(BIPED_REST);
-                if self.game != RestGame::Halo3 {
+                if self.game != GameFamily::Halo3 {
                     tables.push(REACH_BIPED_EXTRA);
                 }
             }
@@ -533,7 +512,7 @@ impl Halo3TypeExports {
             "shield_vitality" | "active_shield_vitality" => flag(self.has_shield),
             // Halo 4's object part: seconds since creation over 5. Its
             // equipment's `age` is this one: the object part answers first.
-            "age" if self.game == RestGame::Halo4 => REST_SECONDS / 5.0,
+            "age" if self.game == GameFamily::Halo4 => REST_SECONDS / 5.0,
             // `variant_index` 0: `(0 + 1) / count`.
             "variant" if self.variants > 0 => 1.0 / self.variants as f32,
             // Reach's `weapon_compute_function_value` (reach_tag_test
@@ -542,7 +521,7 @@ impl Halo3TypeExports {
             // 1, `inventory_unit_index` set), not holstered and done turning
             // on; a weapon lying where it was placed reads 0 (Halo 3's
             // `weapon_compute_function_value` gives it 1).
-            "turned_on" if self.kind == Halo3Kind::Weapon && self.game == RestGame::Reach => 0.0,
+            "turned_on" if self.kind == Halo3Kind::Weapon && self.game == GameFamily::Reach => 0.0,
             "primary_ammunition" if self.kind == Halo3Kind::Weapon => ammunition(self.magazines[0]),
             "secondary_ammunition" if self.kind == Halo3Kind::Weapon => ammunition(self.magazines[1]),
             "primary_ammunition_ones" if self.kind == Halo3Kind::Weapon => primary_rounds.map_or(0.0, |r| r.rem_euclid(10) as f32 * 0.1),
@@ -605,7 +584,7 @@ pub fn halo3_rest_inputs(object: u32, variant: Option<(usize, usize)>, device: O
 /// `object`'s functions with `game`'s exporters at rest, or none for a tag
 /// with no `functions` block. `model` is the object's, for its damage info
 /// and variants.
-pub fn read_gen3_object_functions(game: RestGame, object: &TagFile, model: Option<&TagFile>) -> Option<crate::objects::object_functions::ObjectFunctions> {
+pub fn read_gen3_object_functions(game: GameFamily, object: &TagFile, model: Option<&TagFile>) -> Option<crate::objects::object_functions::ObjectFunctions> {
     let mut functions = crate::objects::object_functions::read_object_functions(object, model)?;
     functions.rules = crate::objects::object_functions::FunctionRules::FirstOfNameAnswers;
     functions.exports = Some(std::sync::Arc::new(Halo3TypeExports::of(game, object, model)));
@@ -640,7 +619,7 @@ pub fn halo3_test_functions(group: [u8; 4], powered_seats: usize, functions: &[(
         switches: Vec::new(),
         rules: crate::objects::object_functions::FunctionRules::FirstOfNameAnswers,
         exports: Some(std::sync::Arc::new(Halo3TypeExports {
-            game: RestGame::Halo3,
+            game: GameFamily::Halo3,
             kind: Halo3Kind::of_group(u32::from_be_bytes(group)),
             has_body: true,
             has_shield: false,

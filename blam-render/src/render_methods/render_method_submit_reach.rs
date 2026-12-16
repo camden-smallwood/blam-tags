@@ -53,7 +53,7 @@ use blam_sim::objects::object_functions::FunctionValues;
 use blam_sim::render::render_exposure::stops_alt_exposure;
 use blam_sim::render::render_exposure::stops_exposure;
 use blam_sim::render::parameter_animation_gen3::Gen3Animated;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
@@ -147,9 +147,9 @@ pub const PRT_AMBIENT: EntryName = EntryName("reach_object_prt_ambient");
 
 /// The rmdf entry [`PRT_AMBIENT`] translates for a method of `blend`
 /// (see there); `None` where the method has neither.
-pub fn reach_prt_entry(entry_points: &[String], blend: Gen3Blend) -> Option<&'static str> {
+pub fn reach_prt_entry(entry_points: &[String], blend: AlphaBlendMode) -> Option<&'static str> {
     let has = |entry: &str| entry_points.iter().any(|known| known == entry);
-    if blend == Gen3Blend::Opaque {
+    if blend == AlphaBlendMode::Opaque {
         has("static_prt_ambient").then_some("static_prt_ambient")
     } else {
         (has("single_pass_single_probe") && has("single_pass_single_probe_ambient")).then_some("single_pass_single_probe_ambient")
@@ -205,7 +205,7 @@ pub fn decal_bias() -> DepthBiasKey {
 /// only, its RGB alone where the decal leaves the specular mask in alpha
 /// (`render_mesh_part_default`, Reach X360 `0x826754D8`: only a `modulate`
 /// specular writes alpha), and never the normal target.
-pub fn decal_state(blend: Gen3Blend, two_sided: bool, modulates_specular: bool) -> PassState {
+pub fn decal_state(blend: AlphaBlendMode, two_sided: bool, modulates_specular: bool) -> PassState {
     let mut state = pass_state(DECAL, blend, two_sided);
     state.depth_write = false;
     state.bias = decal_bias();
@@ -216,7 +216,7 @@ pub fn decal_state(blend: Gen3Blend, two_sided: bool, modulates_specular: bool) 
 
 /// A post-lighting decal's state: blended among the transparents
 /// (`blended_material_state`) with the decal bias.
-pub fn post_lighting_decal_state(blend: Gen3Blend, two_sided: bool) -> PassState {
+pub fn post_lighting_decal_state(blend: AlphaBlendMode, two_sided: bool) -> PassState {
     let mut state = pass_state(LIT, blend, two_sided);
     state.depth_write = false;
     state.bias = decal_bias();
@@ -434,9 +434,9 @@ pub fn handedness_w(normal: [f32; 3], tangent: [f32; 3], binormal: [f32; 3]) -> 
 /// The entries the GL preview draws a Reach method with (`compile_passes`):
 /// `(ALBEDO, "albedo")` first for an opaque method that has it, then the lit
 /// entry. `None` where the definition has no lit entry.
-pub fn reach_entries(entry_points: &[String], blend: Gen3Blend) -> Option<Vec<(EntryName, &'static str)>> {
+pub fn reach_entries(entry_points: &[String], blend: AlphaBlendMode) -> Option<Vec<(EntryName, &'static str)>> {
     let has = |entry: &str| entry_points.iter().any(|known| known == entry);
-    let opaque = blend == Gen3Blend::Opaque;
+    let opaque = blend == AlphaBlendMode::Opaque;
     let mut lit = ["static_sh", "static_per_vertex", "default", "albedo"].into_iter().find(|entry| has(entry))?;
     if !opaque && has("single_pass_single_probe") {
         lit = "single_pass_single_probe";
@@ -982,7 +982,7 @@ impl ReachMaterial {
     /// no fragment stage (the GL preview masks every colour channel off).
     /// Whether it was added.
     pub fn add_object_shadow_generate(&mut self, state: PassState) -> bool {
-        if self.gen3.blend != Gen3Blend::Opaque || self.gen3.decal || self.albedo_decal || self.gen3.shadow_generate.is_none() || self.entry_pass(OBJECT_SHADOW_GENERATE).is_some() {
+        if self.gen3.blend != AlphaBlendMode::Opaque || self.gen3.decal || self.albedo_decal || self.gen3.shadow_generate.is_none() || self.entry_pass(OBJECT_SHADOW_GENERATE).is_some() {
             return false;
         }
         // The object's own shadow generate (entry 10, `c_lightmap_shadows_
@@ -1113,7 +1113,7 @@ impl ReachMaterial {
         let groups = sampler_groups(&self.gen3);
         let states: Vec<(&str, u32)> = groups.iter().map(|(name, id)| (name.as_str(), *id)).collect();
         let (vertex, fragment, interface, stages) = translate_entry(shaders, &definition, &options, name, spec, depth, &states)?;
-        let state = pass_state(LIT, Gen3Blend::Additive, two_sided);
+        let state = pass_state(LIT, AlphaBlendMode::Additive, two_sided);
         let pass = PassRef { vertex, fragment, layout: spec.layout.id(), interface: Some(interface.clone()), state };
         self.stages.extend(stages);
         self.passes.push(EntryPass { entry: DYNAMIC_LIGHT, pass, interface });
@@ -1161,7 +1161,7 @@ impl ReachMaterial {
         use crate::render::render_lightmap_shadows::SHADOW_GENERATE;
         use crate::render::render_lightmap_shadows::alpha_tested;
         let options: Vec<usize> = method.options.iter().map(|option| (*option).max(0) as usize).collect();
-        if self.gen3.blend != Gen3Blend::Opaque || self.gen3.decal || self.albedo_decal || !definition.entry_points.iter().any(|e| e == "shadow_generate") || self.entry_pass(SHADOW_GENERATE).is_some() {
+        if self.gen3.blend != AlphaBlendMode::Opaque || self.gen3.decal || self.albedo_decal || !definition.entry_points.iter().any(|e| e == "shadow_generate") || self.entry_pass(SHADOW_GENERATE).is_some() {
             return false;
         }
         let state = crate::render::render_lightmap_shadows_reach::shadow_generate_state(0.0, 0.0);
@@ -1304,7 +1304,7 @@ impl ReachMaterial {
     /// Whether its parts draw among the transparents: a blended method, but
     /// never a pre-lighting decal (it draws at [`DECAL`] alone).
     pub fn blended(&self) -> bool {
-        self.gen3.blend != Gen3Blend::Opaque && !self.albedo_decal
+        self.gen3.blend != AlphaBlendMode::Opaque && !self.albedo_decal
     }
 
     /// Whether it is a decal drawn before the lights ([`DECAL`]).
@@ -1895,15 +1895,15 @@ mod tests {
     #[test]
     fn entries_follow_the_gl_preview_for_reach() {
         let full = definition(&["albedo", "static_sh", "static_per_vertex", "single_pass_single_probe"]);
-        assert_eq!(reach_entries(&full, Gen3Blend::Opaque), Some(vec![(ALBEDO, "albedo"), (LIT, "static_sh")]));
-        assert_eq!(reach_entries(&full, Gen3Blend::AlphaBlend), Some(vec![(LIT, "single_pass_single_probe")]));
+        assert_eq!(reach_entries(&full, AlphaBlendMode::Opaque), Some(vec![(ALBEDO, "albedo"), (LIT, "static_sh")]));
+        assert_eq!(reach_entries(&full, AlphaBlendMode::AlphaBlend), Some(vec![(LIT, "single_pass_single_probe")]));
         // Halo 3's rule (`halo3::materials::lit_entry`) keeps the first static
         // entry for a blended method too: Reach's single-pass swap is the
         // difference this case catches.
-        assert_ne!(reach_entries(&full, Gen3Blend::AlphaBlend), Some(vec![(LIT, "static_sh")]));
+        assert_ne!(reach_entries(&full, AlphaBlendMode::AlphaBlend), Some(vec![(LIT, "static_sh")]));
         let static_only = definition(&["albedo", "static_per_vertex"]);
-        assert_eq!(reach_entries(&static_only, Gen3Blend::Additive), Some(vec![(LIT, "static_per_vertex")]));
-        assert_eq!(reach_entries(&definition(&["shadow_generate"]), Gen3Blend::Opaque), None);
+        assert_eq!(reach_entries(&static_only, AlphaBlendMode::Additive), Some(vec![(LIT, "static_per_vertex")]));
+        assert_eq!(reach_entries(&definition(&["shadow_generate"]), AlphaBlendMode::Opaque), None);
     }
 
     /// `compile_passes`' `prt[0]` for Reach: an opaque method's
@@ -1916,11 +1916,11 @@ mod tests {
     #[test]
     fn prt_entries_follow_compile_passes() {
         let both = definition(&["static_sh", "static_prt_ambient", "single_pass_single_probe", "single_pass_single_probe_ambient"]);
-        assert_eq!(reach_prt_entry(&both, Gen3Blend::Opaque), Some("static_prt_ambient"));
-        assert_eq!(reach_prt_entry(&both, Gen3Blend::AlphaBlend), Some("single_pass_single_probe_ambient"));
+        assert_eq!(reach_prt_entry(&both, AlphaBlendMode::Opaque), Some("static_prt_ambient"));
+        assert_eq!(reach_prt_entry(&both, AlphaBlendMode::AlphaBlend), Some("single_pass_single_probe_ambient"));
         let no_single = definition(&["static_sh", "static_prt_ambient", "single_pass_single_probe_ambient"]);
-        assert_eq!(reach_prt_entry(&no_single, Gen3Blend::AlphaBlend), None, "the ambient twin goes with the single-pass entry");
-        assert_eq!(reach_prt_entry(&definition(&["static_sh"]), Gen3Blend::Opaque), None);
+        assert_eq!(reach_prt_entry(&no_single, AlphaBlendMode::AlphaBlend), None, "the ambient twin goes with the single-pass entry");
+        assert_eq!(reach_prt_entry(&definition(&["static_sh"]), AlphaBlendMode::Opaque), None);
         assert_ne!(reach_prt_layout_id(), reach_skinned_layout().id());
         let prt = WgpuInterface {
             attributes: vec![blam_shade::interface::Attribute { semantic: "BLENDWEIGHT1".to_owned(), location: 0, ty: ValueType::Float }],
@@ -1969,19 +1969,19 @@ mod tests {
     /// pass has no bias and writes every target.
     #[test]
     fn decals_draw_into_the_albedo_as_the_gl_preview_does() {
-        let leave = decal_state(Gen3Blend::AlphaBlend, false, false);
+        let leave = decal_state(AlphaBlendMode::AlphaBlend, false, false);
         assert!(!leave.depth_write);
         assert_eq!(leave.write_mask, [wgpu::ColorWrites::COLOR.bits() as u8, 0, 0, 0]);
         let bias = leave.bias.state();
         assert_eq!((bias.constant, bias.slope_scale), (crate::effects::decals::DECAL_FLOAT_BIAS, 0.5), "Halo 3's float bias and GL's -0.5, reversed");
         let gl_steps = (0.000_005 * blam_sim::render::render_view::DEPTH_UNITS).round() as i32;
         assert_ne!(bias.constant, gl_steps, "GL's 24-bit constant in float steps (84) is the control: too small on float depth");
-        let modulate = decal_state(Gen3Blend::Multiply, false, true);
+        let modulate = decal_state(AlphaBlendMode::Multiply, false, true);
         assert_eq!(modulate.write_mask[0], wgpu::ColorWrites::ALL.bits() as u8);
-        let lit = pass_state(LIT, Gen3Blend::AlphaBlend, false);
+        let lit = pass_state(LIT, AlphaBlendMode::AlphaBlend, false);
         assert_eq!(lit.bias, DepthBiasKey::NONE);
         assert_ne!(lit.write_mask, leave.write_mask);
-        let post = post_lighting_decal_state(Gen3Blend::AlphaBlend, false);
+        let post = post_lighting_decal_state(AlphaBlendMode::AlphaBlend, false);
         assert_eq!((post.bias, post.blend), (decal_bias(), lit.blend));
     }
 

@@ -32,7 +32,8 @@ use std::sync::{Arc, RwLock};
 
 use blam_sim::geometry::geometry_definitions::LevelMesh;
 use blam_sim::physics::collisions::LeafLocator;
-use blam_sim::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
+use blam_sim::scenario::scenario_constants::{BspIndex, BspMask};
+use blam_tags::game::GameFamily;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_tags::math::{RealMatrix4x3, RealPoint3d};
@@ -426,17 +427,17 @@ pub fn build_level_scene(level: &Level) -> LevelScene {
                     lighting: InstanceLighting::None,
                     cubemap: None,
                     fade: match family {
-                        LevelFamily::Halo3 => FadeRange::halo3_instance(instance.fade_pixels, default_fade),
+                        GameFamily::Halo3 => FadeRange::halo3_instance(instance.fade_pixels, default_fade),
                         // MCC's instance LOD at the tags' usual throttle (1):
                         // the composes put the level's own throttle on.
-                        LevelFamily::Reach if instance.imposter_transition_distance > 0.0 => FadeRange::transition_lod(
+                        GameFamily::Reach if instance.imposter_transition_distance > 0.0 => FadeRange::transition_lod(
                             instance.imposter_transition_distance,
                             crate::structures::structure_instance_imposters_reach::mcc_instance_lod_modifier(
                                 blam_sim::structures::structure_instance_imposters_reach::ImposterRules::Reach,
                                 crate::structures::structure_instance_imposters_reach::REACH_TAG_INSTANCE_LOD_MODIFIER,
                             ),
                         ),
-                        LevelFamily::Halo4 if instance.imposter_transition_distance > 0.0 => FadeRange::transition_lod(
+                        GameFamily::Halo4 if instance.imposter_transition_distance > 0.0 => FadeRange::transition_lod(
                             instance.imposter_transition_distance,
                             crate::structures::structure_instance_imposters_reach::mcc_instance_lod_modifier(
                                 blam_sim::structures::structure_instance_imposters_reach::ImposterRules::Halo4,

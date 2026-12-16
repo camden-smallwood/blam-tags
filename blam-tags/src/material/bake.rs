@@ -4,10 +4,10 @@
 
 use super::submit::{color_degamma, degamma_lanes, scalar_lanes};
 use super::{
-    Material, MaterialAlphaBlendMode, MaterialFunctionParameter, MaterialFunctionType, MaterialParameter, MaterialParameterType, MaterialShader,
+    Material, MaterialFunctionParameter, MaterialFunctionType, MaterialParameter, MaterialParameterType, MaterialShader,
     bitmap_flags, shader_flags,
 };
-use crate::render_method::{GlobalSortLayer, DEFAULT_BITMAP};
+use crate::render_method::{AlphaBlendMode, GlobalSortLayer, DEFAULT_BITMAP};
 
 /// What the bake needs to know of the kit's bitmaps.
 pub trait BitmapLookup {
@@ -99,7 +99,7 @@ pub struct BakedMaterial {
     pub functions: Vec<BakedFunction>,
     /// `extern parameters`: index, register, offset, phase mask.
     pub externs: Vec<[u8; 4]>,
-    pub alpha_blend_mode: MaterialAlphaBlendMode,
+    pub alpha_blend_mode: AlphaBlendMode,
     pub layer_blend_mode: LayerBlendMode,
     /// `materialPostprocessFlags`.
     pub flags: u16,
@@ -414,7 +414,7 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
         }
     }
     if shader.flags & shader_flags::IS_VOLUME_FOG != 0 {
-        baked.alpha_blend_mode = MaterialAlphaBlendMode::Additive;
+        baked.alpha_blend_mode = AlphaBlendMode::Additive;
     }
     baked
 }

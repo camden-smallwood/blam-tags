@@ -52,7 +52,7 @@ use crate::gpu_particle::tracer_gpu_halo4::H4TracerMaterial as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use blam_tags::material::MaterialAlphaBlendMode;
+use blam_tags::render_method::AlphaBlendMode;
 
 use crate::render_methods::render_method_submit_halo4::H4ObjectValues;
 use crate::render_methods::render_method_submit_halo4::normal_axis;
@@ -268,7 +268,7 @@ struct TrailFrame {
     values: H4ObjectValues,
     functions: Gen3Values,
     baked: Gen3Values,
-    mode: MaterialAlphaBlendMode,
+    mode: AlphaBlendMode,
     members: Vec<(String, Vec<f32>)>,
     states: StorageData,
     /// It draws this frame (more than one profile, shown).

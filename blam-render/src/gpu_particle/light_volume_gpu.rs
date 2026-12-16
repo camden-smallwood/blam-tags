@@ -54,7 +54,7 @@ use blam_sim::effects::particles::ParticleDraw;
 use blam_sim::effects::particles::particle_exposure;
 use blam_sim::effects::light_volumes::Gen3LightVolumeAt;
 use blam_sim::render::render_exposure::H3_RENDER_EXPOSURE;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::render::render_view::View;
 use crate::effects::effects::add_part;
 use crate::effects::effects::placeholder_mesh;
@@ -139,7 +139,7 @@ impl LevelVolume {
                 let (extinction, inscatter) = compute_scattering(atmosphere, world.eye, transform_point(to_world, centre));
                 for k in 0..3 {
                     color[k] *= extinction[k];
-                    add[k] = if self.at.blend() == Gen3Blend::Multiply { 0.0 } else { inscatter[k] * exposure[0] };
+                    add[k] = if self.at.blend() == AlphaBlendMode::Multiply { 0.0 } else { inscatter[k] * exposure[0] };
                 }
             }
             for mut corner in ce_world_corners(quad.corners, color, to_world, [0.0, 0.0, 1.0]) {
@@ -293,12 +293,12 @@ impl LevelContrail {
 /// (`particle_exposure`), is scaled by to stand at the view's: `beam_fx`'s
 /// `V_ILLUM_EXPOSURE` for additive and `add_src_times_srcalpha`
 /// (`BLEND_MODE_SELF_ILLUM`), `v_exposure.x` for the rest, none for a multiply.
-pub fn strip_exposure_scale(blend: Gen3Blend, [exposure, illum]: [f32; 2]) -> f32 {
-    if blend == Gen3Blend::Multiply {
+pub fn strip_exposure_scale(blend: AlphaBlendMode, [exposure, illum]: [f32; 2]) -> f32 {
+    if blend == AlphaBlendMode::Multiply {
         return 1.0;
     }
     let fixed = particle_exposure(blend, true, false, 0.0);
-    let wanted = if matches!(blend, Gen3Blend::Additive | Gen3Blend::AddSrcTimesSrcAlpha) { illum } else { exposure };
+    let wanted = if matches!(blend, AlphaBlendMode::Additive | AlphaBlendMode::AddSrcTimesSrcAlpha) { illum } else { exposure };
     wanted / fixed
 }
 
@@ -330,8 +330,8 @@ impl LevelPart {
 /// What a Halo 3 volume's colour, built at the object preview's fixed
 /// exposure ([`H3_RENDER_EXPOSURE`]), is scaled by to stand at the view's:
 /// `V_ILLUM_EXPOSURE` (`[1]`) unless the blend multiplies, which takes none.
-pub fn volume_exposure_scale(blend: Gen3Blend, [_, illum]: [f32; 2]) -> f32 {
-    if blend == Gen3Blend::Multiply { 1.0 / H3_RENDER_EXPOSURE } else { illum / H3_RENDER_EXPOSURE }
+pub fn volume_exposure_scale(blend: AlphaBlendMode, [_, illum]: [f32; 2]) -> f32 {
+    if blend == AlphaBlendMode::Multiply { 1.0 / H3_RENDER_EXPOSURE } else { illum / H3_RENDER_EXPOSURE }
 }
 
 #[derive(Default)]
@@ -490,9 +490,9 @@ mod tests {
     #[test]
     fn volumes_stand_at_the_views_illumination_exposure() {
         let fixed = [H3_RENDER_EXPOSURE; 2];
-        assert!((volume_exposure_scale(Gen3Blend::AddSrcTimesSrcAlpha, fixed) - 1.0).abs() < 1e-6, "control: the preview's own");
-        assert!((volume_exposure_scale(Gen3Blend::AddSrcTimesSrcAlpha, [0.1, 1.8]) * H3_RENDER_EXPOSURE - 1.8).abs() < 1e-5, "illum, not v_exposure.x");
-        assert!((volume_exposure_scale(Gen3Blend::Multiply, [0.1, 1.8]) * H3_RENDER_EXPOSURE - 1.0).abs() < 1e-6, "a multiply takes no exposure");
+        assert!((volume_exposure_scale(AlphaBlendMode::AddSrcTimesSrcAlpha, fixed) - 1.0).abs() < 1e-6, "control: the preview's own");
+        assert!((volume_exposure_scale(AlphaBlendMode::AddSrcTimesSrcAlpha, [0.1, 1.8]) * H3_RENDER_EXPOSURE - 1.8).abs() < 1e-5, "illum, not v_exposure.x");
+        assert!((volume_exposure_scale(AlphaBlendMode::Multiply, [0.1, 1.8]) * H3_RENDER_EXPOSURE - 1.0).abs() < 1e-6, "a multiply takes no exposure");
     }
 }
 
@@ -594,7 +594,7 @@ pub fn origin_sort_offset(forward: [f32; 3], origin: [f32; 3], bias: f32) -> f32
 
 /// A volume's quads as the shared quad records: each profile's corners and
 /// colour, under `blend`.
-pub fn volume_records(quads: &[blam_sim::render::render_quads::AntennaQuad], image: &Arc<blam_sim::bitmaps::bitmap_images::Image>, blend: Gen3Blend) -> Vec<u8> {
+pub fn volume_records(quads: &[blam_sim::render::render_quads::AntennaQuad], image: &Arc<blam_sim::bitmaps::bitmap_images::Image>, blend: AlphaBlendMode) -> Vec<u8> {
     let mut floats = Vec::with_capacity(quads.len().min(QUADS_PER_SLOT) * 6 * 32);
     for quad in quads.iter().take(QUADS_PER_SLOT) {
         let sprite = QuadSprite { image: Arc::clone(image), look: QuadLook::Widget(blend), corners: quad.corners, colors: [quad.color; 4], flare: None };
@@ -808,13 +808,13 @@ mod tests_object_volumes {
     #[test]
     fn records_are_one_widget_quad_a_profile() {
         let quad = AntennaQuad { corners: [[0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0, 1.0]], color: [0.5, 0.25, 1.0, 0.75] };
-        let bytes = volume_records(&[quad, quad], &image(), Gen3Blend::Additive);
+        let bytes = volume_records(&[quad, quad], &image(), AlphaBlendMode::Additive);
         assert_eq!(bytes.len(), 2 * 6 * RECORD_FLOATS * 4);
         let first: Vec<f32> = bytes.chunks(4).take(RECORD_FLOATS).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         assert_eq!(first[3], 0.0, "a plain quad, not a flare");
         assert_eq!(&first[8..12], &[0.5, 0.25, 1.0, 0.75]);
         let many = vec![quad; QUADS_PER_SLOT + 3];
-        assert_eq!(volume_records(&many, &image(), Gen3Blend::Additive).len(), QUADS_PER_SLOT * 6 * RECORD_FLOATS * 4);
+        assert_eq!(volume_records(&many, &image(), AlphaBlendMode::Additive).len(), QUADS_PER_SLOT * 6 * RECORD_FLOATS * 4);
     }
 
     /// The layers map as the particle materials map them.

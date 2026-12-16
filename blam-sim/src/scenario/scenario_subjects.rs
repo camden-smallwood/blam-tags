@@ -41,7 +41,8 @@ use blam_tags_definitions::runtime::TagReference;
 
 use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::{MergeLog, MergeSource, Placement, PlacementSource, ScenarioError, tag_ref};
-use crate::scenario::scenario_constants::{BspIndex, LevelFamily};
+use crate::scenario::scenario_constants::BspIndex;
+use blam_tags::game::GameFamily;
 use crate::scenario::scenario_resources::{RESOURCE_TYPES, load_resources, resource_references};
 use crate::tag_files::{BackendTags, TagRef};
 
@@ -1030,16 +1031,16 @@ pub fn read_subjects(root: TagStruct<'_>, game: GameId) -> SubjectTable {
 /// comments, dumplings) come after those.
 pub fn read_subjects_merged(p: &BackendTags, path: &str) -> Result<SubjectTable, ScenarioError> {
     let game = p.game();
-    let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
+    let family = game.family().ok_or(ScenarioError::UnsupportedGame(game))?;
     let root_tag = p.read_tag_shared("scenario", path)?;
     let root = root_tag.root();
     let root_layer = Layer { root, source: PlacementSource::Scenario, kind: LayerKind::Root };
     let mut merges = MergeLog::default();
     let mut table = match family {
-        LevelFamily::Halo1 | LevelFamily::Halo4 => {
+        GameFamily::Halo1 | GameFamily::Halo4 => {
             // Halo CE's children stay out, as in `scenario_load` (Sapien's
             // scenario postprocess never merges them).
-            let children = if family == LevelFamily::Halo1 {
+            let children = if family == GameFamily::Halo1 {
                 Vec::new()
             } else {
                 crate::scenario::scenario_children_halo4::load_children(p, root, &mut merges)
@@ -1048,7 +1049,7 @@ pub fn read_subjects_merged(p: &BackendTags, path: &str) -> Result<SubjectTable,
             layers.extend(children.iter().map(|(tag, source)| Layer { root: tag.root(), source: *source, kind: LayerKind::Child }));
             read_layers(game, rows_for(game), &layers, &[])
         }
-        LevelFamily::Halo2 | LevelFamily::Halo3 | LevelFamily::Reach => {
+        GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach => {
             let resources = load_resources(p, root, &mut merges);
             let extras = load_extra_resources(p, root, game, &mut merges);
             // A primary resource that loaded owns its blocks; the root's
@@ -1111,7 +1112,7 @@ struct Layer<'a> {
 impl Layer<'_> {
     /// The row's first hop and palette block in this tag, or `None` when the
     /// row is not read from it.
-    fn view(&self, row: &SubjectBlock, owned: &[&str], family: Option<LevelFamily>) -> Option<(&'static str, Option<&'static str>)> {
+    fn view(&self, row: &SubjectBlock, owned: &[&str], family: Option<GameFamily>) -> Option<(&'static str, Option<&'static str>)> {
         let own = (row.block[0], row.palette.map(|p| p.block));
         match self.kind {
             LayerKind::Root => match row.resource {
@@ -1119,7 +1120,7 @@ impl Layer<'_> {
                 _ => Some(own),
             },
             // Halo CE's merge skips the children's player starting locations.
-            LayerKind::Child if family == Some(LevelFamily::Halo1) && row.id == SubjectBlockId::PlayerStartingLocation => None,
+            LayerKind::Child if family == Some(GameFamily::Halo1) && row.id == SubjectBlockId::PlayerStartingLocation => None,
             LayerKind::Child => Some(own),
             LayerKind::Resource(group) => match row.resource {
                 Some(r) if r.group == group => Some((r.block, r.palette)),
@@ -1137,7 +1138,7 @@ impl Layer<'_> {
 }
 
 fn read_layers(game: GameId, rows: impl Iterator<Item = &'static SubjectBlock>, layers: &[Layer<'_>], owned: &[&str]) -> SubjectTable {
-    let family = LevelFamily::of(game);
+    let family = game.family();
     let mut table = SubjectTable {
         game,
         blocks: rows.map(|row| SubjectBlockRead { row, elements: Vec::new() }).collect(),
@@ -1945,7 +1946,7 @@ mod tests {
     }
 
     fn has_resources(game: GameId) -> bool {
-        matches!(LevelFamily::of(game), Some(LevelFamily::Halo2 | LevelFamily::Halo3 | LevelFamily::Reach))
+        matches!(game.family(), Some(GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach))
     }
 
     #[test]
@@ -1983,7 +1984,7 @@ mod tests {
             assert_eq!(ids.len(), n, "{}: an id has two rows", game.as_str());
             // Every object type the engine creates has its row (Halo 3 shares
             // ODST's creation table, whose arg devices it has no block for).
-            let family = LevelFamily::of(game).expect("a level family");
+            let family = game.family().expect("a level family");
             for &kind in ObjectType::creation_order(family) {
                 if game == GameId::Halo3 && kind == ObjectType::ArgDevice {
                     continue;
@@ -2329,7 +2330,7 @@ mod tests {
                 // child's (Halo CE's children never add theirs; no resource
                 // owns the block).
                 let mut direct = direct_count(&mut k, path, "player starting locations");
-                if LevelFamily::of(game) == Some(LevelFamily::Halo4) {
+                if game.family() == Some(GameFamily::Halo4) {
                     for child in table.merges.sources.iter().filter(|s| s.group == "scenario") {
                         direct += direct_count(&mut k, &child.path, "player starting locations");
                     }

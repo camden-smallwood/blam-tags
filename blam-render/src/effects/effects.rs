@@ -448,7 +448,7 @@ impl EffectsLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::render::render_blend::Gen3Blend;
+    use blam_tags::render_method::AlphaBlendMode;
     use blam_sim::camera::flying_camera::FlyingCamera;
     use crate::render::render_visibility::VisibleSet;
     use crate::render_methods::render_method_submit::MaterialPasses;
@@ -529,7 +529,7 @@ mod tests {
             let mut scene = Scene::default();
             for (distance, offset) in parts {
                 let fed = MaterialFeed { feed: Arc::new(Fixed), part: 0, sort_offset: offset };
-                let material = ParticleMaterial::new(Arc::new(SpriteShader::plain(Gen3Blend::Additive)), [[0.0; 4]; 10], 0.0, Some(TargetRef::Depth), fed);
+                let material = ParticleMaterial::new(Arc::new(SpriteShader::plain(AlphaBlendMode::Additive)), [[0.0; 4]; 10], 0.0, Some(TargetRef::Depth), fed);
                 assert!(material.pass(PARTICLE_ENTRY, crate::render_methods::render_method_submit::VertexKind::World).is_some());
                 scene.materials.push(MaterialEntry { passes: Arc::new(material) });
                 let id = MaterialId(scene.materials.len() as u32 - 1);

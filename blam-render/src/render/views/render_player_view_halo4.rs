@@ -980,7 +980,7 @@ use crate::render::render_structure::LevelScene;
 use blam_sim::tag_files::tag_fields::elements;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::effects::screen_effect::Gen3ScreenSettings;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render::camera_fx_settings_halo4::read_h4_color_grading;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_material;
@@ -1295,8 +1295,8 @@ pub struct Built {
 /// opaque parts their static entry; blended parts the single-pass twin of
 /// its kind (pass 7's map: per-pixel → 21, per-vertex → 22, probe → 23,
 /// 1-h4 §2.4).
-pub fn lit_technique(blend: Gen3Blend, entry: Halo4Entry, has: &mut dyn FnMut(&str) -> bool) -> (&'static str, bool) {
-    if blend == Gen3Blend::Opaque {
+pub fn lit_technique(blend: AlphaBlendMode, entry: Halo4Entry, has: &mut dyn FnMut(&str) -> bool) -> (&'static str, bool) {
+    if blend == AlphaBlendMode::Opaque {
         return structure_technique(entry, has);
     }
     let twin = match entry {
@@ -1561,7 +1561,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
             return Some((id, PartKind::Transparent, false));
         }
         let (technique, deviation) = lit_technique(gen3.blend, entry, &mut |technique| shaders.has_technique(&shader, technique));
-        let kind = if gen3.blend == Gen3Blend::Opaque { PartKind::Opaque } else { PartKind::Transparent };
+        let kind = if gen3.blend == AlphaBlendMode::Opaque { PartKind::Opaque } else { PartKind::Transparent };
         let id = (*slot.by_entry.entry((technique, vertex)).or_insert_with(|| {
             let mut wanted: Vec<(EntryName, &'static str)> = Vec::new();
             if kind == PartKind::Opaque {
@@ -3298,11 +3298,11 @@ mod tests {
     /// has is kept).
     #[test]
     fn blended_parts_take_the_single_pass_twin() {
-        assert_eq!(lit_technique(Gen3Blend::Opaque, Halo4Entry::StaticPerPixel, &mut |_| true), ("static_per_pixel", false));
-        assert_eq!(lit_technique(Gen3Blend::AlphaBlend, Halo4Entry::StaticPerPixelFloatingShadow, &mut |_| true), ("single_pass_per_pixel", false));
-        assert_eq!(lit_technique(Gen3Blend::AlphaBlend, Halo4Entry::StaticPerVertex, &mut |_| true), ("single_pass_per_vertex", false));
-        assert_eq!(lit_technique(Gen3Blend::Additive, Halo4Entry::VertexColorLighting, &mut |_| true), ("single_pass_single_probe", true));
-        assert_eq!(lit_technique(Gen3Blend::AlphaBlend, Halo4Entry::StaticPerPixel, &mut |t| t != "single_pass_per_pixel"), ("single_pass_single_probe", true));
+        assert_eq!(lit_technique(AlphaBlendMode::Opaque, Halo4Entry::StaticPerPixel, &mut |_| true), ("static_per_pixel", false));
+        assert_eq!(lit_technique(AlphaBlendMode::AlphaBlend, Halo4Entry::StaticPerPixelFloatingShadow, &mut |_| true), ("single_pass_per_pixel", false));
+        assert_eq!(lit_technique(AlphaBlendMode::AlphaBlend, Halo4Entry::StaticPerVertex, &mut |_| true), ("single_pass_per_vertex", false));
+        assert_eq!(lit_technique(AlphaBlendMode::Additive, Halo4Entry::VertexColorLighting, &mut |_| true), ("single_pass_single_probe", true));
+        assert_eq!(lit_technique(AlphaBlendMode::AlphaBlend, Halo4Entry::StaticPerPixel, &mut |t| t != "single_pass_per_pixel"), ("single_pass_single_probe", true));
     }
 
     /// The camera cluster picks its BSP's palette entry; outside every

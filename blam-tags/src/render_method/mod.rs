@@ -63,7 +63,7 @@ mod version_update;
 mod walker;
 
 pub use bake::{
-    resolve_blend_mode, resolve_reach_blend_mode, BakeError, BlendDialect, BLEND_MODES, DEFAULT_BITMAP,
+    resolve_blend_mode, resolve_reach_blend_mode, BakeError, BLEND_MODES, DEFAULT_BITMAP,
     REACH_BLEND_MODES,
 };
 pub use choices::{RenderMethodCategoryChoice, RenderMethodChoices};

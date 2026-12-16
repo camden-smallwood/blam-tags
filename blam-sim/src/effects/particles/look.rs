@@ -6,7 +6,7 @@ use crate::effects::particles::property::ParticleProperty;
 use crate::effects::particles::rules::{MOST_FRAMES, still_particles_move};
 use crate::effects::particles::seeds::{ALLOCATED_STATES, SeedAllocator};
 use crate::effects::particles::shader::{SpriteShader, parameter};
-use crate::effects::particles::{Gen3Blend, elements, has_flag, tag_function_at};
+use crate::effects::particles::{AlphaBlendMode, elements, has_flag, tag_function_at};
 use blam_tags::bitmap::{BitmapDefinition, BitmapSprite};
 use blam_tags::{TagFile, TagStruct};
 use std::sync::Arc;
@@ -476,7 +476,7 @@ pub fn read_look(reader: &TagLoader, path: &str) -> Option<ParticleLook> {
     let [aspect, color, intensity, alpha, frame, rate, palette] = properties;
     let mut sprite_shader = match shader.filter(|_| rules.read_material.is_none()) {
         Some(shader) => reader.read_sprite_shader(shader)?,
-        None => SpriteShader::plain(Gen3Blend::Additive),
+        None => SpriteShader::plain(AlphaBlendMode::Additive),
     };
     // `default_vs`: Reach's constant self-illumination is at `V_ILLUM_EXPOSURE`.
     sprite_shader.add_at_illum = rules.adds_at_illum;

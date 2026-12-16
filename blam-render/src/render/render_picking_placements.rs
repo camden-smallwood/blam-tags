@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use blam_sim::objects::object_placement::CreatedObject;
 use blam_sim::scenario::scenario::Placement;
-use blam_sim::scenario::scenario_constants::LevelFamily;
+use blam_tags::game::GameFamily;
 use blam_sim::scenario::scenario_zone_state::Level;
 
 use blam_sim::objects::object_placement::ObjectType;
@@ -53,10 +53,10 @@ pub const NOT_THE_OBJECT: DrawableTags = DrawableTags::RIG
 /// By `PickId::object` index, the `ScenarioModel::placements` index of the
 /// placement that made the object, for the objects a placement made, by
 /// the family's rule (module doc). `created` is `Level::objects`.
-pub fn object_pick_placements(family: LevelFamily, created: &[CreatedObject], placements: &[Placement]) -> Vec<Option<u32>> {
+pub fn object_pick_placements(family: GameFamily, created: &[CreatedObject], placements: &[Placement]) -> Vec<Option<u32>> {
     match family {
-        LevelFamily::Halo1 | LevelFamily::Halo2 => created.iter().map(|o| Some(o.placement)).collect(),
-        LevelFamily::Halo3 | LevelFamily::Reach | LevelFamily::Halo4 => created
+        GameFamily::Halo1 | GameFamily::Halo2 => created.iter().map(|o| Some(o.placement)).collect(),
+        GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4 => created
             .iter()
             .filter(|o| placements.get(o.placement as usize).is_some_and(|p| p.kind != ObjectType::SoundScenery))
             .map(|o| Some(o.placement))
@@ -244,13 +244,13 @@ mod tests {
         let placements =
             vec![placement(ObjectType::Scenery, 0, [0.0; 3]), placement(ObjectType::SoundScenery, 0, [1.0; 3]), placement(ObjectType::Scenery, 1, [2.0; 3])];
         let objects = vec![created(0), created(1), created(2)];
-        assert_eq!(object_pick_placements(LevelFamily::Halo3, &objects, &placements), vec![Some(0), Some(2)]);
-        assert_eq!(object_pick_placements(LevelFamily::Halo1, &objects, &placements), vec![Some(0), Some(1), Some(2)]);
+        assert_eq!(object_pick_placements(GameFamily::Halo3, &objects, &placements), vec![Some(0), Some(2)]);
+        assert_eq!(object_pick_placements(GameFamily::Halo1, &objects, &placements), vec![Some(0), Some(1), Some(2)]);
         let scene = Scene::default();
-        let h3 = PlacementIndex::from_parts(&objects, &placements, &object_pick_placements(LevelFamily::Halo4, &objects, &placements), &scene);
+        let h3 = PlacementIndex::from_parts(&objects, &placements, &object_pick_placements(GameFamily::Halo4, &objects, &placements), &scene);
         let second_scenery = SubjectRef::of_placement(&placements[2]);
         assert_eq!(h3.subject_of_pick(PickId::object(1)), Some(second_scenery));
-        let ce = PlacementIndex::from_parts(&objects, &placements, &object_pick_placements(LevelFamily::Halo1, &objects, &placements), &scene);
+        let ce = PlacementIndex::from_parts(&objects, &placements, &object_pick_placements(GameFamily::Halo1, &objects, &placements), &scene);
         assert_ne!(ce.subject_of_pick(PickId::object(1)), Some(second_scenery));
         assert_eq!(ce.subject_of_pick(PickId::object(2)), Some(second_scenery));
         // Every created placement is a subject, the sound scenery too; a

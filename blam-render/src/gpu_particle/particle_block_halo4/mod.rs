@@ -19,7 +19,7 @@ use blam_sim::tag_files::tag_fields::elements;
 use blam_sim::tag_files::tag_fields::has_flag;
 use blam_tags::TagStruct;
 use blam_tags::bitmap::BitmapDefinition;
-use blam_tags::material::MaterialAlphaBlendMode;
+use blam_tags::render_method::AlphaBlendMode;
 
 use crate::gpu_particle::common_gpu::{pack_argb8, pack_dec3n, pack_half2, pack_ushort2n};
 use crate::render_methods::render_method_submit_halo4::H4EffectMaterial;
@@ -250,7 +250,7 @@ pub fn read_h4_particle_render(
     if has_model {
         appearance |= PARTICLE_MODEL;
     }
-    if material.blend_mode == MaterialAlphaBlendMode::Opaque {
+    if material.blend_mode == AlphaBlendMode::Opaque {
         appearance |= OPAQUE;
     }
     if material.real("SphereWarpStrength").unwrap_or(0.0) > 0.01 {
@@ -301,9 +301,9 @@ pub fn read_h4_particle_render(
         || has_flag(root, "appearance flags", "random v mirror");
     let bounded = matches!(
         material.blend_mode,
-        MaterialAlphaBlendMode::Additive
-            | MaterialAlphaBlendMode::AlphaBlend
-            | MaterialAlphaBlendMode::AddSrcTimesSrcAlpha
+        AlphaBlendMode::Additive
+            | AlphaBlendMode::AlphaBlend
+            | AlphaBlendMode::AddSrcTimesSrcAlpha
     ) && !tags_mirror;
     let custom_verts = if bounded {
         bitmap

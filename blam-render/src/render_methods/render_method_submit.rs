@@ -517,7 +517,7 @@ use blam_sim::bitmaps::bitmap_images::ImageTexels;
 use blam_sim::bitmaps::bitmap_images::Sampler;
 use blam_sim::objects::object_functions::FunctionValues;
 use blam_sim::render::parameter_animation_gen3::Gen3Animated;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_tags::render_method::RenderMethodDefinition;
 
 use blam_sim::render_methods::render_method_types::Gen3Texture;
@@ -897,26 +897,42 @@ fn attributes_fed_with(interface: &WgpuInterface, prt: bool, vertex_color: bool)
 
 /// `gen3_blend_state` (`gen3/pipeline/blend.rs`), as `set_alpha_blend_mode_no_cache`
 /// sets it: colour and alpha components.
-fn blend_state(blend: Gen3Blend) -> Option<wgpu::BlendState> {
+fn blend_state(blend: AlphaBlendMode) -> Option<wgpu::BlendState> {
     use wgpu::BlendFactor as F;
     let component = |src, dst| wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation: wgpu::BlendOperation::Add };
     let pair = |color: wgpu::BlendComponent, alpha: wgpu::BlendComponent| Some(wgpu::BlendState { color, alpha });
     match blend {
-        Gen3Blend::Opaque | Gen3Blend::MotionBlurStatic | Gen3Blend::MotionBlurInhibit => None,
-        Gen3Blend::Additive => pair(component(F::One, F::One), component(F::One, F::One)),
-        Gen3Blend::Multiply => pair(component(F::Dst, F::Zero), component(F::DstAlpha, F::Zero)),
-        Gen3Blend::AlphaBlend => pair(component(F::SrcAlpha, F::OneMinusSrcAlpha), component(F::SrcAlpha, F::OneMinusSrcAlpha)),
-        Gen3Blend::InvAlphaBlend => pair(component(F::OneMinusSrcAlpha, F::SrcAlpha), component(F::OneMinusSrcAlpha, F::SrcAlpha)),
-        Gen3Blend::DoubleMultiply => pair(component(F::Dst, F::Src), component(F::DstAlpha, F::SrcAlpha)),
-        Gen3Blend::PreMultiplied | Gen3Blend::MultiplyAdd => {
+        // Halo 4's own modes: no gen3 render method bakes one (Halo 4's
+        // materials draw through `h4_blend`, which maps them onto these).
+        AlphaBlendMode::Opaque
+        | AlphaBlendMode::MotionBlurStatic
+        | AlphaBlendMode::MotionBlurInhibit
+        | AlphaBlendMode::ApplyShadowIntoShadowMask
+        | AlphaBlendMode::AlphaBlendConstant
+        | AlphaBlendMode::OverdrawApply
+        | AlphaBlendMode::WetScreenEffect
+        | AlphaBlendMode::Minimum
+        | AlphaBlendMode::RevSubtract
+        | AlphaBlendMode::ForgeLightmap
+        | AlphaBlendMode::ForgeLightmapInv
+        | AlphaBlendMode::ReplaceAllChannels
+        | AlphaBlendMode::AlphaBlendMax
+        | AlphaBlendMode::OpaqueAlphaBlend
+        | AlphaBlendMode::AlphaBlendAdditiveTransparent => None,
+        AlphaBlendMode::Additive => pair(component(F::One, F::One), component(F::One, F::One)),
+        AlphaBlendMode::Multiply => pair(component(F::Dst, F::Zero), component(F::DstAlpha, F::Zero)),
+        AlphaBlendMode::AlphaBlend => pair(component(F::SrcAlpha, F::OneMinusSrcAlpha), component(F::SrcAlpha, F::OneMinusSrcAlpha)),
+        AlphaBlendMode::InvAlphaBlend => pair(component(F::OneMinusSrcAlpha, F::SrcAlpha), component(F::OneMinusSrcAlpha, F::SrcAlpha)),
+        AlphaBlendMode::DoubleMultiply => pair(component(F::Dst, F::Src), component(F::DstAlpha, F::SrcAlpha)),
+        AlphaBlendMode::PreMultipliedAlpha | AlphaBlendMode::MultiplyAdd => {
             pair(component(F::One, F::OneMinusSrcAlpha), component(F::One, F::OneMinusSrcAlpha))
         }
-        Gen3Blend::Maximum => {
+        AlphaBlendMode::Maximum => {
             let max = wgpu::BlendComponent { src_factor: F::One, dst_factor: F::One, operation: wgpu::BlendOperation::Max };
             pair(max, max)
         }
-        Gen3Blend::AddSrcTimesDstAlpha => pair(component(F::DstAlpha, F::One), component(F::DstAlpha, F::One)),
-        Gen3Blend::AddSrcTimesSrcAlpha | Gen3Blend::AddSrcTimesSrcAlphaAccumAlpha => {
+        AlphaBlendMode::AddSrcTimesDstAlpha => pair(component(F::DstAlpha, F::One), component(F::DstAlpha, F::One)),
+        AlphaBlendMode::AddSrcTimesSrcAlpha | AlphaBlendMode::AddSrcTimesSrcAlphaAccumAlpha => {
             pair(component(F::SrcAlpha, F::One), component(F::SrcAlpha, F::One))
         }
     }
@@ -924,14 +940,14 @@ fn blend_state(blend: Gen3Blend) -> Option<wgpu::BlendState> {
 
 /// `gen3_adds_light`: modes that only add keep the target's alpha
 /// (`gen3_set_blend` masks it).
-fn adds_light(blend: Gen3Blend) -> bool {
+fn adds_light(blend: AlphaBlendMode) -> bool {
     matches!(
         blend,
-        Gen3Blend::Additive
-            | Gen3Blend::Maximum
-            | Gen3Blend::AddSrcTimesDstAlpha
-            | Gen3Blend::AddSrcTimesSrcAlpha
-            | Gen3Blend::AddSrcTimesSrcAlphaAccumAlpha
+        AlphaBlendMode::Additive
+            | AlphaBlendMode::Maximum
+            | AlphaBlendMode::AddSrcTimesDstAlpha
+            | AlphaBlendMode::AddSrcTimesSrcAlpha
+            | AlphaBlendMode::AddSrcTimesSrcAlphaAccumAlpha
     )
 }
 
@@ -940,10 +956,10 @@ fn adds_light(blend: Gen3Blend) -> bool {
 /// tested `LEQUAL`, reversed here, and written, every channel); a blended lit
 /// pass as `blended_material_state` with its mode (depth tested, not
 /// written). Back faces are culled unless `two_sided` (`gen3_set_cull`).
-pub fn pass_state(entry: EntryName, blend: Gen3Blend, two_sided: bool) -> PassState {
+pub fn pass_state(entry: EntryName, blend: AlphaBlendMode, two_sided: bool) -> PassState {
     let cull = if two_sided { CullKey::NONE } else { CullKey::BACK };
     let all = wgpu::ColorWrites::ALL.bits() as u8;
-    if entry == ALBEDO || blend == Gen3Blend::Opaque {
+    if entry == ALBEDO || blend == AlphaBlendMode::Opaque {
         return PassState { cull, ..PassState::opaque() };
     }
     let mask = if adds_light(blend) { wgpu::ColorWrites::COLOR.bits() as u8 } else { all };
@@ -991,7 +1007,7 @@ pub fn decal_bias() -> DepthBiasKey {
 /// channel written (`keeps_mask` is Reach's alone), the normal target masked
 /// whole (`color_mask_draw_buffer(1, false, ..)`: only Halo 4's normal decals
 /// write it), depth tested and not written, biased, culled as the model is.
-pub fn decal_pass_state(blend: Gen3Blend, two_sided: bool) -> PassState {
+pub fn decal_pass_state(blend: AlphaBlendMode, two_sided: bool) -> PassState {
     let cull = if two_sided { CullKey::NONE } else { CullKey::BACK };
     PassState {
         blend: [BlendKey::new(blend_state(blend)), BlendKey::NONE, BlendKey::NONE, BlendKey::NONE],
@@ -1019,7 +1035,7 @@ pub fn dynamic_light_state(two_sided: bool) -> PassState {
 /// over the blended parts' state): `ONE, ONE` with the target's alpha kept,
 /// depth tested and not written, culled as the frame culls.
 pub fn shield_pass_state(two_sided: bool) -> PassState {
-    pass_state(LIT, Gen3Blend::Additive, two_sided)
+    pass_state(LIT, AlphaBlendMode::Additive, two_sided)
 }
 
 /// The camo pass, as `camo_state(false, ..)` sets GL for Halo 3 (whose
@@ -1030,7 +1046,7 @@ pub fn shield_pass_state(two_sided: bool) -> PassState {
 /// model is (`render_active_camo_object_context`, halo3.dll 0x1806E4150).
 pub fn camo_pass_state(two_sided: bool) -> PassState {
     let cull = if two_sided { CullKey::NONE } else { CullKey::BACK };
-    PassState { cull, write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4], ..PassState::blended(BlendKey::new(blend_state(Gen3Blend::AlphaBlend))) }
+    PassState { cull, write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4], ..PassState::blended(BlendKey::new(blend_state(AlphaBlendMode::AlphaBlend))) }
 }
 
 /// `gen3_lit_pass`'s slot for a part whose mesh baked `kind`: ambient,
@@ -1960,7 +1976,7 @@ impl Halo3Material {
         if extras.vertex_color && !definition.entry_points.iter().any(|known| known == lit) {
             return Err(format!("{} has no {lit} entry, which a vertex-coloured mesh draws", definition.path));
         }
-        let opaque = gen3.blend == Gen3Blend::Opaque;
+        let opaque = gen3.blend == AlphaBlendMode::Opaque;
         let has = |entry: &str| definition.entry_points.iter().any(|known| known == entry);
         let mut wanted: Vec<(EntryName, &str, PassState)> = Vec::new();
         if opaque && has("albedo") {
@@ -2235,7 +2251,7 @@ impl Halo3Material {
 
     /// Whether its parts draw among the transparents.
     pub fn blended(&self) -> bool {
-        self.gen3.blend != Gen3Blend::Opaque
+        self.gen3.blend != AlphaBlendMode::Opaque
     }
 
     /// Its sort layer as the GL preview's blended sort reads it
@@ -3010,14 +3026,14 @@ mod tests_halo3 {
     /// it; opaque and albedo passes blend nothing and write depth.
     #[test]
     fn pass_states_follow_the_gl_blend() {
-        let additive = pass_state(LIT, Gen3Blend::Additive, false);
+        let additive = pass_state(LIT, AlphaBlendMode::Additive, false);
         assert_eq!(additive.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
         assert!(!additive.depth_write && additive.blend[0] != BlendKey::NONE);
-        let alpha = pass_state(LIT, Gen3Blend::AlphaBlend, true);
+        let alpha = pass_state(LIT, AlphaBlendMode::AlphaBlend, true);
         assert_eq!((alpha.write_mask[0], alpha.cull), (wgpu::ColorWrites::ALL.bits() as u8, CullKey::NONE));
-        let opaque = pass_state(LIT, Gen3Blend::Opaque, false);
+        let opaque = pass_state(LIT, AlphaBlendMode::Opaque, false);
         assert!(opaque.depth_write && opaque.blend[0] == BlendKey::NONE && opaque.cull == CullKey::BACK);
-        assert_eq!(pass_state(ALBEDO, Gen3Blend::Opaque, false), opaque);
+        assert_eq!(pass_state(ALBEDO, AlphaBlendMode::Opaque, false), opaque);
     }
 
     fn pass_light(x: f32) -> Halo3PassLight {
@@ -3046,11 +3062,11 @@ mod tests_halo3 {
     #[test]
     fn decal_and_light_states_follow_the_gl_preview() {
         let all = wgpu::ColorWrites::ALL.bits() as u8;
-        let decal = decal_pass_state(Gen3Blend::AlphaBlend, false);
+        let decal = decal_pass_state(AlphaBlendMode::AlphaBlend, false);
         assert_eq!(decal.write_mask, [all, 0, 0, 0]);
         assert!(!decal.depth_write && decal.bias == decal_bias() && decal.bias != DepthBiasKey::NONE);
         assert!(decal.blend[0] != BlendKey::NONE && decal.blend[1] == BlendKey::NONE && decal.cull == CullKey::BACK);
-        let opaque = decal_pass_state(Gen3Blend::Opaque, true);
+        let opaque = decal_pass_state(AlphaBlendMode::Opaque, true);
         assert!(opaque.blend[0] == BlendKey::NONE && opaque.cull == CullKey::NONE);
         let light = dynamic_light_state(false);
         let add = light.blend[0].state().expect("a blend");
@@ -3181,10 +3197,10 @@ mod tests_halo3 {
         let camo = camo_pass_state(false);
         assert!(!camo.depth_write);
         assert_eq!(camo.cull, CullKey::BACK);
-        assert_eq!(camo.blend[0], BlendKey::new(blend_state(Gen3Blend::AlphaBlend)));
+        assert_eq!(camo.blend[0], BlendKey::new(blend_state(AlphaBlendMode::AlphaBlend)));
         assert_eq!(camo.write_mask[0], wgpu::ColorWrites::ALL.bits() as u8);
         assert_eq!(camo_pass_state(true).cull, CullKey::NONE);
-        assert_ne!(camo.blend[0], pass_state(LIT, Gen3Blend::Opaque, false).blend[0], "the control: the lit pass does not blend");
+        assert_ne!(camo.blend[0], pass_state(LIT, AlphaBlendMode::Opaque, false).blend[0], "the control: the lit pass does not blend");
     }
 
     /// The shield impact adds (`gen3_set_blend(Additive)`: `ONE, ONE`, the
@@ -3194,7 +3210,7 @@ mod tests_halo3 {
     fn the_shield_adds_over_the_scene() {
         let shield = shield_pass_state(false);
         assert!(!shield.depth_write);
-        assert_eq!(shield.blend[0], BlendKey::new(blend_state(Gen3Blend::Additive)));
+        assert_eq!(shield.blend[0], BlendKey::new(blend_state(AlphaBlendMode::Additive)));
         assert_eq!(shield.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
         assert_eq!(shield.cull, CullKey::BACK);
         assert_eq!(shield_pass_state(true).cull, CullKey::NONE);
@@ -3474,11 +3490,11 @@ pub fn bitmap_shape(reader: &TagLoader, values: &Values<'_>, uniform: &str) -> P
 /// ODST's `submit_object_mesh_parts` (Ares `render_objects.cpp` 540-562)
 /// adds every lit part, opaque or transparent, decals left out, at
 /// `_transparent_sort_layer_post`; elsewhere only an opaque one.
-pub fn takes_shield_impact(blend: Gen3Blend, decal: bool, halo3: bool) -> bool {
+pub fn takes_shield_impact(blend: AlphaBlendMode, decal: bool, halo3: bool) -> bool {
     if halo3 {
         !decal
     } else {
-        blend == Gen3Blend::Opaque
+        blend == AlphaBlendMode::Opaque
     }
 }
 
@@ -3834,12 +3850,12 @@ mod tests_prepare {
     /// to opaque parts.
     #[test]
     fn halo_3_shields_every_lit_part_but_a_decal() {
-        assert!(takes_shield_impact(Gen3Blend::AlphaBlend, false, true));
-        assert!(takes_shield_impact(Gen3Blend::Additive, false, true));
-        assert!(takes_shield_impact(Gen3Blend::Opaque, false, true));
-        assert!(!takes_shield_impact(Gen3Blend::Opaque, true, true));
-        assert!(!takes_shield_impact(Gen3Blend::AlphaBlend, false, false));
-        assert!(takes_shield_impact(Gen3Blend::Opaque, false, false));
+        assert!(takes_shield_impact(AlphaBlendMode::AlphaBlend, false, true));
+        assert!(takes_shield_impact(AlphaBlendMode::Additive, false, true));
+        assert!(takes_shield_impact(AlphaBlendMode::Opaque, false, true));
+        assert!(!takes_shield_impact(AlphaBlendMode::Opaque, true, true));
+        assert!(!takes_shield_impact(AlphaBlendMode::AlphaBlend, false, false));
+        assert!(takes_shield_impact(AlphaBlendMode::Opaque, false, false));
     }
 }
 
@@ -3978,7 +3994,7 @@ pub struct Gen3Material {
     /// Reach's `shadow_generate`, for its own shadow map.
     pub shadow_generate: Option<Arc<Gen3Pass>>,
     pub dynamic_light: Option<Arc<Gen3Pass>>,
-    pub blend: Gen3Blend,
+    pub blend: AlphaBlendMode,
     pub values: Gen3Values,
     pub textures: Vec<Gen3Texture>,
     /// Uniforms holding the object's change colors, and which channel.
@@ -4046,7 +4062,7 @@ impl Gen3Material {
 #[cfg(test)]
 mod scene_tests {
     use super::Gen3Material;
-    use blam_sim::render::render_blend::*;
+    use blam_tags::render_method::AlphaBlendMode;
     use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
     use blam_shade::hlsl::parse::TextureKind;
     use blam_sim::render_methods::render_method_types::{Gen3MaterialDialect, SCENE_LDR_TEXTURE};
@@ -4076,7 +4092,7 @@ mod scene_tests {
             camo: None,
             shadow_generate: None,
             dynamic_light: None,
-            blend: Gen3Blend::AlphaBlend,
+            blend: AlphaBlendMode::AlphaBlend,
             values: Default::default(),
             textures: Vec::new(),
             change_colors: Vec::new(),

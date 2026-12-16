@@ -51,7 +51,8 @@ use blam_tags::{TagFieldData, TagStructMut};
 use blam_tags_definitions::structures::structure_bsp_definitions::ClusterPortal;
 
 use crate::physics::collisions::{BspCollision, LeafLocator, LevelCollision};
-use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
+use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use blam_tags::game::GameFamily;
 use crate::scenario::scenario_pvs::{CutsceneFlagInput, StoredBspPvs, StoredZoneSetPvs, rebuild_audio_clusters};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_seams::{SeamMap, SeamMapping};
@@ -148,8 +149,8 @@ pub fn portal_plane_indices(game: GameId, bsp_root: TagStruct<'_>) -> Vec<i32> {
 /// and H2AMP the rows. Halo CE and Halo 2 have no zone-set PVS: `None`.
 pub fn zone_set_pvs_generate(g: &PortalGraph, inputs: &PvsGenerateInputs, loc: Option<&dyn LeafLocator>) -> Option<GeneratedZoneSetPvs> {
     let game = inputs.game.unwrap_or(GameId::Halo3);
-    let family = LevelFamily::of(game)?;
-    if matches!(family, LevelFamily::Halo1 | LevelFamily::Halo2) {
+    let family = game.family()?;
+    if matches!(family, GameFamily::Halo1 | GameFamily::Halo2) {
         return None;
     }
     let builder = Builder::new(g, inputs);
@@ -178,7 +179,7 @@ pub fn zone_set_pvs_generate(g: &PortalGraph, inputs: &PvsGenerateInputs, loc: O
             }
         }
     }
-    if matches!(family, LevelFamily::Halo3 | LevelFamily::Reach) {
+    if matches!(family, GameFamily::Halo3 | GameFamily::Reach) {
         let (attached, visible, overflows) = builder.skies(&open);
         for (slot, b) in out.pvs.bsps.iter_mut().enumerate() {
             b.attached_sky.clone_from(&attached[slot]);
@@ -186,7 +187,7 @@ pub fn zone_set_pvs_generate(g: &PortalGraph, inputs: &PvsGenerateInputs, loc: O
         }
         out.sky_overflows = overflows;
     }
-    if family == LevelFamily::Halo3 && inputs.context == PvsBuildContext::Game {
+    if family == GameFamily::Halo3 && inputs.context == PvsBuildContext::Game {
         let audio = rebuild_audio_clusters(g, &inputs.cutscene_flags, loc);
         for (slot, b) in g.bsps.iter().enumerate() {
             if let Some(a) = audio.bsps.iter().find(|a| a.bsp == b.index) {
@@ -271,8 +272,8 @@ struct Flow {
 
 impl<'a> Builder<'a> {
     fn new(g: &'a PortalGraph, inputs: &'a PvsGenerateInputs) -> Builder<'a> {
-        let family = inputs.game.and_then(LevelFamily::of);
-        let reach_seams = matches!(family, Some(LevelFamily::Reach | LevelFamily::Halo4)).then(|| reach_seam_table(&g.seams));
+        let family = inputs.game.and_then(GameId::family);
+        let reach_seams = matches!(family, Some(GameFamily::Reach | GameFamily::Halo4)).then(|| reach_seam_table(&g.seams));
         Builder { g, inputs, counts: g.bsps.iter().map(|b| b.clusters.len()).collect(), reach_seams }
     }
 
@@ -1179,7 +1180,7 @@ mod tests {
         let portals = vec![portal(1.0, 0.0, 0, 1), portal(2.0, 0.0, 1, 2), portal(3.0, last_y, 2, 3)];
         let cluster = |p: Vec<u16>, sky: Option<i16>| ClusterPortals { portals: p, bsp_sky: sky, attached_sky: sky, visible_sky: sky, ..ClusterPortals::default() };
         PortalGraph {
-            family: Some(LevelFamily::Halo3),
+            family: Some(GameFamily::Halo3),
             bsps: vec![BspPortals {
                 index: 0,
                 portals,

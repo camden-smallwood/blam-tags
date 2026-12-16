@@ -21,7 +21,8 @@ use blam_tags_definitions::structures::structure_seam_definitions::{StructureSea
 
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario::ScenarioModel;
-use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily, ZoneSetIndex};
+use crate::scenario::scenario_constants::{BspIndex, BspMask, ZoneSetIndex};
+use blam_tags::game::GameFamily;
 use crate::scenario::scenario_pvs::{StoredZoneSetPvs, stored_zone_set_pvs};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_seams::{SeamBspInput, SeamIdentifierInput, SeamMap};
@@ -39,7 +40,7 @@ pub struct PortalGraph {
     pub doors: Vec<DoorPortals>,
     /// The family whose rules built the graph; `None` for a graph built by
     /// hand.
-    pub family: Option<LevelFamily>,
+    pub family: Option<GameFamily>,
     /// The zone set's PVS rows across its BSPs (Halo 3 onward), when stored.
     pub zone_set_pvs: Option<ZoneSetPvsRows>,
     /// What the build could not use (out-of-range portal clusters, planes).
@@ -396,9 +397,9 @@ impl TraversalLimits {
     ///   `0x679DB0`).
     /// - Halo CE: 128 rendered clusters, 256 hull points (MCC `0x896530`);
     ///   the depth-first walk has no queue.
-    pub fn for_family(family: LevelFamily) -> Self {
+    pub fn for_family(family: GameFamily) -> Self {
         match family {
-            LevelFamily::Halo1 => TraversalLimits {
+            GameFamily::Halo1 => TraversalLimits {
                 working_portals: usize::MAX,
                 queue: usize::MAX,
                 points: usize::MAX,
@@ -407,7 +408,7 @@ impl TraversalLimits {
                 region_clusters: 128,
                 volumes: 128,
             },
-            LevelFamily::Halo2 => TraversalLimits {
+            GameFamily::Halo2 => TraversalLimits {
                 working_portals: 1024,
                 queue: 1024,
                 points: 20480,
@@ -416,7 +417,7 @@ impl TraversalLimits {
                 region_clusters: 128,
                 volumes: 512,
             },
-            LevelFamily::Halo3 => TraversalLimits {
+            GameFamily::Halo3 => TraversalLimits {
                 working_portals: 256,
                 queue: 256,
                 points: 5120,
@@ -425,7 +426,7 @@ impl TraversalLimits {
                 region_clusters: 128,
                 volumes: 512,
             },
-            LevelFamily::Reach | LevelFamily::Halo4 => TraversalLimits {
+            GameFamily::Reach | GameFamily::Halo4 => TraversalLimits {
                 working_portals: 256,
                 queue: 256,
                 points: 5120,
@@ -441,7 +442,7 @@ impl TraversalLimits {
 /// A family's rules for the portal walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibilityRules {
-    pub family: LevelFamily,
+    pub family: GameFamily,
     pub limits: TraversalLimits,
     pub seams: SeamMode,
     pub audio: bool,
@@ -455,16 +456,16 @@ impl VisibilityRules {
     /// tests instance groups against a volume's first 4 planes
     /// (`g_visibility_frustum_plane_count`, 5-reach §A4); Halo 4 against
     /// all 6 (5-h4 §A.4).
-    pub fn for_family(family: LevelFamily) -> Self {
+    pub fn for_family(family: GameFamily) -> Self {
         VisibilityRules {
             family,
             limits: TraversalLimits::for_family(family),
             seams: match family {
-                LevelFamily::Reach | LevelFamily::Halo4 => SeamMode::RootCluster,
+                GameFamily::Reach | GameFamily::Halo4 => SeamMode::RootCluster,
                 _ => SeamMode::CopyToMatched,
             },
-            audio: family == LevelFamily::Halo3,
-            instance_volume_planes: if family == LevelFamily::Reach { 4 } else { 6 },
+            audio: family == GameFamily::Halo3,
+            instance_volume_planes: if family == GameFamily::Reach { 4 } else { 6 },
         }
     }
 }
@@ -475,14 +476,14 @@ impl VisibilityRules {
 /// arrays are rebuilt by
 /// [`crate::scenario::scenario_pvs::scenario_zone_set_pvs_repair`].
 pub fn portal_graph_build(
-    family: LevelFamily,
+    family: GameFamily,
     bsps: &[(BspIndex, TagStruct<'_>, &[RealPlane3d])],
     scenario: &ScenarioModel,
     zone_set: ZoneSetIndex,
     seams: Option<&TagFile>,
 ) -> PortalGraph {
     let game = scenario.game;
-    debug_assert_eq!(LevelFamily::of(game), Some(family));
+    debug_assert_eq!(game.family(), Some(family));
     let pvs = stored_zone_set_pvs(scenario, zone_set);
     let mut g = portal_graph_build_with(game, bsps, pvs.as_ref(), seams);
     if pvs.is_some() {
@@ -500,7 +501,7 @@ pub fn portal_graph_build_with(
     pvs: Option<&StoredZoneSetPvs>,
     seams: Option<&TagFile>,
 ) -> PortalGraph {
-    let family = LevelFamily::of(game);
+    let family = game.family();
     let mut g = PortalGraph { family, ..PortalGraph::default() };
     let mut seam_inputs = Vec::new();
     let mut ordered: Vec<&(BspIndex, TagStruct<'_>, &[RealPlane3d])> = bsps.iter().collect();
@@ -528,7 +529,7 @@ pub fn portal_graph_build_with(
     if let Some(pvs) = pvs {
         pvs.apply_stored(&mut g);
     }
-    if family == Some(LevelFamily::Halo2) || family == Some(LevelFamily::Reach) || family == Some(LevelFamily::Halo4) {
+    if family == Some(GameFamily::Halo2) || family == Some(GameFamily::Reach) || family == Some(GameFamily::Halo4) {
         // The door portals the nearest-door rule assigns at activation.
         for b in &g.bsps {
             for (p, portal) in b.portals.iter().enumerate() {
@@ -549,7 +550,7 @@ fn read_bsp_portals(
     planes: &[RealPlane3d],
     warnings: &mut Vec<String>,
 ) -> (BspPortals, Option<SeamBspInput>) {
-    let family = LevelFamily::of(game);
+    let family = game.family();
     let (clusters, _) = decode_block::<StructureCluster>(root, "clusters", game);
     let (portals, _) = decode_block::<ClusterPortal>(root, "cluster portals", game);
     let cluster_count = clusters.len();
@@ -593,11 +594,11 @@ fn read_bsp_portals(
             }
         }
         let attached_sky = match family {
-            Some(LevelFamily::Halo1) => c.sky.filter(|&s| s >= 0),
+            Some(GameFamily::Halo1) => c.sky.filter(|&s| s >= 0),
             _ => c.scenario_sky_palette_index.map(i16::from).filter(|&s| s >= 0),
         };
         let visible_sky = match family {
-            Some(LevelFamily::Halo2) => c.scenario_visible_sky_index.map(i16::from).filter(|&s| s >= 0),
+            Some(GameFamily::Halo2) => c.scenario_visible_sky_index.map(i16::from).filter(|&s| s >= 0),
             _ => attached_sky,
         };
         out.clusters.push(ClusterPortals {
@@ -614,7 +615,7 @@ fn read_bsp_portals(
         });
         seam_indices.push(c.seam_indices.as_ref().map(|d| d.0.clone()).unwrap_or_default());
     }
-    if matches!(family, Some(LevelFamily::Halo1 | LevelFamily::Halo2)) {
+    if matches!(family, Some(GameFamily::Halo1 | GameFamily::Halo2)) {
         // The root's `cluster data` is a data field: read it as bytes (the
         // generated root would decode the whole BSP).
         if let Some(data) = root.field("cluster data").and_then(|f| f.as_data()) {
@@ -672,9 +673,9 @@ pub fn starting_cluster(
         st.last = Some(c);
         return Some(c);
     }
-    let family = g.family.unwrap_or(LevelFamily::Halo3);
+    let family = g.family.unwrap_or(GameFamily::Halo3);
     match family {
-        LevelFamily::Halo1 | LevelFamily::Halo2 => st.last,
+        GameFamily::Halo1 | GameFamily::Halo2 => st.last,
         _ => {
             let pick = |b: &BspPortals, stored: usize| {
                 let count = b.clusters.len();
@@ -687,7 +688,7 @@ pub fn starting_cluster(
                 }
                 None => {
                     let b = first_active(g, active)?;
-                    pick(b, if family == LevelFamily::Halo4 { 0 } else { 0xFFFF })
+                    pick(b, if family == GameFamily::Halo4 { 0 } else { 0xFFFF })
                 }
             }
         }

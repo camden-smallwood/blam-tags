@@ -315,14 +315,14 @@ fn a_set_layer_is_kept_and_volume_fog_adds() {
     let shader_with = |flags: u32| MaterialShader { flags, ..shader(vec![real("a", 160, 0, 1, [0.0; 4])]) };
     let post = Material {
         sort_layer: GlobalSortLayer::PostPass,
-        alpha_blend_mode: MaterialAlphaBlendMode::AlphaBlend,
+        alpha_blend_mode: AlphaBlendMode::AlphaBlend,
         ..material(Vec::new())
     };
     let baked = bake(&post, &shader_with(0), &any_bitmap);
     assert_eq!(baked.sort_layer, GlobalSortLayer::PostPass);
-    assert_eq!(baked.alpha_blend_mode, MaterialAlphaBlendMode::AlphaBlend);
+    assert_eq!(baked.alpha_blend_mode, AlphaBlendMode::AlphaBlend);
     let baked = bake(&post, &shader_with(shader_flags::IS_VOLUME_FOG), &any_bitmap);
-    assert_eq!(baked.alpha_blend_mode, MaterialAlphaBlendMode::Additive);
+    assert_eq!(baked.alpha_blend_mode, AlphaBlendMode::Additive);
 }
 
 /// The blend enum is the definitions' `alpha_blend_mode_enum`, every option
@@ -331,7 +331,6 @@ fn a_set_layer_is_kept_and_volume_fog_adds() {
 /// runtime modes.
 #[test]
 fn the_blend_enum_names_every_definition_option() {
-    use strum::VariantArray;
     let options = [
         "opaque", "additive", "multiply", "alpha_blend", "double_multiply", "pre_multiplied_alpha", "maximum",
         "multiply_add", "add_src_times_dstalpha", "add_src_times_srcalpha", "inv_alpha_blend", "motion_blur_static",
@@ -339,9 +338,9 @@ fn the_blend_enum_names_every_definition_option() {
         "wet_screen_effect", "minimum", "revsubtract", "forge_lightmap", "forge_lightmap_inv", "replace_all_channels",
         "alpha_blend_max", "opaque_alpha_blend", "alpha_blend_additive_transparent",
     ];
-    assert_eq!(MaterialAlphaBlendMode::VARIANTS.len(), options.len());
+    assert_eq!(AlphaBlendMode::HALO4_COUNT, options.len());
     for (index, name) in options.iter().enumerate() {
-        let mode = <MaterialAlphaBlendMode as std::str::FromStr>::from_str(name).unwrap_or_else(|_| panic!("{name}"));
+        let mode = <AlphaBlendMode as std::str::FromStr>::from_str(name).unwrap_or_else(|_| panic!("{name}"));
         assert_eq!(mode as usize, index, "{name}");
         assert_eq!(<&str>::from(mode), *name);
         if index < crate::render_method::AlphaBlendMode::COUNT {
@@ -349,7 +348,20 @@ fn the_blend_enum_names_every_definition_option() {
             assert_eq!(runtime, name.parse().ok(), "Gen3's runtime mode {index}");
         }
     }
-    assert!(<MaterialAlphaBlendMode as std::str::FromStr>::from_str("no_such_mode").is_err());
+    assert!(<AlphaBlendMode as std::str::FromStr>::from_str("no_such_mode").is_err());
+}
+
+/// The generated `alpha_blend_mode_enum` converts to the one blend enum by
+/// name, each option to the variant of its own index.
+#[test]
+fn the_generated_blend_options_convert_by_name() {
+    use blam_tags_definitions::dx9::materials::material::MaterialStructAlphaBlendMode;
+    use blam_tags_definitions::runtime::TagOptionList;
+    assert_eq!(MaterialStructAlphaBlendMode::VARIANTS.len(), AlphaBlendMode::HALO4_COUNT);
+    for &option in MaterialStructAlphaBlendMode::VARIANTS {
+        let mode = AlphaBlendMode::try_from(option).unwrap_or_else(|_| panic!("{}", option.name()));
+        assert_eq!(mode as u32, option.index(), "{}", option.name());
+    }
 }
 
 #[test]

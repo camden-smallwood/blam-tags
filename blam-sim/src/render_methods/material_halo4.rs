@@ -6,12 +6,12 @@
 
 use crate::bitmaps::bitmap_images::{Image, Sampler, mcc_sampler_filter, read_gen3_bitmap};
 use crate::bitmaps::bitmap_texels::TextureImage;
-use crate::render::render_blend::Gen3Blend;
 use crate::render_methods::material_resolve::binding::{BitmapCache, SlotBitmap, cached_bitmap};
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_loader::TagLoader;
 use blam_tags::bitmap::SamplerKind;
-use blam_tags::material::{BakedMaterial, Material, MaterialAlphaBlendMode, MaterialShader, bake};
+use blam_tags::material::{BakedMaterial, Material, MaterialShader, bake};
+use blam_tags::render_method::AlphaBlendMode;
 use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,27 +25,30 @@ pub const ENTRY_STATIC_PROBE: usize = 8;
 
 pub const ENTRY_SINGLE_PASS_SINGLE_PROBE: usize = 23;
 
-/// `alpha_blend_mode_enum` as blend states. Kit objects use
+/// `alpha_blend_mode_enum` as the blend state it draws with. Kit objects use
 /// opaque, alpha_blend, additive, opaque_alpha_blend, pre_multiplied_alpha,
 /// add_src_times_srcalpha, multiply, inv_alpha_blend, alpha_blend_max and
 /// maximum (`materials.md` §2.3).
-pub fn h4_blend(mode: MaterialAlphaBlendMode) -> Gen3Blend {
-    use MaterialAlphaBlendMode as Mode;
+pub fn h4_blend(mode: AlphaBlendMode) -> AlphaBlendMode {
+    use AlphaBlendMode as Mode;
     match mode {
-        Mode::Additive | Mode::AlphaBlendAdditiveTransparent => Gen3Blend::Additive,
-        Mode::Multiply => Gen3Blend::Multiply,
+        Mode::Additive | Mode::AlphaBlendAdditiveTransparent => Mode::Additive,
         // `alpha_blend_max` differs only in its alpha's MAX, which is read
         // as coverage. One kit material uses it.
-        Mode::AlphaBlend | Mode::AlphaBlendConstant | Mode::AlphaBlendMax => Gen3Blend::AlphaBlend,
-        Mode::DoubleMultiply => Gen3Blend::DoubleMultiply,
-        Mode::PreMultipliedAlpha => Gen3Blend::PreMultiplied,
-        Mode::Maximum => Gen3Blend::Maximum,
-        Mode::MultiplyAdd => Gen3Blend::MultiplyAdd,
-        Mode::AddSrcTimesDstAlpha => Gen3Blend::AddSrcTimesDstAlpha,
-        Mode::AddSrcTimesSrcAlpha => Gen3Blend::AddSrcTimesSrcAlpha,
-        Mode::InvAlphaBlend => Gen3Blend::InvAlphaBlend,
-        Mode::MotionBlurStatic => Gen3Blend::MotionBlurStatic,
-        Mode::MotionBlurInhibit => Gen3Blend::MotionBlurInhibit,
+        Mode::AlphaBlend | Mode::AlphaBlendConstant | Mode::AlphaBlendMax => Mode::AlphaBlend,
+        // Halo 3's thirteen draw as themselves (Halo 3's table's last entry
+        // is no Halo 4 option).
+        Mode::Multiply
+        | Mode::DoubleMultiply
+        | Mode::PreMultipliedAlpha
+        | Mode::Maximum
+        | Mode::MultiplyAdd
+        | Mode::AddSrcTimesDstAlpha
+        | Mode::AddSrcTimesSrcAlpha
+        | Mode::InvAlphaBlend
+        | Mode::MotionBlurStatic
+        | Mode::MotionBlurInhibit
+        | Mode::AddSrcTimesSrcAlphaAccumAlpha => mode,
         // `opaque_alpha_blend` counts as opaque (`GetIsOpaque`, X360
         // 0x82A9EA18), and the engine draws it with blending off
         // (0x82BCCEC8). The rest are screen and shadow-mask modes and
@@ -60,7 +63,7 @@ pub fn h4_blend(mode: MaterialAlphaBlendMode) -> Gen3Blend {
         | Mode::RevSubtract
         | Mode::ForgeLightmap
         | Mode::ForgeLightmapInv
-        | Mode::ReplaceAllChannels => Gen3Blend::Opaque,
+        | Mode::ReplaceAllChannels => Mode::Opaque,
     }
 }
 
@@ -191,22 +194,22 @@ mod tests {
 
     #[test]
     fn blend_modes_take_the_states_their_names_describe() {
-        use blam_tags::material::MaterialAlphaBlendMode as Mode;
-        assert_eq!(h4_blend(Mode::Opaque), Gen3Blend::Opaque);
+        use blam_tags::render_method::AlphaBlendMode as Mode;
+        assert_eq!(h4_blend(Mode::Opaque), AlphaBlendMode::Opaque);
         assert_eq!(
             h4_blend(Mode::OpaqueAlphaBlend),
-            Gen3Blend::Opaque,
+            AlphaBlendMode::Opaque,
             "opaque_alpha_blend counts as opaque"
         );
-        assert_eq!(h4_blend(Mode::AlphaBlend), Gen3Blend::AlphaBlend);
-        assert_eq!(h4_blend(Mode::AlphaBlendMax), Gen3Blend::AlphaBlend);
+        assert_eq!(h4_blend(Mode::AlphaBlend), AlphaBlendMode::AlphaBlend);
+        assert_eq!(h4_blend(Mode::AlphaBlendMax), AlphaBlendMode::AlphaBlend);
         assert_eq!(
             h4_blend(Mode::AlphaBlendAdditiveTransparent),
-            Gen3Blend::Additive,
+            AlphaBlendMode::Additive,
             "alpha_blend_additive_transparent"
         );
-        assert_eq!(h4_blend(Mode::AddSrcTimesSrcAlpha), Gen3Blend::AddSrcTimesSrcAlpha);
-        assert_eq!(h4_blend(Mode::InvAlphaBlend), Gen3Blend::InvAlphaBlend);
+        assert_eq!(h4_blend(Mode::AddSrcTimesSrcAlpha), AlphaBlendMode::AddSrcTimesSrcAlpha);
+        assert_eq!(h4_blend(Mode::InvAlphaBlend), AlphaBlendMode::InvAlphaBlend);
     }
 
     /// ZAN-FOAM: `ca_zan_water_foam_01`'s colour maps set `bitmap min mipmap`

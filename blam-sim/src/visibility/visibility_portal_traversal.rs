@@ -29,7 +29,8 @@ use std::collections::HashMap;
 
 use blam_tags::math::{RealPoint2d, RealPoint3d, RealRectangle2d};
 
-use crate::scenario::scenario_constants::{BspIndex, LevelFamily};
+use crate::scenario::scenario_constants::BspIndex;
+use blam_tags::game::GameFamily;
 use crate::structures::cluster_partitions::{project_point3d, projection_from_vector3d};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::visibility::visibility_collection::{
@@ -80,7 +81,7 @@ pub fn visibility_build_region(
     start: ClusterReference,
     act: &PortalActivity,
 ) -> VisibilityRegion {
-    if rules.family == LevelFamily::Halo1 {
+    if rules.family == GameFamily::Halo1 {
         return crate::visibility::visibility_portal_traversal_halo1::visibility_build_region_halo1(g, rules, proj, start);
     }
     let basis = ProjectionBasis::new(proj);
@@ -331,7 +332,7 @@ impl<'a> Walk<'a> {
                 let other_cluster = if portal.back == this_cluster { portal.front } else { portal.back };
                 let other = ClusterReference { bsp, cluster: other_cluster };
                 match rules.family {
-                    LevelFamily::Halo3 => {
+                    GameFamily::Halo3 => {
                         if portal.flags.no_way {
                             continue;
                         }
@@ -342,17 +343,17 @@ impl<'a> Walk<'a> {
                             }
                         }
                     }
-                    LevelFamily::Reach => {
+                    GameFamily::Reach => {
                         if portal.flags.no_way || g.seams.root(other) == current {
                             continue;
                         }
                     }
-                    LevelFamily::Halo4 => {
+                    GameFamily::Halo4 => {
                         if (portal.flags.no_way && !portal.flags.door) || g.seams.root(other) == current {
                             continue;
                         }
                     }
-                    LevelFamily::Halo2 | LevelFamily::Halo1 => {}
+                    GameFamily::Halo2 | GameFamily::Halo1 => {}
                 }
                 let Some(t) = self.transform(bsp, p, portal) else {
                     self.overflowed = true;
@@ -364,7 +365,7 @@ impl<'a> Walk<'a> {
                     Facing::Below => !above && !f.one_way,
                     Facing::Above => above && !f.one_way_reversed,
                     Facing::Degenerate => {
-                        rules.family == LevelFamily::Halo2
+                        rules.family == GameFamily::Halo2
                             || (!f.one_way && !f.one_way_reversed)
                             || (f.one_way && above)
                             || (f.one_way_reversed && !above)
@@ -872,7 +873,7 @@ mod tests {
             cluster_seam_indices: (0..count).map(|c| if c == 0 { vec![0] } else { Vec::new() }).collect(),
         };
         let g = PortalGraph { seams: crate::structures::structure_seams::SeamMap::build(&[seam(0, 4), seam(1, 1)], None), ..PortalGraph::default() };
-        let rules = VisibilityRules::for_family(LevelFamily::Reach);
+        let rules = VisibilityRules::for_family(GameFamily::Reach);
         let proj = VisibilityProjection {
             position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
             forward: blam_tags::math::RealVector3d { i: 1.0, j: 0.0, k: 0.0 },

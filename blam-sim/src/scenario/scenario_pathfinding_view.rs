@@ -20,7 +20,8 @@ use blam_tags::math::{RealPoint3d, RealVector3d};
 
 use crate::scenario::scenario::{PlacementSource, ScenarioError, tag_ref};
 use crate::scenario::scenario_ai_shapes::{AiHint, Notes, read_pathfinding_tag_hints};
-use crate::scenario::scenario_constants::{BspIndex, LevelFamily};
+use crate::scenario::scenario_constants::BspIndex;
+use blam_tags::game::GameFamily;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::{BackendTags, TagRef};
 use crate::visibility::visibility_collection::PortalGraph;
@@ -195,7 +196,7 @@ pub fn read_scenario_pathfinding(scenario_root: TagStruct<'_>, game: GameId, ele
 }
 
 fn has_sector_pathfinding(game: GameId) -> bool {
-    matches!(LevelFamily::of(game), Some(LevelFamily::Halo2 | LevelFamily::Halo3 | LevelFamily::Reach))
+    matches!(game.family(), Some(GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach))
 }
 
 fn read_element(e: TagStruct<'_>, source: PathfindingSource) -> PathfindingView {
@@ -395,13 +396,13 @@ impl LevelPathfinding {
 /// data` tag; Halo CE none.
 pub fn read_level_pathfinding(p: &BackendTags, scenario_path: &str) -> Result<LevelPathfinding, ScenarioError> {
     let game = p.game();
-    let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
+    let family = game.family().ok_or(ScenarioError::UnsupportedGame(game))?;
     let tag = p.read_tag_shared("scenario", scenario_path)?;
     let root = tag.root();
     let mut out = LevelPathfinding::default();
     match family {
-        LevelFamily::Halo1 => {}
-        LevelFamily::Halo4 => {
+        GameFamily::Halo1 => {}
+        GameFamily::Halo4 => {
             if let Some(r) = root.field("ai pathfinding data").and_then(|f| f.value()).and_then(tag_ref_of) {
                 match p.read_tag_shared(&r.group, &r.path) {
                     Ok(t) => out.navmesh = Some(read_navmesh_halo4(t.root(), game)),
@@ -409,7 +410,7 @@ pub fn read_level_pathfinding(p: &BackendTags, scenario_path: &str) -> Result<Le
                 }
             }
         }
-        LevelFamily::Halo2 | LevelFamily::Halo3 | LevelFamily::Reach => {
+        GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach => {
             let refs: Vec<Option<TagRef>> = root
                 .field("structure bsps")
                 .and_then(|f| f.as_block())

@@ -227,7 +227,7 @@ impl H4ObjectLightSlot {
                 "ps_material_blend_constant" => write_member(
                     &mut bytes,
                     member,
-                    &MemberValue::Value(Gen3Value::Floats(blam_sim::render_methods::material_submit_halo4::blend_constant(blam_tags::material::MaterialAlphaBlendMode::Additive))),
+                    &MemberValue::Value(Gen3Value::Floats(blam_sim::render_methods::material_submit_halo4::blend_constant(blam_tags::render_method::AlphaBlendMode::Additive))),
                 ),
                 name => {
                     if let Some(value) = frame.globals.get(name) {

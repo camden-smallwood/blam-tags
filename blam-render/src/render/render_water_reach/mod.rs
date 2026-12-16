@@ -99,7 +99,7 @@ use crate::render::render_structure_reach::reach_level_bindings;
 use crate::render_methods::render_method_submit_reach::ReachCubemapTable;
 use crate::render_methods::render_method_submit_reach::ReachLevelBindings;
 use crate::render_methods::render_method_submit_reach::level_texture;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::{Mat4, mat_mul};
@@ -379,7 +379,7 @@ pub fn reach_water_state(blend_mode: u8, underwater: bool) -> PassState {
         ..PassState::default()
     };
     if blend_mode == 5 {
-        state.blend[0] = blend_key(Gen3Blend::PreMultiplied);
+        state.blend[0] = blend_key(AlphaBlendMode::PreMultipliedAlpha);
     }
     state
 }
@@ -1080,7 +1080,7 @@ mod tests {
         assert_eq!((opaque.cull, opaque.depth_write, opaque.write_mask[0]), (CullKey::BACK, false, wgpu::ColorWrites::COLOR.bits() as u8));
         assert_eq!(reach_water_state(0, true).cull, CullKey::FRONT);
         assert_ne!(reach_water_state(5, false).blend[0], opaque.blend[0], "mode 5 blends");
-        assert_eq!(reach_water_state(5, false).blend[0], blend_key(Gen3Blend::PreMultiplied));
+        assert_eq!(reach_water_state(5, false).blend[0], blend_key(AlphaBlendMode::PreMultipliedAlpha));
         let stages = reach_water_stages(&LayerTargets { albedo: Vec::new(), lit: vec![TargetRef::Hdr], depth: TargetRef::Depth, scene_copy: TargetRef::Frame(3) });
         assert_eq!(stages.len(), 2);
         assert!(matches!(stages[0].stage.kind, StageKind::Copy { from: 0, to: 6 }), "the lit colour into the copy first");

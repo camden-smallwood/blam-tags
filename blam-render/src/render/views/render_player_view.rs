@@ -78,7 +78,7 @@ use blam_sim::scenario::scenario_sky::visible_sky;
 use crate::render_methods::render_method_submit::parameter_animations;
 use blam_sim::render::parameter_animation_gen3::Gen3Animated;
 use blam_sim::render::parameter_animation_gen3::Gen3Animation;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_tags::render_method::RenderMethodDefinition;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
@@ -2152,7 +2152,7 @@ impl Halo3MaterialBuilder {
         let mut passes = Vec::new();
         for request in requests {
             let Some(method) = request.method.as_ref().and_then(|m| self.method(m)) else { continue };
-            let transparent = method.definition.blend(&method.options) != Gen3Blend::Opaque;
+            let transparent = method.definition.blend(&method.options) != AlphaBlendMode::Opaque;
             let entries = level_entries(&method.definition, &method.options, transparent, request.key.lighting);
             for entry in entries {
                 for &vertex in &request.vertices {
@@ -2218,7 +2218,7 @@ impl Halo3MaterialBuilder {
         let textures = interface.textures.iter().map(|t| self.texture(method, request, &t.name, t.kind)).collect();
         let dynamic = dynamic_positions(&interface, &method.dynamic);
         let framed = framed_bindings(&interface, method, &self.source);
-        let transparent = method.definition.blend(&method.options) != Gen3Blend::Opaque;
+        let transparent = method.definition.blend(&method.options) != AlphaBlendMode::Opaque;
         let state = if entry == SHADOW_GENERATE_ENTRY {
             crate::render::render_lightmap_shadows::shadow_generate_state()
         } else {
@@ -2280,7 +2280,7 @@ impl Halo3MaterialBuilder {
             let mut animations: Arc<[Gen3Animation]> = Arc::from(Vec::new());
             let mut frames: Arc<[MethodFrame]> = Arc::from(Vec::new());
             if let Some(method) = &method {
-                transparent = method.definition.blend(&method.options) != Gen3Blend::Opaque;
+                transparent = method.definition.blend(&method.options) != AlphaBlendMode::Opaque;
                 fog = method.fog;
                 sort_layer = method.sort_layer;
                 params.clone_from(&method.params);
@@ -2718,22 +2718,37 @@ impl crate::render::render::LayerMaterials for Halo3LayerMaterials {
 
 /// `set_alpha_blend_mode_no_cache` per post-process blend mode (the GL
 /// preview's `gen3_blend_state`).
-pub fn blend_key(blend: Gen3Blend) -> BlendKey {
+pub fn blend_key(blend: AlphaBlendMode) -> BlendKey {
     use wgpu::{BlendComponent, BlendFactor as F, BlendOperation as Op, BlendState};
     let component = |src, dst, operation| BlendComponent { src_factor: src, dst_factor: dst, operation };
     let state = |c: (F, F), a: (F, F), operation| BlendState { color: component(c.0, c.1, operation), alpha: component(a.0, a.1, operation) };
     let add = Op::Add;
     let s = match blend {
-        Gen3Blend::Opaque | Gen3Blend::MotionBlurStatic | Gen3Blend::MotionBlurInhibit => return BlendKey::NONE,
-        Gen3Blend::Additive => state((F::One, F::One), (F::One, F::One), add),
-        Gen3Blend::Multiply => state((F::Dst, F::Zero), (F::DstAlpha, F::Zero), add),
-        Gen3Blend::AlphaBlend => state((F::SrcAlpha, F::OneMinusSrcAlpha), (F::SrcAlpha, F::OneMinusSrcAlpha), add),
-        Gen3Blend::InvAlphaBlend => state((F::OneMinusSrcAlpha, F::SrcAlpha), (F::OneMinusSrcAlpha, F::SrcAlpha), add),
-        Gen3Blend::DoubleMultiply => state((F::Dst, F::Src), (F::DstAlpha, F::SrcAlpha), add),
-        Gen3Blend::PreMultiplied | Gen3Blend::MultiplyAdd => state((F::One, F::OneMinusSrcAlpha), (F::One, F::OneMinusSrcAlpha), add),
-        Gen3Blend::Maximum => state((F::One, F::One), (F::One, F::One), Op::Max),
-        Gen3Blend::AddSrcTimesDstAlpha => state((F::DstAlpha, F::One), (F::DstAlpha, F::One), add),
-        Gen3Blend::AddSrcTimesSrcAlpha | Gen3Blend::AddSrcTimesSrcAlphaAccumAlpha => state((F::SrcAlpha, F::One), (F::SrcAlpha, F::One), add),
+        // Halo 4's own modes: no gen3 post-process bakes one.
+        AlphaBlendMode::Opaque
+        | AlphaBlendMode::MotionBlurStatic
+        | AlphaBlendMode::MotionBlurInhibit
+        | AlphaBlendMode::ApplyShadowIntoShadowMask
+        | AlphaBlendMode::AlphaBlendConstant
+        | AlphaBlendMode::OverdrawApply
+        | AlphaBlendMode::WetScreenEffect
+        | AlphaBlendMode::Minimum
+        | AlphaBlendMode::RevSubtract
+        | AlphaBlendMode::ForgeLightmap
+        | AlphaBlendMode::ForgeLightmapInv
+        | AlphaBlendMode::ReplaceAllChannels
+        | AlphaBlendMode::AlphaBlendMax
+        | AlphaBlendMode::OpaqueAlphaBlend
+        | AlphaBlendMode::AlphaBlendAdditiveTransparent => return BlendKey::NONE,
+        AlphaBlendMode::Additive => state((F::One, F::One), (F::One, F::One), add),
+        AlphaBlendMode::Multiply => state((F::Dst, F::Zero), (F::DstAlpha, F::Zero), add),
+        AlphaBlendMode::AlphaBlend => state((F::SrcAlpha, F::OneMinusSrcAlpha), (F::SrcAlpha, F::OneMinusSrcAlpha), add),
+        AlphaBlendMode::InvAlphaBlend => state((F::OneMinusSrcAlpha, F::SrcAlpha), (F::OneMinusSrcAlpha, F::SrcAlpha), add),
+        AlphaBlendMode::DoubleMultiply => state((F::Dst, F::Src), (F::DstAlpha, F::SrcAlpha), add),
+        AlphaBlendMode::PreMultipliedAlpha | AlphaBlendMode::MultiplyAdd => state((F::One, F::OneMinusSrcAlpha), (F::One, F::OneMinusSrcAlpha), add),
+        AlphaBlendMode::Maximum => state((F::One, F::One), (F::One, F::One), Op::Max),
+        AlphaBlendMode::AddSrcTimesDstAlpha => state((F::DstAlpha, F::One), (F::DstAlpha, F::One), add),
+        AlphaBlendMode::AddSrcTimesSrcAlpha | AlphaBlendMode::AddSrcTimesSrcAlphaAccumAlpha => state((F::SrcAlpha, F::One), (F::SrcAlpha, F::One), add),
     };
     BlendKey::new(Some(s))
 }
@@ -3025,7 +3040,7 @@ mod tests {
         assert_eq!((albedo.cull, albedo.depth_write), (CullKey::BACK, true));
         let lit = structure_pass_state("static_per_pixel", None);
         assert_eq!((lit.cull, lit.depth_write), (CullKey::BACK, false));
-        let blend = blend_key(Gen3Blend::AlphaBlend);
+        let blend = blend_key(AlphaBlendMode::AlphaBlend);
         let blended = structure_pass_state("static_per_pixel", Some(blend));
         assert_eq!((blended.cull, blended.depth_write, blended.blend[0]), (CullKey::BACK, false, blend));
     }
@@ -3561,13 +3576,13 @@ mod tests {
 
     #[test]
     fn blend_modes_map_to_their_factors() {
-        assert_eq!(blend_key(Gen3Blend::Opaque), BlendKey::NONE);
-        assert_eq!(blend_key(Gen3Blend::Additive), BlendKey::additive());
-        let alpha = blend_key(Gen3Blend::AlphaBlend).state().expect("blends");
+        assert_eq!(blend_key(AlphaBlendMode::Opaque), BlendKey::NONE);
+        assert_eq!(blend_key(AlphaBlendMode::Additive), BlendKey::additive());
+        let alpha = blend_key(AlphaBlendMode::AlphaBlend).state().expect("blends");
         assert_eq!(alpha.color.src_factor, wgpu::BlendFactor::SrcAlpha);
         // The game blends alpha by source alpha too, unlike wgpu's ALPHA_BLENDING.
         assert_eq!(alpha.alpha.src_factor, wgpu::BlendFactor::SrcAlpha);
-        assert_ne!(blend_key(Gen3Blend::Multiply), blend_key(Gen3Blend::DoubleMultiply));
+        assert_ne!(blend_key(AlphaBlendMode::Multiply), blend_key(AlphaBlendMode::DoubleMultiply));
     }
 
     /// W4's passes in the frame: SSAO between the albedo and static

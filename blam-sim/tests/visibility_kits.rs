@@ -20,7 +20,8 @@
 mod visibility_common;
 
 use blam_sim::physics::collisions::LeafLocator;
-use blam_sim::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
+use blam_sim::scenario::scenario_constants::{BspIndex, BspMask};
+use blam_tags::game::GameFamily;
 use blam_sim::scenario::scenario_pvs::{
     CutsceneFlagInput, PvsRepairInputs, PvsValidity, StoredZoneSetPvs, audio_clusters_agree, rebuild_audio_clusters,
     scenario_zone_set_pvs_repair_with, zone_set_pvs_read, zone_set_pvs_validity,
@@ -57,8 +58,8 @@ fn projection(position: RealPoint3d, forward: RealVector3d) -> VisibilityProject
 /// Whether the back cluster lies on the plane's positive side: Halo CE's
 /// portal normals point into the back cluster (5-ce §A.1), later games'
 /// into the front (the walk's facing rule, 5-h3 §A3).
-fn back_is_positive(family: LevelFamily) -> bool {
-    family == LevelFamily::Halo1
+fn back_is_positive(family: GameFamily) -> bool {
+    family == GameFamily::Halo1
 }
 
 /// The levels of a kit the sweep reads, with the BSP mask of each: zone set
@@ -90,10 +91,10 @@ fn sweep_levels(game: GameId, all: &[String]) -> Vec<String> {
 
 fn load_level(kit: &mut blam_sim::tag_files::BackendTags, path: &str, zone_set: usize) -> Option<(Level, Option<StoredZoneSetPvs>)> {
     let game = kit.game();
-    let family = LevelFamily::of(game)?;
+    let family = game.family()?;
     let scenario = kit.read_tag("scenario", path).ok()?;
     let (mask, pvs) = match family {
-        LevelFamily::Halo1 | LevelFamily::Halo2 => (BspMask::single(0), None),
+        GameFamily::Halo1 | GameFamily::Halo2 => (BspMask::single(0), None),
         _ => {
             let mask = zone_set_mask(&scenario, zone_set).unwrap_or(BspMask::single(0));
             let index = scenario
@@ -119,7 +120,7 @@ fn a_camera_in_front_of_every_portal_reaches_the_far_cluster() {
     for (_, game) in KITS {
         let Some(mut kit) = kit(game) else { continue };
         any = true;
-        let family = LevelFamily::of(game).unwrap();
+        let family = game.family().unwrap();
         let rules = VisibilityRules::for_family(family);
         let all = scenarios(kit.tags());
         let levels = sweep_levels(game, &all);
@@ -215,7 +216,7 @@ fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() 
     let mut failures: Vec<String> = Vec::new();
     for (_, game) in KITS {
         let Some(mut kit) = kit(game) else { continue };
-        let family = LevelFamily::of(game).unwrap();
+        let family = game.family().unwrap();
         let rules = VisibilityRules::for_family(family);
         let all = scenarios(kit.tags());
         let mut s = Sweep::default();
@@ -278,7 +279,7 @@ fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() 
                         // a start in an audio cluster walks from a
                         // neighbour, so neither is held to the row.
                         let inside = level.locator.cluster_at(g.mask(), center) == Some(start);
-                        if pvs_valid && family == LevelFamily::Halo3 && inside && !g.audio.is_audio(start) {
+                        if pvs_valid && family == GameFamily::Halo3 && inside && !g.audio.is_audio(start) {
                             s.pvs_checked += 1;
                             let outside: Vec<String> = r
                                 .clusters
@@ -360,7 +361,7 @@ fn voi_doors_are_mapped_and_a_closed_door_hides_what_an_open_one_shows() {
     let scenario = kit.read_tag("scenario", path).expect("040_voi");
     let zone_sets = zone_set_count(&scenario);
     drop(scenario);
-    let rules = VisibilityRules::for_family(LevelFamily::Halo3);
+    let rules = VisibilityRules::for_family(GameFamily::Halo3);
     let (mut mapped, mut tried, mut hidden) = (0usize, 0usize, 0usize);
     for zs in 0..zone_sets {
         let Some((level, Some(pvs))) = load_level(&mut kit, path, zs) else { continue };
@@ -471,7 +472,7 @@ fn pvs_repair_reproduces_voi_audio_and_rebuilds_stale_levels() {
 #[test]
 fn halo_ce_walks_inside_the_camera_clusters_pvs_and_a_cleared_bit_drops_its_cluster() {
     let Some(mut kit) = kit(GameId::HaloCe) else { return };
-    let rules = VisibilityRules::for_family(LevelFamily::Halo1);
+    let rules = VisibilityRules::for_family(GameFamily::Halo1);
     let mut checked = 0;
     let mut dropped = 0;
     for path in ["levels\\a10\\a10", "levels\\test\\bloodgulch\\bloodgulch", "levels\\b30\\b30"] {
@@ -554,7 +555,7 @@ fn the_scenario_models_stored_pvs_builds_the_same_graph_as_the_tags() {
         let Some((level, _)) = load_level(&mut kit, voi, zs) else { continue };
         let inputs: Vec<(BspIndex, blam_tags::TagStruct<'_>, &[blam_tags::math::RealPlane3d])> =
             level.bsps.iter().map(|(i, t)| (*i, t.root(), level.planes(*i))).collect();
-        let frozen = portal_graph_build(LevelFamily::Halo3, &inputs, &m, zs as u16, None);
+        let frozen = portal_graph_build(GameFamily::Halo3, &inputs, &m, zs as u16, None);
         let direct = portal_graph_build_with(GameId::Halo3, &inputs, Some(tag), None);
         assert_eq!(frozen.doors, direct.doors, "zone set {zs}");
         assert!(audio_clusters_agree(&frozen, &frozen.audio, &direct.audio), "zone set {zs}");
@@ -575,7 +576,7 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
     let scenario = kit.read_tag("scenario", path).expect("040_voi");
     let zone_sets = zone_set_count(&scenario);
     drop(scenario);
-    let rules = VisibilityRules::for_family(LevelFamily::Halo3);
+    let rules = VisibilityRules::for_family(GameFamily::Halo3);
     let (mut checked, mut outside, mut caught, mut through_seams, mut empty_bounds) = (0usize, Vec::new(), 0usize, 0usize, 0usize);
     for zs in 0..zone_sets {
         let Some((level, Some(pvs))) = load_level(&mut kit, path, zs) else { continue };

@@ -40,7 +40,7 @@ use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::bitmaps::bitmap_images::ImageTexels;
 use blam_sim::render::render_quads::AntennaQuad;
 use blam_sim::objects::object_functions::FunctionValues;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::effects::light_volumes_halo2::H2LightVolume;
 use blam_sim::objects::lights_halo2::AttachmentDraw;
 use blam_sim::effects::liquid_halo2::H2LiquidAt;
@@ -105,16 +105,16 @@ impl LevelSprite {
 
     /// Its map and blend, the object view's (module doc); none without a map
     /// (`draw_volume`: nothing drawn).
-    fn look(&self) -> Option<(Arc<Image>, Gen3Blend)> {
+    fn look(&self) -> Option<(Arc<Image>, AlphaBlendMode)> {
         match self {
             Self::Volume { at, volume, .. } => {
                 let volume = at.volumes().get(*volume)?;
-                Some((volume.bitmap()?.clone(), if volume.fuzzy() { Gen3Blend::Additive } else { Gen3Blend::PreMultiplied }))
+                Some((volume.bitmap()?.clone(), if volume.fuzzy() { AlphaBlendMode::Additive } else { AlphaBlendMode::PreMultipliedAlpha }))
             }
-            Self::Liquid { at, arc, .. } => Some((at.arcs().get(*arc)?.bitmap()?.clone(), Gen3Blend::PreMultiplied)),
+            Self::Liquid { at, arc, .. } => Some((at.arcs().get(*arc)?.bitmap()?.clone(), AlphaBlendMode::PreMultipliedAlpha)),
             // `draw_antennas`: `SRC_ALPHA, ONE_MINUS_SRC_ALPHA` (Halo 2's
             // antennas have no spring).
-            Self::Antenna { antenna, .. } => Some((Arc::clone(&antenna.image), Gen3Blend::AlphaBlend)),
+            Self::Antenna { antenna, .. } => Some((Arc::clone(&antenna.image), AlphaBlendMode::AlphaBlend)),
         }
     }
 

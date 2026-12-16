@@ -16,7 +16,7 @@ use crate::effects::strips::{Gen3StripAt, read_carried_strips};
 use crate::bitmaps::bitmap_images::Gen3Bitmap;
 use crate::render::render_exposure::H3_RENDER_EXPOSURE as FIXED_EXPOSURE;
 use crate::render::render_exposure::{probe_of_lighting, stops_alt_exposure, stops_exposure};
-use crate::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::bitmaps::bitmap_texels::TextureImage;
 use crate::objects::object_attachments::attached;
 use crate::bitmaps::bitmap_images::Sampler;

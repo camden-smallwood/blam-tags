@@ -40,7 +40,7 @@ use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::bitmaps::bitmap_images::ImageTexels;
 use blam_sim::bitmaps::bitmap_images::Sampler;
 use blam_sim::render::render_quads::GlobalSortLayer;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::cache::texture_cache::OwnedTexture;
 use crate::cache::texture_cache::TextureKey;
@@ -193,7 +193,7 @@ impl ParticleMaterial {
 /// The state `ParticleGl::draw` leaves for `look` (module doc).
 pub fn particle_state(look: &SpriteShader) -> PassState {
     let mut state = pass_state(PARTICLE_ENTRY, look.blend, true);
-    let covers = matches!(look.blend, Gen3Blend::AlphaBlend | Gen3Blend::PreMultiplied);
+    let covers = matches!(look.blend, AlphaBlendMode::AlphaBlend | AlphaBlendMode::PreMultipliedAlpha);
     let mask = if covers { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::COLOR };
     state.write_mask = [mask.bits() as u8; 4];
     state.depth_write = look.alpha_test;
@@ -449,27 +449,27 @@ mod tests {
     /// multiplies does not; nothing culls; only an alpha test writes depth.
     #[test]
     fn particle_states_follow_the_gl_draw() {
-        let alpha = particle_state(&SpriteShader::plain(Gen3Blend::AlphaBlend));
+        let alpha = particle_state(&SpriteShader::plain(AlphaBlendMode::AlphaBlend));
         assert_eq!(alpha.write_mask[0], bits(wgpu::ColorWrites::ALL));
         assert!(!alpha.depth_write);
         assert_eq!(alpha.cull, CullKey::NONE);
-        let premultiplied = particle_state(&SpriteShader::plain(Gen3Blend::PreMultiplied));
+        let premultiplied = particle_state(&SpriteShader::plain(AlphaBlendMode::PreMultipliedAlpha));
         assert_eq!(premultiplied.write_mask[0], bits(wgpu::ColorWrites::ALL));
-        for blend in [Gen3Blend::Additive, Gen3Blend::Multiply, Gen3Blend::DoubleMultiply, Gen3Blend::Opaque] {
+        for blend in [AlphaBlendMode::Additive, AlphaBlendMode::Multiply, AlphaBlendMode::DoubleMultiply, AlphaBlendMode::Opaque] {
             let state = particle_state(&SpriteShader::plain(blend));
             assert_eq!(state.write_mask[0], bits(wgpu::ColorWrites::COLOR), "{blend:?} keeps the target's alpha");
         }
-        let mut tested = SpriteShader::plain(Gen3Blend::AlphaBlend);
+        let mut tested = SpriteShader::plain(AlphaBlendMode::AlphaBlend);
         tested.alpha_test = true;
         assert!(particle_state(&tested).depth_write);
-        assert_ne!(particle_state(&SpriteShader::plain(Gen3Blend::Additive)).blend, alpha.blend, "the blend follows the look");
+        assert_ne!(particle_state(&SpriteShader::plain(AlphaBlendMode::Additive)).blend, alpha.blend, "the blend follows the look");
     }
 
     /// Five textures: four maps (black where unmapped) and the depth, or
     /// black for a game with no depth copy; distortions have no pass.
     #[test]
     fn a_material_binds_four_maps_and_the_depth() {
-        let look = Arc::new(SpriteShader::plain(Gen3Blend::Additive));
+        let look = Arc::new(SpriteShader::plain(AlphaBlendMode::Additive));
         let material = ParticleMaterial::new(Arc::clone(&look), [[0.0; 4]; 10], 0.0, Some(TargetRef::Depth), fed());
         let textures = material.textures(PARTICLE_ENTRY);
         assert_eq!(textures.len(), 6);
@@ -479,7 +479,7 @@ mod tests {
         assert!(material.pass(EntryName("albedo"), VertexKind::World).is_none());
         let no_depth = ParticleMaterial::new(look, [[0.0; 4]; 10], 0.0, None, fed());
         assert_eq!(no_depth.textures(PARTICLE_ENTRY)[4].frame_target(), None);
-        let mut bends = SpriteShader::plain(Gen3Blend::Additive);
+        let mut bends = SpriteShader::plain(AlphaBlendMode::Additive);
         bends.distortion = Some(1.0);
         let bends = ParticleMaterial::new(Arc::new(bends), [[0.0; 4]; 10], 0.0, Some(TargetRef::Depth), fed());
         assert!(bends.pass(PARTICLE_ENTRY, VertexKind::World).is_none(), "a distortion is not drawn as colour");
@@ -493,12 +493,12 @@ mod tests {
     /// and the same corners; its soft fade still reads the depth.
     #[test]
     fn a_distortion_draws_into_the_distortion_entry() {
-        let mut look = SpriteShader::plain(Gen3Blend::AlphaBlend);
+        let mut look = SpriteShader::plain(AlphaBlendMode::AlphaBlend);
         look.distortion = Some(2.0);
         let material = ParticleMaterial::new(Arc::new(look), [[0.0; 4]; 10], 0.0, Some(TargetRef::Depth), fed());
         let pass = material.pass(DISTORTION_ENTRY, VertexKind::World).expect("a distortion pass");
         assert_eq!(pass.state, distortion_state());
-        assert_ne!(pass.state.blend, particle_state(&SpriteShader::plain(Gen3Blend::AlphaBlend)).blend, "added, whatever the look's blend");
+        assert_ne!(pass.state.blend, particle_state(&SpriteShader::plain(AlphaBlendMode::AlphaBlend)).blend, "added, whatever the look's blend");
         assert!(!pass.state.depth_write);
         assert_eq!(pass.state.depth_compare.function(), wgpu::CompareFunction::Always);
         assert_eq!(pass.state.cull, CullKey::NONE);
@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(textures.len(), 6);
         assert_eq!(textures[4].frame_target(), Some(TargetRef::Depth));
         assert!(material.textures(EntryName("albedo")).is_empty());
-        assert!(left_out(&SpriteShader::plain(Gen3Blend::AlphaBlend), false).is_none());
+        assert!(left_out(&SpriteShader::plain(AlphaBlendMode::AlphaBlend), false).is_none());
     }
 
     /// Halo 2's frame distortion is left out until the frame gives it a copy
@@ -515,7 +515,7 @@ mod tests {
     /// a copy keeps its own maps (the control).
     #[test]
     fn halo2_frame_distortion_reads_the_frame_copy() {
-        let mut look = SpriteShader::plain(Gen3Blend::AlphaBlend);
+        let mut look = SpriteShader::plain(AlphaBlendMode::AlphaBlend);
         look.albedo = ParticleAlbedo::FrameDistortion;
         look.distortion = Some(1.0);
         let look = Arc::new(look);
@@ -528,7 +528,7 @@ mod tests {
         assert!(reading.pass(PARTICLE_ENTRY, VertexKind::World).is_some());
         assert!(reading.pass(DISTORTION_ENTRY, VertexKind::World).is_none());
         assert_eq!(reading.textures(PARTICLE_ENTRY)[2].frame_target(), Some(copy));
-        let plain = ParticleMaterial::new(Arc::new(SpriteShader::plain(Gen3Blend::AlphaBlend)), [[0.0; 4]; 10], 0.0, None, fed()).reading_frame(copy);
+        let plain = ParticleMaterial::new(Arc::new(SpriteShader::plain(AlphaBlendMode::AlphaBlend)), [[0.0; 4]; 10], 0.0, None, fed()).reading_frame(copy);
         assert_eq!(plain.textures(PARTICLE_ENTRY)[2].frame_target(), None, "only a frame distortion reads the copy");
     }
 

@@ -35,7 +35,8 @@ use crate::physics::collision_bsp::CollisionBspModel;
 use crate::physics::collisions::{BspCollision, LevelCollision};
 use crate::physics::havok_environment_halo4::{HavokEnvironment, HavokGroupFilter, QsTransform};
 use crate::scenario::scenario::{ScenarioError, ScenarioModel, scenario_load};
-use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
+use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use blam_tags::game::GameFamily;
 use crate::scenario::scenario_lightmap::{LightmapBsp, ScenarioLightmapInfo, lightmap_bsp_read, lightmap_bsp_validity, scenario_lightmap_read};
 use crate::scenario::scenario_pvs::{CutsceneFlagInput, PvsRepairInputs, StoredZoneSetPvs, scenario_zone_set_pvs_repair_with, stored_zone_set_pvs};
 use crate::scenario::scenario_zone_sets::{BspSelection, ZoneSetMode, active_bsps, sapien_initial_selection, scenario_postprocess_zone_sets};
@@ -144,7 +145,7 @@ pub fn level_load(p: &BackendTags, scenario: &str, sel: Option<BspSelection>, o:
     let selection = sel.unwrap_or_else(|| sapien_initial_selection(&m));
     let active = active_bsps(&m, selection);
     let game = m.game;
-    let gen3 = matches!(m.family, LevelFamily::Halo3 | LevelFamily::Reach | LevelFamily::Halo4);
+    let gen3 = matches!(m.family, GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4);
     stats.step("scenario", &mut clock);
 
     // 2. Each active BSP.
@@ -240,7 +241,7 @@ pub fn level_load(p: &BackendTags, scenario: &str, sel: Option<BspSelection>, o:
     // 4. Placements: bounds, the attach pass, the objects.
     if gen3 {
         stats.definitions_read = read_placement_bounds(p, &mut m);
-    } else if m.family == LevelFamily::Halo1 {
+    } else if m.family == GameFamily::Halo1 {
         stats.definitions_read = read_halo1_placement_bounds(p, &mut m);
     }
     let cluster_skies: Vec<(BspIndex, Vec<Option<i16>>)> =
@@ -339,12 +340,12 @@ fn read_bsp(
 ) -> Result<LoadedBsp, StructureError> {
     let game = m.game;
     match m.family {
-        LevelFamily::Halo1 => {
+        GameFamily::Halo1 => {
             let (mut structure, geometry, lightmap) = structure_bsp_read_halo1(sbsp)?;
             structure.bsp_index = Some(b);
             Ok(LoadedBsp { index: b, structure, geometry, lightmap: Some(lightmap), prefabs: None, instance_groups: None })
         }
-        LevelFamily::Halo2 => {
+        GameFamily::Halo2 => {
             // The BSP's `structure lightmap` (`scenario_structure_lightmap`).
             let ltmp = read_optional(p, m.bsps.get(b as usize).and_then(|x| x.lightmap.as_ref()), warnings);
             let (mut structure, geometry, lightmap) = structure_bsp_read_halo2(sbsp, ltmp.as_deref())?;
@@ -357,7 +358,7 @@ fn read_bsp(
             // Halo 4: the prefab merge, then the instance groups over every
             // instance, as the sbsp's load runs them (M `0x14015AD40`); the
             // lightmap's validity below sees the merged counts.
-            let prefabs = (m.family == LevelFamily::Halo4).then(|| structure_bsp_prefab_merge_halo4(p, sbsp, &mut structure, collision));
+            let prefabs = (m.family == GameFamily::Halo4).then(|| structure_bsp_prefab_merge_halo4(p, sbsp, &mut structure, collision));
             if let Some(merge) = &prefabs {
                 warnings.extend(merge.warnings.iter().map(|w| format!("bsp {b} prefabs: {w}")));
             }

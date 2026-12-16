@@ -9,7 +9,7 @@
 //! `material_shader` carries.
 
 use crate::host::RenderLoader as _;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3MaterialDialect;
 use blam_sim::render_methods::render_method_types::Gen3MaterialExtension;
@@ -115,7 +115,7 @@ fn game_material(
         camo: None,
         shadow_generate: None,
         dynamic_light: None,
-        blend: Gen3Blend::Opaque,
+        blend: AlphaBlendMode::Opaque,
         values: Default::default(),
         textures,
         change_colors: Vec::new(),

@@ -620,7 +620,7 @@ fn read_int_block(block: &TagBlock<'_>) -> Vec<i32> {
     read_block_vec_infallible(block, |elem| elem.read_int_any("int value").unwrap_or(0) as i32)
 }
 
-fn read_tag_block_index_block(block: &TagBlock<'_>) -> Vec<TagBlockIndex> {
+fn read_tag_block_index_block(block: &TagBlock<'_>) -> Vec<TagBlockRange> {
     read_block_vec_infallible(block, |elem| {
         // The schema wraps each value as { struct "block index" { short_integer "block index data" } }
         let packed = elem
@@ -628,7 +628,7 @@ fn read_tag_block_index_block(block: &TagBlock<'_>) -> Vec<TagBlockIndex> {
             .and_then(|inner| inner.read_int_any("block index data"))
             .or_else(|| elem.read_int_any("block index data"))
             .unwrap_or(0) as u16;
-        TagBlockIndex(packed)
+        TagBlockRange(packed)
     })
 }
 
@@ -640,8 +640,8 @@ fn read_real_vector4d_block(block: &TagBlock<'_>) -> Vec<[f32; 4]> {
     })
 }
 
-fn read_packed_block_index(s: &TagStruct<'_>, name: &str) -> TagBlockIndex {
-    TagBlockIndex(s.read_int_any(name).unwrap_or(0) as u16)
+fn read_packed_block_index(s: &TagStruct<'_>, name: &str) -> TagBlockRange {
+    TagBlockRange(s.read_int_any(name).unwrap_or(0) as u16)
 }
 
 fn read_constant_table(s: &TagStruct<'_>, field_name: &str) -> Vec<String> {

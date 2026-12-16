@@ -446,9 +446,9 @@ impl ObjectTables {
             .any(|e| tag_ref(e, "type").is_some_and(|kind| kind.group == "cloth"));
         let model = tag_ref(&object, "model");
         let model_tag = model.as_ref().and_then(|model| self.read(p, model));
-        // Each gen3 game's exporters at rest (`functions::RestGame`): Reach and
-        // Halo 4 ask `object_get_function_value` in Halo 3's order.
-        if let Some(game) = crate::objects::object_functions::RestGame::of(p.game()) {
+        // Each gen3 family's exporters at rest (`Halo3TypeExports::game`):
+        // Reach and Halo 4 ask `object_get_function_value` in Halo 3's order.
+        if let Some(game) = p.game().family().filter(|family| !family.is_dx9()) {
             out.functions = crate::objects::object_functions::read_gen3_object_functions(game, &tag, model_tag.as_ref()).map(std::sync::Arc::new);
         }
         drop(tag);

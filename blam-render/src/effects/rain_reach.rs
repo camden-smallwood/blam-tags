@@ -54,7 +54,7 @@ use blam_sim::render::render_view::view_frame_of;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::render::render_view::ViewFrame;
 use blam_sim::render::render_exposure::stops_exposure;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
@@ -302,7 +302,7 @@ impl ReachRainLayer {
                 return layer;
             }
         };
-        let look = SpriteShader { base_map: Some(image), samplers: [None; 4], ..SpriteShader::plain(Gen3Blend::PreMultiplied) };
+        let look = SpriteShader { base_map: Some(image), samplers: [None; 4], ..SpriteShader::plain(AlphaBlendMode::PreMultipliedAlpha) };
         let frame = view_frame_of(camera);
         let state = still_virtual_state(frame.eye, frame.forward, p.density, p.velocity(), STILL_FRAME_SECONDS);
         let feed = Arc::new(RainFeed { params: p.clone(), noise, occluders, state, exposure: AtomicU32::new(stops_exposure(stops)[0].to_bits()), cache: Mutex::new((None, None)) });
@@ -385,7 +385,7 @@ mod tests {
     /// under it writes alpha too (the control).
     #[test]
     fn the_drop_material_writes_colour_only() {
-        let look = Arc::new(SpriteShader::plain(Gen3Blend::PreMultiplied));
+        let look = Arc::new(SpriteShader::plain(AlphaBlendMode::PreMultipliedAlpha));
         let make = || ParticleMaterial::new(Arc::clone(&look), [[0.0; 4]; 10], 0.0, None, MaterialFeed { feed: Arc::new(NoCorners), part: 0, sort_offset: 0.0 });
         let rain = RainDropMaterial { inner: make() };
         let ours = rain.pass(PARTICLE_ENTRY, VertexKind::World).expect("a pass");

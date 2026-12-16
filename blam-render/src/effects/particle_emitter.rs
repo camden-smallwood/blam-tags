@@ -47,7 +47,7 @@
 use std::sync::{Arc, LazyLock};
 
 use blam_sim::render::render_exposure::probe_of_lighting;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
@@ -292,8 +292,8 @@ pub fn particle_block_with_fog(
     let [inverse_width, inverse_height, pixels_per_unit] = screen_constants(view);
     let with = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
     let vectors: [[f32; 4]; 16] = [
-        [look.albedo as i32 as f32, flag(look.black_point), flag(look.blend == Gen3Blend::Multiply), flag(look.lit_pixels)],
-        [flag(look.blend == Gen3Blend::PreMultiplied), flag(look.alpha_test), 0.0, flag(contrast.is_some())],
+        [look.albedo as i32 as f32, flag(look.black_point), flag(look.blend == AlphaBlendMode::Multiply), flag(look.lit_pixels)],
+        [flag(look.blend == AlphaBlendMode::PreMultipliedAlpha), flag(look.alpha_test), 0.0, flag(contrast.is_some())],
         [tint_r, tint_g, tint_b, look.distortion.unwrap_or(0.0)],
         [constants.modulation, constants.alpha_modulation, fade, look.sphere_warp.unwrap_or(0.0)],
         [add_r, add_g, add_b, look.palette_shift.unwrap_or(0.0)],
@@ -804,20 +804,20 @@ mod tests {
         use blam_sim::bitmaps::bitmap_images::LodBias;
         let lighting = [[0.0; 4]; 10];
         let view = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: 1.0, speed: 1.0 }.view([1920, 1080]);
-        let mut look = SpriteShader::plain(Gen3Blend::AlphaBlend);
+        let mut look = SpriteShader::plain(AlphaBlendMode::AlphaBlend);
         look.lod_bias = [LodBias { mode: 10, by_height: false }, LodBias { mode: 10, by_height: true }, LodBias { mode: 12, by_height: false }, LodBias::NONE];
         let block = particle_block(&look, &lighting, 0.0, false, &view);
         assert_eq!(block.len(), BLOCK_BYTES);
         let at = (9 + 3 + 4 + 8) * 16;
         let row = |block: &[u8]| -> [f32; 4] { std::array::from_fn(|k| f32::from_le_bytes(block[at + 4 * k..at + 4 * k + 4].try_into().expect("four bytes"))) };
         assert_eq!(row(&block), [-0.5, 0.0, -1.0, 0.0]);
-        let plain = particle_block(&SpriteShader::plain(Gen3Blend::AlphaBlend), &lighting, 0.0, false, &view);
+        let plain = particle_block(&SpriteShader::plain(AlphaBlendMode::AlphaBlend), &lighting, 0.0, false, &view);
         assert_eq!(row(&plain), [0.0; 4], "control: no bias");
     }
 
     #[test]
     fn the_block_lays_out_as_the_program_reads_it() {
-        let mut look = SpriteShader::plain(Gen3Blend::Multiply);
+        let mut look = SpriteShader::plain(AlphaBlendMode::Multiply);
         look.albedo = ParticleAlbedo::PaletteGlow;
         look.depth_fade = Some(0.25);
         let mut lighting = [[0.0; 4]; 10];
@@ -843,7 +843,7 @@ mod tests {
         assert_eq!(float_at(at + 16 + 12), inverse_width);
         assert_eq!([float_at(at + 32), float_at(at + 44)], [frame.forward[0], inverse_height]);
         assert_eq!(float_at(at + 48), 0.0, "a plain look is not a distortion");
-        let mut bends = SpriteShader::plain(Gen3Blend::Additive);
+        let mut bends = SpriteShader::plain(AlphaBlendMode::Additive);
         bends.distortion = Some(2.0);
         let bent = particle_block(&bends, &lighting, 0.0, true, &view);
         let bent_at = |offset: usize| f32::from_le_bytes(bent[offset..offset + 4].try_into().expect("four bytes"));
@@ -863,7 +863,7 @@ mod tests {
     fn reach_particle_fog_rides_the_block() {
         let view = FlyingCamera { position: RealPoint3d { x: 1.0, y: 2.0, z: 3.0 }, yaw: 0.3, pitch: -0.2, fov_y: 1.1, speed: 1.0 }.view([640, 360]);
         let fog = ReachParticleFog { lut: [[1.0, 2.0, 3.0, 4.0], [5.0; 4], [6.0; 4], [7.0; 4]], light: [[8.0; 4], [9.0; 4], [10.0, 11.0, 12.0, 0.0]], exposure: 0.5 };
-        let mut look = SpriteShader::plain(Gen3Blend::AlphaBlend);
+        let mut look = SpriteShader::plain(AlphaBlendMode::AlphaBlend);
         look.reach_fog = true;
         let block = particle_block_fogged(&look, &[[0.0; 4]; 10], (0.0, None), true, &view, Some(fog));
         assert_eq!(block.len(), BLOCK_BYTES);
@@ -873,7 +873,7 @@ mod tests {
         assert_eq!(float_at(&block, at + 6 * 16 + 8), 12.0, "fog_data2.z, the nearby cutoff");
         assert_eq!([float_at(&block, at + 7 * 16), float_at(&block, at + 7 * 16 + 4)], [1.0, 0.5], "on, at v_exposure.x");
         assert_eq!(float_at(&block, at + 8 * 16), 0.0, "the lighting follows");
-        let plain = particle_block_fogged(&SpriteShader::plain(Gen3Blend::AlphaBlend), &[[0.0; 4]; 10], (0.0, None), true, &view, Some(fog));
+        let plain = particle_block_fogged(&SpriteShader::plain(AlphaBlendMode::AlphaBlend), &[[0.0; 4]; 10], (0.0, None), true, &view, Some(fog));
         assert!((at..at + 8 * 16).step_by(4).all(|offset| float_at(&plain, offset) == 0.0), "control: no fog option, no fog");
     }
 
@@ -884,7 +884,7 @@ mod tests {
     fn h2_particle_fog_rides_the_block() {
         let view = FlyingCamera { position: RealPoint3d { x: 1.0, y: 2.0, z: 3.0 }, yaw: 0.3, pitch: -0.2, fov_y: 1.1, speed: 1.0 }.view([640, 360]);
         let h2 = H2ParticleFog { rows: [[1.0, 2.0, 3.0, 4.0], [5.0; 4], [6.0; 4], [0.25, 0.0, 0.5, 1.0]] };
-        let look = SpriteShader::plain(Gen3Blend::AlphaBlend);
+        let look = SpriteShader::plain(AlphaBlendMode::AlphaBlend);
         let float_at = |bytes: &[u8], offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"));
         let at = 16 * 16;
         let block = particle_block_with_fog(&look, &[[0.0; 4]; 10], (0.0, None), false, &view, None, Some(h2));
@@ -895,7 +895,7 @@ mod tests {
         let plain = particle_block_with_fog(&look, &[[0.0; 4]; 10], (0.0, None), false, &view, None, None);
         assert!((at..at + 8 * 16).step_by(4).all(|offset| float_at(&plain, offset) == 0.0), "control: no fog, nothing");
         let reach = ReachParticleFog { lut: [[9.0; 4]; 4], light: [[0.0; 4]; 3], exposure: 1.0 };
-        let mut fogging = SpriteShader::plain(Gen3Blend::AlphaBlend);
+        let mut fogging = SpriteShader::plain(AlphaBlendMode::AlphaBlend);
         fogging.reach_fog = true;
         let both = particle_block_with_fog(&fogging, &[[0.0; 4]; 10], (0.0, None), false, &view, Some(reach), Some(h2));
         assert_eq!([float_at(&both, at), float_at(&both, at + 7 * 16), float_at(&both, at + 7 * 16 + 8)], [9.0, 1.0, 0.0], "control: Reach's wins");
@@ -984,7 +984,7 @@ mod tests {
             let [w, h, pixels] = screen_constants(&view);
             assert_eq!((w, h), (1.0 / SIZE[0] as f32, 1.0 / SIZE[1] as f32));
             assert!((pixels - gl).abs() < 1e-3 * gl, "{clip_offset:?} at {scale}: {pixels} px a unit, the GL's {gl}");
-            let mut bends = SpriteShader::plain(Gen3Blend::Additive);
+            let mut bends = SpriteShader::plain(AlphaBlendMode::Additive);
             bends.distortion = Some(2.0);
             let block = particle_block(&bends, &[[0.0; 4]; 10], 0.0, true, &view);
             let carried = f32::from_le_bytes(block[12 * 16 + 12..12 * 16 + 16].try_into().expect("four bytes"));

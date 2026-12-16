@@ -77,7 +77,7 @@ use crate::render::render::ModelGpuFrame;
 use blam_sim::effects::strips::Gen3StripField;
 use crate::render::lighting_interface::gen3_lighting_constants;
 use blam_sim::render::render_exposure::stops_exposure;
-use blam_sim::render::render_blend::Gen3Blend;
+use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::effects::cheap_particles_reach::CheapField;
 #[cfg(test)]
 use blam_sim::effects::cheap_particles_reach::CheapRenderTexture;
@@ -298,7 +298,7 @@ fn quad_stage(entry: &str) -> ShaderStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuadBlend {
     /// `gen3_set_blend(blend)` under the widgets' depth state.
-    Gen3(Gen3Blend),
+    Gen3(AlphaBlendMode),
     /// `draw_antennas`' gen3 blend for an antenna with no spring.
     Antenna,
 }
@@ -509,7 +509,7 @@ impl ReachObjectSprites {
                     Some(bitmap) => map_texture(Some(bitmap), Some(antenna.sampler())),
                     None => image_texture(&antenna.image),
                 };
-                let blend = if antenna.has_spring() { QuadBlend::Gen3(Gen3Blend::AlphaBlend) } else { QuadBlend::Antenna };
+                let blend = if antenna.has_spring() { QuadBlend::Gen3(AlphaBlendMode::AlphaBlend) } else { QuadBlend::Antenna };
                 let room = antenna.quads(bones, &view, None).len().max(1) * 2;
                 let part = Arc::new(QuadPart::new(ANTENNAS, blend, map, SortLayer::NORMAL, room));
                 let instance = add_placeholder(scene, part.clone(), (room * 6) as u32, antenna.marker(bones).0, SPRITE_TAGS);
@@ -785,8 +785,8 @@ mod tests {
     /// premultiplied with every channel written.
     #[test]
     fn states_follow_the_gl_draws() {
-        let additive = quad_state(VOLUME_ENTRY, QuadBlend::Gen3(Gen3Blend::Additive));
-        let alpha = quad_state(VOLUME_ENTRY, QuadBlend::Gen3(Gen3Blend::AlphaBlend));
+        let additive = quad_state(VOLUME_ENTRY, QuadBlend::Gen3(AlphaBlendMode::Additive));
+        let alpha = quad_state(VOLUME_ENTRY, QuadBlend::Gen3(AlphaBlendMode::AlphaBlend));
         assert_eq!(additive.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
         assert_eq!(alpha.write_mask[0], wgpu::ColorWrites::ALL.bits() as u8);
         for state in [&additive, &alpha] {
@@ -845,7 +845,7 @@ mod tests {
         let stage = |name| StageDesc { name, ..StageDesc::default() };
         let names = |frame: &FrameDesc| frame.stages.iter().map(|stage| stage.name).collect::<Vec<_>>();
         let sprites = ReachObjectSprites {
-            volumes: vec![(0, Arc::new(QuadPart::new(VOLUME_ENTRY, QuadBlend::Gen3(Gen3Blend::Additive), MaterialTexture::frame(TargetRef::Hdr, SamplerState::point_clamp()), SortLayer::NORMAL, 1)), 0)],
+            volumes: vec![(0, Arc::new(QuadPart::new(VOLUME_ENTRY, QuadBlend::Gen3(AlphaBlendMode::Additive), MaterialTexture::frame(TargetRef::Hdr, SamplerState::point_clamp()), SortLayer::NORMAL, 1)), 0)],
             antennas: vec![(0, Arc::new(QuadPart::new(ANTENNAS, QuadBlend::Antenna, MaterialTexture::frame(TargetRef::Hdr, SamplerState::point_clamp()), SortLayer::NORMAL, 1)), 1)],
             strips: None,
             cheap: None,

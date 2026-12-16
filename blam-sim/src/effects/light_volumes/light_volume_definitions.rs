@@ -8,7 +8,7 @@ use crate::tag_files::tag_loader::TagLoader;
 use super::light_volume_definitions_reach::{DistanceVolumeLod, max_profile_count, precompiles};
 use super::light_volume_properties::{Gen3VolumeProperty, Gen3VolumeState, SEEDS, VolumeProperties, volume_seeds};
 use super::{
-    EffectTimes, Extension, FIXED_EXPOSURE, Gen3Bitmap, Gen3Blend, MarkerFrame, PartFollow, Sampler,
+    EffectTimes, Extension, FIXED_EXPOSURE, Gen3Bitmap, AlphaBlendMode, MarkerFrame, PartFollow, Sampler,
     SamplerKind, elements, for_each_attached_part, has_flag, inline_real, part_frame,
     read_gen3_bitmap, read_h3_definition, read_part_placement, resolve_embedded_method,
     stops_alt_exposure,
@@ -36,7 +36,7 @@ pub struct Gen3VolumeDefinition {
     pub alpha: Gen3VolumeProperty,
     pub intensity: Gen3VolumeProperty,
     pub brightness_ratio: f32,
-    pub blend: Gen3Blend,
+    pub blend: AlphaBlendMode,
     /// None for Reach's `circular`, which samples no map.
     pub bitmap: Option<Gen3Bitmap>,
     pub sampler: Option<Sampler>,
@@ -109,7 +109,7 @@ impl Gen3VolumeDefinition {
             let alpha = self.alpha.scalar(state).clamp(0.0, 1.0) * intensity;
             return [red, green, blue, alpha * ratio / overdraw];
         }
-        let exposure = if self.blend == Gen3Blend::Multiply {
+        let exposure = if self.blend == AlphaBlendMode::Multiply {
             1.0
         } else {
             stops_alt_exposure(stops)[1]
@@ -221,7 +221,7 @@ pub fn read_definition(
     let blend = definition.blend(&options);
     // `depth_fade_on.render_method_option`'s range. `biased`'s option tag is
     // not in the kit, and no volume uses it.
-    let depth_fade = (own_terms && chosen("depth_fade") == "on" && blend != Gen3Blend::Opaque)
+    let depth_fade = (own_terms && chosen("depth_fade") == "on" && blend != AlphaBlendMode::Opaque)
         .then(|| resolved_real("depth_fade_range", 0.1).max(1e-4));
     let flagged = |wanted: &str| has_flag(element, "flags", wanted);
     let lod = if own_terms {
@@ -270,7 +270,7 @@ pub fn read_material_definition(
     Some(
         properties.postprocessed(element, |properties| Gen3VolumeDefinition {
             // The material blends; this only sorts.
-            blend: Gen3Blend::Additive,
+            blend: AlphaBlendMode::Additive,
             sampler: None,
             bitmap: None,
             sort_layer,

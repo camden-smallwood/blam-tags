@@ -17,7 +17,8 @@
 
 use blam_tags::math::RealPoint3d;
 
-use crate::scenario::scenario_constants::{BspIndex, LevelFamily};
+use crate::scenario::scenario_constants::BspIndex;
+use blam_tags::game::GameFamily;
 use crate::structures::cluster_partitions::{sphere_intersects_cluster_portal, structure_clusters_in_sphere};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::visibility::visibility_collection::PortalGraph;
@@ -60,7 +61,7 @@ impl PortalActivity {
     pub fn all_open(g: &PortalGraph) -> Self {
         let n = g.portal_count();
         let mut a = PortalActivity(vec![u32::MAX; n.div_ceil(32)]);
-        if g.family == Some(LevelFamily::Halo2) {
+        if g.family == Some(GameFamily::Halo2) {
             for b in &g.bsps {
                 for (p, portal) in b.portals.iter().enumerate() {
                     if portal.flags.no_way {
@@ -90,7 +91,7 @@ impl PortalActivity {
     pub fn from_devices(g: &PortalGraph, position: &dyn Fn(u32) -> f32, machines: &[MachineSphere]) -> Self {
         let mut a = PortalActivity::all_open(g);
         match g.family {
-            Some(LevelFamily::Halo2 | LevelFamily::Reach | LevelFamily::Halo4) => {
+            Some(GameFamily::Halo2 | GameFamily::Reach | GameFamily::Halo4) => {
                 let clusters: Vec<Vec<ClusterReference>> = machines
                     .iter()
                     .map(|m| match m.cluster {
