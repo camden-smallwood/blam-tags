@@ -460,7 +460,7 @@ pub struct H2ShadowApplyMaterial {
 impl H2ShadowApplyMaterial {
     /// With `near_fade` the `near_fade_mask` (the pass's default bitmap).
     pub fn new(near_fade: &MaterialTexture, shared: Arc<H2ShadowShared>) -> Result<Self, String> {
-        let stages = link(&apply_vertex_source(), APPLY_PIXEL)?;
+        let stages = link(&apply_vertex_source(), APPLY_PIXEL).map(H2Stages::from)?;
         let mut textures = Vec::with_capacity(stages.interface.textures.len());
         for binding in &stages.interface.textures {
             textures.push(match binding.name.as_str() {
@@ -688,7 +688,7 @@ mod tests {
     fn the_apply_pass_links_and_validates() {
         use blam_shade::hlsl::emit::Stage;
         use blam_shade::hlsl::naga_check::naga_check;
-        let stages = link(&apply_vertex_source(), APPLY_PIXEL).expect("linked");
+        let stages = link(&apply_vertex_source(), APPLY_PIXEL).map(H2Stages::from).expect("linked");
         let block = stages.interface.block.as_ref().expect("a block");
         for name in ["u_shadow", "u_bones", "c1", "c2"] {
             assert!(block.members.iter().any(|m| m.name == name), "{name} in the block");

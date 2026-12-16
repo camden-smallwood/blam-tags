@@ -290,7 +290,12 @@ mod tests {
         let reader = TagReader::new(&source);
         let mut linked = 0;
         for slot in [DecoratorSlot::World, DecoratorSlot::Rigid, DecoratorSlot::ScreenFacing, DecoratorSlot::AxisRotating] {
-            let translated = decorator_vertex_source(&reader, "rasterizer\\vertex_shaders_dx9\\decorator", slot).unwrap_or_else(|why| panic!("{slot:?}: {why}"));
+            let path = "rasterizer\\vertex_shaders_dx9\\decorator";
+            let translated = reader
+                .load(path, "vertex_shader", *b"vrtx")
+                .map_err(|error| format!("{path}: {error}"))
+                .and_then(|tag| decorator_vertex_source(&tag, path, slot.classification(), &slot))
+                .unwrap_or_else(|why| panic!("{slot:?}: {why}"));
             let stages = link_translated(&translated, PIXEL).unwrap_or_else(|why| panic!("{slot:?}: {why}"));
             let StageSource::Glsl { source: vertex, .. } = &stages.vertex.source else { panic!("GLSL") };
             naga_check(vertex, Stage::Vertex).unwrap_or_else(|why| panic!("{slot:?}: {why}\n{vertex}"));

@@ -242,7 +242,7 @@ pub struct H2WaterAlphaClear {
 
 impl H2WaterAlphaClear {
     pub fn new() -> Result<Self, String> {
-        Ok(Self { stages: blam_shade::link_dx9::link_translated(ALPHA_CLEAR_VERTEX, ALPHA_CLEAR_PIXEL)? })
+        Ok(Self { stages: blam_shade::link_dx9::link_translated(ALPHA_CLEAR_VERTEX, ALPHA_CLEAR_PIXEL).map(crate::rasterizer::rasterizer_shader_definitions_halo2::H2Stages::from)? })
     }
 
     /// Alpha only, unblended, depth always, no cull.
