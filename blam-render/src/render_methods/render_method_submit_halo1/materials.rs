@@ -553,11 +553,11 @@ pub fn object_rows(t: &[f32; 12]) -> [[f32; 4]; 3] {
 
 /// One dx9 pass as a wgpu material.
 pub struct CePassMaterial {
-    pub entry: EntryName,
+    entry: EntryName,
     pass: PassRef,
     vertex: ShaderStage,
     fragment: ShaderStage,
-    pub block: UniformBlock,
+    block: UniformBlock,
     textures: Vec<MaterialTexture>,
     draw: Dx9DrawPass,
     values: Mutex<Arc<CeObjectValues>>,
@@ -861,6 +861,12 @@ impl CePassMaterial {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn entry(&self) -> EntryName {
         self.entry
+    }
+
+    /// The pass's uniform block (a test's look).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn block(&self) -> &UniformBlock {
+        &self.block
     }
 
     /// The pass's blend (the glass tint's is `ZERO, SRCCOLOR`).

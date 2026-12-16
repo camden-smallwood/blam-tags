@@ -350,13 +350,19 @@ pub struct H2LensFlareMaterial {
     definition: Arc<LensFlareDefinition>,
     reflection: usize,
     stage: H2ScreenStage,
-    pub vertex: ShaderStage,
+    vertex: ShaderStage,
     fragment: ShaderStage,
     pass_ref: PassRef,
     textures: Vec<MaterialTexture>,
 }
 
 impl H2LensFlareMaterial {
+    /// The flare's vertex stage (a test's look).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn vertex(&self) -> &ShaderStage {
+        &self.vertex
+    }
+
     /// Reflection `reflection` of `definition`, the flare of sky light
     /// `flare` under the sky's `rotation`, from `library`; an error when the
     /// reflection names no image of the flare's bitmap (the game skips its

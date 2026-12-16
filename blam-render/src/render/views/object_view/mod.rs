@@ -836,12 +836,12 @@ pub struct Halo3ObjectMeshes<'a> {
     names: Option<std::rc::Rc<blam_tags::text::TagNameIndex>>,
     /// Each render model loaded, by path (once, whatever masks its
     /// placements draw), or `None` where it did not load.
-    pub models: HashMap<String, Option<std::rc::Rc<LoadedModel>>>,
+    models: HashMap<String, Option<std::rc::Rc<LoadedModel>>>,
     /// Each render method built, by path and whether it is built for a
     /// vertex-coloured mesh ([`Halo3MaterialExtras::vertex_color`]): its
     /// scene material and whether it blends, or `None` where it did not
     /// build.
-    pub materials: HashMap<(String, bool), Option<(MaterialId, bool)>>,
+    materials: HashMap<(String, bool), Option<(MaterialId, bool)>>,
     /// What was left out, and why.
     pub notes: Vec<String>,
     /// Where the builds' time went.
@@ -853,14 +853,14 @@ pub struct Halo3ObjectMeshes<'a> {
     resolve_caches: crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
     /// Each material built, for the tests to read its entries.
     #[cfg(any(test, feature = "test-support"))]
-    pub built: Vec<(MaterialId, Arc<Halo3Material>)>,
+    built: Vec<(MaterialId, Arc<Halo3Material>)>,
 }
 
 /// A render model as the object preview loads it, and its vertices and
 /// indices as every mesh of it shares them (one GPU upload: the mesh cache
 /// keys by these arrays).
-pub struct LoadedModel {
-    pub preview: Arc<blam_sim::models::models::LoadedRenderModel>,
+struct LoadedModel {
+    preview: Arc<blam_sim::models::models::LoadedRenderModel>,
     vertices: Arc<[u8]>,
     indices: Arc<[u32]>,
     /// The vertex colour stream ([`vertex_color_bytes`]) when a mesh is
@@ -912,6 +912,25 @@ impl std::fmt::Display for Halo3ObjectMeshStats {
 }
 
 impl<'a> Halo3ObjectMeshes<'a> {
+    /// Each render method's material, by (path, vertex-coloured): its id and
+    /// whether it draws (a test's look).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn made_materials(&self) -> &HashMap<(String, bool), Option<(MaterialId, bool)>> {
+        &self.materials
+    }
+
+    /// The materials built, by id (a test's look).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn built_materials(&self) -> &[(MaterialId, Arc<Halo3Material>)] {
+        &self.built
+    }
+
+    /// The object preview `render_model` loaded as, once loaded (a test's look).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn loaded_preview(&self, render_model: &str) -> Option<Arc<blam_sim::models::models::LoadedRenderModel>> {
+        self.models.get(render_model)?.as_ref().map(|model| Arc::clone(&model.preview))
+    }
+
     /// A builder reading `source` (a loose kit), translating through
     /// `shaders` for `depth` (a level view: `Direct`), its materials lit by
     /// `lights` (B-7's `Halo3LevelObjects::lights`, by probe index).

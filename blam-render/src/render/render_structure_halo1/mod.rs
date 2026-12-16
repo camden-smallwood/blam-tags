@@ -426,9 +426,9 @@ struct SelfIllumination {
 
 /// One structure pass of a material: its pass, textures, and its block
 /// with everything but what changes per draw.
-pub struct StructurePass {
-    pub entry: EntryName,
-    pub linked: Arc<CeLinkedPass>,
+struct StructurePass {
+    entry: EntryName,
+    linked: Arc<CeLinkedPass>,
     pass: PassRef,
     textures: Vec<MaterialTexture>,
     block: Vec<u8>,
@@ -564,7 +564,7 @@ pub struct CeSpecularLook {
 /// An opaque `shader_environment` on structure: its lightmap and diffuse
 /// passes.
 pub struct CeStructureMaterial {
-    pub passes: Vec<StructurePass>,
+    passes: Vec<StructurePass>,
     // Unread outside its Debug report, or kept as the game lays it out
     // (GL removal P5 dead-code sweep).
     #[allow(dead_code)]
@@ -573,6 +573,12 @@ pub struct CeStructureMaterial {
 }
 
 impl CeStructureMaterial {
+    /// Each pass's entry and linked stages (a test's look).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pass_links(&self) -> impl Iterator<Item = (EntryName, &CeLinkedPass)> {
+        self.passes.iter().map(|pass| (pass.entry, &*pass.linked))
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn register(&self, cache: &mut ShaderCache) {
         for pass in &self.passes {

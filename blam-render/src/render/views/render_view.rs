@@ -223,7 +223,7 @@ pub struct ViewportResources {
     /// A validation error making a view's targets; nothing is drawn after.
     target_failure: Option<String>,
     /// B-2's caches, made the first time a level is drawn.
-    pub caches: Option<ResourceCaches>,
+    caches: Option<ResourceCaches>,
     /// A validation error drawing a level, by view: that view draws its
     /// level no more; another view (another game in a split) still draws.
     level_failures: HashMap<u64, String>,
@@ -365,6 +365,12 @@ fn color_target(format: wgpu::TextureFormat) -> [Option<wgpu::ColorTargetState>;
 }
 
 impl ViewportResources {
+    /// Drops the level caches, as a fresh viewport has none (a test's step).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn drop_level_caches(&mut self) {
+        self.caches = None;
+    }
+
     /// The viewport's shaders, layouts and pipelines on `gpu`, the last one
     /// for egui's `target_format`. A validation error is caught (inside
     /// winit it would abort) and kept as [`Self::failure`].

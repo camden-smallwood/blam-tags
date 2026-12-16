@@ -893,7 +893,7 @@ impl MaterialPasses for ClockedDecorator {
 pub struct Halo3DecoratorSetDraw {
     pub scene: Scene,
     /// The decorator stage the layer made, retargeted to this frame.
-    pub stages: Vec<StageDesc>,
+    stages: Vec<StageDesc>,
     material_stages: Vec<ShaderStage>,
     pub clock: Arc<DecoratorClock>,
     visible: Mutex<VisibleSet>,
@@ -1015,6 +1015,14 @@ pub fn decorator_set_frame(decorators: &[StageDesc], copy: ShaderId, composite: 
         targets: vec![target("halo3 albedo", wgpu::TextureFormat::Rgba8Unorm), target("halo3 normal", wgpu::TextureFormat::Rgb10a2Unorm)],
         stages,
         shaders: Vec::new(),
+    }
+}
+
+impl Halo3DecoratorSetDraw {
+    /// The decorator stages the layer made, retargeted to this frame (a test's look).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn layer_stages(&self) -> &[StageDesc] {
+        &self.stages
     }
 }
 
