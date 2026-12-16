@@ -388,7 +388,9 @@ fn bloom_divided(frame: [u32; 2], divisor: f32) -> [u32; 2] {
     frame.map(|side| ((side as f32 / divisor + 0.5).floor() as u32).max(1))
 }
 
-/// `sub_140848A60`'s sizes at `frame` (`reach::bloom::surface_sizes`):
+/// `sub_140848A60`'s sizes at `frame` (`reach::bloom::surface_sizes`;
+/// Reach's own, beside Halo 4's divisors, `screen_postprocess_halo4::
+/// BLOOM_DIVISORS`, which have no fixed sizes, `ida_q_halo4.md` §3):
 /// `accum_LDR_temp` (½), then `aux_small`, `aux_tiny` and `aux_mini` — fixed
 /// on the high resolution path, else ¼, 1/16 and 1/64 of the frame.
 pub fn bloom_surface_sizes(frame: [u32; 2]) -> [[u32; 2]; 4] {
