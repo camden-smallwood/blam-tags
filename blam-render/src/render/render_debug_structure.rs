@@ -534,3 +534,133 @@ mod structure_overlay_tests {
         assert!(pathfinding_out(&PathfindingDraw::default()).is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// The level view's debug colourings (moved from Baboon's
+// `next::level::debug_frame`): per-part flat colour, lightmap-UV checker,
+// cluster colour, a cluster palette's entries or the PVS from a cluster,
+// each B-2's plain frame (`render::render_plain::plain_frame`) drawn into
+// the host's targets.
+
+/// How the level view draws: the game's own frame, or a debug colouring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DebugColour {
+    /// The game's frame (Halo 3: `games::halo3::level_frame`); a level with
+    /// none draws [`Self::FlatPart`].
+    #[default]
+    Game,
+    /// A flat colour per part, by its material.
+    FlatPart,
+    /// A checker over the lightmap texcoords.
+    LightmapChecker,
+    /// A colour per cluster.
+    Cluster,
+    /// A colour per entry of one cluster palette (Sapien's cluster
+    /// properties / cluster palettes, plan §1.1 C14): clusters that take the
+    /// same entry share a colour, unpainted (NONE) clusters are grey. The
+    /// frame is the cluster colouring's; the scene it draws has each
+    /// cluster's id replaced by its entry's
+    /// ([`colouring_scene`]), which the panel hands the
+    /// viewport in place of the level's scene.
+    Palette(blam_sim::structures::structure_cluster_palettes::ClusterPaletteKind),
+    /// The PVS from a chosen cluster (Sapien's `pvs!` debug): the chosen
+    /// cluster, the clusters its stored PVS row holds, and the rest grey.
+    /// Drawn as [`Self::Palette`] is, through a remapped scene.
+    Pvs,
+}
+
+impl DebugColour {
+    /// The colourings every level offers (the Level card's list). The
+    /// palette and PVS colourings depend on the game and the level and are
+    /// offered by the Clusters card ([`Self::choices`]).
+    pub const ALL: [DebugColour; 4] = [DebugColour::Game, DebugColour::FlatPart, DebugColour::LightmapChecker, DebugColour::Cluster];
+
+    /// Every colouring for `game`: [`Self::ALL`], the game's cluster
+    /// palettes, then the PVS colouring.
+    pub fn choices(game: Option<blam_tags::game::GameId>) -> Vec<DebugColour> {
+        let mut out = Self::ALL.to_vec();
+        if let Some(game) = game {
+            out.extend(blam_sim::structures::structure_cluster_palettes::ClusterPaletteKind::of_game(game).iter().map(|&k| DebugColour::Palette(k)));
+        }
+        out.push(DebugColour::Pvs);
+        out
+    }
+
+    /// Whether the colouring draws a remapped scene (cluster ids replaced:
+    /// palette entries, the PVS set) rather than the level's own.
+    pub fn remaps_clusters(self) -> bool {
+        matches!(self, DebugColour::Palette(_) | DebugColour::Pvs)
+    }
+
+    /// B-2's plain colouring for it (the game frame's stand-in where a
+    /// level has none: flat colours).
+    pub fn plain(self) -> crate::render::render_plain::PlainColour {
+        use crate::render::render_plain::PlainColour;
+        match self {
+            DebugColour::Game | DebugColour::FlatPart => PlainColour::Material,
+            DebugColour::LightmapChecker => PlainColour::LightmapChecker,
+            DebugColour::Cluster | DebugColour::Palette(_) | DebugColour::Pvs => PlainColour::Cluster,
+        }
+    }
+
+    /// The name the panel shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            DebugColour::Game => "Game shaders",
+            DebugColour::FlatPart => "Flat colour per part",
+            DebugColour::LightmapChecker => "Lightmap UV checker",
+            DebugColour::Cluster => "Cluster colour",
+            DebugColour::Palette(kind) => kind.colouring_label(),
+            DebugColour::Pvs => "PVS from a cluster",
+        }
+    }
+}
+
+/// The level's debug frame for `colour`: B-2's plain frame, no wireframe.
+/// (The game frame needs the level: `LevelScene::frame`.)
+pub fn debug_frame(colour: DebugColour) -> crate::render::render_stages::FrameDesc {
+    crate::render::render_plain::plain_frame(colour.plain(), false)
+}
+
+/// A flat colour for `key`, sRGB bytes with alpha 255: hashed, kept away
+/// from black and white.
+pub fn key_colour(key: u32) -> [u8; 4] {
+    let mut x = key.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2C1B_3C6D);
+    x ^= x >> 12;
+    let channel = |shift: u32| 48 + ((x >> shift) & 0xFF) as u8 / 4 * 3;
+    [channel(0), channel(8), channel(16), 255]
+}
+
+/// [`key_colour`] as a linear, opaque material colour.
+pub fn material_colour(key: u32) -> [f32; 4] {
+    let [r, g, b, _] = key_colour(key);
+    let linear = |c: u8| (f32::from(c) / 255.0).powf(2.2);
+    [linear(r), linear(g), linear(b), 1.0]
+}
+
+
+#[cfg(test)]
+mod debug_colour_tests {
+    use super::{DebugColour, debug_frame, key_colour, material_colour};
+
+    #[test]
+    fn each_colouring_is_its_own_plain_entry() {
+        let entries: std::collections::HashSet<&str> =
+            DebugColour::ALL.iter().filter(|c| **c != DebugColour::Game).map(|c| debug_frame(*c).stages[1].entry.0).collect();
+        assert_eq!(entries.len(), 3, "the three colourings must differ");
+        assert_eq!(debug_frame(DebugColour::Game).stages[1].entry, debug_frame(DebugColour::FlatPart).stages[1].entry, "without a level, the game frame stands in as flat colour");
+        assert_eq!(debug_frame(DebugColour::Cluster).stages[0].name, "depth prepass");
+        assert!(!debug_frame(DebugColour::FlatPart).stages.iter().any(|s| s.name == "wireframe"));
+    }
+
+    #[test]
+    fn key_colours_are_stable_and_differ() {
+        assert_eq!(key_colour(7), key_colour(7));
+        assert_ne!(key_colour(7), key_colour(8));
+        assert!(key_colour(0)[..3].iter().all(|&c| (48..=240).contains(&c)));
+        let linear = material_colour(7);
+        assert!(linear[..3].iter().all(|&c| c > 0.0 && c < 1.0) && linear[3] == 1.0);
+    }
+}

@@ -301,6 +301,120 @@ pub fn cluster_palettes(scenario: &ScenarioModel, sbsp: &StructureBspModel) -> C
     })
 }
 
+/// One per-cluster palette a game's Sapien paints (the union over the
+/// games; [`Self::of_game`] lists each game's, from the census):
+/// - Halo CE "Cluster properties": Fog, Background sound, Sound
+///   environment, Weather (`haloce.md` §3.3), the sbsp clusters' `fog`,
+///   `background sound`, `sound environment`, `weather`;
+/// - Halo 2 "Cluster palettes": Background sound, Sound environment,
+///   Weather, Atmospheric fog (`halo2.md` §3.2), the sbsp clusters'
+///   `background sound`, `sound environment`, `weather`, `scenario
+///   atmospheric fog index`;
+/// - Halo 3, ODST, Reach: Acoustics, Weather, Atmosphere, CameraFX
+///   (`halo3.md` §3.1, `halo3odst.md` §3.1, `haloreach.md` §3.1), the
+///   scenario's `scenario cluster data`;
+/// - Halo 4 and H2AMP: Acoustics, Atmosphere, CameraFX (`halo4.md` §3.2,
+///   `halo2amp.md` §3.2).
+///
+/// (The plan's C14 row lists "H2+ acoustics / weather / atmosphere /
+/// camera FX"; the Halo 2 census names Halo 2's own four, which this
+/// follows.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ClusterPaletteKind {
+    Fog,
+    BackgroundSound,
+    SoundEnvironment,
+    Weather,
+    AtmosphericFog,
+    Acoustics,
+    Atmosphere,
+    CameraFx,
+}
+
+impl ClusterPaletteKind {
+    pub const ALL: [ClusterPaletteKind; 8] = [
+        ClusterPaletteKind::Fog,
+        ClusterPaletteKind::BackgroundSound,
+        ClusterPaletteKind::SoundEnvironment,
+        ClusterPaletteKind::Weather,
+        ClusterPaletteKind::AtmosphericFog,
+        ClusterPaletteKind::Acoustics,
+        ClusterPaletteKind::Atmosphere,
+        ClusterPaletteKind::CameraFx,
+    ];
+
+    /// The palettes `game`'s Sapien paints, in its hierarchy's order.
+    pub fn of_game(game: GameId) -> &'static [ClusterPaletteKind] {
+        use ClusterPaletteKind::*;
+        match game {
+            GameId::HaloCe => &[Fog, BackgroundSound, SoundEnvironment, Weather],
+            GameId::Halo2 => &[BackgroundSound, SoundEnvironment, Weather, AtmosphericFog],
+            GameId::Halo3 | GameId::Halo3Odst => &[Acoustics, Weather, Atmosphere, CameraFx],
+            GameId::HaloReach => &[Acoustics, Atmosphere, CameraFx, Weather],
+            GameId::Halo4 | GameId::Halo2Amp => &[Acoustics, Atmosphere, CameraFx],
+            _ => &[],
+        }
+    }
+
+    /// Its slot in a per-cluster row ([`Self::ALL`] order).
+    pub fn slot(self) -> usize {
+        self as usize
+    }
+
+    /// The palette's name, as Sapien's hierarchy shows it.
+    pub fn label(self) -> &'static str {
+        match self {
+            ClusterPaletteKind::Fog => "Fog",
+            ClusterPaletteKind::BackgroundSound => "Background sound",
+            ClusterPaletteKind::SoundEnvironment => "Sound environment",
+            ClusterPaletteKind::Weather => "Weather",
+            ClusterPaletteKind::AtmosphericFog => "Atmospheric fog",
+            ClusterPaletteKind::Acoustics => "Acoustics",
+            ClusterPaletteKind::Atmosphere => "Atmosphere",
+            ClusterPaletteKind::CameraFx => "CameraFX",
+        }
+    }
+
+    /// The colouring's name in the colouring lists.
+    pub fn colouring_label(self) -> &'static str {
+        match self {
+            ClusterPaletteKind::Fog => "Cluster palette: Fog",
+            ClusterPaletteKind::BackgroundSound => "Cluster palette: Background sound",
+            ClusterPaletteKind::SoundEnvironment => "Cluster palette: Sound environment",
+            ClusterPaletteKind::Weather => "Cluster palette: Weather",
+            ClusterPaletteKind::AtmosphericFog => "Cluster palette: Atmospheric fog",
+            ClusterPaletteKind::Acoustics => "Cluster palette: Acoustics",
+            ClusterPaletteKind::Atmosphere => "Cluster palette: Atmosphere",
+            ClusterPaletteKind::CameraFx => "Cluster palette: CameraFX",
+        }
+    }
+
+    /// The key [`Self::key`] gives back, for the level shot's
+    /// `BABOON_LEVEL_COLOUR` and the hierarchy.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_key(key: &str) -> Option<ClusterPaletteKind> {
+        Self::ALL.into_iter().find(|k| k.key() == key)
+    }
+
+    /// A short key: `fog`, `background_sound`, `sound_environment`,
+    /// `weather`, `atmospheric_fog`, `acoustics`, `atmosphere`, `camera_fx`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn key(self) -> &'static str {
+        match self {
+            ClusterPaletteKind::Fog => "fog",
+            ClusterPaletteKind::BackgroundSound => "background_sound",
+            ClusterPaletteKind::SoundEnvironment => "sound_environment",
+            ClusterPaletteKind::Weather => "weather",
+            ClusterPaletteKind::AtmosphericFog => "atmospheric_fog",
+            ClusterPaletteKind::Acoustics => "acoustics",
+            ClusterPaletteKind::Atmosphere => "atmosphere",
+            ClusterPaletteKind::CameraFx => "camera_fx",
+        }
+    }
+}
+
+/// The level's debug frame for `colour`: B-2's plain frame, no wireframe.
+
 #[cfg(test)]
 mod tests {
     use super::*;

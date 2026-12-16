@@ -382,3 +382,55 @@ impl<R: ObjectReader + ?Sized> ObjectLoad<'_, R> {
         loaded.attached.extend(feature_into(notes, "the variants' children", preview, attach));
     }
 }
+
+/// How much wider an object's attached sphere is than its bounding sphere
+/// (`k_object_bounding_sphere_motion_distance`, Ares `objects.cpp:643`).
+pub const OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE: f32 = 0.1;
+
+/// How far off a surface's plane [`sphere_contact_cluster`] looks for the
+/// leaf beside it.
+pub const SURFACE_LEAF_OFFSET: f32 = 1.0e-3;
+
+/// `object_placement_find_initial_location` (H3 MCC Sapien `0x14095ECE0`):
+/// in each active BSP in index order, the first structure surface a sphere
+/// about `centre` of `radius` touches (`collision_bsp_test_sphere` with flags
+/// 5, early out and test geometry: `surfaces_in_sphere`'s first, the
+/// same walk), and the cluster of the leaf the walk found it in
+/// (`surface_leaf_indices[0]`, `scenario_location_from_leaf`). The first BSP
+/// with a surface decides.
+///
+/// Where a placed object is first found (CANNON, fix round 16): Avalanche's
+/// man cannon cores (`machines[0]` to `[3]`, `avalanche_man_cannon_01`)
+/// have their bounding sphere's centre under the ground, in no cluster, and
+/// so does the centre raised by the reconnect's soft-surface retry; this
+/// sphere test finds the ground the cannon stands in.
+///
+/// The leaf is taken as the one holding the surface's centre just off its
+/// plane, the back side first (the walk descends a straddled plane's back
+/// child first), since a leaf lists the surfaces on its own boundary.
+pub fn sphere_contact_cluster(
+    collision: &crate::physics::collisions::LevelCollision,
+    active: crate::scenario::scenario_constants::BspMask,
+    centre: [f32; 3],
+    radius: f32,
+) -> Option<crate::structures::structure_bsp_constants::ClusterReference> {
+    use crate::structures::cluster_partitions::engine_point;
+    let c = engine_point(centre);
+    let bsp = collision.bsps.iter().filter(|bsp| active.contains(bsp.index)).find_map(|bsp| {
+        let surface = *bsp.structure.surfaces_in_sphere(c, radius).first()?;
+        Some((bsp, surface))
+    });
+    let (bsp, surface) = bsp?;
+    let model = &bsp.structure;
+    let polygon = model.surface_polygon(surface);
+    let plane = model.planes.get(model.surfaces.get(surface as usize)?.plane_index() as usize)?;
+    if polygon.is_empty() {
+        return None;
+    }
+    let n = polygon.len() as f32;
+    let middle = polygon.iter().fold([0.0f32; 3], |m, p| [m[0] + p.x / n, m[1] + p.y / n, m[2] + p.z / n]);
+    let leaf = [-SURFACE_LEAF_OFFSET, SURFACE_LEAF_OFFSET].into_iter().find_map(|t| {
+        model.bsp3d_test_point(engine_point([middle[0] + plane.i * t, middle[1] + plane.j * t, middle[2] + plane.k * t]))
+    })?;
+    Some(crate::structures::structure_bsp_constants::ClusterReference { bsp: bsp.index, cluster: bsp.cluster_of_leaf(leaf)? })
+}
