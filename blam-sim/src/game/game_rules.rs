@@ -261,3 +261,7 @@ pub const REACH_AND_HALO4_PARTICLES: ParticleRules = ParticleRules {
     bakes_event_durations: false,
     ..ParticleRules::DEFAULT
 };
+
+/// Halo CE's loads: an object names its gbxmodel and attaches nothing by the
+/// later games' readers; materials resolve to textures.
+pub const HALO1_LOAD_RULES: LoadRules = LoadRules { textures: true, ..LoadRules::DEFAULT };
