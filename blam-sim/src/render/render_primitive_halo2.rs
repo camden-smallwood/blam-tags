@@ -42,6 +42,8 @@ use blam_tags::render_model::GeometryPartType;
 use blam_tags::{TagFile, TagStruct};
 
 use crate::physics::collision_instanced_geometry::to_world;
+use crate::render::pass_animation_dx9::animation_function;
+use crate::render::render_layers_dx9::Dx9Layer;
 use crate::scenario::scenario_lightmap::LightmapRecordKind;
 use crate::scenario::scenario_zone_state::LoadedBsp;
 use crate::structures::structures::tag_ref_field;
@@ -401,6 +403,204 @@ pub fn transparent_order(draws: &[SectionPartDraw], shaders: &[Halo2ShaderInfo],
         order.insert(at, k);
     }
     order.into_iter().map(|k| nodes[k].0).collect()
+}
+
+// A level shader's resolve as the structure draw asks it (from Baboon's
+// h2/shader/level_resolve): which layers a use draws, layer 3's
+// implementation by lightmap mode, the template's shadow layers, a
+// parameter's tiling and which world lightmap stage a pass names.
+
+/// A part's lightmap mode: render layer 3's implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum H2LightmapMode {
+    PerPixel,
+    PerVertex,
+    /// An object's own lighting record (`lightmap_dynamic_*`).
+    Dynamic,
+    /// No lightmap: the structure's NULL record, or the fallback.
+    Default,
+}
+
+impl H2LightmapMode {
+    /// From the engine's mode number (`SectionPartDraw::lightmap_mode`).
+    pub fn from_mode(mode: u8) -> Self {
+        match mode {
+            0 => Self::PerPixel,
+            1 => Self::PerVertex,
+            2 => Self::Dynamic,
+            _ => Self::Default,
+        }
+    }
+
+    /// The implementation it draws on layer 3.
+    pub fn implementation(self) -> usize {
+        match self {
+            Self::PerPixel => 0,
+            Self::PerVertex => 1,
+            Self::Dynamic => 2,
+            Self::Default => 3,
+        }
+    }
+}
+
+/// What a resolve is for: which layers it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum H2LevelUse {
+    /// A cluster's or an instance's part: the opaque layers with the
+    /// lightmap layer at `Dx9Layer::Lightmap`, and the transparent layer.
+    Structure,
+    /// An object: the lightmap layer at `Dx9Layer::ObjectLightmap`.
+    Object,
+    /// A sky's part: render layer 15 alone (1-h2-level §4.3).
+    Sky,
+    /// A model's `hologram shader` laid over every section of an object in
+    /// a hologram group (H2-HOLO): its template layer `hologram` alone,
+    /// which only `render_hologram_group` draws (render layer 21).
+    Hologram,
+    /// A part a dynamic light reaches (W9d, `rasterizer_render_light` M
+    /// `0x6B9840`): render layer 12 (`lightaccum diffuse`, template layer
+    /// `diffuse`) of the light's `diffuse contrast` (0 default, 1 high, 2
+    /// low, 3 very low), at a sphere light's implementation. Layer 13
+    /// (specular) is never drawn for a sphere outside a cinematic
+    /// (`rasterizer_light_begin` M `0x947870` zeroes its colour). Layer 14
+    /// (`lightaccum albedo`, template layer `light albedo`, into the
+    /// texaccum target) comes first (G-H2).
+    Light { contrast: u8 },
+}
+
+impl H2LevelUse {
+    /// The layers drawn, in `render_scene`'s order.
+    pub fn layers(self) -> &'static [Dx9Layer] {
+        match self {
+            Self::Structure => &[
+                Dx9Layer::Texaccum,
+                Dx9Layer::LightAlbedo,
+                Dx9Layer::Lightmap,
+                Dx9Layer::Environment,
+                Dx9Layer::SelfIllumination,
+                Dx9Layer::Overlay,
+                Dx9Layer::Bloom,
+                Dx9Layer::Transparent,
+            ],
+            // `sh prt` (render layer 5) after the lightmap: a model with
+            // `PRT info` draws its PRT template layer there
+            // (`rasterizer_visible_section_render` M `0x949950` →
+            // `prt_setup_draw` M `0x6CC030`; F16 H2-MAT).
+            Self::Object => &[
+                Dx9Layer::Texaccum,
+                Dx9Layer::LightAlbedo,
+                Dx9Layer::ObjectLightmap,
+                Dx9Layer::Prt,
+                Dx9Layer::Environment,
+                Dx9Layer::SelfIllumination,
+                Dx9Layer::Overlay,
+                Dx9Layer::Bloom,
+                Dx9Layer::Transparent,
+            ],
+            Self::Sky => &[Dx9Layer::Transparent],
+            // `render_hologram_group`'s last layer (render layer 21).
+            Self::Hologram => &[Dx9Layer::Hologram],
+            Self::Light { contrast } => match contrast {
+                1 => &[Dx9Layer::LightAlbedo, Dx9Layer::LightDiffuseHigh],
+                2 => &[Dx9Layer::LightAlbedo, Dx9Layer::LightDiffuseLow],
+                3 => &[Dx9Layer::LightAlbedo, Dx9Layer::LightDiffuseVeryLow],
+                _ => &[Dx9Layer::LightAlbedo, Dx9Layer::LightDiffuse],
+            },
+        }
+    }
+}
+
+/// Which of the lightmap shadows' layers a shader's template draws
+/// (G-H2b): template layer `shadow generate` (render layer 10, through
+/// `shadow_generate`) and `shadow apply` (render layer 11, through
+/// `shadow_apply_combined`). Read off the template's `LODs[0]` pass list;
+/// the level draws their passes through its own stages
+/// (`next::games::halo2::shadows`), so no pass is resolved here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct H2ShadowLayers {
+    pub generate: bool,
+    pub apply: bool,
+}
+
+/// Each parameter's tiling: the shader's animation over the template's
+/// default (`h2_bitmap_scale`'s rule in `resolve.rs`).
+pub struct BitmapScales {
+    /// The shader's own per-axis values, by parameter name.
+    pub authored: HashMap<String, [Option<f32>; 2]>,
+    /// The template's `bitmap scale`, by parameter name.
+    pub defaults: HashMap<String, f32>,
+}
+
+impl BitmapScales {
+    pub fn read(shader: TagStruct<'_>, template: Option<TagStruct<'_>>) -> Self {
+        let mut authored = HashMap::new();
+        if let Some(block) = shader.field("parameters").and_then(|f| f.as_block()) {
+            for parameter in block.iter() {
+                let Some(name) = parameter.read_string_id("name") else { continue };
+                if authored.contains_key(&name) {
+                    continue;
+                }
+                // Only what the template's parameter lets the compiler
+                // apply (`passes::template_takes_animation`); without a
+                // template, everything the shader authors.
+                let takes = |property: &str| template.is_none_or(|t| crate::render_methods::render_method_definitions_halo2::passes::template_takes_animation(crate::render_methods::render_method_definitions_halo2::passes::template_parameter(t, &name), property));
+                if let Some(axes) = scale_animation(&parameter, takes) {
+                    authored.insert(name, axes);
+                }
+            }
+        }
+        let mut defaults = HashMap::new();
+        if let Some(categories) = template.and_then(|t| t.field("categories")).and_then(|f| f.as_block()) {
+            for category in categories.iter() {
+                let Some(block) = category.field("parameters").and_then(|f| f.as_block()) else { continue };
+                for parameter in block.iter() {
+                    if let Some(name) = parameter.read_string_id("name") {
+                        defaults.entry(name).or_insert_with(|| parameter.read_real("bitmap scale").unwrap_or(0.0));
+                    }
+                }
+            }
+        }
+        Self { authored, defaults }
+    }
+
+    pub fn scale(&self, name: &str) -> [f32; 2] {
+        let positive = |scale: f32| (scale.is_finite() && scale > 0.0).then_some(scale);
+        let inherited = self.defaults.get(name).copied().and_then(positive).unwrap_or(1.0);
+        match self.authored.get(name) {
+            Some([x, y]) => [x.and_then(positive).unwrap_or(inherited), y.and_then(positive).unwrap_or(inherited)],
+            None => [inherited, inherited],
+        }
+    }
+}
+
+/// A parameter's own tiling per axis from its animation properties, each
+/// function at rest (`h2_scale_animation`'s rule), of the property types
+/// `takes` lets through.
+pub fn scale_animation(parameter: &TagStruct<'_>, takes: impl Fn(&str) -> bool) -> Option<[Option<f32>; 2]> {
+    let block = parameter.field("animation properties")?.as_block()?;
+    let value_of = |kind: &str| {
+        if !takes(kind) {
+            return None;
+        }
+        (0..block.len())
+            .filter_map(|index| block.element(index))
+            .find(|property| property.read_enum_option("type").as_deref() == Some(kind))
+            .and_then(|property| Some(animation_function(&property)?.evaluate(0.0, 0.0)))
+            .filter(|value| value.is_finite())
+    };
+    let uniform = value_of("bitmap scale uniform");
+    let axes = [value_of("bitmap scale x").or(uniform), value_of("bitmap scale y").or(uniform)];
+    axes.iter().any(Option::is_some).then_some(axes)
+}
+
+/// Whether `vertex_shader` (a pass's reference) is a world lightmap stage,
+/// and which: per-vertex or per-pixel.
+pub fn world_lightmap_kind(vertex_shader: &str) -> Option<(bool, String)> {
+    let leaf = vertex_shader.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+    if let Some(rest) = leaf.strip_prefix("lightmap_perpixel") {
+        return Some((false, format!("lightmap_dynamic{rest}")));
+    }
+    leaf.strip_prefix("lightmap_pervertex").map(|rest| (true, format!("lightmap_dynamic{rest}")))
 }
 
 #[cfg(test)]

@@ -1154,6 +1154,30 @@ pub fn cluster_in_planar_fog(fog: &Halo2FogLevel, bsp: BspIndex, cluster: u16, p
     fog.planar_palette.get(palette).and_then(Option::as_ref).is_some_and(|p| p.tag.path.eq_ignore_ascii_case(path))
 }
 
+/// The planar fog pass's vertex rows for `fog` seen from `camera` looking
+/// along `forward` (3-h2-carryover §2.3), each `(xyz, w)` dotted with
+/// `(P, 1)`: c12 the atmospheric coordinate `(P·F − E·F − min₁)/(max₁ −
+/// min₁)`, c16 the secondary's, c14 the planar distance `(P·F − E·F −
+/// planar min distance)/Dmax`, c13 the depth below the plane `(d − N·P)/Hmax`.
+/// Denominators are floored at 1e-4.
+pub fn fog_rows(fog: &Halo2RenderFog, camera: [f32; 3], forward: [f32; 3]) -> [[f32; 4]; 4] {
+    let ef = camera[0] * forward[0] + camera[1] * forward[1] + camera[2] * forward[2];
+    let distance = |min: f32, max: f32| {
+        let range = (max - min).max(1e-4);
+        [forward[0] / range, forward[1] / range, forward[2] / range, -(min + ef) / range]
+    };
+    let planar = &fog.planar;
+    let dmax = planar.max_distance.max(1e-4);
+    let hmax = planar.max_depth.max(1e-4);
+    let n = &planar.plane;
+    [
+        distance(fog.atmospheric.start, fog.atmospheric.opaque),
+        distance(fog.secondary.start, fog.secondary.opaque),
+        [forward[0] / dmax, forward[1] / dmax, forward[2] / dmax, -(planar.min_distance + ef) / dmax],
+        [-n.i / hmax, -n.j / hmax, -n.k / hmax, n.d / hmax],
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
