@@ -922,8 +922,22 @@ impl FadeRange {
         }
     }
 
+    /// How much of a draw of something bounded by `sphere` covers from
+    /// `view`, by [`Self::alpha`]: a Reach object's model, instance groups
+    /// and detail-culled parts are gated, drawn whole or not at all
+    /// ([`reach_object_drawn`](crate::render::render_objects_reach::reach_object_drawn):
+    /// MCC stipples no object draw); every other rule its alpha.
+    pub fn drawn(&self, view: &View, sphere: &BoundingSphere) -> f32 {
+        let alpha = self.alpha(view, sphere);
+        match self.distance {
+            Some(DistanceFade::ObjectLod { .. } | DistanceFade::ObjectDetail { .. } | DistanceFade::ObjectInstances { .. }) => crate::render::render_objects_reach::reach_object_drawn(alpha),
+            _ => alpha,
+        }
+    }
+
     /// The alpha of something bounded by `sphere` (world space) seen from
-    /// `view`: 0 is not drawn, 1 whole.
+    /// `view`: 0 is not drawn, 1 whole. For a Reach object it is the
+    /// alpha the game stores; [`Self::drawn`] is what its draw covers.
     pub fn alpha(&self, view: &View, sphere: &BoundingSphere) -> f32 {
         let mut alpha = 1.0;
         if self.start_px > 0.0 && self.start_px >= self.end_px {

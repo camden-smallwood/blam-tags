@@ -1258,6 +1258,61 @@ mod tests_objects {
         (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4)
     }
 
+    /// With the Reach kit: an instance placement rides its node
+    /// (`render_object_instances`, M haloreach.dll `sub_18029A238`: the
+    /// node's skinning matrix times the placement). Posed with one node
+    /// turned and moved, the vertices of the placements on that node take
+    /// that motion from where they stand at rest, and a placement on another
+    /// node stays. The marine has no node maps; the spartans have them, and
+    /// read through the postprocess's `node map mapping`
+    /// (`reach_instance_placement_node`) each placement follows its own node.
+    #[test]
+    fn kit_reach_instance_placements_follow_their_node() {
+        use blam_sim::models::render_models::{reach_instance_placement_node, render_model_geometry};
+        let Some(root) = blam_sim::tag_files::test_kits::kit_root(blam_tags::game::GameId::HaloReach) else { return };
+        for (path, node_maps) in [("objects/characters/marine/marine.render_model", false), ("objects/characters/spartans/spartans.render_model", true)] {
+            let tag = blam_tags::TagFile::read(root.join(path)).expect("the render model reads");
+            let model = blam_tags::render_model::RenderModel::from_tag(&tag).expect("it parses");
+            assert_eq!(model.flags.contains(blam_tags::render_model::RenderModelFlags::HasNodeMaps), node_maps, "{path}");
+            assert!(!model.instance_placements.is_empty(), "{path} has placements");
+            for placement in &model.instance_placements {
+                assert_eq!(reach_instance_placement_node(&tag, &model, placement.node_index), Some(placement.node_index), "{path}: {}", placement.name);
+            }
+            let loaded = render_model_geometry(&tag, Some(blam_tags::game::GameId::HaloReach)).expect("it loads");
+            // Each placement's vertices, by its batch.
+            let vertices_of = |placement: usize| -> Vec<usize> {
+                let mut out: Vec<usize> = loaded
+                    .instances
+                    .batches
+                    .iter()
+                    .filter(|(_, p)| **p == placement)
+                    .flat_map(|(batch, _)| {
+                        let batch = &loaded.batches[*batch];
+                        loaded.indices[batch.index_start as usize..(batch.index_start + batch.index_count) as usize].iter().map(|&i| i as usize)
+                    })
+                    .collect();
+                out.sort_unstable();
+                out.dedup();
+                out
+            };
+            let node_of = |placement: usize| model.instance_placements[placement].node_index as usize;
+            let moved = (0..model.instance_placements.len()).find(|&p| node_of(p) != 0 && !vertices_of(p).is_empty()).expect("a placement off the root");
+            let still = (0..model.instance_placements.len()).find(|&p| node_of(p) != node_of(moved) && !vertices_of(p).is_empty()).expect("a placement on another node");
+            let node = node_of(moved);
+            // Every node at rest but `node`: a quarter turn about z and a step.
+            let mut rows: Vec<[f32; 4]> = (0..loaded.nodes.len().max(node + 1)).flat_map(|_| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).collect();
+            rows[node * 3..node * 3 + 3].copy_from_slice(&[[0.0, -1.0, 0.0, 0.5], [1.0, 0.0, 0.0, -0.25], [0.0, 0.0, 1.0, 2.0]]);
+            let posed = super::pose_preview_vertices(&loaded.vertices, &rows);
+            for v in vertices_of(moved) {
+                let [x, y, z] = loaded.vertices[v].position;
+                assert!(close(posed[v].position, [-y + 0.5, x - 0.25, z + 2.0]), "{path}: placement {moved} on node {node} follows it");
+            }
+            for v in vertices_of(still) {
+                assert!(close(posed[v].position, loaded.vertices[v].position), "control, {path}: placement {still} on node {} stays", node_of(still));
+            }
+        }
+    }
+
     /// Where a lens flare part of an effect attached at marker `fx` lands
     /// (`EffectFlarePart::world_place`), on an object turned to (−y, −x, −z)
     /// at (10, 20, 30), the part pitched 65° on its location:

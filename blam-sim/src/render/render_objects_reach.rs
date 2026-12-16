@@ -159,9 +159,23 @@ pub fn reach_instance_alpha(d: f32, instance_disappear: f32, model: f32) -> f32 
     model.min(reach_fade_ramp(d, instance_disappear, 0.7, 4.0, ReachFadeThrottle::MCC.instance))
 }
 
-/// An alpha as `sub_18024B84C` stores it: `(int)(alpha · 255)`, truncated.
+/// An alpha as `sub_18024B84C` stores it: `(int)(alpha · 255)`, truncated
+/// (`cvttss2si`, the model's at `0x18024BC04`).
 pub fn reach_lod_byte(alpha: f32) -> u8 {
     (alpha * 255.0) as u8
+}
+
+/// How much of an object draw an alpha of the model, its instance groups or
+/// a detail-culled part covers: whole while its byte ([`reach_lod_byte`]) is
+/// not 0, nothing once it is, so the cut is at `alpha < 1/255`. MCC sets no
+/// stipple on any object draw: `setup_per_object_render_state`
+/// (`sub_1802993E8`, M haloreach.dll) always sets the fade byte 255
+/// (`rasterizer_stipple_set_fade_byte` `sub_180298840(255, …)`, level 4,
+/// which passes everywhere), and the byte only gates the draw
+/// (`s_render_type_default_opaque::render_object`, `sub_18029A960`: the
+/// model when `+137 ≠ 0`, the instances when `+138 ≠ 0`).
+pub fn reach_object_drawn(alpha: f32) -> f32 {
+    if reach_lod_byte(alpha) != 0 { 1.0 } else { 0.0 }
 }
 
 /// The midrange or close detail alpha at LOD distance `d` (unboosted)
@@ -395,11 +409,13 @@ const DEAD_SHADOW_SCALE: f32 = 0.3;
 ///   byte 255); the model's fade here is [`reach_object_fade`]'s, with the
 ///   imposter's hand-over where an imposter is drawn
 ///   ([`ReachImposterSwap::model`]: 0 under `always`, and past the
-///   imposter ramp under `default`).
+///   imposter ramp under `default`), drawn whole or not at all
+///   ([`reach_object_drawn`], `FadeRange::drawn`).
 /// - **instance** (`+138`, `min(model, instance groups')`): the object's
 ///   chosen instance placements draw only with it above 0
 ///   (`sub_18029A960` → `sub_18029A238`). Drawn: the placements' own mesh
-///   at [`reach_instance_alpha`] (`DistanceFade::ObjectInstances`).
+///   gated by [`reach_instance_alpha`] (`DistanceFade::ObjectInstances`),
+///   each on its node (`models::render_models::reach_instance_placement_node`).
 /// - **imposter** (`+139`): whole (255) in the single-pass lighting pass,
 ///   blended over the model below that in the static-lighting pass
 ///   (`sub_18029A73C`). Drawn: [`ReachImposterSwap::imposter`]

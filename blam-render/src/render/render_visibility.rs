@@ -147,7 +147,7 @@ pub fn cull(scene: &Scene, view: &View, region: Option<&VisibilityRegionView>) -
     let object_alpha = |index: u32| {
         let object = &scene.objects[index as usize];
         let fade = &scene.objects[parents[index as usize] as usize].fade;
-        fade.alpha(view, &object.sphere)
+        fade.drawn(view, &object.sphere)
     };
     let Some(region) = region else {
         let frustum = view.frustum();
@@ -159,7 +159,7 @@ pub fn cull(scene: &Scene, view: &View, region: Option<&VisibilityRegionView>) -
             if !instance.tags.intersects(DrawableTags::SKY) && sphere_test(&frustum, &sphere) == SphereTest::Outside {
                 continue;
             }
-            let alpha = instance.fade.alpha(view, &sphere);
+            let alpha = instance.fade.drawn(view, &sphere);
             if alpha > 0.0 {
                 visible.instances.push((index as u32, alpha));
             }
@@ -199,7 +199,7 @@ pub fn cull(scene: &Scene, view: &View, region: Option<&VisibilityRegionView>) -
             return;
         }
         marked[i] = true;
-        let alpha = instance.fade.alpha(view, &sphere);
+        let alpha = instance.fade.drawn(view, &sphere);
         if alpha > 0.0 {
             visible.instances.push((index, alpha));
         }

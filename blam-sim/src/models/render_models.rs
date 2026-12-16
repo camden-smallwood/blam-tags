@@ -377,6 +377,9 @@ pub fn render_model_geometry_at(
         render_meshes.len(),
         detail_level,
     );
+    if game == Some(GameId::HaloReach) {
+        reach_map_instance_placement_nodes(render_tag, &mut render_model);
+    }
     let generation = blam_tags::game::Game::of(render_tag);
     let mut preview = render_model_to_loaded(
         &render_model,
@@ -389,6 +392,63 @@ pub fn render_model_geometry_at(
     read_render_prt(render_tag, &render_model, &render_meshes, &mut preview);
     append_model_errors(render_tag, &mut preview, RenderModelLayer::Render);
     Ok(preview)
+}
+
+/// Reach's node an instance placement follows (`render_object_instances`,
+/// M haloreach.dll `sub_18029A238`, X `0x82744CB0`). With the render
+/// model's `has node maps` flag (flags +4 bit 2) the placement's
+/// `node_index` indexes the `node map mapping` block (+0x110), whose entry
+/// is a matrix of the skinning's instance region
+/// (`model_skinning_get_instance_node_matrix`, M `sub_18024F228`), which
+/// `render_model_build_skinning` (X `0x83046D20`) fills from the instance
+/// mesh's `per mesh node map`: its entry there is the skeleton node.
+/// Without the flag `node_index` is the node (`model_skinning_get_node_matrix`).
+///
+/// `node map mapping` is a runtime block (empty in a kit's tags):
+/// `render_model_postprocess` (MCC Reach tool.exe `0x140BA2D67`) builds it
+/// per skeleton node as that node's first index in the instance mesh's node
+/// map, NONE where the map lacks it. Read through it the placement follows
+/// its own `node_index`; one whose node the map lacks gives `None`
+/// [deviation: the game reads the matrix before the instance region].
+///
+/// The matrix is the node's skinning matrix (its node matrix times its
+/// inverse bind, `render_model_build_skinning_for_base_nodes` X
+/// `0x830469C8`), so a placement is authored in model space and rides its
+/// node's motion from the bind pose: a vertex at that node with weight 1
+/// ([`append_instances_to_model`]).
+pub fn reach_instance_placement_node(render_tag: &TagFile, model: &RenderModel, node_index: i16) -> Option<i16> {
+    if !model.flags.contains(blam_tags::render_model::RenderModelFlags::HasNodeMaps) {
+        return Some(node_index);
+    }
+    let root = render_tag.root();
+    let instance_map: Vec<i128> = model
+        .instance_mesh_index
+        .and_then(|mesh| {
+            let geometry = root.field("render geometry")?.as_struct()?;
+            let map = geometry.field("per mesh node map")?.as_block()?.element(mesh)?.field("node map")?.as_block()?;
+            Some(map.iter().filter_map(|entry| entry.read_int_any("node index")).collect())
+        })
+        .unwrap_or_default();
+    // The postprocess builds nothing without an instance mesh node map; the
+    // node is then the placement's own.
+    if instance_map.is_empty() {
+        return Some(node_index);
+    }
+    let stored = root.field("node map mapping").and_then(|field| field.as_block()).filter(|block| !block.is_empty());
+    let mapped = match stored {
+        Some(block) => block.element(usize::try_from(node_index).ok()?)?.read_int_any("instance_node map region node index").and_then(|k| usize::try_from(k).ok()),
+        None => instance_map.iter().position(|&node| node == i128::from(node_index)),
+    }?;
+    instance_map.get(mapped).and_then(|&node| i16::try_from(node).ok())
+}
+
+/// [`reach_instance_placement_node`] written into each of `model`'s
+/// placements (`-1`, which draws nothing, where it is out of range).
+fn reach_map_instance_placement_nodes(render_tag: &TagFile, model: &mut RenderModel) {
+    let nodes: Vec<i16> = model.instance_placements.iter().map(|placement| reach_instance_placement_node(render_tag, model, placement.node_index).unwrap_or(-1)).collect();
+    for (placement, node) in model.instance_placements.iter_mut().zip(nodes) {
+        placement.node_index = node;
+    }
 }
 
 /// Whether a render model is Halo 3's or ODST's: of the generation that

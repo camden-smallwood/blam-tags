@@ -1179,6 +1179,8 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
                     for material in structure_materials.iter().chain(&object_materials) {
                         material.set_gel(Arc::clone(&gel));
                     }
+                    // The object imposters' cloud texture (`skies[0]`'s).
+                    object_imposters.set_gel(&gel);
                 }
                 Err(error) => warnings.push(format!("scenario: {error:?}")),
             }

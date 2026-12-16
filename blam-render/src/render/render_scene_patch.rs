@@ -930,7 +930,7 @@ pub fn fix_visible(
         {
             continue;
         }
-        let alpha = instance.fade.alpha(view, &sphere);
+        let alpha = instance.fade.drawn(view, &sphere);
         if alpha > 0.0 {
             visible.visible.instances.push((i, alpha));
         }

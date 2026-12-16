@@ -47,8 +47,16 @@
 //!   [`read_imposter_geometry_for`].
 //! - The object stands at rest: every node is the object's transform (as
 //!   its model's parts, built in object space).
-//! - `k_ps_texture_vmf_diffuse` is `rasterizer\diffusetable`; the cloud
-//!   texture is white (no gel: the analytical mask whole) `[deviation]`.
+//! - `k_ps_texture_vmf_diffuse` is `rasterizer\diffusetable`.
+//! - The cloud texture (sampler 1, `k_ps_texture_cloud`) is the one
+//!   `render_object_imposters_begin` (`sub_18025AC70`) binds: the scenario's
+//!   `skies[0]` `cloud texture` where that sky names one (`scenario +0x88`
+//!   count, its element's `+0x28` tag index, `sub_18025A168(1, …)`), else
+//!   `rasterizer_globals` `default bitmaps[0]`, `default 2D texture
+//!   (white)` (game globals `+0x554`) ([`ReachObjectImposters::set_gel`]).
+//!   MCC's DX11 shaders never sample it: `templated\analytical_mask.fx`'s
+//!   `get_analytical_mask` returns 1 outside `SCOPE_LIGHTING`, so the
+//!   translated passes declare no such texture and it changes no pixel.
 //! - The model, imposter and instance alphas take the object's root's begin
 //!   and disappear (its existing fade) with its own model's imposter policy
 //!   and distances.
@@ -193,6 +201,9 @@ pub struct ReachObjectImposters {
     found: Vec<Found>,
     /// The exposure every imposter material reads, in stops (`f32` bits).
     pub stops: Arc<AtomicU32>,
+    /// The cloud texture every imposter material binds
+    /// ([`Self::set_gel`]); white until it is set.
+    pub cloud: Arc<std::sync::Mutex<Option<MaterialTexture>>>,
 }
 
 /// What [`ReachObjectImposters::load`] and [`ReachObjectImposters::place`] did.
@@ -333,6 +344,7 @@ impl ReachObjectImposters {
                     lights: Arc::clone(lights),
                     diffuse_table: diffuse_table.clone(),
                     stops: Arc::clone(&self.stops),
+                    cloud: Arc::clone(&self.cloud),
                 }),
             });
             let mesh = MeshId(scene.meshes.len() as u32);
@@ -361,6 +373,18 @@ impl ReachObjectImposters {
             drawn += 1;
         }
         (new_stages, drawn)
+    }
+
+    /// The cloud texture `render_object_imposters_begin` binds
+    /// (`sub_18025AC70`, module doc): `gel`'s first sky's, else white.
+    pub fn set_gel(&self, gel: &crate::render::lighting_interface_reach::ReachGel) {
+        *self.cloud.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = gel.texture(0).cloned();
+    }
+
+    /// The cloud texture the imposters bind: [`Self::set_gel`]'s, or `None`
+    /// for the white default.
+    pub fn cloud_texture(&self) -> Option<MaterialTexture> {
+        self.cloud.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// The exposure every imposter takes from the next draw on.
@@ -473,6 +497,7 @@ pub struct ReachObjectImposterMaterial {
     lights: Arc<[ReachObjectLighting]>,
     diffuse_table: MaterialTexture,
     stops: Arc<AtomicU32>,
+    cloud: Arc<std::sync::Mutex<Option<MaterialTexture>>>,
 }
 
 impl ReachObjectImposterMaterial {
@@ -550,7 +575,8 @@ impl MaterialPasses for ReachObjectImposterMaterial {
     }
 
     /// `rasterizer\diffusetable` at `k_ps_texture_vmf_diffuse`, the shadow
-    /// mask for the blended entry, white for the rest.
+    /// mask for the blended entry, the cloud texture at
+    /// `k_ps_texture_cloud` (white without one), white for the rest.
     fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
         let _ = draw;
         let mut bindings: Vec<_> = self.interface(entry).textures.iter().collect();
@@ -562,6 +588,8 @@ impl MaterialPasses for ReachObjectImposterMaterial {
                     self.diffuse_table.clone()
                 } else if binding.name.contains("shadow_mask") {
                     MaterialTexture::frame(SHADOW_MASK_TARGET, SamplerState::point_clamp())
+                } else if let Some(cloud) = binding.name.contains("texture_cloud").then(|| self.cloud.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()).flatten() {
+                    cloud
                 } else {
                     constant_texture(binding.kind, [255; 4])
                 }
@@ -711,5 +739,8 @@ mod tests {
         for wanted in ["imposter_blend_alpha", "shadow_mask"] {
             assert!(blend.iter().any(|n| n.contains(wanted)), "albedo reads {wanted}");
         }
+        // `get_analytical_mask` is 1 outside `SCOPE_LIGHTING`: the cloud
+        // texture MCC binds is read by neither pass.
+        assert!(!whole.iter().chain(&blend).any(|n| n.contains("texture_cloud")), "no pass samples the cloud texture");
     }
 }

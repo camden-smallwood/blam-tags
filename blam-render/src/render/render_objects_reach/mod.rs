@@ -603,6 +603,99 @@ mod tests {
         assert!(handed.alpha(&view_at(far - 2.0), &sphere) > 0.0);
     }
 
+    /// With the Reach kit: a placed marine across its fade distances is
+    /// drawn whole or not at all, as MCC draws objects (no stipple: the
+    /// fade byte 255 on every object draw, `sub_1802993E8`; the model and
+    /// instance bytes only gate, `sub_18029A960`). Stepping its LOD distance
+    /// through the gear's instance ramp and the body's begin-to-disappear
+    /// ramp, the culled set holds each of its instances at 1 exactly when
+    /// the game's byte (`(int)(alpha·255)`) is not 0, and the stipple puts
+    /// none of them in a faded level. Control: across those ramps the
+    /// game's alphas lie strictly between 0 and 1, where the level a
+    /// stipple would have drawn them at is below whole.
+    #[test]
+    fn kit_marine_draws_whole_or_not_at_all_across_its_fade() {
+        use blam_sim::objects::object_placement::ObjectType;
+        use blam_sim::render::render_objects::ObjectFade;
+        use blam_sim::render::render_objects_reach::{ReachFadeThrottle, ReachImposterPolicy, ReachLodView, REACH_OBJECT_FADE_MODIFIER, reach_compute_lod_and_alpha, reach_lod_byte};
+        use blam_sim::render::render_view::DepthConvention;
+        use blam_sim::visibility::visibility_collection::collection_lod_scale;
+        use crate::rasterizer::rasterizer_stipple_reach::{StippleSets, fade_byte, fade_level};
+        use crate::render::render_objects::halo3_place_object_meshes;
+        use crate::render::render_scene::Scene;
+        let placing = crate::render::render_objects_reach::shield_impact::level::tests::kit_objects_placing(
+            blam_tags::game::GameId::HaloReach,
+            "levels\\multi\\35_island\\35_island",
+            &[(ObjectType::Biped, "biped", "objects\\characters\\marine\\marine")],
+        );
+        let Some((objects, source, added)) = placing else { return };
+        let object = added[0];
+        let lod = objects.definition_of(object).and_then(|d| d.reach_lod).expect("a Reach model");
+        let ObjectFade::Reach { center, radius, begin, disappear, instance, .. } = objects.objects[object].fade else { panic!("a Reach fade") };
+        let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&crate::host::test_host(), &source);
+        let mut scene = Scene::default();
+        let mut builder = super::ReachObjectMeshes::new(&crate::host::test_host(), &source, &mut shaders, DepthConvention::Direct);
+        let placed = {
+            let mut build = |s: &mut Scene, m: &_, r: &_, pose: Option<&[[f32; 4]]>| builder.build_posed(s, m, r, pose);
+            halo3_place_object_meshes(&mut scene, &objects, &mut build)
+        };
+        super::apply_detail_culls(&mut scene, &objects, placed.instances.clone(), builder.detail_culls(), builder.instance_meshes());
+        let pick = objects.instances[objects.instance(object).expect("drawn") as usize].pick;
+        let mine: Vec<u32> = placed.instances.filter(|&i| scene.instances[i as usize].pick == pick).collect();
+        let gear: Vec<u32> = mine.iter().copied().filter(|&i| builder.instance_meshes().contains(&scene.instances[i as usize].mesh.0)).collect();
+        let body: Vec<u32> = mine.iter().copied().filter(|&i| !builder.instance_meshes().contains(&scene.instances[i as usize].mesh.0) && !builder.detail_culls().contains_key(&scene.instances[i as usize].mesh.0)).collect();
+        assert!(!gear.is_empty() && !body.is_empty(), "gear {gear:?} body {body:?}");
+        let view_at = |lod: f32| {
+            let camera = |x: f32| blam_sim::camera::flying_camera::FlyingCamera { position: blam_tags::math::RealPoint3d { x, y: center[1], z: center[2] }, yaw: 0.0, pitch: 0.0, fov_y: 1.2, speed: 1.0 }.view([640, 360]);
+            let k = collection_lod_scale(&camera(0.0));
+            camera(center[0] - radius - lod / k)
+        };
+        let game = |d: f32| {
+            let own = blam_sim::render::render_objects_reach::ReachModelLod { begin: begin / REACH_OBJECT_FADE_MODIFIER, disappear: disappear / REACH_OBJECT_FADE_MODIFIER, policy: ReachImposterPolicy::Never, ..lod };
+            reach_compute_lod_and_alpha(&own, &ReachFadeThrottle::MCC, &ReachLodView { distance: d, camo: 0.0, shadow_scale: 1.0, ticks_since_death: None })
+        };
+        // Through the gear's ramp (it ends at `instance`, 4 wu wide at most)
+        // and the body's, to just past each end.
+        let steps = 400;
+        let mut fractional = 0;
+        let (mut drawn, mut cut) = (0, 0);
+        let ranges = [(instance - 5.0, instance + 0.5), (begin - 1.0, disappear + 0.5)];
+        for (from, to) in ranges {
+            for k in 0..=steps {
+                let d = from + (to - from) * k as f32 / steps as f32;
+                let alphas = game(d);
+                let visible = crate::render::render_visibility::cull(&scene, &view_at(d), None);
+                let held = |i: u32| visible.instances.iter().find(|(at, _)| *at == i).map(|(_, alpha)| *alpha);
+                for (group, alpha) in [(&gear, alphas.instance), (&body, alphas.model)] {
+                    if alpha > 0.0 && alpha < 1.0 {
+                        fractional += 1;
+                        assert!(fade_level(fade_byte(alpha)) < 4, "control: a stipple would have faded it at {d} ({alpha})");
+                    }
+                    for &i in group.iter() {
+                        if reach_lod_byte(alpha) != 0 {
+                            drawn += 1;
+                            assert_eq!(held(i), Some(1.0), "drawn whole at {d} (the game's alpha {alpha})");
+                        } else {
+                            cut += 1;
+                            assert_eq!(held(i), None, "not drawn at {d} (the game's alpha {alpha})");
+                        }
+                    }
+                }
+                let sets = StippleSets::split(&visible);
+                assert!(sets.faded.iter().all(|(_, set)| set.instances.iter().all(|(i, _)| !mine.contains(i))), "none of the marine's draws is stippled at {d}");
+            }
+        }
+        eprintln!("NOTE marine: {fractional} fractional alphas, {drawn} draws whole, {cut} cut");
+        assert!(fractional > 100 && drawn > 0 && cut > 0);
+        // The cut itself: a byte of 1 draws, an alpha under 1/255 does not.
+        let at_alpha = |alpha: f32| disappear - alpha * (disappear - begin);
+        for (alpha, wanted) in [(1.5 / 255.0, Some(1.0)), (0.5 / 255.0, None)] {
+            let d = at_alpha(alpha);
+            let visible = crate::render::render_visibility::cull(&scene, &view_at(d), None);
+            assert_eq!(visible.instances.iter().find(|(at, _)| *at == body[0]).map(|(_, a)| *a), wanted, "the body at alpha {alpha}");
+        }
+    }
+
     /// With the Reach kit: a placed `generator_x_large` (a machine whose
     /// render model flags parts `draw cull distance medium` and `close`,
     /// its model's detail distances all unset, so `model_postprocess_lod`'s

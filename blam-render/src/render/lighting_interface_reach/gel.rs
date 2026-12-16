@@ -101,4 +101,41 @@ mod tests {
         let Some(forge) = load("levels\\multi\\forge_halo\\forge_halo") else { return };
         assert!(forge.textures.iter().all(Option::is_none), "control: forge_halo's skies name no cloud texture");
     }
+
+    /// With the Reach kit: the object imposters bind the cloud texture
+    /// `render_object_imposters_begin` binds (`sub_18025AC70`, M
+    /// haloreach.dll): m50's `skies[0]` `cloud texture`, read from the
+    /// tag; forge_halo, whose sky names none, the white default (the
+    /// control). The DX11 passes do not sample it (the translated
+    /// interfaces declare no `k_ps_texture_cloud`).
+    #[test]
+    fn the_object_imposters_bind_the_first_skys_cloud_texture() {
+        use blam_tags::game::GameId;
+        use crate::render::render_objects_reach::imposters::ReachObjectImposters;
+        let tags = blam_tags::test_kits::game_kit_tags(GameId::HaloReach).unwrap_or_default();
+        let definitions = blam_tags::test_kits::definitions_root();
+        let source = blam_tags::tag_file_backends::TagSource::LooseFolder { root: tags.clone(), game: Some(GameId::HaloReach), definitions_root: definitions.clone() };
+        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &definitions);
+        let file = tags.join("levels/solo/m50/m50.scenario");
+        if !file.exists() {
+            blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
+            return;
+        }
+        for (scenario, named) in [("levels\\solo\\m50\\m50", true), ("levels\\multi\\forge_halo\\forge_halo", false)] {
+            let tag = provider.read_tag("scenario", scenario).expect(scenario);
+            let first = tag.root().field("skies").and_then(|f| f.as_block()).and_then(|skies| skies.element(0)).and_then(|sky| sky.read_tag_ref_with_group("cloud texture")).map(|(_, path)| path).filter(|path| !path.is_empty());
+            println!("{scenario}: skies[0] cloud texture {first:?}");
+            assert_eq!(first.is_some(), named, "{scenario}: its first sky's cloud texture");
+            let mut warnings = Vec::new();
+            let gel = reach_gel_load(&crate::host::test_host(), &source, &tag, &mut warnings);
+            let imposters = ReachObjectImposters::default();
+            assert!(imposters.cloud_texture().is_none(), "white before the level's gel is set");
+            imposters.set_gel(&gel);
+            let bound = imposters.cloud_texture().map(|t| t.key);
+            assert_eq!(bound.is_some(), named, "{scenario}: the tag's texture, or the white default");
+            // The texture bound is the level gel's decode of that sky's
+            // `cloud texture` (`reach_gel_load`, `skies[k]` in order).
+            assert_eq!(bound, gel.texture(0).map(|t| t.key.clone()), "{scenario}: skies[0]'s cloud texture is bound");
+        }
+    }
 }
