@@ -538,18 +538,14 @@ impl AlphaBlendMode {
     /// For the AUTHORED category choice, resolve by name via
     /// [`RenderMethodChoices::blend_mode`](crate::render_method::RenderMethodChoices::blend_mode) instead.
     pub fn from_index(i: i128) -> Option<Self> {
-        usize::try_from(i).ok().filter(|&i| i < Self::COUNT).map(|i| Self::HALO3_TABLE[i])
+        usize::try_from(i).ok().and_then(|i| Self::HALO3_TABLE[..Self::COUNT].get(i)).copied()
     }
 
     /// Reach's `blend_mode` table entry `index` ([`REACH_BLEND_MODES`](crate::render_method::REACH_BLEND_MODES)).
     /// Its own entries (past `motion_blur_inhibit`) are offered as options by
     /// no Reach definition, so none reach here, and one that did draws opaque.
     pub fn from_reach_index(index: usize) -> Self {
-        if index < Self::COUNT {
-            Self::HALO3_TABLE[index]
-        } else {
-            Self::Opaque
-        }
+        Self::HALO3_TABLE[..Self::COUNT].get(index).copied().unwrap_or(Self::Opaque)
     }
 }
 
