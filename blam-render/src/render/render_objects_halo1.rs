@@ -98,7 +98,7 @@ use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::host::RenderLoader as _;
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
-use crate::render_methods::render_method_submit::skinned_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use blam_sim::objects::object_placement::placement_transform;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use blam_sim::math::bounds::Aabb;

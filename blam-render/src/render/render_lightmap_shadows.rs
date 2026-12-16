@@ -39,7 +39,7 @@ use std::sync::Arc;
 use crate::render_methods::render_method_submit::Halo3ObjectValues;
 use crate::render_methods::render_method_submit::NORMAL_TARGET;
 use crate::render_methods::render_method_submit::node_rows;
-use crate::render_methods::render_method_submit::skinned_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 
 use crate::render::render_lightmap_shadows_dx9::shadow_matrix;
 use crate::render::render::ModelGpuFrame;
@@ -1851,7 +1851,7 @@ mod tests_shadows {
     /// beside it.
     fn skinned_scene() -> Scene {
         let mut scene = scenes::ground_and_cube();
-        let layout = crate::render_methods::render_method_submit::skinned_layout();
+        let layout = crate::rasterizer::rasterizer_vertex_definitions::skinned_layout();
         let cube = &mut scene.meshes[1].desc;
         cube.vertices = Arc::from(vec![0u8; 24 * layout.stride as usize]);
         cube.layout = layout;
@@ -2393,7 +2393,7 @@ mod tests_shadows {
         use crate::render::views::render_player_view::MaterialAsk;
         use crate::render::views::render_player_view::base_layout;
         use blam_sim::render::lighting_interface::Halo3Lighting;
-        use crate::render_methods::render_method_submit::skinned_layout;
+        use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
         let Some(source) = blam_sim::tag_files::test_kits::kit_source(game) else {
             eprintln!("no {game:?} kit, skipped");
             return;
@@ -2502,8 +2502,8 @@ mod tests_shadows {
     /// with `material` on the quad: the rig's generate and apply stages
     /// drawn on the GPU.
     fn quad_shadow_coverage(material: Arc<dyn MaterialPasses>) -> f32 {
-        use crate::render_methods::render_method_submit::SKINNED_STRIDE;
-        use crate::render_methods::render_method_submit::skinned_layout;
+        use crate::rasterizer::rasterizer_vertex_definitions::SKINNED_STRIDE;
+        use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
         let mut scene = scenes::ground_and_cube();
         let h = 0.6f32;
         let mut vertices = Vec::new();

@@ -2117,7 +2117,7 @@ use crate::render_methods::render_method_submit::pass_state;
 use crate::render_methods::render_method_submit::patch_stage;
 use crate::render_methods::render_method_submit::sampler_groups;
 use crate::render_methods::render_method_submit::sampler_state;
-use crate::render_methods::render_method_submit::skinned_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use crate::render_methods::render_method_submit::write_member;
 use crate::rasterizer::rasterizer_shader_definitions::Halo3Shaders;
 use crate::rasterizer::rasterizer_shader_definitions::Halo3Vertex;

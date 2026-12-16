@@ -74,6 +74,7 @@
 
 #[cfg(test)]
 use std::borrow::Cow;
+use crate::rasterizer::rasterizer_vertex_definitions::position_texcoord_layout;
 
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::tag_files::BackendTags;
@@ -496,8 +497,6 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
-use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
 use blam_sim::math::bounds::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -515,7 +514,6 @@ use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_stages::ClearValues;
 use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::TargetRef;
@@ -719,22 +717,12 @@ pub fn flare_quad(material: MaterialId) -> MeshDesc {
     let corners = [([-1.0f32, -1.0], [0.0f32, 1.0]), ([1.0, -1.0], [1.0, 1.0]), ([1.0, 1.0], [1.0, 0.0]), ([-1.0, 1.0], [0.0, 0.0])];
     let vertices: Vec<u8> = corners.iter().flat_map(|(p, uv)| [p[0], p[1], 0.0, uv[0], uv[1]]).flat_map(|v| v.to_le_bytes()).collect();
     MeshDesc {
-        layout: flare_layout(),
+        layout: position_texcoord_layout(),
         vertices: std::sync::Arc::from(vertices),
         indices: std::sync::Arc::from(vec![0u32, 1, 2, 0, 2, 3]),
         parts: vec![MeshPart { index_start: 0, index_count: 6, material, kind: PartKind::Opaque, sort: None }],
         streams: Vec::new(),
         bounds: Aabb { min: [-1.0, -1.0, 0.0], max: [1.0, 1.0, 0.0] },
-    }
-}
-
-fn flare_layout() -> VertexLayout {
-    VertexLayout {
-        stride: 20,
-        attributes: vec![
-            VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 },
-            VertexAttribute { location: 2, format: VertexFormat::Float32x2, offset: 12 },
-        ],
     }
 }
 
@@ -781,7 +769,7 @@ impl MaterialPasses for FlareMaterial {
         } else {
             return None;
         };
-        Some(PassRef { vertex: stages.0.id(), fragment: Some(stages.1.id()), layout: flare_layout().id(), interface: None, state })
+        Some(PassRef { vertex: stages.0.id(), fragment: Some(stages.1.id()), layout: position_texcoord_layout().id(), interface: None, state })
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {

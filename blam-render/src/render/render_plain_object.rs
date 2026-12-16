@@ -33,6 +33,7 @@
 //!    the finished picture, on depth of its own: depth, an amber fill at
 //!    0.45, white edges.
 
+use crate::rasterizer::rasterizer_vertex_definitions::{skinned_layout, skinned_vertex_bytes};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 
@@ -46,7 +47,7 @@ use crate::render::render_stages::StageKind;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
 use crate::render::render_debug::material_color;
-use blam_sim::models::models::{BatchOutline, RenderModelLayer, RenderModelBatch, RenderModelVertex};
+use blam_sim::models::models::{BatchOutline, RenderModelLayer, RenderModelBatch};
 use crate::render::render::ModelGpuFrame;
 use crate::render::render_mesh::model_draw_range;
 use crate::rasterizer::rasterizer_textures::mip_below;
@@ -72,8 +73,6 @@ use crate::rasterizer::SamplerState;
 use crate::rasterizer::ShaderId;
 use crate::rasterizer::TextureKind;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
-use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
 use blam_sim::math::bounds::Aabb;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
@@ -94,7 +93,6 @@ use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::StorageData;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_debug::HIGHLIGHT_FILL_OPACITY;
 use crate::render::render_debug::OVERLAY_FACE_OPACITY;
@@ -140,28 +138,6 @@ pub const WIRE_ON_LIGHT: [u8; 3] = [38, 55, 65];
 const GRID_X_AXIS: [f32; 3] = [0.72, 0.42, 0.42];
 /// `begin_drawing`'s world Y axis.
 const GRID_Y_AXIS: [f32; 3] = [0.42, 0.62, 0.42];
-
-/// Bytes of one [`object_layout`] vertex: `RenderModelVertex` whole.
-pub const OBJECT_STRIDE: u32 = 88;
-
-/// `model.vert`'s attributes, as the preview's vertex holds them: position
-/// (0), normal (1), texture coordinate (2), tangent (3), binormal (4), node
-/// indices (5, as floats) and node weights (6). 88 bytes.
-pub fn object_layout() -> VertexLayout {
-    let attribute = |location, format, offset| VertexAttribute { location, format, offset };
-    VertexLayout {
-        stride: OBJECT_STRIDE,
-        attributes: vec![
-            attribute(0, VertexFormat::Float32x3, 0),
-            attribute(1, VertexFormat::Float32x3, 12),
-            attribute(2, VertexFormat::Float32x2, 24),
-            attribute(3, VertexFormat::Float32x3, 32),
-            attribute(4, VertexFormat::Float32x3, 44),
-            attribute(5, VertexFormat::Float32x4, 56),
-            attribute(6, VertexFormat::Float32x4, 72),
-        ],
-    }
-}
 
 /// `model.vert` and `model.frag` in WGSL. Group 0: the executor's 96-byte
 /// header, then the view's normal rotation and the GL uniforms; group 1: the
@@ -830,7 +806,7 @@ impl MaterialPasses for PlainObjectMaterial {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         let draw = self.entry(entry)?;
-        Some(PassRef { vertex: IDS.vertex, fragment: Some(draw.fragment), layout: object_layout().id(), interface: None, state: draw.state })
+        Some(PassRef { vertex: IDS.vertex, fragment: Some(draw.fragment), layout: skinned_layout().id(), interface: None, state: draw.state })
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
@@ -983,26 +959,6 @@ impl Builder<'_> {
     }
 }
 
-/// The preview's vertices as [`object_layout`] records.
-fn object_vertices(vertices: &[RenderModelVertex]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(vertices.len() * OBJECT_STRIDE as usize);
-    for vertex in vertices {
-        let values = vertex
-            .position
-            .iter()
-            .chain(&vertex.normal)
-            .chain(&vertex.texcoord)
-            .chain(&vertex.tangent)
-            .chain(&vertex.binormal)
-            .chain(&vertex.node_indices)
-            .chain(&vertex.node_weights);
-        for value in values {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    bytes
-}
-
 const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
 
 fn placed(mesh: usize, tags: DrawableTags) -> Instance {
@@ -1050,7 +1006,7 @@ pub fn plain_object_scene_tied(frame: &ModelGpuFrame, ties: SlotTies) -> PlainOb
     let mut builder = Builder { frame, ties, live: Arc::clone(&live), keys: HashMap::new(), materials: Vec::new() };
     let preview = &frame.preview;
     let mut notes = Vec::new();
-    let vertices: Arc<[u8]> = Arc::from(object_vertices(&preview.vertices));
+    let vertices: Arc<[u8]> = Arc::from(skinned_vertex_bytes(&preview.vertices));
     let indices: Arc<[u32]> = Arc::from(preview.indices.as_slice());
     let bounds = Aabb { min: preview.bounds_min, max: preview.bounds_max };
     let mut meshes = Vec::new();
@@ -1069,7 +1025,7 @@ pub fn plain_object_scene_tied(frame: &ModelGpuFrame, ties: SlotTies) -> PlainOb
             continue;
         }
         meshes.push(MeshEntry {
-            desc: MeshDesc { layout: object_layout(), vertices: Arc::clone(&vertices), indices: Arc::clone(&indices), parts, streams: Vec::new(), bounds },
+            desc: MeshDesc { layout: skinned_layout(), vertices: Arc::clone(&vertices), indices: Arc::clone(&indices), parts, streams: Vec::new(), bounds },
         });
         instances.push(placed(meshes.len() - 1, tags));
     }
@@ -1094,8 +1050,8 @@ pub fn plain_object_scene_tied(frame: &ModelGpuFrame, ties: SlotTies) -> PlainOb
             let grid_bounds = bounds_of(lines.iter().map(|vertex| vertex.position));
             meshes.push(MeshEntry {
                 desc: MeshDesc {
-                    layout: object_layout(),
-                    vertices: Arc::from(object_vertices(&lines)),
+                    layout: skinned_layout(),
+                    vertices: Arc::from(skinned_vertex_bytes(&lines)),
                     indices: Arc::from((0..count).collect::<Vec<u32>>()),
                     parts,
                     streams: Vec::new(),
@@ -1301,7 +1257,7 @@ mod tests {
         assert_eq!((wire.polygon, wire.cull, wire.depth_write), (PolygonKey::LINE, CullKey::BACK, true));
         let shaded = triangles.pass(SHADED, VertexKind::Skinned).unwrap();
         assert_eq!(shaded.state.depth_compare.function(), wgpu::CompareFunction::Greater, "GL's LESS");
-        assert_eq!(shaded.layout, object_layout().id());
+        assert_eq!(shaded.layout, skinned_layout().id());
         assert_eq!(triangles.textures(SHADED).len(), SLOT_COUNT, "every slot binds, white where absent");
         assert!(triangles.textures(WIRE).is_empty());
 

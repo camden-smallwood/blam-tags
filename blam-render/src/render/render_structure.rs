@@ -826,7 +826,7 @@ fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assemb
         source.game,
         &composed.placed.cloth,
         &out.scene,
-        u64::from(crate::render_methods::render_method_submit::SKINNED_STRIDE),
+        u64::from(crate::rasterizer::rasterizer_vertex_definitions::SKINNED_STRIDE),
         56,
         |spare, _| Box::new(move |vertices, _| crate::render::views::object_view::skinned_vertices(vertices, spare)),
         &mut composed.notes,

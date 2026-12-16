@@ -42,6 +42,7 @@
 //! ([`Halo3Material::set_object`]); a level draw takes the view, the
 //! instance's placement and its probe ([`Halo3Material::set_lights`]).
 
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use crate::host::RenderLoader as _;
 use std::sync::Arc;
 
@@ -821,30 +822,6 @@ pub fn screen_y_derivatives_as_dx11(text: &str) -> String {
 }
 
 
-/// The skinned vertex every object part is drawn from, at the attribute
-/// locations of `core::hlsl::wgpu` (by semantic): position, texcoord,
-/// normal, tangent, binormal, node indices and weights, all floats: the
-/// preview's own vertex. `s_skinned_vertex` declares `float4 node_indices`
-/// unless `DX_VERSION == 11`, and the translated stages read it as `vec4`
-/// (round 1's gate: every pass refused a `uint4` stream). 88 bytes.
-pub fn skinned_layout() -> VertexLayout {
-    use crate::rasterizer::rasterizer_vertex_definitions::attribute;
-    VertexLayout {
-        stride: SKINNED_STRIDE,
-        attributes: vec![
-            attribute("POSITION0", VertexFormat::Float32x3, 0),
-            attribute("NORMAL0", VertexFormat::Float32x3, 12),
-            attribute("TEXCOORD0", VertexFormat::Float32x2, 24),
-            attribute("TANGENT0", VertexFormat::Float32x3, 32),
-            attribute("BINORMAL0", VertexFormat::Float32x3, 44),
-            attribute("BLENDINDICES0", VertexFormat::Float32x4, 56),
-            attribute("BLENDWEIGHT0", VertexFormat::Float32x4, 72),
-        ],
-    }
-}
-
-/// Bytes of one [`skinned_layout`] vertex.
-pub const SKINNED_STRIDE: u32 = 88;
 
 /// The semantics [`skinned_layout`] feeds, with the types a stage may read
 /// them as.

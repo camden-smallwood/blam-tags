@@ -69,7 +69,7 @@ use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render::render_globals_dx9::CE_POINT_LIGHT_ROWS;
 use crate::render::render::ModelGpuFrame;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
-use crate::render_methods::render_method_submit::skinned_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use crate::rasterizer::DEPTH_CLEAR;
 use blam_sim::math::bounds::Aabb;
 use blam_sim::math::bounds::IDENTITY_TRANSFORM;
@@ -142,27 +142,14 @@ pub fn ce_object_frame(background: [f32; 3]) -> FrameDesc {
 /// (`skinned_layout`: `RenderModelVertex`'s own fields in order). A
 /// vertex weighted to a node past [`OBJECT_BONES`] is refused.
 pub fn object_vertices(vertices: &[RenderModelVertex]) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::with_capacity(vertices.len() * 88);
     for vertex in vertices {
         for (index, weight) in vertex.node_indices.iter().zip(vertex.node_weights) {
             if weight > 0.0 && index.max(0.0) as usize >= OBJECT_BONES {
                 return Err(format!("a vertex weighted to node {index}, past the {OBJECT_BONES} the stages hold"));
             }
         }
-        let fields = vertex
-            .position
-            .iter()
-            .chain(&vertex.normal)
-            .chain(&vertex.texcoord)
-            .chain(&vertex.tangent)
-            .chain(&vertex.binormal)
-            .chain(&vertex.node_indices)
-            .chain(&vertex.node_weights);
-        for value in fields {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
     }
-    Ok(bytes)
+    Ok(crate::rasterizer::rasterizer_vertex_definitions::skinned_vertex_bytes(vertices))
 }
 
 /// An object preview's model as a scene of CE pass materials.

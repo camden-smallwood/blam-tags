@@ -30,6 +30,7 @@
 //! - **Stages**: layer 0 in `h2 decals 0` (before self-illumination), 1 in
 //!   `h2 decals 1`, 2–6 in `h2 decals 2-6` (`render_scene` steps 6, 10, 12).
 
+use crate::rasterizer::rasterizer_vertex_definitions::position_texcoord_layout;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -50,9 +51,6 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use blam_sim::math::bounds::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
-use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
-use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render_methods::render_method_submit::MaterialId;
@@ -67,17 +65,6 @@ use blam_shade::interface::{Attribute, UniformBlock, ValueType};
 
 /// Bytes of a decal vertex: position, then the decal UV.
 pub const DECAL_STRIDE: u32 = 20;
-
-/// The decal mesh's vertex: position at location 0, UV at TEXCOORD0's (2).
-pub fn decal_layout() -> VertexLayout {
-    VertexLayout {
-        stride: DECAL_STRIDE,
-        attributes: vec![
-            VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 },
-            VertexAttribute { location: 2, format: VertexFormat::Float32x2, offset: 12 },
-        ],
-    }
-}
 
 /// `decal.layer`'s blob, its `decal_scalar` where it has one, and the stage
 /// it draws in (module doc).
@@ -211,7 +198,7 @@ impl H2DecalMaterial {
         let pass_ref = PassRef {
             vertex: vertex.id(),
             fragment: Some(stage.fragment.id()),
-            layout: decal_layout().id(),
+            layout: position_texcoord_layout().id(),
             interface: Some(Arc::new(interface)),
             state: decal_state(layer),
         };
@@ -258,7 +245,7 @@ impl MaterialPasses for H2DecalMaterial {
 /// A decal bitmap's sampler: linear with mips, clamped.
 pub const DECAL_SAMPLER: SamplerState = SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Trilinear, anisotropy: 1, border: None, lod: [None; 2] };
 
-/// `decal`'s mesh: its vertices in [`decal_layout`], its triangles, one part
+/// `decal`'s mesh: its vertices in [`position_texcoord_layout`], its triangles, one part
 /// of `material`.
 pub fn decal_mesh(decal: &Halo2DecalMesh, material: MaterialId) -> MeshDesc {
     let mut vertices = Vec::with_capacity(decal.vertices.len() * DECAL_STRIDE as usize);
@@ -269,7 +256,7 @@ pub fn decal_mesh(decal: &Halo2DecalMesh, material: MaterialId) -> MeshDesc {
     }
     let indices: Vec<u32> = decal.triangles.iter().flatten().map(|&i| u32::from(i)).collect();
     MeshDesc {
-        layout: decal_layout(),
+        layout: position_texcoord_layout(),
         vertices: Arc::from(vertices),
         parts: vec![MeshPart { index_start: 0, index_count: indices.len() as u32, material, kind: PartKind::Transparent, sort: None }],
         indices: Arc::from(indices),

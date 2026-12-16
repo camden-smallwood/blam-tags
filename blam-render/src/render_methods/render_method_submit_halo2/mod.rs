@@ -62,7 +62,6 @@ use crate::rasterizer::rasterizer_shader_definitions_halo2::pass_stages;
 use blam_sim::camera::orbiting_camera::eye_position;
 use blam_sim::camera::orbiting_camera::unrotate_view_vector;
 use blam_sim::bitmaps::bitmap_images::Image;
-use blam_sim::models::models::RenderModelVertex;
 use crate::render_methods::render_method_submit_dx9::DX9_REFLECTION_SCALE;
 use blam_sim::render::render_blend_dx9::Dx9Blend;
 use blam_sim::render::render_blend_dx9::Dx9BlendEquation;
@@ -84,8 +83,8 @@ use crate::cache::texture_cache::OwnedTexture;
 use crate::cache::texture_cache::TextureKey;
 use crate::cache::texture_cache::TextureSource;
 use crate::rasterizer::rasterizer_textures::mip_below;
-use crate::render_methods::render_method_submit::SKINNED_STRIDE;
-use crate::render_methods::render_method_submit::skinned_layout;
+#[cfg(test)]
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;
@@ -158,35 +157,6 @@ pub fn stencil_equal() -> StencilKey {
 /// game's `R8G8B8A8_UNORM` (3-h2-carryover §3.4).
 pub const H2_TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// The preview's vertex at the fixed locations: Halo 3's skinned layout
-/// (position, normal, texcoord, tangent, binormal, node indices and
-/// weights, all floats), which is the GL preview's own vertex.
-pub fn h2_skinned_layout() -> VertexLayout {
-    skinned_layout()
-}
-
-/// The preview's vertices as [`h2_skinned_layout`] records, as the GL
-/// preview uploads them (a weightless vertex stays where the tag put it:
-/// `skinned_pose` skips it).
-pub fn h2_vertices(vertices: &[RenderModelVertex]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(vertices.len() * SKINNED_STRIDE as usize);
-    for vertex in vertices {
-        let floats = vertex
-            .position
-            .iter()
-            .chain(&vertex.normal)
-            .chain(&vertex.texcoord)
-            .chain(&vertex.tangent)
-            .chain(&vertex.binormal)
-            .chain(&vertex.node_indices)
-            .chain(&vertex.node_weights);
-        for value in floats {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    bytes
-}
-
 /// The PRT stages' two inputs (`dx9/stage/shaders/prt.glsl`: the cluster,
 /// then the four PCA weights, the GL preview's attributes 14 and 15, fed by
 /// `H2PrtStream`): rows of [`H2_ATTRIBUTES`] (SW-H2b) at the level's
@@ -213,7 +183,7 @@ pub fn h2_prt_layout() -> VertexLayout {
     }
 }
 
-/// The model's PRT stream, bound per vertex beside [`h2_vertices`]: each
+/// The model's PRT stream, bound per vertex beside [`skinned_vertex_bytes`](crate::rasterizer::rasterizer_vertex_definitions::skinned_vertex_bytes): each
 /// vertex's cluster and weights, a vertex with none (past the PRT's own,
 /// as `H2Prt::pad` pads) zero, as the GL preview's stream.
 pub fn h2_prt_stream(prt: &[[f32; 5]], vertices: usize) -> StreamDesc {
@@ -766,7 +736,7 @@ impl H2PassMaterial {
     /// `light`, for a light's layer), or why it cannot draw.
     #[cfg(test)]
     pub fn new(pass: &Dx9DrawPass, material: usize, entry: EntryName, light: Option<Dx9Light>, show_backfaces: bool) -> Result<Self, String> {
-        Self::on_layout(pass, material, entry, light, show_backfaces, h2_skinned_layout().id())
+        Self::on_layout(pass, material, entry, light, show_backfaces, skinned_layout().id())
     }
 
     /// [`Self::new`] for a mesh whose layout id is `layout` (the object
@@ -1308,7 +1278,7 @@ mod tests {
         assert!(vertex.contains(&format!("layout(location = {cluster}) in float a_prt_cluster;")), "{vertex}");
         assert!(vertex.contains(&format!("layout(location = {weights}) in vec4 a_prt_weights;")));
         assert_eq!((cluster, weights), (h2_input_location("a_lightmap_texcoord"), h2_input_location("a_incident_radiosity")), "the world lightmap inputs' places");
-        let object: Vec<u32> = h2_skinned_layout().attributes.iter().map(|a| a.location).collect();
+        let object: Vec<u32> = skinned_layout().attributes.iter().map(|a| a.location).collect();
         assert!(!object.contains(&cluster) && !object.contains(&weights), "the stream's locations are free beside the object vertex");
         let block = stages.interface.block.as_ref().unwrap();
         let prt = block.members.iter().find(|m| m.name == "u_prt").expect("u_prt in the block");
@@ -1322,7 +1292,7 @@ mod tests {
         assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 2.0);
         assert_eq!(f32::from_le_bytes(bytes[8..12].try_into().unwrap()), 0.25);
         assert!(bytes[20..].iter().all(|byte| *byte == 0));
-        assert_ne!(layout_id_with(&h2_skinned_layout(), [&stream]), h2_skinned_layout().id(), "the mesh with the stream has its own layout id");
+        assert_ne!(layout_id_with(&skinned_layout(), [&stream]), skinned_layout().id(), "the mesh with the stream has its own layout id");
         // An ordinary stage still goes through the shared link.
         let plain = Dx9DrawPass::new(Dx9VertexStage::Default, PIXEL.to_owned(), Dx9Depth::default());
         assert!(object_pass_stages(&plain).is_ok());
@@ -1408,7 +1378,7 @@ mod tests {
         let OwnedTexture::Raw { bytes, .. } = without.source.load().unwrap() else { panic!("raw") };
         assert_eq!(bytes, vec![255u8; 4]);
         let pass = Dx9DrawPass::new(Dx9VertexStage::LightGel, PIXEL.to_owned(), Dx9Depth::default());
-        let light = H2PassMaterial::with_gel(&pass, 0, EntryName("gel"), Some(blam_sim::render::render_lights_dx9::SHADOWED_LIGHT), false, h2_skinned_layout().id(), Some(&gel)).unwrap();
+        let light = H2PassMaterial::with_gel(&pass, 0, EntryName("gel"), Some(blam_sim::render::render_lights_dx9::SHADOWED_LIGHT), false, skinned_layout().id(), Some(&gel)).unwrap();
         assert_eq!(light.gel_rows(), None);
         let rows = [[1.0, 0.0, 0.0, 0.5], [0.0, 1.0, 0.0, 0.5], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.5, 0.0]];
         light.set_gel_rows(rows);

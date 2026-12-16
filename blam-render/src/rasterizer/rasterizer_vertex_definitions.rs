@@ -8,6 +8,8 @@
 
 use std::hash::{Hash, Hasher};
 
+use blam_sim::models::models::RenderModelVertex;
+
 use crate::rasterizer::VertexLayoutId;
 use crate::rasterizer::rasterizer_states::VertexBufferDesc;
 
@@ -170,4 +172,63 @@ pub fn screen_quad_layout() -> VertexLayout {
 /// 4 bytes (particles, sprites, flares, tracers, Halo 4 water).
 pub fn placeholder_layout() -> VertexLayout {
     VertexLayout { stride: 4, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32, offset: 0 }] }
+}
+
+/// The skinned vertex every object part is drawn from, at the attribute
+/// locations of `core::hlsl::wgpu` (by semantic): position, texcoord,
+/// normal, tangent, binormal, node indices and weights, all floats: the
+/// preview's own vertex. `s_skinned_vertex` declares `float4 node_indices`
+/// unless `DX_VERSION == 11`, and the translated stages read it as `vec4`
+/// (round 1's gate: every pass refused a `uint4` stream). 88 bytes.
+pub fn skinned_layout() -> VertexLayout {
+    VertexLayout {
+        stride: SKINNED_STRIDE,
+        attributes: vec![
+            attribute("POSITION0", VertexFormat::Float32x3, 0),
+            attribute("NORMAL0", VertexFormat::Float32x3, 12),
+            attribute("TEXCOORD0", VertexFormat::Float32x2, 24),
+            attribute("TANGENT0", VertexFormat::Float32x3, 32),
+            attribute("BINORMAL0", VertexFormat::Float32x3, 44),
+            attribute("BLENDINDICES0", VertexFormat::Float32x4, 56),
+            attribute("BLENDWEIGHT0", VertexFormat::Float32x4, 72),
+        ],
+    }
+}
+
+/// Bytes of one [`skinned_layout`] vertex.
+pub const SKINNED_STRIDE: u32 = 88;
+
+/// `vertices` as [`skinned_layout`] records: each `RenderModelVertex`'s
+/// fields in order, as floats (a weightless vertex stays where the tag put
+/// it).
+pub fn skinned_vertex_bytes(vertices: &[RenderModelVertex]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vertices.len() * SKINNED_STRIDE as usize);
+    for vertex in vertices {
+        let floats = vertex
+            .position
+            .iter()
+            .chain(&vertex.normal)
+            .chain(&vertex.texcoord)
+            .chain(&vertex.tangent)
+            .chain(&vertex.binormal)
+            .chain(&vertex.node_indices)
+            .chain(&vertex.node_weights);
+        for value in floats {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// A position and a texture coordinate in the plain locations: three
+/// floats at 0, two at 2 (`TEXCOORD0`'s), 20 bytes (Halo 2 decals, lens
+/// flares).
+pub fn position_texcoord_layout() -> VertexLayout {
+    VertexLayout {
+        stride: 20,
+        attributes: vec![
+            VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 },
+            VertexAttribute { location: 2, format: VertexFormat::Float32x2, offset: 12 },
+        ],
+    }
 }

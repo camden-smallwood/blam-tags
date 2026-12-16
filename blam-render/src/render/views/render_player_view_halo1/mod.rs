@@ -88,7 +88,7 @@ use crate::render::render_structure_halo1::ce_bsp_structure;
 use crate::render::render_structure_halo1::ce_level_frame;
 use crate::render::render_structure_halo1::ce_sky_stage;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::render_methods::render_method_submit::skinned_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use crate::render_methods::render_method_submit_halo1::materials::DECAL;
 use crate::render_methods::render_method_submit_halo1::materials::OPAQUE;
 use crate::render_methods::render_method_submit_halo1::materials::TRANSPARENT;
