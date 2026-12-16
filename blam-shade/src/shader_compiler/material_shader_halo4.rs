@@ -214,6 +214,23 @@ pub fn reflect_pass(program: &Program, technique: &str, pass: &str, stage: Stage
     pass_stage(program, technique, pass, stage, &[], Backend::Wgpu450, true)
 }
 
+/// One stage of `technique`'s pass for `vertex_pass` with the wgpu back end
+/// and `states` (the renderer's pick, as `translate_pass_feeding` picks):
+/// the pixel stage is the technique's `_default` pass where it has one, else
+/// the vertex pass's own; the material samplers' `MipLODBias` (`2 − 0.25 ×
+/// mode`, H2AMP sapien 0x140C96E60) is applied.
+pub fn technique_stage(program: &Program, technique: &str, vertex_pass: &str, stage: Stage, states: &[(&str, u32)]) -> Result<Translated, String> {
+    let stage_name = if stage == Stage::Vertex { "vs" } else { "ps" };
+    let pass = if stage == Stage::Pixel && program.pass_function(technique, "_default", stage_name).is_some() { "_default" } else { vertex_pass };
+    let shader = program.pass_function(technique, pass, stage_name).ok_or_else(|| format!("no {stage_name} in {technique}/{pass}"))?;
+    translate(
+        program,
+        &shader.function,
+        stage,
+        &TranslateOptions { arguments: &shader.arguments, backend: Backend::Wgpu450, sampler_states: states, lod_bias: true, ..TranslateOptions::default() },
+    )
+}
+
 /// Which of an explicit shader's two stages a path names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplicitStage {
@@ -319,5 +336,24 @@ mod tests {
             "core"
         );
         assert!(source.resolve("missing.fxh", materials).is_none());
+    }
+
+    /// The effect shaders' `BLEND_MODE_<mode>` defines are the engine enum's
+    /// options by name and index, as `vs_alpha_blend_mode` sends them.
+    #[test]
+    fn every_blend_mode_is_defined_by_its_name_and_index() {
+        use blam_tags::SchemaEnum;
+        use blam_tags::material::MaterialAlphaBlendMode as Mode;
+        assert_eq!(H4_DEFINES.len(), 1 + Mode::variants().len());
+        assert_eq!(H4_DEFINES[0], ("DX_VERSION", "11"));
+        for &mode in Mode::variants() {
+            let name = format!("BLEND_MODE_{}", mode.schema_name());
+            let index = (mode as u8).to_string();
+            assert!(
+                H4_DEFINES.iter().any(|&(define, value)| define == name && value == index),
+                "{name} = {index}"
+            );
+        }
+        assert!(H4_DEFINES.iter().any(|&(define, value)| define == "BLEND_MODE_alpha_blend_additive_transparent" && value == "24"));
     }
 }
