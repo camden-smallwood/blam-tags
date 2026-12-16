@@ -854,16 +854,6 @@ fn sh9_evaluate(n: [f32; 3], sh: &[f32; 9]) -> f32 {
         + (((x * x) - (y * y)) * sh[8]) * 0.136_568_46
 }
 
-/// Normalised unless shorter than 1e-4 (Sapien `0x140093E80`).
-fn normalize_or_keep(v: [f32; 3]) -> [f32; 3] {
-    let len = ((v[0] * v[0]) + (v[1] * v[1]) + (v[2] * v[2])).sqrt();
-    if len.abs() < 1e-4 {
-        return v;
-    }
-    let inv = 1.0 / len;
-    v.map(|c| c * inv)
-}
-
 /// The game's built-in sky when the scenario has none (Sapien
 /// `0x140B7BD50`, `xmmword_1421BC69C`..`6EC`): its default dual vMF, then the
 /// sun's direction and intensity.
@@ -1066,7 +1056,7 @@ fn light_placement(
             }
         }
     }
-    let n = normalize_or_keep(normal);
+    let n = crate::math::real_math::unit_unless_under_1e_4(normal);
     let light = [0, 1, 2].map(|c| {
         let v = sh9_evaluate(n, &sh[c]) / total;
         if v > 0.0 { v } else { 0.0 }

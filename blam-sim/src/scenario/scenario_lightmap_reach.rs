@@ -34,6 +34,7 @@ use crate::geometry::lightprobe_definitions::{DualVmfProbe, StoredProbe};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, PerVertexBlock, PerVertexEncoding};
 use crate::tag_files::TagRef;
+use crate::math::real_math::unit_unless_under_1e_4;
 
 /// The four lighting vectors a dual-vMF sample is (`vmf terms[16]`, the
 /// constants `sample_lightprobe_texture` fills, 1-reach §3.3, §3.5):
@@ -97,26 +98,31 @@ pub fn dual_vmf_diffuse(t: &VmfTerms, n: [f32; 3], table: Option<&StoredTexels>)
     [0, 1, 2].map(|c| (lobe * t[1][c] + 0.25 * t[3][c]) / std::f32::consts::PI)
 }
 
-/// `construct_analytical_light_from_dualvmf` (X `0x827402C8`, M
-/// `0x140828CD0`; 2-reach §2.6): the key light an object draws with, the
-/// analytical light blended toward the vMF lobes' weighted mean. Returns
-/// `(t, direction, colour)`; `t` is written into `terms[11]`.
+/// `construct_analytical_light_from_dualvmf` (X `0x827402C8`; MCC
+/// haloreach.dll `sub_18027F8B8`, its one caller `sub_180291FF8`;
+/// `ida_q_reach.md` §1; 2-reach §2.6): the key light an object draws with,
+/// the analytical light blended toward the vMF lobes' weighted mean. The
+/// lobe sums `s0`, `s1` and `s = max(1e-5, s0 + s1)`; the weights divided
+/// once (`s0/s`, `s1/s`), then the lobes times them; the carried light `a =
+/// (c0 + c1 + c2) · m`; the share `k = m`, or `a / (s + a)` when `s + a >
+/// 1e-4` and that is not above `m`; the lobes' direction and the blended
+/// direction each through the game's normaliser
+/// ([`unit_unless_under_1e_4`]); the colour `lobes · (1 − k) + k · c`.
+/// Returns `(k, direction, colour)`; `k` is written into `terms[11]`.
 pub fn construct_analytical_light_from_dualvmf(t: &VmfTerms, light_direction: [f32; 3], light_colour: [f32; 3]) -> (f32, [f32; 3], [f32; 3]) {
-    let m = t[0][3];
-    let s0 = t[1][0] + t[1][1] + t[1][2];
-    let s1 = t[3][0] + t[3][1] + t[3][2];
-    let s = (s0 + s1).max(1e-5);
-    let a = (light_colour[0] + light_colour[1] + light_colour[2]) * m;
-    let k = if s + a <= 1e-4 { m } else { (a / (s + a)).min(m) };
-    let normalize = |v: [f32; 3]| {
-        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if l > 0.0 { v.map(|c| c / l) } else { v }
-    };
-    let vmf_dir = normalize([0, 1, 2].map(|c| t[0][c] * s0 / s + t[2][c] * s1 / s));
-    let vmf_colour = [0, 1, 2].map(|c| t[1][c] * s0 / s + t[3][c] * s1 / s);
-    let dir = normalize([0, 1, 2].map(|c| vmf_dir[c] * (1.0 - k) + light_direction[c] * k));
-    let colour = [0, 1, 2].map(|c| vmf_colour[c] * (1.0 - k) + light_colour[c] * k);
-    (k, dir, colour)
+    let mask = t[0][3];
+    let [first, second] = [t[1], t[3]].map(|lobe| lobe[0] + lobe[1] + lobe[2]);
+    let total = (first + second).max(0.00001);
+    let (first, second) = (first / total, second / total);
+    let carried = (light_colour[0] + light_colour[1] + light_colour[2]) * mask;
+    let mut share = mask;
+    if total + carried > 0.0001 && carried / (total + carried) <= mask {
+        share = carried / (total + carried);
+    }
+    let lobes = unit_unless_under_1e_4(std::array::from_fn(|axis| t[0][axis] * first + t[2][axis] * second));
+    let direction = unit_unless_under_1e_4(std::array::from_fn(|axis| light_direction[axis] * share + lobes[axis] * (1.0 - share)));
+    let colour = std::array::from_fn(|channel| (t[1][channel] * first + t[3][channel] * second) * (1.0 - share) + light_colour[channel] * share);
+    (share, direction, colour)
 }
 
 // ---------------------------------------------------------------- per vertex
@@ -464,6 +470,22 @@ mod tests {
         // Exponent 1 dims by e^-6.238.
         let dim = decode_dual_vmf_texel([1.0, 0.0, 0.0, 0.75], [[0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 0.5], [0.2, 0.2, 0.2, 0.5]], 2.0);
         assert!(dim[1][0] < 0.002);
+    }
+
+    /// The game's normaliser (`sub_18001FCFC`, `ida_q_reach.md` §1): a
+    /// direction shorter than 1e-4 is kept as it is, where the old public
+    /// copy divided anything above 0; a longer one is multiplied by the
+    /// reciprocal of its length.
+    #[test]
+    fn the_key_lights_direction_keeps_a_short_vector() {
+        let short = [0.0, 0.0, 0.00005];
+        assert_eq!(unit_unless_under_1e_4(short), short);
+        let long = [3.0, 0.0, 4.0];
+        assert_eq!(unit_unless_under_1e_4(long), [3.0 * (1.0 / 5.0f32), 0.0, 4.0 * (1.0 / 5.0f32)]);
+        // A dark vMF and no light: both directions stay as they sum, tiny.
+        let faint: VmfTerms = [[0.0, 0.0, 0.00005, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4]];
+        let (_, dir, _) = construct_analytical_light_from_dualvmf(&faint, [1.0, 0.0, 0.0], [0.0; 3]);
+        assert_eq!(dir, [0.0, 0.0, 0.00005]);
     }
 
     #[test]

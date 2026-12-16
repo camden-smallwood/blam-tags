@@ -60,6 +60,19 @@ pub fn unit_unless_under_micro(a: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// Reach's normaliser (haloreach.dll `sub_18001FCFC`, Reach Sapien
+/// `0x140093E80`; `ida_q_reach.md` §1): `len = sqrt((x² + y²) + z²)`; as it
+/// is when `|len| < 1e-4`, else times `1 / len`. Unlike
+/// [`unit_by_reciprocal`], a NaN length multiplies.
+pub fn unit_unless_under_1e_4(a: [f32; 3]) -> [f32; 3] {
+    let length = length(a);
+    if length.abs() < 1e-4 {
+        return a;
+    }
+    let inverse = 1.0 / length;
+    a.map(|axis| axis * inverse)
+}
+
 /// Times the reciprocal of its length from 1e-4 on, or as it is below.
 pub fn unit_by_reciprocal(a: [f32; 3]) -> [f32; 3] {
     let length = length(a);

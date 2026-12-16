@@ -349,38 +349,9 @@ pub struct ReachObjectMountain {
     pub weather: f32,
 }
 
+#[cfg(test)]
 fn sum(color: [f32; 3]) -> f32 {
     color[0] + color[1] + color[2]
-}
-
-/// `s_lightmap_sample::construct_analytical_light_from_dualvmf` (MCC
-/// 0x140828CD0, the 360's 0x827402C8): the light moved toward the vMF's
-/// lobes by how little of the light it carries, and that share.
-fn analytical_light_from_dual_vmf(
-    vmf: &[[f32; 4]; 4],
-    direction: [f32; 3],
-    color: [f32; 3],
-) -> ([f32; 3], [f32; 3], f32) {
-    let mask = vmf[0][3];
-    let [first, second] = [vmf[1], vmf[3]].map(|lobe| sum([lobe[0], lobe[1], lobe[2]]));
-    let total = (first + second).max(0.00001);
-    let (first, second) = (first / total, second / total);
-    let carried = sum(color) * mask;
-    let mut share = mask;
-    if total + carried > 0.0001 && carried / (total + carried) <= mask {
-        share = carried / (total + carried);
-    }
-    let lobes = unit_or_unchanged(std::array::from_fn(|axis| {
-        vmf[0][axis] * first + vmf[2][axis] * second
-    }));
-    let toward = unit_or_unchanged(std::array::from_fn(|axis| {
-        direction[axis] * share + lobes[axis] * (1.0 - share)
-    }));
-    let color = std::array::from_fn(|channel| {
-        (vmf[1][channel] * first + vmf[3][channel] * second) * (1.0 - share)
-            + color[channel] * share
-    });
-    (toward, color, share)
 }
 
 /// Turn a direction about the vertical.
@@ -401,7 +372,7 @@ pub fn reach_default_object_lighting(angle: f32) -> ReachObjectLighting {
         let [x, y, z] = turned([sample[lobe][0], sample[lobe][1], sample[lobe][2]], angle);
         sample[lobe][..3].copy_from_slice(&[x, y, z]);
     }
-    let (direction, intensity, share) = analytical_light_from_dual_vmf(
+    let (share, direction, intensity) = construct_analytical_light_from_dualvmf(
         &sample,
         turned(DEFAULT_LIGHT_DIRECTION, angle),
         DEFAULT_LIGHT_COLOR,
@@ -462,7 +433,7 @@ pub fn light_heading() -> f32 {
 
 /// The light a Reach pass reads from R-E's terms and analytical light: the
 /// analytical light blended toward the vMF lobes
-/// (`construct_analytical_light_from_dualvmf`, M `0x140828CD0`), its share
+/// ([`construct_analytical_light_from_dualvmf`]), its share
 /// written in the second lobe's w (`terms[11]`) and the vMF's own mask full,
 /// as [`reach_default_object_lighting`] hands them to the pass. A
 /// light that names no analytical light blends toward black (the share is
@@ -665,11 +636,11 @@ mod tests {
     fn a_light_brighter_than_the_mask_allows_takes_only_the_mask() {
         let mut vmf = DEFAULT_DUAL_VMF;
         vmf[0][3] = 0.25;
-        let (_, _, share) =
-            analytical_light_from_dual_vmf(&vmf, DEFAULT_LIGHT_DIRECTION, DEFAULT_LIGHT_COLOR);
+        let (share, _, _) =
+            construct_analytical_light_from_dualvmf(&vmf, DEFAULT_LIGHT_DIRECTION, DEFAULT_LIGHT_COLOR);
         assert_eq!(share, 0.25);
-        let (direction, color, share) =
-            analytical_light_from_dual_vmf(&DEFAULT_DUAL_VMF, [0.0, 0.0, 1.0], [0.0; 3]);
+        let (share, direction, color) =
+            construct_analytical_light_from_dualvmf(&DEFAULT_DUAL_VMF, [0.0, 0.0, 1.0], [0.0; 3]);
         assert_eq!(share, 0.0, "no light, none of the share");
         assert!(close(
             color,
