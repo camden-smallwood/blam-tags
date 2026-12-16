@@ -56,4 +56,5 @@ pub mod chocolate_mountain_definitions_reach;
 pub mod camera_fx_settings_odst;
 pub mod camera_fx_settings_reach;
 pub mod camera_fx_settings_halo4;
+pub mod render_lights_halo4;
 pub mod render_sky_reach;
