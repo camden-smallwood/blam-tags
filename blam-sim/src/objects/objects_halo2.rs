@@ -42,7 +42,7 @@ impl<R: ObjectReader + ?Sized> ObjectLoad<'_, R> {
 /// values, which the passes' animations read by name (`Dx9Clock::values`).
 pub struct H2ObjectState {
     /// The definition's change colours and the four the object chose.
-    pub change: Option<(Arc<crate::objects::object_change_colors_halo2::Halo2ChangeColors>, [[f32; 3]; 4])>,
+    pub change: Option<(Arc<crate::objects::object_change_colors::Halo2ChangeColors>, [[f32; 3]; 4])>,
     /// The definition's functions (the object preview's evaluator).
     pub functions: Option<crate::objects::object_functions::ObjectFunctions>,
     /// Identity the evaluator keys its inputs by (none are set: at rest).
@@ -59,7 +59,7 @@ struct H2FunctionCache {
 
 impl H2ObjectState {
     pub fn new(
-        change: Option<(Arc<crate::objects::object_change_colors_halo2::Halo2ChangeColors>, [[f32; 3]; 4])>,
+        change: Option<(Arc<crate::objects::object_change_colors::Halo2ChangeColors>, [[f32; 3]; 4])>,
         functions: Option<crate::objects::object_functions::ObjectFunctions>,
         geometry_id: u64,
     ) -> Self {
@@ -95,7 +95,7 @@ impl H2ObjectState {
     pub fn change_colors(&self, values: Option<&crate::objects::object_functions::FunctionValues>) -> [[f32; 3]; 4] {
         let Some((definition, chosen)) = &self.change else { return [[1.0; 3]; 4] };
         let lookup = |name: &str| values.and_then(|v| v.get(name).copied());
-        crate::objects::object_change_colors_halo2::compute_change_colors(definition, chosen, &lookup)
+        crate::objects::object_change_colors::compute_change_colors(definition, chosen, &lookup)
     }
 }
 
@@ -109,7 +109,7 @@ mod tests {
     /// functions, no values.
     #[test]
     fn object_state_works_its_change_colors() {
-        use crate::objects::object_change_colors_halo2::{ChangeColorDefinition, ChangeColorFunction, Halo2ChangeColors};
+        use crate::objects::object_change_colors::{ChangeColorDefinition, ChangeColorFunction, Halo2ChangeColors};
         let definition = Halo2ChangeColors {
             colors: vec![ChangeColorDefinition {
                 permutations: Vec::new(),

@@ -53,7 +53,7 @@ use blam_tags::TagStruct;
 use blam_tags::math::RealEulerAngles3d;
 
 use crate::geometry::geometry_sampling::{object_struct, read_tag};
-use crate::objects::object_change_colors_halo2::rgb_colors_interpolate;
+use crate::objects::object_change_colors::rgb_colors_interpolate;
 use crate::render::render_objects_static_lighting_halo2::rotate_euler;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;

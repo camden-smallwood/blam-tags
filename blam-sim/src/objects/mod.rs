@@ -14,7 +14,6 @@ pub mod object_placement_halo2;
 pub mod objects_halo2;
 pub mod objects_halo4;
 pub mod object_definitions_reach;
-pub mod object_change_colors_halo2;
 pub mod object_attachments_halo1;
 pub mod object_attachments_halo2;
 pub mod object_rest_pose_halo2;
