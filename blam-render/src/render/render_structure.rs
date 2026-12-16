@@ -56,7 +56,7 @@ use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
 use crate::render::render_mesh::SortPlane;
 use crate::render::render_mesh::SortPoint;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_visibility::VisibleSet;
 
 use crate::render::render_debug_structure::{DebugColour, debug_frame, material_colour};

@@ -170,8 +170,8 @@ use blam_sim::math::bounds::Aabb;
 use blam_sim::math::bounds::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
-use crate::render::render_mesh::StreamStep;
-use crate::render::render_mesh::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::StreamStep;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
 use crate::render::render_mesh::layout_id_with;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
@@ -193,7 +193,7 @@ use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::StorageData;
 use crate::render::render_mesh::StreamDesc;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_stages::DrawOrder;
 use crate::render::render_stages::PassFilter;
 use crate::render::render_stages::Select;
@@ -221,7 +221,7 @@ use crate::render::render::LayerOutput;
 use crate::render::render::LayerStage;
 use crate::render::render::LayerTargets;
 use crate::render::render::MethodRef;
-use crate::render::render::attribute;
+use crate::rasterizer::rasterizer_vertex_definitions::attribute;
 use crate::render::render::missing_texture;
 use crate::render::render::pick_kind;
 use crate::render::render::push_f32s;
@@ -317,9 +317,9 @@ pub const WATER_VERTEX_BYTES: u32 = 240;
 /// `PC_WATER_TESSELLATION`, `water_fx:188-208`), every attribute float, at
 /// its semantic's fixed location.
 pub fn water_layout() -> VertexLayout {
-    use crate::render::render_mesh::VertexFormat::Float32x2;
-    use crate::render::render_mesh::VertexFormat::Float32x3;
-    use crate::render::render_mesh::VertexFormat::Float32x4;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat::Float32x2;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat::Float32x3;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat::Float32x4;
     let mut attributes = Vec::new();
     for (i, semantic) in ["POSITION0", "POSITION1", "POSITION2", "POSITION3", "POSITION4", "POSITION5", "POSITION6", "POSITION7", "TEXCOORD0"]
         .into_iter()

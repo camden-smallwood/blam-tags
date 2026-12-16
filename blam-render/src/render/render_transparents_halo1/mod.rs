@@ -74,7 +74,7 @@ use crate::render::render::ModelGpuFrame;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;
@@ -847,7 +847,7 @@ impl MaterialPasses for CeFedSprites {
         (entry == self.entry).then(|| PassRef {
             vertex: self.vertex.id(),
             fragment: Some(self.fragment.id()),
-            layout: particle_layout().id(),
+            layout: placeholder_layout().id(),
             interface: None,
             state: sprite_state(self.look),
         })
@@ -951,7 +951,7 @@ impl MaterialPasses for CeSpriteSlot {
             return None;
         }
         let (run, _) = self.feed.run(self.slot)?;
-        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: particle_layout().id(), interface: None, state: sprite_state(run.look) })
+        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: sprite_state(run.look) })
     }
 
     fn draw_textures(&self, entry: EntryName, _draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
@@ -1014,7 +1014,7 @@ pub fn add_sprite_slots(scene: &mut Scene, entry: EntryName, feed: Arc<CeSpriteF
     // Sprites go wherever the effects take them: no bounds to cull by.
     let reach = 1.0e5;
     let mesh = MeshDesc {
-        layout: particle_layout(),
+        layout: placeholder_layout(),
         vertices: Arc::from(vec![0u8; SLOT_INDICES as usize * 4]),
         indices: Arc::from(indices),
         parts,

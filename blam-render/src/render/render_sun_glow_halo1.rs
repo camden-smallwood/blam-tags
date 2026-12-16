@@ -67,7 +67,7 @@ use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
 #[cfg(test)]
 use blam_sim::render::render_view::DepthConvention;
-use crate::sky_atm::atmosphere_fog_reach::screen_quad_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use crate::sky_atm::atmosphere_fog_reach::screen_quad_mesh;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;

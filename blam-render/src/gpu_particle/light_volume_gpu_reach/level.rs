@@ -64,7 +64,7 @@ use crate::effects::effect_scenery_halo1::local_frame;
 use crate::effects::particle_emitter::ReachParticleFog;
 use crate::effects::particle_emitter::depth_terms;
 use crate::effects::particle_emitter::pack_corners;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use blam_sim::render::render_view::view_frame_of;
 use crate::gpu_particle::light_volume_gpu::LevelBeam;
 use crate::gpu_particle::light_volume_gpu::LevelPart;
@@ -428,7 +428,7 @@ pub struct ReachVolumeMaterial {
 impl MaterialPasses for ReachVolumeMaterial {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        (entry == PARTICLE_ENTRY).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: particle_layout().id(), interface: None, state: self.state.clone() })
+        (entry == PARTICLE_ENTRY).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: self.state.clone() })
     }
 
     /// The map, the depth the fade reads, the fog table.

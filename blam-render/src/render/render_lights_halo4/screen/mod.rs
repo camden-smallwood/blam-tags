@@ -84,7 +84,7 @@ use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
-use crate::render::screen_postprocess_halo2::screen_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use crate::render::views::render_player_view::BitmapSource;
 use crate::render::views::render_player_view::constant_texture;
 use crate::render_methods::render_method_submit::MemberValue;
@@ -283,7 +283,7 @@ impl H4ScreenLight {
         let (fragment, interface) = light_pixel_stage(shaders, reader, index, technique)?;
         let vertex = light_vertex_stage();
         let subtract = !light.color.iter().any(|channel| *channel > 0.0);
-        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_layout().id(), interface: Some(interface.clone()), state: light_state(subtract) };
+        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_quad_layout().id(), interface: Some(interface.clone()), state: light_state(subtract) };
         Ok(Self { light, vertex, fragment, pass, interface, exposure: Arc::new(H4Exposure::preview()), gobo: None, shadow: None, unturned: Arc::default(), fades: None, relight: None })
     }
 
@@ -298,7 +298,7 @@ impl H4ScreenLight {
             entry: "fs_stand_in".to_owned(),
         };
         let interface = Arc::new(WgpuInterface::default());
-        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_layout().id(), interface: Some(interface.clone()), state: light_state(false) };
+        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_quad_layout().id(), interface: Some(interface.clone()), state: light_state(false) };
         Self { light, vertex, fragment, pass, interface, exposure: Arc::new(H4Exposure::preview()), gobo: None, shadow: None, unturned: Arc::default(), fades: None, relight: None }
     }
 

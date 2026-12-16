@@ -26,6 +26,7 @@
 //!   it, so the division ran to infinity. [`H2aLevelGlobals`] answers
 //!   `(w, h, 0, 0)` for the view, for H2AMP only.
 
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -43,7 +44,6 @@ use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::{PassState, SamplerState, ShaderId};
 use blam_sim::math::bounds::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -176,7 +176,7 @@ impl H2aUnderwaterPass {
         // Target 12 alone, no depth, RGB written, no blend (A 0x14089DD90:
         // blend mode 0, colour write 7).
         let state = PassState { depth_write: false, cull: CullKey::NONE, write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4], ..PassState::default() };
-        let pass = PassRef { vertex, fragment: Some(fragment), layout: underwater_layout().id(), interface: Some(interface.clone()), state };
+        let pass = PassRef { vertex, fragment: Some(fragment), layout: placeholder_layout().id(), interface: Some(interface.clone()), state };
         Ok(Self { stages, pass, interface, exposure, constants: Mutex::new([0.0; 4]), copy: AtomicU32::new(0) })
     }
 
@@ -215,15 +215,10 @@ impl H2aUnderwaterPass {
     }
 }
 
-/// The placeholder vertex (one float the stage never reads).
-pub fn underwater_layout() -> VertexLayout {
-    crate::render::render_water_halo4::water_layout()
-}
-
 /// The pass's six vertices, one part.
 pub fn underwater_quad(material: MaterialId) -> MeshDesc {
     MeshDesc {
-        layout: underwater_layout(),
+        layout: placeholder_layout(),
         vertices: Arc::from(vec![0u8; 6 * 4]),
         indices: Arc::from((0..6u32).collect::<Vec<u32>>()),
         parts: vec![MeshPart { index_start: 0, index_count: 6, material, kind: PartKind::Opaque, sort: None }],

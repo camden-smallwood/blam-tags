@@ -47,6 +47,7 @@
 //! where the game fogs everything (its depth reconstructs to the far plane;
 //! ours, an infinite projection, to infinity) [deviation].
 
+use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -77,9 +78,6 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
 use blam_sim::math::bounds::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -361,13 +359,6 @@ pub fn reach_planar_fogs_load(p: &BackendTags, level: &Level, warnings: &mut Vec
     out
 }
 
-/// A planar fog vertex: its position (`s_fog_vertex`'s `POSITION`; the
-/// full screen entry makes its corners from `SV_VertexID`).
-pub fn planar_fog_layout() -> VertexLayout {
-    let location = blam_shade::hlsl::wgpu_layout::attribute_location("POSITION0").unwrap_or(0);
-    VertexLayout { stride: 12, attributes: vec![VertexAttribute { location, format: VertexFormat::Float32x3, offset: 0 }] }
-}
-
 fn vertex_bytes(points: &[[f32; 3]]) -> Arc<[u8]> {
     Arc::from(points.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
 }
@@ -383,7 +374,7 @@ pub struct PlanarFogPasses {
 
 impl PlanarFogPasses {
     pub fn new(shaders: &mut ReachShaders) -> Result<Self, String> {
-        let layout = planar_fog_layout().id();
+        let layout = position_layout().id();
         let mut stages = Vec::new();
         let mut keep = |shaders: &ReachShaders, id: ShaderId, kind: Stage| -> Result<ShaderId, String> {
             let kept = shaders.stage(id).ok_or("a planar fog stage the translator did not keep")?;
@@ -555,7 +546,7 @@ impl ReachPlanarFogs {
     pub fn build(scene: &mut Scene, shaders: &mut ReachShaders, source: &TagSource, fogs: Vec<PlanarFog>, stops: f32) -> Result<Self, String> {
         let passes = Arc::new(PlanarFogPasses::new(shaders)?);
         let stops = Arc::new(AtomicU32::new(stops.to_bits()));
-        let layout = planar_fog_layout();
+        let layout = position_layout();
         let mut instances = Vec::with_capacity(fogs.len());
         for (k, fog) in fogs.iter().enumerate() {
             let palette = fog.appearance.as_ref().filter(|a| a.enable_color_palette).and_then(|a| a.palette.clone()).map(|path| {

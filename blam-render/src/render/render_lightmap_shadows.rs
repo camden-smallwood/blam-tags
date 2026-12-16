@@ -33,6 +33,7 @@
 //! object view put on the spare node rides its identity rows, as the dx9
 //! stages leave an unweighted vertex where it is).
 
+use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
 use std::sync::Arc;
 
 use crate::render_methods::render_method_submit::Halo3ObjectValues;
@@ -212,7 +213,7 @@ pub fn patch_self_shadow_generate(stage: &str) -> Result<String, String> {
 /// caster (`vs_generate`, no fragment stage), and the apply (`vs_apply`,
 /// `fs_apply`: `shadow_apply.glsl`).
 pub fn self_shadow_source(depth: DepthConvention) -> String {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table");
+    let at = crate::rasterizer::rasterizer_vertex_definitions::location;
     let (position, indices, weights) = (at("POSITION0"), at("BLENDINDICES0"), at("BLENDWEIGHT0"));
     // As `patch_stage` follows a translated stage's `gl_Position`.
     let fixup = if depth == DepthConvention::GlFixup { "    c.z = (c.w - c.z) * 0.5;\n" } else { "" };
@@ -621,8 +622,7 @@ use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use blam_sim::math::bounds::Aabb;
 use crate::render::render_visibility::instance_sphere;
 use crate::render_methods::render_method_submit::DrawContext;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::Instance;
 use crate::render::render_instance::InstanceLighting;
@@ -637,7 +637,7 @@ use crate::render::render_mesh::PartKind;
 use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::StageView;
 #[cfg(test)]
@@ -739,11 +739,6 @@ pub fn mat4_floats(m: &Mat4) -> impl Iterator<Item = f32> + '_ {
 /// A stage of `source`'s entry `entry`.
 pub fn wgsl_stage(label: &'static str, source: &Arc<str>, entry: &str) -> ShaderStage {
     ShaderStage { label, source: StageSource::Wgsl(source.clone()), entry: entry.to_owned() }
-}
-
-/// A position-only layout (location 0, `Float32x3`).
-pub fn position_layout() -> VertexLayout {
-    VertexLayout { stride: 12, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 }] }
 }
 
 /// A closed mesh with outward faces (counter-clockwise seen from outside,
@@ -2011,7 +2006,7 @@ mod tests_shadows {
         use crate::render::render_mesh::PartKind;
         use crate::render::render_instance::PickId;
         use crate::render::render_scene::Scene;
-        use crate::render::render_mesh::VertexLayout;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
         use crate::render::render_plain::PlainMaterial;
 
         fn mesh(quads: &[([f32; 3], [[f32; 3]; 4])]) -> MeshDesc {

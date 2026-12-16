@@ -37,7 +37,7 @@ use crate::effects::particle_emitter_material::distorts;
 use crate::effects::particle_emitter_material::left_out;
 use crate::effects::particle_emitter::PARTICLE_ENTRY;
 use crate::effects::particle_emitter::pack_corners;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::effects::particle_system::ParticleSet;
 use crate::effects::particle_system::SystemQuads;
 use blam_sim::render::render_view::view_frame_of;
@@ -112,7 +112,7 @@ pub fn placeholder_mesh(capacity: u32, material: MaterialId, sort: [f32; 3], bou
         Vec::new()
     };
     MeshDesc {
-        layout: particle_layout(),
+        layout: placeholder_layout(),
         vertices: Arc::from(vec![0u8; capacity as usize * 4]),
         indices: Arc::from((0..capacity).collect::<Vec<u32>>()),
         parts,
@@ -477,7 +477,7 @@ mod tests {
         assert_eq!((mesh.parts[0].index_count, mesh.parts[0].kind, mesh.parts[0].material), (12, PartKind::Transparent, MaterialId(3)));
         assert_eq!(mesh.parts[0].sort.map(|s| s.position), Some([1.0, 2.0, 3.0]));
         assert_eq!((mesh.vertices.len(), mesh.indices.len()), (48, 12));
-        assert_eq!(mesh.layout, particle_layout());
+        assert_eq!(mesh.layout, placeholder_layout());
         assert!(placeholder_mesh(0, MaterialId(3), [0.0; 3], bounds).parts.is_empty());
     }
 

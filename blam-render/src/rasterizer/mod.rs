@@ -27,6 +27,7 @@ pub mod rasterizer_states;
 pub mod rasterizer_stipple_odst;
 pub mod rasterizer_stipple_reach;
 pub mod rasterizer_textures;
+pub mod rasterizer_vertex_definitions;
 
 pub use rasterizer::Gpu;
 pub use rasterizer_dynamic_buffer::FrameUniforms;

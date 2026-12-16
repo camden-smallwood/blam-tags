@@ -97,9 +97,8 @@ use blam_sim::render::render_view::View;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use blam_sim::math::bounds::Aabb;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::EntryName;
@@ -150,8 +149,7 @@ pub const FADE_OFFSET: f32 = 3.0;
 /// `TEXCOORD1` (zero), `COLOR0` (the baked colour), `TEXCOORD4` (a quad
 /// corner's offset) and `TEXCOORD5` (its axis).
 pub fn decorator_layout() -> VertexLayout {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table");
-    let attribute = |semantic: &str, format, offset| VertexAttribute { location: at(semantic), format, offset };
+    use crate::rasterizer::rasterizer_vertex_definitions::attribute;
     VertexLayout {
         stride: DECORATOR_STRIDE,
         attributes: vec![

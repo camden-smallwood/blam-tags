@@ -69,7 +69,7 @@ use crate::effects::effects::EffectsLayer;
 use crate::effects::effects::SetFeed;
 use crate::effects::effects::add_part;
 use crate::effects::particle_emitter::PARTICLE_ENTRY;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::effects::particle_system::ParticleSet;
 use blam_sim::render::render_view::view_frame_of;
 use blam_sim::bitmaps::bitmap_images::Image;
@@ -1130,7 +1130,7 @@ impl MaterialPasses for H4ParticleMaterial {
         (entry == PARTICLE_ENTRY).then(|| PassRef {
             vertex: self.shared.ids.0,
             fragment: Some(self.shared.ids.1),
-            layout: particle_layout().id(),
+            layout: placeholder_layout().id(),
             interface: Some(Arc::clone(&self.shared.pass.interface)),
             state: self.shared.state.clone(),
         })
@@ -1255,7 +1255,7 @@ fn probe_frames(origin: [f32; 3]) -> Vec<ViewFrame> {
 fn slot_mesh(capacity: u32, vertex_count: u32, model: bool, material: MaterialId, sort: [f32; 3], bounds: Aabb) -> MeshDesc {
     let indices = if model { model_indices(capacity, vertex_count) } else { billboard_indices(capacity) };
     MeshDesc {
-        layout: particle_layout(),
+        layout: placeholder_layout(),
         vertices: Arc::from(vec![0u8; (capacity * vertex_count) as usize * 4]),
         parts: vec![MeshPart { index_start: 0, index_count: indices.len() as u32, material, kind: PartKind::Transparent, sort: Some(SortPoint { position: sort, farther: 0.0, plane: None }) }],
         indices: Arc::from(indices),

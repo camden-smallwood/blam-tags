@@ -64,7 +64,7 @@ use crate::rasterizer::rasterizer_occlusion_queries::MAX_FLARES;
 use crate::rasterizer::rasterizer_occlusion_queries::flare_counts_wgsl;
 use crate::rasterizer::rasterizer_occlusion_queries::result_target;
 use crate::effects::particle_emitter_material::map_texture;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;
@@ -330,7 +330,7 @@ impl FlarePart {
 impl MaterialPasses for FlarePart {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        (entry == FLARES).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: particle_layout().id(), interface: None, state: self.state.clone() })
+        (entry == FLARES).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: self.state.clone() })
     }
 
     /// The map, and the resolve's results.
@@ -397,7 +397,7 @@ impl ReachObjectFlares {
             let id = MaterialId(scene.materials.len() as u32);
             scene.materials.push(MaterialEntry { passes: part.clone() });
             let mesh = MeshDesc {
-                layout: particle_layout(),
+                layout: placeholder_layout(),
                 vertices: Arc::from(vec![0u8; 6 * 4]),
                 indices: Arc::from(vec![0u32, 1, 2, 3, 4, 5]),
                 parts: vec![MeshPart { index_start: 0, index_count: 6, material: id, kind: PartKind::Transparent, sort: Some(SortPoint { position: [0.0; 3], farther: 0.0, plane: None }) }],

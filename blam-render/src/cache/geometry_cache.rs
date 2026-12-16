@@ -251,7 +251,7 @@ mod tests {
     use super::*;
     use blam_sim::math::bounds::Aabb;
     use crate::render::render_mesh::StreamDesc;
-    use crate::render::render_mesh::VertexLayout;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 
     /// Two meshes sharing one patch's vertices and indices, each with its
     /// own per-instance stream, are two keys; the same arrays and stream are

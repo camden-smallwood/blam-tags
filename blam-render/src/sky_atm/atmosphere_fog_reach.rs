@@ -26,6 +26,7 @@
 //! camera's until the level view names a cluster). Fog type 0 (no layer has thickness) fogs
 //! nothing: every vector is zero, so the extinction is 1 and the inscatter 0.
 
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -54,9 +55,6 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
 use blam_sim::math::bounds::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -88,12 +86,6 @@ pub const SCREEN_FOG_TAGS: DrawableTags = DrawableTags::SCREEN.union(DrawableTag
 /// The strip's depth: in front of everything the scene drew (reversed
 /// depth: the sky is 0), so `Less` passes wherever geometry is.
 const STRIP_DEPTH: f32 = 1e-7;
-
-/// The quad's vertex: one unused float pair (the stages make their corners
-/// from the vertex index).
-pub fn screen_quad_layout() -> VertexLayout {
-    VertexLayout { stride: 8, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32x2, offset: 0 }] }
-}
 
 /// The quad as a mesh of one part drawn by `material`: four vertices, two
 /// triangles over corners 0-1-2 and 2-1-3.

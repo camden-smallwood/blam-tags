@@ -961,7 +961,7 @@ mod tests {
     use crate::render::render_mesh::MeshDesc;
     use crate::render::render_mesh::MeshEntry;
     use crate::render::render_mesh::MeshId;
-    use crate::render::render_mesh::VertexLayout;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
     use crate::render::render_visibility::VisibleSet;
 
     fn placement(kind: ObjectType, block_index: u32, at: [f32; 3]) -> Placement {

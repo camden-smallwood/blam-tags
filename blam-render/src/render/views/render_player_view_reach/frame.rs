@@ -740,7 +740,7 @@ mod tests {
         use crate::render_methods::render_method_submit::PassRef;
         use crate::render::render_scene::Scene;
         use crate::render_methods::render_method_submit::VertexKind;
-        use crate::render::render_mesh::VertexLayout;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
         use crate::render::render_visibility::VisibleSet;
         use crate::render::render::plan_frame;
         use crate::render::render::tests::cube;

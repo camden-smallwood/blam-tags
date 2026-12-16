@@ -102,7 +102,7 @@ use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
 use blam_sim::math::real_math::cross;
-pub(crate) use crate::render::render_lightmap_shadows::position_layout;
+pub(crate) use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
 pub(crate) use crate::render::render_lightmap_shadows::CASTS as RERENDER_SHADOW_TAGS;
 
 /// The light quads' tag (drawn only by the lights stage).

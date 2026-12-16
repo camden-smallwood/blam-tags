@@ -252,7 +252,7 @@ mod tests {
     use crate::render::render_mesh::MeshDesc;
     use crate::render::render_mesh::MeshEntry;
     use crate::render::render_mesh::MeshId;
-    use crate::render::render_mesh::VertexLayout;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
     use crate::render::render_objects::FunctionSlot;
     use crate::render::render_objects::ModelId;
     use crate::render::render_objects::ObjectId;
@@ -919,7 +919,7 @@ mod tests_level {
         use blam_sim::math::bounds::Aabb;
         use crate::render::render_mesh::MeshDesc;
         use crate::render::render_mesh::MeshEntry;
-        use crate::render::render_mesh::VertexLayout;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
         MeshEntry {
             desc: MeshDesc {
                 layout: VertexLayout::plain(),
@@ -1026,7 +1026,7 @@ mod tests_level {
         use crate::render::render_mesh::MeshDesc;
         use crate::render::render_mesh::MeshEntry;
         use crate::render::render_instance::PickId;
-        use crate::render::render_mesh::VertexLayout;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
         // A box 2 under its origin: centre z −2, radius √3.
         let sunk = MeshEntry {
             desc: MeshDesc {

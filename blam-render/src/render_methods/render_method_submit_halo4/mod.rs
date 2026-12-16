@@ -63,7 +63,7 @@ use crate::render_methods::render_method_submit::{BoundTexture, Halo3LevelObject
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::{MaterialTexture, SortLayer};
-use crate::render::render_mesh::{VertexAttribute, VertexFormat, VertexLayout};
+use crate::rasterizer::rasterizer_vertex_definitions::{VertexFormat, VertexLayout, attribute};
 use crate::render::render_instance::{Instance, InstanceLighting};
 use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialPasses, PassRef, VertexKind};
 use blam_shade::hlsl::emit::Stage;
@@ -290,13 +290,6 @@ pub const H4_SKINNED_STRIDE: u32 = 96;
 /// Bytes of one [`h4_level_layout`] vertex.
 pub const H4_LEVEL_STRIDE: u32 = 72;
 
-fn location(semantic: &str) -> u32 {
-    blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table")
-}
-
-fn attribute(semantic: &str, format: VertexFormat, offset: u32) -> VertexAttribute {
-    VertexAttribute { location: location(semantic), format, offset }
-}
 
 /// The skinned vertex every Halo 4 object part is drawn from:
 /// `s_skinned_vertex` (`core_vertex_types.fxh`: `float4 position`,

@@ -229,7 +229,7 @@ pub const WATER_EDGE_BLEND: crate::render_methods::render_method_submit::EntryNa
 /// The alpha clear's entry, drawn on the screen quad right before the water.
 pub const ALPHA_CLEAR: crate::render_methods::render_method_submit::EntryName = crate::render_methods::render_method_submit::EntryName("h2 water alpha clear");
 
-/// The full-screen quad's vertex (`screen::screen_layout`: the corner in
+/// The full-screen quad's vertex (`screen::screen_quad_layout`: the corner in
 /// {0,1}² at location 0, `POSITION0`), through the translated link.
 const ALPHA_CLEAR_VERTEX: &str = "#version 410 core\nuniform vec4 c[208];\nin vec4 a_POSITION0;\nvoid main() {\n    gl_Position = vec4(a_POSITION0.xy * 2.0 - 1.0, 0.0, 1.0);\n}\n";
 
@@ -262,7 +262,7 @@ impl crate::render_methods::render_method_submit::MaterialPasses for H2WaterAlph
         (entry == ALPHA_CLEAR).then(|| crate::render_methods::render_method_submit::PassRef {
             vertex: self.stages.vertex.id(),
             fragment: Some(self.stages.fragment.id()),
-            layout: crate::render::screen_postprocess_halo2::screen_layout().id(),
+            layout: crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout().id(),
             interface: Some(self.stages.interface.clone()),
             state: Self::state(),
         })

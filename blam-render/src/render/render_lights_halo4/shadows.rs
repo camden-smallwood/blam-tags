@@ -95,8 +95,8 @@ use blam_sim::math::bounds::Plane;
 use blam_sim::math::bounds::SphereTest;
 use blam_sim::math::bounds::sphere_test;
 use crate::render::render_visibility::instance_sphere;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -552,7 +552,7 @@ mod tests {
     fn the_layer_mirrors_what_the_lights_reach() {
         use crate::render::render_instance::PickId;
         use blam_sim::math::bounds::Aabb;
-        use crate::render::render_mesh::VertexAttribute;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
         let layout = VertexLayout { stride: 16, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32x4, offset: 0 }] };
         let mut scene = Scene::default();
         let part = MeshPart { index_start: 0, index_count: 3, material: MaterialId(0), kind: PartKind::Opaque, sort: None };

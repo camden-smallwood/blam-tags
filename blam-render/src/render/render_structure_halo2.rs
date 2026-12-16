@@ -104,9 +104,8 @@ use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_textures::TextureKind;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render_methods::render_method_submit::MaterialPasses;
@@ -144,8 +143,7 @@ pub const DEFAULT_LIGHTMAP: &str = "rasterizer\\default_2d";
 
 /// The level's vertex (see the module doc).
 pub fn h2_level_layout() -> VertexLayout {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table");
-    let attribute = |semantic: &str, format, offset| VertexAttribute { location: at(semantic), format, offset };
+    use crate::rasterizer::rasterizer_vertex_definitions::attribute;
     VertexLayout {
         stride: H2_LEVEL_STRIDE,
         attributes: vec![

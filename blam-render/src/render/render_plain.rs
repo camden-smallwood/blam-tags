@@ -34,7 +34,7 @@ use crate::rasterizer::SamplerState;
 use crate::rasterizer::ShaderId;
 use crate::rasterizer::TextureKind;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render_methods::render_method_submit::MaterialPasses;

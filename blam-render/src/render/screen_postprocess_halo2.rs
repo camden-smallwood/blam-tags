@@ -56,6 +56,7 @@
 //! the GL preview shows how far apart the two are; the game's is the one
 //! ported, as the level's bloom.]`
 
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use blam_tags::bitmap::SubresourceOrder;
@@ -74,9 +75,6 @@ use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_textures::TextureKind;
 use blam_sim::math::bounds::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -262,11 +260,6 @@ fn vs_h2_screen(v: VsIn) -> VsOut {{
     ShaderStage { label: "halo 2 screen vertex", source: StageSource::Wgsl(Arc::from(source)), entry: "vs_h2_screen".to_owned() }
 }
 
-/// The screen quad's vertex: the corner, two floats at location 0.
-pub fn screen_layout() -> VertexLayout {
-    VertexLayout { stride: 8, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32x2, offset: 0 }] }
-}
-
 /// The four corners as two triangles, one part per material in
 /// `materials` (each its own pass, drawn by its own stage).
 pub fn screen_quad(materials: &[MaterialId]) -> MeshDesc {
@@ -277,7 +270,7 @@ pub fn screen_quad(materials: &[MaterialId]) -> MeshDesc {
         .map(|material| MeshPart { index_start: 0, index_count: 6, material: *material, kind: PartKind::Opaque, sort: None })
         .collect();
     MeshDesc {
-        layout: screen_layout(),
+        layout: screen_quad_layout(),
         vertices: Arc::from(vertices),
         indices: Arc::from([0u32, 1, 2, 2, 1, 3].as_slice()),
         parts,
@@ -391,7 +384,7 @@ impl H2ScreenMaterial {
         let pass_ref = PassRef {
             vertex: stage.vertex.id(),
             fragment: Some(stage.fragment.id()),
-            layout: screen_layout().id(),
+            layout: screen_quad_layout().id(),
             interface: Some(stage.interface.clone()),
             state,
         };
@@ -559,7 +552,7 @@ pub const ALPHA_CLEAR: EntryName = EntryName("h2 object alpha clear");
 /// Alpha to 1 after a masked gel light.
 pub const ALPHA_FILL: EntryName = EntryName("h2 object alpha fill");
 
-/// The screen quad's vertex (`screen::screen_layout`: the corner in {0,1}²
+/// The screen quad's vertex (`screen::screen_quad_layout`: the corner in {0,1}²
 /// at location 0), through the translated link, as the water's alpha clear.
 const FILL_VERTEX: &str = "#version 410 core\nuniform vec4 c[208];\nin vec4 a_POSITION0;\nvoid main() {\n    gl_Position = vec4(a_POSITION0.xy * 2.0 - 1.0, 0.0, 1.0);\n}\n";
 
@@ -599,7 +592,7 @@ impl MaterialPasses for H2AlphaFill {
         (entry == self.entry).then(|| PassRef {
             vertex: self.stages.vertex.id(),
             fragment: Some(self.stages.fragment.id()),
-            layout: screen_layout().id(),
+            layout: screen_quad_layout().id(),
             interface: Some(self.stages.interface.clone()),
             state: Self::state(),
         })

@@ -121,9 +121,8 @@ use blam_sim::math::bounds::Aabb;
 use blam_sim::math::bounds::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -155,7 +154,6 @@ use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
 use crate::render::render_stages::FrameDesc;
 use crate::render::render_stages::StageDesc;
-use blam_shade::hlsl::wgpu_layout::attribute_location;
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, UniformBlock, WgpuInterface};
 use blam_tags::bitmap::SamplerKind;
 use blam_shade::translate::Target;
@@ -232,8 +230,7 @@ pub const STRUCTURE_STRIDE: u32 = 76;
 /// lightmap texcoord (`TEXCOORD1`) (stream 1), at the fixed locations the
 /// translated stages read them by semantic.
 pub fn structure_layout() -> VertexLayout {
-    let at = |semantic: &str| attribute_location(semantic).expect("a semantic of the fixed table");
-    let attribute = |semantic: &str, format, offset| VertexAttribute { location: at(semantic), format, offset };
+    use crate::rasterizer::rasterizer_vertex_definitions::attribute;
     VertexLayout {
         stride: STRUCTURE_STRIDE,
         attributes: vec![

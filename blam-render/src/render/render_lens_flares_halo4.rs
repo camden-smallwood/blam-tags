@@ -104,7 +104,7 @@ use crate::render::lighting_interface_halo4::h4_frame_values;
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderCache, ShaderStage, StageSource};
 use blam_sim::render::render_view::View;
 use crate::rasterizer::rasterizer_occlusion_queries::{FlarePatch, FlareResolvePass, MAX_FLARES, flare_counts_wgsl};
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render_methods::render_method_submit::gen3_texture;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
@@ -605,7 +605,7 @@ impl H4ObjectFlares {
     pub fn attach(frame: &ModelGpuFrame, scene: &mut Scene, result: TargetRef, notes: &mut Vec<String>) -> Option<Self> {
         let mut flares = Self { materials: Vec::new(), instances: Vec::new(), resolve: Arc::new(FlareResolvePass::new(result, TargetRef::Depth)), result, notes: Vec::new() };
         let (vertex, fragment) = flare_stages();
-        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: particle_layout().id(), interface: Some(Arc::new(flare_interface())), state: flare_state() };
+        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: placeholder_layout().id(), interface: Some(Arc::new(flare_interface())), state: flare_state() };
         let shared = Arc::new(FlarePass { vertex, fragment, pass });
         let results = MaterialTexture::frame(result, SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Point, anisotropy: 1, border: None, lod: [None; 2] });
         let mut rows: HashMap<u8, StorageData> = HashMap::new();
@@ -633,7 +633,7 @@ impl H4ObjectFlares {
                 let material = MaterialId(scene.materials.len() as u32 - 1);
                 let list: Vec<u32> = (0..QUAD_VERTICES).collect();
                 let mesh = MeshDesc {
-                    layout: particle_layout(),
+                    layout: placeholder_layout(),
                     vertices: Arc::from(vec![0u8; QUAD_VERTICES as usize * 4]),
                     parts: vec![MeshPart { index_start: 0, index_count: QUAD_VERTICES, material, kind: PartKind::Transparent, sort: Some(SortPoint { position: [0.0; 3], farther: 0.0, plane: None }) }],
                     indices: Arc::from(list),

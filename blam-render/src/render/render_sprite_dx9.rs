@@ -59,7 +59,7 @@ use blam_sim::render::render_blend::Gen3Blend;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render_methods::render_method_submit::pass_state;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
@@ -539,7 +539,7 @@ impl MaterialPasses for QuadSlot {
             return None;
         }
         let run = self.feed.run(self.slot)?;
-        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: particle_layout().id(), interface: None, state: quad_state(run.look) })
+        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: quad_state(run.look) })
     }
 
     /// The run's map, and the depth the flares' shares are counted against.
@@ -600,7 +600,7 @@ pub fn add_quad_slots(scene: &mut Scene, entry: EntryName, label: &'static str) 
     // cull by.
     let reach = 1.0e5;
     let mesh = MeshDesc {
-        layout: particle_layout(),
+        layout: placeholder_layout(),
         vertices: Arc::from(vec![0u8; SLOT_INDICES as usize * 4]),
         indices: Arc::from(indices),
         parts,

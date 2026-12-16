@@ -496,8 +496,8 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
 use blam_sim::math::bounds::Aabb;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
@@ -515,7 +515,7 @@ use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_stages::ClearValues;
 use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::TargetRef;
@@ -1247,7 +1247,7 @@ use crate::rasterizer::rasterizer_occlusion_queries::MAX_FLARES as MAX_FLARE_QUE
 use crate::rasterizer::rasterizer_occlusion_queries::flare_counts_wgsl;
 use crate::rasterizer::rasterizer_occlusion_queries::result_target;
 use crate::effects::particle_emitter_material::map_texture;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render::render_sprite_dx9::QuadLook;
 use crate::render::render_sprite_dx9::flare_corners;
 use crate::render::render_sprite_dx9::quad_state;
@@ -1584,7 +1584,7 @@ impl MaterialPasses for Halo3FlareMaterial {
             return None;
         }
         self.feed.storage(self.index)?;
-        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: particle_layout().id(), interface: None, state: self.state.clone() })
+        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: self.state.clone() })
     }
 
     /// Its map, and the resolve's result target.
@@ -1653,7 +1653,7 @@ impl Halo3ObjectFlares {
         }
         let reach = 1.0e5;
         scene.meshes.push(MeshEntry {
-            desc: MeshDesc { layout: particle_layout(), vertices: Arc::from(vec![0u8; 6 * 4]), indices: Arc::from(indices), parts, streams: Vec::new(), bounds: Aabb { min: [-reach; 3], max: [reach; 3] } },
+            desc: MeshDesc { layout: placeholder_layout(), vertices: Arc::from(vec![0u8; 6 * 4]), indices: Arc::from(indices), parts, streams: Vec::new(), bounds: Aabb { min: [-reach; 3], max: [reach; 3] } },
         });
         scene.instances.push(Instance {
             mesh: MeshId(scene.meshes.len() as u32 - 1),

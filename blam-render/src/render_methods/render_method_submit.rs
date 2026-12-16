@@ -533,14 +533,14 @@ use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::rasterizer::rasterizer_textures::TextureKind;
 
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_mesh::StreamKind;
 use crate::render::render_mesh::layout_id_with;
 use crate::render::render_instance::InstanceLighting;
 use crate::render::render_mesh::StreamDesc;
-use crate::render::render_mesh::StreamStep;
+use crate::rasterizer::rasterizer_vertex_definitions::StreamStep;
 use crate::render::render::HEADER_BYTES;
 use blam_shade::hlsl::emit::Stage;
 use blam_shade::interface::{TextureBinding, TextureKind as InterfaceTextureKind, UniformBlock, UniformMember, ValueType};
@@ -680,7 +680,7 @@ impl Halo3MaterialExtras {
 /// TEXCOORD3` of `static_per_vertex_color_vs` (Halo 3 `entry_points.fx`),
 /// three floats a vertex.
 pub fn vertex_color_stream_layout() -> VertexLayout {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table");
+    let at = crate::rasterizer::rasterizer_vertex_definitions::location;
     VertexLayout { stride: VERTEX_COLOR_STRIDE, attributes: vec![VertexAttribute { location: at("TEXCOORD3"), format: VertexFormat::Float32x3, offset: 0 }] }
 }
 
@@ -707,7 +707,7 @@ pub fn vertex_color_layout_id() -> VertexLayoutId {
 /// bytes in), the GL preview's `PRT_ATTRIBUTES` at the wgpu back end's
 /// fixed locations.
 pub fn prt_stream_layout() -> VertexLayout {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table");
+    let at = crate::rasterizer::rasterizer_vertex_definitions::location;
     VertexLayout {
         stride: PRT_STRIDE,
         attributes: vec![
@@ -828,8 +828,7 @@ pub fn screen_y_derivatives_as_dx11(text: &str) -> String {
 /// unless `DX_VERSION == 11`, and the translated stages read it as `vec4`
 /// (round 1's gate: every pass refused a `uint4` stream). 88 bytes.
 pub fn skinned_layout() -> VertexLayout {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).expect("a semantic of the fixed table");
-    let attribute = |semantic: &str, format, offset| VertexAttribute { location: at(semantic), format, offset };
+    use crate::rasterizer::rasterizer_vertex_definitions::attribute;
     VertexLayout {
         stride: SKINNED_STRIDE,
         attributes: vec![

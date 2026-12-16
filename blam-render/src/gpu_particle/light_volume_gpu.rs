@@ -556,7 +556,7 @@ use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::effects::particle_emitter::PARTICLE_ENTRY;
 use crate::effects::particle_emitter_material::map_texture;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render::render_sprite_dx9::QUADS_PER_SLOT;
 use crate::render::render_sprite_dx9::QuadLook;
 use crate::render::render_sprite_dx9::QuadSprite;
@@ -647,7 +647,7 @@ impl MaterialPasses for Halo3VolumeMaterial {
             return None;
         }
         self.feed.records(self.index)?;
-        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: particle_layout().id(), interface: None, state: self.state.clone() })
+        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: self.state.clone() })
     }
 
     /// Its map, and the depth (the shared quad program binds it for the

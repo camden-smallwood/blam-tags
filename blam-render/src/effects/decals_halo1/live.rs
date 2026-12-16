@@ -30,7 +30,7 @@ use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::effects::effects::placeholder_mesh;
 use crate::effects::effect_scenery_halo1::CeScenerySet;
-use crate::effects::particle_emitter::particle_layout;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::rasterizer::Filter;
 use crate::rasterizer::SamplerState;
 use crate::rasterizer::ShaderId;
@@ -364,7 +364,7 @@ impl MaterialPasses for CeLiveDecalBatch {
         (entry == self.entry).then(|| PassRef {
             vertex: self.vertex.id(),
             fragment: Some(self.fragment.id()),
-            layout: particle_layout().id(),
+            layout: placeholder_layout().id(),
             interface: None,
             state: decal_state(self.blend_function),
         })

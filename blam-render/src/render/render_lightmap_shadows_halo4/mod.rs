@@ -69,6 +69,8 @@
 //!    darken, darken)` kept as the least of G and B in the mask (the GL
 //!    preview's `shadow_apply.frag`, min-blended).
 
+use crate::render::render_lightmap_shadows::wgsl_stage;
+use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -80,7 +82,6 @@ use crate::render_methods::render_method_submit::NORMAL_TARGET;
 use crate::render::views::render_player_view_halo4::SHADOW_MASK_TARGET;
 use crate::render_methods::render_method_submit_halo4::normal_axis;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::{MAT4_IDENTITY, Mat4};
 use crate::render_methods::render_method_submit::camera_matrices;
@@ -106,9 +107,6 @@ use blam_sim::math::bounds::sphere_test;
 use crate::render::render_picking::Picked;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render::render_mesh::VertexAttribute;
-use crate::render::render_mesh::VertexFormat;
-use crate::render::render_mesh::VertexLayout;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -513,15 +511,6 @@ fn side_texels() -> i32 {{
 ",
         side = SHADOW_SIDE as i32
     )
-}
-
-fn wgsl_stage(label: &'static str, source: &Arc<str>, entry: &str) -> ShaderStage {
-    ShaderStage { label, source: StageSource::Wgsl(source.clone()), entry: entry.to_owned() }
-}
-
-/// A position-only layout (location 0, `Float32x3`).
-fn position_layout() -> VertexLayout {
-    VertexLayout { stride: 12, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 }] }
 }
 
 /// The box-local unit cube (−1..1), faces outward, one part.
