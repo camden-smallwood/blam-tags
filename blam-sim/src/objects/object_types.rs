@@ -38,32 +38,32 @@ pub struct ObjectTypeDefinition {
     pub group_tag: [u8; 4],
 }
 
-const fn entry(object_type: ObjectType, group_name: &'static str, group_tag: &[u8; 4]) -> ObjectTypeDefinition {
-    ObjectTypeDefinition { object_type, group_name, group_tag: *group_tag }
+const fn entry(object_type: ObjectType, group_name: &'static str, group_tag: [u8; 4]) -> ObjectTypeDefinition {
+    ObjectTypeDefinition { object_type, group_name, group_tag }
 }
 
 use ObjectType::*;
 
-const BIPED: ObjectTypeDefinition = entry(Biped, "biped", b"bipd");
-const VEHICLE: ObjectTypeDefinition = entry(Vehicle, "vehicle", b"vehi");
-const WEAPON: ObjectTypeDefinition = entry(Weapon, "weapon", b"weap");
-const EQUIPMENT: ObjectTypeDefinition = entry(Equipment, "equipment", b"eqip");
-const GARBAGE: ObjectTypeDefinition = entry(Garbage, "garbage", b"garb");
-const PROJECTILE: ObjectTypeDefinition = entry(Projectile, "projectile", b"proj");
-const SCENERY: ObjectTypeDefinition = entry(Scenery, "scenery", b"scen");
-const MACHINE: ObjectTypeDefinition = entry(Machine, "device_machine", b"mach");
-const CONTROL: ObjectTypeDefinition = entry(Control, "device_control", b"ctrl");
-const LIGHT_FIXTURE: ObjectTypeDefinition = entry(LightFixture, "device_light_fixture", b"lifi");
-const PLACEHOLDER: ObjectTypeDefinition = entry(Placeholder, "placeholder", b"plac");
-const SOUND_SCENERY: ObjectTypeDefinition = entry(SoundScenery, "sound_scenery", b"ssce");
-const CRATE: ObjectTypeDefinition = entry(Crate, "crate", b"bloc");
-const CREATURE: ObjectTypeDefinition = entry(Creature, "creature", b"crea");
-const TERMINAL: ObjectTypeDefinition = entry(Terminal, "device_terminal", b"term");
-const GIANT: ObjectTypeDefinition = entry(Giant, "giant", b"gint");
-const EFFECT_SCENERY: ObjectTypeDefinition = entry(EffectScenery, "effect_scenery", b"efsc");
-const ARG_DEVICE: ObjectTypeDefinition = entry(ArgDevice, "device_arg_device", b"argd");
-const DISPENSER: ObjectTypeDefinition = entry(Dispenser, "device_dispenser", b"dspn");
-const SPAWNER: ObjectTypeDefinition = entry(Spawner, "spawner", b"spnr");
+const BIPED: ObjectTypeDefinition = entry(Biped, "biped", *b"bipd");
+const VEHICLE: ObjectTypeDefinition = entry(Vehicle, "vehicle", *b"vehi");
+const WEAPON: ObjectTypeDefinition = entry(Weapon, "weapon", *b"weap");
+const EQUIPMENT: ObjectTypeDefinition = entry(Equipment, "equipment", *b"eqip");
+const GARBAGE: ObjectTypeDefinition = entry(Garbage, "garbage", *b"garb");
+const PROJECTILE: ObjectTypeDefinition = entry(Projectile, "projectile", *b"proj");
+const SCENERY: ObjectTypeDefinition = entry(Scenery, "scenery", *b"scen");
+const MACHINE: ObjectTypeDefinition = entry(Machine, "device_machine", *b"mach");
+const CONTROL: ObjectTypeDefinition = entry(Control, "device_control", *b"ctrl");
+const LIGHT_FIXTURE: ObjectTypeDefinition = entry(LightFixture, "device_light_fixture", *b"lifi");
+const PLACEHOLDER: ObjectTypeDefinition = entry(Placeholder, "placeholder", *b"plac");
+const SOUND_SCENERY: ObjectTypeDefinition = entry(SoundScenery, "sound_scenery", *b"ssce");
+const CRATE: ObjectTypeDefinition = entry(Crate, "crate", *b"bloc");
+const CREATURE: ObjectTypeDefinition = entry(Creature, "creature", *b"crea");
+const TERMINAL: ObjectTypeDefinition = entry(Terminal, "device_terminal", *b"term");
+const GIANT: ObjectTypeDefinition = entry(Giant, "giant", *b"gint");
+const EFFECT_SCENERY: ObjectTypeDefinition = entry(EffectScenery, "effect_scenery", *b"efsc");
+const ARG_DEVICE: ObjectTypeDefinition = entry(ArgDevice, "device_arg_device", *b"argd");
+const DISPENSER: ObjectTypeDefinition = entry(Dispenser, "device_dispenser", *b"dspn");
+const SPAWNER: ObjectTypeDefinition = entry(Spawner, "spawner", *b"spnr");
 
 const HALO1: &[ObjectTypeDefinition] = &[BIPED, VEHICLE, WEAPON, EQUIPMENT, GARBAGE, PROJECTILE, SCENERY, MACHINE, CONTROL, LIGHT_FIXTURE, PLACEHOLDER, SOUND_SCENERY];
 const HALO2: &[ObjectTypeDefinition] = &[BIPED, VEHICLE, WEAPON, EQUIPMENT, GARBAGE, PROJECTILE, SCENERY, MACHINE, CONTROL, LIGHT_FIXTURE, SOUND_SCENERY, CRATE, CREATURE];

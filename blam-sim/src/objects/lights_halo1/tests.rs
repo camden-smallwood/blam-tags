@@ -372,7 +372,7 @@ fn a_reflection_takes_the_lights_colour_only_when_its_tint_is_zero() {
     bounded.upper = [0.5, 0.5, 0.5, 1.0];
     let drawn = sprites(&light(vec![bounded.clone()]), 1.0);
     assert_eq!((drawn[0].color, drawn[0].tint), ([1.0, 0.5, 0.0], Some([1.0, CE_FLARE_TINT_POWER])));
-    let mut tinted = bounded.clone();
+    let mut tinted = bounded;
     tinted.tint = [0.2, 0.4, 0.6, 0.3];
     let drawn = sprites(&light(vec![tinted.clone()]), 1.0);
     assert_eq!((drawn[0].color, drawn[0].tint), ([0.2, 0.4, 0.6], Some([0.3, CE_FLARE_TINT_POWER])));
