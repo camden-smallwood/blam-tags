@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use blam_tags::bitmap::SubresourceOrder;
 
-use crate::rasterizer::rasterizer_shader_definitions_halo1::LinkedStages;
+use crate::rasterizer::rasterizer_shader_definitions_halo1::Halo1LinkedStages;
 use crate::rasterizer::rasterizer_shader_definitions_halo1::PIXEL_VARYINGS;
-use crate::rasterizer::rasterizer_shader_definitions_halo1::link;
+use crate::rasterizer::rasterizer_shader_definitions_halo1::link_halo1;
 use crate::rasterizer::rasterizer_shader_definitions_halo1::object_vertex_stage;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::objects::object_functions::object_functions_halo1::CeObjectFunctionState;
@@ -745,7 +745,7 @@ impl CePassMaterial {
         let fog_registers = fog_registers(&draw.fragment);
         let vertex_fog = takes_vertex_fog(draw.stage);
         let (pixel, pixel_interface) = wgpu_pixel_stage(&draw.fragment, &PIXEL_VARYINGS)?;
-        let LinkedStages { vertex, pixel, block, interface } = link(&vertex, &pixel, &pixel_interface)?;
+        let Halo1LinkedStages { vertex, pixel, block, interface } = link_halo1(&vertex, &pixel, &pixel_interface)?;
         let textures: Vec<MaterialTexture> = interface
             .textures
             .iter()

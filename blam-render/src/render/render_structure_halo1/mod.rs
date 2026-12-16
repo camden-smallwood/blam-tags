@@ -81,9 +81,9 @@ use crate::render_methods::render_method_submit_halo1::plain_fallback::CePlainFa
 use crate::render_methods::render_method_submit_halo1::plain_fallback::DRAWN_PLAINLY;
 use crate::render_methods::render_method_submit_halo1::plain_fallback::SHADER_GROUPS;
 use crate::render_methods::render_method_submit_halo1::plain_fallback::fallback_map;
-use crate::rasterizer::rasterizer_shader_definitions_halo1::LinkedStages;
+use crate::rasterizer::rasterizer_shader_definitions_halo1::Halo1LinkedStages;
 use crate::rasterizer::rasterizer_shader_definitions_halo1::kit_vertex_stage;
-use crate::rasterizer::rasterizer_shader_definitions_halo1::link;
+use crate::rasterizer::rasterizer_shader_definitions_halo1::link_halo1;
 use crate::rasterizer::rasterizer_shader_definitions_halo1::read_source;
 use blam_sim::tag_files::tag_options_halo1::CeOption;
 use blam_sim::tag_files::tag_options_halo1::PeriodicFunction;
@@ -365,8 +365,8 @@ impl CeStructureShaders {
             None if writes => shader.entry_writing("pixel_main(i, fx_out)"),
             None => shader.entry("pixel_main(i)"),
         };
-        let LinkedStages { vertex: vertex_text, pixel: pixel_text, block, interface } =
-            link(&vertex_text, &entry, &interface).map_err(|why| format!("{vertex} + {pixel}: {why}"))?;
+        let Halo1LinkedStages { vertex: vertex_text, pixel: pixel_text, block, interface } =
+            link_halo1(&vertex_text, &entry, &interface).map_err(|why| format!("{vertex} + {pixel}: {why}"))?;
         Ok(Arc::new(CeLinkedPass {
             vertex: ShaderStage { label: "ce structure vertex", source: StageSource::Glsl { source: Arc::from(vertex_text), fragment: false }, entry: "main".to_owned() },
             pixel: ShaderStage { label: "ce structure pixel", source: StageSource::Glsl { source: Arc::from(pixel_text), fragment: true }, entry: "main".to_owned() },

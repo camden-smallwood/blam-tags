@@ -317,7 +317,7 @@ fn varyings(text: &str, direction: &str) -> Vec<(u32, String)> {
 /// Two stages of one pass, agreeing on their block, and what they bind and
 /// pass.
 #[derive(Debug, Clone)]
-pub struct LinkedStages {
+pub struct Halo1LinkedStages {
     pub vertex: String,
     pub pixel: String,
     pub block: UniformBlock,
@@ -329,7 +329,7 @@ pub struct LinkedStages {
 /// blocks declared in both (the pixel stage's members first), and the
 /// pixel stage's inputs checked against what the vertex stage writes.
 /// `textures` is the pixel stage's interface (its textures and samplers).
-pub fn link(vertex: &str, pixel: &str, textures: &WgpuInterface) -> Result<LinkedStages, String> {
+pub fn link_halo1(vertex: &str, pixel: &str, textures: &WgpuInterface) -> Result<Halo1LinkedStages, String> {
     let pixel = strip_unread_inputs(pixel);
     let written = varyings(vertex, "out");
     let mut read = Vec::new();
@@ -380,7 +380,7 @@ pub fn link(vertex: &str, pixel: &str, textures: &WgpuInterface) -> Result<Linke
             })
             .collect(),
     };
-    Ok(LinkedStages {
+    Ok(Halo1LinkedStages {
         vertex: with_block(vertex, &vertex_block, &declaration)?,
         pixel: with_block(&pixel, &pixel_block, &declaration)?,
         block,
@@ -571,7 +571,7 @@ void main() {
     /// declared in both; the unread input goes; offsets follow std140.
     #[test]
     fn linked_stages_declare_one_block() {
-        let linked = link(VERTEX, PIXEL, &WgpuInterface::default()).unwrap();
+        let linked = link_halo1(VERTEX, PIXEL, &WgpuInterface::default()).unwrap();
         assert!(!linked.pixel.contains("v_tc4"), "{}", linked.pixel);
         let names: Vec<_> = linked.block.members.iter().map(|m| (m.name.as_str(), m.offset)).collect();
         assert_eq!(names, [("ce_registers", 0), ("c0", 512), ("c", 528)]);
@@ -589,17 +589,17 @@ void main() {
     #[test]
     fn an_input_nobody_writes_refuses_the_link() {
         let reading = PIXEL.replace("out_color = v_color0", "out_color = v_tc4 * v_color0");
-        let refused = link(VERTEX, &reading, &WgpuInterface::default());
+        let refused = link_halo1(VERTEX, &reading, &WgpuInterface::default());
         assert!(refused.is_err_and(|why| why.contains("location 4")));
         let writing = VERTEX.replace("void main() {", "layout(location = 4) out vec4 o_t4;\nvoid main() {");
-        assert!(link(&writing, &reading, &WgpuInterface::default()).is_ok());
+        assert!(link_halo1(&writing, &reading, &WgpuInterface::default()).is_ok());
     }
 
     /// Two stages declaring one name differently do not link.
     #[test]
     fn a_member_declared_twice_differently_refuses() {
         let vertex = VERTEX.replace("vec4 c[218];", "vec4 c[218];\n    vec3 c0;");
-        assert!(link(&vertex, PIXEL, &WgpuInterface::default()).is_err());
+        assert!(link_halo1(&vertex, PIXEL, &WgpuInterface::default()).is_err());
     }
 
     #[test]
