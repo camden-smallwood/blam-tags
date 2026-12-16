@@ -46,6 +46,7 @@ pub mod render_shield_reach;
 pub mod screen_postprocess_reach;
 pub mod render_shield_halo4;
 pub mod render_lens_flares_halo4;
+pub mod render_lens_flares_reach;
 pub mod render_error_report;
 pub mod lighting_interface;
 pub mod lighting_interface_reach;
