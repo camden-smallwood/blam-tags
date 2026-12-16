@@ -538,6 +538,19 @@ pub fn fog_screen_still_frame(view: &Halo1ViewFog, screen: &FogScreen, eye_densi
     })
 }
 
+/// `globals\\globals`' `rasterizer data` `atmospheric fog density` and
+/// `planar fog density` maps.
+pub fn read_fog_maps(reader: &crate::tag_files::tag_loader::TagLoader) -> Result<[std::sync::Arc<crate::bitmaps::bitmap_images::Image>; 2], String> {
+    let globals = reader.load("globals\\globals", "globals", *b"matg").map_err(|error| error.to_string())?;
+    let data = crate::tag_files::tag_fields::elements(globals.root(), "rasterizer data");
+    let first = data.first().ok_or("globals has no rasterizer data")?;
+    let map = |name: &str| -> Result<std::sync::Arc<crate::bitmaps::bitmap_images::Image>, String> {
+        let path = first.read_tag_ref_path(name).filter(|path| !path.is_empty()).ok_or_else(|| format!("rasterizer data has no {name}"))?;
+        crate::bitmaps::bitmap_images::decode_game_image(reader, &path, blam_tags::bitmap::SamplerKind::Texture2D, 0).ok_or_else(|| format!("{path} did not decode"))
+    };
+    Ok([map("atmospheric fog density")?, map("planar fog density")?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
