@@ -19,7 +19,7 @@
 //! ## Examples
 //!
 //! ```no_run
-//! use blam_tags::{TagFieldData, TagFile};
+//! use blam_tags_core::{TagFieldData, TagFile};
 //!
 //! let mut tag = TagFile::read("masterchief.biped").unwrap();
 //!

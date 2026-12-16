@@ -12,7 +12,9 @@
 //! its line or the line above, naming where the value came from. Test code is
 //! exempt: the item each `#[cfg(test)]` line marks (a `mod x;` declaration or
 //! a braced item, to its closing brace), files named `tests.rs`, `tests/`
-//! folders, and modules their parent declares under `#[cfg(test)]`. Product
+//! folders, and modules their parent declares under `#[cfg(test)]`. A
+//! `#[cfg(any(test, feature = "test-kits"))]` line marks test code the same
+//! way: fixtures other crates' tests share, never built into a product. Product
 //! code after a test item is still read: cutting the file at its first
 //! `#[cfg(test)]` skipped everything below an early `mod corpus_tests;`.
 
@@ -63,13 +65,19 @@ fn test_only_children(dir: &Path) -> Vec<String> {
     let lines: Vec<&str> = source.lines().map(str::trim).collect();
     lines
         .windows(2)
-        .filter(|pair| pair[0] == "#[cfg(test)]")
+        .filter(|pair| is_test_cfg(pair[0]))
         .filter_map(|pair| {
             let declaration = pair[1].strip_suffix(';')?;
             let name = declaration.rsplit(' ').next()?;
             declaration.contains("mod ").then(|| name.to_owned())
         })
         .collect()
+}
+
+/// Whether a trimmed line is an attribute that builds the next item only for
+/// tests: `#[cfg(test)]`, or the shared-fixture gate `test-kits` adds to it.
+fn is_test_cfg(line: &str) -> bool {
+    line == "#[cfg(test)]" || line == r#"#[cfg(any(test, feature = "test-kits"))]"#
 }
 
 fn scan_dir(root: &Path, dir: &Path, scan: &mut PanicScan) {
@@ -127,7 +135,7 @@ fn product_lines(lines: &[&str]) -> Vec<bool> {
     let mut product = vec![true; lines.len()];
     let mut index = 0;
     while index < lines.len() {
-        if lines[index].trim() != "#[cfg(test)]" {
+        if !is_test_cfg(lines[index].trim()) {
             index += 1;
             continue;
         }
@@ -182,11 +190,19 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("tests.rs"), "fn e() { unreachable!() }\n").unwrap();
-        std::fs::write(dir.join("mod.rs"), "mod inner;\n#[cfg(test)]\nmod probe;\n").unwrap();
+        std::fs::write(
+            dir.join("mod.rs"),
+            "mod inner;\n#[cfg(test)]\nmod probe;\n#[cfg(any(test, feature = \"test-kits\"))]\npub mod fixtures;\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("probe.rs"), "fn f() { panic!() }\n").unwrap();
+        std::fs::write(dir.join("fixtures.rs"), "pub fn g() { None::<u8>.unwrap(); }\n").unwrap();
         let mut scan = PanicScan::default();
         scan_dir(&dir, &dir, &mut scan);
-        assert_eq!(scan.files, 2, "inner/reader.rs and mod.rs; probe.rs and tests.rs are test code");
+        assert_eq!(
+            scan.files, 2,
+            "inner/reader.rs and mod.rs; probe.rs, fixtures.rs and tests.rs are test code"
+        );
         assert_eq!(scan.marked, 1);
         assert_eq!(scan.unmarked.len(), 1, "{:?}", scan.unmarked);
         assert!(scan.unmarked[0].contains("reader.rs:1: .unwrap()"), "{:?}", scan.unmarked);
