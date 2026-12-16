@@ -7,6 +7,7 @@ pub mod object_rest_pose;
 #[allow(clippy::module_inception)]
 pub mod objects;
 pub mod objects_reach;
+pub mod damage_reach;
 pub mod objects_halo4;
 pub mod object_definitions_reach;
 pub mod object_change_colors_halo2;
