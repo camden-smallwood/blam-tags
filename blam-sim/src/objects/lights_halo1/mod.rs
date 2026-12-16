@@ -32,3 +32,9 @@ pub use effect::*;
 pub mod dynamic_light;
 pub mod level_flare;
 pub mod sun_glow;
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+#[cfg(test)]
+mod placement_tests;
