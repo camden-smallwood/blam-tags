@@ -133,3 +133,23 @@ pub fn sky_children(level: &Level, objects: &LevelObjects) -> Vec<(u32, u16)> {
     }
     out
 }
+
+/// The sky whose sun a structure draw of `bsp` reads (CAVE-SUN): MCC Reach
+/// Sapien `render_cluster_mesh_part` (`0x140B65910`) and the fallback of
+/// `0x140B67CA0` pass `*(u16 *)(scenario structure bsps[bsp] + 82) |
+/// 0xFFBEEF00` (+82 is the reference's `default sky`, a short block index,
+/// −1 for none); `set_lightmap_analytical_light_by_id` (`0x140B7DAC0`)
+/// keeps its low byte and `sky_analytical_light_and_dual_vmf_get`
+/// (`0x140B7BD50`) takes skies[`byte % sky count`] (X360
+/// `update_current_gel_texture` reads the gel by the same rule). So a BSP
+/// with no default sky reads sky `255 % count`, not sky 0. `None` with no
+/// skies.
+pub fn structure_sky_index(level: &crate::scenario::scenario_zone_state::Level, bsp: u8) -> Option<usize> {
+    let count = level.scenario.skies.len();
+    if count == 0 {
+        return None;
+    }
+    let word = level.scenario.bsps.get(usize::from(bsp)).and_then(|b| b.default_sky).unwrap_or(u16::MAX);
+    Some(usize::from(word & 0xFF) % count)
+}
+

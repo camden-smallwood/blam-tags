@@ -53,3 +53,5 @@ pub mod lighting_interface_reach;
 pub mod chocolate_mountain_definitions;
 pub mod chocolate_mountain_definitions_reach;
 pub mod camera_fx_settings_odst;
+pub mod camera_fx_settings_reach;
+pub mod render_sky_reach;
