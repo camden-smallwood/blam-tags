@@ -20,7 +20,7 @@ use crate::math::real_math::{cross, length, minus as sub, plus as add, scaled as
 use crate::physics::collision_bsp::CollisionTestFlags;
 use crate::render::render_objects_static_lighting::euler_basis;
 use crate::scenario::scenario::PlacementSource;
-use crate::scenario::scenario_constants::LevelFamily;
+use blam_tags::game::GameFamily;
 use crate::scenario::scenario_resources::resource_references;
 use crate::scenario::scenario_subjects::{
     SubjectBlock, SubjectBlockId, SubjectElement, SubjectOrientation, SubjectRef, SubjectSource, SubjectTable,
@@ -252,10 +252,10 @@ pub fn with_element<R>(owners: &mut OwnerTags, p: &BackendTags, table: &SubjectT
 /// `frustum near width`, `frustum height scale`, `frustum field of view`
 /// (degrees), `gel bitmap`, falloff = cutoff = maximum distance (Ares
 /// `lights.cpp:968–1039`, `games::halo3::lights::tag_geometry`).
-fn light_definition(family: LevelFamily, root: &TagStruct<'_>) -> (LightShape, Option<String>) {
+fn light_definition(family: GameFamily, root: &TagStruct<'_>) -> (LightShape, Option<String>) {
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
     let kind = root.field("type");
-    if matches!(family, LevelFamily::Halo2) {
+    if matches!(family, GameFamily::Halo2) {
         let gel = root.read_tag_ref_path("gel map").filter(|g| !g.is_empty());
         if kind.as_ref().is_none_or(|k| k.enum_is("sphere")) {
             return (LightShape::Sphere { radius: real("radius") }, gel);
@@ -361,7 +361,7 @@ pub fn frustum_quad(light: &LightMarker, shape: &LightShape, distance: f32) -> [
 /// `p`; the projection rays go against `level`'s collision.
 pub fn read_lighting(level: &Level, table: &SubjectTable, p: &BackendTags) -> LightingData {
     let game = table.game;
-    let family = LevelFamily::of(game);
+    let family = game.family();
     let mut out = LightingData::default();
     let mut owners = OwnerTags::new(&level.scenario.path);
     let mut definitions: HashMap<String, Option<(LightShape, Option<String>)>> = HashMap::new();

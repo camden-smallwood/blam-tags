@@ -16,7 +16,8 @@ use blam_tags::game::GameId;
 use blam_tags_definitions::scenario::scenario_definitions::ScenarioSkyReference;
 
 use crate::scenario::scenario::{ScenarioModel, tag_ref};
-use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily, ZoneSetIndex};
+use crate::scenario::scenario_constants::{BspIndex, BspMask, ZoneSetIndex};
+use blam_tags::game::GameFamily;
 use crate::tag_files::{TagRef, decode_block};
 use crate::objects::object_placement::LevelObjects;
 use crate::scenario::scenario_zone_state::Level;
@@ -50,7 +51,7 @@ pub(crate) fn read_skies(root: TagStruct<'_>, game: GameId, out: &mut Vec<Scenar
 /// `active on bsps` meets it. Halo CE and Halo 2 skies are not objects: every
 /// sky is listed.
 pub fn skies_active_on(m: &ScenarioModel, active: BspMask) -> Vec<u16> {
-    let all = matches!(m.family, LevelFamily::Halo1 | LevelFamily::Halo2);
+    let all = matches!(m.family, GameFamily::Halo1 | GameFamily::Halo2);
     (0..m.skies.len() as u16).filter(|&i| all || m.skies[i as usize].active_on_bsps.0 & active.0 != 0).collect()
 }
 

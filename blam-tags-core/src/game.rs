@@ -148,6 +148,43 @@ impl GameId {
     pub fn is_campaign_evolved(self) -> bool {
         self == GameId::CampaignEvolved
     }
+
+    /// The engine family whose code this game's runs; `None` for a game with
+    /// no MCC engine of its own to follow (Campaign Evolved, Halo 5).
+    pub fn family(self) -> Option<GameFamily> {
+        match self {
+            GameId::HaloCe => Some(GameFamily::Halo1),
+            GameId::Halo2 => Some(GameFamily::Halo2),
+            GameId::Halo3 | GameId::Halo3Odst => Some(GameFamily::Halo3),
+            GameId::HaloReach => Some(GameFamily::Reach),
+            GameId::Halo4 | GameId::Halo2Amp => Some(GameFamily::Halo4),
+            GameId::CampaignEvolved | GameId::Halo5 => None,
+        }
+    }
+}
+
+/// The engine generations whose code differs ([`GameId::family`]): one family
+/// serves several games where their engine code is the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GameFamily {
+    /// Halo CE.
+    Halo1,
+    /// Halo 2.
+    Halo2,
+    /// Halo 3 and ODST.
+    Halo3,
+    /// Halo: Reach.
+    Reach,
+    /// Halo 4 and Halo 2 Anniversary Multiplayer.
+    Halo4,
+}
+
+impl GameFamily {
+    /// Halo CE's or Halo 2's: the families whose engines draw through D3D9
+    /// (the `_dx9` files); the others are gen3.
+    pub fn is_dx9(self) -> bool {
+        matches!(self, GameFamily::Halo1 | GameFamily::Halo2)
+    }
 }
 
 impl std::fmt::Display for GameId {
@@ -227,7 +264,7 @@ impl Game {
 
 #[cfg(test)]
 mod tests {
-    use super::{Game, GameId};
+    use super::{Game, GameFamily, GameId};
 
     #[test]
     fn every_game_id_reads_back_as_itself() {
@@ -275,5 +312,14 @@ mod tests {
         assert_eq!(GameId::CampaignEvolved.generation(), Game::Halo3);
         assert!(GameId::CampaignEvolved.is_campaign_evolved());
         assert!(!GameId::HaloCe.is_campaign_evolved());
+    }
+
+    #[test]
+    fn every_kit_game_has_a_family_and_the_others_none() {
+        assert_eq!(GameId::Halo3Odst.family(), Some(GameFamily::Halo3));
+        assert_eq!(GameId::Halo2Amp.family(), Some(GameFamily::Halo4));
+        assert_eq!(GameId::CampaignEvolved.family(), None);
+        assert_eq!(GameId::Halo5.family(), None);
+        assert!(GameFamily::Halo2.is_dx9() && !GameFamily::Halo3.is_dx9());
     }
 }

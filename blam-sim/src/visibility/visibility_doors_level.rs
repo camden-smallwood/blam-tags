@@ -39,7 +39,7 @@ use blam_tags::math::RealPoint3d;
 use crate::objects::object_placement::ObjectType;
 use crate::physics::collisions::LeafLocator;
 use crate::render::render_objects_static_lighting::placement_bounding_sphere;
-use crate::scenario::scenario_constants::LevelFamily;
+use blam_tags::game::GameFamily;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::BackendTags;
@@ -96,11 +96,11 @@ impl LevelDoors {
 /// `door` (every game), or its `flags` carry `is portal blocker` (Reach and
 /// Halo 4: "machines of type door and all other machines with this flag
 /// checked can block a door portal"). Options are read by name.
-pub fn machine_definition_blocks_portals(root: TagStruct<'_>, family: LevelFamily) -> bool {
+pub fn machine_definition_blocks_portals(root: TagStruct<'_>, family: GameFamily) -> bool {
     if root.read_enum_name("type").is_some_and(|t| option_stem(&t) == "door") {
         return true;
     }
-    matches!(family, LevelFamily::Reach | LevelFamily::Halo4)
+    matches!(family, GameFamily::Reach | GameFamily::Halo4)
         && root.read_flag_names("flags").unwrap_or_default().iter().any(|(_, name)| option_stem(name) == "is portal blocker")
 }
 
@@ -115,7 +115,7 @@ pub fn level_machines(level: &Level, p: &BackendTags) -> (Vec<LevelMachine>, Vec
     let m = &level.scenario;
     let family = m.family;
     // Halo 3 and ODST match by id: the tag's type is not read.
-    let reads_type = matches!(family, LevelFamily::Halo2 | LevelFamily::Reach | LevelFamily::Halo4);
+    let reads_type = matches!(family, GameFamily::Halo2 | GameFamily::Reach | GameFamily::Halo4);
     let mut doors: HashMap<(String, String), bool> = HashMap::new();
     let mut warnings = Vec::new();
     let mut machines = Vec::new();
@@ -152,7 +152,7 @@ pub fn level_machines(level: &Level, p: &BackendTags) -> (Vec<LevelMachine>, Vec
 /// The portals `machines` leave open in `g` (the still view's activation).
 pub fn level_door_activity(g: &PortalGraph, machines: &[LevelMachine]) -> PortalActivity {
     match g.family {
-        Some(LevelFamily::Halo2 | LevelFamily::Reach | LevelFamily::Halo4) => {
+        Some(GameFamily::Halo2 | GameFamily::Reach | GameFamily::Halo4) => {
             // The nearest-door rule: ids are positions in `machines`.
             let spheres: Vec<MachineSphere> = machines
                 .iter()

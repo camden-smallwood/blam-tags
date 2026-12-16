@@ -2,7 +2,8 @@
 //! flags, doors, audio clusters and seams. Every case has its disagreeing
 //! twin (the same graph with the rule's input changed).
 
-use blam_sim::scenario::scenario_constants::{BspIndex, LevelFamily};
+use blam_sim::scenario::scenario_constants::BspIndex;
+use blam_tags::game::GameFamily;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_seams::{SeamBspInput, SeamIdentifierInput, SeamMap};
 use blam_sim::visibility::visibility_collection::{
@@ -36,7 +37,7 @@ fn portal_at(x0: f32, back: u16, front: u16, normal_sign: f32) -> Portal {
 /// `[i, i + 1]`, portal `i` joins clusters `i` and `i + 1` at `x = i + 1`.
 /// From Halo 2 on the normal points into the front cluster, so the back is
 /// the lower cluster; Halo CE's normal points into the back cluster.
-fn tunnel(n: usize, family: LevelFamily, bsp: BspIndex) -> BspPortals {
+fn tunnel(n: usize, family: GameFamily, bsp: BspIndex) -> BspPortals {
     let mut b = BspPortals { index: bsp, ..BspPortals::default() };
     for i in 0..n {
         b.clusters.push(ClusterPortals { attached_sky: None, visible_sky: None, ..ClusterPortals::default() });
@@ -44,7 +45,7 @@ fn tunnel(n: usize, family: LevelFamily, bsp: BspIndex) -> BspPortals {
     }
     for i in 0..n - 1 {
         let (lo, hi) = (i as u16, i as u16 + 1);
-        let p = if family == LevelFamily::Halo1 { portal_at(i as f32 + 1.0, hi, lo, 1.0) } else { portal_at(i as f32 + 1.0, lo, hi, 1.0) };
+        let p = if family == GameFamily::Halo1 { portal_at(i as f32 + 1.0, hi, lo, 1.0) } else { portal_at(i as f32 + 1.0, lo, hi, 1.0) };
         b.portals.push(p);
         b.clusters[i].portals.push(i as u16);
         b.clusters[i + 1].portals.push(i as u16);
@@ -52,7 +53,7 @@ fn tunnel(n: usize, family: LevelFamily, bsp: BspIndex) -> BspPortals {
     b
 }
 
-fn graph(family: LevelFamily, bsps: Vec<BspPortals>) -> PortalGraph {
+fn graph(family: GameFamily, bsps: Vec<BspPortals>) -> PortalGraph {
     let mut g = PortalGraph { family: Some(family), ..PortalGraph::default() };
     let mut base = 0;
     for mut b in bsps {
@@ -74,7 +75,7 @@ fn camera(x: f32, forward_x: f32) -> VisibilityProjection {
     }
 }
 
-fn walk(g: &PortalGraph, family: LevelFamily, proj: &VisibilityProjection, start: u16, act: &PortalActivity) -> VisibilityRegion {
+fn walk(g: &PortalGraph, family: GameFamily, proj: &VisibilityProjection, start: u16, act: &PortalActivity) -> VisibilityRegion {
     visibility_build_region(g, &VisibilityRules::for_family(family), proj, ClusterReference { bsp: 0, cluster: start }, act)
 }
 
@@ -87,11 +88,11 @@ fn clusters(r: &VisibilityRegion) -> Vec<u16> {
 #[test]
 fn each_family_stops_at_its_region_cluster_limit() {
     for (family, limit) in [
-        (LevelFamily::Halo1, 128),
-        (LevelFamily::Halo2, 128),
-        (LevelFamily::Halo3, 128),
-        (LevelFamily::Reach, 75),
-        (LevelFamily::Halo4, 75),
+        (GameFamily::Halo1, 128),
+        (GameFamily::Halo2, 128),
+        (GameFamily::Halo3, 128),
+        (GameFamily::Reach, 75),
+        (GameFamily::Halo4, 75),
     ] {
         // Under the limit the whole tunnel is seen.
         let short = graph(family, vec![tunnel(60, family, 0)]);
@@ -114,10 +115,10 @@ fn the_working_portal_limit_cuts_the_walk_where_halo_2s_larger_one_does_not() {
     // 300 clusters: 299 working portals past the seed. Halo 3's 256 overflow
     // during the walk; Halo 2's 1,024 do not (only its 128-cluster region
     // does).
-    let h3 = graph(LevelFamily::Halo3, vec![tunnel(300, LevelFamily::Halo3, 0)]);
-    let r3 = walk(&h3, LevelFamily::Halo3, &camera(0.5, 1.0), 0, &PortalActivity::all_open(&h3));
-    let h2 = graph(LevelFamily::Halo2, vec![tunnel(100, LevelFamily::Halo2, 0)]);
-    let r2 = walk(&h2, LevelFamily::Halo2, &camera(0.5, 1.0), 0, &PortalActivity::all_open(&h2));
+    let h3 = graph(GameFamily::Halo3, vec![tunnel(300, GameFamily::Halo3, 0)]);
+    let r3 = walk(&h3, GameFamily::Halo3, &camera(0.5, 1.0), 0, &PortalActivity::all_open(&h3));
+    let h2 = graph(GameFamily::Halo2, vec![tunnel(100, GameFamily::Halo2, 0)]);
+    let r2 = walk(&h2, GameFamily::Halo2, &camera(0.5, 1.0), 0, &PortalActivity::all_open(&h2));
     assert!(r3.overflowed);
     assert_eq!(r3.clusters.len(), 128);
     assert!(!r2.overflowed);
@@ -126,7 +127,7 @@ fn the_working_portal_limit_cuts_the_walk_where_halo_2s_larger_one_does_not() {
 
 #[test]
 fn a_camera_looking_away_sees_only_its_cluster() {
-    for family in [LevelFamily::Halo1, LevelFamily::Halo2, LevelFamily::Halo3, LevelFamily::Reach, LevelFamily::Halo4] {
+    for family in [GameFamily::Halo1, GameFamily::Halo2, GameFamily::Halo3, GameFamily::Reach, GameFamily::Halo4] {
         let g = graph(family, vec![tunnel(10, family, 0)]);
         let act = PortalActivity::all_open(&g);
         let ahead = walk(&g, family, &camera(4.5, 1.0), 4, &act);
@@ -144,7 +145,7 @@ fn a_camera_looking_away_sees_only_its_cluster() {
 
 #[test]
 fn one_way_and_no_way_portals_block_by_family() {
-    for family in [LevelFamily::Halo2, LevelFamily::Halo3, LevelFamily::Reach, LevelFamily::Halo4] {
+    for family in [GameFamily::Halo2, GameFamily::Halo3, GameFamily::Reach, GameFamily::Halo4] {
         let mut g = graph(family, vec![tunnel(6, family, 0)]);
         // Portal 2 one-way: crossed from its front (cluster 3) only.
         g.bsps[0].portals[2].flags.one_way = true;
@@ -165,7 +166,7 @@ fn one_way_and_no_way_portals_block_by_family() {
         g.bsps[0].portals[2].flags.door = true;
         let act = PortalActivity::all_open(&g);
         let door_too = clusters(&walk(&g, family, &camera(0.5, 1.0), 0, &act));
-        if family == LevelFamily::Halo4 {
+        if family == GameFamily::Halo4 {
             assert_eq!(door_too.len(), 6);
         } else {
             assert_eq!(door_too, [0, 1, 2], "{family:?} no-way door");
@@ -175,19 +176,19 @@ fn one_way_and_no_way_portals_block_by_family() {
 
 #[test]
 fn a_door_at_rest_closed_hides_what_lies_behind_it_and_an_open_one_does_not() {
-    let mut g = graph(LevelFamily::Halo3, vec![tunnel(6, LevelFamily::Halo3, 0)]);
+    let mut g = graph(GameFamily::Halo3, vec![tunnel(6, GameFamily::Halo3, 0)]);
     g.bsps[0].portals[2].flags.door = true;
     g.doors.push(DoorPortals { bsp: 0, portals: vec![2], device_id: Some(77) });
     let closed = PortalActivity::from_devices(&g, &|id| if id == 77 { 0.0 } else { 1.0 }, &[]);
     let open = PortalActivity::from_devices(&g, &|_| 1.0, &[]);
-    assert_eq!(clusters(&walk(&g, LevelFamily::Halo3, &camera(0.5, 1.0), 0, &closed)), [0, 1, 2]);
-    assert_eq!(clusters(&walk(&g, LevelFamily::Halo3, &camera(0.5, 1.0), 0, &open)).len(), 6);
+    assert_eq!(clusters(&walk(&g, GameFamily::Halo3, &camera(0.5, 1.0), 0, &closed)), [0, 1, 2]);
+    assert_eq!(clusters(&walk(&g, GameFamily::Halo3, &camera(0.5, 1.0), 0, &open)).len(), 6);
 }
 
 #[test]
 fn the_nearest_door_machine_owns_a_door_portal_in_halo_2_reach_and_halo_4() {
     use blam_sim::visibility::visibility_portal_activation::MachineSphere;
-    for family in [LevelFamily::Halo2, LevelFamily::Reach, LevelFamily::Halo4] {
+    for family in [GameFamily::Halo2, GameFamily::Reach, GameFamily::Halo4] {
         let mut g = graph(family, vec![tunnel(6, family, 0)]);
         g.bsps[0].portals[2].flags.door = true;
         g.doors.push(DoorPortals { bsp: 0, portals: vec![2], device_id: None });
@@ -215,21 +216,21 @@ fn the_nearest_door_machine_owns_a_door_portal_in_halo_2_reach_and_halo_4() {
 
 #[test]
 fn halo_3_audio_clusters_are_not_entered_from_outside_and_seed_their_neighbours() {
-    let mut g = graph(LevelFamily::Halo3, vec![tunnel(6, LevelFamily::Halo3, 0)]);
+    let mut g = graph(GameFamily::Halo3, vec![tunnel(6, GameFamily::Halo3, 0)]);
     let act = PortalActivity::all_open(&g);
-    assert_eq!(clusters(&walk(&g, LevelFamily::Halo3, &camera(0.5, 1.0), 0, &act)).len(), 6);
+    assert_eq!(clusters(&walk(&g, GameFamily::Halo3, &camera(0.5, 1.0), 0, &act)).len(), 6);
     // Cluster 3 is an audio cluster: the walk from 0 stops at 2, and 2's
     // audio neighbour 3 is listed without being walked through.
     g.audio = AudioClusters {
         bsps: vec![BspAudioClusters { bsp: 0, bits: vec![1 << 3], neighbors: vec![vec![], vec![], vec![3], vec![], vec![3], vec![]] }],
     };
-    assert_eq!(clusters(&walk(&g, LevelFamily::Halo3, &camera(0.5, 1.0), 0, &act)), [0, 1, 2, 3]);
+    assert_eq!(clusters(&walk(&g, GameFamily::Halo3, &camera(0.5, 1.0), 0, &act)), [0, 1, 2, 3]);
     // Reach has no audio clusters: the same graph walks through.
     let mut reach = g.clone();
-    reach.family = Some(LevelFamily::Reach);
-    assert_eq!(clusters(&walk(&reach, LevelFamily::Reach, &camera(0.5, 1.0), 0, &act)).len(), 6);
+    reach.family = Some(GameFamily::Reach);
+    assert_eq!(clusters(&walk(&reach, GameFamily::Reach, &camera(0.5, 1.0), 0, &act)).len(), 6);
     // A start in an audio cluster moves to a non-audio neighbour.
-    let from_audio = walk(&g, LevelFamily::Halo3, &camera(3.5, 1.0), 3, &act);
+    let from_audio = walk(&g, GameFamily::Halo3, &camera(3.5, 1.0), 3, &act);
     assert_eq!(from_audio.clusters[0].cluster.cluster, 2);
 }
 
@@ -237,7 +238,7 @@ fn halo_3_audio_clusters_are_not_entered_from_outside_and_seed_their_neighbours(
 fn seams_carry_the_walk_into_the_next_bsp() {
     // BSP 0: clusters 0..4 along x 0..4; BSP 1: clusters 0..4 along x 4..8.
     // Cluster 3 of BSP 0 and cluster 0 of BSP 1 meet on seam 0.
-    let mut b1 = tunnel(4, LevelFamily::Halo3, 1);
+    let mut b1 = tunnel(4, GameFamily::Halo3, 1);
     for p in &mut b1.portals {
         let x = p.centroid.x + 4.0;
         *p = portal_at(x, p.back, p.front, 1.0);
@@ -248,7 +249,7 @@ fn seams_carry_the_walk_into_the_next_bsp() {
         idx[cluster as usize].push(0u8);
         SeamBspInput { bsp, seams: vec![SeamIdentifierInput { identifier: [7, 7, 7, 7], clusters: vec![(cluster, center)] }], cluster_seam_indices: idx }
     };
-    for family in [LevelFamily::Halo3, LevelFamily::Reach] {
+    for family in [GameFamily::Halo3, GameFamily::Reach] {
         let mut g = graph(family, vec![tunnel(4, family, 0), b1.clone()]);
         let act = PortalActivity::all_open(&g);
         let r = walk(&g, family, &camera(0.5, 1.0), 0, &act);

@@ -83,7 +83,8 @@ use crate::tag_files::BackendTags;
 
 use crate::physics::collisions::BspPointQuery;
 use crate::scenario::scenario::{BspPolicy, ObjectIdSource, Placement, ScenarioModel, Symmetry};
-use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
+use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use blam_tags::game::GameFamily;
 
 /// A placement's object type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -120,16 +121,16 @@ impl ObjectType {
     /// - H2 M `0xEAB48C` (13 entries).
     /// - H3 G `off_180815160`; ODST `0x1419A3D60` (arg device at 4); Reach X
     ///   `0x82BD76A0`; H4 M `0x1425DB420` (16 entries).
-    pub fn creation_order(family: LevelFamily) -> &'static [ObjectType] {
+    pub fn creation_order(family: GameFamily) -> &'static [ObjectType] {
         use ObjectType::*;
         match family {
-            LevelFamily::Halo1 => &[Biped, Vehicle, Weapon, Equipment, Scenery, Machine, Control, LightFixture, SoundScenery],
-            LevelFamily::Halo2 => &[Biped, Vehicle, Weapon, Equipment, Scenery, Machine, Control, LightFixture, SoundScenery, Crate, Creature],
-            LevelFamily::Halo3 => {
+            GameFamily::Halo1 => &[Biped, Vehicle, Weapon, Equipment, Scenery, Machine, Control, LightFixture, SoundScenery],
+            GameFamily::Halo2 => &[Biped, Vehicle, Weapon, Equipment, Scenery, Machine, Control, LightFixture, SoundScenery, Crate, Creature],
+            GameFamily::Halo3 => {
                 &[Biped, Vehicle, Weapon, Equipment, ArgDevice, Terminal, Scenery, Machine, Control, SoundScenery, Crate, Creature, Giant, EffectScenery]
             }
-            LevelFamily::Reach => &[Biped, Vehicle, Weapon, Equipment, Terminal, Scenery, Machine, Control, SoundScenery, Crate, Creature, Giant, EffectScenery],
-            LevelFamily::Halo4 => &[
+            GameFamily::Reach => &[Biped, Vehicle, Weapon, Equipment, Terminal, Scenery, Machine, Control, SoundScenery, Crate, Creature, Giant, EffectScenery],
+            GameFamily::Halo4 => &[
                 Biped, Vehicle, Weapon, Equipment, Terminal, Scenery, Machine, Control, Dispenser, SoundScenery, Crate, Creature, Giant, EffectScenery,
                 Spawner,
             ],
@@ -256,7 +257,7 @@ pub fn objects_create_from_scenario(m: &ScenarioModel, active: BspMask, o: &Crea
     let mut deferred = Vec::new();
 
     for (i, p) in m.placements.iter().enumerate() {
-        if p.parent.is_some() && matches!(m.family, LevelFamily::Halo3 | LevelFamily::Reach | LevelFamily::Halo4) {
+        if p.parent.is_some() && matches!(m.family, GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4) {
             deferred.push(i);
             continue;
         }
@@ -310,10 +311,10 @@ fn try_create(
         return;
     }
     let bsps = match m.family {
-        LevelFamily::Halo1 => Some(halo1_bsps(p, active, q)),
-        LevelFamily::Halo2 => halo2_bsps(p, active, o),
-        LevelFamily::Halo3 => halo3_bsps(p, active, o, q, parent),
-        LevelFamily::Reach | LevelFamily::Halo4 => reach_bsps(m.family, p, active, o, q, parent),
+        GameFamily::Halo1 => Some(halo1_bsps(p, active, q)),
+        GameFamily::Halo2 => halo2_bsps(p, active, o),
+        GameFamily::Halo3 => halo3_bsps(p, active, o, q, parent),
+        GameFamily::Reach | GameFamily::Halo4 => reach_bsps(m.family, p, active, o, q, parent),
     };
     let Some(bsps) = bsps else { return };
     if let Some(n) = p.name {
@@ -467,7 +468,7 @@ fn halo3_bsps(p: &Placement, active: BspMask, o: &CreationOptions, q: &dyn BspPo
 
 /// Reach and Halo 4: the shared code's global and zone-set passes in editor
 /// mode.
-fn reach_bsps(family: LevelFamily, p: &Placement, active: BspMask, o: &CreationOptions, q: &dyn BspPointQuery, parent: Option<BspMask>) -> Option<BspMask> {
+fn reach_bsps(family: GameFamily, p: &Placement, active: BspMask, o: &CreationOptions, q: &dyn BspPointQuery, parent: Option<BspMask>) -> Option<BspMask> {
     if p.flags.never_placed {
         return None;
     }
@@ -476,13 +477,13 @@ fn reach_bsps(family: LevelFamily, p: &Placement, active: BspMask, o: &CreationO
     }
     let attach = match parent {
         // Reach: the parent's OR the child's policy bits (S `0x14109B1A0`).
-        Some(parent) if family == LevelFamily::Reach => BspMask(parent.0 | policy_bits(p).0),
+        Some(parent) if family == GameFamily::Reach => BspMask(parent.0 | policy_bits(p).0),
         Some(parent) => BspMask(parent.0 | p.manual_bsps.0),
         None => match p.bsp_policy {
             BspPolicy::ManualBspPlacement => p.manual_bsps,
             _ => {
                 let geometric = position_bits(p, active, q);
-                let extra = if family == LevelFamily::Reach {
+                let extra = if family == GameFamily::Reach {
                     // Reach keeps the stored value and adds the runtime
                     // policy's bits (S `0x14109B1A0`; X `0x82BD7F70`).
                     BspMask(p.stored_can_attach.0 | policy_bits(p).0)
@@ -511,9 +512,9 @@ fn reach_bsps(family: LevelFamily, p: &Placement, active: BspMask, o: &CreationO
 ///   name the engine; Reach and Halo 4 `hide unless megalo required` hidden
 ///   unless asked. Definition-level rules (`only visible in editor`, the
 ///   definition's own engine flags) need the definitions and are not read.
-pub fn allowed_by_game_mode(family: LevelFamily, p: &Placement, f: &GameModeFilter) -> bool {
+pub fn allowed_by_game_mode(family: GameFamily, p: &Placement, f: &GameModeFilter) -> bool {
     let Some(mp) = &p.multiplayer else { return true };
-    if family == LevelFamily::Halo1 {
+    if family == GameFamily::Halo1 {
         return mp.engines.contains(&f.engine) && (mp.default_engines.is_empty() || mp.default_engines.contains(&f.engine));
     }
     if f.engine != GameEngine::Forge {
@@ -556,12 +557,12 @@ pub fn allowed_by_game_mode(family: LevelFamily, p: &Placement, f: &GameModeFilt
 /// tools' fill read in Halo 3 only]`. Halo CE and Halo 2 have no such flags.
 pub fn object_placement_attach(m: &mut ScenarioModel, mask: BspMask, cluster_skies: &[(BspIndex, Vec<Option<i16>>)], q: &dyn BspPointQuery) {
     let family = m.family;
-    if matches!(family, LevelFamily::Halo1 | LevelFamily::Halo2) {
+    if matches!(family, GameFamily::Halo1 | GameFamily::Halo2) {
         return;
     }
     // 1. Skies.
     for (k, sky) in m.skies.iter_mut().enumerate() {
-        if family != LevelFamily::Halo3 && !sky.active_on_bsps.is_empty() {
+        if family != GameFamily::Halo3 && !sky.active_on_bsps.is_empty() {
             continue;
         }
         for (bsp, clusters) in cluster_skies {
@@ -572,7 +573,7 @@ pub fn object_placement_attach(m: &mut ScenarioModel, mask: BspMask, cluster_ski
     // 2. Placements without a parent.
     for p in m.placements.iter_mut().filter(|p| p.parent.is_none()) {
         p.stored_can_attach = match family {
-            LevelFamily::Halo3 => {
+            GameFamily::Halo3 => {
                 if p.stored_can_attach.0 & mask.0 != mask.0 {
                     BspMask(p.stored_can_attach.0 | position_bits(p, mask, q).0 | policy_bits(p).0)
                 } else {
@@ -582,7 +583,7 @@ pub fn object_placement_attach(m: &mut ScenarioModel, mask: BspMask, cluster_ski
             _ => match p.bsp_policy {
                 BspPolicy::ManualBspPlacement => p.manual_bsps,
                 _ => {
-                    let extra = if family == LevelFamily::Reach { BspMask(p.stored_can_attach.0 | policy_bits(p).0) } else { policy_bits(p) };
+                    let extra = if family == GameFamily::Reach { BspMask(p.stored_can_attach.0 | policy_bits(p).0) } else { policy_bits(p) };
                     BspMask(position_bits(p, mask, q).0 | extra.0)
                 }
             },
@@ -594,7 +595,7 @@ pub fn object_placement_attach(m: &mut ScenarioModel, mask: BspMask, cluster_ski
         let Some(parent) = m.placements[i].parent.as_ref().map(|r| r.name) else { continue };
         let inherited = parent_flags(m, parent, 0);
         let p = &m.placements[i];
-        let own = if matches!(family, LevelFamily::Halo3 | LevelFamily::Reach) { policy_bits(p) } else { p.manual_bsps };
+        let own = if matches!(family, GameFamily::Halo3 | GameFamily::Reach) { policy_bits(p) } else { p.manual_bsps };
         m.placements[i].stored_can_attach = BspMask(own.0 | inherited.0);
     }
 }
@@ -1780,7 +1781,7 @@ mod tests {
         let mut p = placement(ObjectType::Crate);
         p.flags.never_placed = true;
         let o = CreationOptions::default();
-        assert_eq!(reach_bsps(LevelFamily::Reach, &p, BspMask::single(0), &o, &InBsp(0), None), None);
+        assert_eq!(reach_bsps(GameFamily::Reach, &p, BspMask::single(0), &o, &InBsp(0), None), None);
         assert!(halo3_bsps(&p, BspMask::single(0), &o, &InBsp(0), None).is_some());
     }
 
@@ -1794,17 +1795,17 @@ mod tests {
         let mut p = placement(ObjectType::EffectScenery);
         p.bsp_policy = BspPolicy::AlwaysPlaced;
         p.stored_can_attach = BspMask::single(1);
-        assert_eq!(reach_bsps(LevelFamily::Reach, &p, active, &o, &InBsp(1), None), None);
+        assert_eq!(reach_bsps(GameFamily::Reach, &p, active, &o, &InBsp(1), None), None);
         // Manual policy naming an unloaded BSP, its position in a loaded one.
         let mut m = placement(ObjectType::Scenery);
         m.bsp_policy = BspPolicy::ManualBspPlacement;
         m.manual_bsps = BspMask::single(1);
-        assert_eq!(reach_bsps(LevelFamily::Reach, &m, active, &o, &InBsp(0), None), None);
+        assert_eq!(reach_bsps(GameFamily::Reach, &m, active, &o, &InBsp(0), None), None);
         // The control: the same placements with a loaded BSP's bit.
         p.stored_can_attach = BspMask::single(3);
-        assert_eq!(reach_bsps(LevelFamily::Reach, &p, active, &o, &InBsp(1), None), Some(BspMask::single(3)));
+        assert_eq!(reach_bsps(GameFamily::Reach, &p, active, &o, &InBsp(1), None), Some(BspMask::single(3)));
         m.manual_bsps = BspMask::single(0);
-        assert_eq!(reach_bsps(LevelFamily::Reach, &m, active, &o, &InBsp(1), None), Some(BspMask::single(0)));
+        assert_eq!(reach_bsps(GameFamily::Reach, &m, active, &o, &InBsp(1), None), Some(BspMask::single(0)));
     }
 
     /// Reach's attach pass (S `0x14109B1A0`) adds the runtime policy's bits:
@@ -1817,16 +1818,16 @@ mod tests {
         // Position in no loaded BSP (InBsp(7)), nothing stored.
         let mut s = placement(ObjectType::Scenery);
         s.origin_bsp = Some(2);
-        assert_eq!(reach_bsps(LevelFamily::Reach, &s, active, &o, &InBsp(7), None), Some(BspMask::single(2)));
+        assert_eq!(reach_bsps(GameFamily::Reach, &s, active, &o, &InBsp(7), None), Some(BspMask::single(2)));
         // The disagreeing cases: a crate follows the object, so its origin
         // BSP adds nothing; `always placed` with manual flags adds nothing.
         let mut c = placement(ObjectType::Crate);
         c.origin_bsp = Some(2);
-        assert_eq!(reach_bsps(LevelFamily::Reach, &c, active, &o, &InBsp(7), None), None);
+        assert_eq!(reach_bsps(GameFamily::Reach, &c, active, &o, &InBsp(7), None), None);
         let mut a = placement(ObjectType::Scenery);
         a.bsp_policy = BspPolicy::AlwaysPlaced;
         a.manual_bsps = BspMask::single(2);
-        assert_eq!(reach_bsps(LevelFamily::Reach, &a, active, &o, &InBsp(7), None), None);
+        assert_eq!(reach_bsps(GameFamily::Reach, &a, active, &o, &InBsp(7), None), None);
     }
 
     #[test]
@@ -1835,10 +1836,10 @@ mod tests {
         p.bsp_policy = BspPolicy::ManualBspPlacement;
         p.manual_bsps = BspMask::single(3);
         let o = CreationOptions::default();
-        assert_eq!(reach_bsps(LevelFamily::Halo4, &p, BspMask::single(3), &o, &InBsp(0), None), Some(BspMask::single(3)));
+        assert_eq!(reach_bsps(GameFamily::Halo4, &p, BspMask::single(3), &o, &InBsp(0), None), Some(BspMask::single(3)));
         // The disagreeing case: its position is in BSP 0, but manual policy
         // ignores the geometry.
-        assert_eq!(reach_bsps(LevelFamily::Halo4, &p, BspMask::single(0), &o, &InBsp(0), None), None);
+        assert_eq!(reach_bsps(GameFamily::Halo4, &p, BspMask::single(0), &o, &InBsp(0), None), None);
     }
 
     #[test]
@@ -1849,7 +1850,7 @@ mod tests {
         child.parent = Some(ParentRef { name: 0, parent_marker: String::new(), connection_marker: String::new() });
         let mut m = ScenarioModel {
             game: blam_tags::game::GameId::Halo3,
-            family: LevelFamily::Halo3,
+            family: GameFamily::Halo3,
             path: String::new(),
             bsps: Vec::new(),
             zone_sets: Vec::new(),

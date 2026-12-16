@@ -3,7 +3,8 @@
 //! BSP 0. Owned by package E-A.
 
 use crate::scenario::scenario::{ScenarioModel, ZoneSet};
-use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily, ZoneSetIndex};
+use crate::scenario::scenario_constants::{BspIndex, BspMask, ZoneSetIndex};
+use blam_tags::game::GameFamily;
 
 /// Whose zone-set postprocess to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +43,7 @@ pub enum BspSelection {
 /// and Halo 2 have no zone sets: nothing changes. Each set's PVS index is
 /// left as stored.
 pub fn scenario_postprocess_zone_sets(m: &mut ScenarioModel, mode: ZoneSetMode) {
-    if matches!(m.family, LevelFamily::Halo1 | LevelFamily::Halo2) {
+    if matches!(m.family, GameFamily::Halo1 | GameFamily::Halo2) {
         return;
     }
     let valid = valid_bsps(m);
@@ -108,7 +109,7 @@ fn has_word_all(name: &str) -> bool {
 /// set (and no BSP to make one from) selects BSP 0.
 pub fn sapien_initial_selection(m: &ScenarioModel) -> BspSelection {
     match m.family {
-        LevelFamily::Halo1 | LevelFamily::Halo2 => BspSelection::SingleBsp(0),
+        GameFamily::Halo1 | GameFamily::Halo2 => BspSelection::SingleBsp(0),
         _ if m.zone_sets.is_empty() => BspSelection::SingleBsp(0),
         _ => BspSelection::ZoneSet(0),
     }

@@ -11,7 +11,8 @@ use std::collections::HashMap;
 
 use crate::objects::object_placement::{CreatedObject, CreationOptions, object_placement_attach, objects_create_from_scenario};
 use crate::scenario::scenario::{Placement, ScenarioModel, scenario_load};
-use crate::scenario::scenario_constants::{BspIndex, LevelFamily};
+use crate::scenario::scenario_constants::BspIndex;
+use blam_tags::game::GameFamily;
 use crate::scenario::scenario_subjects::SubjectRef;
 use crate::scenario::scenario_zone_sets::{ZoneSetMode, scenario_postprocess_zone_sets};
 use crate::scenario::scenario_zone_state::Level;
@@ -120,8 +121,8 @@ pub fn classify_placement(loaded: &Placement, document: &Placement) -> ChangeCla
 /// placement), so a rebuild would draw the same, in seconds instead of
 /// microseconds. Halo 2's builder samples the object's lighting again
 /// (`H2ObjectLighting`), so its scale rebuilds; Halo CE has no scale.
-pub fn scale_patches_as_a_transform(family: LevelFamily) -> bool {
-    matches!(family, LevelFamily::Halo3 | LevelFamily::Reach | LevelFamily::Halo4)
+pub fn scale_patches_as_a_transform(family: GameFamily) -> bool {
+    matches!(family, GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4)
 }
 
 /// The first level field outside the placements that differs between two

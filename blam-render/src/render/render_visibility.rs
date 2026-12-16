@@ -1070,7 +1070,7 @@ mod tests_level {
     /// A six-cluster tunnel along +x (Halo 3's portal facing: the normal
     /// points into the front, higher cluster), portal 2 a door of device 77.
     fn door_tunnel() -> PortalGraph {
-        use blam_sim::scenario::scenario_constants::LevelFamily;
+        use blam_tags::game::GameFamily;
         use blam_sim::visibility::visibility_collection::{BspPortals, ClusterPortals, Portal, PortalFlags};
         use blam_sim::visibility::visibility_portal_activation::DoorPortals;
         let mut b = BspPortals { index: 0, ..BspPortals::default() };
@@ -1092,7 +1092,7 @@ mod tests_level {
             b.clusters[i].portals.push(i as u16);
             b.clusters[i + 1].portals.push(i as u16);
         }
-        let mut g = PortalGraph { family: Some(LevelFamily::Halo3), bsps: vec![b], ..PortalGraph::default() };
+        let mut g = PortalGraph { family: Some(GameFamily::Halo3), bsps: vec![b], ..PortalGraph::default() };
         g.doors.push(DoorPortals { bsp: 0, portals: vec![2], device_id: Some(77) });
         g
     }
@@ -1122,7 +1122,7 @@ mod tests_level {
     /// not drawn even with the door open.
     #[test]
     fn a_closed_door_hides_the_object_behind_it() {
-        use blam_sim::scenario::scenario_constants::LevelFamily;
+        use blam_tags::game::GameFamily;
         use blam_sim::visibility::visibility_doors_level::{LevelMachine, level_doors_from};
         use crate::render::render_instance::PickId;
         let g = door_tunnel();
@@ -1148,7 +1148,7 @@ mod tests_level {
         };
         let draws = |walk: &LevelWalk, partition: &ObjectPartition| {
             let activity = walk.activity(&g);
-            let region = visibility_build_region(&g, &VisibilityRules::for_family(LevelFamily::Halo3), &walk_projection(&camera, size), ClusterReference { bsp: 0, cluster: 0 }, &activity);
+            let region = visibility_build_region(&g, &VisibilityRules::for_family(GameFamily::Halo3), &walk_projection(&camera, size), ClusterReference { bsp: 0, cluster: 0 }, &activity);
             let seen = cull(&scene.scene, &camera.view(size), Some(&region_view(&region, &scene, partition)));
             (region.clusters.len(), seen.instances.iter().any(|(i, _)| *i == 0))
         };

@@ -8,7 +8,7 @@
 //! Release only.
 
 use blam_sim::objects::object_placement::CreationOptions;
-use blam_sim::scenario::scenario_constants::LevelFamily;
+use blam_tags::game::GameFamily;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::level_load;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
@@ -28,7 +28,7 @@ fn at(x: f32, y: f32, z: f32) -> RealPoint3d {
 
 /// A tunnel of `n` clusters along +x (cluster `i` spans `[i, i + 1]`,
 /// portal `i` at `x = i + 1`, normal +x into the front cluster: Halo 2 on).
-fn tunnel(family: LevelFamily, n: usize) -> PortalGraph {
+fn tunnel(family: GameFamily, n: usize) -> PortalGraph {
     let mut b = BspPortals { index: 0, ..BspPortals::default() };
     for _ in 0..n {
         b.clusters.push(ClusterPortals { attached_sky: None, visible_sky: None, ..ClusterPortals::default() });
@@ -52,7 +52,7 @@ fn tunnel(family: LevelFamily, n: usize) -> PortalGraph {
 }
 
 /// The clusters seen from `x = 0.5` looking down +x.
-fn seen(g: &PortalGraph, family: LevelFamily, act: &PortalActivity) -> usize {
+fn seen(g: &PortalGraph, family: GameFamily, act: &PortalActivity) -> usize {
     let camera = VisibilityProjection {
         position: at(0.5, 0.0, 0.0),
         forward: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
@@ -82,16 +82,16 @@ fn machine(unique_id: u32, position: f32, x: f32, door: bool, cluster: u16) -> L
 /// has leaves it open.
 #[test]
 fn halo_3_doors_close_by_device_id() {
-    let mut g = tunnel(LevelFamily::Halo3, 6);
+    let mut g = tunnel(GameFamily::Halo3, 6);
     g.bsps[0].portals[2].flags.door = true;
     g.doors.push(DoorPortals { bsp: 0, portals: vec![2], device_id: Some(77) });
     let closed = level_doors_from(&g, vec![machine(77, 0.0, 3.0, false, 2)], Vec::new());
     assert_eq!((closed.door_portals, closed.owned, closed.closed), (1, 1, 1));
-    assert_eq!(seen(&g, LevelFamily::Halo3, &closed.activity), 3, "the walk stops at the closed door");
+    assert_eq!(seen(&g, GameFamily::Halo3, &closed.activity), 3, "the walk stops at the closed door");
     // Disagreeing twins: the same door open; a machine of another id.
     let open = level_doors_from(&g, vec![machine(77, 1.0, 3.0, false, 2)], Vec::new());
     assert_eq!((open.owned, open.closed), (1, 0));
-    assert_eq!(seen(&g, LevelFamily::Halo3, &open.activity), 6);
+    assert_eq!(seen(&g, GameFamily::Halo3, &open.activity), 6);
     let other = level_doors_from(&g, vec![machine(78, 0.0, 3.0, false, 2)], Vec::new());
     assert_eq!((other.owned, other.closed), (0, 0), "no machine of that id: the portal stays open");
     assert_eq!(other.activity, PortalActivity::all_open(&g));
@@ -101,7 +101,7 @@ fn halo_3_doors_close_by_device_id() {
 /// machine whose tag is not a door (nor a portal blocker) owns nothing.
 #[test]
 fn nearest_door_machines_close_their_portal() {
-    for family in [LevelFamily::Halo2, LevelFamily::Reach, LevelFamily::Halo4] {
+    for family in [GameFamily::Halo2, GameFamily::Reach, GameFamily::Halo4] {
         let mut g = tunnel(family, 6);
         g.bsps[0].portals[2].flags.door = true;
         g.doors.push(DoorPortals { bsp: 0, portals: vec![2], device_id: None });
@@ -125,7 +125,7 @@ fn nearest_door_machines_close_their_portal() {
 /// Halo CE has no door portals: whatever its machines, every portal is open.
 #[test]
 fn halo_ce_portals_stay_open() {
-    let g = tunnel(LevelFamily::Halo1, 6);
+    let g = tunnel(GameFamily::Halo1, 6);
     let doors = level_doors_from(&g, vec![machine(1, 0.0, 3.0, true, 2)], Vec::new());
     assert_eq!(doors.activity, PortalActivity::all_open(&g));
     assert_eq!(doors.door_portals, 0);

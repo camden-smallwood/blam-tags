@@ -30,7 +30,8 @@ use blam_tags_definitions::scenario::scenario_definitions::{ScenarioZoneSetPvs, 
 
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario::ScenarioModel;
-use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily, ZoneSetIndex};
+use crate::scenario::scenario_constants::{BspIndex, BspMask, ZoneSetIndex};
+use blam_tags::game::GameFamily;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::decode_block;
 use crate::visibility::visibility_collection::{AudioClusters, BspAudioClusters, PortalGraph, ZoneSetPvsRows};
@@ -242,7 +243,7 @@ pub enum PvsValidity {
 /// - Halo 4: always rebuilt in a tag build (`ScenarioZoneSetBuildPvsAndFog`,
 ///   MCC `0x14009EAA0`); the validity it would have is reported first.
 pub fn zone_set_pvs_validity(game: GameId, pvs: &StoredZoneSetPvs, import_checksums: &[(BspIndex, Option<i32>)]) -> PvsValidity {
-    let family = LevelFamily::of(game);
+    let family = game.family();
     let version_ok = match game {
         GameId::Halo3 => pvs.version >= 8,
         GameId::Halo3Odst => pvs.version >= 9,
@@ -261,7 +262,7 @@ pub fn zone_set_pvs_validity(game: GameId, pvs: &StoredZoneSetPvs, import_checks
             return PvsValidity::Checksum(bsp);
         }
     }
-    if family == Some(LevelFamily::Halo4) {
+    if family == Some(GameFamily::Halo4) {
         return if pvs.empty_debug { PvsValidity::EmptyDebug } else { PvsValidity::AlwaysRebuilt };
     }
     PvsValidity::Valid
@@ -346,7 +347,7 @@ pub fn scenario_zone_set_pvs_repair_with(inputs: &PvsRepairInputs, g: &PortalGra
     let game = inputs.game.unwrap_or(GameId::Halo3);
     let checksums: Vec<(BspIndex, Option<i32>)> = g.bsps.iter().map(|b| (b.index, b.import_checksum)).collect();
     let validity = zone_set_pvs_validity(game, stored, &checksums);
-    let family = LevelFamily::of(game);
+    let family = game.family();
     let mut out = RepairedPvs { validity: Some(validity), ..RepairedPvs::default() };
     if validity == PvsValidity::Valid || validity == PvsValidity::EmptyDebug {
         for (slot, bsp) in stored.mask.iter().enumerate() {
@@ -361,10 +362,10 @@ pub fn scenario_zone_set_pvs_repair_with(inputs: &PvsRepairInputs, g: &PortalGra
         return out;
     }
     out.rebuilt = true;
-    if family == Some(LevelFamily::Halo3) {
+    if family == Some(GameFamily::Halo3) {
         out.audio = rebuild_audio_clusters(g, &inputs.cutscene_flags, loc);
     }
-    if matches!(family, Some(LevelFamily::Halo3 | LevelFamily::Reach)) {
+    if matches!(family, Some(GameFamily::Halo3 | GameFamily::Reach)) {
         for b in &g.bsps {
             let default_sky = inputs.default_skies.iter().find(|(i, _)| *i == b.index).and_then(|(_, s)| *s);
             // The BSP's own `scenario sky index`, never the stale stored
@@ -482,7 +483,7 @@ mod tests {
     fn riverworld_like(checksum: i32) -> (PvsRepairInputs, PortalGraph) {
         let bsp_sky = [None, None, Some(0)];
         let mut g = PortalGraph {
-            family: Some(LevelFamily::Halo3),
+            family: Some(GameFamily::Halo3),
             bsps: vec![BspPortals {
                 index: 0,
                 clusters: bsp_sky

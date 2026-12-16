@@ -58,7 +58,8 @@ use blam_tags_definitions::structures::structure_bsp_definitions::{
 };
 
 use crate::objects::object_placement::{GameEngine, ObjectType};
-use crate::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
+use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use blam_tags::game::GameFamily;
 use crate::scenario::scenario_sky::ScenarioSky;
 use crate::tag_files::{TagLoadError, BackendTags, TagRef, decode_block};
 
@@ -67,7 +68,7 @@ use crate::tag_files::{TagLoadError, BackendTags, TagRef, decode_block};
 #[derive(Debug, Clone)]
 pub struct ScenarioModel {
     pub game: GameId,
-    pub family: LevelFamily,
+    pub family: GameFamily,
     /// The scenario's tag path.
     pub path: String,
     /// Path, lightmap reference, default sky, cubemap bitmaps, wind, default
@@ -533,15 +534,15 @@ pub fn scenario_load(p: &BackendTags, path: &str) -> Result<ScenarioModel, Scena
 /// `merge_halo1_children` (the game's and tag build's level, 2-ce §1.8).
 fn scenario_load_with(p: &BackendTags, path: &str, merge_halo1_children: bool) -> Result<ScenarioModel, ScenarioError> {
     let game = p.game();
-    let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
+    let family = game.family().ok_or(ScenarioError::UnsupportedGame(game))?;
     let root_tag = p.read_tag_shared("scenario", path)?;
     let root = root_tag.root();
     let mut b = Builder::new(game, family, path);
     b.read_root_tables(root);
 
     match family {
-        LevelFamily::Halo1 | LevelFamily::Halo4 => {
-            let children = if family == LevelFamily::Halo1 {
+        GameFamily::Halo1 | GameFamily::Halo4 => {
+            let children = if family == GameFamily::Halo1 {
                 if merge_halo1_children {
                     crate::scenario::scenario_children_halo1::load_children(p, root, &mut b.model.merges)
                 } else {
@@ -555,7 +556,7 @@ fn scenario_load_with(p: &BackendTags, path: &str, merge_halo1_children: bool) -
             layers.extend(children.iter().map(|(child, source)| Layer::child(child.root(), *source, family)));
             b.read_layers(&mut layers);
         }
-        LevelFamily::Halo2 | LevelFamily::Halo3 | LevelFamily::Reach => {
+        GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach => {
             let resources = crate::scenario::scenario_resources::load_resources(p, root, &mut b.model.merges);
             let mut layers = crate::scenario::scenario_resources::layers(root, &resources, &b.bsp_paths, game);
             b.read_layers(&mut layers);
@@ -563,7 +564,7 @@ fn scenario_load_with(p: &BackendTags, path: &str, merge_halo1_children: bool) -
     }
     b.finish();
     let mut model = b.model;
-    if family == LevelFamily::Halo4 {
+    if family == GameFamily::Halo4 {
         // Placements and names are in place, so the structure objects go
         // after their type's run and their names after the merged names.
         model.structure_meta = Some(crate::scenario::structure_meta_halo4::structure_meta_merge_halo4(p, &mut model));
@@ -660,8 +661,8 @@ impl<'a> Layer<'a> {
     /// A child scenario: every block appended, except the nine Halo CE never
     /// merges (`scenario_merge_child_scenarios` CE MCC `0x8733D0`: skies among
     /// them; the BSPs, scripts and AI blocks are not read here anyway).
-    fn child(root: TagStruct<'a>, source: PlacementSource, family: LevelFamily) -> Self {
-        let categories = Category::ALL.iter().copied().filter(|c| !(family == LevelFamily::Halo1 && *c == Category::Skies)).collect();
+    fn child(root: TagStruct<'a>, source: PlacementSource, family: GameFamily) -> Self {
+        let categories = Category::ALL.iter().copied().filter(|c| !(family == GameFamily::Halo1 && *c == Category::Skies)).collect();
         Layer::new(root, source, categories, BlockNames::SCENARIO, false, None)
     }
 
@@ -822,7 +823,7 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(game: GameId, family: LevelFamily, path: &str) -> Self {
+    fn new(game: GameId, family: GameFamily, path: &str) -> Self {
         Builder {
             game,
             model: ScenarioModel {

@@ -34,7 +34,7 @@ use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::{TagBlock, TagFieldData, TagStruct};
 
 use crate::scenario::scenario::{MergeLog, MergeSource, PlacementSource, ScenarioError, tag_ref};
-use crate::scenario::scenario_constants::LevelFamily;
+use blam_tags::game::GameFamily;
 use crate::tag_files::BackendTags;
 
 // ---------------------------------------------------------------------------
@@ -305,13 +305,13 @@ pub fn read_ai_shapes(root: TagStruct<'_>, game: GameId) -> AiShapes {
 /// `hints[]`. The other games: the same as [`read_ai_shapes`].
 pub fn read_ai_shapes_merged(p: &BackendTags, path: &str) -> Result<AiShapes, ScenarioError> {
     let game = p.game();
-    let family = LevelFamily::of(game).ok_or(ScenarioError::UnsupportedGame(game))?;
+    let family = game.family().ok_or(ScenarioError::UnsupportedGame(game))?;
     let root_tag = p.read_tag_shared("scenario", path)?;
     let root = root_tag.root();
     let mut out = AiShapes::new(game);
     let mut r = Notes::default();
     read_root(root, game, PlacementSource::Scenario, &mut out, &mut r);
-    if family == LevelFamily::Halo4 {
+    if family == GameFamily::Halo4 {
         let mut merges = MergeLog::default();
         let children = crate::scenario::scenario_children_halo4::load_children(p, root, &mut merges);
         for (tag, source) in &children {

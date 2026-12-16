@@ -8,7 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use blam_sim::physics::collisions::{BspCollision, LeafLocator, LevelCollision};
-use blam_sim::scenario::scenario_constants::{BspIndex, BspMask, LevelFamily};
+use blam_sim::scenario::scenario_constants::{BspIndex, BspMask};
+use blam_tags::game::GameFamily;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::tag_files::BackendTags;
 use blam_tags::TagFile;
@@ -138,7 +139,7 @@ impl LeafLocator for TestLocator {
 /// Halo CE and Halo 2).
 pub struct Level {
     pub game: GameId,
-    pub family: LevelFamily,
+    pub family: GameFamily,
     pub path: String,
     pub scenario: TagFile,
     pub bsps: Vec<(BspIndex, TagFile)>,
@@ -152,7 +153,7 @@ impl Level {
     /// skipped).
     pub fn load(kit: &mut BackendTags, path: &str, mask: Option<BspMask>) -> Option<Level> {
         let game = kit.game();
-        let family = LevelFamily::of(game)?;
+        let family = game.family()?;
         let scenario = kit.read_tag("scenario", path).ok()?;
         let paths = bsp_paths(&scenario);
         let mask = mask.unwrap_or(BspMask::single(0));

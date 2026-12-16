@@ -124,7 +124,7 @@ pub struct SceneryFunctions {
 
 impl SceneryFunctions {
     /// For `object` (its `model`'s variants, damage info), `game`'s rules.
-    pub fn read(game: crate::objects::object_functions::RestGame, object: &blam_tags::TagFile, model: Option<&blam_tags::TagFile>) -> Self {
+    pub fn read(game: blam_tags::game::GameFamily, object: &blam_tags::TagFile, model: Option<&blam_tags::TagFile>) -> Self {
         use crate::tag_files::tag_fields::elements;
         let effect = u32::from_be_bytes(*b"effe");
         Self {
@@ -420,7 +420,7 @@ impl<'a> EffectScenery<'a> {
         // object only when it starts something at rest: the gen3 games by
         // its functions' values ([`SceneryFunctions`]), placement by
         // placement; other games while a scale is unset.
-        let rest_game = crate::objects::object_functions::RestGame::of(self.game);
+        let rest_game = self.game.family().filter(|family| !family.is_dx9());
         // Halo 2 the same way (H2-FX-AUDIT): `sub_7D2530` (MCC
         // halo2_mcc_tool) runs an attached effect while
         // `object_get_function_value` (0xA75D90) answers its A scale active,
