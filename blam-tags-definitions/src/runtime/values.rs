@@ -26,7 +26,7 @@ impl TagDecode for StringId {
 }
 
 /// A reference to another tag: its group tag and path, or none.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct TagReference {
     pub group: Option<u32>,
     pub path: String,

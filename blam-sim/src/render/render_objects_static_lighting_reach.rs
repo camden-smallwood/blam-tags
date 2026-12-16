@@ -28,7 +28,8 @@ use crate::scenario::scenario_constants::BspMask;
 use crate::scenario::scenario_lightmap_reach::{VmfTerms, reach_probe};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::scaled;
 use blam_tags::math::real_math::unit_or_unchanged;
 use crate::render::render_exposure::{DEFAULT_DUAL_VMF, DEFAULT_LIGHT_COLOR, DEFAULT_LIGHT_DIRECTION};
@@ -117,7 +118,7 @@ fn flag_names(s: &TagStruct<'_>, field: &str) -> Vec<String> {
     s.read_flag_names(field).unwrap_or_default().into_iter().map(|(_, n)| n).collect()
 }
 
-fn definition_lighting(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDefinitionLighting> {
+fn definition_lighting(p: &BackendTags, definition: &TagReference, warnings: &mut Vec<String>) -> Option<ReachDefinitionLighting> {
     let tag = read_tag(p, definition, warnings)?;
     let root = tag.root();
     let object = object_struct(root, 0)?;
@@ -128,7 +129,7 @@ fn definition_lighting(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<
         always_on_ceiling: has("object is always on the ceiling"),
         ..ReachDefinitionLighting::default()
     };
-    if definition.group == "vehicle" {
+    if definition.group == Some(u32::from_be_bytes(*b"vehi")) {
         let types = root.field("physics types").and_then(|f| f.as_struct());
         let t = types.and_then(|s| s.fields().filter(|f| f.field_type() == TagFieldType::Block).position(|f| f.as_block().is_some_and(|b| !b.is_empty())));
         out.flying = t.is_some_and(|t| t < 32 && (1u32 << t) & 0x2924 != 0);
@@ -154,11 +155,11 @@ pub fn reach_object_lighting_inputs_load(p: &BackendTags, level: &Level) -> Reac
     let shared = object_lighting_inputs_load(p, level);
     let mut warnings = shared.warnings;
     let m = &level.scenario;
-    let mut cache: HashMap<(String, String), Option<ReachDefinitionLighting>> = HashMap::new();
+    let mut cache: HashMap<(Option<u32>, String), Option<ReachDefinitionLighting>> = HashMap::new();
     let mut definitions = vec![None; m.placements.len()];
     for o in &level.objects {
         let Some(def) = m.placements.get(o.placement as usize).and_then(|pl| pl.definition.as_ref()) else { continue };
-        let key = (def.group.clone(), def.path.to_ascii_lowercase());
+        let key = (def.group, def.path.to_ascii_lowercase());
         definitions[o.placement as usize] = *cache.entry(key).or_insert_with(|| definition_lighting(p, def, &mut warnings));
     }
     ReachObjectLightingInputs { definitions, airprobe_names: shared.airprobe_names, big_vehicle_use_center_point: shared.big_vehicle_use_center_point, warnings }

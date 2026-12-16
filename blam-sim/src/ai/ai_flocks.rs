@@ -49,7 +49,8 @@ use crate::physics::collision_bsp::CollisionTestFlags;
 use blam_tags::math::matrix_math::euler_basis;
 use crate::scenario::scenario_constants::BspMask;
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::TagStruct;
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
 use crate::sky_atm::atmosphere::FlockRandom;
@@ -79,19 +80,18 @@ pub struct FlockInstance {
     pub one_creature_per_source: bool,
     pub sources: Vec<FlockSourceDef>,
     /// `creature palette[boid creature]`.
-    pub creature: Option<TagRef>,
+    pub creature: Option<TagReference>,
     pub boid_count: (i16, i16),
     pub scale: (f32, f32),
 }
 
-/// A tag reference field as a [`TagRef`] (the group's name from its tag).
-fn tag_ref(s: &TagStruct<'_>, name: &str) -> Option<TagRef> {
+/// A tag reference field as a [`TagReference`] (the group's name from its tag).
+fn tag_ref(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
     let (group, path) = s.read_tag_ref_with_group(name)?;
     if path.is_empty() {
         return None;
     }
-    let group = blam_tags::paths::group_tag_to_extension(group).unwrap_or_default();
-    Some(TagRef { group: group.to_owned(), path })
+    Some(TagReference { group: Some(group), path })
 }
 
 fn has_flag(s: &TagStruct<'_>, field: &str, flag: &str) -> bool {
@@ -99,7 +99,7 @@ fn has_flag(s: &TagStruct<'_>, field: &str, flag: &str) -> bool {
 }
 
 /// The palette `name`'s entries, each its reference `field`.
-fn palette(scenario: &TagStruct<'_>, name: &str, field: &str) -> Vec<Option<TagRef>> {
+fn palette(scenario: &TagStruct<'_>, name: &str, field: &str) -> Vec<Option<TagReference>> {
     scenario.field(name).and_then(|f| f.as_block()).map(|b| b.iter().map(|e| tag_ref(&e, field)).collect()).unwrap_or_default()
 }
 
@@ -111,7 +111,7 @@ pub fn flock_instances_read(scenario: &TagStruct<'_>) -> Vec<FlockInstance> {
     let Some(block) = scenario.field("flocks").and_then(|f| f.as_block()) else {
         return Vec::new();
     };
-    let entry = |list: &[Option<TagRef>], index: i16| usize::try_from(index).ok().and_then(|i| list.get(i).cloned().flatten());
+    let entry = |list: &[Option<TagReference>], index: i16| usize::try_from(index).ok().and_then(|i| list.get(i).cloned().flatten());
     block
         .iter()
         .map(|f| {
@@ -157,7 +157,7 @@ pub struct FlockCreature {
     pub flock: usize,
     /// The source it was made at.
     pub source: usize,
-    pub creature: TagRef,
+    pub creature: TagReference,
     pub position: [f32; 3],
     /// Radians about world up.
     pub yaw: f32,
@@ -203,7 +203,7 @@ pub fn flock_creatures(
     flocks: &[FlockInstance],
     active: BspMask,
     seed: u64,
-    flying: &mut dyn FnMut(&TagRef) -> bool,
+    flying: &mut dyn FnMut(&TagReference) -> bool,
     ground: &mut dyn FnMut([f32; 3], [f32; 3]) -> Option<[f32; 3]>,
 ) -> Vec<FlockCreature> {
     let mut out = Vec::new();
@@ -253,9 +253,9 @@ pub fn flock_creatures(
 /// `p` for their `flying` flag, the down test against the level's active
 /// collision. Read failures land in `warnings`.
 pub fn level_flock_creatures(level: &Level, flocks: &[FlockInstance], p: &BackendTags, seed: u64, warnings: &mut Vec<String>) -> Vec<FlockCreature> {
-    let mut known: HashMap<TagRef, bool> = HashMap::new();
-    let mut flying = |r: &TagRef| -> bool {
-        *known.entry(r.clone()).or_insert_with(|| match p.read_tag(&r.group, &r.path) {
+    let mut known: HashMap<TagReference, bool> = HashMap::new();
+    let mut flying = |r: &TagReference| -> bool {
+        *known.entry(r.clone()).or_insert_with(|| match p.read_reference(r) {
             Ok(tag) => {
                 let root = tag.root();
                 root.field("physics").and_then(|f| f.as_struct()).is_some_and(|s| has_flag(&s, "flags", "flying"))
@@ -281,8 +281,8 @@ pub fn level_flock_creatures(level: &Level, flocks: &[FlockInstance], p: &Backen
 mod tests {
     use super::*;
 
-    fn gull() -> TagRef {
-        TagRef { group: "creature".into(), path: "objects\\creatures\\gull".into() }
+    fn gull() -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(*b"crea")), path: "objects\\creatures\\gull".into() }
     }
 
     fn flock(sources: Vec<FlockSourceDef>) -> FlockInstance {

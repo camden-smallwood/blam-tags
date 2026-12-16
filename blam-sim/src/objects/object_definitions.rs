@@ -21,7 +21,8 @@ use crate::models::render_models::{node_world_transforms, skeleton_nodes};
 use crate::objects::object_functions::ObjectFunctions;
 use crate::render::render_objects_reach::reach_model_lod_postprocess;
 use crate::render::render_objects_static_lighting::LightmapShadowMode;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 #[allow(unused_imports, reason = "doc links")]
 use crate::objects::object_placement::LevelObjects;
 
@@ -39,7 +40,7 @@ pub struct InitialPermutation {
 /// One `attachments` element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectAttachment {
-    pub kind: TagRef,
+    pub kind: TagReference,
     pub marker: String,
     /// `change color`: `None` for `none`, else the change colour's index.
     pub change_color: Option<usize>,
@@ -60,7 +61,7 @@ pub struct VariantObject {
     pub child_marker: String,
     /// Empty: the child's `default model variant`.
     pub child_variant: String,
-    pub child: TagRef,
+    pub child: TagReference,
 }
 
 /// A child object a model variant created (`object_create_children`).
@@ -77,7 +78,7 @@ pub struct VariantChild {
 /// What a definition gives its objects.
 #[derive(Clone, Default)]
 pub struct Halo3ObjectDefinition {
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// An index into [`LevelObjects::models`].
     pub model: Option<u32>,
     pub bounding_radius: f32,
@@ -261,19 +262,19 @@ impl Halo3ObjectModel {
     }
 }
 
-/// A `tag_reference` field as a [`TagRef`] (group name, path without
+/// A `tag_reference` field as a [`TagReference`] (group name, path without
 /// extension); `None` when empty.
-pub fn tag_ref(s: &TagStruct<'_>, name: &str) -> Option<TagRef> {
+pub fn tag_ref(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
     let (group, path) = s.read_tag_ref_with_group(name)?;
     if path.is_empty() {
         return None;
     }
-    let group = blam_tags::paths::group_tag_to_extension(group)?;
+    let name = blam_tags::paths::group_tag_to_extension(group)?;
     let path = match path.rsplit_once('.') {
-        Some((stem, extension)) if extension.eq_ignore_ascii_case(group) => stem.to_owned(),
+        Some((stem, extension)) if extension.eq_ignore_ascii_case(name) => stem.to_owned(),
         _ => path,
     };
-    Some(TagRef { group: group.to_owned(), path })
+    Some(TagReference { group: Some(group), path })
 }
 
 /// Whether flags field `field` has the option `name` set (comments after
@@ -302,7 +303,7 @@ fn rgb(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
 #[derive(Default)]
 pub struct ObjectTables {
     pub definitions: Vec<Halo3ObjectDefinition>,
-    pub(crate) by_definition: HashMap<TagRef, Option<u32>>,
+    pub(crate) by_definition: HashMap<TagReference, Option<u32>>,
     pub models: Vec<Halo3ObjectModel>,
     pub(crate) by_render_model: HashMap<String, Option<u32>>,
     pub warnings: Vec<String>,
@@ -324,18 +325,18 @@ impl ObjectTables {
         Self { definitions: seed.definitions.clone(), by_definition, models: seed.models.clone(), by_render_model, warnings: Vec::new() }
     }
 
-    pub fn read(&mut self, p: &BackendTags, r: &TagRef) -> Option<blam_tags::TagFile> {
-        match p.read_tag(&r.group, &r.path) {
+    pub fn read(&mut self, p: &BackendTags, r: &TagReference) -> Option<blam_tags::TagFile> {
+        match p.read_reference(r) {
             Ok(tag) => Some(tag),
             Err(error) => {
-                self.warnings.push(format!("{} {}: {error}", r.group, r.path));
+                self.warnings.push(format!("{} {}: {error}", crate::tag_files::reference_group_name(r), r.path));
                 None
             }
         }
     }
 
     /// The definition at `r`, read on first use.
-    pub fn definition(&mut self, p: &BackendTags, r: &TagRef) -> Option<u32> {
+    pub fn definition(&mut self, p: &BackendTags, r: &TagReference) -> Option<u32> {
         if let Some(&known) = self.by_definition.get(r) {
             return known;
         }
@@ -348,11 +349,11 @@ impl ObjectTables {
         index
     }
 
-    fn read_definition(&mut self, p: &BackendTags, r: &TagRef) -> Option<Halo3ObjectDefinition> {
+    fn read_definition(&mut self, p: &BackendTags, r: &TagReference) -> Option<Halo3ObjectDefinition> {
         let tag = self.read(p, r)?;
         let root = tag.root();
         let Some(object) = object_struct(root, 0) else {
-            self.warnings.push(format!("{} {}: no object struct", r.group, r.path));
+            self.warnings.push(format!("{} {}: no object struct", crate::tag_files::reference_group_name(r), r.path));
             return None;
         };
         // Reach's and Halo 4's loaders fill a radius <= 0 (and the offset) from
@@ -420,7 +421,7 @@ impl ObjectTables {
         out.cloth = elements(&object, "widgets")
             .iter()
             .chain(&elements(&object, "attachments"))
-            .any(|e| tag_ref(e, "type").is_some_and(|kind| kind.group == "cloth"));
+            .any(|e| tag_ref(e, "type").is_some_and(|kind| kind.group == Some(u32::from_be_bytes(*b"clwd"))));
         let model = tag_ref(&object, "model");
         let model_tag = model.as_ref().and_then(|model| self.read(p, model));
         // Each gen3 family's exporters at rest (`Halo3TypeExports::game`):
@@ -458,7 +459,7 @@ impl ObjectTables {
                 .collect();
             // `calculate_physics_bounding_sphere` (S `0x1404E6AF0`) applies to
             // a crate whose definition stores no radius.
-            if r.group == "crate" && stored_radius <= 0.0 && matches!(p.game(), blam_tags::game::GameId::Halo3 | blam_tags::game::GameId::Halo3Odst)
+            if r.group == Some(u32::from_be_bytes(*b"bloc")) && stored_radius <= 0.0 && matches!(p.game(), blam_tags::game::GameId::Halo3 | blam_tags::game::GameId::Halo3Odst)
                 && let Some(physics) = tag_ref(&m, "physics_model").and_then(|r| self.read(p, &r))
             {
                 let model = crate::physics::havok_broadphase_halo3::read_physics_model(&physics.root());
@@ -476,7 +477,7 @@ impl ObjectTables {
     }
 
     /// The render model at `r`, read on first use.
-    fn model(&mut self, p: &BackendTags, r: &TagRef, lod: Option<String>) -> Option<u32> {
+    fn model(&mut self, p: &BackendTags, r: &TagReference, lod: Option<String>) -> Option<u32> {
         if let Some(&known) = self.by_render_model.get(&r.path) {
             return known;
         }
@@ -499,7 +500,7 @@ impl ObjectTables {
 /// One object definition and its render model, read alone (a sky's scenery,
 /// for its attachments and markers); the definition's `model` index is
 /// cleared, as the model comes beside it. Read failures land in `warnings`.
-pub fn halo3_object_definition(p: &BackendTags, r: &TagRef, warnings: &mut Vec<String>) -> Option<(Halo3ObjectDefinition, Option<Halo3ObjectModel>)> {
+pub fn halo3_object_definition(p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Option<(Halo3ObjectDefinition, Option<Halo3ObjectModel>)> {
     let mut tables = ObjectTables::default();
     let index = tables.definition(p, r);
     warnings.append(&mut tables.warnings);

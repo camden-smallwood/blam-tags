@@ -714,8 +714,8 @@ pub fn ce_build_level_object(
     let facts = placement.and_then(|p| p.definition.as_ref()).and_then(|definition| {
         caches
             .facts_of
-            .entry(format!("{}.{}", definition.path.to_ascii_lowercase(), definition.group))
-            .or_insert_with(|| match provider.read_tag(&definition.group, &definition.path) {
+            .entry(format!("{}.{}", definition.path.to_ascii_lowercase(), blam_sim::tag_files::reference_group_name(definition)))
+            .or_insert_with(|| match provider.read_reference(definition) {
                 Ok(tag) => Some(Rc::new(definition_facts(&tag))),
                 Err(error) => {
                     notes.push(format!("{}: {error:?}", definition.path));
@@ -788,7 +788,7 @@ pub fn ce_build_level_object(
     // Its dynamic lights, at its markers, and its lights' lens flares; none
     // for a placement the game creates only by script (`runs_at_rest`:
     // its attachments start when `object_create` makes it).
-    if facts.attachments.iter().any(|a| a.tag.group == "light")
+    if facts.attachments.iter().any(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh")))
         && blam_sim::effects::effect_scenery::runs_at_rest(blam_tags::game::GameId::HaloCe, placement)
         && let Some(markers) = builder.markers(&model)
     {

@@ -34,7 +34,7 @@ use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::geometry::lightprobe_definitions::{DualVmfProbe, StoredProbe};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, PerVertexBlock, PerVertexEncoding};
-use crate::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::unit_unless_under_1e_4;
 
 /// The four lighting vectors a dual-vMF sample is (`vmf terms[16]`, the
@@ -283,7 +283,7 @@ pub struct ReachBspLighting {
     /// `light direction texture reference`, `light intensity texture
     /// reference`, `perpixel compression scalar`; `None` for a per-vertex
     /// only lightmap (m10_000) or no lightmap.
-    pub per_pixel: Option<(TagRef, TagRef, f32)>,
+    pub per_pixel: Option<(TagReference, TagReference, f32)>,
     /// Per `bsp per-vertex data` block.
     pub per_vertex: Vec<Option<PerVertexBuffer>>,
     /// Per cluster.

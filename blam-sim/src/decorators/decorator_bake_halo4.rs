@@ -21,7 +21,8 @@ use crate::decorators::decorator_bake_reach::{DecoratorLod, ReachDecoratorInputs
 use blam_tags::math::unit_vector_quantization::pack_uhend3n;
 use crate::geometry::geometry_sampling::read_tag;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use crate::geometry::geometry_sampling::LevelSampling;
 use crate::geometry::geometry_sampling_halo4::{Halo4Sample, Halo4SampleOutcome, Halo4Sampling, halo4_sample, sh_evaluate};
 use crate::scenario::scenario_constants::BspIndex;
@@ -239,7 +240,7 @@ fn block_bounds(members: &[usize], built: &[Built], inputs: &[ReachDecoratorPlac
     (lo, size, centre, radius)
 }
 
-fn read_set_definition(p: &BackendTags, set: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
+fn read_set_definition(p: &BackendTags, set: &TagReference, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
     let tag = read_tag(p, set, warnings)?;
     let root = tag.root();
     let real = |n: &str| root.read_real(n).unwrap_or(0.0);

@@ -47,7 +47,8 @@ use crate::scenario::scenario::{
 };
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// A `scenario attached effects` or `scenario attached lens flares` element.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,7 +56,7 @@ pub struct AttachedMarker {
     /// The cutscene flag it sits at (a [`ScenarioModel::cutscene_flags`]
     /// index).
     pub flag: u32,
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub bsp: BspIndex,
 }
 
@@ -63,12 +64,12 @@ pub struct AttachedMarker {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttachedLightCone {
     pub flag: u32,
-    pub light_cone: Option<TagRef>,
+    pub light_cone: Option<TagReference>,
     pub color: RealArgbColor,
     pub length: f32,
     pub width: f32,
     pub intensity: f32,
-    pub intensity_curve: Option<TagRef>,
+    pub intensity_curve: Option<TagReference>,
     pub bsp: BspIndex,
 }
 
@@ -146,7 +147,7 @@ pub fn structure_meta_merge_halo4(p: &BackendTags, m: &mut ScenarioModel) -> Str
     for b in 0..m.bsps.len() {
         let Some(r) = m.bsps[b].structure_metadata.clone() else { continue };
         let Ok(bsp) = BspIndex::try_from(b) else { continue };
-        let tag = match p.read_tag_shared(&r.group, &r.path) {
+        let tag = match p.read_reference_shared(&r) {
             Ok(t) => t,
             Err(e) => {
                 out.warnings.push(format!("bsp {b} {}: {e}", r.path));
@@ -157,7 +158,7 @@ pub fn structure_meta_merge_halo4(p: &BackendTags, m: &mut ScenarioModel) -> Str
         let source = PlacementSource::Merged(m.merges.sources.len() as u16);
         let root = tag.root();
         let blocks = ["Effects markers", "Light Cones", "Objects", "Airprobes"].iter().map(|name| ((*name).to_owned(), block_len(&root, name))).collect();
-        m.merges.sources.push(MergeSource { group: r.group.clone(), path: r.path, blocks });
+        m.merges.sources.push(MergeSource { group: crate::tag_files::reference_group_name(&r).to_owned(), path: r.path, blocks });
         copy_markers(m, &root, bsp, &mut out);
         copy_objects(m, &root, bsp, source, &mut out);
         copy_airprobes(&root, bsp, &mut out);
@@ -203,8 +204,8 @@ fn copy_markers(m: &mut ScenarioModel, root: &TagStruct<'_>, bsp: BspIndex, out:
     for e in elements(root, "Effects markers") {
         let flag = add_flag(m, &e, out);
         match tag_ref_field(&e, "optional attached effect") {
-            Some(t) if t.group == "effect" => out.attached_effects.push(AttachedMarker { flag, tag: t, bsp }),
-            Some(t) if t.group == "lens_flare" => out.attached_lens_flares.push(AttachedMarker { flag, tag: t, bsp }),
+            Some(t) if t.group == Some(u32::from_be_bytes(*b"effe")) => out.attached_effects.push(AttachedMarker { flag, tag: t, bsp }),
+            Some(t) if t.group == Some(u32::from_be_bytes(*b"lens")) => out.attached_lens_flares.push(AttachedMarker { flag, tag: t, bsp }),
             _ => out.bare_markers += 1,
         }
     }
@@ -257,14 +258,14 @@ fn copy_objects(m: &mut ScenarioModel, root: &TagStruct<'_>, bsp: BspIndex, sour
     }
 
     // AddNewObjects.
-    let palette: Vec<Option<TagRef>> = elements(root, "Object Palette").iter().map(|e| tag_ref_field(e, "definition")).collect();
+    let palette: Vec<Option<TagReference>> = elements(root, "Object Palette").iter().map(|e| tag_ref_field(e, "definition")).collect();
     for e in elements(root, "Objects") {
         let Some(entry) = e.read_int_any("palette_index").filter(|&i| i >= 0) else {
             out.warnings.push(format!("bsp {bsp}: structure object {} has palette entry == NONE", e.read_string("name").unwrap_or_default()));
             continue;
         };
         let definition = palette.get(entry as usize).cloned().flatten();
-        let Some(kind) = definition.as_ref().and_then(|d| object_type_from_group(&d.group)) else {
+        let Some(kind) = definition.as_ref().and_then(|d| object_type_from_group(crate::tag_files::reference_group_name(d))) else {
             out.warnings.push(format!("bsp {bsp}: structure object {entry} has no valid object type"));
             continue;
         };

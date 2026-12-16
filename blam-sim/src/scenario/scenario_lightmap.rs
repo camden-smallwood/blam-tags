@@ -37,25 +37,26 @@ use blam_tags_definitions::scenario::scenario_lightmap_definitions::{
 use blam_tags::render_model::RenderMeshPart;
 use crate::geometry::lightprobe_definitions::{DualVmfProbe, HalfSh9Probe, Halo4Probe, Sh9Rgb, StoredProbe};
 use crate::structures::structures::{LightmappingPolicy, StructureBspModel, StructureError, index16, is_gen3, tag_ref_field};
-use crate::tag_files::{TagRef, decode_block};
+use crate::tag_files::decode_block;
+use blam_tags_definitions::runtime::TagReference;
 
 /// How a BSP is lit, by family.
 #[derive(Debug, Clone)]
 pub enum LightmapKind {
-    Halo1Pages { bitmap: TagRef },
-    Halo2 { bitmaps: TagRef, truecolor: Option<TagRef> },
+    Halo1Pages { bitmap: TagReference },
+    Halo2 { bitmaps: TagReference, truecolor: Option<TagReference> },
     /// `compression[k]` = `compression vectors[2k]` (with a zero `w`), for k
     /// in 0..5: the five scales the decode uses, in the order of the
     /// `p_lightmap_compress_constant_0.xyz, _1.xy` it reads them from (1-h3
     /// §3.2).
-    Halo3Sh { lightprobe: TagRef, intensity: TagRef, compression: [[f32; 4]; 5] },
+    Halo3Sh { lightprobe: TagReference, intensity: TagReference, compression: [[f32; 4]; 5] },
     /// `a` = `light direction texture reference`, `b` = `light intensity
     /// texture reference`, `scale` = `perpixel compression scalar` (1-reach
     /// §3.2).
-    ReachDualVmf { a: TagRef, b: TagRef, scale: f32 },
+    ReachDualVmf { a: TagReference, b: TagReference, scale: f32 },
     /// In [`HALO4_TEXTURES`] order, a NONE reference left empty so each slot
     /// keeps its place.
-    Halo4Vmf { textures: Vec<TagRef> },
+    Halo4Vmf { textures: Vec<TagReference> },
 }
 
 /// The slots of [`LightmapKind::Halo4Vmf`]'s textures (1-h4 §3.1 +60…+172).
@@ -243,9 +244,9 @@ pub struct ObjectProbe {
 pub struct ScenarioLightmapInfo {
     /// Halo 3 / ODST `per-pxiel lightmap BSPs` (set 0); Reach and Halo 4
     /// `lightmap BSP references`, one per scenario BSP in order.
-    pub per_pixel: Vec<Option<TagRef>>,
+    pub per_pixel: Vec<Option<TagReference>>,
     /// Halo 3 / ODST `per-vertex lightmap BSPs` (set 1).
-    pub per_vertex: Vec<Option<TagRef>>,
+    pub per_vertex: Vec<Option<TagReference>>,
     pub airprobes: Vec<AirProbe>,
     pub scenery_probes: Vec<ObjectProbe>,
     pub machine_probes: Vec<ObjectProbe>,
@@ -517,7 +518,7 @@ fn read_object_probes(root: TagStruct<'_>, game: GameId) -> (Vec<AirProbe>, Vec<
 /// A scenario lightmap tag's references and probes.
 pub fn scenario_lightmap_read(sldt: &TagFile, game: GameId) -> ScenarioLightmapInfo {
     let root = sldt.root();
-    let refs = |block: &str, field: &str| -> Vec<Option<TagRef>> {
+    let refs = |block: &str, field: &str| -> Vec<Option<TagReference>> {
         root.field_path(block)
             .and_then(|f| f.as_block())
             .map(|b| b.iter().map(|e| tag_ref_field(&e, field)).collect())
@@ -839,8 +840,8 @@ fn read_triangle_mapping(root: &TagStruct<'_>) -> Vec<Vec<u32>> {
 
 /// Whether a material is a `shader_foliage` (render method group `rmfl`):
 /// never lightmapped on a cluster.
-fn is_foliage(material: Option<&TagRef>) -> bool {
-    material.is_some_and(|m| m.group == "shader_foliage")
+fn is_foliage(material: Option<&TagReference>) -> bool {
+    material.is_some_and(|m| m.group == Some(u32::from_be_bytes(*b"rmfl")))
 }
 
 /// How a cluster part is lit: Halo 3 / ODST by the cluster's record (MCC
@@ -852,7 +853,7 @@ pub fn cluster_part_lighting(
     lightmap: Option<&LightmapBsp>,
     cluster: usize,
     part: &RenderMeshPart,
-    material: Option<&TagRef>,
+    material: Option<&TagReference>,
 ) -> LightmapRecordKind {
     let Some(lightmap) = lightmap else { return LightmapRecordKind::DefaultSky };
     match game {
@@ -921,7 +922,7 @@ pub fn lightmap_bsp_for(bsp: i16, candidates: &[&TagFile]) -> Option<usize> {
 /// intensity array (BC3, 3 layers); Halo 4 the set [`HALO4_TEXTURES`] slots;
 /// Halo 2 the page group; Halo CE the page group. Each reads as stored with
 /// [`crate::bitmaps::bitmap_stored::stored_bitmap`].
-pub fn lightmap_bitmap_refs(lightmap: &LightmapBsp) -> Vec<TagRef> {
+pub fn lightmap_bitmap_refs(lightmap: &LightmapBsp) -> Vec<TagReference> {
     let mut out = Vec::new();
     match &lightmap.kind {
         LightmapKind::Halo1Pages { bitmap } => out.push(bitmap.clone()),

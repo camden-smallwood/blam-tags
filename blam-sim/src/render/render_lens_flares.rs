@@ -28,7 +28,8 @@ use crate::objects::lights::{Halo3Lights, OBJECT_FUNCTION_TIME};
 use crate::objects::object_definitions::{elements, halo3_object_definition, has_flag, tag_ref};
 use crate::objects::object_placement::LevelObjects;
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// The most flares a frame resolves (`lens_flares_create`'s table holds 256).
 pub const MAX_FLARES: usize = 256;
@@ -186,8 +187,8 @@ impl FlareTable {
     }
 }
 
-fn is_flare(r: &TagRef) -> bool {
-    r.group == "lens_flare"
+fn is_flare(r: &TagReference) -> bool {
+    r.group == Some(u32::from_be_bytes(*b"lens"))
 }
 
 /// An object attachment's two scale function names (empty for none), in the
@@ -240,8 +241,8 @@ impl AttachmentScales {
 /// drew at scale 1 and each effect attachment started, which lit every
 /// parked vehicle (warthog `headlights` effect flares on `fx_headlight`,
 /// mongoose `headlights`, banshee `running_lights` and `pod_flare`).
-pub fn attachment_scales(p: &BackendTags, tag: &TagRef) -> Vec<AttachmentScales> {
-    let Ok(file) = p.read_tag(&tag.group, &tag.path) else { return Vec::new() };
+pub fn attachment_scales(p: &BackendTags, tag: &TagReference) -> Vec<AttachmentScales> {
+    let Ok(file) = p.read_reference(tag) else { return Vec::new() };
     let Some(object) = crate::geometry::geometry_sampling::object_struct(file.root(), 0) else { return Vec::new() };
     read_attachment_scales(&object)
 }
@@ -259,7 +260,7 @@ pub fn read_attachment_scales(object: &TagStruct<'_>) -> Vec<AttachmentScales> {
 /// A `lens_flare` part of an effect's first event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectFlarePart {
-    pub flare: TagRef,
+    pub flare: TagReference,
     /// Its location's `marker name` (empty: the effect's own origin, here the
     /// attachment's marker `[inferred]`).
     pub marker: String,
@@ -359,7 +360,7 @@ pub fn read_effect_flare_parts(root: &TagStruct<'_>) -> Vec<EffectFlarePart> {
         .collect()
 }
 
-fn effect_flare_parts(p: &BackendTags, effect: &TagRef, warnings: &mut Vec<String>) -> Vec<EffectFlarePart> {
+fn effect_flare_parts(p: &BackendTags, effect: &TagReference, warnings: &mut Vec<String>) -> Vec<EffectFlarePart> {
     match p.read_tag("effect", &effect.path) {
         Ok(file) => read_effect_flare_parts(&file.root()),
         Err(error) => {
@@ -477,7 +478,7 @@ pub fn flare_sources_with(
                     tint: attachment.change_color.and_then(|c| object.change_colors.get(c).copied()).unwrap_or([1.0; 3]),
                     scale,
                 });
-            } else if attachment.kind.group == "effect" && scales_of.effect_starts(at_rest) {
+            } else if attachment.kind.group == Some(u32::from_be_bytes(*b"effe")) && scales_of.effect_starts(at_rest) {
                 let effect_scales = if scaled { scales_of.effect_scales(at_rest) } else { [1.0; 2] };
                 let parts = effects.entry(attachment.kind.path.to_ascii_lowercase()).or_insert_with(|| effect_flare_parts(p, &attachment.kind, &mut out.warnings)).clone();
                 for (part_index, part) in parts.iter().enumerate() {
@@ -590,7 +591,7 @@ mod tests {
         assert_eq!(scales("", "dim").effect_scales(functions), [1.0, 0.25]);
 
         let part = |scales: [bool; 2]| EffectFlarePart {
-            flare: TagRef { group: "lens_flare".into(), path: "f".into() },
+            flare: TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: "f".into() },
             marker: String::new(),
             lasts: false,
             scales,

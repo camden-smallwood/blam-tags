@@ -951,7 +951,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             InstanceOrigin::Cluster { cluster, .. } => {
                 let mut per_vertex = None;
                 let parts = structure_parts(mesh, |part| {
-                    let foliage = method(part.material_index).is_some_and(|m| m.group == "shader_foliage");
+                    let foliage = method(part.material_index).is_some_and(|m| m.group == Some(u32::from_be_bytes(*b"rmfl")));
                     let lighting = cluster_part_lighting(part, &bsp.lighting, usize::from(cluster), foliage);
                     if matches!(lighting, ReachPartLighting::PerVertex { .. }) {
                         per_vertex = bsp.lighting.clusters.get(usize::from(cluster)).copied().flatten();

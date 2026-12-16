@@ -21,12 +21,13 @@ use blam_sim::render::render_patchy_fog_halo2::{
     Frame, PatchyFogDefinition, PatchyFogState, PatchyFogView, halo2_patchy_fog_load, patchy_fog_draws, render_patchy_fog,
 };
 use blam_sim::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog, PlanarFog};
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
-fn reference(path: &str) -> TagRef {
-    TagRef { group: "patchy_fog".to_owned(), path: path.to_owned() }
+fn reference(path: &str) -> TagReference {
+    TagReference { group: Some(u32::from_be_bytes(*b"fpch")), path: path.to_owned() }
 }
 
 #[test]
@@ -136,7 +137,7 @@ fn the_layers_sit_at_quarter_depths_with_the_games_opacity() {
 
 #[test]
 fn the_planar_fogs_block_blends_in_by_eye_depth() {
-    let planar_tag = TagRef { group: "planar_fog".to_owned(), path: "fogs\\water".to_owned() };
+    let planar_tag = TagReference { group: Some(u32::from_be_bytes(*b"fog ")), path: "fogs\\water".to_owned() };
     let block = PatchyFog { color: [1.0, 0.0, 0.0], density: (0.0, 1.0), distance: (0.0, 20.0), tag: Some(reference("fogs\\under")) };
     let level = Halo2FogLevel {
         planar_palette: vec![Some(PlanarFog { tag: planar_tag.clone(), patchy: Some((block, 0.5)), ..PlanarFog::default() })],

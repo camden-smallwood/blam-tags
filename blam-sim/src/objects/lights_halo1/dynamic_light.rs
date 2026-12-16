@@ -221,7 +221,7 @@ pub fn ce_object_lights(
     looks: &mut CeLightLooks,
 ) -> Vec<CeDynamicLight> {
     let mut out = Vec::new();
-    for attachment in attachments.iter().filter(|a| a.tag.group == "light") {
+    for attachment in attachments.iter().filter(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh"))) {
         let Some(definition) = assembly.lights.iter().find(|l| l.tag.path.eq_ignore_ascii_case(&attachment.tag.path)) else { continue };
         if !definition.dynamic {
             continue;

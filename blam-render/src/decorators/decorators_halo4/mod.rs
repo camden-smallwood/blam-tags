@@ -917,8 +917,8 @@ pub struct H4DecoratorsBuilt {
 
 /// The decorator set's own constants (module doc), by offset +100, +116,
 /// +132, and its `early cull` (+148).
-fn set_constants(p: &BackendTags, set: &blam_sim::tag_files::TagRef) -> (Vec<(String, [f32; 4])>, f32) {
-    let Ok(tag) = p.read_tag(&set.group, &set.path) else { return (Vec::new(), 0.0) };
+fn set_constants(p: &BackendTags, set: &blam_tags_definitions::runtime::TagReference) -> (Vec<(String, [f32; 4])>, f32) {
+    let Ok(tag) = p.read_reference(set) else { return (Vec::new(), 0.0) };
     let root = tag.root();
     let r = |name: &str| root.read_real(name).unwrap_or(0.0);
     let values = vec![
@@ -930,15 +930,15 @@ fn set_constants(p: &BackendTags, set: &blam_sim::tag_files::TagRef) -> (Vec<(St
 }
 
 /// The set's draw: its model's subparts, its explicit shader, its texture.
-fn set_draw(p: &BackendTags, source: &TagSource, shaders: &mut H4Shaders, set: Option<&blam_sim::tag_files::TagRef>, definition: &ReachDecoratorSetDefinition) -> Result<SetDraw, String> {
+fn set_draw(p: &BackendTags, source: &TagSource, shaders: &mut H4Shaders, set: Option<&blam_tags_definitions::runtime::TagReference>, definition: &ReachDecoratorSetDefinition) -> Result<SetDraw, String> {
     let model = definition.render_model.as_ref().ok_or("no render model")?;
-    let tag = p.read_tag(&model.group, &model.path).map_err(|e| format!("{}: {e:?}", model.path))?;
+    let tag = p.read_reference(model).map_err(|e| format!("{}: {e:?}", model.path))?;
     let base = extract_decorator_subparts(&tag).ok_or_else(|| format!("{}: no decorator geometry", model.path))?;
     drop(tag);
     // A LOD draws only if its model reference is set (M 0x1408F9E20).
     let mut geometries: [Option<DecoratorSubpartGeometry>; 4] = [Some(base), None, None, None];
     for (k, lod) in definition.lod_models.iter().enumerate() {
-        geometries[k + 1] = lod.as_ref().and_then(|r| p.read_tag(&r.group, &r.path).ok()).and_then(|t| extract_decorator_subparts(&t));
+        geometries[k + 1] = lod.as_ref().and_then(|r| p.read_reference(r).ok()).and_then(|t| extract_decorator_subparts(&t));
     }
     let index = *DECORATOR_EXPLICIT.get(usize::from(definition.render_shader)).ok_or_else(|| format!("render shader {} is no Halo 4 option", definition.render_shader))?;
     let reader = crate::host::loader(shaders.host(), source);
@@ -974,7 +974,7 @@ fn set_draw(p: &BackendTags, source: &TagSource, shaders: &mut H4Shaders, set: O
 pub fn h4_decorators_layer(
     scene: &mut Scene,
     bsps: &[Halo4BspDecorators],
-    definitions: &[(Option<blam_sim::tag_files::TagRef>, Option<ReachDecoratorSetDefinition>)],
+    definitions: &[(Option<blam_tags_definitions::runtime::TagReference>, Option<ReachDecoratorSetDefinition>)],
     p: &BackendTags,
     source: &TagSource,
     shaders: &mut H4Shaders,

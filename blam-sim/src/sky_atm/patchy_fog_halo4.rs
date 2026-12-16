@@ -75,7 +75,8 @@ use blam_tags::math::{RealPoint3d, RealQuaternion};
 use crate::structures::structure_lighting_info_halo4::halo4_function_bytes;
 use crate::sky_atm::atmosphere_fog_halo4::{Halo4Atmosphere, halo4_atmosphere_weights};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
 use blam_tags::math::real_math::distance;
@@ -123,7 +124,7 @@ const PITCH_SCALE: f32 = 0.94;
 /// `atmosphere_globals` (`atgf`): the patchy fog's global parameters.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo4AtmosphereGlobals {
-    pub fog_bitmap: Option<TagRef>,
+    pub fog_bitmap: Option<TagReference>,
     pub texture_repeat_rate: f32,
     pub distance_between_sheets: f32,
     pub depth_fade_factor: f32,
@@ -427,13 +428,13 @@ impl Halo4PatchyFogLevel {
 pub fn halo4_patchy_fog_load(p: &BackendTags, atmosphere: &Halo4Atmosphere) -> Halo4PatchyFogLevel {
     let mut out = Halo4PatchyFogLevel::default();
     if let Some(r) = &atmosphere.globals {
-        match p.read_tag_shared(&r.group, &r.path) {
+        match p.read_reference_shared(r) {
             Ok(t) => out.globals = Some(halo4_atmosphere_globals_read(t.root())),
             Err(e) => out.warnings.push(format!("atmosphere globals {}: {e}", r.path)),
         }
     }
     for (r, _) in &atmosphere.settings {
-        match p.read_tag_shared(&r.group, &r.path) {
+        match p.read_reference_shared(r) {
             Ok(t) => out.extras.push(halo4_fog_extras_read(t.root())),
             Err(e) => {
                 out.warnings.push(format!("atmosphere {}: {e}", r.path));

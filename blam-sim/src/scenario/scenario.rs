@@ -16,7 +16,7 @@
 //! resource tag, a child scenario) is a [`Layer`] read once, with index maps
 //! from its own block order into the merged model's for object names,
 //! editor folders and structure BSPs. Palette indices are resolved inside
-//! their own layer to a [`TagRef`], so a placement never carries a palette
+//! their own layer to a [`TagReference`], so a placement never carries a palette
 //! index that needs remapping. Device-group and palette indices into
 //! appended blocks are rebased by the merged count before the layer, as an
 //! append does.
@@ -61,7 +61,7 @@ use crate::objects::object_placement::{GameEngine, ObjectType};
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use blam_tags::game::GameFamily;
 use crate::scenario::scenario_sky::ScenarioSky;
-use crate::tag_files::{TagLoadError, BackendTags, TagRef, decode_block};
+use crate::tag_files::{TagLoadError, BackendTags, decode_block};
 
 /// A scenario with its resources merged: everything a level load needs from
 /// the scenario tag, owned and `Send`.
@@ -82,7 +82,7 @@ pub struct ScenarioModel {
     /// device map.
     pub zone_set_pvs: Vec<ZoneSetPvs>,
     pub skies: Vec<ScenarioSky>,
-    /// One list, tagged by [`ObjectType`]; palettes resolved to [`TagRef`].
+    /// One list, tagged by [`ObjectType`]; palettes resolved to [`TagReference`].
     /// In the family's creation order: object types in the engine's enum
     /// order, each block in element order.
     pub placements: Vec<Placement>,
@@ -93,16 +93,16 @@ pub struct ScenarioModel {
     pub light_volumes: Vec<LightPlacement>,
     pub cubemaps: Vec<ScenarioCubemap>,
     pub cluster_data: Vec<ScenarioClusterData>,
-    pub atmosphere_palette: Vec<TagRef>,
-    pub camera_fx_palette: Vec<TagRef>,
-    pub weather_palette: Vec<TagRef>,
+    pub atmosphere_palette: Vec<TagReference>,
+    pub camera_fx_palette: Vec<TagReference>,
+    pub weather_palette: Vec<TagReference>,
     /// `audio_cluster*` naming, for PVS repair.
     pub cutscene_flags: Vec<CutsceneFlag>,
-    pub structure_seams: Option<TagRef>,
+    pub structure_seams: Option<TagReference>,
     /// The scenario lightmap (`new lightmaps`, Halo 3 on).
-    pub lightmap: Option<TagRef>,
+    pub lightmap: Option<TagReference>,
     /// Halo 2's `global lighting`.
-    pub global_lighting: Option<TagRef>,
+    pub global_lighting: Option<TagReference>,
     /// `editor folders`, merged as the object names are.
     pub editor_folders: Vec<EditorFolder>,
     /// What came from which resource or child scenario.
@@ -116,24 +116,24 @@ pub struct ScenarioModel {
 /// One of the scenario's structure BSPs.
 #[derive(Debug, Clone, Default)]
 pub struct ScenarioBsp {
-    pub structure: Option<TagRef>,
+    pub structure: Option<TagReference>,
     /// Halo 2's `structure lightmap`; later games find their lightmap through
     /// [`ScenarioModel::lightmap`].
-    pub lightmap: Option<TagRef>,
+    pub lightmap: Option<TagReference>,
     /// `default sky`, a [`ScenarioModel::skies`] index (Halo 3 on).
     pub default_sky: Option<u16>,
     /// `flags`: `default sky enabled`.
     pub default_sky_enabled: bool,
     /// `cubemap bitmap group reference` (Halo 3, ODST, Reach) or
     /// `bsp specific cubemap` (Halo 4).
-    pub cubemap_bitmaps: Option<TagRef>,
-    pub wind: Option<TagRef>,
+    pub cubemap_bitmaps: Option<TagReference>,
+    pub wind: Option<TagReference>,
     /// `default instance fade start / end pixels` (Halo 3, ODST, Reach).
     pub default_instance_fade: Option<(i16, i16)>,
     /// `structure lighting_info` (Halo 3 on).
-    pub lighting_info: Option<TagRef>,
+    pub lighting_info: Option<TagReference>,
     /// Halo 4's `structure metadata`.
-    pub structure_metadata: Option<TagRef>,
+    pub structure_metadata: Option<TagReference>,
 }
 
 /// One zone set.
@@ -216,7 +216,7 @@ pub struct DevicePortals {
 #[derive(Debug, Clone)]
 pub struct Placement {
     pub kind: ObjectType,
-    pub definition: Option<TagRef>,
+    pub definition: Option<TagReference>,
     /// An [`ScenarioModel::object_names`] index.
     pub name: Option<u16>,
     pub position: RealPoint3d,
@@ -392,7 +392,7 @@ pub struct DeviceGroup {
 /// A scenario decal.
 #[derive(Debug, Clone, Default)]
 pub struct ScenarioDecal {
-    pub definition: Option<TagRef>,
+    pub definition: Option<TagReference>,
     pub position: RealPoint3d,
     /// Halo 3 on.
     pub rotation: Option<RealQuaternion>,
@@ -406,7 +406,7 @@ pub struct ScenarioDecal {
 /// 2's decorator palette (whose placements are baked in cache blocks).
 #[derive(Debug, Clone, Default)]
 pub struct DecoratorSet {
-    pub set: Option<TagRef>,
+    pub set: Option<TagReference>,
     pub placements: usize,
 }
 
@@ -414,7 +414,7 @@ pub struct DecoratorSet {
 /// object type (H2 2-h2 §1.2, H3 2-h3 §1.1).
 #[derive(Debug, Clone, Default)]
 pub struct LightPlacement {
-    pub definition: Option<TagRef>,
+    pub definition: Option<TagReference>,
     pub name: Option<u16>,
     pub position: RealPoint3d,
     pub rotation: RealEulerAngles3d,
@@ -438,7 +438,7 @@ pub struct ScenarioCubemap {
 /// One BSP's per-cluster palette choices as stored.
 #[derive(Debug, Clone, Default)]
 pub struct ScenarioClusterData {
-    pub bsp: Option<TagRef>,
+    pub bsp: Option<TagReference>,
     pub bsp_checksum: i32,
     pub centroids: Vec<RealPoint3d>,
     /// Per cluster: an [`ScenarioModel::atmosphere_palette`] index.
@@ -891,7 +891,7 @@ impl Builder {
 
         // Single references: read from the root struct by name (decoding the
         // whole `Scenario` would allocate every block).
-        let read_ref = |name: &str| -> Option<TagRef> {
+        let read_ref = |name: &str| -> Option<TagReference> {
             match root.field(name)?.value()? {
                 TagFieldData::TagReference(r) => {
                     let (group, path) = r.group_tag_and_name?;
@@ -1080,7 +1080,7 @@ impl Builder {
             return 0;
         }
         let (palette, _) = decode_block::<ScenarioObjectPaletteEntry>(layer.root, palette, game);
-        let palette: Vec<Option<TagRef>> = palette.iter().map(|e| tag_ref(&e.name)).collect();
+        let palette: Vec<Option<TagReference>> = palette.iter().map(|e| tag_ref(&e.name)).collect();
         let rebase = |g: Option<u32>| g.and_then(|g| u16::try_from(g).ok()).and_then(|g| g.checked_add(device_group_base));
         let out = self.by_type.entry(kind).or_default();
         for (i, e) in elements.iter().enumerate() {
@@ -1311,7 +1311,7 @@ fn refs_to_mask(refs: &[String], bsp_paths: &[String]) -> BspMask {
 /// A resource's `structure references` mapped onto the scenario's
 /// `structure bsps` by path (`scenario_resource_copy_fields` field type 5,
 /// comparator H2 M `0x4BC150`: same `structure bsp` path).
-pub(crate) fn bsp_map_by_path(references: &[Option<TagRef>], bsp_paths: &[String]) -> Vec<Option<BspIndex>> {
+pub(crate) fn bsp_map_by_path(references: &[Option<TagReference>], bsp_paths: &[String]) -> Vec<Option<BspIndex>> {
     references
         .iter()
         .map(|r| {
@@ -1324,16 +1324,12 @@ pub(crate) fn bsp_map_by_path(references: &[Option<TagRef>], bsp_paths: &[String
 // ---------------------------------------------------------------------------
 // Conversions
 
-/// A generated reference as an owned [`TagRef`]; `None` for NONE.
-pub(crate) fn tag_ref(r: &TagReference) -> Option<TagRef> {
+/// A generated reference as an owned [`TagReference`]; `None` for NONE.
+pub(crate) fn tag_ref(r: &TagReference) -> Option<TagReference> {
     if r.is_none() || r.path.is_empty() {
         return None;
     }
-    let group = match r.group {
-        Some(g) => blam_tags::paths::group_tag_to_extension(g).map(str::to_owned).unwrap_or_else(|| blam_tags::format_group_tag(g)),
-        None => String::new(),
-    };
-    Some(TagRef { group, path: r.path.clone() })
+    Some(r.clone())
 }
 
 fn idx16(i: Option<u32>) -> Option<u16> {

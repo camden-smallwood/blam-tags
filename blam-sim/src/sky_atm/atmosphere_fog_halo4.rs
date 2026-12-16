@@ -19,7 +19,8 @@ use blam_tags::math::RealPoint3d;
 use crate::sky_atm::atmosphere_fog_reach::{AtmosphereDumpling, atmosphere_dumpling_read, scenario_dumpling_test_point};
 use crate::structures::structure_lighting_info_halo4::halo4_function_bytes;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// One fog layer (`solo_fog_parameters_struct_definition`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -77,7 +78,7 @@ pub struct Halo4AtmosphereFog {
     pub light_shaft_tint: [f32; 3],
     pub light_shaft_intensity: f32,
     pub light_shaft_decay: f32,
-    pub weather_effect: Option<TagRef>,
+    pub weather_effect: Option<TagReference>,
     /// The sky and ground layers' `Function` (element 0's `mapping`, the
     /// function blob), when the block holds one; swapped with their layers.
     pub sky_function: Option<Vec<u8>>,
@@ -529,10 +530,10 @@ pub const SCREEN_FOG_TABLE_QUAD: [([f32; 2], [f32; 2]); 4] = [([-1.0, 1.0], [0.0
 /// up), dumplings.
 #[derive(Debug, Clone, Default)]
 pub struct Halo4Atmosphere {
-    pub globals: Option<TagRef>,
+    pub globals: Option<TagReference>,
     /// `(name, settings index)` per palette entry.
     pub palette: Vec<(Option<String>, Option<usize>)>,
-    pub settings: Vec<(TagRef, Halo4AtmosphereFog)>,
+    pub settings: Vec<(TagReference, Halo4AtmosphereFog)>,
     pub dumplings: Vec<AtmosphereDumpling>,
 }
 
@@ -564,7 +565,7 @@ impl Halo4Atmosphere {
 /// child merge, 1-h4 §10.5). `layers` are the root then each merged child.
 pub fn halo4_atmosphere_load(p: &BackendTags, layers: &[std::sync::Arc<TagFile>], warnings: &mut Vec<String>) -> Halo4Atmosphere {
     let mut out = Halo4Atmosphere::default();
-    let mut raw: Vec<(Option<String>, Option<TagRef>)> = Vec::new();
+    let mut raw: Vec<(Option<String>, Option<TagReference>)> = Vec::new();
     for (k, t) in layers.iter().enumerate() {
         let root = t.root();
         if k == 0 || out.globals.is_none() {
@@ -580,7 +581,7 @@ pub fn halo4_atmosphere_load(p: &BackendTags, layers: &[std::sync::Arc<TagFile>]
     let mut seen: HashMap<String, Option<usize>> = HashMap::new();
     for (name, tag) in raw {
         let setting = tag.as_ref().and_then(|r| {
-            *seen.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_tag_shared(&r.group, &r.path) {
+            *seen.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_reference_shared(r) {
                 Ok(t) => {
                     let mut d = halo4_atmosphere_fog_read(t.root());
                     halo4_atmosphere_fog_postprocess(&mut d);
@@ -588,7 +589,7 @@ pub fn halo4_atmosphere_load(p: &BackendTags, layers: &[std::sync::Arc<TagFile>]
                     Some(out.settings.len() - 1)
                 }
                 Err(e) => {
-                    warnings.push(format!("atmosphere {} {}: {e}", r.group, r.path));
+                    warnings.push(format!("atmosphere {} {}: {e}", crate::tag_files::reference_group_name(r), r.path));
                     None
                 }
             })

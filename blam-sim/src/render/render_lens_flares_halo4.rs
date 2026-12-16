@@ -609,7 +609,7 @@ pub fn halo4_flare_sources(level: &Level, objects: &LevelObjects, flags: &[Halo4
         }
     }
     for (place, flag) in flags.iter().enumerate() {
-        if flag.tag.group != "lens_flare" {
+        if flag.tag.group != Some(u32::from_be_bytes(*b"lens")) {
             continue;
         }
         let known = flares.tags.iter().position(|t| t.path.eq_ignore_ascii_case(&flag.tag.path));
@@ -652,7 +652,7 @@ pub const FLAG_OWNER_OBJECT: u32 = u32::MAX;
 pub fn halo4_effect_flag_flares(flares: &mut Halo3Flares, effects: &[Halo4AttachedAtFlag], p: &BackendTags) {
     use crate::render::render_lens_flares::{effect_flare_scale, read_effect_flare_parts};
     for (place, flag) in effects.iter().enumerate() {
-        if flag.tag.group != "effect" {
+        if flag.tag.group != Some(u32::from_be_bytes(*b"effe")) {
             continue;
         }
         let parts = match p.read_tag("effect", &flag.tag.path) {
@@ -709,7 +709,7 @@ mod tests {
             bsp: 0,
             position: [1.0, 2.0, 3.0],
             facing: [std::f32::consts::FRAC_PI_2, 0.0, 0.0],
-            tag: crate::tag_files::TagRef { group: "lens_flare".to_owned(), path: "fx\\lens".to_owned() },
+            tag: blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: "fx\\lens".to_owned() },
         };
         let source = flag_source(&flag, 4, 7);
         assert_eq!((source.position, source.tag, source.scale), ([1.0, 2.0, 3.0], 7, 1.0));

@@ -71,7 +71,8 @@ use crate::geometry::geometry_sampling::{object_struct, read_tag};
 use crate::render::render_objects_static_lighting_halo2::rotate_euler;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
 use blam_tags::math::real_math::plus;
@@ -152,7 +153,7 @@ pub struct Halo2ShadowCasting {
 
 /// `definition`'s shadow values (its model's, when it has one), or `None`
 /// when the tag does not read.
-pub fn halo2_shadow_casting_read(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<Halo2ShadowCasting> {
+pub fn halo2_shadow_casting_read(p: &BackendTags, definition: &TagReference, warnings: &mut Vec<String>) -> Option<Halo2ShadowCasting> {
     let tag = read_tag(p, definition, warnings)?;
     let object = object_struct(tag.root(), 0)?;
     let o = object.read_point3d("bounding offset");
@@ -191,7 +192,7 @@ pub fn halo2_shadow_castings_load(p: &BackendTags, level: &Level, warnings: &mut
         .iter()
         .map(|o| {
             let definition = level.scenario.placements.get(o.placement as usize)?.definition.as_ref()?;
-            let key = format!("{}|{}", definition.group, definition.path.to_ascii_lowercase());
+            let key = format!("{}|{}", crate::tag_files::reference_group_name(definition), definition.path.to_ascii_lowercase());
             by_definition.entry(key).or_insert_with(|| halo2_shadow_casting_read(p, definition, warnings)).clone()
         })
         .collect()
@@ -219,15 +220,15 @@ pub fn halo2_dead_biped_shadow_alpha(seconds: f32) -> f32 {
 /// object has lain still for longer than any shadow lasts): its mode
 /// casts ([`LightmapShadowMode::casts`]) and it is not a biped placed
 /// `dead` ([`halo2_dead_biped_shadow_alpha`] at rest is 0).
-pub fn halo2_casts_at_rest(mode: LightmapShadowMode, group: &str, has_parent: bool, dead: bool) -> bool {
-    let dead_biped = dead && group.eq_ignore_ascii_case("biped");
+pub fn halo2_casts_at_rest(mode: LightmapShadowMode, group: Option<u32>, has_parent: bool, dead: bool) -> bool {
+    let dead_biped = dead && group == Some(u32::from_be_bytes(*b"bipd"));
     mode.casts(casts_by_default(group), has_parent) && !(dead_biped && halo2_dead_biped_shadow_alpha(f32::INFINITY) <= 0.0)
 }
 
-/// Whether a definition group is a unit that casts by default (object types
-/// 0 biped and 1 vehicle).
-pub fn casts_by_default(group: &str) -> bool {
-    group.eq_ignore_ascii_case("biped") || group.eq_ignore_ascii_case("vehicle")
+/// Whether a definition group (its tag) is a unit that casts by default
+/// (object types 0 biped and 1 vehicle).
+pub fn casts_by_default(group: Option<u32>) -> bool {
+    group == Some(u32::from_be_bytes(*b"bipd")) || group == Some(u32::from_be_bytes(*b"vehi"))
 }
 
 /// The object's bounding sphere at a placement (position, yaw/pitch/roll,
@@ -861,10 +862,10 @@ mod tests {
         assert!(near(halo2_dead_biped_shadow_alpha(2.5), 0.5, 1e-6));
         assert_eq!(halo2_dead_biped_shadow_alpha(3.0), 0.0);
         assert_eq!(halo2_dead_biped_shadow_alpha(f32::INFINITY), 0.0);
-        assert!(!halo2_casts_at_rest(LightmapShadowMode::Default, "biped", false, true));
-        assert!(!halo2_casts_at_rest(LightmapShadowMode::Always, "biped", false, true));
-        assert!(halo2_casts_at_rest(LightmapShadowMode::Default, "biped", false, false), "the control: a live biped casts");
-        assert!(halo2_casts_at_rest(LightmapShadowMode::Default, "vehicle", false, true), "the control: a dead vehicle casts");
-        assert!(!halo2_casts_at_rest(LightmapShadowMode::Default, "biped", true, false), "a child never casts its own");
+        assert!(!halo2_casts_at_rest(LightmapShadowMode::Default, Some(u32::from_be_bytes(*b"bipd")), false, true));
+        assert!(!halo2_casts_at_rest(LightmapShadowMode::Always, Some(u32::from_be_bytes(*b"bipd")), false, true));
+        assert!(halo2_casts_at_rest(LightmapShadowMode::Default, Some(u32::from_be_bytes(*b"bipd")), false, false), "the control: a live biped casts");
+        assert!(halo2_casts_at_rest(LightmapShadowMode::Default, Some(u32::from_be_bytes(*b"vehi")), false, true), "the control: a dead vehicle casts");
+        assert!(!halo2_casts_at_rest(LightmapShadowMode::Default, Some(u32::from_be_bytes(*b"bipd")), true, false), "a child never casts its own");
     }
 }

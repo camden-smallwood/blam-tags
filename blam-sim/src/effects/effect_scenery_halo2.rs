@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(below, [0.0, 0.0, -1.0], "the normal faces the start");
         assert!(plane_crossing(water, [0.0, 0.0, 3.0], [0.0, 0.0, -0.5]).is_none(), "control: ends short");
         assert!(plane_crossing(water, [0.0, 0.0, 3.0], [1.0, 0.0, 0.0]).is_none(), "control: stays above");
-        let tag = |path: &str| PlanarFog { tag: crate::tag_files::TagRef { group: "planar_fog".to_owned(), path: path.to_owned() }, ..PlanarFog::default() };
+        let tag = |path: &str| PlanarFog { tag: blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"fog ")), path: path.to_owned() }, ..PlanarFog::default() };
         let level = Halo2FogLevel {
             planar_palette: vec![Some(tag("fog\\pool")), Some(tag("fog\\mist"))],
             bsps: vec![Halo2FogBsp {

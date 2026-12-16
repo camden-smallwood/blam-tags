@@ -91,7 +91,8 @@ pub(crate) use crate::render::render_water::bilinear_clamp;
 use blam_sim::geometry::water_reach::barycentric_interpolate;
 use blam_sim::scenario::scenario_level_assembly_reach::ReachLevelAssembly;
 use blam_sim::scenario::scenario_zone_state::Level;
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::render::render_structure_reach::ReachPartLighting;
 use crate::render::render_structure_reach::cluster_part_lighting;
@@ -728,8 +729,8 @@ pub struct ReachWaterStats {
 }
 
 /// The `waveshape` option (the method's first) of the render method `method`.
-fn waveshape_option(p: &BackendTags, method: &TagRef) -> i64 {
-    let Ok(tag) = p.read_tag(&method.group, &method.path) else { return 0 };
+fn waveshape_option(p: &BackendTags, method: &TagReference) -> i64 {
+    let Ok(tag) = p.read_reference(method) else { return 0 };
     let root = tag.root();
     let options = root.field_path("render_method/options").and_then(|f| f.as_block());
     let first = options.and_then(|b| b.element(0)).and_then(|e| e.read_int_any("short")).map(|v| v as i64);
@@ -779,7 +780,7 @@ pub fn reach_water_layer_with(
                 out.notes.push(format!("water: bsp {} material {} has no render method", bsp.index, part.material_index));
                 continue;
             };
-            let key = format!("{}.{}", method.path, method.group).to_ascii_lowercase();
+            let key = format!("{}.{}", method.path, blam_sim::tag_files::reference_group_name(method)).to_ascii_lowercase();
             let waveshape = *waveshapes.entry(key).or_insert_with(|| waveshape_option(p, method));
             let tessellated = tessellates(switch, refraction, waveshape, lighting);
             if tessellated {
@@ -805,7 +806,7 @@ pub fn reach_water_layer_with(
             None => {
                 let per_pixel = !matches!(lighting, ReachPartLighting::PerVertex { .. });
                 let (entry, blend_mode) = water_entry(per_pixel, refraction);
-                let built = materials.method(&MethodRef::Tag { group: &method.group, path: &method.path }, Halo3Vertex::World, entry.name()).map(|(inner, inner_entry)| {
+                let built = materials.method(&MethodRef::Tag { group: blam_sim::tag_files::reference_group_name(method), path: &method.path }, Halo3Vertex::World, entry.name()).map(|(inner, inner_entry)| {
                     let mut state = reach_water_state(blend_mode, false);
                     // z mode 0 where the depth is copied (`render_water`).
                     state.depth_write = setup.depth_copy.is_some();

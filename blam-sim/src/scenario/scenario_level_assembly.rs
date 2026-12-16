@@ -61,7 +61,8 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_cluster_palettes::{ClusterBounds, ClusterPalettes, cluster_palettes};
 use crate::structures::structure_runtime_decals::{DecalMesh, runtime_decal_inputs_load, runtime_decals};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// The resource group whose palettes replace the scenario's.
 const CLUSTER_DATA_RESOURCE: &str = "scenario_cluster_data_resource";
@@ -111,7 +112,7 @@ pub struct BspAssembly {
     pub cubemaps: Option<ClusterCubemaps>,
     /// The BSP's `cubemap bitmap group reference`: image *n* is the cubemap
     /// whose `cubemap_bitmap_index` is *n*.
-    pub cubemap_bitmap: Option<TagRef>,
+    pub cubemap_bitmap: Option<TagReference>,
     /// Per cluster: its [`AtmosphereInUse::parameters`] setting index
     /// ([`atmosphere_setting_index`]); all `None` without an atmosphere.
     pub atmosphere_settings: Vec<Option<u16>>,
@@ -136,7 +137,7 @@ pub struct AtmospherePaletteEntry {
 /// The level's `sky_atm_parameters`.
 #[derive(Debug, Clone)]
 pub struct AtmosphereInUse {
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// After tool's postprocess (defaults, clamps, β vectors).
     pub parameters: SkyAtmParameters,
 }
@@ -144,7 +145,7 @@ pub struct AtmosphereInUse {
 /// One `camera_fx_settings` tag the level reads.
 #[derive(Debug, Clone)]
 pub struct CameraFxTag {
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// After tool's postprocess (`log2` brightness, fixed fills).
     pub settings: CameraFxSettings,
     /// The parameter structs the postprocess filled.
@@ -502,14 +503,14 @@ fn bsp_cluster_data(level: &Level, b: &LoadedBsp, cubemap_positions: &[RealPoint
 /// A camera fx palette entry as read, before its tag is.
 struct RawCameraFxEntry {
     entry: CameraFxPaletteEntry,
-    tag: Option<TagRef>,
+    tag: Option<TagReference>,
 }
 
 /// What the scenario (and its cluster data resource) say about the
 /// atmosphere and camera effects.
 struct ScenarioSide {
-    atmospheric: Option<TagRef>,
-    camera_effects: Option<TagRef>,
+    atmospheric: Option<TagReference>,
+    camera_effects: Option<TagReference>,
     atmosphere_palette: Vec<AtmospherePaletteEntry>,
     camera_fx_palette: Vec<RawCameraFxEntry>,
 }
@@ -584,15 +585,15 @@ fn read_camera_fx_palette(root: TagStruct<'_>) -> Vec<RawCameraFxEntry> {
 }
 
 /// The `skya` decoded and run through tool's postprocess.
-fn read_atmosphere(p: &BackendTags, r: &TagRef, game: GameId, warnings: &mut Vec<String>) -> Option<AtmosphereInUse> {
-    match p.read_tag_shared(&r.group, &r.path) {
+fn read_atmosphere(p: &BackendTags, r: &TagReference, game: GameId, warnings: &mut Vec<String>) -> Option<AtmosphereInUse> {
+    match p.read_reference_shared(r) {
         Ok(t) => {
             let (mut parameters, _) = SkyAtmParameters::decode_root(t.root(), game);
             sky_atm_parameters_postprocess(&mut parameters);
             Some(AtmosphereInUse { tag: r.clone(), parameters })
         }
         Err(e) => {
-            warnings.push(format!("atmosphere {} {}: {e}", r.group, r.path));
+            warnings.push(format!("atmosphere {} {}: {e}", crate::tag_files::reference_group_name(r), r.path));
             None
         }
     }
@@ -600,7 +601,7 @@ fn read_atmosphere(p: &BackendTags, r: &TagRef, game: GameId, warnings: &mut Vec
 
 /// Every camera effects tag the level reads, each once: the scenario's, the
 /// globals' default and the palette entries'.
-fn read_camera_fx(p: &BackendTags, scenario: Option<TagRef>, palette: Vec<RawCameraFxEntry>, game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
+fn read_camera_fx(p: &BackendTags, scenario: Option<TagReference>, palette: Vec<RawCameraFxEntry>, game: GameId, warnings: &mut Vec<String>) -> CameraFxInUse {
     let default = match p.read_tag_shared(GLOBALS.0, GLOBALS.1) {
         Ok(t) => tag_ref_field(&t.root(), "default camera fx settings"),
         Err(e) => {
@@ -630,12 +631,12 @@ struct CameraFxReader<'w> {
 }
 
 impl CameraFxReader<'_> {
-    fn read(&mut self, p: &BackendTags, r: &TagRef) -> Option<usize> {
+    fn read(&mut self, p: &BackendTags, r: &TagReference) -> Option<usize> {
         let key = r.path.to_ascii_lowercase();
         if let Some(&i) = self.seen.get(&key) {
             return i;
         }
-        let i = match p.read_tag_shared(&r.group, &r.path) {
+        let i = match p.read_reference_shared(r) {
             Ok(t) => {
                 let (mut settings, _) = CameraFxSettings::decode_root(t.root(), self.game);
                 let done = camera_fx_settings_postprocess(&mut settings);
@@ -643,7 +644,7 @@ impl CameraFxReader<'_> {
                 Some(self.out.tags.len() - 1)
             }
             Err(e) => {
-                self.warnings.push(format!("camera fx {} {}: {e}", r.group, r.path));
+                self.warnings.push(format!("camera fx {} {}: {e}", crate::tag_files::reference_group_name(r), r.path));
                 None
             }
         };

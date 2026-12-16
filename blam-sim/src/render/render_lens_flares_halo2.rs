@@ -48,7 +48,8 @@
 use blam_tags::TagStruct;
 
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
 use blam_tags::math::real_math::minus as sub;
@@ -97,7 +98,7 @@ pub struct LensFlareReflection {
 /// A `lens_flare` tag after its postprocess (module doc).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LensFlareDefinition {
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// Radians.
     pub falloff_angle: f32,
     pub cutoff_angle: f32,
@@ -111,7 +112,7 @@ pub struct LensFlareDefinition {
     pub occlusion_inner_radius_scale: i16,
     pub near_fade_distance: f32,
     pub far_fade_distance: f32,
-    pub bitmap: Option<TagRef>,
+    pub bitmap: Option<TagReference>,
     pub flags: u16,
     /// Runtime +50 bit 0: no reflection has both a radius and a brightness.
     pub no_visible_reflection: bool,
@@ -142,7 +143,7 @@ fn int_of(s: &TagStruct<'_>, name: &str) -> i128 {
 }
 
 impl LensFlareDefinition {
-    pub fn from_tag(r: &TagRef, root: &TagStruct<'_>) -> LensFlareDefinition {
+    pub fn from_tag(r: &TagReference, root: &TagStruct<'_>) -> LensFlareDefinition {
         let real = |name: &str| root.read_real(name).unwrap_or(0.0);
         let reflections: Vec<LensFlareReflection> = root
             .field("reflections")
@@ -206,7 +207,7 @@ pub fn lens_flare_postprocess(d: &mut LensFlareDefinition) {
 }
 
 /// The `lens_flare` tag `r`.
-pub fn halo2_lens_flare_load(p: &BackendTags, r: &TagRef) -> Result<LensFlareDefinition, String> {
+pub fn halo2_lens_flare_load(p: &BackendTags, r: &TagReference) -> Result<LensFlareDefinition, String> {
     let tag = p.read_tag_shared("lens_flare", &r.path).map_err(|e| format!("lens flare {}: {e}", r.path))?;
     let mut d = LensFlareDefinition::from_tag(r, &tag.root());
     d.bitmap_images = d
@@ -222,7 +223,7 @@ pub fn halo2_lens_flare_load(p: &BackendTags, r: &TagRef) -> Result<LensFlareDef
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkyLensFlare {
     pub light: usize,
-    pub flare: TagRef,
+    pub flare: TagReference,
     pub direction: [f32; 3],
 }
 
@@ -257,7 +258,7 @@ pub struct FlareCamera {
 /// reads them).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LensFlareSubmit {
-    pub flare: TagRef,
+    pub flare: TagReference,
     pub position: [f32; 3],
     /// The flare's facing, through its byte packing.
     pub forward: [f32; 3],
@@ -597,7 +598,7 @@ pub fn lens_flare_occlusion_results(outer: Option<f32>, inner: Option<f32>) -> (
 /// its fade (+200), scale its function value (+208), radius scale 1, third
 /// person. A light on a marker submits at each of up to one marker's frame
 /// instead (warning past one); not handled here.
-pub fn light_lens_flare_submit(flare: &TagRef, position: [f32; 3], forward: [f32; 3], color: [f32; 3], fade: f32, value: f32) -> LensFlareSubmit {
+pub fn light_lens_flare_submit(flare: &TagReference, position: [f32; 3], forward: [f32; 3], color: [f32; 3], fade: f32, value: f32) -> LensFlareSubmit {
     LensFlareSubmit { flare: flare.clone(), position, forward, brightness: 1.0 - fade, scale: value, color, radius_scale: 1.0 }
 }
 
@@ -669,7 +670,7 @@ pub struct H2ObjectFlare {
 /// `lens_flare_submit` is handed.
 pub fn object_flare_submit(parts: &crate::objects::lights_halo2::H2FlareSubmitParts, transform: &[f32; 12]) -> LensFlareSubmit {
     LensFlareSubmit {
-        flare: TagRef { group: "lens_flare".to_owned(), path: parts.path.clone() },
+        flare: TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: parts.path.clone() },
         position: blam_tags::math::matrix_math::transform_point(transform, parts.position),
         forward: blam_tags::math::real_math::unit_or_unchanged(blam_tags::math::matrix_math::transform_vector(transform, parts.forward)),
         brightness: parts.brightness,
@@ -815,7 +816,7 @@ mod tests {
         // A quarter turn about z, scale 2, at (10, 20, 30).
         let transform = [0.0, 2.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 10.0, 20.0, 30.0];
         let submit = object_flare_submit(&parts, &transform);
-        assert_eq!(submit.flare, TagRef { group: "lens_flare".to_owned(), path: parts.path.clone() });
+        assert_eq!(submit.flare, TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: parts.path.clone() });
         assert_eq!(submit.position, [10.0, 22.0, 30.0]);
         assert_eq!(submit.forward, [0.0, 1.0, 0.0]);
         assert_eq!(submit.radius_scale, 6.0);

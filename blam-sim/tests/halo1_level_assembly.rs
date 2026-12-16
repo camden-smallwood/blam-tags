@@ -129,7 +129,7 @@ fn print(name: &str, level: &Level, a: &Halo1LevelAssembly) {
 /// little-endian bytes.
 fn loose_runtime_decals(kit: &mut BackendTags, level: &Level, bsp: u8) -> Vec<([f32; 3], i8, i8)> {
     let r = level.scenario.bsps[usize::from(bsp)].structure.clone().unwrap();
-    let tag = kit.read_tag(&r.group, &r.path).unwrap();
+    let tag = kit.read_reference(&r).unwrap();
     let root = tag.root();
     let Some(block) = root.field("runtime decals").and_then(|f| f.as_block()) else { return Vec::new() };
     block
@@ -434,7 +434,7 @@ fn b30a_has_its_glass_floor_mirrors() {
     assert_eq!(with, [(48, 8)]);
     for m in &b.clusters[48].mirrors {
         assert!((m.plane[2].abs() - 1.0).abs() < 1e-4 && (m.plane[3].abs() - 9.95).abs() < 1e-2, "{:?}", m.plane);
-        assert_eq!(m.shader.as_ref().map(|s| s.group.as_str()), Some("shader_transparent_glass"));
+        assert_eq!(m.shader.as_ref().map(|s| s.group), Some(Some(u32::from_be_bytes(*b"sgla"))));
         assert!(m.vertices.len() >= 3);
     }
     // The glass floor's material is a mirror shader; most materials are not.

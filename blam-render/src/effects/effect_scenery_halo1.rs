@@ -86,7 +86,7 @@ pub fn ce_decal_maker(
                 return Vec::new();
             }
         }
-        let reference = blam_sim::tag_files::TagRef { group: "decal".to_owned(), path: request.definition.clone() };
+        let reference = blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"deca")), path: request.definition.clone() };
         let mut cache: &blam_sim::structures::structure_runtime_decals_halo1::CeDecalCache = &cache;
         halo1_decal_new_from_effect(bsp, &inputs, &reference, start, vector, request.radius_modifier, seed, &mut cache).unwrap_or_default()
     }))
@@ -309,7 +309,7 @@ pub fn ce_effect_lights(
                 .entry(path.to_ascii_lowercase())
                 .or_insert_with(|| {
                     let tag = reader.load(&path, "light", *b"ligh").ok()?;
-                    let reference = blam_sim::tag_files::TagRef { group: "light".to_owned(), path: path.clone() };
+                    let reference = blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"ligh")), path: path.clone() };
                     let mut definition = halo1_light_definition_read(reference, &tag.root());
                     definition.dynamic = true;
                     Some(definition)

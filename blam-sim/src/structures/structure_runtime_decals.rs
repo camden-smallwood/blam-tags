@@ -53,7 +53,8 @@ use crate::physics::collision_instanced_geometry::{to_local, to_world};
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::rotate_about_by_matrix;
 
 // ---------------------------------------------------------------- the bake
@@ -63,7 +64,7 @@ use blam_tags::math::real_math::rotate_about_by_matrix;
 pub struct RuntimeDecal {
     /// The decal's index in [`crate::scenario::scenario::ScenarioModel::decals`].
     pub scenario_decal: u32,
-    pub definition: TagRef,
+    pub definition: TagReference,
     pub rotation: RealQuaternion,
     /// The test point: the authored position moved 0.1 wu along the
     /// rotation's up.
@@ -178,7 +179,7 @@ pub struct RuntimeDecalInputs {
 }
 
 impl RuntimeDecalInputs {
-    pub fn system(&self, r: &TagRef) -> Option<&DecalSystemDefinition> {
+    pub fn system(&self, r: &TagReference) -> Option<&DecalSystemDefinition> {
         self.systems.get(&r.path.to_ascii_lowercase())
     }
 }
@@ -240,7 +241,7 @@ fn decal_definition(
         Some(ParameterSource::Inline(ResolvedValue::Bitmap(b))) => Some(b.bitmap_path.clone()),
         _ => None,
     });
-    match base.and_then(|path| read_tag(p, &TagRef { group: "bitmap".into(), path }, warnings)) {
+    match base.and_then(|path| read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path }, warnings)) {
         Some(bitmap) => {
             let (aspect, sprite) = bitmap_aspect_and_sprite(&bitmap);
             out.bitmap_aspect = aspect;
@@ -336,7 +337,7 @@ pub struct DecalVertex {
 pub struct DecalMesh {
     /// The scenario decal it came from.
     pub scenario_decal: u32,
-    pub definition: TagRef,
+    pub definition: TagReference,
     /// Its decal in the system's `decals[]`.
     pub decal_index: u16,
     pub bsp: BspIndex,

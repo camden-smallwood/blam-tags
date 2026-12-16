@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn a_forward_gobo_sets_its_bit_and_rotation() {
         let mut lit = light(Halo4LightType::Spot, false, true);
-        lit.definition.gobo = Some(blam_sim::tag_files::TagRef { group: "bitmap".into(), path: "levels\\g".into() });
+        lit.definition.gobo = Some(blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "levels\\g".into() });
         let spot = H4ForwardSpot::of(&lit).expect("a spot");
         let gobo = spot.gobo.clone().expect("the gobo is read");
         assert_eq!(gobo.rows, blam_sim::objects::object_lights_halo4::gobo_rows(&lit));

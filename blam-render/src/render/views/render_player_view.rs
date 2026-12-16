@@ -55,7 +55,7 @@ use blam_sim::scenario::scenario_lightmap::PerVertexBlock;
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::scenario::scenario_level_assembly::Halo3LevelAssembly;
-use blam_sim::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::bitmap::{BitmapCurve, BitmapType, SubresourceOrder};
 use blam_tags::math::RealPoint2d;
 use blam_tags::render_method::{
@@ -1959,7 +1959,7 @@ fn level_entries(definition: &RenderMethodDefinition, options: &[usize], transpa
 #[derive(Debug, Clone)]
 struct MaterialRequest {
     key: MaterialKey,
-    method: Option<TagRef>,
+    method: Option<TagReference>,
     colour: [f32; 4],
     vertices: Vec<VertexKind>,
 }
@@ -1971,7 +1971,7 @@ struct MaterialRequest {
 pub struct MaterialAsk<'a> {
     pub bsp: u8,
     pub material: u16,
-    pub method: Option<&'a TagRef>,
+    pub method: Option<&'a TagReference>,
     pub lighting: Halo3Lighting,
     pub vertex: VertexKind,
     pub per_vertex_layout: bool,
@@ -2131,8 +2131,8 @@ impl Halo3MaterialBuilder {
         self.requests.iter().map(|r| (r.key.bsp, r.key.material)).collect()
     }
 
-    fn method(&mut self, reference: &TagRef) -> Option<Arc<Method>> {
-        let key = format!("{}.{}", reference.path, reference.group).to_ascii_lowercase();
+    fn method(&mut self, reference: &TagReference) -> Option<Arc<Method>> {
+        let key = format!("{}.{}", reference.path, blam_sim::tag_files::reference_group_name(reference)).to_ascii_lowercase();
         if let Some(found) = self.methods.get(&key) {
             return found.clone();
         }
@@ -2163,12 +2163,13 @@ impl Halo3MaterialBuilder {
         crate::rasterizer::rasterizer_shader_definitions_gen3::prewarm_passes(crate::host::RenderLoader::host(&self.reader), &self.source, &passes);
     }
 
-    fn read_method(&mut self, reference: &TagRef) -> Result<Method, String> {
+    fn read_method(&mut self, reference: &TagReference) -> Result<Method, String> {
         let group = self
             .names
-            .group_tag_for(&reference.group)
-            .ok_or_else(|| format!("{}: unknown group {}", reference.path, reference.group))?;
-        let tag = self.reader.load(&reference.path, &reference.group, group.to_be_bytes()).map_err(|e| format!("{}: {e}", reference.path))?;
+            .name_for(reference.group.unwrap_or_default())
+            .and(reference.group)
+            .ok_or_else(|| format!("{}: unknown group {}", reference.path, blam_sim::tag_files::reference_group_name(reference)))?;
+        let tag = self.reader.load(&reference.path, blam_sim::tag_files::reference_group_name(reference), group.to_be_bytes()).map_err(|e| format!("{}: {e}", reference.path))?;
         let method = RenderMethod::from_tag(&tag).map_err(|e| format!("{}: {e}", reference.path))?;
         resolve_method(&self.reader, &mut self.shaders, &reference.path, &method)
     }
@@ -3551,7 +3552,7 @@ mod tests {
         use crate::render::render_instance::PickId;
         let state = Halo3LevelState {
             cubemaps: Halo3Cubemaps {
-                bsps: vec![BspCubemaps { bsp: 0, bitmap: Some(TagRef { group: "bitmap".into(), path: "a\\cubes".into() }), images: Some(3) }],
+                bsps: vec![BspCubemaps { bsp: 0, bitmap: Some(TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "a\\cubes".into() }), images: Some(3) }],
             },
             source: Some(LevelSource { host: crate::host::test_host(), tags_root: PathBuf::from("/nowhere"), game: blam_tags::game::GameId::Halo3, definitions_root: PathBuf::from("/nowhere"), kit_root: None }),
             ..Default::default()
@@ -4390,7 +4391,7 @@ pub fn compose_halo3_layers(
     add(scene, layer, &mut out.notes);
     timings.step("decorators");
     if let Some(skya) = &assembly.atmosphere {
-        match provider.read_tag(&skya.tag.group, &skya.tag.path) {
+        match provider.read_reference(&skya.tag) {
             Ok(tag) => {
                 let root = tag.root();
                 let globals = PatchyFogGlobals::read(&root);
@@ -4552,7 +4553,7 @@ fn compose_effects(
     let built = crate::render::render_structure::starting_camera(scene).view([1280, 720]);
     let mut weather_settings = Vec::new();
     if let Some(skya) = &assembly.atmosphere {
-        match provider.read_tag(&skya.tag.group, &skya.tag.path) {
+        match provider.read_reference(&skya.tag) {
             Ok(tag) => {
                 let effects = skya_weather_effects(&tag.root());
                 // Every cluster's setting: which draws is picked per view.
@@ -6769,7 +6770,7 @@ pub fn append_flock_creatures(
         return out;
     }
     // Definition and model indices per creature tag, read once each.
-    let mut tables: HashMap<TagRef, Option<(u32, Option<u32>)>> = HashMap::new();
+    let mut tables: HashMap<TagReference, Option<(u32, Option<u32>)>> = HashMap::new();
     let light = objects.lights.len() as u32;
     objects.lights.push(Halo3ObjectLight::new(Sh9Light::default_sample()));
     for creature in creatures {

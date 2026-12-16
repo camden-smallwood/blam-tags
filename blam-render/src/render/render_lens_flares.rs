@@ -1121,7 +1121,7 @@ mod tests {
                 let at = |name: &str| objects.function_at_rest(v, name, OBJECT_FUNCTION_TIME);
                 println!(
                     "  [{k}] {}:{} at {:?}: primary {:?} = {:?}, secondary {:?} = {:?}",
-                    a.kind.group,
+                    blam_sim::tag_files::reference_group_name(&a.kind),
                     a.kind.path,
                     a.marker,
                     n.primary,

@@ -54,7 +54,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_sim::sky_atm::atmosphere_fog_reach::{PatchyFog, ReachAtmosphere};
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::RealPoint3d;
 
 use crate::render::views::render_player_view_reach::ReachSlot;
@@ -161,12 +162,12 @@ pub struct PatchyGlobals {
 
 /// The scenario's `atmosphere globals` as patchy fog reads them; `None` with
 /// no tag or one that does not read (the warning says which).
-pub fn patchy_globals_load(p: &BackendTags, globals: Option<&TagRef>, warnings: &mut Vec<String>) -> Option<PatchyGlobals> {
+pub fn patchy_globals_load(p: &BackendTags, globals: Option<&TagReference>, warnings: &mut Vec<String>) -> Option<PatchyGlobals> {
     let reference = globals?;
-    let tag = match p.read_tag(&reference.group, &reference.path) {
+    let tag = match p.read_reference(reference) {
         Ok(tag) => tag,
         Err(e) => {
-            warnings.push(format!("{} {}: {e}", reference.group, reference.path));
+            warnings.push(format!("{} {}: {e}", blam_sim::tag_files::reference_group_name(reference), reference.path));
             return None;
         }
     };

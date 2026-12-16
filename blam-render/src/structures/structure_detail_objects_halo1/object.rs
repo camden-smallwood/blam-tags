@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1DetailCollection, Halo1DetailType};
 use blam_sim::structures::structure_detail_objects_halo1::DetailObjectInstance;
-use blam_sim::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::structures::structure_detail_objects_halo1::level::CeDetailObjects;
 use crate::structures::structure_detail_objects_halo1::level::DETAIL_OBJECTS;
@@ -57,7 +57,7 @@ pub fn ce_collection(frame: &ModelGpuFrame) -> Option<&Arc<DecoratorSet>> {
 /// tag at `path` and the GL preview's read of it (`plate`'s sequences).
 pub fn assembly_collection(tag: &blam_tags::TagFile, path: &str, collection: &blam_sim::structures::detail_object_definitions_halo1::HaloCeCollection, fade: bool) -> Halo1DetailCollection {
     let root = tag.root();
-    let sprite_plate = root.read_tag_ref_path("sprite plate").map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).map(|path| TagRef { group: "bitmap".to_owned(), path });
+    let sprite_plate = root.read_tag_ref_path("sprite plate").map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).map(|path| TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path });
     let counts: Vec<usize> = collection.plate.sequences.iter().map(Vec::len).collect();
     let types = collection
         .types
@@ -75,7 +75,7 @@ pub fn assembly_collection(tag: &blam_tags::TagFile, path: &str, collection: &bl
         })
         .collect();
     let screen_facing = root.read_enum_option("collection type").is_none_or(|name| name.eq_ignore_ascii_case("screen-facing"));
-    Halo1DetailCollection { tag: TagRef { group: "detail_object_collection".to_owned(), path: path.to_owned() }, screen_facing, sprite_plate, types }
+    Halo1DetailCollection { tag: TagReference { group: Some(u32::from_be_bytes(*b"dobc")), path: path.to_owned() }, screen_facing, sprite_plate, types }
 }
 
 /// A type's near and far fade as the material reads them: the type's own

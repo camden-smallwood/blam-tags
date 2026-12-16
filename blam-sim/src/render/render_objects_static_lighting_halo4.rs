@@ -29,7 +29,8 @@ use crate::scenario::scenario_lightmap_halo4::{DEFAULT_LIGHTING, Halo4Vmf, MINIM
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_lighting_info_halo4::Halo4AnalyticLight;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// The air-probe radius of step 5 (`sample_air_probes(P, 30.0)` in M
 /// `0x140FA4090`; 2-h4 §2.3 says FLT_MAX: the decompile reads 30).
@@ -236,7 +237,7 @@ fn flag_names(s: &TagStruct<'_>, field: &str) -> Vec<String> {
     s.read_flag_names(field).unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect()
 }
 
-fn definition_lighting(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<Halo4DefinitionLighting> {
+fn definition_lighting(p: &BackendTags, definition: &TagReference, warnings: &mut Vec<String>) -> Option<Halo4DefinitionLighting> {
     let tag = read_tag(p, definition, warnings)?;
     let root = tag.root();
     let object = object_struct(root, 0)?;
@@ -250,7 +251,7 @@ fn definition_lighting(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<
         environment_only: has("sample enviroment lighting only"),
         ..Halo4DefinitionLighting::default()
     };
-    if definition.group == "vehicle" {
+    if definition.group == Some(u32::from_be_bytes(*b"vehi")) {
         let types = root.field("physics types").and_then(|f| f.as_struct());
         let t = types.and_then(|s| s.fields().filter(|f| f.field_type() == TagFieldType::Block).position(|f| f.as_block().is_some_and(|b| !b.is_empty())));
         out.flying = t.is_some_and(|t| t < 32 && (1u32 << t) & 0x2924 != 0);
@@ -263,7 +264,7 @@ fn definition_lighting(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<
         let has = |n: &str| flags.iter().any(|f| f.starts_with(n));
         out.model_airprobe_first = has("model use airprobe lighting");
         out.locked_precomputed_probes = has("locked precomputed probes");
-        if definition.group == "weapon" {
+        if definition.group == Some(u32::from_be_bytes(*b"weap")) {
             let render = tag_ref_field(&model.root(), "render model");
             drop(model);
             out.own_lightprobe = render.is_some_and(|r| render_model_has_own_lightprobe(p, &r, warnings));
@@ -275,20 +276,20 @@ fn definition_lighting(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<
 /// Whether a render model's `materials` name a `material` flagged `allways
 /// own lightprobe (weapons only)` (H2AMP's bit 2; the game reads it over the
 /// parts the object draws, here over every material the model lists).
-fn render_model_has_own_lightprobe(p: &BackendTags, render: &TagRef, warnings: &mut Vec<String>) -> bool {
+fn render_model_has_own_lightprobe(p: &BackendTags, render: &TagReference, warnings: &mut Vec<String>) -> bool {
     let Some(tag) = read_tag(p, render, warnings) else { return false };
-    let materials: Vec<TagRef> = tag
+    let materials: Vec<TagReference> = tag
         .root()
         .field("materials")
         .and_then(|f| f.as_block())
-        .map(|block| block.iter().filter_map(|m| tag_ref_field(&m, "render method")).filter(|r| r.group == "material").collect())
+        .map(|block| block.iter().filter_map(|m| tag_ref_field(&m, "render method")).filter(|r| r.group == Some(u32::from_be_bytes(*b"mat "))).collect())
         .unwrap_or_default();
     drop(tag);
     materials.iter().any(|m| material_has_own_lightprobe(p, m, warnings))
 }
 
 /// A `material`'s `allways own lightprobe (weapons only)` (H2AMP bit 2).
-fn material_has_own_lightprobe(p: &BackendTags, material: &TagRef, warnings: &mut Vec<String>) -> bool {
+fn material_has_own_lightprobe(p: &BackendTags, material: &TagReference, warnings: &mut Vec<String>) -> bool {
     read_tag(p, material, warnings).is_some_and(|t| flag_names(&t.root(), "flags").iter().any(|f| f.starts_with("allways own lightprobe")))
 }
 
@@ -297,11 +298,11 @@ pub fn halo4_object_lighting_inputs_load(p: &BackendTags, level: &Level) -> Halo
     let shared = object_lighting_inputs_load(p, level);
     let mut warnings = shared.warnings;
     let m = &level.scenario;
-    let mut cache: HashMap<(String, String), Option<Halo4DefinitionLighting>> = HashMap::new();
+    let mut cache: HashMap<(Option<u32>, String), Option<Halo4DefinitionLighting>> = HashMap::new();
     let mut definitions = vec![None; m.placements.len()];
     for o in &level.objects {
         let Some(def) = m.placements.get(o.placement as usize).and_then(|pl| pl.definition.as_ref()) else { continue };
-        let key = (def.group.clone(), def.path.to_ascii_lowercase());
+        let key = (def.group, def.path.to_ascii_lowercase());
         definitions[o.placement as usize] = *cache.entry(key).or_insert_with(|| definition_lighting(p, def, &mut warnings));
     }
     Halo4ObjectLightingInputs { definitions, airprobe_names: shared.airprobe_names, warnings }
@@ -639,7 +640,7 @@ mod tests {
             eprintln!("BLAM_TEST_H2AEK unset, skipped");
             return;
         };
-        let at = |name: &str| TagRef { group: "material".to_owned(), path: format!("objects\\weapons\\h2a_rocket_launcher\\materials\\{name}\\{name}") };
+        let at = |name: &str| TagReference { group: Some(u32::from_be_bytes(*b"mat ")), path: format!("objects\\weapons\\h2a_rocket_launcher\\materials\\{name}\\{name}") };
         let mut warnings = Vec::new();
         assert!(material_has_own_lightprobe(&k, &at("h2a_rocket_launcher_chromablue"), &mut warnings), "{warnings:?}");
         assert!(!material_has_own_lightprobe(&k, &at("h2a_rocket_launcher_blacktiger"), &mut warnings), "control");

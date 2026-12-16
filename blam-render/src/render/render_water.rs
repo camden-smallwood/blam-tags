@@ -302,7 +302,7 @@ pub fn water_inputs_load(p: &BackendTags, level: &Level) -> WaterInputs {
         let Some(path) = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|b| b.structure.as_ref()) else {
             continue;
         };
-        match p.read_tag(&path.group, &path.path) {
+        match p.read_reference(path) {
             Ok(tag) => out.bsps.push((bsp.index, read_mesh_water(&tag.root(), "render geometry"))),
             Err(error) => out.warnings.push(format!("water: {} did not read: {error:?}", path.path)),
         }
@@ -1559,7 +1559,7 @@ pub fn halo3_water_with(
                 // Water's definition has one vertex type, `water`; S-2 ignores
                 // the one asked for.
                 let (inner, inner_entry) =
-                    materials.method(&MethodRef::Tag { group: &method.group, path: &method.path }, Halo3Vertex::World, WATER_ENTRY.0)?;
+                    materials.method(&MethodRef::Tag { group: blam_sim::tag_files::reference_group_name(method), path: &method.path }, Halo3Vertex::World, WATER_ENTRY.0)?;
                 let layer = LayerMaterial {
                     frame_textures: water_frame_textures(targets),
                     ..LayerMaterial::new(inner, layout_id, WATER_ENTRY, water_state(), inner_entry)

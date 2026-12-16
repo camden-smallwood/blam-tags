@@ -41,7 +41,8 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap_reach::{SKY_ANALYTICAL_LIGHT, VmfTerms};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::basis_apply;
 
 /// One scenario decorator placement (80 bytes; M `0x140125FD0` offsets: type
@@ -77,9 +78,9 @@ pub struct DecoratorLod {
 #[derive(Debug, Clone, Default)]
 pub struct ReachDecoratorSetDefinition {
     /// `Base` (the render model; `Lod2..4` are other models).
-    pub render_model: Option<TagRef>,
-    pub lod_models: [Option<TagRef>; 3],
-    pub texture: Option<TagRef>,
+    pub render_model: Option<TagReference>,
+    pub lod_models: [Option<TagReference>; 3],
+    pub texture: Option<TagReference>,
     /// `render flags` bits: 0 two sided, 1 don't sample light through
     /// geometry, 2 decimation, 3 more strictly respect block size.
     pub render_flags: u8,
@@ -182,7 +183,7 @@ impl ReachDecoratorSetDefinition {
 /// One scenario set and its placements.
 #[derive(Debug, Clone, Default)]
 pub struct ReachDecoratorSetInput {
-    pub set: Option<TagRef>,
+    pub set: Option<TagReference>,
     pub placements: Vec<ReachDecoratorPlacement>,
     pub definition: Option<ReachDecoratorSetDefinition>,
 }
@@ -260,7 +261,7 @@ pub fn set_definition_from_tag(tag: &TagFile) -> ReachDecoratorSetDefinition {
     }
 }
 
-fn read_set_definition(p: &BackendTags, set: &TagRef, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
+fn read_set_definition(p: &BackendTags, set: &TagReference, warnings: &mut Vec<String>) -> Option<ReachDecoratorSetDefinition> {
     let tag = read_tag(p, set, warnings)?;
     let mut def = set_definition_from_tag(&tag);
     drop(tag);
@@ -290,9 +291,9 @@ pub fn reach_decorator_inputs_load(p: &BackendTags, level: &Level) -> ReachDecor
     let m = &level.scenario;
     let mut inputs = ReachDecoratorInputs { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], ..ReachDecoratorInputs::default() };
     let mut warnings = Vec::new();
-    let scenario = read_tag(p, &TagRef { group: "scenario".into(), path: m.path.clone() }, &mut warnings);
-    let resources: Vec<TagRef> =
-        m.merges.sources.iter().filter(|s| s.group == "scenario_decorators_resource").map(|s| TagRef { group: s.group.clone(), path: s.path.clone() }).collect();
+    let scenario = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: m.path.clone() }, &mut warnings);
+    let resources: Vec<TagReference> =
+        m.merges.sources.iter().filter(|s| s.group == "scenario_decorators_resource").map(|s| TagReference { group: Some(u32::from_be_bytes(*b"dc*s")), path: s.path.clone() }).collect();
     let mut layers = Vec::new();
     if let Some(s) = &scenario {
         inputs.cloned_bsp_flags =

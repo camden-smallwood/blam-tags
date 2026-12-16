@@ -50,7 +50,8 @@ use crate::geometry::geometry_sampling::{StoredTexels, read_tag};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// The runtime property of a texture name (M `0x1427568C0`).
 pub fn runtime_property(name: &str) -> Option<usize> {
@@ -130,7 +131,7 @@ pub struct Halo4AlbedoSet {
 struct Parameter {
     name: String,
     kind: i64,
-    bitmap: Option<TagRef>,
+    bitmap: Option<TagReference>,
     bitmap_path: Option<String>,
     transform: [f32; 4],
     functions: usize,
@@ -160,7 +161,7 @@ fn parameters(root: &TagStruct<'_>) -> Vec<Parameter> {
 
 /// `bitmap path` to a bitmap tag (M `0x140C973E0`): as written, then with
 /// its extensions cut, then the file name under the default bitmaps.
-fn bitmap_from_path(p: &BackendTags, path: &str) -> Option<TagRef> {
+fn bitmap_from_path(p: &BackendTags, path: &str) -> Option<TagReference> {
     let exists = |p: &BackendTags, path: &str| p.read_tag_shared("bitmap", path).is_ok();
     let cut = |s: &str| -> String {
         let mut s = s.to_string();
@@ -171,19 +172,19 @@ fn bitmap_from_path(p: &BackendTags, path: &str) -> Option<TagRef> {
     };
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let tries = [path.to_string(), cut(path), cut(&format!("shaders\\default_bitmaps\\bitmaps\\{file}"))];
-    tries.into_iter().find(|t| !t.is_empty() && exists(p, t)).map(|path| TagRef { group: "bitmap".into(), path })
+    tries.into_iter().find(|t| !t.is_empty() && exists(p, t)).map(|path| TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path })
 }
 
 /// A material's postprocess, as far as the albedo reads it. `None` when the
 /// reference is not a `material` or does not read.
 pub fn material_albedo_load(
     p: &BackendTags,
-    material: &TagRef,
+    material: &TagReference,
     textures: &mut Vec<(StoredTexels, u8)>,
     texture_index: &mut HashMap<String, Option<usize>>,
     warnings: &mut Vec<String>,
 ) -> Option<Halo4MaterialAlbedo> {
-    if material.group != "material" {
+    if material.group != Some(u32::from_be_bytes(*b"mat ")) {
         return None;
     }
     let tag = read_tag(p, material, warnings)?;
@@ -207,7 +208,7 @@ pub fn material_albedo_load(
                     .filter(|r| p.read_tag_shared("bitmap", &r.path).is_ok())
                     .or_else(|| chosen.bitmap_path.as_deref().and_then(|b| bitmap_from_path(p, b)))
                     .or_else(|| sp.bitmap_path.as_deref().and_then(|b| bitmap_from_path(p, b)))
-                    .unwrap_or_else(|| TagRef { group: "bitmap".into(), path: "shaders\\default_bitmaps\\bitmaps\\color_white".into() });
+                    .unwrap_or_else(|| TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "shaders\\default_bitmaps\\bitmaps\\color_white".into() });
                 let mut constant = usize::from(sp.register_index & 31);
                 if sp.register_set >= 4 {
                     constant = constant.wrapping_sub(9) & 31;
@@ -257,7 +258,7 @@ pub fn halo4_albedo_load(p: &BackendTags, level: &Level) -> Halo4AlbedoSet {
     for b in &level.bsps {
         let mut list = Vec::with_capacity(b.structure.materials.len());
         for m in &b.structure.materials {
-            let key = format!("{}:{}", m.group, m.path.to_ascii_lowercase());
+            let key = format!("{}:{}", crate::tag_files::reference_group_name(m), m.path.to_ascii_lowercase());
             let a = match cache.get(&key) {
                 Some(a) => a.clone(),
                 None => {

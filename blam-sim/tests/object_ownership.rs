@@ -100,17 +100,18 @@ fn a_levels_placed_objects_load_and_decide_their_effects_without_a_renderer() {
     let (mut loaded, mut failed) = (0, Vec::new());
     for object in &level.objects {
         let Some(definition) = level.scenario.placements.get(object.placement as usize).and_then(|p| p.definition.as_ref()) else { continue };
-        let Some(group) = object_group_tag(GameId::Halo3, &definition.group) else { continue };
-        if definition.path.is_empty() || !seen.insert((definition.path.to_ascii_lowercase(), definition.group.clone())) {
+        let group_name = blam_sim::tag_files::reference_group_name(definition);
+        let Some(group) = object_group_tag(GameId::Halo3, group_name) else { continue };
+        if definition.path.is_empty() || !seen.insert((definition.path.to_ascii_lowercase(), definition.group)) {
             continue;
         }
         let result = host
-            .read_tag(&source, &definition.path, &definition.group, group)
+            .read_tag(&source, &definition.path, group_name, group)
             .map_err(|error| error.to_string())
-            .and_then(|tag| host.load_object(&tag, &entry(&tags, &definition.path, &definition.group), &names, &source, &ObjectLoadSettings::default()));
+            .and_then(|tag| host.load_object(&tag, &entry(&tags, &definition.path, group_name), &names, &source, &ObjectLoadSettings::default()));
         match result {
             Ok(_) => loaded += 1,
-            Err(error) => failed.push(format!("{}.{}: {error}", definition.path, definition.group)),
+            Err(error) => failed.push(format!("{}.{group_name}: {error}", definition.path)),
         }
     }
     assert!(loaded > 0, "the level's object definitions load: {failed:?}");

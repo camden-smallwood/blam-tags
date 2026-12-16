@@ -120,7 +120,8 @@ use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario::ScenarioDecal;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::minus;
 use blam_tags::math::real_math::{distance, length, plus_scaled};
 
@@ -161,7 +162,7 @@ pub struct Halo4DecalPlacementExtras {
 pub struct Halo4DecalInput {
     /// Its index in `level.scenario.decals`.
     pub scenario_decal: u32,
-    pub definition: TagRef,
+    pub definition: TagReference,
     pub origin: [f32; 3],
     pub direction: [f32; 3],
     pub left: [f32; 3],
@@ -240,7 +241,7 @@ pub fn halo4_decal_definition_read(e: &TagStruct<'_>) -> Halo4DecalDefinition {
 /// A `decal_system` as the manager reads it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo4DecalSystem {
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// System flag bit 0 (`get_random_rotation` X `0x830BB7C8`).
     pub random_rotation: bool,
     /// System flag bit 1 (`get_force_planar` X `0x830BACB8`).
@@ -259,7 +260,7 @@ impl Halo4DecalSystem {
     /// The system at `tag` from its root (`c_decal_system_definition::
     /// postprocess_proc` X `0x831D22C8`: a ring buffer under 2 is 16, over
     /// 21,845 is 21,844; a single-player one under 2 is the multiplayer one).
-    pub fn read(tag: TagRef, root: &TagStruct<'_>) -> Self {
+    pub fn read(tag: TagReference, root: &TagStruct<'_>) -> Self {
         let flags = root.read_int_any("flags").unwrap_or(0);
         let int = |needle: &str| root.field_containing(needle).and_then(|f| root.read_int_any(&f.clean_name())).unwrap_or(0) as i32;
         let mut mp = int("ring buffer size (in");
@@ -303,7 +304,7 @@ pub struct Halo4DecalInputs {
 }
 
 impl Halo4DecalInputs {
-    pub fn system(&self, r: &TagRef) -> Option<&Halo4DecalSystem> {
+    pub fn system(&self, r: &TagReference) -> Option<&Halo4DecalSystem> {
         self.systems.get(&r.path.to_ascii_lowercase())
     }
 
@@ -372,7 +373,7 @@ pub fn halo4_decal_inputs_load(p: &BackendTags, level: &Level) -> Halo4DecalInpu
         if out.systems.contains_key(&key) {
             continue;
         }
-        match p.read_tag_shared(&input.definition.group, &input.definition.path) {
+        match p.read_reference_shared(&input.definition) {
             Ok(tag) => {
                 let system = Halo4DecalSystem::read(input.definition.clone(), &tag.root());
                 out.systems.insert(key, system);
@@ -631,7 +632,7 @@ pub struct Halo4DecalVertex {
 #[derive(Debug, Clone, Default)]
 pub struct Halo4DecalMesh {
     pub scenario_decal: u32,
-    pub definition: TagRef,
+    pub definition: TagReference,
     /// Its decal in the system's `decals[]`.
     pub decal_index: u16,
     pub bsp: BspIndex,
@@ -939,7 +940,7 @@ mod tests {
     #[test]
     fn the_input_lifts_the_origin_and_looks_down_the_rotation() {
         let decal = ScenarioDecal {
-            definition: Some(TagRef { group: "decal_system".into(), path: "d".into() }),
+            definition: Some(TagReference { group: Some(u32::from_be_bytes(*b"decs")), path: "d".into() }),
             position: RealPoint3d { x: 1.0, y: 2.0, z: 3.0 },
             rotation: Some(RealQuaternion::IDENTITY),
             yaw_pitch: None,

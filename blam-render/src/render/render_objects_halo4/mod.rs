@@ -675,9 +675,9 @@ mod tests {
     #[test]
     fn objects_bind_their_bsps_cubemap() {
         use blam_sim::cubemaps::cubemap::BspCubemaps;
-        use blam_sim::tag_files::TagRef;
+        use blam_tags_definitions::runtime::TagReference;
         let source = LevelSource { host: crate::host::test_host(), tags_root: "/h2a/tags".into(), game: blam_tags::game::GameId::Halo2Amp, definitions_root: "/defs".into(), kit_root: None };
-        let cube = TagRef { group: "bitmap".into(), path: "levels\\sway\\ca_relic\\textures\\ca_relic_cubemap".into() };
+        let cube = TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "levels\\sway\\ca_relic\\textures\\ca_relic_cubemap".into() };
         let cubemaps = H4DynamicCubemaps {
             cubemaps: Halo3Cubemaps { bsps: vec![BspCubemaps { bsp: 0, bitmap: Some(cube.clone()), images: Some(1) }, BspCubemaps { bsp: 1, bitmap: None, images: None }] },
             source: Some(source.clone()),

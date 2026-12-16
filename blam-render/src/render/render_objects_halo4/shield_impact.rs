@@ -130,7 +130,7 @@ use blam_shade::hlsl::emit::{Backend, Stage, TranslateOptions, Translated, link,
 use blam_shade::hlsl::parse::Program;
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, UniformBlock, ValueType, WgpuInterface};
 use crate::render::render_objects_halo4::H4ObjectMeshes;
-use blam_sim::objects::object_types::object_group_tag;
+use blam_sim::objects::object_types::object_type_from_group_tag;
 use blam_sim::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::render::render_objects::Halo3LevelObjects;
 use crate::render::render_objects::region_mask;
@@ -687,8 +687,8 @@ pub fn place_h4_level_shields(
     let mut owns = Vec::new();
     for (index, object) in objects.objects.iter().enumerate() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(blam_tags::game::GameId::Halo4, &definition.tag.group) else { continue };
-        let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
+        let Some(group) = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::Halo4, tag).is_some()) else { continue };
+        let Ok(tag) = reader.load(&definition.tag.path, blam_sim::tag_files::reference_group_name(&definition.tag), group) else { continue };
         let values = || objects.function_values_at_rest(index, &[], OBJECT_FUNCTION_TIME);
         for part in h4_effect_shield_parts(objects, index, &tag, reader) {
             let source = H4LevelShieldSource { own: false, age: part.part.age, scale: part.scale, point: part.part.point, values: values() };

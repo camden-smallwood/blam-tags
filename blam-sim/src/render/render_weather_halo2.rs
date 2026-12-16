@@ -61,7 +61,8 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use crate::visibility::visibility_collection::PortalGraph;
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
@@ -108,7 +109,7 @@ impl WeatherKind {
 /// One `particle system` element of a `weather_system` tag.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WeatherParticleSystem {
-    pub sprites: Option<TagRef>,
+    pub sprites: Option<TagReference>,
     /// `view box width`, `height`, `depth`.
     pub view_box: [f32; 3],
     pub exclusion_radius: f32,
@@ -290,7 +291,7 @@ impl TagWind {
 /// the particles read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WeatherSystem {
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub systems: Vec<WeatherParticleSystem>,
     /// Background plates in the tag.
     pub plates: usize,
@@ -308,7 +309,7 @@ fn vec3(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
 }
 
 impl WeatherSystem {
-    pub fn from_tag(r: &TagRef, root: &TagStruct<'_>) -> WeatherSystem {
+    pub fn from_tag(r: &TagReference, root: &TagStruct<'_>) -> WeatherSystem {
         let real = |s: &TagStruct<'_>, name: &str| s.read_real(name).unwrap_or(0.0);
         let wind = root.field("wind model").and_then(|f| f.as_struct());
         let wind_real = |name: &str| wind.as_ref().and_then(|w| w.read_real(name)).unwrap_or(0.0);
@@ -367,7 +368,7 @@ impl WeatherSystem {
 }
 
 /// The `weather_system` tag `r`.
-pub fn halo2_weather_system_load(p: &BackendTags, r: &TagRef) -> Result<WeatherSystem, String> {
+pub fn halo2_weather_system_load(p: &BackendTags, r: &TagReference) -> Result<WeatherSystem, String> {
     let tag = p.read_tag_shared("weather_system", &r.path).map_err(|e| format!("weather system {}: {e}", r.path))?;
     Ok(WeatherSystem::from_tag(r, &tag.root()))
 }
@@ -788,7 +789,7 @@ pub const WEATHER_INTENSITY_AT_LOAD: f32 = 1.0;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WeatherBackgroundPlate {
     /// `texture 0..2`, sampled on stages 1..3.
-    pub textures: [Option<TagRef>; 3],
+    pub textures: [Option<TagReference>; 3],
     pub positions: [f32; 3],
     /// `move speed 0..2`: each plate's starting velocity (the game moves it
     /// in place, `sub_6AC660`).

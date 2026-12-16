@@ -47,7 +47,8 @@ use blam_tags::TagStruct;
 use crate::geometry::geometry_sampling::{object_struct, read_tag};
 use crate::objects::object_definitions::{Halo3ObjectDefinition, InitialPermutation};
 use crate::scenario::scenario::Placement;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo2};
 
 /// Halo 3's placements (Ares `objects.cpp:5989`): the colours of `active
@@ -183,7 +184,7 @@ impl Halo2ChangeColors {
 }
 
 /// The definition `r`'s change colours, with its model's variant names.
-pub fn halo2_change_colors_load(p: &BackendTags, r: &TagRef, warnings: &mut Vec<String>) -> Option<Halo2ChangeColors> {
+pub fn halo2_change_colors_load(p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Option<Halo2ChangeColors> {
     let tag = read_tag(p, r, warnings)?;
     let mut out = Halo2ChangeColors::from_definition(tag.root());
     let model = object_struct(tag.root(), 0).and_then(|o| crate::structures::structures::tag_ref_field(&o, "model"));

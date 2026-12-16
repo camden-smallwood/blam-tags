@@ -26,25 +26,17 @@ use blam_tags::math::RealPlane3d;
 use blam_tags_definitions::runtime::fold;
 
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::dot;
 
 /// A Halo CE tag reference. The shared FOURCC table resolves five CE groups
 /// to the later game that reuses the FOURCC (`fog ` → `planar_fog`, `rain` →
-/// `rain_definition`, `mode`, `coll`, `smet`); CE's own extensions are
-/// restored here (`definitions/haloce_mcc/_meta.json` `tag_index`).
-pub fn halo1_tag_ref_field(s: &TagStruct<'_>, name: &str) -> Option<TagRef> {
-    let mut r = tag_ref_field(s, name)?;
-    let ce = match r.group.as_str() {
-        "planar_fog" => "fog",
-        "rain_definition" => "weather_particle_system",
-        "render_model" => "model",
-        "collision_model" => "model_collision_geometry",
-        "structure_meta" => "shader_transparent_meter",
-        _ => return Some(r),
-    };
-    ce.clone_into(&mut r.group);
-    Some(r)
+/// `rain_definition`, `mode`, `coll`, `smet`); a reference keeps the tag, and
+/// a read names CE's own group from the game's table
+/// ([`BackendTags::group_name`](crate::tag_files::BackendTags::group_name),
+/// `definitions/haloce_mcc/_meta.json` `tag_index`).
+pub fn halo1_tag_ref_field(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
+    tag_ref_field(s, name)
 }
 
 /// An atmospheric fog parameter block of a `sky` (`outdoor fog *` or
@@ -97,7 +89,7 @@ pub struct FogScreen {
     pub zoom_multiplier: f32,
     /// As stored: the definition's "0 defaults to 1" is applied by no code.
     pub map_scale: f32,
-    pub map: Option<TagRef>,
+    pub map: Option<TagReference>,
     pub animation_period: f32,
     pub wind_velocity: (f32, f32),
     pub wind_period: (f32, f32),
@@ -111,7 +103,7 @@ pub struct FogScreen {
 /// bound of 0 becomes 1.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FogDefinition {
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub is_water: bool,
     pub atmosphere_dominant: bool,
     pub fog_screen_only: bool,
@@ -134,7 +126,7 @@ fn flag_set(field: Option<blam_tags::TagField<'_>>, name: &str) -> bool {
 }
 
 /// A `fog` tag's root, postprocessed.
-pub fn fog_definition_read(tag: TagRef, root: &TagStruct<'_>) -> FogDefinition {
+pub fn fog_definition_read(tag: TagReference, root: &TagStruct<'_>) -> FogDefinition {
     let flags = nth_field(root, "flags", 0);
     let screen_flags = nth_field(root, "flags", 1);
     let c = root.read_rgb("color");
@@ -649,7 +641,7 @@ mod tests {
             layer_count: 4,
             distance: (1.0, 4.0),
             density: (0.5, 0.9),
-            map: Some(TagRef { group: "bitmap".into(), path: "levels\\c10\\bitmaps\\fog_noise".into() }),
+            map: Some(TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "levels\\c10\\bitmaps\\fog_noise".into() }),
             map_scale: 1.0,
             animation_period: 0.0,
             ..FogScreen::default()

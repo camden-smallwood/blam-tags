@@ -37,7 +37,8 @@ use crate::structures::structures::{
     MeshInfo, SharedParts, StructureBspModel, StructureClusterInfo, StructureError, StructureMarker, read_leaves, tag_ref_field,
 };
 use crate::structures::structures_halo2::portal_indices;
-use crate::tag_files::{TagRef, decode_block};
+use crate::tag_files::decode_block;
+use blam_tags_definitions::runtime::TagReference;
 
 const GAME: GameId = GameId::HaloCe;
 
@@ -71,7 +72,7 @@ pub fn structure_bsp_read_halo1(sbsp: &TagFile) -> Result<(StructureBspModel, Le
 }
 
 struct CeMaterial<'a> {
-    shader: TagRef,
+    shader: TagReference,
     bitmap: i16,
     first_surface: usize,
     surface_count: usize,
@@ -223,7 +224,7 @@ pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureB
                         indices.push(*slot);
                     }
                 }
-                let transparent = m.shader.group != "shader_environment";
+                let transparent = m.shader.group != Some(u32::from_be_bytes(*b"senv"));
                 parts.push(RenderMeshPart {
                     material_index: mi as u16,
                     index_start,

@@ -551,7 +551,7 @@ impl<'a> EffectScenery<'a> {
                 continue;
             }
             let Some(definition) = placement.definition.as_ref().filter(|d| !d.path.is_empty()) else { continue };
-            let Some(loaded) = self.definition(host, &definition.path, &definition.group) else { continue };
+            let Some(loaded) = self.definition(host, &definition.path, crate::tag_files::reference_group_name(definition)) else { continue };
             let values = match &loaded.functions {
                 Some(functions) => match functions.values_if_started(level, index, placement, time) {
                     Some(values) => Some(values),

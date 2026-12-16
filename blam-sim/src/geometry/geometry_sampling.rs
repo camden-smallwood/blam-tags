@@ -45,7 +45,8 @@ use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_lightmap::{AirProbe, LightmapBsp, LightmapKind, LightmapRecordKind, PerVertexBlock, PerVertexEncoding};
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::{LightmappingPolicy, tag_ref_field};
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::{cross, dot, minus, unit_or_unchanged};
 
 // ---------------------------------------------------------------- lighting state
@@ -462,7 +463,7 @@ pub struct InstanceDefinitionSampling {
 /// A structure `collision materials` element.
 #[derive(Debug, Clone, Default)]
 pub struct CollisionMaterialInfo {
-    pub render_method: Option<TagRef>,
+    pub render_method: Option<TagReference>,
     pub runtime_global_material: i16,
     pub seam_mapping: Option<u16>,
 }
@@ -558,11 +559,11 @@ impl LevelSampling {
     }
 }
 
-pub(crate) fn read_tag(p: &BackendTags, r: &TagRef, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
-    match p.read_tag_shared(&r.group, &r.path) {
+pub(crate) fn read_tag(p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
+    match p.read_reference_shared(r) {
         Ok(t) => Some(t),
         Err(e) => {
-            warnings.push(format!("{} {}: {e}", r.group, r.path));
+            warnings.push(format!("{} {}: {e}", crate::tag_files::reference_group_name(r), r.path));
             None
         }
     }
@@ -583,7 +584,7 @@ pub fn object_struct(s: TagStruct<'_>, depth: u32) -> Option<TagStruct<'_>> {
 }
 
 /// An object definition's model's render model, read through the provider.
-pub fn render_model_of(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
+pub fn render_model_of(p: &BackendTags, definition: &TagReference, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
     let model = {
         let tag = read_tag(p, definition, warnings)?;
         object_struct(tag.root(), 0).and_then(|o| tag_ref_field(&o, "model"))?
@@ -608,7 +609,7 @@ pub fn render_model_default_lightprobe(root: &TagStruct<'_>) -> Option<Sh9Rgb> {
 }
 
 /// A sky's lighting from its scenery.
-fn sky_lighting(p: &BackendTags, sky: Option<&TagRef>, warnings: &mut Vec<String>) -> SkyLighting {
+fn sky_lighting(p: &BackendTags, sky: Option<&TagReference>, warnings: &mut Vec<String>) -> SkyLighting {
     let Some(rm) = sky.and_then(|s| render_model_of(p, s, warnings)) else { return SkyLighting::default() };
     let root = rm.root();
     let sun = root.field("sky lights").and_then(|f| f.as_block()).and_then(|b| b.element(b.len().checked_sub(1)?)).map(|l| {
@@ -702,7 +703,7 @@ pub fn level_sampling_load(p: &BackendTags, level: &Level, options: SamplingOpti
         out.skies.push(sky_lighting(p, sky.sky.as_ref(), &mut warnings));
     }
     if level.scenario.game == GameId::Halo3 {
-        let eldo = read_tag(p, &TagRef { group: "scenario".into(), path: level.scenario.path.clone() }, &mut warnings)
+        let eldo = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: level.scenario.path.clone() }, &mut warnings)
             .and_then(|t| t.root().read_flag_names("flags"))
             .is_some_and(|f| f.iter().any(|(_, n)| n.contains("use eldo-like objects lighting sampling")));
         out.render_only_bsps = !eldo;
@@ -740,14 +741,14 @@ pub(crate) fn resolve_render_method(
 /// by parameter name]`).
 fn material_albedo(
     p: &BackendTags,
-    material: &TagRef,
+    material: &TagReference,
     textures: &mut Vec<StoredTexels>,
     index: &mut HashMap<(String, i16), Option<usize>>,
     rmops: &mut HashMap<String, Option<RenderMethodOption>>,
     warnings: &mut Vec<String>,
 ) -> Option<MaterialAlbedo> {
     let rm = {
-        let tag = p.read_tag_shared(&material.group, &material.path).ok()?;
+        let tag = p.read_reference_shared(material).ok()?;
         RenderMethod::from_tag(&tag).ok()?
     };
     let (_, resolved) = resolve_render_method(p, &rm, rmops)?;
@@ -760,7 +761,7 @@ fn material_albedo(
         if let Some(&slot) = index.get(&key) {
             return slot;
         }
-        let r = TagRef { group: "bitmap".into(), path: binding.bitmap_path.clone() };
+        let r = TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: binding.bitmap_path.clone() };
         let slot = read_tag(p, &r, warnings).and_then(|t| StoredTexels::from_tag(&t, binding.bitmap_index.max(0) as usize)).map(|t| {
             textures.push(t);
             textures.len() - 1

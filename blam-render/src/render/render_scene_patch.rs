@@ -950,7 +950,7 @@ mod tests {
     use blam_sim::objects::object_placement::ObjectType;
     use blam_sim::scenario::scenario::{ParentRef, PlacementSource};
     use blam_sim::geometry::geometry_definitions::MeshOwner;
-    use blam_sim::tag_files::TagRef;
+    use blam_tags_definitions::runtime::TagReference;
     use blam_tags::render_model::GeometryPartType;
 
     use crate::render::render_structure::{aim_at_bounds, test_triangle, vertex_bytes};
@@ -967,7 +967,7 @@ mod tests {
     fn placement(kind: ObjectType, block_index: u32, at: [f32; 3]) -> Placement {
         Placement {
             kind,
-            definition: Some(TagRef { group: "scenery".to_owned(), path: "a".to_owned() }),
+            definition: Some(TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "a".to_owned() }),
             name: None,
             position: RealPoint3d { x: at[0], y: at[1], z: at[2] },
             rotation: Default::default(),
@@ -1131,7 +1131,7 @@ mod tests {
         let alone = patch_scene(&input(&f, &nowhere, &no_reach), &both[1..], None).expect("a child alone moves");
         assert_eq!(alone.touched, vec![3]);
         let mut retyped = f.placements[0].clone();
-        retyped.definition = Some(TagRef { group: "scenery".to_owned(), path: "b".to_owned() });
+        retyped.definition = Some(TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "b".to_owned() });
         let rebuild = [PlacedChange { placement: 0, document: retyped, kind: PatchKind::Rebuild }];
         assert!(patch_scene(&input(&f, &nowhere, &no_reach), &rebuild, None).is_err());
     }
@@ -1156,7 +1156,7 @@ mod tests {
     fn a_rebuild_replaces_the_objects_instances_through_the_builder() {
         let f = fixture();
         let mut retyped = f.placements[1].clone();
-        retyped.definition = Some(TagRef { group: "scenery".to_owned(), path: "b".to_owned() });
+        retyped.definition = Some(TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "b".to_owned() });
         let change = [PlacedChange { placement: 1, document: retyped.clone(), kind: PatchKind::Rebuild }];
         let refused = patch_scene(&input(&f, &nowhere, &no_reach), &change, None).err().expect("no builder");
         assert!(refused.contains("builder"), "{refused}");

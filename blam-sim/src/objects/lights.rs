@@ -19,7 +19,8 @@ use crate::render::render_lights::{LightFades, ONE_TICK_HALF};
 use blam_tags::math::matrix_math::euler_basis;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::TagStruct;
 use blam_tags::math::RealVector3d;
 
@@ -52,7 +53,7 @@ pub struct Halo3LightTag {
     pub destroy_after: f32,
     /// `near priority`, `far priority`, `transition distance` option indices.
     pub priority: (usize, usize, usize),
-    pub lens_flare: Option<TagRef>,
+    pub lens_flare: Option<TagReference>,
 }
 
 impl Halo3LightTag {
@@ -227,7 +228,7 @@ pub struct Halo3Lights {
 #[derive(Debug, Clone, Default)]
 pub struct MarkerLightPalette {
     pub bsp: BspIndex,
-    pub palette: Vec<Option<TagRef>>,
+    pub palette: Vec<Option<TagReference>>,
     pub index: Vec<i16>,
 }
 
@@ -240,7 +241,7 @@ pub fn structure_marker_light_palettes_load(level: &Level, p: &BackendTags) -> (
     let mut warnings = Vec::new();
     for bsp in &level.bsps {
         let Some(structure) = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|b| b.structure.as_ref()) else { continue };
-        let tag = match p.read_tag(&structure.group, &structure.path) {
+        let tag = match p.read_reference(structure) {
             Ok(tag) => tag,
             Err(error) => {
                 warnings.push(format!("{}: {error}", structure.path));
@@ -248,7 +249,7 @@ pub fn structure_marker_light_palettes_load(level: &Level, p: &BackendTags) -> (
             }
         };
         let root = tag.root();
-        let palette: Vec<Option<TagRef>> = elements(&root, "marker light palette").iter().map(|e| tag_ref(e, "light tag")).collect();
+        let palette: Vec<Option<TagReference>> = elements(&root, "marker light palette").iter().map(|e| tag_ref(e, "light tag")).collect();
         if palette.is_empty() {
             continue;
         }
@@ -300,7 +301,7 @@ struct TagTable {
 }
 
 impl TagTable {
-    fn get(&mut self, p: &BackendTags, r: &TagRef, warnings: &mut Vec<String>) -> Option<u32> {
+    fn get(&mut self, p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Option<u32> {
         if let Some(&known) = self.by_path.get(&r.path) {
             return known;
         }
@@ -414,11 +415,11 @@ pub fn halo3_level_lights(level: &Level, markers: &[MarkerLightPalette], objects
         for (object_index, object) in objects.objects.iter().enumerate() {
             let Some(definition) = objects.definition_of(object_index) else { continue };
             for (attachment_index, attachment) in definition.attachments.iter().enumerate() {
-                if attachment.kind.group == "effect" {
+                if attachment.kind.group == Some(u32::from_be_bytes(*b"effe")) {
                     effect_part_lights(objects, (object_index, attachment_index), attachment, (&mut table, p), &mut out);
                     continue;
                 }
-                if attachment.kind.group != "light" {
+                if attachment.kind.group != Some(u32::from_be_bytes(*b"ligh")) {
                     continue;
                 }
                 // `light_update` (Ares `lights.cpp:2101`): a weapon lying
@@ -505,7 +506,7 @@ fn effect_part_lights(
         .collect();
     for (event_index, event) in elements(&root, "events").iter().enumerate() {
         for part in elements(event, "parts") {
-            let Some(light) = tag_ref(&part, "type").filter(|r| r.group == "light") else { continue };
+            let Some(light) = tag_ref(&part, "type").filter(|r| r.group == Some(u32::from_be_bytes(*b"ligh"))) else { continue };
             let marker = usize::try_from(part.read_block_index("location")).ok().and_then(|i| locations.get(i)).cloned().unwrap_or_default();
             let at = objects.marker_frame(object_index, &marker).or_else(|| objects.marker_frame(object_index, &attachment.marker));
             let Some(at) = at else { continue };

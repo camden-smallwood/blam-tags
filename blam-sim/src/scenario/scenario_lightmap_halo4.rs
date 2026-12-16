@@ -20,7 +20,7 @@ use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{HALO4_TEXTURES, LightmapBsp, LightmapKind};
 use crate::structures::structures::StructureBspModel;
-use crate::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 
 /// A dual vMF basis as `ps_model_vmf_lighting` holds it (`s_dual_vmf_basis`,
 /// 16 floats): lobe-0 direction and `w`, lobe-0 colour and the analytic
@@ -139,7 +139,7 @@ pub struct Halo4BspLighting {
     pub valid: bool,
     pub flags: Halo4LightmapFlags,
     /// In [`HALO4_TEXTURES`] order; an empty path for NONE.
-    pub textures: Vec<TagRef>,
+    pub textures: Vec<TagReference>,
     /// `ps_bsp_lightmap_compress_constant_1`: `(D·512/511, I·512/511, −D/511,
     /// −I/511)`, the global and per-BSP scales at their default 1.
     pub compress_1: [f32; 4],

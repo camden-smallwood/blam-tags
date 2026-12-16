@@ -76,14 +76,13 @@ impl std::fmt::Display for TagLoadError {
     }
 }
 
-/// A reference to a tag by group name and path, owned, as the level readers
-/// hand them on.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct TagRef {
-    /// The group's name in the game's definitions (`scenery`), not its tag.
-    pub group: String,
-    /// The tag path, `\`-separated, without the group extension.
-    pub path: String,
+/// The name of a reference's group (`scenery` for `scen`) in the cross-game
+/// table ([`blam_tags::paths::group_tag_to_extension`]): empty for a
+/// reference with no group or a group no game names. For messages and keys;
+/// a read names the group through the store's own table
+/// ([`BackendTags::group_name`]).
+pub fn reference_group_name(reference: &TagReference) -> &'static str {
+    reference.group.and_then(blam_tags::paths::group_tag_to_extension).unwrap_or_default()
 }
 
 /// Tags read raw out of a store (a [`TagFilesBackend`]: a kit's tags folder,
@@ -212,6 +211,27 @@ impl BackendTags {
     /// shared too. Without a table, a fresh read.
     pub fn read_tag_shared(&self, group: &str, path: &str) -> Result<Arc<TagFile>, TagLoadError> {
         self.load(group, path, LoadTagFlags::NONE)
+    }
+
+    /// The name of `reference`'s group in this game (`scenery` for `scen`;
+    /// Halo CE's `fog` for `fog `, where the cross-game table says
+    /// `planar_fog`), else as [`reference_group_name`] names it.
+    pub fn group_name(&self, reference: &TagReference) -> &str {
+        match reference.group.and_then(|group| self.groups.name(group)) {
+            Some(name) => name,
+            None => reference_group_name(reference),
+        }
+    }
+
+    /// [`Self::read_tag`] for the tag `reference` names, its group named
+    /// from its tag ([`Self::group_name`]).
+    pub fn read_reference(&self, reference: &TagReference) -> Result<TagFile, TagLoadError> {
+        self.read_tag(self.group_name(reference), &reference.path)
+    }
+
+    /// [`Self::read_tag_shared`] for the tag `reference` names.
+    pub fn read_reference_shared(&self, reference: &TagReference) -> Result<Arc<TagFile>, TagLoadError> {
+        self.read_tag_shared(self.group_name(reference), &reference.path)
     }
 
     fn load(&self, group: &str, path: &str, flags: LoadTagFlags) -> Result<Arc<TagFile>, TagLoadError> {

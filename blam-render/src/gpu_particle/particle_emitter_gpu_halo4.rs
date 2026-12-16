@@ -1494,7 +1494,7 @@ mod tests {
         use crate::gpu_particle::particle_block_halo4::level::FlagEffectReader;
         use blam_sim::scenario::scenario_level_assembly_halo4::Halo4AttachedAtFlag;
         use blam_tags::math::matrix_math::quaternion_to_euler_angles;
-        use blam_sim::tag_files::TagRef;
+        use blam_tags_definitions::runtime::TagReference;
         use blam_tags::math::RealQuaternion;
         use blam_tags::game::GameId;
         let tags = blam_tags::test_kits::game_kit_tags(GameId::Halo4).unwrap_or_default();
@@ -1510,7 +1510,7 @@ mod tests {
             bsp: 0,
             position: [170.44547, 114.713806, 23.97546],
             facing: [facing.yaw, facing.pitch, facing.roll],
-            tag: TagRef { group: "effect".to_owned(), path: "levels\\firefight\\ff92_valhalla\\fx\\waterfall\\main_falls".to_owned() },
+            tag: TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: "levels\\firefight\\ff92_valhalla\\fx\\waterfall\\main_falls".to_owned() },
         };
         let set = FlagEffectReader::new(&crate::host::test_host(), &source, &definitions, GameId::Halo4).set(&flag, 0).expect("main_falls reads");
         let system = (0..set.len()).find(|&k| set.own_material(k)).expect("an own-material system");

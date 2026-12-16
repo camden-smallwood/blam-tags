@@ -34,7 +34,7 @@ use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::{BspPolicy, ObjectIdSource, Placement, PlacementFlags, PlacementSource, ScenarioModel};
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 
 /// One `environment objects` element with its palette entry.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -42,7 +42,7 @@ pub struct Halo2EnvironmentObject {
     pub name: String,
     pub rotation: RealQuaternion,
     pub translation: RealPoint3d,
-    pub definition: Option<TagRef>,
+    pub definition: Option<TagReference>,
     pub unique_id: i32,
     /// `exported object type` (a group tag) as an object type; `None` for a
     /// group that is no object type.
@@ -59,7 +59,7 @@ pub fn object_type_of_group(tag: u32) -> Option<ObjectType> {
 
 /// An sbsp's `environment objects` with their palette's definitions.
 pub fn read_environment_objects_halo2(root: &TagStruct<'_>) -> Vec<Halo2EnvironmentObject> {
-    let palette: Vec<Option<TagRef>> = root
+    let palette: Vec<Option<TagReference>> = root
         .field("environment object palette")
         .and_then(|f| f.as_block())
         .map(|b| b.iter().map(|e| tag_ref_field(&e, "definition")).collect())

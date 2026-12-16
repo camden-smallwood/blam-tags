@@ -29,7 +29,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_sim::decorators::decorator_bake_reach::{DecoratorLod, ReachBspDecorators, ReachDecoratorBlock, ReachDecoratorSetDefinition, ReachDecorators};
-use blam_sim::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::decorators::decorators_reach::{ReachDecoratorsBuilt, decorator_stage, reach_decorators_layer};
 use crate::render::views::object_view_reach::{ReachCompositeSettings, reach_composite_stage};
@@ -87,7 +87,7 @@ pub fn preview_definition(mut definition: ReachDecoratorSetDefinition, set: &Dec
         .as_ref()
         .and_then(|detail| detail.models.get(level))
         .filter(|path| !path.is_empty())
-        .map(|path| TagRef { group: "render_model".to_owned(), path: path.clone() });
+        .map(|path| TagReference { group: Some(u32::from_be_bytes(*b"mode")), path: path.clone() });
     if level > 0 && model.is_some() {
         definition.render_model = model;
     }
@@ -353,8 +353,8 @@ mod tests {
         use crate::decorators::decorators_reach::reach_lod_distance;
         let mut set = two_types();
         let tag_levels = ReachDecoratorSetDefinition {
-            render_model: Some(TagRef { group: "render_model".into(), path: "base".into() }),
-            lod_models: [Some(TagRef { group: "render_model".into(), path: "far".into() }), None, None],
+            render_model: Some(TagReference { group: Some(u32::from_be_bytes(*b"mode")), path: "base".into() }),
+            lod_models: [Some(TagReference { group: Some(u32::from_be_bytes(*b"mode")), path: "far".into() }), None, None],
             lods: [DecoratorLod { start: 4.0, end: 10.0, ..DecoratorLod::default() }, DecoratorLod { start: 10.0, end: 20.0, ..DecoratorLod::default() }, DecoratorLod::default(), DecoratorLod::default()],
             ..ReachDecoratorSetDefinition::default()
         };

@@ -24,7 +24,7 @@ use blam_tags_definitions::structures::structure_bsp_definitions::{
 };
 
 use crate::scenario::scenario_constants::BspIndex;
-use crate::tag_files::{TagLoadError, TagRef, decode_block};
+use crate::tag_files::{TagLoadError, decode_block};
 
 /// A structure BSP's metadata, owned and `Send`.
 #[derive(Debug, Clone)]
@@ -39,7 +39,7 @@ pub struct StructureBspModel {
     pub instances: Vec<InstanceInfo>,
     /// Mesh, compression index, bounds.
     pub definitions: Vec<InstanceDefinitionInfo>,
-    pub materials: Vec<TagRef>,
+    pub materials: Vec<TagReference>,
     /// Leaf to cluster; [`NO_CLUSTER`] for a leaf in none (or past 254).
     pub leaves: Vec<u16>,
     pub markers: Vec<StructureMarker>,
@@ -80,7 +80,7 @@ pub struct StructureBspModel {
 /// [`StructureBspModel::water`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WaterDefinition {
-    pub shader: Option<TagRef>,
+    pub shader: Option<TagReference>,
     /// The section's mesh, when the tag holds one.
     pub mesh: Option<u16>,
     /// `fov`: zero turns the water off.
@@ -303,8 +303,8 @@ pub struct EnvironmentObject {
     pub rotation: RealQuaternion,
     pub translation: RealPoint3d,
     pub scale: f32,
-    pub definition: Option<TagRef>,
-    pub model: Option<TagRef>,
+    pub definition: Option<TagReference>,
+    pub model: Option<TagReference>,
     pub unique_id: i32,
 }
 
@@ -350,29 +350,27 @@ pub(crate) fn is_gen3(game: GameId) -> bool {
     !matches!(game, GameId::HaloCe | GameId::Halo2)
 }
 
-/// A generated tag reference as a [`TagRef`] with its group's name; `None`
-/// for an empty reference.
-pub(crate) fn tag_ref(reference: &TagReference) -> Option<TagRef> {
+/// A generated tag reference, `None` when empty.
+pub(crate) fn tag_ref(reference: &TagReference) -> Option<TagReference> {
     if reference.path.is_empty() {
         return None;
     }
-    let group = reference.group.and_then(blam_tags::paths::group_tag_to_extension).unwrap_or_default();
-    Some(TagRef { group: group.to_owned(), path: reference.path.clone() })
+    Some(reference.clone())
 }
 
-/// A raw tag reference field as a [`TagRef`]; `None` for an empty one.
-pub(crate) fn tag_ref_field(s: &TagStruct<'_>, name: &str) -> Option<TagRef> {
+/// A raw tag reference field as a [`TagReference`]; `None` for an empty one.
+pub(crate) fn tag_ref_field(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
     let (group, path) = s.read_tag_ref_with_group(name)?;
     if path.is_empty() {
         return None;
     }
-    let group = blam_tags::paths::group_tag_to_extension(group).unwrap_or_default();
+    let extension = blam_tags::paths::group_tag_to_extension(group).unwrap_or_default();
     // Classic tags spell the extension into the path; references don't.
     let path = match path.rsplit_once('.') {
-        Some((stem, ext)) if ext.eq_ignore_ascii_case(group) => stem.to_owned(),
+        Some((stem, ext)) if ext.eq_ignore_ascii_case(extension) => stem.to_owned(),
         _ => path,
     };
-    Some(TagRef { group: group.to_owned(), path })
+    Some(TagReference { group: Some(group), path })
 }
 
 /// Whether the option named `name` is set, by its display name.
@@ -661,7 +659,7 @@ pub fn lines_write_depth(game: GameId) -> bool {
 }
 
 /// The structure tags of `level`'s active BSPs.
-pub fn active_structures(level: &crate::scenario::scenario_zone_state::Level) -> Vec<TagRef> {
+pub fn active_structures(level: &crate::scenario::scenario_zone_state::Level) -> Vec<TagReference> {
     level
         .bsps
         .iter()
@@ -672,11 +670,11 @@ pub fn active_structures(level: &crate::scenario::scenario_zone_state::Level) ->
 
 /// The union of `structures`' `world bounds`; `None` when none reads or
 /// the union holds no x extent (Halo 3's `world_bounds.x1 > x0`).
-pub fn world_bounds(structures: &[TagRef], provider: &crate::tag_files::BackendTags) -> Option<blam_tags::math::real_math::Aabb> {
+pub fn world_bounds(structures: &[TagReference], provider: &crate::tag_files::BackendTags) -> Option<blam_tags::math::real_math::Aabb> {
     use blam_tags::math::real_math::Aabb;
     let mut union = Aabb::EMPTY;
     for r in structures {
-        let Ok(tag) = provider.read_tag(&r.group, &r.path) else { continue };
+        let Ok(tag) = provider.read_reference(r) else { continue };
         let root = tag.root();
         let [x, y, z] = ["world bounds x", "world bounds y", "world bounds z"].map(|name| root.read_real_bounds(name));
         union = union.union(Aabb { min: [x.lower, y.lower, z.lower], max: [x.upper, y.upper, z.upper] });

@@ -15,7 +15,8 @@
 use blam_sim::objects::object_attachments_halo2::{Halo2LightType, halo2_attachments_read, halo2_light_load, halo2_object_attachments, halo2_scenario_lights};
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -24,7 +25,7 @@ fn kit_sphere_blue_reads_and_shines() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
     let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut warnings = Vec::new();
-    let tag = TagRef { group: "light".to_owned(), path: "scenarios\\objects\\lights\\generic\\sphere_blue".to_owned() };
+    let tag = TagReference { group: Some(u32::from_be_bytes(*b"ligh")), path: "scenarios\\objects\\lights\\generic\\sphere_blue".to_owned() };
     let light = halo2_light_load(&kit, &tag, &mut warnings).expect("sphere_blue");
     eprintln!("sphere_blue: {light:?}");
     assert_eq!(light.kind, Halo2LightType::Sphere);
@@ -34,7 +35,7 @@ fn kit_sphere_blue_reads_and_shines() {
     assert!((shine.diffuse[2] - 0.772_549 * 1.6).abs() < 1e-4, "{shine:?}");
     assert!(!light.draws_specular(&shine));
     // The control: a missing tag reads none.
-    let missing = TagRef { group: "light".to_owned(), path: "scenarios\\objects\\lights\\generic\\no_such_light".to_owned() };
+    let missing = TagReference { group: Some(u32::from_be_bytes(*b"ligh")), path: "scenarios\\objects\\lights\\generic\\no_such_light".to_owned() };
     assert!(halo2_light_load(&kit, &missing, &mut warnings).is_none());
 }
 
@@ -68,7 +69,7 @@ fn kit_banshee_boost_light_follows_its_function() {
     let object = blam_sim::geometry::geometry_sampling::object_struct(banshee.root(), 0).expect("its object struct");
     let attachments = halo2_attachments_read(&object);
     eprintln!("banshee attachments: {attachments:?}");
-    let light = attachments.iter().find(|a| a.tag.group == "light").expect("a light attachment");
+    let light = attachments.iter().find(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh"))).expect("a light attachment");
     assert!(light.tag.path.eq_ignore_ascii_case("effects\\objects\\vehicles\\banshee\\banshee_plasma_vent_boost"));
     assert_eq!((light.marker.as_str(), light.primary_scale.as_deref(), light.change_color), ("driver_enter", Some("boost"), None));
     let mut warnings = Vec::new();

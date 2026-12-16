@@ -157,15 +157,15 @@ pub fn acoustic_transitions(level: &Level, game: GameId, p: &BackendTags, warnin
                 .collect(),
         )
     };
-    let resource = resource_references(scenario.root(), game).into_iter().find(|(r, _)| r.group == "scenario_sound_scenery_resource");
+    let resource = resource_references(scenario.root(), game).into_iter().find(|(r, _)| r.group == Some(u32::from_be_bytes(*b"*sce")));
     if let Some((r, _)) = resource {
-        match p.read_tag(&r.group, &r.path) {
+        match p.read_reference(&r) {
             Ok(tag) => {
                 if let Some(found) = read(&tag.root()) {
                     return found;
                 }
             }
-            Err(error) => warnings.push(format!("{} {}: {error}", r.group, r.path)),
+            Err(error) => warnings.push(format!("{} {}: {error}", crate::tag_files::reference_group_name(&r), r.path)),
         }
     }
     read(&scenario.root()).unwrap_or_default()

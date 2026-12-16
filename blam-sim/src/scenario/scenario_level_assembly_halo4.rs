@@ -54,15 +54,16 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_cluster_palettes::{ClusterPalettes, cluster_palettes};
 use crate::structures::structure_lighting_info_halo4::{Halo4DynamicLight, Halo4LightingInfo, halo4_dynamic_lights};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 const GLOBALS: (&str, &str) = ("globals", "globals\\globals");
 
 /// One scenario `structure bsps[i]` entry, as the lighting reads it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo4BspEntry {
-    pub authored_light_probe: Option<TagRef>,
-    pub vehicle_authored_light_probe: Option<TagRef>,
+    pub authored_light_probe: Option<TagReference>,
+    pub vehicle_authored_light_probe: Option<TagReference>,
     /// `decorator sunlight minimum` (+140).
     pub decorator_sunlight_minimum: f32,
     /// Flag `do not desaturate decorators`.
@@ -72,7 +73,7 @@ pub struct Halo4BspEntry {
     /// `floating shadow settings/static shadow sharpening` (+184).
     pub static_shadow_sharpening: f32,
     /// `bsp specific cubemap` (+72).
-    pub cubemap: Option<TagRef>,
+    pub cubemap: Option<TagReference>,
 }
 
 /// One active BSP's data.
@@ -102,12 +103,12 @@ pub struct Halo4LightCone {
     pub position: [f32; 3],
     /// The flag's facing (yaw, pitch, roll), radians.
     pub facing: [f32; 3],
-    pub light_cone: Option<TagRef>,
+    pub light_cone: Option<TagReference>,
     pub color: [f32; 4],
     pub length: f32,
     pub width: f32,
     pub intensity: f32,
-    pub intensity_curve: Option<TagRef>,
+    pub intensity_curve: Option<TagReference>,
 }
 
 /// An attached lens flare or effect at its flag (2-h4 §8.6, §10).
@@ -116,7 +117,7 @@ pub struct Halo4AttachedAtFlag {
     pub bsp: BspIndex,
     pub position: [f32; 3],
     pub facing: [f32; 3],
-    pub tag: TagRef,
+    pub tag: TagReference,
 }
 
 /// What drawing a Halo 4 level needs beyond the [`Level`], owned and `Send`.
@@ -274,9 +275,9 @@ pub fn halo4_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo4
     let layers = scenario_layers(p, level, &mut out.warnings);
     let entries = layers.first().map(|t| read_bsp_entries(t.root())).unwrap_or_default();
     let mut aulp: HashMap<String, Option<Halo4AuthoredProbe>> = HashMap::new();
-    let mut read_aulp = |p: &BackendTags, r: &Option<TagRef>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
+    let mut read_aulp = |p: &BackendTags, r: &Option<TagReference>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
         let r = r.as_ref()?;
-        *aulp.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_tag_shared(&r.group, &r.path) {
+        *aulp.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_reference_shared(r) {
             Ok(t) => Some(halo4_authored_probe_read(t.root())),
             Err(e) => {
                 warnings.push(format!("authored light probe {}: {e}", r.path));
@@ -387,7 +388,7 @@ pub fn halo4_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo4
             .effects
             .iter()
             .map(|flag| {
-                let airprobes_only = p.read_tag_shared(&flag.tag.group, &flag.tag.path).ok().is_some_and(|t| effect_flag(&t.root(), "lightprobe only sample airprobes"));
+                let airprobes_only = p.read_reference_shared(&flag.tag).ok().is_some_and(|t| effect_flag(&t.root(), "lightprobe only sample airprobes"));
                 let at = RealPoint3d { x: flag.position[0], y: flag.position[1], z: flag.position[2] };
                 halo4_effect_sample(level, &mappings, &sampling, &probes, at, airprobes_only)
             })
@@ -477,7 +478,7 @@ fn bsp_assembly(level: &Level, b: &LoadedBsp, sampling: &Halo4Sampling, entry: H
 /// A camera fx palette entry as read, before its tag is.
 struct RawCameraFxEntry {
     entry: CameraFxPaletteEntry,
-    tag: Option<TagRef>,
+    tag: Option<TagReference>,
 }
 
 fn read_camera_fx_palette(root: TagStruct<'_>) -> Vec<RawCameraFxEntry> {
@@ -509,7 +510,7 @@ fn read_camera_fx_palette(root: TagStruct<'_>) -> Vec<RawCameraFxEntry> {
 
 fn read_camera_fx_tag(
     p: &BackendTags,
-    r: &TagRef,
+    r: &TagReference,
     game: GameId,
     seen: &mut HashMap<String, Option<usize>>,
     out: &mut CameraFxInUse,
@@ -519,7 +520,7 @@ fn read_camera_fx_tag(
     if let Some(&i) = seen.get(&key) {
         return i;
     }
-    let i = match p.read_tag_shared(&r.group, &r.path) {
+    let i = match p.read_reference_shared(r) {
         Ok(t) => {
             let (mut settings, _) = CameraFxSettings::decode_root(t.root(), game);
             // Halo 4's own postprocess (H2AMP's is the same): a `fixed2!`
@@ -529,7 +530,7 @@ fn read_camera_fx_tag(
             Some(out.tags.len() - 1)
         }
         Err(e) => {
-            warnings.push(format!("camera fx {} {}: {e}", r.group, r.path));
+            warnings.push(format!("camera fx {} {}: {e}", crate::tag_files::reference_group_name(r), r.path));
             None
         }
     };
@@ -585,9 +586,9 @@ impl Halo4ObjectLightingSampler {
         let layers = scenario_layers(p, level, &mut warnings);
         let entries = layers.first().map(|t| read_bsp_entries(t.root())).unwrap_or_default();
         drop(layers);
-        let read = |p: &BackendTags, r: &Option<TagRef>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
+        let read = |p: &BackendTags, r: &Option<TagReference>, warnings: &mut Vec<String>| -> Option<Halo4AuthoredProbe> {
             let r = r.as_ref()?;
-            match p.read_tag_shared(&r.group, &r.path) {
+            match p.read_reference_shared(r) {
                 Ok(t) => Some(halo4_authored_probe_read(t.root())),
                 Err(e) => {
                     warnings.push(format!("authored light probe {}: {e}", r.path));

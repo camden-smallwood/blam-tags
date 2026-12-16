@@ -1278,7 +1278,7 @@ mod tests {
             let mut collision = LevelCollision::new();
             for (i, b) in model.bsps.iter().enumerate() {
                 let Some(r) = &b.structure else { continue };
-                let Ok(sbsp) = kit.read_tag_shared(&r.group, &r.path) else { continue };
+                let Ok(sbsp) = kit.read_reference_shared(r) else { continue };
                 if let Ok(c) = BspCollision::from_structure_bsp(i as BspIndex, sbsp.root(), game) {
                     collision.insert(c);
                 }

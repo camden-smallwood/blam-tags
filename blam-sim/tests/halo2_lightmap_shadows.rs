@@ -16,7 +16,8 @@
 use blam_sim::objects::object_placement::CreationOptions;
 use blam_sim::render::render_lightmap_shadows_halo2::{Halo2LightmapShadow, LightmapShadowMode, bounding_sphere, casts_by_default, halo2_shadow_casting_read, halo2_shadow_castings_load};
 use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -25,17 +26,17 @@ fn kit_warthog_casts_by_its_model_radius() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
     let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut warnings = Vec::new();
-    let warthog = TagRef { group: "vehicle".to_owned(), path: "objects\\vehicles\\warthog\\warthog".to_owned() };
+    let warthog = TagReference { group: Some(u32::from_be_bytes(*b"vehi")), path: "objects\\vehicles\\warthog\\warthog".to_owned() };
     let casting = halo2_shadow_casting_read(&kit, &warthog, &mut warnings).expect("the warthog");
     eprintln!("warthog: {casting:?}, warnings {warnings:?}");
     assert_eq!(casting.mode, LightmapShadowMode::Default);
-    assert!(casting.mode.casts(casts_by_default(&warthog.group), false));
+    assert!(casting.mode.casts(casts_by_default(warthog.group), false));
     assert!(casting.bounding_radius > 0.5, "the model's radius stands in for the definition's 0");
     assert!(casting.shadow_fade_distance <= 5);
     // The controls: a scenery of mode `default` casts nothing; a missing tag
     // reads none.
-    assert!(!LightmapShadowMode::Default.casts(casts_by_default("scenery"), false));
-    let missing = TagRef { group: "vehicle".to_owned(), path: "objects\\vehicles\\no_such_vehicle\\no_such_vehicle".to_owned() };
+    assert!(!LightmapShadowMode::Default.casts(casts_by_default(Some(u32::from_be_bytes(*b"scen"))), false));
+    let missing = TagReference { group: Some(u32::from_be_bytes(*b"vehi")), path: "objects\\vehicles\\no_such_vehicle\\no_such_vehicle".to_owned() };
     assert!(halo2_shadow_casting_read(&kit, &missing, &mut warnings).is_none());
 }
 
@@ -53,7 +54,7 @@ fn kit_sentinelwalls_places_casters() {
         let Some(casting) = casting else { continue };
         let Some(placement) = level.scenario.placements.get(object.placement as usize) else { continue };
         let Some(definition) = placement.definition.as_ref() else { continue };
-        if !casting.mode.casts(casts_by_default(&definition.group), placement.parent.is_some()) {
+        if !casting.mode.casts(casts_by_default(definition.group), placement.parent.is_some()) {
             continue;
         }
         casters += 1;

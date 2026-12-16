@@ -75,7 +75,7 @@ use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, compose, affine_inverse, 
 use crate::models::render_model_markers::skin_rows;
 use crate::objects::object_change_colors::{definition_change_colors, object_change_colors};
 use crate::objects::object_definitions::{Halo3ObjectDefinition, Halo3ObjectModel, ObjectTables, VariantChild, VariantObject};
-use crate::objects::object_types::{object_type_definitions, object_type_of_group};
+use crate::objects::object_types::{object_type_definitions, object_type_from_group_tag};
 use blam_tags::game::GameId;
 use crate::objects::object_functions::{DeviceRestValues, FunctionValues, halo3_rest_inputs};
 use crate::objects::object_rest_pose::stored_poses;
@@ -1235,8 +1235,8 @@ fn create_variant_children(objects: &mut Vec<LevelObject>, tables: &mut ObjectTa
             None => continue,
         };
         for (element, child) in wanted.iter().enumerate() {
-            let Some(kind) = object_type_of_group(p.game(), &child.child.group) else {
-                tables.warnings.push(format!("object {index}: variant child {} {} is no object", child.child.group, child.child.path));
+            let Some(kind) = child.child.group.and_then(|tag| object_type_from_group_tag(p.game(), tag.to_be_bytes())) else {
+                tables.warnings.push(format!("object {index}: variant child {} {} is no object", p.group_name(&child.child), child.child.path));
                 continue;
             };
             let definition = tables.definition(p, &child.child);
@@ -1603,13 +1603,13 @@ pub fn test_placed_object(definition: u32, variant: &str, transform: [f32; 12]) 
 mod tests {
     use super::*;
     use crate::scenario::scenario::{PlacementFlags, PlacementSource};
-    use crate::tag_files::TagRef;
+    use blam_tags_definitions::runtime::TagReference;
     use blam_tags::math::RealEulerAngles3d;
 
     fn placement(kind: ObjectType) -> Placement {
         Placement {
             kind,
-            definition: Some(TagRef { group: "scenery".into(), path: "x".into() }),
+            definition: Some(TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "x".into() }),
             name: None,
             position: RealPoint3d::default(),
             rotation: RealEulerAngles3d::default(),
@@ -1880,7 +1880,7 @@ mod level_object_tests {
     use crate::objects::object_definitions::{InitialPermutation, ModelMarker};
     use crate::render::render_objects_static_lighting::{LightmapShadowMode, ravi_constants};
     use crate::scenario::scenario_constants::BspMask;
-    use crate::tag_files::TagRef;
+    use blam_tags_definitions::runtime::TagReference;
     use blam_tags::math::RealEulerAngles3d;
     use std::collections::{HashMap as Map, HashSet};
 
@@ -2175,11 +2175,11 @@ mod level_object_tests {
     #[test]
     fn a_variant_creates_its_children_at_the_parents_marker() {
         let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let turret_ref = TagRef { group: "vehicle".into(), path: "turret".into() };
-        let loop_ref = TagRef { group: "scenery".into(), path: "loop".into() };
+        let turret_ref = TagReference { group: Some(u32::from_be_bytes(*b"vehi")), path: "turret".into() };
+        let loop_ref = TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "loop".into() };
         let marker = |group: &str, at: [f32; 3]| ModelMarker { group: group.into(), region: None, permutation: None, frame: frame(identity, at, 1.0) };
         let model = |name: &str, markers: Vec<ModelMarker>| Halo3ObjectModel { render_model: name.into(), lod_render_model: None, regions: Vec::new(), markers, missing_marker_gives_none: false, nodes: Vec::new() };
-        let child = |r: &TagRef, marker: &str| VariantObject { parent_marker: "turret".into(), child_marker: marker.into(), child_variant: String::new(), child: r.clone() };
+        let child = |r: &TagReference, marker: &str| VariantObject { parent_marker: "turret".into(), child_marker: marker.into(), child_variant: String::new(), child: r.clone() };
         let hog = Halo3ObjectDefinition {
             model: Some(0),
             default_variant: "default".into(),

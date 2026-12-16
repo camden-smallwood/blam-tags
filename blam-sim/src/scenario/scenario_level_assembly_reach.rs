@@ -50,7 +50,8 @@ use crate::structures::structure_cluster_palettes::{ClusterBounds, ClusterPalett
 use crate::structures::structure_lighting_info_reach::{AnalyticalLightIndex, MaxLight, StructureLightingInfo, lights_add_max_light_in_lighting_info, reach_lighting_info_load, uber_light};
 use crate::structures::structure_runtime_decals::{DecalMesh, runtime_decal_inputs_load, runtime_decals};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 const CLUSTER_DATA_RESOURCE: &str = "scenario_cluster_data_resource";
 const CUBEMAP_RESOURCE: &str = "scenario_cubemap_resource";
@@ -96,7 +97,7 @@ pub struct ReachBspAssembly {
     /// Per cluster: a `weather palette` index.
     pub weather: Vec<Option<u32>>,
     pub cubemaps: ReachClusterCubemaps,
-    pub cubemap_bitmap: Option<TagRef>,
+    pub cubemap_bitmap: Option<TagReference>,
     /// Per sbsp instance: its `cubemap sample 0`.
     pub instance_cubemaps: Vec<Option<ReachCubemapSample>>,
     /// The dual-vMF lightmap's draw bindings.
@@ -341,8 +342,8 @@ fn read_cubemap_sources(p: &BackendTags, level: &Level, warnings: &mut Vec<Strin
 }
 
 /// A cubemap bitmap's images' `registration point`s.
-fn registration_points(p: &BackendTags, r: &TagRef, warnings: &mut Vec<String>) -> Option<Vec<(i16, i16)>> {
-    let t = match p.read_tag_shared(&r.group, &r.path) {
+fn registration_points(p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Option<Vec<(i16, i16)>> {
+    let t = match p.read_reference_shared(r) {
         Ok(t) => t,
         Err(e) => {
             warnings.push(format!("cubemap bitmap {}: {e}", r.path));
@@ -412,7 +413,7 @@ fn bsp_assembly(p: &BackendTags, level: &Level, b: &LoadedBsp, cubemaps: &[Reach
 /// A camera fx palette entry as read, before its tag is.
 struct RawCameraFxEntry {
     entry: CameraFxPaletteEntry,
-    tag: Option<TagRef>,
+    tag: Option<TagReference>,
 }
 
 fn read_camera_fx_palette(root: blam_tags::TagStruct<'_>) -> Vec<RawCameraFxEntry> {
@@ -445,7 +446,7 @@ fn read_camera_fx_palette(root: blam_tags::TagStruct<'_>) -> Vec<RawCameraFxEntr
 /// One camera effects tag, read once by path and postprocessed.
 fn read_camera_fx_tag(
     p: &BackendTags,
-    r: &TagRef,
+    r: &TagReference,
     game: GameId,
     seen: &mut HashMap<String, Option<usize>>,
     out: &mut CameraFxInUse,
@@ -455,7 +456,7 @@ fn read_camera_fx_tag(
     if let Some(&i) = seen.get(&key) {
         return i;
     }
-    let i = match p.read_tag_shared(&r.group, &r.path) {
+    let i = match p.read_reference_shared(r) {
         Ok(t) => {
             let (mut settings, _) = CameraFxSettings::decode_root(t.root(), game);
             let done = camera_fx_settings_postprocess(&mut settings);
@@ -463,7 +464,7 @@ fn read_camera_fx_tag(
             Some(out.tags.len() - 1)
         }
         Err(e) => {
-            warnings.push(format!("camera fx {} {}: {e}", r.group, r.path));
+            warnings.push(format!("camera fx {} {}: {e}", crate::tag_files::reference_group_name(r), r.path));
             None
         }
     };

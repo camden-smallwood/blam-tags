@@ -39,7 +39,8 @@ use crate::render::render_fog_halo1::halo1_tag_ref_field;
 use crate::scenario::scenario::{Placement, ScenarioModel};
 use crate::scenario::scenario_level_assembly_halo1::Halo1LightDefinition;
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
 use blam_tags::math::real_math::{perpendicular, plus_scaled, unit_unless_tiny};
@@ -49,7 +50,7 @@ use blam_tags::math::real_math::{perpendicular, plus_scaled, unit_unless_tiny};
 pub struct Halo1Attachment {
     /// `type`: a `light`, `sound_looping`, `contrail`, `particle_system` or
     /// `effect`.
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub marker: String,
     /// `primary scale`: the output (0 = `A out` … 3 = `D out`) it reads; `None`
     /// reads 1.
@@ -99,7 +100,7 @@ pub fn halo1_object_attachments(level: &Level, p: &BackendTags, warnings: &mut V
         .iter()
         .map(|o| {
             let Some(def) = level.scenario.placements.get(o.placement as usize).and_then(|p| p.definition.as_ref()) else { return Vec::new() };
-            let key = format!("{}|{}", def.group, def.path.to_ascii_lowercase());
+            let key = format!("{}|{}", crate::tag_files::reference_group_name(def), def.path.to_ascii_lowercase());
             if let Some(known) = by_definition.get(&key) {
                 return known.clone();
             }

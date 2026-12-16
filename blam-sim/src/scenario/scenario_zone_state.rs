@@ -45,7 +45,8 @@ use crate::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, Structu
 use crate::structures::structures::{StructureBspModel, StructureError, structure_bsp_read, tag_ref_field};
 use crate::structures::structures_halo1::structure_bsp_read_halo1;
 use crate::structures::structures_halo2::structure_bsp_read_halo2;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use crate::visibility::visibility_collection::{PortalGraph, portal_graph_build_with};
 
 /// A level ready to draw and query, owned and `Send`.
@@ -150,7 +151,7 @@ pub fn level_load(p: &BackendTags, scenario: &str, sel: Option<BspSelection>, o:
 
     // 2. Each active BSP.
     let lightmaps = if gen3 {
-        match m.lightmap.as_ref().map(|r| p.read_tag_shared(&r.group, &r.path)) {
+        match m.lightmap.as_ref().map(|r| p.read_reference_shared(r)) {
             Some(Ok(t)) => scenario_lightmap_read(&t, game),
             Some(Err(e)) => {
                 warnings.push(format!("scenario lightmap: {e}"));
@@ -166,7 +167,7 @@ pub fn level_load(p: &BackendTags, scenario: &str, sel: Option<BspSelection>, o:
     let mut sbsp_tags: Vec<(BspIndex, std::sync::Arc<TagFile>)> = Vec::new();
     for b in active.iter() {
         let Some(r) = m.bsps.get(b as usize).and_then(|x| x.structure.clone()) else { continue };
-        let tag = match p.read_tag_shared(&r.group, &r.path) {
+        let tag = match p.read_reference_shared(&r) {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!("bsp {b} {}: {e}", r.path));
@@ -205,7 +206,7 @@ pub fn level_load(p: &BackendTags, scenario: &str, sel: Option<BspSelection>, o:
         BspSelection::ZoneSet(z) => stored_zone_set_pvs(&m, z),
         BspSelection::SingleBsp(_) => None,
     };
-    let seams = match m.structure_seams.as_ref().map(|r| p.read_tag_shared(&r.group, &r.path)) {
+    let seams = match m.structure_seams.as_ref().map(|r| p.read_reference_shared(r)) {
         Some(Ok(t)) => Some(t),
         Some(Err(e)) => {
             warnings.push(format!("structure seams: {e}"));
@@ -269,7 +270,7 @@ fn halo4_havok_group_filter(p: &BackendTags, warnings: &mut Vec<String>) -> Opti
         return None;
     };
     drop(globals);
-    match p.read_tag_shared(&r.group, &r.path) {
+    match p.read_reference_shared(&r) {
         Ok(t) => HavokGroupFilter::from_tag(t.root()),
         Err(e) => {
             warnings.push(format!("havok collision filter {}: {e}", r.path));
@@ -296,7 +297,7 @@ fn halo4_add_prefab_havok(p: &BackendTags, merge: &StructurePrefabMerge, env: &m
         }
         let slot = *palette.entry(prefab_bsp).or_insert_with(|| {
             let bsp = &merge.prefab_bsps.get(usize::from(prefab_bsp))?.bsp;
-            let tag = match p.read_tag_shared(&bsp.group, &bsp.path) {
+            let tag = match p.read_reference_shared(bsp) {
                 Ok(t) => t,
                 Err(e) => {
                     warnings.push(format!("{}: {e}", bsp.path));
@@ -399,16 +400,20 @@ fn read_bsp(
     }
 }
 
-fn read_optional(p: &BackendTags, r: Option<&TagRef>, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
+fn read_optional(p: &BackendTags, r: Option<&TagReference>, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
     let r = r?;
-    match p.read_tag_shared(&r.group, &r.path) {
+    match p.read_reference_shared(r) {
         Ok(t) => Some(t),
         Err(e) => {
-            warnings.push(format!("{} {}: {e}", r.group, r.path));
+            warnings.push(format!("{} {}: {e}", crate::tag_files::reference_group_name(r), r.path));
             None
         }
     }
 }
+
+/// A definition as the bounds caches key it: its group tag and lower-case
+/// path.
+type DefinitionKey = (Option<u32>, String);
 
 /// Every placement's definition's `bounding offset` and `bounding radius`
 /// (the object struct's, reached through the type's parent structs), each
@@ -416,12 +421,12 @@ fn read_optional(p: &BackendTags, r: Option<&TagRef>, warnings: &mut Vec<String>
 /// tests this sphere (T `0x140D23F40`; the render model's node-0 default
 /// matrix it also composes is not applied).
 fn read_placement_bounds(p: &BackendTags, m: &mut ScenarioModel) -> usize {
-    let mut cache: HashMap<(String, String), Option<(RealPoint3d, f32)>> = HashMap::new();
+    let mut cache: HashMap<DefinitionKey, Option<(RealPoint3d, f32)>> = HashMap::new();
     for placement in &mut m.placements {
         let Some(def) = &placement.definition else { continue };
-        let key = (def.group.clone(), def.path.to_ascii_lowercase());
+        let key = (def.group, def.path.to_ascii_lowercase());
         let bounds = *cache.entry(key).or_insert_with(|| {
-            let tag = p.read_tag_shared(&def.group, &def.path).ok()?;
+            let tag = p.read_reference_shared(def).ok()?;
             let bounds = object_bounds(tag.root(), 0)?;
             // Reach, Halo 4 and Halo 2 Anniversary fill a radius <= 0 (and the offset) from the
             // model's runtime sphere at load (`object_postprocess`, Reach X
@@ -447,14 +452,14 @@ fn read_placement_bounds(p: &BackendTags, m: &mut ScenarioModel) -> usize {
 /// falls back to the offset (`halo1_bsps`); each definition read once;
 /// returns how many were read. The others keep `None`.
 fn read_halo1_placement_bounds(p: &BackendTags, m: &mut ScenarioModel) -> usize {
-    let mut cache: HashMap<(String, String), Option<(RealPoint3d, f32)>> = HashMap::new();
+    let mut cache: HashMap<DefinitionKey, Option<(RealPoint3d, f32)>> = HashMap::new();
     for placement in &mut m.placements {
         if !matches!(placement.kind, ObjectType::Scenery | ObjectType::LightFixture) {
             continue;
         }
         let Some(def) = &placement.definition else { continue };
-        let key = (def.group.clone(), def.path.to_ascii_lowercase());
-        placement.bounds = *cache.entry(key).or_insert_with(|| object_bounds(p.read_tag_shared(&def.group, &def.path).ok()?.root(), 0));
+        let key = (def.group, def.path.to_ascii_lowercase());
+        placement.bounds = *cache.entry(key).or_insert_with(|| object_bounds(p.read_reference_shared(def).ok()?.root(), 0));
     }
     cache.len()
 }
@@ -470,7 +475,7 @@ pub fn halo3_model_object_bounds(p: &BackendTags, definition: &TagStruct<'_>) ->
     use crate::objects::object_definitions_reach::{matrix4x3_transform_point, render_model_node0_inverse};
     let object = crate::geometry::geometry_sampling::object_struct(*definition, 0)?;
     let model_ref = crate::structures::structures::tag_ref_field(&object, "model")?;
-    let model = p.read_tag_shared(&model_ref.group, &model_ref.path).ok()?;
+    let model = p.read_reference_shared(&model_ref).ok()?;
     let root = model.root();
     let data = root.field("model object data")?.as_block()?.iter().next()?;
     let mut offset = data.read_point3d("offset");
@@ -478,7 +483,7 @@ pub fn halo3_model_object_bounds(p: &BackendTags, definition: &TagStruct<'_>) ->
     let kind = data.read_enum_name("type").map(|n| n.split('#').next().unwrap_or("").trim().to_ascii_lowercase());
     if matches!(kind.as_deref(), Some("user defined" | "auto generated"))
         && let Some(render) = crate::structures::structures::tag_ref_field(&root, "render model")
-        && let Ok(render) = p.read_tag_shared(&render.group, &render.path)
+        && let Ok(render) = p.read_reference_shared(&render)
         && let Some(inverse) = render_model_node0_inverse(&render.root())
     {
         offset = matrix4x3_transform_point(&inverse, offset);

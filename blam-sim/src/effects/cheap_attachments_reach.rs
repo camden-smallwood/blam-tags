@@ -47,7 +47,7 @@
 use std::sync::Arc;
 
 use crate::effects::cheap_particles_reach::{CheapEmitterAt, CheapField, read_reach_cheap_emitters};
-use crate::objects::object_types::object_group_tag;
+use crate::objects::object_types::object_type_from_group_tag;
 use crate::effects::effects::EffectOnsets;
 use crate::effects::particles::SimFrame;
 use crate::math::function_definitions::NamedFunction;
@@ -221,8 +221,8 @@ pub fn level_camo(objects: &LevelObjects, reader: &TagLoader) -> LevelCamo {
     let mut out = LevelCamo::default();
     for index in 0..objects.objects.len() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(blam_tags::game::GameId::HaloReach, &definition.tag.group) else { continue };
-        let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
+        let Some(group) = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::HaloReach, tag).is_some()) else { continue };
+        let Ok(tag) = reader.load(&definition.tag.path, crate::tag_files::reference_group_name(&definition.tag), group) else { continue };
         let mut found = Vec::new();
         crate::effects::effects::for_each_attached_part(reader, &tag, |part| {
             if part.group != CAMO_GROUP || part.effect.once || !started(objects, index, &part.effect.scale_by, object_value) {
@@ -317,8 +317,8 @@ pub fn object_hosts(objects: &LevelObjects, reader: &TagLoader, intensity_of: &d
     let mut hosts = Vec::new();
     for index in 0..objects.objects.len() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(blam_tags::game::GameId::HaloReach, &definition.tag.group) else { continue };
-        let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
+        let Some(group) = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::HaloReach, tag).is_some()) else { continue };
+        let Ok(tag) = reader.load(&definition.tag.path, crate::tag_files::reference_group_name(&definition.tag), group) else { continue };
         let markers = effect_markers(objects, index, &tag, reader);
         let origin = objects.objects[index].transform;
         hosts.push(CheapHost { tag, markers, origin: [origin[9], origin[10], origin[11]], cluster: objects.objects[index].cluster, intensity: intensity_of(index), object: Some(index) });

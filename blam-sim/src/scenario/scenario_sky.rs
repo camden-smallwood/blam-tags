@@ -18,7 +18,8 @@ use blam_tags_definitions::scenario::scenario_definitions::ScenarioSkyReference;
 use crate::scenario::scenario::{ScenarioModel, tag_ref};
 use crate::scenario::scenario_constants::{BspIndex, BspMask, ZoneSetIndex};
 use blam_tags::game::GameFamily;
-use crate::tag_files::{TagRef, decode_block};
+use crate::tag_files::decode_block;
+use blam_tags_definitions::runtime::TagReference;
 use crate::objects::object_placement::LevelObjects;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
@@ -27,7 +28,7 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 #[derive(Debug, Clone, Default)]
 pub struct ScenarioSky {
     /// The `.sky` (Halo CE, Halo 2) or the sky's scenery (Halo 3 on).
-    pub sky: Option<TagRef>,
+    pub sky: Option<TagReference>,
     /// The sky object's [`ScenarioModel::object_names`] index (Halo 3 on):
     /// placements parent to a sky by this name.
     pub name: Option<u16>,

@@ -131,7 +131,8 @@ pub fn structure_bsp_build_cubemaps_from_scenario(
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::{InstanceInfo, StructureClusterInfo};
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::bitmap::Bitmap;
 
 /// `rasterizer_globals` `default bitmaps[2]`: the default dynamic cube map.
@@ -142,7 +143,7 @@ pub const DEFAULT_DYNAMIC_CUBE_MAP: &str = "shaders\\default_bitmaps\\bitmaps\\d
 pub struct BspCubemaps {
     pub bsp: BspIndex,
     /// The scenario BSP reference's `cubemap bitmap group reference`.
-    pub bitmap: Option<TagRef>,
+    pub bitmap: Option<TagReference>,
     /// Its image count, once read ([`Halo3Cubemaps::read_image_counts`]).
     pub images: Option<usize>,
 }
@@ -182,7 +183,7 @@ impl Halo3Cubemaps {
         let mut warnings = Vec::new();
         for b in &mut self.bsps {
             let Some(r) = &b.bitmap else { continue };
-            match p.read_tag(&r.group, &r.path) {
+            match p.read_reference(r) {
                 Ok(tag) => match Bitmap::new(&tag) {
                     Ok(bitmap) => b.images = Some(bitmap.len()),
                     Err(error) => warnings.push(format!("{}: {error}", r.path)),
@@ -309,9 +310,9 @@ mod halo3_tests {
     fn cubemaps() -> Halo3Cubemaps {
         Halo3Cubemaps {
             bsps: vec![
-                BspCubemaps { bsp: 0, bitmap: Some(TagRef { group: "bitmap".into(), path: "a_000_cubemaps".into() }), images: Some(3) },
+                BspCubemaps { bsp: 0, bitmap: Some(TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "a_000_cubemaps".into() }), images: Some(3) },
                 BspCubemaps { bsp: 1, bitmap: None, images: None },
-                BspCubemaps { bsp: 2, bitmap: Some(TagRef { group: "bitmap".into(), path: "a_002_cubemaps".into() }), images: None },
+                BspCubemaps { bsp: 2, bitmap: Some(TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "a_002_cubemaps".into() }), images: None },
             ],
         }
     }

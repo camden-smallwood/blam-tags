@@ -49,7 +49,7 @@ use blam_tags::math::{RealPlane3d, RealPoint3d};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::structures::structures::tag_ref_field;
 use crate::structures::structures_halo2::portal_indices;
-use crate::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 
 // ---------------------------------------------------------------- tags
 
@@ -68,7 +68,7 @@ pub struct PatchyFog {
     pub color: [f32; 3],
     pub density: (f32, f32),
     pub distance: (f32, f32),
-    pub tag: Option<TagRef>,
+    pub tag: Option<TagReference>,
 }
 
 /// The bloom override (`amount`, `threshold`, `brightness`, `gamma power`).
@@ -130,8 +130,8 @@ pub struct SkyLightFog {
 /// A `sky` tag as the frame reads it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo2Sky {
-    pub tag: TagRef,
-    pub render_model: Option<TagRef>,
+    pub tag: TagReference,
+    pub render_model: Option<TagReference>,
     pub fixed_in_worldspace: bool,
     pub fog_only_affects_containing_clusters: bool,
     pub use_clear_color: bool,
@@ -158,7 +158,7 @@ pub struct Halo2Sky {
 /// A `planar_fog` (`fog `) tag.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlanarFog {
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub render_only_submerged_geometry: bool,
     pub extend_infinitely_while_visible: bool,
     pub do_not_render: bool,
@@ -273,7 +273,7 @@ fn light_cone(s: &TagStruct<'_>) -> LightFogCone {
 
 impl Halo2Sky {
     /// A `sky` tag, postprocessed.
-    pub fn from_tag(r: &TagRef, root: &TagStruct<'_>) -> Halo2Sky {
+    pub fn from_tag(r: &TagReference, root: &TagStruct<'_>) -> Halo2Sky {
         let fixed = flag_set(root, "flags", "fixed in worldspace");
         let mut scale = root.read_real("render model scale").unwrap_or(0.0);
         let mut movement = root.read_real("movement scale").unwrap_or(0.0);
@@ -331,7 +331,7 @@ impl Halo2Sky {
 }
 
 impl PlanarFog {
-    pub fn from_tag(r: &TagRef, root: &TagStruct<'_>) -> PlanarFog {
+    pub fn from_tag(r: &TagReference, root: &TagStruct<'_>) -> PlanarFog {
         let f = |p: &str| flag_set(root, "flags", p);
         PlanarFog {
             tag: r.clone(),
@@ -491,7 +491,7 @@ impl Halo2FogBsp {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClusterFogData {
     /// The `bsp` it was built for.
-    pub bsp: Option<TagRef>,
+    pub bsp: Option<TagReference>,
     /// `cluster centroids[]/centroid`.
     pub centroids: Vec<[f32; 3]>,
     /// `atmospheric fog properties[]/type` (−1 is NONE).
@@ -684,7 +684,7 @@ pub enum FogMode {
 /// The planar fog of a view.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlanarView {
-    pub tag: Option<TagRef>,
+    pub tag: Option<TagReference>,
     pub plane: RealPlane3d,
     pub plane_valid: bool,
     /// `scenario_fog_gather_planar`'s result (M `0x583820`): the camera's
@@ -1271,7 +1271,7 @@ mod tests {
     /// (max density 1, opaque depth 18), cluster 0 in it through the plane
     /// (designator 0x80), cluster 1 naming it by designator 0 with no plane.
     fn planar_level(unless_submerged: bool) -> Halo2FogLevel {
-        let tag = TagRef { group: "planar_fog".into(), path: "big_fog".into() };
+        let tag = TagReference { group: Some(u32::from_be_bytes(*b"fog ")), path: "big_fog".into() };
         let fog = PlanarFog { tag, max_density: 1.0, opaque_depth: 18.0, color: [0.4; 3], do_not_render_unless_submerged: unless_submerged, ..PlanarFog::default() };
         let mut b = bsp_two_clusters(4.0);
         b.clusters[0] = ClusterFog { sky: -1, visible_sky: -1, atmospheric_fog: -1, planar_fog_designator: -128, visible_fog_plane: 0 };
@@ -1336,8 +1336,8 @@ mod tests {
     #[test]
     fn planar_fog_follows_the_section_flags() {
         use crate::scenario::scenario_fog_halo2::{ClusterFog, FogPlane, Halo2FogBsp, PlanarFog};
-        use crate::tag_files::TagRef;
-        let tag = TagRef { group: "planar_fog".into(), path: "fog\\deep".into() };
+        use blam_tags_definitions::runtime::TagReference;
+        let tag = TagReference { group: Some(u32::from_be_bytes(*b"fog ")), path: "fog\\deep".into() };
         let cluster = |designator: i8| ClusterFog { sky: -1, visible_sky: -1, atmospheric_fog: -1, planar_fog_designator: designator, visible_fog_plane: -1 };
         let level = Halo2FogLevel {
             planar_palette: vec![Some(PlanarFog { tag, ..PlanarFog::default() })],
@@ -1375,8 +1375,8 @@ mod tests {
     #[test]
     fn objects_take_the_planar_fog_layer_by_their_clusters() {
         use crate::scenario::scenario_fog_halo2::{ClusterFog, Halo2FogBsp, PlanarFog};
-        use crate::tag_files::TagRef;
-        let tag = TagRef { group: "planar_fog".into(), path: "fog\\deep".into() };
+        use blam_tags_definitions::runtime::TagReference;
+        let tag = TagReference { group: Some(u32::from_be_bytes(*b"fog ")), path: "fog\\deep".into() };
         let cluster = |designator: i8| ClusterFog { sky: -1, visible_sky: -1, atmospheric_fog: -1, planar_fog_designator: designator, visible_fog_plane: -1 };
         let level = Halo2FogLevel {
             planar_palette: vec![Some(PlanarFog { tag, ..PlanarFog::default() })],

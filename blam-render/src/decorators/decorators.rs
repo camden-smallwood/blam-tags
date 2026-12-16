@@ -60,7 +60,8 @@
 use std::sync::Arc;
 
 use blam_sim::decorators::decorator_bake::{BspDecorators, DecoratorBakeInputs, DecoratorGroup, DecoratorGroups, DecoratorSetInput};
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::render_model::{DecoratorSubpartGeometry, extract_decorator_subparts};
 
 use blam_sim::render::render_view::View;
@@ -198,15 +199,15 @@ pub fn decorator_models_load(p: &BackendTags, inputs: &DecoratorBakeInputs) -> D
 
 fn set_model(p: &BackendTags, set: &DecoratorSetInput, warnings: &mut Vec<String>) -> Option<DecoratorSetModel> {
     let reference = set.set.as_ref()?;
-    let tag = p.read_tag(&reference.group, &reference.path).map_err(|e| warnings.push(format!("{}: {e:?}", reference.path))).ok()?;
+    let tag = p.read_reference(reference).map_err(|e| warnings.push(format!("{}: {e:?}", reference.path))).ok()?;
     let root = tag.root();
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
     let texture = root.read_tag_ref_path("texture").filter(|p| !p.is_empty());
     let wave = [real("wavelength X"), real("wavelength Y"), real("wave speed"), real("wave frequency")];
     let contrast = [real("shaded dark"), real("shaded bright")];
     let translucency = [real("translucency A"), real("translucency B"), real("translucency C"), real("translucency")];
-    let model: &TagRef = set.definition.as_ref()?.render_model.as_ref()?;
-    let model_tag = p.read_tag(&model.group, &model.path).map_err(|e| warnings.push(format!("{}: {e:?}", model.path))).ok()?;
+    let model: &TagReference = set.definition.as_ref()?.render_model.as_ref()?;
+    let model_tag = p.read_reference(model).map_err(|e| warnings.push(format!("{}: {e:?}", model.path))).ok()?;
     let Some(geometry) = extract_decorator_subparts(&model_tag) else {
         warnings.push(format!("{}: no decorator geometry", model.path));
         return None;

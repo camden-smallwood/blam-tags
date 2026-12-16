@@ -35,7 +35,7 @@ use blam_sim::geometry::geometry_definitions::LevelMesh;
 
 use blam_tags::render_model::RenderMeshPart;
 use blam_sim::scenario::scenario_lightmap_reach::{ReachBspLighting, ReachInstanceLighting};
-use blam_sim::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::bitmap::BitmapFormat;
 use blam_tags::math::RealPoint2d;
 use blam_tags::render_method::RenderMethod;
@@ -336,7 +336,7 @@ impl TextureSource for ReachBitmap {
 /// reads. Water's parts bind the same (`reach::water`).
 pub fn reach_level_bindings(source: &TagSource, lighting: Option<&ReachBspLighting>, part: ReachPartLighting, sky_light: Option<u32>) -> ReachLevelBindings {
     let clamp = SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Bilinear, anisotropy: 1, border: None, lod: [None; 2] };
-    let bitmap = |reference: &TagRef, kind: InterfaceTextureKind, sampler: SamplerState| -> MaterialTexture {
+    let bitmap = |reference: &TagReference, kind: InterfaceTextureKind, sampler: SamplerState| -> MaterialTexture {
         BitmapSource { source: source.clone(), path: reference.path.clone(), image: 0, kind }.texture(sampler)
     };
     let mut out = ReachLevelBindings { sky_light, ..Default::default() };
@@ -407,7 +407,7 @@ pub struct ReachStructureBuilder {
     source: TagSource,
     names: blam_tags::text::TagNameIndex,
     /// Each request with its method and its debug colour.
-    requests: Vec<(StructureKey, Option<TagRef>, [f32; 4])>,
+    requests: Vec<(StructureKey, Option<TagReference>, [f32; 4])>,
     index: HashMap<StructureKey, u32>,
     pub stats: StructureBuildStats,
     /// Whether materials also translate their re-render light pass
@@ -442,7 +442,7 @@ impl ReachStructureBuilder {
     /// `lighting` on `vertex`: its index among the builder's materials.
     /// `colour` is what the debug colourings draw it in.
     #[allow(clippy::too_many_arguments)]
-    pub fn request(&mut self, bsp: u8, material: u16, method: Option<&TagRef>, lighting: ReachPartLighting, vertex: Halo3Vertex, cannot_two_pass: bool, colour: [f32; 4]) -> u32 {
+    pub fn request(&mut self, bsp: u8, material: u16, method: Option<&TagReference>, lighting: ReachPartLighting, vertex: Halo3Vertex, cannot_two_pass: bool, colour: [f32; 4]) -> u32 {
         let key = StructureKey { bsp, material, lighting, vertex, cannot_two_pass };
         if let Some(&found) = self.index.get(&key) {
             return found;
@@ -473,7 +473,7 @@ impl ReachStructureBuilder {
         for (key, reference, colour) in &requests {
             let method = match reference {
                 Some(reference) => {
-                    let id = format!("{}.{}", reference.path, reference.group).to_ascii_lowercase();
+                    let id = format!("{}.{}", reference.path, blam_sim::tag_files::reference_group_name(reference)).to_ascii_lowercase();
                     if let Some(known) = methods.get(&id) {
                         known.clone()
                     } else {
@@ -530,12 +530,12 @@ impl ReachStructureBuilder {
         &self,
         reader: &TagLoader,
         caches: &mut crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
-        requests: &[(StructureKey, Option<TagRef>, [f32; 4])],
+        requests: &[(StructureKey, Option<TagReference>, [f32; 4])],
     ) -> HashMap<String, Result<Arc<Method>, String>> {
         let mut resolved = HashMap::new();
         for (_, reference, _) in requests {
             let Some(reference) = reference else { continue };
-            let id = format!("{}.{}", reference.path, reference.group).to_ascii_lowercase();
+            let id = format!("{}.{}", reference.path, blam_sim::tag_files::reference_group_name(reference)).to_ascii_lowercase();
             resolved.entry(id).or_insert_with(|| {
                 
                 self.method(reader, caches, reference).map(Arc::new)
@@ -547,7 +547,7 @@ impl ReachStructureBuilder {
     /// The passes [`Self::material`] will ask for, translated ahead into
     /// the load's memo (LOAD-PERF F): its entries, vertex and sampler
     /// states. Changes nothing it gets; outside a load's memo, nothing runs.
-    fn prewarm(&self, shaders: &mut ReachShaders, requests: &[(StructureKey, Option<TagRef>, [f32; 4])], resolved: &HashMap<String, Result<Arc<Method>, String>>) {
+    fn prewarm(&self, shaders: &mut ReachShaders, requests: &[(StructureKey, Option<TagReference>, [f32; 4])], resolved: &HashMap<String, Result<Arc<Method>, String>>) {
         use crate::rasterizer::rasterizer_shader_definitions::Halo3Shaders;
         if blam_shade::hlsl::program_memo::current().is_none() {
             return;
@@ -556,7 +556,7 @@ impl ReachStructureBuilder {
         let mut seen = std::collections::HashSet::new();
         for (key, reference, _) in requests {
             let Some(reference) = reference else { continue };
-            let id = format!("{}.{}", reference.path, reference.group).to_ascii_lowercase();
+            let id = format!("{}.{}", reference.path, blam_sim::tag_files::reference_group_name(reference)).to_ascii_lowercase();
             let Some(Ok(method)) = resolved.get(&id) else { continue };
             let Some(definition) = shaders.definition(&method.method.definition_path) else { continue };
             if definition.name == "water" {
@@ -581,12 +581,12 @@ impl ReachStructureBuilder {
         crate::rasterizer::rasterizer_shader_definitions_gen3::prewarm_passes(shaders.host(), &self.source, &passes);
     }
 
-    fn method(&self, reader: &TagLoader, caches: &mut crate::rasterizer::rasterizer_shader_definitions::ResolveCaches, reference: &TagRef) -> Result<Method, String> {
-        let group = self.names.group_tag_for(&reference.group).ok_or_else(|| format!("{}: unknown group {}", reference.path, reference.group))?;
+    fn method(&self, reader: &TagLoader, caches: &mut crate::rasterizer::rasterizer_shader_definitions::ResolveCaches, reference: &TagReference) -> Result<Method, String> {
+        let group = reference.group.filter(|&group| self.names.name_for(group).is_some()).ok_or_else(|| format!("{}: unknown group {}", reference.path, blam_sim::tag_files::reference_group_name(reference)))?;
         let preview = RenderModelMaterial { shader_path: reference.path.clone(), shader_group: group, ..Default::default() };
         let resolved = crate::host::RenderLoader::host(reader).resolve_model_textures(reader, caches, std::slice::from_ref(&preview));
         let gen3 = resolved.first().and_then(|r| r.gen3.clone()).ok_or_else(|| format!("{}: no gen3 material", reference.path))?;
-        let method = blam_sim::tag_files::tag_loader::reach_read_method(reader, &reference.path, &reference.group, group)?;
+        let method = blam_sim::tag_files::tag_loader::reach_read_method(reader, &reference.path, blam_sim::tag_files::reference_group_name(reference), group)?;
         let dynamic = blam_sim::tag_files::tag_loader::reach_dynamic_cubemaps(reader, &method);
         Ok(Method { method, dynamic, gen3 })
     }
@@ -658,7 +658,7 @@ mod tests {
     /// is not per vertex.
     #[test]
     fn cluster_parts_take_the_lightmap_path_their_flags_and_bindings_say() {
-        let tag = |path: &str| TagRef { group: "bitmap".to_owned(), path: path.to_owned() };
+        let tag = |path: &str| TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: path.to_owned() };
         let mut lighting = ReachBspLighting {
             per_pixel: Some((tag("a"), tag("b"), 2.0)),
             clusters: vec![Some(ClusterPerVertex { block: 3, offset: 10, hdr_scale: 1.0 }), None],
@@ -678,7 +678,7 @@ mod tests {
     /// unflagged one the maps.
     #[test]
     fn foliage_cluster_parts_are_never_lightmapped() {
-        let tag = |path: &str| TagRef { group: "bitmap".to_owned(), path: path.to_owned() };
+        let tag = |path: &str| TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: path.to_owned() };
         let lighting = ReachBspLighting {
             per_pixel: Some((tag("a"), tag("b"), 2.0)),
             clusters: vec![Some(ClusterPerVertex { block: 3, offset: 10, hdr_scale: 1.0 })],
@@ -741,7 +741,7 @@ mod tests {
         let source = kit_source_at(&root, GameId::HaloReach);
         let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&crate::host::test_host(), &source);
         let mut builder = ReachStructureBuilder::new(&source, &blam_tags::test_kits::definitions_root());
-        let rocks = TagRef { group: "shader_terrain".to_owned(), path: "levels\\multi\\forge_halo\\shaders\\forge_halo_rocks".to_owned() };
+        let rocks = TagReference { group: Some(u32::from_be_bytes(*b"rmtr")), path: "levels\\multi\\forge_halo\\shaders\\forge_halo_rocks".to_owned() };
         let per_vertex = builder.request(0, 0, Some(&rocks), ReachPartLighting::PerVertex { block: 0 }, Halo3Vertex::Rigid, false, [1.0; 4]);
         let default = builder.request(0, 0, Some(&rocks), ReachPartLighting::Default, Halo3Vertex::Rigid, false, [1.0; 4]);
         let (built, stats) = builder.finish(&mut shaders, &[], &[]);
@@ -849,7 +849,7 @@ mod tests {
         for (i, (group, extension, path)) in structure.iter().enumerate() {
             let Ok(method) = blam_sim::tag_files::tag_loader::reach_read_method(&reader, path, extension, *group) else { continue };
             let method = Arc::new(method);
-            let request = TagRef { group: extension.clone(), path: path.clone() };
+            let request = TagReference { group: Some(*group), path: path.clone() };
             for lighting in lightings {
                 for vertex in [Halo3Vertex::World, Halo3Vertex::Rigid] {
                     for single in [false, true] {

@@ -39,7 +39,8 @@ use crate::geometry::lightprobe_definitions::Sh9Rgb;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 // ---------------------------------------------------------------- inputs
 
@@ -91,7 +92,7 @@ pub struct InstancePlacement {
 /// What the bake reads of a `decorator_set` and its render model.
 #[derive(Debug, Clone, Default)]
 pub struct DecoratorSetDefinition {
-    pub render_model: Option<TagRef>,
+    pub render_model: Option<TagReference>,
     /// `render flags` bit 0.
     pub two_sided: bool,
     /// `render flags` bit 1.
@@ -117,7 +118,7 @@ pub struct DecoratorSetDefinition {
 /// scenario's layers by tag (as the scenario model merges them).
 #[derive(Debug, Clone, Default)]
 pub struct DecoratorSetInput {
-    pub set: Option<TagRef>,
+    pub set: Option<TagReference>,
     pub placements: Vec<DecoratorPlacement>,
     pub definition: Option<DecoratorSetDefinition>,
 }
@@ -197,7 +198,7 @@ fn read_decorators(root: &TagStruct<'_>, inputs: &mut DecoratorBakeInputs) {
 
 /// A decorator set's definition and its render model's instance placements
 /// and compression box.
-fn set_definition(p: &BackendTags, set: &TagRef, warnings: &mut Vec<String>) -> Option<DecoratorSetDefinition> {
+fn set_definition(p: &BackendTags, set: &TagReference, warnings: &mut Vec<String>) -> Option<DecoratorSetDefinition> {
     let tag = read_tag(p, set, warnings)?;
     let root = tag.root();
     let flags: Vec<u32> = root.read_flag_names("render flags").unwrap_or_default().into_iter().map(|(b, _)| b).collect();
@@ -251,7 +252,7 @@ fn set_definition(p: &BackendTags, set: &TagRef, warnings: &mut Vec<String>) -> 
 pub fn decorator_bake_inputs_load(p: &BackendTags, level: &Level) -> DecoratorBakeInputs {
     let m = &level.scenario;
     let mut inputs = DecoratorBakeInputs::default();
-    let scenario = read_tag(p, &TagRef { group: "scenario".into(), path: m.path.clone() }, &mut inputs.warnings);
+    let scenario = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: m.path.clone() }, &mut inputs.warnings);
     if let Some(s) = &scenario {
         inputs.cloned_bsp_flags = s
             .root()
@@ -260,12 +261,12 @@ pub fn decorator_bake_inputs_load(p: &BackendTags, level: &Level) -> DecoratorBa
             .map(|b| b.iter().map(|e| e.read_int_any("cloned bsp flags").unwrap_or(0) as u32).collect())
             .unwrap_or_default();
     }
-    let resources: Vec<TagRef> = m
+    let resources: Vec<TagReference> = m
         .merges
         .sources
         .iter()
         .filter(|s| s.group == "scenario_decorators_resource")
-        .map(|s| TagRef { group: s.group.clone(), path: s.path.clone() })
+        .map(|s| TagReference { group: Some(u32::from_be_bytes(*b"dc*s")), path: s.path.clone() })
         .collect();
     if resources.is_empty() {
         if let Some(s) = &scenario {

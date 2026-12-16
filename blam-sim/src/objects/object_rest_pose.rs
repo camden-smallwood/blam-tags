@@ -14,7 +14,8 @@ use crate::models::render_model_markers::{RenderModelPreviewNode, skin_rows};
 use crate::objects::object_definitions::{Halo3ObjectDefinition, Halo3ObjectModel, elements, tag_ref};
 use crate::objects::object_placement::{LevelObject, ObjectType};
 use crate::scenario::scenario::ScenarioModel;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// A placement's `object data/node orientations` element: the pose Sapien
 /// stored for it (`store orientations`), as `object_load_scenario_placement_
@@ -167,12 +168,12 @@ pub fn keeps_stored_pose_with_graph(game: blam_tags::game::GameId, kind: ObjectT
 }
 
 /// The animation graph of `definition`'s model, if it has one.
-fn definition_animation_graph(p: &BackendTags, definition: &TagRef) -> Option<blam_tags::TagFile> {
-    let tag = p.read_tag(&definition.group, &definition.path).ok()?;
+fn definition_animation_graph(p: &BackendTags, definition: &TagReference) -> Option<blam_tags::TagFile> {
+    let tag = p.read_reference(definition).ok()?;
     let model = object_struct(tag.root(), 0).and_then(|object| tag_ref(&object, "model"))?;
-    let model = p.read_tag(&model.group, &model.path).ok()?;
+    let model = p.read_reference(&model).ok()?;
     let graph = tag_ref(&model.root(), "animation")?;
-    p.read_tag(&graph.group, &graph.path).ok()
+    p.read_reference(&graph).ok()
 }
 
 /// The frame count of the `idle` animation `find_animation` finds from
@@ -207,7 +208,7 @@ pub(crate) fn stored_poses(m: &ScenarioModel, objects: &mut [LevelObject], defin
     use crate::scenario::scenario::PlacementSource;
     let game = p.game();
     // Per definition: whether it keeps its stored pose.
-    let mut animated: HashMap<TagRef, bool> = HashMap::new();
+    let mut animated: HashMap<TagReference, bool> = HashMap::new();
     let mut by_source: Vec<(PlacementSource, Vec<usize>)> = Vec::new();
     for (index, object) in objects.iter().enumerate() {
         let Some(placement) = m.placements.get(object.placement as usize) else { continue };

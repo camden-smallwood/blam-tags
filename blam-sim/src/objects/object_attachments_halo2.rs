@@ -57,14 +57,15 @@ use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo2
 use crate::render::render_objects_static_lighting_halo2::rotate_euler;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// One element of a Halo 2 object definition's `attachments`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Halo2Attachment {
     /// `type`: a `light`, `light_volume`, `lens_flare`, `effect`,
     /// `contrail`, `particle_system` or `sound_looping`.
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// `marker` as stored (an empty name is the object's origin).
     pub marker: String,
     /// `primary scale`: the object function its value reads; `None` reads 1.
@@ -113,7 +114,7 @@ pub fn halo2_object_attachments(level: &Level, p: &BackendTags, warnings: &mut V
         .iter()
         .map(|o| {
             let Some(def) = level.scenario.placements.get(o.placement as usize).and_then(|p| p.definition.as_ref()) else { return Vec::new() };
-            let key = format!("{}|{}", def.group, def.path.to_ascii_lowercase());
+            let key = format!("{}|{}", crate::tag_files::reference_group_name(def), def.path.to_ascii_lowercase());
             if let Some(known) = by_definition.get(&key) {
                 return known.clone();
             }
@@ -149,7 +150,7 @@ pub mod light_flags {
 /// defaults applied (module doc).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo2LightDefinition {
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub kind: Halo2LightType,
     /// `flags` as stored (bits in [`light_flags`]).
     pub flags: u32,
@@ -197,7 +198,7 @@ fn lerp(bounds: [f32; 2], t: f32) -> f32 {
 
 impl Halo2LightDefinition {
     /// The definition read from a `light` tag's root.
-    pub fn read(tag: TagRef, root: &TagStruct<'_>) -> Self {
+    pub fn read(tag: TagReference, root: &TagStruct<'_>) -> Self {
         let flags = root.read_flag_names("flags").unwrap_or_default().iter().fold(0u32, |m, (bit, _)| if *bit < 32 { m | (1 << bit) } else { m });
         let kind = match root.read_enum_option("type").as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("orthogonal") => Halo2LightType::Orthogonal,
@@ -303,7 +304,7 @@ impl Halo2LightDefinition {
 }
 
 /// `path`'s light definition, read through `p`.
-pub fn halo2_light_load(p: &BackendTags, tag: &TagRef, warnings: &mut Vec<String>) -> Option<Halo2LightDefinition> {
+pub fn halo2_light_load(p: &BackendTags, tag: &TagReference, warnings: &mut Vec<String>) -> Option<Halo2LightDefinition> {
     let file = read_tag(p, tag, warnings)?;
     Some(Halo2LightDefinition::read(tag.clone(), &file.root()))
 }
@@ -326,7 +327,7 @@ pub enum Halo2LightSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Halo2ScenarioLight {
     pub index: usize,
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub position: [f32; 3],
     pub forward: [f32; 3],
     pub up: [f32; 3],

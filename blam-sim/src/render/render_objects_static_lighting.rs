@@ -53,7 +53,8 @@ use crate::scenario::scenario_lightmap::ObjectProbe;
 use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::scaled;
 
 /// What an object's definition says about its lighting.
@@ -142,13 +143,13 @@ fn block_names(kind: ObjectType) -> Option<(&'static str, &'static str)> {
 
 /// A definition's lighting flags: its object struct's flags, its model's
 /// flags and, for a vehicle, its physics type.
-fn definition_lighting(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<DefinitionLighting> {
+fn definition_lighting(p: &BackendTags, definition: &TagReference, warnings: &mut Vec<String>) -> Option<DefinitionLighting> {
     let tag = read_tag(p, definition, warnings)?;
     let root = tag.root();
     let object = object_struct(root, 0)?;
     let names = |s: &TagStruct<'_>, field: &str| s.read_flag_names(field).unwrap_or_default().into_iter().map(|(_, n)| n).collect::<Vec<_>>();
     let search_cardinal_on_failure = names(&object, "flags").iter().any(|n| n == "search cardinal direction lightmaps on failure");
-    let flying = definition.group == "vehicle" && vehicle_physics_type(&root).is_some_and(|t| t < 32 && (1u32 << t) & 0x94 != 0);
+    let flying = definition.group == Some(u32::from_be_bytes(*b"vehi")) && vehicle_physics_type(&root).is_some_and(|t| t < 32 && (1u32 << t) & 0x94 != 0);
     let model = tag_ref_field(&object, "model");
     drop(tag);
     let mut out = DefinitionLighting { search_cardinal_on_failure, flying, ..DefinitionLighting::default() };
@@ -182,14 +183,21 @@ fn airprobe_names(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) ->
         }
     }
     for (source, indices) in by_source {
-        let (r, resource) = match source {
-            PlacementSource::Scenario => (TagRef { group: "scenario".into(), path: m.path.clone() }, false),
+        // The merge log names its tags' groups by name.
+        let (group, path, resource) = match source {
+            PlacementSource::Scenario => ("scenario", m.path.as_str(), false),
             PlacementSource::Merged(k) => match m.merges.sources.get(k as usize) {
-                Some(s) => (TagRef { group: s.group.clone(), path: s.path.clone() }, s.group != "scenario"),
+                Some(s) => (s.group.as_str(), s.path.as_str(), s.group != "scenario"),
                 None => continue,
             },
         };
-        let Some(tag) = read_tag(p, &r, warnings) else { continue };
+        let tag = match p.read_tag_shared(group, path) {
+            Ok(tag) => tag,
+            Err(e) => {
+                warnings.push(format!("{group} {path}: {e}"));
+                continue;
+            }
+        };
         let root = tag.root();
         for i in indices {
             let pl = &m.placements[i];
@@ -210,16 +218,16 @@ fn airprobe_names(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) ->
 pub fn object_lighting_inputs_load(p: &BackendTags, level: &Level) -> ObjectLightingInputs {
     let mut warnings = Vec::new();
     let m = &level.scenario;
-    let mut cache: HashMap<(String, String), Option<DefinitionLighting>> = HashMap::new();
+    let mut cache: HashMap<(Option<u32>, String), Option<DefinitionLighting>> = HashMap::new();
     let mut definitions = vec![None; m.placements.len()];
     for o in &level.objects {
         let Some(def) = m.placements.get(o.placement as usize).and_then(|pl| pl.definition.as_ref()) else { continue };
-        let key = (def.group.clone(), def.path.to_ascii_lowercase());
+        let key = (def.group, def.path.to_ascii_lowercase());
         let lighting = *cache.entry(key).or_insert_with(|| definition_lighting(p, def, &mut warnings));
         definitions[o.placement as usize] = lighting;
     }
     let names = airprobe_names(p, level, &mut warnings);
-    let big_vehicle_use_center_point = read_tag(p, &TagRef { group: "scenario".into(), path: m.path.clone() }, &mut warnings)
+    let big_vehicle_use_center_point = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: m.path.clone() }, &mut warnings)
         .and_then(|t| t.root().read_flag_names("flags"))
         .is_some_and(|f| f.iter().any(|(_, n)| n.contains("big vehicle use center point")));
     ObjectLightingInputs {

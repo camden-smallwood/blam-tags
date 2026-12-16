@@ -31,7 +31,8 @@ use blam_sim::render::render_lens_flares_halo2::{
     LensFlareSprite, SPRITE_TRIANGLES, lens_flare_accepts, lens_flare_postprocess, lens_flare_sprite_corners, lens_flare_sprites, read_sky_lens_flares, reflection_flags,
     sky_flare_view_sprites, sky_lens_flares,
 };
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -39,8 +40,8 @@ fn camera() -> FlareCamera {
     FlareCamera { position: [1.0, 2.0, 3.0], forward: [1.0, 0.0, 0.0], right: [0.0, -1.0, 0.0], up: [0.0, 0.0, 1.0] }
 }
 
-fn flare() -> TagRef {
-    TagRef { group: "lens_flare".to_owned(), path: "test\\flare".to_owned() }
+fn flare() -> TagReference {
+    TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: "test\\flare".to_owned() }
 }
 
 fn definition(flags: u16, reflections: Vec<LensFlareReflection>) -> LensFlareDefinition {
@@ -61,7 +62,7 @@ fn close(a: f32, b: f32) -> bool {
 fn kit_sun_flare_reads() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
     let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
-    let r = TagRef { group: "lens_flare".to_owned(), path: "scenarios\\skies\\solo\\earthcity\\sun_earthcity".to_owned() };
+    let r = TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: "scenarios\\skies\\solo\\earthcity\\sun_earthcity".to_owned() };
     let d = halo2_lens_flare_load(&kit, &r).expect("sun_earthcity");
     eprintln!("sun_earthcity: {} reflections, flags {:#x}, rotation {} × {}, corona {:?}, cutoff {}", d.reflections.len(), d.flags, d.rotation_function, d.rotation_function_scale, d.corona_scale, d.cutoff_angle);
     assert_eq!(d.reflections.len(), 11);
@@ -79,7 +80,7 @@ fn kit_sun_flare_reads() {
     let r1 = d.reflections[1];
     assert_eq!((r1.bitmap_index, r1.flags), (1, reflection_flags::RADIUS_NOT_SCALED_BY_DISTANCE));
     assert!(close(r1.position, 0.15) && close(r1.radius.0, 0.025) && close(r1.brightness.0, 0.8) && r1.modulation_factor == 1.0);
-    assert!(halo2_lens_flare_load(&kit, &TagRef { path: "scenarios\\skies\\solo\\earthcity\\no_such_flare".to_owned(), ..r }).is_err());
+    assert!(halo2_lens_flare_load(&kit, &TagReference { path: "scenarios\\skies\\solo\\earthcity\\no_such_flare".to_owned(), ..r }).is_err());
 
     let sky = kit.read_tag("sky", "scenarios\\skies\\multi\\needle\\needle").expect("needle sky");
     let flares = read_sky_lens_flares(&sky.root());

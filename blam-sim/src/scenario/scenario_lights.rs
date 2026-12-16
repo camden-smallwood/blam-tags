@@ -460,11 +460,11 @@ fn reference_points(cubemap: &TagStruct<'_>) -> Vec<[f32; 3]> {
 /// `lighting points/position`.
 fn sh_lighting_points(level: &Level, p: &BackendTags, warnings: &mut Vec<String>) -> Vec<[f32; 3]> {
     let Ok(scenario) = p.read_tag("scenario", &level.scenario.path) else { return Vec::new() };
-    let resource = resource_references(scenario.root(), GameId::Halo2).into_iter().find(|(r, _)| r.group == "scenario_structure_lighting_resource");
-    let from_resource = resource.and_then(|(r, _)| match p.read_tag(&r.group, &r.path) {
+    let resource = resource_references(scenario.root(), GameId::Halo2).into_iter().find(|(r, _)| r.group == Some(u32::from_be_bytes(*b"sslt")));
+    let from_resource = resource.and_then(|(r, _)| match p.read_reference(&r) {
         Ok(tag) => Some(lighting_points(&tag.root(), "structure lighting")),
         Err(error) => {
-            warnings.push(format!("{} {}: {error}", r.group, r.path));
+            warnings.push(format!("{} {}: {error}", crate::tag_files::reference_group_name(&r), r.path));
             None
         }
     });

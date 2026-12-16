@@ -102,7 +102,7 @@ pub fn model_runtime_bounding_sphere(p: &BackendTags, model_path: &str) -> (Real
         Err(_) => None,
     };
     let Some(render) = render else { return (RealPoint3d::ZERO, 0.0) };
-    let Ok(tag) = p.read_tag_shared(&render.group, &render.path) else { return (RealPoint3d::ZERO, 0.0) };
+    let Ok(tag) = p.read_reference_shared(&render) else { return (RealPoint3d::ZERO, 0.0) };
     let root = tag.root();
     model_bounding_sphere(render_model_compression_bounds(&root).as_ref(), render_model_node0_inverse(&root).as_ref())
 }

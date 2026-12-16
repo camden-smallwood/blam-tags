@@ -60,7 +60,8 @@ use blam_tags::math::matrix_math::quaternion_basis;
 use crate::geometry::lightprobe_definitions::Sh9Rgb;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::basis_apply;
 
 // ---------------------------------------------------------------- inputs
@@ -89,7 +90,7 @@ pub struct OdstDecoratorPlacement {
 /// What the build reads of a `decorator_set` and its render model.
 #[derive(Debug, Clone, Default)]
 pub struct OdstDecoratorSetDefinition {
-    pub render_model: Option<TagRef>,
+    pub render_model: Option<TagReference>,
     /// `cull block size`, clamped to [3, 100] by the build.
     pub cull_block_size: f32,
     /// `decorator types[t].mesh`.
@@ -114,7 +115,7 @@ pub struct OdstDecoratorSetDefinition {
 /// One `decorators[0]/sets` element after the merge.
 #[derive(Debug, Clone, Default)]
 pub struct OdstDecoratorSetInput {
-    pub set: Option<TagRef>,
+    pub set: Option<TagReference>,
     pub placements: Vec<OdstDecoratorPlacement>,
     /// `None` when the set or its render model will not read (the build logs
     /// and ignores its placements).
@@ -132,7 +133,7 @@ pub struct OdstDecoratorInputs {
     pub warnings: Vec<String>,
 }
 
-fn same_ref(a: &Option<TagRef>, b: &Option<TagRef>) -> bool {
+fn same_ref(a: &Option<TagReference>, b: &Option<TagReference>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.group == b.group && a.path.eq_ignore_ascii_case(&b.path),
         _ => false,
@@ -193,7 +194,7 @@ fn read_layer(root: &TagStruct<'_>, inputs: &mut OdstDecoratorInputs, first: boo
 
 /// A set's definition: cull block size, types, and its render model's
 /// instance placements and box radius.
-fn set_definition(p: &BackendTags, set: &TagRef, warnings: &mut Vec<String>) -> Option<OdstDecoratorSetDefinition> {
+fn set_definition(p: &BackendTags, set: &TagReference, warnings: &mut Vec<String>) -> Option<OdstDecoratorSetDefinition> {
     let tag = read_tag(p, set, warnings)?;
     let root = tag.root();
     let mut def = OdstDecoratorSetDefinition {
@@ -246,7 +247,7 @@ fn set_definition(p: &BackendTags, set: &TagRef, warnings: &mut Vec<String>) -> 
 pub fn odst_decorator_inputs_load(p: &BackendTags, level: &Level) -> OdstDecoratorInputs {
     let m = &level.scenario;
     let mut inputs = OdstDecoratorInputs::default();
-    let scenario = read_tag(p, &TagRef { group: "scenario".into(), path: m.path.clone() }, &mut inputs.warnings);
+    let scenario = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: m.path.clone() }, &mut inputs.warnings);
     if let Some(s) = &scenario {
         inputs.cloned_bsp_flags = s
             .root()
@@ -255,12 +256,12 @@ pub fn odst_decorator_inputs_load(p: &BackendTags, level: &Level) -> OdstDecorat
             .map(|b| b.iter().map(|e| e.read_int_any("cloned bsp flags").unwrap_or(0) as u32).collect())
             .unwrap_or_default();
     }
-    let resources: Vec<TagRef> = m
+    let resources: Vec<TagReference> = m
         .merges
         .sources
         .iter()
         .filter(|s| s.group == "scenario_decorators_resource")
-        .map(|s| TagRef { group: s.group.clone(), path: s.path.clone() })
+        .map(|s| TagReference { group: Some(u32::from_be_bytes(*b"dc*s")), path: s.path.clone() })
         .collect();
     if resources.is_empty() {
         if let Some(s) = &scenario {

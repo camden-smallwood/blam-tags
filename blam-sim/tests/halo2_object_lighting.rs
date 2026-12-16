@@ -97,7 +97,7 @@ fn kit_global_lighting_reads_and_maps_objects() {
     let a = halo2_level_assembly(&level, &kit);
     assert!(a.warnings.iter().all(|w| !w.starts_with("global lighting")), "{:?}", a.warnings);
     let global = a.global_lighting.as_ref().expect("globals' default global lighting reads");
-    assert_eq!(global.tag.group, CHOCOLATE_MOUNTAIN_GROUP);
+    assert_eq!(kit.group_name(&global.tag), CHOCOLATE_MOUNTAIN_GROUP);
     // The control: the group the cross-game table gives `gldf` names
     // another game's group, and no Halo 2 tag reads under it.
     assert_eq!(blam_tags::paths::group_tag_to_extension(u32::from_be_bytes(*b"gldf")), Some("cheap_light"));

@@ -1648,7 +1648,7 @@ pub fn ce_bsp_structure(
         }
         let page = lightmap.and_then(|lightmap| lightmap.material_bitmaps.get(index).copied()).filter(|page| *page >= 0);
         let lit = lightmap_bitmap.as_deref().zip(page).map(|(path, page)| (path, page as usize));
-        if shader.group == "shader_environment" {
+        if shader.group == Some(u32::from_be_bytes(*b"senv")) {
             let mirror = builder.fog.is_some() && materials.and_then(|m| m.get(index)).is_some_and(|m| m.shader_facts.mirror);
             match builder.environment_mirrored(&shader.path, lit, mirror) {
                 Ok(material) => {
@@ -1671,12 +1671,12 @@ pub fn ce_bsp_structure(
             continue;
         }
         let assembled = materials.and_then(|materials| materials.get(index));
-        match builder.transparent_as(&shader.group, &shader.path, assembled) {
+        match builder.transparent_as(blam_sim::tag_files::reference_group_name(shader), &shader.path, assembled) {
             Ok(passes) => {
                 // Type-2 glass: tint, reflection, diffuse (`rasterizer_glass_draw_*`
                 // order); the reflection, which the GL resolve leaves out for
                 // a dynamic mirror, samples the mirror target.
-                let mirror_glass = is_mirror_glass(&shader.group, assembled) && builder.fog.is_some();
+                let mirror_glass = is_mirror_glass(blam_sim::tag_files::reference_group_name(shader), assembled) && builder.fog.is_some();
                 let tint_count = if mirror_glass {
                     passes.iter().take_while(|pass| pass.blend().is_some_and(|blend| blend.destination == blam_sim::render::render_blend_dx9::Dx9BlendFactor::SrcColor)).count()
                 } else {
@@ -1711,7 +1711,7 @@ pub fn ce_bsp_structure(
                 // Drawn plainly rather than not at all (issue 18).
                 builder.notes.push(format!("{}: {why}{DRAWN_PLAINLY}", shader.path));
                 let id = MaterialId(part.scene.materials.len() as u32);
-                let fallback = builder.plain_transparent_fallback(&shader.group, &shader.path, assembled);
+                let fallback = builder.plain_transparent_fallback(blam_sim::tag_files::reference_group_name(shader), &shader.path, assembled);
                 part.scene.materials.push(MaterialEntry { passes: Arc::new(fallback) });
                 built.push(Built::Transparent(vec![id]));
             }

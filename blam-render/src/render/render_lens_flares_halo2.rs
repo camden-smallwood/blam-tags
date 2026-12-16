@@ -648,7 +648,7 @@ mod tests {
 
     fn light_ahead() -> LensFlareSubmit {
         blam_sim::render::render_lens_flares_halo2::light_lens_flare_submit(
-            &blam_sim::tag_files::TagRef { group: "lens_flare".to_owned(), path: "test".to_owned() },
+            &blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: "test".to_owned() },
             [10.0, 0.0, 0.0],
             [-1.0, 0.0, 0.0],
             [1.0; 3],

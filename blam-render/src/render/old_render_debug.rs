@@ -504,7 +504,7 @@ pub fn bounding_spheres(lines: &mut OverlayLines, scope: &ObjectScope<'_>) {
 pub fn names<M>(out: &mut OverlayOut<M>, scope: &ObjectScope<'_>, object_names: &[blam_sim::scenario::scenario::ObjectName]) {
     for (subject, placement) in scope.shown() {
         let name = placement.name.and_then(|n| object_names.get(usize::from(n))).map(|n| n.name.as_str());
-        let definition = placement.definition.as_ref().map(|d| (d.group.as_str(), d.path.as_str()));
+        let definition = placement.definition.as_ref().map(|d| (blam_sim::tag_files::reference_group_name(d), d.path.as_str()));
         if let Some(text) = object_label_text(name, definition) {
             out.label(placement.position.to_array(), text, NAME_COLOUR, LabelRole::Name, Some(subject));
         }
@@ -635,7 +635,7 @@ impl DebugModels {
 /// Every shown placement's `part` edges, placed.
 pub fn model_lines(lines: &mut OverlayLines, scope: &ObjectScope<'_>, models: &DebugModels, part: ModelPart) {
     for (_, placement) in scope.shown() {
-        let Some(model) = placement.definition.as_ref().and_then(|d| models.of(&d.group, &d.path)) else { continue };
+        let Some(model) = placement.definition.as_ref().and_then(|d| models.of(blam_sim::tag_files::reference_group_name(d), &d.path)) else { continue };
         let edges = part.edges(model);
         if edges.is_empty() {
             continue;
@@ -653,8 +653,8 @@ pub fn distinct_definitions(placements: &[Placement]) -> Vec<(String, String)> {
     placements
         .iter()
         .filter_map(|p| p.definition.as_ref())
-        .filter(|d| seen.insert((d.group.clone(), d.path.to_ascii_lowercase())))
-        .map(|d| (d.group.clone(), d.path.clone()))
+        .filter(|d| seen.insert((d.group, d.path.to_ascii_lowercase())))
+        .map(|d| (blam_sim::tag_files::reference_group_name(d).to_owned(), d.path.clone()))
         .collect()
 }
 
@@ -1012,7 +1012,7 @@ mod object_tests {
     #[test]
     fn debug_models_are_placed_at_their_placements() {
         let (mut placements, _, _) = fixture();
-        placements[0].definition = Some(blam_sim::tag_files::TagRef { group: "scenery".into(), path: "a\\Rock".into() });
+        placements[0].definition = Some(blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "a\\Rock".into() });
         let created = vec![CreatedObject { placement: 0, bsps: Default::default(), device_position: None }];
         let index = PlacementIndex::from_parts(&created, &placements, &[Some(0)], &Scene::default());
         let mut models = DebugModels::default();
@@ -1038,7 +1038,7 @@ mod object_tests {
         assert_eq!(object_label_text(None, Some(("scenery", "a\\b\\rock"))).as_deref(), Some("rock.scenery"));
         assert_eq!(object_label_text(Some(""), None), None);
         let (mut placements, _, index) = fixture();
-        placements[1].definition = Some(blam_sim::tag_files::TagRef { group: "scenery".into(), path: "a\\rock".into() });
+        placements[1].definition = Some(blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "a\\rock".into() });
         placements[1].name = Some(0);
         let object_names = vec![blam_sim::scenario::scenario::ObjectName { name: "rock_a".into(), placement: Some(1) }];
         let scope = ObjectScope { game: GameId::Halo3, placements: &placements, index: &index, selected: &|_: &SubjectRef| false, only_selected: false, hides: &no_hiding };

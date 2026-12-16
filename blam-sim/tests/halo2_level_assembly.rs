@@ -137,7 +137,7 @@ fn ascension_assembles() {
     assert_eq!(accounted, b.environment_objects);
     // The disagreeing case: synced as BSP 7, no placement of BSP 0 re-syncs.
     let sbsp = level.scenario.bsps[0].structure.clone().expect("bsp 0");
-    let tag = kit.read_tag(&sbsp.group, &sbsp.path).expect("sbsp");
+    let tag = kit.read_reference(&sbsp).expect("sbsp");
     let objects = read_environment_objects_halo2(&tag.root());
     let mut model = level.scenario.clone();
     let other = scenario_structure_objects_sync_halo2(&mut model, 7, &objects);
@@ -153,7 +153,7 @@ fn ascension_assembles() {
     // hit's weights give the collision point. The disagreeing case: the next
     // triangle of the section at the same weights does not.
     let mut sampling = halo2_sampling_load(&kit, &level, &[(0, &tag)]);
-    let mut none = |_: &blam_sim::tag_files::TagRef| -> Option<blam_sim::geometry::geometry_sampling::StoredTexels> { None };
+    let mut none = |_: &blam_tags_definitions::runtime::TagReference| -> Option<blam_sim::geometry::geometry_sampling::StoredTexels> { None };
     let (mut structure_hits, mut held, mut shifted) = (0, 0, 0);
     for o in &level.objects {
         let p = level.scenario.placements[o.placement as usize].position;

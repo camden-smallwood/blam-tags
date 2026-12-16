@@ -31,7 +31,8 @@ use blam_sim::scenario::scenario_lightmap::{
 use blam_sim::structures::structures::{StructureBspModel, structure_bsp_read};
 use blam_sim::structures::structures_halo1::structure_bsp_read_halo1_with_stats;
 use blam_sim::structures::structures_halo2::structure_bsp_read_halo2_with_stats;
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 use blam_tags::{TagFile, TagStruct};
@@ -110,17 +111,17 @@ fn walk(root: &Path, ext: &str, out: &mut Vec<PathBuf>) {
 
 /// A tag reference field, the path without an extension a classic tag spells
 /// into it.
-fn reference(s: &TagStruct<'_>, name: &str) -> Option<TagRef> {
+fn reference(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
     let (group, path) = s.read_tag_ref_with_group(name)?;
     if path.is_empty() {
         return None;
     }
-    let group = blam_tags::paths::group_tag_to_extension(group).unwrap_or_default().to_owned();
+    let extension = blam_tags::paths::group_tag_to_extension(group).unwrap_or_default();
     let path = match path.rsplit_once('.') {
-        Some((stem, ext)) if ext.eq_ignore_ascii_case(&group) => stem.to_owned(),
+        Some((stem, ext)) if ext.eq_ignore_ascii_case(extension) => stem.to_owned(),
         _ => path,
     };
-    Some(TagRef { group, path })
+    Some(TagReference { group: Some(group), path })
 }
 
 /// One BSP to read: its scenario, index, structure and the scenario's
@@ -352,7 +353,7 @@ struct BitmapCensus {
     formats: BTreeMap<String, usize>,
 }
 
-fn check_bitmaps(kit: &mut BackendTags, refs: &[TagRef], seen: &mut HashSet<String>, b: &mut BitmapCensus) {
+fn check_bitmaps(kit: &mut BackendTags, refs: &[TagReference], seen: &mut HashSet<String>, b: &mut BitmapCensus) {
     for r in refs {
         if !seen.insert(r.path.to_ascii_lowercase()) {
             continue;
@@ -389,7 +390,7 @@ fn check_bitmaps(kit: &mut BackendTags, refs: &[TagRef], seen: &mut HashSet<Stri
 /// The gen3 `Lbsp` for scenario BSP `index`: the per-pixel reference whose
 /// tag's `bsp reference index` is the index (MCC `0x18024EBC8`); the entry at
 /// the same index is tried first.
-fn find_lbsp(kit: &mut BackendTags, refs: &[Option<TagRef>], index: usize) -> Option<(TagFile, String)> {
+fn find_lbsp(kit: &mut BackendTags, refs: &[Option<TagReference>], index: usize) -> Option<(TagFile, String)> {
     let mut order: Vec<usize> = (0..refs.len()).collect();
     if index < refs.len() {
         order.retain(|&i| i != index);
@@ -437,7 +438,7 @@ fn census(var: &str, game: GameId) -> Option<KitResult> {
         per_scenario: BTreeMap::new(),
     };
     let mut bitmap_seen = HashSet::new();
-    let mut sldt_cache: Option<(String, Vec<Option<TagRef>>)> = None;
+    let mut sldt_cache: Option<(String, Vec<Option<TagReference>>)> = None;
     for job in &jobs {
         let mut c = Census::default();
         let size = file_size(&tags, &job.sbsp, "scenario_structure_bsp");

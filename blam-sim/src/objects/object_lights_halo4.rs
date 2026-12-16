@@ -772,7 +772,7 @@ attached!(H4Light, H4CheapLight);
 // next/games/halo4/{attached_lights, lights} (engine halves).
 
 use crate::devices::devices::{DeviceAnimation, DeviceFunctions};
-use crate::objects::object_types::object_group_tag;
+use crate::objects::object_types::object_type_from_group_tag;
 use crate::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::objects::object_lights_reach::{AttachedLightCounts, attachment_markers, world_frame};
 use crate::objects::object_placement::{LevelObjects, ObjectType};
@@ -882,8 +882,8 @@ pub fn h4_attached_lights(
     let mut turning_out = Vec::new();
     for (index, object) in objects.objects.iter().enumerate() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(blam_tags::game::GameId::Halo4, &definition.tag.group) else { continue };
-        let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
+        let Some(group) = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::Halo4, tag).is_some()) else { continue };
+        let Ok(tag) = reader.load(&definition.tag.path, crate::tag_files::reference_group_name(&definition.tag), group) else { continue };
         counts.objects += 1;
         let markers = attachment_markers(objects, index, &tag);
         let loose_weapon = object.kind == ObjectType::Weapon && object.parent.is_none();
@@ -1039,8 +1039,8 @@ pub fn effect_hosts(
     use crate::objects::object_lights_reach::effect_markers;
     for index in 0..objects.objects.len() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(blam_tags::game::GameId::Halo4, &definition.tag.group) else { continue };
-        let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
+        let Some(group) = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::Halo4, tag).is_some()) else { continue };
+        let Ok(tag) = reader.load(&definition.tag.path, crate::tag_files::reference_group_name(&definition.tag), group) else { continue };
         let markers = effect_markers(objects, index, &tag, reader);
         let scale_of = |name: &str| {
             if name.is_empty() {
@@ -1175,7 +1175,7 @@ mod dynamic_light_tests {
         assert_eq!(drawn_technique(&dynamic(true, [1.0; 3], Halo4LightType::Point), false), 0);
         // The gobo bit: kept for a spot whose gobo was found, dropped when it
         // was not (the control), never for a point.
-        spot.definition.gobo = Some(crate::tag_files::TagRef { group: "bitmap".into(), path: "g".into() });
+        spot.definition.gobo = Some(blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "g".into() });
         assert_eq!(drawn_technique(&spot, true), 1 | 4);
         assert_eq!(drawn_technique(&spot, false), 4);
         let mut point = dynamic(true, [1.0; 3], Halo4LightType::Point);

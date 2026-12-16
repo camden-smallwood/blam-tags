@@ -54,10 +54,11 @@ use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_runtime_decals::{runtime_decal_inputs_load, runtime_decals};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// The globals tag every ODST map carries.
-const GLOBALS: (&str, &str) = ("globals", "globals\\globals");
+const GLOBALS: (u32, &str) = (u32::from_be_bytes(*b"matg"), "globals\\globals");
 
 /// What drawing an ODST level needs: Halo 3's assembly with ODST's object
 /// lights and decorators in it, and VISR.
@@ -134,7 +135,7 @@ impl OdstLevelAssembly {
 /// The level's vision mode.
 #[derive(Debug, Clone)]
 pub struct VisionModeInUse {
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// The scenario's `vision mode override` (else the rasterizer globals').
     pub from_scenario: bool,
     /// Read as `vision_mode_set_shader_constants` reads it ([`VisionMode`]).
@@ -202,7 +203,7 @@ fn find_enum_name(s: &TagStruct<'_>, name: &str, depth: u32) -> Option<String> {
 }
 
 /// A unit or creature definition's `default team`, as a campaign team index.
-fn definition_team(p: &BackendTags, definition: &TagRef, warnings: &mut Vec<String>) -> Option<u8> {
+fn definition_team(p: &BackendTags, definition: &TagReference, warnings: &mut Vec<String>) -> Option<u8> {
     let tag = read_tag(p, definition, warnings)?;
     let name = find_enum_name(&tag.root(), "default team", 0)?;
     CAMPAIGN_TEAMS.iter().position(|t| t.eq_ignore_ascii_case(&name)).map(|i| i as u8)
@@ -219,7 +220,7 @@ pub fn odst_visr_classes(p: &BackendTags, level: &Level, allies: &[(u8, u8)], wa
             let pl = m.placements.get(o.placement as usize)?;
             let team = match pl.kind {
                 ObjectType::Biped | ObjectType::Giant | ObjectType::Creature => pl.definition.as_ref().and_then(|d| {
-                    let key = format!("{}:{}", d.group, d.path.to_ascii_lowercase());
+                    let key = format!("{}:{}", crate::tag_files::reference_group_name(d), d.path.to_ascii_lowercase());
                     match teams.get(&key) {
                         Some(&t) => t,
                         None => {
@@ -240,13 +241,13 @@ pub fn odst_visr_classes(p: &BackendTags, level: &Level, allies: &[(u8, u8)], wa
 /// globals → `rasterizer_globals_ref` → `Vision Mode Settings`
 /// (`vision_mode_get_globals`; 1-odst §5.1).
 pub fn odst_vision_mode_load(p: &BackendTags, scenario_path: &str, game: GameId, warnings: &mut Vec<String>) -> Option<VisionModeInUse> {
-    let scenario = read_tag(p, &TagRef { group: "scenario".into(), path: scenario_path.to_owned() }, warnings);
+    let scenario = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: scenario_path.to_owned() }, warnings);
     let over = scenario.as_ref().and_then(|t| tag_ref_field(&t.root(), "vision mode override"));
     drop(scenario);
     let (tag, from_scenario) = match over {
         Some(r) => (r, true),
         None => {
-            let globals = read_tag(p, &TagRef { group: GLOBALS.0.into(), path: GLOBALS.1.into() }, warnings)?;
+            let globals = read_tag(p, &TagReference { group: Some(GLOBALS.0), path: GLOBALS.1.into() }, warnings)?;
             let rasg = tag_ref_field(&globals.root(), "rasterizer_globals_ref")?;
             drop(globals);
             let rasg = read_tag(p, &rasg, warnings)?;

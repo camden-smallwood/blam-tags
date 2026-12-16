@@ -498,7 +498,7 @@ impl<'a> EffectSceneryLoader<'a> {
         let mut inputs = Halo1DecalInputs::default();
         if let blam_tags::tag_file_backends::TagSource::LooseFolder { root, definitions_root, .. } = self.scenery.source() {
             let provider = self.host.loose_tags(root, self.scenery.game(), definitions_root);
-            halo1_decal_inputs_add(&provider, &mut inputs, paths.into_iter().map(|path| blam_sim::tag_files::TagRef { group: "decal".to_owned(), path }));
+            halo1_decal_inputs_add(&provider, &mut inputs, paths.into_iter().map(|path| blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"deca")), path }));
         }
         inputs
     }
@@ -819,7 +819,7 @@ mod tests {
             .expect("x10 places the space battle");
         assert!(!runs_at_rest(GameId::HaloCe, placement), "its script makes it");
         let definition = placement.definition.as_ref().expect("a definition");
-        let loaded = loader.definition(&definition.path, &definition.group).expect("the device loads");
+        let loaded = loader.definition(&definition.path, blam_sim::tag_files::reference_group_name(definition)).expect("the device loads");
         let preview = loaded.ce.as_ref().expect("its effects are read");
         let mut set = CeScenerySet::new("space battle".to_owned(), Arc::clone(preview), placement_transform_of(GameId::HaloCe, placement), loaded.ground, 1);
         let mut found = Vec::new();
@@ -990,7 +990,7 @@ mod tests {
             assert!(made.iter().all(|mesh| mesh.definition.path.ends_with("glowingdrip") && mesh.blend_function == 3 && !mesh.indices.is_empty()));
             // Control: a request whose own ray made a decal, pointed up.
             let mut inputs = Halo1DecalInputs::default();
-            let reference = |path: &str| blam_sim::tag_files::TagRef { group: "decal".to_owned(), path: path.to_owned() };
+            let reference = |path: &str| blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"deca")), path: path.to_owned() };
             let all: Vec<_> = sets.iter().flat_map(|set| set.effects.decal_requests().iter().map(move |request| (set, request.clone()))).collect();
             halo1_decal_inputs_add(&provider, &mut inputs, all.iter().map(|(_, request)| reference(&request.definition)));
             let found = all.iter().find_map(|(set, request)| {

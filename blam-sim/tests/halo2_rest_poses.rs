@@ -11,12 +11,13 @@
 
 use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::objects::object_rest_pose_halo2::{Halo2RestClip, halo2_initial_weapon, halo2_rest_pose};
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
-fn biped(path: &str) -> TagRef {
-    TagRef { group: "biped".to_owned(), path: path.to_owned() }
+fn biped(path: &str) -> TagReference {
+    TagReference { group: Some(u32::from_be_bytes(*b"bipd")), path: path.to_owned() }
 }
 
 #[test]

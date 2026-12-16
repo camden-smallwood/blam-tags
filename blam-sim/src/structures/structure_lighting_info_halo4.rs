@@ -18,7 +18,8 @@ use crate::scenario::scenario_lightmap_halo4::SUN_ANALYTICAL_LIGHT;
 use crate::scenario::scenario_zone_state::Level;
 use crate::objects::object_lights_halo4::H4LightFunction;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::unit_above;
 
@@ -115,7 +116,7 @@ pub struct Halo4LightDefinition {
     pub ignore_dynamic_objects: bool,
     pub cinema_only: bool,
     pub cinema_exclude: bool,
-    pub gobo: Option<TagRef>,
+    pub gobo: Option<TagReference>,
     /// The gobo's placement (`Dynamic Gobo`, copied into the light datum by
     /// `MidnightLightFromDefinition` X `0x83AE3488`).
     pub gobo_placement: Halo4GoboPlacement,
@@ -127,7 +128,7 @@ pub struct Halo4LightDefinition {
     pub diffuse: bool,
     pub light_channels: u32,
     pub shadow_channels: u32,
-    pub lens_flare: Option<TagRef>,
+    pub lens_flare: Option<TagReference>,
     /// The definition's `sun`.
     pub sun: bool,
     /// The functions the scalars above were evaluated from.
@@ -180,7 +181,7 @@ pub struct Halo4LightInstance {
 /// A BSP's `stli`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo4LightingInfo {
-    pub tag: Option<TagRef>,
+    pub tag: Option<TagReference>,
     pub definitions: Vec<Halo4LightDefinition>,
     pub instances: Vec<Halo4LightInstance>,
 }
@@ -393,7 +394,7 @@ pub fn halo4_lighting_info_load(p: &BackendTags, level: &Level, warnings: &mut V
         let from_entry = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.lighting_info.clone());
         let r = from_entry.or_else(|| {
             let s = level.scenario.bsps.get(usize::from(b.index))?.structure.clone()?;
-            match p.read_tag_shared(&s.group, &s.path) {
+            match p.read_reference_shared(&s) {
                 Ok(t) => tag_ref_field(&t.root(), "structure lighting_info"),
                 Err(e) => {
                     warnings.push(format!("bsp {} {}: {e}", b.index, s.path));
@@ -402,7 +403,7 @@ pub fn halo4_lighting_info_load(p: &BackendTags, level: &Level, warnings: &mut V
             }
         });
         let Some(r) = r else { continue };
-        match p.read_tag_shared(&r.group, &r.path) {
+        match p.read_reference_shared(&r) {
             Ok(t) => {
                 let mut info = halo4_lighting_info_read(t.root());
                 info.tag = Some(r);
@@ -536,7 +537,7 @@ mod tests {
     #[test]
     fn only_spots_take_the_gobo_bit() {
         let mut i = info();
-        i.definitions[0].gobo = Some(TagRef { group: "bitmap".into(), path: "a\\gobo".into() });
+        i.definitions[0].gobo = Some(TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "a\\gobo".into() });
         assert_eq!(halo4_dynamic_lights(0, &i)[0].screen_space_technique(), 1 | 4);
         i.definitions[0].light_type = Halo4LightType::Point;
         i.definitions[0].specular = true;

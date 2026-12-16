@@ -33,7 +33,8 @@ use blam_tags::math::RealPoint3d;
 
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// `K = log2(1000) = −log2(0.001)`: the optical depth at which the LUT's
 /// range ends (1-reach §5.3; 3-reach §4.7).
@@ -106,7 +107,7 @@ pub struct AtmosphereFogDefinition {
     pub ground: SoloFog,
     pub fog_light: FogLight,
     pub patchy: PatchyFog,
-    pub weather_effect: Option<TagRef>,
+    pub weather_effect: Option<TagReference>,
 }
 
 fn rgb(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
@@ -644,7 +645,7 @@ pub fn screen_fog_lut_constants(a: &AtmosphereParameters, camera_z: f32) -> [[f3
 pub struct ReachAtmospherePaletteEntry {
     pub name: Option<String>,
     /// `atmosphere`: the `atmosphere_fog` tag.
-    pub tag: Option<TagRef>,
+    pub tag: Option<TagReference>,
     /// The tag as a [`ReachAtmosphere::settings`] index; `None` for a null or
     /// unreadable reference.
     pub setting: Option<usize>,
@@ -659,10 +660,10 @@ pub type AtmosphereSample = (Vec<(u16, f32)>, AtmosphereParameters, ScreenFogCon
 pub struct ReachAtmosphere {
     /// `atmosphere globals` (`atgf`): patchy-fog texture and underwater
     /// settings. Fog runs only when it is set.
-    pub globals: Option<TagRef>,
+    pub globals: Option<TagReference>,
     pub palette: Vec<ReachAtmospherePaletteEntry>,
     /// Each `atmosphere_fog` tag read once and postprocessed.
-    pub settings: Vec<(TagRef, AtmosphereFogDefinition)>,
+    pub settings: Vec<(TagReference, AtmosphereFogDefinition)>,
     pub dumplings: Vec<AtmosphereDumpling>,
     /// The dumplings came from the `scenario_dumplings_resource`.
     pub dumplings_from_resource: Option<String>,
@@ -707,7 +708,7 @@ fn read_dumplings(root: &TagStruct<'_>) -> Vec<AtmosphereDumpling> {
 /// `[inferred]`), and each palette tag read once and postprocessed.
 pub fn reach_atmosphere_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> ReachAtmosphere {
     let mut out = ReachAtmosphere::default();
-    let mut raw: Vec<(Option<String>, Option<TagRef>)> = Vec::new();
+    let mut raw: Vec<(Option<String>, Option<TagReference>)> = Vec::new();
     let mut resource = None;
     match p.read_tag_shared("scenario", &level.scenario.path) {
         Ok(t) => {
@@ -749,7 +750,7 @@ pub fn reach_atmosphere_load(p: &BackendTags, level: &Level, warnings: &mut Vec<
     let mut seen: HashMap<String, Option<usize>> = HashMap::new();
     for (name, tag) in raw {
         let setting = tag.as_ref().and_then(|r| {
-            *seen.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_tag_shared(&r.group, &r.path) {
+            *seen.entry(r.path.to_ascii_lowercase()).or_insert_with(|| match p.read_reference_shared(r) {
                 Ok(t) => {
                     let mut d = atmosphere_fog_read(t.root());
                     atmosphere_fog_postprocess(&mut d);
@@ -757,7 +758,7 @@ pub fn reach_atmosphere_load(p: &BackendTags, level: &Level, warnings: &mut Vec<
                     Some(out.settings.len() - 1)
                 }
                 Err(e) => {
-                    warnings.push(format!("atmosphere {} {}: {e}", r.group, r.path));
+                    warnings.push(format!("atmosphere {} {}: {e}", crate::tag_files::reference_group_name(r), r.path));
                     None
                 }
             })

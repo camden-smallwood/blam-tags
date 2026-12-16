@@ -121,7 +121,8 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structure_instance_groups_halo4::{InstanceGroup, structure_instance_groups_read_halo4};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use crate::visibility::visibility_collection::instance_fade_by_distance;
 
 /// How near a checksum's position must be to an instance's to match it
@@ -231,7 +232,7 @@ pub struct ImposterDefinition {
     /// `instances`: (`group index`, `subpart_index`, `flags`).
     pub instances: Vec<(i16, i8, u8)>,
     pub checksums: Vec<ImposterChecksum>,
-    pub atlas: Option<TagRef>,
+    pub atlas: Option<TagReference>,
     pub atlas_tile_resolution: i16,
     pub atlas_tiles: [i8; 2],
     pub meshes: Vec<ImposterMesh>,
@@ -638,8 +639,8 @@ pub fn imposter_alpha(imposter: &InstanceImposter, group: Option<&InstanceGroup>
 #[derive(Debug, Clone, Default)]
 pub struct BspInstanceImposters {
     pub bsp: BspIndex,
-    pub tag: TagRef,
-    pub atlas: Option<TagRef>,
+    pub tag: TagReference,
+    pub atlas: Option<TagReference>,
     /// `k_vs_atlas_tile_texcoord_scalar` (x, y).
     pub atlas_tile_scale: [f32; 2],
     pub build: ImposterBuild,
@@ -717,7 +718,7 @@ pub fn instance_imposters_load(p: &BackendTags, level: &Level) -> LevelInstanceI
     let Some(rules) = out.rules else { return out };
     for bsp in &level.bsps {
         let Some(sbsp_ref) = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|b| b.structure.clone()) else { continue };
-        let sbsp = match p.read_tag_shared(&sbsp_ref.group, &sbsp_ref.path) {
+        let sbsp = match p.read_reference_shared(&sbsp_ref) {
             Ok(t) => t,
             Err(e) => {
                 out.warnings.push(format!("{}: {e}", sbsp_ref.path));
@@ -736,7 +737,7 @@ pub fn instance_imposters_load(p: &BackendTags, level: &Level) -> LevelInstanceI
             out.warnings.push(format!("BSP {}: no instance groups, no imposters built", bsp.index));
             continue;
         }
-        let iimz = match p.read_tag_shared(&iimz_ref.group, &iimz_ref.path) {
+        let iimz = match p.read_reference_shared(&iimz_ref) {
             Ok(t) => t,
             Err(e) => {
                 out.warnings.push(format!("{}: {e}", iimz_ref.path));

@@ -30,7 +30,7 @@ use blam_tags::TagStruct;
 use blam_tags::tag_files::tag_fields::TagFieldData;
 
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 
 /// One cell (`decorator_cell_collection_block`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -91,7 +91,7 @@ pub struct Halo2Decorators {
     pub groups: Vec<DecoratorGroup>,
     pub cache_blocks: Vec<DecoratorCacheBlock>,
     /// The `decorator palette`'s `decorator_set` tags.
-    pub palette: Vec<Option<TagRef>>,
+    pub palette: Vec<Option<TagReference>>,
     /// Where it was read from (the scenario or its resource).
     pub source: String,
 }

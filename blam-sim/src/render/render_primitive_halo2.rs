@@ -47,7 +47,8 @@ use crate::render::render_layers_dx9::Dx9Layer;
 use crate::scenario::scenario_lightmap::LightmapRecordKind;
 use crate::scenario::scenario_zone_state::LoadedBsp;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// The number of render layers (`k_number_of_render_layers`).
 pub const RENDER_LAYERS: usize = 25;
@@ -86,14 +87,14 @@ pub fn render_layer_of(tag_layer: &str) -> Option<u8> {
 /// A shader as the draw list reads it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo2ShaderInfo {
-    pub tag: TagRef,
-    pub template: Option<TagRef>,
+    pub tag: TagReference,
+    pub template: Option<TagReference>,
     /// Flag `water`.
     pub water: bool,
     /// Flag `sort first`.
     pub sort_first: bool,
     /// Template level of detail 0's passes: `(render layer, pass)`.
-    pub passes: Vec<(u8, Option<TagRef>)>,
+    pub passes: Vec<(u8, Option<TagReference>)>,
     /// Bit `n` set for each render layer a pass draws in.
     pub available_layers: u32,
 }
@@ -120,7 +121,7 @@ impl Halo2ShaderInfo {
 }
 
 /// The template's level-of-detail 0 passes.
-pub fn template_passes(root: &TagStruct<'_>) -> Vec<(u8, Option<TagRef>)> {
+pub fn template_passes(root: &TagStruct<'_>) -> Vec<(u8, Option<TagReference>)> {
     let Some(lod) = root.field("LODs").and_then(|f| f.as_block()).and_then(|b| b.element(0)) else { return Vec::new() };
     lod.field("pass")
         .and_then(|f| f.as_block())
@@ -133,19 +134,19 @@ pub fn template_passes(root: &TagStruct<'_>) -> Vec<(u8, Option<TagRef>)> {
 pub struct Halo2ShaderCache {
     pub shaders: Vec<Halo2ShaderInfo>,
     by_path: HashMap<String, Option<u32>>,
-    templates: HashMap<String, Vec<(u8, Option<TagRef>)>>,
+    templates: HashMap<String, Vec<(u8, Option<TagReference>)>>,
     pub warnings: Vec<String>,
 }
 
 impl Halo2ShaderCache {
     /// The index of `shader` in [`Self::shaders`], reading it (and its
     /// template) on first use; `None` when it will not read.
-    pub fn get(&mut self, p: &BackendTags, shader: &TagRef) -> Option<u32> {
+    pub fn get(&mut self, p: &BackendTags, shader: &TagReference) -> Option<u32> {
         let key = shader.path.to_ascii_lowercase();
         if let Some(&i) = self.by_path.get(&key) {
             return i;
         }
-        let i = match p.read_tag_shared(&shader.group, &shader.path) {
+        let i = match p.read_reference_shared(shader) {
             Ok(t) => {
                 let info = self.read(p, shader, &t);
                 self.shaders.push(info);
@@ -160,7 +161,7 @@ impl Halo2ShaderCache {
         i
     }
 
-    fn read(&mut self, p: &BackendTags, r: &TagRef, t: &TagFile) -> Halo2ShaderInfo {
+    fn read(&mut self, p: &BackendTags, r: &TagReference, t: &TagFile) -> Halo2ShaderInfo {
         let root = t.root();
         let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
         let template = tag_ref_field(&root, "template");
@@ -170,7 +171,7 @@ impl Halo2ShaderCache {
                 if let Some(v) = self.templates.get(&key) {
                     v.clone()
                 } else {
-                    let v = match p.read_tag_shared(&tr.group, &tr.path) {
+                    let v = match p.read_reference_shared(tr) {
                         Ok(tt) => template_passes(&tt.root()),
                         Err(e) => {
                             self.warnings.push(format!("shader template {}: {e}", tr.path));
@@ -625,7 +626,7 @@ mod tests {
 
     fn shader(layers: &[u8], water: bool, pass: &str) -> Halo2ShaderInfo {
         Halo2ShaderInfo {
-            passes: layers.iter().map(|&l| (l, Some(TagRef { group: "shader_pass".into(), path: pass.into() }))).collect(),
+            passes: layers.iter().map(|&l| (l, Some(TagReference { group: Some(u32::from_be_bytes(*b"spas")), path: pass.into() }))).collect(),
             available_layers: layers.iter().fold(0, |m, &l| m | (1 << l)),
             water,
             ..Halo2ShaderInfo::default()

@@ -49,7 +49,8 @@ use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// `object_light_ambient_base` (MCC `0xC4FD58`).
 const AMBIENT_BASE: f32 = 0.03;
@@ -265,7 +266,7 @@ impl MipTexels {
 struct SampleMaterial {
     /// The `lightmaps` element's `bitmap` (−1: none, or no lightmap group).
     lightmap_bitmap: i16,
-    shader: Option<TagRef>,
+    shader: Option<TagReference>,
     permutation: i16,
     first_surface: usize,
     surface_count: usize,
@@ -394,10 +395,10 @@ impl Halo1LightingBsp {
         // bitmap count`, at lod 0.3.
         let mut base_maps = vec![None; materials.len()];
         let mut textures = Vec::new();
-        let mut base_of_shader: HashMap<String, Option<TagRef>> = HashMap::new();
+        let mut base_of_shader: HashMap<String, Option<TagReference>> = HashMap::new();
         let mut texel_slot: HashMap<(String, usize), Option<usize>> = HashMap::new();
         for (mi, m) in materials.iter().enumerate() {
-            let Some(shader) = m.shader.as_ref().filter(|s| s.group == "shader_environment") else { continue };
+            let Some(shader) = m.shader.as_ref().filter(|s| s.group == Some(u32::from_be_bytes(*b"senv"))) else { continue };
             let base = base_of_shader
                 .entry(shader.path.to_ascii_lowercase())
                 .or_insert_with(|| read_tag(p, shader, &mut warnings).and_then(|t| tag_ref_field(&t.root(), "base map")))
@@ -719,7 +720,7 @@ pub fn halo1_definition_flags_load(p: &BackendTags, level: &Level, warnings: &mu
 
 /// One object definition's flags (an entry of [`halo1_definition_flags_load`]); the default when it
 /// will not read (a warning says why).
-pub fn halo1_definition_flags_read(p: &BackendTags, def: &TagRef, warnings: &mut Vec<String>) -> Halo1DefinitionFlags {
+pub fn halo1_definition_flags_read(p: &BackendTags, def: &TagReference, warnings: &mut Vec<String>) -> Halo1DefinitionFlags {
     read_tag(p, def, warnings).map_or_else(Halo1DefinitionFlags::default, |t| {
         let root = t.root();
         let has = |s: &TagStruct<'_>, field: &str, name: &str| s.read_flag_names(field).unwrap_or_default().iter().any(|(_, n)| fold(n) == fold(name));
@@ -729,7 +730,7 @@ pub fn halo1_definition_flags_read(p: &BackendTags, def: &TagRef, warnings: &mut
             does_not_cast_shadow: obj("does not cast shadow"),
             cast_shadow_by_default: obj("cast shadow by default"),
             brighter: obj("brighter than it should be"),
-            elevator: def.group == "device_machine" && has(&root, "flags", "elevator"),
+            elevator: def.group == Some(u32::from_be_bytes(*b"mach")) && has(&root, "flags", "elevator"),
             bounds: object.as_ref().and_then(|s| {
                 let radius = s.read_real("bounding radius")?;
                 Some((halo1_root_node_point(p, s, s.read_point3d("bounding offset"), warnings), radius))
@@ -758,7 +759,7 @@ pub fn halo1_root_node_point(p: &BackendTags, object: &TagStruct<'_>, point: Rea
     // The object's `model` names a `gbxmodel` (some references keep the
     // older `model` group tag; MCC's tags are all `gbxmodel`).
     let root_node = tag_ref_field(object, "model")
-        .and_then(|r| read_tag(p, &TagRef { group: "gbxmodel".to_owned(), path: r.path }, warnings))
+        .and_then(|r| read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"mod2")), path: r.path }, warnings))
         .and_then(|t| {
             let nodes = t.root().field("nodes")?.as_block()?;
             let node = nodes.element(0)?;

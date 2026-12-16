@@ -38,7 +38,8 @@ use crate::structures::structures::{
     InstanceBucket, InstanceDefinitionInfo, InstanceFlagsByName, InstanceInfo, LightmappingPolicy, MeshInfo, NO_CLUSTER,
     StructureBspModel, structure_bsp_read, tag_ref_field,
 };
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::basis_apply;
 
 /// A merge stops appending a prefab's meshes once the level would hold this
@@ -104,7 +105,7 @@ pub struct PrefabReference {
     pub top_index: u16,
     pub depth: u32,
     pub name: String,
-    pub prefab: Option<TagRef>,
+    pub prefab: Option<TagReference>,
     /// The reference's matrix composed with its parents'.
     pub transform: RealMatrix4x3,
     pub outcome: PrefabReferenceOutcome,
@@ -118,7 +119,7 @@ pub struct PrefabReference {
 /// compression infos and definitions went, and how its materials map.
 #[derive(Debug, Clone, Default)]
 pub struct PrefabBsp {
-    pub bsp: TagRef,
+    pub bsp: TagReference,
     /// Its mesh `m` is merged mesh `first_mesh + m`, compression info
     /// `first_compression + m` and instance definition `first_definition +
     /// m`.
@@ -159,7 +160,7 @@ pub struct StructurePrefabMerge {
     pub mesh_budgets: Vec<MeshBudget>,
     /// The (`render method`, `imported material index`) of every material
     /// after the merge: the key the material merge compares.
-    pub material_keys: Vec<(Option<TagRef>, i32)>,
+    pub material_keys: Vec<(Option<TagReference>, i32)>,
     pub emissive_material_count: u32,
     /// Prefab instances the merge put in clusters' instance buckets
     /// (`add_instance_to_clusters`), and those it could not place because no
@@ -286,14 +287,14 @@ fn mesh_budgets_of(root: &TagStruct<'_>) -> Vec<MeshBudget> {
 }
 
 /// Each material's merge key.
-fn material_keys_of(root: &TagStruct<'_>) -> Vec<(Option<TagRef>, i32)> {
+fn material_keys_of(root: &TagStruct<'_>) -> Vec<(Option<TagReference>, i32)> {
     let Some(block) = root.field_path("materials").and_then(|f| f.as_block()) else { return Vec::new() };
     block.iter().map(|m| (tag_ref_field(&m, "render method"), m.read_int_any("imported material index").unwrap_or(-1) as i32)).collect()
 }
 
 /// Two material references name the same tag (group and path, the path
 /// without regard to case).
-fn same_tag(a: &Option<TagRef>, b: &Option<TagRef>) -> bool {
+fn same_tag(a: &Option<TagReference>, b: &Option<TagReference>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.group == b.group && a.path.eq_ignore_ascii_case(&b.path),
         (None, None) => true,
@@ -329,7 +330,7 @@ struct PrefabBody {
     model: StructureBspModel,
     extras: Vec<InstanceExtra>,
     budgets: Vec<MeshBudget>,
-    materials: Vec<(Option<TagRef>, i32)>,
+    materials: Vec<(Option<TagReference>, i32)>,
     emissive: u32,
     /// Raw `mesh_index` (+60) of each instance: the merge maps it, not the
     /// instance's definition.
@@ -484,7 +485,7 @@ impl Builder<'_> {
     }
 
     /// Read a prefab BSP and what the merge needs of it.
-    fn read_body(&mut self, bsp: &TagRef) -> Option<PrefabBody> {
+    fn read_body(&mut self, bsp: &TagReference) -> Option<PrefabBody> {
         let tag = self.p.read_tag("scenario_structure_bsp", &bsp.path).ok()?;
         let model = match structure_bsp_read(&tag, self.game) {
             Ok(m) => m,

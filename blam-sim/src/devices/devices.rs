@@ -52,7 +52,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::animations::animation_pose::{PreviewNodeTransform, blend_transforms};
 use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::objects::object_placement::LevelObjects;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// The animation a device's position plays (`device:position`).
 pub const DEVICE_POSITION_ANIMATION: &str = "device:position";
@@ -258,8 +259,8 @@ pub fn device_function_values(
 /// drops its repeating animation's last frame ([`GEAR_DROPS_LAST_FRAME`], by
 /// option name: only H2A's flags name it), or none for a machine of another
 /// type.
-pub fn gear_rates(p: &BackendTags, definition: &TagRef) -> Option<(f32, f32, bool)> {
-    let tag = p.read_tag(&definition.group, &definition.path).ok()?;
+pub fn gear_rates(p: &BackendTags, definition: &TagReference) -> Option<(f32, f32, bool)> {
+    let tag = p.read_reference(definition).ok()?;
     let root = tag.root();
     if root.read_enum_option("type").as_deref() != Some("gear") {
         return None;

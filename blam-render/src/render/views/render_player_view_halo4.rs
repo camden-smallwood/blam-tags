@@ -1847,7 +1847,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
                 .filter_map(|(k, object)| {
                     let (Some(instance), Some(model)) = (objects.instance(k), object.model) else { return None };
                     let model = objects.models.get(model as usize)?;
-                    let definition = object.definition.and_then(|d| objects.definitions.get(d as usize)).map(|d| (d.tag.group.clone(), d.tag.path.clone()));
+                    let definition = object.definition.and_then(|d| objects.definitions.get(d as usize)).map(|d| (blam_sim::tag_files::reference_group_name(&d.tag).to_owned(), d.tag.path.clone()));
                     let permutations = (0..model.regions.len())
                         .map(|r| match object.permutations.get(r) {
                             Some(Some(index)) => Some(usize::from(*index)),

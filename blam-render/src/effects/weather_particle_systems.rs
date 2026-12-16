@@ -341,7 +341,7 @@ mod tests {
         let provider = crate::host::test_host().loose_tags(&tags, GameId::Halo3, &definitions);
         let assembly = halo3_level_assembly(&loaded.level, &provider);
         let skya = assembly.atmosphere.as_ref().expect("snowbound has an atmosphere").tag.clone();
-        let skya = provider.read_tag(&skya.group, &skya.path).expect("the sky reads");
+        let skya = provider.read_reference(&skya).expect("the sky reads");
         let effects = skya_weather_effects(&skya.root());
         let mut weathered = 0;
         let mut clear = 0;

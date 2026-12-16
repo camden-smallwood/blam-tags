@@ -448,10 +448,10 @@ pub fn h4_effects_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::tag_files::TagRef;
+    use blam_tags_definitions::runtime::TagReference;
 
     fn flag(path: &str, position: [f32; 3]) -> Halo4AttachedAtFlag {
-        Halo4AttachedAtFlag { bsp: 0, position, facing: [0.0; 3], tag: TagRef { group: "effect".to_owned(), path: path.to_owned() } }
+        Halo4AttachedAtFlag { bsp: 0, position, facing: [0.0; 3], tag: TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: path.to_owned() } }
     }
 
     /// One effect a tag a point: a second of the same tag at the same point
@@ -496,7 +496,7 @@ mod tests {
         let source = blam_tags::tag_file_backends::TagSource::LooseFolder { root: tags, game: Some(GameId::Halo4), definitions_root: definitions.clone() };
         let mut reader = FlagEffectReader::new(&crate::host::test_host(), &source, &definitions, GameId::Halo4);
         let pad = quaternion_to_euler_angles(RealQuaternion { i: 0.0, j: -0.365283, k: 0.0, w: 0.9308965 });
-        let at = |path: &str| Halo4AttachedAtFlag { bsp: 0, position: [83.016685, 93.36719, 5.0813503], facing: [pad.yaw, pad.pitch, pad.roll], tag: TagRef { group: "effect".to_owned(), path: path.to_owned() } };
+        let at = |path: &str| Halo4AttachedAtFlag { bsp: 0, position: [83.016685, 93.36719, 5.0813503], facing: [pad.yaw, pad.pitch, pad.roll], tag: TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: path.to_owned() } };
         let mut beams = reader.set(&at("levels\\firefight\\ff92_valhalla\\fx\\energy\\valhalla_launchpad_energy_rt"), 0).expect("the beams read");
         // The beams' event's four systems, the fill glow's (12 over 18) and
         // the glow disc's (none).
@@ -1357,7 +1357,7 @@ mod tests {
         assert!(read > 0, "no flagged effect read into a set");
         assert!(own > 0, "no Halo 4 own-material system among the flagged effects");
         assert!(live > 0, "nothing in flight at the still's moment");
-        let missing = Halo4AttachedAtFlag { tag: TagRef { group: "effect".to_owned(), path: "fx\\no\\such\\effect".to_owned() }, ..spawned[0].clone() };
+        let missing = Halo4AttachedAtFlag { tag: TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: "fx\\no\\such\\effect".to_owned() }, ..spawned[0].clone() };
         assert!(reader.set(&missing, 0).is_err(), "the control: a missing effect refuses");
     }
 

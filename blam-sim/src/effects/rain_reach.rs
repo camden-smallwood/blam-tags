@@ -76,7 +76,8 @@ use blam_tags::render_model::{IndexFormatPolicy, extract_render_geometry_meshes_
 
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// Drops a side of the drop state texture (`k_rain_depth_texture_size` X
 /// `0x82022A50`, the shaders' `DROP_TEXTURE_SIZE`).
@@ -106,15 +107,15 @@ pub const REBIRTH_CUBE_Z: f32 = 0.8;
 /// A `rain_definition`, the fields the parameters accumulate.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RainDefinition {
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub amount: f32,
-    pub effect: Option<TagRef>,
-    pub screen_effect: Option<TagRef>,
-    pub camera_fx: Option<TagRef>,
+    pub effect: Option<TagReference>,
+    pub screen_effect: Option<TagReference>,
+    pub camera_fx: Option<TagReference>,
     pub alpha_blend: bool,
     pub disable_collision: bool,
-    pub drop_texture: Option<TagRef>,
-    pub splash_texture: Option<TagRef>,
+    pub drop_texture: Option<TagReference>,
+    pub splash_texture: Option<TagReference>,
     pub density: f32,
     pub direction: [f32; 3],
     pub fall_speed: f32,
@@ -138,7 +139,7 @@ pub struct RainDefinition {
     pub ripple_max_size: f32,
     pub ripple_lifetime: f32,
     pub ripple_intensity: f32,
-    pub sheet_texture: Option<TagRef>,
+    pub sheet_texture: Option<TagReference>,
     pub sheet_speed: f32,
     pub sheet_intervals: f32,
     pub sheet_min_distance: f32,
@@ -148,7 +149,7 @@ pub struct RainDefinition {
     pub sheet_depth_fade: f32,
     pub sort_distance: f32,
     pub sort_layer: f32,
-    pub light_volume_texture: Option<TagRef>,
+    pub light_volume_texture: Option<TagReference>,
     pub light_volume_intensity: f32,
     pub light_volume_texture_scale: f32,
     pub particle_intensity: f32,
@@ -182,7 +183,7 @@ fn has_flag(s: &TagStruct<'_>, field: &str, flag: &str) -> bool {
 
 /// `root` (a `rain_definition`'s) as [`RainDefinition`]; a field the tag's
 /// layout lacks reads 0 (the m30 rain has no `min aspect for intensity`).
-pub fn rain_definition_read(tag: TagRef, root: &TagStruct<'_>) -> RainDefinition {
+pub fn rain_definition_read(tag: TagReference, root: &TagStruct<'_>) -> RainDefinition {
     RainDefinition {
         tag,
         amount: real(root, "rain amount"),
@@ -252,16 +253,16 @@ pub struct RainParameters {
     pub amount: f32,
     /// +8: the weight accumulated.
     pub weight: f32,
-    pub effect: Option<TagRef>,
-    pub screen_effect: Option<TagRef>,
-    pub screen_effect_secondary: Option<TagRef>,
+    pub effect: Option<TagReference>,
+    pub screen_effect: Option<TagReference>,
+    pub screen_effect_secondary: Option<TagReference>,
     pub screen_effect_weight: f32,
     pub screen_effect_weight_secondary: f32,
-    pub camera_fx: Option<TagRef>,
+    pub camera_fx: Option<TagReference>,
     pub alpha_blend: bool,
     pub disable_collision: bool,
-    pub drop_texture: Option<TagRef>,
-    pub splash_texture: Option<TagRef>,
+    pub drop_texture: Option<TagReference>,
+    pub splash_texture: Option<TagReference>,
     /// +52: the drop cube's size (after [`rain_sample`], divided by the
     /// amount).
     pub density: f32,
@@ -288,7 +289,7 @@ pub struct RainParameters {
     pub ripple_initial_size: f32,
     pub ripple_lifetime: f32,
     pub ripple_intensity: f32,
-    pub sheet_texture: Option<TagRef>,
+    pub sheet_texture: Option<TagReference>,
     pub sheet_speed: f32,
     pub sheet_intervals: f32,
     pub sheet_min_distance: f32,
@@ -298,7 +299,7 @@ pub struct RainParameters {
     pub sheet_depth_fade: f32,
     pub sort_distance: f32,
     pub sort_layer: f32,
-    pub light_volume_texture: Option<TagRef>,
+    pub light_volume_texture: Option<TagReference>,
     pub light_volume_intensity: f32,
     pub light_volume_texture_scale: f32,
     pub particle_intensity: f32,
@@ -471,7 +472,7 @@ impl RainParameters {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WeatherPaletteEntry {
     pub name: String,
-    pub rain: Option<TagRef>,
+    pub rain: Option<TagReference>,
 }
 
 /// One `weather dumplings` element (`s_scenario_weather_dumpling`: the
@@ -664,7 +665,7 @@ pub struct ReachWeather {
     pub definitions: Vec<Option<RainDefinition>>,
     /// The game globals' `weather globals` `global textures[0]` (the drops'
     /// noise: `initialize_drop_particles` X `0x8278E020`, shader 123).
-    pub noise: Option<TagRef>,
+    pub noise: Option<TagReference>,
 }
 
 impl ReachWeather {
@@ -691,7 +692,7 @@ pub fn reach_weather_load_path(p: &BackendTags, scenario: &str, warnings: &mut V
         .iter()
         .map(|entry| {
             let rain = entry.rain.as_ref()?;
-            match p.read_tag_shared(&rain.group, &rain.path) {
+            match p.read_reference_shared(rain) {
                 Ok(t) => Some(rain_definition_read(rain.clone(), &t.root())),
                 Err(e) => {
                     warnings.push(format!("weather: {}: {e}", rain.path));
@@ -704,7 +705,7 @@ pub fn reach_weather_load_path(p: &BackendTags, scenario: &str, warnings: &mut V
     // globals`.
     let globals = p.read_tag_shared("globals", "globals\\globals").ok().and_then(|t| tag_ref_field(&t.root(), "weather globals"));
     if let Some(globals) = globals {
-        match p.read_tag_shared(&globals.group, &globals.path) {
+        match p.read_reference_shared(&globals) {
             Ok(t) => out.noise = t.root().descend("global textures[0]").and_then(|s| tag_ref_field(&s, "texture")),
             Err(e) => warnings.push(format!("weather: {}: {e}", globals.path)),
         }
@@ -912,10 +913,10 @@ pub fn rain_occluders_load(p: &BackendTags, level: &Level, warnings: &mut Vec<St
 }
 
 /// [`rain_occluders_load`]'s instances from the structure designs `designs`.
-pub fn rain_occluders_of(p: &BackendTags, designs: &[TagRef], warnings: &mut Vec<String>) -> Vec<RainOccluder> {
+pub fn rain_occluders_of(p: &BackendTags, designs: &[TagReference], warnings: &mut Vec<String>) -> Vec<RainOccluder> {
     let mut out = Vec::new();
     for design in designs {
-        let tag = match p.read_tag_shared(&design.group, &design.path) {
+        let tag = match p.read_reference_shared(design) {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!("rain occluders: {}: {e}", design.path));
@@ -1129,7 +1130,7 @@ mod tests {
             let (palette, dumplings) = reach_weather_read(&t.root());
             let definitions = palette
                 .iter()
-                .map(|e| e.rain.as_ref().and_then(|r| p.read_tag_shared(&r.group, &r.path).ok().map(|t| rain_definition_read(r.clone(), &t.root()))))
+                .map(|e| e.rain.as_ref().and_then(|r| p.read_reference_shared(r).ok().map(|t| rain_definition_read(r.clone(), &t.root()))))
                 .collect();
             ReachWeather { palette, dumplings, definitions, noise: None }
         };
@@ -1140,7 +1141,7 @@ mod tests {
         println!("m10: palette {:?}, amount {}", m10.palette.iter().map(|e| &e.name).collect::<Vec<_>>(), off.amount);
         assert!(on.raining() && (on.density - 20.0).abs() < 1e-3 && on.alpha_blend);
         assert!(!off.raining(), "m10 at load: entry 0 is off");
-        let designs = |p: &mut BackendTags, path: &str| -> Vec<TagRef> {
+        let designs = |p: &mut BackendTags, path: &str| -> Vec<TagReference> {
             let t = p.read_tag_shared("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
             let root = t.root();
             root.field("structure designs").and_then(|f| f.as_block()).map(|b| b.iter().filter_map(|e| tag_ref_field(&e, "structure design")).collect()).unwrap_or_default()

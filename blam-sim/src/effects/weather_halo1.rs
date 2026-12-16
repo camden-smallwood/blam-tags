@@ -24,7 +24,7 @@ use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags_definitions::runtime::fold;
 
 use crate::render::render_fog_halo1::halo1_tag_ref_field;
-use crate::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 /// The weather generator: the local seed's LCG (§D.1.3), `real` draws over
 /// 65535, `random_range` in integers, directions as `random_direction3d`.
 use crate::math::random_math::Random;
@@ -39,8 +39,8 @@ pub const MAXIMUM_VISIBLE_POLYHEDRA: usize = 8;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WeatherPaletteEntry {
     pub name: String,
-    pub particle_system: Option<TagRef>,
-    pub wind: Option<TagRef>,
+    pub particle_system: Option<TagReference>,
+    pub wind: Option<TagReference>,
     /// The `wind` tag read (filled by the caller that reads tags).
     pub wind_definition: Option<WeatherWindDefinition>,
     pub wind_direction: [f32; 3],
@@ -165,7 +165,7 @@ pub struct WeatherParticleType {
     /// The same four heights.
     pub fade_height: [f32; 4],
     pub particle_count: (f32, f32),
-    pub physics: Option<TagRef>,
+    pub physics: Option<TagReference>,
     pub acceleration_magnitude: (f32, f32),
     /// `acceleration turning rate` (+212).
     pub acceleration_turning_rate: f32,
@@ -179,7 +179,7 @@ pub struct WeatherParticleType {
     /// `(a, r, g, b)`.
     pub color_lower: [f32; 4],
     pub color_upper: [f32; 4],
-    pub sprite_bitmap: Option<TagRef>,
+    pub sprite_bitmap: Option<TagReference>,
     /// 0 screen facing, 1 parallel to direction, 2 perpendicular.
     pub render_mode: u8,
     /// 0 from velocity, 1 from acceleration.
@@ -205,7 +205,7 @@ impl WeatherParticleType {
 /// A `weather_particle_system` tag.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WeatherSystemDefinition {
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub types: Vec<WeatherParticleType>,
 }
 
@@ -221,7 +221,7 @@ fn argb(s: &TagStruct<'_>, name: &str) -> [f32; 4] {
 }
 
 /// A `weather_particle_system` tag's root.
-pub fn weather_system_read(tag: TagRef, root: &TagStruct<'_>) -> WeatherSystemDefinition {
+pub fn weather_system_read(tag: TagReference, root: &TagStruct<'_>) -> WeatherSystemDefinition {
     let types = root
         .field("particle types")
         .and_then(|f| f.as_block())
@@ -784,7 +784,7 @@ mod tests {
             sequences: vec![(1, false)],
             ..WeatherParticleType::default()
         };
-        WeatherSystemDefinition { tag: TagRef::default(), types: vec![t] }
+        WeatherSystemDefinition { tag: TagReference::default(), types: vec![t] }
     }
 
     #[test]

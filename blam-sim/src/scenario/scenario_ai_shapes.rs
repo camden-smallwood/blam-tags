@@ -318,13 +318,13 @@ pub fn read_ai_shapes_merged(p: &BackendTags, path: &str) -> Result<AiShapes, Sc
             read_root(tag.root(), game, *source, &mut out, &mut r);
         }
         if let Some(pf) = root.field("ai pathfinding data").and_then(|f| f.value()).and_then(tag_ref_of) {
-            match p.read_tag_shared(&pf.group, &pf.path) {
+            match p.read_reference_shared(&pf) {
                 Ok(tag) => {
                     let source = PlacementSource::Merged(merges.sources.len() as u16);
-                    merges.sources.push(MergeSource { group: pf.group.clone(), path: pf.path.clone(), blocks: Vec::new() });
+                    merges.sources.push(MergeSource { group: crate::tag_files::reference_group_name(&pf).to_owned(), path: pf.path.clone(), blocks: Vec::new() });
                     out.hints.extend(read_pathfinding_tag_hints(tag.root(), game, source, &mut r));
                 }
-                Err(e) => merges.missing.push((pf.group, pf.path, e.to_string())),
+                Err(e) => merges.missing.push((crate::tag_files::reference_group_name(&pf).to_owned(), pf.path, e.to_string())),
             }
         }
         out.merges = merges;
@@ -731,7 +731,7 @@ fn text(v: TagFieldData) -> Option<String> {
     }
 }
 
-fn tag_ref_of(v: TagFieldData) -> Option<crate::tag_files::TagRef> {
+fn tag_ref_of(v: TagFieldData) -> Option<blam_tags_definitions::runtime::TagReference> {
     let TagFieldData::TagReference(r) = v else { return None };
     let (group, path) = r.group_tag_and_name?;
     tag_ref(&blam_tags_definitions::runtime::TagReference { group: Some(group), path })

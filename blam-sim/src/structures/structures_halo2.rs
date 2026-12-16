@@ -316,7 +316,7 @@ pub(crate) fn portal_indices(cluster: &TagStruct<'_>) -> Vec<u16> {
 }
 
 /// The lightmap group's records, buckets and probes.
-fn read_lightmap(group: Option<&TagStruct<'_>>, model: &StructureBspModel, available: bool, bitmap_group: Option<crate::tag_files::TagRef>) -> LightmapBsp {
+fn read_lightmap(group: Option<&TagStruct<'_>>, model: &StructureBspModel, available: bool, bitmap_group: Option<blam_tags_definitions::runtime::TagReference>) -> LightmapBsp {
     let render_info = |name: &str| -> Vec<Option<i16>> {
         group
             .and_then(|g| g.field(name).and_then(|f| f.as_block()))

@@ -124,7 +124,7 @@ fn forge_halo_assembles() {
     assert_eq!(distinct.len(), 25);
     // Disagreeing: half a unit off, the checksum names other points.
     if let Some(bitmap) = &bsp0.cubemap_bitmap {
-        let t = kit.read_tag(&bitmap.group, &bitmap.path).expect("cubemap bitmap");
+        let t = kit.read_reference(bitmap).expect("cubemap bitmap");
         let regs: HashSet<(i16, i16)> = t
             .root()
             .field("bitmaps")

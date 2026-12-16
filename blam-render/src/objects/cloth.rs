@@ -330,8 +330,8 @@ impl LevelCloth {
         let mut out = Self::default();
         for cloth in placed {
             let preview = previews
-                .entry(format!("{}.{}", cloth.tag.path, cloth.tag.group))
-                .or_insert_with(|| match load_cloth_preview(host, source, game, &cloth.tag.group, &cloth.tag.path) {
+                .entry(format!("{}.{}", cloth.tag.path, blam_sim::tag_files::reference_group_name(&cloth.tag)))
+                .or_insert_with(|| match load_cloth_preview(host, source, game, blam_sim::tag_files::reference_group_name(&cloth.tag), &cloth.tag.path) {
                     Ok(preview) => Some(Arc::new(preview)),
                     Err(why) => {
                         notes.push(format!("cloth {}: {why}", cloth.tag.path));

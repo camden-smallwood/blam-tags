@@ -39,7 +39,7 @@ fn attachments_agree_with_the_assembly_lights() {
         let attachments = halo1_object_attachments(&level, &kit, &mut warnings);
         assert_eq!(attachments.len(), level.objects.len());
         let lights_of = |i: usize| -> Vec<String> {
-            attachments[i].iter().filter(|a| a.tag.group == "light").map(|a| format!("{}@{}", a.tag.path.to_ascii_lowercase(), a.marker)).collect()
+            attachments[i].iter().filter(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh"))).map(|a| format!("{}@{}", a.tag.path.to_ascii_lowercase(), a.marker)).collect()
         };
         let assembled_of = |i: usize| -> Vec<String> {
             assembly.object_attached_lights[i].iter().map(|a| format!("{}@{}", assembly.lights[a.light].tag.path.to_ascii_lowercase(), a.marker)).collect()
@@ -48,7 +48,7 @@ fn attachments_agree_with_the_assembly_lights() {
         let lit = (0..level.objects.len()).filter(|&i| !lights_of(i).is_empty()).count();
         let mut groups: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         for a in attachments.iter().flatten() {
-            *groups.entry(a.tag.group.clone()).or_default() += 1;
+            *groups.entry(blam_sim::tag_files::reference_group_name(&a.tag).to_owned()).or_default() += 1;
         }
         eprintln!("{path}: {} objects, {total} attachments {groups:?}, {lit} objects with lights, warnings {}", level.objects.len(), warnings.len());
         for i in 0..level.objects.len() {

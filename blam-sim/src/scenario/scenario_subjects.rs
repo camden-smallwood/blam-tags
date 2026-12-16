@@ -44,7 +44,7 @@ use crate::scenario::scenario::{MergeLog, MergeSource, Placement, PlacementSourc
 use crate::scenario::scenario_constants::BspIndex;
 use blam_tags::game::GameFamily;
 use crate::scenario::scenario_resources::{RESOURCE_TYPES, load_resources, resource_references};
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
 
 // ---------------------------------------------------------------------------
 // The table
@@ -940,7 +940,7 @@ pub struct SubjectElement {
     /// An index into its own tag's palette.
     pub palette_index: Option<u16>,
     /// The tag that palette entry names.
-    pub definition: Option<TagRef>,
+    pub definition: Option<TagReference>,
     /// Optional fields the tag's own (older) layout lacks, read as their
     /// defaults (`type`: a box volume; `z sink`: 0; `sector points`: none;
     /// a name: none). Empty in a current layout.
@@ -1078,7 +1078,7 @@ struct ExtraResource {
 fn load_extra_resources(p: &BackendTags, root: TagStruct<'_>, game: GameId, merges: &mut MergeLog) -> Vec<ExtraResource> {
     let mut out = Vec::new();
     for (r, per_bsp) in resource_references(root, game) {
-        let Some(kind) = RESOURCE_TYPES.iter().find(|k| k.group == r.group) else { continue };
+        let Some(kind) = RESOURCE_TYPES.iter().find(|k| k.group == crate::tag_files::reference_group_name(&r)) else { continue };
         if !kind.categories.is_empty() || !rows_for(game).any(|row| row.resource.is_some_and(|x| x.group == kind.group)) {
             continue;
         }
@@ -1088,7 +1088,7 @@ fn load_extra_resources(p: &BackendTags, root: TagStruct<'_>, game: GameId, merg
                 merges.sources.push(MergeSource { group: kind.group.to_owned(), path: r.path, blocks: Vec::new() });
                 out.push(ExtraResource { group: kind.group, per_bsp, tag, source });
             }
-            Err(e) => merges.missing.push((r.group, r.path, e.to_string())),
+            Err(e) => merges.missing.push((crate::tag_files::reference_group_name(&r).to_owned(), r.path, e.to_string())),
         }
     }
     out
@@ -1177,7 +1177,7 @@ fn read_row(
         absent_in_layout.push(AbsentInLayout { id: row.id, source: layer.source, path: first.to_owned() });
         return;
     };
-    let palette: Vec<Option<TagRef>> = match (row.palette, palette_block) {
+    let palette: Vec<Option<TagReference>> = match (row.palette, palette_block) {
         (Some(p), Some(at)) if !block.is_empty() => match layer.root.field_path(at).and_then(|f| f.as_block()) {
             Some(entries) => entries.iter().map(|e| e.field_path(p.reference).and_then(|f| f.value()).and_then(tag_ref_of)).collect(),
             None => {
@@ -1258,7 +1258,7 @@ fn read_element(
     index: ElementIndex,
     source: PlacementSource,
     names: &[String],
-    palette: &[Option<TagRef>],
+    palette: &[Option<TagReference>],
     misses: &mut Vec<String>,
 ) -> SubjectElement {
     let point_at = |path: &str, misses: &mut Vec<String>| value(e, path, misses).as_ref().and_then(point).unwrap_or_default();
@@ -1458,7 +1458,7 @@ fn text(v: TagFieldData) -> Option<String> {
     }
 }
 
-fn tag_ref_of(v: TagFieldData) -> Option<TagRef> {
+fn tag_ref_of(v: TagFieldData) -> Option<TagReference> {
     let TagFieldData::TagReference(r) = v else { return None };
     let (group, path) = r.group_tag_and_name?;
     tag_ref(&TagReference { group: Some(group), path })

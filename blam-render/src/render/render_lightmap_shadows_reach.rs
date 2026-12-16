@@ -509,7 +509,7 @@ pub fn reach_shadow_objects(objects: &Halo3LevelObjects, assembly: &ReachLevelAs
         let model = match (casts, o.definition) {
             (true, Some(d)) => *models.entry(d).or_insert_with(|| {
                 let tag = &objects.definitions[d as usize].tag;
-                let read = model_shadow(p, &tag.group, &tag.path);
+                let read = model_shadow(p, blam_sim::tag_files::reference_group_name(tag), &tag.path);
                 if read.is_none() {
                     notes.push(format!("shadows: {}: no model shadow fields", tag.path));
                 }

@@ -566,7 +566,7 @@ impl ClusterPaletteTable {
                 for b in &level.bsps {
                     let reference = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref());
                     let read = match (provider, reference) {
-                        (Some(p), Some(r)) => match p.read_tag(&r.group, &r.path) {
+                        (Some(p), Some(r)) => match p.read_reference(r) {
                             Ok(tag) => Some(read_sbsp_palettes(game, tag.root())),
                             Err(error) => {
                                 table.notes.push(format!("BSP {}: {} would not read: {error}", b.index, r.path));
@@ -604,7 +604,7 @@ impl ClusterPaletteTable {
                     let (stale, clusters) = cluster_data_rows(data, b);
                     table.bsps.push(BspPaletteRows { bsp: b.index, stale, clusters });
                 }
-                let file = |r: &crate::tag_files::TagRef| r.path.rsplit('\\').next().unwrap_or(&r.path).to_owned();
+                let file = |r: &blam_tags_definitions::runtime::TagReference| r.path.rsplit('\\').next().unwrap_or(&r.path).to_owned();
                 table.names[ClusterPaletteKind::Weather.slot()] = level.scenario.weather_palette.iter().map(file).collect();
                 table.names[ClusterPaletteKind::Atmosphere.slot()] = level.scenario.atmosphere_palette.iter().map(file).collect();
                 table.names[ClusterPaletteKind::CameraFx.slot()] = level.scenario.camera_fx_palette.iter().map(file).collect();

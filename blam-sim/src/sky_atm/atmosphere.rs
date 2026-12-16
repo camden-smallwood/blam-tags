@@ -595,20 +595,19 @@ use crate::objects::object_placement::ObjectType;
 #[cfg(any(test, feature = "test-support"))]
 use crate::scenario::scenario_constants::BspMask;
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 use crate::tag_files::BackendTags;
 use blam_tags::TagStruct;
 #[cfg(any(test, feature = "test-support"))]
 use blam_tags::math::RealEulerAngles3d;
 
-/// A tag reference field as a [`TagRef`] (the group's name from its tag).
-fn tag_ref(s: &TagStruct<'_>, name: &str) -> Option<TagRef> {
+/// A tag reference field as a [`TagReference`] (the group's name from its tag).
+fn tag_ref(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
     let (group, path) = s.read_tag_ref_with_group(name)?;
     if path.is_empty() {
         return None;
     }
-    let group = blam_tags::paths::group_tag_to_extension(group).unwrap_or_default();
-    Some(TagRef { group: group.to_owned(), path })
+    Some(TagReference { group: Some(group), path })
 }
 
 // ---------------------------------------------------------------- effect scenery
@@ -627,12 +626,12 @@ pub enum AttachmentKind {
 #[cfg(any(test, feature = "test-support"))]
 impl AttachmentKind {
     #[cfg(any(test, feature = "test-support"))]
-    fn of(group: &str) -> Self {
-        match group {
-            "effect" => Self::Effect,
-            "light" => Self::Light,
-            "lens_flare" => Self::LensFlare,
-            "sound_looping" => Self::LoopingSound,
+    fn of(group: Option<u32>) -> Self {
+        match &group.map(u32::to_be_bytes).unwrap_or_default() {
+            b"effe" => Self::Effect,
+            b"ligh" => Self::Light,
+            b"lens" => Self::LensFlare,
+            b"lsnd" => Self::LoopingSound,
             _ => Self::Other,
         }
     }
@@ -645,7 +644,7 @@ pub struct SceneryAttachment {
     /// The object's index in `Level::objects`.
     pub object: u32,
     pub kind: AttachmentKind,
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// The marker it is attached at (empty: the object's origin).
     pub marker: String,
     /// The object's placement.
@@ -673,7 +672,7 @@ impl EffectScenery {
 
 /// An object definition's `attachments[]`: kind, tag and marker.
 #[cfg(any(test, feature = "test-support"))]
-pub fn object_attachments(root: &TagStruct<'_>) -> Vec<(AttachmentKind, TagRef, String)> {
+pub fn object_attachments(root: &TagStruct<'_>) -> Vec<(AttachmentKind, TagReference, String)> {
     let Some(block) = root.field("attachments").and_then(|f| f.as_block()) else {
         return Vec::new();
     };
@@ -682,7 +681,7 @@ pub fn object_attachments(root: &TagStruct<'_>) -> Vec<(AttachmentKind, TagRef, 
         .filter_map(|a| {
             let tag = tag_ref(&a, "type")?;
             let marker = a.read_string_id("marker").unwrap_or_default();
-            Some((AttachmentKind::of(&tag.group), tag, marker))
+            Some((AttachmentKind::of(tag.group), tag, marker))
         })
         .collect()
 }
@@ -692,7 +691,7 @@ pub fn object_attachments(root: &TagStruct<'_>) -> Vec<(AttachmentKind, TagRef, 
 #[cfg(any(test, feature = "test-support"))]
 pub fn effect_scenery(level: &Level, p: &BackendTags) -> EffectScenery {
     let mut out = EffectScenery::default();
-    let mut definitions: HashMap<String, Vec<(AttachmentKind, TagRef, String)>> = HashMap::new();
+    let mut definitions: HashMap<String, Vec<(AttachmentKind, TagReference, String)>> = HashMap::new();
     for (index, object) in level.objects.iter().enumerate() {
         let Some(placement) = level.scenario.placements.get(object.placement as usize) else { continue };
         if placement.kind != ObjectType::EffectScenery {
@@ -701,7 +700,7 @@ pub fn effect_scenery(level: &Level, p: &BackendTags) -> EffectScenery {
         let Some(definition) = &placement.definition else { continue };
         let key = definition.path.to_ascii_lowercase();
         if !definitions.contains_key(&key) {
-            let attachments = match p.read_tag(&definition.group, &definition.path) {
+            let attachments = match p.read_reference(definition) {
                 // The block is the object struct's (`scenery → object`), not the root's.
                 Ok(tag) => crate::geometry::geometry_sampling::object_struct(tag.root(), 0).map(|object| object_attachments(&object)).unwrap_or_default(),
                 Err(error) => {
@@ -729,7 +728,7 @@ pub fn effect_scenery(level: &Level, p: &BackendTags) -> EffectScenery {
 // ---------------------------------------------------------------- weather
 
 /// Each `atmosphere settings` element's `Weather effect`, by setting index.
-pub fn skya_weather_effects(skya: &TagStruct<'_>) -> Vec<Option<TagRef>> {
+pub fn skya_weather_effects(skya: &TagStruct<'_>) -> Vec<Option<TagReference>> {
     skya.field("atmosphere settings")
         .and_then(|f| f.as_block())
         .map(|b| b.iter().map(|s| tag_ref(&s, "Weather effect")).collect())
@@ -740,14 +739,14 @@ pub fn skya_weather_effects(skya: &TagStruct<'_>) -> Vec<Option<TagRef>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WeatherEffect {
     pub setting: u16,
-    pub effect: TagRef,
+    pub effect: TagReference,
 }
 
 /// The weather `change_pvs` creates: for the active clusters' settings
 /// (`active`, each cluster's setting where it has one, E-H's
 /// `atmosphere_settings`), one effect per distinct setting that has one, in
 /// the order first met.
-pub fn weather_effects(effects: &[Option<TagRef>], active: impl IntoIterator<Item = Option<u16>>) -> Vec<WeatherEffect> {
+pub fn weather_effects(effects: &[Option<TagReference>], active: impl IntoIterator<Item = Option<u16>>) -> Vec<WeatherEffect> {
     let mut out: Vec<WeatherEffect> = Vec::new();
     for setting in active.into_iter().flatten() {
         if out.iter().any(|w| w.setting == setting) {
@@ -784,7 +783,7 @@ pub struct Flock {
     pub one_creature_per_source: bool,
     pub sources: Vec<FlockSource>,
     /// `creature palette[boid creature]`.
-    pub creature: Option<TagRef>,
+    pub creature: Option<TagReference>,
     pub boid_count: (i16, i16),
     pub scale: (f32, f32),
 }
@@ -792,7 +791,7 @@ pub struct Flock {
 /// The scenario's flocks.
 #[cfg(any(test, feature = "test-support"))]
 pub fn flocks_read(scenario: &TagStruct<'_>) -> Vec<Flock> {
-    let creatures: Vec<Option<TagRef>> = scenario
+    let creatures: Vec<Option<TagReference>> = scenario
         .field("creature palette")
         .and_then(|f| f.as_block())
         .map(|b| b.iter().map(|e| tag_ref(&e, "name")).collect())
@@ -847,7 +846,7 @@ pub fn flocks_read(scenario: &TagStruct<'_>) -> Vec<Flock> {
 pub struct BoidSpawn {
     /// Its flock's index in the scenario's `flocks`.
     pub flock: usize,
-    pub creature: TagRef,
+    pub creature: TagReference,
     pub position: [f32; 3],
     /// Radians.
     pub yaw: f32,
@@ -1202,8 +1201,8 @@ mod tests_weather {
 
     use super::*;
 
-    fn tag(path: &str) -> TagRef {
-        TagRef { group: "effect".into(), path: path.into() }
+    fn tag(path: &str) -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: path.into() }
     }
 
     #[test]
@@ -1220,7 +1219,7 @@ mod tests_weather {
             name: "gulls".into(),
             bsp: Some(bsp),
             sources,
-            creature: Some(TagRef { group: "creature".into(), path: "objects\\creatures\\gull".into() }),
+            creature: Some(TagReference { group: Some(u32::from_be_bytes(*b"crea")), path: "objects\\creatures\\gull".into() }),
             boid_count: (4, 20),
             scale: (0.8, 1.2),
             ..Flock::default()
@@ -1275,13 +1274,13 @@ use crate::scenario::scenario_level_assembly::Halo3LevelAssembly;
 /// the assembly's BSPs and a cluster index), where `setting` gives a
 /// cluster's atmosphere setting index: one effect per distinct setting that
 /// has one, in the order first met.
-pub fn weather_for_clusters(setting: impl Fn(usize, u16) -> Option<u16>, effects: &[Option<TagRef>], active: &[(usize, u16)]) -> Vec<WeatherEffect> {
+pub fn weather_for_clusters(setting: impl Fn(usize, u16) -> Option<u16>, effects: &[Option<TagReference>], active: &[(usize, u16)]) -> Vec<WeatherEffect> {
     weather_effects(effects, active.iter().map(|&(bsp, cluster)| setting(bsp, cluster)))
 }
 
 /// [`weather_for_clusters`] over a Halo 3 or ODST assembly's per-cluster
 /// settings (E-H's `atmosphere_settings`).
-pub fn halo3_weather(assembly: &Halo3LevelAssembly, effects: &[Option<TagRef>], active: &[(usize, u16)]) -> Vec<WeatherEffect> {
+pub fn halo3_weather(assembly: &Halo3LevelAssembly, effects: &[Option<TagReference>], active: &[(usize, u16)]) -> Vec<WeatherEffect> {
     let setting = |bsp: usize, cluster: u16| assembly.bsps.get(bsp).and_then(|b| b.atmosphere_settings.get(usize::from(cluster)).copied().flatten());
     weather_for_clusters(setting, effects, active)
 }
@@ -1290,8 +1289,8 @@ pub fn halo3_weather(assembly: &Halo3LevelAssembly, effects: &[Option<TagRef>], 
 mod weather_tests {
     use super::*;
 
-    fn tag(path: &str) -> TagRef {
-        TagRef { group: "effect".into(), path: path.into() }
+    fn tag(path: &str) -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: path.into() }
     }
 
     /// Weather starts for the clusters the PVS holds whose setting has an

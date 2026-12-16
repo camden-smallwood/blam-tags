@@ -116,7 +116,7 @@ pub fn level_machines(level: &Level, p: &BackendTags) -> (Vec<LevelMachine>, Vec
     let family = m.family;
     // Halo 3 and ODST match by id: the tag's type is not read.
     let reads_type = matches!(family, GameFamily::Halo2 | GameFamily::Reach | GameFamily::Halo4);
-    let mut doors: HashMap<(String, String), bool> = HashMap::new();
+    let mut doors: HashMap<(Option<u32>, String), bool> = HashMap::new();
     let mut warnings = Vec::new();
     let mut machines = Vec::new();
     for (created_index, created) in level.objects.iter().enumerate() {
@@ -125,7 +125,7 @@ pub fn level_machines(level: &Level, p: &BackendTags) -> (Vec<LevelMachine>, Vec
             continue;
         }
         let door = match (&placement.definition, reads_type) {
-            (Some(def), true) => *doors.entry((def.group.clone(), def.path.to_ascii_lowercase())).or_insert_with(|| match p.read_tag_shared(&def.group, &def.path) {
+            (Some(def), true) => *doors.entry((def.group, def.path.to_ascii_lowercase())).or_insert_with(|| match p.read_reference_shared(def) {
                 Ok(tag) => machine_definition_blocks_portals(tag.root(), family),
                 Err(e) => {
                     warnings.push(format!("machine {}: {e:?}", def.path));

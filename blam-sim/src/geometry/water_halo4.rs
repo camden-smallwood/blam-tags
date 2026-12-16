@@ -49,7 +49,8 @@ use crate::geometry::geometry_definitions::{GeometrySource, MeshOwner};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// Floats of one `s_water_in_triangle` (192 bytes).
 pub const WATER_TRIANGLE_FLOATS: usize = 48;
@@ -248,8 +249,8 @@ pub fn halo4_water_parts_read(root: TagStruct<'_>, geometry: &str, mesh_owner_cl
 
 /// `GetMaterialIsWater` (M `sub_1408AAEE0`) for the `material` at `path`:
 /// its `material shader`'s flags hold `is_water`.
-pub fn halo4_material_is_water(p: &BackendTags, material: &TagRef, warnings: &mut Vec<String>) -> bool {
-    let shader = match p.read_tag_shared(&material.group, &material.path) {
+pub fn halo4_material_is_water(p: &BackendTags, material: &TagReference, warnings: &mut Vec<String>) -> bool {
+    let shader = match p.read_reference_shared(material) {
         Ok(t) => tag_ref_field(&t.root(), "material shader"),
         Err(e) => {
             warnings.push(format!("water material {}: {e}", material.path));
@@ -257,7 +258,7 @@ pub fn halo4_material_is_water(p: &BackendTags, material: &TagRef, warnings: &mu
         }
     };
     let Some(shader) = shader else { return false };
-    match p.read_tag_shared(&shader.group, &shader.path) {
+    match p.read_reference_shared(&shader) {
         Ok(t) => has_flag(&t.root(), "flags", "is_water"),
         Err(e) => {
             warnings.push(format!("material shader {}: {e}", shader.path));
@@ -267,9 +268,9 @@ pub fn halo4_material_is_water(p: &BackendTags, material: &TagRef, warnings: &mu
 }
 
 /// The `Lbsp` reference of scenario BSP `bsp` from the scenario's `sLdT`.
-fn lightmap_bsp_ref(p: &BackendTags, level: &Level, bsp: BspIndex, warnings: &mut Vec<String>) -> Option<TagRef> {
+fn lightmap_bsp_ref(p: &BackendTags, level: &Level, bsp: BspIndex, warnings: &mut Vec<String>) -> Option<TagReference> {
     let sldt = level.scenario.lightmap.as_ref()?;
-    match p.read_tag_shared(&sldt.group, &sldt.path) {
+    match p.read_reference_shared(sldt) {
         Ok(t) => {
             let root = t.root();
             let refs = root.field("lightmap BSP references").and_then(|f| f.as_block())?;
@@ -288,7 +289,7 @@ fn lightmap_bsp_ref(p: &BackendTags, level: &Level, bsp: BspIndex, warnings: &mu
 pub struct Halo4BspWater {
     pub bsp: BspIndex,
     /// The tag the parts were read from.
-    pub tag: Option<TagRef>,
+    pub tag: Option<TagReference>,
     pub parts: Vec<Halo4WaterPart>,
     /// Parts the build holds that the renderer skips: no owning cluster, or
     /// a material that is not water.
@@ -313,7 +314,7 @@ pub fn halo4_water_load(p: &BackendTags, level: &Level, warnings: &mut Vec<Strin
             warnings.push(format!("BSP {}: water parts but no geometry tag to read them from", b.index));
             continue;
         };
-        let tag = match p.read_tag_shared(&r.group, &r.path) {
+        let tag = match p.read_reference_shared(&r) {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!("water {}: {e}", r.path));

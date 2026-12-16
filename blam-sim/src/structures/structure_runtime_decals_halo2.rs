@@ -52,7 +52,8 @@ use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
 use blam_tags::math::real_math::minus as sub;
@@ -62,7 +63,7 @@ use blam_tags::math::real_math::unit_above_or_unchanged;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Halo2RuntimeDecal {
     pub scenario_decal: u32,
-    pub definition: TagRef,
+    pub definition: TagReference,
     /// 0.1 wu back along the direction.
     pub position: RealPoint3d,
     pub direction: [f32; 3],
@@ -96,20 +97,20 @@ pub fn structure_bsp_build_runtime_decals_halo2(level: &Level, bsp: BspIndex) ->
 /// A `decal` tag as the build reads it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo2DecalDefinition {
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// `type`: 0 scratch, 1 splatter, 2 burn, 3 painted sign.
     pub kind: u8,
     /// `layer` 0–6 (lit alpha-blend prelight … error).
     pub layer: u8,
     pub max_overlapping: i16,
-    pub next: Option<TagRef>,
+    pub next: Option<TagReference>,
     /// `radius`, 0 → 0.125.
     pub radius: (f32, f32),
     pub radius_overlap_rejection: f32,
     pub color: ([f32; 3], [f32; 3]),
     pub no_random_rotation: bool,
     pub preserve_aspect: bool,
-    pub bitmap: Option<TagRef>,
+    pub bitmap: Option<TagReference>,
     /// The bitmap's first image's height over width (1 when unread).
     pub aspect: f32,
     /// `lifetime` (seconds): its upper bound is how long the decal counts
@@ -121,7 +122,7 @@ pub struct Halo2DecalDefinition {
 }
 
 impl Halo2DecalDefinition {
-    pub fn read(r: &TagRef, tag: &TagFile, bitmap: Option<&TagFile>) -> Self {
+    pub fn read(r: &TagReference, tag: &TagFile, bitmap: Option<&TagFile>) -> Self {
         let root = tag.root();
         let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
         let b = root.read_real_bounds("radius");
@@ -164,21 +165,21 @@ impl Halo2DecalDefinition {
 /// Every decal tag the scenario's decals (and their chains) use, read once.
 pub fn halo2_decal_definitions_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo2DecalDefinition> {
     let mut out: HashMap<String, Halo2DecalDefinition> = HashMap::new();
-    let heads: Vec<TagRef> = level.scenario.decals.iter().filter_map(|d| d.definition.clone()).collect();
+    let heads: Vec<TagReference> = level.scenario.decals.iter().filter_map(|d| d.definition.clone()).collect();
     halo2_decal_definitions_add(p, &mut out, heads, warnings);
     out
 }
 
 /// `heads` and their chains added to `out`, each tag read once (an
 /// effect's `decal` parts name theirs).
-pub fn halo2_decal_definitions_add(p: &BackendTags, out: &mut HashMap<String, Halo2DecalDefinition>, heads: impl IntoIterator<Item = TagRef>, warnings: &mut Vec<String>) {
-    let mut todo: Vec<TagRef> = heads.into_iter().collect();
+pub fn halo2_decal_definitions_add(p: &BackendTags, out: &mut HashMap<String, Halo2DecalDefinition>, heads: impl IntoIterator<Item = TagReference>, warnings: &mut Vec<String>) {
+    let mut todo: Vec<TagReference> = heads.into_iter().collect();
     while let Some(r) = todo.pop() {
         let key = r.path.to_ascii_lowercase();
         if out.contains_key(&key) {
             continue;
         }
-        let tag = match p.read_tag_shared(&r.group, &r.path) {
+        let tag = match p.read_reference_shared(&r) {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!("decal {}: {e}", r.path));
@@ -186,7 +187,7 @@ pub fn halo2_decal_definitions_add(p: &BackendTags, out: &mut HashMap<String, Ha
                 continue;
             }
         };
-        let bitmap = tag_ref_field(&tag.root(), "bitmap").and_then(|b| p.read_tag_shared(&b.group, &b.path).ok());
+        let bitmap = tag_ref_field(&tag.root(), "bitmap").and_then(|b| p.read_reference_shared(&b).ok());
         let def = Halo2DecalDefinition::read(&r, &tag, bitmap.as_deref());
         if let Some(n) = &def.next {
             todo.push(n.clone());
@@ -229,7 +230,7 @@ pub struct Halo2DecalVertex {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo2DecalMesh {
     pub scenario_decal: u32,
-    pub definition: TagRef,
+    pub definition: TagReference,
     pub layer: u8,
     pub color: [f32; 3],
     pub bsp: BspIndex,
@@ -380,7 +381,7 @@ struct DecalSurface<'a> {
 
 /// What one chain is built from beside its surface.
 struct DecalChain<'a> {
-    head: &'a TagRef,
+    head: &'a TagReference,
     /// The cast's direction in the world, for the aligned rotation.
     direction: [f32; 3],
     /// The decal radius's factor (`decal_new`'s `a4`, 0 → 1).
@@ -552,7 +553,7 @@ pub fn halo2_runtime_decals(level: &Level, definitions: &HashMap<String, Halo2De
 /// MCC tool `0x7CEB90` → `decal_new` `0x7D54C0`, not deterministic).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Halo2EffectDecalRequest {
-    pub definition: TagRef,
+    pub definition: TagReference,
     /// The part's location in the world.
     pub origin: [f32; 3],
     /// The part's velocity (`sub_7D19E0`): the cast's direction and reach.
@@ -725,7 +726,7 @@ pub fn place_effect_decals(level: &Level, definitions: &HashMap<String, Halo2Dec
         let forward = blam_tags::math::real_math::unit_or_unchanged(blam_tags::math::matrix_math::transform_vector(transform, forward));
         let Some(roll) = part.roll(pass, *scale, forward) else { continue };
         let request = Halo2EffectDecalRequest {
-            definition: TagRef { group: "decal".to_owned(), path: part.decal.clone() },
+            definition: TagReference { group: Some(u32::from_be_bytes(*b"deca")), path: part.decal.clone() },
             origin,
             velocity: roll.velocity,
             radius_modifier: roll.radius_modifier,

@@ -20,7 +20,8 @@ use blam_sim::objects::object_change_colors::{
 };
 use blam_tags::math::color_math::{RgbInterpolation, hsv_to_rgb_halo2, rgb_colors_interpolate_halo2, rgb_to_hsv};
 use blam_sim::objects::object_definitions::InitialPermutation;
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::game::GameId;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
@@ -129,7 +130,7 @@ fn kit_elite_change_colors() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
     let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
     let mut warnings = Vec::new();
-    let elite = TagRef { group: "biped".to_owned(), path: "objects\\characters\\elite\\elite".to_owned() };
+    let elite = TagReference { group: Some(u32::from_be_bytes(*b"bipd")), path: "objects\\characters\\elite\\elite".to_owned() };
     let colors = halo2_change_colors_load(&kit, &elite, &mut warnings).expect("the elite");
     eprintln!("elite: {} change colours, variants {:?}, default {:?}, warnings {warnings:?}", colors.colors.len(), colors.model_variants, colors.default_variant);
     assert_eq!(colors.colors.len(), 4);
@@ -149,5 +150,5 @@ fn kit_elite_change_colors() {
     let other = choose_change_colors(&colors, [10.0, 20.0, 3.0], None, 0, &none);
     assert_eq!(other[0], [1.0; 3]);
     // The kit's tag: missing is an error.
-    assert!(halo2_change_colors_load(&kit, &TagRef { group: "biped".to_owned(), path: "objects\\characters\\elite\\no_such".to_owned() }, &mut warnings).is_none());
+    assert!(halo2_change_colors_load(&kit, &TagReference { group: Some(u32::from_be_bytes(*b"bipd")), path: "objects\\characters\\elite\\no_such".to_owned() }, &mut warnings).is_none());
 }

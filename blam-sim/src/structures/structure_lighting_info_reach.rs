@@ -33,7 +33,8 @@ use blam_tags_definitions::runtime::fold;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// `structure_lighting_generic_light_type_enum`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -117,10 +118,10 @@ pub struct GenericLightInstance {
     pub light_volume_intensity_scalar: f32,
     pub fade_out_distance: f32,
     pub fade_start_distance: f32,
-    pub user_control: Option<TagRef>,
-    pub shader_reference: Option<TagRef>,
-    pub gel_reference: Option<TagRef>,
-    pub lens_flare_reference: Option<TagRef>,
+    pub user_control: Option<TagReference>,
+    pub shader_reference: Option<TagReference>,
+    pub gel_reference: Option<TagReference>,
+    pub lens_flare_reference: Option<TagReference>,
 }
 
 /// A BSP's `stli` after the postprocess.
@@ -407,9 +408,9 @@ pub struct MaxLight {
     pub color: RealRgbColor,
     pub light_type: GenericLightType,
     /// The `user control` light tag `light_new_unattached` receives.
-    pub user_control: Option<TagRef>,
+    pub user_control: Option<TagReference>,
     /// `lens flare reference`: shown whatever the kind (X `0x82B7AED0`).
-    pub lens_flare: Option<TagRef>,
+    pub lens_flare: Option<TagReference>,
     /// Where the flare is created: the origin, moved along `forward` by the
     /// near attenuation minimum for a spot.
     pub lens_flare_position: RealPoint3d,
@@ -509,7 +510,7 @@ pub fn reach_lighting_info_load(p: &BackendTags, level: &Level, warnings: &mut V
     let mut out = Vec::new();
     for b in &level.bsps {
         let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.lighting_info.as_ref()) else { continue };
-        match p.read_tag_shared(&r.group, &r.path) {
+        match p.read_reference_shared(r) {
             Ok(t) => out.push((b.index, structure_lighting_info_read(t.root(), false))),
             Err(e) => warnings.push(format!("structure lighting info {}: {e}", r.path)),
         }
@@ -619,7 +620,7 @@ mod tests {
 
     #[test]
     fn only_lights_rain_and_flares_are_created() {
-        let flare = TagRef { group: "lens_flare".into(), path: "fx\\flare".into() };
+        let flare = TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: "fx\\flare".into() };
         let mut info = StructureLightingInfo {
             definitions: vec![GenericLightDefinition { light_type: GenericLightType::Spot, color: RealRgbColor { red: 1.0, green: 0.5, blue: 0.0 }, intensity: 2.0, near_attenuation_bounds: RealBounds { lower: 3.0, upper: 4.0 }, ..GenericLightDefinition::default() }],
             instances: vec![

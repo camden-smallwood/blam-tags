@@ -256,7 +256,7 @@ fn halo4_structure_meta_merges_objects_markers_and_cones() {
     let (mut objects, mut markers, mut cones) = (0usize, 0usize, 0usize);
     for b in &m.bsps {
         let Some(r) = &b.structure_metadata else { continue };
-        let Ok(t) = k.read_tag(&r.group, &r.path) else { continue };
+        let Ok(t) = k.read_reference(r) else { continue };
         let len = |n: &str| t.root().field_path(n).and_then(|f| f.as_block()).map_or(0, |x| x.len());
         objects += len("Objects");
         markers += len("Effects markers");

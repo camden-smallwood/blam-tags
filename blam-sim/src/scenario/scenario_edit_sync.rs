@@ -16,7 +16,8 @@ use blam_tags::game::GameFamily;
 use crate::scenario::scenario_subjects::SubjectRef;
 use crate::scenario::scenario_zone_sets::{ZoneSetMode, scenario_postprocess_zone_sets};
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// How a changed placement is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,7 +275,7 @@ fn cluster_skies_of(level: &Level) -> Vec<(BspIndex, Vec<Option<i16>>)> {
 /// read are carried over by definition (a type no loaded placement uses has
 /// none: the point test).
 pub fn creation_change(level: &Level, document: &ScenarioModel, creation: &CreationOptions) -> Result<(Vec<CreatedObject>, Vec<u32>), String> {
-    let bounds: HashMap<&TagRef, (blam_tags::math::RealPoint3d, f32)> =
+    let bounds: HashMap<&TagReference, (blam_tags::math::RealPoint3d, f32)> =
         level.scenario.placements.iter().filter_map(|p| Some((p.definition.as_ref()?, p.bounds?))).collect();
     let mut model = document.clone();
     for p in &mut model.placements {
@@ -306,7 +307,7 @@ mod tests {
     fn placement() -> Placement {
         Placement {
             kind: ObjectType::Scenery,
-            definition: Some(TagRef { group: "scenery".to_owned(), path: "a".to_owned() }),
+            definition: Some(TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "a".to_owned() }),
             name: Some(3),
             position: RealPoint3d { x: 1.0, y: 2.0, z: 3.0 },
             rotation: Default::default(),

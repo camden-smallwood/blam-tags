@@ -124,8 +124,8 @@ pub fn append_sky_objects(
             warnings.push(format!("sky {k}: sky objects need to be scenery objects (no reference)"));
             continue;
         };
-        if reference.group != "scenery" {
-            warnings.push(format!("sky {k}: sky objects need to be scenery objects ({}.{})", reference.path, reference.group));
+        if reference.group != Some(u32::from_be_bytes(*b"scen")) {
+            warnings.push(format!("sky {k}: sky objects need to be scenery objects ({}.{})", reference.path, blam_sim::tag_files::reference_group_name(reference)));
             continue;
         }
         let Some((mut definition, model)) = halo3_object_definition(p, reference, warnings) else {

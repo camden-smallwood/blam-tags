@@ -144,7 +144,8 @@ fn cubemaps_match_bitmaps(name: &str, kit: &mut BackendTags, level: &Level, a: &
     let mut checked = 0;
     for (i, b) in a.bsps.iter().enumerate() {
         let Some(r) = &b.cubemap_bitmap else { continue };
-        let Some(images) = block_len(kit, &r.group, &r.path, "bitmaps") else { continue };
+        let group = kit.group_name(r).to_owned();
+        let Some(images) = block_len(kit, &group, &r.path, "bitmaps") else { continue };
         let lists = b.cubemaps.as_ref().unwrap_or_else(|| panic!("{name} bsp {}: the scenario has cubemaps", b.index));
         eprintln!("{name} bsp {}: {} cubemaps assigned, bitmap {} has {images} images", b.index, lists.assigned_count(), r.path);
         assert_eq!(lists.assigned_count(), images, "{name} bsp {}", b.index);
@@ -221,7 +222,7 @@ fn voi_intro_assembles() {
 
     // The β vectors: baked where the loose tag holds zero.
     let atm = a.atmosphere.as_ref().unwrap();
-    let raw = kit.read_tag(&atm.tag.group, &atm.tag.path).unwrap();
+    let raw = kit.read_reference(&atm.tag).unwrap();
     let (raw, _) = SkyAtmParameters::decode_root(raw.root(), GameId::Halo3);
     for (i, (s, r)) in atm.parameters.atmosphere_settings.iter().zip(&raw.atmosphere_settings).enumerate() {
         let m = s.beta_m.unwrap();

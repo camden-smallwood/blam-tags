@@ -779,7 +779,7 @@ pub fn instance_group_trees_load(p: &BackendTags, level: &Level) -> Vec<(BspInde
     let mut out = Vec::new();
     for bsp in &level.bsps {
         let Some(sbsp_ref) = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|b| b.structure.clone()) else { continue };
-        let Ok(sbsp) = p.read_tag_shared(&sbsp_ref.group, &sbsp_ref.path) else { continue };
+        let Ok(sbsp) = p.read_reference_shared(&sbsp_ref) else { continue };
         out.push((bsp.index, InstanceGroupTree::read(&sbsp)));
     }
     out

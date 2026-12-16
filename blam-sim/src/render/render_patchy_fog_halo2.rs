@@ -51,7 +51,8 @@ use blam_tags::tag_files::tag_fields::TagFieldData;
 
 use crate::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog};
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::dot;
 
 /// The phases of the four layers' noise animation (M `0xD80880`).
@@ -62,7 +63,7 @@ pub const STRAFE_SCALE: f32 = 35.0;
 /// A `patchy_fog` tag.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PatchyFogDefinition {
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// Flag 0: shaders 7 and 3 (the layers kept apart) instead of 6 and 1.
     pub separate_layer_depths: bool,
     /// Flag 1: drawn before the transparents (`render_scene` step 17), else
@@ -72,7 +73,7 @@ pub struct PatchyFogDefinition {
     pub strafing_multiplier: f32,
     pub zoom_multiplier: f32,
     pub noise_map_scale: f32,
-    pub noise_map: Option<TagRef>,
+    pub noise_map: Option<TagReference>,
     /// Images in the noise map (`bitmaps.count`, at least 1 to draw).
     pub noise_images: usize,
     pub noise_vertical_scale_forward: f32,
@@ -96,7 +97,7 @@ fn bounds(s: &TagStruct<'_>, name: &str) -> (f32, f32) {
 impl PatchyFogDefinition {
     /// The tag `r` whose root is `root`; `noise_images` is the noise map's
     /// image count (the caller reads the bitmap).
-    pub fn from_tag(r: &TagRef, root: &TagStruct<'_>, noise_images: usize) -> PatchyFogDefinition {
+    pub fn from_tag(r: &TagReference, root: &TagStruct<'_>, noise_images: usize) -> PatchyFogDefinition {
         let flags = root.read_flag_names("flags").unwrap_or_default();
         let flag = |name: &str| flags.iter().any(|(_, n)| n.eq_ignore_ascii_case(name));
         let real = |name: &str| root.read_real(name).unwrap_or(0.0);
@@ -124,7 +125,7 @@ impl PatchyFogDefinition {
 }
 
 /// The `patchy_fog` tag `r` and its noise map's image count.
-pub fn halo2_patchy_fog_load(p: &BackendTags, r: &TagRef) -> Result<PatchyFogDefinition, String> {
+pub fn halo2_patchy_fog_load(p: &BackendTags, r: &TagReference) -> Result<PatchyFogDefinition, String> {
     let tag = p.read_tag_shared("patchy_fog", &r.path).map_err(|e| format!("patchy fog {}: {e}", r.path))?;
     let root = tag.root();
     let images = tag_ref_field(&root, "noise map")

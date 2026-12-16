@@ -29,7 +29,8 @@ use crate::geometry::geometry_definitions::{GeometrySource, MeshOwner};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// Floats a water vertex record holds (56 bytes): position xyz, texcoord
 /// uv, tangent xyz, binormal xyz, lightmap uv, vertex index.
@@ -241,9 +242,9 @@ pub fn water_entry(per_pixel: bool, refraction_available: bool) -> (WaterEntry, 
 }
 
 /// The `Lbsp` reference of scenario BSP `bsp` from the scenario's `sLdT`.
-fn lightmap_bsp_ref(p: &BackendTags, level: &Level, bsp: BspIndex, warnings: &mut Vec<String>) -> Option<TagRef> {
+fn lightmap_bsp_ref(p: &BackendTags, level: &Level, bsp: BspIndex, warnings: &mut Vec<String>) -> Option<TagReference> {
     let sldt = level.scenario.lightmap.as_ref()?;
-    match p.read_tag_shared(&sldt.group, &sldt.path) {
+    match p.read_reference_shared(sldt) {
         Ok(t) => {
             let root = t.root();
             let refs = root.field("lightmap BSP references").and_then(|f| f.as_block())?;
@@ -275,7 +276,7 @@ pub fn reach_water_load(p: &BackendTags, level: &Level, warnings: &mut Vec<Strin
             warnings.push(format!("BSP {}: water parts but no geometry tag to read them from", b.index));
             continue;
         };
-        match p.read_tag_shared(&r.group, &r.path) {
+        match p.read_reference_shared(&r) {
             Ok(t) => {
                 let owner = |m: usize| match b.geometry.meshes.get(m).map(|x| x.owner) {
                     Some(MeshOwner::Cluster(c)) if c != u16::MAX => Some(c),

@@ -2412,7 +2412,7 @@ mod tests_shadows {
         // The level materials (instanced geometry).
         let state = Arc::new(Halo3LevelState::default());
         let mut builder = Halo3MaterialBuilder::new(&crate::host::test_host(), &source, &blam_tags::test_kits::definitions_root(), state);
-        let refs = [(leaf, foliage.1), (solid, shader.1)].map(|(path, group)| blam_sim::tag_files::TagRef { group: group.to_owned(), path: path.to_owned() });
+        let refs = [(leaf, foliage), (solid, shader)].map(|(path, group)| blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(group.0)), path: path.to_owned() });
         for (k, method) in refs.iter().enumerate() {
             builder.request(MaterialAsk { bsp: 0, material: k as u16, method: Some(method), lighting: Halo3Lighting::Default, vertex: VertexKind::Rigid, per_vertex_layout: false, colour: [1.0; 4] });
         }

@@ -522,7 +522,7 @@ pub fn ce_object_light_flares(
     /// `object_get_marker_by_name`'s array in `lights_preprocess_scene`.
     const MOST_MARKERS: usize = 8;
     let mut out = Vec::new();
-    for attachment in attachments.iter().filter(|a| a.tag.group == "light") {
+    for attachment in attachments.iter().filter(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh"))) {
         let Some(definition) = assembly.lights.iter().find(|l| l.tag.path.eq_ignore_ascii_case(&attachment.tag.path)) else { continue };
         if definition.lens_flare.as_ref().is_none_or(|flare| flare.path.is_empty()) {
             continue;

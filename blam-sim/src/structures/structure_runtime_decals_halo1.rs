@@ -46,7 +46,8 @@ use crate::physics::collisions::BspCollision;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::{cross, dot, minus, normalize3d, perpendicular, plus, rotate_about_by_matrix, scaled};
 
 /// `π/127` (MCC `0xA9A478`).
@@ -71,7 +72,7 @@ const DEGREES: f32 = 0.017_453_292;
 pub struct Halo1RuntimeDecal {
     /// The decal's index in [`crate::scenario::scenario::ScenarioModel::decals`].
     pub scenario_decal: u32,
-    pub definition: TagRef,
+    pub definition: TagReference,
     /// The pulled-back point: the ray's start and the seed.
     pub position: [f32; 3],
     pub yaw: i8,
@@ -135,7 +136,7 @@ pub struct DecalSprite {
 /// 3-ce §E.3), with what the geometry reads from its map.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo1DecalDefinition {
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub geometry_inherited_by_next: bool,
     pub interpolate_in_hsv: bool,
     pub more_colors: bool,
@@ -148,7 +149,7 @@ pub struct Halo1DecalDefinition {
     pub kind: u8,
     /// 0 primary, 1 secondary, 2 light, 3 alpha-tested, 4 water.
     pub layer: u8,
-    pub next: Option<TagRef>,
+    pub next: Option<TagReference>,
     pub radius: (f32, f32),
     pub intensity: (f32, f32),
     pub color_lower: [f32; 3],
@@ -159,7 +160,7 @@ pub struct Halo1DecalDefinition {
     /// multiply, 3 add, 4 subtract, 5 component min, 6 component max, 7
     /// alpha-multiply add.
     pub blend_function: u8,
-    pub map: Option<TagRef>,
+    pub map: Option<TagReference>,
     /// The map's `type` is `sprites`.
     pub map_is_sprites: bool,
     /// Per sequence of the map, its sprites.
@@ -175,7 +176,7 @@ fn option_index(name: Option<String>, options: &[&str]) -> u8 {
 }
 
 /// A `decal` tag postprocessed, with its map read through `p`.
-pub fn halo1_decal_definition_read(p: &BackendTags, tag: TagRef, file: &TagFile, warnings: &mut Vec<String>) -> Halo1DecalDefinition {
+pub fn halo1_decal_definition_read(p: &BackendTags, tag: TagReference, file: &TagFile, warnings: &mut Vec<String>) -> Halo1DecalDefinition {
     let root = file.root();
     let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().iter().map(|(_, n)| fold(n)).collect();
     let has = |name: &str| flags.contains(&fold(name));
@@ -275,7 +276,7 @@ pub struct Halo1DecalInputs {
 }
 
 impl Halo1DecalInputs {
-    pub fn definition(&self, r: &TagRef) -> Option<&Halo1DecalDefinition> {
+    pub fn definition(&self, r: &TagReference) -> Option<&Halo1DecalDefinition> {
         self.definitions.get(&r.path.to_ascii_lowercase())
     }
 }
@@ -289,8 +290,8 @@ pub fn halo1_decal_inputs_load(p: &BackendTags, level: &Level) -> Halo1DecalInpu
 
 /// The definitions `refs` name, and the chains they lead, read into
 /// `inputs` (an effect's decal parts).
-pub fn halo1_decal_inputs_add(p: &BackendTags, inputs: &mut Halo1DecalInputs, refs: impl IntoIterator<Item = TagRef>) {
-    let mut todo: Vec<TagRef> = refs.into_iter().collect();
+pub fn halo1_decal_inputs_add(p: &BackendTags, inputs: &mut Halo1DecalInputs, refs: impl IntoIterator<Item = TagReference>) {
+    let mut todo: Vec<TagReference> = refs.into_iter().collect();
     while let Some(r) = todo.pop() {
         let key = r.path.to_ascii_lowercase();
         if inputs.definitions.contains_key(&key) {
@@ -672,13 +673,13 @@ pub struct Halo1DecalMesh {
     /// Index into the BSP's runtime decal list.
     pub runtime_decal: u32,
     pub scenario_decal: u32,
-    pub definition: TagRef,
+    pub definition: TagReference,
     pub bsp: BspIndex,
     /// The cluster of the hit point: the list the game files it under.
     pub cluster: u16,
     pub layer: u8,
     pub blend_function: u8,
-    pub map: Option<TagRef>,
+    pub map: Option<TagReference>,
     pub sequence: usize,
     /// The image of the map the decal draws.
     pub bitmap_index: usize,
@@ -802,7 +803,7 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
 pub fn halo1_decal_new_from_effect(
     collision: &BspCollision,
     inputs: &Halo1DecalInputs,
-    definition: &TagRef,
+    definition: &TagReference,
     start: [f32; 3],
     vector: [f32; 3],
     radius_modifier: f32,
@@ -833,7 +834,7 @@ struct DecalIds {
 fn decal_new_along(
     collision: &BspCollision,
     inputs: &Halo1DecalInputs,
-    first: &TagRef,
+    first: &TagReference,
     start: [f32; 3],
     dir: [f32; 3],
     radius_modifier: f32,

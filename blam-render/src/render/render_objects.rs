@@ -143,7 +143,8 @@ use std::sync::Arc;
 
 use blam_sim::animations::animation_pose::PreviewNodeTransform;
 use blam_sim::objects::object_placement::ObjectType;
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 
 
@@ -205,19 +206,16 @@ pub type PositionClip = Arc<(Vec<String>, Vec<Vec<PreviewNodeTransform>>)>;
 
 /// The group tag of a device definition group, for the object preview's
 /// entry (`obje` for one not listed).
-fn device_group_tag(group: &str) -> [u8; 4] {
-    match group {
-        "device_machine" => *b"mach",
-        "device_control" => *b"ctrl",
-        "device_terminal" => *b"term",
-        "device_arg_device" => *b"argd",
+fn device_group_tag(group: Option<u32>) -> [u8; 4] {
+    match group.map(u32::to_be_bytes) {
+        Some(tag) if matches!(&tag, b"mach" | b"ctrl" | b"term" | b"argd") => tag,
         _ => *b"obje",
     }
 }
 
 /// The decoded `device:position` clip of the device `definition`; `Ok(None)`
 /// when its graph has none (the game sets up no channel then).
-pub fn position_clip(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, definition: &TagRef) -> Result<Option<PositionClip>, String> {
+pub fn position_clip(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, definition: &TagReference) -> Result<Option<PositionClip>, String> {
     device_clip(host, source, definition, false)
 }
 
@@ -234,10 +232,10 @@ pub fn position_clip(host: &crate::host::Host, source: &blam_tags::tag_file_back
 /// `0x1404BAC30` ratio 0). How it lays: [`lay_power_rest_frame`]. A device
 /// with a power clip and no position clip: its default pose with the power
 /// laid over it, one frame.
-pub fn device_clip(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, definition: &TagRef, power: bool) -> Result<Option<PositionClip>, String> {
+pub fn device_clip(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, definition: &TagReference, power: bool) -> Result<Option<PositionClip>, String> {
     // STAGE7-SEAM: the animation decoders are the host's (Baboon's
     // `model_preview::animation`), requested on `RenderHost`.
-    let entry = loose_definition_entry(source, definition, device_group_tag(&definition.group))?;
+    let entry = loose_definition_entry(source, definition, device_group_tag(definition.group))?;
     let Ok(clips) = host.list_model_animations(source, &entry) else { return Ok(None) };
     let find = |name: &str| clips.iter().position(|clip| clip.playable && clip.name == name);
     let power_clip = if power { find(DEVICE_POWER_ANIMATION).map(|index| (index, clips[index].kind)) } else { None };
@@ -315,8 +313,8 @@ fn lays_power(source: &blam_tags::tag_file_backends::TagSource) -> bool {
 /// index, to pose per draw. Each definition is read and decoded once; what
 /// cannot be decoded is noted and keeps the default pose.
 pub fn halo3_device_poses(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, p: &BackendTags, objects: &mut Halo3LevelObjects, notes: &mut Vec<String>) -> Vec<Option<Arc<DeviceAnimation>>> {
-    let mut rates: HashMap<TagRef, Option<(f32, f32, bool)>> = HashMap::new();
-    let mut clips: HashMap<TagRef, Option<PositionClip>> = HashMap::new();
+    let mut rates: HashMap<TagReference, Option<(f32, f32, bool)>> = HashMap::new();
+    let mut clips: HashMap<TagReference, Option<PositionClip>> = HashMap::new();
     let mut out = vec![None; objects.objects.len()];
     let power = lays_power(source);
     for index in 0..objects.objects.len() {
@@ -410,7 +408,7 @@ mod tests {
         }
         let definitions = blam_tags::test_kits::definitions_root();
         let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::Halo3, &tags, &definitions);
-        let tag = TagRef { group: "device_machine".to_owned(), path: path.to_owned() };
+        let tag = TagReference { group: Some(u32::from_be_bytes(*b"mach")), path: path.to_owned() };
         let mut warnings = Vec::new();
         let (_, model) = blam_sim::objects::object_definitions::halo3_object_definition(&provider, &tag, &mut warnings).expect("the door reads");
         let model = model.expect("the door has a model");
@@ -438,7 +436,7 @@ mod tests {
         }
         let definitions = blam_tags::test_kits::definitions_root();
         let provider = blam_sim::tag_files::BackendTags::kit_folder(game, &tags, &definitions);
-        let tag = TagRef { group: "device_machine".to_owned(), path: path.to_owned() };
+        let tag = TagReference { group: Some(u32::from_be_bytes(*b"mach")), path: path.to_owned() };
         let (powered, _, _) = gear_rates(&provider, &tag).expect("a gear");
         assert!((powered - 1.0 / seconds).abs() < 1e-6, "{powered}");
         let mut warnings = Vec::new();
@@ -510,7 +508,7 @@ mod tests {
         }
         let definitions = blam_tags::test_kits::definitions_root();
         let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::Halo2, &tags, &definitions);
-        let tag = |path: &str| TagRef { group: "device_machine".to_owned(), path: path.to_owned() };
+        let tag = |path: &str| TagReference { group: Some(u32::from_be_bytes(*b"mach")), path: path.to_owned() };
         let (powered, depowered, drops) = gear_rates(&provider, &tag(wheel)).expect("a gear");
         assert!((powered - 1.0 / 30.0).abs() < 1e-6 && depowered == 0.0 && !drops, "{powered} {depowered} {drops}");
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo2);
@@ -574,7 +572,7 @@ mod tests {
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo3);
         assert!(lays_power(&source), "Halo 3 lays the power channel");
         let rows = |path: &str, power: bool| {
-            let tag = TagRef { group: "device_machine".to_owned(), path: path.to_owned() };
+            let tag = TagReference { group: Some(u32::from_be_bytes(*b"mach")), path: path.to_owned() };
             let mut warnings = Vec::new();
             let (_, model) = blam_sim::objects::object_definitions::halo3_object_definition(&provider, &tag, &mut warnings).expect("reads");
             let model = model.expect("a model");
@@ -629,7 +627,7 @@ mod tests {
         }
         let source = blam_sim::tag_files::test_kits::kit_source_at(&tags, GameId::Halo4);
         assert!(lays_power(&source), "Halo 4 lays the power channel");
-        let tag = TagRef { group: "device_machine".to_owned(), path: path.to_owned() };
+        let tag = TagReference { group: Some(u32::from_be_bytes(*b"mach")), path: path.to_owned() };
         // Each frame as plain numbers (the transforms are not comparable).
         let frames = |power: bool| -> Vec<Vec<[f32; 8]>> {
             let clip = device_clip(&crate::host::test_host(), &source, &tag, power).expect("decodes").expect("a clip");
@@ -991,16 +989,16 @@ pub fn halo3_dead_rest_poses(host: &crate::host::Host, source: &blam_tags::tag_f
 
 /// The object preview's entry for the definition `definition` (group tag
 /// `group_tag`) in `source`'s loose kit.
-pub fn loose_definition_entry(source: &blam_tags::tag_file_backends::TagSource, definition: &TagRef, group_tag: [u8; 4]) -> Result<blam_tags::tag_file_backends::TagEntry, String> {
+pub fn loose_definition_entry(source: &blam_tags::tag_file_backends::TagSource, definition: &TagReference, group_tag: [u8; 4]) -> Result<blam_tags::tag_file_backends::TagEntry, String> {
     use blam_tags::tag_file_backends::TagEntry;
     use blam_tags::tag_file_backends::TagEntryLocation;
     use blam_tags::tag_file_backends::intern_group_name;
     let root = source.loose_root().ok_or("not a loose kit")?;
-    let key = format!("{}.{}", definition.path, definition.group);
+    let key = format!("{}.{}", definition.path, blam_sim::tag_files::reference_group_name(definition));
     Ok(TagEntry {
         display_path: key.clone(),
         group_tag: u32::from_be_bytes(group_tag),
-        group_name: Some(intern_group_name(&definition.group)),
+        group_name: Some(intern_group_name(blam_sim::tag_files::reference_group_name(definition))),
         location: TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
         key,
     })
@@ -1012,10 +1010,10 @@ pub fn dead_rest_rows(
     host: &crate::host::Host,
     source: &blam_tags::tag_file_backends::TagSource,
     names: &blam_tags::text::TagNameIndex,
-    definition: &TagRef,
+    definition: &TagReference,
     rest: &blam_sim::objects::object_rest_pose_halo2::Halo2RestPose,
 ) -> Result<Vec<[f32; 4]>, String> {
-    let tag = host.read_tag(source, &definition.path, &definition.group, *b"bipd").map_err(|e| format!("{e:#}"))?;
+    let tag = host.read_tag(source, &definition.path, blam_sim::tag_files::reference_group_name(definition), *b"bipd").map_err(|e| format!("{e:#}"))?;
     let entry = loose_definition_entry(source, definition, *b"bipd")?;
     let data = host.load_object(&tag, &entry, names, source, &blam_sim::tag_files::object_load::ObjectLoadSettings::default())?;
     let variant = data.object().default_variant_index();
@@ -1049,7 +1047,7 @@ pub struct PlacedCloth {
     pub object: u32,
     pub mesh: MeshId,
     /// The object tag whose cloth it is.
-    pub tag: TagRef,
+    pub tag: TagReference,
     /// The placement's stored pose, which the pins follow.
     pub pose: Option<Arc<[[f32; 4]]>>,
 }
@@ -1171,7 +1169,7 @@ pub fn halo3_place_object_meshes_except(scene: &mut Scene, objects: &Halo3LevelO
         let cloth_pieces = match definition {
             Some(definition) => {
                 let model = Halo3ObjectModel {
-                    render_model: crate::objects::cloth::cloth_model_path(&definition.tag.group, &definition.tag.path),
+                    render_model: crate::objects::cloth::cloth_model_path(blam_sim::tag_files::reference_group_name(&definition.tag), &definition.tag.path),
                     regions: vec![(CLOTH_REGION.to_owned(), vec![CLOTH_REGION.to_owned()])],
                     ..Halo3ObjectModel::default()
                 };
@@ -1300,7 +1298,7 @@ mod tests_objects {
         let pitch = 65f32.to_radians();
         let (s, c) = pitch.sin_cos();
         let part = |marker: &str, world_oriented: bool| EffectFlarePart {
-            flare: blam_sim::tag_files::TagRef { group: "lens_flare".into(), path: "f".into() },
+            flare: blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: "f".into() },
             marker: marker.into(),
             lasts: false,
             scales: [false; 2],
@@ -1539,7 +1537,7 @@ mod tests_objects {
         assert!(turrets > 0, "some warthog makes its turret");
 
         let banshee = objects.definitions.iter().find(|d| d.tag.path.eq_ignore_ascii_case("objects\\vehicles\\banshee\\banshee")).expect("riverworld places a banshee");
-        let antigrav = banshee.attachments.iter().find(|a| a.kind.group == "light").expect("the banshee attaches its antigrav light");
+        let antigrav = banshee.attachments.iter().find(|a| a.kind.group == Some(u32::from_be_bytes(*b"ligh"))).expect("the banshee attaches its antigrav light");
         assert_eq!(antigrav.primary_scale, "driver_seat_power");
         assert!(banshee.attachments.iter().all(|a| !a.primary_scale.is_empty()), "every banshee attachment names a scale");
         let banshees: Vec<usize> = (0..objects.objects.len()).filter(|&i| path_of(i) == "objects\\vehicles\\banshee\\banshee").collect();
@@ -1551,7 +1549,7 @@ mod tests_objects {
         let cannons: Vec<usize> = (0..objects.objects.len()).filter(|&i| path_of(i).ends_with("fx\\man_cannon\\man_cannon")).collect();
         assert!(!cannons.is_empty(), "riverworld places man cannons");
         let cannon = objects.definition_of(cannons[0]).expect("a definition");
-        let effect = cannon.attachments.iter().find(|a| a.kind.group == "effect").expect("the man cannon attaches its effect");
+        let effect = cannon.attachments.iter().find(|a| a.kind.group == Some(u32::from_be_bytes(*b"effe"))).expect("the man cannon attaches its effect");
         assert_eq!(objects.function_at_rest(cannons[0], &effect.primary_scale, OBJECT_FUNCTION_TIME), (1.0, true), "control: the man cannon's effect is on");
 
         let lights = halo3_level_lights(&level, &[], Some(&objects), &provider);

@@ -253,7 +253,7 @@ use blam_sim::objects::objects_halo2::H2ObjectState;
 use blam_sim::scenario::scenario_fog_halo2::{PlanarFlags, RASTERIZER_FOG_PLANAR_SEPARATE_ENABLED, cluster_in_planar_fog, planar_split_instances};
 use blam_sim::decorators::decorators_halo2::gather_decorators;
 use blam_sim::objects::object_change_colors::placement_change_colors;
-use blam_sim::objects::object_placement_halo2::{object_group_tag, placement_transform};
+use blam_sim::objects::object_placement_halo2::placement_transform;
 use blam_sim::structures::structures_halo2::{H2Probe, h2_probes_of};
 use blam_sim::geometry::geometry_definitions_halo2::h2_prt_lighting;
 use crate::render::views::render_player_view::LevelSource;
@@ -2235,7 +2235,7 @@ pub fn h2_turn_gears(b: &mut H2ObjectBuilder<'_>, level: &Level, machines: &[(u3
                 continue;
             }
         };
-        let prefix = format!("{}.{}|", definition.path, definition.group).to_ascii_lowercase();
+        let prefix = format!("{}.{}|", definition.path, blam_sim::tag_files::reference_group_name(definition)).to_ascii_lowercase();
         let Some(nodes) = b.materials.previews.iter().find(|(key, _)| key.starts_with(&prefix)).map(|(_, memo)| memo.1.object().model.nodes.clone()) else { continue };
         if nodes.len() != 1 {
             b.notes.push(format!("gear {}: {} nodes; only a single-node gear turns its instance", definition.path, nodes.len()));
@@ -2453,7 +2453,7 @@ pub fn build_object(
 ) -> H2ObjectBuild {
     let mut built = H2ObjectBuild { index: i, instance: None, data: H2InstanceData::default(), posed: false, record: None, cloth: None };
     let Some(definition) = placement.definition.as_ref().filter(|d| !d.path.is_empty()) else { return built };
-    let Some(group) = object_group_tag(&definition.group) else { return built };
+    let Some(group) = definition.group.map(u32::to_be_bytes).filter(|&tag| blam_sim::objects::object_types::object_type_from_group_tag(blam_tags::game::GameId::Halo2, tag).is_some()) else { return built };
     // The pose the object rests in (G-H2c, `object_rest_pose_halo2`).
     let weapon = match placement.kind {
         ObjectType::Biped | ObjectType::Vehicle => b
@@ -2497,7 +2497,7 @@ pub fn build_object(
         None => {
             let request = ModelRequest {
                 path: &definition.path,
-                extension: &definition.group,
+                extension: blam_sim::tag_files::reference_group_name(definition),
                 group,
                 variant: placement.variant.as_deref(),
                 level_use: H2LevelUse::Object,
@@ -2512,7 +2512,7 @@ pub fn build_object(
             // come from the same `visibility_collection_get_section_flags`).
             let (provider, layers) = (&mut b.change_provider, &mut b.shader_layers);
             let mut on_list_0 = |path: &str| {
-                let shader = blam_sim::tag_files::TagRef { group: "shader".into(), path: path.into() };
+                let shader = blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"shad")), path: path.into() };
                 layers.get(provider, &shader).and_then(|i| layers.shaders.get(i as usize)).is_some_and(|info| info.opaque_layers())
             };
             let model = match model_mesh(&b.host, b.tag_source, &b.definitions_root, &request, &mut b.materials, scene_materials, &mut b.notes, Some(&mut on_list_0)) {
@@ -2951,7 +2951,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
             let provider = source.tags();
             let mut warnings = Vec::new();
             let mut definitions = HashMap::new();
-            let heads: Vec<blam_sim::tag_files::TagRef> = parts.iter().map(|p| blam_sim::tag_files::TagRef { group: "decal".to_owned(), path: p.part.decal.clone() }).collect();
+            let heads: Vec<blam_tags_definitions::runtime::TagReference> = parts.iter().map(|p| blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"deca")), path: p.part.decal.clone() }).collect();
             blam_sim::structures::structure_runtime_decals_halo2::halo2_decal_definitions_add(&provider, &mut definitions, heads, &mut warnings);
             notes.extend(warnings.into_iter().map(|w| format!("effect decals: {w}")));
             let made = place_effect_decals(level, &definitions, &parts);
@@ -3259,7 +3259,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
     let mut patchy_definitions: HashMap<String, Arc<PatchyFogDefinition>> = HashMap::new();
     {
         let fog = &assembly.fog;
-        let mut tags: Vec<blam_sim::tag_files::TagRef> = fog.palette.iter().filter_map(|entry| entry.patchy.tag.clone()).collect();
+        let mut tags: Vec<blam_tags_definitions::runtime::TagReference> = fog.palette.iter().filter_map(|entry| entry.patchy.tag.clone()).collect();
         tags.extend(fog.skies.iter().flatten().filter_map(|sky| sky.patchy.as_ref().and_then(|p| p.tag.clone())));
         tags.extend(fog.planar_palette.iter().flatten().filter_map(|planar| planar.patchy.as_ref().and_then(|(p, _)| p.tag.clone())));
         if !tags.is_empty() {
@@ -3930,7 +3930,8 @@ pub fn place_dynamic_lights(level: &Level, source: &LevelSource, records: &[H2Ob
     use blam_sim::objects::object_attachments_halo2::{
         Halo2LightDefinition, Halo2LightSource, Halo2LightType, halo2_light_load, halo2_object_attachments, halo2_scenario_lights, light_flags,
     };
-    use blam_sim::tag_files::{BackendTags, TagRef};
+    use blam_sim::tag_files::BackendTags;
+    use blam_tags_definitions::runtime::TagReference;
     use blam_sim::objects::lights_halo2::attachment_marker;
     use blam_sim::objects::lights_halo2::place::attachment_value;
     use blam_tags::math::real_math::unit_or_unchanged as normalize;
@@ -3945,7 +3946,7 @@ pub fn place_dynamic_lights(level: &Level, source: &LevelSource, records: &[H2Ob
     /// `tag`'s definition, read once.
     fn definition_of(
         known: &mut HashMap<String, Option<Arc<Halo2LightDefinition>>>,
-        tag: &TagRef,
+        tag: &TagReference,
         provider: &BackendTags,
         warnings: &mut Vec<String>,
     ) -> Option<Arc<Halo2LightDefinition>> {
@@ -3982,7 +3983,7 @@ pub fn place_dynamic_lights(level: &Level, source: &LevelSource, records: &[H2Ob
     for record in records {
         let Some(list) = attachments.get(record.object) else { continue };
         for (index, attachment) in list.iter().enumerate() {
-            if attachment.tag.group != "light" {
+            if attachment.tag.group != Some(u32::from_be_bytes(*b"ligh")) {
                 continue;
             }
             let Some(definition) = definition_of(&mut known, &attachment.tag, &provider, &mut warnings) else { continue };
@@ -4038,7 +4039,7 @@ pub fn place_dynamic_lights(level: &Level, source: &LevelSource, records: &[H2Ob
             continue;
         }
         for (index, point) in record.light.effect_lights.iter().enumerate() {
-            let tag = TagRef { group: "light".to_owned(), path: point.path().to_owned() };
+            let tag = TagReference { group: Some(u32::from_be_bytes(*b"ligh")), path: point.path().to_owned() };
             let Some(definition) = definition_of(&mut known, &tag, &provider, &mut warnings) else { continue };
             if !draws(&definition) {
                 continue;
@@ -4215,7 +4216,7 @@ pub fn place_lightmap_shadows(
         let Some(Some(casting)) = castings.get(record.object) else { continue };
         // A biped placed `dead` has lain still past its shadow's three
         // seconds (`halo2_casts_at_rest`).
-        if definition.group.eq_ignore_ascii_case("creature") || !halo2_casts_at_rest(casting.mode, &definition.group, placement.parent.is_some(), placement.flags.dead) {
+        if definition.group == Some(u32::from_be_bytes(*b"crea")) || !halo2_casts_at_rest(casting.mode, definition.group, placement.parent.is_some(), placement.flags.dead) {
             continue;
         }
         let Some(lighting) = assembly.object_lights.get(record.object).map(|light| light.lighting) else { continue };

@@ -27,7 +27,8 @@ use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_lightmap_reach::{DIFFUSE_TABLE, DIRECTION_LUT, ReachBspLighting, ReachInstanceLighting, ReachSkyLighting, SKY_ANALYTICAL_LIGHT, VmfTerms, decode_dual_vmf_texel, direction_lut_read, fetch_per_vertex_bytes, reach_bsp_lighting, reach_probe, reach_sky_lighting};
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// One active BSP's Reach lightmap textures and draw bindings.
 #[derive(Debug, Clone, Default)]
@@ -86,8 +87,8 @@ pub fn reach_sampling_load(p: &BackendTags, level: &Level) -> ReachSampling {
         };
         out.bsps.push(ReachBspSampling { bsp: b.index, direction, intensity, scale, lighting });
     }
-    out.lut = read_tag(p, &TagRef { group: "bitmap".into(), path: DIRECTION_LUT.into() }, &mut warnings).and_then(|t| direction_lut_read(&t)).unwrap_or_default();
-    out.diffuse_table = read_tag(p, &TagRef { group: "bitmap".into(), path: DIFFUSE_TABLE.into() }, &mut warnings).and_then(|t| StoredTexels::from_tag(&t, 0));
+    out.lut = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: DIRECTION_LUT.into() }, &mut warnings).and_then(|t| direction_lut_read(&t)).unwrap_or_default();
+    out.diffuse_table = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: DIFFUSE_TABLE.into() }, &mut warnings).and_then(|t| StoredTexels::from_tag(&t, 0));
     for sky in &level.scenario.skies {
         let light = sky.sky.as_ref().and_then(|s| render_model_of(p, s, &mut warnings)).map(|rm| reach_sky_lighting(&rm.root())).unwrap_or_default();
         out.skies.push(light);

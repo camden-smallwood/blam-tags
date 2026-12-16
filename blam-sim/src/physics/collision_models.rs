@@ -103,10 +103,10 @@ impl ObjectCollision {
                 continue;
             }
             let Some(definition) = placement.definition.as_ref().filter(|d| !d.path.is_empty()) else { continue };
-            let key = format!("{}.{}", definition.path.to_ascii_lowercase(), definition.group);
+            let key = format!("{}.{}", definition.path.to_ascii_lowercase(), crate::tag_files::reference_group_name(definition));
             let read = known
                 .entry(key)
-                .or_insert_with(|| match read_definition(source, game, &definition.path, &definition.group) {
+                .or_insert_with(|| match read_definition(source, game, &definition.path, crate::tag_files::reference_group_name(definition)) {
                     Ok(read) => read.map(Arc::new),
                     Err(why) => {
                         out.notes.push(format!("{}: {why}", definition.path));

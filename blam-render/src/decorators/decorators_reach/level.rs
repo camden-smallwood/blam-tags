@@ -647,14 +647,14 @@ impl ReachDecoratorsBuilt {
 /// (header first; vertex y turned as every object pass), its texture.
 fn set_draw(p: &BackendTags, source: &TagSource, shaders: &mut ReachShaders, definition: &ReachDecoratorSetDefinition, sun: ([f32; 3], [f32; 3])) -> Result<SetDraw, String> {
     let model = definition.render_model.as_ref().ok_or("no render model")?;
-    let tag = p.read_tag(&model.group, &model.path).map_err(|e| format!("{}: {e:?}", model.path))?;
+    let tag = p.read_reference(model).map_err(|e| format!("{}: {e:?}", model.path))?;
     let base = extract_decorator_subparts(&tag).ok_or_else(|| format!("{}: no decorator geometry", model.path))?;
     drop(tag);
     // The model slots that resolve (`Base`, `Lod2..4`), as the postprocess
     // counts them.
     let mut slots: [Option<DecoratorSubpartGeometry>; 4] = [Some(base), None, None, None];
     for (k, lod) in definition.lod_models.iter().enumerate() {
-        slots[k + 1] = lod.as_ref().and_then(|r| p.read_tag(&r.group, &r.path).ok()).and_then(|t| extract_decorator_subparts(&t));
+        slots[k + 1] = lod.as_ref().and_then(|r| p.read_reference(r).ok()).and_then(|t| extract_decorator_subparts(&t));
     }
     let resolved = std::array::from_fn(|k| slots[k].is_some());
     let postprocessed = definition.postprocessed_levels(resolved);
@@ -1202,7 +1202,7 @@ mod tests {
                 .find(|m| m.path.contains(PINES))
                 .expect("forge_halo places the pine set")
                 .clone();
-            let tag = provider.read_tag(&model.group, &model.path).expect("the pine model reads");
+            let tag = provider.read_reference(&model).expect("the pine model reads");
             let geometry = extract_decorator_subparts(&tag).expect("the pine model's subparts");
             let subparts = (0..geometry.subpart_indices.len()).map(|k| subpart_vertices(&geometry, k).expect("a subpart")).collect();
             Some((loaded, decorators, subparts))

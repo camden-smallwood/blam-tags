@@ -9,7 +9,7 @@ use blam_sim::effects::weather_halo1::{
 use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1BspAssembly, Halo1LevelAssembly};
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 #[cfg(test)]
-use blam_sim::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::bitmap::BitmapDefinition;
 use crate::effects::effects::add_part;
 use crate::effects::effects::placeholder_mesh;
@@ -331,7 +331,7 @@ mod tests {
             sequences: vec![(1, false)],
             ..WeatherParticleType::default()
         };
-        let system = WeatherSystemDefinition { tag: TagRef::default(), types: vec![t] };
+        let system = WeatherSystemDefinition { tag: TagReference::default(), types: vec![t] };
         let population = weather_still_population(&system, 0.0, 1).remove(0);
         (system, population)
     }

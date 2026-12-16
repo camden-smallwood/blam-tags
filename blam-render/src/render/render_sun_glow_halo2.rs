@@ -678,7 +678,7 @@ mod tests {
         for entry in [SUN_GLOW_MASK_ENTRY, SUN_GLOW_COPY, SUN_GLOW_HALO, SUN_GLOW_BLUR[2]] {
             assert_eq!(sun_glow_rows(entry, &v, [1.0, 0.0, 0.0], 1024.0, 1.0, 3).len(), SUN_GLOW_BLOCK);
         }
-        let light = SkyLensFlare { light: 0, flare: blam_sim::tag_files::TagRef { group: "lens_flare".to_owned(), path: "sun".to_owned() }, direction: [1.0, 0.0, 0.0] };
+        let light = SkyLensFlare { light: 0, flare: blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: "sun".to_owned() }, direction: [1.0, 0.0, 0.0] };
         let source = H2SunSource { sky: 0, light, rotation: 0.0, square: 10, halo: 11 };
         let stages = sun_glow_stages(&source, &v);
         let written: Vec<TargetRef> = stages.iter().filter(|s| s.name == SUN_GLOW_STAGE_NAMES[2]).map(|s| s.targets.color[0]).collect();

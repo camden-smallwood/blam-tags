@@ -106,7 +106,7 @@ fn halo4_kit_water_control_levels() {
     // `halo4_water_load` skips; read with its owners, every part has one.
     let Some((kit, level)) = load("levels\\multi\\z11_valhalla\\z11_valhalla") else { return };
     let Some(sbsp) = level.scenario.bsps.first().and_then(|b| b.structure.clone()) else { panic!("z11_valhalla names no BSP") };
-    let tag = kit.read_tag(&sbsp.group, &sbsp.path).unwrap_or_else(|e| panic!("{}: {e}", sbsp.path));
+    let tag = kit.read_reference(&sbsp).unwrap_or_else(|e| panic!("{}: {e}", sbsp.path));
     let (unowned, _) = halo4_water_parts_read(tag.root(), "render geometry", |_| None);
     let (owned, _) = halo4_water_parts_read(tag.root(), "render geometry", |_| Some(0));
     eprintln!("z11_valhalla sbsp: {} water parts read", owned.len());

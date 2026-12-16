@@ -63,7 +63,8 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecordKind};
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structures::{LightmappingPolicy, tag_ref_field};
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::length;
 use blam_tags::math::real_math::scaled;
 use blam_tags::math::real_math::unit_by_reciprocal;
@@ -172,7 +173,7 @@ pub struct LightingVariables {
 /// A `chocolate_mountain` (`gldf`) tag.
 #[derive(Debug, Clone, Default)]
 pub struct ChocolateMountain {
-    pub tag: TagRef,
+    pub tag: TagReference,
     pub elements: Vec<LightingVariables>,
 }
 
@@ -184,7 +185,7 @@ impl ChocolateMountain {
         self.elements.iter().rev().find(|e| e.object_affected & (1 << (type_index + 1)) != 0 || e.object_affected & 1 != 0)
     }
 
-    pub fn from_tag(r: &TagRef, tag: &TagFile) -> Self {
+    pub fn from_tag(r: &TagReference, tag: &TagFile) -> Self {
         let root = tag.root();
         let elements = root
             .field("lighting variables")
@@ -257,18 +258,18 @@ pub const CHOCOLATE_MOUNTAIN_GROUP: &str = "chocolate_mountain";
 /// Halo 2's `gldf` group, whose tags are `.chocolate_mountain`: the
 /// cross-game group table names `gldf` `cheap_light` (another game's group,
 /// `blam-tags`' `the_cross_game_group_table_is_wrong_for_these_groups_only`),
-/// so the group is named here (F16 H2-SENT: the tag never read and every
+/// so the read names the group from Halo 2's own table
+/// ([`BackendTags::group_name`]; F16 H2-SENT: the tag never read and every
 /// object took the hard-coded fallback).
 pub fn chocolate_mountain_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Option<ChocolateMountain> {
-    let mut r = level.scenario.global_lighting.clone().or_else(|| match p.read_tag_shared("globals", "globals\\globals") {
+    let r = level.scenario.global_lighting.clone().or_else(|| match p.read_tag_shared("globals", "globals\\globals") {
         Ok(t) => tag_ref_field(&t.root(), "default global lighting"),
         Err(e) => {
             warnings.push(format!("globals: {e}"));
             None
         }
     })?;
-    CHOCOLATE_MOUNTAIN_GROUP.clone_into(&mut r.group);
-    match p.read_tag_shared(&r.group, &r.path) {
+    match p.read_reference_shared(&r) {
         Ok(t) => Some(ChocolateMountain::from_tag(&r, &t)),
         Err(e) => {
             warnings.push(format!("global lighting {}: {e}", r.path));
@@ -506,7 +507,7 @@ pub fn halo2_sampling_load(p: &BackendTags, level: &Level, sbsps: &[(BspIndex, &
             LightmapKind::Halo2 { bitmaps, .. } if !bitmaps.path.is_empty() => Some(bitmaps.clone()),
             _ => None,
         });
-        let lightmap_bitmap = bitmap.and_then(|r| match p.read_tag(&r.group, &r.path) {
+        let lightmap_bitmap = bitmap.and_then(|r| match p.read_reference(&r) {
             Ok(t) => Some(t),
             Err(e) => {
                 out.warnings.push(format!("bsp {index} lightmap bitmaps {}: {e}", r.path));
@@ -683,7 +684,7 @@ pub enum RaySample {
 
 /// Cast one ray (`start`, `v`) into the active BSPs and sample the surface
 /// it hits (`object_lights_cast_ray` + `object_lights_sample_surface`).
-pub fn sample_ray(level: &Level, sampling: &mut Halo2Sampling, diffuse: &mut dyn FnMut(&TagRef) -> Option<StoredTexels>, start: RealPoint3d, v: RealVector3d) -> RaySample {
+pub fn sample_ray(level: &Level, sampling: &mut Halo2Sampling, diffuse: &mut dyn FnMut(&TagReference) -> Option<StoredTexels>, start: RealPoint3d, v: RealVector3d) -> RaySample {
     let flags = CollisionTestFlags::halo2_light_sample();
     // The nearest hit over the active BSPs, structure or instance.
     let mut best: Option<(BspIndex, Option<u16>, BspHit, [f32; 3])> = None;
@@ -784,8 +785,8 @@ pub fn sample_ray(level: &Level, sampling: &mut Halo2Sampling, diffuse: &mut dyn
 
 /// A shader's diffuse map (`runtime properties[0].diffuse map`, else the
 /// parameter named `base_map` `[inferred]`), image 0.
-pub fn shader_diffuse_map(p: &BackendTags, shader: &TagRef) -> Option<StoredTexels> {
-    let tag = p.read_tag_shared(&shader.group, &shader.path).ok()?;
+pub fn shader_diffuse_map(p: &BackendTags, shader: &TagReference) -> Option<StoredTexels> {
+    let tag = p.read_reference_shared(shader).ok()?;
     let root = tag.root();
     let from_runtime = root.field("runtime properties").and_then(|f| f.as_block()).and_then(|b| b.element(0)).and_then(|e| tag_ref_field(&e, "diffuse map"));
     let bitmap = from_runtime.or_else(|| {
@@ -794,7 +795,7 @@ pub fn shader_diffuse_map(p: &BackendTags, shader: &TagRef) -> Option<StoredTexe
             .and_then(|b| b.iter().find(|e| e.read_string_id("name").is_some_and(|n| n.eq_ignore_ascii_case("base_map"))))
             .and_then(|e| tag_ref_field(&e, "bitmap"))
     })?;
-    let b = p.read_tag_shared(&bitmap.group, &bitmap.path).ok()?;
+    let b = p.read_reference_shared(&bitmap).ok()?;
     StoredTexels::from_tag(&b, 0)
 }
 
@@ -865,8 +866,8 @@ pub fn halo2_object_definitions_load(p: &BackendTags, level: &Level, warnings: &
 
 /// One object definition as the lighting reads it (an entry of [`halo2_object_definitions_load`]);
 /// the default when it will not read (a warning says why).
-pub fn halo2_object_definition_read(p: &BackendTags, r: &TagRef, warnings: &mut Vec<String>) -> Halo2ObjectDefinition {
-    match p.read_tag_shared(&r.group, &r.path) {
+pub fn halo2_object_definition_read(p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Halo2ObjectDefinition {
+    match p.read_reference_shared(r) {
         Ok(t) => {
             let root = t.root();
             let mut d = Halo2ObjectDefinition::default();
@@ -912,7 +913,7 @@ pub fn sample_directions(search_cardinal: bool) -> &'static [[f32; 3]] {
 pub fn halo2_object_light(
     level: &Level,
     sampling: &mut Halo2Sampling,
-    diffuse: &mut dyn FnMut(&TagRef) -> Option<StoredTexels>,
+    diffuse: &mut dyn FnMut(&TagReference) -> Option<StoredTexels>,
     definitions: &HashMap<String, Halo2ObjectDefinition>,
     global: Option<&ChocolateMountain>,
     o: &CreatedObject,
@@ -926,7 +927,7 @@ pub fn halo2_object_light_at(
     level: &Level,
     placement: &crate::scenario::scenario::Placement,
     sampling: &mut Halo2Sampling,
-    diffuse: &mut dyn FnMut(&TagRef) -> Option<StoredTexels>,
+    diffuse: &mut dyn FnMut(&TagReference) -> Option<StoredTexels>,
     definitions: &HashMap<String, Halo2ObjectDefinition>,
     global: Option<&ChocolateMountain>,
     o: &CreatedObject,
@@ -1041,7 +1042,7 @@ impl H2ObjectLighting {
         let mut sampling = Halo2Sampling::default();
         for b in &level.bsps {
             let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.structure.clone()) else { continue };
-            match p.read_tag(&r.group, &r.path) {
+            match p.read_reference(&r) {
                 Ok(tag) => {
                     let one = halo2_sampling_load(p, level, &[(b.index, &tag)]);
                     sampling.bsps.extend(one.bsps);
@@ -1069,7 +1070,7 @@ impl H2ObjectLighting {
                 self.definitions.insert(key, read);
             }
         }
-        let mut diffuse = |r: &TagRef| shader_diffuse_map(p, r);
+        let mut diffuse = |r: &TagReference| shader_diffuse_map(p, r);
         halo2_object_light_at(level, placement, &mut self.sampling, &mut diffuse, &self.definitions, self.global.as_ref(), object)
     }
 
@@ -1155,7 +1156,7 @@ mod tests {
     #[test]
     fn element_choice_takes_the_type_bit_or_all() {
         let e = |bits: u32| LightingVariables { object_affected: bits, ..LightingVariables::default() };
-        let g = ChocolateMountain { tag: TagRef::default(), elements: vec![e(0b10 | 1 << 13), e(1 << 7)] };
+        let g = ChocolateMountain { tag: TagReference::default(), elements: vec![e(0b10 | 1 << 13), e(1 << 7)] };
         // biped (bit 1) → element 0; scenery (type 6, bit 7) → element 1;
         // vehicle (bit 2) → none.
         assert_eq!(g.element_for(0).map(|x| x.object_affected), Some(0b10 | 1 << 13));

@@ -563,7 +563,7 @@ fn odst_visr(source: &LevelSource, odst: &OdstLevelAssembly, notes: &mut Vec<Str
     };
     let overlay = mode.camera_fx_overlay.as_ref().map(|c| CameraFxLayer::from_tag(&c.settings));
     let provider = source.tags();
-    let visr = match provider.read_tag(&mode.tag.group, &mode.tag.path) {
+    let visr = match provider.read_reference(&mode.tag) {
         Ok(tag) => Some(VisrOverlay::still(VisionMode::from_root(tag.root()))),
         Err(error) => {
             notes.push(format!("odst: {}: {error:?}", mode.tag.path));

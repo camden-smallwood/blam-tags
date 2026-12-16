@@ -23,7 +23,8 @@ use crate::scenario::scenario_ai_shapes::{AiHint, Notes, read_pathfinding_tag_hi
 use crate::scenario::scenario_constants::BspIndex;
 use blam_tags::game::GameFamily;
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::tag_files::{BackendTags, TagRef};
+use crate::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use crate::visibility::visibility_collection::PortalGraph;
 
 // ---------------------------------------------------------------------------
@@ -404,21 +405,21 @@ pub fn read_level_pathfinding(p: &BackendTags, scenario_path: &str) -> Result<Le
         GameFamily::Halo1 => {}
         GameFamily::Halo4 => {
             if let Some(r) = root.field("ai pathfinding data").and_then(|f| f.value()).and_then(tag_ref_of) {
-                match p.read_tag_shared(&r.group, &r.path) {
+                match p.read_reference_shared(&r) {
                     Ok(t) => out.navmesh = Some(read_navmesh_halo4(t.root(), game)),
                     Err(e) => out.missing.push((r.path, e.to_string())),
                 }
             }
         }
         GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach => {
-            let refs: Vec<Option<TagRef>> = root
+            let refs: Vec<Option<TagReference>> = root
                 .field("structure bsps")
                 .and_then(|f| f.as_block())
                 .map(|b| b.iter().map(|e| e.field("structure bsp").and_then(|f| f.value()).and_then(tag_ref_of)).collect())
                 .unwrap_or_default();
             for (i, r) in refs.into_iter().enumerate() {
                 let Some(r) = r else { continue };
-                let (own, import) = match p.read_tag_shared(&r.group, &r.path) {
+                let (own, import) = match p.read_reference_shared(&r) {
                     Ok(t) => (read_pathfinding(t.root(), game), t.root().read_int_any("import info checksum").map(|v| v as u32 as i32)),
                     Err(e) => {
                         out.missing.push((r.path, e.to_string()));
@@ -443,7 +444,7 @@ pub fn read_level_pathfinding(p: &BackendTags, scenario_path: &str) -> Result<Le
     Ok(out)
 }
 
-fn tag_ref_of(v: blam_tags::TagFieldData) -> Option<TagRef> {
+fn tag_ref_of(v: blam_tags::TagFieldData) -> Option<TagReference> {
     let blam_tags::TagFieldData::TagReference(r) = v else { return None };
     let (group, path) = r.group_tag_and_name?;
     tag_ref(&blam_tags_definitions::runtime::TagReference { group: Some(group), path })

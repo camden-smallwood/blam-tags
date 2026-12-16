@@ -157,7 +157,7 @@ pub fn halo2_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo2
     let mut model = level.scenario.clone();
     for b in &level.bsps {
         let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.structure.clone()) else { continue };
-        let tag = match p.read_tag_shared(&r.group, &r.path) {
+        let tag = match p.read_reference_shared(&r) {
             Ok(t) => t,
             Err(e) => {
                 out.warnings.push(format!("bsp {} {}: {e}", b.index, r.path));
@@ -252,7 +252,7 @@ pub fn halo2_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo2
         .into_iter()
         .map(|r| {
             let r = r?;
-            match p.read_tag_shared(&r.group, &r.path) {
+            match p.read_reference_shared(&r) {
                 Ok(t) => Some(PlanarFog::from_tag(&r, &t.root())),
                 Err(e) => {
                     out.warnings.push(format!("planar fog {}: {e}", r.path));
@@ -267,7 +267,7 @@ pub fn halo2_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo2
         .iter()
         .map(|s| {
             let r = s.sky.as_ref()?;
-            match p.read_tag_shared(&r.group, &r.path) {
+            match p.read_reference_shared(r) {
                 Ok(t) => Some(Halo2Sky::from_tag(r, &t.root())),
                 Err(e) => {
                     out.warnings.push(format!("sky {}: {e}", r.path));
@@ -283,7 +283,7 @@ pub fn halo2_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo2
         out.global_lighting = chocolate_mountain_load(p, level, &mut out.warnings);
         let definitions = halo2_object_definitions_load(p, level, &mut out.warnings);
         let diffuse_on = options.diffuse;
-        let mut diffuse = |r: &crate::tag_files::TagRef| if diffuse_on { shader_diffuse_map(p, r) } else { None };
+        let mut diffuse = |r: &blam_tags_definitions::runtime::TagReference| if diffuse_on { shader_diffuse_map(p, r) } else { None };
         let global = out.global_lighting.as_ref();
         out.object_lights = level.objects.iter().map(|o| halo2_object_light(level, &mut sampling, &mut diffuse, &definitions, global, o)).collect();
         out.warnings.push("object lighting: the sky fallback, fake lightprobes and object-on-object samples are not ported".into());

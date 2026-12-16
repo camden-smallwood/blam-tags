@@ -263,7 +263,7 @@ fn halo4_merges_in_the_level(k: &mut BackendTags, level: &Level) {
     use blam_sim::structures::structures::structure_bsp_read;
 
     let m = &level.scenario;
-    let lightmaps = m.lightmap.as_ref().and_then(|r| k.read_tag(&r.group, &r.path).ok()).map(|t| scenario_lightmap_read(&t, GameId::Halo4)).unwrap_or_default();
+    let lightmaps = m.lightmap.as_ref().and_then(|r| k.read_reference(r).ok()).map(|t| scenario_lightmap_read(&t, GameId::Halo4)).unwrap_or_default();
     let (mut with_prefabs, mut lit, mut stale, mut unmerged_valid) = (0, 0, 0, 0);
     for b in &level.bsps {
         let merge = b.prefabs.as_ref().expect("Halo 4 bsps carry their prefab merge");
@@ -275,7 +275,7 @@ fn halo4_merges_in_the_level(k: &mut BackendTags, level: &Level) {
         assert!(b.structure.instances.len() > merge.own.instances, "bsp {}: no prefab instance merged", b.index);
         assert_eq!(b.structure.instance_geometry_tag_instance_count, Some(b.structure.instances.len() as i32));
         assert!(b.instance_groups.is_some(), "bsp {}: instance groups not rebuilt", b.index);
-        let Some(lbsp) = lightmaps.per_pixel.get(b.index as usize).and_then(Option::as_ref).and_then(|r| k.read_tag(&r.group, &r.path).ok()) else {
+        let Some(lbsp) = lightmaps.per_pixel.get(b.index as usize).and_then(Option::as_ref).and_then(|r| k.read_reference(r).ok()) else {
             continue;
         };
         if !lightmap_bsp_validity(&b.structure, &lbsp).checksum {
@@ -286,7 +286,7 @@ fn halo4_merges_in_the_level(k: &mut BackendTags, level: &Level) {
         lit += 1;
         // The disagreeing case: the same structure read without the merge.
         let r = m.bsps[b.index as usize].structure.as_ref().expect("bsp reference");
-        let tag = k.read_tag(&r.group, &r.path).expect("sbsp");
+        let tag = k.read_reference(r).expect("sbsp");
         let raw = structure_bsp_read(&tag, GameId::Halo4).expect("structure");
         unmerged_valid += usize::from(lightmap_bsp_validity(&raw, &lbsp).per_pixel_valid(GameId::Halo4));
     }

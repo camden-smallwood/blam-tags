@@ -39,14 +39,15 @@ use blam_sim::render::render_weather_halo2::{
 };
 use blam_sim::scenario::scenario_zone_state::level_load;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::tag_files::{BackendTags, TagRef};
+use blam_sim::tag_files::BackendTags;
+use blam_tags_definitions::runtime::TagReference;
 use blam_sim::visibility::visibility_collection::{BspPortals, ClusterPortals, Portal, PortalFlags, PortalGraph};
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPlane3d, RealPoint3d};
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
-fn weather(path: &str) -> TagRef {
-    TagRef { group: "weather_system".to_owned(), path: path.to_owned() }
+fn weather(path: &str) -> TagReference {
+    TagReference { group: Some(u32::from_be_bytes(*b"weat")), path: path.to_owned() }
 }
 
 #[test]

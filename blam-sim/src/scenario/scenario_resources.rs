@@ -36,7 +36,7 @@ use blam_tags_definitions::scenario::scenario_definitions::ScenarioStructureBspR
 use blam_tags_definitions::scenario::scenario_resource_definitions::ScenarioResourcesDefinition;
 
 use crate::scenario::scenario::{BlockNames, Category, Layer, MergeLog, MergeSource, PlacementSource, bsp_map_by_path, tag_ref};
-use crate::tag_files::{BackendTags, TagRef, decode_block};
+use crate::tag_files::{BackendTags, decode_block};
 
 /// One resource type: its group and the scenario blocks it owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,10 +85,10 @@ pub struct LoadedResource {
 
 /// The resource references of a scenario: `(reference, per-BSP layer)`, in
 /// table order, each type's per-BSP layers after its primary.
-pub fn resource_references(root: TagStruct<'_>, game: GameId) -> Vec<(TagRef, bool)> {
+pub fn resource_references(root: TagStruct<'_>, game: GameId) -> Vec<(TagReference, bool)> {
     let (resources, _) = decode_block::<ScenarioResourcesDefinition>(root, "scenario resources", game);
     let Some(r) = resources.first() else { return Vec::new() };
-    let mut refs: Vec<(TagRef, bool)> = Vec::new();
+    let mut refs: Vec<(TagReference, bool)> = Vec::new();
     // Halo 2: one reference per type, in `references`.
     for x in r.references.iter().flatten() {
         if let Some(t) = tag_ref(&x.reference) {
@@ -129,7 +129,7 @@ pub fn resource_references(root: TagStruct<'_>, game: GameId) -> Vec<(TagRef, bo
         refs.extend(split.dumpling_reference_resource.as_ref().and_then(one));
     }
     // Table order (stable within a type: primary, then layers).
-    refs.sort_by_key(|(t, _)| RESOURCE_TYPES.iter().position(|k| k.group == t.group).unwrap_or(usize::MAX));
+    refs.sort_by_key(|(t, _)| RESOURCE_TYPES.iter().position(|k| k.group == crate::tag_files::reference_group_name(t)).unwrap_or(usize::MAX));
     refs
 }
 
@@ -140,8 +140,8 @@ pub fn load_resources(p: &BackendTags, root: TagStruct<'_>, merges: &mut MergeLo
     let game = p.game();
     let mut out = Vec::new();
     for (r, per_bsp) in resource_references(root, game) {
-        let Some(kind) = RESOURCE_TYPES.iter().find(|k| k.group == r.group).copied() else {
-            merges.missing.push((r.group.clone(), r.path, "not a scenario resource group".into()));
+        let Some(kind) = RESOURCE_TYPES.iter().find(|k| k.group == crate::tag_files::reference_group_name(&r)).copied() else {
+            merges.missing.push((crate::tag_files::reference_group_name(&r).to_owned(), r.path, "not a scenario resource group".into()));
             continue;
         };
         if kind.categories.is_empty() {
@@ -153,7 +153,7 @@ pub fn load_resources(p: &BackendTags, root: TagStruct<'_>, merges: &mut MergeLo
                 merges.sources.push(MergeSource { group: kind.group.to_owned(), path: r.path.clone(), blocks: Vec::new() });
                 out.push(LoadedResource { kind, per_bsp, path: r.path, tag, source });
             }
-            Err(e) => merges.missing.push((r.group, r.path, e.to_string())),
+            Err(e) => merges.missing.push((crate::tag_files::reference_group_name(&r).to_owned(), r.path, e.to_string())),
         }
     }
     out

@@ -18,12 +18,12 @@
 use blam_tags::TagStruct;
 
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::TagRef;
+use blam_tags_definitions::runtime::TagReference;
 
 /// A `water definitions` element with every field the three functions read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo2Water {
-    pub shader: Option<TagRef>,
+    pub shader: Option<TagReference>,
     /// Whether the definition carries a `section` (kit tags leave it empty).
     pub has_section: bool,
     pub sun_spot_color: [f32; 3],
