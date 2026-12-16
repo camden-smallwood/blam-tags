@@ -14,7 +14,9 @@
 //!   [`PERSPECTIVE_NEAR_FRACTION`] at least).
 //! - **Fragment** (`flare.frag`): colour times map (`u_highlight < 0`),
 //!   Halo CE's `fx/widget_sprite.psh` `main_T0_P0` (`rgb = t⁶ · tint + c ·
-//!   t`, `a = c.a · t.a`, [`QuadFlare::sixth`]), or Halo 2's highlight branch (`sub_92E4A0`'s pixel shader): `rgb = (1 − c) ·
+//!   t`, `a = c.a · t.a`, [`QuadFlare::sixth`]; the kit's shader source,
+//!   `haloce_mcc/shaders/fx/widget_sprite.psh`: `r0 = t0⁶; r0.rgb = r0.rgb ·
+//!   v1.rgb + v0 · t0; r0.a = (v0 · t0).a`, the tint in `D1`), or Halo 2's highlight branch (`sub_92E4A0`'s pixel shader): `rgb = (1 − c) ·
 //!   h · t⁶ + t · c`, `a = c.a`. Neither game's quads take the tint, disc or
 //!   depth fade branches.
 //! - **State.** A plain quad blends as `gen3_set_blend` sets it (the alpha
