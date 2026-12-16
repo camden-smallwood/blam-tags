@@ -13,9 +13,11 @@ pub mod rasterizer_sampler_state_cache;
 pub mod rasterizer_shader_definitions;
 pub mod rasterizer_shader_definitions_gen3;
 pub mod rasterizer_shader_definitions_odst;
+pub mod rasterizer_shader_definitions_reach;
 pub mod rasterizer_shader_include;
 pub mod rasterizer_states;
 pub mod rasterizer_stipple_odst;
+pub mod rasterizer_stipple_reach;
 pub mod rasterizer_textures;
 
 pub use rasterizer::Gpu;

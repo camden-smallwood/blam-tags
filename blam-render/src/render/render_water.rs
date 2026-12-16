@@ -2301,7 +2301,7 @@ mod tests {
         use crate::render::render::gpu_test::setup;
         use blam_sim::tag_files::test_kits::kit_root;
         use blam_sim::tag_files::test_kits::kit_source_at;
-        use blam_shade::translate_reach::ReachExplicit;
+        use crate::rasterizer::rasterizer_shader_definitions_reach::ReachExplicit;
         use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
         use crate::render::render_water_reach::reach_underwater_fog;
         use crate::render::render_water_reach::reach_water_stages_with;

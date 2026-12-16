@@ -4947,14 +4947,14 @@ pub mod gpu_test {
     /// targets, both at the material's colour.
     const TWO_TARGETS: &str = "
 @fragment
-pub fn fs_two(i: VsOut) -> TwoOut {
+fn fs_two(i: VsOut) -> TwoOut {
     var out: TwoOut;
     out.a = vec4<f32>(draw.color.rgb * draw.eye.w, draw.color.a);
     out.b = out.a;
     return out;
 }
 
-pub struct TwoOut {
+struct TwoOut {
     @location(0) a: vec4<f32>,
     @location(1) b: vec4<f32>,
 };
