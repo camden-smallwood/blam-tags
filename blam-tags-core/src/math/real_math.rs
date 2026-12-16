@@ -938,6 +938,13 @@ pub fn sphere_test(planes: &[Plane], sphere: &BoundingSphere) -> SphereTest {
     if inside { SphereTest::Inside } else { SphereTest::Partial }
 }
 
+
+/// The games' `x >= 0 ? fminf(1, x) : 0`: `x` held to `[0, 1]`, NaN to 0
+/// (halo3.dll `sub_1801713CC`'s input; Halo 2's function evaluators).
+pub fn saturate(x: f32) -> f32 {
+    if x >= 0.0 { x.min(1.0) } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

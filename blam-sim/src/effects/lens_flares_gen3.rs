@@ -28,7 +28,7 @@ use crate::effects::lens_flares::block_function;
 use crate::effects::lens_flares::corona_rotation;
 use crate::effects::lens_flares::occlusion_inner_scale;
 use crate::objects::object_markers::MarkerFrame;
-use blam_tags::tag_function::transition_function_evaluate;
+use blam_tags::math::periodic_functions::transition_function_evaluate;
 
 use crate::math::function_definitions::tag_function_at;
 use crate::bitmaps::bitmap_images::Gen3Bitmap;

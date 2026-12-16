@@ -1,4 +1,9 @@
-//! Engine-exact transition / periodic sub-function lookup tables.
+//! Halo 3's periodic and transition functions (Ares
+//! `math/periodic_functions`): their byte tables and evaluators. The tables
+//! are byte-identical to halo3.dll's (`0x18089DE70` / `0x1808A0E70`), the
+//! evaluators halo3.dll `sub_1801712A8` / `sub_1801713CC`
+//! (ida_q_halo3_odst.md). Halo 2 reads the same bytes its own way
+//! ([`super::periodic_functions_halo2`]).
 //!
 //! The MCC engine evaluates `e_transition_function` and `e_periodic_function`
 //! through 1024-entry byte LUTs (one row per function type), NOT closed-form
@@ -43,14 +48,15 @@ pub(crate) fn lut(base: usize, k: usize) -> f32 {
     FUNCTION_TABLES.get(base + k).copied().unwrap_or(0) as f32 * (1.0 / 255.0)
 }
 
-/// `transition_function_evaluate @0x180346C60` — verbatim.
+/// `transition_function_evaluate @0x180346C60` (halo3.dll `sub_1801713CC`).
 ///
 /// `function_type == 0` → identity (returns the clamped input). Types 1..=7
 /// index the LUT with the engine's exact `idx = (int)(x*1023 - 0.1 + 0.5)`
 /// rounding and a fractional lerp between adjacent entries; the result is
-/// clamped to `[0, 1]`.
+/// clamped to `[0, 1]`. The input is held as halo3.dll `sub_1801713CC`
+/// holds it, `a >= 0 ? fminf(1, a) : 0`, so NaN reads as 0.
 pub fn transition_function_evaluate(function_index: u8, value: f32) -> f32 {
-    let x = value.clamp(0.0, 1.0);
+    let x = super::real_math::saturate(value);
     if function_index == 0 {
         return x;
     }
@@ -68,7 +74,7 @@ pub fn transition_function_evaluate(function_index: u8, value: f32) -> f32 {
     result.clamp(0.0, 1.0)
 }
 
-/// `periodic_function_evaluate @0x180346AC0` — verbatim.
+/// `periodic_function_evaluate @0x180346AC0` (halo3.dll `sub_1801712A8`).
 ///
 /// `function_type == 0` → constant 1.0. Types 1..=11 scale `time` by the
 /// engine constant `36.57143`, round-and-mask to a 1024-wide phase index, and
@@ -97,7 +103,11 @@ pub fn periodic_function_evaluate(function_index: u8, time: f32) -> f32 {
     let base = PERIODIC_BASE + row * LUT_LEN;
     let scaled = time * 36.57143;
     let v4 = scaled % 1.0; // fmodf(scaled, 1.0)
-    let i = ((scaled - v4) + 0.5) as i32 as usize & 0x3FF;
+    // halo3.dll `sub_1801712A8` rounds half away from zero,
+    // `(int)(sign(v5) * 0.5 + v5)`: a negative time reads one entry below
+    // where `+ 0.5` would (ida_q_halo3_odst.md).
+    let whole = scaled - v4;
+    let i = ((whole + if whole < 0.0 { -0.5 } else { 0.5 }) as i32 & 0x3FF) as usize;
     let v7 = lut(base, i);
     let v9 = lut(base, (i + 1) & 0x3FF);
     // The engine's `(1 << type) & 0xC0` test, spelled as a match so a corrupt
@@ -115,6 +125,25 @@ pub fn periodic_function_evaluate(function_index: u8, time: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A negative time rounds away from zero (halo3.dll `sub_1801712A8`):
+    /// a phase of −2.75 (whole part −2) reads entries −2 and −1 (1022,
+    /// 1023), where `+ 0.5` would read −1 and 0; NaN into a transition
+    /// reads as 0 (`sub_1801713CC`).
+    #[test]
+    fn negative_times_and_nan_read_as_halo_3_reads_them() {
+        // Row 2 (cosine) changes across these entries.
+        let base = PERIODIC_BASE + LUT_LEN;
+        assert_ne!(lut(base, 1022), lut(base, 0));
+        let at = -2.75 / 36.57143;
+        let scaled = at * 36.57143;
+        let part = scaled % 1.0;
+        assert_eq!(scaled - part, -2.0, "{scaled}");
+        let expected = (1.0 - part) * lut(base, 1022) + lut(base, 1023) * part;
+        assert_eq!(periodic_function_evaluate(2, at), expected);
+        assert_eq!(transition_function_evaluate(1, f32::NAN), transition_function_evaluate(1, 0.0));
+        assert_eq!(transition_function_evaluate(0, f32::NAN), 0.0);
+    }
 
     #[test]
     fn a_periodic_type_past_the_shift_width_evaluates_without_panicking() {

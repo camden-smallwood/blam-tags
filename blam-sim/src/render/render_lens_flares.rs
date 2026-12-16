@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use blam_tags::TagStruct;
-use blam_tags::tag_function::transition_function_evaluate;
+use blam_tags::math::periodic_functions::transition_function_evaluate;
 
 use crate::effects::lens_flares::{OcclusionOffset, occlusion_inner_scale};
 use crate::game::game_rules::SimRules;

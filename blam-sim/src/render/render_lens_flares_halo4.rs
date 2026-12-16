@@ -12,7 +12,7 @@ use crate::effects::lens_flares::OcclusionOffset;
 use blam_tags::math::real_math::{dot, unit_unless_under_micro};
 use crate::render::render_view::posed_on;
 use blam_tags::TagFunction;
-use blam_tags::tag_function::transition_function_evaluate;
+use blam_tags::math::periodic_functions::transition_function_evaluate;
 use std::f32::consts::PI;
 use std::sync::Arc;
 use crate::game::game_rules::SimRules;

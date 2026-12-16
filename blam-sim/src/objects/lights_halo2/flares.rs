@@ -22,7 +22,7 @@ use crate::objects::lights_halo2::lcg_step;
 use crate::objects::lights_halo2::lerp;
 use crate::objects::lights_halo2::posed_on;
 use blam_tags::TagFunction;
-use blam_tags::tag_function::h2::transition_evaluate;
+use blam_tags::math::periodic_functions_halo2::transition_function_evaluate;
 use std::sync::Arc;
 
 /// A `lens_flare`'s `flags`, by name.
@@ -323,7 +323,7 @@ impl H2FlareAt {
             // `sub_515280`: dimmed by the flare's falloff over its event.
             (Some(H2FlareEffect::Part(part)), _) => {
                 let lit = part.light(&self.scale_by, values, time, onset)?;
-                let dimmed = || 1.0 - transition_evaluate(self.flare.falloff, 1.0 - lit.fade);
+                let dimmed = || 1.0 - transition_function_evaluate(self.flare.falloff, 1.0 - lit.fade);
                 let falloff = if lit.lasts { dimmed() } else { 1.0 };
                 Some(lit.brightness * falloff)
             }

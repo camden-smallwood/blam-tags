@@ -29,7 +29,8 @@
 //! in-place write.
 
 use super::editor::color_slots;
-use super::tables::{lut, LUT_LEN, PERIODIC_BASE, PERIODIC_ROWS, PERIODIC_SLIDE, PERIODIC_SLIDE_VARIABLE_PERIOD, TRANSITION_ROWS};
+use crate::math::periodic_functions_halo2::{periodic_function_evaluate, transition_function_evaluate};
+use crate::math::real_math::saturate;
 use super::{ColorGraphType, FunctionType};
 
 /// Size of the fixed header + union that precedes the graph data.
@@ -354,20 +355,20 @@ impl H2Function {
                 if ranged { range } else { 0.0 }
             }
             FunctionType::Transition => {
-                let t = transition_evaluate(self.function_index(0), x);
+                let t = transition_function_evaluate(self.function_index(0), x);
                 let first = (f(24) - f(20)) * t + f(20);
                 if ranged {
-                    let t = transition_evaluate(self.function_index(1), x);
+                    let t = transition_function_evaluate(self.function_index(1), x);
                     blend(first, (f(32) - f(28)) * t + f(28))
                 } else {
                     first
                 }
             }
             FunctionType::Periodic => {
-                let p = periodic_evaluate(self.function_index(0), f(20) * x + f(24));
+                let p = periodic_function_evaluate(self.function_index(0), f(20) * x + f(24));
                 let first = (f(32) - f(28)) * p + f(28);
                 if ranged {
-                    let p = periodic_evaluate(self.function_index(1), f(36) * x + f(40));
+                    let p = periodic_function_evaluate(self.function_index(1), f(36) * x + f(40));
                     blend(first, (f(48) - f(44)) * p + f(44))
                 } else {
                     first
@@ -817,53 +818,9 @@ impl H2Function {
 }
 
 /// `v >= 0 ? min(1, v) : 0` — NaN goes to 0.
-fn saturate(v: f32) -> f32 {
-    if v >= 0.0 { v.min(1.0) } else { 0.0 }
-}
-
 /// The SSE tail `0 > v ? 0 : minss(1, v)` — NaN passes through.
 fn clamp_tail(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
-}
-
-/// MCC `transition_function_evaluate` (0x80CC70). The table rows match the
-/// H3+ ones byte for byte; the index arithmetic differs (it truncates).
-#[inline]
-pub fn transition_evaluate(index: u8, value: f32) -> f32 {
-    let x = saturate(value);
-    if index == 0 {
-        return x;
-    }
-    let base = (index.min(TRANSITION_ROWS as u8) as usize - 1) * LUT_LEN;
-    let scaled = x * 1023.0;
-    let frac = scaled % 1.0;
-    let i = ((scaled as f64 - 0.1) as f32) as i32 as usize;
-    let mut v = lut(base, i);
-    if i != LUT_LEN - 1 {
-        v = v * (1.0 - frac) + lut(base, i + 1) * frac;
-    }
-    saturate(v)
-}
-
-/// MCC `periodic_function_evaluate` (0x80CAE0).
-pub fn periodic_evaluate(index: u8, value: f32) -> f32 {
-    if index == 0 {
-        return 1.0;
-    }
-    let base = PERIODIC_BASE + (index.min(PERIODIC_ROWS as u8) as usize - 1) * LUT_LEN;
-    let scaled = (value * 36.571_43) % 1024.0;
-    let frac = scaled % 1.0;
-    let i = ((scaled - frac) as i32 & 0x3FF) as usize;
-    let a = lut(base, i);
-    let mut b = lut(base, (i + 1) & 0x3FF);
-    if !matches!(index, PERIODIC_SLIDE | PERIODIC_SLIDE_VARIABLE_PERIOD) {
-        return (1.0 - frac) * a + b * frac;
-    }
-    if a > 0.75 && b < 0.25 {
-        b += 1.0;
-    }
-    let v = (1.0 - frac) * a + b * frac;
-    if v > 1.0 { v - 1.0 } else { v }
 }
 
 /// The engine's MMX channel lerp: each byte moves by `round((b - a) * t)` in

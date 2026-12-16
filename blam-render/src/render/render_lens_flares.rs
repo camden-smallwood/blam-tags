@@ -78,7 +78,7 @@ use crate::rasterizer::rasterizer_vertex_definitions::position_texcoord_layout;
 
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::tag_files::BackendTags;
-use blam_tags::tag_function::transition_function_evaluate;
+use blam_tags::math::periodic_functions::transition_function_evaluate;
 
 use crate::gpu_particle::light_volume_gpu::LevelFlights;
 use blam_sim::objects::lights::Halo3Lights;

@@ -8,7 +8,7 @@ use crate::effects::effects::NO_NODE;
 use crate::objects::object_functions::FunctionValues;
 use crate::objects::lights_halo2::H2Light;
 use crate::objects::lights_halo2::attachment_value;
-use blam_tags::tag_function::h2::transition_evaluate;
+use blam_tags::math::periodic_functions_halo2::transition_function_evaluate;
 use std::sync::Arc;
 
 /// A light an effect's event makes, `sub_8EBD10`: it stands from when its
@@ -54,7 +54,7 @@ impl H2EffectLight {
         if since > light.effect_duration {
             return None;
         }
-        let faded = transition_evaluate(light.effect_falloff, since / light.effect_duration);
+        let faded = transition_function_evaluate(light.effect_falloff, since / light.effect_duration);
         Some(scale * (1.0 - faded))
     }
 }

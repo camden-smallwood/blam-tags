@@ -284,13 +284,12 @@ impl TagFunctionHeader {
 // `transition_function_evaluate` / `periodic_function_evaluate` are the
 // engine's 1024-entry byte-LUT evaluators (`transition_function_evaluate
 // @0x180346C60` / `periodic_function_evaluate @0x180346AC0`), extracted
-// verbatim from the dllcache — see `tables.rs`. The periodic noise / jitter /
+// verbatim from the dllcache — see `math/periodic_functions.rs`. The periodic noise / jitter /
 // wander / spark rows hold *baked pseudo-random data with no closed form*, so
 // the LUT is the only faithful source: those four cannot be reproduced
 // analytically. (The previous closed-form approximations diverged from the
 // engine — notably the transition cosine ease and every periodic noise type.)
-mod tables;
-pub use tables::{periodic_function_evaluate, transition_function_evaluate};
+use crate::math::periodic_functions::{periodic_function_evaluate, transition_function_evaluate};
 
 pub mod curve;
 pub mod editor;

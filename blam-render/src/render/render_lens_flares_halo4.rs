@@ -89,7 +89,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use blam_tags::tag_function::transition_function_evaluate;
+use blam_tags::math::periodic_functions::transition_function_evaluate;
 
 use blam_sim::camera::orbiting_camera::OrbitProjection as ModelGpuCamera;
 use blam_sim::render::render_view::clip_position;
