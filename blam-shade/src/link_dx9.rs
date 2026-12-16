@@ -642,11 +642,6 @@ mod tests {
         assert!(link(&VERTEX.replace("uniform vec3 u_center;", "uniform vec3 u_center;\nuniform vec3 c1;"), PIXEL).is_err());
     }
 
-    /// A world lightmap stage (LV-2) links with its three extra attributes
-    /// at their semantics' locations and validates in naga; a level pass
-    /// carrying such a stage links through it, one carrying a translated
-    /// stage is refused; the control, an attribute no stream feeds, is
-
     /// A translated stage links: the engine bank joins the block, fed
     /// inputs sit at their locations, unfed ones become D3D's default, the
     /// clip write goes through the translated fix-up, and it validates in
@@ -672,8 +667,6 @@ mod tests {
         assert!(link_translated(&none, PIXEL).is_err());
     }
 
-    /// The kit's decorator vertex shader, translated for each class, links
-
     /// The fix-up: under `GlFixup` near (z = -w) lands on 1 and far on 0; a
     /// positive GL bias (farther) lowers reversed depth by the same amount.
     #[test]
@@ -687,7 +680,4 @@ mod tests {
         assert!(BABOON_CLIP.contains("clip.z = (clip.w - clip.z) * 0.5;") && BABOON_CLIP.contains("clip.y = -clip.y;"));
     }
 
-    /// Every object pass of the kit's masterchief and warthog (the gate's
-    /// objects) that is not refused links, and both stages validate in naga:
-    /// the GL preview's own text is what the wgpu passes draw.
 }
