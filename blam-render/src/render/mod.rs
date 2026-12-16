@@ -1,1 +1,24 @@
 //! Ares `render/`: the scene and its stages (`render_scene`, `render_stages`), objects, meshes, structure, sky, water, transparents, lights, lightmap shadows, lens flares, patchy fog, occlusion, visibility, debug lines, post-processing, colour grading, depth of field, camera FX (GPU half), the chocolate mountain, and `views/`. Per-game variants take the suffix rule (unsuffixed = Halo 3 base, `_reach`, `_halo4`, `_halo1`, `_halo2`, `_dx9`, `_gen3`).
+//!
+//! Frames as data: stages that select drawables by tag and pass
+//! (`render_stages`), and the executor that runs them (`render`);
+//! `render_plain` is the frame that needs no game shader.
+
+pub mod render;
+pub mod render_debug;
+pub mod render_instance;
+pub mod render_mesh;
+pub mod render_objects;
+pub mod render_objects_dx9;
+pub mod render_picking;
+pub mod render_plain;
+pub mod render_plain_object;
+pub mod render_scene;
+pub mod render_sort;
+pub mod render_stages;
+pub mod render_visibility;
+
+pub use render::{FrameStats, run_frame};
+pub use render_stages::{
+    ClearValues, DrawOrder, FrameDesc, PassFilter, Select, StageDesc, StageKind, StageView, TargetDesc, TargetRef, TargetSet,
+};
