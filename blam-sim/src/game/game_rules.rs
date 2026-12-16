@@ -314,3 +314,22 @@ pub const HALO2AMP_SIM_RULES: SimRules = SimRules {
     particles: ParticleRules { bakes_event_durations: true, ..HALO4_PARTICLES },
     ..HALO4_SIM_RULES
 };
+
+/// Which Halo 4-engine game a kit is, for the readers that need its own
+/// definitions: Halo 2 Anniversary multiplayer (`halo2a_tag_test`, a direct
+/// descendant of Halo 4's engine) or Halo 4 itself. Every Halo 4 path is
+/// reached only for these two, so any other kit is Halo 4's.
+pub fn halo4_engine_game(kit: Option<blam_tags::game::GameId>) -> blam_tags::game::GameId {
+    use blam_tags::game::GameId;
+    match kit {
+        Some(GameId::Halo2Amp) => GameId::Halo2Amp,
+        _ => GameId::Halo4,
+    }
+}
+
+/// Whether `game` draws through the Halo 4 paths: Halo 4 and Halo 2
+/// Anniversary multiplayer.
+pub fn is_halo4_engine(game: blam_tags::game::GameId) -> bool {
+    use blam_tags::game::GameId;
+    matches!(game, GameId::Halo4 | GameId::Halo2Amp)
+}
