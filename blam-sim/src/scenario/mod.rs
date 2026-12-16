@@ -37,3 +37,4 @@ pub mod scenario_level_assembly_halo4;
 pub mod scenario_lightmap_halo4;
 pub mod wind_definitions;
 pub mod wind_halo2;
+pub mod wind_halo4;
