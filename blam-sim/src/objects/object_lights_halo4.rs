@@ -4,7 +4,7 @@
 //! `rasterizer_globals`' explicit shader 187 `gobo_specular` (artistic) or
 //! 204 `pointphysicallycorrect`, added into the light.
 
-use crate::game::game_time::TICKS_PER_SECOND;
+use crate::game::game_rules::HALO4_TICK_RATE;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -374,8 +374,10 @@ impl H4Light {
         }
         // `light_update_state` (X360 0x84AC6788): the intensity on the
         // light's age in seconds, from game ticks less its creation tick,
-        // through `EvaluateFunction` when it names a driver.
-        let age = (time * TICKS_PER_SECOND - ATTACHED_CREATION_TICK) / TICKS_PER_SECOND;
+        // through `EvaluateFunction` when it names a driver. MCC's ticks are
+        // 60 a second (`ida_q_halo4.md` §2), so the creation tick −1 is a
+        // 60th of a second back, not the X360's 30th.
+        let age = (time * HALO4_TICK_RATE - ATTACHED_CREATION_TICK) / HALO4_TICK_RATE;
         let named = !tag.intensity.input.is_empty() || !tag.intensity.range.is_empty();
         // `light_update_state` hands `EvaluateIntensity` the light's age, and
         // `GetFunctionInput` (X360 0x84BCA380) reads an unnamed input as the

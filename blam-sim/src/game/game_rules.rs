@@ -359,6 +359,40 @@ pub const HALO2AMP_SIM_RULES: SimRules = SimRules {
     ..HALO4_SIM_RULES
 };
 
+/// Halo CE's game tick rate: `sub_57F980` (game_time.c) steps `floor((carry
+/// + dt) · speed · 30)` ticks a frame, objects and their functions once a
+/// tick, effects with dt 1/30 (`ida_q_halo1.md` §4).
+pub const HALO1_TICK_RATE: f32 = 30.0;
+
+/// Halo 4's MCC game tick rate: the options constructor (sapien
+/// `0x14052E600`) sets `game_options.tick_rate` to `sub_14044F180()` =
+/// `(int)(sub_140BD2530() + 0.5) / interval`, `sub_140BD2530` 60.0 and the
+/// interval 1 (its only writer a debug setter); `game_time_initialize_for_
+/// new_map` (`0x14045B710`) takes the tick from it (`ida_q_halo4.md` §2).
+/// The X360 build's is 30 (`main_time_get_vblank_rate() / 2`).
+pub const HALO4_TICK_RATE: f32 = 60.0;
+
+/// `game`'s game tick rate where its binary proves it: Halo CE 30, Halo 4
+/// (MCC) 60. `None` where the rate is the run time's
+/// (`game_options.game_tick_rate`, `tick_length = 1 / rate`) and the value
+/// MCC passes was not found: Halo 2 (`game_time_initialize` M `0x4CF680`,
+/// `ida_q_halo2.md` §5), Halo 3 and ODST (`sub_1800F32D8`; Ares says 60,
+/// the vblank rate, `ida_q_halo3_odst.md`), Reach (`sub_18005C338`,
+/// `ida_q_reach.md` §3); their systems keep the rates they use
+/// (`game_time::TICKS_PER_SECOND`, the shield's and exposure's 30, the tree
+/// timer's and Sapien's 60), unverified. Halo 2 Anniversary multiplayer runs
+/// on Halo 4's engine and reads its rate here (its own binary not read).
+/// Every game's authored times are 30 Hz units (`game_tick_rate_scalar` =
+/// rate / 30), and its animations play 30 frames a second at any rate.
+pub fn game_tick_rate(game: blam_tags::game::GameId) -> Option<f32> {
+    use blam_tags::game::GameId;
+    match game {
+        GameId::HaloCe => Some(HALO1_TICK_RATE),
+        GameId::Halo4 | GameId::Halo2Amp => Some(HALO4_TICK_RATE),
+        _ => None,
+    }
+}
+
 /// Which Halo 4-engine game a kit is, for the readers that need its own
 /// definitions: Halo 2 Anniversary multiplayer (`halo2a_tag_test`, a direct
 /// descendant of Halo 4's engine) or Halo 4 itself. Every Halo 4 path is

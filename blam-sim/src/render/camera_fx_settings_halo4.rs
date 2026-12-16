@@ -60,8 +60,8 @@ use crate::render::camera_fx_settings::{EXPOSURE_QUEUE, Exposure, exposure_targe
 pub const H4_EXPOSURE_HISTORY: usize = 120;
 
 /// The game tick rate the delay and the relative scale count in (module
-/// doc).
-const TICK_RATE: f32 = 60.0;
+/// doc): Halo 4's MCC rate.
+const TICK_RATE: f32 = crate::game::game_rules::HALO4_TICK_RATE;
 
 /// The chosen exposure parameter's movement: `maximum change` and its
 /// `maximum change is relative` flag.

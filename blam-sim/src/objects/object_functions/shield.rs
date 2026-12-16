@@ -90,7 +90,9 @@ use std::sync::Arc;
 use crate::objects::object_functions::FunctionInputs;
 use blam_tags::TagFunction;
 
-/// The game's ticks a second (Halo 3, ODST and Reach).
+/// The game's ticks a second (Halo 3, ODST and Reach) \[unverified: their
+/// rate is the run time's, and MCC's value was not found,
+/// `game_rules::game_tick_rate`\].
 const TICK_RATE: f32 = 30.0;
 /// `k_current_damage_decay_time_default` (MCC H3 0x180F0E784).
 const CURRENT_DAMAGE_DECAY_TIME: f32 = 2.0;
