@@ -1,17 +1,14 @@
 //! Game time: how many ticks a second the games' clocks count.
 
 /// The authored rate, 30 a second: the rate every game's authored times
-/// count in (`game_tick_rate_scalar` = rate / 30) and its animations play
-/// at (no tag carries an animation rate, and the engine, and the JMA header
-/// the extractor writes, is a fixed 30 Hz). Halo CE's game tick too
-/// ([`HALO1_TICK_RATE`](crate::game::game_rules::HALO1_TICK_RATE)). It is
-/// **not** Halo 4's MCC tick, which is 60
-/// ([`HALO4_TICK_RATE`](crate::game::game_rules::HALO4_TICK_RATE)). Reach's
-/// cloth and antennas tick at it \[inferred\]: Reach's rate is the run
-/// time's (`sub_18005C338` reads `game_options.game_tick_rate`,
-/// `ida_q_reach.md` §3) and MCC's value was not found; the antennas' fixed
-/// step, 0.0333 a tick, is a 30th of a second.
-pub const TICKS_PER_SECOND: f32 = 30.0;
+/// count in (`game_tick_rate_scalar` = rate / 30, Ares `game_time.cpp:711`;
+/// Reach `sub_18005CB2C` turns authored seconds into ticks as
+/// `round(s · 30) · (rate / 30)`) and its animations play at (no tag carries
+/// an animation rate, and the engine, and the JMA header the extractor
+/// writes, is a fixed 30 Hz). It is **not** a game tick rate: those are
+/// [`game_tick_rate`](crate::game::game_rules::game_tick_rate)'s (MCC's 60
+/// for Halo 2, Halo 3, ODST, Reach and Halo 4; Halo CE's 30).
+pub const AUTHORED_TICK_RATE: f32 = 30.0;
 
 /// The moment a still view holds, in seconds from the effects' start: past
 /// the GL preview's pre-roll, so looping systems are in flight, and the same

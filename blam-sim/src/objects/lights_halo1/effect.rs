@@ -31,7 +31,7 @@ pub fn read_effect_light(
     Some(CeEffectLightDef {
         path: path.to_owned(),
         light,
-        duration: root.read_real("duration").unwrap_or(0.0) * crate::game::game_time::TICKS_PER_SECOND,
+        duration: root.read_real("duration").unwrap_or(0.0) * crate::game::game_rules::HALO1_TICK_RATE,
         falloff: TransitionFunction::read(root, "falloff function").unwrap_or_default(),
     })
 }

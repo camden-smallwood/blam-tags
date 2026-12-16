@@ -122,7 +122,8 @@ use blam_tags::TagStruct;
 use crate::effects::effects::ONE_TICK;
 use crate::game::game_time::STILL_TIME;
 use crate::math::random_math::Random;
-use crate::physics::water_physics::{GAME_TICK_RATE, WaterVolumes, game_ticks};
+use crate::game::game_rules::MCC_TICK_RATE;
+use crate::physics::water_physics::{WaterVolumes, game_ticks};
 use crate::tag_files::BackendTags;
 use blam_tags::math::real_math::length;
 
@@ -552,7 +553,7 @@ pub const WATER_SURFACE_EPSILON: f32 = 0.025;
 pub const WATER_PHYSICS_EPSILON: f32 = 0.01;
 /// How far before a moment the ring is run from when it starts over: the
 /// activity window, past which nothing earlier shows.
-const PRE_ROLL: f32 = MAXIMUM_RIPPLE_LIFE_TICKS as f32 / GAME_TICK_RATE;
+const PRE_ROLL: f32 = MAXIMUM_RIPPLE_LIFE_TICKS as f32 / MCC_TICK_RATE;
 /// The ring's draws: `local_random`'s in the game, fixed so a preview repeats.
 const RIPPLE_SEED: u32 = 0x5249_5050;
 

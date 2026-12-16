@@ -112,7 +112,7 @@ pub fn function_state(facts: &DefinitionFacts, level: &Level, placement: &Placem
             _ => {}
         }
     }
-    let clock_offset = 57.0 * index as f32 / crate::game::game_time::TICKS_PER_SECOND;
+    let clock_offset = 57.0 * index as f32 / crate::game::game_rules::HALO1_TICK_RATE;
     Some(Arc::new(CeObjectFunctionState { functions, inputs, clock_offset }))
 }
 

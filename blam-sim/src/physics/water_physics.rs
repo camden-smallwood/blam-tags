@@ -4,6 +4,7 @@
 //! `physics/water_physics.cpp`), the underwater settings, and the game tick
 //! the water's ripples count in.
 
+use crate::game::game_rules::MCC_TICK_RATE;
 use blam_tags::TagStruct;
 
 use crate::scenario::scenario_constants::BspIndex;
@@ -353,21 +354,17 @@ pub fn water_volumes_load(p: &BackendTags, level: &Level) -> WaterVolumes {
     water_volumes_read(p, &level.scenario.path, Some(active.as_slice()))
 }
 
-/// `game_tick_rate()` of MCC's Halo 3, ODST and Reach: game options take
-/// `(int)(get_vblank_rate() + 0.5) / 1`, and `get_vblank_rate` returns
-/// 60.0 (halo3_sapien `0x1404251F0` / `0x1403BEDB0` / `0x1407DE430`; ODST
+/// Game ticks ([`MCC_TICK_RATE`] a second; the Sapiens' too: game options
+/// take `(int)(get_vblank_rate() + 0.5) / 1`, and `get_vblank_rate` returns
+/// 60.0, halo3_sapien `0x1404251F0` / `0x1403BEDB0` / `0x1407DE430`; ODST
 /// sapien `0x14040BE40` / `0x140867630`; Reach Sapien `0x1404BFAA0` /
-/// `0x14040BA70` / `0x140B042E0`); `game_time_initialize` makes
-/// `tick_length = 1 / rate`.
-pub const GAME_TICK_RATE: f32 = 60.0;
-
-/// Game ticks ([`GAME_TICK_RATE`] a second) at scene time `seconds`: what
+/// `0x14040BA70` / `0x140B042E0`) at scene time `seconds`: what
 /// `game_time_get()` counts, which `is_active_ripple_exist` measures its
 /// 300 ticks in (halo3.dll `0x1802818CC`: `ticks − last add < 300`;
 /// Reach Sapien `0x140B559D0`: `≤ 300`), so the window is 5 s. It was
 /// counted at 30 a second, which held the water interacting 10 s.
 pub fn game_ticks(seconds: f32) -> i64 {
-    (seconds * GAME_TICK_RATE).floor() as i64
+    (seconds * MCC_TICK_RATE).floor() as i64
 }
 
 #[cfg(any(test, feature = "test-support"))]

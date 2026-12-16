@@ -294,8 +294,8 @@ pub fn halo2_shadow_strengths(sizes: &[f32]) -> Vec<f32> {
 /// last argument, 0.005 at the collect's call).
 pub const HALO2_SHADOW_TRACKER_STEP: f32 = 0.005;
 /// Frames a second the tracker steps at `[inferred: it steps once a drawn
-/// frame; taken at the game's 30 Hz tick]`.
-pub const HALO2_SHADOW_TRACKER_RATE: f32 = 30.0;
+/// frame; taken at the game's tick, MCC's 60, game_rules::MCC_TICK_RATE]`.
+pub const HALO2_SHADOW_TRACKER_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
 /// The most limit frames [`Halo2ShadowTracker::settle`] runs (a fade from 1
 /// takes 20).
 const SETTLE_FRAMES: usize = 256;

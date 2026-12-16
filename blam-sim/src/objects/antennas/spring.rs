@@ -3,7 +3,7 @@
 //! its marker, once a game tick, under its point physics. The near end is the
 //! marker itself; [`crate::objects::antennas::Antenna`] draws the curve between.
 
-use crate::game::game_time::TICKS_PER_SECOND;
+use crate::game::game_rules::MCC_TICK_RATE;
 use crate::game::game_clock::SimClock;
 use crate::game::game_clock::resume_point;
 use crate::render::render_view::posed_on;
@@ -14,10 +14,11 @@ use blam_tags::math::real_math::plus;
 use blam_tags::math::real_math::scaled;
 use crate::physics::point_physics::PointPhysics;
 
-/// The step `antennas_update` hands every antenna, whatever the tick's length:
-/// the 360's constant `flt_85251DE4`; MCC's `min(tick, 0.0333)` (0x140E52D1B)
-/// comes to the same.
-pub const STEP: f32 = 0.0333;
+/// The step `antennas_update` hands every antenna: MCC's `min(tick, 0.0333)`
+/// (0x140E52D1B), a 60th of a second at MCC's 60 ticks a second
+/// ([`MCC_TICK_RATE`], `ida_q2_tickrate.md`); the 360's, at its 30, was the
+/// constant `flt_85251DE4`, 0.0333.
+pub const STEP: f32 = if 1.0 / MCC_TICK_RATE < 0.0333 { 1.0 / MCC_TICK_RATE } else { 0.0333 };
 /// The radius `antenna_update` (the 360's 0x82C93390) gives the far end's
 /// `point_physics_update`.
 pub const POINT_RADIUS: f32 = 0.02;
@@ -136,11 +137,11 @@ impl AntennaSprings {
         // rather than stepping every tick of the gap in one frame.
         let last = self.clock.last().filter(|last| *last <= time).unwrap_or(time);
         let resume = resume_point(last, time, 0.0);
-        let skipped = ((resume - self.start) * TICKS_PER_SECOND).floor().max(0.0) as u64;
+        let skipped = ((resume - self.start) * MCC_TICK_RATE).floor().max(0.0) as u64;
         self.ticks = self.ticks.max(skipped);
         self.clock.record(time);
         // `game_time > last_update_tick`: at most one step a tick.
-        let due = ((time - self.start) * TICKS_PER_SECOND).floor() as u64;
+        let due = ((time - self.start) * MCC_TICK_RATE).floor() as u64;
         while self.ticks < due {
             self.ticks += 1;
             for (antenna, running) in antennas.iter().zip(&mut self.running) {
@@ -239,7 +240,7 @@ mod tests {
         );
     }
 
-    /// `antennas_update` runs at most once a tick, at Reach's rate, however
+    /// `antennas_update` runs at most once a tick, at MCC's rate, however
     /// many frames come between.
     #[test]
     fn an_antenna_steps_by_the_tick_whatever_the_frame_rate() {
@@ -251,7 +252,7 @@ mod tests {
             });
             field.ticks
         };
-        assert_eq!(ticks_over_a_second(60), TICKS_PER_SECOND as u64);
-        assert_eq!(ticks_over_a_second(240), TICKS_PER_SECOND as u64);
+        assert_eq!(ticks_over_a_second(60), MCC_TICK_RATE as u64);
+        assert_eq!(ticks_over_a_second(240), MCC_TICK_RATE as u64);
     }
 }

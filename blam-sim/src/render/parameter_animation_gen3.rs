@@ -171,8 +171,8 @@ impl Gen3Animation {
 // ------------------------------------------------ the tree animation timer
 
 /// Game ticks a second for the tree animation timer (`game_tick_rate()`,
-/// the native 60 of Halo 3 and ODST).
-const HALO3_TICK_RATE: f32 = 60.0;
+/// MCC's 60 for Halo 3 and ODST).
+const HALO3_TICK_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
 
 /// Halo 3's and ODST's `tree animation timer` extern at `time` seconds
 /// (REACH-WIND): `frac(game_time_get() · game_tick_length() · 0.6)`,

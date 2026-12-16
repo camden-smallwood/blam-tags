@@ -17,7 +17,7 @@ use crate::objects::widgets_halo1::nonzero_unit;
 use crate::objects::widgets_halo1::posed_on;
 use blam_tags::bitmap::BitmapDefinition;
 use blam_tags::{TagFile, TagStruct};
-use crate::game::game_time::TICKS_PER_SECOND;
+use crate::game::game_rules::HALO1_TICK_RATE;
 use std::sync::Arc;
 
 impl crate::objects::object_functions::object_functions_halo1::ReadsOutputs for CeGlow {
@@ -650,7 +650,7 @@ impl RunningGlow {
         let speed = trailing_speed(glow.trailing_velocity);
         particle.initial_velocity = particle.initial_velocity.map(|axis| axis * speed);
         particle.initial_size = self.random.range(glow.size[0], glow.size[1]) / glow.dimension;
-        particle.lifetime = (glow.lifetime * TICKS_PER_SECOND) as i32;
+        particle.lifetime = (glow.lifetime * HALO1_TICK_RATE) as i32;
         let at = self.random.range(0.0, 1.0);
         particle.color = std::array::from_fn(|channel| {
             (glow.colors[1][channel] - glow.colors[0][channel]) * at + glow.colors[0][channel]
@@ -662,7 +662,7 @@ impl RunningGlow {
 /// A trailing particle's speed per game tick, from the tag's
 /// `velocity of trailing particles` in world units a second.
 pub fn trailing_speed(per_second: f32) -> f32 {
-    per_second * (1.0 / TICKS_PER_SECOND)
+    per_second * (1.0 / HALO1_TICK_RATE)
 }
 
 /// Move a trailing particle by its per-tick velocity over `ticks` game ticks.
@@ -716,7 +716,7 @@ impl CeGlowField {
         let last = self.clock.resume(time, 0.0);
         let seconds = (time - last).max(0.0);
         // `game_time_get_elapsed`, in ticks.
-        let ticks = ((time * TICKS_PER_SECOND).floor() - (last * TICKS_PER_SECOND).floor()).max(0.0) as i32;
+        let ticks = ((time * HALO1_TICK_RATE).floor() - (last * HALO1_TICK_RATE).floor()).max(0.0) as i32;
         self.clock.record(time);
         // `glow_initialize`'s array, shared by every glow's particles.
         let mut used: usize = self
@@ -788,7 +788,7 @@ impl CeGlowField {
             });
             running.particles = particles;
             if glow.generation > 0.01 && ticks > 0 {
-                let period = (TICKS_PER_SECOND / glow.generation).max(1.0);
+                let period = (HALO1_TICK_RATE / glow.generation).max(1.0);
                 while running.accumulated_ticks as f32 > period {
                     if used + running.particles.len() < MOST_GLOW_PARTICLES {
                         let particle = running.trailing_particle(glow, markers);

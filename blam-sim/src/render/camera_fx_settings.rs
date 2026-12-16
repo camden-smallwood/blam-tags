@@ -858,11 +858,9 @@ pub const REACH_EXPOSURE_HISTORY: usize = 120;
 pub const EXPOSURE_QUEUE: usize = 3;
 
 /// The game tick rate the adaptation's history counts in
-/// (`game_seconds_to_ticks_real`): Halo 3's 30 [inferred: MCC's game tick
-/// rate for Halo 3, which is the run time's and not found in halo3.dll,
-/// `game_rules::game_tick_rate`; a `auto-exposure delay` under two ticks
-/// searches one either way].
-const EXPOSURE_TICK_RATE: f32 = 30.0;
+/// (`game_seconds_to_ticks_real`, Ares `camera_fx_settings.cpp:502`): MCC's
+/// 60 for Halo 3, ODST and Reach (`game_rules::MCC_TICK_RATE`).
+const EXPOSURE_TICK_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
 
 /// An auto level's exposure (`c_exposure`, its update
 /// `s_real_exposure_parameter::calculate_new_value`, Ares
@@ -903,6 +901,9 @@ pub struct ExposureMeter {
     snaps: u8,
     /// Whether the snapping has converged ([`Self::snap`]).
     pub settled: bool,
+    /// What the blend speed divides by: 1 for Halo 3's and ODST's, Reach's
+    /// `game_tick_rate_scalar` ([`Self::reach`]).
+    blend_divisor: f32,
 }
 
 /// The snaps [`ExposureMeter::snap`] takes at most before the view shows.
@@ -915,7 +916,7 @@ const SNAP_WAIT: usize = 4;
 impl Default for ExposureMeter {
     /// `initialize_for_new_map`'s 0 stops, an empty history and queue.
     fn default() -> Self {
-        Self { prev: 0.0, exposure: 0.0, history: [0.0; REACH_EXPOSURE_HISTORY], capacity: EXPOSURE_HISTORY, index: 0, queue: std::collections::VecDeque::new(), snap_wait: 0, snaps: 0, settled: false }
+        Self { prev: 0.0, exposure: 0.0, history: [0.0; REACH_EXPOSURE_HISTORY], capacity: EXPOSURE_HISTORY, index: 0, queue: std::collections::VecDeque::new(), snap_wait: 0, snaps: 0, settled: false, blend_divisor: 1.0 }
     }
 }
 
@@ -933,11 +934,12 @@ pub fn exposure_target(exposure: &Exposure, prev: f32, measured: Option<f32>) ->
 
 impl ExposureMeter {
     /// MCC Reach's meter (`sub_140B30760`): the same rule over a 120-entry
-    /// history. Its blend speed divides by `ticks / 30` and its search counts
-    /// game ticks; Reach runs 30 (its postprocess clamps the delay to 1/30),
-    /// so both are Halo 3's here.
+    /// history. Its search counts game ticks, as Halo 3's does, and its
+    /// blend speed divides by `game_tick_rate_scalar` (`ticks / 30`), 2 at
+    /// MCC's 60 (`game_rules::MCC_TICK_RATE`; Reach `sub_18005CC0C`).
     pub fn reach() -> Self {
-        Self { capacity: REACH_EXPOSURE_HISTORY, ..Self::default() }
+        let blend_divisor = crate::game::game_rules::game_tick_rate_scalar(EXPOSURE_TICK_RATE);
+        Self { capacity: REACH_EXPOSURE_HISTORY, blend_divisor, ..Self::default() }
     }
 
     /// The exposure surface just drawn (`update_sampled_exposure`): queued
@@ -964,7 +966,7 @@ impl ExposureMeter {
         let (least, most) = recent.fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
         let e = self.exposure;
         if (e < target && e < least) || (e > target && e > most) {
-            let blend = exposure.blend_speed.min((e - target).abs() * 0.05);
+            let blend = (exposure.blend_speed / self.blend_divisor).min((e - target).abs() * 0.05);
             self.exposure = (1.0 - blend) * e + blend * target;
         }
     }

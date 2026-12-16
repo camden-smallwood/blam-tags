@@ -38,7 +38,7 @@ use crate::effects::effects::parts::for_each_attached_part;
 use crate::effects::effects::placement::{part_frame, read_part_placement};
 use crate::effects::effects::times::{EffectTimes, ONE_TICK};
 use crate::effects::effects::{MarkerFrame, has_flag};
-use crate::game::game_time::TICKS_PER_SECOND;
+use crate::game::game_rules::MCC_TICK_RATE;
 use blam_tags::math::real_math::{cross, dot, perpendicular, unit_by_reciprocal};
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::physics::point_physics::GRAVITY;
@@ -47,13 +47,14 @@ use crate::tag_files::tag_loader::TagLoader;
 use blam_tags::TagStruct;
 use std::sync::Arc;
 
-/// `game_tick_length`: what `projectile_translate` moves a projectile by.
-pub const PROJECTILE_TICK: f32 = 1.0 / TICKS_PER_SECOND;
+/// `game_tick_length`: what `projectile_translate` moves a projectile by
+/// (Ares `projectiles.cpp:2017`), a tick at MCC's 60 a second.
+pub const PROJECTILE_TICK: f32 = 1.0 / MCC_TICK_RATE;
 
 /// The most ticks a flight is worked for: one with no range, timer or
 /// gravity has no end of its own (the game ends it on a collision, which is
 /// left out), so it is held to this.
-pub const MOST_FLIGHT_TICKS: usize = 60 * TICKS_PER_SECOND as usize;
+pub const MOST_FLIGHT_TICKS: usize = 60 * MCC_TICK_RATE as usize;
 
 /// What of a `projectile` tag moves it (module doc).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,10 +97,11 @@ impl ProjectileMotion {
     /// moves it: gravity on the velocity and half of it on the tick's move,
     /// the odometer at the tick's starting speed, the last tick cut short at
     /// `maximum range`. The timer detonates it before the move of the tick
-    /// it fills (`detonation_timer_delta` is `1 / ticks`).
+    /// it fills (`detonation_timer_delta` is `1 / ticks`, the timer's seconds at
+    /// the tick rate, `game_seconds_to_ticks_real`, Ares `projectiles.cpp:535`).
     pub fn path(&self, origin: [f32; 3], velocity: [f32; 3]) -> Vec<([f32; 3], [f32; 3])> {
         let gravity = GRAVITY * self.air_gravity_scale;
-        let timer_ticks = (self.timer * TICKS_PER_SECOND).round() as usize;
+        let timer_ticks = (self.timer * MCC_TICK_RATE).round() as usize;
         let mut path = vec![(origin, velocity)];
         let (mut place, mut velocity, mut odometer) = (origin, velocity, 0.0f32);
         for tick in 1..=MOST_FLIGHT_TICKS {
@@ -451,9 +453,10 @@ mod tests {
     #[test]
     fn a_ranged_projectile_stops_at_its_range() {
         let path = straight_up(300.0, 0.0, 0.0).path([0.0; 3], [0.0, 0.0, 30.0]);
-        // 300 ticks, and a sliver more where the odometer's sum of
-        // `1/30` steps falls short in single precision, as the game's does.
-        assert!((301..=302).contains(&path.len()), "300 ticks after its creation, not {}", path.len());
+        // 600 ticks at 60 a second, and a sliver more where the odometer's
+        // sum of `1/60` steps falls short in single precision, as the game's
+        // does.
+        assert!((601..=602).contains(&path.len()), "600 ticks after its creation, not {}", path.len());
         assert!((path.last().unwrap().0[2] - 300.0).abs() < 1e-2);
         let free = straight_up(0.0, 0.0, 0.0).path([0.0; 3], [0.0, 0.0, 30.0]);
         assert_eq!(free.len(), MOST_FLIGHT_TICKS + 1, "control: no range");
@@ -466,7 +469,7 @@ mod tests {
         let (place, velocity) = path[1];
         assert!((velocity[2] + GRAVITY * PROJECTILE_TICK).abs() < 1e-5);
         assert!((place[2] + 0.5 * GRAVITY * PROJECTILE_TICK * PROJECTILE_TICK).abs() < 1e-6);
-        assert_eq!(path.len(), 30, "a one-second timer detonates on its 30th tick");
+        assert_eq!(path.len(), 60, "a one-second timer detonates on its 60th tick");
     }
 
     /// A flight is where its ticks put it, and gone once deleted.

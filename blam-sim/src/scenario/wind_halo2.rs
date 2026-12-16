@@ -463,8 +463,10 @@ pub fn wind_velocity(entry: &WindEntry, state: &WindState, table: &VarianceTable
     out
 }
 
-/// The game's ticks a second.
-const TICKS_PER_SECOND: f32 = 30.0;
+/// The game's ticks a second, which the state steps once each: MCC's 60
+/// (`game_rules::MCC_TICK_RATE`; halo2_tag_test `game_options_new`
+/// `0x46A5C0`).
+const TICKS_PER_SECOND: f32 = crate::game::game_rules::MCC_TICK_RATE;
 
 /// A level's winds: each weather palette entry's (or none), the variance
 /// table and each entry's state run from the level's start, stepped on as

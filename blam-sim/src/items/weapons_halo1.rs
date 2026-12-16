@@ -22,7 +22,7 @@ use crate::tag_files::tag_fields::object_block;
 use crate::effects::effects_halo1::CeEffectAt;
 use crate::math::random_math_halo1::CeRandom;
 use crate::game::game_time_halo1::STEP;
-use crate::game::game_time::TICKS_PER_SECOND;
+use crate::game::game_rules::HALO1_TICK_RATE;
 
 /// Below this a recovery time is none: tool bakes a whole tick's fall.
 pub const LEAST_RECOVERY_TIME: f32 = 0.0001;
@@ -167,7 +167,7 @@ pub type CeShots = std::collections::HashMap<(u64, u8), CeWeaponShots>;
 
 /// The tick `time` falls in.
 pub fn tick_of(time: f32) -> i64 {
-    (time * TICKS_PER_SECOND).floor() as i64
+    (time * HALO1_TICK_RATE).floor() as i64
 }
 
 impl CeWeaponShots {

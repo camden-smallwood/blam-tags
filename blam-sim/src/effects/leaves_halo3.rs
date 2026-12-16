@@ -29,8 +29,8 @@ use blam_tags::bitmap::SamplerKind;
 
 /// `k_maximum_leaves_per_system`.
 pub const MOST_LEAVES: usize = 64;
-/// `game_tick_rate()`, the native 60 of Halo 3 and ODST.
-pub const TICK_RATE: f32 = 60.0;
+/// `game_tick_rate()`, MCC's 60 for Halo 3 and ODST.
+pub const TICK_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
 /// `game_tick_length()`, the most of a frame `leaf_system_update` steps by.
 pub const TICK: f32 = 1.0 / TICK_RATE;
 /// `leaf_system_update_physics`' constants.

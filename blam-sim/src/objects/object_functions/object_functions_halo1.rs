@@ -10,7 +10,7 @@ use blam_tags::{TagFieldData, TagFile, TagStruct};
 
 use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use crate::tag_files::tag_fields::has_flag;
-use crate::game::game_time::TICKS_PER_SECOND;
+use crate::game::game_rules::HALO1_TICK_RATE;
 use crate::objects::object_functions::ChangeColors;
 use crate::objects::object_functions::ChangePermutation;
 use crate::tag_files::tag_options_halo1::CeOption;
@@ -153,7 +153,7 @@ pub fn inverse(value: f32) -> f32 {
 /// object index, so like objects run out of step. The game uses the object's
 /// datum index; the owner stands in for it.
 pub fn object_time(time: f32, owner: u8) -> f32 {
-    time + 57.0 * f32::from(owner) / TICKS_PER_SECOND
+    time + 57.0 * f32::from(owner) / HALO1_TICK_RATE
 }
 
 impl CeFunction {
@@ -274,7 +274,7 @@ impl CeFunction {
         let (value, active) = self.evaluate_active(values, time);
         (
             if self.additive {
-                (value * time * TICKS_PER_SECOND).rem_euclid(1.0)
+                (value * time * HALO1_TICK_RATE).rem_euclid(1.0)
             } else {
                 value
             },

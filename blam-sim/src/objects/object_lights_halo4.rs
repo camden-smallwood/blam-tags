@@ -5,7 +5,7 @@
 //! 204 `pointphysicallycorrect`, added into the light.
 
 use crate::game::game_rules::{game_tick_rate, halo4_engine_game};
-use crate::game::game_time::TICKS_PER_SECOND;
+use crate::game::game_time::AUTHORED_TICK_RATE;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -184,7 +184,7 @@ pub struct H4Light {
     /// The game's ticks a second, which the light's age counts its creation
     /// tick in: [`game_tick_rate`](crate::game::game_rules::game_tick_rate)
     /// where the binary proves it (Halo 4 MCC, 60), else the authored 30
-    /// ([`TICKS_PER_SECOND`](crate::game::game_time::TICKS_PER_SECOND)),
+    /// ([`AUTHORED_TICK_RATE`](crate::game::game_time::AUTHORED_TICK_RATE)),
     /// which Halo 2 Anniversary multiplayer keeps, unverified.
     pub tick_rate: f32,
 }
@@ -688,7 +688,7 @@ pub fn read_h4_lights(
     frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
     lone_weapon: bool,
 ) -> (Vec<H4Light>, Vec<H4CheapLight>) {
-    let tick_rate = game_tick_rate(halo4_engine_game(reader.game())).unwrap_or(TICKS_PER_SECOND);
+    let tick_rate = game_tick_rate(halo4_engine_game(reader.game())).unwrap_or(AUTHORED_TICK_RATE);
     read_attached_lights(
         object,
         markers,

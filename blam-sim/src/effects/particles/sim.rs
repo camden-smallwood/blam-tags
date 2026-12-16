@@ -15,7 +15,7 @@ use crate::effects::particles::{
     EffectOnsets, FunctionValues, Gen3StripAt, ViewFrame, clamped_unit, cross, dot, minus,
 };
 use crate::math::random_math::{Random, lcg_step};
-use crate::game::game_time::TICKS_PER_SECOND;
+use crate::game::game_time::AUTHORED_TICK_RATE;
 use crate::objects::object_functions::object_value;
 use crate::render::render_view::posed_on;
 use std::sync::Arc;
@@ -574,9 +574,11 @@ impl Synchronized {
     }
 
     /// The system's stream as `synchronize_random_seed_if_required` sets it
-    /// at `time`.
+    /// at `time`. Its clock steps 30 times a second: the stand-in's own,
+    /// not traced to the game's tick count (MCC runs 60,
+    /// `game_rules::MCC_TICK_RATE`), kept so the streams stay as they were.
     pub fn stream_at(self, time: f32) -> Random {
-        Random(self.0.wrapping_add((time * TICKS_PER_SECOND).max(0.0) as u32))
+        Random(self.0.wrapping_add((time * AUTHORED_TICK_RATE).max(0.0) as u32))
     }
 }
 

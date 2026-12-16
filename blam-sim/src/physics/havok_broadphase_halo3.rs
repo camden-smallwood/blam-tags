@@ -44,7 +44,7 @@ pub const HALO3_HAVOK_COLLISION_TOLERANCE: f32 = 0.0328;
 
 /// Sapien's game tick rate: the vblank rate 60 over the interval 1
 /// (S `0x1403BEDB0`).
-pub const HALO3_SAPIEN_TICK_RATE: i32 = 60;
+pub const HALO3_SAPIEN_TICK_RATE: i32 = crate::game::game_rules::MCC_TICK_RATE as i32;
 
 /// The world's collision tolerance (`havok_initialize_havok_world`, S
 /// `0x140445B20`): `0.0328 × 1 / (int)(tick rate / 30)`.

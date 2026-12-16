@@ -61,7 +61,7 @@ pub const H4_EXPOSURE_HISTORY: usize = 120;
 
 /// The game tick rate the delay and the relative scale count in (module
 /// doc): Halo 4's MCC rate.
-const TICK_RATE: f32 = crate::game::game_rules::HALO4_TICK_RATE;
+const TICK_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
 
 /// The chosen exposure parameter's movement: `maximum change` and its
 /// `maximum change is relative` flag.
@@ -177,7 +177,7 @@ impl H4ExposureMeter {
             let mut delta = target - e;
             if rule.relative {
                 // `game_tick_rate_scalar_get` is an integer (tick rate / 30).
-                let scalar = ((TICK_RATE as i32) / 30).max(1) as f32;
+                let scalar = crate::game::game_rules::game_tick_rate_scalar(TICK_RATE);
                 delta *= (exposure.blend_speed / scalar).clamp(0.0, 1.0);
             }
             let step = if delta <= 0.0 { delta.max(-rule.max_change) } else { delta.min(rule.max_change) };

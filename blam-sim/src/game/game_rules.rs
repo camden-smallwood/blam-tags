@@ -364,36 +364,47 @@ pub const HALO2AMP_SIM_RULES: SimRules = SimRules {
 /// tick, effects with dt 1/30 (`ida_q_halo1.md` §4).
 pub const HALO1_TICK_RATE: f32 = 30.0;
 
-/// Halo 4's MCC game tick rate: the options constructor (sapien
-/// `0x14052E600`) sets `game_options.tick_rate` to `sub_14044F180()` =
-/// `(int)(sub_140BD2530() + 0.5) / interval`, `sub_140BD2530` 60.0 and the
-/// interval 1 (its only writer a debug setter); `game_time_initialize_for_
-/// new_map` (`0x14045B710`) takes the tick from it (`ida_q_halo4.md` §2).
-/// The X360 build's is 30 (`main_time_get_vblank_rate() / 2`).
-pub const HALO4_TICK_RATE: f32 = 60.0;
+/// MCC's game tick rate for Halo 2, Halo 3, ODST, Reach and Halo 4: each
+/// game's `game_options_new` writes `game_options.game_tick_rate` beside
+/// `k_initial_random_seed` (30888), and every one writes 60
+/// (`ida_q2_tickrate.md`): Halo 2 `0x46A5C0` (halo2_tag_test; options +8 =
+/// `sub_4258D0()`, the vblank rate 60), Halo 3 `0x1800EF66C` (halo3.dll;
+/// `override ? override : 60`, the override byte `0x180B1887A` never
+/// written), ODST `0x140390180` (atlas_tag_test; `60 / interval`, the
+/// interval 1 but for a debug setter), Reach `0x180057B6C` (haloreach.dll;
+/// an immediate 60, which the MCC launch `0x18040A81C` keeps), Halo 4
+/// `0x14052E600` (sapien; `(int)(sub_140BD2530() + 0.5) / interval`, 60 /
+/// 1, `ida_q_halo4.md` §2). `game_time_initialize` makes `tick_length = 1 /
+/// rate` (Halo 2 `0x4CF680`, Reach `sub_18005C338`, Ares `game_time.cpp:266`).
+/// The Xbox builds ran 30; MCC's Halo 2 and ODST game dlls are not in the
+/// kits, so for those two the tag_test builds stand in.
+pub const MCC_TICK_RATE: f32 = 60.0;
 
-/// `game`'s game tick rate where its binary proves it: Halo CE 30, Halo 4
-/// (MCC) 60. `None` where the rate is the run time's
-/// (`game_options.game_tick_rate`, `tick_length = 1 / rate`) and the value
-/// MCC passes was not found: Halo 2 (`game_time_initialize` M `0x4CF680`,
-/// `ida_q_halo2.md` §5), Halo 3 and ODST (`sub_1800F32D8`; Ares says 60,
-/// the vblank rate, `ida_q_halo3_odst.md`), Reach (`sub_18005C338`,
-/// `ida_q_reach.md` §3); their systems keep the rates they use
-/// (`game_time::TICKS_PER_SECOND`, the shield's and exposure's 30, the tree
-/// timer's and Sapien's 60), unverified. Halo 2 Anniversary multiplayer is
-/// `None` too: it runs on a descendant of Halo 4's engine, but its own
-/// binary (`halo2a_tag_test`) was not read for its rate, and Halo 4's
-/// (`ida_q_halo4.md`) proves only Halo 4's; its systems keep the rate they
-/// had (the authored 30 for an attached light's age), unverified.
-/// Every game's authored times are 30 Hz units (`game_tick_rate_scalar` =
-/// rate / 30), and its animations play 30 frames a second at any rate.
+/// `game`'s game tick rate: Halo CE 30; Halo 2, Halo 3, ODST, Reach and Halo
+/// 4 MCC's 60 ([`MCC_TICK_RATE`]). `None` for Halo 2 Anniversary
+/// multiplayer: it runs on a descendant of Halo 4's engine, but its own
+/// binary (`halo2a_tag_test`) was not read for its rate, and Halo 4's proves
+/// only Halo 4's; its systems keep the rate they had (the authored 30 for an
+/// attached light's age), unverified.
+/// Every game's authored times stay 30 Hz units
+/// ([`AUTHORED_TICK_RATE`](crate::game::game_time::AUTHORED_TICK_RATE)),
+/// scaled by [`game_tick_rate_scalar`] where the game turns one into ticks
+/// (Reach `sub_18005CB2C`: `round(s · 30) · (rate / 30)`), and its
+/// animations play 30 frames a second at any rate.
 pub fn game_tick_rate(game: blam_tags::game::GameId) -> Option<f32> {
     use blam_tags::game::GameId;
     match game {
         GameId::HaloCe => Some(HALO1_TICK_RATE),
-        GameId::Halo4 => Some(HALO4_TICK_RATE),
+        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 => Some(MCC_TICK_RATE),
         _ => None,
     }
+}
+
+/// `game_tick_rate_scalar` (Ares `game_time.cpp:711`, Reach `sub_18005CC0C`,
+/// Halo 4 `0x140458ED0`): the game's ticks to an authored 30 Hz tick, an
+/// integer (`rate / 30`), at least 1 here.
+pub fn game_tick_rate_scalar(rate: f32) -> f32 {
+    ((rate as i32) / 30).max(1) as f32
 }
 
 /// Which Halo 4-engine game a kit is, for the readers that need its own

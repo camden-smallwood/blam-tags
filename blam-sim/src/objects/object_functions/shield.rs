@@ -11,14 +11,15 @@
 //!   the shield at 0, `current_shield_damage` at least 1 (`applied_shield_damage
 //!   = MAX(.., 1)` on a depletion), the stun at the model's `stun time` in
 //!   ticks (`game_seconds_to_ticks_round`), the shield marked depleted.
-//! - **Each tick** (`object_damage_update` 0x18080AD10, 30 a second): below
-//!   the most (1 outside multiplayer, `k_default_maximum_shield_vitality`)
-//!   the stun counts down; at 0 the shield gains `runtime shield recharge
-//!   velocity / 30`, its first gain undepleting it and making the `shield
-//!   recharging effect` when it is empty or the model does not say `shield
-//!   recharge plays only when empty`. Then `object_damage_update_decay`
-//!   (0x180814950): the shield damage loses `1 / (30 · 2)` a tick (the
-//!   default decay time 2 s, delay 0), and is 0 while the shield is depleted.
+//! - **Each tick** (`object_damage_update` 0x18080AD10, MCC's 60 a second):
+//!   below the most (1 outside multiplayer, `k_default_maximum_shield_vitality`)
+//!   the stun counts down; at 0 the shield gains `game_tick_length · runtime
+//!   shield recharge velocity` (Ares `damage.cpp:986`), its first gain
+//!   undepleting it and making the `shield recharging effect` when it is
+//!   empty or the model does not say `shield recharge plays only when empty`.
+//!   Then `object_damage_update_decay` (0x180814950): the shield damage loses
+//!   `1 / (game_tick_rate · 2)` a tick (Ares `damage.cpp:3837`; the default
+//!   decay time 2 s, delay 0), and is 0 while the shield is depleted.
 //! - **`shield_depleted`** (`object_compute_function_value` 0x1807DB310): 1
 //!   while the shield is at 0.
 //! - **The recharge speed** is baked by the tool: `1 / recharge time`, the
@@ -90,14 +91,16 @@ use std::sync::Arc;
 use crate::objects::object_functions::FunctionInputs;
 use blam_tags::TagFunction;
 
-/// The game's ticks a second (Halo 3, ODST and Reach) \[unverified: their
-/// rate is the run time's, and MCC's value was not found,
-/// `game_rules::game_tick_rate`\].
-const TICK_RATE: f32 = 30.0;
+/// The game's ticks a second: MCC's 60 for every game the shield runs for
+/// (Halo 2, Halo 3, ODST, Reach and Halo 4; `game_rules::MCC_TICK_RATE`).
+/// Each use is the tick rate's: the stun is `game_seconds_to_ticks_round`
+/// (Ares `damage.cpp:4205`), the recharge `game_tick_length · velocity`, the
+/// decay `1 / (game_tick_rate · time)`.
+const TICK_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
 /// `k_current_damage_decay_time_default` (MCC H3 0x180F0E784).
 const CURRENT_DAMAGE_DECAY_TIME: f32 = 2.0;
 /// The most a play is run for, in ticks: past it the shield is long whole.
-const MOST_TICKS: u32 = 30 * 600;
+const MOST_TICKS: u32 = TICK_RATE as u32 * 600;
 
 /// The function names the game's shield state goes by.
 pub const SHIELD_VITALITY: &str = "shield_vitality";
@@ -450,10 +453,10 @@ mod tests {
         }
     }
 
-    /// A collapse: the shield empty and depleted through the stun (150
-    /// ticks), the damage 1 at the hit and 0 from the first tick (a
-    /// depleted shield's damage is cleared each decay); the recharge then
-    /// begins on tick 151, making the recharging effect, and fills in 2 s.
+    /// A collapse: the shield empty and depleted through the stun (300
+    /// ticks at 60 a second), the damage 1 at the hit and 0 from the first
+    /// tick (a depleted shield's damage is cleared each decay); the recharge
+    /// then begins on tick 301, making the recharging effect, and fills in 2 s.
     /// The control: before the stun ends nothing recharges.
     #[test]
     fn a_collapse_stuns_then_recharges_as_the_game_ticks() {
@@ -465,11 +468,11 @@ mod tests {
         assert_eq!((stunned.vitality, stunned.damage, stunned.depleted(), stunned.recharge_began), (0.0, 0.0, 1.0, None), "control: stunned");
         let began = at(5.5);
         let start = began.recharge_began.expect("the recharge began");
-        assert!((start - (10.0 + 151.0 / 30.0)).abs() < 1e-4, "on tick 151: {start}");
+        assert!((start - (10.0 + 301.0 / 60.0)).abs() < 1e-4, "on tick 301: {start}");
         assert!(began.vitality > 0.0 && began.depleted() == 0.0);
         let full = at(5.0 + 2.0 + 0.2);
         assert_eq!(full.vitality, 1.0, "full in the recharge time");
-        let half = at(151.0 / 30.0 + 1.0);
+        let half = at(301.0 / 60.0 + 1.0);
         assert!((half.vitality - 0.5).abs() < 0.02, "half in half the time: {}", half.vitality);
     }
 
@@ -503,9 +506,9 @@ mod tests {
         assert!(shield_state(&chief(), &collapse, 6.0).recharge_began.is_some(), "control");
     }
 
-    /// Reach's section: the stun (180 ticks) counts down with the section
-    /// empty, the pre-recharge effect made on the tick the stun reaches the
-    /// warn time's 2 ticks (tick 178), the recharge on tick 181 at 1/3 a
+    /// Reach's section: the stun (360 ticks at 60 a second) counts down with
+    /// the section empty, the pre-recharge effect made on the tick the stun
+    /// reaches the warn time's 4 ticks (tick 356), the recharge on tick 361 at 1/3 a
     /// second, making the recharging effect, full 3 s later; the depleted
     /// shield's damage cleared from the first tick. The controls: a section
     /// whose fractions all sit below it does not start recharging, and a
@@ -521,13 +524,13 @@ mod tests {
         assert_eq!((stunned.vitality, stunned.damage, stunned.precharge_began, stunned.recharge_began), (0.0, 0.0, None, None));
         let warned = at(6.0);
         let warn = warned.precharge_began.expect("the pre-recharge effect");
-        assert!((warn - 178.0 / 30.0).abs() < 1e-4, "on tick 178: {warn}");
+        assert!((warn - 356.0 / 60.0).abs() < 1e-4, "on tick 356: {warn}");
         assert_eq!(warned.recharge_began, None, "not yet recharging");
         let began = at(6.2);
         let start = began.recharge_began.expect("the recharge");
-        assert!((start - 181.0 / 30.0).abs() < 1e-4, "on tick 181: {start}");
-        assert_eq!(at(181.0 / 30.0 + 3.05).vitality, 1.0, "full in 3 s");
-        let half = at(180.0 / 30.0 + 1.5);
+        assert!((start - 361.0 / 60.0).abs() < 1e-4, "on tick 361: {start}");
+        assert_eq!(at(361.0 / 60.0 + 3.05).vitality, 1.0, "full in 3 s");
+        let half = at(360.0 / 60.0 + 1.5);
         assert!((half.vitality - 0.5).abs() < 0.02, "half in 1.5 s: {}", half.vitality);
         let low = ShieldRules { model: ShieldModel::Reach { warn: 0.065, curve: None, fractions: vec![] }, ..spartan() };
         assert_eq!(shield_state(&low, &play, 8.0).vitality, 0.0, "control: no fraction to recharge toward");

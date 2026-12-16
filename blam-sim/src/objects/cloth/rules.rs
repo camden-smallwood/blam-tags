@@ -47,9 +47,8 @@ pub enum ClothGame {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClothRules {
     /// The game's ticks a second: `cloth_update` runs each cloth at most once
-    /// a tick (`last_update_tick`), whatever the frame's time. Halo 2 ticks at
-    /// 30; Halo 3 and ODST at their native rate, the 60 of `get_vblank_rate`;
-    /// Reach at [`TICKS_PER_SECOND`](crate::game::game_time::TICKS_PER_SECOND).
+    /// a tick (`last_update_tick`), whatever the frame's time. Every game's
+    /// MCC rate is 60 ([`MCC_TICK_RATE`](crate::game::game_rules::MCC_TICK_RATE)).
     pub tick_rate: f32,
     /// The most vertices a sheet keeps (`cloth_generate_flag_grid`).
     pub most_vertices: usize,

@@ -2115,7 +2115,7 @@ mod tests {
     /// still interact at 8 s.
     #[test]
     fn the_ripple_window_is_300_ticks_at_60_a_second() {
-        assert_eq!(GAME_TICK_RATE, 60.0);
+        assert_eq!(blam_sim::game::game_rules::MCC_TICK_RATE, 60.0);
         assert_eq!(game_ticks(1.0), 60);
         assert_eq!(game_ticks(0.999), 59);
         let ripples = Arc::new(Mutex::new(RippleState::default()));
