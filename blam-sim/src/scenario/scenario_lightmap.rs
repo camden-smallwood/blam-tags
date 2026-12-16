@@ -34,7 +34,7 @@ use blam_tags_definitions::scenario::scenario_lightmap_definitions::{
     ScenarioLightmapInstanceData as InstanceRecord,
 };
 
-use crate::geometry::geometry_definitions::LevelPart;
+use blam_tags::render_model::RenderMeshPart;
 use crate::geometry::lightprobe_definitions::{DualVmfProbe, HalfSh9Probe, Halo4Probe, Sh9Rgb, StoredProbe};
 use crate::structures::structures::{LightmappingPolicy, StructureBspModel, StructureError, index16, is_gen3, tag_ref_field};
 use crate::tag_files::{TagRef, decode_block};
@@ -851,19 +851,19 @@ pub fn cluster_part_lighting(
     game: GameId,
     lightmap: Option<&LightmapBsp>,
     cluster: usize,
-    part: &LevelPart,
+    part: &RenderMeshPart,
     material: Option<&TagRef>,
 ) -> LightmapRecordKind {
     let Some(lightmap) = lightmap else { return LightmapRecordKind::DefaultSky };
     match game {
         GameId::HaloCe => lightmap
             .material_bitmaps
-            .get(part.material as usize)
+            .get(part.material_index as usize)
             .map_or(LightmapRecordKind::DefaultSky, |&b| if b >= 0 { LightmapRecordKind::PerPixel } else { LightmapRecordKind::DefaultSky }),
         GameId::Halo2 => lightmap.clusters.get(cluster).map_or(LightmapRecordKind::DefaultSky, |r| r.kind),
         _ if is_foliage(material) => LightmapRecordKind::DefaultSky,
         GameId::Halo3 | GameId::Halo3Odst => lightmap.clusters.get(cluster).map_or(LightmapRecordKind::PerPixel, |r| r.kind),
-        _ if part.part_flags.per_vertex_lightmap_part => LightmapRecordKind::PerVertex,
+        _ if part.flags.per_vertex_lightmap_part => LightmapRecordKind::PerVertex,
         _ => LightmapRecordKind::PerPixel,
     }
 }

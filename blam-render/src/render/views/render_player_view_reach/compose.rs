@@ -756,19 +756,19 @@ pub fn patchy_targets() -> crate::render::render_patchy_fog_reach::PatchyTargets
 /// The parts of a Reach structure mesh: lightmap-only and water parts left
 /// out (`part_is_renderable`; water is stage 11's), each part's material
 /// from `material`.
-fn structure_parts(mesh: &blam_sim::geometry::geometry_definitions::LevelMesh, mut material: impl FnMut(&blam_sim::geometry::geometry_definitions::LevelPart) -> u32) -> Vec<MeshPart> {
+fn structure_parts(mesh: &blam_sim::geometry::geometry_definitions::LevelMesh, mut material: impl FnMut(&blam_tags::render_model::RenderMeshPart) -> u32) -> Vec<MeshPart> {
     mesh.parts
         .iter()
-        .filter(|part| part.part_type != GeometryPartType::LightmapOnly && !part.part_flags.is_water_surface)
+        .filter(|part| part.part_type != GeometryPartType::LightmapOnly && !part.flags.is_water_surface)
         .map(|part| MeshPart {
             index_start: part.index_start,
             index_count: part.index_count,
             material: MaterialId(material(part)),
-            kind: if part.part_flags.transparent { PartKind::Transparent } else { PartKind::Opaque },
+            kind: if part.flags.transparent { PartKind::Transparent } else { PartKind::Opaque },
             // The record's plane, which the cluster and instance
             // transparents hand `add_element` (MCC `0x180255B1C`,
             // `0x180253328`).
-            sort: part.sort.map(|s| SortPoint {
+            sort: part.sort_position.map(|s| SortPoint {
                 position: [s.position.x, s.position.y, s.position.z],
                 farther: 0.0,
                 plane: Some(crate::render::render_mesh::SortPlane { plane: [s.plane.i, s.plane.j, s.plane.k, s.plane.d], radius: s.radius }),
@@ -951,12 +951,12 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
             InstanceOrigin::Cluster { cluster, .. } => {
                 let mut per_vertex = None;
                 let parts = structure_parts(mesh, |part| {
-                    let foliage = method(part.material).is_some_and(|m| m.group == "shader_foliage");
+                    let foliage = method(part.material_index).is_some_and(|m| m.group == "shader_foliage");
                     let lighting = cluster_part_lighting(part, &bsp.lighting, usize::from(cluster), foliage);
                     if matches!(lighting, ReachPartLighting::PerVertex { .. }) {
                         per_vertex = bsp.lighting.clusters.get(usize::from(cluster)).copied().flatten();
                     }
-                    builder.request(bsp_index, part.material, method(part.material), lighting, Halo3Vertex::World, part.part_flags.cannot_render_two_pass, colour(part.material))
+                    builder.request(bsp_index, part.material_index, method(part.material_index), lighting, Halo3Vertex::World, part.flags.cannot_render_two_pass, colour(part.material_index))
                 });
                 instance.mesh = push(MeshDesc { layout: crate::render::render_structure_reach::reach_level_layout(), vertices: base, indices, parts, streams: Vec::new(), bounds });
                 // `render_method_submit_dynamic_cubemap`: the cluster list's first image.
@@ -980,7 +980,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
                 // Its `cubemap sample 0` (M `0x14081F390`).
                 instance.cubemap = bsp.instance_cubemaps.get(index).copied().flatten().map(|sample| sample.bitmap_index);
                 let parts = structure_parts(mesh, |part| {
-                    builder.request(bsp_index, part.material, method(part.material), lighting, Halo3Vertex::Rigid, part.part_flags.cannot_render_two_pass, colour(part.material))
+                    builder.request(bsp_index, part.material_index, method(part.material_index), lighting, Halo3Vertex::Rigid, part.flags.cannot_render_two_pass, colour(part.material_index))
                 });
                 let vertices = match (lighting, uvs) {
                     (ReachPartLighting::PerPixel, Some(uvs)) => Arc::from(reach_level_vertices(mesh, Some(&uvs.uvs))),

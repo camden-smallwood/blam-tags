@@ -93,7 +93,7 @@ impl ReachInstanceOrder {
                 let Some(&scene) = scene_index.get(&(bsp.index, i as u16)) else { continue };
                 let definition = instance.definition.and_then(|d| bsp.structure.definitions.get(usize::from(d)));
                 let mesh = definition.and_then(|d| d.mesh).or(instance.mesh).and_then(|m| bsp.geometry.meshes.get(usize::from(m)));
-                if mesh.is_some_and(|mesh| mesh.parts.iter().any(|part| part.part_flags.cannot_render_single_pass)) {
+                if mesh.is_some_and(|mesh| mesh.parts.iter().any(|part| part.flags.cannot_render_single_pass)) {
                     continue;
                 }
                 let c = instance.world_sphere_center;

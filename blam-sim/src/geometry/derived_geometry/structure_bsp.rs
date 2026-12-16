@@ -261,7 +261,7 @@ fn structure_bsp_geometry_halo1(tag: &TagFile) -> Result<LoadedRenderModel, Stri
         };
         for part in &mesh.parts {
             // A material naming no shader draws nothing, as in the game.
-            let material = usize::from(part.material);
+            let material = usize::from(part.material_index);
             if preview.materials.get(material).is_none_or(|material| material.shader_path.is_empty()) {
                 continue;
             }

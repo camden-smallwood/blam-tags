@@ -12,9 +12,12 @@
 
 use blam_tags::TagStruct;
 use blam_tags::math::RealPlane3d;
-use blam_tags::render_model::{GeometryPartType, MeshVertexType, RenderMeshSubpart, SortingPosition};
+use blam_tags::render_model::{
+    GeometryPartType, MeshPartFlags, MeshVertexType, RenderMesh, RenderMeshPart, RenderMeshSubpart, RenderVertex, SortingPosition,
+    read_h2_render_vertex,
+};
 
-use crate::geometry::geometry_definitions::{LevelMesh, LevelPart, LevelVertex, MeshOwner, PartFlagsByName};
+use crate::geometry::geometry_definitions::{LevelMesh, MeshOwner};
 
 /// What a section's parts and lighting streams held, for the census.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -33,7 +36,7 @@ pub struct SectionStats {
 
 /// One section as a [`LevelMesh`]. `info` is the section's `section info`
 /// (or the lightmap copy's `geometry info`), which holds its lighting flags.
-/// A vertex's [`LevelVertex::color`] is its `primary lightmap incident
+/// A vertex's [`RenderVertex::vert_color`] is its `primary lightmap incident
 /// direction` (the attribute `incident radiosity`, whose length is the
 /// accuracy; 1-h2 §3.5): the per-vertex stream the world's lightmap pass
 /// draws with.
@@ -46,20 +49,16 @@ pub fn read_section(section: &TagStruct<'_>, info: Option<&TagStruct<'_>>, owner
         stats.has_incident_radiosity = has("has lm inc. rad.");
         stats.has_lightmap_colors = has("has lm colors");
     }
-    let vertices: Vec<LevelVertex> = section
+    // The model reader's raw vertex, with the lightmap fields it leaves zero.
+    let vertices: Vec<RenderVertex> = section
         .field("raw vertices")
         .and_then(|f| f.as_block())
         .map(|b| {
             b.iter()
-                .map(|v| LevelVertex {
-                    position: v.read_point3d("position"),
-                    texcoord: v.read_point2d("texcoord"),
-                    normal: v.read_vec3("normal"),
-                    tangent: v.read_vec3("tangent"),
-                    binormal: v.read_vec3("binormal"),
+                .map(|v| RenderVertex {
                     lightmap_texcoord: v.read_point2d("primary lightmap texcoord"),
-                    color: v.read_vec3("primary lightmap incident direction"),
-                    texcoord1: blam_tags::math::RealPoint2d::ZERO,
+                    vert_color: v.read_vec3("primary lightmap incident direction"),
+                    ..read_h2_render_vertex(&v)
                 })
                 .collect()
         })
@@ -123,13 +122,13 @@ pub fn read_section(section: &TagStruct<'_>, info: Option<&TagStruct<'_>>, owner
                 }
             }
             let position = part.read_point3d("position");
-            parts.push(LevelPart {
-                material: part.read_int_any("material").unwrap_or(0).max(0) as u16,
+            parts.push(RenderMeshPart {
+                material_index: part.read_int_any("material").unwrap_or(0).max(0) as u16,
                 index_start,
                 index_count,
                 part_type: GeometryPartType::from_raw(part.read_int_any("type").unwrap_or(0) as i8),
-                part_flags: PartFlagsByName { override_triangle_list: override_list, ..PartFlagsByName::default() },
-                sort: Some(SortingPosition {
+                flags: MeshPartFlags { override_triangle_list: override_list, ..MeshPartFlags::default() },
+                sort_position: Some(SortingPosition {
                     plane: RealPlane3d::default(),
                     position,
                     radius: 0.0,
@@ -144,11 +143,7 @@ pub fn read_section(section: &TagStruct<'_>, info: Option<&TagStruct<'_>>, owner
         MeshOwner::InstanceDefinition(_) => MeshVertexType::Rigid,
     };
     let mesh = LevelMesh {
-        vertices,
-        indices,
-        parts,
-        subparts,
-        vertex_type,
+        mesh: RenderMesh { subparts, vertex_type, ..RenderMesh::new(vertices, indices, parts, None) },
         prt: None,
         owner,
         per_vertex_lighting_offset: None,
@@ -170,7 +165,7 @@ pub fn bucket_vertex(v: &TagStruct<'_>) -> [f32; 6] {
 
 use std::collections::HashMap;
 
-use blam_tags::{RenderMesh, RenderModel, TagFile};
+use blam_tags::{RenderModel, TagFile};
 
 use crate::render::render_globals_dx9::DEFAULT_AMBIENT;
 use crate::render::render_globals_dx9::DEFAULT_DIRECT_COLOR;

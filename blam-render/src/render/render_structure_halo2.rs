@@ -216,7 +216,7 @@ pub fn bucket_vertex(block: &PerVertexBlock, k: usize) -> Option<([f32; 3], [f32
 pub fn structure_vertex_bytes(mesh: &LevelMesh, bucket: Option<(&PerVertexBlock, usize)>) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(mesh.vertices.len() * H2_LEVEL_STRIDE as usize);
     for (i, v) in mesh.vertices.iter().enumerate() {
-        let own = [v.color.i, v.color.j, v.color.k];
+        let own = [v.vert_color.i, v.vert_color.j, v.vert_color.k];
         let (color, incident) = match bucket.and_then(|(block, first)| Some((block, bucket_vertex(block, first + i)?))) {
             Some((block, (color, incident))) => (if block.has_color { color } else { [0.0; 3] }, if block.has_incident_direction { incident } else { own }),
             None => ([0.0; 3], own),
@@ -859,7 +859,7 @@ impl MaterialPasses for H2LevelPassMaterial {
 mod tests {
     use super::*;
 
-    use blam_sim::geometry::geometry_definitions::LevelVertex;
+    use blam_tags::render_model::RenderVertex;
 
     use blam_tags::math::{RealPoint2d, RealPoint3d, RealVector3d};
 
@@ -928,15 +928,13 @@ mod tests {
         let layout = h2_level_layout();
         assert_eq!(layout.attributes.last().map(|a| a.offset + 12), Some(H2_LEVEL_STRIDE));
         assert!(layout.attributes.iter().all(|a| a.location < 16));
-        let mesh = LevelMesh {
-            vertices: vec![LevelVertex {
-                position: RealPoint3d { x: 1.0, y: 2.0, z: 3.0 },
-                lightmap_texcoord: RealPoint2d { x: 0.25, y: 0.75 },
-                color: RealVector3d { i: 0.0, j: 0.6, k: 0.8 },
-                ..LevelVertex::default()
-            }],
-            ..LevelMesh::default()
-        };
+        let mut mesh = LevelMesh::default();
+        mesh.vertices = vec![RenderVertex {
+            position: RealPoint3d { x: 1.0, y: 2.0, z: 3.0 },
+            lightmap_texcoord: RealPoint2d { x: 0.25, y: 0.75 },
+            vert_color: RealVector3d { i: 0.0, j: 0.6, k: 0.8 },
+            ..RenderVertex::default()
+        }];
         let bytes = structure_vertex_bytes(&mesh, None);
         assert_eq!(bytes.len(), H2_LEVEL_STRIDE as usize);
         assert_eq!((float(&bytes, 0), float(&bytes, 8)), (1.0, 3.0));
@@ -956,7 +954,8 @@ mod tests {
         let block = PerVertexBlock { halves, stride: 12, has_color: true, has_incident_direction: true, ..PerVertexBlock::default() };
         assert_eq!(bucket_vertex(&block, 0), Some(([0.5, 0.25, 0.125], [0.0, 0.0, 1.0])));
         assert_eq!(bucket_vertex(&block, 1), None);
-        let mesh = LevelMesh { vertices: vec![LevelVertex { color: RealVector3d { i: 1.0, j: 0.0, k: 0.0 }, ..LevelVertex::default() }], ..LevelMesh::default() };
+        let mut mesh = LevelMesh::default();
+        mesh.vertices = vec![RenderVertex { vert_color: RealVector3d { i: 1.0, j: 0.0, k: 0.0 }, ..RenderVertex::default() }];
         let bytes = structure_vertex_bytes(&mesh, Some((&block, 0)));
         assert_eq!((float(&bytes, 96), float(&bytes, 104), float(&bytes, 108)), (0.0, 1.0, 0.5));
         let past = structure_vertex_bytes(&mesh, Some((&block, 1)));

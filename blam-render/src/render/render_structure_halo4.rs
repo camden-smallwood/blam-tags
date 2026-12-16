@@ -48,11 +48,11 @@ pub fn structure_technique(entry: Halo4Entry, has: &mut dyn FnMut(&str) -> bool)
 /// `vertexColor = float4(1, 1, 1, vertex.position.w)`), and `VERTEX_ALPHA`
 /// materials (`srf_blinn_detail_vertalpha`: z11_valhalla's waterfall) fade
 /// their edges by it.
-pub fn vertex_alpha(vertex: &blam_sim::geometry::geometry_definitions::LevelVertex) -> f32 {
+pub fn vertex_alpha(vertex: &blam_tags::render_model::RenderVertex) -> f32 {
     if let Some(w) = vertex_alpha_control::forced() {
         return w;
     }
-    vertex.color.i.clamp(0.0, 1.0)
+    vertex.vert_color.i.clamp(0.0, 1.0)
 }
 
 /// A test's control: level vertices built with w 1 (every vertex opaque),
@@ -134,16 +134,18 @@ mod tests {
     use super::*;
     use blam_sim::render::lighting_interface_halo4::cluster_entry;
 
-    /// A level vertex carries its raw second UV (`LevelVertex::texcoord1`) at
+    /// A level vertex carries its raw second UV (`RenderVertex::texcoord1`) at
     /// `TEXCOORD5`, offset 40, beside the texcoord at 32. The control: under
     /// `second_uv_control`, zero there, as before.
     #[test]
     fn level_vertices_carry_the_raw_second_uv() {
-        use blam_sim::geometry::geometry_definitions::{LevelMesh, LevelVertex};
+        use blam_sim::geometry::geometry_definitions::LevelMesh;
+        use blam_tags::render_model::RenderVertex;
         use blam_tags::math::RealPoint2d;
         use crate::render::views::object_view_halo4::second_uv_control;
-        let vertex = LevelVertex { texcoord: RealPoint2d { x: 0.5, y: 0.25 }, texcoord1: RealPoint2d { x: 3.5, y: -0.75 }, ..LevelVertex::default() };
-        let mesh = LevelMesh { vertices: vec![vertex], ..LevelMesh::default() };
+        let vertex = RenderVertex { texcoord: RealPoint2d { x: 0.5, y: 0.25 }, texcoord1: RealPoint2d { x: 3.5, y: -0.75 }, ..RenderVertex::default() };
+        let mut mesh = LevelMesh::default();
+        mesh.vertices = vec![vertex];
         let float = |bytes: &[u8], at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let bytes = level_vertices(&mesh, None);
         assert_eq!(bytes.len(), H4_LEVEL_STRIDE as usize);

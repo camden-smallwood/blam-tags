@@ -775,8 +775,8 @@ pub fn reach_water_layer_with(
                 Some(cluster) => cluster_part_lighting(part, &bsp.lighting, usize::from(cluster), false),
                 None => ReachPartLighting::Default,
             };
-            let Some(method) = loaded.structure.materials.get(usize::from(part.material)) else {
-                out.notes.push(format!("water: bsp {} material {} has no render method", bsp.index, part.material));
+            let Some(method) = loaded.structure.materials.get(usize::from(part.material_index)) else {
+                out.notes.push(format!("water: bsp {} material {} has no render method", bsp.index, part.material_index));
                 continue;
             };
             let key = format!("{}.{}", method.path, method.group).to_ascii_lowercase();
@@ -785,7 +785,7 @@ pub fn reach_water_layer_with(
             if tessellated {
                 tessellated_triangles += water.triangles.len() as u64;
             }
-            plan.push((bsp, water, part.material, method, lighting, tessellated));
+            plan.push((bsp, water, part.material_index, method, lighting, tessellated));
         }
     }
     let per_triangle = if expanded { patch_bytes_per_triangle() } else { instanced_bytes_per_triangle() };

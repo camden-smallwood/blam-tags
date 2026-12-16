@@ -31,7 +31,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use blam_sim::geometry::geometry_definitions::{LevelMesh, LevelPart};
+use blam_sim::geometry::geometry_definitions::LevelMesh;
+
+use blam_tags::render_model::RenderMeshPart;
 use blam_sim::scenario::scenario_lightmap_reach::{ReachBspLighting, ReachInstanceLighting};
 use blam_sim::tag_files::TagRef;
 use blam_tags::bitmap::BitmapFormat;
@@ -162,13 +164,13 @@ impl ReachPartLighting {
 /// unlit entry. Instances have no such gate
 /// (`update_cluster_instance_stream_and_determine_lighting_attributes`,
 /// `0x14080CF80`).
-pub fn cluster_part_lighting(part: &LevelPart, lighting: &ReachBspLighting, cluster: usize, foliage: bool) -> ReachPartLighting {
+pub fn cluster_part_lighting(part: &RenderMeshPart, lighting: &ReachBspLighting, cluster: usize, foliage: bool) -> ReachPartLighting {
     if foliage {
         return ReachPartLighting::Default;
     }
     let per_vertex = lighting.clusters.get(cluster).copied().flatten();
     match per_vertex {
-        Some(binding) if part.part_flags.per_vertex_lightmap_part => ReachPartLighting::PerVertex { block: binding.block },
+        Some(binding) if part.flags.per_vertex_lightmap_part => ReachPartLighting::PerVertex { block: binding.block },
         _ if lighting.per_pixel.is_some() => ReachPartLighting::PerPixel,
         _ => ReachPartLighting::Default,
     }
@@ -640,14 +642,15 @@ impl ReachStructureBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::geometry::geometry_definitions::{LevelVertex, MeshOwner};
+    use blam_sim::geometry::geometry_definitions::MeshOwner;
+    use blam_tags::render_model::{RenderMesh, RenderVertex};
     use blam_sim::scenario::scenario_lightmap_reach::ClusterPerVertex;
     use blam_tags::math::{RealPoint3d, RealVector3d};
     use blam_tags::render_model::GeometryPartType;
 
-    fn part(per_vertex: bool) -> LevelPart {
-        let mut part = LevelPart { material: 0, index_start: 0, index_count: 3, part_type: GeometryPartType::OpaqueNonShadowing, part_flags: Default::default(), sort: None };
-        part.part_flags.per_vertex_lightmap_part = per_vertex;
+    fn part(per_vertex: bool) -> RenderMeshPart {
+        let mut part = RenderMeshPart { material_index: 0, index_start: 0, index_count: 3, part_type: GeometryPartType::OpaqueNonShadowing, sort_position: None, flags: Default::default() };
+        part.flags.per_vertex_lightmap_part = per_vertex;
         part
     }
 
@@ -976,7 +979,7 @@ mod tests {
     /// texcoord last, an instance's own UVs in place of the mesh's.
     #[test]
     fn level_vertices_carry_handedness_and_the_lightmap_texcoord() {
-        let v = LevelVertex {
+        let v = RenderVertex {
             position: RealPoint3d { x: 1.0, y: 2.0, z: 3.0 },
             normal: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
             tangent: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
@@ -984,7 +987,7 @@ mod tests {
             lightmap_texcoord: RealPoint2d { x: 0.25, y: 0.75 },
             ..Default::default()
         };
-        let mesh = LevelMesh { vertices: vec![v], indices: vec![0], owner: MeshOwner::Cluster(0), ..Default::default() };
+        let mesh = LevelMesh { mesh: RenderMesh { vertices: vec![v], indices: vec![0], ..Default::default() }, owner: MeshOwner::Cluster(0), ..Default::default() };
         let float = |bytes: &[u8], at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let bytes = reach_level_vertices(&mesh, None);
         assert_eq!(bytes.len(), LEVEL_STRIDE);

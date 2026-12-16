@@ -242,7 +242,7 @@ fn forge_halo_assembles() {
         let (mut right, mut flipped) = (Vec::new(), Vec::new());
         for c in &sbsp.clusters {
             let Some(mesh) = c.mesh.and_then(|m| shared_level.geometry.meshes.get(usize::from(m))) else { continue };
-            if mesh.parts.iter().all(|p| p.part_flags.per_vertex_lightmap_part) {
+            if mesh.parts.iter().all(|p| p.flags.per_vertex_lightmap_part) {
                 continue;
             }
             for v in &mesh.vertices {
@@ -762,7 +762,7 @@ fn m35_070_cluster_probes_subtract_the_offset() {
         let vertices: Vec<usize> = mesh
             .parts
             .iter()
-            .filter(|p| p.part_flags.per_vertex_lightmap_part)
+            .filter(|p| p.flags.per_vertex_lightmap_part)
             .flat_map(|p| mesh.indices[p.index_start as usize..(p.index_start + p.index_count) as usize].iter().map(|&i| i as usize))
             .collect();
         if vertices.is_empty() {

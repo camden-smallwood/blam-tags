@@ -718,7 +718,7 @@ pub fn prefab_geometry_append_halo4(p: &BackendTags, merge: &StructurePrefabMerg
         for (m, mut mesh) in prefab.meshes.into_iter().enumerate().take(entry.mesh_count as usize) {
             mesh.owner = MeshOwner::InstanceDefinition(entry.first_definition + m as u16);
             for part in &mut mesh.parts {
-                part.material = entry.material_remap.get(part.material as usize).copied().unwrap_or(part.material);
+                part.material_index = entry.material_remap.get(part.material_index as usize).copied().unwrap_or(part.material_index);
             }
             let at = entry.first_mesh as usize + m;
             if geometry.meshes.len() <= at {

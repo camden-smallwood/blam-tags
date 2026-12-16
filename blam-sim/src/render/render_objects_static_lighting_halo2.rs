@@ -735,7 +735,7 @@ pub fn sample_ray(level: &Level, sampling: &mut Halo2Sampling, diffuse: &mut dyn
     }
     let (s, t) = (tri.s, tri.t);
     // The incident vector at the strip triangle.
-    let incident = interpolate(mesh, tri.strip_index, |i| mesh.vertices.get(i).map(|v| [v.color.i, v.color.j, v.color.k]), |a, b, c| bary3(a, b, c, s, t))
+    let incident = interpolate(mesh, tri.strip_index, |i| mesh.vertices.get(i).map(|v| [v.vert_color.i, v.vert_color.j, v.vert_color.k]), |a, b, c| bary3(a, b, c, s, t))
         .unwrap_or([0.0; 3]);
     // The lightmap colour.
     let lightmap = bsp.lightmap.as_ref();
@@ -778,7 +778,7 @@ pub fn sample_ray(level: &Level, sampling: &mut Halo2Sampling, diffuse: &mut dyn
         }
     };
     // The diffuse colour: the part's shader's diffuse map at the texcoord.
-    let shader = bsp.structure.materials.get(usize::from(part.material)).filter(|r| !r.path.is_empty());
+    let shader = bsp.structure.materials.get(usize::from(part.material_index)).filter(|r| !r.path.is_empty());
     let texcoord = interpolate(mesh, tri.strip_index, |i| mesh.vertices.get(i).map(|v| [v.texcoord.x, v.texcoord.y, 0.0]), |a, b, c| bary3(a, b, c, s, t));
     let diffuse_color = shader
         .and_then(|r| {

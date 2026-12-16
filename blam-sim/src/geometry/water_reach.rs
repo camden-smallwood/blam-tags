@@ -263,7 +263,7 @@ fn lightmap_bsp_ref(p: &BackendTags, level: &Level, bsp: BspIndex, warnings: &mu
 pub fn reach_water_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<(BspIndex, Vec<WaterPart>)> {
     let mut out = Vec::new();
     for b in &level.bsps {
-        if !b.geometry.meshes.iter().any(|m| m.parts.iter().any(|p| p.part_flags.is_water_surface)) {
+        if !b.geometry.meshes.iter().any(|m| m.parts.iter().any(|p| p.flags.is_water_surface)) {
             continue;
         }
         let (r, geometry) = if b.geometry.source == GeometrySource::Structure {

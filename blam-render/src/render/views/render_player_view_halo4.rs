@@ -1615,8 +1615,8 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         let mut parts = Vec::new();
         let mut instance_entry = None;
         for part in level_mesh.parts.iter().filter(|part| part.part_type != GeometryPartType::LightmapOnly) {
-            let part_entry = entry.unwrap_or_else(|| cluster_entry(lightmapped, part.part_flags.per_vertex_lightmap_part));
-            let Some((material, kind, deviation)) = material_for(scene, &mut stats, &mut notes, bsp.index, part.material, part_entry, vertex) else { continue };
+            let part_entry = entry.unwrap_or_else(|| cluster_entry(lightmapped, part.flags.per_vertex_lightmap_part));
+            let Some((material, kind, deviation)) = material_for(scene, &mut stats, &mut notes, bsp.index, part.material_index, part_entry, vertex) else { continue };
             stats.deviations += usize::from(deviation);
             instance_entry.get_or_insert(part_entry);
             parts.push(crate::render::render_mesh::MeshPart {
@@ -1627,7 +1627,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
                 // The record's plane, which the cluster and instance
                 // transparents hand `add_element` (Sapien `0x140C31510`,
                 // `0x140C322E0`).
-                sort: part.sort.map(|s| crate::render::render_mesh::SortPoint {
+                sort: part.sort_position.map(|s| crate::render::render_mesh::SortPoint {
                     position: [s.position.x, s.position.y, s.position.z],
                     farther: 0.0,
                     plane: Some(crate::render::render_mesh::SortPlane { plane: [s.plane.i, s.plane.j, s.plane.k, s.plane.d], radius: s.radius }),

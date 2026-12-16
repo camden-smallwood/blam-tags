@@ -748,8 +748,10 @@ pub struct NodeOrientation {
 /// One mesh from `render geometry/meshes[i]`, decoded for a renderer:
 /// vertices decompressed through the compression bounds, strips decoded
 /// to triangle lists. Index in the parent vec aligns 1:1 with the tag's
-/// `meshes[i]` order.
-#[derive(Debug, Clone)]
+/// `meshes[i]` order. The one CPU mesh every game's geometry decodes into:
+/// models, Halo 2 sections, Halo CE gbxmodel geometries and level meshes
+/// (Ares `geometry/geometry_definitions`).
+#[derive(Debug, Clone, Default)]
 pub struct RenderMesh {
     pub vertices: Vec<RenderVertex>,
     /// Triangle-list indices into [`Self::vertices`]. For triangle-list
@@ -782,6 +784,10 @@ pub struct RenderMesh {
     /// instead (Ares `render/render_mesh.cpp:536`,
     /// `draw_bundle_recorder.cpp:429`).
     pub has_vertex_color: bool,
+    /// The mesh's `vertex type` (`e_vertex_type`): which vertex stage draws
+    /// it. World where the format stores none (Halo 2 and Halo CE meshes
+    /// and the model readers here, which leave it to the caller).
+    pub vertex_type: MeshVertexType,
 }
 
 impl RenderMesh {
@@ -801,13 +807,15 @@ impl RenderMesh {
             rigid_node_index,
             use_region_index_for_sorting: false,
             has_vertex_color: false,
+            vertex_type: MeshVertexType::World,
         }
     }
 }
 
 /// Decompressed render vertex. UV is **unflipped**.
-/// `node_indices`/`node_weights` are zero-padded to 4.
-#[derive(Debug, Clone, Copy)]
+/// `node_indices`/`node_weights` are zero-padded to 4. A level mesh's
+/// vertices leave the node fields unread.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RenderVertex {
     pub position: RealPoint3d,
     pub texcoord: RealPoint2d,
@@ -855,6 +863,27 @@ pub struct RenderMeshPart {
     /// [`RenderMesh`] is self-contained — no second walk of the raw
     /// `Geometry.part_sorting_position` block needed.
     pub sort_position: Option<SortingPosition>,
+    /// The part's `flags`, where a reader sets them (level meshes); empty
+    /// otherwise.
+    pub flags: MeshPartFlags,
+}
+
+/// A mesh part's `flags` (`part flags`, by name: the bits move between
+/// games), as the level renderers read them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeshPartFlags {
+    pub is_water_surface: bool,
+    pub per_vertex_lightmap_part: bool,
+    /// Reach / Halo 4 `transparent` (`is transparent`).
+    pub transparent: bool,
+    pub cannot_render_single_pass: bool,
+    pub cannot_render_two_pass: bool,
+    pub subparts_has_uberlights_info: bool,
+    pub has_transparent_sorting_plane: bool,
+    pub ignored_by_lightmapper: bool,
+    /// Halo 2 `override triangle list` (every kit structure part has it,
+    /// 5-h2 §C1).
+    pub override_triangle_list: bool,
 }
 
 /// Per-subpart triangle-list geometry, decorator-specific. Each subpart
@@ -1157,6 +1186,7 @@ impl RenderModel {
                         index_count,
                         part_type: GeometryPartType::OpaqueNonShadowing,
                         sort_position: None,
+                        flags: MeshPartFlags::default(),
                     }
                 })
                 .collect();
@@ -1684,6 +1714,7 @@ fn read_h2_section(section: &TagStruct<'_>) -> RenderMesh {
                     index_count: indices.len() as u32 - index_start,
                     part_type,
                     sort_position: None,
+                    flags: MeshPartFlags::default(),
                 });
             }
         }
@@ -1777,8 +1808,9 @@ pub(crate) fn heaviest_four_influences(influences: impl IntoIterator<Item = (i32
 
 /// One H2 `raw vertices[i]` element → [`RenderVertex`]. Full-float object-space
 /// position; authored tangent/binormal basis; UV unflipped. Skinning is filled
-/// by the caller, which knows the section's classification and node map.
-fn read_h2_render_vertex(v: &TagStruct<'_>) -> RenderVertex {
+/// by the caller, which knows the section's classification and node map; the
+/// lightmap fields are left zero (a level section's reader fills them).
+pub fn read_h2_render_vertex(v: &TagStruct<'_>) -> RenderVertex {
     RenderVertex {
         position: v.read_point3d("position"),
         texcoord: v.read_point2d("texcoord"),
@@ -2095,6 +2127,7 @@ fn read_gbxmodel_geometry(geo: &TagStruct<'_>, uv_scale: [f32; 2], local_nodes: 
                 index_count: indices.len() as u32 - index_start,
                 part_type: GeometryPartType::OpaqueNonShadowing,
                 sort_position: Some(gbxmodel_part_sort_position(&part)),
+                flags: MeshPartFlags::default(),
             });
         }
     }
@@ -2802,6 +2835,7 @@ where
             rigid_node_index,
             use_region_index_for_sorting,
             has_vertex_color,
+            vertex_type: MeshVertexType::World,
         };
         let Some(pmt) = pmt_block.element(mi) else {
             out.push(empty_mesh());
@@ -2911,7 +2945,7 @@ where
                 let sort_position = if transparent_sorting_index >= 0 {
                     sort_positions.get(transparent_sorting_index as usize).copied()
                 } else { None };
-                parts.push(RenderMeshPart { material_index, index_start, index_count, part_type, sort_position });
+                parts.push(RenderMeshPart { material_index, index_start, index_count, part_type, sort_position, flags: MeshPartFlags::default() });
             }
         } else {
             // Triangle-strip (object render_model) meshes: de-strip per subpart
@@ -2968,6 +3002,7 @@ where
                     index_count: part_index_count,
                     part_type,
                     sort_position,
+                    flags: MeshPartFlags::default(),
                 });
             }
         }
@@ -2980,6 +3015,7 @@ where
             rigid_node_index,
             use_region_index_for_sorting,
             has_vertex_color,
+            vertex_type: MeshVertexType::World,
         });
     }
     Ok(out)
