@@ -915,6 +915,50 @@ pub fn light_particle(bsp: &Halo1LightingBsp, collision: &BspCollision, point: [
     (light, diffuse)
 }
 
+/// A Halo CE level's object-lighting context (`Send`): each placed
+/// definition's flags, read once (a definition an edit brings in is read
+/// on demand). [`Self::sample`] is the engine's own per-object rule, so it
+/// equals the assembly's `object_lights[index]` for the level it built.
+pub struct CeObjectLighting {
+    flags: HashMap<String, Halo1DefinitionFlags>,
+    pub warnings: Vec<String>,
+}
+
+impl CeObjectLighting {
+    /// The flags of every created object's definition in `level`.
+    pub fn new(level: &Level, provider: &BackendTags) -> Self {
+        let mut warnings = Vec::new();
+        let flags = halo1_definition_flags_load(provider, level, &mut warnings);
+        Self { flags, warnings }
+    }
+
+    /// The lighting of the object `object` creates from `placement`
+    /// (`halo1_object_light_at`, as `halo1_object_lighting` runs it over the
+    /// assembly's BSP samplers): its record from the first loaded BSP it
+    /// belongs to. For the level's own (`level.scenario.placements[o.placement]`,
+    /// `level.objects[i]`) it is the assembly's `object_lights[i]`.
+    pub fn sample(&mut self, level: &Level, assembly: &crate::scenario::scenario_level_assembly_halo1::Halo1LevelAssembly, provider: &BackendTags, placement: &Placement, object: &CreatedObject) -> Halo1ObjectLight {
+        if let Some(definition) = placement.definition.as_ref() {
+            let key = definition.path.to_ascii_lowercase();
+            if !self.flags.contains_key(&key) {
+                let read = halo1_definition_flags_read(provider, definition, &mut self.warnings);
+                self.flags.insert(key, read);
+            }
+        }
+        let samplers: Vec<&Halo1LightingBsp> = assembly.bsps.iter().map(|b| &b.lighting).collect();
+        halo1_object_light_at(level, &samplers, &self.flags, placement, object)
+    }
+
+    /// [`Self::sample`] for the level's own object `index`; `None` past the
+    /// level's objects or for an object whose placement is missing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sample_level_object(&mut self, level: &Level, assembly: &crate::scenario::scenario_level_assembly_halo1::Halo1LevelAssembly, provider: &BackendTags, index: usize) -> Option<Halo1ObjectLight> {
+        let object = level.objects.get(index)?;
+        let placement = level.scenario.placements.get(object.placement as usize)?;
+        Some(self.sample(level, assembly, provider, placement, object))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

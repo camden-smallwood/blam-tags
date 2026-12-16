@@ -32,6 +32,7 @@ pub mod widgets_halo1;
 pub mod lights_halo1;
 pub mod flags_halo1;
 pub mod objects_halo1;
+pub mod object_definitions_halo1;
 pub mod object_features;
 pub mod object_features_gen3;
 pub mod object_features_halo1;
