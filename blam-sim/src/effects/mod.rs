@@ -7,6 +7,7 @@ pub mod effects;
 pub mod effect_scenery;
 pub mod particles;
 pub mod cheap_particles_reach;
+pub mod cheap_attachments_reach;
 pub mod light_volumes;
 pub mod tracers_halo4;
 pub mod strips;
