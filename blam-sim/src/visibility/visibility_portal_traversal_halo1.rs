@@ -181,3 +181,26 @@ impl Walk<'_> {
         (hull.len() >= 3).then_some(hull)
     }
 }
+
+/// The mirror `view` sees (`structure_visibility_find_mirror` MCC
+/// `0x896110`): the last mirror whose polygon is not wholly outside one of
+/// the view's frustum planes. The game walks the camera cluster's PVS; this
+/// takes every cluster of the active BSPs (a mirror behind a wall still
+/// renders its view, which only costs time: the reflection pass draws only
+/// where a mirror surface is drawn).
+pub fn visible_mirror(assembly: &crate::scenario::scenario_level_assembly_halo1::Halo1LevelAssembly, view: &crate::render::render_view::View) -> Option<[f32; 4]> {
+    let frustum = view.frustum();
+    let mut found = None;
+    for cluster in assembly.bsps.iter().flat_map(|bsp| bsp.clusters.iter()) {
+        for mirror in &cluster.mirrors {
+            if mirror.vertices.is_empty() {
+                continue;
+            }
+            let outside = frustum.iter().any(|p| mirror.vertices.iter().all(|v| p[0] * v[0] + p[1] * v[1] + p[2] * v[2] - p[3] > 0.0));
+            if !outside {
+                found = Some(mirror.plane);
+            }
+        }
+    }
+    found
+}
