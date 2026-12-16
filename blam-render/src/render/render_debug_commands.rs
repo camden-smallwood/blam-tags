@@ -12,6 +12,7 @@
 use blam_sim::scenario::scenario_subjects::SubjectRef;
 
 use crate::render::render_debug::{OverlayInput, OverlayLines};
+use crate::render::render_picking::AnalyticSubject;
 
 /// A pickable shape a debug builder hands back, made by the host's picking
 /// type (the host picks and boxes them). Positions are world space.
@@ -53,7 +54,7 @@ pub struct WorldLabel {
 /// What debug builders append: lines, labels, and `M`, the host's pickable
 /// markers ([`DebugMarker`]).
 #[derive(Clone, Debug, PartialEq)]
-pub struct OverlayOut<M> {
+pub struct OverlayOut<M = AnalyticSubject> {
     pub lines: OverlayLines,
     pub labels: Vec<WorldLabel>,
     /// Pickable shapes: clicks and bands reach them.
@@ -85,7 +86,7 @@ impl<M> OverlayOut<M> {
 
 /// One frame's overlay.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FrameOverlay<M> {
+pub struct FrameOverlay<M = AnalyticSubject> {
     pub out: OverlayOut<M>,
     pub see_through: bool,
     pub labels: bool,
