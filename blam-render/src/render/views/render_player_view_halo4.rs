@@ -123,7 +123,7 @@ pub enum H4Slot {
 }
 
 /// What the frame's own draw stages select.
-pub const LEVEL_TAGS: DrawableTags = DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE).union(DrawableTags::OBJECT).union(DrawableTags::SKY);
+pub use crate::render::views::render_player_view::SCENE_DRAWABLES as LEVEL_TAGS;
 
 /// What the sorted transparents draw: the level's transparent parts, the
 /// effects and patchy fog's apply. The engine queues them all on one
@@ -134,11 +134,10 @@ pub const LEVEL_TAGS: DrawableTags = DrawableTags::STRUCTURE.union(DrawableTags:
 /// `Transparent sort distance`). Their materials answer [`TRANSPARENT`]
 /// through `effects::sorted`. Level objects' shields join them
 /// (`level_shield`, [`DrawableTags::SHIELD`]).
-pub const TRANSPARENTS_SELECT: DrawableTags = LEVEL_TAGS.union(DrawableTags::PARTICLES).union(DrawableTags::PATCHY_FOG).union(DrawableTags::SHIELD);
+pub use crate::render::views::render_player_view_reach::TRANSPARENTS_SELECT;
 
-fn draw(name: &'static str, targets: TargetSet, pass: PassFilter, entry: EntryName) -> StageDesc {
-    StageDesc { name, kind: StageKind::Draw, targets, select: Select { tags: LEVEL_TAGS, pass }, entry, ..StageDesc::default() }
-}
+// Reach's level draw stage (same tags, same shape).
+use crate::render::views::render_player_view_reach::draw;
 
 /// Halo 4's level frame (see the module doc): the lit target cleared to
 /// `lit_clear`, the composite drawn on scene instance `screen` (the screen

@@ -14,18 +14,8 @@ use crate::render::{PassFilter, Select, StageDesc, StageKind, TargetSet};
 /// weight` (rasterizer globals default bitmap 7 in both kits), 18 × 10,
 /// its green channel (grey: r = g = b), rows top first. The two kits' are
 /// identical; Halo 3's differs.
-pub const H4_EXPOSURE_WEIGHTS: [u8; 180] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 2, 8, 22, 38, 58, 75, 84, 84, 75, 58, 38, 22, 8, 2, 0, 0,
-    0, 0, 5, 16, 35, 61, 88, 111, 126, 126, 111, 88, 61, 35, 16, 4, 0, 0,
-    0, 2, 10, 25, 51, 85, 125, 157, 176, 176, 157, 125, 85, 51, 25, 8, 2, 0,
-    0, 3, 13, 35, 67, 111, 158, 199, 221, 221, 199, 158, 111, 67, 35, 13, 2, 0,
-    1, 4, 17, 41, 80, 130, 186, 229, 255, 255, 229, 186, 130, 80, 41, 17, 3, 0,
-    1, 5, 17, 43, 83, 135, 192, 239, 255, 255, 239, 192, 135, 83, 43, 17, 4, 0,
-    1, 3, 15, 36, 71, 117, 164, 206, 229, 229, 206, 164, 117, 71, 36, 15, 3, 0,
-    0, 2, 8, 25, 50, 84, 120, 152, 169, 169, 152, 120, 84, 50, 25, 8, 2, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
+/// Reach's table: the same bitmap, byte for byte.
+pub use crate::render::screen_postprocess_reach::REACH_EXPOSURE_WEIGHTS as H4_EXPOSURE_WEIGHTS;
 
 /// The exposure stage's name; the frame holds one, swapped per view for
 /// the camera cluster's sensitivity ([`h4_exposure_stage`]).

@@ -154,10 +154,8 @@ pub const SHIELD: EntryName = EntryName("halo4_object_shield");
 /// `shield_pass_state`: `ONE, ONE` added on colour and alpha, every channel
 /// written, depth tested (reversed: `GreaterEqual`, GL's `LEQUAL`) and not
 /// written, both faces.
-pub fn shield_state() -> PassState {
-    let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-    PassState { cull: CullKey::NONE, ..PassState::blended(BlendKey::new(Some(wgpu::BlendState { color: add, alpha: add }))) }
-}
+/// Reach's, the same state.
+pub use crate::render::render_objects_reach::shield_impact::shield_state;
 
 /// The shield's stage: the accumulation, the scene's depth attached read
 /// only (tested, and sampled by the depth fade).
@@ -517,9 +515,8 @@ impl MaterialPasses for H4ShieldMaterial {
 }
 
 /// The frame's `current_shield_damage` (0 when nothing sets it).
-pub fn shield_damage(frame: &ModelGpuFrame) -> f32 {
-    frame.function_values.as_ref().and_then(|values| values.get(SHIELD_DAMAGE)).copied().unwrap_or(0.0)
-}
+/// Reach's, the same read.
+pub use crate::render::render_objects_reach::shield_impact::reach_shield_damage as shield_damage;
 
 /// Whether `frame`'s object shows its shield (`draw_shield`'s gate).
 pub fn shows_shield(frame: &ModelGpuFrame) -> bool {
