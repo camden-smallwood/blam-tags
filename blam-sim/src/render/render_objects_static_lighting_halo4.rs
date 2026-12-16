@@ -582,8 +582,8 @@ impl ShadowType {
 /// `0x1408A64A0`) with no cinematic and no object flags: by object type,
 /// `default` gives bipeds and vehicles both shadows, weapons and crates the
 /// blob, machines the dynamic one; `always` and `blur` both shadows for
-/// every type but equipment, projectiles (no placed type) and sound
-/// scenery; `never` and `does not cast shadow` none. No mode gives type 3.
+/// every type but equipment, projectiles and sound scenery (the type
+/// bits 3, 5 and 10, `ida_q_halo4.md` §1); `never` and `does not cast shadow` none. No mode gives type 3.
 /// Halo 3's rule is [`casts_lightmap_shadow`](crate::render::render_objects_static_lighting::casts_lightmap_shadow).
 pub fn halo4_shadow_type(kind: ObjectType, mode: LightmapShadowMode, does_not_cast_shadow: bool) -> ShadowType {
     if does_not_cast_shadow {
@@ -596,7 +596,7 @@ pub fn halo4_shadow_type(kind: ObjectType, mode: LightmapShadowMode, does_not_ca
             ObjectType::Machine => ShadowType::Dynamic,
             _ => ShadowType::None,
         },
-        LightmapShadowMode::Always | LightmapShadowMode::Blur if !matches!(kind, ObjectType::Equipment | ObjectType::SoundScenery) => ShadowType::DynamicAndLightmap,
+        LightmapShadowMode::Always | LightmapShadowMode::Blur if !matches!(kind, ObjectType::Equipment | ObjectType::Projectile | ObjectType::SoundScenery) => ShadowType::DynamicAndLightmap,
         _ => ShadowType::None,
     }
 }

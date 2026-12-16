@@ -1,6 +1,7 @@
 //! Object type definitions and their part chains, the object datum, functions, attachments and widgets (Ares `objects/`).
 
 pub mod object_placement;
+pub mod object_types;
 #[cfg(test)]
 mod object_placement_riverworld_tests;
 pub mod object_definitions;

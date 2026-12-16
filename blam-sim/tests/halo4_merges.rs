@@ -284,7 +284,7 @@ fn halo4_structure_meta_merges_objects_markers_and_cones() {
     assert_eq!(merge.light_cones.len(), cones);
 
     // The placements stay in creation order, and every name points back.
-    let order = ObjectType::creation_order(m.family);
+    let order = ObjectType::creation_order(m.game);
     let ranks: Vec<usize> = m.placements.iter().map(|p| order.iter().position(|&o| o == p.kind).unwrap_or(order.len())).collect();
     assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "placements out of creation order");
     for (i, p) in m.placements.iter().enumerate() {

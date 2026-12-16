@@ -7,7 +7,9 @@
 use crate::effects::particle_emitter_material::CornerFeed as _;
 use blam_sim::effects::effect_scenery::{EffectScenery, PlacedScenery, ProjectileFeatures, SceneryObjects, particle_space, placed_by};
 #[cfg(test)]
-use blam_sim::effects::effect_scenery::{LoadedScenery, object_group_tag};
+use blam_sim::effects::effect_scenery::LoadedScenery;
+#[cfg(test)]
+use blam_sim::objects::object_types::object_group_tag;
 use crate::host::RenderObjects;
 #[cfg(test)]
 use std::collections::HashMap;
@@ -528,11 +530,11 @@ mod tests {
     /// Group names give their tags; a name that is no object group none.
     #[test]
     fn object_groups_name_their_tags() {
-        assert_eq!(object_group_tag("effect_scenery"), Some(*b"efsc"));
-        assert_eq!(object_group_tag("scenery"), Some(*b"scen"));
-        assert_eq!(object_group_tag("device_machine"), Some(*b"mach"));
-        assert_eq!(object_group_tag("effect"), None);
-        assert_eq!(object_group_tag("Scenery"), None, "names are the definitions' own, lower case");
+        assert_eq!(object_group_tag(GameId::Halo3, "effect_scenery"), Some(*b"efsc"));
+        assert_eq!(object_group_tag(GameId::Halo3, "scenery"), Some(*b"scen"));
+        assert_eq!(object_group_tag(GameId::Halo3, "device_machine"), Some(*b"mach"));
+        assert_eq!(object_group_tag(GameId::Halo3, "effect"), None);
+        assert_eq!(object_group_tag(GameId::Halo3, "Scenery"), None, "names are the definitions' own, lower case");
     }
 
     /// A strip becomes the two triangles it draws, (0, 1, 2) and (2, 1, 3),

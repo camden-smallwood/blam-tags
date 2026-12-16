@@ -43,7 +43,7 @@ use blam_tags::{TagFile, TagStruct};
 
 use crate::effects::effect_scenery::placement_transform_of;
 use crate::effects::effect_scenery::runs_at_rest;
-use crate::effects::effect_scenery::object_group_tag;
+use crate::objects::object_types::object_group_tag;
 use crate::math::bounds::affine_inverse;
 use crate::tag_files::tag_fields::elements;
 use crate::math::bounds::normalize;
@@ -264,7 +264,7 @@ fn permutation_bsps(permutation: TagStruct<'_>) -> Vec<(usize, Arc<CollisionBspM
 /// What a definition at `path` of `group` brings: none without a collision
 /// model.
 fn read_definition(source: &TagSource, game: GameId, path: &str, group: &str) -> Result<Option<DefinitionCollision>, String> {
-    let group_tag = object_group_tag(group).ok_or_else(|| format!("`{group}` is not an object group"))?;
+    let group_tag = object_group_tag(game, group).ok_or_else(|| format!("`{group}` is not an object group"))?;
     // The store's own read (its backend, no instance table).
     let load = |path: &str, group: &str, tag: [u8; 4]| {
         use blam_tags::tag_files::TagFilesBackend as _;

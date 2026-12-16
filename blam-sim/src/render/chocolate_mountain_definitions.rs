@@ -18,6 +18,7 @@
 
 use crate::geometry::geometry_sampling::Sh9Light;
 use crate::objects::object_placement::ObjectType;
+use crate::objects::object_types::object_type_definitions;
 use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::BackendTags;
@@ -59,62 +60,15 @@ impl ChocolateMountain {
     }
 }
 
-/// `object_type_enum_definition` of Halo 3 and Reach (definitions
-/// `halo3_mcc`/`haloreach_mcc` `scenario.json`).
-const HALO3_TYPES: [&str; 14] =
-    ["biped", "vehicle", "weapon", "equipment", "terminal", "projectile", "scenery", "machine", "control", "sound_scenery", "crate", "creature", "giant", "effect_scenery"];
-
-/// ODST's (`arg_device` at 4).
-const ODST_TYPES: [&str; 15] = [
-    "biped",
-    "vehicle",
-    "weapon",
-    "equipment",
-    "arg_device",
-    "terminal",
-    "projectile",
-    "scenery",
-    "machine",
-    "control",
-    "sound_scenery",
-    "crate",
-    "creature",
-    "giant",
-    "effect_scenery",
-];
-
-fn type_name(kind: ObjectType) -> &'static str {
-    match kind {
-        ObjectType::Biped => "biped",
-        ObjectType::Vehicle => "vehicle",
-        ObjectType::Weapon => "weapon",
-        ObjectType::Equipment => "equipment",
-        ObjectType::Scenery => "scenery",
-        ObjectType::Machine => "machine",
-        ObjectType::Control => "control",
-        ObjectType::Terminal => "terminal",
-        ObjectType::SoundScenery => "sound_scenery",
-        ObjectType::Crate => "crate",
-        ObjectType::Creature => "creature",
-        ObjectType::Giant => "giant",
-        ObjectType::EffectScenery => "effect_scenery",
-        ObjectType::LightFixture => "light_fixture",
-        ObjectType::ArgDevice => "arg_device",
-        ObjectType::Dispenser => "dispenser",
-        ObjectType::Spawner => "spawner",
-    }
-}
-
-/// `kind`'s index in `game`'s object type enum, by option name (the index
-/// the game reads the block at: the object header's type byte).
+/// `kind`'s index in `game`'s object type enum (the index the game reads
+/// the block at: the object header's type byte), from the game's
+/// `object_type_definitions` ([`object_type_definitions`]); `None` outside
+/// Halo 3, ODST and Reach, which alone have a chocolate mountain.
 pub fn object_type_index(game: GameId, kind: ObjectType) -> Option<usize> {
-    let names: &[&str] = match game {
-        GameId::Halo3 | GameId::HaloReach => &HALO3_TYPES,
-        GameId::Halo3Odst => &ODST_TYPES,
-        _ => return None,
-    };
-    let name = type_name(kind);
-    names.iter().position(|n| *n == name)
+    if !matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach) {
+        return None;
+    }
+    object_type_definitions(game).iter().position(|d| d.object_type == kind)
 }
 
 fn mountain_data(e: &blam_tags::TagStruct<'_>) -> MountainData {

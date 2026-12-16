@@ -93,7 +93,7 @@ impl Halo3Kind {
             b"vehi" => Self::Vehicle,
             b"weap" => Self::Weapon,
             b"eqip" => Self::Equipment,
-            b"mach" | b"ctrl" | b"lifi" => Self::Device,
+            b"mach" | b"ctrl" => Self::Device,
             b"term" => Self::Terminal,
             b"crea" => Self::Creature,
             b"gint" => Self::Giant,

@@ -19,7 +19,6 @@ use crate::models::models::{ModelVariant, read_model_variants};
 use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::models::render_models::{node_world_transforms, skeleton_nodes};
 use crate::objects::object_functions::ObjectFunctions;
-use crate::objects::object_placement::ObjectType;
 use crate::render::render_objects_reach::reach_model_lod_postprocess;
 use crate::render::render_objects_static_lighting::LightmapShadowMode;
 use crate::tag_files::{BackendTags, TagRef};
@@ -174,29 +173,6 @@ impl Halo3ObjectDefinition {
     pub fn variant_children(&self, name: &str) -> &[VariantObject] {
         self.variant_index(name).and_then(|v| self.variant_objects.get(v)).map_or(&[], |(_, objects)| objects.as_slice())
     }
-}
-
-/// An object definition's type by its group name (the scenario palettes'
-/// names); `None` for a group that is no object type.
-pub fn object_type_of_group(group: &str) -> Option<ObjectType> {
-    Some(match group {
-        "biped" => ObjectType::Biped,
-        "vehicle" => ObjectType::Vehicle,
-        "weapon" => ObjectType::Weapon,
-        "equipment" => ObjectType::Equipment,
-        "scenery" => ObjectType::Scenery,
-        "crate" => ObjectType::Crate,
-        "creature" => ObjectType::Creature,
-        "giant" => ObjectType::Giant,
-        "effect_scenery" => ObjectType::EffectScenery,
-        "sound_scenery" => ObjectType::SoundScenery,
-        "device_machine" => ObjectType::Machine,
-        "device_control" => ObjectType::Control,
-        "device_terminal" => ObjectType::Terminal,
-        "device_light_fixture" => ObjectType::LightFixture,
-        "device_arg_device" => ObjectType::ArgDevice,
-        _ => return None,
-    })
 }
 
 /// A render model's regions and markers, as the level's objects use them.

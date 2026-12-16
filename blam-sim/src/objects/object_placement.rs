@@ -73,7 +73,9 @@ use crate::geometry::geometry_sampling::Sh9Light;
 use crate::math::bounds::{BoundingSphere, IDENTITY_TRANSFORM, compose, affine_inverse, frame, transform_point};
 use crate::models::render_model_markers::skin_rows;
 use crate::objects::object_change_colors::{definition_change_colors, object_change_colors};
-use crate::objects::object_definitions::{Halo3ObjectDefinition, Halo3ObjectModel, ObjectTables, VariantChild, VariantObject, object_type_of_group};
+use crate::objects::object_definitions::{Halo3ObjectDefinition, Halo3ObjectModel, ObjectTables, VariantChild, VariantObject};
+use crate::objects::object_types::{object_type_definitions, object_type_of_group};
+use blam_tags::game::GameId;
 use crate::objects::object_functions::{DeviceRestValues, FunctionValues, halo3_rest_inputs};
 use crate::objects::object_rest_pose::stored_poses;
 use crate::render::render_objects::{ObjectFade, object_fade};
@@ -109,56 +111,29 @@ pub enum ObjectType {
     Dispenser,
     /// Halo 4.
     Spawner,
+    /// No placement block.
+    Garbage,
+    /// No placement block.
+    Projectile,
+    /// Halo CE; no placement block.
+    Placeholder,
 }
 
 impl ObjectType {
-    /// The family's object types in its engine's enum order: the order both
-    /// creation passes walk them, each block in element order.
-    ///
-    /// - CE MCC table `0xC50FDC` (garbage, projectile and placeholder have no
-    ///   block).
-    /// - H2 M `0xEAB48C` (13 entries).
-    /// - H3 G `off_180815160`; ODST `0x1419A3D60` (arg device at 4); Reach X
-    ///   `0x82BD76A0`; H4 M `0x1425DB420` (16 entries).
-    pub fn creation_order(family: LevelFamily) -> &'static [ObjectType] {
-        use ObjectType::*;
-        match family {
-            LevelFamily::Halo1 => &[Biped, Vehicle, Weapon, Equipment, Scenery, Machine, Control, LightFixture, SoundScenery],
-            LevelFamily::Halo2 => &[Biped, Vehicle, Weapon, Equipment, Scenery, Machine, Control, LightFixture, SoundScenery, Crate, Creature],
-            LevelFamily::Halo3 => {
-                &[Biped, Vehicle, Weapon, Equipment, ArgDevice, Terminal, Scenery, Machine, Control, SoundScenery, Crate, Creature, Giant, EffectScenery]
-            }
-            LevelFamily::Reach => &[Biped, Vehicle, Weapon, Equipment, Terminal, Scenery, Machine, Control, SoundScenery, Crate, Creature, Giant, EffectScenery],
-            LevelFamily::Halo4 => &[
-                Biped, Vehicle, Weapon, Equipment, Terminal, Scenery, Machine, Control, Dispenser, SoundScenery, Crate, Creature, Giant, EffectScenery,
-                Spawner,
-            ],
-        }
+    /// `game`'s placeable object types in its engine's enum order
+    /// ([`object_type_definitions`]): the order both creation passes walk
+    /// them, each block in element order. Garbage, projectiles and Halo CE's
+    /// placeholders have no placement block. Halo 3 has its own (terminal at
+    /// 4, `0x180815160`, `ida_q_halo3_odst.md`); ODST's has the arg device at
+    /// 4.
+    pub fn creation_order(game: GameId) -> Vec<ObjectType> {
+        object_type_definitions(game).iter().map(|d| d.object_type).filter(|kind| kind.is_placeable()).collect()
     }
 
-    /// An object definition's group tag as its type; `None` for a group that
-    /// is no placeable object type (a projectile, garbage).
-    pub fn from_group_tag(tag: [u8; 4]) -> Option<ObjectType> {
-        Some(match &tag {
-            b"bipd" => ObjectType::Biped,
-            b"vehi" => ObjectType::Vehicle,
-            b"weap" => ObjectType::Weapon,
-            b"eqip" => ObjectType::Equipment,
-            b"scen" => ObjectType::Scenery,
-            b"mach" => ObjectType::Machine,
-            b"ctrl" => ObjectType::Control,
-            b"term" => ObjectType::Terminal,
-            b"ssce" => ObjectType::SoundScenery,
-            b"bloc" => ObjectType::Crate,
-            b"crea" => ObjectType::Creature,
-            b"gint" => ObjectType::Giant,
-            b"efsc" => ObjectType::EffectScenery,
-            b"lifi" => ObjectType::LightFixture,
-            b"argd" => ObjectType::ArgDevice,
-            b"dspn" => ObjectType::Dispenser,
-            b"spnr" => ObjectType::Spawner,
-            _ => return None,
-        })
+    /// A type with a scenario placement block: not garbage, a projectile or a
+    /// placeholder.
+    pub fn is_placeable(self) -> bool {
+        !matches!(self, ObjectType::Garbage | ObjectType::Projectile | ObjectType::Placeholder)
     }
 
     /// A device: its position comes from a device group.
@@ -1257,7 +1232,7 @@ fn create_variant_children(objects: &mut Vec<LevelObject>, tables: &mut ObjectTa
             None => continue,
         };
         for (element, child) in wanted.iter().enumerate() {
-            let Some(kind) = object_type_of_group(&child.child.group) else {
+            let Some(kind) = object_type_of_group(p.game(), &child.child.group) else {
                 tables.warnings.push(format!("object {index}: variant child {} {} is no object", child.child.group, child.child.path));
                 continue;
             };

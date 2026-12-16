@@ -1249,8 +1249,8 @@ impl Builder {
     fn finish(&mut self) {
         self.order_cluster_data();
         // Placements in the family's creation order.
-        for kind in ObjectType::creation_order(self.model.family) {
-            if let Some(list) = self.by_type.remove(kind) {
+        for kind in ObjectType::creation_order(self.model.game) {
+            if let Some(list) = self.by_type.remove(&kind) {
                 self.model.placements.extend(list);
             }
         }

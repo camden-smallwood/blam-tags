@@ -649,9 +649,8 @@ pub fn casts_lightmap_shadow(kind: ObjectType, mode: LightmapShadowMode, does_no
     match mode {
         LightmapShadowMode::Default => matches!(kind, ObjectType::Biped | ObjectType::Vehicle | ObjectType::Weapon),
         LightmapShadowMode::Never => false,
-        // Projectiles are never placed, so no type here names one.
         LightmapShadowMode::Always | LightmapShadowMode::Blur => {
-            !matches!(kind, ObjectType::Equipment | ObjectType::SoundScenery)
+            !matches!(kind, ObjectType::Equipment | ObjectType::Projectile | ObjectType::SoundScenery)
         }
     }
 }

@@ -18,7 +18,7 @@ use crate::render::render_objects_reach::ReachObjectMeshes;
 use blam_sim::effects::cheap_attachments_reach::{EffectShieldPart, always_shield, effect_shield_parts};
 use blam_sim::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use blam_sim::effects::effect_scenery::object_group_tag;
+use blam_sim::objects::object_types::object_group_tag;
 use crate::render::render_objects::Halo3LevelObjects;
 use crate::render::render_objects::region_mask;
 use crate::render::render_instance::DrawableTags;
@@ -72,7 +72,7 @@ pub fn place_level_shields(
     let mut jobs = Vec::new();
     for (index, object) in objects.objects.iter().enumerate() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(&definition.tag.group) else { continue };
+        let Some(group) = object_group_tag(blam_tags::game::GameId::HaloReach, &definition.tag.group) else { continue };
         let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
         // Its started effects' shields, then its own where it renders
         // always (`EffectShieldSource::own`).
@@ -287,7 +287,7 @@ pub mod tests {
         let mut found = Vec::new();
         for index in 0..objects.objects.len() {
             let Some(definition) = objects.definition_of(index) else { continue };
-            let Some(group) = object_group_tag(&definition.tag.group) else { continue };
+            let Some(group) = object_group_tag(blam_tags::game::GameId::HaloReach, &definition.tag.group) else { continue };
             let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
             found.extend(effect_shield_parts(&objects, index, &tag, &reader));
         }

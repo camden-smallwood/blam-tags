@@ -5,7 +5,6 @@
 
 use blam_tags::TagFile;
 
-use crate::objects::object_placement::ObjectType;
 use crate::render::render_objects_static_lighting::LightmapShadowMode;
 use crate::render::render_objects_static_lighting_halo4::{ShadowType, halo4_shadow_type};
 use crate::tag_files::tag_fields::has_flag;
@@ -48,7 +47,7 @@ pub struct H4ShadowCaster {
 
 pub fn h4_shadow_caster(object: &TagFile) -> Option<H4ShadowCaster> {
     let holder = object_block(object, "lightmap shadow mode")?;
-    let kind = ObjectType::from_group_tag(object.group().tag.to_be_bytes()).map_or(ShadowType::None, |kind| {
+    let kind = crate::objects::object_types::object_type_from_group_tag(blam_tags::game::GameId::Halo4, object.group().tag.to_be_bytes()).map_or(ShadowType::None, |kind| {
         halo4_shadow_type(kind, LightmapShadowMode::read(&holder), has_flag(holder, "flags", "does not cast shadow"))
     });
     kind.has_lightmap().then_some(H4ShadowCaster {

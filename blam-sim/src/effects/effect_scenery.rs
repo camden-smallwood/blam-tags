@@ -1,34 +1,9 @@
 //! Effect scenery and the objects whose attachments start effects (Ares
-//! `effects/effect_scenery.cpp`): an object definition's group by the name a
-//! scenario's palettes reference it by, and what of a level's placed
+//! `effects/effect_scenery.cpp`): what of a level's placed
 //! objects' effects exists at a time ([`EffectScenery`]): which objects are
 //! read, which of their attachments start, the projectiles their parts fire,
 //! the space their particles run in. A renderer builds its particle sets,
 //! light volumes and beams from these decisions.
-
-/// An object definition group's tag, by the group name the scenario's
-/// palettes reference.
-pub fn object_group_tag(group: &str) -> Option<[u8; 4]> {
-    Some(match group {
-        "biped" => *b"bipd",
-        "vehicle" => *b"vehi",
-        "weapon" => *b"weap",
-        "equipment" => *b"eqip",
-        "scenery" => *b"scen",
-        "crate" => *b"bloc",
-        "creature" => *b"crea",
-        "giant" => *b"gint",
-        "effect_scenery" => *b"efsc",
-        "sound_scenery" => *b"ssce",
-        "device_machine" => *b"mach",
-        "device_control" => *b"ctrl",
-        "device_terminal" => *b"term",
-        "device_light_fixture" => *b"lifi",
-        "device_arg_device" => *b"argd",
-        "garbage" => *b"garb",
-        _ => return None,
-    })
-}
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -38,6 +13,7 @@ use crate::effects::particles::{ParticleSystem, particle_ground};
 use crate::math::bounds::{max_axis_scale, normalize, transform_point};
 use crate::models::models::LoadedRenderModel;
 use crate::objects::object_placement::ObjectType;
+use crate::objects::object_types::object_group_tag;
 use crate::render::render_view::PlacementTurn;
 use crate::tag_files::object_load::ObjectHost;
 use crate::scenario::scenario::Placement;
@@ -413,7 +389,7 @@ impl<'a> EffectScenery<'a> {
     }
 
     fn load<H: ObjectHost + ?Sized>(&mut self, host: &H, path: &str, group: &str) -> Result<LoadedScenery, String> {
-        let group_tag = object_group_tag(group).ok_or_else(|| format!("`{group}` is not an object group"))?;
+        let group_tag = object_group_tag(self.game, group).ok_or_else(|| format!("`{group}` is not an object group"))?;
         let root = self.source.loose_root().ok_or("only a loose kit's objects are read")?;
         let tag = host.read_tag(self.source, path, group, group_tag).map_err(|error| error.to_string())?;
         // Effect scenery is read whatever it attaches (FX's rule); another

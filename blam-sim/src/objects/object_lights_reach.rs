@@ -26,7 +26,7 @@ use crate::objects::object_markers::MarkerFrame;
 use crate::math::real_math::cross;
 use crate::math::real_math::unit_unless_under_micro;
 use crate::math::bounds::{compose, normalize};
-use crate::effects::effect_scenery::object_group_tag;
+use crate::objects::object_types::object_group_tag;
 use crate::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::objects::object_placement::{LevelObjects, ObjectType};
 use crate::scenario::scenario_zone_state::Level;
@@ -859,7 +859,7 @@ pub fn reach_attached_lights(objects: &LevelObjects, reader: &TagLoader, level: 
     let mut out = Vec::new();
     for (index, object) in objects.objects.iter().enumerate() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(&definition.tag.group) else { continue };
+        let Some(group) = object_group_tag(blam_tags::game::GameId::HaloReach, &definition.tag.group) else { continue };
         let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
         counts.objects += 1;
         let markers = attachment_markers(objects, index, &tag);

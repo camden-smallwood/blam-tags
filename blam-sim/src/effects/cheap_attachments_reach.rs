@@ -47,7 +47,7 @@
 use std::sync::Arc;
 
 use crate::effects::cheap_particles_reach::{CheapEmitterAt, CheapField, read_reach_cheap_emitters};
-use crate::effects::effect_scenery::object_group_tag;
+use crate::objects::object_types::object_group_tag;
 use crate::effects::effects::EffectOnsets;
 use crate::effects::particles::SimFrame;
 use crate::math::function_definitions::NamedFunction;
@@ -221,7 +221,7 @@ pub fn level_camo(objects: &LevelObjects, reader: &TagLoader) -> LevelCamo {
     let mut out = LevelCamo::default();
     for index in 0..objects.objects.len() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(&definition.tag.group) else { continue };
+        let Some(group) = object_group_tag(blam_tags::game::GameId::HaloReach, &definition.tag.group) else { continue };
         let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
         let mut found = Vec::new();
         crate::effects::effects::for_each_attached_part(reader, &tag, |part| {
@@ -317,7 +317,7 @@ pub fn object_hosts(objects: &LevelObjects, reader: &TagLoader, intensity_of: &d
     let mut hosts = Vec::new();
     for index in 0..objects.objects.len() {
         let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = object_group_tag(&definition.tag.group) else { continue };
+        let Some(group) = object_group_tag(blam_tags::game::GameId::HaloReach, &definition.tag.group) else { continue };
         let Ok(tag) = reader.load(&definition.tag.path, &definition.tag.group, group) else { continue };
         let markers = effect_markers(objects, index, &tag, reader);
         let origin = objects.objects[index].transform;
