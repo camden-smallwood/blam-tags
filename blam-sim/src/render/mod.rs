@@ -48,6 +48,7 @@ pub mod render_shield_halo4;
 pub mod render_lens_flares_halo4;
 pub mod render_error_report;
 pub mod lighting_interface;
+pub mod lighting_interface_reach;
 pub mod chocolate_mountain_definitions;
 pub mod chocolate_mountain_definitions_reach;
 pub mod camera_fx_settings_odst;
