@@ -21,7 +21,7 @@ use crate::geometry::geometry_sampling_halo4::{
     fc0, fc1, fc2, fc3, Halo4AirProbe, Halo4Sample, Halo4Sampling, halo4_air_probes, halo4_blend_air_probes, halo4_sample, halo4_sample_one_air_probe, remove_hemisphere_from_sh,
 };
 use crate::objects::object_placement::{CreatedObject, ObjectType};
-use crate::render::render_objects_static_lighting::{euler_basis, object_lighting_inputs_load};
+use crate::render::render_objects_static_lighting::{LightmapShadowMode, euler_basis, object_lighting_inputs_load};
 use crate::render::render_objects_static_lighting_reach::{ReachDefinitionLighting, reach_object_rays};
 use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_lightmap_halo4::{DEFAULT_LIGHTING, Halo4Vmf, MINIMUM_DIRECT_UNDER_SHADOW, SUN_ANALYTICAL_LIGHT, Sh27};
@@ -546,6 +546,61 @@ impl Halo4ObjectLight {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Which objects cast a shadow
+
+/// `RenderObjectGetShadowTypeFromObjectDefinition`'s result, the game's
+/// `ObjectShadowType` (H4 X360 debug 0x83ABF928): which of the dynamic and
+/// lightmap shadows an object casts — `render_object_has_dynamic_shadow` is
+/// types 1 and 2, `render_object_has_lightmap_shadow` types 2, 3 and 4.
+/// [`Self::LightmapBlob`] (type 4) is the blob shadow
+/// (`render_object_has_blob_shadow`), drawn in its own resolution-throttled
+/// pass; a BSP flagged "make all shadows blob" treats every object so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowType {
+    None = 0,
+    Dynamic = 1,
+    DynamicAndLightmap = 2,
+    /// No `lightmap shadow mode` gives it with no cinematic or object flags.
+    Lightmap = 3,
+    LightmapBlob = 4,
+}
+
+impl ShadowType {
+    /// Types 2, 3 and 4: the third-person (lightmap) shadow.
+    pub fn has_lightmap(self) -> bool {
+        matches!(self, Self::DynamicAndLightmap | Self::Lightmap | Self::LightmapBlob)
+    }
+
+    /// Types 1 and 2: the dynamic shadow.
+    pub fn has_dynamic(self) -> bool {
+        matches!(self, Self::Dynamic | Self::DynamicAndLightmap)
+    }
+}
+
+/// `RenderObjectGetShadowTypeFromObjectDefinition` (X360 `0x83ABF928`, MCC
+/// `0x1408A64A0`) with no cinematic and no object flags: by object type,
+/// `default` gives bipeds and vehicles both shadows, weapons and crates the
+/// blob, machines the dynamic one; `always` and `blur` both shadows for
+/// every type but equipment, projectiles (no placed type) and sound
+/// scenery; `never` and `does not cast shadow` none. No mode gives type 3.
+/// Halo 3's rule is [`casts_lightmap_shadow`](crate::render::render_objects_static_lighting::casts_lightmap_shadow).
+pub fn halo4_shadow_type(kind: ObjectType, mode: LightmapShadowMode, does_not_cast_shadow: bool) -> ShadowType {
+    if does_not_cast_shadow {
+        return ShadowType::None;
+    }
+    match mode {
+        LightmapShadowMode::Default => match kind {
+            ObjectType::Biped | ObjectType::Vehicle => ShadowType::DynamicAndLightmap,
+            ObjectType::Weapon | ObjectType::Crate => ShadowType::LightmapBlob,
+            ObjectType::Machine => ShadowType::Dynamic,
+            _ => ShadowType::None,
+        },
+        LightmapShadowMode::Always | LightmapShadowMode::Blur if !matches!(kind, ObjectType::Equipment | ObjectType::SoundScenery) => ShadowType::DynamicAndLightmap,
+        _ => ShadowType::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,5 +664,31 @@ mod tests {
             permuted[c].swap(0, 1);
         }
         assert!((0..3).any(|c| (eval(&permuted, c) - want[c]).abs() > 1e-3));
+    }
+
+    /// The type table: bipeds and vehicles cast, weapons and crates take
+    /// the blob, machines only a dynamic shadow; `always` anything but
+    /// equipment and sound scenery. The controls: `never`, `does not cast
+    /// shadow`, scenery by default, and Halo 3's rule, which casts no crate.
+    #[test]
+    fn crates_cast_the_blob_shadow_halo_3_never_drew() {
+        use LightmapShadowMode as M;
+        assert_eq!(halo4_shadow_type(ObjectType::Biped, M::Default, false), ShadowType::DynamicAndLightmap);
+        assert_eq!(halo4_shadow_type(ObjectType::Crate, M::Default, false), ShadowType::LightmapBlob);
+        assert_eq!(halo4_shadow_type(ObjectType::Weapon, M::Default, false), ShadowType::LightmapBlob);
+        assert_eq!(halo4_shadow_type(ObjectType::Machine, M::Default, false), ShadowType::Dynamic);
+        assert_eq!(halo4_shadow_type(ObjectType::Scenery, M::Always, false), ShadowType::DynamicAndLightmap);
+        assert_eq!(halo4_shadow_type(ObjectType::Equipment, M::Always, false), ShadowType::None);
+        assert_eq!(halo4_shadow_type(ObjectType::SoundScenery, M::Blur, false), ShadowType::None);
+        assert_eq!(halo4_shadow_type(ObjectType::Biped, M::Never, false), ShadowType::None);
+        assert_eq!(halo4_shadow_type(ObjectType::Vehicle, M::Default, true), ShadowType::None);
+        assert_eq!(halo4_shadow_type(ObjectType::Scenery, M::Default, false), ShadowType::None);
+        assert!(!ShadowType::Dynamic.has_lightmap() && ShadowType::Dynamic.has_dynamic());
+        assert!(ShadowType::DynamicAndLightmap.has_lightmap() && ShadowType::DynamicAndLightmap.has_dynamic());
+        assert!(ShadowType::Lightmap.has_lightmap() && !ShadowType::Lightmap.has_dynamic());
+        assert!(ShadowType::LightmapBlob.has_lightmap() && !ShadowType::LightmapBlob.has_dynamic());
+        assert!(!ShadowType::None.has_lightmap() && !ShadowType::None.has_dynamic());
+        let halo3 = crate::render::render_objects_static_lighting::casts_lightmap_shadow(ObjectType::Crate, M::Default, false);
+        assert!(!halo3, "the control: Halo 3 casts no crate");
     }
 }

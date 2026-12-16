@@ -21,7 +21,7 @@ use blam_tags::math::{RealPoint3d, RealVector3d};
 use crate::geometry::geometry_sampling::{LevelSampling, object_struct, read_tag};
 use crate::geometry::geometry_sampling_reach::{ReachSampleOutcome, ReachSampling, reach_sample, reach_sample_air_probes, reach_sky_lighting_at_point};
 use crate::objects::object_placement::{CreatedObject, ObjectType};
-use crate::render::render_objects_static_lighting::{RAYCAST_SIDEWAYS, euler_basis, object_lighting_inputs_load};
+use crate::render::render_objects_static_lighting::{LightmapShadowMode, RAYCAST_SIDEWAYS, casts_lightmap_shadow, euler_basis, object_lighting_inputs_load};
 use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_constants::BspMask;
 use crate::scenario::scenario_lightmap_reach::{VmfTerms, reach_probe};
@@ -560,6 +560,19 @@ pub fn reach_object_draw_light(light: &ReachObjectLighting, distance: f32, rende
     ReachObjectLighting { dual_vmf: reach_scaled_vmf(r.dual_vmf, r.scale), bounce: Some(bounce), ..*light }
 }
 
+/// Reach's `render_object_has_lightmap_shadow` (inlined in haloreach.dll
+/// `0x18046F9C4` at `0x18046FA76`; `recheck-2026-12-14/ida_reach_shadow_cast.md`):
+/// Halo 3's rule ([`casts_lightmap_shadow`]) but for `default`, which casts
+/// for bipeds and vehicles only (`type <= 1`), not weapons. `never` casts
+/// nothing; `always` and `blur` take one branch, every type but equipment,
+/// projectiles and sound scenery. Roots only: the caller tests the parent.
+pub fn reach_casts_lightmap_shadow(kind: ObjectType, mode: LightmapShadowMode, does_not_cast_shadow: bool) -> bool {
+    match mode {
+        LightmapShadowMode::Default => !does_not_cast_shadow && matches!(kind, ObjectType::Biped | ObjectType::Vehicle),
+        _ => casts_lightmap_shadow(kind, mode, does_not_cast_shadow),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,5 +776,25 @@ mod tests {
         let none = reach_pass_light(&terms, None);
         assert_eq!(none.dual_vmf[2][3], 0.0);
         assert!(sun.direction[0] > none.direction[0], "the sun pulls the light toward +x");
+    }
+
+    /// `default` casts for bipeds and vehicles only; the control: Halo 3's
+    /// rule casts a weapon's. `blur` is `always` (haloreach.dll
+    /// `0x18046FAD0`: one branch), and neither casts sound scenery.
+    #[test]
+    fn default_casts_for_units_only() {
+        use LightmapShadowMode as M;
+        assert!(reach_casts_lightmap_shadow(ObjectType::Biped, M::Default, false));
+        assert!(reach_casts_lightmap_shadow(ObjectType::Vehicle, M::Default, false));
+        assert!(!reach_casts_lightmap_shadow(ObjectType::Weapon, M::Default, false));
+        assert!(casts_lightmap_shadow(ObjectType::Weapon, M::Default, false), "Halo 3's rule: the control");
+        assert!(reach_casts_lightmap_shadow(ObjectType::Scenery, M::Always, false));
+        assert!(reach_casts_lightmap_shadow(ObjectType::Biped, M::Blur, false));
+        assert!(!reach_casts_lightmap_shadow(ObjectType::SoundScenery, M::Always, false));
+        assert!(!reach_casts_lightmap_shadow(ObjectType::SoundScenery, M::Blur, false));
+        assert!(!reach_casts_lightmap_shadow(ObjectType::Equipment, M::Always, false));
+        assert!(!reach_casts_lightmap_shadow(ObjectType::Biped, M::Default, true));
+        assert!(!reach_casts_lightmap_shadow(ObjectType::Scenery, M::Always, true));
+        assert!(!reach_casts_lightmap_shadow(ObjectType::Biped, M::Never, false));
     }
 }

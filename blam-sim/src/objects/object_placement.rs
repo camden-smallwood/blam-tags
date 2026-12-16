@@ -136,6 +136,31 @@ impl ObjectType {
         }
     }
 
+    /// An object definition's group tag as its type; `None` for a group that
+    /// is no placeable object type (a projectile, garbage).
+    pub fn from_group_tag(tag: [u8; 4]) -> Option<ObjectType> {
+        Some(match &tag {
+            b"bipd" => ObjectType::Biped,
+            b"vehi" => ObjectType::Vehicle,
+            b"weap" => ObjectType::Weapon,
+            b"eqip" => ObjectType::Equipment,
+            b"scen" => ObjectType::Scenery,
+            b"mach" => ObjectType::Machine,
+            b"ctrl" => ObjectType::Control,
+            b"term" => ObjectType::Terminal,
+            b"ssce" => ObjectType::SoundScenery,
+            b"bloc" => ObjectType::Crate,
+            b"crea" => ObjectType::Creature,
+            b"gint" => ObjectType::Giant,
+            b"efsc" => ObjectType::EffectScenery,
+            b"lifi" => ObjectType::LightFixture,
+            b"argd" => ObjectType::ArgDevice,
+            b"dspn" => ObjectType::Dispenser,
+            b"spnr" => ObjectType::Spawner,
+            _ => return None,
+        })
+    }
+
     /// A device: its position comes from a device group.
     pub fn is_device(self) -> bool {
         matches!(self, ObjectType::Machine | ObjectType::Control | ObjectType::Terminal | ObjectType::LightFixture | ObjectType::ArgDevice | ObjectType::Dispenser)

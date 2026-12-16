@@ -5,6 +5,9 @@
 
 use blam_tags::TagFile;
 
+use crate::objects::object_placement::ObjectType;
+use crate::render::render_objects_static_lighting::LightmapShadowMode;
+use crate::render::render_objects_static_lighting_halo4::{ShadowType, halo4_shadow_type};
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_fields::object_block;
 use crate::math::real_math::cross;
@@ -42,61 +45,12 @@ pub struct H4ShadowCaster {
 
 pub fn h4_shadow_caster(object: &TagFile) -> Option<H4ShadowCaster> {
     let holder = object_block(object, "lightmap shadow mode")?;
-    if has_flag(holder, "flags", "does not cast shadow") {
-        return None;
-    }
-    let mode = holder
-        .read_enum_option("lightmap shadow mode")
-        .unwrap_or_default();
-    let kind = shadow_type(&mode, object.group().tag.to_be_bytes());
+    let kind = ObjectType::from_group_tag(object.group().tag.to_be_bytes()).map_or(ShadowType::None, |kind| {
+        halo4_shadow_type(kind, LightmapShadowMode::read(&holder), has_flag(holder, "flags", "does not cast shadow"))
+    });
     kind.has_lightmap().then_some(H4ShadowCaster {
         blob: kind == ShadowType::LightmapBlob,
     })
-}
-
-/// `RenderObjectGetShadowTypeFromObjectDefinition`'s result, the game's
-/// `ObjectShadowType` (H4 X360 debug 0x83ABF928): which of the dynamic and
-/// lightmap shadows an object casts — `render_object_has_dynamic_shadow` is
-/// types 1 and 2, `render_object_has_lightmap_shadow` types 2, 3 and 4.
-/// [`Self::LightmapBlob`] (type 4) is the blob shadow
-/// (`render_object_has_blob_shadow`), drawn in its own resolution-throttled
-/// pass; a BSP flagged "make all shadows blob" treats every object so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShadowType {
-    None = 0,
-    Dynamic = 1,
-    DynamicAndLightmap = 2,
-    /// No `lightmap shadow mode` gives it with no cinematic or object flags.
-    Lightmap = 3,
-    LightmapBlob = 4,
-}
-
-impl ShadowType {
-    /// Types 2, 3 and 4: the third-person (lightmap) shadow.
-    pub fn has_lightmap(self) -> bool {
-        matches!(self, Self::DynamicAndLightmap | Self::Lightmap | Self::LightmapBlob)
-    }
-
-    /// Types 1 and 2: the dynamic shadow.
-    pub fn has_dynamic(self) -> bool {
-        matches!(self, Self::Dynamic | Self::DynamicAndLightmap)
-    }
-}
-
-/// The shadow type by `lightmap shadow mode` and object group, with no
-/// cinematic and no object flags (the mapping 0x83ABF928 makes, by object type index: weapon 2 and crate 11 give 4, machine 7 gives 1; equipment 3, projectile 5 and sound_scenery 10 never cast). No mode
-/// gives type 3.
-pub fn shadow_type(mode: &str, group: [u8; 4]) -> ShadowType {
-    match mode {
-        "default" => match &group {
-            b"bipd" | b"vehi" => ShadowType::DynamicAndLightmap,
-            b"weap" | b"bloc" => ShadowType::LightmapBlob,
-            b"mach" => ShadowType::Dynamic,
-            _ => ShadowType::None,
-        },
-        "always" | "blur" if !matches!(&group, b"eqip" | b"proj" | b"ssce") => ShadowType::DynamicAndLightmap,
-        _ => ShadowType::None,
-    }
 }
 
 pub type Vector = [f32; 3];

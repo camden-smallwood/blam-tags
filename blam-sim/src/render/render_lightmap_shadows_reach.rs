@@ -3,6 +3,9 @@
 
 use blam_tags::TagFile;
 
+use crate::objects::object_placement::ObjectType;
+use crate::render::render_objects_static_lighting::LightmapShadowMode;
+use crate::render::render_objects_static_lighting_reach::reach_casts_lightmap_shadow;
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_fields::object_block;
 use crate::math::real_math::cross;
@@ -32,20 +35,13 @@ pub struct ReachShadowCaster {
     pub slope_bias: f32,
 }
 
-/// `render_object_has_lightmap_shadow`: not if the object says it casts
-/// none; by default only bipeds and vehicles; `always` all but equipment,
-/// projectiles and light fixtures. `blur` takes the occlusion spheres'
-/// ambient path, which is not built.
+/// An object whose definition casts its own shadow
+/// ([`reach_casts_lightmap_shadow`]), with its model's biases.
 pub fn reach_shadow_caster(object: &TagFile, model: &TagFile) -> Option<ReachShadowCaster> {
     let holder = object_block(object, "lightmap shadow mode")?;
-    if has_flag(holder, "flags", "does not cast shadow") {
-        return None;
-    }
-    let mode = holder
-        .read_enum_option("lightmap shadow mode")
-        .unwrap_or_default();
-    let group = object.group().tag.to_be_bytes();
-    casts(&mode, group).then_some(())?;
+    let kind = ObjectType::from_group_tag(object.group().tag.to_be_bytes())?;
+    let mode = LightmapShadowMode::read(&holder);
+    reach_casts_lightmap_shadow(kind, mode, has_flag(holder, "flags", "does not cast shadow")).then_some(())?;
     // `render_third_person_shadows`: the model's own pair as
     // `model_postprocess` left it (a set slope in radians).
     let root = model.root();
@@ -61,14 +57,6 @@ pub fn reach_shadow_caster(object: &TagFile, model: &TagFile) -> Option<ReachSha
             slope_bias: DEFAULT_SLOPE_BIAS,
         }
     })
-}
-
-pub fn casts(mode: &str, group: [u8; 4]) -> bool {
-    match mode {
-        "default" => matches!(&group, b"bipd" | b"vehi"),
-        "always" => !matches!(&group, b"eqip" | b"proj" | b"lifi"),
-        _ => false,
-    }
 }
 
 pub type Vector = [f32; 3];
