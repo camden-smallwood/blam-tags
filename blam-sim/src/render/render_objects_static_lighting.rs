@@ -693,8 +693,6 @@ impl Halo3ObjectLight {
     }
 }
 
-/// One created object, drawn or not.
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,6 +6,9 @@
 use crate::objects::object_definitions::{Halo3ObjectDefinition, InitialPermutation};
 use crate::scenario::scenario::Placement;
 
+/// The colours of `active change colors`, else the definition's
+/// ([`definition_change_colors`]) picked by the placement's position (its
+/// relative position: a placement's stored position, in its parent's space
 /// when it has one).
 pub fn object_change_colors(p: &Placement, definition: Option<&Halo3ObjectDefinition>, variant: &str) -> [[f32; 3]; 4] {
     if let Some(colors) = &p.change_colors {

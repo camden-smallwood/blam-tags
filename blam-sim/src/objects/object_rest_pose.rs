@@ -16,6 +16,8 @@ use crate::objects::object_placement::{LevelObject, ObjectType};
 use crate::scenario::scenario::ScenarioModel;
 use crate::tag_files::{BackendTags, TagRef};
 
+/// A placement's `object data/node orientations` element: the pose Sapien
+/// stored for it (`store orientations`), as `object_load_scenario_placement_
 /// matrices` decodes it (Ares `objects.cpp:8130`, G `0x1807E6E10`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoredNodeOrientations {

@@ -669,6 +669,7 @@ pub fn placement_transform(p: &Placement) -> [f32; 12] {
     frame(euler_basis(p.rotation), p.position.to_array(), p.scale_or_one())
 }
 
+/// One created object, drawn or not.
 #[derive(Debug, Clone)]
 pub struct LevelObject {
     /// Its `Level::objects` index; `u32::MAX` for an object no placement
@@ -873,10 +874,6 @@ fn ultimate_parent(objects: &[LevelObject], index: usize) -> usize {
     root
 }
 
-/// The colours of `active change colors`, else the definition's
-/// ([`definition_change_colors`]) picked by the placement's position (its
-/// relative position: a placement's stored position, in its parent's space
-
 /// A world sphere from a definition's bounds under `transform`.
 pub fn world_sphere(transform: &[f32; 12], definition: Option<&Halo3ObjectDefinition>) -> BoundingSphere {
     let (offset, radius) = definition.map_or(([0.0; 3], 0.0), |d| (d.bounding_offset, d.bounding_radius));
@@ -1078,9 +1075,6 @@ fn build_objects(edited: ObjectsLevel<'_>, inputs: &Halo3ObjectInputs<'_>, p: &B
         warnings: tables.warnings,
     }
 }
-
-/// A placement's `object data/node orientations` element: the pose Sapien
-/// stored for it (`store orientations`), as `object_load_scenario_placement_
 
 /// A 3×4 row-major matrix as a column-major affine one.
 fn rows_to_columns(r: [[f32; 4]; 3]) -> [f32; 12] {
