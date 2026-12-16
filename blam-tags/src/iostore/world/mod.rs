@@ -13,6 +13,15 @@
 //! no resolver at all, and edit gates that skipped every export needing one.
 //! Having exactly one implementation is the fix; it is also the thing an
 //! external caller opening a Campaign Evolved install needs first.
+// Campaign Evolved's whole-mount readers over a mounted container set (moved
+// from Baboon's model_preview/campaign_evolved).
+pub mod mesh_sync_index;
+pub mod metahuman;
+pub mod model_meshes;
+pub mod packages;
+#[cfg(test)]
+mod campaign_evolved_tests;
+
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
