@@ -3963,9 +3963,6 @@ pub enum FrameSlot {
     /// After the opaque world: the scene copy, then water.
     Water,
     /// The sorted transparents.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     Transparents,
 }
 

@@ -2,7 +2,7 @@
 //!
 //! Each file under `tests/` is its own crate, so this module is compiled into
 //! every suite that says `mod common;` and most of them use only part of it.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "every suite and probe that includes this module uses only part of it")]
 
 use std::path::{Path, PathBuf};
 
@@ -63,10 +63,6 @@ pub struct KitRoot {
 }
 
 impl KitRoot {
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub fn tags(&self) -> PathBuf {
         self.root.join("tags")
     }

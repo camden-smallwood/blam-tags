@@ -1,43 +1,8 @@
 // The imports the module these tests were written in had.
-#[allow(unused_imports)]
 use crate::math::random_math_halo1::CeRandom;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::elements;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::function_slot_of;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::has_flag;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::has_flag_after;
-#[allow(unused_imports)]
 use crate::render::render_view::ViewFrame;
-#[allow(unused_imports)]
-use crate::render::render_view::posed_on;
-#[allow(unused_imports)]
-use crate::render::render_blend_halo1::FramebufferBlend;
-#[allow(unused_imports)]
-use crate::bitmaps::bitmap_group_halo1::CeSecondaryDraw;
-#[allow(unused_imports)]
-use crate::bitmaps::bitmap_group_halo1::CeSecondaryMap;
-#[allow(unused_imports)]
 use crate::bitmaps::bitmap_group_halo1::CeSpriteSheet;
-#[allow(unused_imports)]
-use crate::bitmaps::bitmap_group_halo1::read_secondary_map;
-#[allow(unused_imports)]
-use crate::bitmaps::bitmap_group_halo1::read_sprite_sheet;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::cross;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::dot;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::unit_or_unchanged;
-#[allow(unused_imports)]
-use crate::physics::point_physics::PointPhysics;
-#[allow(unused_imports)]
-use crate::effects::particle_systems_halo1::read::*;
-#[allow(unused_imports)]
 use crate::effects::particle_systems_halo1::sim::*;
-#[allow(unused_imports)]
 use crate::effects::particle_systems_halo1::draw::*;
 
 

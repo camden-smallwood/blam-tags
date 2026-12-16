@@ -11,11 +11,7 @@ use blam_tags::math::real_math::length;
 use crate::render::render_view::posed_on;
 use crate::game::game_clock::SimClock;
 use crate::game::game_clock::frame_steps;
-#[allow(unused_imports)]
-use crate::objects::object_markers_halo1::CeObjectMarkers;
 use crate::physics::point_physics::PointPhysics;
-#[allow(unused_imports)]
-use crate::tag_files::tag_options_halo1::CeOption;
 use crate::tag_files::tag_options_halo1::ce_options;
 use crate::math::random_math_halo1::CeRandom;
 

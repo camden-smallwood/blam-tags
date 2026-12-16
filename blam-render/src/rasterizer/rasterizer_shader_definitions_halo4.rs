@@ -76,31 +76,17 @@ struct PassKey {
     states: Vec<(String, u32)>,
 }
 
-/// What an explicit pass is translated from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ExplicitKey {
-    index: usize,
-    technique: usize,
-    pass: String,
-    layout: VertexLayoutId,
-    states: Vec<(String, u32)>,
-}
-
 /// A Halo 4 kit's passes for the wgpu renderer, translated on first ask.
 pub struct H4Shaders {
     reader: TagLoader,
     programs: HashMap<String, Result<Arc<Program>, Arc<str>>>,
     stages: HashMap<ShaderId, Halo3Stage>,
     passes: HashMap<PassKey, Result<PassRef, Arc<str>>>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
-    explicit: HashMap<ExplicitKey, Result<PassRef, Arc<str>>>,
 }
 
 impl H4Shaders {
     pub fn new(host: &crate::host::Host, source: &TagSource) -> Self {
-        Self { reader: crate::host::loader(host, source), programs: HashMap::new(), stages: HashMap::new(), passes: HashMap::new(), explicit: HashMap::new() }
+        Self { reader: crate::host::loader(host, source), programs: HashMap::new(), stages: HashMap::new(), passes: HashMap::new() }
     }
 
     /// The host its reader was made for.

@@ -83,9 +83,6 @@ impl Dx9DrawTexture {
 #[derive(Debug, Clone)]
 pub struct Dx9Fragment {
     glsl: std::sync::Arc<str>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     key: u64,
 }
 

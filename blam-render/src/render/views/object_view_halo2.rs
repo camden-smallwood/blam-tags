@@ -71,8 +71,8 @@
 //! this frame and gives the bloom its values; [`H2ObjectScene::frame_desc_sized`]
 //! draws the lights that are on, the shields whose values are above nothing
 //! and the bloom. Active Camo, Default Lights, PRT, Self Shadow, Bloom and
-//! Render Backfaces change the parts: [`H2ObjectScene::built_for`] says
-//! whether a frame needs another build.
+//! Render Backfaces change the parts, so a frame that changes them needs
+//! another build.
 //!
 //! Every part is one (batch, layer, pass) with that pass's material, in the
 //! GL preview's order: batches as the frame lists them, a batch's passes in
@@ -603,12 +603,6 @@ pub struct H2ObjectScene {
     pub notes: Vec<String>,
     /// Active Camo replaced the lit layers when it was built.
     pub camouflaged: bool,
-    /// What the build read beside the options: Active Camo asked for,
-    /// Render Backfaces and Bloom ([`Self::built_for`]).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
-    built: (bool, bool, bool),
     /// Each object sphere light slot.
     pub point_lights: Vec<PointLightSlot>,
     /// Each gel light slot (SW-H2b).
@@ -1054,7 +1048,6 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
         options,
         notes,
         camouflaged,
-        built: (frame.active_camo, frame.show_backfaces, frame.bloom),
         point_lights,
         gel_lights,
         screen,

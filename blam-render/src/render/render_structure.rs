@@ -148,19 +148,13 @@ pub struct Halo3Part {
     pub shaders: Vec<ShaderStage>,
     /// Per scene material: its BSP and its index among the BSP's materials.
     pub material_origin: Vec<(BspIndex, u16)>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub stats: Halo3BuildStats,
     /// What did not read (tags, a lightmap block of the wrong size).
-    #[allow(dead_code)]
     pub warnings: Vec<String>,
     /// What the composed layers update each frame.
     pub frame: crate::render::views::render_player_view::Halo3Frame,
     /// What composing placed and left out.
-    #[allow(dead_code)]
     pub placed: crate::render::render_objects::PlacedObjects,
-    #[allow(dead_code)]
     pub notes: Vec<String>,
     /// Layer names, in the order added.
     pub layers: Vec<&'static str>,
@@ -500,12 +494,8 @@ pub struct OdstPart {
     /// stages when the frame is built.
     pub visible: RwLock<Option<VisibleSet>>,
     /// Opaque structure materials wrapped in `OdstEntries`.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub wrapped: usize,
     /// Wrapping or VISR that did not build, and why.
-    #[allow(dead_code)]
     pub notes: Vec<String>,
 }
 

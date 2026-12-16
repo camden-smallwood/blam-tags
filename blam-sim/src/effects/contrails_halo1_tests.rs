@@ -2,68 +2,8 @@
 
 
 // The imports the module these tests were written in had.
-#[allow(unused_imports)]
-use crate::objects::object_attachments::attachments_of;
-#[allow(unused_imports)]
-use std::sync::Arc;
-#[allow(unused_imports)]
-use blam_tags::bitmap::BitmapDefinition;
-#[allow(unused_imports)]
-use blam_tags::{TagFile, TagStruct};
-#[allow(unused_imports)]
-use crate::effects::contrails_common::ContrailScales;
-#[allow(unused_imports)]
-use crate::effects::contrails_common::ContrailSequence;
-#[allow(unused_imports)]
-use crate::effects::contrails_common::contrail_fade;
-#[allow(unused_imports)]
-use crate::effects::contrails_common::contrail_frames;
-#[allow(unused_imports)]
-use crate::effects::contrails_common::points_due;
-#[allow(unused_imports)]
-use crate::effects::contrails_common::spread_point;
-#[allow(unused_imports)]
-use crate::effects::contrails_common::trim_done_tail;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::elements;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::function_slot_of;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::has_flag;
-#[allow(unused_imports)]
-use crate::bitmaps::bitmap_images::Image;
-#[allow(unused_imports)]
-use crate::render::render_view::ViewFrame;
-#[allow(unused_imports)]
-use crate::render::render_view::posed_on;
-#[allow(unused_imports)]
-use crate::game::game_clock::SimClock;
-#[allow(unused_imports)]
-use crate::game::game_clock::frame_steps;
-#[allow(unused_imports)]
-use crate::objects::object_markers_halo1::CeObjectMarkers;
-#[allow(unused_imports)]
 use crate::math::random_math_halo1::CeRandom;
-#[allow(unused_imports)]
-use crate::game::game_time_halo1::PRE_ROLL;
-#[allow(unused_imports)]
-use crate::render::render_blend_halo1::FramebufferBlend;
-#[allow(unused_imports)]
-use crate::tag_files::tag_options_halo1::CeOption;
-#[allow(unused_imports)]
-use crate::tag_files::tag_options_halo1::FadeMode;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::argb_alpha_first;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::cross;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::dot;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::unit_or_up;
-#[allow(unused_imports)]
-use crate::physics::point_physics::PointPhysics;
 
-#[allow(unused_imports)]
 use crate::effects::contrails_halo1::*;
 
 fn state(duration: f32, transition: f32) -> PointState {

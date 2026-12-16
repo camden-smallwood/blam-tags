@@ -226,14 +226,9 @@ pub enum H4EffectSource {
 /// One set in the scene.
 #[derive(Debug, Clone)]
 pub struct H4EffectSet {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub name: String,
-    #[allow(dead_code)]
     pub source: H4EffectSource,
     /// Its place in the world.
-    #[allow(dead_code)]
     pub place: [f32; 3],
     /// Its scene instances: the gen3 quads' and its own-material slots'.
     pub instances: Vec<u32>,
@@ -258,9 +253,6 @@ pub struct H4EffectCounts {
 pub struct H4Effects {
     pub sets: Vec<H4EffectSet>,
     pub layer: EffectsLayer,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub parts: H4ParticleParts,
     /// The light volumes and point-to-point tracers of the same effects
     /// (RH-FX, `crate::effects::tracers_halo4::level_strips`).

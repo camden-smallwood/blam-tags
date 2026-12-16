@@ -825,16 +825,11 @@ pub struct CeObjectChanges {
     /// Its dynamic lights changed (position, axes or definition, or their
     /// count): every object's `points` were re-worked, and the light and
     /// specular receivers need re-placing.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub lights: bool,
     /// Its shadow caster now (its mirror mesh in the scene); `None` when it
     /// casts none.
-    #[allow(dead_code)]
     pub caster: Option<CasterInput>,
     /// Its lights' lens flares now.
-    #[allow(dead_code)]
     pub light_flares: Vec<CeLightFlare>,
 }
 

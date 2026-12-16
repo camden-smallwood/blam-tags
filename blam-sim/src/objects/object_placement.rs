@@ -685,9 +685,6 @@ pub struct LevelObject {
     pub definition: Option<u32>,
     /// An index into [`LevelObjects::models`].
     pub model: Option<u32>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub name: Option<String>,
     /// The variant asked for (empty for the model's base selection).
     pub variant: String,

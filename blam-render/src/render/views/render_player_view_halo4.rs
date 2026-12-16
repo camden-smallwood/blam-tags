@@ -1199,9 +1199,6 @@ pub struct Halo4Part {
     pub skies: Vec<(u16, std::ops::Range<u32>)>,
     /// The placed objects' table (P3-F2: the seed of a single-object build,
     /// and the editor's object markers); empty without an assembly.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub objects: Arc<crate::render::render_objects::Halo3LevelObjects>,
     /// The level's frame without the per-view stages (the composite's quad
     /// has its own visible set); [`Self::frame_now`] adds the lights.
@@ -1210,7 +1207,6 @@ pub struct Halo4Part {
     /// built.
     pub lights_quad: Option<u32>,
     /// The screen-space spots' gobos (each with its switch).
-    #[allow(dead_code)]
     pub gobos: Vec<crate::render::render_lights_halo4::screen::H4Gobo>,
     /// The last view ([`Self::set_frame_view`]): the lights' stage draws
     /// from it (their constants rebuild the world from the pixel).
@@ -1242,7 +1238,6 @@ pub struct Halo4Part {
     /// screen-space lights (stage 13).
     pub forward: Option<H4ForwardLights>,
     /// The level's water (W1c): stage 14's copy, colour and depth draws.
-    #[allow(dead_code)]
     pub water: Option<H4Water>,
     /// The patchy fog (W1c): explicit 56's two passes per view.
     pub patchy_fog: Option<crate::render::render_patchy_fog_halo4::H4PatchyFogLayer>,
@@ -1276,7 +1271,6 @@ pub struct Halo4Part {
     /// An auto level's exposure meter, made by the first measurement;
     /// `None`: the view holds the starting target.
     pub exposure_meter: std::sync::Mutex<Option<blam_sim::render::camera_fx_settings_halo4::H4ExposureMeter>>,
-    #[allow(dead_code)]
     pub stats: Halo4ComposeStats,
     pub notes: Vec<String>,
     pub timings: Vec<(&'static str, std::time::Duration)>,

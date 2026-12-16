@@ -54,21 +54,16 @@ pub struct LoadedLevel {
     pub level: Level,
     /// A Halo 3 level's assembly (E-H): palettes, atmosphere, camera fx, and
     /// what the placement and layer builders read.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub assembly: Option<Halo3LevelAssembly>,
     pub scene: Arc<LevelScene>,
     pub selection: Option<BspSelection>,
     pub elapsed: Duration,
     /// Tags read, in order.
-    #[allow(dead_code)]
     pub reads: Vec<String>,
     /// An ODST level's own: its vision mode and VISR classes (O-E).
     pub odst: Option<OdstLoaded>,
     /// Wall time per load step (engine load, assembly, scene and its
     /// dressing's own steps), in order.
-    #[allow(dead_code)]
     pub steps: Vec<(&'static str, Duration)>,
     /// The scenario's first player starting location: where it stands and
     /// the yaw it faces (radians), if it has one.
@@ -88,11 +83,7 @@ pub struct LoadedLevel {
 
 /// What an ODST load keeps beyond Halo 3's assembly.
 pub struct OdstLoaded {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub vision_mode: Option<blam_sim::scenario::scenario_level_assembly_odst::VisionModeInUse>,
-    #[allow(dead_code)]
     pub visr_classes: Vec<blam_sim::scenario::scenario_level_assembly_odst::VisrClass>,
     pub warnings: Vec<String>,
 }
@@ -318,4 +309,3 @@ impl LoadedLevel {
         }
     }
 }
-

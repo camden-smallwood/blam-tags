@@ -564,9 +564,6 @@ pub struct CeSpecularLook {
 /// passes.
 pub struct CeStructureMaterial {
     passes: Vec<StructurePass>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub shader: String,
     pub look: CeEnvironmentLook,
 }
@@ -1397,9 +1394,6 @@ enum Built {
 /// instance is.
 pub struct CeLevelPart {
     pub scene: Scene,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub frame: FrameDesc,
     /// Per scene instance: its BSP and cluster.
     pub clusters: Vec<(u8, u16)>,
@@ -1417,7 +1411,6 @@ pub struct CeLevelPart {
     /// each listed under every cluster but its own, so it draws, once, when
     /// any of them is visible.
     pub also_listed: Vec<(u32, Vec<(u8, u16)>)>,
-    #[allow(dead_code)]
     pub notes: Vec<String>,
 }
 
@@ -1864,4 +1857,3 @@ fn ce_cluster_group(
         }
     }
 }
-

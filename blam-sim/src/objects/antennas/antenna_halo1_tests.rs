@@ -2,46 +2,11 @@
 
 
 // The imports the module these tests were written in had.
-#[allow(unused_imports)]
 use std::sync::Arc;
-#[allow(unused_imports)]
-use blam_tags::TagFile;
-#[allow(unused_imports)]
-use crate::objects::antennas::ANTENNA_TRIM;
-#[allow(unused_imports)]
-use crate::objects::antennas::AntennaSprite;
-#[allow(unused_imports)]
-use crate::objects::antennas::aimed;
-#[allow(unused_imports)]
-use crate::objects::antennas::antenna_sprite;
-#[allow(unused_imports)]
 use crate::objects::antennas::vertex_rest_offset;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::elements;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::object_block;
-#[allow(unused_imports)]
 use crate::bitmaps::bitmap_images::Image;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::cross;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::dot;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::nonzero_unit;
-#[allow(unused_imports)]
 use crate::render::render_quads::AntennaQuad;
-#[allow(unused_imports)]
-use crate::render::render_view::ViewFrame;
-#[allow(unused_imports)]
-use crate::render::render_view::posed_on;
-#[allow(unused_imports)]
-use crate::objects::object_markers_halo1::CeObjectMarkers;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::argb;
-#[allow(unused_imports)]
-use blam_tags::bitmap::SamplerKind;
 
-#[allow(unused_imports)]
 use crate::objects::antennas::antenna_halo1::*;
 
 use crate::objects::lights_halo1::tests::VIEW;

@@ -372,15 +372,11 @@ impl Lightshafts {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SsaoConsole {
     /// `-1`: the tag decides.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     Tag,
     /// `0`, the game's starting value.
     #[default]
     Off,
     /// `1`.
-    #[allow(dead_code)]
     On,
 }
 

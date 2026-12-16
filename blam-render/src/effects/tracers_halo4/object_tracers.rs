@@ -43,11 +43,7 @@
 //! (GL sorts each frame from `tracer.origin(bones)`); the mesh's bounds are
 //! a wide box (a trail runs wherever its object went).
 
-#[allow(unused_imports)]
-use crate::gpu_particle::tracer_gpu_halo4::H4TracerDraws as _;
-#[allow(unused_imports)]
 use crate::gpu_particle::tracer_gpu_halo4::H4TracerFieldDraw as _;
-#[allow(unused_imports)]
 use crate::gpu_particle::tracer_gpu_halo4::H4TracerMaterial as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

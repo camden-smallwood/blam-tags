@@ -242,10 +242,6 @@ pub struct DecalDefinition {
     pub interface: Arc<WgpuInterface>,
     stages: Arc<[ShaderStage]>,
     fade_time: f32,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
-    vertex_pass: &'static str,
 }
 
 /// The material of `decal` of the system at `path` (module doc).
@@ -296,7 +292,7 @@ pub fn read_definition(shaders: &mut H4Shaders, source: &TagSource, path: &str, 
     let (stages, vertex, fragment, interface) = crate::decorators::decorators_halo4::translated_material_pass_by(shaders, &material.shader, &material.shader, crate::decorators::decorators_halo4::TechniqueRef::Named("_default"), (vertex_pass, "_default"), &[], &group, "halo4 decal")?;
     let pass = PassRef { vertex, fragment: Some(fragment), layout: h4_level_layout().id(), interface: Some(interface.clone()), state: h4_decal_state(blend, post_lighting) };
     let entry = if post_lighting { H4_DECAL_LIT } else { H4_DECAL_ALBEDO };
-    Ok(DecalDefinition { gen3: Arc::new(gen3), blend_mode, entry, pass, interface, stages: Arc::from(stages), fade_time, vertex_pass })
+    Ok(DecalDefinition { gen3: Arc::new(gen3), blend_mode, entry, pass, interface, stages: Arc::from(stages), fade_time })
 }
 
 /// One decal definition as a material: every mesh of it shares it.

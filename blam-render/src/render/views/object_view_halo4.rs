@@ -712,9 +712,6 @@ pub struct H4ObjectScene {
     pub materials: Vec<(usize, Arc<H4Material>)>,
     pub composite: Arc<H4Composite>,
     pub notes: Vec<String>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub features: H4ObjectFeatures,
     pub lights: Option<H4ObjectLights>,
     pub shadow: Option<H4SelfShadow>,

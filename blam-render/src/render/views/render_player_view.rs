@@ -4008,9 +4008,6 @@ pub struct LevelRig {
     pub rig: Halo3LightingRig,
     pub objects: Halo3LevelObjects,
     pub lights: Halo3Lights,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub flares: Halo3Flares,
     /// The scene index of the rig layer's first instance.
     pub base: u32,

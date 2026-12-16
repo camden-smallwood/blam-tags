@@ -167,9 +167,6 @@ pub struct DrawContext<'a> {
     /// Every scene instance the draw places, in record order (instance
     /// `first + k` of the draw is `instances[k]`). Exactly one when the
     /// material answers `false` to [`MaterialPasses::merges_instances`].
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub instances: &'a [u32],
     pub mesh: MeshId,
     pub part: u32,
@@ -3860,7 +3857,6 @@ mod reach_lod_bias_tests {
 
 // A render method's resolve (Reach's version update and reference shader,
 // an embedded method, a resolved map) is the engine's.
-#[allow(unused_imports)]
 pub use blam_sim::render_methods::render_method_types::{
     read_resolved_map, reference_shader, resolve_embedded_method, shader_version_update,
 };

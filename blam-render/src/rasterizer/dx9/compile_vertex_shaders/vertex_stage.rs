@@ -1,8 +1,5 @@
 //! Every dx9 vertex stage, Halo 2's and Halo CE's, and the texture rows they share.
 
-#[allow(unused_imports)]
-use blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dx9VertexStage {
     /// All four texture coordinates through their transforms.

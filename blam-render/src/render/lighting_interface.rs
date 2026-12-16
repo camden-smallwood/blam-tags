@@ -9,9 +9,6 @@ use blam_sim::render::render_objects_static_lighting::turned_probe;
 use blam_sim::camera::orbiting_camera::camera_light;
 use crate::render::render::ModelGpuFrame;
 
-#[allow(unused_imports)]
-use blam_sim::render::render_exposure::H3_RENDER_EXPOSURE;
-
 /// The probe an object is lit by. With the light following the camera it
 /// turns to come from over the viewer's shoulder; this is the preview's own.
 pub fn frame_probe(frame: &ModelGpuFrame) -> [[f32; 9]; 3] {

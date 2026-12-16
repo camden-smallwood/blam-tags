@@ -707,9 +707,6 @@ pub const DEFAULT_PROBE: [[f32; 9]; 3] = [
     ],
 ];
 
-#[allow(unused_imports)]
-use crate::render::render_exposure::H3_RENDER_EXPOSURE;
-
 /// `setup_default_lighting`'s light straight down, in white.
 pub const DOMINANT_DIRECTION: [f32; 4] = [0.0, 0.0, -1.0, 1.0];
 

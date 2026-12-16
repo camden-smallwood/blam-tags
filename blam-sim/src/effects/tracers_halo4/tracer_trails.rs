@@ -1,7 +1,5 @@
 //! Running tracers and their trails, stepped a tick at a time.
 
-#[allow(unused_imports)]
-use crate::effects::tracer_properties_halo4::TracerPropertyExt;
 use super::tracer_definitions::TracerDefinition;
 use super::tracer_states::TracerFrame;
 use super::tracer_states::{ProfileState, percentile_step};

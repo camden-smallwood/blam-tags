@@ -527,9 +527,6 @@ impl MaterialPasses for ReachLightMaterial {
 /// The level's screen-space lights in the scene, and each view's stage.
 pub struct ReachLights {
     pub lights: Vec<ReachScreenLight>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub counts: ReachLightCounts,
     /// Per light, its scene instance.
     pub instances: Vec<u32>,

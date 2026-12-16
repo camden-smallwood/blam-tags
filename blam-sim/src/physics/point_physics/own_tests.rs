@@ -1,12 +1,7 @@
 //! Tests of `crate::physics::point_physics`.
 
 // The imports the module these tests were written in had.
-#[allow(unused_imports)]
-use blam_tags::TagFile;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::has_flag;
 
-#[allow(unused_imports)]
 use crate::physics::point_physics::*;
 
 #[test]

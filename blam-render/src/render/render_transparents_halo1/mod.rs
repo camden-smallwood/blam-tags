@@ -480,9 +480,6 @@ pub struct SpriteRun {
     pub image: Arc<Image>,
     pub second: Option<Arc<Image>>,
     pub records: StorageData,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub sprites: usize,
     /// The sort key its slot takes.
     pub z_sort: f32,
@@ -1034,4 +1031,3 @@ pub fn add_sprite_slots(scene: &mut Scene, entry: EntryName, feed: Arc<CeSpriteF
     });
     CeSpriteSlots { feed, materials, instance: scene.instances.len() as u32 - 1 }
 }
-

@@ -623,26 +623,18 @@ pub enum ShadowProbe {
     /// The shadow.
     Off = 0,
     /// Every fragment the prism rasterizes (before the depth read).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     Cover = 1,
     /// Fragments over scene depth (past the sky discard).
-    #[allow(dead_code)]
     Receivers = 2,
     /// Receivers inside the box (the shadow camera's `[-1, 1]² × [0, 1]`).
-    #[allow(dead_code)]
     InBox = 3,
     /// The shadow with the comparison forced to "shadowed" (pc = 0): where
     /// alpha, falloff and the cosine leave any darkness.
-    #[allow(dead_code)]
     ForcedShadow = 4,
     /// The comparison alone (R = A = pc, no darkness), inside the box.
-    #[allow(dead_code)]
     Comparison = 5,
     /// Every receiver's reconstructed distance to the box centre / 10 wu
     /// (no box test): the darkest R × 10 / 255 is the nearest one.
-    #[allow(dead_code)]
     Distance = 6,
 }
 
@@ -906,9 +898,7 @@ pub struct ReachShadows {
     /// Object index → its prism instance and its box.
     prisms: HashMap<u32, (u32, ShadowBox)>,
     pub stats: ReachShadowStats,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
+    #[cfg(test)]
     probe: Arc<AtomicU32>,
     /// Stage 7's SSAO ([`Self::with_ssao`]).
     pub ssao: Option<ReachSsao>,
@@ -1038,7 +1028,19 @@ impl ReachShadows {
             prisms.insert(index as u32, ((scene.instances.len() - 1) as u32, bounds));
         }
         stats.casting_objects = prisms.len();
-        Self { settings, objects, shadow, targets, mirrors, prisms, stats, probe, ssao: None, single_pass_apply: false }
+        Self {
+            settings,
+            objects,
+            shadow,
+            targets,
+            mirrors,
+            prisms,
+            stats,
+            #[cfg(test)]
+            probe,
+            ssao: None,
+            single_pass_apply: false,
+        }
     }
 
     /// The SSAO passes after the casters at stage 7 (their targets must be in
@@ -1716,9 +1718,6 @@ impl MaterialPasses for SsaoPassMaterial {
 
 /// The level's SSAO: a full-screen triangle and material per pass.
 pub struct ReachSsao {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub definition: ReachSsaoDefinition,
     pub targets: SsaoTargets,
     /// Per pass of [`SsaoPass::ALL`], its scene instance.

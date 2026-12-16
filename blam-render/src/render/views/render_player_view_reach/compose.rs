@@ -200,19 +200,14 @@ const SCREEN_FOG_PICK_KIND: u8 = 14;
 pub struct ReachPart {
     /// The placed objects' table, flocks appended (P3-F2: the seed of a
     /// single-object build, and the editor's object markers).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub objects: Arc<crate::render::render_objects::Halo3LevelObjects>,
     /// Every Reach material of the structure and objects (the gates' controls
     /// reach them: cubemaps off, exposure).
     pub materials: Vec<Arc<ReachMaterial>>,
     /// Instances on a placed cubemap whose shader samples a dynamic
     /// environment map (what the cubemap gate frames).
-    #[allow(dead_code)]
     pub cubemap_instances: Vec<u32>,
     /// The level's cubemaps by checksum, as every material binds them.
-    #[allow(dead_code)]
     pub cubemaps: Option<Arc<ReachCubemapTable>>,
     /// Stages layers added, by slot.
     pub stages: Vec<(ReachSlot, StageDesc)>,
@@ -220,21 +215,15 @@ pub struct ReachPart {
     pub shaders: Vec<ShaderStage>,
     /// Reach's composite at the level's screen settings.
     pub composite: ShaderStage,
-    #[allow(dead_code)]
     pub structure: StructureBuildStats,
-    #[allow(dead_code)]
     pub placed: PlacedObjects,
     /// The camera effects the frame's exposure comes from.
-    #[allow(dead_code)]
     pub camera_fx: CameraFxValues,
     /// Entries in the shared light table.
-    #[allow(dead_code)]
     pub lights: usize,
     /// Layer names, in the order added (`InstanceOrigin::Layer::layer`).
-    #[allow(dead_code)]
     pub layers: Vec<&'static str>,
     /// What was left out, and why.
-    #[allow(dead_code)]
     pub notes: Vec<String>,
     /// Wall time per step.
     pub timings: Vec<(&'static str, std::time::Duration)>,
@@ -268,7 +257,6 @@ pub struct ReachPart {
     /// The planar fogs, made per view.
     pub planar_fogs: Option<Arc<ReachPlanarFogs>>,
     /// Effect scenery's particle counts (W11).
-    #[allow(dead_code)]
     pub effect_scenery: crate::effects::effects::LayerCounts,
     /// Effect scenery's sets, which the live view runs on its clock
     /// (`debug_frame::advance_level`); a still holds them at `STILL_TIME`.
@@ -304,7 +292,6 @@ pub struct ReachPart {
     /// The patchy fog (explicit 56), made per view.
     pub patchy: Option<Arc<crate::render::render_patchy_fog_reach::ReachPatchyFog>>,
     /// The flocks' boids placed with the objects (W4).
-    #[allow(dead_code)]
     pub flocks: Option<crate::render::views::render_player_view::FlockPlacement>,
     /// The exposure every decorator block reads (stops, `f32` bits).
     pub decorator_stops: Option<Arc<AtomicU32>>,

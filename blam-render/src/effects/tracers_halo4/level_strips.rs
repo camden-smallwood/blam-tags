@@ -34,11 +34,6 @@
 //! profile count passes its room at attach (twice its count from the
 //! starting view, at least [`ROOM`]) draws what fits.
 
-#[allow(unused_imports)]
-use crate::gpu_particle::tracer_gpu_halo4::H4TracerDraws as _;
-#[allow(unused_imports)]
-use crate::gpu_particle::tracer_gpu_halo4::H4TracerFieldDraw as _;
-#[allow(unused_imports)]
 use crate::gpu_particle::tracer_gpu_halo4::H4TracerMaterial as _;
 use crate::gpu_particle::light_volume_gpu_halo4::H4LightVolume as _;
 use std::sync::{Arc, Mutex, PoisonError};

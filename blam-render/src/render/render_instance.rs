@@ -182,9 +182,6 @@ pub enum InstanceLighting {
     PerPixel { bsp: u8 },
     PerVertex { bsp: u8, offset: u32 },
     Probe(u32),
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     Prt,
 }
 

@@ -113,9 +113,6 @@ pub struct DecoratorQuads {
 /// A Halo 4 decorator set's object draw (module doc).
 pub struct H4DecoratorSetDraw {
     pub scene: Scene,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub built: H4DecoratorsBuilt,
     pub quads: DecoratorQuads,
     pub clock: Arc<DecoratorClock>,

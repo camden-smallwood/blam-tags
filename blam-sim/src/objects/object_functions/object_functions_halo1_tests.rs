@@ -2,30 +2,10 @@
 
 
 // The imports the module these tests were written in had.
-#[allow(unused_imports)]
-use blam_tags::{TagFieldData, TagFile, TagStruct};
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::has_flag;
-#[allow(unused_imports)]
-use crate::game::game_time::TICKS_PER_SECOND;
-#[allow(unused_imports)]
-use crate::objects::object_functions::ChangeColors;
-#[allow(unused_imports)]
 use crate::objects::object_functions::ChangePermutation;
-#[allow(unused_imports)]
-use crate::tag_files::tag_options_halo1::CeOption;
-#[allow(unused_imports)]
 use crate::tag_files::tag_options_halo1::PeriodicFunction;
-#[allow(unused_imports)]
 use crate::tag_files::tag_options_halo1::TransitionFunction;
-#[allow(unused_imports)]
-use crate::tag_files::tag_options_halo1::ce_options;
-#[allow(unused_imports)]
-use crate::math::periodic_functions_halo1::periodic_evaluate;
-#[allow(unused_imports)]
-use crate::math::function_definitions_halo1::transition_evaluate;
 
-#[allow(unused_imports)]
 use crate::objects::object_functions::object_functions_halo1::*;
 
 use PeriodicFunction::{One, Slide, Spark};

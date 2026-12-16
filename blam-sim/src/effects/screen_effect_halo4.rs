@@ -241,9 +241,6 @@ impl H4ScreenDefinition {
 /// An `area_screen_effect`'s rendering definitions.
 #[derive(Debug)]
 pub struct H4AreaScreenEffect {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     path: String,
     definitions: Vec<H4ScreenDefinition>,
 }

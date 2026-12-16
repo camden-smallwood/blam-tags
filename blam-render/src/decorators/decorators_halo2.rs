@@ -1052,9 +1052,6 @@ pub struct H2DecoratorSetDraw {
     pub scene: Scene,
     pub notes: Vec<String>,
     /// Placements read, drawn.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub counts: (usize, usize),
 }
 

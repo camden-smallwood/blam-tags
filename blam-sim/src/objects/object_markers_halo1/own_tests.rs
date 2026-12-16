@@ -1,20 +1,12 @@
 //! Tests of `crate::objects::object_markers_halo1`.
 
 // The imports the module these tests were written in had.
-#[allow(unused_imports)]
 use crate::objects::object_markers::MarkerFrame;
-#[allow(unused_imports)]
-use crate::models::render_model_markers::marker_active;
-#[allow(unused_imports)]
 use crate::models::render_model_markers::ModelRegionSelection;
-#[allow(unused_imports)]
 use crate::models::render_model_markers::RenderModelPreviewMarker;
-#[allow(unused_imports)]
 use crate::models::render_model_markers::RenderModelPreviewRegion;
-#[allow(unused_imports)]
 use std::collections::HashMap;
 
-#[allow(unused_imports)]
 use crate::objects::object_markers_halo1::*;
 
 fn marker(

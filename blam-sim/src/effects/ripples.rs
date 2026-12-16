@@ -560,9 +560,6 @@ const RIPPLE_SEED: u32 = 0x5249_5050;
 #[derive(Debug, Clone)]
 pub struct RippleSource {
     /// `Level::objects` index of the object whose effect makes it.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub object: usize,
     pub part: Gen3RippleAt,
     /// The surface point above the part (`point_from_line3d(position, up,

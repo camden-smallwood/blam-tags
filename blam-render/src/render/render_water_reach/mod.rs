@@ -536,9 +536,6 @@ pub fn tessellates(switch: bool, refraction: bool, waveshape: i64, lighting: Rea
 /// name, the cull flipped under water (module doc).
 pub struct ReachWaterMaterial {
     inner: Arc<dyn MaterialPasses>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub entry: WaterEntry,
     pub lighting: ReachPartLighting,
     pub tessellated: bool,

@@ -78,9 +78,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-#[allow(unused_imports)]
 use blam_sim::render::camera_fx_settings::*;
-#[allow(unused_imports)]
 use blam_sim::render::color_grading::*;
 
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
@@ -107,9 +105,6 @@ impl PostChainOf for CameraFxValues {
 /// One post stage's fragment shader.
 #[derive(Debug, Clone)]
 pub struct PostShader {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub name: &'static str,
     pub stage: ShaderStage,
     /// The values the shader reads from its constants block

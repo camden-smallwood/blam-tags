@@ -447,7 +447,6 @@ pub struct VisionMode {
     /// terminals, everything else.
     pub classes: [VisionModeClass; 5],
     pub mask_bitmap: Option<String>,
-    #[allow(dead_code)]
     pub camera_fx_overlay: Option<String>,
 }
 

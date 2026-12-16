@@ -3,13 +3,12 @@
 //! `LevelCollision`. Scenario fields the gates need are read raw, as tests
 //! may.
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each gate binary that includes this module uses only part of it")]
 
 use std::path::{Path, PathBuf};
 
 use blam_sim::physics::collisions::{BspCollision, LeafLocator, LevelCollision};
 use blam_sim::scenario::scenario_constants::{BspIndex, BspMask};
-use blam_tags::game::GameFamily;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::tag_files::BackendTags;
 use blam_tags::TagFile;
@@ -139,8 +138,6 @@ impl LeafLocator for TestLocator {
 /// Halo CE and Halo 2).
 pub struct Level {
     pub game: GameId,
-    pub family: GameFamily,
-    pub path: String,
     pub scenario: TagFile,
     pub bsps: Vec<(BspIndex, TagFile)>,
     pub locator: TestLocator,
@@ -153,7 +150,7 @@ impl Level {
     /// skipped).
     pub fn load(kit: &mut BackendTags, path: &str, mask: Option<BspMask>) -> Option<Level> {
         let game = kit.game();
-        let family = game.family()?;
+        game.family()?;
         let scenario = kit.read_tag("scenario", path).ok()?;
         let paths = bsp_paths(&scenario);
         let mask = mask.unwrap_or(BspMask::single(0));
@@ -173,11 +170,7 @@ impl Level {
             }
             bsps.push((i, sbsp));
         }
-        Some(Level { game, family, path: path.to_owned(), scenario, bsps, locator, collision_errors })
-    }
-
-    pub fn mask(&self) -> BspMask {
-        self.bsps.iter().fold(BspMask::EMPTY, |m, (i, _)| m.with(*i))
+        Some(Level { game, scenario, bsps, locator, collision_errors })
     }
 
     pub fn planes(&self, bsp: BspIndex) -> &[RealPlane3d] {

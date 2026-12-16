@@ -462,9 +462,6 @@ pub struct ReachObjectScene {
     pub notes: Vec<String>,
     /// How many parts draw [`PRT_AMBIENT`] in place of their lit pass (0
     /// without the frame's PRT or with no PRT part).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub prt_parts: usize,
     /// The shield impact's mesh and pass, when the frame shows the shield
     /// ([`crate::render::render_objects_reach::shield_impact`]); its instance is in the scene, drawn only

@@ -1374,25 +1374,17 @@ pub struct Halo2Part {
     /// Each drawn scenario sky's instance.
     pub skies: Vec<(u16, u32)>,
     /// The structure copies' instances.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub structure: Range<u32>,
     /// The objects' instances.
-    #[allow(dead_code)]
     pub objects: Range<u32>,
     /// The objects drawn in their rest pose (G-H2c): instance and index in
     /// the level's objects.
-    #[allow(dead_code)]
     pub posed_objects: Vec<(u32, usize)>,
     /// The runtime decals' instances, and each one's index in the
     /// assembly's `decals`.
-    #[allow(dead_code)]
     pub decals: Range<u32>,
-    #[allow(dead_code)]
     pub decal_sources: Vec<usize>,
     /// The decorators' instances.
-    #[allow(dead_code)]
     pub decorators: Range<u32>,
     /// The water grid's instance and its definition.
     pub water: Option<u32>,
@@ -1450,7 +1442,6 @@ pub struct Halo2Part {
     pub light_flares: Vec<(usize, u32)>,
     /// Objects' flares at rest (G-H2d) and each reflection's source (index in
     /// `object_flare_sources`) and instance (also in [`Self::lens_flares`], as [`LIGHT_FLARE`]).
-    #[allow(dead_code)]
     pub object_flare_sources: Vec<H2ObjectFlare>,
     pub object_flares: Vec<(usize, u32)>,
     /// The skies' suns (H2-SUN, `games::halo2::sun_glow`): each sky light
@@ -1458,7 +1449,6 @@ pub struct Halo2Part {
     pub sun_glow: crate::render::render_sun_glow_halo2::H2SunGlow,
     /// The dynamic lights placed and their receivers' instances (W9d).
     pub lights: Vec<H2DynamicLight>,
-    #[allow(dead_code)]
     pub light_receivers: Range<u32>,
     /// Each receiver's light, sphere and fade: the light stage picks those
     /// a view draws ([`receivers_in_view`]).
@@ -1494,9 +1484,7 @@ pub struct Halo2Part {
     /// its values.
     pub last: Mutex<Option<(H2ViewSettings, Option<String>)>>,
     pub counts: Halo2Counts,
-    #[allow(dead_code)]
     pub notes: Vec<String>,
-    #[allow(dead_code)]
     pub layers: Vec<&'static str>,
     pub timings: Vec<(&'static str, Duration)>,
 }
@@ -2364,9 +2352,6 @@ impl<'a> H2ObjectBuilder<'a> {
 /// ([`h2_build_level_object`]).
 pub struct H2ObjectBuild {
     /// Its `Level::objects` index (`PickId::object(index)`).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub index: usize,
     /// Its instance of an `OBJECT_LAYER` mesh, not yet in the scene;
     /// `None` when nothing draws (no definition, an unknown group, or a

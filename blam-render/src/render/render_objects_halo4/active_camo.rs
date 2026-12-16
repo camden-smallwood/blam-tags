@@ -90,9 +90,6 @@ pub struct H4ObjectCamo {
     /// The copy's frame target index ([`camo_target`]).
     pub scene_target: u32,
     /// The mirror's scene instance.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub mirror: u32,
 }
 

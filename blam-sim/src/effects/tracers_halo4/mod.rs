@@ -7,8 +7,6 @@
 //! location moves, so one on an object at rest draws nothing (the game's
 //! `TracerGpu::Render` skips one profile or fewer); those are not built.
 
-#[allow(unused_imports)]
-use crate::effects::tracer_properties_halo4::TracerPropertyExt;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
 use crate::render::render_view::PartFollow;

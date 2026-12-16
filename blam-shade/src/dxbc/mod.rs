@@ -27,7 +27,6 @@
 // Nothing consumes the translator until the Halo 2 renderer binds it, so its
 // items and the re-exports below go unused outside the tests; remove this
 // once a caller exists.
-#![allow(dead_code, unused_imports)]
 
 pub mod bytecode;
 pub mod container;

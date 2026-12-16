@@ -256,9 +256,6 @@ pub struct QuadRun {
     pub look: QuadLook,
     pub image: Arc<Image>,
     pub records: StorageData,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub quads: usize,
 }
 

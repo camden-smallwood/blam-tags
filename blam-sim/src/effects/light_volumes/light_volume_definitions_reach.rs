@@ -1,6 +1,5 @@
 //! Reach's light volume level of detail and precompiled profiles, which Halo 4 also reads.
 
-#[allow(unused_imports)]
 use crate::effects::light_volumes::light_volume_properties::VolumePropertyExt;
 use super::EPSILON;
 use super::light_volume_definitions::{DEFAULT_LOD_OUT, MOST_PROFILES};

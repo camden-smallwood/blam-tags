@@ -27,9 +27,6 @@ use blam_tags::math::RealVector3d;
 /// A `light` tag (2-h3-placed §7.2), read by field name.
 #[derive(Debug, Clone)]
 pub struct Halo3LightTag {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub path: String,
     /// `allow shadows and gels`: "expensive".
     pub allow_shadows_and_gels: bool,
@@ -44,7 +41,6 @@ pub struct Halo3LightTag {
     pub field_of_view: f32,
     pub color: Option<NamedFunction>,
     pub intensity: Option<NamedFunction>,
-    #[allow(dead_code)]
     pub gel: Option<String>,
     /// `distance diffusion`, the light's size.
     pub diffusion: f32,
@@ -134,9 +130,6 @@ pub struct LightGeometry {
 /// One light in the level.
 #[derive(Debug, Clone)]
 pub struct Halo3Light {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub source: LightSource,
     /// An index into [`Halo3Lights::tags`].
     pub tag: u32,

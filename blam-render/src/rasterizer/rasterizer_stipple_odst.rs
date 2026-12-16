@@ -88,12 +88,8 @@ pub enum OdstStencilMode {
     ObjectNoStipple,
     /// 17 `_stencil_mode_object_rendering`: always, replace, 0xFF / 0xFF
     /// (VISR's object classes).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     ObjectRendering,
     /// 10, decals: not equal, keep, read 0x20, write 0x00 (reference 0x20).
-    #[allow(dead_code)]
     Decals,
 }
 

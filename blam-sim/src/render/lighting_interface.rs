@@ -49,13 +49,8 @@ pub enum Halo3Lighting {
 /// A mesh's PRT type (`PRT vertex type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PrtKind {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     Ambient,
-    #[allow(dead_code)]
     Linear,
-    #[allow(dead_code)]
     Quadratic,
 }
 

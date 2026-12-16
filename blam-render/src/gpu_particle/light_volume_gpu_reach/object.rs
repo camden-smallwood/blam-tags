@@ -469,9 +469,6 @@ pub struct ReachObjectSprites {
     cheap: Option<(Arc<CheapPart>, u32)>,
     simulations: Mutex<SpriteSimulations>,
     visible: Mutex<Vec<(u32, f32)>>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub notes: Vec<String>,
 }
 

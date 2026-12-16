@@ -566,14 +566,10 @@ pub fn h4_object_imposter_pass(shaders: &mut H4Shaders, source: &TagSource, tech
 #[derive(Debug, Clone)]
 pub struct H4ObjectImposterEntry {
     /// `Halo3LevelObjects::objects` index.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub object: u32,
     /// The imposter's scene instance.
     pub scene: u32,
     /// The model's scene instances.
-    #[allow(dead_code)]
     pub model_instances: Vec<u32>,
     /// The model's first instance's sphere (the LOD distance's).
     pub sphere: BoundingSphere,

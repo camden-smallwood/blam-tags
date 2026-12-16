@@ -3,9 +3,6 @@
 
 use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;
 
-#[allow(unused_imports)]
-use blam_sim::render::render_globals_dx9::CE_POINT_LIGHT_ROWS;
-
 /// The transparent stages' vertex fog (3-ce §A.2.2–§A.2.3; the kit's
 /// `transparent_generic*.vsh` fog block): `F = (1 − Af)(1 − Pf)` from the
 /// window's c6–c8 gradients and c9 densities, scaling the fade the pass's

@@ -313,16 +313,11 @@ pub struct H2DynamicLight {
     pub source: crate::objects::object_attachments_halo2::Halo2LightSource,
     pub definition: Arc<crate::objects::object_attachments_halo2::Halo2LightDefinition>,
     pub position: [f32; 3],
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub forward: [f32; 3],
     /// The value its colours and size interpolate by (1 for a scenario
     /// light).
-    #[allow(dead_code)]
     pub value: f32,
     pub shine: crate::objects::object_attachments_halo2::Halo2LightShine,
-    #[allow(dead_code)]
     pub cluster: (crate::scenario::scenario_constants::BspIndex, u16),
     /// An effect's light (H2-FX-AUDIT): lit on the level's clock by its
     /// effect's events ([`H2LevelEffectLight`]); its `shine` then holds only

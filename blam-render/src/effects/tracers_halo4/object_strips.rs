@@ -63,11 +63,7 @@
 //! past twice its count at attach, or a tracer whose strips or profiles
 //! change after attach, draws what the attach's mesh holds.
 
-#[allow(unused_imports)]
 use crate::gpu_particle::tracer_gpu_halo4::H4TracerDraws as _;
-#[allow(unused_imports)]
-use crate::gpu_particle::tracer_gpu_halo4::H4TracerFieldDraw as _;
-#[allow(unused_imports)]
 use crate::gpu_particle::tracer_gpu_halo4::H4TracerMaterial as _;
 use crate::gpu_particle::light_volume_gpu_halo4::H4LightVolume as _;
 use std::collections::HashMap;

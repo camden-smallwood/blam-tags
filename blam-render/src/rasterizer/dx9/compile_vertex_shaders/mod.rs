@@ -9,11 +9,7 @@
 
 pub mod vertex_stage;
 pub use vertex_stage::*;
-#[allow(unused_imports)]
-use blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS;
 pub mod source_halo1;
-#[allow(unused_imports)]
-use blam_sim::render::render_globals_dx9::CE_POINT_LIGHT_ROWS;
 pub use source_halo1::CE_BUMPED_FOG;
 pub mod source_halo2;
 pub mod source;

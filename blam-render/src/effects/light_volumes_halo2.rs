@@ -220,9 +220,6 @@ impl CornerFeed for LevelSpriteFeed {
 pub struct Halo2LevelSprites {
     pub feed: Arc<LevelSpriteFeed>,
     /// Each part's scene instance, in part order.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub instances: Vec<u32>,
     /// Volumes and liquid arcs drawn.
     pub volumes: usize,

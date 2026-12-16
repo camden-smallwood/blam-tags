@@ -579,9 +579,6 @@ pub const DEFAULT_HORIZONTAL_FIELD_OF_VIEW: f32 = 70.0 * std::f32::consts::PI / 
 #[derive(Debug, Clone)]
 pub struct Halo2ShadowCaster {
     /// Its `Level::objects` index and its drawn instance.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub object: usize,
     pub instance: u32,
     pub light: Halo2LightmapShadow,

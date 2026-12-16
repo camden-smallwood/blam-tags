@@ -12,6 +12,6 @@
 //!
 //! Build with `--all-features` to check the feature-gated areas too.
 
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, unused_imports, reason = "the generated functions only name each symbol (traits by `use ... as _`); nothing calls them")]
 #[path = "parity_symbols/generated.rs"]
 mod generated;

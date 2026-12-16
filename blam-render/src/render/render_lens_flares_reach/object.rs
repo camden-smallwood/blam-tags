@@ -366,9 +366,6 @@ pub struct ReachObjectFlares {
     pass: Arc<FlareResolvePass>,
     onsets: Mutex<EffectOnsets>,
     visible: Mutex<Vec<(u32, f32)>>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub notes: Vec<String>,
 }
 

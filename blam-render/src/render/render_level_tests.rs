@@ -6,41 +6,24 @@
 //! host's editor overlays, stay in the host.
 //!
 //! The child modules `use super::*`: what the debug frame had in scope.
-#![allow(unused_imports)]
 
-use std::borrow::Cow;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use blam_sim::camera::flying_camera::{FLYING_CAMERA_FOV_Y, FLYING_CAMERA_NEAR, FlyingCamera};
-use blam_sim::game::game_time::STILL_TIME;
-use blam_tags::math::real_math::BoundingSphere;
+use blam_sim::camera::flying_camera::{FLYING_CAMERA_FOV_Y, FlyingCamera};
 use blam_sim::physics::collisions::LeafLocator;
-use blam_sim::scenario::scenario_constants::BspIndex;
-use blam_sim::scenario::scenario_zone_state::Level;
-use blam_sim::structures::cluster_partitions::{
-    MAXIMUM_CLUSTERS_PER_OBJECT, ObjectLocationRetry, ObjectPartition, SOFT_SURFACE_MAXIMUM_SINK, engine_point, structure_clusters_in_sphere,
-};
-use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::structures::structure_cluster_palettes::ClusterPaletteKind;
-use blam_sim::visibility::visibility_collection::{CameraClusterState, PortalGraph, VisibilityRegion, VisibilityRules, starting_cluster};
-use blam_sim::visibility::visibility_doors_level::LevelDoors;
-use blam_sim::visibility::visibility_portal_activation::PortalActivity;
-use blam_sim::visibility::visibility_portal_traversal::visibility_build_region;
-use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
+use blam_sim::structures::cluster_partitions::engine_point;
+use blam_sim::visibility::visibility_collection::CameraClusterState;
 use blam_tags::game::GameId;
-use blam_tags::math::{RealPoint3d, RealVector3d};
+#[cfg(target_os = "macos")]
+use blam_tags::math::RealPoint3d;
 
 use crate::render::render::*;
-use crate::render::render_debug_structure::{DebugColour, debug_frame, key_colour, material_colour};
+use crate::render::render_debug_structure::DebugColour;
 use crate::render::render_instance::DrawableTags;
-use crate::render::render_picking::Picked as PickedKind;
-use crate::render::render_plain::{PlainColour, plain_frame};
 use crate::render::render_scene::Scene;
-use crate::render::render_stages::FrameDesc;
-use crate::render::render_structure::LevelScene;
 use crate::render::render_visibility::*;
+#[cfg(target_os = "macos")]
 use crate::render::screen_postprocess::PostChainOf as _;
 use crate::render_methods::render_method_submit::MaterialEntry;
 

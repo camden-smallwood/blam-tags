@@ -479,9 +479,6 @@ pub fn h4_bloom_chain_with(settings: &H4BloomSettings, base: u32, intensity: &Bl
 #[derive(Debug, Clone)]
 pub struct H4BloomLayer {
     /// The frame target the seven surfaces start at.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub base: u32,
     pub chains: Vec<(H4BloomSettings, H4BloomChain)>,
     /// By camera fx palette entry: its chain (`None`: the load's, 0).

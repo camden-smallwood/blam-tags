@@ -51,12 +51,8 @@ pub enum ReachLighting {
 /// order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LightingPolicy {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     VertexColor,
     SingleProbe,
-    #[allow(dead_code)]
     PrtAmbient,
 }
 

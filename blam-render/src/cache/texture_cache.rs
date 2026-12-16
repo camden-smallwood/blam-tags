@@ -126,9 +126,6 @@ struct Decoder {
     jobs: Arc<(std::sync::Mutex<DecodeJobs>, std::sync::Condvar)>,
     /// The bitmap tags this run of decodes has read (TAG-LOAD W1): shared by
     /// the workers until the queue runs dry.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     burst: Arc<crate::cache::texture_cache_burst_tags::BurstTags>,
     done: Arc<std::sync::Mutex<Vec<Decoded>>>,
     workers: Vec<std::thread::JoinHandle<()>>,

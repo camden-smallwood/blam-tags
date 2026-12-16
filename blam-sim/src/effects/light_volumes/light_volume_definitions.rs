@@ -4,8 +4,6 @@ use crate::render::render_blend::RenderMethodDefinitionBlend;
 use crate::render_methods::render_method_definitions::{
     DepthFadeOption, LightVolumeAlbedo, RenderMethodCategory as Category, RenderMethodOptions,
 };
-#[allow(unused_imports)]
-use crate::effects::light_volumes::light_volume_properties::VolumePropertyExt;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::tag_files::tag_loader::TagLoader;
 use super::light_volume_definitions_reach::{DistanceVolumeLod, max_profile_count, precompiles};

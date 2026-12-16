@@ -20,11 +20,7 @@ pub struct MeshId(pub u32);
 /// What an extra stream carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamKind {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     LightmapUv,
-    #[allow(dead_code)]
     PerVertexProbe,
     Prt,
     /// A baked colour a vertex (Halo 3's `mesh has vertex color`).
@@ -47,9 +43,6 @@ pub enum StreamKind {
 /// `instance_index`, which then counts the stream's elements.
 #[derive(Debug, Clone, Default)]
 pub struct StreamDesc {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub kind: Option<StreamKind>,
     pub layout: VertexLayout,
     pub bytes: Option<Arc<[u8]>>,

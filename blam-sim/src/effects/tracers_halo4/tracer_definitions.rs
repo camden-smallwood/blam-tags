@@ -1,6 +1,5 @@
 //! A tracer definition: its shape, level of detail and path, as read off the tag.
 
-#[allow(unused_imports)]
 use crate::effects::tracer_properties_halo4::TracerPropertyExt;
 use crate::tag_files::tag_loader::TagLoader;
 use crate::effects::tracer_properties_halo4::ANGLE_FADED;

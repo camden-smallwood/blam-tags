@@ -114,20 +114,12 @@ pub enum ObjectLighting {
 /// One placed object.
 #[derive(Debug, Clone)]
 pub struct ObjectInstance {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub model: ModelId,
     pub transform: [f32; 12],
-    #[allow(dead_code)]
     pub pose: Option<PoseId>,
-    #[allow(dead_code)]
     pub regions: RegionMask,
-    #[allow(dead_code)]
     pub change_colors: [[f32; 3]; 4],
-    #[allow(dead_code)]
     pub functions: FunctionSlot,
-    #[allow(dead_code)]
     pub lighting: ObjectLighting,
     pub attachments: Vec<ObjectId>,
     pub pick: PickId,
@@ -744,8 +736,6 @@ use crate::render::render_mesh::MeshId;
 use crate::render::render_scene::Scene;
 #[cfg(test)]
 use blam_sim::geometry::geometry_sampling::Sh9Light;
-#[allow(unused_imports)]
-use blam_sim::devices::devices::DeviceRest;
 
 /// The permutation each region of `object`'s model draws, as the scene's
 /// mask.
@@ -857,7 +847,6 @@ pub struct Halo3SingleObject {
     /// The placement's own object, `None` when it is not created (then the
     /// family is empty).
     // Read by the tests (the editor's builder takes the family).
-    #[allow(dead_code)]
     pub object: Option<u32>,
     /// The rebuilt objects, ascending (`SingleObject::family`).
     pub family: Vec<u32>,
@@ -1216,9 +1205,6 @@ pub struct Halo3ObjectLightingContext {
     inputs: blam_sim::render::render_objects_static_lighting::ObjectLightingInputs,
     odst: bool,
     /// What did not load.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub warnings: Vec<String>,
 }
 

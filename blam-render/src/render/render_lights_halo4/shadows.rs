@@ -307,11 +307,7 @@ pub struct H4ShadowedLight {
     pub sphere: BoundingSphere,
     /// The mirrors it draws (scene indices).
     pub mirrors: Vec<u32>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub position: [f32; 3],
-    #[allow(dead_code)]
     pub forward: [f32; 3],
 }
 

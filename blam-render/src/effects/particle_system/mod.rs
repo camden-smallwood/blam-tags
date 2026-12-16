@@ -40,8 +40,6 @@ use blam_sim::effects::particles::particle_exposure;
 use blam_sim::effects::particles::SimFrame;
 use blam_sim::effects::particles::SpriteShader;
 use blam_sim::effects::particles::lod_amount;
-#[allow(unused_imports)]
-use blam_sim::game::game_time::STILL_TIME;
 
 /// Where a still sees each set from, off its place, unless its systems'
 /// LOD bands want nearer ([`still_eye_for`]): a system's level of detail is
@@ -145,9 +143,6 @@ pub fn view_exposure_scale(look: &ParticleLook, [exposure, illum]: [f32; 2]) -> 
 #[derive(Debug, Clone)]
 pub struct SystemQuads {
     pub system: usize,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub distance: f32,
     pub corners: Vec<ParticleCorner>,
 }
@@ -686,6 +681,7 @@ fn place_corner(transform: &[f32; 12], corner: &mut ParticleCorner) {
 #[cfg(test)]
 mod set_tests {
     use super::*;
+    use blam_sim::game::game_time::STILL_TIME;
     use blam_tags::math::real_math::cross;
     use blam_sim::camera::flying_camera::FlyingCamera;
     use blam_tags::math::matrix_math::scale_translation;
@@ -1188,4 +1184,3 @@ mod set_tests {
         }
     }
 }
-

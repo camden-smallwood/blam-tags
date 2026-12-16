@@ -22,19 +22,11 @@ pub enum VertexFormat {
     Float32x4,
     Unorm8x4,
     Snorm8x4,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     Snorm16x2,
-    #[allow(dead_code)]
     Snorm16x4,
-    #[allow(dead_code)]
     Unorm16x2,
-    #[allow(dead_code)]
     Unorm16x4,
-    #[allow(dead_code)]
     Uint8x4,
-    #[allow(dead_code)]
     Uint16x4,
     Uint32,
 }

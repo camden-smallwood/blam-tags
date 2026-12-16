@@ -4,7 +4,6 @@
 #![allow(clippy::trivially_copy_pass_by_ref, clippy::needless_pass_by_value)]
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
-#[allow(unused_imports)]
 use crate::manual::*;
 
 /// Convert a Python-supplied list into a fixed-size Rust array,

@@ -169,9 +169,6 @@ impl MaterialPasses for H2WeatherPlateMaterial {
 /// whose values each draw sets.
 pub struct H2WeatherPlate {
     pub palette: usize,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub plate: WeatherBackgroundPlate,
     pub material: Arc<H2WeatherPlateMaterial>,
 }

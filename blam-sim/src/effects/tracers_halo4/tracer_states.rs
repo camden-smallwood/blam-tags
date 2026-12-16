@@ -1,8 +1,6 @@
 //! A tracer's profiles and frame: each profile's state, the properties
 //! that set it, and a tracer's state for a frame.
 
-#[allow(unused_imports)]
-use crate::effects::tracer_properties_halo4::TracerPropertyExt;
 use super::tracer_definitions::TracerDefinition;
 use crate::effects::tracer_properties_halo4::MOST_PROFILES;
 use crate::effects::tracer_properties_halo4::TracerState;

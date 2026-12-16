@@ -14,7 +14,6 @@ use crate::tag_files::tag_loader::TagLoader;
 use crate::objects::object_markers_halo1::CeObjectMarkers;
 use crate::physics::point_physics::PointPhysics;
 use crate::tag_files::tag_options_halo1::CeOption;
-#[allow(unused_imports)]
 use super::*;
 
 pub fn read_flag(

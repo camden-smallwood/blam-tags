@@ -115,9 +115,6 @@ pub struct ObjectBuildRequest<'a> {
     /// The document's value (palette resolved in `definition`).
     pub placement: &'a Placement,
     /// Its `ScenarioModel::placements` index (the loaded one's too).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub placement_index: u32,
     /// Its `Level::objects` index (creation order).
     pub created: u32,
@@ -126,11 +123,9 @@ pub struct ObjectBuildRequest<'a> {
     /// Its creation over the document (BSP mask, device position at rest).
     pub object: &'a CreatedObject,
     /// Every placement with the document's values (the loaded list's order).
-    #[allow(dead_code)]
     pub placements: &'a [Placement],
     /// `objects_create_from_scenario` over the document: `Level::objects`
     /// in its order, less any the edit no longer creates (retired).
-    #[allow(dead_code)]
     pub objects: &'a [CreatedObject],
 }
 

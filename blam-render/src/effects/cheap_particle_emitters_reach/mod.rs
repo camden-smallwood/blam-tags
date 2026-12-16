@@ -260,14 +260,10 @@ pub struct ReachLevelCheap {
     /// Each host's instance.
     pub instances: Vec<u32>,
     /// The hosts' objects (a flag's effect has none).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub objects: Vec<usize>,
     /// Each object's cluster (`Halo3LevelObject::cluster`), its part's.
     pub clusters: Vec<Option<(u8, u16)>>,
     /// Emitters read, over every object.
-    #[allow(dead_code)]
     pub emitters: usize,
     pub notes: Vec<String>,
 }

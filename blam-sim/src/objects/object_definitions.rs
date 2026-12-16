@@ -183,9 +183,6 @@ pub struct Halo3ObjectModel {
     /// The render model's path.
     pub render_model: String,
     /// The model's `lod_render_model`.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub lod_render_model: Option<String>,
     /// Each region's name and its permutations' names, in render-model order.
     pub regions: Vec<(String, Vec<String>)>,

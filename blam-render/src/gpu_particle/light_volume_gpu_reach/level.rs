@@ -490,11 +490,7 @@ pub struct ReachLevelParts {
     /// Each part's object (`Level::objects` index), in part order.
     pub objects: Vec<usize>,
     /// How many of them are volumes and beams.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub volumes: usize,
-    #[allow(dead_code)]
     pub beams: usize,
     pub notes: Vec<String>,
 }

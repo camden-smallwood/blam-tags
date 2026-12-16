@@ -191,9 +191,6 @@ impl ShadowApplyProbe {
 #[derive(Debug, Clone)]
 pub struct H4Caster {
     /// Its index in [`Halo3LevelObjects::objects`].
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub object: u32,
     pub blob: bool,
     pub direction: [f32; 3],
@@ -217,9 +214,6 @@ pub struct H4ObjectShadows {
     /// The blur shaders (register through `FrameDesc::shaders`).
     shaders: Vec<ShaderStage>,
     /// The applies' diagnostic probe ([`Self::set_probe`]).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     probe: Arc<AtomicU32>,
 }
 

@@ -422,9 +422,6 @@ pub enum ShaderCode {
     /// WGSL.
     Wgsl(String),
     /// A module already made (by the shader cache).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     Module(Arc<wgpu::ShaderModule>),
 }
 

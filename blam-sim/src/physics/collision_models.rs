@@ -52,10 +52,8 @@ use blam_tags::math::matrix_math::transform_vector;
 use blam_tags::game::GameId;
 use blam_tags::tag_file_backends::TagSource;
 
-#[allow(unused_imports)]
 use crate::objects::object_placement::ObjectKinds;
 
-#[allow(unused_imports)]
 use crate::physics::collisions::{ObjectColliders, ObjectHit};
 
 /// One collision BSP of one object, placed.

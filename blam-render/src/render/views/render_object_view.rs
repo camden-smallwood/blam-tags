@@ -85,9 +85,6 @@ pub struct FramePassCx<'a> {
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub targets: &'a SceneTargets,
     pub view: &'a View,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub frame: &'a ModelGpuFrame,
     desc: &'a FrameDesc,
     caches: &'a mut ResourceCaches,
@@ -133,11 +130,7 @@ pub struct SnapshotCx<'a> {
     pub gpu: &'a Gpu,
     pub caches: &'a mut ResourceCaches,
     pub draws: &'a [Arc<dyn ObjectDraw>],
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub frame: &'a ModelGpuFrame,
-    #[allow(dead_code)]
     pub size: [u32; 2],
 }
 

@@ -480,9 +480,6 @@ pub const SHADOWED_LIGHTMAP_SCALE: [f32; 4] = [0.0, DIRECT_FLOOR, 0.0, 0.0];
 pub struct H4SelfShadow {
     pub camera: H4ShadowCamera,
     pub view: View,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub blob: bool,
     pub generate: Arc<H4SelfShadowGenerate>,
     pub apply: Arc<H4SelfShadowApply>,

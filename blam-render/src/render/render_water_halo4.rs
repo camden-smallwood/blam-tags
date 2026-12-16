@@ -412,9 +412,6 @@ impl MaterialPasses for H4WaterMaterial {
 pub struct H4Water {
     copy: Arc<AtomicU32>,
     /// The scene instances of the water parts.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub instances: Vec<u32>,
 }
 

@@ -1,26 +1,10 @@
 //! Tests of `crate::animations::blend_screens_reach`.
 
 // The imports the module these tests were written in had.
-#[allow(unused_imports)]
-use blam_tags::animation::{Animation, AnimationGroup};
-#[allow(unused_imports)]
+use blam_tags::animation::Animation;
 use blam_tags::math::{RealPoint3d, RealQuaternion};
-#[allow(unused_imports)]
-use blam_tags::{NodeTransform, OverlayDelta, Pose, Skeleton, TagFile, TagStruct};
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::elements;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::has_flag;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::cross;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::dot;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::minus;
-#[allow(unused_imports)]
-use crate::math::function_definitions::tag_function_at;
+use blam_tags::{NodeTransform, OverlayDelta, Skeleton, TagFile};
 
-#[allow(unused_imports)]
 use crate::animations::blend_screens_reach::*;
 use blam_tags::test_kits::game_kit_tags as kit_root;
 use blam_tags::game::GameId;

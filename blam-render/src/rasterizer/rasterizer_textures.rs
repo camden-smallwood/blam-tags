@@ -609,7 +609,6 @@ mod levels_tests {
 use blam_sim::bitmaps::bitmap_images::ImageTexels;
 
 pub use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
-#[allow(unused_imports)]
 pub use blam_sim::bitmaps::bitmap_stored::{
     BLOCKS_OFF, BlocksView, StoredBlocks, forget_stored_blocks, register_flat_blocks, register_stored_blocks, stored_blocks,
     stored_blocks_generation, stored_blocks_of,

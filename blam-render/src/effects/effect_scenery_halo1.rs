@@ -456,13 +456,9 @@ pub(crate) const GROUP_PARTICLE: u8 = 3;
 pub struct CeQuad {
     pub key: CePartKey,
     pub image: Arc<Image>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub blend: FramebufferBlend,
     pub corners: [ParticleCorner; 6],
     /// Whether it has a second map.
-    #[allow(dead_code)]
     pub secondary: bool,
     /// The sprite as the `effect` program draws it, its strip in the world.
     pub sprite: CeObjectSprite,

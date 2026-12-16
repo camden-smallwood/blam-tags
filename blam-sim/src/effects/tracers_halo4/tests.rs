@@ -1,10 +1,3 @@
-#[allow(unused_imports)]
-use crate::effects::effects::EffectTimes;
-#[allow(unused_imports)]
-use crate::render::render_view::{PartFollow, PlacementTurn};
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::{elements, has_flag};
-#[allow(unused_imports)]
 use crate::effects::tracer_properties_halo4::TracerPropertyExt;
 use crate::effects::tracer_properties_halo4::INVALID;
 use crate::effects::tracer_properties_halo4::MOST_PROFILES;

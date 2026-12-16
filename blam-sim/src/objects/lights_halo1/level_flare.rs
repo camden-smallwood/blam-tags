@@ -90,9 +90,6 @@ pub struct CeFlareReflection {
 /// flares and an object's lights' alike.
 #[derive(Debug, Clone)]
 pub struct CeFlareTag {
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub path: String,
     /// +8, +12: the runtime cosines.
     pub cos_falloff: f32,

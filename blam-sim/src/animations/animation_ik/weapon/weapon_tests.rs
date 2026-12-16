@@ -1,40 +1,15 @@
 //! Tests of `crate::animations::animation_ik::weapon`.
 
 // The imports the module these tests were written in had.
-#[allow(unused_imports)]
 use blam_tags::math::matrix_math::Matrix4;
-#[allow(unused_imports)]
 use crate::objects::object_markers::MarkerFrame;
-#[allow(unused_imports)]
-use crate::objects::object_markers::attach_point;
-#[allow(unused_imports)]
-use crate::objects::object_markers::attach_vector;
-#[allow(unused_imports)]
 use blam_tags::math::matrix_math::axis_of;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::cross;
-#[allow(unused_imports)]
 use blam_tags::math::real_math::dot;
-#[allow(unused_imports)]
 use blam_tags::math::matrix_math::matrix_of;
-#[allow(unused_imports)]
 use blam_tags::math::real_math::minus;
-#[allow(unused_imports)]
 use blam_tags::math::matrix_math::place_of;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::plus;
-#[allow(unused_imports)]
-use blam_tags::math::matrix_math::rigid_inverse;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::scaled;
-#[allow(unused_imports)]
 use blam_tags::math::real_math::unit_by_reciprocal;
-#[allow(unused_imports)]
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-#[allow(unused_imports)]
-use crate::models::render_model_markers::RenderModelPreviewNode;
 
-#[allow(unused_imports)]
 use crate::animations::animation_ik::weapon::*;
 
 fn at(x: f32, y: f32, z: f32) -> Matrix4 {

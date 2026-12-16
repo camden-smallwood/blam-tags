@@ -2,69 +2,13 @@
 
 
 // The imports the module these tests were written in had.
-#[allow(unused_imports)]
-use blam_tags::math::color_math::RgbInterpolation;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::elements;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::function_slot_of;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::has_flag;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::has_flag_in_any;
-#[allow(unused_imports)]
-use crate::effects::lens_flares::FlareSprite;
-#[allow(unused_imports)]
-use crate::effects::lens_flares::OcclusionOffset;
-#[allow(unused_imports)]
-use crate::bitmaps::bitmap_images::Image;
-#[allow(unused_imports)]
-use crate::render::render_view::ViewFrame;
-#[allow(unused_imports)]
-use crate::render::render_view::posed_on;
-#[allow(unused_imports)]
-use crate::math::periodic_functions_halo1::periodic_evaluate;
-#[allow(unused_imports)]
-use crate::math::function_definitions_halo1::transition_evaluate;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::argb;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::UNSET;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::cross;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::dot;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::lerp;
-#[allow(unused_imports)]
 use crate::objects::lights_halo1::light::*;
-#[allow(unused_imports)]
-use crate::objects::lights_halo1::point::*;
-#[allow(unused_imports)]
-use crate::objects::lights_halo1::effect::*;
-#[allow(unused_imports)]
-use crate::objects::object_attachments::attachments_of;
-#[allow(unused_imports)]
-use blam_tags::TagFile;
-#[allow(unused_imports)]
 use crate::objects::object_markers_halo1::CeFound;
-#[allow(unused_imports)]
 use crate::objects::object_markers_halo1::CeMarker;
-#[allow(unused_imports)]
 use crate::objects::object_markers_halo1::CeObjectMarkers;
-#[allow(unused_imports)]
-use crate::tag_files::tag_options_halo1::CeOption;
-#[allow(unused_imports)]
-use crate::tag_files::tag_options_halo1::PeriodicFunction;
-#[allow(unused_imports)]
-use crate::objects::lights_halo1::point::read_light_tag;
-#[allow(unused_imports)]
-use std::sync::Arc;
 
 use crate::models::render_model_markers::ModelRegionSelection;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
-#[allow(unused_imports)]
-use crate::objects::lights_halo1::light::*;
 use std::collections::HashMap;
 
 fn markers(names: &[(&str, f32)]) -> CeObjectMarkers {

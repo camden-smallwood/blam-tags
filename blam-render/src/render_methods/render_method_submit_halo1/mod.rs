@@ -6,10 +6,6 @@
 //! `rasterizer_model_draw_environment_shader_pp`; the lighting is
 //! `default_object_lighting`, what the game falls back on with no level.
 
-#[allow(unused_imports)]
-use blam_sim::math::random_math::high16_times_inverse_65535;
-#[allow(unused_imports)]
-use blam_sim::math::random_math::lcg_step;
 use blam_sim::tag_files::tag_loader::TagLoader;
 
 use blam_sim::render_methods::render_state_dx9::Dx9Compare;
@@ -24,10 +20,6 @@ use crate::rasterizer::dx9::compile_vertex_shaders::Dx9VertexStage;
 pub mod base;
 pub mod resolve;
 pub use base::*;
-#[allow(unused_imports)]
-use blam_sim::math::periodic_functions_halo1::*;
-#[allow(unused_imports)]
-use blam_sim::render::pass_animation_halo1::*;
 pub mod model;
 pub use model::*;
 pub mod transparent;
@@ -35,8 +27,6 @@ pub use transparent::*;
 pub mod camo;
 pub mod glass;
 pub mod special;
-#[allow(unused_imports)]
-use blam_sim::render::render_water_halo1::water_ripple_registers;
 pub use camo::*;
 pub mod materials;
 pub use materials::*;

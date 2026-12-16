@@ -49,9 +49,6 @@ pub struct GpuMesh {
     /// The extra streams, in `MeshDesc::streams` order (`None` where the
     /// stream has no bytes).
     pub streams: Vec<Option<wgpu::Buffer>>,
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub bytes: u64,
     _keep: KeptBytes,
 }

@@ -122,11 +122,7 @@ pub struct H4Gobo {
     pub texture: MaterialTexture,
     pub rows: [[f32; 4]; 3],
     /// The spot's place and axis (where a camera frames it).
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     pub position: [f32; 3],
-    #[allow(dead_code)]
     pub forward: [f32; 3],
     /// On by default. Off, the gobo binds white: the light then draws as it
     /// would without one (`gobo.rgb` = 1), the gates' "without" picture.

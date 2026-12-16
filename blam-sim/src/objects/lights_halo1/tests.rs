@@ -1,44 +1,12 @@
 //! Halo CE light and lens flare tests (moved from Baboon's ce/lights/tests).
 
 // The imports the module these tests were written in had.
-#[allow(unused_imports)]
 use blam_tags::math::color_math::RgbInterpolation;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::elements;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::function_slot_of;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::has_flag;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::has_flag_in_any;
-#[allow(unused_imports)]
 use crate::effects::lens_flares::FlareSprite;
 use crate::objects::lights_halo1::level_flare::{CeCoronaRotation, CeFlareReflection, CeFlareTag, CeOcclusionOffset, FlareCamera, corona_turn};
-#[allow(unused_imports)]
-use crate::bitmaps::bitmap_images::Image;
-#[allow(unused_imports)]
 use crate::render::render_view::ViewFrame;
-#[allow(unused_imports)]
-use crate::render::render_view::posed_on;
-#[allow(unused_imports)]
-use crate::math::periodic_functions_halo1::periodic_evaluate;
-#[allow(unused_imports)]
-use crate::math::function_definitions_halo1::transition_evaluate;
-#[allow(unused_imports)]
-use crate::tag_files::tag_fields::argb;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::UNSET;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::cross;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::dot;
-#[allow(unused_imports)]
-use blam_tags::math::real_math::lerp;
-#[allow(unused_imports)]
 use crate::objects::lights_halo1::light::*;
-#[allow(unused_imports)]
 use crate::objects::lights_halo1::point::*;
-#[allow(unused_imports)]
 use crate::objects::lights_halo1::effect::*;
 
 use crate::objects::object_functions::object_functions_halo1::mark_outputs_read;

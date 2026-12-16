@@ -298,9 +298,6 @@ pub enum MipTies {
     /// `(sum + 2) / 4`, `materials::mip_below`: what both paths draw.
     Up,
     /// `(sum + 1) / 4`.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     Down,
     /// To the even result.
     Even,
@@ -719,9 +716,6 @@ pub struct H2PassMaterial {
     /// moves every frame (SW-H2b).
     gel_rows: Mutex<Option<[[f32; 4]; 4]>>,
     /// The gel its textures bind, a gel light's.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     gel: Option<Arc<Image>>,
     stages: H2Stages,
     pass_ref: PassRef,

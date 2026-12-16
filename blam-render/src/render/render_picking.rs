@@ -276,9 +276,6 @@ pub enum MarkerShape {
     /// A polygon's outline (world points) extruded up by `height`.
     Polygon { points: Vec<[f32; 3]>, height: f32 },
     /// A segment from the origin to `to`, picked within `radius`.
-    // Unread outside its Debug report, or kept as the game lays it out
-    // (GL removal P5 dead-code sweep).
-    #[allow(dead_code)]
     Segment { to: [f32; 3], radius: f32 },
 }
 
