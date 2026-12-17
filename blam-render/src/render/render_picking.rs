@@ -418,33 +418,38 @@ impl AnalyticSubject {
                 let far = t_out.min(z_out);
                 (near <= far && far >= 0.0).then_some(near.max(0.0))
             }
-            MarkerShape::Polygon { points, height } => {
-                if points.len() < 3 {
-                    return None;
-                }
-                // The box first, then the hit's footprint inside the outline
-                // (at the entry point, or where the ray crosses the base).
-                let b = self.bounds();
-                let t = ray_local_box(o, d, b.min, b.max)?;
-                let floor = points.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
-                let top = floor + height.max(0.0);
-                let candidates = [Some(t), (d[2].abs() > 1e-12).then(|| (floor - o[2]) / d[2]), (d[2].abs() > 1e-12).then(|| (top - o[2]) / d[2])];
-                candidates
-                    .into_iter()
-                    .flatten()
-                    .filter(|&s| s >= 0.0)
-                    .filter(|&s| {
-                        let p = add3(o, scale3(d, s));
-                        inside_outline(points, p[0], p[1]) && p[2] >= floor - 1e-3 && p[2] <= top + 1e-3
-                    })
-                    .reduce(f32::min)
-            }
+            MarkerShape::Polygon { points, height } => ray_prism(points, *height, o, d),
             MarkerShape::Segment { to, radius } => {
                 let (t, gap) = ray_segment(o, d, c, *to);
                 (gap <= *radius).then_some(t)
             }
         }
     }
+}
+
+/// The distance along the unit ray `(o, d)` to the prism of outline
+/// `points` (world points) extruded up by `height`: an area's volume.
+pub fn ray_prism(points: &[[f32; 3]], height: f32, o: [f32; 3], d: [f32; 3]) -> Option<f32> {
+    if points.len() < 3 {
+        return None;
+    }
+    // The box first, then the hit's footprint inside the outline (at the
+    // entry point, or where the ray crosses the base or the top).
+    let base = Aabb::from_points(points.iter().copied());
+    let b = base.with_point([base.max[0], base.max[1], base.max[2] + height.max(0.0)]);
+    let t = ray_local_box(o, d, b.min, b.max)?;
+    let floor = points.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+    let top = floor + height.max(0.0);
+    let candidates = [Some(t), (d[2].abs() > 1e-12).then(|| (floor - o[2]) / d[2]), (d[2].abs() > 1e-12).then(|| (top - o[2]) / d[2])];
+    candidates
+        .into_iter()
+        .flatten()
+        .filter(|&s| s >= 0.0)
+        .filter(|&s| {
+            let p = add3(o, scale3(d, s));
+            inside_outline(points, p[0], p[1]) && p[2] >= floor - 1e-3 && p[2] <= top + 1e-3
+        })
+        .reduce(f32::min)
 }
 
 /// The nearest of `subjects` along the unit ray, and its distance.

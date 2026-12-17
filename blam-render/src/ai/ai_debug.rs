@@ -56,7 +56,7 @@ use blam_tags::math::real_math::unit_above;
 use blam_tags::math::real_math::plus as add;
 use blam_tags::math::real_math::scaled as scale;
 use blam_sim::scenario::scenario::PlacementSource;
-use blam_sim::scenario::scenario_ai_shapes::{AiHint, AiShapes, AreaKind, HintKind, HintShape, block_elements, patrol_paths, text_of};
+use blam_sim::scenario::scenario_ai_shapes::{AiHint, AiShapes, AiZone, AreaKind, HintKind, HintShape, block_elements, patrol_paths, text_of};
 use blam_sim::scenario::scenario_subjects::{
     SubjectBlockId, SubjectElement, SubjectOrientation, SubjectRef, SubjectShape, SubjectSource, SubjectTable,
 };
@@ -68,7 +68,7 @@ use crate::render::render_debug::OverlayLines;
 use crate::render::render_debug_commands::{
     LabelRole, MARKER_HALF, OverlayOut, WorldLabel, facing, glyph_arrow, glyph_circle, glyph_diamond, glyph_polygon, glyph_sphere,
 };
-use crate::render::render_picking::{AnalyticSubject, MarkerShape};
+use crate::render::render_picking::{AnalyticSubject, MarkerShape, ray_prism};
 
 // ---------------------------------------------------------------- colours
 
@@ -111,6 +111,18 @@ pub const PERFORMANCE_COLOUR: [u8; 4] = colour::PINK;
 /// The AI Objectives window's "Render Firing Points".
 pub const OBJECTIVE_FIRING_COLOUR: [u8; 4] = colour::WHITE;
 
+/// An area's colour while a task is edited, as Sapien draws it: white when
+/// the task does not use it, else by the area type the task gives it
+/// (`zone_set_type_enum`): normal green, search blue, core red.
+pub fn task_area_colour(area_type: Option<i16>) -> [u8; 4] {
+    match area_type {
+        None => colour::WHITE,
+        Some(1) => colour::BLUE,
+        Some(2) => colour::RED,
+        Some(_) => colour::GREEN,
+    }
+}
+
 /// An area's colour by its kind.
 pub fn area_colour(kind: AreaKind) -> [u8; 4] {
     match kind {
@@ -149,6 +161,13 @@ pub struct AiInput<'a> {
     pub encounters: BTreeSet<u32>,
     /// "Render Firing Points": `(zone, area)` pairs.
     pub objective_areas: &'a [(u16, u16)],
+    /// Draw only this scenario zone's areas and firing positions (the AI
+    /// Objectives window's objective's zone, while it picks areas).
+    pub area_zone: Option<u32>,
+    /// The task being edited: the `(zone, area)` pairs it uses and the area
+    /// type it gives each. While set, every area takes its colour from it
+    /// ([`task_area_colour`]).
+    pub task_areas: Option<&'a [((u16, u16), i16)]>,
 }
 
 impl<'a> AiInput<'a> {
@@ -160,6 +179,13 @@ impl<'a> AiInput<'a> {
     /// Whether the hierarchy hides `subject`.
     pub fn subject_hidden(&self, subject: &SubjectRef) -> bool {
         (self.hides_subject)(subject)
+    }
+
+    /// The type the edited task gives scenario area `(zone, area)`, if it
+    /// uses it.
+    pub fn task_area_type(&self, zone: u32, area: u32) -> Option<i16> {
+        let at = (u16::try_from(zone).ok()?, u16::try_from(area).ok()?);
+        self.task_areas?.iter().find(|(used, _)| *used == at).map(|(_, kind)| *kind)
     }
 
     /// The subject table's elements of `id`, or none.
@@ -247,6 +273,12 @@ pub fn draw_firing_positions(input: &AiInput<'_>, out: &mut OverlayOut) -> usize
             continue;
         }
         let hops = element.index.as_slice();
+        // The AI Objectives window's zone, as for the areas.
+        if let Some(only) = input.area_zone
+            && (element.source != PlacementSource::Scenario || hops.first() != Some(&only))
+        {
+            continue;
+        }
         let relative = hops.len() == 2 && framed.contains(&(SubjectSource::from(element.source), hops[0], hops[1]));
         let colour = if relative { colour::UNRESOLVED } else { FIRING_POSITION_COLOUR };
         let at = p3(element.position);
@@ -266,12 +298,20 @@ pub fn draw_areas(input: &AiInput<'_>, out: &mut OverlayOut, kinds: &[AreaKind])
         return 0;
     }
     let mut drawn = 0;
-    for zone in &shapes.zones {
+    // While the AI Objectives window picks areas, only its objective's zone
+    // (the scenario's own) draws.
+    let shown = |zone: &AiZone| input.area_zone.is_none_or(|only| zone.source == PlacementSource::Scenario && zone.index == only);
+    for zone in shapes.zones.iter().filter(|zone| shown(zone)) {
         for area in &zone.areas {
             if !kinds.contains(&area.kind) {
                 continue;
             }
-            let colour = area_colour(area.kind);
+            let colour = match input.task_areas {
+                Some(_) => task_area_colour(
+                    (zone.source == PlacementSource::Scenario).then(|| input.task_area_type(zone.index, area.index)).flatten(),
+                ),
+                None => area_colour(area.kind),
+            };
             let centre = if area.polygon.len() >= 2 {
                 let base: Vec<[f32; 3]> = area.polygon.iter().map(|p| add(p3(p.position), [0.0, 0.0, -area.sink])).collect();
                 glyph_polygon(&mut out.lines, &base, area.extrusion + area.sink, colour);
@@ -699,6 +739,58 @@ pub fn draw_objective_firing_points(input: &AiInput<'_>, out: &mut OverlayOut) -
         }
     }
     drawn
+}
+
+/// The scenario's own area a click is on, as `(zone, area)`, for the AI
+/// Objectives window's area picking: the area of a firing position the
+/// click picked (`picked`), else the nearest Reach / Halo 4 area volume the
+/// ray `(origin, direction)` enters before it meets the level's meshes
+/// (`mesh`, the distance to them). Only volumes of the kinds drawn
+/// (`kinds`) and in zone `zone` count, as only those are drawn while the
+/// window picks: hidden ones, such as the big aerial volumes over a level,
+/// would catch clicks meant for what is shown. Merged zones are not the
+/// scenario's, so they are passed over.
+pub fn area_at(
+    shapes: &AiShapes,
+    picked: Option<SubjectRef>,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    mesh: Option<f32>,
+    kinds: &[AreaKind],
+    zone: Option<u32>,
+) -> Option<(u16, u16)> {
+    let scenario_zone = |index: u32| shapes.zones.iter().find(|zone| zone.source == PlacementSource::Scenario && zone.index == index);
+    if let Some(SubjectRef::Element { source: SubjectSource::Scenario, block: SubjectBlockId::FiringPosition, index }) = picked
+        && let [zone, position] = index.as_slice()
+        && let Some(zone) = scenario_zone(*zone)
+        && let Some(area) = zone.firing_positions.iter().find(|fp| fp.index == *position).and_then(|fp| fp.area)
+    {
+        return u16::try_from(zone.index).ok().map(|zone| (zone, area));
+    }
+    let only = zone?;
+    let mut best: Option<(f32, (u16, u16))> = None;
+    for z in shapes.zones.iter().filter(|z| z.source == PlacementSource::Scenario && z.index == only) {
+        for area in z.areas.iter().filter(|area| area.polygon.len() >= 3 && kinds.contains(&area.kind)) {
+            let base: Vec<[f32; 3]> = area.polygon.iter().map(|p| add(p3(p.position), [0.0, 0.0, -area.sink])).collect();
+            // Corners follow the ground, so they are at different heights;
+            // `ray_prism` stands the volume on the lowest one. Make it tall
+            // enough to clear the highest, or on a slope its top sits under
+            // the ground and the ground takes the click.
+            let (low, high) = base.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p[2]), hi.max(p[2])));
+            let height = (high - low) + area.extrusion + area.sink;
+            let Some(t) = ray_prism(&base, height, origin, direction) else {
+                continue;
+            };
+            if mesh.is_some_and(|mesh| t > mesh) {
+                continue;
+            }
+            let (Ok(zi), Ok(ai)) = (u16::try_from(z.index), u16::try_from(area.index)) else { continue };
+            if best.is_none_or(|(nearest, _)| t < nearest) {
+                best = Some((t, (zi, ai)));
+            }
+        }
+    }
+    best.map(|(_, area)| area)
 }
 
 /// Reach / Halo 4 cues: full cues and quick cues with their facing and name.
