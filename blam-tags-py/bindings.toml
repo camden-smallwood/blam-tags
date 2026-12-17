@@ -291,6 +291,10 @@ reason = "not bound yet (parity gap; see parity.toml)"
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
+[module.objectives]
+strategy = "skip"
+reason = "not bound yet: the objectives editor's task-tree model, used from Baboon"
+
 [module.string_list]
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"

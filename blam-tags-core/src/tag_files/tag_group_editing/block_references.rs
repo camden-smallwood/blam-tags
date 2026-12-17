@@ -341,10 +341,30 @@ fn collect_block_index_edits(
 /// into. Block flags are left alone: a bit past the end names no element and
 /// reads as unset.
 pub fn clear_block_indices_past_the_end(tag: &mut TagFile, targets: &IndexTargets) -> Result<Vec<(String, String)>, String> {
+    clear_block_indices_past_the_end_under(tag, targets, "")
+}
+
+/// [`clear_block_indices_past_the_end`] for the fields under `struct_path`
+/// alone (a block element's path, such as `ai objectives[3]`; empty for the
+/// whole tag): what was just pasted can be made safe without touching
+/// anything else in the tag.
+pub fn clear_block_indices_past_the_end_under(
+    tag: &mut TagFile,
+    targets: &IndexTargets,
+    under: &str,
+) -> Result<Vec<(String, String)>, String> {
     let root = tag.root();
     let mut cleared = Vec::new();
     let mut searches = crate::tag_files::tag_group_editing::block_index_targets::InlineBlockSearches::default();
+    let inside = |path: &str| {
+        under.is_empty()
+            || path == under
+            || path.strip_prefix(under).is_some_and(|rest| rest.starts_with('/') || rest.starts_with('['))
+    };
     for_each_struct(root, "", &mut |tag_struct, struct_path| {
+        if !inside(struct_path) {
+            return;
+        }
         for field in tag_struct.fields_all() {
             if !is_index_field(&field) {
                 continue;
