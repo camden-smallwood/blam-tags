@@ -985,6 +985,10 @@ struct DetailRuntime {
     /// `0x1400C7800` `+4 |= 0x100`), so the tracker never runs for it again
     /// and the loop's later deletion leaves it to finish that fade.
     stop_fading: Vec<RequestId>,
+    /// Voices whose tracker never runs: Halo CE's delayed bit
+    /// ([`LoopingSoundController::detail_never_tracked`]). Neither the
+    /// loop's stop nor its deletion reaches them.
+    never_tracked: Vec<RequestId>,
 }
 
 /// One live loop.
@@ -1199,7 +1203,7 @@ impl LoopingSoundController {
                 rt
             })
             .collect();
-        let details = definition.details.iter().map(|_| DetailRuntime { deadline_ms: None, waiting: None, voices: Vec::new(), silenced: false, last_fire: None, stop_fading: Vec::new() }).collect();
+        let details = definition.details.iter().map(|_| DetailRuntime { deadline_ms: None, waiting: None, voices: Vec::new(), silenced: false, last_fire: None, stop_fading: Vec::new(), never_tracked: Vec::new() }).collect();
         LoopingSoundController {
             definition,
             random: SoundRandom::seeded(&[u64::from(seed)]),
@@ -3421,6 +3425,26 @@ impl LoopingSoundController {
         }
     }
 
+    /// Detail voice `request` is never tracked: Halo CE's delayed bit
+    /// (`haloce_mcc_tag_test` `sound_start` `0x883D20` sets `+4 |= 1` for a
+    /// travel past 250 ms; the sound update `0x8829A0` never calls the
+    /// tracker of such a sound, and nothing clears the bit). Its loop's
+    /// stop leaves it alone, and its loop's deletion lets go of it
+    /// ([`Self::take_untracked_details`]) whatever its class; [`detail_stop`]
+    /// is never asked. Returns whether this controller (or its peer) holds
+    /// the voice.
+    pub fn detail_never_tracked(&mut self, request: RequestId) -> bool {
+        for rt in &mut self.details {
+            if rt.voices.iter().any(|v| v.request == request) {
+                if !rt.never_tracked.contains(&request) {
+                    rt.never_tracked.push(request);
+                }
+                return true;
+            }
+        }
+        self.peer.as_mut().is_some_and(|peer| peer.detail_never_tracked(request))
+    }
+
     /// The world's admission refused the detail start `request` (a class,
     /// tag, object or channel limit): no sound was created, so the detail
     /// keeps the expired deadline it fired at and asks again at the next
@@ -3572,6 +3596,7 @@ impl LoopingSoundController {
                 if let PlaybackFeedback::Ended { reason, .. } = feedback {
                     rt.voices.remove(i);
                     rt.stop_fading.retain(|r| *r != request);
+                    rt.never_tracked.retain(|r| *r != request);
                     if let Some((waiting, period)) = rt.waiting
                         && waiting == request
                     {
@@ -3846,6 +3871,14 @@ impl LoopingSoundController {
                 if rt.stop_fading.contains(&v.request) {
                     continue;
                 }
+                // A voice whose tracker never runs plays on: the loop's
+                // deletion lets go of it, untracked where it started.
+                if rt.never_tracked.contains(&v.request) {
+                    if loop_deleted {
+                        let_go.push(v.request);
+                    }
+                    continue;
+                }
                 let class_stops = crate::sound::sound_loops_halo3::class_stops_when_attached_to_object(ctx.sounds.classes().class(v.sound.class));
                 match detail_stop(game, &detail.flags, detail.fade_out_s, loop_deleted, class_stops) {
                     DetailStop::Tracked => {}
@@ -3861,6 +3894,7 @@ impl LoopingSoundController {
             // end where it is, and the loop no longer waits for it.
             if !let_go.is_empty() {
                 rt.voices.retain(|v| !let_go.contains(&v.request));
+                rt.never_tracked.retain(|r| !let_go.contains(r));
                 if rt.last_fire.is_some_and(|(r, _)| let_go.contains(&r)) {
                     rt.last_fire = None;
                 }

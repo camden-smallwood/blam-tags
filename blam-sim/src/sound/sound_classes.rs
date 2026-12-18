@@ -4,7 +4,9 @@
 //! `sound classes`, Halo 2 MCC `legacy`/`remastered sound classes`; else
 //! `sound\sound_classes`) or, for Halo CE, from the table its executable
 //! carries (haloce_mcc_tag_test `0xC5BF88`, stride 44; native.md §1 names
-//! its distance pair at `0xC5BFA0`). Fields are read by name through
+//! its distance pair at `0xC5BFA0`). Halo 2's load rewrites the tag's rows
+//! from a table of its own (`halo2_tag_test` `0x4EBD10`,
+//! `halo2_postprocess_classes`). Fields are read by name through
 //! `TagStruct`; classic.md §4 and native.md §1 are the references.
 
 use blam_tags::game::GameId;
@@ -150,8 +152,9 @@ pub struct SoundClass {
     /// [`crate::sound::sound_obstruction::ObstructionWorld::h2_cluster_path_obstruction`]).
     /// Read by option name.
     pub use_huge_transmission: bool,
-    /// The internal flag `is speech` (Halo 2 on; Halo CE: the class table's
-    /// speech byte at +8, `0x87BFA0`): a speaker's new line takes the
+    /// The internal flag `is speech` (Halo 2 on, Halo 2 from its
+    /// executable's table: `halo2_postprocess_classes`; Halo CE: the class
+    /// table's speech byte at +8, `0x87BFA0`): a speaker's new line takes the
     /// channel of its previous one (h3-channels.md reason 13,
     /// reach-speech.md).
     pub is_speech: bool,
@@ -167,7 +170,8 @@ pub struct SoundClass {
     /// Read by option name.
     pub keeps_every_language: bool,
     /// The internal flag `stops with object` (Halo 2 on, read by option
-    /// name): with `is speech` and `stop when object dies`, a sound of
+    /// name; Halo 2 from its executable's table,
+    /// `halo2_postprocess_classes`): with `is speech` and `stop when object dies`, a sound of
     /// this class attached to an object stops with it (Ares
     /// `sound_classes.inl:141`, `stops_when_attached_to_object`; ODST
     /// `0x140335D70` tests internal flags `& 0xA`, `is speech` and `stops
@@ -590,7 +594,8 @@ fn sound_classes_path(tags: &BackendTags, h2_remastered: bool, notes: &mut Vec<S
 /// +60/+64, native.md §1) or `distance parameters/minimum distance`,
 /// `maximum distance` (Reach on: class +72/+84). A stored zero limit is
 /// kept (classic.md §4). Class names come from the `sound` tag's `class`
-/// enum, not from this table: they are left empty here.
+/// enum, not from this table: they are left empty here (Halo 2's named
+/// rows take the executable's names, `halo2_postprocess_classes`).
 fn read_tag_classes(tags: &BackendTags, h2_remastered: bool) -> SoundClasses {
     use crate::sound::sound_definitions::{bounds, number, number_deep};
     let game = tags.game();
@@ -612,6 +617,9 @@ fn read_tag_classes(tags: &BackendTags, h2_remastered: bool) -> SoundClasses {
     let count = |s: &blam_tags::TagStruct<'_>, names: &[&str]| -> u16 {
         names.iter().find_map(|name| number(s, name)).map_or(0, |value| value.clamp(0.0, f32::from(u16::MAX)) as u16)
     };
+    // Halo 2: each row's `valid` bits as the tag stores them, for the load's
+    // postprocess ([`halo2_postprocess_classes`]).
+    let mut halo2_validity: Vec<Halo2RowValidity> = Vec::new();
     for index in 0..block.len() {
         let Some(class) = block.element(index) else { continue };
         let distances = bounds(&class, "distance bounds").unwrap_or_else(|| (number_deep(&class, "minimum distance", 2).unwrap_or(0.0), number_deep(&class, "maximum distance", 2).unwrap_or(0.0)));
@@ -622,6 +630,9 @@ fn read_tag_classes(tags: &BackendTags, h2_remastered: bool) -> SoundClasses {
         let has = |option: &str| crate::sound::sound_definitions::flag(&class, "flags", option);
         let internal = |option: &str| crate::sound::sound_definitions::flag(&class, "internal flags", option);
         let postpone = class.field_ci("cache miss mode").is_some_and(|field| field.enum_is("postpone"));
+        if game == GameId::Halo2 {
+            halo2_validity.push(Halo2RowValidity { valid: internal("valid"), doppler_factor: internal("valid doppler factor"), obstruction_factor: internal("valid obstruction factor") });
+        }
         out.classes.push(SoundClass {
             index: u16::try_from(index).unwrap_or(u16::MAX),
             name: String::new(),
@@ -706,10 +717,210 @@ fn read_tag_classes(tags: &BackendTags, h2_remastered: bool) -> SoundClasses {
             },
         });
     }
+    if game == GameId::Halo2 {
+        halo2_postprocess_classes(&mut out.classes, &halo2_validity);
+    }
     if game == GameId::Halo3 {
         halo3_postprocess_mix_values(&mut out.classes);
     }
     out
+}
+
+// ---- Halo 2: the load's postprocess from the executable's table ----
+
+/// `NUMBER_OF_SOUND_CLASSES` in Halo 2 (the `sound classes` block's
+/// maximum count, `halo2_tag_test` `0x4EBD10`'s 54).
+const HALO2_CLASS_COUNT: usize = 54;
+
+/// A Halo 2 row's `internal flags` bits the postprocess tests, as the tag
+/// stored them (read by option name).
+#[derive(Debug, Clone, Copy, Default)]
+struct Halo2RowValidity {
+    /// `valid` (bit 0).
+    valid: bool,
+    /// `valid doppler factor` (bit 5).
+    doppler_factor: bool,
+    /// `valid obstruction factor` (bit 6).
+    obstruction_factor: bool,
+}
+
+/// The `internal flags` of a row of Halo 2's built-in class table, by option
+/// name (`halo2_mcc` `sound_classes`: `valid`, `is speech`, `scripted`,
+/// `stops with object`, `unused`, `valid doppler factor`, `valid
+/// obstruction factor`, `multilingual`). The table's words are `0`, `0x4`
+/// (`scripted`), `0x8` (`stops with object`), `0x80` (`multilingual`),
+/// `0x82` (`is speech`, `multilingual`) and `0x86` (`is speech`,
+/// `scripted`, `multilingual`); `scripted` is not read by the preview.
+#[derive(Debug, Clone, Copy, Default)]
+struct Halo2InternalFlags {
+    is_speech: bool,
+    stops_with_object: bool,
+    multilingual: bool,
+}
+
+const H2_NO_INTERNAL: Halo2InternalFlags = Halo2InternalFlags { is_speech: false, stops_with_object: false, multilingual: false };
+const H2_STOPS_WITH_OBJECT: Halo2InternalFlags = Halo2InternalFlags { stops_with_object: true, ..H2_NO_INTERNAL };
+/// `scripted` alone (`0x4`): nothing the preview reads.
+const H2_SCRIPTED: Halo2InternalFlags = H2_NO_INTERNAL;
+const H2_MULTILINGUAL: Halo2InternalFlags = Halo2InternalFlags { multilingual: true, ..H2_NO_INTERNAL };
+/// `is speech` and `multilingual` (`0x82`); with `scripted` too (`0x86`).
+const H2_SPEECH: Halo2InternalFlags = Halo2InternalFlags { is_speech: true, multilingual: true, ..H2_NO_INTERNAL };
+
+/// One named row of Halo 2's built-in class table (`halo2_tag_test` rows of
+/// 128 bytes from `0xE56CA0`, the tag's own layout): the fields the preview
+/// reads. Every row's `flags` (+10), duckings (+40 … +68), `doppler factor`
+/// (+72), `stereo playback type` (+76), `transmission multiplier` (+80) and
+/// bends are zero; `override speaker gain` (+20, −64 dB in every named row
+/// but `lfe`) is not read by the preview.
+struct Halo2Class {
+    name: &'static str,
+    max_per_tag: u16,
+    max_per_object: u16,
+    preemption_ms: u32,
+    internal: Halo2InternalFlags,
+    priority: i16,
+    postpone: bool,
+    /// `reverb gain` (+16), dB.
+    reverb_db: f32,
+    /// `distance bounds` (+24, +28).
+    distances: (f32, f32),
+    /// `gain bounds` (+32 lower, +36 upper), dB.
+    gain_bounds: (f32, f32),
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn h2(name: &'static str, max_per_tag: u16, max_per_object: u16, preemption_ms: u32, internal: Halo2InternalFlags, priority: i16, postpone: bool, reverb_db: f32, distances: (f32, f32), gain_bounds: (f32, f32)) -> Option<Halo2Class> {
+    Some(Halo2Class { name, max_per_tag, max_per_object, preemption_ms, internal, priority, postpone, reverb_db, distances, gain_bounds })
+}
+
+/// Halo 2's built-in class table, read with the IDA bridge from
+/// `halo2_tag_test` (rows from `0xE56CA0`, stride 128; names from the
+/// pointer table `0xE56BC8`). `None`: a row whose name is the empty string
+/// (`0xE1A68F`), which the postprocess treats as unnamed whatever the row
+/// holds (rows 27, 35 and 44 hold data, never used).
+const HALO2_CLASSES: [Option<Halo2Class>; HALO2_CLASS_COUNT] = [
+    h2("projectile_impact", 6, 4, 100, H2_NO_INTERNAL, 4, false, -6.0206, (1.4, 8.0), (0.0, 0.0)),
+    h2("projectile_detonation", 4, 1, 200, H2_NO_INTERNAL, 5, true, -6.0206, (8.0, 120.0), (0.0, 0.0)),
+    h2("projectile_flyby", 6, 4, 100, H2_NO_INTERNAL, 4, false, -6.0206, (1.4, 8.0), (0.0, 0.0)),
+    None,
+    h2("weapon_fire", 8, 2, 0, H2_NO_INTERNAL, 4, true, -6.0206, (4.0, 70.0), (0.0, 0.0)),
+    h2("weapon_ready", 4, 1, 500, H2_STOPS_WITH_OBJECT, 4, true, -6.0206, (1.0, 9.0), (0.0, 0.0)),
+    h2("weapon_reload", 8, 2, 500, H2_STOPS_WITH_OBJECT, 4, true, -6.0206, (1.0, 9.0), (0.0, 0.0)),
+    h2("weapon_empty", 4, 1, 60, H2_NO_INTERNAL, 4, true, -6.0206, (1.0, 9.0), (0.0, 0.0)),
+    h2("weapon_charge", 4, 1, 500, H2_NO_INTERNAL, 4, true, -6.0206, (1.0, 9.0), (0.0, 0.0)),
+    h2("weapon_overheat", 4, 1, 500, H2_NO_INTERNAL, 4, true, -6.0206, (1.0, 9.0), (0.0, 0.0)),
+    h2("weapon_idle", 4, 1, 500, H2_STOPS_WITH_OBJECT, 4, true, -6.0206, (1.0, 9.0), (0.0, 0.0)),
+    h2("weapon_melee", 4, 1, 500, H2_NO_INTERNAL, 4, true, -6.0206, (1.0, 9.0), (0.0, 0.0)),
+    h2("weapon_animation", 4, 1, 500, H2_STOPS_WITH_OBJECT, 4, true, -6.0206, (1.0, 9.0), (0.0, 0.0)),
+    h2("object_impacts", 4, 1, 100, H2_NO_INTERNAL, 3, true, -6.0206, (0.5, 3.0), (-20.0, 0.0)),
+    h2("particle_impacts", 4, 1, 100, H2_NO_INTERNAL, 3, false, -6.0206, (0.5, 3.0), (-20.0, 0.0)),
+    h2("weapon_fire_lod", 8, 2, 0, H2_NO_INTERNAL, 4, true, -6.0206, (4.0, 70.0), (0.0, 0.0)),
+    h2("weapon_fire_lod_far", 8, 2, 0, H2_NO_INTERNAL, 4, false, -6.0206, (50.0, 200.0), (0.0, 0.0)),
+    h2("lfe", 0, 0, 0, H2_NO_INTERNAL, 0, false, 0.0, (0.0, 0.0), (0.0, 0.0)),
+    h2("unit_footsteps", 4, 1, 200, H2_NO_INTERNAL, 3, false, -6.0206, (0.9, 10.0), (0.0, 0.0)),
+    h2("unit_dialog", 4, 1, 100, H2_SPEECH, 3, true, -14.0, (3.0, 20.0), (-20.0, 0.0)),
+    h2("unit_animation", 8, 2, 500, H2_STOPS_WITH_OBJECT, 4, true, -6.0206, (1.0, 9.0), (0.0, 0.0)),
+    None,
+    h2("vehicle_collision", 4, 2, 400, H2_NO_INTERNAL, 3, false, -6.0206, (1.4, 8.0), (0.0, 0.0)),
+    h2("vehicle_engine", 8, 3, 100, H2_NO_INTERNAL, 3, true, -20.0, (1.4, 8.0), (0.0, 0.0)),
+    h2("vehicle_animation", 10, 2, 500, H2_STOPS_WITH_OBJECT, 4, true, -6.0206, (1.0, 9.0), (0.0, 0.0)),
+    None,
+    h2("device_door", 4, 1, 100, H2_NO_INTERNAL, 2, true, -6.0206, (0.9, 5.0), (0.0, 0.0)),
+    None,
+    h2("device_machinery", 4, 1, 100, H2_NO_INTERNAL, 1, true, -6.0206, (0.9, 5.0), (0.0, 0.0)),
+    h2("device_stationary", 4, 1, 100, H2_NO_INTERNAL, 1, true, -6.0206, (0.9, 5.0), (0.0, 0.0)),
+    None,
+    None,
+    h2("music", 4, 4, 100, H2_SCRIPTED, 2, true, -64.0, (0.9, 5.0), (-20.0, 0.0)),
+    h2("ambient_nature", 4, 1, 100, H2_NO_INTERNAL, 1, true, -64.0, (0.9, 5.0), (-20.0, 0.0)),
+    h2("ambient_machinery", 4, 1, 100, H2_NO_INTERNAL, 1, true, -64.0, (0.9, 5.0), (-20.0, 0.0)),
+    None,
+    h2("huge_ass", 4, 1, 100, H2_NO_INTERNAL, 1, true, 0.0, (100.0, 300.0), (0.0, 0.0)),
+    h2("object_looping", 4, 1, 100, H2_NO_INTERNAL, 3, true, -6.0206, (0.5, 3.0), (-20.0, 0.0)),
+    h2("cinematic_music", 4, 4, 100, H2_SCRIPTED, 2, true, -64.0, (0.9, 5.0), (-20.0, 0.0)),
+    h2("reflection", 8, 2, 0, H2_NO_INTERNAL, 4, true, -6.0206, (4.0, 70.0), (0.0, 0.0)),
+    h2("reflection_lod", 8, 2, 0, H2_NO_INTERNAL, 4, true, -6.0206, (4.0, 70.0), (0.0, 0.0)),
+    h2("reflection_lod_far", 8, 2, 0, H2_NO_INTERNAL, 4, false, -6.0206, (50.0, 200.0), (0.0, 0.0)),
+    None,
+    None,
+    None,
+    h2("cortana_mission", 4, 4, 100, H2_SPEECH, 6, true, -64.0, (3.0, 20.0), (-20.0, 0.0)),
+    h2("cortana_cinematic", 4, 4, 100, H2_SPEECH, 5, true, -64.0, (3.0, 20.0), (-20.0, 0.0)),
+    h2("mission_dialog", 4, 4, 100, H2_SPEECH, 6, true, -14.0, (3.0, 20.0), (-20.0, 0.0)),
+    h2("cinematic_dialog", 4, 4, 100, H2_SPEECH, 6, true, -14.0, (3.0, 20.0), (-20.0, 0.0)),
+    h2("scripted_cinematic_foley", 4, 4, 100, H2_SCRIPTED, 2, true, -64.0, (0.9, 5.0), (-20.0, 0.0)),
+    h2("game_event", 4, 1, 100, H2_NO_INTERNAL, 5, true, 0.0, (3.0, 20.0), (0.0, 0.0)),
+    h2("ui", 4, 1, 100, H2_NO_INTERNAL, 5, true, 0.0, (3.0, 20.0), (0.0, 0.0)),
+    h2("test", 16, 16, 100, H2_NO_INTERNAL, 0, true, 0.0, (1.0, 1000.0), (0.0, 0.0)),
+    h2("multilingual_test", 16, 16, 100, H2_MULTILINGUAL, 0, true, 0.0, (1.0, 1000.0), (0.0, 0.0)),
+];
+
+/// A row as the tag stores it when every field is zero: what the block's
+/// resize appends.
+fn zeroed_class(index: usize) -> SoundClass {
+    SoundClass { doppler_factor: 0.0, transmission_multiplier: 0.0, ..SoundClass::unlimited(u16::try_from(index).unwrap_or(u16::MAX), "", 0.0, 0.0) }
+}
+
+/// Halo 2's `sound_classes` postprocess, run on every load (the group's
+/// postprocess, `halo2_tag_test` `0x4EBD10`, named by the group
+/// definition at `0xE56B58`) **\[traced: `0x4EBD10` read whole\]**:
+///
+/// 1. The block is resized to [`HALO2_CLASS_COUNT`] rows (`0x45F230`):
+///    missing rows are appended zeroed.
+/// 2. For each row whose class has a name in the executable's table
+///    ([`HALO2_CLASSES`]):
+///    - when the stored `valid` bit is clear, the row's first 92 bytes (up
+///      to `inner_silence_distance`) are copied from the table, and
+///      `inner_silence_distance`, the low-pass parameters and `ext ducking`
+///      are cleared;
+///    - when `valid doppler factor` is clear, `doppler factor` becomes 0
+///      for a table row with `is speech` and 1 otherwise;
+///    - when `valid obstruction factor` is clear, `transmission
+///      multiplier` becomes 1;
+///    - the `internal flags` become the table's with `valid`, `valid
+///      doppler factor` and `valid obstruction factor` set, **whatever the
+///      tag stored**: `is speech`, `stops with object` and `multilingual`
+///      are the executable's.
+/// 3. A row with no name has `valid`, `valid doppler factor` and `valid
+///    obstruction factor` cleared, and keeps its other flags.
+///
+/// `validity` holds each read row's stored bits, in `classes`' order.
+fn halo2_postprocess_classes(classes: &mut Vec<SoundClass>, validity: &[Halo2RowValidity]) {
+    while classes.len() < HALO2_CLASS_COUNT {
+        classes.push(zeroed_class(classes.len()));
+    }
+    for (index, class) in classes.iter_mut().enumerate().take(HALO2_CLASS_COUNT) {
+        let Some(row) = HALO2_CLASSES.get(index).and_then(Option::as_ref) else { continue };
+        let stored = validity.get(index).copied().unwrap_or_default();
+        if !stored.valid {
+            *class = SoundClass {
+                default_minimum_distance: row.distances.0,
+                default_maximum_distance: row.distances.1,
+                max_sounds_per_tag: row.max_per_tag,
+                max_sounds_per_object: row.max_per_object,
+                preemption_time_ms: row.preemption_ms,
+                priority: row.priority,
+                cache_miss_mode: if row.postpone { CacheMissMode::Postpone } else { CacheMissMode::Discard },
+                room_gain_db: row.reverb_db,
+                gain_lower_db: row.gain_bounds.0,
+                gain_db: row.gain_bounds.1,
+                ..zeroed_class(index)
+            };
+        }
+        // The copied row's own bits are the table's, which never hold
+        // either `valid …factor` bit.
+        if !stored.valid || !stored.doppler_factor {
+            class.doppler_factor = if row.internal.is_speech { 0.0 } else { 1.0 };
+        }
+        if !stored.valid || !stored.obstruction_factor {
+            class.transmission_multiplier = 1.0;
+        }
+        // The name the postprocess tests (`off_E56BC8`).
+        row.name.clone_into(&mut class.name);
+        class.is_speech = row.internal.is_speech;
+        class.stops_with_object = row.internal.stops_with_object;
+        class.multilingual = row.internal.multilingual;
+    }
 }
 
 /// Halo 3 `weapon fire` (class 4) and `weapon fire lod` (15).
@@ -724,10 +935,8 @@ const HALO3_CLASS_PROJECTILE_DETONATION: [usize; 2] = [1, 3];
 /// `gain bounds` of `weapon fire` and `weapon fire lod` become −9 dB, of
 /// `projectile detonation` and `projectile detonation lod` −10 dB, whatever
 /// the tag holds (the MCC tags hold −12/−12/−12/−15).
-/// [traced, not followed: the same function's multiplayer half (a
-/// multiplayer scenario copies class `no pad` into class 16 with distances
-/// 3–15 and moves the spartan's melee sound to it) needs the scenario type
-/// and the player representation, which a class table read does not have.]
+/// The same function's multiplayer half needs the scenario and the
+/// globals' player representations: [`Halo3MultiplayerMix`].
 /// ODST has the function (`atlas_tag_test` `0x140565EB0`, the same four
 /// writes at class `+72`/`+76`) but no caller in `tag_test`, and no ODST
 /// game binary was available to see its cache load: not applied there.
@@ -740,6 +949,110 @@ fn halo3_postprocess_mix_values(classes: &mut [SoundClass]) {
             }
         }
     }
+}
+
+/// Halo 3 class `no_pad` (42): the row the multiplayer half copies (MCC
+/// `halo3.dll` `0x180171FB8` reads the class table at `+6384` = 42 × 152).
+const HALO3_CLASS_NO_PAD: usize = 42;
+/// Halo 3 class `unused1_impacts!` (16): the row it overwrites (`+2432` =
+/// 16 × 152).
+const HALO3_CLASS_UNUSED1_IMPACTS: usize = 16;
+/// The `distance bounds` (class `+60` / `+64`) the copy gets: 3 and 15
+/// (`0x40400000`, `0x41700000`).
+const HALO3_MULTIPLAYER_MELEE_DISTANCES: (f32, f32) = (3.0, 15.0);
+/// The `player representation` rows whose `third person unit`'s `melee
+/// sound` the multiplayer half moves: 2 and 3 (`chief_multiplayer` and
+/// `elite_multiplayer` in the MCC `globals`), read as the game reads them,
+/// at fixed rows `+236` and `+328` of the 92-byte block.
+const HALO3_MULTIPLAYER_REPRESENTATIONS: [usize; 2] = [2, 3];
+
+/// The multiplayer half of Halo 3's cache-load class override (Ares
+/// `sound_class_postprocess_mix_values` \[traced: MCC `halo3.dll`
+/// `0x180171FB8`, from the cache-file load `0x1800A6538` with the `matg`
+/// and `scnr` tags; read whole\]). With a scenario whose `type` (byte `+0`)
+/// is `multiplayer` (1), after the four gain writes
+/// ([`halo3_postprocess_mix_values`]) the load:
+///
+/// - copies class `no_pad` whole (152 bytes) over class `unused1_impacts!`
+///   and sets the copy's `distance bounds` to 3–15;
+/// - for `player representation` rows 2 and 3 (`globals` `+1088`, the
+///   92-byte rows' `third person unit` index at `+52`), reads the unit's
+///   `melee sound` (object `+144`, its index at `+156`) and, when that
+///   sound's `class` (sound `+2`) is `no_pad`, sets it to
+///   `unused1_impacts!`.
+///
+/// The sound's class byte is changed in the loaded tag, so every use of
+/// that sound hears the new class. No scenario (an object preview: the
+/// load's `scnr` is `NONE`) or another scenario type changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Halo3MultiplayerMix {
+    /// The moved `melee sound` paths, lowercase, each once.
+    pub melee_sounds: Vec<String>,
+}
+
+impl Halo3MultiplayerMix {
+    /// The mix the cache load makes for `scenario`: `Some` only for Halo 3
+    /// with a scenario whose `type` is `multiplayer`.
+    pub fn read(tags: &BackendTags, scenario: &str) -> Option<Halo3MultiplayerMix> {
+        if tags.game() != GameId::Halo3 {
+            return None;
+        }
+        let scenario = tags.read_tag_shared("scenario", scenario).ok()?;
+        if !scenario.root().field_ci("type").is_some_and(|field| field.enum_is("multiplayer")) {
+            return None;
+        }
+        let mut mix = Halo3MultiplayerMix::default();
+        let Ok(globals) = tags.read_tag_shared("globals", "globals\\globals") else { return Some(mix) };
+        let root = globals.root();
+        let Some(representations) = root.fields().find(|f| f.clean_name().trim_start_matches('@').eq_ignore_ascii_case("player representation")).and_then(|f| f.as_block()) else { return Some(mix) };
+        for row in HALO3_MULTIPLAYER_REPRESENTATIONS {
+            let Some((group, path)) = representations.element(row).and_then(|r| r.read_tag_ref_with_group("third person unit")).filter(|(_, p)| !p.is_empty()) else { continue };
+            let reference = blam_tags_definitions::runtime::TagReference { group: Some(group), path };
+            let Ok(unit) = tags.read_tag_shared(tags.group_name(&reference), &reference.path) else { continue };
+            let Some(sound) = melee_sound(unit.root(), 3) else { continue };
+            let sound = crate::tag_files::normalize_tag_path(&sound);
+            if !mix.melee_sounds.contains(&sound) {
+                mix.melee_sounds.push(sound);
+            }
+        }
+        Some(mix)
+    }
+
+    /// Class `no_pad` copied over class `unused1_impacts!`, its distances
+    /// 3–15. A table without both rows is left alone.
+    pub fn apply_to_classes(&self, classes: &mut SoundClasses) {
+        let Some(mut copy) = classes.classes.get(HALO3_CLASS_NO_PAD).cloned() else { return };
+        let Some(row) = classes.classes.get_mut(HALO3_CLASS_UNUSED1_IMPACTS) else { return };
+        copy.index = row.index;
+        copy.name = std::mem::take(&mut row.name);
+        (copy.default_minimum_distance, copy.default_maximum_distance) = HALO3_MULTIPLAYER_MELEE_DISTANCES;
+        *row = copy;
+    }
+
+    /// The class the load leaves the sound at `path` with, given its tag's
+    /// `class` field: `unused1_impacts!` for a moved melee sound whose class
+    /// is `no_pad`; `None` for every other sound (its own class stands).
+    pub(crate) fn moved_class(&self, path: &str, class: &blam_tags::TagField<'_>) -> Option<(u16, String)> {
+        let path = crate::tag_files::normalize_tag_path(path);
+        if !self.melee_sounds.contains(&path) || !class.enum_is("no_pad") {
+            return None;
+        }
+        let index = u16::try_from(class.option_index("unused1_impacts!")?).ok()?;
+        Some((index, blam_tags::option_display_name("unused1_impacts!").into_owned()))
+    }
+}
+
+/// The `melee sound` reference of an object tag's root (Halo 3 keeps it in
+/// the `object` struct, inside the `unit` struct of a biped), at most
+/// `depth` structs down.
+fn melee_sound(s: blam_tags::TagStruct<'_>, depth: usize) -> Option<String> {
+    if s.field("melee sound").is_some() {
+        return s.read_tag_ref_with_group("melee sound").map(|(_, path)| path).filter(|p| !p.is_empty());
+    }
+    if depth == 0 {
+        return None;
+    }
+    s.fields().filter_map(|f| f.as_struct()).find_map(|inner| melee_sound(inner, depth - 1))
 }
 
 // ---- Halo CE: the executable's table ----
@@ -926,6 +1239,32 @@ mod tests {
         }
     }
 
+    /// MCC `halo3.dll` `0x180171FB8`, multiplayer half: class `no_pad`
+    /// (42) is copied whole over class `unused1_impacts!` (16), whose
+    /// `distance bounds` become 3–15; every other row is untouched.
+    #[test]
+    fn halo3_multiplayer_copies_no_pad_over_unused1_impacts() {
+        let mut table = SoundClasses::empty(GameId::Halo3);
+        table.classes = (0..54).map(|i| SoundClass { gain_db: -f32::from(i), priority: i as i16, preemption_time_ms: u32::from(i) * 10, ..SoundClass::unlimited(i, "", f32::from(i), f32::from(i) * 2.0) }).collect();
+        let before = table.clone();
+        Halo3MultiplayerMix::default().apply_to_classes(&mut table);
+        let copy = &table.classes[16];
+        assert_eq!(copy.index, 16, "the row keeps its own index");
+        assert_eq!((copy.default_minimum_distance, copy.default_maximum_distance), (3.0, 15.0));
+        assert_eq!((copy.gain_db, copy.priority, copy.preemption_time_ms), (-42.0, 42, 420), "the rest is class 42's");
+        for (i, (after, was)) in table.classes.iter().zip(&before.classes).enumerate() {
+            if i != 16 {
+                assert_eq!(after, was, "class {i}");
+            }
+        }
+        // A table too short for either row is left alone.
+        let mut short = SoundClasses::empty(GameId::Halo3);
+        short.classes = (0..20).map(|i| SoundClass::unlimited(i, "", 1.0, 2.0)).collect();
+        let kept = short.clone();
+        Halo3MultiplayerMix::default().apply_to_classes(&mut short);
+        assert_eq!(short, kept);
+    }
+
     #[test]
     fn unlimited_classes_have_no_envelope() {
         let class = SoundClass::unlimited(0, "c", 3.0, 8.0);
@@ -960,6 +1299,75 @@ mod tests {
         assert_eq!(mode(1), Some(CacheMissMode::Postpone));
         assert_eq!(mode(14), Some(CacheMissMode::Discard));
         assert_eq!(mode(47), Some(CacheMissMode::Postpone));
+    }
+
+    /// A Halo 2 `sound_classes` tag of `rows` rows, each row `i` given
+    /// `edit(i, row)`, served alone at `sound\sound_classes`.
+    fn halo2_class_tag(rows: usize, edit: impl Fn(usize, &mut blam_tags::TagStructMut<'_>)) -> BackendTags {
+        let path = blam_tags::test_kits::definitions_root().join("halo2_mcc").join("sound_classes.json");
+        let mut tag = blam_tags::TagFile::new(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut("sound classes").expect("a Halo 2 sound_classes tag has its block");
+            let mut block = field.as_block_mut().expect("sound classes is a block");
+            for i in 0..rows {
+                block.add_element();
+                let mut row = block.element_mut(i).expect("the row just added");
+                edit(i, &mut row);
+            }
+        }
+        BackendTags::documents_only(GameId::Halo2).with_document("sound_classes", SOUND_CLASSES_PATH, tag)
+    }
+
+    /// `halo2_tag_test` `0x4EBD10`: the load sets every named class's
+    /// internal flags from the executable's table, whatever the tag says;
+    /// a row whose `valid` bit is clear is the table's row; the block grows
+    /// to 54 rows; an unnamed row keeps its own flags.
+    #[test]
+    fn halo2_load_takes_the_executables_class_rows() {
+        use blam_tags::TagFieldData;
+        let tags = halo2_class_tag(20, |i, row| {
+            match i {
+                // `weapon_ready` (5): valid, `stops with object` clear in
+                // the tag, its own distances and doppler kept.
+                5 => {
+                    assert_eq!(row.set_flags("internal flags", &["valid", "valid doppler factor", "valid obstruction factor"], true), 3);
+                    assert!(row.field_mut("distance bounds").expect("distance bounds").set(TagFieldData::RealBounds(blam_tags::math::RealBounds { lower: 2.0, upper: 7.0 })).is_ok());
+                    assert!(row.field_mut("doppler factor").expect("doppler factor").set(TagFieldData::Real(0.5)).is_ok());
+                    assert!(row.field_mut("transmission multiplier").expect("transmission multiplier").set(TagFieldData::Real(0.25)).is_ok());
+                }
+                // `unit_dialog` (19): valid but neither factor valid, `is
+                // speech` clear and `stops with object` set in the tag.
+                19 => {
+                    assert_eq!(row.set_flags("internal flags", &["valid", "stops with object"], true), 2);
+                    assert!(row.field_mut("doppler factor").expect("doppler factor").set(TagFieldData::Real(1.0)).is_ok());
+                }
+                // Unnamed (3): its own `is speech` stays.
+                3 => assert_eq!(row.set_flags("internal flags", &["valid", "is speech"], true), 2),
+                // `weapon_fire` (4) is left zeroed: not valid.
+                _ => {}
+            }
+        });
+        let classes = SoundClasses::read(&tags);
+        assert_eq!(classes.classes.len(), 54, "the block is resized to NUMBER_OF_SOUND_CLASSES");
+        let at = |i: u16| classes.class(Some(i)).expect("a row");
+        let ready = at(5);
+        assert_eq!(ready.name, "weapon_ready");
+        assert!(ready.stops_with_object && !ready.is_speech && !ready.multilingual, "weapon_ready's internal flags are the table's 0x8");
+        assert_eq!((ready.default_minimum_distance, ready.default_maximum_distance, ready.doppler_factor, ready.transmission_multiplier), (2.0, 7.0, 0.5, 0.25), "a valid row keeps its fields");
+        let dialog = at(19);
+        assert!(dialog.is_speech && dialog.multilingual && !dialog.stops_with_object, "unit_dialog's internal flags are the table's 0x82");
+        assert_eq!((dialog.doppler_factor, dialog.transmission_multiplier), (0.0, 1.0), "a speech class's unvalidated doppler is 0");
+        let fire = at(4);
+        assert_eq!((fire.default_minimum_distance, fire.default_maximum_distance), (4.0, 70.0), "an invalid row is the table's");
+        assert_eq!((fire.max_sounds_per_tag, fire.max_sounds_per_object, fire.priority, fire.cache_miss_mode), (8, 2, 4, CacheMissMode::Postpone));
+        assert_eq!((fire.room_gain_db, fire.gain_lower_db, fire.gain_db, fire.doppler_factor, fire.transmission_multiplier), (-6.0206, 0.0, 0.0, 1.0, 1.0));
+        assert!(at(3).is_speech, "an unnamed row keeps its own internal flags");
+        // Appended rows: `mission_dialog` (47) is the table's speech row.
+        let mission = at(47);
+        assert!(mission.is_speech && mission.multilingual);
+        assert_eq!((mission.default_minimum_distance, mission.default_maximum_distance, mission.priority, mission.room_gain_db, mission.gain_lower_db), (3.0, 20.0, 6, -14.0, -20.0));
+        assert!(at(20).stops_with_object && at(24).stops_with_object && !at(32).stops_with_object);
     }
 
     #[test]

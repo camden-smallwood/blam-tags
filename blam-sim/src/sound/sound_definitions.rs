@@ -361,16 +361,31 @@ pub fn external_voice_file_id(voice_path: &str) -> u32 {
 }
 
 /// Whether a Wwise sound with a cooldown may post at `now_s`, given when it
-/// last posted (per definition, game seconds): blocked while `now <= last +
-/// interval` (wwise-routing.md: posted at tick 600, blocked at 899 and at
-/// exactly 900 of a 30 Hz clock with a 10 s interval, posted at 901). A
-/// blocked attempt does not move `last` (the caller stamps only posts). A
-/// definition without [`SoundEvents::cooldown`] always posts.
+/// last posted (per definition, game seconds since the map began): blocked
+/// while `now <= last + interval` (wwise-routing.md: posted at tick 600,
+/// blocked at 899 and at exactly 900 of a 30 Hz clock with a 10 s interval,
+/// posted at 901). A blocked attempt does not move `last` (the caller
+/// stamps only the posts it lets through). A definition without
+/// [`SoundEvents::cooldown`] always posts.
+///
+/// A definition that has not posted since the map began (`None`) has `last
+/// = 0` \[traced: the per-definition times are a 100-entry table the new map
+/// clears, H4 360 `game_sound_initialize_for_new_map` `memset(...,
+/// 0, 0x190)` at `0x82F80B50`, MCC `0x14020A310` / `0x140209840` over
+/// `0x14472B0B0`, H2AMP `0x140205FA0` / `0x1402054D0` over `0x142D8E5A0`;
+/// `SoundPostEvent` `0x82F816F8` / `0x140204DF0` / `0x140200A30` compares
+/// `now <= table[i] + interval`\], so it is blocked through its first
+/// `interval` seconds of game time. The game gives a slot to the first
+/// 100 such definitions in its cache's tag order
+/// (`game_sound_deterministic_initialize_deterministic_sound_tags`
+/// `0x8326E730`) and none to the rest, which then post freely
+/// **\[inferred: the preview has no cache tag order, so every definition
+/// with the flag has a slot\]**.
 pub fn event_cooldown_allows(events: &SoundEvents, last_post_s: Option<f64>, now_s: f64) -> bool {
     if !events.cooldown {
         return true;
     }
-    last_post_s.is_none_or(|last| now_s > last + f64::from(events.dont_play_time_s))
+    now_s > last_post_s.unwrap_or(0.0) + f64::from(events.dont_play_time_s)
 }
 
 /// One Reach promotion rule as the sound postprocess leaves it
@@ -625,6 +640,10 @@ pub struct SoundReadOptions {
     pub h2_remastered: bool,
     /// The revision the host read the tag at (bumped per edit).
     pub revision: u64,
+    /// Halo 3: the multiplayer cache load's class change of the moved melee
+    /// sounds ([`crate::sound::sound_classes::Halo3MultiplayerMix`]), when
+    /// the level is a multiplayer scenario.
+    pub halo3_multiplayer: Option<Arc<crate::sound::sound_classes::Halo3MultiplayerMix>>,
 }
 /// Read `path` as a `sound` tag for the game `tags` reads, with every
 /// permutation's recording described ([`crate::sound::sound_media`]). A tag
@@ -671,6 +690,12 @@ pub fn read_sound_definition(tags: &crate::tag_files::BackendTags, path: &str, o
     }
     if game == GameId::HaloReach {
         definition.promotion_rules = reach_promotion_rules(&tag.root(), &definition);
+    }
+    if let Some(mix) = &options.halo3_multiplayer
+        && let Some((class, name)) = named(&tag.root(), "class").and_then(|field| mix.moved_class(&path, &field))
+    {
+        definition.class = Some(class);
+        definition.class_name = Some(name);
     }
     Arc::new(definition)
 }
@@ -1876,6 +1901,11 @@ mod tests {
         let events = SoundEvents { dont_play_time_s: 10.0, cooldown: true, ..SoundEvents::default() };
         let at = |tick: f64| tick / 30.0;
         assert!(event_cooldown_allows(&events, None, at(600.0)));
+        // Never posted: `last` is the cleared table's 0, so the first 10 s
+        // of the map are blocked too.
+        assert!(!event_cooldown_allows(&events, None, at(299.0)));
+        assert!(!event_cooldown_allows(&events, None, at(300.0)), "exactly 10 s after the map began");
+        assert!(event_cooldown_allows(&events, None, at(301.0)));
         assert!(!event_cooldown_allows(&events, Some(at(600.0)), at(899.0)));
         assert!(!event_cooldown_allows(&events, Some(at(600.0)), at(900.0)), "exactly 10 s is still blocked");
         assert!(event_cooldown_allows(&events, Some(at(600.0)), at(901.0)));

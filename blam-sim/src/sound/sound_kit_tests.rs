@@ -662,3 +662,30 @@ fn kit_reach_beaver_creek_sapien_camera_gates_object_refresh() {
     assert_eq!(outside.len(), level.objects.len());
     assert!(activation.unrefreshed(&level, ListenerCluster::default(), &[]).is_none());
 }
+
+/// Halo 3 MCC `halo3.dll` `0x180171FB8`, multiplayer half, on the kit: a
+/// multiplayer scenario moves the melee sound of `player representation`
+/// rows 2 and 3 (`chief_multiplayer`, `elite_multiplayer`, both
+/// `sound\materials\soft\organic_flesh\melee_impact`, class `no_pad` in the
+/// tag) to `unused1_impacts!`, and the prepared plan's class 16 is class
+/// 42's copy at 3–15; a solo scenario changes nothing.
+#[test]
+fn kit_halo3_multiplayer_cache_load_moves_the_melee_sound() {
+    use crate::sound::sound_classes::{Halo3MultiplayerMix, SoundClasses};
+    use crate::sound::sound_definitions::{SoundReadOptions, read_sound_definition};
+    let Some((tags, level)) = kit_level(GameId::Halo3, "levels\\multi\\guardian\\guardian") else { return };
+    let melee = "sound\\materials\\soft\\organic_flesh\\melee_impact";
+    let mix = Halo3MultiplayerMix::read(&tags, "levels\\multi\\guardian\\guardian").expect("guardian is a multiplayer scenario");
+    assert_eq!(mix.melee_sounds, vec![melee.to_owned()]);
+    assert_eq!(Halo3MultiplayerMix::read(&tags, "levels\\solo\\010_jungle\\010_jungle"), None, "a solo scenario");
+    let plain = SoundReadOptions { tags_root: tags.tags().to_path_buf(), ..SoundReadOptions::default() };
+    assert_eq!(read_sound_definition(&tags, melee, &plain).class, Some(42), "the tag's own class: no_pad");
+    let moved = SoundReadOptions { halo3_multiplayer: Some(Arc::new(mix)), ..plain };
+    assert_eq!(read_sound_definition(&tags, melee, &moved).class, Some(16), "moved to unused1_impacts!");
+    let plan = prepare_sound_scene(&tags, SceneInput::Level(&level), &PrepareOptions::default()).expect("guardian prepares").plan;
+    let read = SoundClasses::read(&tags);
+    let (copy, source) = (plan.classes.class(Some(16)).expect("class 16"), read.class(Some(42)).expect("class 42"));
+    assert_eq!((copy.default_minimum_distance, copy.default_maximum_distance), (3.0, 15.0));
+    assert_eq!((copy.index, copy.gain_db, copy.priority, copy.max_sounds_per_tag), (16, source.gain_db, source.priority, source.max_sounds_per_tag));
+    assert_ne!(read.class(Some(16)), Some(copy), "the plain table keeps the tag's class 16");
+}

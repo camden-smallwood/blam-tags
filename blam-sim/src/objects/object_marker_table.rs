@@ -66,6 +66,10 @@ pub struct CeModelMarkers {
     /// Each region's permutation names, in region order.
     pub regions: Vec<Vec<String>>,
     pub markers: Vec<CeModelMarker>,
+    /// Node zero's frame in object space at the default pose (3×4), the
+    /// frame the object's `bounding offset` is in (`haloce_mcc_tag_test`
+    /// `object_compute_node_matrices`); `None` for a model without nodes.
+    pub node_zero: Option<[f32; 12]>,
 }
 
 impl CeModelMarkers {
@@ -86,7 +90,14 @@ impl CeModelMarkers {
                 })
             })
             .collect();
-        Self { regions: model.regions.iter().map(|r| r.permutations.iter().map(|p| p.name.clone()).collect()).collect(), markers }
+        let node_zero = nodes.first().map(|(rotation, at)| {
+            let axis = |i: f32, j: f32, k: f32| {
+                let v = *rotation * blam_tags::math::RealVector3d { i, j, k };
+                [v.i, v.j, v.k]
+            };
+            frame([axis(1.0, 0.0, 0.0), axis(0.0, 1.0, 0.0), axis(0.0, 0.0, 1.0)], [at.x, at.y, at.z], 1.0)
+        });
+        Self { regions: model.regions.iter().map(|r| r.permutations.iter().map(|p| p.name.clone()).collect()).collect(), markers, node_zero }
     }
 
     /// The gbxmodel `definition` (a Halo CE object tag) names: `Ok(None)`
@@ -245,6 +256,16 @@ impl DefinitionMarkers {
         }
     }
 
+    /// The frame the definition's `bounding offset` is in: node zero at the
+    /// default pose (Halo CE: its gbxmodel's first node,
+    /// [`CeModelMarkers::node_zero`]; Halo 2 on: [`Self::node_zero`]).
+    pub fn bounding_node_zero(&self) -> Option<[f32; 12]> {
+        match self {
+            Self::Ce(model) => model.as_ref()?.node_zero,
+            Self::Model { .. } => self.node_zero(),
+        }
+    }
+
     /// Marker `name` under `variant`, object space, as a variant child's
     /// mount takes it (`Halo3ObjectModel::marker`: an empty name, and on
     /// Halo 3 a missing one, is the origin).
@@ -384,6 +405,7 @@ mod tests {
                 marker("light", 0, 0, 1, 0.5),
                 marker("Exhaust", 1, 0, 0, 7.0),
             ],
+            node_zero: None,
         };
         // No variant: the first permutation; node 1 before node 3.
         let none = model.markers(None);

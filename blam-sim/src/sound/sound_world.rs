@@ -175,6 +175,10 @@ const PROPAGATION_CUE_ROW: u16 = u16::MAX;
 /// (`dword_143373FE4`, set at `0x140025C3C`), while the emitter exists; a
 /// retry that posts removes the entry (wwise.md "Dispatch" 3).
 pub const DELAYED_POST_RETRY_EVERY: i32 = 10;
+/// The grace counter a delayed entry raises its game object's to, at most,
+/// each update it stays (H4 360 `UpdateDelayedSounds` `0x82F5EF20`: `+8 <
+/// 2`; H4 MCC `0x14034A050`: `+12 < 2`, not divided by the update interval).
+const DELAYED_POST_HOLD_GRACE: i32 = 2;
 /// The most game updates a Halo 4 / H2AMP loop waits between a failed start
 /// post and its next one ([`loop_retry_wait`]).
 pub const LOOP_RETRY_WAIT_CAP: i16 = 300;
@@ -815,13 +819,6 @@ struct LiveRequest {
     /// Halo 4 / H2AMP: what slot 0 adds to the request's point after it is
     /// placed ([`ImpulsePlacement::raise`]); zero for everything else.
     impulse_raise: [f32; 3],
-    /// Halo CE: an object's one-shot whose travel to the listener was
-    /// delayed (more than 250 ms: `sound_start` `0x883D20` sets the sound's
-    /// delayed bit, `+4 |= 1`). The sound update (`0x8829A0`) never calls
-    /// the tracker of a sound with that bit, and nothing clears it, so the
-    /// sound never learns of its object's deletion
-    /// ([`SoundWorld::one_shot_stops_with_its_object`]).
-    ce_travel_delayed: bool,
 }
 
 impl LiveRequest {
@@ -848,7 +845,6 @@ impl LiveRequest {
             untracked_position: None,
             first_person: None,
             impulse_raise: [0.0; 3],
-            ce_travel_delayed: false,
         }
     }
 }
@@ -1009,6 +1005,17 @@ impl CueTrack {
 /// loaded` set, waiting to retry (wwise.md "Dispatch" 2–3; see
 /// [`DELAYED_POST_UPDATES`]). A loop's entry is not its loop's start: the
 /// loop retries on its own ([`WwiseLoop::retry`]).
+///
+/// The entry holds the game object the failed post was made on
+/// ([`WwisePost::emitter`]) and nothing else of the loop \[traced: H4 360
+/// `Sound::AddDelayedSound` `0x82F5F100` stores the emitter handle, the
+/// event and the fallback, count 30 (MCC 60); `UpdateDelayedSounds`
+/// `0x82F5EF20` (MCC `0x14034A050`) retries on that handle while it exists
+/// and keeps it alive (`+8` raised to at most 2 each update the entry
+/// stays, an unpinned emitter); `game_looping_sound_delete_internal`
+/// `0x82F89A38` and the loop's stop touch no entry\]: so its retries and
+/// its expiry fallback post on that game object even after the loop moved
+/// to a new one, and they outlive the loop's stop and its record.
 #[derive(Debug, Clone)]
 struct DelayedPost {
     /// The post to retry (its `event` is the attempted event).
@@ -1124,8 +1131,18 @@ struct WwiseLoop {
     /// posts again three updates after it ended: the update that finds it
     /// inactive (state 4 → 5), the next (5 → 2), then the post. The preview
     /// learns of a failure from the session's report, not at the post, so
-    /// it counts from the report. `None` otherwise.
+    /// it counts from the report; a start the event cooldown blocks fails
+    /// at the post ([`SoundWorld::event_cooldown_post`]). `None` otherwise.
+    ///
+    /// A failed post's game object is released (case 6: `DeleteSoundEmitter`
+    /// on its own, or the owner's handle dropped, H4 360 `0x82F88998`), so
+    /// the retry posts on a new one; an ended start keeps it (case 5 → 2
+    /// releases only on a playerness change).
     retry: Option<u32>,
+    /// The update ([`SoundWorld::marker_counter`]) the retry was armed in:
+    /// that update does not count it down (the game's record changes state
+    /// at the post and counts from the next update).
+    retry_armed_at: i32,
     /// Its failed start posts since the last one that posted (record `+46`,
     /// MCC `+0x36`): [`loop_retry_wait`]'s exponent. A post that posts zeroes
     /// it; here, a start that ends other than by failing.
@@ -1177,8 +1194,11 @@ struct WwisePost {
     wwise_loop: Option<usize>,
     /// The event posted (a delayed retry posts it again).
     event: String,
-    /// A retry of a delayed post ([`DelayedPost`]): its failure leaves the
-    /// entry counting down rather than queueing it again.
+    /// A post of the delayed queue ([`DelayedPost`]): a retry, whose
+    /// failure leaves the entry counting down, or the expiry's fallback.
+    /// Either is a raw `Sound::PostEvent` (H4 360 `UpdateDelayedSounds`
+    /// `0x82F5EF20`, MCC `0x14034A050` → `0x14034A6C0`): it never queues
+    /// again, tries no fallback and is no loop's start.
     delayed: bool,
     /// The external source the post binds (an `is external source` sound);
     /// a retry of the same post binds the same variant.
@@ -1190,6 +1210,13 @@ struct WwisePost {
     /// An object impulse's placement (Halo 4 / H2AMP; default for every
     /// other post): kept by a delayed retry.
     placement: ImpulsePlacement,
+    /// The game object the post went to, set when it is posted
+    /// ([`SoundWorld::post_event`]). A post that already names one (a
+    /// fallback or a delayed retry of an earlier post) goes to that one
+    /// rather than to its loop's current game object: the game posts both
+    /// on the emitter handle the first post used (H4 360 `SoundPostEvent`
+    /// `0x82F816F8`, `UpdateDelayedSounds` `0x82F5EF20`).
+    emitter: Option<OwnerId>,
 }
 
 #[derive(Debug, Clone)]
@@ -1766,6 +1793,9 @@ pub struct SoundWorld {
     /// ([`H2RootConnection`]), by its locator: the cluster its loop sources
     /// take ([`Self::h2_root_location`]).
     h2_connections: HashMap<OwnerLocator, H2RootConnection>,
+    /// Halo CE: each placed root's location cluster, by its locator
+    /// ([`Self::connect_ce_roots`]); `None` until a connection found one.
+    ce_root_locations: HashMap<OwnerLocator, Option<ClusterReference>>,
 }
 
 /// A removed owner's Wwise emitter while its one-shot posts finish
@@ -1842,6 +1872,7 @@ impl SoundWorld {
             paused: false,
             ancestor_functions: HashMap::new(),
             h2_connections: HashMap::new(),
+            ce_root_locations: HashMap::new(),
         }
     }
 
@@ -3122,6 +3153,101 @@ impl SoundWorld {
         }
     }
 
+    /// Halo 2: the cluster gate of an object impulse's source on `owner`,
+    /// located as the impulse tracker locates it
+    /// ([`Self::h2_impulse_location`]); an owner the plan has no root
+    /// sphere for is located by its own origin, as a loop source is
+    /// ([`Self::h2_loop_source_gate`]).
+    fn h2_impulse_source_gate(&self, owner: &WorldOwner) -> ClusterGate {
+        match self.h2_impulse_location(owner) {
+            Some(location) => self.h2_cluster_gate_from(location),
+            None => self.h2_cluster_gate(Self::owner_origin(owner)),
+        }
+    }
+
+    /// Halo 2: the location an object impulse's tracker gives its source
+    /// (`halo2_tag_test` `0x44C870` → `0x44C530`, called by the per-sound
+    /// update `0x42D6A0` → `0x42D490`) **\[traced: `0x44C530` read whole\]**:
+    /// the location of the object's ultimate parent (`0x86F580` → `+40` of
+    /// `0x86FB50`'s root, [`Self::h2_root_location`]), the same as a loop
+    /// source's, not a point of the object's own. `Some(None)`: the root
+    /// is in no cluster, and the tracker fails
+    /// ([`Self::track_object_impulses`]). `None` where the preview has no
+    /// root sphere or no level geometry for it.
+    ///
+    /// Two type cases replace the root's cluster, neither reached here
+    /// **\[traced, not followed\]**:
+    /// - a biped or vehicle (type ≤ 1) whose unit animation state is
+    ///   `user_animation` (`0x8DA050` → `0x8BA720`: string id `0x0E0000C2`,
+    ///   the constant table at `0xBB50A8`) takes the cluster of the sound's
+    ///   point (`0x411240`). The preview's owners carry no unit animation
+    ///   state: no host tells the world a unit plays a scripted custom
+    ///   animation.
+    /// - a machine (type 7) with a door portal (`+486`, the game portal
+    ///   `visibility_portal_build_door_machine_mapping` `0x57DCB0` gave it)
+    ///   takes the cluster on the first listener's side of that portal's
+    ///   door occluder (`0x52B650`, `0x52B6F0`: the BSP's `audibility[0]`
+    ///   `machine door mapping` and `encoded door pas`; the cluster portal's
+    ///   `back cluster` for the front side, `front cluster` for the back).
+    fn h2_impulse_location(&self, owner: &WorldOwner) -> Option<Option<ClusterReference>> {
+        self.h2_root_location(owner)
+    }
+
+    /// Halo 2 and Halo CE: each sound update calls a tracked object
+    /// impulse's tracker, which fails when the object's root is in no
+    /// cluster:
+    /// - Halo 2 (`halo2_tag_test` `0x42D6A0` → `0x42D490` → `0x44C870` →
+    ///   `0x44C530`, which returns 0 for a location whose cluster is
+    ///   `0xFFFF`; [`Self::h2_impulse_location`]) **\[traced: `0x42D490`,
+    ///   `0x44C530` read whole\]**. `0x42D490` skips a sound whose start
+    ///   time has not come: the preview tests the impulses the session
+    ///   reported playing.
+    /// - Halo CE (`haloce_mcc_tag_test` `0x8829A0` → the tracker `0x87AD60`,
+    ///   which fails for a root location whose cluster is `0xFFFF`;
+    ///   [`Self::ce_root_location`]) **\[traced: `0x8829A0`, `0x87AD60`
+    ///   read whole\]**, from the update after the sound's start (`+132`
+    ///   is the start's own time): every owned one-shot, started or not (a
+    ///   delayed one is ownerless, [`Self::impulse_from`]).
+    ///
+    /// A failed tracker stops the impulse at once when its class stops with
+    /// its object ([`Self::one_shot_stops_with_its_object`]: Halo 2 `is
+    /// speech`, `stops with object` or `stop when object dies`; Halo CE the
+    /// speech byte); any other plays on untracked where its source last
+    /// was (Halo 2 `+4 |= 0x20`, Halo CE its tracker cleared).
+    fn track_object_impulses(&mut self, batch: &mut SoundBatch) {
+        let game = self.plan.game;
+        if !matches!(game, GameId::Halo2 | GameId::HaloCe) {
+            return;
+        }
+        let mut ids: Vec<RequestId> = self.live.iter().filter(|(_, r)| (r.started || game == GameId::HaloCe) && !r.retired && !r.persistent && matches!(r.kind, RequestKind::Impulse { owner: Some(_), .. })).map(|(id, _)| *id).collect();
+        ids.sort();
+        let (tracker, why) = if game == GameId::Halo2 { ("halo2_tag_test 0x44C530, 0x42D490", "its object's root is in no cluster") } else { ("haloce_mcc_tag_test 0x87AD60, 0x8829A0", "its object's root has no location cluster") };
+        for id in ids {
+            let Some(r) = self.live.get(&id) else { continue };
+            let RequestKind::Impulse { owner: Some(index), marker } = &r.kind else { continue };
+            let Some(o) = self.owners.get(*index).filter(|o| o.present) else { continue };
+            let location = if game == GameId::Halo2 { self.h2_impulse_location(o) } else { self.ce_root_location(o) };
+            if location != Some(None) {
+                continue;
+            }
+            let position = Self::owner_point(o, marker.as_deref());
+            let (role, path, class) = (r.role, r.sound.path.clone(), r.sound.class);
+            if self.one_shot_stops_with_its_object(class) {
+                batch.push(SoundOp::Cancel { request: id, fade_ms: 0.0 });
+                if let Some(r) = self.live.get_mut(&id) {
+                    r.retired = true;
+                }
+                self.record(Some(role), Some(id), SilenceReason::GameLimit, format!("{path}: {why}, so its tracker failed, and its class stops with its object; stopped ({tracker})"));
+            } else {
+                if let Some(r) = self.live.get_mut(&id) {
+                    r.kind = RequestKind::Impulse { owner: None, marker: None };
+                    r.position = position;
+                }
+                self.record(Some(role), Some(id), SilenceReason::GameLimit, format!("{path}: {why}, so its tracker failed; it plays on untracked where it is ({tracker})"));
+            }
+        }
+    }
+
     /// Halo 2: the cluster `owner`'s root object is connected in, `None`
     /// where the plan has no sphere for its root or there is no level
     /// geometry: the root's [`H2RootConnection`], or before the first
@@ -3166,6 +3292,49 @@ impl SoundWorld {
             let next = H2RootConnection::update(self.h2_connections.get(root).copied(), centre, radius, origin, &world);
             self.h2_connections.insert(root.clone(), next);
         }
+    }
+
+    /// Halo CE: connect each planned root to the map, once per update after
+    /// the poses, as `object_reconnect_to_map` (`haloce_mcc_tag_test`
+    /// `0x8059F0`) does **\[traced: `0x8059F0` read whole;
+    /// `object_new_with_datum_role_control` `0x804D80` sets the location's
+    /// cluster to `NONE` before its first connection\]**: the cluster of the
+    /// bounding sphere's center (`+92`), else of the origin (`+24`); when
+    /// neither is in a cluster the object keeps the location it had (and
+    /// is flagged outside the map, `+16 |= 0x200000`), which is `NONE` for
+    /// an object never connected inside the map. The sphere is the
+    /// definition's `bounding offset` in node zero's frame
+    /// (`object_compute_node_matrices`: node zero's matrix applied to the
+    /// definition's `+8`), with the root's posed transform.
+    fn connect_ce_roots(&mut self) {
+        if self.plan.game != GameId::HaloCe {
+            return;
+        }
+        let Some(world) = self.plan.obstruction.clone() else { return };
+        let plan = Arc::clone(&self.plan);
+        for (root, sphere) in &plan.halo2_root_spheres {
+            let (center, _, origin) = self.h2_root_sphere(root, sphere);
+            let found = world.locate(center).or_else(|| world.locate(origin));
+            if found.is_some() || !self.ce_root_locations.contains_key(root) {
+                self.ce_root_locations.insert(root.clone(), found);
+            }
+        }
+    }
+
+    /// Halo CE: the location cluster of `owner`'s root object
+    /// ([`Self::connect_ce_roots`]), what the object impulse tracker
+    /// (`0x87AD60` → `0x803770` of the ultimate parent, `0x803CF0`) reads;
+    /// `None` where the plan has no sphere for the root or there is no
+    /// level geometry.
+    fn ce_root_location(&self, owner: &WorldOwner) -> Option<Option<ClusterReference>> {
+        if self.plan.game != GameId::HaloCe || self.plan.obstruction.is_none() {
+            return None;
+        }
+        let root = crate::sound::sound_range_halo2::root_of(&owner.planned.locator);
+        if !self.plan.halo2_root_spheres.contains_key(root) {
+            return None;
+        }
+        Some(self.ce_root_locations.get(root).copied().flatten())
     }
 
     /// Halo 3 / ODST: `sound_occluded_simply`'s clusters between the
@@ -3309,12 +3478,12 @@ impl SoundWorld {
         if !one_shot_fade_tested(&voice) {
             return None;
         }
-        let (position, origin) = match owner {
+        let (position, origin, tracked) = match owner {
             Some(i) => {
                 let o = self.owners.get(*i).filter(|o| o.present)?;
-                (Self::owner_point(o, marker.as_deref()), Self::owner_origin(o))
+                (Self::owner_point(o, marker.as_deref()), Self::owner_origin(o), Some(o))
             }
-            None => (r.position, r.position),
+            None => (r.position, r.position, None),
         };
         // ODST's class gate (`0x140335FA0` → `0x140337F00`;
         // [`Self::odst_class_admits`]): a one-shot reaching this test is
@@ -3330,7 +3499,13 @@ impl SoundWorld {
         if crate::sound::sound_loops_halo3::applies(game) {
             return Some(crate::sound::sound_loops_halo3::running_sound_audible(Some(distance), maximum, self.halo3_cluster_path(origin), sound.flags.never_obstruct));
         }
-        let occluded = !sound.flags.never_obstruct && self.h2_cluster_gate(origin).occludes(distance, maximum);
+        // Halo 2: a tracked impulse is located as its tracker locates it
+        // ([`Self::h2_impulse_source_gate`]); a detached one by its point.
+        let gate = match tracked {
+            Some(o) => self.h2_impulse_source_gate(o),
+            None => self.h2_cluster_gate(origin),
+        };
+        let occluded = !sound.flags.never_obstruct && gate.occludes(distance, maximum);
         Some(listener_qualifies(Some(distance), minimum, maximum, occluded))
     }
 
@@ -3805,7 +3980,11 @@ impl SoundWorld {
                 let Some(r) = self.live.get(&id) else { continue };
                 let (role, path, kind, offset) = (r.role, r.sound.path.clone(), r.kind.clone(), r.offset);
                 let position = self.request_position(&kind, marker.as_deref(), offset);
-                if let Some(r) = self.live.get_mut(&id) {
+                // A detail never tracked (Halo CE's delayed bit) stays where
+                // it started.
+                if let Some(r) = self.live.get_mut(&id)
+                    && r.untracked_position.is_none()
+                {
                     r.untracked_position = Some(position);
                 }
                 self.record(Some(role), Some(id), SilenceReason::GameLimit, format!("{path}: its loop was deleted; the detail plays on untracked where it is (looping_sound_manager::detail_stop)"));
@@ -4207,15 +4386,28 @@ impl SoundWorld {
                 // loop's point plus its offset, or the listener plus its
                 // offset), a sphere (Ares `detail_sound_build_impulse_
                 // definition` sets `_sound_volume_sphere`).
-                let at = if matches!(part, LoopPart::Detail(_)) && !sound.flags.instant_propagation && !detail_ignores_travel(game, matches!(kind, RequestKind::Background)) {
+                let travel_ms = if matches!(part, LoopPart::Detail(_)) && !sound.flags.instant_propagation && !detail_ignores_travel(game, matches!(kind, RequestKind::Background)) {
                     let l = self.listener.position;
                     let distance = ((position[0] - l[0]).powi(2) + (position[1] - l[1]).powi(2) + (position[2] - l[2]).powi(2)).sqrt();
-                    let travel_ticks = impulse_travel_ms(game, distance) / 1000.0 * self.tick_rate;
+                    impulse_travel_ms(game, distance)
+                } else {
+                    0.0
+                };
+                let at = if travel_ms > 0.0 {
+                    let travel_ticks = travel_ms / 1000.0 * self.tick_rate;
                     let t = at.as_ticks() + f64::from(travel_ticks.max(0.0));
                     TickTime::new(crate::game::world_clock::Tick(t.floor() as u64), t.fract() as f32)
                 } else {
                     at
                 };
+                // Halo CE: a detail is an impulse started by the loop update
+                // (`0x881F60` → `sound_start` `0x883D20`), so a travel past
+                // 250 ms sets its delayed bit too, and the sound update
+                // (`0x8829A0`) never calls its tracker (`0x886B30`): it
+                // stays where it started and plays on whatever becomes of
+                // its loop **[traced: `0x8829A0`, `0x883D20` read whole]**
+                // ([`LoopingSoundController::detail_never_tracked`]).
+                let ce_delayed_detail = game == GameId::HaloCe && travel_ms > 0.0;
                 if !channel && persistent {
                     // Virtual: silent until it is admitted.
                     spatial.gain = 0.0;
@@ -4244,10 +4436,16 @@ impl SoundWorld {
                 if lost && self.loop_controller_mut(&kind, request).and_then(|c| c.lose_voice(request)).is_some() {
                     return;
                 }
+                if ce_delayed_detail && let Some(controller) = self.loop_controller_mut(&kind, request) {
+                    controller.detail_never_tracked(request);
+                }
                 let mut live = LiveRequest::new(kind, role, sound, offset, position, persistent);
                 live.channel = channel;
                 live.pitch_range = hint.pitch_range;
                 live.track_impulse = matches!(part, LoopPart::TrackOverlap(_));
+                if ce_delayed_detail {
+                    live.untracked_position = Some(position);
+                }
                 live.source_gain_db = source_gain_db;
                 if lost {
                     // A stopping loop's sound (its stop state as a new sound;
@@ -4742,6 +4940,12 @@ impl SoundWorld {
         self.resolve_parent_functions();
         self.pose_children(&posed, dt, jumped);
         self.connect_h2_roots();
+        self.connect_ce_roots();
+        // The object impulse trackers run on the sounds already started:
+        // one started by this update's events is first tracked at the next
+        // (Halo 2 `0x42D490`, Halo CE `0x8829A0`: not before its start time
+        // has passed).
+        self.track_object_impulses(&mut batch);
         self.refresh_owners(input, &mut batch);
 
         // 3. Events, in the order they happened.
@@ -6639,13 +6843,9 @@ impl SoundWorld {
         }
         if sound.pitch_ranges.is_empty() && sound.events != SoundEvents::default() {
             if self.is_wwise() {
-                // The definition's retrigger cooldown (wwise-routing.md: the
-                // postprocess sets `use don't play time` above 0.02 s; a post
-                // is blocked while `now <= last + interval`, and a blocked
-                // attempt does not move `last`).
-                let key = sound.path.to_ascii_lowercase();
-                let now_s = self.ms(at) / 1000.0;
-                if !crate::sound::sound_definitions::event_cooldown_allows(&sound.events, self.event_last_post.get(&key).copied(), now_s) {
+                // The definition's retrigger cooldown
+                // ([`Self::event_cooldown_post`]).
+                if !self.event_cooldown_post(&sound, at) {
                     self.record(Some(role), None, SilenceReason::GameLimit, format!("{path}: within its don't play time ({} s) of its last post", sound.events.dont_play_time_s));
                     return None;
                 }
@@ -6656,17 +6856,14 @@ impl SoundWorld {
                     }
                     None => self.post_sound(index, &sound, marker, at, role, false, None, batch),
                 };
-                if let Some(request) = posted {
-                    if sound.events.cooldown {
-                        self.event_last_post.insert(key, now_s);
-                    }
-                    if let Some(live) = self.live.get_mut(&request) {
-                        live.effect = effect;
-                        live.occurrence = occurrence;
-                        if detached {
-                            // World space: it stays where it fired.
-                            live.kind = RequestKind::Impulse { owner: None, marker: None };
-                        }
+                if let Some(request) = posted
+                    && let Some(live) = self.live.get_mut(&request)
+                {
+                    live.effect = effect;
+                    live.occurrence = occurrence;
+                    if detached {
+                        // World space: it stays where it fired.
+                        live.kind = RequestKind::Impulse { owner: None, marker: None };
                     }
                 }
                 return posted;
@@ -6749,10 +6946,25 @@ impl SoundWorld {
             self.record(Some(role), None, SilenceReason::GameLimit, format!("{path}: refused by its class's `suppress spatialization` / `bind to acoustics` (listener acoustics {listener}; atlas_tag_test 0x140338020 refusal 5, 0x140337F00)"));
             return None;
         }
+        // Impulses travel to the listener (classic.md §4), unless the sound
+        // propagates instantly (`instant sound propagation`: Ares
+        // `_sound_definition_infinite_speed_of_sound`; audit group 0
+        // classic #25).
+        let travel_ms = if sound.flags.instant_propagation { 0.0 } else { impulse_travel_ms(game, spatial.distance) };
+        // Halo CE's delayed bit: a travel past the 250 ms gate
+        // ([`impulse_travel_ms`]) makes `sound_start` set the sound's
+        // delayed bit (`haloce_mcc_tag_test` `0x883D20`: `+4 |= 1`, start
+        // time `+132` = now + travel). The sound update (`0x8829A0`) never
+        // calls the tracker of a sound with that bit and nothing clears it,
+        // so the sound stays at the source `sound_start` copied (`+20`):
+        // it never follows its object and never learns of its deletion
+        // **[traced: `0x883D20`, `0x8829A0` read whole]**.
+        let ce_delayed = game == GameId::HaloCe && travel_ms > 0.0;
         // A detached part is placed once, where its location is now, and
         // stays there (h2amp-emp.md #3: the world-space path); it keeps its
-        // owner for admission's per-object counts.
-        let kind = if detached { RequestKind::Impulse { owner: None, marker: None } } else { kind };
+        // owner for admission's per-object counts. So is a Halo CE delayed
+        // one-shot.
+        let kind = if detached || ce_delayed { RequestKind::Impulse { owner: None, marker: None } } else { kind };
         // Readiness first: a recording the session reported pending is not
         // a candidate yet; the start waits (no channel, no eviction) and
         // asks admission when it is ready (`HeldStart`).
@@ -6771,11 +6983,6 @@ impl SoundWorld {
                 Err(_) => return None,
             }
         }
-        // Impulses travel to the listener (classic.md §4), unless the sound
-        // propagates instantly (`instant sound propagation`: Ares
-        // `_sound_definition_infinite_speed_of_sound`; audit group 0
-        // classic #25).
-        let travel_ms = if sound.flags.instant_propagation { 0.0 } else { impulse_travel_ms(game, spatial.distance) };
         let travel_ticks = travel_ms / 1000.0 * self.tick_rate;
         let at = {
             let t = at.as_ticks() + f64::from(travel_ticks.max(0.0));
@@ -6791,9 +6998,6 @@ impl SoundWorld {
         live.pitch_range = hint.pitch_range;
         // The request's source gain (`sound +32`, `0x42FBA0`), not the piece's.
         live.source_gain_db = gain_db;
-        // Halo CE's delayed bit: its travel passed the 250 ms gate
-        // ([`impulse_travel_ms`], `0x883D20`).
-        live.ce_travel_delayed = game == GameId::HaloCe && travel_ms > 0.0;
         if !ready || channel_wait {
             if !ready {
                 batch.push(SoundOp::Prefetch { media: piece.media });
@@ -7261,7 +7465,8 @@ impl SoundWorld {
     ///   Reach retires the loop before its voices, reach-expiry.md
     ///   "Retire").
     /// - One-shots scheduled but not started never start (child-lifetime.md
-    ///   #2: H2AMP returns false with flag `0x2`; family-lifetimes.md #5).
+    ///   #2: H2AMP returns false with flag `0x2`; family-lifetimes.md #5),
+    ///   except on Halo CE, which treats them as playing ones (below).
     /// - Classic one-shots already playing go by their class: one whose
     ///   class stops with its object
     ///   ([`Self::one_shot_stops_with_its_object`]) stops at once (its
@@ -7391,7 +7596,30 @@ impl SoundWorld {
         // Deleting the object deletes its attachment loops' records (H4
         // handler case `0x1B` → `0x140206400`): `sound_wwise_emitters`.
         let cut = if wwise { self.delete_attachment_loop_records(index, batch) } else { HashSet::new() };
-        self.cancel_unstarted(|r| matches!(r.kind, RequestKind::Impulse { owner: Some(o), .. } if o == index), batch);
+        // Halo CE has no such cancel: a one-shot not yet playing is already
+        // in the sound list (`sound_start` `0x883D20` starts it now unless
+        // its travel set the delayed bit, and a delayed one is ownerless:
+        // [`Self::impulse_from`]), so the update's tracker (`0x8829A0`,
+        // called once its start time `+132` has passed) treats it as it
+        // treats a playing one: a speech class deletes it, any other plays
+        // on detached **[traced: `0x8829A0`, `0x883D20` read whole]**.
+        // The preview's own waits (a recording pending, admission held) are
+        // no game state: they go by the same rule.
+        let halo_ce = self.plan.game == GameId::HaloCe;
+        let plan = Arc::clone(&self.plan);
+        self.cancel_unstarted(|r| matches!(r.kind, RequestKind::Impulse { owner: Some(o), .. } if o == index) && (!halo_ce || plan.classes.class(r.sound.class).is_some_and(|c| c.is_speech)), batch);
+        if halo_ce {
+            let owner = self.owners.get(index);
+            for h in &mut self.held {
+                let RequestKind::Impulse { owner: Some(o), marker } = &h.live.kind else { continue };
+                if *o != index {
+                    continue;
+                }
+                let position = owner.map_or(h.live.position, |w| Self::owner_point(w, marker.as_deref()));
+                h.live.kind = RequestKind::Impulse { owner: None, marker: None };
+                h.live.position = position;
+            }
+        }
         // As the games do (family-lifetimes.md; owner's decision 2026-12-16,
         // replacing spec §3.2 rule 2's blanket teardown): a playing one-shot
         // finishes detached, unless a classic title's class says `stop when
@@ -7417,7 +7645,7 @@ impl SoundWorld {
                     batch.push(SoundOp::Cancel { request, fade_ms });
                     continue;
                 }
-            } else if !r.ce_travel_delayed && self.one_shot_stops_with_its_object(r.sound.class) {
+            } else if self.one_shot_stops_with_its_object(r.sound.class) {
                 batch.push(SoundOp::Cancel { request, fade_ms: 0.0 });
                 continue;
             }
@@ -7509,8 +7737,9 @@ impl SoundWorld {
     /// class has byte `+8` clear (class table `0xC5BF88`, stride 44; read
     /// as [`SoundClass::is_speech`]) has its tracker cleared and plays on,
     /// and any other is deleted by `0x886030` (its channel stopped, no
-    /// fade)]; a sound with the delayed bit never reaches that branch
-    /// ([`LiveRequest::ce_travel_delayed`]).
+    /// fade)]; a sound with the delayed bit never reaches that branch: it
+    /// is placed once and left ownerless from its start
+    /// ([`Self::impulse_from`]).
     /// Halo 2 the same three **[traced: `halo2_tag_test` `0x42D490`, called
     /// by the per-sound update `0x42D6A0`: a failed tracker stops a sound
     /// whose kind byte `+2` is a loop's (1–4) at once, and an impulse (kind
@@ -7543,7 +7772,36 @@ impl SoundWorld {
     fn emitter_active(&self, owner: OwnerId) -> bool {
         // A post on a looping attachment's own emitter is not on its
         // owner's (`sound_wwise_emitters`).
-        self.live.iter().any(|(id, r)| self.wwise_emitters.posted_on(*id).unwrap_or(r.role.owner) == owner) || self.delayed_posts.iter().any(|d| self.wwise_emitters.route_role(d.post.role, self.post_loop_run(d.post.owner, d.post.wwise_loop)).owner == owner)
+        self.live.iter().any(|(id, r)| self.wwise_emitters.posted_on(*id).unwrap_or(r.role.owner) == owner)
+    }
+
+    /// The game object a delayed entry posts on ([`WwisePost::emitter`]).
+    fn delayed_emitter(entry: &DelayedPost) -> OwnerId {
+        entry.post.emitter.unwrap_or(entry.post.role.owner)
+    }
+
+    /// Whether a Wwise game object still exists: a present owner's, a
+    /// removed owner's still draining, or a loop's bound or draining one
+    /// (the game's `TryAndGetMutableDatum` on the emitter handle, H4 360
+    /// `UpdateDelayedSounds` `0x82F5EF20`).
+    fn emitter_exists(&self, emitter: OwnerId) -> bool {
+        self.owners.iter().any(|o| o.present && o.id == emitter) || self.draining_emitters.iter().any(|d| d.owner == emitter) || self.wwise_emitters.holds(emitter)
+    }
+
+    /// A delayed entry kept this update holds its game object up: an
+    /// unpinned emitter's grace counter rises by one while it is below 2
+    /// (H4 360 `UpdateDelayedSounds` `0x82F5EF20`: `if (!(+4 & 1) && +8 <
+    /// 2) +++8`; MCC `0x14034A050` the same on `+12`); the emitter loop
+    /// then counts it down as usual, so the game object outlives the
+    /// entry's last update by at most two idle passes.
+    fn hold_emitter(&mut self, emitter: OwnerId) {
+        if let Some(d) = self.draining_emitters.iter_mut().find(|d| d.owner == emitter) {
+            if d.grace < DELAYED_POST_HOLD_GRACE {
+                d.grace += 1;
+            }
+        } else {
+            self.wwise_emitters.hold(emitter, DELAYED_POST_HOLD_GRACE);
+        }
     }
 
     /// Halo 4 / H2AMP: count down the idle grace of each removed owner's
@@ -8091,7 +8349,7 @@ impl SoundWorld {
             return None;
         };
         let binding = if sound.events.external_source { self.external_binding(sound, role) } else { None };
-        let post = WwisePost { owner: index, marker, role, sound: Arc::clone(sound), fallback, persistent, wwise_loop, external: binding, event: String::new(), delayed: false, stop: false, placement: ImpulsePlacement::default() };
+        let post = WwisePost { owner: index, marker, role, sound: Arc::clone(sound), fallback, persistent, wwise_loop, external: binding, event: String::new(), delayed: false, stop: false, placement: ImpulsePlacement::default(), emitter: None };
         Some(self.post_event(post, event, at, batch))
     }
 
@@ -8105,7 +8363,7 @@ impl SoundWorld {
             return None;
         };
         let binding = if sound.events.external_source { self.external_binding(sound, role) } else { None };
-        let post = WwisePost { owner: index, marker, role, sound: Arc::clone(sound), fallback, persistent: false, wwise_loop: None, external: binding, event: String::new(), delayed: false, stop: false, placement };
+        let post = WwisePost { owner: index, marker, role, sound: Arc::clone(sound), fallback, persistent: false, wwise_loop: None, external: binding, event: String::new(), delayed: false, stop: false, placement, emitter: None };
         Some(self.post_event(post, event, at, batch))
     }
 
@@ -8177,12 +8435,44 @@ impl SoundWorld {
         }
         // The session posts on the role's owner: an attachment loop's own
         // game object when it has one (`sound_wwise_emitters`); the world
-        // keeps the true role.
-        let run = self.post_loop_run(post.owner, post.wwise_loop);
-        let routed = self.wwise_emitters.route_post(request, post.role, run);
+        // keeps the true role. A post that names its game object (a
+        // fallback or a delayed retry) goes to that one.
+        let routed = match post.emitter {
+            Some(emitter) => self.wwise_emitters.route_post_on(request, post.role, emitter),
+            None => {
+                let run = self.post_loop_run(post.owner, post.wwise_loop);
+                self.wwise_emitters.route_post(request, post.role, run)
+            }
+        };
+        post.emitter = Some(routed.owner);
         batch.push(SoundOp::PostEvent { request, role: routed, at, event_id: wwise_short_id(&event), event_name: event, voice, external: post.external.clone() });
         self.wwise_posts.insert(request, post);
         request
+    }
+
+    /// The retrigger cooldown of a Wwise definition (`use don't play time`,
+    /// set by the postprocess above 0.02 s: wwise-routing.md), as the game's
+    /// post (`SoundPostEvent`) applies it to every start it posts, a loop's
+    /// `in` / `loop` as much as an impulse \[traced: H4 360 `0x82F816F8`,
+    /// H4 MCC `0x140204DF0`, H2AMP `0x140200A30`: with flag `0x800`, `now <=
+    /// last + interval` returns 0 at once (no post, no fallback, no delayed
+    /// start); otherwise `last = now` before the post, whatever the post
+    /// then does; the loop update posts its start through it (H4 360
+    /// `0x82F88998`), and a 0 takes the failed-start retry
+    /// ([`WwiseLoop::retry`]). A loop's `out` (`SoundPostEventStopEvent`
+    /// `0x82F81C20`) and the delayed queue's raw posts skip it\]. Whether
+    /// the post may go now, stamping `last` when it may. `last` starts at 0
+    /// for every definition ([`crate::sound::sound_definitions::event_cooldown_allows`]).
+    fn event_cooldown_post(&mut self, sound: &SoundDefinition, at: TickTime) -> bool {
+        let key = sound.path.to_ascii_lowercase();
+        let now_s = self.ms(at) / 1000.0;
+        if !crate::sound::sound_definitions::event_cooldown_allows(&sound.events, self.event_last_post.get(&key).copied(), now_s) {
+            return false;
+        }
+        if sound.events.cooldown {
+            self.event_last_post.insert(key, now_s);
+        }
+        true
     }
 
     /// Start a Wwise loop: post its first track's `in` event, else its
@@ -8201,7 +8491,7 @@ impl SoundWorld {
             let view: &WorldOwner = owner;
             if producer == ProducerKind::Attachment { view.planned.attachments.iter().find(|a| u32::from(a.ordinal) == ordinal).and_then(|a| attachment_gate(view, a)) } else { None }
         };
-        let l = WwiseLoop { ordinal, producer, looping: Arc::clone(looping), marker, effect, playing: None, stopping_post: None, stopping: false, sent: None, waiting: gate.is_some(), retry: None, failures: 0, player_object: false, restart_wait: 0 };
+        let l = WwiseLoop { ordinal, producer, looping: Arc::clone(looping), marker, effect, playing: None, stopping_post: None, stopping: false, sent: None, waiting: gate.is_some(), retry: None, retry_armed_at: 0, failures: 0, player_object: false, restart_wait: 0 };
         let slot = add_wwise_loop(owner, l);
         if let Some(name) = gate {
             let role = self.role(owner_id, producer, ordinal, 0);
@@ -8250,6 +8540,15 @@ impl SoundWorld {
         // switch; here the owner's switch is [`Self::is_player`]'s, re-sent
         // on a change by [`Self::resend_player_switches`]).
         let player_object = if own { self.wwise_emitters.emitter(owner_id, producer, ordinal, run).and_then(|e| self.wwise_emitters.registered_player(e)).unwrap_or(false) } else { self.is_player(index) };
+        // The post's own cooldown, after the game object exists (H4 360
+        // `0x82F88998` creates it, then posts through `SoundPostEvent`): a
+        // blocked start is a post that returned 0.
+        if !self.event_cooldown_post(&sound, self.now) {
+            let detail = format!("{}: its start `{path}` is within its don't play time ({} s) of its last post; the post returns 0 (H4 0x140204DF0 / H2AMP 0x140200A30)", looping.path, sound.events.dont_play_time_s);
+            self.record(Some(role), None, SilenceReason::GameLimit, detail);
+            self.arm_loop_retry(index, slot, true, None, SilenceReason::GameLimit);
+            return;
+        }
         match self.post_sound(index, &sound, marker, self.now, role, true, Some(slot), batch) {
             Some(request) => {
                 if let Some(Some(l)) = self.owners.get_mut(index).and_then(|o| o.wwise_loops.get_mut(slot)) {
@@ -8307,6 +8606,9 @@ impl SoundWorld {
                 if let Some(left) = l.retry
                     && !l.stopping
                 {
+                    if l.retry_armed_at == self.marker_counter {
+                        continue;
+                    }
                     let open = l.producer != ProducerKind::Attachment || owner.planned.attachments.iter().find(|a| u32::from(a.ordinal) == l.ordinal).is_none_or(|a| attachment_gate(owner, a).is_none());
                     retries.push((index, slot, left, open));
                     continue;
@@ -8367,7 +8669,7 @@ impl SoundWorld {
             let id = owner.id;
             let Some(Some(l)) = owner.wwise_loops.get(slot) else { continue };
             let (producer, ordinal, playing, path) = (l.producer, l.ordinal, l.playing, l.looping.path.clone());
-            let held = WwiseLoop { ordinal: l.ordinal, producer: l.producer, looping: Arc::clone(&l.looping), marker: l.marker.clone(), effect: None, playing: None, stopping_post: None, stopping: false, sent: None, waiting: true, retry: None, failures: 0, player_object: false, restart_wait: 1 };
+            let held = WwiseLoop { ordinal: l.ordinal, producer: l.producer, looping: Arc::clone(&l.looping), marker: l.marker.clone(), effect: None, playing: None, stopping_post: None, stopping: false, sent: None, waiting: true, retry: None, retry_armed_at: 0, failures: 0, player_object: false, restart_wait: 1 };
             let role = self.role(id, producer, ordinal, 0);
             self.record(Some(role), playing, SilenceReason::Cancelled, format!("{path}: no longer a player on a vehicle: `out`, then a new game object (H4 0x140212350 record flag 0x1000)"));
             // The `out` posts on the game object the loop played on; the
@@ -8403,7 +8705,7 @@ impl SoundWorld {
             let Some(owner) = self.owners.get(index) else { continue };
             let id = owner.id;
             let Some(Some(l)) = owner.wwise_loops.get(slot) else { continue };
-            let held = WwiseLoop { ordinal: l.ordinal, producer: l.producer, looping: Arc::clone(&l.looping), marker: l.marker.clone(), effect: None, playing: None, stopping_post: None, stopping: false, sent: None, waiting: true, retry: None, failures: 0, player_object: false, restart_wait: 0 };
+            let held = WwiseLoop { ordinal: l.ordinal, producer: l.producer, looping: Arc::clone(&l.looping), marker: l.marker.clone(), effect: None, playing: None, stopping_post: None, stopping: false, sent: None, waiting: true, retry: None, retry_armed_at: 0, failures: 0, player_object: false, restart_wait: 0 };
             if l.sent.is_some_and(|s| s.scale.is_some_and(|v| v != 0.0)) {
                 batch.push(SoundOp::SetGameParameter { owner: Some(self.wwise_emitters.route(id, l.producer, l.ordinal, wwise_loop_run(l))), parameter: scale_id, value: 0.0, ramp_ms: 0.0 });
             }
@@ -8530,21 +8832,9 @@ impl SoundWorld {
         let (looping, playing, marker, producer, ordinal, waiting) = (Arc::clone(&l.looping), l.playing, l.marker.clone(), l.producer, l.ordinal, l.waiting || (l.retry.is_some() && l.playing.is_none()));
         let owner_id = self.owners[index].id;
         self.finish_wwise_loop(index, slot);
-        // A start still waiting to retry is dropped (and its retry in
-        // flight cancelled): the stop supersedes it.
-        let mut dropped = Vec::new();
-        self.delayed_posts.retain(|d| {
-            let mine = d.post.owner == index && d.post.wwise_loop == Some(slot);
-            if mine {
-                dropped.extend(d.pending);
-            }
-            !mine
-        });
-        for request in dropped {
-            if Some(request) != playing {
-                batch.push(SoundOp::Cancel { request, fade_ms: 0.0 });
-            }
-        }
+        // Its delayed entries stay ([`DelayedPost`]): the game's stop and
+        // record delete touch none (H4 360 `0x82F88998` case 4,
+        // `game_looping_sound_delete_internal` `0x82F89A38`).
         if waiting {
             // Held by its gate: nothing was posted, so nothing is stopped.
             return;
@@ -8679,14 +8969,27 @@ impl SoundWorld {
     /// loop that is stopping.
     fn schedule_loop_retry(&mut self, owner: usize, wwise_loop: Option<usize>, request: RequestId, reason: SilenceReason) {
         let Some(slot) = wwise_loop else { return };
-        let Some(o) = self.owners.get_mut(owner) else { return };
-        let owner_id = o.id;
-        let Some(Some(l)) = o.wwise_loops.get_mut(slot) else { return };
+        let Some(Some(l)) = self.owners.get_mut(owner).and_then(|o| o.wwise_loops.get_mut(slot)) else { return };
         if l.stopping || l.playing != Some(request) {
             return;
         }
         l.playing = None;
         let failed = matches!(reason, SilenceReason::UnknownEvent | SilenceReason::BankUnavailable);
+        self.arm_loop_retry(owner, slot, failed, Some(request), reason);
+    }
+
+    /// Arm a wanted Wwise loop's start retry ([`WwiseLoop::retry`]): a
+    /// `failed` post (the game's post returned 0, state 6) waits `2 +`
+    /// [`loop_retry_wait`] updates, counts a failure and releases the loop's
+    /// own game object (case 6, `DeleteSoundEmitter`; a shared one is only
+    /// dropped), so the retry posts on a new one; an ended start (state 4 →
+    /// 5 → 2) waits 3 updates on the same game object and zeroes the
+    /// failures. `request`: the start post, when there was one.
+    fn arm_loop_retry(&mut self, owner: usize, slot: usize, failed: bool, request: Option<RequestId>, reason: SilenceReason) {
+        let counter = self.marker_counter;
+        let Some(o) = self.owners.get_mut(owner) else { return };
+        let owner_id = o.id;
+        let Some(Some(l)) = o.wwise_loops.get_mut(slot) else { return };
         let updates = if failed {
             let wait = if l.looping.flags.dont_delay_retries { 0 } else { loop_retry_wait(l.failures).max(0) };
             l.failures = l.failures.wrapping_add(1);
@@ -8696,19 +8999,28 @@ impl SoundWorld {
             3
         };
         l.retry = Some(updates);
-        let (path, producer, ordinal) = (l.looping.path.clone(), l.producer, l.ordinal);
+        l.retry_armed_at = counter;
+        let (path, producer, ordinal, run) = (l.looping.path.clone(), l.producer, l.ordinal, wwise_loop_run(l));
+        if failed {
+            let live = &self.live;
+            self.wwise_emitters.release_for_retry(owner_id, producer, ordinal, run, WWISE_EMITTER_IDLE_GRACE, |r| live.contains_key(&r));
+        }
         let role = self.role(owner_id, producer, ordinal, 0);
         let how = if failed { "failed" } else { "ended" };
-        self.record(Some(role), Some(request), reason, format!("{path}: its start {how} ({}) while the loop is wanted; it posts again in {updates} updates (H4 0x140212350 / H2AMP 0x14020E020)", reason.label()));
+        self.record(Some(role), request, reason, format!("{path}: its start {how} ({}) while the loop is wanted; it posts again in {updates} updates (H4 0x140212350 / H2AMP 0x14020E020)", reason.label()));
     }
 
     /// Count down the delayed Wwise posts over `ticks` game updates
     /// (wwise.md "Dispatch" 3; H2AMP `0x1403471F0`): each update decrements
-    /// the count; while it is positive and the emitter exists, a count that
-    /// is a multiple of [`DELAYED_POST_RETRY_EVERY`] retries the event (one
-    /// retry in flight at a time; one that posts ends the entry); at zero
-    /// the fallback event is posted once, if the sound has one, and the
-    /// entry ends; an emitter that is gone ends it.
+    /// the count; while it is positive and the entry's game object exists
+    /// ([`Self::emitter_exists`]), a count that is a multiple of
+    /// [`DELAYED_POST_RETRY_EVERY`] retries the event on it (one retry in
+    /// flight at a time; one that posts ends the entry) and the entry holds
+    /// it up ([`Self::hold_emitter`]); a game object that is gone ends the
+    /// entry. At zero the stored fallback, if the sound has one, is posted
+    /// once on that game object as a raw post (it never queues again: H4
+    /// 360 `0x82F5EF20` calls `Sound::PostEvent`, MCC `0x14034A6C0`, which
+    /// posts nothing on a game object that is gone) and the entry ends.
     fn update_delayed_posts(&mut self, ticks: u64, batch: &mut SoundBatch) {
         for _ in 0..ticks.min(u64::from(DELAYED_POST_UPDATES.unsigned_abs()) + 1) {
             if self.delayed_posts.is_empty() {
@@ -8718,26 +9030,29 @@ impl SoundWorld {
             let mut kept = Vec::with_capacity(entries.len());
             for mut entry in entries {
                 entry.countdown -= 1;
-                let present = self.owners.get(entry.post.owner).is_some_and(|o| o.present);
-                if !present {
-                    continue;
-                }
+                let emitter = Self::delayed_emitter(&entry);
+                let exists = self.emitter_exists(emitter);
                 if entry.countdown > 0 {
+                    if !exists {
+                        continue;
+                    }
                     if entry.pending.is_none() && entry.countdown % DELAYED_POST_RETRY_EVERY == 0 {
                         let event = entry.post.event.clone();
                         entry.pending = Some(self.post_event(entry.post.clone(), event, self.now, batch));
                     }
+                    self.hold_emitter(emitter);
                     kept.push(entry);
                     continue;
                 }
-                match entry.fallback.take() {
+                match entry.fallback.take().filter(|_| exists) {
                     Some(fallback) => {
-                        let post = WwisePost { delayed: false, fallback: None, ..entry.post.clone() };
+                        let post = WwisePost { delayed: true, fallback: None, ..entry.post.clone() };
                         let posted = self.post_event(post, fallback.clone(), self.now, batch);
                         self.record(Some(entry.post.role), Some(posted), SilenceReason::UnknownEvent, format!("{}: delayed start expired; posting the fallback event `{fallback}`", entry.post.sound.path));
                     }
                     None => {
-                        self.record(Some(entry.post.role), None, SilenceReason::BankUnavailable, format!("{}: delayed start of `{}` expired with no fallback", entry.post.sound.path, entry.post.event));
+                        let why = if exists { "with no fallback" } else { "on a game object that is gone" };
+                        self.record(Some(entry.post.role), None, SilenceReason::BankUnavailable, format!("{}: delayed start of `{}` expired {why}", entry.post.sound.path, entry.post.event));
                         // [traced: an expired entry is only deleted (H4 360
                         // `UpdateDelayedSounds` `0x82F5EF20`); a loop's start
                         // is retried by the loop itself (`WwiseLoop::retry`),

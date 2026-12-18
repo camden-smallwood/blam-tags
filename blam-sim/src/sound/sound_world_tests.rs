@@ -2067,7 +2067,9 @@ fn wwise_sound(path: &str, events: crate::sound::sound_definitions::SoundEvents)
 }
 
 /// wwise-routing.md: a sound with a 10 s don't-play time posts once and
-/// is blocked until the interval has passed.
+/// is blocked until the interval has passed. Its last post starts at 0
+/// with the map (H4 360 `game_sound_initialize_for_new_map` clears the
+/// table, `0x82F80B50`), so its first 10 s of game time are blocked too.
 #[test]
 fn a_wwise_cooldown_blocks_reposts_within_its_interval() {
     use crate::sound::sound_definitions::SoundEvents;
@@ -2079,6 +2081,10 @@ fn a_wwise_cooldown_blocks_reposts_within_its_interval() {
     let mut clock = WorldClock::new(60.0);
     advance(&mut world, &mut clock, &[], &[]);
     let posts = |batch: &SoundBatch| batch.ops.iter().filter(|op| matches!(op, SoundOp::PostEvent { event_name, .. } if event_name == "play_hit")).count();
+    let early = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, entered("fx\\a", 0, 9))]);
+    assert_eq!(posts(&early), 0, "within the map's first 10 s");
+    // Past 10 s of game time (tick 612 of 60 Hz).
+    advance_events(&mut world, &mut clock, 600, &[], &[], Vec::new());
     let first = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, entered("fx\\a", 0, 0))]);
     assert_eq!(posts(&first), 1);
     let blocked = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, entered("fx\\a", 0, 1))]);
@@ -2681,6 +2687,198 @@ fn halo2_a_speech_or_stops_with_object_class_cuts_a_deleted_owners_one_shot() {
     assert!(run(speech), "speech: cut at once");
     assert!(run(with_object), "stops with object: cut at once");
     assert!(!run(SoundClass::unlimited(0, "plain", 1.0, 50.0)), "plays on detached");
+}
+
+/// A class with room for the tests' one-shots (counts 4 / 4).
+fn counted_class(index: u16, name: &str, speech: bool) -> SoundClass {
+    let mut class = SoundClass::unlimited(index, name, 1.0, 50.0);
+    class.max_sounds_per_tag = 4;
+    class.max_sounds_per_object = 4;
+    class.is_speech = speech;
+    class
+}
+
+/// One step of 6 ticks with the listener at `listener` and `kinds` at the
+/// step's start tick.
+fn advance_heard_events(world: &mut SoundWorld, clock: &mut WorldClock, listener: [f32; 3], owners: &[OwnerPose], removed: &[OwnerRef], kinds: Vec<(u32, StepEventKind)>) -> SoundBatch {
+    let step = clock.advance_ticks(6);
+    let mut events = StepEvents::default();
+    for (owner, kind) in kinds {
+        events.push(event(owner, step.from.0, kind));
+    }
+    let listener = ListenerState { position: listener, ..ListenerState::default() };
+    let input = SoundStep { step, listener, listener_teleported: false, listener_cluster: ListenerCluster::default(), owners, removed, events: &events, weather: None, raining: None, underwater: None, skipped: &[] };
+    world.advance(&input)
+}
+
+/// `haloce_mcc_tag_test` `0x8829A0` / `0x883D20`: Halo CE has no "cancel
+/// what has not started". A one-shot not yet playing when its object is
+/// deleted is already in the sound list, so its tracker fails as a
+/// playing one's does: a speech class deletes it, any other plays on
+/// detached where the object was.
+#[test]
+fn halo_ce_an_unstarted_one_shot_goes_by_its_class_when_its_owner_is_deleted() {
+    let game = GameId::HaloCe;
+    let parts = vec![effect_part("fx\\a", 0, 0, "sound\\fx_body", false), effect_part("fx\\a", 0, 1, "sound\\other_body", false)];
+    let mut p = (*effect_plan(game, parts, vec![bare_owner(0, [3.0, 0.0, 0.0])], vec![counted_class(0, "unit_dialog", true), counted_class(1, "weapon_fire", false)])).clone();
+    p.insert_sound(sound_in(game, "sound\\other_body", 2, Some(1)));
+    let mut world = SoundWorld::new(world_id(), Arc::new(p));
+    let mut clock = WorldClock::new(60.0);
+    advance(&mut world, &mut clock, &[], &[]);
+    let fired = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, entered("fx\\a", 0, 0))]);
+    let by_part = |part: u32| start_ops(&fired).into_iter().find(|(_, r, _, _)| r.part == part).map(|(q, _, _, _)| q).unwrap_or_else(|| panic!("part {part}'s start: {:?}", fired.ops));
+    let (spoken, plays_on) = (by_part(0), by_part(1));
+    // Neither has started playing.
+    let removed = advance(&mut world, &mut clock, &[], &[OwnerRef::LevelObject(0)]);
+    assert!(removed.ops.iter().any(|op| matches!(op, SoundOp::Cancel { request, fade_ms } if *request == spoken && *fade_ms == 0.0)), "speech is deleted: {:?}", removed.ops);
+    assert!(!removed.ops.iter().any(|op| stops(op, plays_on)), "the other class is not cancelled: {:?}", removed.ops);
+    let r = &world.live[&plays_on];
+    assert!(matches!(r.kind, RequestKind::Impulse { owner: None, .. }), "detached");
+    assert_eq!(r.position, [3.0, 0.0, 0.0], "where its object was");
+}
+
+/// `haloce_mcc_tag_test` `0x883D20`: a travel past 250 ms sets the delayed
+/// bit, and `0x8829A0` never calls the tracker of such a sound, so it stays
+/// at the source its start copied: it does not follow its object.
+#[test]
+fn halo_ce_a_delayed_one_shot_stays_where_it_started() {
+    let game = GameId::HaloCe;
+    let parts = vec![effect_part("fx\\a", 0, 0, "sound\\fx_body", false)];
+    let p = (*effect_plan(game, parts, vec![bare_owner(0, [40.0, 0.0, 0.0])], vec![counted_class(0, "weapon_fire", false)])).clone();
+    let mut world = SoundWorld::new(world_id(), Arc::new(p));
+    let mut clock = WorldClock::new(60.0);
+    advance(&mut world, &mut clock, &[], &[]);
+    let fired = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, entered("fx\\a", 0, 0))]);
+    let shot = start_ops(&fired).into_iter().map(|(q, _, _, _)| q).find(|q| world.live.get(q).is_some_and(|r| !r.persistent)).expect("the one-shot");
+    // 40 units: trunc(40 · 8.9647064) = 358 ms, past the gate.
+    assert!(matches!(world.live[&shot].kind, RequestKind::Impulse { owner: None, .. }), "never tracked");
+    assert_eq!(world.live[&shot].position, [40.0, 0.0, 0.0]);
+    let moved = OwnerPose { owner: OwnerRef::LevelObject(0), transform: translation(45.0, 0.0, 0.0), markers: Vec::new(), functions: Vec::new(), node_zero: None, teleported: false, speed: None };
+    advance(&mut world, &mut clock, &[moved], &[]);
+    assert_eq!(world.live[&shot].position, [40.0, 0.0, 0.0], "its object moved; it did not");
+}
+
+/// `haloce_mcc_tag_test` `0x881F60` → `0x883D20`, `0x8829A0`: a loop's
+/// detail is an impulse, so a travel past 250 ms sets its delayed bit and
+/// its tracker (`0x886B30`) is never called: it stays where it started and
+/// plays on when its loop is deleted, even in a speech class. A detail
+/// that did not travel is tracked, and its speech class deletes it with
+/// its loop.
+#[test]
+fn halo_ce_a_delayed_detail_is_never_tracked() {
+    use crate::sound::looping_sound_definitions::LoopDetail;
+    let game = GameId::HaloCe;
+    let run = |instant: bool| -> (bool, Option<[f32; 3]>, Option<[f32; 3]>) {
+        let mut l = (*looping_in(game, "sound\\ac_loop", "sound\\ac_body")).clone();
+        l.details = vec![LoopDetail { name: "d".into(), sound: Some("sound\\det".into()), period_bounds: (0.05, 0.05), ..LoopDetail::default() }];
+        let mut det = (*far_sound(game, "sound\\det")).clone();
+        det.flags.instant_propagation = instant;
+        det.class = Some(0);
+        let mut speech = counted_class(0, "unit_dialog", true);
+        speech.default_maximum_distance = 1000.0;
+        let mut p = SoundPlan::empty(game);
+        p.insert_sound(far_sound(game, "sound\\ac_body"));
+        p.insert_sound(Arc::new(det));
+        p.insert_looping(Arc::new(l));
+        p.classes = Arc::new(SoundClasses { game, classes: vec![speech], source: String::new(), notes: Vec::new() });
+        p.owners = vec![owner(0, [200.0, 0.0, 0.0])];
+        let mut world = SoundWorld::new(world_id(), Arc::new(p));
+        let mut clock = WorldClock::new(60.0);
+        let detail = (0..20)
+            .find_map(|_| start_ops(&advance(&mut world, &mut clock, &[], &[])).into_iter().find(|(_, role, _, _)| role.part & 0x2_0000 != 0).map(|(q, _, _, _)| q))
+            .unwrap_or_else(|| panic!("instant {instant}: no detail started"));
+        let at_start = world.live.get(&detail).and_then(|r| r.untracked_position);
+        let removed = advance(&mut world, &mut clock, &[], &[OwnerRef::LevelObject(0)]);
+        let cut = removed.ops.iter().any(|op| matches!(op, SoundOp::Cancel { request, fade_ms } if *request == detail && *fade_ms == 0.0));
+        (cut, at_start, world.live.get(&detail).and_then(|r| r.untracked_position))
+    };
+    // 200 units: 1,792 ms of travel.
+    let (cut, at_start, after) = run(false);
+    assert!(at_start.is_some(), "placed once, at its start");
+    assert!(!cut, "its loop's deletion never reaches it");
+    assert_eq!(after, at_start, "it plays on where it started");
+    let (cut, at_start, _) = run(true);
+    assert!(at_start.is_none(), "no travel: tracked");
+    assert!(cut, "tracked: its speech class deletes it with its loop");
+}
+
+/// `haloce_mcc_tag_test` `0x87AD60` fails for a root whose location
+/// cluster is `NONE`; `object_reconnect_to_map` (`0x8059F0`) keeps the
+/// old location when neither the sphere's center nor the origin is in a
+/// cluster, and an object starts with none (`0x804D80`). So a root that
+/// never connected inside the map fails its impulses' trackers (speech
+/// deleted, any other detached) and one that left the map after
+/// connecting does not.
+#[test]
+fn halo_ce_an_impulse_on_a_root_never_inside_the_map_fails_its_tracker() {
+    use crate::sound::sound_scene::Halo2RootSphere;
+    let game = GameId::HaloCe;
+    // The slab (z in ±0.1) is outside every cluster.
+    let run = |speech: bool, created_at: [f32; 3]| {
+        let o = bare_owner(0, created_at);
+        let parts = vec![effect_part("fx\\a", 0, 0, "sound\\fx_body", false)];
+        let mut p = (*effect_plan(game, parts, vec![o.clone()], vec![counted_class(0, "c", speech)])).clone();
+        p.obstruction = Some(Arc::new(crate::sound::sound_obstruction::tests::world(-0.1, 0.1, 100.0)));
+        p.halo2_root_spheres = [(o.locator.clone(), Halo2RootSphere { transform: o.transform, node_zero: None, offset: [0.0; 3], shift: [0.0; 3], radius: 0.0 })].into_iter().collect();
+        let mut world = SoundWorld::new(world_id(), Arc::new(p));
+        let mut clock = WorldClock::new(60.0);
+        advance(&mut world, &mut clock, &[], &[]);
+        let in_slab = OwnerPose { owner: OwnerRef::LevelObject(0), transform: translation(0.0, 0.0, 0.0), markers: Vec::new(), functions: Vec::new(), node_zero: None, teleported: false, speed: None };
+        advance(&mut world, &mut clock, std::slice::from_ref(&in_slab), &[]);
+        let fired = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, entered("fx\\a", 0, 0))]);
+        let shot = start_ops(&fired).into_iter().map(|(q, _, _, _)| q).find(|q| world.live.get(q).is_some_and(|r| !r.persistent)).expect("the one-shot");
+        assert!(!fired.ops.iter().any(|op| stops(op, shot)), "not tracked in the update that starts it");
+        let next = advance(&mut world, &mut clock, &[], &[]);
+        let cut = next.ops.iter().any(|op| matches!(op, SoundOp::Cancel { request, fade_ms } if *request == shot && *fade_ms == 0.0));
+        let detached = world.live.get(&shot).is_some_and(|r| matches!(r.kind, RequestKind::Impulse { owner: None, .. }));
+        (cut, detached)
+    };
+    // Created in the slab: never connected.
+    assert_eq!(run(true, [0.0; 3]), (true, false), "speech: deleted");
+    assert_eq!(run(false, [0.0; 3]), (false, true), "any other: detached");
+    // Created above the slab (cluster 0), then moved into it: the location
+    // stays, and so does the tracker.
+    assert_eq!(run(true, [0.0, 0.0, 5.0]), (false, false));
+}
+
+/// `halo2_tag_test` `0x44C530`: an object impulse's source takes its
+/// root's location (the root's map connection), not a point of its own;
+/// a root in no cluster fails the tracker (`0x42D490`), which deletes a
+/// speech class's impulse and leaves any other playing untracked.
+#[test]
+fn halo2_object_impulses_take_their_roots_location() {
+    use crate::sound::sound_scene::Halo2RootSphere;
+    let game = GameId::Halo2;
+    let listener = [0.0, 0.0, 5.0];
+    // The owner stands in the slab (no cluster); its root sphere's center
+    // is `center_z` up from its origin.
+    let run = |speech: bool, center_z: f32| {
+        let o = bare_owner(0, [0.0; 3]);
+        let parts = vec![effect_part("fx\\a", 0, 0, "sound\\fx_body", false)];
+        let mut p = (*effect_plan(game, parts, vec![o.clone()], vec![counted_class(0, "c", speech)])).clone();
+        p.obstruction = Some(Arc::new(two_cluster_world(255)));
+        p.halo2_root_spheres = [(o.locator.clone(), Halo2RootSphere { transform: o.transform, node_zero: None, offset: [0.0, 0.0, center_z], shift: [0.0; 3], radius: 0.0 })].into_iter().collect();
+        let mut world = SoundWorld::new(world_id(), Arc::new(p));
+        let mut clock = WorldClock::new(60.0);
+        advance_heard_events(&mut world, &mut clock, listener, &[], &[], Vec::new());
+        let fired = advance_heard_events(&mut world, &mut clock, listener, &[], &[], vec![(0, entered("fx\\a", 0, 0))]);
+        let shot = start_ops(&fired).into_iter().map(|(q, _, _, _)| q).find(|q| world.live.get(q).is_some_and(|r| !r.persistent)).expect("the one-shot");
+        world.feedback(&[PlaybackFeedback::PieceStarted { request: shot, generation: QueueGeneration(0), seq: 0, frame: 0 }]);
+        let next = advance_heard_events(&mut world, &mut clock, listener, &[], &[], Vec::new());
+        let cut = next.ops.iter().any(|op| matches!(op, SoundOp::Cancel { request, fade_ms } if *request == shot && *fade_ms == 0.0));
+        let r = world.live.get(&shot);
+        let detached = r.is_some_and(|r| matches!(r.kind, RequestKind::Impulse { owner: None, .. }));
+        let fading = r.is_some_and(|r| r.inaudible_until_ms.is_some());
+        (cut, detached, fading)
+    };
+    // The root's center is in the listener's cluster: tracked and heard,
+    // though the owner's own origin is in no cluster.
+    assert_eq!(run(true, 5.0), (false, false, false));
+    // The root is in no cluster: the tracker fails.
+    assert_eq!(run(true, 0.0), (true, false, false), "speech: deleted");
+    // Untracked, its source keeps the root's location, in no cluster: the
+    // running test finds it inaudible and fades it (`0x42D6A0`).
+    assert_eq!(run(false, 0.0), (false, true, true), "any other: untracked");
 }
 
 fn post_names(batch: &SoundBatch) -> Vec<String> {
@@ -5096,4 +5294,107 @@ fn a_silent_intermediate_ancestor_answers_by_locator() {
     world.set_ancestor_functions(&turret_locator, &[("Spin".to_owned(), 0.5)]);
     let on_turret = advance(&mut world, &mut clock, &[], &[]);
     assert_eq!(starts(&on_turret).len(), 1, "the silent turret's supplied value opens the light's loop");
+}
+
+// ---- Wave 4 (2026-12-18): the Wwise post's cooldown and delayed entries ----
+
+/// H4 360 `SoundPostEvent` `0x82F816F8` (H4 MCC `0x140204DF0`, H2AMP
+/// `0x140200A30`) applies the definition's cooldown to a loop's start as to
+/// any post: blocked, it returns 0, and the loop record takes its
+/// failed-start retry (`0x82F88998` state 6, `2 + n³` updates). The table
+/// starts at 0 with the map, so a 1 s cooldown blocks the start at 0 s,
+/// then at updates 2, 5, 15 and 44 (0.13 s, 0.18 s, 0.35 s, 0.83 s of game
+/// time after the first 6-tick step), and the start posts at update 110
+/// (1.93 s).
+#[test]
+fn a_wwise_loop_start_the_cooldown_blocks_takes_the_failed_start_retry() {
+    use crate::sound::sound_definitions::SoundEvents;
+    let mut p = wwise_plan();
+    p.insert_sound(wwise_sound("sound\\ac_in", SoundEvents { event: Some("play_ac".into()), dont_play_time_s: 1.0, cooldown: true, ..SoundEvents::default() }));
+    p.owners = vec![owner(0, [5.0, 0.0, 0.0])];
+    let mut world = SoundWorld::new(world_id(), Arc::new(p));
+    let mut clock = WorldClock::new(60.0);
+    let first = advance(&mut world, &mut clock, &[], &[]);
+    assert!(posted(&first, "play_ac").is_empty(), "blocked at the map's start: {:?}", first.ops);
+    assert!(recorded(&world, SilenceReason::GameLimit).iter().any(|d| d.contains("don't play time")));
+    let (after, _) = updates_until_reposted(&mut world, &mut clock, "play_ac");
+    assert_eq!(after, 110, "failures 0 to 4 wait 0, 1, 8, 27 and 64");
+    assert_eq!(world.owners[0].wwise_loops.iter().flatten().next().map(|l| l.failures), Some(5));
+}
+
+/// H4 360 `Sound::AddDelayedSound` `0x82F5F100` keeps the emitter handle
+/// the failed start was posted on; `update_potentially_audible_looping_sound`
+/// `0x82F88998` case 6 deletes that game object and posts its next start on
+/// a new one; `UpdateDelayedSounds` `0x82F5EF20` retries the entry on the
+/// old one (keeping it alive), and neither the loop's stop nor its record's
+/// delete (`game_looping_sound_delete_internal` `0x82F89A38`) touches the
+/// entry: so after the owner goes, the entry still retries and posts its
+/// fallback on the old game object.
+#[test]
+fn a_loops_delayed_entry_stays_on_the_old_game_object_and_outlives_the_loop() {
+    use crate::sound::sound_definitions::SoundEvents;
+    let mut p = wwise_plan();
+    let mut start = SoundDefinition::empty("sound\\ac_in", GameId::Halo4);
+    start.events = SoundEvents { event: Some("play_ac".into()), fallback_event: Some("play_ac_fallback".into()), delay_if_bank_missing: true, ..SoundEvents::default() };
+    p.insert_sound(Arc::new(start));
+    p.owners = vec![owner(0, [5.0, 0.0, 0.0])];
+    let mut world = SoundWorld::new(world_id(), Arc::new(p));
+    let mut clock = WorldClock::new(60.0);
+    let first = advance(&mut world, &mut clock, &[], &[]);
+    let owner_id = world.owners[0].id;
+    let (request, old) = first.ops.iter().find_map(|op| if let SoundOp::PostEvent { request, role, event_name, .. } = op { (event_name == "play_ac").then_some((*request, role.owner)) } else { None }).expect("the start");
+    assert_ne!(old, owner_id, "the attachment loop's own game object");
+    let unknown = |request: RequestId| PlaybackFeedback::Ended { request, reason: SilenceReason::UnknownEvent, frame: 0 };
+    world.feedback(&[unknown(request)]);
+    let mut on: Vec<(u32, String, OwnerId)> = Vec::new();
+    for update in 1..=60u32 {
+        let removed = if update == 11 { vec![OwnerRef::LevelObject(0)] } else { Vec::new() };
+        let batch = advance_events(&mut world, &mut clock, 1, &[], &removed, Vec::new());
+        for op in &batch.ops {
+            if let SoundOp::PostEvent { request, role, event_name, .. } = op {
+                on.push((update, event_name.clone(), role.owner));
+                if update > 2 {
+                    world.feedback(&[unknown(*request)]);
+                }
+            }
+        }
+    }
+    let record = on.iter().find(|(u, _, _)| *u == 2).map(|(_, _, e)| *e).expect("the record's retry at update 2");
+    assert_ne!(record, old, "the record's retry is on a new game object");
+    let entry: Vec<(u32, &str, OwnerId)> = on.iter().filter(|(u, _, _)| *u != 2).map(|(u, n, e)| (*u, n.as_str(), *e)).collect();
+    let expected: Vec<(u32, &str, OwnerId)> = vec![(10, "play_ac", old), (20, "play_ac", old), (30, "play_ac", old), (40, "play_ac", old), (50, "play_ac", old), (60, "play_ac_fallback", old)];
+    assert_eq!(entry, expected, "the entry's retries and fallback, on the old game object, past the owner's removal at update 11");
+}
+
+/// H4 360 `UpdateDelayedSounds` `0x82F5EF20` (MCC `0x14034A050`) posts the
+/// expired entry's fallback with the raw `Sound::PostEvent`, which never
+/// queues: a fallback that fails is not queued again.
+#[test]
+fn a_delayed_entrys_expiry_fallback_is_never_queued_again() {
+    use crate::sound::sound_definitions::SoundEvents;
+    let mut p = wwise_plan();
+    let mut start = SoundDefinition::empty("sound\\ac_in", GameId::Halo4);
+    start.events = SoundEvents { event: Some("play_ac".into()), fallback_event: Some("play_ac_fallback".into()), delay_if_bank_missing: true, ..SoundEvents::default() };
+    p.insert_sound(Arc::new(start));
+    p.effect_sounds.insert("fx\\a".to_owned(), Arc::new(vec![effect_part("fx\\a", 0, 0, "sound\\ac_in", false)]));
+    p.owners = vec![bare_owner(0, [5.0, 0.0, 0.0])];
+    let mut world = SoundWorld::new(world_id(), Arc::new(p));
+    let mut clock = WorldClock::new(60.0);
+    advance(&mut world, &mut clock, &[], &[]);
+    let fired = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, entered("fx\\a", 0, 0))]);
+    let unknown = |request: RequestId| PlaybackFeedback::Ended { request, reason: SilenceReason::UnknownEvent, frame: 0 };
+    let all = |batch: &SoundBatch| batch.ops.iter().filter_map(|op| if let SoundOp::PostEvent { request, event_name, .. } = op { Some((*request, event_name.clone())) } else { None }).collect::<Vec<_>>();
+    world.feedback(&[unknown(all(&fired)[0].0)]);
+    let mut fallback = None;
+    for _ in 0..60 {
+        for (request, name) in all(&advance_events(&mut world, &mut clock, 1, &[], &[], Vec::new())) {
+            if name == "play_ac_fallback" {
+                fallback = Some(request);
+            }
+            world.feedback(&[unknown(request)]);
+        }
+    }
+    assert!(fallback.is_some(), "the expiry posts the fallback");
+    let later: Vec<String> = (0..120).flat_map(|_| all(&advance_events(&mut world, &mut clock, 1, &[], &[], Vec::new()))).map(|(_, n)| n).collect();
+    assert!(later.is_empty(), "nothing is queued again: {later:?}");
 }

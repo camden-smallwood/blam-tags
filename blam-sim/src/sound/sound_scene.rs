@@ -491,10 +491,11 @@ pub struct SoundPlan {
     /// `custom references[1]`, `halo2_tag_test` `0x4D1A50`); `None`
     /// elsewhere.
     pub halo2_legacy_exempt: Option<String>,
-    /// Halo 2 levels: each placed root object's bounding sphere
-    /// ([`Halo2RootSphere`]), by its locator, the sphere its loop sources'
-    /// cluster is found from (`SoundWorld`'s root location). Empty for a
-    /// standalone object and the other titles.
+    /// Halo 2 and Halo CE levels: each placed root object's bounding sphere
+    /// ([`Halo2RootSphere`]), by its locator, the sphere its sound sources'
+    /// cluster is found from (`SoundWorld`'s root location; Halo CE's
+    /// object impulse tracker). Empty for a standalone object and the
+    /// other titles.
     pub halo2_root_spheres: HashMap<OwnerLocator, Halo2RootSphere>,
     /// Halo 3, ODST, Reach levels: the active BSPs' water volumes, for the
     /// listener's medium when the host supplies none (Ares
@@ -709,7 +710,11 @@ pub fn prepare_sound_scene(tags: &BackendTags, scene: SceneInput<'_>, options: &
         return Err(SceneLoadError::UnsupportedGame(game));
     }
     let first_read = tags.read_count();
-    let mut prep = Preparation::new(tags, game, options);
+    let scenario = match &scene {
+        SceneInput::Level(level) => Some(level.scenario.path.as_str()),
+        SceneInput::Object(_) => None,
+    };
+    let mut prep = Preparation::new(tags, game, options, scenario);
     match scene {
         SceneInput::Level(level) => prep.level(level),
         SceneInput::Object(input) => prep.object(&input)?,
@@ -894,9 +899,9 @@ struct OwnerDefinition {
     /// A unit's `unit` struct `flags` has `top level for AOE damage`
     /// ([`PlannedOwner::top_level_for_aoe_damage`]).
     top_level_for_aoe_damage: bool,
-    /// Halo 2: its bounding sphere as the game connects it to the map
-    /// ([`Halo2RootSphere`], placed by `add_owner`); `None` for the other
-    /// titles.
+    /// Halo 2 and Halo CE: its bounding sphere as the game connects it to
+    /// the map ([`Halo2RootSphere`], placed by `add_owner`); `None` for the
+    /// other titles.
     halo2_sphere: Option<Halo2RootSphere>,
 }
 
@@ -1213,16 +1218,24 @@ struct Preparation<'t> {
 }
 
 impl<'t> Preparation<'t> {
-    fn new(tags: &'t BackendTags, game: GameId, options: &PrepareOptions) -> Self {
+    /// `scenario`: the level's scenario path (`None` for an object
+    /// preview, which the game never loads without one: its cache load's
+    /// `scnr` is `NONE`).
+    fn new(tags: &'t BackendTags, game: GameId, options: &PrepareOptions, scenario: Option<&str>) -> Self {
         let mut plan = SoundPlan::empty(game);
         plan.tags_root = tags.tags().to_path_buf();
         plan.revision = options.revision;
         plan.settings = options.settings.clone();
+        // Halo 3's multiplayer cache load (`Halo3MultiplayerMix`): read
+        // before any sound, as the load changes the classes before any
+        // plays.
+        let halo3_multiplayer = scenario.and_then(|s| crate::sound::sound_classes::Halo3MultiplayerMix::read(tags, s)).map(Arc::new);
         let read_options = SoundReadOptions {
             tags_root: tags.tags().to_path_buf(),
             language: options.settings.language.clone(),
             h2_remastered: options.settings.h2_remastered,
             revision: options.revision,
+            halo3_multiplayer: halo3_multiplayer.clone(),
         };
         let mut prep = Preparation {
             tags,
@@ -1235,7 +1248,10 @@ impl<'t> Preparation<'t> {
             attempted_loops: std::collections::HashSet::new(),
             sources: HashMap::new(),
         };
-        let classes = SoundClasses::read(tags);
+        let mut classes = SoundClasses::read(tags);
+        if let Some(mix) = &halo3_multiplayer {
+            mix.apply_to_classes(&mut classes);
+        }
         let subject = if classes.source.is_empty() { "sound classes".to_owned() } else { classes.source.clone() };
         prep.notes(&subject, &classes.notes);
         prep.plan.classes = Arc::new(classes);
@@ -1637,13 +1653,14 @@ impl<'t> Preparation<'t> {
         // the drawing take).
         let model = def.and_then(|d| d.model.clone());
         let variant = chosen_variant_name(def, &seed.variant);
-        // Halo 2: a placed root's bounding sphere, whether or not it makes
-        // sound itself (its children's loop sources take its cluster).
+        // Halo 2 and Halo CE: a placed root's bounding sphere, whether or
+        // not it makes sound itself (its children's sound sources take its
+        // location).
         if depth == 0
             && matches!(seed.locator, OwnerLocator::Placement { .. })
             && let Some(sphere) = def.and_then(|d| d.halo2_sphere)
         {
-            let node_zero = self.model_markers(&seed.reference).and_then(|m| m.node_zero());
+            let node_zero = self.model_markers(&seed.reference).and_then(|m| m.bounding_node_zero());
             self.plan.halo2_root_spheres.insert(seed.locator.clone(), Halo2RootSphere { transform: seed.transform, node_zero, ..sphere });
         }
         if audible {
@@ -2195,8 +2212,27 @@ fn read_owner_definition(tags: &BackendTags, tag: &TagFile, game: GameId, diagno
         GameId::HaloCe => read_ce_object_functions(tag).map(|f| DefinitionFunctions::Ce(Arc::new(f))),
         _ => rest.functions.map(|f| DefinitionFunctions::Named(Arc::new(f))),
     };
-    out.halo2_sphere = (game == GameId::Halo2).then(|| halo2_definition_sphere(object, rest.model.as_deref()));
+    out.halo2_sphere = match game {
+        GameId::Halo2 => Some(halo2_definition_sphere(object, rest.model.as_deref())),
+        GameId::HaloCe => Some(halo1_definition_sphere(object)),
+        _ => None,
+    };
     out
+}
+
+/// Halo CE: an object definition's sphere as [`Halo2RootSphere`] describes
+/// it (no shift, no transform yet): `bounding offset` in node zero's frame
+/// and `bounding radius`, which the definition's postprocess sets to 0 when
+/// it is negative (`haloce_mcc_tag_test` `0x7F8880`, the `obje` group's
+/// postprocess named at `0xC4FB08`: `if (0 > radius) radius = 0`);
+/// `object_compute_node_matrices` places the center (node zero's matrix
+/// applied to `+8`) and scales the radius (`+4`) by the object's scale
+/// when that is positive.
+fn halo1_definition_sphere(object: blam_tags::TagStruct<'_>) -> Halo2RootSphere {
+    let offset = object.read_point3d("bounding offset").to_array();
+    let radius = object.read_real("bounding radius").unwrap_or(0.0);
+    let radius = if radius < 0.0 { 0.0 } else { radius };
+    Halo2RootSphere { transform: IDENTITY_TRANSFORM, node_zero: None, offset, shift: [0.0; 3], radius }
 }
 
 /// Halo 2: an object definition's sphere as [`Halo2RootSphere`] describes

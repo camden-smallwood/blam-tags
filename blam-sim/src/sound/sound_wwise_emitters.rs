@@ -398,6 +398,37 @@ impl LoopEmitters {
         self.release((owner, producer, ordinal, run), grace, &playing, false)
     }
 
+    /// Release a loop's game object after its start post failed (H4 360
+    /// `update_potentially_audible_looping_sound` `0x82F88998` case 6:
+    /// `DeleteSoundEmitter(+28, 1)`, `+28 = NONE`; MCC `0x140212350`, H2AMP
+    /// `0x14020E020` the same): the record lives and posts its next start on
+    /// a new game object, so the binding drains as
+    /// [`Self::release_for_playerness`]'s does and the attachment's `Sound
+    /// RTPCs` values are kept. A delayed entry still holding the old game
+    /// object keeps it up ([`Self::hold`]). The released emitter, or `None`
+    /// when the loop had none of its own.
+    pub fn release_for_retry(&mut self, owner: OwnerId, producer: ProducerKind, ordinal: u32, run: u32, grace: i32, live: impl Fn(RequestId) -> bool) -> Option<OwnerId> {
+        self.release_for_playerness(owner, producer, ordinal, run, grace, live)
+    }
+
+    /// Whether `emitter` is one of the world's loop game objects (bound, or
+    /// released and still draining).
+    pub fn holds(&self, emitter: OwnerId) -> bool {
+        self.bound.values().any(|e| *e == emitter) || self.draining.iter().any(|d| d.emitter == emitter)
+    }
+
+    /// Hold a draining loop game object up for one update: its grace
+    /// counter rises by one while it is below `most` (a delayed entry on it,
+    /// H4 360 `UpdateDelayedSounds` `0x82F5EF20`). Nothing for a bound one
+    /// or one the world does not hold.
+    pub fn hold(&mut self, emitter: OwnerId, most: i32) {
+        if let Some(d) = self.draining.iter_mut().find(|d| d.emitter == emitter)
+            && d.grace < most
+        {
+            d.grace += 1;
+        }
+    }
+
     /// The emitter bound to a loop.
     pub fn emitter(&self, owner: OwnerId, producer: ProducerKind, ordinal: u32, run: u32) -> Option<OwnerId> {
         self.bound.get(&(owner, producer, ordinal, run)).copied()
@@ -462,6 +493,16 @@ impl LoopEmitters {
             self.posted.insert(request, routed.owner);
         }
         routed
+    }
+
+    /// [`Self::route_post`] for a post that names its game object (a
+    /// fallback or a delayed retry of an earlier post: the game posts it on
+    /// the same emitter handle): `role` with `emitter` as its owner.
+    pub fn route_post_on(&mut self, request: RequestId, role: RoleId, emitter: OwnerId) -> RoleId {
+        if emitter != role.owner {
+            self.posted.insert(request, emitter);
+        }
+        RoleId { owner: emitter, ..role }
     }
 
     /// The loop emitter a post was sent on (`None`: its role's owner).

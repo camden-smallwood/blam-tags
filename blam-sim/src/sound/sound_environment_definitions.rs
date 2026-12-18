@@ -1283,16 +1283,10 @@ impl EnvironmentPlan {
         }
         // The cluster fallback: its initialized label (the live mask can
         // clear it) and the group's portals within each kind's cutoff
-        // (reach-cluster-defaults.md; grind.md `0x14017f090`).
+        // (reach-cluster-defaults.md; grind.md `0x14017f090`), the same
+        // function in Reach, Halo 4 and H2AMP ([`Self::reach_cluster_state`]).
         let Some((bsp, cluster)) = at.bsp_cluster else { return outside() };
-        if self.game == Some(GameId::HaloReach) {
-            return self.reach_cluster_state(bsp, cluster, position);
-        }
-        let ambiences = self.cluster_attributes(bsp, cluster, position, AcousticKind::Ambience, 2);
-        let reverbs = self.cluster_attributes(bsp, cluster, position, AcousticKind::Reverb, 2);
-        let mut selected = self.selected(ambiences, reverbs, None, format!("cluster ({bsp}, {cluster})"));
-        selected.reach_portal_distance = self.nearest_open_group_portal(bsp, cluster, position, AcousticKind::Ambience);
-        selected
+        self.reach_cluster_state(bsp, cluster, position)
     }
 
     /// The palettes the listener in `cluster` of BSP `bsp` reaches, nearest
@@ -1312,9 +1306,10 @@ impl EnvironmentPlan {
     /// quicksort, read line by line against [`qsort_4byte`]) with compare
     /// `0x450920` (`d[a] > d[b]`)\]: every entry of the BSP's palette,
     /// untouched ones at `FLT_MAX` (`0x7F7FFFFF`), through the game's
-    /// unstable quicksort (`halo3_palette_order`); other titles: palette
-    /// index **[inferred: Reach's sort was not read; its databases were not
-    /// among those this trace could open]**). A BSP without topology gives
+    /// unstable quicksort (`halo3_palette_order`); the titles with acoustic
+    /// volumes never come here: their cluster fallback is
+    /// [`Self::reach_cluster_state`], which sorts with the same quicksort;
+    /// a plan with no title, palette index). A BSP without topology gives
     /// the listener's palette only.
     pub fn cluster_attributes(&self, bsp: u16, cluster: u16, position: [f32; 3], kind: AcousticKind, max: usize) -> Vec<SelectedPalette> {
         self.reached_palettes(bsp, cluster, position, kind).into_iter().take(max).map(|r| SelectedPalette { palette: r.palette, distance: r.distance, arc: r.arc }).collect()
@@ -1467,7 +1462,14 @@ impl EnvironmentPlan {
 
     /// Reach's cluster fallback, `game_sound_calculate_cluster_acoustic_state`
     /// \[traced: 360 `haloreach_tag_debug` `0x82F9D940`, MCC `reach_tag_test`
-    /// `0x14015C460`\]. Each portal of the listener's group (its sound
+    /// `0x14015C460`\], and Halo 4's and H2AMP's, the same function \[traced:
+    /// H4 360 `midnight_tag_debug` `0x82DA5E60` (palette at scenario
+    /// `+1400`, 128 entries), H4 MCC `0x14017F090` (sort `0x14008A9F0` →
+    /// `0x14008A5D0`, the same quicksort, compare `0x14017FA50`), H2AMP MCC
+    /// `0x14017A6B0` (compare `0x14017B070`, byte for byte H4's); all three
+    /// read the scenario's acoustics palette (stride 152, the larger of
+    /// `+96` and `+24` as the reach), the portals' `0x28` flags and the
+    /// disabled-palette mask as Reach does\]. Each portal of the listener's group (its sound
     /// cluster's `enclosing portal designators`) whose flags have neither
     /// `0x08` nor `0x20` reaches the palette of the cluster beyond it, the
     /// listener's own palette included (a portal inside the group leads to
@@ -2906,21 +2908,31 @@ mod tests {
     fn reach_cluster_fallback_measures_the_nearest_open_portal() {
         // 0x14015C460: state[1] is the smallest disc distance to a portal of
         // the listener's cluster that does not block sound.
-        let (mut plan, _) = row_bsp([Some(0), Some(1), Some(2)]);
-        plan.game = Some(GameId::HaloReach);
-        let at = ListenerCluster { resolved: true, bsp_cluster: Some((0, 1)) };
-        let s = plan.select(at, [18.5, 0.0, 0.0]);
-        assert_eq!(s.reach_portal_distance, Some(1.5));
-        plan.acoustic_bsps[0].portals[1].blocks_sound = true;
-        assert_eq!(plan.select(at, [18.5, 0.0, 0.0]).reach_portal_distance, Some(8.5));
+        for game in [GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            let (mut plan, _) = row_bsp([Some(0), Some(1), Some(2)]);
+            plan.game = Some(game);
+            let at = ListenerCluster { resolved: true, bsp_cluster: Some((0, 1)) };
+            let s = plan.select(at, [18.5, 0.0, 0.0]);
+            assert_eq!(s.reach_portal_distance, Some(1.5), "{game:?}");
+            plan.acoustic_bsps[0].portals[1].blocks_sound = true;
+            assert_eq!(plan.select(at, [18.5, 0.0, 0.0]).reach_portal_distance, Some(8.5), "{game:?}");
+        }
     }
 
     /// Reach's cluster fallback (`game_sound_calculate_cluster_acoustic_state`,
     /// 360 `0x82F9D940`): the listener's own palette is reached through a
     /// portal inside its group like any other, ties follow the game's
     /// quicksort, and a disabled choice is masked rather than passed on.
+    /// Halo 4 (360 `0x82DA5E60`, MCC `0x14017F090`) and H2AMP (MCC
+    /// `0x14017A6B0`) run the same function.
     #[test]
     fn reach_cluster_fallback_follows_the_games_selection() {
+        for game in [GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            cluster_fallback_follows_the_games_selection(game);
+        }
+    }
+
+    fn cluster_fallback_follows_the_games_selection(game: GameId) {
         let at = ListenerCluster { resolved: true, bsp_cluster: Some((0, 1)) };
         // Clusters 0 and 1 share palette 0 (the internal portal 0 at x =
         // 10); cluster 2 is palette 1 beyond portal 1 at x = 20. From x = 12
@@ -2928,23 +2940,23 @@ mod tests {
         // it is the ambience secondary though palette 1 (8 away, cutoff 30)
         // was reached too; no entry is within a reverb cutoff of 1.
         let (mut plan, _) = row_bsp([Some(0), Some(0), Some(1)]);
-        plan.game = Some(GameId::HaloReach);
+        plan.game = Some(game);
         plan.backgrounds = vec![background("a", 3.0), background("b", 30.0), background("c", 30.0)];
         let s = plan.select(at, [12.0, 0.0, 0.0]);
         let through = SoundArc { center: [10.0, 0.0, 0.0], radius: 2.0 };
-        assert_eq!(s.ambiences, vec![SelectedPalette::primary(0), SelectedPalette { palette: 0, distance: 2.0, arc: Some(through) }]);
-        assert_eq!(s.reverbs, vec![SelectedPalette::primary(0)]);
+        assert_eq!(s.ambiences, vec![SelectedPalette::primary(0), SelectedPalette { palette: 0, distance: 2.0, arc: Some(through) }], "{game:?}");
+        assert_eq!(s.reverbs, vec![SelectedPalette::primary(0)], "{game:?}");
         // Palettes 0 and 1 both 5 from x = 15 in cluster 1 (palette 2, not
         // reached): `qsort_4byte` over [5, 5, FLT_MAX] gives [1, 0, 2].
         let (mut plan, _) = row_bsp([Some(0), Some(2), Some(1)]);
-        plan.game = Some(GameId::HaloReach);
+        plan.game = Some(game);
         plan.backgrounds = vec![background("a", 30.0), background("b", 30.0), background("c", 30.0)];
         let palettes = |s: &EnvironmentSelection| s.ambiences.iter().map(|p| (p.palette, p.distance)).collect::<Vec<_>>();
-        assert_eq!(palettes(&plan.select(at, [15.0, 0.0, 0.0])), vec![(2, 0.0), (1, 5.0)]);
+        assert_eq!(palettes(&plan.select(at, [15.0, 0.0, 0.0])), vec![(2, 0.0), (1, 5.0)], "{game:?}");
         // The chosen secondary disabled: the slot stays empty; palette 0 is
         // not taken in its place.
         plan.disabled_palettes = vec![1];
-        assert_eq!(palettes(&plan.select(at, [15.0, 0.0, 0.0])), vec![(2, 0.0)]);
+        assert_eq!(palettes(&plan.select(at, [15.0, 0.0, 0.0])), vec![(2, 0.0)], "{game:?}");
     }
 
     /// A Reach `scenario` whose `acoustics palette` holds one row per
@@ -3011,9 +3023,10 @@ mod tests {
         plan.halo2_label_palettes = vec![(0, [(0, 3), (0, 3)])];
         let s = plan.cluster_attributes(0, 1, [15.0, 0.0, 0.0], AcousticKind::Ambience, 2);
         assert_eq!(s.iter().map(|s| s.palette).collect::<Vec<_>>(), vec![0, 2]);
-        // Reach keeps the palette-index tie order [inferred: its sort was
-        // not read].
-        plan.game = Some(GameId::HaloReach);
+        // A plan with no title keeps the palette-index tie order (Reach,
+        // Halo 4 and H2AMP never come here: their fallback,
+        // `reach_cluster_state`, sorts with the quicksort).
+        plan.game = None;
         let s = plan.cluster_attributes(0, 1, [15.0, 0.0, 0.0], AcousticKind::Ambience, 2);
         assert_eq!(s.iter().map(|s| s.palette).collect::<Vec<_>>(), vec![0, 1]);
         // A listed palette range sorts that range alone: palettes 0..3 of a
