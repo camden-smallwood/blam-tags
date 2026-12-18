@@ -13,7 +13,9 @@ use std::collections::HashMap;
 pub struct Policy {
     /// Global emission settings.
     pub options: Options,
-    /// Per-module rules, keyed by top-level module name (`math`, `api`, …).
+    /// Per-module rules, keyed by module path without the crate name
+    /// (`math`, `tag_files::tag_fields`, …). A key covers its module and
+    /// every module under it; the longest covering key wins.
     #[serde(default)]
     pub module: HashMap<String, ModuleRule>,
     /// Per-type overrides, keyed by Rust type name.
@@ -108,14 +110,30 @@ impl Policy {
         Ok(policy)
     }
 
-    /// Resolve the effective strategy for a type in a module.
+    /// The rule for a module path: the longest key that is the path itself
+    /// or one of its ancestors (`tag_files` covers
+    /// `tag_files::tag_groups::observers`), with that key.
+    pub fn rule_for_module(&self, module: &str) -> Option<(&str, &ModuleRule)> {
+        self.module
+            .iter()
+            .filter(|(key, _)| {
+                module == key.as_str()
+                    || module.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with("::"))
+            })
+            .max_by_key(|(key, _)| key.len())
+            .map(|(key, rule)| (key.as_str(), rule))
+    }
+
+    /// Resolve the effective strategy for a type in a module. A type rule
+    /// wins over the module's; a module no key covers is skipped (the
+    /// generator refuses to run while any item's module is uncovered).
     pub fn strategy_for(&self, module: &str, ty: &str) -> Strategy {
         if let Some(rule) = self.types.get(ty)
             && let Some(s) = rule.strategy
         {
             return s;
         }
-        self.module.get(module).map(|m| m.strategy).unwrap_or(Strategy::Skip)
+        self.rule_for_module(module).map(|(_, m)| m.strategy).unwrap_or(Strategy::Skip)
     }
 
     /// The reason a type or its module is not being generated.
@@ -123,12 +141,36 @@ impl Policy {
         self.types
             .get(ty)
             .and_then(|r| r.reason.clone())
-            .or_else(|| self.module.get(module).and_then(|m| m.reason.clone()))
+            .or_else(|| self.rule_for_module(module).and_then(|(_, m)| m.reason.clone()))
             .unwrap_or_else(|| "module not listed in policy".into())
     }
 
     /// Per-type override record, if one exists.
     pub fn rule(&self, ty: &str) -> Option<&TypeRule> {
         self.types.get(ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A nested key overrides its ancestor for its own subtree only.
+    #[test]
+    fn the_longest_covering_key_wins() {
+        let policy: Policy = toml::from_str(
+            "[options]\nkrate = \"blam_tags\"\npython_module = \"blam_tags\"\n\
+             [module.tag_files]\nstrategy = \"skip\"\nreason = \"internals\"\n\
+             [module.\"tag_files::tag_fields\"]\nstrategy = \"auto\"\n",
+        )
+        .expect("a valid policy");
+        assert_eq!(policy.strategy_for("tag_files::tag_fields", "X"), Strategy::Auto);
+        assert_eq!(policy.strategy_for("tag_files::tag_fields::inner", "X"), Strategy::Auto);
+        assert_eq!(policy.strategy_for("tag_files::tag_groups", "X"), Strategy::Skip);
+        assert_eq!(policy.reason_for("tag_files::tag_groups", "X"), "internals");
+        assert_eq!(policy.strategy_for("tag_files", "X"), Strategy::Skip);
+        // A key covers by whole segments: `tag_files` is no ancestor of `tag_files_x`.
+        assert!(policy.rule_for_module("tag_files_x").is_none());
+        assert_eq!(policy.rule_for_module("tag_files::tag_fields::inner").map(|(key, _)| key), Some("tag_files::tag_fields"));
     }
 }

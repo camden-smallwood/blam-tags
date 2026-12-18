@@ -498,8 +498,9 @@ Value classes support `==`, `repr()`, and `copy.copy()`. Fixed-size matrix
 constructors validate arity and raise `ValueError` on the wrong shape.
 
 The full list of classes and their methods/attributes is in
-[`blam_tags.pyi`](blam_tags.pyi), which your editor and type checker read
-directly.
+[`python/blam_tags/__init__.pyi`](python/blam_tags/__init__.pyi), with the
+submodules' functions (`blam_tags.math.real_math`, `blam_tags.animation`, …)
+beside it, which your editor and type checker read directly.
 
 ---
 
@@ -546,7 +547,13 @@ Each has an `add_*` / `remove_*` counterpart on `TagFile`
 bt.Game.of(tag)          # -> bt.Game.Halo1 / Halo2 / Halo3
 game.jms_version()       # int
 game.ass_version()       # int or None
-game.jma_version()       # int
+```
+
+The JMA animation text format's version is the animation module's, since it
+belongs to the format rather than to the game:
+
+```python
+bt.animation.jma_version(bt.Game.Halo2)   # 16394
 ```
 
 `GameId` is a *different axis* — which game a tag set is for. H3, ODST,

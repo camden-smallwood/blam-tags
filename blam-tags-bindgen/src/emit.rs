@@ -1,7 +1,7 @@
 //! Type mapping and PyO3 wrapper emission.
 
 use crate::policy::{Policy, Strategy};
-use crate::rdoc::{self, impl_members, impl_trait_name, Crate};
+use crate::rdoc::{self, impl_members, impl_trait_name, item_cfg_features, Crate};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -35,6 +35,9 @@ pub struct Target {
     /// so if `manual/` fails to define it the build breaks loudly rather than
     /// the type silently disappearing from the API.
     pub is_manual: bool,
+    /// The `cfg` predicate the type is compiled under (`feature = "iostore"`),
+    /// or `None` when it always is.
+    pub cfg: Option<String>,
 }
 
 /// Each dunder method's Python name, its Rust trait and the operand pairs
@@ -398,6 +401,35 @@ const OPS: &[(&str, &str, &str)] = &[
     ("Neg", "__neg__", "-"),
 ];
 
+/// What [`Emitter::emit_functions`] produces.
+#[derive(Default)]
+struct EmittedFunctions {
+    /// The wrappers' Rust source.
+    rs: String,
+    /// The stubs, by Python module (`""` for the top).
+    pyi: BTreeMap<String, String>,
+    /// Each function emitted, in emission order.
+    list: Vec<EmittedFunction>,
+    /// Each function emitted, as (Python path, Rust path), for COVERAGE.md.
+    located: Vec<(String, String)>,
+    /// Each function skipped, with its reason.
+    skips: Vec<(String, String)>,
+}
+
+/// Everything one run generates.
+#[derive(Debug)]
+pub struct Output {
+    /// `src/generated.rs`.
+    pub rs: String,
+    /// The extension's own stubs, `python/blam_tags/__init__.pyi`.
+    pub pyi: String,
+    /// `COVERAGE.md`.
+    pub coverage: String,
+    /// Each submodule's stubs, by file path under the package
+    /// (`math/__init__.pyi`, `math/real_math.pyi`).
+    pub stubs: BTreeMap<String, String>,
+}
+
 /// The emitter: owns the target registry and produces all three outputs.
 pub struct Emitter<'a> {
     krate: &'a Crate,
@@ -416,17 +448,46 @@ pub struct Emitter<'a> {
     /// field out of `&self` has to copy or clone it; a type that is neither
     /// cannot be exposed as a property at all.
     wrapper_flags: HashMap<String, (bool, bool)>,
+    /// `(crate, feature)` → the blam-tags-py feature that turns it on; see
+    /// [`FeatureMap`].
+    features: FeatureMap,
+    /// Item id → the public module paths it can be named from; see
+    /// [`Crate::public_locations`].
+    locations: HashMap<String, Vec<String>>,
+}
+
+/// The engine features an item can sit behind (`(crate, feature)`, the crate
+/// as rustdoc names it), each mapped to the blam-tags-py feature that enables
+/// it, so the generated code can be gated on the wheel's own feature.
+pub type FeatureMap = HashMap<(String, String), String>;
+
+/// One emitted free function: where it is registered, and under what.
+struct EmittedFunction {
+    /// The Python module it goes in, as a `::` path under the extension
+    /// (`math::real_math`); empty for the top of `blam_tags`.
+    module: String,
+    /// The Rust name of its generated wrapper.
+    ident: String,
+    /// Its `cfg` predicate, if it is gated.
+    cfg: Option<String>,
 }
 
 impl<'a> Emitter<'a> {
-    /// Build a registry of every type the policy selects for generation.
+    /// [`Self::with_features`] with no feature map (tests only).
+    #[cfg(test)]
+    pub fn new(krate: &'a Crate, policy: &'a Policy) -> Result<Self, String> {
+        Self::with_features(krate, policy, FeatureMap::new())
+    }
+
+    /// Build a registry of every type the policy selects for generation;
+    /// `features` is the map that gates feature-dependent items.
     ///
     /// The registry and the policy's `[types.X]` rules are keyed by the bare
     /// type name, so two types of one name would collide: the later one would
     /// replace the earlier in the registry, and one rule would apply to both.
     /// Either is refused here, naming both types, rather than resolved by
     /// iteration order.
-    pub fn new(krate: &'a Crate, policy: &'a Policy) -> Result<Self, String> {
+    pub fn with_features(krate: &'a Crate, policy: &'a Policy, features: FeatureMap) -> Result<Self, String> {
         let mut registry: HashMap<String, Target> = HashMap::new();
         let mut aliases = HashMap::new();
         let mut skipped = Vec::new();
@@ -439,7 +500,7 @@ impl<'a> Emitter<'a> {
             if !Crate::is_public(item) {
                 continue;
             }
-            let module = krate.top_module(id).unwrap_or("?").to_string();
+            let module = krate.module_path(id).unwrap_or_else(|| "?".to_owned());
             if policy.rule(name).is_some() {
                 let here = qualified_path(krate, &policy.options.krate, id);
                 if let Some(first) = ruled.insert(name, here.clone())
@@ -468,6 +529,21 @@ impl<'a> Emitter<'a> {
 
             let rust_path = qualified_path(krate, &policy.options.krate, id);
 
+            // A type behind a crate feature is compiled under the wheel's
+            // matching feature; one whose fields differ by feature has no
+            // single constructor to generate.
+            let cfg = match cfg_predicate(krate, &features, id) {
+                Ok(cfg) => cfg,
+                Err(why) => {
+                    skipped.push((format!("{module}::{name}"), why));
+                    continue;
+                }
+            };
+            if has_gated_fields(krate, item) {
+                skipped.push((format!("{module}::{name}"), "a field sits behind a `cfg`, so the type has no single form to generate".into()));
+                continue;
+            }
+
             let docs = Crate::docs(item).unwrap_or("").to_string();
             let rule = policy.rule(name);
             let is_manual = policy.strategy_for(&module, name) == Strategy::Manual;
@@ -481,6 +557,14 @@ impl<'a> Emitter<'a> {
                 skipped.push((
                     format!("{module}::{name}"),
                     "data-carrying enum — needs an explicit policy decision".into(),
+                ));
+                continue;
+            }
+
+            if type_borrows(item) && !is_manual {
+                skipped.push((
+                    format!("{module}::{name}"),
+                    "borrows (takes a lifetime parameter), and a Python class must own its value".into(),
                 ));
                 continue;
             }
@@ -515,6 +599,7 @@ impl<'a> Emitter<'a> {
                         docs,
                         is_enum,
                         is_manual,
+                        cfg,
                     },
                 );
             } else {
@@ -555,6 +640,7 @@ impl<'a> Emitter<'a> {
                             docs: docs.clone(),
                             is_enum,
                             is_manual,
+                            cfg: cfg.clone(),
                         },
                     );
                 }
@@ -570,7 +656,7 @@ impl<'a> Emitter<'a> {
             if !Crate::is_public(item) {
                 continue;
             }
-            let module = krate.top_module(id).unwrap_or("?").to_string();
+            let module = krate.module_path(id).unwrap_or_else(|| "?".to_owned());
             if policy.strategy_for(&module, name) != Strategy::Auto {
                 skipped.push((
                     format!("{module}::{name}()"),
@@ -595,6 +681,8 @@ impl<'a> Emitter<'a> {
             aliases,
             skipped,
             wrapper_flags,
+            features,
+            locations: krate.public_locations(),
         })
     }
 
@@ -662,6 +750,18 @@ impl<'a> Emitter<'a> {
     /// tuple holding one) has no owned form here, so the member is reported
     /// as skipped rather than emitted as code that does not compile.
     fn returnable(&self, mapped: Mapped) -> Result<(Mapped, bool), String> {
+        // A hand-written wrapper keeps state of its own beside the value
+        // (`TagFile`'s edit log), so the generated code cannot build one.
+        if let Some(manual) = mapped
+            .wrappers()
+            .into_iter()
+            .find(|w| self.registry.values().any(|t| t.is_manual && t.wrapper == *w))
+        {
+            return Err(format!(
+                "returns the hand-written `{}`, which generated code cannot construct",
+                manual.trim_start_matches("Py")
+            ));
+        }
         if let Mapped::Ref(inner) = &mapped {
             match &**inner {
                 Mapped::Prim(_) => return Ok(((**inner).clone(), true)),
@@ -846,7 +946,9 @@ impl<'a> Emitter<'a> {
     }
 
     /// Generate the wrapper source, the stubs, and the coverage report.
-    pub fn run(&mut self) -> (String, String, String) {
+    ///
+    /// Fails if two free functions would take one Python name in one module.
+    pub fn run(&mut self) -> Result<Output, String> {
         let impls = self.krate.impls_by_type();
         let mut targets: Vec<&Target> = self.registry.values().collect();
         targets.sort_by(|a, b| a.py_name.cmp(&b.py_name));
@@ -857,21 +959,48 @@ impl<'a> Emitter<'a> {
         let mut exceptions = BTreeSet::new();
 
         header(&mut rs, &mut pyi, &self.policy.options.python_module);
+        // Emitted ahead of the classes so the stub can import the submodules
+        // at its top; the source still lists the classes first.
+        let functions = self.emit_functions(&mut exceptions)?;
+        let tree = ModuleTree::new(functions.list.iter().map(|f| f.module.clone()));
+        let top_children = tree.children("");
+        if !top_children.is_empty() {
+            for child in &top_children {
+                let _ = writeln!(pyi, "from . import {child} as {child}");
+            }
+            let _ = writeln!(pyi);
+        }
 
         for target in &targets {
             if target.is_manual {
                 continue;
             }
             let (code, stub, skips) = self.emit_type(target, &impls, &mut exceptions);
-            rs.push_str(&code);
+            match &target.cfg {
+                Some(cfg) => rs.push_str(&gated_module(cfg, &target.wrapper.to_lowercase(), &code)),
+                None => rs.push_str(&code),
+            }
             pyi.push_str(&stub);
             unmapped.extend(skips);
         }
 
-        let (fn_rs, fn_pyi, fn_names, fn_skips) = self.emit_functions(&mut exceptions);
-        rs.push_str(&fn_rs);
-        pyi.push_str(&fn_pyi);
-        unmapped.extend(fn_skips);
+        rs.push_str(&functions.rs);
+        unmapped.extend(functions.skips);
+
+        // The submodules' stubs.
+        let class_names: Vec<&str> = targets.iter().flat_map(|t| std::iter::once(t.py_name.as_str()).chain(t.aliases.iter().map(String::as_str))).collect();
+        let mut stubs = BTreeMap::new();
+        for module in tree.modules() {
+            let stub = submodule_stub(
+                &self.policy.options.python_module,
+                module,
+                &tree.children(module),
+                functions.pyi.get(module).map(String::as_str).unwrap_or(""),
+                &class_names,
+            );
+            stubs.insert(tree.stub_file(module), stub);
+        }
+        pyi.push_str(functions.pyi.get("").map(String::as_str).unwrap_or(""));
 
         // Every hand-written wrapper the policy promises must exist, whether
         // or not a generated signature happens to name it.
@@ -887,7 +1016,8 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(rs);
 
         // Module registration.
-        let _ = writeln!(rs, "/// Register every generated class on the extension module.");
+        let _ = writeln!(rs, "/// Register every generated class on the extension module, and every");
+        let _ = writeln!(rs, "/// generated function on the module (or submodule) its Rust path names.");
         let _ = writeln!(
             rs,
             "pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {{"
@@ -896,13 +1026,16 @@ impl<'a> Emitter<'a> {
             if target.is_manual {
                 continue;
             }
+            if let Some(cfg) = &target.cfg {
+                let _ = writeln!(rs, "    #[cfg({cfg})]");
+            }
             let _ = writeln!(rs, "    m.add_class::<{}>()?;", target.wrapper);
         }
-        for name in &fn_names {
-            let _ = writeln!(
-                rs,
-                "    m.add_function(pyo3::wrap_pyfunction!({name}, m)?)?;"
-            );
+        for f in functions.list.iter().filter(|f| f.module.is_empty()) {
+            if let Some(cfg) = &f.cfg {
+                let _ = writeln!(rs, "    #[cfg({cfg})]");
+            }
+            let _ = writeln!(rs, "    m.add_function(pyo3::wrap_pyfunction!({}, m)?)?;", f.ident);
         }
         for target in &targets {
             for alias in &target.aliases {
@@ -913,6 +1046,9 @@ impl<'a> Emitter<'a> {
                 );
             }
         }
+        for child in &top_children {
+            register_submodule(&mut rs, &self.policy.options.python_module, &tree, &functions.list, child, 1, None);
+        }
         let _ = writeln!(rs, "    Ok(())\n}}");
 
         for target in &targets {
@@ -922,6 +1058,10 @@ impl<'a> Emitter<'a> {
         }
 
         let mut coverage = self.coverage(&targets, &unmapped);
+        let _ = writeln!(coverage, "\n## Generated functions ({})\n", functions.located.len());
+        for (python, rust) in &functions.located {
+            let _ = writeln!(coverage, "- `{python}` ← `{rust}`");
+        }
         let _ = writeln!(
             coverage,
             "\n## Exceptions required from `src/errors.rs` ({})\n",
@@ -930,7 +1070,22 @@ impl<'a> Emitter<'a> {
         for exc in &exceptions {
             let _ = writeln!(coverage, "- `{exc}`");
         }
-        (rs, pyi, coverage)
+        Ok(Output { rs, pyi, coverage, stubs })
+    }
+
+    /// The Python module a free function goes in: the one that mirrors its
+    /// shortest public Rust path (`math::real_math` for
+    /// `blam_tags::math::real_math::dot`), or the top of the extension for
+    /// one re-exported at a crate root (`blam_tags::parse_group_tag`). Ties
+    /// go to the first path in order. An item with no public path (it is
+    /// public, but only in a private module) keeps its defining module.
+    fn python_module(&self, id: &str, defining: &str) -> String {
+        let depth = |path: &String| if path.is_empty() { 0 } else { path.split("::").count() };
+        self.locations
+            .get(id)
+            .and_then(|paths| paths.iter().min_by(|a, b| depth(a).cmp(&depth(b)).then_with(|| a.cmp(b))))
+            .cloned()
+            .unwrap_or_else(|| defining.to_owned())
     }
 
     /// Emit the crate's module-level free functions as `#[pyfunction]`s.
@@ -939,14 +1094,19 @@ impl<'a> Emitter<'a> {
     /// collected separately from methods. `Self` cannot appear in one, so
     /// type resolution runs against a placeholder target. The generated
     /// exception classes the emitted functions raise are added to `exceptions`.
+    ///
+    /// Each goes in the Python module [`Emitter::python_module`] picks, and
+    /// its Rust wrapper is named for that module (`math_real_math_dot`) so
+    /// that functions of one name in two modules (Halo 2's and Halo 3's
+    /// `periodic_function_evaluate`) both bind. Two of one name in the same
+    /// Python module are refused, naming both.
     fn emit_functions(
         &self,
         exceptions: &mut BTreeSet<String>,
-    ) -> (String, String, Vec<String>, Vec<(String, String)>) {
-        let mut rs = String::new();
-        let mut pyi = String::new();
-        let mut names = Vec::new();
-        let mut skips = Vec::new();
+    ) -> Result<EmittedFunctions, String> {
+        let mut out = EmittedFunctions::default();
+        let mut emitted: HashMap<(String, String), String> = HashMap::new();
+        let mut idents: HashMap<String, String> = HashMap::new();
 
         let mut ids: Vec<&String> = self.krate.ids_of_kind("function").collect();
         ids.sort();
@@ -957,22 +1117,53 @@ impl<'a> Emitter<'a> {
             if !Crate::is_public(item) {
                 continue;
             }
-            let module = self.krate.top_module(id).unwrap_or("?");
-            if self.policy.strategy_for(module, name) != Strategy::Auto {
+            let module = self.krate.module_path(id).unwrap_or_else(|| "?".to_owned());
+            if self.policy.strategy_for(&module, name) != Strategy::Auto {
                 continue;
             }
             let rust_path = self.qualified_path(id);
-            match self.emit_function(item, name, &rust_path) {
+            let cfg = match cfg_predicate(self.krate, &self.features, id) {
+                Ok(cfg) => cfg,
+                Err(why) => {
+                    out.skips.push((format!("{module}::{name}"), why));
+                    continue;
+                }
+            };
+            let python_module = self.python_module(id, &module);
+            let py_name = sanitize_py_ident(name);
+            let ident = if python_module.is_empty() {
+                py_name.clone()
+            } else {
+                format!("{}_{py_name}", python_module.replace("::", "_"))
+            };
+            match self.emit_function(item, name, &ident, &rust_path) {
                 Ok((code, stub, exception)) => {
-                    rs.push_str(&code);
-                    pyi.push_str(&stub);
-                    names.push(sanitize_py_ident(name));
+                    if let Some(first) = emitted.insert((python_module.clone(), py_name.clone()), rust_path.clone()) {
+                        let place = if python_module.is_empty() { "the top of the Python module".to_owned() } else { format!("the Python module `{}.{}`", self.policy.options.python_module, python_module.replace("::", ".")) };
+                        return Err(bare_name_collision(&format!("{place}'s function namespace"), &first, &rust_path));
+                    }
+                    if let Some(first) = idents.insert(ident.clone(), rust_path.clone()) {
+                        return Err(format!("`{first}` and `{rust_path}` would both be generated as `fn {ident}`"));
+                    }
+                    if let Some(cfg) = &cfg {
+                        let _ = writeln!(out.rs, "#[cfg({cfg})]");
+                    }
+                    out.rs.push_str(&code);
+                    out.pyi.entry(python_module.clone()).or_default().push_str(&stub);
+                    let python = if python_module.is_empty() {
+                        format!("{}.{py_name}", self.policy.options.python_module)
+                    } else {
+                        format!("{}.{}.{py_name}", self.policy.options.python_module, python_module.replace("::", "."))
+                    };
+                    out.located.push((python, rust_path));
+                    out.list.push(EmittedFunction { module: python_module, ident, cfg });
                     exceptions.extend(exception);
                 }
-                Err(why) => skips.push((format!("{module}::{name}"), why)),
+                Err(why) => out.skips.push((format!("{module}::{name}"), why)),
             }
         }
-        (rs, pyi, names, skips)
+        out.located.sort();
+        Ok(out)
     }
 
     /// The crate-qualified Rust path of a nameable item.
@@ -998,12 +1189,24 @@ impl<'a> Emitter<'a> {
         // A fixed-size-array parameter makes the whole call fallible: the
         // length check happens at the boundary, not in `blam-tags`.
         let mut args_fallible = false;
-        for input in inputs {
+        for (position, input) in inputs.enumerate() {
             let raw_name = input[0].as_str().ok_or("unnamed arg")?;
-            // A Rust param name may be a Python keyword (e.g. `from`), which is a
-            // valid Rust identifier but breaks the `.pyi` and makes pyo3 expose an
-            // uncallable kwarg. Rename it consistently on the Python-facing side.
-            let aname = sanitize_py_ident(raw_name);
+            // A parameter written as a pattern (`[x, y, z]: [f32; 3]`, or
+            // `_`) has no name to bind in the wrapper; it gets a positional one.
+            let aname = if is_plain_ident(raw_name) {
+                // A Rust param name may be a Python keyword (e.g. `from`), which is a
+                // valid Rust identifier but breaks the `.pyi` and makes pyo3 expose an
+                // uncallable kwarg. Rename it consistently on the Python-facing side.
+                sanitize_py_ident(raw_name)
+            } else {
+                format!("arg{position}")
+            };
+            // The wrapper hands the callee a borrow of a value converted from
+            // Python for this call, so a change through `&mut` would land on
+            // a copy Python never sees (and `&` would not compile).
+            if input[1].get("borrowed_ref").and_then(|r| r.get("is_mutable")).and_then(Value::as_bool) == Some(true) {
+                return Err(format!("parameter `{raw_name}` is `&mut`: the change would land on a copy Python never sees"));
+            }
             let mapped = self
                 .map_type_in(&input[1], target, locals)
                 .ok_or_else(|| format!("parameter `{raw_name}` has no Python mapping"))?;
@@ -1060,6 +1263,7 @@ impl<'a> Emitter<'a> {
         &self,
         item: &Value,
         name: &str,
+        ident: &str,
         rust_path: &str,
     ) -> Result<(String, String, Option<String>), String> {
         let func = &item["inner"]["function"];
@@ -1087,17 +1291,21 @@ impl<'a> Emitter<'a> {
         for line in self.rust_doc(docs).lines() {
             let _ = writeln!(rs, "/// {line}");
         }
-        let _ = writeln!(rs, "#[pyfunction]");
+        if ident == py_name {
+            let _ = writeln!(rs, "#[pyfunction]");
+        } else {
+            let _ = writeln!(rs, "#[pyfunction(name = \"{py_name}\")]");
+        }
         if fallible {
             let _ = writeln!(
                 rs,
-                "pub fn {py_name}({}) -> PyResult<{ret_sig}> {{ Ok({body}) }}\n",
+                "pub fn {ident}({}) -> PyResult<{ret_sig}> {{ Ok({body}) }}\n",
                 args.join(", ")
             );
         } else {
             let _ = writeln!(
                 rs,
-                "pub fn {py_name}({}) -> {ret_sig} {{ {body} }}\n",
+                "pub fn {ident}({}) -> {ret_sig} {{ {body} }}\n",
                 args.join(", ")
             );
         }
@@ -1460,8 +1668,20 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(pyi, "    {cname}: {}", target.py_name);
             }
             for f in impl_members(self.krate, inner, "function") {
+                // A method behind a feature, or in an impl that is, keeps the
+                // gate (a gated type's whole module is gated already).
+                let cfg = match member_cfg(self.krate, &self.features, &target.id, &[imp, f]) {
+                    Ok(cfg) => cfg,
+                    Err(why) => {
+                        skips.push((format!("{}::{}", target.py_name, Crate::name(f).unwrap_or("?")), why));
+                        continue;
+                    }
+                };
                 match self.emit_method(f, target, &expr_path, !ctor_args.is_empty(), &field_names) {
                     Ok((code, stub, exception)) => {
+                        if let Some(cfg) = cfg.filter(|cfg| target.cfg.as_ref() != Some(cfg)) {
+                            let _ = writeln!(rs, "    #[cfg({cfg})]");
+                        }
                         rs.push_str(&code);
                         pyi.push_str(&stub);
                         exceptions.extend(exception);
@@ -2004,6 +2224,15 @@ fn type_is_generic(item: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a type takes a lifetime parameter: it borrows, and a pyclass
+/// must own its value.
+fn type_borrows(item: &Value) -> bool {
+    let kind = Crate::kind(item).unwrap_or("");
+    item["inner"][kind]["generics"]["params"]
+        .as_array()
+        .is_some_and(|params| params.iter().any(|p| p.get("kind").and_then(|k| k.get("lifetime")).is_some()))
+}
+
 /// A struct's public fields as `(name, type, docs)`.
 fn struct_fields(krate: &Crate, item: &Value) -> Vec<(String, Value, String)> {
     let Some(kind) = item["inner"]["struct"]["kind"].as_object() else {
@@ -2132,17 +2361,207 @@ fn call_body(inner_call: String, exception: Option<&str>, clone_out: bool, mappe
     }
 }
 
-/// The crate-qualified Rust path of the item `id`, with the rustdoc crate
-/// name replaced by `krate_name` (the name the bindings import it as).
-/// The error for two types that share the bare name `where_` is keyed by.
-fn bare_name_collision(where_: &str, first: &str, second: &str) -> String {
+/// The `cfg` predicate an item needs in the generated code, from the crate
+/// features it and its modules sit behind; `None` when it needs none.
+fn cfg_predicate(krate: &Crate, features: &FeatureMap, id: &str) -> Result<Option<String>, String> {
+    wheel_predicate(features, &krate.cfg_features(id)?)
+}
+
+/// [`cfg_predicate`] for members of the type `owner` (an impl block, a
+/// method): the owner's own gates and each member's attributes.
+fn member_cfg(krate: &Crate, features: &FeatureMap, owner: &str, members: &[&Value]) -> Result<Option<String>, String> {
+    let mut gates = krate.cfg_features(owner)?;
+    let owner_crate = krate
+        .paths
+        .get(owner)
+        .and_then(|p| p.get("path")?.as_array()?.first()?.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    for member in members {
+        gates.extend(item_cfg_features(member)?.into_iter().map(|f| (owner_crate.clone(), f)));
+    }
+    wheel_predicate(features, &gates)
+}
+
+/// The engine features `gates` names, as a predicate over blam-tags-py's
+/// own features (`feature = "iostore"`, or `all(…)` for several).
+fn wheel_predicate(features: &FeatureMap, gates: &[(String, String)]) -> Result<Option<String>, String> {
+    let mut wheel = BTreeSet::new();
+    for gate in gates {
+        let Some(feature) = features.get(gate) else {
+            return Err(format!(
+                "behind `{}`'s `{}` feature, which no blam-tags-py feature enables",
+                gate.0, gate.1
+            ));
+        };
+        wheel.insert(format!("feature = \"{feature}\""));
+    }
+    Ok(match wheel.len() {
+        0 => None,
+        1 => wheel.into_iter().next(),
+        _ => Some(format!("all({})", wheel.into_iter().collect::<Vec<_>>().join(", "))),
+    })
+}
+
+/// Whether any field of a struct has a `cfg` of its own (or one that cannot
+/// be read).
+fn has_gated_fields(krate: &Crate, item: &Value) -> bool {
+    let kind = &item["inner"]["struct"]["kind"];
+    let fields = kind["plain"]["fields"].as_array().or_else(|| kind["tuple"].as_array());
+    fields.into_iter().flatten().filter_map(rdoc::id_key).filter_map(|id| krate.item(&id)).any(|field| {
+        !matches!(item_cfg_features(field), Ok(gates) if gates.is_empty())
+    })
+}
+
+/// A gated class's code, in a module of its own under the gate, so that
+/// its struct, impls and conversions come and go together.
+fn gated_module(cfg: &str, name: &str, code: &str) -> String {
     format!(
-        "`{first}` and `{second}` share a bare name, and {where_} is keyed by bare name, \
-         so one would silently stand for the other; rename one, or key the \
-         registry and the rules by module path"
+        "#[cfg({cfg})]\nmod gated_{name} {{\nuse super::*;\n\n{code}}}\n#[cfg({cfg})]\npub use gated_{name}::*;\n\n"
     )
 }
 
+/// The Python submodules functions go in, as `::` paths with every
+/// ancestor (`math`, `math::real_math`); the top of the extension is `""`.
+struct ModuleTree {
+    modules: BTreeSet<String>,
+}
+
+impl ModuleTree {
+    fn new(paths: impl Iterator<Item = String>) -> Self {
+        let mut modules = BTreeSet::new();
+        for path in paths.filter(|p| !p.is_empty()) {
+            let segments: Vec<&str> = path.split("::").collect();
+            for depth in 1..=segments.len() {
+                modules.insert(segments[..depth].join("::"));
+            }
+        }
+        Self { modules }
+    }
+
+    fn modules(&self) -> impl Iterator<Item = &String> {
+        self.modules.iter()
+    }
+
+    /// The names of `parent`'s direct submodules, in order.
+    fn children(&self, parent: &str) -> Vec<String> {
+        self.modules
+            .iter()
+            .filter_map(|m| {
+                let rest = if parent.is_empty() { m.as_str() } else { m.strip_prefix(parent)?.strip_prefix("::")? };
+                (!rest.contains("::")).then(|| rest.to_owned())
+            })
+            .collect()
+    }
+
+    /// The stub file for a module, under the stub package: a package's
+    /// `__init__.pyi` when it has submodules, a plain `.pyi` when not.
+    fn stub_file(&self, module: &str) -> String {
+        let path = module.replace("::", "/");
+        if self.children(module).is_empty() { format!("{path}.pyi") } else { format!("{path}/__init__.pyi") }
+    }
+}
+
+/// One submodule's stubs: its functions, the classes they name (imported
+/// from the extension, which keeps every class at its top) and its own
+/// submodules.
+fn submodule_stub(root: &str, module: &str, children: &[String], body: &str, class_names: &[&str]) -> String {
+    let mut out = format!(
+        "# @generated by blam-tags-bindgen. DO NOT EDIT.\n# Python type stubs for `{root}.{}`.\n\n",
+        module.replace("::", ".")
+    );
+    if body.contains("os.PathLike") {
+        out.push_str("import os\n");
+    }
+    let mut used: Vec<&str> = class_names.iter().copied().filter(|name| mentions(body, name)).collect();
+    used.sort_unstable();
+    if !used.is_empty() {
+        let _ = writeln!(out, "from {root} import {}", used.join(", "));
+    }
+    for child in children {
+        let _ = writeln!(out, "from . import {child} as {child}");
+    }
+    if !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(body);
+    out
+}
+
+/// Whether `text` uses the identifier `name` as a whole word.
+fn mentions(text: &str, name: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    text.match_indices(name).any(|(at, _)| {
+        !word(text[..at].chars().next_back()) && !word(text[at + name.len()..].chars().next())
+    })
+}
+
+/// The registration of one Python submodule and its own submodules, at
+/// `depth` (1 for a child of the extension, whose module is `m`). Each is
+/// created under its full dotted name, attached to its parent, and entered
+/// in `sys.modules`, so `import blam_tags.math.real_math` finds it. A
+/// submodule whose every function shares one `cfg` is created only under it.
+fn register_submodule(
+    rs: &mut String,
+    root: &str,
+    tree: &ModuleTree,
+    functions: &[EmittedFunction],
+    path: &str,
+    depth: usize,
+    enclosing: Option<&String>,
+) {
+    let inside = |f: &&EmittedFunction| f.module == path || f.module.starts_with(&format!("{path}::"));
+    let mut gates = functions.iter().filter(inside).map(|f| f.cfg.as_ref());
+    let first = gates.next().flatten();
+    let module_cfg = first.filter(|cfg| gates.all(|other| other == Some(*cfg)));
+    let outer = "    ".repeat(depth);
+    let inner = "    ".repeat(depth + 1);
+    if let Some(cfg) = module_cfg.filter(|cfg| Some(*cfg) != enclosing) {
+        let _ = writeln!(rs, "{outer}#[cfg({cfg})]");
+    }
+    let context = module_cfg.or(enclosing);
+    let dotted = format!("{root}.{}", path.replace("::", "."));
+    let name = path.rsplit("::").next().unwrap_or(path);
+    let parent = if depth == 1 { "m".to_owned() } else { format!("m{}", depth - 1) };
+    let _ = writeln!(rs, "{outer}{{");
+    let _ = writeln!(rs, "{inner}let m{depth} = PyModule::new(m.py(), \"{dotted}\")?;");
+    for f in functions.iter().filter(|f| f.module == path) {
+        if let Some(cfg) = f.cfg.as_ref().filter(|cfg| Some(*cfg) != context) {
+            let _ = writeln!(rs, "{inner}#[cfg({cfg})]");
+        }
+        let _ = writeln!(rs, "{inner}m{depth}.add_function(pyo3::wrap_pyfunction!({}, &m{depth})?)?;", f.ident);
+    }
+    for child in tree.children(path) {
+        register_submodule(rs, root, tree, functions, &format!("{path}::{child}"), depth + 1, context);
+    }
+    let _ = writeln!(rs, "{inner}{parent}.add(\"{name}\", &m{depth})?;");
+    let _ = writeln!(rs, "{inner}m.py().import(\"sys\")?.getattr(\"modules\")?.set_item(\"{dotted}\", &m{depth})?;");
+    let _ = writeln!(rs, "{outer}}}");
+}
+
+/// Whether a rustdoc parameter name is a plain identifier, rather than a
+/// pattern (`[x, y, z]`, `(a, b)`) or the wildcard `_`.
+fn is_plain_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name != "_"
+}
+
+/// The error for two items that share the bare name `where_` is keyed by.
+fn bare_name_collision(where_: &str, first: &str, second: &str) -> String {
+    format!(
+        "`{first}` and `{second}` share a bare name, and {where_} is keyed by bare name, \
+         so one would silently stand for the other; rename one, or settle it in \
+         bindings.toml (skip one's module with a nested `[module.\"a::b\"]` key, \
+         or give a type a `[types.X]` rule)"
+    )
+}
+
+/// The crate-qualified Rust path of the item `id`, with the rustdoc crate
+/// name replaced by `krate_name` (the name the bindings import it as). That
+/// writes a `blam_tags_core::…` item as `blam_tags::…`, which resolves
+/// through the engine's `pub use blam_tags_core::*;`.
 fn qualified_path(krate: &Crate, krate_name: &str, id: &str) -> String {
     krate
         .paths
@@ -2174,7 +2593,9 @@ fn header(rs: &mut String, pyi: &mut String, module: &str) {
     rs.push_str("#![allow(clippy::trivially_copy_pass_by_ref, clippy::needless_pass_by_value)]\n");
     rs.push_str("use pyo3::prelude::*;\n");
     rs.push_str("use pyo3::types::PyAny;\n");
-    rs.push_str("#[allow(unused_imports)]\nuse crate::manual::*;\n\n");
+    // Always used: every hand-written type (`TagFile` and the rest) appears
+    // in some generated signature.
+    rs.push_str("use crate::manual::*;\n\n");
     rs.push_str(
         "/// Convert a Python-supplied list into a fixed-size Rust array,\n\
          /// reporting the arity mismatch as a Python `ValueError` rather than\n\
@@ -2344,7 +2765,7 @@ fn struct_has_stripped_fields(item: &Value) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A crate holding one public fieldless struct per `(id, module, name)`.
@@ -2366,7 +2787,7 @@ mod tests {
                 serde_json::json!({ "path": ["blam_tags", module, name], "kind": "struct", "crate_id": 0 }),
             );
         }
-        Crate { index, paths, root: "0".to_owned() }
+        Crate { index, paths, roots: vec!["0".to_owned()], module_ids: Default::default() }
     }
 
     fn policy(text: &str) -> Policy {
@@ -2448,7 +2869,7 @@ mod tests {
         let function = serde_json::json!({ "name": "f", "inner": { "function": {
             "header": { "is_const": false, "is_unsafe": true, "is_async": false, "abi": "Rust" },
             "sig": { "inputs": [], "output": null }, "generics": { "params": [], "where_predicates": [] } } } });
-        let why = emitter.emit_function(&function, "f", "blam_tags::math::f").expect_err("skipped");
+        let why = emitter.emit_function(&function, "f", "f", "blam_tags::math::f").expect_err("skipped");
         assert!(why.contains("unsafe"), "{why}");
     }
 
@@ -2580,5 +3001,223 @@ mod tests {
         assert_eq!(sanitize_py_ident("from"), "from_");
         assert_eq!(sanitize_py_ident("None"), "None_");
         assert_eq!(sanitize_py_ident("value"), "value");
+    }
+
+    /// A dump of one crate: a root module `0` holding the public module
+    /// `module` (`1`), which holds the public struct `name` (`2`) with one
+    /// inherent impl (`3`). Every dump numbers its ids the same way.
+    pub(crate) fn one_struct_dump(krate: &str, module: &str, name: &str) -> Value {
+        serde_json::json!({
+            "format_version": crate::rdoc::EXPECTED_FORMAT_VERSION,
+            "root": 0,
+            "index": {
+                "0": { "name": krate, "visibility": "public", "inner": { "module": { "items": [1] } } },
+                "1": { "name": module, "visibility": "public", "inner": { "module": { "items": [2] } } },
+                "2": { "name": name, "visibility": "public", "docs": "",
+                       "inner": { "struct": { "kind": "unit", "generics": { "params": [] }, "impls": [3] } } },
+                "3": { "name": null, "visibility": "default",
+                       "inner": { "impl": { "for": { "resolved_path": { "path": name, "id": 2 } }, "items": [] } } },
+            },
+            "paths": {
+                "1": { "path": [krate, module], "kind": "module", "crate_id": 0 },
+                "2": { "path": [krate, module, name], "kind": "struct", "crate_id": 0 },
+            },
+        })
+    }
+
+    /// The engine's and the core's dumps both use id `2`; merged, both
+    /// survive, each knows its own module, and a core item is written
+    /// through the engine's re-export.
+    #[test]
+    fn two_dumps_merge_without_colliding() {
+        let krate = Crate::from_dumps(vec![
+            ("engine".to_owned(), one_struct_dump("blam_tags", "models", "Variant")),
+            ("core".to_owned(), one_struct_dump("blam_tags_core", "math", "Point")),
+        ])
+        .expect("merged");
+        let mut structs: Vec<&String> = krate.ids_of_kind("struct").collect();
+        structs.sort();
+        assert_eq!(structs, ["2", "c1_2"]);
+        assert_eq!(krate.module_path("2").as_deref(), Some("models"));
+        assert_eq!(krate.module_path("c1_2").as_deref(), Some("math"));
+        assert_eq!(krate.public_top_modules(), ["math", "models"]);
+        assert_eq!(qualified_path(&krate, "blam_tags", "c1_2"), "blam_tags::math::Point");
+        // The core struct's impl list and its impl's `for` were prefixed too.
+        assert_eq!(krate.item("c1_2").unwrap()["inner"]["struct"]["impls"][0], "c1_3");
+        let impls = krate.impls_by_type();
+        assert_eq!(impls.get("c1_2").map(Vec::len), Some(1));
+        assert_eq!(impls.get("2").map(Vec::len), Some(1));
+
+        let rules = policy(&format!("{OPTIONS}[module.models]\nstrategy = \"auto\"\n[module.math]\nstrategy = \"auto\"\n"));
+        let rs = Emitter::new(&krate, &rules).expect("emitter").run().expect("emitted").rs;
+        assert!(rs.contains("blam_tags::math::Point") && rs.contains("blam_tags::models::Variant"), "{rs}");
+    }
+
+    /// Nested keys override their ancestor; the type's module path decides.
+    #[test]
+    fn a_nested_module_key_overrides_its_ancestor() {
+        // `synthetic_crate` writes the module as one path segment, which
+        // `module_path` and `qualified_path` join back the same.
+        let krate = synthetic_crate(&[("1", "tag_files::tag_fields", "Field"), ("2", "tag_files::tag_groups", "Group")]);
+        let rules = policy(&format!(
+            "{OPTIONS}[module.tag_files]\nstrategy = \"skip\"\nreason = \"internals\"\n\
+             [module.\"tag_files::tag_fields\"]\nstrategy = \"auto\"\n"
+        ));
+        let Output { rs, coverage, .. } = Emitter::new(&krate, &rules).expect("emitter").run().expect("emitted");
+        assert!(rs.contains("blam_tags::tag_files::tag_fields::Field"), "{rs}");
+        assert!(!rs.contains("Group"), "{rs}");
+        assert!(coverage.contains("`tag_files::tag_groups::Group` — internals"), "{coverage}");
+    }
+
+    /// `use crate::manual::*;` is always used, so it carries no allow; the
+    /// generated file is checked under `-D warnings`.
+    #[test]
+    fn the_header_does_not_allow_unused_imports() {
+        let (mut rs, mut pyi) = (String::new(), String::new());
+        header(&mut rs, &mut pyi, "blam_tags");
+        assert!(rs.contains("use crate::manual::*;"), "{rs}");
+        assert!(!rs.contains("unused_imports"), "{rs}");
+    }
+
+    /// A free function in `blam_tags::math::<module>` named `name`, with id `id`.
+    fn add_function(krate: &mut Crate, id: &str, module: &str, name: &str, attrs: &Value) {
+        krate.index.insert(id.to_owned(), serde_json::json!({
+            "name": name, "visibility": "public", "docs": "", "attrs": attrs,
+            "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": { "params": [] }, "header": {} } },
+        }));
+        let mut path: Vec<&str> = vec!["blam_tags"];
+        path.extend(module.split("::"));
+        path.push(name);
+        krate.paths.insert(id.to_owned(), serde_json::json!({ "path": path, "kind": "function", "crate_id": 0 }));
+    }
+
+    /// Halo 2's and Halo 3's evaluators share a name but not a module: both
+    /// bind, each in the Python submodule its Rust module names.
+    #[test]
+    fn functions_of_one_name_in_two_modules_both_bind() {
+        let mut krate = synthetic_crate(&[]);
+        add_function(&mut krate, "1", "math::periodic_functions", "evaluate", &serde_json::json!([]));
+        add_function(&mut krate, "2", "math::periodic_functions_halo2", "evaluate", &serde_json::json!([]));
+        let rules = policy(&format!("{OPTIONS}[module.math]\nstrategy = \"auto\"\n"));
+        let out = Emitter::new(&krate, &rules).expect("emitter").run().expect("emitted");
+        for module in ["periodic_functions", "periodic_functions_halo2"] {
+            let ident = format!("math_{module}_evaluate");
+            assert!(out.rs.contains(&format!("#[pyfunction(name = \"evaluate\")]\npub fn {ident}()")), "{}", out.rs);
+            assert!(out.rs.contains(&format!("PyModule::new(m.py(), \"blam_tags.math.{module}\")")), "{}", out.rs);
+            assert!(out.rs.contains(&format!("wrap_pyfunction!({ident}, &m2)")), "{}", out.rs);
+            assert!(out.rs.contains(&format!("set_item(\"blam_tags.math.{module}\", &m2)")), "{}", out.rs);
+            assert!(out.stubs[&format!("math/{module}.pyi")].contains("def evaluate() -> None"), "{:?}", out.stubs);
+        }
+        assert!(out.rs.contains("m.add(\"math\", &m1)?;"), "{}", out.rs);
+        assert!(out.stubs["math/__init__.pyi"].contains("from . import periodic_functions as periodic_functions"), "{:?}", out.stubs);
+        assert!(out.pyi.contains("from . import math as math"), "{}", out.pyi);
+        assert!(out.coverage.contains("`blam_tags.math.periodic_functions_halo2.evaluate` ← `blam_tags::math::periodic_functions_halo2::evaluate`"), "{}", out.coverage);
+    }
+
+    /// Two functions that would take one name in one Python module are
+    /// refused, naming both.
+    #[test]
+    fn two_functions_of_one_name_in_one_python_module_are_refused() {
+        let mut krate = synthetic_crate(&[]);
+        add_function(&mut krate, "1", "math::periodic_functions", "evaluate", &serde_json::json!([]));
+        add_function(&mut krate, "2", "math::periodic_functions", "evaluate", &serde_json::json!([]));
+        krate.paths.get_mut("2").unwrap()["path"] = serde_json::json!(["blam_tags_core", "math", "periodic_functions", "evaluate"]);
+        let rules = policy(&format!("{OPTIONS}[module.math]\nstrategy = \"auto\"\n"));
+        let error = Emitter::new(&krate, &rules).expect("emitter").run().expect_err("a collision");
+        assert!(error.contains("`blam_tags.math.periodic_functions`"), "{error}");
+    }
+
+    /// A function re-exported at a crate root goes at the top of the
+    /// extension; one that is only in its module goes in that submodule.
+    #[test]
+    fn a_function_goes_where_its_shortest_public_path_is() {
+        let dump = serde_json::json!({
+            "format_version": crate::rdoc::EXPECTED_FORMAT_VERSION,
+            "root": 0,
+            "index": {
+                "0": { "name": "blam_tags", "visibility": "public", "inner": { "module": { "items": [1, 4] } } },
+                "1": { "name": "tags", "visibility": "public", "inner": { "module": { "items": [2, 3] } } },
+                "2": { "name": "format", "visibility": "public", "docs": "", "attrs": [],
+                       "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": { "params": [] }, "header": {} } } },
+                "3": { "name": "parse", "visibility": "public", "docs": "", "attrs": [],
+                       "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": { "params": [] }, "header": {} } } },
+                "4": { "name": null, "visibility": "public",
+                       "inner": { "use": { "source": "tags::format", "name": "format", "id": 2, "is_glob": false } } },
+            },
+            "paths": {
+                "1": { "path": ["blam_tags", "tags"], "kind": "module", "crate_id": 0 },
+                "2": { "path": ["blam_tags", "tags", "format"], "kind": "function", "crate_id": 0 },
+                "3": { "path": ["blam_tags", "tags", "parse"], "kind": "function", "crate_id": 0 },
+            },
+        });
+        let krate = Crate::from_dumps(vec![("engine".to_owned(), dump)]).expect("indexed");
+        let rules = policy(&format!("{OPTIONS}[module.tags]\nstrategy = \"auto\"\n"));
+        let out = Emitter::new(&krate, &rules).expect("emitter").run().expect("emitted");
+        assert!(out.rs.contains("#[pyfunction]\npub fn format()"), "{}", out.rs);
+        assert!(out.rs.contains("m.add_function(pyo3::wrap_pyfunction!(format, m)?)?;"), "{}", out.rs);
+        assert!(out.rs.contains("#[pyfunction(name = \"parse\")]\npub fn tags_parse()"), "{}", out.rs);
+        assert_eq!(out.stubs.keys().collect::<Vec<_>>(), ["tags.pyi"]);
+    }
+
+    /// A function or class behind an engine feature is compiled under the
+    /// wheel feature that turns it on: a gated class in a module of its own,
+    /// its registration and its submodule under the same `cfg`. A feature no
+    /// wheel feature enables skips the item with its reason.
+    #[test]
+    fn feature_gated_items_carry_the_wheels_cfg() {
+        let gate = |feature: &str| serde_json::json!([{ "other": format!(
+            "#[attr = CfgTrace([NameValue {{ name: \"feature\", value: Some(\"{feature}\"), span: src/lib.rs:1:1: 1:2 (#0) }}])]"
+        ) }]);
+        let mut krate = synthetic_crate(&[("1", "store", "Container")]);
+        krate.index.get_mut("1").unwrap()["attrs"] = gate("iostore");
+        add_function(&mut krate, "2", "store::scan", "count", &gate("iostore"));
+        add_function(&mut krate, "3", "store::scan", "other", &gate("halo5"));
+        let rules = policy(&format!("{OPTIONS}[module.store]\nstrategy = \"auto\"\n"));
+        let features = FeatureMap::from([(("blam_tags".to_owned(), "iostore".to_owned()), "iostore".to_owned())]);
+        let out = Emitter::with_features(&krate, &rules, features).expect("emitter").run().expect("emitted");
+        assert!(out.rs.contains("#[cfg(feature = \"iostore\")]\nmod gated_pycontainer {\nuse super::*;"), "{}", out.rs);
+        assert!(out.rs.contains("#[cfg(feature = \"iostore\")]\npub use gated_pycontainer::*;"), "{}", out.rs);
+        assert!(out.rs.contains("    #[cfg(feature = \"iostore\")]\n    m.add_class::<PyContainer>()?;"), "{}", out.rs);
+        assert!(out.rs.contains("#[cfg(feature = \"iostore\")]\n#[pyfunction(name = \"count\")]"), "{}", out.rs);
+        // The submodule holds only gated functions, so it is gated whole.
+        assert!(out.rs.contains("    #[cfg(feature = \"iostore\")]\n    {\n        let m1 = PyModule::new(m.py(), \"blam_tags.store\")?;"), "{}", out.rs);
+        assert!(out.coverage.contains("`store::scan::other` — behind `blam_tags`'s `halo5` feature, which no blam-tags-py feature enables"), "{}", out.coverage);
+    }
+
+    /// Only plain `feature = "…"` cfgs can be repeated in generated code.
+    #[test]
+    fn cfg_attributes_parse() {
+        let attr = |text: &str| serde_json::json!({ "attrs": [{ "other": text }] });
+        assert_eq!(
+            item_cfg_features(&attr("#[attr = CfgTrace([NameValue { name: \"feature\", value: Some(\"audio\"), span: a.rs:1:1: 1:2 (#0) }])]")),
+            Ok(vec!["audio".to_owned()])
+        );
+        assert!(item_cfg_features(&attr("#[attr = CfgTrace([Any([NameValue { name: \"feature\", value: Some(\"a\"), span: x }, NameValue { name: \"test\", value: None, span: y }], z)])]")).is_err());
+        assert!(item_cfg_features(&attr("#[attr = CfgTrace([NameValue { name: \"target_os\", value: Some(\"macos\"), span: a }])]")).is_err());
+        assert_eq!(item_cfg_features(&attr("#[must_use]")), Ok(vec![]));
+    }
+
+    /// A pattern parameter gets a positional name, and a `&mut` parameter
+    /// skips the function with its reason.
+    #[test]
+    fn pattern_and_mut_parameters() {
+        assert!(is_plain_ident("value") && is_plain_ident("_unused"));
+        assert!(!is_plain_ident("[x, y, z]") && !is_plain_ident("_") && !is_plain_ident("(a, b)"));
+
+        let krate = synthetic_crate(&[]);
+        let rules = policy(OPTIONS);
+        let emitter = Emitter::new(&krate, &rules).expect("emitter");
+        let f32x3 = serde_json::json!({ "array": { "type": { "primitive": "f32" }, "len": "3" } });
+        let pattern = [serde_json::json!(["[x, y, z]", f32x3])];
+        let lowered = emitter
+            .lower_signature(pattern.iter(), &Value::Null, &Target::default(), &BTreeMap::new())
+            .expect("lowered");
+        assert_eq!(lowered.args, ["arg0: Vec<f32>"]);
+        let out = [serde_json::json!(["out", { "borrowed_ref": { "is_mutable": true, "type": f32x3 } }])];
+        let why = emitter
+            .lower_signature(out.iter(), &Value::Null, &Target::default(), &BTreeMap::new())
+            .err()
+            .expect("skipped");
+        assert!(why.contains("`out` is `&mut`"), "{why}");
     }
 }

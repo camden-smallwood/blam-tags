@@ -18,6 +18,76 @@ fn __seq_to_array<T, const N: usize>(v: Vec<T>) -> PyResult<[T; N]> {
     })
 }
 
+/// An axis-aligned box.
+#[pyclass(name = "Aabb", module = "blam_tags", from_py_object, eq)]
+#[derive(Clone, Copy, PartialEq)]
+pub struct PyAabb(pub blam_tags::math::real_math::Aabb);
+
+#[pymethods]
+impl PyAabb {
+    #[getter(min)]
+    fn get_min(&self) -> Vec<f32> { self.0.min.to_vec() }
+    #[setter(min)]
+    fn set_min(&mut self, value: Vec<f32>) -> PyResult<()> { self.0.min = __seq_to_array::<_, 3>(value)?; Ok(()) }
+    #[getter(max)]
+    fn get_max(&self) -> Vec<f32> { self.0.max.to_vec() }
+    #[setter(max)]
+    fn set_max(&mut self, value: Vec<f32>) -> PyResult<()> { self.0.max = __seq_to_array::<_, 3>(value)?; Ok(()) }
+    #[new]
+    fn new(min: Vec<f32>, max: Vec<f32>) -> PyResult<Self> { Ok(Self(blam_tags::math::real_math::Aabb { min: __seq_to_array::<_, 3>(min)?, max: __seq_to_array::<_, 3>(max)? })) }
+    #[classattr]
+    #[allow(non_snake_case)]
+    fn EMPTY() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::real_math::Aabb::EMPTY))?.into_any())) }
+    /// Whether the box holds no point.
+    fn is_empty(&self) -> bool { self.0.is_empty() }
+    /// The box grown to hold `p`.
+    fn with_point(&self, p: Vec<f32>) -> PyResult<PyAabb> { Ok(PyAabb(self.0.with_point(__seq_to_array::<_, 3>(p)?))) }
+    /// The box around both.
+    fn union(&self, other: PyAabb) -> PyAabb { PyAabb(self.0.union(other.0)) }
+    fn center(&self) -> Vec<f32> { self.0.center().to_vec() }
+    /// Half the diagonal: the radius of the sphere about the centre that
+    /// holds the box.
+    fn radius(&self) -> f32 { self.0.radius() }
+    /// The box around this box's eight corners placed by `m`.
+    fn transformed(&self, m: Vec<f32>) -> PyResult<PyAabb> { Ok(PyAabb(self.0.transformed(&__seq_to_array::<_, 12>(m)?))) }
+    /// The sphere about the centre that holds the box.
+    fn sphere(&self) -> PyBoundingSphere { PyBoundingSphere(self.0.sphere()) }
+    fn __repr__(&self) -> String { format!("{:?}", self.0) }
+    fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<f32> = self.0.min.to_vec(); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<f32> = self.0.max.to_vec(); v }, py)?]) }
+}
+
+#[cfg(feature = "iostore")]
+mod gated_pyaddedcontainer {
+use super::*;
+
+/// A container `TagSource::mount_additional_container` mounted: its index
+/// in the set and the tags it carries.
+#[pyclass(name = "AddedContainer", module = "blam_tags", from_py_object)]
+#[derive(Clone)]
+pub struct PyAddedContainer(pub blam_tags::tag_file_backends::tag_files_iostore::AddedContainer);
+
+#[pymethods]
+impl PyAddedContainer {
+    #[getter(container)]
+    fn get_container(&self) -> usize { self.0.container }
+    #[setter(container)]
+    fn set_container(&mut self, value: usize) { self.0.container = value; }
+    #[getter(tags)]
+    fn get_tags(&self) -> Vec<PyContainerTag> { self.0.tags.clone().into_iter().map(|v| PyContainerTag(v)).collect() }
+    #[setter(tags)]
+    fn set_tags(&mut self, value: Vec<PyContainerTag>) { self.0.tags = value.into_iter().map(|v| v.0).collect::<Vec<_>>(); }
+    #[new]
+    fn new(container: usize, tags: Vec<PyContainerTag>) -> Self { Self(blam_tags::tag_file_backends::tag_files_iostore::AddedContainer { container: container, tags: tags.into_iter().map(|v| v.0).collect::<Vec<_>>() }) }
+    fn __repr__(&self) -> String { "<AddedContainer object>".to_string() }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: usize = self.0.container; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<PyContainerTag> = self.0.tags.clone().into_iter().map(|v| PyContainerTag(v)).collect(); v }, py)?]) }
+}
+
+}
+#[cfg(feature = "iostore")]
+pub use gated_pyaddedcontainer::*;
+
 /// Parsed form of a `ti][` api-interop chunk payload.
 /// 
 /// The 12-byte shape matches BCS's `s_tag_interop { descriptor,
@@ -94,6 +164,176 @@ impl PyArgbColor {
     fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
     fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.0; v }, py)?]) }
 }
+
+/// A bounding sphere.
+#[pyclass(name = "BoundingSphere", module = "blam_tags", from_py_object, eq)]
+#[derive(Clone, Copy, PartialEq)]
+pub struct PyBoundingSphere(pub blam_tags::math::real_math::BoundingSphere);
+
+#[pymethods]
+impl PyBoundingSphere {
+    #[getter(center)]
+    fn get_center(&self) -> Vec<f32> { self.0.center.to_vec() }
+    #[setter(center)]
+    fn set_center(&mut self, value: Vec<f32>) -> PyResult<()> { self.0.center = __seq_to_array::<_, 3>(value)?; Ok(()) }
+    #[getter(radius)]
+    fn get_radius(&self) -> f32 { self.0.radius }
+    #[setter(radius)]
+    fn set_radius(&mut self, value: f32) { self.0.radius = value; }
+    #[new]
+    fn new(center: Vec<f32>, radius: f32) -> PyResult<Self> { Ok(Self(blam_tags::math::real_math::BoundingSphere { center: __seq_to_array::<_, 3>(center)?, radius: radius })) }
+    /// The sphere placed by `m`: its centre moved, its radius grown by `m`'s
+    /// longest axis.
+    fn transformed(&self, m: Vec<f32>) -> PyResult<PyBoundingSphere> { Ok(PyBoundingSphere(self.0.transformed(&__seq_to_array::<_, 12>(m)?))) }
+    fn __repr__(&self) -> String { format!("{:?}", self.0) }
+    fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<f32> = self.0.center.to_vec(); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: f32 = self.0.radius; v }, py)?]) }
+}
+
+#[cfg(feature = "iostore")]
+mod gated_pycontainercontents {
+use super::*;
+
+/// One container's tags and cooked packages.
+#[pyclass(name = "ContainerContents", module = "blam_tags", from_py_object)]
+#[derive(Clone)]
+pub struct PyContainerContents(pub blam_tags::tag_file_backends::tag_files_iostore::ContainerContents);
+
+#[pymethods]
+impl PyContainerContents {
+    /// Each cooked package's name and its path in the container.
+    #[getter(packages)]
+    fn get_packages(&self) -> Vec<(String, String)> { self.0.packages.clone().into_iter().map(|v| { let __t = v; (__t.0, __t.1) }).collect() }
+    #[setter(packages)]
+    fn set_packages(&mut self, value: Vec<(String, String)>) { self.0.packages = value.into_iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(); }
+    #[getter(tags)]
+    fn get_tags(&self) -> Vec<PyContainerTag> { self.0.tags.clone().into_iter().map(|v| PyContainerTag(v)).collect() }
+    #[setter(tags)]
+    fn set_tags(&mut self, value: Vec<PyContainerTag>) { self.0.tags = value.into_iter().map(|v| v.0).collect::<Vec<_>>(); }
+    #[new]
+    fn new(packages: Vec<(String, String)>, tags: Vec<PyContainerTag>) -> Self { Self(blam_tags::tag_file_backends::tag_files_iostore::ContainerContents { packages: packages.into_iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(), tags: tags.into_iter().map(|v| v.0).collect::<Vec<_>>() }) }
+    fn __repr__(&self) -> String { "<ContainerContents object>".to_string() }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<(String, String)> = self.0.packages.clone().into_iter().map(|v| { let __t = v; (__t.0, __t.1) }).collect(); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<PyContainerTag> = self.0.tags.clone().into_iter().map(|v| PyContainerTag(v)).collect(); v }, py)?]) }
+}
+
+}
+#[cfg(feature = "iostore")]
+pub use gated_pycontainercontents::*;
+
+#[cfg(feature = "iostore")]
+mod gated_pycontainerpackageindex {
+use super::*;
+
+/// Maps a cooked UE package name (`/Game/...`, lowercased) to the container
+/// payload holding it.
+/// 
+/// `ContainerTagIndex` only covers `.ubulk` tag payloads, which is all the
+/// tag editor needs. Campaign Evolved's audio, though, is reached by following
+/// *package imports* out of a tag's `.uasset` wrapper — tag → `BlamAudioSound`
+/// → `AkAudioEvent` — and those intermediates are ordinary cooked packages with
+/// no tag payload at all. This is the sibling index that makes those hops
+/// resolvable.
+#[pyclass(name = "ContainerPackageIndex", module = "blam_tags", from_py_object)]
+#[derive(Clone)]
+pub struct PyContainerPackageIndex(pub blam_tags::tag_file_backends::tag_files_iostore::ContainerPackageIndex);
+
+#[pymethods]
+impl PyContainerPackageIndex {
+    /// Record that `container` provides a cooked package, replacing what that
+    /// container provided before.
+    /// 
+    /// The latest-mounted container wins, as it does for tags. This used to
+    /// keep the first insert, which is the base game: a mod's copy of a
+    /// package was ignored, so a modded tag read its `.ubulk` from the mod and
+    /// its `.uasset` wrapper from the game.
+    /// 
+    /// `package` is lowercased here, as `Self::lookup` and `Self::remove`
+    /// lowercase theirs.
+    fn insert(&mut self, package: String, container: usize, rel_path: String) -> () { self.0.insert(package, container, rel_path) }
+    /// Resolve a `/Game/...` package name (any case) to its container payload.
+    fn lookup(&self, package: String) -> Option<(usize, String)> { self.0.lookup(package.as_str()).map(|v| { let __t = v; (__t.0, __t.1.to_string()) }) }
+    /// Forget that `container` provides a package. Another container that
+    /// also provides it — the game under a mod's deleted override — is read
+    /// from then on.
+    fn remove(&mut self, package: String, container: usize) -> bool { self.0.remove(package.as_str(), container) }
+    /// Number of indexed packages.
+    fn len(&self) -> usize { self.0.len() }
+    fn is_empty(&self) -> bool { self.0.is_empty() }
+    fn __repr__(&self) -> String { "<ContainerPackageIndex object>".to_string() }
+}
+
+}
+#[cfg(feature = "iostore")]
+pub use gated_pycontainerpackageindex::*;
+
+#[cfg(feature = "iostore")]
+mod gated_pycontainertag {
+use super::*;
+
+/// One tag a container carries, named as a mount names it.
+#[pyclass(name = "ContainerTag", module = "blam_tags", from_py_object, eq)]
+#[derive(Clone, PartialEq)]
+pub struct PyContainerTag(pub blam_tags::tag_file_backends::tag_files_iostore::ContainerTag);
+
+#[pymethods]
+impl PyContainerTag {
+    #[getter(group_tag)]
+    fn get_group_tag(&self) -> u32 { self.0.group_tag }
+    #[setter(group_tag)]
+    fn set_group_tag(&mut self, value: u32) { self.0.group_tag = value; }
+    /// The tag's path (`container_tag_path`): below the `Tags/` root,
+    /// lower case, `\`-separated, without an extension.
+    #[getter(logical_path)]
+    fn get_logical_path(&self) -> String { self.0.logical_path.clone() }
+    #[setter(logical_path)]
+    fn set_logical_path(&mut self, value: String) { self.0.logical_path = value; }
+    /// The payload's path in the container, in its original case (container
+    /// reads are case-sensitive).
+    #[getter(rel_path)]
+    fn get_rel_path(&self) -> String { self.0.rel_path.clone() }
+    #[setter(rel_path)]
+    fn set_rel_path(&mut self, value: String) { self.0.rel_path = value; }
+    /// `{group:08x}:{logical path}`: what containers layer a tag by, and the
+    /// key of `ContainerTagIndex`.
+    fn layer_key(&self) -> String { self.0.layer_key() }
+    fn __repr__(&self) -> String { "<ContainerTag object>".to_string() }
+}
+
+}
+#[cfg(feature = "iostore")]
+pub use gated_pycontainertag::*;
+
+#[cfg(feature = "iostore")]
+mod gated_pycontainertagindex {
+use super::*;
+
+/// Maps a tag reference (group + Halo-relative path) to the container payload
+/// the mount resolved it to. Keyed identically to `build_container_set`'s
+/// dedup key, so lookups agree with the browser tree by construction (and
+/// inherit its later-pack-wins layering for free).
+#[pyclass(name = "ContainerTagIndex", module = "blam_tags", from_py_object)]
+#[derive(Clone)]
+pub struct PyContainerTagIndex(pub blam_tags::tag_file_backends::tag_files_iostore::ContainerTagIndex);
+
+#[pymethods]
+impl PyContainerTagIndex {
+    /// Record a mounted tag payload, keyed by group + logical path. Later
+    /// inserts win, matching the mount loop's later-pack override.
+    fn insert(&mut self, key: String, container: usize, rel_path: String) -> () { self.0.insert(key, container, rel_path) }
+    /// The container the payload under the dedup `key` is read from now.
+    fn container_for(&self, key: String) -> Option<usize> { self.0.container_for(key.as_str()) }
+    fn lookup(&self, group_tag: u32, reference: String) -> Option<(usize, String)> { self.0.lookup(group_tag, reference.as_str()).map(|v| { let __t = v; (__t.0, __t.1.to_string()) }) }
+    /// Forget a payload that no longer exists. Takes the already-normalized
+    /// dedup key, as `ContainerTagIndex::insert` does, so an add and a remove
+    /// address the same row.
+    fn remove(&mut self, key: String) -> bool { self.0.remove(key.as_str()) }
+    fn __repr__(&self) -> String { "<ContainerTagIndex object>".to_string() }
+}
+
+}
+#[cfg(feature = "iostore")]
+pub use gated_pycontainertagindex::*;
 
 /// Wire byte order. Carried at the top of every read function so the
 /// dispatching primitive helpers (`read_u16`, `read_u32`, etc.)
@@ -184,22 +424,56 @@ impl PyGame {
     /// The ASS text-format version, or `None` for Halo 1 (no ASS format —
     /// Halo 1 BSP source is JMS).
     fn ass_version(&self) -> Option<u16> { blam_tags::game::Game::from(*self).ass_version() }
-    /// The JMA-family (animation) text-format version this game's tools
-    /// read/write, as their MCC tool.exe readers accept it:
-    /// 
-    /// - **Halo 1: 16392.** Halo CE tool.exe parses 16390–16393 only, and
-    ///   writes 16392 itself.
-    /// - **Halo 2 and Halo 3+: 16394.** Both parse 16390–16395, but Halo 2's
-    ///   refuses anything below 16394 ("ANIMATION FILE IS OUTDATED! …
-    ///   expected at least version 16394") and Halo 3's warns that the import
-    ///   "may have problems later".
-    /// 
-    /// 16394 is a different layout, not a renumbering; see
-    /// `blam_tags::animation::JMA_ABSOLUTE_VERSION`. The later 16395 only adds
-    /// an optional per-frame root transform block, which extraction does not
-    /// need.
-    fn jma_version(&self) -> u16 { blam_tags::animation::jma_version(blam_tags::game::Game::from(*self)) }
     fn __repr__(&self) -> String { format!("{:?}", blam_tags::game::Game::from(*self)) }
+}
+
+/// The engine generations whose code differs (`GameId::family`): one family
+/// serves several games where their engine code is the same.
+#[pyclass(name = "GameFamily", module = "blam_tags", from_py_object, eq, eq_int, hash, frozen)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PyGameFamily {
+    /// Halo CE.
+    Halo1,
+    /// Halo 2.
+    Halo2,
+    /// Halo 3 and ODST.
+    Halo3,
+    /// Halo: Reach.
+    Reach,
+    /// Halo 4 and Halo 2 Anniversary Multiplayer.
+    Halo4,
+}
+
+impl From<blam_tags::game::GameFamily> for PyGameFamily {
+    fn from(v: blam_tags::game::GameFamily) -> Self {
+        match v {
+            blam_tags::game::GameFamily::Halo1 => Self::Halo1,
+            blam_tags::game::GameFamily::Halo2 => Self::Halo2,
+            blam_tags::game::GameFamily::Halo3 => Self::Halo3,
+            blam_tags::game::GameFamily::Reach => Self::Reach,
+            blam_tags::game::GameFamily::Halo4 => Self::Halo4,
+        }
+    }
+}
+
+impl From<PyGameFamily> for blam_tags::game::GameFamily {
+    fn from(v: PyGameFamily) -> Self {
+        match v {
+            PyGameFamily::Halo1 => Self::Halo1,
+            PyGameFamily::Halo2 => Self::Halo2,
+            PyGameFamily::Halo3 => Self::Halo3,
+            PyGameFamily::Reach => Self::Reach,
+            PyGameFamily::Halo4 => Self::Halo4,
+        }
+    }
+}
+
+#[pymethods]
+impl PyGameFamily {
+    /// Halo CE's or Halo 2's: the families whose engines draw through D3D9
+    /// (the `_dx9` files); the others are gen3.
+    fn is_dx9(&self) -> bool { blam_tags::game::GameFamily::from(*self).is_dx9() }
+    fn __repr__(&self) -> String { format!("{:?}", blam_tags::game::GameFamily::from(*self)) }
 }
 
 /// Which game a tag set belongs to, identified by its game id: the editing
@@ -298,7 +572,127 @@ impl PyGameId {
     fn layout_version(&self) -> u32 { blam_tags::game::GameId::from(*self).layout_version() }
     /// Whether this is Halo: Campaign Evolved.
     fn is_campaign_evolved(&self) -> bool { blam_tags::game::GameId::from(*self).is_campaign_evolved() }
+    /// The engine family whose code this game's runs; `None` for a game with
+    /// no MCC engine of its own to follow (Campaign Evolved, Halo 5).
+    fn family(&self) -> Option<PyGameFamily> { blam_tags::game::GameId::from(*self).family().map(|v| PyGameFamily::from(v)) }
     fn __repr__(&self) -> String { format!("{:?}", blam_tags::game::GameId::from(*self)) }
+}
+
+/// JMA-family file extension — picked from the animation's
+/// `animation type` × `frame info type` × world-relative flag.
+#[pyclass(name = "JmaKind", module = "blam_tags", from_py_object, eq, eq_int, hash, frozen)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PyJmaKind {
+    /// Base animation, no movement data.
+    Jmm,
+    /// Base + dx/dy.
+    Jma,
+    /// Base + dx/dy/dyaw.
+    Jmt,
+    /// Base + dx/dy/dz/dyaw.
+    Jmz,
+    /// Overlay animation.
+    Jmo,
+    /// Replacement animation.
+    Jmr,
+    /// World-relative (no movement, but selected via
+    /// `internal_flags / world relative` rather than `animation type`).
+    Jmw,
+}
+
+impl From<blam_tags::animation::jma::JmaKind> for PyJmaKind {
+    fn from(v: blam_tags::animation::jma::JmaKind) -> Self {
+        match v {
+            blam_tags::animation::jma::JmaKind::Jmm => Self::Jmm,
+            blam_tags::animation::jma::JmaKind::Jma => Self::Jma,
+            blam_tags::animation::jma::JmaKind::Jmt => Self::Jmt,
+            blam_tags::animation::jma::JmaKind::Jmz => Self::Jmz,
+            blam_tags::animation::jma::JmaKind::Jmo => Self::Jmo,
+            blam_tags::animation::jma::JmaKind::Jmr => Self::Jmr,
+            blam_tags::animation::jma::JmaKind::Jmw => Self::Jmw,
+        }
+    }
+}
+
+impl From<PyJmaKind> for blam_tags::animation::jma::JmaKind {
+    fn from(v: PyJmaKind) -> Self {
+        match v {
+            PyJmaKind::Jmm => Self::Jmm,
+            PyJmaKind::Jma => Self::Jma,
+            PyJmaKind::Jmt => Self::Jmt,
+            PyJmaKind::Jmz => Self::Jmz,
+            PyJmaKind::Jmo => Self::Jmo,
+            PyJmaKind::Jmr => Self::Jmr,
+            PyJmaKind::Jmw => Self::Jmw,
+        }
+    }
+}
+
+#[pymethods]
+impl PyJmaKind {
+    /// Uppercase JMA-family file extension (no leading dot).
+    fn extension(&self) -> String { blam_tags::animation::jma::JmaKind::from(*self).extension().to_string() }
+    /// Pick the right JMA-family kind from the per-animation metadata.
+    /// 
+    /// `world_relative` is the `internal flags / world relative` bit
+    /// from the jmad's `animations[i]` block — JMW is base + this
+    /// bit, NOT a separate `animation_type` enum value (the schema has
+    /// `base / overlay / replacement`, plus `none` from Reach on, which
+    /// is read as base). Mirrors TagTool's
+    /// `GetAnimationExtension(type, frame_info, worldRelative)` and
+    /// Foundry's `internal_flags.TestBit("world relative")`.
+    #[staticmethod]
+    fn from_metadata(animation_type: Option<String>, frame_info_type: Option<String>, world_relative: bool) -> PyJmaKind { PyJmaKind::from(blam_tags::animation::jma::JmaKind::from_metadata(animation_type.as_deref(), frame_info_type.as_deref(), world_relative)) }
+    /// The file extension tool needs to rebuild this animation as it is.
+    /// 
+    /// An overlay or replacement that carries `object-space parent
+    /// nodes` is `JMOX` / `JMRX`, everything else
+    /// [`extension`](Self::extension). Tool only fills that block for
+    /// the `x` extensions: the H2, H3 and ODST importers record it for
+    /// `jmrx` alone (flag `0x10` in H2, `0x20` in H3/ODST, passed to the
+    /// shared importer that `jmr` also calls), and Reach's for `jmox`
+    /// and `jmrx` (flag `0x20`). A plain `JMR` reimports with the block
+    /// empty, and the animation then plays without its retargeting.
+    fn file_extension(&self, has_object_space_parents: bool) -> String { blam_tags::animation::jma::JmaKind::from(*self).file_extension(has_object_space_parents).to_string() }
+    /// Whether this kind accumulates per-frame movement deltas into
+    /// the root bone at write time. Only the base kinds with movement
+    /// data (`Jma / Jmt / Jmz`) do; the rest emit per-bone transforms
+    /// without any movement folding.
+    fn folds_movement(&self) -> bool { blam_tags::animation::jma::JmaKind::from(*self).folds_movement() }
+    /// `JMR / JMO` prepend a leading reference frame so Tool's
+    /// importer can derive deltas/composition cleanly during re-build.
+    /// For `JMR` the leading frame is the rest pose; for `JMO` it is the
+    /// overlay's per-bone *reference* (static value where static-flagged,
+    /// else rest) — both supplied to the writer as `defaults`. Overlay
+    /// composition itself is done before the writer, by
+    /// [`AnimationClip::overlay_pose`](super::AnimationClip::overlay_pose).
+    fn prepends_rest_pose(&self) -> bool { blam_tags::animation::jma::JmaKind::from(*self).prepends_rest_pose() }
+    /// Base kinds (`JMM / JMA / JMT / JMZ`) and `JMW` append a
+    /// duplicated trailing frame as the held terminal pose.
+    fn appends_held_frame(&self) -> bool { blam_tags::animation::jma::JmaKind::from(*self).appends_held_frame() }
+    fn __repr__(&self) -> String { format!("{:?}", blam_tags::animation::jma::JmaKind::from(*self)) }
+}
+
+/// The three folders of a loose editing kit: the kit root (where its tools live
+/// and run from), its tags folder, and its data folder.
+/// 
+/// This is the one place a kit's root and data folder are worked out from its
+/// tags folder. Everything that needs either asks for the layout instead of
+/// taking the tags folder's parent or appending `data` itself, so the rule can
+/// change in one place.
+#[pyclass(name = "KitLayout", module = "blam_tags", from_py_object, eq)]
+#[derive(Clone, PartialEq)]
+pub struct PyKitLayout(pub blam_tags::tag_file_backends::KitLayout);
+
+#[pymethods]
+impl PyKitLayout {
+    /// Whether the data folder is the root's own `data` folder.
+    fn data_is_root_data_folder(&self) -> bool { self.0.data_is_root_data_folder() }
+    /// Whether the tags folder is the root's own `tags` folder, the only one the
+    /// Halo 3-era tools can see: they open `tags\...` relative to the folder they
+    /// run in and take no option to look elsewhere.
+    fn tags_is_root_tags_folder(&self) -> bool { self.0.tags_is_root_tags_folder() }
+    fn __repr__(&self) -> String { "<KitLayout object>".to_string() }
 }
 
 /// A 4×4 transform matrix, row-major (`m[row][col]`), applied to column
@@ -328,6 +722,12 @@ impl PyMatrix4 {
     /// Vector.Fill(3, scale))`.
     #[staticmethod]
     fn from_loc_rot_scale(t: PyRealPoint3d, q: PyRealQuaternion, s: f32) -> PyMatrix4 { PyMatrix4(blam_tags::math::matrix_math::Matrix4::from_loc_rot_scale(t.0, q.0, s)) }
+    /// Transform a point (`M · [p, 1]`).
+    fn transform_point(&self, p: Vec<f32>) -> PyResult<Vec<f32>> { Ok(self.0.transform_point(__seq_to_array::<_, 3>(p)?).to_vec()) }
+    /// Transform a direction by the upper-left 3×3 (`M · [d, 0]`): no
+    /// translation, and any scale is kept, so a caller that wants a unit
+    /// vector renormalizes.
+    fn transform_dir(&self, d: Vec<f32>) -> PyResult<Vec<f32>> { Ok(self.0.transform_dir(__seq_to_array::<_, 3>(d)?).to_vec()) }
     /// Affine inverse. Assumes the bottom row is `[0,0,0,1]` (always true
     /// for products of `from_loc_rot_scale` matrices). Inverts the upper
     /// 3×3 via its adjugate and back-transforms the translation.
@@ -342,6 +742,112 @@ impl PyMatrix4 {
     fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
     fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<Vec<f32>> = self.0.m.to_vec().into_iter().map(|v| v.to_vec()).collect(); v }, py)?]) }
 }
+
+/// A region of a variant and the permutation it uses, by name.
+#[pyclass(name = "ModelVariantRegionChoice", module = "blam_tags", from_py_object)]
+#[derive(Clone)]
+pub struct PyModelVariantRegionChoice(pub blam_tags::models::model_variants::ModelVariantRegionChoice);
+
+#[pymethods]
+impl PyModelVariantRegionChoice {
+    #[getter(region_name)]
+    fn get_region_name(&self) -> String { self.0.region_name.clone() }
+    #[setter(region_name)]
+    fn set_region_name(&mut self, value: String) { self.0.region_name = value; }
+    #[getter(permutation_name)]
+    fn get_permutation_name(&self) -> String { self.0.permutation_name.clone() }
+    #[setter(permutation_name)]
+    fn set_permutation_name(&mut self, value: String) { self.0.permutation_name = value; }
+    #[new]
+    fn new(region_name: String, permutation_name: String) -> Self { Self(blam_tags::models::model_variants::ModelVariantRegionChoice { region_name: region_name, permutation_name: permutation_name }) }
+    fn __repr__(&self) -> String { "<ModelVariantRegionChoice object>".to_string() }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: String = self.0.region_name.clone(); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: String = self.0.permutation_name.clone(); v }, py)?]) }
+}
+
+#[cfg(feature = "iostore")]
+mod gated_pymountedcontainer {
+use super::*;
+
+/// One mounted IoStore pack within a `TagSource::IoStoreContainerSet`. Carries
+/// provenance (`utoc_path`, `chunk_label`) so the write/repack path knows
+/// exactly which container/chunk a tag belongs to.
+#[pyclass(name = "MountedContainer", module = "blam_tags", from_py_object)]
+#[derive(Clone)]
+pub struct PyMountedContainer(pub blam_tags::tag_file_backends::tag_files_iostore::MountedContainer);
+
+#[pymethods]
+impl PyMountedContainer {
+    /// e.g. `pakchunk240-WinGDK` — the pak this tag was read from.
+    #[getter(chunk_label)]
+    fn get_chunk_label(&self) -> String { self.0.chunk_label.clone() }
+    #[setter(chunk_label)]
+    fn set_chunk_label(&mut self, value: String) { self.0.chunk_label = value; }
+    /// Whether this is a mod rather than one of the game's own packs. Mods mount
+    /// last and win every collision, so this is what separates "the game ships
+    /// it this way" from "something installed here changed it".
+    #[getter(is_mod)]
+    fn get_is_mod(&self) -> bool { self.0.is_mod }
+    #[setter(is_mod)]
+    fn set_is_mod(&mut self, value: bool) { self.0.is_mod = value; }
+    /// The payload at `rel_path` in this pack, its error naming the pack.
+    fn read_bytes(&self, rel_path: String) -> PyResult<Vec<u8>> { Ok(self.0.read_bytes(rel_path.as_str()).map_err(|e| crate::errors::BlamTagsError::new_err(e.to_string()))?) }
+    fn __repr__(&self) -> String { "<MountedContainer object>".to_string() }
+}
+
+}
+#[cfg(feature = "iostore")]
+pub use gated_pymountedcontainer::*;
+
+#[cfg(feature = "iostore")]
+mod gated_pymountedcontainerset {
+use super::*;
+
+/// A mounted container set (`TagSource::IoStoreContainerSet`) and its tags,
+/// one per tag, in the order the mount first met them.
+#[pyclass(name = "MountedContainerSet", module = "blam_tags")]
+pub struct PyMountedContainerSet(pub blam_tags::tag_file_backends::tag_files_iostore::MountedContainerSet);
+
+#[pymethods]
+impl PyMountedContainerSet {
+    #[getter(tags)]
+    fn get_tags(&self) -> Vec<PyMountedContainerTag> { self.0.tags.clone().into_iter().map(|v| PyMountedContainerTag(v)).collect() }
+    #[setter(tags)]
+    fn set_tags(&mut self, value: Vec<PyMountedContainerTag>) { self.0.tags = value.into_iter().map(|v| v.0).collect::<Vec<_>>(); }
+    fn __repr__(&self) -> String { "<MountedContainerSet object>".to_string() }
+}
+
+}
+#[cfg(feature = "iostore")]
+pub use gated_pymountedcontainerset::*;
+
+#[cfg(feature = "iostore")]
+mod gated_pymountedcontainertag {
+use super::*;
+
+/// One tag of a mounted container set.
+#[pyclass(name = "MountedContainerTag", module = "blam_tags", from_py_object)]
+#[derive(Clone)]
+pub struct PyMountedContainerTag(pub blam_tags::tag_file_backends::tag_files_iostore::MountedContainerTag);
+
+#[pymethods]
+impl PyMountedContainerTag {
+    /// The container that first mounted the tag (in mount order), and the tag
+    /// as that container names it: the tag's identity, which a later
+    /// container overriding it (a mod) does not change.
+    #[getter(first_container)]
+    fn get_first_container(&self) -> usize { self.0.first_container }
+    #[setter(first_container)]
+    fn set_first_container(&mut self, value: usize) { self.0.first_container = value; }
+    #[getter(tag)]
+    fn get_tag(&self) -> PyContainerTag { PyContainerTag(self.0.tag.clone()) }
+    #[setter(tag)]
+    fn set_tag(&mut self, value: PyContainerTag) { self.0.tag = value.0; }
+    fn __repr__(&self) -> String { "<MountedContainerTag object>".to_string() }
+}
+
+}
+#[cfg(feature = "iostore")]
+pub use gated_pymountedcontainertag::*;
 
 /// 2D point (integer).
 #[pyclass(name = "Point2d", module = "blam_tags", from_py_object, eq)]
@@ -1088,6 +1594,12 @@ impl PyRealVector3d {
     /// Component triple `[i, j, k]`. Convenient for piping into
     /// generic writers that expect a slice of floats.
     fn to_array(&self) -> Vec<f32> { self.0.to_array().to_vec() }
+    /// Divided by its length above 1e-20, else zero: tool's tangent frames.
+    /// Not `RealVector3d::normalized`, whose floor is 1e-12: a tangent
+    /// between the two is real (an H3EK digest found 21 render imports,
+    /// `hev_door` and `pelican` among them, whose output changed when the
+    /// floor rose and those vertices fell back to the arbitrary basis).
+    fn unit_or_zero(&self) -> PyRealVector3d { PyRealVector3d(self.0.unit_or_zero()) }
     fn __add__(&self, rhs: PyRealVector3d) -> PyRealVector3d { PyRealVector3d(self.0 + rhs.0) }
     fn __mul__(&self, rhs: f32) -> PyRealVector3d { PyRealVector3d(self.0 * rhs) }
     fn __neg__(&self) -> PyRealVector3d { PyRealVector3d(-self.0) }
@@ -1150,6 +1662,65 @@ impl PyRgbColor {
     fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.0; v }, py)?]) }
 }
 
+/// `rgb_colors_interpolate`'s flags, from a tag's two options: whether to
+/// blend in HSV (the game's bit 0), and whether the long way round the hue
+/// wheel (bit 1, which only counts in HSV).
+#[pyclass(name = "RgbInterpolation", module = "blam_tags", from_py_object, eq)]
+#[derive(Clone, Copy, PartialEq)]
+pub struct PyRgbInterpolation(pub blam_tags::math::color_math::RgbInterpolation);
+
+#[pymethods]
+impl PyRgbInterpolation {
+    #[getter(hsv)]
+    fn get_hsv(&self) -> bool { self.0.hsv }
+    #[setter(hsv)]
+    fn set_hsv(&mut self, value: bool) { self.0.hsv = value; }
+    #[getter(long_way)]
+    fn get_long_way(&self) -> bool { self.0.long_way }
+    #[setter(long_way)]
+    fn set_long_way(&mut self, value: bool) { self.0.long_way = value; }
+    #[new]
+    fn new(hsv: bool, long_way: bool) -> Self { Self(blam_tags::math::color_math::RgbInterpolation { hsv: hsv, long_way: long_way }) }
+    fn __repr__(&self) -> String { format!("{:?}", self.0) }
+    fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: bool = self.0.hsv; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: bool = self.0.long_way; v }, py)?]) }
+}
+
+#[cfg(feature = "iostore")]
+mod gated_pyshippedtagindex {
+use super::*;
+
+/// The game's own copy of each mounted tag payload: container-relative path
+/// (lowercased) → the highest-priority **non-mod** container carrying it.
+/// 
+/// Keyed by path rather than by tag identity because a mod's entries are
+/// recovered from the very containers it overrides, so both sides name the same
+/// payload by the same path. A path absent here is a tag that only a mod
+/// provides — there is nothing shipped to compare it against.
+#[pyclass(name = "ShippedTagIndex", module = "blam_tags", from_py_object)]
+#[derive(Clone)]
+pub struct PyShippedTagIndex(pub blam_tags::tag_file_backends::tag_files_iostore::ShippedTagIndex);
+
+#[pymethods]
+impl PyShippedTagIndex {
+    /// Record a payload carried by one of the game's own packs. Later inserts
+    /// win, matching the mount loop's later-pack override.
+    fn insert(&mut self, rel_path: String, container: usize) -> () { self.0.insert(rel_path.as_str(), container) }
+    fn container_for(&self, rel_path: String) -> Option<usize> { self.0.container_for(rel_path.as_str()) }
+    /// Forget a payload that is no longer in any pack. The mount's later-pack
+    /// layering is not reconstructed: a path that another pack still provides is
+    /// re-learned on the next mount, and until then it reads as mod-only, which
+    /// is the safe direction — it claims nothing about what the game ships.
+    fn remove(&mut self, rel_path: String) -> bool { self.0.remove(rel_path.as_str()) }
+    fn is_empty(&self) -> bool { self.0.is_empty() }
+    fn __repr__(&self) -> String { "<ShippedTagIndex object>".to_string() }
+}
+
+}
+#[cfg(feature = "iostore")]
+pub use gated_pyshippedtagindex::*;
+
 /// Bounds (min/max pair).
 #[pyclass(name = "ShortBounds", module = "blam_tags", from_py_object, eq)]
 #[derive(Clone, Copy, PartialEq)]
@@ -1171,6 +1742,43 @@ impl PyShortBounds {
     fn __copy__(&self) -> Self { *self }
     fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
     fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.lower; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.upper; v }, py)?]) }
+}
+
+/// Where a sphere is against a convex volume of outward planes, as
+/// `visibility_volume_test_sphere` answers (5-h3-visibility-sapien §A4):
+/// outside if some plane's distance exceeds the radius, fully inside if
+/// every distance is below minus the radius.
+#[pyclass(name = "SphereTest", module = "blam_tags", from_py_object, eq, eq_int, hash, frozen)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PySphereTest {
+    Outside,
+    Partial,
+    Inside,
+}
+
+impl From<blam_tags::math::real_math::SphereTest> for PySphereTest {
+    fn from(v: blam_tags::math::real_math::SphereTest) -> Self {
+        match v {
+            blam_tags::math::real_math::SphereTest::Outside => Self::Outside,
+            blam_tags::math::real_math::SphereTest::Partial => Self::Partial,
+            blam_tags::math::real_math::SphereTest::Inside => Self::Inside,
+        }
+    }
+}
+
+impl From<PySphereTest> for blam_tags::math::real_math::SphereTest {
+    fn from(v: PySphereTest) -> Self {
+        match v {
+            PySphereTest::Outside => Self::Outside,
+            PySphereTest::Partial => Self::Partial,
+            PySphereTest::Inside => Self::Inside,
+        }
+    }
+}
+
+#[pymethods]
+impl PySphereTest {
+    fn __repr__(&self) -> String { format!("{:?}", blam_tags::math::real_math::SphereTest::from(*self)) }
 }
 
 /// Parsed form of a `tgsi` string-id chunk payload. Used for both
@@ -1195,6 +1803,33 @@ impl PyStringIdData {
     fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
     fn __repr__(&self) -> String { "<StringIdData object>".to_string() }
     fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: String = self.0.string.clone(); v }, py)?]) }
+}
+
+/// A stable browser entry identifying one tag within a `TagSource`.
+/// 
+/// `key` is the application identity used by tabs and caches; `display_path`
+/// is user-facing and is not necessarily an absolute filesystem path.
+/// Callers must preserve `key` across tree rebuilds so open documents remain
+/// associated with the same on-disk or monolithic tag.
+#[pyclass(name = "TagEntry", module = "blam_tags", from_py_object)]
+#[derive(Clone)]
+pub struct PyTagEntry(pub blam_tags::tag_file_backends::TagEntry);
+
+#[pymethods]
+impl PyTagEntry {
+    #[getter(key)]
+    fn get_key(&self) -> String { self.0.key.clone() }
+    #[setter(key)]
+    fn set_key(&mut self, value: String) { self.0.key = value; }
+    #[getter(display_path)]
+    fn get_display_path(&self) -> String { self.0.display_path.clone() }
+    #[setter(display_path)]
+    fn set_display_path(&mut self, value: String) { self.0.display_path = value; }
+    #[getter(group_tag)]
+    fn get_group_tag(&self) -> u32 { self.0.group_tag }
+    #[setter(group_tag)]
+    fn set_group_tag(&mut self, value: u32) { self.0.group_tag = value; }
+    fn __repr__(&self) -> String { "<TagEntry object>".to_string() }
 }
 
 /// Resolved type of a layout field.
@@ -1443,6 +2078,8 @@ impl From<PyTagFieldType> for blam_tags::tag_files::tag_fields::TagFieldType {
 
 #[pymethods]
 impl PyTagFieldType {
+    /// A string id field, current or old-style.
+    fn is_string_id(&self) -> bool { blam_tags::tag_files::tag_fields::TagFieldType::from(*self).is_string_id() }
     /// How many bytes the value codec reads or writes in the element itself,
     /// for a type whose width is the type's own rather than the layout's.
     /// 
@@ -1545,6 +2182,35 @@ impl PyTagFileHeader {
     fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: Vec<u8> = self.0.pad.to_vec(); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i32 = self.0.build_version; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i32 = self.0.build_number; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.version; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.group_tag; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.group_version; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.checksum; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: u32 = self.0.signature; v }, py)?]) }
 }
 
+/// How far a scan has got: files probed, files found, tags among them.
+/// Counts are advisory, for progress display; they never define what the
+/// scan returns.
+#[pyclass(name = "TagFileScanProgress", module = "blam_tags", from_py_object)]
+#[derive(Clone, Copy)]
+pub struct PyTagFileScanProgress(pub blam_tags::tag_file_backends::tag_files_scan::TagFileScanProgress);
+
+#[pymethods]
+impl PyTagFileScanProgress {
+    #[getter(processed)]
+    fn get_processed(&self) -> usize { self.0.processed }
+    #[setter(processed)]
+    fn set_processed(&mut self, value: usize) { self.0.processed = value; }
+    #[getter(total)]
+    fn get_total(&self) -> usize { self.0.total }
+    #[setter(total)]
+    fn set_total(&mut self, value: usize) { self.0.total = value; }
+    #[getter(matched)]
+    fn get_matched(&self) -> usize { self.0.matched }
+    #[setter(matched)]
+    fn set_matched(&mut self, value: usize) { self.0.matched = value; }
+    #[new]
+    fn new(processed: usize, total: usize, matched: usize) -> Self { Self(blam_tags::tag_file_backends::tag_files_scan::TagFileScanProgress { processed: processed, total: total, matched: matched }) }
+    fn __repr__(&self) -> String { format!("{:?}", self.0) }
+    fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: usize = self.0.processed; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: usize = self.0.total; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: usize = self.0.matched; v }, py)?]) }
+}
+
 /// Parsed form of a `tgrf` tag-reference chunk payload.
 /// 
 /// A null reference (payload shorter than the 4-byte group tag) is
@@ -1602,6 +2268,422 @@ impl PyUnknownGameId {
     fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: String = self.0.0.clone(); v }, py)?]) }
 }
 
+#[cfg(feature = "iostore")]
+/// Normalize a tag reference into the key `build_container_set` dedups on:
+/// strip NULs (references can carry them), trim, lowercase, and prefix the
+/// group FOURCC. Mirrors the `logical` normalization at mount time.
+#[pyfunction(name = "container_ref_key")]
+pub fn tag_file_backends_tag_files_iostore_container_ref_key(group_tag: u32, reference: String) -> String { blam_tags::tag_file_backends::tag_files_iostore::container_ref_key(group_tag, reference.as_str()) }
+
+#[cfg(feature = "iostore")]
+/// Cooked container path → lowercased UE package name, e.g.
+/// `Meteorite/Content/Tags/sound/x-sound.uasset` → `/game/tags/sound/x-sound`.
+/// The engine's own derivation, so the tag browser and the Chimp workspace name
+/// a package the same way: a project's `Content/` mounts at `/game`, a plugin's
+/// at `/<plugin>`, and maps (`.umap`) are packages too. `None` for anything that
+/// isn't a `.uasset` or `.umap` under a `Content/` root.
+#[pyfunction(name = "container_package_name")]
+pub fn tag_file_backends_tag_files_iostore_container_package_name(path: String) -> Option<String> { blam_tags::tag_file_backends::tag_files_iostore::container_package_name(path.as_str()).map(|v| v) }
+
+#[cfg(feature = "iostore")]
+/// The tag path of a container's `.ubulk` payload, lowercased like the tag
+/// references that name it: `Meteorite/Content/Tags/Objects/Crate-scenery.ubulk`
+/// holds the tag `objects\crate`. The payload path is Unreal's, separated by
+/// `/`; the tag path is the game's.
+#[pyfunction(name = "container_tag_path")]
+pub fn tag_file_backends_tag_files_iostore_container_tag_path(payload: String, tag_name: String) -> String { blam_tags::tag_file_backends::tag_files_iostore::container_tag_path(payload.as_str(), tag_name.as_str()) }
+
+#[cfg(feature = "iostore")]
+/// Strip the leading `Tags/` root (optionally under `Meteorite/Content/`),
+/// case-insensitively. The remainder is relative to the Halo tags root.
+#[pyfunction(name = "strip_tags_root")]
+pub fn tag_file_backends_tag_files_iostore_strip_tags_root(path: String) -> String { blam_tags::tag_file_backends::tag_files_iostore::strip_tags_root(path.as_str()).to_string() }
+
+/// The JMA-family (animation) text-format version `game`'s tools
+/// read/write, as their MCC tool.exe readers accept it:
+/// 
+/// - **Halo 1: 16392.** Halo CE tool.exe parses 16390–16393 only, and
+///   writes 16392 itself.
+/// - **Halo 2 and Halo 3+: 16394.** Both parse 16390–16395, but Halo 2's
+///   refuses anything below 16394 ("ANIMATION FILE IS OUTDATED! …
+///   expected at least version 16394") and Halo 3's warns that the import
+///   "may have problems later".
+/// 
+/// 16394 is a different layout, not a renumbering; see
+/// `JMA_ABSOLUTE_VERSION`. The later 16395 only adds
+/// an optional per-frame root transform block, which extraction does not
+/// need.
+#[pyfunction(name = "jma_version")]
+pub fn animation_jma_version(game: PyGame) -> u16 { blam_tags::animation::jma::jma_version(blam_tags::game::Game::from(game)) }
+
+/// Clamp a linear float channel to `[0, 1]` and scale to 8 bits, NaN to 0.
+/// 
+/// HDR formats have no single correct 8-bit answer; the classic bitmap
+/// decoders and the Campaign Evolved texture decoder share this one so the
+/// two viewers agree.
+#[pyfunction(name = "clamp_unit_to_u8")]
+pub fn math_color_math_clamp_unit_to_u8(value: f32) -> u8 { blam_tags::math::color_math::clamp_unit_to_u8(value) }
+
+/// The game's RGBE packing of a lit colour (`0x14092B010`'s tail): `m` the
+/// largest channel; zeros when `m ≤ 1e-32` (compared as a double);
+/// else from `frexp(m) = f·2^e`, `t = 2^e` and `E = 4e`, then `t ×=
+/// 2^-¼` once and, while `t > m`, again with `E −= 1` (so
+/// `E = ⌊4·log₂ m⌋ + 1` reached by float steps); rgb `trunc(clamp(c·255/2^(E/4), 0, 255))`,
+/// a `trunc(clamp(E + 127, 0, 255))`. The shader reads `rgb/255 ·
+/// 2^(a·63.75/255·… − 31.75)` = `rgb/255 · 2^(E/4)`.
+#[pyfunction(name = "encode_rgbe_odst")]
+pub fn math_floating_point_tools_encode_rgbe_odst(c: Vec<f32>) -> PyResult<Vec<u8>> { Ok(blam_tags::math::floating_point_tools::encode_rgbe_odst(__seq_to_array::<_, 3>(c)?).to_vec()) }
+
+/// The RGBk colour bytes: `K = floor(clamp(max, 0, 31.75)·8 + 1)/8`; RGB
+/// `c·255/K`, the fourth `K·8`.
+#[pyfunction(name = "encode_rgbk_halo4")]
+pub fn math_floating_point_tools_encode_rgbk_halo4(c: Vec<f32>) -> PyResult<Vec<u8>> { Ok(blam_tags::math::floating_point_tools::encode_rgbk_halo4(__seq_to_array::<_, 3>(c)?).to_vec()) }
+
+/// One colour as MCC's per-vertex buffer stores it, the bytes `R8G8B8A8`
+/// reads (r, g, b, exponent): `real_rgb_color_to_pixel32_RGBE` with
+/// `values_can_be_negative` (Ares `math/color_math.cpp`, `0x1803ECAD0`:
+/// quarter-stop exponents, `r = round(|r| · 127 / 2^(e/4)) · sgn r`, the
+/// exponent `e` stored as `e`), then `pixel32_RGBE_platform_swizzle`'s PC
+/// branch (`0x1803ECFD0`: each signed byte + 127, wrapping). Below
+/// `1e-32` every channel and the exponent are 0 before the swizzle.
+#[pyfunction(name = "encode_rgbe_signed_pc")]
+pub fn math_floating_point_tools_encode_rgbe_signed_pc(color: Vec<f32>) -> PyResult<Vec<u8>> { Ok(blam_tags::math::floating_point_tools::encode_rgbe_signed_pc(__seq_to_array::<_, 3>(color)?).to_vec()) }
+
+/// C's `frexp` for a positive finite `x`: `(m, e)` with `x = m · 2^e`,
+/// `m` in `[0.5, 1)`.
+#[pyfunction(name = "frexp")]
+pub fn math_floating_point_tools_frexp(x: f32) -> (f32, i32) { { let __t = blam_tags::math::floating_point_tools::frexp(x); (__t.0, __t.1) } }
+
+/// `real_to_half`: binary32 → binary16, rounding to nearest even (NaN keeps
+/// a quiet payload, overflow goes to infinity). Reach's lightmap `hdr scale`
+/// and Halo 4's GPU particle state (HLSL `f32tof16`).
+#[pyfunction(name = "f32_to_half")]
+pub fn math_floating_point_tools_f32_to_half(v: f32) -> u16 { blam_tags::math::floating_point_tools::f32_to_half(v) }
+
+#[pyfunction(name = "axis_of")]
+pub fn math_matrix_math_axis_of(matrix: &PyMatrix4, axis: usize) -> Vec<f32> { blam_tags::math::matrix_math::axis_of(&matrix.0, axis).to_vec() }
+
+#[pyfunction(name = "place_of")]
+pub fn math_matrix_math_place_of(matrix: &PyMatrix4) -> Vec<f32> { blam_tags::math::matrix_math::place_of(&matrix.0).to_vec() }
+
+#[pyfunction(name = "matrix_of")]
+pub fn math_matrix_math_matrix_of(axes: Vec<Vec<f32>>, position: Vec<f32>) -> PyResult<PyMatrix4> { Ok(PyMatrix4(blam_tags::math::matrix_math::matrix_of(__seq_to_array::<_, 3>(axes.into_iter().map(|v| Ok(__seq_to_array::<_, 3>(v)?)).collect::<PyResult<Vec<_>>>()?)?, __seq_to_array::<_, 3>(position)?))) }
+
+#[pyfunction(name = "rigid_inverse")]
+pub fn math_matrix_math_rigid_inverse(matrix: &PyMatrix4) -> PyMatrix4 { PyMatrix4(blam_tags::math::matrix_math::rigid_inverse(&matrix.0)) }
+
+/// `point` through the first three of `rows`, a node's skinning rows (each
+/// row an axis's x, y and z, then its offset), summed left to right.
+/// 
+/// # Panics
+/// 
+/// When `rows` holds fewer than three.
+#[pyfunction(name = "rows_transform_point")]
+pub fn math_matrix_math_rows_transform_point(rows: Vec<Vec<f32>>, point: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::matrix_math::rows_transform_point(&rows.into_iter().map(|v| Ok(__seq_to_array::<_, 4>(v)?)).collect::<PyResult<Vec<_>>>()?, __seq_to_array::<_, 3>(point)?).to_vec()) }
+
+/// `vector` turned by the first three columns of `rows`, without their
+/// translation: `rows_transform_point` for a direction.
+#[pyfunction(name = "rotate_by_rows")]
+pub fn math_matrix_math_rotate_by_rows(rows: Vec<Vec<f32>>, vector: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::matrix_math::rotate_by_rows(&rows.into_iter().map(|v| Ok(__seq_to_array::<_, 4>(v)?)).collect::<PyResult<Vec<_>>>()?, __seq_to_array::<_, 3>(vector)?).to_vec()) }
+
+/// A transform that only moves.
+#[pyfunction(name = "translation")]
+pub fn math_matrix_math_translation(t: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::matrix_math::translation(__seq_to_array::<_, 3>(t)?).to_vec()) }
+
+/// A transform that scales uniformly by `s`, then moves to `t`.
+#[pyfunction(name = "scale_translation")]
+pub fn math_matrix_math_scale_translation(s: f32, t: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::matrix_math::scale_translation(s, __seq_to_array::<_, 3>(t)?).to_vec()) }
+
+/// `p` placed by `m`.
+#[pyfunction(name = "transform_point")]
+pub fn math_matrix_math_transform_point(m: Vec<f32>, p: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::matrix_math::transform_point(&__seq_to_array::<_, 12>(m)?, __seq_to_array::<_, 3>(p)?).to_vec()) }
+
+/// The direction `v` turned (and scaled) by `m`, without its translation.
+#[pyfunction(name = "transform_vector")]
+pub fn math_matrix_math_transform_vector(m: Vec<f32>, v: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::matrix_math::transform_vector(&__seq_to_array::<_, 12>(m)?, __seq_to_array::<_, 3>(v)?).to_vec()) }
+
+/// The longest of `m`'s axes: how much it grows a radius.
+#[pyfunction(name = "max_axis_scale")]
+pub fn math_matrix_math_max_axis_scale(m: Vec<f32>) -> PyResult<f32> { Ok(blam_tags::math::matrix_math::max_axis_scale(&__seq_to_array::<_, 12>(m)?)) }
+
+/// `a ∘ b`: `b` first, then `a`.
+#[pyfunction(name = "compose")]
+pub fn math_matrix_math_compose(a: Vec<f32>, b: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::matrix_math::compose(&__seq_to_array::<_, 12>(a)?, &__seq_to_array::<_, 12>(b)?).to_vec()) }
+
+/// The inverse of an affine `m`, or the identity where it is singular.
+#[pyfunction(name = "affine_inverse")]
+pub fn math_matrix_math_affine_inverse(m: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::matrix_math::affine_inverse(&__seq_to_array::<_, 12>(m)?).to_vec()) }
+
+/// A frame from axes (each scaled by `scale`) and an origin.
+#[pyfunction(name = "frame")]
+pub fn math_matrix_math_frame(axes: Vec<Vec<f32>>, origin: Vec<f32>, scale: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::matrix_math::frame(__seq_to_array::<_, 3>(axes.into_iter().map(|v| Ok(__seq_to_array::<_, 3>(v)?)).collect::<PyResult<Vec<_>>>()?)?, __seq_to_array::<_, 3>(origin)?, scale).to_vec()) }
+
+/// Forward, left and up from yaw, pitch and roll (H3 G `0x1800A1540`).
+#[pyfunction(name = "euler_basis")]
+pub fn math_matrix_math_euler_basis(rotation: PyRealEulerAngles3d) -> Vec<Vec<f32>> { blam_tags::math::matrix_math::euler_basis(rotation.0).to_vec().into_iter().map(|v| v.to_vec()).collect() }
+
+/// A quaternion's forward, left and up, normalized by its squared length as
+/// the engine's `matrix3x3_rotation_from_quaternion` does (Ares
+/// `math/matrix_math.cpp:328`, `0x1802C64C0`).
+#[pyfunction(name = "quaternion_basis")]
+pub fn math_matrix_math_quaternion_basis(q: PyRealQuaternion) -> Vec<Vec<f32>> { blam_tags::math::matrix_math::quaternion_basis(q.0).to_vec().into_iter().map(|v| v.to_vec()).collect() }
+
+/// A quaternion's yaw, pitch and roll: Halo 4's `quaternion_to_euler_angles`
+/// (M `0x1400B03B0`, X `0x829FF280` → `_internal` `0x82CB34C8`, ε = 0.0001);
+/// at the poles roll is 0 and yaw `2·sign·atan2(x, w)`.
+#[pyfunction(name = "quaternion_to_euler_angles")]
+pub fn math_matrix_math_quaternion_to_euler_angles(q: PyRealQuaternion) -> PyRealEulerAngles3d { PyRealEulerAngles3d(blam_tags::math::matrix_math::quaternion_to_euler_angles(q.0)) }
+
+/// `matrix3x3_rotation_to_quaternion` (X `0x82ADE088`): `m` the rows
+/// forward, left, up; `(x, y, z, w)` with `w ≥ 0`.
+#[pyfunction(name = "matrix3x3_rotation_to_quaternion")]
+pub fn math_matrix_math_matrix3x3_rotation_to_quaternion(m: Vec<Vec<f32>>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::matrix_math::matrix3x3_rotation_to_quaternion(__seq_to_array::<_, 3>(m.into_iter().map(|v| Ok(__seq_to_array::<_, 3>(v)?)).collect::<PyResult<Vec<_>>>()?)?).to_vec()) }
+
+/// A rotation's yaw, pitch and roll (`matrix4x3_rotation_to_angles`, M
+/// `0x1401EBC60`, Ares `math/matrix_math.cpp:297`), from forward, left, up.
+#[pyfunction(name = "rotation_to_angles")]
+pub fn math_matrix_math_rotation_to_angles(basis: Vec<Vec<f32>>) -> PyResult<PyRealEulerAngles3d> { Ok(PyRealEulerAngles3d(blam_tags::math::matrix_math::rotation_to_angles(__seq_to_array::<_, 3>(basis.into_iter().map(|v| Ok(__seq_to_array::<_, 3>(v)?)).collect::<PyResult<Vec<_>>>()?)?))) }
+
+/// `transition_function_evaluate @0x180346C60` (halo3.dll `sub_1801713CC`).
+/// 
+/// `function_type == 0` → identity (returns the clamped input). Types 1..=7
+/// index the LUT with the engine's exact `idx = (int)(x*1023 - 0.1 + 0.5)`
+/// rounding and a fractional lerp between adjacent entries; the result is
+/// clamped to `[0, 1]`. The input is held as halo3.dll `sub_1801713CC`
+/// holds it, `a >= 0 ? fminf(1, a) : 0`, so NaN reads as 0.
+#[pyfunction(name = "transition_function_evaluate")]
+pub fn math_periodic_functions_transition_function_evaluate(function_index: u8, value: f32) -> f32 { blam_tags::math::periodic_functions::transition_function_evaluate(function_index, value) }
+
+/// `periodic_function_evaluate @0x180346AC0` (halo3.dll `sub_1801712A8`).
+/// 
+/// `function_type == 0` → constant 1.0. Types 1..=11 scale `time` by the
+/// engine constant `36.57143`, round-and-mask to a 1024-wide phase index, and
+/// lerp adjacent entries with wraparound. Types 6 and 7 (the slide / sawtooth
+/// family, mask `0xC0`) get the engine's wrap-blend so a near-1 → near-0 step
+/// interpolates through the top instead of collapsing.
+#[pyfunction(name = "periodic_function_evaluate")]
+pub fn math_periodic_functions_periodic_function_evaluate(function_index: u8, time: f32) -> f32 { blam_tags::math::periodic_functions::periodic_function_evaluate(function_index, time) }
+
+/// MCC `transition_function_evaluate` (0x80CC70). The table rows match the
+/// H3+ ones byte for byte; the index arithmetic differs (it truncates).
+#[pyfunction(name = "transition_function_evaluate")]
+pub fn math_periodic_functions_halo2_transition_function_evaluate(index: u8, value: f32) -> f32 { blam_tags::math::periodic_functions_halo2::transition_function_evaluate(index, value) }
+
+/// MCC `periodic_function_evaluate` (0x80CAE0).
+#[pyfunction(name = "periodic_function_evaluate")]
+pub fn math_periodic_functions_halo2_periodic_function_evaluate(index: u8, value: f32) -> f32 { blam_tags::math::periodic_functions_halo2::periodic_function_evaluate(index, value) }
+
+#[pyfunction(name = "dot")]
+pub fn math_real_math_dot(a: Vec<f32>, b: Vec<f32>) -> PyResult<f32> { Ok(blam_tags::math::real_math::dot(__seq_to_array::<_, 3>(a)?, __seq_to_array::<_, 3>(b)?)) }
+
+#[pyfunction(name = "cross")]
+pub fn math_real_math_cross(a: Vec<f32>, b: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::cross(__seq_to_array::<_, 3>(a)?, __seq_to_array::<_, 3>(b)?).to_vec()) }
+
+#[pyfunction(name = "plus")]
+pub fn math_real_math_plus(a: Vec<f32>, b: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::plus(__seq_to_array::<_, 3>(a)?, __seq_to_array::<_, 3>(b)?).to_vec()) }
+
+#[pyfunction(name = "minus")]
+pub fn math_real_math_minus(a: Vec<f32>, b: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::minus(__seq_to_array::<_, 3>(a)?, __seq_to_array::<_, 3>(b)?).to_vec()) }
+
+#[pyfunction(name = "scaled")]
+pub fn math_real_math_scaled(a: Vec<f32>, by: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::scaled(__seq_to_array::<_, 3>(a)?, by).to_vec()) }
+
+#[pyfunction(name = "length")]
+pub fn math_real_math_length(a: Vec<f32>) -> PyResult<f32> { Ok(blam_tags::math::real_math::length(__seq_to_array::<_, 3>(a)?)) }
+
+#[pyfunction(name = "lerp")]
+pub fn math_real_math_lerp(a: f32, b: f32, t: f32) -> f32 { blam_tags::math::real_math::lerp(a, b, t) }
+
+/// Divided by its length, or as it is when it has none.
+#[pyfunction(name = "unit_or_unchanged")]
+pub fn math_real_math_unit_or_unchanged(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit_or_unchanged(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// As it is under a length of 1e-6, else divided by its length. Unlike
+/// `unit_or_unchanged`, a NaN length divides.
+#[pyfunction(name = "unit_unless_under_micro")]
+pub fn math_real_math_unit_unless_under_micro(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit_unless_under_micro(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// Times the reciprocal of its length from 1e-4 on, or as it is below.
+#[pyfunction(name = "unit_by_reciprocal")]
+pub fn math_real_math_unit_by_reciprocal(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit_by_reciprocal(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// Reach's normaliser (haloreach.dll `sub_18001FCFC`, Reach Sapien
+/// `0x140093E80`; `ida_q_reach.md` §1): `len = sqrt((x² + y²) + z²)`; as it
+/// is when `|len| < 1e-4`, else times `1 / len`. Unlike
+/// `unit_by_reciprocal`, a NaN length multiplies.
+#[pyfunction(name = "unit_unless_under_1e_4")]
+pub fn math_real_math_unit_unless_under_1e_4(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit_unless_under_1e_4(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// Times the reciprocal of its length, or as it is when it has none: what
+/// `unit_or_unchanged` does, with the game's multiply in place of its
+/// divide, which can round differently.
+#[pyfunction(name = "unit_by_reciprocal_or_unchanged")]
+pub fn math_real_math_unit_by_reciprocal_or_unchanged(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit_by_reciprocal_or_unchanged(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// Divided by its length from 1e-4 on, or none below.
+#[pyfunction(name = "checked_unit")]
+pub fn math_real_math_checked_unit(a: Vec<f32>) -> PyResult<Option<Vec<f32>>> { Ok(blam_tags::math::real_math::checked_unit(__seq_to_array::<_, 3>(a)?).map(|v| v.to_vec())) }
+
+/// Divided by its length, or none when it has none.
+#[pyfunction(name = "nonzero_unit")]
+pub fn math_real_math_nonzero_unit(a: Vec<f32>) -> PyResult<Option<Vec<f32>>> { Ok(blam_tags::math::real_math::nonzero_unit(__seq_to_array::<_, 3>(a)?).map(|v| v.to_vec())) }
+
+/// Divided by its length, or by 1e-6 when that is shorter.
+#[pyfunction(name = "clamped_unit")]
+pub fn math_real_math_clamped_unit(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::clamped_unit(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// Divided by its length above 1e-4, or straight up below.
+#[pyfunction(name = "unit_or_up")]
+pub fn math_real_math_unit_or_up(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit_or_up(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// `checked_unit`, or as it is (a NaN length too).
+#[pyfunction(name = "checked_unit_or_unchanged")]
+pub fn math_real_math_checked_unit_or_unchanged(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::checked_unit_or_unchanged(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// As it is under a length of 1e-4, else divided by its length; a NaN
+/// length divides. Halo CE's flares and Halo 2's lens flares.
+#[pyfunction(name = "unit_unless_tiny")]
+pub fn math_real_math_unit_unless_tiny(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit_unless_tiny(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// `normalize3d`: times the reciprocal of its length, or as it is under a
+/// length of 1e-4 (a NaN length multiplies), and the length. Halo CE's
+/// decals; Reach's decorator bake (Sapien `0x140093E80`) keeps the vector.
+#[pyfunction(name = "normalize3d")]
+pub fn math_real_math_normalize3d(a: Vec<f32>) -> PyResult<(Vec<f32>, f32)> { Ok({ let __t = blam_tags::math::real_math::normalize3d(__seq_to_array::<_, 3>(a)?); (__t.0.to_vec(), __t.1) }) }
+
+/// Divided by its length, or `[1, 0]` under a length of 1e-4 (a NaN length
+/// divides). Halo CE's screen fog.
+#[pyfunction(name = "unit2_or_x")]
+pub fn math_real_math_unit2_or_x(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit2_or_x(__seq_to_array::<_, 2>(a)?).to_vec()) }
+
+/// Times the reciprocal of its length above 1e-12, or as it is (a NaN
+/// length too). The sound scenery's and light placement's directions.
+#[pyfunction(name = "unit_by_reciprocal_over_pico")]
+pub fn math_real_math_unit_by_reciprocal_over_pico(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit_by_reciprocal_over_pico(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// How far `a` is from `b`: the length of `a − b`.
+#[pyfunction(name = "distance")]
+pub fn math_real_math_distance(a: Vec<f32>, b: Vec<f32>) -> PyResult<f32> { Ok(blam_tags::math::real_math::distance(__seq_to_array::<_, 3>(a)?, __seq_to_array::<_, 3>(b)?)) }
+
+/// The square of how far `a` is from `b`.
+#[pyfunction(name = "distance_squared")]
+pub fn math_real_math_distance_squared(a: Vec<f32>, b: Vec<f32>) -> PyResult<f32> { Ok(blam_tags::math::real_math::distance_squared(__seq_to_array::<_, 3>(a)?, __seq_to_array::<_, 3>(b)?)) }
+
+/// `a + b·k`.
+#[pyfunction(name = "plus_scaled")]
+pub fn math_real_math_plus_scaled(a: Vec<f32>, b: Vec<f32>, k: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::plus_scaled(__seq_to_array::<_, 3>(a)?, __seq_to_array::<_, 3>(b)?, k).to_vec()) }
+
+/// `v` turned by the quaternion `q` (`[i, j, k, w]`): with `u` its vector
+/// part and `t = 2(u × v)`, `v + w·t + u × t`, summed left to right. Halo 4's
+/// decorator placements and Havok's shapes.
+#[pyfunction(name = "quaternion_rotate")]
+pub fn math_real_math_quaternion_rotate(q: Vec<f32>, v: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::quaternion_rotate(__seq_to_array::<_, 4>(q)?, __seq_to_array::<_, 3>(v)?).to_vec()) }
+
+/// `perpendicular3d`: a vector square to `a`, from its two largest parts.
+/// Halo 2's, ties included (halo2_tag_test `sub_41E220`, which its decal
+/// and decorator model builders call), and Halo 3's, ties included (MCC
+/// halo3.dll 0x18009F954; Ares `real_math.cpp` 318).
+#[pyfunction(name = "perpendicular")]
+pub fn math_real_math_perpendicular(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::perpendicular(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// `rotate_vector_about_axis`: `vector` turned about the unit `axis` by the
+/// angle whose sine and cosine are given (Rodrigues), summed as
+/// `v·cos + (axis × v)·sin + axis·(axis·v)(1 − cos)`. Halo 2 and Halo 3's
+/// cloth, winds and leaves.
+#[pyfunction(name = "rotate_about")]
+pub fn math_real_math_rotate_about(vector: Vec<f32>, axis: Vec<f32>, sine: f32, cosine: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::rotate_about(__seq_to_array::<_, 3>(vector)?, __seq_to_array::<_, 3>(axis)?, sine, cosine).to_vec()) }
+
+/// `rotate_about` with the terms summed axis first, as Reach's antennas
+/// have it (`sub_421A90`): `axis·(axis·v)(1 − cos) + v·cos + (axis × v)·sin`.
+#[pyfunction(name = "rotate_about_axis_first")]
+pub fn math_real_math_rotate_about_axis_first(vector: Vec<f32>, axis: Vec<f32>, sine: f32, cosine: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::rotate_about_axis_first(__seq_to_array::<_, 3>(vector)?, __seq_to_array::<_, 3>(axis)?, sine, cosine).to_vec()) }
+
+/// `rotate_about` with `1 − cos` applied last, after `axis·(axis·v)`, as
+/// Halo CE's effects have it.
+#[pyfunction(name = "rotate_about_scaled_last")]
+pub fn math_real_math_rotate_about_scaled_last(vector: Vec<f32>, axis: Vec<f32>, sine: f32, cosine: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::rotate_about_scaled_last(__seq_to_array::<_, 3>(vector)?, __seq_to_array::<_, 3>(axis)?, sine, cosine).to_vec()) }
+
+/// `vector` through `matrix4x3_rotation_from_axis_and_angle` (Ares
+/// `math/matrix_math.cpp:140`): the turn about the unit `axis` built as a
+/// matrix first, then applied. Halo CE's and Halo 3's decals.
+#[pyfunction(name = "rotate_about_by_matrix")]
+pub fn math_real_math_rotate_about_by_matrix(vector: Vec<f32>, axis: Vec<f32>, sine: f32, cosine: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::rotate_about_by_matrix(__seq_to_array::<_, 3>(vector)?, __seq_to_array::<_, 3>(axis)?, sine, cosine).to_vec()) }
+
+/// `vector` in the basis `axes`: `axes[0]·x + axes[1]·y + axes[2]·z`, summed
+/// left to right.
+#[pyfunction(name = "basis_apply")]
+pub fn math_real_math_basis_apply(axes: Vec<Vec<f32>>, arg1: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::basis_apply(&__seq_to_array::<_, 3>(axes.into_iter().map(|v| Ok(__seq_to_array::<_, 3>(v)?)).collect::<PyResult<Vec<_>>>()?)?, __seq_to_array::<_, 3>(arg1)?).to_vec()) }
+
+/// Divided by its length when that is over `floor`, else none (NaN
+/// included). With 1e-6: the AI debug draw's facings, and with
+/// `.unwrap_or` straight up Campaign Evolved's Unreal vertex normals.
+#[pyfunction(name = "unit_above")]
+pub fn math_real_math_unit_above(a: Vec<f32>, floor: f32) -> PyResult<Option<Vec<f32>>> { Ok(blam_tags::math::real_math::unit_above(__seq_to_array::<_, 3>(a)?, floor).map(|v| v.to_vec())) }
+
+/// Divided by its length when that is over `floor`, else as it is (NaN
+/// included): `unit_above` keeping a short vector. Reach's screen-space
+/// light frames (1e-6).
+#[pyfunction(name = "unit_above_or_unchanged")]
+pub fn math_real_math_unit_above_or_unchanged(a: Vec<f32>, floor: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit_above_or_unchanged(__seq_to_array::<_, 3>(a)?, floor).to_vec()) }
+
+/// Times the reciprocal of its length when that is over `floor`, else none
+/// (NaN included): `unit_above` with a multiply in place of the divide,
+/// which can round differently. The debug glyphs (1e-6) and the editor's
+/// gizmo (1e-8).
+#[pyfunction(name = "unit_by_reciprocal_above")]
+pub fn math_real_math_unit_by_reciprocal_above(a: Vec<f32>, floor: f32) -> PyResult<Option<Vec<f32>>> { Ok(blam_tags::math::real_math::unit_by_reciprocal_above(__seq_to_array::<_, 3>(a)?, floor).map(|v| v.to_vec())) }
+
+/// Divided by its length, with no guard: a zero vector gives NaN. Halo 2's
+/// water reflection frame and sky-flare rays.
+#[pyfunction(name = "unit_unchecked")]
+pub fn math_real_math_unit_unchecked(a: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::unit_unchecked(__seq_to_array::<_, 3>(a)?).to_vec()) }
+
+/// `a + (b − a)·t` on each axis: `lerp` for points. The player view
+/// tests' blends across a planar quad.
+#[pyfunction(name = "lerp_points")]
+pub fn math_real_math_lerp_points(a: Vec<f32>, b: Vec<f32>, t: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::lerp_points(__seq_to_array::<_, 3>(a)?, __seq_to_array::<_, 3>(b)?, t).to_vec()) }
+
+/// Divided by its length, or by `floor` when that is shorter: `clamped_unit`
+/// with another floor (a NaN length divides by `floor`). The viewport's
+/// camera axes (`f32::MIN_POSITIVE`).
+#[pyfunction(name = "clamped_unit_at")]
+pub fn math_real_math_clamped_unit_at(a: Vec<f32>, floor: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::real_math::clamped_unit_at(__seq_to_array::<_, 3>(a)?, floor).to_vec()) }
+
+/// The games' `x >= 0 ? fminf(1, x) : 0`: `x` held to `[0, 1]`, NaN to 0
+/// (halo3.dll `sub_1801713CC`'s input; Halo 2's function evaluators).
+#[pyfunction(name = "saturate")]
+pub fn math_real_math_saturate(x: f32) -> f32 { blam_tags::math::real_math::saturate(x) }
+
+/// `UDec4N` (H4 fmt 19) — 4-byte packed, 10/10/10 unsigned for XYZ
+/// (/ 1023) and 2 bits unsigned for W (/ 3).
+#[pyfunction(name = "unpack_udec4n")]
+pub fn math_unit_vector_quantization_unpack_udec4n(v: u32) -> Vec<f32> { blam_tags::math::unit_vector_quantization::unpack_udec4n(v).to_vec() }
+
+/// `DHEN3N` (H4 fmt 14) — 4-byte packed, **signed** 10/11/11 in 2's
+/// complement, divisors 511 / 1023 / 1023. Output in `[-1, +1]`.
+#[pyfunction(name = "unpack_dhen3n")]
+pub fn math_unit_vector_quantization_unpack_dhen3n(v: u32) -> Vec<f32> { blam_tags::math::unit_vector_quantization::unpack_dhen3n(v).to_vec() }
+
+/// `DEC3N` (H4 fmt 17) — 4-byte packed, **signed** 10/10/10 in 2's
+/// complement (high 2 bits typically reserved / tangent sign).
+/// Divisor 511 for all three components. Output in `[-1, +1]`.
+#[pyfunction(name = "unpack_dec3n")]
+pub fn math_unit_vector_quantization_unpack_dec3n(v: u32) -> Vec<f32> { blam_tags::math::unit_vector_quantization::unpack_dec3n(v).to_vec() }
+
+/// HLSL `PackDec3N`: each of x, y, z clamped to −1..1, × 511, truncated,
+/// ten bits each from bit 0 (Halo 4's GPU particle state).
+#[pyfunction(name = "pack_dec3n")]
+pub fn math_unit_vector_quantization_pack_dec3n(x: f32, y: f32, z: f32) -> u32 { blam_tags::math::unit_vector_quantization::pack_dec3n(x, y, z) }
+
+/// UHenD3N (M `0x140410840`): each of x, y, z clamped to [0, 1]; x and y
+/// × 2047, z × 1023, truncated; `x | y << 11 | z << 22`.
+#[pyfunction(name = "pack_uhend3n")]
+pub fn math_unit_vector_quantization_pack_uhend3n(v: Vec<f32>) -> PyResult<u32> { Ok(blam_tags::math::unit_vector_quantization::pack_uhend3n(__seq_to_array::<_, 3>(v)?)) }
+
+/// What the shader decodes from UHenD3N.
+#[pyfunction(name = "unpack_uhend3n")]
+pub fn math_unit_vector_quantization_unpack_uhend3n(d: u32) -> Vec<f32> { blam_tags::math::unit_vector_quantization::unpack_uhend3n(d).to_vec() }
+
 /// Parse an ASCII group-tag string (1-4 chars, e.g. `"bipd"` or
 /// `"mo"`) into the BE-packed `u32` form used on disk. Short tags are
 /// right-padded with spaces to 4 bytes. Returns `None` if the input
@@ -1616,19 +2698,131 @@ pub fn parse_group_tag(s: String) -> Option<u32> { blam_tags::tag_files::tag_fie
 #[pyfunction]
 pub fn format_group_tag(tag: u32) -> String { blam_tags::tag_files::tag_fields::format_group_tag(tag) }
 
+/// `real_rgb_color_to_real_hsv_color`, the same in Halo CE (tag_test
+/// `0x4E6B80`, Sapien `sub_578280`) and Halo 2 (`0x4B7F40`): hue in 0..1,
+/// 0 when the saturation is 0; a tiny negative hue can round to exactly 1
+/// after its `+ 1`, as in the games.
+#[pyfunction(name = "rgb_to_hsv")]
+pub fn math_color_math_rgb_to_hsv(arg0: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::color_math::rgb_to_hsv(__seq_to_array::<_, 3>(arg0)?).to_vec()) }
+
+/// Halo CE's hsv→rgb (inlined in tag_test's `rgb_colors_interpolate`
+/// `0x4E6DC0`; Sapien `sub_5783C0`): `None` at a hue of exactly 1 (sector
+/// 6), where the game's switch has no case and writes nothing, so the
+/// caller's colour keeps the value it held.
+#[pyfunction(name = "hsv_to_rgb_halo1")]
+pub fn math_color_math_hsv_to_rgb_halo1(hsv: Vec<f32>) -> PyResult<Option<Vec<f32>>> { Ok(blam_tags::math::color_math::hsv_to_rgb_halo1(__seq_to_array::<_, 3>(hsv)?).map(|v| v.to_vec())) }
+
+/// Halo 2's `hsv_to_rgb` (`0x4B7BE0`), which Halo 3 shares
+/// (ida_change_colors.md): at a hue of exactly 1 it asserts `unreachable`
+/// and falls through into case 5 with f = 0, giving (v, p, v).
+#[pyfunction(name = "hsv_to_rgb_halo2")]
+pub fn math_color_math_hsv_to_rgb_halo2(hsv: Vec<f32>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::color_math::hsv_to_rgb_halo2(__seq_to_array::<_, 3>(hsv)?).to_vec()) }
+
+/// `rgb_colors_interpolate`'s RGB blend: `a*(1-t) + b*t`, as both games
+/// round it.
+#[pyfunction(name = "rgb_blend")]
+pub fn math_color_math_rgb_blend(lower: Vec<f32>, upper: Vec<f32>, t: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::color_math::rgb_blend(__seq_to_array::<_, 3>(lower)?, __seq_to_array::<_, 3>(upper)?, t).to_vec()) }
+
+/// Halo 2's `rgb_colors_interpolate` (`0x4B80C0`), which Halo 3 shares:
+/// `lower` to `upper` by `t`, in HSV when `flags.hsv`, the hue the short way
+/// round unless `flags.long_way`.
+#[pyfunction(name = "rgb_colors_interpolate_halo2")]
+pub fn math_color_math_rgb_colors_interpolate_halo2(flags: PyRgbInterpolation, lower: Vec<f32>, upper: Vec<f32>, t: f32) -> PyResult<Vec<f32>> { Ok(blam_tags::math::color_math::rgb_colors_interpolate_halo2(flags.0, __seq_to_array::<_, 3>(lower)?, __seq_to_array::<_, 3>(upper)?, t).to_vec()) }
+
+/// Rec. 601 luma, `0.299 R + 0.587 G + 0.114 B` summed red first: Reach's
+/// chocolate mountain and its lightmap shadows' direction weight.
+#[pyfunction(name = "luma_601")]
+pub fn math_color_math_luma_601(c: Vec<f32>) -> PyResult<f32> { Ok(blam_tags::math::color_math::luma_601(__seq_to_array::<_, 3>(c)?)) }
+
+/// `real_rgb_color_brightness` (Halo CE MCC `0x4E6B40`): the Rec. 601
+/// weights summed green first, which rounds apart from `luma_601`.
+#[pyfunction(name = "rgb_brightness_halo1")]
+pub fn math_color_math_rgb_brightness_halo1(c: Vec<f32>) -> PyResult<f32> { Ok(blam_tags::math::color_math::rgb_brightness_halo1(__seq_to_array::<_, 3>(c)?)) }
+
+/// Halo 2's object-lighting luminance, `0.3 R + 0.59 G + 0.11 B`.
+#[pyfunction(name = "rgb_luminance_halo2")]
+pub fn math_color_math_rgb_luminance_halo2(c: Vec<f32>) -> PyResult<f32> { Ok(blam_tags::math::color_math::rgb_luminance_halo2(__seq_to_array::<_, 3>(c)?)) }
+
+/// `0.212656 R + 0.715158 G + 0.0721856 B`: Halo 3's light probes.
+#[pyfunction(name = "rgb_luminance_halo3")]
+pub fn math_color_math_rgb_luminance_halo3(c: Vec<f32>) -> PyResult<f32> { Ok(blam_tags::math::color_math::rgb_luminance_halo3(__seq_to_array::<_, 3>(c)?)) }
+
+/// Halo 4's luminance: `LUMINANCE_HALO4` summed red first.
+#[pyfunction(name = "rgb_luminance_halo4")]
+pub fn math_color_math_rgb_luminance_halo4(c: Vec<f32>) -> PyResult<f32> { Ok(blam_tags::math::color_math::rgb_luminance_halo4(__seq_to_array::<_, 3>(c)?)) }
+
+/// sRGB's piecewise encode of a linear channel, clamped to 0..1 first.
+#[pyfunction(name = "linear_to_srgb")]
+pub fn math_color_math_linear_to_srgb(c: f32) -> f32 { blam_tags::math::color_math::linear_to_srgb(c) }
+
+/// sRGB's piecewise decode of a channel, clamped to 0..1 first: the
+/// inverse of `linear_to_srgb`.
+#[pyfunction(name = "srgb_to_linear")]
+pub fn math_color_math_srgb_to_linear(c: f32) -> f32 { blam_tags::math::color_math::srgb_to_linear(c) }
+
+/// ODST's linear → sRGB (`0x14062E4B0`), clamped to [0, 1].
+#[pyfunction(name = "linear_to_srgb_odst")]
+pub fn math_color_math_linear_to_srgb_odst(a: f32) -> f32 { blam_tags::math::color_math::linear_to_srgb_odst(a) }
+
+/// `color_degamma` (MCC `sub_14041A4E0`): clamped to 0..1, then x^2.2.
+#[pyfunction(name = "color_degamma")]
+pub fn math_color_math_color_degamma(value: f32) -> f32 { blam_tags::math::color_math::color_degamma(value) }
+
+/// IEEE 754 binary16 → binary32, exactly: zero, subnormals, infinity, and
+/// NaN with its payload kept. Built from the bits rather than through `powi`,
+/// which the bitmap and texture decoders each used to spell out their own way —
+/// `half::f16::to_f32` gives the same value for every one of the 65,536
+/// inputs, but quiets NaNs, and geometry read from a tag may be written back.
+#[pyfunction(name = "half_to_f32")]
+pub fn math_floating_point_tools_half_to_f32(h: u16) -> f32 { blam_tags::math::floating_point_tools::half_to_f32(h) }
+
+/// The RGBE colour of a lit instance (T `0x140C4AF00` step 7): `m = max`;
+/// `E = floor(4·log2 m) + 1`; rgb `trunc(clamp(c·255/2^(E/4), 0, 255))`;
+/// a `clamp(E + 127, 0, 255)`; zeros when `m ≤ 1e-32`. The shader reads
+/// `rgb/255 · 2^(a/4 − 31.75)`.
+#[pyfunction(name = "encode_rgbe_halo3")]
+pub fn math_floating_point_tools_encode_rgbe_halo3(c: Vec<f32>) -> PyResult<Vec<u8>> { Ok(blam_tags::math::floating_point_tools::encode_rgbe_halo3(__seq_to_array::<_, 3>(c)?).to_vec()) }
+
+/// What the shader reads back from an RGBE colour.
+#[pyfunction(name = "decode_rgbe")]
+pub fn math_floating_point_tools_decode_rgbe(b: std::borrow::Cow<'_, [u8]>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::floating_point_tools::decode_rgbe(__seq_to_array::<_, 4>(b.into_owned())?).to_vec()) }
+
 const _: fn() = || { let _ = std::mem::size_of::<PyTagBlock>(); };
 const _: fn() = || { let _ = std::mem::size_of::<PyTagField>(); };
 const _: fn() = || { let _ = std::mem::size_of::<PyTagFile>(); };
 const _: fn() = || { let _ = std::mem::size_of::<PyTagStruct>(); };
 
-/// Register every generated class on the extension module.
+/// Register every generated class on the extension module, and every
+/// generated function on the module (or submodule) its Rust path names.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyAabb>()?;
+    #[cfg(feature = "iostore")]
+    m.add_class::<PyAddedContainer>()?;
     m.add_class::<PyApiInteropData>()?;
     m.add_class::<PyArgbColor>()?;
+    m.add_class::<PyBoundingSphere>()?;
+    #[cfg(feature = "iostore")]
+    m.add_class::<PyContainerContents>()?;
+    #[cfg(feature = "iostore")]
+    m.add_class::<PyContainerPackageIndex>()?;
+    #[cfg(feature = "iostore")]
+    m.add_class::<PyContainerTag>()?;
+    #[cfg(feature = "iostore")]
+    m.add_class::<PyContainerTagIndex>()?;
     m.add_class::<PyEndian>()?;
     m.add_class::<PyGame>()?;
+    m.add_class::<PyGameFamily>()?;
     m.add_class::<PyGameId>()?;
+    m.add_class::<PyJmaKind>()?;
+    m.add_class::<PyKitLayout>()?;
     m.add_class::<PyMatrix4>()?;
+    m.add_class::<PyModelVariantRegionChoice>()?;
+    #[cfg(feature = "iostore")]
+    m.add_class::<PyMountedContainer>()?;
+    #[cfg(feature = "iostore")]
+    m.add_class::<PyMountedContainerSet>()?;
+    #[cfg(feature = "iostore")]
+    m.add_class::<PyMountedContainerTag>()?;
     m.add_class::<PyPoint2d>()?;
     m.add_class::<PyRealAhsvColor>()?;
     m.add_class::<PyRealArgbColor>()?;
@@ -1650,15 +2844,172 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRealVector3d>()?;
     m.add_class::<PyRectangle2d>()?;
     m.add_class::<PyRgbColor>()?;
+    m.add_class::<PyRgbInterpolation>()?;
+    #[cfg(feature = "iostore")]
+    m.add_class::<PyShippedTagIndex>()?;
     m.add_class::<PyShortBounds>()?;
+    m.add_class::<PySphereTest>()?;
     m.add_class::<PyStringIdData>()?;
+    m.add_class::<PyTagEntry>()?;
     m.add_class::<PyTagFieldType>()?;
     m.add_class::<PyTagFileHeader>()?;
+    m.add_class::<PyTagFileScanProgress>()?;
     m.add_class::<PyTagReferenceData>()?;
     m.add_class::<PyUnknownGameId>()?;
     m.add_function(pyo3::wrap_pyfunction!(parse_group_tag, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(format_group_tag, m)?)?;
     m.add("AngleBounds", m.getattr("RealBounds")?)?;
     m.add("FractionBounds", m.getattr("RealBounds")?)?;
+    {
+        let m1 = PyModule::new(m.py(), "blam_tags.animation")?;
+        m1.add_function(pyo3::wrap_pyfunction!(animation_jma_version, &m1)?)?;
+        m.add("animation", &m1)?;
+        m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.animation", &m1)?;
+    }
+    {
+        let m1 = PyModule::new(m.py(), "blam_tags.math")?;
+        {
+            let m2 = PyModule::new(m.py(), "blam_tags.math.color_math")?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_clamp_unit_to_u8, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_rgb_to_hsv, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_hsv_to_rgb_halo1, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_hsv_to_rgb_halo2, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_rgb_blend, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_rgb_colors_interpolate_halo2, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_luma_601, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_rgb_brightness_halo1, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_rgb_luminance_halo2, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_rgb_luminance_halo3, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_rgb_luminance_halo4, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_linear_to_srgb, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_srgb_to_linear, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_linear_to_srgb_odst, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_color_degamma, &m2)?)?;
+            m1.add("color_math", &m2)?;
+            m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.math.color_math", &m2)?;
+        }
+        {
+            let m2 = PyModule::new(m.py(), "blam_tags.math.floating_point_tools")?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_encode_rgbe_odst, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_encode_rgbk_halo4, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_encode_rgbe_signed_pc, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_frexp, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_f32_to_half, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_half_to_f32, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_encode_rgbe_halo3, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_decode_rgbe, &m2)?)?;
+            m1.add("floating_point_tools", &m2)?;
+            m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.math.floating_point_tools", &m2)?;
+        }
+        {
+            let m2 = PyModule::new(m.py(), "blam_tags.math.matrix_math")?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_axis_of, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_place_of, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_matrix_of, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_rigid_inverse, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_rows_transform_point, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_rotate_by_rows, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_translation, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_scale_translation, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_transform_point, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_transform_vector, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_max_axis_scale, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_compose, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_affine_inverse, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_frame, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_euler_basis, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_quaternion_basis, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_quaternion_to_euler_angles, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_matrix3x3_rotation_to_quaternion, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_matrix_math_rotation_to_angles, &m2)?)?;
+            m1.add("matrix_math", &m2)?;
+            m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.math.matrix_math", &m2)?;
+        }
+        {
+            let m2 = PyModule::new(m.py(), "blam_tags.math.periodic_functions")?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_periodic_functions_transition_function_evaluate, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_periodic_functions_periodic_function_evaluate, &m2)?)?;
+            m1.add("periodic_functions", &m2)?;
+            m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.math.periodic_functions", &m2)?;
+        }
+        {
+            let m2 = PyModule::new(m.py(), "blam_tags.math.periodic_functions_halo2")?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_periodic_functions_halo2_transition_function_evaluate, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_periodic_functions_halo2_periodic_function_evaluate, &m2)?)?;
+            m1.add("periodic_functions_halo2", &m2)?;
+            m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.math.periodic_functions_halo2", &m2)?;
+        }
+        {
+            let m2 = PyModule::new(m.py(), "blam_tags.math.real_math")?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_dot, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_cross, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_plus, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_minus, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_scaled, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_length, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_lerp, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_or_unchanged, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_unless_under_micro, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_by_reciprocal, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_unless_under_1e_4, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_by_reciprocal_or_unchanged, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_checked_unit, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_nonzero_unit, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_clamped_unit, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_or_up, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_checked_unit_or_unchanged, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_unless_tiny, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_normalize3d, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit2_or_x, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_by_reciprocal_over_pico, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_distance, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_distance_squared, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_plus_scaled, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_quaternion_rotate, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_perpendicular, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_rotate_about, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_rotate_about_axis_first, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_rotate_about_scaled_last, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_rotate_about_by_matrix, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_basis_apply, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_above, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_above_or_unchanged, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_by_reciprocal_above, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_unit_unchecked, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_lerp_points, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_clamped_unit_at, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_real_math_saturate, &m2)?)?;
+            m1.add("real_math", &m2)?;
+            m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.math.real_math", &m2)?;
+        }
+        {
+            let m2 = PyModule::new(m.py(), "blam_tags.math.unit_vector_quantization")?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_unit_vector_quantization_unpack_udec4n, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_unit_vector_quantization_unpack_dhen3n, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_unit_vector_quantization_unpack_dec3n, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_unit_vector_quantization_pack_dec3n, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_unit_vector_quantization_pack_uhend3n, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_unit_vector_quantization_unpack_uhend3n, &m2)?)?;
+            m1.add("unit_vector_quantization", &m2)?;
+            m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.math.unit_vector_quantization", &m2)?;
+        }
+        m.add("math", &m1)?;
+        m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.math", &m1)?;
+    }
+    #[cfg(feature = "iostore")]
+    {
+        let m1 = PyModule::new(m.py(), "blam_tags.tag_file_backends")?;
+        {
+            let m2 = PyModule::new(m.py(), "blam_tags.tag_file_backends.tag_files_iostore")?;
+            m2.add_function(pyo3::wrap_pyfunction!(tag_file_backends_tag_files_iostore_container_ref_key, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(tag_file_backends_tag_files_iostore_container_package_name, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(tag_file_backends_tag_files_iostore_container_tag_path, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(tag_file_backends_tag_files_iostore_strip_tags_root, &m2)?)?;
+            m1.add("tag_files_iostore", &m2)?;
+            m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.tag_file_backends.tag_files_iostore", &m2)?;
+        }
+        m.add("tag_file_backends", &m1)?;
+        m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.tag_file_backends", &m1)?;
+    }
     Ok(())
 }

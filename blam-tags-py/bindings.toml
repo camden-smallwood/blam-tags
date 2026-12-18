@@ -12,6 +12,30 @@ python_module = "blam_tags"
 #---------------------------------------------------------------------------
 # Modules
 #---------------------------------------------------------------------------
+# Keyed by module path without the crate name, over `blam-tags` and the
+# `blam-tags-core` it re-exports: `[module.math]`, or
+# `[module."tag_files::tag_fields"]` for a nested one. A key covers its module
+# and every module under it, and the longest covering key wins, so a nested
+# key overrides its ancestor for its own subtree. Every public top-level
+# module needs a key of its own; nested keys are optional, but each must name
+# a public module that exists.
+#
+# Where the bindings land in Python:
+# - Every class sits at the top of `blam_tags` (`blam_tags.RealPoint3d`),
+#   whatever module defines it. Class names are unique across the crates
+#   (the generator refuses two of one name), and the classes bound before
+#   the submodules existed keep importing as they did.
+# - Every free function sits in the Python submodule that mirrors its
+#   shortest public Rust path: `blam_tags::math::real_math::dot` is
+#   `blam_tags.math.real_math.dot`, and Halo 2's and Halo 3's
+#   `periodic_function_evaluate` are `blam_tags.math.periodic_functions_halo2`
+#   and `blam_tags.math.periodic_functions`. A function re-exported at a
+#   crate root (`blam_tags::parse_group_tag`) sits at the top of `blam_tags`.
+#   `import blam_tags.math.real_math` works; each submodule has its stubs
+#   under `python/blam_tags/`, beside the package's `__init__.pyi`.
+# - A binding whose module or item sits behind an engine feature is compiled
+#   under the blam-tags-py feature that enables it (`iostore`), so the wheel
+#   still builds with `--no-default-features`.
 
 # Spike scope: `math` is self-contained, has no lifetime-parameterized types,
 # and exercises tuple structs, associated constants, operator overloading, and
@@ -19,6 +43,7 @@ python_module = "blam_tags"
 # remaining owned types across the crate are the same shapes again.
 [module.math]
 strategy = "auto"
+
 
 #---------------------------------------------------------------------------
 # Types
@@ -48,7 +73,7 @@ strategy = "auto"
 # Python methods. Its `root()`/`definitions()` accessors return
 # lifetime-parameterized facade types and are expected in COVERAGE.md as
 # unmapped until those are hand-written.
-[module.file]
+[module."tag_files::single_tag_file"]
 strategy = "auto"
 
 [module.error]
@@ -57,7 +82,7 @@ reason = "TagReadError surfaces as a generated Python exception, not a class"
 
 # `TagFieldType` is a 71-variant fieldless enum; the three sub-chunk payload
 # structs and the two group-tag helpers are ordinary. `TagFieldData` is not.
-[module.fields]
+[module."tag_files::tag_fields"]
 strategy = "auto"
 
 # 57 variants, none of them fieldless. It is never a Python class: the
@@ -81,7 +106,7 @@ reason = "primitive readers/writers; Python has `struct`"
 strategy = "skip"
 reason = "front-end text rendering and parsing of values; Python formats and parses values itself"
 
-[module.block_remap]
+[module."tag_files::tag_group_editing::block_references"]
 strategy = "skip"
 reason = "runs inside the block element operations, which keep indices pointing at their elements; nothing to call from Python"
 
@@ -100,7 +125,7 @@ strategy = "auto"
 # a `'static` pyclass. The four that carry the editing surface are re-expressed
 # as path handles in `src/manual/handles.rs`; the rest are reached through
 # them rather than exposed directly.
-[module.api]
+[module."tag_files::tag_groups"]
 strategy = "skip"
 reason = "lifetime-parameterized facade; reached through the hand-written path handles"
 
@@ -135,6 +160,11 @@ reason = "root of the facade; owns the edit log that invalidates stale handles"
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
+# The JMA text format's version per game: `blam_tags.animation.jma_version`
+# (re-exported at `blam_tags::animation`), and the `JmaKind` file kinds.
+[module."animation::jma"]
+strategy = "auto"
+
 [module.audio]
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
@@ -143,7 +173,7 @@ reason = "not bound yet (parity gap; see parity.toml)"
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
-[module.classic]
+[module."tag_files::tag_files_dx9"]
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
@@ -187,11 +217,11 @@ reason = "packing primitives for the collision BSP importer and verifier; script
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
-[module.schema_compare]
+[module."tag_files::schema_compare"]
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
-[module.schema_compat]
+[module."tag_files::schema_compat"]
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
@@ -248,38 +278,38 @@ reason = "not bound yet (parity gap; see parity.toml)"
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
-[module.definition]
+[module."tag_files::tag_group_definitions"]
 strategy = "skip"
 reason = "lifetime-parameterized schema facade; not bound yet (parity gap)"
 
 # Plumbing the facade and the importers are built on; nothing a Python caller
 # needs directly.
 
-[module.data]
+[module."tag_files::tag_data"]
 strategy = "skip"
 reason = "opaque per-tag storage, driven through the facade"
 
-[module.layout]
+[module."tag_files::tag_group_layout"]
 strategy = "skip"
 reason = "binary `blay` schema chunk; reached through TagFile"
 
-[module.schema]
+[module."tag_files::tag_group_table"]
 strategy = "skip"
 reason = "JSON schema import; reached through TagFile.new"
 
-[module.stream]
+[module."tag_files::tag_group_stream_runtime"]
 strategy = "skip"
 reason = "outer `tag!`/`want`/`info` chunks; reached through TagFile"
 
-[module.field_path]
+[module."tag_files::tag_field_locator"]
 strategy = "skip"
 reason = "the path handles take field paths as strings"
 
-[module.field_name]
+[module."tag_files::tag_field_names"]
 strategy = "skip"
 reason = "field-name markup parsing; names reach Python already cleaned"
 
-[module.data_text]
+[module."tag_files::tag_data_text"]
 strategy = "skip"
 reason = "not bound yet (parity gap; see parity.toml)"
 
@@ -307,11 +337,11 @@ reason = "Rust typing helpers over schema enums; Python sets enums by name"
 strategy = "skip"
 reason = "filesystem and definitions-folder helpers; Python has pathlib"
 
-[module.fs]
+[module."tag_files::files"]
 strategy = "skip"
 reason = "a folder walker; Python has os.walk and pathlib"
 
-[module.import_info]
+[module."tag_files::tag_import_definitions"]
 strategy = "skip"
 reason = "not bound yet: ImportFile borrows its tag's struct; TagFile.import_info reaches the same rows"
 
@@ -335,6 +365,37 @@ reason = "tangent-space helper used by the importers"
 strategy = "skip"
 reason = "triangle-strip helper used by geometry extraction"
 
-[module.index_targets]
+[module."tag_files::tag_group_editing::block_index_targets"]
 strategy = "skip"
 reason = "Editor annotation catalog and borrowed TagStruct target resolution; not part of the Python editing facade."
+
+# The tag system's modules live under `tag_files` in blam-tags-core. The
+# whole tree is skipped here, and the keys above override it for the parts
+# that are bound (`single_tag_file`, `tag_fields`) or skipped for a reason of
+# their own.
+[module.tag_files]
+strategy = "skip"
+reason = "the tag system's internals; reached through TagFile and the path handles"
+
+[module."tag_files::single_tag_file_layout"]
+strategy = "skip"
+reason = "the binary `blay` layout cache; reached through TagFile"
+
+[module."tag_files::tag_group_editing"]
+strategy = "skip"
+reason = "edit primitives the path handles call"
+
+[module.xsync]
+strategy = "skip"
+reason = "monolithic caches' resource sync state; not bound yet"
+
+# Model variant edits on a tag: `ModelVariantOp` and `apply_model_variant_op`.
+[module.models]
+strategy = "auto"
+
+# Reading tag files from loose folders and IoStore containers. Members whose
+# types are not bound (`&Path`, generic walkers, sources from skipped
+# modules) are listed in COVERAGE.md with the reason.
+[module.tag_file_backends]
+strategy = "auto"
+

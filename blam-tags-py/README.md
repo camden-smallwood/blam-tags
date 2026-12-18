@@ -9,7 +9,7 @@ files:
 | file | contents |
 |---|---|
 | `src/generated.rs` | the PyO3 wrapper classes |
-| `blam_tags.pyi` | Python type stubs |
+| `python/blam_tags/**/*.pyi` | Python type stubs: the package's `__init__.pyi`, and one per submodule (`blam_tags.math.real_math`, …) |
 | `COVERAGE.md` | what was bound, what was not, and why |
 
 All three are **checked in**. `blam-tags` itself is untouched and takes no

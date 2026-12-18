@@ -4,6 +4,42 @@
 import os
 from typing import ClassVar
 
+from . import animation as animation
+from . import math as math
+from . import tag_file_backends as tag_file_backends
+
+
+class Aabb:
+    """An axis-aligned box."""
+    min: list[float]
+    max: list[float]
+    def __init__(self, min: list[float], max: list[float]) -> None: ...
+    EMPTY: Aabb
+    def is_empty(self) -> bool:
+        """Whether the box holds no point."""
+    def with_point(self, p: list[float]) -> Aabb:
+        """The box grown to hold `p`."""
+    def union(self, other: Aabb) -> Aabb:
+        """The box around both."""
+    def center(self) -> list[float]: ...
+    def radius(self) -> float:
+        """Half the diagonal: the radius of the sphere about the centre that holds the box."""
+    def transformed(self, m: list[float]) -> Aabb:
+        """The box around this box's eight corners placed by `m`."""
+    def sphere(self) -> BoundingSphere:
+        """The sphere about the centre that holds the box."""
+    def __repr__(self) -> str: ...
+    def __copy__(self) -> Aabb: ...
+    def __deepcopy__(self, memo: object) -> Aabb: ...
+    def __getnewargs__(self) -> tuple[object, ...]: ...
+
+class AddedContainer:
+    """A container `TagSource::mount_additional_container` mounted: its index in the set and the tags it carries."""
+    container: int
+    tags: list[ContainerTag]
+    def __init__(self, container: int, tags: list[ContainerTag]) -> None: ...
+    def __repr__(self) -> str: ...
+    def __getnewargs__(self) -> tuple[object, ...]: ...
 
 class ApiInteropData:
     """Parsed form of a `ti][` api-interop chunk payload.  The 12-byte shape matches BCS's `s_tag_interop { descriptor, address, definition_address }`. `address` is the runtime pointer slot — BCS's writer zeroes it to `UINT_MAX` on save, so the canonical on-disk reset pattern is `{ 0, 0xFFFFFFFF, 0 }`.  `raw` preserves the payload verbatim so non-12-byte variants (if any exist in other games) still roundtrip byte-exactly; the three named fields are convenience accessors over the common case. `endian` is the wire endian the payload was read in — needed to decode the `u32` accessors for X360 / BE tags."""
@@ -39,6 +75,62 @@ class ArgbColor:
     def __deepcopy__(self, memo: object) -> ArgbColor: ...
     def __getnewargs__(self) -> tuple[object, ...]: ...
 
+class BoundingSphere:
+    """A bounding sphere."""
+    center: list[float]
+    radius: float
+    def __init__(self, center: list[float], radius: float) -> None: ...
+    def transformed(self, m: list[float]) -> BoundingSphere:
+        """The sphere placed by `m`: its centre moved, its radius grown by `m`'s longest axis."""
+    def __repr__(self) -> str: ...
+    def __copy__(self) -> BoundingSphere: ...
+    def __deepcopy__(self, memo: object) -> BoundingSphere: ...
+    def __getnewargs__(self) -> tuple[object, ...]: ...
+
+class ContainerContents:
+    """One container's tags and cooked packages."""
+    packages: list[tuple[str, str]]
+    """Each cooked package's name and its path in the container."""
+    tags: list[ContainerTag]
+    def __init__(self, packages: list[tuple[str, str]], tags: list[ContainerTag]) -> None: ...
+    def __repr__(self) -> str: ...
+    def __getnewargs__(self) -> tuple[object, ...]: ...
+
+class ContainerPackageIndex:
+    """Maps a cooked UE package name (`/Game/...`, lowercased) to the container payload holding it.  `ContainerTagIndex` only covers `.ubulk` tag payloads, which is all the tag editor needs. Campaign Evolved's audio, though, is reached by following *package imports* out of a tag's `.uasset` wrapper — tag → `BlamAudioSound` → `AkAudioEvent` — and those intermediates are ordinary cooked packages with no tag payload at all. This is the sibling index that makes those hops resolvable."""
+    def insert(self, package: str, container: int, rel_path: str) -> None:
+        """Record that `container` provides a cooked package, replacing what that container provided before."""
+    def lookup(self, package: str) -> tuple[int, str] | None:
+        """Resolve a `/Game/...` package name (any case) to its container payload."""
+    def remove(self, package: str, container: int) -> bool:
+        """Forget that `container` provides a package. Another container that also provides it — the game under a mod's deleted override — is read from then on."""
+    def len(self) -> int:
+        """Number of indexed packages."""
+    def is_empty(self) -> bool: ...
+    def __repr__(self) -> str: ...
+
+class ContainerTag:
+    """One tag a container carries, named as a mount names it."""
+    group_tag: int
+    logical_path: str
+    """The tag's path (`container_tag_path`): below the `Tags/` root, lower case, `\\`-separated, without an extension."""
+    rel_path: str
+    """The payload's path in the container, in its original case (container reads are case-sensitive)."""
+    def layer_key(self) -> str:
+        """`{group:08x}:{logical path}`: what containers layer a tag by, and the key of `ContainerTagIndex`."""
+    def __repr__(self) -> str: ...
+
+class ContainerTagIndex:
+    """Maps a tag reference (group + Halo-relative path) to the container payload the mount resolved it to. Keyed identically to `build_container_set`'s dedup key, so lookups agree with the browser tree by construction (and inherit its later-pack-wins layering for free)."""
+    def insert(self, key: str, container: int, rel_path: str) -> None:
+        """Record a mounted tag payload, keyed by group + logical path. Later inserts win, matching the mount loop's later-pack override."""
+    def container_for(self, key: str) -> int | None:
+        """The container the payload under the dedup `key` is read from now."""
+    def lookup(self, group_tag: int, reference: str) -> tuple[int, str] | None: ...
+    def remove(self, key: str) -> bool:
+        """Forget a payload that no longer exists. Takes the already-normalized dedup key, as `ContainerTagIndex::insert` does, so an add and a remove address the same row."""
+    def __repr__(self) -> str: ...
+
 class Endian:
     """Wire byte order. Carried at the top of every read function so the dispatching primitive helpers (`read_u16`, `read_u32`, etc.) pick the right `from_le_bytes` / `from_be_bytes` path.  Detected once per file in `blam_tags::TagFile::read` by peeking the fixed `BLAM` signature in both orientations, then threaded through the entire read tree. The value is also stored on the parsed `blam_tags::TagFile`: the classic writers keep it, while the MCC writer emits little-endian only and refuses a big-endian tag."""
     Le: ClassVar[Endian]
@@ -64,8 +156,23 @@ class Game:
         """The JMS text-format version this game's tools read/write."""
     def ass_version(self) -> int | None:
         """The ASS text-format version, or `None` for Halo 1 (no ASS format — Halo 1 BSP source is JMS)."""
-    def jma_version(self) -> int:
-        """The JMA-family (animation) text-format version this game's tools read/write, as their MCC tool.exe readers accept it:"""
+    def __repr__(self) -> str: ...
+
+class GameFamily:
+    """The engine generations whose code differs (`GameId::family`): one family serves several games where their engine code is the same."""
+    Halo1: ClassVar[GameFamily]
+    """Halo CE."""
+    Halo2: ClassVar[GameFamily]
+    """Halo 2."""
+    Halo3: ClassVar[GameFamily]
+    """Halo 3 and ODST."""
+    Reach: ClassVar[GameFamily]
+    """Halo: Reach."""
+    Halo4: ClassVar[GameFamily]
+    """Halo 4 and Halo 2 Anniversary Multiplayer."""
+    def __int__(self) -> int: ...
+    def is_dx9(self) -> bool:
+        """Halo CE's or Halo 2's: the families whose engines draw through D3D9 (the `_dx9` files); the others are gen3."""
     def __repr__(self) -> str: ...
 
 class GameId:
@@ -102,6 +209,48 @@ class GameId:
         """Which `blay` payload version this game's layout writer emits: 4 for Halo 4 and Halo 2 Anniversary Multiplayer, 3 for every other game. (Halo 5 tags save by patching their native bytes and never write a layout; 3 is only the default.) A constant in each engine's writer, not in the schema; see the measurements on the definitions importer's `persist_layout_version`."""
     def is_campaign_evolved(self) -> bool:
         """Whether this is Halo: Campaign Evolved."""
+    def family(self) -> GameFamily | None:
+        """The engine family whose code this game's runs; `None` for a game with no MCC engine of its own to follow (Campaign Evolved, Halo 5)."""
+    def __repr__(self) -> str: ...
+
+class JmaKind:
+    """JMA-family file extension — picked from the animation's `animation type` × `frame info type` × world-relative flag."""
+    Jmm: ClassVar[JmaKind]
+    """Base animation, no movement data."""
+    Jma: ClassVar[JmaKind]
+    """Base + dx/dy."""
+    Jmt: ClassVar[JmaKind]
+    """Base + dx/dy/dyaw."""
+    Jmz: ClassVar[JmaKind]
+    """Base + dx/dy/dz/dyaw."""
+    Jmo: ClassVar[JmaKind]
+    """Overlay animation."""
+    Jmr: ClassVar[JmaKind]
+    """Replacement animation."""
+    Jmw: ClassVar[JmaKind]
+    """World-relative (no movement, but selected via `internal_flags / world relative` rather than `animation type`)."""
+    def __int__(self) -> int: ...
+    def extension(self) -> str:
+        """Uppercase JMA-family file extension (no leading dot)."""
+    @staticmethod
+    def from_metadata(animation_type: str | None, frame_info_type: str | None, world_relative: bool) -> JmaKind:
+        """Pick the right JMA-family kind from the per-animation metadata."""
+    def file_extension(self, has_object_space_parents: bool) -> str:
+        """The file extension tool needs to rebuild this animation as it is."""
+    def folds_movement(self) -> bool:
+        """Whether this kind accumulates per-frame movement deltas into the root bone at write time. Only the base kinds with movement data (`Jma / Jmt / Jmz`) do; the rest emit per-bone transforms without any movement folding."""
+    def prepends_rest_pose(self) -> bool:
+        """`JMR / JMO` prepend a leading reference frame so Tool's importer can derive deltas/composition cleanly during re-build. For `JMR` the leading frame is the rest pose; for `JMO` it is the overlay's per-bone *reference* (static value where static-flagged, else rest) — both supplied to the writer as `defaults`. Overlay composition itself is done before the writer, by [`AnimationClip::overlay_pose`](super::AnimationClip::overlay_pose)."""
+    def appends_held_frame(self) -> bool:
+        """Base kinds (`JMM / JMA / JMT / JMZ`) and `JMW` append a duplicated trailing frame as the held terminal pose."""
+    def __repr__(self) -> str: ...
+
+class KitLayout:
+    """The three folders of a loose editing kit: the kit root (where its tools live and run from), its tags folder, and its data folder.  This is the one place a kit's root and data folder are worked out from its tags folder. Everything that needs either asks for the layout instead of taking the tags folder's parent or appending `data` itself, so the rule can change in one place."""
+    def data_is_root_data_folder(self) -> bool:
+        """Whether the data folder is the root's own `data` folder."""
+    def tags_is_root_tags_folder(self) -> bool:
+        """Whether the tags folder is the root's own `tags` folder, the only one the Halo 3-era tools can see: they open `tags\\...` relative to the folder they run in and take no option to look elsewhere."""
     def __repr__(self) -> str: ...
 
 class Matrix4:
@@ -114,6 +263,10 @@ class Matrix4:
     @staticmethod
     def from_loc_rot_scale(t: RealPoint3d, q: RealQuaternion, s: float) -> Matrix4:
         """Build `T * R * S` from a translation, rotation quaternion and a **uniform** scale — Blender's `Matrix.LocRotScale(loc, rot, Vector.Fill(3, scale))`."""
+    def transform_point(self, p: list[float]) -> list[float]:
+        """Transform a point (`M · [p, 1]`)."""
+    def transform_dir(self, d: list[float]) -> list[float]:
+        """Transform a direction by the upper-left 3×3 (`M · [d, 0]`): no translation, and any scale is kept, so a caller that wants a unit vector renormalizes."""
     def inverse(self) -> Matrix4:
         """Affine inverse. Assumes the bottom row is `[0,0,0,1]` (always true for products of `from_loc_rot_scale` matrices). Inverts the upper 3×3 via its adjugate and back-transforms the translation."""
     def decompose(self) -> tuple[RealPoint3d, RealQuaternion, float]:
@@ -123,6 +276,36 @@ class Matrix4:
     def __copy__(self) -> Matrix4: ...
     def __deepcopy__(self, memo: object) -> Matrix4: ...
     def __getnewargs__(self) -> tuple[object, ...]: ...
+
+class ModelVariantRegionChoice:
+    """A region of a variant and the permutation it uses, by name."""
+    region_name: str
+    permutation_name: str
+    def __init__(self, region_name: str, permutation_name: str) -> None: ...
+    def __repr__(self) -> str: ...
+    def __getnewargs__(self) -> tuple[object, ...]: ...
+
+class MountedContainer:
+    """One mounted IoStore pack within a `TagSource::IoStoreContainerSet`. Carries provenance (`utoc_path`, `chunk_label`) so the write/repack path knows exactly which container/chunk a tag belongs to."""
+    chunk_label: str
+    """e.g. `pakchunk240-WinGDK` — the pak this tag was read from."""
+    is_mod: bool
+    """Whether this is a mod rather than one of the game's own packs. Mods mount last and win every collision, so this is what separates "the game ships it this way" from "something installed here changed it"."""
+    def read_bytes(self, rel_path: str) -> bytes:
+        """The payload at `rel_path` in this pack, its error naming the pack."""
+    def __repr__(self) -> str: ...
+
+class MountedContainerSet:
+    """A mounted container set (`TagSource::IoStoreContainerSet`) and its tags, one per tag, in the order the mount first met them."""
+    tags: list[MountedContainerTag]
+    def __repr__(self) -> str: ...
+
+class MountedContainerTag:
+    """One tag of a mounted container set."""
+    first_container: int
+    """The container that first mounted the tag (in mount order), and the tag as that container names it: the tag's identity, which a later container overriding it (a mod) does not change."""
+    tag: ContainerTag
+    def __repr__(self) -> str: ...
 
 class Point2d:
     """2D point (integer)."""
@@ -443,6 +626,8 @@ class RealVector3d:
         """Reinterpret this vector's coordinates as a point. Useful when a vector arithmetic result needs to be stored in a point slot (the schema sometimes models offsets as `real_vector_3d` and the consuming struct as `real_point_3d`)."""
     def to_array(self) -> list[float]:
         """Component triple `[i, j, k]`. Convenient for piping into generic writers that expect a slice of floats."""
+    def unit_or_zero(self) -> RealVector3d:
+        """Divided by its length above 1e-20, else zero: tool's tangent frames. Not `RealVector3d::normalized`, whose floor is 1e-12: a tangent between the two is real (an H3EK digest found 21 render imports, `hev_door` and `pelican` among them, whose output changed when the floor rose and those vertices fell back to the arbitrary basis)."""
     def __add__(self, rhs: RealVector3d) -> RealVector3d: ...
     def __mul__(self, rhs: float) -> RealVector3d: ...
     def __neg__(self) -> RealVector3d: ...
@@ -473,6 +658,26 @@ class RgbColor:
     def __deepcopy__(self, memo: object) -> RgbColor: ...
     def __getnewargs__(self) -> tuple[object, ...]: ...
 
+class RgbInterpolation:
+    """`rgb_colors_interpolate`'s flags, from a tag's two options: whether to blend in HSV (the game's bit 0), and whether the long way round the hue wheel (bit 1, which only counts in HSV)."""
+    hsv: bool
+    long_way: bool
+    def __init__(self, hsv: bool, long_way: bool) -> None: ...
+    def __repr__(self) -> str: ...
+    def __copy__(self) -> RgbInterpolation: ...
+    def __deepcopy__(self, memo: object) -> RgbInterpolation: ...
+    def __getnewargs__(self) -> tuple[object, ...]: ...
+
+class ShippedTagIndex:
+    """The game's own copy of each mounted tag payload: container-relative path (lowercased) → the highest-priority **non-mod** container carrying it.  Keyed by path rather than by tag identity because a mod's entries are recovered from the very containers it overrides, so both sides name the same payload by the same path. A path absent here is a tag that only a mod provides — there is nothing shipped to compare it against."""
+    def insert(self, rel_path: str, container: int) -> None:
+        """Record a payload carried by one of the game's own packs. Later inserts win, matching the mount loop's later-pack override."""
+    def container_for(self, rel_path: str) -> int | None: ...
+    def remove(self, rel_path: str) -> bool:
+        """Forget a payload that is no longer in any pack. The mount's later-pack layering is not reconstructed: a path that another pack still provides is re-learned on the next mount, and until then it reads as mod-only, which is the safe direction — it claims nothing about what the game ships."""
+    def is_empty(self) -> bool: ...
+    def __repr__(self) -> str: ...
+
 class ShortBounds:
     """Bounds (min/max pair)."""
     lower: int
@@ -482,6 +687,14 @@ class ShortBounds:
     def __copy__(self) -> ShortBounds: ...
     def __deepcopy__(self, memo: object) -> ShortBounds: ...
     def __getnewargs__(self) -> tuple[object, ...]: ...
+
+class SphereTest:
+    """Where a sphere is against a convex volume of outward planes, as `visibility_volume_test_sphere` answers (5-h3-visibility-sapien §A4): outside if some plane's distance exceeds the radius, fully inside if every distance is below minus the radius."""
+    Outside: ClassVar[SphereTest]
+    Partial: ClassVar[SphereTest]
+    Inside: ClassVar[SphereTest]
+    def __int__(self) -> int: ...
+    def __repr__(self) -> str: ...
 
 class StringIdData:
     """Parsed form of a `tgsi` string-id chunk payload. Used for both `TagFieldType::StringId` and `TagFieldType::OldStringId`. Empty content represents `string_id::NONE`."""
@@ -495,8 +708,15 @@ class StringIdData:
     def __repr__(self) -> str: ...
     def __getnewargs__(self) -> tuple[object, ...]: ...
 
+class TagEntry:
+    """A stable browser entry identifying one tag within a `TagSource`.  `key` is the application identity used by tabs and caches; `display_path` is user-facing and is not necessarily an absolute filesystem path. Callers must preserve `key` across tree rebuilds so open documents remain associated with the same on-disk or monolithic tag."""
+    key: str
+    display_path: str
+    group_tag: int
+    def __repr__(self) -> str: ...
+
 class TagFieldType:
-    """Resolved type of a layout field.  Computed once per `blam_tags::layout::TagFieldLayout` during `blam_tags::layout::TagLayout::read` by `TagFieldType::from_name`, so the hot read/write paths can dispatch on an enum instead of comparing type-name strings on every field.  Variant names mirror the Halo type-name strings (e.g. `"real point 3d" → RealPoint3d`). `Unknown` is the fallback for any unrecognized name and also the initial value before resolution."""
+    """Resolved type of a layout field.  Computed once per `blam_tags::tag_files::tag_group_layout::TagFieldLayout` during `blam_tags::tag_files::tag_group_layout::TagLayout::read` by `TagFieldType::from_name`, so the hot read/write paths can dispatch on an enum instead of comparing type-name strings on every field.  Variant names mirror the Halo type-name strings (e.g. `"real point 3d" → RealPoint3d`). `Unknown` is the fallback for any unrecognized name and also the initial value before resolution."""
     Unknown: ClassVar[TagFieldType]
     String: ClassVar[TagFieldType]
     LongString: ClassVar[TagFieldType]
@@ -571,6 +791,8 @@ class TagFieldType:
     Terminator: ClassVar[TagFieldType]
     NonCacheRuntimeValue: ClassVar[TagFieldType]
     def __int__(self) -> int: ...
+    def is_string_id(self) -> bool:
+        """A string id field, current or old-style."""
     def inline_width(self) -> int | None:
         """How many bytes the value codec reads or writes in the element itself, for a type whose width is the type's own rather than the layout's."""
     def is_hidden(self) -> bool:
@@ -603,6 +825,17 @@ class TagFileHeader:
     def peek(path: str | os.PathLike) -> tuple[TagFileHeader, Endian]:
         """Read only the 64-byte header of a tag file on disk, and the byte order it is written in."""
     def __repr__(self) -> str: ...
+    def __getnewargs__(self) -> tuple[object, ...]: ...
+
+class TagFileScanProgress:
+    """How far a scan has got: files probed, files found, tags among them. Counts are advisory, for progress display; they never define what the scan returns."""
+    processed: int
+    total: int
+    matched: int
+    def __init__(self, processed: int, total: int, matched: int) -> None: ...
+    def __repr__(self) -> str: ...
+    def __copy__(self) -> TagFileScanProgress: ...
+    def __deepcopy__(self, memo: object) -> TagFileScanProgress: ...
     def __getnewargs__(self) -> tuple[object, ...]: ...
 
 class TagReferenceData:

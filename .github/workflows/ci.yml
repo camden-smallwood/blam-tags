@@ -160,6 +160,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       # rustdoc's JSON format is unstable; pin the nightly whose
       # format_version the generator reads, and move the pin together with
@@ -179,5 +181,6 @@ jobs:
 
       - name: Fail on a difference
         run: |
-          git diff --exit-code -- blam-tags-py/src/generated.rs blam-tags-py/blam_tags.pyi blam-tags-py/COVERAGE.md \
+          git add --intent-to-add -- blam-tags-py/python
+          git diff --exit-code -- blam-tags-py/src/generated.rs blam-tags-py/COVERAGE.md blam-tags-py/python \
             || { echo "::error::The checked-in bindings are stale; regenerate them (see blam-tags-py/README.md)."; exit 1; }

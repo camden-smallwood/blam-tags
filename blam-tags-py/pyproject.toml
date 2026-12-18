@@ -16,3 +16,9 @@ dynamic = ["version"]
 # The extension is the whole package; there is no Python-side wrapper module.
 module-name = "blam_tags"
 features = ["pyo3/extension-module"]
+# The package's Python side: a hand-written `__init__.py` that re-exports the
+# extension (`blam_tags/blam_tags.*.so`), and the generated stubs, the
+# extension's own as `__init__.pyi` and one per submodule
+# (`math/real_math.pyi`). The extension registers the submodules
+# (`blam_tags.math.real_math`) in `sys.modules` itself.
+python-source = "python"
