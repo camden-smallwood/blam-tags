@@ -408,7 +408,7 @@ pub fn bake(material: &Material, shader: &MaterialShader, bitmaps: &impl BitmapL
         if baked.sort_layer == GlobalSortLayer::Invalid {
             baked.sort_layer = GlobalSortLayer::Normal;
         }
-        if material.transparent_shadow_policy == 0 && material.render_flags & 1 != 0 {
+        if material.transparent_shadow_policy == super::TransparentShadowPolicy::None && material.render_flags & 1 != 0 {
             baked.flags |= postprocess_flags::DISABLE_ATMOSPHERE_FOG;
         } else {
             baked.flags &= !postprocess_flags::DISABLE_ATMOSPHERE_FOG;

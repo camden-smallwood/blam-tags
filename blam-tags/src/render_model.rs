@@ -901,16 +901,24 @@ pub struct MeshPartFlags {
     /// Reach / Halo 4 `draw cull distance close`: likewise by the close
     /// detail alpha.
     pub draw_cull_distance_close: bool,
+    /// Halo 4 / H2AMP `transparent should output depth for DoF`: an object's
+    /// blended part with it goes to the sorted transparents whatever its
+    /// material's `Transparent Shadow Policy`
+    /// (`c_object_renderer::add_transparent_mesh_part`, X360 `0x83B211B0`,
+    /// reads it as the part's flag word bit 10, `0x400`).
+    pub transparent_should_output_depth_for_dof: bool,
 }
 
 impl MeshPartFlags {
     /// A gen3 render geometry part's `part flags`, by option name, as far
-    /// as the render-model decoders carry them: the two detail-cull bits.
+    /// as the render-model decoders carry them: the two detail-cull bits and
+    /// `transparent should output depth for DoF`.
     pub fn of_part_detail(part: &TagStruct<'_>) -> Self {
         let flags: Flags<PartFlags, u32> = part.flags_named("part flags").unwrap_or_default();
         MeshPartFlags {
             draw_cull_distance_medium: flags.contains(PartFlags::DrawCullDistanceMedium),
             draw_cull_distance_close: flags.contains(PartFlags::DrawCullDistanceClose),
+            transparent_should_output_depth_for_dof: flags.contains(PartFlags::TransparentShouldOutputDepthForDof),
             ..MeshPartFlags::default()
         }
     }

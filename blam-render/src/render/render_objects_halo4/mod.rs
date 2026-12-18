@@ -38,6 +38,9 @@ use crate::render::views::render_player_view_halo4::ALBEDO;
 use crate::render::views::render_player_view_halo4::SHADOW_MASK_TARGET;
 use crate::render::views::render_player_view_halo4::STATIC_LIGHTING;
 use crate::render::views::render_player_view_halo4::TRANSPARENT;
+use crate::render::views::render_player_view_halo4::shadow_policy_entry;
+use blam_sim::scenario::scenario_lightmap_halo4::Halo4Entry;
+use blam_tags::material::TransparentShadowPolicy;
 use crate::render_methods::render_method_submit_halo4::H4_DYNAMIC_CUBEMAP;
 use crate::render_methods::render_method_submit_halo4::H4LevelGlobals;
 use crate::render_methods::render_method_submit_halo4::H4Material;
@@ -278,7 +281,26 @@ type Built = (MaterialId, bool, Arc<H4Material>);
 /// `H4Submit::draws_opaque_among_transparents`, ZAN-FOG) takes the blended
 /// choice: `render_object_mesh_parts` hands its parts to the transparency
 /// list alone.
-pub fn object_level_entries(blend: AlphaBlendMode, among_transparents: bool, has: &mut dyn FnMut(&str) -> bool) -> Vec<(EntryName, &'static str)> {
+///
+/// What `render_object_mesh_parts` hands that list goes through
+/// `c_object_renderer::add_transparent_mesh_part` (X360 `0x83B211B0`, H2AMP
+/// tag_test M `0x1408F1B90`), which reads the material's `policy`
+/// (`GetTransparentPolicy`): `render as decal (cheap)` and `render with
+/// material (expensive)` queue the part on the shadowed transparents
+/// (`AddShadowedElement`) as `render_transparent_object_mesh_part` (X
+/// `0x83B22278`, M `0x1408F4870`), which draws flag 8 as pass 21 and flag 7
+/// as pass 20: entry 24 (`single_pass_as_decal`, [`ALBEDO_AS_DECAL`]) and,
+/// on the object's probe, entry 33 (`single_pass_shadowed_no_fog_single_probe`,
+/// [`SHADOWED_TRANSPARENT`]), as [`shadow_policy_entry`] chooses for a probe.
+/// A part flagged `transparent should output depth for DoF` stays on the
+/// sorted list whatever the policy: its caller passes
+/// [`TransparentShadowPolicy::None`]. The game forces `none` too during a
+/// cinematic for a lightable transparent (`cinematic_in_progress`), which a
+/// level view never is.
+///
+/// [`ALBEDO_AS_DECAL`]: crate::render_methods::render_method_submit_halo4::ALBEDO_AS_DECAL
+/// [`SHADOWED_TRANSPARENT`]: crate::render_methods::render_method_submit_halo4::SHADOWED_TRANSPARENT
+pub fn object_level_entries(blend: AlphaBlendMode, among_transparents: bool, policy: TransparentShadowPolicy, has: &mut dyn FnMut(&str) -> bool) -> Vec<(EntryName, &'static str)> {
     if blend == AlphaBlendMode::Opaque && !among_transparents {
         let mut wanted = Vec::new();
         if has("albedo") && has("static_probe") {
@@ -288,6 +310,8 @@ pub fn object_level_entries(blend: AlphaBlendMode, among_transparents: bool, has
             wanted.push((STATIC_LIGHTING, "single_pass_single_probe"));
         }
         wanted
+    } else if let Some((entry, technique, _)) = shadow_policy_entry(policy, Halo4Entry::StaticProbe, has) {
+        vec![(entry, technique)]
     } else if has("single_pass_single_probe") {
         vec![(TRANSPARENT, "single_pass_single_probe")]
     } else {
@@ -303,6 +327,11 @@ pub struct H4ObjectMeshes<'a> {
     names: Option<Rc<blam_tags::text::TagNameIndex>>,
     models: HashMap<String, Option<Arc<LoadedRenderModel>>>,
     materials: HashMap<String, Option<Built>>,
+    /// Per material (by shader path) a part flagged `transparent should
+    /// output depth for DoF` draws with: its twin on the sorted list where
+    /// its `Transparent Shadow Policy` would move it off
+    /// ([`object_level_entries`]), else its own build.
+    dof_sorted: HashMap<String, Option<Built>>,
     maps: NodeMaps,
     pub notes: Vec<String>,
     /// Opaque materials also build the forward spots' `midnight_spotlight`
@@ -324,6 +353,7 @@ impl<'a> H4ObjectMeshes<'a> {
             names: None,
             models: HashMap::new(),
             materials: HashMap::new(),
+            dof_sorted: HashMap::new(),
             maps: NodeMaps::new(),
             notes: Vec::new(),
             spotlight: false,
@@ -354,7 +384,7 @@ impl<'a> H4ObjectMeshes<'a> {
     /// Every material built takes the split meshes' node maps and `lighting`.
     pub fn finish(&self, lighting: &Arc<dyn H4LevelGlobals>) {
         let maps = Arc::new(self.maps.clone());
-        for (_, _, material) in self.materials.values().flatten() {
+        for (_, _, material) in self.materials.values().chain(self.dof_sorted.values()).flatten() {
             material.set_node_maps(Some(Arc::clone(&maps)));
             material.set_level(Arc::clone(lighting));
         }
@@ -362,7 +392,7 @@ impl<'a> H4ObjectMeshes<'a> {
 
     /// Every material built poses the level's turning devices per draw.
     pub fn set_device_animations(&self, devices: &crate::render::render_objects::DeviceAnimations) {
-        for (_, _, material) in self.materials.values().flatten() {
+        for (_, _, material) in self.materials.values().chain(self.dof_sorted.values()).flatten() {
             material.set_device_animations(Arc::clone(devices));
         }
     }
@@ -370,7 +400,7 @@ impl<'a> H4ObjectMeshes<'a> {
     /// Every material built reads the level's objects' function values
     /// (`H4Material::set_level_objects`).
     pub fn set_level_objects(&self, objects: &Arc<[crate::render_methods::render_method_submit::Halo3LevelObjectState]>) {
-        for (_, _, material) in self.materials.values().flatten() {
+        for (_, _, material) in self.materials.values().chain(self.dof_sorted.values()).flatten() {
             material.set_level_objects(Arc::clone(objects));
         }
     }
@@ -378,7 +408,7 @@ impl<'a> H4ObjectMeshes<'a> {
     /// Every material built moves the camera-attached sky instances of
     /// `follow` with the camera.
     pub fn set_sky_follow(&self, follow: &Arc<crate::render_methods::render_method_submit_reach::SkyFollow>) {
-        for (_, _, material) in self.materials.values().flatten() {
+        for (_, _, material) in self.materials.values().chain(self.dof_sorted.values()).flatten() {
             material.set_sky_follow(Arc::clone(follow));
         }
     }
@@ -424,49 +454,87 @@ impl<'a> H4ObjectMeshes<'a> {
         Ok(data.object().model.clone())
     }
 
-    fn build_materials(&mut self, scene: &mut Scene, preview: &LoadedRenderModel, wanted: &[usize]) {
+    /// Builds what `wanted` (material index, and whether the batch's part is
+    /// flagged `transparent should output depth for DoF`) needs and is not
+    /// built yet: each material, and a DoF part's sorted twin
+    /// ([`Self::dof_sorted`]).
+    fn build_materials(&mut self, scene: &mut Scene, preview: &LoadedRenderModel, wanted: &[(usize, bool)]) {
         let mut fresh: Vec<usize> = Vec::new();
-        for &index in wanted {
+        for &(index, dof) in wanted {
             let Some(material) = preview.materials.get(index) else { continue };
             let path = &material.shader_path;
-            if !self.materials.contains_key(path) && !fresh.iter().any(|&known| preview.materials[known].shader_path == *path) {
+            let needed = !self.materials.contains_key(path) || (dof && !self.dof_sorted.contains_key(path));
+            if needed && !fresh.iter().any(|&known| preview.materials[known].shader_path == *path) {
                 fresh.push(index);
             }
         }
         if fresh.is_empty() {
             return;
         }
+        let dof_paths: Vec<&str> = wanted.iter().filter(|(_, dof)| *dof).filter_map(|&(index, _)| preview.materials.get(index)).map(|material| material.shader_path.as_str()).collect();
         let subset: Vec<RenderModelMaterial> = fresh.iter().map(|&index| preview.materials[index].clone()).collect();
         let textures = crate::host::RenderLoader::host(&self.resolve_reader).resolve_model_textures(&self.resolve_reader, &mut self.resolve_caches, &subset);
         for (material, resolved) in subset.iter().zip(&textures) {
             let takes = resolved.gen3.as_ref().is_some_and(|gen3| blam_sim::render::render_shield_reach::draws_shield(resolved.shield_only, resolved.never_shield, gen3.decal));
             self.takes_shield.insert(material.shader_path.clone(), takes);
-            let made = resolved.gen3.clone().ok_or_else(|| resolved.error.clone().unwrap_or_else(|| "no Halo 4 material".to_owned())).and_then(|gen3| {
+            let read = resolved.gen3.clone().ok_or_else(|| resolved.error.clone().unwrap_or_else(|| "no Halo 4 material".to_owned())).and_then(|gen3| {
                 let tag = self.resolve_reader.load(&material.shader_path, "material", *b"mat ").map_err(|error| error.to_string())?;
-                let shader = blam_tags::material::Material::from_tag(&tag).shader;
-                let shaders = &mut *self.shaders;
-                let among_transparents = gen3.h4().is_some_and(|submit| submit.draws_opaque_among_transparents());
-                let mut wanted = object_level_entries(gen3.blend, among_transparents, &mut |technique| shaders.has_technique(&shader, technique));
-                if self.spotlight && gen3.blend == AlphaBlendMode::Opaque && !among_transparents && shaders.has_technique(&shader, "midnight_spotlight") {
-                    wanted.push((crate::render_methods::render_method_submit_halo4::SPOTLIGHT, "midnight_spotlight"));
-                }
-                // The shader's own alpha-tested shadow pass, where it has one.
-                H4Material::with_entries(shaders, &shader, gen3, &wanted, &[H4Vertex::Skinned], DepthConvention::Direct, false)
-                    .map(|made| made.with_shadow_generate(shaders, &shader, DepthConvention::Direct))
+                Ok((gen3, blam_tags::material::Material::from_tag(&tag)))
             });
-            let built = match made {
-                Ok(made) => {
-                    let made = Arc::new(made);
-                    let blended = made.draws_among_transparents();
-                    scene.materials.push(MaterialEntry { passes: made.clone() });
-                    Some((MaterialId(scene.materials.len() as u32 - 1), blended, made))
-                }
+            let path = &material.shader_path;
+            let dof = dof_paths.contains(&path.as_str());
+            let (gen3, read) = match read {
+                Ok(read) => read,
                 Err(why) => {
-                    self.notes.push(format!("{}: {why}", material.shader_path));
-                    None
+                    self.notes.push(format!("{path}: {why}"));
+                    self.materials.entry(path.clone()).or_insert(None);
+                    if dof {
+                        self.dof_sorted.entry(path.clone()).or_insert(None);
+                    }
+                    continue;
                 }
             };
-            self.materials.insert(material.shader_path.clone(), built);
+            let policy = read.transparent_shadow_policy;
+            if !self.materials.contains_key(path) {
+                let built = self.build_material(scene, path, &gen3, &read.shader, policy);
+                self.materials.insert(path.clone(), built);
+            }
+            if dof && !self.dof_sorted.contains_key(path) {
+                // The policy is read only on the way to the transparency
+                // list: an opaque material's parts never reach it.
+                let among_transparents = gen3.blend != AlphaBlendMode::Opaque || gen3.h4().is_some_and(|submit| submit.draws_opaque_among_transparents());
+                let twin = if policy != TransparentShadowPolicy::None && among_transparents {
+                    self.build_material(scene, path, &gen3, &read.shader, TransparentShadowPolicy::None)
+                } else {
+                    self.materials.get(path).cloned().flatten()
+                };
+                self.dof_sorted.insert(path.clone(), twin);
+            }
+        }
+    }
+
+    /// One material of `shader` with `gen3` under `policy` ([`object_level_entries`]), added to `scene`.
+    fn build_material(&mut self, scene: &mut Scene, path: &str, gen3: &Arc<crate::render_methods::render_method_submit::Gen3Material>, shader: &str, policy: TransparentShadowPolicy) -> Option<Built> {
+        let shaders = &mut *self.shaders;
+        let among_transparents = gen3.h4().is_some_and(|submit| submit.draws_opaque_among_transparents());
+        let mut wanted = object_level_entries(gen3.blend, among_transparents, policy, &mut |technique| shaders.has_technique(shader, technique));
+        if self.spotlight && gen3.blend == AlphaBlendMode::Opaque && !among_transparents && shaders.has_technique(shader, "midnight_spotlight") {
+            wanted.push((crate::render_methods::render_method_submit_halo4::SPOTLIGHT, "midnight_spotlight"));
+        }
+        // The shader's own alpha-tested shadow pass, where it has one.
+        let made = H4Material::with_entries(shaders, shader, gen3.clone(), &wanted, &[H4Vertex::Skinned], DepthConvention::Direct, false)
+            .map(|made| made.with_shadow_generate(shaders, shader, DepthConvention::Direct));
+        match made {
+            Ok(made) => {
+                let made = Arc::new(made);
+                let blended = made.draws_among_transparents();
+                scene.materials.push(MaterialEntry { passes: made.clone() });
+                Some((MaterialId(scene.materials.len() as u32 - 1), blended, made))
+            }
+            Err(why) => {
+                self.notes.push(format!("{path}: {why}"));
+                None
+            }
         }
     }
 
@@ -502,7 +570,7 @@ impl<'a> H4ObjectMeshes<'a> {
         };
         let batches: Vec<_> =
             preview.batches.iter().filter(|batch| matches!(batch.layer, RenderModelLayer::Render) && drawn(&batch.region_name, &batch.permutation_name)).collect();
-        let wanted: Vec<usize> = batches.iter().map(|batch| usize::from(batch.material_index)).collect();
+        let wanted: Vec<(usize, bool)> = batches.iter().map(|batch| (usize::from(batch.material_index), false)).collect();
         self.build_materials(scene, &preview, &wanted);
         let parts = batches
             .iter()
@@ -541,15 +609,21 @@ impl<'a> H4ObjectMeshes<'a> {
             };
             model.regions[at].1.get(chosen).is_some_and(|name| name.eq_ignore_ascii_case(permutation))
         };
-        let batches: Vec<_> =
-            preview.batches.iter().filter(|batch| matches!(batch.layer, RenderModelLayer::Render) && drawn(&batch.region_name, &batch.permutation_name)).collect();
-        let wanted: Vec<usize> = batches.iter().map(|batch| usize::from(batch.material_index)).collect();
+        let batches: Vec<_> = preview
+            .batches
+            .iter()
+            .enumerate()
+            .filter(|(_, batch)| matches!(batch.layer, RenderModelLayer::Render) && drawn(&batch.region_name, &batch.permutation_name))
+            .map(|(index, batch)| (batch, preview.dof_depth_batches.contains(&index)))
+            .collect();
+        let wanted: Vec<(usize, bool)> = batches.iter().map(|&(batch, dof)| (usize::from(batch.material_index), dof)).collect();
         self.build_materials(scene, &preview, &wanted);
         let mut parts = Vec::new();
         let mut slots = DEFAULT_NODE_SLOTS;
-        for batch in batches {
+        for (batch, dof) in batches {
             let Some(material) = preview.materials.get(usize::from(batch.material_index)) else { continue };
-            let Some(Some((id, blended, made))) = self.materials.get(&material.shader_path) else { continue };
+            let built = if dof { &self.dof_sorted } else { &self.materials };
+            let Some(Some((id, blended, made))) = built.get(&material.shader_path) else { continue };
             if let Some(read) = made.node_slots() {
                 slots = slots.min(read);
             }
@@ -704,10 +778,10 @@ mod tests {
     /// single pass (the control: with it, it does not).
     #[test]
     fn object_entries_follow_the_level_passes() {
-        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
-        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, &mut |t| t != "static_probe"), vec![(STATIC_LIGHTING, "single_pass_single_probe")]);
-        assert_eq!(object_level_entries(AlphaBlendMode::AlphaBlend, false, &mut |_| true), vec![(TRANSPARENT, "single_pass_single_probe")]);
-        assert_eq!(object_level_entries(AlphaBlendMode::Additive, false, &mut |_| false), vec![(TRANSPARENT, "albedo")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, TransparentShadowPolicy::None, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, TransparentShadowPolicy::None, &mut |t| t != "static_probe"), vec![(STATIC_LIGHTING, "single_pass_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::AlphaBlend, false, TransparentShadowPolicy::None, &mut |_| true), vec![(TRANSPARENT, "single_pass_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Additive, false, TransparentShadowPolicy::None, &mut |_| false), vec![(TRANSPARENT, "albedo")]);
     }
 
     /// ZAN-FOG: an opaque material that disables the atmosphere fog (the
@@ -718,7 +792,33 @@ mod tests {
     /// material without the flag keeps albedo + `static_probe`.
     #[test]
     fn an_opaque_no_fog_material_draws_once_among_the_transparents() {
-        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, true, &mut |_| true), vec![(TRANSPARENT, "single_pass_single_probe")]);
-        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, true, TransparentShadowPolicy::None, &mut |_| true), vec![(TRANSPARENT, "single_pass_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, TransparentShadowPolicy::None, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
+    }
+
+    /// `add_transparent_mesh_part` (X360 `0x83B211B0`, H2AMP M `0x1408F1B90`)
+    /// reads the material's `Transparent Shadow Policy`: a blended object
+    /// part of `render as decal (cheap)` draws `single_pass_as_decal` into the
+    /// albedo, one of `render with material (expensive)` its probe's
+    /// `single_pass_shadowed_no_fog_single_probe` among the shadowed
+    /// transparents (pass 20 → entry 33), neither among the sorted ones. Its
+    /// opaque-no-fog parts reach the same list, so they read it too. The
+    /// controls: `none` keeps the sorted single pass; an opaque material
+    /// never reaches the list; a shader without the technique keeps the
+    /// sorted single pass.
+    #[test]
+    fn object_transparents_follow_their_shadow_policy() {
+        use crate::render_methods::render_method_submit_halo4::{ALBEDO_AS_DECAL, SHADOWED_TRANSPARENT};
+        let decal = TransparentShadowPolicy::RenderAsDecal;
+        let material = TransparentShadowPolicy::RenderWithMaterial;
+        assert_eq!(object_level_entries(AlphaBlendMode::AlphaBlend, false, decal, &mut |_| true), vec![(ALBEDO_AS_DECAL, "single_pass_as_decal")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::AlphaBlend, false, material, &mut |_| true), vec![(SHADOWED_TRANSPARENT, "single_pass_shadowed_no_fog_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, true, material, &mut |_| true), vec![(SHADOWED_TRANSPARENT, "single_pass_shadowed_no_fog_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::AlphaBlend, false, TransparentShadowPolicy::None, &mut |_| true), vec![(TRANSPARENT, "single_pass_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, material, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
+        assert_eq!(
+            object_level_entries(AlphaBlendMode::AlphaBlend, false, material, &mut |t| t != "single_pass_shadowed_no_fog_single_probe"),
+            vec![(TRANSPARENT, "single_pass_single_probe")]
+        );
     }
 }

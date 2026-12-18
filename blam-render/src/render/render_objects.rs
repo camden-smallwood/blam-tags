@@ -2388,6 +2388,96 @@ mod object_location_tests {
         }
     }
 
+    /// Reach 45_aftship: the four small hall doors (`machine@7[0]` to `[3]`,
+    /// `m45_hall_door_small01`) sit in the hull's doorways with their
+    /// attached sphere's centre just outside the hull, in no cluster (a ray
+    /// from `machine@7[0]`'s centre meets BSP 1's hull 0.0003 away and its
+    /// floor 0.77 below, within the 1.555 radius). Reach's `object_new`
+    /// (360 X 0x82B3F830) calls `object_find_initial_location` (X
+    /// 0x82B660D0, MCC `reach_tag_test` 0x140D45E40), whose
+    /// `object_placement_find_initial_location` (X 0x82BD9B18, M
+    /// 0x140D32630) finds a door from the surface its sphere touches: each
+    /// door the sphere test finds is located there and listed there, and
+    /// `machine@7[0]` is one. Control: the reconnect's retry alone (the old
+    /// rule, which Reach used) leaves every door outside.
+    #[test]
+    fn aftship_hall_doors_outside_the_hull_join_the_cluster_their_spheres_touch() {
+        use blam_sim::objects::objects::sphere_contact_cluster;
+        use blam_sim::scenario::scenario_subjects::SubjectRef;
+        let game = GameId::HaloReach;
+        let Some(tags) = blam_tags::test_kits::game_kit_tags(game) else { return };
+        let file = tags.join("levels/multi/45_aftship/45_aftship.scenario");
+        if !file.exists() {
+            blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
+            return;
+        }
+        let request = LevelRequest { host: crate::host::test_host(),
+            tags_root: tags,
+            kit_root: None,
+            game,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            scenario: "levels\\multi\\45_aftship\\45_aftship".to_owned(),
+            document: None,
+            selection: None,
+        };
+        let loaded = load_level(request).expect("45_aftship loads");
+        let level = &loaded.level;
+        let scene = &loaded.scene.scene;
+        let partition = level_object_partition(level, scene);
+        let old = partition_objects(
+            scene,
+            ObjectLocationRetry::for_game(level.scenario.game),
+            None,
+            &|p| level.collision.cluster_at(level.active, engine_point(p)),
+            &|start, centre, radius, max| structure_clusters_in_sphere(&level.portals, start, engine_point(centre), radius, max),
+        );
+        let listed = |p: &blam_sim::structures::cluster_partitions::ObjectPartition, at: blam_sim::structures::structure_bsp_constants::ClusterReference, i: u32| {
+            p.clusters.get(&(at.bsp, at.cluster)).is_some_and(|l| l.contains(&i))
+        };
+        let bounds = AttachedBounds::of(scene);
+        let index = crate::render::render_picking_placements::PlacementIndex::build(level, &loaded.scene);
+        let mut found = Vec::new();
+        for door in 0..4 {
+            let subject = SubjectRef::parse(&format!("machine@7[{door}]")).expect("a subject");
+            let definition = index.placement_of(&subject).and_then(|p| level.scenario.placements.get(p as usize)).and_then(|p| p.definition.as_ref()).map(|d| d.path.clone());
+            assert!(definition.as_deref().is_some_and(|d| d.ends_with("m45_hall_door_small01")), "{subject:?} is a hall door: {definition:?}");
+            // The instances the partition takes (`partition_objects`).
+            let instances: Vec<u32> = index
+                .instances_of(&subject)
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let tags = scene.instances[i as usize].tags;
+                    tags.intersects(DrawableTags::OBJECT) && !tags.intersects(DrawableTags::RIG.union(DrawableTags::SKY))
+                })
+                .collect();
+            assert!(!instances.is_empty(), "door {door}'s object instances");
+            for i in instances {
+                let (_, sphere, _) = bounds.root_of(scene, scene.instances[i as usize].pick).expect("the door's attached sphere");
+                // A door whose sphere centre is inside a cluster is located
+                // there by the search's first step (the centre, 0x82B660D0);
+                // the old Reach rule, which started from the origin, left it
+                // outside.
+                if let Some(inside) = level.collision.cluster_at(level.active, engine_point(sphere.center)) {
+                    println!("door {door} instance {i}: centre inside {inside:?}, old rule {:?}", old.location.get(&i));
+                    assert_eq!(partition.location.get(&i), Some(&inside), "door {door} instance {i} is located at its centre's cluster");
+                    assert_eq!(old.location.get(&i), None, "control: the old rule left door {door} instance {i} outside");
+                    continue;
+                }
+                assert_eq!(old.location.get(&i), None, "control: the retry alone leaves door {door} instance {i} outside");
+                assert!(old.clusters.values().all(|l| !l.contains(&i)), "control: door {door} instance {i} listed nowhere");
+                let touched = sphere_contact_cluster(&level.collision, level.active, sphere.center, sphere.radius);
+                println!("door {door} instance {i}: sphere {sphere:?} touches {touched:?}, located {:?}", partition.location.get(&i));
+                if let Some(at) = touched {
+                    assert_eq!(partition.location.get(&i), Some(&at), "door {door} instance {i} is located where its sphere touches the hull");
+                    assert!(listed(&partition, at, i), "door {door} instance {i} is listed in its location {at:?}");
+                    found.push(door);
+                }
+            }
+        }
+        assert!(found.contains(&0), "machine@7[0]'s sphere touches the hull: doors found {found:?}");
+    }
+
     fn object(at: [f32; 3], radius: f32, attachments: Vec<u32>, pick: u32) -> ObjectInstance {
         let mut transform = blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
         transform[9..12].copy_from_slice(&at);

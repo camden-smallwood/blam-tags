@@ -968,6 +968,9 @@ fn append_render_mesh_to_model(
             if let Some(cull) = crate::models::models::DetailCull::of_part(&part.flags) {
                 preview.detail_culls.insert(preview.batches.len(), cull);
             }
+            if part.flags.transparent_should_output_depth_for_dof {
+                preview.dof_depth_batches.insert(preview.batches.len());
+            }
             preview.batches.push(RenderModelBatch {
                 region_name: region_name.to_owned(),
                 permutation_name: permutation_name.to_owned(),

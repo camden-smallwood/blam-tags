@@ -335,6 +335,30 @@ impl MaterialShader {
     }
 }
 
+/// `MaterialTransparentShadowPolicyEnum` (char_enum, schema `Transparent
+/// Shadow Policy`): how a blended part is shadowed. Read by option name, not
+/// position, as every typed enum is.
+///
+/// `c_material::GetTransparentPolicy` (Halo 4 X360 `0x82A182C8`) reads it;
+/// `c_structure_renderer::render_instance_part` (X `0x82AA0290`, H2AMP
+/// tag_test M `0x140897800`) and `c_object_renderer::add_transparent_mesh_part`
+/// (X `0x83B211B0`, M `0x1408F1B90`) queue a blended part of either non-`none`
+/// policy on `c_transparency_renderer::AddShadowedElement` (X `0x83B24E20`,
+/// M `0x1408ED740`) instead of the sorted list: `render as decal (cheap)`
+/// into the albedo (`RenderShadowedTransparents(…, 8)`), `render with
+/// material (expensive)` lit in the light buffer under the shadow mask
+/// (`RenderShadowedTransparents(…, 7)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default,
+         num_derive::FromPrimitive, num_derive::ToPrimitive,
+         strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(ascii_case_insensitive)]
+pub enum TransparentShadowPolicy {
+    #[default]
+    #[strum(serialize = "none")]                             None = 0,
+    #[strum(serialize = "render as decal (cheap)")]          RenderAsDecal = 1,
+    #[strum(serialize = "render with material (expensive)")] RenderWithMaterial = 2,
+}
+
 /// A `material`: its shader and its overrides.
 #[derive(Debug, Clone, Default)]
 pub struct Material {
@@ -350,7 +374,9 @@ pub struct Material {
     pub sort_layer: GlobalSortLayer,
     pub flags: u8,
     pub render_flags: u8,
-    pub transparent_shadow_policy: u8,
+    /// An absent field or an option this build has no variant for reads as
+    /// [`TransparentShadowPolicy::None`].
+    pub transparent_shadow_policy: TransparentShadowPolicy,
 }
 
 impl Material {
@@ -369,7 +395,7 @@ impl Material {
             sort_layer: root.enum_or_default::<GlobalSortLayer, i8>("sort layer").get(),
             flags: byte("flags"),
             render_flags: byte("render flags"),
-            transparent_shadow_policy: byte("Transparent Shadow Policy"),
+            transparent_shadow_policy: root.enum_or_default::<TransparentShadowPolicy, i8>("Transparent Shadow Policy").get(),
         }
     }
 

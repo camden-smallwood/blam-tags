@@ -89,6 +89,9 @@ fn part_flags_of<E: blam_tags_definitions::runtime::TagOptionList, S: blam_tags_
         override_triangle_list: false,
         draw_cull_distance_medium: flag_named(flags, "draw cull distance medium"),
         draw_cull_distance_close: flag_named(flags, "draw cull distance close"),
+        // The option name carries its `#expensive` note in the definitions.
+        transparent_should_output_depth_for_dof: flag_named(flags, "transparent should output depth for DoF")
+            || flag_named(flags, "transparent should output depth for DoF#expensive"),
     }
 }
 

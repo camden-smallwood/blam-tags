@@ -60,6 +60,9 @@ pub fn merge_model_append(
         if let Some(&cull) = src.detail_culls.get(&source_index) {
             dst.detail_culls.insert(dst.batches.len(), cull);
         }
+        if src.dof_depth_batches.contains(&source_index) {
+            dst.dof_depth_batches.insert(dst.batches.len());
+        }
         dst.indices.extend(
             src.indices[start..end]
                 .iter()

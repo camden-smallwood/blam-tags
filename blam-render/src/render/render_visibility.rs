@@ -825,8 +825,20 @@ pub fn level_object_partition(level: &Level, scene: &Scene) -> ObjectPartition {
         // the first leaf), then the position (+100). So ca_ascension's
         // floating rocks and Halo ring, centred in the void beyond the
         // structure, are found from the surfaces their spheres touch.
-        // Reach unread.
-        matches!(level.scenario.game, GameId::Halo3 | GameId::Halo4 | GameId::Halo2Amp).then_some(&contact as &dyn Fn([f32; 3], f32) -> Option<ClusterReference>),
+        // Reach the same: `object_new` (360 `haloreach_tag_debug` X
+        // 0x82B3F830; with the placement's location invalid) calls
+        // `object_find_initial_location` (X 0x82B660D0, MCC `reach_tag_test`
+        // 0x140D45E40): the attached sphere's centre (object +48, which
+        // `object_compute_bounding_sphere` X 0x82B5F4D0 grows over the
+        // descendants and widens by 0.1), then
+        // `object_placement_find_initial_location` (X 0x82BD9B18, M
+        // 0x140D32630: `collision_bsp_test_sphere` flags 5 per active BSP
+        // in lowest-bit order, the first surface's
+        // `surface_leaf_indices[0]`), then the position (+68). So
+        // 45_aftship's hall doors, centred just outside the hull, are found
+        // from the hull their spheres touch.
+        matches!(level.scenario.game, GameId::Halo3 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
+            .then_some(&contact as &dyn Fn([f32; 3], f32) -> Option<ClusterReference>),
         &|p| level.collision.cluster_at(level.active, engine_point(p)),
         &|start, centre, radius, max| structure_clusters_in_sphere(&level.portals, start, engine_point(centre), radius, max),
     )

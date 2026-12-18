@@ -291,6 +291,12 @@ pub struct LoadedRenderModel {
     /// detail alpha's byte is 0
     /// ([`crate::render::render_objects_reach::reach_detail_part_draws`]).
     pub detail_culls: std::collections::BTreeMap<usize, DetailCull>,
+    /// The batches whose part carries Halo 4's and H2AMP's `transparent
+    /// should output depth for DoF` flag, by batch index: such a blended
+    /// part goes to the sorted transparents whatever its material's
+    /// `Transparent Shadow Policy` (`c_object_renderer::add_transparent_mesh_part`,
+    /// X360 `0x83B211B0`, H2AMP tag_test `0x1408F1B90`).
+    pub dof_depth_batches: std::collections::BTreeSet<usize>,
     /// Antennas, on the markers of the opened object.
     pub antennas: Vec<crate::objects::antennas::Antenna>,
     /// An opened decorator set, whose placements its batches bake.

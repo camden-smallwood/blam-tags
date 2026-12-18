@@ -290,5 +290,9 @@ fn the_unreal_bakes_keep_their_pinned_output() {
     // `texcoord1` 0,0 and `has_vertex_color: false`, each part's
     // `MeshPartFlags` all false, each mesh's `vertex_type: World`); no
     // existing value moved (a diff of the two dumps has no removed line).
-    assert_eq!(model_debug, 0xdac0_0dfd_65ab_333c, "RenderModel::from_ue_meshes changed");
+    // Re-pinned 2026-12-18 again for shape only: each part's `MeshPartFlags`
+    // gained `transparent_should_output_depth_for_dof: false` (9 parts);
+    // with those removed the text hashes to the previous pin,
+    // 0xdac0_0dfd_65ab_333c.
+    assert_eq!(model_debug, 0x3d56_1882_06b7_a69b, "RenderModel::from_ue_meshes changed");
 }

@@ -191,6 +191,50 @@ pub fn albedo_as_decal_state(blend: AlphaBlendMode, two_sided: bool) -> crate::r
     }
 }
 
+/// A blended part whose material's `Transparent Shadow Policy` is `render
+/// with material (expensive)`: `c_structure_renderer::render_instance_part`
+/// (Halo 4 X `0x82AA0290`, H2AMP tag_test M `0x140897800`) and
+/// `c_object_renderer::add_transparent_mesh_part` (X `0x83B211B0`, M
+/// `0x1408F1B90`) queue it on the shadowed transparents
+/// (`AddShadowedElement`, X `0x83B24E20`, M `0x1408ED740`, its last argument
+/// false) instead of the sorted list. `c_player_view::render` (X
+/// `0x82A3A9E0`, M `0x1408B3240`) draws them after the static lighting, the
+/// single-pass composite and the first-person static lighting and before the
+/// screen-space lights: `c_player_view::RenderShadowedTransparents` (X
+/// `0x83AF3FD8`) submits extern 4 (`_render_method_extern_texture_global_
+/// target_shadow_mask`) and calls `c_transparency_renderer::
+/// RenderShadowedTransparents(…, 7)` (X `0x82B1E248`, M `0x1408EDB80`),
+/// which hands each element flag 7. `render_transparent_instance_mesh_part`
+/// (X `0x83AB96D8`, M `0x140898BA0`) and `render_transparent_object_mesh_part`
+/// (X `0x83B22278`, M `0x1408F4870`) turn flag 7 into pass 20, which
+/// `select_mesh_entry_point_for_pass` (X `0x82BCE448`, M `0x1408CB840`) maps
+/// as pass 7's twins: per-pixel → 31, per-vertex → 32, probe → 33, the
+/// `single_pass_shadowed_no_fog_*` techniques (the entry-name table, M
+/// `0x1424A64E0`). Their vertex shaders are the static lighting ones and
+/// their pixel shaders light under the screen shadow mask with no fog
+/// (`single_pass_lighting.fxh`). See [`shadowed_transparent_state`].
+pub const SHADOWED_TRANSPARENT: EntryName = EntryName("halo4_shadowed_transparent");
+
+/// The state [`SHADOWED_TRANSPARENT`] draws under, as
+/// `c_transparency_renderer::RenderShadowedTransparents(…, 7)` sets it
+/// (X `0x82B1E248`, M `0x1408EDB80`): z mode 1 (tested, not written), colour
+/// writes 7 (RGB) on target 0, the light buffer the static lighting set up
+/// (`setup_targets_static_lighting`), so its alpha keeps what the static
+/// lighting wrote. The part's material submit sets its own `alpha blend
+/// mode`; cull follows the material, as [`albedo_as_decal_state`]'s.
+pub fn shadowed_transparent_state(blend: AlphaBlendMode, two_sided: bool) -> crate::rasterizer::rasterizer_states::PassState {
+    use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
+    let key = if blend == AlphaBlendMode::Opaque { BlendKey::NONE } else { pass_state(LIT, blend, two_sided).blend[0] };
+    let rgb = wgpu::ColorWrites::COLOR.bits() as u8;
+    crate::rasterizer::rasterizer_states::PassState {
+        blend: [key; 4],
+        depth_write: false,
+        cull: if two_sided { CullKey::NONE } else { CullKey::BACK },
+        write_mask: [rgb, 0, 0, 0],
+        ..crate::rasterizer::rasterizer_states::PassState::default()
+    }
+}
+
 /// Stencil mode 29's reference and read mask (`set_stencil_mode` H2AMP M
 /// `0x1408557A0`): the test is `NOT_EQUAL` against 0x80 over read mask
 /// 0x80, with no write. It is mode 10's test on bit 7 instead of bit 5. The
@@ -748,6 +792,8 @@ impl H4Material {
                     albedo_decal_state(blend, two_sided, writes_target_one(&stages, fragment))
                 } else if entry == ALBEDO_AS_DECAL {
                     albedo_as_decal_state(blend, two_sided)
+                } else if entry == SHADOWED_TRANSPARENT {
+                    shadowed_transparent_state(blend, two_sided)
                 } else {
                     pass_state(if entry == ALBEDO { ALBEDO } else { LIT }, blend, two_sided)
                 };
