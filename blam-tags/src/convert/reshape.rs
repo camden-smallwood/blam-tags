@@ -744,3 +744,57 @@ pub(super) fn convert_local_animation_payload(
     }
     transferred
 }
+
+/// Rewrite a converted multilingual string list's text through its languages,
+/// matched by name.
+///
+/// The walk copies the text blob whole and each `<language> offset` field
+/// whose name the target shares, so every language only one side has is
+/// wrong: a target language the source lacks (Halo 3's Mexican Spanish,
+/// both Chinese scripts and Polish, from Halo 2) is a new field holding 0,
+/// which is the offset of the *first* entry's first text, so every entry
+/// showed that one English line in those languages. A Halo 3 tool never
+/// writes that: a language with no text is -1. Rebuilding the list from the
+/// source's texts writes the shared languages with their own text, the rest
+/// as -1, and the blob in the tools' order.
+pub(super) fn rebuild_converted_string_list(
+    source: &TagFile,
+    target: &mut TagFile,
+    context: &mut ConversionContext<'_>,
+) -> Result<(), String> {
+    use blam_tags_core::string_list::{Storage, read_string_list, write_string_list};
+    let (Some(from), Some(mut list)) = (read_string_list(source), read_string_list(target)) else {
+        return Ok(());
+    };
+    if from.storage != Storage::Multilingual || list.storage != Storage::Multilingual {
+        return Ok(());
+    }
+    // Where each target language's text comes from in the source, if anywhere.
+    let carried: Vec<Option<usize>> = list
+        .languages
+        .iter()
+        .map(|language| from.languages.iter().position(|source| source.name == language.name))
+        .collect();
+    // The walk keeps the source's elements in order, cutting only at the
+    // target's maximum, so element i is the same entry on both sides.
+    for (entry, source) in list.entries.iter_mut().zip(&from.entries) {
+        entry.texts = carried
+            .iter()
+            .map(|at| at.and_then(|at| source.texts.get(at).cloned().flatten()))
+            .collect();
+    }
+    for (at, language) in from.languages.iter().enumerate() {
+        if carried.contains(&Some(at)) {
+            continue;
+        }
+        let texts = from.entries.iter().filter(|entry| entry.texts.get(at).is_some_and(Option::is_some)).count();
+        if texts > 0 {
+            record_unsupported(
+                context,
+                "string references".to_owned(),
+                format!("The target has no {} language; {texts} texts in it were not carried", language.name),
+            );
+        }
+    }
+    write_string_list(target, &list)
+}

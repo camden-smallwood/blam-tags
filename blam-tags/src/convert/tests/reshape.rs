@@ -301,3 +301,54 @@ fn a_field_a_reshape_fills_is_not_counted_as_defaulted() {
     let not_reshaped = defaulted("not_an_effect");
     assert_eq!(not_reshaped, reshaped + 1, "effect walk {reshaped}, other walk {not_reshaped}");
 }
+
+/// A Halo 2 string list into Halo 3: the languages both games have keep their
+/// own text, and the ones only Halo 3 has are written with no text (-1), as
+/// tool writes them. The walk alone left those offsets at 0, which is the
+/// first entry's English text, so every line read as that one in Mexican
+/// Spanish, both Chinese scripts and Polish.
+#[test]
+fn a_halo_2_string_lists_languages_carry_by_name_and_the_new_ones_hold_no_text() {
+    use blam_tags_core::string_list::{StringEntry, read_string_list, write_string_list};
+    let definitions = locate_definitions_root();
+    let mut source = TagFile::new_classic(
+        definitions.join("halo2_mcc/multilingual_unicode_string_list.json"),
+        crate::tag_files::tag_files_dx9::ClassicEngine::Halo2V4,
+    )
+    .expect("a new Halo 2 string list");
+    let mut list = read_string_list(&source).expect("a Halo 2 string list");
+    let at = |name: &str| list.languages.iter().position(|language| language.name == name).unwrap();
+    let (english, german, chinese) = (at("English"), at("German"), at("Chinese"));
+    for (id, text) in [("first", "One"), ("second", "Two")] {
+        let mut texts = vec![None; list.languages.len()];
+        texts[english] = Some(text.to_owned());
+        texts[german] = Some(format!("{text} (de)"));
+        texts[chinese] = Some(format!("{text} (zh)"));
+        list.entries.push(StringEntry { id: Some(id.to_owned()), texts });
+    }
+    write_string_list(&mut source, &list).expect("write the Halo 2 list");
+
+    let draft = analyze_with_kit(&source, "halo2_mcc", "halo3_mcc", &definitions, None)
+        .expect("a Halo 2 string list converts to Halo 3");
+    let converted = read_string_list(&draft.tag).expect("a Halo 3 string list");
+    let text = |entry: usize, name: &str| {
+        let at = converted.languages.iter().position(|language| language.name == name).unwrap();
+        converted.entries[entry].texts[at].clone()
+    };
+    assert_eq!(converted.entries.len(), 2);
+    assert_eq!(text(1, "English").as_deref(), Some("Two"));
+    assert_eq!(text(1, "German").as_deref(), Some("Two (de)"));
+    for only_halo3 in ["Spanish (Latin America)", "Chinese (Traditional)", "Chinese (Simplified)", "Polish"] {
+        assert_eq!(text(1, only_halo3), None, "{only_halo3}");
+    }
+    // Halo 2's one Chinese has no namesake, and saying so is the report's job.
+    assert!(
+        draft.report.issues.iter().any(|issue| issue.message.contains("no Chinese language")),
+        "{:?}",
+        draft.report.issues.iter().map(|issue| &issue.message).collect::<Vec<_>>()
+    );
+    // And it is what tool would write: rewriting it changes nothing.
+    let mut rewritten = draft.tag.clone();
+    write_string_list(&mut rewritten, &converted).unwrap();
+    assert_eq!(rewritten.write_to_bytes().unwrap(), draft.tag.write_to_bytes().unwrap());
+}

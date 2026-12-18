@@ -117,6 +117,14 @@ pub(super) const PASSES: &[Pass] = &[
             Ok(())
         },
     },
+    // Before the dependency list and the safety check, which read the
+    // rewritten tag.
+    Pass {
+        name: "rebuild_converted_string_list",
+        stage: Stage::Rewrite,
+        applies: always,
+        run: |cx| rebuild_converted_string_list(cx.source, cx.target, cx.context),
+    },
     Pass {
         name: "restore_render_method_option_slots",
         stage: Stage::Rewrite,
