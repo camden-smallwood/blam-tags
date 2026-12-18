@@ -33,33 +33,38 @@
 //!
 //! **High-level facade (start here):**
 //!
-//! - [`api`] — data-side facade: [`TagStruct`], [`TagField`],
-//!   [`TagBlock`], [`TagArray`], [`TagFlag`], [`TagResource`], and
-//!   their mutable counterparts. All reachable from [`TagFile`].
-//! - [`definition`] — schema-side facade: [`TagStructDefinition`],
-//!   [`TagFieldDefinition`], [`TagBlockDefinition`],
-//!   [`TagArrayDefinition`], reachable from [`TagFile::definitions`].
-//! - [`file::TagFile`] — the fully parsed tag file (re-exported as
-//!   [`TagFile`]).
+//! The tag system is blam-tags-core's, re-exported here; its modules sit
+//! under [`tag_files`], laid out as the tools' `tag_files/`.
+//!
+//! - [`tag_files::tag_groups`] — data-side facade: [`TagStruct`],
+//!   [`TagField`], [`TagBlock`], [`TagArray`], [`TagFlag`],
+//!   [`TagResource`], and their mutable counterparts. All reachable from
+//!   [`TagFile`].
+//! - [`tag_files::tag_group_definitions`] — schema-side facade:
+//!   [`TagStructDefinition`], [`TagFieldDefinition`],
+//!   [`TagBlockDefinition`], [`TagArrayDefinition`], reachable from
+//!   [`TagFile::definitions`].
+//! - [`tag_files::single_tag_file::TagFile`] — the fully parsed tag file
+//!   (re-exported as [`TagFile`]).
 //!
 //! **Lower-level, used by the facade:**
 //!
-//! - [`fields`] — [`TagFieldType`] dispatch enum, [`TagFieldData`]
-//!   per-field value enum, plus `deserialize_field` /
+//! - [`tag_files::tag_fields`] — [`TagFieldType`] dispatch enum,
+//!   [`TagFieldData`] per-field value enum, plus `deserialize_field` /
 //!   `serialize_field`. No `Display` impl — UI rendering is the
 //!   caller's responsibility (the shell crate has formatters).
-//! - [`layout`] — [`layout::TagLayout`] (the schema chunk) and all
-//!   its record types, plus the binary `blay`-chunk read/write path.
-//! - [`schema`] — JSON schema import: [`schema::TagSchemaError`],
-//!   [`schema::TagGroupMeta`], plus
-//!   [`TagLayout::from_json`][layout::TagLayout::from_json] and the
-//!   parent-chain merge that powers it.
+//! - [`tag_files::tag_group_layout`] — [`TagLayout`] (the schema chunk)
+//!   and all its record types, plus the binary `blay`-chunk read/write
+//!   path.
+//! - [`tag_files::tag_group_table`] — JSON schema import:
+//!   [`TagSchemaError`], [`TagGroupMeta`], plus
+//!   [`TagLayout::from_json`] and the parent-chain merge that powers it.
 //! - [`error`] — [`TagReadError`] returned by every read-path entry
 //!   point, plus internal helpers shared by the read-side modules.
-//! - [`data`] — per-tag instance data storage (opaque; driven through
-//!   the [`api`] facade).
-//! - `path` — `/`-separated path navigation (crate-internal).
-//! - [`stream`] — the `tag!` / `want` / `info` outer stream chunks.
+//! - [`tag_files::tag_data`] — per-tag instance data storage (opaque;
+//!   driven through the [`tag_files::tag_groups`] facade).
+//! - [`tag_files::tag_group_stream_runtime`] — the `tag!` / `want` /
+//!   `info` outer stream chunks.
 //! - [`io`] — primitive readers/writers + 12-byte chunk header helpers.
 //! - [`math`] — the tag maths types and the engines' maths: real, matrix and
 //!   colour maths, halves and packed vectors.

@@ -77,7 +77,7 @@ pub fn cev_read_uasset_by_package(
 /// Read the sibling `.ubulk` (Nanite streaming pages) for a package, from the
 /// same container [`cev_read_uasset_by_package`] reads the asset from. Bulk
 /// data isn't in the directory index — it shares the package's chunk id with
-/// the BulkData type, fetched via [`IoStoreArchive::read_bulk_for`].
+/// the BulkData type, fetched via [`crate::iostore::IoStoreArchive::read_bulk_for`].
 pub fn cev_read_bulk_by_package(
     mount: CevMount<'_>,
     package: &str,

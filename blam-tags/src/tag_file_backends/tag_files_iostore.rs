@@ -578,7 +578,7 @@ pub fn parse_container_tag(bytes: &[u8], label: &str) -> Result<TagFile> {
 ///
 /// `Ok(None)` for a tag no shipped pack carries: a mod added it, so there is
 /// nothing to compare against rather than nothing changed. Every "what does this
-/// change about the game?" answer has to come from here, because [`read_entry`]
+/// change about the game?" answer has to come from here, because a normal read ([`TagFilesBackend::load_from_backend`][crate::tag_files::TagFilesBackend::load_from_backend] on a [`TagSource`])
 /// deliberately reads what the *game* would load, mods included.
 pub fn read_shipped_entry(source: &TagSource, entry: &TagEntry) -> Result<Option<TagFile>> {
     let Some(bytes) = read_shipped_entry_bytes(source, entry)? else {

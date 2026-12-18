@@ -76,7 +76,7 @@ pub struct ResolvedAnimation {
 /// at one. `actor_name` is used both as the folder
 /// stem and as the JMA header actor name. `target` is the game whose tools
 /// will import the files; it picks the JMA version
-/// ([`Game::jma_version`]), so it need not be the game `input` came from.
+/// ([`crate::animation::jma_version`]), so it need not be the game `input` came from.
 pub fn animations_to_dir(
     input: &TagFile,
     resolver: &dyn TagResolver,
@@ -627,7 +627,7 @@ pub fn jma_extension_for(group: &AnimationGroup<'_>) -> &'static str {
 }
 
 /// Where and how a composed animation is written: the file, the actor name
-/// it carries, and the JMA version ([`Game::jma_version`]).
+/// it carries, and the JMA version ([`crate::animation::jma_version`]).
 #[derive(Debug, Clone, Copy)]
 pub struct JmaOutput<'a> {
     pub actor_name: &'a str,

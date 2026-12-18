@@ -285,5 +285,10 @@ fn the_unreal_bakes_keep_their_pinned_output() {
     let model_debug = fnv1a(format!("{model:?}{meshes:?}").as_bytes());
     assert_eq!(jms_debug, 0x016b_2237_7464_ac14, "JmsFile::from_ue_meshes changed");
     assert_eq!(jms_text, 0xb693_3226_e679_f6a2, "the written JMS changed");
-    assert_eq!(model_debug, 0xceeb_bbb3_dba8_01c9, "RenderModel::from_ue_meshes changed");
+    // Re-pinned 2026-12-18 for shape only, as 135eaa95 was: since that pin
+    // the Debug text only gained fields at their defaults (each vertex's
+    // `texcoord1` 0,0 and `has_vertex_color: false`, each part's
+    // `MeshPartFlags` all false, each mesh's `vertex_type: World`); no
+    // existing value moved (a diff of the two dumps has no removed line).
+    assert_eq!(model_debug, 0xdac0_0dfd_65ab_333c, "RenderModel::from_ue_meshes changed");
 }

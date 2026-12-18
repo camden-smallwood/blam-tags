@@ -1395,7 +1395,7 @@ impl<'a> TagResource<'a> {
     }
 
     /// For resources that were originally a `tgxc` xsync state and
-    /// have since been hydrated by [`crate::monolithic::MonolithicCache::read_tag`]
+    /// have since been hydrated by `blam_tags::monolithic::MonolithicCache::read_tag`
     /// into the [`TagResourceKind::Exploded`] shape, the parsed xsync
     /// state — control_data, fixups, root address, interop GUIDs.
     /// `None` for MCC-native `tgrc` resources and for any other
@@ -1436,7 +1436,7 @@ pub enum TagResourceCopyError {
     EndianMismatch,
     /// The source is an un-hydrated `tgxc` resource. Its payload names
     /// cache-resident data, which a standalone tag cannot carry. Read it
-    /// through [`crate::monolithic::MonolithicCache`] first — hydration turns
+    /// through `blam_tags::monolithic::MonolithicCache` first — hydration turns
     /// it into the exploded shape, which does copy.
     XsyncNotSupported,
     /// The two resource definitions do not describe the same shape, so the

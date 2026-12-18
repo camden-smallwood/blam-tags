@@ -165,7 +165,7 @@ pub enum TagResourceChunk {
         /// For resources synthesized by the monolithic-cache
         /// hydration pass (`tgxc` → `Exploded`), the parsed xsync
         /// state: the control data (whether to apply its fixups with
-        /// [`XSyncState::apply_control_fixups`] is up to the consumer),
+        /// [`crate::xsync::XSyncState::apply_control_fixups`] is up to the consumer),
         /// the root address, the pageable and optional fixups, and the
         /// interop GUIDs. `None` for native MCC `tgrc`
         /// resources whose definition lives directly in
@@ -178,7 +178,7 @@ pub enum TagResourceChunk {
     /// monolithic builds). MCC writes `version = 0`; the Halo 4
     /// X360 dev build writes `version = 3` with a different
     /// internal layout. The version is preserved here so the
-    /// monolithic-hydration pass in [`crate::monolithic`] can pick
+    /// monolithic-hydration pass in `blam_tags::monolithic` can pick
     /// the right xsync-state shape.
     Xsync { version: u32, payload: Vec<u8> },
 }
@@ -750,7 +750,7 @@ impl TagStructData {
     /// This is the engine's `tag_placement_new` — the callback the tag system
     /// runs over a newly created element — so a field whose definition has a
     /// non-empty initial value gets it here rather than starting as garbage or,
-    /// in our case, as nothing at all. See [`default_data_bytes`].
+    /// in our case, as nothing at all. See `default_data_bytes`.
     pub fn new_default(layout: &TagLayout, struct_index: usize, endian: Endian) -> Self {
         let struct_layout = &layout.struct_layouts[struct_index];
         let mut sub_chunks = Vec::new();

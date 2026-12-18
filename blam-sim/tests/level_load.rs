@@ -18,6 +18,7 @@ use blam_tags::test_kits::{definitions_root, kit_tags};
 
 /// `struct rusage` as the C library lays it out on 64-bit macOS and Linux:
 /// two `timeval`s (16 bytes each), then fourteen `long`s, `ru_maxrss` first.
+#[cfg(unix)]
 #[repr(C)]
 struct RUsage {
     utime: [i64; 2],
@@ -26,12 +27,21 @@ struct RUsage {
     rest: [i64; 13],
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn getrusage(who: i32, usage: *mut RUsage) -> i32;
 }
 
+/// The process's peak resident set so far, in MB: unknown (NaN) off Unix,
+/// where `getrusage` does not exist.
+#[cfg(not(unix))]
+fn peak_rss_mb() -> f64 {
+    f64::NAN
+}
+
 /// The process's peak resident set so far, in MB (`ru_maxrss`: bytes on
 /// macOS, kilobytes on Linux).
+#[cfg(unix)]
 fn peak_rss_mb() -> f64 {
     let mut u = RUsage { utime: [0; 2], stime: [0; 2], maxrss: 0, rest: [0; 13] };
     // SAFETY: `u` is a valid, writable `struct rusage`; RUSAGE_SELF is 0.

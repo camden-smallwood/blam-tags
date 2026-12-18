@@ -9,10 +9,10 @@
 //! through 1024-entry byte LUTs (one row per function type), NOT closed-form
 //! curves. The decompiled evaluators are:
 //!   - `transition_function_evaluate @0x180346C60` — table `@0x181114FB0`
-//!     ([8][1024] u8, indexed by function_type; row 0 unused — type 0 returns
+//!     (`[8][1024]` u8, indexed by function_type; row 0 unused — type 0 returns
 //!     the input directly).
 //!   - `periodic_function_evaluate  @0x180346AC0` — table `@0x181111FB0`
-//!     ([12][1024] u8, indexed by function_type; row 0 unused — type 0 returns
+//!     (`[12][1024]` u8, indexed by function_type; row 0 unused — type 0 returns
 //!     1.0).
 //!
 //! [`FUNCTION_TABLES`] is the raw table bytes pulled verbatim from the

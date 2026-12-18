@@ -4,7 +4,7 @@
 //! It is an unstable quicksort, so elements that compare equal come out
 //! in an order that depends on the algorithm and the input order. When
 //! tool code goes on to read that order (the point welder takes the first
-//! element of a run of equals as its survivor, see [`crate::weld`]), any
+//! element of a run of equals as its survivor, see `blam_tags::weld`), any
 //! other sort, `sort_unstable_by` included, gives a different answer.
 //! Halo 3 MCC `tool.exe` has it at `sub_140829850`.
 

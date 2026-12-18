@@ -19,8 +19,8 @@
 //! For just resolving the primary-data byte range in `cache_N`, we
 //! only need the cache_location offset / size from the header. The
 //! chunked body materializes the control data with its fixups applied
-//! ([`XSyncState::apply_control_fixups`]), which
-//! [`crate::monolithic::read_struct_into`] then walks into a tag's blocks. The version-0
+//! ([`crate::xsync::XSyncState::apply_control_fixups`]), which
+//! `blam_tags::monolithic::read_struct_into` then walks into a tag's blocks. The version-0
 //! header (without the 8-byte prefix) is also defined here for
 //! completeness, even though our corpus is exclusively v3.
 

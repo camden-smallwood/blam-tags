@@ -211,6 +211,10 @@ struct ScopeState {
     instances: Arc<Shared>,
     generation: u64,
     pins: Mutex<Vec<Arc<TagFile>>>,
+    /// The loads read in this scope that parsed, and that were answered with
+    /// a kept tag ([`LoadScope::stats`]).
+    parsed: AtomicU64,
+    shared: AtomicU64,
 }
 
 impl Drop for ScopeState {
@@ -227,6 +231,13 @@ impl LoadScope {
 
     fn generation(&self) -> u64 {
         self.0.generation
+    }
+
+    /// The loads read in this scope so far: `(parsed, shared)`, as
+    /// [`TagInstancesStats`] counts them for the whole table, but only this
+    /// scope's (a measurement other readers of the table cannot move).
+    pub fn stats(&self) -> (u64, u64) {
+        (self.0.parsed.load(Ordering::Relaxed), self.0.shared.load(Ordering::Relaxed))
     }
 }
 
@@ -270,7 +281,7 @@ impl TagInstances {
     /// A new load scope ([`LoadScope`]).
     pub fn load_scope(&self) -> LoadScope {
         let generation = self.0.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        LoadScope(Arc::new(ScopeState { instances: Arc::clone(&self.0), generation, pins: Mutex::default() }))
+        LoadScope(Arc::new(ScopeState { instances: Arc::clone(&self.0), generation, pins: Mutex::default(), parsed: AtomicU64::new(0), shared: AtomicU64::new(0) }))
     }
 
     /// Install `loader` at `priority` (`tag_groups_register_instance_loader`,
@@ -406,8 +417,17 @@ impl TagInstances {
         scope: Option<&LoadScope>,
     ) -> Result<Arc<TagFile>, TagFilesError> {
         let shared = &*self.0;
+        let count_shared = || {
+            shared.shared.fetch_add(1, Ordering::Relaxed);
+            if let Some(scope) = scope {
+                scope.0.shared.fetch_add(1, Ordering::Relaxed);
+            }
+        };
         let fresh = || -> Result<Arc<TagFile>, TagFilesError> {
             shared.parsed.fetch_add(1, Ordering::Relaxed);
+            if let Some(scope) = scope {
+                scope.0.parsed.fetch_add(1, Ordering::Relaxed);
+            }
             backend.load_from_backend(tag)
         };
         // A store that cannot stamp its tags has nothing to keep them by.
@@ -478,7 +498,7 @@ impl TagInstances {
         };
         let loaded = match found {
             Found::Tag(kept) => {
-                shared.shared.fetch_add(1, Ordering::Relaxed);
+                count_shared();
                 Ok(kept)
             }
             Found::Failed(why) => Err(why.error()),
@@ -489,7 +509,7 @@ impl TagInstances {
                 // read that failed the reader too).
                 let loaded = slot.wait().clone();
                 if loaded.is_ok() {
-                    shared.shared.fetch_add(1, Ordering::Relaxed);
+                    count_shared();
                 }
                 loaded.map_err(|why| why.error())
             }

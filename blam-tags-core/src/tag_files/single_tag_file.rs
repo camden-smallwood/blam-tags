@@ -251,7 +251,7 @@ pub struct TagFile {
     /// round-trip it faithfully when it does appear.
     pub asset_depot_storage_stream: Option<TagStream>,
     /// Whether this tag was read out of a monolithic tag build
-    /// ([`crate::monolithic::MonolithicCache::read_tag`]). Such a tag's path
+    /// (`blam_tags::monolithic::MonolithicCache::read_tag`). Such a tag's path
     /// names an entry in the build, not a file, and the build has no writer,
     /// so [`TagFile::unsaveable_reason`] refuses to save it anywhere.
     pub from_monolithic_build: bool,

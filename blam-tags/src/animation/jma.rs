@@ -186,7 +186,7 @@ impl Pose {
     /// bone's pose — Foundry-style local→world fix per commit
     /// `850d680d`. JMM/JMW/JMO/JMR ignore `movement` entirely.
     ///
-    /// `version` picks the on-disk layout; see [`crate::game::Game::jma_version`].
+    /// `version` picks the on-disk layout; see [`crate::animation::jma_version`].
     /// Below [`JMA_ABSOLUTE_VERSION`] (Halo CE's 16392): checksum after the
     /// node count, `first child / next sibling` node links, parent-relative
     /// transforms and conjugated quaternions. From it on (Halo 2 onwards):
@@ -364,7 +364,7 @@ pub struct JmaHeader<'a> {
     /// Frames per second: [`JMA_FRAME_RATE`], or 25 for a Halo CE
     /// animation flagged `25Hz (PAL)`.
     pub frame_rate: u32,
-    /// The on-disk layout ([`crate::game::Game::jma_version`]).
+    /// The on-disk layout ([`crate::animation::jma_version`]).
     pub version: u16,
 }
 

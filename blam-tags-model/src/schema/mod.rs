@@ -8,7 +8,7 @@
 //! lists are all called `flags` or `type`, and Bungie reused struct names across
 //! source files — so identity comes from content: definitions are merged when
 //! their names, contents and everything they reference agree
-//! ([`load::merge_identical`]). From Halo 3 on, a struct's guid identifies it
+//! (`load::merge_identical`). From Halo 3 on, a struct's guid identifies it
 //! outright; where two files disagree on a guid's fields (a render method
 //! expanded in `beam_system.json`, wrapped in `shader_beam.json`), the file the
 //! struct is the root of wins.

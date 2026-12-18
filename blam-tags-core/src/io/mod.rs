@@ -257,7 +257,7 @@ pub(crate) fn read_leaf_chunk<R: Read + Seek>(
 
 /// Fail with [`TagReadError::SizeExceedsInput`] unless `size` bytes fit
 /// between the reader's position and `end`. Every count or size read from a
-/// file passes through here (or [`bounded_capacity`]) before anything is
+/// file passes through here (or [`bounded_chunk_end`]) before anything is
 /// allocated for it: a tiny file can claim gigabytes, and an allocation that
 /// large aborts the process instead of returning an error.
 pub fn ensure_available<R: Seek>(

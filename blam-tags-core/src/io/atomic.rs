@@ -3,7 +3,7 @@
 //! Every engine writer that replaces a user's file goes through here: tag
 //! saves ([`crate::TagFile::write`], [`crate::TagFile::write_atomic`]), the
 //! IoStore container writers, and the source-file exports in
-//! [`crate::extract`]. The steps are always the same:
+//! `blam_tags::extract`. The steps are always the same:
 //!
 //! 1. create a unique hidden temp file beside the target (same folder, so the
 //!    same volume), with `create_new` so two writers never share one;
