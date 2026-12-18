@@ -1,0 +1,17 @@
+[package]
+name = "blam-audio"
+version = "0.1.0"
+edition = "2024"
+description = "The playback runtime for the unified sound engine: a session that plays what blam-sim's sound world asks for, decoding, mixing and rendering offline or into a bounded ring a device callback reads."
+
+[dependencies]
+blam-sim = { path = "../blam-sim" }
+blam-tags = { path = "../blam-tags", features = ["audio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+blam-tags = { path = "../blam-tags", features = ["audio", "test-kits"] }
+
+[lints]
+workspace = true

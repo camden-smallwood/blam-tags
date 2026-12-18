@@ -9,7 +9,9 @@
 //!   DATA  concatenated embedded .wem media (indexed by DIDX)
 //!   HIRC  the event graph (Events, Actions, Sounds, containers) — parsed
 //!         separately in `hirc.rs`
-//!   STID/STMG/ENVS/... metadata we skip
+//!   STMG  the Init bank's global settings: state-group transition times
+//!         and game-parameter defaults ([`GlobalSettings`])
+//!   STID/ENVS/... metadata we skip
 //! ```
 //!
 //! Media-only banks carry `BKHD`+`DIDX`+`DATA` and no `HIRC`; the event graph
@@ -17,7 +19,7 @@
 //! loose `.wem` in `sfxstream.pck` instead. Resolution therefore spans every
 //! bank (see the parent module's `WwiseBanks`).
 
-use crate::io::slice::{bytes as bytes_at, u32_at};
+use crate::io::slice::{bytes as bytes_at, f32_at, u16_at, u32_at};
 use crate::io::Endian::Le;
 
 /// One embedded-media entry from a `DIDX` chunk: `size` bytes at `offset`
@@ -42,6 +44,105 @@ pub struct Bnk {
     bytes: Vec<u8>,
     data_range: Option<(usize, usize)>,
     hirc_range: Option<(usize, usize)>,
+    stmg_range: Option<(usize, usize)>,
+}
+
+/// One state group's transition times from `STMG` (controls.md "State
+/// transitions": 82 groups, 20 directed overrides on H4's Init).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateGroupSettings {
+    pub group_id: u32,
+    /// The group's default transition, milliseconds (500 on most H4
+    /// groups).
+    pub default_transition_ms: u32,
+    /// Directed overrides `(from state, to state, milliseconds)`, looked up
+    /// before the default (integration.md #13).
+    pub transitions: Vec<(u32, u32, u32)>,
+}
+
+impl StateGroupSettings {
+    /// The transition time from `from` to `to`: a directed override first,
+    /// else the group default.
+    pub fn transition_ms(&self, from: u32, to: u32) -> u32 {
+        self.transitions.iter().find(|&&(f, t, _)| f == from && t == to).map_or(self.default_transition_ms, |&(_, _, ms)| ms)
+    }
+}
+
+/// The Init bank's `STMG` chunk (native reader `0x1413B36D0`; layout as
+/// `effect_chains.py` `read_global_settings` reads it, checked to the chunk
+/// end on H4's Init): the volume threshold and voice limit, the state
+/// groups with their transition times, the switch-group-to-parameter
+/// bindings (skipped) and every game parameter's default (581 on H4).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GlobalSettings {
+    /// Voices below this level (dB) take their below-threshold behavior
+    /// (−55 on H4: effect-chains.md).
+    pub volume_threshold_db: f32,
+    pub max_voices: u16,
+    pub state_groups: Vec<StateGroupSettings>,
+    /// `(game parameter id, default value)`.
+    pub parameter_defaults: Vec<(u32, f32)>,
+}
+
+impl GlobalSettings {
+    /// Parse an `STMG` body.
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        let mut p = 0usize;
+        let u32_next = |p: &mut usize| -> Result<u32, String> {
+            let v = u32_at(data, *p, Le)?;
+            *p += 4;
+            Ok(v)
+        };
+        let volume_threshold_db = f32_at(data, p, Le)?;
+        p += 4;
+        let max_voices = u16_at(data, p, Le)?;
+        p += 2;
+        let groups = u32_next(&mut p)?;
+        let mut state_groups = Vec::new();
+        for _ in 0..groups {
+            let group_id = u32_next(&mut p)?;
+            let default_transition_ms = u32_next(&mut p)?;
+            let count = u32_next(&mut p)?;
+            let mut transitions = Vec::new();
+            for _ in 0..count {
+                let from = u32_next(&mut p)?;
+                let to = u32_next(&mut p)?;
+                let ms = u32_next(&mut p)?;
+                transitions.push((from, to, ms));
+            }
+            state_groups.push(StateGroupSettings { group_id, default_transition_ms, transitions });
+        }
+        // Switch groups driven by a game parameter: group, parameter and a
+        // graph of `(x, y, shape)` points, 12 bytes each.
+        let bindings = u32_next(&mut p)?;
+        for _ in 0..bindings {
+            p = p.checked_add(8).ok_or("STMG overflows")?;
+            let points = u32_next(&mut p)? as usize;
+            p = points.checked_mul(12).and_then(|n| p.checked_add(n)).filter(|&e| e <= data.len()).ok_or("STMG switch graph runs past the chunk")?;
+        }
+        let parameters = u32_next(&mut p)?;
+        let mut parameter_defaults = Vec::new();
+        for _ in 0..parameters {
+            let id = u32_next(&mut p)?;
+            let value = f32_at(data, p, Le)?;
+            p += 4;
+            parameter_defaults.push((id, value));
+        }
+        if p != data.len() {
+            return Err(format!("STMG ends at {p}, not at its size {}", data.len()));
+        }
+        Ok(GlobalSettings { volume_threshold_db, max_voices, state_groups, parameter_defaults })
+    }
+
+    /// A parameter's default, if `STMG` names it.
+    pub fn parameter_default(&self, id: u32) -> Option<f32> {
+        self.parameter_defaults.iter().find(|(p, _)| *p == id).map(|&(_, v)| v)
+    }
+
+    /// A state group's transition settings.
+    pub fn state_group(&self, id: u32) -> Option<&StateGroupSettings> {
+        self.state_groups.iter().find(|g| g.group_id == id)
+    }
 }
 
 impl Bnk {
@@ -53,6 +154,7 @@ impl Bnk {
         let mut didx = Vec::new();
         let mut data_range = None;
         let mut hirc_range = None;
+        let mut stmg_range = None;
 
         let mut p = 0usize;
         while p + 8 <= bytes.len() {
@@ -82,6 +184,7 @@ impl Bnk {
                 }
                 b"DATA" => data_range = Some((body, end)),
                 b"HIRC" => hirc_range = Some((body, end)),
+                b"STMG" => stmg_range = Some((body, end)),
                 _ => {}
             }
             p = end;
@@ -97,7 +200,15 @@ impl Bnk {
             bytes,
             data_range,
             hirc_range,
+            stmg_range,
         })
+    }
+
+    /// The bank's global settings (`STMG`, the Init bank's): `None` when the
+    /// bank has none, an error when it does not read to its end.
+    pub fn global_settings(&self) -> Option<Result<GlobalSettings, String>> {
+        let (a, b) = self.stmg_range?;
+        Some(self.bytes.get(a..b).ok_or_else(|| "STMG out of range".to_owned()).and_then(GlobalSettings::parse))
     }
 
     /// True if this bank carries an event graph.
@@ -196,6 +307,40 @@ mod tests {
         assert_eq!(Bnk::parse(bytes).expect("whole bank").didx.len(), 2);
     }
 
+    /// effect_chains.py's layout: threshold, voice limit, one group with a
+    /// directed override, one switch binding with two points, two
+    /// parameter defaults; read to the end.
+    #[test]
+    fn global_settings_read_to_their_end() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(-55.0f32).to_le_bytes());
+        b.extend_from_slice(&512u16.to_le_bytes());
+        for v in [1u32, 1_907_436_739, 500, 1, 2_768_609_814, 2_317_135_833, 4000] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u32, 7, 8, 2] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        for _ in 0..2 {
+            b.extend_from_slice(&[0u8; 12]);
+        }
+        b.extend_from_slice(&2u32.to_le_bytes());
+        for (id, v) in [(3_900_692_991u32, -48.0f32), (2_115_185_289, 1.0)] {
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let g = GlobalSettings::parse(&b).expect("parses");
+        assert_eq!((g.volume_threshold_db, g.max_voices), (-55.0, 512));
+        let group = g.state_group(1_907_436_739).expect("group");
+        assert_eq!(group.transition_ms(2_768_609_814, 2_317_135_833), 4000);
+        assert_eq!(group.transition_ms(0, 2_768_609_814), 500);
+        assert_eq!(g.parameter_default(3_900_692_991), Some(-48.0));
+        assert!(GlobalSettings::parse(&b[..b.len() - 1]).is_err());
+        let mut long = b.clone();
+        long.push(0);
+        assert!(GlobalSettings::parse(&long).is_err(), "trailing bytes are refused");
+    }
+
     #[test]
     fn an_entry_running_past_data_has_no_location() {
         let bnk = synthetic_bank(&[(1, 0, 8), (2, 8, 64)], 16);
@@ -203,6 +348,82 @@ mod tests {
         assert_eq!(ids, vec![1], "the overrunning entry must be dropped, as embedded_wems does");
         assert_eq!(bnk.embedded_wems().count(), 1);
         assert!(bnk.embedded_wem(2).is_none());
+    }
+
+    /// bank-worker.md (readiness #8): the Halo 4 kit's English US
+    /// `m10_cinematic_dialogue` bank, `3816916612`, at offset 31,013,455
+    /// (1,840,870 bytes) of `english(us)/soundbank.pck` (map-loading.md).
+    /// Its HIRC holds 13 records (four Sounds, one Actor-Mixer, four
+    /// Action/Event pairs); each Sound's embedded media lies at the bank
+    /// offset it authors, with the authored length, and starts `RIFF`. In
+    /// ascending Sound-ID order the lengths are 36,646, 726,613, 40,228 and
+    /// 1,036,695 bytes.
+    #[test]
+    #[ignore = "needs the Halo 4 kit; set BLAM_TEST_H4EK"]
+    fn m10_cinematic_dialogue_bank_holds_four_embedded_riff_sounds() {
+        use super::super::hirc_records::{HircObject, HircRecords, HircType};
+        const BANK: u32 = 3_816_916_612;
+        let Some(tags) = crate::audio::test_support::h4_tags() else { return };
+        let path = crate::audio::wwise_package_dir(&tags).join("english(us)").join("soundbank.pck");
+        if !path.is_file() {
+            crate::test_kits::skip_missing(crate::audio::test_support::H4_KIT, &path);
+            return;
+        }
+        let pck = Pck::open(&path).expect("open the English US package");
+        let entry = pck.banks.iter().find(|e| e.id == BANK).expect("m10_cinematic_dialogue is in the package");
+        assert_eq!((entry.offset, entry.size), (31_013_455, 1_840_870));
+        let bnk = Bnk::parse(pck.read_entry(entry).expect("read bank")).expect("parse bank");
+        assert_eq!((bnk.version, bnk.soundbank_id), (88, BANK));
+
+        let mut records = HircRecords::new();
+        let hirc = bnk.hirc_bytes().expect("the bank has a HIRC");
+        let diagnostics = records.add_bank(bnk.soundbank_id, bnk.version, hirc);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let ids: Vec<(HircType, u32)> = records.entries().iter().map(|e| (e.object.hirc_type(), e.object.id())).collect();
+        assert_eq!(
+            ids,
+            vec![
+                (HircType::Sound, 303_102_015),
+                (HircType::Sound, 687_721_662),
+                (HircType::Sound, 844_933_746),
+                (HircType::Sound, 972_792_252),
+                (HircType::ActorMixer, 172_167_676),
+                (HircType::Action, 732_428_319),
+                (HircType::Event, 561_135_408),
+                (HircType::Action, 986_318_068),
+                (HircType::Event, 2_809_483_449),
+                (HircType::Action, 420_396_674),
+                (HircType::Event, 2_910_296_227),
+                (HircType::Action, 359_948_066),
+                (HircType::Event, 3_061_294_724),
+            ]
+        );
+
+        let mut sounds: Vec<_> = records
+            .entries()
+            .iter()
+            .filter_map(|e| match &e.object {
+                HircObject::Sound(sound) => Some(sound),
+                _ => None,
+            })
+            .collect();
+        sounds.sort_by_key(|s| s.id);
+        let mut lengths = Vec::new();
+        for sound in sounds {
+            let source = &sound.source;
+            assert_eq!(source.file_id, BANK, "sound {} is embedded in this bank", sound.id);
+            let offset = source.file_offset.expect("an embedded sound has an offset") as usize;
+            let size = source.in_memory_size.expect("an embedded sound has a size") as usize;
+            let (_, at, len) = bnk
+                .embedded_locations()
+                .find(|&(id, _, _)| id == source.source_id)
+                .unwrap_or_else(|| panic!("media {} is in the DIDX", source.source_id));
+            assert_eq!((at, len), (offset, size), "sound {}: the DIDX agrees with the authored span", sound.id);
+            let wem = bnk.embedded_wem(source.source_id).expect("embedded media");
+            assert_eq!(&wem[..4], b"RIFF", "media {}", source.source_id);
+            lengths.push(wem.len());
+        }
+        assert_eq!(lengths, vec![36_646, 726_613, 40_228, 1_036_695]);
     }
 
     #[test]

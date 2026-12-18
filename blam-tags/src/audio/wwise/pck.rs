@@ -20,8 +20,15 @@
 //!                              languagesSectionStart + nameOffset
 //!      [ banks section ]     : count(u32), then count × FileEntry
 //!      [ streams section ]   : count(u32), then count × FileEntry
-//!      [ externals section ] : unused here
+//!      [ externals section ] : count(u32), then count × ExternalEntry
 //! ```
+//!
+//! `ExternalEntry` is 24 bytes: `key(u64), blockSize(u32), fileSize(u32),
+//! startBlock(u32), languageId(u32)`. The key is the FNV-1 64 hash of the
+//! external file's lowercased name (`%u.wem` for a numeric file id:
+//! [`external_key`]); Preview research external-tags.md #4–5, media88.md
+//! "Runtime external source vs. the AKPK external table" (H4
+//! `0x140817D30` hash, `0x140818110` lookup).
 //!
 //! `FileEntry` is 20 bytes: `id(u32), blockSize(u32), fileSize(u32),
 //! startBlock(u32), languageId(u32)`; the payload lives at
@@ -40,6 +47,7 @@ use crate::io::Endian::Le;
 
 const AKPK_MAGIC: &[u8; 4] = b"AKPK";
 const FILE_ENTRY_BYTES: usize = 20;
+const EXTERNAL_ENTRY_BYTES: usize = 24;
 
 
 /// One packaged file within a `.pck`: an embedded `.bnk` or a streamed `.wem`.
@@ -55,6 +63,40 @@ pub struct PckEntry {
     pub language: String,
 }
 
+/// One row of a package's external table: a WEM an external source binds
+/// at post time, keyed by the FNV-1 64 hash of its file name.
+#[derive(Debug, Clone)]
+pub struct PckExternal {
+    /// [`external_key`] of the file name.
+    pub key: u64,
+    /// Absolute byte offset of the payload in the `.pck`.
+    pub offset: u64,
+    /// Payload length in bytes.
+    pub size: u64,
+    /// Language folder name of the row (`sfx` in the H4 packages, even in
+    /// localized packages: media88.md).
+    pub language: String,
+}
+
+/// The external-table key of a numeric external file id: Wwise formats the
+/// id as unsigned decimal `%u.wem` and hashes the lowercased name bytes
+/// (excluding the NUL) with FNV-1 64: seed `0xcbf29ce484222325`, multiply
+/// by `0x100000001b3`, then XOR (external-tags.md #4; H4 `0x140817D30`,
+/// H2AMP `0x140815860`). `3999326682` → `0x59cb01ec7f1ee91d`.
+pub fn external_key(file_id: u32) -> u64 {
+    external_name_key(&format!("{file_id}.wem"))
+}
+
+/// FNV-1 64 of `name`'s ASCII-lowercased bytes (the external table's key).
+pub fn external_name_key(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= u64::from(b.to_ascii_lowercase());
+    }
+    h
+}
+
 /// A parsed AKPK package directory. Payload bytes stay on disk.
 #[derive(Debug)]
 pub struct Pck {
@@ -63,6 +105,8 @@ pub struct Pck {
     pub banks: Vec<PckEntry>,
     /// Streamed media (`.wem`) referenced by the banks' event graph.
     pub streams: Vec<PckEntry>,
+    /// The external table: WEMs bound to external sources at post time.
+    pub externals: Vec<PckExternal>,
 }
 
 impl Pck {
@@ -84,10 +128,15 @@ impl Pck {
         let languages_size = u32_at(&fixed, 12, Le)? as usize;
         let banks_size = u32_at(&fixed, 16, Le)? as usize;
         let streams_size = u32_at(&fixed, 20, Le)? as usize;
+        let externals_size = u32_at(&fixed, 24, Le)? as usize;
 
         // The header region spans from just after `headerLength` (offset 8) for
         // `header_len` bytes; the section sizes cover everything from offset 28.
-        let sections_len = languages_size + banks_size + streams_size;
+        let sections_len = languages_size
+            .checked_add(banks_size)
+            .and_then(|n| n.checked_add(streams_size))
+            .and_then(|n| n.checked_add(externals_size))
+            .ok_or("AKPK section sizes overflow")?;
         if sections_len > header_len {
             return Err(format!(
                 "AKPK section sizes ({sections_len}) exceed header ({header_len})"
@@ -107,11 +156,13 @@ impl Pck {
         let languages = parse_languages(bytes(&sections, 0, languages_size)?);
         let banks = parse_files(bytes(&sections, languages_size, banks_size)?, &languages)?;
         let streams = parse_files(bytes(&sections, languages_size + banks_size, streams_size)?, &languages)?;
+        let externals = parse_externals(bytes(&sections, languages_size + banks_size + streams_size, externals_size)?, &languages)?;
 
         Ok(Self {
             path,
             banks,
             streams,
+            externals,
         })
     }
 
@@ -189,6 +240,35 @@ fn parse_files(section: &[u8], languages: &HashMap<u32, String>) -> Result<Vec<P
     Ok(entries)
 }
 
+/// Parse the external table: `count(u32)`, then `count` × 24-byte entry
+/// (`u64 key, u32 blockSize, fileSize, startBlock, languageId`). An empty
+/// section (older packages) is no rows.
+fn parse_externals(section: &[u8], languages: &HashMap<u32, String>) -> Result<Vec<PckExternal>, String> {
+    let Ok(count) = u32_at(section, 0, Le) else {
+        return Ok(Vec::new());
+    };
+    const TRUNCATED: &str = "AKPK external table truncated";
+    let count = count_within(count.into(), EXTERNAL_ENTRY_BYTES, section.len() - 4).map_err(|_| TRUNCATED)?;
+    let at = |offset: usize| u32_at(section, offset, Le).map_err(|_| TRUNCATED);
+    let mut entries = Vec::with_capacity(count);
+    let mut p = 4;
+    for _ in 0..count {
+        let key = u64::from(at(p)?) | (u64::from(at(p + 4)?) << 32);
+        let block_size = u64::from(at(p + 8)?);
+        let file_size = u64::from(at(p + 12)?);
+        let start_block = u64::from(at(p + 16)?);
+        let lang_id = at(p + 20)?;
+        p += EXTERNAL_ENTRY_BYTES;
+        entries.push(PckExternal {
+            key,
+            offset: start_block * block_size,
+            size: file_size,
+            language: languages.get(&lang_id).cloned().unwrap_or_default(),
+        });
+    }
+    Ok(entries)
+}
+
 /// Read a NUL-terminated UTF-16LE string starting at `off` within `buf`.
 fn read_utf16z(buf: &[u8], off: usize) -> String {
     let tail = buf.get(off..).unwrap_or_default();
@@ -239,6 +319,35 @@ mod tests {
         assert_eq!(read.get(&1).map(String::as_str), Some("sf"), "an unterminated name ends with the table");
         assert_eq!(parse_languages(&table[..12]).len(), 1, "a cut table reads the entries before the cut");
         assert_eq!(read_utf16z(&table, 1000), "");
+    }
+
+    /// external-tags.md's fixture: the Master Chief `ass_grabbed` variants'
+    /// file ids hash to the measured external-table keys.
+    #[test]
+    fn external_keys_match_the_measured_rows() {
+        assert_eq!(external_key(3_999_326_682), 0x59cb_01ec_7f1e_e91d);
+        assert_eq!(external_key(3_265_826_605), 0xae91_1d74_732b_a6d1);
+        assert_eq!(external_key(3_815_374_908), 0xc3e9_0a06_30cb_0816);
+        assert_eq!(external_key(2_855_421_911), 0x9512_8d0e_204a_9b60);
+        assert_eq!(external_name_key("4127157437.WEM"), 0x0000_b446_6317_7ea7);
+    }
+
+    /// An external row reads its 64-bit key and payload range; a cut table
+    /// is refused, never a panic.
+    #[test]
+    fn external_rows_read_or_refuse() {
+        let mut table = 1u32.to_le_bytes().to_vec();
+        table.extend_from_slice(&0x59cb_01ec_7f1e_e91du64.to_le_bytes());
+        for v in [16u32, 7965, 3, 0] {
+            table.extend_from_slice(&v.to_le_bytes());
+        }
+        let languages = HashMap::from([(0, "sfx".to_owned())]);
+        let rows = parse_externals(&table, &languages).expect("a whole table");
+        assert_eq!((rows[0].key, rows[0].offset, rows[0].size, rows[0].language.as_str()), (0x59cb_01ec_7f1e_e91d, 48, 7965, "sfx"));
+        for len in 4..table.len() {
+            assert!(parse_externals(&table[..len], &languages).is_err());
+        }
+        assert!(parse_externals(&[], &languages).expect("no section").is_empty());
     }
 
     #[test]

@@ -294,7 +294,7 @@ impl ObjectFunctions {
 }
 
 /// `object`'s functions as the kit's `game` reads them: Halo 3's and ODST's
-/// with their exporters at rest ([`super::Halo3TypeExports::game`], as the level's
+/// with their exporters at rest ([`crate::objects::object_functions::halo3::Halo3TypeExports::game`], as the level's
 /// objects), every other game's with what [`read_object_functions`] knows.
 pub fn read_object_functions_for(
     game: Option<blam_tags::game::GameId>,

@@ -1,7 +1,7 @@
 //! Ares `sound/sound_acoustics_definitions`: the scenario's acoustic
 //! volumes (Halo 3 / ODST acoustic spaces as trigger-volume boxes, ODST
 //! sector volumes and Reach / Halo 4 acoustic sectors and dumplings as
-//! outlines extruded by `height`; a sector's `sink` is not applied **[U]**)
+//! outlines extruded by `height`; a sector's `sink` is not applied **\[U\]**)
 //! and Reach / Halo 4 acoustic transitions (the portal rectangle at `center`,
 //! `half width` along `up × forward`, `half height` along `up`; the tools
 //! compute these fields, and the scenario's sound scenery resource wins over

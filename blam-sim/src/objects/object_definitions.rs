@@ -151,18 +151,19 @@ impl Halo3ObjectDefinition {
     /// `reach_tag_test` 0x140D44CD0 / `object_choose_variant` 0x140D3F070, a
     /// NONE for a non-empty name repeats `model_find_variant_by_name`
     /// (0x140460280) with the default).
+    ///
+    /// The rule is [`crate::models::models::choose_variant_index`], the one
+    /// the drawing's [`crate::models::models::object_variant`] takes too,
+    /// over the model's variant names in tag order (`variant_objects`, else
+    /// `variants` when only those were read: both are the model's
+    /// `variants` block).
     pub fn variant_index(&self, name: &str) -> Option<usize> {
-        let find = |name: &str| {
-            if name.is_empty() {
-                return (!self.variant_objects.is_empty() || !self.variants.is_empty()).then_some(0);
-            }
-            match self.variant_objects.iter().position(|(n, _)| n == name) {
-                Some(index) => Some(index),
-                None => self.variants.iter().position(|v| v.name == name),
-            }
+        let names: Vec<&str> = if self.variant_objects.is_empty() {
+            self.variants.iter().map(|v| v.name.as_str()).collect()
+        } else {
+            self.variant_objects.iter().map(|(n, _)| n.as_str()).collect()
         };
-        let name = if name.is_empty() { self.default_variant.as_str() } else { name };
-        find(name).or_else(|| (self.unknown_variant_takes_default && !name.is_empty()).then(|| find(&self.default_variant)).flatten())
+        crate::models::models::choose_variant_index(names, name, &self.default_variant, self.unknown_variant_takes_default)
     }
 
     /// The variant `name` picks ([`Self::variant_index`]): the one whose

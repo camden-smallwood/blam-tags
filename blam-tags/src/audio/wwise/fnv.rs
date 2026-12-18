@@ -28,4 +28,13 @@ mod tests {
         // Case-insensitive.
         assert_eq!(hash_name("PLAY_M30_A_60_SFX"), 848788103);
     }
+
+    /// Aux bus ids are the lowercase FNV-1 of the environment's name
+    /// (`GetIDFromString` `0x141390470`, research wave 9 g0:78): the two
+    /// buses of valhalla-rooms.md.
+    #[test]
+    fn aux_bus_ids_hash_the_lowercased_environment_name() {
+        assert_eq!(hash_name("a11_hallway"), 632_662_379);
+        assert_eq!(hash_name("A91_Half_Open"), 1_094_293_695);
+    }
 }

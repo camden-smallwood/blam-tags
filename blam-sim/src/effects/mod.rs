@@ -5,6 +5,7 @@ pub mod weather_halo1;
 #[allow(clippy::module_inception)]
 pub mod effects;
 pub mod effect_scenery;
+pub mod effect_step_events;
 pub mod particles;
 pub mod cheap_particles_reach;
 pub mod cheap_attachments_reach;

@@ -362,11 +362,15 @@ impl LoadedObject {
         Self { render_model_path, model: std::sync::Arc::new(model), variants, ..Self::default() }
     }
 
-    /// The variant shown first: the object's `default variant` by name, else
-    /// one called `default`, else the first; none without variants.
+    /// The variant shown first: the one the object is made as with no name
+    /// asked for, by the game's one rule ([`choose_variant_index`] with an
+    /// empty name: the object's `default model variant`, else the model's
+    /// first; Ares `objects.cpp:3804`, `models.cpp:141`). A default the
+    /// model lacks finds none (the Reach / Halo 4 / H2AMP retry repeats that
+    /// same default); none without variants. A variant merely named
+    /// `default` is not preferred: the game never looks for that name.
     pub fn default_variant_index(&self) -> Option<usize> {
-        let named = |name: &str| self.variants.iter().position(|v| v.name.eq_ignore_ascii_case(name));
-        self.default_variant.as_deref().and_then(named).or_else(|| named("default")).or((!self.variants.is_empty()).then_some(0))
+        choose_variant_index(self.variants.iter().map(|v| v.name.as_str()), "", self.default_variant.as_deref().unwrap_or_default(), false)
     }
 }
 
@@ -858,45 +862,85 @@ fn child_model<R: ObjectReader + ?Sized>(
         .ok()?;
     let model = holder_of(object.root(), "model")?.read_tag_ref_path("model")?;
     let model = loader.load(&model, "model", *b"hlmt").ok()?;
-    let chosen = object_variant(&object, &model, &entry.child_variant);
+    let chosen = object_variant(&object, &model, &entry.child_variant, loader.game());
     Some((object, model, chosen))
 }
 
-/// The variant of `model` an object is made as: `wanted`, or with none the
-/// object's default, falling back to `default` and then the first.
+/// The variant of `model` an object is made as, by [`choose_variant_index`]
+/// (the one rule the drawing and the sound plan share, the sound plan
+/// through [`crate::objects::object_definitions::Halo3ObjectDefinition::variant_index`]):
+/// `wanted`, else the object's `default model variant`; no name at all is
+/// the first variant; an unknown name is none (the base: every region at
+/// its default permutation) on Halo 2 and Halo 3 / ODST, and retries the
+/// default on Reach, Halo 4 and H2AMP (`game`; [`unknown_variant_takes_default`]).
 pub fn object_variant(
     object: &TagFile,
     model: &TagFile,
     wanted: &str,
+    game: Option<blam_tags::game::GameId>,
 ) -> Option<ModelVariant> {
     let variants = read_model_variants(model);
-    let wanted = match wanted {
-        "" => crate::tag_files::tag_fields::object_default_variant(object).unwrap_or_default(),
-        name => name.to_owned(),
+    let default = crate::tag_files::tag_fields::object_default_variant(object).unwrap_or_default();
+    let index = choose_variant_index(variants.iter().map(|variant| variant.name.as_str()), wanted, &default, unknown_variant_takes_default(game));
+    index.and_then(|index| variants.get(index)).cloned()
+}
+
+/// Whether a variant name the model lacks retries the object's `default
+/// model variant` ([`choose_variant_index`]): Reach, Halo 4 and H2AMP
+/// (H4 X `object_definition_lookup_variant_index_from_name`; Reach
+/// `reach_tag_test` `0x140D44CD0` / `object_choose_variant` `0x140D3F070`
+/// repeat `model_find_variant_by_name` `0x140460280` with the default);
+/// Halo 2 and Halo 3 / ODST leave it none (Ares
+/// `object_lookup_variant_index_from_name`, `objects.cpp:3804`).
+pub fn unknown_variant_takes_default(game: Option<blam_tags::game::GameId>) -> bool {
+    use blam_tags::game::GameId;
+    matches!(game, Some(GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp))
+}
+
+/// The model variant an object is made as, by index into `names` (the
+/// model's `variants`, tag order): the game's one rule, which the drawing
+/// ([`object_variant`], [`placed_variant_index`]) and the sound plan
+/// ([`crate::objects::object_definitions::Halo3ObjectDefinition::variant_index`])
+/// all take. `object_lookup_variant_index_from_name` (Ares
+/// `objects.cpp:3804`; Halo 2 MCC Sapien `0x9C76D0`): an empty `wanted`
+/// takes the object's `default model variant`; then
+/// `model_find_variant_by_name` (Ares `models.cpp:141`; Halo 2 MCC Sapien
+/// `0x61E300`): an empty name is the first variant, or none when the model
+/// has none (`(count > 0) - 1`), any other name its variant or none. With
+/// `unknown_takes_default` (Reach, Halo 4, H2AMP:
+/// [`unknown_variant_takes_default`]) a non-empty name that finds none
+/// repeats the search with the default (an empty default then being the
+/// first variant). Letter case is ignored, as names are string ids.
+pub fn choose_variant_index<'n>(
+    names: impl IntoIterator<Item = &'n str>,
+    wanted: &str,
+    object_default: &str,
+    unknown_takes_default: bool,
+) -> Option<usize> {
+    let names: Vec<&str> = names.into_iter().collect();
+    let find = |name: &str| {
+        if name.is_empty() {
+            (!names.is_empty()).then_some(0)
+        } else {
+            names.iter().position(|n| n.eq_ignore_ascii_case(name))
+        }
     };
-    let chosen = variants.iter().find(|variant| variant.name == wanted);
-    let chosen = chosen
-        .or(variants.iter().find(|variant| variant.name == "default"))
-        .or(variants.first());
-    chosen.cloned()
+    let name = if wanted.is_empty() { object_default } else { wanted };
+    find(name).or_else(|| (unknown_takes_default && !name.is_empty()).then(|| find(object_default)).flatten())
 }
 
 /// The variant a placed object is made as, by index into `variants`, as
-/// Halo 2 MCC Sapien picks it: the placement's name, else the object's
-/// `default model variant` (`0x9C76D0`); a name finds its variant or none
-/// ("unknown variant name"), and no name at all is the first variant, or
-/// none when the model has no variants (`model_find_variant`, `0x61E300`:
-/// `(count > 0) - 1`). Letter case is ignored, as names are string ids.
+/// Halo 2 MCC Sapien picks it ([`choose_variant_index`] without the retry):
+/// the placement's name, else the object's `default model variant`
+/// (`0x9C76D0`); a name finds its variant or none ("unknown variant
+/// name"), and no name at all is the first variant, or none when the model
+/// has no variants (`model_find_variant`, `0x61E300`: `(count > 0) - 1`).
 /// Halo 3 is the same (Ares `object_lookup_variant_index_from_name`,
 /// `model_find_variant_by_name`); Reach and Halo 4 retry the object's
 /// default for an unknown name, which their level objects do themselves
 /// (`Halo3ObjectDefinition::variant_index`), not through this.
 pub fn placed_variant_index(variants: &[ModelVariant], wanted: &str, object_default: Option<&str>) -> Option<usize> {
-    let name = Some(wanted).filter(|name| !name.is_empty()).or(object_default.filter(|name| !name.is_empty()));
-    match name {
-        Some(name) => variants.iter().position(|variant| variant.name.eq_ignore_ascii_case(name)),
-        None => (!variants.is_empty()).then_some(0),
-    }
+    choose_variant_index(variants.iter().map(|variant| variant.name.as_str()), wanted, object_default.unwrap_or_default(), false)
 }
 
 /// What a `.model`'s variants attach, such as the warthog's turret. With
@@ -997,6 +1041,40 @@ pub fn attach_variant_objects<R: ObjectReader + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `object_lookup_variant_index_from_name` → `model_find_variant_by_name`
+    /// (Ares `objects.cpp:3804`, `models.cpp:141`): the one variant choice
+    /// the drawing and the sound plan share.
+    #[test]
+    fn one_variant_choice_follows_the_game() {
+        let names = ["blue", "default", "red"];
+        let choose = |wanted: &str, default: &str, retry: bool| choose_variant_index(names, wanted, default, retry);
+        assert_eq!(choose("red", "blue", false), Some(2), "a named variant");
+        assert_eq!(choose("RED", "", false), Some(2), "names are string ids: case is ignored");
+        assert_eq!(choose("", "red", false), Some(2), "no name: the object's default");
+        assert_eq!(choose("", "", false), Some(0), "no name and no default: the first, not one named `default`");
+        assert_eq!(choose("green", "red", false), None, "Halo 2 / Halo 3: an unknown name is none");
+        assert_eq!(choose("green", "red", true), Some(2), "Reach / Halo 4 / H2AMP: an unknown name retries the default");
+        assert_eq!(choose("green", "", true), Some(0), "the retry with an empty default is the first");
+        assert_eq!(choose("", "purple", true), None, "an unknown default finds none, retried or not");
+        assert_eq!(choose_variant_index(std::iter::empty(), "", "", true), None, "a model with no variants has none");
+        assert!(unknown_variant_takes_default(Some(blam_tags::game::GameId::HaloReach)));
+        assert!(unknown_variant_takes_default(Some(blam_tags::game::GameId::Halo4)));
+        assert!(unknown_variant_takes_default(Some(blam_tags::game::GameId::Halo2Amp)));
+        assert!(!unknown_variant_takes_default(Some(blam_tags::game::GameId::Halo2)));
+        assert!(!unknown_variant_takes_default(Some(blam_tags::game::GameId::Halo3)));
+        assert!(!unknown_variant_takes_default(None));
+    }
+
+    /// The placed-object picker is the shared rule without the retry.
+    #[test]
+    fn placed_variant_index_is_the_shared_rule() {
+        let variant = |name: &str| ModelVariant { name: name.to_owned(), regions: HashMap::new(), hidden_regions: std::collections::HashSet::new(), muted_nodes: Vec::new() };
+        let variants = [variant("blue"), variant("default"), variant("red")];
+        assert_eq!(placed_variant_index(&variants, "", None), Some(0));
+        assert_eq!(placed_variant_index(&variants, "", Some("red")), Some(2));
+        assert_eq!(placed_variant_index(&variants, "green", Some("red")), None);
+    }
 
     fn entry(permutation: Option<&str>, probability: f32) -> RawVariantEntry {
         RawVariantEntry {

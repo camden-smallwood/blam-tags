@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, Default)]
 pub struct UnitWeapons {
     /// The kit's weapons the unit can hold: none until listed, which the
-    /// weapon picker asks for when first opened ([`list_unit_weapons`]), as
+    /// weapon picker asks for when first opened (`list_unit_weapons`), as
     /// listing reads every weapon in the kit.
     pub equippable: Option<Vec<Equippable>>,
     pub graph: Vec<GraphEntry>,
@@ -262,7 +262,7 @@ impl UnitWeapons {
 
 /// What a unit's animations let it hold, with the weapons `known` lists:
 /// `known` is an earlier load's list, or none, which leaves the weapons to
-/// [`list_unit_weapons`].
+/// `list_unit_weapons`.
 pub fn unit_weapons(
     reader: &TagLoader,
     unit: &TagFile,
@@ -291,11 +291,162 @@ pub struct WeaponOption {
     pub class: String,
 }
 
+/// The two markers `sub_88D990` hangs a readied weapon by, Halo 2 on: the
+/// unit's hand marker (`rules`' own first, Halo 4's `weapon specific
+/// markers`, else its `right_hand_node` / `left_hand_node`) and the
+/// weapon's grip (the unit's `preferred_gun_node` when the weapon shows a
+/// marker of that name, else the weapon's `handle node`).
+///
+/// `weapon_markers` are the names of the markers the weapon's model
+/// variant shows ([`variant_marker_names`]): the game asks
+/// `object_get_local_markers_by_string_id(weapon, preferred_gun_node)`
+/// (Ares `unit_show_weapon_from_inventory`, `units.cpp:6528`), which looks
+/// only among the markers of the weapon's current region permutations
+/// (`internal_object_get_markers_by_string_id` → `render_model_get_markers_by_group_index`,
+/// Ares `objects.cpp:2911`, `render_models.cpp:184`: a marker of a region
+/// counts only under the permutation the object draws there). Every title
+/// from Halo 2 on filters so: Halo 2 `halo2_tag_test`
+/// `object_get_markers_by_string_id` `0x867EB0` → `0x6348A0` →
+/// `render_model_get_markers_by_group_index` `0x6344B0`; Reach
+/// `reach_tag_test` `0x140D3B0E0` → `0x1405C57F0` → `0x1405C5490`; Halo 4
+/// `halo4_tag_test` `0x140E39E10` → `0x140594CD0` → `0x1405948E0`; H2AMP
+/// `halo2a_tag_test` `0x140E38EC0` → `0x140591960` → `0x140591570` (each
+/// passes the object's region permutations and keeps a marker whose region
+/// is `0xFF` or whose permutation is its region's; [`unit_hand_markers`]
+/// for the unit's side).
+/// [`attach_weapon`] draws the weapon there; the sound plan mounts a held
+/// weapon's sound owner there (`sound::sound_scene`, held weapons), both
+/// with the same marker set.
+pub fn readied_weapon_markers(
+    rules: &crate::game::game_rules::LoadRules,
+    unit: &TagFile,
+    weapon: &TagFile,
+    left_hand: bool,
+    weapon_markers: &[&str],
+) -> (String, String) {
+    let own_hand = rules
+        .weapon_hand_marker
+        .and_then(|marker| marker(unit, weapon, left_hand));
+    let hand = own_hand.unwrap_or_else(|| {
+        string_id_in(
+            unit,
+            if left_hand {
+                "left_hand_node"
+            } else {
+                "right_hand_node"
+            },
+        )
+    });
+    let preferred = string_id_in(unit, "preferred_gun_node");
+    let shown = weapon_markers
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&preferred));
+    let grip = if !preferred.is_empty() && shown {
+        preferred
+    } else {
+        string_id_in(weapon, "handle node")
+    };
+    (hand, grip)
+}
+
+/// The markers of `model` its variant `variant` (`None`: the base) shows,
+/// in storage order, as the game finds an object's markers: a marker of no
+/// single region and permutation always; any other only when its region
+/// draws that permutation (`render_model_get_markers_by_group_index`, Ares
+/// `render_models.cpp:184`: `region_permutation_indices[marker->region_index]
+/// == marker->permutation_index`), the region's permutation chosen as the
+/// drawing chooses it ([`crate::models::models::region_choice`]). A region
+/// with no mesh in any permutation still has its permutation for markers
+/// (the game's permutation index does not depend on geometry), though the
+/// drawing leaves it out.
+pub fn variant_markers<'m>(
+    model: &'m LoadedRenderModel,
+    variant: Option<&crate::models::models::ModelVariant>,
+) -> Vec<&'m crate::models::render_model_markers::RenderModelPreviewMarker> {
+    let drawn = |region: &str, permutation: &str| {
+        let Some(found) = model.regions.iter().find(|r| r.name == region) else {
+            return false;
+        };
+        let (enabled, chosen) = crate::models::models::region_choice(model, variant, found);
+        let named = variant.is_some_and(|v| v.regions.contains_key(region));
+        let hidden = variant.is_some_and(|v| v.hidden_regions.contains(region));
+        let meshless = model.instances.empty_regions.contains(&found.name)
+            && !named
+            && !hidden
+            && !found.permutations.is_empty();
+        (enabled || meshless) && chosen == permutation
+    };
+    model
+        .markers
+        .iter()
+        .filter(|marker| {
+            marker
+                .only_under
+                .as_ref()
+                .is_none_or(|(region, permutation)| drawn(region.as_str(), permutation.as_str()))
+        })
+        .collect()
+}
+
+/// The names of `markers`, for [`readied_weapon_markers`]'s
+/// `weapon_markers`.
+pub fn variant_marker_names<'m>(
+    markers: impl IntoIterator<Item = &'m crate::models::render_model_markers::RenderModelPreviewMarker>,
+) -> Vec<&'m str> {
+    markers.into_iter().map(|marker| marker.name.as_str()).collect()
+}
+
+/// The unit's markers its hand marker is found among when a readied weapon
+/// attaches: those its model variant shows ([`variant_markers`]), the
+/// variant the unit is made as ([`object_variant`] of `variant`, the
+/// placement's or the preview's selection by the shared rule
+/// [`crate::models::models::choose_variant_index`]: `""` its `default model
+/// variant`, else its model's first). The sound plan finds a held weapon's
+/// hand among the same variant's markers
+/// (`sound_scene::held_weapon_hand_markers`), so the two agree for a
+/// non-default variant. The attach looks the
+/// parent marker up with `internal_object_get_markers_by_string_id` (Ares
+/// `objects.cpp:2911`, called from `object_attach_to_marker` at
+/// `objects.cpp:3029` for the parent and the child alike), which passes the
+/// object's region permutations to `render_model_get_markers_by_group_index`
+/// (`render_models.cpp:184`); the same in Halo 2 (`halo2_tag_test`
+/// `object_get_markers_by_string_id` `0x867EB0` → `0x6348A0` →
+/// `render_model_get_markers_by_group_index` `0x6344B0`), Reach
+/// (`reach_tag_test` `0x140D3B0E0` → `0x1405C57F0` → `0x1405C5490`), Halo
+/// 4 (`halo4_tag_test` `0x140E39E10` → `0x140594CD0` → `0x1405948E0`) and
+/// H2AMP (`halo2a_tag_test` `0x140E38EC0` → `0x140591960` →
+/// `0x140591570`), each `region_permutation_indices[marker region] ==
+/// marker permutation` for a marker with a region (`0xFF`: none, always
+/// found). A unit whose model will not read keeps every marker (an object
+/// with no region information passes no permutations: H4 `0x140E39E10`).
+fn unit_hand_markers(
+    loader: &TagLoader,
+    unit: &TagFile,
+    variant: &str,
+    preview: &LoadedRenderModel,
+) -> Vec<crate::models::render_model_markers::RenderModelPreviewMarker> {
+    let model = holder_of(unit.root(), "model")
+        .and_then(|holder| holder.read_tag_ref_path("model"))
+        .and_then(|model| loader.load(&model, "model", *b"hlmt").ok());
+    match model {
+        Some(model) => {
+            let variant = object_variant(unit, &model, variant, loader.game());
+            variant_markers(preview, variant.as_ref()).into_iter().cloned().collect()
+        }
+        None => preview.markers.clone(),
+    }
+}
+
 /// `sub_88D990`, attaching a readied weapon: the unit's hand, to the unit's
-/// preferred gun marker if the weapon has one, or else its handle node.
+/// preferred gun marker if the weapon has one, or else its handle node
+/// ([`readied_weapon_markers`]). `unit_variant` is the model variant the
+/// unit is made as, by name (`""`: its default), whose regions decide which
+/// of its markers the hand is found among ([`unit_hand_markers`]).
+#[allow(clippy::too_many_arguments)]
 pub fn attach_weapon<R: ObjectReader + ?Sized>(
     reader: &R,
     unit: &TagFile,
+    unit_variant: &str,
     path: &str,
     left_hand: bool,
     owner: u8,
@@ -310,31 +461,29 @@ pub fn attach_weapon<R: ObjectReader + ?Sized>(
     let render = loader.load(&render, "render_model", *b"mode").ok()?;
     let attached = render_model_geometry(&render, loader.game()).ok()?;
     let rules = reader.load_rules();
-    let own_hand = rules
-        .weapon_hand_marker
-        .and_then(|marker| marker(unit, &weapon, left_hand));
-    let hand = own_hand.unwrap_or_else(|| {
-        string_id_in(
-            unit,
-            if left_hand {
-                "left_hand_node"
-            } else {
-                "right_hand_node"
-            },
-        )
-    });
-    let preferred = string_id_in(unit, "preferred_gun_node");
-    let has_preferred = attached
-        .markers
-        .iter()
-        .any(|marker| marker.name == preferred);
-    let grip = if has_preferred && !preferred.is_empty() {
-        preferred
-    } else {
-        string_id_in(&weapon, "handle node")
-    };
-    let parent = MarkerFrame::find(&preview.markers, &hand);
-    let child = MarkerFrame::find(&attached.markers, &grip);
+    // Its default variant (`object_variant(.., "")`), whose regions decide
+    // which of its markers the game finds ([`readied_weapon_markers`]).
+    let chosen = object_variant(&weapon, &model, "", loader.game());
+    let shown: Vec<_> = variant_markers(&attached, chosen.as_ref())
+        .into_iter()
+        .cloned()
+        .collect();
+    let (hand, grip) = readied_weapon_markers(
+        rules,
+        unit,
+        &weapon,
+        left_hand,
+        &variant_marker_names(&shown),
+    );
+    // The hand among the markers the unit's own variant shows: the attach
+    // reads the parent marker through the same region filter as the child's
+    // ([`unit_hand_markers`]).
+    let unit_shown = unit_hand_markers(loader, unit, unit_variant, preview);
+    let parent = MarkerFrame::find(&unit_shown, &hand);
+    // The grip among the same markers (`object_attach_to_marker_immediate`
+    // reads the child marker through the same region filter, Ares
+    // `objects.cpp`).
+    let child = MarkerFrame::find(&shown, &grip);
     if rules.ik_markers_on_weapons {
         let place = |frame: &MarkerFrame| {
             (
@@ -376,9 +525,7 @@ pub fn attach_weapon<R: ObjectReader + ?Sized>(
             preview.weapon_ik.extend(points);
         }
     }
-    let variant = object_variant(&weapon, &model, "")
-        .map(|variant| variant.name)
-        .unwrap_or_default();
+    let variant = chosen.map(|variant| variant.name).unwrap_or_default();
     let tags = AttachedTags {
         object: &weapon,
         model: &model,
@@ -386,4 +533,139 @@ pub fn attach_weapon<R: ObjectReader + ?Sized>(
         name: blam_tags::paths::name(path),
     };
     fold_attached(reader, tags, attached, parent, child, owner, preview)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::models::ModelVariant;
+    use crate::models::render_model_markers::{RenderModelPreviewMarker, RenderModelPreviewRegion};
+    use std::collections::{HashMap, HashSet};
+
+    fn marker(name: &str, only_under: Option<(&str, &str)>) -> RenderModelPreviewMarker {
+        RenderModelPreviewMarker {
+            name: name.to_owned(),
+            only_under: only_under.map(|(r, p)| (r.to_owned(), p.to_owned())),
+            ..RenderModelPreviewMarker::default()
+        }
+    }
+
+    /// A weapon with a `body` region (`base`, `scoped`), a hidden-able
+    /// `stock` region and a meshless `grips` region (markers only).
+    fn weapon_model() -> LoadedRenderModel {
+        let region = |name: &str, permutations: &[&str]| RenderModelPreviewRegion {
+            name: name.to_owned(),
+            permutations: permutations.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        let mut model = LoadedRenderModel {
+            regions: vec![region("body", &["base", "scoped"]), region("stock", &["base"]), region("grips", &["base"])],
+            markers: vec![
+                marker("primary_trigger", None),
+                marker("left_hand", Some(("body", "base"))),
+                marker("scope_grip", Some(("body", "scoped"))),
+                marker("stock_grip", Some(("stock", "base"))),
+                marker("grip_only", Some(("grips", "base"))),
+            ],
+            ..LoadedRenderModel::default()
+        };
+        model.instances.empty_regions.insert("grips".to_owned());
+        model
+    }
+
+    fn names(model: &LoadedRenderModel, variant: Option<&ModelVariant>) -> Vec<String> {
+        variant_marker_names(variant_markers(model, variant)).into_iter().map(str::to_owned).collect()
+    }
+
+    /// `render_model_get_markers_by_group_index` (Ares
+    /// `render_models.cpp:184`): a marker of a region counts only under the
+    /// permutation its object draws there; one of no region always counts;
+    /// a meshless region still has its permutation for markers.
+    #[test]
+    fn a_weapons_markers_are_the_ones_its_variant_shows() {
+        let model = weapon_model();
+        assert_eq!(names(&model, None), ["primary_trigger", "left_hand", "stock_grip", "grip_only"], "the base: each region's first permutation");
+        let scoped = ModelVariant {
+            name: "scoped".to_owned(),
+            regions: HashMap::from([("body".to_owned(), "scoped".to_owned())]),
+            hidden_regions: HashSet::from(["stock".to_owned()]),
+            muted_nodes: Vec::new(),
+        };
+        assert_eq!(names(&model, Some(&scoped)), ["primary_trigger", "scope_grip", "grip_only"], "the variant's permutation; its hidden region shows none");
+        let unknown = ModelVariant {
+            name: "odd".to_owned(),
+            regions: HashMap::from([("body".to_owned(), "missing".to_owned())]),
+            hidden_regions: HashSet::new(),
+            muted_nodes: Vec::new(),
+        };
+        assert!(!names(&model, Some(&unknown)).iter().any(|n| n == "left_hand" || n == "scope_grip"), "a permutation the model lacks draws none");
+    }
+
+    /// The unit's hand marker is found among the markers its own variant
+    /// shows, not among all of the model's (`object_attach_to_marker` reads
+    /// the parent through `internal_object_get_markers_by_string_id`, Ares
+    /// `objects.cpp:3029` / `2911`; Halo 2 `0x867EB0`, Reach `0x140D3B0E0`,
+    /// Halo 4 `0x140E39E10`, H2AMP `0x140E38EC0`): two `right_hand` markers
+    /// under the `arms` region's two permutations give the drawn one's frame.
+    #[test]
+    fn the_units_hand_marker_is_its_variants() {
+        let region = |name: &str, permutations: &[&str]| RenderModelPreviewRegion {
+            name: name.to_owned(),
+            permutations: permutations.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        let at = |name: &str, under: (&str, &str), x: f32| RenderModelPreviewMarker { position: [x, 0.0, 0.0], ..marker(name, Some(under)) };
+        let unit = LoadedRenderModel {
+            regions: vec![region("arms", &["base", "armored"])],
+            markers: vec![at("right_hand", ("arms", "base"), 1.0), at("right_hand", ("arms", "armored"), 2.0)],
+            ..LoadedRenderModel::default()
+        };
+        let armored = ModelVariant {
+            name: "armored".to_owned(),
+            regions: HashMap::from([("arms".to_owned(), "armored".to_owned())]),
+            hidden_regions: HashSet::new(),
+            muted_nodes: Vec::new(),
+        };
+        let shown: Vec<_> = variant_markers(&unit, Some(&armored)).into_iter().cloned().collect();
+        assert_eq!(MarkerFrame::find(&shown, "right_hand").position, [2.0, 0.0, 0.0], "the armored arms' hand");
+        assert_eq!(MarkerFrame::find(&unit.markers, "right_hand").position, [1.0, 0.0, 0.0], "all markers would give the first");
+        let base: Vec<_> = variant_markers(&unit, None).into_iter().cloned().collect();
+        assert_eq!(MarkerFrame::find(&base, "right_hand").position, [1.0, 0.0, 0.0], "the base variant's hand");
+    }
+
+    /// The drawing finds a held weapon's hand among the markers of the
+    /// variant the unit is made as (`attach_unit_weapons`' `variant`), by
+    /// the shared rule (`object_variant` → `choose_variant_index`), the
+    /// variant and rule the sound plan uses (`sound_scene`
+    /// `held_weapon_hand_markers`): for every variant of the Halo 3 Master
+    /// Chief's model, [`unit_hand_markers`] is that variant's shown markers;
+    /// `""` is the default's; an unknown name is the base on Halo 3 (no
+    /// variant: every region at its first permutation).
+    #[test]
+    #[ignore = "reads the Halo 3 editing kit (BLAM_TEST_H3EK)"]
+    fn kit_halo3_unit_hand_markers_follow_the_chosen_variant() {
+        use crate::tag_files::test_kits::{kit_loader, kit_source};
+        let Some(source) = kit_source(blam_tags::game::GameId::Halo3) else { return };
+        let loader = kit_loader(&source);
+        let path = "objects\\characters\\masterchief\\masterchief";
+        let Ok(unit) = loader.load(path, "biped", *b"bipd") else {
+            eprintln!("skip: {path} is not in the Halo 3 kit");
+            return;
+        };
+        let model_path = holder_of(unit.root(), "model").and_then(|holder| holder.read_tag_ref_path("model")).expect("the biped names a model");
+        let model = loader.load(&model_path, "model", *b"hlmt").expect("its model reads");
+        let render_path = model.root().read_tag_ref_path("render model").expect("its model names a render model");
+        let render = loader.load(&render_path, "render_model", *b"mode").expect("its render model reads");
+        let preview = render_model_geometry(&render, loader.game()).expect("its geometry reads");
+        let names = |markers: Vec<crate::models::render_model_markers::RenderModelPreviewMarker>| markers.into_iter().map(|m| (m.name, m.position)).collect::<Vec<_>>();
+        let shown = |variant: Option<&ModelVariant>| names(variant_markers(&preview, variant).into_iter().cloned().collect());
+        let variants = crate::models::models::read_model_variants(&model);
+        assert!(!variants.is_empty(), "the Master Chief's model has variants");
+        for variant in &variants {
+            let chosen = object_variant(&unit, &model, &variant.name, loader.game());
+            assert_eq!(chosen.as_ref().map(|v| v.name.as_str()), Some(variant.name.as_str()));
+            assert_eq!(names(unit_hand_markers(&loader, &unit, &variant.name, &preview)), shown(chosen.as_ref()), "variant `{}`", variant.name);
+        }
+        let default = object_variant(&unit, &model, "", loader.game());
+        assert_eq!(names(unit_hand_markers(&loader, &unit, "", &preview)), shown(default.as_ref()), "no name: its default");
+        assert_eq!(names(unit_hand_markers(&loader, &unit, "no such variant", &preview)), shown(None), "Halo 3: an unknown name is the base");
+    }
 }

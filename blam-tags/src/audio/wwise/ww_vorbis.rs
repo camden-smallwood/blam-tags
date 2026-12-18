@@ -4,8 +4,10 @@
 //! Vorbis with the three Ogg headers stripped/rebuilt and the codebooks
 //! replaced by 10-bit indices into an external library; audio packets have
 //! their Vorbis framing bits removed ("mod packets"). This module rebuilds a
-//! spec-compliant Ogg bitstream in memory from a `.wem`'s parsed fields, which
-//! is then handed to `lewton` for actual PCM decode.
+//! spec-compliant Ogg bitstream in memory from a `.wem`'s parsed fields, with
+//! cumulative granule positions (ww2ogg writes zero) and the declared length
+//! on the last page, and can keep the rebuilt packets for a packet-level
+//! decoder (see [`super::wem`]).
 //!
 //! The H4 code path specifically (verified against `ww2ogg`/`vgmstream`):
 //! external codebooks, stripped setup header, 2-byte packet headers with no
@@ -71,6 +73,8 @@ impl<'a> BitReader<'a> {
 const OGG_HEADER_BYTES: usize = 27;
 const OGG_MAX_SEGMENTS: usize = 255;
 const OGG_SEGMENT_SIZE: usize = 255;
+/// The granule position of a page on which no packet ends (-1).
+const NO_PACKET_ENDS: u64 = u64::MAX;
 
 struct OggWriter {
     out: Vec<u8>,
@@ -79,8 +83,13 @@ struct OggWriter {
     payload: Vec<u8>,
     first: bool,
     continued: bool,
-    granule: u32,
+    /// The granule position (frames decoded through the end of the packet)
+    /// written on the page that ends the next packet.
+    granule: u64,
     seqno: u32,
+    /// When set, a copy of every packet as it is framed, in stream order:
+    /// the bytes a packet-level Vorbis decoder reads.
+    packets: Option<Vec<Vec<u8>>>,
 }
 
 impl OggWriter {
@@ -94,6 +103,7 @@ impl OggWriter {
             continued: false,
             granule: 0,
             seqno: 0,
+            packets: None,
         }
     }
 
@@ -141,7 +151,7 @@ impl OggWriter {
         }
     }
 
-    fn set_granule(&mut self, g: u32) {
+    fn set_granule(&mut self, g: u64) {
         self.granule = g;
     }
 
@@ -155,13 +165,16 @@ impl OggWriter {
             return;
         }
         let payload = std::mem::take(&mut self.payload);
+        if let Some(packets) = self.packets.as_mut() {
+            packets.push(payload.clone());
+        }
         const FULL_PAGE: usize = OGG_MAX_SEGMENTS * OGG_SEGMENT_SIZE;
         let mut rest = &payload[..];
         while rest.len() >= FULL_PAGE {
             let (page, tail) = rest.split_at(FULL_PAGE);
             // Every lacing value is 255, so the packet runs on.
             let lacing = [OGG_SEGMENT_SIZE as u8; OGG_MAX_SEGMENTS];
-            self.write_page(page, &lacing, 0xFFFF_FFFF, false);
+            self.write_page(page, &lacing, NO_PACKET_ENDS, false);
             self.continued = true;
             rest = tail;
         }
@@ -176,7 +189,7 @@ impl OggWriter {
     }
 
     /// Append one Ogg page with the given body, lacing table and granule.
-    fn write_page(&mut self, body: &[u8], lacing: &[u8], granule: u32, last: bool) {
+    fn write_page(&mut self, body: &[u8], lacing: &[u8], granule: u64, last: bool) {
         // Built in place at the end of the stream, so no page is allocated
         // and copied on its own.
         let start = self.out.len();
@@ -195,9 +208,7 @@ impl OggWriter {
             header_type |= 4;
         }
         page.push(header_type);
-        page.extend_from_slice(&granule.to_le_bytes()); // granule low
-        let granule_hi: u32 = if granule == 0xFFFF_FFFF { 0xFFFF_FFFF } else { 0 };
-        page.extend_from_slice(&granule_hi.to_le_bytes()); // granule high
+        page.extend_from_slice(&granule.to_le_bytes()); // granule position, 64-bit
         page.extend_from_slice(&1u32.to_le_bytes()); // serial number
         page.extend_from_slice(&self.seqno.to_le_bytes()); // page sequence
         page.extend_from_slice(&0u32.to_le_bytes()); // checksum placeholder
@@ -417,6 +428,118 @@ fn rebuild_codebook(bis: &mut BitReader, cb_size: usize, os: &mut OggWriter) -> 
     Ok(())
 }
 
+// --- Granule positions and the declared length -----------------------------
+
+/// Frames a Vorbis decoder returns for one audio packet, by the Vorbis I
+/// specification (section 4.3, audio packet decode: the data returned runs
+/// from the center of the previous window to the center of this one):
+/// `previous / 4 + current / 4`. The first packet only primes the overlap and
+/// returns nothing. This is the count Ogg granule positions accumulate
+/// (libvorbis `vorbis_synthesis_blockin`, revorb's `(lastbs + bs) / 4`).
+///
+/// A decoder may return its frames at different packet boundaries (Lewton
+/// emits up to the start of a long-to-short overlap rather than the window
+/// center), but cumulative counts agree wherever the windows meet at their
+/// centers.
+pub fn vorbis_packet_frames(previous_blocksize: Option<u32>, blocksize: u32) -> u64 {
+    previous_blocksize.map_or(0, |previous| u64::from(previous / 4) + u64::from(blocksize / 4))
+}
+
+/// The granule position of every audio packet: the cumulative
+/// [`vorbis_packet_frames`] through the end of that packet, in order.
+pub fn granule_positions(blocksizes: &[u32]) -> Vec<u64> {
+    let mut previous = None;
+    let mut position = 0u64;
+    blocksizes
+        .iter()
+        .map(|&blocksize| {
+            position = position.saturating_add(vorbis_packet_frames(previous, blocksize));
+            previous = Some(blocksize);
+            position
+        })
+        .collect()
+}
+
+/// What a WEM's declared sample count means for its packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameCount {
+    /// The count ends inside the last packet's output: the stream's length.
+    Valid(u64),
+    /// No count was declared (zero).
+    Missing,
+    /// More frames are declared than the packets can produce. They are never
+    /// padded with silence; the decoded frames stand.
+    BeyondPackets { declared: u64, available: u64 },
+    /// The count ends before the last packet begins, which would cut whole
+    /// packets: suspicious, so it is reported, but it is still the length the
+    /// game plays.
+    BeforeLastPacket { declared: u64, last_packet_start: u64 },
+}
+
+impl FrameCount {
+    /// The frames to keep, when the count gives a usable one.
+    pub fn frames(self) -> Option<u64> {
+        match self {
+            FrameCount::Valid(frames) => Some(frames),
+            FrameCount::BeforeLastPacket { declared, .. } => Some(declared),
+            FrameCount::Missing | FrameCount::BeyondPackets { .. } => None,
+        }
+    }
+}
+
+/// Check a declared sample count against the codec's cumulative positions:
+/// `last_packet_start` is the granule position before the last packet and
+/// `codec_frames` the one after it. A valid count lies in
+/// `(last_packet_start, codec_frames]`, the last packet trimmed and nothing
+/// else; with a single packet (no output) any nonzero count is beyond it.
+pub fn check_frame_count(declared: u64, last_packet_start: u64, codec_frames: u64) -> FrameCount {
+    if declared == 0 {
+        FrameCount::Missing
+    } else if declared > codec_frames {
+        FrameCount::BeyondPackets { declared, available: codec_frames }
+    } else if declared <= last_packet_start {
+        FrameCount::BeforeLastPacket { declared, last_packet_start }
+    } else {
+        FrameCount::Valid(declared)
+    }
+}
+
+/// One audio packet of a Wwise stream, located and checked by
+/// [`WwiseVorbis::scan_audio`].
+struct AudioPacket<'a> {
+    payload: &'a [u8],
+    /// The packet's mode uses the long window.
+    long: bool,
+    /// The window after this one is long (meaningful for long packets; for a
+    /// modified stream, whether the next packet is long, false at the end).
+    next_long: bool,
+}
+
+/// A rebuilt Wwise Vorbis stream.
+pub struct RebuiltVorbis {
+    /// The standard Ogg Vorbis bytes, with cumulative granule positions.
+    pub ogg: Vec<u8>,
+    /// Every packet as framed (identification, comment, setup, then audio),
+    /// when [`WwiseVorbis::rebuild`] was asked to keep them; empty otherwise.
+    pub packets: Vec<Vec<u8>>,
+    /// How many of [`Self::packets`] are headers (three).
+    pub header_packets: usize,
+    pub audio_packets: usize,
+    /// The specification's cumulative frame count after the last packet.
+    pub codec_frames: u64,
+    /// The cumulative frame count before the last packet.
+    pub last_packet_start: u64,
+    /// What the declared count turned out to be.
+    pub frame_count: FrameCount,
+    /// The granule position written on the last page.
+    pub final_granule: u64,
+    /// The first audio packet is a long window whose next window is short.
+    /// Lewton keeps only the overlap of such a first window, so its output
+    /// would start `(long - short) / 4` frames late; libvorbis returns from
+    /// the window center, as the specification says.
+    pub first_window_long_to_short: bool,
+}
+
 /// The parsed Wwise-Vorbis fields needed to rebuild an Ogg (H4 path only).
 pub struct WwiseVorbis<'a> {
     /// The `data` chunk body (setup + audio packets, offsets are relative here).
@@ -433,16 +556,143 @@ pub struct WwiseVorbis<'a> {
 
 impl WwiseVorbis<'_> {
     /// Rebuild a complete standard Ogg Vorbis stream in memory.
+    ///
+    /// No declared length is known here, so the last page's granule position
+    /// is the codec's own count ([`RebuiltVorbis::codec_frames`]); use
+    /// [`Self::to_ogg_with_frame_count`] with the WEM's sample count to have
+    /// a standard decoder trim the end.
     pub fn to_ogg(&self) -> Result<Vec<u8>, String> {
+        Ok(self.rebuild(0, false)?.ogg)
+    }
+
+    /// Rebuild a complete standard Ogg Vorbis stream whose last page states
+    /// `declared_frames` (the `vorb` block's sample count, ww2ogg's
+    /// `_sample_count`) when that count is valid for the packets, see
+    /// [`check_frame_count`].
+    pub fn to_ogg_with_frame_count(&self, declared_frames: u64) -> Result<Vec<u8>, String> {
+        Ok(self.rebuild(declared_frames, false)?.ogg)
+    }
+
+    /// Rebuild the stream: the Ogg bytes with cumulative granule positions,
+    /// and, when `keep_packets` is set, every rebuilt packet for a
+    /// packet-level decoder.
+    ///
+    /// Every audio page carries the Vorbis I granule position of the packet
+    /// it ends ([`granule_positions`]): ww2ogg's port wrote zero on all of
+    /// them, and a reader that trims the last packet to "last page position
+    /// minus the previous one" (Lewton 0.10.2 `inside_ogg.rs`) then kept
+    /// nothing of it. Valhalla's WEM 828956482 lost its last 127 frames that
+    /// way, and 20 more H4 WEMs 43 to 1,024 frames each
+    /// (`docs/preview-audio-research/valhalla-decoder.md`,
+    /// `h4-vorbis-matrix.md` in Baboon).
+    pub fn rebuild(&self, declared_frames: u64, keep_packets: bool) -> Result<RebuiltVorbis, String> {
         let mut os = OggWriter::new();
+        if keep_packets {
+            os.packets = Some(Vec::new());
+        }
         let mut mode_blockflag: Vec<bool> = Vec::new();
         let mut mode_bits = 0u32;
 
         self.write_headers(&mut os, &mut mode_blockflag, &mut mode_bits)?;
-        self.write_audio(&mut os, &mode_blockflag, mode_bits)?;
+        let audio = self.scan_audio(&mode_blockflag, mode_bits)?;
+        let blocksizes = self.packet_blocksizes(&audio)?;
+        let positions = granule_positions(&blocksizes);
+        let codec_frames = positions.last().copied().unwrap_or(0);
+        // The output before the last packet: the position of the page before it.
+        let last_packet_start = match positions.len() {
+            0 | 1 => 0,
+            n => positions.get(n - 2).copied().unwrap_or(0),
+        };
+        let frame_count = check_frame_count(declared_frames, last_packet_start, codec_frames);
+        // Only a count that ends inside the last packet's output may stand on
+        // the last page: positions never decrease, and a standard decoder
+        // cannot lengthen a stream. Anything else keeps the codec's count and
+        // is cut (or not) by the caller.
+        let final_granule = match frame_count {
+            FrameCount::Valid(frames) => frames,
+            _ => codec_frames,
+        };
+        let first_window_long_to_short = audio.first().is_some_and(|first| first.long && !first.next_long);
 
+        self.write_audio(&mut os, &audio, mode_bits, &positions, final_granule)?;
         os.flush_page(false, false);
-        Ok(std::mem::take(&mut os.out))
+
+        let packets = os.packets.take().unwrap_or_default();
+        Ok(RebuiltVorbis {
+            ogg: std::mem::take(&mut os.out),
+            packets,
+            header_packets: 3,
+            audio_packets: audio.len(),
+            codec_frames,
+            last_packet_start,
+            frame_count,
+            final_granule,
+            first_window_long_to_short,
+        })
+    }
+
+    /// The window size of every audio packet, from its mode's block flag.
+    fn packet_blocksizes(&self, audio: &[AudioPacket<'_>]) -> Result<Vec<u32>, String> {
+        let size = |pow: u8| {
+            1u32.checked_shl(u32::from(pow))
+                .filter(|s| (64..=8192).contains(s))
+                .ok_or_else(|| format!("Wwise Vorbis: blocksize exponent {pow} is out of range"))
+        };
+        let (short, long) = (size(self.blocksize_0_pow)?, size(self.blocksize_1_pow)?);
+        if audio.is_empty() {
+            return Ok(Vec::new());
+        }
+        if short > long {
+            return Err(format!("Wwise Vorbis: short blocksize {short} exceeds long blocksize {long}"));
+        }
+        Ok(audio.iter().map(|p| if p.long { long } else { short }).collect())
+    }
+
+    /// Walk the audio packets once, validating their framing before any is
+    /// rebuilt: every length must fit the `data` chunk, no packet may be
+    /// empty and every mode number must name a mode the setup defined.
+    fn scan_audio(&self, mode_blockflag: &[bool], mode_bits: u32) -> Result<Vec<AudioPacket<'_>>, String> {
+        let end = self.data.len();
+        let mut offset = usize::try_from(self.first_audio_packet_offset)
+            .map_err(|_| "Wwise Vorbis: first audio packet offset does not fit in memory".to_owned())?;
+        if offset > end {
+            return Err(format!(
+                "Wwise Vorbis: first audio packet offset {offset} lies beyond the {end}-byte data chunk"
+            ));
+        }
+        let mode_mask = 1u32.checked_shl(mode_bits).map_or(u32::MAX, |m| m - 1);
+        let mut packets: Vec<AudioPacket<'_>> = Vec::new();
+        while offset < end {
+            let (payload, size, next_offset) =
+                self.packet_at(offset).map_err(|e| format!("{e} (packet at byte {offset} of {end})"))?;
+            if size == 0 {
+                return Err(format!("Wwise Vorbis: zero-length audio packet at byte {offset}"));
+            }
+            if mode_blockflag.is_empty() {
+                return Err("Wwise Vorbis: mode_blockflag not loaded".into());
+            }
+            let mut bits = BitReader::new(payload);
+            if !self.mod_packets && bits.read(1)? != 0 {
+                return Err(format!("Wwise Vorbis: the audio packet at byte {offset} is marked as a header"));
+            }
+            let mode_number = bits.read(mode_bits)? & mode_mask;
+            let long = Self::mode_flag(mode_blockflag, mode_number)?;
+            // A standard long packet carries its own next-window flag; a
+            // modified one gets it from the next packet when rebuilt.
+            let mut next_long = false;
+            if !self.mod_packets && long {
+                let _previous = bits.read(1)?;
+                next_long = bits.read(1)? != 0;
+            }
+            if self.mod_packets
+                && let Some(previous) = packets.last_mut()
+            {
+                previous.next_long = long;
+            }
+            packets.push(AudioPacket { payload, long, next_long });
+            offset = next_offset;
+        }
+        Ok(packets)
     }
 
     fn vorbis_head(os: &mut OggWriter, packet_type: u32) {
@@ -730,45 +980,38 @@ impl WwiseVorbis<'_> {
     fn write_audio(
         &self,
         os: &mut OggWriter,
-        mode_blockflag: &[bool],
+        audio: &[AudioPacket<'_>],
         mode_bits: u32,
+        positions: &[u64],
+        final_granule: u64,
     ) -> Result<(), String> {
-        let mut offset = self.first_audio_packet_offset as usize;
         let mut prev_blockflag = false;
-        let end = self.data.len();
-
-        while offset < end {
-            let (payload, _, next_offset) = self.packet_at(offset)?;
-            os.set_granule(0); // no-granule packets
+        let count = audio.len();
+        for (index, packet) in audio.iter().enumerate() {
+            let last = index + 1 == count;
+            let position = if last { final_granule } else { positions.get(index).copied().unwrap_or(0) };
+            os.set_granule(position);
+            let payload = packet.payload;
 
             if self.mod_packets {
-                if mode_blockflag.is_empty() {
-                    return Err("Wwise Vorbis: mode_blockflag not loaded".into());
-                }
                 let first_byte = *payload.first().ok_or("Wwise Vorbis: empty audio packet")?;
                 // 1-bit packet type (0 = audio)
                 os.write(0, 1);
                 // N-bit mode number from the low bits of the first byte
                 let mode_number = (first_byte as u32) & ((1 << mode_bits) - 1);
-                let blockflag = Self::mode_flag(mode_blockflag, mode_number)?;
                 os.write(mode_number, mode_bits);
                 let remainder = (first_byte as u32) >> mode_bits;
 
-                if blockflag {
-                    // long window: emit prev/next window-type bits
-                    let mut next_blockflag = false;
-                    if next_offset < end
-                        && let Ok((npayload, nsize, _)) = self.packet_at(next_offset)
-                        && nsize > 0
-                    {
-                        let nb = *npayload.first().ok_or("Wwise Vorbis: empty next packet")?;
-                        let next_mode = (nb as u32) & ((1 << mode_bits) - 1);
-                        next_blockflag = Self::mode_flag(mode_blockflag, next_mode)?;
-                    }
+                if packet.long {
+                    // Long window: emit the previous and next window types.
+                    // With no next packet the next window is short, as in
+                    // ww2ogg; the H4 matrix's untrimmed output exceeded the
+                    // declared length by `(long - short) / 4` beyond the
+                    // discard for that reason, which the final cut absorbs.
                     os.write(prev_blockflag as u32, 1);
-                    os.write(next_blockflag as u32, 1);
+                    os.write(packet.next_long as u32, 1);
                 }
-                prev_blockflag = blockflag;
+                prev_blockflag = packet.long;
                 // remaining bits of the first byte
                 os.write(remainder, 8 - mode_bits);
                 // rest of the packet bytes verbatim
@@ -777,8 +1020,7 @@ impl WwiseVorbis<'_> {
                 os.write_bytes(payload);
             }
 
-            offset = next_offset;
-            os.flush_page(false, offset >= end);
+            os.flush_page(false, last);
         }
         Ok(())
     }
@@ -1030,7 +1272,10 @@ mod encode_feasibility {
 }
 #[cfg(test)]
 mod tests {
-    use super::{OggWriter, WwiseVorbis, book_maptype1_quantvals};
+    use super::{
+        FrameCount, OggWriter, WwiseVorbis, book_maptype1_quantvals, check_frame_count, granule_positions,
+        vorbis_packet_frames,
+    };
 
     /// Unaligned bytes are copied shifted; the result has to be what writing
     /// each byte as eight bits gives.
@@ -1109,5 +1354,104 @@ mod tests {
 
         assert!(outcome.is_err(), "mode 3 of 3 resolved to {outcome:?}");
         assert!(outcome.unwrap_err().contains("defines 3"));
+    }
+
+    /// The first packet only primes the overlap; every later one returns a
+    /// quarter of the previous window plus a quarter of its own.
+    #[test]
+    fn packet_frames_follow_the_window_centers() {
+        assert_eq!(vorbis_packet_frames(None, 2048), 0);
+        assert_eq!(vorbis_packet_frames(None, 256), 0);
+        assert_eq!(vorbis_packet_frames(Some(256), 256), 128);
+        assert_eq!(vorbis_packet_frames(Some(256), 2048), 64 + 512);
+        assert_eq!(vorbis_packet_frames(Some(2048), 256), 512 + 64);
+        assert_eq!(vorbis_packet_frames(Some(2048), 2048), 1024);
+        assert_eq!(vorbis_packet_frames(Some(512), 1024), 128 + 256);
+    }
+
+    /// Positions accumulate packet by packet, for each of the block-size pairs
+    /// the H4 matrix covers.
+    #[test]
+    fn granule_positions_accumulate_from_the_block_sizes() {
+        assert_eq!(granule_positions(&[]), Vec::<u64>::new());
+        assert_eq!(granule_positions(&[2048]), vec![0]);
+        assert_eq!(granule_positions(&[256, 256, 256]), vec![0, 128, 256]);
+        assert_eq!(
+            granule_positions(&[2048, 256, 256, 2048, 2048]),
+            vec![0, 576, 704, 1280, 2304]
+        );
+        assert_eq!(granule_positions(&[512, 1024, 1024, 512]), vec![0, 384, 896, 1280]);
+        // Every position is the sum of the packets before it, never reset.
+        let sizes = [256u32, 2048, 2048, 256, 256, 2048, 256];
+        let positions = granule_positions(&sizes);
+        let mut expected = 0u64;
+        for (i, &size) in sizes.iter().enumerate() {
+            expected += vorbis_packet_frames(i.checked_sub(1).map(|p| sizes[p]), size);
+            assert_eq!(positions[i], expected, "packet {i}");
+        }
+    }
+
+    /// A declared count is valid only inside the last packet's output; zero is
+    /// missing, more than the packets make is never padded, and one that ends
+    /// before the last packet is flagged.
+    #[test]
+    fn a_declared_count_is_checked_against_the_last_packet() {
+        // Valhalla's shape: 128 frames from the last packet, one discarded.
+        assert_eq!(check_frame_count(708_479, 708_352, 708_480), FrameCount::Valid(708_479));
+        assert_eq!(check_frame_count(708_480, 708_352, 708_480), FrameCount::Valid(708_480));
+        assert_eq!(check_frame_count(708_353, 708_352, 708_480), FrameCount::Valid(708_353));
+        assert_eq!(check_frame_count(0, 708_352, 708_480), FrameCount::Missing);
+        assert_eq!(
+            check_frame_count(708_481, 708_352, 708_480),
+            FrameCount::BeyondPackets { declared: 708_481, available: 708_480 }
+        );
+        assert_eq!(
+            check_frame_count(708_352, 708_352, 708_480),
+            FrameCount::BeforeLastPacket { declared: 708_352, last_packet_start: 708_352 }
+        );
+        // A lone packet returns nothing, so any count is beyond it.
+        assert_eq!(check_frame_count(5, 0, 0), FrameCount::BeyondPackets { declared: 5, available: 0 });
+        assert_eq!(FrameCount::Valid(7).frames(), Some(7));
+        assert_eq!(FrameCount::Missing.frames(), None);
+        assert_eq!(FrameCount::BeyondPackets { declared: 9, available: 3 }.frames(), None);
+        assert_eq!(FrameCount::BeforeLastPacket { declared: 2, last_packet_start: 3 }.frames(), Some(2));
+    }
+
+    /// The granule positions of a stream's pages, in order.
+    fn page_granules(bytes: &[u8]) -> Vec<(u8, u64)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at + 27 <= bytes.len() {
+            let granule = u64::from_le_bytes(bytes[at + 6..at + 14].try_into().unwrap());
+            let segments = usize::from(bytes[at + 26]);
+            let body: usize = bytes[at + 27..at + 27 + segments].iter().map(|&l| usize::from(l)).sum();
+            out.push((bytes[at + 5], granule));
+            at += 27 + segments + body;
+        }
+        out
+    }
+
+    /// Each page carries the full 64-bit position of the packet it ends; a
+    /// page on which no packet ends carries -1; the last page is the end of
+    /// the stream. The writer used to put zero on every audio page.
+    #[test]
+    fn pages_carry_the_position_of_the_packet_they_end() {
+        let mut writer = OggWriter::new();
+        writer.packets = Some(Vec::new());
+        for (granule, size, last) in [(0u64, 10usize, false), (128, 70_000, false), (5_000_000_000, 3, true)] {
+            writer.set_granule(granule);
+            writer.write_bytes(&vec![1u8; size]);
+            writer.flush_page(false, last);
+        }
+        let pages = page_granules(&writer.out);
+        assert_eq!(
+            pages.iter().map(|p| p.1).collect::<Vec<_>>(),
+            vec![0, u64::MAX, 128, 5_000_000_000],
+            "the 70,000-byte packet spans two pages and only the second ends it"
+        );
+        assert_eq!(pages.last().map(|p| p.0 & 4), Some(4), "the last page ends the stream");
+        assert!(pages.iter().rev().skip(1).all(|p| p.0 & 4 == 0), "only the last page ends it");
+        let kept = writer.packets.unwrap();
+        assert_eq!(kept.iter().map(Vec::len).collect::<Vec<_>>(), vec![10, 70_000, 3], "packets are kept whole");
     }
 }

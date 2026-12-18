@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use blam_tags::TagFile;
 use blam_tags::game::GameId;
-use blam_tags::render_method::{RenderMethod, RenderMethodDefinition, RenderMethodOption};
+use blam_tags::render_method::{RenderMethod, RenderMethodDefinition, RenderMethodOption, RenderMethodTemplate};
 use blam_tags::tag_files::tag_group_table::TagGroupTable;
 use blam_tags::tag_files::tag_groups::tag_group_loading_interceptor::LoadTagFlags;
 use blam_tags::tag_files::tag_groups::tag_instances::{LoadScope, TagInstances, error_chain_text};
@@ -93,9 +93,10 @@ pub struct TagLoader {
     /// What the host keeps per load beside the loader ([`Self::host_state`]).
     host_state: Option<Box<dyn std::any::Any + Send>>,
     read: RefCell<HashMap<TagKey, Result<Arc<TagFile>, String>>>,
-    /// The render methods' definitions and options parsed so far.
+    /// The render methods' definitions, options and templates parsed so far.
     definitions: RefCell<HashMap<String, Option<Arc<RenderMethodDefinition>>>>,
     options: RefCell<HashMap<String, Option<Arc<RenderMethodOption>>>>,
+    templates: RefCell<HashMap<String, Option<Arc<RenderMethodTemplate>>>>,
     /// See [`Self::embedded_reference_shaders`].
     reference_shaders: RefCell<HashMap<String, ReferenceShaders>>,
     /// See [`Self::gen3_bitmap`].
@@ -125,6 +126,7 @@ impl TagLoader {
             read: RefCell::default(),
             definitions: RefCell::default(),
             options: RefCell::default(),
+            templates: RefCell::default(),
             reference_shaders: RefCell::default(),
             gen3_bitmaps: RefCell::default(),
             notes: RefCell::default(),
@@ -279,6 +281,14 @@ impl TagLoader {
     pub fn render_method_option(&self, reference: &str) -> Option<Arc<RenderMethodOption>> {
         self.render_method_tag(reference, "render_method_option", *b"rmop", &self.options, |tag| {
             RenderMethodOption::from_tag(tag).ok()
+        })
+    }
+
+    /// A render method's template, parsed once per load; `None` for one that
+    /// cannot be read or parsed.
+    pub fn render_method_template(&self, reference: &str) -> Option<Arc<RenderMethodTemplate>> {
+        self.render_method_tag(reference, "render_method_template", *b"rmt2", &self.templates, |tag| {
+            RenderMethodTemplate::from_tag(tag).ok()
         })
     }
 

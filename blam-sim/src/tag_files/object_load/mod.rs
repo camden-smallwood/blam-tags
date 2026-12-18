@@ -261,7 +261,9 @@ fn load_object_tag<T: TagReads + ?Sized>(
     let load = ObjectLoad { reader, object: tag, model: &model };
     read_object_features(&load, &mut object, &mut notes);
     if reader.load_rules().unit_weapons {
-        load.attach_unit_weapons(&mut object, &mut notes, &HeldWeapons::default());
+        // The variant it is made as: the placement's, else its default
+        // (`""`), as its variant children are chosen.
+        load.attach_unit_weapons(&mut object, &mut notes, &HeldWeapons::default(), settings.variant_children.as_deref().unwrap_or_default());
         load.attach_variant_children(&mut object, &mut notes, settings.variant_children.as_deref());
     }
     object.notes = notes;

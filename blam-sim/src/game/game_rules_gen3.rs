@@ -1,5 +1,5 @@
 //! What each Halo 3 family game's loads do differently: part of its
-//! [`GameRules`](crate::game::game_rules::GameRules).
+//! `GameRules` (Baboon's `app::model_preview::load::rules`).
 
 use crate::render::parameter_animation_gen3::Gen3Clock;
 

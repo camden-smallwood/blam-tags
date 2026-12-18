@@ -337,4 +337,65 @@ impl ObjectFunctions {
         }
         values
     }
+
+    /// `wanted`'s values this frame with whether each is active, as
+    /// `object_get_function_value` returns them (the active bit is what a
+    /// looping sound attachment's gate reads: Ares `game_sound.cpp:4158`):
+    /// a function here gives its own; an input or built-in is active only
+    /// above 0 (`object_compute_function_value`'s `*active = magnitude >
+    /// 0`). A name nothing answers is inactive at 0.
+    pub fn values_with_activity(
+        &self,
+        inputs: &FunctionInputs,
+        geometry_id: u64,
+        wanted: &[String],
+        time: f32,
+        owner: u8,
+    ) -> Vec<(String, f32, bool)> {
+        let clock = Clock::of(time, owner);
+        let mut set = FunctionValues::new();
+        let names = self.imports().into_iter().map(str::to_owned).chain(wanted.iter().cloned());
+        for name in names {
+            let value = inputs.get(geometry_id, &name).unwrap_or_else(|| self.idle(&name));
+            set.insert(name, value);
+        }
+        let scripted: FunctionValues = self
+            .exports_named()
+            .filter_map(|export| {
+                let value = inputs.get(geometry_id, export)?;
+                Some((export.to_owned(), value))
+            })
+            .collect();
+        wanted
+            .iter()
+            .map(|name| {
+                let (value, active) = match self.exports_named().find(|export| export.eq_ignore_ascii_case(name)) {
+                    Some(export) => self.value(export, &set, &scripted, clock, 0),
+                    None => self.exported(name, &set),
+                };
+                (name.clone(), value, active)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    /// guardian's lifts (2026-12-16 report: the "player lifted" loop played
+    /// at rest): `phantom_power` is a built-in at 0 with no one in the lift,
+    /// so it is inactive and the attachment's gate stays closed; a
+    /// function's own export keeps its own active bit; `one` is active.
+    #[test]
+    fn a_built_in_at_zero_is_inactive() {
+        let functions = crate::objects::object_functions::halo3::halo3_test_functions(*b"bloc", 0, &[("one", "glow", 0.5)]);
+        let wanted = vec!["phantom_power".to_owned(), "glow".to_owned(), "one".to_owned()];
+        let got = functions.values_with_activity(&FunctionInputs::new(), 1, &wanted, 0.0, 0);
+        let find = |name: &str| got.iter().find(|(n, _, _)| n == name).map(|(_, v, a)| (*v, *a));
+        assert_eq!(find("phantom_power"), Some((0.0, false)));
+        assert_eq!(find("one"), Some((1.0, true)));
+        let (glow, glow_active) = find("glow").expect("glow");
+        assert!((glow - 0.5).abs() < 1e-6 && glow_active, "an export keeps its value and active bit: {glow} {glow_active}");
+    }
 }

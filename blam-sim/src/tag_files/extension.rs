@@ -3,7 +3,7 @@
 //! its own.
 
 /// One game's value inside a shared type. Every `Debug`, `Send` and `Sync`
-/// value is one; read it back with [`of`](dyn Extension::of), on the value
+/// value is one; read it back with `of`, on the value
 /// itself rather than the box that holds it (a box or `Arc` is a value
 /// too, and answers as itself).
 pub trait Extension: std::fmt::Debug + Send + Sync + std::any::Any {

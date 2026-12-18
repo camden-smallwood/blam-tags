@@ -1,0 +1,120 @@
+//! Game-mode objects as Sapien creates them, and as a game of a mode does
+//! (module "Game-mode objects" of `object_placement`).
+//!
+//! - Relic (H2AMP): the five Ricochet goals (`storm_mp_circle.crate`,
+//!   labelled `rico_ballspawn`, `hide unless megalo required`) exist in
+//!   Sapien, which does not ask the megalo question in the editor; a custom
+//!   game that asks for no label creates none.
+//! - Ascension (H2AMP) and 20_sword_slayer (Reach): Sapien's campaign
+//!   variant is symmetric, so the `asymmetric` placements are not created
+//!   and the `symmetric` ones are.
+//!
+//! Kits from `BLAM_TEST_H2AEK` and `BLAM_TEST_HREK`. Release only.
+
+use blam_sim::objects::object_placement::{CreationOptions, GameEngine, GameModeFilter};
+use blam_sim::scenario::scenario::Symmetry;
+use blam_sim::scenario::scenario_zone_state::{Level, level_load};
+use blam_sim::tag_files::BackendTags;
+use blam_tags::game::GameId;
+use blam_tags::test_kits::{definitions_root, kit_tags};
+
+fn kit(var: &str, game: GameId) -> Option<BackendTags> {
+    kit_tags(var).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
+}
+
+fn load(k: &BackendTags, path: &str, o: &CreationOptions) -> Level {
+    level_load(k, path, None, o).unwrap_or_else(|e| panic!("{path}: {e:?}"))
+}
+
+/// The placements `level` created, by placement index.
+fn created(level: &Level) -> Vec<u32> {
+    level.objects.iter().map(|c| c.placement).collect()
+}
+
+/// The placements whose definition's path (no extension) ends in `suffix`.
+fn placements_of(level: &Level, suffix: &str) -> Vec<u32> {
+    let suffix = suffix.to_ascii_lowercase();
+    (0..level.scenario.placements.len() as u32)
+        .filter(|&i| level.scenario.placements[i as usize].definition.as_ref().is_some_and(|d| d.path.to_ascii_lowercase().ends_with(&suffix)))
+        .collect()
+}
+
+/// The placements with `symmetry`.
+fn with_symmetry(level: &Level, symmetry: Symmetry) -> Vec<u32> {
+    (0..level.scenario.placements.len() as u32)
+        .filter(|&i| {
+            let p = &level.scenario.placements[i as usize];
+            p.definition.is_some() && p.multiplayer.as_ref().is_some_and(|mp| mp.symmetry == symmetry)
+        })
+        .collect()
+}
+
+/// A custom game whose script asks for no label.
+const CUSTOM_GAME: GameModeFilter = GameModeFilter { engine: GameEngine::Megalo, symmetric: false, show_megalo_props: false };
+
+#[test]
+fn relic_ricochet_goals_exist_in_sapien_not_in_a_game_that_does_not_ask() {
+    let Some(k) = kit("BLAM_TEST_H2AEK", GameId::Halo2Amp) else { return };
+    const RELIC: &str = "levels\\sway\\ca_relic\\ca_relic";
+    let sapien = load(&k, RELIC, &CreationOptions::default());
+    let goals = placements_of(&sapien, "objects\\multi\\models\\storm_mp_circle\\storm_mp_circle");
+    assert_eq!(goals.len(), 5, "Relic places five Ricochet goals");
+    for &i in &goals {
+        let mp = sapien.scenario.placements[i as usize].multiplayer.as_ref().expect("a goal has multiplayer data");
+        assert!(mp.hide_unless_megalo_required, "goal {i} is a megalo prop");
+        assert_eq!(mp.megalo_labels.first().map(String::as_str), Some("rico_ballspawn"), "goal {i}'s label");
+    }
+    let made = created(&sapien);
+    assert!(goals.iter().all(|i| made.contains(i)), "Sapien creates every goal");
+
+    let game = load(&k, RELIC, &CreationOptions { game_mode: Some(CUSTOM_GAME), ..CreationOptions::default() });
+    let made = created(&game);
+    assert!(goals.iter().all(|i| !made.contains(i)), "a game that asks for no label creates no goal");
+    let props = game.objects.iter().filter(|c| game.scenario.placements[c.placement as usize].multiplayer.as_ref().is_some_and(|mp| mp.hide_unless_megalo_required)).count();
+    assert_eq!(props, 0, "nor any other megalo prop");
+    eprintln!("Relic: Sapien {} objects, the custom game {}", sapien.objects.len(), game.objects.len());
+}
+
+/// Sapien's symmetric campaign game: `asymmetric` placements absent,
+/// `symmetric` ones present (those created at all: compared with a load
+/// that keeps both).
+fn sapien_keeps_the_symmetric_placements(k: &BackendTags, path: &str) {
+    let sapien = load(k, path, &CreationOptions::default());
+    let both = load(k, path, &CreationOptions { game_mode: Some(GameModeFilter { engine: GameEngine::Forge, symmetric: false, show_megalo_props: true }), ..CreationOptions::default() });
+    let (made, made_both) = (created(&sapien), created(&both));
+    let asymmetric = with_symmetry(&sapien, Symmetry::Asymmetric);
+    let symmetric = with_symmetry(&sapien, Symmetry::Symmetric);
+    eprintln!("{path}: {} asymmetric, {} symmetric placements; Sapien {} objects, sandbox {}", asymmetric.len(), symmetric.len(), made.len(), made_both.len());
+    assert!(!asymmetric.is_empty(), "{path} has asymmetric placements");
+    let asym_in_sandbox: Vec<u32> = asymmetric.iter().copied().filter(|i| made_both.contains(i)).collect();
+    assert!(!asym_in_sandbox.is_empty(), "{path}: a sandbox game, which ignores symmetry, creates some");
+    for i in &asymmetric {
+        assert!(!made.contains(i), "{path}: Sapien does not create asymmetric placement {i}");
+    }
+    for i in symmetric.iter().filter(|i| made_both.contains(i)) {
+        assert!(made.contains(i), "{path}: Sapien creates symmetric placement {i}");
+    }
+}
+
+#[test]
+fn h2amp_sapien_drops_asymmetric_placements() {
+    let Some(k) = kit("BLAM_TEST_H2AEK", GameId::Halo2Amp) else { return };
+    sapien_keeps_the_symmetric_placements(&k, "levels\\sway\\ca_ascension\\ca_ascension");
+}
+
+#[test]
+fn reach_sapien_keeps_megalo_props_and_drops_asymmetric_placements() {
+    let Some(k) = kit("BLAM_TEST_HREK", GameId::HaloReach) else { return };
+    const SWORD: &str = "levels\\multi\\20_sword_slayer\\20_sword_slayer";
+    sapien_keeps_the_symmetric_placements(&k, SWORD);
+
+    // The campaign engine answers the megalo question yes in the editor.
+    let sapien = load(&k, SWORD, &CreationOptions::default());
+    let is_prop = |level: &Level, i: u32| level.scenario.placements[i as usize].multiplayer.as_ref().is_some_and(|mp| mp.hide_unless_megalo_required);
+    let props = created(&sapien).into_iter().filter(|&i| is_prop(&sapien, i)).count();
+    let game = load(&k, SWORD, &CreationOptions { game_mode: Some(CUSTOM_GAME), ..CreationOptions::default() });
+    let game_props = created(&game).into_iter().filter(|&i| is_prop(&game, i)).count();
+    eprintln!("20_sword_slayer: Sapien creates {props} megalo props, the custom game {game_props}");
+    assert!(props > 0, "Sapien creates 20_sword_slayer's megalo props");
+    assert_eq!(game_props, 0, "a game that asks for no label creates none");
+}

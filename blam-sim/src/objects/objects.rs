@@ -326,8 +326,15 @@ impl<R: ObjectReader + ?Sized> ObjectLoad<'_, R> {
     }
 
     /// What a biped holds: `held`'s primary in its right hand and secondary
-    /// in its left, each noted if it will not attach.
-    pub fn attach_unit_weapons(&self, loaded: &mut LoadedObject, notes: &mut Vec<String>, held: &HeldWeapons<'_>) {
+    /// in its left, each noted if it will not attach. `variant` is the model
+    /// variant the unit is made as, by name (the placement's or the
+    /// preview's selection; `""`: its `default model variant`): its hand
+    /// marker is found among the markers that variant shows
+    /// (`units::unit_hand_markers`, the variant chosen by
+    /// [`crate::models::models::choose_variant_index`]), the same variant
+    /// and rule the sound plan finds a held weapon's hand by
+    /// (`sound_scene::held_weapon_hand_markers`).
+    pub fn attach_unit_weapons(&self, loaded: &mut LoadedObject, notes: &mut Vec<String>, held: &HeldWeapons<'_>, variant: &str) {
         let Self { reader, object, .. } = *self;
         let legacy_weapon_ik = reader.load_rules().legacy_weapon_ik;
         let is_biped = object.header.group_tag == u32::from_be_bytes(*b"bipd");
@@ -344,7 +351,7 @@ impl<R: ObjectReader + ?Sized> ObjectLoad<'_, R> {
                 // `unit_apply_ik` leaves two weapons in their own hands.
                 let ik = (secondary.is_none() && legacy_weapon_ik).then_some(&weapons);
                 let attach = |preview: &mut LoadedRenderModel| {
-                    crate::units::units::attach_weapon(reader, object, path, left, owner, ik, preview)
+                    crate::units::units::attach_weapon(reader, object, variant, path, left, owner, ik, preview)
                 };
                 // Outer `None` is a crash, which `feature_into` has already
                 // noted under the weapon's name: one note per failure.

@@ -4,16 +4,52 @@
 //! `fmod/pc/README_LANGUAGES.txt`); music/foley/SFX live in `sfx.fsb`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::fsb5::Fsb5;
 
 pub struct SoundBanks {
-    banks: Vec<Fsb5>,
+    banks: Vec<Arc<Fsb5>>,
     paths: Vec<PathBuf>,
+    roles: Vec<BankRole>,
 }
 
 /// Non-localized bank name (shared across languages).
 const SFX_BANK: &str = "sfx.fsb";
+
+/// Which manifest tree a bank is (classic-language.md: Halo 3, ODST and
+/// Reach keep a lookup in the bank its class selects: a multilingual class
+/// reads the language bank, a nonlocalized one the SFX bank, and a miss in
+/// one is never retried in the other).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BankRole {
+    /// A language's bank (`<language>.fsb`; `english.fsb` and
+    /// `dialogue.fsb` for the default set).
+    Localized,
+    /// The shared, nonlocalized `sfx.fsb`.
+    Shared,
+}
+
+impl BankRole {
+    /// The role a sound class's multilingual flag selects.
+    pub fn of_class(multilingual: bool) -> Self {
+        if multilingual { BankRole::Localized } else { BankRole::Shared }
+    }
+}
+
+/// The banks a language opens, in resolve order, with their roles: the
+/// language bank first so it wins a name clash, then `sfx.fsb`. `None`:
+/// the default set (`english.fsb`, `dialogue.fsb`, `sfx.fsb`).
+pub fn bank_files(language: Option<&str>) -> Vec<(String, BankRole)> {
+    match language {
+        Some(lang) => vec![(format!("{lang}.fsb"), BankRole::Localized), (SFX_BANK.to_owned(), BankRole::Shared)],
+        None => vec![
+            ("english.fsb".to_owned(), BankRole::Localized),
+            ("dialogue.fsb".to_owned(), BankRole::Localized),
+            (SFX_BANK.to_owned(), BankRole::Shared),
+        ],
+    }
+}
 
 impl SoundBanks {
     /// Localized languages available beside the tags tree: every `<lang>.fsb`
@@ -47,28 +83,40 @@ impl SoundBanks {
     /// resolve priority. `language = None` opens the default set
     /// (`english.fsb` + `dialogue.fsb` + `sfx.fsb`).
     pub fn open_pc_language(tags_root: &Path, language: Option<&str>) -> Result<Self, String> {
+        Self::open_pc_language_reusing(tags_root, language, &mut |_| None)
+    }
+
+    /// [`Self::open_pc_language`], taking each bank file from `cached` when
+    /// it has it (an `Arc` another set opened) and opening the rest: a cache
+    /// that dropped one language's bank reopens only that file, never the
+    /// shared `sfx.fsb` (odst-chunk-cache.md: invalidate what the replaced
+    /// bank's generation derived, and nothing else).
+    pub fn open_pc_language_reusing(
+        tags_root: &Path,
+        language: Option<&str>,
+        cached: &mut dyn FnMut(&Path) -> Option<Arc<Fsb5>>,
+    ) -> Result<Self, String> {
         let base = super::fmod_bank_dir(tags_root);
-        // Language bank first so it wins over sfx on a name clash.
-        let candidates: Vec<String> = match language {
-            Some(lang) => vec![format!("{lang}.fsb"), SFX_BANK.to_owned()],
-            None => vec![
-                "english.fsb".to_owned(),
-                "dialogue.fsb".to_owned(),
-                SFX_BANK.to_owned(),
-            ],
-        };
+        let candidates = bank_files(language);
         let mut banks = Vec::new();
         let mut paths = Vec::new();
+        let mut roles = Vec::new();
         // One unreadable bank (often a hand-copied language bank) must not
         // hide the others; the first failure is kept to explain an empty set.
         let mut first_error = None;
-        for name in &candidates {
+        for (name, role) in &candidates {
             let p = base.join(name);
+            if let Some(bank) = cached(&p) {
+                paths.push(p);
+                banks.push(bank);
+                roles.push(*role);
+                continue;
+            }
             if !p.exists() {
                 continue;
             }
             let bank = match Fsb5::open(&p) {
-                Ok(bank) => bank,
+                Ok(bank) => Arc::new(bank),
                 Err(error) => {
                     log::warn!("[audio] {}: skipped, {error}", p.display());
                     if first_error.is_none() {
@@ -83,6 +131,7 @@ impl SoundBanks {
             }
             paths.push(p);
             banks.push(bank);
+            roles.push(*role);
         }
         if banks.is_empty() {
             return Err(first_error.unwrap_or_else(|| format!("no FMOD banks under {}", base.display())));
@@ -96,11 +145,42 @@ impl SoundBanks {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        Ok(Self { banks, paths })
+        Ok(Self { banks, paths, roles })
     }
 
     pub fn bank_paths(&self) -> &[PathBuf] {
         &self.paths
+    }
+
+    /// Every opened bank: its path, the shared bank file and its role.
+    pub fn opened(&self) -> impl Iterator<Item = (&Path, &Arc<Fsb5>, BankRole)> {
+        self.paths.iter().zip(&self.banks).zip(&self.roles).map(|((path, bank), role)| (path.as_path(), bank, *role))
+    }
+
+    /// The role of bank `index`.
+    pub fn role(&self, index: usize) -> Option<BankRole> {
+        self.roles.get(index).copied()
+    }
+
+    /// Whether a bank of `role` opened.
+    pub fn has_role(&self, role: BankRole) -> bool {
+        self.roles.contains(&role)
+    }
+
+    /// [`Self::resolve_by_id`] in the banks of `role` only (`None`: every
+    /// bank, language first). The class-selected tree is authoritative: an id
+    /// missing from it is not looked for in the other (classic-language.md;
+    /// Reach routes by the class flag, language-route.md).
+    pub fn resolve_by_id_in(&self, id: u32, role: Option<BankRole>) -> Option<(usize, usize)> {
+        for (bi, bank) in self.banks.iter().enumerate() {
+            if role.is_some_and(|r| self.roles.get(bi) != Some(&r)) {
+                continue;
+            }
+            if let Some(si) = bank.index_of_id(id) {
+                return Some((bi, si));
+            }
+        }
+        None
     }
 
     /// Find a subsound for `sound_rel` (tag path) in the first bank that
@@ -155,7 +235,37 @@ mod tests {
         let banks = SoundBanks {
             banks: Vec::new(),
             paths: vec![PathBuf::from("fmod/pc/english.fsb"), PathBuf::from("fmod/pc/SFX.FSB")],
+            roles: vec![BankRole::Localized, BankRole::Shared],
         };
         assert!(banks.decode(0, 0).is_err());
+        assert_eq!(banks.resolve_by_id_in(7, Some(BankRole::Shared)), None);
+        assert!(banks.has_role(BankRole::Shared));
+        assert_eq!(banks.role(1), Some(BankRole::Shared));
+    }
+
+    /// The language bank resolves first; the default set has two localized
+    /// banks; a class picks its tree.
+    #[test]
+    fn bank_files_name_each_tree() {
+        assert_eq!(bank_files(Some("german")), vec![("german.fsb".to_owned(), BankRole::Localized), ("sfx.fsb".to_owned(), BankRole::Shared)]);
+        let default: Vec<BankRole> = bank_files(None).into_iter().map(|(_, role)| role).collect();
+        assert_eq!(default, vec![BankRole::Localized, BankRole::Localized, BankRole::Shared]);
+        assert_eq!(BankRole::of_class(true), BankRole::Localized);
+        assert_eq!(BankRole::of_class(false), BankRole::Shared);
+    }
+
+    /// A cached bank file is used as is; a missing folder with nothing
+    /// cached is an error.
+    #[test]
+    fn reusing_takes_cached_files_first() {
+        let root = Path::new("/nonexistent/blam-tags-banks-test/tags");
+        assert!(SoundBanks::open_pc_language(root, Some("german")).is_err());
+        let mut asked = Vec::new();
+        let result = SoundBanks::open_pc_language_reusing(root, Some("german"), &mut |path| {
+            asked.push(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            None
+        });
+        assert!(result.is_err());
+        assert_eq!(asked, vec!["german.fsb".to_owned(), "sfx.fsb".to_owned()]);
     }
 }

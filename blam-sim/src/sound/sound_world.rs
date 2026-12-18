@@ -1,0 +1,10049 @@
+//! The sound world: the game side of one playback instance (a scenario
+//! preview or a standalone object preview). It owns every game-rule state —
+//! owners, their loop controllers, impulse histories and random streams,
+//! the listener's environment — and turns accepted simulation steps into
+//! [`SoundBatch`]es for the playback session, and the session's
+//! [`PlaybackFeedback`] back into controller decisions (spec §2.1–§2.3,
+//! §3.3, §4.2).
+//!
+//! One update ([`SoundWorld::advance`], spec §4.2):
+//! 1. take the step's listener, owner poses and functions;
+//! 2. reconcile owners that appeared or vanished;
+//! 3. turn the step's events (animation cues, effect events, device edges)
+//!    into impulses and effect loops, in authored order;
+//! 4. select the listener's environment (background loop, room);
+//! 5. update every loop controller (scale, alternate, details, top-ups);
+//! 6. place every live request ([`crate::sound::game_sound_spatialization::spatialize`]),
+//!    weigh the channel holders at their new distances and let virtual
+//!    loops ask for a channel again.
+//!
+//! Every classic request asks the title's channel admission before it plays
+//! ([`sound_admission`]: class limits, then a channel of its format, free or
+//! won from the weakest incumbent) and gives its channel back when it ends.
+//! A refused one-shot never plays; a refused loop stays logically alive,
+//! holding no session voice, until it is admitted; a displaced loop's voice
+//! is stopped and its track starts a new sound, which asks again (recorded
+//! `GameLimit` with the rule and the incumbent).
+//!
+//! Feedback ([`SoundWorld::feedback`]) is routed to the controller that owns
+//! the request; `Ended` retires the request. A late completion for a request
+//! the world no longer knows is counted and ignored (spec §3.2 rule 4).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use blam_tags::game::GameId;
+use blam_tags::math::matrix_math::{affine_inverse, compose, transform_point};
+
+use crate::game::world_clock::{DeviceMotionEdge, DevicePowerEdge, Discontinuity, Step, StepEventKind, StepEvents, TickTime, device_power_edge};
+use crate::objects::object_placement::ObjectType;
+use crate::sound::game_sound::{CueContext, FootstepPart, ImpulseRequest, cue_permission, impulse_piece, impulse_piece_promoted};
+use crate::sound::sound_admission::{self, AdmissionState, Candidate, ClassRules, Encoding, StopReason, discard_window_ms, promoted_priority, reach_loop_cutoff};
+use crate::sound::sound_classes::{CacheMissMode, SoundClass};
+use crate::sound::game_sound_spatialization::{DopplerTrace, Emitter, SpatialInputs, detail_ignores_travel, impulse_travel_ms, is_reach_family, listener_direction};
+use crate::sound::looping_sound_definitions::LoopingSoundDefinition;
+use crate::sound::looping_sound_manager::{LoopContext, LoopEmit, LoopPart, LoopStop, LoopingSoundController, SILENT_DB, SoundLookup, TrackSnapshot};
+use crate::sound::sound_commands::{
+    BatchScope, Bus, FadeCurve, ListenerState, Piece, PlaybackFeedback, QueueMode, RequestAllocator, SilenceReason, SoundBatch, SoundOp, SoundSettings, VoiceParams, VoiceSpatial,
+};
+use crate::sound::sound_definitions::{SoundDefinition, SoundEvents};
+use crate::sound::sound_environment_definitions::{EnvironmentSelection, ListenerCluster};
+use crate::sound::sound_ids::{MediaId, OccurrenceId, OwnerId, OwnerSlots, ProducerKind, QueueGeneration, RequestId, RoleId, WorldId};
+use crate::sound::sound_media::{wwise_package_dir, wwise_short_id};
+use crate::sound::sound_permutations::{PermutationHistory, PromotionState, SoundRandom};
+use crate::sound::sound_scene::{ObjectTypeKey, OwnerLocator, PlannedOwner, SoundPlan};
+use crate::sound::sound_scenery::{SoundVolume, volume_apparent_position, volume_distance};
+use crate::structures::structure_bsp_constants::ClusterReference;
+
+/// How long the world fades on retirement, milliseconds. **Editor policy
+/// (spec §10.2):** retiring a world is the host closing a preview (a tab
+/// closed, a scene replaced); the game has no counterpart, since its sound
+/// world lives as long as the game does.
+pub const WORLD_RETIRE_FADE_MS: f32 = 120.0;
+/// The transition of a Wwise `StopPlayingID` the game issues, milliseconds,
+/// along curve 4 (`AkCurveInterpolation_Linear`): Halo 4's wrapper
+/// `0x14034C380` calls `StopPlayingID(id, 600 / interval, 4)` with the
+/// interval of `0x1400BD2E0` (`dword_1421E5AD8`: 1, written only by
+/// `0x1400BD610`, which only the debug console's tick-rate command
+/// `0x1404ACEE0` reaches); H2AMP's `0x140349530` passes `dword_1433732DC`,
+/// which its static initializer `0x140025BF0` sets to `600 /
+/// dword_141888D4C` (a constant 1). The game uses it where a loop record on
+/// its owner's game object (record flag `0x2000`) stops only its start's
+/// playing id: the record's deletion (H4 `0x140206400`) and the no-`out`
+/// stop (H4 `0x140212350` case 4). A record on its own game object takes
+/// `StopAll` instead (`0x14034C1F0` / H2AMP `0x1403493A0`), which has no
+/// transition.
+pub const WWISE_STOP_PLAYING_ID_MS: f32 = 600.0;
+/// How many recent outcomes the snapshot keeps.
+const RECENT_OUTCOMES: usize = 256;
+/// How fast a one-shot displaced by a class limit or the channel search
+/// stops when its voice is not running (Halo 3, Reach), and always in Halo
+/// 2 and ODST. The tested native stop sets the release deadline to the
+/// current clock (h3-channels.md, "What eviction releases", `0x1801d1488`):
+/// no fade. Halo 2's channel stop (tag test `0x42ba40`, reached from the
+/// channel search `0x42bae0`) calls the source stop `0x48ff50` →
+/// `0x5d38d0`, whose first act is `AIL_end_sample`: no volume ramp. ODST's
+/// channel stop (Atlas tag test `0x140334070`) calls the platform stop
+/// `0x140576660` → `0x1407848e0` → `0x140783900`, which marks the source
+/// stopping and calls `0x140783a90`: `IXAudio2SourceVoice::Stop` (vtable
+/// slot 20) with `XAUDIO2_PLAY_TAILS` (32, so only effect tails ring on),
+/// then `FlushSourceBuffers` (slot 22) — no deadline and no fade request,
+/// unlike Halo 3's and Reach's.
+///
+/// Halo CE stops at once too (`haloce_mcc_tag_test`): the channel search
+/// `0x881B80` hands a won channel's incumbent to the sound delete
+/// `0x886030`, which calls the platform's channel stop (table
+/// `off_C5D424[0]` = `0xC5D210`, the only platform; slot +32 =
+/// `0x87E770`, sound_dsound_pc.c) → `0x8810E0`. That clears the channel's
+/// source and either calls `IDirectSoundBuffer::Stop` (vtable +72), or, for
+/// a playing ring buffer, marks it stopping and refills the ring from the
+/// write cursor with silence (`0x881190` → `0x87EE30` → `0x87EFA0`, which
+/// `memset`s 0 once the source is gone). Neither path ramps the volume:
+/// only the bytes the device had already committed between its play and
+/// write cursors play on, a device latency rather than a game fade.
+const PREEMPTION_FADE_MS: f32 = 0.0;
+/// Halo 4 and H2AMP: the transition a voice killed by a Wwise playback
+/// limit stops over. The game posts its impulses with no channel search of
+/// its own (H4 `0x1400D0E40` → `0x1400D0EC0`, H2AMP `0x1400CDB50` →
+/// `0x1400CDBD0`: emitter, `impulse_scale`, `PostEvent`; no class-limit
+/// count and no stop), so the sound world never displaces a Wwise post
+/// (the world's admission admits every one). The middleware's limiter
+/// decides (wwise-runtime.md §6; h4-repeat.md): its kill (H4
+/// `0x1413A8C10` → `0x14139F960`, H2AMP `0x1413A62C0` → `0x14139D010`)
+/// stops the victim with the transition `{0 ms, curve 4}` through
+/// `0x1413A2170` / `0x14139F820`: no fade. Applied by the Wwise port, not
+/// here; [`SoundWorld::preemption_fade_ms`] returns it for these titles
+/// so the rule is stated in one place.
+pub const WWISE_LIMIT_KILL_TRANSITION_MS: f32 = 0.0;
+/// Halo 3 and Reach: how fast a displaced voice stops when its platform voice is
+/// running. The platform stop `0x1801d1488` tests the source's runtime
+/// flag word (`+68`, value 8 — no definition names it) and, when set, puts
+/// the release deadline 55 ms after the clock and asks the source's fade
+/// effect for `55 × rate / 1000` samples (2,640 at 48 kHz; h3-channels.md,
+/// h3-capacity.md "Eviction before the old source becomes idle"). That flag
+/// is the source's "voice running" state: only `0x1801d183c` sets it, right
+/// after `IXAudio2SourceVoice::Start` (vtable slot 19), called from the
+/// voice's start (`0x1801d126c`: frequency ratio, volume, start) and its
+/// resume (`0x1801d1eac`); pause (`0x1801d1e04` → `0x1801d18f0`, `Stop`),
+/// the idle reset (`0x1801d15cc`) and the finish poll (`0x1801d1150`)
+/// clear it. So a playing voice releases over 55 ms, and one that has not
+/// started (or is paused) stops at once ([`SoundWorld::preemption_fade_ms`]).
+///
+/// Reach is the same (tag test): the channel stop `0x1400c5030` calls the
+/// platform stop `0x140279510` → `0x1405bb240` → `0x1405b9ef0`, which with
+/// the source's runtime flag word `+124` value 8 sets the deadline to the
+/// clock + 55 and calls the voice's `SetEffectParameters` (slot 6) with
+/// `{1, 55 × rate / 1000}`, else sets it to the clock. Value 8 is set only
+/// after `IXAudio2SourceVoice::Start` (slot 19) in the voice start
+/// `0x1405b9dd0` (frequency ratio, volume, start) and the resume
+/// `0x1405b9ea0`, and cleared by the pause `0x1405ba0c0`
+/// (`Stop(XAUDIO2_PLAY_TAILS)`).
+pub const RUNNING_VOICE_RELEASE_MS: f32 = 55.0;
+/// Reach: a speaker's line replaced by its new one (stop reason 16) stops
+/// over 300 ms on the title's inverse-power curve, retiring at +301
+/// (reach-speech.md: `0x1400cfe00` requests the inverse-power 300 ms stop;
+/// still bound at 5,320, −64 dB and retired at 5,321 after a cancel at
+/// 5,020). The curve is the voice's own ([`FadeCurve::ReachSqrt`], set at
+/// its start), whose endpoints are `T` and `T + D + 1`.
+pub const REACH_SPEECH_STOP_FADE_MS: f32 = 300.0;
+/// The Wwise external source cookie `external_voice` (external-tags.md §4:
+/// FNV-1 32 of the lowercased name, 4101615991).
+pub const EXTERNAL_VOICE_COOKIE: u32 = 4_101_615_991;
+/// The external source codec the post supplies (external-tags.md §4).
+pub const EXTERNAL_VOICE_CODEC: u8 = 4;
+/// How many game updates a Wwise start post that failed with `delay start
+/// if sound bank not loaded` (`0x1000`) waits before its fallback: H2AMP's
+/// enqueue (`0x1403455F0`) stores `60 / update divisor` (`0x140025C50`:
+/// `dword_141888D48` = 60 over the divisor `dword_141888D4C` = 1 at the MCC
+/// rate), and the delayed-event update (`0x1403471F0`) decrements it once
+/// per update (wwise.md "Dispatch" 2–3). Halo 4 stores the same count:
+/// its enqueue (`halo4_tag_test` `0x140348390`) calls `0x1400BD250`,
+/// `int(rate + 0.5) / divisor` with the rate `0x140846970` returning 60.0
+/// (≤ 0 → 60) and the divisor `dword_1421E5AD8` = 1; its update
+/// (`0x14034A050`) decrements once per update, retries when the count is a
+/// multiple of `10 / divisor` (`0x1400BD2E0`) while the emitter exists,
+/// and at zero posts the stored fallback if it is not `NONE`.
+pub const DELAYED_POST_UPDATES: i32 = 60;
+/// How many times one step hands the host effects to start in turn
+/// ([`SoundWorld::advance_with`]); a guard against a cycle.
+const MOST_EFFECT_ROUNDS_PER_STEP: usize = 64;
+/// The role ordinal the underwater propagation's entry and exit one-shots
+/// take on the environment owner (no palette row is this one).
+const PROPAGATION_CUE_ROW: u16 = u16::MAX;
+/// How often a delayed post retries its event, in updates: H2AMP's update
+/// retries when the remaining count is a multiple of `10 / update divisor`
+/// (`dword_143373FE4`, set at `0x140025C3C`), while the emitter exists; a
+/// retry that posts removes the entry (wwise.md "Dispatch" 3).
+pub const DELAYED_POST_RETRY_EVERY: i32 = 10;
+/// The most game updates a Halo 4 / H2AMP loop waits between a failed start
+/// post and its next one ([`loop_retry_wait`]).
+pub const LOOP_RETRY_WAIT_CAP: i16 = 300;
+/// The game updates a Halo 4 / H2AMP loop record waits, after a start post
+/// that failed, before it posts again, given its failed posts before this
+/// one (`failures`). \[traced: H4 360 `update_potentially_audible_looping_sound`
+/// `0x82F88998` (`+44 = +46³`, at most 300, then `+46 += 1`; a post that
+/// returns nonzero zeroes both and goes to state 4), H4 MCC `0x140212350`
+/// (`+0x34` / `+0x36`, `0x1402127CC`), H2AMP MCC `0x14020E020`
+/// (`0x14020E49C`)\]: the cube is taken in the record's signed 16-bit words,
+/// so it wraps (0, 1, 8, 27, 64, 125, 216, then 300 from 7 failures on,
+/// until 32³ wraps negative); the update counts the wait down only while
+/// it is positive, so a negative one is no wait.
+pub fn loop_retry_wait(failures: i16) -> i16 {
+    failures.wrapping_mul(failures).wrapping_mul(failures).min(LOOP_RETRY_WAIT_CAP)
+}
+/// The idle passes a removed owner's Wwise emitter waits, once its last
+/// post has ended, before it is unregistered (a game rule, traced): H2AMP's
+/// emitter loop (`0x1403471F0`) reloads the grace counter on an active
+/// pass to `6 / dword_141888D4C` (static initializer `0x140025C10`; the
+/// divisor is a constant 1) and decrements it once per idle pass of an
+/// unpinned emitter at post count zero; it releases the emitter when the
+/// counter goes negative, the **seventh** idle pass (h2amp-completion.md
+/// "Idle", h2amp-passenger-release.md "Physical cleanup"). Halo 4's
+/// emitter loop (`0x14034A050`, decompiled 2026-12-17) is the same: an
+/// active pass stores `6 / 0x1400BD2E0()` (the update interval, 1 unless
+/// the debug tick-rate command changes it), an idle pass of an unpinned
+/// emitter (`+8 & 1` clear) with no post decrements it, and below zero it
+/// cancels the callback cookie and unregisters the game object. A pass is
+/// one sound update; one per game tick here. The cadence (traced, H4):
+/// `game_frame` (`0x14013CCA0`, once per main-loop simulation frame) posts
+/// message 0 with its `dt` (`0x14020B8A0`), which the audio dispatch
+/// (`0x140207980`, from `sound_render` `0x1400D2440`) adds to `+648`; a
+/// dispatch with time accrued runs the deferred game sound update and the
+/// emitter loop once (`0x14034A050(1)`); a frame with no time posts
+/// message 1, a pass with argument 0 (`0x140207D40` case 1). So one pass per frame
+/// in which the game advanced: one per game tick while the frame rate keeps
+/// up with the tick rate, as here.
+pub const WWISE_EMITTER_IDLE_GRACE: i32 = 6;
+
+/// Whether `game` draws its sound randomness from one stream per
+/// simulation context, the game's global seed: Halo 2's detail scheduler
+/// and impulse allocator read the global random seed (`halo2_tag_test`
+/// `0x467a30`), and its 18 detail emissions through 30,000 ms matched one
+/// LCG stream from seed 123 with the draws in order distance, the two angle
+/// draws when the distance is not zero, the allocator's pitch draw, then
+/// the next period (h2-layers.md "Spacestation", `verify_h2_layers.py`).
+/// That harness stubbed three draws the game makes on the same seed for
+/// every accepted detail: the sound-level skip (`0x42E9F0`,
+/// `sound_manager.cpp:1641`, before admission), the gain variance
+/// (`0x42FBA0` → `0x42ACB0`, `sound_manager_internals.h:518`, before the
+/// pitch draw at `:527`) and the permutation choice (`0x4E82D0` →
+/// `0x4E8520`, after it); the engine makes all of them in that order
+/// (`looping_sound_manager` tests `the_h2_detail_stream_follows_the_native_draw_order`).
+/// The other titles keep a stream per owner or loop, seeded from it at
+/// creation (spec §6.1 step 1): no fixture shows their interleaving.
+pub fn shares_world_random(game: GameId) -> bool {
+    game == GameId::Halo2
+}
+
+/// The world stream lent to a loop for one call where the title shares one
+/// ([`shares_world_random`]); `None` keeps the loop's own.
+fn world_random_for(game: GameId, random: &mut SoundRandom) -> Option<&mut SoundRandom> {
+    shares_world_random(game).then_some(random)
+}
+
+/// Whether a loop's track sound that admission refuses a channel is
+/// deleted (and its track restarted by the loop's next refresh) rather
+/// than kept virtual until a channel frees:
+///
+/// - Halo CE: the admission walk `haloce_mcc_tag_test` `0x881B80` gives a
+///   ready sound (`0x4FD670`: its permutation cached) a channel or, finding
+///   none, deletes it (`0x886030`: the loop's track slot `+208 + 4·track`
+///   cleared, its component count `+76` lowered). Only a sound not yet
+///   cache-ready is kept, and only under the class's `postpone` cache-miss
+///   mode (the preview's media is ready when it plays). The loop's next
+///   refresh (`0x884620`, state 1 for a running loop) finds the track
+///   without a sound and creates its `loop` fading in over 2.0 s
+///   ([`crate::sound::looping_sound_manager::HALO1_LOOP_COMMAND_FADE_IN_MS`]).
+/// - Halo 2: the channel walk `halo2_tag_test` `0x42C5E0` stops a ready
+///   sound `0x42F400` finds no channel for with reason 7
+///   (`_sound_stopped_no_free_channel`, `0x4326E0`), which deletes it and
+///   calls its tracker's stop callback (`0x4F0F40` for a track sound: the
+///   track's primary becomes the next linked sound, `NONE` when it was
+///   alone); `0x4F3B30` then creates the track's body again at the next
+///   refresh with the 0.5 s fade-in. When a handed-over voice is next in
+///   the list, it becomes the primary and nothing restarts
+///   ([`LoopingSoundController::lose_voice`]).
+/// - Halo 3: Ares `sound_manager.cpp:3445–3484` stops a sound
+///   `sound_find_channel` finds no channel for with
+///   `_sound_stopped_no_free_channel`; the loop tracker's stop clears the
+///   track's primary (`looping_sound_stop`) and the next refresh recreates
+///   it (`looping_sound_manager.cpp:700–812`, 0.5 s).
+/// - Reach (`reach_tag_test`, each function read whole): the admission
+///   scan `0x1400c6430` asks `0x1400cb0f0` for a logical channel once the
+///   sound's media is ready (`0x1400ccd30`); a `NONE` channel (the limits,
+///   or the global search `0x1400caf10` finding no free or weaker slot,
+///   stop reason 0, reach-channels.md "An immediate refresh lost with
+///   reason 0") goes straight to `0x1400cf7d0(sound, reason)`, which
+///   releases any channel and calls `0x1400cfcd0`: the sound's tracker
+///   stop callback (tracker `+32`) and the datum's deletion. The loop
+///   tracker's callback `0x14026ed50` unlinks the sound and, when it was
+///   the track's primary (track `+4`), sets the primary to the next linked
+///   sound of the same definition, else `NONE`, and lowers the component
+///   count (`+129`). The refresh `0x140273020` finds a track whose primary
+///   is `NONE`, creates its body (`0x140270510`, kind 2) and, on a
+///   running loop, fades it in over 0.5 s (`0x1400cf660(1, 2, 0.5, …)`;
+///   the preview's [`crate::sound::looping_sound_manager::REACH_REENTRY_FADE_MS`]).
+///   A failed platform-source bind after a channel was found
+///   (`0x1400c5280`) stops the sound the same way (`0x1400cf7d0(sound,
+///   10)`).
+///
+/// ODST keeps a refused sound eligible with no stop
+/// ([`sound_admission::exhaustion_keeps_eligible`]; voice-onset.md
+/// "Exhaustion differs"), so its refused loop stays virtual and asks again.
+/// Halo 4 and H2AMP admit inside Wwise.
+pub fn refused_loop_sound_is_lost(game: GameId) -> bool {
+    matches!(game, GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::HaloReach)
+}
+
+/// How a classic voice stops when its source is lost (an owner deleted, a
+/// loop record the walk no longer refreshes, a stopping loop replaced by a
+/// new start, a loop culled by priority): **at once**, in every classic
+/// title, as the games do. No title fades it.
+///
+/// - **Halo CE** (`haloce_mcc_tag_test`): deleting the object's attachment
+///   loop deletes only its game record (`0x879B60`, `game_sound.c:312`:
+///   `datum_delete`); the loop no record refreshes is deleted by the loop
+///   update after the walk (`0x881F60`: its parity is stale), its sound's
+///   location callback fails (`0x886C10`) and the sound is deleted
+///   (`0x886030`: the channel stopped, no fade), the same path as a skipped
+///   record's ([`LoopStop::Immediate`], `ce_refresh_attachment_activity`).
+/// - **Halo 2** (`halo2_tag_test`, each read whole): deleting the object
+///   deletes its looping-sound records (`0x86E130` → `0x86E010` →
+///   `0x44F9A0`), nothing of the sound manager; the loop that no record
+///   refreshes is deleted by `0x4F2830`, and the sound update (`0x42D6A0`
+///   → tracker `0x4F0C10` fails → `0x42D490`) stops each of its track
+///   sounds of kind 1–4 (a track's primary and former primaries: the main
+///   and handed-over voices) at once, stop reason 3
+///   (`_sound_stopped_inaudible`). Its track impulses (kind 0) play on
+///   untracked (`sound_combined_halo2`, `h2_detach_track_impulses`).
+/// - **Halo 3** (Ares) **and ODST** (`atlas_tag_test`, the same rules,
+///   `sound_loops_halo3` module table): deleting the attachment deletes its
+///   game record (`game_looping_sound_delete`, `game_sound.cpp:1163`,
+///   `0x18030DFB0`); `process_looping_sounds` deletes the unrefreshed loop
+///   (`looping_sound_manager.cpp:1129`, `0x18037C170`; ODST `0x140571CA0`),
+///   a deleted or culled loop's tracker fails (`track_loop_track_sound`,
+///   `:1967`, `0x18037EE60`), and `refresh_sounds` (`sound_manager.cpp:3349`,
+///   ODST `0x140335FA0`) calls `sound_stop(…, _sound_stopped_refresh_stopped)`,
+///   whose `channel_stop` → `platform_sound_source_stop` →
+///   `c_sound_xaudio2_source::stop_immediately` cuts it (`sound_manager.cpp:4591`,
+///   `sound_xaudio2_source_manager.cpp:265`). The 3 s fade beside it
+///   (`:3384`) needs the source's `long tail` bit, which only the detail
+///   tracker sets.
+/// - **Reach** (`reach_tag_test`): `refresh_sounds` (`0x1400C7A10`) retires
+///   a sound whose tracker failed (`0x1400C7800`; the loop's tracker
+///   `0x14026E990` rejects an absent or culled loop) with
+///   `0x1400CF7D0(sound, 3)` unless its source's stop-fade time (sound
+///   `+136`, source `+0x68`) is positive, which then fades it over that time
+///   in the source's mode (`+140`). The one writer found is the detail
+///   tracker (`0x14026EF90`, which copies a detail's own fade); a loop
+///   track sound's source is copied whole from the loop's (`0x14026E990`),
+///   whose stop-fade time was zero for every class measured
+///   (reach-expiry.md "Retire").
+///
+/// Halo 4 and H2AMP stop a loop by its record's game object instead
+/// ([`WWISE_STOP_PLAYING_ID_MS`]).
+pub const SOURCE_LOSS_STOP: LoopStop = LoopStop::Immediate;
+
+pub use crate::sound::sound_commands::ExternalSourceBinding;
+
+/// One run of an effect on an owner: the owner's index and the reporter's
+/// instance ([`StepEventKind::EffectStarted`]'s `instance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EffectKey {
+    owner: usize,
+    instance: u32,
+}
+
+/// An effect's loop slot on its owner: the instance and the slot ordinal
+/// (effect-producers.md, "Persistent loop ownership": a persistent loop
+/// belongs to the live effect instance and its slot), and the event it is
+/// bound to (`u16::MAX`: held for the effect's life). An event-bound slot
+/// stops when its event exits ([`StepEventKind::EffectEventExited`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EffectSlot {
+    instance: u32,
+    slot: u16,
+    event: u16,
+}
+
+/// Permutation histories a title shares across emitters.
+///
+/// Halo 2 keeps one played mask per pitch range on the definition: two
+/// emitters of one sound read and update the same mask, while each voice
+/// keeps its own previous choice (h2-shared.md, `0x4f3b30` → `0x4e8520`;
+/// a private mask per emitter mispredicted 23 of 36 choices). The other
+/// titles keep the history with the selecting scope.
+#[derive(Debug, Clone, Default)]
+pub struct SharedHistories {
+    /// Per sound path (lowercase): a played mask per pitch range.
+    masks: HashMap<String, Vec<Vec<u64>>>,
+    /// Per sound path (lowercase): the last choice any emitter made per
+    /// pitch range, which a fresh voice starts from (h2-shared.md: "A fresh
+    /// voice uses the range's previous choice").
+    previous: HashMap<String, Vec<Option<u16>>>,
+}
+
+impl SharedHistories {
+    /// Whether `game` shares played masks across emitters.
+    pub fn applies(game: GameId) -> bool {
+        game == GameId::Halo2
+    }
+
+    /// `shared` lent to a loop controller where `game` shares masks
+    /// ([`LoopContext::shared_histories`]), else `None`. The world's
+    /// [`SoundWorld::shared_histories`] in a form that borrows only this
+    /// field, so a context can hold it next to the world's other fields.
+    fn lend(game: GameId, shared: &mut SharedHistories) -> Option<&mut SharedHistories> {
+        if Self::applies(game) { Some(shared) } else { None }
+    }
+
+    /// The shared played mask of `sound`'s pitch range (grown as needed).
+    pub fn mask(&mut self, sound: &str, pitch_range: u16) -> &mut Vec<u64> {
+        let ranges = self.masks.entry(sound.to_ascii_lowercase()).or_default();
+        let index = usize::from(pitch_range);
+        if ranges.len() <= index {
+            ranges.resize_with(index + 1, Vec::new);
+        }
+        &mut ranges[index]
+    }
+
+    /// Run a selection on `history` with `sound`'s shared masks in place of
+    /// its own: the history's `previous` (the voice's) is untouched, its
+    /// `played` masks are the definition's for the call.
+    ///
+    /// A voice with no previous choice of its own in a range starts from
+    /// the range's (the last choice any emitter made there: h2-shared.md,
+    /// "A fresh voice uses the range's previous choice"; later wraps read
+    /// the voice's own, `0x4f56a1`); every choice made becomes the range's.
+    pub fn with_shared<R>(&mut self, sound: &str, history: &mut PermutationHistory, choose: impl FnOnce(&mut PermutationHistory) -> R) -> R {
+        let key = sound.to_ascii_lowercase();
+        let last = self.previous.entry(key.clone()).or_default();
+        if history.previous.len() < last.len() {
+            history.previous.resize(last.len(), None);
+        }
+        for (own, range) in history.previous.iter_mut().zip(last.iter()) {
+            if own.is_none() {
+                *own = *range;
+            }
+        }
+        let shared = self.masks.entry(key).or_default();
+        std::mem::swap(&mut history.played, shared);
+        let result = choose(history);
+        std::mem::swap(&mut history.played, shared);
+        if last.len() < history.previous.len() {
+            last.resize(history.previous.len(), None);
+        }
+        for (range, own) in last.iter_mut().zip(history.previous.iter()) {
+            if own.is_some() {
+                *range = *own;
+            }
+        }
+        result
+    }
+}
+
+/// A placement row change the host knows of (an unsaved deletion, an
+/// insertion, a replacement), for [`SoundWorld::reconcile_with_edits`]:
+/// a row number cannot identify a producer across a reload, so the host's
+/// known edits say which old row each surviving placement now holds
+/// (host-owners.md #1: "Preservation of B uses the known deletion, not a
+/// guess from matching names. An ambiguous replacement should use a fresh
+/// generation"). Rows are local to their source block (`source`, `kind`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowEdit {
+    /// Row `block_index` was deleted: the rows after it moved up one.
+    Deleted { source: String, kind: ObjectTypeKey, block_index: u32 },
+    /// A row was inserted at `block_index`: that row and those after it
+    /// moved down one.
+    Inserted { source: String, kind: ObjectTypeKey, block_index: u32 },
+    /// Row `block_index` now holds another placement: whatever owner held
+    /// it is retired and the new one starts fresh.
+    Replaced { source: String, kind: ObjectTypeKey, block_index: u32 },
+}
+
+impl RowEdit {
+    fn parts(&self) -> (&str, ObjectTypeKey, u32) {
+        match self {
+            RowEdit::Deleted { source, kind, block_index } | RowEdit::Inserted { source, kind, block_index } | RowEdit::Replaced { source, kind, block_index } => (source, *kind, *block_index),
+        }
+    }
+
+    /// Whether this edit touches `locator`'s source block.
+    fn touches(&self, locator: &OwnerLocator) -> bool {
+        let (source, kind, _) = self.parts();
+        matches!(locator, OwnerLocator::Placement { source: s, kind: k, .. } if s.eq_ignore_ascii_case(source) && *k == kind)
+    }
+}
+
+/// Where an old placement row is after `edits`, applied in order; `None`
+/// when its row was deleted or replaced (the owner does not continue).
+/// Children and other locators are unchanged.
+fn remap_locator(locator: &OwnerLocator, edits: &[RowEdit]) -> Option<OwnerLocator> {
+    let OwnerLocator::Placement { source, kind, block_index } = locator else { return Some(locator.clone()) };
+    let mut row = *block_index;
+    for edit in edits.iter().filter(|e| e.touches(locator)) {
+        let (_, _, at) = edit.parts();
+        match edit {
+            RowEdit::Deleted { .. } if row == at => return None,
+            RowEdit::Deleted { .. } if row > at => row -= 1,
+            RowEdit::Inserted { .. } if row >= at => row = row.saturating_add(1),
+            RowEdit::Replaced { .. } if row == at => return None,
+            _ => {}
+        }
+    }
+    Some(OwnerLocator::Placement { source: source.clone(), kind: *kind, block_index: row })
+}
+
+/// An effect a device edge names, for the host to run (device-edges.md #5:
+/// "Device fields can name effects. Run the effect, then let it emit
+/// audio"; audit group 0 device #5/#6). The world cannot time an effect's
+/// events (their delays and durations are the effect tag's, read by the
+/// host's [`crate::effects::effect_step_events::EffectClock`]): the host
+/// takes these ([`SoundWorld::take_device_effects`]) and pushes a run on its
+/// effect clock (`EffectClock::push`, its `EffectTimes` with `once` set and
+/// `offset` the edge's time in seconds), whose `EffectStarted` /
+/// `EffectEventEntered` events then play the effect's sounds through the
+/// world's effect path like any other effect run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceEffectRequest {
+    /// The event's owner (`StepEvent::owner`: a level object's index, `0`
+    /// for a standalone root) and child path.
+    pub owner: u32,
+    pub child: Vec<u16>,
+    /// The effect tag path (no extension), as the plan keys
+    /// `effect_sounds`.
+    pub effect: String,
+    /// The device field's edge (`opening`, `closing`, `open`, `close`,
+    /// `activated`, `deactivated`, `delay`), or [`FOOTSTEP_EFFECT_EDGE`]
+    /// for a foot contact's `effects`-block slot (footfalls.md: the
+    /// selector's effect slots are created as effects, `0x14050D570`).
+    pub edge: String,
+    pub at: TickTime,
+    /// The device's current position and power at the edge, the effect's
+    /// A and B inputs (device-edges.md #6: the current values, not the
+    /// desired ones); `None` when the edge did not carry it.
+    pub position: Option<f32>,
+    pub power: Option<f32>,
+    /// Where the run stands on the owner: an animation effect cue's marker
+    /// (`None`: the owner's origin, as a device edge's effect runs). Its
+    /// sound parts with no location of their own play there.
+    pub marker: Option<String>,
+}
+
+/// The [`DeviceEffectRequest::edge`] of an animation's effect cue (its
+/// `effect events`): the host runs it once on its effect clock at the cue's
+/// marker.
+pub const ANIMATION_EFFECT_EDGE: &str = "animation";
+
+/// The [`DeviceEffectRequest::edge`] of a footstep's effect slot: the host
+/// runs it on its effect clock as it runs a device edge's effect.
+pub const FOOTSTEP_EFFECT_EDGE: &str = "footstep";
+
+/// The host's reference to one owner in a step: a level object (its
+/// `Level::objects` index), the standalone root, or an attached child.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OwnerRef {
+    LevelObject(u32),
+    Root,
+    Locator(OwnerLocator),
+}
+
+/// One owner's state this step, as the host's simulation posed it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnerPose {
+    pub owner: OwnerRef,
+    /// World transform (3×4: forward, left, up, origin).
+    pub transform: [f32; 12],
+    /// Posed markers in world space, by name (first of each name wins).
+    pub markers: Vec<(String, [f32; 12])>,
+    /// Object function values by name, `0..=1`; a supplied value is active.
+    /// A non-finite value (NaN) withdraws the function: it is inactive
+    /// again, as if never supplied.
+    pub functions: Vec<(String, f32)>,
+    /// The world matrix of the owner's node zero, when the host has it.
+    /// Halo 2, Halo 3 and ODST place a named marker that misses (the
+    /// no-model branch) at node zero, which is not assumed to be the
+    /// object's point (family-lifetimes.md: H2 "the marker routine filled
+    /// the node-zero matrix", H3 "supplied node zero from the object's node
+    /// array"). `None`: the owner's transform stands in, and the miss is
+    /// traced as that approximation.
+    pub node_zero: Option<[f32; 12]>,
+    /// The owner jumped (velocity history resets).
+    pub teleported: bool,
+    /// The unit's ground speed, world units per second, when the host
+    /// simulates it: the gait of its foot contacts (footfalls.md "Gait":
+    /// H2 on run above 1.5, the native compares speed² with 2.25). `None`:
+    /// the preview plays animations in place, and the animation's name
+    /// stands in, labelled as a preview override
+    /// ([`crate::sound::sound_scene::footstep_gait`]).
+    pub speed: Option<f32>,
+}
+
+/// What one update needs (spec §2.2 `Step`).
+#[derive(Debug, Clone, Copy)]
+pub struct SoundStep<'a> {
+    pub step: Step,
+    pub listener: ListenerState,
+    /// Whether the listener jumped (a camera reset, a go-to).
+    pub listener_teleported: bool,
+    pub listener_cluster: ListenerCluster,
+    /// Owners whose pose or functions changed (or all of them); an owner not
+    /// listed keeps its last pose.
+    pub owners: &'a [OwnerPose],
+    /// Owners the host deleted this step (effective immediately).
+    pub removed: &'a [OwnerRef],
+    /// Owners the host's simulation did not refresh this game update: an
+    /// object that is not eligible (inactive, outside the active zone set or
+    /// BSPs, hidden from the simulation) or whose source the listener
+    /// cannot reach. They stay owners; Reach expires their attachment loops
+    /// on the first missed refresh and recreates them on the next refresh
+    /// ([`SoundWorld::advance`], reach-expiry.md). A step that advances no
+    /// tick (a render-only pass) is no refresh and expires nothing.
+    pub skipped: &'a [OwnerRef],
+    pub events: &'a StepEvents,
+    /// The scene's one weather snapshot, `0..=1`, the host's last published
+    /// value (weather-writers.md: "publish one weather snapshot per preview
+    /// scene"; a redraw publishes no new one).
+    ///
+    /// - Halo 2: the weather intensity before this frame's weather step
+    ///   (weather-order.md: audio reads current intensity before the fade
+    ///   advances); `None`: unknown (the game's initial intensity 1). Scales
+    ///   the background rows flagged `scale with weather intensity`
+    ///   ([`crate::sound::sound_environment_state::weather_scale`]).
+    /// - Reach: `RainParameters.amount` at the camera
+    ///   ([`crate::effects::rain_reach::ReachRainAudio`]); `None`: dry.
+    ///   Plays and scales the rows' weather layer
+    ///   ([`crate::sound::sound_environment_state::reach_rain_amount`]).
+    /// - Halo 4, H2AMP: not read (the tested builds never published rain to
+    ///   the audio getter, weather-order.md); the other titles have none.
+    pub weather: Option<f32>,
+    /// Whether it is raining at the listener (ODST: the atmosphere's rain
+    /// flag `0x8`, `Halo3LevelAssembly::raining` at the listener's cluster,
+    /// or the card's "Raining" preview override), `None` unknown (treated
+    /// as dry). ODST footsteps take their material's rain substitute while
+    /// it rains ([`crate::sound::sound_scene::SoundPlan::rain_materials`],
+    /// footfalls.md "ODST").
+    pub raining: Option<bool>,
+    /// Whether the listener is underwater: the host's answer (the card's
+    /// "Listener underwater" preview override), or `None` to let the world
+    /// find it in the level's water ([`listener_underwater`]: Ares
+    /// `sound_manager.cpp:3246`, the listener position in a water volume;
+    /// dry where the plan has no water).
+    pub underwater: Option<bool>,
+}
+
+/// Whether the listener is underwater this step (Ares `sound_manager.cpp:
+/// 3246`: `listener->underwater = !splitscreen &&
+/// scenario_position_underwater(listener position)`): the host's explicit
+/// answer when it gives one, else whether `position` is inside one of the
+/// level's water volumes (`WaterVolumes::underwater`, the same point test
+/// the renderer's underwater pass uses), else dry. Only the titles of
+/// [`crate::sound::sound_classes::underwater_propagation_applies`] have a
+/// listener medium; the others are always dry here (Halo CE's water is its
+/// fog's environment pair, chosen by the environment selection).
+pub fn listener_underwater(game: GameId, explicit: Option<bool>, water: Option<&crate::physics::water_physics::WaterVolumes>, position: [f32; 3]) -> bool {
+    if !crate::sound::sound_classes::underwater_propagation_applies(game) {
+        return false;
+    }
+    match explicit {
+        Some(underwater) => underwater,
+        None => position.iter().all(|v| v.is_finite()) && water.is_some_and(|w| w.underwater(position).is_some()),
+    }
+}
+
+/// What a live request is for.
+#[derive(Debug, Clone)]
+enum RequestKind {
+    /// One of an owner loop's requests: the owner's index and the loop's
+    /// index in it.
+    Loop { owner: usize, slot: usize },
+    /// The environment's background loop.
+    Background,
+    /// A one-shot impulse at a fixed point, or following an owner's marker.
+    Impulse { owner: Option<usize>, marker: Option<String> },
+}
+
+/// What the world knows of a voice beyond its sound, for placing it: the
+/// pitch range its piece plays and whether it is a loop's detail.
+#[derive(Debug, Clone, Copy, Default)]
+struct VoiceHint {
+    pitch_range: Option<usize>,
+    detail: bool,
+    /// The request's own first-person bit ([`LiveRequest::first_person`]);
+    /// `None`: the owner's ([`SoundWorld::is_first_person`]).
+    first_person: Option<bool>,
+    /// A background voice's sound scale: Reach's ambience handle scale
+    /// ([`SoundWorld::background_scale`]); `None`: no scale input.
+    background_scale: Option<f32>,
+}
+
+/// Where a Halo 4 / H2AMP object impulse places its post, beyond its owner
+/// and marker ([`ObjectImpulse`]; `sound_combiners`, H4 `0x14020D230`,
+/// H2AMP `0x140208ED0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ImpulsePlacement {
+    /// Location bit 0 with the producer's point `(0, 0, 0)`: the post
+    /// stays at this world point, detached from its owner (H4
+    /// `0x14020D140` / H2AMP `0x140208DD0`, read by slot 0).
+    world_point: Option<[f32; 3]>,
+    /// Slot 0's addition to the point after it is placed (a biped's
+    /// `0.4 · (0, 0, 1)`: H4 `0x1402036D0`, H2AMP `0x1401FF2F0`;
+    /// `sound_combiners::impulse_raise`).
+    raise: [f32; 3],
+    /// The post's first-person bit (request flag `0x800`): H4
+    /// `0x140204BC0(object, 1)` / H2AMP `0x140200800` for a `snd!`, 0 for a
+    /// combiner's pick (`sound_combiners::impulse_first_person`); `None`:
+    /// the owner's ([`SoundWorld::is_first_person`]).
+    first_person: Option<bool>,
+}
+
+/// A one-shot that the game posts through the object impulse (H4
+/// `0x14020D230`, H2AMP `0x140208ED0`): its producer's inputs to the
+/// impulse's location and first-person bit ([`SoundWorld::object_impulse_placement`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ObjectImpulse {
+    /// A combiner's pick: posted with first-person 0 and located by entry
+    /// 0's sound (`entry_world_point`), not by the posted sound.
+    combiner: bool,
+    /// The producer passes marker `NONE` and the point `(0, 0, 0)` (the
+    /// sweetener producers: H4 `off_1421E5978`), so location bit 0 puts the
+    /// post at the world origin. Otherwise the point is the marker's
+    /// node-local one, which the preview does not have.
+    origin_point: bool,
+    /// For a combiner: entry 0's sound sets location bit 0
+    /// (`sound_combiners::CombinerEntries::first_ignores_node_transform`).
+    entry_world_point: bool,
+}
+
+/// A device sound's object impulse ([`SoundWorld::device_impulse`]): the
+/// device sound helper (H4 `0x140F2BE40`, H2AMP `0x140F2B350`) passes
+/// marker `NONE` and the point `(0, 0, 0)`, so location bit 0 puts the
+/// post at the world origin. `None` outside Halo 4 / H2AMP.
+fn device_object_impulse(game: GameId) -> Option<ObjectImpulse> {
+    crate::sound::sound_combiners::object_impulse_traced(game).then_some(ObjectImpulse { combiner: false, origin_point: true, entry_world_point: false })
+}
+
+#[derive(Debug, Clone)]
+struct LiveRequest {
+    kind: RequestKind,
+    role: RoleId,
+    sound: Arc<SoundDefinition>,
+    /// A detail's offset from its owner, world units.
+    offset: Option<[f32; 3]>,
+    /// Where it plays when it has no owner (an impulse left behind).
+    position: [f32; 3],
+    started: bool,
+    /// A loop's request (kept, never expired) rather than a one-shot.
+    persistent: bool,
+    /// It holds a logical channel in the title's admission
+    /// ([`sound_admission`]). A persistent loop without one is virtual: it
+    /// holds no session voice ([`Self::held`]) and asks again on every
+    /// update ("a loop stays virtual and asks again on its next refresh");
+    /// a displaced one gave its voice up ([`SoundWorld::displace`]).
+    channel: bool,
+    /// The effect run that started it (a one-shot an effect cancellation
+    /// drops while it waits: effect-cadence.md, "One-shot starts and
+    /// cancellation").
+    effect: Option<EffectKey>,
+    /// A persistent loop refused a voice by its class's per-tag limit: it
+    /// keeps its logical state and is silent until it is admitted again
+    /// (reach-competition.md).
+    culled: bool,
+    /// Which run of its role a one-shot is (an animation cue's clip
+    /// generation and lap, an effect event's run and cycle;
+    /// [`OccurrenceId`]).
+    occurrence: Option<OccurrenceId>,
+    /// The pitch range its first piece plays (Reach's distance chain has a
+    /// pitch-range level, `reach_distance_parameters`); `None` unknown.
+    pitch_range: Option<usize>,
+    /// The session reported it waiting on this recording
+    /// (`PlaybackFeedback::Pending`): it gave its channel back and is a
+    /// candidate again only once the recording is ready (readiness before
+    /// admission, [`SoundWorld::media_ready`]).
+    awaiting: Option<MediaId>,
+    /// A persistent loop that has never held a channel: its start is held
+    /// here instead of sent, so the session never gives a silent voice a
+    /// physical source (a gain-0 `Start` would hold one: Halo 2's 384
+    /// sources, Halo 3's per-encoding pools). It is sent on re-admission
+    /// ([`SoundWorld::readmit`]); what the controller asks of the request
+    /// meanwhile is folded in ([`SoundWorld::route`]).
+    held: Option<Box<HeldLoopStart>>,
+    /// A loop voice the world stopped (admission took its channel, Reach's
+    /// per-tag cull) that is not a track's main voice: its `Cancel` is
+    /// sent and it waits only for its `Ended` to reach its controller. It
+    /// is never readmitted or ranked again.
+    retired: bool,
+    /// Halo 2 / Halo 3: no listener is within the running voice's range,
+    /// so it fades out (the per-sound update's inaudible fade,
+    /// [`SoundWorld::update_inaudible_fades`]); the world milliseconds at
+    /// which the fade reaches the −64 dB floor and the voice stops. `None`
+    /// while audible.
+    inaudible_until_ms: Option<f64>,
+    /// The sound's source gain, dB: the `sound +32` the channel walk adds
+    /// to the inaudible fade (`halo2_tag_test` `0x4342C0`;
+    /// [`crate::sound::sound_range_halo2::inaudible_floor_offset_ms`]).
+    /// Sound creation copies the request's source into the sound from
+    /// `+24` (`0x42FBA0`), so `+32` is the source's gain (`s_sound_source
+    /// +8`; Ares `sound->source.gain_db`), the producer's: not the random
+    /// gain draw, the definition's additional gain or a track's gain
+    /// (those sum into `+156`), nor the permutation's. A one-shot's is the
+    /// producer's extra gain ([`ImpulseRequest::gain_db`]; `0x457C20`
+    /// writes 0). A loop's track and detail sounds copy the loop's source
+    /// (`0x4F2010`, `0x4F1440`), whose gain `0x44FBC0` sets to 0 for an
+    /// object's record (record type 1–3); a type-0 (unattached) record's
+    /// is its `+24`, which `0x44F8D0` creates at 0. So 0 for a loop's
+    /// sounds, plus a detail's gain on Halo 3 / ODST
+    /// ([`loop_sound_source_gain_db`]).
+    source_gain_db: f32,
+    /// Halo 3 / ODST: a loop's track impulse (an overlap voice: a
+    /// transition, or `in` / `out` under the track's fade flags, created as
+    /// `_sound_impulse` with the loop track tracker;
+    /// [`crate::sound::sound_loops_halo3::LoopVoiceKind::TrackImpulse`]).
+    track_impulse: bool,
+    /// Halo 3 / ODST: where a track impulse whose tracker gave up stays
+    /// (Ares `sound_track_and_update` sets `_sound_stop_tracking_bit`, so
+    /// `refresh_sound` never calls the tracker again and the sound keeps
+    /// the source the tracker last copied from the loop,
+    /// `sound_manager.cpp:1730–1739, 3339`; ODST `0x140335D70`, sound `+4 |=
+    /// 0x20`): the loop's point at that update. `None` while tracked.
+    untracked_position: Option<[f32; 3]>,
+    /// Halo 4 / H2AMP: the request's own first-person bit, read by
+    /// placement in place of the owner's ([`ImpulsePlacement::first_person`]:
+    /// a combiner's pick is never first-person; an object impulse's bit is
+    /// the game's playerness query). `None`: the owner's.
+    first_person: Option<bool>,
+    /// Halo 4 / H2AMP: what slot 0 adds to the request's point after it is
+    /// placed ([`ImpulsePlacement::raise`]); zero for everything else.
+    impulse_raise: [f32; 3],
+    /// Halo CE: an object's one-shot whose travel to the listener was
+    /// delayed (more than 250 ms: `sound_start` `0x883D20` sets the sound's
+    /// delayed bit, `+4 |= 1`). The sound update (`0x8829A0`) never calls
+    /// the tracker of a sound with that bit, and nothing clears it, so the
+    /// sound never learns of its object's deletion
+    /// ([`SoundWorld::one_shot_stops_with_its_object`]).
+    ce_travel_delayed: bool,
+}
+
+impl LiveRequest {
+    fn new(kind: RequestKind, role: RoleId, sound: Arc<SoundDefinition>, offset: Option<[f32; 3]>, position: [f32; 3], persistent: bool) -> Self {
+        LiveRequest {
+            kind,
+            role,
+            sound,
+            offset,
+            position,
+            started: false,
+            persistent,
+            channel: true,
+            effect: None,
+            culled: false,
+            occurrence: None,
+            pitch_range: None,
+            awaiting: None,
+            held: None,
+            retired: false,
+            inaudible_until_ms: None,
+            source_gain_db: 0.0,
+            track_impulse: false,
+            untracked_position: None,
+            first_person: None,
+            impulse_raise: [0.0; 3],
+            ce_travel_delayed: false,
+        }
+    }
+}
+
+/// The source gain (`sound->source.gain_db`, dB) of a sound a loop
+/// creates: what the inaudible fade's stop test adds to the fade
+/// ([`SoundWorld::update_inaudible_fades`]). `detail`: the sound is one of
+/// the loop's details; `emitted_gain_db`: the gain its
+/// [`LoopEmit::Start`] carries, which for a detail is the detail's `gain`
+/// (`LoopingSoundController::update_details`; Halo 3 and ODST have no
+/// edition mute or layers to change it).
+///
+/// - **The loop's source gain is 0 dB** for every loop the preview runs.
+///   Halo 2: `0x44FBC0` gives a record of type 1–3 (object, impact,
+///   effect) `0.0` (`dword_BA6C10`) and a type-0 (unattached) record its
+///   `+24`, which its only creator `0x44F8D0` sets to `0.0` (no object:
+///   type 0, `+24 = 0`, cluster `+28 = −1`, background palette `+30 =
+///   −1`); that creator's unattached callers (`0x457D20` ← the script
+///   start `0x455BF0`, the main-menu music `0x7273A9`, the interface
+///   sounds `0x7303EB`) write nothing else there. Halo 3: Ares
+///   `game_looping_sound_get_source` (`game_sound.cpp`, `0x18030E670`)
+///   takes `get_additional_gain_db`: `k_maximum_sound_gain_db` (0 dB)
+///   unless unattached, an unattached loop's `additional_gain_db`, unity at
+///   creation (`game_sound.cpp:1153`) and moved only by the background
+///   tracker (`game_sound.cpp:2611–2621`), whose loops are the
+///   environment's ([`RequestKind::Background`], not faded here). ODST
+///   the same (`atlas_tag_test`): `game_looping_sound_get_source`
+///   `0x1404B2350` (called by the refresh `0x1404BBE70`) writes the
+///   source's `+8` gain from the record's `+20` when the record's type
+///   (`+3`) is 0 (unattached), else `dword_140FE66B0` (`0.0`); the
+///   unattached start `0x1404BBBF0` (no object) sets type 0 and `+20 =
+///   0.0`; only the background tracker `0x1404B5200` moves it (`−64`,
+///   `dword_140FE66B4`, on a loop it starts at `0x1404B5EBF`, then
+///   `expf` → interpolate → `0x14055DAB0` back into `+20` at
+///   `0x1404B5F1F` / `0x1404B623B`).
+/// - **Track sounds copy the loop's source** (Halo 2 `0x4F2010`; Ares
+///   `looping_sound_manager.cpp:1836`): 0 dB.
+/// - **Details**: Halo 2 copies the loop's source unchanged (`0x4F1440`
+///   copies the source block at `+12`, no gain added): 0 dB. Halo 3 adds
+///   the detail's gain (Ares `detail_sound_build_impulse_definition`,
+///   `looping_sound_manager.cpp:2222`, `0x18037E380`); ODST the same
+///   (`atlas_tag_test` `0x1405700A0`: source `+8` (`a3 + 20`) += detail
+///   `+28`).
+/// - Reach and the others have no inaudible fade
+///   ([`inaudible_fade_applies`]): 0.
+fn loop_sound_source_gain_db(game: GameId, detail: bool, emitted_gain_db: f32) -> f32 {
+    match game {
+        GameId::Halo3 | GameId::Halo3Odst if detail && emitted_gain_db.is_finite() => emitted_gain_db,
+        _ => 0.0,
+    }
+}
+
+/// A virtual loop's start, not yet sent ([`LiveRequest::held`]).
+#[derive(Debug, Clone)]
+struct HeldLoopStart {
+    voice: VoiceParams,
+    generation: QueueGeneration,
+    pieces: Vec<Piece>,
+    /// The last control gain the controller asked for, applied right after
+    /// the start.
+    gain_db: Option<f32>,
+}
+
+/// A one-shot held before admission because its recording is not ready
+/// (readiness before admission: reach-channels.md "Reach chooses among
+/// channels of the requested encoding only, after media becomes ready";
+/// reach-impulses.md #1 "readiness, then owner and tag limits, then the
+/// global pool"; #6 "a pending request does not occupy a match slot";
+/// h3-channels.md "a missing or pending recording must not evict a ready
+/// incumbent"). It takes no channel and evicts nothing; when the recording
+/// is ready it asks admission at that moment and starts, or is refused.
+#[derive(Debug, Clone)]
+struct HeldStart {
+    request: RequestId,
+    role: RoleId,
+    /// The owner, for admission's per-object counts.
+    owner: Option<usize>,
+    /// When it was due (its travel delay included).
+    at: TickTime,
+    voice: VoiceParams,
+    piece: crate::sound::sound_commands::Piece,
+    live: LiveRequest,
+    /// ODST: its recording is ready but admission found no channel; it
+    /// stays eligible and asks again each update
+    /// ([`sound_admission::exhaustion_keeps_eligible`]).
+    channel_wait: bool,
+}
+
+/// Where an owner's animation cues stand: the clip they come from, its
+/// generation and the lap within it (animation-sync.md "Terminal and loop
+/// behavior": a loop finishes its outgoing interval and begins a new
+/// generation at the loop frame; host-owners.md #9: a replaced clip's
+/// delayed occurrences are rejected).
+#[derive(Debug, Clone, Default)]
+struct CueTrack {
+    /// The supplying graph (lowercase) and clip of the last cue.
+    clip: Option<(String, u16)>,
+    /// Bumped when the clip is replaced or the timeline seeks.
+    generation: u32,
+    /// The pass through the clip within the generation.
+    lap: u32,
+    /// The last crossed `(frame, row)` of this lap: a crossing at or before
+    /// it (after it, playing backward) is the next lap's.
+    last: Option<(u16, u16)>,
+}
+
+impl CueTrack {
+    /// The occurrence of a crossing of row `index` at `frame` of `clip`,
+    /// advancing the track: a new clip starts a new generation at lap 0
+    /// (`replaced` is then true when a previous clip was playing), a
+    /// crossing that does not move past the last one starts the next lap.
+    fn cross(&mut self, clip: (String, u16), frame: u16, index: u16, reverse: bool) -> (u32, u32, bool) {
+        let mut replaced = false;
+        if self.clip.as_ref() != Some(&clip) {
+            if self.clip.is_some() {
+                self.generation = self.generation.wrapping_add(1);
+                replaced = true;
+            }
+            self.clip = Some(clip);
+            self.lap = 0;
+            self.last = None;
+        } else if let Some(last) = self.last {
+            let at = (frame, index);
+            let wrapped = if reverse { at >= last } else { at <= last };
+            if wrapped {
+                self.lap = self.lap.wrapping_add(1);
+            }
+        }
+        self.last = Some((frame, index));
+        (self.generation, self.lap, replaced)
+    }
+
+    /// The timeline jumped: a new generation (nothing of the old one
+    /// carries over).
+    fn seek(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.lap = 0;
+        self.last = None;
+    }
+
+    /// The clip wrapped to its loop frame (a host's explicit wrap edge).
+    fn wrap(&mut self, clip: (String, u16)) {
+        if self.clip.as_ref() == Some(&clip) {
+            self.lap = self.lap.wrapping_add(1);
+            self.last = None;
+        } else {
+            if self.clip.is_some() {
+                self.generation = self.generation.wrapping_add(1);
+            }
+            self.clip = Some(clip);
+            self.lap = 0;
+            self.last = None;
+        }
+    }
+}
+
+/// A Wwise start post that failed with `delay start if sound bank not
+/// loaded` set, waiting to retry (wwise.md "Dispatch" 2–3; see
+/// [`DELAYED_POST_UPDATES`]). A loop's entry is not its loop's start: the
+/// loop retries on its own ([`WwiseLoop::retry`]).
+#[derive(Debug, Clone)]
+struct DelayedPost {
+    /// The post to retry (its `event` is the attempted event).
+    post: WwisePost,
+    /// The sound's fallback event, posted when the countdown expires.
+    fallback: Option<String>,
+    /// Updates left.
+    countdown: i32,
+    /// A retry in flight: the entry waits for its outcome.
+    pending: Option<RequestId>,
+}
+
+/// A Halo 2 `combine all 3d playback` loop instance's part in the loop
+/// its instances share ([`SoundWorld::combines`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Combined {
+    /// Not combined: the loop is the instance's own.
+    #[default]
+    No,
+    /// Runs the shared loop: its controller and voices are every
+    /// instance's.
+    Host,
+    /// Refreshes the shared loop: it adds its speaker gains to the host's
+    /// voice and runs nothing of its own.
+    Member,
+}
+
+/// What the record walk found for one attachment this update, for its
+/// activity rule ([`SoundWorld::refresh_attachment_activity`]).
+#[derive(Debug, Clone, Copy)]
+struct ActivityWalk {
+    /// The walk skipped the whole owner (Halo 3 / ODST: the host's
+    /// `skipped`).
+    missed: bool,
+    /// The walk refreshes the attachment ([`SoundWorld::attachment_refreshes`]).
+    in_range: bool,
+    /// Halo 2: the record's walk on its state byte.
+    h2_walk: Option<sound_combined_halo2::H2Walk>,
+}
+
+/// One live loop on an owner.
+#[derive(Debug, Clone)]
+struct OwnerLoop {
+    /// The attachment's ordinal (or an effect slot's).
+    ordinal: u32,
+    producer: ProducerKind,
+    looping: Arc<LoopingSoundDefinition>,
+    controller: LoopingSoundController,
+    marker: Option<String>,
+    primary_scale: Option<String>,
+    secondary_scale: Option<String>,
+    /// The attachment's authored rest results of its scale functions, used
+    /// while the host supplies no value (see [`SoundWorld::loop_inputs`]).
+    primary_rest: Option<f32>,
+    secondary_rest: Option<f32>,
+    /// The attachment's `turn off with` function: an enabling condition
+    /// (producer-state.md: `driver_seat_occupied`).
+    turn_off_with: Option<String>,
+    /// An effect loop's run and slot, to stop it when that run ends.
+    effect: Option<EffectSlot>,
+    /// The scale an effect loop slot plays at: an event-bound slot takes
+    /// its run's A scale, an unbound one 1 (effect-producers.md #8: "Bound
+    /// rows used effect scale A (0.375 here); unbound rows used 1"). `None`
+    /// for an attachment loop (its scale function decides).
+    fixed_scale: Option<f32>,
+    stopping: bool,
+    /// Held back before its start by a gate that is not open yet (an
+    /// unsupplied scale function, a Halo CE marker that does not resolve);
+    /// re-tested every update. Nothing of it plays while it waits.
+    waiting: Option<SilenceReason>,
+    /// Its part in a shared `combine all 3d playback` loop, decided when
+    /// it starts ([`SoundWorld::join_combined`]).
+    combined: Combined,
+}
+
+/// One live Wwise loop on an owner (Halo 4 / H2AMP). The classic
+/// controller does not run: the loop's first track names Wwise events
+/// (native.md §2, H4 `0x140212350` / H2AMP `0x14020E020`): the start posts
+/// the track's `in` sound's event (reference +24), else its `loop`'s (+40);
+/// the stop posts its `out`'s (+56) on the same emitter. The Wwise runtime
+/// decides what the events do (`wwise-execution.md`).
+#[derive(Debug, Clone)]
+struct WwiseLoop {
+    ordinal: u32,
+    producer: ProducerKind,
+    looping: Arc<LoopingSoundDefinition>,
+    marker: Option<String>,
+    /// An effect loop's run and slot, to stop it when that run ends.
+    effect: Option<EffectSlot>,
+    /// The start event's post, while it lives.
+    playing: Option<RequestId>,
+    /// The stop event's post, while it lives.
+    stopping_post: Option<RequestId>,
+    stopping: bool,
+    /// The loop parameters last sent to the emitter: `looping_scale`,
+    /// `looping_sound_speed`, `looping_alternate` (wwise.md "Loop
+    /// updates"); `None` before the first update.
+    sent: Option<WwiseLoopParameters>,
+    /// Held by its activity gate (an attachment whose scale or `turn off
+    /// with` function is inactive: an empty vehicle): nothing is posted
+    /// until it opens (producer-state.md "H4 and H2AMP": empty → no event,
+    /// occupied → `in`, empty again → `out`).
+    waiting: bool,
+    /// Its start post failed or ended while the loop was still wanted: the
+    /// game updates left before it posts the start again (H4 360
+    /// `update_potentially_audible_looping_sound` `0x82F88998`, H4
+    /// `0x140212350`, H2AMP `0x14020E020`; [`SoundWorld::wwise_post_ended`]).
+    /// A failed post (the native post returned 0: state 6) posts again
+    /// `2 +` [`loop_retry_wait`] updates later: the next update deletes the
+    /// game object (state 6 → 2), the wait is counted down (unless the
+    /// definition is `don't delay retries!`), then the record makes a new
+    /// game object and posts. A start that posted and then went inactive
+    /// posts again three updates after it ended: the update that finds it
+    /// inactive (state 4 → 5), the next (5 → 2), then the post. The preview
+    /// learns of a failure from the session's report, not at the post, so
+    /// it counts from the report. `None` otherwise.
+    retry: Option<u32>,
+    /// Its failed start posts since the last one that posted (record `+46`,
+    /// MCC `+0x36`): [`loop_retry_wait`]'s exponent. A post that posts zeroes
+    /// it; here, a start that ends other than by failing.
+    failures: i16,
+    /// Whether the game object its start posted on was registered as a
+    /// player (H4 `0x140212350`: record flag `0x4000` from `0x140349B10`
+    /// at each start; H2AMP `0x14020E020` the same): the playerness-change
+    /// release tests it (`sound_wwise_emitters` module doc).
+    player_object: bool,
+    /// Updates a loop held by the playerness-change release waits before
+    /// its gate may post the start again (H4 `0x140212350`: the `out`
+    /// update goes to state 5; the next update's case 5 goes back to state
+    /// 2 and releases the game object; the update after allocates the new
+    /// one and posts the start: two updates after the `out`). 0 otherwise.
+    restart_wait: u8,
+}
+
+/// The game parameters a Wwise loop's update sends its emitter (H4
+/// `0x140212350`, H2AMP `0x14020E020`; the alternate's 1/0 branches at H4
+/// `0x140207D40` / H2AMP `0x140203980`). The scale goes to every loop (1
+/// without a scale input; `None` only for an attachment's named function
+/// the host has not supplied and that has no rest value: a preview policy
+/// with no game counterpart, since the game's object always evaluates its
+/// functions);
+/// the alternate only when the attachment names its secondary scale
+/// function; the speed (the owner's velocity magnitude) only under
+/// `Implicit speed RPTC` (`sound_wwise_emitters` module doc).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WwiseLoopParameters {
+    scale: Option<f32>,
+    /// `None` unless the definition is `Implicit speed RPTC` and the loop is
+    /// an attachment's (H4 `0x140212350` case 4).
+    speed: Option<f32>,
+    alternate: Option<bool>,
+}
+
+/// What the world remembers of a Wwise post it made.
+#[derive(Debug, Clone)]
+struct WwisePost {
+    owner: usize,
+    marker: Option<String>,
+    role: RoleId,
+    sound: Arc<SoundDefinition>,
+    /// The sound's `fallback event`, posted once if the session reports the
+    /// event unknown.
+    fallback: Option<String>,
+    persistent: bool,
+    /// The Wwise loop slot this post starts (`in`) or stops (`out`).
+    wwise_loop: Option<usize>,
+    /// The event posted (a delayed retry posts it again).
+    event: String,
+    /// A retry of a delayed post ([`DelayedPost`]): its failure leaves the
+    /// entry counting down rather than queueing it again.
+    delayed: bool,
+    /// The external source the post binds (an `is external source` sound);
+    /// a retry of the same post binds the same variant.
+    external: Option<ExternalSourceBinding>,
+    /// A loop's stop (`out`) post: the stop helper (H4 `0x1402050D0`,
+    /// H2AMP `0x140200D10`) tries the stored fallback at once when the post
+    /// fails and never queues a delayed start (wwise.md "Dispatch" 4).
+    stop: bool,
+    /// An object impulse's placement (Halo 4 / H2AMP; default for every
+    /// other post): kept by a delayed retry.
+    placement: ImpulsePlacement,
+}
+
+#[derive(Debug, Clone)]
+struct WorldOwner {
+    id: OwnerId,
+    planned: PlannedOwner,
+    transform: [f32; 12],
+    markers: HashMap<String, [f32; 12]>,
+    functions: HashMap<String, f32>,
+    velocity: [f32; 3],
+    previous_position: Option<[f32; 3]>,
+    /// Slots stay put while any of a loop's requests is live; a finished
+    /// loop frees its slot (`None`) for reuse.
+    loops: Vec<Option<OwnerLoop>>,
+    /// Halo 4 / H2AMP loops (the classic `loops` stay empty for them);
+    /// a finished loop frees its slot.
+    wwise_loops: Vec<Option<WwiseLoop>>,
+    /// Per sound path: the impulse selector's history.
+    histories: HashMap<String, PermutationHistory>,
+    random: SoundRandom,
+    present: bool,
+    /// Diagnostics already recorded for this owner (each once).
+    noted: HashSet<String>,
+    /// The last requested device power, clamped to `0..=1` (`None`: none
+    /// requested yet, taken as zero).
+    device_power: Option<f32>,
+    /// The device's position at its last motion edge, clamped to `0..=1`
+    /// (`None`: no motion edge yet): the A input of its power and delay
+    /// edges' effects (device-edges.md "H4 and H2AMP": effects get the
+    /// **current** position and the power).
+    device_position: Option<f32>,
+    /// Its animation cues' clip, generation and lap.
+    cues: CueTrack,
+    /// How many times each effect run's event part fired (the lap of its
+    /// [`OccurrenceId`]), by `(instance, event, part)`.
+    effect_laps: HashMap<(u32, u16, u16), u32>,
+    /// Reach: its attachment loops expired on a missed refresh
+    /// ([`SoundStep::skipped`]); the next refresh recreates them.
+    lapsed: bool,
+    /// Reach and Halo 2: the attachments (by ordinal) the emitter walk
+    /// does not refresh ([`SoundWorld::attachment_refreshes`]), each with
+    /// whether its loop was running when it went out of range (it re-enters
+    /// with the re-entry fade) or never started (it starts normally).
+    /// Halo 2 decides the return by the record's state byte instead
+    /// (`h2_records`). Halo CE (no range stop): the attachments the record
+    /// walk skipped on the last update
+    /// ([`SoundWorld::ce_refresh_attachment_activity`]).
+    out_of_range: HashMap<u32, bool>,
+    /// Halo CE, Halo 2, Reach, Halo 3 and ODST: the attachments (by
+    /// ordinal) whose running loop took the stop refresh because its record
+    /// went inactive while refreshed ([`SoundWorld::refresh_attachment_activity`];
+    /// Halo CE [`SoundWorld::ce_refresh_attachment_activity`], which also
+    /// marks a running loop deleted because the walk skipped its record);
+    /// the loop is created again, as a start, when the record is active
+    /// and refreshed again.
+    activity_stopped: HashSet<u32>,
+    /// Halo 2: the record walk's verdict on each held effect record (by
+    /// loop slot) at the last game update, read by its range gate between
+    /// updates (`sound_combined_halo2::H2EffectVerdict`).
+    h2_effect_verdicts: HashMap<usize, sound_combined_halo2::H2EffectVerdict>,
+    /// Halo 2: the record walk's state of each looping-sound record of the
+    /// owner (`+2` and the refreshed flag, `sound_range_halo2` §4), by
+    /// which a returning record refreshes as a start or a continue
+    /// (`sound_combined_halo2::H2Records`).
+    h2_records: sound_combined_halo2::H2Records,
+    /// Where a named marker that misses is placed: node zero for Halo 2,
+    /// Halo 3 and ODST when the host posed it ([`OwnerPose::node_zero`]),
+    /// else `None` (the owner's transform).
+    miss_frame: Option<[f32; 12]>,
+    /// The host's speed for the owner ([`OwnerPose::speed`]), as last posed.
+    host_speed: Option<f32>,
+    /// Halo 4 / H2AMP, a weapon owner: the unit owner holding it readied
+    /// in its hands, as the host named it ([`SoundWorld::set_weapon_holder`]);
+    /// `None`: no unit holds it (it lies in the world, or is a model
+    /// variant child, which no unit readies).
+    holder: Option<OwnerRef>,
+    /// Halo 4 / H2AMP, after the owner's removal: the effect runs (by
+    /// instance) whose loops play on detached until the host reports the
+    /// run's end (H4 `0x140E411F0` → `0x140370D10` detaches an attached
+    /// effect; `sound_wwise_emitters` module doc, "An effect outliving its
+    /// owner"). Halo 3 / ODST / Reach the same for one update: a classic
+    /// effect loop plays on until the run's `EffectEnded` from its last
+    /// update ([`SoundWorld::remove_owner`]).
+    detached_effects: HashSet<u32>,
+    /// The effect runs (by instance) whose start or onsets reached this
+    /// owner and that have not ended: at the owner's removal, under a
+    /// title whose rule runs them on (`OwnerRemoval::of` is not
+    /// `Cancel`), they join [`Self::detached_effects`] so the onsets of
+    /// their last update and their end find this owner
+    /// ([`SoundWorld::handle_event`]).
+    effect_runs: HashSet<u32>,
+}
+
+impl WorldOwner {
+    /// Put a loop in the first free slot; its index.
+    fn add_loop(&mut self, l: OwnerLoop) -> usize {
+        match self.loops.iter().position(Option::is_none) {
+            Some(i) => {
+                self.loops[i] = Some(l);
+                i
+            }
+            None => {
+                self.loops.push(Some(l));
+                self.loops.len() - 1
+            }
+        }
+    }
+}
+
+/// The listener's environment state: the last selection, the ambience
+/// controller and its targets, the reverb slots and their targets
+/// (`sound_environment_state`), and what plays each ambience handle.
+#[derive(Debug, Clone, Default)]
+struct EnvironmentState {
+    selection: EnvironmentSelection,
+    /// ODST: the listener's acoustics index, the sound manager's `+556`
+    /// (the nearest acoustics palette row's `reverb` `type`: `outside` 0,
+    /// `inside` 1; `None`: NONE), which ODST's class gate reads
+    /// ([`crate::sound::sound_loops_halo3::odst_listener_acoustics`]).
+    listener_acoustics: Option<u8>,
+    ambience: crate::sound::sound_environment_state::AmbienceController,
+    /// The ambience targets and inside layer, held while the listener is
+    /// unresolved (and, Halo 2, outside every cluster: `0x4537a0` skips the
+    /// manager, h2-groups.md) so the slews continue toward them.
+    ambience_targets: Vec<crate::sound::sound_environment_state::AmbienceTarget>,
+    inside: Option<String>,
+    rooms: crate::sound::sound_environment_state::RoomSlots,
+    /// The room targets, held while the listener is unresolved (and,
+    /// Halo 2, outside every cluster, when the slots hold too).
+    room_targets: Vec<crate::sound::sound_environment_state::RoomTarget>,
+    /// Per ambience handle: what plays it.
+    backgrounds: Vec<(u32, BackgroundVoice)>,
+    /// The primary room's identity while any reverb slot is audible or
+    /// targeted: voices send to the rooms (`place`).
+    room: Option<String>,
+    /// Halo 4 / H2AMP: the player wet scalar last published
+    /// (`SoundWorld::publish_player_sends`).
+    player_wet_scalar: Option<f32>,
+    /// Halo 4 / H2AMP: the emitters marked `radio combo voice` (published
+    /// once each; the game sets the emitter flag and no clear was found).
+    radio_combo: HashSet<OwnerId>,
+    /// The listener's palette history: the background palette row it was
+    /// last in (`None`: none), kept apart from what plays, so two rows that
+    /// share a loop still make their entry and exit cues
+    /// (environment-producers.md "Listener history").
+    palette: Option<(u16, crate::sound::sound_environment_definitions::BackgroundSound)>,
+    /// Per ambience handle: the loop it plays and whether it is the inside
+    /// layer (to replace it when a definition under it changes).
+    background_paths: HashMap<u32, (String, bool)>,
+    /// Diagnostics already recorded for the environment (each once).
+    noted: HashSet<String>,
+    /// The environment one-shots' random stream and selector histories.
+    random: Option<SoundRandom>,
+    histories: HashMap<String, PermutationHistory>,
+    /// Reach: the listener's two transmission filter pairs (obstruction and
+    /// occlusion: cutoff and gain), slewed toward the environment's forced
+    /// filter (reach-reverb-device.md #5; `reach_filter_targets`,
+    /// `FilterSlew`). `None` before the first Reach update.
+    filters: Option<crate::sound::sound_environment_state::FilterSlew>,
+    /// Halo 2: each playing background handle's looping-sound records'
+    /// indices in the record pool (`0x451D10`; the peer keyed `id |
+    /// H2_PEER_RANGE_KEY`), counted by every allocation
+    /// (`sound_combined_halo2`, `SoundWorld::h2_free_record_index`).
+    h2_background_pool: HashMap<u32, u32>,
+}
+
+/// What plays one ambience handle.
+#[derive(Debug, Clone)]
+enum BackgroundVoice {
+    /// A classic loop (Halo CE through Reach).
+    Classic(LoopingSoundController),
+    /// A Halo 4 / H2AMP loop: the post of its first track's `in` (else
+    /// `loop`) sound's event on the environment's emitter (native.md §2, as
+    /// `start_wwise_loop`), and the sound's fallback event, posted once if
+    /// the first is unknown. Never handed to the classic controller, which
+    /// refuses Wwise loops.
+    Wwise { playing: Option<RequestId>, sound: Arc<SoundDefinition>, fallback: Option<String>, role: RoleId, fade_out_ms: f32 },
+    /// Nothing could start (a missing tag, no event); recorded once.
+    Silent,
+}
+
+/// A background loop controller's emits for ambience handle `id`: each
+/// start is followed by the handle's current gain at once (the session
+/// applies the `SetGain` right after the `Start`, at the same frame), so a
+/// piece or detail started mid-fade joins at the handle's level.
+fn background_emits(world: &mut SoundWorld, id: u32, emits: Vec<LoopEmit>, batch: &mut SoundBatch) {
+    let gain_db = crate::sound::sound_environment_state::gain_to_db(world.environment.ambience.gain_of(id).unwrap_or(1.0));
+    let env = world.environment_owner;
+    let groups = match world.environment.backgrounds.iter().find(|(h, _)| *h == id) {
+        Some((_, BackgroundVoice::Classic(controller))) => start_sync_groups(controller, &emits),
+        _ => Vec::new(),
+    };
+    world.sync_pending.extend(groups);
+    for emit in emits {
+        let started = match &emit {
+            LoopEmit::Start { request, .. } => Some(*request),
+            _ => None,
+        };
+        world.apply_emit(emit, RequestKind::Background, env, ProducerKind::Background, id, None, batch);
+        if let Some(request) = started
+            && gain_db != 0.0
+        {
+            world.route(SoundOp::SetGain { request, gain_db, ramp_ms: 0.0, curve: None }, batch);
+        }
+    }
+    world.sync_pending.clear();
+}
+
+/// The sync group of each track start among `emits`, as the controller
+/// that emitted them records it (`LoopingSoundController::sync_group`, the
+/// one source of `VoiceParams::sync_group`): only the tracks a
+/// `synchronize tracks` loop started together share a group; a track that
+/// rejoins later starts alone (sync-pcm.md "What the controller
+/// synchronizes", reach-timing.md).
+fn start_sync_groups(controller: &LoopingSoundController, emits: &[LoopEmit]) -> Vec<(RequestId, u32)> {
+    emits
+        .iter()
+        .filter_map(|emit| match emit {
+            LoopEmit::Start { request, .. } => controller.sync_group(*request).map(|group| (*request, group)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Start ambience handle `id` playing `path` (gain already set in
+/// the controller).
+fn start_background(world: &mut SoundWorld, id: u32, path: &str, inside: bool, batch: &mut SoundBatch) {
+    world.environment.background_paths.insert(id, (path.to_owned(), inside));
+    let role = world.role(world.environment_owner, ProducerKind::Background, id, 0);
+    let what = if inside { "inside sound" } else { "background sound" };
+    let Some(looping) = world.looping_for(path) else {
+        // Once per plan (a reconcile with new definitions starts over):
+        // the environment's notes, as its one-shots' (audit g0:574).
+        if world.environment.noted.insert(format!("background missing:{}", path.to_ascii_lowercase())) {
+            world.record(Some(role), None, SilenceReason::MissingTag, format!("{what}: sound_looping {path}"));
+        }
+        world.environment.backgrounds.push((id, BackgroundVoice::Silent));
+        return;
+    };
+    if !looping.wwise {
+        // Halo 2: its records take their indices in the record pool
+        // (`0x451D10` → `datum_new`, then `0x455790`; sound_combined_halo2).
+        world.h2_allocate_background_record_slots(id, &looping);
+        let seed = SoundRandom::seeded(&[u64::from(world.id.slot), 0xbac6, u64::from(id), world.now.tick.0]).0;
+        let mut controller = LoopingSoundController::new(looping, seed);
+        let mut emits = Vec::new();
+        // Reach: the handle's scale is the loop's scale.
+        let scale = world.background_scale(id).unwrap_or(1.0);
+        {
+            let plan = Arc::clone(&world.plan);
+            let mut ctx = LoopContext {
+                game: plan.game,
+                now: world.now,
+                tick_rate: world.tick_rate,
+                scale,
+                alternate: false,
+                sounds: &*plan,
+                requests: &mut world.requests,
+                settings: &world.settings,
+                shared_histories: SharedHistories::lend(plan.game, &mut world.shared),
+                shared_random: world_random_for(plan.game, &mut world.world_random),
+                promotions: Some(&mut world.promotions),
+                track_sound_gate: None,
+            };
+            controller.start(&mut ctx, &mut emits);
+        }
+        world.environment.backgrounds.push((id, BackgroundVoice::Classic(controller)));
+        background_emits(world, id, emits, batch);
+        return;
+    }
+    // Halo 4 / H2AMP: post the first track's `in`, else its `loop`.
+    let Some(sound_path) = looping.tracks.first().and_then(|t| t.r#in.clone().or_else(|| t.r#loop.clone())) else {
+        world.record(Some(role), None, SilenceReason::NoTrigger, format!("{what} {}: track 0 has no `in` or `loop` event (native.md §2)", looping.path));
+        world.environment.backgrounds.push((id, BackgroundVoice::Silent));
+        return;
+    };
+    let Some(sound) = world.sound_for(&sound_path) else {
+        world.record(Some(role), None, SilenceReason::MissingTag, format!("{what}: sound {sound_path}"));
+        world.environment.backgrounds.push((id, BackgroundVoice::Silent));
+        return;
+    };
+    let events = &sound.events;
+    let (event, fallback) = match events.event.clone() {
+        Some(event) => {
+            let fallback = events.fallback_event.clone().filter(|f| !f.eq_ignore_ascii_case(&event));
+            (Some(event), fallback)
+        }
+        None => (events.fallback_event.clone(), None),
+    };
+    let Some(event) = event else {
+        world.record(Some(role), None, SilenceReason::UnknownEvent, format!("{what} {}: names no Wwise event", sound.path));
+        world.environment.backgrounds.push((id, BackgroundVoice::Silent));
+        return;
+    };
+    let request = post_background(world, &sound, event, role, true, batch);
+    let gain_db = crate::sound::sound_environment_state::gain_to_db(world.environment.ambience.gain_of(id).unwrap_or(1.0));
+    if gain_db != 0.0 {
+        batch.push(SoundOp::SetGain { request, gain_db, ramp_ms: 0.0, curve: None });
+    }
+    let fade_out_ms = looping.tracks.first().map_or(0.0, |t| t.fade_out_s.max(0.0) * 1000.0);
+    world.environment.backgrounds.push((id, BackgroundVoice::Wwise { playing: Some(request), sound, fallback, role, fade_out_ms }));
+}
+
+/// Stop ambience handle `id`: a background at zero gain is cut (its
+/// voices are silent; H2 releases at zero, Reach marks the stop on
+/// the last fade tick); the inside layer and Halo CE's background
+/// (`normal`) stop as the loop's own stop does (its `out`, a Wwise
+/// post's track fade).
+fn stop_background(world: &mut SoundWorld, id: u32, normal: bool, batch: &mut SoundBatch) {
+    world.environment.background_paths.remove(&id);
+    // Halo 2: its records leave the pool (sound_combined_halo2).
+    world.h2_free_background_record_slots(id);
+    let Some(i) = world.environment.backgrounds.iter().position(|(h, _)| *h == id) else { return };
+    let (_, voice) = world.environment.backgrounds.remove(i);
+    match voice {
+        BackgroundVoice::Classic(mut controller) => {
+            let mut emits = Vec::new();
+            {
+                let plan = Arc::clone(&world.plan);
+                let mut ctx = LoopContext {
+                    game: plan.game,
+                    now: world.now,
+                    tick_rate: world.tick_rate,
+                    scale: 1.0,
+                    alternate: false,
+                    sounds: &*plan,
+                    requests: &mut world.requests,
+                    settings: &world.settings,
+                    shared_histories: SharedHistories::lend(plan.game, &mut world.shared),
+                shared_random: world_random_for(plan.game, &mut world.world_random),
+                promotions: Some(&mut world.promotions),
+                track_sound_gate: None,
+                };
+                controller.stop(if normal { LoopStop::Normal } else { LoopStop::Immediate }, &mut ctx, &mut emits);
+            }
+            // The stopping controller is forgotten; its requests end
+            // through feedback.
+            let env = world.environment_owner;
+            for emit in emits {
+                world.apply_emit(emit, RequestKind::Background, env, ProducerKind::Background, id, None, batch);
+            }
+        }
+        BackgroundVoice::Wwise { playing: Some(request), fade_out_ms, .. } => {
+            batch.push(SoundOp::Cancel { request, fade_ms: if normal { fade_out_ms } else { 0.0 } });
+        }
+        BackgroundVoice::Wwise { playing: None, .. } | BackgroundVoice::Silent => {}
+    }
+}
+
+/// Post a Halo 4 / H2AMP background event on the environment's emitter at
+/// the listener, on the ambience bus: a loop's (`persistent`) or an entry
+/// or exit one-shot's.
+fn post_background(world: &mut SoundWorld, sound: &Arc<SoundDefinition>, event: String, role: RoleId, persistent: bool, batch: &mut SoundBatch) -> RequestId {
+    let request = world.requests.allocate();
+    let kind = RequestKind::Background;
+    let position = world.listener.position;
+    let (spatial, _) = world.place(sound, position, &kind, None, None);
+    let voice = VoiceParams {
+        bus: Bus::Ambience,
+        class: sound.class,
+        priority: 0,
+        spatial,
+        max_lateness_ms: if persistent { f32::INFINITY } else { 250.0 },
+        persistent,
+        // Wwise fades are the runtime's own transitions.
+        fade_curve: FadeCurve::Linear,
+        sync_group: None,
+    };
+    let at = world.now;
+    world.live.insert(request, LiveRequest::new(kind, role, Arc::clone(sound), None, position, persistent));
+    batch.push(SoundOp::PostEvent { request, role, at, event_id: wwise_short_id(&event), event_name: event, voice, external: None });
+    request
+}
+
+/// A recorded decision, for the snapshot (spec §10.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    pub at: TickTime,
+    pub role: Option<RoleId>,
+    pub request: Option<RequestId>,
+    pub reason: SilenceReason,
+    pub detail: String,
+}
+
+/// One role's state for the inspector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleSnapshot {
+    pub role: RoleId,
+    pub looping: String,
+    pub tracks: Vec<TrackSnapshot>,
+}
+
+/// One owner's state for the inspector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnerSnapshot {
+    pub owner: OwnerId,
+    pub locator: OwnerLocator,
+    pub definition: Option<String>,
+    pub position: [f32; 3],
+    pub roles: Vec<RoleSnapshot>,
+}
+
+/// One live request's pitch terms, apart (ce-listener-velocity.md: keep
+/// the listener and emitter velocities, the playback pitch, the distance
+/// factor and the Doppler factor separate in the trace).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceTrace {
+    pub request: RequestId,
+    pub role: RoleId,
+    pub doppler: DopplerTrace,
+}
+
+/// What the world shows the inspector (read-only; built on demand).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WorldSnapshot {
+    pub owners: Vec<OwnerSnapshot>,
+    pub live_requests: usize,
+    pub environment: String,
+    pub recent: Vec<Outcome>,
+    pub ignored_feedback: u64,
+    /// The live requests' pitch terms from their last placement, by
+    /// request.
+    pub voices: Vec<VoiceTrace>,
+}
+
+/// See the module documentation.
+pub struct SoundWorld {
+    id: WorldId,
+    plan: Arc<SoundPlan>,
+    settings: SoundSettings,
+    owners: Vec<WorldOwner>,
+    slots: OwnerSlots,
+    requests: RequestAllocator,
+    live: HashMap<RequestId, LiveRequest>,
+    registered: HashSet<MediaId>,
+    listener: ListenerState,
+    previous_listener: Option<[f32; 3]>,
+    environment: EnvironmentState,
+    environment_owner: OwnerId,
+    sequence: u64,
+    epoch: u32,
+    now: TickTime,
+    tick_rate: f32,
+    recent: VecDeque<Outcome>,
+    ignored_feedback: u64,
+    installed: bool,
+    retired: bool,
+    /// Live Wwise posts (Halo 4 / H2AMP), for fallback retries and loops.
+    wwise_posts: HashMap<RequestId, WwisePost>,
+    /// Played masks the title shares across emitters (Halo 2).
+    shared: SharedHistories,
+    /// Ops made outside an update (a settings change), sent with the next
+    /// batch.
+    pending_ops: Vec<SoundOp>,
+    /// The title's logical channels and their occupants
+    /// ([`sound_admission`]): every classic request asks it before it plays
+    /// and releases its channel when it ends.
+    admission: AdmissionState,
+    /// The synchronized-track group of each request a loop controller is
+    /// about to start ([`start_sync_groups`]: the controller's
+    /// `LoopingSoundController::sync_group`), taken by its `Start`
+    /// (`VoiceParams::sync_group`).
+    sync_pending: HashMap<RequestId, u32>,
+    /// Halo 3 / ODST: each object's sound playback controller, for the loop
+    /// tracker's synchronized-playback test
+    /// ([`crate::sound::sound_loops_halo3::SynchronizedSounds`];
+    /// [`SoundWorld::update_halo3_playback_controllers`]). An entry lives
+    /// while the object has a loop that references one.
+    halo3_controllers: HashMap<OwnerId, crate::sound::sound_loops_halo3::SynchronizedSounds>,
+    /// Device-edge effects for the host to run
+    /// ([`Self::take_device_effects`]).
+    device_effects: Vec<DeviceEffectRequest>,
+    /// When each Wwise definition with a cooldown last posted, world seconds
+    /// (by lowercased path; `event_cooldown_allows`).
+    event_last_post: HashMap<String, f64>,
+    /// The external source each live external voice post binds
+    /// ([`Self::external_source`]).
+    external_sources: HashMap<RequestId, ExternalSourceBinding>,
+    /// Wwise start posts waiting to retry (`delay start if sound bank not
+    /// loaded`).
+    delayed_posts: Vec<DelayedPost>,
+    /// Each live effect run's A scale, where its `EffectStarted` carried
+    /// one (effect-producers.md #8): its event-bound loop slots play at it.
+    effect_scales: HashMap<EffectKey, f32>,
+    /// Each live effect run's B input (its power), where its
+    /// `EffectStarted` carried one (a device edge's current power,
+    /// device-edges.md "H4 and H2AMP"): its one-shot parts whose `B scales
+    /// values` take `type-specific scale` play at it
+    /// ([`crate::sound::game_sound::EffectSound::type_scales`]).
+    effect_powers: HashMap<EffectKey, f32>,
+    /// Each live effect run's marker, where its `EffectStarted` carried one
+    /// (an animation effect cue's): its parts with no location play there.
+    effect_markers: HashMap<EffectKey, String>,
+    /// Each live request's pitch terms from its last placement, apart
+    /// ([`DopplerTrace`]; ce-listener-velocity.md), for the snapshot.
+    doppler: HashMap<RequestId, DopplerTrace>,
+    /// Reach on: each live request's smoothed obstruction and occlusion
+    /// ([`crate::sound::sound_obstruction::reach_transmission_step`]).
+    transmission: HashMap<RequestId, (f32, f32)>,
+    /// The sound update counter (Reach `0x1400D0140`: `++state+184` once
+    /// per sound update, zeroed at init `0x1400CC8E0`): the unit of the
+    /// loop marker gate (`0x1405B97C0`). Every loop controller is given it
+    /// before it runs ([`LoopingSoundController::set_marker_counter`]).
+    marker_counter: i32,
+    /// [`SoundStep::raining`] of the step being advanced.
+    raining: bool,
+    /// The listener is underwater this step ([`listener_underwater`]).
+    underwater: bool,
+    /// The medium the listener's propagation cues last announced (Ares
+    /// `game_listener->tracked_as_underwater`, initially dry): a change
+    /// plays the propagation's exit or entry one-shot once.
+    tracked_underwater: bool,
+    /// The requests that reported waiting on each recording
+    /// (`PlaybackFeedback::Pending`), so a `MediaFailed` names the roles it
+    /// silenced; cleared as requests end.
+    media_waiters: HashMap<MediaId, HashSet<RequestId>>,
+    /// Recordings the session reported pending and not yet ready or
+    /// failed: a new one-shot of one is held ([`HeldStart`]) instead of
+    /// admitted. A recording the session never reported on counts as
+    /// ready: the session only reports a miss on a start, and a recording
+    /// already in its shared cache never reports ready again.
+    media_pending: HashSet<MediaId>,
+    /// The title's one world random stream, for the titles whose sound
+    /// draws come from the game's single global seed ([`world_random_for`]).
+    world_random: SoundRandom,
+    /// One-shots waiting for their recording before admission, in request
+    /// order.
+    held: Vec<HeldStart>,
+    /// Reach: each definition's promotion state (lowercase path; the
+    /// sound's `promotion` runtime fields, kept for the scene's life,
+    /// `0x1400CAA40`).
+    promotions: HashMap<String, PromotionState>,
+    /// Halo 2: this update's stop refreshes of shared `combine all 3d
+    /// playback` loops, by lowercase definition path: the highest pool
+    /// index of a record whose stop refresh stopped the datum. A running
+    /// record refreshes the stopping datum again in the same walk only if
+    /// it comes later in pool order (`0x451950` → `0x4A1E60`; `0x4F3B30`
+    /// state 1 on a datum whose `+82` is 2); an earlier record's refresh
+    /// already ran before the stop, so it runs it again on the next walk
+    /// ([`Self::drive_member`]). Cleared at each update's record walk.
+    h2_walk_stops: HashMap<String, u32>,
+    /// Reach: the promotion rule each live or held one-shot was selected
+    /// under (absent: `−1`), for its admission candidate (sound `+216`).
+    promoted_rules: HashMap<RequestId, i8>,
+    /// The transmission filter pairs last published
+    /// ([`SoundOp::SetTransmissionFilters`]).
+    published_filters: Option<crate::sound::sound_environment_definitions::FilterPairs>,
+    /// Halo 4 / H2AMP: the emitters of removed owners whose posts are
+    /// draining, unregistered once idle ([`Self::drain_emitters`]).
+    draining_emitters: Vec<DrainingEmitter>,
+    /// Halo 4 / H2AMP: the `Sound RTPCs` values last sent
+    /// ([`crate::sound::sound_object_rtpcs`]).
+    object_rtpcs: crate::sound::sound_object_rtpcs::ObjectRtpcState,
+    /// Halo 4 / H2AMP: each looping attachment's own Wwise game object
+    /// ([`crate::sound::sound_wwise_emitters`]).
+    wwise_emitters: crate::sound::sound_wwise_emitters::LoopEmitters,
+    /// Halo 4 / H2AMP: each owner's `Sound Sweeteners` edge history
+    /// ([`crate::sound::sound_object_sweeteners`]).
+    object_sweeteners: crate::sound::sound_object_sweeteners::ObjectSweetenerState,
+    /// The scene is paused ([`Self::set_paused`]): Halo 3's pause stops
+    /// every platform voice and clears its running flag, so a voice
+    /// displaced meanwhile stops without the 55 ms release
+    /// ([`Self::preemption_fade_ms`]).
+    paused: bool,
+    /// Function values the host supplied for answering ancestors that are
+    /// not (or not only) owners ([`Self::set_ancestor_functions`]), by the
+    /// ancestor's locator and lowercase name: a silent intermediate model
+    /// variant child answers its own children's names
+    /// (`object_get_function_value`'s parent walk stops at the first
+    /// ancestor whose definition answers), and makes no sound itself, so it
+    /// is no owner to pose.
+    ancestor_functions: HashMap<OwnerLocator, HashMap<String, f32>>,
+    /// Halo 2: each placed root's map connection
+    /// ([`H2RootConnection`]), by its locator: the cluster its loop sources
+    /// take ([`Self::h2_root_location`]).
+    h2_connections: HashMap<OwnerLocator, H2RootConnection>,
+}
+
+/// A removed owner's Wwise emitter while its one-shot posts finish
+/// (h2amp-passenger-release.md: release frees the owner's token slot first;
+/// the detached emitter completes its sound and is freed after its count
+/// reaches zero and the idle grace runs out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainingEmitter {
+    owner: OwnerId,
+    /// The emitter loop's grace counter ([`WWISE_EMITTER_IDLE_GRACE`]).
+    grace: i32,
+}
+
+impl SoundWorld {
+    /// A world for `plan` (nothing installed until the first update or
+    /// [`Self::install`]).
+    pub fn new(id: WorldId, plan: Arc<SoundPlan>) -> Self {
+        let settings = plan.settings.clone();
+        let game = plan.game;
+        let mut slots = OwnerSlots::default();
+        let environment_owner = slots.allocate(id);
+        SoundWorld {
+            id,
+            plan,
+            settings,
+            owners: Vec::new(),
+            slots,
+            requests: RequestAllocator::new(id),
+            live: HashMap::new(),
+            registered: HashSet::new(),
+            listener: ListenerState::default(),
+            previous_listener: None,
+            environment: EnvironmentState::default(),
+            environment_owner,
+            sequence: 0,
+            epoch: 0,
+            now: TickTime::default(),
+            tick_rate: 60.0,
+            recent: VecDeque::new(),
+            ignored_feedback: 0,
+            installed: false,
+            retired: false,
+            wwise_posts: HashMap::new(),
+            shared: SharedHistories::default(),
+            pending_ops: Vec::new(),
+            admission: AdmissionState::new(game),
+            sync_pending: HashMap::new(),
+            halo3_controllers: HashMap::new(),
+            event_last_post: HashMap::new(),
+            external_sources: HashMap::new(),
+            device_effects: Vec::new(),
+            delayed_posts: Vec::new(),
+            effect_scales: HashMap::new(),
+            effect_powers: HashMap::new(),
+            effect_markers: HashMap::new(),
+            doppler: HashMap::new(),
+            transmission: HashMap::new(),
+            marker_counter: 0,
+            raining: false,
+            underwater: false,
+            tracked_underwater: false,
+            media_waiters: HashMap::new(),
+            media_pending: HashSet::new(),
+            world_random: SoundRandom::seeded(&[u64::from(id.slot), u64::from(id.generation), 0x0077_6f72_6c64]),
+            held: Vec::new(),
+            promotions: HashMap::new(),
+            h2_walk_stops: HashMap::new(),
+            promoted_rules: HashMap::new(),
+            published_filters: None,
+            draining_emitters: Vec::new(),
+            object_rtpcs: Default::default(),
+            wwise_emitters: Default::default(),
+            object_sweeteners: Default::default(),
+            paused: false,
+            ancestor_functions: HashMap::new(),
+            h2_connections: HashMap::new(),
+        }
+    }
+
+    pub fn id(&self) -> WorldId {
+        self.id
+    }
+
+    pub fn game(&self) -> GameId {
+        self.plan.game
+    }
+
+    pub fn plan(&self) -> &Arc<SoundPlan> {
+        &self.plan
+    }
+
+    pub fn settings(&self) -> &SoundSettings {
+        &self.settings
+    }
+
+    /// Change a preview setting. A change the plan was read with (language,
+    /// H2 edition) needs a new plan; the host reprepares and calls
+    /// [`Self::reconcile`].
+    ///
+    /// Toggling "Player controlled" re-sends the `player_type` switch to
+    /// every live owner emitter with the next batch: the game changes only
+    /// that switch on the same emitter, never re-registering it
+    /// (h2amp-passenger-routing.md #2, message 42). A loop's own emitter
+    /// keeps the switch it was registered with; a vehicle's loop that lost
+    /// its playerness moves to a new game object at the next update
+    /// (`sound_wwise_emitters` module doc, "Playerness change").
+    pub fn set_settings(&mut self, settings: SoundSettings) {
+        let toggled = settings.player_controlled != self.settings.player_controlled;
+        self.settings = settings;
+        if toggled {
+            self.resend_player_switches();
+        }
+    }
+
+    /// Queue each present owner's `player_type` switch (Halo 4 / H2AMP).
+    ///
+    /// Not its loops' own emitters: the game sets a loop game object's
+    /// `player_type` only when it allocates it (H4 `0x140348690`, H2AMP
+    /// `0x1403458D0`); a playerness change reaches a loop through the
+    /// record's update instead (H4 `0x140212350` case 4: a vehicle's loop
+    /// registered as a player that is no longer one posts its `out` and
+    /// gets a new game object, record flag `0x1000`;
+    /// [`Self::update_wwise_loops`]), and a loop that becomes a player
+    /// keeps its `non_player` game object.
+    fn resend_player_switches(&mut self) {
+        if !self.is_wwise() || !self.installed {
+            return;
+        }
+        for index in 0..self.owners.len() {
+            if self.owners[index].present {
+                let op = self.player_switch(index);
+                self.pending_ops.extend(op);
+            }
+        }
+    }
+
+    fn batch(&mut self) -> SoundBatch {
+        self.sequence += 1;
+        let mut batch = SoundBatch::new(self.id);
+        batch.epoch = self.epoch;
+        batch.sequence = self.sequence;
+        batch.tick_rate = self.tick_rate;
+        batch.from = self.now.tick;
+        batch.to = self.now.tick;
+        if self.retired {
+            self.pending_ops.clear();
+        } else {
+            batch.ops.append(&mut self.pending_ops);
+        }
+        batch
+    }
+
+    /// Record `detail` once per `key` for an owner.
+    fn record_owner_once(&mut self, index: usize, key: String, role: Option<RoleId>, reason: SilenceReason, detail: String) {
+        let fresh = self.owners.get_mut(index).is_some_and(|o| o.noted.insert(key));
+        if fresh {
+            self.record(role, None, reason, detail);
+        }
+    }
+
+    /// World time of `at`, milliseconds.
+    fn ms(&self, at: TickTime) -> f64 {
+        at.as_ticks() / f64::from(self.tick_rate.max(1.0)) * 1000.0
+    }
+
+    /// A shared played-mask handle for `sound`'s pitch range, for the titles
+    /// that share one across emitters (Halo 2: h2-shared.md); `None`
+    /// elsewhere, where each selecting scope keeps its own history. The loop
+    /// controller's selections should read and update this mask while
+    /// keeping each voice's previous choice its own.
+    pub fn shared_history(&mut self, sound: &str, pitch_range: u16) -> Option<&mut Vec<u64>> {
+        if SharedHistories::applies(self.plan.game) { Some(self.shared.mask(sound, pitch_range)) } else { None }
+    }
+
+    /// Every shared played mask, for the titles that share them (see
+    /// [`Self::shared_history`]); `None` elsewhere.
+    pub fn shared_histories(&mut self) -> Option<&mut SharedHistories> {
+        if SharedHistories::applies(self.plan.game) { Some(&mut self.shared) } else { None }
+    }
+
+    fn record(&mut self, role: Option<RoleId>, request: Option<RequestId>, reason: SilenceReason, detail: String) {
+        if self.recent.len() >= RECENT_OUTCOMES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(Outcome { at: self.now, role, request, reason, detail });
+    }
+
+    /// Register every recording the plan names that the session has not
+    /// seen.
+    fn register_media(&mut self, batch: &mut SoundBatch) {
+        for media in &self.plan.media {
+            if self.registered.insert(media.id) {
+                batch.push(SoundOp::RegisterMedia(Arc::clone(media)));
+            }
+        }
+    }
+
+    /// Install the plan: register media, create every owner and start its
+    /// loops. Returns the batch (scope [`BatchScope::Full`]).
+    pub fn install(&mut self, at: TickTime) -> SoundBatch {
+        self.now = at;
+        let mut batch = self.batch();
+        batch.scope = BatchScope::Full;
+        batch.discontinuity = Some(Discontinuity::Start);
+        self.register_media(&mut batch);
+        if self.is_wwise() {
+            // Once per install: the session loads the packages off the
+            // render path and holds posts until they are in.
+            // The level's scenario names its own banks' demand (contract:
+            // the session computes the scenario's and each sound's demand).
+            batch.push(self.load_banks());
+        }
+        for diagnostic in self.plan.diagnostics.clone() {
+            self.record(None, None, diagnostic.reason, format!("{}: {}", diagnostic.subject, diagnostic.detail));
+        }
+        // A level's scripts play sounds too (`sound_impulse_start`,
+        // `sound_looping_start`, cinematic dialogue); the preview runs no
+        // script, so they report `InputUnavailable` once per world (spec
+        // §5.2: producers without a simulation behind them).
+        if let Some(scenario) = self.plan.scenario.clone() {
+            let role = self.role(self.environment_owner, ProducerKind::Dialogue, 0, 0);
+            self.record(Some(role), None, SilenceReason::InputUnavailable, format!("{scenario}: script sounds (sound_impulse_start, sound_looping_start, cinematic dialogue) need the script runtime, which the preview does not run"));
+        }
+        let planned: Vec<PlannedOwner> = self.plan.owners.clone();
+        for p in planned {
+            let index = self.create_owner(p);
+            self.register_wwise_owner(index, &mut batch);
+            self.start_owner_loops(index, &mut batch);
+        }
+        self.installed = true;
+        batch
+    }
+
+    /// The Wwise bank load for the plan (contract 3): the packages, the
+    /// language, the level's scenario and active zone set (the scenario
+    /// demand), and every Wwise sound the plan may post (each sound's own
+    /// demand).
+    fn load_banks(&self) -> SoundOp {
+        SoundOp::LoadBanks {
+            packages: wwise_package_dir(&self.plan.tags_root),
+            language: self.settings.language.clone(),
+            scenario: self.plan.scenario.clone(),
+            sounds: wwise_sounds(&self.plan),
+            zone_set: self.plan.zone_set,
+        }
+    }
+
+    /// The external source `request` (a live `PostEvent` of an `is external
+    /// source` sound) binds: the session supplies it with the post
+    /// (external-tags.md §4). `None` for every other request.
+    pub fn external_source(&self, request: RequestId) -> Option<&ExternalSourceBinding> {
+        self.external_sources.get(&request)
+    }
+
+    /// The device-edge effects the host should run since the last call
+    /// ([`DeviceEffectRequest`]), in the order the edges happened.
+    pub fn take_device_effects(&mut self) -> Vec<DeviceEffectRequest> {
+        std::mem::take(&mut self.device_effects)
+    }
+
+    fn create_owner(&mut self, planned: PlannedOwner) -> usize {
+        let id = self.slots.allocate(self.id);
+        let seed = SoundRandom::seeded(&[u64::from(self.id.slot), u64::from(id.slot), u64::from(id.generation)]);
+        let transform = planned.transform;
+        let markers = planned_markers(&planned, &transform);
+        self.owners.push(WorldOwner {
+            id,
+            planned,
+            transform,
+            markers,
+            functions: HashMap::new(),
+            velocity: [0.0; 3],
+            previous_position: None,
+            loops: Vec::new(),
+            wwise_loops: Vec::new(),
+            histories: HashMap::new(),
+            random: seed,
+            present: true,
+            noted: HashSet::new(),
+            device_power: None,
+            device_position: None,
+            cues: CueTrack::default(),
+            effect_laps: HashMap::new(),
+            lapsed: false,
+            out_of_range: HashMap::new(),
+            activity_stopped: HashSet::new(),
+            h2_effect_verdicts: HashMap::new(),
+            h2_records: sound_combined_halo2::H2Records::default(),
+            miss_frame: None,
+            host_speed: None,
+            holder: None,
+            detached_effects: HashSet::new(),
+            effect_runs: HashSet::new(),
+        });
+        self.owners.len() - 1
+    }
+
+    /// Record, once per owner, the producers its definition has that only a
+    /// simulation the preview does not run would drive (spec §5.2 "Producers
+    /// without a simulation behind them report `InputUnavailable`"; audit
+    /// group 0 coverage #2: the object family keeps its ancestry and invents
+    /// no player, seat, AI or contact input):
+    ///
+    /// - **contact**: a definition with a `material effects` table also
+    ///   makes impact, scrape and roll sounds from it (footfalls.md: the
+    ///   same selector `0x14050D920` serves contacts), which need solver
+    ///   contacts; footsteps are the one contact route the preview drives
+    ///   (from animation foot keys);
+    /// - **AI and dialogue**: a unit's speech and AI dialogue (the AI
+    ///   dialogue queue and unit dialogue, `reach-dialogue.md`);
+    /// - **seats**: a unit's seat-driven sounds (entry, exit, seat-gated
+    ///   loops) need seat state.
+    fn note_unsimulated_producers(&mut self, index: usize) {
+        let Some(owner) = self.owners.get(index) else { return };
+        let id = owner.id;
+        let unit = self.is_unit(owner);
+        let definition = owner.planned.definition.clone().unwrap_or_default();
+        let contact = owner.planned.material_effects.clone();
+        if let Some(table) = contact {
+            let role = self.role(id, ProducerKind::Contact, 0, 0);
+            self.record_owner_once(
+                index,
+                "unsimulated:contact".to_owned(),
+                Some(role),
+                SilenceReason::InputUnavailable,
+                format!("{definition}: contact sounds (impacts, scrapes, rolling) from `{table}` need physics contacts, which the preview does not simulate; only footsteps play"),
+            );
+        }
+        if unit {
+            let role = self.role(id, ProducerKind::Dialogue, 0, 0);
+            self.record_owner_once(index, "unsimulated:dialogue".to_owned(), Some(role), SilenceReason::InputUnavailable, format!("{definition}: AI and dialogue sounds need the AI and dialogue producers, which the preview does not run"));
+            let role = self.role(id, ProducerKind::Unit, 0, 0);
+            self.record_owner_once(index, "unsimulated:seats".to_owned(), Some(role), SilenceReason::InputUnavailable, format!("{definition}: seat sounds (entry, exit, occupied-seat gates) need seat state, which the preview does not supply"));
+        }
+    }
+
+    /// Start every `lsnd` attachment of an owner.
+    fn start_owner_loops(&mut self, index: usize, batch: &mut SoundBatch) {
+        self.start_owner_loops_with(index, None, batch);
+    }
+
+    /// [`Self::start_owner_loops`], each classic loop's tracks entering over
+    /// `entry_fade_ms` when given (a Reach loop recreated after a missed
+    /// refresh, [`LoopingSoundController::set_entry_fade`]).
+    fn start_owner_loops_with(&mut self, index: usize, entry_fade_ms: Option<f32>, batch: &mut SoundBatch) {
+        if entry_fade_ms.is_none() {
+            self.note_unsimulated_producers(index);
+        }
+        let Some(owner) = self.owners.get(index) else { return };
+        let attachments = owner.planned.attachments.clone();
+        // Halo 2: the owner's new records (`0x44F8D0`, and their peers in
+        // remastered mode, `0x455790`), each at state 3
+        // (`sound_combined_halo2::H2Records`).
+        if entry_fade_ms.is_none() {
+            self.h2_create_attachment_records(index);
+        }
+        for a in attachments {
+            // Halo 2: the creation update's walk on the new record
+            // (`sound_range_halo2` §4).
+            if let Some(looping) = self.looping_for(&a.looping)
+                && !looping.wwise
+            {
+                self.h2_walk_attachment_record(index, &a, &looping);
+            }
+            // Reach and Halo 2: an attachment the emitter walk does not
+            // refresh (no listener in range, `attachment_refreshes`) does
+            // not start; it starts when the listener comes within range
+            // (`refresh_owners`).
+            if let Some(looping) = self.looping_for(&a.looping)
+                && !looping.wwise
+                && !self.attachment_refreshes(index, &a, &looping)
+            {
+                self.owners[index].out_of_range.insert(u32::from(a.ordinal), entry_fade_ms.is_some());
+                self.note_out_of_range(index, &a, &looping);
+                continue;
+            }
+            self.owners[index].out_of_range.remove(&u32::from(a.ordinal));
+            self.start_attachment(index, a, entry_fade_ms, batch);
+        }
+    }
+
+    /// Start one `lsnd` attachment of an owner (see
+    /// [`Self::start_owner_loops_with`]).
+    fn start_attachment(&mut self, index: usize, a: crate::sound::sound_scene::PlannedAttachment, entry_fade_ms: Option<f32>, batch: &mut SoundBatch) {
+        let Some(owner) = self.owners.get(index) else { return };
+        let owner_id = owner.id;
+        {
+            let Some(looping) = self.looping_for(&a.looping) else {
+                self.record(Some(self.role(owner_id, ProducerKind::Attachment, u32::from(a.ordinal), 0)), None, SilenceReason::MissingTag, format!("sound_looping {}", a.looping));
+                return;
+            };
+            if looping.wwise {
+                self.start_wwise_loop(index, &looping, u32::from(a.ordinal), ProducerKind::Attachment, a.marker, None, batch);
+                return;
+            }
+            let seed = SoundRandom::seeded(&[u64::from(owner_id.slot), u64::from(owner_id.generation), u64::from(a.ordinal)]).0;
+            let mut controller = LoopingSoundController::new(self.h2_controller_definition(&looping), seed);
+            if let Some(fade) = entry_fade_ms {
+                // Halo 2's returning record refreshes with the loop command,
+                // which creates the loop without `in` (`set_continue_start`);
+                // Reach's re-entry fade is measured on its start. Halo 3 /
+                // ODST the same as Halo 2: the record stays active, so the
+                // refresh is the loop command (Ares `game_sound.cpp:4234`,
+                // `looping_sound_manager.cpp:700–812`; ODST `0x1404BBE70`).
+                // Halo CE's record that missed a walk returns under the
+                // loop command too (MCC `0x87B0C0` → `0x884620` state 1:
+                // no `start`, the `loop` fading in over 2.0 s;
+                // `ce_refresh_attachment_activity`).
+                if matches!(self.plan.game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloCe) {
+                    controller.set_continue_start();
+                } else {
+                    controller.set_entry_fade(fade);
+                }
+            }
+            let slot = self.owners[index].add_loop(OwnerLoop {
+                ordinal: u32::from(a.ordinal),
+                producer: ProducerKind::Attachment,
+                looping,
+                controller,
+                marker: a.marker.clone(),
+                primary_scale: a.primary_scale.clone(),
+                secondary_scale: a.secondary_scale.clone(),
+                primary_rest: a.primary_rest,
+                secondary_rest: a.secondary_rest,
+                turn_off_with: a.turn_off_with,
+                effect: None,
+                fixed_scale: None,
+                stopping: false,
+                waiting: None,
+                combined: Combined::No,
+            });
+            self.drive_loop(index, slot, LoopDrive::Start, batch);
+        }
+    }
+
+    /// Reach: whether a valid listener is within an attachment's maximum
+    /// distance, the emitter walk's gate on refreshing it (`reach_tag_test`
+    /// `0x1401fb550`). For an on-object, impact or effect record whose loop
+    /// is not flagged `fake spatialization with distance` (and whose source
+    /// is valid), it walks the listeners and skips the refresh (no stop;
+    /// record flag `0x200` cleared) when none is valid and within
+    /// `max²` of the source (`0x1400D0550`: the source volume's distance,
+    /// [`volume_distance`], out of reach past a cylinder's ends). The
+    /// maximum is the source's override maximum when positive (sound
+    /// scenery `+456`, copied to source `+84` by `0x1401EF490`), else the
+    /// loop's runtime maximum distance (`sound_looping` +16, the tool's
+    /// summary: [`crate::sound::game_sound_spatialization::loop_distance_bounds`]).
+    /// Halo 3 has the same gate (Ares `game_sound.cpp:4208`
+    /// `audible_to_any_listener`); its expiry was not measured, so only
+    /// Reach and Halo 2 apply it (see [`Self::refresh_owners`],
+    /// [`Self::h2_attachment_refreshes`]).
+    fn reach_attachment_in_range(&self, index: usize, a: &crate::sound::sound_scene::PlannedAttachment, looping: &LoopingSoundDefinition) -> bool {
+        if looping.flags.fake_spatialization_with_distance {
+            return true;
+        }
+        let Some(owner) = self.owners.get(index) else { return true };
+        let maximum = self.attachment_maximum(owner, looping);
+        let position = Self::owner_point(owner, a.marker.as_deref());
+        let volume = owner.planned.sound_scenery.map_or(SoundVolume::Sphere, |(v, _)| v);
+        let up = [owner.transform[6], owner.transform[7], owner.transform[8]];
+        volume_distance(volume, position, up, self.listener.position).is_some_and(|d| d * d <= maximum * maximum)
+    }
+
+    /// Whether the title's emitter walk refreshes owner `index`'s
+    /// attachment `a` this update: Reach's range gate
+    /// ([`Self::reach_attachment_in_range`]), Halo 2's cluster and range
+    /// gates ([`Self::h2_attachment_refreshes`]; a `combine all 3d
+    /// playback` loop's shared loop is refreshed while any of its
+    /// instances is, [`Self::h2_shared_loop_refreshes`]); every attachment
+    /// elsewhere.
+    fn attachment_refreshes(&self, index: usize, a: &crate::sound::sound_scene::PlannedAttachment, looping: &LoopingSoundDefinition) -> bool {
+        match self.plan.game {
+            GameId::HaloReach => self.reach_attachment_in_range(index, a, looping),
+            // The one loop is keyed by the definition alone (`0x4F3B30`):
+            // an effect record of the same definition refreshes it too
+            // (`sound_combined_halo2`).
+            GameId::Halo2 if self.combines(index, looping) => self.h2_shared_loop_refreshes(looping) || self.h2_effect_union_refreshes(looping),
+            GameId::Halo2 => self.h2_attachment_refreshes(index, a, looping),
+            // Halo 3 / ODST: `audible_to_any_listener` (Ares
+            // `game_sound.cpp:4208`; ODST `0x1404BBE70`), Reach's rule; the
+            // first-person view's own loop has an unspatialized source,
+            // distance zero (`source_distance_squared`). The PVS half of the
+            // walk's gate is the host's `skipped`
+            // (crate::sound::sound_loops_halo3::owner_refreshes).
+            GameId::Halo3 | GameId::Halo3Odst => self.is_first_person(index) || self.reach_attachment_in_range(index, a, looping),
+            _ => true,
+        }
+    }
+
+    /// Halo 2: whether the game's per-update walk of its looping-sound
+    /// records refreshes owner `index`'s attachment `a` (`halo2_tag_test`
+    /// `0x451950` → `0x457FB0`). An object record whose root object is not
+    /// connected to the map (`0x870390`) is skipped first
+    /// ([`crate::sound::sound_range_halo2::object_connected_to_map`]: in the
+    /// preview, a root no longer in the world). Then two gates skip it:
+    ///
+    /// 1. **Clusters** (`0x451950`): the object's cluster (its location,
+    ///    `0x86F580`) must be in the audible set `0x44F550` builds each
+    ///    update: every cluster whose cluster distance (`0x52BA50`) from a
+    ///    valid listener's cluster is below 256. An object outside every
+    ///    cluster, or a listener outside every cluster, skips the refresh
+    ///    (record flag `0x100` cleared). Not tested where the preview has
+    ///    no Halo 2 cluster distances ([`Self::h2_cluster_gate`]).
+    /// 2. **Range** (`0x457FB0`): for an object, impact or effect record
+    ///    (record type 1–3) whose loop is not flagged `fake
+    ///    spatialization with distance` (definition flags `0x40`) and whose
+    ///    source is valid, a valid listener must be within the maximum of
+    ///    the source's point (`v47 +12`, the attachment marker): the
+    ///    source's override maximum when set (source flag `0x8` from the
+    ///    sound scenery's override, `0x44FBC0`), else the loop's runtime
+    ///    maximum distance (loop `+32`, [`Self::attachment_maximum`]).
+    ///    The distance is to the point, not the scenery volume.
+    ///
+    /// A loop no refresh reached is deleted on the next game update
+    /// (`0x4F2830`: its refresh stamp `+83`, written by `0x4F3B30`,
+    /// differs from the frame's) and its tracks' sounds stop when their
+    /// tracker finds no loop (`0x4F0C10` → `0x42D490` → `0x42D6A0` reason
+    /// 3; [`Self::refresh_attachment_ranges`]).
+    fn h2_attachment_refreshes(&self, index: usize, a: &crate::sound::sound_scene::PlannedAttachment, looping: &LoopingSoundDefinition) -> bool {
+        self.h2_attachment_gate(index, a, looping) == crate::sound::sound_range_halo2::H2RecordGate::Tested { in_range: true }
+    }
+
+    /// [`Self::h2_attachment_refreshes`] as the walk's outcome on the
+    /// record before its activity is read (`sound_range_halo2` §4): which
+    /// gate skipped it, or whether `0x457FB0`'s range test passed.
+    fn h2_attachment_gate(&self, index: usize, a: &crate::sound::sound_scene::PlannedAttachment, looping: &LoopingSoundDefinition) -> crate::sound::sound_range_halo2::H2RecordGate {
+        use crate::sound::sound_range_halo2::H2RecordGate;
+        let Some(owner) = self.owners.get(index) else { return H2RecordGate::Tested { in_range: true } };
+        // 0. Connected to the map (`0x870390` on the root object, before
+        //    the cluster gate; sound_range_halo2 §1).
+        if !crate::sound::sound_range_halo2::object_connected_to_map(&owner.planned.locator, |root| self.owners.iter().any(|o| o.present && &o.planned.locator == root)) {
+            return H2RecordGate::NotConnected;
+        }
+        let audible_cluster = match self.h2_loop_source_gate(owner) {
+            ClusterGate::Open => true,
+            ClusterGate::Closed => false,
+            ClusterGate::Path(path) => path < H2_MAXIMUM_CLUSTER_DISTANCE,
+        };
+        if !audible_cluster {
+            return H2RecordGate::ClusterSkipped;
+        }
+        if looping.flags.fake_spatialization_with_distance {
+            return H2RecordGate::Tested { in_range: true };
+        }
+        let maximum = self.attachment_maximum(owner, looping);
+        let position = Self::owner_point(owner, a.marker.as_deref());
+        let d = [position[0] - self.listener.position[0], position[1] - self.listener.position[1], position[2] - self.listener.position[2]];
+        H2RecordGate::Tested { in_range: maximum * maximum >= d[0] * d[0] + d[1] * d[1] + d[2] * d[2] }
+    }
+
+    /// Halo 2: a `combine all 3d playback` loop is one loop for all its
+    /// instances (keyed by definition, `0x4F3B30`), refreshed by each
+    /// instance's record in turn, so it lives while any instance's record
+    /// is refreshed ([`Self::h2_attachment_refreshes`]) and is deleted
+    /// only when none is.
+    fn h2_shared_loop_refreshes(&self, looping: &LoopingSoundDefinition) -> bool {
+        (0..self.owners.len()).filter(|&i| self.owners[i].present && self.combines(i, looping)).any(|i| {
+            self.owners[i].planned.attachments.iter().filter(|a| a.looping.eq_ignore_ascii_case(&looping.path)).any(|a| self.h2_attachment_refreshes(i, a, looping))
+        })
+    }
+
+    /// The maximum distance of [`Self::reach_attachment_in_range`] and
+    /// [`Self::h2_attachment_refreshes`].
+    fn attachment_maximum(&self, owner: &WorldOwner, looping: &LoopingSoundDefinition) -> f32 {
+        let overridden = owner.planned.sound_scenery.and_then(|(_, p)| p).map(|p| p.maximum).filter(|m| m.is_finite() && *m > 0.0);
+        overridden.unwrap_or_else(|| {
+            let game = self.plan.game;
+            crate::sound::game_sound_spatialization::loop_distance_bounds(game, looping, &|p| self.plan.sound(p), &|c| self.plan.classes.class(c).cloned()).map_or(0.0, |b| b.maximum)
+        })
+    }
+
+    /// Record, once per owner and attachment, that it is out of range.
+    fn note_out_of_range(&mut self, index: usize, a: &crate::sound::sound_scene::PlannedAttachment, looping: &LoopingSoundDefinition) {
+        let Some(owner) = self.owners.get(index) else { return };
+        let maximum = self.attachment_maximum(owner, looping);
+        let detail = if self.plan.game == GameId::Halo2 {
+            format!(
+                "{}: no listener within its maximum distance ({maximum} world units), or its object's cluster not audible from the listener's, so the game skips its refresh and deletes the loop; it returns when the listener does (halo2_tag_test 0x451950, 0x457FB0, 0x4F2830)",
+                looping.path
+            )
+        } else if crate::sound::sound_loops_halo3::applies(self.plan.game) {
+            format!(
+                "{}: its object neither active nor in the listener's PVS, or no listener within its maximum distance ({maximum} world units), so the game sound walk skips its refresh and the loop is deleted at the next sound update; it returns under the loop command, without `in` (Ares game_sound.cpp:2826, 4208; process_looping_sounds; ODST 0x1404B4CD0, 0x140571CA0)",
+                looping.path
+            )
+        } else {
+            format!("{}: no listener within its maximum distance ({maximum} world units), so the game skips its refresh and the loop expires; it re-enters when the listener comes within range (reach_tag_test 0x1401fb550, reach-expiry.md)", looping.path)
+        };
+        let role = self.role(owner.id, ProducerKind::Attachment, u32::from(a.ordinal), 0);
+        self.record_owner_once(index, format!("out of range:{}:{}", a.ordinal, self.now.tick.0), Some(role), SilenceReason::Retired, detail);
+    }
+
+    /// The loop definition for `path`: always the authored one. A Halo 2
+    /// loop's `remastered looping sound` is not swapped in here: the
+    /// controller of the original creates the remastered peer itself in
+    /// remastered mode (`0x455790`) and mutes either side by edition, so an
+    /// edition toggle can switch between the two running controllers
+    /// (h2-paired-loops.md, h2-pending.md; `looping_sound_manager`).
+    fn looping_for(&self, path: &str) -> Option<Arc<LoopingSoundDefinition>> {
+        self.plan.looping(path)
+    }
+
+    fn sound_for(&self, path: &str) -> Option<Arc<SoundDefinition>> {
+        let sound = self.plan.sound(path)?;
+        if self.plan.game == GameId::Halo2
+            && self.settings.h2_remastered
+            && let Some(redirect) = sound.remastered.as_deref()
+            && let Some(r) = self.plan.sound(redirect)
+        {
+            return Some(r);
+        }
+        Some(sound)
+    }
+
+    fn role(&self, owner: OwnerId, producer: ProducerKind, ordinal: u32, part: u32) -> RoleId {
+        RoleId { owner, producer, ordinal, part }
+    }
+
+    /// Give each model variant child the live value of every function it
+    /// reads that an ancestor answers (`SoundPlan::function_sources`), as
+    /// `object_get_function_value` does: a child whose own definition does
+    /// not answer a name, and that has `_object_created_with_parent_bit`,
+    /// returns its parent's value, up the chain (Ares `objects.cpp:4076`;
+    /// Halo 2 `halo2_tag_test` `0x86F2F0`, the bit (`+4` mask
+    /// `0x4000000`) set only by `object_create_children` `0x86D8A0`; Reach
+    /// `reach_tag_test` `0x140D47160`, `+4` mask `0x2000000`; Halo 4
+    /// `0x140E43910` and H2AMP `halo2a_tag_test` `0x140E429E0`, `+16` bit
+    /// 24). Whatever the host supplied on the child for such a name is
+    /// replaced: the game never reads it there. The ancestor's value is its
+    /// own supplied one when it is a present owner that has it, else what
+    /// the host supplied for its locator with
+    /// [`Self::set_ancestor_functions`] (an ancestor that makes no sound is
+    /// no owner: a silent intermediate variant child, whose definition
+    /// answers the name, still answers it in the game). An ancestor with
+    /// neither leaves it unsupplied, so the reader falls back to the rest
+    /// value, which the plan already took from that ancestor
+    /// (`OwnerRest`). A held weapon has no entry (the
+    /// unit's inventory attached it, so it lacks the bit), nor does any
+    /// Halo CE owner (`haloce_mcc_tag_test` `0x803500` reads the object's
+    /// own output slot; no parent walk). Run once per step after the poses'
+    /// functions are in, before anything reads them; every reader
+    /// (`loop_inputs`, `activity_unavailable`, the Wwise loop parameters,
+    /// `attachment_gate`, the RTPC and sweetener rows) reads
+    /// `WorldOwner::functions`.
+    fn resolve_parent_functions(&mut self) {
+        if self.plan.function_sources.is_empty() {
+            return;
+        }
+        let plan = Arc::clone(&self.plan);
+        let mut updates: Vec<(usize, String, Option<f32>)> = Vec::new();
+        for (index, owner) in self.owners.iter().enumerate() {
+            let Some(sources) = plan.function_sources.get(&owner.planned.locator) else { continue };
+            for (name, ancestor) in sources {
+                // The ancestor answers `name` itself, so its own map holds
+                // its value (never one resolved from further up).
+                let value = self
+                    .owners
+                    .iter()
+                    .find(|o| o.present && &o.planned.locator == ancestor)
+                    .and_then(|o| o.functions.get(name).copied())
+                    .or_else(|| self.ancestor_functions.get(ancestor).and_then(|values| values.get(name).copied()));
+                updates.push((index, name.clone(), value));
+            }
+        }
+        for (index, name, value) in updates {
+            let functions = &mut self.owners[index].functions;
+            match value {
+                Some(value) => {
+                    functions.insert(name, value);
+                }
+                None => {
+                    functions.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// The host's live function values for the answering ancestor at
+    /// `locator` ([`SoundPlan::function_sources`] names it), as a pose
+    /// carries an owner's (`OwnerPose::functions`: `0..=1` is active, a
+    /// non-finite value withdraws the name), without a transform: the
+    /// ancestor need not be an owner. A silent intermediate model variant
+    /// child (the turret between a vehicle and the light that reads the
+    /// turret's `spin`) makes no sound, so the plan holds no owner for it,
+    /// yet `object_get_function_value` stops its child's parent walk there
+    /// (Ares `objects.cpp:4076`; H2AMP `halo2a_tag_test` `0x140E429E0`).
+    /// Read at the next step's function resolution
+    /// ([`Self::resolve_parent_functions`]); a present owner's own value
+    /// for the name wins. Values persist until withdrawn or replaced; a
+    /// locator no plan source names is kept and never read.
+    pub fn set_ancestor_functions(&mut self, locator: &OwnerLocator, values: &[(String, f32)]) {
+        let entry = self.ancestor_functions.entry(locator.clone()).or_default();
+        for (name, value) in values {
+            let name = name.to_ascii_lowercase();
+            if value.is_finite() {
+                entry.insert(name, *value);
+            } else {
+                entry.remove(&name);
+            }
+        }
+    }
+
+    /// A loop's inputs from its owner's functions (see [`LoopInputs`]).
+    ///
+    /// A supplied function value is active. A named function the host has
+    /// not supplied evaluates to the attachment's authored rest result: the
+    /// plan's `primary_rest` / `secondary_rest` (the attachment function's
+    /// value with no input, e.g. an `always active` function at rest) when
+    /// the plan read one, else `(0, inactive)`, never full scale: an idle
+    /// vehicle has no driver, and an unoccupied seat and an occupied one at
+    /// zero input are different states (producer-state.md,
+    /// vehicle-inputs.md: the pinned evaluator returns `(0, inactive)` at
+    /// rest in all seven kits; kits.md #3). A loop with no primary scale
+    /// function plays at full scale.
+    ///
+    /// `turn off with` is an enabling condition, not an off switch: the
+    /// loop runs only while the referenced function is active
+    /// (producer-state.md: H2 through H2AMP's `sound_engine_power` with
+    /// `turn off with = driver_seat_occupied`); an unsupplied one closes the
+    /// activity gate whatever the scale.
+    fn loop_inputs(owner: &WorldOwner, l: &OwnerLoop) -> LoopInputs {
+        let read = |name: &Option<String>| name.as_ref().and_then(|n| owner.functions.get(&n.to_ascii_lowercase()).copied());
+        let rest = |v: Option<f32>| v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+        let scale = match &l.primary_scale {
+            None => l.fixed_scale.filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 1.0)),
+            Some(_) => match (read(&l.primary_scale), rest(l.primary_rest)) {
+                (Some(v), _) => v.clamp(0.0, 1.0),
+                (None, Some(at_rest)) => at_rest,
+                (None, None) => 0.0,
+            },
+        };
+        let alternate = read(&l.secondary_scale).or_else(|| l.secondary_scale.as_ref().and(rest(l.secondary_rest))).is_some_and(|v| v > 0.0);
+        let unavailable = Self::activity_unavailable(owner, l.primary_scale.as_ref(), l.primary_rest, l.turn_off_with.as_ref());
+        LoopInputs { scale, alternate, unavailable }
+    }
+
+    /// The function that closes a loop record's activity gate
+    /// ([`LoopInputs::unavailable`]): the primary scale function when the
+    /// host has not supplied it and the plan read no rest result for it,
+    /// else the `turn off with` function when it is named and not
+    /// supplied. `None`: the record is active. Shared by a running loop's
+    /// inputs and the Halo 2 record walk's activity
+    /// (`sound_combined_halo2`, `sound_range_halo2` §4).
+    fn activity_unavailable(owner: &WorldOwner, primary_scale: Option<&String>, primary_rest: Option<f32>, turn_off_with: Option<&String>) -> Option<String> {
+        let supplied = |name: &String| owner.functions.contains_key(&name.to_ascii_lowercase());
+        if let Some(name) = primary_scale
+            && !supplied(name)
+            && !primary_rest.is_some_and(|v| v.is_finite())
+        {
+            return Some(name.clone());
+        }
+        turn_off_with.filter(|g| !g.is_empty() && !supplied(g)).cloned()
+    }
+
+    /// Why a loop may not start yet: its primary scale function is
+    /// unavailable (inactive at rest: the loop activity gate fails, CE
+    /// `0x87b146`, H2 `0x45810a`, H3 `0x180159ae4`, Reach `0x1401fb696`;
+    /// producer-state.md), or, on Halo CE, its named marker does not
+    /// resolve (CE `0x8037a0`: a nonempty name that misses prevents the
+    /// allocation; family-lifetimes.md, producers.md #3).
+    fn loop_gate(&self, index: usize, slot: usize) -> Option<(SilenceReason, String)> {
+        let owner = self.owners.get(index)?;
+        let l = owner.loops.get(slot)?.as_ref()?;
+        if let Some(name) = Self::loop_inputs(owner, l).unavailable {
+            let seat = if self.is_unit(owner) { " (no driver or controller in the preview: a seat-gated loop stays silent)" } else { "" };
+            let what = if l.turn_off_with.as_ref().is_some_and(|g| g.eq_ignore_ascii_case(&name)) && !l.primary_scale.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(&name)) { "`turn off with` function" } else { "scale function" };
+            return Some((SilenceReason::InputUnavailable, format!("{}: {what} `{name}` is not supplied; its rest state is inactive{seat} (producer-state.md, vehicle-inputs.md)", l.looping.path)));
+        }
+        if self.plan.game == GameId::HaloCe
+            && let Some(marker) = l.marker.as_deref().filter(|m| !m.is_empty())
+            && !owner.markers.contains_key(&marker.to_ascii_lowercase())
+        {
+            return Some((SilenceReason::MissingMarker, format!("{}: marker `{marker}` does not resolve; Halo CE allocates nothing (family-lifetimes.md)", l.looping.path)));
+        }
+        if let Some(marker) = effect_location_lost(self.plan.game, owner, l) {
+            return Some((SilenceReason::MissingMarker, format!("{}: effect loop location `{marker}` does not resolve; the slot is not eligible until it does (effect-cadence.md #7, effect-producers.md #10)", l.looping.path)));
+        }
+        // Halo 2: an effect record's loop exists only while the record
+        // walk's range gate refreshes it (`sound_combined_halo2`,
+        // `0x451950` → `0x457FB0`).
+        if let Some(detail) = self.h2_effect_range_gate(index, slot) {
+            return Some((SilenceReason::Retired, detail));
+        }
+        None
+    }
+
+    /// Halo 2 onward: an effect's loop slot is eligible only while its
+    /// location resolves (effect-cadence.md #7: an H2 unbound slot whose
+    /// location lookup fails loses eligibility and regains it when the
+    /// location returns; effect-producers.md #10: a lost location is
+    /// rejected, not moved to the origin). A running slot whose location is
+    /// lost takes its normal stop and a held copy waits for the location
+    /// ([`Self::loop_gate`]); when it returns, the copy starts and replaces
+    /// the stopping one ([`Self::replace_stopping_peers`]).
+    fn gate_effect_loop_locations(&mut self, index: usize, batch: &mut SoundBatch) {
+        let game = self.plan.game;
+        let Some(owner) = self.owners.get(index) else { return };
+        let lost: Vec<(usize, String)> = owner
+            .loops
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, l)| {
+                let l = l.as_ref()?;
+                if l.stopping || l.waiting.is_some() {
+                    return None;
+                }
+                effect_location_lost(game, owner, l).map(|m| (slot, m))
+            })
+            .collect();
+        for (slot, marker) in lost {
+            let (owner_id, held) = {
+                let owner = &self.owners[index];
+                let Some(Some(l)) = owner.loops.get(slot) else { continue };
+                let seed = SoundRandom::seeded(&[u64::from(owner.id.slot), u64::from(owner.id.generation), 0xeffe_0000 | u64::from(l.ordinal), u64::from(l.effect.map_or(0, |e| e.instance)), self.now.tick.0]).0;
+                let held = OwnerLoop { controller: LoopingSoundController::new(self.h2_controller_definition(&l.looping), seed), stopping: false, waiting: Some(SilenceReason::MissingMarker), combined: Combined::No, ..l.clone() };
+                (owner.id, held)
+            };
+            let role = self.role(owner_id, held.producer, held.ordinal, 0);
+            let path = held.looping.path.clone();
+            self.drive_loop(index, slot, LoopDrive::Stop(LoopStop::Normal), batch);
+            self.owners[index].add_loop(held);
+            self.record(Some(role), None, SilenceReason::MissingMarker, format!("{path}: effect loop location `{marker}` lost; the slot stops until it resolves again (effect-cadence.md #7)"));
+        }
+    }
+
+    /// Halo 4 / H2AMP: whether owner `index` has its own emitter (object
+    /// `+604`) for the producers that prefer it
+    /// (`sound_combiners::object_has_emitter`, the pool's every
+    /// allocation traced): a biped always (the preview's units never die);
+    /// a weapon while readied ([`Self::weapon_readied`]); a vehicle while
+    /// its seat walk finds anybody ([`Self::seat_query`]); every other type
+    /// never. `None` only for an owner that is gone or has no object type.
+    fn owner_has_emitter(&self, index: usize) -> Option<bool> {
+        use crate::sound::sound_combiners::{EmitterInputs, EmitterKind, object_has_emitter};
+        let owner = self.owners.get(index)?;
+        let key = owner.planned.kind?;
+        let is = |kind: ObjectType| key == ObjectTypeKey::from(kind);
+        let kind = if is(ObjectType::Biped) {
+            EmitterKind::Biped
+        } else if is(ObjectType::Weapon) {
+            EmitterKind::Weapon
+        } else if is(ObjectType::Vehicle) {
+            EmitterKind::Vehicle
+        } else {
+            EmitterKind::Other
+        };
+        let inputs = EmitterInputs {
+            dead: false,
+            readied: kind == EmitterKind::Weapon && self.weapon_readied(index),
+            seats: if kind == EmitterKind::Vehicle { self.seat_query(index) } else { Default::default() },
+        };
+        Some(object_has_emitter(kind, inputs))
+    }
+
+    /// Names the unit owner `holder` that holds weapon owner `weapon`
+    /// readied in its hands (its current weapon), or `None` when no unit
+    /// holds it any more (dropped, stowed or put away: `0x140F443E0` /
+    /// `0x140EAB010` release the emitter). The game readies only the
+    /// weapon in a unit's hands (`weapon_ready` H4 `0x140EA8880`, from the
+    /// unit's readying `0x140F444B0` and the equipment routine
+    /// `0x140F189B0` that readies the unit's current weapon again,
+    /// `0x140F452C0(unit, unit +1598)`), so a host that poses a weapon in a
+    /// unit's hands names it here, and that weapon has its own emitter
+    /// while the holder is a present unit ([`Self::weapon_readied`]). Both
+    /// hands' weapons count: H2AMP's unit readying `0x140F44130` (Ares
+    /// `unit_action_weapon_ready`, `weapon_actions.cpp:524`) takes the hand
+    /// as its `primary_weapon` argument (`r8b`), stores the weapon in the
+    /// current weapon set at that hand's slot (`unit +0x63A + hand`,
+    /// `0x140F44534`), then calls `weapon_ready` `0x140EA72E0` at
+    /// `0x140F44614` whichever the hand (the argument only picks the unit
+    /// message after it), so a dual wielder's left-hand weapon is readied
+    /// as its right-hand one is; Halo 4 has no dual wielding. A
+    /// weapon `weapon` does not name is ignored.
+    pub fn set_weapon_holder(&mut self, weapon: &OwnerRef, holder: Option<OwnerRef>) {
+        if let Some(index) = self.find_owner(weapon) {
+            self.owners[index].holder = holder;
+        }
+    }
+
+    /// Whether weapon owner `index` is held readied by a unit, which gives
+    /// it an emitter (`weapon_ready` H4 `0x140EA8880`, H2AMP
+    /// `0x140EA72E0`; `sound_combiners::weapon_has_emitter`):
+    ///
+    /// - a weapon a present unit owner holds in its hands
+    ///   ([`Self::set_weapon_holder`]); the preview's units never die (the
+    ///   biped rule), so a present holder is a living one;
+    /// - a model variant child weapon: never (no unit readies it; object
+    ///   creation makes it, `_object_source_parent`);
+    /// - a placed weapon, or the standalone weapon seen from the preview
+    ///   camera: never; in the game a weapon no unit holds lies in the
+    ///   world and has no emitter;
+    /// - the standalone weapon seen from its own first-person camera
+    ///   ([`SoundSettings::first_person`]): readied. **[Preview choice: in
+    ///   the game a first-person weapon is always in the local player's
+    ///   unit's hands, readied; the preview has no unit behind the view, so
+    ///   the view stands for that holder. The game's rule itself, "only a
+    ///   weapon a unit holds", is traced.]**
+    fn weapon_readied(&self, index: usize) -> bool {
+        if !self.owner_is(index, ObjectType::Weapon) {
+            return false;
+        }
+        let held = self.owners[index].holder.as_ref().and_then(|h| self.find_owner(h)).is_some_and(|h| h != index && self.is_unit(&self.owners[h]));
+        held || self.is_first_person(index)
+    }
+
+    /// The standalone root vehicle a local player drives in the preview:
+    /// the root vehicle under the "Player controlled" toggle
+    /// ([`Self::is_player`]). The preview spawns no driver; the toggle on
+    /// a vehicle stands for a local player's unit seated in it. **[inferred:
+    /// that the toggle seats the player's unit in the vehicle; the game's
+    /// rule over a seated unit is traced (`sound_combiners::vehicle_seat_query`).]**
+    fn player_driven_vehicle(&self) -> Option<usize> {
+        let root = self.find_owner(&OwnerRef::Root)?;
+        (self.is_player(root) && self.owner_is(root, ObjectType::Vehicle)).then_some(root)
+    }
+
+    /// The seat walk's view of every owner (`sound_combiners::SeatNode`):
+    /// a child's parent, whether it is a unit; plus the driver
+    /// [`Self::player_driven_vehicle`] stands for, a unit with a local
+    /// player seated in that vehicle.
+    ///
+    /// - `seat_link` (`_object_created_with_parent_bit`): every present
+    ///   model variant child. Object creation sets the bit for an object
+    ///   whose source is `_object_source_parent` (H4 `0x140E48050` at
+    ///   `0x140E489A7`), and only a detach clears it (Ares
+    ///   `object_detach_immediate`); the preview's children
+    ///   ([`OwnerLocator::Child`]) are their parent's model variant children
+    ///   (`sound_scene`, `variant_children`), made with the parent and never
+    ///   detached, except a held weapon (`PlannedOwner::held`), which the
+    ///   unit's inventory made and attached, so it lacks the bit. So a
+    ///   turret that is its vehicle's variant child climbs to the vehicle,
+    ///   and the vehicle looks into the turret's own unit children.
+    /// - `top_level_for_aoe_damage`: the owner's own unit definition's
+    ///   `flags` option (`PlannedOwner::top_level_for_aoe_damage`, read by
+    ///   name by `sound_scene::unit_top_level_for_aoe_damage`; H4
+    ///   `0x140E6B584`): a variant child unit that has it stops the climb.
+    /// - `has_actor` (`actor_index`, `+1156`): never; the preview runs no AI.
+    /// - `has_player`: only the driver node; none of the preview's owners
+    ///   is a player's unit while seated (only the standalone root can be,
+    ///   and it has no parent).
+    fn seat_nodes(&self) -> Vec<crate::sound::sound_combiners::SeatNode> {
+        use crate::sound::sound_combiners::SeatNode;
+        let by_locator: HashMap<&OwnerLocator, usize> = self.owners.iter().enumerate().filter(|(_, o)| o.present).map(|(i, o)| (&o.planned.locator, i)).collect();
+        let mut nodes: Vec<SeatNode> = self
+            .owners
+            .iter()
+            .map(|o| SeatNode {
+                parent: match &o.planned.locator {
+                    OwnerLocator::Child { parent, .. } => by_locator.get(&**parent).copied(),
+                    _ => None,
+                },
+                is_unit: o.present && self.is_unit(o),
+                seat_link: o.present && o.planned.held.is_none() && matches!(o.planned.locator, OwnerLocator::Child { .. }),
+                top_level_for_aoe_damage: o.planned.top_level_for_aoe_damage,
+                ..SeatNode::default()
+            })
+            .collect();
+        if let Some(vehicle) = self.player_driven_vehicle() {
+            nodes.push(SeatNode { parent: Some(vehicle), is_unit: true, has_player: true, local_player: true, ..SeatNode::default() });
+        }
+        nodes
+    }
+
+    /// The vehicle seat query on owner `vehicle` (H4 `0x140F20770`, H2AMP
+    /// `0x140F1F680`; `sound_combiners::vehicle_seat_query`) over
+    /// [`Self::seat_nodes`].
+    fn seat_query(&self, vehicle: usize) -> crate::sound::sound_combiners::SeatQuery {
+        crate::sound::sound_combiners::vehicle_seat_query(&self.seat_nodes(), vehicle)
+    }
+
+    /// Whether an owner is a unit (a biped, vehicle or giant).
+    fn is_unit(&self, owner: &WorldOwner) -> bool {
+        let unit = |kind: ObjectType| owner.planned.kind == Some(ObjectTypeKey::from(kind));
+        unit(ObjectType::Biped) || unit(ObjectType::Vehicle) || unit(ObjectType::Giant)
+    }
+
+    /// How late a one-shot may start, from its class's `cache miss mode`.
+    ///
+    /// `postpone` waits for the recording (all four tested titles reached
+    /// selection at 301 ms; h3-cold-admission.md #3: class 33 still waiting
+    /// at 350 ms). `discard` drops a sound still pending past the title's
+    /// window: 250 ms for Halo 3, ODST and Reach (audio-clock.md, stop at
+    /// 251), the first pending scan for Halo 2 (audio-clock.md: `0x47cf80`
+    /// stopped it at the first miss, tested at 1 ms; h2-pending.md: the
+    /// non-postponing control took reason 14 and was deleted before channel
+    /// admission, and a later ready cache entry did not start it; one world
+    /// update here). Rechecked against h2-cue-channels.md / h2-cue-pool.md:
+    /// the Marine cues that wait for readiness are class 20, `postpone`, so
+    /// they keep waiting (and bind late) under the postpone arm above; only
+    /// `discard` classes are cut at the first scan.
+    /// Halo CE stops it at its first due pending scan too (`0x881B80`);
+    /// both through [`discard_window_ms`] with one world update. Wwise titles
+    /// do their own pending handling (posts keep 250 ms). A sound with no
+    /// class discards.
+    fn one_shot_lateness_ms(&self, class: Option<&SoundClass>) -> f32 {
+        let mode = class.map_or(CacheMissMode::Discard, |c| c.cache_miss_mode);
+        discard_window_ms(self.plan.game, mode, 1000.0 / self.tick_rate.max(1.0))
+    }
+
+    /// The fade shape of a classic loop voice whose sound is of `class`: the
+    /// class's loop fade mode (`loop fade out is linear`, Halo 2 through
+    /// Reach; [`FadeCurve::loop_fade`]); a sound with no class takes the
+    /// title's classic shape.
+    fn loop_fade_curve(&self, class: Option<&SoundClass>) -> FadeCurve {
+        match class {
+            Some(c) => FadeCurve::loop_fade(self.plan.game, c.loop_fade_curve()),
+            None => FadeCurve::classic(self.plan.game),
+        }
+    }
+
+    /// What `sound`'s class gives admission: its priority and limits, and
+    /// contract 5's flags (`don't promote priority by proximity` 0x2000,
+    /// `is speech`, Reach's `max sounds per class`). No class: none (priority
+    /// 0, unlimited, not promoted).
+    fn class_rules(&self, sound: &SoundDefinition) -> ClassRules {
+        match self.plan.classes.class(sound.class) {
+            Some(c) => ClassRules::from_class(c, !c.no_proximity_promotion, c.is_speech, c.max_sounds_per_class),
+            None => ClassRules::without_class(),
+        }
+    }
+
+    /// The admission identity of owner `index` (its slot and generation:
+    /// a recreated owner is another owner); `None` unowned.
+    fn owner_identity(&self, owner: Option<usize>) -> Option<u64> {
+        owner.and_then(|i| self.owners.get(i)).map(|o| (u64::from(o.id.slot) << 32) | u64::from(o.id.generation))
+    }
+
+    /// The speaker owner `owner` speaks for: the root of its attachment
+    /// chain, followed through live parents only (reach-speech.md: the
+    /// object tracker's callback `0x1401ee660` → `0x140d48420` walks the
+    /// parent at object `+20` while the attached flag `0x02000000` is set;
+    /// a child's owner here is attached to its parent; a parent that is no
+    /// longer present ends the walk, as a missing peer did not match). The
+    /// walk runs when the candidate is built, at admission of a ready
+    /// request (the callback first ran at ready admission). `None` when
+    /// unowned.
+    fn speaker_identity(&self, owner: Option<usize>) -> Option<u64> {
+        let mut index = owner?;
+        for _ in 0..64 {
+            let OwnerLocator::Child { parent, .. } = &self.owners.get(index)?.planned.locator else { break };
+            match self.find_owner(&OwnerRef::Locator((**parent).clone())) {
+                Some(p) => index = p,
+                None => break,
+            }
+        }
+        self.owner_identity(Some(index))
+    }
+
+    /// `request` of `sound` as an admission candidate, placed at `spatial`.
+    fn candidate(&self, request: RequestId, sound: &SoundDefinition, owner: Option<usize>, spatial: &VoiceSpatial, looping: bool) -> Candidate {
+        Candidate {
+            request: request.serial,
+            owner: self.owner_identity(owner),
+            speaker: self.speaker_identity(owner),
+            definition: sound.path.clone(),
+            class: sound.class,
+            rules: self.class_rules(sound),
+            encoding: encoding_of(sound.encoding),
+            spatialized: spatial.spatialized,
+            high_rate: sound.ce_44khz,
+            distance: spatial.distance,
+            subpriority: sound.sub_priority,
+            // The rule this request was selected under (Reach
+            // `0x1400CAA40`); `-1` for none.
+            promotion_rule: self.promoted_rules.get(&request).copied().unwrap_or(-1),
+            looping,
+        }
+    }
+
+    /// Remember the Reach promotion rule `request` was selected under (its
+    /// admission candidate's, sound `+216`), when it has one (`rule ≥ 0`),
+    /// keeping only the rules of requests still live or held.
+    fn note_promotion(&mut self, request: RequestId, rule: i8) {
+        if rule < 0 {
+            return;
+        }
+        let held: HashSet<RequestId> = self.held.iter().map(|h| h.request).collect();
+        let live = &self.live;
+        self.promoted_rules.retain(|id, _| live.contains_key(id) || held.contains(id));
+        self.promoted_rules.insert(request, rule);
+    }
+
+    /// Ask the title's channel admission for `request` (spec §8.3;
+    /// [`sound_admission`]: the class limits first, then a channel of a
+    /// compatible type, free or won from the weakest incumbent; Halo CE,
+    /// Halo 2, Halo 3 / ODST and Reach each by their own measured rules;
+    /// Halo 4 and H2AMP admit inside Wwise). Whether it holds a channel.
+    ///
+    /// A refusal is recorded as `GameLimit` with the rule and its native
+    /// stop reason (`record_refusal`: once per request; a virtual loop
+    /// asking again is not re-recorded). Every incumbent it displaced is
+    /// stopped ([`Self::displace`]).
+    #[allow(clippy::too_many_arguments)]
+    fn admit(&mut self, request: RequestId, role: RoleId, sound: &SoundDefinition, owner: Option<usize>, spatial: &VoiceSpatial, looping: bool, now_ms: f64, record_refusal: bool, batch: &mut SoundBatch) -> bool {
+        self.admit_checked(request, role, sound, owner, spatial, looping, now_ms, record_refusal, batch).is_ok()
+    }
+
+    /// [`Self::admit`], with the refusal's rule.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_checked(&mut self, request: RequestId, role: RoleId, sound: &SoundDefinition, owner: Option<usize>, spatial: &VoiceSpatial, looping: bool, now_ms: f64, record_refusal: bool, batch: &mut SoundBatch) -> Result<(), StopReason> {
+        if self.is_wwise() {
+            return Ok(());
+        }
+        let game = self.plan.game;
+        let candidate = self.candidate(request, sound, owner, spatial, looping);
+        match self.admission.admit(game, &candidate, now_ms) {
+            sound_admission::Admission::Admitted { evicted, .. } => {
+                for (victim, reason) in evicted {
+                    self.displace(RequestId { world: self.id, serial: victim }, reason, sound, request, batch);
+                }
+                Ok(())
+            }
+            sound_admission::Admission::Refused(reason) => {
+                if record_refusal {
+                    let class = self.plan.classes.class(sound.class).map_or_else(|| "none".to_owned(), |c| c.name.clone());
+                    let what = if looping && refused_loop_sound_is_lost(game) {
+                        // `refused_loop_sound_is_lost`: CE `0x881B80` →
+                        // `0x886030`; H2 `0x42C5E0` → `0x4326E0` reason 7;
+                        // Ares `sound_manager.cpp:3483`; Reach `0x1400c6430`
+                        // → `0x1400cf7d0`.
+                        "deleted; its track starts a new sound at the loop's next refresh"
+                    } else if looping {
+                        "kept virtual until a channel frees"
+                    } else if reason == StopReason::NoChannel && sound_admission::exhaustion_keeps_eligible(game) {
+                        "kept eligible; it asks again each update (voice-onset.md)"
+                    } else {
+                        "not played"
+                    };
+                    self.record(Some(role), Some(request), SilenceReason::GameLimit, format!("{}: refused a channel by {} (class {class}); {what}", sound.path, stop_rule(game, reason)));
+                }
+                Err(reason)
+            }
+        }
+    }
+
+    /// Stop `victim`, displaced by `challenger` (a `by` sound) under
+    /// `reason`, with no fade (h3-channels.md "What eviction releases").
+    /// Recorded as `GameLimit` with the incumbent, the challenger and the
+    /// rule.
+    ///
+    /// - A one-shot stops at once and is forgotten.
+    /// - A loop's track voice is stopped too, not kept as a silent session
+    ///   voice: the games delete a preempted sound and notify its tracker
+    ///   (H3 `0x1800AB4F0` delivers the stop reason and deletes the datum,
+    ///   h3-capacity.md "Deferred notification"; Reach retired the
+    ///   displaced `sparky` with reason 12, reach-channels.md), and the
+    ///   loop tracker clears the track's primary sound (Ares
+    ///   `looping_sound_stop`, Reach `0x14026ED50`). The loop keeps its
+    ///   logical state and starts the track again as a new sound at its
+    ///   next update ([`LoopingSoundController::lose_voice`]); that sound
+    ///   asks admission again and, refused, is deleted in its turn on Halo
+    ///   CE, Halo 2, Halo 3 and Reach (the track tries again at each update,
+    ///   [`refused_loop_sound_is_lost`]) or held without a session voice
+    ///   until a channel frees elsewhere ([`Self::readmit`]). It returns from a new
+    ///   body permutation's chunk 0 with the 500 ms fade-back-in, not at the
+    ///   elapsed phase (Ares `looping_sound_manager.cpp:720–812`; Reach
+    ///   `0x140273020`).
+    /// - Any other loop voice (an overlap, a stopping loop's voice) is
+    ///   stopped and kept until its `Ended` reaches its controller.
+    fn displace(&mut self, victim: RequestId, reason: StopReason, by: &SoundDefinition, challenger: RequestId, batch: &mut SoundBatch) {
+        let rule = stop_rule(self.plan.game, reason);
+        let Some(r) = self.live.get(&victim) else { return };
+        let (role, path, persistent, kind) = (r.role, r.sound.path.clone(), r.persistent, r.kind.clone());
+        let fade_ms = self.preemption_fade_ms(reason, r.started);
+        batch.push(SoundOp::Cancel { request: victim, fade_ms });
+        if persistent {
+            let track = self.loop_controller_mut(&kind, victim).and_then(|controller| controller.lose_voice(victim));
+            match track {
+                Some(_) => {
+                    // The controller forgot the voice: its late `Ended`
+                    // is only counted.
+                    self.live.remove(&victim);
+                    self.record(Some(role), Some(victim), SilenceReason::GameLimit, format!("{path}: lost its channel to {} ({challenger}) under {rule}; voice stopped, its track starts a new sound when a channel frees", by.path));
+                }
+                None => {
+                    if let Some(r) = self.live.get_mut(&victim) {
+                        r.channel = false;
+                        r.retired = true;
+                    }
+                    self.record(Some(role), Some(victim), SilenceReason::GameLimit, format!("{path}: lost its channel to {} ({challenger}) under {rule}; voice stopped", by.path));
+                }
+            }
+            return;
+        }
+        // An impulse is forgotten now (its late `Ended` is only counted); a
+        // loop's detail stays until its `Ended` reaches its controller.
+        if matches!(kind, RequestKind::Impulse { .. }) {
+            self.live.remove(&victim);
+            self.wwise_posts.remove(&victim);
+            self.external_sources.remove(&victim);
+        }
+        self.record(Some(role), Some(victim), SilenceReason::GameLimit, format!("{path}: replaced by {} ({challenger}) under {rule}", by.path));
+    }
+
+    /// How fast a displaced voice stops: Reach's replaced speech line over
+    /// [`REACH_SPEECH_STOP_FADE_MS`]; a running voice in Halo 3 and Reach
+    /// (the session reported its piece started, `started`, and the scene is
+    /// not paused — a paused platform voice was stopped and its running
+    /// flag cleared) over [`RUNNING_VOICE_RELEASE_MS`]; anything else at
+    /// once ([`PREEMPTION_FADE_MS`]). Halo 2 (`AIL_end_sample`) and ODST
+    /// (`Stop` + `FlushSourceBuffers`) always stop at once: their platform
+    /// stops request no release ([`PREEMPTION_FADE_MS`] has the addresses).
+    /// Halo CE stops at once as well (DirectSound `Stop`, or a silenced
+    /// ring; [`PREEMPTION_FADE_MS`]). Halo 4 and H2AMP never reach here
+    /// (the world displaces no Wwise post); their middleware limiter kills
+    /// with a zero transition ([`WWISE_LIMIT_KILL_TRANSITION_MS`]).
+    pub(crate) fn preemption_fade_ms(&self, reason: StopReason, started: bool) -> f32 {
+        match self.plan.game {
+            GameId::HaloReach if reason == StopReason::Speech => REACH_SPEECH_STOP_FADE_MS,
+            GameId::Halo3 | GameId::HaloReach if started && !self.paused => RUNNING_VOICE_RELEASE_MS,
+            GameId::Halo4 | GameId::Halo2Amp => WWISE_LIMIT_KILL_TRANSITION_MS,
+            // Halo CE, Halo 2, ODST, and Halo 3 / Reach voices not running.
+            // Campaign Evolved and Halo 5 have no traced stop [inferred].
+            _ => PREEMPTION_FADE_MS,
+        }
+    }
+
+    /// Reach: ambience handle `id`'s slewed scale, the sound scale its
+    /// background voices play at (`0x1401F36C0`'s `+8`, which
+    /// `game_looping_sound_get_source` gives the loop as its scale; see
+    /// [`crate::sound::sound_environment_state::AmbienceLevel`]). `None` for
+    /// the other titles and for a handle without Reach channels.
+    fn background_scale(&self, id: u32) -> Option<f32> {
+        (self.plan.game == GameId::HaloReach).then(|| self.environment.ambience.channels_of(id).map(|(scale, _)| scale)).flatten()
+    }
+
+    /// [`Self::background_scale`] of the ambience handle whose background
+    /// loop owns `request`.
+    fn background_request_scale(&self, request: RequestId) -> Option<f32> {
+        if self.plan.game != GameId::HaloReach {
+            return None;
+        }
+        let id = self.environment.backgrounds.iter().find_map(|(id, voice)| match voice {
+            BackgroundVoice::Classic(controller) if controller.owns(request) => Some(*id),
+            _ => None,
+        })?;
+        self.background_scale(id)
+    }
+
+    /// The classic loop controller that owns `request` of `kind`: an
+    /// owner's loop or an ambience handle's background loop.
+    fn loop_controller_mut(&mut self, kind: &RequestKind, request: RequestId) -> Option<&mut LoopingSoundController> {
+        match *kind {
+            RequestKind::Loop { owner, slot } => self.owners.get_mut(owner)?.loops.get_mut(slot)?.as_mut().map(|l| &mut l.controller),
+            RequestKind::Background => self.environment.backgrounds.iter_mut().find_map(|(_, voice)| match voice {
+                BackgroundVoice::Classic(controller) if controller.owns(request) => Some(controller),
+                _ => None,
+            }),
+            RequestKind::Impulse { .. } => None,
+        }
+    }
+
+    /// What owner `index`'s loop `slot` needs to decide whether a new track
+    /// sound may be created ([`LoopContext::track_sound_gate`]), or `None`
+    /// where the title has no such gate:
+    ///
+    /// - Halo 2 and Halo 3 test the loop's source against each listener
+    ///   before creating a track sound (Halo 2 `0x4F2010` → `0x433370` with
+    ///   minimum 0 and the maximum of `0x4320B0`; Ares
+    ///   `looping_sound_new_sound` → `source_really_audible`; ODST the same,
+    ///   `0x140571250` → `0x14033D700`). Halo 3 and ODST also test the
+    ///   sound's silence distance and the cluster test
+    ///   ([`crate::sound::sound_loops_halo3::track_sound_admitted`]). Reach
+    ///   was not read for this path ([`track_sounds_gate_on_range`]).
+    /// - Halo 2's test includes the cluster audibility test `0x4F0AE0`
+    ///   ([`ClusterGate`]).
+    /// - A combined loop's host (Halo 2 `combine all 3d playback`): every
+    ///   instance's refresh copies its own source into the shared loop
+    ///   (`0x4F3B30`: the source copy precedes the track walk) and then
+    ///   tries `0x4F2010` for each track without a sound, so a track sound
+    ///   is created at the first refresh of the update whose source passes;
+    ///   the gate is each refreshing instance's source, any of which
+    ///   admits. A member drives nothing.
+    /// - The first-person view's own object is unspatialized (`0x433370`
+    ///   takes any listener for a source that is not 3D when its minimum,
+    ///   here 0, is not above 0.001): no gate.
+    fn track_range(&self, index: usize, slot: usize) -> Option<TrackRange> {
+        // Halo 3 / ODST test the first-person view's own (unspatialized)
+        // source too: it is heard only with a silence distance of at most
+        // 0.001 (`source_audible_internal`; [`Self::track_source`]).
+        if !track_sounds_gate_on_range(self.plan.game) || (self.is_first_person(index) && !crate::sound::sound_loops_halo3::applies(self.plan.game)) {
+            return None;
+        }
+        let owner = self.owners.get(index)?;
+        let l = owner.loops.get(slot)?.as_ref()?;
+        let sources = match l.combined {
+            Combined::No => vec![self.track_source(owner, l)],
+            Combined::Member => return None,
+            Combined::Host => self
+                .owners
+                .iter()
+                .filter(|o| o.present)
+                .flat_map(|o| o.loops.iter().flatten().map(move |m| (o, m)))
+                .filter(|(_, m)| m.combined != Combined::No && !m.stopping && m.waiting.is_none() && m.looping.path.eq_ignore_ascii_case(&l.looping.path))
+                .map(|(o, m)| self.track_source(o, m))
+                .collect(),
+        };
+        Some(TrackRange { sources })
+    }
+
+    /// One instance's source as [`Self::track_range`] tests it.
+    fn track_source(&self, owner: &WorldOwner, l: &OwnerLoop) -> TrackSource {
+        let position = Self::owner_point(owner, l.marker.as_deref());
+        let (volume, placement) = owner.planned.sound_scenery.unwrap_or((SoundVolume::Sphere, None));
+        let up = [owner.transform[6], owner.transform[7], owner.transform[8]];
+        // Halo 3 / ODST: the first-person view's own source is unspatialized
+        // (Ares `game_sound.cpp:3154`: `update_spatialization_if_first_
+        // person` turns the attached loop's absolute mode to none), so
+        // `source_audible_internal` admits it when the silence distance is
+        // at most 0.001 (`sound_manager.cpp:1559–1566`; ODST `0x14033D300`:
+        // `a2 > 0.001`), with no distance or cluster test. An `always
+        // spatialize` loop is put back to absolute with `don't obstruct`
+        // (`:3157–3160`): distance zero here, no cluster test.
+        if crate::sound::sound_loops_halo3::applies(self.plan.game) && self.settings.first_person && matches!(owner.planned.locator, OwnerLocator::Standalone { .. }) {
+            return TrackSource {
+                distance: Some(0.0),
+                override_bounds: placement.and_then(|p| p.distance_bounds()),
+                cluster: ClusterGate::Open,
+                halo3_cluster: crate::sound::sound_loops_halo3::ClusterPath::Open,
+                spatialized: l.looping.flags.always_spatialize,
+            };
+        }
+        TrackSource {
+            spatialized: true,
+            distance: volume_distance(volume, position, up, self.listener.position),
+            override_bounds: placement.and_then(|p| p.distance_bounds()),
+            cluster: self.h2_loop_source_gate(owner),
+            halo3_cluster: match self.plan.obstruction.as_ref() {
+                Some(world) if crate::sound::sound_loops_halo3::applies(self.plan.game) => crate::sound::sound_loops_halo3::cluster_path(world, self.listener.position, Self::owner_origin(owner)),
+                _ => crate::sound::sound_loops_halo3::ClusterPath::Open,
+            },
+        }
+    }
+
+    /// An owner's origin: the point the Halo 3 / ODST cluster path and
+    /// Halo 2's one-shot cluster test locate it by, and Halo 2's loop
+    /// source where the plan has no root sphere for it
+    /// ([`Self::h2_loop_source_gate`]).
+    fn owner_origin(owner: &WorldOwner) -> [f32; 3] {
+        [owner.transform[9], owner.transform[10], owner.transform[11]]
+    }
+
+    /// Halo 2: the cluster gate of a loop source on `owner`. The source
+    /// takes the location of the owner's ultimate parent (`0x44FBC0` →
+    /// `0x86F580` reads `+40` of `0x86FB50`'s root) **[traced:
+    /// `halo2_tag_test` `0x44FBC0`, `0x86F580`, `0x86FB50`]**, the cluster
+    /// the root connected to the map in ([`Self::h2_root_location`]). An
+    /// owner whose root has no planned sphere (a standalone object, a plan
+    /// made without one) is located by its own origin.
+    fn h2_loop_source_gate(&self, owner: &WorldOwner) -> ClusterGate {
+        match self.h2_root_location(owner) {
+            Some(location) => self.h2_cluster_gate_from(location),
+            None => self.h2_cluster_gate(Self::owner_origin(owner)),
+        }
+    }
+
+    /// Halo 2: the cluster `owner`'s root object is connected in, `None`
+    /// where the plan has no sphere for its root or there is no level
+    /// geometry: the root's [`H2RootConnection`], or before the first
+    /// update's connection, the cluster it would be created in.
+    fn h2_root_location(&self, owner: &WorldOwner) -> Option<Option<ClusterReference>> {
+        if self.plan.game != GameId::Halo2 {
+            return None;
+        }
+        let root = crate::sound::sound_range_halo2::root_of(&owner.planned.locator);
+        let sphere = self.plan.halo2_root_spheres.get(root)?;
+        let world = self.plan.obstruction.as_deref()?;
+        if let Some(connection) = self.h2_connections.get(root) {
+            return Some(connection.location);
+        }
+        let (centre, radius, origin) = self.h2_root_sphere(root, sphere);
+        Some(world.h2_object_location(centre, radius, origin, true))
+    }
+
+    /// A Halo 2 root's bounding sphere and origin now: the root owner's
+    /// posed transform and node zero ([`OwnerPose::node_zero`]) while it is
+    /// present, else the planned ones (a root that makes no sound is no
+    /// owner, and is not posed).
+    fn h2_root_sphere(&self, root: &OwnerLocator, sphere: &crate::sound::sound_scene::Halo2RootSphere) -> ([f32; 3], f32, [f32; 3]) {
+        let owner = self.owners.iter().find(|o| o.present && &o.planned.locator == root);
+        let transform = owner.map_or(sphere.transform, |o| o.transform);
+        let node_zero = owner.and_then(|o| o.miss_frame).unwrap_or_else(|| sphere.node_zero.map_or(transform, |n| compose(&transform, &n)));
+        let (centre, radius) = sphere.world(&transform, &node_zero);
+        (centre, radius, [transform[9], transform[10], transform[11]])
+    }
+
+    /// Halo 2: connect each planned root to the map, or reconnect it
+    /// after it moved ([`H2RootConnection::update`]), once per update after
+    /// the poses.
+    fn connect_h2_roots(&mut self) {
+        if self.plan.game != GameId::Halo2 {
+            return;
+        }
+        let Some(world) = self.plan.obstruction.clone() else { return };
+        let plan = Arc::clone(&self.plan);
+        for (root, sphere) in &plan.halo2_root_spheres {
+            let (centre, radius, origin) = self.h2_root_sphere(root, sphere);
+            let next = H2RootConnection::update(self.h2_connections.get(root).copied(), centre, radius, origin, &world);
+            self.h2_connections.insert(root.clone(), next);
+        }
+    }
+
+    /// Halo 3 / ODST: `sound_occluded_simply`'s clusters between the
+    /// listener and a source at `origin`
+    /// ([`crate::sound::sound_loops_halo3::cluster_path`]); `Open` for the
+    /// other titles and without an obstruction world.
+    fn halo3_cluster_path(&self, origin: [f32; 3]) -> crate::sound::sound_loops_halo3::ClusterPath {
+        match self.plan.obstruction.as_ref() {
+            Some(world) if crate::sound::sound_loops_halo3::applies(self.plan.game) => crate::sound::sound_loops_halo3::cluster_path(world, self.listener.position, origin),
+            _ => crate::sound::sound_loops_halo3::ClusterPath::Open,
+        }
+    }
+
+    /// Halo 2's cluster audibility test of a 3D source at `origin`
+    /// (`halo2_tag_test` `0x4F0AE0`, inside `0x433370`; Ares
+    /// `sound_occluded_simply`, `game_sound_transmission.cpp:185`), up to
+    /// the distance term ([`ClusterGate::occludes`]): with the listener's
+    /// and the source's clusters both known, one cluster (or one leaf) is
+    /// audible; otherwise the BSP's cluster distance between them
+    /// (`0x450C20` → `0x52BA50`,
+    /// [`crate::sound::sound_obstruction::ObstructionWorld::h2_cluster_distance_between`])
+    /// scaled by `nearest / maximum` must stay below 256. Either cluster
+    /// unknown (`−1`: outside every cluster) is inaudible.
+    ///
+    /// [`ClusterGate::Open`] (no test) for the other titles and where the
+    /// preview has no Halo 2 cluster distances (a standalone object, a BSP
+    /// with neither distance source): the game's test needs them.
+    fn h2_cluster_gate(&self, origin: [f32; 3]) -> ClusterGate {
+        match self.plan.obstruction.as_ref() {
+            Some(world) if self.plan.game == GameId::Halo2 && world.has_h2_cluster_distances() => self.h2_cluster_gate_from(world.locate(origin)),
+            _ => ClusterGate::Open,
+        }
+    }
+
+    /// [`Self::h2_cluster_gate`] of a source already located in `source`
+    /// (`None`: outside every cluster).
+    fn h2_cluster_gate_from(&self, source: Option<ClusterReference>) -> ClusterGate {
+        if self.plan.game != GameId::Halo2 {
+            return ClusterGate::Open;
+        }
+        let Some(world) = self.plan.obstruction.as_ref().filter(|w| w.has_h2_cluster_distances()) else { return ClusterGate::Open };
+        let (Some(listener), Some(source)) = (world.locate(self.listener.position), source) else { return ClusterGate::Closed };
+        if listener == source {
+            return ClusterGate::Open;
+        }
+        world.h2_cluster_distance_between(listener, source).map_or(ClusterGate::Open, ClusterGate::Path)
+    }
+
+    /// Halo 2 and Halo 3: whether a running loop voice (a track's, an
+    /// overlap's or a detail's) still has a listener, the per-sound
+    /// update's test (`halo2_tag_test` `0x42D6A0` → `0x433370`; Ares
+    /// `sound_manager.cpp:3404`, `source_audible_internal`): the nearest
+    /// listener at least the minimum away and within the sound's maximum
+    /// (the source's override when set, else the sound's, `0x4E78C0`),
+    /// and through the cluster test (Halo 2 [`Self::h2_cluster_gate`],
+    /// Halo 3 [`Self::halo3_cluster_path`]; skipped for a `never obstruct`
+    /// sound, whose source `0x42D6A0` / Ares `sound_manager.cpp:3399` marks
+    /// `don't obstruct`). The minimum is Halo 2's inner silence distance
+    /// (`0x4E8030`, [`h2_silence_distance`]), Halo 3's zero. Halo 3's
+    /// track primary sounds never reach this test: their tracker stops
+    /// them first ([`Self::stop_untracked_halo3_track_voices`]). An
+    /// unspatialized voice (the first-person view's own object, a combined
+    /// loop's track voice, a class played without position) has a listener
+    /// when the minimum is not above 0.001 (`0x433370`'s non-3D branch).
+    /// `None` where the title has no such test or `r` is not an owner
+    /// loop's voice.
+    fn running_audible(&self, r: &LiveRequest) -> Option<bool> {
+        let game = self.plan.game;
+        if !inaudible_fade_applies(game) {
+            return None;
+        }
+        let RequestKind::Loop { owner, slot } = r.kind else { return self.one_shot_audible(r) };
+        let o = self.owners.get(owner).filter(|o| o.present)?;
+        // Halo 3 / ODST: an untracked track impulse outlives its loop and is
+        // tested where it stays (`LiveRequest::untracked_position`).
+        let l = o.loops.get(slot).and_then(Option::as_ref);
+        if l.is_none() && r.untracked_position.is_none() {
+            return None;
+        }
+        let sound = &r.sound;
+        let class = self.plan.classes.class(sound.class);
+        let minimum = if game == GameId::Halo2 { h2_silence_distance(sound, class) } else { 0.0 };
+        let unspatialized = self.is_first_person(owner) || l.is_some_and(|l| l.combined == Combined::Host && r.offset.is_none()) || class.is_some_and(|c| c.nonspatial);
+        // ODST: `refresh_sounds`' test is `source_audible_internal(…) ==
+        // NONE || !0x140337F00(definition, source)` for every sound it
+        // reaches, spatialized or not (`atlas_tag_test` `0x140335FA0`).
+        let class_admits = self.odst_class_admits(sound, !unspatialized);
+        if unspatialized {
+            return Some(minimum <= 0.001 && class_admits);
+        }
+        if !class_admits {
+            return Some(false);
+        }
+        let position = r.untracked_position.unwrap_or_else(|| self.request_position(&r.kind, l.and_then(|l| l.marker.as_deref()), r.offset));
+        let origin = r.untracked_position.unwrap_or_else(|| Self::owner_origin(o));
+        let (volume, placement) = o.planned.sound_scenery.unwrap_or((SoundVolume::Sphere, None));
+        let up = [o.transform[6], o.transform[7], o.transform[8]];
+        let Some(distance) = volume_distance(volume, position, up, self.listener.position) else { return Some(false) };
+        if distance * distance < minimum * minimum {
+            return Some(false);
+        }
+        let maximum = crate::sound::game_sound_spatialization::sound_distance_bounds(game, sound, class, placement.and_then(|p| p.distance_bounds())).maximum;
+        // Halo 3 / ODST: `source_audible_internal` with silence zero and
+        // `sound_occluded_simply` unless `never obstruct` (Ares
+        // `sound_manager.cpp:3399–3404`;
+        // crate::sound::sound_loops_halo3::running_sound_audible).
+        if crate::sound::sound_loops_halo3::applies(game) {
+            return Some(crate::sound::sound_loops_halo3::running_sound_audible(Some(distance), maximum, self.halo3_cluster_path(origin), sound.flags.never_obstruct));
+        }
+        // Halo 2: the loop source's cluster is its root's
+        // (`h2_loop_source_gate`); a voice playing on where its owner was
+        // is located by that point.
+        if !sound.flags.never_obstruct {
+            let gate = match r.untracked_position {
+                Some(point) => self.h2_cluster_gate(point),
+                None => self.h2_loop_source_gate(o),
+            };
+            if gate.occludes(distance, maximum) {
+                return Some(false);
+            }
+        }
+        Some(distance * distance <= maximum * maximum)
+    }
+
+    /// Halo 2 and Halo 3: [`Self::running_audible`] for a one-shot (the
+    /// per-sound update visits every playing sound, `halo2_tag_test`
+    /// `0x42D6A0`; Ares `sound_manager.cpp:3404`): a playing, positional,
+    /// third-person impulse
+    /// ([`crate::sound::sound_range_halo2::one_shot_fade_tested`]) has a
+    /// listener when [`crate::sound::sound_range_halo2::listener_qualifies`]
+    /// from its point (its owner's marker, or where a detached one fired),
+    /// with Halo 2's inner silence distance and cluster test as for loops.
+    /// `None` for anything else.
+    fn one_shot_audible(&self, r: &LiveRequest) -> Option<bool> {
+        use crate::sound::sound_range_halo2::{OneShotVoice, listener_qualifies, one_shot_fade_tested};
+        let RequestKind::Impulse { owner, marker } = &r.kind else { return None };
+        let game = self.plan.game;
+        let sound = &r.sound;
+        let class = self.plan.classes.class(sound.class);
+        let voice = OneShotVoice { started: r.started, retired: r.retired, positional: !class.is_some_and(|c| c.nonspatial), first_person: owner.is_some_and(|i| self.is_first_person(i)) };
+        if !one_shot_fade_tested(&voice) {
+            return None;
+        }
+        let (position, origin) = match owner {
+            Some(i) => {
+                let o = self.owners.get(*i).filter(|o| o.present)?;
+                (Self::owner_point(o, marker.as_deref()), Self::owner_origin(o))
+            }
+            None => (r.position, r.position),
+        };
+        // ODST's class gate (`0x140335FA0` → `0x140337F00`;
+        // [`Self::odst_class_admits`]): a one-shot reaching this test is
+        // positional and third person, so its source is spatialized.
+        if !self.odst_class_admits(sound, true) {
+            return Some(false);
+        }
+        let minimum = if game == GameId::Halo2 { h2_silence_distance(sound, class) } else { 0.0 };
+        let maximum = crate::sound::game_sound_spatialization::sound_distance_bounds(game, sound, class, None).maximum;
+        let d = [position[0] - self.listener.position[0], position[1] - self.listener.position[1], position[2] - self.listener.position[2]];
+        let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        // Halo 3 / ODST: the same test as a loop's (`running_audible`).
+        if crate::sound::sound_loops_halo3::applies(game) {
+            return Some(crate::sound::sound_loops_halo3::running_sound_audible(Some(distance), maximum, self.halo3_cluster_path(origin), sound.flags.never_obstruct));
+        }
+        let occluded = !sound.flags.never_obstruct && self.h2_cluster_gate(origin).occludes(distance, maximum);
+        Some(listener_qualifies(Some(distance), minimum, maximum, occluded))
+    }
+
+    /// ODST's class gate on `sound` (`atlas_tag_test` `0x140337F00`,
+    /// [`crate::sound::sound_loops_halo3::odst_class_admits`]) with the
+    /// listener's acoustics index ([`EnvironmentState::listener_acoustics`]);
+    /// true for every other title and for a sound with no class row.
+    fn odst_class_admits(&self, sound: &SoundDefinition, spatialized: bool) -> bool {
+        if self.plan.game != GameId::Halo3Odst {
+            return true;
+        }
+        self.plan.classes.class(sound.class).is_none_or(|c| {
+            // A standalone object preview has no level, so no acoustics
+            // palette: the game always has one. There the `bind to
+            // acoustics` half is not applied (a preview choice, not a game
+            // rule: NONE would silence every bound class); `suppress
+            // spatialization` still is.
+            let gate = if self.plan.environment.is_some() { c.odst_gate } else { crate::sound::sound_loops_halo3::OdstClassGate { bind_outside: false, bind_inside: false, ..c.odst_gate } };
+            crate::sound::sound_loops_halo3::odst_class_admits(&gate, spatialized, self.environment.listener_acoustics)
+        })
+    }
+
+    /// Whether `r`'s source is unspatialized (spatialization mode none), as
+    /// [`Self::running_audible`] decides it: the first-person view's own
+    /// object, a combined loop's track voice, or a nonspatial class.
+    fn request_unspatialized(&self, r: &LiveRequest) -> bool {
+        let class = self.plan.classes.class(r.sound.class);
+        let owner = match r.kind {
+            RequestKind::Loop { owner, .. } | RequestKind::Impulse { owner: Some(owner), .. } => Some(owner),
+            _ => None,
+        };
+        let combined_host = match r.kind {
+            RequestKind::Loop { owner, slot } => self.owners.get(owner).and_then(|o| o.loops.get(slot)).and_then(Option::as_ref).is_some_and(|l| l.combined == Combined::Host && r.offset.is_none()),
+            _ => false,
+        };
+        owner.is_some_and(|o| self.is_first_person(o)) || combined_host || class.is_some_and(|c| c.nonspatial)
+    }
+
+    /// Halo 3 / ODST: whether `id` is a track's primary sound in an owner
+    /// loop (the controller's main voice: a `_sound_start_track` …
+    /// `_sound_stop_track` sound in the game;
+    /// [`crate::sound::sound_loops_halo3::LoopVoiceKind::TrackMain`]), with
+    /// the owner and loop slot.
+    fn halo3_track_main_voice(&self, id: RequestId) -> Option<(usize, usize)> {
+        let r = self.live.get(&id)?;
+        let RequestKind::Loop { owner, slot } = r.kind else { return None };
+        let l = self.owners.get(owner).filter(|o| o.present)?.loops.get(slot)?.as_ref()?;
+        if l.combined == Combined::Member {
+            return None;
+        }
+        l.controller.snapshot().iter().any(|t| t.request == Some(id)).then_some((owner, slot))
+    }
+
+    /// Halo 3 / ODST: each sound update, a running track's primary sound
+    /// whose loop tracker fails is stopped at once, and the next refresh
+    /// recreates the track's body (not `in`), through the new-sound gate,
+    /// fading in over 0.5 s (Ares `track_loop_track_sound`,
+    /// `looping_sound_manager.cpp:1967`, `0x18037EE60`; ODST `0x14056F8A0`;
+    /// `refresh_sounds` → `sound_track_and_update`, `sound_manager.cpp:3378,
+    /// 1717`; the recreation `looping_sound_manager.cpp:700–812`;
+    /// [`crate::sound::sound_loops_halo3::loop_sound_tracked`],
+    /// [`crate::sound::sound_loops_halo3::TrackerMiss::StopAndRecreate`]).
+    /// The tracker's test is the new-sound gate's ([`Self::track_range`]):
+    /// the silence distance, the maximum and the cluster test on the loop's
+    /// source, with no `never obstruct` exemption. So these voices never
+    /// take `refresh_sounds`' 2 s inaudible fade
+    /// ([`Self::update_inaudible_fades`] skips them). A loop's impulse
+    /// overlaps and details keep that fade
+    /// ([`crate::sound::sound_loops_halo3::TrackerMiss::InaudibleFade`]).
+    ///
+    /// The stop mirrors the floor stop: cancel with no fade, free the
+    /// channel, and [`LoopingSoundController::lose_voice`] clears the
+    /// track's sound (`looping_sound_stop`), which
+    /// the controller's `resume_track` recreates
+    /// (`LOOP_COMPONENT_FADE_BACK_IN_MS`) once the gate admits again.
+    /// Unlike the 2 s fade it applies whether or not the voice holds a
+    /// channel (`refresh_sounds` walks the sound data, not the channels).
+    fn stop_untracked_halo3_track_voices(&mut self, batch: &mut SoundBatch) {
+        if !crate::sound::sound_loops_halo3::applies(self.plan.game) || self.is_wwise() {
+            return;
+        }
+        let mut ids: Vec<RequestId> = self.live.iter().filter(|(_, r)| matches!(r.kind, RequestKind::Loop { .. }) && !r.retired).map(|(id, _)| *id).collect();
+        ids.sort();
+        let plan = Arc::clone(&self.plan);
+        for id in ids {
+            let Some((owner, slot)) = self.halo3_track_main_voice(id) else {
+                self.track_halo3_impulse(id, &plan, batch);
+                continue;
+            };
+            // `track_loop_track_sound`: the playback controller test, then
+            // `source_really_audible` on the loop's source.
+            let controller = self.halo3_controller_admits(owner, slot);
+            let range = self.track_range(owner, slot);
+            let Some(r) = self.live.get(&id) else { continue };
+            if controller && range.is_none_or(|range| range.admits(&plan, &r.sound)) {
+                continue;
+            }
+            let why = if controller { "found no listener (silence distance, maximum or cluster test)" } else { "waits for its object's synchronized sounds to start together (playback controller)" };
+            let (role, path, kind) = (r.role, r.sound.path.clone(), r.kind.clone());
+            batch.push(SoundOp::Cancel { request: id, fade_ms: 0.0 });
+            self.admission.release(id.serial);
+            let track = self.loop_controller_mut(&kind, id).and_then(|c| c.lose_voice(id));
+            if track.is_some() {
+                self.live.remove(&id);
+            } else if let Some(r) = self.live.get_mut(&id) {
+                r.channel = false;
+                r.retired = true;
+            }
+            self.record(Some(role), Some(id), SilenceReason::GameLimit, format!("{path}: its loop tracker {why}; stopped, the next refresh recreates the track (Ares track_loop_track_sound 0x18037EE60, refresh_sounds sound_stop; ODST 0x14056F8A0)"));
+        }
+    }
+
+    /// Halo 3 / ODST: whether owner `index`'s loop `slot` passes the loop
+    /// tracker's playback controller test (Ares `track_loop_track_sound`,
+    /// `looping_sound_manager.cpp:1980`): a loop without a controller
+    /// ([`crate::sound::sound_loops_halo3::has_playback_controller`]) always
+    /// does; one with a controller shares its object's
+    /// ([`Self::update_halo3_playback_controllers`]).
+    fn halo3_controller_admits(&self, index: usize, slot: usize) -> bool {
+        let Some(o) = self.owners.get(index) else { return true };
+        let Some(Some(l)) = o.loops.get(slot) else { return true };
+        // Owner loops are attached to their object (attachments, sound
+        // scenery, effects on an object).
+        if !crate::sound::sound_loops_halo3::has_playback_controller(l.looping.flags.synchronize_playback, l.looping.flags.synchronize_tracks, true) {
+            return true;
+        }
+        self.halo3_controllers.get(&o.id).is_none_or(|c| c.tracker_admits())
+    }
+
+    /// Halo 3 / ODST: the loop tracker of a track impulse
+    /// ([`LiveRequest::track_impulse`]; Ares `looping_sound_new_sound` gives
+    /// it `g_loop_track_tracker` too, `looping_sound_manager.cpp:1844`).
+    /// While tracked it follows the loop. The tracker fails when the loop
+    /// is gone (`DATUM_TRY_AND_GET`), its controller waits
+    /// ([`Self::halo3_controller_admits`]) or `source_really_audible` on the
+    /// loop's source refuses the sound ([`Self::track_range`]); then
+    /// (`sound_track_and_update`, `sound_manager.cpp:1717–1739`; ODST
+    /// `0x140335D70`;
+    /// [`crate::sound::sound_loops_halo3::tracker_miss`]):
+    ///
+    /// - a class that stops when attached to an object
+    ///   ([`crate::sound::sound_loops_halo3::class_stops_when_attached_to_object`])
+    ///   stops it at once (`refresh_sounds` `sound_stop`, `:3386`);
+    /// - any other keeps playing untracked where it is
+    ///   ([`LiveRequest::untracked_position`]) and takes `refresh_sounds`'
+    ///   inaudible test ([`Self::update_inaudible_fades`], next).
+    ///
+    /// **Not modelled:** the culled-by-priority bit (the world's cull leaves
+    /// a culled loop's overlap voices to end, [`Self::cull_loops_halo3`]).
+    fn track_halo3_impulse(&mut self, id: RequestId, plan: &SoundPlan, batch: &mut SoundBatch) {
+        use crate::sound::sound_loops_halo3::{LoopVoiceKind, TrackerMiss, class_stops_when_attached_to_object, tracker_miss};
+        let Some(r) = self.live.get(&id).filter(|r| r.track_impulse && r.untracked_position.is_none() && !r.retired) else { return };
+        let RequestKind::Loop { owner, slot } = r.kind else { return };
+        let present = self.owners.get(owner).is_some_and(|o| o.present);
+        let l = self.owners.get(owner).filter(|o| o.present).and_then(|o| o.loops.get(slot)).and_then(Option::as_ref);
+        let tracked = l.is_some() && self.halo3_controller_admits(owner, slot) && self.track_range(owner, slot).is_none_or(|range| range.admits(plan, &r.sound));
+        if tracked {
+            return;
+        }
+        let class_stops = class_stops_when_attached_to_object(plan.classes.class(r.sound.class));
+        let (role, path, kind, offset, fallback) = (r.role, r.sound.path.clone(), r.kind.clone(), r.offset, r.position);
+        let marker = l.and_then(|l| l.marker.clone());
+        match tracker_miss(LoopVoiceKind::TrackImpulse, class_stops) {
+            TrackerMiss::Stop => {
+                batch.push(SoundOp::Cancel { request: id, fade_ms: 0.0 });
+                self.admission.release(id.serial);
+                let track = self.loop_controller_mut(&kind, id).and_then(|c| c.lose_voice(id));
+                if track.is_some() {
+                    self.live.remove(&id);
+                } else if let Some(r) = self.live.get_mut(&id) {
+                    r.channel = false;
+                    r.retired = true;
+                }
+                self.record(Some(role), Some(id), SilenceReason::GameLimit, format!("{path}: its loop tracker gave up and its class stops when attached to an object (is speech, stops with object or stop when object dies); stopped (Ares sound_track_and_update, refresh_sounds sound_stop; ODST 0x140335D70)"));
+            }
+            _ => {
+                let position = if present { self.request_position(&kind, marker.as_deref(), offset) } else { fallback };
+                if let Some(r) = self.live.get_mut(&id) {
+                    r.untracked_position = Some(position);
+                }
+                self.record(Some(role), Some(id), SilenceReason::GameLimit, format!("{path}: its loop tracker gave up; it plays on untracked where it is, under the inaudible test (Ares sound_track_and_update _sound_stop_tracking_bit; ODST 0x140335D70)"));
+            }
+        }
+    }
+
+    /// Halo 3 / ODST: the end of a sound update for the objects' playback
+    /// controllers (`update_channels` queues, then
+    /// `sound_playback_controllers_synch_playback`, Ares
+    /// `sound_manager.cpp:873–881`;
+    /// [`crate::sound::sound_loops_halo3::SynchronizedSounds::end_update`]):
+    /// every present object with a loop that has a controller counts the
+    /// track primary sounds of its `synchronize tracks` loops (queued once
+    /// its start was sent, [`LiveRequest::held`] empty). An object with no
+    /// such loop left releases its controller (`release_reference`: the
+    /// next one starts afresh). Called after every start of the update.
+    fn update_halo3_playback_controllers(&mut self) {
+        use crate::sound::sound_loops_halo3::has_playback_controller;
+        if !crate::sound::sound_loops_halo3::applies(self.plan.game) || self.is_wwise() {
+            self.halo3_controllers.clear();
+            return;
+        }
+        let mut objects: Vec<(OwnerId, Vec<(RequestId, bool)>)> = Vec::new();
+        for o in self.owners.iter().filter(|o| o.present) {
+            let mut referenced = false;
+            let mut sounds = Vec::new();
+            for l in o.loops.iter().flatten() {
+                if l.combined == Combined::Member || l.waiting.is_some() || !has_playback_controller(l.looping.flags.synchronize_playback, l.looping.flags.synchronize_tracks, true) {
+                    continue;
+                }
+                referenced = true;
+                if !l.looping.flags.synchronize_tracks {
+                    continue;
+                }
+                for t in l.controller.snapshot() {
+                    let Some(id) = t.request else { continue };
+                    if let Some(r) = self.live.get(&id) {
+                        sounds.push((id, r.held.is_none()));
+                    }
+                }
+            }
+            if referenced {
+                objects.push((o.id, sounds));
+            }
+        }
+        self.halo3_controllers.retain(|id, _| objects.iter().any(|(o, _)| o == id));
+        for (id, sounds) in objects {
+            self.halo3_controllers.entry(id).or_default().end_update(&sounds);
+        }
+    }
+
+    /// Halo 2 and Halo 3: fade each running loop voice no listener can hear
+    /// ([`Self::running_audible`]) and bring it back when one can again
+    /// (`halo2_tag_test` `0x42D6A0`: `0x432530(linear, …, 2.0 s)` with
+    /// sound flag `0x4` on the way out, `0x432530(linear, …, 0.5 s)` and
+    /// the flag cleared on the way back; Ares `sound_manager.cpp:3404–3423`,
+    /// `_sound_fade_out_inaudible` / `_sound_fade_in_audible_again`). Both
+    /// fades take the games' linear mode ([`FadeCurve::FloorLinear`],
+    /// whatever the class's loop mode) and end at `T + D + 1`. A voice
+    /// whose fade-out reached the −64 dB floor is stopped by the channel
+    /// walk (`0x4342C0` → `0x4326E0` reason 4; Ares `sound_stop(…,
+    /// _sound_stopped_fade_out)` when `fade_db + source gain ≤ −64` while
+    /// fading out): the fade is a straight line in amplitude from 0 to
+    /// −64 dB, so a voice at 0 dB stops at the fade's end, a quieter one
+    /// earlier, one at or below −64 dB at once and a louder one never
+    /// ([`crate::sound::sound_range_halo2::inaudible_floor_offset_ms`]).
+    /// One-shots are faded and stopped the same way
+    /// ([`Self::one_shot_audible`]; sound_range_halo2 §2).
+    /// A stopped track voice leaves its track without a sound, which the
+    /// next refresh replaces only once a listener is in range again
+    /// ([`LoopContext::track_sound_gate`]; [`LoopingSoundController::lose_voice`]);
+    /// any other loop voice just ends. Only a voice holding a channel is
+    /// stopped (the channel walk visits channels).
+    fn update_inaudible_fades(&mut self, batch: &mut SoundBatch) {
+        if !inaudible_fade_applies(self.plan.game) || self.is_wwise() {
+            return;
+        }
+        let now_ms = self.ms(self.now);
+        // Halo 3 / ODST: the loop tracker runs first (`refresh_sounds` →
+        // `refresh_sound`, Ares `sound_manager.cpp:3378`; ODST `0x140335FA0`
+        // → `0x140335D70`); a track's primary sound it keeps passes the
+        // inaudible test too, so it is skipped below
+        // (`stop_untracked_halo3_track_voices`). ODST's extra class gate
+        // (`0x140337F00`, crate::sound::sound_loops_halo3::odst_class_admits)
+        // follows the tracker in the same test (`0x140335FA0`), so a kept
+        // track voice whose class fails it still takes the 2 s fade: it is
+        // not skipped ([`Self::running_audible`] applies the gate).
+        let halo3 = crate::sound::sound_loops_halo3::applies(self.plan.game);
+        // Every playing sound, loops and one-shots (`0x42D6A0`;
+        // sound_range_halo2 §2).
+        let mut ids: Vec<RequestId> = self.live.iter().filter(|(_, r)| matches!(r.kind, RequestKind::Loop { .. } | RequestKind::Impulse { .. }) && !r.retired).map(|(id, _)| *id).collect();
+        ids.sort();
+        let curve = Some(FadeCurve::FloorLinear);
+        for id in ids {
+            if halo3 && self.halo3_track_main_voice(id).is_some() && self.live.get(&id).is_none_or(|r| self.odst_class_admits(&r.sound, !self.request_unspatialized(r))) {
+                continue;
+            }
+            let Some(r) = self.live.get(&id) else { continue };
+            let Some(audible) = self.running_audible(r) else { continue };
+            let (role, path, kind, until, channel, request_source_gain) = (r.role, r.sound.path.clone(), r.kind.clone(), r.inaudible_until_ms, r.channel, r.source_gain_db);
+            match (until, audible) {
+                (None, false) => {
+                    let ramp_ms = INAUDIBLE_FADE_OUT_MS + 1.0;
+                    // The sound's source gain decides when fade + gain
+                    // reaches −64 dB (Halo 2 `0x4342C0` reads `sound +32`;
+                    // Ares `sound_manager.cpp:4008`: `fade_db +
+                    // sound->source.gain_db <= k_minimum_sound_gain_db`
+                    // while fading out; ODST the same). Every title: the
+                    // request's source gain ([`LiveRequest::source_gain_db`]):
+                    // the producer's for a one-shot (`0x42FBA0`; Ares's
+                    // impulse producers write unity, `game_sound.cpp:1260`
+                    // and the rest), the loop's for a loop's sounds plus,
+                    // on Halo 3 / ODST, a detail's gain
+                    // ([`loop_sound_source_gain_db`]). Not the track gain,
+                    // the edition mute or a layer: those are the sound's
+                    // own gain (`sound->gain_db`, Ares
+                    // `looping_sound_manager.cpp:1835`) or the controller's.
+                    let source_gain = request_source_gain;
+                    let stop_ms = crate::sound::sound_range_halo2::inaudible_floor_offset_ms(source_gain).map_or(f64::INFINITY, |at| now_ms + f64::from(at));
+                    self.route(SoundOp::SetGain { request: id, gain_db: SILENT_DB, ramp_ms, curve }, batch);
+                    if let Some(r) = self.live.get_mut(&id) {
+                        r.inaudible_until_ms = Some(stop_ms);
+                    }
+                    self.record(Some(role), Some(id), SilenceReason::GameLimit, format!("{path}: no listener within its range; fading out over 2 s, stopped at the −64 dB floor (halo2_tag_test 0x42D6A0, 0x4342C0; Ares sound_manager.cpp:3404)"));
+                }
+                (Some(_), true) => {
+                    let held = self.loop_controller_mut(&kind, id).and_then(|c| c.held_gain_db(id)).unwrap_or(0.0);
+                    self.route(SoundOp::SetGain { request: id, gain_db: held, ramp_ms: INAUDIBLE_FADE_IN_MS + 1.0, curve }, batch);
+                    if let Some(r) = self.live.get_mut(&id) {
+                        r.inaudible_until_ms = None;
+                    }
+                }
+                (Some(end), false) if channel && now_ms >= end => {
+                    batch.push(SoundOp::Cancel { request: id, fade_ms: 0.0 });
+                    self.admission.release(id.serial);
+                    let track = self.loop_controller_mut(&kind, id).and_then(|c| c.lose_voice(id));
+                    if track.is_some() {
+                        self.live.remove(&id);
+                    } else if let Some(r) = self.live.get_mut(&id) {
+                        r.channel = false;
+                        r.retired = true;
+                    }
+                    self.record(Some(role), Some(id), SilenceReason::Retired, format!("{path}: its inaudible fade reached the −64 dB floor; stopped (halo2_tag_test 0x4342C0 reason 4; Ares _sound_stopped_fade_out)"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn drive_loop(&mut self, index: usize, slot: usize, drive: LoopDrive<'_>, batch: &mut SoundBatch) {
+        // Halo 2: a remastered peer run as its own slot follows its
+        // original's updates and stops (`sound_combined_halo2`).
+        self.h2_drive_split_peer(index, slot, &drive, batch);
+        // Halo 2: the host record's own stop refresh of a shared loop,
+        // noted with its pool index for the walk's order (`h2_walk_stops`;
+        // a member's stop refresh is noted by `drive_member`, before it
+        // stops the host's controller through here).
+        if self.plan.game == GameId::Halo2
+            && matches!(drive, LoopDrive::Stop(LoopStop::Normal))
+            && let Some(Some(l)) = self.owners.get(index).and_then(|o| o.loops.get(slot))
+            && l.combined == Combined::Host
+            && !l.stopping
+        {
+            let path = l.looping.path.to_ascii_lowercase();
+            if !self.h2_walk_stops.contains_key(&path)
+                && let Some(pool) = self.h2_ensure_record_index(index, slot)
+            {
+                self.h2_walk_stops.insert(path, pool);
+            }
+        }
+        // A member of a combined loop runs nothing of its own
+        // ([`Self::drive_member`]).
+        if self.owners.get(index).and_then(|o| o.loops.get(slot)).is_some_and(|l| l.as_ref().is_some_and(|l| l.combined == Combined::Member)) {
+            self.drive_member(index, slot, &drive, batch);
+            return;
+        }
+        // The start gate (see `loop_gate`): a held loop starts on the first
+        // update its gate opens, and a stop of a held loop has nothing to
+        // stop.
+        let (waiting, stopping) = match self.owners.get(index).and_then(|o| o.loops.get(slot)) {
+            Some(Some(l)) => (l.waiting.is_some(), l.stopping),
+            _ => return,
+        };
+        if waiting && stopping {
+            // Stopped before its gate opened: nothing was started.
+            return;
+        }
+        let starting = matches!(drive, LoopDrive::Start) || (waiting && matches!(drive, LoopDrive::Update));
+        let mut drive = drive;
+        if starting {
+            if let Some((reason, detail)) = self.loop_gate(index, slot) {
+                let (owner_id, producer, ordinal) = {
+                    let o = &self.owners[index];
+                    let Some(Some(l)) = o.loops.get(slot) else { return };
+                    (o.id, l.producer, l.ordinal)
+                };
+                if let Some(Some(l)) = self.owners[index].loops.get_mut(slot) {
+                    l.waiting = Some(reason);
+                }
+                let role = self.role(owner_id, producer, ordinal, 0);
+                self.record_owner_once(index, format!("gate:{producer:?}:{ordinal}:{}", reason.label()), Some(role), reason, detail);
+                return;
+            }
+            if let Some(Some(l)) = self.owners[index].loops.get_mut(slot) {
+                l.waiting = None;
+            }
+            self.replace_stopping_peers(index, slot, batch);
+            drive = LoopDrive::Start;
+        } else if waiting {
+            if matches!(drive, LoopDrive::Stop(_))
+                && let Some(Some(l)) = self.owners[index].loops.get_mut(slot)
+            {
+                l.stopping = true;
+            }
+            // Nothing else reaches a held loop: it owns no request yet.
+            return;
+        }
+        if matches!(drive, LoopDrive::Start) {
+            // Halo 2: a start finding the shared loop of its definition
+            // still stopping runs that loop again as a member
+            // (`sound_combined_halo2`, `0x4F3B30` state 0 or 1 on a loop
+            // whose `+82` is 2).
+            let resumed = self.h2_join_stopping_shared(index, slot, batch);
+            let member = resumed || self.join_combined(index, slot);
+            // Halo 2: each instance's remastered peer record
+            // (`sound_combined_halo2`).
+            self.h2_ensure_split_peer(index, slot, batch);
+            if member {
+                // Halo 2: a member's start refresh replays the shared
+                // loop's `in` (`sound_combined_halo2`, `0x4F3B30`); a
+                // resumed loop played its `in` in the resume.
+                if !resumed {
+                    self.h2_replay_shared_in(index, slot, batch);
+                }
+                return;
+            }
+            self.note_reach_loop_inputs(index, slot);
+        }
+        let mut emits = Vec::new();
+        {
+            let plan = Arc::clone(&self.plan);
+            let range = self.track_range(index, slot);
+            let gate = |sound: &SoundDefinition| range.as_ref().is_none_or(|r| r.admits(&plan, sound));
+            let Some(owner) = self.owners.get_mut(index) else { return };
+            let Some(Some(l)) = owner.loops.get(slot) else { return };
+            let LoopInputs { scale, alternate, .. } = Self::loop_inputs(owner, l);
+            let Some(Some(l)) = owner.loops.get_mut(slot) else { return };
+            l.controller.set_marker_counter(self.marker_counter);
+            let mut ctx = LoopContext {
+                game: plan.game,
+                now: self.now,
+                tick_rate: self.tick_rate,
+                scale,
+                alternate,
+                sounds: &*plan,
+                requests: &mut self.requests,
+                settings: &self.settings,
+                shared_histories: SharedHistories::lend(plan.game, &mut self.shared),
+                shared_random: world_random_for(plan.game, &mut self.world_random),
+                promotions: Some(&mut self.promotions),
+                track_sound_gate: range.is_some().then_some(&gate as &dyn Fn(&SoundDefinition) -> bool),
+            };
+            match drive {
+                LoopDrive::Start => l.controller.start(&mut ctx, &mut emits),
+                LoopDrive::Update => l.controller.update(&mut ctx, &mut emits),
+                LoopDrive::Feedback(f) => l.controller.feedback(f, &mut ctx, &mut emits),
+                LoopDrive::Restore(track) => l.controller.restore_culled(track, &mut ctx, &mut emits),
+                LoopDrive::ReplayIn => l.controller.replay_in(&mut ctx, &mut emits),
+                LoopDrive::Resume => {
+                    l.stopping = false;
+                    l.controller.resume_from_stop(&mut ctx, &mut emits);
+                }
+                LoopDrive::ResumeContinue => {
+                    l.stopping = false;
+                    l.controller.continue_from_stop(&mut ctx, &mut emits);
+                }
+                LoopDrive::Stop(how) => {
+                    // A second normal stop of a stopping loop changes nothing.
+                    if l.stopping && how == LoopStop::Normal {
+                        return;
+                    }
+                    l.stopping = true;
+                    l.controller.stop(how, &mut ctx, &mut emits);
+                }
+            }
+        }
+        // Details the loop's deletion leaves untracked keep playing where
+        // they are (looping_sound_manager::detail_stop).
+        let untracked = self.owners.get_mut(index).and_then(|o| o.loops.get_mut(slot)).and_then(Option::as_mut).map(|l| l.controller.take_untracked_details()).unwrap_or_default();
+        if !untracked.is_empty() {
+            let marker = self.owners.get(index).and_then(|o| o.loops.get(slot)).and_then(Option::as_ref).and_then(|l| l.marker.clone());
+            for id in untracked {
+                let Some(r) = self.live.get(&id) else { continue };
+                let (role, path, kind, offset) = (r.role, r.sound.path.clone(), r.kind.clone(), r.offset);
+                let position = self.request_position(&kind, marker.as_deref(), offset);
+                if let Some(r) = self.live.get_mut(&id) {
+                    r.untracked_position = Some(position);
+                }
+                self.record(Some(role), Some(id), SilenceReason::GameLimit, format!("{path}: its loop was deleted; the detail plays on untracked where it is (looping_sound_manager::detail_stop)"));
+            }
+        }
+        let Some(owner) = self.owners.get(index) else { return };
+        let Some(Some(l)) = owner.loops.get(slot) else { return };
+        let (owner_id, producer, ordinal) = (owner.id, l.producer, l.ordinal);
+        let marker = l.marker.clone();
+        let groups = start_sync_groups(&l.controller, &emits);
+        self.sync_pending.extend(groups);
+        for emit in emits {
+            self.apply_emit(emit, RequestKind::Loop { owner: index, slot }, owner_id, producer, ordinal, marker.as_deref(), batch);
+        }
+        self.sync_pending.clear();
+    }
+
+    /// Whether owner `index`'s loop of `looping` is one instance of a loop
+    /// all its instances share: Halo 2 keys a `combine all 3d playback`
+    /// loop refreshed with a 3D source by its definition, not by its
+    /// object (`halo2_tag_test` `0x4F3B30`: source spatialization mode
+    /// nonzero and definition flag `0x80` → identifier `0x52B280(definition,
+    /// 3)`; Ares `sound_refresh_looping` `0x18037B0F0` the same in Halo 3).
+    /// The first-person view's own object is not 3D (its source is
+    /// unspatialized), so its loop stays its own.
+    ///
+    /// Only Halo 2: Halo 3, ODST and Reach have the flag (Ares
+    /// `_looping_sound_combine_all_3d_instances_bit`) but no loop in their
+    /// kits sets it, so their combined path (Ares `calculate_positional_
+    /// speaker_gain` with its own attenuation) is not built.
+    fn combines(&self, index: usize, looping: &LoopingSoundDefinition) -> bool {
+        self.plan.game == GameId::Halo2 && looping.flags.combine_all_3d_playback && !self.is_first_person(index)
+    }
+
+    /// The live host of the shared loop of `path` (owner, slot), if any:
+    /// present, started (not waiting) and not stopping.
+    fn combined_host(&self, path: &str) -> Option<(usize, usize)> {
+        self.owners.iter().enumerate().filter(|(_, o)| o.present).find_map(|(index, o)| {
+            o.loops.iter().enumerate().find_map(|(slot, l)| {
+                let l = l.as_ref()?;
+                (l.combined == Combined::Host && !l.stopping && l.waiting.is_none() && l.looping.path.eq_ignore_ascii_case(path)).then_some((index, slot))
+            })
+        })
+    }
+
+    /// A loop about to start joins the shared loop of its definition when
+    /// it [`Self::combines`]: with a live host it becomes a member and
+    /// starts nothing (returns true); with none it becomes the host and
+    /// starts the loop (Halo 2 `0x4F3B30`: the first refresh creates the
+    /// datum, `0x4F1E30`; later refreshes find it by definition and only
+    /// add their speaker gains). Recorded once per owner and loop.
+    fn join_combined(&mut self, index: usize, slot: usize) -> bool {
+        let Some(Some(l)) = self.owners.get(index).and_then(|o| o.loops.get(slot)) else { return false };
+        let looping = Arc::clone(&l.looping);
+        let (producer, ordinal) = (l.producer, l.ordinal);
+        if !self.combines(index, &looping) {
+            return false;
+        }
+        let host = self.combined_host(&looping.path).filter(|&h| h != (index, slot));
+        let role = if host.is_some() { Combined::Member } else { Combined::Host };
+        if let Some(Some(l)) = self.owners[index].loops.get_mut(slot) {
+            l.combined = role;
+        }
+        // Its record holds a pool index (made with the record, `datum_new`):
+        // the walk's order decides which record's source the shared loop
+        // plays from (`sound_combined_halo2::h2_shared_heir`).
+        self.h2_ensure_record_index(index, slot);
+        if let Some((host_index, _)) = host {
+            let owner_id = self.owners[index].id;
+            let host_id = self.owners[host_index].id;
+            let role_id = self.role(owner_id, producer, ordinal, 0);
+            self.record_owner_once(
+                index,
+                format!("combined:{producer:?}:{ordinal}"),
+                Some(role_id),
+                SilenceReason::GameLimit,
+                format!("{}: `combine all 3d playback`: this instance shares the loop owner {host_id} runs and adds its speaker gains to that one voice (halo2_tag_test 0x4F3B30)", looping.path),
+            );
+            return true;
+        }
+        false
+    }
+
+    /// A combined loop's member: it has no controller of its own.
+    ///
+    /// - **Stop**: the member leaves. A forced stop (its record deleted
+    ///   with its object, `0x86E010` → `0x44F9A0`, or skipped by the walk
+    ///   for range) leaves the shared loop to the records still refreshing
+    ///   it. A normal stop, a stop refresh of the shared
+    ///   loop, stops the host's loop too (the game's datum is the
+    ///   definition's, so an instance's stop refresh is the loop's: Halo 2
+    ///   `0x4F3B30` with refresh state 2 runs the loop's stop; Ares
+    ///   `sound_refresh_looping` then deletes and recreates it at the next
+    ///   non-stop refresh, `last_refresh_state == stop`). Halo 2's
+    ///   `0x4F3B30` (read whole, `sound_range_halo2` §4 "The stop
+    ///   refresh") has no such deletion: the datum is deleted only by a
+    ///   stop refresh (or finished ordered permutations) with no component
+    ///   sounds left, and a later state-0/1 refresh of a datum still
+    ///   playing its stop finds it and runs its tracks on from there
+    ///   (the stop branch is taken only under state 2; the function ends
+    ///   with `+82 = refresh state`).
+    /// - **Update**: a running member's record refreshes the shared loop
+    ///   each update (state 1, the walk's continue). With the host still
+    ///   playing its stop (another record's stop refresh), that refresh
+    ///   runs the stopping datum again with no `in`
+    ///   ([`LoopDrive::ResumeContinue`],
+    ///   [`LoopingSoundController::continue_from_stop`]). With no host left
+    ///   at all (it finished its stop, or a forced stop other than its
+    ///   owner's removal ended it), the first member to update becomes the
+    ///   host and starts the loop anew (`0x4F3B30` finds no datum and
+    ///   creates one, `0x4F1E30`). A host whose owner is removed hands the
+    ///   loop, running or still playing its stop, to a member instead
+    ///   ([`Self::h2_hand_over_shared_loop`]): the datum is not deleted
+    ///   while a record refreshes it. After every walk the running loop
+    ///   passes to the member the walk refreshed last (the highest pool
+    ///   index, its source being the loop's: `0x451950` pool order,
+    ///   `0x4F3B30` copies each refresh's source) when that member ranks
+    ///   above the host's own record ([`Self::h2_resource_shared_loops`]).
+    fn drive_member(&mut self, index: usize, slot: usize, drive: &LoopDrive<'_>, batch: &mut SoundBatch) {
+        let Some(Some(l)) = self.owners.get(index).and_then(|o| o.loops.get(slot)) else { return };
+        let path = l.looping.path.clone();
+        if matches!(drive, LoopDrive::Update)
+            && self.owners[index].present
+            && !l.stopping
+            && self.combined_host(&path).is_none()
+            && let Some((h, hs)) = self.h2_combined_stopping_host(&path)
+        {
+            // A stop refresh later in this walk than this record's own
+            // refresh: the datum stops after it, and this record runs it
+            // again on the next walk (`h2_walk_stops`).
+            let stopper = self.h2_walk_stops.get(&path.to_ascii_lowercase()).copied();
+            let later = stopper.is_none_or(|p| self.h2_ensure_record_index(index, slot).is_some_and(|own| own > p));
+            if later {
+                self.drive_loop(h, hs, LoopDrive::ResumeContinue, batch);
+            }
+            return;
+        }
+        match drive {
+            LoopDrive::Stop(how) => {
+                if let Some(Some(l)) = self.owners[index].loops.get_mut(slot) {
+                    l.stopping = true;
+                }
+                // Only a stop refresh (a normal stop) is the shared loop's.
+                // A forced stop of a member is its record's deletion (its
+                // object deleted, `0x86E010` → `0x44F9A0`, or the preview
+                // closed) or its loss of range (the walk skips the record):
+                // neither touches the datum, which the other records go on
+                // refreshing (`0x4F2830` deletes a loop only when no record
+                // refreshed it).
+                if *how != LoopStop::Normal {
+                    return;
+                }
+                // The stopping record's place in the walk (`h2_walk_stops`).
+                if let Some(pool) = self.h2_ensure_record_index(index, slot) {
+                    let entry = self.h2_walk_stops.entry(path.to_ascii_lowercase()).or_insert(pool);
+                    *entry = (*entry).max(pool);
+                }
+                if let Some((h, hs)) = self.combined_host(&path) {
+                    // The host instance's own remastered peer record is not
+                    // the shared loop's (`sound_combined_halo2`).
+                    self.h2_stop_shared_host(h, hs, batch);
+                }
+            }
+            LoopDrive::Update if self.owners[index].present && !l.stopping && self.combined_host(&path).is_none() => {
+                if let Some(Some(l)) = self.owners[index].loops.get_mut(slot) {
+                    l.combined = Combined::No;
+                }
+                self.drive_loop(index, slot, LoopDrive::Start, batch);
+            }
+            _ => {}
+        }
+    }
+
+    /// The voice of a combined loop's host (`index`, `slot`) for `sound`:
+    /// it plays unspatialized (Halo 2's loop tracker `0x4F0C10` clears the
+    /// source's spatialization mode for a definition-keyed loop; Ares
+    /// `track_loop_track_sound` the same) with its own four speaker levels
+    /// (`0x4F0D70`: each speaker's level is `real_gain_to_decibels` of the
+    /// loop's summed gain, `0x4E2870`, pinned to `[−64, 0]` dB, plus the
+    /// sound's and source's gains): the sum over every instance still
+    /// refreshing it (host and members, each at its own point, its
+    /// placement's distance overrides over the loop's runtime bounds) of
+    /// [`crate::sound::game_sound_spatialization::halo2_combined_contribution`],
+    /// rebuilt each update (`0x4F3B30` zeroes loop `+196..+208` on the first
+    /// refresh of a frame). The rest of the gain (class, definition, scale)
+    /// is the unspatialized voice's; no Doppler, no obstruction, distance 0.
+    fn combined_spatial(&self, index: usize, l: &OwnerLoop, sound: &SoundDefinition, class: Option<&SoundClass>, hint: VoiceHint) -> (VoiceSpatial, bool, DopplerTrace) {
+        let game = self.plan.game;
+        let scale = self.owners.get(index).map(|o| Self::loop_inputs(o, l).scale);
+        let globals = &self.plan.sound_globals;
+        let inputs = SpatialInputs {
+            scale,
+            placement: None,
+            first_person: false,
+            nonspatial: true,
+            wet: if self.environment.room.is_some() { 1.0 } else { 0.0 },
+            occlusion: 0.0,
+            global_gains: Some((globals.global_room_gain, globals.direct_path_gain)),
+            invert_rolloff: false,
+        };
+        let selection = crate::sound::game_sound_spatialization::VoiceSelection { pitch_range: hint.pitch_range, playback_3d: Some(false) };
+        let emitter = Emitter { position: self.listener.position, ..Emitter::default() };
+        let (mut spatial, _, trace) = crate::sound::game_sound_spatialization::spatialize_selected(game, sound, class, &emitter, &self.listener, &inputs, &selection);
+        let mut sum = [0.0f32; 4];
+        for o in self.owners.iter().filter(|o| o.present) {
+            for m in o.loops.iter().flatten() {
+                if m.combined == Combined::No || m.stopping || m.waiting.is_some() || !m.looping.path.eq_ignore_ascii_case(&l.looping.path) {
+                    continue;
+                }
+                let Some(add) = self.combined_contribution(o, m) else { continue };
+                for (s, a) in sum.iter_mut().zip(add) {
+                    *s += a;
+                }
+            }
+        }
+        use crate::sound::game_sound_spatialization::{decibels_to_gain, gain_to_decibels};
+        spatial.speakers = Some(sum.map(|g| decibels_to_gain(gain_to_decibels(g))));
+        spatial.spatialized = false;
+        spatial.distance = 0.0;
+        spatial.obstruction = 0.0;
+        spatial.occlusion = 0.0;
+        spatial.facing = VoiceSpatial::default().facing;
+        (spatial, true, trace)
+    }
+
+    /// One instance's speaker gains in its combined loop
+    /// ([`Self::combined_spatial`]); `None` when the listener is beyond
+    /// its maximum distance or out of its sound scenery volume.
+    fn combined_contribution(&self, o: &WorldOwner, m: &OwnerLoop) -> Option<[f32; 4]> {
+        let game = self.plan.game;
+        let base = crate::sound::game_sound_spatialization::loop_distance_bounds(game, &m.looping, &|p| self.plan.sound(p), &|c| self.plan.classes.class(c).cloned()).map(|b| (b.minimum, b.maximum));
+        let over = o.planned.sound_scenery.and_then(|(_, p)| p).and_then(|p| p.distance_bounds());
+        let ((minimum, maximum), _) = crate::sound::game_sound_spatialization::placement_distance(game, base, over)?;
+        let mut position = Self::owner_point(o, m.marker.as_deref());
+        let listener = self.listener.position;
+        if let Some((volume, _)) = o.planned.sound_scenery
+            && volume != SoundVolume::Sphere
+        {
+            let up = [o.transform[6], o.transform[7], o.transform[8]];
+            volume_distance(volume, position, up, listener)?;
+            position = volume_apparent_position(volume, position, up, listener);
+        }
+        let (direction, distance) = listener_direction(&self.listener, position);
+        crate::sound::game_sound_spatialization::halo2_combined_contribution(direction, distance, minimum, maximum)
+    }
+
+    /// A loop about to start replaces a copy of itself that is still
+    /// stopping (the same producer, ordinal and effect slot): the stopping
+    /// copy is cut ([`SOURCE_LOSS_STOP`]) while the new one starts with its
+    /// authored startup fade, rather than both playing (reach-expiry.md
+    /// "Return": a source valid again during an explicit stop replaced the
+    /// stopping loop and used the authored startup duration; the old voice
+    /// retired with reason 3 and its callback left the replacement intact).
+    /// Measured on Reach; Halo 3 / ODST do the same (`looping_sound_refresh`
+    /// deletes a loop whose last refresh was a stop when a new refresh is
+    /// not, `looping_sound_manager.cpp:656`, and the old loop's sounds lose
+    /// their tracker: [`SOURCE_LOSS_STOP`]).
+    ///
+    /// A copy is of the same definition: a Halo 2 remastered peer slot
+    /// shares its original's producer, ordinal and effect slot but is its
+    /// own record (`0x455790`), so neither replaces the other. And the
+    /// stopping copy's retirement is not a stop of its record, which lives
+    /// on in the new copy, so it does not reach the record's running
+    /// remastered peer ([`Self::h2_stop_without_peer`]; elsewhere a plain
+    /// stop).
+    fn replace_stopping_peers(&mut self, index: usize, slot: usize, batch: &mut SoundBatch) {
+        let Some(owner) = self.owners.get(index) else { return };
+        let Some(Some(l)) = owner.loops.get(slot) else { return };
+        let key = (l.producer, l.ordinal, l.effect);
+        let path = l.looping.path.clone();
+        let peers: Vec<usize> = owner
+            .loops
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| *i != slot && p.as_ref().is_some_and(|p| p.stopping && p.waiting.is_none() && !p.controller.is_finished() && (p.producer, p.ordinal, p.effect) == key && p.looping.path.eq_ignore_ascii_case(&path)))
+            .map(|(i, _)| i)
+            .collect();
+        let how = SOURCE_LOSS_STOP;
+        for peer in peers {
+            self.h2_stop_without_peer(index, peer, how, batch);
+        }
+    }
+
+    /// Reach's layer and marker inputs a loop has no producer for, recorded
+    /// once per owner and loop as `InputUnavailable`:
+    ///
+    /// - **Layers 1–4** follow the controller's mask
+    ///   (`LoopingSoundController::set_layer_mask`), which only HaloScript's
+    ///   `sound_looping_activate_layer` / `sound_looping_deactivate_layer`
+    ///   writes (loop-scheduler.md "Layer selection"; the research names no
+    ///   object, animation or effect producer). The preview runs no scripts,
+    ///   so the mask stays at its creation value, empty: layer zero plays and
+    ///   layers 1–4 stay silent.
+    /// - **Marker waits** (`make fades wait for markers`, `make layer wait
+    ///   for markers`) test the marker gate, whose counter and stamps the
+    ///   audio backend's channel updates write when a playing chunk carries
+    ///   flag bit 27 or 29 (loop-scheduler.md "Marker timing", `0x1405B97C0`
+    ///   from `0x1405B8DB7` / `0x1405B9299` / `0x1405BA458`). Those are PCM
+    ///   positions inside the session, not animation markers or step
+    ///   events, and the session reports no marker crossings to the world, so
+    ///   the gate stays closed: the native result for an absent backend.
+    fn note_reach_loop_inputs(&mut self, index: usize, slot: usize) {
+        if self.plan.game != GameId::HaloReach {
+            return;
+        }
+        let Some(owner) = self.owners.get(index) else { return };
+        let Some(Some(l)) = owner.loops.get(slot) else { return };
+        let (owner_id, producer, ordinal) = (owner.id, l.producer, l.ordinal);
+        let looping = Arc::clone(&l.looping);
+        let layers: Vec<u16> = looping.tracks.iter().filter_map(|t| t.layer).filter(|layer| (1..=4).contains(layer)).collect();
+        // A waiting track's gate opens only on its recordings' marker
+        // chunks (`PlaybackFeedback::ChunkMarker`); with none in any of
+        // them it stays closed, the native result for a source with no
+        // marker (loop-scheduler.md).
+        let plan = Arc::clone(&self.plan);
+        let marked = |path: &Option<String>| path.as_deref().and_then(|p| plan.sound(p)).is_some_and(|s| s.media.iter().any(|m| !m.marker_chunk_ends.is_empty()));
+        let waits = looping.tracks.iter().filter(|t| t.flags.wait_for_marker || t.flags.layer_wait_for_marker).any(|t| {
+            ![&t.r#in, &t.r#loop, &t.out, &t.alt_loop, &t.alt_out, &t.alt_trans_in, &t.alt_trans_out].into_iter().any(&marked)
+        });
+        let role = self.role(owner_id, producer, ordinal, 0);
+        if !layers.is_empty() {
+            self.record_owner_once(
+                index,
+                format!("layers:{producer:?}:{ordinal}"),
+                Some(role),
+                SilenceReason::InputUnavailable,
+                format!("{}: layer tracks {layers:?} stay off: only scripts (`sound_looping_activate_layer`) set the layer mask, and the preview runs none (loop-scheduler.md)", looping.path),
+            );
+        }
+        if waits {
+            self.record_owner_once(
+                index,
+                format!("markers:{producer:?}:{ordinal}"),
+                Some(role),
+                SilenceReason::InputUnavailable,
+                format!("{}: marker waits see a closed gate: no recording of the waiting tracks carries a marker chunk (chunk flag bit 27 or 29), so nothing stamps it (loop-scheduler.md \"Marker timing\")", looping.path),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_emit(&mut self, emit: LoopEmit, kind: RequestKind, owner: OwnerId, producer: ProducerKind, ordinal: u32, marker: Option<&str>, batch: &mut SoundBatch) {
+        match emit {
+            LoopEmit::Start { request, part, sound, at, generation, pieces, persistent, offset, gain_db, promotion_rule } => {
+                let part_index = match part {
+                    LoopPart::Track(t) => u32::from(t),
+                    LoopPart::TrackOverlap(t) => 0x1_0000 | u32::from(t),
+                    LoopPart::Detail(d) => 0x2_0000 | u32::from(d),
+                };
+                let role = self.role(owner, producer, ordinal, part_index);
+                let bus = if matches!(kind, RequestKind::Background) { Bus::Ambience } else { Bus::Scene };
+                let position = self.request_position(&kind, marker, offset);
+                // A background loop's ordinal is its ambience handle; its
+                // tracks play at the handle's scale (a detail's impulse
+                // takes a scale only through `inherit scale`).
+                let background_scale = if matches!(kind, RequestKind::Background) && !matches!(part, LoopPart::Detail(_)) { self.background_scale(ordinal) } else { None };
+                let hint = VoiceHint { pitch_range: pieces.first().map(|p| usize::from(p.choice.pitch_range)), detail: matches!(part, LoopPart::Detail(_)), first_person: None, background_scale };
+                let (mut spatial, audible, _) = self.place_traced(&sound, position, &kind, marker, None, hint);
+                let game = self.plan.game;
+                // A detail no listener can hear makes no sound and keeps its
+                // expired deadline: it asks again at the next update (Halo 2
+                // `0x42F9E0` → `0x42E9F0` status 4, no listener within the
+                // maximum distance or the gain at or below −64 dB: no sound,
+                // and `0x4F2830` reschedules only on a sound or status 1;
+                // Ares `sound_impulse_new` → `sound_definition_can_start_
+                // new_impulse_sound` for Halo 3 / ODST, `looping_sound_
+                // manager.cpp:1270–1284`).
+                if matches!(part, LoopPart::Detail(_)) && !audible && detail_created_before_channel(game) {
+                    if let Some(controller) = self.loop_controller_mut(&kind, request) {
+                        controller.detail_refused(request);
+                    }
+                    return;
+                }
+                let class = sound.class;
+                let class_row = self.plan.classes.class(class).cloned();
+                let priority = promoted_priority(game, &self.class_rules(&sound), spatial.distance);
+                let max_lateness_ms = if persistent { f32::INFINITY } else { self.one_shot_lateness_ms(class_row.as_ref()) };
+                // A loop's track voices fade by the class's loop fade mode;
+                // its details are one-shots with the title's shape.
+                let fade_curve = if persistent { self.loop_fade_curve(class_row.as_ref()) } else { FadeCurve::classic(sound.game) };
+                let sync_group = self.sync_pending.remove(&request);
+                // The loop's channel: a track is a persistent loop (Reach
+                // sends it straight to the channel search; Halo 3 / ODST
+                // limit one-shots only), a detail a one-shot of its owner.
+                let owner_index = match kind {
+                    RequestKind::Loop { owner, .. } => Some(owner),
+                    _ => None,
+                };
+                // Reach: a detail's promotion rule is its admission
+                // candidate's (sound `+216`, `0x1400CB8D0` → `0x1400CBBD0`).
+                self.note_promotion(request, promotion_rule);
+                let channel = self.admit(request, role, &sound, owner_index, &spatial, persistent, self.ms(at), true, batch);
+                // A detail is an impulse: admitted at its request's time,
+                // then delayed by its travel to the listener (classic.md
+                // §4), unless its sound propagates instantly or the title
+                // flags a listener-relative loop's details to ignore the
+                // speed of sound ([`detail_ignores_travel`]; audit group 0
+                // classic #25). Its distance is the detail's own point (the
+                // loop's point plus its offset, or the listener plus its
+                // offset), a sphere (Ares `detail_sound_build_impulse_
+                // definition` sets `_sound_volume_sphere`).
+                let at = if matches!(part, LoopPart::Detail(_)) && !sound.flags.instant_propagation && !detail_ignores_travel(game, matches!(kind, RequestKind::Background)) {
+                    let l = self.listener.position;
+                    let distance = ((position[0] - l[0]).powi(2) + (position[1] - l[1]).powi(2) + (position[2] - l[2]).powi(2)).sqrt();
+                    let travel_ticks = impulse_travel_ms(game, distance) / 1000.0 * self.tick_rate;
+                    let t = at.as_ticks() + f64::from(travel_ticks.max(0.0));
+                    TickTime::new(crate::game::world_clock::Tick(t.floor() as u64), t.fract() as f32)
+                } else {
+                    at
+                };
+                if !channel && persistent {
+                    // Virtual: silent until it is admitted.
+                    spatial.gain = 0.0;
+                }
+                let voice = VoiceParams { bus, class, priority, spatial, max_lateness_ms, persistent, fade_curve, sync_group };
+                let mut pieces = pieces;
+                if gain_db != 0.0 {
+                    for p in &mut pieces {
+                        p.gain_db += gain_db;
+                    }
+                }
+                let detail_kind = matches!(part, LoopPart::Detail(_)).then(|| kind.clone());
+                let source_gain_db = loop_sound_source_gain_db(game, matches!(part, LoopPart::Detail(_)), gain_db);
+                // Halo CE, Halo 2, Halo 3, Reach: a track sound refused a
+                // channel is deleted ([`refused_loop_sound_is_lost`]: CE
+                // `0x881B80` → `0x886030`; H2 `0x42C5E0` → `0x4326E0` reason
+                // 7; Ares `sound_manager.cpp:3483`; Reach `0x1400c6430` →
+                // `0x1400cf7d0`). The track loses it as it loses a displaced
+                // voice ([`LoopingSoundController::lose_voice`]) and its next
+                // update starts a new sound (`resume_track`: the body, CE
+                // fading in over 2.0 s, Halo 2, Halo 3 and Reach over 0.5 s),
+                // which asks admission again; on Halo 2 a handed-over voice
+                // next in the track's list becomes its main voice instead
+                // (`0x4F0F40`). The session is asked for nothing.
+                let lost = !channel && persistent && refused_loop_sound_is_lost(game);
+                if lost && self.loop_controller_mut(&kind, request).and_then(|c| c.lose_voice(request)).is_some() {
+                    return;
+                }
+                let mut live = LiveRequest::new(kind, role, sound, offset, position, persistent);
+                live.channel = channel;
+                live.pitch_range = hint.pitch_range;
+                live.track_impulse = matches!(part, LoopPart::TrackOverlap(_));
+                live.source_gain_db = source_gain_db;
+                if lost {
+                    // A stopping loop's sound (its stop state as a new sound;
+                    // the loop no longer restarts tracks) is deleted all the
+                    // same: the session ends it unstarted, and its one
+                    // `Ended` reaches the controller.
+                    live.retired = true;
+                    self.live.insert(request, live);
+                    batch.push(SoundOp::Start { request, role, at, voice, generation, pieces });
+                    batch.push(SoundOp::Cancel { request, fade_ms: 0.0 });
+                    return;
+                }
+                if !channel && persistent {
+                    // A virtual loop asks the session for nothing: a silent
+                    // start would still take a physical source. Its start
+                    // goes out when it is admitted (`readmit`).
+                    live.held = Some(Box::new(HeldLoopStart { voice, generation, pieces, gain_db: None }));
+                    self.live.insert(request, live);
+                    return;
+                }
+                self.live.insert(request, live);
+                batch.push(SoundOp::Start { request, role, at, voice, generation, pieces });
+                if !channel && !persistent {
+                    // A refused detail never plays: the session drops the
+                    // start and its `Ended` reaches the controller.
+                    batch.push(SoundOp::Cancel { request, fade_ms: 0.0 });
+                    // Halo 2, Halo 3 and ODST create the detail's sound
+                    // before any channel is sought (H2 `0x42F9E0` returns
+                    // the new sound; the class limits and the channel are
+                    // decided later in the manager's update, `0x42C5E0` →
+                    // `0x42F400`, which stops a refused sound with reason 7;
+                    // Ares `sound_impulse_new` / `prioritize_sounds`), so
+                    // `0x4F2830` had already drawn the detail's next period:
+                    // the refusal is final and the detail waits for its
+                    // next play. Elsewhere no sound was created, so the
+                    // detail keeps its expired deadline and asks again at
+                    // the next update (Reach `0x140271BB0`: `sound != NONE
+                    // || status == 1`, reach-timing.md "Status 0 or 2 left
+                    // the expired deadline unchanged").
+                    if !detail_created_before_channel(game)
+                        && let Some(kind) = detail_kind
+                        && let Some(controller) = self.loop_controller_mut(&kind, request)
+                    {
+                        controller.detail_refused(request);
+                    }
+                }
+                let _ = marker;
+            }
+            LoopEmit::Queue { request, generation, mode, pieces } => self.route(SoundOp::Queue { request, generation, mode, pieces }, batch),
+            LoopEmit::Release { request, at, fade_ms } => self.route(SoundOp::Release { request, at, fade_ms }, batch),
+            LoopEmit::Cancel { request, fade_ms } => self.route(SoundOp::Cancel { request, fade_ms }, batch),
+            LoopEmit::SetGain { request, gain_db, ramp_ms } => self.route(SoundOp::SetGain { request, gain_db, ramp_ms, curve: None }, batch),
+            LoopEmit::Silent { part, reason, detail } => {
+                let part_index = match part {
+                    LoopPart::Track(t) | LoopPart::TrackOverlap(t) => u32::from(t),
+                    LoopPart::Detail(d) => 0x2_0000 | u32::from(d),
+                };
+                let role = self.role(owner, producer, ordinal, part_index);
+                self.record(Some(role), None, reason, detail);
+            }
+        }
+    }
+
+    /// Send `op` for a live request, or fold it into the request's held
+    /// start when the session has not been asked for it
+    /// ([`LiveRequest::held`]):
+    /// - a queue change edits the held pieces (an append extends them; any
+    ///   other mode replaces them, since nothing is playing yet);
+    /// - a gain is kept for the start;
+    /// - a spatial update is dropped (the start takes the placement of the
+    ///   update that admits it);
+    /// - a release or cancel ends it: the held start goes out with a
+    ///   cancel in the same batch, so the session drops it unstarted and
+    ///   its one `Ended` reaches the controller (as a refused detail's
+    ///   does), never holding a source.
+    fn route(&mut self, op: SoundOp, batch: &mut SoundBatch) {
+        let request = match &op {
+            SoundOp::Queue { request, .. } | SoundOp::SetGain { request, .. } | SoundOp::Release { request, .. } | SoundOp::Cancel { request, .. } | SoundOp::SetSpatial { request, .. } => *request,
+            _ => {
+                batch.push(op);
+                return;
+            }
+        };
+        let now = self.now;
+        let Some(r) = self.live.get_mut(&request) else {
+            batch.push(op);
+            return;
+        };
+        let role = r.role;
+        let Some(held) = r.held.as_mut() else {
+            batch.push(op);
+            return;
+        };
+        match op {
+            SoundOp::Queue { generation, mode, pieces, .. } => {
+                held.generation = generation;
+                match mode {
+                    QueueMode::Append => held.pieces.extend(pieces),
+                    _ => held.pieces = pieces,
+                }
+            }
+            SoundOp::SetGain { gain_db, .. } => held.gain_db = Some(gain_db),
+            SoundOp::SetSpatial { .. } => {}
+            _ => {
+                let held = r.held.take().map(|h| *h);
+                if let Some(HeldLoopStart { voice, generation, pieces, .. }) = held {
+                    batch.push(SoundOp::Start { request, role, at: now, voice, generation, pieces });
+                    batch.push(SoundOp::Cancel { request, fade_ms: 0.0 });
+                }
+            }
+        }
+    }
+
+    /// Where a request plays from now.
+    fn request_position(&self, kind: &RequestKind, marker: Option<&str>, offset: Option<[f32; 3]>) -> [f32; 3] {
+        let base = match kind {
+            RequestKind::Loop { owner, .. } => self.owners.get(*owner).map(|o| Self::owner_point(o, marker)),
+            RequestKind::Impulse { owner: Some(owner), marker: m } => self.owners.get(*owner).map(|o| Self::owner_point(o, m.as_deref())),
+            RequestKind::Impulse { owner: None, .. } | RequestKind::Background => None,
+        };
+        let base = base.unwrap_or(self.listener.position);
+        match offset {
+            Some(o) => [base[0] + o[0], base[1] + o[1], base[2] + o[2]],
+            None => base,
+        }
+    }
+
+    /// An owner's marker position, else its origin: after Halo CE a named
+    /// marker that misses falls back to the object's point (H2–ODST the
+    /// node-zero frame, Reach / H4 the object point, and a later hit resumes
+    /// the marker: family-lifetimes.md). Halo CE loops never get here with a
+    /// missing marker (their start gate holds them: `loop_gate`); the miss is
+    /// recorded once by the callers.
+    fn owner_point(owner: &WorldOwner, marker: Option<&str>) -> [f32; 3] {
+        let at = |m: &[f32; 12]| [m[9], m[10], m[11]];
+        match marker.filter(|m| !m.is_empty()) {
+            Some(name) => owner.markers.get(&name.to_ascii_lowercase()).map_or_else(|| at(owner.miss_frame.as_ref().unwrap_or(&owner.transform)), at),
+            None => at(&owner.transform),
+        }
+    }
+
+    /// An owner's emitter at `position`. Its cone faces along the marker's
+    /// frame when the request has a marker that resolves (the node rotation
+    /// times the marker's local forward: ce-moving-marker.md #3), else
+    /// along the owner's.
+    fn owner_emitter(owner: &WorldOwner, position: [f32; 3], marker: Option<&str>) -> Emitter {
+        let named = marker.filter(|m| !m.is_empty());
+        let marker_frame = named.and_then(|m| owner.markers.get(&m.to_ascii_lowercase()));
+        // A named miss faces along node zero where it is placed there.
+        let t = marker_frame.or(named.and(owner.miss_frame.as_ref())).unwrap_or(&owner.transform);
+        let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let forward = [t[0], t[1], t[2]];
+        let up = [t[6], t[7], t[8]];
+        // The owner's scale either way (a marker frame carries the node's
+        // rotation; the scale is the object's).
+        let scale = len([owner.transform[0], owner.transform[1], owner.transform[2]]).max(1e-6);
+        let unit = |v: [f32; 3]| {
+            let l = len(v);
+            if l > 1e-6 { [v[0] / l, v[1] / l, v[2] / l] } else { [1.0, 0.0, 0.0] }
+        };
+        Emitter { position, forward: unit(forward), up: unit(up), velocity: owner.velocity, scale }
+    }
+
+    /// Spatial parameters for one request.
+    ///
+    /// Beyond [`crate::sound::game_sound_spatialization::spatialize`]: a sound scenery's loop is heard from its
+    /// volume (a cylinder or pill measures to its axis, a flat cylinder or
+    /// one the listener is above or below is out of reach; the apparent
+    /// position is the clamped axis point: [`volume_distance`],
+    /// [`volume_apparent_position`]; spatial.md "Shapes", Reach MCC
+    /// `0x1400CF490`); the emitter's facing goes to the session in listener
+    /// space (for Wwise cones); obstruction and occlusion come from the
+    /// level's structure and doors when the plan has them
+    /// ([`crate::sound::sound_obstruction::ObstructionWorld::obstruct`];
+    /// spatial.md #12), else none.
+    fn place(&self, sound: &SoundDefinition, position: [f32; 3], kind: &RequestKind, marker: Option<&str>, owner_loop: Option<&OwnerLoop>) -> (VoiceSpatial, bool) {
+        let (spatial, audible, _) = self.place_traced(sound, position, kind, marker, owner_loop, VoiceHint::default());
+        (spatial, audible)
+    }
+
+    /// [`Self::place`], with the voice's pitch terms apart for the trace
+    /// ([`DopplerTrace`]). The placement's distance and cone overrides
+    /// ([`crate::sound::game_sound_spatialization::PlacementOverride`]) and
+    /// the plan's global gains
+    /// ([`crate::sound::sound_classes::SoundGlobals`]) go to
+    /// [`crate::sound::game_sound_spatialization::spatialize_selected`].
+    fn place_traced(&self, sound: &SoundDefinition, position: [f32; 3], kind: &RequestKind, marker: Option<&str>, owner_loop: Option<&OwnerLoop>, hint: VoiceHint) -> (VoiceSpatial, bool, DopplerTrace) {
+        let game = self.plan.game;
+        // An underwater listener hears each class through its underwater
+        // pair (Ares `sound_class_get_propagation`, `sound_manager.cpp:
+        // 4270-4310`): direct and reverb gains, base obstruction and
+        // occlusion.
+        let in_water = if self.underwater && crate::sound::sound_classes::underwater_propagation_applies(game) { self.plan.classes.class(sound.class).map(SoundClass::in_water) } else { None };
+        let class = in_water.as_ref().or_else(|| self.plan.classes.class(sound.class));
+        // A combined loop's track voice: every instance's speaker gains.
+        if let RequestKind::Loop { owner, slot } = kind
+            && !hint.detail
+            && let Some(l) = owner_loop.or_else(|| self.owners.get(*owner).and_then(|o| o.loops.get(*slot)).and_then(Option::as_ref))
+            && l.combined == Combined::Host
+        {
+            return self.combined_spatial(*owner, l, sound, class, hint);
+        }
+        // A sound scenery volume the listener cannot reach.
+        let mut out_of_volume = false;
+        let (emitter, placement, scale, nonspatial) = match kind {
+            RequestKind::Loop { owner, slot } => {
+                let o = self.owners.get(*owner);
+                let l = owner_loop.or_else(|| o.and_then(|o| o.loops.get(*slot)).and_then(Option::as_ref));
+                let marker = marker.or_else(|| l.and_then(|l| l.marker.as_deref()));
+                let mut emitter = o.map_or_else(|| Emitter { position, ..Emitter::default() }, |o| Self::owner_emitter(o, position, marker));
+                if let Some(o) = o
+                    && let Some((volume, _)) = o.planned.sound_scenery
+                    && volume != SoundVolume::Sphere
+                {
+                    // The volume's axis runs up the placement's up axis by
+                    // `height` from the voice's point (spatial.md).
+                    let up = [o.transform[6], o.transform[7], o.transform[8]];
+                    let listener = self.listener.position;
+                    out_of_volume = volume_distance(volume, emitter.position, up, listener).is_none();
+                    emitter.position = volume_apparent_position(volume, emitter.position, up, listener);
+                }
+                let placement = o.and_then(|o| o.planned.sound_scenery.and_then(|(_, b)| b));
+                let scale = match (o, l) {
+                    (Some(o), Some(l)) => Some(Self::loop_inputs(o, l).scale),
+                    _ => None,
+                };
+                // `fake spatialization with distance`: attenuated by
+                // distance but not panned (below), never fully non-spatial.
+                let unpanned = l.is_some_and(|l| !l.looping.flags.always_spatialize && l.looping.flags.fake_spatialization_with_distance);
+                (emitter, placement, scale, unpanned)
+            }
+            RequestKind::Impulse { owner, marker: own } => {
+                let marker = marker.or(own.as_deref());
+                let emitter = owner.and_then(|o| self.owners.get(o)).map_or_else(|| Emitter { position, ..Emitter::default() }, |o| Self::owner_emitter(o, position, marker));
+                (emitter, None, None, false)
+            }
+            // The background ambience plays at the listener, unpanned.
+            // Reach: the handle's slewed scale is the voice's scale input.
+            RequestKind::Background => (Emitter { position: self.listener.position, ..Emitter::default() }, None, hint.background_scale, true),
+        };
+        // Only the background bed is fully non-spatial; a loop flagged
+        // `fake spatialization with distance` keeps its distance gain and
+        // loses only its panning (reach-moving-loop.md: a stereo bed on a
+        // placed object still fades out at its cutoff).
+        let background = matches!(kind, RequestKind::Background);
+        // Obstruction and occlusion along the path from the voice to the
+        // listener (a point source; the background bed plays at the
+        // listener and is never obstructed).
+        // The direct loss `b` and the reverb loss `c` (acoustic-dsp.md §2):
+        // the combined obstruction and exclusion controls (door occlusion
+        // folded into each once) through the class curve. The voice routes
+        // `b` of the dry path and `c` of the room path through their
+        // filters; it does not combine them again. A refusal (Halo CE's
+        // exact default obstruction, `classic_refuses`) is a gate, not a
+        // loss: the listener is not chosen and the voice is not heard
+        // (`haloce_mcc_tag_test` `0x886950`, `a1[15] != 1.0`; acoustics.md
+        // `0x40C310` / `0x40C5B0`).
+        let mut refused = false;
+        let (obstruction, occlusion) = match &self.plan.obstruction {
+            Some(world) if !background => {
+                // The source's own object is passed through (reach-dispatch.md:
+                // the ignored object; a level object's `Level::objects`
+                // index). Reach's source radius is the `don't obstruct
+                // distance` chain ([`reach_transmission_radius`]; g3:67):
+                // the sound scenery placement's override first, then the
+                // playing pitch range, the definition and the class; an
+                // unspatialized (unpanned) source gets 0.
+                let ignore_object = match kind {
+                    RequestKind::Loop { owner, .. } | RequestKind::Impulse { owner: Some(owner), .. } => self.owners.get(*owner).and_then(|o| o.planned.level_object),
+                    _ => None,
+                };
+                // The large-source branch (Halo 2 entry +71, `0x4337F0` →
+                // `0x4EFE80`: the cluster path in place of the ray; Halo 3 /
+                // ODST entry +0x4D, `0x18017D140` / `0x1405773C0`: the
+                // forward ray, the room distance and the dead band). The
+                // runtime source flag `0x2000` comes from a sky attachment,
+                // which no preview owner is: false.
+                //
+                // `ignore_position` (the unspatialized cluster-valid entry,
+                // H2 +68, H3/ODST +0x4A) stays clear: the only preview
+                // source of that kind is the background bed, which plays at
+                // the listener and is never queried (above); in the game
+                // it sits in the listener's cluster, where the branch gives
+                // obstruction 0 and no room step.
+                let source_radius = if nonspatial { 0.0 } else { reach_transmission_radius(sound, class, hint.pitch_range, placement.as_ref()) };
+                let huge_transmission = crate::sound::sound_obstruction::huge_transmission(false, class.is_some_and(|c| c.use_huge_transmission), sound.flags.use_huge_transmission);
+                let query = crate::sound::sound_obstruction::ObstructionQuery { source_radius, ignore_object, huge_transmission, ..Default::default() };
+                let detail = world.obstruct_query(game, self.listener.position, emitter.position, &query).detail;
+                if crate::sound::sound_obstruction::classic_refuses(game, &detail) {
+                    refused = true;
+                    (0.0, 0.0)
+                } else {
+                    let (direct, room) = detail.losses();
+                    let (t, base_o, base_c) = class.map_or((1.0, 0.0, 0.0), |c| (c.transmission_multiplier, c.base_obstruction, c.base_occlusion));
+                    (crate::sound::sound_obstruction::class_loss(direct, t, base_o), crate::sound::sound_obstruction::class_loss(room, t, base_c))
+                }
+            }
+            _ => (0.0, 0.0),
+        };
+        // Halo 4 / H2AMP: an emitter in a cluster whose environment forces a
+        // low-pass is fully occluded (`0x14034EFA0`; research wave 9, g0:78
+        // (c)). The background bed is not an emitter of a cluster here
+        // [inferred: whether the game's ambience emitter is among the
+        // transmission sources H4 `0x1400CF170` collects (by its emitter
+        // flag bits) was not traced; it cannot change the outcome here: the
+        // bed sits at the listener, so it shares the listener's cluster,
+        // and the caller `0x14034F230` reaches `0x14034EFA0` only for a
+        // source in another cluster]; the preview has one view.
+        let occlusion = if !background && forced_lowpass_occludes(game, &self.plan, emitter.position, self.listener.position, 1) { 1.0 } else { occlusion };
+        let globals = &self.plan.sound_globals;
+        // The first-person view's own object (the "First person" preview
+        // override on the standalone root): unpanned, at the sound's `first
+        // person gain` (Ares `update_spatialization_if_first_person`
+        // `0x180311CB0`).
+        // A request's own bit wins (Halo 4 / H2AMP object impulses:
+        // `ImpulsePlacement::first_person`).
+        let first_person = match kind {
+            RequestKind::Loop { owner, .. } | RequestKind::Impulse { owner: Some(owner), .. } => hint.first_person.unwrap_or_else(|| self.is_first_person(*owner)),
+            _ => hint.first_person.unwrap_or(false),
+        };
+        let inputs = SpatialInputs {
+            scale,
+            placement,
+            first_person,
+            nonspatial: background,
+            wet: if self.environment.room.is_some() { 1.0 } else { 0.0 },
+            occlusion,
+            global_gains: Some((globals.global_room_gain, globals.direct_path_gain)),
+            // Only ODST's radio-hack sound-effect copy sets it; the preview
+            // builds no sound effects (research wave 9 g5:40).
+            invert_rolloff: false,
+        };
+        // The request's `3d` playback bit (reach-moving-loop.md: a cleared
+        // bit bypasses Doppler and panning; Ares `game_sound.cpp:4019–4030`,
+        // `:4189`, `looping_sound_manager.cpp:2223`): a loop's track takes
+        // the loop's flag, its detail is 3D only when mono, a one-shot takes
+        // its sound's own flag (`None`).
+        let playback_3d = match kind {
+            RequestKind::Loop { .. } if hint.detail => Some(encoding_of(sound.encoding) == Encoding::Mono),
+            RequestKind::Loop { .. } => Some(!nonspatial),
+            _ => None,
+        };
+        let selection = crate::sound::game_sound_spatialization::VoiceSelection { pitch_range: hint.pitch_range, playback_3d };
+        let (mut spatial, mut audible, trace) = crate::sound::game_sound_spatialization::spatialize_selected(game, sound, class, &emitter, &self.listener, &inputs, &selection);
+        if nonspatial && !background {
+            spatial.spatialized = false;
+        }
+        if out_of_volume || refused {
+            // The engine's largest finite distance: beyond every bound; or
+            // Halo CE's audibility gate refused the fully blocked source.
+            spatial.gain = 0.0;
+            audible = false;
+        }
+        spatial.obstruction = if obstruction.is_finite() { obstruction.clamp(0.0, 1.0) } else { 0.0 };
+        spatial.occlusion = if occlusion.is_finite() { occlusion.clamp(0.0, 1.0) } else { 0.0 };
+        spatial.facing = if background { VoiceSpatial::default().facing } else { Self::facing(&self.listener, emitter.forward) };
+        (spatial, audible, trace)
+    }
+
+    /// An emitter's forward in listener space (x forward, y left, z up),
+    /// unit: the direction of `listener + forward` from the listener.
+    fn facing(listener: &ListenerState, forward: [f32; 3]) -> [f32; 3] {
+        let p = listener.position;
+        listener_direction(listener, [p[0] + forward[0], p[1] + forward[1], p[2] + forward[2]]).0
+    }
+
+    /// Apply one accepted simulation step. See the module documentation.
+    pub fn advance(&mut self, input: &SoundStep<'_>) -> SoundBatch {
+        self.advance_inner(input, None)
+    }
+
+    /// [`Self::advance`], with the host's effect clock in the loop: each
+    /// effect a step's event asks for ([`DeviceEffectRequest`]: an
+    /// animation effect cue, a device edge's effect, a footstep's effect
+    /// slot) is handed to `start_effects` the moment it is asked, and the
+    /// events it returns (the run's start and its onsets in the rest of this
+    /// step, `EffectClock::start_effect_in_step`) are handled in this same
+    /// step, in time order among the step's other events. An effect cue's
+    /// undelayed sound then starts at the cue's own tick (the game makes the
+    /// effect from the animation callback in the update that crosses the
+    /// cue, animation-sync.md), where [`Self::advance`] leaves the requests
+    /// for [`Self::take_device_effects`] and the host's next step (one step
+    /// late). Requests `start_effects` does not take back are not kept for
+    /// [`Self::take_device_effects`].
+    pub fn advance_with(&mut self, input: &SoundStep<'_>, start_effects: &mut dyn FnMut(Vec<DeviceEffectRequest>) -> StepEvents) -> SoundBatch {
+        self.advance_inner(input, Some(start_effects))
+    }
+
+    fn advance_inner(&mut self, input: &SoundStep<'_>, mut start_effects: Option<&mut dyn FnMut(Vec<DeviceEffectRequest>) -> StepEvents>) -> SoundBatch {
+        if self.retired {
+            return self.batch();
+        }
+        let step = input.step;
+        self.tick_rate = step.tick_rate;
+        self.raining = input.raining.unwrap_or(false);
+        // One sound update (Reach `0x1400D0140`); signed and wrapping as the
+        // gate's difference is.
+        self.marker_counter = self.marker_counter.wrapping_add(1);
+        if step.discontinuity == Some(Discontinuity::Reload) {
+            self.epoch = step.epoch;
+        }
+        let first = !self.installed;
+        let dt = step.seconds() as f32;
+        let jumped = step.discontinuity.is_some();
+
+        // 1. The listener, before the first install starts anything: the
+        // owners' first refresh gates (`attachment_refreshes`) and the
+        // first placements read it.
+        let mut listener = input.listener;
+        listener.velocity = match (self.previous_listener, input.listener_teleported || jumped || dt <= 0.0) {
+            (Some(prev), false) => std::array::from_fn(|i| (listener.position[i] - prev[i]) / dt),
+            _ => [0.0; 3],
+        };
+        if listener.velocity.iter().any(|v| !v.is_finite()) {
+            listener.velocity = [0.0; 3];
+        }
+        self.previous_listener = Some(listener.position);
+        self.listener = listener;
+        let mut batch = if first { self.install(TickTime::at(step.from)) } else { self.batch() };
+        batch.from = step.from;
+        batch.to = step.to;
+        batch.discontinuity = step.discontinuity.or(batch.discontinuity);
+        batch.push(SoundOp::SetListener(listener));
+        // The listener's medium (Ares `sound_manager.cpp:3246`): the class
+        // pairs, the propagation bed, ducking and room all read it.
+        self.underwater = listener_underwater(self.plan.game, input.underwater, self.plan.water.as_deref(), listener.position);
+
+        // A seek replaces the timeline: one-shots of the old one that have
+        // not started never will (animation-sync.md #16).
+        if step.discontinuity == Some(Discontinuity::Seek) {
+            self.cancel_unstarted(|_| true, &mut batch);
+            // Every clip's cues start a new generation (animation-sync.md:
+            // a seek replaces the timeline).
+            for owner in &mut self.owners {
+                owner.cues.seek();
+            }
+        }
+
+        // 2. Owners: removals first (effective at once), then poses.
+        for removed in input.removed {
+            if let Some(index) = self.find_owner(removed) {
+                self.remove_owner(index, &mut batch);
+            }
+        }
+        // Which owners the host posed this step, and whether they jumped.
+        let mut posed: HashMap<usize, bool> = HashMap::new();
+        for pose in input.owners {
+            let Some(index) = self.find_owner(&pose.owner) else { continue };
+            posed.insert(index, pose.teleported);
+            let owner = &mut self.owners[index];
+            let position = [pose.transform[9], pose.transform[10], pose.transform[11]];
+            owner.velocity = match (owner.previous_position, pose.teleported || jumped || dt <= 0.0) {
+                (Some(prev), false) => std::array::from_fn(|i| (position[i] - prev[i]) / dt),
+                _ => [0.0; 3],
+            };
+            if owner.velocity.iter().any(|v| !v.is_finite()) {
+                owner.velocity = [0.0; 3];
+            }
+            owner.previous_position = Some(position);
+            owner.transform = pose.transform;
+            owner.host_speed = pose.speed.filter(|v| v.is_finite());
+            // H2 / H3 / ODST: a missed marker plays at node zero
+            // (family-lifetimes.md); the later titles at the object point.
+            owner.miss_frame = if matches!(self.plan.game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst) { pose.node_zero.filter(|m| m.iter().all(|v| v.is_finite())) } else { None };
+            // Markers are re-posed every update (ce-moving-marker.md #2,
+            // family-lifetimes.md: a point follows node motion): the host's
+            // posed markers when it sends them, else the planned
+            // object-space markers under the new transform, never a frame
+            // baked at creation.
+            if pose.markers.is_empty() {
+                owner.markers = planned_markers(&owner.planned, &owner.transform);
+            } else {
+                owner.markers.clear();
+                for (name, m) in &pose.markers {
+                    owner.markers.entry(name.to_ascii_lowercase()).or_insert(*m);
+                }
+            }
+            // A non-finite value withdraws the function: it is inactive
+            // again (an emptied seat, a released control), which closes the
+            // loops it gates (producer-state.md: the active bit is carried
+            // apart from the value).
+            for (name, value) in &pose.functions {
+                if value.is_finite() {
+                    owner.functions.insert(name.to_ascii_lowercase(), *value);
+                } else {
+                    owner.functions.remove(&name.to_ascii_lowercase());
+                }
+            }
+        }
+        // A model variant child's names an ancestor answers read that
+        // ancestor's live values (`resolve_parent_functions`).
+        self.resolve_parent_functions();
+        self.pose_children(&posed, dt, jumped);
+        self.connect_h2_roots();
+        self.refresh_owners(input, &mut batch);
+
+        // 3. Events, in the order they happened.
+        let mut events = input.events.clone();
+        events.sort();
+        let mut queue: VecDeque<crate::game::world_clock::StepEvent> = events.events.into();
+        // A bound on how many effects the step's own effect events may start
+        // in turn (none does today; a guard, not a rule).
+        let mut rounds = 0usize;
+        while let Some(event) = queue.pop_front() {
+            self.now = event.at;
+            self.handle_event(event.owner, &event.child, &event.kind, event.at, &mut batch);
+            if let Some(start) = start_effects.as_mut()
+                && !self.device_effects.is_empty()
+                && rounds < MOST_EFFECT_ROUNDS_PER_STEP
+            {
+                rounds += 1;
+                let requests = std::mem::take(&mut self.device_effects);
+                let mut more = (**start)(requests);
+                more.sort();
+                // Into the queue in time order, after the events already at
+                // the same time (never before the event that asked).
+                for mut e in more.events {
+                    if e.at < event.at {
+                        e.at = event.at;
+                    }
+                    let at = queue.iter().position(|q| q.at > e.at).unwrap_or(queue.len());
+                    queue.insert(at, e);
+                }
+            }
+        }
+        self.now = TickTime::at(step.to);
+        // Wwise starts waiting for their banks count down per game update.
+        self.update_delayed_posts(step.ticks(), &mut batch);
+        // Removed owners' emitters whose posts have drained are
+        // unregistered after their idle grace (the same emitter loop).
+        self.drain_emitters(step.ticks(), &mut batch);
+        // Looping attachments' own emitters, the same rule.
+        self.drain_loop_emitters(step.ticks(), &mut batch);
+
+        // 4. The environment, then the propagation's medium change cues.
+        self.update_environment(input, &mut batch);
+        self.propagation_cues(&mut batch);
+
+        // 5. Loop controllers.
+        for index in 0..self.owners.len() {
+            if !self.owners[index].present {
+                continue;
+            }
+            self.gate_effect_loop_locations(index, &mut batch);
+            for slot in 0..self.owners[index].loops.len() {
+                self.drive_loop(index, slot, LoopDrive::Update, &mut batch);
+            }
+        }
+        // Halo 2: a shared loop started this update (its gate opened in
+        // step 5, or an event started it) still ends the walk with the last
+        // refreshed record as its host (`sound_combined_halo2`).
+        self.h2_rehost_shared_loops();
+        // The environment's classic background loops (their gain is the
+        // ambience controller's, step 4; the loop's own scale is 1, Reach's
+        // the handle's scale).
+        let handles: Vec<u32> = self.environment.backgrounds.iter().map(|(id, _)| *id).collect();
+        for id in handles {
+            let mut emits = Vec::new();
+            let scale = self.background_scale(id).unwrap_or(1.0);
+            {
+                let plan = Arc::clone(&self.plan);
+                let Some((_, BackgroundVoice::Classic(controller))) = self.environment.backgrounds.iter_mut().find(|(h, _)| *h == id) else { continue };
+                controller.set_marker_counter(self.marker_counter);
+                let mut ctx = LoopContext {
+                    game: plan.game,
+                    now: self.now,
+                    tick_rate: self.tick_rate,
+                    scale,
+                    alternate: false,
+                    sounds: &*plan,
+                    requests: &mut self.requests,
+                    settings: &self.settings,
+                    shared_histories: SharedHistories::lend(plan.game, &mut self.shared),
+                    shared_random: world_random_for(plan.game, &mut self.world_random),
+                    promotions: Some(&mut self.promotions),
+                    track_sound_gate: None,
+                };
+                controller.update(&mut ctx, &mut emits);
+            }
+            background_emits(self, id, emits, &mut batch);
+        }
+        // Halo 4 / H2AMP loops: their parameters, after the poses and
+        // functions are in (wwise.md "Loop updates").
+        self.update_wwise_loops(step.ticks(), &mut batch);
+        // Halo 4 / H2AMP objects' `Sound RTPCs`, every update after the
+        // loops (`sound_object_rtpcs`: H4 `0x140F20900` and siblings).
+        if self.is_wwise() && !self.plan.object_rtpcs.is_empty() {
+            use crate::sound::sound_object_rtpcs::{RtpcOwner, object_rtpc_ops, push_object_rtpc_ops};
+            let plan = Arc::clone(&self.plan);
+            let live: Vec<Vec<u32>> = self.owners.iter().map(|o| o.wwise_loops.iter().flatten().filter(|l| l.producer == ProducerKind::Attachment && !l.stopping).map(|l| l.ordinal).collect()).collect();
+            // An object row sends only while the owner's emitter (`+604`)
+            // exists (H2AMP weapon producer `0x140E8FB90` tests it at
+            // `0x140E8FC76`; `sound_object_rtpcs`): asked only of owners
+            // with such a row.
+            let emitters: Vec<bool> = self
+                .owners
+                .iter()
+                .enumerate()
+                .map(|(i, o)| plan.object_rtpcs.get(&o.planned.locator).is_some_and(|rows| rows.iter().any(|r| r.target == crate::sound::sound_object_rtpcs::RtpcTarget::Object)) && self.owner_has_emitter(i) == Some(true))
+                .collect();
+            let owners = self.owners.iter().zip(&live).zip(&emitters).filter(|((o, _), _)| o.present).filter_map(|((o, live), has_emitter)| {
+                Some(RtpcOwner { id: o.id, rows: plan.object_rtpcs.get(&o.planned.locator)?.as_slice(), functions: &o.functions, live_attachments: live, has_emitter: *has_emitter })
+            });
+            let ops = object_rtpc_ops(&mut self.object_rtpcs, owners);
+            // An attachment row goes to its loop's own game object
+            // (`sound_wwise_emitters`; handler case `0x21`, H4 `0x140207D40`).
+            let all = &self.owners;
+            let own = |id: OwnerId, ordinal: u32| {
+                all.iter().filter(|o| o.id == id).flat_map(|o| o.wwise_loops.iter().flatten()).any(|l| l.producer == ProducerKind::Attachment && l.ordinal == ordinal && crate::sound::sound_wwise_emitters::has_own_emitter(l.producer, &l.looping))
+            };
+            let ops = self.wwise_emitters.route_rtpc_ops(ops, own);
+            push_object_rtpc_ops(&mut batch, ops);
+        }
+        // Halo 4 / H2AMP objects' `Sound Sweeteners`, after their RTPCs in
+        // the same producers (`sound_object_sweeteners`: H4 `0x140F02710`,
+        // `0x140F20900` and siblings): each crossing of a switch point is a
+        // one-shot on the owner (the biped's emitter post `0x1402047D0` and
+        // the others' object impulse `0x14020D230` both land on the
+        // object's own emitter, never on one of its loops' game objects:
+        // the post's role is the owner's unit role, which
+        // `LoopEmitters::route_role` leaves on the owner), through the
+        // ordinary impulse path (its event, player event and `Don't play
+        // time`).
+        if self.is_wwise() && !self.plan.object_sweeteners.is_empty() {
+            use crate::sound::sound_object_sweeteners::{SWEETENER_ROLE_BASE, SweetenerEmitter, SweetenerOwner, object_sweetener_posts};
+            let plan = Arc::clone(&self.plan);
+            // `has_emitter`: the preview's units never die, and a living
+            // biped always has its emitter when its producer runs (H4
+            // `0x140EFF660`, `sound_combiners::biped_has_emitter`); the other
+            // types' producers do not read it.
+            let owners = self.owners.iter().filter(|o| o.present).filter_map(|o| Some(SweetenerOwner { id: o.id, rows: plan.object_sweeteners.get(&o.planned.locator)?.as_slice(), functions: &o.functions, has_emitter: crate::sound::sound_combiners::biped_has_emitter(false) }));
+            let posts = object_sweetener_posts(&mut self.object_sweeteners, owners);
+            let at = self.now;
+            for post in posts {
+                let Some(index) = self.owners.iter().position(|o| o.id == post.owner) else { continue };
+                let role = self.role(post.owner, ProducerKind::Unit, SWEETENER_ROLE_BASE + u32::from(post.row), 0);
+                // Through the object impulse (vehicles, weapons, equipment,
+                // a biped without its emitter): marker `NONE` and the point
+                // `(0, 0, 0)` (H4 `off_1421E5978`), located by the posted
+                // sound (a combiner's by entry 0's, `post.world_origin`),
+                // so location bit 0 keeps it at the world origin, detached
+                // (H4 `0x14020D140` → `0x1402036D0`, H2AMP `0x140208DD0` →
+                // `0x1401FF2F0`); slot 0 raises a biped's point, and the
+                // post carries the impulse's first-person bit (a combiner's
+                // 0). On a biped's own emitter (`0x1402047D0`) none of that
+                // applies.
+                let object_impulse = (post.emitter == SweetenerEmitter::ObjectImpulse).then_some(ObjectImpulse { combiner: post.combiner, origin_point: true, entry_world_point: post.world_origin });
+                let source = ImpulseSource { object_impulse, ..ImpulseSource::default() };
+                let _ = self.impulse_from(index, &post.sound, None, at, role, 0.0, source, &mut batch);
+            }
+        }
+        self.prune_finished_loops();
+        self.retry_channel_waits(&mut batch);
+        self.expire_held();
+        self.stop_untracked_halo3_track_voices(&mut batch);
+        self.update_inaudible_fades(&mut batch);
+
+        // 6. Place every live request.
+        let placed: Vec<(RequestId, VoiceSpatial, DopplerTrace, Option<u16>)> = self
+            .live
+            .iter()
+            .map(|(id, r)| {
+                let position = match &r.kind {
+                    RequestKind::Impulse { owner: None, .. } => r.position,
+                    // Halo 3 / ODST: an untracked track impulse stays where
+                    // its tracker last placed it (`LiveRequest::untracked_position`).
+                    _ if r.untracked_position.is_some() => r.untracked_position.unwrap_or(r.position),
+                    kind => {
+                        let marker = match kind {
+                            RequestKind::Loop { owner, slot } => self.owners.get(*owner).and_then(|o| o.loops.get(*slot)).and_then(Option::as_ref).and_then(|l| l.marker.clone()),
+                            RequestKind::Impulse { marker, .. } => marker.clone(),
+                            RequestKind::Background => None,
+                        };
+                        self.request_position(kind, marker.as_deref(), r.offset)
+                    }
+                };
+                // Slot 0's raise follows the placed point (a biped's object
+                // impulse: `ImpulsePlacement::raise`); a detached one kept
+                // it in its fixed point already.
+                let position = match &r.kind {
+                    RequestKind::Impulse { owner: Some(_), .. } => add3(position, r.impulse_raise),
+                    _ => position,
+                };
+                let background_scale = if matches!(r.kind, RequestKind::Background) && r.offset.is_none() { self.background_request_scale(*id) } else { None };
+                let hint = VoiceHint { pitch_range: r.pitch_range, detail: r.offset.is_some(), first_person: r.first_person, background_scale };
+                let (spatial, _, trace) = self.place_traced(&r.sound, position, &r.kind, None, None, hint);
+                (*id, spatial, trace, r.sound.class)
+            })
+            .collect();
+        // The trace keeps the live requests' pitch terms; Reach on slews
+        // each voice's obstruction and occlusion toward this update's
+        // targets (`reach_tag_test` `0x1400C3F10`: by `dt / interp` per
+        // update, the class's `transmission interpolation time`, ≤ 0 →
+        // 0.5 s; a voice's first update snaps). A voice placed for the
+        // first time here snaps: its start was placed at the target.
+        self.doppler.retain(|id, _| self.live.contains_key(id));
+        self.transmission.retain(|id, _| self.live.contains_key(id));
+        let reach = is_reach_family(self.plan.game) && !self.is_wwise();
+        let mut placements: Vec<(RequestId, VoiceSpatial)> = Vec::with_capacity(placed.len());
+        for (id, mut spatial, trace, class) in placed {
+            self.doppler.insert(id, trace);
+            if reach {
+                let interp = self.plan.classes.class(class).map_or(0.0, |c| c.transmission_interpolation_s);
+                let previous = self.transmission.get(&id).copied();
+                let first = previous.is_none() || jumped;
+                let (o, c) = previous.unwrap_or((spatial.obstruction, spatial.occlusion));
+                let obstruction = crate::sound::sound_obstruction::reach_transmission_step(o, spatial.obstruction, dt, interp, first);
+                let occlusion = crate::sound::sound_obstruction::reach_transmission_step(c, spatial.occlusion, dt, interp, first);
+                self.transmission.insert(id, (obstruction, occlusion));
+                spatial.obstruction = obstruction;
+                spatial.occlusion = occlusion;
+            }
+            placements.push((id, spatial));
+        }
+        placements.sort_by_key(|(id, _)| *id);
+        self.cull_loops(&mut placements, &mut batch);
+        self.readmit(&mut placements, &mut batch);
+        for (request, spatial) in placements {
+            self.route(SoundOp::SetSpatial { request, spatial }, &mut batch);
+        }
+        self.update_halo3_playback_controllers();
+        batch
+    }
+
+    /// Cancel every live one-shot that has not started and `which`
+    /// selects. The session drops a scheduled start on `Cancel`; the world
+    /// forgets the request now, so a late `Ended` for it is only counted. A
+    /// Wwise loop's own `out` post is left to finish its loop.
+    fn cancel_unstarted(&mut self, which: impl Fn(&LiveRequest) -> bool, batch: &mut SoundBatch) {
+        // Held one-shots (waiting for their recording) were never sent.
+        let (dropped, kept): (Vec<HeldStart>, Vec<HeldStart>) = std::mem::take(&mut self.held).into_iter().partition(|h| which(&h.live));
+        self.held = kept;
+        for h in dropped {
+            self.record(Some(h.role), Some(h.request), SilenceReason::Cancelled, format!("{}: cancelled while its recording was pending", h.live.sound.path));
+        }
+        let mut ids: Vec<RequestId> = self
+            .live
+            .iter()
+            .filter(|&(id, r)| !r.started && !r.persistent && matches!(r.kind, RequestKind::Impulse { .. }) && which(r) && !self.wwise_posts.get(id).is_some_and(|p| p.wwise_loop.is_some()))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort();
+        for id in ids {
+            batch.push(SoundOp::Cancel { request: id, fade_ms: 0.0 });
+            self.admission.release(id.serial);
+            self.wwise_posts.remove(&id);
+            self.external_sources.remove(&id);
+            if let Some(r) = self.live.remove(&id) {
+                self.record(Some(r.role), Some(id), SilenceReason::Cancelled, format!("{}: cancelled before it started", r.sound.path));
+            }
+        }
+    }
+
+    /// Step 6's admission pass: every channel holder is compared at its
+    /// current distance (`update_distance`: incumbents are weighed where
+    /// they are now), then every virtual loop asks for a channel again, in
+    /// request order (a loop that lost its channel, or never got one, comes
+    /// back when one frees or it beats an incumbent). A loop still without
+    /// a channel is silent this step.
+    ///
+    /// Only a title that keeps a refused loop sound has virtual loops
+    /// (ODST): Halo CE, Halo 2, Halo 3 and Reach delete it and
+    /// the track asks again with a new sound at its next update
+    /// ([`refused_loop_sound_is_lost`], `apply_emit`), so nothing of theirs
+    /// waits here.
+    fn readmit(&mut self, placements: &mut [(RequestId, VoiceSpatial)], batch: &mut SoundBatch) {
+        if self.is_wwise() {
+            return;
+        }
+        for (id, spatial) in placements.iter() {
+            if self.live.get(id).is_some_and(|r| r.channel) {
+                self.admission.update_distance(id.serial, spatial.distance);
+            }
+        }
+        let now_ms = self.ms(self.now);
+        for (id, spatial) in placements.iter() {
+            let Some(r) = self.live.get(id).filter(|r| r.persistent && !r.channel && !r.culled && !r.retired && r.awaiting.is_none()) else { continue };
+            let (role, sound) = (r.role, Arc::clone(&r.sound));
+            let owner = match r.kind {
+                RequestKind::Loop { owner, .. } => Some(owner),
+                _ => None,
+            };
+            if self.admit(*id, role, &sound, owner, spatial, true, now_ms, false, batch)
+                && let Some(r) = self.live.get_mut(id)
+            {
+                r.channel = true;
+                // A loop that never had a voice starts one now, at this
+                // update's placement.
+                if let Some(held) = r.held.take() {
+                    let HeldLoopStart { mut voice, generation, pieces, gain_db } = *held;
+                    voice.spatial = *spatial;
+                    batch.push(SoundOp::Start { request: *id, role, at: self.now, voice, generation, pieces });
+                    if let Some(gain_db) = gain_db {
+                        batch.push(SoundOp::SetGain { request: *id, gain_db, ramp_ms: 0.0, curve: None });
+                    }
+                }
+            }
+        }
+        // A re-admission may have displaced a loop placed before it.
+        for (id, spatial) in placements.iter_mut() {
+            if self.live.get(id).is_some_and(|r| r.persistent && !r.channel) {
+                spatial.gain = 0.0;
+            }
+        }
+    }
+
+    /// Halo 3 / ODST: the per-definition cull at the end of
+    /// `process_looping_sounds` ([`crate::sound::sound_loops_halo3::cull_by_priority`];
+    /// Ares `looping_sound_manager.cpp:1290–1309`, `0x18037DA20`; ODST
+    /// `0x140571CA0`). Each owner loop is grouped by its first track's sound
+    /// and ranked by its listener distance; only the class's `max sounds per
+    /// tag` best play.
+    ///
+    /// The game walks the loops in data-array order (`data_next_index`:
+    /// ascending absolute index, a new loop taking the lowest free one,
+    /// `datum_new`, `memory/data.cpp:374–414`); here owner order, then slot,
+    /// stands for it. The order decides only which loop leads a group, and
+    /// so whose class's `max sounds per tag` the group takes
+    /// (`get_priority_cutoff_for_looping_sound_definition_index` reads the
+    /// first loop's definition's class): the cutoff itself does not depend
+    /// on the order ([`crate::sound::sound_loops_halo3::priority_cutoff`],
+    /// checked over every order of random groups of up to six). Loops of
+    /// different definitions whose first tracks share a sound and whose
+    /// classes differ may take another limit here than in the game: the
+    /// preview's owner loops do not live and die with the game's loop
+    /// datums, so the game's slot reuse is not reproduced.
+    ///
+    /// A culled loop's track main voices are stopped and their tracks keep
+    /// their place (the tracker of a culled loop's track sound returns false,
+    /// so the looping sound stops, `track_loop_track_sound` → `refresh_sounds`
+    /// `sound_stop`, and `looping_sound_stop` clears the track's primary
+    /// sound; [`LoopingSoundController::cull_request`]). The loop itself
+    /// stays and competes each update; once inside the cut its tracks start
+    /// again as the refresh restarts a track without a sound: the body, not
+    /// `in`, fading in over 0.5 s (`sound_inaudible_fade_back_in_time`,
+    /// [`LoopingSoundController::restore_culled`]).
+    ///
+    /// **Not modelled:** the game's culled bit is consumed by the first of
+    /// the loop's track sounds its tracker visits (in sound data-array
+    /// order), so a culled multi-track loop loses one track sound per
+    /// update, not all at once; here every main voice of a culled loop
+    /// stops. Overlap voices (a crossfade's outgoing sound) are left to
+    /// end. Background loops (no owner) are not ranked. The restore happens
+    /// on the update the cut admits the loop, not at the next game update.
+    fn cull_loops_halo3(&mut self, placements: &mut Vec<(RequestId, VoiceSpatial)>, batch: &mut SoundBatch) {
+        use crate::sound::sound_loops_halo3::{CullCandidate, cull_by_priority, first_track_sound, source_priority};
+        let mut loops: Vec<(usize, usize)> = Vec::new();
+        let mut candidates: Vec<CullCandidate> = Vec::new();
+        for (owner, o) in self.owners.iter().enumerate() {
+            if !o.present {
+                continue;
+            }
+            for (slot, l) in o.loops.iter().enumerate() {
+                let Some(l) = l.as_ref() else { continue };
+                if l.combined == Combined::Member || l.waiting.is_some() {
+                    continue;
+                }
+                let snapshot = l.controller.snapshot();
+                let live: Vec<(u16, &str)> = snapshot.iter().filter(|t| t.request.is_some()).map(|t| (t.track, t.state)).collect();
+                let culled: Vec<(u16, String)> = l.controller.culled_tracks().into_iter().map(|(t, sound)| (t, sound.path.clone())).collect();
+                let queued_without_sound: Vec<u16> = live.iter().map(|(t, _)| *t).filter(|t| !l.controller.queued_state_has_sound(usize::from(*t))).collect();
+                let position = Self::owner_point(o, l.marker.as_deref());
+                let (volume, _) = o.planned.sound_scenery.unwrap_or((SoundVolume::Sphere, None));
+                let up = [o.transform[6], o.transform[7], o.transform[8]];
+                let distance = volume_distance(volume, position, up, self.listener.position);
+                candidates.push(CullCandidate {
+                    key: first_track_sound(&l.looping, &live, &culled, &queued_without_sound),
+                    limit: self.plan.classes.class(l.looping.sound_class).map_or(0, |c| usize::from(c.max_sounds_per_tag)),
+                    priority: source_priority(distance, !self.is_first_person(owner)),
+                    combine: l.looping.flags.combine_all_3d_playback,
+                });
+                loops.push((owner, slot));
+            }
+        }
+        let verdicts = cull_by_priority(&candidates);
+        // The culled loop's tracker fails (`track_loop_track_sound`: the
+        // culled bit) and `refresh_sounds` stops its sound at once
+        // ([`SOURCE_LOSS_STOP`]).
+        let fade_ms = 0.0;
+        let mut retired: HashSet<RequestId> = HashSet::new();
+        for (i, &(owner, slot)) in loops.iter().enumerate() {
+            let Some(Some(l)) = self.owners.get(owner).and_then(|o| o.loops.get(slot)) else { continue };
+            if !verdicts[i] {
+                let back: Vec<u16> = l.controller.culled_tracks().into_iter().map(|(t, _)| t).collect();
+                for t in back {
+                    self.drive_loop(owner, slot, LoopDrive::Restore(t), batch);
+                }
+                continue;
+            }
+            let requests: Vec<RequestId> = l.controller.snapshot().into_iter().filter_map(|t| t.request).collect();
+            let limit = candidates[i].limit;
+            for id in requests {
+                let taken = self.owners.get_mut(owner).and_then(|o| o.loops.get_mut(slot)).and_then(|l| l.as_mut()).and_then(|l| l.controller.cull_request(id));
+                if taken.is_none() {
+                    continue;
+                }
+                batch.push(SoundOp::Cancel { request: id, fade_ms });
+                self.admission.release(id.serial);
+                if let Some(r) = self.live.remove(&id) {
+                    self.record(
+                        Some(r.role),
+                        Some(id),
+                        SilenceReason::GameLimit,
+                        format!("{}: over its class's `max sounds per tag` = {limit} for loops of this sound, ranked by listener distance; its track sound stops and the loop stays (Ares cull_looping_sounds_by_priority; ODST 0x140571CA0)", r.sound.path),
+                    );
+                }
+                retired.insert(id);
+            }
+        }
+        if !retired.is_empty() {
+            placements.retain(|(id, _)| !retired.contains(id));
+        }
+    }
+
+    /// Reach: rank the persistent loops sharing a definition by listener
+    /// distance and keep only the class's `max sounds per tag` nearest
+    /// (reach-competition.md, `0x140272c61`: 8 `m60` emitters of
+    /// `water_light_lapping`, 4 per tag). The cutoff is the first excluded
+    /// distance; a loop at or beyond it loses, so two tied at the cutoff
+    /// both lose.
+    ///
+    /// A losing track voice is **retired**, not muted: the voice scan
+    /// retires the component with reason 3 at once ([`SOURCE_LOSS_STOP`]:
+    /// a loop source's stop-fade time is zero), and the loop owner
+    /// stays ([`LoopingSoundController::cull_request`]). The culled track
+    /// keeps competing at its owner's point every update ("the loop remains
+    /// eligible on the next refresh"); once it ranks inside the cutoff it
+    /// returns with a **new voice** and the 500 ms re-entry fade (−64 dB →
+    /// 0 dB by the 501 ms endpoint;
+    /// [`LoopingSoundController::restore_culled`]). Survivors keep their
+    /// handles and envelopes. A loop voice that is not a track's main voice
+    /// (an overlap) is kept virtual instead, silent with its phase.
+    fn cull_loops(&mut self, placements: &mut Vec<(RequestId, VoiceSpatial)>, batch: &mut SoundBatch) {
+        if crate::sound::sound_loops_halo3::applies(self.plan.game) {
+            self.cull_loops_halo3(placements, batch);
+            return;
+        }
+        if self.plan.game != GameId::HaloReach {
+            return;
+        }
+        /// A competitor: a live voice (its index in `placements`) or a
+        /// culled track (owner, loop slot, track) with its distance now.
+        enum Member {
+            Live(usize),
+            Culled { owner: usize, slot: usize, track: u16, distance: f32 },
+        }
+        let mut groups: HashMap<String, (Arc<SoundDefinition>, Vec<Member>)> = HashMap::new();
+        for (i, (id, _)) in placements.iter().enumerate() {
+            let Some(r) = self.live.get(id) else { continue };
+            if r.persistent && !r.retired && matches!(r.kind, RequestKind::Loop { .. }) {
+                groups.entry(r.sound.path.to_ascii_lowercase()).or_insert_with(|| (Arc::clone(&r.sound), Vec::new())).1.push(Member::Live(i));
+            }
+        }
+        for (owner, o) in self.owners.iter().enumerate() {
+            if !o.present {
+                continue;
+            }
+            for (slot, l) in o.loops.iter().enumerate() {
+                let Some(l) = l.as_ref() else { continue };
+                for (track, sound) in l.controller.culled_tracks() {
+                    let kind = RequestKind::Loop { owner, slot };
+                    let position = self.request_position(&kind, l.marker.as_deref(), None);
+                    let (spatial, _) = self.place(&sound, position, &kind, l.marker.as_deref(), None);
+                    groups.entry(sound.path.to_ascii_lowercase()).or_insert_with(|| (Arc::clone(&sound), Vec::new())).1.push(Member::Culled { owner, slot, track, distance: spatial.distance });
+                }
+            }
+        }
+        let mut keys: Vec<String> = groups.keys().cloned().collect();
+        keys.sort();
+        let mut retired: HashSet<RequestId> = HashSet::new();
+        // Reason 3 at once ([`SOURCE_LOSS_STOP`]).
+        let fade_ms = 0.0;
+        for key in keys {
+            let (sound, members) = &groups[&key];
+            let limit = self.plan.classes.class(sound.class).map_or(0, |c| usize::from(c.max_sounds_per_tag));
+            let distances: Vec<f32> = members
+                .iter()
+                .map(|m| match m {
+                    Member::Live(i) => placements[*i].1.distance,
+                    Member::Culled { distance, .. } => *distance,
+                })
+                .collect();
+            let cutoff = reach_loop_cutoff(&distances, limit);
+            for m in members {
+                match *m {
+                    Member::Culled { owner, slot, track, distance } => {
+                        if cutoff.is_none_or(|c| distance < c) {
+                            self.drive_loop(owner, slot, LoopDrive::Restore(track), batch);
+                        }
+                    }
+                    Member::Live(i) => {
+                        let (id, distance) = (placements[i].0, placements[i].1.distance);
+                        let culled = cutoff.is_some_and(|c| distance >= c);
+                        let Some(r) = self.live.get(&id) else { continue };
+                        let (role, path, was_culled) = (r.role, r.sound.path.clone(), r.culled);
+                        let loop_of = match r.kind {
+                            RequestKind::Loop { owner, slot } => Some((owner, slot)),
+                            _ => None,
+                        };
+                        if culled {
+                            let what = format!("{path}: {} loops over `max sounds per tag` = {limit}; at or beyond the cutoff {:.3}", members.len(), cutoff.unwrap_or(0.0));
+                            let track = loop_of.and_then(|(owner, slot)| self.owners.get_mut(owner)?.loops.get_mut(slot)?.as_mut()?.controller.cull_request(id));
+                            if track.is_some() {
+                                // Retired: a new voice comes back with the
+                                // re-entry fade when it ranks inside again.
+                                batch.push(SoundOp::Cancel { request: id, fade_ms });
+                                self.admission.release(id.serial);
+                                self.live.remove(&id);
+                                retired.insert(id);
+                                self.record(Some(role), Some(id), SilenceReason::GameLimit, format!("{what}: voice retired, its loop kept (reach-competition.md)"));
+                                continue;
+                            }
+                            // Not a track's main voice (an overlap): the voice
+                            // scan retires it as it retires any component
+                            // (reason 3, at once); it is kept
+                            // until its `Ended` reaches its controller and
+                            // is never brought back.
+                            batch.push(SoundOp::Cancel { request: id, fade_ms });
+                            placements[i].1.gain = 0.0;
+                            if let Some(r) = self.live.get_mut(&id) {
+                                if r.channel {
+                                    self.admission.release(id.serial);
+                                    r.channel = false;
+                                }
+                                r.retired = true;
+                                r.culled = true;
+                            }
+                            self.record(Some(role), Some(id), SilenceReason::GameLimit, format!("{what}: voice retired (reach-competition.md)"));
+                            continue;
+                        }
+                        let Some(r) = self.live.get_mut(&id) else { continue };
+                        if was_culled != culled {
+                            r.culled = culled;
+                        }
+                    }
+                }
+            }
+        }
+        if !retired.is_empty() {
+            placements.retain(|(id, _)| !retired.contains(id));
+        }
+    }
+
+    /// Re-hang every child the host did not pose this step from its parent's
+    /// pose, parents first ([`child_transform`]): a child follows its
+    /// parent's posed marker node, or the parent itself without a mount
+    /// marker (child-lifetime.md #3: 90 child sources followed the parent's
+    /// posed node with no extra create or delete; ce-moving-marker.md #2: a
+    /// point is re-read each update, never baked). A child moves only when
+    /// its parent moved this step (`posed`, or re-hung itself), and jumps
+    /// when its parent jumped.
+    /// Reach's per-update owner refresh (reach-expiry.md): an ordinary
+    /// attachment loop expires on the **first** missed game refresh, not
+    /// after a time. The emitter walk (`reach_tag_test` `0x1401f2f80` →
+    /// `0x1401fb550`) skips an owner whose object is not eligible or whose
+    /// source fails the listener connectivity check, sending no stop; the
+    /// loop's refresh stamp (`+131`, from sound globals `+172`, `0x1400cd270`)
+    /// then differs on the next game update (`0x140271bb0`), and the loop is
+    /// removed before its voice, which retires at once ([`SOURCE_LOSS_STOP`],
+    /// reason 3; `0x1400c7a10` → `0x1400c7800` → `0x1400cfcd0`). A
+    /// loop already fading from an explicit stop is cut too (a missed
+    /// refresh at 5,060 ms retired the old voice with no replacement). The
+    /// owner's next refresh recreates its loops, a new loop and voice with
+    /// the 500 ms re-entry fade.
+    ///
+    /// Only a step that advances a tick is a game update: render-only
+    /// passes kept the loop (three over 1,100 ms). The owner identity (its
+    /// placement) is kept; the incarnation is new (new requests), so a late
+    /// callback of the old voice cannot detach the new one. Measured on
+    /// Reach only; the other titles keep their loops while skipped.
+    fn refresh_owners(&mut self, input: &SoundStep<'_>, batch: &mut SoundBatch) {
+        if input.step.ticks() == 0 {
+            return;
+        }
+        self.h2_walk_stops.clear();
+        // Halo CE: the record walk's activity rule on each attachment
+        // record (`ce_refresh_attachment_activity`).
+        if self.plan.game == GameId::HaloCe {
+            let skipped: HashSet<usize> = input.skipped.iter().filter_map(|r| self.find_owner(r)).collect();
+            for index in 0..self.owners.len() {
+                if self.owners[index].present {
+                    self.ce_refresh_attachment_activity(index, skipped.contains(&index), batch);
+                }
+            }
+            return;
+        }
+        // Halo 2: the record walk's cluster and range gates
+        // ([`Self::h2_attachment_refreshes`]); a missed refresh of the
+        // host's own (`skipped`) was measured on Reach only.
+        if self.plan.game == GameId::Halo2 {
+            for index in 0..self.owners.len() {
+                if self.owners[index].present {
+                    self.refresh_attachment_ranges(index, batch);
+                    // Effect records (type 3) take the range gate alone
+                    // (`sound_combined_halo2`, sound_range_halo2 §3).
+                    self.h2_refresh_effect_ranges(index, batch);
+                }
+            }
+            // A shared loop plays on from the last record the walk
+            // refreshed, and a running host record refreshes a datum an
+            // earlier record's stop refresh stopped (`sound_combined_halo2`).
+            self.h2_resource_shared_loops(batch);
+            return;
+        }
+        // Halo 3 / ODST: the game sound walk's object gate (active or in a
+        // listener's PVS: the host's `skipped`) and range gate; a loop no
+        // refresh reached is deleted at the next sound update and comes
+        // back under the loop command (crate::sound::sound_loops_halo3::
+        // owner_refreshes, loop_deleted_unrefreshed).
+        if crate::sound::sound_loops_halo3::applies(self.plan.game) {
+            let skipped: HashSet<usize> = input.skipped.iter().filter_map(|r| self.find_owner(r)).collect();
+            for index in 0..self.owners.len() {
+                if self.owners[index].present {
+                    self.refresh_attachment_ranges_with(index, skipped.contains(&index), batch);
+                }
+            }
+            return;
+        }
+        if self.plan.game != GameId::HaloReach {
+            return;
+        }
+        let skipped: HashSet<usize> = input.skipped.iter().filter_map(|r| self.find_owner(r)).collect();
+        for index in 0..self.owners.len() {
+            if !self.owners[index].present {
+                continue;
+            }
+            let missed = skipped.contains(&index);
+            if missed && !self.owners[index].lapsed {
+                self.owners[index].lapsed = true;
+                let how = SOURCE_LOSS_STOP;
+                let slots: Vec<usize> = self.owners[index].loops.iter().enumerate().filter(|(_, l)| l.as_ref().is_some_and(|l| l.producer == ProducerKind::Attachment && l.effect.is_none())).map(|(i, _)| i).collect();
+                for slot in slots {
+                    // An explicit stop's fade is cut as well: force it.
+                    if let Some(Some(l)) = self.owners[index].loops.get_mut(slot) {
+                        l.stopping = false;
+                    }
+                    self.drive_loop(index, slot, LoopDrive::Stop(how), batch);
+                }
+                let id = self.owners[index].id;
+                self.record_owner_once(index, format!("lapsed:{}", self.now.tick.0), None, SilenceReason::Retired, format!("owner {id} missed a game refresh: its loops expire (reach-expiry.md)"));
+            } else if !missed && self.owners[index].lapsed {
+                self.owners[index].lapsed = false;
+                self.start_owner_loops_with(index, Some(crate::sound::looping_sound_manager::REACH_REENTRY_FADE_MS), batch);
+            } else if !missed {
+                self.refresh_attachment_ranges(index, batch);
+            }
+        }
+    }
+
+    /// Reach and Halo 2: an owner's attachments against the emitter walk's
+    /// gates ([`Self::attachment_refreshes`]). One the walk stops
+    /// refreshing is skipped as [`Self::refresh_owners`] skips an owner:
+    /// its loop expires on the next game update and its voice retires at
+    /// once ([`SOURCE_LOSS_STOP`]; Halo 2: the loop is deleted, `0x4F2830`, and
+    /// its track sounds stop with reason 3). One refreshed again: a loop
+    /// that was running comes back as a new loop, on Reach with the 500 ms
+    /// re-entry fade (the record's state still says it was playing, so the
+    /// refresh is a continue: reach-expiry.md #4), on Halo 2 as a loop
+    /// created by the loop command ([`LoopingSoundController::set_continue_start`]:
+    /// no `in`, the body fading in over 0.5 s); one that never started
+    /// starts normally. Halo 2: a new record's state byte `+2` is 3
+    /// (`0x44F8D0`), which `0x457FB0` refreshes as a start (state 0, the
+    /// tracks' `in` played by `0x4F3B30`), and a record whose loop ran
+    /// holds 0 or 1, refreshed as a continue (state 1, no `in`;
+    /// `sound_range_halo2` §3). The byte is followed per record, update
+    /// by update ([`Self::h2_walk_attachment_record`], `sound_range_halo2`
+    /// §4): a record that went inactive while out of range is at 3 and
+    /// returns as a start. Reach the same (traced, 360 symbols): a new
+    /// record's state `+2` is 3 (`game_looping_sound_attachment_new_internal`,
+    /// `0x82FD22B0`), and `update_potentially_audible_looping_sound`
+    /// (`0x82FCED58`) refreshes a record at 0 or 1 as a continue (state 1)
+    /// and one at 2 or 3 as a start (state 0), so a record's first refresh
+    /// is a start.
+    fn refresh_attachment_ranges(&mut self, index: usize, batch: &mut SoundBatch) {
+        self.refresh_attachment_ranges_with(index, false, batch);
+    }
+
+    /// [`Self::refresh_attachment_ranges`]; `missed`: the walk skipped the
+    /// whole owner (Halo 3 / ODST: its object neither active nor in a
+    /// listener's PVS, the host's `skipped`), so no attachment of it is
+    /// refreshed.
+    fn refresh_attachment_ranges_with(&mut self, index: usize, missed: bool, batch: &mut SoundBatch) {
+        let attachments = self.owners[index].planned.attachments.clone();
+        for a in attachments {
+            let ordinal = u32::from(a.ordinal);
+            let Some(looping) = self.looping_for(&a.looping) else { continue };
+            if looping.wwise {
+                continue;
+            }
+            let in_range = !missed && self.attachment_refreshes(index, &a, &looping);
+            // Halo 2: the walk on the record's state byte (`sound_range_halo2`
+            // §4): the refresh it passed, and whether a return refreshes as a
+            // continue or a start.
+            let h2_walk = self.h2_walk_attachment_record(index, &a, &looping);
+            // Halo 2: the attachment's remastered peer record, refreshed by
+            // its own definition's gate (`sound_combined_halo2`).
+            self.h2_refresh_peer_range(index, &a, &looping, missed, batch);
+            // The record's activity: the stop refresh of a running loop
+            // whose record went inactive, and its return.
+            if self.refresh_attachment_activity(index, &a, &looping, ActivityWalk { missed, in_range, h2_walk }, batch) {
+                continue;
+            }
+            match (self.owners[index].out_of_range.get(&ordinal).copied(), in_range) {
+                (None, false) => {
+                    let how = SOURCE_LOSS_STOP;
+                    // Halo 2: the remastered peer record is gated on its own
+                    // definition (`sound_combined_halo2`, `0x457FB0`), so the
+                    // original's range stop leaves its peer slot alone.
+                    let peer_path = self.h2_split_peer_definition(&looping).map(|p| p.path.clone());
+                    let slots: Vec<usize> = self.owners[index]
+                        .loops
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| l.as_ref().is_some_and(|l| l.producer == ProducerKind::Attachment && l.effect.is_none() && l.ordinal == ordinal && !peer_path.as_deref().is_some_and(|p| l.looping.path.eq_ignore_ascii_case(p))))
+                        .map(|(i, _)| i)
+                        .collect();
+                    for slot in slots {
+                        if let Some(Some(l)) = self.owners[index].loops.get_mut(slot) {
+                            l.stopping = false;
+                        }
+                        // Halo 2: the deleted loop's track impulses play on
+                        // untracked (`sound_combined_halo2`, `0x42D490`).
+                        self.h2_detach_track_impulses(index, slot);
+                        self.h2_stop_without_peer(index, slot, how, batch);
+                    }
+                    // A loop already taking its activity stop was not
+                    // running as far as its record is concerned (Reach `+2`
+                    // 2 or 3, Halo 3 / ODST `deactivating`): it returns as a
+                    // start.
+                    let was_running = !self.owners[index].activity_stopped.remove(&ordinal);
+                    self.owners[index].out_of_range.insert(ordinal, was_running);
+                    self.note_out_of_range(index, &a, &looping);
+                }
+                (Some(was_running), true) => {
+                    self.owners[index].out_of_range.remove(&ordinal);
+                    // Halo 2 decides by the record's `+2` (a record that
+                    // went inactive while out of range is at 3 and starts,
+                    // `in` played), and a shared `combine all 3d playback`
+                    // loop by the first record of the walk's pool order to
+                    // create it (`sound_combined_halo2`,
+                    // `h2_shared_return_continues`); Reach, Halo 3 and ODST
+                    // by whether the loop was running (cleared when its
+                    // record went inactive out of range,
+                    // `refresh_attachment_activity`).
+                    let continuing = self.h2_return_continues(index, &looping, h2_walk).unwrap_or(was_running);
+                    let fade = continuing.then_some(crate::sound::looping_sound_manager::REACH_REENTRY_FADE_MS);
+                    self.start_attachment(index, a, fade, batch);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The record walk's activity rule on owner `index`'s attachment `a`
+    /// (definition `looping`), once per game update, before the range
+    /// rule; `true` when it handled the attachment this update.
+    ///
+    /// **The stop refresh.** A running loop whose record goes inactive
+    /// (its activity function withdrawn, or its `turn off with` function
+    /// inactive: [`Self::activity_unavailable`]) while the walk still
+    /// refreshes it takes its definition's stop ([`LoopStop::Normal`]:
+    /// each track's `out`, or its fade-out with `fade out at stop`), not
+    /// a fade to silence at scale 0:
+    ///
+    /// - Halo 2: `0x457FB0` → `0x4F3B30` refresh state 2, the forced-stop
+    ///   time 0 for an attachment's record (`sound_range_halo2` §4, "The
+    ///   stop refresh"); the record walk says when (`H2Refresh::Stop`:
+    ///   inactive, refreshed last walk, and its own range test passed).
+    /// - Reach: the emitter walk's same branch (`reach_tag_test`
+    ///   `0x1401fb550` → `0x140273020(…, 2, …)`; reach-expiry.md: an
+    ///   inactive source issued the stop and its authored fade played).
+    /// - Halo 3 / ODST: `update_potentially_audible_looping_sound` (Ares
+    ///   `game_sound.cpp:4296–4325`; ODST `0x1404BBE70`): inactive, audible
+    ///   last frame and not already inactive → `_looping_sound_refresh_stop`
+    ///   with `fadeout_time` 0 for an attachment.
+    ///
+    /// Repeated stop refreshes change nothing (the loop's last refresh
+    /// state is already the stop) and keep the stopping loop alive until
+    /// its sounds end. Halo CE has its own walk
+    /// ([`Self::ce_refresh_attachment_activity`], `0x87B0C0`); the Wwise
+    /// titles' inactive record posts its `out` from the loop update
+    /// (`update_wwise_loops`, `sound_wwise_emitters`).
+    ///
+    /// **The return.** The record is no longer "running" (Halo 2 / Reach
+    /// `+2` 2 or 3, Halo 3 / ODST `deactivating` or `inactive`, neither in
+    /// `k_game_looping_sound_active_flags`), so when it is active and
+    /// refreshed again its loop is created anew as a **start** (`in`
+    /// played); Halo 2 by its record's refresh (a cinematic's force
+    /// continue aside), a combined loop by the first record of the pool to
+    /// create it ([`Self::h2_return_continues`]). A loop that went inactive
+    /// while out of range likewise falls to "not running" on Reach, Halo 3
+    /// and ODST (Reach: inactive with `0x200` clear → `+2 = 3`; Halo 3:
+    /// inactive and not audible last frame → `inactive`), so its return is
+    /// a start; Halo 2 follows its record byte already.
+    fn refresh_attachment_activity(&mut self, index: usize, a: &crate::sound::sound_scene::PlannedAttachment, looping: &LoopingSoundDefinition, walk: ActivityWalk, batch: &mut SoundBatch) -> bool {
+        let ActivityWalk { missed, in_range, h2_walk } = walk;
+        use crate::sound::sound_range_halo2::H2Refresh;
+        let game = self.plan.game;
+        if !matches!(game, GameId::Halo2 | GameId::HaloReach | GameId::Halo3 | GameId::Halo3Odst) {
+            return false;
+        }
+        let ordinal = u32::from(a.ordinal);
+        let Some(owner) = self.owners.get(index) else { return false };
+        let active = Self::activity_unavailable(owner, a.primary_scale.as_ref(), a.primary_rest, a.turn_off_with.as_ref()).is_none();
+        let marked = owner.out_of_range.get(&ordinal).copied();
+        // The attachment's own slots of `looping` (not its remastered
+        // peer's, which its own record stops, `h2_refresh_peer_range`).
+        let own = |l: &OwnerLoop| l.producer == ProducerKind::Attachment && l.effect.is_none() && l.ordinal == ordinal && l.looping.path.eq_ignore_ascii_case(&looping.path);
+        let running: Vec<usize> = owner.loops.iter().enumerate().filter(|(_, l)| l.as_ref().is_some_and(|l| own(l) && l.waiting.is_none() && !l.stopping)).map(|(i, _)| i).collect();
+        let live = owner.loops.iter().flatten().any(|l| own(l) && !l.stopping);
+        let stop = match h2_walk {
+            Some(walk) => walk.refresh == H2Refresh::Stop,
+            None => !active && in_range && marked.is_none(),
+        };
+        if stop {
+            if !running.is_empty() {
+                for slot in running {
+                    self.h2_stop_without_peer(index, slot, LoopStop::Normal, batch);
+                }
+                self.owners[index].activity_stopped.insert(ordinal);
+                let role = self.role(self.owners[index].id, ProducerKind::Attachment, ordinal, 0);
+                let detail = match game {
+                    GameId::Halo2 => "halo2_tag_test 0x457FB0 → 0x4F3B30 refresh state 2",
+                    GameId::HaloReach => "reach_tag_test 0x1401fb550 → 0x140273020 refresh state 2; reach-expiry.md",
+                    _ => "Ares game_sound.cpp:4296 _looping_sound_refresh_stop; ODST 0x1404BBE70",
+                };
+                self.record_owner_once(
+                    index,
+                    format!("activity stop:{ordinal}:{}", self.now.tick.0),
+                    Some(role),
+                    SilenceReason::InputUnavailable,
+                    format!("{}: its record went inactive (its activity function is withdrawn) while the walk refreshes it, so the loop takes the stop refresh: each track's `out` or fade-out, and it returns as a start, with `in`, when the record is active again ({detail})", looping.path),
+                );
+            } else if game == GameId::Halo2 && self.owners[index].loops.iter().flatten().any(|l| own(l) && l.waiting.is_none()) {
+                // Halo 2: its slot already plays a stop another record's
+                // stop refresh began (a shared `combine all 3d playback`
+                // datum, `drive_member`). Its own stop refresh still runs
+                // (`0x457FB0` → `0x4F3B30` state 2; a repeated stop changes
+                // nothing on the datum) and leaves the record at `+2 = 2`:
+                // it refreshes nothing as a running record until it is
+                // active again, and its return is a start
+                // (`sound_combined_halo2::h2_record_runs`).
+                self.owners[index].activity_stopped.insert(ordinal);
+            }
+            return true;
+        }
+        // Reach / Halo 3 / ODST: inactive while out of range, its record
+        // falls to "not running".
+        if h2_walk.is_none() && !missed && !active && marked == Some(true) {
+            self.owners[index].out_of_range.insert(ordinal, false);
+        }
+        // The return of a loop the stop refresh stopped.
+        if self.owners[index].activity_stopped.contains(&ordinal) && active && in_range && marked.is_none() {
+            self.owners[index].activity_stopped.remove(&ordinal);
+            // Halo 2: a running record earlier in the walk than this one
+            // refreshed the stopping shared loop first (state 1) and ran it
+            // again (`sound_combined_halo2::h2_earlier_record_runs_shared_again`);
+            // this record's start refresh then finds it running.
+            let live = live
+                || (h2_walk.is_some_and(|walk| walk.refresh == H2Refresh::Start)
+                    && self.h2_earlier_record_runs_shared_again(index, ordinal, looping, batch)
+                    && self.owners[index].loops.iter().flatten().any(|l| own(l) && !l.stopping));
+            if live {
+                // Halo 2: the record's slot is already the running host of
+                // a shared `combine all 3d playback` loop (another record's
+                // refresh ran the stopping datum again earlier in this walk,
+                // `drive_member` / `h2_resume_stopping`). This record's
+                // start refresh still finds the datum by definition
+                // (`0x4F3B30`) and, under state 0 on an existing loop, plays
+                // each track's `in` on it (`!refresh_state && track +32 !=
+                // NONE`), as a member's start refresh does
+                // (`h2_replay_shared_in`).
+                if let Some(walk) = h2_walk
+                    && walk.refresh == H2Refresh::Start
+                {
+                    let hosts: Vec<usize> = self.owners[index]
+                        .loops
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| l.as_ref().is_some_and(|l| own(l) && l.combined == Combined::Host && !l.stopping && l.waiting.is_none()))
+                        .map(|(i, _)| i)
+                        .collect();
+                    for slot in hosts {
+                        let role = self.role(self.owners[index].id, ProducerKind::Attachment, ordinal, 0);
+                        self.record_owner_once(
+                            index,
+                            format!("shared host in:{ordinal}:{}:{}", looping.path.to_ascii_lowercase(), self.now.tick.0),
+                            Some(role),
+                            SilenceReason::GameLimit,
+                            format!("{}: `combine all 3d playback`: this record returns (a start refresh) while another record already ran the shared loop again; it finds the loop running and plays each track's `in` on it again (halo2_tag_test 0x4F3B30: `!refresh_state && track +32 != NONE`)", looping.path),
+                        );
+                        self.drive_loop(index, slot, LoopDrive::ReplayIn, batch);
+                    }
+                }
+                // A copy already waits (or runs): nothing more to create.
+                return false;
+            }
+            // Halo 2: the start refresh finds the loop still stopping (the
+            // stop refresh returned 0 because the loop had component
+            // sounds, `+2 = 2`, so this refresh is a start). `0x4F3B30`
+            // finds the loop by definition and identifier and creates
+            // nothing: it walks the tracks under state 0 and writes the
+            // loop's `+82 = 0`, so the stopping loop runs again
+            // ([`LoopingSoundController::resume_from_stop`]). A shared
+            // `combine all 3d playback` member's loop is the host's (the
+            // datum is the definition's): the member runs the host's
+            // stopping loop again and is a running member once more
+            // ([`Self::h2_resume_stopping`]). A loop a forced stop ended is
+            // not found (the datum is gone) and the record starts anew.
+            if let Some(walk) = h2_walk
+                && walk.refresh == H2Refresh::Start
+            {
+                let stopping: Vec<usize> = self.owners[index]
+                    .loops
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.as_ref().is_some_and(|l| own(l) && l.stopping && l.waiting.is_none() && (l.combined == Combined::Member || !l.controller.is_finished())))
+                    .map(|(i, _)| i)
+                    .collect();
+                let mut resumed = false;
+                for slot in stopping {
+                    resumed |= self.h2_resume_stopping(index, slot, H2Refresh::Start, batch);
+                }
+                if resumed {
+                    let role = self.role(self.owners[index].id, ProducerKind::Attachment, ordinal, 0);
+                    self.record_owner_once(
+                        index,
+                        format!("activity resume:{ordinal}:{}", self.now.tick.0),
+                        Some(role),
+                        SilenceReason::InputUnavailable,
+                        format!("{}: its record is active again while its loop still plays its stop: the start refresh finds the loop and runs it again (halo2_tag_test 0x4F3B30 state 0 on a stopping loop, then +82 = 0)", looping.path),
+                    );
+                    return true;
+                }
+            }
+            let continuing = self.h2_return_continues(index, looping, h2_walk).unwrap_or(false);
+            let fade = continuing.then_some(crate::sound::looping_sound_manager::REACH_REENTRY_FADE_MS);
+            self.start_attachment(index, a.clone(), fade, batch);
+            return true;
+        }
+        false
+    }
+
+    /// Halo CE: the record walk's activity rule on owner `index`'s
+    /// attachment records, once per game update. `haloce_mcc_tag_test`
+    /// `0x87A010` walks the looping-sound record pool and refreshes each
+    /// record whose object (`+12`) has header flag `0x800` and lies in a
+    /// cluster audible from a listener (`0x87B0C0`; both read whole for
+    /// this). A record is made by `0x879C00` (`game_sound.c:271`) with
+    /// state byte `+2 = 2`, flags `+3 = 0` (activity from its function,
+    /// no forced fade) and its refresh stamp `+16 = NONE`. In `0x87B0C0`,
+    /// `walked` is "the stamp is `NONE` or the previous update's" (the walk
+    /// reached the record last update) and the activity is the record's
+    /// function (`0x803500`), then:
+    ///
+    /// - **Active**: `0x884620` with refresh state 1 (the loop command: no
+    ///   `start`, a new track sound fading in over 2.0 s) when `+2 == 0`
+    ///   or the record was not walked last update, else 0 (a start, the
+    ///   `start` played); `+2 = 0`.
+    /// - **Inactive**, `+2 == 2`: nothing. Not walked last update: `+2 =
+    ///   2`. Walked: **the stop refresh**, `0x884620` state 2 with the
+    ///   forced fade `+3 & 4 ? 4.0 : 0` (0 for an attachment): with no
+    ///   loop, or one with no component sounds left, it deletes the loop
+    ///   and returns 1 (`+2 = 2`); otherwise, unless the loop's last state
+    ///   is already 2, each track takes the definition's stop (its
+    ///   playing sound faded over the track's `fade out duration` when
+    ///   `fade out at stop` is set or it has no `end` and the loop is not
+    ///   `not a loop`; the `end`, or `alternate end` in the alternate, as
+    ///   an impulse under `fade out at stop`, else queued after the
+    ///   playing sound), and returns 0 (`+2 = 1`).
+    ///
+    /// So a running loop whose record goes inactive while walked takes
+    /// its definition's stop ([`LoopStop::Normal`], the controller's
+    /// Halo CE stop), repeated stop refreshes change nothing, and its next
+    /// active refresh (`+2` 1 or 2, walked) is a **start** with `start`.
+    /// A record the walk skipped (`missed`, the host's `skipped`) is not
+    /// refreshed; its next active refresh is the loop command whatever its
+    /// `+2`, and an inactive one just goes to `+2 = 2`. Its loop is
+    /// deleted: `0x884620` writes the update's parity into the loop's
+    /// `+2 & 1`, the full walk (`0x87A010`) has no keep-alive for a
+    /// skipped record (only its short-tick path calls `0x8855E0`), and
+    /// the loop update after the walk (`0x881F60`, in `sound_render`
+    /// `0x8857A0` before the parity flips) deletes every loop whose parity
+    /// is stale. The sound update then finds each of its sounds' loop gone
+    /// (the location callback `0x886C10` fails) and deletes the sound
+    /// (`0x886030`: channel stopped, no fade). So a skipped record's loop
+    /// is cut ([`LoopStop::Immediate`]), stopping or not, and the record's
+    /// return is the loop command when active. The walk's state
+    /// per record is kept in the owner's `out_of_range` (an attachment
+    /// the walk skipped on the last update; Halo CE has no range stop) and
+    /// `activity_stopped` (`+2` 1 or 2 after the stop refresh).
+    fn ce_refresh_attachment_activity(&mut self, index: usize, missed: bool, batch: &mut SoundBatch) {
+        let attachments = self.owners[index].planned.attachments.clone();
+        for a in attachments {
+            let ordinal = u32::from(a.ordinal);
+            let Some(looping) = self.looping_for(&a.looping) else { continue };
+            if looping.wwise {
+                continue;
+            }
+            if missed {
+                // The stamp is not written: the next walk finds it stale.
+                self.owners[index].out_of_range.insert(ordinal, false);
+                // The loop's refresh parity is not written either, so the
+                // loop update deletes it this render (`0x881F60`: `+2 & 1
+                // != 0x57038A4`), and the sound update cuts its sounds
+                // (`0x8829A0` → `0x886030`, the channel stopped with no
+                // fade). Stopping loops included.
+                let cut: Vec<usize> = self.owners[index].loops.iter().enumerate().filter(|(_, l)| l.as_ref().is_some_and(|l| l.producer == ProducerKind::Attachment && l.effect.is_none() && l.ordinal == ordinal && l.looping.path.eq_ignore_ascii_case(&looping.path))).map(|(i, _)| i).collect();
+                if cut.is_empty() {
+                    continue;
+                }
+                let was_live = self.owners[index].loops.iter().flatten().any(|l| l.producer == ProducerKind::Attachment && l.effect.is_none() && l.ordinal == ordinal && l.looping.path.eq_ignore_ascii_case(&looping.path) && !l.stopping);
+                for slot in cut {
+                    if let Some(Some(l)) = self.owners[index].loops.get_mut(slot) {
+                        l.stopping = false;
+                    }
+                    self.drive_loop(index, slot, LoopDrive::Stop(LoopStop::Immediate), batch);
+                }
+                // The record's return re-creates it: the loop command when
+                // active (`+16` stale: refresh state 1), nothing while
+                // inactive (`+2 = 2`), then a start.
+                if was_live {
+                    self.owners[index].activity_stopped.insert(ordinal);
+                }
+                let role = self.role(self.owners[index].id, ProducerKind::Attachment, ordinal, 0);
+                self.record_owner_once(
+                    index,
+                    format!("unrefreshed:{ordinal}:{}", self.now.tick.0),
+                    Some(role),
+                    SilenceReason::Retired,
+                    format!("{}: the record walk skipped its record (its object's cluster is not audible), so the loop was not refreshed and is deleted, its sounds cut with no fade; it returns as the loop command (each track's `loop` fading in over 2.0 s) when the walk refreshes the active record again (haloce_mcc_tag_test 0x87A010 → 0x881F60 → 0x8829A0 → 0x886030)", looping.path),
+                );
+                continue;
+            }
+            let walked = self.owners[index].out_of_range.remove(&ordinal).is_none();
+            let owner = &self.owners[index];
+            let active = Self::activity_unavailable(owner, a.primary_scale.as_ref(), a.primary_rest, a.turn_off_with.as_ref()).is_none();
+            let own = |l: &OwnerLoop| l.producer == ProducerKind::Attachment && l.effect.is_none() && l.ordinal == ordinal && l.looping.path.eq_ignore_ascii_case(&looping.path);
+            let running: Vec<usize> = owner.loops.iter().enumerate().filter(|(_, l)| l.as_ref().is_some_and(|l| own(l) && l.waiting.is_none() && !l.stopping)).map(|(i, _)| i).collect();
+            let live = owner.loops.iter().flatten().any(|l| own(l) && !l.stopping);
+            if !active {
+                if walked && !running.is_empty() {
+                    for slot in running {
+                        self.drive_loop(index, slot, LoopDrive::Stop(LoopStop::Normal), batch);
+                    }
+                    self.owners[index].activity_stopped.insert(ordinal);
+                    let role = self.role(self.owners[index].id, ProducerKind::Attachment, ordinal, 0);
+                    self.record_owner_once(
+                        index,
+                        format!("activity stop:{ordinal}:{}", self.now.tick.0),
+                        Some(role),
+                        SilenceReason::InputUnavailable,
+                        format!("{}: its record went inactive (its activity function is withdrawn) while the walk refreshes it, so the loop takes the stop refresh: each track's `end` or fade-out, and it returns as a start, with `start`, when the record is active again (haloce_mcc_tag_test 0x87B0C0 → 0x884620 refresh state 2)", looping.path),
+                    );
+                }
+                continue;
+            }
+            // The return of a loop the stop refresh stopped: a start when
+            // the record was walked last update, else the loop command.
+            if self.owners[index].activity_stopped.contains(&ordinal) && !live {
+                self.owners[index].activity_stopped.remove(&ordinal);
+                let fade = (!walked).then_some(crate::sound::looping_sound_manager::HALO1_LOOP_COMMAND_FADE_IN_MS);
+                self.start_attachment(index, a, fade, batch);
+            } else if live {
+                // A copy already waits (or runs): nothing more to create.
+                self.owners[index].activity_stopped.remove(&ordinal);
+            }
+        }
+    }
+
+    fn pose_children(&mut self, posed: &HashMap<usize, bool>, dt: f32, jumped: bool) {
+        let mut children: Vec<usize> = (0..self.owners.len()).filter(|&i| self.owners[i].present && matches!(self.owners[i].planned.locator, OwnerLocator::Child { .. })).collect();
+        children.sort_by_key(|&i| locator_depth(&self.owners[i].planned.locator));
+        let mut moved = posed.clone();
+        for child in children {
+            if posed.contains_key(&child) {
+                continue;
+            }
+            let OwnerLocator::Child { parent, .. } = &self.owners[child].planned.locator else { continue };
+            let Some(p) = self.find_owner(&OwnerRef::Locator((**parent).clone())) else { continue };
+            let Some(&teleported) = moved.get(&p) else { continue };
+            let transform = child_transform(&self.owners[p], &self.owners[child].planned);
+            let owner = &mut self.owners[child];
+            let position = [transform[9], transform[10], transform[11]];
+            owner.velocity = match (owner.previous_position, teleported || jumped || dt <= 0.0) {
+                (Some(prev), false) => std::array::from_fn(|i| (position[i] - prev[i]) / dt),
+                _ => [0.0; 3],
+            };
+            if owner.velocity.iter().any(|v| !v.is_finite()) {
+                owner.velocity = [0.0; 3];
+            }
+            owner.previous_position = Some(position);
+            owner.transform = transform;
+            owner.markers = planned_markers(&owner.planned, &transform);
+            moved.insert(child, teleported);
+        }
+    }
+
+    fn find_owner(&self, r: &OwnerRef) -> Option<usize> {
+        self.owners.iter().position(|o| {
+            o.present
+                && match r {
+                    OwnerRef::LevelObject(i) => o.planned.level_object == Some(*i),
+                    OwnerRef::Root => matches!(o.planned.locator, OwnerLocator::Standalone { .. }),
+                    OwnerRef::Locator(l) => &o.planned.locator == l,
+                }
+        })
+    }
+
+    /// The owner an event names: a level object, the root (`owner == 0` in a
+    /// standalone world), then down its child path.
+    fn event_owner(&self, owner: u32, child: &[u16]) -> Option<usize> {
+        let standalone = self.owners.iter().any(|o| matches!(o.planned.locator, OwnerLocator::Standalone { .. }));
+        let root = if standalone { self.find_owner(&OwnerRef::Root) } else { self.find_owner(&OwnerRef::LevelObject(owner)) }?;
+        if child.is_empty() {
+            return Some(root);
+        }
+        let mut locator = self.owners[root].planned.locator.clone();
+        for slot in child {
+            locator = OwnerLocator::Child { parent: Box::new(locator), slot: *slot };
+        }
+        self.find_owner(&OwnerRef::Locator(locator))
+    }
+
+    /// The removed owner whose effect run `instance` plays on detached
+    /// ([`WorldOwner::detached_effects`]: Halo 4 / H2AMP, and the last
+    /// update of a Halo 3 / ODST / Reach run), named by an event's
+    /// `owner` and `child` path as [`Self::event_owner`] names a present
+    /// one.
+    fn detached_effect_owner(&self, owner: u32, child: &[u16], instance: u32) -> Option<usize> {
+        let standalone = self.owners.iter().any(|o| matches!(o.planned.locator, OwnerLocator::Standalone { .. }));
+        self.owners.iter().position(|o| {
+            if o.present || !o.detached_effects.contains(&instance) {
+                return false;
+            }
+            let mut path = Vec::new();
+            let mut base = &o.planned.locator;
+            while let OwnerLocator::Child { parent, slot } = base {
+                path.push(*slot);
+                base = &**parent;
+            }
+            path.reverse();
+            if path != child {
+                return false;
+            }
+            if standalone {
+                matches!(base, OwnerLocator::Standalone { .. })
+            } else {
+                self.owners.iter().any(|r| &r.planned.locator == base && r.planned.level_object == Some(owner))
+            }
+        })
+    }
+
+    /// Effect run `instance` on owner `index` ended (`EffectEnded`, or the
+    /// host's [`Self::forget_effect_runs`]): its state goes and its loops
+    /// take the effect's stop intent.
+    ///
+    /// A natural end and a cancellation take the same stop path: the game
+    /// sets the loop's stop intent and clears the effect's handle either
+    /// way (effect-producers.md "Persistent loop ownership": H3
+    /// `0x18014e044`, Reach `0x14036eff0`; H4 / H2AMP post the track's `out`
+    /// event: h2amp-sequential.md #5). A detached run (its owner removed)
+    /// ends here too: for Halo 3 / ODST / Reach this is the update that
+    /// deleted the effect after its last events: `effect_delete_internal`'s
+    /// loop stop is the same stop bit (Ares `0x18030E5F0`, ODST
+    /// `0x1404B1C70`; `remove_owner` kept the loop playing until now).
+    fn end_effect_run(&mut self, index: usize, instance: u32, cancelled: bool, batch: &mut SoundBatch) {
+        let Some(owner) = self.owners.get_mut(index) else { return };
+        owner.effect_laps.retain(|(run, _, _), _| *run != instance);
+        let detached = owner.detached_effects.remove(&instance);
+        owner.effect_runs.remove(&instance);
+        let key = EffectKey { owner: index, instance };
+        self.effect_scales.remove(&key);
+        self.effect_powers.remove(&key);
+        self.effect_markers.remove(&key);
+        let mine = |e: &Option<EffectSlot>| e.is_some_and(|e| e.instance == instance);
+        let slots: Vec<usize> = self.owners[index].loops.iter().enumerate().filter(|(_, l)| l.as_ref().is_some_and(|l| mine(&l.effect) && !l.stopping)).map(|(i, _)| i).collect();
+        for slot in slots {
+            self.drive_loop(index, slot, LoopDrive::Stop(LoopStop::Normal), batch);
+        }
+        let wwise: Vec<usize> = self.owners[index].wwise_loops.iter().enumerate().filter(|(_, l)| l.as_ref().is_some_and(|l| mine(&l.effect) && !l.stopping)).map(|(i, _)| i).collect();
+        for slot in wwise {
+            self.stop_wwise_loop(index, slot, false, batch);
+        }
+        // The stop bit set while an event waits prevents its one-shot
+        // (effect-cadence.md: at 20 and 60 Hz alike); one already
+        // requested plays on. A detached run's end is no stop bit: it is
+        // the deletion of an effect whose owner was deleted
+        // (`effect_delete_internal`, Ares `0x18030E5F0`; H4 `0x14036F930`),
+        // after its last update's events already made their one-shots,
+        // which play on where the owner was (the onsets of that update
+        // come before the end in the same step).
+        if cancelled && !detached {
+            self.cancel_unstarted(|r| r.effect == Some(key), batch);
+        }
+    }
+
+    /// The host's safety for effect runs that outlived their removed owner
+    /// ([`WorldOwner::detached_effects`]: Halo 3 / ODST / Reach
+    /// `OwnerRemoval::LastUpdate`, Halo 4 / H2AMP `OwnerRemoval::Detach`):
+    /// such a run's loops play on until the host's effect clock reports the
+    /// run's `EffectEnded`. A host that rebuilt, replaced or kept a clock
+    /// that will **not** report that end (a plan reconcile removed the
+    /// owner without the clock being told, the clock was discarded) names
+    /// the runs it still answers for (`ends_later`, by the instance its
+    /// events carry); every other detached run of a removed owner ends now,
+    /// cancelled, as if its `EffectEnded { cancelled: true }` had come: its
+    /// loops take the ordinary stop (their `out`), its waiting one-shots
+    /// are cancelled ([`Self::end_effect_run`]). The game rule is untouched
+    /// for the normal flow: a run the clock still holds detached
+    /// (`EffectClock::is_detached`) or will end (a pending cancel; `EffectClock::will_end` answers both) is
+    /// answered for by the host and keeps playing until its end. An editor
+    /// policy, not a game rule: the game's effect never loses its clock.
+    pub fn forget_effect_runs(&mut self, ends_later: impl Fn(u32) -> bool) -> SoundBatch {
+        let mut batch = self.batch();
+        let mut gone: Vec<(usize, u32)> = Vec::new();
+        for (index, owner) in self.owners.iter().enumerate() {
+            if owner.present {
+                continue;
+            }
+            let mut runs: Vec<u32> = owner.detached_effects.iter().copied().filter(|&instance| !ends_later(instance)).collect();
+            runs.sort_unstable();
+            gone.extend(runs.into_iter().map(|instance| (index, instance)));
+        }
+        for (index, instance) in gone {
+            let id = self.owners[index].id;
+            self.record(None, None, SilenceReason::Retired, format!("owner {id} effect run {instance}: its clock will not report its end; its detached loops stop"));
+            self.end_effect_run(index, instance, true, &mut batch);
+        }
+        self.prune_finished_loops();
+        batch
+    }
+
+    fn handle_event(&mut self, owner: u32, child: &[u16], kind: &StepEventKind, at: TickTime, batch: &mut SoundBatch) {
+        // A run's end or event exit may name an effect that outlived its
+        // removed owner (`sound_wwise_emitters` module doc, "An effect
+        // outliving its owner"); a present owner with the same name that
+        // holds no loop of that run does not take it.
+        let found = match kind {
+            StepEventKind::EffectEnded { instance, .. } | StepEventKind::EffectEventExited { instance, .. } => {
+                let present = self.event_owner(owner, child);
+                let holds = |i: usize| self.owners.get(i).is_some_and(|o| o.wwise_loops.iter().flatten().any(|l| l.effect.is_some_and(|e| e.instance == *instance)) || o.loops.iter().flatten().any(|l| l.effect.is_some_and(|e| e.instance == *instance)));
+                match (present, self.detached_effect_owner(owner, child, *instance)) {
+                    (Some(p), Some(d)) if !holds(p) => Some(d),
+                    (Some(p), _) => Some(p),
+                    (None, d) => d,
+                }
+            }
+            // A detached run's onsets: the update that deletes the effect
+            // runs its events once more after its object is gone (H3
+            // `effect_update_time` 0x180309870, ODST `0x140494160`, Reach
+            // `0x14036F080`, H4 `0x140376D70`, H2AMP `0x140373F30`: the
+            // object-deleted bit `0x40` set by the owner's teardown), at
+            // its frozen world locations: they go to the removed owner that
+            // ran it (its last transform), not `InvalidOwner`. A present
+            // owner by the same name that never ran this instance does not
+            // take them. A run's start is never routed so (a detached run
+            // has always started: `EffectClock::remove_instance`).
+            StepEventKind::EffectEventEntered { instance, .. } => {
+                let present = self.event_owner(owner, child);
+                let ran = |i: usize| self.owners.get(i).is_some_and(|o| o.effect_runs.contains(instance));
+                match (present, self.detached_effect_owner(owner, child, *instance)) {
+                    (Some(p), Some(d)) if !ran(p) => Some(d),
+                    (Some(p), _) => Some(p),
+                    (None, d) => d,
+                }
+            }
+            _ => self.event_owner(owner, child),
+        };
+        let Some(index) = found else {
+            self.record(None, None, SilenceReason::InvalidOwner, format!("event for owner {owner} {child:?}: {kind:?}"));
+            return;
+        };
+        match kind {
+            StepEventKind::AnimationCue { graph, animation, frame, table: crate::game::world_clock::AnimationCueTable::Effect, index: cue, reverse } => {
+                self.animation_effect_cue(index, owner, child, graph, *animation, *frame, *cue, *reverse, at);
+            }
+            StepEventKind::AnimationCue { graph, animation, frame, table, index: cue, reverse } => {
+                if *table != crate::game::world_clock::AnimationCueTable::Sound {
+                    return;
+                }
+                // The owner's cue table is its own graph's (the plan's key);
+                // a host may also name that graph in the event.
+                let owner_graph = self.owners[index].planned.animation_graph.clone();
+                let key = owner_graph.as_deref().unwrap_or(graph).to_ascii_lowercase();
+                let Some(sounds) = self.plan.animation_sounds.get(&key).or_else(|| self.plan.animation_sounds.get(&graph.to_ascii_lowercase())).cloned() else {
+                    return;
+                };
+                let c = match match_cue(&sounds.cues, graph, &key, *animation, *cue, *frame) {
+                    CueMatch::One(c) => c,
+                    CueMatch::None => return,
+                    CueMatch::Ambiguous(graphs) => {
+                        let role = self.role(self.owners[index].id, ProducerKind::Animation, u32::from(*animation), u32::from(*cue));
+                        self.record_owner_once(
+                            index,
+                            format!("cue ambiguous:{key}:{animation}:{cue}:{frame}"),
+                            Some(role),
+                            SilenceReason::NoTrigger,
+                            format!("animation cue clip {animation} row {cue} at frame {frame} names the owner's graph `{graph}`, and the graphs {graphs:?} each supply such a clip; the cue must name its supplying graph (inherited-audio.md #3)"),
+                        );
+                        return;
+                    }
+                };
+                let role = self.role(self.owners[index].id, ProducerKind::Animation, u32::from(*animation), u32::from(c.ordinal));
+                // Which run of the row this is: the clip's generation and lap
+                // (animation-sync.md); a replaced clip's delayed one-shots of
+                // the old generation are rejected (host-owners.md #9).
+                let (generation, lap, replaced) = self.owners[index].cues.cross((c.graph.to_ascii_lowercase(), *animation), *frame, *cue, *reverse);
+                if replaced {
+                    let owner_id = self.owners[index].id;
+                    self.cancel_unstarted(|r| r.occurrence.is_some_and(|o| o.role.owner == owner_id && o.role.producer == ProducerKind::Animation && o.generation != generation), batch);
+                }
+                let occurrence = OccurrenceId { role, generation, lap, ordinal: u32::from(c.ordinal) };
+                if c.footstep {
+                    // A footstep's sound comes from the ground material,
+                    // which only an explicit preview choice supplies.
+                    match self.settings.footstep_material.clone() {
+                        None => self.record(Some(role), None, SilenceReason::InputUnavailable, "footstep: no ground material chosen".to_owned()),
+                        Some(material) => {
+                            // The gait: the unit's speed when the host
+                            // supplies it, else the animation's name as a
+                            // labelled preview override (`footstep_gait`).
+                            let gait = crate::sound::sound_scene::footstep_gait(self.plan.game, &c.animation_name, self.owners[index].host_speed);
+                            let action = gait.action;
+                            if gait.preview_override {
+                                self.record_owner_once(
+                                    index,
+                                    "footstep-gait-override".to_owned(),
+                                    Some(role),
+                                    SilenceReason::InputUnavailable,
+                                    format!("footstep gait: the host supplies no unit speed; the animation `{}` stands in (preview override, not the game's speed rule)", c.animation_name),
+                                );
+                            }
+                            let parts = self.footstep_for(index, &material, action);
+                            // Halo CE: the foot marker must resolve; a miss makes
+                            // no sound (footfalls.md #12). Later titles may use
+                            // the origin.
+                            let ce_miss = self.plan.game == GameId::HaloCe
+                                && c.marker.as_deref().is_some_and(|m| !m.is_empty() && !self.owners[index].markers.contains_key(&m.to_ascii_lowercase()));
+                            if parts.is_empty() {
+                                self.record(Some(role), None, SilenceReason::NoTrigger, format!("no footstep sound for material {material} at action {action} (see the plan's diagnostics)"));
+                            } else if ce_miss {
+                                let marker = c.marker.unwrap_or_default();
+                                self.record(Some(role), None, SilenceReason::MissingMarker, format!("footstep: marker `{marker}` does not resolve; Halo CE plays nothing (footfalls.md)"));
+                            } else {
+                                // Every slot on its own, in the selector's
+                                // order (the sounds, then the effects): a
+                                // failed slot does not stop the next
+                                // (footfalls.md; H4 `0x14050E340`).
+                                for part in parts {
+                                    let slot_role = RoleId { part: u32::from(part.slot) + if part.effect { 3 } else { 0 }, ..role };
+                                    let slot_occurrence = OccurrenceId { role: slot_role, ..occurrence };
+                                    if part.effect {
+                                        // The effect path runs it (the host's
+                                        // effect clock) and it makes its sounds.
+                                        let key = part.tag.to_ascii_lowercase();
+                                        match self.plan.effect_sounds.get(&key) {
+                                            None => self.record(Some(slot_role), None, SilenceReason::MissingTag, format!("footstep effect `{}`: not in the plan", part.tag)),
+                                            Some(sounds) if sounds.is_empty() => {}
+                                            Some(_) => self.device_effects.push(DeviceEffectRequest { owner, child: child.to_vec(), effect: part.tag.clone(), edge: FOOTSTEP_EFFECT_EDGE.to_owned(), at, position: None, power: None, marker: c.marker.clone() }),
+                                        }
+                                    } else {
+                                        // Not an object impulse: H4's material
+                                        // effect play `0x14050E340` (H2AMP
+                                        // `0x14050ACF0`) posts each sound on the
+                                        // object's emitter (`0x1402047D0`) or,
+                                        // without one, through the located post
+                                        // `0x14020D660` (H2AMP `0x140209300`) at
+                                        // the contact point plus 0.01 along the
+                                        // normal; it never calls `0x14020D230`
+                                        // (no raise, no playerness query).
+                                        let _ = self.impulse_from(index, &part.tag, c.marker.clone(), at, slot_role, 0.0, ImpulseSource { occurrence: Some(slot_occurrence), ..ImpulseSource::default() }, batch);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                // The cue's permission checks (object-cues.md,
+                // producers.md): Halo CE units only; later, a player's unit
+                // needs `allow on player`; the view and direction flags (the
+                // clip's direction as the producer crossed it; the view is
+                // the owner's first-person camera only under the "First
+                // person" preview override); the channel's arm bits (a
+                // dual-wielded first-person weapon's side); the H4 / H2AMP
+                // reference filters against the owner's model and the
+                // variant it draws (the plan's; `None`: not applied).
+                let cued = &self.owners[index];
+                let (left_arm_sounds, right_arm_sounds) = self.arm_sounds(index);
+                let context = CueContext {
+                    game: self.plan.game,
+                    is_unit: self.is_unit(cued),
+                    player_controlled: self.is_player(index),
+                    first_person: self.is_first_person(index),
+                    left_arm_sounds,
+                    right_arm_sounds,
+                    reverse: *reverse,
+                    model: cued.planned.model.as_deref(),
+                    variant: cued.planned.variant.as_deref(),
+                    has_emitter: self.owner_has_emitter(index),
+                };
+                let context_has_emitter = context.has_emitter;
+                let permitted = cue_permission(&c, &context);
+                if let Err(why) = permitted {
+                    self.record(Some(role), None, SilenceReason::Disabled, format!("{}: animation cue refused: {why} (object-cues.md)", c.sound));
+                    return;
+                }
+                let sound = c.sound.clone();
+                // Halo 4 / H2AMP: the cue callback (H4 `0x140E3B3A0`, H2AMP
+                // `0x140E3A450`) posts through the object impulse when the
+                // object has no emitter (`+604`) or the sound's `flags` has
+                // `has lipsync data`, with the cue's marker and its local
+                // point (the origin when the cue has no marker); otherwise
+                // it is the emitter post (`game_sound::cue_post`). A
+                // combiner's own root is what the callback tests, never the
+                // pick's flags. An owner whose emitter was not traced and
+                // whose sound has no lipsync bit is left as before.
+                let combiner = c.flags.iter().any(|f| f.starts_with(crate::sound::game_sound::COMBINER_CUE_PREFIX));
+                let has_lipsync_data = !combiner && self.sound_for(&sound).is_some_and(|s| s.flags.has_lipsync_data);
+                let cue_post = crate::sound::game_sound::cue_post(self.plan.game, combiner, context_has_emitter, has_lipsync_data);
+                let object_impulse = (cue_post == Some(crate::sound::game_sound::CuePost::ObjectImpulse))
+                    .then(|| ObjectImpulse { combiner, origin_point: crate::sound::game_sound::cue_impulse_origin_point(c.marker.as_deref()), entry_world_point: false });
+                let _ = self.impulse_from(index, &sound, c.marker.clone(), at, role, 0.0, ImpulseSource { occurrence: Some(occurrence), object_impulse, ..ImpulseSource::default() }, batch);
+            }
+            StepEventKind::EffectStarted { effect, instance, .. } | StepEventKind::EffectEventEntered { effect, instance, .. } => {
+                if let StepEventKind::EffectStarted { scale: Some(scale), .. } = kind
+                    && scale.is_finite()
+                {
+                    // The run's A scale, for its event-bound loop slots.
+                    self.effect_scales.insert(EffectKey { owner: index, instance: *instance }, scale.clamp(0.0, 1.0));
+                }
+                if let StepEventKind::EffectStarted { power: Some(power), .. } = kind
+                    && power.is_finite()
+                {
+                    // The run's B input, for its parts that B scales.
+                    self.effect_powers.insert(EffectKey { owner: index, instance: *instance }, power.clamp(0.0, 1.0));
+                }
+                if let StepEventKind::EffectStarted { marker: Some(marker), .. } = kind
+                    && !marker.is_empty()
+                {
+                    // Where the run stands (an animation effect cue's
+                    // marker): its parts with no location play there.
+                    self.effect_markers.insert(EffectKey { owner: index, instance: *instance }, marker.clone());
+                }
+                let run_marker = self.effect_markers.get(&EffectKey { owner: index, instance: *instance }).cloned();
+                self.owners[index].effect_runs.insert(*instance);
+                // The onsets of a run detached from its removed owner (the
+                // routing above): its last update's, at the owner's last
+                // place. Its effect has no object then (`object_index =
+                // NONE`, Ares `effect_handle_deleted_object` 0x1802FDAF0,
+                // Reach 0x14036B010), so its one-shots play in world space
+                // where they fire, with no object impulse.
+                let detached_run = !self.owners[index].present;
+                let removal = crate::effects::effect_step_events::OwnerRemoval::of(self.plan.game);
+                let Some(list) = self.plan.effect_sounds.get(&effect.to_ascii_lowercase()).cloned() else { return };
+                let started = matches!(kind, StepEventKind::EffectStarted { .. });
+                let event = match kind {
+                    StepEventKind::EffectEventEntered { event, .. } => Some(*event),
+                    _ => None,
+                };
+                // A loop slot bound to no event (`u16::MAX`) is held for the
+                // effect's life: it starts with the effect. `EffectStarted`
+                // is the effect's creation: only its unbound loop slots start
+                // then; events' sounds (and their bound loop slots) fire on
+                // their own `EffectEventEntered` onsets (event 0's included).
+                let fires = |s: &&crate::sound::game_sound::EffectSound| if started { s.looping && s.event == u16::MAX } else { Some(s.event) == event };
+                let effect_key = EffectKey { owner: index, instance: *instance };
+                for s in list.iter().filter(fires) {
+                    let role = self.role(self.owners[index].id, ProducerKind::Effect, u32::from(s.event), u32::from(s.part));
+                    if !s.via.is_empty() {
+                        // A nested effect's sounds play only from a child the
+                        // simulation creates, at that child's own onsets
+                        // (effect-producers.md "Nested references": Halo 3 and
+                        // ODST never create it; elsewhere use the simulator's
+                        // child instance). The clock runs no children, so the
+                        // root's event with the child's index is not its onset.
+                        self.record_owner_once(
+                            index,
+                            format!("nested:{}:{}:{}", s.effect.to_ascii_lowercase(), s.event, s.part),
+                            Some(role),
+                            SilenceReason::NoTrigger,
+                            format!("{}: a nested effect ({}) part; no simulated child instance makes it (effect-producers.md)", s.sound, s.via.join(" > ")),
+                        );
+                        continue;
+                    }
+                    if s.looping {
+                        if detached_run && removal != crate::effects::effect_step_events::OwnerRemoval::Detach {
+                            // H3 / ODST / Reach: the update that runs these
+                            // onsets deletes the effect after them and stops
+                            // its looping sounds then (Ares
+                            // `effect_delete_internal` 0x180307650, ODST
+                            // `0x14048ECE0`, Reach `0x1403698E0` →
+                            // `0x14036EFF0`): a loop it would start there
+                            // never sounds.
+                            continue;
+                        }
+                        // Halo 4 / H2AMP: a loop started in the detached
+                        // update plays on the removed owner until the run's
+                        // end, as the run's other loops (`0x14036F6B0` does
+                        // not stop them; `remove_owner`).
+                        // One loop per effect run and slot: a repeated onset
+                        // of its event (a looping effect's next cycle) does not
+                        // start another copy (effect-cadence.md "Loop
+                        // eligibility"; effect-producers.md "Persistent loop
+                        // ownership").
+                        let slot = EffectSlot { instance: *instance, slot: s.part, event: s.event };
+                        if self.effect_loop_live(index, slot) {
+                            continue;
+                        }
+                        self.start_effect_loop(index, slot, &s.sound, s.location.clone().filter(|l| !l.is_empty()).or_else(|| run_marker.clone()), batch);
+                    } else {
+                        // The onset already carries the event's rolled delay
+                        // (`EffectTimes::begins_at` = the previous event's end
+                        // + this event's delay): a part starts at its event's
+                        // duration entry, once (effect-cadence.md "One-shot
+                        // starts", effect-producers.md "Delay and
+                        // cancellation"; `delay_s` is that same event's
+                        // `delay bounds`, never added again).
+                        // Its occurrence: the run, and the event part's
+                        // cycle within it (a looping effect's next pass).
+                        let lap = {
+                            let laps = self.owners[index].effect_laps.entry((*instance, s.event, s.part)).or_insert(0);
+                            let lap = *laps;
+                            *laps = laps.wrapping_add(1);
+                            lap
+                        };
+                        let occurrence = OccurrenceId { role, generation: *instance, lap, ordinal: u32::from(s.event) };
+                        // The part's request scale: the run's A and/or B
+                        // where its `A/B scales values` take `type-specific
+                        // scale` (Ares `effect_update`'s `type_scale`, from
+                        // a default of 1; an input not given is 1, as
+                        // `effect_new_from_object`'s defaults), else none.
+                        let scale = (s.type_scales[0] || s.type_scales[1]).then(|| {
+                            let a = if s.type_scales[0] { self.effect_scales.get(&effect_key).copied().unwrap_or(1.0) } else { 1.0 };
+                            let b = if s.type_scales[1] { self.effect_powers.get(&effect_key).copied().unwrap_or(1.0) } else { 1.0 };
+                            a * b
+                        });
+                        let object_impulse = if detached_run { None } else { self.effect_part_object_impulse(index, s.world_space) };
+                        let source = ImpulseSource { effect: Some(effect_key), occurrence: Some(occurrence), detached: s.world_space || detached_run, scale, object_impulse };
+                        let location = s.location.clone().filter(|l| !l.is_empty()).or_else(|| run_marker.clone());
+                        let _ = self.impulse_from(index, &s.sound, location, at, role, 0.0, source, batch);
+                    }
+                }
+            }
+            StepEventKind::EffectEnded { cancelled, instance, .. } => {
+                self.end_effect_run(index, *instance, *cancelled, batch);
+            }
+            StepEventKind::EffectEventExited { instance, event, .. } => {
+                // An event-bound loop slot lives while its event does: the
+                // event's exit stops it as the effect's end does (normal
+                // stop: the loop's `out`; H4 / H2AMP post the `out` event).
+                // Slots held for the effect's life (`u16::MAX`) wait for
+                // `EffectEnded` (effect-producers.md, "Persistent loop
+                // ownership"; effect-cadence.md "Loop eligibility").
+                let bound = |e: &Option<EffectSlot>| e.is_some_and(|e| e.instance == *instance && e.event == *event && e.event != u16::MAX);
+                let slots: Vec<usize> = self.owners[index].loops.iter().enumerate().filter(|(_, l)| l.as_ref().is_some_and(|l| bound(&l.effect) && !l.stopping)).map(|(i, _)| i).collect();
+                for slot in slots {
+                    self.drive_loop(index, slot, LoopDrive::Stop(LoopStop::Normal), batch);
+                }
+                let wwise: Vec<usize> = self.owners[index].wwise_loops.iter().enumerate().filter(|(_, l)| l.as_ref().is_some_and(|l| bound(&l.effect) && !l.stopping)).map(|(i, _)| i).collect();
+                for slot in wwise {
+                    self.stop_wwise_loop(index, slot, false, batch);
+                }
+            }
+            StepEventKind::DeviceEdge { position, direction, .. } => {
+                // The inferred form (a host without a device simulation): at
+                // an end, arriving plays `open`/`close`; elsewhere leaving
+                // rest plays `opening`/`closing`. A host that knows the
+                // motion sends `DeviceMotion`, which tells a mid-travel
+                // arrival from a start (device-edges.md #2).
+                let edge = match (*direction > 0, *position) {
+                    (true, p) if p >= 1.0 => DeviceMotionEdge::ArrivedOpen,
+                    (false, p) if p <= 0.0 => DeviceMotionEdge::ArrivedClosed,
+                    (true, _) => DeviceMotionEdge::OpeningStarted,
+                    (false, _) => DeviceMotionEdge::ClosingStarted,
+                };
+                self.device_motion(index, owner, child, edge, *position, at, batch);
+            }
+            StepEventKind::DeviceMotion { edge, position, .. } => self.device_motion(index, owner, child, *edge, *position, at, batch),
+            StepEventKind::DevicePower { power } => {
+                // device-edges.md (audit group 0 device #9): repower fires on
+                // any rise of the requested power, clamped to 1; a fall to
+                // zero depowers; nothing else requests
+                // (`device_power_edge`).
+                let Some(device) = self.owners[index].planned.device.clone() else { return };
+                let power = if power.is_finite() { power.clamp(0.0, 1.0) } else { 0.0 };
+                let previous = self.owners[index].device_power.replace(power).unwrap_or(0.0);
+                let Some(edge) = device_power_edge(previous, power) else { return };
+                let rises = edge == DevicePowerEdge::Repowered;
+                let (sound, edge) = if rises { (device.activated.clone(), "activated") } else { (device.deactivated.clone(), "deactivated") };
+                let role = self.role(self.owners[index].id, ProducerKind::Device, 2 + u32::from(rises), 0);
+                if let Some(sound) = sound {
+                    self.device_impulse(index, &sound, at, role, batch);
+                }
+                // Its effects take the device's current position as A
+                // and the power as B (device-edges.md "H4 and H2AMP").
+                let position = self.owners[index].device_position;
+                self.device_effect(index, owner, child, &device, edge, at, position, Some(power), role);
+            }
+            StepEventKind::DeviceDelayStarted => {
+                // The delay cue, once per waiting request (device-edges.md
+                // #3: the first waiting tick only; #4: Reach's
+                // `m45_hall_door_small*` put the opening recording here, so
+                // it plays at the delay's start and never again at the
+                // motion's). A `delay effect` naming an effect runs it.
+                let Some(device) = self.owners[index].planned.device.clone() else { return };
+                let role = self.role(self.owners[index].id, ProducerKind::Device, 4, 0);
+                if let Some(sound) = device.delay.clone() {
+                    self.device_impulse(index, &sound, at, role, batch);
+                }
+                let (position, power) = (self.owners[index].device_position, self.owners[index].device_power);
+                self.device_effect(index, owner, child, &device, "delay", at, position, power, role);
+            }
+            StepEventKind::AnimationWrapped { graph, animation } => {
+                // A host's explicit wrap: the clip's next lap. A wrap that
+                // names the owner's graph is the playing clip's, whichever
+                // graph supplies it.
+                let owner_graph = self.owners[index].planned.animation_graph.as_deref().map(str::to_ascii_lowercase);
+                let named = graph.to_ascii_lowercase();
+                let track = &mut self.owners[index].cues;
+                let clip = match &track.clip {
+                    Some((supplier, clip)) if clip == animation && owner_graph.as_deref() == Some(named.as_str()) => (supplier.clone(), *clip),
+                    _ => (named, *animation),
+                };
+                track.wrap(clip);
+            }
+            StepEventKind::EffectScaled { instance, scale, .. } => {
+                // The run's A moved (its attachment's primary scale
+                // function): its event-bound loop slots follow it, as the
+                // game reads `effect->scale_a` each update (Ares
+                // `effect_update_attached_sound`); unbound slots stay at 1.
+                if !scale.is_finite() {
+                    return;
+                }
+                let scale = scale.clamp(0.0, 1.0);
+                self.effect_scales.insert(EffectKey { owner: index, instance: *instance }, scale);
+                for l in self.owners[index].loops.iter_mut().flatten() {
+                    if let Some(slot) = l.effect
+                        && slot.instance == *instance
+                        && slot.event != u16::MAX
+                    {
+                        l.fixed_scale = Some(scale);
+                    }
+                }
+            }
+            StepEventKind::FunctionCrossed { .. } => {}
+        }
+    }
+
+    /// An animation's effect cue (`AnimationCueTable::Effect`, its `effect
+    /// events`): matched as a sound cue is (the supplying graph,
+    /// [`match_cue`] over `AnimationSounds::effect_cues`), refused by the
+    /// same permission checks ([`cue_permission`]), else handed to the host
+    /// to run once on its effect clock at the cue's marker
+    /// ([`DeviceEffectRequest`] with [`ANIMATION_EFFECT_EDGE`]), as a device
+    /// edge's effect is; the effect's sound parts then play through the
+    /// effect path (`EffectEventEntered`) at that marker. An effect the plan
+    /// read with no sound is passed over; one it could not read is recorded
+    /// `MissingTag` once.
+    #[allow(clippy::too_many_arguments)]
+    fn animation_effect_cue(&mut self, index: usize, owner: u32, child: &[u16], graph: &str, animation: u16, frame: u16, ordinal: u16, reverse: bool, at: TickTime) {
+        let owner_graph = self.owners[index].planned.animation_graph.clone();
+        let key = owner_graph.as_deref().unwrap_or(graph).to_ascii_lowercase();
+        let Some(sounds) = self.plan.animation_sounds.get(&key).or_else(|| self.plan.animation_sounds.get(&graph.to_ascii_lowercase())).cloned() else {
+            return;
+        };
+        let role = self.role(self.owners[index].id, ProducerKind::Animation, u32::from(animation), 0x1_0000 | u32::from(ordinal));
+        let c = match match_cue(&sounds.effect_cues, graph, &key, animation, ordinal, frame) {
+            CueMatch::One(c) => c,
+            CueMatch::None => return,
+            CueMatch::Ambiguous(graphs) => {
+                self.record_owner_once(
+                    index,
+                    format!("effect cue ambiguous:{key}:{animation}:{ordinal}:{frame}"),
+                    Some(role),
+                    SilenceReason::NoTrigger,
+                    format!("animation effect cue clip {animation} row {ordinal} at frame {frame} names the owner's graph `{graph}`, and the graphs {graphs:?} each supply such a row (inherited-audio.md #3)"),
+                );
+                return;
+            }
+        };
+        let cued = &self.owners[index];
+        let (left_arm_sounds, right_arm_sounds) = self.arm_sounds(index);
+        let context = CueContext {
+            game: self.plan.game,
+            is_unit: self.is_unit(cued),
+            player_controlled: self.is_player(index),
+            first_person: self.is_first_person(index),
+            left_arm_sounds,
+            right_arm_sounds,
+            reverse,
+            model: cued.planned.model.as_deref(),
+            variant: cued.planned.variant.as_deref(),
+            has_emitter: self.owner_has_emitter(index),
+        };
+        if let Err(why) = cue_permission(&c, &context) {
+            self.record(Some(role), None, SilenceReason::Disabled, format!("{}: animation effect cue refused: {why} (object-cues.md)", c.sound));
+            return;
+        }
+        let effect = c.sound.trim();
+        match self.plan.effect_sounds.get(&effect.to_ascii_lowercase()) {
+            None => self.record_owner_once(index, format!("animation effect:{}", effect.to_ascii_lowercase()), Some(role), SilenceReason::MissingTag, format!("animation effect `{effect}`: not in the plan")),
+            Some(list) if list.is_empty() => {}
+            Some(_) => self.device_effects.push(DeviceEffectRequest {
+                owner,
+                child: child.to_vec(),
+                effect: effect.to_owned(),
+                edge: ANIMATION_EFFECT_EDGE.to_owned(),
+                at,
+                position: None,
+                power: None,
+                marker: c.marker.clone().filter(|m| !m.is_empty()),
+            }),
+        }
+    }
+
+    /// The footstep sound of `material` for owner `index`: the owner's own
+    /// table first (`SoundPlan::owner_footsteps`: Halo CE's biped
+    /// `footsteps`, Halo 2 on its `material effects` with the parent walk;
+    /// footfalls.md #6/#7: each biped's own table). Halo CE and Halo 2
+    /// have no global answer, so an owner without its own row plays nothing
+    /// (Halo 2: [`crate::sound::game_sound::footstep_outcome`], the foot
+    /// contact `0x8B22F0` searches the biped's table alone); later titles
+    /// fall back to the plan's material sound (the global material's own
+    /// `material effects`).
+    ///
+    /// `action` is the gait's `material effects` action; a gait with no row
+    /// plays nothing (the game does not fall back to walk).
+    fn footstep_for(&self, index: usize, material: &str, action: usize) -> Vec<FootstepPart> {
+        let material = material.to_ascii_lowercase();
+        // ODST in the rain: the material's wet substitute when the plan has
+        // it (footfalls.md: flag `0x8` selects 247 for concrete 104; flag
+        // clear or override unavailable, 104 stays).
+        let material = match self.plan.rain_materials.get(&material) {
+            Some(wet) if self.raining => wet.clone(),
+            _ => material,
+        };
+        let own = self.owners.get(index).and_then(|o| o.planned.definition.as_ref()).and_then(|d| self.plan.owner_footsteps.get(&(d.to_ascii_lowercase(), material.clone(), action)));
+        match own {
+            Some(parts) => parts.clone(),
+            None if matches!(self.plan.game, GameId::HaloCe | GameId::Halo2) => Vec::new(),
+            None => self.plan.footsteps.get(&(material, action)).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// A device motion edge (device-edges.md #1/#2, producer-state.md #6):
+    /// a start plays `open (up)` / `close (down)` (a reversal is the new
+    /// direction's start, with no completion), an arrival plays `opened` /
+    /// `closed` wherever the device stopped; each with the edge's effects
+    /// and the device's current position (device-edges.md #5/#6). The sound
+    /// plays on the owner, node NONE, gain 1 (device-edges.md #7). Roles:
+    /// closing 0, opening 1, arrived open 5, arrived closed 6.
+    #[allow(clippy::too_many_arguments)]
+    fn device_motion(&mut self, index: usize, owner: u32, child: &[u16], edge: DeviceMotionEdge, position: f32, at: TickTime, batch: &mut SoundBatch) {
+        let Some(device) = self.owners[index].planned.device.clone() else { return };
+        let (sound, ordinal) = match edge {
+            DeviceMotionEdge::OpeningStarted => (device.opening.clone(), 1),
+            DeviceMotionEdge::ClosingStarted => (device.closing.clone(), 0),
+            DeviceMotionEdge::ArrivedOpen => (device.open.clone(), 5),
+            DeviceMotionEdge::ArrivedClosed => (device.close.clone(), 6),
+        };
+        let role = self.role(self.owners[index].id, ProducerKind::Device, ordinal, 0);
+        if let Some(sound) = sound {
+            self.device_impulse(index, &sound, at, role, batch);
+        }
+        let position = position.is_finite().then_some(position.clamp(0.0, 1.0));
+        if position.is_some() {
+            self.owners[index].device_position = position;
+        }
+        let power = self.owners[index].device_power;
+        self.device_effect(index, owner, child, &device, edge.name(), at, position, power, role);
+    }
+
+    /// A device edge's effects (`device.effects` entries named `edge`): each
+    /// is handed to the host to run ([`DeviceEffectRequest`]); one the plan
+    /// could not read is recorded `MissingTag` on the edge (audit group 0
+    /// device #10: a missing effect apart from a missing sound), and one
+    /// that makes no sound is passed over.
+    #[allow(clippy::too_many_arguments)]
+    fn device_effect(&mut self, index: usize, owner: u32, child: &[u16], device: &crate::sound::game_sound::DeviceSounds, edge: &str, at: TickTime, position: Option<f32>, power: Option<f32>, role: RoleId) {
+        for (name, effect) in &device.effects {
+            if !name.eq_ignore_ascii_case(edge) {
+                continue;
+            }
+            let effect = effect.trim();
+            if effect.is_empty() {
+                continue;
+            }
+            match self.plan.effect_sounds.get(&effect.to_ascii_lowercase()) {
+                None => self.record_owner_once(index, format!("device effect:{}", effect.to_ascii_lowercase()), Some(role), SilenceReason::MissingTag, format!("device `{edge}` effect `{effect}`: not in the plan (device-edges.md)")),
+                Some(sounds) if sounds.is_empty() => {}
+                Some(_) => self.device_effects.push(DeviceEffectRequest { owner, child: child.to_vec(), effect: effect.to_owned(), edge: edge.to_owned(), at, position, power, marker: None }),
+            }
+        }
+    }
+
+    /// Whether an effect run's loop slot already has a loop that is not
+    /// stopping on this owner (classic or Wwise).
+    fn effect_loop_live(&self, index: usize, slot: EffectSlot) -> bool {
+        let Some(owner) = self.owners.get(index) else { return false };
+        owner.loops.iter().flatten().any(|l| l.effect == Some(slot) && !l.stopping) || owner.wwise_loops.iter().flatten().any(|l| l.effect == Some(slot) && !l.stopping)
+    }
+
+    /// Start an effect run's looping sound slot on an owner.
+    fn start_effect_loop(&mut self, index: usize, effect: EffectSlot, path: &str, marker: Option<String>, batch: &mut SoundBatch) {
+        let part = effect.slot;
+        let Some(looping) = self.looping_for(path) else {
+            let role = self.role(self.owners[index].id, ProducerKind::Effect, u32::from(part), 0);
+            self.record_owner_once(index, format!("missing:{role:?}:{}", path.to_ascii_lowercase()), Some(role), SilenceReason::MissingTag, format!("sound_looping {path}"));
+            return;
+        };
+        if looping.wwise {
+            self.start_wwise_loop(index, &looping, u32::from(part), ProducerKind::Effect, marker, Some(effect), batch);
+            return;
+        }
+        let owner = &self.owners[index];
+        let seed = SoundRandom::seeded(&[u64::from(owner.id.slot), u64::from(owner.id.generation), 0xeffe_0000 | u64::from(part), u64::from(effect.instance), self.now.tick.0]).0;
+        let controller = LoopingSoundController::new(self.h2_controller_definition(&looping), seed);
+        let slot = self.owners[index].add_loop(OwnerLoop {
+            ordinal: u32::from(part),
+            producer: ProducerKind::Effect,
+            looping,
+            controller,
+            marker,
+            primary_scale: None,
+            secondary_scale: None,
+            primary_rest: None,
+            secondary_rest: None,
+            turn_off_with: None,
+            effect: Some(effect),
+            fixed_scale: Some(if effect.event == u16::MAX { 1.0 } else { self.effect_scales.get(&EffectKey { owner: index, instance: effect.instance }).copied().unwrap_or(1.0) }),
+            stopping: false,
+            waiting: None,
+            combined: Combined::No,
+        });
+        // Halo 2: the effect's record takes its pool index now (`0x518970`
+        // → `0x44F760` → `datum_new`; sound_combined_halo2).
+        self.h2_allocate_effect_record_slot(index, slot);
+        self.drive_loop(index, slot, LoopDrive::Start, batch);
+    }
+
+    /// Choose and start a device's sound on its owner: marker `NONE`, gain
+    /// 0 dB (device-edges.md #7). Halo 4 / H2AMP post every device sound
+    /// (`open (up)`, `close (down)`, `opened`, `closed`, `depowered`,
+    /// `repowered`, `delay effect`, the control's `on` / `off` / `deny`)
+    /// through the device sound helper (H4 `0x140F2BE40`, H2AMP
+    /// `0x140F2B350`), which hands a `snd!` to the object impulse (H4
+    /// `0x14020D230`, H2AMP `0x140208ED0`) with marker `NONE`, the point
+    /// `(0, 0, 0)` and the forward `(1, 0, 0)` (H4 `off_1421E5978` /
+    /// `off_1421E5998`, H2AMP `off_1421E69E8` / `off_1421E6A08`), whatever
+    /// the device's emitter: so it is an [`ObjectImpulse`] at the origin
+    /// point ([`device_object_impulse`]). Callers traced in H4: the machine
+    /// update `0x140F2AAB0` (`delay effect` at `0x140F2AF59`; `opened`,
+    /// `closed`, `open (up)`, `close (down)` at `0x140F2AFF9` –
+    /// `0x140F2B03F`), the power edge `0x140F2C790` (`depowered` /
+    /// `repowered`), the control `0x140F2FB70` / `0x140F2FFF0` (`on`,
+    /// `off`, `deny`); the device definition offsets `+0x1F4` … `+0x258`
+    /// and the control's `+0x2D8` … `+0x2F8` read from the `halo4_mcc`
+    /// definitions, each tag reference's index at `+12`.
+    fn device_impulse(&mut self, index: usize, path: &str, at: TickTime, role: RoleId, batch: &mut SoundBatch) {
+        let object_impulse = device_object_impulse(self.plan.game);
+        let _ = self.impulse_from(index, path, None, at, role, 0.0, ImpulseSource { object_impulse, ..ImpulseSource::default() }, batch);
+    }
+
+    /// Choose and start one impulse on an owner with where it came from ([`ImpulseSource`]): the
+    /// effect run that made it, its occurrence, and whether it plays
+    /// detached in world space. The request it started (or posted), if any.
+    ///
+    /// The travel delay (classic.md §4) is skipped for a sound flagged
+    /// `instant sound propagation` (audit group 0 classic #25).
+    #[allow(clippy::too_many_arguments)]
+    fn impulse_from(&mut self, index: usize, path: &str, marker: Option<String>, at: TickTime, role: RoleId, gain_db: f32, source: ImpulseSource, batch: &mut SoundBatch) -> Option<RequestId> {
+        let ImpulseSource { effect, occurrence, detached, scale, object_impulse } = source;
+        let Some(sound) = self.sound_for(path) else {
+            // Once per owner, role and dependency (audit group 0
+            // effect-producers #13: a looping effect would re-record it every
+            // cycle); a reconcile with new definitions makes a new owner set.
+            self.record_owner_once(index, format!("missing:{role:?}:{}", path.to_ascii_lowercase()), Some(role), SilenceReason::MissingTag, format!("sound {path}"));
+            return None;
+        };
+        // Legacy mode refuses a remastered-only sound, except the one
+        // `0x4D1A50` names (`halo2_tag_test` `0x450F10`; the plan's
+        // `halo2_legacy_exempt`).
+        let exempt = self.plan.halo2_legacy_exempt.as_deref().is_some_and(|e| crate::tag_files::normalize_tag_path(e) == crate::tag_files::normalize_tag_path(&sound.path));
+        if self.plan.game == GameId::Halo2 && !self.settings.h2_remastered && sound.flags.remastered_only && !exempt {
+            self.record(Some(role), None, SilenceReason::Disabled, format!("{path}: remastered only (legacy audio selected)"));
+            return None;
+        }
+        if sound.pitch_ranges.is_empty() && sound.events != SoundEvents::default() {
+            if self.is_wwise() {
+                // The definition's retrigger cooldown (wwise-routing.md: the
+                // postprocess sets `use don't play time` above 0.02 s; a post
+                // is blocked while `now <= last + interval`, and a blocked
+                // attempt does not move `last`).
+                let key = sound.path.to_ascii_lowercase();
+                let now_s = self.ms(at) / 1000.0;
+                if !crate::sound::sound_definitions::event_cooldown_allows(&sound.events, self.event_last_post.get(&key).copied(), now_s) {
+                    self.record(Some(role), None, SilenceReason::GameLimit, format!("{path}: within its don't play time ({} s) of its last post", sound.events.dont_play_time_s));
+                    return None;
+                }
+                let posted = match object_impulse {
+                    Some(producer) => {
+                        let placement = self.object_impulse_placement(index, &sound, producer, role);
+                        self.post_impulse(index, &sound, marker, at, role, placement, batch)
+                    }
+                    None => self.post_sound(index, &sound, marker, at, role, false, None, batch),
+                };
+                if let Some(request) = posted {
+                    if sound.events.cooldown {
+                        self.event_last_post.insert(key, now_s);
+                    }
+                    if let Some(live) = self.live.get_mut(&request) {
+                        live.effect = effect;
+                        live.occurrence = occurrence;
+                        if detached {
+                            // World space: it stays where it fired.
+                            live.kind = RequestKind::Impulse { owner: None, marker: None };
+                        }
+                    }
+                }
+                return posted;
+            } else {
+                self.record(Some(role), None, SilenceReason::UnsupportedVersion, format!("{path}: a Wwise event (wwise-execution.md)"));
+            }
+            return None;
+        }
+        let game = self.plan.game;
+        let shares = SharedHistories::applies(game);
+        // The selector's skip inversion input (`SelectionRequest::
+        // invert_skip`, Reach `0x1402644C0`'s last argument, CE
+        // `0x54BC50(0x10)`) stays off: no researched producer sets it
+        // (classic.md names it an optional input; the audit tables list no
+        // caller), and neither does any for the distance inversion flags
+        // (spatial.md: the source flag `0x80` / mask `0x200` is read from
+        // the request, whose producers were not traced).
+        // Reach's promotion runs after the skip gate on the sound manager
+        // clock (ms), per definition (`0x1400CB8D0` → `0x1400CAA40`).
+        let promotion_ms = self.ms(at).round() as i64;
+        let piece = {
+            let world_stream = shares_world_random(game);
+            let owner = &mut self.owners[index];
+            let mut random = if world_stream { self.world_random } else { owner.random };
+            let history = owner.histories.entry(path.to_ascii_lowercase()).or_default();
+            let request = ImpulseRequest { sound: Arc::clone(&sound), at, pitch_cents: 0.0, scale, gain_db };
+            let promotion = (game == GameId::HaloReach && !sound.promotion_rules.is_empty()).then(|| (self.promotions.entry(sound.path.to_ascii_lowercase()).or_default(), promotion_ms));
+            // Halo 2: the played mask is the definition's, shared with every
+            // other emitter; the previous choice stays this owner's
+            // (h2-shared.md).
+            let piece = if shares {
+                self.shared.with_shared(&sound.path, history, |h| impulse_piece(&request, game, h, &mut random).map(|p| (p, -1)))
+            } else {
+                impulse_piece_promoted(&request, game, history, &mut random, promotion)
+            };
+            if world_stream {
+                self.world_random = random;
+            } else {
+                owner.random = random;
+            }
+            piece
+        };
+        let (piece, promotion_rule) = match piece {
+            Ok(p) => p,
+            Err(reason) => {
+                self.record(Some(role), None, reason, format!("sound {path}"));
+                return None;
+            }
+        };
+        if let Some(name) = marker.as_deref().filter(|m| !m.is_empty())
+            && !self.owners[index].markers.contains_key(&name.to_ascii_lowercase())
+        {
+            // An impulse's missing marker falls back to the object's point
+            // (producers.md #11: node zero / the local origin), recorded once.
+            // H2 / H3 / ODST place it at node zero; without the host's node
+            // zero the object's point stands in (an approximation, traced).
+            let place = match (self.owners[index].miss_frame.is_some(), matches!(self.plan.game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst)) {
+                (true, _) => "played at node zero",
+                (false, true) => "played at the object's point in place of node zero, which the host did not supply (an approximation)",
+                (false, false) => "played at the object's point",
+            };
+            self.record_owner_once(index, format!("marker:{}", name.to_ascii_lowercase()), Some(role), SilenceReason::MissingMarker, format!("{path}: marker `{name}` does not resolve; {place} (producers.md, family-lifetimes.md)"));
+        }
+        let kind = RequestKind::Impulse { owner: Some(index), marker: marker.clone() };
+        let position = self.request_position(&kind, marker.as_deref(), None);
+        let hint = VoiceHint { pitch_range: Some(usize::from(piece.choice.pitch_range)), detail: false, first_person: None, background_scale: None };
+        let (spatial, audible, _) = self.place_traced(&sound, position, &kind, marker.as_deref(), None, hint);
+        if !audible {
+            self.record(Some(role), None, SilenceReason::GameLimit, format!("{path}: beyond its maximum distance"));
+            return None;
+        }
+        // ODST: the impulse start refuses a sound its class gate fails
+        // (`atlas_tag_test` `0x140338020`, refusal 5 → `0x140337F00`;
+        // crate::sound::sound_loops_halo3::odst_class_admits). Spatialized
+        // unless the owner is the first-person view or the class is
+        // nonspatial (the source's spatialization mode none).
+        let spatialized = !(self.is_first_person(index) || self.plan.classes.class(sound.class).is_some_and(|c| c.nonspatial));
+        if !self.odst_class_admits(&sound, spatialized) {
+            let listener = self.environment.listener_acoustics.map_or_else(|| "none".to_owned(), |i| i.to_string());
+            self.record(Some(role), None, SilenceReason::GameLimit, format!("{path}: refused by its class's `suppress spatialization` / `bind to acoustics` (listener acoustics {listener}; atlas_tag_test 0x140338020 refusal 5, 0x140337F00)"));
+            return None;
+        }
+        // A detached part is placed once, where its location is now, and
+        // stays there (h2amp-emp.md #3: the world-space path); it keeps its
+        // owner for admission's per-object counts.
+        let kind = if detached { RequestKind::Impulse { owner: None, marker: None } } else { kind };
+        // Readiness first: a recording the session reported pending is not
+        // a candidate yet; the start waits (no channel, no eviction) and
+        // asks admission when it is ready (`HeldStart`).
+        let request = self.requests.allocate();
+        self.note_promotion(request, promotion_rule);
+        let ready = !self.media_pending.contains(&piece.media);
+        // The title's admission decides at the request's time, before its
+        // travel delay (limits first, then a channel; sound_admission).
+        // ODST keeps a one-shot that found no channel eligible: it is held
+        // and asks again each update (voice-onset.md "Exhaustion differs").
+        let mut channel_wait = false;
+        if ready {
+            match self.admit_checked(request, role, &sound, Some(index), &spatial, false, self.ms(at), true, batch) {
+                Ok(()) => {}
+                Err(StopReason::NoChannel) if sound_admission::exhaustion_keeps_eligible(game) => channel_wait = true,
+                Err(_) => return None,
+            }
+        }
+        // Impulses travel to the listener (classic.md §4), unless the sound
+        // propagates instantly (`instant sound propagation`: Ares
+        // `_sound_definition_infinite_speed_of_sound`; audit group 0
+        // classic #25).
+        let travel_ms = if sound.flags.instant_propagation { 0.0 } else { impulse_travel_ms(game, spatial.distance) };
+        let travel_ticks = travel_ms / 1000.0 * self.tick_rate;
+        let at = {
+            let t = at.as_ticks() + f64::from(travel_ticks.max(0.0));
+            TickTime::new(crate::game::world_clock::Tick(t.floor() as u64), t.fract() as f32)
+        };
+        let class_row = self.plan.classes.class(sound.class);
+        let priority = promoted_priority(game, &self.class_rules(&sound), spatial.distance);
+        let max_lateness_ms = self.one_shot_lateness_ms(class_row);
+        let voice = VoiceParams { bus: Bus::Scene, class: sound.class, priority, spatial, max_lateness_ms, persistent: false, fade_curve: FadeCurve::classic(sound.game), sync_group: None };
+        let mut live = LiveRequest::new(kind, role, sound, None, position, false);
+        live.effect = effect;
+        live.occurrence = occurrence;
+        live.pitch_range = hint.pitch_range;
+        // The request's source gain (`sound +32`, `0x42FBA0`), not the piece's.
+        live.source_gain_db = gain_db;
+        // Halo CE's delayed bit: its travel passed the 250 ms gate
+        // ([`impulse_travel_ms`], `0x883D20`).
+        live.ce_travel_delayed = game == GameId::HaloCe && travel_ms > 0.0;
+        if !ready || channel_wait {
+            if !ready {
+                batch.push(SoundOp::Prefetch { media: piece.media });
+            }
+            self.held.push(HeldStart { request, role, owner: Some(index), at, voice, piece, live, channel_wait });
+            return Some(request);
+        }
+        self.live.insert(request, live);
+        batch.push(SoundOp::Start { request, role, at, voice, generation: QueueGeneration(0), pieces: vec![piece] });
+        Some(request)
+    }
+
+    /// A recording became ready (`PlaybackFeedback::MediaReady`): the
+    /// requests waiting on it are candidates again, in request order.
+    /// A held one-shot asks admission now, at the moment it is ready
+    /// (reach-channels.md: water "first reached selection when supplied
+    /// ready at 5,300"; once ready it may evict a lower-priority voice), and
+    /// starts or is refused. A live one-shot that gave its channel back on
+    /// `Pending` asks again; refused, it is cancelled (it may already have
+    /// begun in the session in the same mix span: a one-update overlap the
+    /// session's own readiness cannot see). A waiting loop asks at the next
+    /// update's admission pass ([`Self::readmit`]).
+    fn media_ready(&mut self, media: MediaId, batch: &mut SoundBatch) {
+        self.media_pending.remove(&media);
+        let now_ms = self.ms(self.now);
+        let mut waiting: Vec<RequestId> = self.live.iter().filter(|(_, r)| r.awaiting == Some(media)).map(|(id, _)| *id).collect();
+        waiting.sort();
+        for id in waiting {
+            let Some(r) = self.live.get_mut(&id) else { continue };
+            r.awaiting = None;
+            if r.persistent {
+                continue;
+            }
+            let (role, sound, kind, offset, fixed) = (r.role, Arc::clone(&r.sound), r.kind.clone(), r.offset, r.position);
+            let (owner, marker) = match &kind {
+                RequestKind::Impulse { owner, marker } => (*owner, marker.clone()),
+                _ => (None, None),
+            };
+            let position = if matches!(kind, RequestKind::Impulse { owner: None, .. }) { fixed } else { self.request_position(&kind, marker.as_deref(), offset) };
+            let (spatial, _) = self.place(&sound, position, &kind, marker.as_deref(), None);
+            if self.admit(id, role, &sound, owner, &spatial, false, now_ms, true, batch) {
+                if let Some(r) = self.live.get_mut(&id) {
+                    r.channel = true;
+                }
+            } else {
+                batch.push(SoundOp::Cancel { request: id, fade_ms: 0.0 });
+                self.live.remove(&id);
+                self.wwise_posts.remove(&id);
+                self.external_sources.remove(&id);
+            }
+        }
+        let (ready, still): (Vec<HeldStart>, Vec<HeldStart>) = std::mem::take(&mut self.held).into_iter().partition(|h| h.piece.media == media);
+        self.held = still;
+        for mut h in ready {
+            let kind = h.live.kind.clone();
+            let marker = match &kind {
+                RequestKind::Impulse { marker, .. } => marker.clone(),
+                _ => None,
+            };
+            let position = if matches!(kind, RequestKind::Impulse { owner: None, .. }) { h.live.position } else { self.request_position(&kind, marker.as_deref(), None) };
+            let sound = Arc::clone(&h.live.sound);
+            let (spatial, _) = self.place(&sound, position, &kind, marker.as_deref(), None);
+            match self.admit_checked(h.request, h.role, &sound, h.owner, &spatial, false, now_ms, !h.channel_wait, batch) {
+                Ok(()) => {}
+                Err(StopReason::NoChannel) if sound_admission::exhaustion_keeps_eligible(self.plan.game) => {
+                    h.channel_wait = true;
+                    self.held.push(h);
+                    continue;
+                }
+                Err(_) => continue,
+            }
+            h.voice.spatial = spatial;
+            // An ODST channel wait starts now, from its beginning
+            // ([`Self::retry_channel_waits`]).
+            let at = if h.channel_wait && h.at < self.now { self.now } else { h.at };
+            self.live.insert(h.request, h.live);
+            batch.push(SoundOp::Start { request: h.request, role: h.role, at, voice: h.voice, generation: QueueGeneration(0), pieces: vec![h.piece] });
+        }
+    }
+
+    /// Drop held one-shots that waited past their class's cache-miss
+    /// window ([`Self::one_shot_lateness_ms`]: a discard class survives
+    /// 250 ms and stops at 251, reason 18 in Reach; readiness after that
+    /// does not recreate it, reach-channels.md "Misses"); a postpone class
+    /// keeps waiting. An ODST channel wait has no bound
+    /// ([`sound_admission::CHANNEL_WAIT_BUDGET_MS`]: the sound keeps its
+    /// logical channel and `prioritize_sounds` starts no timer for it).
+    fn expire_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let now_ms = self.ms(self.now);
+        let mut expired = Vec::new();
+        let tick_rate = self.tick_rate;
+        self.held.retain(|h| {
+            let due_ms = h.at.as_ticks() * 1000.0 / f64::from(tick_rate.max(1.0));
+            let late = now_ms - due_ms;
+            // ODST's channel wait is unbounded, whatever the class's
+            // cache-miss mode (`atlas_tag_test` `0x1403341F0` keeps the
+            // sound on its logical channel; `0x140334E70` times only a
+            // permutation that is not ready; sound_admission).
+            let budget = if h.channel_wait { sound_admission::CHANNEL_WAIT_BUDGET_MS } else { h.voice.max_lateness_ms };
+            let keep = late.partial_cmp(&f64::from(budget)) != Some(std::cmp::Ordering::Greater);
+            if !keep {
+                expired.push((h.role, h.request, h.live.sound.path.clone(), late, h.channel_wait));
+            }
+            keep
+        });
+        for (role, request, path, late, channel_wait) in expired {
+            let detail = if channel_wait {
+                format!("{path}: no channel freed within {late:.0} ms of its time; dropped")
+            } else {
+                format!("{path}: its recording was still pending {late:.0} ms after it was due; dropped by its class's cache-miss mode")
+            };
+            self.record(Some(role), Some(request), SilenceReason::Expired, detail);
+        }
+    }
+
+    /// ODST: the held one-shots that found no channel ask admission again,
+    /// in request order, at this update's placement
+    /// ([`sound_admission::exhaustion_keeps_eligible`]): admitted, they
+    /// start; refused for another rule now, they are dropped.
+    fn retry_channel_waits(&mut self, batch: &mut SoundBatch) {
+        if !self.held.iter().any(|h| h.channel_wait) {
+            return;
+        }
+        let now_ms = self.ms(self.now);
+        let (waiting, other): (Vec<HeldStart>, Vec<HeldStart>) = std::mem::take(&mut self.held).into_iter().partition(|h| h.channel_wait);
+        self.held = other;
+        for mut h in waiting {
+            let kind = h.live.kind.clone();
+            let marker = match &kind {
+                RequestKind::Impulse { marker, .. } => marker.clone(),
+                _ => None,
+            };
+            let position = if matches!(kind, RequestKind::Impulse { owner: None, .. }) { h.live.position } else { self.request_position(&kind, marker.as_deref(), None) };
+            let sound = Arc::clone(&h.live.sound);
+            let (spatial, _) = self.place(&sound, position, &kind, marker.as_deref(), None);
+            match self.admit_checked(h.request, h.role, &sound, h.owner, &spatial, false, now_ms, false, batch) {
+                Ok(()) => {
+                    h.voice.spatial = spatial;
+                    // It starts now, from its beginning: ODST's channel update
+                    // skips a channel with no source, so the waiting sound did
+                    // not advance (`0x14033B750` → `0x1403338A0`). Its time
+                    // moves to now, so the session's lateness does not drop
+                    // it; a wait that ended before its travel delay keeps it.
+                    let at = if h.at < self.now { self.now } else { h.at };
+                    self.live.insert(h.request, h.live);
+                    batch.push(SoundOp::Start { request: h.request, role: h.role, at, voice: h.voice, generation: QueueGeneration(0), pieces: vec![h.piece] });
+                }
+                Err(StopReason::NoChannel) => self.held.push(h),
+                Err(reason) => {
+                    let rule = stop_rule(self.plan.game, reason);
+                    self.record(Some(h.role), Some(h.request), SilenceReason::GameLimit, format!("{}: refused by {rule} while waiting for a channel; not played", sound.path));
+                }
+            }
+        }
+    }
+
+    /// Which run of its role an impulse request is, if it was one, for the
+    /// inspector and the trace ([`OccurrenceId`]: an animation cue's clip
+    /// generation and lap, an effect event part's run and cycle).
+    pub fn occurrence(&self, request: RequestId) -> Option<OccurrenceId> {
+        self.live.get(&request).and_then(|r| r.occurrence)
+    }
+
+    /// Step 4: the listener's environment (spec §8.1;
+    /// `sound_environment_state`). The selection becomes ambience targets
+    /// and room targets; an unresolved lookup keeps the last targets (and so
+    /// does Halo 2 outside every cluster: `0x4537a0` skips the manager and
+    /// a valid return reuses the records, h2-groups.md; Halo 2's reverb
+    /// slots also stop moving then, since `0x4537a0` skips their advance
+    /// `0x430e40` too), while outside every
+    /// active BSP selects nothing, so the backgrounds and rooms fade out and
+    /// a later entry starts a new background handle (reach-ambience-reentry.md,
+    /// reach-reverb-device.md: 8 × 125 ms over one second; readiness reports:
+    /// never inherit the last room). The ambience controller's events become
+    /// classic loops or Wwise posts on the environment owner and gain ramps;
+    /// the slots are published as `SetRooms` (classic, when they change) or
+    /// `SetAuxSends` (Halo 4, H2AMP: every update, the emitter refresh;
+    /// h2amp-relic-emitter-refresh.md).
+    fn update_environment(&mut self, input: &SoundStep<'_>, batch: &mut SoundBatch) {
+        use crate::sound::sound_environment_state::{AmbienceEvent, ambience_targets_with_propagation, gain_to_db, room_targets_heard, with_underwater_room};
+
+        let Some(plan) = self.plan.environment.clone() else {
+            // A standalone object is dry unless an environment was chosen.
+            return;
+        };
+        let game = self.plan.game;
+        let dt = {
+            let seconds = input.step.seconds() as f32;
+            if seconds.is_finite() && seconds > 0.0 { seconds } else { 0.0 }
+        };
+        let selection = plan.select(input.listener_cluster, input.listener.position);
+        // The underwater propagation while the listener is underwater (one
+        // view: the preview's; Ares `sound_try_to_get_global_propagation`).
+        let propagation = if self.underwater { self.plan.sound_globals.underwater.clone() } else { None };
+        let underwater_room = if self.underwater { plan.underwater.as_ref() } else { None };
+        if !(selection.unresolved || (selection.outside && game == GameId::Halo2)) {
+            // Halo 2's weather-scaled rows read the host's last published
+            // intensity (weather-order.md: before this frame's weather step);
+            // an underwater listener's ducking and bed (Halo 3, ODST, Reach).
+            let (targets, inside) = ambience_targets_with_propagation(game, &plan, &selection, input.weather, propagation.as_ref());
+            self.environment.ambience_targets = targets;
+            self.environment.inside = inside;
+        }
+        if !(selection.unresolved || (selection.outside && game == GameId::Halo2)) {
+            // The listener's palette history (entry and exit one-shots).
+            let row = selection.background.clone();
+            self.palette_cues(row, batch);
+        }
+        // Halo 2 with no listener cluster: `0x4537A0` runs neither the
+        // room query (`0x44E670`) nor the slot advance (`0x430E40`), so the
+        // slots and their records hold as they were.
+        let halo2_held = game == GameId::Halo2 && (selection.unresolved || selection.outside);
+        if !(selection.unresolved || halo2_held) {
+            // Reach's targets carry their slots' measured images
+            // (`reach_reverb_images`), heard from this step's listener.
+            // An underwater listener hears the propagation's room first.
+            self.environment.room_targets = with_underwater_room(game, underwater_room, room_targets_heard(game, &plan, &selection, &self.listener));
+        }
+        if game == GameId::HaloReach {
+            // The forced filter blend and its slew (reach-reverb-device.md
+            // #5: `space` 593.75 Hz / −1.125 dB, slews in octaves and dB):
+            // from the globals' `sound_mix` defaults, forced by the primary
+            // environment, blended by the secondary; an underwater
+            // listener's propagation environment decides alone. The
+            // preview has one view (one propagation window).
+            let targets = crate::sound::sound_environment_state::reach_filter_targets(&plan, &selection, underwater_room, 1);
+            let slew = self.environment.filters.get_or_insert_with(|| crate::sound::sound_environment_state::FilterSlew::new(plan.mix_filters.unwrap_or_default()));
+            slew.update(&targets, dt);
+            // The slewed pairs reach the device's obstruction and occlusion
+            // buses (reach-reverb-device.md: "The slewed pairs reach the
+            // native six-channel obstruction and mono occlusion parameter
+            // calls"); sent on the first update and on every change.
+            let pairs = slew.pairs;
+            if self.published_filters != Some(pairs) {
+                self.published_filters = Some(pairs);
+                batch.push(SoundOp::SetTransmissionFilters { filters: pairs });
+            }
+        }
+
+        // Ambience.
+        let mut events = Vec::new();
+        {
+            let env = &mut self.environment;
+            env.ambience.update(&env.ambience_targets, env.inside.as_deref(), dt, &mut events);
+        }
+        for event in events {
+            match event {
+                AmbienceEvent::Start { id, looping, inside, .. } => start_background(self, id, &looping, inside, batch),
+                // Halo CE never scales its background: a change stops the
+                // old loop and starts the new one (`0x5394D0`,
+                // environment-producers.md B30 handles 1, 1, 2, 2, 3).
+                AmbienceEvent::Gain { .. } if game == GameId::HaloCe => {}
+                AmbienceEvent::Gain { id, gain, ramp_ms } => {
+                    let requests: Vec<RequestId> = match self.environment.backgrounds.iter().find(|(h, _)| *h == id).map(|(_, v)| v) {
+                        Some(BackgroundVoice::Classic(controller)) => controller.live_requests().into_iter().map(|(r, _, _)| r).collect(),
+                        Some(BackgroundVoice::Wwise { playing: Some(r), .. }) => vec![*r],
+                        _ => Vec::new(),
+                    };
+                    let gain_db = gain_to_db(gain);
+                    for request in requests {
+                        self.route(SoundOp::SetGain { request, gain_db, ramp_ms, curve: None }, batch);
+                    }
+                }
+                AmbienceEvent::Stop { id, inside } => stop_background(self, id, inside || game == GameId::HaloCe, batch),
+            }
+        }
+
+        // Rooms.
+        {
+            let env = &mut self.environment;
+            if !halo2_held {
+                env.rooms.update(game, &env.room_targets, dt);
+            }
+        }
+        let published = self.environment.rooms.publish(game, &self.listener, dt * 1000.0);
+        let rooms_changed = published.is_some();
+        if let Some(op) = published {
+            batch.push(op);
+        }
+        self.publish_player_sends(rooms_changed, batch);
+        let env = &self.environment;
+        let room = (env.rooms.active() || !env.room_targets.is_empty())
+            .then(|| env.room_targets.first().map(|t| t.preset.key()).or_else(|| env.rooms.slots.iter().find_map(|s| s.preset.as_ref().map(|p| p.key()))).unwrap_or_default());
+        if !paths_equal(room.as_deref(), self.environment.room.as_deref()) {
+            self.environment.room = room;
+        }
+        // ODST: `+492` (the listener update's new environment, `0x14033AEF0`)
+        // copied to `+556` every sound update (`0x14033AF90`); kept while
+        // the listener is unresolved, as the selection is.
+        if !selection.unresolved {
+            let nearest = selection.reverbs.first().or_else(|| selection.ambiences.first()).map(|p| p.palette);
+            self.environment.listener_acoustics = crate::sound::sound_loops_halo3::odst_listener_acoustics(nearest, |palette| plan.acoustics_types.get(usize::from(palette)).copied().flatten());
+        }
+        self.environment.selection = selection;
+    }
+
+    /// The underwater propagation's medium change one-shots (Ares
+    /// `game_sound.cpp:4667-4686`): when the listener's medium differs from
+    /// the one last announced, the propagation left plays its `exit sound`
+    /// and the one entered its `entry sound` (each an unspatialized
+    /// impulse; only the underwater side has a propagation, so entering
+    /// water plays the entry, leaving it the exit), and the medium is
+    /// remembered. A missing sound is recorded once and the history still
+    /// advances (environment-producers.md #10). Halo 3, ODST and Reach only.
+    fn propagation_cues(&mut self, batch: &mut SoundBatch) {
+        if self.underwater == self.tracked_underwater {
+            return;
+        }
+        self.tracked_underwater = self.underwater;
+        if !crate::sound::sound_classes::underwater_propagation_applies(self.plan.game) {
+            return;
+        }
+        let Some(propagation) = self.plan.sound_globals.underwater.clone() else { return };
+        let (sound, entry) = if self.underwater { (propagation.entry_sound, true) } else { (propagation.exit_sound, false) };
+        if let Some(sound) = sound.filter(|s| !s.trim().is_empty()) {
+            self.environment_cue(&sound, PROPAGATION_CUE_ROW, entry, batch);
+        }
+    }
+
+    /// The listener's palette history (environment-producers.md "Listener
+    /// history", acoustics.md #18): a change of background palette row
+    /// plays the new row's `entry sound` first, then the old row's `exit
+    /// sound`; a repeated row plays nothing. The history is the palette row,
+    /// not the loop it plays (H4 `m90_audio` rows 11 and 25 share a loop and
+    /// still cue). Reach cues only between two rows (`condemned` 0/2:
+    /// nothing entering from or leaving to none); Halo 4 and H2AMP also on
+    /// entering from none and leaving to none (`m90_audio`,
+    /// `ca_ascension_audio`).
+    fn palette_cues(&mut self, now: Option<(u16, crate::sound::sound_environment_definitions::BackgroundSound)>, batch: &mut SoundBatch) {
+        if self.environment.palette.as_ref().map(|(row, _)| *row) == now.as_ref().map(|(row, _)| *row) {
+            return;
+        }
+        let entering = now.as_ref().map(|(row, b)| (*row, b.entry.clone()));
+        let before = std::mem::replace(&mut self.environment.palette, now);
+        if self.plan.game == GameId::HaloReach && (before.is_none() || entering.is_none()) {
+            return;
+        }
+        if let Some((row, Some(entry))) = entering {
+            self.environment_cue(&entry, row, true, batch);
+        }
+        if let Some((row, b)) = &before
+            && let Some(exit) = b.exit.clone()
+        {
+            self.environment_cue(&exit, *row, false, batch);
+        }
+    }
+
+    /// Play an environment one-shot (a palette row's entry or exit sound)
+    /// at the listener, unpanned, on the ambience bus: a classic impulse
+    /// (Reach) or a Wwise post on the environment's emitter (Halo 4,
+    /// H2AMP). A missing tag or event is recorded once per sound; the
+    /// history keeps advancing either way (environment-producers.md #10).
+    fn environment_cue(&mut self, path: &str, row: u16, entry: bool, batch: &mut SoundBatch) {
+        let role = self.role(self.environment_owner, ProducerKind::Environment, u32::from(row), u32::from(!entry));
+        let what = if entry { "entry sound" } else { "exit sound" };
+        let key = path.to_ascii_lowercase();
+        let Some(sound) = self.sound_for(path) else {
+            if self.environment.noted.insert(format!("missing:{key}")) {
+                self.record(Some(role), None, SilenceReason::MissingTag, format!("palette row {row} {what}: sound {path}"));
+            }
+            return;
+        };
+        if self.is_wwise() {
+            let (event, _) = self.wwise_events(&sound, false);
+            match event {
+                Some(event) => {
+                    post_background(self, &sound, event, role, false, batch);
+                }
+                None => {
+                    if self.environment.noted.insert(format!("event:{key}")) {
+                        self.record(Some(role), None, SilenceReason::UnknownEvent, format!("palette row {row} {what} {path}: names no Wwise event"));
+                    }
+                }
+            }
+            return;
+        }
+        let game = self.plan.game;
+        let at = self.now;
+        // Reach: an environment one-shot is an impulse start like any other
+        // (`0x1400CB8D0`), so it selects its promotion rule from the
+        // definition's state after the skip gate (`0x1400CAA40`, research
+        // w9 g4:151), on the same clock as the scene's impulses.
+        let promotion_ms = self.ms(at).round() as i64;
+        let piece = {
+            let seed = [u64::from(self.id.slot), u64::from(self.id.generation), 0xe7c0];
+            let mut random = self.environment.random.unwrap_or_else(|| SoundRandom::seeded(&seed));
+            let history = self.environment.histories.entry(key).or_default();
+            let request = ImpulseRequest { sound: Arc::clone(&sound), at, pitch_cents: 0.0, scale: None, gain_db: 0.0 };
+            let promotion = (game == GameId::HaloReach && !sound.promotion_rules.is_empty()).then(|| (self.promotions.entry(sound.path.to_ascii_lowercase()).or_default(), promotion_ms));
+            let piece = impulse_piece_promoted(&request, game, history, &mut random, promotion);
+            self.environment.random = Some(random);
+            piece
+        };
+        let (piece, promotion_rule) = match piece {
+            Ok(piece) => piece,
+            Err(reason) => {
+                self.record(Some(role), None, reason, format!("palette row {row} {what}: sound {path}"));
+                return;
+            }
+        };
+        let kind = RequestKind::Background;
+        let position = self.listener.position;
+        let (spatial, _) = self.place(&sound, position, &kind, None, None);
+        let request = self.requests.allocate();
+        self.note_promotion(request, promotion_rule);
+        if !self.admit(request, role, &sound, None, &spatial, false, self.ms(at), true, batch) {
+            return;
+        }
+        let class_row = self.plan.classes.class(sound.class).cloned();
+        let priority = promoted_priority(game, &self.class_rules(&sound), spatial.distance);
+        let max_lateness_ms = self.one_shot_lateness_ms(class_row.as_ref());
+        let voice = VoiceParams { bus: Bus::Ambience, class: sound.class, priority, spatial, max_lateness_ms, persistent: false, fade_curve: FadeCurve::classic(sound.game), sync_group: None };
+        self.live.insert(request, LiveRequest::new(kind, role, sound, None, position, false));
+        batch.push(SoundOp::Start { request, role, at, voice, generation: QueueGeneration(0), pieces: vec![piece] });
+    }
+
+    /// Halo 4 / H2AMP: the speaker-matrix callback's world inputs (research
+    /// wave 9, g0:44 / g0:78 (b)).
+    ///
+    /// - **Player wet** is not a send level: the aux prep (`0x14034D1D0` /
+    ///   `0x14034A380`) sets one runtime-global send list, registered on
+    ///   each emitter with a live post at its refresh (a dormant emitter
+    ///   keeps its last rows: h2amp-relic-emitter-refresh.md;
+    ///   `SetGameObjectAuxSendValues` per emitter in `0x14034A050` /
+    ///   `0x1403471F0`; the world publishes it as `SetAuxSends { owner:
+    ///   None }`) and stores `g_player_wet_scalar` (the largest `player wet
+    ///   mix value` of the slots' environments, else 1). The callback (H4
+    ///   `0x14034C500`, H2AMP `0x1403496A0`) multiplies a player emitter's
+    ///   game-aux output by it, together with `1 − max(obstruction,
+    ///   occlusion)`; the runtime applies both. So no emitter gets its own
+    ///   rows here any more; the scalar goes out as
+    ///   [`SoundOp::SetPlayerWetScalar`] when it changes.
+    /// - **Radio combo**: an emitter that posts a sound flagged `radio combo
+    ///   voice` gets flag `0x100` (`0x1400D0EC0` → `0x14034BEC0`), published
+    ///   once as [`SoundOp::SetRadioCombo`]. No clear of the flag was found,
+    ///   so it stays set for the emitter's life.
+    fn publish_player_sends(&mut self, _rooms_changed: bool, batch: &mut SoundBatch) {
+        if !self.is_wwise() {
+            return;
+        }
+        let scalar = self.environment.rooms.player_wet_scalar();
+        if self.environment.player_wet_scalar != Some(scalar) {
+            batch.push(SoundOp::SetPlayerWetScalar { scalar });
+            self.environment.player_wet_scalar = Some(scalar);
+        }
+        // The emitter each post went to (a looping attachment's own, or
+        // its owner's: `sound_wwise_emitters`).
+        let mut marked: Vec<OwnerId> = self.live.iter().filter(|(_, r)| r.sound.flags.radio_combo_voice).map(|(id, r)| self.wwise_emitters.posted_on(*id).unwrap_or(r.role.owner)).filter(|o| !self.environment.radio_combo.contains(o)).collect();
+        marked.sort();
+        marked.dedup();
+        for owner in marked {
+            batch.push(SoundOp::SetRadioCombo { owner, on: true });
+            self.environment.radio_combo.insert(owner);
+        }
+        let present: HashSet<OwnerId> = self.owners.iter().filter(|o| o.present).map(|o| o.id).chain(Some(self.environment_owner)).chain(self.wwise_emitters.emitters()).collect();
+        self.environment.radio_combo.retain(|o| present.contains(o));
+    }
+
+    /// A deleted owner: its source is lost.
+    ///
+    /// - Its loops stop at once ([`SOURCE_LOSS_STOP`], each title's rule;
+    ///   Reach retires the loop before its voices, reach-expiry.md
+    ///   "Retire").
+    /// - One-shots scheduled but not started never start (child-lifetime.md
+    ///   #2: H2AMP returns false with flag `0x2`; family-lifetimes.md #5).
+    /// - Classic one-shots already playing go by their class: one whose
+    ///   class stops with its object
+    ///   ([`Self::one_shot_stops_with_its_object`]) stops at once (its
+    ///   tracker fails, as a loop's does: [`SOURCE_LOSS_STOP`]); any other plays
+    ///   to its end where the owner last was (h2amp-passenger-release.md #3:
+    ///   the detached sound completes naturally).
+    /// - Halo 4 / H2AMP follow the game's release (owner's decision
+    ///   2026-12-16: "follow the game"): each Wwise loop's record is
+    ///   deleted (the release handler's per-loop stops: h2amp-completion.md
+    ///   "Delete", messages 27 and 38 for the loop and object handles; H4
+    ///   `0x140206400`): a record on its own game object cuts everything
+    ///   there (`StopAll`, no transition), one on its owner's stops its
+    ///   start's playing id over [`WWISE_STOP_PLAYING_ID_MS`]; a loop's
+    ///   `out` post already under way and every one-shot post drain where
+    ///   the owner last was (h2amp-completion.md: deleting the owner "did not
+    ///   stop the ordinary attached one-shot"; h2amp-passenger-release.md:
+    ///   the detached emitter completes naturally), and the emitter is
+    ///   unregistered only after its last post ended and its idle grace ran
+    ///   out ([`Self::drain_emitters`]; h2amp-rooms.md #6, h2amp-stop.md
+    ///   "Implications": a stop is not a deregistration). No `out` event is
+    ///   posted for a removed owner's attachment loops (their records are
+    ///   deleted, H4 case `0x1B`); its effect loops play on detached where
+    ///   the owner last was until the host reports their run's end, then
+    ///   take the effect's stop intent (message 32): their `out` posts and
+    ///   drains on the loop's own game object (`sound_wwise_emitters`
+    ///   module doc, "An effect outliving its owner").
+    fn remove_owner(&mut self, index: usize, batch: &mut SoundBatch) {
+        let Some(owner) = self.owners.get(index) else { return };
+        let id = owner.id;
+        let how = SOURCE_LOSS_STOP;
+        // Halo 3 / ODST / Reach (`OwnerRemoval::LastUpdate`): deleting the
+        // object does not stop its attached effects' loops. The object's
+        // attachment teardown hands each effect to
+        // `effect_handle_deleted_object` (Ares `0x1802FDAF0`, ODST
+        // `0x140490290`, Reach `0x14036B010`), which only marks it object
+        // deleted (`0x40`) and freezes its locations in world space; the
+        // effect's next update (Ares `effect_update_time` `0x180309870`,
+        // ODST `0x140494160`, Reach `0x14036F080`) runs its events once more
+        // and then deletes it (Ares `effect_delete_internal` `0x180307650`,
+        // ODST `0x14048ECE0`, Reach `0x1403698E0` → `0x14036EFF0`), whose
+        // looping-sound stop only sets the loop's unattached stop bit (Ares
+        // `effect_looping_sound_stop` `0x18030E5F0`, ODST `0x1404B1C70`:
+        // `+4 |= 0x2`): the loop goes inactive and takes its ordinary stop
+        // (its `out`), the same stop as `effect_stop`'s. So a loop of a run
+        // this owner ran plays on, unrefreshed, where the owner last was
+        // until the clock reports that run's `EffectEnded` (the LastUpdate
+        // step, `EffectClock::remove_owner`), which stops it normally
+        // ([`Self::handle_event`]); no removal fade. A loop of no run (an
+        // attachment's) or one already stopping takes the removal stop.
+        let last_update = crate::effects::effect_step_events::OwnerRemoval::of(self.plan.game) == crate::effects::effect_step_events::OwnerRemoval::LastUpdate;
+        let mut kept_runs: Vec<u32> = Vec::new();
+        for slot in 0..owner.loops.len() {
+            if last_update
+                && let Some(Some(l)) = self.owners.get(index).and_then(|o| o.loops.get(slot))
+                && l.producer == ProducerKind::Effect
+                && !l.stopping
+                && let Some(e) = l.effect
+                && self.owners[index].effect_runs.contains(&e.instance)
+            {
+                kept_runs.push(e.instance);
+                continue;
+            }
+            // Halo 2: deleting the object deletes its looping-sound
+            // records, not their loops. `halo2_tag_test` (each read whole):
+            // the object deletion `0x86E130` (reached from the deferred
+            // delete `0x87B6F0` for objects marked `0x10`) runs the
+            // attachment teardown `0x86E010` (`objects.cpp:8790`), which
+            // hands each attachment of type 1 to `0x44F9A0(attachment,
+            // record, 1)`: it unlinks the record from its remastered peer
+            // (record `+16` / `+20`), deletes the peer the same way (the
+            // recursion), and deletes the record datum (`0x4A23D0` on the
+            // record pool); it calls nothing of the sound manager. With no
+            // record left to refresh it, the loop's refresh stamp goes
+            // stale and `0x4F2830` deletes it, as a loop the walk stopped
+            // refreshing, and the sound update then finds its tracker
+            // failing (`0x4F0C10` → `0x42D490`): its track sounds stop at
+            // once (reason 3) and its track impulses play on untracked
+            // ([`Self::h2_detach_track_impulses`]). A `combine all 3d
+            // playback` loop keyed by its definition is refreshed by every
+            // other record of it, so it is not deleted while one lives
+            // ([`Self::drive_member`]). The track sounds are cut, as in the
+            // game ([`SOURCE_LOSS_STOP`]).
+            //
+            // So a shared loop this owner hosts is not stopped while
+            // another record of it still refreshes it: the loop, running
+            // or still playing its stop, passes to that record's slot as
+            // it is ([`Self::h2_hand_over_shared_loop`]).
+            if self.h2_hand_over_shared_loop(index, slot, batch) {
+                continue;
+            }
+            self.h2_detach_track_impulses(index, slot);
+            self.drive_loop(index, slot, LoopDrive::Stop(how), batch);
+        }
+        if let Some(owner) = self.owners.get_mut(index) {
+            owner.detached_effects.extend(kept_runs);
+        }
+        let wwise = self.is_wwise();
+        if wwise {
+            for slot in 0..self.owners.get(index).map_or(0, |o| o.wwise_loops.len()) {
+                // An effect loop is not deleted with its owner: the object's
+                // teardown (H4 `0x140E411F0`) detaches the effect
+                // (`0x140370D10`; deleted only with runtime flag
+                // `0x40000000`, which no creation path of an attached effect
+                // sets: `sound_wwise_emitters` module doc), so its loop
+                // plays on where the owner last was until the run ends
+                // (the host's clock: one more update, then the effect's
+                // `death_delay`, `EffectClock::remove_owner`); then the
+                // effect's destroy walks its loop slots (`0x14036F930` →
+                // `0x140375BE0`) sending message 32 (`0x140205FD0`): stop
+                // intent, its `out` posted on its own game object
+                // ([`Self::handle_event`], `EffectEnded` for a removed
+                // owner). A loop of no run, or one already stopping, has
+                // nothing to keep. An attachment's loop record is deleted
+                // (case `0x1B`) below.
+                let effect = self.owners.get(index).and_then(|o| o.wwise_loops.get(slot)).and_then(Option::as_ref).filter(|l| l.producer == ProducerKind::Effect && !l.stopping).map(|l| l.effect.map(|e| e.instance));
+                match effect {
+                    Some(Some(instance)) => {
+                        if let Some(owner) = self.owners.get_mut(index) {
+                            owner.detached_effects.insert(instance);
+                        }
+                    }
+                    Some(None) => self.stop_wwise_loop(index, slot, false, batch),
+                    None => self.stop_wwise_loop(index, slot, true, batch),
+                }
+            }
+        }
+        // Deleting the object deletes its attachment loops' records (H4
+        // handler case `0x1B` → `0x140206400`): `sound_wwise_emitters`.
+        let cut = if wwise { self.delete_attachment_loop_records(index, batch) } else { HashSet::new() };
+        self.cancel_unstarted(|r| matches!(r.kind, RequestKind::Impulse { owner: Some(o), .. } if o == index), batch);
+        // As the games do (family-lifetimes.md; owner's decision 2026-12-16,
+        // replacing spec §3.2 rule 2's blanket teardown): a playing one-shot
+        // finishes detached, unless a classic title's class says `stop when
+        // object dies` (Halo 4 / H2AMP: the measured ordinary attached
+        // one-shot drained; no class rule was traced on their path).
+        let mut playing: Vec<RequestId> = self.live.iter().filter(|(_, r)| matches!(r.kind, RequestKind::Impulse { owner: Some(o), .. } if o == index)).map(|(id, _)| *id).collect();
+        playing.sort();
+        for request in playing {
+            let Some(r) = self.live.get(&request) else { continue };
+            if cut.contains(&request) {
+                // Cut with its loop's own game object above.
+                continue;
+            }
+            if wwise {
+                // A loop's start post was stopped above; any other
+                // persistent post would never end on its own.
+                let loop_start = self.wwise_posts.get(&request).is_some_and(|p| p.persistent && p.wwise_loop.is_some());
+                if loop_start {
+                    continue;
+                }
+                if r.persistent {
+                    let fade_ms = self.wwise_record_stop_ms(request);
+                    batch.push(SoundOp::Cancel { request, fade_ms });
+                    continue;
+                }
+            } else if !r.ce_travel_delayed && self.one_shot_stops_with_its_object(r.sound.class) {
+                batch.push(SoundOp::Cancel { request, fade_ms: 0.0 });
+                continue;
+            }
+            // Detached: it finishes where the owner last was.
+            let position = match &r.kind {
+                RequestKind::Impulse { marker, .. } => self.owners.get(index).map_or(r.position, |o| Self::owner_point(o, marker.as_deref())),
+                _ => r.position,
+            };
+            if let Some(r) = self.live.get_mut(&request) {
+                r.kind = RequestKind::Impulse { owner: None, marker: None };
+                r.position = position;
+            }
+        }
+        // A title that runs an attached effect on after its object's
+        // deletion (`OwnerRemoval::of` not `Cancel`: H3 / ODST / Reach one
+        // more update, H4 / H2AMP one more update and the `death_delay`)
+        // routes that run's last onsets and its end to this owner
+        // ([`Self::handle_event`]), whether or not it holds a loop.
+        if crate::effects::effect_step_events::OwnerRemoval::of(self.plan.game) != crate::effects::effect_step_events::OwnerRemoval::Cancel
+            && let Some(owner) = self.owners.get_mut(index)
+        {
+            let runs: Vec<u32> = owner.effect_runs.iter().copied().collect();
+            owner.detached_effects.extend(runs);
+        }
+        if let Some(owner) = self.owners.get_mut(index) {
+            owner.present = false;
+            let detached = &owner.detached_effects;
+            for l in owner.wwise_loops.iter_mut().flatten() {
+                // A detached effect's loop plays on until its run ends.
+                if l.producer == ProducerKind::Effect && l.effect.is_some_and(|e| detached.contains(&e.instance)) {
+                    continue;
+                }
+                l.stopping = true;
+            }
+        }
+        if wwise {
+            // An emitter with posts still live waits for them (its active
+            // pass reloads the grace); one with none goes on its first idle
+            // pass (h2amp-passenger-release.md: emitter 714, "with no
+            // playing record, was reclaimed on its first idle pass").
+            let active = self.emitter_active(id);
+            self.draining_emitters.push(DrainingEmitter { owner: id, grace: if active { WWISE_EMITTER_IDLE_GRACE } else { 0 } });
+        }
+        self.slots.free(id);
+        self.record(None, None, SilenceReason::Retired, format!("owner {id} removed"));
+    }
+
+    /// Halo 4 / H2AMP: delete owner `index`'s attachment loop records that
+    /// hold their own game object (H4 `0x140206400`, reached from handler
+    /// case `0x1B` when an attachment is detached or its object deleted):
+    /// everything on the emitter stops (`0x14034C1F0`,
+    /// `AK::SoundEngine::StopAll`), so a loop's `out` still playing there is
+    /// cut, unlike a stop with the record alive, which lets it drain
+    /// (`0x140212350` case 5); the emitter is released at once and
+    /// unregistered once idle ([`Self::drain_loop_emitters`]). A loop on its
+    /// owner's emitter (`combine all 3d playback`) has only its start
+    /// stopped (`0x14034C380`), so the owner's other posts keep the
+    /// owner's drain rule. StopAll has no transition, so the cut has none.
+    /// Returns the requests cut, with those this batch already cancels
+    /// (each cancelled once).
+    fn delete_attachment_loop_records(&mut self, index: usize, batch: &mut SoundBatch) -> HashSet<RequestId> {
+        let Some(id) = self.owners.get(index).map(|o| o.id) else { return HashSet::new() };
+        let mut cut: HashSet<RequestId> = batch.ops.iter().filter_map(|op| if let SoundOp::Cancel { request, .. } = op { Some(*request) } else { None }).collect();
+        for (producer, ordinal, run, _) in self.wwise_emitters.bindings_of(id) {
+            if producer != ProducerKind::Attachment {
+                continue;
+            }
+            let live = &self.live;
+            for request in self.wwise_emitters.delete(id, producer, ordinal, run, WWISE_EMITTER_IDLE_GRACE, |r| live.contains_key(&r)) {
+                if cut.insert(request) {
+                    batch.push(SoundOp::Cancel { request, fade_ms: 0.0 });
+                    self.record(None, Some(request), SilenceReason::Cancelled, format!("loop record of attachment {ordinal} on {id} deleted: StopAll on its own game object cuts its posts (H4 0x140206400)"));
+                }
+            }
+        }
+        cut
+    }
+
+    /// Whether a classic one-shot of `class` stops when its object is
+    /// deleted (its tracker fails). Halo 3, ODST and Reach stop it when the
+    /// class is speech, `stops with object` (internal flags) or `stop when
+    /// object dies` (Ares `sound_track_and_update`, `sound_manager.cpp:1717`;
+    /// ODST `0x140335D70`: internal flags `& 0xA`, flags `& 0x800`; Reach
+    /// `0x1400C7800`: the class's `+12 & 0xA`, `+14 & 0x800`:
+    /// [`crate::sound::sound_loops_halo3::class_stops_when_attached_to_object`]).
+    /// Halo CE stops it when the class's speech byte is set [traced:
+    /// haloce_mcc_tag_test `0x8829A0`: the object impulse tracker
+    /// `0x87AD60` fails for a deleted object; then a kind-0 sound whose
+    /// class has byte `+8` clear (class table `0xC5BF88`, stride 44; read
+    /// as [`SoundClass::is_speech`]) has its tracker cleared and plays on,
+    /// and any other is deleted by `0x886030` (its channel stopped, no
+    /// fade)]; a sound with the delayed bit never reaches that branch
+    /// ([`LiveRequest::ce_travel_delayed`]).
+    /// Halo 2 the same three **[traced: `halo2_tag_test` `0x42D490`, called
+    /// by the per-sound update `0x42D6A0`: a failed tracker stops a sound
+    /// whose kind byte `+2` is a loop's (1–4) at once, and an impulse (kind
+    /// 0, `0x42FBA0`) when its class's internal flags `& 0xA` (`is speech`,
+    /// `stops with object`) or flags `& 0x800` (`stop when object dies`);
+    /// any other plays on untracked (`+4 |= 0x20`)]**.
+    fn one_shot_stops_with_its_object(&self, class: Option<u16>) -> bool {
+        let class = self.plan.classes.class(class);
+        match self.plan.game {
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => crate::sound::sound_loops_halo3::class_stops_when_attached_to_object(class),
+            GameId::HaloCe => class.is_some_and(|c| c.is_speech),
+            _ => class.is_some_and(|c| c.stop_when_object_dies),
+        }
+    }
+
+    /// The transition of the stop the game gives a Wwise loop record's
+    /// start post `request` when it stops with no `out` or is deleted (H4
+    /// `0x140212350` case 4 and `0x140206400`; H2AMP `0x14020E020`): a post
+    /// on the loop's own game object goes with `StopAll` (`0x14034C1F0` /
+    /// `0x1403493A0`), which has no transition; one on its owner's game
+    /// object (record flag `0x2000`) with `StopPlayingID` over
+    /// [`WWISE_STOP_PLAYING_ID_MS`] (`0x14034C380` / `0x140349530`).
+    fn wwise_record_stop_ms(&self, request: RequestId) -> f32 {
+        if self.wwise_emitters.posted_on(request).is_some() { 0.0 } else { WWISE_STOP_PLAYING_ID_MS }
+    }
+
+    /// Whether a Wwise emitter still has a post the world knows of: a live
+    /// request on it (its role's owner), or a delayed start waiting to
+    /// retry on it.
+    fn emitter_active(&self, owner: OwnerId) -> bool {
+        // A post on a looping attachment's own emitter is not on its
+        // owner's (`sound_wwise_emitters`).
+        self.live.iter().any(|(id, r)| self.wwise_emitters.posted_on(*id).unwrap_or(r.role.owner) == owner) || self.delayed_posts.iter().any(|d| self.wwise_emitters.route_role(d.post.role, self.post_loop_run(d.post.owner, d.post.wwise_loop)).owner == owner)
+    }
+
+    /// Halo 4 / H2AMP: count down the idle grace of each removed owner's
+    /// emitter over `ticks` sound updates and unregister the ones that ran
+    /// out (H2AMP `0x1403471F0`: an active pass reloads the counter to
+    /// [`WWISE_EMITTER_IDLE_GRACE`]; an idle pass at post count zero
+    /// decrements it; it releases when the counter goes negative, after
+    /// cancelling the emitter's callback cookie: h2amp-completion.md
+    /// "Stale callbacks", h2amp-passenger-release.md "Physical cleanup").
+    ///
+    /// The unregister goes out as [`SoundOp::StopOwner`] with no fade: by
+    /// then the emitter has no post, so it ends nothing; it is the boundary
+    /// at which the session may drop the emitter's state (its game
+    /// parameters, switches, sends and distance). A post that ends after it
+    /// cannot exist: every post on the emitter had ended.
+    fn drain_emitters(&mut self, ticks: u64, batch: &mut SoundBatch) {
+        if self.draining_emitters.is_empty() {
+            return;
+        }
+        let passes = i32::try_from(ticks).unwrap_or(i32::MAX);
+        let draining = std::mem::take(&mut self.draining_emitters);
+        for mut d in draining {
+            if self.emitter_active(d.owner) {
+                d.grace = WWISE_EMITTER_IDLE_GRACE;
+                self.draining_emitters.push(d);
+                continue;
+            }
+            d.grace = d.grace.saturating_sub(passes);
+            if d.grace >= 0 {
+                self.draining_emitters.push(d);
+                continue;
+            }
+            batch.push(SoundOp::StopOwner { owner: d.owner, fade_ms: 0.0 });
+            self.record(None, None, SilenceReason::Retired, format!("emitter {} unregistered: its posts drained and its idle grace ran out (h2amp-completion.md)", d.owner));
+        }
+    }
+
+    /// Halo 4 / H2AMP: release the emitter of each loop (an attachment's
+    /// or an effect run's slot) that no longer has a Wwise loop (its stop
+    /// ran out with the record alive: `0x140212350` case 5 releases the
+    /// game object once its posts are done; a deleted record's was released
+    /// by [`Self::delete_attachment_loop_records`]) and unregister the released ones whose posts ended and
+    /// whose idle grace ran out ([`Self::drain_emitters`]'s rule;
+    /// `sound_wwise_emitters`).
+    fn drain_loop_emitters(&mut self, ticks: u64, batch: &mut SoundBatch) {
+        use crate::sound::sound_wwise_emitters::LoopUse;
+        let (owners, live) = (&self.owners, &self.live);
+        // A key's loops: none left is a deleted record; only a loop held by
+        // its still-closed gate (its `out` drained, the stopping loop
+        // pruned) is H4 `0x140212350` case 5's release with the record
+        // alive (`0x14034B6C0(+28, 1, 1)`); a held loop whose gate opened
+        // this update keeps its game object (case 5 tests audibility
+        // first). `sound_wwise_emitters` module doc.
+        let use_of = |id: OwnerId, producer: ProducerKind, ordinal: u32, run: u32| {
+            let Some(owner) = owners.iter().find(|o| o.id == id) else { return LoopUse::Gone };
+            let mut mine = owner.wwise_loops.iter().flatten().filter(|l| l.producer == producer && l.ordinal == ordinal && wwise_loop_run(l) == run).peekable();
+            if mine.peek().is_none() {
+                return LoopUse::Gone;
+            }
+            let held = |l: &WwiseLoop| l.waiting && !l.stopping && l.producer == ProducerKind::Attachment && owner.planned.attachments.iter().find(|a| u32::from(a.ordinal) == l.ordinal).is_some_and(|a| attachment_gate(owner, a).is_some());
+            if mine.all(held) { LoopUse::Held } else { LoopUse::Live }
+        };
+        let gone = self.wwise_emitters.sweep(ticks, WWISE_EMITTER_IDLE_GRACE, use_of, |request| live.contains_key(&request));
+        for emitter in gone {
+            batch.push(SoundOp::StopOwner { owner: emitter, fade_ms: 0.0 });
+            self.slots.free(emitter);
+            self.record(None, None, SilenceReason::Retired, format!("loop emitter {emitter} unregistered: its loop ended, its posts drained and its idle grace ran out (H4 0x140206400)"));
+        }
+    }
+
+    /// Free the slots of stopped loops whose requests have all ended.
+    /// Owners are never compacted: a request names its owner by position.
+    fn prune_finished_loops(&mut self) {
+        // An external binding lives as long as its request.
+        let live = &self.live;
+        self.external_sources.retain(|request, _| live.contains_key(request));
+        // Halo 2: stopping members whose record lives on with the shared
+        // loop (`sound_combined_halo2::h2_keeps_stopping_member`).
+        let kept: HashSet<(usize, usize)> = self.h2_kept_stopping_members();
+        for (index, owner) in self.owners.iter_mut().enumerate() {
+            for (s, slot) in owner.loops.iter_mut().enumerate() {
+                // A loop stopped while its start gate held it never started.
+                // A combined loop's member never ran its controller; it
+                // leaves with its stop unless its record is kept while the
+                // shared loop plays out.
+                if slot.as_ref().is_some_and(|l| l.stopping && (l.waiting.is_some() || (l.combined == Combined::Member && !kept.contains(&(index, s))) || l.controller.is_finished())) {
+                    *slot = None;
+                }
+            }
+            for slot in &mut owner.wwise_loops {
+                if slot.as_ref().is_some_and(|l| l.stopping && l.playing.is_none() && l.stopping_post.is_none()) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    /// Reach: the listener's transmission filter pairs as slewed this step
+    /// (obstruction and occlusion, each a cutoff in Hz and a gain in dB;
+    /// reach-reverb-device.md #5). The mixer's clean/filtered split reads
+    /// them; `None` for the other titles and before the first update.
+    pub fn transmission_filters(&self) -> Option<crate::sound::sound_environment_definitions::FilterPairs> {
+        self.environment.filters.as_ref().map(|f| f.pairs)
+    }
+
+    /// Take the session's feedback, in order.
+    pub fn feedback(&mut self, events: &[PlaybackFeedback]) -> SoundBatch {
+        let mut batch = self.batch();
+        for f in events {
+            let Some(request) = f.request() else {
+                match f {
+                    PlaybackFeedback::MediaFailed { media, reason, detail } => {
+                        self.media_pending.remove(media);
+                        // A held one-shot of a failed recording never plays.
+                        let (failed, still): (Vec<HeldStart>, Vec<HeldStart>) = std::mem::take(&mut self.held).into_iter().partition(|h| h.piece.media == *media);
+                        self.held = still;
+                        for h in failed {
+                            self.record(Some(h.role), Some(h.request), *reason, format!("{}: {detail}", h.live.sound.path));
+                        }
+                        self.media_failed(*media, *reason, detail);
+                    }
+                    PlaybackFeedback::MediaReady { media, .. } => self.media_ready(*media, &mut batch),
+                    _ => {}
+                }
+                continue;
+            };
+            if request.world != self.id {
+                self.ignored_feedback += 1;
+                continue;
+            }
+            if let PlaybackFeedback::Pending { media, .. } = f {
+                self.media_waiters.entry(*media).or_default().insert(request);
+                self.media_pending.insert(*media);
+                // Readiness before admission: a pending request holds no
+                // channel (reach-impulses.md #6; reach-channels.md "A
+                // pending higher-priority request left the incumbent
+                // playing"); it asks again when the recording is ready.
+                if !self.is_wwise()
+                    && let Some(r) = self.live.get_mut(&request)
+                    && !r.started
+                {
+                    r.awaiting = Some(*media);
+                    if r.channel {
+                        r.channel = false;
+                        self.admission.release(request.serial);
+                    }
+                }
+            }
+            self.delayed_post_feedback(f);
+            // An ended request frees its logical channel, whether or not the
+            // world still tracks it (a cancelled one-shot's late `Ended`); a
+            // stale id frees nothing (h3-capacity.md).
+            if matches!(f, PlaybackFeedback::Ended { .. }) {
+                self.admission.release(request.serial);
+            }
+            let Some(live) = self.live.get_mut(&request) else {
+                // A late completion for a request this world already
+                // retired: cleanup only, never a successor (spec §3.2).
+                self.ignored_feedback += 1;
+                continue;
+            };
+            if matches!(f, PlaybackFeedback::PieceStarted { .. }) {
+                live.started = true;
+            }
+            let kind = live.kind.clone();
+            let role = live.role;
+            match kind {
+                RequestKind::Loop { owner, slot } => self.drive_loop(owner, slot, LoopDrive::Feedback(f), &mut batch),
+                RequestKind::Background => {
+                    // The ambience handle that owns the request; a stopped
+                    // handle's requests just end.
+                    let owner = self.environment.backgrounds.iter().position(|(_, voice)| match voice {
+                        BackgroundVoice::Classic(controller) => controller.owns(request),
+                        BackgroundVoice::Wwise { playing, .. } => *playing == Some(request),
+                        BackgroundVoice::Silent => false,
+                    });
+                    if let Some(i) = owner {
+                        let id = self.environment.backgrounds[i].0;
+                        let mut emits = Vec::new();
+                        let mut repost = None;
+                        let scale = self.background_scale(id).unwrap_or(1.0);
+                        {
+                            let plan = Arc::clone(&self.plan);
+                            match &mut self.environment.backgrounds[i].1 {
+                                BackgroundVoice::Classic(controller) => {
+                                    controller.set_marker_counter(self.marker_counter);
+                                    let mut ctx = LoopContext {
+                                        game: plan.game,
+                                        now: self.now,
+                                        tick_rate: self.tick_rate,
+                                        scale,
+                                        alternate: false,
+                                        sounds: &*plan,
+                                        requests: &mut self.requests,
+                                        settings: &self.settings,
+                                        shared_histories: SharedHistories::lend(plan.game, &mut self.shared),
+                    shared_random: world_random_for(plan.game, &mut self.world_random),
+                    promotions: Some(&mut self.promotions),
+                    track_sound_gate: None,
+                                    };
+                                    controller.feedback(f, &mut ctx, &mut emits);
+                                }
+                                BackgroundVoice::Wwise { playing, sound, fallback, role, .. } => {
+                                    if let PlaybackFeedback::Ended { reason, .. } = f {
+                                        *playing = None;
+                                        // An unknown event: its fallback, once.
+                                        if *reason == SilenceReason::UnknownEvent
+                                            && let Some(event) = fallback.take()
+                                        {
+                                            repost = Some((Arc::clone(sound), event, *role));
+                                        }
+                                    }
+                                }
+                                BackgroundVoice::Silent => {}
+                            }
+                        }
+                        background_emits(self, id, emits, &mut batch);
+                        if let Some((sound, event, role)) = repost {
+                            let detail = format!("{}: background event unknown; posting the fallback event `{event}` once", sound.path);
+                            let retried = post_background(self, &sound, event, role, true, &mut batch);
+                            let gain_db = crate::sound::sound_environment_state::gain_to_db(self.environment.ambience.gain_of(id).unwrap_or(1.0));
+                            if gain_db != 0.0 {
+                                batch.push(SoundOp::SetGain { request: retried, gain_db, ramp_ms: 0.0, curve: None });
+                            }
+                            if let Some((_, BackgroundVoice::Wwise { playing, .. })) = self.environment.backgrounds.iter_mut().find(|(h, _)| *h == id) {
+                                *playing = Some(retried);
+                            }
+                            self.record(Some(role), Some(retried), SilenceReason::UnknownEvent, detail);
+                        }
+                    }
+                }
+                RequestKind::Impulse { .. } => {}
+            }
+            if let PlaybackFeedback::Ended { reason, .. } = f {
+                self.live.remove(&request);
+                self.external_sources.remove(&request);
+                self.media_waiters.retain(|_, waiters| {
+                    waiters.remove(&request);
+                    !waiters.is_empty()
+                });
+                if !reason.is_ordinary() || *reason == SilenceReason::Cancelled {
+                    self.record(Some(role), Some(request), *reason, String::new());
+                }
+                if let Some(post) = self.wwise_posts.remove(&request) {
+                    self.wwise_post_ended(request, post, *reason, &mut batch);
+                }
+            }
+        }
+        self.prune_finished_loops();
+        batch
+    }
+
+    /// A recording failed (`PlaybackFeedback::MediaFailed`, which names no
+    /// request): record the outcome against every role that used it, the
+    /// live requests that reported waiting on it and those whose sound
+    /// holds it (classic-language.md #4: the failure keeps its tag and
+    /// owner), each role once. With no user left (every request already
+    /// ended) it is recorded without one, as before.
+    fn media_failed(&mut self, media: MediaId, reason: SilenceReason, detail: &str) {
+        let mut users: Vec<(RoleId, RequestId)> = Vec::new();
+        let waiting = self.media_waiters.remove(&media).unwrap_or_default();
+        for (request, live) in &self.live {
+            if waiting.contains(request) || live.sound.media.iter().any(|m| m.id == media) {
+                users.push((live.role, *request));
+            }
+        }
+        users.sort_by_key(|(_, request)| request.serial);
+        let mut seen: HashSet<RoleId> = HashSet::new();
+        users.retain(|(role, _)| seen.insert(*role));
+        if users.is_empty() {
+            self.record(None, None, reason, format!("{media}: {detail}"));
+            return;
+        }
+        for (role, request) in users {
+            let label = self.live.get(&request).map(|l| l.sound.path.clone()).unwrap_or_default();
+            self.record(Some(role), Some(request), reason, format!("{media} ({label}): {detail}"));
+        }
+    }
+
+    /// Halo 4 and H2AMP play through Wwise.
+    fn is_wwise(&self) -> bool {
+        matches!(self.plan.game, GameId::Halo4 | GameId::Halo2Amp)
+    }
+
+    /// A new owner's Wwise registration: its `player_type` switch, set when
+    /// the owner is known (native.md §2: H4 `0x14034B210` / H2AMP
+    /// `0x1403483C0` set `player` or `non_player` per emitter;
+    /// wwise-runtime.md §3: 59 H4 switch containers follow it).
+    fn register_wwise_owner(&mut self, index: usize, batch: &mut SoundBatch) {
+        if !self.is_wwise() {
+            return;
+        }
+        if let Some(op) = self.player_switch(index) {
+            batch.push(op);
+        }
+    }
+
+    /// Give a Wwise loop its own game object the first time it posts
+    /// (`sound_wwise_emitters`; H4 `0x140212350` → `0x140348980`, H2AMP
+    /// `0x14020E020` → `0x140345BC0`): an id from the world's slots, its
+    /// `player_type` switch (set at registration, H4 `0x140348690`, from
+    /// [`Self::loop_is_player`]), then an attachment's `Sound RTPCs`
+    /// values computed while it had none (the game sends them every update).
+    fn bind_loop_emitter(&mut self, index: usize, producer: ProducerKind, ordinal: u32, run: u32, batch: &mut SoundBatch) {
+        let Some(owner) = self.owners.get(index).map(|o| o.id) else { return };
+        let (world, slots) = (self.id, &mut self.slots);
+        let Some(emitter) = self.wwise_emitters.bind(owner, producer, ordinal, run, || slots.allocate(world)) else { return };
+        let player = self.loop_is_player(index, producer, ordinal);
+        // The game object keeps the playerness it was registered with (H4
+        // `0x140348690`: `+8` bit `0x2`): the playerness-change release
+        // compares against it (`sound_wwise_emitters`).
+        self.wwise_emitters.note_player(emitter, player);
+        batch.push(SoundOp::SetSwitch { owner: emitter, group: wwise_short_id("player_type"), value: wwise_short_id(if player { "player" } else { "non_player" }) });
+        batch.ops.extend(self.wwise_emitters.replay(owner, producer, ordinal, run));
+    }
+
+    /// The run of the Wwise loop a post starts or stops (`slot`: its
+    /// [`WwisePost::wwise_loop`]), for its emitter's key; `None` for a post
+    /// that is no loop's.
+    fn post_loop_run(&self, owner: usize, slot: Option<usize>) -> Option<u32> {
+        let slot = slot?;
+        Some(self.owners.get(owner).and_then(|o| o.wwise_loops.get(slot)).and_then(Option::as_ref).map_or(crate::sound::sound_wwise_emitters::ATTACHMENT_RUN, wwise_loop_run))
+    }
+
+    /// Whether a loop's own emitter is a player (H4 `0x140204BC0`, H2AMP
+    /// `0x140200800`; [`crate::sound::sound_wwise_emitters::loop_emitter_is_player`]):
+    /// the update passes the owner only for an object record (an
+    /// attachment's loop), `NONE` for an effect's, and the loop
+    /// definition's `Use vehicle parent for playerness`.
+    fn loop_is_player(&self, index: usize, producer: ProducerKind, ordinal: u32) -> bool {
+        let flag = self.owners.get(index).and_then(|o| o.wwise_loops.iter().flatten().find(|l| l.producer == producer && l.ordinal == ordinal)).is_some_and(|l| l.looping.flags.use_vehicle_parent_for_playerness);
+        let owner = (producer != ProducerKind::Effect).then_some(index);
+        crate::sound::sound_wwise_emitters::loop_emitter_is_player(&WorldPlayerness(self), owner, flag)
+    }
+
+    /// An owner's `player_type` switch.
+    fn player_switch(&self, index: usize) -> Option<SoundOp> {
+        let owner = self.owners.get(index)?;
+        let value = if self.is_player(index) { "player" } else { "non_player" };
+        Some(SoundOp::SetSwitch { owner: owner.id, group: wwise_short_id("player_type"), value: wwise_short_id(value) })
+    }
+
+    /// Whether an owner is the player-controlled unit: only the unit the
+    /// "Player controlled" toggle describes (the standalone preview's root,
+    /// when it is a unit) is a player; scenery, devices, effects, children
+    /// and placed level objects stay `non_player` (wwise-routing.md #1: the
+    /// player event needs a player name and a player emitter).
+    fn is_player(&self, index: usize) -> bool {
+        let Some(owner) = self.owners.get(index) else { return false };
+        self.settings.player_controlled && matches!(owner.planned.locator, OwnerLocator::Standalone { .. }) && self.is_unit(owner)
+    }
+
+    /// Whether an owner is the first-person view's own object: only the
+    /// standalone root, under the "First person" preview override
+    /// ([`SoundSettings::first_person`]); placed level objects, children
+    /// and effects are seen from the preview camera.
+    fn is_first_person(&self, index: usize) -> bool {
+        let Some(owner) = self.owners.get(index) else { return false };
+        self.settings.first_person && matches!(owner.planned.locator, OwnerLocator::Standalone { .. })
+    }
+
+    /// Whether owner `index` is of object type `kind`.
+    fn owner_is(&self, index: usize, kind: ObjectType) -> bool {
+        self.owners.get(index).is_some_and(|o| o.planned.kind == Some(ObjectTypeKey::from(kind)))
+    }
+
+    /// The object impulse's first-person bit on owner `index` (H4
+    /// `0x140204BC0(object, 1)`, H2AMP `0x140200800`;
+    /// [`crate::sound::sound_combiners::impulse_first_person`]): a
+    /// combiner's pick 0; a vehicle its vehicle parent's seat query; any
+    /// other object whether the local player's unit is it, under it or
+    /// above it (`0x140E464D0` either way round:
+    /// [`Self::related_to_local_player_unit`]). The camera does not enter
+    /// it. The vehicle parent's seat query is
+    /// [`Self::local_player_seated_in`].
+    fn impulse_first_person_of(&self, index: usize, combiner: bool) -> bool {
+        use crate::sound::sound_combiners::{FirstPersonInputs, impulse_first_person};
+        let Some(owner) = self.owners.get(index) else { return false };
+        let parent = match &owner.planned.locator {
+            OwnerLocator::Child { parent, .. } => self.find_owner(&OwnerRef::Locator((**parent).clone())),
+            _ => None,
+        };
+        let inputs = FirstPersonInputs {
+            object_is_vehicle: self.owner_is(index, ObjectType::Vehicle),
+            parent_is_vehicle: parent.is_some_and(|p| self.owner_is(p, ObjectType::Vehicle)),
+            parent_vehicle_says_first_person: parent.is_some_and(|p| self.local_player_seated_in(p)),
+            related_to_local_player_unit: self.related_to_local_player_unit(index),
+        };
+        impulse_first_person(combiner, inputs)
+    }
+
+    /// Whether owner `index` is a local player's unit, one of its ancestors
+    /// or one of its descendants (H4 `0x140204BC0` asks `0x140E464D0`,
+    /// H2AMP `0x140200800` asks `0x140E455A0`, both ways round, for each of
+    /// the four local players' units; `(a, b)` is true when `a` is `b` or
+    /// one of `b`'s ancestors through `+36`). The preview's one local
+    /// player's unit is the one the "Player controlled" toggle makes
+    /// ([`Self::is_player`]): the standalone root when it is a biped or a
+    /// giant, so the root and every owner under it; for a root vehicle, the
+    /// driver [`Self::player_driven_vehicle`] stands for, whose only
+    /// ancestor is that vehicle and who has no descendant among the
+    /// owners, so the vehicle alone (its turret and other children are the
+    /// driver's siblings, neither its ancestors nor its descendants).
+    fn related_to_local_player_unit(&self, index: usize) -> bool {
+        let Some(root) = self.find_owner(&OwnerRef::Root) else { return false };
+        if !self.is_player(root) {
+            return false;
+        }
+        if self.player_driven_vehicle() == Some(root) {
+            return index == root;
+        }
+        let Some(owner) = self.owners.get(index) else { return false };
+        let mut locator = &owner.planned.locator;
+        while let OwnerLocator::Child { parent, .. } = locator {
+            locator = &**parent;
+        }
+        *locator == self.owners[root].planned.locator
+    }
+
+    /// The vehicle seat query's `isPlayerInVehicle` answer for vehicle
+    /// owner `vehicle` (H4 `0x140F20770`, H2AMP `0x140F1F680`, the call in
+    /// `0x140204BC0` / `0x140200800`): the seat walk (`0x140E6B550` /
+    /// `0x140E6BED0`, decompiled; `sound_combiners::vehicle_seat_query`)
+    /// finds a seated unit whose player (`+1180`) is a local user's
+    /// (`0x140204D10`). The impulse reads only this output
+    /// (`isAnybodyInVehicle` is discarded there; it is the vehicle's
+    /// emitter rule, [`Self::owner_has_emitter`]). The preview's seats are
+    /// [`Self::seat_nodes`]: its one seated local player is the driver the
+    /// "Player controlled" toggle stands for in the root vehicle.
+    fn local_player_seated_in(&self, vehicle: usize) -> bool {
+        self.owner_is(vehicle, ObjectType::Vehicle) && self.seat_query(vehicle).player
+    }
+
+    /// Where the object impulse places a post of `sound` on owner `index`
+    /// ([`ImpulsePlacement`]; `sound_combiners` module note): location bit
+    /// 0 from the located sound (a combiner's entry 0, else the posted
+    /// sound: `ignore node transform`, and H2AMP's two event ids;
+    /// `impulse_world_point`), slot 0's biped raise (`impulse_raise`) and
+    /// the first-person bit ([`Self::impulse_first_person_of`]). Location
+    /// bit 0 with a producer point other than `(0, 0, 0)` (an animation
+    /// cue's marker: the game takes the marker's node-local point as a
+    /// world point) has no place the preview can reproduce: the post stays
+    /// on its marker and that is recorded once. Other titles: the default.
+    fn object_impulse_placement(&mut self, index: usize, sound: &SoundDefinition, producer: ObjectImpulse, role: RoleId) -> ImpulsePlacement {
+        use crate::sound::sound_combiners::{impulse_raise, impulse_world_point, object_impulse_traced};
+        let game = self.plan.game;
+        if !object_impulse_traced(game) {
+            return ImpulsePlacement::default();
+        }
+        let located_world = if producer.combiner { producer.entry_world_point } else { impulse_world_point(game, sound.flags.ignore_node_transform, sound.events.event.as_deref()) };
+        let world_point = match (located_world, producer.origin_point) {
+            (true, true) => Some([0.0; 3]),
+            (true, false) => {
+                self.record_owner_once(
+                    index,
+                    format!("impulse-world-point:{}", sound.path.to_ascii_lowercase()),
+                    Some(role),
+                    SilenceReason::UnsupportedVersion,
+                    format!("{}: the sound ignores the node transform, so the object impulse takes its producer's node-local point as a world point (H4 0x14020D140, H2AMP 0x140208DD0); the preview has no node-local point and plays it on its marker", sound.path),
+                );
+                None
+            }
+            (false, _) => None,
+        };
+        let kind = self.owner_is(index, ObjectType::Biped).then_some(ObjectType::Biped);
+        ImpulsePlacement { world_point, raise: impulse_raise(game, kind), first_person: Some(self.impulse_first_person_of(index, producer.combiner)) }
+    }
+
+    /// Whether a one-shot effect sound part on owner `index` goes through
+    /// the object impulse (Halo 4 / H2AMP `event_generate_part`, H4
+    /// `0x14037A7B0` at `0x14037BB2F`, H2AMP `0x140377950` at
+    /// `0x140378CCF`, disassembled: Hex-Rays fails on both): a `snd!` part
+    /// of an effect on an object (effect `+0x2C` not `NONE`) whose part is
+    /// not dispatched in world space (the caller H4 `0x14037BCC0` passes
+    /// part flag `never attached to object` at `0x14037C27F`, and sets it
+    /// after `offset origin away from geometry (lights)` at `0x14037C308`;
+    /// [`crate::sound::game_sound::effect_part_world_space`]) posts on the
+    /// object's emitter (`+604`) when it has one (H4 `0x1402047D0`, H2AMP
+    /// `0x140200410`), else through the object impulse with the location's
+    /// node (the marker) and its node-local point and forward. So an
+    /// owner without an emitter (`owner_has_emitter`: every type but a
+    /// living biped, a readied weapon and an occupied vehicle) takes the
+    /// impulse's placement; an owner with no object type is left as
+    /// before. (The `sound only plays in killcam` part and the effect's
+    /// runtime bit `+4` `0x80000` gates there are not this choice.)
+    fn effect_part_object_impulse(&self, index: usize, world_space: bool) -> Option<ObjectImpulse> {
+        if world_space || !crate::sound::sound_combiners::object_impulse_traced(self.plan.game) {
+            return None;
+        }
+        (self.owner_has_emitter(index) == Some(false)).then_some(ObjectImpulse { combiner: false, origin_point: false, entry_world_point: false })
+    }
+
+    /// An owner's animation channel's `(left, right)` arm-sound bits: a
+    /// first-person dual-wielded weapon's own side
+    /// ([`SoundSettings::first_person_arm`]); every other channel allows
+    /// neither (Ares `first_person_weapons.cpp:2205-2215`).
+    fn arm_sounds(&self, index: usize) -> (bool, bool) {
+        if self.is_first_person(index) { self.settings.first_person_arm.allowed() } else { (false, false) }
+    }
+
+    /// Whether the listener is underwater this step
+    /// ([`listener_underwater`]), for the inspector.
+    pub fn listener_is_underwater(&self) -> bool {
+        self.underwater
+    }
+
+    /// The event a Wwise sound posts and its fallback: the `player event`
+    /// for the player-controlled unit when the sound has one (the ordinary
+    /// event is not redirected to it otherwise: h4-sprint.md), else the
+    /// `event`; the `fallback event` only when the session reports the first
+    /// unknown, or when the sound names no other.
+    ///
+    /// An `is external source` sound (`0x200`) posts the external voice
+    /// event instead (external-tags.md §3; H4 `0x140205150`, `0x14034A990`):
+    /// its primary `Event Name` with `override external source event`
+    /// (`0x400`; the player event is never read), else
+    /// `play_external_voice_3D` — `play_external_voice_2D` is for an emitter
+    /// with no object (`+0x10` = −1), and every post here is on an owner.
+    /// `0x400` alone does not enter external dispatch.
+    fn wwise_events(&self, sound: &SoundDefinition, player: bool) -> (Option<String>, Option<String>) {
+        let events = &sound.events;
+        let primary = if events.external_source {
+            if events.override_external_event { events.event.clone() } else { Some("play_external_voice_3D".to_owned()) }
+        } else if player {
+            events.player_event.clone().or_else(|| events.event.clone())
+        } else {
+            events.event.clone()
+        };
+        match primary {
+            Some(primary) => {
+                let fallback = events.fallback_event.clone().filter(|f| !f.eq_ignore_ascii_case(&primary));
+                (Some(primary), fallback)
+            }
+            None => (events.fallback_event.clone(), None),
+        }
+    }
+
+    /// Post a Wwise sound's event on an owner. `None` (recorded) when the
+    /// sound names no event.
+    #[allow(clippy::too_many_arguments)]
+    fn post_sound(&mut self, index: usize, sound: &Arc<SoundDefinition>, marker: Option<String>, at: TickTime, role: RoleId, persistent: bool, wwise_loop: Option<usize>, batch: &mut SoundBatch) -> Option<RequestId> {
+        let (event, fallback) = self.wwise_events(sound, self.is_player(index));
+        let Some(event) = event else {
+            self.record(Some(role), None, SilenceReason::UnknownEvent, format!("{}: names no Wwise event", sound.path));
+            return None;
+        };
+        let binding = if sound.events.external_source { self.external_binding(sound, role) } else { None };
+        let post = WwisePost { owner: index, marker, role, sound: Arc::clone(sound), fallback, persistent, wwise_loop, external: binding, event: String::new(), delayed: false, stop: false, placement: ImpulsePlacement::default() };
+        Some(self.post_event(post, event, at, batch))
+    }
+
+    /// [`Self::post_sound`] for a one-shot the game posts through the
+    /// object impulse, placed as `placement` says ([`ImpulsePlacement`]).
+    #[allow(clippy::too_many_arguments)]
+    fn post_impulse(&mut self, index: usize, sound: &Arc<SoundDefinition>, marker: Option<String>, at: TickTime, role: RoleId, placement: ImpulsePlacement, batch: &mut SoundBatch) -> Option<RequestId> {
+        let (event, fallback) = self.wwise_events(sound, self.is_player(index));
+        let Some(event) = event else {
+            self.record(Some(role), None, SilenceReason::UnknownEvent, format!("{}: names no Wwise event", sound.path));
+            return None;
+        };
+        let binding = if sound.events.external_source { self.external_binding(sound, role) } else { None };
+        let post = WwisePost { owner: index, marker, role, sound: Arc::clone(sound), fallback, persistent: false, wwise_loop: None, external: binding, event: String::new(), delayed: false, stop: false, placement };
+        Some(self.post_event(post, event, at, batch))
+    }
+
+    /// The external source an `is external source` sound binds
+    /// (external-tags.md §2–§4): its `deterministic event info` row 0, the
+    /// variant an impulse carries when no producer hands it a selection
+    /// \[traced: H4 `0x140209B70` copies a selection's variant (its second
+    /// byte, when `0x140468A40` finds it in range) into the request's
+    /// `+170`, and without one writes `0xFFFF` over `+168` and 0 over
+    /// `+170`; the dispatch `0x1400D0EC0` reads row `+170` (`0x1400D10C8`)\];
+    /// the dialogue system, the producer that hands one, does not run in
+    /// the preview. H2AMP the same **\[inferred: its dispatch
+    /// (`0x1400CDDCA`) reads the same field; its impulse producer was not
+    /// read\]**. The row's file id is the postprocess's case-preserving
+    /// FNV-1 32 (`ExternalVoiceVariant::file_id`, H4 `0x1403472B0`), cookie
+    /// `external_voice`, codec 4. `None` (recorded `MissingMedia`) when row
+    /// 0 names no voice path: the event posts with nothing bound, which the
+    /// session refuses.
+    fn external_binding(&mut self, sound: &SoundDefinition, role: RoleId) -> Option<ExternalSourceBinding> {
+        let Some(row) = sound.events.voice_variants.first().filter(|v| !v.voice_path.is_empty() && v.file_id != 0) else {
+            self.record(Some(role), None, SilenceReason::MissingMedia, format!("{}: an external voice whose variant 0 names no voice path (external-tags.md)", sound.path));
+            return None;
+        };
+        Some(ExternalSourceBinding { cookie: EXTERNAL_VOICE_COOKIE, codec: EXTERNAL_VOICE_CODEC, file_id: row.file_id, variant: 0, voice_path: row.voice_path.clone() })
+    }
+
+    /// Emit one `PostEvent` and remember it. The post carries the external
+    /// source `post` binds (`SoundOp::PostEvent::external`), which also stays
+    /// readable from [`Self::external_source`] while the request lives.
+    fn post_event(&mut self, post: WwisePost, event: String, at: TickTime, batch: &mut SoundBatch) -> RequestId {
+        let mut post = post;
+        post.event.clone_from(&event);
+        let request = self.requests.allocate();
+        // An object impulse with location bit 0 and the producer's point
+        // `(0, 0, 0)` stays at that world point, detached; slot 0's raise
+        // follows the placed point either way (`ImpulsePlacement`).
+        let placement = post.placement;
+        let (kind, position) = match placement.world_point {
+            Some(point) => (RequestKind::Impulse { owner: None, marker: None }, add3(point, placement.raise)),
+            None => {
+                let kind = RequestKind::Impulse { owner: Some(post.owner), marker: post.marker.clone() };
+                let position = add3(self.request_position(&kind, post.marker.as_deref(), None), placement.raise);
+                (kind, position)
+            }
+        };
+        // Wwise attenuates and virtualizes on its own (wwise-runtime.md §5,
+        // §6): the classic audibility cut does not drop a post.
+        let hint = VoiceHint { first_person: placement.first_person, ..VoiceHint::default() };
+        let (spatial, _, _) = self.place_traced(&post.sound, position, &kind, post.marker.as_deref(), None, hint);
+        let voice = VoiceParams {
+            bus: Bus::Scene,
+            class: post.sound.class,
+            // Halo 4 / H2AMP limit and prioritize inside Wwise; their legacy
+            // class fields are not a proven middleware limit (classic.md §4).
+            priority: 0,
+            spatial,
+            max_lateness_ms: if post.persistent { f32::INFINITY } else { 250.0 },
+            persistent: post.persistent,
+            // Wwise fades are the runtime's own transitions.
+            fade_curve: FadeCurve::Linear,
+            sync_group: None,
+        };
+        let mut live = LiveRequest::new(kind, post.role, Arc::clone(&post.sound), None, position, post.persistent);
+        live.first_person = placement.first_person;
+        live.impulse_raise = placement.raise;
+        self.live.insert(request, live);
+        if let Some(binding) = post.external.clone() {
+            self.external_sources.insert(request, binding);
+        }
+        // The session posts on the role's owner: an attachment loop's own
+        // game object when it has one (`sound_wwise_emitters`); the world
+        // keeps the true role.
+        let run = self.post_loop_run(post.owner, post.wwise_loop);
+        let routed = self.wwise_emitters.route_post(request, post.role, run);
+        batch.push(SoundOp::PostEvent { request, role: routed, at, event_id: wwise_short_id(&event), event_name: event, voice, external: post.external.clone() });
+        self.wwise_posts.insert(request, post);
+        request
+    }
+
+    /// Start a Wwise loop: post its first track's `in` event, else its
+    /// `loop` event (native.md §2: a presence fallback; a loop with neither
+    /// posts nothing and says so).
+    ///
+    /// An attachment's loop waits for its activity gate first
+    /// ([`attachment_gate`]; producer-state.md "H4 and H2AMP": an empty
+    /// vehicle posts no event, an occupied one posts `in`); the step's
+    /// [`Self::update_wwise_loops`] posts it when the gate opens.
+    #[allow(clippy::too_many_arguments)]
+    fn start_wwise_loop(&mut self, index: usize, looping: &Arc<LoopingSoundDefinition>, ordinal: u32, producer: ProducerKind, marker: Option<String>, effect: Option<EffectSlot>, batch: &mut SoundBatch) {
+        let Some(owner) = self.owners.get_mut(index) else { return };
+        let owner_id = owner.id;
+        let gate = {
+            let view: &WorldOwner = owner;
+            if producer == ProducerKind::Attachment { view.planned.attachments.iter().find(|a| u32::from(a.ordinal) == ordinal).and_then(|a| attachment_gate(view, a)) } else { None }
+        };
+        let l = WwiseLoop { ordinal, producer, looping: Arc::clone(looping), marker, effect, playing: None, stopping_post: None, stopping: false, sent: None, waiting: gate.is_some(), retry: None, failures: 0, player_object: false, restart_wait: 0 };
+        let slot = add_wwise_loop(owner, l);
+        if let Some(name) = gate {
+            let role = self.role(owner_id, producer, ordinal, 0);
+            self.record_owner_once(
+                index,
+                format!("gate:{producer:?}:{ordinal}:{}", SilenceReason::InputUnavailable.label()),
+                Some(role),
+                SilenceReason::InputUnavailable,
+                format!("{}: `{name}` is inactive; no event until it is supplied (producer-state.md \"H4 and H2AMP\")", looping.path),
+            );
+            return;
+        }
+        self.post_wwise_start(index, slot, batch);
+    }
+
+    /// Post a Wwise loop slot's start: its first track's `in` event, else
+    /// its `loop` event (native.md §2).
+    fn post_wwise_start(&mut self, index: usize, slot: usize, batch: &mut SoundBatch) {
+        let Some(owner) = self.owners.get(index) else { return };
+        let owner_id = owner.id;
+        let Some(Some(l)) = owner.wwise_loops.get(slot) else { return };
+        let (looping, producer, ordinal, marker, run) = (Arc::clone(&l.looping), l.producer, l.ordinal, l.marker.clone(), wwise_loop_run(l));
+        let start = looping.tracks.first().and_then(|t| t.r#in.clone().or_else(|| t.r#loop.clone()));
+        let role = self.role(owner_id, producer, ordinal, 0);
+        let Some(path) = start else {
+            self.record(Some(role), None, SilenceReason::NoTrigger, format!("{}: track 0 has no `in` or `loop` event (native.md §2)", looping.path));
+            self.finish_wwise_loop(index, slot);
+            return;
+        };
+        let Some(sound) = self.sound_for(&path) else {
+            self.record(Some(role), None, SilenceReason::MissingTag, format!("sound {path}"));
+            self.finish_wwise_loop(index, slot);
+            return;
+        };
+        let own = crate::sound::sound_wwise_emitters::has_own_emitter(producer, &looping);
+        if own {
+            self.bind_loop_emitter(index, producer, ordinal, run, batch);
+        }
+        // Record flag `0x4000` (H4 `0x140212350`, set when the start posts:
+        // `0x140349B10` on `+28`): whether the game object it plays on was
+        // registered as a player: the loop's own (as bound), else the
+        // owner's, whose registered playerness follows message 42 (traced
+        // 2026-12-17: H4 handler `0x140207D40` case `0x2A` →
+        // `0x14034B210`, which sets the owner game object's `+8` bit `0x2`
+        // through `sub_14034D6D0(+8, 1, player)` and its `player_type`
+        // switch; here the owner's switch is [`Self::is_player`]'s, re-sent
+        // on a change by [`Self::resend_player_switches`]).
+        let player_object = if own { self.wwise_emitters.emitter(owner_id, producer, ordinal, run).and_then(|e| self.wwise_emitters.registered_player(e)).unwrap_or(false) } else { self.is_player(index) };
+        match self.post_sound(index, &sound, marker, self.now, role, true, Some(slot), batch) {
+            Some(request) => {
+                if let Some(Some(l)) = self.owners.get_mut(index).and_then(|o| o.wwise_loops.get_mut(slot)) {
+                    l.playing = Some(request);
+                    l.player_object = player_object;
+                }
+            }
+            None => self.finish_wwise_loop(index, slot),
+        }
+    }
+
+    /// Every live Wwise loop's update (wwise.md "Loop updates";
+    /// producer-state.md "H4 and H2AMP": the scale updates go to the same
+    /// emitter with transition time 0 and curve 4, without reposting the
+    /// start): `looping_scale` from the attachment's primary scale function
+    /// (1 without one; an effect loop's 1 or its run's scale A),
+    /// `looping_sound_speed` from the owner's speed under `Implicit speed
+    /// RPTC` on an attachment's loop only, `looping_alternate` 1 or 0 from
+    /// its secondary scale function, each only when it changed (the game
+    /// sends them every update; a zero-ramp repeat changes nothing). A
+    /// reopened loop on a new game object sends all of them again.
+    /// What the parameters do is the bank's (an RTPC on the loop's nodes).
+    /// Called once per step after the owners' poses and functions are in.
+    ///
+    /// First, each attachment loop's activity gate ([`attachment_gate`];
+    /// producer-state.md "H4 and H2AMP": `empty, 0` no event; `occupied, 0`
+    /// the `in` event; `empty, 0` again `looping_scale = 0` and the `out`
+    /// event): a held loop whose gate opens posts its start; a playing loop
+    /// whose gate closes sends a zero scale, posts its `out` and waits to
+    /// start again.
+    ///
+    /// A loop waiting to retry its start ([`WwiseLoop::retry`]) counts the
+    /// step's `ticks` game updates down and posts it when the count runs
+    /// out, or, its gate closed by then, waits for the gate (the game's
+    /// record in state 2 posts only while it has a source).
+    fn update_wwise_loops(&mut self, ticks: u64, batch: &mut SoundBatch) {
+        if !self.is_wwise() {
+            return;
+        }
+        let (scale_id, speed_id, alternate_id) = (wwise_short_id("looping_scale"), wwise_short_id("looping_sound_speed"), wwise_short_id("looping_alternate"));
+        let mut opens = Vec::new();
+        let mut closes = Vec::new();
+        let mut restarts = Vec::new();
+        let mut restart_waits = Vec::new();
+        let mut retries = Vec::new();
+        for (index, owner) in self.owners.iter().enumerate() {
+            if !owner.present {
+                continue;
+            }
+            for (slot, l) in owner.wwise_loops.iter().enumerate() {
+                let Some(l) = l else { continue };
+                // A loop waiting to retry its start: counted down below;
+                // posted from its start when the count runs out, or held by
+                // its gate if that has closed meanwhile.
+                if let Some(left) = l.retry
+                    && !l.stopping
+                {
+                    let open = l.producer != ProducerKind::Attachment || owner.planned.attachments.iter().find(|a| u32::from(a.ordinal) == l.ordinal).is_none_or(|a| attachment_gate(owner, a).is_none());
+                    retries.push((index, slot, left, open));
+                    continue;
+                }
+                if l.stopping || l.producer != ProducerKind::Attachment {
+                    continue;
+                }
+                let Some(a) = owner.planned.attachments.iter().find(|a| u32::from(a.ordinal) == l.ordinal) else { continue };
+                let open = attachment_gate(owner, a).is_none();
+                if l.waiting && l.restart_wait > 0 {
+                    // The update between a playerness-change `out` and the
+                    // new start (H4 `0x140212350` case 5: state 2, the game
+                    // object released), whatever the gate does meanwhile.
+                    restart_waits.push((index, slot));
+                } else if l.waiting && open {
+                    opens.push((index, slot));
+                } else if !l.waiting && !open && l.playing.is_some() {
+                    closes.push((index, slot));
+                } else if !l.waiting && l.playing.is_some() {
+                    // The playerness-change release (H4 `0x140212350` case
+                    // 4, H2AMP `0x14020E020`; `sound_wwise_emitters` module
+                    // doc): an object record on a vehicle whose game object
+                    // was registered as a player and that is no longer one.
+                    let player_now = crate::sound::sound_wwise_emitters::loop_emitter_is_player(&WorldPlayerness(self), Some(index), l.looping.flags.use_vehicle_parent_for_playerness);
+                    if crate::sound::sound_wwise_emitters::playerness_lost(true, self.owner_is(index, ObjectType::Vehicle), l.player_object, player_now) {
+                        restarts.push((index, slot));
+                    }
+                }
+            }
+        }
+        for (index, slot) in restart_waits {
+            let Some(owner) = self.owners.get_mut(index) else { continue };
+            let id = owner.id;
+            let Some(Some(l)) = owner.wwise_loops.get_mut(slot) else { continue };
+            l.restart_wait = l.restart_wait.saturating_sub(1);
+            let (producer, ordinal, run) = (l.producer, l.ordinal, wwise_loop_run(l));
+            // Case 5, the update after the `out` (record flag `0x1000`):
+            // the old game object is released now (`0x14034B6C0(+28, 1,
+            // 1)`, `+28 = NONE`; H4 `0x140212350`, H2AMP `0x14020E020`),
+            // its `out` draining on it; the next update allocates the new
+            // one ([`sound_wwise_emitters`] module doc, "Playerness
+            // change").
+            let live = &self.live;
+            self.wwise_emitters.release_for_playerness(id, producer, ordinal, run, WWISE_EMITTER_IDLE_GRACE, |r| live.contains_key(&r));
+        }
+        // Record flag `0x1000`: the `out` posts on the game object the loop
+        // played on (case 4 → 5, this update), the record, still audible,
+        // goes back to state 2 and releases that game object at the next
+        // update (case 5: `0x14034B6C0(+28, 1, 1)`, or drops the owner's
+        // under flag `0x2000`), and the update after that allocates a new
+        // one with the new `player_type` and posts the start: two updates
+        // after the `out` (H4 `0x140212350`, H2AMP `0x14020E020`). Here the
+        // held loop waits one update (`restart_wait`: its game object is
+        // released in that update, `restart_waits` above), then its open
+        // gate posts the start the update after (`opens`).
+        for (index, slot) in restarts {
+            let Some(owner) = self.owners.get(index) else { continue };
+            let id = owner.id;
+            let Some(Some(l)) = owner.wwise_loops.get(slot) else { continue };
+            let (producer, ordinal, playing, path) = (l.producer, l.ordinal, l.playing, l.looping.path.clone());
+            let held = WwiseLoop { ordinal: l.ordinal, producer: l.producer, looping: Arc::clone(&l.looping), marker: l.marker.clone(), effect: None, playing: None, stopping_post: None, stopping: false, sent: None, waiting: true, retry: None, failures: 0, player_object: false, restart_wait: 1 };
+            let role = self.role(id, producer, ordinal, 0);
+            self.record(Some(role), playing, SilenceReason::Cancelled, format!("{path}: no longer a player on a vehicle: `out`, then a new game object (H4 0x140212350 record flag 0x1000)"));
+            // The `out` posts on the game object the loop played on; the
+            // binding stays until case 5 releases it next update.
+            self.stop_wwise_loop(index, slot, false, batch);
+            if let Some(owner) = self.owners.get_mut(index) {
+                add_wwise_loop(owner, held);
+            }
+        }
+        for (index, slot, left, open) in retries {
+            let due = u64::from(left) <= ticks;
+            if let Some(Some(l)) = self.owners.get_mut(index).and_then(|o| o.wwise_loops.get_mut(slot)) {
+                if !due {
+                    l.retry = Some(left - ticks as u32);
+                    continue;
+                }
+                l.retry = None;
+                l.sent = None;
+                l.waiting = !open;
+            }
+            if due && open {
+                self.post_wwise_start(index, slot, batch);
+            }
+        }
+        for (index, slot) in opens {
+            if let Some(Some(l)) = self.owners.get_mut(index).and_then(|o| o.wwise_loops.get_mut(slot)) {
+                l.waiting = false;
+                l.sent = None;
+            }
+            self.post_wwise_start(index, slot, batch);
+        }
+        for (index, slot) in closes {
+            let Some(owner) = self.owners.get(index) else { continue };
+            let id = owner.id;
+            let Some(Some(l)) = owner.wwise_loops.get(slot) else { continue };
+            let held = WwiseLoop { ordinal: l.ordinal, producer: l.producer, looping: Arc::clone(&l.looping), marker: l.marker.clone(), effect: None, playing: None, stopping_post: None, stopping: false, sent: None, waiting: true, retry: None, failures: 0, player_object: false, restart_wait: 0 };
+            if l.sent.is_some_and(|s| s.scale.is_some_and(|v| v != 0.0)) {
+                batch.push(SoundOp::SetGameParameter { owner: Some(self.wwise_emitters.route(id, l.producer, l.ordinal, wwise_loop_run(l))), parameter: scale_id, value: 0.0, ramp_ms: 0.0 });
+            }
+            // The record went inactive while its loop plays (H4
+            // `0x140212350` / H2AMP `0x14020E020` case 4, the record's
+            // activity, H2AMP `0x140202230`, returned 0): its track's `out`
+            // posts (`0x1402050D0` / `0x140200D10`), state 5. With no `out`
+            // the start is stopped: `StopPlayingID` over
+            // [`WWISE_STOP_PLAYING_ID_MS`] on a shared game object
+            // (`0x14034C380` / `0x140349530`) or `StopAll`, with no
+            // transition, on its own (`0x14034C1F0` / `0x1403493A0`).
+            self.stop_wwise_loop(index, slot, false, batch);
+            if let Some(owner) = self.owners.get_mut(index) {
+                add_wwise_loop(owner, held);
+            }
+        }
+        // Each loop's parameters go to its game object: an attachment
+        // loop's own when it has one (`sound_wwise_emitters`), else its
+        // owner's.
+        let (emitters, effect_scales) = (&self.wwise_emitters, &self.effect_scales);
+        for (index, owner) in self.owners.iter_mut().enumerate() {
+            if !owner.present {
+                continue;
+            }
+            let read = |name: &Option<String>| name.as_ref().and_then(|n| owner.functions.get(&n.to_ascii_lowercase()).copied());
+            // The object's velocity magnitude (H4 `0x140212350` case 4:
+            // `sqrt(v[34]² + v[35]² + v[36]²)` of the object datum, its
+            // linear velocity at `+136`; H2AMP `0x14020E020` the same): the
+            // owner's posed motion, the velocity the emitter's Doppler reads
+            // too. Not the host's `OwnerPose::speed`, a unit's ground speed
+            // for the footstep gait (absent for an in-place animation).
+            let speed = owner.velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let mut sends = Vec::new();
+            for l in owner.wwise_loops.iter().flatten() {
+                if l.stopping || l.playing.is_none() {
+                    continue;
+                }
+                let attachment = (l.producer == ProducerKind::Attachment).then(|| owner.planned.attachments.iter().find(|a| u32::from(a.ordinal) == l.ordinal)).flatten();
+                // An unsupplied function sends its authored rest result when
+                // the plan read one (as `loop_inputs`), else nothing.
+                let rest = |v: Option<f32>| v.filter(|v| v.is_finite());
+                // `looping_scale` goes to every record (H4 `0x140212350`
+                // case 4, the scale `0x1402065F0` computed): an attachment's
+                // scale function, 1 when it names none
+                // (`object_get_function_value` `0x140E43910`: string id 0 →
+                // 1); an effect loop's 1 unless its row binds scale to an
+                // event, then the effect's scale A (`0x140375D30`: row
+                // `bind scale to event` `NONE` → 1, else effect `+84`).
+                let scale = match (attachment, l.effect) {
+                    (Some(a), _) if a.primary_scale.is_some() => read(&a.primary_scale).or(rest(a.primary_rest)),
+                    (Some(_), _) => Some(1.0),
+                    (None, Some(effect)) if effect.event != u16::MAX => Some(effect_scales.get(&EffectKey { owner: index, instance: effect.instance }).copied().unwrap_or(1.0)),
+                    (None, _) => Some(1.0),
+                }
+                .map(|v| v.clamp(0.0, 1.0));
+                let alternate = attachment.and_then(|a| a.secondary_scale.as_ref().map(|_| read(&a.secondary_scale).or(rest(a.secondary_rest)).is_some_and(|v| v > 0.0)));
+                // `looping_sound_speed` only for a definition flagged
+                // `Implicit speed RPTC` on an object record (`+3 == 1`: an
+                // attachment's loop; an effect record is type 3): H4
+                // `0x140212350` case 4 tests definition flag `0x2000` then
+                // the record type; H2AMP `0x14020E020` the same.
+                let speed = (l.looping.flags.implicit_speed_rtpc && l.producer == ProducerKind::Attachment).then_some(if speed.is_finite() { speed } else { 0.0 });
+                sends.push(WwiseLoopParameters { scale, speed, alternate });
+            }
+            let mut i = 0;
+            for l in owner.wwise_loops.iter_mut().flatten() {
+                if l.stopping || l.playing.is_none() {
+                    continue;
+                }
+                let Some(now) = sends.get(i).copied() else { break };
+                i += 1;
+                let before = l.sent;
+                let target = emitters.route(owner.id, l.producer, l.ordinal, wwise_loop_run(l));
+                if let Some(scale) = now.scale
+                    && before.is_none_or(|b| b.scale.is_none_or(|s| (s - scale).abs() > 1e-4))
+                {
+                    batch.push(SoundOp::SetGameParameter { owner: Some(target), parameter: scale_id, value: scale, ramp_ms: 0.0 });
+                }
+                if let Some(speed) = now.speed
+                    && before.is_none_or(|b| b.speed.is_none_or(|s| (s - speed).abs() > 1e-3))
+                {
+                    batch.push(SoundOp::SetGameParameter { owner: Some(target), parameter: speed_id, value: speed, ramp_ms: 0.0 });
+                }
+                if let Some(alternate) = now.alternate
+                    && before.is_none_or(|b| b.alternate != Some(alternate))
+                {
+                    batch.push(SoundOp::SetGameParameter { owner: Some(target), parameter: alternate_id, value: if alternate { 1.0 } else { 0.0 }, ramp_ms: 0.0 });
+                }
+                l.sent = Some(now);
+            }
+        }
+    }
+
+    /// Mark a Wwise loop done (its slot is freed by the next prune).
+    fn finish_wwise_loop(&mut self, index: usize, slot: usize) {
+        if let Some(Some(l)) = self.owners.get_mut(index).and_then(|o| o.wwise_loops.get_mut(slot)) {
+            l.stopping = true;
+        }
+    }
+
+    /// Stop a Wwise loop: post its first track's `out` event on the same
+    /// emitter (native.md §2, reference +56); the event's own actions stop
+    /// what the start played (valhalla-scope.md: the Stop event completes
+    /// at dispatch while the targeted voice fades). An effect's end posts
+    /// the `out` event whether it expired or was cancelled
+    /// (h2amp-sequential.md #5: one stop message either way). `deleted`:
+    /// the loop's record is deleted (its owner removed, a reconcile
+    /// replacing it: H4 `0x140206400`), which posts no `out`. Without an
+    /// `out` event, or with the record deleted, the start post takes the
+    /// game's stop of the record's game object
+    /// ([`Self::wwise_record_stop_ms`]): every stop intent (an effect's end
+    /// or its event's exit, message 32 `0x140205FD0`; the playerness
+    /// restart; the gate closing) takes the case-4 stop (H4 `0x140212350`,
+    /// H2AMP `0x14020E020`): `StopPlayingID` over
+    /// [`WWISE_STOP_PLAYING_ID_MS`] on a shared game object (`0x14034C380` /
+    /// `0x140349530`), or `StopAll`, with no transition, on its own
+    /// (`0x14034C1F0` / `0x1403493A0`).
+    fn stop_wwise_loop(&mut self, index: usize, slot: usize, deleted: bool, batch: &mut SoundBatch) {
+        let Some(Some(l)) = self.owners.get(index).and_then(|o| o.wwise_loops.get(slot)) else { return };
+        if l.stopping {
+            return;
+        }
+        // A loop waiting to retry its start has nothing playing either.
+        let (looping, playing, marker, producer, ordinal, waiting) = (Arc::clone(&l.looping), l.playing, l.marker.clone(), l.producer, l.ordinal, l.waiting || (l.retry.is_some() && l.playing.is_none()));
+        let owner_id = self.owners[index].id;
+        self.finish_wwise_loop(index, slot);
+        // A start still waiting to retry is dropped (and its retry in
+        // flight cancelled): the stop supersedes it.
+        let mut dropped = Vec::new();
+        self.delayed_posts.retain(|d| {
+            let mine = d.post.owner == index && d.post.wwise_loop == Some(slot);
+            if mine {
+                dropped.extend(d.pending);
+            }
+            !mine
+        });
+        for request in dropped {
+            if Some(request) != playing {
+                batch.push(SoundOp::Cancel { request, fade_ms: 0.0 });
+            }
+        }
+        if waiting {
+            // Held by its gate: nothing was posted, so nothing is stopped.
+            return;
+        }
+        let track = looping.tracks.first();
+        let out = track.and_then(|t| t.out.clone()).and_then(|path| self.sound_for(&path));
+        let role = self.role(owner_id, producer, ordinal, 1);
+        match (deleted, out) {
+            (false, Some(sound)) => {
+                if let Some(request) = self.post_sound(index, &sound, marker, self.now, role, false, Some(slot), batch) {
+                    if let Some(post) = self.wwise_posts.get_mut(&request) {
+                        post.stop = true;
+                    }
+                    if let Some(Some(l)) = self.owners.get_mut(index).and_then(|o| o.wwise_loops.get_mut(slot)) {
+                        l.stopping_post = Some(request);
+                    }
+                }
+            }
+            (deleted, out) => {
+                // No `out` (the case-4 stop) or a deleted record: the
+                // stop of the record's game object.
+                if let Some(request) = playing {
+                    let fade_ms = self.wwise_record_stop_ms(request);
+                    if !deleted && out.is_none() {
+                        let how = if fade_ms > 0.0 { "StopPlayingID over 600 ms on its owner's game object (0x14034C380 / 0x140349530)" } else { "StopAll on its own game object, no transition (0x14034C1F0 / 0x1403493A0)" };
+                        self.record(Some(role), playing, SilenceReason::Cancelled, format!("{}: no `out` event; the start post is stopped by {how} (H4 0x140212350 / H2AMP 0x14020E020 case 4)", looping.path));
+                    }
+                    batch.push(SoundOp::Cancel { request, fade_ms });
+                } else if !deleted && out.is_none() {
+                    self.record(Some(role), playing, SilenceReason::Cancelled, format!("{}: no `out` event; nothing is playing to stop (H4 0x140212350 / H2AMP 0x14020E020 case 4)", looping.path));
+                }
+            }
+        }
+    }
+
+    /// A Wwise post ended: retry its fallback event once when the event was
+    /// unknown, and retry the loop it started while the loop is still
+    /// wanted ([`WwiseLoop::retry`]).
+    ///
+    /// A failed start (unknown event or unavailable bank) of a sound with
+    /// `delay start if sound bank not loaded` is queued instead
+    /// ([`DelayedPost`], retried by [`Self::update_delayed_posts`]); a
+    /// loop's start also takes its loop's own retry, since the game's post
+    /// returns 0 after queueing (H4 360 `SoundPostEvent` `0x82F816F8`).
+    /// Without the flag, a fallback posts at once (wwise.md "Dispatch" 2:
+    /// `0x40`, a fallback present), and only its failure is the loop's.
+    fn wwise_post_ended(&mut self, request: RequestId, post: WwisePost, reason: SilenceReason, batch: &mut SoundBatch) {
+        let present = self.owners.get(post.owner).is_some_and(|o| o.present);
+        let failed = matches!(reason, SilenceReason::UnknownEvent | SilenceReason::BankUnavailable);
+        let unlink = |world: &mut SoundWorld| {
+            if let Some(slot) = post.wwise_loop
+                && let Some(Some(l)) = world.owners.get_mut(post.owner).and_then(|o| o.wwise_loops.get_mut(slot))
+            {
+                if l.playing == Some(request) {
+                    l.playing = None;
+                }
+                if l.stopping_post == Some(request) {
+                    l.stopping_post = None;
+                }
+            }
+        };
+        if post.delayed {
+            // A delayed retry: a failure leaves its entry counting down (the
+            // feedback cleared the entry's retry). It never became a loop's
+            // start: the entry posts on the game object the loop had when
+            // it queued, which the loop's own retry has since replaced (H4
+            // 360 `UpdateDelayedSounds` `0x82F5EF20` posts on the entry's
+            // emitter; `update_potentially_audible_looping_sound`
+            // `0x82F88998` keeps only its own post's playing id, `+40`).
+            return;
+        }
+        // Only a start queues (the start gate `0x140204DF0` / `0x140200A30`
+        // enqueues on `0x1000`); a stop post's failure takes the fallback at
+        // once (`0x1402050D0` / `0x140200D10`, wwise.md "Dispatch" 2 and 4).
+        if failed && present && !post.stop && post.sound.events.delay_if_bank_missing && !post.event.is_empty() {
+            self.schedule_loop_retry(post.owner, post.wwise_loop, request, reason);
+            unlink(self);
+            let fallback = post.fallback.clone();
+            let detail = format!("{}: `{}` failed ({}); retrying every {DELAYED_POST_RETRY_EVERY} updates for {DELAYED_POST_UPDATES} before the fallback (`delay start if sound bank not loaded`, wwise.md)", post.sound.path, post.event, reason.label());
+            self.record(Some(post.role), Some(request), reason, detail);
+            self.delayed_posts.push(DelayedPost { post: WwisePost { fallback: None, delayed: true, ..post }, fallback, countdown: DELAYED_POST_UPDATES, pending: None });
+            return;
+        }
+        // A failed post (the event unknown, or its bank not loaded: either
+        // way the native post returns no playing id) with a fallback (`0x40`)
+        // posts the fallback once, at once (wwise.md "Dispatch" 2 and 4).
+        if failed
+            && present
+            && let Some(fallback) = post.fallback.clone()
+        {
+            let retry = WwisePost { fallback: None, ..post.clone() };
+            let retried = self.post_event(retry, fallback.clone(), self.now, batch);
+            self.record(Some(post.role), Some(retried), reason, format!("{}: `{}` failed ({}); posting the fallback event `{fallback}` once", post.sound.path, post.event, reason.label()));
+            if let Some(slot) = post.wwise_loop
+                && let Some(Some(l)) = self.owners.get_mut(post.owner).and_then(|o| o.wwise_loops.get_mut(slot))
+            {
+                if l.playing == Some(request) {
+                    l.playing = Some(retried);
+                } else if l.stopping_post == Some(request) {
+                    l.stopping_post = Some(retried);
+                }
+            }
+            return;
+        }
+        // The loop's start (its primary, or the fallback that replaced it)
+        // ended: a still-wanted loop posts it again ([`WwiseLoop::retry`]);
+        // an ended one-shot is never replayed (valhalla-package.md #3).
+        if present {
+            self.schedule_loop_retry(post.owner, post.wwise_loop, request, reason);
+        }
+        if let Some(slot) = post.wwise_loop
+            && let Some(Some(l)) = self.owners.get_mut(post.owner).and_then(|o| o.wwise_loops.get_mut(slot))
+        {
+            if l.playing == Some(request) {
+                // Gone with its owner, or already stopping: nothing to stop.
+                l.playing = None;
+                l.stopping = true;
+            }
+            if l.stopping_post == Some(request) {
+                l.stopping_post = None;
+            }
+        }
+    }
+
+    /// A Wwise loop's start post `request` ended while its loop (`owner`'s
+    /// slot `wwise_loop`) is still wanted: the loop posts its start again
+    /// ([`WwiseLoop::retry`]). A post that failed (`reason` an unknown
+    /// event or an unavailable bank: the game's native post returned 0,
+    /// state 6) takes the backoff of [`loop_retry_wait`]; any other end is
+    /// a start that posted and went inactive later (state 4 → 5 → 2), and
+    /// its post had zeroed the failures. Nothing for any other post, or a
+    /// loop that is stopping.
+    fn schedule_loop_retry(&mut self, owner: usize, wwise_loop: Option<usize>, request: RequestId, reason: SilenceReason) {
+        let Some(slot) = wwise_loop else { return };
+        let Some(o) = self.owners.get_mut(owner) else { return };
+        let owner_id = o.id;
+        let Some(Some(l)) = o.wwise_loops.get_mut(slot) else { return };
+        if l.stopping || l.playing != Some(request) {
+            return;
+        }
+        l.playing = None;
+        let failed = matches!(reason, SilenceReason::UnknownEvent | SilenceReason::BankUnavailable);
+        let updates = if failed {
+            let wait = if l.looping.flags.dont_delay_retries { 0 } else { loop_retry_wait(l.failures).max(0) };
+            l.failures = l.failures.wrapping_add(1);
+            2 + u32::from(wait.unsigned_abs())
+        } else {
+            l.failures = 0;
+            3
+        };
+        l.retry = Some(updates);
+        let (path, producer, ordinal) = (l.looping.path.clone(), l.producer, l.ordinal);
+        let role = self.role(owner_id, producer, ordinal, 0);
+        let how = if failed { "failed" } else { "ended" };
+        self.record(Some(role), Some(request), reason, format!("{path}: its start {how} ({}) while the loop is wanted; it posts again in {updates} updates (H4 0x140212350 / H2AMP 0x14020E020)", reason.label()));
+    }
+
+    /// Count down the delayed Wwise posts over `ticks` game updates
+    /// (wwise.md "Dispatch" 3; H2AMP `0x1403471F0`): each update decrements
+    /// the count; while it is positive and the emitter exists, a count that
+    /// is a multiple of [`DELAYED_POST_RETRY_EVERY`] retries the event (one
+    /// retry in flight at a time; one that posts ends the entry); at zero
+    /// the fallback event is posted once, if the sound has one, and the
+    /// entry ends; an emitter that is gone ends it.
+    fn update_delayed_posts(&mut self, ticks: u64, batch: &mut SoundBatch) {
+        for _ in 0..ticks.min(u64::from(DELAYED_POST_UPDATES.unsigned_abs()) + 1) {
+            if self.delayed_posts.is_empty() {
+                return;
+            }
+            let entries = std::mem::take(&mut self.delayed_posts);
+            let mut kept = Vec::with_capacity(entries.len());
+            for mut entry in entries {
+                entry.countdown -= 1;
+                let present = self.owners.get(entry.post.owner).is_some_and(|o| o.present);
+                if !present {
+                    continue;
+                }
+                if entry.countdown > 0 {
+                    if entry.pending.is_none() && entry.countdown % DELAYED_POST_RETRY_EVERY == 0 {
+                        let event = entry.post.event.clone();
+                        entry.pending = Some(self.post_event(entry.post.clone(), event, self.now, batch));
+                    }
+                    kept.push(entry);
+                    continue;
+                }
+                match entry.fallback.take() {
+                    Some(fallback) => {
+                        let post = WwisePost { delayed: false, fallback: None, ..entry.post.clone() };
+                        let posted = self.post_event(post, fallback.clone(), self.now, batch);
+                        self.record(Some(entry.post.role), Some(posted), SilenceReason::UnknownEvent, format!("{}: delayed start expired; posting the fallback event `{fallback}`", entry.post.sound.path));
+                    }
+                    None => {
+                        self.record(Some(entry.post.role), None, SilenceReason::BankUnavailable, format!("{}: delayed start of `{}` expired with no fallback", entry.post.sound.path, entry.post.event));
+                        // [traced: an expired entry is only deleted (H4 360
+                        // `UpdateDelayedSounds` `0x82F5EF20`); a loop's start
+                        // is retried by the loop itself (`WwiseLoop::retry`),
+                        // not by its entry.]
+                    }
+                }
+            }
+            // Entries added while posting (none today) keep their place.
+            kept.append(&mut self.delayed_posts);
+            self.delayed_posts = kept;
+        }
+    }
+
+    /// A delayed post's retry in flight: a failure frees the entry to retry
+    /// again; any other news of it (admitted, playing, ended otherwise) is
+    /// the start the game's retry would have made, and ends the entry.
+    fn delayed_post_feedback(&mut self, f: &PlaybackFeedback) {
+        let Some(request) = f.request() else { return };
+        let Some(i) = self.delayed_posts.iter().position(|d| d.pending == Some(request)) else { return };
+        match f {
+            PlaybackFeedback::Ended { reason: SilenceReason::UnknownEvent | SilenceReason::BankUnavailable, .. } => self.delayed_posts[i].pending = None,
+            _ => {
+                self.delayed_posts.remove(i);
+            }
+        }
+    }
+
+    /// Which present owner each planned owner continues, if any (spec §3.3:
+    /// a row number cannot identify a producer across a reload; ambiguous
+    /// identity means retire and recreate, even at the same index;
+    /// host-owners.md #1).
+    ///
+    /// Identity is the definition, the placement's name when both sides
+    /// have one, and the placement's tag and type; the row and the
+    /// transform locate it:
+    /// 1. the same row and the same transform: the same owner;
+    /// 2. another row of the same tag and type with exactly the same
+    ///    transform: the same owner, moved by a deletion or insertion above
+    ///    it (a known deletion preserves its peer);
+    /// 3. the same row with a new transform: the same owner, edited in
+    ///    place, unless its old transform is exactly another planned
+    ///    owner's (its row now holds a peer): then it is ambiguous, and the
+    ///    planned owner starts fresh.
+    ///
+    /// Children follow their root's match: a child continues the old child
+    /// at the same slot path under the root its new root continues.
+    ///
+    /// With the host's known row `edits` (host-owners.md #1), an owner of an
+    /// edited source block continues only the planned owner at its remapped
+    /// row ([`remap_locator`]: a deletion shifts the rows after it, an
+    /// insertion those at and after it), with the same definition; a deleted
+    /// or replaced row's owner, or one whose remapped row now holds another
+    /// definition, is retired and the planned owner starts fresh. Those
+    /// blocks never fall back to the transform guesses above.
+    fn match_owners(&self, planned: &[PlannedOwner], edits: &[RowEdit]) -> Vec<Option<usize>> {
+        let mut claimed = vec![false; self.owners.len()];
+        let mut out: Vec<Option<usize>> = vec![None; planned.len()];
+        let edited = |l: &OwnerLocator| edits.iter().any(|e| e.touches(l));
+        // 0. Known edits: the remapped row, or nothing.
+        for (o, owner) in self.owners.iter().enumerate() {
+            if !owner.present || !edited(&owner.planned.locator) {
+                continue;
+            }
+            claimed[o] = true;
+            let Some(row) = remap_locator(&owner.planned.locator, edits) else { continue };
+            if let Some(i) = (0..planned.len()).find(|&i| out[i].is_none() && planned[i].locator == row && planned[i].definition == owner.planned.definition) {
+                out[i] = Some(o);
+            }
+        }
+        let skip: Vec<bool> = planned.iter().map(|p| edited(&p.locator)).collect();
+        let compatible = |o: &WorldOwner, p: &PlannedOwner| {
+            o.present
+                && o.planned.definition == p.definition
+                && match (&o.planned.name, &p.name) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => true,
+                }
+        };
+        let same_block = |a: &OwnerLocator, b: &OwnerLocator| match (a, b) {
+            (OwnerLocator::Placement { source: sa, kind: ka, .. }, OwnerLocator::Placement { source: sb, kind: kb, .. }) => sa.eq_ignore_ascii_case(sb) && ka == kb,
+            _ => false,
+        };
+        let roots: Vec<usize> = (0..planned.len()).filter(|&i| !matches!(planned[i].locator, OwnerLocator::Child { .. })).collect();
+        // 1. Same row, same transform.
+        for &i in &roots {
+            if skip[i] {
+                continue;
+            }
+            let p = &planned[i];
+            if let Some(o) = (0..self.owners.len()).find(|&o| !claimed[o] && compatible(&self.owners[o], p) && self.owners[o].planned.locator == p.locator && self.owners[o].planned.transform == p.transform) {
+                claimed[o] = true;
+                out[i] = Some(o);
+            }
+        }
+        // 2. Moved to another row, transform unchanged.
+        for &i in &roots {
+            if out[i].is_some() || skip[i] {
+                continue;
+            }
+            let p = &planned[i];
+            if let Some(o) = (0..self.owners.len()).find(|&o| !claimed[o] && compatible(&self.owners[o], p) && same_block(&self.owners[o].planned.locator, &p.locator) && self.owners[o].planned.transform == p.transform) {
+                claimed[o] = true;
+                out[i] = Some(o);
+            }
+        }
+        // 3. Edited in place, unless its old transform names a peer.
+        for &i in &roots {
+            if out[i].is_some() || skip[i] {
+                continue;
+            }
+            let p = &planned[i];
+            let Some(o) = (0..self.owners.len()).find(|&o| !claimed[o] && compatible(&self.owners[o], p) && self.owners[o].planned.locator == p.locator) else { continue };
+            let old = &self.owners[o].planned;
+            let ambiguous = roots.iter().any(|&j| j != i && planned[j].transform == old.transform && planned[j].definition == old.definition && same_block(&planned[j].locator, &old.locator));
+            if !ambiguous {
+                claimed[o] = true;
+                out[i] = Some(o);
+            }
+        }
+        // Children, shallowest first, under their roots' matches.
+        let mut children: Vec<usize> = (0..planned.len()).filter(|&i| matches!(planned[i].locator, OwnerLocator::Child { .. })).collect();
+        children.sort_by_key(|&i| locator_depth(&planned[i].locator));
+        for i in children {
+            let p = &planned[i];
+            let root = locator_root(&p.locator);
+            let Some(old_root) = roots.iter().find(|&&j| planned[j].locator == *root).and_then(|&j| out[j]).map(|o| self.owners[o].planned.locator.clone()) else { continue };
+            let wanted = with_locator_root(&p.locator, &old_root);
+            if let Some(o) = (0..self.owners.len()).find(|&o| !claimed[o] && compatible(&self.owners[o], p) && self.owners[o].planned.locator == wanted) {
+                claimed[o] = true;
+                out[i] = Some(o);
+            }
+        }
+        out
+    }
+
+    /// Replace the plan (an edit, a variant change, a zone change): owners
+    /// that continue an existing one ([`Self::match_owners`]) keep their
+    /// identity and phase; changed loops are retired and recreated; vanished
+    /// owners are removed; new owners start (spec §3.3).
+    pub fn reconcile(&mut self, plan: Arc<SoundPlan>) -> SoundBatch {
+        self.reconcile_with_edits(plan, &[])
+    }
+
+    /// [`Self::reconcile`] with the placement row changes the host knows of
+    /// ([`RowEdit`]; host-owners.md #1): a known deletion preserves the
+    /// shifted peer by its row, never by a guess, and a replaced row starts
+    /// fresh. A Wwise plan whose postable sounds changed loads its banks
+    /// again (contract 3).
+    pub fn reconcile_with_edits(&mut self, plan: Arc<SoundPlan>, edits: &[RowEdit]) -> SoundBatch {
+        let mut batch = self.batch();
+        let old = std::mem::replace(&mut self.plan, plan);
+        if self.is_wwise() && self.installed && (wwise_sounds(&old) != wwise_sounds(&self.plan) || old.zone_set != self.plan.zone_set || old.scenario != self.plan.scenario) {
+            let load = self.load_banks();
+            batch.push(load);
+        }
+        let toggled = self.plan.settings.player_controlled != self.settings.player_controlled;
+        self.settings = self.plan.settings.clone();
+        self.register_media(&mut batch);
+        let mut keep = vec![false; self.owners.len()];
+        let planned: Vec<PlannedOwner> = self.plan.owners.clone();
+        let matches = self.match_owners(&planned, edits);
+        for (p, existing) in planned.into_iter().zip(matches) {
+            match existing {
+                Some(index) => {
+                    keep[index] = true;
+                    // A transform edit keeps the owner and its phase, and
+                    // moves it (host-owners.md #2); a host pose may follow.
+                    if self.owners[index].planned.transform != p.transform {
+                        let owner = &mut self.owners[index];
+                        owner.transform = p.transform;
+                        owner.markers = planned_markers(&p, &p.transform);
+                    }
+                    let changed_attachments = self.owners[index].planned.attachments != p.attachments;
+                    // A loop is replaced when its definition or any sound
+                    // under it changed (a `.sound` edit included: spec §3.3
+                    // "Shared tag edit"; audit group 3 kits #3); an
+                    // unaffected loop keeps its voices and phase.
+                    let definitions_changed = self.owners[index].loops.iter().flatten().any(|l| l.effect.is_none() && loop_changed(&old, &self.plan, &l.looping.path));
+                    self.owners[index].planned = p;
+                    let wwise_changed = self.owners[index].wwise_loops.iter().flatten().any(|l| l.effect.is_none() && loop_changed(&old, &self.plan, &l.looping.path));
+                    if changed_attachments || definitions_changed || wwise_changed {
+                        // Only the attachments are replaced: an effect run's
+                        // loops belong to the run and end with it. The edit
+                        // is the host's (the game has no live tag edit); the
+                        // replaced attachments' records are deleted as the
+                        // game deletes a record, so their loops stop as a
+                        // deleted record's do: a classic loop is cut
+                        // ([`SOURCE_LOSS_STOP`]); a Wwise loop's record
+                        // takes its game object's stop
+                        // ([`Self::wwise_record_stop_ms`]).
+                        let n = self.owners[index].loops.len();
+                        for slot in 0..n {
+                            if self.owners[index].loops[slot].as_ref().is_some_and(|l| !l.stopping && l.effect.is_none()) {
+                                self.drive_loop(index, slot, LoopDrive::Stop(SOURCE_LOSS_STOP), &mut batch);
+                            }
+                        }
+                        for slot in 0..self.owners[index].wwise_loops.len() {
+                            if self.owners[index].wwise_loops[slot].as_ref().is_some_and(|l| l.effect.is_none()) {
+                                self.stop_wwise_loop(index, slot, true, &mut batch);
+                            }
+                        }
+                        // The replaced attachments' records are deleted:
+                        // their own game objects are cut and released
+                        // (H4 `0x140206400`), so the new loops get new ones.
+                        self.delete_attachment_loop_records(index, &mut batch);
+                        self.start_owner_loops(index, &mut batch);
+                    }
+                }
+                None => {
+                    let index = self.create_owner(p);
+                    keep.push(true);
+                    self.register_wwise_owner(index, &mut batch);
+                    self.start_owner_loops(index, &mut batch);
+                }
+            }
+        }
+        if toggled {
+            self.resend_player_switches();
+            batch.ops.append(&mut self.pending_ops);
+        }
+        for (index, keep) in keep.into_iter().enumerate() {
+            if !keep && self.owners.get(index).is_some_and(|o| o.present) {
+                self.remove_owner(index, &mut batch);
+            }
+        }
+        self.reconcile_definitions(&old, &mut batch);
+        self.prune_finished_loops();
+        batch
+    }
+
+    /// The rest of a shared tag edit (spec §3.3 "Shared tag edit": retarget
+    /// compatible parameters, replace incompatible sources): a one-shot not
+    /// yet started whose `.sound` changed is cancelled (its media belongs
+    /// to the old revision; recorded `Stale`), one already playing finishes;
+    /// an ambience handle whose loop or sounds changed is replaced (cut and
+    /// started again from the new definitions at the handle's gain). Owner
+    /// loops are replaced by [`Self::reconcile_with_edits`]; voices nothing
+    /// changed under keep playing.
+    fn reconcile_definitions(&mut self, old: &SoundPlan, batch: &mut SoundBatch) {
+        let plan = Arc::clone(&self.plan);
+        let (gone, kept): (Vec<HeldStart>, Vec<HeldStart>) = std::mem::take(&mut self.held).into_iter().partition(|h| sound_changed(old, &plan, &h.live.sound.path));
+        self.held = kept;
+        for h in gone {
+            self.record(Some(h.role), Some(h.request), SilenceReason::Stale, format!("{}: the sound changed before it started", h.live.sound.path));
+        }
+        let mut stale: Vec<RequestId> = self.live.iter().filter(|(_, r)| !r.started && !r.persistent && matches!(r.kind, RequestKind::Impulse { .. }) && sound_changed(old, &plan, &r.sound.path)).map(|(id, _)| *id).collect();
+        stale.sort();
+        for request in stale {
+            // A Wwise loop's own posts are left to its loop.
+            if self.wwise_posts.get(&request).is_some_and(|p| p.wwise_loop.is_some()) {
+                continue;
+            }
+            batch.push(SoundOp::Cancel { request, fade_ms: 0.0 });
+            self.admission.release(request.serial);
+            self.wwise_posts.remove(&request);
+            self.external_sources.remove(&request);
+            if let Some(r) = self.live.remove(&request) {
+                self.record(Some(r.role), Some(request), SilenceReason::Stale, format!("{}: the sound changed before it started", r.sound.path));
+            }
+        }
+        let mut handles: Vec<(u32, String, bool)> = self.environment.background_paths.iter().filter(|(_, (path, _))| loop_changed(old, &plan, path)).map(|(id, (path, inside))| (*id, path.clone(), *inside)).collect();
+        handles.sort_by_key(|(id, _, _)| *id);
+        for (id, path, inside) in handles {
+            stop_background(self, id, false, batch);
+            start_background(self, id, &path, inside, batch);
+        }
+    }
+
+    /// Close the world: stop every loop, cancel queued one-shots and tell the
+    /// session to retire it. Nothing more is published after this.
+    pub fn retire(&mut self) -> SoundBatch {
+        let mut batch = self.batch();
+        for index in 0..self.owners.len() {
+            for slot in 0..self.owners[index].loops.len() {
+                self.drive_loop(index, slot, LoopDrive::Stop(LoopStop::Fade(WORLD_RETIRE_FADE_MS)), &mut batch);
+            }
+        }
+        let requests: Vec<RequestId> = self.live.keys().copied().collect();
+        let mut requests = requests;
+        requests.sort();
+        for request in requests {
+            batch.push(SoundOp::Cancel { request, fade_ms: WORLD_RETIRE_FADE_MS });
+        }
+        self.held.clear();
+        // The session retires the world's emitters with it.
+        self.draining_emitters.clear();
+        self.wwise_emitters.clear();
+        self.retired = true;
+        batch
+    }
+
+    /// Pause or resume the scene (spec §4.3: explicit pause freezes the
+    /// world's transport and retains phase).
+    pub fn set_paused(&mut self, paused: bool) -> SoundBatch {
+        self.paused = paused;
+        let mut batch = self.batch();
+        batch.push(SoundOp::SetPaused { paused, fade_ms: 30.0 });
+        batch
+    }
+
+    /// The inspector's view.
+    pub fn snapshot(&self) -> WorldSnapshot {
+        WorldSnapshot {
+            owners: self
+                .owners
+                .iter()
+                .filter(|o| o.present)
+                .map(|o| OwnerSnapshot {
+                    owner: o.id,
+                    locator: o.planned.locator.clone(),
+                    definition: o.planned.definition.clone(),
+                    position: [o.transform[9], o.transform[10], o.transform[11]],
+                    roles: o
+                        .loops
+                        .iter()
+                        .flatten()
+                        .map(|l| RoleSnapshot { role: RoleId { owner: o.id, producer: l.producer, ordinal: l.ordinal, part: 0 }, looping: l.looping.path.clone(), tracks: l.controller.snapshot() })
+                        .chain(o.wwise_loops.iter().flatten().map(|l| RoleSnapshot { role: RoleId { owner: o.id, producer: l.producer, ordinal: l.ordinal, part: 0 }, looping: l.looping.path.clone(), tracks: Vec::new() }))
+                        .collect(),
+                })
+                .collect(),
+            live_requests: self.live.len(),
+            environment: self.environment.selection.reason.clone(),
+            recent: self.recent.iter().cloned().collect(),
+            ignored_feedback: self.ignored_feedback,
+            voices: {
+                let mut voices: Vec<VoiceTrace> = self.doppler.iter().filter_map(|(request, doppler)| self.live.get(request).map(|r| VoiceTrace { request: *request, role: r.role, doppler: *doppler })).collect();
+                voices.sort_by_key(|v| v.request);
+                voices
+            },
+        }
+    }
+
+    /// The world point of an owner's marker, for the overlay.
+    pub fn owner_marker_point(&self, owner: OwnerId, marker: Option<&str>) -> Option<[f32; 3]> {
+        self.owners.iter().find(|o| o.id == owner).map(|o| Self::owner_point(o, marker))
+    }
+
+    /// Transform a point by an owner's transform (for hosts placing
+    /// children before posing).
+    pub fn owner_transform_point(&self, owner: OwnerId, p: [f32; 3]) -> Option<[f32; 3]> {
+        self.owners.iter().find(|o| o.id == owner).map(|o| transform_point(&o.transform, p))
+    }
+}
+
+enum LoopDrive<'a> {
+    Start,
+    Update,
+    Feedback(&'a PlaybackFeedback),
+    Stop(LoopStop),
+    /// Reach: bring a culled track back with a new voice
+    /// ([`LoopingSoundController::restore_culled`]).
+    Restore(u16),
+    /// Halo 2: a start refresh that found the shared loop running plays
+    /// each track's `in` again ([`LoopingSoundController::replay_in`]).
+    ReplayIn,
+    /// Halo 2: a start refresh that found the loop still stopping runs it
+    /// again (`0x4F3B30` state 0 on a loop whose `+82` is 2, then `+82 =
+    /// 0`; [`LoopingSoundController::resume_from_stop`]).
+    Resume,
+    /// Halo 2: a continue refresh that found the loop still stopping runs
+    /// it again with no `in` (`0x4F3B30` state 1, then `+82 = 1`;
+    /// [`LoopingSoundController::continue_from_stop`]).
+    ResumeContinue,
+}
+
+/// The placement (or standalone root) a locator descends from.
+fn locator_root(locator: &OwnerLocator) -> &OwnerLocator {
+    match locator {
+        OwnerLocator::Child { parent, .. } => locator_root(parent),
+        other => other,
+    }
+}
+
+/// How many attachment slots below its root a locator is.
+fn locator_depth(locator: &OwnerLocator) -> usize {
+    match locator {
+        OwnerLocator::Child { parent, .. } => 1 + locator_depth(parent),
+        _ => 0,
+    }
+}
+
+/// `locator` with its root replaced by `root` (the same slot path).
+fn with_locator_root(locator: &OwnerLocator, root: &OwnerLocator) -> OwnerLocator {
+    match locator {
+        OwnerLocator::Child { parent, slot } => OwnerLocator::Child { parent: Box::new(with_locator_root(parent, root)), slot: *slot },
+        _ => root.clone(),
+    }
+}
+
+/// The world's owners as [`crate::sound::sound_wwise_emitters::loop_emitter_is_player`]
+/// sees them. The preview's only player is the unit the "Player
+/// controlled" toggle describes ([`SoundWorld::is_player`]: the standalone
+/// root, when it is a unit), so a vehicle has a player in it exactly when
+/// it is that root; parents come from the owners' child locators.
+struct WorldPlayerness<'a>(&'a SoundWorld);
+
+impl crate::sound::sound_wwise_emitters::PlayernessOwners for WorldPlayerness<'_> {
+    fn count(&self) -> usize {
+        self.0.owners.len()
+    }
+
+    fn is_vehicle(&self, index: usize) -> bool {
+        self.0.owners.get(index).is_some_and(|o| o.planned.kind == Some(ObjectTypeKey::from(ObjectType::Vehicle)))
+    }
+
+    fn parent(&self, index: usize) -> Option<usize> {
+        let OwnerLocator::Child { parent, .. } = &self.0.owners.get(index)?.planned.locator else { return None };
+        self.0.owners.iter().position(|o| o.present && o.planned.locator == **parent)
+    }
+
+    fn is_player_unit(&self, index: usize) -> bool {
+        self.0.is_player(index)
+    }
+
+    fn player_in_vehicle(&self, index: usize) -> bool {
+        self.0.is_player(index)
+    }
+}
+
+/// The function that closes an attachment's activity gate on `owner`, if
+/// any: its primary scale function when the host has not supplied it and
+/// it has no active rest result, else its `turn off with` function when
+/// that is not supplied (the same rule as [`SoundWorld::loop_inputs`];
+/// producer-state.md: an occupied seat at zero passes, an empty one does
+/// not; vehicle-inputs.md: idle vehicles stay at their rest result).
+fn attachment_gate(owner: &WorldOwner, a: &crate::sound::sound_scene::PlannedAttachment) -> Option<String> {
+    let read = |name: &Option<String>| name.as_ref().and_then(|n| owner.functions.get(&n.to_ascii_lowercase()).copied());
+    if let Some(name) = &a.primary_scale
+        && read(&a.primary_scale).is_none()
+        && a.primary_rest.filter(|v| v.is_finite()).is_none()
+    {
+        return Some(name.clone());
+    }
+    if let Some(gate) = a.turn_off_with.as_ref().filter(|g| !g.is_empty())
+        && read(&a.turn_off_with).is_none()
+    {
+        return Some(gate.clone());
+    }
+    None
+}
+
+/// Whether the sound `path` differs between `old` and `new` (added,
+/// removed, or edited: its definition, media stamps included, or its Halo 2
+/// remastered redirect's).
+fn sound_changed(old: &SoundPlan, new: &SoundPlan, path: &str) -> bool {
+    let key = path.to_ascii_lowercase();
+    match (new.sounds.get(&key), old.sounds.get(&key)) {
+        (Some(a), Some(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return false;
+            }
+            if **a != **b {
+                return true;
+            }
+            match a.remastered.as_deref() {
+                Some(redirect) if !redirect.eq_ignore_ascii_case(path) => {
+                    let r = redirect.to_ascii_lowercase();
+                    match (new.sounds.get(&r), old.sounds.get(&r)) {
+                        (Some(x), Some(y)) => !Arc::ptr_eq(x, y) && **x != **y,
+                        (None, None) => false,
+                        _ => true,
+                    }
+                }
+                _ => false,
+            }
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// Whether the loop `path` or any sound under it (each track's pieces,
+/// each detail's sound, a Halo 2 remastered peer's) differs between `old`
+/// and `new`.
+/// Whether `game` creates a loop's track sound only when a listener is
+/// within the sound's maximum distance of the loop's source (see
+/// [`LoopContext::track_sound_gate`]): Halo 2 (`halo2_tag_test` `0x4F2010`
+/// → `0x433370`) and Halo 3 (Ares `looping_sound_new_sound` →
+/// `source_really_audible`). ODST is not assumed to share it (its loop path
+/// differs from Ares elsewhere: classic.md "apply the per-build results");
+/// Reach gates the whole attachment's refresh instead
+/// ([`SoundWorld::reach_attachment_in_range`]); Halo CE was not read.
+/// (Halo 2 gates the attachment's refresh as well,
+/// [`SoundWorld::h2_attachment_refreshes`].)
+fn track_sounds_gate_on_range(game: GameId) -> bool {
+    // ODST traced: `atlas_tag_test` `0x140571250` → `0x14033D700`, as Ares
+    // (crate::sound::sound_loops_halo3).
+    matches!(game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst)
+}
+
+/// Whether `game`'s per-sound update fades a running voice no listener can
+/// hear ([`SoundWorld::update_inaudible_fades`]): Halo 2 (`halo2_tag_test`
+/// `0x42D6A0`), Halo 3 (Ares `sound_manager.cpp:3404–3423`) and ODST
+/// (`atlas_tag_test` `refresh_sounds` `0x140335FA0`, decompiled 2026-12-17:
+/// Ares's test and fades, 2000 ms linear out with the inaudible bit `+4 &
+/// 4`, 0.5 s back in; plus the class gate
+/// [`crate::sound::sound_loops_halo3::odst_class_admits`]). Reach was not
+/// read for this path; Halo CE has none.
+fn inaudible_fade_applies(game: GameId) -> bool {
+    matches!(game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst)
+}
+
+/// The inaudible fade-out and fade-back-in times, milliseconds (Halo 2
+/// `0x42D6A0`: 2.0 s and 0.5 s; Ares `sound_inaudible_fade_out_time` = 2.0,
+/// the fade-in `0.5f` at `sound_manager.cpp:3420`).
+const INAUDIBLE_FADE_OUT_MS: f32 = 2000.0;
+const INAUDIBLE_FADE_IN_MS: f32 = 500.0;
+
+/// Halo 2's inner silence distance of `sound` (`halo2_tag_test`
+/// `0x4E8030`): the sound's `inner_silence_distance` when positive, else
+/// its class's.
+fn h2_silence_distance(sound: &SoundDefinition, class: Option<&SoundClass>) -> f32 {
+    let own = sound.playback.inner_silence_distance;
+    if own > 0.0 { own } else { class.map_or(0.0, |c| c.inner_silence_distance) }
+}
+
+/// The sources a loop's new track sound is tested from
+/// ([`SoundWorld::track_range`]): the loop's own, or each refreshing
+/// instance's of a combined loop.
+struct TrackRange {
+    sources: Vec<TrackSource>,
+}
+
+/// One source of a [`TrackRange`].
+struct TrackSource {
+    /// The nearest point of the source's volume from the listener; `None`
+    /// out of reach (a cylinder the listener is past the ends of).
+    distance: Option<f32>,
+    /// The sound scenery placement's distance override.
+    override_bounds: Option<(f32, f32)>,
+    /// Halo 2's cluster audibility test ([`SoundWorld::h2_cluster_gate`]).
+    cluster: ClusterGate,
+    /// Halo 3 / ODST: `sound_occluded_simply`'s clusters
+    /// ([`crate::sound::sound_loops_halo3::cluster_path`]); `Open` elsewhere.
+    halo3_cluster: crate::sound::sound_loops_halo3::ClusterPath,
+    /// Halo 3 / ODST: whether the source is spatialized (`false`: the
+    /// first-person view's own loop, unless `always spatialize`;
+    /// [`SoundWorld::track_source`]).
+    spatialized: bool,
+}
+
+/// Halo 2's cluster audibility test of one source (`0x4F0AE0`;
+/// [`SoundWorld::h2_cluster_gate`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClusterGate {
+    /// No test: one cluster, another title, or no cluster distances in the
+    /// preview.
+    Open,
+    /// The listener or the source outside every cluster: inaudible.
+    Closed,
+    /// The BSP's cluster distance between the two clusters.
+    Path(f32),
+}
+
+impl ClusterGate {
+    /// Whether the test fails for a listener `nearest` from the source and
+    /// the sound's `maximum` (`0x4F0AE0`: `path · (nearest / maximum) <
+    /// 256` is audible; computed as the game does, so a zero maximum
+    /// fails).
+    fn occludes(self, nearest: f32, maximum: f32) -> bool {
+        match self {
+            ClusterGate::Open => false,
+            ClusterGate::Closed => true,
+            // Audible only when the product is below 256: a NaN (a zero
+            // over a zero maximum) is not, as in the game.
+            ClusterGate::Path(path) => (path * (nearest / maximum)).partial_cmp(&H2_MAXIMUM_CLUSTER_DISTANCE) != Some(std::cmp::Ordering::Less),
+        }
+    }
+}
+
+/// The cluster distance at and beyond which Halo 2's cluster tests find a
+/// source inaudible (`0x4F0AE0`, `0x44F550`: `< 256.0`; Ares
+/// `k_maximum_cluster_distance`).
+const H2_MAXIMUM_CLUSTER_DISTANCE: f32 = 256.0;
+
+/// Halo 2: a root object's connection to the map: the bounding sphere it
+/// was last connected with (object `+64`, `+76`) and the cluster it was
+/// connected in (`+40`; `None` outside every cluster).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct H2RootConnection {
+    centre: [f32; 3],
+    radius: f32,
+    location: Option<ClusterReference>,
+}
+
+/// The squared distance the sphere's centre may move without a reconnect
+/// (`halo2_tag_test` `0x869DB0` compares with the float `0x3C23D70B`,
+/// 0.010000001).
+const H2_RECONNECT_DISTANCE_SQUARED: f32 = f32::from_bits(0x3C23_D70B);
+
+impl H2RootConnection {
+    /// The connection after the root's sphere is (`centre`, `radius`) with
+    /// its origin at `origin` (`halo2_tag_test` `0x869DB0`):
+    ///
+    /// - not yet connected: connected as created
+    ///   ([`crate::sound::sound_obstruction::ObstructionWorld::h2_object_location`]
+    ///   with the sphere step; `object_new` `0x870DF0` → `0x86E9E0`);
+    /// - a centre within 0.1 of the connected one (squared distance at most
+    ///   [`H2_RECONNECT_DISTANCE_SQUARED`]) and the same radius: unchanged,
+    ///   the stored centre included;
+    /// - else disconnected and connected again (`0x86E650`, `0x8733E0`):
+    ///   the new centre's cluster, else the origin's; outside every cluster
+    ///   the old location stays (`0x8733E0` writes `+40` only for a found
+    ///   cluster).
+    fn update(previous: Option<Self>, centre: [f32; 3], radius: f32, origin: [f32; 3], world: &crate::sound::sound_obstruction::ObstructionWorld) -> Self {
+        let Some(previous) = previous else {
+            return H2RootConnection { centre, radius, location: world.h2_object_location(centre, radius, origin, true) };
+        };
+        let d = [previous.centre[0] - centre[0], previous.centre[1] - centre[1], previous.centre[2] - centre[2]];
+        if d[1] * d[1] + d[0] * d[0] + d[2] * d[2] <= H2_RECONNECT_DISTANCE_SQUARED && previous.radius == radius {
+            return previous;
+        }
+        H2RootConnection { centre, radius, location: world.h2_object_location(centre, radius, origin, false).or(previous.location) }
+    }
+}
+
+impl TrackRange {
+    /// Whether a new sound of `sound` may be created: some source has the
+    /// listener within its maximum distance (Halo 2 `0x433370`: the squared
+    /// distance not above the squared maximum, the maximum from `0x4320B0`,
+    /// the source's override when set, else `0x4E78C0`, the class's when
+    /// the sound asks for it; [`sound_distance_bounds`]) and, Halo 2,
+    /// passes the cluster test ([`ClusterGate`]). A class played without
+    /// position takes no distance (as
+    /// [`crate::sound::game_sound_spatialization::spatialize`]). No −64 dB
+    /// test (impulses only, `0x42E9F0`).
+    fn admits(&self, plan: &SoundPlan, sound: &SoundDefinition) -> bool {
+        let class = plan.classes.class(sound.class);
+        if crate::sound::sound_loops_halo3::applies(plan.game) {
+            // Halo 3 / ODST `source_really_audible`: the silence distance
+            // and `sound_occluded_simply` as well as the maximum.
+            let spatialized = !class.is_some_and(|c| c.nonspatial);
+            return self.sources.iter().any(|source| crate::sound::sound_loops_halo3::track_sound_admitted(plan.game, sound, class, source.distance, source.override_bounds, spatialized && source.spatialized, source.halo3_cluster));
+        }
+        if class.is_some_and(|c| c.nonspatial) {
+            return true;
+        }
+        self.sources.iter().any(|source| {
+            let Some(distance) = source.distance else { return false };
+            let maximum = crate::sound::game_sound_spatialization::sound_distance_bounds(plan.game, sound, class, source.override_bounds).maximum;
+            distance * distance <= maximum * maximum && !source.cluster.occludes(distance, maximum)
+        })
+    }
+}
+
+fn loop_changed(old: &SoundPlan, new: &SoundPlan, path: &str) -> bool {
+    fn changed(old: &SoundPlan, new: &SoundPlan, path: &str, depth: u8) -> bool {
+        let (a, b) = match (new.looping(path), old.looping(path)) {
+            (Some(a), Some(b)) => (a, b),
+            (None, None) => return false,
+            _ => return true,
+        };
+        if !Arc::ptr_eq(&a, &b) && *a != *b {
+            return true;
+        }
+        let tracks = a.tracks.iter().flat_map(|t| [&t.r#in, &t.r#loop, &t.out, &t.alt_loop, &t.alt_out, &t.alt_trans_in, &t.alt_trans_out]);
+        let details = a.details.iter().map(|d| &d.sound);
+        if tracks.chain(details).flatten().any(|s| sound_changed(old, new, s)) {
+            return true;
+        }
+        match a.remastered.as_deref() {
+            Some(peer) if depth == 0 && !peer.eq_ignore_ascii_case(path) => changed(old, new, peer, 1),
+            _ => false,
+        }
+    }
+    changed(old, new, path, 0)
+}
+
+/// Where an impulse came from, beyond its role (`SoundWorld::impulse_from`).
+#[derive(Debug, Clone, Copy, Default)]
+struct ImpulseSource {
+    /// The effect run that made it (cancelled with the run while waiting).
+    effect: Option<EffectKey>,
+    /// Which run of its role it is.
+    occurrence: Option<OccurrenceId>,
+    /// It plays detached, in world space, where it fired (an effect part's
+    /// world-space flag, `EffectSound::world_space`).
+    detached: bool,
+    /// The request's scale (an effect part's A and/or B input,
+    /// `EffectSound::type_scales`); `None`: no scale.
+    scale: Option<f32>,
+    /// Halo 4 / H2AMP: the game posts it through the object impulse (H4
+    /// `0x14020D230`, H2AMP `0x140208ED0`), whose location, slot 0 and
+    /// first-person bit place it ([`SoundWorld::object_impulse_placement`]).
+    /// `None`: an emitter post, or a producer whose path was not traced.
+    object_impulse: Option<ObjectImpulse>,
+}
+
+/// How an animation cue event matched its owner's cue table.
+enum CueMatch {
+    One(crate::sound::game_sound::AnimationSoundCue),
+    None,
+    /// The event named the owner's graph and several supplying graphs have
+    /// such a row: their names.
+    Ambiguous(Vec<String>),
+}
+
+/// The cue an `AnimationCue` event names in `sounds` (the owner's table,
+/// keyed `owner_key`): the row whose supplying graph, clip, frame and
+/// ordinal all match (inherited-audio.md #3: carry the `(graph,
+/// graph-local clip)` key through to dispatch; a child clip and an
+/// inherited parent clip can share a local index, ordinal and frame). An
+/// event that names the owner's own graph rather than the supplying one is
+/// matched by clip, frame and row only when a single supplying graph has
+/// such a row; otherwise it is ambiguous and plays nothing.
+fn match_cue(cues: &[crate::sound::game_sound::AnimationSoundCue], graph: &str, owner_key: &str, animation: u16, ordinal: u16, frame: u16) -> CueMatch {
+    let row = |c: &&crate::sound::game_sound::AnimationSoundCue| c.animation == animation && c.ordinal == ordinal && c.frame == frame;
+    if let Some(c) = cues.iter().filter(row).find(|c| c.graph.eq_ignore_ascii_case(graph)) {
+        return CueMatch::One(c.clone());
+    }
+    if !graph.eq_ignore_ascii_case(owner_key) {
+        return CueMatch::None;
+    }
+    let candidates: Vec<&crate::sound::game_sound::AnimationSoundCue> = cues.iter().filter(row).collect();
+    let mut graphs: Vec<String> = candidates.iter().map(|c| c.graph.to_ascii_lowercase()).collect();
+    graphs.sort();
+    graphs.dedup();
+    match (graphs.len(), candidates.first()) {
+        (1, Some(c)) => CueMatch::One((*c).clone()),
+        (0, _) | (_, None) => CueMatch::None,
+        _ => CueMatch::Ambiguous(graphs),
+    }
+}
+
+/// Where a child hangs now: with `M` its parent's mount frame in the world
+/// now (the parent's posed `parent marker` when the host posed one, else
+/// the planned marker under the parent's current transform; the parent's
+/// transform without a mount marker), `M₀` the same frame at preparation
+/// and `T₀` the child's planned transform, the child stands at
+/// `M · M₀⁻¹ · T₀`: its planned mount, carried by the parent's motion
+/// (`PlannedOwner::parent_marker`; Baboon's `child_poses` does the same
+/// for the hosts that pose children themselves).
+fn child_transform(parent: &WorldOwner, child: &PlannedOwner) -> [f32; 12] {
+    let name = child.parent_marker.as_deref().filter(|m| !m.is_empty());
+    let local = name.and_then(|name| parent.planned.markers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, m)| *m));
+    let (now, then) = match (name, local) {
+        (Some(name), Some(local)) => (parent.markers.get(&name.to_ascii_lowercase()).copied().unwrap_or_else(|| compose(&parent.transform, &local)), compose(&parent.planned.transform, &local)),
+        _ => (parent.transform, parent.planned.transform),
+    };
+    compose(&compose(&now, &affine_inverse(&then)), &child.transform)
+}
+
+/// The location an effect loop slot names, when it no longer resolves on
+/// `owner` (Halo 2 onward; see `SoundWorld::gate_effect_loop_locations`).
+/// Only an owner whose marker table is known (posed markers, or a plan
+/// that read the model) can lose a location; an empty name is the origin.
+fn effect_location_lost(game: GameId, owner: &WorldOwner, l: &OwnerLoop) -> Option<String> {
+    if game == GameId::HaloCe || l.producer != ProducerKind::Effect || l.effect.is_none() {
+        return None;
+    }
+    let marker = l.marker.as_deref().filter(|m| !m.is_empty())?;
+    let known = !owner.markers.is_empty() || owner.planned.markers_known;
+    (known && !owner.markers.contains_key(&marker.to_ascii_lowercase())).then(|| marker.to_owned())
+}
+
+/// A Wwise loop's run in its emitter key (`sound_wwise_emitters`): its
+/// effect run's instance (each effect record gets its own game object, H4
+/// handler case `0x19`), [`crate::sound::sound_wwise_emitters::ATTACHMENT_RUN`]
+/// for an attachment's.
+fn wwise_loop_run(l: &WwiseLoop) -> u32 {
+    l.effect.map_or(crate::sound::sound_wwise_emitters::ATTACHMENT_RUN, |e| e.instance)
+}
+
+/// `a + b`, component-wise.
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// Put a Wwise loop in the owner's first free slot; its index.
+fn add_wwise_loop(owner: &mut WorldOwner, l: WwiseLoop) -> usize {
+    match owner.wwise_loops.iter().position(Option::is_none) {
+        Some(i) => {
+            owner.wwise_loops[i] = Some(l);
+            i
+        }
+        None => {
+            owner.wwise_loops.push(Some(l));
+            owner.wwise_loops.len() - 1
+        }
+    }
+}
+
+/// A loop's inputs from its owner's functions this update.
+struct LoopInputs {
+    /// The primary scale `0..=1` (`0` when unavailable, `1` without one).
+    scale: f32,
+    /// The secondary scale function is above zero (inactive when absent).
+    alternate: bool,
+    /// The primary scale function's name when the host has not supplied
+    /// it: the loop's activity gate is closed.
+    unavailable: Option<String>,
+}
+
+/// An owner's planned object-space markers composed with `transform`
+/// (first of each name wins): the markers' world frames when the host
+/// supplies no posed markers (ce-moving-marker.md #2: each update re-reads
+/// the node, so a moved owner moves its markers).
+fn planned_markers(planned: &PlannedOwner, transform: &[f32; 12]) -> HashMap<String, [f32; 12]> {
+    let mut markers = HashMap::new();
+    for (name, m) in &planned.markers {
+        markers.entry(name.to_ascii_lowercase()).or_insert_with(|| compose(transform, m));
+    }
+    markers
+}
+
+/// A definition's `encoding` index as admission's channel layout (mono 0,
+/// stereo 1, quad 2, 5.1 3, codec 4, as the pools index them); unknown is
+/// mono.
+/// Whether `game` creates a loop detail's sound before it seeks the sound
+/// a channel (Halo 2 `0x42F9E0` / `0x42C5E0`; Halo 3 and ODST by Ares
+/// `sound_impulse_new` / `prioritize_sounds`): a detail refused a channel
+/// was already rescheduled, while one that could not be created (no
+/// listener can hear it) stays overdue.
+fn detail_created_before_channel(game: GameId) -> bool {
+    matches!(game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst)
+}
+
+fn encoding_of(encoding: Option<u8>) -> Encoding {
+    match encoding {
+        Some(1) => Encoding::Stereo,
+        Some(2) => Encoding::Quad,
+        Some(3) => Encoding::FivePointOne,
+        Some(4) => Encoding::Codec,
+        _ => Encoding::Mono,
+    }
+}
+
+/// Reach's transmission source radius, world units: the `don't obstruct
+/// distance` the obstruction ray is shortened by (research_w9 g3:67;
+/// `reach_tag_test` `0x1400C3450`, run from `sound_render_deferred`
+/// `0x1400CE2B0`, fills the 40-byte transmission entry's `+0x18`).
+///
+/// The first value that is **> 0**, in this order (not the nonzero overlay
+/// of [`crate::sound::game_sound_spatialization::reach_distance_parameters`];
+/// the two differ only for negative values):
+/// 1. the source's override (sound `+0x5C`): only a sound scenery
+///    placement's `override distance parameters` fill it (`0x1401EF490`
+///    copies object `+432..+463`, written by `0x1405238B0` from the
+///    placement; `0x14026F6A0` copies it into the loop's details);
+/// 2. the playing pitch range's `distance parameters` (`0x140263E30`, +20);
+/// 3. the definition's `playback/distance parameters` (`0x140263F30`, +0xC);
+/// 4. the class's `distance parameters` (`0x14026CEB0`, +0x3C), taken as
+///    is (it may be 0; a non-finite value reads 0).
+///
+/// Unspatialized sources (the background bed, first-person and 2D) get 0:
+/// the unspatialized cluster entry writes position origin and radius 0.
+/// [Inferred: impulse request paths leave the source override zeroed; the
+/// register-store scan found no other producer.]
+pub fn reach_transmission_radius(sound: &SoundDefinition, class: Option<&SoundClass>, pitch_range: Option<usize>, placement: Option<&crate::sound::game_sound_spatialization::PlacementOverride>) -> f32 {
+    let positive = |v: f32| (v.is_finite() && v > 0.0).then_some(v);
+    placement
+        .and_then(|p| positive(p.envelope.dont_obstruct))
+        .or_else(|| pitch_range.and_then(|i| positive(sound.pitch_range_distance(i).envelope.dont_obstruct)))
+        .or_else(|| positive(sound.playback.envelope.dont_obstruct))
+        .unwrap_or_else(|| class.map(|c| c.default_envelope.dont_obstruct).filter(|v| v.is_finite()).unwrap_or(0.0))
+}
+
+// ---------------------------------------------------------------------------
+// Reach: Sapien's object activation and the looping-sound cluster gate
+
+/// A type's own activation rule (Reach `object_type_compute_activation`,
+/// Sapien `0x14109C060`, the type parts' `compute activation` at `+160`;
+/// tried only for the types of mask `0x2C0`: scenery, machine, sound
+/// scenery, in `object_should_be_active` `0x14108E3E0`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReachCustomActivation {
+    /// No rule of its own: its location's cluster decides.
+    #[default]
+    None,
+    /// Sound scenery (`0x140928590`): active when any cluster its bounding
+    /// sphere reaches (the object's cluster references, `0x141080A80` /
+    /// `0x141081360`) is activated. With no cluster the rule does not
+    /// decide and the location's cluster does.
+    Clusters(Vec<ClusterReference>),
+    /// A door machine (`0x141132F80`, Ares `machine_compute_activation`):
+    /// active when either cluster of any of its door portals is activated;
+    /// with door portals the rule always decides, so an inactive door's
+    /// location is not consulted. The list holds both clusters of each
+    /// portal.
+    DoorPortals(Vec<ClusterReference>),
+}
+
+/// One object as Reach's Sapien sees it for activation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReachActivationObject {
+    /// The cluster holding its location (its bounding-sphere centre);
+    /// `None` outside every cluster.
+    pub location: Option<ClusterReference>,
+    pub custom: ReachCustomActivation,
+    /// Its ultimate parent's index in the same list (its own for a root):
+    /// a child is active with its parent (`object_should_be_active` asserts
+    /// a root; activation carries the children).
+    pub root: usize,
+}
+
+/// Which objects Reach's Sapien refreshes the looping sounds of, by
+/// gate (b) of the emitter walk: `true` where it refreshes them.
+///
+/// **What Sapien does.** Sapien opens every scenario through
+/// `main_game_launch` (`sapien_cmd_open_scenario` → `0x1404E76B0`) with the
+/// launch options' default game mode, campaign (`0x1404BFAA0` writes mode
+/// 1; only the console's game-mode commands change it), so the cluster PVS
+/// is computed (`game_globals+0x1EAD3`, set by `0x1404BC0F0` for campaign
+/// alone; any other mode fills every PVS) and no object is active by mode
+/// (`object_should_be_active` `0x14108E3E0`: `always active` flag or mode
+/// multiplayer). In the editor `game_compute_pvs` (`0x1404B9BA0`, Ares
+/// `game.cpp:3422`) takes the zone set's PVS row of the **camera's
+/// cluster** (`game_in_editor` `0x140100160`: the first active output
+/// user's observer camera, `0x14049AD70` → `0x1405609D0`), where the game
+/// combines its players' rows; `game_update_pvs` (`0x1404C2C80`) makes that
+/// the cluster activation. An object is active when its type's rule says so
+/// ([`ReachCustomActivation`]) or its location's cluster is activated.
+///
+/// The looping-sound walk (`0x1405A6610`, the same code as `reach_tag_test`
+/// `0x1401F2F80`) then skips an object that is not active unless a valid
+/// listener's cluster sees the object's cluster in the zone set's PVS
+/// (`location_potentially_audible` `0x140435BA0`); an object outside every
+/// cluster, or a listener outside every cluster, is skipped. Sapien's
+/// listener is that camera (Ares `refresh_listener`: no unit, the observer
+/// camera), so the camera is both the activation point and the listener.
+///
+/// `camera`: the camera's cluster, `None` outside every cluster (every
+/// object then is skipped: the activation is empty and the listener has no
+/// cluster). `pvs(from, to)`: whether `from`'s row holds `to`, doors open
+/// (`scenario_zone_set_pvs_get_row(…, false)` in both places); a pair the
+/// rows do not cover is not visible.
+///
+/// Not modelled, as the preview has none of them: the `always active` flag
+/// (set only by scripts, cinematics and custom animations), a device's
+/// transient `force update` bit, the clusters AI and a scripted PVS
+/// cluster add to the activation, and sky objects (scenery with sky
+/// visibility, gated by the visible-sky mask instead of the PVS).
+pub fn reach_sapien_refreshed(objects: &[ReachActivationObject], camera: Option<ClusterReference>, pvs: impl Fn(ClusterReference, ClusterReference) -> bool) -> Vec<bool> {
+    let seen = |c: ClusterReference| camera.is_some_and(|camera| pvs(camera, c));
+    let active: Vec<bool> = objects
+        .iter()
+        .map(|o| match &o.custom {
+            ReachCustomActivation::DoorPortals(sides) => sides.iter().any(|&c| seen(c)),
+            ReachCustomActivation::Clusters(clusters) if !clusters.is_empty() => clusters.iter().any(|&c| seen(c)) || o.location.is_some_and(seen),
+            _ => o.location.is_some_and(seen),
+        })
+        .collect();
+    objects.iter().map(|o| active.get(o.root).copied().unwrap_or(false) || o.location.is_some_and(seen)).collect()
+}
+
+/// Reach Sapien's activation inputs for every level object
+/// ([`reach_sapien_refreshed`]), built once per level load: each
+/// `Level::objects` entry's location, type rule and root as loaded.
+/// [`Self::unrefreshed`] answers per update, re-locating only the objects
+/// the host moved.
+#[derive(Debug, Clone, Default)]
+pub struct ReachSapienActivation {
+    objects: Vec<ReachActivationObject>,
+    /// Per object: its bounding sphere (centre, radius) as loaded and the
+    /// transform it was loaded with (a child: its root's), from which a
+    /// move re-places it.
+    spheres: Vec<([f32; 3], f32, [f32; 12])>,
+    /// Per object: whether it is a sound scenery (its rule's clusters are
+    /// re-walked when it moves).
+    sound_scenery: Vec<bool>,
+}
+
+impl ReachSapienActivation {
+    /// The inputs for `level`'s objects. `objects` (the level's object
+    /// table) gives the bounding sphere, cluster and root of the objects it
+    /// holds; the rest (sound scenery, which the table leaves out) are
+    /// placed from their placement and its definition's bounding sphere
+    /// (`Placement::bounds`) as roots.
+    pub fn build(level: &crate::scenario::scenario_zone_state::Level, objects: &crate::objects::object_placement::LevelObjects) -> Self {
+        use crate::objects::object_placement::placement_transform;
+        let by_created: HashMap<u32, usize> = objects.objects.iter().enumerate().filter(|(_, o)| o.created != u32::MAX).map(|(i, o)| (o.created, i)).collect();
+        let doors = reach_door_portal_sides(level);
+        let mut out = ReachSapienActivation::default();
+        for (index, created) in level.objects.iter().enumerate() {
+            let placement = level.scenario.placements.get(created.placement as usize);
+            let kind = placement.map(|p| p.kind);
+            let (center, radius, transform, location, root) = match by_created.get(&(index as u32)).map(|&i| &objects.objects[i]) {
+                Some(o) => {
+                    let root = objects.objects.get(o.root as usize).filter(|r| r.created != u32::MAX).unwrap_or(o);
+                    (o.sphere.center, o.sphere.radius, root.transform, o.cluster.map(|(bsp, cluster)| ClusterReference { bsp, cluster }), root.created as usize)
+                }
+                None => {
+                    let transform = placement.map_or(blam_tags::math::matrix_math::IDENTITY_TRANSFORM, placement_transform);
+                    let (center, radius) = reach_sphere(&transform, placement.and_then(|p| p.bounds));
+                    (center, radius, transform, crate::structures::structures::cluster_at(level, center), index)
+                }
+            };
+            let custom = match kind {
+                Some(ObjectType::SoundScenery) => ReachCustomActivation::Clusters(reach_sphere_clusters(level, location, center, radius)),
+                Some(ObjectType::Machine) => placement.and_then(|p| doors.get(&p.unique_id).cloned()).map_or(ReachCustomActivation::None, ReachCustomActivation::DoorPortals),
+                _ => ReachCustomActivation::None,
+            };
+            out.objects.push(ReachActivationObject { location, custom, root });
+            out.spheres.push((center, radius, transform));
+            out.sound_scenery.push(kind == Some(ObjectType::SoundScenery));
+        }
+        out
+    }
+
+    /// The level objects (`Level::objects` indices) Reach's Sapien does not
+    /// refresh the looping sounds of with the camera in `camera`
+    /// ([`reach_sapien_refreshed`]), for the host's `SoundStep::skipped`.
+    /// `moved`: the objects (by `Level::objects` index) standing elsewhere
+    /// than loaded, and their transform now; a child follows its moved
+    /// root by the same rigid change.
+    ///
+    /// `None` when the gate cannot be computed: the level stores no
+    /// zone-set PVS (a single BSP load), or the camera's cluster was not
+    /// looked up (`ListenerCluster::resolved` false).
+    pub fn unrefreshed(&self, level: &crate::scenario::scenario_zone_state::Level, camera: ListenerCluster, moved: &[(u32, [f32; 12])]) -> Option<Vec<u32>> {
+        let rows = level.portals.zone_set_pvs.as_ref()?;
+        if !camera.resolved {
+            return None;
+        }
+        let camera = camera.bsp_cluster.and_then(|(bsp, cluster)| Some(ClusterReference { bsp: u8::try_from(bsp).ok()?, cluster }));
+        let mut objects = std::borrow::Cow::Borrowed(&self.objects);
+        if !moved.is_empty() {
+            let list = objects.to_mut();
+            for (index, o) in list.iter_mut().enumerate() {
+                let Some((_, now)) = moved.iter().find(|(m, _)| *m as usize == o.root) else { continue };
+                let (center, radius, loaded) = self.spheres[index];
+                let center = transform_point(&compose(now, &affine_inverse(&loaded)), center);
+                o.location = crate::structures::structures::cluster_at(level, center);
+                if self.sound_scenery[index] {
+                    o.custom = ReachCustomActivation::Clusters(reach_sphere_clusters(level, o.location, center, radius));
+                }
+            }
+        }
+        let refreshed = reach_sapien_refreshed(&objects, camera, |from, to| rows.test(from, to, false).unwrap_or(false));
+        Some(refreshed.into_iter().enumerate().filter(|(_, refreshed)| !refreshed).map(|(index, _)| index as u32).collect())
+    }
+}
+
+/// A placed object's bounding sphere from its definition's (`offset`,
+/// `radius` before scale): as [`crate::objects::object_placement::world_sphere`].
+fn reach_sphere(transform: &[f32; 12], bounds: Option<(blam_tags::math::RealPoint3d, f32)>) -> ([f32; 3], f32) {
+    let (offset, radius) = bounds.map_or(([0.0; 3], 0.0), |(o, r)| ([o.x, o.y, o.z], r));
+    (transform_point(transform, offset), radius * blam_tags::math::matrix_math::max_axis_scale(transform))
+}
+
+/// The clusters a sphere reaches from its location's cluster (the
+/// object's cluster references); none outside every cluster.
+fn reach_sphere_clusters(level: &crate::scenario::scenario_zone_state::Level, location: Option<ClusterReference>, center: [f32; 3], radius: f32) -> Vec<ClusterReference> {
+    location.map_or_else(Vec::new, |start| {
+        crate::structures::cluster_partitions::structure_clusters_in_sphere(&level.portals, start, crate::structures::cluster_partitions::engine_point(center), radius, usize::MAX)
+    })
+}
+
+/// Each door machine's door portals' clusters, by its placement's unique
+/// id: the active zone set's `portal=>device mapping` (per BSP, a device's
+/// `first game portal index` and count) through its `game portal to portal
+/// map` to the structure portal and its two clusters (Sapien
+/// `0x140928E00`, Ares `game_get_machine_door_portal_reference`; the
+/// association the obstruction world reads for the same doors).
+fn reach_door_portal_sides(level: &crate::scenario::scenario_zone_state::Level) -> HashMap<u32, Vec<ClusterReference>> {
+    use crate::scenario::scenario_zone_sets::BspSelection;
+    let mut out: HashMap<u32, Vec<ClusterReference>> = HashMap::new();
+    let BspSelection::ZoneSet(set) = level.selection else { return out };
+    let Some(pvs) = level.scenario.zone_sets.get(usize::from(set)).and_then(|z| z.pvs_index).and_then(|i| level.scenario.zone_set_pvs.get(usize::from(i))) else { return out };
+    for (bsp, map) in pvs.portal_device_map.iter().enumerate() {
+        let Ok(bsp) = u8::try_from(bsp) else { break };
+        let Some(structure) = level.portals.bsp(bsp) else { continue };
+        for device in &map.devices {
+            let (Ok(first), Ok(count)) = (usize::try_from(device.first_game_portal), usize::try_from(device.game_portal_count)) else { continue };
+            let sides = out.entry(device.unique_id).or_default();
+            for game_portal in first..first + count {
+                let Some(portal) = map.game_portal_to_portal.get(game_portal).and_then(|&p| usize::try_from(p).ok()).and_then(|p| structure.portals.get(p)) else { continue };
+                sides.push(ClusterReference { bsp, cluster: portal.back });
+                sides.push(ClusterReference { bsp, cluster: portal.front });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod reach_activation_tests {
+    use super::*;
+
+    fn c(cluster: u16) -> ClusterReference {
+        ClusterReference { bsp: 0, cluster }
+    }
+
+    /// A PVS where each cluster sees itself and its listed neighbours.
+    fn pvs(rows: &'static [(u16, &'static [u16])]) -> impl Fn(ClusterReference, ClusterReference) -> bool {
+        move |from, to| from == to || rows.iter().any(|(f, seen)| *f == from.cluster && seen.contains(&to.cluster))
+    }
+
+    fn at(cluster: Option<u16>, root: usize) -> ReachActivationObject {
+        ReachActivationObject { location: cluster.map(c), custom: ReachCustomActivation::None, root }
+    }
+
+    /// The camera's row decides: an object in a cluster the camera's
+    /// cluster sees is refreshed, one in a cluster it cannot see is not,
+    /// and one outside every cluster never is.
+    #[test]
+    fn the_camera_row_decides() {
+        let objects = [at(Some(0), 0), at(Some(1), 1), at(Some(2), 2), at(None, 3)];
+        let refreshed = reach_sapien_refreshed(&objects, Some(c(0)), pvs(&[(0, &[1])]));
+        assert_eq!(refreshed, vec![true, true, false, false]);
+        // From cluster 2 only cluster 2 is seen.
+        let refreshed = reach_sapien_refreshed(&objects, Some(c(2)), pvs(&[(0, &[1])]));
+        assert_eq!(refreshed, vec![false, false, true, false]);
+    }
+
+    /// A camera outside every cluster activates nothing and, as the
+    /// listener, sees nothing: nothing is refreshed.
+    #[test]
+    fn a_camera_outside_every_cluster_refreshes_nothing() {
+        let objects = [at(Some(0), 0), ReachActivationObject { location: Some(c(1)), custom: ReachCustomActivation::Clusters(vec![c(1)]), root: 1 }];
+        assert_eq!(reach_sapien_refreshed(&objects, None, pvs(&[])), vec![false, false]);
+    }
+
+    /// Sound scenery is active when any cluster its sphere reaches is seen,
+    /// though its centre's cluster is not.
+    #[test]
+    fn sound_scenery_reaching_a_seen_cluster_is_refreshed() {
+        let reaching = ReachActivationObject { location: Some(c(2)), custom: ReachCustomActivation::Clusters(vec![c(2), c(1)]), root: 0 };
+        let inside = ReachActivationObject { location: Some(c(2)), custom: ReachCustomActivation::Clusters(vec![c(2)]), root: 1 };
+        assert_eq!(reach_sapien_refreshed(&[reaching, inside], Some(c(0)), pvs(&[(0, &[1])])), vec![true, false]);
+    }
+
+    /// A door machine is active when either side of a door portal is seen;
+    /// inactive, it is still refreshed when the camera sees its location.
+    #[test]
+    fn a_door_machine_is_active_through_its_portals() {
+        let door = |sides: Vec<u16>, location: u16, root: usize| ReachActivationObject {
+            location: Some(c(location)),
+            custom: ReachCustomActivation::DoorPortals(sides.into_iter().map(c).collect()),
+            root,
+        };
+        // Sides 1|3, located in 3 (unseen): active through side 1.
+        // Sides 3|4, located in 1 (seen): inactive, refreshed by the PVS.
+        // Sides 3|4, located in 3: neither.
+        let objects = [door(vec![1, 3], 3, 0), door(vec![3, 4], 1, 1), door(vec![3, 4], 3, 2)];
+        assert_eq!(reach_sapien_refreshed(&objects, Some(c(0)), pvs(&[(0, &[1])])), vec![true, true, false]);
+    }
+
+    /// A child is active with its root, wherever its own location is.
+    #[test]
+    fn a_child_follows_its_root() {
+        let objects = [at(Some(1), 0), at(Some(3), 0), at(Some(3), 3), at(Some(3), 3)];
+        assert_eq!(reach_sapien_refreshed(&objects, Some(c(0)), pvs(&[(0, &[1])])), vec![true, true, false, false]);
+    }
+}
+
+#[cfg(test)]
+mod transmission_radius_tests {
+    use super::*;
+    use crate::sound::game_sound_spatialization::PlacementOverride;
+    use crate::sound::sound_definitions::{DistanceEnvelope, DistanceParameters};
+
+    fn with_obstruct(v: f32) -> DistanceEnvelope {
+        DistanceEnvelope { dont_obstruct: v, ..DistanceEnvelope::default() }
+    }
+
+    #[test]
+    fn the_first_positive_value_wins_in_chain_order() {
+        let mut s = SoundDefinition::empty("s", GameId::HaloReach);
+        s.playback.envelope = with_obstruct(3.0);
+        s.pitch_range_distances.push(DistanceParameters { envelope: with_obstruct(2.0), ..DistanceParameters::default() });
+        let mut class = SoundClass::unlimited(0, "c", 1.0, 10.0);
+        class.default_envelope = with_obstruct(4.0);
+        let placement = PlacementOverride { envelope: with_obstruct(1.0), ..PlacementOverride::default() };
+        assert_eq!(reach_transmission_radius(&s, Some(&class), Some(0), Some(&placement)), 1.0);
+        assert_eq!(reach_transmission_radius(&s, Some(&class), Some(0), None), 2.0);
+        assert_eq!(reach_transmission_radius(&s, Some(&class), None, None), 3.0);
+        s.playback.envelope = with_obstruct(0.0);
+        assert_eq!(reach_transmission_radius(&s, Some(&class), None, None), 4.0);
+        assert_eq!(reach_transmission_radius(&s, None, None, None), 0.0);
+    }
+
+    #[test]
+    fn a_negative_value_falls_through_but_the_class_is_taken_as_is() {
+        let mut s = SoundDefinition::empty("s", GameId::HaloReach);
+        s.playback.envelope = with_obstruct(-5.0);
+        let placement = PlacementOverride { envelope: with_obstruct(-1.0), ..PlacementOverride::default() };
+        let mut class = SoundClass::unlimited(0, "c", 1.0, 10.0);
+        class.default_envelope = with_obstruct(-2.0);
+        assert_eq!(reach_transmission_radius(&s, Some(&class), None, Some(&placement)), -2.0);
+    }
+
+    #[test]
+    fn the_forced_lowpass_gate_is_halo4_family_with_one_view_and_a_located_cluster() {
+        let plan = SoundPlan::empty(GameId::Halo4);
+        // No structure to locate the emitter in: no cluster, no forcing.
+        assert!(!forced_lowpass_occludes(GameId::Halo4, &plan, [0.0; 3], [0.0; 3], 1));
+        assert!(!forced_lowpass_occludes(GameId::Halo4, &plan, [0.0; 3], [0.0; 3], 2));
+        assert!(!forced_lowpass_occludes(GameId::HaloReach, &SoundPlan::empty(GameId::HaloReach), [0.0; 3], [0.0; 3], 1));
+    }
+
+    /// A Halo 4 source below the slab (cluster 1, whose environment forces
+    /// a 500 Hz low-pass) heard from above it (cluster 0): fully occluded.
+    /// The same source heard from its own cluster is not, nor is one whose
+    /// environment's cutoff is 0, nor one with two views.
+    #[test]
+    fn forced_lowpass_fully_occludes_a_source_in_another_cluster() {
+        use crate::sound::sound_environment_definitions::{EnvironmentEntry, EnvironmentPlan, FilterPair};
+        let entry = |cutoff_hz: f32| EnvironmentEntry {
+            name: "e".into(),
+            environment: Some("e".into()),
+            room: None,
+            aux: None,
+            cutoff_distance: 5.0,
+            interpolation_speed: 2.0,
+            ce: None,
+            forced_lowpass: Some(FilterPair { cutoff_hz, gain_db: 0.0 }),
+        };
+        let plan = |cutoff_hz: f32| {
+            let mut plan = SoundPlan::empty(GameId::Halo4);
+            plan.obstruction = Some(Arc::new(crate::sound::sound_obstruction::tests::world(-0.1, 0.1, 100.0)));
+            // Cluster 0 has no environment; cluster 1 uses palette row 0.
+            plan.environment = Some(Arc::new(EnvironmentPlan {
+                game: Some(GameId::Halo4),
+                environments: vec![entry(cutoff_hz)],
+                clusters: vec![(0, vec![(None, None), (None, Some(0))])],
+                ..EnvironmentPlan::default()
+            }));
+            plan
+        };
+        let (above, below, also_below) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, -2.0]);
+        let forced = plan(500.0);
+        assert!(forced_lowpass_occludes(GameId::Halo4, &forced, below, above, 1));
+        assert!(forced_lowpass_occludes(GameId::Halo2Amp, &forced, below, above, 1));
+        assert!(!forced_lowpass_occludes(GameId::Halo4, &forced, below, also_below, 1), "same cluster as the listener");
+        assert!(!forced_lowpass_occludes(GameId::Halo4, &forced, above, below, 1), "the source's cluster has no environment");
+        assert!(!forced_lowpass_occludes(GameId::Halo4, &forced, below, above, 2), "two views");
+        assert!(!forced_lowpass_occludes(GameId::Halo4, &plan(0.0), below, above, 1), "cutoff 0 forces nothing");
+    }
+}
+
+/// Halo 4 / H2AMP's forced low-pass on an emitter (research wave 9, g0:78
+/// (c); H4 `0x14034EFA0`, feeding `0x14034B5C0` →
+/// `SetObjectObstructionAndOcclusion`): the emitter's BSP cluster leads to
+/// its scenario palette row and that row's `sound_environment`; when
+/// `0x1401F76F0() <= 1` (one local view; the preview always has one) and
+/// the environment's `lowpass settings` cutoff is above 0, the occlusion
+/// becomes `a + b − a·b` with `b = 1`, which is full occlusion. The Hz
+/// value and `output gain` are not read on this path (Reach's Hz form is
+/// [`crate::sound::sound_environment_state::reach_filter_targets`], Reach
+/// only). Skipped for other titles, two or more views, a cluster with no
+/// environment, or a cutoff ≤ 0. [Not traced: whether `never obstruct`
+/// bypasses it.]
+fn forced_lowpass_occludes(game: GameId, plan: &SoundPlan, position: [f32; 3], listener: [f32; 3], views: usize) -> bool {
+    if !matches!(game, GameId::Halo4 | GameId::Halo2Amp) || views > 1 {
+        return false;
+    }
+    let (Some(world), Some(environment)) = (plan.obstruction.as_ref(), plan.environment.as_ref()) else { return false };
+    let Some(at) = world.locate(position) else { return false };
+    // Only a source in another cluster than the listener's: H4's caller
+    // `0x14034f230` reaches `0x14034EFA0` only when the listener's cluster
+    // differs from the source's (a shared cluster skips to `0x14034FA20`).
+    // The source's `+0x16` byte gate there is not traced.
+    if world.locate(listener).is_some_and(|l| l.bsp == at.bsp && l.cluster == at.cluster) {
+        return false;
+    }
+    let Some((_, row)) = environment.clusters.iter().find(|(b, _)| *b == u16::from(at.bsp)) else { return false };
+    let Some(&(_, Some(palette))) = row.get(usize::from(at.cluster)) else { return false };
+    environment.environments.get(usize::from(palette)).and_then(|e| e.forced_lowpass).is_some_and(|f| f.cutoff_hz.is_finite() && f.cutoff_hz > 0.0)
+}
+
+/// A stop reason as the rule that made it, with the title's native code
+/// where measured (h3-channels.md, reach-impulses.md).
+fn stop_rule(game: GameId, reason: StopReason) -> String {
+    let rule = match reason {
+        StopReason::DuplicateStart => "the same definition already starting on this owner at this moment",
+        StopReason::PerObject => "`max sounds per object`",
+        StopReason::PerObjectPerClass => "`max sounds per object per class`",
+        StopReason::PerTag => "`max sounds per tag`",
+        StopReason::PerClass => "`max sounds per class`",
+        StopReason::Speech => "the speaker's new line",
+        StopReason::NoChannel => "no free channel and no weaker incumbent",
+        StopReason::Preempted => "a stronger sound in the channel search",
+        StopReason::UnsupportedFormat => "no channel type playing its format",
+    };
+    match reason.code(game) {
+        Some(code) => format!("{rule} (native stop reason {code})"),
+        None => rule.to_owned(),
+    }
+}
+
+/// Every Wwise sound `plan` may post (a definition naming an event), by
+/// tag path, sorted and once each.
+fn wwise_sounds(plan: &SoundPlan) -> Vec<String> {
+    let mut sounds: Vec<String> = plan.sounds.values().filter(|s| s.events != SoundEvents::default()).map(|s| s.path.clone()).collect();
+    sounds.sort_by_key(|p| p.to_ascii_lowercase());
+    sounds.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    sounds
+}
+
+fn paths_equal(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[path = "sound_combined_halo2.rs"]
+mod sound_combined_halo2;
+
+#[cfg(test)]
+#[path = "sound_world_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "sound_range_halo2_tests.rs"]
+mod range_halo2_tests;

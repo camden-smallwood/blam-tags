@@ -35,6 +35,7 @@ pub mod antennas;
 pub mod lights_halo2;
 pub mod cloth;
 pub mod object_markers_halo1;
+pub mod object_marker_table;
 pub mod widgets_halo1;
 pub mod lights_halo1;
 pub mod flags_halo1;

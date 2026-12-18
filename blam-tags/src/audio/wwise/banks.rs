@@ -240,9 +240,196 @@ fn dir_has_pck(p: &Path) -> bool {
             .unwrap_or(false)
 }
 
+// ---- Bank demand (which banks a level asks for) ----
+
+/// How a bank was asked for: the bank manager's request kinds
+/// (mission-recovery.md "From the scenario to the bank manager"; H2AMP's
+/// kinds in h2amp-mount.md step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BankRequestKind {
+    /// The cinematic zone's bank (kind 0).
+    Cinematic,
+    /// The Init bank (kind 1).
+    Init,
+    /// A scenario slot (kind 3).
+    Scenario,
+    /// A global or extra bank from `sound globals` (kind 4).
+    Global,
+    /// A sound tag's own bank (`sound bank`: "the sound bank tag this event
+    /// is in").
+    Sound,
+}
+
+/// One demanded bank: its Wwise name (the bank id is its lowercase FNV-1
+/// hash, [`super::fnv::hash_name`]), how it was asked for and the
+/// `.soundbank` tag it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DemandedBank {
+    pub name: String,
+    pub kind: BankRequestKind,
+    pub tag: String,
+}
+
+impl DemandedBank {
+    /// The bank id the packages index it by.
+    pub fn id(&self) -> u32 {
+        super::fnv::hash_name(&self.name)
+    }
+}
+
+/// The banks a level demands, in request order, and the references that
+/// could not be read (reported, never guessed: mission-recovery.md
+/// `m30_music.soundbank`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BankDemand {
+    pub banks: Vec<DemandedBank>,
+    pub unresolved: Vec<String>,
+}
+
+impl BankDemand {
+    /// Add one bank unless it is already demanded (a repeated request keeps
+    /// its first row: mission-recovery.md "did not allocate a second row").
+    pub fn push(&mut self, bank: DemandedBank) {
+        if !self.banks.iter().any(|b| b.name.eq_ignore_ascii_case(&bank.name)) {
+            self.banks.push(bank);
+        }
+    }
+
+    /// The demanded names, in order.
+    pub fn names(&self) -> Vec<String> {
+        self.banks.iter().map(|b| b.name.clone()).collect()
+    }
+}
+
+/// The bank loader's generator step (`0x1406F9AE0`, mission-recovery.md):
+/// `seed = 1664525·seed + 1013904223 (mod 2³²)`, then the entry
+/// `(seed >> 16) mod count`. `None` for an empty list.
+pub fn select_soundbank<'a>(names: &'a [String], seed: &mut u32) -> Option<&'a String> {
+    if names.is_empty() {
+        return None;
+    }
+    *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    names.get(((*seed >> 16) as usize) % names.len())
+}
+
+/// A `.soundbank` tag's `Sound bank list` names, in order (empty ids
+/// dropped).
+pub fn soundbank_names(tag: &crate::TagFile) -> Vec<String> {
+    let root = tag.root();
+    let Some(list) = root.field_ci("Sound bank list").and_then(|f| f.as_block()) else { return Vec::new() };
+    (0..list.len())
+        .filter_map(|i| list.element(i))
+        .filter_map(|e| e.field_ci("Sound bank name").and_then(|f| f.value()))
+        .filter_map(|v| match v {
+            crate::TagFieldData::StringId(sid) | crate::TagFieldData::OldStringId(sid) => Some(sid.string).filter(|s| !s.is_empty()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A `tag_reference` field's path (no extension), `None` when empty.
+fn reference_path(s: &crate::TagStruct<'_>, name: &str) -> Option<String> {
+    match s.field_ci(name)?.value()? {
+        crate::TagFieldData::TagReference(r) => r.group_tag_and_name.map(|(_, p)| p).filter(|p| !p.is_empty()),
+        _ => None,
+    }
+}
+
+/// Read `<tags_root>/<path>.soundbank` and select one of its names with the
+/// loader's generator; an unreadable tag or an empty list goes to
+/// `unresolved`.
+fn demand_soundbank(tags_root: &Path, path: &str, kind: BankRequestKind, seed: &mut u32, demand: &mut BankDemand) {
+    let file = tags_root.join(format!("{}.soundbank", path.replace('\\', "/")));
+    let Ok(tag) = crate::TagFile::read(&file) else {
+        demand.unresolved.push(format!("{path}.soundbank: not readable"));
+        return;
+    };
+    let names = soundbank_names(&tag);
+    match select_soundbank(&names, seed) {
+        Some(name) => demand.push(DemandedBank { name: name.clone(), kind, tag: path.to_owned() }),
+        None => demand.unresolved.push(format!("{path}.soundbank: no bank names")),
+    }
+}
+
+/// The banks a Halo 4 / H2AMP level demands (mission-recovery.md,
+/// h2amp-mount.md, map-loading.md): `globals` → `sound globals[0]`'s Init
+/// bank (kind 1), its global and extra banks and the campaign or
+/// multiplayer bank (kind 4); the scenario's four `Scenario sound bank`
+/// slots in order (kind 3); and the zone set's `cinematic soundbank` when
+/// its `cinematic zones` mask is nonzero (kind 0). `seed` is the loader's
+/// generator state (its native seed is not measured: a preview choice).
+pub fn scenario_bank_demand(tags_root: &Path, scenario: &crate::TagFile, zone_set: Option<usize>, multiplayer: bool, mut seed: u32) -> BankDemand {
+    let mut demand = BankDemand::default();
+    match crate::TagFile::read(tags_root.join("globals/globals.globals")) {
+        Ok(globals) => {
+            let root = globals.root();
+            let sound = root.field_ci("sound globals").and_then(|f| f.as_block()).and_then(|b| b.element(0));
+            if let Some(sound) = sound {
+                let mode = if multiplayer { "Multiplayer sound bank" } else { "Campaign sound bank" };
+                for (name, kind) in [("Init sound bank", BankRequestKind::Init), ("Global sound bank", BankRequestKind::Global), ("Extra sound bank", BankRequestKind::Global), (mode, BankRequestKind::Global)] {
+                    if let Some(path) = reference_path(&sound, name) {
+                        demand_soundbank(tags_root, &path, kind, &mut seed, &mut demand);
+                    }
+                }
+            } else {
+                demand.unresolved.push("globals: no sound globals".to_owned());
+            }
+        }
+        Err(e) => demand.unresolved.push(format!("globals/globals.globals: {e}")),
+    }
+    let root = scenario.root();
+    for slot in ["Scenario sound bank", "Scenario sound bank Number 2", "Scenario sound bank Number 3", "Scenario sound bank Number 4"] {
+        if let Some(path) = reference_path(&root, slot) {
+            demand_soundbank(tags_root, &path, BankRequestKind::Scenario, &mut seed, &mut demand);
+        }
+    }
+    let zone = zone_set.and_then(|i| root.field_ci("zone sets").and_then(|f| f.as_block()).and_then(|b| b.element(i)));
+    if let Some(zone) = zone {
+        let mask = zone.field_ci("cinematic zones").and_then(|f| f.value()).and_then(|v| v.int_any()).unwrap_or(0);
+        if mask != 0
+            && let Some(path) = reference_path(&zone, "cinematic soundbank")
+        {
+            demand_soundbank(tags_root, &path, BankRequestKind::Cinematic, &mut seed, &mut demand);
+        }
+    }
+    demand
+}
+
+/// A sound tag's own bank (`sound bank`), selected like any other
+/// soundbank reference; `None` when the sound names none.
+pub fn sound_bank_demand(tags_root: &Path, sound: &crate::TagFile, seed: &mut u32) -> Option<DemandedBank> {
+    let path = reference_path(&sound.root(), "Sound bank")?;
+    let mut demand = BankDemand::default();
+    demand_soundbank(tags_root, &path, BankRequestKind::Sound, seed, &mut demand);
+    demand.banks.into_iter().next()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mission-recovery.md: the generator is `1664525·seed + 1013904223`
+    /// and picks `(seed >> 16) mod count`; an empty list selects nothing.
+    #[test]
+    fn soundbank_selection_follows_the_loader_generator() {
+        let names: Vec<String> = (0..5).map(|i| format!("vfx_explo_fore_large_{i}")).collect();
+        let mut seed = 0u32;
+        let pick = select_soundbank(&names, &mut seed).cloned();
+        assert_eq!(seed, 1_013_904_223);
+        assert_eq!(pick, names.get((1_013_904_223u32 >> 16) as usize % 5).cloned());
+        let mut seen = std::collections::HashSet::new();
+        for s in 0..20u32 {
+            let mut seed = s;
+            seen.insert(select_soundbank(&names, &mut seed).cloned());
+        }
+        assert_eq!(seen.len(), 5, "twenty seeds reach every entry (mission-recovery.md)");
+        assert!(select_soundbank(&[], &mut seed).is_none());
+        let mut demand = BankDemand::default();
+        demand.push(DemandedBank { name: "Init".into(), kind: BankRequestKind::Init, tag: "a".into() });
+        demand.push(DemandedBank { name: "init".into(), kind: BankRequestKind::Global, tag: "b".into() });
+        assert_eq!(demand.names(), vec!["Init".to_owned()]);
+        assert_eq!(demand.banks[0].id(), crate::audio::wwise::fnv::hash_name("init"));
+    }
 
     /// A source that cannot be read says which, and why, rather than `None`.
     #[test]
