@@ -24,7 +24,7 @@
 //!   triangles by the set's MOPP and then tests plane 0 of each (the loop
 //!   reads element 0 every time); without the MOPP the candidate test here
 //!   is the triangle's whole prism (every plane within the radius)
-//!   [inferred].
+//!   \[inferred\].
 //! - **Constants** (`s_planar_fog_definition::submit_shader_constants` X
 //!   `0x82788150`, not per vertex): `settings_0` = (fog colour × colour
 //!   intensity, thickness); `settings_1` = (−normal, normal · vertex 0), the
@@ -45,7 +45,7 @@
 //! fog (VS 250/251), and the full screen draw's sky: its quad is at the far
 //! plane and tested `Less`, so the sky (depth 0, reversed) is left unfogged
 //! where the game fogs everything (its depth reconstructs to the far plane;
-//! ours, an infinite projection, to infinity) [deviation].
+//! ours, an infinite projection, to infinity) \[deviation\].
 
 use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
 use std::sync::atomic::{AtomicU32, Ordering};

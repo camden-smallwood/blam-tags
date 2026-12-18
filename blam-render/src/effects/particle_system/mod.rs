@@ -576,6 +576,18 @@ impl ParticleSet {
         (transform_point(&self.transform, place), -bias * max_axis_scale(&self.transform))
     }
 
+    /// Halo 2: system `index`'s location bounding sphere in the world, as the
+    /// game leaves it after the last advance
+    /// ([`ParticleField::h2_location_sphere`]); what its cluster's volumes
+    /// or the view test as it is submitted. None for no such system.
+    pub fn h2_location_sphere(&self, index: usize) -> Option<blam_tags::math::real_math::BoundingSphere> {
+        let system = self.systems.get(index)?;
+        let (_, posed) = self.clock();
+        let bones = posed.as_deref().map(Vec::as_slice);
+        let (center, radius) = self.field.h2_location_sphere(index, system, bones, |point| transform_point(&self.transform, point))?;
+        Some(blam_tags::math::real_math::BoundingSphere { center, radius })
+    }
+
     /// Every system's quads for `view` (world space), in system order, as
     /// `draw_particle_system` builds them: hidden systems and those with a
     /// material of their own give none.

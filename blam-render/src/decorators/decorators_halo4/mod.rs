@@ -42,7 +42,7 @@
 //! needed there too (Lead).
 //!
 //! The instance input (`s_decorator_instance_input`, DX11) is Reach's, so the
-//! vertex records are Reach's ([`reach::decorators`]'s `expand_block`, the
+//! vertex records are Reach's ([`reach::decorators`](crate::decorators::decorators_reach)'s `expand_block`, the
 //! CPU expansion of each block: the renderer has one vertex stream), but for
 //! the rotation's normalisation: H4-A packs `round(q·√scale·127/√5)`
 //! (`compress_placement` M `0x140155830`), so `|q|² = scale/5` and the vertex
@@ -965,7 +965,7 @@ fn set_draw(p: &BackendTags, source: &TagSource, shaders: &mut H4Shaders, set: O
 
 /// Every BSP's decorator blocks into `scene`: a mesh and material per block
 /// and LOD model, in its cluster, tagged `DECORATOR`, each draw choosing per
-/// view whether it shows ([`H4DecoratorMaterial::drawn`]). `definitions` are
+/// view whether it shows ([`H4DecoratorMaterial::draw_now`]). `definitions` are
 /// by input set (`halo4_decorator_inputs_load`'s order, which
 /// `Halo4BspDecorators::sets` indexes); `sun_of` gives a BSP's baked sun;
 /// `throttle` the current `decorator fade dist scale`; `wind` the level's;

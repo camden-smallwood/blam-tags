@@ -60,15 +60,46 @@
 //! - Policy `never` is drawn as no imposter (the model through the band it
 //!   would stipple out alone); LOD scale `S` and the throttle are 1 (as the
 //!   instance imposters'); the distance is to the model instance's sphere
-//!   (mesh bounds), not the object's. The frustum stands in for the
-//!   visibility of the object.
+//!   (mesh bounds), not the object's.
 //! - The object's pose is its bind pose (as the model's): every node is the
 //!   object's transform, so skinned and rigid imposters draw alike.
+//!
+//! # Which objects reach the imposter pass
+//!
+//! `c_object_renderer::render_imposters` (X `0x82B71078`) draws through
+//! `render_visible_objects<s_render_type_imposter>` (X `0x83B242C8`): the
+//! view's visible object hierarchies, those with the visible flag (bit 0),
+//! each drawn by `s_render_type_imposter::render_object` (X `0x82AA57C0`)
+//! only when its imposter byte (`+271`) is not 0. The byte is
+//! `compute_lod_and_alpha`'s (X `0x839D7378`, M `0x140657DB0`), whose one
+//! caller `visibility_render_objects_setup_render_info` (X `0x839D4868`, M
+//! `0x140658D20`) runs from `object_add_to_items` (X `0x82AA2C30`, M
+//! `0x1407807D0`) under `add_root_object` (X `0x8385E2A0`, M
+//! `0x14077FED0`). For the player view an object gets there only from
+//! `collect_objects_and_lights_from_regions` (X `0x82B139C8`, M
+//! `0x140780080`, A `0x140777210`): per cluster of the view's region,
+//! `collision_hierarchy_cluster_test_frustum` (X `0x82B13D50`; M
+//! `0x140510560`, A `0x14050CF10`) tests the cluster's object partition and
+//! `root_object_try_and_add_to_collection` (X `0x82A90828`, M
+//! `0x140780E40`) adds a root whose sphere is seen through that cluster's
+//! portals (`sphere_visible_through_portals`). (`add_root_object`'s other
+//! callers are the camera BSP's sky object, the kill cam, and other views'
+//! own collections through `render_visibility_add_object_to_items`, X
+//! `0x83AC5AD8`: first person, texture camera, shadows, vision modes, HUD
+//! camera, particleize, cinematic lighting.) So an object's
+//! imposter draws, as its model does, only when the walk reached a cluster
+//! whose partition lists it: here [`H4ObjectImposters::link_partition`]
+//! gives each imposter the clusters the level's object partition lists its
+//! model in (its location cluster first), and
+//! [`H4ObjectImposters::visible_in`] leaves out those none of whose clusters
+//! the walk reached (Reach's rule, [`imposter_reached`]). The frustum
+//! stands in for the clusters' portal volumes.
 //!
 //! A still view holds one moment: nothing here reads time.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use blam_sim::geometry::geometry_sampling::object_struct;
@@ -96,6 +127,8 @@ use crate::render_methods::render_method_submit::write_member;
 use crate::structures::structure_instance_imposters_reach::IMPOSTER_SELECT;
 use crate::structures::structure_instance_imposters_reach::IMPOSTER_STENCIL_REFERENCE;
 use crate::structures::structure_instance_imposters_reach::IMPOSTER_TAGS;
+use crate::structures::structure_instance_imposters_reach::imposter_reached;
+use blam_sim::structures::cluster_partitions::ObjectPartition;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_states::ShaderId;
@@ -400,7 +433,7 @@ pub fn read_imposter_geometry(impo: &TagFile) -> Result<ImposterGeometry, String
     read_imposter_geometry_for(impo, ObjectImposterPacking::Halo4)
 }
 
-/// [`read_imposter_geometry`] in `packing`'s records.
+/// `read_imposter_geometry` in `packing`'s records.
 pub fn read_imposter_geometry_for(impo: &TagFile, packing: ObjectImposterPacking) -> Result<ImposterGeometry, String> {
     let root = impo.root();
     let meshes = blam_tags::render_model::extract_render_geometry_meshes_at(&root, "geometry").map_err(|error| error.to_string())?;
@@ -580,6 +613,9 @@ pub struct H4ObjectImposterEntry {
     pub lod: Halo4ModelLod,
     /// The throttle's `object fade modifier` (`compute_lod_and_alpha`'s `s`).
     pub object_fade: f32,
+    /// The object's own cluster (its model instances'), the walk's gate
+    /// until the partition is linked ([`H4ObjectImposters::link_partition`]).
+    pub cluster: Option<(u8, u16)>,
     reference: Arc<AtomicU32>,
 }
 
@@ -603,28 +639,80 @@ impl H4ObjectImposterEntry {
 #[derive(Debug, Clone, Default)]
 pub struct H4ObjectImposters {
     pub entries: Vec<H4ObjectImposterEntry>,
+    /// Per entry, the clusters whose object partition lists its model (its
+    /// own cluster first), set at the first walk ([`Self::link_partition`]).
+    pub listed: OnceLock<Vec<Vec<(u8, u16)>>>,
 }
 
 impl H4ObjectImposters {
-    /// The imposters `view` draws (imposter alpha above 0, in the frustum),
-    /// each with its alpha; their references set for the frame.
+    /// Each imposter given the clusters `partition` (the level's object
+    /// partition, `LevelWalk::objects`) lists its model instances in, after
+    /// its own: the clusters through which the game's collection reaches the
+    /// object (module doc). Once: the still scene's objects do not move.
+    pub fn link_partition(&self, partition: &ObjectPartition) {
+        self.listed.get_or_init(|| {
+            let mut by_instance: HashMap<u32, Vec<(u8, u16)>> = HashMap::new();
+            for (&key, instances) in &partition.clusters {
+                for &i in instances {
+                    by_instance.entry(i).or_default().push(key);
+                }
+            }
+            self.entries
+                .iter()
+                .map(|entry| {
+                    let mut listed: Vec<(u8, u16)> = entry.cluster.into_iter().collect();
+                    for key in entry.model_instances.iter().flat_map(|i| by_instance.get(i).into_iter().flatten()) {
+                        if !listed.contains(key) {
+                            listed.push(*key);
+                        }
+                    }
+                    listed
+                })
+                .collect()
+        });
+    }
+
+    /// Whether a walk that reached `clusters` (`None`: every cluster)
+    /// reaches entry `index`'s object: any of its listed clusters
+    /// ([`Self::link_partition`]; its own cluster before), by Reach's
+    /// [`imposter_reached`] (an object listed nowhere follows any walk that
+    /// reached something).
+    pub fn reached(&self, index: usize, clusters: Option<&[(u8, u16)]>) -> bool {
+        let Some(entry) = self.entries.get(index) else { return false };
+        match self.listed.get().and_then(|listed| listed.get(index)).filter(|listed| !listed.is_empty()) {
+            Some(listed) => listed.iter().any(|&cluster| imposter_reached(clusters, Some(cluster))),
+            None => imposter_reached(clusters, entry.cluster),
+        }
+    }
+
+    /// The imposters `view` draws whatever the walk (imposter alpha above
+    /// 0, in the frustum), each with its alpha; their references set for the
+    /// frame.
     pub fn visible(&self, view: &View) -> Vec<(u32, f32)> {
+        self.visible_in(view, None)
+    }
+
+    /// [`Self::visible`] for a view whose portal walk reached `clusters`
+    /// (`None`: every cluster): an object the walk does not reach draws
+    /// neither its model nor its imposter (module doc).
+    pub fn visible_in(&self, view: &View, clusters: Option<&[(u8, u16)]>) -> Vec<(u32, f32)> {
         let frustum = view.frustum();
         let mut out = Vec::new();
-        for entry in &self.entries {
+        for (index, entry) in self.entries.iter().enumerate() {
             let (_, imposter) = entry.alphas(view);
             entry.reference.store(imposter_reference(imposter), Ordering::Relaxed);
-            if imposter > 0.0 && sphere_test(&frustum, &entry.sphere) != SphereTest::Outside {
+            if imposter > 0.0 && self.reached(index, clusters) && sphere_test(&frustum, &entry.sphere) != SphereTest::Outside {
                 out.push((entry.scene, imposter));
             }
         }
         out
     }
 
-    /// `view`'s stage (into the albedo and the normal, depth tested), none
-    /// when no imposter shows.
-    pub fn stage(&self, view: &View) -> Option<StageDesc> {
-        let visible = self.visible(view);
+    /// `view`'s stage (into the albedo and the normal, depth tested) for a
+    /// view whose walk reached `clusters` (`None`: every cluster), none when
+    /// no imposter shows.
+    pub fn stage_in(&self, view: &View, clusters: Option<&[(u8, u16)]>) -> Option<StageDesc> {
+        let visible = self.visible_in(view, clusters);
         (!visible.is_empty()).then(|| object_imposter_stage(view, visible.into_iter().map(|(i, _)| (i, 1.0)).collect()))
     }
 }
@@ -792,7 +880,7 @@ pub fn h4_object_imposters_layer(
                             pick: object.pick,
                         });
                         let sphere = crate::render::render_visibility::instance_sphere(scene, instances[0]).unwrap_or(BoundingSphere { center: [0.0; 3], radius: 0.0 });
-                        out.entries.push(H4ObjectImposterEntry { object: object.object, scene: at, model_instances: instances.clone(), sphere, lod, object_fade, reference });
+                        out.entries.push(H4ObjectImposterEntry { object: object.object, scene: at, model_instances: instances.clone(), sphere, lod, object_fade, cluster: first.cluster, reference });
                         drawn = true;
                         built.drawn += 1;
                     }
@@ -987,8 +1075,8 @@ mod tests {
     fn the_selection_hands_over_in_the_band() {
         let l = lod(true, Halo4ImposterPolicy::Default);
         let sphere = BoundingSphere { center: [0.0; 3], radius: 0.5 };
-        let entry = H4ObjectImposterEntry { object: 0, scene: 7, model_instances: vec![3], sphere, lod: l, object_fade: 1.0, reference: Arc::new(AtomicU32::new(0)) };
-        let imposters = H4ObjectImposters { entries: vec![entry] };
+        let entry = H4ObjectImposterEntry { object: 0, scene: 7, model_instances: vec![3], sphere, lod: l, object_fade: 1.0, cluster: None, reference: Arc::new(AtomicU32::new(0)) };
+        let imposters = H4ObjectImposters { entries: vec![entry], ..H4ObjectImposters::default() };
         // `dd` is the LOD distance: the world distance less the radius times
         // the collection LOD of the 1.2-radian view.
         let scale = 1.2 / blam_sim::visibility::visibility_collection::COLLECTION_FOV_DIVISOR;
@@ -1002,7 +1090,38 @@ mod tests {
         assert!(imposters.visible(&at(55.0)).is_empty(), "past disappear");
         let behind = view_at([20.0 / scale + 0.5, 0.0, 0.0]);
         assert!(imposters.visible(&behind).is_empty(), "the control: out of the frustum");
-        assert!(imposters.stage(&at(20.0)).is_some_and(|s| s.name == OBJECT_IMPOSTER_STAGE && s.targets.color == vec![ALBEDO_TARGET, NORMAL_TARGET]));
+        assert!(imposters.stage_in(&at(20.0), None).is_some_and(|s| s.name == OBJECT_IMPOSTER_STAGE && s.targets.color == vec![ALBEDO_TARGET, NORMAL_TARGET]));
+    }
+
+    /// An object imposter follows the walk as its object does: drawn when
+    /// the walk reached a cluster whose partition lists its model (the
+    /// game's `collect_objects_and_lights_from_regions`, per visible
+    /// cluster), not otherwise. The object stands in cluster (0, 3) and
+    /// straddles into (0, 5), whose partition lists its model instance 3
+    /// too. The controls: every cluster (`None`, the old rule) draws it;
+    /// before the partition is linked only its own cluster reaches it; a
+    /// lost walk (no cluster) draws none; another object's listing does not
+    /// lend it a cluster.
+    #[test]
+    fn object_imposters_follow_the_walks_clusters() {
+        let l = lod(true, Halo4ImposterPolicy::Default);
+        let sphere = BoundingSphere { center: [0.0; 3], radius: 0.5 };
+        let entry = |scene, model| H4ObjectImposterEntry { object: 0, scene, model_instances: vec![model], sphere, lod: l, object_fade: 1.0, cluster: Some((0, 3)), reference: Arc::new(AtomicU32::new(0)) };
+        let imposters = H4ObjectImposters { entries: vec![entry(7, 3), entry(8, 4)], ..H4ObjectImposters::default() };
+        let scale = 1.2 / blam_sim::visibility::visibility_collection::COLLECTION_FOV_DIVISOR;
+        let far = view_at([-(20.0 / scale + 0.5), 0.0, 0.0]);
+        let drawn = |clusters: Option<&[(u8, u16)]>| imposters.visible_in(&far, clusters).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(drawn(None), [7, 8], "control: every cluster, the old rule");
+        assert_eq!(drawn(Some(&[(0, 3)])), [7, 8], "their own cluster");
+        assert!(drawn(Some(&[(0, 5)])).is_empty(), "control: unlinked, only their own cluster reaches them");
+        let partition = ObjectPartition { clusters: HashMap::from([((0, 3), vec![3, 4]), ((0, 5), vec![3]), ((1, 0), vec![9])]), ..ObjectPartition::default() };
+        imposters.link_partition(&partition);
+        assert_eq!(imposters.listed.get().map(|l| l[0].clone()), Some(vec![(0, 3), (0, 5)]), "its own cluster first, then the partition's");
+        assert_eq!(drawn(Some(&[(0, 5)])), [7], "through the cluster it straddles into; not object 8, listed in (0, 3) alone");
+        assert!(drawn(Some(&[(0, 1), (1, 0)])).is_empty(), "the walk reached neither's clusters");
+        assert!(drawn(Some(&[])).is_empty(), "control: a lost walk draws none");
+        assert_eq!(drawn(None), [7, 8], "control: every cluster, linked");
+        assert!(imposters.stage_in(&far, Some(&[(1, 0)])).is_none(), "no stage when the walk reaches none");
     }
 
     /// The postprocess's layout check: equal regions, permutations and mesh

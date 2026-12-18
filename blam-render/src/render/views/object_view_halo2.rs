@@ -813,7 +813,7 @@ pub fn h2_object_scene(frame: &ModelGpuFrame) -> Result<H2ObjectScene, String> {
     h2_object_scene_with(frame, None)
 }
 
-/// [`h2_object_scene`] with the kit `source` the bloom chain's shaders come
+/// `h2_object_scene` with the kit `source` the bloom chain's shaders come
 /// from (its `halo2_tag_test.exe`, SW-H2b).
 pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -> Result<H2ObjectScene, String> {
     if !frame.game_shaders {
@@ -1182,7 +1182,7 @@ impl H2ObjectScene {
         self.features_at(frame, None)
     }
 
-    /// [`Self::features`] for a picture of `size`, the bloom among it.
+    /// `Self::features` for a picture of `size`, the bloom among it.
     pub fn features_sized(&self, frame: &ModelGpuFrame, size: [u32; 2]) -> H2FrameFeatures {
         self.features_at(frame, Some(size))
     }

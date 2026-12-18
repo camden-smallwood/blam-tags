@@ -8,6 +8,11 @@
 //!   ones the tool stored on the sbsp for imposters whose checksum carries
 //!   none (the tool ran the same rule), and Halo 4's rule on the same
 //!   instances does not (the control).
+//! - Reach `20_sword_slayer` again: the polygon imposters stay inside
+//!   their own instance's world sphere (1.1 radii and 0.5 wu), so an
+//!   imposter drawn wider than its instance on screen is the tool's hull,
+//!   not a placement or scale error (the control: doubled about the centre,
+//!   most leave it).
 //! - Halo 4 `ca_warhouse` (the merged level): the imposters match and lie
 //!   on their instances; no rainbow box is built.
 //!
@@ -104,6 +109,52 @@ fn reach_sword_slayer_imposters_lie_on_their_instances() {
     eprintln!("NOTE 20_sword_slayer distances: {agree} of {compared} agree with the stored; Halo 4's rule {halo4_agree}");
     assert!(compared > 100 && agree * 100 >= compared * 95, "{agree} of {compared} distances agree");
     assert!(halo4_agree * 2 < compared, "the control: Halo 4's rule agrees with {halo4_agree} of {compared}");
+}
+
+/// How far past its instance's world sphere a polygon imposter reaches:
+/// `max |v − centre| / radius` over its vertices, with `scaled` the
+/// vertices moved `scaled` times as far from the centre (1: as built).
+fn reach_ratio(imposter: &InstanceImposter, scaled: f32) -> f32 {
+    let c = imposter.world_center;
+    imposter
+        .vertices
+        .iter()
+        .map(|v| (0..3).map(|k| ((v.position[k] - c[k]) * scaled).powi(2)).sum::<f32>().sqrt() / imposter.world_radius.max(1e-3))
+        .fold(0.0, f32::max)
+}
+
+/// Reach `20_sword_slayer`'s polygon imposters stay inside their own
+/// instance's world sphere: the extent a camera sees comes from the tool's
+/// hull, not from the placement. The game places the tag's raw world
+/// vertices as they are, or moves them by `instance matrix ·
+/// inverse(checksum matrix)` (`align_instance_imposters_to_instances` X
+/// `0x833BD0A8`, the checksum's scale squared below version 1); a scale or
+/// basis applied wrongly would carry the hull past the sphere by its
+/// factor. The bound: every vertex within 1.1 radii and 0.5 wu of the
+/// centre, for 95% of the polygons (a hull of points inside a sphere lies
+/// inside it; the slack is the tool's simplification). The control: the
+/// same vertices twice as far from the centre leave most outside.
+#[test]
+fn reach_sword_slayer_polygon_imposters_stay_inside_their_instances() {
+    let Some((kit, level)) = load("BLAM_TEST_HREK", GameId::HaloReach, SWORD_SLAYER) else { return };
+    let found = instance_imposters_load(&kit, &level);
+    let polygons: Vec<&InstanceImposter> = found.bsps.iter().flat_map(|b| b.build.imposters.iter()).filter(|i| i.kind == InstanceImposterKind::Polygon && i.world_radius > 0.5).collect();
+    let inside = |scaled: f32| polygons.iter().filter(|i| reach_ratio(i, scaled) * i.world_radius <= 1.1 * i.world_radius + 0.5).count();
+    let mut ratios: Vec<f32> = polygons.iter().map(|i| reach_ratio(i, 1.0)).collect();
+    ratios.sort_by(f32::total_cmp);
+    let at = |q: f32| ratios.get(((ratios.len() as f32 - 1.0) * q) as usize).copied().unwrap_or(0.0);
+    let moved: usize = found.bsps.iter().map(|b| b.build.counts.moved).sum();
+    let (own, doubled) = (inside(1.0), inside(2.0));
+    eprintln!(
+        "NOTE 20_sword_slayer polygon extent: {own} of {} inside their sphere (doubled {doubled}); reach / radius median {:.2}, 95th {:.2}, max {:.2}; {moved} moved by the checksum",
+        polygons.len(),
+        at(0.5),
+        at(0.95),
+        at(1.0)
+    );
+    assert!(polygons.len() > 100, "{} polygon imposters", polygons.len());
+    assert!(own * 100 >= polygons.len() * 95, "{own} of {} polygon imposters stay inside their instance's sphere", polygons.len());
+    assert!(doubled * 2 < polygons.len(), "the control: doubled, {doubled} of {} still inside", polygons.len());
 }
 
 #[test]

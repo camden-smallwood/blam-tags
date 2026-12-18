@@ -61,7 +61,7 @@ impl RenderMethodCategory {
 }
 
 /// A category's options, read by name. Implemented by
-/// [`render_method_options!`].
+/// `render_method_options!`.
 pub trait RenderMethodOptionName: Copy + PartialEq + 'static {
     /// Each option and its name.
     const NAMED: &'static [(Self, &'static str)];

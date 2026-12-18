@@ -328,6 +328,19 @@ impl<I: PropertyInput> EditableProperty<I> {
         low.max(if self.function.is_constant() { low } else { high })
     }
 
+    /// Halo 2's largest value of a property as `c_particle_location::
+    /// frame_advance` reads it for the location's bounding sphere (H2 MCC
+    /// tag_test `sub_5D7B60`, `sub_53CA00`): the larger of its mapping's two
+    /// range ends (`sub_5D0770`, `sub_5D0710`: the function header's +4 and
+    /// +8), with no rule for a constant, and not the property's own scale.
+    pub fn h2_range_ends_most(&self) -> f32 {
+        let (low, high) = match &*self.function {
+            TagFunction::Blob(blob) => (blob.header().clamp_range_min(), blob.header().clamp_range_max()),
+            TagFunction::H2(h2) => (h2.clamp_range_min(), h2.clamp_range_max()),
+        };
+        low.max(high)
+    }
+
     /// `get_min` (Halo 4 X 0x83828AC8): the smaller end of the function's
     /// range, its low end alone for a constant.
     pub fn range_least(&self) -> f32 {

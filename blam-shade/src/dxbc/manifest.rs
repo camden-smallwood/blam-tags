@@ -217,8 +217,8 @@ impl Role {
     }
 
     /// The engine table and the slot in it. [`Role::VertexColor`]
-    /// (`out = COLOR0`) is shared: lens flares [1], and also text [1],
-    /// loading [3], weather [1] and debug [1].
+    /// (`out = COLOR0`) is shared: lens flares \[1\], and also text \[1\],
+    /// loading \[3\], weather \[1\] and debug \[1\].
     pub fn table(self) -> (Table, u32) {
         match self {
             Role::FogAtmospheric => (Table::Fog, 0),

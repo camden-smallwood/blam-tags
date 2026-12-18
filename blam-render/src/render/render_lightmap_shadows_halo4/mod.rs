@@ -7,7 +7,7 @@
 //! Every visible root object hierarchy whose shadow alpha (the visibility's
 //! byte) is above 0 and whose definition's shadow type
 //! (`RenderObjectGetShadowTypeFromObjectDefinition` X `0x83ABF928`) has a
-//! lightmap shadow ([`h4_shadow_type`], the GL preview's `shadow_type`): by
+//! lightmap shadow ([`halo4_shadow_type`](blam_sim::render::render_objects_static_lighting_halo4::halo4_shadow_type), the GL preview's `shadow_type`): by
 //! default bipeds and vehicles (type 2) and weapons and crates (type 4, the
 //! blob shadow, which skips the normal test); `always` / `blur` everything
 //! but equipment and sound scenery. Halo 3's rule casts no crate, so the
@@ -139,8 +139,6 @@ use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
 
 
-/// The object view's self shadow (Baboon's `object_shadow`): its own
-/// variance map and apply, the same moments as the level's.
 pub mod self_shadow;
 pub use self_shadow::{H4SelfShadow, H4SelfShadowApply, H4SelfShadowGenerate, SELF_SHADOW_APPLY, SELF_SHADOW_APPLY_TAGS, SELF_SHADOW_GENERATE, SELF_SHADOW_MASK_FORMAT, SELF_SHADOW_MIRROR, SELF_SHADOW_VARIANCE_FORMAT, SHADOWED_LIGHTMAP_SCALE, generate_source, generate_state, generate_view, self_shadow_targets};
 
@@ -190,7 +188,7 @@ impl ShadowApplyProbe {
 /// One caster.
 #[derive(Debug, Clone)]
 pub struct H4Caster {
-    /// Its index in [`Halo3LevelObjects::objects`].
+    /// Its index in [`Halo3LevelObjects::objects`](blam_sim::objects::object_placement::LevelObjects::objects).
     pub object: u32,
     pub blob: bool,
     pub direction: [f32; 3],
@@ -214,6 +212,7 @@ pub struct H4ObjectShadows {
     /// The blur shaders (register through `FrameDesc::shaders`).
     shaders: Vec<ShaderStage>,
     /// The applies' diagnostic probe ([`Self::set_probe`]).
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code, reason = "set only through the test-support probe; each apply material reads its own clone"))]
     probe: Arc<AtomicU32>,
 }
 

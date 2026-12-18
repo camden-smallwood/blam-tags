@@ -19,7 +19,7 @@
 //! composite: the passes draw the picture itself, so the stages here draw
 //! straight into the LDR target.
 //!
-//! [`ce_object_scene_with_features`] adds what moves (SW-CE): the flags'
+//! `ce_object_scene_with_features` adds what moves (SW-CE): the flags'
 //! cloth stepped to the frame (`move_ce_flags`, into the mesh's vertices,
 //! so a scene with flags is built again each frame), and the sprite slots
 //! [`CeObjectScene::bake_at`] deals each frame's effects, particle systems,
@@ -28,7 +28,7 @@
 //! then, last (SW-SP), the lens flares of the object's lights and of the
 //! lights its effects made (`draw_flares`, [`crate::render::render_lens_flares_halo1::object`]) in
 //! their own stage, the depth read for their occlusion.
-//! [`ce_object_scene`] is the model alone.
+//! `ce_object_scene` is the model alone.
 //!
 //! Not ported here (the gates drop each from both pictures or do not turn
 //! it on): the slots' own draw of a material with no linked passes (left
@@ -186,7 +186,7 @@ pub fn ce_object_scene_with_features(frame: &ModelGpuFrame) -> Result<CeObjectSc
     ce_object_scene_after(frame, None)
 }
 
-/// [`ce_object_scene_with_features`] built again over `previous` (a scene
+/// `ce_object_scene_with_features` built again over `previous` (a scene
 /// with flags is built each frame, their cloth in its mesh): its feed, and
 /// so its flags', effects' and widgets' simulations, carry on into the new
 /// scene, as the GL preview's slot keeps them, unless the frame's sorting
@@ -396,7 +396,7 @@ impl CeObjectScene {
         VisibleSet { instances: (0..self.scene.instances.len() as u32).map(|instance| (instance, 1.0)).collect(), objects: Vec::new() }
     }
 
-    /// [`Self::bake`] for a view `size` pixels across, with the object's
+    /// `Self::bake` for a view `size` pixels across, with the object's
     /// features: the sprite slots' feed stepped to `frame` and dealt its
     /// runs, the passes lit by the lights the effects made this frame, and
     /// the lens flares of the object's lights and of those (`draw_flares`).

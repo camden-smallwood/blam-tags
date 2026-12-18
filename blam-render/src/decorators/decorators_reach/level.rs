@@ -628,7 +628,7 @@ pub struct ReachDecoratorsBuilt {
     /// Stages the materials name.
     pub stages: Vec<ShaderStage>,
     /// The exposure every block reads, in stops (`f32` bits): the level sets
-    /// it per view ([`Self::set_exposure_stops`]).
+    /// it per view (`Self::set_exposure_stops`).
     pub stops: Arc<AtomicU32>,
     /// The frame's view every block's stencil reference and mode follow:
     /// the level sets it per frame ([`Self::set_view`]).

@@ -103,7 +103,7 @@
 //! - `rand()` is a seeded MSVC generator per scenario decal, so a level's
 //!   decals are the same at every load.
 //! - Sprite rectangles are not read (the whole bitmap): no kit level decal
-//!   system names a sprite sheet the scenario decals use [inferred].
+//!   system names a sprite sheet the scenario decals use \[inferred\].
 
 use std::collections::HashMap;
 

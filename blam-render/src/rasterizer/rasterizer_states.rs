@@ -499,12 +499,15 @@ impl std::fmt::Debug for PipelineState {
     }
 }
 
-fn make_module(gpu: &Gpu, label: &str, code: &ShaderCode) -> Arc<wgpu::ShaderModule> {
+fn make_module(gpu: &Gpu, label: &str, code: &ShaderCode, shaded_depth: bool) -> Arc<wgpu::ShaderModule> {
     let source = match code {
         ShaderCode::Module(module) => return module.clone(),
         ShaderCode::Wgsl(source) => wgpu::ShaderSource::Wgsl(source.as_str().into()),
         ShaderCode::Glsl { source, stage, defines } => {
-            let defines: Vec<(&str, &str)> = defines.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let mut defines: Vec<(&str, &str)> = defines.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            if shaded_depth && *stage == wgpu::naga::ShaderStage::Fragment {
+                defines.push((blam_shade::hlsl::emit::SHADED_DEPTH, "1"));
+            }
             let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Glsl { shader: source.as_str().into(), stage: *stage, defines: &defines },
@@ -515,12 +518,38 @@ fn make_module(gpu: &Gpu, label: &str, code: &ShaderCode) -> Arc<wgpu::ShaderMod
     Arc::new(gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source }))
 }
 
+/// Whether `desc`'s fragment stage writes back its rasterized depth
+/// ([`blam_shade::hlsl::emit::SHADED_DEPTH`]), so the depth test runs after
+/// the fragment shades: on Metal, for an opaque pipeline with a depth
+/// target and no depth bias.
+///
+/// Tested before it shades, an opaque fragment on an Apple GPU is shaded in
+/// quads the hardware forms by the timing of the work, not by the pass
+/// alone: a still frame drawn twice took its implicit-LOD samples at
+/// another level in a few quads, a few values apart (forge_halo's foliage
+/// and blended terrain, along triangle edges; with every sample at level 0
+/// the frames matched). A fixed-input probe of forge_halo (`run_frame`
+/// and a read-back, 2,500 frames) differed in 21 frames without this and
+/// in none with it, nor in 6,000 frames under the load of two more. The
+/// depth written is the rasterized one, so every depth test and the depth
+/// target are unchanged. A blended pipeline keeps its early test (no
+/// fragment of it hides another, and transparents and particles lean on the
+/// test), and a biased one the fixed-function depth (a written depth takes
+/// no bias).
+pub fn shades_its_depth(gpu: &Gpu, desc: &PipelineDesc) -> bool {
+    gpu.info.backend == wgpu::Backend::Metal
+        && desc.depth_format.is_some()
+        && desc.state.bias == DepthBiasKey::NONE
+        && desc.color_formats.iter().enumerate().all(|(i, format)| format.is_none_or(|format| desc.state.color_target(i, format).blend.is_none()))
+}
+
 /// Make `desc`'s pipeline now, on this thread, in an error scope. Shader
 /// translation or pipeline validation failures come back as the message.
 pub fn create_pipeline(gpu: &Gpu, desc: &PipelineDesc) -> Result<wgpu::RenderPipeline, String> {
     with_error_scope(gpu, || {
-        let vertex = make_module(gpu, &desc.label, &desc.vertex.code);
-        let fragment = desc.fragment.as_ref().map(|stage| (make_module(gpu, &desc.label, &stage.code), stage));
+        let vertex = make_module(gpu, &desc.label, &desc.vertex.code, false);
+        let shaded_depth = shades_its_depth(gpu, desc);
+        let fragment = desc.fragment.as_ref().map(|stage| (make_module(gpu, &desc.label, &stage.code, shaded_depth), stage));
         let groups: Vec<Option<&wgpu::BindGroupLayout>> =
             desc.bind_group_layouts.iter().map(|layout| layout.as_deref()).collect();
         let layout = (!groups.is_empty()).then(|| {

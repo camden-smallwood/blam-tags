@@ -165,7 +165,7 @@ pub struct PathfindingDraw {
     pub special_links: Vec<[[f32; 3]; 2]>,
     /// Sectors whose outline walk broke (P2-F's `PathSector::broken`).
     pub broken: usize,
-    /// Halo 4: the navmesh is Havok-serialized and not decoded (P2-F [U]):
+    /// Halo 4: the navmesh is Havok-serialized and not decoded (P2-F \[U\]):
     /// nothing is drawn; the count of meshes it holds, for the card.
     pub undecoded_navmeshes: usize,
 }

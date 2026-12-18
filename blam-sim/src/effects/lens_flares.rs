@@ -128,6 +128,76 @@ impl OcclusionOffset {
     }
 }
 
+/// A gen3 `lens_flare`'s fades by distance and its cone, read by field name
+/// (all 0, which fades nothing, where a field is missing):
+/// `lens_flare_evaluate_parameters` (Ares `render_lens_flares.cpp` 831-866;
+/// halo3.dll 0x1806B09F0; Reach reach_tag_test 0x14085B000, the 360's
+/// 0x826A9978) dims a flare's brightness by them before its curves.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FlareFade {
+    /// `falloff angle` and `cutoff angle` (radians) off the flare's forward.
+    pub cones: [f32; 2],
+    /// `near fade begin distance` and `near fade end distance`.
+    pub near_fade: [f32; 2],
+    /// `near fade distance` (brightest) and `far fade distance` (gone).
+    pub far_fade: [f32; 2],
+}
+
+impl FlareFade {
+    pub fn read(root: TagStruct<'_>) -> Self {
+        let real = |name: &str| root.read_real(name).unwrap_or(0.0);
+        Self {
+            cones: [real("falloff angle"), real("cutoff angle")],
+            near_fade: [real("near fade begin distance"), real("near fade end distance")],
+            far_fade: [real("near fade distance"), real("far fade distance")],
+        }
+    }
+
+    /// The share of its brightness a flare keeps at `distance` along the
+    /// view's forward, `angle` (radians) between its forward and the line to
+    /// the eye. The game's order and tests (reach_tag_test 0x14085B27A-
+    /// 0x14085B39A): the far fade where its two distances differ, as
+    /// `saturate((d − far) / (near − far))`; the near fade where its two
+    /// differ and `d` is under its end, as `saturate((d − begin) / (end −
+    /// begin))`; the cone where its angles differ and `angle` is past the
+    /// falloff, as `1 − saturate((angle − falloff) / (cutoff − falloff))`.
+    pub fn at(&self, distance: f32, angle: f32) -> f32 {
+        let mut share = 1.0;
+        let [near, far] = self.far_fade;
+        if near != far {
+            share = ((distance - far) / (near - far)).clamp(0.0, 1.0);
+        }
+        let [begin, end] = self.near_fade;
+        if begin != end && distance < end {
+            share *= ((distance - begin) / (end - begin)).clamp(0.0, 1.0);
+        }
+        let [falloff, cutoff] = self.cones;
+        if falloff != cutoff && angle > falloff {
+            share *= 1.0 - ((angle - falloff) / (cutoff - falloff)).clamp(0.0, 1.0);
+        }
+        share
+    }
+
+    /// The same as WGSL, `fade_at(fade, cones, distance, angle)`, `fade`
+    /// holding (near fade begin, near fade end, near fade distance, far fade
+    /// distance) and `cones` (falloff, cutoff): [`Self::at`] for the GPU.
+    pub const WGSL: &'static str = r"
+fn fade_at(fade: vec4<f32>, cones: vec2<f32>, distance: f32, angle: f32) -> f32 {
+    var share = 1.0;
+    if (fade.z != fade.w) {
+        share = clamp((distance - fade.w) / (fade.z - fade.w), 0.0, 1.0);
+    }
+    if (fade.x != fade.y && distance < fade.y) {
+        share = share * clamp((distance - fade.x) / (fade.y - fade.x), 0.0, 1.0);
+    }
+    if (cones.x != cones.y && angle > cones.x) {
+        share = share * (1.0 - clamp((angle - cones.x) / (cones.y - cones.x), 0.0, 1.0));
+    }
+    return share;
+}
+";
+}
+
 /// One quad, ready to place.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlareSprite {

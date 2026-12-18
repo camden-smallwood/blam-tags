@@ -394,6 +394,20 @@ pub fn reach_sky_sample(sampling: &ReachSampling, sky: usize) -> Option<(VmfTerm
 /// first front-facing structure or instance surface along `v` from `start`
 /// and its light:
 ///
+/// The ray's flags are `c_geometry_sampler::geometry_test_vector`'s (X
+/// `0x82F43E00`): `collision_test_flags_build(0x4811, 0)` with bit 3 (the
+/// sampler passes 0 for its "skip" argument). `build_bsp_flags_from_collision_flags`
+/// (X `0x82F84380`) maps bits 11 and 14 to the walk's front faces and
+/// ignore-invisible; bit 4 is the render-only BSPs
+/// (`instanced_geometry_test_vector_internal` X `0x82F83C18` takes an
+/// instance definition's `render bsp` when it has one), so an instance is
+/// met on its render surfaces, not its simplified `collision info` shell;
+/// and `instanced_geometry_test_vector` (X `0x82F84058`) culls an instance
+/// whose `collision info` holds no surface
+/// ([`CollisionTestFlags::SKIP_INSTANCES_WITHOUT_COLLISION`]). On the shell
+/// m10's sunk cliff rock (`tree_m10_cliffs` placement 4829) met
+/// `m10_000` instance 351 from behind, below the cliff, and came out dark.
+///
 /// - cluster parts and per-pixel instances: the per-pixel texel at the hit's
 ///   lightmap UV as the CPU block holds it ([`texel_sample_terms`]); the
 ///   analytical light is the BSP's default sky's (`0xFFBEEF00 | default
@@ -415,7 +429,9 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
     if level.scenario.lightmap.is_none() {
         return (ReachSampleOutcome::NoLightmaps, None);
     }
-    let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
+    let flags = CollisionTestFlags::new(
+        CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE | CollisionTestFlags::RENDER_ONLY_BSPS | CollisionTestFlags::SKIP_INSTANCES_WITHOUT_COLLISION,
+    );
     let Some(hit) = level.collision.test_vector(level.active, start, v, flags) else { return (ReachSampleOutcome::NoHit, None) };
     let Some(loaded) = level.bsps.iter().find(|b| b.index == hit.bsp) else { return (ReachSampleOutcome::HitButFailure, None) };
     let default_sky = level.scenario.bsps.get(usize::from(hit.bsp)).and_then(|b| b.default_sky).map_or(0, usize::from);

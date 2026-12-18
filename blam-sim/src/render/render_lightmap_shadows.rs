@@ -53,7 +53,7 @@ pub struct ShadowSettings {
     /// The camera's `field_of_view_scale`.
     pub fov_scale: f32,
     /// The root objects the camera's visibility collection keeps
-    /// ([`halo3_shadow_collection`]), sorted; `None` (every cluster shown,
+    /// (`blam_render::render::render_lightmap_shadows::halo3_shadow_collection`), sorted; `None` (every cluster shown,
     /// or no walk) keeps every caster whose 3× sphere is in the frustum.
     pub collected: Option<Arc<[u32]>>,
 }

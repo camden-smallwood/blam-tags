@@ -13,7 +13,7 @@
 //! the scene's own material list). The editor's analytic shapes (markers,
 //! volumes, AI points) and its subject pick stay in the host.
 
-/// What a [`PickId`] names.
+/// What a [`PickId`](crate::render::render_instance::PickId) names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Picked {
     Nothing,
@@ -94,7 +94,7 @@ pub fn pick(scene: &LevelScene, visible: &[u32], origin: [f32; 3], direction: [f
     pick_in(scene, &scene.scene, visible, origin, direction)
 }
 
-/// [`pick`] over `instances`, the scene the view draws (a live patch of
+/// `pick` over `instances`, the scene the view draws (a live patch of
 /// `scene`'s, P3-C: moved instances, appended ones); an instance past
 /// `scene`'s origins (appended by a patch) is a layer drawable named by its
 /// pick id.

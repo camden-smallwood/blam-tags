@@ -17,18 +17,50 @@
 //! into the normal. Z test and write, no cull, stencil mode 9 (stamps 0xA0:
 //! bit 7 is stage 12's composite test).
 //!
-//! The vertex is Reach's ([`reach::imposters`]: four floats of world
+//! The vertex is Reach's ([`crate::structures::structure_instance_imposters_reach`]: four floats of world
 //! position, the ARGB dword as D3DCOLOR's bytes), the mesh compression the
 //! identity (`vs_mesh_position_compression_scale` 1, `_offset` 0). Which
 //! imposters a view draws is Reach's per-view selection
 //! ([`ImposterSelection`]): each whose fade, the inverse of its instance's,
-//! is above 0, within the frustum.
+//! is above 0, within the frustum, whose instance's cluster the walk reached
+//! (below).
 //!
-//! Deviations named: the stipple cross-fade (mode 20 at `0xA0 | (255 − fade)
-//! >> 4`) needs the executor's per-draw reference (the decorators' note,
+//! Deviations named: the stipple cross-fade (mode 20 at
+//! `0xA0 | (255 − fade) >> 4`) needs the executor's per-draw reference (the decorators' note,
 //! Lead): an imposter inside its instance's band draws whole beside it.
-//! The frustum stands in for the clusters' MOPP query. Halo 4's builder is
-//! taken to be Reach's (`[inferred]`, W1 to confirm in M).
+//! A group no cluster lists (`cluster count` 0) is left out at placing, as
+//! the game's collector never reaches it (`AddInstanceGroupsToVisibilityViaFrusta`, X
+//! `0x82AA1450`, M `0x14077D4F0`, A `0x140774680`;
+//! [`place_imposters`]'s module). Halo 4's builder is taken to be Reach's
+//! (`[inferred]`, W1 to confirm in M).
+//!
+//! # Which clusters reach an imposter
+//!
+//! `c_visibility_collection::collect_structure_elements_from_regions` (X
+//! `0x8385C2D8`) walks the view's visibility region cluster by cluster and,
+//! for each whose `instance imposter cluster mopp index` (cluster `+0x42`)
+//! is set, calls `AddInstanceGroupsToVisibilityViaFrusta` for that cluster
+//! alone: its MOPP is queried with each of the cluster's volumes, and each
+//! group hit (once per BSP, a bit set over the groups) either goes whole to
+//! `visibility_add_structure_instance_impostor_group_to_global_list` (X
+//! `0x8385CB40`, M `0x14077EC90`, A `0x140775E20`) past `IO fade modifier ·
+//! maximum imposter distance + minimum centrifugal distance`, or its members
+//! to `visibility_add_all_structure_instances_to_global_list` (X
+//! `0x82A8FAE0`; `visibility_add_instance_group_members_r4` in M) or
+//! `visibility_add_structure_instances_to_global_list` (X `0x82A93030`; M
+//! `0x14077F010`, a group's own MOPP's hits), both of which add a member's
+//! own imposter through `MaybeAddInstanceImposter` (X `0x82A93390`, called
+//! from those two alone). The group add and `0x82A93030` are called from
+//! `AddInstanceGroupsToVisibilityViaFrusta` alone; `0x82A8FAE0` also from
+//! `AddAllInstanceGroupsToVisibility` (X `0x8385C220`, every group of the
+//! BSP), the collection's debug branch, still taken per visible cluster. So
+//! no imposter draws unless the walk reached a cluster that lists its group.
+//! Here each imposter takes its instance's cluster
+//! ([`ImposterSelection::link_clusters`], Reach's rule and helpers), and
+//! [`H4Imposters::stages_in`] leaves out those the walk missed; the frustum
+//! stands in for the volumes' MOPP query. Deviation named: the game reaches
+//! a group through any cluster that lists it, here through the cluster of
+//! each member's own instance (the cluster its scene instance is drawn by).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -227,10 +259,14 @@ pub struct H4Imposters {
 }
 
 impl H4Imposters {
-    /// `view`'s imposter stage at the decorators' slot (stage 5), none when
-    /// no imposter shows.
-    pub fn stages(&self, view: &View) -> Vec<(H4Slot, StageDesc)> {
-        let visible = self.selection.visible(view);
+    /// `view`'s imposter stage at the decorators' slot (stage 5) for a view
+    /// whose portal walk reached `clusters` (`None`: every cluster), none
+    /// when no imposter shows. An imposter whose instance sits in a cluster
+    /// the walk did not reach is left out ([`ImposterSelection::drawn_in`]),
+    /// as its instance is: the game reaches both only through a visible
+    /// cluster's instance-group query (module doc).
+    pub fn stages_in(&self, view: &View, clusters: Option<&[(u8, u16)]>) -> Vec<(H4Slot, StageDesc)> {
+        let visible: Vec<(u32, f32)> = self.selection.drawn_in(view, clusters).into_iter().map(|(scene, alpha, _)| (scene, alpha)).collect();
         if visible.is_empty() {
             return Vec::new();
         }
@@ -308,6 +344,28 @@ mod tests {
         let stage = h4_imposter_stage(&View::default(), vec![(1, 1.0)]);
         assert_eq!(stage.targets.color, vec![ALBEDO_TARGET, NORMAL_TARGET]);
         assert_eq!((imposter_sampler_group("k_ps_texture_imposter_atlas"), imposter_sampler_group("k_ps_texture_vmf_diffuse")), (0, 1));
+    }
+
+    /// A view whose walk misses an imposter's instance cluster frames no
+    /// imposter stage for it (`AddInstanceGroupsToVisibilityViaFrusta` runs
+    /// per visible cluster); the controls: the cluster reached, and every
+    /// cluster (`None`, the old rule), each frame it.
+    #[test]
+    fn h4_imposters_follow_the_walks_clusters() {
+        use crate::structures::structure_instance_imposters_reach::ImposterEntry;
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_tags::math::RealPoint3d;
+        use blam_tags::math::real_math::BoundingSphere;
+        let imposter = InstanceImposter { transition_distance: 100.0, world_center: [0.0; 3], world_radius: 1.0, ..InstanceImposter::default() };
+        let entry = ImposterEntry { scene: 7, bsp: 0, imposter, sphere: BoundingSphere { center: [0.0; 3], radius: 1.0 }, instance: None, cluster: Some((0, 3)) };
+        let imposters = H4Imposters { selection: ImposterSelection { entries: vec![entry], ..ImposterSelection::default() } };
+        let view = FlyingCamera { position: RealPoint3d { x: 200.0, y: 0.0, z: 0.0 }, yaw: std::f32::consts::PI, pitch: 0.0, fov_y: 1.2, speed: 1.0 }.view([640, 360]);
+        let framed = |clusters: Option<&[(u8, u16)]>| -> Vec<u32> {
+            imposters.stages_in(&view, clusters).iter().flat_map(|(_, stage)| stage.view.as_ref().and_then(|v| v.visible.as_ref()).map(|v| v.instances.iter().map(|&(i, _)| i).collect::<Vec<_>>()).unwrap_or_default()).collect()
+        };
+        assert!(framed(Some(&[(0, 1), (1, 3)])).is_empty(), "the walk misses (0, 3)");
+        assert_eq!(framed(Some(&[(0, 3)])), [7], "control: the cluster reached");
+        assert_eq!(framed(None), [7], "control: every cluster");
     }
 
 }

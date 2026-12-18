@@ -26,7 +26,7 @@
 //!   and no code of the tool writes it, only the console or a script). No
 //!   H2 kit tag is a `colony` and no kit scenario names the global, so a
 //!   `colony` part makes nothing in a level, as in the game
-//!   ([`colony_new_makes`]).
+//!   (`colony_new_makes`).
 //!
 //! `[deviation]` the rolls come from a stream of the part's own (its effect,
 //! marker and part, and the pass): the game draws from the effect's random
@@ -85,7 +85,7 @@ pub struct H2EffectDecal {
     pub secondary_by: String,
     pub times: Arc<EffectTimes>,
     pub event: usize,
-    /// The part's own stream ([deviation], module doc).
+    /// The part's own stream (\[deviation\], module doc).
     pub seed: u32,
 }
 
@@ -101,7 +101,7 @@ pub struct H2DecalRoll {
 #[derive(Debug, Clone, Default)]
 pub struct H2EffectDecalsFound {
     pub decals: Vec<H2EffectDecal>,
-    /// `colony` parts, which make nothing ([`colony_new_makes`]).
+    /// `colony` parts, which make nothing (`colony_new_makes`).
     pub colonies: usize,
 }
 

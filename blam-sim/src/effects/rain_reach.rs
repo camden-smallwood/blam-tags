@@ -675,6 +675,35 @@ impl ReachWeather {
     }
 }
 
+/// The rain amount Reach's audio reads, published once per scene update
+/// (weather-order.md "Reach, H4 and H2AMP: camera and rain have different
+/// clocks": audio reads the last completed sample; a redraw consumes no
+/// audio delta and a second window does not advance the weights twice;
+/// weather-writers.md: audio reads `0x144D8D7D4`, the normalized
+/// `RainParameters.amount`, not the wetness ramp). The host keeps one per
+/// scene and passes its value as the sound step's `weather`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ReachRainAudio {
+    amount: Option<f32>,
+}
+
+impl ReachRainAudio {
+    /// The amount for this sound update: a new sample at `camera` when the
+    /// scene advanced (a game update) or none was taken yet, else the last
+    /// one (a redraw or a second view leaves it as it was).
+    pub fn update(&mut self, weather: &ReachWeather, camera: [f32; 3], advanced: bool) -> f32 {
+        if advanced || self.amount.is_none() {
+            self.amount = Some(weather.sample(camera).amount);
+        }
+        self.amount.unwrap_or(0.0)
+    }
+
+    /// The last published amount (`None` before the first sample).
+    pub fn amount(&self) -> Option<f32> {
+        self.amount
+    }
+}
+
 /// Read `level`'s weather (module doc).
 pub fn reach_weather_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> ReachWeather {
     reach_weather_load_path(p, &level.scenario.path, warnings)
@@ -990,6 +1019,19 @@ pub fn rain_occluders_of(p: &BackendTags, designs: &[TagReference], warnings: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// weather-order.md: a redraw publishes no new rain sample; a scene
+    /// update does (an empty palette is dry).
+    #[test]
+    fn the_audio_rain_amount_moves_only_on_a_scene_update() {
+        let weather = ReachWeather::default();
+        let mut audio = ReachRainAudio { amount: Some(0.5) };
+        assert_eq!(audio.update(&weather, [0.0; 3], false), 0.5, "a redraw keeps the last sample");
+        assert_eq!(audio.update(&weather, [0.0; 3], true), 0.0, "an update samples: dry");
+        let mut fresh = ReachRainAudio::default();
+        assert_eq!(fresh.update(&weather, [0.0; 3], false), 0.0, "the first call samples");
+        assert_eq!(fresh.amount(), Some(0.0));
+    }
 
     fn rain(amount: f32, density: f32, tint: [f32; 3]) -> RainDefinition {
         RainDefinition {

@@ -212,6 +212,9 @@ impl InstancedGeometry {
         let pw = [p.x, p.y, p.z];
         let vw = [v.i, v.j, v.k];
         for inst in instances {
+            if f.skip_instances_without_collision() && self.definitions.get(inst.definition as usize).is_none_or(Option::is_none) {
+                continue;
+            }
             // A render-only test takes the definition's `render bsp[0]` when
             // it has one (`instanced_geometry_test_vector_internal`, Ares
             // `collisions.cpp:658`, halo3.dll `geometry_test_vector`
@@ -534,6 +537,31 @@ mod tests {
         }
         assert!(taken > 100, "the segments meet some spheres ({taken})");
         assert!(candidates < 20_000 * instances.len() / 50, "the BVH narrows: {candidates} candidates");
+    }
+
+    /// Reach's cull (`instanced_geometry_test_vector` X `0x82F84058`): a
+    /// render-only test meets an instance through its definition's `render
+    /// bsp`, but with [`CollisionTestFlags::SKIP_INSTANCES_WITHOUT_COLLISION`]
+    /// not when its `collision info` holds no surface. The control: the same
+    /// instance with a collision shell is met.
+    #[test]
+    fn instances_without_collision_are_skipped_only_when_asked() {
+        use crate::physics::collision_bsp::tests::floor;
+        let identity = RealMatrix4x3 {
+            scale: 1.0,
+            forward: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
+            left: RealVector3d { i: 0.0, j: 1.0, k: 0.0 },
+            up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+        };
+        let instance = InstanceCollision { instance: 0, definition: 0, transform: identity, center: [0.5, 0.5, 0.0], radius: 1.0, render_center: [0.5, 0.5, 0.0], render_radius: 1.0 };
+        let mut geometry = InstancedGeometry { instances: vec![instance], definitions: vec![None], render_definitions: vec![Some(floor())], ..InstancedGeometry::default() };
+        let down = |g: &InstancedGeometry, bits: u32| g.test_vector_scan(RealPoint3d { x: 0.5, y: 0.5, z: 2.0 }, RealVector3d { i: 0.0, j: 0.0, k: -4.0 }, 1.0, CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | bits));
+        let render = CollisionTestFlags::RENDER_ONLY_BSPS;
+        assert!(down(&geometry, render).is_some(), "the render bsp is met");
+        assert!(down(&geometry, render | CollisionTestFlags::SKIP_INSTANCES_WITHOUT_COLLISION).is_none(), "no collision surface: culled");
+        geometry.definitions = vec![Some(floor())];
+        assert!(down(&geometry, render | CollisionTestFlags::SKIP_INSTANCES_WITHOUT_COLLISION).is_some(), "control: with a shell it is met");
     }
 
     #[test]

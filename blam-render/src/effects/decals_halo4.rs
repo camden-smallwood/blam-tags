@@ -16,7 +16,7 @@
 //!   `flat_world` (`4 * ((flags & 2) == 0)`, M `0x14025E860`; the flag set by
 //!   `c_decal_definition::postprocess_block_proc` X `0x831D1DF8` when the
 //!   material's second postprocess bitmap exists: here, when the resolve
-//!   bound a second map [inferred]). On PC both read `s_world_vertex`
+//!   bound a second map \[inferred\]). On PC both read `s_world_vertex`
 //!   (`core_vertex_types.fxh`: the two names one struct), fed from
 //!   [`h4_level_layout`].
 //! - **State** (`RenderDecals`): z mode 6, depth tested and not written, its

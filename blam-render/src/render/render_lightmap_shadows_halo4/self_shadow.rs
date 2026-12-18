@@ -3,6 +3,9 @@
 //! `c_lightmap_shadows_view::render` X360 0x829C7E18) between the albedo
 //! and the static lighting, and the mask the lit passes then read.
 //!
+//! The object view's self shadow (Baboon's `object_shadow`): its own
+//! variance map and apply, the same moments as the level's.
+//!
 //! With the preview's self shadow on, an object whose definition casts a
 //! lightmap shadow (`H4Features::shadow_caster`, the GL preview's
 //! `h4_shadow_caster`) draws, in order (each the GL preview's):
@@ -40,7 +43,7 @@
 //!    the normal test unless the blob).
 //!
 //! The lit passes then read the mask as `ps_view_shadow_mask`
-//! ([`SelfShadowMask`]) and `ps_bsp_lightmap_scale_constants` =
+//! (`SelfShadowMask`) and `ps_bsp_lightmap_scale_constants` =
 //! `(0, DIRECT_FLOOR, 0, 0)` (the GL preview's `lit_values`).
 
 use crate::render::render_lightmap_shadows::wgsl_stage;

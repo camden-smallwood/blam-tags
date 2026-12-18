@@ -209,7 +209,7 @@ impl Antenna {
 
     /// How its gen3 bitmap samples, from `build_sprite`. Reach's
     /// `draw_textured_transparent_quad` sets address mode 1 and filter mode
-    /// 2, taken to be clamped and trilinear. [inferred]
+    /// 2, taken to be clamped and trilinear. \[inferred\]
     pub fn sampler(&self) -> Sampler {
         let filter = if self.has_spring() {
             BitmapFilterMode::Trilinear

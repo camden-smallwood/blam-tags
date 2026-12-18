@@ -107,7 +107,7 @@ pub enum LightSource {
     /// A BSP marker.
     Marker { bsp: BspIndex, marker: u32 },
     /// An object's attachment: the object's index in
-    /// [`Halo3LevelObjects::objects`] and the attachment's.
+    /// `blam_render::render::render_objects::Halo3LevelObjects::objects` and the attachment's.
     Object { object: u32, attachment: u32 },
     /// A `light` part of the effect an object's attachment starts.
     Effect { object: u32, attachment: u32 },

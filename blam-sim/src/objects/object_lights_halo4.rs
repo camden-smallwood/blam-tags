@@ -119,6 +119,9 @@ pub struct H4LightTag {
     pub diffuse: f32,
     pub first_person_only: bool,
     pub always_on_for_weapon: bool,
+    /// `Lens Flare` (definition `+416`, `light_submit_lens_flares`).
+    pub lens_flare: Option<String>,
+    pub never_priority_cull: bool,
 }
 
 pub fn read_rgb(holder: TagStruct<'_>, name: &str) -> [f32; 3] {
@@ -159,6 +162,8 @@ pub fn read_light_tag(reader: &TagLoader, path: &str) -> Option<H4LightTag> {
         diffuse: f32::from(u8::from(is("Diffuse Contribution", "On"))),
         first_person_only: flagged("render first person only"),
         always_on_for_weapon: flagged("always on for weapon"),
+        lens_flare: root.read_tag_ref_path("Lens Flare").filter(|path| !path.is_empty()),
+        never_priority_cull: flagged("never priority cull"),
     })
 }
 
@@ -168,6 +173,9 @@ pub fn read_light_tag(reader: &TagLoader, path: &str) -> Option<H4LightTag> {
 pub struct H4Light {
     pub object: u8,
     pub node: usize,
+    /// The attachment's marker name, whose first marker its flare sits at
+    /// ([`h4_object_light_flares`]).
+    pub marker: String,
     pub position: [f32; 3],
     pub forward: [f32; 3],
     pub up: [f32; 3],
@@ -363,6 +371,29 @@ impl H4Light {
         eye: [f32; 3],
     ) -> Option<H4LitLight> {
         let tag = &*self.tag;
+        let color = self.datum_color(values, change_colors, time)?;
+        // `AddDatumLightToDrawList` (X360 0x82A27E10) asks
+        // `light_color_too_dark` of the datum's colour (`light_update_state`'s
+        // colour, intensity and scale in) before `MidnightLightFromDefinition`
+        // mixes in the target colour, so an interpolation cannot light a
+        // dark light.
+        if too_dark(color) {
+            return None;
+        }
+        let (position, forward) = posed_on(self.node, self.position, self.forward, bones);
+        let (_, up) = posed_on(self.node, self.position, self.up, bones);
+        // `MidnightLightFromDefinition` (X360 0x83AE3488): every other
+        // function runs on `game seconds - (float)creation tick`, mixing
+        // units as the code does, at range 1.
+        from_definition(tag, color, time, ATTACHED_CREATION_TICK, position, forward, up, eye)
+    }
+
+    /// `light_update_state`'s colour for the datum (colour × intensity ×
+    /// the attachment's scale) at game seconds `time`, or none while the
+    /// light does not exist or is inactive (a directional light, which no
+    /// kit object attaches, counts as none).
+    pub fn datum_color(&self, values: Option<&FunctionValues>, change_colors: &[[f32; 3]; 4], time: f32) -> Option<[f32; 3]> {
+        let tag = &*self.tag;
         if tag.kind == H4LightKind::Directional || (self.lone_weapon && !tag.always_on_for_weapon) {
             return None;
         }
@@ -374,7 +405,7 @@ impl H4Light {
         // scale (datum dword 22, `light_new_attached` 0x84AC4B50) every
         // update, so its colour is 0; `light_update_active_status`
         // (0x84AC6B28) leaves it inactive, and `AddDatumLightToDrawList`
-        // skips it as too dark (below).
+        // skips it as too dark (`lit`).
         let scale = object_value(values, &self.scale_by);
         if !self.scale_by.is_empty() && scale <= 0.0 {
             return None;
@@ -399,21 +430,35 @@ impl H4Light {
         if !self.scale_by.is_empty() {
             intensity *= scale;
         }
-        let color = rgb.map(|channel| channel * intensity);
-        // `AddDatumLightToDrawList` (X360 0x82A27E10) asks
-        // `light_color_too_dark` of the datum's colour (`light_update_state`'s
-        // colour, intensity and scale in) before `MidnightLightFromDefinition`
-        // mixes in the target colour, so an interpolation cannot light a
-        // dark light.
-        if too_dark(color) {
-            return None;
+        Some(rgb.map(|channel| channel * intensity))
+    }
+
+    /// The light's bounds (halo4_tag_test 0x140E60E30 with 0x140E5F250 and
+    /// 0x140E5D580) at game seconds `time`: a point's position and its
+    /// `Distance Attenuation End`; a spot's cone of its `Inner Cone Angle`
+    /// (the angle that code reads, definition `+120`), as long as the end
+    /// plus the `Distance Attenuation Start` (its apex that far behind, which
+    /// the centre does not step back by): under 180° the sphere through the
+    /// far rim, from 90° on `sin(a/2)·length` about `cos(a/2)·length` along.
+    pub fn bounds(&self, time: f32) -> blam_tags::math::real_math::BoundingSphere {
+        use blam_tags::math::real_math::BoundingSphere;
+        let tag = &*self.tag;
+        let end = tag.end.evaluate(time, ATTACHED_CREATION_TICK, 1.0);
+        let forward = unit_unless_under_micro(self.forward);
+        if tag.kind != H4LightKind::Spot {
+            return BoundingSphere { center: self.position, radius: end };
         }
-        let (position, forward) = posed_on(self.node, self.position, self.forward, bones);
-        let (_, up) = posed_on(self.node, self.position, self.up, bones);
-        // `MidnightLightFromDefinition` (X360 0x83AE3488): every other
-        // function runs on `game seconds - (float)creation tick`, mixing
-        // units as the code does, at range 1.
-        from_definition(tag, color, time, ATTACHED_CREATION_TICK, position, forward, up, eye)
+        let angle = 2.0 * (tag.inner.to_radians() * 0.5).tan().atan();
+        let length = end + tag.start;
+        let (radius, along) = if angle >= PI {
+            (length, 0.0)
+        } else if angle >= PI * 0.5 {
+            ((angle * 0.5).sin() * length, (angle * 0.5).cos() * length)
+        } else {
+            let rim = length / (2.0 * (angle * 0.5).cos());
+            (rim, rim)
+        };
+        BoundingSphere { center: std::array::from_fn(|k| self.position[k] + forward[k] * along), radius }
     }
 }
 
@@ -702,6 +747,7 @@ pub fn read_h4_lights(
                 H4Light {
                     object: owner,
                     node,
+                    marker: attachment.marker.clone(),
                     position: place.position,
                     forward: place.axes[0],
                     up: place.axes[2],
@@ -933,6 +979,60 @@ pub fn h4_attached_lights(
         }
     }
     (out, turning_out, counts)
+}
+
+/// The flares of the `light`s `objects` attach, at rest, as Halo 4's
+/// `light_submit_lens_flares` (halo4_tag_test 0x140E607A0, per light of the
+/// view's visible-light list, `c_lights_view::submit_attachments`
+/// 0x1408B0100) submits them: Reach's rule
+/// ([`reach_object_light_flares`](crate::objects::object_lights_reach::reach_object_light_flares)).
+/// A tag light with a `Lens Flare` (definition `+416`), active (datum flag
+/// 0x2: `light_update_active_status` 0x140E62A70 clears it for a colour of
+/// 0 and a loose weapon's light not `always on for weapon`), whose
+/// first-person bit (0x1000) matches the player's view (none here), puts its
+/// flare at the first marker of its attachment's marker name (0x140E42F10,
+/// 0x140E5C060 asking for two and keeping one), facing that marker's
+/// forward, scaled by the datum's `+216` (the primary scale) and tinted by
+/// its `+220` colour. Listed while the colour's magnitudes sum past 1e-4
+/// (`light_visible` 0x140E60A90), by the light's bounds ([`H4Light::bounds`])
+/// and Halo 4's fixed priority (near 5, far 0; 0x140E5EC90).
+pub fn h4_object_light_flares(objects: &LevelObjects, reader: &TagLoader) -> Vec<crate::objects::object_lights_reach::ObjectLightFlare> {
+    use crate::objects::object_lights_reach::{ObjectLightFlare, attachment_scale};
+    use crate::render::render_lens_flares_reach::{HALO4_PRIORITY, ListedLight};
+    let mut out = Vec::new();
+    for (index, object) in objects.objects.iter().enumerate() {
+        let Some(definition) = objects.definition_of(index) else { continue };
+        let Some(group) = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::Halo4, tag).is_some()) else { continue };
+        let Ok(tag) = reader.load(&definition.tag.path, crate::tag_files::reference_group_name(&definition.tag), group) else { continue };
+        let markers = attachment_markers(objects, index, &tag);
+        let loose_weapon = object.kind == ObjectType::Weapon && object.parent.is_none();
+        let (lights, _) = read_h4_lights(reader, &tag, 0, &markers, world_frame, loose_weapon);
+        for (light_index, light) in lights.iter().enumerate() {
+            let Some(lens_flare) = &light.tag.lens_flare else { continue };
+            let wanted: Vec<String> = light.inputs().filter(|n| !n.is_empty()).map(str::to_owned).collect();
+            let values = objects.function_values_at_rest(index, &wanted, OBJECT_FUNCTION_TIME);
+            let Some(color) = light.datum_color(Some(&values), &object.change_colors, OBJECT_FUNCTION_TIME) else { continue };
+            if color.iter().map(|c| c.abs()).sum::<f32>() <= SMALLEST {
+                continue;
+            }
+            let Some(first) = crate::objects::object_attachments::placed_at_markers(&markers, &light.marker, &world_frame).into_iter().next() else { continue };
+            let sphere = light.bounds(OBJECT_FUNCTION_TIME);
+            if sphere.radius <= SMALLEST {
+                continue;
+            }
+            out.push(ObjectLightFlare {
+                object: index as u32,
+                light: light_index as u32,
+                lens_flare: lens_flare.clone(),
+                position: first.place.position,
+                forward: unit_unless_under_micro(first.place.axes[0]),
+                color,
+                scale: attachment_scale(Some(&values), &light.scale_by),
+                listed: ListedLight { sphere, priority: (!light.tag.never_priority_cull).then_some(HALO4_PRIORITY) },
+            });
+        }
+    }
+    out
 }
 
 /// `light` of a turning gear lit on the clock: at scene time `t` from the

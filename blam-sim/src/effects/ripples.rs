@@ -388,7 +388,7 @@ impl RippleParticle {
         self.update_alive_above(ratio, 0.0);
     }
 
-    /// [`Self::update`] for a particle that ages while `life > floor`:
+    /// `Self::update` for a particle that ages while `life > floor`:
     /// Halo 3's shader takes 0, Reach's −0.1 ([`RippleRules::Reach`]).
     pub fn update_alive_above(&mut self, ratio: f32, floor: f32) {
         if self.life > floor {
@@ -583,7 +583,7 @@ impl RippleSource {
     /// `active_user_close_to_point_not_deterministic(surface, distance)`
     /// for a camera at `eye`: 40 in Halo 3, the ripple's own in Reach
     /// ([`RippleDefinition::interaction_max_distance`]; Reach's test itself
-    /// is not read and is taken as Halo 3's [inferred]).
+    /// is not read and is taken as Halo 3's \[inferred\]).
     pub fn close_to(&self, eye: [f32; 3]) -> bool {
         let d2: f32 = (0..3).map(|k| (self.surface[k] - eye[k]).powi(2)).sum();
         let distance = self.definition.interaction_max_distance();

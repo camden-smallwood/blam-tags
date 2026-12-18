@@ -280,7 +280,7 @@ impl MaterialPasses for H4PatchyPass {
 
 /// `k_ps_texcoord_y_scale` for the renderer's rows. The shader's window
 /// coordinate is `texcoord.zw = texcoord · (2, −2) + (−1, 1)`: y +1 where
-/// the quad's v is 0. [`fog_quad`]'s v 0 lies on row 0, the pixel's own
+/// the quad's v is 0. [`fog_quad`](crate::sky_atm::atmosphere_fog_halo4::fog_quad)'s v 0 lies on row 0, the pixel's own
 /// row for the depth read (`the_apply_fades_into_the_depth_of_its_own_pixel`),
 /// and the renderer keeps the top of the view at the last row (y turned
 /// over, `view_transform_inverse`), so there y is −1 where the engine's is
@@ -310,7 +310,7 @@ pub struct H4PatchyFogLayer {
     pub state: Mutex<Halo4PatchyFogState>,
     /// The apply's own quad (a scene instance tagged patchy fog, its part
     /// transparent), drawn by the sorted transparents from the frame's
-    /// visible set ([`Self::add_visible`]).
+    /// visible set (`Self::add_visible`).
     pub sorted: u32,
     /// The apply's material on that quad: `Transparent sort distance` ahead
     /// of each view, answering the sorted list's entry.

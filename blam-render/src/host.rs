@@ -5,7 +5,7 @@
 //! rest through its animation player.
 //!
 //! There is no installed host: whoever starts a load or a draw passes a
-//! [`Host`] handle (Baboon its own; the engine's tests [`test_host`]), and it
+//! [`Host`] handle (Baboon its own; the engine's tests `test_host`), and it
 //! travels with the load: in each loader's state ([`RenderLoader::host`])
 //! and in a level's [`LevelSource`](crate::render::views::render_player_view::LevelSource).
 //! [`EngineHost`] reads each source's files directly, loads objects, decodes

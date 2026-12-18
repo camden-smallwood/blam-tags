@@ -61,7 +61,7 @@ pub struct TargetDesc {
     pub format: wgpu::TextureFormat,
     /// Its size in pixels; `None` is the scene targets' size, and
     /// `Some([0, d])` ([`TargetDesc::divided`]) the scene's divided by `d`.
-    /// Read it through [`FrameDesc::target_size`]. A stage's attachments must
+    /// Read it through `FrameDesc::target_size`. A stage's attachments must
     /// all be one size (a shadow map of its own size takes a depth target of
     /// that size too).
     pub size: Option<[u32; 2]>,

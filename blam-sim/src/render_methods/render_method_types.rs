@@ -37,7 +37,7 @@ pub struct Gen3Texture {
     /// The bitmap's other images, in order with `image` standing at its index,
     /// for a `FrameIndex` animation to choose among. Empty without one.
     pub frames: Vec<Arc<Image>>,
-    /// The sampler's LOD bias (`<uniform>_lod_bias`); [`LodBias::NONE`] but
+    /// The sampler's LOD bias (`<uniform>_lod_bias`); [`crate::bitmaps::bitmap_images::LodBias::NONE`] but
     /// for Halo 4, H2AMP and Reach materials.
     pub lod_bias: crate::bitmaps::bitmap_images::LodBias,
 }

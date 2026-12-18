@@ -50,7 +50,7 @@ pub fn view_projection(camera: &OrbitProjection) -> [f32; 16] {
     matrix
 }
 
-/// Halo 3's and ODST's [`FrameValues`], which read no stops.
+/// Halo 3's and ODST's `FrameValues`, which read no stops.
 pub fn plain_frame_values(
     frame: &ModelGpuFrame,
     name: &str,

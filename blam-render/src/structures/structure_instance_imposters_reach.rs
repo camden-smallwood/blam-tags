@@ -17,10 +17,21 @@
 //! (X `0x8275BB78`, M `0x140814A20`) writes `(wet, wet · 1.3 ·
 //! g_current_exposure.x, 1, 1)`, `g_current_exposure` being `g_exposure`
 //! (`restore_render_target_globals_with_exposure` X `0x82666F08`); dry, wet
-//! is 1 ([`imposter_wetness`]). The shader takes no `g_exposure` and no fog
-//! of its own. Z test and write, colour writes on the accumulation and the
+//! is 1 ([`imposter_wetness`]). `render_single_pass_lighting` (X
+//! `0x8272D250`) sets it with object type 0 right before
+//! `c_imposter_renderer::render` (type 1 is the decorators', set before
+//! them); the type only picks the wet coefficient, so dry both are 1. The
+//! kit's compiled pixel shaders (`rasterizer\shaders\render_instance_imposter`,
+//! both entries) are `o0.rgb = colour · cb0[5].y` and nothing else: no
+//! `g_exposure`, no fog, no lighting of their own; the colour is the tool's
+//! bake. Z test and write, colour writes on the accumulation and the
 //! normal (`set_color_write_enable(0 | 1, 15)`), stencil mode 9 set
-//! (stamps 0xA0) then mode 20 per imposter (the cross-fade, below), no cull (the function sets none; strips keep their windings).
+//! (stamps 0xA0) then mode 20 per imposter (the cross-fade, below), back
+//! faces culled: `render_instances` sets no cull mode, but its caller
+//! `c_imposter_renderer::render` (X `0x8278D1B0`, M `0x1408137D0`) sets
+//! cull mode 2 right before it, the mode the object imposters drawn after
+//! it keep ([`crate::render::render_objects_reach::imposters`]); strips keep
+//! their windings.
 //!
 //! # The vertex
 //!
@@ -44,10 +55,50 @@
 //! # Which imposters a view draws
 //!
 //! The imposters are scene instances tagged [`IMPOSTER_TAGS`] (a rig bit,
-//! so the frame's cull leaves them out); [`ReachImposters::stages`] gives
+//! so the frame's cull leaves them out); `ReachImposters::stages` gives
 //! the stage its own visible set per view: each imposter whose fade
 //! ([`imposter_alpha`]: 1 − its instance's fade, 1 past its group's
 //! distance) is above 0 and whose sphere meets the view's frustum.
+//!
+//! An imposter whose instance group no cluster lists (`cluster count` 0,
+//! in no `cluster to instance group spheres` list) is not placed at all
+//! ([`place_imposters`], every game's): the game reaches groups only through a
+//! visible cluster's MOPP over that cluster's list
+//! (`s_visibility_structure_collector::collect_cluster_instanced_geometry_from_projections`
+//! X `0x82EE90D0`, the list at sbsp `+572`, the MOPP index the cluster's
+//! `instance imposter cluster mopp index`), and `add_instance_impostor` (X
+//! `0x82EEAB40`) and `add_instance_impostor_group` (X `0x82EEA468`) are
+//! called only from that collection (`add_single_structure_instance` X
+//! `0x82EEA678`, `collect_fully_visible_group` X `0x82EEBB10`,
+//! `collect_partially_visible_group` X `0x82EE9D18`); MCC's walk is the
+//! same (haloreach.dll `sub_18022638C` → `sub_18022684C` / `sub_1802269F0`).
+//! Such a group is never drawn, neither its instances nor its imposters. In
+//! the kit `cluster count` equals the number of clusters listing the group
+//! in every Reach sbsp. m10_030's groups 415, 416 and 419 (boulders, a stump
+//! and `tree_vasewillow_a` #217 at y ≈ 12, z ≈ 0; five boulders at (165–171,
+//! 27–30, 3–8)) lie outside every m10_030 cluster: their imposters hung in
+//! the air over the chasm and dissolved on approach.
+//!
+//! Halo 4 and H2AMP reach groups the same way:
+//! `c_visibility_collection::AddInstanceGroupsToVisibilityViaFrusta`
+//! (midnight_tag_debug X `0x82AA1450`, halo4_tag_test M `0x14077D4F0`,
+//! halo2a_tag_test A `0x140774680`) walks the view's visible clusters,
+//! queries each one's `cluster to instance group mopps` (the cluster's
+//! `instance imposter cluster mopp index`, cluster `+0x42`) with the
+//! projection's frustum and hands each group hit to
+//! `visibility_add_structure_instance_impostor_group_to_global_list` (X
+//! `0x8385CB40`, M `0x14077EC90`, A `0x140775E20`) or its members to the
+//! instance list; that function is the group list's only writer. The
+//! cluster's MOPP is built over that cluster's groups alone
+//! (`c_instance_group_builder::build_instance_group_mopps_and_save_to_tag`
+//! X `0x8307DB68`: `c_cluster_instance_groups_shape` per cluster, its
+//! groups written to the cluster's `instance group indices`), and a group's
+//! `cluster count` is the bit count of its members' cluster set (the same
+//! function's assert), so a group of `cluster count` 0 is in no cluster's
+//! MOPP and is never drawn. No stored group in the Halo 4 or H2AMP kit has
+//! `cluster count` 0; the rebuilt groups of a prefab BSP
+//! (`structure_instance_groups_halo4`) can, when a merged prefab instance
+//! lies in no cluster's buckets.
 //!
 //! # The cross-fade
 //!
@@ -59,7 +110,7 @@
 //! band the two take complementary pixels of the stipple pattern, never
 //! both. Here an imposter takes its instance's fade from the instance's own
 //! scene rule ([`ImposterSelection::link_instances`]), so both sides read
-//! one alpha; the stage splits by level ([`ReachImposters::stages`]).
+//! one alpha; the stage splits by level (`ReachImposters::stages`).
 //!
 //! Deviations named: the game reaches imposters through the visible clusters' MOPP
 //! queries; here every imposter is tested against the frustum (the depth
@@ -215,11 +266,12 @@ pub fn imposter_wetness(exposure: f32) -> [f32; 4] {
     [1.0, 1.3 * exposure, 1.0, 1.0]
 }
 
-/// The state imposters draw in (module doc).
+/// The state imposters draw in (module doc): back faces culled (cull mode
+/// 2, set by `c_imposter_renderer::render` before `render_instances`).
 pub fn imposter_state() -> PassState {
     PassState {
         depth_write: true,
-        cull: CullKey::NONE,
+        cull: CullKey::BACK,
         stencil: reach_stencil_mode(crate::rasterizer::rasterizer_stipple_reach::MODE_FADE_INVERTED),
         write_mask: [wgpu::ColorWrites::ALL.bits() as u8, wgpu::ColorWrites::ALL.bits() as u8, 0, 0],
         ..PassState::default()
@@ -234,7 +286,7 @@ pub fn imposter_stage(view: &View, visible: Vec<(u32, f32)>) -> StageDesc {
     imposter_stage_at(view, visible, IMPOSTER_STENCIL_REFERENCE)
 }
 
-/// [`imposter_stage`] at `reference` (`fade_value(instance byte, 160)`).
+/// `imposter_stage` at `reference` (`fade_value(instance byte, 160)`).
 pub fn imposter_stage_at(view: &View, visible: Vec<(u32, f32)>, reference: u32) -> StageDesc {
     StageDesc {
         name: "instance imposters",
@@ -332,14 +384,7 @@ impl ImposterSelection {
     /// `origins` the scene's instance origins (the imposters' own
     /// instances, placed after them, have none).
     pub fn link_instances(&mut self, scene: &Scene, origins: &[InstanceOrigin]) -> usize {
-        let at: HashMap<(u8, u16), u32> = origins
-            .iter()
-            .enumerate()
-            .filter_map(|(i, origin)| match *origin {
-                InstanceOrigin::Instance { bsp, index } => Some(((bsp, index), i as u32)),
-                _ => None,
-            })
-            .collect();
+        let at = placed_instances(origins);
         let mut linked = 0;
         for entry in &mut self.entries {
             let index = at.get(&(entry.bsp, entry.imposter.instance)).copied();
@@ -353,6 +398,34 @@ impl ImposterSelection {
         }
         linked
     }
+
+    /// Each imposter given its sbsp instance's cluster alone, its fade left
+    /// the build's (Halo 4 and H2AMP): [`Self::drawn_in`] then leaves out
+    /// the imposters of instances in clusters the walk did not reach, as
+    /// [`Self::link_instances`] does for Reach. Returns how many found a
+    /// cluster.
+    pub fn link_clusters(&mut self, scene: &Scene, origins: &[InstanceOrigin]) -> usize {
+        let at = placed_instances(origins);
+        let mut linked = 0;
+        for entry in &mut self.entries {
+            entry.cluster = at.get(&(entry.bsp, entry.imposter.instance)).and_then(|&i| scene.instances.get(i as usize)?.cluster);
+            linked += usize::from(entry.cluster.is_some());
+        }
+        linked
+    }
+}
+
+/// Each placed sbsp instance's scene index by (BSP, instance), from the
+/// scene's instance `origins`.
+fn placed_instances(origins: &[InstanceOrigin]) -> HashMap<(u8, u16), u32> {
+    origins
+        .iter()
+        .enumerate()
+        .filter_map(|(i, origin)| match *origin {
+            InstanceOrigin::Instance { bsp, index } => Some(((bsp, index), i as u32)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// An imposter's material in its BSP: made or found by the game's layer.
@@ -366,6 +439,9 @@ pub struct ImpostersPlaced {
     pub cards: usize,
     pub rainbow_boxes: usize,
     pub bytes: u64,
+    /// Imposters left out because no cluster reaches their group
+    /// (`cluster count` 0; module doc).
+    pub unreached: usize,
     /// Imposters left without a material, and why.
     pub notes: Vec<String>,
 }
@@ -373,6 +449,8 @@ pub struct ImpostersPlaced {
 /// Every built imposter of `found` into `scene`: a mesh and instance each
 /// (tagged [`IMPOSTER_TAGS`], no cluster: the stage's own visible set
 /// places them), its material from `material_for` (`None`: left out).
+/// An imposter whose group no cluster lists is left out, Reach's, Halo 4's
+/// and H2AMP's alike (module doc).
 pub fn place_imposters(
     scene: &mut Scene,
     found: &LevelInstanceImposters,
@@ -385,6 +463,10 @@ pub fn place_imposters(
     for bsp in &found.bsps {
         selection.groups.push((bsp.bsp, bsp.build.groups.clone()));
         for imposter in &bsp.build.imposters {
+            if !group_reached_by_a_cluster(&bsp.build.groups, imposter.group) {
+                placed.unreached += 1;
+                continue;
+            }
             let material = match material_for(scene, bsp.bsp, imposter) {
                 Ok(m) => m,
                 Err(why) => {
@@ -436,7 +518,18 @@ pub fn place_imposters(
     let mut failed: Vec<_> = failed.into_iter().collect();
     failed.sort();
     placed.notes.extend(failed.into_iter().map(|(why, n)| format!("{n} imposters left out: {why}")));
+    if placed.unreached > 0 {
+        placed.notes.push(format!("{} imposters left out: their instance group is in no cluster's list", placed.unreached));
+    }
     (selection, placed)
+}
+
+/// Whether some cluster lists instance group `group` of `groups` (its
+/// `cluster count` above 0): the game reaches a group only through a
+/// visible cluster's list (module doc). A group index past `groups` is
+/// taken as reached (nothing known against it).
+pub fn group_reached_by_a_cluster(groups: &[InstanceGroup], group: u16) -> bool {
+    groups.get(usize::from(group)).is_none_or(|g| g.cluster_count > 0)
 }
 
 /// Whether the walk that reached `clusters` (`None`: every cluster) reaches
@@ -566,9 +659,9 @@ impl ReachImposterMaterial {
             }
             "Position_Compression_Scale" => floats([1.0; 4]),
             "Position_Compression_Offset" => floats([0.0; 4]),
-            // `setup_wetness_constants_special_objects(view, 1)` before the
-            // decorators holds for the imposters after them: `.y` carries
-            // the exposure (M `0x140814A20`).
+            // `setup_wetness_constants_special_objects(view, 0)` right
+            // before the imposters (X `0x8272D250`): `.y` carries the
+            // exposure (M `0x140814A20`); dry, the type does not matter.
             "k_ps_wetness_coefficients" => floats(imposter_wetness(stops_exposure(f32::from_bits(self.stops.load(Ordering::Relaxed)))[0])),
             name if name.contains("atlas_tile_texcoord_scalar") => floats([self.atlas_scale[0], self.atlas_scale[1], 0.0, 0.0]),
             _ => None,
@@ -664,7 +757,7 @@ impl ReachImposters {
         self.stages_in(view, None)
     }
 
-    /// [`Self::stages`] for a view whose walk reached `clusters`
+    /// `Self::stages` for a view whose walk reached `clusters`
     /// ([`ImposterSelection::drawn_in`]).
     pub fn stages_in(&self, view: &View, clusters: Option<&[(u8, u16)]>) -> Vec<(ReachSlot, StageDesc)> {
         let mut levels: Vec<(u32, Vec<(u32, f32)>)> = Vec::new();
@@ -823,7 +916,10 @@ mod tests {
     }
 
     /// The state: mode 20 (the inverted stipple) at 0xA0 | level, both
-    /// targets written, no cull; the
+    /// targets written, back faces culled (cull mode 2, set by
+    /// `c_imposter_renderer::render` X `0x8278D1B0` / M `0x1408137D0` before
+    /// `render_instances`; the object imposters drawn after it keep it, and
+    /// take the same key); the
     /// stage selects only the imposter bit, which is a rig bit's partner so
     /// the frame's cull leaves imposters out (the control: the level's own
     /// tags do not reach them).
@@ -832,7 +928,9 @@ mod tests {
         let state = imposter_state();
         assert_eq!(state.stencil, reach_stencil_mode(20));
         assert_ne!(state.stencil, reach_stencil_mode(9), "control: the old stamp");
-        assert_eq!(state.cull, CullKey::NONE);
+        assert_eq!(state.cull, CullKey::BACK, "cull mode 2, as the object imposters");
+        assert_eq!(state.cull, crate::render::render_objects_reach::imposters::object_imposter_state().cull, "one cull mode for the whole imposter render");
+        assert_ne!(state.cull, CullKey::NONE, "control: the old state drew both faces");
         assert_eq!((state.write_mask[1], state.write_mask[2]), (wgpu::ColorWrites::ALL.bits() as u8, 0));
         assert!(IMPOSTER_TAGS.intersects(DrawableTags::RIG));
         assert_eq!(DrawableTags::NAMED.iter().filter(|named| named.intersects(IMPOSTER_SELECT)).count(), 1, "the imposter bit is its own");
@@ -842,6 +940,51 @@ mod tests {
         assert_eq!(stage.stencil_reference, IMPOSTER_STENCIL_REFERENCE);
         assert_eq!(stage.targets.color, vec![TargetRef::Hdr, NORMAL_TARGET]);
         assert_eq!(stage.view.as_ref().and_then(|v| v.visible.as_ref()).map(|v| v.instances.clone()), Some(vec![(4, 0.5)]));
+    }
+
+    /// A group no cluster lists (`cluster count` 0) is reached by no view:
+    /// its imposters are not placed (m10_030's groups 415, 416 and 419,
+    /// hanging over the chasm). Controls: a listed group, and an index past
+    /// the groups (nothing known against it).
+    #[test]
+    fn a_group_no_cluster_lists_is_never_reached() {
+        let groups = [InstanceGroup { cluster_count: 0, ..InstanceGroup::default() }, InstanceGroup { cluster_count: 2, ..InstanceGroup::default() }];
+        assert!(!group_reached_by_a_cluster(&groups, 0), "no cluster lists group 0");
+        assert!(group_reached_by_a_cluster(&groups, 1), "control: two clusters list group 1");
+        assert!(group_reached_by_a_cluster(&groups, 7), "control: an unknown group is not held against");
+    }
+
+    /// Placing leaves out the imposters of a group no cluster lists under
+    /// Halo 4's rules (Halo 4 and H2AMP) as under Reach's: the game's
+    /// collector reaches a group only through a visible cluster's MOPP
+    /// (`AddInstanceGroupsToVisibilityViaFrusta`, X `0x82AA1450`, M
+    /// `0x14077D4F0`, A `0x140774680`). The control: the listed group's
+    /// imposter is placed, its material asked for.
+    #[test]
+    fn placing_leaves_out_unlisted_groups_under_every_rule() {
+        use blam_sim::structures::structure_instance_imposters_reach::{BspInstanceImposters, ImposterBuild};
+        let corner = |position| ImposterVertex { position, color: 0 };
+        let imposter = |group: u16| InstanceImposter {
+            instance: group,
+            group,
+            vertices: vec![corner([0.0; 3]), corner([1.0, 0.0, 0.0]), corner([0.0, 1.0, 0.0])],
+            triangles: vec![[0, 1, 2]],
+            ..InstanceImposter::default()
+        };
+        let groups = vec![InstanceGroup { cluster_count: 0, ..InstanceGroup::default() }, InstanceGroup { cluster_count: 1, ..InstanceGroup::default() }];
+        let build = ImposterBuild { imposters: vec![imposter(0), imposter(1)], groups, ..ImposterBuild::default() };
+        for rules in [ImposterRules::Reach, ImposterRules::Halo4] {
+            let found = LevelInstanceImposters { rules: Some(rules), bsps: vec![BspInstanceImposters { bsp: 0, build: build.clone(), ..BspInstanceImposters::default() }], ..LevelInstanceImposters::default() };
+            let mut scene = Scene::default();
+            let mut asked = Vec::new();
+            let (selection, placed) = place_imposters(&mut scene, &found, &mut |_: &mut Scene, _: u8, imposter: &InstanceImposter| -> Result<MaterialId, String> {
+                asked.push(imposter.group);
+                Ok(MaterialId(0))
+            });
+            assert_eq!(selection.entries.iter().map(|e| e.imposter.group).collect::<Vec<_>>(), [1], "{rules:?}: only the listed group's imposter is placed");
+            assert_eq!((placed.imposters, placed.unreached, scene.instances.len()), (1, 1, 1), "{rules:?}");
+            assert_eq!(asked, [1], "{rules:?}: control: the listed group's material is asked for");
+        }
     }
 
     /// m10's far rocks: a view whose walk does not reach the imposter's
@@ -869,6 +1012,44 @@ mod tests {
         assert!(selection.drawn_in(&view, Some(&[])).is_empty(), "a lost camera draws no imposter");
         assert!(!imposter_reached(Some(&[]), None));
         assert!(imposter_reached(Some(&[(0, 1)]), None), "control");
+    }
+
+    /// Halo 4's and H2AMP's link ([`ImposterSelection::link_clusters`]):
+    /// each imposter takes its sbsp instance's cluster and nothing else, so
+    /// the walk gates it ([`ImposterSelection::drawn_in`]) while its fade
+    /// stays the build's (`instance` `None`). Imposter 0's instance sits in
+    /// cluster (1, 4); imposter 1's instance has no cluster; imposter 2's
+    /// instance is not placed (the controls: neither gets one).
+    #[test]
+    fn link_clusters_takes_the_instances_cluster_alone() {
+        let placed = |cluster| Instance {
+            mesh: MeshId(0),
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
+            lighting: InstanceLighting::None,
+            cubemap: None,
+            fade: FadeRange::transition(100.0),
+            cluster,
+            tags: DrawableTags::INSTANCE,
+            pick: PickId::NONE,
+        };
+        let scene = Scene { instances: vec![placed(Some((1, 4))), placed(None)], ..Scene::default() };
+        let origins = [InstanceOrigin::Instance { bsp: 1, index: 10 }, InstanceOrigin::Instance { bsp: 1, index: 11 }];
+        let entry = |instance: u16| ImposterEntry {
+            scene: 0,
+            bsp: 1,
+            imposter: InstanceImposter { instance, ..InstanceImposter::default() },
+            sphere: BoundingSphere { center: [0.0; 3], radius: 1.0 },
+            instance: None,
+            cluster: None,
+        };
+        let mut selection = ImposterSelection { entries: vec![entry(10), entry(11), entry(12)], ..ImposterSelection::default() };
+        assert_eq!(selection.link_clusters(&scene, &origins), 1);
+        assert_eq!(selection.entries.iter().map(|e| e.cluster).collect::<Vec<_>>(), [Some((1, 4)), None, None]);
+        assert!(selection.entries.iter().all(|e| e.instance.is_none()), "the fade stays the build's");
+        // The control: Reach's link takes the fade too.
+        let mut reach = selection.clone();
+        reach.link_instances(&scene, &origins);
+        assert_eq!(reach.entries.iter().map(|e| e.cluster).collect::<Vec<_>>(), [Some((1, 4)), None, None]);
     }
 
     /// A view 200 wu from an imposter whose instance completes at 100 draws
@@ -998,8 +1179,23 @@ mod tests {
         println!("sword_slayer: {removed} imposter stages in the frame");
         assert_eq!(removed, imposter_stage_names.len(), "the frame holds the imposter stages once");
         let mut caches = ResourceCaches::new(&gpu, Budget { limit_bytes: u64::MAX });
+        // The instances of a group no cluster lists are drawn in no picture:
+        // the game reaches a group's instances and its imposters alike only
+        // through a visible cluster's list (module doc,
+        // `collect_cluster_instanced_geometry_from_projections` X
+        // `0x82EE90D0`), and `place_imposters` leaves those imposters out,
+        // so the whole picture must not show their geometry either.
+        let unreached: std::collections::HashSet<(u8, u16)> = imposters
+            .selection
+            .groups
+            .iter()
+            .flat_map(|(bsp, groups)| groups.iter().filter(|g| g.cluster_count == 0).flat_map(move |g| g.instances.iter().map(move |&i| (*bsp, i))))
+            .collect();
+        let dropped: Vec<bool> = scene.origins.iter().map(|o| matches!(o, InstanceOrigin::Instance { bsp, index } if unreached.contains(&(*bsp, *index)))).collect();
+        println!("sword_slayer: {} instances in groups no cluster lists, left out of every picture", dropped.iter().filter(|d| **d).count());
         let mut draw = |scene: &Scene, frame: &crate::render::render_stages::FrameDesc| -> Vec<u8> {
-            let visible = crate::render::render_visibility::cull(scene, &view, None);
+            let mut visible = crate::render::render_visibility::cull(scene, &view, None);
+            visible.instances.retain(|&(i, _)| !dropped.get(i as usize).copied().unwrap_or(false));
             let targets = SceneTargets::new(&gpu, SIZE);
             let mut last = Vec::new();
             for _ in 0..40 {

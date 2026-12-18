@@ -9,7 +9,7 @@
 /// throttles`, else of `globals\globals`' rasterizer globals' `default
 /// performance throttles`, else the built-in entry 0 (Halo 3: flags 0, scale
 /// 1, Ares `m_default_throttles[0]`; Halo 4: the same, MCC 0x142492EB0: so
-/// [`ParticleThrottle::NONE`]; Reach's built-in table not read, taken as
+/// [`crate::effects::particles::ParticleThrottle::NONE`]; Reach's built-in table not read, taken as
 /// the same). Halo 4's `disable particles continue offscreen` is read where
 /// the layout has it.
 ///

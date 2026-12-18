@@ -131,7 +131,7 @@ pub fn decorator_layout() -> VertexLayout {
     decorator_layout_for(false)
 }
 
-/// [`decorator_layout`] for Halo 3 or, `odst`, ODST: ODST packs the
+/// `decorator_layout` for Halo 3 or, `odst`, ODST: ODST packs the
 /// quaternion as signed bytes (`decorator_runtime_placement_pack`
 /// `0x140502CA0`, `c·√s·127/√2`) and declares `TEXCOORD2` as
 /// `DXGI_FORMAT_R8G8B8A8_SNORM` (31; `atlas_tag_test`'s decorator instance
@@ -614,7 +614,7 @@ pub const SUN: ([f32; 3], [f32; 3]) = ([0.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
 /// The fade that never fades, with the Distance card's fade off.
 pub const WHOLE: f32 = 1.0e6;
 
-/// `view` in the level's depth form ([`DepthConvention::Direct`]): the
+/// `view` in the level's depth form ([`DepthConvention::Direct`](blam_sim::render::render_view::DepthConvention::Direct)): the
 /// object view's camera writes OpenGL's `-w..w` depth
 /// (`View::of_orbit`), which the level layers' materials, written
 /// for the level's free camera, take as it is; its fix-up `z = (z + w)/2`

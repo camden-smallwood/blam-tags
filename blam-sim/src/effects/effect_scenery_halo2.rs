@@ -122,7 +122,7 @@ impl crate::effects::particles::ParticleSurface for LevelSurface {
         Some(crate::effects::particles::CollisionBudget { heap, camera, field: *field })
     }
 
-    /// The structure and media hit ([`Self::first_hit_with`]) and the
+    /// The structure and media hit ([`crate::effects::particles::ParticleSurface::first_hit_with`]) and the
     /// nearest placed object of `objects`, whichever comes first along the
     /// step (`collision_test_vector` keeps the smallest fraction).
     fn first_hit_meeting(&self, from: [f32; 3], step: [f32; 3], structure: bool, media: bool, objects: u32) -> Option<(crate::effects::particles::SurfaceHit, bool)> {

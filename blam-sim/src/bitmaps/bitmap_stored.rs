@@ -230,7 +230,7 @@ pub fn register_whole_levels(image: &Arc<Image>, levels: Arc<[Image]>) {
 /// `None` for an image no bitmap decode registered (the UI's, the grid's,
 /// a generated or recolored map), which keeps a generated chain. A flat is
 /// found by its texels (any `TextureImage` sharing them); a cube or volume
-/// only through the `Arc` [`decode_game_image`] made (a `&Image` borrowed
+/// only through the `Arc` [`crate::bitmaps::bitmap_images::decode_game_image`] made (a `&Image` borrowed
 /// from it), so a copy of one is not found.
 pub fn stored_levels(image: &Image) -> Option<Arc<[Image]>> {
     let (key, flat) = match image {

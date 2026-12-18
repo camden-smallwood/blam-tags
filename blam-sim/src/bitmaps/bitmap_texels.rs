@@ -43,12 +43,63 @@ pub struct Texels {
     decode: Option<Box<dyn Fn() -> Vec<u8> + Send + Sync>>,
     /// The bytes a decode makes, known before it is made.
     declared: usize,
+    /// The census counting it ([`TexelCensus::counting`]): the one open on
+    /// the thread that made it.
+    census: Option<Arc<TexelCensus>>,
 }
 
-/// Bytes of decoded texels alive in the process, and declared by every lazy
-/// decode alive (the copy an eager decode would hold), for the memory test.
-static RESIDENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static DECLARED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Bytes of decoded texels alive, and declared by the lazy decodes alive
+/// (the copy an eager decode would hold), of the [`Texels`] made while it
+/// was open on a thread ([`Self::counting`]), for the memory test. Its own,
+/// not the process's: tests running alongside make and drop texels of
+/// their own, which a process-wide count would mix in.
+#[derive(Default)]
+pub struct TexelCensus {
+    resident: std::sync::atomic::AtomicUsize,
+    declared: std::sync::atomic::AtomicUsize,
+}
+
+thread_local! {
+    /// The census open on this thread.
+    static OPEN_CENSUS: std::cell::RefCell<Option<Arc<TexelCensus>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl TexelCensus {
+    /// Run `f` with a new census open on this thread: every [`Texels`] it
+    /// makes here is counted by it for as long as it lives (its decode, on
+    /// whichever thread, and its drop included).
+    pub fn counting<R>(f: impl FnOnce() -> R) -> (Arc<Self>, R) {
+        let census = Arc::new(Self::default());
+        let outer = OPEN_CENSUS.with(|open| open.replace(Some(Arc::clone(&census))));
+        let result = f();
+        OPEN_CENSUS.with(|open| open.replace(outer));
+        (census, result)
+    }
+
+    /// Decoded texel bytes alive, and the bytes its lazy decodes alive
+    /// declare.
+    pub fn read(&self) -> (usize, usize) {
+        (self.resident.load(std::sync::atomic::Ordering::Relaxed), self.declared.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn open() -> Option<Arc<Self>> {
+        OPEN_CENSUS.with(|open| open.borrow().clone())
+    }
+}
+
+fn census_add(census: Option<&Arc<TexelCensus>>, resident: usize, declared: usize) {
+    if let Some(census) = census {
+        census.resident.fetch_add(resident, std::sync::atomic::Ordering::Relaxed);
+        census.declared.fetch_add(declared, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn census_sub(census: Option<&Arc<TexelCensus>>, resident: usize, declared: usize) {
+    if let Some(census) = census {
+        census.resident.fetch_sub(resident, std::sync::atomic::Ordering::Relaxed);
+        census.declared.fetch_sub(declared, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 impl Texels {
     /// Texels `decode` makes when first read: `width × height × 4` bytes. A
@@ -56,7 +107,8 @@ impl Texels {
     /// indexing the size it was promised never reads past the end.
     pub fn lazy(width: usize, height: usize, decode: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Self {
         let declared = width.saturating_mul(height).saturating_mul(4);
-        DECLARED.fetch_add(declared, std::sync::atomic::Ordering::Relaxed);
+        let census = TexelCensus::open();
+        census_add(census.as_ref(), 0, declared);
         let decode = move || {
             let mut rgba = decode();
             if rgba.len() < declared {
@@ -64,7 +116,7 @@ impl Texels {
             }
             rgba
         };
-        Self { cell: std::sync::OnceLock::new(), decode: Some(Box::new(decode)), declared }
+        Self { cell: std::sync::OnceLock::new(), decode: Some(Box::new(decode)), declared, census }
     }
 
     /// Whether the texels are in memory.
@@ -75,16 +127,9 @@ impl Texels {
     fn get(&self) -> &Vec<u8> {
         self.cell.get_or_init(|| {
             let rgba = self.decode.as_ref().map_or_else(Vec::new, |decode| decode());
-            RESIDENT.fetch_add(rgba.len(), std::sync::atomic::Ordering::Relaxed);
+            census_add(self.census.as_ref(), rgba.len(), 0);
             rgba
         })
-    }
-
-    /// Decoded texel bytes alive, and the bytes every lazy decode alive
-    /// declares.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn census() -> (usize, usize) {
-        (RESIDENT.load(std::sync::atomic::Ordering::Relaxed), DECLARED.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -103,19 +148,17 @@ impl Texels {
 
 impl From<Vec<u8>> for Texels {
     fn from(rgba: Vec<u8>) -> Self {
-        RESIDENT.fetch_add(rgba.len(), std::sync::atomic::Ordering::Relaxed);
+        let census = TexelCensus::open();
+        census_add(census.as_ref(), rgba.len(), 0);
         let cell = std::sync::OnceLock::new();
         let _ = cell.set(rgba);
-        Self { cell, decode: None, declared: 0 }
+        Self { cell, decode: None, declared: 0, census }
     }
 }
 
 impl Drop for Texels {
     fn drop(&mut self) {
-        if let Some(rgba) = self.cell.get() {
-            RESIDENT.fetch_sub(rgba.len(), std::sync::atomic::Ordering::Relaxed);
-        }
-        DECLARED.fetch_sub(self.declared, std::sync::atomic::Ordering::Relaxed);
+        census_sub(self.census.as_ref(), self.cell.get().map_or(0, Vec::len), self.declared);
     }
 }
 

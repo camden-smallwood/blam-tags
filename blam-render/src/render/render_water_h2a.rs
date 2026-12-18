@@ -276,7 +276,7 @@ pub struct H2aUnderwater {
 /// volume fog apply). The water surfaces are skipped too (`render_water`
 /// A 0x14089DFD0 runs the underwater pass instead).
 fn skipped_underwater(name: &str) -> bool {
-    name == "transparents" || name.starts_with("patchy fog") || name == "volume fog apply" || name.starts_with("halo4 water")
+    name == crate::render::views::render_player_view_halo4::REACH_SKY_TRANSPARENTS_STAGE || name == "transparents" || name.starts_with("patchy fog") || name == "volume fog apply" || name.starts_with("halo4 water")
 }
 
 impl H2aUnderwater {
@@ -359,5 +359,15 @@ mod tests {
         #[allow(clippy::approx_constant, reason = "the shader's own literal for log2(e)")]
         let shader_log2_e = 1.442695;
         assert!((m - 0.8 * shader_log2_e).abs() < 1e-5 && [r, g, b] == [0.1, 0.2, 0.3]);
+    }
+
+    /// Under water `render_transparents` (A 0x1408B5BF0) is skipped whole,
+    /// the sky's pass 2 with it: its own sort goes with the sorted list.
+    /// The control: what `c_player_view::render` draws before it stays.
+    #[test]
+    fn under_water_the_skys_sort_goes_with_the_transparents() {
+        use crate::render::views::render_player_view_halo4::REACH_SKY_TRANSPARENTS_STAGE;
+        assert!(skipped_underwater(REACH_SKY_TRANSPARENTS_STAGE) && skipped_underwater("transparents"));
+        assert!(!skipped_underwater("fog table") && !skipped_underwater("screen fog") && !skipped_underwater("static lighting"));
     }
 }

@@ -304,8 +304,19 @@ pub fn decode_held_animation(
 
     let loop_frame = usize::try_from(group.loop_frame_index).unwrap_or(0);
     let graphs: Vec<&TagFile> = chain[graph..].iter().collect();
+    // The clip's root movement, for the root's speed (scene sound's
+    // footstep gait); never folded into the drawn pose, which plays in
+    // place. Only the base kinds carry movement (the JMA writer folds it
+    // for JMA / JMT / JMZ alone, `compose_frame_bone`); an overlay or a
+    // replacement has none to give.
+    let movement = if matches!(kind, JmaKind::Jmo | JmaKind::Jmr) {
+        crate::animations::animation_pose::RootMovement::default()
+    } else {
+        crate::animations::animation_pose::RootMovement::from_movement(&clip.movement)
+    };
     Ok(DecodedAnimationPose {
         solvers: crate::animations::animation_ik::solve::read_pose_solvers(&graphs, group),
+        movement,
         ..DecodedAnimationPose::new(&skeleton, &pose, loop_frame)
     })
 }

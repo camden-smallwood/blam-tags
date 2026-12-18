@@ -34,7 +34,7 @@ pub mod serde_arc_str {
 }
 
 /// Serde for a wgpu stage's textures, `(name, kind, GLSL texture type)`:
-/// the type is the kind's ([`wgpu::glsl_texture_type`]), so only the name
+/// the type is the kind's ([`wgpu_layout::glsl_texture_type`]), so only the name
 /// and kind are kept.
 pub mod serde_binding_textures {
     use crate::interface::TextureKind;

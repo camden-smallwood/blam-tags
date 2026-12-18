@@ -18,7 +18,7 @@
 //!   `dot(rgb, (0.3086, 0.6094, 0.0820))`: the bloom curve's output, not its
 //!   alpha); the weighted mean of `log2(1e-5 + i)` and `log2(1e-5 +` the
 //!   weighted mean of `i)`, mixed by the sensitivity. Halo 4's and H2AMP's
-//!   weight bitmap is their own ([`H4_EXPOSURE_WEIGHTS`], not Halo 3's).
+//!   weight bitmap is their own (`blam_render::render::screen_postprocess_halo4::exposure::H4_EXPOSURE_WEIGHTS`, not Halo 3's).
 //!   The surface joins a queue of three (`sub_140C025B0`); the update reads
 //!   the oldest once three are in.
 //! - **The update** (`s_real_exposure_parameter::calculate_new_value`,
@@ -49,7 +49,7 @@
 //! scales the colour by its own highlight term, so `m` can rise two stops
 //! a stop, and setting the exposure to each target in turn (Halo 3's snap)
 //! would swing between two values. [`H4ExposureMeter::snap`] and
-//! [`H4ExposureMeter::settle`] instead bracket the fixed point and close
+//! `H4ExposureMeter::settle` instead bracket the fixed point and close
 //! in on it by secant steps.
 
 use std::collections::VecDeque;

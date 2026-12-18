@@ -866,7 +866,7 @@ impl CeStructureBuilder {
         self.image(&path, SamplerKind::Texture2D, 0)
     }
 
-    /// [`Self::environment`]; with `mirror` (the material's shader is a
+    /// `Self::environment`; with `mirror` (the material's shader is a
     /// `dynamic mirror`, CE-E's `shader_facts.mirror`) and a fog source (a
     /// level), also the mirror reflection pass when a brightness is above 0.
     pub fn environment_mirrored(&mut self, shader: &str, lightmap: Option<(&str, usize)>, mirror: bool) -> Result<CeStructureMaterial, String> {
@@ -1233,7 +1233,7 @@ impl CeStructureBuilder {
         })
     }
 
-    /// [`Self::transparent`] for structure material `material` (CE-E's
+    /// `Self::transparent` for structure material `material` (CE-E's
     /// assembly): its `shader permutation`, its slot in the frame
     /// ([`transparent_slot`]), and its baked lighting for the lit stages
     /// (`render_lighting` copied for transparent surfaces, 1-ce §8.1).

@@ -549,7 +549,7 @@ impl H2LevelPassMaterial {
         self
     }
 
-    /// [`Self::new`] with `externs`' textures bound to the stages its pass
+    /// `Self::new` with `externs`' textures bound to the stages its pass
     /// gives those externs (the fog's gradients), and the view's `fog`.
     #[allow(clippy::too_many_arguments)]
     pub fn with_externs(

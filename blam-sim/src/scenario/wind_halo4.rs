@@ -94,7 +94,7 @@ impl H4WindClock {
         self.advance_by(wind, time, WindRule::Reach);
     }
 
-    /// [`Self::advance`] by `rule`.
+    /// `Self::advance` by `rule`.
     pub fn advance_by(&mut self, wind: &H4Wind, time: f32, rule: WindRule) {
         if time < self.time {
             *self = Self::default();

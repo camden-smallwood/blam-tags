@@ -3,13 +3,13 @@
 //! section 4.1) with ODST's differences put in:
 //!
 //! - the `stipple` fade around the albedo and static lighting stages
-//!   ([`stipple::insert_stipple_stages`]), the fade pass being on from the
+//!   ([`stipple::insert_stipple_stages`](crate::rasterizer::rasterizer_stipple_odst::insert_stipple_stages)), the fade pass being on from the
 //!   view's start to the end of static lighting;
 //! - no SSAO after albedo (the Halo 3 frame draws none);
 //! - camera fx with the vision overlay and no palette bloom override
-//!   ([`camera_fx::odst_camera_fx_values`], per view through
+//!   ([`camera_fx::odst_camera_fx_values`](blam_sim::render::camera_fx_settings_odst::odst_camera_fx_values), per view through
 //!   [`odst_view_camera_fx`]);
-//! - VISR last, in the HUD stage after the post chain ([`visr::insert_visr`]).
+//! - VISR last, in the HUD stage after the post chain ([`visr::insert_visr`](crate::render::vision_mode_odst::insert_visr)).
 
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 

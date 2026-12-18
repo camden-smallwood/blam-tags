@@ -407,10 +407,17 @@ mod level_tests {
     fn shoot(loaded: &LoadedLevel, gpu: &Gpu, caches: &mut ResourceCaches, camera: &FlyingCamera, time: f32, keep: &dyn Fn(u32) -> bool) -> Vec<u8> {
         let mut walk = CameraClusterState::default();
         let mut visible = visible_level(&loaded.level, &loaded.scene, camera, SIZE, true, &mut walk);
+        visible.visible.instances.retain(|(i, _)| keep(*i));
+        // Reach's frame draws its objects through stages carrying the culled
+        // set `visible_level` handed its part (the stipple stages): the
+        // kept set goes to it before the frame is made, else the frame
+        // draws every instance the walk found whatever `keep` says.
+        if let Some(reach) = &loaded.scene.reach {
+            reach.set_frame_visible(&visible.visible);
+        }
         advance_level(&loaded.scene, camera, SIZE, LevelMoment::still(time));
         let scene = scene_at(&loaded.scene.scene, time);
         let frame = loaded.scene.frame(DebugColour::Game);
-        visible.visible.instances.retain(|(i, _)| keep(*i));
         let view = camera.view(SIZE);
         let targets = SceneTargets::new(gpu, SIZE);
         let mut last = Vec::new();

@@ -641,13 +641,13 @@ pub struct Halo3MaterialExtras {
     /// `compile_passes` builds it.
     pub dynamic_light: bool,
     /// The self shadow's caster and apply passes
-    /// ([`super::self_shadow::SELF_SHADOW_GENERATE`] and `_APPLY`), which
+    /// ([`crate::render::render_lightmap_shadows::SELF_SHADOW_GENERATE`] and `_APPLY`), which
     /// every gen3 material takes (`finish_dx9_layers`' shadow passes).
     pub self_shadow: bool,
     /// The PRT passes ([`PRT_ENTRIES`], SW-H3c). Every pass of the material
     /// then reads the mesh with the PRT stream beside it
     /// ([`prt_layout_id`]), so set it only for a mesh that carries one
-    /// ([`super::object_frame::halo3_object_scene_with`] sets it from the
+    /// ([`crate::render::views::object_view::halo3_object_scene_with`] sets it from the
     /// frame).
     pub prt: bool,
     /// The `active_camo` pass ([`ACTIVE_CAMO`], SW-H3c).
@@ -1306,6 +1306,11 @@ impl TextureSource for StoredBlocksSource {
     fn load(&self) -> Result<OwnedTexture, String> {
         self.blocks.load()
     }
+
+    /// The bitmap and image its key names only by address.
+    fn describe(&self) -> Option<String> {
+        Some(format!("{} #{}", self.blocks.path, self.blocks.index))
+    }
 }
 
 /// One texel of `rgba` in every layer of `kind`: what a sampler reads where
@@ -1905,7 +1910,7 @@ pub fn lit_entry(definition: &RenderMethodDefinition) -> Option<&'static str> {
 
 impl Halo3Material {
 
-    /// [`Self::new`], with the passes `extras` asks for as `compile_passes`
+    /// `Self::new`, with the passes `extras` asks for as `compile_passes`
     /// builds them: a decal's `default` entry (as [`DECAL`] before the
     /// lights, or as its lit pass after them: `render_pass`), and an opaque
     /// method's `dynamic_light` entry ([`DYNAMIC_LIGHTS`]).
@@ -3389,7 +3394,49 @@ pub fn prepare_gen3_material(
             default_environment_maps(reader, pass, &mut material);
         }
     }
+    if reader.render_rules().sim.render_method_dialect == RenderMethodDialect::Reach {
+        keep_postprocess_lod_biases(reader, values, &mut material);
+    }
     Ok(material)
+}
+
+/// Reach's samplers' LOD bias for every texture of the method's
+/// postprocess, its own bitmaps, its options' and its externs alike: the
+/// bake gives each postprocess texture, one per name in its template's
+/// `textures`, a mode (Reach tool 0x1411623C0) and the submit sets it
+/// before binding the bitmap or the extern (haloreach.dll 0x1802637F4).
+/// A sampler the template does not name takes no bias from the method,
+/// whichever passes read it: a re-render light's `shadow_depth_map_1`
+/// (the fixed sampler the light binds its map to, named by none of the
+/// kit's 1192 Reach templates) or a water's own bump maps where its
+/// template's compile left them out. A translation's reflection and a
+/// level load's untranslated pass therefore keep the same biases.
+fn keep_postprocess_lod_biases(reader: &TagLoader, values: &Values<'_>, material: &mut Gen3Material) {
+    let Some(template) = method_template_path(reader, values.method).and_then(|path| reader.render_method_template(&path)) else {
+        return;
+    };
+    for name in &template.textures {
+        let uniform = format!("UserParameterTexture_{name}");
+        let bound = parameter_bitmap(values, &uniform).map(|(path, _, _)| path).unwrap_or_default();
+        let bias = reach_lod_bias(reader, values.method, name, &bound);
+        blam_sim::render_methods::render_method_types::keep_lod_bias(&mut material.values, &uniform, bias);
+    }
+}
+
+/// The template `method` binds through: its postprocess's `shader
+/// template`, else (a method the tool has not baked) the one the tool
+/// names for its options, `<definition>_templates\_<o0>_<o1>_…` with
+/// one option per category of the definition (`canonical_template_path`'s
+/// padding).
+fn method_template_path(reader: &TagLoader, method: &RenderMethod) -> Option<String> {
+    if let Some(path) = method.postprocess_definition.as_ref().map(|baked| &baked.template_path).filter(|path| !path.is_empty()) {
+        return Some(path.clone());
+    }
+    let definition = reader.render_method_definition(&method.definition_path)?;
+    let mut options = method.options.clone();
+    options.resize(definition.categories.len().max(options.len()), 0);
+    let joined: String = options.iter().map(|option| format!("_{option}")).collect();
+    Some(format!("{}_templates\\{joined}", method.definition_path))
 }
 
 /// Every user parameter the resolved method declares, as a translation
@@ -3595,18 +3642,6 @@ pub fn bind_pass_textures(
             .any(|known| known.uniform == *uniform)
         {
             continue;
-        }
-        // Reach's samplers' LOD bias for every texture of the method, its
-        // own bitmaps, its options' and its externs alike: the bake gives
-        // each postprocess texture a mode (Reach tool 0x1411623C0) and the
-        // submit sets it before binding the bitmap or the extern
-        // (haloreach.dll 0x1802637F4).
-        if reader.render_rules().sim.render_method_dialect == RenderMethodDialect::Reach
-            && let Some(name) = uniform.strip_prefix("UserParameterTexture_")
-        {
-            let bound = parameter_bitmap(values, uniform).map(|(path, _, _)| path).unwrap_or_default();
-            let bias = reach_lod_bias(reader, values.method, name, &bound);
-            blam_sim::render_methods::render_method_types::keep_lod_bias(&mut material.values, uniform, bias);
         }
         let animated = material.animations.iter().any(|animation| {
             animation.writes == Gen3Animated::Frame && animation.uniform == *uniform

@@ -1,6 +1,6 @@
 //! Halo 4's environment collision: the structure BSP's instances as Havok
 //! shapes, decoded from `Havok Data[0]/Serialized Per Collision Type Havok
-//! Geometry[k]/Serialized Static Havok Data` (a [`havok_tagfile`]), and the
+//! Geometry[k]/Serialized Static Havok Data` (a [`crate::physics::havok_tagfile`]), and the
 //! ray cast `PhysicsRayCast` makes against them.
 //!
 //! In Halo 4 the environment a ray meets is only these shapes: the game's

@@ -19,7 +19,7 @@ use crate::game::game_rules::SimRules;
 use crate::objects::lights::Halo3Lights;
 use crate::objects::object_placement::LevelObjects;
 use crate::render::render_lens_flares::{FlareOwner, FlareSource, Halo3FlareTag, Halo3Flares, halo3_flare_sources};
-use crate::render::render_lens_flares_reach::reach_flare_tag;
+use crate::render::render_lens_flares_reach::{FlareRide, push_object_light_flares, reach_flare_tag_at};
 use crate::scenario::scenario_level_assembly_halo4::{Halo4AttachedAtFlag, cone_forward};
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::BackendTags;
@@ -552,7 +552,7 @@ impl H4FlareAt {
 //   parts of the effects objects' attachments start (G-FL), as Halo 3's
 //   `halo3_flare_sources` finds them `[inferred for Halo 4]`.
 //
-// The tag is read as Reach's ([`reach_flare_tag`]): Halo 4's reflections
+// The tag is read as Reach's ([`reach_flare_tag`](crate::render::render_lens_flares_reach::reach_flare_tag)): Halo 4's reflections
 // keep Reach's `radius curve` and `brightness curve` (taken at scale 1), and
 // its occlusion box grows from the real `occlusion inner radius scale`
 // toward the whole flare as the flare shrinks on screen unless `use simple
@@ -579,7 +579,12 @@ pub const FLAG_OWNER_SKY: u32 = u32::MAX;
 /// A `lens_flare` tag as Halo 3's flare layer draws it, Halo 4's fields in
 /// place of Halo 3's (module doc).
 pub fn halo4_flare_tag(path: &str, root: &blam_tags::TagStruct<'_>) -> Halo3FlareTag {
-    let mut tag = reach_flare_tag(path, root);
+    halo4_flare_tag_at(path, root, 1.0)
+}
+
+/// [`halo4_flare_tag`] with the curves taken at `scale`.
+pub fn halo4_flare_tag_at(path: &str, root: &blam_tags::TagStruct<'_>, scale: f32) -> Halo3FlareTag {
+    let mut tag = reach_flare_tag_at(path, root, scale);
     let reflection = root.field("reflections").and_then(|f| f.as_block()).and_then(|b| b.iter().next());
     if let Some(own) = reflection.and_then(|r| r.read_tag_ref_path("bitmap override")).filter(|p| !p.is_empty()) {
         tag.bitmap = Some(own);
@@ -600,8 +605,19 @@ pub fn flag_source(flag: &Halo4AttachedAtFlag, place: u32, tag: u32) -> FlareSou
 }
 
 /// The level's flares: objects' and the sky's attachments (re-read as Halo
-/// 4's), then each `structure_meta` flag's; `sim` the kit's simulation rules.
-pub fn halo4_flare_sources(level: &Level, objects: &LevelObjects, flags: &[Halo4AttachedAtFlag], p: &BackendTags, sim: &SimRules) -> Halo3Flares {
+/// 4's), each `structure_meta` flag's, then the `light`s objects attach
+/// ([`h4_object_light_flares`]); and per source what it rides (`None` but
+/// for an object's light); `sim` the kit's simulation rules.
+///
+/// [`h4_object_light_flares`]: crate::objects::object_lights_halo4::h4_object_light_flares
+pub fn halo4_flare_sources(
+    level: &Level,
+    objects: &LevelObjects,
+    flags: &[Halo4AttachedAtFlag],
+    p: &BackendTags,
+    reader: &crate::tag_files::tag_loader::TagLoader,
+    sim: &SimRules,
+) -> (Halo3Flares, Vec<Option<FlareRide>>) {
     let mut flares = halo3_flare_sources(level, objects, &Halo3Lights::default(), 0.0, p, sim);
     for tag in &mut flares.tags {
         if let Ok(read) = p.read_tag("lens_flare", &tag.path) {
@@ -635,7 +651,9 @@ pub fn halo4_flare_sources(level: &Level, objects: &LevelObjects, flags: &[Halo4
         }
         flares.sources.push(flag_source(flag, place as u32, tag));
     }
-    flares
+    let mut riding = Vec::new();
+    push_object_light_flares(&mut flares, &mut riding, crate::objects::object_lights_halo4::h4_object_light_flares(objects, reader), p, halo4_flare_tag_at);
+    (flares, riding)
 }
 
 /// The owner's object for a flare of an effect at a `structure_meta` flag:

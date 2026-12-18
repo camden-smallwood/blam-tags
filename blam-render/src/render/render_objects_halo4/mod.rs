@@ -131,7 +131,7 @@ impl H4PassLight {
     }
 }
 
-/// Per placed object (by [`Halo3LevelObjects::objects`] index, each
+/// Per placed object (by [`Halo3LevelObjects::objects`](blam_sim::objects::object_placement::LevelObjects::objects) index, each
 /// object's `light`), the light of its ultimate parent's creation
 /// (`object_lights` by `Level::objects` index); the default where H4-A has
 /// none.
@@ -201,7 +201,7 @@ impl H4DynamicCubemaps {
     }
 }
 
-/// Per placed object (by [`Halo3LevelObjects::objects`] index, as
+/// Per placed object (by [`Halo3LevelObjects::objects`](blam_sim::objects::object_placement::LevelObjects::objects) index, as
 /// [`level_object_lights`]): its change colours as B-7 resolves them, and its
 /// definition's change colour count (at most 4).
 ///
@@ -273,9 +273,13 @@ type Built = (MaterialId, bool, Arc<H4Material>);
 /// The level entries an object material draws: `albedo` then
 /// `static_probe` (opaque; `select_mesh_entry_point_for_pass` with the
 /// object's probe), `single_pass_single_probe` among the transparents
-/// (blended), the GL preview's choices where those are missing.
-pub fn object_level_entries(blend: AlphaBlendMode, has: &mut dyn FnMut(&str) -> bool) -> Vec<(EntryName, &'static str)> {
-    if blend == AlphaBlendMode::Opaque {
+/// (blended), the GL preview's choices where those are missing. An opaque
+/// material drawn among the transparents (`among_transparents`:
+/// `H4Submit::draws_opaque_among_transparents`, ZAN-FOG) takes the blended
+/// choice: `render_object_mesh_parts` hands its parts to the transparency
+/// list alone.
+pub fn object_level_entries(blend: AlphaBlendMode, among_transparents: bool, has: &mut dyn FnMut(&str) -> bool) -> Vec<(EntryName, &'static str)> {
+    if blend == AlphaBlendMode::Opaque && !among_transparents {
         let mut wanted = Vec::new();
         if has("albedo") && has("static_probe") {
             wanted.push((ALBEDO, "albedo"));
@@ -441,8 +445,9 @@ impl<'a> H4ObjectMeshes<'a> {
                 let tag = self.resolve_reader.load(&material.shader_path, "material", *b"mat ").map_err(|error| error.to_string())?;
                 let shader = blam_tags::material::Material::from_tag(&tag).shader;
                 let shaders = &mut *self.shaders;
-                let mut wanted = object_level_entries(gen3.blend, &mut |technique| shaders.has_technique(&shader, technique));
-                if self.spotlight && gen3.blend == AlphaBlendMode::Opaque && shaders.has_technique(&shader, "midnight_spotlight") {
+                let among_transparents = gen3.h4().is_some_and(|submit| submit.draws_opaque_among_transparents());
+                let mut wanted = object_level_entries(gen3.blend, among_transparents, &mut |technique| shaders.has_technique(&shader, technique));
+                if self.spotlight && gen3.blend == AlphaBlendMode::Opaque && !among_transparents && shaders.has_technique(&shader, "midnight_spotlight") {
                     wanted.push((crate::render_methods::render_method_submit_halo4::SPOTLIGHT, "midnight_spotlight"));
                 }
                 // The shader's own alpha-tested shadow pass, where it has one.
@@ -452,7 +457,7 @@ impl<'a> H4ObjectMeshes<'a> {
             let built = match made {
                 Ok(made) => {
                     let made = Arc::new(made);
-                    let blended = made.blended();
+                    let blended = made.draws_among_transparents();
                     scene.materials.push(MaterialEntry { passes: made.clone() });
                     Some((MaterialId(scene.materials.len() as u32 - 1), blended, made))
                 }
@@ -699,9 +704,21 @@ mod tests {
     /// single pass (the control: with it, it does not).
     #[test]
     fn object_entries_follow_the_level_passes() {
-        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
-        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, &mut |t| t != "static_probe"), vec![(STATIC_LIGHTING, "single_pass_single_probe")]);
-        assert_eq!(object_level_entries(AlphaBlendMode::AlphaBlend, &mut |_| true), vec![(TRANSPARENT, "single_pass_single_probe")]);
-        assert_eq!(object_level_entries(AlphaBlendMode::Additive, &mut |_| false), vec![(TRANSPARENT, "albedo")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, &mut |t| t != "static_probe"), vec![(STATIC_LIGHTING, "single_pass_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::AlphaBlend, false, &mut |_| true), vec![(TRANSPARENT, "single_pass_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Additive, false, &mut |_| false), vec![(TRANSPARENT, "albedo")]);
+    }
+
+    /// ZAN-FOG: an opaque material that disables the atmosphere fog (the
+    /// H2AMP ca_zanzibar sky background and ocean) draws once among the
+    /// transparents through its single pass, with no albedo or lighting
+    /// pass (MCC capture: one `DrawIndexed(783, 7656)` for the ocean, in
+    /// "transparents > sky", after the screen fog). The control: the same
+    /// material without the flag keeps albedo + `static_probe`.
+    #[test]
+    fn an_opaque_no_fog_material_draws_once_among_the_transparents() {
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, true, &mut |_| true), vec![(TRANSPARENT, "single_pass_single_probe")]);
+        assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
     }
 }

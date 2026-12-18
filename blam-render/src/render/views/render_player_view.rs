@@ -949,7 +949,7 @@ impl Halo3LevelState {
     /// each exposure surface read back since the last frame (`measured`,
     /// oldest first; `ExposureMeter::step`), none when none came back.
     /// Nothing for a fixed level.
-    /// Before the view is first shown: [`ExposureMeter::snap`] instead of
+    /// Before the view is first shown: [`ExposureMeter::snap`](blam_sim::render::camera_fx_settings::ExposureMeter::snap) instead of
     /// the game's adaptation. Returns whether the view may show (a fixed
     /// level always may).
     pub fn snap_exposure(&self, measured: &[f32]) -> bool {
@@ -1057,7 +1057,7 @@ impl Halo3LevelState {
         }
     }
 
-    /// [`Self::view_for`] with the eye at `eye`: the atmosphere blends the
+    /// `Self::view_for` with the eye at `eye`: the atmosphere blends the
     /// clusters around it (`compute_cluster_weights`' blended path,
     /// `atmosphere::clusters_around`), unless the fast path holds; without
     /// an eye, the camera's cluster alone.
@@ -1289,7 +1289,7 @@ pub mod bitmap_control {
 /// Halo 4's per-vertex AO bitmap); a cube image bound as 2D reads its
 /// face 0 (+X, D3D's slice 0). An image of any other kind than the
 /// binding's comes back as a zero texture of the binding's kind
-/// ([`MISMATCH_RGBA`]), and is reported once ([`kind_mismatches`]).
+/// ([`MISMATCH_RGBA`]), and is reported once (`kind_mismatches`).
 pub struct BitmapSource {
     pub source: TagSource,
     pub path: String,
@@ -2259,7 +2259,7 @@ impl Halo3MaterialBuilder {
         }
     }
 
-    /// [`Self::finish`], with each material's render method as built (its
+    /// `Self::finish`, with each material's render method as built (its
     /// definition, options, vertex types and layout), `None` where its
     /// method did not read: what ODST's fade pre-pass is translated from
     /// (`odst::stipple::stipple_passes`).
@@ -3814,7 +3814,7 @@ impl LayerCounts {
 pub struct ObjectEntries {
     pub inner: Arc<dyn MaterialPasses>,
     /// Added to the inner material's sort offset: the sky's
-    /// [`sky::SKY_SORT_OFFSET`], else 0.
+    /// [`crate::render::render_sky::SKY_SORT_OFFSET`], else 0.
     pub sort_bias: f32,
     /// A sky object's material: its blended parts answer [`SKY_TRANSPARENT`]
     /// (the sky's own sort, first in the transparents), not [`TRANSPARENT`].
@@ -4049,6 +4049,13 @@ impl LevelRig {
         let globals = state.view();
         let fog = state.fog_constants(crate::render::views::render_player_view::Fog::View, &globals);
         self.rig.set_view_fog(fog, globals.camera_fx.g_exposure());
+        // The flares' `ILLUM_EXPOSURE`, `g_alt_exposure.y` as every lit pass
+        // of the view reads it.
+        if let Some(BlockValue::Floats(alt)) = halo3_global("g_alt_exposure", view, &globals)
+            && let Some(alt) = alt.first()
+        {
+            self.rig.flare_exposure.set(alt[1]);
+        }
         let frame = RigFrame { objects: &self.objects, lights: &self.lights, view, shadows: &shadows, caps: &caps, flares: true };
         self.rig.frame_stages(self.base, &frame)
     }

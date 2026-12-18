@@ -878,7 +878,7 @@ const EXPOSURE_TICK_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
 /// and the bloom threshold's anti-bloom term through
 /// [`CameraFxValues::stops`] ([`CameraFxValues::metered`]).
 ///
-/// A still view has no frames to adapt over: [`Self::settle`] draws until
+/// A still view has no frames to adapt over: `Self::settle` draws until
 /// the target stops moving, the exposure an unchanging view converges to.
 #[derive(Debug, Clone)]
 pub struct ExposureMeter {
@@ -987,7 +987,7 @@ impl ExposureMeter {
 
     /// A view not yet shown (FIRST-FRAME: a still camera's first shown
     /// frame holds the converged exposure, not a ramp up from 0): what
-    /// [`Self::settle`] does for a still, over live read-backs. Each
+    /// `Self::settle` does for a still, over live read-backs. Each
     /// measurement of a frame drawn at the meter's exposure `e` sets `e` to
     /// its target (`e + brightness − measured`, clamped), the fixed point
     /// `calculate_new_value` converges to, then waits out the frames still

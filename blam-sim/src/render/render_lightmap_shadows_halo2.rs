@@ -818,6 +818,14 @@ mod tests {
             t.limit();
         }
         assert_eq!(strength_of(&t, 4), Some(0.0), "gone after 20 frames");
+        // Its fade speed is still −0.1: `render_shadow_tracker_limit`
+        // (`0x6DF410`) zeroes a ranked-out caster's speed only on the next
+        // frame at strength 0, and the top-four branch adds 0.005 to the
+        // speed it finds (`+20 += 0.005`, zeroed only at its alpha). One
+        // more frame clears it, so the fade back in starts from rest.
+        t.limit();
+        assert_eq!(strength_of(&t, 4), Some(0.0));
+        assert!(!t.fading(), "the faded caster's speed is cleared");
         let mut settled = Halo2ShadowTracker::default();
         settled.settle(&five);
         let want = halo2_shadow_strengths(&[5.0, 4.0, 3.0, 2.0, 1.0]);
@@ -847,7 +855,9 @@ mod tests {
         }
         assert!((0..4).all(|k| strength_of(&four, k) == Some(1.0)));
         assert!(!four.fading());
-        assert_eq!(halo2_shadow_tracker_frames(0.0, 0.1), 3);
+        // 0.1 s at the tracker's rate (MCC's 60 ticks a second: six frames).
+        assert_eq!(halo2_shadow_tracker_frames(0.0, 0.1), (0.1 * HALO2_SHADOW_TRACKER_RATE).floor() as usize);
+        assert_eq!(halo2_shadow_tracker_frames(0.0, 0.1), 6);
         assert_eq!(halo2_shadow_tracker_frames(0.1, 0.1), 0);
         assert_eq!(halo2_shadow_tracker_frames(0.5, 0.1), 0, "never back");
     }

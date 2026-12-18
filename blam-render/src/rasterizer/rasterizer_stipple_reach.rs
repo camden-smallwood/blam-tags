@@ -28,7 +28,7 @@
 //! `0x851B6220`, rows 16 and 20). The level `L` is 0–4, so a mode 16 draw
 //! keeps the pixels where `L > pattern`, a mode 20 draw where `L ≤
 //! pattern`: at one byte the two never overlap and together cover every
-//! pixel ([`stipple_passes`]).
+//! pixel (`stipple_passes`).
 //!
 //! Who calls it:
 //! - every structure instance part in every pass

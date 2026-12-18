@@ -131,7 +131,7 @@ pub struct FrameStep<'a> {
 /// its `fade end size` on screen undrawn, so small and distant ones die.
 pub const MOST_UNDRAWN_FRAMES: u32 = 15;
 
-/// Where an effect's light part can make a light ([`CeEffectSim::light_places`]).
+/// Where an effect's light part can make a light ([`CeParticleField::light_places`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CeLightPlace {
     /// [`def_key`] of the effect.

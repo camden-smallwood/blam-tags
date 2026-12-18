@@ -160,7 +160,7 @@ pub fn per_pixel_lightmap(lightmap: &LightmapBsp) -> Option<PerPixelLightmap> {
 
 /// The five `float4`s a per-vertex vertex carries (`TEXCOORD3..7`):
 /// dominant intensity, then the four SH terms, each as the game's runtime
-/// vertex buffer holds it ([`rgbe_signed_pc`]): MCC's
+/// vertex buffer holds it ([`encode_rgbe_signed_pc`]): MCC's
 /// `lighting_vertex_per_vertex_lightprobe` declaration (Ares
 /// `rasterizer_resource_definitions.cpp:48`, `0x18118CEE0`) is five
 /// `R8G8B8A8_UNORM` at `TEXCOORD3..7`, each a signed RGBE pixel

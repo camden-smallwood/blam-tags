@@ -10,7 +10,7 @@
 /// a preview. These four are read straight off the tag and need none of it.
 ///
 /// The order is the order the fragment shader binds them in, and
-/// [`MaterialTextures::slots`] is indexed by `as usize`, so these discriminants
+/// [`crate::render_methods::material_resolve::textures::MaterialTextures::slots`] is indexed by `as usize`, so these discriminants
 /// are load-bearing: 0-3 reach the shader as one `vec4` of flags, 4-5 as the
 /// next.
 ///

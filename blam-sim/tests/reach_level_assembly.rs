@@ -291,6 +291,49 @@ fn m35_080_lights_take_their_flares() {
     assert_eq!(stored, 0);
 }
 
+/// m10's lamps put their flares where the game does (reach_tag_test):
+/// `sub_140D61250` creates a lighting-info light's flare at the light's
+/// origin (datum `+124`, set from the instance's `origin` by
+/// `sub_140D608F0`), moved for a spot (definition `type` 1) along the
+/// light's forward (datum `+164`, the instance's −`up`,
+/// `lights_add_max_light_in_lighting_info` 0x140D620E0) by the definition's
+/// `+0x24`, `near attenuation bounds` lower, whatever `use near attenuation`
+/// says; the definition postprocess (0x1402A6920, not for the editor) has
+/// scaled both attenuation bounds by 0.01 (centimetres) at load. So the farm
+/// lamps' 7.83 as stored (`m10_030` definition 37) moves their flares 0.078
+/// wu, not 7.8: every m10 flare sits within a tenth of a unit of its lamp.
+#[test]
+fn m10_lamp_flares_sit_at_their_lamps() {
+    use blam_sim::structures::structure_lighting_info_reach::{GenericLightType, lights_add_max_light_in_lighting_info};
+    let Some(kit) = kit() else { return };
+    let t = kit.read_tag("scenario_structure_lighting_info", "levels\\solo\\m10\\m10_030").expect("m10_030 stli");
+    let raw = t.root().field("generic light definitions").and_then(|f| f.as_block()).and_then(|b| b.iter().nth(37)).map(|e| e.read_real_bounds("near attenuation bounds")).expect("definition 37");
+    let info = structure_lighting_info_read(t.root(), false);
+    eprintln!("m10_030 definition 37: near attenuation lower {} as stored, {} loaded", raw.lower, info.definitions[37].near_attenuation_bounds.lower);
+    assert!((raw.lower - 7.828_56).abs() < 1e-3, "control: the stored bound is the 7.83 the tag shows");
+    assert!((info.definitions[37].near_attenuation_bounds.lower - raw.lower * 0.01).abs() < 1e-6, "loaded in world units (×0.01)");
+    let mut spots = 0;
+    for bsp in ["000", "009", "020", "030", "040", "050", "070", "080", "085"] {
+        let Ok(t) = kit.read_tag("scenario_structure_lighting_info", &format!("levels\\solo\\m10\\m10_{bsp}")) else { continue };
+        let info = structure_lighting_info_read(t.root(), false);
+        for l in lights_add_max_light_in_lighting_info(0, &info).iter().filter(|l| l.lens_flare.is_some()) {
+            let i = &info.instances[l.instance as usize];
+            let d = &info.definitions[i.definition_index as usize];
+            let near = if d.light_type == GenericLightType::Spot { d.near_attenuation_bounds.lower } else { 0.0 };
+            spots += usize::from(d.light_type == GenericLightType::Spot);
+            let (o, f, at) = (l.origin, l.forward, l.lens_flare_position);
+            let want = [o.x + f.i * near, o.y + f.j * near, o.z + f.k * near];
+            let off = ((at.x - o.x).powi(2) + (at.y - o.y).powi(2) + (at.z - o.z).powi(2)).sqrt();
+            if ((o.x - 149.05).powi(2) + (o.y - 56.43).powi(2) + (o.z - 2.63).powi(2)).sqrt() < 40.0 {
+                eprintln!("  m10_{bsp} light {} (definition {}, {:?}, near {near}): origin ({:.2}, {:.2}, {:.2}) forward ({:.2}, {:.2}, {:.2}), flare {off:.3} wu along it, {}", l.instance, i.definition_index, d.light_type, o.x, o.y, o.z, f.i, f.j, f.k, l.lens_flare.as_ref().map_or("", |r| r.path.as_str()));
+            }
+            assert!((at.x - want[0]).abs() < 1e-4 && (at.y - want[1]).abs() < 1e-4 && (at.z - want[2]).abs() < 1e-4, "m10_{bsp} light {}: {at:?}, want {want:?}", l.instance);
+            assert!(off < 0.1, "m10_{bsp} light {}: the flare {off} wu from its lamp", l.instance);
+        }
+    }
+    assert!(spots > 0, "control: some m10 flares ride spots");
+}
+
 /// Spearman's rank correlation.
 fn spearman(a: &[f32], b: &[f32]) -> f32 {
     let rank = |v: &[f32]| {

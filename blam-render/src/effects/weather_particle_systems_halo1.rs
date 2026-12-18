@@ -245,7 +245,7 @@ fn bsp_of(assembly: &Halo1LevelAssembly, cluster: ClusterReference) -> Option<(u
 impl CeWeatherLayer {
     /// The weather a camera at `camera` in `cluster` sees, its population
     /// drawn from `seed`: a material, placeholder mesh and instance per type
-    /// into `scene` (tagged [`PARTICLES`], drawn by the particle stage, at
+    /// into `scene` (tagged [`PARTICLES`](crate::effects::effects::PARTICLES), drawn by the particle stage, at
     /// most one quad per particle). Halo CE's weather fades by distance,
     /// not against the depth, so it reads none.
     pub fn build(

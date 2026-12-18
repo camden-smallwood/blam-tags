@@ -49,7 +49,7 @@ impl H4EffectMaterial {
 
 /// Bake `material` and translate its `_default` technique's `vertex_pass`
 /// with its `_default` pixel shader, through the load's caches
-/// ([`TagLoader::with_resolve_caches`]): a shader every particle, tracer or
+/// ([`TagLoader::with_resolve_caches`](crate::host::RenderLoader::with_resolve_caches)): a shader every particle, tracer or
 /// light volume of the load names is read and parsed once.
 pub fn resolve_h4_effect_material(
     reader: &blam_sim::tag_files::tag_loader::TagLoader,

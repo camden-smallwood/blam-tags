@@ -22,7 +22,7 @@
 //! `MidnightLightFromDefinition` M 0x1408DD5A0), 1 or 0. The technique is
 //! H4-A's `screen_space_technique()` (gobo·1 + shadow·2 + spot·4 +
 //! specular·8, the same function); the shadow bit only where the light has
-//! its map ([`shadowed_technique`]: `super::light_shadows`, which draws a
+//! its map ([`shadowed_technique`](blam_sim::objects::object_lights_halo4::shadowed_technique): `super::light_shadows`, which draws a
 //! shadowed spot on its own quad after its map, and fills
 //! `ps_screen_space_light_constants[10..14]`, the Poisson taps and
 //! `ps_shadow_depth_map`). Forward spots are `super::forward_lights'`.
@@ -166,7 +166,7 @@ pub fn wgpu_pixel_to_relative_world(view_projection: &[[f32; 4]; 4], size: [u32;
     pixel_to_relative_world(view_projection, size, origin, true)
 }
 
-/// [`wgpu_pixel_to_relative_world`], or with `turned` false the defect's
+/// `wgpu_pixel_to_relative_world`, or with `turned` false the defect's
 /// unturned rows (`1 − 2y/h`): the gates' control only.
 pub fn pixel_to_relative_world(view_projection: &[[f32; 4]; 4], size: [u32; 2], origin: [f32; 3], turned: bool) -> Option<Rows<4>> {
     let clip: Rows<4> = std::array::from_fn(|row| std::array::from_fn(|column| view_projection[column][row]));
@@ -273,7 +273,7 @@ pub struct H4ScreenLight {
 
 impl H4ScreenLight {
     /// `light` drawn with its explicit shader's `technique` (by place:
-    /// [`drawn_technique`]).
+    /// `drawn_technique`).
     pub fn new(shaders: &mut H4Shaders, reader: &TagLoader, light: H4LitLight, technique: usize) -> Result<Self, String> {
         let index = if light.physical { POINT_PHYSICALLY_CORRECT } else { GOBO_SPECULAR };
         let (fragment, interface) = light_pixel_stage(shaders, reader, index, technique)?;

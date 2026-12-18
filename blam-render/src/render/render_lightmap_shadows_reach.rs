@@ -68,8 +68,8 @@
 //! 1 (`shadow_apply.hlsl` `albedo_ps`) over the model's `occlusion spheres`
 //! (capsules between two markers, at most 20). Ported: who takes the path
 //! ([`reach_blurry_shadow`]) and that it casts nothing sharp; the capsules'
-//! constants ([`occlusion_capsule`]) and the darkening on the CPU
-//! ([`occlusion_darken`]). Not drawn: the capsule pass (no kit object uses
+//! constants (`occlusion_capsule`) and the darkening on the CPU
+//! (`occlusion_darken`). Not drawn: the capsule pass (no kit object uses
 //! `blur`, census of `objects\`; the markers' world positions are not in the
 //! level objects).
 //!

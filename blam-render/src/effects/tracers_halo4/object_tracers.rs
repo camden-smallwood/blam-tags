@@ -34,7 +34,7 @@
 //!   where GL's (off the end) reads `N−2` backwards, gives the same
 //!   direction. Nothing else in the tracer pass reads `numProfiles`
 //!   (`CalcStripProfileAndOffset`, `ProfileDirection`; the kit's
-//!   `tracer_base`). [`TrailLayout::Exact`] draws GL's own `N` instead (the
+//!   `tracer_base`). `TrailLayout::Exact` draws GL's own `N` instead (the
 //!   GPU test's twin).
 //! - **Order**: the particle stage, among the particles, far to near by sort
 //!   layer from its location at attach, pulled nearer by its sort bias.

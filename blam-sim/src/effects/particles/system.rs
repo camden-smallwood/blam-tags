@@ -51,12 +51,12 @@ pub struct ParticleSystem {
     /// `expensive visibility` (Halo 2: `sub_815E80` tests the location's
     /// sphere against the whole view, `sub_8B06F0`, not its cluster).
     pub expensive_visibility: bool,
-    /// Its particles drawn newest first ([`ParticleRules::draws_newest_first`]
+    /// Its particles drawn newest first ([`crate::effects::particles::ParticleRules::draws_newest_first`]
     /// without `render in spawn order`).
     pub newest_first: bool,
     pub die_with_effect: bool,
     pub lod: Option<[f32; 4]>,
-    /// How its LOD takes the throttle's distance scale ([`ParticleRules::lod_scaling`]).
+    /// How its LOD takes the throttle's distance scale ([`crate::effects::particles::ParticleRules::lod_scaling`]).
     pub lod_scaling: LodScaling,
     /// How its random seeds are drawn.
     pub seeding: SystemSeeding,
@@ -125,7 +125,7 @@ pub struct ParticleSystemParts {
     hidden: bool,
     expensive_visibility: bool,
     /// Its particles drawn newest first (Reach, unless `render in spawn
-    /// order`: [`ParticleRules::draws_newest_first`]).
+    /// order`: [`crate::effects::particles::ParticleRules::draws_newest_first`]).
     pub newest_first: bool,
     /// `particles die when effect ends`.
     pub die_with_effect: bool,
@@ -287,7 +287,7 @@ impl ParticleSystemParts {
     /// `event_create_particle_systems` (Ares `effects.cpp:4619`) passes it to
     /// every system the event makes, which `event_create_particle_system`
     /// sets as the system's die-when-orphaned (`effects.cpp:4720`).
-    /// Only where the game's rules say so ([`ParticleRules::orphan_flags`]).
+    /// Only where the game's rules say so ([`crate::effects::particles::ParticleRules::orphan_flags`]).
     pub fn dying_with(mut self, reader: &TagLoader, event: TagStruct<'_>) -> Self {
         if reader.rules().particles.orphan_flags {
             self.die_with_effect |= has_flag_labelled(event, "flags", &EVENT_DIE_WITH_EFFECT);

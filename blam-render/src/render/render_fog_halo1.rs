@@ -12,7 +12,7 @@
 //!   `indoor fog screen` at the external intensity.
 //! - **Active** (MCC `0x84AEC0`): the primary target (never the mirror
 //!   view), `layer count` > 0, a `map`, `far distance` and `far density`
-//!   not 0, and an eye density above 0 ([`eye_density`]).
+//!   not 0, and an eye density above 0 ([`fog_screen_eye_density`]).
 //! - **State** ([`FogScreenState`]): layer slot rotation, the accumulated
 //!   yaw, the depth fraction `z`, the slot offsets and the wind, stepped once
 //!   a frame from the camera's motion since the last frame

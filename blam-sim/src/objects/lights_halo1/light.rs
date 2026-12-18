@@ -162,7 +162,7 @@ impl CeLight {
     }
 
     /// `rasterizer_set_model_lighting_point_light`, in the form
-    /// [`CE_POINT_LIGHT_ROWS`] takes.
+    /// [`crate::render::render_globals_dx9::CE_POINT_LIGHT_ROWS`] takes.
     pub fn point_rows(
         &self,
         outputs: &[f32; 4],

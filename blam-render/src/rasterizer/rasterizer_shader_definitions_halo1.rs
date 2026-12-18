@@ -20,7 +20,7 @@
 //!   and `cN` in the block, `sN` textures.
 //!
 //! Both stages of a pass bind one block at group 0 binding 0, so
-//! [`link`] declares the union of their members in both (the pixel stage's
+//! [`link_halo1`] declares the union of their members in both (the pixel stage's
 //! first): each stage reads its own members at the offsets the union gives.
 //! A pixel input nothing reads is dropped (the CE translator declares all
 //! seven varyings; WebGPU wants each fragment input written by the vertex

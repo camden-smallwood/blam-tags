@@ -123,16 +123,27 @@ fn nearest_centroid(bounds: &ClusterBounds, centroids: &[RealPoint3d]) -> Option
     if bounds.values().contains(&f32::MAX) {
         return None;
     }
-    let c = bounds.centre();
+    nearest_of(bounds.centre(), centroids.iter().enumerate().filter(|(_, p)| p.x < 1.8e19 && p.y < 1.8e19 && p.z < 1.8e19))
+}
+
+/// Halo 2's nearest-centroid search (`structure_bsp_postprocess`,
+/// `halo2_tag_test` `0x4C0210`; tool `0x6ACF30`): the cluster's bounds
+/// centre against every centroid, with neither of Halo 3's tests (no
+/// centroid bound, no open-bounds cluster).
+fn nearest_centroid_halo2(bounds: &ClusterBounds, centroids: &[RealPoint3d]) -> Option<u32> {
+    nearest_of(bounds.centre(), centroids.iter().enumerate())
+}
+
+/// The first of `centroids` (with their indices) at the strictly smallest
+/// squared distance from `c`, summed y, x, z as both titles do.
+fn nearest_of<'a>(c: RealPoint3d, centroids: impl Iterator<Item = (usize, &'a RealPoint3d)>) -> Option<u32> {
     let mut best = f32::MAX;
     let mut found = None;
-    for (i, p) in centroids.iter().enumerate() {
-        if p.x < 1.8e19 && p.y < 1.8e19 && p.z < 1.8e19 {
-            let d = (p.y - c.y) * (p.y - c.y) + (p.x - c.x) * (p.x - c.x) + (p.z - c.z) * (p.z - c.z);
-            if best > d {
-                best = d;
-                found = Some(i as u32);
-            }
+    for (i, p) in centroids {
+        let d = (p.y - c.y) * (p.y - c.y) + (p.x - c.x) * (p.x - c.x) + (p.z - c.z) * (p.z - c.z);
+        if best > d {
+            best = d;
+            found = Some(i as u32);
         }
     }
     found
@@ -157,6 +168,20 @@ fn nearest_centroid(bounds: &ClusterBounds, centroids: &[RealPoint3d]) -> Option
 pub fn cluster_palettes_build(data: Option<&ClusterDataSource>, sbsp_checksum: i32, bounds: &[ClusterBounds]) -> Option<ClusterPalettes> {
     let data = data?;
     let stale = cluster_data_is_stale(data, sbsp_checksum, bounds.len());
+    Some(build_cluster_palettes(data, stale, bounds, nearest_centroid))
+}
+
+/// Halo 2's build of one BSP's cluster selections at load
+/// (`structure_bsp_postprocess`, `halo2_tag_test` `0x4C0210`; tool
+/// `0x6ACF30` runs the same code): as [`cluster_palettes_build`], with
+/// `stale` decided by the caller (Halo 2 compares the element with the
+/// scenario BSP at the element's own index, `0x4BC710`) and the nearest
+/// centroid found among all of them ([`nearest_centroid_halo2`]).
+pub fn halo2_cluster_palettes_build(data: &ClusterDataSource, stale: bool, bounds: &[ClusterBounds]) -> ClusterPalettes {
+    build_cluster_palettes(data, stale, bounds, nearest_centroid_halo2)
+}
+
+fn build_cluster_palettes(data: &ClusterDataSource, stale: bool, bounds: &[ClusterBounds], nearest: fn(&ClusterBounds, &[RealPoint3d]) -> Option<u32>) -> ClusterPalettes {
     let n = data.centroids.len();
     let acoustics = resized(&data.acoustics, n);
     let background = resized(&data.background_sounds, n);
@@ -168,7 +193,7 @@ pub fn cluster_palettes_build(data: Option<&ClusterDataSource>, sbsp_checksum: i
         .iter()
         .enumerate()
         .map(|(c, b)| {
-            let source = if stale { nearest_centroid(b, &data.centroids) } else { Some(c as u32) };
+            let source = if stale { nearest(b, &data.centroids) } else { Some(c as u32) };
             match source {
                 Some(s) if (s as usize) < n => {
                     let s_ = s as usize;
@@ -186,7 +211,7 @@ pub fn cluster_palettes_build(data: Option<&ClusterDataSource>, sbsp_checksum: i
             }
         })
         .collect();
-    Some(ClusterPalettes { stale, clusters })
+    ClusterPalettes { stale, clusters }
 }
 
 /// The palette indices of a decoded per-cluster block.
@@ -252,10 +277,12 @@ pub fn read_cluster_bounds(sbsp: TagStruct<'_>, game: GameId) -> (i32, Vec<Clust
 /// all, tool leaves the structure as it is: the clusters keep their stored
 /// selections, with no source.
 ///
+/// All six selections come from
 /// [`ScenarioClusterData`](crate::scenario::scenario::ScenarioClusterData)
-/// carries the atmosphere, camera fx and weather blocks, so the acoustics,
-/// background sound and sound environment selections come out NONE here;
-/// the raw readers ([`read_cluster_data`]) have all six.
+/// (acoustics, background sound, sound environment, weather, atmosphere,
+/// camera fx), the same arrays the raw readers ([`read_cluster_data`])
+/// return, so a consumer never reads a false NONE for a cluster's audio
+/// (acoustics.md #1: an all-NONE sound slot looks right and plays nothing).
 pub fn cluster_palettes(scenario: &ScenarioModel, sbsp: &StructureBspModel) -> ClusterPalettes {
     let bounds: Vec<ClusterBounds> = sbsp
         .clusters
@@ -272,14 +299,13 @@ pub fn cluster_palettes(scenario: &ScenarioModel, sbsp: &StructureBspModel) -> C
         None => scenario.cluster_data.iter().find(|d| d.bsp_checksum == checksum),
     };
     let data = entry.map(|d| {
-        let n = d.centroids.len();
         let widen = |v: &[Option<u16>]| v.iter().map(|i| i.map(u32::from)).collect::<Vec<_>>();
         ClusterDataSource {
             bsp_checksum: d.bsp_checksum,
             centroids: d.centroids.clone(),
-            acoustics: vec![None; n],
-            background_sounds: vec![None; n],
-            sound_environments: vec![None; n],
+            acoustics: widen(&d.acoustics),
+            background_sounds: widen(&d.background_sounds),
+            sound_environments: widen(&d.sound_environments),
             weather: widen(&d.weather),
             atmospheric: widen(&d.atmosphere),
             camera_fx: widen(&d.camera_fx),
@@ -460,14 +486,48 @@ mod tests {
         assert_eq!(p.clusters[1], ClusterPaletteEntry::default());
         assert!(cluster_palettes_build(None, 2, &b).is_none());
     }
+
+    /// Halo 2 (`0x4C0210`): the caller's staleness decides, and the
+    /// nearest centroid is searched among all of them: a centroid past
+    /// Halo 3's 1.8e19 bound and a cluster with open bounds both match.
+    #[test]
+    fn halo2_matches_every_centroid_and_every_cluster() {
+        // Cluster 1's bounds hold `f32::MAX` but centre on the origin.
+        let b = [bounds((1.82e19, 0.0, 0.0)), ClusterBounds { x: (-f32::MAX, f32::MAX), ..bounds((0.0, 0.0, 0.0)) }];
+        let d = data(1, &[(1.82e19, 0.0, 0.0), (5.0, 0.0, 0.0)], &[Some(3), Some(4)]);
+        let h3 = cluster_palettes_build(Some(&d), 2, &b).unwrap();
+        assert_eq!(h3.clusters.iter().map(|c| c.source).collect::<Vec<_>>(), [Some(1), None]);
+        let h2 = halo2_cluster_palettes_build(&d, true, &b);
+        assert_eq!(h2.clusters.iter().map(|c| c.source).collect::<Vec<_>>(), [Some(0), Some(1)]);
+        assert_eq!(h2.clusters[0].atmosphere, Some(3));
+        // Not stale: each cluster takes its own element, whatever the
+        // checksum.
+        let current = halo2_cluster_palettes_build(&d, false, &[b[1], b[0]]);
+        assert_eq!(current.clusters.iter().map(|c| c.source).collect::<Vec<_>>(), [Some(0), Some(1)]);
+        // No centroids: every cluster NONE.
+        assert!(halo2_cluster_palettes_build(&data(1, &[], &[]), true, &b).clusters.iter().all(|c| *c == ClusterPaletteEntry::default()));
+    }
+
+    /// acoustics.md #1: the three sound selections pass through like the
+    /// other three, so a painted cluster never reads as NONE.
+    #[test]
+    fn sound_selections_pass_through() {
+        let b = [bounds((0.0, 0.0, 0.0)), bounds((10.0, 0.0, 0.0))];
+        let mut d = data(3, &[(0.0, 0.0, 0.0), (10.0, 0.0, 0.0)], &[None, None]);
+        d.acoustics = vec![Some(4), None];
+        d.background_sounds = vec![Some(1), Some(2)];
+        d.sound_environments = vec![None, Some(5)];
+        let p = cluster_palettes_build(Some(&d), 3, &b).unwrap();
+        assert_eq!(p.clusters.iter().map(|c| (c.acoustics, c.background_sound, c.sound_environment)).collect::<Vec<_>>(), [(Some(4), Some(1), None), (None, Some(2), Some(5))]);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // The cluster palette table the debug views and the clusters card read: every
 // active cluster's entry of each palette, as the game reads it (Halo CE /
 // Halo 2 from each sbsp's `clusters`, Halo 3 on from the scenario's cluster
-// data by `cluster_palettes_build`, with all six per-cluster blocks where
-// `cluster_palettes` carries three).
+// data by `cluster_palettes_build`, with all six per-cluster blocks, as
+// `cluster_palettes` also carries them).
 
 /// The palettes a row holds, one slot per [`ClusterPaletteKind`].
 pub const PALETTE_SLOTS: usize = ClusterPaletteKind::ALL.len();
@@ -557,7 +617,9 @@ impl ClusterPaletteTable {
     /// The table of `level`'s active BSPs. `provider` reads the Halo CE and
     /// Halo 2 sbsps (and Halo 2's scenario, for its atmospheric fog names);
     /// without one those games fall back to the engine model's per-cluster
-    /// weather. Halo 3 on read only the level.
+    /// weather. Halo 3 on read the level, and with a provider the sbsp of a
+    /// BSP the scenario's cluster data has no element for (its stored sound
+    /// selections).
     pub fn read(level: &crate::scenario::scenario_zone_state::Level, provider: Option<&crate::tag_files::BackendTags>) -> ClusterPaletteTable {
         let game = level.scenario.game;
         let mut table = ClusterPaletteTable { game: Some(game), with_provider: provider.is_some(), ..Default::default() };
@@ -601,7 +663,20 @@ impl ClusterPaletteTable {
             _ => {
                 for b in &level.bsps {
                     let data = level.scenario.cluster_data.get(usize::from(b.index));
-                    let (stale, clusters) = cluster_data_rows(data, b);
+                    let (stale, mut clusters, from_scenario) = cluster_data_rows(data, b);
+                    // No scenario element: tool leaves the sbsp's own sound
+                    // selections, which the engine model does not carry, so
+                    // read them from the sbsp (spec §5.1).
+                    let reference = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref());
+                    if !from_scenario
+                        && let Some(p) = provider
+                        && let Some(r) = reference
+                    {
+                        match p.read_reference(r) {
+                            Ok(tag) => stored_sound_slots(tag.root(), &mut clusters),
+                            Err(error) => table.notes.push(format!("BSP {}: {} would not read for its stored sound selections: {error}", b.index, r.path)),
+                        }
+                    }
                     table.bsps.push(BspPaletteRows { bsp: b.index, stale, clusters });
                 }
                 let file = |r: &blam_tags_definitions::runtime::TagReference| r.path.rsplit('\\').next().unwrap_or(&r.path).to_owned();
@@ -694,12 +769,35 @@ fn model_rows(b: &crate::scenario::scenario_zone_state::LoadedBsp) -> Vec<Cluste
         .collect()
 }
 
+/// The sbsp clusters' stored sound selections, into `rows` (Halo 3 on, for
+/// a BSP with no `scenario cluster data` element, where tool leaves the
+/// sbsp as it is). Every gen3 sbsp `clusters` element stores `acoustics`
+/// (definitions: `halo3_mcc`, `halo3odst_mcc`, `haloreach_mcc`,
+/// `halo4_mcc`, `halo2amp_mcc` `scenario_structure_bsp` → `clusters`);
+/// Halo 3 and ODST also store `background sound` and `sound environment`.
+/// These index the **sbsp's** own `acoustics palette` (and Halo 3 / ODST
+/// `background sound palette`, `sound environment palette`), not the
+/// scenario's, as this table's weather, atmosphere and camera fx do in the
+/// same case. Loose kit sbsps hold NONE here (Reach `forge_halo`: every
+/// cluster's `acoustics` is −1, reach-cluster-defaults.md).
+fn stored_sound_slots(sbsp: TagStruct<'_>, rows: &mut [ClusterPaletteRow]) {
+    use ClusterPaletteKind::*;
+    let Some(clusters) = sbsp.field("clusters").and_then(|f| f.as_block()) else { return };
+    for (row, cluster) in rows.iter_mut().zip(clusters.iter()) {
+        row[Acoustics.slot()] = index_of(cluster.read_int_any("acoustics"));
+        row[BackgroundSound.slot()] = index_of(cluster.read_int_any("background sound"));
+        row[SoundEnvironment.slot()] = index_of(cluster.read_int_any("sound environment"));
+    }
+}
+
 /// Halo 3 on: each cluster's element of the scenario's cluster data, by
 /// tool's rule (`cluster_palettes_build`), with all six per-cluster blocks
-/// (the engine's `cluster_palettes` adapter carries three). With no element
+/// (as the engine's `cluster_palettes` adapter does). With no element
 /// for the BSP, the sbsp's stored atmosphere, camera fx and weather (as
-/// tool leaves them).
-fn cluster_data_rows(data: Option<&crate::scenario::scenario::ScenarioClusterData>, b: &crate::scenario::scenario_zone_state::LoadedBsp) -> (bool, Vec<ClusterPaletteRow>) {
+/// tool leaves them); its stored sound selections need the sbsp tag
+/// ([`stored_sound_slots`]). The third value: whether the rows came from
+/// the scenario's element.
+fn cluster_data_rows(data: Option<&crate::scenario::scenario::ScenarioClusterData>, b: &crate::scenario::scenario_zone_state::LoadedBsp) -> (bool, Vec<ClusterPaletteRow>, bool) {
     use ClusterPaletteKind::*;
     let bounds: Vec<ClusterBounds> = b
         .structure
@@ -734,7 +832,7 @@ fn cluster_data_rows(data: Option<&crate::scenario::scenario::ScenarioClusterDat
                     row
                 })
                 .collect();
-            (built.stale, rows)
+            (built.stale, rows, true)
         }
         None => {
             let stored = |v: Option<i16>| v.and_then(|i| u32::try_from(i).ok());
@@ -751,7 +849,7 @@ fn cluster_data_rows(data: Option<&crate::scenario::scenario::ScenarioClusterDat
                     row
                 })
                 .collect();
-            (false, rows)
+            (false, rows, false)
         }
     }
 }

@@ -78,6 +78,13 @@ pub struct ReachLightTag {
     /// its functions reading its age over it (`light_new_unattached` sets
     /// datum flag 0x10 for it above 0); 0 lives on, reading seconds.
     pub destroy_after: f32,
+    /// `Lens Flare` (offset 156; the game tests its datum at 168), the
+    /// flare `light_submit_lens_flares` hangs on the light.
+    pub lens_flare: Option<String>,
+    /// `near priority` and `far priority` option indices (offsets 152 and
+    /// 153, `light_prepare_for_window`'s tables).
+    pub priority: (usize, usize),
+    pub never_priority_cull: bool,
 }
 
 pub fn read_light_tag(reader: &TagLoader, path: &str) -> Option<ReachLightTag> {
@@ -86,6 +93,7 @@ pub fn read_light_tag(reader: &TagLoader, path: &str) -> Option<ReachLightTag> {
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
     let version = root.read_int_any("version").unwrap_or(4);
     let flagged = |wanted: &str| has_flag(root, "flags", wanted);
+    let option = |name: &str| root.field(name).and_then(|f| f.enum_index()).map_or(0, |i| i.max(0) as usize);
     let mut method = match root.read_enum_option("light method").as_deref() {
         Some("Inline") => ReachLightMethod::Inline,
         Some("Re-render") => ReachLightMethod::Rerender,
@@ -147,6 +155,9 @@ pub fn read_light_tag(reader: &TagLoader, path: &str) -> Option<ReachLightTag> {
         intensity,
         intensity_scale,
         destroy_after: real("destroy light after"),
+        lens_flare: root.read_tag_ref_path("Lens Flare").filter(|path| !path.is_empty()),
+        priority: (option("near priority"), option("far priority")),
+        never_priority_cull: flagged("never priority cull"),
     })
 }
 
@@ -159,6 +170,9 @@ pub struct ReachLight {
     pub forward: [f32; 3],
     pub up: [f32; 3],
     pub only_under: Option<(String, String)>,
+    /// The attachment's marker name (none for an effect's light), whose
+    /// first marker its flare sits at ([`reach_object_light_flares`]).
+    pub marker: String,
     /// The attachment's `primary scale`, which scales the intensity and,
     /// while off, leaves the light dark. `force always on` only keeps the
     /// datum alive meanwhile (see `lit`), so it is not kept.
@@ -268,10 +282,18 @@ impl ReachLight {
         bones: Option<&[[f32; 4]]>,
         age: f32,
     ) -> Option<ReachLitLight> {
-        let tag = &*self.tag;
-        if tag.method == ReachLightMethod::Rerender {
+        if self.tag.method == ReachLightMethod::Rerender {
             return None;
         }
+        let color = self.datum_color(values, change_colors, age)?;
+        self.shine(color, bones)
+    }
+
+    /// The colour `light_update_state` leaves in the datum (offset 180,
+    /// intensity, change colour and attachment scale in) at `age`, whatever
+    /// its method; none while its scale is off.
+    pub fn datum_color(&self, values: Option<&FunctionValues>, change_colors: &[[f32; 3]; 4], age: f32) -> Option<[f32; 3]> {
+        let tag = &*self.tag;
         // While its scale is off a light gives none, `force always on` or
         // not. `attachments_update` (X360 0x82B64898) creates the light while
         // the flag is set or the scale answers, and deletes an unforced one
@@ -320,13 +342,14 @@ impl ReachLight {
         if !self.scale_by.is_empty() {
             intensity *= scale;
         }
-        let color = [
-            color.red * tint[0],
-            color.green * tint[1],
-            color.blue * tint[2],
-        ]
-        .map(|channel| channel * intensity);
-        self.shine(color, bones)
+        Some(
+            [
+                color.red * tint[0],
+                color.green * tint[1],
+                color.blue * tint[2],
+            ]
+            .map(|channel| channel * intensity),
+        )
     }
 
     /// An effect part's light (REACH-FX-AUDIT): `event_generate_part`'s
@@ -342,6 +365,7 @@ impl ReachLight {
             forward: place.axes[0],
             up: place.axes[2],
             only_under: None,
+            marker: String::new(),
             scale_by: String::new(),
             change_color: None,
             tag: Arc::new(tag),
@@ -561,6 +585,7 @@ pub fn read_reach_lights(
                     forward: place.axes[0],
                     up: place.axes[2],
                     only_under,
+                    marker: attachment.marker.clone(),
                     scale_by: attachment.scale_by.clone(),
                     change_color: attachment.change_color,
                     tag: Arc::clone(tag),
@@ -860,12 +885,8 @@ pub fn reach_attached_lights(objects: &LevelObjects, reader: &TagLoader, level: 
     let mut counts = AttachedLightCounts::default();
     let mut out = Vec::new();
     for (index, object) in objects.objects.iter().enumerate() {
-        let Some(definition) = objects.definition_of(index) else { continue };
-        let Some(group) = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::HaloReach, tag).is_some()) else { continue };
-        let Ok(tag) = reader.load(&definition.tag.path, crate::tag_files::reference_group_name(&definition.tag), group) else { continue };
+        let Some(ObjectLights { tag, markers, lights, cheap }) = object_lights(objects, reader, index) else { continue };
         counts.objects += 1;
-        let markers = attachment_markers(objects, index, &tag);
-        let (lights, cheap) = read_reach_lights(reader, &tag, 0, &markers, world_frame);
         // RH-FX: the cheap lights it attaches (`render_object_attachments`'
         // `gldf`, shining while their scale is on), and those its started
         // effects' `gldf` parts place.
@@ -886,11 +907,9 @@ pub fn reach_attached_lights(objects: &LevelObjects, reader: &TagLoader, level: 
             counts.effect_lights += 1;
             out.push(AttachedLit::EffectPart { lit, up });
         }
-        // `light_update_active_status`: a weapon lying loose.
-        let loose_weapon = object.kind == ObjectType::Weapon && object.parent.is_none();
         for light in lights {
             counts.placed += 1;
-            if loose_weapon && !always_on_for_weapon(reader, &tag, light.scale_name()) {
+            if dark_as_loose_weapon(object, reader, &tag, &light) {
                 counts.darken(light.scale_name());
                 continue;
             }
@@ -915,6 +934,149 @@ pub fn reach_attached_lights(objects: &LevelObjects, reader: &TagLoader, level: 
         }
     }
     (out, counts)
+}
+
+/// Object `index`'s definition tag, its attachments' markers in the world,
+/// and the `light`s and `cheap_light`s it attaches, one at each marker of
+/// the attachment's name (`light_new_attached`); none for an object that is
+/// not one of Reach's object types or whose tag does not load.
+struct ObjectLights {
+    tag: Arc<TagFile>,
+    markers: Vec<RenderModelPreviewMarker>,
+    lights: Vec<ReachLight>,
+    cheap: Vec<CheapLight>,
+}
+
+fn object_lights(objects: &LevelObjects, reader: &TagLoader, index: usize) -> Option<ObjectLights> {
+    let definition = objects.definition_of(index)?;
+    let group = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::HaloReach, tag).is_some())?;
+    let tag = reader.load(&definition.tag.path, crate::tag_files::reference_group_name(&definition.tag), group).ok()?;
+    let markers = attachment_markers(objects, index, &tag);
+    let (lights, cheap) = read_reach_lights(reader, &tag, 0, &markers, world_frame);
+    Some(ObjectLights { tag, markers, lights, cheap })
+}
+
+/// `light_update_active_status` (reach_tag_test 0x140D63420): a weapon lying
+/// loose (no parent) leaves its light inactive unless the light is `always
+/// on for weapon`.
+fn dark_as_loose_weapon(object: &crate::objects::object_placement::LevelObject, reader: &TagLoader, tag: &TagFile, light: &ReachLight) -> bool {
+    object.kind == ObjectType::Weapon && object.parent.is_none() && !always_on_for_weapon(reader, tag, light.scale_name())
+}
+
+/// An object's attached `light`'s flare as `light_submit_lens_flares`
+/// (reach_tag_test 0x140D61250; Halo 4's, halo4_tag_test 0x140E607A0)
+/// submits it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectLightFlare {
+    pub object: u32,
+    /// The light's place among the object's attached `light`s.
+    pub light: u32,
+    /// The light tag's `Lens Flare`.
+    pub lens_flare: String,
+    pub position: [f32; 3],
+    pub forward: [f32; 3],
+    /// The datum's colour ([`ReachLight::datum_color`]), which tints the
+    /// flare and sets its scale (`light_flare_scale_and_tint`).
+    pub color: [f32; 3],
+    /// The datum's scale (Reach `+176`, Halo 4 `+216`): the attachment's
+    /// primary scale, 1 without one.
+    pub scale: f32,
+    /// What keeps the light in a view's visible-light list.
+    pub listed: crate::render::render_lens_flares_reach::ListedLight,
+}
+
+/// The primary scale's value as the datum keeps it (`light_update_state`,
+/// reach_tag_test 0x140D61E60: 1, or the scale function's value when the
+/// attachment names one).
+pub fn attachment_scale(values: Option<&FunctionValues>, scale_by: &str) -> f32 {
+    if scale_by.is_empty() { 1.0 } else { object_value(values, scale_by) }
+}
+
+impl ReachLight {
+    /// The light's bounds at its marker (reach_tag_test 0x140D619A0 with
+    /// 0x140D5F910 and 0x140D5D320): a sphere light's position and its
+    /// `attenuation end distance`; a frustum's cone of the `frustum field of
+    /// view`, its apex `0.5 · near width / tan(fov / 2)` behind the light
+    /// (the width at least 1e-4, the angle clamped to 0.0056–3.136 there),
+    /// as long as the end distance past it ([`cone_bounds`]).
+    ///
+    /// [`cone_bounds`]: crate::render::render_lens_flares_reach::cone_bounds
+    pub fn bounds(&self, position: [f32; 3], forward: [f32; 3]) -> blam_tags::math::real_math::BoundingSphere {
+        let tag = &*self.tag;
+        if !tag.frustum {
+            return blam_tags::math::real_math::BoundingSphere { center: position, radius: tag.end };
+        }
+        let width = if tag.near_width >= SMALLEST { tag.near_width } else { SMALLEST };
+        let half = (tag.field_of_view.clamp(0.005_555_556, 3.136_037) * 0.5).tan();
+        let behind = if half > SMALLEST { 0.5 * width / half } else { 0.0 };
+        crate::render::render_lens_flares_reach::cone_bounds(position, forward, tag.field_of_view, tag.end + behind, behind)
+    }
+
+    /// The light's place in the visible-light list's priority
+    /// (`light_prepare_for_window`, reach_tag_test 0x140D5EBF0).
+    pub fn listed_priority(&self) -> Option<(f32, f32)> {
+        use crate::render::render_lens_flares_reach::{REACH_PRIORITY_FAR, REACH_PRIORITY_NEAR};
+        let tag = &*self.tag;
+        (!tag.never_priority_cull).then(|| {
+            let (near, far) = tag.priority;
+            (REACH_PRIORITY_NEAR.get(near).copied().unwrap_or(REACH_PRIORITY_NEAR[0]), REACH_PRIORITY_FAR.get(far).copied().unwrap_or(REACH_PRIORITY_FAR[0]))
+        })
+    }
+}
+
+/// The flares of the `light`s `objects` attach, at rest.
+/// `light_submit_lens_flares` (reach_tag_test 0x140D61250, called per light
+/// of the view's visible-light list by 0x140830D30) submits a light's flare
+/// when its tag has a `Lens Flare` (datum `+168` not NONE) and the light is
+/// active (datum flag 0x2, which `light_update_active_status` 0x140D63420
+/// clears for an attached light of colour 0 and a loose weapon's light not
+/// `always on for weapon`), and only while the view lists the light
+/// ([`ListedLight`]: no channel above 0.01 keeps it out of every list, its
+/// sphere and priority decide per view). The light's method does not
+/// matter. An attached
+/// light (attachment index at datum `+88`) puts its flare at the first
+/// marker of its attachment's marker name (0x140D5BEB0 asks for two and
+/// keeps one), facing that marker's forward; there is no offset (the
+/// lighting info's near-attenuation offset is for `stli` lights only). Every
+/// light of a many-marker attachment thus submits its flare at the first
+/// marker. The scale passed is the datum's `+176`, which
+/// `light_new_attached` (0x140D603E0) sets to 1 and `light_update_state`
+/// (0x140D61E60) to the primary scale's value, and the colour its `+180`.
+///
+/// [`ListedLight`]: crate::render::render_lens_flares_reach::ListedLight
+pub fn reach_object_light_flares(objects: &LevelObjects, reader: &TagLoader) -> Vec<ObjectLightFlare> {
+    let mut out = Vec::new();
+    for (index, object) in objects.objects.iter().enumerate() {
+        let Some(ObjectLights { tag, markers, lights, .. }) = object_lights(objects, reader, index) else { continue };
+        for (light_index, light) in lights.iter().enumerate() {
+            let Some(lens_flare) = &light.tag.lens_flare else { continue };
+            if dark_as_loose_weapon(object, reader, &tag, light) {
+                continue;
+            }
+            let wanted: Vec<String> = light.inputs().filter(|n| !n.is_empty()).map(str::to_owned).collect();
+            let values = objects.function_values_at_rest(index, &wanted, OBJECT_FUNCTION_TIME);
+            // Active (a channel not 0) and bright enough to be listed (a
+            // channel above 0.01, `light_visible` 0x140D61670).
+            let Some(color) = light.datum_color(Some(&values), &object.change_colors, OBJECT_FUNCTION_TIME).filter(|c| c.iter().any(|channel| *channel > 0.01)) else { continue };
+            let Some(first) = crate::objects::object_attachments::placed_at_markers(&markers, &light.marker, &world_frame).into_iter().next() else { continue };
+            // The light's bounds sit on its own marker (datum `+124`/`+164`).
+            let listed = crate::render::render_lens_flares_reach::ListedLight { sphere: light.bounds(light.position, unit_unless_under_micro(light.forward)), priority: light.listed_priority() };
+            if listed.sphere.radius <= SMALLEST {
+                continue;
+            }
+            out.push(ObjectLightFlare {
+                object: index as u32,
+                light: light_index as u32,
+                lens_flare: lens_flare.clone(),
+                position: first.place.position,
+                forward: unit_unless_under_micro(first.place.axes[0]),
+                color,
+                scale: attachment_scale(Some(&values), &light.scale_by),
+                listed,
+            });
+        }
+    }
+    out
 }
 
 /// How much brighter a cheap light's colour is exposed than a tag light's:

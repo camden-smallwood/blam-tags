@@ -11,7 +11,7 @@
 //! kit test), and [`read_level_pathfinding`] reads it where the BSP's is
 //! empty. Halo CE's `pathfinding surfaces` are
 //! opaque bytes and are not read. Halo 4's navmesh is Havok-serialized
-//! (`navGraphData`, `navMediatorData`): [U] not decoded, its sizes and the
+//! (`navGraphData`, `navMediatorData`): \[U\] not decoded, its sizes and the
 //! plain records are.
 
 use blam_tags::TagStruct;
@@ -310,7 +310,7 @@ impl NavMeshView {
     }
 }
 
-/// A Havok navmesh record: the blobs' sizes ([U] contents) and its face
+/// A Havok navmesh record: the blobs' sizes (\[U\] contents) and its face
 /// user data count.
 #[derive(Debug, Clone, Default)]
 pub struct NavMeshBlob {
@@ -330,7 +330,7 @@ pub struct NavVolume {
     pub mediator_bytes: usize,
 }
 
-/// A navmesh user edge's `m_x`, `m_y`, `m_z` ([U] their meaning).
+/// A navmesh user edge's `m_x`, `m_y`, `m_z` (\[U\] their meaning).
 #[derive(Debug, Clone, Default)]
 pub struct NavUserEdge {
     pub x: RealVector3d,

@@ -365,4 +365,121 @@ pub mod tests {
         assert_eq!(fire.destroy_after(), 0.0);
         assert!(fire.lit_effect(None, 25.0).is_some(), "the control: no lifetime, still alive");
     }
+
+    /// With `BLAM_TEST_HREK`: the flares of the `light`s objects attach, as
+    /// `light_submit_lens_flares` (reach_tag_test 0x140D61250) submits them.
+    /// dlc_invasion's two warning lights (`dlc_invasion_warning_light` and
+    /// `_b`, device machines) attach `warning_light`, whose `Lens Flare` is
+    /// `flare_large_red`, at their `light` marker with no scale: each submits
+    /// one flare, at the marker (not offset along it), facing the marker's
+    /// forward (+y and −y, the two face each other), with the light's colour
+    /// (intensity in). Of the kit's 809 `light` tags six name a flare; m60's
+    /// `sword_interior` places three `y_oni_rotating_emergency_a`, each
+    /// created twice (objects 11 to 13 and 24 to 26), and every one submits.
+    /// Control: m60's `initial_zone_set` places none of them and has no
+    /// object light flare, though its objects attach other lights. The
+    /// doubling is the scenario's: scenery 107–109 (editor, named) and
+    /// 250–252 (structure, `lock … to env. object`) share unique ids, and
+    /// the game's identifier test (reach_tag_test 0x140D3B700) counts the
+    /// source, so its load-time merge (0x140104E00) keeps both and the
+    /// zone-set pass (0x140D31560) creates both.
+    #[test]
+    fn kit_object_lights_submit_their_flares_at_their_markers() {
+        use blam_sim::objects::object_lights_reach::reach_object_light_flares;
+        use blam_sim::objects::object_placement::CreationOptions;
+        let Some((objects, source)) = kit_objects(blam_tags::game::GameId::HaloReach, "levels\\multi\\dlc\\dlc_invasion\\dlc_invasion") else { return };
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let flares = reach_object_light_flares(&objects, &reader);
+        let path_of = |i: u32| objects.definition_of(i as usize).map(|d| d.tag.path.clone()).unwrap_or_default();
+        for f in &flares {
+            println!("dlc_invasion: {} light {}: {} at {:?} facing {:?}, colour {:?}", path_of(f.object), f.light, f.lens_flare, f.position, f.forward, f.color);
+        }
+        assert_eq!(flares.len(), 2, "the two warning lights");
+        let mut facing = Vec::new();
+        for f in &flares {
+            assert!(path_of(f.object).starts_with("levels\\multi\\dlc\\objects\\dlc_invasion_warning_light"), "{}", path_of(f.object));
+            assert_eq!(f.lens_flare, "objects\\levels\\shared\\lights\\fx\\flare_large_red");
+            let marker = blam_sim::objects::object_lights_reach::world_markers(&objects, f.object as usize, "light");
+            let first = marker.first().expect("the object has its light marker");
+            assert_eq!(f.position, first.position, "at the marker, no offset");
+            assert!((f.forward[0] - first.axes[0][0]).abs() < 1e-5 && (f.forward[1] - first.axes[0][1]).abs() < 1e-5 && (f.forward[2] - first.axes[0][2]).abs() < 1e-5, "the marker's forward");
+            assert!(f.color.iter().any(|c| *c > 1.0), "the light's colour, intensity in: {:?}", f.color);
+            // `warning_light` is a frustum (end 1.8, near width 0.25, 100°):
+            // its apex 0.125 / tan 50° behind, the sphere through the far rim
+            // (0.5 · 1.905 / cos 50°), its priority options `2` (near 8, far 2),
+            // no primary scale.
+            let behind = 0.125 / 50f32.to_radians().tan();
+            let rim = 0.5 * (1.8 + behind) / 50f32.to_radians().cos();
+            assert!((f.listed.sphere.radius - rim).abs() < 1e-4, "listing sphere {:?} vs {rim}", f.listed.sphere);
+            assert_eq!(f.listed.priority, Some((8.0, 2.0)));
+            assert_eq!(f.scale, 1.0);
+            facing.push(f.forward[1].signum());
+        }
+        facing.sort_by(f32::total_cmp);
+        assert_eq!(facing, [-1.0, 1.0], "the two face each other");
+
+        let Some((objects, source)) = kit_objects_with(blam_tags::game::GameId::HaloReach, "levels\\solo\\m60\\m60", Some("sword_interior"), &CreationOptions::default()) else { return };
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let flares = reach_object_light_flares(&objects, &reader);
+        let path_of = |i: u32| objects.definition_of(i as usize).map(|d| d.tag.path.clone()).unwrap_or_default();
+        println!("m60 sword_interior: {} object light flares", flares.len());
+        assert_eq!(flares.len(), 6);
+        assert!(flares.iter().all(|f| path_of(f.object).ends_with("y_oni_rotating_emergency_a") && f.lens_flare.ends_with("flare_large_red")));
+        let Some((objects, source)) = kit_objects_with(blam_tags::game::GameId::HaloReach, "levels\\solo\\m60\\m60", Some("initial_zone_set"), &CreationOptions::default()) else { return };
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let (_, counts, _) = reach_attached_lights(&crate::host::test_host(), &objects, &source, None);
+        println!("m60 initial_zone_set: {}", counts.summary());
+        assert!(counts.placed > 0, "control: its objects attach lights");
+        assert!(reach_object_light_flares(&objects, &reader).is_empty(), "control: none of them names a flare");
+    }
+
+    /// With `BLAM_TEST_H4EK`: Halo 4's attached lights submit their flares
+    /// as Reach's do (`light_submit_lens_flares`, halo4_tag_test
+    /// 0x140E607A0). m80's `airlock_one` zone set places
+    /// `m80_airlock_door_01b_light_attached` (from `12_airlock_one`'s
+    /// `structure_meta`), whose `light_b` attachment (marker `light_b`,
+    /// primary scale `light_b_on`) is a spot whose `Lens Flare` is
+    /// `m80_airlock_door_01b_flare_inside`. Each such machine submits one
+    /// flare exactly while `light_b_on` reads above 0 at rest, at its first
+    /// `light_b` marker facing the marker's forward, scaled by that value;
+    /// its listing sphere is the spot's (inner cone 10°, start 2: the sphere
+    /// through the far rim, `(end + 2) / (2 cos 5°)` along the light). The
+    /// control: `light_a` (no flare) submits none.
+    #[test]
+    fn kit_halo4_object_lights_submit_their_flares() {
+        use blam_sim::objects::object_lights_halo4::h4_object_light_flares;
+        use blam_sim::objects::object_placement::CreationOptions;
+        const MACHINE: &str = "environments\\solo\\m80_delta\\device_machines\\m80_airlock_door_01b\\m80_airlock_door_01b_light_attached";
+        let Some((objects, source)) = kit_objects_with(blam_tags::game::GameId::Halo4, "environments\\solo\\m80_delta\\m80_delta", Some("airlock_one"), &CreationOptions::default()) else { return };
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let flares = h4_object_light_flares(&objects, &reader);
+        let machines: Vec<usize> = (0..objects.objects.len()).filter(|&i| objects.definition_of(i).is_some_and(|d| d.tag.path.eq_ignore_ascii_case(MACHINE))).collect();
+        println!("m80 airlock_one: {} machines, {} object light flares", machines.len(), flares.len());
+        assert!(!machines.is_empty(), "airlock_one places the lit airlock door");
+        for f in &flares {
+            println!("  object {} light {}: {} at {:?} facing {:?}, colour {:?}, scale {}, listed {:?}", f.object, f.light, f.lens_flare, f.position, f.forward, f.color, f.scale, f.listed);
+            assert!(machines.contains(&(f.object as usize)), "only the airlock doors' lights name a flare");
+            assert!(f.lens_flare.ends_with("m80_airlock_door_01b_flare_inside"), "{}", f.lens_flare);
+        }
+        let tag = blam_sim::objects::object_lights_halo4::read_light_tag(&reader, "environments\\solo\\m80_delta\\device_machines\\m80_airlock_door_01b\\m80_airlock_door_01b_light_b").expect("light_b reads");
+        for &machine in &machines {
+            let (on, _) = objects.function_at_rest(machine, "light_b_on", blam_sim::objects::lights::OBJECT_FUNCTION_TIME);
+            let mine: Vec<_> = flares.iter().filter(|f| f.object as usize == machine).collect();
+            println!("  machine {machine}: light_b_on {on}, {} flares", mine.len());
+            if on <= 0.0 {
+                assert!(mine.is_empty(), "machine {machine}: light_b is off at rest, so inactive");
+                continue;
+            }
+            assert_eq!(mine.len(), 1, "machine {machine}: one flare, light_b's");
+            let f = mine[0];
+            assert!((f.scale - on).abs() < 1e-5, "the datum's scale is light_b_on's value");
+            let marker = blam_sim::objects::object_lights_reach::world_markers(&objects, machine, "light_b");
+            let first = marker.first().expect("the machine has its light_b marker");
+            assert_eq!(f.position, first.position, "at the first light_b marker");
+            let end = tag.end.evaluate(blam_sim::objects::lights::OBJECT_FUNCTION_TIME, blam_sim::objects::object_lights_halo4::ATTACHED_CREATION_TICK, 1.0);
+            let rim = (end + tag.start) / (2.0 * (tag.inner.to_radians() * 0.5).cos());
+            assert!((f.listed.sphere.radius - rim).abs() < 1e-3 * rim.max(1.0), "the spot's sphere: {} vs {rim}", f.listed.sphere.radius);
+            assert_eq!(f.listed.priority, Some(blam_sim::render::render_lens_flares_reach::HALO4_PRIORITY));
+        }
+    }
 }

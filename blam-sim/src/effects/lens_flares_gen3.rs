@@ -20,6 +20,7 @@ use crate::effects::effects::part_markers;
 use crate::effects::effects::read_part_placement;
 use crate::objects::object_functions::FunctionValues;
 use crate::effects::lens_flares::CoronaRotation;
+use crate::effects::lens_flares::FlareFade;
 use crate::effects::lens_flares::FlareColorCurve;
 use crate::effects::lens_flares::FlareSprite;
 use crate::effects::lens_flares::OcclusionOffset;
@@ -44,9 +45,8 @@ use blam_tags::bitmap::SamplerKind;
 /// A `lens_flare`'s first reflection, the only one H3 draws.
 #[derive(Debug, Clone)]
 pub struct Gen3Flare {
-    pub cones: [f32; 2],
-    pub near_fade: [f32; 2],
-    pub far_fade: [f32; 2],
+    /// The fades by distance and the cone ([`FlareFade`]).
+    pub fade: FlareFade,
     pub tests_occlusion: bool,
     /// `falloff function`, a transition's table index as it stands: the tag
     /// labels its enum in reverse, so 4 reads "very early" and is very late.
@@ -251,12 +251,7 @@ pub fn read_h3_flare(
     let color = reflection.read_rgb("color");
     let fade = |name: &str| root.read_real(name).unwrap_or(0.0);
     Some(Gen3Flare {
-        cones: [fade("falloff angle"), fade("cutoff angle")],
-        near_fade: [
-            fade("near fade begin distance"),
-            fade("near fade end distance"),
-        ],
-        far_fade: [fade("near fade distance"), fade("far fade distance")],
+        fade: FlareFade::read(root),
         tests_occlusion: !has_flag(root, "flags", "no occlusion test"),
         falloff: root
             .read_int_any("falloff function")
@@ -447,6 +442,19 @@ pub fn light_flare(
     }
 }
 
+/// A light's flare scale and tint from the light's `scale` and `color`
+/// (`lens_flares_create_internal`, the 360's 0x826A8950): a colour brighter
+/// than 1 in any channel is divided by its brightest channel, which
+/// multiplies the scale; a dimmer one is kept as it is.
+pub fn light_flare_scale_and_tint(scale: f32, color: [f32; 3]) -> (f32, [f32; 3]) {
+    let most = color.into_iter().fold(0.0, f32::max);
+    if most > 1.0 {
+        (scale * most, color.map(|channel| channel / most))
+    } else {
+        (scale, color)
+    }
+}
+
 /// `k_minimum_visible_lens_flare`.
 pub const MINIMUM_VISIBLE: f32 = 0.05;
 
@@ -524,12 +532,7 @@ impl Gen3FlareAt {
         let Some((color, scale)) = light else {
             return (self.scale(values, time), [1.0; 3]);
         };
-        let most = color.into_iter().fold(0.0, f32::max);
-        if most > 1.0 {
-            (scale * most, color.map(|channel| channel / most))
-        } else {
-            (scale, color)
-        }
+        light_flare_scale_and_tint(scale, color)
     }
 
     /// Whether its event's clock runs from when `scale_name` came on.
@@ -626,23 +629,10 @@ impl Gen3FlareAt {
         if distance <= 0.0 {
             return None;
         }
-        let [far_begin, far_end] = flare.far_fade;
-        if far_begin != far_end {
-            corona *= ((distance - far_end) / (far_begin - far_end)).clamp(0.0, 1.0);
-        }
-        let [near_begin, near_end] = flare.near_fade;
-        if near_begin != near_end && distance < near_end {
-            corona *= ((distance - near_begin) / (near_end - near_begin)).clamp(0.0, 1.0);
-        }
-        let [falloff, cutoff] = flare.cones;
-        if falloff != cutoff {
-            let length = dot(to_flare, to_flare).sqrt().max(SMALLEST);
-            let to_eye = to_flare.map(|axis| -axis / length);
-            let angle = dot(forward, to_eye).clamp(-1.0, 1.0).acos();
-            if angle > falloff {
-                corona *= 1.0 - ((angle - falloff) / (cutoff - falloff)).clamp(0.0, 1.0);
-            }
-        }
+        let length = dot(to_flare, to_flare).sqrt().max(SMALLEST);
+        let to_eye = to_flare.map(|axis| -axis / length);
+        let angle = dot(forward, to_eye).clamp(-1.0, 1.0).acos();
+        corona *= flare.fade.at(distance, angle);
         let age = self
             .event
             .as_ref()

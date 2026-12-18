@@ -10,7 +10,7 @@
 //!   `max(√(min / E) / L, 1)` ([`halo3_lighting_scale`]).
 //! - Reach (haloreach.dll `0x1802A2148`, Sapien `0x140B326C0`): five values
 //!   per type: a minimum luminance, a contrast clamp, bounce to ambient and
-//!   a bounce scale ([`reach_mountain`]).
+//!   a bounce scale ([`crate::render::chocolate_mountain_definitions_reach::reach_mountain`]).
 //!
 //! Halo 4 and Halo 2 Anniversary have no chocolate mountain (no `chmt`
 //! group, no scenario field, nothing per type in their

@@ -462,28 +462,22 @@ mod tests {
         }
     }
 
-    /// FALLS-3, the user's f15 shots 442/443: from (−86.34, −158.74, 32.47)
-    /// a near pine card's clipped area lies over distant pines. Its lit draw
-    /// passes there (its clip reads the albedo target's alpha, the far
-    /// needles') and, drawn after the far pines in pipeline order, left
-    /// its dark back-face light over them with the quad's straight edge.
-    /// In the game's order (each cluster's instances as the visible set
-    /// lists them, `ClusterTwoPass`) the far pines draw after and relight
-    /// their pixels. The far pines' box has no more near-black pixels than
-    /// the same frame with the near pine hidden (the control), give or
-    /// take the near needles that really lie there.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn forge_halo_near_pine_card_leaves_the_far_pines_lit() {
-        use crate::cache::cache_budget::Budget;
-        use crate::cache::ResourceCaches;
+    /// The near pine at the 443 camera (−86.34, −158.74, 32.47): the
+    /// instanced geometry whose sphere holds the camera and that has a
+    /// foliage part (one that draws in the single-pass stage, as only an
+    /// `rmfl` part of an instance does). The rocks whose spheres hold the
+    /// camera too are left in the picture.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
+    fn near_pine(loaded: &LoadedLevel) -> Vec<u32> {
         use crate::render::render_instance::DrawableTags;
-        let Some(loaded) = forge_halo() else { return };
-        let Some(gpu) = crate::harness::device::gpu_for("forge_halo_near_pine_card_leaves_the_far_pines_lit") else { return };
+        use crate::render::views::render_player_view_reach::SINGLE_PASS;
+        use crate::render_methods::render_method_submit::VertexKind;
         let scene = &loaded.scene.scene;
         let eye = [-86.34f32, -158.74, 32.47];
-        // The near pine: instanced geometry whose sphere holds the camera.
-        let near: Vec<u32> = (0..scene.instances.len() as u32)
+        let foliage = |i: u32| {
+            scene.meshes[scene.instances[i as usize].mesh.0 as usize].desc.parts.iter().any(|part| scene.materials[part.material.0 as usize].passes.pass(SINGLE_PASS, VertexKind::Rigid).is_some())
+        };
+        (0..scene.instances.len() as u32)
             .filter(|&i| scene.instances[i as usize].tags.intersects(DrawableTags::INSTANCE))
             .filter(|&i| {
                 instance_sphere(scene, i).is_some_and(|s| {
@@ -491,30 +485,151 @@ mod tests {
                     d < s.radius && s.radius < 15.0
                 })
             })
-            .collect();
+            .inspect(|&i| println!("instance {i} holds the camera: foliage {}", foliage(i)))
+            .filter(|&i| foliage(i))
+            .collect()
+    }
+
+    /// forge_halo loaded as before the game's `cannot render two pass` rule
+    /// was ported: every foliage part two-pass (albedo, then static
+    /// lighting), the relight the tests' controls show.
+    #[cfg(target_os = "macos")]
+    fn forge_halo_two_pass_foliage() -> Option<std::sync::Arc<LoadedLevel>> {
+        use crate::render::render_structure_reach::FOLIAGE_TWO_PASS;
+        FOLIAGE_TWO_PASS.with(|flag| flag.set(true));
+        let loaded = forge_halo();
+        FOLIAGE_TWO_PASS.with(|flag| flag.set(false));
+        loaded
+    }
+
+    /// What the near pine does to the 443 picture inside the near-over-far
+    /// box: `(darker beside, lighter beside, under)`, the pixels it changes
+    /// (the frame with it against the frame without it) where its own
+    /// needles do not lie, darker or lighter, and where they do. Its needles' cover: the near pine drawn alone over the
+    /// sky (every other instance hidden but the sky's) against the sky
+    /// alone, grown by 2 px so an alpha-tested edge counts as covered.
+    /// Drawn single-pass, as the game draws `rmfl`, a card's clipped texels
+    /// leave what lies behind as it was. Drawn two-pass, a card's lit pass
+    /// passes where its albedo pass clipped (it clips on the albedo target's
+    /// alpha, the far needles') and relights them with its own back-face
+    /// light: `darker beside` grows by a card-shaped region. (`lighter
+    /// beside` is printed: a few hundred pixels about the needles' tips and
+    /// a stippled band on the rock below, not the relight.)
+    #[cfg(target_os = "macos")]
+    fn near_pine_changes(
+        loaded: &LoadedLevel,
+        gpu: &crate::rasterizer::Gpu,
+        caches: &mut crate::cache::ResourceCaches,
+        at: FlyingCamera,
+        near: &[u32],
+        (x0, x1, y0, y1): (usize, usize, usize, usize),
+        name: &str,
+    ) -> (usize, usize, usize) {
+        use crate::render::render_instance::DrawableTags;
+        let scene = &loaded.scene.scene;
+        let not_sky = |i: &u32| !scene.instances[*i as usize].tags.intersects(DrawableTags::SKY);
+        let everything_but_sky: Vec<u32> = (0..scene.instances.len() as u32).filter(not_sky).collect();
+        let others: Vec<u32> = everything_but_sky.iter().copied().filter(|i| !near.contains(i)).collect();
+        let _ = shoot_from(loaded, gpu, caches, at, &[], true);
+        let with = shoot_from(loaded, gpu, caches, at, &[], true);
+        let without = shoot_from(loaded, gpu, caches, at, near, true);
+        let alone = shoot_from(loaded, gpu, caches, at, &others, true);
+        let sky = shoot_from(loaded, gpu, caches, at, &everything_but_sky, true);
+        let (width, height) = (SHOT[0] as usize, SHOT[1] as usize);
+        // Rows top down; the pictures store the bottom row first.
+        let differs = |a: &[u8], b: &[u8], x: usize, y: usize| {
+            let k = ((height - 1 - y) * width + x) * 4;
+            (0..3).map(|c| u32::from(a[k + c].abs_diff(b[k + c]))).sum::<u32>() > 24
+        };
+        let mut drawn = vec![false; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                drawn[y * width + x] = differs(&alone, &sky, x, y);
+            }
+        }
+        let covered = |x: usize, y: usize| {
+            (y.saturating_sub(2)..(y + 3).min(height)).any(|yy| (x.saturating_sub(2)..(x + 3).min(width)).any(|xx| drawn[yy * width + xx]))
+        };
+        let (mut darker, mut lighter, mut under) = (0, 0, 0);
+        let mut mask = vec![0u8; width * height * 4];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if !differs(&with, &without, x, y) {
+                    continue;
+                }
+                let k = (y * width + x) * 4;
+                if covered(x, y) {
+                    under += 1;
+                    mask[k..k + 4].copy_from_slice(&[0, 255, 0, 255]);
+                } else {
+                    let p = ((height - 1 - y) * width + x) * 4;
+                    let sum = |picture: &[u8]| (0..3).map(|c| u32::from(picture[p + c])).sum::<u32>();
+                    if sum(&with) < sum(&without) {
+                        darker += 1;
+                        mask[k..k + 4].copy_from_slice(&[255, 0, 0, 255]);
+                    } else {
+                        lighter += 1;
+                        mask[k..k + 4].copy_from_slice(&[0, 96, 255, 255]);
+                    }
+                }
+            }
+        }
+        if let Ok(dir) = std::env::var("BABOON_TEST_SHOT_DIR") {
+            std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("{dir}: {error}"));
+            let row = width * 4;
+            let upright = |p: &[u8]| -> Vec<u8> { p.chunks_exact(row).rev().flatten().copied().collect() };
+            for (suffix, picture) in [("with", upright(&with)), ("without", upright(&without)), ("alone", upright(&alone)), ("sky", upright(&sky)), ("changes", mask)] {
+                let path = std::path::Path::new(&dir).join(format!("forge_halo-443-{name}-{suffix}.png"));
+                image::save_buffer(&path, &picture, SHOT[0], SHOT[1], image::ExtendedColorType::Rgba8).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            }
+        }
+        (darker, lighter, under)
+    }
+
+    /// FALLS-3, the user's f15 shots 442/443: from (−86.34, −158.74, 32.47)
+    /// a near pine (`forge_pine_tree_foliage`, `rmfl`) hangs over distant
+    /// pines. The game draws an `rmfl` part single-pass only: the BSP
+    /// postprocess sets part flag `0x200` `cannot render two pass` on every
+    /// `rmfl` part (X `0x82FEA690`); albedo (mask `0x200`) and static
+    /// lighting (mask `0x300`) skip it and the single-pass walk draws it
+    /// (X `0x826F08D8`, MCC reach_tag_test `0x140809DC0`). One draw per
+    /// part, clipped on its own texture's alpha (the MCC Sapien capture of
+    /// m10), so the near pine changes the picture only where its needles
+    /// lie; its needles' dark undersides are real (the user, against the
+    /// game, 2026-12-17). The control: loaded two-pass, as before the rule,
+    /// with every instance two-pass and drawn with its own cluster (as
+    /// before the IGORDER port), its lit pass darkens the far pine beside
+    /// its needles in a straight-edged, card-shaped region.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn forge_halo_near_pine_card_leaves_the_far_pines_lit() {
+        use crate::cache::cache_budget::Budget;
+        use crate::cache::ResourceCaches;
+        use crate::render::render::OWN_CLUSTER_KEYS;
+        use crate::render::render_visibility_reach::SINGLE_PASS_OFF;
+        let Some(loaded) = forge_halo() else { return };
+        let Some(gpu) = crate::harness::device::gpu_for("forge_halo_near_pine_card_leaves_the_far_pines_lit") else { return };
+        let near = near_pine(&loaded);
         println!("near pine instances: {near:?}");
         assert!(!near.is_empty(), "a pine holds the camera");
         let mut at = loaded.start_camera();
-        (at.position.x, at.position.y, at.position.z, at.yaw, at.pitch) = (eye[0], eye[1], eye[2], 1.62, -0.22);
+        (at.position.x, at.position.y, at.position.z, at.yaw, at.pitch) = (-86.34, -158.74, 32.47, 1.62, -0.22);
+        let area = near_over_far_box(&loaded, at, &near);
+        let pixels = (area.1 - area.0) * (area.3 - area.2);
         let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
-        let _ = shoot_from(&loaded, gpu, &mut caches, at, &[], true);
-        let all = shoot_from(&loaded, gpu, &mut caches, at, &[], true);
-        let hidden = shoot_from(&loaded, gpu, &mut caches, at, &near, true);
-        let (x0, x1, y0, y1) = near_over_far_box(&loaded, at, &near);
-        let dark = |picture: &[u8]| {
-            let width = SHOT[0] as usize;
-            (y0..y1)
-                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-                .filter(|&(x, y)| {
-                    let row = SHOT[1] as usize - 1 - y;
-                    let p = &picture[(row * width + x) * 4..(row * width + x) * 4 + 3];
-                    u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) < 60
-                })
-                .count()
-        };
-        let (with, without) = (dark(&all), dark(&hidden));
-        println!("443: near-black pixels in the far pines' box: {with} with the near pine, {without} without");
-        assert!(with <= without + 400, "the near card darkens the far pines ({with} against {without})");
+        let game = near_pine_changes(&loaded, gpu, &mut caches, at, &near, area, "single-pass");
+        drop(caches);
+        let two_pass_level = forge_halo_two_pass_foliage().expect("forge_halo loads");
+        let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
+        SINGLE_PASS_OFF.with(|flag| flag.set(true));
+        OWN_CLUSTER_KEYS.with(|flag| flag.set(true));
+        let two_pass = near_pine_changes(&two_pass_level, gpu, &mut caches, at, &near, area, "two-pass");
+        OWN_CLUSTER_KEYS.with(|flag| flag.set(false));
+        SINGLE_PASS_OFF.with(|flag| flag.set(false));
+        println!("443 box of {pixels} px, the near pine's changes (darker beside its needles, lighter beside, under them): single-pass {game:?}, two-pass control {two_pass:?}");
+        assert!(game.2 > pixels / 100, "the near needles are drawn ({game:?})");
+        assert!(game.0 * 1000 < pixels, "single-pass: the near pine darkens nothing beside its needles ({game:?} of {pixels})");
+        assert!(two_pass.0 * 100 > pixels, "control: two-pass, its lit pass darkens beside its needles ({two_pass:?} of {pixels})");
     }
 
     /// IGORDER: at the 443 camera the visible set's instanced geometry comes
@@ -692,68 +807,53 @@ mod tests {
         assert!(far_stages > 0, "the far stage was handed its set");
     }
 
-    /// IGORDER: the near pine card's artefact is the two-pass order's, and
-    /// single-pass far pines remove it. At the 443 camera, in the 443 test's
-    /// box: with every instance two-pass (the split off, as before the
-    /// port) the near pine darkens the far pines behind its cut-out area
-    /// (the control: far more near-black than the same frame without the
-    /// near pine); with the far pines single-pass it does not. (The user's
-    /// 459/460 turn was not reproduced: a sweep around that view grew its
-    /// near-black smoothly in both modes.)
+    /// IGORDER: the near pine card's artefact was the two-pass relight, so
+    /// the game's single-pass rule for `rmfl` (X `0x82FEA690`: `cannot
+    /// render two pass` on every `rmfl` part; one draw per part, clipped on
+    /// its own alpha) removes it whatever the order the instances draw in.
+    /// At the 443 camera, in the 443 test's box: single-pass, in the game's
+    /// order and in the order before `ClusterTwoPass`, the near pine leaves
+    /// nothing darker beside its own needles. The control: loaded two-pass
+    /// (as before the rule) in the old order (every instance two-pass, each
+    /// drawn with its own cluster), its lit pass darkens the far pine beside
+    /// its needles. Two-pass in the game's order is printed, not checked:
+    /// the game never draws foliage that way.
     #[cfg(target_os = "macos")]
     #[test]
     fn forge_halo_near_card_artefact_is_the_draw_order() {
         use crate::cache::cache_budget::Budget;
         use crate::cache::ResourceCaches;
-        use crate::render::render_visibility_reach::SINGLE_PASS_OFF;
         use crate::render::render::OWN_CLUSTER_KEYS;
-        use crate::render::render_instance::DrawableTags;
+        use crate::render::render_visibility_reach::SINGLE_PASS_OFF;
         let Some(loaded) = forge_halo() else { return };
         let Some(gpu) = crate::harness::device::gpu_for("forge_halo_near_card_artefact_is_the_draw_order") else { return };
-        let scene = &loaded.scene.scene;
-        let eye = [-86.34f32, -158.74, 32.47];
-        let near: Vec<u32> = (0..scene.instances.len() as u32)
-            .filter(|&i| scene.instances[i as usize].tags.intersects(DrawableTags::INSTANCE))
-            .filter(|&i| {
-                instance_sphere(scene, i).is_some_and(|s| {
-                    let d: f32 = (0..3).map(|k| (s.center[k] - eye[k]).powi(2)).sum::<f32>().sqrt();
-                    d < s.radius && s.radius < 15.0
-                })
-            })
-            .collect();
+        let near = near_pine(&loaded);
         let mut at = loaded.start_camera();
-        (at.position.x, at.position.y, at.position.z, at.yaw, at.pitch) = (eye[0], eye[1], eye[2], 1.62, -0.22);
-        let (x0, x1, y0, y1) = near_over_far_box(&loaded, at, &near);
-        let dark = |picture: &[u8]| {
-            let width = SHOT[0] as usize;
-            (y0..y1)
-                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-                .filter(|&(x, y)| {
-                    let row = SHOT[1] as usize - 1 - y;
-                    let p = &picture[(row * width + x) * 4..(row * width + x) * 4 + 3];
-                    u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) < 60
-                })
-                .count()
-        };
-        let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
-        let mut measure = |off: bool, old_order: bool| {
-            SINGLE_PASS_OFF.with(|flag| flag.set(off));
-            OWN_CLUSTER_KEYS.with(|flag| flag.set(old_order));
-            let _ = shoot_from(&loaded, gpu, &mut caches, at, &[], true);
-            let with = dark(&shoot_from(&loaded, gpu, &mut caches, at, &[], true));
-            let without = dark(&shoot_from(&loaded, gpu, &mut caches, at, &near, true));
-            SINGLE_PASS_OFF.with(|flag| flag.set(false));
+        (at.position.x, at.position.y, at.position.z, at.yaw, at.pitch) = (-86.34, -158.74, 32.47, 1.62, -0.22);
+        let area = near_over_far_box(&loaded, at, &near);
+        let pixels = (area.1 - area.0) * (area.3 - area.2);
+        // `before_igorder`: every instance two-pass and each drawn with its
+        // own cluster, the order before the IGORDER port.
+        let measure = |level: &LoadedLevel, before_igorder: bool, name: &str| {
+            let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
+            SINGLE_PASS_OFF.with(|flag| flag.set(before_igorder));
+            OWN_CLUSTER_KEYS.with(|flag| flag.set(before_igorder));
+            let changes = near_pine_changes(level, gpu, &mut caches, at, &near, area, name);
             OWN_CLUSTER_KEYS.with(|flag| flag.set(false));
-            (with, without)
+            SINGLE_PASS_OFF.with(|flag| flag.set(false));
+            changes
         };
-        let old = measure(true, true);
-        let two_pass = measure(true, false);
-        let single_pass = measure(false, false);
-        println!("443 box near-black (with, without the near pine): old order {old:?}, game order two-pass {two_pass:?}, game order with far pines single-pass {single_pass:?}");
-        let bound = (x1 - x0) * (y1 - y0) / 100;
-        assert!(old.0 > old.1 + bound, "control: the old order, the near card darkens the far pine ({old:?}, bound {bound})");
-        assert!(two_pass.0 <= two_pass.1 + bound, "the game's order, two-pass: no darkening ({two_pass:?})");
-        assert!(single_pass.0 <= single_pass.1 + bound, "the game's order, far pines single-pass: no darkening ({single_pass:?})");
+        let single_game = measure(&loaded, false, "single-pass-game-order");
+        let single_old = measure(&loaded, true, "single-pass-old-order");
+        let two_pass_level = forge_halo_two_pass_foliage().expect("forge_halo loads");
+        let two_pass_old = measure(&two_pass_level, true, "two-pass-old-order");
+        let two_pass_game = measure(&two_pass_level, false, "two-pass-game-order");
+        println!(
+            "443 box of {pixels} px, the near pine's changes (darker beside its needles, lighter beside, under them): single-pass game order {single_game:?}, old order {single_old:?}; two-pass old order {two_pass_old:?}, game order {two_pass_game:?}"
+        );
+        assert!(single_game.0 * 1000 < pixels, "single-pass, the game's order: nothing darkened beside the needles ({single_game:?})");
+        assert!(single_old.0 * 1000 < pixels, "single-pass, the old order: nothing darkened beside the needles ({single_old:?})");
+        assert!(two_pass_old.0 * 100 > pixels, "control: two-pass, the old order darkens beside the needles ({two_pass_old:?})");
     }
 
     /// IGORDER, the 17:37 regression (the user's 475–477: a boulder missing
@@ -908,13 +1008,16 @@ mod tests {
     /// (`render_mesh_part_default` 0x14084BAB0 with `sub_1407F1090`: none for
     /// `rmfl`, else CULL_FRONT with clockwise fronts, which keeps what our
     /// one-sided objects' `CullKey::BACK` keeps). A forge_halo pine (scene
-    /// 1349): its foliage part draws both faces in albedo, static lighting
-    /// and the far single-pass stage; its bark (`rmsh`) culls in each. A
-    /// picture from below the map is no test: closed rock meshes face down
-    /// too, and the sky clusters are structure.
+    /// 1349): its foliage part (`rmfl`, cannot render two pass: X
+    /// 0x82FEA690, so single pass only) draws both faces; its bark (`rmsh`)
+    /// culls in albedo, static lighting and the far single-pass stage. Each
+    /// part takes one cull in every pass it has. A picture from below the
+    /// map is no test: closed rock meshes face down too, and the sky
+    /// clusters are structure.
     #[test]
     fn forge_halo_methods_cull_as_the_game_does() {
         use crate::render::views::render_player_view_reach::ALBEDO;
+        use crate::render::views::render_player_view_reach::SINGLE_PASS;
         use crate::render::views::render_player_view_reach::SINGLE_PASS_FAR;
         use crate::render::views::render_player_view_reach::STATIC_LIGHTING;
         use crate::rasterizer::rasterizer_states::CullKey;
@@ -925,11 +1028,12 @@ mod tests {
         let mut kinds = Vec::new();
         for part in &mesh.desc.parts {
             let passes = &scene.materials[part.material.0 as usize].passes;
-            let culls: Vec<Option<CullKey>> = [ALBEDO, STATIC_LIGHTING, SINGLE_PASS_FAR].iter().map(|&e| passes.pass(e, VertexKind::Rigid).map(|p| p.state.cull)).collect();
-            println!("pine part material {}: culls (albedo, static, far) {culls:?}", part.material.0);
-            assert!(culls.iter().all(Option::is_some), "every pass built");
-            assert!(culls.windows(2).all(|w| w[0] == w[1]), "one cull in every pass: {culls:?}");
-            kinds.push(culls[0].unwrap());
+            let culls: Vec<Option<CullKey>> = [ALBEDO, STATIC_LIGHTING, SINGLE_PASS_FAR, SINGLE_PASS].iter().map(|&e| passes.pass(e, VertexKind::Rigid).map(|p| p.state.cull)).collect();
+            println!("pine part material {}: culls (albedo, static, far, single pass) {culls:?}", part.material.0);
+            let built: Vec<CullKey> = culls.iter().flatten().copied().collect();
+            assert!(!built.is_empty(), "the part draws in some pass");
+            assert!(built.windows(2).all(|w| w[0] == w[1]), "one cull in every pass: {culls:?}");
+            kinds.push(built[0]);
         }
         assert!(kinds.contains(&CullKey::NONE), "the foliage draws both faces");
         assert!(kinds.contains(&CullKey::BACK), "the bark culls one side");
@@ -937,12 +1041,22 @@ mod tests {
 
     /// IGORDER, the 479 branch tip (pixel 950, 620 of 1476 × 946): the near
     /// pine's card (scene 1360, part 0) lies over cluster 1's ground (scene
-    /// 1, part 13). The game's walk here is [1, 3, 2, 0, 7, 6, 4, 0]
-    /// (`sub_140A69780`, the region order the draw iterators follow), and
-    /// each walk cluster draws its collected instances, then its structure
-    /// (`ReachInstanceOrder::arrange`). Cluster 1 comes first and does not
-    /// collect the card, so its ground lights before the card. The visible
-    /// list holds that order, and the static lighting plan keeps it.
+    /// 1, part 13). The camera stands in BSP 0's cluster 4, a seam root
+    /// whose set also holds BSP 1's cluster 0. The walk (`sub_140A69780`)
+    /// reaches cluster 4 again through a later working portal, and the
+    /// region (MCC Reach Sapien `sub_140A68870`, the order the draw
+    /// iterators follow) takes the working portals in push order: a root
+    /// joins at its newest (the head of its list, `sub_140A6A000`; each push
+    /// goes in at the head, `sub_140A6A2D0`), but at an older one its seam
+    /// members join (`sub_140A68370` with the root as the volume source).
+    /// So BSP 1's cluster 0 comes first, from the seed, and BSP 0's cluster
+    /// 4 last: [(1, 0), (0, 1), (0, 3), (0, 2), (0, 0), (0, 7), (0, 6),
+    /// (0, 4)] (two cluster 0s, one per BSP). Each walk cluster draws its
+    /// collected instances, then its structure
+    /// (`ReachInstanceOrder::arrange`). Cluster 1 is the first cluster a
+    /// portal leads to and does not collect the card, so its ground lights
+    /// before the card. The visible list holds that order, and the static
+    /// lighting plan keeps it.
     #[test]
     fn forge_halo_479_ground_lights_before_the_card_over_it() {
         use crate::render::render_layer_filter::LevelLayers;
@@ -958,14 +1072,17 @@ mod tests {
         let visible = visible_level(&loaded.level, &loaded.scene, &camera, SHOT, false, &mut state);
         let frame = layered_frame(&loaded.scene, DebugColour::Game, LevelLayers::ALL_ON);
         let plan = plan_frame(&frame, &loaded.scene.scene, &visible.visible, &camera.view(SHOT), &TargetFormats::scene(&frame));
-        println!("479: start {:?}, walked {:?}", visible.start, visible.clusters.iter().map(|c| c.cluster).collect::<Vec<_>>());
+        let walked: Vec<(u8, u16)> = visible.clusters.iter().map(|c| (c.bsp, c.cluster)).collect();
+        println!("479: start {:?}, walked (bsp, cluster) {walked:?}", visible.start);
         let list: Vec<u32> = visible.visible.instances.iter().map(|&(i, _)| i).collect();
         println!("visible list: 1360 at {:?}, cluster 1 mesh at {:?}, cluster 4 mesh at {:?}", list.iter().position(|&i| i == 1360), list.iter().position(|&i| i == 1), list.iter().position(|&i| i == 4));
-        assert_eq!(visible.clusters.first().map(|c| c.cluster), Some(1), "the walk starts at cluster 1");
+        assert_eq!(visible.start, Some(ClusterReference { bsp: 0, cluster: 4 }), "the camera stands in BSP 0's cluster 4");
+        assert_eq!(walked, [(1, 0), (0, 1), (0, 3), (0, 2), (0, 0), (0, 7), (0, 6), (0, 4)], "the game's region order");
         let (card_at, ground_at) = (list.iter().position(|&i| i == 1360), list.iter().position(|&i| i == 1));
         assert!(card_at.is_some() && ground_at < card_at, "the visible list has cluster 1's structure before the card");
+        let mut card_single_pass = false;
         for (stage, planned) in frame.stages.iter().zip(&plan.stages) {
-            if stage.name != "static lighting" && !stage.name.contains("faded") {
+            if stage.name != "static lighting" && !stage.name.contains("faded") && stage.entry != crate::render::views::render_player_view_reach::SINGLE_PASS {
                 continue;
             }
             let mut card = None;
@@ -983,10 +1100,17 @@ mod tests {
             }
             println!("{} ({}): card batch {card:?}, ground batch {ground:?} of {}", stage.name, stage.entry.0, planned.batches.len());
             if stage.name == "static lighting" {
-                assert!(card.is_some() && ground.is_some(), "both drawn in static lighting");
-                assert!(ground < card, "cluster 1's ground lights before the card collected later in the walk");
+                // The card is `rmfl`: cannot render two pass (X 0x82FEA690),
+                // so static lighting (part mask 0x300) skips it and it can no
+                // longer relight the ground; the ground still lights here.
+                assert!(ground.is_some(), "the ground lights in static lighting");
+                assert!(card.is_none(), "the foliage card is not in static lighting");
+            }
+            if stage.entry == crate::render::views::render_player_view_reach::SINGLE_PASS && card.is_some() {
+                card_single_pass = true;
             }
         }
+        assert!(card_single_pass, "the foliage card draws in the single pass stage");
     }
 
     /// The view at `camera` (Sapien 458's 2249 × 1068 window halved), its

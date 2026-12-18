@@ -77,7 +77,7 @@ pub const H2_VARYINGS: [(&str, &str); 11] = [
 ];
 
 /// The GL prelude's attributes (`renderer/shaders/model.vert`) by semantic:
-/// the preview's own vertex, which [`h2_skinned_layout`](crate::render_methods::render_method_submit_halo2::h2_skinned_layout) lays out.
+/// the preview's own vertex, which `blam_render::rasterizer::rasterizer_vertex_definitions::skinned_layout` lays out.
 /// The last three are the level's world lightmap stages' (LV-2,
 /// `h2::shader::level_resolve`): the lightmap UV, the incident radiosity and
 /// the bucket colour, which `structure::h2_level_layout` lays out.

@@ -1396,9 +1396,10 @@ mod tests {
             println!("NOTE {note}");
         }
         // The particle instances, from the frame's visible set (the sorted
-        // transparents draw them: `TRANSPARENTS_SELECT`).
-        use crate::render::views::render_player_view_halo4::LEVEL_TAGS;
-        use crate::render::views::render_player_view_halo4::TRANSPARENTS_SELECT;
+        // transparents draw them: `SORTED_TRANSPARENTS_SELECT`, the sky
+        // left to its own sort before them, `render_transparents` X
+        // `0x82B15340`'s `submit_and_render_sky(2, …)`).
+        use crate::render::views::render_player_view_halo4::SORTED_TRANSPARENTS_SELECT;
         use crate::render::render_instance::DrawableTags;
         let start = crate::render::render_structure::starting_camera(&loaded.scene.scene);
         let mut walk = blam_sim::visibility::visibility_collection::CameraClusterState::default();
@@ -1426,10 +1427,10 @@ mod tests {
             let view = camera.view(SIZE);
             let mut frame: FrameDesc = loaded.scene.frame(DebugColour::Game);
             let sort = frame.stages.iter_mut().find(|stage| stage.name == "transparents").expect("the sorted transparents");
-            assert_eq!(sort.select.tags, TRANSPARENTS_SELECT);
+            assert_eq!(sort.select.tags, SORTED_TRANSPARENTS_SELECT);
             match keep {
                 0 => visible.visible.instances.retain(|&(i, _)| !loaded.scene.scene.instances[i as usize].tags.intersects(DrawableTags::PARTICLES)),
-                2 => sort.select.tags = LEVEL_TAGS.union(DrawableTags::PATCHY_FOG),
+                2 => sort.select.tags = DrawableTags(SORTED_TRANSPARENTS_SELECT.0 & !DrawableTags::PARTICLES.0),
                 _ => {}
             }
             let targets = SceneTargets::new(gpu, SIZE);

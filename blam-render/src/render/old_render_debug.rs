@@ -14,7 +14,7 @@
 //!   in salmon (Ares `render_debug_scenario_comments`).
 //! - Point markers are schematic glyphs at [`MARKER_HALF`], not Sapien's
 //!   `ui\editor\markers` models.
-//! - Not resolved [U]: a trigger volume attached to an object's node draws
+//! - Not resolved \[U\]: a trigger volume attached to an object's node draws
 //!   where its stored corner is (world space); a sector volume draws its
 //!   points' outline raised by `extents.k` (the engine's extrusion is not
 //!   read); Halo CE trigger volumes take the subject table's reading of the
@@ -382,7 +382,7 @@ pub const CIRCLE_DIVISIONS: usize = 16;
 pub const BARE_SPHERE_RADIUS: f32 = 0.25;
 /// The bounding spheres' colour: `global_real_argb_blue`, the colour of an
 /// active object that needs no motion and is asleep, as every object of a
-/// level with no simulation is ([U]: the census does not read Sapien's flags
+/// level with no simulation is (\[U\]: the census does not read Sapien's flags
 /// at rest).
 pub const SPHERE_COLOUR: [u8; 4] = [0, 0, 255, 255];
 /// The names' colour (`global_real_argb_green`).

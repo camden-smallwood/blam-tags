@@ -11,7 +11,7 @@
 //! `Screenspace Light` (+93) or its lighting mode (+72, the definition's
 //! `Lighting Mode`) is not 1 (`Artistic`, `midnight_lighting_mode_definition`'s
 //! second option), and otherwise the forward pass `RenderSpotlightInternal`
-//! (X `0x83AE0488`): [`draws_forward`]. Of the kit's `stli` Dynamic
+//! (X `0x83AE0488`): [`draws_forward`](blam_sim::structures::structure_lighting_info_halo4::draws_forward). Of the kit's `stli` Dynamic
 //! instances (every `levels/**` lighting info, each instance through its
 //! `Light Definition Index`), one is such a spot: `ca_rattler` instance 783
 //! (notes-f-h4.md; the 287 of notes-w1c.md were not the Dynamic
@@ -243,7 +243,7 @@ impl H4ForwardGlobals {
         Self::wrap_with_gobos(inner, spots, &Arc::from(Vec::new()))
     }
 
-    /// [`Self::wrap`] with each spot's gobo texture ([`forward_gobo_textures`]).
+    /// `Self::wrap` with each spot's gobo texture ([`forward_gobo_textures`]).
     pub fn wrap_with_gobos(inner: Arc<dyn H4LevelGlobals>, spots: &Arc<[H4ForwardSpot]>, gobos: &Arc<[Option<MaterialTexture>]>) -> Arc<dyn H4LevelGlobals> {
         if spots.is_empty() { inner } else { Arc::new(Self { inner, spots: Arc::clone(spots), gobos: Arc::clone(gobos) }) }
     }

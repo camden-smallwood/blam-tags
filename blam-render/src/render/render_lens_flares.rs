@@ -62,10 +62,10 @@
 //! - **Halo CE** (`rasterizer_lens_flares_submit_occlusion_tests` MCC
 //!   `0x83A9A0`): its count and history filter (`sub_83AD70`) were not read;
 //!   W10's layer divides by the taps on screen and draws nothing when none
-//!   is ([`FlareTaps::visible_on_screen`]).
+//!   is (`FlareTaps::visible_on_screen`).
 //!
 //! [`flare_taps_wgsl`] is the tap loop as a WGSL function each game's shader
-//! includes; [`flare_taps`] is its CPU twin (the unit tests' reference), and
+//! includes; `flare_taps` is its CPU twin (the unit tests' reference), and
 //! [`camera_facing_patch`] the screen rectangle of a camera-facing square of
 //! a world radius (`sub_937170` in Halo 2, the same projection CE's layer
 //! uses). Depth is reversed in this renderer: a tap passes when the area's
@@ -475,11 +475,13 @@ impl FlareResolve {
 //    falloff transition, sampled at 17 points), shaded by
 //    `lens_flare.hlsl`'s pixel rule (`pow(c, power)·c` legacy or
 //    `pow(c.g, power)`, × `1 − modulation`, plus `c·tint`; × brightness ×
-//    exposure), added into the first lit target.
+//    `ILLUM_EXPOSURE`), dimmed by the tag's fades by distance and its cone
+//    (`FlareFade`), added into the first lit target.
 //
 // Not done: reflections past the first, their screen-axis offsets and
-// rotation (`flare_scale`/`center_rotation` were not reduced), the light
-// colour tint, fades by distance and angle.
+// rotation (`flare_scale`/`center_rotation` were not reduced); a Halo 3
+// light's colour tint (Reach's level flares fold their light's into the
+// tag's colour, `render_lens_flares_reach::reach_flare_sources`).
 
 use crate::render::views::render_player_view::Halo3Layer;
 use crate::render::views::render_player_view::Halo3Slot;
@@ -535,10 +537,15 @@ fn flare_block_wgsl() -> String {
     modes: vec4<f32>,
     // Reflection colour; w: brightness.
     color: vec4<f32>,
-    // x: 1 − modulation factor; y: tint power.
+    // x: 1 − modulation factor; y: tint power; z, w: falloff and cutoff
+    // angles.
     modulation: vec4<f32>,
+    // Near fade begin and end, near fade and far fade distances.
+    fade: vec4<f32>,
     // The falloff transition at 0, 1/16, ..., 1.
     falloff: array<vec4<f32>, 5>,
+    // x: the view's `ILLUM_EXPOSURE` (`FlareExposure`), negative while unset.
+    exposure: vec4<f32>,
 }};
 @group(0) @binding(0) var<uniform> draw: Draw;
 "
@@ -645,7 +652,7 @@ pub fn flare_draw_source() -> String {
         r"{block}@group(1) @binding(0) var bitmap: texture_2d<f32>;
 @group(1) @binding(1) var bitmap_sampler: sampler;
 @group(1) @binding(2) var occlusion: texture_2d<f32>;
-{RECORDS_WGSL}{FLARE_RECORD_WGSL}
+{RECORDS_WGSL}{FLARE_RECORD_WGSL}{fade_at}
 fn falloff_at(k: u32) -> f32 {{
     return draw.falloff[k / 4u][k % 4u];
 }}
@@ -681,8 +688,18 @@ fn vs_draw(@location(0) position: vec3<f32>, @location(2) uv: vec2<f32>, @builti
     if (draw.modes.z > 0.5 && fraction <= {minimum}) {{
         return out;
     }}
-    out.visible = falloff(fraction);
-    let radius = drawn_radius(length(flare_axis(r)), clip.w);
+    // `lens_flare_evaluate_parameters`' fades by the distance along the
+    // view (`clip.w`) and its cone off the flare's forward
+    // (`FlareFade::at`).
+    let axis = flare_axis(r);
+    let to_eye = normalize(draw.eye.xyz - flare_center(r));
+    let angle = acos(clamp(dot(axis / max(length(axis), 1e-6), to_eye), -1.0, 1.0));
+    out.visible = falloff(fraction) * fade_at(draw.fade, draw.modulation.zw, clip.w, angle);
+    if (out.visible <= 0.0) {{
+        out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+        return out;
+    }}
+    let radius = drawn_radius(length(axis), clip.w);
     let row_x = vec3<f32>(draw.view_proj[0].x, draw.view_proj[1].x, draw.view_proj[2].x);
     let row_y = vec3<f32>(draw.view_proj[0].y, draw.view_proj[1].y, draw.view_proj[2].y);
     let extent = vec2<f32>(radius * length(row_x), radius * length(row_y)) / clip.w;
@@ -701,11 +718,13 @@ fn fs_draw(i: VsOut) -> @location(0) vec4<f32> {{
     }}
     let tint = vec4<f32>(draw.color.rgb, 1.0);
     let color = nth * draw.modulation.x + c * tint;
-    let brightness = draw.color.w * draw.eye.w * i.visible;
+    let exposure = select(draw.eye.w, draw.exposure.x, draw.exposure.x >= 0.0);
+    let brightness = draw.color.w * exposure * i.visible;
     return vec4<f32>(color.rgb * brightness, 0.0);
 }}
 ",
         block = flare_block_wgsl(),
+        fade_at = blam_sim::effects::lens_flares::FlareFade::WGSL,
         count = MAX_FLARES,
         minimum = MINIMUM_VISIBLE,
     )
@@ -726,9 +745,39 @@ pub fn flare_quad(material: MaterialId) -> MeshDesc {
     }
 }
 
+/// The view's `ILLUM_EXPOSURE` (`g_alt_exposure.y`), which `lens_flare.hlsl`
+/// multiplies a flare's brightness by (Halo 3 `lens_flare_hlsl`, Reach
+/// `effects\lens_flare`: `tint_color.a × ILLUM_EXPOSURE × scale.r ×
+/// modulation_factor.z`), set for each view the rig draws; unset, the
+/// header's exposure (`eye.w`).
+#[derive(Debug)]
+pub struct FlareExposure(std::sync::atomic::AtomicU32);
+
+impl Default for FlareExposure {
+    fn default() -> Self {
+        Self(std::sync::atomic::AtomicU32::new(Self::UNSET))
+    }
+}
+
+impl FlareExposure {
+    const UNSET: u32 = u32::MAX;
+
+    /// Set the view's `ILLUM_EXPOSURE`.
+    pub fn set(&self, exposure: f32) {
+        self.0.store(exposure.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The view's `ILLUM_EXPOSURE`, none while unset.
+    pub fn get(&self) -> Option<f32> {
+        let bits = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (bits != Self::UNSET).then(|| f32::from_bits(bits))
+    }
+}
+
 /// One flare tag's passes.
 pub struct FlareMaterial {
     uniforms: Vec<u8>,
+    exposure: std::sync::Arc<FlareExposure>,
     bitmap: MaterialTexture,
     targets: RigTargets,
     resolve: (ShaderStage, ShaderStage),
@@ -749,7 +798,8 @@ impl FlareMaterial {
         let mut values = vec![tag.radius[0], tag.radius[1], tag.occlusion_offset, tag.inner_share];
         values.extend([mode, flag(tag.radius_by_distance), flag(tag.tests_occlusion), flag(tag.legacy)]);
         values.extend([tag.color[0], tag.color[1], tag.color[2], brightness]);
-        values.extend([1.0 - tag.modulation, tag.tint_power, 0.0, 0.0]);
+        values.extend([1.0 - tag.modulation, tag.tint_power, tag.fade.cones[0], tag.fade.cones[1]]);
+        values.extend([tag.fade.near_fade[0], tag.fade.near_fade[1], tag.fade.far_fade[0], tag.fade.far_fade[1]]);
         values.extend((0..20).map(|k| if k <= 16 { transition_function_evaluate(tag.falloff, k as f32 / 16.0) } else { 0.0 }));
         block(&values)
     }
@@ -787,7 +837,11 @@ impl MaterialPasses for FlareMaterial {
 
     fn uniforms(&self, entry: EntryName) -> Vec<u8> {
         let _ = entry;
-        self.uniforms.clone()
+        let mut uniforms = self.uniforms.clone();
+        // `exposure.x`, after the falloff table: negative while unset.
+        let exposure = self.exposure.get().unwrap_or(-1.0);
+        uniforms.extend_from_slice(&[exposure, 0.0, 0.0, 0.0].map(f32::to_le_bytes).concat());
+        uniforms
     }
 }
 
@@ -815,6 +869,7 @@ pub fn add_flare_quads(rig: &mut Halo3LightingRig, layer: &mut Halo3Layer, flare
             layer.materials.push(MaterialEntry {
                 passes: std::sync::Arc::new(FlareMaterial {
                     uniforms: FlareMaterial::uniforms_of(tag),
+                    exposure: std::sync::Arc::clone(&rig.flare_exposure),
                     bitmap,
                     targets: rig.targets.clone(),
                     resolve: (wgsl_stage("halo3 flare resolve", &resolve, "vs_resolve"), wgsl_stage("halo3 flare resolve", &resolve, "fs_resolve")),
@@ -891,6 +946,7 @@ mod tests {
             tint_power: 4.0,
             brightness: [1.0; 2],
             legacy: false,
+            fade: Default::default(),
         }
     }
 

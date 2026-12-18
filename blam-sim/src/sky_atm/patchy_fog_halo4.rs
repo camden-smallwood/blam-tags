@@ -8,12 +8,12 @@
 //! # Tag load (`atmosphere_fog` fix-ups, M `0x140886870`, decompiled)
 //!
 //! On the runtime struct (float indices of the tag): the patchy `Sheet
-//! density` [45] is zeroed unless the flag `Patchy Fog Enabled` (0x10) is
+//! density` \[45\] is zeroed unless the flag `Patchy Fog Enabled` (0x10) is
 //! set; both patchy tints [46..51] are multiplied by the patchy
-//! `Intensity` [52], which becomes 1; the fog light's intensity [41] is
+//! `Intensity` \[52\], which becomes 1; the fog light's intensity \[41\] is
 //! zeroed unless `Fog Light Enabled` (0x8), its tint [38..40] multiplied by
 //! it; the light shaft tint [63..65] is multiplied by its `light shaft
-//! intensity` [66], which becomes 1; the shaft `decay rate` [67] becomes
+//! intensity` \[66\], which becomes 1; the shaft `decay rate` \[67\] becomes
 //! `1 − decay`. The volume fog [59..62] is kept as authored.
 //!
 //! # Blend (`s_atmosphere_parameters::AccumFog` M `0x14090ABD0`,
@@ -26,7 +26,7 @@
 //!   `/= max(Σ w·d, 1e−4)` (`s_patchy_fog_parameters::normalize` X
 //!   `0x82964170`): a density-weighted average;
 //! - volume fog (+336, `sub_140886EC0`) and light shaft (+352,
-//!   `sub_140886DD0`): `+= w·value` for settings whose intensity [62] / [66]
+//!   `sub_140886DD0`): `+= w·value` for settings whose intensity \[62\] / \[66\]
 //!   is above 0, then `/= max(Σ w, 1e−4)` over those
 //!   (`VolumeFogParameters::normalize` X `0x829642B8`,
 //!   `LightShaftParameters::normalize` X `0x829640A0`);
@@ -456,9 +456,9 @@ pub struct Halo4PatchyParameters {
     pub density: f32,
     pub tint: [f32; 3],
     pub tint_inner: [f32; 3],
-    /// `half intensity height + reference plane` ([13]).
+    /// `half intensity height + reference plane` (\[13\]).
     pub half_height: f32,
-    /// `full intensity height + reference plane` ([14]).
+    /// `full intensity height + reference plane` (\[14\]).
     pub full_height: f32,
     pub wind: [f32; 3],
     pub wind_strength: Option<TagFunction>,

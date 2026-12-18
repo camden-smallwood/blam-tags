@@ -188,7 +188,7 @@ pub struct ParticleLook {
     /// Halo 3's colours are light, and Halo 2's are what shows.
     pub exposed: bool,
     /// Reach's and Halo 4's own game time, lighting, exposure and shapes:
-    /// [`ParticleRules::later_look`].
+    /// [`crate::effects::particles::ParticleRules::later_look`].
     pub later_look: bool,
     /// Reach's `uses cheap shader`: `particle_render_fast.hlsl`.
     pub cheap: bool,

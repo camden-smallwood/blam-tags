@@ -6,11 +6,11 @@
 //!    pre-lighting decal's `default` entry over the albedo target after the
 //!    albedo pass, under its own blend, the normal target masked, depth
 //!    tested not written, pulled toward the eye
-//!    ([`super::materials::decal_pass_state`]). A post-lighting decal draws its lit
+//!    ([`crate::render_methods::render_method_submit::decal_pass_state`]). A post-lighting decal draws its lit
 //!    pass with the others (`static_lighting`'s partition): opaque among the
 //!    opaque parts, blended among the transparents with the decal bias.
 //! 2. **self shadow** (`H3Game::self_shadow` and `after_opaque`, SW-H3b,
-//!    [`super::self_shadow`]): the posed object into a 512² map from the
+//!    [`crate::render::render_lightmap_shadows`]): the posed object into a 512² map from the
 //!    dominant light after the albedo decals, and after the opaque lit pass,
 //!    before the object's lights, every part darkening the accumulation by
 //!    `shadow_apply.glsl`'s alpha.
@@ -26,7 +26,7 @@
 //! 5. **bloom** (`H3Game::bloom`, `h3::bloom::H3Bloom::build`,
 //!    `postprocess_bloom_buffer`): the accumulation's bright part at a
 //!    quarter, a sixteenth and a sixty-fourth of the frame, each blurred and
-//!    added to the level above ([`halo3_bloom_chain`]); the composite adds the
+//!    added to the level above (`halo3_bloom_chain`); the composite adds the
 //!    top level ahead of its exposure ([`composite_stage_bloomed`]).
 //!
 //! The bloom's passes are `bloom.frag` written in GL's own coordinates (a
@@ -50,8 +50,8 @@
 //!   mesh bakes PRT draws its material's `static_prt_*` pass in place of
 //!   its lit pass, reading the coefficients from a stream beside the
 //!   vertex. No stage: the scene's parts carry it
-//!   ([`super::object_frame::halo3_object_scene_with`],
-//!   [`super::materials::Halo3PrtPart`]).
+//!   ([`crate::render::views::object_view::halo3_object_scene_with`],
+//!   [`crate::render_methods::render_method_submit::Halo3PrtPart`]).
 //! - **Active camo** (`begin_frame`'s copy, `draw_camo`,
 //!   `camo_bloom_source`): what the object hides into its own target (the
 //!   background, as the GL preview's 8-bit copy decodes it), the camo pass
@@ -61,7 +61,7 @@
 //!   parts at the object's origin (`blended_transparents`); S2-H3 splits
 //!   them the same way: each frame the object view marks the blended parts
 //!   the sort draws ahead of the camo
-//!   ([`super::materials::Halo3CamoSortedPart`]), which draw in their own
+//!   ([`crate::render_methods::render_method_submit::Halo3CamoSortedPart`]), which draw in their own
 //!   stage before it, the rest after it. Without the split the parts
 //!   behind the origin (the Warthog's glass) drew over the camo, which GL
 //!   lays over them (switch-failures-2: 12.61%).
@@ -71,7 +71,7 @@
 //! GL preview gives the shield draws `shield_impact.hlsl` (ODST's
 //! `shield_impact_procedural_uv` where the winning settings ask), added
 //! over the accumulation, while its object's shield shows
-//! ([`super::object_frame::shield_draw`]).
+//! ([`crate::render::views::object_view::shield_draw`]).
 //!
 //! Not ported here (SW-H3b's, SW-H3c's and S2-H3's notes say why and
 //! how): the frame-end screen shaders, distortion, flares, light volumes,
@@ -430,7 +430,7 @@ pub fn halo3_bloom_chain(size: [u32; 2], base: u32) -> Halo3BloomChain {
 /// (name, mode, target, source, added, scale) of one bloom pass.
 type BloomPassRow = (&'static str, u32, u32, TargetRef, Option<u32>, f32);
 
-/// [`halo3_bloom_chain`] from `source` (the camo bloom source in a frame
+/// `halo3_bloom_chain` from `source` (the camo bloom source in a frame
 /// whose camo drew with bloom on: `c_player_view::render` blooms what
 /// `camo_bloom_source` left).
 pub fn halo3_bloom_chain_from(size: [u32; 2], base: u32, source: TargetRef) -> Halo3BloomChain {

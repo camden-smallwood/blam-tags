@@ -232,7 +232,7 @@ impl ShaderCache {
         self.len() == 0
     }
 
-    /// [`Self::standard_layout_with`] where texture `i` is sampled through
+    /// `Self::standard_layout_with` where texture `i` is sampled through
     /// sampler slot `slots[i]` (`TextureBinding::sampler_slot`): one sampler
     /// entry a slot, not a texture.
     pub fn standard_layout_slotted(&mut self, gpu: &Gpu, textures: &[TextureKind], slots: &[u32], unfilterable: u64, storage: u32) -> Arc<StandardLayout> {
@@ -324,7 +324,7 @@ impl ShaderCache {
         self.full_screen_drawn.get(&FullScreenSlot { view: self.view, ..slot.clone() }).cloned()
     }
 
-    /// [`Self::full_screen_layout`], and when `constants` a uniform block
+    /// `Self::full_screen_layout`, and when `constants` a uniform block
     /// at binding `inputs` (`StageKind::FullScreenWith`).
     pub fn full_screen_layout_with(&mut self, gpu: &Gpu, inputs: usize, constants: bool) -> Arc<wgpu::BindGroupLayout> {
         self.full_screen

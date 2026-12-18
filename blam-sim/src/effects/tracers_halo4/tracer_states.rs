@@ -156,7 +156,7 @@ impl H4TracerAt {
         }
     }
 
-    /// Whether it trails its location, and so runs in an [`H4TracerField`].
+    /// Whether it trails its location, and so runs in an [`crate::effects::tracers_halo4::H4TracerField`].
     pub fn trails(&self) -> bool {
         matches!(self.path, TracerPath::Trailing { .. })
     }

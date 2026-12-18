@@ -376,7 +376,7 @@ pub struct ParticleField {
     /// The view the last frame drew, in its space, as outward planes (a
     /// point is in view when every plane's `n·p − d` is at most 0): what
     /// `c_particle_emitter::submit` tested each emitter against, which the
-    /// next pulse reads ([`Onscreen`]). None: nothing drawn (every location
+    /// next pulse reads ([`onscreen`]). None: nothing drawn (every location
     /// on the screen, as the game's flags read with no submit).
     pub seen: Option<Vec<[f32; 4]>>,
     /// The current performance throttle's terms ([`ParticleThrottle`]).
@@ -2025,6 +2025,70 @@ impl ParticleField {
             None => system.distance(bones, view),
         }
     }
+
+    /// Halo 2's bounding sphere of system `index`'s location as
+    /// `c_particle_location::frame_advance` leaves it after its emitters'
+    /// advance (H2 MCC tag_test `sub_68F470`): a box from the location's
+    /// position grown by every particle still alive
+    /// (`c_particle_emitter::frame_advance`, `0x68E0F0`, min/max of each
+    /// `m_position`), its centre the box's middle and its radius the half
+    /// diagonal plus the particle tag's largest scale times the emitters'
+    /// largest particle size ([`h2_size_reach`]). `particle_system::submit`
+    /// (H2 MCC tool `sub_815E80`) tests it against the location's cluster's
+    /// visibility volumes (`sub_899640`), or the view (`sub_8B06F0`) for
+    /// `expensive visibility`.
+    ///
+    /// In the world: `to_world` places a point of the field's space. The game
+    /// keeps a `local` system's particles in the emitter's frame and grows
+    /// the box by those coordinates as they are, beside the location's world
+    /// position, so they are taken as world coordinates here too. A child
+    /// system's runs are each a location of their own; one box takes them
+    /// all. None for a system with no location in the field.
+    pub fn h2_location_sphere(
+        &self,
+        index: usize,
+        system: &ParticleSystem,
+        bones: Option<&[[f32; 4]]>,
+        to_world: impl Fn([f32; 3]) -> [f32; 3],
+    ) -> Option<([f32; 3], f32)> {
+        let mut bounds: Option<([f32; 3], [f32; 3])> = None;
+        let mut take = |point: [f32; 3]| {
+            let (low, high) = bounds.get_or_insert((point, point));
+            for axis in 0..3 {
+                low[axis] = low[axis].min(point[axis]);
+                high[axis] = high[axis].max(point[axis]);
+            }
+        };
+        let mut grow = |origin: [f32; 3], running: &[RunningEmitter]| {
+            take(to_world(origin));
+            for particle in running.iter().flat_map(|emitter| &emitter.particles) {
+                take(if system.world { to_world(particle.position) } else { particle.position });
+            }
+        };
+        if system.child {
+            for run in self.instances.get(index).into_iter().flatten() {
+                grow(run.origin, &run.running);
+            }
+        } else {
+            let running = self.running.get(index)?;
+            grow(location(system, bones).0, running);
+        }
+        let (low, high) = bounds?;
+        let centre: [f32; 3] = std::array::from_fn(|axis| (low[axis] + high[axis]) * 0.5);
+        Some((centre, length3(minus(high, centre)) + h2_size_reach(system)))
+    }
+}
+
+/// What a Halo 2 location's bounding sphere reaches past its particles'
+/// centres (H2 MCC tag_test `sub_68F470`): the `.particle`'s largest `scale`
+/// (its vtable's `+0x4C`, `sub_53CA00`) times the largest `particle size` of
+/// its emitters (`sub_5D7B60` each), both by
+/// [`EditableProperty::h2_range_ends_most`](crate::effects::particles::property::EditableProperty::h2_range_ends_most).
+/// The emitters each carry the one `.particle`'s scale.
+pub fn h2_size_reach(system: &ParticleSystem) -> f32 {
+    let Some(first) = system.emitters.first() else { return 0.0 };
+    let size = system.emitters.iter().map(|emitter| emitter.size.h2_range_ends_most()).fold(0.0, f32::max);
+    first.scale.h2_range_ends_most() * size
 }
 
 /// Where a system stands: its marker, on its node's pose.

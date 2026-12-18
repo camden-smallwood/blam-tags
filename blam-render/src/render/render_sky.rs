@@ -35,7 +35,7 @@
 //! - Where it is listed: only in the clusters whose zone set attached sky
 //!   index is its own (`calculate_sky_object_cluster_visibility`, `:144`);
 //!   the camera's collection keeps the first one met as `skies[0]`
-//!   ([`visible_sky`]). It does not follow the camera:
+//!   ([`visible_sky`](blam_sim::scenario::scenario_sky::visible_sky)). It does not follow the camera:
 //!   `render_sky_modify_node_matrices` is empty and `render_sky_get_scale`
 //!   is 1 (Ares `render/render_sky.cpp:92-116`).
 //! - When it draws: `submit_and_render_sky` (Ares
@@ -102,12 +102,12 @@ pub const SKY_TAGS: DrawableTags = DrawableTags::SKY.union(DrawableTags::OBJECT)
 pub struct SkyObject {
     /// Its `ScenarioModel::skies` index (the object's sky identifier).
     pub sky: u16,
-    /// Its index in [`Halo3LevelObjects::objects`].
+    /// Its index in [`Halo3LevelObjects::objects`](blam_sim::objects::object_placement::LevelObjects::objects).
     pub object: u32,
 }
 
 /// Make each scenario sky an object in `objects` (module doc, "Made"),
-/// lit by its sky's probe (`skies`, [`sky_lights`]'s, by sky index). A sky
+/// lit by its sky's probe (`skies`, [`sky_lights`](blam_sim::sky_atm::atmosphere::sky_lights)'s, by sky index). A sky
 /// that is no scenery, or will not read, is left out with a warning, as
 /// `create_sky_object` leaves it out with an error.
 pub fn append_sky_objects(
@@ -188,16 +188,16 @@ pub fn append_sky_objects(
 
 /// Each sky object's scene instances: its sky index and the range of
 /// `Scene::instances` its meshes went to (its hierarchy's: the sky's own
-/// meshes, then its [`sky_children`]'s).
+/// meshes, then its [`sky_children`](blam_sim::scenario::scenario_sky::sky_children)'s).
 pub type SkyInstances = Vec<(u16, std::ops::Range<u32>)>;
 
 /// Put the sky objects into `scene` (module doc, "When it draws"): per
 /// mesh `meshes` builds, an instance tagged [`SKY_TAGS`] at `object ∘
 /// node`, lit by the object's light, never faded, in no cluster, picked as
-/// its object; and its [`ObjectInstance`] after the scene's objects (as
-/// [`super::objects::halo3_place_object_meshes`] lists them). Then the
-/// sky's [`sky_children`] (`children`, which the placed objects' meshes
-/// left out; their [`ObjectInstance`]s are already listed), the same way:
+/// its object; and its [`ObjectInstance`](crate::render::render_objects::ObjectInstance) after the scene's objects (as
+/// [`crate::render::render_objects::halo3_place_object_meshes`] lists them). Then the
+/// sky's [`sky_children`](blam_sim::scenario::scenario_sky::sky_children) (`children`, which the placed objects' meshes
+/// left out; their [`ObjectInstance`](crate::render::render_objects::ObjectInstance)s are already listed), the same way:
 /// tagged [`SKY_TAGS`], never faded, in no cluster, lit by the sky's light,
 /// each picked as its own object, in the sky's range.
 pub fn place_sky_objects(scene: &mut Scene, objects: &Halo3LevelObjects, skies: &[SkyObject], children: &[(u32, u16)], meshes: &mut ObjectMeshes<'_>) -> SkyInstances {

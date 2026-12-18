@@ -18,7 +18,8 @@
 //!   takes its record's path (per vertex, its probe, its own per-pixel UVs,
 //!   or the default).
 //! - **Entries** ([`part_entries`]): an opaque part draws `albedo` then its
-//!   static entry; a part that `cannot render two pass` draws its
+//!   static entry; a part that `cannot render two pass` (as the game sets
+//!   it at load: every `rmfl` part, [`cannot_render_two_pass`]) draws its
 //!   single-pass twin in the single-pass stage; a transparent part draws its
 //!   static entry among the transparents (digest section 1a). A decal
 //!   family draws at the albedo decals' stage.
@@ -212,6 +213,57 @@ pub fn part_entries(entry_points: &[String], transparent: bool, cannot_two_pass:
     out
 }
 
+/// Whether a structure part lays its depth in Reach's z prepass (frame
+/// stage 2), as `c_structure_renderer::render_z_prepass` (reach_tag_test
+/// `0x14080CBA0`, on while `render_debug_enable_z_prepass` holds its
+/// initial 1) walks it in `sub_14080BF10`: a visible cluster's part whose
+/// render method is a `shader`, `shader_terrain` or `shader_mux` (`rmsh`,
+/// `rmtr`, `rmmx`); a visible instance's part whose method is `rmsh`,
+/// `rmtr` or `rmmm` (the game's own list: no Reach group is `rmmm`, so an
+/// instanced mux part lays none), under 4000 indices and not `is water
+/// surface`. Both skip a method transparent for rendering (its `blend
+/// mode`, which the material checks) and one whose postprocess
+/// `why_am_i_here_pad` is 1 (`sub_1407F11B0`; 0 in every kit tag). Foliage,
+/// decals, water and the rest lay no depth before the decorators.
+pub fn z_prepass_draws(group: Option<u32>, instance: bool, part: &RenderMeshPart) -> bool {
+    let groups: [&[u8; 4]; 3] = if instance { [b"rmsh", b"rmtr", b"rmmm"] } else { [b"rmsh", b"rmtr", b"rmmx"] };
+    let Some(group) = group else { return false };
+    if !groups.iter().any(|g| u32::from_be_bytes(**g) == group) {
+        return false;
+    }
+    !instance || (part.index_count < 4000 && !part.flags.is_water_surface)
+}
+
+/// Whether a structure part `cannot render two pass` as the game sets the
+/// flag when the BSP connects to its scenario, overwriting the tag's bit:
+/// `structure_bsp_postprocess_setup_render_geometry_flags_and_specialized_render_types`
+/// (X `0x82FEA690`, called from `structure_bsp_connect_to_scenario_resources_locked`
+/// `0x82FECAC8`; MCC reach_tag_test's render-model twin `sub_140289660`
+/// keeps the rule) sets bit 9 (`0x200`) on every part whose render method
+/// is `rmfl` (foliage) and clears it on every other part; a water surface
+/// part (bit 0) takes specialised render 6 and keeps it clear. The
+/// iterators then draw such a part only single-pass: the albedo walk skips
+/// it (mask `0x200`, `render_albedo` `0x826EC618`), static lighting too
+/// (mask `0x300`, `0x826ECAC8`), and the single-pass walk draws it at any
+/// distance (`s_render_type_single_pass::handle_structure_instance_part`
+/// `0x826F08D8`; MCC `0x140809DC0`: `flags & 0x200 || far && !(flags & 0x80)`).
+pub fn cannot_render_two_pass(group: Option<u32>, part: &RenderMeshPart) -> bool {
+    #[cfg(test)]
+    if FOLIAGE_TWO_PASS.with(std::cell::Cell::get) {
+        return false;
+    }
+    !part.flags.is_water_surface && group == Some(u32::from_be_bytes(*b"rmfl"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests' control only: with this set on the loading thread, a level
+    /// loads as before the game's rule was ported, every part two-pass
+    /// (albedo, then static lighting), so a picture test can show the
+    /// two-pass relight the rule removes.
+    pub static FOLIAGE_TWO_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A structure part's material: its Reach material (`None` where its method
 /// did not build: the game frame draws nothing for it), and the debug
 /// colourings' flat colour on the structure's vertices (as
@@ -367,6 +419,8 @@ struct StructureKey {
     lighting: ReachPartLighting,
     vertex: Halo3Vertex,
     cannot_two_pass: bool,
+    /// Whether the part draws in the z prepass ([`z_prepass_draws`]).
+    z_prepass: bool,
 }
 
 /// A render method read and resolved once.
@@ -441,9 +495,11 @@ impl ReachStructureBuilder {
     /// The material `bsp`'s `material` (method `method`) drawn with
     /// `lighting` on `vertex`: its index among the builder's materials.
     /// `colour` is what the debug colourings draw it in.
+    /// `z_prepass`: the part lays its depth in the z prepass
+    /// ([`z_prepass_draws`]; an opaque method's, the material decides).
     #[allow(clippy::too_many_arguments)]
-    pub fn request(&mut self, bsp: u8, material: u16, method: Option<&TagReference>, lighting: ReachPartLighting, vertex: Halo3Vertex, cannot_two_pass: bool, colour: [f32; 4]) -> u32 {
-        let key = StructureKey { bsp, material, lighting, vertex, cannot_two_pass };
+    pub fn request(&mut self, bsp: u8, material: u16, method: Option<&TagReference>, lighting: ReachPartLighting, vertex: Halo3Vertex, cannot_two_pass: bool, z_prepass: bool, colour: [f32; 4]) -> u32 {
+        let key = StructureKey { bsp, material, lighting, vertex, cannot_two_pass, z_prepass };
         if let Some(&found) = self.index.get(&key) {
             return found;
         }
@@ -633,6 +689,12 @@ impl ReachStructureBuilder {
         if self.dynamic_lights && !transparent {
             made.add_shadow_generate(shaders, &definition, &method.method, &spec, DepthConvention::Direct);
         }
+        // Stage 2's depth (`c_structure_renderer::render_z_prepass`): an
+        // opaque method's `shadow_generate`, which the decorators and the
+        // single-pass stage then test against.
+        if key.z_prepass && !transparent && !definition.is_decal() {
+            made.add_z_prepass(shaders, &definition, &method.method, &spec, DepthConvention::Direct, two_sided);
+        }
         Ok(made)
     }
 }
@@ -669,6 +731,73 @@ mod tests {
         assert_eq!(cluster_part_lighting(&part(true), &lighting, 1, false), ReachPartLighting::PerPixel, "flagged, but no binding");
         lighting.per_pixel = None;
         assert_eq!(cluster_part_lighting(&part(false), &lighting, 0, false), ReachPartLighting::Default);
+    }
+
+    /// The z prepass's parts (`sub_14080BF10`): a cluster's `shader`,
+    /// `shader_terrain` and `shader_mux` parts; an instance's `shader` and
+    /// `shader_terrain` parts under 4000 indices that are not water. The
+    /// controls: foliage, decals and an instanced mux lay none, nor does
+    /// a part with no method.
+    #[test]
+    fn z_prepass_parts_follow_the_game() {
+        let group = |g: &[u8; 4]| Some(u32::from_be_bytes(*g));
+        let small = part(false);
+        let mut big = part(false);
+        big.index_count = 4000;
+        let mut water = part(false);
+        water.flags.is_water_surface = true;
+        for g in [b"rmsh", b"rmtr", b"rmmx"] {
+            assert!(z_prepass_draws(group(g), false, &small), "cluster {g:?}");
+            assert!(z_prepass_draws(group(g), false, &big), "a cluster part has no index limit");
+        }
+        for g in [b"rmsh", b"rmtr"] {
+            assert!(z_prepass_draws(group(g), true, &small), "instance {g:?}");
+            assert!(!z_prepass_draws(group(g), true, &big), "an instance part of 4000 indices");
+            assert!(!z_prepass_draws(group(g), true, &water), "an instanced water part");
+        }
+        for g in [b"rmfl", b"rmd ", b"rmw ", b"rmcs", b"rmgl"] {
+            assert!(!z_prepass_draws(group(g), false, &small) && !z_prepass_draws(group(g), true, &small), "{g:?}");
+        }
+        assert!(!z_prepass_draws(group(b"rmmx"), true, &small), "the game's instance list names rmmm, not rmmx");
+        assert!(!z_prepass_draws(None, false, &small));
+    }
+
+    /// The BSP postprocess's `cannot render two pass` (X `0x82FEA690`): set
+    /// for an `rmfl` part whatever the tag's bit, cleared for every other
+    /// group even where the tag sets it, and clear on a water surface. So
+    /// m10's vasewillow foliage (instance part, per vertex, `foliage`
+    /// definition's entries) draws `single_pass_per_vertex` alone in the
+    /// single-pass stage, no albedo and no static lighting: one lit draw per
+    /// instance, as the MCC Sapien capture shows. The control: the same part
+    /// under a `shader` draws two-pass (albedo, static, far twin).
+    #[test]
+    fn foliage_parts_cannot_render_two_pass() {
+        let group = |g: &[u8; 4]| Some(u32::from_be_bytes(*g));
+        let plain = part(false);
+        let mut flagged = part(false);
+        flagged.flags.cannot_render_two_pass = true;
+        let mut water = part(false);
+        water.flags.is_water_surface = true;
+        assert!(cannot_render_two_pass(group(b"rmfl"), &plain), "foliage, tag bit clear");
+        assert!(!cannot_render_two_pass(group(b"rmsh"), &flagged), "the tag's bit is overwritten");
+        assert!(!cannot_render_two_pass(group(b"rmfl"), &water), "water takes specialised render 6");
+        assert!(!cannot_render_two_pass(None, &plain));
+        // `shaders\foliage.render_method_definition`'s entry points.
+        let foliage: Vec<String> = [
+            "albedo", "static_per_pixel", "static_sh", "static_per_vertex", "shadow_generate", "static_prt_ambient", "single_pass_per_pixel", "single_pass_per_vertex",
+            "single_pass_single_probe", "single_pass_single_probe_ambient", "imposter_static_lighting_sh", "imposter_static_lighting_prt_ambient",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let lighting = ReachPartLighting::PerVertex { block: 0 };
+        let willow = cannot_render_two_pass(group(b"rmfl"), &plain);
+        assert_eq!(part_entries(&foliage, false, willow, true, lighting), [(SINGLE_PASS, "single_pass_per_vertex")]);
+        let control = cannot_render_two_pass(group(b"rmsh"), &plain);
+        assert_eq!(
+            part_entries(&foliage, false, control, true, lighting),
+            [(ALBEDO, "albedo"), (LIT, "static_per_vertex"), (SINGLE_PASS_FAR, "single_pass_per_vertex")]
+        );
     }
 
     /// A foliage part of a cluster takes the default whatever its flags and
@@ -742,8 +871,8 @@ mod tests {
         let mut shaders = crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders::new(&crate::host::test_host(), &source);
         let mut builder = ReachStructureBuilder::new(&source, &blam_tags::test_kits::definitions_root());
         let rocks = TagReference { group: Some(u32::from_be_bytes(*b"rmtr")), path: "levels\\multi\\forge_halo\\shaders\\forge_halo_rocks".to_owned() };
-        let per_vertex = builder.request(0, 0, Some(&rocks), ReachPartLighting::PerVertex { block: 0 }, Halo3Vertex::Rigid, false, [1.0; 4]);
-        let default = builder.request(0, 0, Some(&rocks), ReachPartLighting::Default, Halo3Vertex::Rigid, false, [1.0; 4]);
+        let per_vertex = builder.request(0, 0, Some(&rocks), ReachPartLighting::PerVertex { block: 0 }, Halo3Vertex::Rigid, false, false, [1.0; 4]);
+        let default = builder.request(0, 0, Some(&rocks), ReachPartLighting::Default, Halo3Vertex::Rigid, false, false, [1.0; 4]);
         let (built, stats) = builder.finish(&mut shaders, &[], &[]);
         let game = |at: u32| built[at as usize].game.clone().unwrap_or_else(|| panic!("material {at} did not build: {stats:?}"));
         let material = game(per_vertex);
@@ -853,7 +982,7 @@ mod tests {
             for lighting in lightings {
                 for vertex in [Halo3Vertex::World, Halo3Vertex::Rigid] {
                     for single in [false, true] {
-                        let at = builder.request(0, i as u16, Some(&request), lighting, vertex, single, [1.0; 4]);
+                        let at = builder.request(0, i as u16, Some(&request), lighting, vertex, single, false, [1.0; 4]);
                         asked.push((at, format!("{path} {lighting:?} {vertex:?}{}", if single { " single-pass" } else { "" }), Arc::clone(&method)));
                     }
                 }

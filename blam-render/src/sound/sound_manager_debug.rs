@@ -179,6 +179,7 @@ mod tests {
             volume,
             distance,
             distance_source: distance.map(|_| DistanceSource::Definition),
+            override_bounds: None,
             loops: Vec::new(),
         }
     }

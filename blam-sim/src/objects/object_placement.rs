@@ -4,8 +4,9 @@
 //!
 //! `not automatically` placements only under the option; the BSP test
 //! bypassed for `startup` placements and those whose parent exists; palette
-//! NONE skipped; no multiplayer filter in the editor path; Halo CE creates
-//! every placement with a valid palette entry.
+//! NONE skipped; the editor path's multiplayer filter is Sapien's own game
+//! (Reach on, [`SAPIEN_GAME`]); Halo CE creates every placement with a valid
+//! palette entry.
 //!
 //! # Per family
 //!
@@ -35,8 +36,8 @@
 //!   branches. Global pass (`startup`, not `not automatically`) and zone-set
 //!   pass (`can attach to bsp flags` meets the active BSPs), `pvs bound`
 //!   placements ordinary, `never placed` and palette NONE skipped (X
-//!   `0x82BD5388`, H4 X `0x84A5F0E8`), no game variant so no multiplayer
-//!   filter. `can attach` recomputed (Reach `scenario_object_update_can_
+//!   `0x82BD5388`, H4 X `0x84A5F0E8`), the multiplayer filter with
+//!   Sapien's own game ([`SAPIEN_GAME`]). `can attach` recomputed (Reach `scenario_object_update_can_
 //!   place_flags*` X `0x82BD7F70`; H4 M `0x140E2CA30`): manual policy → the
 //!   manual flags; otherwise the BSPs holding the starting bounding sphere,
 //!   OR the stored value (Reach) or the origin BSP (H4 origin policy); a
@@ -61,6 +62,53 @@
 //!
 //! Every family: a name already held by a created object skips the
 //! placement (`object_new_from_scenario_internal`, H3 G `0x18034B294`).
+//!
+//! # Game-mode objects
+//!
+//! A level's game-mode objects (flag stands, hills, Halo 2 Anniversary's
+//! Ricochet goals: `storm_mp_circle.crate` at Relic, labelled
+//! `rico_ballspawn`) are ordinary placements whose `multiplayer data /
+//! spawn flags` has `hide unless megalo required`. Map-variant palettes
+//! create nothing: they are the Forge menu (2-reach §1.7). Every placement
+//! passes `object_placement_allowed_by_game_engine` (H4 tag_test M
+//! `0x140E289F0`, H2AMP Sapien S `0x141228FB0`, H4 Sapien S `0x141228420`,
+//! Reach Sapien S `0x141096AD0`) when the game has a mode (campaign,
+//! multiplayer or firefight); it tests, in order, `game engine symmetric
+//! placement` against the variant's symmetry (not in sandbox), `game engine
+//! flags` against the running engine's bit, and `hide unless megalo
+//! required` by asking the engine.
+//!
+//! - **In a game** the engine's answer decides: a custom game's (megalo)
+//!   variant asks for the labels its script uses, so the Ricochet goals
+//!   exist only in Ricochet; the campaign engine outside the editor never
+//!   asks (2-h4 §1.7). With no game type the shared `main_game_launch`
+//!   (read in H2AMP Sapien, S `0x140550E70`) launches a level outside
+//!   `levels\multi\` (every H2AMP map is under `levels\sway\`) as
+//!   campaign, so none is created.
+//! - **In Sapien** (`game_in_editor()`: true unless Sapien runs as
+//!   `SAPIEN_NO_RENDER`, H2AMP S `0x1401650E0`, `0x1401414A0`) they are
+//!   created. Halo 4 and H2AMP skip the megalo question in the editor
+//!   (`!game_in_editor()` before the engine call); Reach asks the campaign
+//!   engine, whose answer is `game_in_editor()` (S `0x14095E010`). Sapien
+//!   opens a level as the game launches one (`CMainFrame::OnFileOpenScenario`
+//!   → `main_game_launch`, Reach S `0x1404E76B0`, H2AMP S `0x140550E70`):
+//!   campaign with the campaign variant (Reach `game_options_new` S
+//!   `0x1404BFAA0`; H2AMP's starts with no mode, S `0x14052CC30`, and the
+//!   launch picks campaign), switched only for firefight paths and, in
+//!   H2AMP, `levels\multi\`. Halo 4 Sapien's launch was not read. The
+//!   campaign variant reports a symmetric game (vtable +88 Reach S
+//!   `0x14073E900`, +96 H2AMP S `0x14008CBF0`: `return 1`), so Sapien drops
+//!   the `asymmetric` placements, and a placement whose `game engine flags`
+//!   lack `campaign` (the item and shortcut gates pass: the base variant's
+//!   defaults set all five bits, Reach S `0x1408A6850`). No editor test was
+//!   found in the attachments update (H4 tag_test M `0x140E362A0`) nor among
+//!   the 134 callers of H2AMP Sapien's `game_in_editor` (none references a
+//!   sound string), so a created game-mode object keeps its attachments,
+//!   `force always on` ones included; the looping-sound start itself was
+//!   not traced.
+//! - **Halo 3 and ODST**: Sapien's own creation has no multiplayer filter;
+//!   the game filters only in a multiplayer game (Ares
+//!   `object_placement_data_new_from_scenario_object`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -203,12 +251,28 @@ pub struct GameModeFilter {
     pub show_megalo_props: bool,
 }
 
+/// The game Sapien runs while it edits a Reach, Halo 4 or H2AMP level: the
+/// campaign engine with the campaign variant, which reports a symmetric game,
+/// and whose megalo question is answered yes in the editor (Reach S
+/// `0x14095E010`; Halo 4 and H2AMP do not ask it there). Read in Reach and
+/// H2AMP Sapien; Halo 4 Sapien's launch is not read and taken as theirs
+/// `[inferred]`. See the module's "Game-mode objects".
+pub const SAPIEN_GAME: GameModeFilter = GameModeFilter { engine: GameEngine::Campaign, symmetric: true, show_megalo_props: true };
+
+/// The editor path's multiplayer filter: [`SAPIEN_GAME`] for Reach and the
+/// Halo 4 family; none for the older games (Halo 3 and ODST Sapien create
+/// without one).
+fn sapien_game(family: GameFamily) -> Option<GameModeFilter> {
+    matches!(family, GameFamily::Reach | GameFamily::Halo4).then_some(SAPIEN_GAME)
+}
+
 /// Sapien's creation options.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CreationOptions {
     /// Sapien's checkbox; off by default.
     pub not_automatically: bool,
-    /// No game-mode filter in the editor path unless asked.
+    /// A game of this mode instead of Sapien's own ([`SAPIEN_GAME`] for
+    /// Reach on, nothing before).
     pub game_mode: Option<GameModeFilter>,
 }
 
@@ -282,8 +346,8 @@ fn try_create(
     {
         return;
     }
-    if let Some(filter) = &o.game_mode
-        && !allowed_by_game_mode(m.family, p, filter)
+    if let Some(filter) = o.game_mode.or_else(|| sapien_game(m.family))
+        && !allowed_by_game_mode(m.family, p, &filter)
     {
         return;
     }
@@ -478,7 +542,8 @@ fn reach_bsps(family: GameFamily, p: &Placement, active: BspMask, o: &CreationOp
     (attach.0 & active.0 != 0).then_some(BspMask(attach.0 & active.0))
 }
 
-/// A game mode's filter (only when asked; never in the editor path).
+/// A game mode's filter: the mode asked for, or Sapien's own game in the
+/// editor path ([`SAPIEN_GAME`], Reach on).
 ///
 /// - Halo CE vehicles (CE MCC `0x7FF250`): the engine's `allowed` bit; in a
 ///   default vehicle set, its `default` bit too.
@@ -486,9 +551,13 @@ fn reach_bsps(family: GameFamily, p: &Placement, active: BspMask, o: &CreationOp
 ///   engine, or none or all.
 /// - Halo 3 on (H3 G `0x18037867C` steps 2–3; Reach X `0x82BD5B98`; H4 X
 ///   `0x84A5FA08`): symmetry outside Forge; `game engine flags`, when any,
-///   name the engine; Reach and Halo 4 `hide unless megalo required` hidden
-///   unless asked. Definition-level rules (`only visible in editor`, the
-///   definition's own engine flags) need the definitions and are not read.
+///   name the engine. Halo 3 and ODST test the flags only for the engines
+///   they list (Ares: a sandbox game falls to the switch's default), Reach
+///   on test the running engine's bit, sandbox's included (Reach S
+///   `0x141096AD0`, H4 M `0x140E289F0`). Reach and Halo 4 `hide unless
+///   megalo required` hidden unless asked. Definition-level rules (`only
+///   visible in editor`, the definition's own engine flags) need the
+///   definitions and are not read.
 pub fn allowed_by_game_mode(family: GameFamily, p: &Placement, f: &GameModeFilter) -> bool {
     let Some(mp) = &p.multiplayer else { return true };
     if family == GameFamily::Halo1 {
@@ -501,7 +570,8 @@ pub fn allowed_by_game_mode(family: GameFamily, p: &Placement, f: &GameModeFilte
             _ => {}
         }
     }
-    if !mp.engines.is_empty() && f.engine != GameEngine::Forge && !mp.engines.contains(&f.engine) {
+    let sandbox_unfiltered = f.engine == GameEngine::Forge && !matches!(family, GameFamily::Reach | GameFamily::Halo4);
+    if !mp.engines.is_empty() && !sandbox_unfiltered && !mp.engines.contains(&f.engine) {
         return false;
     }
     if mp.hide_unless_megalo_required && !f.show_megalo_props {
@@ -788,9 +858,8 @@ impl LevelObjects {
     /// device state.
     pub fn rest_inputs(&self, index: usize) -> FunctionValues {
         let Some(object) = self.objects.get(index) else { return FunctionValues::new() };
-        let variant = self
-            .definition_of(index)
-            .and_then(|d| Some((d.variant_index(&object.variant)?, d.variant_objects.len())));
+        // The shared rest variant (`object_functions::rest_variant`).
+        let variant = self.definition_of(index).and_then(|d| crate::objects::object_functions::rest_variant(d, &object.variant));
         let device = object.device.map(|d| DeviceRestValues { position: d.position, power: d.power });
         halo3_rest_inputs(index as u32, variant, device)
     }
@@ -804,22 +873,17 @@ impl LevelObjects {
     /// object whose definition has no function block reads only the
     /// constants. The value and whether it is on.
     pub fn function_at_rest(&self, index: usize, name: &str, time: f32) -> (f32, bool) {
+        use crate::objects::object_functions::{DEEPEST_REST_PARENT, RestStep, rest_step};
         let mut index = index;
-        // A child of a child asks on up; the chain is capped as the
+        // A child of a child asks on up (the shared step,
+        // `object_functions::rest_step`); the chain is capped as the
         // children are.
-        for _ in 0..8 {
+        for _ in 0..DEEPEST_REST_PARENT {
             let functions = self.definition_of(index).and_then(|d| d.functions.as_deref());
-            if let Some(functions) = functions
-                && functions.answers(name)
-            {
-                return functions.at_rest(name, &self.rest_inputs(index), time, index as u32);
-            }
-            if name.is_empty() || name == "one" {
-                return (1.0, true);
-            }
-            match self.variant_children.iter().find(|c| c.object as usize == index) {
-                Some(child) if name != "zero" => index = child.parent as usize,
-                _ => return (0.0, false),
+            let parent = self.variant_children.iter().find(|c| c.object as usize == index).map(|c| c.parent as usize);
+            match rest_step(functions, name, || self.rest_inputs(index), time, index as u32, parent.is_some()) {
+                RestStep::Value(value, on) => return (value, on),
+                RestStep::AskParent => index = parent.unwrap_or(index),
             }
         }
         (0.0, false)
@@ -1665,6 +1729,77 @@ mod tests {
         fn bsp_containing(&self, active: BspMask, p: RealPoint3d) -> Option<u8> {
             (p.x >= 0.0 && active.contains(self.0)).then_some(self.0)
         }
+    }
+
+    /// A scenario of `family` holding only `placements`.
+    fn model(family: GameFamily, placements: Vec<Placement>) -> ScenarioModel {
+        ScenarioModel {
+            game: blam_tags::game::GameId::HaloReach,
+            family,
+            path: String::new(),
+            bsps: Vec::new(),
+            zone_sets: Vec::new(),
+            zone_set_pvs: Vec::new(),
+            skies: Vec::new(),
+            placements,
+            object_names: Vec::new(),
+            device_groups: Vec::new(),
+            decals: Vec::new(),
+            decorators: Vec::new(),
+            light_volumes: Vec::new(),
+            cubemaps: Vec::new(),
+            cluster_data: Vec::new(),
+            atmosphere_palette: Vec::new(),
+            camera_fx_palette: Vec::new(),
+            weather_palette: Vec::new(),
+            cutscene_flags: Vec::new(),
+            structure_seams: None,
+            lightmap: None,
+            global_lighting: None,
+            editor_folders: Vec::new(),
+            merges: Default::default(),
+            structure_meta: None,
+        }
+    }
+
+    fn multiplayer(symmetry: Symmetry, engines: Vec<GameEngine>, megalo_prop: bool) -> Option<crate::scenario::scenario::MultiplayerData> {
+        Some(crate::scenario::scenario::MultiplayerData { symmetry, engines, hide_unless_megalo_required: megalo_prop, ..Default::default() })
+    }
+
+    /// The editor path runs Sapien's campaign game from Reach on: megalo
+    /// props kept, `asymmetric` and non-campaign engine placements dropped.
+    /// Halo 3 creates all three (Sapien has no filter there).
+    #[test]
+    fn the_editor_path_filters_with_sapiens_campaign_game_from_reach_on() {
+        let mut prop = placement(ObjectType::Crate);
+        prop.flags.startup = true;
+        let mut asymmetric = prop.clone();
+        let mut survival = prop.clone();
+        prop.multiplayer = multiplayer(Symmetry::Ignore, Vec::new(), true);
+        asymmetric.multiplayer = multiplayer(Symmetry::Asymmetric, Vec::new(), false);
+        survival.multiplayer = multiplayer(Symmetry::Ignore, vec![GameEngine::Firefight], false);
+        let mut m = model(GameFamily::Reach, vec![prop, asymmetric, survival]);
+        let made = |m: &ScenarioModel| objects_create_from_scenario(m, BspMask::single(0), &CreationOptions::default(), &InBsp(0)).iter().map(|c| c.placement).collect::<Vec<_>>();
+        assert_eq!(made(&m), [0]);
+        m.family = GameFamily::Halo4;
+        assert_eq!(made(&m), [0]);
+        m.family = GameFamily::Halo3;
+        assert_eq!(made(&m), [0, 1, 2]);
+    }
+
+    /// A sandbox game ignores symmetry everywhere; it skips `game engine
+    /// flags` in Halo 3 (not one of its listed engines) but tests the
+    /// sandbox bit from Reach on.
+    #[test]
+    fn a_sandbox_game_tests_engine_flags_from_reach_on() {
+        let forge = GameModeFilter { engine: GameEngine::Forge, symmetric: false, show_megalo_props: false };
+        let mut p = placement(ObjectType::Scenery);
+        p.multiplayer = multiplayer(Symmetry::Symmetric, vec![GameEngine::Firefight], false);
+        assert!(allowed_by_game_mode(GameFamily::Halo3, &p, &forge));
+        assert!(!allowed_by_game_mode(GameFamily::Reach, &p, &forge));
+        assert!(!allowed_by_game_mode(GameFamily::Halo4, &p, &forge));
+        p.multiplayer = multiplayer(Symmetry::Symmetric, vec![GameEngine::Forge], false);
+        assert!(allowed_by_game_mode(GameFamily::Halo4, &p, &forge));
     }
 
     /// Halo CE scenery whose position is in no leaf belongs to the BSP its

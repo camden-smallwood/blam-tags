@@ -154,7 +154,7 @@ pub struct AiArea {
     pub name: String,
     /// Vehicle: `area flags` "vehicle area"; Aerial: `flags` "airborne" or
     /// a `preset` of airborne, dogfight, dropship or orbital; else Ground.
-    /// [U] Sapien's own classification.
+    /// \[U\] Sapien's own classification.
     pub kind: AreaKind,
     /// `area flags` "vehicle area".
     pub vehicle: bool,
@@ -222,7 +222,7 @@ pub enum HintShape {
     /// An outline extruded up by `height` and down by `sink`: Reach / Halo 4
     /// cookie cutters (`z height`, `z sink`), Halo 4 navmesh areas; ODST
     /// sector cookie cutters (`sector points`, `z sink`), whose height is
-    /// [U] (`None`).
+    /// \[U\] (`None`).
     Prism { points: Vec<AiPoint>, height: Option<f32>, sink: f32 },
     Sphere { center: RealPoint3d, radius: f32 },
     Pill { center: RealPoint3d, radius: f32, facing: RealVector3d, height: f32 },

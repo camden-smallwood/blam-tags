@@ -400,7 +400,7 @@ pub fn reach_water_stages_with(targets: &LayerTargets, fog: bool) -> Vec<LayerSt
     reach_water_stages_copying(targets, fog, None)
 }
 
-/// [`reach_water_stages_with`], with the depth copied into `depth_copy`
+/// `reach_water_stages_with`, with the depth copied into `depth_copy`
 /// before the parts where given (`render_water`: the depth surface copied,
 /// then the parts drawn at z mode 0, writing the depth the fog after them
 /// reads), the parts then writing the depth instead of reading it only.
@@ -498,7 +498,7 @@ pub fn reach_underwater_fog(
 
 /// The exposure a Reach water draw reads at the view's `stops`: Reach's
 /// `restore_render_target_globals_with_exposure` values
-/// ([`stops_exposure`], `2^S / 8` in `.r`: the lit target holds light three
+/// ([`stops_exposure`](blam_sim::render::render_exposure::stops_exposure), `2^S / 8` in `.r`: the lit target holds light three
 /// stops down), the same every Reach level material takes
 /// (`ReachMaterial::set_exposure_stops`). The water layer's materials sit on
 /// Halo 3's layer path, whose `halo3_global` answers Halo 3's
@@ -734,7 +734,7 @@ fn waveshape_option(p: &BackendTags, method: &TagReference) -> i64 {
     first.unwrap_or(0)
 }
 
-/// [`reach_water_layer`], and with `fog` ([`reach_underwater_fog`]) and any
+/// `reach_water_layer`, and with `fog` ([`reach_underwater_fog`]) and any
 /// water volume, the underwater fog quad and its stage.
 pub fn reach_water_layer_with(
     level: &Level,

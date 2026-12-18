@@ -593,7 +593,7 @@ pub fn water_stages(targets: &LayerTargets) -> Vec<LayerStage> {
     water_stages_with(targets, false)
 }
 
-/// [`water_stages`], with the underwater fog between the copy and the
+/// `water_stages`, with the underwater fog between the copy and the
 /// water when `fog` (`render_water`: copy, `render_underwater_fog`,
 /// `render_tessellation`, which draws nothing, then `render_shading`).
 pub fn water_stages_with(targets: &LayerTargets, fog: bool) -> Vec<LayerStage> {

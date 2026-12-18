@@ -243,6 +243,14 @@ pub struct Halo2DecalMesh {
     pub surfaces: usize,
 }
 
+/// A point's texture coordinate on a decal: `d` from the decal's centre,
+/// `u` its first axis, `w` = normal × `u`, `half` its half-size. The
+/// image's top (texture v = 0) lies toward `+w` (module docs: the clip's
+/// negated second coordinate, `0x571E70`).
+fn decal_texcoord(d: [f32; 3], u: [f32; 3], w: [f32; 3], half: (f32, f32)) -> [f32; 2] {
+    [0.5 + dot(d, u) / (2.0 * half.0), 0.5 - dot(d, w) / (2.0 * half.1)]
+}
+
 fn xyz(p: RealPoint3d) -> [f32; 3] {
     [p.x, p.y, p.z]
 }
@@ -491,7 +499,11 @@ fn decal_chain_on(
             for p in poly {
                 let q = [p[0] + normal[0] * push, p[1] + normal[1] * push, p[2] + normal[2] * push];
                 let d = sub(q, center);
-                let texcoord = [0.5 + dot(d, u) / (2.0 * half.0), 0.5 + dot(d, w) / (2.0 * half.1)];
+                // The second coordinate runs against `w` (normal × u): the
+                // clip negates it (`0x571E70`: `s = (m132·x − m128·y)·k`,
+                // `t = −(m124·x − m120·y)·k`), so a sign reads upright —
+                // without it every decal was mirrored top to bottom.
+                let texcoord = decal_texcoord(d, u, w, half);
                 let position = match &on.transform {
                     Some(m) => to_world(m, q),
                     None => q,
@@ -750,6 +762,17 @@ mod tests {
         let e = decal_direction(127, 0);
         // Yaw 127 × π/127 = π: −x.
         assert!((e[0] + 1.0).abs() < 1e-5 && e[2] == 0.0);
+    }
+
+    #[test]
+    fn a_decal_reads_upright_and_left_to_right() {
+        // On a wall facing +y, u = +x (right) and w = normal × u = +z (up):
+        // the image's top row (v = 0) is at the top, its left column (u = 0)
+        // at the left.
+        let (u, w) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        assert_eq!(decal_texcoord([0.0, 0.0, 1.0], u, w, (1.0, 1.0)), [0.5, 0.0], "top edge → v 0");
+        assert_eq!(decal_texcoord([0.0, 0.0, -1.0], u, w, (1.0, 1.0)), [0.5, 1.0], "bottom edge → v 1");
+        assert_eq!(decal_texcoord([-1.0, 0.0, 0.0], u, w, (1.0, 1.0)), [0.0, 0.5], "left edge → u 0");
     }
 
     #[test]

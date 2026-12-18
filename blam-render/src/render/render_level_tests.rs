@@ -656,6 +656,359 @@ mod sky_transparents {
     }
 }
 
+/// Halo 4's and H2AMP's sky transparents: `render_transparents` (X
+/// `0x82B15340`, M `0x1408B8DB0`, A `0x1408B5BF0`) draws the sky's blended
+/// parts first, in their own sort (`submit_and_render_sky(2, …)`), before
+/// the misc transparents, the effects and the sorted list. Before, the sky
+/// sat in the shared sort at its origin, often behind the eye, so its
+/// clouds drew last, over the waterfalls along the skyline: ca_forge_ravine's
+/// (`ca_ravine_waterfall_thick` / `_thin`, additive structure, under the
+/// alpha-blended `ca_ravine_skybox_clouds1..3`) and ca_sanctuary's (the
+/// sky's alpha-blended cards and backplates). From each camera, looking up
+/// at a waterfall's top against the sky, the sky's stage draws the sky's
+/// blended parts and only them, and the sorted stage none of them but the
+/// level's transparents. The control: in one shared sort a sky part's key
+/// (its sort point, else the sky's origin) is printed beside the level's.
+#[cfg(test)]
+mod halo4_sky_transparents {
+    use super::*;
+    use crate::main::main_game::LevelRequest;
+    use crate::main::main_game::load_level;
+    use crate::render::render::plan_frame;
+    use crate::render::render_sort::SortKey;
+    use crate::render::render_stages::TargetFormats;
+    use crate::render::views::render_player_view_halo4::REACH_SKY_TRANSPARENTS_STAGE;
+    use crate::render_methods::render_method_submit::SortLayer;
+    use blam_tags::math::matrix_math::transform_point;
+
+    const SIZE: [u32; 2] = [1476, 946];
+
+    /// `scenario` of `game` from each `(position, yaw, pitch)`: the sky's
+    /// sort first, holding the sky's blended parts only; the sorted list
+    /// holding none of them and the level's own transparents.
+    fn sky_sorts_first(game: GameId, scenario: &str, cameras: &[([f32; 3], f32, f32)]) {
+        let tags = super::kit_tags(game);
+        let file = tags.join(format!("{}.scenario", scenario.replace('\\', "/")));
+        if !file.exists() {
+            super::skip_missing_kit_file(game.as_str(), &file);
+            return;
+        }
+        let request = LevelRequest {
+            host: crate::host::test_host(),
+            tags_root: tags,
+            kit_root: None,
+            game,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            scenario: scenario.to_owned(),
+            document: None,
+            selection: None,
+        };
+        let loaded = load_level(request).expect("the level loads");
+        let scene = &loaded.scene.scene;
+        let is_sky = |i: u32| scene.instances[i as usize].tags.intersects(DrawableTags::SKY);
+        for &(position, yaw, pitch) in cameras {
+            let mut camera = loaded.start_camera();
+            camera.position = engine_point(position);
+            (camera.yaw, camera.pitch) = (yaw, pitch);
+            let mut walk = CameraClusterState::default();
+            let visible = visible_level(&loaded.level, &loaded.scene, &camera, SIZE, false, &mut walk);
+            advance_level(&loaded.scene, &camera, SIZE, LevelMoment::still(0.0));
+            let frame = loaded.scene.frame(DebugColour::Game);
+            let view = camera.view(SIZE);
+            let plan = plan_frame(&frame, scene, &visible.visible, &view, &TargetFormats::scene(&frame));
+            let at = |name: &str| frame.stages.iter().position(|s| s.name == name).unwrap_or_else(|| panic!("{name}"));
+            let (sky_stage, sorted_stage) = (at(REACH_SKY_TRANSPARENTS_STAGE), at("transparents"));
+            assert!(sky_stage < sorted_stage, "the sky's sort draws first");
+            let sky = &plan.stages[sky_stage].batches;
+            let sorted = &plan.stages[sorted_stage].batches;
+            let level: Vec<_> = sorted.iter().filter(|b| scene.instances[b.instance as usize].tags.intersects(DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE))).collect();
+            // The control: the shared sort's keys (larger draws later).
+            let key = |b: &crate::render::render::PlannedBatch| {
+                let instance = &scene.instances[b.instance as usize];
+                let part = &scene.meshes[b.mesh.0 as usize].desc.parts[b.part as usize];
+                let point = part.sort.map_or([instance.transform[9], instance.transform[10], instance.transform[11]], |s| transform_point(&instance.transform, s.position));
+                SortKey::new(&view, SortLayer::NORMAL, point, 0.0).z_sort
+            };
+            let sky_nearest = sky.iter().map(&key).fold(f32::MIN, f32::max);
+            let level_nearest = level.iter().copied().map(&key).fold(f32::MIN, f32::max);
+            println!(
+                "{scenario} {position:?} (cluster {:?}): sky sort {} batches, sorted transparents {} ({} of the sky, {} structure or instance); shared-sort nearest keys: sky {sky_nearest}, level {level_nearest}",
+                visible.start,
+                sky.len(),
+                sorted.len(),
+                sorted.iter().filter(|b| is_sky(b.instance)).count(),
+                level.len()
+            );
+            assert!(!sky.is_empty() && sky.iter().all(|b| is_sky(b.instance)), "the sky's stage draws the sky's blended parts, and only them");
+            assert!(sorted.iter().all(|b| !is_sky(b.instance)), "no sky part is left in the sorted transparents");
+            assert!(!level.is_empty(), "control: the level's own transparents draw in the sorted list");
+        }
+    }
+
+    /// Halo 4: ca_forge_ravine's falls (x 22–34, y −3..6, z −3..16) from
+    /// the designers' `terrainDistant2`, `FRcourtyard` and `tower` camera
+    /// points, each aimed at the falls' top (28.5, 2, 16).
+    #[test]
+    fn ravine_sky_transparents_draw_before_the_falls() {
+        sky_sorts_first(
+            GameId::Halo4,
+            "levels\\multi\\ca_forge_ravine\\ca_forge_ravine",
+            &[([29.749, 46.938, 2.858], -1.5986, 0.40), ([29.026, 40.270, 2.645], -1.5845, 0.45), ([21.925, 13.811, 5.299], -1.0628, 0.6696)],
+        );
+    }
+
+    /// H2AMP: ca_sanctuary's falls from the wet-rocks camera of
+    /// `sanctuary_wet_rocks_do_not_flicker_on_their_second_uv` (cluster 9
+    /// of bsp01), toward the main falls (22.7, 17.8) and the scenery falls
+    /// (18.0, 0.4), looking up at the sky's cards.
+    #[test]
+    fn sanctuary_sky_transparents_draw_before_the_falls() {
+        sky_sorts_first(GameId::Halo2Amp, "levels\\sway\\ca_sanctuary\\ca_sanctuary", &[([2.39, -6.18, 8.29], 0.8681, 0.35), ([2.39, -6.18, 8.29], 0.40, 0.35)]);
+    }
+}
+
+/// Halo 4's and H2AMP's instance imposters follow the portal walk: the game
+/// reaches a stand-in only through a visible cluster's instance-group query
+/// (`collect_structure_elements_from_regions` X `0x8385C2D8` calls
+/// `AddInstanceGroupsToVisibilityViaFrusta` X `0x82AA1450` / M
+/// `0x14077D4F0` / A `0x140774680` per visible cluster, the only caller of
+/// the imposter-group add X `0x8385CB40` / M `0x14077EC90` / A
+/// `0x140775E20`). Before, every imposter past its distance in the frustum
+/// drew, from wherever the camera stood, so a camera above the level (lost:
+/// the walk runs from the first BSP's cluster 0) or behind a wall showed
+/// stand-ins of instances the walk culled, hanging where no structure drew.
+/// From each camera the frame's imposter stage now holds only imposters
+/// whose instance's cluster the walk reached, exactly the old rule's less
+/// those; the control: over the cameras the old rule drew some the walk
+/// does not reach. Each camera prints its `BABOON_LEVEL_CAMERA`.
+#[cfg(test)]
+mod halo4_imposter_walk {
+    use super::*;
+    use crate::main::main_game::LevelRequest;
+    use crate::main::main_game::LoadedLevel;
+    use crate::main::main_game::load_level;
+    use crate::render::render_objects_halo4::imposters::OBJECT_IMPOSTER_STAGE;
+    use crate::structures::structure_instance_imposters_reach::imposter_reached;
+
+    /// The level shot's default size.
+    const SIZE: [u32; 2] = [1280, 720];
+
+    /// ca_gore_valley's cameras (BSP 0 of 36 clusters, the vista's 6):
+    /// above the level, outside every leaf; the designers'
+    /// `cp_fullmap_01`..`04` overviews; and inside the refinery, pump
+    /// station, vehicle bay and outpost (`cp_*_int_*`), whose walls hide the
+    /// valley.
+    const GORE_VALLEY: [(&str, [f32; 3], f32, f32); 9] = [
+        ("above", [-10.0, 15.0, 150.0], 0.0, -1.2),
+        ("cp_fullmap_01", [-73.949844, 25.178114, 43.90114], -0.055829275, -0.56198555),
+        ("cp_fullmap_02", [-48.098866, 87.29744, 47.336647], -0.9836611, -0.31913516),
+        ("cp_fullmap_03", [-45.213013, -71.23934, 40.771], 1.1674116, -0.17612877),
+        ("cp_fullmap_04", [-48.819782, 20.197824, 56.981556], -0.018374024, -0.98709077),
+        ("cp_refinery_int_03", [13.574669, 69.23508, -3.4242735], -2.6664445, -0.015106185),
+        ("cp_pumpstation_int_01", [-14.863946, 32.1221, -3.076619], 2.4887445, -0.016641041),
+        ("cp_vehicle_int_01", [-21.625395, 1.3443351, -2.673073], -0.60659575, -0.046023272),
+        ("cp_outpost_int_01", [9.037449, -26.645346, -3.5106487], -0.9487421, 0.050787184),
+    ];
+
+    /// `scenario` of `game` from the kit, `None` (skipped) without it.
+    fn load(game: GameId, scenario: &str) -> Option<Arc<LoadedLevel>> {
+        let tags = super::kit_tags(game);
+        let file = tags.join(format!("{}.scenario", scenario.replace('\\', "/")));
+        if !file.exists() {
+            super::skip_missing_kit_file(game.as_str(), &file);
+            return None;
+        }
+        let request = LevelRequest {
+            host: crate::host::test_host(),
+            tags_root: tags,
+            kit_root: None,
+            game,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            scenario: scenario.to_owned(),
+            document: None,
+            selection: None,
+        };
+        Some(load_level(request).expect("the level loads"))
+    }
+
+    /// Each named `(position, yaw, pitch)`, then the start camera turned
+    /// four ways.
+    fn cameras(loaded: &LoadedLevel, named: &[(&str, [f32; 3], f32, f32)]) -> Vec<(String, [f32; 3], f32, f32)> {
+        let start = loaded.start_camera();
+        let start_at = [start.position.x, start.position.y, start.position.z];
+        let turned = [("start", start.yaw), ("start, right", start.yaw - std::f32::consts::FRAC_PI_2), ("start, back", start.yaw + std::f32::consts::PI), ("start, left", start.yaw + std::f32::consts::FRAC_PI_2)];
+        let mut all: Vec<(String, [f32; 3], f32, f32)> = named.iter().map(|&(name, at, yaw, pitch)| (name.to_owned(), at, yaw, pitch)).collect();
+        all.extend(turned.into_iter().map(|(name, yaw)| (name.to_owned(), start_at, yaw, start.pitch)));
+        all
+    }
+
+    /// The scene instances `stage` of the frame draws.
+    fn stage_instances(frame: &crate::render::render_stages::FrameDesc, stage: &str) -> Vec<u32> {
+        frame
+            .stages
+            .iter()
+            .filter(|s| s.name == stage)
+            .flat_map(|s| s.view.as_ref().and_then(|v| v.visible.as_ref()).map(|v| v.instances.iter().map(|&(i, _)| i).collect::<Vec<_>>()).unwrap_or_default())
+            .collect()
+    }
+
+    /// `scenario` of `game` from each named `(position, yaw, pitch)`, then
+    /// from the start camera turned four ways: per camera, how many
+    /// imposters the old rule (every cluster) drew whose instance's cluster
+    /// the walk did not reach. `None` without the kit.
+    fn imposters_follow_the_walk(game: GameId, scenario: &str, named: &[(&str, [f32; 3], f32, f32)]) -> Option<Vec<(String, usize)>> {
+        let loaded = load(game, scenario)?;
+        let halo4 = loaded.scene.halo4.as_ref().expect("a Halo 4 family level has its game part");
+        let imposters = halo4.imposters.clone().expect("the level has instance imposters");
+        let entries = &imposters.selection.entries;
+        let linked = entries.iter().filter(|e| e.cluster.is_some()).count();
+        println!("{scenario}: {} imposters, {linked} linked to their instances' clusters", entries.len());
+        assert!(linked * 2 >= entries.len(), "most imposters take their instance's cluster ({linked} of {})", entries.len());
+        let cluster_of = |scene: u32| entries.iter().find(|e| e.scene == scene).expect("a framed imposter is placed").cluster;
+        let mut out = Vec::new();
+        for (name, position, yaw, pitch) in cameras(&loaded, named) {
+            let mut camera = loaded.start_camera();
+            camera.position = engine_point(position);
+            (camera.yaw, camera.pitch) = (yaw, pitch);
+            let mut walk = CameraClusterState::default();
+            let visible = visible_level(&loaded.level, &loaded.scene, &camera, SIZE, false, &mut walk);
+            let reached: Vec<(u8, u16)> = visible.clusters.iter().map(|c| (c.bsp, c.cluster)).collect();
+            let framed = stage_instances(&halo4.frame_now(), "instance imposters");
+            // The control: the old rule, every cluster.
+            let old = imposters.selection.drawn_in(&camera.view(SIZE), None);
+            let unreached = old.iter().filter(|&&(s, _, _)| !imposter_reached(Some(&reached), cluster_of(s))).count();
+            println!(
+                "  {name}: BABOON_LEVEL_CAMERA={},{},{},{yaw},{pitch} (start {:?}, {} clusters reached): old rule {} imposters, {unreached} from unreached clusters; framed {}",
+                position[0],
+                position[1],
+                position[2],
+                visible.start,
+                reached.len(),
+                old.len(),
+                framed.len()
+            );
+            for &s in &framed {
+                assert!(imposter_reached(Some(&reached), cluster_of(s)), "{name}: imposter {s} framed from unreached cluster {:?}", cluster_of(s));
+                assert!(old.iter().any(|d| d.0 == s), "{name}: the walk only takes imposters away");
+            }
+            assert_eq!(framed.len(), old.len() - unreached, "{name}: every reached imposter the old rule drew is framed");
+            out.push((name, unreached));
+        }
+        Some(out)
+    }
+
+    /// Halo 4: ca_gore_valley ([`GORE_VALLEY`]).
+    #[test]
+    fn gore_valley_imposters_follow_the_walk() {
+        let Some(unreached) = imposters_follow_the_walk(GameId::Halo4, "levels\\multi\\ca_gore_valley\\ca_gore_valley", &GORE_VALLEY) else { return };
+        let best = unreached.iter().max_by_key(|(_, n)| *n).expect("cameras");
+        println!("most stand-ins the walk does not reach: {} ({})", best.0, best.1);
+        assert!(best.1 > 0, "control: from some camera the old rule drew stand-ins the walk does not reach");
+    }
+
+    /// H2AMP: ca_coagulation (BSP 0 of 21 clusters): above the level,
+    /// outside every leaf, and from the start camera.
+    #[test]
+    fn coagulation_imposters_follow_the_walk() {
+        let cameras = [("above", [-20.0, -17.0, 150.0], 0.0, -1.2)];
+        let Some(unreached) = imposters_follow_the_walk(GameId::Halo2Amp, "levels\\sway\\ca_coagulation\\ca_coagulation", &cameras) else { return };
+        let best = unreached.iter().max_by_key(|(_, n)| *n).expect("cameras");
+        println!("most stand-ins the walk does not reach: {} ({})", best.0, best.1);
+        assert!(best.1 > 0, "control: from some camera the old rule drew stand-ins the walk does not reach");
+    }
+
+    /// Halo 4's and H2AMP's object imposters follow the walk as their
+    /// objects do: the game reaches an object, model or imposter, only
+    /// through a visible cluster's object partition
+    /// (`collect_objects_and_lights_from_regions` X `0x82B139C8` / M
+    /// `0x140780080` / A `0x140777210`, per region cluster; the imposter
+    /// pass draws the visible objects whose `compute_lod_and_alpha` byte is
+    /// not 0, `s_render_type_imposter::render_object` X `0x82AA57C0`).
+    /// Before, every object imposter past its distance in the frustum drew
+    /// from wherever the camera stood. From each camera the frame's object
+    /// imposter stage now holds exactly the old rule's less those whose
+    /// object no reached cluster lists; the control: over the cameras the
+    /// old rule drew some the walk does not reach. Per camera, how many;
+    /// each prints its `BABOON_LEVEL_CAMERA`, and how many the walk reached
+    /// only through a cluster other than the object's own (the partition's
+    /// part.
+    fn object_imposters_follow_the_walk(loaded: &LoadedLevel, scenario: &str, named: &[(&str, [f32; 3], f32, f32)]) -> Vec<(String, usize, usize)> {
+        let halo4 = loaded.scene.halo4.as_ref().expect("a Halo 4 family level has its game part");
+        let imposters = halo4.object_imposters.as_ref().expect("the level has object imposters");
+        let entries = &imposters.entries;
+        let own = entries.iter().filter(|e| e.cluster.is_some()).count();
+        println!("{scenario}: {} object imposters, {own} with their object's cluster", entries.len());
+        let index_of = |scene: u32| entries.iter().position(|e| e.scene == scene).expect("a framed object imposter is placed");
+        let mut out = Vec::new();
+        for (name, position, yaw, pitch) in cameras(loaded, named) {
+            let mut camera = loaded.start_camera();
+            camera.position = engine_point(position);
+            (camera.yaw, camera.pitch) = (yaw, pitch);
+            let mut walk = CameraClusterState::default();
+            let visible = visible_level(&loaded.level, &loaded.scene, &camera, SIZE, false, &mut walk);
+            let listed = imposters.listed.get().expect("the walk links the object partition");
+            assert_eq!(listed.len(), entries.len());
+            let reached: Vec<(u8, u16)> = visible.clusters.iter().map(|c| (c.bsp, c.cluster)).collect();
+            let framed = stage_instances(&halo4.frame_now(), OBJECT_IMPOSTER_STAGE);
+            // The control: the old rule, every cluster.
+            let old = imposters.visible(&camera.view(SIZE));
+            let unreached = old.iter().filter(|&&(s, _)| !imposters.reached(index_of(s), Some(&reached))).count();
+            let through_partition = old.iter().filter(|&&(s, _)| imposters.reached(index_of(s), Some(&reached)) && !imposter_reached(Some(&reached), entries[index_of(s)].cluster)).count();
+            println!(
+                "  {name}: BABOON_LEVEL_CAMERA={},{},{},{yaw},{pitch} (start {:?}, {} clusters reached): old rule {} object imposters, {unreached} of unreached objects, {through_partition} reached only through the partition; framed {}",
+                position[0],
+                position[1],
+                position[2],
+                visible.start,
+                reached.len(),
+                old.len(),
+                framed.len()
+            );
+            for &s in &framed {
+                let k = index_of(s);
+                assert!(listed[k].iter().any(|c| reached.contains(c)) || (listed[k].is_empty() && !reached.is_empty()), "{name}: object imposter {s} framed though the walk reached none of {:?}", listed[k]);
+                assert!(old.iter().any(|d| d.0 == s), "{name}: the walk only takes object imposters away");
+            }
+            assert_eq!(framed.len(), old.len() - unreached, "{name}: every reached object imposter the old rule drew is framed");
+            out.push((name, unreached, framed.len()));
+        }
+        out
+    }
+
+    /// Halo 4: ca_gore_valley ([`GORE_VALLEY`]).
+    #[test]
+    fn gore_valley_object_imposters_follow_the_walk() {
+        let scenario = "levels\\multi\\ca_gore_valley\\ca_gore_valley";
+        let Some(loaded) = load(GameId::Halo4, scenario) else { return };
+        let unreached = object_imposters_follow_the_walk(&loaded, scenario, &GORE_VALLEY);
+        let best = unreached.iter().max_by_key(|(_, n, _)| *n).expect("cameras");
+        println!("most object imposters the walk does not reach: {} ({})", best.0, best.1);
+        assert!(best.1 > 0, "control: from some camera the old rule drew object imposters the walk does not reach");
+    }
+
+    /// H2AMP: ca_sanctuary, whose plasma grenades carry imposters: the
+    /// grenades' camera (`games::halo4::imposters` in Baboon) and a camera
+    /// 150 wu above the start looking down.
+    ///
+    /// Every grenade lies in a cluster the walk reaches from its camera, so
+    /// here the walk must take none away: the grenades' imposters all stay
+    /// framed. The control (a camera where the walk does take object
+    /// imposters away) is gore valley's ([`gore_valley_object_imposters_follow_the_walk`]);
+    /// ca_sanctuary has no such camera among these.
+    #[test]
+    fn sanctuary_object_imposters_follow_the_walk() {
+        let scenario = "levels\\sway\\ca_sanctuary\\ca_sanctuary";
+        let Some(loaded) = load(GameId::Halo2Amp, scenario) else { return };
+        let start = loaded.start_camera();
+        let above = [start.position.x, start.position.y, start.position.z + 150.0];
+        let cameras = [("grenades", [-1.96, -7.40, 4.75], 0.4, -0.05), ("above", above, 0.0, -1.2)];
+        let unreached = object_imposters_follow_the_walk(&loaded, scenario, &cameras);
+        let grenades = unreached.iter().find(|(name, _, _)| *name == "grenades").expect("the grenades' camera");
+        assert!(grenades.2 > 0, "the grenades' camera frames their object imposters");
+        assert_eq!(grenades.1, 0, "the walk reaches every grenade from the grenades' camera");
+    }
+}
+
 /// TEMPORARY: what draws at a pixel of docks (the dark grating).
 #[cfg(test)]
 mod zz_docks_probe {
@@ -975,6 +1328,100 @@ mod halo2_object_location {
             assert_eq!(drawn(&camera(yaw, -0.25)), (true, true), "yaw {yaw}");
         }
         assert_eq!(drawn(&camera(3.05 - std::f32::consts::PI, 0.3)), (false, false), "control: turned away");
+    }
+}
+
+/// 01b_spacestation's floor fire by the user's camera (75.76, −37.76, 3.71,
+/// looking at about 74.9, −39.8, 3.3): it vanished whole once the floor it
+/// burns on left the bottom of the screen, its flames still in view. Its
+/// instance was culled by the bounds of the quads it showed when the layer
+/// was built, which for a particle out of the load camera's sight is a point
+/// at the set's origin. Halo 2 culls a particle location by the sphere its
+/// live particles span (`c_particle_location::frame_advance`, tag_test
+/// `0x68F470`; `particle_system::submit`, tool `0x815E80`, against the
+/// cluster's volumes, `sub_899640`). Pitched up until the burning floor is
+/// off the bottom of the screen, the fire is drawn and its location sphere
+/// reaches into the view while the layer's bounds do not; the controls,
+/// pitched on past the flames and turned away, are not drawn. With
+/// `BLAM_TEST_H2EK`.
+#[cfg(test)]
+mod halo2_particle_location {
+    use super::*;
+    use crate::main::main_game::LevelRequest;
+    use crate::main::main_game::load_level;
+    use blam_tags::math::real_math::SphereTest;
+    use blam_tags::math::real_math::sphere_test;
+
+    #[test]
+    fn spacestation_floor_fire_draws_while_its_flames_are_on_screen() {
+        let tags = super::kit_tags(GameId::Halo2);
+        let file = tags.join("scenarios/solo/01b_spacestation/01b_spacestation.scenario");
+        if !file.exists() {
+            blam_tags::test_kits::skip_missing("BLAM_TEST_H2EK", &file);
+            return;
+        }
+        let request = LevelRequest { host: crate::host::test_host(),
+            tags_root: tags,
+            kit_root: None,
+            game: GameId::Halo2,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            scenario: "scenarios\\solo\\01b_spacestation\\01b_spacestation".to_owned(),
+            document: None,
+            selection: None,
+        };
+        let loaded = load_level(request).expect("01b loads");
+        let scene = &loaded.scene.scene;
+        let halo2 = loaded.scene.halo2.as_ref().expect("a Halo 2 level");
+        let near = |c: [f32; 3]| ((c[0] - 74.9).powi(2) + (c[1] + 39.8).powi(2)).sqrt() < 2.5 && (c[2] - 3.3).abs() < 3.0;
+        let mut fires: Vec<(u32, blam_tags::math::real_math::BoundingSphere)> = halo2
+            .effect_systems
+            .keys()
+            .filter_map(|&instance| halo2.effect_sphere(instance).map(|sphere| (instance, sphere)))
+            .filter(|(_, sphere)| near(sphere.center))
+            .collect();
+        fires.sort_by_key(|&(instance, _)| instance);
+        for (instance, sphere) in &fires {
+            println!("fire instance {instance}: location sphere {sphere:?}, layer bounds {:?}, cluster {:?}", instance_sphere(scene, *instance), scene.instances[*instance as usize].cluster);
+        }
+        assert!(!fires.is_empty(), "the fire's systems near the user's view");
+        let size = [1280, 720];
+        let camera = |yaw: f32, pitch: f32| FlyingCamera { position: engine_point([75.76, -37.76, 3.71]), yaw, pitch, fov_y: FLYING_CAMERA_FOV_Y, speed: 1.0 };
+        // Toward the fire, pitched up until the floor it burns on (its
+        // origin) is below the screen.
+        let yaw = (-39.8f32 + 37.76).atan2(74.9 - 75.76);
+        let drawn = |camera: &FlyingCamera| {
+            let mut state = CameraClusterState::default();
+            let visible = visible_level(&loaded.level, &loaded.scene, camera, size, false, &mut state);
+            let frustum = camera.view(size).frustum();
+            fires
+                .iter()
+                .map(|&(instance, sphere)| {
+                    let layer = instance_sphere(scene, instance).expect("its layer bounds");
+                    (
+                        visible.visible.instances.iter().any(|&(i, _)| i == instance),
+                        sphere_test(&frustum, &sphere) != SphereTest::Outside,
+                        sphere_test(&frustum, &layer) != SphereTest::Outside,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for pitch in [-0.18f32, 0.1, 0.2, 0.5, 0.9] {
+            let seen = drawn(&camera(yaw, pitch));
+            println!("pitch {pitch}: (drawn, location sphere in view, layer bounds in view) {seen:?}");
+        }
+        // The user's view, its floor still on screen: every system drawn.
+        assert!(drawn(&camera(yaw, -0.18)).iter().all(|&(drawn, _, _)| drawn), "the user's view");
+        // Pitched up, the floor off the bottom: the systems whose sphere
+        // still meets the view are drawn, among them some the layer's
+        // bounds would have culled.
+        let up = drawn(&camera(yaw, 0.2));
+        assert!(up.iter().all(|&(drawn, live, _)| drawn == live), "drawn by the location sphere: {up:?}");
+        assert!(up.iter().any(|&(drawn, _, layer)| drawn && !layer), "a system the layer's bounds left out is drawn: {up:?}");
+        // Pitched on until the flames leave the view too: none drawn.
+        let past = drawn(&camera(yaw, 0.9));
+        assert!(past.iter().all(|&(drawn, _, _)| !drawn), "control: pitched past the flames: {past:?}");
+        let away = drawn(&camera(yaw + std::f32::consts::PI, 0.0));
+        assert!(away.iter().all(|&(drawn, _, _)| !drawn), "control: turned away: {away:?}");
     }
 }
 
@@ -1721,5 +2168,105 @@ mod frame_perf {
         assert!(dark.stages.len() < frame.stages.len(), "control: the frame has a {control} stage");
         let (_, without) = draw(&mut caches, &dark);
         assert!(differing(&without, &on_pixels) > 1000, "control: a frame without its {control} stage differs");
+    }
+}
+
+/// The user's m10 floor (bsp m10_020, cluster 2): the dark scorch decal on
+/// the stone floor showed bright cut-outs of the decorators under and
+/// behind the floor. Reach's decorators draw in the single-pass stage,
+/// before the structure's albedo, and stamp the object bit 0x20 that keeps
+/// the decal system off them (stencil mode 10); with nothing in the depth
+/// buffer yet, every decorator in the frustum stamped it, and the floor
+/// drawn over them later kept the stamp, so the decal skipped their
+/// shapes. The game lays the structure's depth first (stage 2,
+/// `c_structure_renderer::render_z_prepass`), so what the floor hides
+/// neither draws nor stamps.
+///
+/// From the user's camera: with the decorators, the frame with its z
+/// prepass differs from the same frame with the prepass selecting nothing
+/// (the control: the frame as it was); without the decorators the two are
+/// the same picture (the prepass lays the depth the albedo pass lays
+/// again, so it hides nothing of the structure).
+#[cfg(test)]
+mod reach_z_prepass {
+    use super::*;
+    use crate::cache::cache_budget::Budget;
+    use crate::cache::ResourceCaches;
+    use crate::harness::shot::shoot_into;
+    use crate::main::main_game::LevelRequest;
+    use crate::main::main_game::LoadedLevel;
+    use crate::main::main_game::load_level;
+    use crate::rasterizer::rasterizer_render_targets::SceneTargets;
+    use crate::render::render::run_frame;
+    use crate::render::render_stages::FrameDesc;
+
+    const SIZE: [u32; 2] = [640, 360];
+
+    fn shoot(loaded: &LoadedLevel, frame: &FrameDesc, gpu: &crate::rasterizer::rasterizer::Gpu, caches: &mut ResourceCaches, camera: &FlyingCamera, decorators: bool) -> Vec<[u8; 4]> {
+        let mut walk = CameraClusterState::default();
+        let mut visible = visible_level(&loaded.level, &loaded.scene, camera, SIZE, true, &mut walk);
+        advance_level(&loaded.scene, camera, SIZE, LevelMoment::still(0.0));
+        let scene = scene_at(&loaded.scene.scene, 0.0);
+        if !decorators {
+            visible.visible.instances.retain(|(i, _)| !scene.instances[*i as usize].tags.intersects(DrawableTags::DECORATOR));
+        }
+        let view = camera.view(SIZE);
+        let targets = SceneTargets::new(gpu, SIZE);
+        let mut last = Vec::new();
+        for _ in 0..12 {
+            let shot = shoot_into(gpu, &targets, |encoder| run_frame(gpu, frame, &scene, &visible.visible, caches, &view, encoder, &targets));
+            last = shot.ldr;
+            if shot.stats.draws_waiting == 0 && caches.pipelines.pending() == 0 {
+                break;
+            }
+            caches.pipelines.wait_idle();
+        }
+        last.as_chunks::<4>().0.to_vec()
+    }
+
+    /// Pixels whose colour differs by more than 24 levels in a channel.
+    fn differing(a: &[[u8; 4]], b: &[[u8; 4]]) -> usize {
+        a.iter().zip(b).filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 24)).count()
+    }
+
+    #[test]
+    fn m10_decorators_under_the_floor_leave_the_decal_whole() {
+        let tags = super::kit_tags(GameId::HaloReach);
+        let file = tags.join("levels/solo/m10/m10.scenario");
+        if !file.exists() {
+            blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
+            return;
+        }
+        let Some(gpu) = crate::harness::device::gpu_for("m10_decorators_under_the_floor_leave_the_decal_whole") else { return };
+        let loaded = load_level(LevelRequest { host: crate::host::test_host(),
+            tags_root: tags,
+            kit_root: None,
+            game: GameId::HaloReach,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            scenario: "levels\\solo\\m10\\m10".to_owned(),
+            document: None,
+            selection: None,
+        })
+        .expect("m10 loads");
+        let frame = loaded.scene.frame(DebugColour::Game);
+        let prepass = frame.stages.iter().position(|s| s.name == "z prepass").expect("Reach's frame has its z prepass");
+        let mut control = frame.clone();
+        control.stages[prepass].select.tags = DrawableTags(0);
+        let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
+        // The user's three cameras over the scorch mark, looking down -x.
+        let cameras = [([70.18, 43.31, -6.19], 3.23, -0.6), ([70.29, 42.97, -6.19], 3.0, -0.7), ([70.54, 43.23, -6.02], 3.2, -0.75)];
+        for (position, yaw, pitch) in cameras {
+            let camera = FlyingCamera { position: engine_point(position), yaw, pitch, fov_y: FLYING_CAMERA_FOV_Y, speed: 1.0 };
+            let fixed = shoot(&loaded, &frame, gpu, &mut caches, &camera, true);
+            let leaking = shoot(&loaded, &control, gpu, &mut caches, &camera, true);
+            let fixed_bare = shoot(&loaded, &frame, gpu, &mut caches, &camera, false);
+            let control_bare = shoot(&loaded, &control, gpu, &mut caches, &camera, false);
+            let again = shoot(&loaded, &frame, gpu, &mut caches, &camera, true);
+            let (leak, bare, twice) = (differing(&fixed, &leaking), differing(&fixed_bare, &control_bare), differing(&fixed, &again));
+            println!("m10 camera {position:?}: the prepass changes {leak} px with the decorators, {bare} px without; the same frame twice {twice} px");
+            assert!(leak >= 500, "the decorators the floor hides must not cut the decal from {position:?} ({leak} px)");
+            assert!(bare * 20 <= leak, "the prepass alone must hide nothing of the structure from {position:?} ({bare} px against {leak})");
+            assert_eq!(twice, 0, "control: one frame drawn twice is the same picture");
+        }
     }
 }

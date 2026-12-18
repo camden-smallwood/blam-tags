@@ -394,6 +394,20 @@ pub struct ReachDecoratorBlock {
     pub radius: f32,
 }
 
+/// Where one scenario placement's instance landed in a BSP's build.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReachPlacementSlot {
+    /// The scenario set and the placement in it.
+    pub set: usize,
+    pub placement: usize,
+    /// The cluster and the block in it (`clusters[cluster][block]`).
+    pub cluster: usize,
+    pub block: usize,
+    /// The instance buffer (`buffers[buffer]`) and the instance's first byte.
+    pub buffer: usize,
+    pub byte: usize,
+}
+
 /// One BSP's decorators.
 #[derive(Debug, Clone, Default)]
 pub struct ReachBspDecorators {
@@ -404,6 +418,8 @@ pub struct ReachBspDecorators {
     pub buffers: Vec<Vec<u8>>,
     /// Per cluster.
     pub clusters: Vec<Vec<ReachDecoratorBlock>>,
+    /// Every placement this BSP built, in set then placement order.
+    pub slots: Vec<ReachPlacementSlot>,
     pub placed: usize,
     pub lit: usize,
     /// Lit from the sky because no ray found a surface.
@@ -667,6 +683,9 @@ pub fn reach_decorator_bake_threads(level: &Level, inputs: &ReachDecoratorInputs
                     result.lit_from_sky += usize::from(from_sky);
                 }
             }
+            for (x, &(at, cluster, block)) in built.iter().zip(&slots) {
+                result.slots.push(ReachPlacementSlot { set: si, placement: x.placement, cluster, block, buffer: palette, byte: at });
+            }
             result.placed += built.len();
             result.buffers.push(buffer);
         }
@@ -928,6 +947,49 @@ fn sample_buffer(level: &Level, l: &ReachDecoratorLighting<'_>, start: [f32; 3],
     }
 }
 
+/// The frame `light_placement` casts from, read back from a packed instance
+/// (X `0x82797D00` through `transform_point` X `0x82797798`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReachPlacementRays {
+    /// The packed position: UHenD3N × block size + block min.
+    pub position: [f32; 3],
+    /// The model box's centre placed (`C`), where the no-weight sky is
+    /// looked up and the "don't sample light through geometry" rays start.
+    pub centre: [f32; 3],
+    /// The weight floor `max(0.3r, 1e-4)`.
+    pub floor: f32,
+    /// Per ray of the set's table, in order: origin and vector.
+    pub rays: [([f32; 3], [f32; 3]); 10],
+}
+
+/// [`ReachPlacementRays`] for a packed instance: the quaternion `signed
+/// byte·√2/127` (bytes 11, 10, 9, 8 → i, j, k, w) with scale `s = |q|²`,
+/// the model box `bmin`, `d` of the set's render model; a local point `l`
+/// places at `p + R(bmin + d·l)·s`; `r = |d|/2`; each ray's vector is
+/// `R(dir)·r·length·s`.
+pub fn placement_rays(def: &ReachDecoratorSetDefinition, bytes: &[u8; 16], block_min: [f32; 3], block_size: [f32; 3]) -> ReachPlacementRays {
+    let u = unpack_uhend3n(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    let p = [0, 1, 2].map(|k| u[k] * block_size[k] + block_min[k]);
+    let sqrt2 = 2f32.sqrt();
+    let qc = [11, 10, 9, 8].map(|i| (f32::from(bytes[i] as i8) * sqrt2) / 127.0);
+    let s = ((qc[1] * qc[1] + qc[0] * qc[0]) + qc[2] * qc[2]) + qc[3] * qc[3];
+    let basis = quaternion_basis(RealQuaternion { i: qc[0], j: qc[1], k: qc[2], w: qc[3] });
+    let bmin = def.bounds.map(|b| b[0]);
+    let d = [0, 1, 2].map(|k| def.bounds[k][1] - def.bounds[k][0]);
+    let place = |local: [f32; 3]| {
+        let w = basis_apply(&basis, [0, 1, 2].map(|k| d[k] * local[k] + bmin[k]));
+        [0, 1, 2].map(|k| w[k] * s + p[k])
+    };
+    let r = ((d[1] * d[1] + d[0] * d[0]) + d[2] * d[2]).sqrt() * 0.5;
+    let table = if def.hanging { &HANGING_RAYS } else { &GROUND_RAYS };
+    let rays = std::array::from_fn(|i| {
+        let (start, dir, length) = &table[i];
+        let reach = (r * length) * s;
+        (place(*start), basis_apply(&basis, *dir).map(|c| c * reach))
+    });
+    ReachPlacementRays { position: p, centre: place([0.5; 3]), floor: (r * 0.3).max(1e-4), rays }
+}
+
 /// `light_placement` (Reach Sapien `0x140B1A8C0` = `reach_tag_test`
 /// `0x1407FA960`; neither decompiles, read from the disassembly) on a packed
 /// placement: returns the colour bytes 12–15, the sun byte 4, and whether the
@@ -972,29 +1034,12 @@ fn light_placement(
         let colour = [0, 1, 2].map(|c| tinted[c] * light[c]);
         return (encode_decorator_light(colour, tinted), truncated_byte(sun * 255.0), false);
     };
-    let u = unpack_uhend3n(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-    let p = [0, 1, 2].map(|k| u[k] * block_size[k] + block_min[k]);
-    let sqrt2 = 2f32.sqrt();
-    let qc = [11, 10, 9, 8].map(|i| (f32::from(bytes[i] as i8) * sqrt2) / 127.0);
-    let s = ((qc[1] * qc[1] + qc[0] * qc[0]) + qc[2] * qc[2]) + qc[3] * qc[3];
-    let q = RealQuaternion { i: qc[0], j: qc[1], k: qc[2], w: qc[3] };
-    let bmin = def.bounds.map(|b| b[0]);
-    let d = [0, 1, 2].map(|k| def.bounds[k][1] - def.bounds[k][0]);
-    let place = |local: [f32; 3]| {
-        let w = basis_apply(&quaternion_basis(q), local);
-        [0, 1, 2].map(|k| w[k] * s + p[k])
-    };
-    let centre = place([0, 1, 2].map(|k| d[k] * 0.5 + bmin[k]));
-    let r = ((d[1] * d[1] + d[0] * d[0]) + d[2] * d[2]).sqrt() * 0.5;
-    let floor = (r * 0.3).max(1e-4);
-    let rays = if def.hanging { &HANGING_RAYS } else { &GROUND_RAYS };
+    let frame = placement_rays(def, bytes, block_min, block_size);
+    let (p, centre, floor) = (frame.position, frame.centre, frame.floor);
     let mut sh = [[0.0f32; 9]; 3];
     let (mut albedo, mut normal, mut sun, mut total) = ([0.0f32; 3], [0.0f32; 3], 0.0f32, 0.0f32);
     let mut last = SampleBuffer::default();
-    for (start, dir, length) in rays {
-        let origin = place([0, 1, 2].map(|k| d[k] * start[k] + bmin[k]));
-        let reach = (r * length) * s;
-        let v = basis_apply(&quaternion_basis(q), *dir).map(|c| c * reach);
+    for &(origin, v) in &frame.rays {
         if def.render_flags & 2 != 0 {
             last = sample_buffer(level, l, centre, [0, 1, 2].map(|k| origin[k] - centre[k]));
         }

@@ -36,14 +36,14 @@ pub fn fov_pixel_linear_scale(view: &View) -> f32 {
     fov_pixel_linear_scale_of(1.0 / view.projection[1][1].max(1e-6))
 }
 
-/// [`fov_pixel_linear_scale`] of a view whose `tan(vfov/2)` is `tan_half`.
+/// `fov_pixel_linear_scale` of a view whose `tan(vfov/2)` is `tan_half`.
 pub fn fov_pixel_linear_scale_of(tan_half: f32) -> f32 {
     let sum = WHOLE_SCREEN_WIDTH_RATIO + WHOLE_SCREEN_HEIGHT_RATIO;
     (tan_half * sum as f32 * 0.5).max(0.001)
 }
 
 /// `tan(vfov/2)` a decorator's LOD measures with: `lens` where the draws
-/// have one ([`H4DecoratorWind::lens`], an object preview's), else
+/// have one (`blam_render::decorators::decorators_halo4::H4DecoratorWind::lens`, an object preview's), else
 /// `view`'s, `1 / projection[1][1]` (a level's free camera). The object
 /// preview's view is no such projection: its `[1][1]` is the clip offset
 /// times the perspective (0 centred), which read as a lens measured every

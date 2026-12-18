@@ -83,6 +83,7 @@ impl Dx9DrawTexture {
 #[derive(Debug, Clone)]
 pub struct Dx9Fragment {
     glsl: std::sync::Arc<str>,
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code, reason = "read only by the test-support diagnostics (`Self::key`)"))]
     key: u64,
 }
 

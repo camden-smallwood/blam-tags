@@ -41,7 +41,7 @@
 //! 2. [`level_flock_creatures`] (level + provider + seed → [`FlockCreature`]s
 //!    with world matrices; [`flock_creatures`] is the pure core),
 //! 3. a game's object path places them; Halo 3 and ODST use
-//!    [`append_flock_creatures`], which appends them to `Halo3LevelObjects`
+//!    `blam_render::render::views::render_player_view::append_flock_creatures`, which appends them to `Halo3LevelObjects`
 //!    before `halo3_place_object_meshes`.
 
 use std::collections::HashMap;

@@ -49,6 +49,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::rasterizer::rasterizer_shader_definitions_halo4::{H4Shaders, H4Vertex};
+use crate::render_methods::render_method_submit_reach::reads_transparent_globals;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::objects::object_functions::FunctionValues;
 use blam_tags::render_method::AlphaBlendMode;
@@ -147,6 +148,45 @@ pub fn albedo_decal_state(blend: AlphaBlendMode, two_sided: bool, writes_normal:
         stencil: albedo_decal_stencil(),
         cull: if two_sided { CullKey::NONE } else { CullKey::BACK },
         write_mask: [rgb, if writes_normal { rgb } else { 0 }, 0, 0],
+        ..crate::rasterizer::rasterizer_states::PassState::default()
+    }
+}
+
+/// A blended instance part whose material's `Transparent Shadow Policy` is
+/// `render as decal (cheap)`: `c_structure_renderer::render_instance_part`
+/// (Halo 4 X `0x82AA0290`, H2AMP tag_test M `0x140897CF6`) queues it on the
+/// shadowed transparents as decals (`AddShadowedElement`) instead of the
+/// sorted list, and `c_player_view::render_albedo` (X `0x82B1AC70`) draws
+/// them after the structure, the objects and the sky and before the albedo
+/// decals (`RenderShadowedTransparents(…, 8)`, X `0x82B1E248`, M
+/// `0x1408EDB80`). Each is `render_transparent_instance_mesh_part_as_decal`
+/// (X `0x82AB9D48`, M `0x140899070`): pass 21, which
+/// `select_mesh_entry_point_for_pass` (X `0x82BCE448`) maps to entry 24,
+/// the `single_pass_as_decal` technique (`techniques.fxh`), whose vertex
+/// shader is the albedo one (`texcoord.zw` the second UV, no lightmap UV)
+/// and whose pixel shader writes the albedo and the normal with the lit
+/// alpha. See [`albedo_as_decal_state`].
+pub const ALBEDO_AS_DECAL: EntryName = EntryName("halo4_albedo_as_decal");
+
+/// The state [`ALBEDO_AS_DECAL`] draws under, as
+/// `c_transparency_renderer::RenderShadowedTransparents(…, 8)` sets it
+/// (X `0x82B1E248`, H2AMP M `0x1408EDB80`): z mode 1 (tested, not written),
+/// colour writes 7 (RGB) on target 0 and 3 (red and green: the encoded
+/// normal) on target 1, so the G-buffer's alpha keeps what the albedo pass
+/// wrote. The part's material submit sets its own `alpha blend mode`. The
+/// as-decal draw sets no stencil (`render_instance_mesh_part` skips the fade
+/// byte for it), so none is tested or written. Cull follows the material, as
+/// [`albedo_decal_state`]'s.
+pub fn albedo_as_decal_state(blend: AlphaBlendMode, two_sided: bool) -> crate::rasterizer::rasterizer_states::PassState {
+    use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
+    let key = if blend == AlphaBlendMode::Opaque { BlendKey::NONE } else { pass_state(LIT, blend, two_sided).blend[0] };
+    let rgb = wgpu::ColorWrites::COLOR.bits() as u8;
+    let red_green = (wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN).bits() as u8;
+    crate::rasterizer::rasterizer_states::PassState {
+        blend: [key; 4],
+        depth_write: false,
+        cull: if two_sided { CullKey::NONE } else { CullKey::BACK },
+        write_mask: [rgb, red_green, 0, 0],
         ..crate::rasterizer::rasterizer_states::PassState::default()
     }
 }
@@ -706,6 +746,8 @@ impl H4Material {
                     spotlight_state(two_sided)
                 } else if entry == ALBEDO_DECAL {
                     albedo_decal_state(blend, two_sided, writes_target_one(&stages, fragment))
+                } else if entry == ALBEDO_AS_DECAL {
+                    albedo_as_decal_state(blend, two_sided)
                 } else {
                     pass_state(if entry == ALBEDO { ALBEDO } else { LIT }, blend, two_sided)
                 };
@@ -848,6 +890,23 @@ impl H4Material {
         self.gen3.blend != AlphaBlendMode::Opaque
     }
 
+    /// Whether a level draw of it takes the view's atmosphere fog
+    /// ([`H4Submit::takes_atmosphere_fog`]); a material with no Halo 4
+    /// submit, as before.
+    ///
+    /// [`H4Submit::takes_atmosphere_fog`]: blam_sim::render_methods::material_submit_halo4::H4Submit::takes_atmosphere_fog
+    pub fn takes_atmosphere_fog(&self) -> bool {
+        self.gen3.h4().is_none_or(|submit| submit.takes_atmosphere_fog())
+    }
+
+    /// Whether its parts draw among the transparents: blended, or opaque
+    /// with the fog disabled ([`H4Submit::draws_opaque_among_transparents`]).
+    ///
+    /// [`H4Submit::draws_opaque_among_transparents`]: blam_sim::render_methods::material_submit_halo4::H4Submit::draws_opaque_among_transparents
+    pub fn draws_among_transparents(&self) -> bool {
+        self.blended() || self.gen3.h4().is_some_and(|submit| submit.draws_opaque_among_transparents())
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn entries(&self) -> &[(EntryName, String)] {
@@ -952,11 +1011,18 @@ impl H4Material {
         }
         // The view's atmosphere is what `render_transparents` submits
         // (`submit_default_atmosphere(…, 0)`) and its fog table is drawn just
-        // before that stage: a level draw elsewhere reads none. The fog
+        // before that stage, for the sky's sort and the sorted transparents
+        // alike (`reads_transparent_globals`): a level draw elsewhere reads
+        // none. The fog
         // flag is kept whether or not the block reads it: the blend
         // constant follows it (`submit_values`).
         if let Some(level) = &level {
-            let fogged = draw.stage == H4_DEPTH_READ_STAGE && matches!(level.global(ATMOSPHERE_ON, view, instance), Some(Gen3Value::Integer(1)));
+            // ZAN-FOG: and only for a material that takes it
+            // (`H4Submit::takes_atmosphere_fog`: blended, `disable atmosphere
+            // fog` clear).
+            let fogged = reads_transparent_globals(draw.stage)
+                && self.takes_atmosphere_fog()
+                && matches!(level.global(ATMOSPHERE_ON, view, instance), Some(Gen3Value::Integer(1)));
             if !fogged {
                 for (name, value) in globals.iter_mut() {
                     if let Some(off) = crate::render::views::render_player_view_halo4::H4ViewAtmosphere::off_value(name) {
@@ -1223,7 +1289,10 @@ pub const H4_DEPTH_CONSTANTS: &str = "psDepthConstants";
 /// The level stage whose draws may sample the scene depth for
 /// `ComputeDepthFade`: the transparents, which hold it read-only
 /// (`level_frame`'s frame); the depth-fading surfaces (`srf_*_depth_fade`,
-/// `srf_plasma`, `srf_env_distancefade*`) are blended.
+/// `srf_plasma`, `srf_env_distancefade*`) are blended. The sky's own sort
+/// before it (`REACH_SKY_TRANSPARENTS_STAGE`) reads the same depth and
+/// atmosphere: [`reads_transparent_globals`], Reach's rule, whose stage
+/// names are Halo 4's.
 pub const H4_DEPTH_READ_STAGE: &str = "transparents";
 
 /// The engine's fog flag for single-pass and particle draws
@@ -1294,7 +1363,7 @@ impl MaterialPasses for H4Material {
         // The textures read no global (`pass_textures`): none looked up.
         let mut textures = self.pass_textures(&pass.interface, &self.draw_values(draw, &[]), level.as_deref(), instance);
         let level_draw = level.is_some() && self.object.lock().unwrap_or_else(PoisonError::into_inner).is_none();
-        if level_draw && draw.stage == H4_DEPTH_READ_STAGE && h4_depth_constants(draw.view).is_some() {
+        if level_draw && reads_transparent_globals(draw.stage) && h4_depth_constants(draw.view).is_some() {
             bind_depth_sampler(&pass.interface, &mut textures);
         }
         textures
@@ -1326,6 +1395,15 @@ impl MaterialPasses for H4Material {
 
     fn sort_layer(&self) -> SortLayer {
         SortLayer(self.gen3.sort_layer as u8)
+    }
+
+    /// The material's `sort offset` (`GetMaterialTransparentSortOffset`,
+    /// X360 0x82A7AA78): ca_zanzibar's sky draws its background (10), sun
+    /// (5) and ocean (1) before the fake fog, island and city sheets (0),
+    /// all sorting from the sky's origin (MCC capture B, events 1148 to
+    /// 1285).
+    fn sort_offset(&self) -> f32 {
+        self.gen3.h4().map_or(0.0, |submit| submit.sort_offset())
     }
 }
 
@@ -1660,6 +1738,14 @@ mod tests {
         use blam_shade::interface::TextureBinding;
         let frame = crate::render::views::render_player_view_halo4::h4_level_frame(7, blam_sim::render::lighting_interface_halo4::DEFAULT_LIT_CLEAR, Vec::new());
         assert!(frame.stages.iter().any(|s| s.name == H4_DEPTH_READ_STAGE && s.depth_read_only));
+        // The sky's sort reads them too, and holds the depth read-only too.
+        use crate::render::views::render_player_view_halo4::REACH_SKY_TRANSPARENTS_STAGE;
+        assert_eq!(H4_DEPTH_READ_STAGE, crate::render_methods::render_method_submit_reach::REACH_DEPTH_READ_STAGE, "Reach's rule names Halo 4's stage");
+        for stage in frame.stages.iter().filter(|s| reads_transparent_globals(s.name)) {
+            assert!(stage.depth_read_only, "{} reads the depth it holds", stage.name);
+        }
+        assert!(reads_transparent_globals(REACH_SKY_TRANSPARENTS_STAGE) && frame.stages.iter().any(|s| s.name == REACH_SKY_TRANSPARENTS_STAGE));
+        assert!(!reads_transparent_globals("static lighting") && !reads_transparent_globals("albedo"), "control: the opaque stages read neither");
         let binding = |name: &str, binding: u32| TextureBinding { name: name.to_owned(), kind: InterfaceTextureKind::D2, binding, sampler_slot: binding };
         let interface = WgpuInterface { textures: vec![binding("psDepthSampler_texture", 1), binding("color_map_texture", 0)], ..Default::default() };
         let solid = || crate::render::views::render_player_view::constant_texture(InterfaceTextureKind::D2, [255; 4]);

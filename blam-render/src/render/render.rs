@@ -18,7 +18,7 @@
 //! (`DrawIndexedInstanced(index count, n)`), its streams bound at vertex
 //! buffer slots 1, 2, ... after its vertices; its records are not read.
 //!
-//! A stage can draw from its own camera ([`StageView`]: the header, the
+//! A stage can draw from its own camera ([`StageView`](crate::render::render_stages::StageView): the header, the
 //! order and the materials' [`DrawContext`] take its view, and it can name
 //! its own instances and viewport), set a stencil reference, and attach the
 //! depth target read-only. Materials can sample the frame's own targets
@@ -84,7 +84,7 @@
 //! draw), and [`advance_level`] steps what runs by steps (Halo 3's patchy
 //! fog by the frame's `dt`, the effect scenery and weather particles to
 //! `STILL_TIME` + time, Halo 3's light functions). Tests and stills pass a
-//! fixed moment ([`LevelMoment::still`]: no step), so they stay
+//! fixed moment (`LevelMoment::still`: no step), so they stay
 //! deterministic.
 
 use std::collections::HashMap;
@@ -178,7 +178,7 @@ thread_local! {
 pub const FRAME_PARTS: [&str; 6] = ["groups", "lights", "globals", "bound", "lightshafts", "bloom"];
 
 /// Whether FRAME-PERF's optimisation `part` is off: all of them under
-/// [`FRAME_CACHES_OFF`], or those `BABOON_FRAME_OFF` lists (`groups`,
+/// `FRAME_CACHES_OFF`, or those `BABOON_FRAME_OFF` lists (`groups`,
 /// `lights`, `globals`, `bound`; for A/B shots). Always on outside tests.
 pub fn frame_caches_off(part: &str) -> bool {
     #[cfg(any(test, feature = "test-support"))]
@@ -275,12 +275,22 @@ pub struct FrameStats {
     pub record_us: u32,
     /// Distinct failures.
     pub errors: Vec<String>,
+    /// Distinct departures from a pass's declarations that the game makes
+    /// too (a texture array's layer 0 read through a 2D binding,
+    /// `BindNote::as_the_game`): what was bound, not a failure.
+    pub notes: Vec<String>,
 }
 
 impl FrameStats {
     fn error(&mut self, why: String) {
         if !self.errors.contains(&why) {
             self.errors.push(why);
+        }
+    }
+
+    fn note(&mut self, what: String) {
+        if !self.notes.contains(&what) {
+            self.notes.push(what);
         }
     }
 }
@@ -910,9 +920,17 @@ fn prepare_batch(
                 // invalid, and recording it fails the frame's command buffer.
                 None => match caches.textures.get_or_upload_noting(gpu, texture, *kind).map(|(cached, filterable, note)| {
                     // An array or cube on a 2D binding: its layer 0 is
-                    // bound, and the mismatch still reported.
+                    // bound, and the mismatch still reported, with the
+                    // binding it went to: a note where the game binds the
+                    // same (an array's first slice), else an error.
                     if let Some(note) = note {
-                        stats.error(format!("stage {}: {note}", stage.name));
+                        let binding = batch.pass.interface.as_ref().and_then(|interface| interface.textures.get(i)).map_or_else(|| format!("texture {i}"), |binding| binding.name.clone());
+                        let text = format!("stage {}: {binding}: {}", stage.name, note.text);
+                        if note.as_the_game {
+                            stats.note(text);
+                        } else {
+                            stats.error(text);
+                        }
                     }
                     (cached, filterable)
                 }) {
@@ -2916,6 +2934,16 @@ mod gpu_gates {
         assert_eq!((stats.missing_textures, stats.bind_groups_refused), (0, 0), "{:?}", stats.errors);
         assert!(stats.errors.iter().any(|e| e.contains("test\\shaped #1") && e.contains("Cube") && e.contains("layer 0")), "{:?}", stats.errors);
         assert!(face[0] > 150 && face[1] < 60 && face[2] < 60, "the cube's face 0 red: {face:?}");
+        // A texture array binds its layer 0 as the game does (Halo 4 MCC's
+        // one TEXTURE2DARRAY view on a `texture2D`): a note naming the
+        // binding, no error.
+        let (layer, stats) = run(TextureKind::D2Array(4), 3);
+        println!("array texture: {layer:?}, errors {:?}, notes {:?}", stats.errors, stats.notes);
+        assert_eq!((stats.missing_textures, stats.bind_groups_refused), (0, 0), "{:?}", stats.errors);
+        assert!(stats.errors.is_empty(), "the game's binding is no error: {:?}", stats.errors);
+        assert!(stats.notes.iter().any(|n| n.contains("test\\shaped #3") && n.contains("D2Array(4)") && n.contains("layer 0")), "{:?}", stats.notes);
+        assert!(layer[0] > 150 && layer[1] < 60 && layer[2] < 60, "the array's layer 0 red: {layer:?}");
+        assert!(control.notes.is_empty() && control.errors.is_empty(), "control: no note for a 2D texture: {:?} {:?}", control.notes, control.errors);
         let (zero, stats) = run(TextureKind::D3(2), 2);
         println!("volume texture: {zero:?}, errors {:?}", stats.errors);
         assert_eq!((stats.missing_textures, stats.bind_groups_refused), (0, 0), "{:?}", stats.errors);
@@ -3936,7 +3964,7 @@ use crate::rasterizer::rasterizer_shader_definitions::Halo3Explicit;
 use crate::rasterizer::rasterizer_shader_definitions::Halo3Shaders;
 use crate::rasterizer::rasterizer_shader_definitions::Halo3Vertex;
 
-/// What picking names for a B-8 drawable: the kind in [`PickId`]'s top bits
+/// What picking names for a B-8 drawable: the kind in [`PickId`](crate::render::render_instance::PickId)'s top bits
 /// (B-2 uses 1 and 2).
 pub mod pick_kind {
     pub const WATER: u8 = 3;
@@ -4009,7 +4037,7 @@ pub struct LayerOutput {
 
 /// A B-8 layer as B-6's level frame takes it (its `Halo3Layer`): meshes,
 /// materials and instances with layer-local ids (mesh and material 0 are
-/// the layer's first), each instance with its own [`PickId`], the stages at
+/// the layer's first), each instance with its own [`PickId`](crate::render::render_instance::PickId), the stages at
 /// their slots, and the shader stages its explicit materials name.
 #[derive(Default)]
 pub struct Layer {
@@ -5048,26 +5076,66 @@ impl LevelMoment {
 
 /// The live view's clock: the level's time, advanced by the host's frame
 /// time while running, each step at most [`LEVEL_CLOCK_MAX_STEP`].
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+///
+/// The time is the shared world clock's
+/// ([`blam_sim::game::world_clock::WorldClock`], unified sound engine spec
+/// §4.1): whole game ticks plus the carried fraction, so the picture and the
+/// sound world advance from one tick count. [`LevelClock::step`] is the last
+/// tick range accepted, which the sound world consumes.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LevelClock {
     /// Seconds the level has run.
     pub time: f32,
     /// The host's time at the last tick (egui's `input.time`).
     last: Option<f64>,
+    world: blam_sim::game::world_clock::WorldClock,
+    step: Option<blam_sim::game::world_clock::Step>,
+}
+
+impl Default for LevelClock {
+    fn default() -> Self {
+        LevelClock { time: 0.0, last: None, world: blam_sim::game::world_clock::WorldClock::default(), step: None }
+    }
 }
 
 impl LevelClock {
+    /// A clock ticking at `game`'s rate (Halo CE 30, the MCC games 60).
+    pub fn for_game(game: blam_tags::game::GameId) -> Self {
+        LevelClock { world: blam_sim::game::world_clock::WorldClock::for_game(game), ..LevelClock::default() }
+    }
+
     /// The moment at the host's time `now`: the step since the last tick
     /// when `running` (0 the first tick, when paused, or when `now` goes
     /// back), clamped to [`LEVEL_CLOCK_MAX_STEP`].
     pub fn tick(&mut self, now: f64, running: bool) -> LevelMoment {
+        let raw = self.last.map_or(0.0, |last| now - last);
         let dt = match self.last {
-            Some(last) if running => ((now - last) as f32).clamp(0.0, LEVEL_CLOCK_MAX_STEP),
+            Some(_) if running => (raw as f32).clamp(0.0, LEVEL_CLOCK_MAX_STEP),
             _ => 0.0,
         };
         self.last = Some(now);
-        self.time += dt;
+        // A stall past the cap is a hitch to the world clock (dropped, not
+        // replayed); the picture's step is the capped one either way.
+        let elapsed = if running { raw.max(0.0) } else { 0.0 };
+        let step = self.world.accept(elapsed, f64::from(LEVEL_CLOCK_MAX_STEP));
+        self.step = Some(step);
+        self.time = self.world.seconds() as f32;
         LevelMoment { time: self.time, dt }
+    }
+
+    /// The world clock's last accepted step (none before the first tick).
+    pub fn step(&self) -> Option<blam_sim::game::world_clock::Step> {
+        self.step
+    }
+
+    /// The world clock itself (its tick rate and tick count).
+    pub fn world(&self) -> &blam_sim::game::world_clock::WorldClock {
+        &self.world
+    }
+
+    /// Mark the next step discontinuous (a reload, a teleport).
+    pub fn discontinuity(&mut self, reason: blam_sim::game::world_clock::Discontinuity) {
+        self.world.discontinuity(reason);
     }
 }
 
@@ -5103,7 +5171,7 @@ pub fn level_animates(scene: &LevelScene, colour: DebugColour) -> bool {
 /// Halo 3's light functions take the moment's time and its patchy fog
 /// drifts by the moment's step; every game's kept particle sets (effect
 /// scenery, Halo 3's weather) run to `STILL_TIME` + time, so time 0 is the
-/// still's moment and changes nothing. A still ([`LevelMoment::still`])
+/// still's moment and changes nothing. A still (`LevelMoment::still`)
 /// steps nothing that is not a function of its time.
 pub fn advance_level(scene: &LevelScene, camera: &FlyingCamera, size: [u32; 2], moment: LevelMoment) {
     let eye = [camera.position.x, camera.position.y, camera.position.z];

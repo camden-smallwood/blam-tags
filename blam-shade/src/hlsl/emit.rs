@@ -98,6 +98,14 @@ vec4 hlsl_f16tof32(uvec4 h) { return vec4(hlsl_f16tof32(h.xy), hlsl_f16tof32(h.z
 /// (3-wgpu-proof.md section 1.3, b4).
 const WGPU_HELPERS: &str = "vec3 hlsl_layer(vec3 c) { return vec3(c.xy, max(floor(c.z + 0.5), 0.0)); }\n";
 
+/// The define under which a wgpu pixel stage writes its rasterized depth
+/// back unchanged (`gl_FragDepth = gl_FragCoord.z`): the same depth, tested
+/// after the stage runs rather than before. A pipeline sets it where the
+/// early test must not decide how fragments are shaded (blam-render's
+/// `shades_its_depth`, Metal); a stage that writes a depth of its own
+/// ignores it.
+pub const SHADED_DEPTH: &str = "HLSL_SHADED_DEPTH";
+
 /// Helpers that `discard`, which only a pixel stage may.
 const PIXEL_HELPERS: &str = "void hlsl_clip(float x) { if (x < 0.0) discard; }
 void hlsl_clip(vec2 x) { if (any(lessThan(x, vec2(0.0)))) discard; }
@@ -3210,6 +3218,9 @@ impl<'a> Emitter<'a> {
             self.wire_output(&function.returns, slot, "hlsl_result", &mut header, &mut after)?;
         }
         body.push_str(&after);
+        if self.stage == Stage::Pixel && self.backend == Backend::Wgpu450 && !body.contains("gl_FragDepth") {
+            let _ = write!(body, "#ifdef {SHADED_DEPTH}\n    gl_FragDepth = gl_FragCoord.z;\n#endif\n");
+        }
         Ok((attributes, format!("{header}void main() {{\n{body}}}\n")))
     }
 

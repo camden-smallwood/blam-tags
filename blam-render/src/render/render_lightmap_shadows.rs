@@ -891,13 +891,13 @@ fn influence(index: f32, weight: f32, p: vec4<f32>) -> vec3<f32> {{\n\
 /// The caster of a turning device (a gear machine: [`DeviceAnimations`]):
 /// the shared depth-only pass on the object's vertices skinned by its pose
 /// at the view's time, the rows its draws take
-/// ([`super::device_animation::device_pose_for`]). The game draws every
+/// ([`crate::render::render_objects::device_pose_for`]). The game draws every
 /// caster through `render_object_context_mesh_part`, whose node matrices
 /// (`0x1802B5450` in MCC halo3.dll, copied from the frame's render node
 /// buffer) are the ones the lit passes take, so a turning fan's shadow
 /// turns with it. Each draw is its own (its rows are its object's).
 ///
-/// [`DeviceAnimations`]: super::device_animation::DeviceAnimations
+/// [`DeviceAnimations`]: crate::render::render_objects::DeviceAnimations
 pub struct PosedShadowGenerate {
     layout: VertexLayoutId,
     vertex: ShaderStage,
@@ -1439,6 +1439,8 @@ pub struct Halo3LightingRig {
     pub flare_quads: Vec<u32>,
     /// The view's fog every shadow apply reads.
     apply_fog: Arc<ShadowApplyFog>,
+    /// The view's `ILLUM_EXPOSURE` every flare draw reads.
+    pub flare_exposure: Arc<crate::render::render_lens_flares::FlareExposure>,
     pub stats: RigStats,
 }
 
@@ -1637,7 +1639,7 @@ impl Halo3LightingRig {
         }
         stats.shadow_boxes = boxes.len();
 
-        let mut rig = Self { targets, layer: None, object_mirrors, mirrors, boxes, light_volumes: HashMap::new(), flare_quads: Vec::new(), apply_fog, stats };
+        let mut rig = Self { targets, layer: None, object_mirrors, mirrors, boxes, light_volumes: HashMap::new(), flare_quads: Vec::new(), apply_fog, flare_exposure: Arc::default(), stats };
         crate::render::render_lights::add_light_volumes(&mut rig, &mut layer, lights);
         crate::render::render_lens_flares::add_flare_quads(&mut rig, &mut layer, flares, source);
         rig.layer = Some(layer);
@@ -2350,6 +2352,7 @@ mod tests_shadows {
             tint_power: 4.0,
             brightness: [1.0; 2],
             legacy: false,
+            fade: Default::default(),
         };
         // On screen with its whole quad (x ≈ 206 of 256, half size ≈ 19
         // pixels); (2, −1, 1) sat on the right edge.
@@ -2374,6 +2377,74 @@ mod tests_shadows {
         println!("flare gate: added at the open flare {seen}, at the hidden one {behind}");
         assert!(seen > 0.5, "the open flare draws (white bitmap: 2 × brightness)");
         assert!(behind.abs() < 1e-3, "the hidden flare draws nothing");
+    }
+
+    /// M10-LAMPS: the draw takes `lens_flare_evaluate_parameters`' fades
+    /// (`FlareFade`) and the view's `ILLUM_EXPOSURE` (`FlareExposure`). The
+    /// open flare of the gate above, about 5.6 wu ahead of the eye along the
+    /// view: whole with no fade (the control), half with its far fade
+    /// running from 4.6 (whole) to 6.6 (gone), none with the far fade past
+    /// at 5, none seen from past its cutoff angle; and half as bright at an
+    /// `ILLUM_EXPOSURE` of half the header's exposure.
+    #[test]
+    fn a_flare_takes_its_fades_and_the_views_illum_exposure() {
+        use blam_sim::effects::lens_flares::FlareFade;
+        use blam_sim::render::render_lens_flares::{FlareOffset, FlareOwner, FlareSource, Halo3FlareTag, Halo3Flares};
+        let Some(_gpu) = crate::harness::device::gpu_for("a_flare_takes_its_fades_and_the_views_illum_exposure") else { return };
+        let open = [1.2, -1.0, 1.0];
+        let view = gate_view();
+        let depth: f32 = (0..3).map(|k| view.forward[k] * (open[k] - view.position[k])).sum();
+        let to_eye: [f32; 3] = std::array::from_fn(|k| view.position[k] - open[k]);
+        let added = |fade: FlareFade, forward: [f32; 3], exposure: Option<f32>| {
+            let tag = Halo3FlareTag {
+                path: "f".into(),
+                tests_occlusion: true,
+                first_person_only: false,
+                falloff: 0,
+                occlusion_offset: 0.0,
+                offset_direction: FlareOffset::TowardViewer,
+                inner_share: 1.0,
+                radius: [0.3, 0.3],
+                radius_by_distance: false,
+                bitmap: None,
+                bitmap_index: 0,
+                color: [1.0; 3],
+                modulation: 0.0,
+                tint_power: 4.0,
+                brightness: [0.25; 2],
+                legacy: false,
+                fade,
+            };
+            let source = FlareSource { owner: FlareOwner::Light(0), tag: 0, position: open, forward, tint: [1.0; 3], scale: 1.0 };
+            let flares = Halo3Flares { tags: vec![tag], sources: vec![source], warnings: Vec::new() };
+            let objects = Halo3LevelObjects::default();
+            let g = gate(&objects, &Default::default(), &flares);
+            // A share of the header's exposure (`eye.w`), which the draw
+            // takes while the view's is unset.
+            if let Some(share) = exposure {
+                g.rig.flare_exposure.set(share * g.scene.constants.view.exposure);
+            }
+            let settings = ShadowSettings::default();
+            let caps = blam_sim::render::render_lights::LightCaps::default();
+            let frame_in = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &settings, caps: &caps, flares: true };
+            let stages: Vec<StageDesc> = g.rig.frame_stages(g.base, &frame_in).into_iter().map(|(_, s)| s).collect();
+            let base = shoot(&g.scene, &gate_frame(&g.rig, Vec::new()), &view);
+            let shot = shoot(&g.scene, &gate_frame(&g.rig, stages), &view);
+            assert!(shot.stats.errors.is_empty(), "{:?}", shot.stats.errors);
+            red_at(&shot, &view, open) - red_at(&base, &view, open)
+        };
+        let facing = blam_tags::math::real_math::unit_or_unchanged(to_eye);
+        let whole = added(FlareFade::default(), facing, None);
+        let half = added(FlareFade { far_fade: [depth - 1.0, depth + 1.0], ..Default::default() }, facing, None);
+        let past = added(FlareFade { far_fade: [depth - 2.0, depth - 0.6], ..Default::default() }, facing, None);
+        let away = added(FlareFade { cones: [0.3, 0.6], ..Default::default() }, facing.map(|c| -c), None);
+        let dimmed = added(FlareFade::default(), facing, Some(0.5));
+        println!("flare fades: whole {whole}, half {half}, past {past}, away {away}; at half the exposure {dimmed}");
+        assert!(whole > 0.1, "control: the flare draws");
+        assert!((half / whole - 0.5).abs() < 0.05, "halfway through its far fade: half ({half} of {whole})");
+        assert!(past.abs() < 1e-3, "past its far fade distance: nothing ({past})");
+        assert!(away.abs() < 1e-3, "seen from behind, past its cutoff: nothing ({away})");
+        assert!((dimmed / whole - 0.5).abs() < 0.05, "at half the exposure: half ({dimmed} of {whole})");
     }
 
     /// Halo 3's and ODST's casters draw a part through its material's own

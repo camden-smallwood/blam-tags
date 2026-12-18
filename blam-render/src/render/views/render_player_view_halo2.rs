@@ -1419,8 +1419,11 @@ pub struct Halo2Part {
     /// per-system c15.w ([`particle_fog_in_cluster`](crate::render::render_structure_halo2::particle_fog_in_cluster)).
     pub effect_clusters: Vec<Option<(BspIndex, u16)>>,
     /// The effect instances of `expensive visibility` systems, in no cluster:
-    /// every view draws them (H2-FX-AUDIT).
+    /// each view tests them against its frustum alone (H2-FX-AUDIT).
     pub expensive_effects: Vec<u32>,
+    /// Each effect instance's feed (in `effect_feeds`) and system there:
+    /// whose location sphere culls it ([`Self::effect_sphere`]).
+    pub effect_systems: HashMap<u32, (usize, usize)>,
     /// Each weather particle system's palette entry and instance, each
     /// cluster's weather palette entry (those with a weather system), the
     /// weights the systems read this view, and the portal graph the weights
@@ -1495,6 +1498,16 @@ impl Halo2Part {
         if let Ok(mut inputs) = self.inputs.lock() {
             *inputs = Some(H2FrameInputs { view, camera, all_clusters });
         }
+    }
+
+    /// Effect instance `instance`'s particle location bounding sphere now
+    /// (`ParticleSet::h2_location_sphere`), which `particle_system::submit`
+    /// (H2 MCC tool `sub_815E80`) tests against the location's cluster's
+    /// volumes, or the view for `expensive visibility`: not the place its
+    /// quads had when the layer was built. None for any other instance.
+    pub fn effect_sphere(&self, instance: u32) -> Option<blam_tags::math::real_math::BoundingSphere> {
+        let &(feed, system) = self.effect_systems.get(&instance)?;
+        self.effect_feeds.get(feed)?.with_set(|set| set.h2_location_sphere(system))
     }
 
     pub fn frame_inputs(&self) -> H2FrameInputs {
@@ -3293,7 +3306,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
     // (`effect_shader_alphablend_distortion`, W3) reads the frame copy the
     // level frame makes before the particles ([`FRAME_COPY_TARGET`],
     // `H2LevelOptions::particles`).
-    let (effects, effect_counts, effect_feeds, effect_clusters, expensive_effects) = {
+    let (effects, effect_counts, effect_feeds, effect_clusters, expensive_effects, effect_systems) = {
         use crate::effects::effects::EffectsLayer;
         use crate::effects::effect_scenery::EffectSceneryLoader;
         use crate::effects::effect_scenery_halo1::name_layer_origins;
@@ -3350,8 +3363,10 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         let expensive: Vec<Vec<bool>> = sets.iter().map(|set| set.systems().iter().map(|system| system.expensive_visibility()).collect()).collect();
         let layer = EffectsLayer::attach_reading(sets, &mut out.scene, &view, None, Some(FRAME_COPY_TARGET));
         let mut expensive_effects = Vec::new();
+        let mut effect_systems = HashMap::new();
         for (set, cluster) in clusters.iter().enumerate() {
             for (&instance, &system) in layer.instances_of(set).iter().zip(layer.systems_of(set)) {
+                effect_systems.insert(instance, (set, system));
                 if expensive.get(set).and_then(|flags| flags.get(system)).copied().unwrap_or(false) {
                     expensive_effects.push(instance);
                 } else {
@@ -3363,7 +3378,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         name_layer_origins(out, EFFECT_LAYER, effects.clone(), first_mesh);
         notes.extend(layer.notes.iter().map(|n| format!("effect scenery: {n}")));
         notes.push(format!("effect scenery: {:?}", layer.counts));
-        (effects, layer.counts, layer.feeds, clusters, expensive_effects)
+        (effects, layer.counts, layer.feeds, clusters, expensive_effects, effect_systems)
     };
     timings.step("halo2 effect scenery");
 
@@ -3729,6 +3744,7 @@ pub fn compose_halo2(level: &Level, out: &mut LevelScene, source: &LevelSource, 
         effect_feeds,
         effect_clusters,
         expensive_effects,
+        effect_systems,
         weather,
         cluster_weather,
         weather_shared,
@@ -4674,8 +4690,11 @@ pub fn model_mesh(
 /// game makes it (`placed_variant_index`: H2 MCC Sapien `0x9C76D0` /
 /// `0x61E300`, the placement's name, else the object's default; a name the
 /// model lacks is none; no name, the first variant), the same variant whose
-/// children it attaches; anything else (a sky) by `name`, else the preview's
-/// default.
+/// children it attaches; anything else (a sky) by `name`, else the variant
+/// the object is made as with no name asked for, by the game's one rule
+/// (`LoadedObject::default_variant_index`: `choose_variant_index` with an
+/// empty name, the object's `default model variant`, else the model's
+/// first; Ares `objects.cpp:3804`, `models.cpp:141`).
 pub fn level_variant_index(data: &blam_sim::models::models::LoadedObject, name: Option<&str>, placed: bool) -> Option<usize> {
     if placed {
         return blam_sim::models::models::placed_variant_index(&data.variants, name.unwrap_or_default(), data.default_variant.as_deref());

@@ -7,7 +7,7 @@
 //! | # | Stage | Here |
 //! |---|---|---|
 //! | 1 | clear depth, albedo, normal | the albedo stage's clear, and the single-pass stage's (which runs first) |
-//! | 2 | z prepass (`shadow_generate`, opaque) | [`Z_PREPASS`], depth only |
+//! | 2 | z prepass (`shadow_generate`, opaque) | [`Z_PREPASS`], depth only: the structure's shader, terrain and mux parts (objects not yet) |
 //! | 4 | single-pass lighting: decorators, imposters, objects, sky 0, far instances | [`SINGLE_PASS`] into the accumulation and normal, laying depth |
 //! | 5 | albedo: structure, objects, sky 1, decals | [`ALBEDO`] into albedo and normal |
 //! | 7 | shadow mask | the mask target cleared white; per-caster stages at [`ReachSlot::ShadowMask`] |
@@ -16,7 +16,7 @@
 //! | 10 | dynamic lights | [`ReachSlot::Lights`] |
 //! | 11 | water | [`ReachSlot::Water`] |
 //! | 12 | fog table, screen fog, planar fog | [`ReachSlot::Fog`] (explicit 128, 142) |
-//! | 13 | transparents, effects, patchy fog | [`TRANSPARENT`] ([`TRANSPARENTS_SELECT`]), far to near |
+//! | 13 | sky 3 (its own sort, first), then transparents, effects, patchy fog | [`REACH_SKY_TRANSPARENTS_STAGE`] (the sky's blended parts, far to near), then `transparents` ([`TRANSPARENT`], [`SORTED_TRANSPARENTS_SELECT`]), far to near |
 //! | 14 | rain | [`ReachSlot::Particles`] |
 //! | 16 | lens flares | [`ReachSlot::Flares`] |
 //! | 17 | bloom, exposure, composite | [`reach_bloom_chain`] into the bloom levels, then Reach's composite ([`crate::render::views::object_view_reach::reach_bloomed_composite_stage`]) |
@@ -58,7 +58,9 @@ use crate::render::render_stages::TargetSet;
 pub(crate) use crate::render::views::render_player_view::SCENE_DRAWABLES as LEVEL_TAGS;
 use crate::render::screen_postprocess_reach::{BLOOM_RESULT, ReachBloomChain};
 
-/// Stage 2: opaque parts' `shadow_generate`, depth only.
+/// Stage 2: opaque parts' `shadow_generate`, depth only: the structure's
+/// shader, terrain and mux parts (`render_structure_reach::z_prepass_draws`,
+/// `ReachMaterial::add_z_prepass`), before the decorators test against it.
 pub const Z_PREPASS: EntryName = EntryName("reach_z_prepass");
 /// Stage 4: a material's single-pass entry, where it draws single-pass.
 pub const SINGLE_PASS: EntryName = EntryName("reach_single_pass");
@@ -122,7 +124,7 @@ pub const EXPOSURE_TARGET: TargetRef = TargetRef::Frame(13);
 /// `reach::bloom::surface_sizes`. Here they are always fixed: a frame
 /// target's size is the scene's or fixed, never a fraction of the scene's
 /// (B-2's `TargetDesc`), so a frame of 720 lines or fewer takes the high
-/// resolution sizes too [deviation].
+/// resolution sizes too \[deviation\].
 pub const BLOOM_SMALL_SIZE: [u32; 2] = [288, 180];
 pub const BLOOM_TINY_SIZE: [u32; 2] = [72, 45];
 pub const BLOOM_MINI_SIZE: [u32; 2] = [18, 11];
@@ -169,7 +171,9 @@ pub enum ReachSlot {
     Water,
     /// Stage 12.
     Fog,
-    /// Before the sorted transparents (13): sky 3.
+    /// Stage 13, after the sky's transparents ([`REACH_SKY_TRANSPARENTS_STAGE`])
+    /// and before the sorted transparents: the misc transparents
+    /// (`render_misc_transparents`).
     Transparents,
     /// Stage 14.
     Particles,
@@ -237,6 +241,25 @@ pub const OBJECT_DECAL_STENCIL_REFERENCE: u32 = 0x80;
 /// as `add_effect_object_to_transparency_list` adds them to the game's list.
 pub const TRANSPARENTS_SELECT: DrawableTags = LEVEL_TAGS.union(DrawableTags::PARTICLES).union(DrawableTags::PATCHY_FOG).union(DrawableTags::SHIELD);
 
+/// Reach's sorted transparents: [`TRANSPARENTS_SELECT`] without the sky,
+/// whose blended parts draw before them in their own sort
+/// ([`REACH_SKY_TRANSPARENTS_STAGE`]).
+pub const SORTED_TRANSPARENTS_SELECT: DrawableTags = DrawableTags(TRANSPARENTS_SELECT.0 & !DrawableTags::SKY.0);
+
+/// The stage drawing the sky's blended parts (sky pass 3), in their own
+/// sort, before every other transparent. `c_player_view::render_transparents`
+/// (X `0x8272E838`; MCC reach_tag_test `0x1408376E0`) calls
+/// `c_object_renderer::submit_and_render_sky(3, …)` (X `0x82741858`, MCC
+/// `0x1408856C0`) before `render_misc_transparents`, `render_effects`,
+/// `c_transparency_renderer::sort` and `render`; for pass 3 that runs
+/// `c_object_renderer::render_transparents` (X `0x82741508`), which queues
+/// the sky's blended parts and sorts and renders them at once. In the shared
+/// sort the sky sat at its origin, which from much of a level lies behind
+/// the camera (a negative view depth: the nearest key), so its clouds drew
+/// last, over the effects in front of them: m10's falls spray cut off at
+/// the skyline (`m10_sky_tests`).
+pub const REACH_SKY_TRANSPARENTS_STAGE: &str = "sky transparents";
+
 pub(crate) fn draw(name: &'static str, targets: TargetSet, pass: PassFilter, entry: EntryName) -> StageDesc {
     StageDesc { name, kind: StageKind::Draw, targets, select: Select { tags: LEVEL_TAGS, pass }, entry, ..StageDesc::default() }
 }
@@ -249,7 +272,7 @@ pub fn reach_level_frame(composite: ShaderId, layers: Vec<(ReachSlot, StageDesc)
     level_frame(composite, layers, None)
 }
 
-/// [`reach_level_frame`] with `bloom`'s chain after the flares (stage 17,
+/// `reach_level_frame` with `bloom`'s chain after the flares (stage 17,
 /// `postprocess_player_view`), the composite reading its last level as a
 /// third input ([`crate::render::views::object_view_reach::reach_bloomed_composite_stage`]);
 /// the chain's shaders registered with the frame.
@@ -318,9 +341,15 @@ fn level_frame(composite: ShaderId, mut layers: Vec<(ReachSlot, StageDesc)>, blo
     stages.extend(take(ReachSlot::Lights));
     stages.extend(take(ReachSlot::Water));
     stages.extend(take(ReachSlot::Fog));
+    // The sky's blended parts first, in their own sort
+    // ([`REACH_SKY_TRANSPARENTS_STAGE`]); depth read-only, as the
+    // transparents', so their fog and depth fade read it.
+    let mut sky = draw(REACH_SKY_TRANSPARENTS_STAGE, set(vec![TargetRef::Hdr], Vec::new()), PassFilter::Transparent, TRANSPARENT);
+    sky.select.tags = DrawableTags::SKY;
+    stages.push(StageDesc { depth_read_only: true, order: DrawOrder::BackToFront, ..sky });
     stages.extend(take(ReachSlot::Transparents));
     let mut transparents = draw("transparents", set(vec![TargetRef::Hdr], Vec::new()), PassFilter::Transparent, TRANSPARENT);
-    transparents.select.tags = TRANSPARENTS_SELECT;
+    transparents.select.tags = SORTED_TRANSPARENTS_SELECT;
     stages.push(StageDesc { depth_read_only: true, order: DrawOrder::BackToFront, ..transparents });
     stages.extend(take(ReachSlot::Particles));
     stages.extend(take(ReachSlot::Flares));
@@ -410,7 +439,7 @@ mod tests {
         let frame = reach_level_frame(ShaderId(3), Vec::new());
         assert_eq!(
             names(&frame),
-            ["z prepass", "single pass", "single pass far", "clear albedo first", "albedo", "shadow mask", "static lighting", "transparents", "composite"]
+            ["z prepass", "single pass", "single pass far", "clear albedo first", "albedo", "shadow mask", "static lighting", REACH_SKY_TRANSPARENTS_STAGE, "transparents", "composite"]
         );
         let stage = |name: &str| frame.stages.iter().find(|stage| stage.name == name).unwrap();
         assert_eq!(stage("single pass").entry, SINGLE_PASS);
@@ -420,6 +449,28 @@ mod tests {
         assert!(!stage("albedo").depth_read_only, "albedo lays depth");
         assert_eq!(stage("transparents").order, DrawOrder::BackToFront);
         assert_eq!(stage("composite").targets.inputs, [TargetRef::Hdr, TargetRef::Depth]);
+    }
+
+    /// `render_transparents`' order: the sky's blended parts in their own
+    /// sort, first, then the sorted list with the effects. The sky's stage
+    /// selects the sky alone and the sorted one everything else but the sky
+    /// (the control: particles, structure, objects and shields stay in it),
+    /// so no sky part can sort after an effect; a layer at the transparents'
+    /// slot (the misc transparents) lands between them.
+    #[test]
+    fn the_sky_transparents_draw_first_in_their_own_sort() {
+        let layer = |name| StageDesc { name, ..StageDesc::default() };
+        let frame = reach_level_frame(ShaderId(3), vec![(ReachSlot::Transparents, layer("misc transparents"))]);
+        let at = |name: &str| frame.stages.iter().position(|stage| stage.name == name).unwrap();
+        assert!(at(REACH_SKY_TRANSPARENTS_STAGE) < at("misc transparents") && at("misc transparents") < at("transparents"));
+        let sky = &frame.stages[at(REACH_SKY_TRANSPARENTS_STAGE)];
+        let sorted = &frame.stages[at("transparents")];
+        assert_eq!(sky.select.tags, DrawableTags::SKY);
+        assert_eq!((sky.select.pass, sky.entry, sky.order, sky.depth_read_only), (PassFilter::Transparent, TRANSPARENT, DrawOrder::BackToFront, true));
+        assert!(!sorted.select.tags.intersects(DrawableTags::SKY), "no sky part in the sorted list");
+        for kept in [DrawableTags::PARTICLES, DrawableTags::STRUCTURE, DrawableTags::INSTANCE, DrawableTags::OBJECT, DrawableTags::PATCHY_FOG, DrawableTags::SHIELD] {
+            assert!(sorted.select.tags.intersects(kept), "control: {kept:?} stays in the sorted list");
+        }
     }
 
     /// A layer lands after its stage and before the next; layers of one slot

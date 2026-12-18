@@ -10,13 +10,13 @@
 //!   whose tag has the `sun` flag (set by the postprocess for `occlusion
 //!   radius` 50) records its position, the first one a scene only ("too many
 //!   suns"). Here: the first sky light of the view's sky whose flare is a
-//!   sun ([`H2SunGlow::sources`]).
+//!   sun ([`H2SunGlow::visible`]).
 //! - **Square** ([`sun_glow_square`]): the sun point moved onto the far
 //!   plane along its direction (`eye + d·z_far/(d·forward)`), projected by
 //!   `sub_937170` with size 64: centre `(x/w, y/w)`, half extents
 //!   `(P₀₀·64/w, P₁₁·64/w)` in NDC (`w = z_far`). None when behind the eye
 //!   or wholly off screen.
-//! - **Fade** ([`sun_glow_fade`]): `x = min(r_ref/r_view × (4/3)/aspect, 1)
+//! - **Fade** ([`sun_glow_fade`](blam_sim::render::render_lens_flares_halo2::sun_glow_fade)): `x = min(r_ref/r_view × (4/3)/aspect, 1)
 //!   × sin θ` (θ the angle off the view axis; `r_a,b = √(sin² a + sin² b)`
 //!   of the view's half fields of view, vertical `B` from the render
 //!   camera's field of view and horizontal `atan(tan B × aspect)`; `r_ref`

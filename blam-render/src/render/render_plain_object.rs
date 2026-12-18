@@ -9,7 +9,7 @@
 //! standalone mesh): [`plain_object_frame`]. Its helpers (the wireframe
 //! overlay, collision and physics overlays, the Material Editor's hover
 //! highlight) also go after a game's object frame: [`helper_stages`], with
-//! [`PlainObjectScene::merge_into`] putting their instances in the game's
+//! `PlainObjectScene::merge_into` putting their instances in the game's
 //! scene.
 //!
 //! As GL, the frame writes the LDR target directly: the shared program's

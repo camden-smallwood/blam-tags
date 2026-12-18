@@ -33,7 +33,7 @@
 //! the depth target attached read-only (a hardware test would run the
 //! shader's atomics for failing fragments too).
 //!
-//! [`count_patch`] is the count's CPU twin, the unit tests' reference.
+//! `count_patch` is the count's CPU twin, the unit tests' reference.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};

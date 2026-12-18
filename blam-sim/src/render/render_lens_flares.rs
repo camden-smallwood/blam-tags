@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use blam_tags::TagStruct;
 use blam_tags::math::periodic_functions::transition_function_evaluate;
 
-use crate::effects::lens_flares::{OcclusionOffset, occlusion_inner_scale};
+use crate::effects::lens_flares::{FlareFade, OcclusionOffset, occlusion_inner_scale};
 use crate::game::game_rules::SimRules;
 use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, compose};
 use blam_tags::math::real_math::unit_or_unchanged;
@@ -71,6 +71,9 @@ pub struct Halo3FlareTag {
     pub brightness: [f32; 2],
     /// Reflection 0's `use legacy H3 flares system`.
     pub legacy: bool,
+    /// The fades by distance and the cone off the flare's forward
+    /// (`lens_flare_evaluate_parameters`, [`FlareFade::at`]).
+    pub fade: FlareFade,
 }
 
 impl Halo3FlareTag {
@@ -110,6 +113,7 @@ impl Halo3FlareTag {
             tint_power: reflection.as_ref().and_then(|r| r.read_real("tint power")).filter(|p| *p > 1e-4).unwrap_or(4.0),
             brightness,
             legacy: reflection.as_ref().is_some_and(|r| has_flag(r, "flags", "use legacy H3 flares system")),
+            fade: FlareFade::read(*root),
         }
     }
 
@@ -127,13 +131,16 @@ pub enum FlareOwner {
     Light(u32),
     /// An object's attachment.
     Object { object: u32, attachment: u32 },
+    /// A `light` an object attaches (Reach's `light_submit_lens_flares`),
+    /// `light` its place among the object's attached lights.
+    ObjectLight { object: u32, light: u32 },
     /// A sky's scenery attachment (`ScenarioModel::skies` index).
     Sky { sky: u32, attachment: u32 },
     /// A lens flare part of the effect an object's attachment starts.
     Effect { object: u32, attachment: u32, part: u32 },
     /// A lens flare part of a projectile's own effect, the projectile fired
     /// by an effect part of an object's (PROJ): one slot of its flights
-    /// ([`ProjectileFlare`]).
+    /// (`blam_render::render::render_lens_flares::ProjectileFlare`).
     Projectile { object: u32, part: u32, slot: u32 },
 }
 

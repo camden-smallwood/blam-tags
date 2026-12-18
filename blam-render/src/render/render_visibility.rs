@@ -142,6 +142,15 @@ pub fn ultimate_parents(scene: &Scene) -> Vec<u32> {
 /// The instances and objects of `scene` visible from `view`, within
 /// `region` where given.
 pub fn cull(scene: &Scene, view: &View, region: Option<&VisibilityRegionView>) -> VisibleSet {
+    cull_with(scene, view, region, &|_| None)
+}
+
+/// [`cull`], testing an instance by the sphere `live` gives it where it gives
+/// one, in place of its mesh's ([`instance_sphere`]): what moves from frame
+/// to frame while its mesh's bounds stay put (Halo 2's particle locations,
+/// [`Halo2Part::effect_sphere`](crate::render::views::render_player_view_halo2::Halo2Part::effect_sphere)).
+pub fn cull_with(scene: &Scene, view: &View, region: Option<&VisibilityRegionView>, live: &dyn Fn(u32) -> Option<BoundingSphere>) -> VisibleSet {
+    let sphere_of = |index: u32| live(index).or_else(|| instance_sphere(scene, index));
     let mut visible = VisibleSet::default();
     let parents = ultimate_parents(scene);
     let object_alpha = |index: u32| {
@@ -155,7 +164,7 @@ pub fn cull(scene: &Scene, view: &View, region: Option<&VisibilityRegionView>) -
             if instance.tags.intersects(DrawableTags::RIG) {
                 continue;
             }
-            let Some(sphere) = instance_sphere(scene, index as u32) else { continue };
+            let Some(sphere) = sphere_of(index as u32) else { continue };
             if !instance.tags.intersects(DrawableTags::SKY) && sphere_test(&frustum, &sphere) == SphereTest::Outside {
                 continue;
             }
@@ -190,7 +199,7 @@ pub fn cull(scene: &Scene, view: &View, region: Option<&VisibilityRegionView>) -
         if marked.get(i).is_none_or(|&m| m) {
             return;
         }
-        let Some(sphere) = instance_sphere(scene, index) else { return };
+        let Some(sphere) = sphere_of(index) else { return };
         let instance = &scene.instances[i];
         if instance.tags.intersects(DrawableTags::RIG) {
             return;
@@ -531,9 +540,13 @@ pub fn visible_level(
     if let Some(halo2) = &scene.halo2 {
         halo2.set_frame_view(camera.view(size), visible.start, all_clusters);
         // H2-FX-AUDIT: `expensive visibility` systems are drawn wherever the
-        // view sees them, not by cluster (`sub_815E80`).
+        // view sees them, not by cluster: `particle_system::submit` (H2 MCC
+        // tool `sub_815E80`) tests the location's bounding sphere against the
+        // view's frustum (`sub_8B06F0`) in place of the cluster's volumes.
+        let frustum = camera.view(size).frustum();
         for &instance in &halo2.expensive_effects {
-            if !visible.visible.instances.iter().any(|&(i, _)| i == instance) {
+            let seen = halo2.effect_sphere(instance).or_else(|| instance_sphere(&scene.scene, instance)).is_none_or(|sphere| sphere_test(&frustum, &sphere) != SphereTest::Outside);
+            if seen && !visible.visible.instances.iter().any(|&(i, _)| i == instance) {
                 visible.visible.instances.push((instance, 1.0));
             }
         }
@@ -567,6 +580,13 @@ pub fn visible_level(
     if let Some(halo4) = &scene.halo4 {
         halo4.set_frame_view(camera.view(size));
         halo4.set_frame_cluster(visible.start.map(|c| (c.bsp, c.cluster)));
+        // The instance imposters follow the walk's clusters, as Reach's;
+        // the object imposters too, through the clusters the object
+        // partition lists their models in.
+        halo4.set_frame_clusters((!all_clusters).then(|| visible.clusters.iter().map(|c| (c.bsp, c.cluster)).collect()));
+        if !all_clusters && let Some(imposters) = &halo4.object_imposters {
+            imposters.link_partition(scene.walk.objects(level, &scene.scene));
+        }
         // The effects and patchy fog's apply, drawn in the sorted transparents.
         halo4.add_frame_drawables(&mut visible.visible);
         // Only the camera BSP's `default sky` draws (`GetSkyObjectFromBspIndex`).
@@ -622,7 +642,7 @@ fn walk_level(
             .iter()
             .flat_map(|&(bsp, count)| (0..count).map(move |cluster| ClusterReference { bsp, cluster }))
             .collect();
-        let mut visible = cull(&scene.scene, &view, None);
+        let mut visible = cull_with(&scene.scene, &view, None, &|index| live_sphere(scene, index));
         // Reach: each cluster's instances (by their own cluster), then its
         // structure, as `DrawOrder::ClusterTwoPass` reads the list.
         if scene.reach.as_ref().is_some_and(|reach| reach.instance_order.is_some()) {
@@ -640,7 +660,7 @@ fn walk_level(
     let region = walk_region(level, scene, camera, size, start);
     let region_view = region_view(&region, scene, scene.walk.objects(level, &scene.scene));
     halo3_shadow_collection_of(level, scene, Some(&region_view));
-    let mut visible = cull(&scene.scene, &view, Some(&region_view));
+    let mut visible = cull_with(&scene.scene, &view, Some(&region_view), &|index| live_sphere(scene, index));
     // Reach: instanced geometry in the order the game collects it (the
     // static lighting's `ClusterTwoPass` keeps it; `games::reach::instance_order`).
     #[cfg(test)]
@@ -658,6 +678,12 @@ fn walk_level(
         start: Some(start),
         overflowed: region.overflowed,
     }
+}
+
+/// An instance's sphere this frame where it moves while its mesh's bounds
+/// stay put: Halo 2's particle locations ([`Halo2Part::effect_sphere`](crate::render::views::render_player_view_halo2::Halo2Part::effect_sphere)).
+fn live_sphere(scene: &LevelScene, index: u32) -> Option<BoundingSphere> {
+    scene.halo2.as_ref()?.effect_sphere(index)
 }
 
 /// Halo 3 and ODST: hand the level state the root casters the camera's
@@ -787,8 +813,20 @@ pub fn level_object_partition(level: &Level, scene: &Scene) -> ObjectPartition {
         scene,
         ObjectLocationRetry::for_game(level.scenario.game),
         // Halo 3's `object_new` (MCC Sapien `0x14094F080`) looks for the
-        // first location before the reconnect's retry; other games unread.
-        (level.scenario.game == GameId::Halo3).then_some(&contact as &dyn Fn([f32; 3], f32) -> Option<ClusterReference>),
+        // first location before the reconnect's retry. Halo 4 and H2AMP do
+        // the same: `object_new` (360 `midnight_tag_debug` X 0x84A2C430,
+        // MCC `halo2a_tag_test` 0x140E47120) calls
+        // `object_find_initial_location` (X 0x84A502F0, M 0x140E41780):
+        // the attached sphere's centre (object +80, which
+        // `object_compute_bounding_sphere` X 0x84A487B8 grows over the
+        // descendants and widens by 0.1), then
+        // `object_placement_find_initial_location` (X 0x84A63B38, M
+        // 0x140E29570: `collision_bsp_test_sphere` flags 5 per active BSP,
+        // the first leaf), then the position (+100). So ca_ascension's
+        // floating rocks and Halo ring, centred in the void beyond the
+        // structure, are found from the surfaces their spheres touch.
+        // Reach unread.
+        matches!(level.scenario.game, GameId::Halo3 | GameId::Halo4 | GameId::Halo2Amp).then_some(&contact as &dyn Fn([f32; 3], f32) -> Option<ClusterReference>),
         &|p| level.collision.cluster_at(level.active, engine_point(p)),
         &|start, centre, radius, max| structure_clusters_in_sphere(&level.portals, start, engine_point(centre), radius, max),
     )

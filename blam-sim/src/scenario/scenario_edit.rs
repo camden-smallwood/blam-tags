@@ -736,7 +736,7 @@ pub struct TransformEdit {
     pub subject: SubjectRef,
     pub position: Option<RealPoint3d>,
     /// In the engine's reading of orientations (the subject table's); it is
-    /// written in the row's own storage, see [`orientation_edits`].
+    /// written in the row's own storage, see [`orientation_edits_at`].
     pub orientation: Option<SubjectOrientation>,
     /// Placements only (Halo 2 on).
     pub scale: Option<f32>,

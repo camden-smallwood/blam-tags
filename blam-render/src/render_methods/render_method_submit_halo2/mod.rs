@@ -716,6 +716,7 @@ pub struct H2PassMaterial {
     /// moves every frame (SW-H2b).
     gel_rows: Mutex<Option<[[f32; 4]; 4]>>,
     /// The gel its textures bind, a gel light's.
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code, reason = "read only by the test-support `retied` copy"))]
     gel: Option<Arc<Image>>,
     stages: H2Stages,
     pass_ref: PassRef,
@@ -741,7 +742,7 @@ impl H2PassMaterial {
         Self::with_gel(pass, material, entry, light, show_backfaces, layout, None)
     }
 
-    /// [`Self::on_layout`] for a gel light's pass, binding its `gel`
+    /// `Self::on_layout` for a gel light's pass, binding its `gel`
     /// (SW-H2b).
     pub fn with_gel(
         pass: &Dx9DrawPass,

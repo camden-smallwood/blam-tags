@@ -301,6 +301,15 @@ impl Halo3LevelAssembly {
         self.atmosphere.as_ref()?.parameters.atmosphere_settings.get(usize::from(k))
     }
 
+    /// Whether it rains in `cluster`: its atmosphere setting's `Raining`
+    /// flag (ODST's `atmosphere_flags` option 3, mask `0x8`), the flag
+    /// footfalls.md's ODST test set to swap concrete 104 for wet concrete
+    /// 247. A cluster with no setting is dry. Read by option name, so a
+    /// title whose flags name no `Raining` (Halo 3) is always dry.
+    pub fn raining(&self, cluster: ClusterReference) -> bool {
+        self.atmosphere_setting(cluster).is_some_and(|s| crate::render::camera_fx_settings::parameter_flag(&s.flags, "Raining"))
+    }
+
     /// The camera effects sources of a view whose camera is in `cluster`
     /// (`None`: outside every cluster, so no palette entry).
     pub fn camera_fx_chain(&self, cluster: Option<ClusterReference>) -> CameraFxChain<'_> {

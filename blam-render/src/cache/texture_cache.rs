@@ -71,6 +71,23 @@ pub enum OwnedTexture {
 /// Where a texture's pixels come from, whenever the cache needs them.
 pub trait TextureSource: Send + Sync {
     fn load(&self) -> Result<OwnedTexture, String>;
+
+    /// What the texture is, for a report that names it (a game bitmap's
+    /// tag path and image); `None` where its key says it already.
+    fn describe(&self) -> Option<String> {
+        None
+    }
+}
+
+/// What [`TextureCache::get_or_upload_noting`] bound in place of the whole
+/// texture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindNote {
+    pub text: String,
+    /// The game binds the same: a texture array's layer 0 read through a 2D
+    /// declaration (MCC binds the array's one `TEXTURE2DARRAY` view, first
+    /// slice 0, to the shader's `texture2D`), not a failure to report.
+    pub as_the_game: bool,
 }
 
 /// A texture's bytes on the GPU: every level of every layer.
@@ -103,7 +120,7 @@ pub struct CachedTexture {
     _source: Arc<dyn TextureSource>,
 }
 
-/// Why [`TextureCache::get_or_upload_as`] gives no texture.
+/// Why `TextureCache::get_or_upload_as` gives no texture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// It could not be made (the reason is in [`TextureCache::failed`]).
@@ -126,6 +143,7 @@ struct Decoder {
     jobs: Arc<(std::sync::Mutex<DecodeJobs>, std::sync::Condvar)>,
     /// The bitmap tags this run of decodes has read (TAG-LOAD W1): shared by
     /// the workers until the queue runs dry.
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code, reason = "read only by the test-support `burst_tag_reads`; the workers hold their own clones"))]
     burst: Arc<crate::cache::texture_cache_burst_tags::BurstTags>,
     done: Arc<std::sync::Mutex<Vec<Decoded>>>,
     workers: Vec<std::thread::JoinHandle<()>>,
@@ -426,33 +444,45 @@ impl TextureCache {
         self.get_or_upload_noting(gpu, texture, declared).map(|(made, filterable, _)| (made, filterable))
     }
 
-    /// [`Self::get_or_upload_as`], with a note of what the binding was
+    /// `Self::get_or_upload_as`, with a note of what the binding was
     /// given in place of the whole texture. A texture array or cube bound
     /// where a 2D texture is declared binds its layer 0 (a cube's face +X)
-    /// as a 2D view: D3D11 leaves a view of another dimension than the
-    /// shader's undefined, and drivers commonly read its first slice (Halo
-    /// 4's launch pad streams bind the 4-layer `light_streaks_02` to
-    /// `particle_scrolling`'s 2D `basemap`; Halo 3's `BitmapSource` reads a
-    /// cube's face 0 for a 2D slot alike). Any other shape (a 2D texture
-    /// on a cube binding, a volume on a 2D one, ...) binds the zero
-    /// stand-in of the binding's kind ([`Self::zero_of`]), noted.
+    /// as a 2D view. For an array that is the game's binding
+    /// ([`BindNote::as_the_game`]): Halo 4 MCC makes one shader resource
+    /// view of an array bitmap, `D3D11_SRV_DIMENSION_TEXTURE2DARRAY` from
+    /// slice 0 over every slice (`rasterizer_d3d_allocations.cpp`'s array
+    /// texture creation, `halo4_tag_test` 0x1408D2B30), and binds it to
+    /// whatever the shader declares, so a `texture2D` (`DECLARE_SAMPLER`,
+    /// `texture_sampler_2d` under DX 11) reads its first slice: Valhalla's
+    /// launch pad streams (`launchpad_tech_streams_02/03.particle`) give
+    /// the 4-layer Palettized Texture Array `light_streaks_02` to
+    /// `particle_scrolling_with_alpha_map`'s 2D `basemap`, which
+    /// `sample2DGamma` reads with a 2D texcoord, no layer. A cube's face 0
+    /// for a 2D slot (Halo 3's `BitmapSource` alike) stays reported. Any
+    /// other shape (a 2D texture on a cube binding, a volume on a 2D one,
+    /// ...) binds the zero stand-in of the binding's kind
+    /// ([`Self::zero_of`]), noted.
     pub fn get_or_upload_noting(
         &mut self,
         gpu: &Gpu,
         texture: &MaterialTexture,
         declared: blam_shade::interface::TextureKind,
-    ) -> Result<(Arc<GpuTexture>, bool, Option<String>), Refusal> {
+    ) -> Result<(Arc<GpuTexture>, bool, Option<BindNote>), Refusal> {
         let (made, kind) = self.get_or_upload_shaped(gpu, texture)?;
-        let name = || format!("texture {} #{}", texture.key.tag, texture.key.image);
+        let name = || match texture.source.describe() {
+            Some(what) => format!("texture {what} ({} #{})", texture.key.tag, texture.key.image),
+            None => format!("texture {} #{}", texture.key.tag, texture.key.image),
+        };
         let (made, note) = if fits(kind, declared) {
             (made, None)
         } else if declared == blam_shade::interface::TextureKind::D2 && matches!(kind, TextureKind::D2Array(_) | TextureKind::Cube) {
             let view = self.layer_view(&texture.key, &made);
-            (view, Some(format!("{} is a {kind:?} texture; its binding samples a D2: its layer 0 is bound as a 2D view", name())))
+            let text = format!("{} is a {kind:?} texture; its binding samples a D2: its layer 0 is bound as a 2D view", name());
+            (view, Some(BindNote { text, as_the_game: matches!(kind, TextureKind::D2Array(_)) }))
         } else {
             let why = format!("{} is a {kind:?} texture; its binding samples a {declared:?}", name());
             match self.zero_of(gpu, declared) {
-                Some(zero) => (zero, Some(format!("{why}: it reads zero"))),
+                Some(zero) => (zero, Some(BindNote { text: format!("{why}: it reads zero"), as_the_game: false })),
                 None => return Err(Refusal::Mismatch(why)),
             }
         };
@@ -513,7 +543,7 @@ impl TextureCache {
     /// default: halo3.dll 0x18028827C, atlas_tag_test 0x14090DF20); D3D11
     /// gives a view of another dimension than the shader declares no result
     /// (the debug layer calls it invalid), read here as an empty slot reads,
-    /// 0 in every component [inferred]. The one exception, an array or cube
+    /// 0 in every component \[inferred\]. The one exception, an array or cube
     /// on a 2D binding, binds its layer 0 ([`Self::get_or_upload_noting`]).
     /// Same rule as `games::halo3::level_frame::MISMATCH_RGBA`. Outside the
     /// budget.
@@ -637,7 +667,7 @@ mod tests {
         assert!(matches!(cache.get_or_upload_as(&gpu, &cube, Declared::Cube), Ok((_, true))), "control: a cube on a cube binding");
         // A cube on a 2D binding binds its face +X as a 2D view, noted.
         match cache.get_or_upload_noting(&gpu, &cube, Declared::D2) {
-            Ok((view, _, Some(note))) => assert!(note.contains("Cube") && note.contains("layer 0") && view.size[2] == 1, "{note}"),
+            Ok((view, _, Some(note))) => assert!(note.text.contains("Cube") && note.text.contains("layer 0") && !note.as_the_game && view.size[2] == 1, "{note:?}"),
             other => panic!("a cube on a 2D binding: {:?}", other.map(|(_, f, n)| (f, n))),
         }
         // Any other shape binds the zero stand-in of the binding's kind,
@@ -645,13 +675,13 @@ mod tests {
         // (ODST `hub_panels`' `environment_map`).
         let volume = by_address(&Arc::new(vec![255u8; 4 * 4 * 4]), TextureKind::D3(2));
         match cache.get_or_upload_noting(&gpu, &volume, Declared::D2) {
-            Ok((zero, _, Some(note))) => assert!(note.contains("D3") && note.contains("D2") && note.contains("zero") && zero.size[..2] == [1, 1], "{note}"),
+            Ok((zero, _, Some(note))) => assert!(note.text.contains("D3") && note.text.contains("D2") && note.text.contains("zero") && !note.as_the_game && zero.size[..2] == [1, 1], "{note:?}"),
             other => panic!("a volume on a 2D binding: {:?}", other.map(|(_, f, n)| (f, n))),
         }
         let flat = by_address(&Arc::new(vec![255u8; 4 * 4 * 4]), TextureKind::D2);
         match cache.get_or_upload_noting(&gpu, &flat, Declared::Cube) {
             Ok((zero, _, Some(note))) => {
-                assert!(note.contains("D2") && note.contains("Cube") && note.contains("zero"), "{note}");
+                assert!(note.text.contains("D2") && note.text.contains("Cube") && note.text.contains("zero") && !note.as_the_game, "{note:?}");
                 assert!(Arc::ptr_eq(&zero, &cache.zero_of(&gpu, Declared::Cube).expect("the zero cube")), "the zero cube stand-in");
             }
             other => panic!("a 2D texture on a cube binding: {:?}", other.map(|(_, f, n)| (f, n))),
@@ -761,7 +791,7 @@ mod tests {
         let mut cache = TextureCache::default();
         let streaks = MaterialTexture { key: TextureKey::new("<test layered>", 0), sampler: SamplerState::wrap(), source: Arc::new(Layered) };
         let (view, _, note) = cache.get_or_upload_noting(&gpu, &streaks, Declared::D2).expect("the array binds as 2D");
-        assert!(note.is_some_and(|n| n.contains("D2Array(4)") && n.contains("layer 0")), "the mismatch is still reported");
+        assert!(note.is_some_and(|n| n.text.contains("D2Array(4)") && n.text.contains("layer 0") && n.as_the_game), "the mismatch is still reported, as the game's binding");
         assert_eq!(read_through_2d(&gpu, &view.view), [255, 0, 0, 255], "layer 0's red");
         let white = cache.white_of(&gpu, Declared::D2).expect("a white stand-in");
         assert_eq!(read_through_2d(&gpu, &white.view), [255, 255, 255, 255], "the control: the stand-in reads white");

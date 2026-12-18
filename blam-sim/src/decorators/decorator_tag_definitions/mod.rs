@@ -153,7 +153,7 @@ impl DecoratorSet {
             .count()
     }
 
-    /// [`Self::placed`] for every type, in one pass over the placements: a
+    /// `Self::placed` for every type, in one pass over the placements: a
     /// card listing the types would otherwise walk them once per type.
     pub fn placed_counts(&self) -> Vec<usize> {
         let mut counts = vec![0usize; self.types.len()];

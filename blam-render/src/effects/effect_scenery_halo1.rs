@@ -267,7 +267,7 @@ pub fn ce_water(
 /// stand still on an object at rest), its `light` tag read as an attached
 /// one is (blam-sim `halo1_light_definition_read`) and made `dynamic` (an
 /// effect's light always is: the GL preview's `read_effect_light`). Each is
-/// live ([`CeLiveLight`]): [`CeSceneryFeed::advance_to`] gives it the value
+/// live ([`CeLiveLight`](blam_sim::objects::lights_halo1::dynamic_light::CeLiveLight)): [`CeSceneryFeed::advance_to`] gives it the value
 /// the light at its place has (`CeEffectLightDef::at`: its age's), or none
 /// while none is there. The level's light receivers are gathered once at
 /// load, which is why every place is: lights the effects their particles

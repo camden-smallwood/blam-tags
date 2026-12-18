@@ -11,7 +11,7 @@
 //! view's frame is still being recorded on the same encoder), and hands the
 //! meter whatever has arrived. Each view keeps its own (the host keeps it
 //! with the view's targets): one view's surface never meters another's
-//! level. A still view reads at once ([`read_exposure`]), as often as
+//! level. A still view reads at once (`read_exposure`), as often as
 //! settling needs.
 
 use std::collections::VecDeque;

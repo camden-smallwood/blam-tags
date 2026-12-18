@@ -36,7 +36,7 @@
 //!   (`default_ps`). One part each, tagged `PARTICLES`, sorting from the
 //!   volume's place in the world.
 //!
-//! [`EffectSceneryLoader`]: blam_sim::effects::effect_scenery::EffectSceneryLoader
+//! [`EffectSceneryLoader`]: crate::effects::effect_scenery::EffectSceneryLoader
 
 use std::sync::{Arc, Mutex, PoisonError};
 

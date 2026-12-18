@@ -8,7 +8,7 @@ use crate::models::models::LoadedRenderModel;
 /// centre, carried by that node as the model animates; a skinned part from
 /// the whole model's centre, carried by none, so skinned parts all share one
 /// point and keep their order among themselves (the sort is stable).
-/// [`draw_order`] poses each by the frame's bones.
+/// `draw_order` poses each by the frame's bones.
 pub fn sort_points(
     preview: &LoadedRenderModel,
 ) -> Vec<([f32; 3], Option<usize>)> {

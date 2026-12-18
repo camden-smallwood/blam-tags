@@ -57,7 +57,7 @@
 //!   a 16³ LUT built on the CPU from the chosen struct (curves, brightness and
 //!   contrast, colour balance, HSL + vibrance, colorize, selective colour),
 //!   stored as truncated bytes, sampled trilinearly by the composite at
-//!   `c·15/16 + 1/32` ([`grading_lut`], [`grade`]). A still view's blend
+//!   `c·15/16 + 1/32` ([`grading_lut`], `grade`). A still view's blend
 //!   factor has reached 1, so the new LUT alone is read. MCC leaves
 //!   `color_grading_enable` on (`byte_1808AD092` = 1).
 //! - **Lightshafts** (`render_lightshafts`, MCC `sub_18029BA94`): after the

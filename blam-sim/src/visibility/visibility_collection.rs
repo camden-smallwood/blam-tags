@@ -854,7 +854,7 @@ impl FadeRange {
         FadeRange { distance: Some(DistanceFade::Transition { complete, lod: None }), ..FadeRange::default() }
     }
 
-    /// [`Self::transition`] scaled per view as MCC scales it: `lod` the
+    /// `Self::transition` scaled per view as MCC scales it: `lod` the
     /// throttle's modifier after MCC's video setting ([`collection_lod_scale`]).
     pub fn transition_lod(complete: f32, lod: f32) -> FadeRange {
         FadeRange { distance: Some(DistanceFade::Transition { complete, lod: Some(lod) }), ..FadeRange::default() }

@@ -298,6 +298,11 @@ pub fn resolve_h4_material(
     let description = H4MaterialDescription::describe(reader, tag.root(), &material, &shader.shader, &mut caches.h4.bitmap_kinds);
     let H4MaterialDescription { decal, hologram, blended_hologram, blend, .. } = description;
     let opaque = blend == AlphaBlendMode::Opaque;
+    // ZAN-FOG: an opaque material that disables the atmosphere fog is drawn
+    // among the transparents, once, through its single-pass entry
+    // (`H4Submit::draws_opaque_among_transparents`), never in the albedo and
+    // lighting passes.
+    let no_fog = description.baked.flags & blam_tags::material::postprocess_flags::DISABLE_ATMOSPHERE_FOG != 0;
     let single_pass = |shader: &mut H4Shader| {
         shader
             .pass("single_pass_single_probe")
@@ -311,6 +316,7 @@ pub fn resolve_h4_material(
             shader.pass("_default").map(|pass| (pass, ENTRY_DEFAULT)),
         )
     } else if opaque
+        && !no_fog
         && let (Some(albedo), Some(lit)) = (shader.pass("albedo"), shader.pass("static_probe"))
     {
         (Some(albedo), Some((lit, ENTRY_STATIC_PROBE)))
@@ -347,7 +353,7 @@ pub fn resolve_h4_material(
                 None => None,
             };
             let submit =
-                H4Submit::new(description.baked.clone(), ENTRY_ALBEDO, lit_entry, clip).with_post(post);
+                H4Submit::new(description.baked.clone(), ENTRY_ALBEDO, lit_entry, clip).with_post(post).with_sort_offset(material.sort_offset);
             let values = submit.baked_values();
             let mut h3 = Gen3Material {
                 dialect: Gen3MaterialDialect::Halo4(Arc::new(submit)),

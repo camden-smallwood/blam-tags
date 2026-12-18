@@ -24,18 +24,18 @@
 //! - **Velocity.** The device postprocess (`0x1409E0EF0`) turns each of
 //!   `position transition time` and `depowered position transition time`
 //!   (seconds) into a rate: `1 / max(t, 1/30)` when `t` is not 0, else 0
-//!   ([`device_position_velocity`]).
+//!   ([`device_position_velocity`](blam_sim::devices::devices::device_position_velocity)).
 //! - **Position.** The machine update (`0x1409B4050`, `machine_update` in
 //!   Ares `device_machines.cpp:386`), for a machine of type `gear` (2): the
 //!   velocity is `power · powered + (1 − power) · depowered`; when its
 //!   magnitude is above 0.0001, each tick adds `velocity · tick length` to
-//!   the position and takes 1 off it once it reaches 1 ([`gear_position`]).
+//!   the position and takes 1 off it once it reaches 1 ([`gear_position`](blam_sim::devices::devices::gear_position)).
 //!   On the level clock from the placement's position at 0 s, that is
 //!   `fract(position + velocity · t)`.
 //! - **Pose.** The device's position channel is set to the position as a
 //!   playback ratio (`set_frame_position_from_playback_ratio`, `0x1406D42A0`
 //!   → `0x1405D3430`): frame `clamp(ratio · (frame count − 1), 0, frame
-//!   count − 1)` ([`device_frame_position`]), sampled between its two whole
+//!   count − 1)` ([`device_frame_position`](blam_sim::devices::devices::device_frame_position)), sampled between its two whole
 //!   frames (subframe accurate, nlerp as the object preview blends).
 //!
 //! The clip is the object preview's decode of the machine's `device:position`
@@ -63,7 +63,7 @@
 //! - **Function values.** A device exports `position` and `power` as they
 //!   stand (`device_compute_function_value`, MCC `0x1409D7C50`; Halo 4
 //!   `0x1412BBD00`), so a turning gear's `position` runs with it
-//!   ([`device_function_values`]); the gear branch zeroes the position
+//!   ([`device_function_values`](blam_sim::devices::devices::device_function_values)); the gear branch zeroes the position
 //!   velocity, so `change_in_position` stays 0.
 //!
 //! Not done: the tick (a gear's pose follows the clock between ticks).
@@ -1036,7 +1036,7 @@ pub struct PlacedObjects {
 /// own sheet: `effects::cloth::LevelCloth`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlacedCloth {
-    /// Its object's index in [`Halo3LevelObjects::objects`].
+    /// Its object's index in [`Halo3LevelObjects::objects`](blam_sim::objects::object_placement::LevelObjects::objects).
     pub object: u32,
     pub mesh: MeshId,
     /// The object tag whose cloth it is.
@@ -1129,7 +1129,7 @@ pub fn halo3_place_object_meshes(scene: &mut Scene, objects: &Halo3LevelObjects,
 }
 
 /// [`halo3_place_object_meshes`] without meshing the objects `left_out`
-/// names (indices into [`Halo3LevelObjects::objects`]): Halo 3's sky
+/// names (indices into [`Halo3LevelObjects::objects`](blam_sim::objects::object_placement::LevelObjects::objects)): Halo 3's sky
 /// children, which `sky::place_sky_objects` meshes with their sky. Every
 /// [`ObjectInstance`] is still listed, so `Scene::objects` keeps its order.
 pub fn halo3_place_object_meshes_except(scene: &mut Scene, objects: &Halo3LevelObjects, left_out: &[u32], meshes: &mut ObjectMeshes<'_>) -> PlacedObjects {
@@ -2324,6 +2324,66 @@ mod object_location_tests {
                 }
                 assert_eq!(old.location.get(&i), None, "control: the retry alone leaves instance {i} outside");
                 assert!(listed_in(&old, i).is_empty(), "control: instance {i} listed nowhere");
+            }
+        }
+    }
+
+    /// H2AMP ca_ascension (the user's report: no floating boulders, no ring
+    /// surface below the level): `machines[0]`, the Halo ring sections
+    /// (`ca_ascension_halosections`, placed at the origin), and
+    /// `scenery[0]`, the floating rocks (`ca_ascension_spacepotatoes`, at
+    /// (0, 0, 1.1027)), have their sphere centres in the void outside every
+    /// cluster. `object_find_initial_location` (360 X 0x84A502F0, MCC
+    /// `halo2a_tag_test` 0x140E41780) finds them from the structure their
+    /// spheres touch, so each is located and listed in the cluster of the
+    /// user's camera (`ca_ascension_bsp01` cluster 3). Control: the
+    /// reconnect's retry alone (the old rule) leaves each outside.
+    #[test]
+    fn ca_ascension_ring_and_rocks_outside_the_structure_join_its_clusters() {
+        let game = GameId::Halo2Amp;
+        let Some(tags) = blam_tags::test_kits::game_kit_tags(game) else { return };
+        let file = tags.join("levels/sway/ca_ascension/ca_ascension.scenario");
+        if !file.exists() {
+            blam_tags::test_kits::skip_missing("BLAM_TEST_H2AEK", &file);
+            return;
+        }
+        let request = LevelRequest { host: crate::host::test_host(),
+            tags_root: tags,
+            kit_root: None,
+            game,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            scenario: "levels\\sway\\ca_ascension\\ca_ascension".to_owned(),
+            document: None,
+            selection: None,
+        };
+        let loaded = load_level(request).expect("ca_ascension loads");
+        let level = &loaded.level;
+        let partition = level_object_partition(level, &loaded.scene.scene);
+        let old = partition_objects(
+            &loaded.scene.scene,
+            ObjectLocationRetry::for_game(level.scenario.game),
+            None,
+            &|p| level.collision.cluster_at(level.active, engine_point(p)),
+            &|start, centre, radius, max| structure_clusters_in_sphere(&level.portals, start, engine_point(centre), radius, max),
+        );
+        let listed_in = |p: &blam_sim::structures::cluster_partitions::ObjectPartition, i: u32| {
+            let mut clusters: Vec<u16> = p.clusters.iter().filter(|(_, l)| l.contains(&i)).map(|(k, _)| k.1).collect();
+            clusters.sort_unstable();
+            clusters
+        };
+        let index = crate::render::render_picking_placements::PlacementIndex::build(level, &loaded.scene);
+        for (name, subject) in [("halosections", "machine[0]"), ("spacepotatoes", "scenery[0]")] {
+            let subject = blam_sim::scenario::scenario_subjects::SubjectRef::parse(subject).expect("a subject");
+            let definition = index.placement_of(&subject).and_then(|p| level.scenario.placements.get(p as usize)).and_then(|p| p.definition.as_ref()).map(|d| d.path.clone());
+            assert!(definition.as_deref().is_some_and(|d| d.ends_with(name)), "{subject:?} is {name}: {definition:?}");
+            let instances = index.instances_of(&subject).to_vec();
+            assert!(!instances.is_empty(), "{name}'s instances");
+            for i in instances {
+                println!("{name} instance {i}: located {:?}, listed in {:?}", partition.location.get(&i), listed_in(&partition, i));
+                assert!(partition.location.contains_key(&i), "{name} instance {i} is located");
+                assert!(listed_in(&partition, i).contains(&3), "{name} instance {i} is listed in the camera's cluster 3");
+                assert_eq!(old.location.get(&i), None, "control: the retry alone leaves {name} instance {i} outside");
+                assert!(listed_in(&old, i).is_empty(), "control: {name} instance {i} listed nowhere");
             }
         }
     }

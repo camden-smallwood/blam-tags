@@ -41,7 +41,7 @@
 //! P3-F1: each object is built by [`ce_build_level_object`], alone or in
 //! the level's loop (the same call), from a placement and its creation
 //! passed in, so an edit rebuilds one object from the document's
-//! placement; [`CeObjectLighting`] resamples one object's lighting with
+//! placement; [`CeObjectLighting`](blam_sim::render::render_objects_static_lighting_halo1::CeObjectLighting) resamples one object's lighting with
 //! the engine's per-object rule, and [`ce_apply_object_build`] patches the
 //! level's object tables.
 //!
@@ -690,7 +690,7 @@ pub struct CeObjectBuild {
 /// in a level build, the document's placement and its creation after an
 /// edit (nothing else of them is read from `level`). `light` is its
 /// object-lighting record: the assembly's (`object_lights[index]`) in a
-/// level build, a fresh [`CeObjectLighting::sample`] after an edit.
+/// level build, a fresh [`CeObjectLighting::sample`](blam_sim::render::render_objects_static_lighting_halo1::CeObjectLighting::sample) after an edit.
 /// `scene.bounds` is left to the caller.
 #[allow(clippy::too_many_arguments)]
 pub fn ce_build_level_object(

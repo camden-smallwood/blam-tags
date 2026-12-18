@@ -496,6 +496,15 @@ pub const TREE_ANIMATION_COEFF: &str = "UserParameter_g_tree_animation_coeff";
 /// (`level_frame::reach_frame`); the fade is 1 for an opaque blend.
 pub const REACH_DEPTH_READ_STAGE: &str = "transparents";
 
+/// Whether a draw in `stage` takes the transparents' depth and vertex fog:
+/// the sorted transparents ([`REACH_DEPTH_READ_STAGE`]) and the sky's own
+/// sort before them (`REACH_SKY_TRANSPARENTS_STAGE`), both drawn after
+/// `render_transparents` sets the fog constants (`set_constants_internal`,
+/// then `submit_and_render_sky`) and both holding the depth read-only.
+pub fn reads_transparent_globals(stage: &str) -> bool {
+    stage == REACH_DEPTH_READ_STAGE || stage == crate::render::views::render_player_view_reach::REACH_SKY_TRANSPARENTS_STAGE
+}
+
 /// `global_depth_constants` for `view`: `compute_depth_fade` reads the
 /// scene's distance as `1 / (z − d·y)` from the depth `d`, so `z = a` and
 /// `y = −b` of [`direct_depth_decode`]. `x` and `w` are read by nothing
@@ -527,7 +536,7 @@ pub fn bind_depth_buffer(interface: &WgpuInterface, textures: &mut [MaterialText
 /// k_vs_LUT_constants, k_vs_fog_constants, …, k_vs_boolean_enable_atm_fog)`,
 /// and the pixel stage takes `colour · extinction + inscatter`. Those are
 /// the screen fog's own LUT and fog-light constants for the view
-/// ([`super::screen_fog::fog_member`]), and the fog table stage 12 makes.
+/// ([`crate::sky_atm::atmosphere_fog_reach::fog_member`]), and the fog table stage 12 makes.
 pub fn is_transparent_fog_constant(name: &str) -> bool {
     name == "k_vs_boolean_enable_atm_fog"
         || (name.starts_with("k_vs_") && ["atmosphere_lut_constants", "LUT_constants", "atmosphere_fog_constants", "fog_constants"].iter().any(|block| name.contains(&format!("{block}."))))
@@ -1175,30 +1184,58 @@ impl ReachMaterial {
     ///
     /// [`SHADOW_GENERATE`]: crate::render::render_lightmap_shadows::SHADOW_GENERATE
     pub fn add_shadow_generate(&mut self, shaders: &mut ReachShaders, definition: &blam_tags::render_method::RenderMethodDefinition, method: &RenderMethod, spec: &ReachVertexSpec, depth: DepthConvention) -> bool {
-        use crate::render::render_lightmap_shadows::SHADOW_GENERATE;
+        let state = crate::render::render_lightmap_shadows_reach::shadow_generate_state(0.0, 0.0);
+        self.add_generate_pass(shaders, definition, method, spec, depth, crate::render::render_lightmap_shadows::SHADOW_GENERATE, state, &[ALBEDO, LIT])
+    }
+
+    /// The method's `shadow_generate` as [`Z_PREPASS`], the depth Reach's
+    /// frame lays before anything is lit (stage 2,
+    /// `c_structure_renderer::render_z_prepass` reach_tag_test `0x14080CBA0`:
+    /// z test and write, colour writes off; `sub_14080BF10` draws each part
+    /// through entry 10, `select_mesh_entry_point_for_pass`'s
+    /// `shadow_generate`), built as [`Self::add_shadow_generate`] builds its
+    /// pass: an alpha-tested method's own pass (its pixel stage clips),
+    /// else the depth the albedo (else lit, else single-pass) pass's vertex
+    /// stage lays. Faces culled as the part's other passes cull them. The
+    /// decorators and the single-pass stage test against it, so what the
+    /// structure hides they neither draw nor stamp in the stencil. Whether
+    /// added.
+    ///
+    /// [`Z_PREPASS`]: crate::render::views::render_player_view_reach::Z_PREPASS
+    pub fn add_z_prepass(&mut self, shaders: &mut ReachShaders, definition: &blam_tags::render_method::RenderMethodDefinition, method: &RenderMethod, spec: &ReachVertexSpec, depth: DepthConvention, two_sided: bool) -> bool {
+        use crate::render::views::render_player_view_reach::{SINGLE_PASS, Z_PREPASS};
+        let state = PassState { depth_write: true, cull: if two_sided { CullKey::NONE } else { CullKey::BACK }, ..PassState::default() };
+        self.add_generate_pass(shaders, definition, method, spec, depth, Z_PREPASS, state, &[ALBEDO, LIT, SINGLE_PASS])
+    }
+
+    /// `entry`'s `shadow_generate` pass under `state`: the method's own
+    /// where it alpha-tests and translates, else the vertex stage of the
+    /// first of `depth_from` the material has, with no pixel stage. Only an
+    /// opaque, non-decal method with the rmdf entry takes one; once.
+    #[allow(clippy::too_many_arguments)]
+    fn add_generate_pass(&mut self, shaders: &mut ReachShaders, definition: &blam_tags::render_method::RenderMethodDefinition, method: &RenderMethod, spec: &ReachVertexSpec, depth: DepthConvention, entry: EntryName, state: PassState, depth_from: &[EntryName]) -> bool {
         use crate::render::render_lightmap_shadows::alpha_tested;
         let options: Vec<usize> = method.options.iter().map(|option| (*option).max(0) as usize).collect();
-        if self.gen3.blend != AlphaBlendMode::Opaque || self.gen3.decal || self.albedo_decal || !definition.entry_points.iter().any(|e| e == "shadow_generate") || self.entry_pass(SHADOW_GENERATE).is_some() {
+        if self.gen3.blend != AlphaBlendMode::Opaque || self.gen3.decal || self.albedo_decal || !definition.entry_points.iter().any(|e| e == "shadow_generate") || self.entry_pass(entry).is_some() {
             return false;
         }
-        let state = crate::render::render_lightmap_shadows_reach::shadow_generate_state(0.0, 0.0);
         if alpha_tested(definition, &options) {
             let groups = sampler_groups(&self.gen3);
             let states: Vec<(&str, u32)> = groups.iter().map(|(name, id)| (name.as_str(), *id)).collect();
             if let Ok((vertex, fragment @ Some(_), interface, made)) = translate_entry(shaders, definition, &options, "shadow_generate", spec, depth, &states) {
                 self.stages.extend(made);
                 let pass = PassRef { vertex, fragment, layout: spec.layout.id(), interface: Some(interface.clone()), state };
-                self.passes.push(EntryPass { entry: SHADOW_GENERATE, pass, interface });
-                self.entries.push((SHADOW_GENERATE, "shadow_generate".to_owned()));
+                self.passes.push(EntryPass { entry, pass, interface });
+                self.entries.push((entry, "shadow_generate".to_owned()));
                 return true;
             }
         }
-        let Some(source) = self.entry_pass(ALBEDO).or_else(|| self.entry_pass(LIT)).cloned() else {
+        let Some(source) = depth_from.iter().find_map(|&from| self.entry_pass(from)).cloned() else {
             return false;
         };
         let pass = PassRef { vertex: source.pass.vertex, fragment: None, layout: source.pass.layout, interface: source.pass.interface, state };
-        self.passes.push(EntryPass { entry: SHADOW_GENERATE, pass, interface: source.interface });
-        self.entries.push((SHADOW_GENERATE, "shadow_generate (depth only)".to_owned()));
+        self.passes.push(EntryPass { entry, pass, interface: source.interface });
+        self.entries.push((entry, "shadow_generate (depth only)".to_owned()));
         true
     }
 
@@ -1501,7 +1538,7 @@ impl ReachMaterial {
     }
 
     /// Each level instance's analytical light (`set_lightmap_analytical_light_constants`'s
-    /// light: [`level_analytical_light`]), by scene instance; a draw of an
+    /// light: [`level_analytical_light`](blam_sim::render::render_objects_static_lighting_reach::level_analytical_light)), by scene instance; a draw of an
     /// instance not in the map reads the sky's light as before.
     pub fn set_instance_lights(&self, lights: Arc<InstanceLights>) {
         *self.instance_lights.lock().unwrap_or_else(PoisonError::into_inner) = Some(lights);
@@ -1584,7 +1621,7 @@ impl ReachMaterial {
         // Reach: that function tests the flags' bit 0 alone, where Halo 3's
         // (Ares `render_method_submit.cpp`) sets the custom setting's
         // constants (`set_atmosphere_constants_by_index`).
-        let fog = if draw.stage == REACH_DEPTH_READ_STAGE && self.fogged { *self.fog.lock().unwrap_or_else(PoisonError::into_inner) } else { None };
+        let fog = if reads_transparent_globals(draw.stage) && self.fogged { *self.fog.lock().unwrap_or_else(PoisonError::into_inner) } else { None };
         // `BABOON_REACH_DIAG=nofog` (tests only): the transparents' fog off,
         // for an A/B of a frame with and without it.
         #[cfg(test)]
@@ -1799,10 +1836,10 @@ impl MaterialPasses for ReachMaterial {
         // The textures read no global (`pass_textures`): none looked up.
         let mut textures = self.pass_textures(&pass.interface, &self.draw_values(draw, entry, &[]), self.draw_cubemap(draw).as_ref(), canonical(entry) == DYNAMIC_LIGHT);
         let level = self.object.lock().unwrap_or_else(PoisonError::into_inner).is_none();
-        if level && draw.stage == REACH_DEPTH_READ_STAGE && reach_depth_constants(draw.view).is_some() {
+        if level && reads_transparent_globals(draw.stage) && reach_depth_constants(draw.view).is_some() {
             bind_depth_buffer(&pass.interface, &mut textures);
         }
-        if draw.stage == REACH_DEPTH_READ_STAGE && self.fogged && self.fog.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+        if reads_transparent_globals(draw.stage) && self.fogged && self.fog.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
             bind_fog_table(&pass.interface, &mut textures);
         }
         textures

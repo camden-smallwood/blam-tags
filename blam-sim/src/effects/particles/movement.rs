@@ -158,7 +158,7 @@ const REACH_LOOK_AHEAD: f32 = 5.0;
 /// ([`REACH_COLLIDER_DEFAULTS`]); 5 and 6 forced to constants 0 and 10, the
 /// far kept past the near (`fully_index_parameters_and_postprocess`: a
 /// property authored forced-constant keeps its value; the kit's tags force
-/// none [inferred]).
+/// none \[inferred\]).
 pub fn read_reach_collider(
     reader: &TagLoader,
     emitter: TagStruct<'_>,

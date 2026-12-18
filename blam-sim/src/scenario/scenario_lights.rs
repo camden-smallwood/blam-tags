@@ -5,7 +5,7 @@
 //! points) and its skies, read for the debug views (`blam_render::objects::lights`
 //! draws them). Orientation follows Halo 3: zero rotation points the light
 //! along `euler_basis`'s third row, its up along the second (Ares
-//! `lights.cpp:968–1039`); Halo 2 is taken to be the same **[U]**.
+//! `lights.cpp:968–1039`); Halo 2 is taken to be the same **\[U\]**.
 //!
 //! The owning-tag readers ([`OwnerTags`], [`with_element`]) are shared with
 //! `sound::sound_scenery`.

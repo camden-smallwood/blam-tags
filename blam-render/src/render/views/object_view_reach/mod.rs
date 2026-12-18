@@ -713,7 +713,7 @@ impl ReachObjectScene {
         self.bake_with(frame, size, screen, &ObjectFrameGlobals::default());
     }
 
-    /// [`Self::bake`] with what the object's features hand the passes
+    /// `Self::bake` with what the object's features hand the passes
     /// (`ReachGame::inline_lights` and `lit_values`): the inline lights as
     /// `simple_light_count` and `simple_lights` (`ReachPassHooks`), the self
     /// shadow's mask enabled (`shadow_mask_enabled`, for every material but a

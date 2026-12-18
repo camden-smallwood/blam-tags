@@ -17,9 +17,9 @@
 //!    contrast and the tone curve, sRGB-encoded, laid premultiplied over the
 //!    background on the LDR target.
 //!
-//! This is the plain look. [`super::object_features`] (SW-H3, SW-H3b) builds
+//! This is the plain look. [`features`] (SW-H3, SW-H3b) builds
 //! on it: albedo decals, the self shadow and its apply
-//! ([`super::self_shadow`]), the object's dynamic lights, particles and
+//! ([`crate::render::render_lightmap_shadows`]), the object's dynamic lights, particles and
 //! bloom ([`halo3_object_scene_with`] builds the materials those need,
 //! [`Halo3ObjectScene::bake_lit`] hands them the frame's lights and self
 //! shadow), SW-H3c's PRT parts and active camo, and S2-H3's camo sort
@@ -475,7 +475,7 @@ pub fn halo3_object_scene(source: &TagSource, frame: &ModelGpuFrame, shaders: &m
     halo3_object_scene_with(source, frame, shaders, depth, Halo3MaterialExtras::default())
 }
 
-/// [`halo3_object_scene`] with the materials built for `extras` (SW-H3's
+/// `halo3_object_scene` with the materials built for `extras` (SW-H3's
 /// featured frame: decals and the object lights' passes).
 pub fn halo3_object_scene_with(
     source: &TagSource,
@@ -696,7 +696,7 @@ impl Halo3ObjectScene {
         self.bake_lit(frame, size, &Arc::from([]));
     }
 
-    /// [`Self::bake`], the materials' `dynamic_light` passes drawing
+    /// `Self::bake`, the materials' `dynamic_light` passes drawing
     /// `lights` (the frame's lit object lights, in stage order), and their
     /// self shadow passes the frame's self shadow
     /// ([`Halo3SelfShadow::of_frame`]: off unless `frame.self_shadow`).
@@ -882,7 +882,7 @@ fn vertex_color_bytes(preview: &blam_sim::models::models::LoadedRenderModel) -> 
 /// Where [`Halo3ObjectMeshes`]' time went, summed over its builds.
 #[derive(Debug, Clone, Default)]
 pub struct Halo3ObjectMeshStats {
-    /// Calls of [`Halo3ObjectMeshes::build`] (one per distinct model and mask).
+    /// Calls of `Halo3ObjectMeshes::build` (one per distinct model and mask).
     pub builds: u32,
     /// Render models loaded (one per distinct model).
     pub models_loaded: u32,
@@ -975,7 +975,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
         self.build_posed(scene, model, regions, None)
     }
 
-    /// [`Self::build`] with the vertices posed by `pose` (skinning rows,
+    /// `Self::build` with the vertices posed by `pose` (skinning rows,
     /// object space; `objects::pose_preview_vertices`) in meshes of their own.
     pub fn build_posed(&mut self, scene: &mut Scene, model: &Halo3ObjectModel, regions: &RegionMask, pose: Option<&[[f32; 4]]>) -> Vec<(MeshId, [f32; 12])> {
         match self.try_build(scene, model, regions, pose) {

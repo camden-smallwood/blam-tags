@@ -12,7 +12,7 @@
 //!   wrapping as its image says, trilinear); an unmapped stage samples black
 //!   (`black_flat`); then the frame's depth for the soft fade (the GL
 //!   preview's depth copy), or black where the game has none (Halo 2).
-//! - **Block**: [`particle_block`] from the draw's view.
+//! - **Block**: [`particle_block_with_fog`](crate::effects::particle_emitter::particle_block_with_fog) from the draw's view.
 //! - **Corners**: the draw's storage buffer, from its [`CornerFeed`] for the
 //!   draw's view (the GL preview builds its quads from the view each frame).
 //! - **Sort**: the system's layer, and its sort bias as the offset

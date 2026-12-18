@@ -15,7 +15,7 @@
 //! | 13 | screen-space lights | [`H4Slot::Lights`] |
 //! | 14 | post-lighting decals, water | [`H4Slot::PostLighting`] |
 //! | 15 | screen fog (explicit 128) | [`H4Slot::Fog`] |
-//! | 16 | transparents: sky's, then the sorted list (with the effects and patchy fog) | [`H4Slot::Transparents`], then `transparents` ([`TRANSPARENT`], [`TRANSPARENTS_SELECT`]) far to near |
+//! | 16 | transparents: sky pass 2 (its own sort, first), then the misc transparents, the effects and the sorted list (with patchy fog) | [`REACH_SKY_TRANSPARENTS_STAGE`] (the sky's blended parts, far to near), [`H4Slot::Transparents`], then `transparents` ([`TRANSPARENT`], [`SORTED_TRANSPARENTS_SELECT`]) far to near |
 //! | 17 | distortion, lens flares | [`H4Slot::Flares`] |
 //! | 18 | post: bloom, composite | Halo 4's composite on the screen quad ([`crate::render::views::object_view_halo4::H4Composite`]) |
 //!
@@ -65,8 +65,11 @@ use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::TargetRef;
 use crate::render::{ClearValues, DrawOrder, FrameDesc, PassFilter, Select, StageDesc, StageKind, StageView, TargetDesc, TargetSet};
 
-pub use crate::render_methods::render_method_submit_halo4::{ALBEDO, ALBEDO_TARGET, NORMAL_TARGET};
+pub use crate::render_methods::render_method_submit_halo4::{ALBEDO, ALBEDO_AS_DECAL, ALBEDO_TARGET, NORMAL_TARGET};
 use blam_sim::render::lighting_interface_halo4::{analytic_light_value, probe_sh_constants};
+
+/// Stage 6's blended instance parts drawn as decals ([`ALBEDO_AS_DECAL`]).
+pub const ALBEDO_AS_DECAL_STAGE: &str = "albedo as decal";
 
 /// Stage 11: the part's lit entry ([`structure_technique`](crate::render::render_structure_halo4::structure_technique)).
 pub const STATIC_LIGHTING: EntryName = EntryName("halo4_static_lighting");
@@ -141,8 +144,39 @@ pub use crate::render::views::render_player_view::SCENE_DRAWABLES as LEVEL_TAGS;
 /// (`level_shield`, [`DrawableTags::SHIELD`]).
 pub use crate::render::views::render_player_view_reach::TRANSPARENTS_SELECT;
 
+/// Halo 4's and H2AMP's sorted transparents leave the sky out, and the
+/// sky's blended parts draw before everything else in the transparents, in
+/// their own sort: Reach's rule, and Reach's stage and select set.
+/// `c_player_view::render_transparents` (midnight_tag_debug X `0x82B15340`;
+/// halo4_tag_test M `0x1408B8DB0`; halo2a_tag_test A `0x1408B5BF0`) submits
+/// the default atmosphere, then calls
+/// `c_object_renderer::submit_and_render_sky(2, …)` (X `0x82A12848`, M
+/// `0x1408F7BC0`, A `0x1408F5310`) before `render_misc_transparents`,
+/// `render_effects`, `c_transparency_renderer::sort` and `render`; its pass
+/// 2 (`c_object_renderer::render_transparents`, X `0x83B20D78`; inline in
+/// M and A) queues the sky's blended parts, then sorts and renders them at
+/// once. In the shared sort the sky sorted at its origin, often behind the
+/// eye (the nearest key), so its clouds drew last, over waterfalls and
+/// effects along the skyline.
+pub use crate::render::views::render_player_view_reach::{REACH_SKY_TRANSPARENTS_STAGE, SORTED_TRANSPARENTS_SELECT};
+
 // Reach's level draw stage (same tags, same shape).
 use crate::render::views::render_player_view_reach::draw;
+
+/// Where `c_player_view::render_transparents` (X `0x82B15340`, M
+/// `0x1408B8DB0`, A `0x1408B5BF0`) begins in `stages`: the sky's sort
+/// ([`REACH_SKY_TRANSPARENTS_STAGE`]), else the sorted transparents, else
+/// the end. What `c_player_view::render` (M `0x1408B63C0`) draws before
+/// that call (the water, stage 14; the fog table and the screen fog, stage
+/// 15) goes here, so the sky's blended parts read the fog table drawn this
+/// frame and the water copies the scene before them.
+pub fn render_transparents_at(stages: &[StageDesc]) -> usize {
+    stages
+        .iter()
+        .position(|s| s.name == REACH_SKY_TRANSPARENTS_STAGE)
+        .or_else(|| stages.iter().position(|s| s.name == "transparents"))
+        .unwrap_or(stages.len())
+}
 
 /// Halo 4's level frame (see the module doc): the lit target cleared to
 /// `lit_clear`, the composite drawn on scene instance `screen` (the screen
@@ -165,6 +199,10 @@ pub fn h4_level_frame(screen: u32, lit_clear: [f64; 4], mut layers: Vec<(H4Slot,
     }];
     stages.extend(take(H4Slot::Decorators));
     stages.push(draw("albedo", set(vec![ALBEDO_TARGET, NORMAL_TARGET]), PassFilter::Opaque, ALBEDO));
+    // The shadowed transparents as decals (`RenderShadowedTransparents(…,
+    // 8)`, [`ALBEDO_AS_DECAL`]): after the structure, objects and sky,
+    // before the albedo decals; depth tested, not written.
+    stages.push(StageDesc { depth_read_only: true, ..draw(ALBEDO_AS_DECAL_STAGE, set(vec![ALBEDO_TARGET, NORMAL_TARGET]), PassFilter::Transparent, ALBEDO_AS_DECAL) });
     stages.extend(take(H4Slot::Albedo));
     stages.push(StageDesc {
         name: "shadow mask",
@@ -184,9 +222,15 @@ pub fn h4_level_frame(screen: u32, lit_clear: [f64; 4], mut layers: Vec<(H4Slot,
     stages.extend(take(H4Slot::Lights));
     stages.extend(take(H4Slot::PostLighting));
     stages.extend(take(H4Slot::Fog));
+    // The sky's blended parts first, in their own sort
+    // ([`REACH_SKY_TRANSPARENTS_STAGE`]); depth read-only, as the
+    // transparents', so their fog and depth fade read it.
+    let mut sky = draw(REACH_SKY_TRANSPARENTS_STAGE, set(vec![TargetRef::Hdr]), PassFilter::Transparent, TRANSPARENT);
+    sky.select.tags = DrawableTags::SKY;
+    stages.push(StageDesc { depth_read_only: true, order: DrawOrder::BackToFront, ..sky });
     stages.extend(take(H4Slot::Transparents));
     let mut transparents = draw("transparents", set(vec![TargetRef::Hdr]), PassFilter::Transparent, TRANSPARENT);
-    transparents.select.tags = TRANSPARENTS_SELECT;
+    transparents.select.tags = SORTED_TRANSPARENTS_SELECT;
     stages.push(StageDesc { depth_read_only: true, order: DrawOrder::BackToFront, ..transparents });
     stages.extend(take(H4Slot::Flares));
     // The composite's block holds no view (`H4Composite::draw_block`), so the
@@ -685,7 +729,7 @@ mod tests {
     #[test]
     fn the_table_follows_the_games_order() {
         let frame = h4_level_frame(7, DEFAULT_LIT_CLEAR, Vec::new());
-        assert_eq!(names(&frame), ["clear", "albedo", "shadow mask", "static lighting", "transparents", "composite"]);
+        assert_eq!(names(&frame), ["clear", "albedo", ALBEDO_AS_DECAL_STAGE, "shadow mask", "static lighting", REACH_SKY_TRANSPARENTS_STAGE, "transparents", "composite"]);
         let stage = |name: &str| frame.stages.iter().find(|stage| stage.name == name).unwrap();
         assert_eq!(stage("albedo").targets.color, [ALBEDO_TARGET, NORMAL_TARGET]);
         assert!(stage("albedo").clear.is_none() && !stage("albedo").depth_read_only);
@@ -714,6 +758,33 @@ mod tests {
     }
 
 
+    /// `render_albedo` (X `0x82B1AC70`) draws the shadowed transparents as
+    /// decals after the structure, objects and sky and before the albedo
+    /// decals (H4Slot::Albedo), into the albedo and normal targets, depth
+    /// tested and not written, selecting blended parts that answer
+    /// [`ALBEDO_AS_DECAL`] alone; under `RenderShadowedTransparents(…, 8)`'s
+    /// colour writes (RGB on the albedo, red and green on the normal) and the
+    /// material's blend.
+    #[test]
+    fn as_decal_transparents_draw_into_the_albedo_before_the_decals() {
+        use crate::render_methods::render_method_submit_halo4::albedo_as_decal_state;
+        use blam_tags::render_method::AlphaBlendMode;
+        let frame = h4_level_frame(0, DEFAULT_LIT_CLEAR, vec![(H4Slot::Albedo, StageDesc { name: "decals", ..StageDesc::default() })]);
+        let at = |name| names(&frame).iter().position(|known| *known == name).unwrap();
+        assert!(at("albedo") < at(ALBEDO_AS_DECAL_STAGE) && at(ALBEDO_AS_DECAL_STAGE) < at("decals") && at("decals") < at("shadow mask"));
+        let stage = &frame.stages[at(ALBEDO_AS_DECAL_STAGE)];
+        assert_eq!((stage.select.pass, stage.entry, stage.depth_read_only, stage.clear), (PassFilter::Transparent, ALBEDO_AS_DECAL, true, None));
+        assert_eq!(stage.targets.color, [ALBEDO_TARGET, NORMAL_TARGET]);
+        assert!(stage.select.tags.intersects(DrawableTags::INSTANCE));
+        let state = albedo_as_decal_state(AlphaBlendMode::AlphaBlend, false);
+        let (rgb, red_green) = (wgpu::ColorWrites::COLOR.bits() as u8, (wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN).bits() as u8);
+        assert_eq!(state.write_mask, [rgb, red_green, 0, 0]);
+        assert!(!state.depth_write);
+        let lit = crate::render_methods::render_method_submit::pass_state(crate::render_methods::render_method_submit_halo4::LIT, AlphaBlendMode::AlphaBlend, false);
+        assert_eq!(state.blend[0], lit.blend[0], "the material's own blend");
+        assert_ne!(state.blend[0], crate::rasterizer::rasterizer_states::BlendKey::NONE);
+    }
+
     /// Layers land after their stage and before the next.
     #[test]
     fn layers_land_at_their_slots() {
@@ -722,6 +793,56 @@ mod tests {
         let at = |name| names(&frame).iter().position(|known| *known == name).unwrap();
         assert!(at("clear") < at("decorators") && at("decorators") < at("albedo"), "stage 5 writes the albedo before stage 6");
         assert!(at("static lighting") < at("lights") && at("lights") < at("water") && at("water") < at("transparents"));
+    }
+
+    /// `render_transparents`' order, Halo 4's and H2AMP's alike: the sky's
+    /// blended parts in their own sort, first, then a layer at the
+    /// transparents' slot (patchy fog's sheets, the particles), then the
+    /// sorted list. The sky's stage selects the sky alone and the sorted one
+    /// everything else but the sky (the control: particles, structure,
+    /// instances, objects, patchy fog and shields stay in it), so no sky
+    /// part can sort after an effect.
+    #[test]
+    fn the_sky_transparents_draw_first_in_their_own_sort() {
+        use blam_tags::game::GameId;
+        let layer = |name| StageDesc { name, ..StageDesc::default() };
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let frame = with_engine_clears(h4_level_frame(0, default_lit_clear(game), vec![(H4Slot::Transparents, layer("particles")), (H4Slot::Fog, layer("screen fog"))]), game);
+            let at = |name: &str| frame.stages.iter().position(|stage| stage.name == name).unwrap();
+            assert!(at("screen fog") < at(REACH_SKY_TRANSPARENTS_STAGE), "{game:?}: the atmosphere is submitted before the sky");
+            assert!(at(REACH_SKY_TRANSPARENTS_STAGE) < at("particles") && at("particles") < at("transparents"), "{game:?}");
+            let sky = &frame.stages[at(REACH_SKY_TRANSPARENTS_STAGE)];
+            let sorted = &frame.stages[at("transparents")];
+            assert_eq!(sky.select.tags, DrawableTags::SKY);
+            assert_eq!((sky.select.pass, sky.entry, sky.order, sky.depth_read_only), (PassFilter::Transparent, TRANSPARENT, DrawOrder::BackToFront, true));
+            assert_eq!(sky.targets.color, [TargetRef::Hdr]);
+            assert!(!sorted.select.tags.intersects(DrawableTags::SKY), "{game:?}: no sky part in the sorted list");
+            for kept in [DrawableTags::PARTICLES, DrawableTags::STRUCTURE, DrawableTags::INSTANCE, DrawableTags::OBJECT, DrawableTags::PATCHY_FOG, DrawableTags::SHIELD] {
+                assert!(sorted.select.tags.intersects(kept), "{game:?}: control: {kept:?} stays in the sorted list");
+            }
+        }
+    }
+
+    /// What `c_player_view::render` draws before `render_transparents` (the
+    /// water, the fog table and the screen fog, inserted per view) goes
+    /// before the sky's sort, which reads the fog table: inserted at the
+    /// sorted list, between the two, the sky read last frame's table (or
+    /// none) and ca_sanctuary's picture changed with no time passing. The
+    /// control: a frame without the sky's stage falls back to the sorted
+    /// list, and one without either to the end.
+    #[test]
+    fn what_render_draws_before_the_transparents_goes_before_the_skys_sort() {
+        let frame = h4_level_frame(0, DEFAULT_LIT_CLEAR, Vec::new());
+        let at = |stages: &[StageDesc], name: &str| stages.iter().position(|stage| stage.name == name).unwrap();
+        assert_eq!(render_transparents_at(&frame.stages), at(&frame.stages, REACH_SKY_TRANSPARENTS_STAGE));
+        let mut stages = frame.stages.clone();
+        stages.insert(render_transparents_at(&stages), StageDesc { name: "fog table", ..StageDesc::default() });
+        assert!(at(&stages, "fog table") < at(&stages, REACH_SKY_TRANSPARENTS_STAGE));
+        let mut without_sky = frame.stages;
+        without_sky.retain(|stage| stage.name != REACH_SKY_TRANSPARENTS_STAGE);
+        assert_eq!(render_transparents_at(&without_sky), at(&without_sky, "transparents"));
+        without_sky.retain(|stage| stage.name != "transparents");
+        assert_eq!(render_transparents_at(&without_sky), without_sky.len());
     }
 
     /// The game's formats, each target its own texture.
@@ -940,7 +1061,8 @@ pub mod level_compose {
 //! 12. **Instance imposters** (W8's `games::halo4::imposters`, W1c's
 //!     compose): the BSP connect's build, drawn per view in stage 5 after
 //!     the decorators, moved into the light by stage 12's composite (built
-//!     here when the decorators did not).
+//!     here when the decorators did not); only those whose instance's
+//!     cluster the view's walk reached (`H4Imposters::stages_in`).
 //! 13. **Forward spots** (W1c, `games::halo4::forward_lights`): the Dynamic
 //!     spots `RenderSpotlight` (X `0x83ADEC20`) does not draw screen-space,
 //!     each re-drawing what it reaches with the materials' own
@@ -992,7 +1114,8 @@ use crate::render::screen_postprocess_halo2::screen_instance;
 use crate::render::screen_postprocess_halo2::screen_quad;
 use crate::render::views::render_player_view::BitmapSource;
 use crate::render::views::render_player_view::LevelSource;
-use crate::render_methods::render_method_submit_halo4::ALBEDO;
+use crate::render_methods::render_method_submit_halo4::{ALBEDO, ALBEDO_AS_DECAL};
+use crate::render::views::render_player_view_halo4::render_transparents_at;
 use crate::render::views::render_player_view_halo4::BILINEAR_CLAMP;
 use crate::render::views::render_player_view_halo4::H4Bitmap;
 use crate::render::views::render_player_view_halo4::H4BspBindings;
@@ -1217,6 +1340,11 @@ pub struct Halo4Part {
     /// The camera's cluster (`VisibleLevel::start`), for the fog's
     /// atmosphere palette entry ([`Self::set_frame_cluster`]).
     pub cluster: std::sync::Mutex<Option<(u8, u16)>>,
+    /// The clusters the next frame's portal walk reached (`None`: every
+    /// cluster, the all-clusters view; [`Self::set_frame_clusters`]): the
+    /// instance and object imposters follow them (`H4Imposters::stages_in`,
+    /// `H4ObjectImposters::stage_in`).
+    pub frame_clusters: std::sync::Mutex<Option<Vec<(u8, u16)>>>,
     /// The decorators' winds and clock: the camera's BSP picks the wind.
     pub decorator_wind: Option<Arc<crate::decorators::decorators_halo4::H4DecoratorWind>>,
     /// What the materials' draws read beyond themselves.
@@ -1283,7 +1411,13 @@ pub struct Built {
     by_entry: HashMap<(&'static str, H4Vertex), Option<MaterialId>>,
     /// Whether its `material_shader` has flag bit 4 `is_volume_fog`.
     volume_fog: bool,
+    /// Whether its `Transparent Shadow Policy` is `render as decal (cheap)`
+    /// ([`ALBEDO_AS_DECAL`]).
+    as_decal: bool,
 }
+
+/// The technique of entry 24, which [`ALBEDO_AS_DECAL`] draws.
+pub const AS_DECAL_TECHNIQUE: &str = "single_pass_as_decal";
 
 /// The lit technique a part of `blend` draws with for lighting `entry`:
 /// opaque parts their static entry; blended parts the single-pass twin of
@@ -1293,6 +1427,12 @@ pub fn lit_technique(blend: AlphaBlendMode, entry: Halo4Entry, has: &mut dyn FnM
     if blend == AlphaBlendMode::Opaque {
         return structure_technique(entry, has);
     }
+    single_pass_technique(entry, has)
+}
+
+/// The single-pass twin of lighting `entry` a part drawn among the
+/// transparents takes (pass 7's map, [`lit_technique`]'s blended choice).
+pub fn single_pass_technique(entry: Halo4Entry, has: &mut dyn FnMut(&str) -> bool) -> (&'static str, bool) {
     let twin = match entry {
         Halo4Entry::StaticPerVertex | Halo4Entry::StaticPerVertexAo => "single_pass_per_vertex",
         Halo4Entry::StaticProbe | Halo4Entry::VertexColorLighting => "single_pass_single_probe",
@@ -1483,13 +1623,20 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
 
     // 2. Materials, resolved on first use.
     let mut built: HashMap<(u8, u16), Built> = HashMap::new();
-    let mut material_for = |scene: &mut LevelScene, stats: &mut Halo4ComposeStats, notes: &mut Vec<String>, bsp: u8, material: u16, entry: Halo4Entry, vertex: H4Vertex| -> Option<(MaterialId, PartKind, bool)> {
+    // `instance`: the part is an instanced geometry instance's (only
+    // `render_instance_part` reads the transparent shadow policy; a
+    // cluster's blended part is always a sorted transparent).
+    let mut material_for = |scene: &mut LevelScene, stats: &mut Halo4ComposeStats, notes: &mut Vec<String>, bsp: u8, material: u16, entry: Halo4Entry, vertex: H4Vertex, instance: bool| -> Option<(MaterialId, PartKind, bool)> {
         let slot = built.entry((bsp, material)).or_insert_with(|| {
             stats.materials += 1;
             let reference = level.bsps.iter().find(|b| b.index == bsp).and_then(|b| b.structure.materials.get(usize::from(material)));
             // (the resolve, whether its shader is volume fog)
+            let mut as_decal = false;
             let resolved = reference.and_then(|reference| {
                 let tag = reader.load(&reference.path, "material", *b"mat ").map_err(|error| notes.push(format!("{}: {error}", reference.path))).ok()?;
+                // `c_material::GetTransparentPolicy` (X `0x82A182C8`), which
+                // `render_instance_part` reads (see `ALBEDO_AS_DECAL`).
+                as_decal = tag.root().read_enum_name("Transparent Shadow Policy").as_deref() == Some("render as decal (cheap)");
                 let shader = blam_tags::material::Material::from_tag(&tag).shader;
                 // `c_material_shader::TestShaderFlag(shader, 4)` (M
                 // `render_instance_part` 0x14088D060).
@@ -1523,7 +1670,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
                 stats.materials_failed += 1;
             }
             let volume_fog = resolved.as_ref().is_some_and(|(_, fog)| *fog);
-            Built { resolved: resolved.map(|(resolved, _)| resolved), by_entry: HashMap::new(), volume_fog }
+            Built { resolved: resolved.map(|(resolved, _)| resolved), by_entry: HashMap::new(), volume_fog, as_decal }
         });
         let (gen3, shader) = slot.resolved.clone()?;
         if slot.volume_fog {
@@ -1554,8 +1701,40 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
             }))?;
             return Some((id, PartKind::Transparent, false));
         }
-        let (technique, deviation) = lit_technique(gen3.blend, entry, &mut |technique| shaders.has_technique(&shader, technique));
-        let kind = if gen3.blend == AlphaBlendMode::Opaque { PartKind::Opaque } else { PartKind::Transparent };
+        // A blended instance part of a `render as decal (cheap)` material
+        // draws `single_pass_as_decal` into the albedo (pass 21, entry 24:
+        // `ALBEDO_AS_DECAL`), not among the sorted transparents.
+        if instance && slot.as_decal && gen3.blend != AlphaBlendMode::Opaque && shaders.has_technique(&shader, AS_DECAL_TECHNIQUE) {
+            let id = (*slot.by_entry.entry((AS_DECAL_TECHNIQUE, vertex)).or_insert_with(|| {
+                match H4Material::with_entries(&mut shaders, &shader, gen3.clone(), &[(ALBEDO_AS_DECAL, AS_DECAL_TECHNIQUE)], &[vertex], DepthConvention::Direct, false) {
+                    Ok(material) => {
+                        material.set_level(globals.clone());
+                        stats.built += 1;
+                        let id = MaterialId(scene.scene.materials.len() as u32);
+                        scene.scene.materials.push(MaterialEntry { passes: Arc::new(material) });
+                        Some(id)
+                    }
+                    Err(why) => {
+                        notes.push(format!("{shader} {AS_DECAL_TECHNIQUE}: {why}"));
+                        None
+                    }
+                }
+            }))?;
+            return Some((id, PartKind::Transparent, false));
+        }
+        // ZAN-FOG: an instance's opaque part whose material disables the
+        // atmosphere fog goes to the transparency list, through its
+        // single-pass twin, and nowhere else (`render_instance_part`, X360
+        // 0x82AA0290: deferred only for `IsOpaque && !IsNoFog`, queued for
+        // `IsTransparent || IsNoFog`). Clusters keep their passes
+        // (`render_cluster` reads no fog flag).
+        let among_transparents = instance && gen3.blend == AlphaBlendMode::Opaque && gen3.h4().is_some_and(|submit| submit.draws_opaque_among_transparents());
+        let (technique, deviation) = if among_transparents {
+            single_pass_technique(entry, &mut |technique| shaders.has_technique(&shader, technique))
+        } else {
+            lit_technique(gen3.blend, entry, &mut |technique| shaders.has_technique(&shader, technique))
+        };
+        let kind = if gen3.blend == AlphaBlendMode::Opaque && !among_transparents { PartKind::Opaque } else { PartKind::Transparent };
         let id = (*slot.by_entry.entry((technique, vertex)).or_insert_with(|| {
             let mut wanted: Vec<(EntryName, &'static str)> = Vec::new();
             if kind == PartKind::Opaque {
@@ -1610,7 +1789,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         let mut instance_entry = None;
         for part in level_mesh.parts.iter().filter(|part| part.part_type != GeometryPartType::LightmapOnly) {
             let part_entry = entry.unwrap_or_else(|| cluster_entry(lightmapped, part.flags.per_vertex_lightmap_part));
-            let Some((material, kind, deviation)) = material_for(scene, &mut stats, &mut notes, bsp.index, part.material_index, part_entry, vertex) else { continue };
+            let Some((material, kind, deviation)) = material_for(scene, &mut stats, &mut notes, bsp.index, part.material_index, part_entry, vertex, entry.is_some()) else { continue };
             stats.deviations += usize::from(deviation);
             instance_entry.get_or_insert(part_entry);
             parts.push(crate::render::render_mesh::MeshPart {
@@ -1888,14 +2067,13 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         object_shadows = (built.drawn > 0).then_some(made);
         step("halo4 object shadows", &mut timings);
 
-        // 9. Lens flares: the flags' and the attachments'.
-        let mut sources = halo4_flare_sources(level, &objects, &assembly.lens_flares, &provider, crate::host::render_sim_rules(Some(provider.game())));
+        // 9. Lens flares: the flags', the attachments' and the objects' lights'.
+        let (mut sources, riding) = halo4_flare_sources(level, &objects, &assembly.lens_flares, &provider, &reader, crate::host::render_sim_rules(Some(provider.game())));
         halo4_effect_flag_flares(&mut sources, &assembly.effects, &provider);
         notes.extend(sources.warnings.iter().take(20).map(|w| format!("flares: {w}")));
         stats.flare_sources = sources.sources.len();
         kept_objects = Arc::new(objects.clone());
         if !sources.sources.is_empty() {
-            let riding = vec![None; sources.sources.len()];
             let (base, first_mesh) = (scene.scene.instances.len() as u32, scene.scene.meshes.len() as u32);
             let (made, layer) = ReachFlares::new(sources, riding, &tag_source, frame_targets().len() as u32, base);
             merge_layer(scene, layer, first_mesh, FLARE_LAYER);
@@ -2250,9 +2428,13 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         let (mut imposters, built) = h4_imposters_layer(&mut scene.scene, &found, &tag_source, &mut shaders);
         imposters.selection.lod = Some(lod);
         imposters.selection.group_unscaled_by_view = true;
+        // Each imposter follows its instance's cluster through the walk
+        // (`AddInstanceGroupsToVisibilityViaFrusta` per visible cluster);
+        // its fade stays the build's.
+        let linked = imposters.selection.link_clusters(&scene.scene, &scene.origins);
         name_layer(scene, IMPOSTER_LAYER, first_instance..scene.scene.instances.len() as u32, first_mesh);
         notes.extend(built.notes.iter().take(20).cloned());
-        notes.push(format!("imposters: {:?}; {faded} instance fades from the build", built.placed));
+        notes.push(format!("imposters: {:?}; {faded} instance fades from the build; {linked} imposters linked to their instances' clusters", built.placed));
         stats.imposters = built.placed.imposters;
         if built.placed.imposters > 0 {
             if !stats.single_pass_composite {
@@ -2291,7 +2473,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
     }
 
     // 10. Particles (W2): effect scenery and the flagged effects, drawn in
-    // the sorted transparents (`TRANSPARENTS_SELECT`).
+    // the sorted transparents (`SORTED_TRANSPARENTS_SELECT`).
     let mut effects = None;
     if let Some(assembly) = assembly {
         let (first_mesh, first_instance) = (scene.scene.meshes.len() as u32, scene.scene.instances.len() as u32);
@@ -2508,13 +2690,14 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
     frame.shaders.extend(shaft_shaders);
     if let Some(water) = &water {
         // Stage 14: the pre-water accumulation copied (`tex_ldr_buffer`),
-        // the water over the read-only depth, then its depth; before the
-        // transparents (the screen fog is inserted per view before them,
-        // so after the water, as M 0x1408B63C0 orders them).
+        // the water over the read-only depth, then its depth; before
+        // `render_transparents` (the sky's sort first: the screen fog is
+        // inserted per view before it, so after the water, as M
+        // 0x1408B63C0 orders them).
         let copy = frame.targets.len() as u32;
         frame.targets.push(water_scene_copy_target());
         water.set_scene_copy(copy);
-        let at = frame.stages.iter().position(|s| s.name == "transparents").unwrap_or(frame.stages.len());
+        let at = render_transparents_at(&frame.stages);
         for (k, (_, stage)) in water.stages().into_iter().enumerate() {
             frame.stages.insert(at + k, stage);
         }
@@ -2624,6 +2807,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         view: std::sync::Mutex::new(None),
         fog,
         cluster: std::sync::Mutex::new(None),
+        frame_clusters: std::sync::Mutex::new(None),
         decorator_wind: decorator_wind_held,
         lighting,
         camera_fx,
@@ -2692,6 +2876,14 @@ impl Halo4Part {
             && let Ok(mut bsp) = wind.camera_bsp.lock()
         {
             *bsp = cluster.map(|(bsp, _)| bsp);
+        }
+    }
+
+    /// The clusters the next frame's portal walk reached (`None`: every
+    /// cluster): the lead calls it beside [`Self::set_frame_cluster`].
+    pub fn set_frame_clusters(&self, clusters: Option<Vec<(u8, u16)>>) {
+        if let Ok(mut held) = self.frame_clusters.lock() {
+            *held = clusters;
         }
     }
 
@@ -2833,12 +3025,16 @@ impl Halo4Part {
         if let Some(imposters) = &self.imposters {
             // Stage 5, after the decorators and before the albedo (the
             // single-pass slot keeps the order given: M 0x1408B63C0).
+            // Only those whose instance's cluster the walk reached.
             let at = frame.stages.iter().position(|s| s.name == "albedo").unwrap_or(frame.stages.len());
-            for (k, (_, stage)) in imposters.stages(&view).into_iter().enumerate() {
+            let clusters = self.frame_clusters.lock().ok().and_then(|held| held.clone());
+            for (k, (_, stage)) in imposters.stages_in(&view, clusters.as_deref()).into_iter().enumerate() {
                 frame.stages.insert(at + k, stage);
             }
         }
-        if let Some(stage) = self.object_imposters.as_ref().and_then(|imposters| imposters.stage(&view)) {
+        // Only those whose object the walk reached (`H4ObjectImposters::visible_in`).
+        let clusters = self.frame_clusters.lock().ok().and_then(|held| held.clone());
+        if let Some(stage) = self.object_imposters.as_ref().and_then(|imposters| imposters.stage_in(&view, clusters.as_deref())) {
             // Stage 5, pass 7: after the instance imposters
             // (`c_imposter_renderer::render`, M 0x1408A2900), before the albedo.
             let at = frame.stages.iter().position(|s| s.name == "instance imposters").map(|i| i + 1).or_else(|| frame.stages.iter().position(|s| s.name == "albedo")).unwrap_or(frame.stages.len());
@@ -2863,8 +3059,10 @@ impl Halo4Part {
             frame.stages.insert(at, stage);
         }
         if let Some(fog) = &self.fog {
+            // Stage 15, before `render_transparents` and so before the
+            // sky's sort, which reads the fog table.
             let cluster = self.cluster.lock().ok().and_then(|held| *held);
-            let at = frame.stages.iter().position(|s| s.name == "transparents").unwrap_or(frame.stages.len());
+            let at = render_transparents_at(&frame.stages);
             for (k, stage) in fog.stages(view, cluster).into_iter().enumerate() {
                 frame.stages.insert(at + k, stage);
             }

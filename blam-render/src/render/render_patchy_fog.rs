@@ -502,7 +502,7 @@ pub fn multiply_add_blend() -> BlendKey {
 /// one part is transparent, so no opaque sky stage draws it), when the skya
 /// can draw it: a fog bitmap. Whether a frame draws it is the weighted
 /// density's ([`PatchyFogWeighted::draws`]), applied by
-/// [`patchy_fog_follow`] each frame. `None` (the note in `notes`) when the
+/// `patchy_fog_follow` each frame. `None` (the note in `notes`) when the
 /// skya has no fog bitmap or the pass does not translate.
 pub fn patchy_fog_layer(
     shaders: &mut Halo3Shaders,

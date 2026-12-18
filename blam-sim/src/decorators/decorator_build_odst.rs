@@ -668,7 +668,7 @@ pub fn odst_decorator_build(level: &Level, inputs: &OdstDecoratorInputs) -> Deco
 /// - unlit (`lit` false: the BSP has no lightmap, or `light_decorators`
 ///   is off) the colour is the linear tint, and a sun-only set's motion
 ///   byte 0;
-/// - the colour is packed by [`odst_encode_rgbe`].
+/// - the colour is packed by [`encode_rgbe_odst`].
 #[allow(clippy::too_many_arguments)]
 pub fn odst_light_instance(
     level: &Level,

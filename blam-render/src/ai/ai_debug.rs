@@ -23,13 +23,13 @@
 //! `ai_hint_definitions.cpp`: `user_hint_render_line_segment`,
 //! `user_hint_render_parallelogram`, `render_well_hint`, `render_flight_hint`,
 //! `render_sector_hint`, and its colour table `color_math.cpp`). Sapien's
-//! look for every other AI marker is not in the census or Ares **[U]**: the
+//! look for every other AI marker is not in the census or Ares **\[U\]**: the
 //! glyphs and colours there are Baboon's, from P2-A's shared glyphs.
 //!
-//! **[U] and choices.**
+//! **\[U\] and choices.**
 //! - Area kinds (Reach / Halo 4 "Render Ground / Vehicle / Aerial Areas",
 //!   tool window 228) are P2-F's `AreaKind` rule; Halo 4's "Decal Areas" is
-//!   not classified [U] and has no toggle (no dead toggle).
+//!   not classified \[U\] and has no toggle (no dead toggle).
 //! - Halo 2 / Halo 3 areas have no outline in the tag: an area draws as
 //!   spokes from the mean of its firing positions to each (Baboon's). Reach /
 //!   Halo 4 areas draw their sector outline as a prism from `sink` below to
@@ -93,7 +93,7 @@ pub mod colour {
     pub const UNRESOLVED: [u8; 4] = [150, 150, 150, 200];
 }
 
-/// Baboon's colour per AI marker kind ([U]: Sapien's are not in the census).
+/// Baboon's colour per AI marker kind (\[U\]: Sapien's are not in the census).
 pub const FIRING_POSITION_COLOUR: [u8; 4] = colour::ORANGE;
 pub const STARTING_POINT_COLOUR: [u8; 4] = colour::GREEN;
 pub const SPAWN_FORMATION_COLOUR: [u8; 4] = colour::DARKGREEN;

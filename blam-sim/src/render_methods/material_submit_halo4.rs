@@ -137,6 +137,10 @@ pub struct H4Submit {
     /// Samplers whose image a frame-index function picks, by uniform: the
     /// function's queue index and the bitmap's image count.
     frames: Vec<(String, usize, usize)>,
+    /// The material's `sort offset`: how much farther its transparent parts
+    /// sort (`GetMaterialTransparentSortOffset`, X360 0x82A7AA78, which
+    /// `render_object_mesh_parts` hands `add_transparent_mesh_part`).
+    sort_offset: f32,
 }
 
 /// Which hologram a material draws as (`shader_flags`' `IS_HOLOGRAM` and
@@ -219,7 +223,51 @@ impl H4Submit {
             hologram,
             post: None,
             frames: Vec::new(),
+            sort_offset: 0.0,
         }
+    }
+
+    /// With the material's `sort offset` ([`Self::sort_offset`]).
+    pub fn with_sort_offset(mut self, sort_offset: f32) -> Self {
+        self.sort_offset = sort_offset;
+        self
+    }
+
+    /// How much farther the material's transparent parts sort.
+    pub fn sort_offset(&self) -> f32 {
+        self.sort_offset
+    }
+
+    /// `c_material::GetIsNoFog` (X360 0x82AA0260): postprocess flag 7,
+    /// `disable atmosphere fog`, which `c_material::postprocess` (X360
+    /// 0x83A7BC40; H2AMP tag_test 0x14087FAD0 at 0x14088092C) sets on a
+    /// non-screen material whose `render flags` bit 0 is set under no
+    /// transparent shadow policy (the bake's `DISABLE_ATMOSPHERE_FOG`).
+    pub fn disables_atmosphere_fog(&self) -> bool {
+        self.baked.flags & postprocess_flags::DISABLE_ATMOSPHERE_FOG != 0
+    }
+
+    /// Whether the material's draws take the view's atmosphere fog:
+    /// `material_submit_volatile_per_shader` (X360 0x83B08008) calls
+    /// `enable_atmosphere(0, blended && !no fog)`, a blend mode other than
+    /// opaque and flag 7 clear. So an opaque material, and one that disables
+    /// the fog, draw with `s_atmosphere_fog_enable` 0 even among the
+    /// transparents: the H2AMP ca_zanzibar capture reads 0 on every sky
+    /// part (the ocean, opaque; the fake fog, island and city sheets,
+    /// blended with flag 7).
+    pub fn takes_atmosphere_fog(&self) -> bool {
+        self.alpha_blend_mode != AlphaBlendMode::Opaque && !self.disables_atmosphere_fog()
+    }
+
+    /// Whether an opaque part of the material draws among the transparents
+    /// instead of in the albedo and lighting passes: `render_object_mesh_parts`
+    /// (X360 0x82A9EC88; H2AMP tag_test 0x1408F3530) hands the transparency
+    /// list an opaque part whose material disables the fog
+    /// (`is_opaque && GetIsNoFog`), and draws it nowhere else. It is drawn
+    /// after the screen fog, so the fog never reaches it (ca_zanzibar's sky
+    /// background and sky ocean).
+    pub fn draws_opaque_among_transparents(&self) -> bool {
+        matches!(self.alpha_blend_mode, AlphaBlendMode::Opaque | AlphaBlendMode::OpaqueAlphaBlend) && self.disables_atmosphere_fog()
     }
 
     /// The material's bitmaps as the postprocess binds them (parameter,
@@ -784,6 +832,26 @@ mod tests {
     /// single-pass VS scales its inscatter by `vs_material_blend_constant.y`;
     /// left unset it was 0 and the fogged falls only darkened). The control:
     /// the PS's was already written.
+    /// ZAN-FOG: flag 7 (`disable atmosphere fog`) turns the fog off for a
+    /// blended material's draws and moves an opaque one's parts among the
+    /// transparents; an opaque material never takes the fog. Controls: a
+    /// blended material without the flag takes it, an opaque one without it
+    /// stays in the deferred passes.
+    #[test]
+    fn disable_atmosphere_fog_moves_opaque_parts_and_turns_the_fog_off() {
+        let submit = |mode: AlphaBlendMode, flags: u16| H4Submit::new(BakedMaterial { alpha_blend_mode: mode, flags, ..Default::default() }, 1, 23, None);
+        let no_fog = postprocess_flags::DISABLE_ATMOSPHERE_FOG;
+        assert!(submit(AlphaBlendMode::AlphaBlend, 0).takes_atmosphere_fog(), "the control: a blended material takes the fog");
+        assert!(!submit(AlphaBlendMode::AlphaBlend, no_fog).takes_atmosphere_fog());
+        assert!(!submit(AlphaBlendMode::Opaque, 0).takes_atmosphere_fog());
+        assert!(!submit(AlphaBlendMode::Opaque, no_fog).takes_atmosphere_fog());
+        assert!(submit(AlphaBlendMode::OpaqueAlphaBlend, 0).takes_atmosphere_fog(), "opaque_alpha_blend's fringe is blended");
+        assert!(submit(AlphaBlendMode::Opaque, no_fog).draws_opaque_among_transparents());
+        assert!(!submit(AlphaBlendMode::Opaque, 0).draws_opaque_among_transparents(), "the control: an opaque material keeps its deferred passes");
+        assert!(!submit(AlphaBlendMode::AlphaBlend, no_fog).draws_opaque_among_transparents(), "a blended one is among them already");
+        assert_eq!(submit(AlphaBlendMode::Opaque, 0).with_sort_offset(10.0).sort_offset(), 10.0);
+    }
+
     #[test]
     fn the_draw_writes_both_blend_constants() {
         let baked = BakedMaterial { alpha_blend_mode: AlphaBlendMode::AlphaBlend, ..Default::default() };

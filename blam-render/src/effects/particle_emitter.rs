@@ -257,7 +257,7 @@ pub fn particle_block_fogged(look: &SpriteShader, lighting: &[[f32; 4]; 10], (st
     particle_block_with_fog(look, lighting, (stops, illum), depth_fade, view, fog, None)
 }
 
-/// [`particle_block_fogged`] with Halo 2's particle fog (`h2`), which every
+/// `particle_block_fogged` with Halo 2's particle fog (`h2`), which every
 /// look of a Halo 2 set takes: its rows sit where Reach's LUT constants do
 /// (a Halo 2 draw has none), flagged by `fog[7].z`.
 pub fn particle_block_with_fog(

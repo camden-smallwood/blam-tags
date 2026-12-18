@@ -158,6 +158,16 @@ impl CollisionTestFlags {
     /// are parallel to the definition's `surfaces` and its triangle mapping;
     /// the `collision info`'s are a simplified physics shell.
     pub const RENDER_ONLY_BSPS: u32 = 0x1_0000;
+    /// Not a BSP walk bit: skip an instance whose definition's `collision
+    /// info` holds no surfaces, even when its `render bsp` would be tested.
+    /// Reach's `instanced_geometry_test_vector` (X `0x82F84058`) culls an
+    /// instance whose cull flags meet the test's
+    /// (`collision_compute_instance_cull_flags` X `0x82F8E460` always sets
+    /// bit 0; `collision_instance_cull_flags_from_instance` X `0x82F841D8`
+    /// sets it for a `render only` instance or a definition whose `collision
+    /// info` `surfaces` count, at +80, is 0). Halo 3's has no such cull
+    /// (halo3_cache_debug `0x829D2E28`).
+    pub const SKIP_INSTANCES_WITHOUT_COLLISION: u32 = 0x2_0000;
 
     pub const fn new(bits: u32) -> Self {
         CollisionTestFlags { bits }
@@ -178,6 +188,11 @@ impl CollisionTestFlags {
     /// Whether [`Self::RENDER_ONLY_BSPS`] is set.
     pub fn render_only_bsps(self) -> bool {
         self.has(Self::RENDER_ONLY_BSPS)
+    }
+
+    /// Whether [`Self::SKIP_INSTANCES_WITHOUT_COLLISION`] is set.
+    pub fn skip_instances_without_collision(self) -> bool {
+        self.has(Self::SKIP_INSTANCES_WITHOUT_COLLISION)
     }
 
     fn has(self, bit: u32) -> bool {
@@ -399,6 +414,45 @@ impl CollisionBspModel {
             None => walk.walk(0, 0),
         }
         walk.collected.unwrap_or_default()
+    }
+
+    /// The leaves a sphere reaches, in the order the walk meets them, 256
+    /// at most: at each node the back child alone when the centre is at
+    /// least `r` behind the plane, the front alone when at least `r` in
+    /// front, else the back then the front. Halo 2's
+    /// `collision_bsp_test_sphere` with no flags, as object placement calls
+    /// it (`halo2_tag_test` `0x86E9E0` → `0x600760` → `0x6001E0`, which
+    /// records every leaf index but NONE). The bsp3d nodes only: Halo 2's
+    /// BSPs have no kd supernodes.
+    pub fn sphere_leaves(&self, c: RealPoint3d, r: f32) -> Vec<u32> {
+        let mut out = Vec::new();
+        if !self.nodes.is_empty() {
+            self.sphere_leaves_from(0, xyz(c), r, 0, &mut out);
+        }
+        out
+    }
+
+    fn sphere_leaves_from(&self, node: i32, c: [f32; 3], r: f32, depth: usize, out: &mut Vec<u32>) {
+        if node < 0 {
+            if node != NONE && out.len() < 256 {
+                out.push(node as u32 & 0x7FFF_FFFF);
+            }
+            return;
+        }
+        if depth > MAXIMUM_WALK_DEPTH {
+            return;
+        }
+        let Some((plane, back, front)) = self.nodes.node(node as usize) else { return };
+        let Some(plane) = self.planes.get(plane as usize) else { return };
+        let d = plane3d_distance(plane, c);
+        if d <= -r {
+            self.sphere_leaves_from(back, c, r, depth + 1, out);
+        } else if d >= r {
+            self.sphere_leaves_from(front, c, r, depth + 1, out);
+        } else {
+            self.sphere_leaves_from(back, c, r, depth + 1, out);
+            self.sphere_leaves_from(front, c, r, depth + 1, out);
+        }
     }
 
     /// Surface `s`'s vertices, walked around its edge ring (the order the
@@ -1092,7 +1146,7 @@ fn halo2_v1_child(word: i16) -> i32 {
 
 /// One collision plane: a square of `half_extent` about `point`, facing
 /// `normal` (unit). Sapien's own record (`editor_collision_plane_block`,
-/// kept in a prefs file) is [U]; this is Baboon's.
+/// kept in a prefs file) is \[U\]; this is Baboon's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollisionPlane {
     pub name: String,
@@ -1126,7 +1180,7 @@ impl CollisionPlane {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn plane(i: f32, j: f32, k: f32, d: f32) -> RealPlane3d {
@@ -1144,7 +1198,7 @@ mod tests {
     /// A unit floor square at z = 0 over [0,1]², facing up: solid below,
     /// open above. One node (plane 0: z = 0), back = solid (none), front =
     /// leaf 0, whose one reference on plane 0 resolves straight to surface 0.
-    fn floor() -> CollisionBspModel {
+    pub(crate) fn floor() -> CollisionBspModel {
         let vertices = vec![pt(0.0, 0.0, 0.0), pt(1.0, 0.0, 0.0), pt(1.0, 1.0, 0.0), pt(0.0, 1.0, 0.0)];
         // Counter-clockwise seen from above; the surface is on each edge's
         // left, so the ring walks forward edges.
@@ -1253,6 +1307,20 @@ mod tests {
         // Near an edge but off the polygon: the edge test catches it.
         assert!(bsp.sphere_touches_geometry(pt(1.1, 0.5, 0.0), 0.2));
         assert!(!bsp.sphere_touches_geometry(pt(1.5, 0.5, 0.0), 0.2));
+    }
+
+    /// `halo2_tag_test` `0x6001E0`: a sphere straddling a plane lists the
+    /// back leaf before the front one; one clear of it lists its own side
+    /// alone; NONE (solid) is never listed.
+    #[test]
+    fn sphere_leaves_list_the_back_side_first() {
+        let bsp = two_sided_floor();
+        assert_eq!(bsp.sphere_leaves(pt(0.5, 0.5, 0.2), 0.3), vec![1, 0]);
+        assert_eq!(bsp.sphere_leaves(pt(0.5, 0.5, 0.5), 0.3), vec![0]);
+        assert_eq!(bsp.sphere_leaves(pt(0.5, 0.5, -0.5), 0.3), vec![1]);
+        // At exactly `r` in front of the plane: the front alone.
+        assert_eq!(bsp.sphere_leaves(pt(0.5, 0.5, 0.25), 0.25), vec![0]);
+        assert_eq!(floor().sphere_leaves(pt(0.5, 0.5, 0.2), 0.3), vec![0]);
     }
 
     #[test]

@@ -200,7 +200,7 @@ impl ReachInstanceOrder {
         self.collect_by_cluster(region, view).into_iter().map(|(_, index)| index).collect()
     }
 
-    /// [`Self::collect`] with the cluster that collected each instance (BSP,
+    /// `Self::collect` with the cluster that collected each instance (BSP,
     /// cluster): the game draws an instance in the visible list of that
     /// cluster (`s_visible_structure_part_iterator_two_pass` walks each
     /// visible cluster's instances, then its structure).

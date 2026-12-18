@@ -45,7 +45,7 @@ fn reach_vmf_index(name: &str) -> Option<usize> {
     index.parse().ok()
 }
 
-/// Reach's [`FrameValues`](crate::rasterizer::hlsl_constant_mapping_gen3::FrameValues):
+/// Reach's `FrameValues`:
 /// its own, then Halo 3's, but for the lighting constants past its four
 /// vMF, which are not an object's.
 pub fn reach_frame_values(

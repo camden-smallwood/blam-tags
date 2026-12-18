@@ -6,4 +6,6 @@ pub use compose::*;
 #[cfg(test)]
 mod falls_tests;
 mod frame;
+#[cfg(test)]
+mod m10_sky_tests;
 pub use frame::*;

@@ -128,6 +128,8 @@ use crate::render::render_structure_reach::StructureBuildStats;
 use crate::render::render_structure_reach::cluster_part_lighting;
 use crate::render::render_structure_reach::instance_part_lighting;
 use crate::render::render_structure_reach::reach_level_vertices;
+use crate::render::render_structure_reach::z_prepass_draws;
+use crate::render::render_structure_reach::cannot_render_two_pass;
 use crate::render::render_lens_flares_reach::ReachFlares;
 use blam_sim::render::render_lens_flares_reach::reach_flare_sources;
 use crate::render::views::render_player_view_reach::ALBEDO_TARGET;
@@ -553,6 +555,7 @@ impl ReachPart {
             }
             if let Some(lighting) = &self.lighting {
                 lighting.lights.set_exposure(stops_exposure(stops)[0]);
+                lighting.flares.set_exposure_stops(stops);
             }
             if let Some(rain) = &self.rain_feed {
                 rain.set_exposure_stops(stops);
@@ -955,7 +958,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
                     if matches!(lighting, ReachPartLighting::PerVertex { .. }) {
                         per_vertex = bsp.lighting.clusters.get(usize::from(cluster)).copied().flatten();
                     }
-                    builder.request(bsp_index, part.material_index, method(part.material_index), lighting, Halo3Vertex::World, part.flags.cannot_render_two_pass, colour(part.material_index))
+                    builder.request(bsp_index, part.material_index, method(part.material_index), lighting, Halo3Vertex::World, cannot_render_two_pass(method(part.material_index).and_then(|m| m.group), part), z_prepass_draws(method(part.material_index).and_then(|m| m.group), false, part), colour(part.material_index))
                 });
                 instance.mesh = push(MeshDesc { layout: crate::render::render_structure_reach::reach_level_layout(), vertices: base, indices, parts, streams: Vec::new(), bounds });
                 // `render_method_submit_dynamic_cubemap`: the cluster list's first image.
@@ -979,7 +982,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
                 // Its `cubemap sample 0` (M `0x14081F390`).
                 instance.cubemap = bsp.instance_cubemaps.get(index).copied().flatten().map(|sample| sample.bitmap_index);
                 let parts = structure_parts(mesh, |part| {
-                    builder.request(bsp_index, part.material_index, method(part.material_index), lighting, Halo3Vertex::Rigid, part.flags.cannot_render_two_pass, colour(part.material_index))
+                    builder.request(bsp_index, part.material_index, method(part.material_index), lighting, Halo3Vertex::Rigid, cannot_render_two_pass(method(part.material_index).and_then(|m| m.group), part), z_prepass_draws(method(part.material_index).and_then(|m| m.group), true, part), colour(part.material_index))
                 });
                 let vertices = match (lighting, uvs) {
                     (ReachPartLighting::PerPixel, Some(uvs)) => Arc::from(reach_level_vertices(mesh, Some(&uvs.uvs))),
@@ -1648,7 +1651,7 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
     // 6. Lighting: flares (which read the objects), lights, then shadows
     // (which take them).
     let frame_count = frame_targets().len() as u32;
-    let (flare_sources, riding) = reach_flare_sources(level, &objects, assembly, &provider, crate::host::render_sim_rules(Some(provider.game())));
+    let (flare_sources, riding) = reach_flare_sources(level, &objects, assembly, &provider, &crate::host::loader(&source.host, &tag_source), crate::host::render_sim_rules(Some(provider.game())));
     notes.extend(flare_sources.warnings.iter().map(|w| format!("flares: {w}")));
     let (flare_base, flare_mesh) = (out.scene.instances.len() as u32, out.scene.meshes.len() as u32);
     let (flares, flare_layer) = ReachFlares::new(flare_sources, riding, &tag_source, frame_count, flare_base);
@@ -2424,8 +2427,16 @@ mod tests {
             assert!(shown > 0, "{scenario}: the cubemaps' control agrees");
         }
         // Runtime decals and water: each tested from a camera framing it.
+        // Every decal, not the first six: a decal an object covers is hidden
+        // in the game too (its depth, and the decal system's stencil mode 10,
+        // MCC reach_tag_test `sub_14019A950` → `g_stencil_mode_settings`
+        // `0x142030680` row 10: not equal, reference 0x20, read 0x20, so a
+        // decal never lands where an object's albedo stamped bit 5). m35's
+        // first six sit on the road under object 9's bridge deck, which no
+        // camera above ground sees past; its footprints by the bridge end
+        // are in the open.
         for (what, tags, expected) in [("decal", DrawableTags::DECAL.union(DrawableTags::DECAL_LIT).union(DrawableTags::DECAL_BUMP), expect_decals), ("water", DrawableTags::WATER, expect_water), ("decorator block", DrawableTags::DECORATOR, assembly.decorators.bsps.iter().any(|b| b.placed > 0))] {
-            let groups = tagged(&scene, tags, 6);
+            let groups = tagged(&scene, tags, if what == "decal" { usize::MAX } else { 6 });
             println!("  {what}s: {} instances in the scene", scene.scene.instances.iter().filter(|i| i.tags.intersects(tags)).count());
             if groups.is_empty() {
                 assert!(!expected, "{scenario}: no {what} composed: {:?}", part.notes.iter().filter(|n| n.contains("layers") || n.contains("decals")).take(5).collect::<Vec<_>>());
@@ -2677,6 +2688,104 @@ mod tests {
         println!("m52 at z 160: {} clusters; towers as instances {as_instances}, as imposters {as_imposters}", reached.len());
         assert!(level.collision.cluster_at(level.active, inside.position).is_some(), "z 160 is in a leaf");
         assert!(as_instances + as_imposters > 0, "the towers draw");
+    }
+
+    /// With the Reach kit: m10's stand-ins hanging over the chasm (the
+    /// user's report, zone set "Initial (Sapien)", BSP m10_030 = 2).
+    /// m10_030's instance groups 415 (boulders 886, 2857, 4018, 5354 and
+    /// `tree_vasewillow_a` #217's bark 4299 and foliage 5924, y ≈ 12, z ≈ 0),
+    /// 416 (boulders 3555, 4173, stump 4513) and 419 (boulders 882, 883,
+    /// 3507, 3564, 3565 at (165–171, 27–30, 3–8)) have `cluster count` 0:
+    /// no cluster lists them, so the game never reaches them (X
+    /// `collect_cluster_instanced_geometry_from_projections` 0x82EE90D0).
+    /// Their imposters drew in mid-air and dissolved as the camera came
+    /// within their instances' transition distance. At the user's cameras
+    /// none of them is placed or drawn. Controls: the build makes all
+    /// fourteen; from at least one camera the old rule (no group gate)
+    /// would draw some of them (in the frustum, fade above 0); listed
+    /// imposters still draw.
+    #[test]
+    fn m10_groups_no_cluster_lists_draw_no_imposters() {
+        use crate::render::render_structure::InstanceOrigin;
+        use crate::render::render_visibility::visible_level;
+        use blam_sim::structures::structure_instance_imposters_reach::{imposter_alpha, instance_imposters_load};
+        use blam_sim::visibility::visibility_collection::{CameraClusterState, instance_lod_scale};
+        use blam_tags::math::real_math::{SphereTest, sphere_test};
+        const M10_030: u8 = 2;
+        const UNLISTED: [u16; 14] = [886, 2857, 4018, 4299, 5354, 5924, 3555, 4173, 4513, 882, 883, 3507, 3564, 3565];
+        let Some((level, scene, _gpu)) = load_reach("levels\\solo\\m10\\m10") else { return };
+        assert!(level.bsps.iter().any(|b| b.index == M10_030), "the zone set loads m10_030");
+        let tags = blam_tags::test_kits::game_kit_tags(GameId::HaloReach).unwrap_or_default();
+        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, blam_tags::test_kits::definitions_root());
+        let built = instance_imposters_load(&provider, &level);
+        let m10_030 = built.bsp(M10_030).expect("m10_030 builds imposters");
+        let unlisted: Vec<_> = m10_030.build.imposters.iter().filter(|i| UNLISTED.contains(&i.instance)).collect();
+        assert_eq!(unlisted.len(), UNLISTED.len(), "control: the build makes each one's imposter");
+        for imposter in &unlisted {
+            let group = &m10_030.build.groups[usize::from(imposter.group)];
+            assert!([415, 416, 419].contains(&imposter.group) && group.cluster_count == 0, "instance {} in group {} ({} clusters)", imposter.instance, imposter.group, group.cluster_count);
+        }
+        let imposters = scene.reach.as_ref().and_then(|p| p.imposters.clone()).expect("m10 composes imposters");
+        let placed: Vec<_> = imposters.selection.entries.iter().filter(|e| e.bsp == M10_030 && UNLISTED.contains(&e.imposter.instance)).map(|e| e.imposter.instance).collect();
+        assert!(placed.is_empty(), "imposters placed for groups no cluster lists: {placed:?}");
+        let lod = imposters.selection.lod.unwrap_or(1.0);
+        // (camera, a point it looks at): the user's, aimed at the groups.
+        let cameras: [([f32; 3], [f32; 3]); 12] = [
+            ([254.60, 105.61, 10.42], [237.6, 12.9, 0.7]),
+            ([252.56, 101.47, 10.18], [237.6, 12.9, 0.7]),
+            ([251.23, 98.76, 10.03], [237.6, 12.9, 0.7]),
+            ([142.22, -99.10, 44.11], [225.0, 12.0, 0.0]),
+            ([144.23, -110.05, -5.24], [225.0, 12.0, 0.0]),
+            ([142.22, -99.10, -9.89], [225.0, 12.0, 0.0]),
+            ([152.13, -85.29, 38.18], [225.0, 12.0, 0.0]),
+            ([160.85, -73.13, 32.96], [225.0, 12.0, 0.0]),
+            ([152.74, 161.06, 87.72], [230.0, 12.0, 0.0]),
+            ([231.38, 100.95, 82.02], [225.0, 12.0, 0.0]),
+            ([175.75, 6.31, 133.26], [200.0, 10.0, 0.0]),
+            ([189.43, 37.28, -1.79], [167.9, 27.9, 5.8]),
+        ];
+        let scene_of: std::collections::HashMap<u16, u32> = scene
+            .origins
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| match *o {
+                InstanceOrigin::Instance { bsp, index } if bsp == M10_030 && UNLISTED.contains(&index) => Some((index, i as u32)),
+                _ => None,
+            })
+            .collect();
+        let (mut old_rule, mut listed_drawn) = (0, 0);
+        for (at, target) in cameras {
+            let camera = looking(at, [target[0] - at[0], target[1] - at[1], target[2] - at[2]]);
+            let view = camera.view(SIZE);
+            let mut state = CameraClusterState::default();
+            let walked = visible_level(&level, &scene, &camera, SIZE, false, &mut state);
+            let reached: Vec<(u8, u16)> = walked.clusters.iter().map(|c| (c.bsp, c.cluster)).collect();
+            let drawn = imposters.selection.drawn_in(&view, Some(&reached));
+            listed_drawn += drawn.len();
+            let scale = instance_lod_scale(&view, lod);
+            let frustum = view.frustum();
+            let would = unlisted
+                .iter()
+                .filter(|i| {
+                    let sphere = blam_tags::math::real_math::BoundingSphere { center: i.world_center, radius: i.world_radius };
+                    imposter_alpha(i, Some(&m10_030.build.groups[usize::from(i.group)]), view.position, scale) > 0.0 && sphere_test(&frustum, &sphere) != SphereTest::Outside
+                })
+                .count();
+            if !reached.is_empty() {
+                old_rule += would;
+            }
+            // Diagnostic for the close one on the cliff (a real instance of
+            // group 419 drawn flat?): each unlisted instance's cluster and
+            // whether the cull keeps it.
+            let kept: Vec<(u16, Option<(u8, u16)>)> = scene_of
+                .iter()
+                .filter(|(_, s)| walked.visible.instances.iter().any(|(v, _)| v == *s))
+                .map(|(&index, &s)| (index, scene.scene.instances[s as usize].cluster))
+                .collect();
+            println!("m10 camera {at:?}: start {:?}, {} clusters, {} imposters drawn, old rule would draw {would} unlisted; unlisted instances the cull keeps: {kept:?}", walked.start, reached.len(), drawn.len());
+        }
+        assert!(old_rule > 0, "control: the old rule drew none of the unlisted imposters at these cameras");
+        assert!(listed_drawn > 0, "control: no listed imposter drew from any camera");
     }
 
     /// A camera at `at` looking along `direction`.
@@ -3049,14 +3158,14 @@ mod tests {
         let Some((level, scene, gpu)) = load_reach("levels\\multi\\35_island\\35_island") else { return };
         let part = scene.reach.as_ref().expect("a Reach part");
         let flares = &part.lighting.as_ref().expect("the lighting is composed").flares;
-        let from_lights = flares.riding.iter().filter(|r| r.is_some()).count();
+        let from_lights = flares.riding.iter().filter(|r| matches!(r, Some(blam_sim::render::render_lens_flares_reach::FlareRide::Light(_)))).count();
         println!("35_island flares: {} sources ({from_lights} on stli lights), {} tags, {} quads", flares.flares.sources.len(), flares.flares.tags.len(), flares.quads());
         assert!(from_lights > 0, "35_island's stli lights carry no flare");
         let mut caches = ResourceCaches::new(&gpu, Budget { limit_bytes: u64::MAX });
         let names = ["halo3 flare resolve", "halo3 flare draw"];
         let mut shown = 0;
-        for (k, source) in flares.flares.sources.iter().enumerate().filter(|(k, _)| flares.riding.get(*k).is_some_and(Option::is_some)).take(8) {
-            if let Some(Some(light)) = flares.riding.get(k) {
+        for (k, source) in flares.flares.sources.iter().enumerate().filter(|(k, _)| matches!(flares.riding.get(*k), Some(Some(blam_sim::render::render_lens_flares_reach::FlareRide::Light(_))))).take(8) {
+            if let Some(Some(blam_sim::render::render_lens_flares_reach::FlareRide::Light(light))) = flares.riding.get(k) {
                 println!("  flare {k}: light colour {:?}, flare scale {}", light.colour, light.scale);
             }
             // An omni light's forward is only its instance's −up and may face
@@ -3689,5 +3798,58 @@ mod tests {
             object.intensity,
             unscaled.intensity
         );
+    }
+
+    /// With the Reach kit: dlc_invasion's warning lights' flares
+    /// (`flare_large_red` on `warning_light`, `light_submit_lens_flares`
+    /// reach_tag_test 0x140D61250) ride their lights' listing: from 3 wu out
+    /// along the light's forward, looking back, the flare stages change the
+    /// picture; from 5 wu behind the light looking away from it (its sphere
+    /// behind the view, out of the visible-light list) the flare is not
+    /// drawn. With
+    /// `BABOON_APP_SHOTS`, each view is saved with and without the flares.
+    #[test]
+    fn invasion_object_light_flares_draw_while_listed() {
+        use blam_sim::render::render_lens_flares::FlareOwner;
+        use blam_sim::render::render_lens_flares_reach::{FlareRide, flare_drawn};
+        let Some((level, scene, gpu)) = load_reach("levels\\multi\\dlc\\dlc_invasion\\dlc_invasion") else { return };
+        let part = scene.reach.as_ref().expect("a Reach part");
+        let flares = &part.lighting.as_ref().expect("the lighting is composed").flares;
+        let mut caches = ResourceCaches::new(&gpu, Budget { limit_bytes: u64::MAX });
+        let names = ["halo3 flare resolve", "halo3 flare draw"];
+        let lights: Vec<usize> = (0..flares.flares.sources.len()).filter(|&k| matches!(flares.flares.sources[k].owner, FlareOwner::ObjectLight { .. })).collect();
+        assert_eq!(lights.len(), 2, "the two warning lights' flares");
+        let shots = std::env::var("BABOON_APP_SHOTS").ok();
+        for k in lights {
+            let source = &flares.flares.sources[k];
+            let tag = &flares.flares.tags[source.tag as usize];
+            println!("flare {k}: {} colour {:?} brightness {:?} radius {:?} modulation {} power {}", tag.path, tag.color, tag.brightness, tag.radius, tag.modulation, tag.tint_power);
+            let ride = flares.riding.get(k).copied().flatten();
+            assert!(matches!(ride, Some(FlareRide::ObjectLight(_))), "flare {k} rides its light's listing: {ride:?}");
+            let f = source.forward;
+            for (name, at, looking_to) in [("facing", std::array::from_fn(|i| source.position[i] + f[i] * 3.0), f.map(|c| -c)), ("away", std::array::from_fn(|i| source.position[i] - f[i] * 5.0), f.map(|c| -c))] {
+                let camera = looking(at, looking_to);
+                let (frame, visible, view) = framed(&level, &scene, &camera);
+                let listed = flare_drawn(ride.as_ref(), &view);
+                let (with, _) = draw(&gpu, &mut caches, &frame, &scene.scene, &visible, &view);
+                let mut bare = frame.clone();
+                bare.stages.retain(|s| !names.contains(&s.name));
+                let (without, _) = draw(&gpu, &mut caches, &bare, &scene.scene, &visible, &view);
+                let changed = differing(&with, &without);
+                println!("  {name}: listed {listed}, {changed} px");
+                if let Some(dir) = &shots {
+                    for (image, which) in [(&with, "with"), (&without, "without")] {
+                        if let Some(image) = image::RgbaImage::from_raw(SIZE[0], SIZE[1], image.clone()) {
+                            let _ = image.save(std::path::Path::new(dir).join(format!("invasion_flare_{k}_{name}_{which}.png")));
+                        }
+                    }
+                }
+                if name == "facing" {
+                    assert!(listed && changed > 0, "flare {k} draws seen head on");
+                } else {
+                    assert!(!listed, "flare {k}: its light behind the view is out of the list");
+                }
+            }
+        }
     }
 }

@@ -493,7 +493,7 @@ impl H4BloomLayer {
         Self::with_intensity(base, load, entries, &BloomIntensity::Alpha)
     }
 
-    /// [`Self::new`] with every chain's curve reading `intensity`.
+    /// `Self::new` with every chain's curve reading `intensity`.
     pub fn with_intensity(base: u32, load: H4BloomSettings, entries: &[H4BloomSettings], intensity: &BloomIntensity) -> Self {
         let mut chains = vec![(load, h4_bloom_chain_with(&load, base, intensity))];
         let mut by_entry = Vec::with_capacity(entries.len());

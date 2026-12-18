@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use blam_sim::render::render_lens_flares_reach::{LightFlare, flare_drawn};
+use blam_sim::render::render_lens_flares_reach::{FlareRide, flare_drawn};
 
 use crate::render::views::render_player_view_reach::ALBEDO_TARGET;
 use crate::render::views::render_player_view_reach::NORMAL_TARGET;
@@ -47,7 +47,7 @@ pub fn reach_rig_targets(base: u32) -> RigTargets {
 /// The level's flares in the scene and each view's stages.
 pub struct ReachFlares {
     pub flares: Halo3Flares,
-    pub riding: Vec<Option<LightFlare>>,
+    pub riding: Vec<Option<FlareRide>>,
     rig: Halo3LightingRig,
     /// The scene index of the rig layer's first instance.
     pub base: u32,
@@ -59,11 +59,18 @@ impl ReachFlares {
     /// The rig over no casters, no lights and only these flares (its layer
     /// then holds the flare quads alone, source `k` its instance `k`); the
     /// layer to add to the scene at `base`.
-    pub fn new(flares: Halo3Flares, riding: Vec<Option<LightFlare>>, source: &blam_tags::tag_file_backends::TagSource, frame_targets: u32, base: u32) -> (Self, Halo3Layer) {
+    pub fn new(flares: Halo3Flares, riding: Vec<Option<FlareRide>>, source: &blam_tags::tag_file_backends::TagSource, frame_targets: u32, base: u32) -> (Self, Halo3Layer) {
         let (objects, lights) = (Halo3LevelObjects::default(), Halo3Lights::default());
         let mut rig = Halo3LightingRig::new(&Scene::default(), &objects, &lights, &flares, source, reach_rig_targets(frame_targets));
         let layer = rig.take_layer();
         (Self { flares, riding, rig, base, objects, lights }, layer)
+    }
+
+    /// The view's `ILLUM_EXPOSURE` the flares draw by: Reach's
+    /// `g_alt_exposure.y` at the view's stops
+    /// (`render_exposure::stops_alt_exposure`).
+    pub fn set_exposure_stops(&self, stops: f32) {
+        self.rig.flare_exposure.set(blam_sim::render::render_exposure::stops_alt_exposure(stops)[1]);
     }
 
     /// The flare quads built.
@@ -79,13 +86,14 @@ impl ReachFlares {
     /// The scene instances of the flares `view` draws.
     pub fn drawn(&self, view: &View) -> Vec<u32> {
         (0..self.flares.sources.len().min(MAX_FLARES).min(self.quads()))
-            .filter(|&k| flare_drawn(self.riding.get(k).and_then(Option::as_ref), view.position))
+            .filter(|&k| flare_drawn(self.riding.get(k).and_then(Option::as_ref), view))
             .map(|k| self.base + k as u32)
             .collect()
     }
 
-    /// This view's resolve and draw (stage 16), the lights' flares past
-    /// their fade out distance left out.
+    /// This view's resolve and draw (stage 16), the `stli` lights' flares
+    /// past their fade out distance and the object lights' the view does not
+    /// list left out.
     pub fn stages(&self, view: &View) -> Vec<(ReachSlot, StageDesc)> {
         let drawn = self.drawn(view);
         if drawn.is_empty() {
