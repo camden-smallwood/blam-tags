@@ -824,7 +824,7 @@ pub fn patrol_paths(root: TagStruct<'_>, game: GameId) -> Vec<(&'static str, Pat
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
 
-    use blam_tags::test_kits::{definition, definitions_root, kit_tags};
+    use blam_tags::test_kits::{definition, definitions_root, kit_tags, kit_var};
     use blam_tags::{TagFieldDefinition, TagFile, TagStructDefinition, clean_field_name};
 
     use super::*;
@@ -832,14 +832,14 @@ pub(crate) mod tests {
 
     const GAMES: [GameId; 7] = [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
 
-    pub(crate) const KITS: [(&str, GameId); 7] = [
-        ("BLAM_TEST_HCEEK", GameId::HaloCe),
-        ("BLAM_TEST_H2EK", GameId::Halo2),
-        ("BLAM_TEST_H3EK", GameId::Halo3),
-        (blam_tags::test_kits::ODST_KIT, GameId::Halo3Odst),
-        ("BLAM_TEST_HREK", GameId::HaloReach),
-        ("BLAM_TEST_H4EK", GameId::Halo4),
-        ("BLAM_TEST_H2AMPEK", GameId::Halo2Amp),
+    pub(crate) const KITS: [GameId; 7] = [
+        GameId::HaloCe,
+        GameId::Halo2,
+        GameId::Halo3,
+        GameId::Halo3Odst,
+        GameId::HaloReach,
+        GameId::Halo4,
+        GameId::Halo2Amp,
     ];
 
     fn schema(game: GameId, group: &str) -> Option<TagFile> {
@@ -847,8 +847,8 @@ pub(crate) mod tests {
         path.exists().then(|| TagFile::new(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
     }
 
-    pub(crate) fn kit(var: &str, game: GameId) -> Option<BackendTags> {
-        kit_tags(var).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
+    pub(crate) fn kit(game: GameId) -> Option<BackendTags> {
+        kit_tags(kit_var(game)?).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
     }
 
     /// Every `.scenario` under `dir`, as tag paths (`\`, no extension).
@@ -999,9 +999,9 @@ pub(crate) mod tests {
     #[test]
     fn every_kit_scenario_reads_its_ai_shapes() {
         let mut failures = Vec::new();
-        for (var, game) in KITS {
-            let Some(k) = kit(var, game) else {
-                eprintln!("{}: {var} unset, skipped", game.as_str());
+        for game in KITS {
+            let Some(k) = kit(game) else {
+                eprintln!("{}: kit unset, skipped", game.as_str());
                 continue;
             };
             let paths = scenarios(k.tags());
@@ -1076,7 +1076,7 @@ pub(crate) mod tests {
     /// multiplayer level) has none and reads none.
     #[test]
     fn known_levels_with_and_without_ai() {
-        let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
+        let Some(k) = kit(GameId::Halo3) else {
             eprintln!("BLAM_TEST_H3EK unset, skipped");
             return;
         };
@@ -1098,7 +1098,7 @@ pub(crate) mod tests {
     /// Halo 4: the merged read adds the `pathfinding` tag's hints.
     #[test]
     fn halo4_merged_read_adds_the_pathfinding_tags_hints() {
-        let Some(k) = kit("BLAM_TEST_H4EK", GameId::Halo4) else {
+        let Some(k) = kit(GameId::Halo4) else {
             eprintln!("BLAM_TEST_H4EK unset, skipped");
             return;
         };

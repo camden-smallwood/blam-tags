@@ -128,15 +128,24 @@ pub fn read_classic(game: &str, group: &str, path: &Path) -> blam_tags::tag_file
 /// kit files named exactly `.JMS` as having none. A missing `root` yields
 /// nothing. The engine's [`blam_tags::tag_files::files::walk_files`], so a symlinked folder
 /// is not entered.
+///
+/// Our own converter's output inside a kit
+/// ([`blam_tags_core::test_kits::is_converted_output`]) is not the kit's, and
+/// is left out: these suites measure what the kit ships.
 pub fn walk(root: &Path, ext: &str) -> Vec<PathBuf> {
-    blam_tags::tag_files::files::walk_files(root, &blam_tags::tag_files::files::WalkOptions { extensions: &[ext] })
+    let mut files =
+        blam_tags::tag_files::files::walk_files(root, &blam_tags::tag_files::files::WalkOptions { extensions: &[ext] });
+    files.retain(|path| !blam_tags_core::test_kits::is_converted_output(path.strip_prefix(root).unwrap_or(path)));
+    files
 }
 
-/// [`walk`], and a line for every folder it could not read, for a suite to
-/// whom a skipped folder is a count silently short.
+/// [`walk`] (without our converter's output, as it leaves it out), and a line
+/// for every folder it could not read, for a suite to whom a skipped folder is
+/// a count silently short.
 pub fn walk_reporting(root: &Path, ext: &str) -> (Vec<PathBuf>, Vec<String>) {
-    let (files, unreadable) =
+    let (mut files, unreadable) =
         blam_tags::tag_files::files::walk_files_reporting(root, &blam_tags::tag_files::files::WalkOptions { extensions: &[ext] });
+    files.retain(|path| !blam_tags_core::test_kits::is_converted_output(path.strip_prefix(root).unwrap_or(path)));
     let errors = unreadable
         .into_iter()
         .map(|(dir, error)| format!("{}: cannot be listed — {error}", dir.display()))

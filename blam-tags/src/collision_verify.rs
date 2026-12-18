@@ -1471,12 +1471,10 @@ mod bsp2d_routing_tests {
     /// a check rather than a restatement of the builder.
     #[test]
     fn shipped_bsp2d_trees_route_their_surfaces_home() {
-        let Some(kit) = std::env::var_os("BLAM_TEST_H3EK").map(std::path::PathBuf::from) else {
-            eprintln!("skipped: no BLAM_TEST_H3EK");
-            return;
-        };
+        // The kit root or its `tags` folder, as every lib test takes it.
+        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_H3EK") else { return };
         let mut files = Vec::new();
-        let mut stack = vec![kit.join("tags").join("objects")];
+        let mut stack = vec![tags.join("objects")];
         while let Some(dir) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&dir) else { continue };
             for e in rd.flatten() {

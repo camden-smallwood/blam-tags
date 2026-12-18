@@ -5195,7 +5195,10 @@ mod tests {
     fn a_scenario_demand_names_what_it_could_not_read() {
         let packages = PathBuf::from("/nonexistent/blam-audio-test/kit/sound/pc");
         assert_eq!(tags_root_for(&packages, Path::new("levels\\m10\\m10")), PathBuf::from("/nonexistent/blam-audio-test/kit/tags"));
-        assert_eq!(tags_root_for(&packages, Path::new("/other/kit/tags/levels/m10/m10.scenario")), PathBuf::from("/other/kit/tags"));
+        // An absolute scenario path on every platform (a leading `/` has no
+        // drive on Windows, so it is not absolute there).
+        let other_tags = std::env::temp_dir().join("other").join("kit").join("tags");
+        assert_eq!(tags_root_for(&packages, &other_tags.join("levels").join("m10").join("m10.scenario")), other_tags);
         let (names, unresolved) = scenario_demand(&packages, "levels\\m10\\m10");
         assert!(names.is_empty());
         assert_eq!(unresolved.len(), 1);

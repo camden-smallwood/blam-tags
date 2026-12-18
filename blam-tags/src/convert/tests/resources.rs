@@ -275,8 +275,8 @@ fn a_halo2_bitmaps_pixels_arrive_in_halo3() {
 #[ignore = "diagnostic; needs the editing kits"]
 fn report_native_bitmap_resource_shape() {
     let definitions = locate_definitions_root();
-    for (kit, game) in [("H3EK", "halo3_mcc"), ("HREK", "haloreach_mcc")] {
-        let Some(tags) = kit_tags(&format!("BLAM_TEST_{kit}")) else {
+    for game in ["halo3_mcc", "haloreach_mcc"] {
+        let Some(tags) = profile_kit_tags(game) else {
             continue;
         };
         let index = GameTagIndex::load(&definitions, game).unwrap();

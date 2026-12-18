@@ -1932,7 +1932,7 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::path::{Path, PathBuf};
 
-    use blam_tags::test_kits::{definition, definitions_root, kit_tags};
+    use blam_tags::test_kits::{definition, definitions_root, kit_tags, kit_var};
 
     use super::*;
     use crate::scenario::scenario::scenario_load;
@@ -2032,18 +2032,18 @@ mod tests {
 
     // --- Kits ---------------------------------------------------------------
 
-    const KITS: [(&str, GameId); 7] = [
-        ("BLAM_TEST_HCEEK", GameId::HaloCe),
-        ("BLAM_TEST_H2EK", GameId::Halo2),
-        ("BLAM_TEST_H3EK", GameId::Halo3),
-        (blam_tags::test_kits::ODST_KIT, GameId::Halo3Odst),
-        ("BLAM_TEST_HREK", GameId::HaloReach),
-        ("BLAM_TEST_H4EK", GameId::Halo4),
-        ("BLAM_TEST_H2AMPEK", GameId::Halo2Amp),
+    const KITS: [GameId; 7] = [
+        GameId::HaloCe,
+        GameId::Halo2,
+        GameId::Halo3,
+        GameId::Halo3Odst,
+        GameId::HaloReach,
+        GameId::Halo4,
+        GameId::Halo2Amp,
     ];
 
-    fn kit(var: &str, game: GameId) -> Option<BackendTags> {
-        kit_tags(var).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
+    fn kit(game: GameId) -> Option<BackendTags> {
+        kit_tags(kit_var(game)?).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
     }
 
     /// Every `.scenario` under `dir`, as tag paths (`\`, no extension).
@@ -2127,9 +2127,9 @@ mod tests {
     #[test]
     fn every_kit_scenario_resolves_every_row() {
         let mut failures = Vec::new();
-        for (var, game) in KITS {
-            let Some(k) = kit(var, game) else {
-                eprintln!("{}: {var} unset, skipped", game.as_str());
+        for game in KITS {
+            let Some(k) = kit(game) else {
+                eprintln!("{}: kit unset, skipped", game.as_str());
                 continue;
             };
             let defs_tag = schema(game, "scenario").expect("scenario.json");
@@ -2174,7 +2174,7 @@ mod tests {
     #[test]
     fn kit_check_controls_fail() {
         let mut ran = 0;
-        if let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) {
+        if let Some(k) = kit(GameId::Halo3) {
             let path = "levels\\multi\\guardian\\guardian";
             let tag = k.read_tag_shared("scenario", path).expect("guardian");
             let defs_tag = schema(GameId::Halo3, "scenario").expect("halo3 scenario.json");
@@ -2204,7 +2204,7 @@ mod tests {
             assert!(nested.iter().any(|f| f.contains("scripting data/point sets/pointz (absent in the definitions too)")));
             ran += 1;
         }
-        if let Some(k) = kit(blam_tags::test_kits::ODST_KIT, GameId::Halo3Odst) {
+        if let Some(k) = kit(GameId::Halo3Odst) {
             // A row absent in the definitions, not just the tag: on a tag
             // whose older layout lacks `arg devices` (so the real row is an
             // informational absence), a misspelt block still fails.
@@ -2306,17 +2306,17 @@ mod tests {
 
     #[test]
     fn gate_levels_agree_with_scenario_load_and_a_direct_read() {
-        let levels: [(&str, GameId, &[&str]); 7] = [
-            ("BLAM_TEST_HCEEK", GameId::HaloCe, &["levels\\a10\\a10", "levels\\test\\beavercreek\\beavercreek"]),
-            ("BLAM_TEST_H2EK", GameId::Halo2, &["scenarios\\solo\\07a_highcharity\\07a_highcharity", "scenarios\\multi\\lockout\\lockout"]),
-            ("BLAM_TEST_H3EK", GameId::Halo3, &["levels\\multi\\guardian\\guardian", "levels\\solo\\040_voi\\040_voi", "levels\\multi\\riverworld\\riverworld"]),
-            (blam_tags::test_kits::ODST_KIT, GameId::Halo3Odst, &["levels\\atlas\\sc100\\sc100", "levels\\atlas\\h100\\h100"]),
-            ("BLAM_TEST_HREK", GameId::HaloReach, &["levels\\solo\\m60\\m60", "levels\\multi\\52_ivory_tower\\52_ivory_tower"]),
-            ("BLAM_TEST_H4EK", GameId::Halo4, &["levels\\multi\\ca_warhouse\\ca_warhouse"]),
-            ("BLAM_TEST_H2AMPEK", GameId::Halo2Amp, &[]),
+        let levels: [(GameId, &[&str]); 7] = [
+            (GameId::HaloCe, &["levels\\a10\\a10", "levels\\test\\beavercreek\\beavercreek"]),
+            (GameId::Halo2, &["scenarios\\solo\\07a_highcharity\\07a_highcharity", "scenarios\\multi\\lockout\\lockout"]),
+            (GameId::Halo3, &["levels\\multi\\guardian\\guardian", "levels\\solo\\040_voi\\040_voi", "levels\\multi\\riverworld\\riverworld"]),
+            (GameId::Halo3Odst, &["levels\\atlas\\sc100\\sc100", "levels\\atlas\\h100\\h100"]),
+            (GameId::HaloReach, &["levels\\solo\\m60\\m60", "levels\\multi\\52_ivory_tower\\52_ivory_tower"]),
+            (GameId::Halo4, &["levels\\multi\\ca_warhouse\\ca_warhouse"]),
+            (GameId::Halo2Amp, &[]),
         ];
-        for (var, game, paths) in levels {
-            let Some(mut k) = kit(var, game) else { continue };
+        for (game, paths) in levels {
+            let Some(mut k) = kit(game) else { continue };
             for path in paths {
                 if k.read_tag_shared("scenario", path).is_err() {
                     eprintln!("{}: {path}: not in this kit", game.as_str());
@@ -2343,7 +2343,7 @@ mod tests {
     /// read disagrees with the merged one where a resource won.
     #[test]
     fn known_levels_counts_and_the_document_disagreeing() {
-        if let Some(mut k) = kit("BLAM_TEST_H3EK", GameId::Halo3) {
+        if let Some(mut k) = kit(GameId::Halo3) {
             // A campaign level: its players start somewhere.
             let path = "levels\\solo\\040_voi\\040_voi";
             let table = read_subjects_merged(&k, path).expect("040_voi");
@@ -2373,7 +2373,7 @@ mod tests {
             // The resource's own palette names the tags.
             assert!(merged.block(scenery).expect("scenery").elements.iter().any(|e| e.definition.is_some()));
         }
-        if let Some(k) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) {
+        if let Some(k) = kit(GameId::HaloCe) {
             let path = "levels\\a10\\a10";
             let table = read_subjects_merged(&k, path).expect("a10");
             let own = table

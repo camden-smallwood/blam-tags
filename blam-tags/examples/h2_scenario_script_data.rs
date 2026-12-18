@@ -15,9 +15,7 @@ use blam_tags::convert::ConversionOptions;
 /// An editing kit's `tags` directory, from `BLAM_TEST_<KIT>` (the kit root,
 /// as every other kit-gated suite takes it).
 fn kit(name: &str) -> Option<PathBuf> {
-    // ODST's variable is spelt as every other suite spells it.
-    let var = if name == "H3ODSTEK" { common::ODST_KIT.to_owned() } else { format!("BLAM_TEST_{name}") };
-    common::kit(&var).map(|kit| kit.tags())
+    common::kit(&format!("BLAM_TEST_{name}")).map(|kit| kit.tags())
 }
 
 fn definitions() -> PathBuf {
@@ -414,7 +412,7 @@ fn report_scenario_conversions_across_the_chain() {
     let pairs = [
         ("HCEEK", "haloce_mcc", "H2EK", "halo2_mcc"),
         ("H2EK", "halo2_mcc", "H3EK", "halo3_mcc"),
-        ("H3EK", "halo3_mcc", "H3ODSTEK", "halo3odst_mcc"),
+        ("H3EK", "halo3_mcc", "ODSTEK", "halo3odst_mcc"),
         ("H3EK", "halo3_mcc", "HREK", "haloreach_mcc"),
         ("HREK", "haloreach_mcc", "H4EK", "halo4_mcc"),
     ];

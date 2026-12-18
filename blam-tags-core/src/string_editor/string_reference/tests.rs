@@ -749,9 +749,9 @@ fn string_references_collect_distinct_available_mode_roots() {
     );
 }
 #[test]
-#[ignore = "requires H2A editing-kit tags; set BLAM_TEST_H2AMPEK"]
+#[ignore = "requires H2A editing-kit tags; set BLAM_TEST_H2AEK"]
 fn string_references_optional_h2a_saved_collection() {
-    let root = crate::test_kits::kit_tags("BLAM_TEST_H2AMPEK").expect("set BLAM_TEST_H2AMPEK to the kit's root");
+    let root = crate::test_kits::game_kit_tags(crate::game::GameId::Halo2Amp).expect("set BLAM_TEST_H2AEK to the kit's root");
     let game = "halo2amp_mcc";
     let editors = collection_editors(game);
     let tags = super::super::tests::KitTags::new(root, game);

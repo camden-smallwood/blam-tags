@@ -551,12 +551,12 @@ mod tests {
         v.links.iter().zip(&reached).filter(|(l, n)| **n > 0 && **n != sides(l)).count()
     }
 
-    const GATES: [(&str, GameId, &[&str]); 5] = [
-        ("BLAM_TEST_H2EK", GameId::Halo2, &["scenarios\\solo\\07a_highcharity\\07a_highcharity", "scenarios\\multi\\lockout\\lockout"]),
-        ("BLAM_TEST_H3EK", GameId::Halo3, &["levels\\solo\\040_voi\\040_voi", "levels\\multi\\guardian\\guardian"]),
-        (blam_tags::test_kits::ODST_KIT, GameId::Halo3Odst, &["levels\\atlas\\sc100\\sc100"]),
-        ("BLAM_TEST_HREK", GameId::HaloReach, &["levels\\solo\\m60\\m60", "levels\\multi\\52_ivory_tower\\52_ivory_tower"]),
-        ("BLAM_TEST_H4EK", GameId::Halo4, &["environments\\solo\\m10_crash\\m10_crash", "levels\\multi\\ca_warhouse\\ca_warhouse"]),
+    const GATES: [(GameId, &[&str]); 5] = [
+        (GameId::Halo2, &["scenarios\\solo\\07a_highcharity\\07a_highcharity", "scenarios\\multi\\lockout\\lockout"]),
+        (GameId::Halo3, &["levels\\solo\\040_voi\\040_voi", "levels\\multi\\guardian\\guardian"]),
+        (GameId::Halo3Odst, &["levels\\atlas\\sc100\\sc100"]),
+        (GameId::HaloReach, &["levels\\solo\\m60\\m60", "levels\\multi\\52_ivory_tower\\52_ivory_tower"]),
+        (GameId::Halo4, &["environments\\solo\\m10_crash\\m10_crash", "levels\\multi\\ca_warhouse\\ca_warhouse"]),
     ];
 
     /// The gate levels' pathfinding: every sector outline from the walk,
@@ -566,9 +566,9 @@ mod tests {
     fn gate_levels_read_their_pathfinding() {
         let mut failures = Vec::new();
         let mut ran = 0;
-        for (var, game, paths) in GATES {
-            let Some(k) = kit(var, game) else {
-                eprintln!("{}: {var} unset, skipped", game.as_str());
+        for (game, paths) in GATES {
+            let Some(k) = kit(game) else {
+                eprintln!("{}: kit unset, skipped", game.as_str());
                 continue;
             };
             for path in paths {
@@ -663,7 +663,7 @@ mod tests {
     /// (guardian) reads none**.
     #[test]
     fn a_level_without_ai_reads_no_pathfinding() {
-        let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
+        let Some(k) = kit(GameId::Halo3) else {
             eprintln!("BLAM_TEST_H3EK unset, skipped");
             return;
         };
@@ -677,7 +677,7 @@ mod tests {
     /// game's (CE) reads none**.
     #[test]
     fn halo_ce_reads_no_sectors() {
-        let Some(k) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) else {
+        let Some(k) = kit(GameId::HaloCe) else {
             eprintln!("BLAM_TEST_HCEEK unset, skipped");
             return;
         };
@@ -689,7 +689,7 @@ mod tests {
     /// read straight from the scenario; **another cluster's set differs**.
     #[test]
     fn pvs_set_from_a_cluster_is_the_stored_row() {
-        let Some(k) = kit("BLAM_TEST_H3EK", GameId::Halo3) else {
+        let Some(k) = kit(GameId::Halo3) else {
             eprintln!("BLAM_TEST_H3EK unset, skipped");
             return;
         };

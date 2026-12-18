@@ -166,6 +166,13 @@ pub fn blob_bytes(tag: &TagFile) -> usize {
     total
 }
 
+/// A conversion profile's kit `tags` folder, through the engine's one variable
+/// for that game ([`blam_tags_core::test_kits::kit_var`]), or `None`, saying
+/// why, when it is not set.
+pub fn profile_kit_tags(profile: &str) -> Option<PathBuf> {
+    blam_tags_core::test_kits::game_kit_tags(crate::game::GameId::from_id(profile)?)
+}
+
 /// Tags this harness wrote itself.
 ///
 /// `baboon_converted` lives inside the kit's own `tags` tree and sorts early,
@@ -174,8 +181,7 @@ pub fn blob_bytes(tag: &TagFile) -> usize {
 /// happened: scanning H3EK for `.particle` returned
 /// `baboon_converted/halo2_mcc/burst_large.particle`.
 pub fn is_generated_output(path: &Path) -> bool {
-    path.components()
-        .any(|component| component.as_os_str().eq_ignore_ascii_case("baboon_converted"))
+    blam_tags_core::test_kits::is_converted_output(path)
 }
 
 /// Every file with `extension` under `root`, sorted so a scan is repeatable.

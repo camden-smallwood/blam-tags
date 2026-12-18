@@ -409,7 +409,7 @@ fn a_particle_converted_into_halo_4_gets_a_default_material() {
         return;
     };
     let (h4_path, h4_tag, original) = h4_source;
-    if let Some(h2a) = kit_tags("BLAM_TEST_H2AMPEK") {
+    if let Some(h2a) = kit_tags("BLAM_TEST_H2AEK") {
         let groups = GameTagIndex::load(&definitions, "halo2amp_mcc").unwrap();
         let templates = NativeTemplateIndex::build(&h2a, &groups);
         let draft = analyze(
@@ -773,9 +773,9 @@ fn a_converted_fx_tag_never_arrives_with_a_material_and_no_shader() {
 fn seeding_does_not_touch_a_material_that_already_has_parameters() {
     let (Some(h4), Some(h2a)) = (
         kit_tags("BLAM_TEST_H4EK"),
-        kit_tags("BLAM_TEST_H2AMPEK"),
+        kit_tags("BLAM_TEST_H2AEK"),
     ) else {
-        eprintln!("skipping: needs H4EK and H2AMPEK");
+        eprintln!("skipping: needs H4EK and H2AEK");
         return;
     };
     let definitions = locate_definitions_root();

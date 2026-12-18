@@ -724,8 +724,8 @@ It does not prescribe clearing a dependent value when its parent is unset.
 Tests that resolve HUD string lists can set `BLAM_TEST_DEFINITIONS` to an alternate
 definitions root (the directory containing game folders); otherwise they use the
 repository's `definitions` submodule. The saved H2A HUD collection test is ignored
-by default: set `BLAM_TEST_H2AMPEK` to the kit's `tags` folder and run it with
-`cargo test -p blam-tags string_references_optional_h2a_saved_collection -- --ignored`.
+by default: set `BLAM_TEST_H2AEK` to the kit's root and run it with
+`cargo test -p blam-tags-core string_references_optional_h2a_saved_collection -- --ignored`.
 
 ### Halo CE HUD message text
 

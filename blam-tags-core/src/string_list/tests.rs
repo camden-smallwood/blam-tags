@@ -613,7 +613,10 @@ fn string_lists_under(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            string_lists_under(&path, out);
+            // Our converter's output is not what the tools wrote.
+            if !path.file_name().is_some_and(|name| crate::test_kits::is_converted_output(Path::new(name))) {
+                string_lists_under(&path, out);
+            }
         } else if path
             .extension()
             .is_some_and(|ext| ext == "multilingual_unicode_string_list" || ext == "unicode_string_list")

@@ -19,6 +19,23 @@ pub fn kit_tags(var: &str) -> Option<PathBuf> {
     Some(if root.join("tags").is_dir() { root.join("tags") } else { root })
 }
 
+/// The folder, inside a kit's `tags`, that the conversion sweep writes its
+/// output into (`convert::tests::chain_sweep::write_converted_samples_into_kits`).
+pub const CONVERTED_OUTPUT_FOLDER: &str = "baboon_converted";
+
+/// Whether `path` is under [`CONVERTED_OUTPUT_FOLDER`]: our own converter's
+/// output, not the kit's.
+///
+/// A suite that measures the kit's tags (what the tools wrote, what the
+/// shipped levels hold) has to pass these over. They sort first, so taking
+/// the first few tags of a group took them instead of shipped ones, and they
+/// are ported from another engine rather than made by this one's tools: a
+/// Halo 2 level ported to Halo 3 has no render geometry to round-trip, and a
+/// list written by an older converter is not what tool writes.
+pub fn is_converted_output(path: &Path) -> bool {
+    path.components().any(|component| component.as_os_str().eq_ignore_ascii_case(CONVERTED_OUTPUT_FOLDER))
+}
+
 /// `game`'s editing-kit variable (`BLAM_TEST_H3EK`, …), or none for a game
 /// without an editing kit.
 pub fn kit_var(game: crate::game::GameId) -> Option<&'static str> {

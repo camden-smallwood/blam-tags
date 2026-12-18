@@ -149,7 +149,7 @@ fn the_engineers_style_keeps_its_behaviours_in_halo_3() {
         kit_tags("BLAM_TEST_ODSTEK"),
         kit_tags("BLAM_TEST_H3EK"),
     ) else {
-        eprintln!("skipping: needs H3ODSTEK and H3EK");
+        eprintln!("skipping: needs ODSTEK and H3EK");
         return;
     };
     let definitions = locate_definitions_root();
@@ -196,7 +196,7 @@ fn a_six_field_style_fills_halo_3s_seventh_behaviors_field() {
         kit_tags("BLAM_TEST_ODSTEK"),
         kit_tags("BLAM_TEST_H3EK"),
     ) else {
-        eprintln!("skipping: needs H3ODSTEK and H3EK");
+        eprintln!("skipping: needs ODSTEK and H3EK");
         return;
     };
     let definitions = locate_definitions_root();
@@ -221,7 +221,7 @@ fn every_odst_style_keeps_the_behaviours_halo_3_has() {
         kit_tags("BLAM_TEST_ODSTEK"),
         kit_tags("BLAM_TEST_H3EK"),
     ) else {
-        eprintln!("skipping: needs H3ODSTEK and H3EK");
+        eprintln!("skipping: needs ODSTEK and H3EK");
         return;
     };
     let definitions = locate_definitions_root();
@@ -487,13 +487,13 @@ fn report_numbers_that_change_across_a_conversion() {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .map_or(8, |value| if value == 0 { usize::MAX } else { value });
-    for (source_kit, source_game, target_kit, target_game) in chain_sweep::CHAIN {
+    for (source_game, target_game) in chain_sweep::CHAIN {
         if only_pair.as_deref().is_some_and(|want| want != *source_game) {
             continue;
         }
         let (Some(source_tags), Some(target_tags)) = (
-            kit_tags(&format!("BLAM_TEST_{source_kit}")),
-            kit_tags(&format!("BLAM_TEST_{target_kit}")),
+            profile_kit_tags(source_game),
+            profile_kit_tags(target_game),
         ) else {
             eprintln!("skipping {source_game} -> {target_game}: kit missing");
             continue;

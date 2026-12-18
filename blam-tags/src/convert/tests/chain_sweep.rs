@@ -1,14 +1,17 @@
-use super::kit_tags;
+use super::profile_kit_tags;
 use crate::convert::*;
 
-/// Kit folder, source profile, kit folder, target profile.
-pub const CHAIN: &[(&str, &str, &str, &str)] = &[
-    ("HCEEK", "haloce_mcc", "H2EK", "halo2_mcc"),
-    ("H2EK", "halo2_mcc", "H3EK", "halo3_mcc"),
-    ("H3EK", "halo3_mcc", "H3ODSTEK", "halo3odst_mcc"),
-    ("H3EK", "halo3_mcc", "HREK", "haloreach_mcc"),
-    ("HREK", "haloreach_mcc", "H4EK", "halo4_mcc"),
-    ("H4EK", "halo4_mcc", "H2AMPEK", "halo2amp_mcc"),
+/// Source profile, target profile. Each kit is found by its profile's one
+/// variable ([`super::profile_kit_tags`]): spelling them here once had ODST's
+/// and H2A's legs read `BLAM_TEST_H3ODSTEK` and `BLAM_TEST_H2AMPEK`, which
+/// nothing else sets, so both legs were skipped on every run.
+pub const CHAIN: &[(&str, &str)] = &[
+    ("haloce_mcc", "halo2_mcc"),
+    ("halo2_mcc", "halo3_mcc"),
+    ("halo3_mcc", "halo3odst_mcc"),
+    ("halo3_mcc", "haloreach_mcc"),
+    ("haloreach_mcc", "halo4_mcc"),
+    ("halo4_mcc", "halo2amp_mcc"),
 ];
 
 /// Every group the source profile defines, sorted so a run is repeatable.
@@ -109,23 +112,30 @@ fn a_games_extensions_are_its_own_group_names() {
 /// round-trip verified before a byte is written.
 ///
 /// `#[ignore]`d on purpose: this writes into an installed editing kit and
-/// must never happen as a side effect of `cargo test`.
+/// must never happen as a side effect of `cargo test`. `#[ignore]` alone did
+/// not keep it from happening: a sweep run with `--include-ignored` ran it and
+/// left 376 converted tags in four kits, which the suites that read those kits
+/// then took for kit content. So it also asks for `BLAM_TEST_WRITE_INTO_KITS`.
 #[test]
-#[ignore = "writes converted tags into the installed editing kits"]
+#[ignore = "writes converted tags into the installed editing kits; also set BLAM_TEST_WRITE_INTO_KITS=1"]
 fn write_converted_samples_into_kits() {
+    if std::env::var_os("BLAM_TEST_WRITE_INTO_KITS").is_none() {
+        eprintln!("skipped: set BLAM_TEST_WRITE_INTO_KITS=1 to write converted tags into the kits");
+        return;
+    }
     let definitions = locate_definitions_root();
     let mut written = 0usize;
     let mut failed = 0usize;
     // `BLAM_TEST_ONLY_PAIR=haloce_mcc` narrows the sweep to legs whose source
     // profile matches, so one leg can be re-run without paying for all six.
     let only_pair = std::env::var("BLAM_TEST_ONLY_PAIR").ok();
-    for (source_kit, source_game, target_kit, target_game) in CHAIN {
+    for (source_game, target_game) in CHAIN {
         if only_pair.as_deref().is_some_and(|want| want != *source_game) {
             continue;
         }
         let (Some(source_tags), Some(target_tags)) = (
-            kit_tags(&format!("BLAM_TEST_{source_kit}")),
-            kit_tags(&format!("BLAM_TEST_{target_kit}")),
+            profile_kit_tags(source_game),
+            profile_kit_tags(target_game),
         ) else {
             eprintln!("== {source_game} -> {target_game}: kit missing, skipped");
             continue;
@@ -138,7 +148,7 @@ fn write_converted_samples_into_kits() {
         // which means walking the whole target kit per group.
         let templates = NativeTemplateIndex::build(&target_tags, &target_index);
         let dependency_schema = definitions.join(target_game).join("tag_dependency_list.json");
-        let out_dir = target_tags.join("baboon_converted").join(source_game);
+        let out_dir = target_tags.join(blam_tags_core::test_kits::CONVERTED_OUTPUT_FOLDER).join(source_game);
         eprintln!("== {source_game} -> {target_game}  ->  {}", out_dir.display());
         for group in source_groups(&source_index) {
             let lower = group.clone();
@@ -253,25 +263,17 @@ fn write_converted_samples_into_kits() {
 #[test]
 #[ignore = "measurement; needs the editing kits"]
 fn sweep_the_whole_chain_hop_by_hop() {
-    const HOPS: &[(&str, &str, &str)] = &[
-        ("H2EK", "halo2_mcc", "biped"),
-    ];
-    const CHAIN: &[(&str, &str)] = &[
-        ("H3EK", "halo3_mcc"),
-        ("H3ODSTEK", "halo3odst_mcc"),
-        ("HREK", "haloreach_mcc"),
-        ("H4EK", "halo4_mcc"),
-        ("H2AMPEK", "halo2amp_mcc"),
-    ];
+    const HOPS: &[(&str, &str)] = &[("halo2_mcc", "biped")];
+    const CHAIN: &[&str] = &["halo3_mcc", "halo3odst_mcc", "haloreach_mcc", "halo4_mcc", "halo2amp_mcc"];
     let definitions = locate_definitions_root();
-    for (start_kit, start_game, group) in HOPS {
-        let Some(start_tags) = kit_tags(&format!("BLAM_TEST_{start_kit}")) else {
-            eprintln!("skipping: no {start_kit}");
+    for (start_game, group) in HOPS {
+        let Some(start_tags) = profile_kit_tags(start_game) else {
+            eprintln!("skipping: no {start_game} kit");
             continue;
         };
         let found = first_tag_by_extension(&start_tags);
         let Some(path) = found.get(*group) else {
-            eprintln!("skipping: {start_kit} ships no .{group}");
+            eprintln!("skipping: the {start_game} kit ships no .{group}");
             continue;
         };
         let index = GameTagIndex::load(&definitions, start_game).unwrap();
@@ -287,9 +289,9 @@ fn sweep_the_whole_chain_hop_by_hop() {
         };
         eprintln!("== chain for .{group}, from {}", path.display());
         let mut game = *start_game;
-        for (kit, next_game) in CHAIN {
-            let Some(tags) = kit_tags(&format!("BLAM_TEST_{kit}")) else {
-                eprintln!("   {game} -> {next_game}: no {kit}, chain stops");
+        for next_game in CHAIN {
+            let Some(tags) = profile_kit_tags(next_game) else {
+                eprintln!("   {game} -> {next_game}: no {next_game} kit, chain stops");
                 break;
             };
             let target_index = GameTagIndex::load(&definitions, next_game).unwrap();
@@ -335,10 +337,10 @@ fn sweep_the_whole_chain_hop_by_hop() {
 #[ignore = "measurement sweep; needs the editing kits"]
 fn sweep_adjacent_pair_conversions() {
     let definitions = locate_definitions_root();
-    for (source_kit, source_game, target_kit, target_game) in CHAIN {
+    for (source_game, target_game) in CHAIN {
         let (Some(source_tags), Some(target_tags)) = (
-            kit_tags(&format!("BLAM_TEST_{source_kit}")),
-            kit_tags(&format!("BLAM_TEST_{target_kit}")),
+            profile_kit_tags(source_game),
+            profile_kit_tags(target_game),
         ) else {
             eprintln!("== {source_game} -> {target_game}: kit missing, skipped");
             continue;

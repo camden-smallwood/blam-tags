@@ -636,7 +636,7 @@ mod tests {
     fn the_own_lightprobe_flag_reads_from_the_material() {
         use crate::scenario::scenario_ai_shapes::tests::kit;
         use blam_tags::game::GameId;
-        let Some(k) = kit("BLAM_TEST_H2AEK", GameId::Halo2Amp) else {
+        let Some(k) = kit(GameId::Halo2Amp) else {
             eprintln!("BLAM_TEST_H2AEK unset, skipped");
             return;
         };
