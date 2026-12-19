@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use wgpu::util::DeviceExt;
 
 use crate::cache::cache_budget::LruStore;
 use crate::rasterizer::FrameUniforms;
@@ -223,7 +222,7 @@ impl MeshCache {
             // A zero-sized buffer cannot be bound, and sizes go in 4-byte steps.
             let mut padded = contents.to_vec();
             padded.resize(padded.len().max(4).next_multiple_of(4), 0);
-            gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: &padded, usage })
+            gpu.buffer_with_contents(label, &padded, usage)
         };
         let index_bytes: Vec<u8> = desc.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         // COPY_DST: a cloth sheet is written over its vertices each frame

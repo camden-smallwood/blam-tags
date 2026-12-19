@@ -773,7 +773,7 @@ mod tests {
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit([encoder.finish()]);
-        let bytes = crate::rasterizer::rasterizer_readback::read_back(gpu, &target, wgpu::TextureAspect::All, 0, 0);
+        let bytes = crate::rasterizer::rasterizer_readback::read_back(gpu, &target, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
         [bytes[0], bytes[1], bytes[2], bytes[3]]
     }
 
@@ -895,7 +895,7 @@ mod tests {
             let (a, _) = workers.get_or_upload_as(&gpu, texture, Declared::D2).expect("uploaded");
             let (b, _) = plain.get_or_upload_as(&gpu, texture, Declared::D2).expect("decoded on the spot");
             assert_eq!((a.format, a.size, a.mips), (b.format, b.size, b.mips));
-            let read = |t: &GpuTexture| crate::rasterizer::rasterizer_readback::read_back(&gpu, &t.texture, wgpu::TextureAspect::All, 0, 0);
+            let read = |t: &GpuTexture| crate::rasterizer::rasterizer_readback::read_back(&gpu, &t.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
             assert_eq!(read(&a), read(&b), "the same texels");
         }
     }

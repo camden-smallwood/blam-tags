@@ -8,7 +8,7 @@
 //! (Baboon's `host::snapshot`).
 
 use crate::rasterizer::rasterizer::Gpu;
-use crate::rasterizer::rasterizer_readback::read_back;
+use crate::rasterizer::rasterizer_readback::{ReadbackError, read_back};
 use crate::rasterizer::rasterizer_render_targets::LDR_FORMAT;
 
 
@@ -179,8 +179,9 @@ impl Matte {
     }
 
     /// `black` and `white` (`size`, bottom row first) matted, read back top
-    /// row first: `size[0] × size[1]` RGBA bytes.
-    pub fn run(&self, gpu: &Gpu, black: &wgpu::Texture, white: &wgpu::Texture, size: [u32; 2]) -> Vec<u8> {
+    /// row first: `size[0] × size[1]` RGBA bytes. An error when the read-back
+    /// fails (the device lost while the snapshot draws).
+    pub fn run(&self, gpu: &Gpu, black: &wgpu::Texture, white: &wgpu::Texture, size: [u32; 2]) -> Result<Vec<u8>, ReadbackError> {
         let layout = self.pipeline.get_bind_group_layout(0);
         let black_view = black.create_view(&wgpu::TextureViewDescriptor::default());
         let white_view = white.create_view(&wgpu::TextureViewDescriptor::default());

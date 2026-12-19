@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use blam_sim::render::render_view::{DepthConvention, View};
-use wgpu::util::DeviceExt as _;
 
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_render_targets::SceneTargets;
@@ -281,7 +280,7 @@ impl LabelProbe {
             let at = anchors.get(k).copied().unwrap_or_default();
             [at[0], at[1], at[2], 1.0].into_iter().for_each(&mut push);
         }
-        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("label occlusion"), contents: &uniform, usage: wgpu::BufferUsages::UNIFORM });
+        let uniforms = gpu.buffer_with_contents("label occlusion", &uniform, wgpu::BufferUsages::UNIFORM);
         let depth = targets.depth.texture.create_view(&wgpu::TextureViewDescriptor { label: Some("label occlusion depth"), aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("label occlusion"),

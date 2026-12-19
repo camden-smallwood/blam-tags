@@ -46,6 +46,7 @@ use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use crate::host::RenderLoader as _;
 use blam_tags::math::color_math::{linear_to_srgb, srgb_to_linear};
 use std::sync::Arc;
+use crate::rasterizer::rasterizer::{DeviceBound, Gpu};
 
 use crate::render::render_scene::Scene;
 use crate::render::render_mesh::MeshId;
@@ -301,16 +302,18 @@ pub trait MaterialPasses: Send + Sync {
 
 /// One storage buffer's contents, and the GPU buffer made from them the
 /// first time a draw binds it (kept here, so a material's buffer uploads
-/// once; a scene and its materials belong to one device).
+/// once). A scene outlives the device it first drew on when the host loses
+/// its device and makes a new one, so the buffer is made again for each
+/// device that draws ([`DeviceBound`]).
 #[derive(Clone)]
 pub struct StorageData {
     pub bytes: Arc<[u8]>,
-    gpu: Arc<std::sync::OnceLock<wgpu::Buffer>>,
+    gpu: Arc<DeviceBound<wgpu::Buffer>>,
 }
 
 impl std::fmt::Debug for StorageData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StorageData").field("bytes", &self.bytes.len()).field("uploaded", &self.gpu.get().is_some()).finish()
+        f.debug_struct("StorageData").field("bytes", &self.bytes.len()).field("uploaded", &self.gpu.is_made()).finish()
     }
 }
 
@@ -320,17 +323,12 @@ impl StorageData {
     }
 
     /// The bytes as a storage buffer, padded to whole words (at least one):
-    /// made on `device` the first time.
-    pub fn buffer(&self, device: &wgpu::Device) -> &wgpu::Buffer {
-        self.gpu.get_or_init(|| {
+    /// made on `gpu`'s device the first time that device asks.
+    pub fn buffer(&self, gpu: &Gpu) -> Arc<wgpu::Buffer> {
+        self.gpu.get_or_make(gpu, || {
             let mut padded = self.bytes.to_vec();
             padded.resize(padded.len().max(4).next_multiple_of(4), 0);
-            use wgpu::util::DeviceExt as _;
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("material storage"),
-                contents: &padded,
-                usage: wgpu::BufferUsages::STORAGE,
-            })
+            gpu.buffer_with_contents("material storage", &padded, wgpu::BufferUsages::STORAGE)
         })
     }
 }
@@ -360,6 +358,54 @@ mod tests {
         // B-8's stand-in for a frame texture nobody gave is not one either.
         let missing = MaterialTexture { key: TextureKey::new("<frame:depth_buffer>", 0), ..bitmap };
         assert_eq!(missing.frame_target(), None);
+    }
+
+    /// `buffer` bound as a read-only storage buffer on `gpu`'s device: the
+    /// first validation error, if any.
+    fn bind_storage(gpu: &Gpu, buffer: &wgpu::Buffer) -> Result<(), wgpu::Error> {
+        crate::rasterizer::rasterizer_errors::with_error_scope(gpu, || {
+            let layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("storage test"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                }],
+            });
+            let _group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("storage test"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+            });
+        })
+    }
+
+    /// A scene's storage outlives its device when the host loses it: on
+    /// the new device it is made again and binds there. The buffer made on
+    /// the first device, which the storage used to keep for good, does not
+    /// bind on the new one (the control: what a scene drawn after a device
+    /// reset bound before: a validation error, or on the new device's own
+    /// instance a panic in wgpu).
+    #[test]
+    fn storage_is_made_again_on_a_new_device() {
+        let name = "storage_is_made_again_on_a_new_device";
+        let Some(old) = crate::harness::device::own_gpu_for(name) else { return };
+        let Some(new) = crate::harness::device::own_gpu_for(name) else { return };
+        let data = StorageData::new(Arc::from(vec![1u8, 2, 3, 4, 5, 6, 7, 8]));
+        let first = data.buffer(&old);
+        assert!(Arc::ptr_eq(&first, &data.buffer(&old)), "made once for a device");
+        assert!(bind_storage(&old, &first).is_ok(), "it binds where it was made");
+        // On another instance, as eframe makes one for the new device,
+        // wgpu does not even find the old buffer, and panics.
+        let stale = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bind_storage(&new, &first)));
+        assert!(!matches!(stale, Ok(Ok(()))), "control: the old device's buffer does not bind on the new one");
+        crate::harness::device::lose_device(&old);
+        let again = data.buffer(&new);
+        assert!(!Arc::ptr_eq(&first, &again), "made again for the new device");
+        assert!(Arc::ptr_eq(&again, &data.buffer(&new)), "and once");
+        assert_eq!(again.size(), 8);
+        bind_storage(&new, &again).expect("the storage binds on the new device");
     }
 }
 

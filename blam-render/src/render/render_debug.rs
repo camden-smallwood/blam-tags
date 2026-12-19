@@ -13,7 +13,6 @@
 //! depth read-only (reversed: nearer is greater). Each call makes its own
 //! buffers, so two views drawn on one encoder never share them.
 
-use wgpu::util::DeviceExt as _;
 
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
@@ -298,9 +297,9 @@ impl OverlayRenderer {
         for v in [fixup, SEE_THROUGH_ALPHA, 0.0, 0.0] {
             uniform.extend_from_slice(&v.to_le_bytes());
         }
-        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("editor overlay"), contents: &uniform, usage: wgpu::BufferUsages::UNIFORM });
+        let uniforms = gpu.buffer_with_contents("editor overlay", &uniform, wgpu::BufferUsages::UNIFORM);
         // wgpu refuses an empty buffer: one of the two lists may be.
-        let buffer = |label, bytes: Vec<u8>| (!bytes.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: &bytes, usage: wgpu::BufferUsages::VERTEX }));
+        let buffer = |label, bytes: Vec<u8>| (!bytes.is_empty()).then(|| gpu.buffer_with_contents(label, &bytes, wgpu::BufferUsages::VERTEX));
         let vertices = buffer("editor overlay lines", input.lines.bytes());
         let triangles = buffer("editor overlay triangles", vertex_bytes(&input.lines.triangles));
         let top_vertices = buffer("editor overlay on-top lines", input.on_top.bytes());

@@ -48,3 +48,53 @@ pub fn gpu_for(name: &str) -> Option<&'static Gpu> {
     }
     gpu
 }
+
+/// A device of the test's own, not the shared one, for test `name`: for a
+/// test that loses it ([`lose_device`]) or draws on two devices. `None`
+/// after printing that it skipped.
+pub fn own_gpu_for(name: &str) -> Option<Gpu> {
+    match Gpu::windowless() {
+        Ok(gpu) => Some(gpu),
+        Err(error) => {
+            eprintln!("{name}: skipped, no adapter ({error})");
+            None
+        }
+    }
+}
+
+/// What [`lose_device`] heard from a device after it was lost.
+#[derive(Default)]
+pub struct LostDevice {
+    /// Set by the device's lost callback.
+    pub lost: std::sync::atomic::AtomicBool,
+    /// Errors the device raised that no error scope caught.
+    pub uncaptured: std::sync::atomic::AtomicUsize,
+}
+
+/// Lose `gpu`'s device as a real loss leaves it: destroyed
+/// (`Device::destroy`, which makes every later call on it fail as a lost
+/// device's do) and polled, which runs its lost callback. Its uncaptured
+/// errors are counted and let go of, as the app's painter lets them go while
+/// it makes a new device (wgpu's default handler panics on them: a write to
+/// a buffer made after the loss is a validation error).
+///
+/// Only for a device of the test's own ([`own_gpu_for`]): the shared one
+/// would be lost for every test after.
+pub fn lose_device(gpu: &Gpu) -> std::sync::Arc<LostDevice> {
+    use std::sync::atomic::Ordering;
+    let heard = std::sync::Arc::new(LostDevice::default());
+    let errors = std::sync::Arc::clone(&heard);
+    gpu.device.on_uncaptured_error(std::sync::Arc::new(move |error| {
+        eprintln!("lost device's uncaptured error: {error}");
+        errors.uncaptured.fetch_add(1, Ordering::Relaxed);
+    }));
+    let lost = std::sync::Arc::clone(&heard);
+    gpu.device.set_device_lost_callback(move |reason, message| {
+        eprintln!("device lost ({reason:?}): {message}");
+        lost.lost.store(true, Ordering::Release);
+    });
+    gpu.device.destroy();
+    let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(5)) });
+    assert!(heard.lost.load(Ordering::Acquire), "the destroyed device's lost callback ran at the poll");
+    heard
+}

@@ -36,14 +36,14 @@
 //! `count_patch` is the count's CPU twin, the unit tests' reference.
 
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use blam_sim::camera::orbiting_camera::PERSPECTIVE_NEAR_FRACTION;
 use blam_sim::effects::lens_flares::FlareSprite;
 use blam_sim::render::render_view::ViewFrame;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
-use crate::rasterizer::rasterizer::Gpu;
+use crate::rasterizer::rasterizer::{DeviceBound, Gpu};
 use crate::rasterizer::rasterizer_errors::with_error_scope;
 use crate::render::views::render_object_view::FramePass;
 use crate::render::views::render_object_view::FramePassCx;
@@ -533,15 +533,22 @@ pub struct FlareResolvePass {
     target: TargetRef,
     depth: TargetRef,
     patches: RwLock<Arc<[FlarePatch]>>,
-    /// Made on the first encode, on the device that draws.
-    resolver: OnceLock<Result<FlareResolver, String>>,
+    /// Made on the first encode, on the device that draws, and made again
+    /// when another device draws (the pass lives in a scene, which outlives
+    /// a lost device).
+    resolver: DeviceBound<Result<FlareResolver, String>>,
 }
 
 impl FlareResolvePass {
     /// A pass writing `target` (the frame's [`result_target`] entry) from
     /// the depth of `depth` (normally `TargetRef::Depth`).
     pub fn new(target: TargetRef, depth: TargetRef) -> Self {
-        Self { target, depth, patches: RwLock::new(Arc::from(Vec::new())), resolver: OnceLock::new() }
+        Self { target, depth, patches: RwLock::new(Arc::from(Vec::new())), resolver: DeviceBound::default() }
+    }
+
+    /// The resolve on `gpu`'s device, made the first time that device asks.
+    fn resolver(&self, gpu: &Gpu) -> Arc<Result<FlareResolver, String>> {
+        self.resolver.get_or_make(gpu, || FlareResolver::new(gpu))
     }
 
     /// This frame's patches; patch i is texel i. Set them at each bake.
@@ -556,7 +563,8 @@ impl FlareResolvePass {
 
 impl FramePass for FlareResolvePass {
     fn encode(&self, cx: &mut FramePassCx<'_>) -> Result<(), String> {
-        let resolver = self.resolver.get_or_init(|| FlareResolver::new(cx.gpu)).as_ref().map_err(|why| format!("the flare resolve did not build: {why}"))?;
+        let resolver = self.resolver(cx.gpu);
+        let resolver = resolver.as_ref().as_ref().map_err(|why| format!("the flare resolve did not build: {why}"))?;
         let depth = cx.texture(self.depth).ok_or("the flare resolve's depth target is missing")?;
         if !depth.format().has_depth_aspect() {
             return Err(format!("the flare resolve's depth target is {:?}, not a depth format", depth.format()));
@@ -744,7 +752,7 @@ mod tests {
 
     /// The result row's texels: (share or −1, passed, total, 1).
     fn read_results(gpu: &Gpu, out: &wgpu::Texture) -> Vec<[f32; 4]> {
-        let bytes = crate::rasterizer::rasterizer_readback::read_back(gpu, out, wgpu::TextureAspect::All, 0, 0);
+        let bytes = crate::rasterizer::rasterizer_readback::read_back(gpu, out, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
         bytes.as_chunks::<16>().0.iter().map(|t| std::array::from_fn(|k| f32::from_le_bytes([t[k * 4], t[k * 4 + 1], t[k * 4 + 2], t[k * 4 + 3]]))).collect()
     }
 
@@ -759,6 +767,49 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
+    }
+
+    /// The resolve on `gpu` of a patch behind the wall and one in the open:
+    /// their shares, or the first validation error.
+    fn resolve_on(gpu: &Gpu, resolver: &FlareResolver) -> Result<Vec<f32>, wgpu::Error> {
+        let patches = [rect(64.0, 128.0, 8.0, 0.25), rect(192.0, 128.0, 8.0, 0.25)];
+        let depth = depth_with_wall(gpu, wgpu::TextureFormat::Depth32Float);
+        let out = result_texture(gpu);
+        let out_view = out.create_view(&wgpu::TextureViewDescriptor::default());
+        with_error_scope(gpu, || {
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("flare resolve device test") });
+            resolver.encode(gpu, &mut encoder, &depth, DepthConvention::Direct, &patches, &out_view);
+            gpu.queue.submit([encoder.finish()]);
+        })?;
+        Ok(read_results(gpu, &out)[..patches.len()].iter().map(|t| t[0]).collect())
+    }
+
+    /// A flare pass lives in a scene, which outlives the device when the
+    /// host loses it: on a new device the pass makes its resolve again and
+    /// it counts there (behind the wall 0, in the open 1). The resolve made
+    /// on the first device, which the pass used to keep for good, fails on
+    /// the new one (the control: what an object's flares encoded after a
+    /// device reset before: a validation error, or on the new device's own
+    /// instance a panic in wgpu).
+    #[test]
+    fn the_flare_pass_resolves_again_on_a_new_device() {
+        let name = "the_flare_pass_resolves_again_on_a_new_device";
+        let Some(old) = crate::harness::device::own_gpu_for(name) else { return };
+        let Some(new) = crate::harness::device::own_gpu_for(name) else { return };
+        let pass = FlareResolvePass::new(TargetRef::Frame(0), TargetRef::Depth);
+        let first = pass.resolver(&old);
+        let first_resolver = first.as_ref().as_ref().expect("the resolve builds");
+        assert!(Arc::ptr_eq(&first, &pass.resolver(&old)), "made once for a device");
+        assert_eq!(resolve_on(&old, first_resolver).expect("it resolves where it was made"), [0.0, 1.0]);
+        // On another instance, as eframe makes one for the new device,
+        // wgpu does not even find the old resolve's objects, and panics.
+        let stale = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resolve_on(&new, first_resolver)));
+        assert!(!matches!(stale, Ok(Ok(_))), "control: the old device's resolve fails on the new one");
+        crate::harness::device::lose_device(&old);
+        let again = pass.resolver(&new);
+        assert!(!Arc::ptr_eq(&first, &again), "made again for the new device");
+        let resolver = again.as_ref().as_ref().expect("the resolve builds on the new device");
+        assert_eq!(resolve_on(&new, resolver).expect("it resolves on the new device"), [0.0, 1.0]);
     }
 
     /// GPU gate: a wall at depth 0.5 over the left half of a 256² depth

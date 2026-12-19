@@ -1,0 +1,6 @@
+# `create_buffer_init` maps its buffer at creation and unwraps the mapped
+# range, which panics once the GPU device is lost (after sleep, a driver
+# reset): a frame drawn after the loss must not panic.
+disallowed-methods = [
+    { path = "wgpu::util::DeviceExt::create_buffer_init", reason = "panics on a lost device: use `Gpu::buffer_with_contents`" },
+]

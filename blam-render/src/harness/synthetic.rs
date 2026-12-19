@@ -15,8 +15,6 @@ use blam_tags::bitmap::format::mip_extent;
 use blam_tags::bitmap::{BitmapFormat, P8Palette};
 #[cfg(test)]
 use blam_tags::bitmap::SubresourceOrder;
-#[cfg(test)]
-use wgpu::util::DeviceExt as _;
 
 #[cfg(test)]
 use crate::harness::device::gpu_for;
@@ -471,11 +469,7 @@ fn revz_draw(gpu: &Gpu, cache: &PipelineCache, reversed: bool, s: f32, near_firs
     let near = revz_quad(REVZ_DISTANCE - REVZ_TILT, REVZ_DISTANCE + REVZ_TILT, [1.0, 0.0, 0.0]);
     let far = revz_quad(REVZ_DISTANCE - REVZ_TILT + s, REVZ_DISTANCE + REVZ_TILT + s, [0.0, 1.0, 0.0]);
     let vertices = if near_first { [near, far].concat() } else { [far, near].concat() };
-    let buffer = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("revz quads"),
-        contents: &floats_to_bytes(&vertices),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
+    let buffer = gpu.buffer_with_contents("revz quads", &floats_to_bytes(&vertices), wgpu::BufferUsages::VERTEX);
     let mut uniforms = FrameUniforms::default();
     let offset = uniforms.push(&floats_to_bytes(&revz_projection(reversed)));
     uniforms.flush(gpu);
@@ -519,7 +513,7 @@ fn revz_draw(gpu: &Gpu, cache: &PipelineCache, reversed: bool, s: f32, near_firs
         rp.draw(0..12, 0..1);
     }
     gpu.queue.submit([encoder.finish()]);
-    let pixels = read_back(gpu, &color.texture, wgpu::TextureAspect::All, 0, 0);
+    let pixels = read_back(gpu, &color.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
     let mut wrong = 0;
     for y in REVZ_WINDOW {
         for x in REVZ_WINDOW {
@@ -624,7 +618,7 @@ fn fetch_all(gpu: &Gpu, cache: &PipelineCache, view: &wgpu::TextureView, volume:
     subresources
         .iter()
         .zip(&targets)
-        .map(|(&(layer, level, _), target)| (layer, level, bytes_to_floats(&read_back(gpu, &target.texture, wgpu::TextureAspect::All, 0, 0))))
+        .map(|(&(layer, level, _), target)| (layer, level, bytes_to_floats(&read_back(gpu, &target.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back"))))
         .collect()
 }
 
@@ -854,11 +848,7 @@ const INSTANCE_SIZE: [u32; 2] = [512, 400];
 /// Draw `ids` as one instanced point draw, each on pixel `id`.
 #[cfg(test)]
 fn draw_instances(gpu: &Gpu, cache: &PipelineCache, ids: &[u32]) -> Vec<u8> {
-    let buffer = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("instances"),
-        contents: &ids.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<u8>>(),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
+    let buffer = gpu.buffer_with_contents("instances", &ids.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<u8>>(), wgpu::BufferUsages::VERTEX);
     let state = PassState {
         cull: CullKey::NONE,
         depth_write: false,
@@ -886,7 +876,7 @@ fn draw_instances(gpu: &Gpu, cache: &PipelineCache, ids: &[u32]) -> Vec<u8> {
         rp.draw(0..1, 0..ids.len() as u32);
     }
     gpu.queue.submit([encoder.finish()]);
-    read_back(gpu, &color.texture, wgpu::TextureAspect::All, 0, 0)
+    read_back(gpu, &color.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back")
 }
 
 /// Covered pixels, and covered pixels whose colour isn't their own index
@@ -1146,17 +1136,9 @@ fn eq_mesh(gpu: &Gpu) -> EqMesh {
             indices.extend([at, at + 1, at + n as u32, at + n as u32, at + 1, at + n as u32 + 1]);
         }
     }
-    let vertices = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("equal-depth mesh"),
-        contents: &floats_to_bytes(&data),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
+    let vertices = gpu.buffer_with_contents("equal-depth mesh", &floats_to_bytes(&data), wgpu::BufferUsages::VERTEX);
     let index_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-    let index_buffer = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("equal-depth indices"),
-        contents: &index_bytes,
-        usage: wgpu::BufferUsages::INDEX,
-    });
+    let index_buffer = gpu.buffer_with_contents("equal-depth indices", &index_bytes, wgpu::BufferUsages::INDEX);
     EqMesh {
         vertices,
         indices: index_buffer,
@@ -1274,7 +1256,7 @@ fn eq_holes(gpu: &Gpu, cache: &PipelineCache, mesh: &EqMesh, invariant: bool, ey
     }
     gpu.queue.submit([encoder.finish()]);
     let depth = read_back_depth(gpu, &targets.depth);
-    let pixels = read_back(gpu, &color.texture, wgpu::TextureAspect::All, 0, 0);
+    let pixels = read_back(gpu, &color.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
     let mut covered = 0;
     let mut holes = 0;
     for (d, p) in depth.iter().zip(pixels.as_chunks::<4>().0) {
@@ -1419,7 +1401,7 @@ fn draw_many_textures(gpu: &Gpu, cache: &PipelineCache, samplers: &mut SamplerCa
         rp.draw(0..3, 0..1);
     }
     gpu.queue.submit([encoder.finish()]);
-    read_back(gpu, &color.texture, wgpu::TextureAspect::All, 0, 0)
+    read_back(gpu, &color.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back")
 }
 
 /// What pixel `i` should read: texel 0 through a point sampler, three

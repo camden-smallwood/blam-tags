@@ -1130,7 +1130,6 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
 #[cfg(test)]
 pub fn meter_mini(gpu: &crate::rasterizer::rasterizer::Gpu, fs: &str, constants: Option<&[[f32; 4]]>, size: [u32; 2], alpha: impl Fn(u32) -> f32) -> f32 {
     use crate::rasterizer::rasterizer_readback::read_back;
-    use wgpu::util::DeviceExt;
     let source = format!(
         "{fs}\n@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n    return vec4<f32>(p * 2.0 - 1.0, 0.5, 1.0);\n}}\n"
     );
@@ -1175,7 +1174,7 @@ pub fn meter_mini(gpu: &crate::rasterizer::rasterizer::Gpu, fs: &str, constants:
     });
     let input_view = input.create_view(&wgpu::TextureViewDescriptor::default());
     let block: Vec<u8> = constants.unwrap_or(&[]).iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-    let buffer = constants.map(|_| gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("meter constants"), contents: &block, usage: wgpu::BufferUsages::UNIFORM }));
+    let buffer = constants.map(|_| gpu.buffer_with_contents("meter constants", &block, wgpu::BufferUsages::UNIFORM));
     let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&input_view) }];
     if let Some(buffer) = &buffer {
         entries.push(wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() });
@@ -1202,7 +1201,7 @@ pub fn meter_mini(gpu: &crate::rasterizer::rasterizer::Gpu, fs: &str, constants:
         pass.draw(0..3, 0..1);
     }
     gpu.queue.submit([encoder.finish()]);
-    let out = read_back(gpu, &output, wgpu::TextureAspect::All, 0, 0);
+    let out = read_back(gpu, &output, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
     f32::from_le_bytes(out[0..4].try_into().expect("a texel"))
 }
 
@@ -1285,10 +1284,7 @@ mod tests {
         // binds it (`StageKind::FullScreenWith`).
         let rows = chain.threshold.constants.clone().expect("the threshold takes its values as constants");
         let block: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-        let constants = {
-            use wgpu::util::DeviceExt;
-            gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("threshold constants"), contents: &block, usage: wgpu::BufferUsages::UNIFORM })
-        };
+        let constants = gpu.buffer_with_contents("threshold constants", &block, wgpu::BufferUsages::UNIFORM);
         let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("threshold"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -1318,7 +1314,7 @@ mod tests {
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit([encoder.finish()]);
-        let out = read_back(gpu, &output, wgpu::TextureAspect::All, 0, 0);
+        let out = read_back(gpu, &output, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
         let texel = |x: usize| -> [f32; 4] { std::array::from_fn(|k| f32::from_le_bytes(out[(x * 4 + k) * 4..(x * 4 + k) * 4 + 4].try_into().unwrap())) };
         // The block's mean as the game reads it: fifteen 1.0s and the odd one.
         let expect = |odd: f32| {

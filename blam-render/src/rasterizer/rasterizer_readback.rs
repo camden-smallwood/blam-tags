@@ -9,11 +9,26 @@ use crate::rasterizer::rasterizer::Gpu;
 #[cfg(any(test, feature = "test-support"))]
 use crate::rasterizer::rasterizer_textures::GpuTexture;
 
+/// Why a read-back has no texels: the device did not finish its work or
+/// the buffer did not map, as when the device is lost while a snapshot
+/// reads its picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadbackError(pub String);
+
+impl std::fmt::Display for ReadbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the read-back failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for ReadbackError {}
+
 /// One subresource's texels, rows unpadded: layer `layer` of mip `mip`, the
 /// `aspect` of a depth-stencil format (`DepthOnly` reads `f32` depth).
-/// Panics on a block-compressed format or a failed map: read-back is for
-/// tests and snapshots, where either is a bug.
-pub fn read_back(gpu: &Gpu, texture: &wgpu::Texture, aspect: wgpu::TextureAspect, layer: u32, mip: u32) -> Vec<u8> {
+/// Panics on a block-compressed format, a bug in the caller. A device that
+/// fails to finish or to map (a lost device) is an error, not a panic: a
+/// snapshot in flight when the GPU resets reports it.
+pub fn read_back(gpu: &Gpu, texture: &wgpu::Texture, aspect: wgpu::TextureAspect, layer: u32, mip: u32) -> Result<Vec<u8>, ReadbackError> {
     let format = texture.format();
     let aspect_format = format.aspect_specific_format(aspect).unwrap_or(format);
     let texel = aspect_format.block_copy_size(None).expect("a format with one size per texel");
@@ -45,17 +60,25 @@ pub fn read_back(gpu: &Gpu, texture: &wgpu::Texture, aspect: wgpu::TextureAspect
     });
     gpu.device
         .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(30)) })
-        .expect("the device finishes its work");
-    receiver.recv().expect("the map callback ran").expect("the read-back buffer mapped");
+        .map_err(|error| ReadbackError(format!("the device did not finish its work: {error}")))?;
+    // The map's callback runs in some thread's poll: this one's, or another
+    // sharing the device that took it from the queue (and may still be
+    // running it). Bounded, so a lost device whose map never ends can't
+    // hold the caller for good.
+    match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(ReadbackError(format!("the buffer did not map: {error}"))),
+        Err(_) => return Err(ReadbackError("the buffer's map never finished".to_owned())),
+    }
 
-    let mapped = buffer.slice(..).get_mapped_range().expect("a mapped range");
+    let mapped = buffer.slice(..).get_mapped_range().map_err(|error| ReadbackError(format!("the mapped range is not there: {error}")))?;
     let mut out = Vec::with_capacity(unpadded as usize * height as usize);
     for row in mapped.chunks(padded as usize) {
         out.extend_from_slice(&row[..unpadded as usize]);
     }
     drop(mapped);
     buffer.unmap();
-    out
+    Ok(out)
 }
 
 /// An RGBA8 texture's pixels, rows unpadded. A BGRA8 texture comes back
@@ -63,7 +86,7 @@ pub fn read_back(gpu: &Gpu, texture: &wgpu::Texture, aspect: wgpu::TextureAspect
 #[cfg(any(test, feature = "test-support"))]
 pub fn read_back_rgba8(gpu: &Gpu, tex: &GpuTexture) -> Vec<u8> {
     use wgpu::TextureFormat as F;
-    let mut bytes = read_back(gpu, &tex.texture, wgpu::TextureAspect::All, 0, 0);
+    let mut bytes = read_back(gpu, &tex.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
     match tex.format {
         F::Rgba8Unorm | F::Rgba8UnormSrgb => {}
         F::Bgra8Unorm | F::Bgra8UnormSrgb => {
@@ -80,13 +103,54 @@ pub fn read_back_rgba8(gpu: &Gpu, tex: &GpuTexture) -> Vec<u8> {
 #[cfg(any(test, feature = "test-support"))]
 pub fn read_back_rgba16f(gpu: &Gpu, tex: &GpuTexture) -> Vec<u16> {
     assert_eq!(tex.format, wgpu::TextureFormat::Rgba16Float, "read_back_rgba16f of a {:?} texture", tex.format);
-    let bytes = read_back(gpu, &tex.texture, wgpu::TextureAspect::All, 0, 0);
+    let bytes = read_back(gpu, &tex.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
     bytes.as_chunks::<2>().0.iter().map(|half| u16::from_le_bytes([half[0], half[1]])).collect()
 }
 
 /// A depth texture's depth, as `f32`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn read_back_depth(gpu: &Gpu, tex: &GpuTexture) -> Vec<f32> {
-    let bytes = read_back(gpu, &tex.texture, wgpu::TextureAspect::DepthOnly, 0, 0);
+    let bytes = read_back(gpu, &tex.texture, wgpu::TextureAspect::DepthOnly, 0, 0).expect("the texture reads back");
     bytes.as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texture(gpu: &Gpu) -> wgpu::Texture {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("read-back test"),
+            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    /// A snapshot in flight when the device is lost: its read-back is an
+    /// error, not a panic, and it comes back at once. The control: on the
+    /// same device before the loss the texels read back.
+    #[test]
+    fn a_read_back_on_a_lost_device_is_an_error() {
+        let Some(gpu) = crate::harness::device::own_gpu_for("a_read_back_on_a_lost_device_is_an_error") else { return };
+        let before = texture(&gpu);
+        gpu.queue.write_texture(
+            before.as_image_copy(),
+            &[7u8; 64],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: None },
+            wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        );
+        assert_eq!(read_back(&gpu, &before, wgpu::TextureAspect::All, 0, 0), Ok(vec![7u8; 64]), "control: it reads back before the loss");
+        crate::harness::device::lose_device(&gpu);
+        let started = std::time::Instant::now();
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_back(&gpu, &before, wgpu::TextureAspect::All, 0, 0)));
+        let took = started.elapsed();
+        println!("read-back on the lost device: {read:?} in {took:?}");
+        assert!(matches!(read, Ok(Err(_))), "an error, not a panic or texels");
+        assert!(took < std::time::Duration::from_secs(5), "it does not wait out the device");
+    }
 }

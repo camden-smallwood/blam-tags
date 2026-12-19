@@ -539,7 +539,7 @@ mod tests {
                 render.draw(0..3, 0..1);
             }
             gpu.queue.submit([encoder.finish()]);
-            crate::rasterizer::rasterizer_readback::read_back(gpu, &target, wgpu::TextureAspect::All, 0, 0)
+            crate::rasterizer::rasterizer_readback::read_back(gpu, &target, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back")
         };
         let left = draw([0.0, 0.0, 0.5, 1.0]);
         // The window's right edge meets the blue half, which the bilinear

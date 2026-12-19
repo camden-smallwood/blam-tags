@@ -1101,10 +1101,11 @@ fn prepare_batch(
             }),
         };
         let storage = (wanted > 0).then(|| {
-            let entries: Vec<wgpu::BindGroupEntry<'_>> = storage[..wanted]
+            let buffers: Vec<Arc<wgpu::Buffer>> = storage[..wanted].iter().map(|data| data.buffer(gpu)).collect();
+            let entries: Vec<wgpu::BindGroupEntry<'_>> = buffers
                 .iter()
                 .enumerate()
-                .map(|(i, data)| wgpu::BindGroupEntry { binding: i as u32, resource: data.buffer(&gpu.device).as_entire_binding() })
+                .map(|(i, buffer)| wgpu::BindGroupEntry { binding: i as u32, resource: buffer.as_entire_binding() })
                 .collect();
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("pass storage"), layout: &layout.groups[2], entries: &entries })
         });
@@ -1222,11 +1223,10 @@ fn prepare_full_screen(
         return None;
     }
     let block = constants.map(|rows| {
-        use wgpu::util::DeviceExt;
         let bytes: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
         // A uniform block is at least one row.
         let bytes = if bytes.is_empty() { vec![0u8; 16] } else { bytes };
-        gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("full-screen constants"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM })
+        gpu.buffer_with_contents("full-screen constants", &bytes, wgpu::BufferUsages::UNIFORM)
     });
     let mut entries: Vec<wgpu::BindGroupEntry<'_>> = views
         .iter()
@@ -3840,7 +3840,7 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) colour: vec4<f32> 
         let read = |caches: &mut ResourceCaches, index: usize, aspect| {
             let t = &targets[index];
             let texture = caches.meshes.frame.target_nth(&gpu, t.format, t.size_at(SIZE), ordinals[index]);
-            read_back(&gpu, &texture.texture, aspect, 0, 0)
+            read_back(&gpu, &texture.texture, aspect, 0, 0).expect("the texture reads back")
         };
         let differ = |a: &[u8], b: &[u8]| {
             assert_eq!(a.len(), b.len());

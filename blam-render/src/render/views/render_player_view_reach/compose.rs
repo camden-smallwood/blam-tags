@@ -2851,7 +2851,7 @@ mod tests {
         let ordinals = frame.target_ordinals(SIZE);
         let t = &frame.targets[2];
         let mask = caches.meshes.frame.target_nth(gpu, t.format, t.size_at(SIZE), ordinals[2]);
-        let bytes = read_back(gpu, &mask.texture, wgpu::TextureAspect::All, 0, 0);
+        let bytes = read_back(gpu, &mask.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
         let count = bytes.as_chunks::<4>().0.iter().filter(|p| p[0] < 255 || p[3] < 255).count();
         (count, bytes.as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap_or(255))
     }
@@ -2866,7 +2866,7 @@ mod tests {
         let ordinals = frame.target_ordinals(SIZE);
         let t = &frame.targets[2];
         let mask = caches.meshes.frame.target_nth(gpu, t.format, t.size_at(SIZE), ordinals[2]);
-        let bytes = read_back(gpu, &mask.texture, wgpu::TextureAspect::All, 0, 0);
+        let bytes = read_back(gpu, &mask.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
         bytes.as_chunks::<4>().0.iter().filter(|p| p[0] == 0 && p[3] == 0).count()
     }
 
@@ -2983,8 +2983,8 @@ mod tests {
                 };
                 let map = texture_of(map_index);
                 let mask = texture_of(2);
-                let map_bytes = read_back(&gpu, &map.texture, wgpu::TextureAspect::DepthOnly, 0, 0);
-                let mask_bytes = read_back(&gpu, &mask.texture, wgpu::TextureAspect::All, 0, 0);
+                let map_bytes = read_back(&gpu, &map.texture, wgpu::TextureAspect::DepthOnly, 0, 0).expect("the texture reads back");
+                let mask_bytes = read_back(&gpu, &mask.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
                 let width = map.texture.width() as usize;
                 if let Some(last) = drawn.casters.last() {
                     let side = last.side as usize;

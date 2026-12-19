@@ -9,8 +9,8 @@
 //! storage bindings; finding 9).
 
 use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 
@@ -40,6 +40,9 @@ pub fn unorm16_renderable(adapter: &wgpu::Adapter, features: wgpu::Features) -> 
 /// Set by [`Gpu::from_parts`]: see [`Gpu::unorm16_targets`].
 static UNORM16_TARGETS: AtomicBool = AtomicBool::new(false);
 
+/// The next [`Gpu::id`].
+static NEXT_GPU_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A wgpu device and queue with what the adapter gave.
 #[derive(Clone)]
 pub struct Gpu {
@@ -48,6 +51,12 @@ pub struct Gpu {
     pub info: wgpu::AdapterInfo,
     pub features: wgpu::Features,
     pub limits: wgpu::Limits,
+    /// Which device this is: a new number for each device made into a
+    /// `Gpu`, shared by its clones. A host that loses its device (the app's
+    /// GPU reset after sleep) makes a new `Gpu` on the new device, and what
+    /// was made on the old one is told apart by this ([`DeviceBound`]), not
+    /// by comparing `wgpu::Device`s, which is not reliable across instances.
+    pub id: u64,
 }
 
 impl Gpu {
@@ -127,7 +136,38 @@ impl Gpu {
         let features = device.features();
         UNORM16_TARGETS.store(unorm16_renderable(adapter, features), Ordering::Relaxed);
         let limits = device.limits();
-        Gpu { device: Arc::new(device), queue: Arc::new(queue), info, features, limits }
+        let id = NEXT_GPU_ID.fetch_add(1, Ordering::Relaxed);
+        Gpu { device: Arc::new(device), queue: Arc::new(queue), info, features, limits, id }
+    }
+
+    /// A buffer holding `contents` (padded with zeros to whole words), for
+    /// `usage` and `COPY_DST`: made unmapped and written through the queue,
+    /// so the contents reach it before the next submission.
+    ///
+    /// Not `create_buffer_init`, which panics once the device is lost (its
+    /// buffer is then invalid, and its mapped range is unwrapped): a device
+    /// can be lost at any moment, and a frame drawn after must not panic.
+    /// On a lost device this makes an invalid buffer and the write is an
+    /// error the host's handler hears and lets go of while it makes a new
+    /// device.
+    pub fn buffer_with_contents(&self, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        let size = (contents.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        if size as usize == contents.len() {
+            if !contents.is_empty() {
+                self.queue.write_buffer(&buffer, 0, contents);
+            }
+        } else {
+            let mut padded = contents.to_vec();
+            padded.resize(size as usize, 0);
+            self.queue.write_buffer(&buffer, 0, &padded);
+        }
+        buffer
     }
 
     /// Whether the last device made has `TEXTURE_FORMAT_16BIT_NORM`
@@ -204,6 +244,42 @@ pub fn adapter_key(name: &str, backend: wgpu::Backend) -> String {
     key.trim_end_matches('-').to_owned()
 }
 
+/// A GPU object made the first time it is asked for, on the device that
+/// asks, and made again when a different device asks: a cache kept outside
+/// the host's per-device resources (in a scene's materials, say) that
+/// outlives a lost device and must not hand the new device the old one's
+/// objects. Devices are told apart by [`Gpu::id`].
+pub struct DeviceBound<T> {
+    made: Mutex<Option<(u64, Arc<T>)>>,
+}
+
+impl<T> Default for DeviceBound<T> {
+    fn default() -> Self {
+        Self { made: Mutex::new(None) }
+    }
+}
+
+impl<T> DeviceBound<T> {
+    /// The object made for `gpu`'s device, made by `make` if there is none
+    /// yet or it was made for another device (which is let go of).
+    pub fn get_or_make(&self, gpu: &Gpu, make: impl FnOnce() -> T) -> Arc<T> {
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((id, value)) = made.as_ref()
+            && *id == gpu.id
+        {
+            return Arc::clone(value);
+        }
+        let value = Arc::new(make());
+        *made = Some((gpu.id, Arc::clone(&value)));
+        value
+    }
+
+    /// Whether it holds an object, for any device.
+    pub fn is_made(&self) -> bool {
+        self.made.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+}
+
 /// Run a wgpu future to completion on this thread. On native back ends
 /// wgpu's futures (adapter and device requests, error-scope pops) are ready
 /// when first polled; this keeps polling without an executor dependency.
@@ -235,5 +311,71 @@ mod tests {
     fn an_adapter_key_is_file_name_safe() {
         assert_eq!(adapter_key("Apple M2 Max (GPU)", wgpu::Backend::Metal), "apple-m2-max-gpu-metal");
         assert_eq!(adapter_key("  Microsoft Basic Render Driver", wgpu::Backend::Dx12), "microsoft-basic-render-driver-dx12");
+    }
+
+    /// `buffer`'s bytes, mapped (it was made with `MAP_READ`).
+    fn mapped(gpu: &Gpu, buffer: &wgpu::Buffer) -> Vec<u8> {
+        gpu.queue.submit([]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |result| result.expect("the buffer maps"));
+        gpu.wait_idle();
+        let bytes = buffer.slice(..).get_mapped_range().expect("the mapped range").to_vec();
+        buffer.unmap();
+        bytes
+    }
+
+    /// The contents reach the buffer at the next submission, padded with
+    /// zeros to whole words; whole words are not padded; nothing makes an
+    /// empty buffer, as `create_buffer_init` makes it.
+    #[test]
+    fn a_buffer_with_contents_holds_them_padded_to_words() {
+        let Some(gpu) = crate::harness::device::gpu_for("a_buffer_with_contents_holds_them_padded_to_words") else { return };
+        let odd = gpu.buffer_with_contents("odd", &[1, 2, 3, 4, 5], wgpu::BufferUsages::MAP_READ);
+        assert_eq!(odd.size(), 8);
+        assert_eq!(mapped(gpu, &odd), [1, 2, 3, 4, 5, 0, 0, 0]);
+        let whole = gpu.buffer_with_contents("whole", &[9, 8, 7, 6], wgpu::BufferUsages::MAP_READ);
+        assert_eq!(mapped(gpu, &whole), [9, 8, 7, 6]);
+        assert_eq!(gpu.buffer_with_contents("empty", &[], wgpu::BufferUsages::UNIFORM).size(), 0);
+    }
+
+    /// After the device is lost, `buffer_with_contents` makes its (invalid)
+    /// buffer without a panic, the error it raises heard and let go of; on
+    /// the same lost device `create_buffer_init`, what the renderer used,
+    /// panics (the control: the loss is real and the old way fails).
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "the control shows create_buffer_init panics on a lost device")]
+    fn a_lost_device_makes_buffers_without_a_panic() {
+        let Some(gpu) = crate::harness::device::own_gpu_for("a_lost_device_makes_buffers_without_a_panic") else { return };
+        let heard = crate::harness::device::lose_device(&gpu);
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gpu.buffer_with_contents("after the loss", &[1, 2, 3], wgpu::BufferUsages::UNIFORM);
+            gpu.buffer_with_contents("after the loss, whole", &[0; 64], wgpu::BufferUsages::VERTEX);
+        }));
+        assert!(made.is_ok(), "buffer_with_contents panicked on a lost device");
+        println!("errors heard after the loss: {}", heard.uncaptured.load(Ordering::Relaxed));
+        let old = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            use wgpu::util::DeviceExt as _;
+            gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("old way"), contents: &[1, 2, 3, 4], usage: wgpu::BufferUsages::UNIFORM });
+        }));
+        assert!(old.is_err(), "control: create_buffer_init panics on a lost device");
+    }
+
+    /// One object per device: made once for a device and its clones, made
+    /// again for another device, and again on going back (it keeps the last
+    /// device's only).
+    #[test]
+    fn a_device_bound_object_is_made_again_for_another_device() {
+        let Some(a) = crate::harness::device::gpu_for("a_device_bound_object_is_made_again_for_another_device") else { return };
+        let Some(b) = crate::harness::device::own_gpu_for("a_device_bound_object_is_made_again_for_another_device") else { return };
+        assert_ne!(a.id, b.id, "two devices, two ids");
+        let bound = DeviceBound::default();
+        assert!(!bound.is_made());
+        let made = std::sync::atomic::AtomicU32::new(0);
+        let get = |gpu: &Gpu| *bound.get_or_make(gpu, || (gpu.id, made.fetch_add(1, Ordering::Relaxed)));
+        assert_eq!(get(a), (a.id, 0));
+        assert_eq!(get(&a.clone()), (a.id, 0), "a clone of the same device keeps it");
+        assert_eq!(get(&b), (b.id, 1), "another device makes its own");
+        assert_eq!(get(&b), (b.id, 1));
+        assert_eq!(get(a), (a.id, 2), "back on the first device it is made again");
+        assert!(bound.is_made());
     }
 }

@@ -1054,7 +1054,7 @@ mod tests {
         }
         resolve.encode(gpu, &mut encoder, &depth_view, &probes);
         gpu.queue.submit([encoder.finish()]);
-        let bytes = read_back(gpu, &resolve.target.texture, wgpu::TextureAspect::All, 0, 0);
+        let bytes = read_back(gpu, &resolve.target.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
         let texel = |i: usize| -> [f32; 4] { std::array::from_fn(|k| f32::from_le_bytes(bytes[(i * 4 + k) * 4..(i * 4 + k) * 4 + 4].try_into().unwrap())) };
         let fractions: Vec<f32> = (0..probes.len()).map(|i| texel(i)[0]).collect();
         println!("flare fractions {fractions:?}, off-screen share {}", texel(4)[1]);
@@ -2396,7 +2396,7 @@ struct Params { count: vec4<u32>, patches: array<vec4<f32>, 16> }
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit([encoder.finish()]);
-        let read = crate::rasterizer::rasterizer_readback::read_back(gpu, &out, wgpu::TextureAspect::All, 0, 0);
+        let read = crate::rasterizer::rasterizer_readback::read_back(gpu, &out, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
         let texel = |i: usize| -> [f32; 4] { std::array::from_fn(|k| f32::from_le_bytes(read[(i * 4 + k) * 4..(i * 4 + k) * 4 + 4].try_into().unwrap())) };
         let visible: Vec<f32> = (0..patches.len()).map(|i| texel(i)[0]).collect();
         println!("flare occlusion gate: visible {visible:?}, edge on-screen share {}", texel(4)[1]);
