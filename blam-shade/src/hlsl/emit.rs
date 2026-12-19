@@ -336,6 +336,7 @@ struct Emitter<'a> {
     backend: Backend,
     /// [`TranslateOptions::lod_bias`], for a wgpu pixel stage.
     lod_bias: bool,
+    screen_coordinates: ScreenCoordinates<'a>,
     wgpu: WgpuState<'a>,
 }
 
@@ -400,6 +401,22 @@ pub struct TranslateOptions<'a> {
     pub lod_bias: bool,
 }
 
+/// Optional DX11 screen coordinates for a particular wgpu pixel entry on
+/// render targets stored upside down. Names are HLSL globals (textures or
+/// texture/sampler pairs), not names from the generated GLSL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScreenCoordinates<'a> {
+    #[default]
+    Native,
+    /// Present the half-size `SV_Position` and `TEXCOORD0` in DX11 window
+    /// coordinates. Reflect only the source's `Load` and the depth's
+    /// `Gather` taps back to storage, after applying their DX11 offsets.
+    FlippedHalfResolution { source: &'a str, depth: &'a str },
+    /// The entry walks in storage UVs, but its `atan2(x, y)` computes an
+    /// angle for a bitmap in DX11 screen space. Negate its second operand.
+    FlippedAtan2Y,
+}
+
 /// `entry` of `program` as GLSL for `stage`, with `options`' arguments and
 /// integer inputs.
 pub fn translate(
@@ -408,8 +425,23 @@ pub fn translate(
     stage: Stage,
     options: &TranslateOptions<'_>,
 ) -> Result<Translated, String> {
+    translate_with_screen_coordinates(program, entry, stage, options, ScreenCoordinates::Native)
+}
+
+/// [`translate`] with an explicit coordinate convention for this entry.
+pub fn translate_with_screen_coordinates(
+    program: &Program,
+    entry: &str,
+    stage: Stage,
+    options: &TranslateOptions<'_>,
+    screen_coordinates: ScreenCoordinates<'_>,
+) -> Result<Translated, String> {
     let TranslateOptions { arguments, backend, .. } = *options;
     let (mut emitter, index) = emitter_for(program, entry, stage, options)?;
+    if screen_coordinates != ScreenCoordinates::Native && (backend != Backend::Wgpu450 || stage != Stage::Pixel) {
+        return Err("screen coordinates require a wgpu pixel stage".to_owned());
+    }
+    emitter.screen_coordinates = screen_coordinates;
     let name = emitter.function(index).map_err(|error| format!("{entry}: {error}"))?;
     let (attributes, main) = emitter.main_function(&program.functions[index], &name, arguments)?;
     emitter.global_lines.sort_by_key(|(at, _)| *at);
@@ -428,6 +460,23 @@ pub fn translate(
     }
     if stage == Stage::Pixel {
         source.push_str(PIXEL_HELPERS);
+    }
+    match screen_coordinates {
+        ScreenCoordinates::Native => {}
+        ScreenCoordinates::FlippedHalfResolution { .. } => source.push_str(r#"
+vec4 hlsl_flipped_screen_fetch(in texture2D image_texture, ivec2 texel, int level) {
+    ivec2 dims = textureSize(image_texture, level);
+    if (any(lessThan(texel, ivec2(0))) || any(greaterThanEqual(texel, dims))) {
+        return vec4(0.0);
+    }
+    return texelFetch(image_texture, ivec2(texel.x, dims.y - 1 - texel.y), level);
+}
+"#),
+        ScreenCoordinates::FlippedAtan2Y => source.push_str(r#"
+float hlsl_dx11_screen_atan2(float x, float storage_y) {
+    return atan(x, -storage_y);
+}
+"#),
     }
     for text in &emitter.struct_text {
         source.push_str(text);
@@ -512,6 +561,7 @@ fn emitter_for<'a>(
         dead: HashSet::new(),
         backend,
         lod_bias: lod_bias && backend == Backend::Wgpu450 && stage == Stage::Pixel,
+        screen_coordinates: ScreenCoordinates::Native,
         wgpu: WgpuState { states: sampler_states, ..WgpuState::default() },
     };
     Ok((emitter, index))
@@ -909,6 +959,16 @@ impl<'a> Emitter<'a> {
         let index = self.program.globals.iter().rposition(|global| global.name == *name);
         let index = index.ok_or_else(|| format!("unknown name {name}"))?;
         self.global(index)
+    }
+
+    fn screen_texture(&mut self, name: &str) -> Result<String, String> {
+        let index = self.program.globals.iter().rposition(|global| &*global.name == name)
+            .ok_or_else(|| format!("no screen texture {name}"))?;
+        let value = self.global(index)?;
+        if texture_kind(&value.ty)? != TextureKind::Flat {
+            return Err(format!("screen texture {name} is not 2D"));
+        }
+        Ok(value.text)
     }
 
     fn global(&mut self, index: usize) -> Result<Code, String> {
@@ -2567,6 +2627,8 @@ impl<'a> Emitter<'a> {
                 let integers = matches!(name, "min" | "max" | "clamp");
                 let (texts, ty) = self.unified(values, if integers { None } else { float })?;
                 let glsl = match name {
+                    "atan2" if self.screen_coordinates == ScreenCoordinates::FlippedAtan2Y && self.open.len() == 1
+                        && ty == Type::Scalar(Scalar::Float) => "hlsl_dx11_screen_atan2",
                     "atan2" => "atan",
                     "fmod" => "hlsl_fmod",
                     other => other,
@@ -2981,7 +3043,14 @@ impl<'a> Emitter<'a> {
                     let offset = self.convert(offset, &offset_type)?;
                     text = format!("({text} + {})", offset.text);
                 }
-                Ok(Code::new(format!("texelFetch({texture}, {text}, {held}.{lod})"), vec4()))
+                let fetch = if let ScreenCoordinates::FlippedHalfResolution { source, .. } = self.screen_coordinates
+                    && kind == TextureKind::Flat && texture == self.screen_texture(source)?
+                {
+                    "hlsl_flipped_screen_fetch"
+                } else {
+                    "texelFetch"
+                };
+                Ok(Code::new(format!("{fetch}({texture}, {text}, {held}.{lod})"), vec4()))
             }
             "SampleCmp" | "SampleCmpLevelZero" => {
                 let coordinate = next("a coordinate")?;
@@ -3011,7 +3080,21 @@ impl<'a> Emitter<'a> {
                     self.before.push(format!("ivec2 {size} = textureSize({texture}, 0);\n"));
                     let shift = offset.as_ref().map_or(String::new(), |offset| format!(" + {}", offset.text));
                     self.before.push(format!("ivec2 {corner} = ivec2(floor({}.xy * vec2({size}) - 0.5)){shift};\n", coordinate.text));
-                    let at = |dx: i32, dy: i32| format!("texelFetch({texture}, clamp({corner} + ivec2({dx}, {dy}), ivec2(0), {size} - 1), 0)[{component}]");
+                    // Reflect the footprint and reverse its row offsets.
+                    // Gather clamps every tap, unlike Load's out-of-bounds
+                    // zero, so it needs only the one size query above.
+                    let flipped = if let ScreenCoordinates::FlippedHalfResolution { depth, .. } = self.screen_coordinates {
+                        kind == TextureKind::Flat && texture == self.screen_texture(depth)?
+                    } else {
+                        false
+                    };
+                    if flipped {
+                        self.before.push(format!("{corner}.y = {size}.y - 2 - {corner}.y;\n"));
+                    }
+                    let at = |dx: i32, dy: i32| {
+                        let dy = if flipped { 1 - dy } else { dy };
+                        format!("texelFetch({texture}, clamp({corner} + ivec2({dx}, {dy}), ivec2(0), {size} - 1), 0)[{component}]")
+                    };
                     return Ok(Code::new(format!("vec4({}, {}, {}, {})", at(0, 1), at(1, 1), at(1, 0), at(0, 0)), vec4()));
                 }
                 let sampled = self.sampled(&texture, kind)?;
@@ -3265,7 +3348,13 @@ impl<'a> Emitter<'a> {
         let source = match (self.stage, upper.as_str()) {
             // D3D's position carries clip-space w, where GL's carries 1/w;
             // D3D9's VPOS is the pixel's corner, GL's the pixel's center.
-            (Stage::Pixel, "SV_POSITION") => "vec4(gl_FragCoord.xyz, 1.0 / gl_FragCoord.w)".to_owned(),
+            (Stage::Pixel, "SV_POSITION") => match self.screen_coordinates {
+                ScreenCoordinates::FlippedHalfResolution { source, .. } => {
+                    let texture = self.screen_texture(source)?;
+                    format!("vec4(gl_FragCoord.x, floor(float(textureSize({texture}, 0).y) * 0.5 + 0.5) - gl_FragCoord.y, gl_FragCoord.z, 1.0 / gl_FragCoord.w)")
+                }
+                _ => "vec4(gl_FragCoord.xyz, 1.0 / gl_FragCoord.w)".to_owned(),
+            },
             (Stage::Pixel, "VPOS0") => "floor(gl_FragCoord.xy)".to_owned(),
             (Stage::Pixel, "SV_ISFRONTFACE") => "gl_FrontFacing".to_owned(),
             // D3D9's VFACE is a sign: negative for a back face.
@@ -3315,7 +3404,14 @@ impl<'a> Emitter<'a> {
                 if !header.contains(&line) {
                     header.push_str(&line);
                 }
-                glsl
+                if upper == "TEXCOORD0" && matches!(self.screen_coordinates, ScreenCoordinates::FlippedHalfResolution { .. }) {
+                    if *ty != Type::Vector(Scalar::Float, 2) {
+                        return Err("flipped screen TEXCOORD0 must be float2".to_owned());
+                    }
+                    format!("vec2({glsl}.x, 1.0 - {glsl}.y)")
+                } else {
+                    glsl
+                }
             }
         };
         let source_type = match upper.as_str() {
@@ -3900,6 +3996,66 @@ mod tests {
         assert!(translated.source.contains("texture(t, "), "{}", translated.source);
         assert!(translated.source.contains("texelFetch(t, "), "{}", translated.source);
         assert!(!translated.source.contains("vec2(u"), "a line reads one coordinate: {}", translated.source);
+    }
+
+    #[test]
+    fn flipped_half_screen_coordinates_only_adapt_the_selected_fetches() {
+        let mut include = |_: &str, _: &str| None;
+        let tokens = Preprocessor::new(&[], &mut include).run(r#"
+Texture2D color_map;
+Texture2D depth_map;
+Texture2D other_map;
+SamplerState clamp_sampler;
+float4 main_ps(float4 p : SV_Position, float2 uv : TEXCOORD0, float2 other_uv : TEXCOORD1) : SV_Target {
+    int3 texel = int3(p.xy * 2, 0);
+    return color_map.Load(texel, int2(1, 0)) + depth_map.Gather(clamp_sampler, uv)
+        + other_map.Load(texel) + other_map.Gather(clamp_sampler, other_uv);
+}
+"#).unwrap();
+        let program = parse(&tokens).unwrap();
+        let options = TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() };
+        let native = translate(&program, "main_ps", Stage::Pixel, &options).unwrap();
+        let flipped = translate_with_screen_coordinates(
+            &program, "main_ps", Stage::Pixel, &options,
+            ScreenCoordinates::FlippedHalfResolution { source: "color_map", depth: "depth_map" },
+        ).unwrap();
+        assert_eq!(flipped.interface, native.interface);
+        assert!(native.source.contains("gl_FragCoord.xyz"));
+        assert!(!native.source.contains("hlsl_flipped_screen_fetch("));
+        let text = flipped.source;
+        assert!(text.contains("floor(float(textureSize(color_map, 0).y) * 0.5 + 0.5) - gl_FragCoord.y"), "{text}");
+        assert!(text.contains("vec2(v_TEXCOORD0.x, 1.0 - v_TEXCOORD0.y)"), "{text}");
+        assert!(text.contains(" = v_TEXCOORD1;"), "{text}");
+        assert_eq!(text.matches("hlsl_flipped_screen_fetch(color_map, ").count(), 1);
+        assert_eq!(text.matches("textureSize(depth_map, ").count(), 1);
+        assert_eq!(text.matches(".y - 2 - ").count(), 1);
+        assert_eq!(text.matches("texelFetch(depth_map, clamp(").count(), 4);
+        assert_eq!(text.matches("texelFetch(other_map, ").count(), 5);
+    }
+
+    #[test]
+    fn flipped_screen_atan2_adapts_the_entry_only() {
+        let mut include = |_: &str, _: &str| None;
+        let tokens = Preprocessor::new(&[], &mut include).run(r#"
+float ordinary_angle(float2 v) { return atan2(v.x, v.y); }
+float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
+    return float4(atan2(uv.x, uv.y), ordinary_angle(uv), uv);
+}
+"#).unwrap();
+        let program = parse(&tokens).unwrap();
+        let options = TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() };
+        let native = translate(&program, "main_ps", Stage::Pixel, &options).unwrap();
+        let flipped = translate_with_screen_coordinates(
+            &program, "main_ps", Stage::Pixel, &options, ScreenCoordinates::FlippedAtan2Y,
+        ).unwrap();
+        assert_eq!(flipped.interface, native.interface);
+        assert!(native.source.contains("atan(l_uv.x, l_uv.y)"));
+        assert!(!native.source.contains("hlsl_dx11_screen_atan2("));
+        let text = flipped.source;
+        assert!(text.contains("hlsl_dx11_screen_atan2(l_uv.x, l_uv.y)"), "{text}");
+        assert!(text.contains("atan(x, -storage_y)"), "{text}");
+        assert!(text.contains("atan(l_v.x, l_v.y)"), "{text}");
+        assert!(text.contains(" = v_TEXCOORD0;"), "{text}");
     }
 
     /// Malformed kit source is an error, not a panic: missing intrinsic
