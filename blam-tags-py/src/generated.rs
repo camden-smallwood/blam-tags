@@ -872,6 +872,51 @@ impl PyPoint2d {
     fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.x; v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: i16 = self.0.y; v }, py)?]) }
 }
 
+/// A 2D affine transform, by where it takes the unit square: its corner
+/// `(0, 0)` to `position`, its edge across along `across` and its edge down
+/// along `down`.
+#[pyclass(name = "RealAffine2d", module = "blam_tags", from_py_object, eq)]
+#[derive(Clone, Copy, PartialEq)]
+pub struct PyRealAffine2d(pub blam_tags::math::matrix_math::RealAffine2d);
+
+#[pymethods]
+impl PyRealAffine2d {
+    #[getter(across)]
+    fn get_across(&self) -> PyRealVector2d { PyRealVector2d(self.0.across) }
+    #[setter(across)]
+    fn set_across(&mut self, value: PyRealVector2d) { self.0.across = value.0; }
+    #[getter(down)]
+    fn get_down(&self) -> PyRealVector2d { PyRealVector2d(self.0.down) }
+    #[setter(down)]
+    fn set_down(&mut self, value: PyRealVector2d) { self.0.down = value.0; }
+    #[getter(position)]
+    fn get_position(&self) -> PyRealPoint2d { PyRealPoint2d(self.0.position) }
+    #[setter(position)]
+    fn set_position(&mut self, value: PyRealPoint2d) { self.0.position = value.0; }
+    #[new]
+    fn new(across: PyRealVector2d, down: PyRealVector2d, position: PyRealPoint2d) -> Self { Self(blam_tags::math::matrix_math::RealAffine2d { across: across.0, down: down.0, position: position.0 }) }
+    /// Where `point` lands.
+    fn apply(&self, point: PyRealPoint2d) -> PyRealPoint2d { PyRealPoint2d(self.0.apply(point.0)) }
+    /// Its two rows, `(across, down, position)` along x then y, as a shader's
+    /// constants hold it.
+    fn rows(&self) -> Vec<Vec<f32>> { self.0.rows().to_vec().into_iter().map(|v| v.to_vec()).collect() }
+    /// The area it takes the unit square to, negative where it turns it over.
+    fn determinant(&self) -> f32 { self.0.determinant() }
+    /// The point that lands on `point`, unless it flattens the plane (its
+    /// determinant within `least` of nothing).
+    fn invert(&self, point: PyRealPoint2d, least: f32) -> Option<PyRealPoint2d> { self.0.invert(point.0, least).map(|v| PyRealPoint2d(v)) }
+    /// Turned over in place across (`flip[0]`) and down: the unit square's
+    /// point (u, v) lands where (1 - u, v) did.
+    fn flipped(&self, flip: Vec<bool>) -> PyResult<PyRealAffine2d> { Ok(PyRealAffine2d(self.0.flipped(__seq_to_array::<_, 2>(flip)?))) }
+    /// Where the unit square's corners land: top left, top right, bottom
+    /// right and bottom left.
+    fn corners(&self) -> Vec<PyRealPoint2d> { self.0.corners().to_vec().into_iter().map(|v| PyRealPoint2d(v)).collect() }
+    fn __repr__(&self) -> String { format!("{:?}", self.0) }
+    fn __copy__(&self) -> Self { *self }
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self { *self }
+    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> { pyo3::types::PyTuple::new(py, [pyo3::IntoPyObjectExt::into_bound_py_any({ let v: PyRealVector2d = PyRealVector2d(self.0.across); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: PyRealVector2d = PyRealVector2d(self.0.down); v }, py)?, pyo3::IntoPyObjectExt::into_bound_py_any({ let v: PyRealPoint2d = PyRealPoint2d(self.0.position); v }, py)?]) }
+}
+
 /// AHSV color (float).
 #[pyclass(name = "RealAhsvColor", module = "blam_tags", from_py_object, eq)]
 #[derive(Clone, Copy, PartialEq)]
@@ -1528,6 +1573,9 @@ impl PyRealVector2d {
     #[classattr]
     #[allow(non_snake_case)]
     fn ZERO() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::RealVector2d::ZERO))?.into_any())) }
+    #[classattr]
+    #[allow(non_snake_case)]
+    fn ONE() -> crate::manual::FreshConstant { crate::manual::FreshConstant::new(|py| Ok(Py::new(py, Self(blam_tags::math::RealVector2d::ONE))?.into_any())) }
     /// Dot product.
     fn dot(&self, other: PyRealVector2d) -> f32 { self.0.dot(other.0) }
     /// Squared Euclidean length.
@@ -2824,6 +2872,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "iostore")]
     m.add_class::<PyMountedContainerTag>()?;
     m.add_class::<PyPoint2d>()?;
+    m.add_class::<PyRealAffine2d>()?;
     m.add_class::<PyRealAhsvColor>()?;
     m.add_class::<PyRealArgbColor>()?;
     m.add_class::<PyRealBounds>()?;

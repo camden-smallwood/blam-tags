@@ -317,6 +317,29 @@ class Point2d:
     def __deepcopy__(self, memo: object) -> Point2d: ...
     def __getnewargs__(self) -> tuple[object, ...]: ...
 
+class RealAffine2d:
+    """A 2D affine transform, by where it takes the unit square: its corner `(0, 0)` to `position`, its edge across along `across` and its edge down along `down`."""
+    across: RealVector2d
+    down: RealVector2d
+    position: RealPoint2d
+    def __init__(self, across: RealVector2d, down: RealVector2d, position: RealPoint2d) -> None: ...
+    def apply(self, point: RealPoint2d) -> RealPoint2d:
+        """Where `point` lands."""
+    def rows(self) -> list[list[float]]:
+        """Its two rows, `(across, down, position)` along x then y, as a shader's constants hold it."""
+    def determinant(self) -> float:
+        """The area it takes the unit square to, negative where it turns it over."""
+    def invert(self, point: RealPoint2d, least: float) -> RealPoint2d | None:
+        """The point that lands on `point`, unless it flattens the plane (its determinant within `least` of nothing)."""
+    def flipped(self, flip: list[bool]) -> RealAffine2d:
+        """Turned over in place across (`flip[0]`) and down: the unit square's point (u, v) lands where (1 - u, v) did."""
+    def corners(self) -> list[RealPoint2d]:
+        """Where the unit square's corners land: top left, top right, bottom right and bottom left."""
+    def __repr__(self) -> str: ...
+    def __copy__(self) -> RealAffine2d: ...
+    def __deepcopy__(self, memo: object) -> RealAffine2d: ...
+    def __getnewargs__(self) -> tuple[object, ...]: ...
+
 class RealAhsvColor:
     """AHSV color (float)."""
     alpha: float
@@ -584,6 +607,7 @@ class RealVector2d:
     j: float
     def __init__(self, i: float, j: float) -> None: ...
     ZERO: RealVector2d
+    ONE: RealVector2d
     def dot(self, other: RealVector2d) -> float:
         """Dot product."""
     def length_squared(self) -> float:
