@@ -16,7 +16,7 @@ use blam_tags::render_method::AlphaBlendMode;
 
 use super::chud_load::HudArt;
 use super::chud_shader_definitions::HudPass;
-use super::chud_shaders_halo1::CE_PASS;
+use super::chud_shaders_halo1::{ce_blend, ce_constants, ce_shader_file};
 use super::chud_shaders_halo2::ShaderMaps;
 
 /// How a HUD draws its widgets.
@@ -95,7 +95,7 @@ pub struct HudQuad {
     pub colors: [[f32; 4]; 6],
     pub scalars: [f32; 6],
     pub blend: Blend,
-    /// A Halo 2 pass's pixel shader constants, by register.
+    /// A Halo 2 or CE pass's constants, by register.
     pub constants: Vec<(u32, [f32; 4])>,
     /// A Halo 2 shader's own bitmaps, on the slots they sample from.
     pub maps: Option<ShaderMaps>,
@@ -478,13 +478,13 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
             let ce = widget.base.ce.as_ref();
             let shader = match h2 {
                 Some(shading) => Some((shading.key.clone(), shading.pass.clone())),
-                None if ce.is_some() => CE_PASS.as_ref().ok().map(|pass| ("ce:hud".to_owned(), Arc::clone(pass))),
-                None => globals
-                    .shader_file(&render)
+                None => ce
+                    .map(ce_shader_file)
+                    .or_else(|| globals.shader_file(&render))
                     .and_then(|file| Some((file.to_owned(), passes.get(file)?.as_ref().ok()?.clone()))),
             };
-            // Halo 2's widgets draw with shaders of their own kind: until
-            // those are read, they show their bitmaps as they are.
+            // Halo 2's and CE's widgets draw with shaders of their own kind:
+            // one that can't be read shows its bitmap as it is.
             let unshaded = globals.shader_files.is_empty();
             if look == Look::Game && shader.is_none() && !unshaded {
                 return None;
@@ -497,6 +497,7 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
             {
                 return None;
             }
+            let has_shader = shader.is_some();
             Some(HudQuad {
                 collection: quad.collection,
                 widget: quad.widget,
@@ -524,15 +525,16 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
                     globals.shader_file(&render),
                     image_of(&(quad.collection, quad.widget)).and_then(|image| image.meter_rounds),
                 ),
-                blend: match h2 {
-                    Some(shading) if look == Look::Game => Blend::of_h2(shading.draw.blend),
+                blend: match (h2, ce) {
+                    (Some(shading), _) if look == Look::Game => Blend::of_h2(shading.draw.blend),
+                    (None, Some(ce)) if look == Look::Game && has_shader => ce_blend(ce),
                     _ if look == Look::Bitmaps || unshaded => Blend::ALPHA,
                     _ => Blend::of(&render.blend),
                 },
                 // Halo 2's colours, as they stand once the HUD has settled.
                 constants: match (h2, ce) {
                     (Some(shading), _) => shading.constants(0.0, quad.alpha, values.of(&widget.base), values),
-                    (None, Some(look)) => look.constants(values.of(&widget.base)[0], quad.alpha),
+                    (None, Some(look)) => ce_constants(look, values.of(&widget.base)[0], quad.alpha),
                     (None, None) => Vec::new(),
                 },
                 maps: h2.filter(|shading| !shading.maps.maps.is_empty()).map(|shading| shading.maps.clone()),

@@ -4,16 +4,16 @@
 //! - **Halo 3, ODST and Reach** draw through the kit's own HUD shaders,
 //!   translated and linked by the HLSL emitter's wgpu back end
 //!   ([`chud_pass`]).
-//! - **Halo 2 and CE** draw their pixel stage (Halo 2's translated
-//!   `pixel_shaders_dx9` pass, CE's small pass of our own) through
-//!   `wgpu_pixel_stage`, over [`FLAT_VERTEX`], our own stand-in for the
-//!   game's `screen` vertex shader.
+//! - **Halo 2 and CE** draw through the kit's own too, each with the `screen`
+//!   vertex shader it names: Halo 2's `pixel_shaders_dx9` over its vertex
+//!   shader tag's source, CE's `shaders\\fx` over `shaders\\vsh`. Their
+//!   vertices come placed on the screen ([`HudPass::placed`]).
 //! - **Bitmaps** ([`Look::Bitmaps`](super::chud_draw::Look)) draw each bitmap as
 //!   it is, bent through the curvature by [`BITMAPS_VERTEX`].
 //!
 //! Every vertex stage also reads the HUD's own block ([`HUD_BLOCK`], group 0
 //! binding 1, beside the pass's own block at binding 0): its placement, for
-//! our vertex stages, and [`HudVertex::clip`], which every stage applies
+//! our vertex stage, and [`HudVertex::clip`], which every stage applies
 //! last. A host may draw the whole screen where it reaches past the
 //! window's edges (zoomed in), and a wgpu viewport can't reach past them,
 //! so the stage maps the whole screen's clip space onto the part in view.
@@ -21,7 +21,6 @@
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 
-use crate::rasterizer::rasterizer_shader_definitions_halo2::H2_VARYINGS;
 use blam_shade::hlsl::emit::LinkedPass;
 use blam_shade::hlsl::wgpu_layout::{attribute_location, varying_location};
 use blam_shade::interface::{Attribute, ValueType, WgpuInterface};
@@ -58,6 +57,10 @@ pub struct HudPass {
     /// The pass's own bindings (its block at group 0 binding 0, its
     /// textures in group 1) and the vertex stage's attributes.
     pub interface: WgpuInterface,
+    /// Its vertices are sent in clip space, placed on the whole screen,
+    /// with the bitmap's own texture coordinates and a white colour, as
+    /// Halo 2 and CE send theirs; else across the sprite, 0 to 1.
+    pub placed: bool,
 }
 
 /// The HUD's own block: what [`HudVertex`] writes.
@@ -116,32 +119,33 @@ const FIT_CLIP: &str = "    gl_Position.xy = gl_Position.xy * hud.clip.xy + hud.
 ";
 
 /// `vertex`, a 450 stage, with the HUD's block and [`FIT_CLIP`] after its
-/// own `main`.
-fn fitted(vertex: &str) -> Result<String, String> {
+/// own `main`, its y turned back first when it was `turned`.
+fn fitted(vertex: &str, turned: bool) -> Result<String, String> {
     let (version, rest) = vertex.split_once('\n').ok_or("an empty vertex stage")?;
     if !rest.contains("void main()") {
         return Err("a vertex stage with no main".to_owned());
     }
+    let turn = if turned { "    gl_Position.y = -gl_Position.y;\n" } else { "" };
     let rest = rest.replacen("void main()", "void hud_stage_main()", 1);
-    Ok(format!("{version}\n{HUD_BLOCK}{rest}\nvoid main() {{\n    hud_stage_main();\n{FIT_CLIP}}}\n"))
+    Ok(format!("{version}\n{HUD_BLOCK}{rest}\nvoid main() {{\n    hud_stage_main();\n{turn}{FIT_CLIP}}}\n"))
 }
 
 impl HudPass {
     /// A Halo 3, ODST or Reach HUD shader, as the emitter linked it.
     pub fn of_linked(linked: LinkedPass) -> Result<Self, String> {
-        Ok(Self { vertex: fitted(&linked.vertex)?, pixel: linked.pixel, interface: linked.interface })
+        Ok(Self { vertex: fitted(&linked.vertex, false)?, pixel: linked.pixel, interface: linked.interface, placed: false })
     }
 
-    /// `pixel`, a GL pixel stage reading [`H2_VARYINGS`], over
-    /// [`FLAT_VERTEX`].
-    pub fn flat(pixel: &str) -> Result<Self, String> {
-        let (pixel, mut interface) = wgpu_pixel_stage(pixel, &H2_VARYINGS)?;
-        interface.attributes = attributes();
-        Ok(Self { vertex: FLAT_VERTEX.clone(), pixel, interface })
+    /// A pass of Halo 2's or CE's, whose vertices the game sends already
+    /// placed on the screen: its `vertex` stage, linked with the engine's y
+    /// turn (its targets keep GL's rows; a HUD's don't), which is turned
+    /// back.
+    pub fn placed(vertex: &str, pixel: String, interface: WgpuInterface) -> Result<Self, String> {
+        Ok(Self { vertex: fitted(vertex, true)?, pixel, interface, placed: true })
     }
 }
 
-/// The vertex attributes of [`FLAT_VERTEX`] and [`BITMAPS_VERTEX`].
+/// The vertex attributes of [`BITMAPS_VERTEX`].
 fn attributes() -> Vec<Attribute> {
     ["POSITION0", "TEXCOORD0"]
         .iter()
@@ -165,39 +169,6 @@ fn vertex_head() -> String {
 fn varying(ty: &str, name: &str, semantic: &str) -> String {
     format!("layout(location = {}) out {ty} {name};\n", varying_location(semantic).unwrap_or_default())
 }
-
-/// The flat screen's vertex stage (Halo 2 and CE): placed and fitted as
-/// the bitmaps are, handing the pixel stage what Halo 2's
-/// `screen` vertex shader does (the bitmap's coordinates, white).
-static FLAT_VERTEX: LazyLock<String> = LazyLock::new(|| {
-    let mut source = vertex_head();
-    for (name, semantic) in H2_VARYINGS {
-        let ty = if name == "v_fog" { "float" } else { "vec4" };
-        source.push_str(&varying(ty, name, semantic));
-    }
-    source.push_str(
-        "void main() {
-    vec4 local = vec4(a_POSITION0, 0.0, 1.0);
-    vec2 share = vec2(dot(local, hud.transform1), dot(local, hud.transform2)) / hud.screen_size.zw;
-    vec2 pixel = hud.scale_and_offset.xz + hud.scale_and_offset.yw * 2.0 * share;
-    gl_Position = vec4(2.0 * pixel.x / hud.screen_size.x - 1.0, 1.0 - 2.0 * pixel.y / hud.screen_size.y, 0.0, 1.0);
-    v_tc0 = vec4(a_TEXCOORD0 * hud.texture_transform.xy + hud.texture_transform.zw, 0.0, 1.0);
-    v_color0 = vec4(1.0);
-    v_color1 = vec4(0.0);
-    v_tc1 = v_tc0;
-    v_tc2 = v_tc0;
-    v_tc3 = v_tc0;
-    v_tc4 = vec4(0.0);
-    v_tc5 = vec4(0.0);
-    v_tc6 = vec4(0.0);
-    v_tc7 = vec4(0.0);
-    v_fog = 0.0;
-",
-    );
-    source.push_str(FIT_CLIP);
-    source.push_str("}\n");
-    source
-});
 
 /// [`Look::Bitmaps`](super::chud_draw::Look): the quad placed as the HUD's own
 /// vertex shader places it, bent through the curvature's basis as the
@@ -242,7 +213,7 @@ void main() {
 pub static BITMAPS_PASS: LazyLock<Result<Arc<HudPass>, String>> = LazyLock::new(|| {
     let (pixel, mut interface) = wgpu_pixel_stage(BITMAPS_PIXEL, &[("v_tc0", "TEXCOORD0")])?;
     interface.attributes = attributes();
-    Ok(Arc::new(HudPass { vertex: BITMAPS_VERTEX.clone(), pixel, interface }))
+    Ok(Arc::new(HudPass { vertex: BITMAPS_VERTEX.clone(), pixel, interface, placed: false }))
 });
 
 #[cfg(test)]
@@ -256,11 +227,9 @@ mod tests {
     #[test]
     fn the_huds_own_passes_validate() {
         let bitmaps = BITMAPS_PASS.as_ref().unwrap();
-        for (source, stage) in [(&bitmaps.vertex, Stage::Vertex), (&bitmaps.pixel, Stage::Pixel), (&*FLAT_VERTEX, Stage::Vertex)] {
+        for (source, stage) in [(&bitmaps.vertex, Stage::Vertex), (&bitmaps.pixel, Stage::Pixel)] {
             naga_check(source, stage).unwrap_or_else(|error| panic!("{error}\n{source}"));
         }
-        let ce = HudPass::flat(super::super::chud_shaders_halo1::CE_PIXEL).unwrap();
-        naga_check(&ce.pixel, Stage::Pixel).unwrap_or_else(|error| panic!("{error}\n{}", ce.pixel));
         assert_eq!(HudVertex::default().bytes().len() as u64, HUD_BLOCK_BYTES);
     }
 }

@@ -15,6 +15,7 @@ use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_tags::game::GameId;
 
 use super::chud_shader_definitions::HudPass;
+use super::chud_shaders_halo1::ce_shader_file;
 use super::chud_shaders_halo2::{H2Shading, h2_shader_reads_scene, h2_shading};
 
 /// A HUD's bitmaps and shaders, by collection and widget.
@@ -38,7 +39,7 @@ pub struct HudArt {
 
 impl HudArt {
     /// Reads what `hud`'s widgets draw with on the screen `mode`. The kit's
-    /// `tags` folder holds Halo 2's shader sources; `pass_of` gives a later
+    /// `tags` folder holds Halo 2's shader sources; `pass_of` gives another
     /// game's HUD shader by its file's name, which no HUD's edit changes, so
     /// a host can keep each for its session. Adds what each Halo 2 widget's
     /// shader reads to its `shader_reads`.
@@ -93,6 +94,8 @@ impl HudArt {
                         add_read(&mut widget.base.shader_reads, ELITE);
                     }
                 }
+                // CE's elements name no shader: what each is says which.
+                let shader_file = widget.base.ce.as_ref().map(ce_shader_file).or(shader_file);
                 if let Some(file) = shader_file
                     && !art.passes.contains_key(file)
                 {

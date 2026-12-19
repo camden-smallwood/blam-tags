@@ -1,7 +1,8 @@
 //! Drawing a [`HudScene`] with wgpu, inside a host's own render pass: each
 //! widget a quad whose corners the vertex stage moves onto the virtual
-//! screen, bends through the curvature and fits to the safe area, then
-//! shades with the widget's pass ([`HudPass`]).
+//! screen, bends through the curvature and fits to the safe area (Halo 2's
+//! and CE's, flat, are placed here as those games place theirs), then shades
+//! with the widget's pass ([`HudPass`]).
 //!
 //! `prepare` writes every quad's uniforms and mesh into the view's buffers
 //! and makes what a draw binds; `paint` replays the draws. The pipelines,
@@ -514,10 +515,23 @@ impl HudRenderer {
             uniforms.truncate(at);
             uniforms.extend(hud.bytes());
             let first = (vertices.len() / VERTEX_FLOATS) as u32;
-            vertices.extend(
-                mesh.iter()
-                    .flat_map(|&[u, v]| [u, v, 0.0, 1.0, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0), 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-            );
+            let held = |&[u, v]: &[f32; 2]| [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)];
+            if source.placed {
+                let [scale_x, scale_y, left, top] = hud.texture_transform;
+                let [virtual_width, virtual_height] = scene.curvature.virtual_size;
+                vertices.extend(mesh.iter().flat_map(|point| {
+                    let [x, y] = transform.apply(*point);
+                    let x = (area_left + area_width * x / virtual_width) / screen[0];
+                    let y = (area_top + area_height * y / virtual_height) / screen[1];
+                    let [u, v] = held(point);
+                    [2.0 * x - 1.0, 1.0 - 2.0 * y, 0.0, 1.0, u * scale_x + left, v * scale_y + top, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+                }));
+            } else {
+                vertices.extend(mesh.iter().flat_map(|point| {
+                    let [u, v] = held(point);
+                    [point[0], point[1], 0.0, 1.0, u, v, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+                }));
+            }
             let last = (vertices.len() / VERTEX_FLOATS) as u32;
             planned.push(Planned { key: arc_id(source), pipeline, offsets, textures, vertices: first..last });
         }
@@ -785,7 +799,9 @@ fn gen3_blend_state(mode: AlphaBlendMode) -> Option<wgpu::BlendState> {
     }
 }
 
-/// The pass's pipeline for `blend`, made the first time it is asked for.
+/// The pass's pipeline for `blend` (over a picture that stays opaque: some
+/// shaders leave in their alpha what their blend reads, not how solid they
+/// are), made the first time it is asked for.
 fn pipeline(gpu: &Gpu, pass: &mut PassGpu, blend: Blend, target: wgpu::TextureFormat) -> Result<Arc<wgpu::RenderPipeline>, String> {
     if let Some(made) = pass.pipelines.get(&blend) {
         // It was said when it failed.
@@ -812,7 +828,7 @@ fn pipeline(gpu: &Gpu, pass: &mut PassGpu, blend: Blend, target: wgpu::TextureFo
                 module: &pass.pixel,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: target, blend: blend_state(blend), write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState { format: target, blend: blend_state(blend), write_mask: wgpu::ColorWrites::COLOR })],
             }),
             multiview_mask: None,
             cache: None,

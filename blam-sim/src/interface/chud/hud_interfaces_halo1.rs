@@ -63,22 +63,6 @@ pub enum CeLook {
     Meter { min: [f32; 3], max: [f32; 3], empty: [f32; 4], input: String },
 }
 
-impl CeLook {
-    /// The pass's constants: `c0` the tint or the lit colour, `c1` the
-    /// empty colour, `c2` the meter's value (`x`, 2 for a tinted sprite,
-    /// which lights every pixel) and the widget's fade (`w`).
-    pub fn constants(&self, value: f32, alpha: f32) -> Vec<(u32, [f32; 4])> {
-        match self {
-            CeLook::Tint(tint) => vec![(0, *tint), (1, [0.0; 4]), (2, [2.0, 0.0, 0.0, alpha])],
-            CeLook::Meter { min, max, empty, .. } => {
-                let value = value.clamp(0.0, 1.0);
-                let lit = std::array::from_fn(|channel| if channel == 3 { 1.0 } else { min[channel] + (max[channel] - min[channel]) * value });
-                vec![(0, lit), (1, *empty), (2, [value, 0.0, 0.0, alpha])]
-            }
-        }
-    }
-}
-
 /// CE's screen in each mode: flat, 960 units high (twice the original
 /// 480, which MCC's HUD art, made at twice the size and flagged `hud scale
 /// 0.5`, fits at half its texels), the anchors in from the

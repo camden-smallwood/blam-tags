@@ -19,6 +19,7 @@ use super::chud_draw::{HiddenLayers, HudScene, HudSources, Look, SceneSettings, 
 use super::chud_load::HudArt;
 use super::chud_rasterizer::{HudFrame, HudRenderer};
 use super::chud_shader_definitions::{HudPass, chud_pass};
+use super::chud_shaders_halo1::ce_pass;
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_readback::read_back;
 use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
@@ -78,7 +79,11 @@ fn scene_of(loader: &TagLoader, game: GameId, hud: &mut HudDefinition, globals: 
     let mode = ScreenMode::FullscreenWide;
     let mut sources = Gen3Sources::new(&crate::host::test_host(), &source);
     let art = HudArt::load(loader, Some(&tags), hud, globals, mode, &mut |file| {
-        chud_pass(&mut sources, file).and_then(HudPass::of_linked).map(Arc::new)
+        let pass = match game {
+            GameId::HaloCe => ce_pass(tags.parent().expect("the kit's root"), file),
+            _ => chud_pass(&mut sources, file).and_then(HudPass::of_linked),
+        };
+        pass.map(Arc::new)
     });
     assert!(art.errors.is_empty(), "{game:?}: {:#?}", art.errors);
     for (file, pass) in &art.passes {

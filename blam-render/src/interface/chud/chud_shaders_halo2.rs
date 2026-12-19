@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use blam_shade::link_dx9::link_translated;
+use blam_shade::translate::decorator_vertex_shaders_halo2::decorator_vertex_source;
 use blam_shade::translate::translate_halo2::{PixelShaderOptions, translate};
 use blam_sim::bitmaps::bitmap_images::{Gen3Bitmap, ImageTexels};
 use blam_sim::interface::chud::chud_bitmaps::read_hud_bitmap;
@@ -48,8 +50,7 @@ fn hud_custom_color(name: &str) -> Option<[f32; 3]> {
 /// A Halo 2 widget's shader, drawn as the game draws it: its template's
 /// pass's pixel shader (the kit's `rasterizer\pixel_shaders_dx9` source,
 /// translated) over the widget's bitmap, with the shader's colours, which
-/// it keeps as animated parameters, filled in. The pass's `screen` vertex
-/// shader is ours.
+/// it keeps as animated parameters, filled in.
 pub struct H2Shading {
     /// The pass, as the HUD draws it.
     pub pass: Arc<HudPass>,
@@ -146,6 +147,18 @@ fn h2_pass_of(loader: &TagLoader, path: &str) -> Result<Dx9Pass, String> {
     Ok(pass)
 }
 
+/// What a HUD pass that names no vertex shader of its own draws through, as
+/// nearly every one that names one does.
+const SCREEN_VERTEX_SHADER: &str = r"rasterizer\vertex_shaders_dx9\screen";
+
+/// `pass`'s vertex shader, translated from the source its tag carries: its
+/// first geometry classification, which every screen shader has.
+fn h2_vertex_source(loader: &TagLoader, pass: &Dx9Pass) -> Result<Arc<str>, String> {
+    let path = if pass.vertex_shader.is_empty() { SCREEN_VERTEX_SHADER } else { &pass.vertex_shader };
+    let tag = loader.load(path, "vertex_shader", *b"vrtx").map_err(|error| format!("{path}: {error}"))?;
+    decorator_vertex_source(&tag, path, 0, &"a HUD pass")
+}
+
 /// The shading of the Halo 2 HUD shader at `path`, its source under the
 /// kit's `tags` folder.
 pub fn h2_shading(loader: &TagLoader, tags: Option<&Path>, path: &str) -> Result<H2Shading, String> {
@@ -173,8 +186,8 @@ pub fn h2_shading(loader: &TagLoader, tags: Option<&Path>, path: &str) -> Result
             })
         })
         .collect();
-    // The pass's own vertex stage isn't drawn, so any stands in. Its own
-    // bitmaps decode as the widget's do.
+    let vertex = h2_vertex_source(loader, &pass)?;
+    // Its own bitmaps decode as the widget's do.
     let mut loaded: Vec<(String, Gen3Bitmap)> = Vec::new();
     let draw = prepare_draw_pass(
         &pass,
@@ -191,7 +204,7 @@ pub fn h2_shading(loader: &TagLoader, tags: Option<&Path>, path: &str) -> Result
             Some(image)
         },
         |_| [1.0, 1.0],
-        Some((Dx9VertexStage::Default, Arc::from(""))),
+        Some((Dx9VertexStage::Default, Arc::clone(&vertex))),
     )?;
     let maps: Arc<[ShaderMap]> = draw
         .textures
@@ -205,7 +218,8 @@ pub fn h2_shading(loader: &TagLoader, tags: Option<&Path>, path: &str) -> Result
         })
         .collect();
     let key = maps.iter().map(|map| format!("{}={}", map.slot, map.key.0)).collect::<Vec<_>>().join(";");
-    let gen3 = HudPass::flat(&draw.fragment)?;
+    let linked = link_translated(&vertex, &draw.fragment)?;
+    let drawn = HudPass::placed(&linked.vertex, linked.fragment, linked.interface.as_ref().clone())?;
     let mut reads: Vec<String> = draw
         .function_inputs()
         .filter(|name| !name.is_empty() && !name.starts_with("hud_input"))
@@ -215,7 +229,7 @@ pub fn h2_shading(loader: &TagLoader, tags: Option<&Path>, path: &str) -> Result
     reads.dedup();
     let reads_screen = h2_pass_reads_scene(&pass);
     Ok(H2Shading {
-        pass: Arc::new(gen3),
+        pass: Arc::new(drawn),
         key: format!("h2:{}", pass.path),
         draw,
         alpha,
