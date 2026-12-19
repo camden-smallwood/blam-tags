@@ -2795,6 +2795,16 @@ where
     read_meshes_at_path(root, "render geometry", bounds_for, index_format)
 }
 
+/// H3/ODST use an unsigned count in a signed-short schema field. The later
+/// long fields do not wrap at 32,768; keep their nonnegative-count behavior.
+fn triangle_list_index_count(part: &TagStruct<'_>) -> usize {
+    match part.field("index count").and_then(|field| field.value()) {
+        Some(TagFieldData::ShortInteger(count)) => crate::geometry::index_count(i128::from(count)),
+        Some(value) => value.int_any().unwrap_or(0).max(0) as usize,
+        None => 0,
+    }
+}
+
 fn read_meshes_at_path<F>(
     root: &TagStruct<'_>,
     path_prefix: &str,
@@ -2857,6 +2867,7 @@ where
         // `render_mesh_submit_compression @0x18069DF90` and
         // `extract_world_vertex_data @0x180490a10`).
         bounds = bounds.for_vertex_type(vt);
+        let vertex_type = vt.unwrap_or_default();
 
         let rigid_node_index = mesh_rigid_node(&mesh);
 
@@ -2873,7 +2884,7 @@ where
             rigid_node_index,
             use_region_index_for_sorting,
             has_vertex_color,
-            vertex_type: MeshVertexType::World,
+            vertex_type,
         };
         let Some(pmt) = pmt_block.element(mi) else {
             out.push(empty_mesh());
@@ -2957,7 +2968,7 @@ where
                         for off in 0..sub_count as usize {
                             let Some(sp) = sps.element(sub_start as usize + off) else { break };
                             let s = crate::geometry::index_start(sp.read_int_any("index start").unwrap_or(0));
-                            let c = sp.read_int_any("index count").unwrap_or(0).max(0) as usize;
+                            let c = triangle_list_index_count(&sp);
                             start = start.min(s);
                             total += c;
                             subparts.push(RenderMeshSubpart {
@@ -2975,7 +2986,7 @@ where
                     }
                 if !from_subparts {
                     index_start = crate::geometry::index_start(part.read_int_any("index start").unwrap_or(0)) as u32;
-                    index_count = part.read_int_any("index count").unwrap_or(0).max(0) as u32;
+                    index_count = triangle_list_index_count(&part) as u32;
                 }
                 if index_start > n { index_start = n; }
                 if index_start + index_count > n { index_count = n - index_start; }
@@ -3057,7 +3068,7 @@ where
             rigid_node_index,
             use_region_index_for_sorting,
             has_vertex_color,
-            vertex_type: MeshVertexType::World,
+            vertex_type,
         });
     }
     Ok(out)

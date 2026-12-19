@@ -101,6 +101,21 @@ fn a_games_extensions_are_its_own_group_names() {
     assert_eq!(by_ext.get("collision_model"), None);
 }
 
+/// Only the documented opt-in permits writing to an installed kit. CI
+/// can export a variable with an empty value or `0` to disable a tool.
+fn kit_writes_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+#[test]
+fn installed_kit_writes_require_an_explicit_one() {
+    assert!(!kit_writes_enabled(None));
+    for value in ["", "0", "false", "true", "01", "1 "] {
+        assert!(!kit_writes_enabled(Some(value.as_ref())), "{value:?}");
+    }
+    assert!(kit_writes_enabled(Some("1".as_ref())));
+}
+
 /// Convert one tag per group per pair and write it into the target kit, so
 /// the result can be opened in that kit's own tools.
 ///
@@ -119,7 +134,7 @@ fn a_games_extensions_are_its_own_group_names() {
 #[test]
 #[ignore = "writes converted tags into the installed editing kits; also set BLAM_TEST_WRITE_INTO_KITS=1"]
 fn write_converted_samples_into_kits() {
-    if std::env::var_os("BLAM_TEST_WRITE_INTO_KITS").is_none() {
+    if !kit_writes_enabled(std::env::var_os("BLAM_TEST_WRITE_INTO_KITS").as_deref()) {
         eprintln!("skipped: set BLAM_TEST_WRITE_INTO_KITS=1 to write converted tags into the kits");
         return;
     }

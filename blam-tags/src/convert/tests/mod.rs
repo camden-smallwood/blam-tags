@@ -25,6 +25,7 @@ mod embedded_catalog;
 mod compiled_shader_groups;
 mod schema_markup_scope;
 mod x360_shared;
+mod structure_geometry;
 
 /// A tag out of an Xbox 360 monolithic build, converted into the PC kit of the
 /// same engine.

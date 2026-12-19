@@ -107,6 +107,14 @@ pub(super) const PASSES: &[Pass] = &[
             Ok(())
         },
     },
+    // Install the definition/material links before index validation sees
+    // the newly populated definition and mesh blocks.
+    Pass {
+        name: "convert_halo2_structure_geometry",
+        stage: Stage::Rewrite,
+        applies: always,
+        run: structure_geometry::convert,
+    },
     // After the walk has cut every block to the target's maximum.
     Pass {
         name: "clear_indices_past_truncated_blocks",
@@ -163,9 +171,8 @@ pub(super) const PASSES: &[Pass] = &[
             Ok(())
         },
     },
-    // Before the safety check, and only ever after the walk: it reads what the
-    // target ended up with, and its whole job is to take a resource back off the
-    // lost list.
+    // Before the safety check: only take a resource off the lost list once
+    // the target's author-format geometry is populated.
     Pass {
         name: "forgive_hydrated_geometry",
         stage: Stage::Geometry,

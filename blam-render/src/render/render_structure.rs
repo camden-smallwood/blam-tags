@@ -1058,6 +1058,91 @@ mod tests {
         assert_eq!(vertex_position(&bytes, 2), [5.0, 1.0, 0.0]);
     }
 
+    /// Follow a converted BSP all the way to a draw record. There is no
+    /// lightmap BSP from which the renderer could recover substitute meshes.
+    #[test]
+    fn halo2_cluster_triangles_reach_the_halo3_frame_without_a_lightmap() {
+        use blam_sim::geometry::geometry_definitions::{GeometrySource, level_geometry_read_with};
+        use blam_sim::scenario::scenario::scenario_load;
+        use blam_sim::scenario::scenario_zone_sets::BspSelection;
+        use blam_sim::scenario::scenario_zone_state::LoadedBsp;
+        use blam_sim::structures::structures::structure_bsp_read;
+        use blam_sim::tag_files::BackendTags;
+        use blam_tags::TagFile;
+        use blam_tags::convert::{ConversionOptions, analyze, read_tag_for_conversion};
+        use blam_tags::game::GameId;
+        use blam_tags::render_model::read_h2_render_vertex;
+        use crate::render::render::plan_frame;
+        use crate::render::render_plain::{PlainColour, plain_frame};
+        use crate::render::render_stages::TargetFormats;
+
+        let Some(kit) = blam_tags::test_kits::game_kit_tags(GameId::Halo2) else { return };
+        let definitions = blam_tags::test_kits::definitions_root();
+        let tags = BackendTags::documents_only(GameId::Halo3).with_document(
+            "scenario", "converted", TagFile::new(definitions.join("halo3_mcc/scenario.json")).unwrap(),
+        );
+        let frame = plain_frame(PlainColour::Material, false);
+        for (name, count) in [("soccer", 1), ("example", 4), ("elongation", 42)] {
+            let file = kit.join(format!("scenarios/multi/{name}/{name}.scenario_structure_bsp"));
+            let original = read_tag_for_conversion(&file, Some("halo2_mcc"), Some(&definitions), u32::from_be_bytes(*b"sbsp")).unwrap();
+            let draft = analyze(&original, "halo2_mcc", "halo3_mcc", &definitions, None, &ConversionOptions::default()).unwrap();
+            let target = TagFile::read_from_bytes(&draft.tag.write_to_bytes().unwrap()).unwrap();
+            let structure = structure_bsp_read(&target, GameId::Halo3).expect("read target metadata");
+            let geometry = level_geometry_read_with(&target, &structure, None).expect("read target geometry");
+            assert_eq!(geometry.source, GeometrySource::Structure);
+            assert_eq!(structure.clusters.len(), count);
+            for (i, cluster) in structure.clusters.iter().enumerate() {
+                let mesh = &geometry.meshes[usize::from(cluster.mesh.expect("cluster mesh"))];
+                assert_eq!(mesh.owner, MeshOwner::Cluster(i as u16));
+            }
+            for (i, definition) in structure.definitions.iter().enumerate() {
+                let mesh = &geometry.meshes[usize::from(definition.mesh.expect("instance mesh"))];
+                assert_eq!(mesh.owner, MeshOwner::InstanceDefinition(i as u16));
+            }
+            let level = Level {
+                scenario: scenario_load(&tags, "converted").unwrap(),
+                active: BspMask::single(0),
+                bsps: vec![LoadedBsp { index: 0, structure, geometry, lightmap: None, prefabs: None, instance_groups: None }],
+                collision: Default::default(),
+                portals: Default::default(),
+                objects: Vec::new(),
+                selection: BspSelection::SingleBsp(0),
+                warnings: Vec::new(),
+                stats: Default::default(),
+            };
+            let scene = build_level_scene(&level);
+            let visible = VisibleSet {
+                instances: (0..scene.origins.len() as u32).map(|i| (i, 1.0)).collect(),
+                objects: Vec::new(),
+            };
+            let view = starting_camera(&scene.scene).view([640, 360]);
+            let plan = plan_frame(&frame, &scene.scene, &visible, &view, &TargetFormats::scene(&frame));
+            assert_eq!((plan.layout_mismatches, plan.parts_without_pass), (0, 0));
+            let batches = &plan.stages[frame.stages.iter().position(|s| s.name == "unlit colour").unwrap()].batches;
+            assert!(!batches.is_empty(), "{name} drew no opaque parts");
+            let cluster_draws: Vec<_> = batches.iter().filter(|b| matches!(scene.origins[b.instance as usize], InstanceOrigin::Cluster { .. })).collect();
+            assert!(!cluster_draws.is_empty(), "{name} has no cluster draw");
+            eprintln!("{name}: {count} clusters, {} cluster draws, {} opaque batches without a lightmap", cluster_draws.len(), batches.len());
+            if name == "soccer" {
+                let draw = cluster_draws[0];
+                let mesh = &scene.scene.meshes[draw.mesh.0 as usize].desc;
+                assert_eq!(mesh.indices.len(), 1584);
+                assert_eq!(mesh.vertices.len(), 909 * LEVEL_VERTEX_STRIDE);
+                let section = original.root().descend("clusters[0]/cluster data[0]/section").unwrap();
+                let indices = section.field("strip indices").unwrap().as_block().unwrap();
+                let vertices = section.field("raw vertices").unwrap().as_block().unwrap();
+                let part = &mesh.parts[draw.part as usize];
+                assert!(part.index_count >= 3);
+                let start = part.index_start as usize;
+                for (i, &id) in mesh.indices[start..start+3].iter().enumerate() {
+                    assert_eq!(i128::from(id), indices.element(start+i).unwrap().read_int_any("index").unwrap());
+                    let vertex = read_h2_render_vertex(&vertices.element(id as usize).unwrap());
+                    assert_eq!(mesh_vertex_position(mesh, id as usize), vertex.position.to_array());
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_instance_matrix_scales_each_axis_then_moves() {
         let m = RealMatrix4x3 {

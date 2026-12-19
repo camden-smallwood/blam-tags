@@ -278,6 +278,16 @@ pub(super) const REPARENTS: &[Reparent] = &[
             Ok(())
         },
     },
+    Reparent {
+        group: Some("scenario_structure_bsp"),
+        root_only: false,
+        run: |cx| {
+            if let Some(consumed) = structure_geometry::convert_material_shader(cx.source, cx.target, cx.path, cx.context) {
+                cx.reshaped(HashSet::from([consumed.into()]), &["render method"]);
+            }
+            Ok(())
+        },
+    },
     // Last: it opens only source structs the plan left unmatched, and fills
     // only target fields the plan left unmatched.
     // Lift unmatched source structs.

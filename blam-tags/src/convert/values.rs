@@ -39,11 +39,10 @@ pub(super) fn convert_enum(
         )
     });
     let Some((index, mapped_by_catalog)) = found else {
-        record_unsupported(
-            context,
-            path.to_owned(),
-            format!("Target enum has no {source_name:?} option"),
-        );
+        let message = structure_geometry::unsupported_lightmapping_policy(context, path, &source_name)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Target enum has no {source_name:?} option"));
+        record_unsupported(context, path.to_owned(), message);
         return;
     };
     if mapped_by_catalog {

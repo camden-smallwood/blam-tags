@@ -26,6 +26,7 @@ mod pipeline;
 use pipeline::*;
 mod resources;
 use resources::*;
+mod structure_geometry;
 mod routing;
 pub use routing::*;
 mod analyze;

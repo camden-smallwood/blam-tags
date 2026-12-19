@@ -1217,16 +1217,21 @@ impl QuantizeBounds {
     /// Write these bounds into one `compression info` element: compressed
     /// position and texcoord, the positions as three (min, max) pairs.
     pub(crate) fn write_into(&self, el: &mut crate::TagStructMut<'_>) {
+        let _ = self.try_write_into(el);
+    }
+
+    pub(crate) fn try_write_into(&self, el: &mut crate::TagStructMut<'_>) -> bool {
         let QuantizeBounds { lo, hi, ulo, uhi } = *self;
         // Compressed position and texcoord, on 160 of 160 sampled tags.
-        try_set_flags(el, "compression flags", &["compressed position", "compressed texcoord"]);
+        let flags = try_set_flags(el, "compression flags", &["compressed position", "compressed texcoord"]);
         // These are three (min,max) PAIRS packed as two point3d, not two
         // corners of a box. Reading them as corners fails on 97.5% of
         // shipped tags.
-        try_set(el, "position bounds 0", point3(RealPoint3d { x: lo[0], y: hi[0], z: lo[1] }));
-        try_set(el, "position bounds 1", point3(RealPoint3d { x: hi[1], y: lo[2], z: hi[2] }));
-        try_set(el, "texcoord bounds 0", TagFieldData::RealPoint2d(RealPoint2d { x: ulo[0], y: uhi[0] }));
-        try_set(el, "texcoord bounds 1", TagFieldData::RealPoint2d(RealPoint2d { x: ulo[1], y: uhi[1] }));
+        let position_x_y = try_set(el, "position bounds 0", point3(RealPoint3d { x: lo[0], y: hi[0], z: lo[1] }));
+        let position_y_z = try_set(el, "position bounds 1", point3(RealPoint3d { x: hi[1], y: lo[2], z: hi[2] }));
+        let texcoord_u = try_set(el, "texcoord bounds 0", TagFieldData::RealPoint2d(RealPoint2d { x: ulo[0], y: uhi[0] }));
+        let texcoord_v = try_set(el, "texcoord bounds 1", TagFieldData::RealPoint2d(RealPoint2d { x: ulo[1], y: uhi[1] }));
+        flags && position_x_y && position_y_z && texcoord_u && texcoord_v
     }
 }
 

@@ -226,6 +226,7 @@ pub(super) fn analyze_conversion_inner(
         built_without_a_template_body,
         target_template.as_deref(),
     );
+    structure_geometry::check_capacity(source, &target, &context)?;
     walk_source(source, &mut target, &groups, &mut context)?;
     check_root_matched(source, &target, &context, groups.source_group_name)?;
 

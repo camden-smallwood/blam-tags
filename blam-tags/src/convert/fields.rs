@@ -21,7 +21,7 @@ pub(super) fn record_unmatched_field_values(
     path: &str,
     context: &mut ConversionContext<'_>,
 ) {
-    if !field_has_meaningful_value(field) {
+    if structure_geometry::owns_unmatched_field(context, path) || !field_has_meaningful_value(field) {
         return;
     }
     // A built or classic layout has its `!` markers stripped from the names,
