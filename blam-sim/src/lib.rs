@@ -26,6 +26,7 @@
 //!   datum, functions, attachments and widgets.
 //! - [`units`]: unit control, unit animation, bipeds, vehicles, giants.
 //! - [`motor`]: the mover, motor programs, tasks and actions (Halo 3 onward).
+//! - [`interface`]: the player's HUD, read and laid out.
 //! - [`items`]: items, weapons, projectiles, equipment.
 //! - [`devices`]: devices, machines, controls, terminals.
 //! - [`physics`]: character physics, vehicle physics and collision queries, over
@@ -70,6 +71,7 @@ pub mod devices;
 pub mod effects;
 pub mod game;
 pub mod geometry;
+pub mod interface;
 pub mod items;
 pub mod math;
 pub mod models;
