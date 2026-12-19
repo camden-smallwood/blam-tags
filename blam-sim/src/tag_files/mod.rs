@@ -425,6 +425,7 @@ impl TagCache {
 
 pub mod tag_fields;
 pub mod tag_loader;
+pub mod kit_files;
 pub mod lazy;
 pub mod extension;
 pub mod tag_options_halo1;

@@ -44,6 +44,7 @@
 //!   fog, exposure, lens flares — that a renderer draws by.
 //! - [`render_methods`]: shader and material tags resolved into descriptions.
 //! - [`bitmaps`]: bitmaps as stored, for a renderer to upload.
+//! - [`text`]: the compiled fonts interface text is written in.
 //! - [`tag_files`]: tags read and decoded on demand, kept for the world.
 //!
 //! Where games behave alike, one implementation serves them; where game code
@@ -81,6 +82,7 @@ pub mod sky_atm;
 pub mod sound;
 pub mod structures;
 pub mod tag_files;
+pub mod text;
 pub mod units;
 pub mod visibility;
 pub mod render_methods;
