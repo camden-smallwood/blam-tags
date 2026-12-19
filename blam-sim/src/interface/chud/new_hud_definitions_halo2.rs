@@ -48,7 +48,9 @@ pub const SPLIT_ART: f32 = 0.5;
 fn units_high(mode: ScreenMode) -> f32 {
     if mode.is_split() { UNITS_HIGH * SPLIT_ART / mode.split()[1] } else { UNITS_HIGH }
 }
-/// How far in from the screen's edges the anchors sit, in units.
+/// How far in from the screen's edges the anchors sit, in units. Measured:
+/// `hud_globals`' `anchor offset` (0 by 60 in the shipped tag) is its
+/// messages', as CE's is.
 pub const ANCHOR_INSET: f32 = 48.0;
 /// How far below the screen's centre the crosshair and lock-on anchors
 /// sit, in units: measured in Tag Test at 1080p (17 Dec 2026), 0.081 of

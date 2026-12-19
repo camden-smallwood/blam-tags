@@ -36,14 +36,23 @@ pub const VERTEX_RIGID: usize = 1;
 
 pub const VERTEX_SKINNED: usize = 2;
 
+/// A HUD widget's quad: a 2D position and a texture coordinate.
+pub const VERTEX_CHUD_SIMPLE: usize = 5;
+
+/// The motion sensor's, which carries a colour too.
+pub const VERTEX_CHUD_FANCY: usize = 6;
+
 /// tool's tables of entry point, vertex type and deform names, in the order
-/// of the definitions' `vertex type` options (world, rigid, skinned), then the flat types decals draw on.
-pub const VERTEX_TYPES: [(&str, &str); 5] = [
+/// of the definitions' `vertex type` options (world, rigid, skinned), then the flat types decals draw on
+/// and the HUD's (a HUD shader's `@generate chud_simple` or `chud_fancy`).
+pub const VERTEX_TYPES: [(&str, &str); 7] = [
     ("s_world_vertex", "deform_world"),
     ("s_rigid_vertex", "deform_rigid"),
     ("s_skinned_vertex", "deform_skinned"),
     ("s_flat_world_vertex", "deform_flat_world"),
     ("s_flat_rigid_vertex", "deform_flat_rigid"),
+    ("s_chud_vertex_simple", "deform_chud"),
+    ("s_chud_vertex_fancy", "deform_chud"),
 ];
 
 /// The function each stage compiles. Some entry points share one. Reach's

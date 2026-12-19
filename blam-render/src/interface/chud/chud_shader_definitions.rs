@@ -30,29 +30,18 @@ use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
 use blam_tags::render_method::dialect::RenderMethodDialect;
 
 /// One of the HUD's shaders, `file` (`chud_meter`), translated and linked
-/// for wgpu: Halo 3's `shaders\<file>`, Reach's `shaders\chud\<file>`. HUD
-/// quads are `s_chud_vertex_simple`, a 2D position and a texture
-/// coordinate; the motion sensor's carry a colour too (`fancy`).
+/// for wgpu: Halo 3's `shaders\<file>`, Reach's `shaders\chud\<file>`. The
+/// motion sensor's is the one drawn with a fancy vertex.
 pub fn chud_pass(sources: &mut Gen3Sources, file: &str) -> Result<LinkedPass, String> {
     use blam_shade::hlsl::emit::{Backend, Stage, TranslateOptions, link};
-    use blam_shade::shader_compiler::{shader_compiler_gen3::VERTEX_SKINNED, shader_define_gen3::base_defines};
+    use blam_shade::shader_compiler::{shader_compiler_gen3::{VERTEX_CHUD_FANCY, VERTEX_CHUD_SIMPLE}, shader_define_gen3::base_defines};
     let dialect = sources.dialect();
     let main = match dialect {
         RenderMethodDialect::Halo3 => format!("#include \"{file}.hlsl\"\n"),
         RenderMethodDialect::Reach => format!("#include \"chud\\{file}.hlsl\"\n"),
     };
-    let vertex_type = if file == "chud_sensor" { "s_chud_vertex_fancy" } else { "s_chud_vertex_simple" };
-    let defines = |stage| {
-        let mut defines = base_defines(dialect, VERTEX_SKINNED, stage);
-        for (name, value) in &mut defines {
-            match name.as_str() {
-                "vertex_type" => vertex_type.clone_into(value),
-                "deform" => "deform_chud".clone_into(value),
-                _ => {}
-            }
-        }
-        defines
-    };
+    let vertex_type = if file == "chud_sensor" { VERTEX_CHUD_FANCY } else { VERTEX_CHUD_SIMPLE };
+    let defines = |stage| base_defines(dialect, vertex_type, stage);
     let wgpu = TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() };
     let vertex = sources.compile_for(wgpu, &defines(Stage::Vertex), &main, "default_vs", Stage::Vertex)?;
     let pixel = sources.compile_for(wgpu, &defines(Stage::Pixel), &main, "default_ps", Stage::Pixel)?;

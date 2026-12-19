@@ -45,7 +45,10 @@ const UNITS_HIGH: f32 = 960.0;
 
 /// How far in from the screen's edges CE's anchors sit, across and down:
 /// measured on an MCC capture at 1920 by 1080 (the weapon panel, shield
-/// panel and crosshair), about 45 by 34 of the original 640 by 480.
+/// panel and crosshair), about 45 by 34 of the original 640 by 480. No field
+/// holds it: `hud_globals`' `anchor offset` (0 by 120 in the shipped tag) and
+/// its width and height scales (0) are its messaging parameters, where pickup
+/// messages go.
 const ANCHOR_INSET: [f32; 2] = [88.0, 68.0];
 
 /// How a CE element draws.
