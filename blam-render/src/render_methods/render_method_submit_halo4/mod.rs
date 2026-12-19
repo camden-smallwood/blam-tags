@@ -76,6 +76,7 @@ mod shader;
 pub use shader::{H4Shader, LazyProgram};
 mod resolve;
 pub use resolve::{H4ResolveCaches, resolve_h4_material, resolve_h4_water_material};
+pub(crate) use resolve::resolve_h4_shadow_policy_material;
 mod effect;
 pub use effect::{H4EffectMaterial, resolve_h4_effect_material};
 #[cfg(test)]
@@ -168,6 +169,9 @@ pub fn albedo_decal_state(blend: AlphaBlendMode, two_sided: bool, writes_normal:
 /// alpha. See [`albedo_as_decal_state`].
 pub const ALBEDO_AS_DECAL: EntryName = EntryName("halo4_albedo_as_decal");
 
+/// Entry 24, drawn through [`ALBEDO_AS_DECAL`].
+pub const AS_DECAL_TECHNIQUE: &str = "single_pass_as_decal";
+
 /// The state [`ALBEDO_AS_DECAL`] draws under, as
 /// `c_transparency_renderer::RenderShadowedTransparents(…, 8)` sets it
 /// (X `0x82B1E248`, H2AMP M `0x1408EDB80`): z mode 1 (tested, not written),
@@ -214,6 +218,12 @@ pub fn albedo_as_decal_state(blend: AlphaBlendMode, two_sided: bool) -> crate::r
 /// their pixel shaders light under the screen shadow mask with no fog
 /// (`single_pass_lighting.fxh`). See [`shadowed_transparent_state`].
 pub const SHADOWED_TRANSPARENT: EntryName = EntryName("halo4_shadowed_transparent");
+
+pub(crate) const SHADOWED_TRANSPARENT_TECHNIQUES: [&str; 3] = [
+    "single_pass_shadowed_no_fog_per_pixel",
+    "single_pass_shadowed_no_fog_per_vertex",
+    "single_pass_shadowed_no_fog_single_probe",
+];
 
 /// The state [`SHADOWED_TRANSPARENT`] draws under, as
 /// `c_transparency_renderer::RenderShadowedTransparents(…, 7)` sets it
@@ -609,9 +619,8 @@ pub struct H4ObjectValues {
     pub hologram_node: [[f32; 4]; 3],
 }
 
-/// The name [`H4LevelGlobals::texture`] answers with the draw's object's
-/// dynamic cubemap: the engine's extern
-/// (`_render_method_extern_texture_dynamic_environment_map_0`, extern 26).
+/// The name [`H4LevelGlobals::texture`] answers for both dynamic environment
+/// externs: the draw's object, BSP instance or cluster selects one cube.
 pub const H4_DYNAMIC_CUBEMAP: &str = "dynamic_environment_map_0";
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1136,6 +1145,13 @@ impl H4Material {
             match member.name.as_str() {
                 "vs_view_view_projection_matrix" => write_member(&mut bytes, member, &MemberValue::Matrix(values.view_projection)),
                 "vs_view_camera_to_world_matrix" | "ps_camera_to_world_matrix" => write_member(&mut bytes, member, &MemberValue::Matrix(values.camera_to_world)),
+                // The DX11 material frame clock is read in seconds from x
+                // (e.g. srf_ca_water_zan's 600-second wrap). Use the same
+                // view clock as the material's animated texture transforms.
+                "vs_time" | "ps_time" => {
+                    let time = Gen3Value::Floats([values.time, 0.0, 0.0, 0.0]);
+                    write_member(&mut bytes, member, &MemberValue::Value(time));
+                }
                 "ps_worldspace_normal_axis" => write_mat3(&mut bytes, member, &normal_axis(&values.camera_to_world)),
                 "vs_model_skinning_matrices" => {
                     let local;
@@ -1187,7 +1203,7 @@ impl H4Material {
             .iter()
             .map(|binding| {
                 // A dynamic-cubemap sampler (`H4Submit::takes_dynamic_cubemap`)
-                // binds the level's cube for the draw's object, under the
+                // binds the level's cube for this draw, under the
                 // material's own sampler state (the extern sets the texture
                 // alone); with none, its own bitmap stays bound.
                 if !own_reflection_forced()
@@ -1467,6 +1483,70 @@ pub fn lit_bsp(instance: Option<&Instance>) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zanzibar_puddle_draw_submits_wave_time_and_color_map_transform() {
+        use crate::render::render_mesh::MeshId;
+        use crate::render::render_scene::Scene;
+        use crate::render::views::render_player_view_halo4::TRANSPARENT;
+        use blam_sim::models::models::RenderModelMaterial;
+        use blam_tags::game::GameId;
+
+        let Some(source) = blam_sim::tag_files::test_kits::kit_source(GameId::Halo2Amp) else {
+            eprintln!("no H2AMP kit, skipped");
+            return;
+        };
+        let host = crate::host::test_host();
+        let reader = crate::host::loader_for(&host, &source, true);
+        let path = r"levels\sway\ca_zanzibar\materials\ca_zan_water_puddle_beach";
+        let wanted = RenderModelMaterial { shader_path: path.to_owned(), shader_group: u32::from_be_bytes(*b"mat "), ..Default::default() };
+        let resolved = host.resolve_model_textures(&reader, &mut crate::host::resolve_caches(&source), &[wanted]).remove(0);
+        let gen3 = resolved.gen3.unwrap_or_else(|| panic!("{path}: {:?}", resolved.description.error));
+        let tag = reader.load(path, "material", *b"mat ").expect("puddle material");
+        let authored = blam_tags::material::Material::from_tag(&tag);
+        let offset_v = authored.parameter("color_map").unwrap().functions.iter()
+            .find(|f| f.kind == blam_tags::material::MaterialFunctionType::OffsetV).expect("color_map V offset");
+        let header = offset_v.function.as_ref().unwrap().as_blob().unwrap().header();
+        assert_eq!(offset_v.time_period, 10.0);
+        assert_eq!((header.clamp_range_min(), header.clamp_range_max()), (-0.075, 0.005));
+        let shader = authored.shader;
+        let mut shaders = H4Shaders::new(&host, &source);
+        let material = H4Material::with_entries(
+            &mut shaders, &shader, gen3, &[(TRANSPARENT, "single_pass_per_pixel")], &[H4Vertex::Rigid], DepthConvention::Direct, false,
+        ).expect("puddle shader translates");
+        let pass = material.pass(TRANSPARENT, VertexKind::Rigid).expect("puddle transparent pass");
+        let blend = pass.state.blend[0].state().expect("puddle alpha blend");
+        assert_eq!((blend.color.src_factor, blend.color.dst_factor), (wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha));
+        let interface = pass.interface.as_ref().unwrap();
+        let block = interface.block.as_ref().unwrap();
+        let offset = |name: &str| block.members.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("missing {name}")).offset as usize;
+        let time_at = offset("vs_time");
+        let transform_at = offset("ps_material_shader_transforms");
+        let mut bindings: Vec<_> = interface.textures.iter().collect();
+        bindings.sort_by_key(|binding| binding.binding);
+        let slot = bindings.iter().position(|binding| binding.name == "color_mapTexture").expect("color map binding");
+        let view = View::default();
+        let mut scene = Scene::default();
+        // Sapien 0x140C251A0 divides by the period. Its cosine lookup
+        // (0x14073C730) reads 255 at phase 0 and 0 at both taps for 0.5;
+        // 0x1405A81A0 maps those to the authored output bounds above.
+        for (time, expected_v) in [(0.0, 0.005), (5.0, -0.075)] {
+            scene.constants.view.time = time;
+            let draw = DrawContext { stage: "transparents", view: &view, scene: &scene, instance: 0, instances: &[0], mesh: MeshId(0), part: 0, pass: &pass };
+            let bytes = material.draw_uniforms(TRANSPARENT, &draw);
+            let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            assert_eq!(float(time_at), time);
+            assert_eq!([float(transform_at), float(transform_at + 4), float(transform_at + 8)], [1.0, 1.0, 0.0]);
+            let v = float(transform_at + 12);
+            eprintln!("Zanzibar color_map at {time}s: V offset {v}, expected {expected_v}");
+            assert!((v - expected_v).abs() < 1e-7, "color_map V at {time}s: {v} vs {expected_v}");
+
+            let textures = material.draw_textures(TRANSPARENT, &draw);
+            let image = textures[slot].source.describe().expect("stored puddle bitmap");
+            assert!(image.contains("ca_zan_water_beach_diff"), "{image}");
+            assert_eq!(textures[slot].sampler.address[..2], [wgpu::AddressMode::Repeat, wgpu::AddressMode::ClampToEdge]);
+        }
+    }
 
     /// With the Halo 4 kit: Valhalla's tree leaves (`srf_foliage_clip`,
     /// `REQUIRE_Z_PASS_PIXEL_SHADER`) cast through their own

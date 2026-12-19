@@ -179,7 +179,7 @@ use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::StageKind;
 use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetSet;
-use blam_shade::hlsl::emit::{Backend, Stage, TranslateOptions, link, translate};
+use blam_shade::hlsl::emit::{Backend, ScreenCoordinates, Stage, TranslateOptions, link, translate, translate_with_screen_coordinates};
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, WgpuInterface};
 use blam_tags::tag_file_backends::TagSource;
 
@@ -593,7 +593,7 @@ pub fn translated_pass_by(
     group: &dyn Fn(&str) -> u32,
     label: &'static str,
 ) -> Result<(Vec<ShaderStage>, ShaderId, ShaderId, Arc<WgpuInterface>), String> {
-    translated_pass_with(shaders, vertex_path, pixel_path, technique, passes, integer_inputs, group, label, false)
+    translated_pass_with(shaders, vertex_path, pixel_path, technique, passes, integer_inputs, group, label, false, None)
 }
 
 /// [`translated_pass_by`] for a `material`'s pass, whose textures take
@@ -614,11 +614,11 @@ pub fn translated_material_pass_by(
     group: &dyn Fn(&str) -> u32,
     label: &'static str,
 ) -> Result<(Vec<ShaderStage>, ShaderId, ShaderId, Arc<WgpuInterface>), String> {
-    translated_pass_with(shaders, vertex_path, pixel_path, technique, passes, integer_inputs, group, label, true)
+    translated_pass_with(shaders, vertex_path, pixel_path, technique, passes, integer_inputs, group, label, true, None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn translated_pass_with(
+pub(crate) fn translated_pass_with(
     shaders: &mut H4Shaders,
     vertex_path: &str,
     pixel_path: &str,
@@ -628,6 +628,7 @@ fn translated_pass_with(
     group: &dyn Fn(&str) -> u32,
     label: &'static str,
     lod_bias: bool,
+    pixel_coordinates: Option<(&str, ScreenCoordinates<'_>)>,
 ) -> Result<(Vec<ShaderStage>, ShaderId, ShaderId, Arc<WgpuInterface>), String> {
     // Both translations kept on disk between runs (TAG-LOAD step 3): the
     // first learns the textures (`group` names their samplers), the second
@@ -637,11 +638,24 @@ fn translated_pass_with(
         let pixel_program = shaders.program(pixel_path)?;
         let vs = pass_shader(&vertex_program, technique, passes.0, "vs").ok_or_else(|| format!("{vertex_path}: no vs in {technique:?}/{}", passes.0))?;
         let ps = pass_shader(&pixel_program, technique, passes.1, "ps").ok_or_else(|| format!("{pixel_path}: no ps in {technique:?}/{}", passes.1))?;
+        let coordinates = match pixel_coordinates {
+            Some((entry, coordinates)) if &*ps.function == entry => coordinates,
+            Some((entry, _)) => return Err(format!("{pixel_path}: expected {entry} for screen coordinates, found {}", ps.function)),
+            None => ScreenCoordinates::Native,
+        };
         let vertex = translate(&vertex_program, &vs.function, Stage::Vertex, &TranslateOptions { arguments: &vs.arguments, integer_inputs, backend: Backend::Wgpu450, sampler_states: states, lod_bias })?;
-        let pixel = translate(&pixel_program, &ps.function, Stage::Pixel, &TranslateOptions { arguments: &ps.arguments, integer_inputs, backend: Backend::Wgpu450, sampler_states: states, lod_bias })?;
+        let pixel = translate_with_screen_coordinates(
+            &pixel_program, &ps.function, Stage::Pixel,
+            &TranslateOptions { arguments: &ps.arguments, integer_inputs, backend: Backend::Wgpu450, sampler_states: states, lod_bias },
+            coordinates,
+        )?;
         Ok((vertex, pixel))
     };
-    let what = format!("pass|{technique:?}|{passes:?}|{integer_inputs:?}{}", if lod_bias { "|lod bias" } else { "" });
+    let mut what = format!("pass|{technique:?}|{passes:?}|{integer_inputs:?}{}", if lod_bias { "|lod bias" } else { "" });
+    if let Some((entry, coordinates)) = pixel_coordinates {
+        use std::fmt::Write as _;
+        write!(what, "|screen coordinates:{entry}:{coordinates:?}").expect("writing to a string");
+    }
     let (first_vertex, first_pixel) = shaders.kept(&[vertex_path, pixel_path], &format!("{what}|[]"), |shaders| stages_with(shaders, &[]))?;
     let mut names: Vec<String> = first_vertex.textures.iter().chain(&first_pixel.textures).map(|(name, _)| name.clone()).collect();
     names.dedup();

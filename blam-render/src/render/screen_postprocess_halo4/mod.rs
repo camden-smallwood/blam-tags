@@ -31,32 +31,44 @@
 //!
 //! The curve's intensity (159 `downsample_block_bloom_2x2`, technique
 //! `colorGradingCount`, the count `SetColorGradingParameters` returns: the
-//! valid lookups among its two blend slots, H2AMP Sapien `0x140C47F90`,
-//! H4 `0x140C49960`) is `apply_color_grading(sample, count).a`: with a
-//! lookup, its alpha read at `8·sat(rgb)·scale + offset` (the composite's
-//! texel mapping, clamped, trilinear); with none, the sample's own alpha
-//! (`min(a, 1/32)`). A full-screen stage binds no texture, so the level's
-//! lookup alphas go in as the stage's constants ([`BloomIntensity`]);
-//! [`h4_bloom_chain`] has no lookup.
+//! valid lookups among its two blend slots, H2AMP Sapien `0x1408BAC90` /
+//! `0x1408BDA4B`, H4 `0x140C49960` / `0x140C4C789`) is
+//! `apply_color_grading(sample, count).a`. With none it is the sample's own
+//! alpha (`min(a, 1/32)`); with one it is the unweighted lookup alpha at
+//! `8·sat(rgb)·scale + offset` (clamped, trilinear). With two, the shader
+//! lerps from the source alpha to the weighted sum of the lookup alphas
+//! by the sum of the weights. [`h4_bloom_chain`] has no lookup.
+//! Ordinary level bloom selects technique `colorGradingCount + 8` for
+//! packed HDR (DXGI 26): the input alpha is zeroed, so without a lookup
+//! the highlight intensity is zero, and self-illumination comes from a
+//! luminance ramp on the expanded RGB instead of the input alpha.
 
 
 // The object view's bloom chain and the exposure surface sit beside the
 // level chain (one module, Ares `screen_postprocess`); the GL preview's
 // bloom settings the tests check against are test-only.
 pub mod exposure;
+pub(crate) mod fxaa;
 pub mod object_bloom;
 #[cfg(test)]
 pub mod bloom_settings;
+#[cfg(test)]
+mod level_curve_tests;
 
 pub use exposure::*;
 pub use object_bloom::*;
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderStage, StageSource};
+use crate::render::color_grading_halo4::GradingLookup;
 use crate::render::render_instance::DrawableTags;
-use crate::render::render_stages::TargetRef;
-use crate::render::{PassFilter, Select, StageDesc, StageKind, TargetDesc, TargetSet};
+use crate::render::render_stages::{FullScreenBinding, TargetRef};
+use crate::render::{FrameDesc, PassFilter, Select, StageDesc, StageKind, TargetDesc, TargetSet};
+
+mod palette_curve;
+#[cfg(test)]
+mod palette_curve_tests;
 
 /// The seven surfaces' divisors of the frame, in [`bloom_targets`] order:
 /// temp, small, small2, tiny, tiny2, mini, mini2. The game's
@@ -80,6 +92,15 @@ const MINI: u32 = 5;
 const MINI2: u32 = 6;
 
 const NAMES: [&str; 7] = ["accum_LDR_temp", "aux_small", "aux_small2", "aux_tiny", "aux_tiny2", "aux_mini", "aux_mini2"];
+const CURVE: &str = "halo4 bloom curve";
+const UNIFORM_MAX_ROWS: usize = 64 * 1024 / 16;
+
+fn warn_unsupported_lut() {
+    static WARNING: Once = Once::new();
+    WARNING.call_once(|| {
+        eprintln!("warning: Halo 4-family bloom grading has invalid dimensions or cannot be packed; using the selected palette curve or source alpha");
+    });
+}
 
 /// The bloom's frame targets, appended after the frame's others.
 pub fn bloom_targets() -> Vec<TargetDesc> {
@@ -140,7 +161,8 @@ impl H4BloomSettings {
 /// What the curve takes for its intensity (module doc).
 #[derive(Debug, Clone, PartialEq)]
 pub enum BloomIntensity {
-    /// No colour grading lookup (`colorGradingCount` 0): the sample's alpha.
+    /// No colour grading lookup (`colorGradingCount` 0): the sample's alpha
+    /// (zero in the packed level variant).
     Alpha,
     /// One lookup (`colorGradingCount` 1): its alpha at the sample's colour.
     Graded(BloomGrading),
@@ -165,11 +187,24 @@ impl BloomGrading {
         Self { size, alpha: Arc::from(alpha), scale, offset }
     }
 
-    /// The alphas three bytes to a float (exact below 2^24), four floats a
-    /// row: the stage's constants.
-    fn constants(&self) -> Vec<[f32; 4]> {
-        let words: Vec<f32> = self.alpha.chunks(3).map(|three| three.iter().enumerate().fold(0u32, |w, (k, &b)| w | u32::from(b) << (8 * k)) as f32).collect();
-        words.chunks(4).map(|four| std::array::from_fn(|k| four.get(k).copied().unwrap_or(0.0))).collect()
+    fn rows(&self) -> usize {
+        self.alpha.len().div_ceil(12)
+    }
+
+    fn fits(&self, rows: usize) -> bool {
+        let [width, height, depth] = self.size;
+        !self.alpha.is_empty()
+            && width.checked_mul(height).and_then(|plane| plane.checked_mul(depth)) == Some(self.alpha.len())
+            && self.rows() <= rows
+    }
+
+    /// Alphas three bytes to a float (exact below 2^24), four floats a row.
+    fn pack(&self, rows: &mut [[f32; 4]]) {
+        for (word, bytes) in rows.iter_mut().flatten().zip(self.alpha.chunks(3)) {
+            let mut bits = [0; 4];
+            bits[..bytes.len()].copy_from_slice(bytes);
+            *word = u32::from_le_bytes(bits) as f32;
+        }
     }
 
     /// The CPU twin of the shader's read: trilinear, clamped, at `uvw`.
@@ -285,65 +320,81 @@ fn downsample_shader() -> ShaderStage {
     pass_shader("halo4 bloom downsample", BLOOM_DIVISORS[TEMP as usize], 1, "    return bilinear(input0, uv);")
 }
 
-/// 159's technique ([`bloom_curve`], [`BloomIntensity`]).
-fn curve_shader(settings: &H4BloomSettings, intensity: &BloomIntensity) -> ShaderStage {
-    let (read, rows) = match intensity {
-        BloomIntensity::Alpha => ("a".to_owned(), 0),
-        BloomIntensity::Graded(lut) => (format!("lut_alpha(c * {} + {})", wgsl_vec3(lut.scale), wgsl_vec3(lut.offset)), lut.constants().len()),
+/// 159's ordinary techniques. The packed HDR variants (8, 9 and 10) enable
+/// `fakeSelfIllum` in `downsample_block_bloom_2x2.fx`.
+fn curve_shader(settings: &H4BloomSettings, intensity: &BloomIntensity, fake_self_illum: bool) -> ShaderStage {
+    let (read, extra) = match intensity {
+        BloomIntensity::Alpha => ("a".to_owned(), String::new()),
+        BloomIntensity::Graded(lut) => {
+            let [w, h, d] = lut.size;
+            let rows = lut.rows();
+            (
+                format!("lut_alpha(c * {} + {}, vec3<i32>({w}, {h}, {d}), 0)", wgsl_vec3(lut.scale), wgsl_vec3(lut.offset)),
+                format!(
+                    "\nstruct LutConstants {{ rows: array<vec4<f32>, {rows}> }};\n\
+                    @group(0) @binding(2) var<uniform> lut: LutConstants;\n{LUT_SAMPLE_WGSL}"
+                ),
+            )
+        }
+    };
+    curve_shader_with(
+        fake_self_illum,
+        &read,
+        &wgsl_float(settings.highlight),
+        &wgsl_float(settings.self_illum),
+        &wgsl_float(settings.inherent),
+        &extra,
+    )
+}
+
+fn curve_shader_with(fake_self_illum: bool, read: &str, highlight: &str, self_illum: &str, inherent: &str, extra: &str) -> ShaderStage {
+    let (label, sample_alpha, self_illum_alpha) = if fake_self_illum {
+        (
+            "halo4 bloom curve packed HDR",
+            "0.0",
+            "clamp((dot(c, vec3<f32>(0.3086, 0.6094, 0.0820)) - 1.8) * 10.0, 0.0, 1.0) / 32.0",
+        )
+    } else {
+        (CURVE, "min(s.a, 1.0 / 32.0)", "a")
     };
     let body = format!(
         r#"    let s = bilinear(input0, uv);
     let c = clamp(s.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 8.0;
-    let a = min(s.a, 1.0 / 32.0);
+    let a = {sample_alpha};
     let intensity = {read};
-    let k = {highlight} * intensity + {self_illum} * a + {inherent};
+    let k = {highlight} * intensity + {self_illum} * {self_illum_alpha} + {inherent};
     return vec4<f32>(c * k, intensity);"#,
-        highlight = wgsl_float(settings.highlight),
-        self_illum = wgsl_float(settings.self_illum),
-        inherent = wgsl_float(settings.inherent),
     );
-    let mut shader = pass_shader("halo4 bloom curve", BLOOM_DIVISORS[SMALL as usize], 1, &body);
-    if let BloomIntensity::Graded(lut) = intensity {
-        // The lookup's alphas, after the two inputs (the executor's
-        // constants binding).
-        let StageSource::Wgsl(source) = &shader.source else { return shader };
-        let [w, h, d] = lut.size.map(|s| s.max(1) as i32);
-        let extra = format!(
-            r#"
-struct LutConstants {{
-    rows: array<vec4<f32>, {rows}>,
-}};
-@group(0) @binding(2) var<uniform> lut: LutConstants;
-fn lut_texel(i: vec3<i32>) -> f32 {{
-    let c = clamp(i, vec3<i32>(0), vec3<i32>({wm}, {hm}, {dm}));
-    let k = c.x + c.y * {w} + c.z * {wh};
-    let word = k / 3;
-    let bits = u32(lut.rows[word / 4][word % 4]);
-    return f32((bits >> (u32(k % 3) * 8u)) & 255u) / 255.0;
-}}
-// The lookup's alpha, trilinear and clamped, at `uvw`.
-fn lut_alpha(uvw: vec3<f32>) -> f32 {{
-    let p = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>({wf}, {hf}, {df}) - vec3<f32>(0.5);
-    let b = floor(p);
-    let f = p - b;
-    let i = vec3<i32>(b);
-    let near = mix(mix(lut_texel(i), lut_texel(i + vec3<i32>(1, 0, 0)), f.x), mix(lut_texel(i + vec3<i32>(0, 1, 0)), lut_texel(i + vec3<i32>(1, 1, 0)), f.x), f.y);
-    let far = mix(mix(lut_texel(i + vec3<i32>(0, 0, 1)), lut_texel(i + vec3<i32>(1, 0, 1)), f.x), mix(lut_texel(i + vec3<i32>(0, 1, 1)), lut_texel(i + vec3<i32>(1, 1, 1)), f.x), f.y);
-    return mix(near, far, f.z);
-}}
-"#,
-            wm = w - 1,
-            hm = h - 1,
-            dm = d - 1,
-            wh = w * h,
-            wf = wgsl_float(w as f32),
-            hf = wgsl_float(h as f32),
-            df = wgsl_float(d as f32),
-        );
+    let mut shader = pass_shader(label, BLOOM_DIVISORS[SMALL as usize], 1, &body);
+    if !extra.is_empty() && let StageSource::Wgsl(source) = &shader.source {
         shader.source = StageSource::Wgsl(Arc::from(format!("{source}{extra}")));
     }
     shader
 }
+
+const LUT_SAMPLE_WGSL: &str = r#"
+fn lut_texel(i: vec3<i32>, size: vec3<i32>, start: i32) -> f32 {
+    let c = clamp(i, vec3<i32>(0), size - vec3<i32>(1));
+    let k = c.x + size.x * (c.y + size.y * c.z);
+    let word = k / 3;
+    let bits = u32(lut.rows[start + word / 4][word % 4]);
+    return f32((bits >> (u32(k % 3) * 8u)) & 255u) / 255.0;
+}
+// The lookup's alpha, trilinear and clamped, at `uvw`.
+fn lut_alpha(uvw: vec3<f32>, size: vec3<i32>, start: i32) -> f32 {
+    let p = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>(size) - vec3<f32>(0.5);
+    let b = floor(p);
+    let f = p - b;
+    let i = vec3<i32>(b);
+    let near = mix(
+        mix(lut_texel(i, size, start), lut_texel(i + vec3<i32>(1, 0, 0), size, start), f.x),
+        mix(lut_texel(i + vec3<i32>(0, 1, 0), size, start), lut_texel(i + vec3<i32>(1, 1, 0), size, start), f.x), f.y);
+    let far = mix(
+        mix(lut_texel(i + vec3<i32>(0, 0, 1), size, start), lut_texel(i + vec3<i32>(1, 0, 1), size, start), f.x),
+        mix(lut_texel(i + vec3<i32>(0, 1, 1), size, start), lut_texel(i + vec3<i32>(1, 1, 1), size, start), f.x), f.y);
+    return mix(near, far, f.z);
+}
+"#;
 
 fn wgsl_vec3(v: [f32; 3]) -> String {
     format!("vec3<f32>({}, {}, {})", wgsl_float(v[0]), wgsl_float(v[1]), wgsl_float(v[2]))
@@ -429,13 +480,67 @@ pub fn h4_bloom_chain(settings: &H4BloomSettings, base: u32) -> H4BloomChain {
 /// [`h4_bloom_chain`] with the curve's intensity `intensity` (a level's:
 /// [`BloomIntensity::Alpha`] or [`BloomIntensity::Graded`]).
 pub fn h4_bloom_chain_with(settings: &H4BloomSettings, base: u32, intensity: &BloomIntensity) -> H4BloomChain {
+    build_chain(settings, base, intensity, false)
+}
+
+fn build_chain(settings: &H4BloomSettings, base: u32, intensity: &BloomIntensity, select_curve_by_hdr: bool) -> H4BloomChain {
+    let intensity = match intensity {
+        BloomIntensity::Graded(lut) if !lut.fits(UNIFORM_MAX_ROWS) => {
+            if let Some(mut curve) = palette_curve::make(settings, &[(lut, 1.0)]) {
+                if !select_curve_by_hdr {
+                    curve.packed = None;
+                }
+                return build_chain_with_curve(settings, base, &curve);
+            }
+            &BloomIntensity::Alpha
+        }
+        other => other,
+    };
+    let constants = if let BloomIntensity::Graded(lut) = intensity {
+        let mut rows = vec![[0.0; 4]; lut.rows()];
+        lut.pack(&mut rows);
+        Some(rows.into())
+    } else {
+        None
+    };
+    let curve = BloomCurve {
+        rgba: curve_shader(settings, intensity, false),
+        packed: select_curve_by_hdr.then(|| curve_shader(settings, intensity, true)),
+        binding: FullScreenBinding::Uniform,
+        constants,
+    };
+    build_chain_with_curve(settings, base, &curve)
+}
+
+struct BloomCurve {
+    rgba: ShaderStage,
+    packed: Option<ShaderStage>,
+    binding: FullScreenBinding,
+    constants: Option<Arc<[[f32; 4]]>>,
+}
+
+impl BloomCurve {
+    fn kind(&self) -> StageKind {
+        let rgba = self.rgba.id();
+        if self.packed.is_some() || !matches!(self.binding, FullScreenBinding::Uniform) {
+            let packed = self.packed.as_ref().map_or(rgba, ShaderStage::id);
+            StageKind::FullScreenByHdr { rgba, packed, binding: self.binding, constants: self.constants.clone() }
+        } else if let Some(constants) = &self.constants {
+            StageKind::FullScreenWith { fragment: rgba, constants: constants.clone() }
+        } else {
+            StageKind::FullScreen(rgba)
+        }
+    }
+}
+
+fn build_chain_with_curve(settings: &H4BloomSettings, base: u32, curve: &BloomCurve) -> H4BloomChain {
     let at = |k: u32| TargetRef::Frame(base + k);
     let d = |k: u32| BLOOM_DIVISORS[k as usize];
     let ones = [1.0; 4];
     let scene = TargetRef::Hdr;
     let passes: Vec<(&'static str, ShaderStage, u32, Vec<TargetRef>)> = vec![
         ("halo4 bloom downsample", downsample_shader(), TEMP, vec![scene]),
-        ("halo4 bloom curve", curve_shader(settings, intensity), SMALL, vec![at(TEMP)]),
+        (CURVE, curve.rgba.clone(), SMALL, vec![at(TEMP)]),
         ("halo4 bloom tiny", gaussian_shader(d(TINY)), TINY, vec![at(SMALL)]),
         ("halo4 bloom mini", gaussian_shader(d(MINI)), MINI, vec![at(TINY)]),
         ("halo4 bloom large across", horizontal_shader(d(MINI2)), MINI2, vec![at(MINI)]),
@@ -448,16 +553,14 @@ pub fn h4_bloom_chain_with(settings: &H4BloomSettings, base: u32, intensity: &Bl
         ("halo4 bloom small down", kernel5_shader(d(SMALL2), ones, false), SMALL2, vec![at(SMALL)]),
     ];
     let mut chain = H4BloomChain { stages: Vec::with_capacity(passes.len()), shaders: Vec::new() };
-    let lut = match intensity {
-        BloomIntensity::Graded(lut) => Some(Arc::<[[f32; 4]]>::from(lut.constants())),
-        _ => None,
-    };
     for (name, shader, target, mut inputs) in passes {
         // The scene last: every pass reads its size from it.
         inputs.push(scene);
-        let kind = match (&lut, name) {
-            (Some(constants), "halo4 bloom curve") => StageKind::FullScreenWith { fragment: shader.id(), constants: constants.clone() },
-            _ => StageKind::FullScreen(shader.id()),
+        let kind = if name == CURVE {
+            chain.shaders.extend(curve.packed.iter().cloned());
+            curve.kind()
+        } else {
+            StageKind::FullScreen(shader.id())
         };
         chain.stages.push(StageDesc {
             name,
@@ -473,9 +576,8 @@ pub fn h4_bloom_chain_with(settings: &H4BloomSettings, base: u32, intensity: &Bl
     chain
 }
 
-/// The level's bloom: one chain per distinct settings (the load's first,
-/// then one per camera fx palette entry whose bloom differs), and which
-/// chain each palette entry takes.
+/// The level's bloom: one chain per distinct combination of settings and
+/// intensity (the load's first), and which chain each palette entry takes.
 #[derive(Debug, Clone)]
 pub struct H4BloomLayer {
     /// The frame target the seven surfaces start at.
@@ -483,6 +585,8 @@ pub struct H4BloomLayer {
     pub chains: Vec<(H4BloomSettings, H4BloomChain)>,
     /// By camera fx palette entry: its chain (`None`: the load's, 0).
     pub by_entry: Vec<Option<usize>>,
+    /// The base grading for each dynamic chain, for comparison with live lookups.
+    palette_intensities: Option<Vec<BloomIntensity>>,
 }
 
 impl H4BloomLayer {
@@ -493,25 +597,101 @@ impl H4BloomLayer {
         Self::with_intensity(base, load, entries, &BloomIntensity::Alpha)
     }
 
-    /// `Self::new` with every chain's curve reading `intensity`.
+    /// Build a layer with the RGBA curve reading `intensity`.
     pub fn with_intensity(base: u32, load: H4BloomSettings, entries: &[H4BloomSettings], intensity: &BloomIntensity) -> Self {
-        let mut chains = vec![(load, h4_bloom_chain_with(&load, base, intensity))];
+        Self::build(base, load, entries, |_| intensity, |settings, intensity| build_chain(settings, base, intensity, false), false)
+    }
+
+    /// Ordinary level bloom in MCC H2AMP and Halo 4. Register both curve
+    /// shaders for every palette entry so the executor can choose by HDR
+    /// format even after a palette swap.
+    pub fn for_level(base: u32, load: H4BloomSettings, entries: &[H4BloomSettings], intensity: &BloomIntensity) -> Self {
+        Self::build(base, load, entries, |_| intensity, |settings, intensity| build_chain(settings, base, intensity, true), false)
+    }
+
+    /// Level bloom with per-entry grading. `intensities[0]` is the load's,
+    /// and `intensities[entry + 1]` is the entry's. Missing slots read alpha.
+    pub fn for_palette(base: u32, load: H4BloomSettings, entries: &[H4BloomSettings], intensities: &[BloomIntensity]) -> Self {
+        Self::build(
+            base,
+            load,
+            entries,
+            |index| intensities.get(index).unwrap_or(&BloomIntensity::Alpha),
+            |settings, intensity| {
+                let curve = match intensity {
+                    BloomIntensity::Alpha => palette_curve::ungraded(settings),
+                    BloomIntensity::Graded(lut) => palette_curve::make(settings, &[(lut, 1.0)]).unwrap_or_else(|| palette_curve::ungraded(settings)),
+                };
+                build_chain_with_curve(settings, base, &curve)
+            },
+            true,
+        )
+    }
+
+    fn build<'a>(
+        base: u32,
+        load: H4BloomSettings,
+        entries: &[H4BloomSettings],
+        intensity_at: impl Fn(usize) -> &'a BloomIntensity,
+        make_chain: impl Fn(&H4BloomSettings, &BloomIntensity) -> H4BloomChain,
+        dynamic_palette: bool,
+    ) -> Self {
+        let mut chains = Vec::new();
+        let mut intensities = Vec::new();
         let mut by_entry = Vec::with_capacity(entries.len());
-        for settings in entries {
-            let known = chains.iter().position(|(s, _)| s == settings);
+        for (slot, settings) in std::iter::once(&load).chain(entries).enumerate() {
+            let intensity = intensity_at(slot);
+            let known = chains.iter().zip(&intensities).position(|((s, _), i)| s == settings && i == intensity);
             let index = known.unwrap_or_else(|| {
-                chains.push((*settings, h4_bloom_chain_with(settings, base, intensity)));
+                chains.push((*settings, make_chain(settings, intensity)));
+                intensities.push(intensity.clone());
                 chains.len() - 1
             });
-            by_entry.push(Some(index));
+            if slot != 0 {
+                by_entry.push(Some(index));
+            }
         }
-        Self { base, chains, by_entry }
+        Self { base, chains, by_entry, palette_intensities: dynamic_palette.then_some(intensities) }
     }
 
     /// The chain of a view whose camera cluster names palette entry `entry`.
     pub fn chain(&self, entry: Option<usize>) -> &H4BloomChain {
-        let index = entry.and_then(|e| self.by_entry.get(e).copied().flatten()).unwrap_or(0);
-        &self.chains.get(index).unwrap_or(&self.chains[0]).1
+        &self.chains[self.chain_index(entry)].1
+    }
+
+    pub(crate) fn settings(&self, entry: Option<usize>) -> H4BloomSettings {
+        self.chains[self.chain_index(entry)].0
+    }
+
+    fn chain_index(&self, entry: Option<usize>) -> usize {
+        entry.and_then(|e| self.by_entry.get(e).copied().flatten()).filter(|&i| i < self.chains.len()).unwrap_or(0)
+    }
+
+    /// Apply live grading after `swap_bloom`. Keep the selected chain's
+    /// settings, inputs and output; only this stage's curve bindings change.
+    /// For layers built with `for_palette`, `lookups` contains the final
+    /// composite's valid lookup slots in draw order (possibly none).
+    /// Register `self.shaders()` on the frame to include all live variants.
+    /// Pairs larger than the uniform limit use a read-only storage binding.
+    /// Neither volume is resampled or partially uploaded.
+    pub(crate) fn set_curve(&self, frame: &mut FrameDesc, entry: Option<usize>, lookups: &[(&GradingLookup, f32)]) {
+        let index = self.chain_index(entry);
+        let Some(intensity) = self.palette_intensities.as_ref().and_then(|intensities| intensities.get(index)) else { return };
+        let Some(stage) = frame.stages.iter_mut().find(|stage| stage.name == CURVE) else { return };
+        let (settings, chain) = &self.chains[index];
+        let baseline = &chain.stages[1].kind;
+        let curve = match (intensity, lookups) {
+            (BloomIntensity::Alpha, []) => None,
+            (BloomIntensity::Graded(lut), [(lookup, _)]) if lut == &lookup.bloom => None,
+            (_, []) => Some(palette_curve::ungraded(settings)),
+            (_, [(lookup, weight)]) => palette_curve::make(settings, &[(&lookup.bloom, *weight)]),
+            (_, [(first, w0), (second, w1)]) => palette_curve::make(settings, &[(&first.bloom, *w0), (&second.bloom, *w1)]),
+            _ => {
+                debug_assert!(lookups.len() <= 2, "only the two color grading slots may reach bloom");
+                None
+            }
+        };
+        stage.kind = curve.map_or_else(|| baseline.clone(), |curve| curve.kind());
     }
 
     /// Every chain's shaders, once each (the frame registers them all).
@@ -524,12 +704,29 @@ impl H4BloomLayer {
                 }
             }
         }
+        if self.palette_intensities.is_some() {
+            for shader in palette_curve::shaders() {
+                if !out.iter().any(|known| known.id() == shader.id()) {
+                    out.push(shader.clone());
+                }
+            }
+        }
         out
     }
 }
 
+/// Rebuild the curve from the LUTs its composite can actually bind. Its
+/// original camera baseline may contain a refused lookup.
+pub(crate) fn set_resolved_palette_curve(frame: &mut FrameDesc, settings: &H4BloomSettings, lookups: &[(&GradingLookup, f32)]) {
+    if let Some(stage) = frame.stages.iter_mut().find(|stage| stage.name == CURVE) {
+        let lookups: Vec<_> = lookups.iter().map(|&(lookup, weight)| (&lookup.bloom, weight)).collect();
+        let curve = palette_curve::make(settings, &lookups).unwrap_or_else(|| palette_curve::ungraded(settings));
+        stage.kind = curve.kind();
+    }
+}
+
 /// Replace `stages`' bloom stages, in order, by `chain`'s (same names and
-/// targets; another camera fx is only other shaders).
+/// targets; another camera fx changes the shaders and constants).
 pub fn swap_bloom(stages: &mut [StageDesc], chain: &H4BloomChain) {
     let mut made = chain.stages.iter();
     for stage in stages.iter_mut().filter(|s| is_bloom_stage(s.name)) {
@@ -542,7 +739,6 @@ pub fn swap_bloom(stages: &mut [StageDesc], chain: &H4BloomChain) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::FrameDesc;
 
     const SETTINGS: H4BloomSettings = H4BloomSettings { highlight: 0.05, inherent: 0.0, self_illum: 5.0, intensity: 3.0, colors: [[1.0; 3]; 3], resolution_scaled: true };
 

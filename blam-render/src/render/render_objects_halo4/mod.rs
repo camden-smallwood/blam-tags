@@ -34,10 +34,11 @@ use std::sync::Arc;
 use blam_sim::render::render_objects_static_lighting_halo4::{Halo4ObjectLight, halo4_pack_sh_constants};
 use blam_sim::scenario::scenario_lightmap_halo4::{DEFAULT_LIGHTING, Halo4Vmf, MINIMUM_DIRECT_UNDER_SHADOW};
 
-use crate::render::views::render_player_view_halo4::ALBEDO;
+use crate::render::views::render_player_view_halo4::{ALBEDO, ALBEDO_AS_DECAL, SHADOWED_TRANSPARENT};
 use crate::render::views::render_player_view_halo4::SHADOW_MASK_TARGET;
 use crate::render::views::render_player_view_halo4::STATIC_LIGHTING;
 use crate::render::views::render_player_view_halo4::TRANSPARENT;
+use crate::render::views::render_player_view_halo4::build_shadow_policy_material;
 use crate::render::views::render_player_view_halo4::shadow_policy_entry;
 use blam_sim::scenario::scenario_lightmap_halo4::Halo4Entry;
 use blam_tags::material::TransparentShadowPolicy;
@@ -45,9 +46,11 @@ use crate::render_methods::render_method_submit_halo4::H4_DYNAMIC_CUBEMAP;
 use crate::render_methods::render_method_submit_halo4::H4LevelGlobals;
 use crate::render_methods::render_method_submit_halo4::H4Material;
 use crate::render_methods::render_method_submit_halo4::h4_skinned_layout;
+use crate::render_methods::render_method_submit_halo4::resolve_h4_shadow_policy_material;
 use crate::cubemaps::cubemap::CubemapSource;
 use crate::cubemaps::cubemap::cubemap_sampler;
-use blam_sim::cubemaps::cubemap::{CubemapChoice, Halo3Cubemaps};
+use blam_sim::cubemaps::cubemap::CubemapChoice;
+use blam_sim::cubemaps::cubemap_reach::{ReachClusterCubemaps, ReachCubemapSample, halo4_object_cubemap_sample};
 use crate::render::views::render_player_view::LevelSource;
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::tag_files::BackendTags;
@@ -73,7 +76,7 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::EntryName;
-use crate::render::render_instance::Instance;
+use crate::render::render_instance::{Instance, PickId};
 use crate::render::render_instance::InstanceLighting;
 use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::MaterialId;
@@ -161,46 +164,168 @@ pub struct H4ObjectLighting {
     pub dynamic_cubemaps: H4DynamicCubemaps,
 }
 
-/// The cube a Halo 4 / H2AMP object's dynamic-cubemap sampler binds
-/// ([`H4_DYNAMIC_CUBEMAP`]; MCC H2A sapien.exe `sub_140C259C0`, the 360
-/// debug build's `MaterialSubmitDynamicCubemap`): image `index` of the
-/// `bsp specific cubemap` (scenario `structure bsps` element +72, its index
-/// read at +84) of the BSP of the object's cluster. The index is the
-/// object's `c_dynamic_cubemap_sample`: the nearest entry of its cluster's
-/// `cluster cubemaps` list, 0 when the list is empty (no H2AMP scenario has
-/// `cubemaps`, and no kit sbsp a cluster list). No cluster, no bitmap, or
-/// an index past the bitmap's images: nothing (the material's own bitmap
-/// stays bound).
+/// `MaterialSubmitDynamicCubemap` (H4 360 `0x83B05378`, H4 MCC
+/// `0x1408CA520`, H2AMP Sapien `0x140C259C0`). Both dynamic-environment
+/// externs bind the selected cube image of the active BSP's `bsp specific
+/// cubemap`. An invalid selection leaves the earlier material binding alone.
+/// The index is an image record in the bitmap, not a texture array slice.
 #[derive(Debug, Clone, Default)]
 pub struct H4DynamicCubemaps {
-    pub cubemaps: Halo3Cubemaps,
-    /// Where the cubes are read from.
-    pub source: Option<LevelSource>,
+    images: HashMap<(u8, u16), Arc<MaterialTexture>>,
 }
 
 impl H4DynamicCubemaps {
-    /// `level`'s BSP cubemaps with their image counts read; warnings for
-    /// those that would not read.
+    /// Check image types and bounds once for the level. `pixel_bytes`
+    /// borrows the data; the cache still uploads it on demand.
     pub fn load(level: &Level, source: &LevelSource, provider: &BackendTags) -> (Self, Vec<String>) {
-        let mut cubemaps = Halo3Cubemaps::new(level);
-        let warnings = cubemaps.read_image_counts(provider);
-        (Self { cubemaps, source: Some(source.clone()) }, warnings)
+        let mut cubes = Self::default();
+        let mut warnings = Vec::new();
+        for bsp in &level.bsps {
+            let Some(r) = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|b| b.cubemap_bitmaps.as_ref()) else { continue };
+            let tag = match provider.read_reference_shared(r) {
+                Ok(tag) => tag,
+                Err(e) => {
+                    warnings.push(format!("{}: {e}", r.path));
+                    continue;
+                }
+            };
+            let bitmap = match blam_tags::bitmap::Bitmap::new(&tag) {
+                Ok(bitmap) => bitmap,
+                Err(e) => {
+                    warnings.push(format!("{}: {e}", r.path));
+                    continue;
+                }
+            };
+            for i in 0..bitmap.len() {
+                let Some(image) = bitmap.image(i).filter(|image| image.is_cube()) else { continue };
+                if image.width() != image.height() || image.width() == 0 {
+                    warnings.push(format!("{} image {i}: invalid cube face {}×{}", r.path, image.width(), image.height()));
+                    continue;
+                }
+                if let Err(error) = image.pixel_bytes() {
+                    warnings.push(format!("{} image {i}: {error}", r.path));
+                    continue;
+                }
+                if let Ok(index) = u16::try_from(i) {
+                    cubes.insert(source, bsp.index, &r.path, index);
+                }
+            }
+        }
+        (cubes, warnings)
     }
 
-    /// The cube `instance` binds, if any (see the type).
-    pub fn texture(&self, instance: Option<&Instance>) -> Option<MaterialTexture> {
-        let instance = instance?;
-        let (bsp, _) = instance.cluster?;
-        let choice = self.cubemaps.resolve(bsp, Some(instance.cubemap.unwrap_or(0)));
-        if choice == CubemapChoice::Default {
-            return None;
-        }
-        let source = self.source.as_ref()?;
-        Some(MaterialTexture {
+    fn insert(&mut self, source: &LevelSource, bsp: u8, path: &str, index: u16) {
+        let choice = CubemapChoice::Bitmap { path: path.to_owned(), image: u32::from(index) };
+        self.images.insert((bsp, index), Arc::new(MaterialTexture {
             key: crate::cubemaps::cubemap::cubemap_texture_key(&source.tags_root, &choice),
             sampler: cubemap_sampler(),
             source: Arc::new(CubemapSource { tags_root: source.tags_root.clone(), game: source.game, definitions_root: source.definitions_root.clone(), choice }),
-        })
+        }));
+    }
+
+    /// A structure draw supplies its own signed index; NONE stays absent.
+    pub(crate) fn structure(&self, bsp: u8, index: Option<u16>) -> Option<Arc<MaterialTexture>> {
+        self.images.get(&(bsp, index?)).cloned()
+    }
+
+    /// Objects use the cluster's nearest sample. Only this lookup supplies
+    /// image 0 for an empty list (H4 MCC `0x1408A9620`).
+    pub fn texture(&self, instance: Option<&Instance>) -> Option<MaterialTexture> {
+        let instance = instance?;
+        let (bsp, _) = instance.cluster?;
+        self.images.get(&(bsp, instance.cubemap.unwrap_or(0))).map(|t| (**t).clone())
+    }
+}
+
+/// The cluster lists captured at BSP connect and each object's original
+/// choice. Structure instances keep their own signed indices. Object draws
+/// use the bounding-sphere centre (H4 0x1408A7D10, H2AMP 0x1408A4C00).
+#[derive(Default)]
+pub(crate) struct H4ObjectReflections {
+    lists: HashMap<u8, Arc<ReachClusterCubemaps>>,
+    initial: HashMap<PickId, ObjectReflection>,
+}
+
+#[derive(Clone, Copy)]
+struct ObjectReflection {
+    centre: [f32; 3],
+    location: Option<(u8, u16)>,
+    choice: Option<ReachCubemapSample>,
+}
+
+impl H4ObjectReflections {
+    pub(crate) fn place(assembly: &blam_sim::scenario::scenario_level_assembly_halo4::Halo4LevelAssembly, objects: &mut Halo3LevelObjects) -> Self {
+        use blam_sim::cubemaps::cubemap::ObjectCubemap;
+        let mut out = Self::default();
+        for bsp in &assembly.bsps {
+            out.lists.insert(bsp.index, Arc::clone(&bsp.cubemaps));
+        }
+        for (index, object) in objects.list.objects.iter_mut().enumerate() {
+            let state = out.search(object.sphere.center, object.cluster, None);
+            if let (Some((bsp, cluster)), Some(sample)) = (object.cluster, state.choice) {
+                let entry = &out.lists[&bsp].clusters[usize::from(cluster)][usize::from(sample.cluster_cubemap)];
+                object.cubemap = Some(ObjectCubemap {
+                    bsp, cluster, bitmap_index: sample.bitmap_index, scenario_cubemap: entry.scenario_cubemap_index,
+                });
+            }
+            if object.model.is_some() {
+                out.initial.insert(PickId::object(index as u32), state);
+            }
+        }
+        out
+    }
+
+    fn search(&self, centre: [f32; 3], location: Option<(u8, u16)>, old: Option<ObjectReflection>) -> ObjectReflection {
+        // No leaf leaves the previous sample untouched. A valid location
+        // with an empty list takes that BSP's image zero instead.
+        if location.is_none() && let Some(previous) = old {
+            return ObjectReflection { centre, ..previous };
+        }
+        let choice = location.and_then(|(bsp, cluster)| {
+            let previous = old.filter(|s| s.location == location).and_then(|s| s.choice);
+            let point = blam_sim::structures::cluster_partitions::engine_point(centre);
+            halo4_object_cubemap_sample(self.lists.get(&bsp)?, point, cluster, previous)
+        });
+        ObjectReflection { centre, location, choice }
+    }
+}
+
+/// A preview's edited object samples. Kept with the scene they describe,
+/// so a drag can be cancelled without mutating the loaded or committed state.
+#[derive(Clone, Default)]
+pub struct H4ReflectionEdits {
+    level: Option<u64>,
+    samples: HashMap<PickId, ObjectReflection>,
+}
+
+impl H4ReflectionEdits {
+    /// Recompute once per moved object, sharing its selection across its
+    /// meshes. Every document patch is relative to the original scene; a
+    /// still-displaced object that did not move again keeps its last choice.
+    pub fn for_scene(loaded: &crate::main::main_game::LoadedLevel, scene: &mut Scene, touched: &[u32], previous: Option<&Self>) -> Self {
+        use crate::render::render_instance::DrawableTags;
+        let Some(part) = &loaded.scene.halo4 else { return Self::default() };
+        let previous = previous.filter(|p| p.level == Some(loaded.id));
+        let samples = &part.object_reflections;
+        let mut out = Self { level: Some(loaded.id), samples: HashMap::new() };
+        let centres: HashMap<_, _> = scene.objects.iter().map(|o| (o.pick, o.sphere.center)).collect();
+        for &index in touched {
+            let Some(instance) = scene.instances.get_mut(index as usize) else { continue };
+            if !instance.tags.intersects(DrawableTags::OBJECT) { continue; }
+            let Some(&centre) = centres.get(&instance.pick) else { continue };
+            let Some(&original) = samples.initial.get(&instance.pick) else { continue };
+            let state = out.samples.entry(instance.pick).or_insert_with(|| {
+                let old = previous.and_then(|p| p.samples.get(&instance.pick)).copied().unwrap_or(original);
+                if old.centre == centre {
+                    return old;
+                }
+                let location = blam_sim::cubemaps::cubemap::cluster_at(&loaded.level, centre);
+                samples.search(centre, location, Some(old))
+            });
+            instance.cluster = state.location;
+            instance.cubemap = state.choice.map(|s| s.bitmap_index);
+        }
+        out
     }
 }
 
@@ -271,7 +396,7 @@ impl H4LevelGlobals for H4ObjectLighting {
 }
 
 /// One built material: its scene id, whether its parts blend, the material.
-type Built = (MaterialId, bool, Arc<H4Material>);
+type Built = (MaterialId, PartKind, Arc<H4Material>);
 
 /// The level entries an object material draws: `albedo` then
 /// `static_probe` (opaque; `select_mesh_entry_point_for_pass` with the
@@ -310,7 +435,7 @@ pub fn object_level_entries(blend: AlphaBlendMode, among_transparents: bool, pol
             wanted.push((STATIC_LIGHTING, "single_pass_single_probe"));
         }
         wanted
-    } else if let Some((entry, technique, _)) = shadow_policy_entry(policy, Halo4Entry::StaticProbe, has) {
+    } else if let Some((entry, technique, _)) = shadow_policy_entry(policy, Halo4Entry::StaticProbe) {
         vec![(entry, technique)]
     } else if has("single_pass_single_probe") {
         vec![(TRANSPARENT, "single_pass_single_probe")]
@@ -477,11 +602,18 @@ impl<'a> H4ObjectMeshes<'a> {
         for (material, resolved) in subset.iter().zip(&textures) {
             let takes = resolved.gen3.as_ref().is_some_and(|gen3| blam_sim::render::render_shield_reach::draws_shield(resolved.shield_only, resolved.never_shield, gen3.decal));
             self.takes_shield.insert(material.shader_path.clone(), takes);
-            let read = resolved.gen3.clone().ok_or_else(|| resolved.error.clone().unwrap_or_else(|| "no Halo 4 material".to_owned())).and_then(|gen3| {
-                let tag = self.resolve_reader.load(&material.shader_path, "material", *b"mat ").map_err(|error| error.to_string())?;
-                Ok((gen3, blam_tags::material::Material::from_tag(&tag)))
-            });
             let path = &material.shader_path;
+            let has_preview_pass = resolved.gen3.is_some();
+            let unavailable = || resolved.error.clone().unwrap_or_else(|| "no Halo 4 material".to_owned());
+            let read = self.resolve_reader.load(path, "material", *b"mat ")
+                .map_err(|error| if has_preview_pass { error.to_string() } else { unavailable() })
+                .and_then(|tag| {
+                    let read = blam_tags::material::Material::from_tag(&tag);
+                    let gen3 = resolved.gen3.clone().or_else(|| {
+                        resolve_h4_shadow_policy_material(&self.resolve_reader, &tag, &read, &mut self.resolve_caches, true).gen3
+                    }).ok_or_else(unavailable)?;
+                    Ok((gen3, read))
+                });
             let dof = dof_paths.contains(&path.as_str());
             let (gen3, read) = match read {
                 Ok(read) => read,
@@ -503,7 +635,11 @@ impl<'a> H4ObjectMeshes<'a> {
                 // The policy is read only on the way to the transparency
                 // list: an opaque material's parts never reach it.
                 let among_transparents = gen3.blend != AlphaBlendMode::Opaque || gen3.h4().is_some_and(|submit| submit.draws_opaque_among_transparents());
-                let twin = if policy != TransparentShadowPolicy::None && among_transparents {
+                let twin = if !has_preview_pass {
+                    // A DoF part does not enter the policy queue; its ordinary
+                    // material resolve failed, so it still has nothing to draw.
+                    None
+                } else if policy != TransparentShadowPolicy::None && among_transparents {
                     self.build_material(scene, path, &gen3, &read.shader, TransparentShadowPolicy::None)
                 } else {
                     self.materials.get(path).cloned().flatten()
@@ -518,18 +654,30 @@ impl<'a> H4ObjectMeshes<'a> {
         let shaders = &mut *self.shaders;
         let among_transparents = gen3.h4().is_some_and(|submit| submit.draws_opaque_among_transparents());
         let mut wanted = object_level_entries(gen3.blend, among_transparents, policy, &mut |technique| shaders.has_technique(shader, technique));
+        let kind = match wanted.first().map(|&(entry, _)| entry) {
+            Some(ALBEDO_AS_DECAL) => PartKind::TransparentAsDecal,
+            Some(SHADOWED_TRANSPARENT) => PartKind::ShadowedTransparent,
+            Some(TRANSPARENT) => PartKind::Transparent,
+            _ => PartKind::Opaque,
+        };
         if self.spotlight && gen3.blend == AlphaBlendMode::Opaque && !among_transparents && shaders.has_technique(shader, "midnight_spotlight") {
             wanted.push((crate::render_methods::render_method_submit_halo4::SPOTLIGHT, "midnight_spotlight"));
         }
-        // The shader's own alpha-tested shadow pass, where it has one.
-        let made = H4Material::with_entries(shaders, shader, gen3.clone(), &wanted, &[H4Vertex::Skinned], DepthConvention::Direct, false)
-            .map(|made| made.with_shadow_generate(shaders, shader, DepthConvention::Direct));
+        let made = match wanted.as_slice() {
+            [entry @ (ALBEDO_AS_DECAL | SHADOWED_TRANSPARENT, technique)] => {
+                build_shadow_policy_material(shaders, shader, gen3.clone(), *entry, H4Vertex::Skinned, |why| {
+                    self.notes.push(format!("{path} {technique}: {why}"));
+                })
+            }
+            // The shader's own alpha-tested shadow pass, where it has one.
+            _ => H4Material::with_entries(shaders, shader, gen3.clone(), &wanted, &[H4Vertex::Skinned], DepthConvention::Direct, false)
+                .map(|made| made.with_shadow_generate(shaders, shader, DepthConvention::Direct)),
+        };
         match made {
             Ok(made) => {
                 let made = Arc::new(made);
-                let blended = made.draws_among_transparents();
                 scene.materials.push(MaterialEntry { passes: made.clone() });
-                Some((MaterialId(scene.materials.len() as u32 - 1), blended, made))
+                Some((MaterialId(scene.materials.len() as u32 - 1), kind, made))
             }
             Err(why) => {
                 self.notes.push(format!("{path}: {why}"));
@@ -623,7 +771,7 @@ impl<'a> H4ObjectMeshes<'a> {
         for (batch, dof) in batches {
             let Some(material) = preview.materials.get(usize::from(batch.material_index)) else { continue };
             let built = if dof { &self.dof_sorted } else { &self.materials };
-            let Some(Some((id, blended, made))) = built.get(&material.shader_path) else { continue };
+            let Some(Some((id, kind, made))) = built.get(&material.shader_path) else { continue };
             if let Some(read) = made.node_slots() {
                 slots = slots.min(read);
             }
@@ -631,7 +779,7 @@ impl<'a> H4ObjectMeshes<'a> {
                 index_start: batch.index_start,
                 index_count: batch.index_count,
                 material: *id,
-                kind: if *blended { PartKind::Transparent } else { PartKind::Opaque },
+                kind: *kind,
                 sort: batch.sort_position.map(|place| SortPoint { position: place.point, farther: 0.0, plane: None }),
             });
         }
@@ -753,22 +901,23 @@ mod tests {
     /// a cubemap, and an index past the bitmap's images bind nothing.
     #[test]
     fn objects_bind_their_bsps_cubemap() {
-        use blam_sim::cubemaps::cubemap::BspCubemaps;
-        use blam_tags_definitions::runtime::TagReference;
         let source = LevelSource { host: crate::host::test_host(), tags_root: "/h2a/tags".into(), game: blam_tags::game::GameId::Halo2Amp, definitions_root: "/defs".into(), kit_root: None };
-        let cube = TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "levels\\sway\\ca_relic\\textures\\ca_relic_cubemap".into() };
-        let cubemaps = H4DynamicCubemaps {
-            cubemaps: Halo3Cubemaps { bsps: vec![BspCubemaps { bsp: 0, bitmap: Some(cube.clone()), images: Some(1) }, BspCubemaps { bsp: 1, bitmap: None, images: None }] },
-            source: Some(source.clone()),
-        };
+        let path = "levels\\sway\\ca_relic\\textures\\ca_relic_cubemap";
+        let mut cubemaps = H4DynamicCubemaps::default();
+        cubemaps.insert(&source, 0, path, 0);
         let at = |cluster: Option<(u8, u16)>, cubemap: Option<u16>| Instance { cluster, cubemap, ..instance(InstanceLighting::Probe(0)) };
         let bound = cubemaps.texture(Some(&at(Some((0, 1)), None))).expect("the BSP's cube");
-        assert_eq!(bound.key, crate::cubemaps::cubemap::cubemap_texture_key(&source.tags_root, &CubemapChoice::Bitmap { path: cube.path, image: 0 }));
+        assert_eq!(bound.key, crate::cubemaps::cubemap::cubemap_texture_key(&source.tags_root, &CubemapChoice::Bitmap { path: path.into(), image: 0 }));
         assert_eq!(bound.sampler, cubemap_sampler());
         assert!(cubemaps.texture(Some(&at(None, None))).is_none(), "control: no cluster");
         assert!(cubemaps.texture(Some(&at(Some((1, 0)), None))).is_none(), "control: a BSP without a cubemap");
         assert!(cubemaps.texture(Some(&at(Some((0, 1)), Some(1)))).is_none(), "control: past the bitmap's one image");
         assert!(cubemaps.texture(None).is_none());
+        assert!(cubemaps.structure(0, None).is_none(), "an empty cluster list is NONE");
+        assert_eq!(cubemaps.structure(0, Some(0)).unwrap().key, bound.key);
+        cubemaps.insert(&source, 2, "levels\\second", 1);
+        assert!(cubemaps.structure(2, Some(0)).is_none(), "never borrow another BSP's image");
+        assert_eq!(cubemaps.structure(2, Some(1)).unwrap().key.image, 1);
         let lighting = H4ObjectLighting { lights: Vec::new(), sharpen_falloff: None, change_colors: Vec::new(), dynamic_cubemaps: cubemaps };
         assert_eq!(lighting.texture(H4_DYNAMIC_CUBEMAP, Some(&at(Some((0, 1)), None))).map(|t| t.key), Some(bound.key));
     }
@@ -804,11 +953,10 @@ mod tests {
     /// transparents (pass 20 → entry 33), neither among the sorted ones. Its
     /// opaque-no-fog parts reach the same list, so they read it too. The
     /// controls: `none` keeps the sorted single pass; an opaque material
-    /// never reaches the list; a shader without the technique keeps the
-    /// sorted single pass.
+    /// never reaches the list; a shader without the technique still queues
+    /// the policy entry instead of requesting a sorted single pass.
     #[test]
     fn object_transparents_follow_their_shadow_policy() {
-        use crate::render_methods::render_method_submit_halo4::{ALBEDO_AS_DECAL, SHADOWED_TRANSPARENT};
         let decal = TransparentShadowPolicy::RenderAsDecal;
         let material = TransparentShadowPolicy::RenderWithMaterial;
         assert_eq!(object_level_entries(AlphaBlendMode::AlphaBlend, false, decal, &mut |_| true), vec![(ALBEDO_AS_DECAL, "single_pass_as_decal")]);
@@ -818,7 +966,7 @@ mod tests {
         assert_eq!(object_level_entries(AlphaBlendMode::Opaque, false, material, &mut |_| true), vec![(ALBEDO, "albedo"), (STATIC_LIGHTING, "static_probe")]);
         assert_eq!(
             object_level_entries(AlphaBlendMode::AlphaBlend, false, material, &mut |t| t != "single_pass_shadowed_no_fog_single_probe"),
-            vec![(TRANSPARENT, "single_pass_single_probe")]
+            vec![(SHADOWED_TRANSPARENT, "single_pass_shadowed_no_fog_single_probe")]
         );
     }
 }

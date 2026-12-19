@@ -11,7 +11,7 @@
 //! - `a8r8g8b8` as BGRA8; `abgrfp16`, `abgrfp32`, `a16b16g16r16`,
 //!   `signedr16g16b16a16`, `r16g16` and `16f_red` as their DXGI twins.
 //!
-//! Everything else is decoded to RGBA8 by `blam_tags`' decoder first: the
+//! Everything else goes through `blam_tags`' decoder first: the
 //! Halo-only block formats whose channels the decoder routes (`dxt5a_mono`
 //! replicates, `ctx1` and `dxt5nm` rebuild Z, …), since wgpu has no view
 //! swizzle to say that on the GPU; packed formats with no twin (`x8r8g8b8`,
@@ -187,26 +187,27 @@ pub fn upload_texture(gpu: &Gpu, up: &TextureUpload<'_>) -> Result<GpuTexture, U
             // The signed BC5 decodes biased by 128 (`decode_bc5`): back to
             // two's complement under an SNORM view, so a device without BC
             // reads the values BC5_SNORM would (H4-WARTHOG).
-            let signed = up.format == BitmapFormat::DxnSnorm;
-            let format = if signed {
-                wgpu::TextureFormat::Rgba8Snorm
-            } else if up.srgb {
-                wgpu::TextureFormat::Rgba8UnormSrgb
-            } else {
-                wgpu::TextureFormat::Rgba8Unorm
+            // An unsigned BC5 view also has fixed blue and alpha (0, 1).
+            // Keep just RG: the decoder reconstructs Z for viewing normals.
+            let format = match up.format {
+                BitmapFormat::DxnSnorm => wgpu::TextureFormat::Rgba8Snorm,
+                BitmapFormat::Dxn => wgpu::TextureFormat::Rg8Unorm,
+                _ if up.srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+                _ => wgpu::TextureFormat::Rgba8Unorm,
             };
             let shape = Shape::new(up.kind, up.width, up.height, up.mips, up.order);
             upload_subresources(gpu, format, &shape, |level, width, height, slices, offset| {
                 let one = up.format.level_bytes(width, height) as usize;
-                let mut out = Vec::with_capacity(width as usize * height as usize * 4 * slices as usize);
+                let bytes_per_pixel = if format == wgpu::TextureFormat::Rg8Unorm { 2 } else { 4 };
+                let mut out = Vec::with_capacity(width as usize * height as usize * bytes_per_pixel * slices as usize);
                 for slice_index in 0..slices as usize {
                     let input = slice(up.bytes, offset + slice_index * one, one, level)?;
                     let rgba = blam_tags::bitmap::decode::decode_to_rgba8(up.format, width, height, input, P8Palette::Halo2)
                         .map_err(|error| UploadError::Unsupported(format!("{:?}: {error}", up.format)))?;
-                    if signed {
-                        out.extend(rgba.iter().map(|byte| byte.wrapping_sub(128)));
-                    } else {
-                        out.extend_from_slice(&rgba);
+                    match format {
+                        wgpu::TextureFormat::Rgba8Snorm => out.extend(rgba.iter().map(|byte| byte.wrapping_sub(128))),
+                        wgpu::TextureFormat::Rg8Unorm => out.extend(rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1]])),
+                        _ => out.extend_from_slice(&rgba),
                     }
                 }
                 Ok(out)

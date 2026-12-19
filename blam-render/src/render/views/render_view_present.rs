@@ -151,7 +151,7 @@ impl PresentGate {
         if self.report.shown {
             return self.report;
         }
-        let whole = stats.draws_waiting == 0 && warm_whole;
+        let whole = !stats.picture_held && stats.draws_waiting == 0 && warm_whole;
         let sum = |f: fn(&FrameStats) -> u32| f(stats) + warm.map_or(0, f);
         self.report = GateReport {
             shown: whole,
@@ -226,9 +226,12 @@ pub fn gated_level_frame(
         gate.warm_asked = true;
     }
     let stats = run_frame(gpu, frame, scene, visible, caches, view, encoder, targets);
-    let warm_whole = warm.is_none() || warm_stats.as_ref().is_some_and(|w| w.draws_waiting == 0);
-    gate.note(level, &stats, warm_stats.as_ref(), warm_whole, caches.pipelines.pending(), caches.textures.pending());
-    gate.note_shaders(caches.pipelines.len(), caches.pipelines.pending());
+    let warm_whole = warm.is_none() || warm_stats.as_ref().is_some_and(|w| !w.picture_held && w.draws_waiting == 0);
+    // `note` freezes the count on the first complete draw. Include the
+    // shaders that landed on that draw, even while the meter is settling.
+    let pending = caches.pipelines.pending();
+    gate.note_shaders(caches.pipelines.len(), pending);
+    gate.note(level, &stats, warm_stats.as_ref(), warm_whole, pending, caches.textures.pending());
     stats
 }
 
@@ -479,7 +482,7 @@ mod pop_in_tests {
                 run_frame(gpu, &frame, &timed, &visible, &mut caches, &view, &mut encoder, &targets)
             };
             if halo3.is_some()
-                && let Some(texture) = exposure_texture(gpu, &mut caches, &frame, size)
+                && let Some(texture) = exposure_texture(gpu, &mut caches, &frame, &targets)
             {
                 exposure.copy(gpu, &mut encoder, &texture);
             }
@@ -544,8 +547,8 @@ mod pop_in_tests {
         advance_level(&loaded.scene, &camera, SIZE, LevelMoment::still(0.0));
         let timed = scene_at(&loaded.scene.scene, 0.0);
         let frame = layered_frame(&loaded.scene, DebugColour::Game, LevelLayers::ALL_ON);
-        let targets = SceneTargets::new(gpu, SIZE);
-        let warm_targets = SceneTargets::new(gpu, WARM_SIZE);
+        let targets = SceneTargets::for_frame(gpu, SIZE, &frame);
+        let warm_targets = SceneTargets::for_frame(gpu, WARM_SIZE, &frame);
 
         // The control ordering's first frame: what it asks for.
         let old_asked = {
@@ -602,6 +605,8 @@ mod pop_in_tests {
         assert!(built_stats.draws > 0, "the view draws");
         assert_eq!(stale, 0, "the first shown frame is the built frame");
         assert_eq!(first_asked, asked, "the first frame asked for every pipeline the view uses");
+        assert_eq!(report.shaders.total as usize, asked);
+        assert_eq!(report.shaders.done, report.shaders.total.saturating_sub(report.pipelines_pending), "the last progress report includes the final builds");
         // Controls: a frame drawn before anything was built (fresh caches,
         // every pipeline and texture pending) differs from the built one, so
         // the comparison sees a picture that is not whole. The gate's own
@@ -643,6 +648,11 @@ mod pop_in_tests {
     #[test]
     fn the_first_shown_frame_is_the_built_frame_halo4() {
         gate_level(GameId::Halo4, "BLAM_TEST_H4EK", "levels\\multi\\z11_valhalla\\z11_valhalla", "levels/multi/z11_valhalla/z11_valhalla.scenario");
+    }
+
+    #[test]
+    fn the_first_shown_frame_is_the_built_frame_h2amp() {
+        gate_level(GameId::Halo2Amp, "BLAM_TEST_H2AEK", r"levels\sway\ca_zanzibar\ca_zanzibar", "levels/sway/ca_zanzibar/ca_zanzibar.scenario");
     }
 }
 

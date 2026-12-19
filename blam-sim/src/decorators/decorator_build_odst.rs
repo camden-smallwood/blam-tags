@@ -52,7 +52,9 @@ use blam_tags::math::color_math::linear_to_srgb_odst;
 use blam_tags::geometry::read_compression_bounds_at_path;
 use blam_tags::math::{RealPoint3d, RealQuaternion};
 
-use crate::decorators::decorator_bake::{BspDecorators, DecoratorGlobalTransform, DecoratorGroup, DecoratorGroups, GROUND_RAYS, HANGING_RAYS, InstancePlacement, LightSamplingPattern};
+use crate::decorators::decorator_bake::{
+    BspDecorators, DecoratorGlobalTransform, DecoratorGroup, DecoratorGroups, GROUND_RAYS, HANGING_RAYS, InstancePlacement, LightSamplingPattern, read_decorator_layers,
+};
 use blam_tags::math::color_math::srgb_to_linear;
 use crate::geometry::geometry_sampling::{LevelSampling, SampleOutcome, ravi_order_3, read_tag, sample};
 use blam_tags::math::real_math::dot;
@@ -133,62 +135,24 @@ pub struct OdstDecoratorInputs {
     pub warnings: Vec<String>,
 }
 
-fn same_ref(a: &Option<TagReference>, b: &Option<TagReference>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.group == b.group && a.path.eq_ignore_ascii_case(&b.path),
-        _ => false,
-    }
-}
-
 fn byte(e: &TagStruct<'_>, name: &str) -> u8 {
     e.read_int_any(name).unwrap_or(0) as u8
 }
 
-/// `decorators[0]` of one layer into `inputs`: its sets merged with the ones
-/// read so far by tag, placements appended (the merge `scenario_load_resources`
-/// `0x1404EEB70` does for the primary and per-BSP decorator resources:
-/// 2-odst §2.1, h100's set 0 is the sum of its layers). The transform is the
-/// first layer's.
-fn read_layer(root: &TagStruct<'_>, inputs: &mut OdstDecoratorInputs, first: bool) {
-    let Some(d) = root.field("decorators").and_then(|f| f.as_block()).and_then(|b| b.element(0)) else { return };
-    if first {
-        let v = |n: &str| {
-            let x = d.read_vec3(n);
-            [x.i, x.j, x.k]
-        };
-        inputs.transform = DecoratorGlobalTransform { offset: v("global offset"), axes: [v("global x"), v("global y"), v("global z")] };
-    }
-    let Some(sets) = d.field("sets").and_then(|f| f.as_block()) else { return };
-    for s in sets.iter() {
-        let set = tag_ref_field(&s, "decorator set");
-        let placements: Vec<OdstDecoratorPlacement> = s
-            .field("placements")
-            .and_then(|f| f.as_block())
-            .map(|b| {
-                b.iter()
-                    .map(|e| {
-                        let tint = e.read_point3d("tint color");
-                        OdstDecoratorPlacement {
-                            position: e.read_point3d("position"),
-                            type_index: byte(&e, "type index"),
-                            motion_scale: byte(&e, "motion scale"),
-                            ground_tint: byte(&e, "ground tint"),
-                            flags: byte(&e, "flags"),
-                            rotation: e.read_quat("rotation"),
-                            scale: e.read_real("scale").unwrap_or(0.0),
-                            tint: [tint.x, tint.y, tint.z],
-                            original_point: e.read_point3d("original point"),
-                            original_scale: e.read_point3d("original normal").x,
-                            runtime_bsp: e.read_int_any("runtime bsp index").unwrap_or(-1) as i8,
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        match inputs.sets.iter_mut().find(|x| same_ref(&x.set, &set)) {
-            Some(x) => x.placements.extend(placements),
-            None => inputs.sets.push(OdstDecoratorSetInput { set, placements, definition: None }),
-        }
+fn read_placement(e: TagStruct<'_>) -> OdstDecoratorPlacement {
+    let tint = e.read_point3d("tint color");
+    OdstDecoratorPlacement {
+        position: e.read_point3d("position"),
+        type_index: byte(&e, "type index"),
+        motion_scale: byte(&e, "motion scale"),
+        ground_tint: byte(&e, "ground tint"),
+        flags: byte(&e, "flags"),
+        rotation: e.read_quat("rotation"),
+        scale: e.read_real("scale").unwrap_or(0.0),
+        tint: [tint.x, tint.y, tint.z],
+        original_point: e.read_point3d("original point"),
+        original_scale: e.read_point3d("original normal").x,
+        runtime_bsp: e.read_int_any("runtime bsp index").unwrap_or(-1) as i8,
     }
 }
 
@@ -241,47 +205,27 @@ fn set_definition(p: &BackendTags, set: &TagReference, warnings: &mut Vec<String
     Some(def)
 }
 
-/// The scenario's `decorators[0]`, from its `scenario_decorators_resource`
-/// tags in merge order where it merged any (the resource wins), else its
-/// own; each set's definition; each BSP's `cloned bsp flags`.
+/// The merged `decorators[0]` in the same set order the renderer uses.
 pub fn odst_decorator_inputs_load(p: &BackendTags, level: &Level) -> OdstDecoratorInputs {
     let m = &level.scenario;
     let mut inputs = OdstDecoratorInputs::default();
-    let scenario = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: m.path.clone() }, &mut inputs.warnings);
-    if let Some(s) = &scenario {
-        inputs.cloned_bsp_flags = s
-            .root()
-            .field("structure bsps")
-            .and_then(|f| f.as_block())
-            .map(|b| b.iter().map(|e| e.read_int_any("cloned bsp flags").unwrap_or(0) as u32).collect())
-            .unwrap_or_default();
-    }
-    let resources: Vec<TagReference> = m
-        .merges
-        .sources
-        .iter()
-        .filter(|s| s.group == "scenario_decorators_resource")
-        .map(|s| TagReference { group: Some(u32::from_be_bytes(*b"dc*s")), path: s.path.clone() })
-        .collect();
-    if resources.is_empty() {
-        if let Some(s) = &scenario {
-            read_layer(&s.root(), &mut inputs, true);
-        }
-    } else {
-        drop(scenario);
-        let mut first = true;
-        for r in &resources {
-            if let Some(t) = read_tag(p, r, &mut inputs.warnings) {
-                read_layer(&t.root(), &mut inputs, first);
-                first = false;
-            }
-        }
-    }
-    let mut warnings = std::mem::take(&mut inputs.warnings);
+    inputs.sets = m.decorators.iter().map(|s| OdstDecoratorSetInput {
+        set: s.set.clone(), placements: Vec::with_capacity(s.placements), definition: None,
+    }).collect();
+    inputs.cloned_bsp_flags = read_decorator_layers(
+        p, m, &mut inputs.warnings,
+        |d| {
+            let v = |n: &str| {
+                let x = d.read_vec3(n);
+                [x.i, x.j, x.k]
+            };
+            inputs.transform = DecoratorGlobalTransform { offset: v("global offset"), axes: [v("global x"), v("global y"), v("global z")] };
+        },
+        |index, rows| inputs.sets[index].placements.extend(rows.iter().map(read_placement)),
+    );
     for set in &mut inputs.sets {
-        set.definition = set.set.as_ref().and_then(|r| set_definition(p, r, &mut warnings));
+        set.definition = set.set.as_ref().and_then(|r| set_definition(p, r, &mut inputs.warnings));
     }
-    inputs.warnings = warnings;
     inputs
 }
 

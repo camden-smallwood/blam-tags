@@ -113,8 +113,10 @@ fn layer_function(layer: &TagStruct<'_>) -> Option<Vec<u8>> {
 
 /// Read an `atmosphere_fog` root by field name.
 pub fn halo4_atmosphere_fog_read(root: TagStruct<'_>) -> Halo4AtmosphereFog {
-    let names: Vec<String> = root.read_flag_names("Flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
-    let has = |n: &str| names.iter().any(|f| f.starts_with(n));
+    let flags = root.field("Flags");
+    let has = |name: &str| {
+        flags.as_ref().is_some_and(|field| field.flag_names().any(|(_, stored)| blam_tags::option_display_name(stored).eq_ignore_ascii_case(name)))
+    };
     let sub = |n: &str| root.field(n).and_then(|f| f.as_struct());
     let real = |s: &TagStruct<'_>, n: &str| s.read_real(n).unwrap_or(0.0);
     let fog_light = sub("fog light").map_or(Halo4FogLight::default(), |l| Halo4FogLight {
@@ -131,15 +133,15 @@ pub fn halo4_atmosphere_fog_read(root: TagStruct<'_>) -> Halo4AtmosphereFog {
     let shaft = sub("light shaft");
     Halo4AtmosphereFog {
         flags: Halo4AtmosphereFlags {
-            sky: has("sky fog enabled"),
-            ground: has("ground fog enabled"),
-            ceiling: has("ceiling fog enabled"),
-            fog_light: has("fog light enabled"),
-            patchy: has("patchy fog enabled"),
-            sky_height_camera_relative: has("sky fog height camera relative"),
-            ground_height_camera_relative: has("ground fog height camera relative"),
-            fog_light_from_floating_shadow: has("use floating shadow for fog light"),
-            fog_light_only_for_shafts: has("only use fog light for light shafts"),
+            sky: has("Sky Fog Enabled"),
+            ground: has("Ground Fog Enabled"),
+            ceiling: has("Ceiling Fog Enabled"),
+            fog_light: has("Fog Light Enabled"),
+            patchy: has("Patchy Fog Enabled"),
+            sky_height_camera_relative: has("Sky Fog Height Camera Relative"),
+            ground_height_camera_relative: has("Ground Fog Height Camera Relative"),
+            fog_light_from_floating_shadow: has("Use Floating Shadow for Fog Light"),
+            fog_light_only_for_shafts: has("Only use fog light for light shafts"),
         },
         distance_bias: real(&root, "distance bias"),
         sky: read_solo(sub("sky fog")),
@@ -260,12 +262,14 @@ pub struct Halo4FogBlend {
     pub ceiling_on: bool,
     pub functions: bool,
     pub distance_bias: f32,
+    /// The fog light when enabled for screen fog. Shafts sample the fog extras separately.
     pub fog_light: Option<Halo4FogLightBlend>,
 }
 
 /// The blended fog light (M `0x140886F70`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Halo4FogLightBlend {
+    /// Direction whose length still encodes the angular radius.
     pub direction: [f32; 3],
     pub colour: [f32; 3],
     pub angular_falloff_steepness: f32,
@@ -320,7 +324,8 @@ pub fn halo4_atmosphere_blend(settings: &[(&Halo4AtmosphereFog, f32)], camera_z:
     }
     out.distance_bias = settings.iter().map(|(d, w)| d.distance_bias * w).sum::<f32>() / total_w;
     let mut light = Halo4FogLightBlend::default();
-    let mut any = false;
+    let mut lit_weight = 0.0;
+    let mut screen_light_enabled = false;
     // MCC H2AMP Sapien `sub_140C07A80` (`halo2a_tag_test` `sub_140884A30`,
     // called from `AccumFog`; the research reads Halo 4's M 0x140886F70 as
     // identical): `AccumFog` weighs the fog light by `w` only when `tint
@@ -328,12 +333,17 @@ pub fn halo4_atmosphere_blend(settings: &[(&Halo4AtmosphereFog, f32)], camera_z:
     // postprocess has already multiplied by the intensity
     // ([`halo4_atmosphere_fog_postprocess`]). From the floating shadow it is
     // `intensity × the BSP's sun colour`, with no tint.
-    for (d, w) in settings {
+    for (d, w) in settings.iter().copied().filter(|(_, w)| *w > 0.0) {
+        // The screen gate (+96) is accumulated separately from lit weight
+        // (+80) in 0x14090C3E0. A non-shaft-only setting need not be lit to
+        // open the gate, and shaft-only settings still contribute light.
+        screen_light_enabled |= !d.flags.fog_light_only_for_shafts;
         let l = &d.fog_light;
-        if !d.flags.fog_light || l.intensity <= 0.0 {
+        let lit = d.flags.fog_light && l.intensity > 0.0;
+        if !lit {
             continue;
         }
-        any = true;
+        lit_weight += w;
         let r = (l.angular_radius / 180.0).clamp(0.0, 1.0);
         let length = 1.0 - 0.9 * (std::f32::consts::PI * r).cos();
         let (u, colour) = match (d.flags.fog_light_from_floating_shadow, sun) {
@@ -347,11 +357,21 @@ pub fn halo4_atmosphere_blend(settings: &[(&Halo4AtmosphereFog, f32)], camera_z:
             light.direction[k] += w * length * u[k];
             light.colour[k] += w * colour[k];
         }
-        light.angular_falloff_steepness += w * l.angular_falloff_steepness / total_w;
-        light.distance_falloff_steepness += w * l.distance_falloff_steepness / total_w;
-        light.nearby_cutoff_percentage += w * l.nearby_cutoff_percentage / total_w;
+        light.angular_falloff_steepness += w * l.angular_falloff_steepness;
+        light.distance_falloff_steepness += w * l.distance_falloff_steepness;
+        light.nearby_cutoff_percentage += w * l.nearby_cutoff_percentage;
     }
-    out.fog_light = any.then_some(light);
+    if screen_light_enabled && lit_weight > 0.0 {
+        // 0x14090D0D0 → 0x140884F10: these fields divide by lit weight;
+        // only the separate floating-shadow intensity used by shafts divides by total weight.
+        let inv_lit = 1.0 / lit_weight.max(0.0001);
+        light.direction = light.direction.map(|component| component * inv_lit);
+        light.colour = light.colour.map(|component| component * inv_lit);
+        light.angular_falloff_steepness *= inv_lit;
+        light.distance_falloff_steepness *= inv_lit;
+        light.nearby_cutoff_percentage *= inv_lit;
+        out.fog_light = Some(light);
+    }
     out
 }
 
@@ -387,7 +407,8 @@ pub fn halo4_screen_fog_constants(b: &Halo4FogBlend, camera_z: f32) -> Halo4Scre
     let (mut max_dist, mut z_ceil, mut z_floor) = (0.0f32, f32::MIN, f32::MAX);
     for l in &active {
         let t = actual_thickness(l.thickness);
-        let big_d = if t <= 1e-6 { 100.0 } else { 9.966 / t };
+        // H2AMP 0x14090C230 uses -logf(0.001) / logf(2), then divides by thickness′.
+        let big_d = if t <= 1e-6 { 100.0 } else { -(0.001_f32.ln() / 2.0_f32.ln()) / t };
         let d = big_d.min(l.falloff_end.max(100.0));
         let r = if b.ceiling_on { big_d.min(l.falloff_end) } else { d };
         max_dist = max_dist.max(d);
@@ -417,11 +438,20 @@ pub fn halo4_screen_fog_constants(b: &Halo4FogBlend, camera_z: f32) -> Halo4Scre
     }
     out.fog_type = i32::from(!mixed) | if b.functions { 2 } else { 0 };
     if let Some(l) = &b.fog_light {
-        let len = (l.direction[0] * l.direction[0] + l.direction[1] * l.direction[1] + l.direction[2] * l.direction[2]).sqrt();
+        let [x, y, z] = l.direction;
+        let len = (x * x + y * y + z * z).sqrt();
+        // 0x14090D2A0 uses the original length for the radius and uploads the unit
+        // direction. Below the normalization threshold it keeps the vector and uses length 0.
+        let (direction, len) = if len < 0.0001 {
+            (l.direction, 0.0)
+        } else {
+            let inv_len = 1.0 / len;
+            (l.direction.map(|component| component * inv_len), len)
+        };
         let c = (len - 1.0) / -0.9;
         let scale = 1.0 / (1.001 - c);
         out.fog_light = Some([
-            [l.direction[0], l.direction[1], l.direction[2], scale],
+            [direction[0], direction[1], direction[2], scale],
             [l.colour[0], l.colour[1], l.colour[2], -c * scale],
             [l.angular_falloff_steepness, l.distance_falloff_steepness, 1.0 / (l.nearby_cutoff_percentage - 1.0), 0.0],
         ]);
@@ -447,8 +477,9 @@ pub struct Halo4FogFunctionTables {
 /// the setting's `thickness′` (`1 / its falloff end` when the layer has a
 /// function); the table adds `(1 − f(d))·w` with the function, else
 /// `exp(−d)·w`. Then every entry × `1 / max(Σw, 1e-4)` (the normalise's
-/// scale, M `s_atmosphere_parameters::normalize`). The function is
-/// evaluated at `(d, 0)` `[inferred: sub_1403C9280's range argument]`.
+/// scale, M `s_atmosphere_parameters::normalize`). H2AMP `0x14090C690 →
+/// 0x1403C5A80` uses the normalized function value before output-range mapping.
+/// The function is evaluated at `(d, 0)` `[inferred: the range argument]`.
 pub fn halo4_fog_function_tables(settings: &[(&Halo4AtmosphereFog, f32)], blend: &Halo4FogBlend) -> Option<Halo4FogFunctionTables> {
     if !settings.iter().any(|(d, _)| d.sky_function.is_some() || d.ground_function.is_some()) {
         return None;
@@ -466,11 +497,11 @@ pub fn halo4_fog_function_tables(settings: &[(&Halo4AtmosphereFog, f32)], blend:
             let ds = (t * blend.sky.falloff_end).min(d.sky.falloff_end) * k_sky;
             let dg = (t * blend.ground.falloff_end).min(d.ground.falloff_end) * k_ground;
             out.sky[n] += match &sky_f {
-                Some(f) => (1.0 - f.evaluate(ds, 0.0)) * w,
+                Some(f) => (1.0 - f.evaluate_legacy(ds, 0.0)) * w,
                 None => (-ds).exp() * w,
             };
             out.ground[n] += match &ground_f {
-                Some(f) => (1.0 - f.evaluate(dg, 0.0)) * w,
+                Some(f) => (1.0 - f.evaluate_legacy(dg, 0.0)) * w,
                 None => (-dg).exp() * w,
             };
         }
@@ -700,6 +731,29 @@ mod tests {
         assert!((t.ground[0] - 2.0).abs() > 0.5);
     }
 
+    #[test]
+    fn fog_function_tables_use_the_normalized_curve_for_both_layers() {
+        let mut function = blam_tags::BlobFunction::new(blam_tags::FunctionType::Identity);
+        function.set_clamp_range(0.2, 0.6);
+        let input = 128.0_f32 / 255.0;
+        assert_ne!(function.evaluate(input, 0.0), input);
+
+        let mut d = fog(0.5, 0.0, 10.0);
+        d.sky.falloff_end = 128.0;
+        d.ground.falloff_end = 128.0;
+        d.sky.has_function = true;
+        d.ground.has_function = true;
+        d.sky_function = Some(function.to_bytes());
+        d.ground_function = Some(function.to_bytes());
+        halo4_atmosphere_fog_postprocess(&mut d);
+        let settings = [(&d, 1.0)];
+        let blend = halo4_atmosphere_blend(&settings, 0.0, None);
+        let tables = halo4_fog_function_tables(&settings, &blend).expect("both authored functions");
+        for table in [&tables.sky, &tables.ground] {
+            assert_eq!([table[0], table[128], table[255]], [1.0, 1.0 - input, 0.0]);
+        }
+    }
+
     /// ca_zanzibar's `ca_zan_fog`: fog light tint (0.825, 0.709, 0.498) at
     /// `tint color intensity` 200. MCC's postprocess (H2AMP Sapien
     /// `sub_140C07380`) multiplies the tint by the intensity at load, and the
@@ -731,6 +785,151 @@ mod tests {
         let mut off = d;
         off.fog_light.intensity = 0.0;
         assert!(halo4_atmosphere_blend(&[(&off, 1.0)], 0.0, None).fog_light.is_none());
+    }
+
+    #[test]
+    fn screen_fog_light_normalizes_by_lit_weight_and_uploads_unit_direction() {
+        let mut lit = fog(0.5, 0.0, 10.0);
+        lit.flags.fog_light = true;
+        lit.fog_light = Halo4FogLight {
+            tint: [1.0, 0.5, 0.25],
+            intensity: 2.0,
+            angular_falloff_steepness: 2.0,
+            distance_falloff_steepness: 8.0,
+            nearby_cutoff_percentage: 0.75,
+            ..Halo4FogLight::default()
+        };
+        halo4_atmosphere_fog_postprocess(&mut lit);
+        let unlit = fog(0.5, 0.0, 10.0);
+        let blend = |w| halo4_atmosphere_blend(&[(&lit, w), (&unlit, 1.0 - w)], 0.0, None);
+        let one = blend(1.0).fog_light.expect("lit");
+        let quarter = blend(0.25);
+        assert_eq!(quarter.fog_light, Some(one));
+        assert_eq!(one.direction, [1.0_f32 - 0.9, 0.0, 0.0]);
+        assert_eq!(one.colour, [2.0, 1.0, 0.5]);
+        let below_floor = 0.000025;
+        let dim = blend(below_floor).fog_light.expect("positive lit weight below the normalization floor");
+        assert_eq!(dim.colour, one.colour.map(|component| (component * below_floor) * (1.0 / 0.0001)));
+
+        let rows = halo4_screen_fog_constants(&quarter, 0.0).fog_light.expect("screen light");
+        let scale = 1.0_f32 / (1.001_f32 - 1.0);
+        assert_eq!(rows, [[1.0, 0.0, 0.0, scale], [2.0, 1.0, 0.5, -scale], [2.0, 8.0, -4.0, 0.0]]);
+
+        // Below the direction threshold, MCC preserves the vector but uses zero for its length.
+        let tiny = [0.00005, 0.0, 0.0];
+        let blend = Halo4FogBlend { fog_light: Some(Halo4FogLightBlend { direction: tiny, ..one }), ..quarter };
+        let rows = halo4_screen_fog_constants(&blend, 0.0).fog_light.expect("screen light");
+        let cosine = 1.0_f32 / 0.9;
+        assert_eq!(rows[0], [tiny[0], 0.0, 0.0, 1.0 / (1.001 - cosine)]);
+    }
+
+    #[test]
+    fn screen_fog_light_shaft_only_gate_counts_positive_weights_independently() {
+        let mut shaft_only = fog(0.5, 0.0, 10.0);
+        shaft_only.flags.fog_light = true;
+        shaft_only.flags.fog_light_only_for_shafts = true;
+        shaft_only.fog_light = Halo4FogLight { tint: [1.0; 3], intensity: 2.0, ..Halo4FogLight::default() };
+        halo4_atmosphere_fog_postprocess(&mut shaft_only);
+        let mut unlit = fog(0.5, 0.0, 10.0);
+        // A cleared enable flag excludes this light even if intensity is nonzero.
+        unlit.fog_light.intensity = 8.0;
+        let constants = |shaft_weight, unlit_weight| {
+            let blend = halo4_atmosphere_blend(&[(&shaft_only, shaft_weight), (&unlit, unlit_weight)], 0.0, None);
+            halo4_screen_fog_constants(&blend, 0.0)
+        };
+        let shaft_alone = constants(1.0, 0.0);
+        assert_eq!(shaft_alone.fog_type, 0);
+        assert_eq!(shaft_alone.fog_light, None);
+        let zero_lit = constants(0.0, 1.0);
+        assert_eq!(zero_lit.fog_type, 0);
+        assert_eq!(zero_lit.fog_light, None);
+        let gated_on = constants(0.25, 0.75);
+        assert_eq!(gated_on.fog_type, 4);
+        assert_eq!(gated_on.fog_light.expect("non-shaft-only weight opens the screen gate")[1][..3], [2.0; 3]);
+    }
+
+    #[test]
+    fn screen_fog_lut_limits_extent_by_the_exact_optical_depth() {
+        let mut d = fog(1.0, 0.0, 10.0);
+        d.sky.falloff_end = 4096.0;
+        d.ground.falloff_end = 4096.0;
+        let constants = |d: &Halo4AtmosphereFog| halo4_screen_fog_constants(&halo4_atmosphere_blend(&[(d, 1.0)], 0.0, None), 0.0);
+        let extent = -(0.001_f32.ln() / 2.0_f32.ln()) / 0.01;
+        assert_ne!(extent, 9.966_f32 / 0.01);
+        assert_eq!(constants(&d).lut[0], [extent, 1.0 / extent, -extent, 10.0]);
+        d.sky.thickness = 0.0001;
+        d.ground.thickness = 0.0001;
+        assert_eq!(constants(&d).lut[0], [100.0, 0.01, -100.0, 10.0]);
+    }
+
+    #[test]
+    fn ascension_uses_mixed_function_fog_without_screen_light() {
+        use blam_tags::game::GameId;
+        use crate::tag_files::test_kits::{kit_loader, kit_source};
+
+        let Some(source) = kit_source(GameId::Halo2Amp) else {
+            eprintln!("Ascension fog fixture skipped (no H2AMP kit)");
+            return;
+        };
+        let tag = kit_loader(&source)
+            .load(r"levels\sway\ca_ascension\post_fx\ca_ascension_fog", "atmosphere_fog", *b"fogg")
+            .expect("installed Ascension fog tag");
+        let mut d = halo4_atmosphere_fog_read(tag.root());
+        assert_eq!(d.flags, Halo4AtmosphereFlags {
+            sky: true,
+            ground: true,
+            patchy: true,
+            sky_height_camera_relative: true,
+            ground_height_camera_relative: true,
+            ..Halo4AtmosphereFlags::default()
+        });
+        assert!(d.sky_function.is_some() && d.ground_function.is_none());
+        halo4_atmosphere_fog_postprocess(&mut d);
+        let settings = [(&d, 1.0)];
+        let blend = halo4_atmosphere_blend(&settings, 8.47, None);
+        assert_eq!((blend.sky.base_height, blend.ground.base_height, blend.distance_bias), (-391.53, 13.47, -3.0));
+        let screen = halo4_screen_fog_constants(&blend, 8.47);
+        assert_eq!(screen.fog_type, 2);
+        assert_eq!(screen.fog_light, None);
+        assert_eq!(screen.lut[0][0], 250.0);
+
+        let tables = halo4_fog_function_tables(&settings, &blend).expect("Ascension sky curve");
+        // At tap 51 the authored compact uses slope -2 and intercept 0.6308920383.
+        assert_eq!([tables.sky[0], tables.sky[51], tables.sky[255]], [1.0, f32::from_bits(0x3f44_e442), 1.0]);
+        assert_eq!(tables.ground[255], (-0.5_f32).exp());
+    }
+
+    #[test]
+    fn halo4_kit_authored_and_baked_screen_fog_lights_share_lit_weight() {
+        use blam_tags::game::GameId;
+        use crate::tag_files::test_kits::{kit_loader, kit_source};
+
+        let Some(source) = kit_source(GameId::Halo4) else {
+            eprintln!("Redoubt/Forge Ravine screen fog fixture skipped (no Halo 4 kit)");
+            return;
+        };
+        let reader = kit_loader(&source);
+        let load = |path| {
+            let tag = reader.load(path, "atmosphere_fog", *b"fogg").expect("installed Halo 4 fog tag");
+            let mut d = halo4_atmosphere_fog_read(tag.root());
+            assert!(d.flags.fog_light && !d.flags.fog_light_only_for_shafts);
+            halo4_atmosphere_fog_postprocess(&mut d);
+            d
+        };
+        let redoubt = load(r"levels\multi\ca_redoubt\post_fx\ca_redoubt_fog");
+        let ravine = load(r"levels\multi\ca_forge_ravine\post_fx\ca_forge_ravine_fog");
+        assert!(!redoubt.flags.fog_light_from_floating_shadow);
+        assert!(ravine.flags.fog_light_from_floating_shadow);
+        assert_eq!((redoubt.fog_light.intensity, ravine.fog_light.intensity), (2.0, 0.1));
+
+        let unlit = Halo4AtmosphereFog::default();
+        let sun = ([-1.0, 0.0, 0.0], [2.0, 3.0, 4.0]);
+        let full = halo4_atmosphere_blend(&[(&redoubt, 0.5), (&ravine, 0.5)], 0.0, Some(sun));
+        let partial = halo4_atmosphere_blend(&[(&redoubt, 0.25), (&ravine, 0.25), (&unlit, 0.5)], 0.0, Some(sun));
+        assert_eq!(partial.fog_light, full.fog_light);
+        let light = partial.fog_light.expect("authored and floating-shadow contributions");
+        let expected = sun.1.map(|channel| (2.0 + 0.1 * channel) * 0.5);
+        assert_eq!(light.colour, expected);
     }
 
     #[test]

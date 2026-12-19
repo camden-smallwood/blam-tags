@@ -63,6 +63,9 @@ pub struct Gen3ScreenSettings {
     pub dark_noise: f32,
     pub color_filter: [f32; 3],
     pub color_floor: [f32; 3],
+    /// Halo 4/H2AMP's replacement color and strength.
+    pub color_replace: [f32; 3],
+    pub color_replace_strength: f32,
     /// ODST's `horizontal blur` and `vertical blur`.
     pub blur: [f32; 2],
     /// ODST's `fov in` and `fov out`, in stops of the view's tangent.
@@ -92,6 +95,8 @@ impl Default for Gen3ScreenSettings {
             dark_noise: 0.0,
             color_filter: [1.0; 3],
             color_floor: [0.0; 3],
+            color_replace: [0.0; 3],
+            color_replace_strength: 0.0,
             blur: [0.0; 2],
             fov: [0.0; 2],
             vision: 0.0,
@@ -122,6 +127,19 @@ impl Gen3ScreenSettings {
             self.color_filter[channel] = self.color_filter[channel].min(toward);
             most(&mut self.color_floor[channel], other.color_floor[channel]);
         }
+        // Halo 4 tag test 0x1403BCC70: keep the weighted mean using the
+        // unclamped sum, then clamp the strength carried to the next effect.
+        let old_weight = self.color_replace_strength;
+        let added_weight = falloff * other.color_replace_strength;
+        if old_weight != 0.0 || added_weight != 0.0 {
+            let total = old_weight + added_weight;
+            let divisor = total.max(REAL_EPSILON);
+            for channel in 0..3 {
+                self.color_replace[channel] =
+                    (added_weight * other.color_replace[channel] + old_weight * self.color_replace[channel]) / divisor;
+            }
+            self.color_replace_strength = total.clamp(0.0, 1.0);
+        }
         for axis in 0..2 {
             most(&mut self.blur[axis], other.blur[axis]);
             most(&mut self.fov[axis], other.fov[axis]);
@@ -141,7 +159,8 @@ impl Gen3ScreenSettings {
 
     /// `other`, sampled apart (another placement's effects), folded in as
     /// `screen_effect_sample` folds each effect: the strongest of each, the
-    /// filter's lowest, the motion suck's sum. Order does not matter.
+    /// filter's lowest, and the motion suck's sum. Replacement weights can
+    /// saturate, so apply Halo 4 definitions in sample order.
     pub fn merge(&mut self, other: &Self) {
         // A sampled settings' own `suck` is 0, so this adds no suck.
         self.accumulate(other, 1.0, [0.0; 3]);
@@ -188,19 +207,24 @@ impl Gen3ScreenSettings {
 
     /// `set_hue_saturaton_and_color_filters`, for a color on the left of it.
     pub fn color_matrix(&self) -> Matrix {
-        if *self == Self::default() {
+        if (Self { color_replace: [0.0; 3], ..*self }) == Self::default() {
             return identity();
         }
         let hue = (self.hue_right - self.hue_left).rem_euclid(360.0);
         let saturation = (self.saturate - self.desaturate + 1.0).clamp(-10.0, 10.0);
         let contrast = self.contrast_enhance * self.contrast_enhance;
         let [red, green, blue] = self.color_filter;
-        let gain = 1.0 + CONTRAST_SCALE * contrast;
+        let replacement = if self.color_replace_strength == 0.0 {
+            [0.0; 3]
+        } else {
+            self.color_replace.map(|channel| self.color_replace_strength * channel)
+        };
+        let gain = (1.0 + CONTRAST_SCALE * contrast) * (1.0 - self.color_replace_strength);
         let mut filters = rows4_scaling([red * gain, green * gain, blue * gain]);
         filters[3] = [
-            -self.color_floor[0] - contrast,
-            -self.color_floor[1] - contrast,
-            -self.color_floor[2] - contrast,
+            replacement[0] - self.color_floor[0] - contrast,
+            replacement[1] - self.color_floor[1] - contrast,
+            replacement[2] - self.color_floor[2] - contrast,
             1.0,
         ];
         rows_product(
@@ -236,8 +260,8 @@ impl Gen3ScreenSettings {
 /// halo4_tag_test 0x1403BCC70): Reach's terms, its `motion suck` the sum of
 /// `motion suck` and `bloom buffer motion suck` (0x1403BCC70 adds both
 /// along the way to the effect). Its `fov in` / `fov out` are the update
-/// thread's (0x1403BE440), not this sample's, so they stay 0; the colour
-/// replace, `tron` and the grading lookup have no field here.
+/// thread's (0x1403BE440), not this sample's, so they stay 0. The grading
+/// lookup is sampled separately; `tron` has no field here.
 pub fn read_h4_screen_settings(element: TagStruct<'_>) -> Gen3ScreenSettings {
     let real = |name: &str| element.read_real(name).unwrap_or(0.0);
     let color = |name: &str| {
@@ -258,6 +282,8 @@ pub fn read_h4_screen_settings(element: TagStruct<'_>) -> Gen3ScreenSettings {
         dark_noise: real("dark noise"),
         color_filter: color("color filter"),
         color_floor: color("color floor"),
+        color_replace: color("color replace"),
+        color_replace_strength: real("color replace strength"),
         blur: [real("horizontal blur"), real("vertical blur")],
         fov: [0.0; 2],
         vision: real("vision mode"),
@@ -604,6 +630,8 @@ pub fn read_definition(
             dark_noise: reach_real("dark noise"),
             color_filter: color("color filter"),
             color_floor: color("color floor"),
+            color_replace: [0.0; 3],
+            color_replace_strength: 0.0,
             blur: [real("horizontal blur"), real("vertical blur")],
             fov: [real("fov in"), real("fov out")],
             vision: real("vision mode"),

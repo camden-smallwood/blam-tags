@@ -12,43 +12,45 @@
 //! | 3 | 209 entry 1, the march toward the sun | temp2 → shafts (¼) |
 //!
 //! The surfaces (MCC table `0x1424A6000`: `aux_volumetric_light_shafts_temp`,
-//! `_temp2` R16G16B16A16_UNORM, the result R8G8B8A8) are RGBA16F here for the
-//! two temps (UNORM16 needs a device feature; pass 2 saturates its colour
-//! anyway). The bloom then adds the result: `postprocess_bloom_buffer` (M
+//! `_temp2` R16G16B16A16_UNORM, the result R8G8B8A8) use UNORM8 for the
+//! two temps when the submitting device cannot render and sample UNORM16.
+//! The bloom then adds the result: `postprocess_bloom_buffer` (M
 //! `0x1408BF920`) runs explicit 10 entry 1 (`add_three_ps`, `+ 1 · shafts`)
 //! for the small add, which [`shafted_small_add`] puts in place of the
 //! chain's binary add for a view whose shafts ran.
 //!
-//! The material's parameters: `shaft_intensity` 1, `masked_intensity` 0.55,
-//! `mask_map` `tight_mono_noise` at scale 2 (`mask_map_transform` (2, 2, 0,
-//! `mask_map_offset_v`) `[inferred: a bitmap parameter's real is its
-//! uniform scale]`).
+//! Explicit 209's march uses the ordinary material registers, including the
+//! animated `mask_map` transform. The extract and luminance passes do not
+//! sample the material.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use blam_sim::sky_atm::atmosphere_fog_halo4::Halo4Atmosphere;
 use blam_sim::sky_atm::light_shafts_halo4::{Halo4LightShaftConstants, Halo4LightShaftSource, halo4_light_shaft_constants, halo4_light_shaft_source};
 use blam_sim::sky_atm::patchy_fog_halo4::{Halo4LightShaft, Halo4PatchyFogLevel};
+use blam_sim::bitmaps::bitmap_images::LodBias;
+use blam_sim::render_methods::material_halo4::{bake_material, h4_sampler};
+use blam_sim::render_methods::material_submit_halo4::{DrawnObject, H4Draw, H4Submit};
+use blam_sim::render_methods::render_method_types::{Gen3Value, Gen3Values};
+use blam_tags::material::{Material, MaterialShader};
 use blam_tags::math::RealPoint3d;
 
 use crate::render::screen_postprocess_halo4::{H4BloomLayer, H4BloomSettings};
-use crate::decorators::decorators_halo4::{TechniqueRef, share_slot_samplers, translated_pass_by};
+use crate::decorators::decorators_halo4::{TechniqueRef, share_slot_samplers, translated_pass_with};
 use crate::sky_atm::atmosphere_fog_halo4::fog_layout;
 use crate::render::views::render_player_view_halo4::BILINEAR_CLAMP;
 use crate::render::views::render_player_view_halo4::H4Exposure;
 use crate::render::views::render_player_view_halo4::h4_level_frame_value;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
-use blam_sim::tag_files::tag_fields::elements;
-use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderStage, StageSource};
-use blam_sim::render::render_view::View;
+use blam_sim::render::render_view::{View, mat_vec};
 use crate::render::views::render_player_view::{BitmapSource, constant_texture};
-use crate::render_methods::render_method_submit::{MemberValue, write_member};
+use crate::render_methods::render_method_submit::{MemberValue, baked_sampler, write_member};
 use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::{Filter, PassState, SamplerState, ShaderId};
+use crate::rasterizer::{PassState, SamplerState, ShaderId};
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
@@ -57,7 +59,7 @@ use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_visibility::VisibleSet;
-use crate::render::render_stages::TargetRef;
+use crate::render::render_stages::{ClearValues, TargetRef};
 use crate::render::{PassFilter, Select, StageDesc, StageKind, StageView, TargetDesc, TargetSet};
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, WgpuInterface};
 use blam_tags::tag_file_backends::TagSource;
@@ -77,11 +79,14 @@ pub const SHAFT_MARCH: EntryName = EntryName("halo4_shaft_march");
 /// (28), so the extract's average and the downsample's luminance (alpha,
 /// what the march reads) clamp to [0, 1] in 8 bits. Halo 4's table
 /// (halo4_tag_test `0x1424A6008`) makes the two temps R16G16B16A16_UNORM
-/// (11): Rgba16Unorm where the device has `TEXTURE_FORMAT_16BIT_NORM`
-/// ([`Gpu::unorm16_targets`](crate::rasterizer::Gpu::unorm16_targets)).
+/// (11). Keep that preferred format in the CPU frame; the executor resolves
+/// it against the submitting device, including after a device replacement.
 pub fn shaft_targets(game: blam_tags::game::GameId) -> Vec<TargetDesc> {
-    shaft_targets_for(game, crate::rasterizer::Gpu::unorm16_targets())
+    shaft_targets_for(game, true)
 }
+
+const SHAFT_TEMP: &str = "aux_volumetric_light_shafts_temp";
+const SHAFT_TEMP2: &str = "aux_volumetric_light_shafts_temp2";
 
 /// [`shaft_targets`] with the device's UNORM16 support given. Without it,
 /// Halo 4's temps fall back to Rgba8Unorm: the same clamp to [0, 1] in the
@@ -90,10 +95,23 @@ pub fn shaft_targets(game: blam_tags::game::GameId) -> Vec<TargetDesc> {
 pub fn shaft_targets_for(game: blam_tags::game::GameId, unorm16: bool) -> Vec<TargetDesc> {
     let temp = if game != blam_tags::game::GameId::Halo2Amp && unorm16 { wgpu::TextureFormat::Rgba16Unorm } else { wgpu::TextureFormat::Rgba8Unorm };
     vec![
-        TargetDesc::divided("aux_volumetric_light_shafts_temp", temp, 2),
-        TargetDesc::divided("aux_volumetric_light_shafts_temp2", temp, 4),
+        TargetDesc::divided(SHAFT_TEMP, temp, 2),
+        TargetDesc::divided(SHAFT_TEMP2, temp, 4),
         TargetDesc::divided("aux_volumetric_light_shafts", wgpu::TextureFormat::Rgba8Unorm, 4),
     ]
+}
+
+/// Only the two Halo 4 shaft temps opt into this fallback. An explicit
+/// UNORM8 target (including H2AMP) or any other target keeps its format.
+pub(crate) fn shaft_target_format(target: &TargetDesc, unorm16_targets: bool) -> wgpu::TextureFormat {
+    if !unorm16_targets
+        && target.format == wgpu::TextureFormat::Rgba16Unorm
+        && matches!(target.name, SHAFT_TEMP | SHAFT_TEMP2)
+    {
+        wgpu::TextureFormat::Rgba8Unorm
+    } else {
+        target.format
+    }
 }
 
 /// The result surface, the shafts' targets starting at frame target `base`.
@@ -114,9 +132,23 @@ pub fn shaft_sampler_group(name: &str) -> u32 {
     }
 }
 
-/// `side / divisor` as the executor sizes a divided target.
-fn divided([w, h]: [u32; 2], divisor: u32) -> [f32; 2] {
-    [w, h].map(|side| ((side as f32 / divisor as f32 + 0.5).floor()).max(1.0))
+/// Keep the coordinate-sensitive parts of the translated shader in DX11
+/// screen space. The frame stores render targets upside down; the bitmap
+/// mask is an ordinary texture and does not share that convention.
+fn shaft_screen_coordinates(kind: ShaftPassKind) -> Option<(&'static str, blam_shade::hlsl::emit::ScreenCoordinates<'static>)> {
+    use blam_shade::hlsl::emit::ScreenCoordinates;
+    match kind {
+        // Pair the depth gathered by UV with the color loaded by
+        // SV_Position * 2 and integer offsets, all in DX11 coordinates.
+        ShaftPassKind::Extract => Some(("LightShaftNearMaskPS", ScreenCoordinates::FlippedHalfResolution {
+            source: "source_sampler",
+            depth: "depth_sampler",
+        })),
+        // The march walks in storage UVs; only the bitmap mask angle
+        // uses the DX11 screen direction.
+        ShaftPassKind::March => Some(("LightShaftRenderPS", ScreenCoordinates::FlippedAtan2Y)),
+        ShaftPassKind::Downsample => None,
+    }
 }
 
 /// The screen position of `eye + direction` in the march's texcoords; `None`
@@ -130,18 +162,24 @@ fn divided([w, h]: [u32; 2], divisor: u32) -> [f32; 2] {
 /// mountains below the sun's mirror masked a wedge out of the sky).
 pub fn sun_uv(view: &View, direction: [f32; 3]) -> Option<[f32; 2]> {
     let p = view.position;
-    let clip = view.clip([p[0] + direction[0], p[1] + direction[1], p[2] + direction[2]]);
-    if clip[3] <= 1e-6 {
+    let eye = mat_vec(&view.view, [p[0] + direction[0], p[1] + direction[1], p[2] + direction[2], 1.0]);
+    // H2AMP Sapien 0x140C47B2D / H4 0x140C494F2 check the affine
+    // camera-space Z. At equality the projection helper has zeroed
+    // screen XY, but the outer gate still accepts it (storage V = 1).
+    if !eye[2].is_finite() || eye[2] > -1e-4 {
         return None;
     }
+    if eye[2] == -1e-4 {
+        return Some([0.0, 1.0]);
+    }
+    let clip = mat_vec(&view.projection, eye);
+    if clip[3] == 0.0 { return None; }
     Some([clip[0] / clip[3] * 0.5 + 0.5, 0.5 + clip[1] / clip[3] * 0.5])
 }
 
 /// The stored depth `distance` ahead (the near mask's threshold).
 pub fn depth_ahead(view: &View, distance: f32) -> f32 {
-    let p = view.position;
-    let f = view.forward;
-    let clip = view.clip([p[0] + distance * f[0], p[1] + distance * f[1], p[2] + distance * f[2]]);
+    let clip = mat_vec(&view.projection, [0.0, 0.0, -distance, 1.0]);
     if clip[3].abs() > 1e-12 { clip[2] / clip[3] } else { 0.0 }
 }
 
@@ -153,42 +191,88 @@ pub enum ShaftPassKind {
     March,
 }
 
-/// The material's own parameters (module doc).
-#[derive(Debug, Clone, Default)]
-pub struct ShaftMaterial {
-    pub shaft_intensity: f32,
-    pub masked_intensity: f32,
-    pub mask_map: Option<String>,
-    pub mask_map_transform: [f32; 4],
-}
-
-/// Explicit 209's material (`globals\materials\light_shafts`): its shader's
-/// path and parameters.
-pub fn shaft_material(reader: &TagLoader) -> Result<(String, ShaftMaterial), String> {
-    let path = h4_explicit_path(reader, LIGHT_SHAFTS_EXPLICIT, ExplicitStage::Pixel)?;
-    let tag = reader.load(&path, "material", *b"mat ").map_err(|e| format!("{path}: {e}"))?;
-    let shader = blam_tags::material::Material::from_tag(&tag).shader;
-    if shader.is_empty() {
-        return Err(format!("{path} names no material shader"));
-    }
-    let mut out = ShaftMaterial { shaft_intensity: 1.4, masked_intensity: 0.5, mask_map: None, mask_map_transform: [1.0, 1.0, 0.0, 0.0] };
-    for e in elements(tag.root(), "material parameters") {
-        let name = e.read_string_id("parameter name").unwrap_or_default();
-        let real = e.read_real("real").unwrap_or(0.0);
-        match name.as_str() {
-            "shaft_intensity" => out.shaft_intensity = real,
-            "masked_intensity" => out.masked_intensity = real,
-            "mask_map" => {
-                out.mask_map = e.read_tag_ref_path("bitmap").filter(|p| !p.is_empty());
-                let scale = if real != 0.0 { real } else { 1.0 };
-                out.mask_map_transform[0] = scale;
-                out.mask_map_transform[1] = scale;
-            }
-            "mask_map_offset_v" => out.mask_map_transform[3] = real,
-            _ => {}
+impl ShaftPassKind {
+    /// The entry submitted to the explicit shader, including the material
+    /// phase selection for the march (H2AMP Sapien `0x140C477D0`).
+    fn technique(self) -> usize {
+        match self {
+            Self::Extract => 0,
+            Self::Downsample => 3,
+            Self::March => 1,
         }
     }
-    Ok((shader, out))
+
+    fn pixel_size(self, scene_size: [u32; 2]) -> [f32; 4] {
+        // H2AMP Sapien 0x140C48F10 derives this from the source, not the
+        // destination. Only the march reads it; its surfaces are the same size.
+        let divisor = match self {
+            Self::Extract => 1,
+            Self::Downsample => 2,
+            Self::March => 4,
+        };
+        let [width, height] = TargetDesc::divided("", wgpu::TextureFormat::Rgba8Unorm, divisor)
+            .size_at(scene_size).map(|side| side as f32);
+        [width.recip(), height.recip(), width, height]
+    }
+}
+
+fn shaft_material(reader: &TagLoader) -> Result<Material, String> {
+    let path = h4_explicit_path(reader, LIGHT_SHAFTS_EXPLICIT, ExplicitStage::Pixel)?;
+    let tag = reader.load(&path, "material", *b"mat ").map_err(|e| format!("{path}: {e}"))?;
+    let material = Material::from_tag(&tag);
+    if material.shader.is_empty() {
+        return Err(format!("{path} names no material shader"));
+    }
+    Ok(material)
+}
+
+struct ShaftMaterial {
+    submit: H4Submit,
+    baked: Gen3Values,
+    mask_map: Vec<MaterialTexture>,
+    mask_bias: LodBias,
+}
+
+impl ShaftMaterial {
+    fn new(reader: &TagLoader, tag_source: &TagSource, material: &Material) -> Result<Self, String> {
+        let tag = reader.load(&material.shader, "material_shader", *b"mats")
+            .map_err(|e| format!("{}: {e}", material.shader))?;
+        let shader = MaterialShader::from_tag(&tag);
+        let mut kinds = Default::default();
+        let bake = bake_material(reader, material, &shader, &mut kinds);
+        // Sapien 0x140C21150 passes the explicit entry to 0x140C25E20.
+        // 0x140C06420 maps entry 1 to phase 1; 0x140C26080 tests that
+        // phase for both pixel registers and texture transforms.
+        let mut submit = H4Submit::new(bake, ShaftPassKind::Extract.technique(), ShaftPassKind::March.technique(), None);
+        let mut mask_map = Vec::new();
+        let mut mask_bias = LodBias::NONE;
+        if let Some(mask) = submit.textures().iter().find(|t| t.parameter == "mask_map" && !t.vertex) {
+            let sampler = baked_sampler(h4_sampler(mask));
+            mask_bias = LodBias { mode: mask.mip_bias_mode & 0xf, by_height: false };
+            let count = mask.frame_index_function.map_or(1, |_| {
+                reader.load(&mask.bitmap, "bitmap", *b"bitm").ok()
+                    .and_then(|tag| blam_tags::bitmap::Bitmap::new(&tag).ok().map(|bitmap| {
+                        (0..).take_while(|&i| bitmap.image(i).is_some()).count()
+                    }))
+                    .unwrap_or(1).clamp(1, i16::MAX as usize + 1)
+            });
+            mask_map = (0..count).map(|image| BitmapSource {
+                source: tag_source.clone(), path: mask.bitmap.clone(), image: image as i16, kind: InterfaceTextureKind::D2,
+            }.texture(sampler)).collect();
+            if let Some(index) = mask.frame_index_function {
+                submit.add_frames("mask_mapTexture".to_owned(), index, count);
+            }
+        }
+        let baked = submit.baked_values();
+        Ok(Self { submit, baked, mask_map, mask_bias })
+    }
+
+    fn values(&self, time: f32) -> Gen3Values {
+        let mut values = self.baked.clone();
+        let screen = DrawnObject { values: None, time, owner: 0 };
+        values.extend(self.submit.draw_values(H4Draw::Lit, &screen, [[0.0; 4]; 3]));
+        values
+    }
 }
 
 /// This view's values for a pass.
@@ -196,6 +280,31 @@ pub fn shaft_material(reader: &TagLoader) -> Result<(String, ShaftMaterial), Str
 struct ShaftView {
     constants: Halo4LightShaftConstants,
     near_mask_depth: f32,
+}
+
+impl ShaftView {
+    /// Capture the mask depth and light for this view. The material and its
+    /// texture bindings are shared; its animation reads the clock of the
+    /// scene submitted with the frame.
+    fn draw(self, pass: &H4ShaftPass) -> StageKind {
+        let row = |v| MemberValue::Value(Gen3Value::Floats(v));
+        let constants: Arc<[_]> = match pass.kind {
+            ShaftPassKind::Extract => Arc::from([
+                ("ps_scale", row([self.near_mask_depth, 0.0, 0.0, 0.0])),
+                ("vs_near_mask_depth", row([self.near_mask_depth; 4])),
+            ]),
+            // The hosted renderer meters after building the frame. Leave
+            // ps_view_exposure to draw_uniforms, which reads the updated value.
+            ShaftPassKind::Downsample => return StageKind::Draw,
+            ShaftPassKind::March => Arc::from([
+                ("vs_near_mask_depth", row([self.near_mask_depth; 4])),
+                ("ps_screen_sun_pos", row(self.constants.screen_sun_pos)),
+                ("ps_screen_sun_col", row(self.constants.screen_sun_col)),
+                ("ps_screen_maximum_range", row(self.constants.screen_maximum_range)),
+            ]),
+        };
+        StageKind::DrawWith { constants, textures: Arc::default() }
+    }
 }
 
 /// One pass as a material on the screen quad.
@@ -207,9 +316,7 @@ pub struct H4ShaftPass {
     interface: Arc<WgpuInterface>,
     /// The texture the source sampler reads (temp, temp2 or the HDR).
     source: TargetRef,
-    mask_map: Option<MaterialTexture>,
-    material: ShaftMaterial,
-    view: Mutex<Option<ShaftView>>,
+    material: Option<ShaftMaterial>,
     exposure: Arc<H4Exposure>,
 }
 
@@ -217,18 +324,19 @@ impl H4ShaftPass {
     /// Pass `kind` reading `source`, its targets from frame target `base`.
     pub fn new(shaders: &mut H4Shaders, tag_source: &TagSource, kind: ShaftPassKind, base: u32) -> Result<Self, String> {
         let reader = crate::host::loader(shaders.host(), tag_source);
-        let (path, technique, material) = match kind {
-            ShaftPassKind::Downsample => (h4_explicit_path(&reader, BLOOM_DOWNSAMPLE_EXPLICIT, ExplicitStage::Pixel)?, 3, ShaftMaterial::default()),
-            ShaftPassKind::Extract => {
-                let (path, material) = shaft_material(&reader)?;
-                (path, 0, material)
-            }
+        let (path, material) = match kind {
+            ShaftPassKind::Downsample => (h4_explicit_path(&reader, BLOOM_DOWNSAMPLE_EXPLICIT, ExplicitStage::Pixel)?, None),
+            ShaftPassKind::Extract => (shaft_material(&reader)?.shader, None),
             ShaftPassKind::March => {
-                let (path, material) = shaft_material(&reader)?;
-                (path, 1, material)
+                let material = shaft_material(&reader)?;
+                let baked = ShaftMaterial::new(&reader, tag_source, &material)?;
+                (material.shader, Some(baked))
             }
         };
-        let (stages, vertex, fragment, interface) = translated_pass_by(shaders, &path, &path, TechniqueRef::Place(technique), ("screen", "screen"), &[], &shaft_sampler_group, "halo4 light shafts")?;
+        let (stages, vertex, fragment, interface) = translated_pass_with(
+            shaders, &path, &path, TechniqueRef::Place(kind.technique()), ("screen", "screen"), &[],
+            &shaft_sampler_group, "halo4 light shafts", material.is_some(), shaft_screen_coordinates(kind),
+        )?;
         let state = PassState { depth_write: false, cull: CullKey::NONE, write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4], ..PassState::default() };
         let pass = PassRef { vertex, fragment: Some(fragment), layout: fog_layout().id(), interface: Some(interface.clone()), state };
         let (entry, source) = match kind {
@@ -236,12 +344,7 @@ impl H4ShaftPass {
             ShaftPassKind::Downsample => (SHAFT_DOWNSAMPLE, TargetRef::Frame(base)),
             ShaftPassKind::March => (SHAFT_MARCH, TargetRef::Frame(base + 1)),
         };
-        let sampler = SamplerState { filter: Filter::Bilinear, ..SamplerState::wrap() };
-        let mask_map = match kind {
-            ShaftPassKind::March => material.mask_map.clone().map(|path| BitmapSource { source: tag_source.clone(), path, image: 0, kind: InterfaceTextureKind::D2 }.texture(sampler)),
-            _ => None,
-        };
-        Ok(Self { kind, entry, stages, pass, interface, source, mask_map, material, view: Mutex::new(None), exposure: Arc::new(H4Exposure::preview()) })
+        Ok(Self { kind, entry, stages, pass, interface, source, material, exposure: Arc::new(H4Exposure::preview()) })
     }
 
     /// The pass reading the level's shared view exposure.
@@ -251,35 +354,26 @@ impl H4ShaftPass {
         self
     }
 
-    fn set(&self, view: ShaftView) {
-        *self.view.lock().unwrap_or_else(PoisonError::into_inner) = Some(view);
+    /// The still material block at scene size `size`. View-specific
+    /// constants are supplied by the stage at submission.
+    pub fn block(&self, size: [u32; 2]) -> Vec<u8> {
+        self.block_at(size, 0.0)
     }
 
-    /// The block at scene size `size` (the explicit's `PostProcessPS`,
-    /// `VolumetricLightShafts*`, the material's parameters, the level's
-    /// frame values).
-    pub fn block(&self, size: [u32; 2]) -> Vec<u8> {
+    fn block_at(&self, size: [u32; 2], time: f32) -> Vec<u8> {
         let Some(block) = self.interface.block.as_ref() else { return Vec::new() };
         let mut bytes = vec![0u8; block.size as usize];
-        let held = *self.view.lock().unwrap_or_else(PoisonError::into_inner);
-        let target = match self.kind {
-            ShaftPassKind::Extract => divided(size, 2),
-            _ => divided(size, 4),
-        };
+        let material = self.material.as_ref().map(|material| material.values(time));
         let one = |x: [f32; 4]| MemberValue::Value(Gen3Value::Floats(x));
         for member in &block.members {
-            let value = match (member.name.as_str(), held) {
-                ("ps_pixel_size", _) => one([1.0 / target[0], 1.0 / target[1], target[0], target[1]]),
-                ("ps_scale", Some(v)) if self.kind == ShaftPassKind::Extract => one([v.near_mask_depth, 0.0, 0.0, 0.0]),
-                ("ps_scale", _) => one([1.0; 4]),
-                ("vs_near_mask_depth", Some(v)) => one([v.near_mask_depth; 4]),
-                ("ps_screen_sun_pos", Some(v)) => one(v.constants.screen_sun_pos),
-                ("ps_screen_sun_col", Some(v)) => one(v.constants.screen_sun_col),
-                ("ps_screen_maximum_range", Some(v)) => one(v.constants.screen_maximum_range),
-                ("shaft_intensity", _) => one([self.material.shaft_intensity; 4]),
-                ("masked_intensity", _) => one([self.material.masked_intensity; 4]),
-                ("mask_map_transform", _) => one(self.material.mask_map_transform),
-                (name, _) => match h4_level_frame_value(&self.exposure, name) {
+            let value = match member.name.as_str() {
+                "ps_pixel_size" => one(self.kind.pixel_size(size)),
+                "ps_scale" => one([1.0; 4]),
+                name if name.strip_suffix("_lod_bias").is_some_and(|texture| texture.contains("mask_map")) => {
+                    one([self.material.as_ref().map_or(0.0, |m| m.mask_bias.at(size[1])); 4])
+                }
+                name => match material.as_ref().and_then(|values| values.get(name)).cloned()
+                    .or_else(|| h4_level_frame_value(&self.exposure, name)) {
                     Some(value) => MemberValue::Value(value),
                     None => continue,
                 },
@@ -297,7 +391,6 @@ impl MaterialPasses for H4ShaftPass {
     }
 
     fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
-        let _ = draw;
         if entry != self.entry {
             return Vec::new();
         }
@@ -308,7 +401,13 @@ impl MaterialPasses for H4ShaftPass {
             .map(|binding| match binding.name.as_str() {
                 name if name.contains("depth") => MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()),
                 name if name.contains("source") || name.contains("surface") => MaterialTexture::frame(self.source, BILINEAR_CLAMP),
-                name if name.contains("mask_map") => self.mask_map.clone().unwrap_or_else(|| constant_texture(binding.kind, [255; 4])),
+                name if name.contains("mask_map") => {
+                    self.material.as_ref().and_then(|material| {
+                        let screen = DrawnObject { values: None, time: draw.scene.constants.view.time, owner: 0 };
+                        let frame = material.submit.frame(name, &screen).unwrap_or(0);
+                        material.mask_map.get(frame).cloned()
+                    }).unwrap_or_else(|| constant_texture(binding.kind, [255; 4]))
+                }
                 _ => constant_texture(binding.kind, [255; 4]),
             })
             .collect();
@@ -316,7 +415,7 @@ impl MaterialPasses for H4ShaftPass {
     }
 
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
-        if entry == self.entry { self.block(draw.view.size) } else { Vec::new() }
+        if entry == self.entry { self.block_at(draw.view.size, draw.scene.constants.view.time) } else { Vec::new() }
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
@@ -343,10 +442,13 @@ impl H4LightShafts {
     pub fn source(&self, eye: [f32; 3], cluster: Option<(u8, u16)>) -> Option<(Halo4LightShaftSource, Halo4LightShaft)> {
         let camera_bsp = cluster.map(|(bsp, _)| bsp);
         let entry = cluster.and_then(|(bsp, c)| self.atmosphere_index.iter().find(|(b, _)| *b == bsp).and_then(|(_, cs)| cs.get(usize::from(c)).copied().flatten()));
-        // The camera BSP's sun first, then the others (`sub_1408BCC80`'s order).
-        let mut suns: Vec<([f32; 3], [f32; 3])> = self.suns.iter().filter(|(b, _)| Some(*b) == camera_bsp).map(|(_, s)| *s).collect();
-        suns.extend(self.suns.iter().filter(|(b, _)| Some(*b) != camera_bsp).map(|(_, s)| *s));
-        let blend = self.level.sample(&self.atmosphere, entry, RealPoint3d { x: eye[0], y: eye[1], z: eye[2] }, suns.first().copied());
+        // AccumFog looks only in this BSP (H4 Sapien 0x140C08FE0; H2AMP
+        // tag test 0x140884A30). The fallback search belongs to the shaft
+        // source's no-fog-light branch, after the atmosphere blend.
+        let camera_sun = self.suns.iter().find(|(bsp, _)| Some(*bsp) == camera_bsp).map(|(_, sun)| *sun);
+        let other_suns = self.suns.iter().filter(|(bsp, _)| Some(*bsp) != camera_bsp).map(|(_, sun)| *sun);
+        let suns: Vec<_> = camera_sun.into_iter().chain(other_suns).collect();
+        let blend = self.level.sample(&self.atmosphere, entry, RealPoint3d { x: eye[0], y: eye[1], z: eye[2] }, camera_sun);
         Some((halo4_light_shaft_source(&blend, &suns)?, blend.shaft))
     }
 
@@ -360,10 +462,11 @@ impl H4LightShafts {
     pub fn stages(&self, view: View, cluster: Option<(u8, u16)>) -> Vec<StageDesc> {
         let Some(constants) = self.constants(&view, cluster) else { return Vec::new() };
         let held = ShaftView { constants, near_mask_depth: depth_ahead(&view, constants.minimum_caster_distance) };
-        for pass in &self.passes {
-            pass.set(held);
+        let mut stages = shaft_stages(view, self.quad, self.base);
+        for (stage, pass) in stages.iter_mut().zip(&self.passes) {
+            stage.kind = held.draw(pass);
         }
-        shaft_stages(view, self.quad, self.base)
+        stages
     }
 }
 
@@ -376,6 +479,9 @@ pub fn shaft_stages(view: View, quad: u32, base: u32) -> Vec<StageDesc> {
         name,
         kind: StageKind::Draw,
         targets: TargetSet { color: vec![TargetRef::Frame(base + target)], depth: None, inputs: Vec::new() },
+        // A pending mask texture or pipeline can skip the quad. Never let a
+        // later pass sample another view's extraction or shafts.
+        clear: Some(ClearValues { color: Some([0.0; 4]), ..Default::default() }),
         select,
         entry,
         view: Some(stage_view.clone()),
@@ -395,7 +501,9 @@ fn wgsl_float(x: f32) -> String {
 /// small add with the shafts (`scale · small · tiny2.a + tiny2 + 1 ·
 /// shafts`, alpha `tiny2.a`), reading the small surface, tiny2, the shafts
 /// and the scene (the bloom chain's own reading of sizes and MCC's
-/// resolution scale on the colour).
+/// resolution scale on the colour). Both set `ps_scale.a` to 1 and bind
+/// point, bilinear, point with clamp (H4 Sapien `0x140C4B750 → 0x140C4A100`;
+/// H2AMP tag test `0x1408BCA00 → 0x1408BB3B0`).
 pub fn shafted_add_shader(settings: &H4BloomSettings) -> ShaderStage {
     let c = settings.colors[2];
     let k = [c[0] * settings.intensity, c[1] * settings.intensity, c[2] * settings.intensity];
@@ -404,6 +512,12 @@ pub fn shafted_add_shader(settings: &H4BloomSettings) -> ShaderStage {
 @group(0) @binding(1) var input1: texture_2d<f32>;
 @group(0) @binding(2) var input2: texture_2d<f32>;
 @group(0) @binding(3) var scene: texture_2d<f32>;
+
+fn point(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {{
+    let size = vec2<i32>(textureDimensions(t));
+    let p = vec2<i32>(floor(uv * vec2<f32>(size)));
+    return textureLoad(t, clamp(p, vec2<i32>(0), size - vec2<i32>(1)), 0);
+}}
 
 fn bilinear(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {{
     let size = vec2<i32>(textureDimensions(t));
@@ -433,8 +547,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
     let uv = frag.xy / target_size;
     let k = vec3<f32>({k0}, {k1}, {k2}) * {factor};
     let b = bilinear(input1, uv);
-    let shafts = bilinear(input2, uv);
-    return vec4<f32>(k * bilinear(input0, uv).rgb * b.a + b.rgb + shafts.rgb, b.a);
+    let shafts = point(input2, uv);
+    return vec4<f32>(k * point(input0, uv).rgb * b.a + b.rgb + shafts.rgb, b.a);
 }}
 "#,
         k0 = wgsl_float(k[0]),
@@ -479,8 +593,12 @@ pub fn shafted_small_add(stages: &mut [StageDesc], settings: &H4BloomSettings, r
 }
 
 #[cfg(test)]
+mod gpu_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::render_stages::FrameDesc;
     fn kit_source(game: blam_tags::game::GameId) -> Option<blam_tags::tag_file_backends::TagSource> {
             blam_tags::test_kits::game_kit_tags(game).map(|root| blam_tags::tag_file_backends::TagSource::LooseFolder { root, game: Some(game), definitions_root: blam_tags::test_kits::definitions_root() })
         }
@@ -503,6 +621,18 @@ mod tests {
         assert!((uv[0] - 0.5).abs() < 1e-5 && (uv[1] - 0.5).abs() < 1e-5);
         assert!(sun_uv(&view, view.forward.map(|c| -c)).is_none());
         assert!(depth_ahead(&view, 100.0) < depth_ahead(&view, 10.0), "farther is smaller (reversed)");
+    }
+
+    #[test]
+    fn the_shaft_sun_gate_uses_eye_z_before_projection() {
+        let mut view = level_view();
+        // Give W a different scale, so gating on it will fail the control.
+        view.projection[2][3] = -4.0;
+        let epsilon = 1e-4_f32;
+        assert_eq!(sun_uv(&view, [epsilon.next_down(), 1.0, 0.0]), None);
+        assert_eq!(sun_uv(&view, [epsilon, 1.0, 0.0]), Some([0.0, 1.0]));
+        let uv = sun_uv(&view, [epsilon.next_up(), 1.0, 0.0]).expect("positive facing and far enough forward");
+        assert!(uv[0].abs() > 1.0, "an offscreen light is allowed: {uv:?}");
     }
 
     /// A sun at the top edge of the view lands on the texcoord v the fog
@@ -579,24 +709,18 @@ mod tests {
     #[test]
     fn halo4_shaft_temps_are_renderable_here() {
         let Some(gpu) = crate::harness::device::gpu_for("halo4_shaft_temps_are_renderable_here") else { return };
-        let h4 = shaft_targets(GameId::Halo4);
-        let unorm16 = crate::rasterizer::Gpu::unorm16_targets();
+        let frame = FrameDesc { targets: shaft_targets(GameId::Halo4), ..FrameDesc::default() };
+        let unorm16 = gpu.unorm16_targets();
         let want = if unorm16 { wgpu::TextureFormat::Rgba16Unorm } else { wgpu::TextureFormat::Rgba8Unorm };
-        assert_eq!((h4[0].format, h4[1].format), (want, want));
+        let layout = frame.target_layout([32, 32], unorm16);
+        assert_eq!([layout[0].0, layout[1].0, layout[2].0], [want, want, wgpu::TextureFormat::Rgba8Unorm]);
         assert!(!unorm16 || gpu.has(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
         eprintln!("Halo 4 shaft temps on {}: {want:?}", gpu.info.name);
         let made = crate::rasterizer::with_error_scope(gpu, || {
-            for target in &h4 {
-                let _ = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("shaft format check"),
-                    size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: target.format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
+            let mut caches = crate::cache::ResourceCaches::new(gpu, crate::cache::Budget::default());
+            for (format, size, nth) in layout {
+                let texture = caches.meshes.frame.target_nth(gpu, format, size, nth);
+                assert_eq!(texture.format, format);
             }
         });
         let error = made.err();
@@ -614,9 +738,8 @@ mod tests {
             return;
         };
         let reader = crate::host::loader(&crate::host::test_host(), &source);
-        let (shader, material) = shaft_material(&reader).expect("explicit 209's material");
-        eprintln!("NOTE explicit 209: {shader}, {material:?}");
-        assert!(shader.contains("volumetric_light_shafts"));
+        let material = shaft_material(&reader).expect("explicit 209's material");
+        assert!(material.shader.contains("volumetric_light_shafts"));
         let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
         for kind in [ShaftPassKind::Extract, ShaftPassKind::Downsample, ShaftPassKind::March] {
             let pass = H4ShaftPass::new(&mut shaders, &source, kind, 10).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
@@ -632,5 +755,181 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shafts_bind_source_pixel_size() {
+        for (scene, half, quarter) in [
+            ([1230, 784], [615.0, 392.0], [308.0_f32, 196.0]),
+            ([1280, 720], [640.0, 360.0], [320.0, 180.0]),
+        ] {
+            let extract = ShaftPassKind::Extract.pixel_size(scene);
+            let downsample = ShaftPassKind::Downsample.pixel_size(scene);
+            let march = ShaftPassKind::March.pixel_size(scene);
+            assert_eq!(extract[2..], scene.map(|n| n as f32));
+            assert_eq!(downsample[2..], half);
+            assert_eq!(march[2..], quarter);
+            assert_eq!(march[..2], quarter.map(|n| n.recip()));
+        }
+    }
+
+    #[test]
+    fn h2amp_shaft_march_submits_the_material_banks() {
+        use blam_sim::render::camera_fx_settings::Exposure;
+        use blam_sim::render::camera_fx_settings_halo4::{H4ExposureMeter, h4_exposure};
+
+        let Some(source) = kit_source(GameId::Halo2Amp) else {
+            eprintln!("H2AMP shaft passes skipped (no H2AMP kit)");
+            return;
+        };
+        let scene = [1230, 784];
+        let mut view = level_view();
+        view.size = scene;
+        let mut draw_scene = crate::render::render_scene::Scene::default();
+        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
+        for kind in [ShaftPassKind::Extract, ShaftPassKind::Downsample, ShaftPassKind::March] {
+            let pass = H4ShaftPass::new(&mut shaders, &source, kind, 10)
+                .unwrap_or_else(|e| panic!("{kind:?}: {e}"))
+                .with_exposure(Arc::new(H4Exposure::new(0.0, 1.0)));
+            let block = pass.interface.block.as_ref().expect("shaft pass uniform block");
+            let held = ShaftView {
+                near_mask_depth: 0.002,
+                constants: Halo4LightShaftConstants {
+                    screen_sun_pos: [0.4, 0.6, 100.0, 3.0],
+                    screen_sun_col: [0.8, 0.6, 0.4, 0.8],
+                    screen_maximum_range: [25.0, 25.0, 0.0, 0.0],
+                    minimum_caster_distance: 100.0,
+                },
+            };
+            let stage_for = |view, held: ShaftView| {
+                let mut stage = shaft_stages(view, 0, 10).into_iter()
+                    .find(|s| s.entry == pass.entry).expect("matching stage");
+                stage.kind = held.draw(&pass);
+                stage
+            };
+            let stage = stage_for(view, held);
+            assert_eq!(stage.clear.and_then(|clear| clear.color), Some([0.0; 4]));
+            // Queue another camera before the first has drawn. Both stages
+            // share the material pass but keep their own camera constants.
+            let other_view = blam_sim::camera::flying_camera::FlyingCamera {
+                yaw: 0.5,
+                ..Default::default()
+            }.view([1280, 720]);
+            let mut other = held;
+            other.near_mask_depth = 0.007;
+            other.constants.screen_sun_pos[0] = 0.9;
+            let later = stage_for(other_view, other);
+            let read = |bytes: &[u8], name: &str, index: u32| {
+                let member = block.members.iter().find(|m| m.name == name)
+                    .unwrap_or_else(|| panic!("{kind:?}: no {name} in {block:?}"));
+                assert!(index < member.count);
+                let offset = (member.offset + index * member.stride) as usize;
+                std::array::from_fn::<f32, 4, _>(|lane| {
+                    let start = offset + 4 * lane;
+                    f32::from_le_bytes(bytes[start..start + 4].try_into().unwrap())
+                })
+            };
+            let submitted = |stage: &StageDesc, scene: &crate::render::render_scene::Scene| {
+                let draw = DrawContext {
+                    stage: stage.name, view: &stage.view.as_ref().expect("shaft stage view").view,
+                    scene, instance: 0, instances: &[0],
+                    mesh: crate::render::render_mesh::MeshId(0), part: 0, pass: &pass.pass,
+                };
+                let header = [0xf3; 32];
+                let block = stage.draw_block(&pass, &draw, &header);
+                assert_eq!(block[..header.len()], header);
+                block[header.len()..].to_vec()
+            };
+            draw_scene.constants.view.time = 0.0;
+            let at_zero = submitted(&stage, &draw_scene);
+            let second = submitted(&later, &draw_scene);
+            assert_eq!(at_zero, submitted(&stage, &draw_scene));
+            match kind {
+                ShaftPassKind::Extract => assert_eq!(read(&second, "ps_scale", 0)[0], other.near_mask_depth),
+                ShaftPassKind::March => {
+                    assert_eq!(read(&at_zero, "ps_screen_sun_pos", 0), held.constants.screen_sun_pos);
+                    assert_eq!(read(&second, "ps_screen_sun_pos", 0), other.constants.screen_sun_pos);
+                    assert_eq!(read(&second, "ps_pixel_size", 0)[2..], [320.0, 180.0]);
+                }
+                ShaftPassKind::Downsample => {}
+            }
+            if kind == ShaftPassKind::March {
+                let material = pass.material.as_ref().unwrap();
+                assert_eq!(material.mask_map.len(), 1);
+                assert!(material.mask_map[0].key.tag.contains("tight_mono_noise"));
+                for (time, phase) in [(0.0, 0.0), (7.5, 0.25), (15.0, 0.5), (30.0, 0.0)] {
+                    draw_scene.constants.view.time = time;
+                    let draw = DrawContext {
+                        stage: "shaft test", view: &view, scene: &draw_scene,
+                        instance: 0, instances: &[0],
+                        mesh: crate::render::render_mesh::MeshId(0), part: 0, pass: &pass.pass,
+                    };
+                    let bytes = submitted(&stage, &draw_scene);
+                    assert_eq!(read(&bytes, "user_parameter_160", 0)[..2], [1.0, 0.55]);
+                    assert_eq!(read(&bytes, "ps_material_shader_transforms", 1), [2.0, 1.0, phase, phase]);
+                    assert_eq!(read(&bytes, "ps_pixel_size", 0)[2..], [308.0, 196.0]);
+                    assert_eq!(read(&bytes, "ps_screen_maximum_range", 0), held.constants.screen_maximum_range);
+                    assert!(pass.draw_uniforms(SHAFT_EXTRACT, &draw).is_empty());
+                    assert!(pass.draw_textures(SHAFT_MARCH, &draw).iter().any(|texture| {
+                        texture.key == material.mask_map[0].key && texture.sampler == material.mask_map[0].sampler
+                    }));
+                }
+            } else {
+                assert!(pass.material.is_none());
+                draw_scene.constants.view.time = 15.0;
+                assert_eq!(at_zero, submitted(&stage, &draw_scene));
+                assert!(!block.members.iter().any(|m| m.name == "ps_material_shader_transforms"));
+                if kind == ShaftPassKind::Downsample {
+                    assert_eq!(read(&at_zero, "ps_view_exposure", 0)[1], 8.0);
+                    let settings = Exposure { auto: true, min: -2.0, max: 2.0, ..Exposure::default() };
+                    let meter_then_submit = |stage: &StageDesc, measured, stops| {
+                        // Each camera's first readback arrives after frame
+                        // construction, before the shared pass is recorded.
+                        let mut meter = H4ExposureMeter::default();
+                        meter.snap(&settings, &[measured]);
+                        assert_eq!(meter.exposure, stops);
+                        pass.exposure.set(meter.exposure, 1.0);
+                        let bytes = submitted(stage, &draw_scene);
+                        assert_eq!(read(&bytes, "ps_view_exposure", 0)[..2], [h4_exposure(stops) / 8.0, 8.0]);
+                        bytes
+                    };
+                    let first = meter_then_submit(&stage, -1.0, 1.0);
+                    let _ = meter_then_submit(&later, 1.0, -1.0);
+                    assert_eq!(first, meter_then_submit(&stage, -1.0, 1.0));
+                } else {
+                    assert_eq!(read(&at_zero, "ps_scale", 0)[0], held.near_mask_depth);
+                }
+            }
+            for stage in &pass.stages {
+                let StageSource::Glsl { source, fragment } = &stage.source else { continue };
+                if *fragment {
+                    // Extract: a checked Load helper and four calls; the
+                    // clamped Gather reflects the footprint just once.
+                    assert_eq!(source.matches("hlsl_flipped_screen_fetch(").count(), if kind == ShaftPassKind::Extract { 5 } else { 0 });
+                    assert_eq!(source.matches(".y - 2 - ").count(), usize::from(kind == ShaftPassKind::Extract));
+                    assert_eq!(source.matches("hlsl_dx11_screen_atan2(").count(), if kind == ShaftPassKind::March { 2 } else { 0 });
+                }
+                let stage = if *fragment { blam_shade::hlsl::emit::Stage::Pixel } else { blam_shade::hlsl::emit::Stage::Vertex };
+                if let Err(error) = naga_check(source, stage) {
+                    panic!("{kind:?}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn halo4_fortsw_zero_authored_decay_uses_the_mcc_cap() {
+        let Some(source) = kit_source(GameId::Halo4) else {
+            eprintln!("Halo 4 shaft cap fixture skipped (no Halo 4 kit)");
+            return;
+        };
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let tag = reader.load(r"levels\firefight\ff90_fortsw\ff90_atm_fog", "atmosphere_fog", *b"fogg").expect("ff90_fortsw atmosphere");
+        let extras = blam_sim::sky_atm::patchy_fog_halo4::halo4_fog_extras_read(tag.root());
+        let light = Halo4LightShaftSource { direction: [1.0, 0.0, 0.0], colour: [1.0; 3] };
+        let constants = halo4_light_shaft_constants(&light, &extras.shaft, light.direction, Some([0.5, 0.5])).expect("shafts facing the light");
+        assert_eq!(constants.screen_sun_col[3], 1.0);
+        assert_eq!(constants.screen_maximum_range, [64.0, 64.0, 0.0, 0.0]);
+        assert!(halo4_light_shaft_constants(&light, &extras.shaft, [-1.0, 0.0, 0.0], None).is_none());
     }
 }

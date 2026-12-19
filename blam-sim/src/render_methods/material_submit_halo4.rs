@@ -16,10 +16,9 @@ use crate::render_methods::render_method_types::{Gen3MaterialExtension, Gen3Text
 /// directions (odd) and the scalars beside them (even).
 const HOLOGRAM_EXTERNS: std::ops::RangeInclusive<u8> = 35..=41;
 
-/// `_render_method_extern_texture_dynamic_environment_map_0`: the extern
-/// the bake pushes at a bitmap parameter's register when the material sets
-/// its bitmap flag 0x40 (`bitmap_flags::DYNAMIC_CUBEMAP`).
-const DYNAMIC_CUBEMAP_EXTERN: u8 = 26;
+/// The two dynamic environment externs share the draw's BSP and image.
+/// The loose-tag bake emits the first for `bitmap_flags::DYNAMIC_CUBEMAP`.
+const DYNAMIC_CUBEMAP_EXTERNS: std::ops::RangeInclusive<u8> = 26..=27;
 
 /// A transform the bake left no constant for: no scale, no offset.
 const IDENTITY_TRANSFORM: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
@@ -284,7 +283,7 @@ impl H4Submit {
     /// ca_relic's scorpion and warthog `srf_pbr` materials name the near-white
     /// `sk_test_cubemap` with this flag set: the game never shows it.
     pub fn takes_dynamic_cubemap(&self, uniform: &str) -> bool {
-        self.baked.externs.iter().filter(|e| e[0] == DYNAMIC_CUBEMAP_EXTERN).any(|&[_, register, _, _]| {
+        self.baked.externs.iter().filter(|e| DYNAMIC_CUBEMAP_EXTERNS.contains(&e[0])).any(|&[_, register, _, _]| {
             self.baked.textures.iter().any(|texture| {
                 !texture.vertex && texture.sampler == register & 0x1F && format!("{}Texture", texture.parameter).eq_ignore_ascii_case(uniform)
             })
@@ -878,6 +877,12 @@ mod tests {
         let wheel = submit("objects/vehicles/h2a_warthog/materials/storm_warthog_default/h2a_warthog_wheel.material");
         assert!(wheel.textures().iter().any(|t| t.parameter == "reflection_map"), "the wheel binds a reflection map");
         assert!(!wheel.takes_dynamic_cubemap("reflection_mapTexture"), "control: flag 0 keeps its own cube");
+        let mut cliff = submit("levels/sway/ca_zanzibar/materials/ca_zan_rockwall_01.material");
+        assert!(cliff.takes_dynamic_cubemap("reflection_mapTexture"));
+        assert!(!cliff.takes_dynamic_cubemap("layer2_coMapTexture"));
+        let external = cliff.baked.externs.iter_mut().find(|e| e[0] == *DYNAMIC_CUBEMAP_EXTERNS.start()).unwrap();
+        external[0] = *DYNAMIC_CUBEMAP_EXTERNS.end();
+        assert!(cliff.takes_dynamic_cubemap("reflection_mapTexture"), "the second extern selects the same image");
     }
 
     /// The colours the object has come through packed to bytes; the rest

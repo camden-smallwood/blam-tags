@@ -11,10 +11,11 @@
 //! baked sun (`sub_1408BCC80`: the `Lbsp` flag 0x200; else the first active
 //! BSP with one): direction `−Lbsp +36`, colour `shaft tint × Lbsp +48`;
 //! otherwise the blended fog light's direction (+240), colour the shaft tint,
-//! times `+252 / +264` (the floating-shadow fog light's sun colour) when +264
-//! is above 0. Then: the direction and colour non-zero (≥ 1e−4), the decay
-//! non-zero, the direction normalised, `eye + direction` in front of the
-//! camera and `facing = direction · forward > 0`.
+//! times `+252 / +264` when +264 is above 0. Those lanes are normalized
+//! separately by the atmosphere blend; the shaft pass doesn't reapply
+//! either weight. Then: squared direction length and absolute luminance at
+//! least 1e−4, the decay non-zero, the direction normalised, `eye + direction`
+//! in front of the camera and `facing = direction · forward > 0`.
 //!
 //! - extract (entry 0, accumulation → surface 47 at ½): `ps_scale.x` and
 //!   `vs_near_mask_depth` the projected depth of a point `minimum caster
@@ -24,15 +25,15 @@
 //! - expand (entry 1, 48 → 49 at ¼): `ps_screen_sun_pos` = the sun's screen
 //!   position over the window, `maximum screen distance`, `sample density`;
 //!   `ps_screen_sun_col` = `facing · colour`, the decay; `ps_screen_maximum_range`
-//!   = `(n, min(n, 64))` with `n = ceil(ln(1/256) / ln(decay))`, or 100 for
-//!   a decay at or past 1 (`logf(0.00390625)` cached at M `0x145574C70`).
+//!   = `(n, min(n, 64))` with `n = ceil(ln(1/256) / ln(decay))`, or
+//!   `(64, 64)` for a decay within 1e-4 of 1 or above.
 //!
 //! Surface 49 is then added into the bloom: `postprocess_bloom_buffer` (M
 //! `0x1408BF920`) runs explicit 10 entry 1 (`add_three_ps`: `+ ps_scale.a ·
 //! shafts`, `ps_scale.a` = 1) in place of entry 0 for the small add.
 
 use crate::sky_atm::patchy_fog_halo4::{Halo4FogExtrasBlend, Halo4LightShaft};
-use blam_tags::math::real_math::length;
+use blam_tags::math::color_math::rgb_luminance_halo4;
 
 /// Where the shafts stream from this view.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,7 +48,7 @@ pub struct Halo4LightShaftSource {
 /// do not run: no shaft weight, no source, a zero colour or decay.
 pub fn halo4_light_shaft_source(blend: &Halo4FogExtrasBlend, suns: &[([f32; 3], [f32; 3])]) -> Option<Halo4LightShaftSource> {
     let shaft = &blend.shaft;
-    if shaft.intensity <= 1e-4 {
+    if shaft.intensity.partial_cmp(&1e-4) != Some(std::cmp::Ordering::Greater) {
         return None;
     }
     let (direction, colour) = if blend.fog_light_weight <= 0.0 {
@@ -59,10 +60,13 @@ pub fn halo4_light_shaft_source(blend: &Halo4FogExtrasBlend, suns: &[([f32; 3], 
     } else {
         (blend.fog_light_direction, shaft.tint)
     };
-    let d = length(direction);
-    if d * d < 1e-4 || length(colour) < 1e-4 || shaft.decay.abs() < 1e-4 {
+    // H4 Sapien 0x140C493E0 → 0x1404FB090, H2AMP 0x140C47A10
+    // → 0x1404F9220: the absolute value follows the weighted sum.
+    let squared = direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2];
+    if !(squared >= 1e-4 && rgb_luminance_halo4(colour).abs() >= 1e-4 && shaft.decay.abs() >= 1e-4) {
         return None;
     }
+    let d = squared.sqrt();
     Some(Halo4LightShaftSource { direction: direction.map(|c| c / d), colour })
 }
 
@@ -78,8 +82,11 @@ pub struct Halo4LightShaftConstants {
 
 /// `ps_screen_maximum_range`'s count for `decay`.
 pub fn ray_samples(decay: f32) -> [f32; 2] {
+    // Both lanes receive 64 in MCC: H2AMP Sapien 0x140C47E4C/53,
+    // H2AMP tag test 0x1408BAB4C/53, H4 Sapien 0x140C4981C/23,
+    // and H4 tag test 0x1408BD9EC/F3.
     if (decay - 1.0).abs() < 1e-4 || decay >= 1.0 {
-        return [100.0, 100.0];
+        return [64.0, 64.0];
     }
     let n = ((1.0f32 / 256.0).ln() / decay.ln()).ceil();
     [n, n.min(64.0)]
@@ -91,7 +98,7 @@ pub fn ray_samples(decay: f32) -> [f32; 2] {
 pub fn halo4_light_shaft_constants(source: &Halo4LightShaftSource, shaft: &Halo4LightShaft, forward: [f32; 3], sun_uv: Option<[f32; 2]>) -> Option<Halo4LightShaftConstants> {
     let uv = sun_uv?;
     let facing = source.direction[0] * forward[0] + source.direction[1] * forward[1] + source.direction[2] * forward[2];
-    if facing <= 0.0 {
+    if facing.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return None;
     }
     let [n, clamped] = ray_samples(shaft.decay);
@@ -116,6 +123,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shaft_admission_uses_absolute_luminance_and_squared_direction_length() {
+        let mut fog = blend(true);
+        let accepts = |fog: &Halo4FogExtrasBlend| halo4_light_shaft_source(fog, &[]).is_some();
+        fog.shaft.tint = [0.0, 0.0, 0.001];
+        assert!(!accepts(&fog), "blue above the vector-length threshold but below the luminance threshold");
+        fog.shaft.tint = [0.0, -0.001, 0.0];
+        assert!(accepts(&fog));
+        fog.shaft.tint = [0.71516, -0.212671, 0.0];
+        assert!(!accepts(&fog), "opposing channels cancel before absolute value");
+        fog.shaft.tint = [1.0; 3];
+        fog.fog_light_direction = [0.00999, 0.0, 0.0];
+        assert!(!accepts(&fog));
+        fog.fog_light_direction = [0.01, 0.0, 0.0];
+        assert!(accepts(&fog), "a squared length equal to the threshold passes");
+        fog.fog_light_direction = [f32::NAN, 0.0, 0.0];
+        assert!(!accepts(&fog), "native requires an ordered squared length");
+        fog.fog_light_direction = [1.0, 0.0, 0.0];
+        fog.shaft.tint[0] = f32::NAN;
+        assert!(!accepts(&fog), "native requires an ordered luminance");
+        fog.shaft.tint = [1.0; 3];
+        fog.shaft.decay = f32::NAN;
+        assert!(!accepts(&fog), "native requires an ordered decay");
+        fog.shaft.decay = 0.8;
+        fog.shaft.intensity = f32::NAN;
+        assert!(!accepts(&fog), "native requires an ordered shaft weight");
+    }
+
     /// No fog light: the sun streams, its colour × the tint; with a fog
     /// light its direction and the tint alone (the control: the sun's
     /// direction is not the fog light's).
@@ -133,13 +168,17 @@ mod tests {
         assert!(halo4_light_shaft_source(&none, &sun).is_none(), "no shaft weight");
     }
 
-    /// The ray count: decay 0.6 reaches 1/256 in 11 steps (10.86); a decay
-    /// of 1 never does (100). Facing away: nothing (the control).
+    /// The regular branch preserves the unclamped count, including
+    /// Zanzibar's 25; the near-one branch writes 64 in both lanes.
     #[test]
     fn the_constants_follow_the_decay_and_facing() {
         assert_eq!(ray_samples(0.6), [11.0, 11.0]);
-        assert_eq!(ray_samples(0.99)[1], 64.0);
-        assert_eq!(ray_samples(1.0), [100.0, 100.0]);
+        assert_eq!(ray_samples(0.8), [25.0, 25.0]);
+        assert_eq!(ray_samples(0.99), [552.0, 64.0]);
+        assert!(ray_samples(0.9998)[0] > 64.0);
+        assert_eq!(ray_samples(0.99995), [64.0, 64.0]);
+        assert_eq!(ray_samples(1.0), [64.0, 64.0]);
+        assert_eq!(ray_samples(1.01), [64.0, 64.0]);
         let s = Halo4LightShaftSource { direction: [1.0, 0.0, 0.0], colour: [1.0; 3] };
         let shaft = blend(false).shaft;
         let c = halo4_light_shaft_constants(&s, &shaft, [0.8, 0.6, 0.0], Some([0.5, 0.4])).expect("in front");

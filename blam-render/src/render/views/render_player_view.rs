@@ -935,6 +935,14 @@ impl Halo3LevelState {
         self.exposure.lock().ok().and_then(|m| m.as_ref().map(|m| m.exposure))
     }
 
+    /// The CPU scene can survive a lost device. Its previous history
+    /// and convergence flag belong to the old exposure surfaces.
+    pub(super) fn reset_exposure_meter(&self) {
+        if let Ok(mut meter) = self.exposure.lock() {
+            *meter = None;
+        }
+    }
+
     /// Hold `stops` in the view's camera fx as the metered exposure (an
     /// auto level's only: a fixed one keeps its target).
     fn hold_metered(&self, stops: f32) {
@@ -3691,7 +3699,7 @@ mod tests {
 use std::sync::Mutex;
 
 use blam_sim::cubemaps::cubemap::ClusterCubemaps;
-use blam_sim::decorators::decorator_bake::decorator_bake_inputs_load;
+use blam_sim::decorators::decorator_bake::decorator_draw_inputs_load;
 use blam_sim::geometry::geometry_sampling::Sh9Light;
 use blam_sim::structures::structure_runtime_decals::runtime_decal_inputs_load;
 
@@ -3960,6 +3968,8 @@ pub struct Halo3Frame {
     pub targets: Option<(u32, Vec<TargetDesc>)>,
     /// FX's particles, also captured by `per_view`.
     pub effects: Option<Arc<Halo3Effects>>,
+    /// ODST placements whose effects are wired into the loaded frame.
+    pub(crate) placement_frame_effects: std::collections::HashSet<u32>,
     /// The flocks' boids placed as creatures with the objects (W4).
     pub flocks: Option<FlockPlacement>,
     /// The sky objects' instances, by sky index (F8-SKY): the view keeps
@@ -3973,6 +3983,8 @@ pub struct Halo3Frame {
 pub struct Halo3Effects {
     /// Each effect scenery set's place and scene instances.
     pub scenery: Vec<([f32; 3], Vec<u32>)>,
+    /// ODST particle instances by scenario placement, including projectile sets.
+    pub(crate) placement_particles: HashMap<u32, Vec<u32>>,
     /// Each weather effect's skya setting and scene instances.
     pub weather: Vec<(u16, Vec<u32>)>,
     pub feeds: Vec<Arc<SetFeed>>,
@@ -4335,7 +4347,11 @@ pub fn compose_halo3_layers(
         .with_objects(HALO3_EFFECT_OBJECTS)
         .with_water(Arc::new(water_setup.volumes.clone()))
         .with_object_collision(placed_objects);
-    let ripples = crate::render::render_water::load_ripples(&mut effect_loader, level, &provider, &water_setup.volumes, &mut out.notes, blam_sim::effects::ripples::RippleRules::Halo3);
+    let ripple_parts = effect_loader.ripple_parts(level, STILL_TIME);
+    if source.game == blam_tags::game::GameId::Halo3Odst {
+        out.frame.placement_frame_effects.extend(ripple_parts.iter().filter_map(|(index, _, _)| level.objects.get(*index).map(|object| object.placement)));
+    }
+    let ripples = Halo3Ripples::load_with(ripple_parts, &provider, &water_setup.volumes, &mut out.notes, blam_sim::effects::ripples::RippleRules::Halo3);
     if let Some(ripples) = &ripples {
         let first = RigTargets::halo3().base + RigTargets::descs().len() as u32 + 1;
         crate::render::render_water::wire_ripples(ripples, &mut water_setup, &provider, &tag_source, TargetRef::Frame(first), TargetRef::Frame(first + 1));
@@ -4351,7 +4367,8 @@ pub fn compose_halo3_layers(
         out.whole = place_decal_clusters(level, &assembly.decals, &systems, &mut scene.scene, span);
     }
     timings.step("decals");
-    let decorator_inputs = decorator_bake_inputs_load(&provider, level);
+    let decorator_inputs = decorator_draw_inputs_load(&provider, level);
+    out.notes.extend(decorator_inputs.warnings.iter().cloned());
     let models = decorator_models_load(&provider, &decorator_inputs);
     out.notes.extend(models.warnings.iter().cloned());
     // ODST-PURPLE: each cluster's decorators take the sun of the cluster's
@@ -4419,7 +4436,7 @@ pub fn compose_halo3_layers(
 
     // 4. FX's particles (before the rig, which takes no particle as a caster).
     let first_fx = (scene.scene.instances.len() as u32, scene.scene.meshes.len() as u32);
-    let effects = compose_effects(level, assembly, source, &mut provider, &mut scene.scene, &mut out.notes, &mut effect_loader);
+    let effects = compose_effects(level, assembly, source, &mut provider, &mut scene.scene, &mut out.notes, (&mut effect_loader, &mut out.frame.placement_frame_effects));
     scene.record_span("effects", first_fx.0, first_fx.1);
     sort_effects_with_the_scene(&mut scene.scene, first_fx.0);
     // W3's distortion target sits after the rig's targets.
@@ -4477,6 +4494,9 @@ pub fn compose_halo3_layers(
     let mut flares = halo3_flare_sources(level, &objects, &lights, 0.0, &provider);
     // PROJ: the flares of projectiles' own effects, which ride their flights.
     let projectile_flares = effect_loader.projectile_flares(level, blam_sim::game::game_time::STILL_TIME);
+    if source.game == blam_tags::game::GameId::Halo3Odst {
+        out.frame.placement_frame_effects.extend(projectile_flares.iter().filter_map(|flare| level.objects.get(flare.object as usize).map(|object| object.placement)));
+    }
     let moving_flares = crate::render::render_lens_flares::add_projectile_flares(&mut flares, &projectile_flares, &provider);
     out.notes.extend(flares.warnings.iter().cloned());
     let targets = RigTargets::halo3();
@@ -4538,14 +4558,21 @@ fn compose_effects(
     provider: &mut blam_sim::tag_files::BackendTags,
     scene: &mut Scene,
     notes: &mut Vec<String>,
-    loader: &mut EffectSceneryLoader<'_>,
+    (loader, frame_effects): (&mut EffectSceneryLoader<'_>, &mut std::collections::HashSet<u32>),
 ) -> Option<Halo3Effects> {
     let tag_source = source.tag_source();
-    // A still: each set at full detail, whatever the camera. Every created
-    // object's attached effects, not effect scenery's alone (F11-OBJECTS:
-    // [`HALO3_EFFECT_OBJECTS`]); `loader` is the compose's, which read the
-    // ripple parts first (H3-RIPPLE).
-    let mut sets: Vec<ParticleSet> = loader.sets(level, STILL_TIME, None);
+    let read_throttle = || blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(
+        &crate::host::loader(&source.host, &tag_source), &level.scenario.path, source.game,
+    );
+    let odst_throttle = if source.game == blam_tags::game::GameId::Halo3Odst { Some(read_throttle()) } else { None };
+    // Pre-roll from the set's still eye. ODST uses the level's throttle
+    // on that first advance because submit reads the saved location LOD.
+    // Read the attachments of every created object (F11-OBJECTS).
+    let mut sets: Vec<ParticleSet> = if let Some(throttle) = odst_throttle {
+        loader.sets_with_throttle(level, STILL_TIME, None, throttle)
+    } else {
+        loader.sets(level, STILL_TIME, None)
+    };
     notes.extend(loader.notes.iter().cloned());
     for set in &mut sets {
         if let Some(light) = set.object.and_then(|object| assembly.object_lights.get(object as usize)) {
@@ -4578,7 +4605,11 @@ fn compose_effects(
                                 let shared = shelter.get_or_insert_with(|| Arc::new(crate::effects::weather_particle_systems::weather_shelter_from_scene(scene)));
                                 set.shelter = Some(Arc::clone(shared));
                             }
-                            set.advance_still(STILL_TIME);
+                            if let Some(throttle) = odst_throttle {
+                                set.pre_roll(STILL_TIME, None, throttle);
+                            } else {
+                                set.advance_still(STILL_TIME);
+                            }
                             weather_settings.push(weather.setting);
                             sets.push(set);
                         }
@@ -4599,6 +4630,9 @@ fn compose_effects(
         .effect_parts(level, STILL_TIME)
         .into_iter()
         .map(|(object, mut part)| {
+            if odst_throttle.is_some() && let Some(owner) = level.objects.get(object) {
+                frame_effects.insert(owner.placement);
+            }
             if let (LevelPart::Beam(beam), Some(light)) = (&mut part, assembly.object_lights.get(object)) {
                 beam.lighting = ravi_constants(&light.light, 1.0);
             }
@@ -4606,26 +4640,37 @@ fn compose_effects(
         })
         .collect();
     // H3-SCREENFX: and their area screen effects.
+    if odst_throttle.is_some() {
+        frame_effects.extend(loader.screen_effect_owners(level, STILL_TIME).into_iter().filter_map(|index| level.objects.get(index).map(|object| object.placement)));
+    }
     let screen = blam_sim::effects::screen_effect::Halo3LevelScreen::read(loader.screen_effects(level, STILL_TIME), &crate::host::loader(&source.host, &tag_source), &level.scenario.path);
     notes.extend(loader.notes.iter().skip(notes_read).cloned());
     if sets.is_empty() && parts.is_empty() && screen.is_none() {
         return None;
     }
-    // H4-MANCANNON: every set pulses under the level's throttle.
-    let throttle = blam_sim::render::rasterizer_performance_throttles::level_particle_throttle(&crate::host::loader(&source.host, &tag_source), &level.scenario.path, source.game);
-    for set in &mut sets {
-        set.set_throttle(throttle);
+    if odst_throttle.is_none() {
+        let throttle = read_throttle();
+        for set in &mut sets {
+            set.set_throttle(throttle);
+        }
     }
     let origins: Vec<[f32; 3]> = sets.iter().map(ParticleSet::origin).collect();
+    let owners: Vec<_> = if odst_throttle.is_some() { sets[..scenery_sets].iter().map(|set| set.object).collect() } else { Vec::new() };
     let layer = EffectsLayer::attach(sets, scene, &built, Some(layer_targets().depth));
     notes.extend(layer.notes.iter().cloned());
     let scenery = (0..scenery_sets).map(|set| (origins[set], layer.instances_of(set).to_vec())).collect();
+    let mut placement_particles = HashMap::<u32, Vec<u32>>::new();
+    for (set, owner) in owners.into_iter().enumerate() {
+        if let Some(owner) = owner.and_then(|index| level.objects.get(index as usize)) {
+            placement_particles.entry(owner.placement).or_default().extend_from_slice(layer.instances_of(set));
+        }
+    }
     let weather = weather_settings.iter().enumerate().map(|(k, &setting)| (setting, layer.instances_of(scenery_sets + k).to_vec())).collect();
     let volumes = Halo3LevelVolumes::attach(parts, scene, Some(layer_targets().depth));
     if let Some(volumes) = &volumes {
         notes.extend(volumes.notes.iter().cloned());
     }
-    Some(Halo3Effects { scenery, weather, feeds: layer.feeds.clone(), counts: layer.counts, volumes, screen })
+    Some(Halo3Effects { scenery, placement_particles, weather, feeds: layer.feeds.clone(), counts: layer.counts, volumes, screen })
 }
 
 #[cfg(test)]

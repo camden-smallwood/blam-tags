@@ -28,7 +28,7 @@
 //! Route B (snapshots through a registered native texture) is not built yet.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::interface::chud::chud_rasterizer::{HudFrame, HudRenderer};
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
@@ -51,11 +51,14 @@ use crate::render::views::render_object_view::ObjectFrame;
 use crate::render::views::render_object_view::draw_object;
 use crate::render::screen_postprocess::{HeldPicture, SCREEN_WGSL};
 
-/// The HDR target's format.
+/// The HDR target format for synthetic and object views.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The LDR target's format: sRGB-encoded by the tone map, not an `*Srgb`
 /// format, so read-back and the last pass see the encoded bytes.
 pub const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+const COLOR_TARGET_USAGE: wgpu::TextureUsages =
+    wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TEXTURE_BINDING).union(wgpu::TextureUsages::COPY_SRC);
 
 /// Frames a view's targets are kept after it was last drawn.
 const VIEW_KEEP_FRAMES: u64 = 120;
@@ -172,6 +175,11 @@ struct ViewTargets {
     tonemap_group: wgpu::BindGroup,
     blit_group: wgpu::BindGroup,
     last_frame: u64,
+    /// Pins the scene's address for the presentation gate without keeping
+    /// a closed level alive. A time-zero scene need not have a timed copy.
+    level: Weak<LevelScene>,
+    /// A validation failure stops just this scene on these attachments.
+    level_failure: Option<String>,
     /// The level it last drew and its copy at a moment ([`timed_scene`]).
     timed: Option<(Arc<LevelScene>, Scene)>,
     /// The override scene it last drew and its copy at a moment ([`timed_override`]).
@@ -201,7 +209,39 @@ struct ViewTargets {
     held: Option<HeldPicture>,
 }
 
-/// A copy of a view's last shown picture and the bind group that blits it.
+impl ViewTargets {
+    /// Start a fresh meter and gate on a different level. In-flight reads
+    /// describe the old scene, even if both levels use the same format.
+    fn switch_level(&mut self, scene: Option<&Arc<LevelScene>>) {
+        let next = scene.map(Arc::downgrade).unwrap_or_default();
+        if !self.level.ptr_eq(&next) {
+            self.level = next;
+            self.level_failure = None;
+            self.timed = None;
+            self.timed_override = None;
+            self.exposure = Default::default();
+            self.label_probe = None;
+            self.gate = Default::default();
+            self.shown = scene.is_none();
+            self.pictured = false;
+            // The same CPU scene can arrive on a new GPU. Discard the
+            // old convergence bracket and history with its read-backs:
+            // an empty batch would otherwise report "settled" immediately.
+            if let Some(scene) = scene {
+                if let Some(halo3) = &scene.halo3 {
+                    halo3.state.reset_exposure_meter();
+                }
+                if let Some(reach) = &scene.reach {
+                    *reach.exposure.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+                if let Some(halo4) = &scene.halo4 {
+                    *halo4.exposure_meter.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+            }
+        }
+    }
+}
+
 /// The viewport's shaders, layouts and pipelines.
 struct Pipelines {
     scene_layout: wgpu::BindGroupLayout,
@@ -225,12 +265,12 @@ pub struct ViewportResources {
     target_failure: Option<String>,
     /// B-2's caches, made the first time a level is drawn.
     caches: Option<ResourceCaches>,
-    /// A validation error drawing a level, by view: that view draws its
-    /// level no more; another view (another game in a split) still draws.
-    level_failures: HashMap<u64, String>,
     /// What the last level frame did (draws, instances, draws waiting on a
     /// pipeline still being built).
     last_stats: Option<FrameStats>,
+    /// Which level view the stats describe. A ready draw may still be
+    /// behind the first-frame exposure gate.
+    last_level_view: Option<u64>,
     /// The view time the last level frame drew its scene at.
     last_level_time: Option<f32>,
     /// The object views' draws whose stages are registered (SW-1).
@@ -395,8 +435,8 @@ impl ViewportResources {
             views: HashMap::new(),
             target_failure: None,
             caches: None,
-            level_failures: HashMap::new(),
             last_stats: None,
+            last_level_view: None,
             last_level_time: None,
             registered_draws: HashSet::new(),
             failed_draws: HashMap::new(),
@@ -437,11 +477,10 @@ impl ViewportResources {
     }
 
     /// Let go of what is kept by view for views whose targets are gone:
-    /// their stats, level failures and full-screen slots.
+    /// their stats and full-screen slots.
     fn forget_gone_views(&mut self) {
         let alive = &self.views;
         self.object_stats.retain(|view, _| alive.contains_key(view));
-        self.level_failures.retain(|view, _| alive.contains_key(view));
         if let Some(caches) = &mut self.caches {
             caches.shaders.retain_views(|view| alive.contains_key(&view));
         }
@@ -656,13 +695,13 @@ impl ViewportResources {
         self.last_stats.as_ref()
     }
 
-    /// Whether the last level frame drew everything it meant to: no draw
-    /// waited on a pipeline and none is still being built. A frame drawn
-    /// while pipelines build leaves those draws out (the picture is the
-    /// clear colour until they land).
+    /// Whether the last level frame drew everything it meant to, finished
+    /// its initial metering and reached the viewport.
     #[cfg(any(test, feature = "test-support"))]
     pub fn level_settled(&self) -> bool {
-        self.pipelines_pending() == 0 && self.last_stats.as_ref().is_some_and(|stats| stats.draws_waiting == 0)
+        self.pipelines_pending() == 0
+            && self.last_stats.as_ref().is_some_and(|stats| !stats.picture_held && stats.draws_waiting == 0)
+            && self.last_level_view.and_then(|id| self.views.get(&id)).is_some_and(|view| view.shown && view.pictured)
     }
 
     /// The view time (`ViewConstants::time`) the last level frame drew its
@@ -676,13 +715,13 @@ impl ViewportResources {
     /// Why a level could not be drawn in some view, if so.
     #[cfg(any(test, feature = "test-support"))]
     pub fn level_failure(&self) -> Option<&str> {
-        self.level_failures.values().next().map(String::as_str)
+        self.views.values().find_map(|view| view.level_failure.as_deref())
     }
 
     /// Why view `view`'s level could not be drawn, if so.
     #[cfg(any(test, feature = "test-support"))]
     pub fn level_failure_of(&self, view: u64) -> Option<&str> {
-        self.level_failures.get(&view).map(String::as_str)
+        self.views.get(&view)?.level_failure.as_deref()
     }
 
     /// Views with targets alive.
@@ -713,16 +752,15 @@ impl ViewportResources {
         GpuTexture { texture, view, format, size: [size[0], size[1], 1], mips: 1 }
     }
 
-    fn make_view(&self, pipelines: &Pipelines, size: [u32; 2]) -> ViewTargets {
-        let target = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
-        let hdr = self.texture("next host hdr", size, HDR_FORMAT, target);
+    fn make_view(&self, pipelines: &Pipelines, size: [u32; 2], hdr_format: wgpu::TextureFormat) -> ViewTargets {
+        let hdr = self.texture("next host hdr", size, hdr_format, COLOR_TARGET_USAGE);
         let depth = self.texture(
             "next host depth",
             size,
             self.depth_format,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
-        let ldr = self.texture("next host ldr", size, LDR_FORMAT, target);
+        let ldr = self.texture("next host ldr", size, LDR_FORMAT, COLOR_TARGET_USAGE);
         let device = &self.gpu.device;
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("next host scene"),
@@ -755,6 +793,8 @@ impl ViewportResources {
             tonemap_group,
             blit_group,
             last_frame: 0,
+            level: Weak::new(),
+            level_failure: None,
             timed: None,
             timed_override: None,
             owner: None,
@@ -793,24 +833,28 @@ impl ViewportResources {
     /// HDR and depth, then the tone map into LDR.
     pub fn prepare(&mut self, call: &ViewCallback, encoder: &mut wgpu::CommandEncoder) {
         self.release_queued();
-        if !self.ensure_view(call.view, call.size_px, call.frame_nr, call.owner) {
+        let hdr_format = call.level.as_ref().map_or(HDR_FORMAT, |level| level.frame.hdr_format(&self.gpu));
+        if !self.ensure_view(call.view, call.size_px, call.frame_nr, call.owner, hdr_format) {
             return;
         }
         // The synthetic scene is whole every frame (POP-IN's gate is a level's).
         if call.level.is_none()
             && let Some(view) = self.views.get_mut(&call.view)
         {
+            view.switch_level(None);
             view.shown = true;
+            view.pictured = false;
+            view.held = None;
+            view.gate = Default::default();
         }
         // A level's warm-up targets: small, the view's formats.
         if call.level.is_some() && self.views.get(&call.view).is_some_and(|view| view.warm.is_none()) {
-            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
             let size = crate::render::views::render_view_present::WARM_SIZE;
             let warm = SceneTargets {
                 size,
-                hdr: self.texture("next host warm hdr", size, HDR_FORMAT, usage),
+                hdr: self.texture("next host warm hdr", size, hdr_format, COLOR_TARGET_USAGE),
                 depth: self.texture("next host warm depth", size, self.depth_format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING),
-                ldr: self.texture("next host warm ldr", size, LDR_FORMAT, usage),
+                ldr: self.texture("next host warm ldr", size, LDR_FORMAT, COLOR_TARGET_USAGE),
             };
             if let Some(view) = self.views.get_mut(&call.view) {
                 view.warm = Some(warm);
@@ -827,18 +871,10 @@ impl ViewportResources {
                     *problems.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = problem;
                 }
             };
-            if let Some(failure) = self.level_failures.get(&call.view) {
-                report(Some(format!("the level could not be drawn: {failure}")));
-                return;
-            }
             // Another level than the one shown: its picture is held until
             // the new one's gate opens (a second reload in that time keeps
             // the first hold, the last picture shown).
-            if let Some(view) = self.views.get(&call.view)
-                && !view.gate.is_for(Arc::as_ptr(&level.scene) as usize)
-                && view.pictured
-                && view.shown
-            {
+            if view.level.as_ptr() != Arc::as_ptr(&level.scene) && view.pictured && view.shown {
                 let held = self.hold_picture(pipelines, &view.targets.ldr, encoder);
                 if let Some(view) = self.views.get_mut(&call.view) {
                     view.held = Some(held);
@@ -847,6 +883,11 @@ impl ViewportResources {
             let Some(view) = self.views.get_mut(&call.view) else {
                 return;
             };
+            view.switch_level(Some(&level.scene));
+            if let Some(failure) = &view.level_failure {
+                report(Some(format!("the level could not be drawn: {failure}")));
+                return;
+            }
             let overlay = &mut self.overlay;
             let gpu = &self.gpu;
             let caches = self.caches.get_or_insert_with(|| new_caches(gpu, self.repaint.as_ref(), self.decoders, self.tag_host.as_ref()));
@@ -862,9 +903,7 @@ impl ViewportResources {
             let exposure = &mut view.exposure;
             let label_probe = &mut view.label_probe;
             let gate = &mut view.gate;
-            let shown = &mut view.shown;
-            let pictured = &mut view.pictured;
-            let held = &mut view.held;
+            let was_shown = view.shown;
             let warm_targets = view.warm.as_ref();
             let drawn = with_error_scope(gpu, || {
                 // The frame writes the uniform ring and the instance records
@@ -885,11 +924,15 @@ impl ViewportResources {
                 // snaps to the converged exposure instead, and the view
                 // waits for it: a still camera's first frame shows the
                 // settled exposure, not a ramp.
-                let halo3 = level.scene.halo3.as_ref().filter(|_| level.scene_override.is_none());
+                // Debug frames with no exposure pass cannot supply a meter
+                // reading. An edited scene also uses scene_override, and
+                // still has the complete game frame including the meter.
+                let meter = level.frame.target_named(crate::render::views::render_player_view::EXPOSURE_TARGET_NAME).is_some();
+                let halo3 = level.scene.halo3.as_ref().filter(|_| meter);
                 let mut exposure_settled = true;
                 if let Some(halo3) = halo3 {
                     let measured = exposure.collect(gpu);
-                    if *shown {
+                    if was_shown {
                         halo3.state.meter_exposure(&measured);
                     } else {
                         exposure_settled = halo3.state.snap_exposure(&measured);
@@ -897,21 +940,25 @@ impl ViewportResources {
                 }
                 // Reach's, the same meter over its own exposure surface
                 // (`reach::level_frame::exposure_shader`).
-                let reach = level.scene.reach.as_ref().filter(|_| level.scene_override.is_none());
+                let reach = level.scene.reach.as_ref().filter(|_| meter);
                 if let Some(reach) = reach {
                     let measured = exposure.collect(gpu);
-                    if *shown {
+                    if was_shown {
                         reach.meter_exposure(&measured);
                     } else {
                         exposure_settled = reach.snap_exposure(&measured);
+                        // Reach distributes its current exposure to the
+                        // materials at frame construction, before prepare.
+                        // Apply this snap before recording its measurement.
+                        reach.view_camera_fx();
                     }
                 }
                 // Halo 4's and H2AMP's (H4-EXPOSURE), over their own surface
                 // and `calculate_new_value` (`games::halo4::exposure`).
-                let halo4 = level.scene.halo4.as_ref().filter(|_| level.scene_override.is_none());
+                let halo4 = level.scene.halo4.as_ref().filter(|_| meter);
                 if let Some(halo4) = halo4 {
                     let measured = exposure.collect(gpu);
-                    if *shown {
+                    if was_shown {
                         halo4.meter_exposure(&measured);
                     } else {
                         exposure_settled = halo4.snap_exposure(&measured);
@@ -934,16 +981,18 @@ impl ViewportResources {
                     gate,
                     crate::render::views::render_object_view::submit_through,
                 );
-                *shown = gate.shown() && (*shown || exposure_settled);
-                if *shown {
-                    *pictured = true;
-                    *held = None;
+                if stats.picture_held {
+                    // No pass ran. The scratch meter and depth can still
+                    // belong to another view. Keep the previous picture
+                    // intact, including its overlays.
+                    return (stats, was_shown && view.pictured);
                 }
-                if let Some(report) = &level.gate {
-                    *report.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = gate.report();
-                }
-                if (halo3.is_some() || reach.is_some() || halo4.is_some_and(|h| h.exposure_stages.is_some()))
-                    && let Some(texture) = crate::render::camera_fx_settings::exposure_texture(gpu, caches, &level.frame, targets.size)
+                // During pipeline compilation a partially drawn view can
+                // have a valid exposure surface containing only its sky.
+                // Start the meter with complete scene measurements.
+                if stats.draws_waiting == 0
+                    && (halo3.is_some() || reach.is_some() || halo4.is_some_and(|h| h.exposure_stages.is_some()))
+                    && let Some(texture) = crate::render::camera_fx_settings::exposure_texture(gpu, caches, &level.frame, targets)
                 {
                     exposure.copy(gpu, encoder, &texture);
                 }
@@ -963,20 +1012,38 @@ impl ViewportResources {
                         .probe(gpu, encoder, targets, &camera_view, request);
                 }
                 crate::render::views::render_object_view::submit_through(gpu, encoder);
-                stats
+                (stats, gate.shown() && (was_shown || exposure_settled))
             });
             caches.set_owner(None);
             caches.set_view(None);
             match drawn {
-                Ok(stats) => {
+                Ok((stats, shown)) => {
+                    view.shown = shown;
+                    if shown {
+                        view.pictured = true;
+                        view.held = None;
+                    }
+                    if let Some(report) = &level.gate {
+                        // A whole draw can precede the first settled meter
+                        // reading. The host must keep repainting until blit.
+                        let mut current = gate.report();
+                        current.shown = shown;
+                        *report.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = current;
+                    }
                     caches.end_frame();
                     report(crate::render::views::render_object_view::frame_problems(&stats));
+                    if !stats.picture_held {
+                        self.last_level_time = Some(drawn_at);
+                    }
                     self.last_stats = Some(stats);
-                    self.last_level_time = Some(drawn_at);
+                    self.last_level_view = Some(call.view);
                 }
                 Err(error) => {
+                    if view.held.is_some() {
+                        view.shown = false;
+                    }
                     report(Some(format!("the level could not be drawn: {error}")));
-                    self.level_failures.insert(call.view, error.to_string());
+                    view.level_failure = Some(error.to_string());
                 }
             }
             return;
@@ -1032,11 +1099,11 @@ impl ViewportResources {
         }
     }
 
-    /// Make sure view `id` has targets of `size_px` (clamped to the device),
+    /// Make sure view `id` has targets of `size_px` (clamped to the device) and `hdr_format`,
     /// letting go of views not drawn for a while, and mark it drawn in
     /// `frame_nr`. False when nothing can be drawn: the pipelines or a
     /// view's targets failed.
-    fn ensure_view(&mut self, id: u64, size_px: [u32; 2], frame_nr: u64, owner: Option<u64>) -> bool {
+    fn ensure_view(&mut self, id: u64, size_px: [u32; 2], frame_nr: u64, owner: Option<u64>, hdr_format: wgpu::TextureFormat) -> bool {
         if self.pipelines.is_err() || self.target_failure.is_some() {
             return false;
         }
@@ -1048,13 +1115,26 @@ impl ViewportResources {
         };
         let max = self.gpu.limits.max_texture_dimension_2d.max(1);
         let size = [size_px[0].clamp(1, max), size_px[1].clamp(1, max)];
-        if self.views.get(&id).is_none_or(|view| view.targets.size != size) {
-            match with_error_scope(&self.gpu, || self.make_view(pipelines, size)) {
+        if self.views.get(&id).is_none_or(|view| view.targets.size != size || view.targets.hdr.format != hdr_format) {
+            match with_error_scope(&self.gpu, || self.make_view(pipelines, size, hdr_format)) {
                 Ok(mut view) => {
-                    // A resize keeps the view's read-backs in flight.
                     if let Some(old) = self.views.remove(&id) {
-                        view.exposure = old.exposure;
-                        view.label_probe = old.label_probe;
+                        // Keep the read-backs for a resize of the same
+                        // scene. A format change starts a fresh meter.
+                        if old.targets.hdr.format == hdr_format {
+                            view.level = old.level;
+                            view.exposure = old.exposure;
+                            view.label_probe = old.label_probe;
+                            view.shown = old.shown;
+                        }
+                        // The normalized blit scales the previous LDR to
+                        // any new size. A second resize during warm-up must
+                        // carry the original hold, never an empty target.
+                        view.held = if old.pictured && old.shown {
+                            Some(HeldPicture { texture: old.targets.ldr, group: old.blit_group })
+                        } else {
+                            old.held
+                        };
                     }
                     self.views.insert(id, view);
                 }
@@ -1082,7 +1162,7 @@ impl ViewportResources {
     /// draws are not stopped by it.
     pub fn prepare_object(&mut self, object: &ObjectFrame, view: u64, size_px: [u32; 2], frame_nr: u64, owner: Option<u64>, encoder: &mut wgpu::CommandEncoder) {
         self.release_queued();
-        if !self.ensure_view(view, size_px, frame_nr, owner) {
+        if !self.ensure_view(view, size_px, frame_nr, owner, HDR_FORMAT) {
             object.set_report(None, Some(self.failure().unwrap_or("the view's targets could not be made").to_owned()), 0);
             return;
         }
@@ -1102,6 +1182,9 @@ impl ViewportResources {
         // The loading card counts the model's shaders from what the cache
         // held before its first frame (`present`).
         if let Some(targets) = self.views.get_mut(&view) {
+            targets.switch_level(None);
+            targets.pictured = false;
+            targets.held = None;
             targets.gate.count_shaders_from(object.frame.geometry_id as usize, caches.pipelines.len());
         }
         let Some(targets) = self.views.get(&view).map(|view| &view.targets) else {
@@ -1127,8 +1210,9 @@ impl ViewportResources {
         // Shown once a frame of these draws leaves nothing out (POP-IN):
         // until then the view's loading card.
         if let (Ok(stats), Some(targets)) = (&drawn, self.views.get_mut(&view)) {
-            targets.gate.note(object.frame.geometry_id as usize, stats, None, true, caches.pipelines.pending(), caches.textures.pending());
-            targets.gate.note_shaders(caches.pipelines.len(), caches.pipelines.pending());
+            let pending = caches.pipelines.pending();
+            targets.gate.note_shaders(caches.pipelines.len(), pending);
+            targets.gate.note(object.frame.geometry_id as usize, stats, None, true, pending, caches.textures.pending());
             targets.shown = targets.gate.shown();
         }
         match drawn {
@@ -1219,6 +1303,372 @@ fn panic_detail(panic: &(dyn std::any::Any + Send)) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rasterizer::rasterizer_errors::GpuError;
+    use crate::rasterizer::rasterizer_readback::read_back_rgba8;
+    use crate::rasterizer::rasterizer_shader_definitions::{ShaderStage, StageSource};
+    use crate::render::render_stages::{ClearValues, StageDesc, StageKind, TargetRef, TargetSet};
+    use crate::render::views::render_player_view_halo4::STATIC_LIGHTING;
+    use wgpu::TextureFormat::{Rg11b10Ufloat, Rgba16Float};
+
+    fn clear_frame(packed_preference: bool, color: [f64; 4]) -> ViewCallback {
+        let mut level = frame_at(&level(0.0), 0.0);
+        level.frame = FrameDesc::default();
+        let clear = |target| StageDesc {
+            targets: TargetSet { color: vec![target], ..Default::default() },
+            clear: Some(ClearValues { color: Some(color), depth: None, stencil: None }),
+            ..Default::default()
+        };
+        let mut hdr = clear(TargetRef::Hdr);
+        if packed_preference {
+            hdr.kind = StageKind::Draw;
+            hdr.entry = STATIC_LIGHTING;
+        }
+        level.frame.stages = vec![hdr, clear(TargetRef::Ldr)];
+        level.warm = Some(Arc::new(VisibleSet::default()));
+        ViewCallback {
+            view: 1,
+            size_px: [8, 4],
+            uniforms: SceneUniforms { view_proj: [0.0; 16], eye: [0.0; 4], light: [0.0; 4] },
+            frame_nr: 1,
+            level: Some(level),
+            owner: None,
+        }
+    }
+
+    fn prepare_frame(viewport: &mut ViewportResources, call: &ViewCallback) {
+        let gpu = viewport.gpu.clone();
+        with_error_scope(&gpu, || {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            viewport.prepare(call, &mut encoder);
+            gpu.queue.submit([encoder.finish()]);
+        }).expect("hosted frame validates");
+        assert_eq!(viewport.failure(), None);
+        assert_eq!(viewport.level_failure_of(call.view), None);
+    }
+
+    fn paint_frame(viewport: &ViewportResources, call: &ViewCallback) -> Vec<u8> {
+        let gpu = &viewport.gpu;
+        let output = with_error_scope(gpu, || {
+            let output = viewport.texture("hosted test picture", call.size_px, LDR_FORMAT, COLOR_TARGET_USAGE);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &output.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::GREEN), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            }).forget_lifetime();
+            viewport.paint(call.view, &mut pass);
+            drop(pass);
+            gpu.queue.submit([encoder.finish()]);
+            output
+        }).expect("hosted blit validates");
+        read_back_rgba8(gpu, &output)
+    }
+
+    #[test]
+    fn a_resize_holds_the_last_picture_while_the_next_lookup_decodes() {
+        use blam_sim::bitmaps::bitmap_images::Image;
+        use crate::render::color_grading_halo4::GradingLookup;
+        use crate::render::render_instance::DrawableTags;
+        use crate::render::render_mesh::{MeshEntry, MeshId};
+        use crate::render::screen_postprocess_halo2::{screen_instance, screen_quad};
+        use crate::render::screen_postprocess_halo4::BloomGrading;
+        use crate::render::views::object_view_halo4::{COMPOSITE, H4Composite, H4CompositeSettings, grading_texture, set_level_composite};
+        use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId};
+
+        let Some(gpu) = crate::harness::device::gpu_for("resize during grading upload") else { return };
+        let mut viewport = ViewportResources::new(gpu, LDR_FORMAT);
+        let mut call = clear_frame(false, [1.0, 0.0, 0.0, 1.0]);
+        let level = call.level.as_mut().unwrap();
+        level.warm = None;
+        let settings = H4CompositeSettings::new(&Default::default(), None);
+        let scene = &mut Arc::get_mut(&mut level.scene).expect("unique scene").scene;
+        scene.meshes.push(MeshEntry { desc: screen_quad(&[MaterialId(0)]) });
+        scene.instances.push(screen_instance(MeshId(0)));
+        scene.materials.push(MaterialEntry { passes: Arc::new(H4Composite::for_level(&settings, None, None, false)) });
+        level.visible.instances.push((0, 1.0));
+        prepare_frame(&mut viewport, &call);
+        let red = [255, 0, 0, 255];
+        assert_eq!(paint_frame(&viewport, &call), red.repeat(32));
+        let old_picture = viewport.views[&call.view].targets.ldr.texture.clone();
+
+        let (done, ready) = std::sync::mpsc::channel();
+        viewport.repaint_on_pipelines(Arc::new(move || { let _ = done.send(()); }));
+        viewport.decode_textures_on_workers(1);
+        let blue = [0, 0, 255, 255];
+        let lookup = GradingLookup {
+            texture: grading_texture(Some(Arc::new(Image::volume_of(1, 1, 1, blue.to_vec())))),
+            bloom: BloomGrading::from_rgba([1; 3], &blue, [0.0; 3], [0.5; 3]),
+        };
+        let stage = &mut call.level.as_mut().unwrap().frame.stages[1];
+        stage.entry = COMPOSITE;
+        stage.select.tags = DrawableTags::SCREEN;
+        set_level_composite(stage, settings.filmic, &[(&lookup, 1.0)], &Default::default(), None);
+        call.size_px = [13, 7];
+        call.frame_nr += 1;
+        prepare_frame(&mut viewport, &call);
+        let waiting = viewport.last_stats().unwrap();
+        assert!(waiting.picture_held && waiting.waiting_textures > 0, "{waiting:?}");
+        assert_eq!(paint_frame(&viewport, &call), red.repeat(13 * 7));
+        assert_eq!(viewport.views[&call.view].held.as_ref().unwrap().texture.texture, old_picture);
+        // A second resize while waiting must not replace the original hold
+        // with the unwritten LDR of the intermediate size.
+        call.size_px = [5, 3];
+        assert!(viewport.ensure_view(call.view, call.size_px, call.frame_nr, call.owner, HDR_FORMAT));
+        assert_eq!(paint_frame(&viewport, &call), red.repeat(15));
+        ready.recv_timeout(std::time::Duration::from_secs(30)).expect("a pipeline or the lookup landed");
+        for _ in 0..12 {
+            call.frame_nr += 1;
+            prepare_frame(&mut viewport, &call);
+            if viewport.views[&call.view].shown {
+                break;
+            }
+            viewport.caches.as_ref().unwrap().pipelines.wait_idle();
+            if viewport.caches.as_ref().unwrap().textures.pending() != 0 {
+                ready.recv_timeout(std::time::Duration::from_secs(30)).expect("the lookup decoded");
+            }
+        }
+        assert!(viewport.views[&call.view].held.is_none());
+        assert_eq!(paint_frame(&viewport, &call), blue.repeat(15));
+    }
+
+    #[test]
+    fn a_recovered_auto_level_measures_the_new_view_before_showing() {
+        use crate::main::main_game::{LevelRequest, LoadedLevel, load_level};
+        use crate::render::render::{LevelMoment, advance_level};
+        use crate::render::render_debug_structure::DebugColour;
+        use crate::render::render_layer_filter::{LevelLayers, layered_frame, visible_level_layered};
+        use blam_sim::structures::cluster_partitions::engine_point;
+        use blam_tags::game::GameId;
+
+        let game = GameId::Halo4;
+        let tags = crate::render::render::level_tests::kit_tags(game);
+        let file = tags.join("levels/multi/ca_gore_valley/ca_gore_valley.scenario");
+        if !file.exists() {
+            blam_tags::test_kits::skip_missing("BLAM_TEST_H4EK", &file);
+            return;
+        }
+        let Some(original) = crate::harness::device::gpu_for("recovered auto exposure") else { return };
+        let replacement = Gpu::windowless_with_features(Gpu::WANTED - wgpu::Features::RG11B10UFLOAT_RENDERABLE).expect("a replacement GPU");
+        assert_ne!(replacement.id, original.id);
+        let load = || load_level(LevelRequest {
+            host: crate::host::test_host(),
+            tags_root: tags.clone(),
+            kit_root: None,
+            game,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            scenario: r"levels\multi\ca_gore_valley\ca_gore_valley".into(),
+            document: None,
+            selection: None,
+        }).expect("Gore Valley loads");
+        let first_picture = |gpu: &Gpu, loaded: &LoadedLevel, camera: FlyingCamera, size, patched: bool| {
+            let mut viewport = ViewportResources::new(gpu, LDR_FORMAT);
+            let mut call = clear_frame(false, [0.0; 4]);
+            let visible = visible_level_layered(&loaded.level, &loaded.scene, &camera, size, false, &mut Default::default(), LevelLayers::ALL_ON);
+            advance_level(&loaded.scene, &camera, size, LevelMoment::still(0.0));
+            let mut level = frame_at(&loaded.scene, 0.0);
+            level.camera = camera;
+            level.visible = visible.visible;
+            // The editor supplies a scene override after a live transform edit.
+            // Here all the transforms are identical, so every pixel must match.
+            level.scene_override = patched.then(|| Arc::new(scene_at(&loaded.scene.scene, 0.0)));
+            let report = Arc::default();
+            level.gate = Some(Arc::clone(&report));
+            call.size_px = size;
+            call.level = Some(level);
+            let part = loaded.scene.halo4.as_ref().unwrap();
+            assert!(part.camera_fx.as_ref().unwrap().values(None).exposure.auto && part.exposure_stages.is_some());
+            let mut complete = 0;
+            for frame_nr in 1..=128 {
+                call.frame_nr = frame_nr;
+                call.level.as_mut().unwrap().frame = layered_frame(&loaded.scene, DebugColour::Game, LevelLayers::ALL_ON);
+                prepare_frame(&mut viewport, &call);
+                gpu.wait_idle();
+                let stats = viewport.last_stats().unwrap();
+                let shown = report.lock().unwrap().shown;
+                assert_eq!(shown, viewport.views[&call.view].shown);
+                if !stats.picture_held && stats.draws_waiting == 0 {
+                    complete += 1;
+                    if complete == 1 {
+                        assert!(!shown, "a complete draw precedes the first exposure read-back");
+                    }
+                }
+                if shown {
+                    let meter = part.exposure_meter.lock().unwrap();
+                    let meter = meter.as_ref().expect("the view metered its own scene");
+                    assert!(meter.settled && complete > 1);
+                    eprintln!("Gore Valley {size:?} at {:?}: {} stops, {complete} complete frames, patched {patched}", camera.position, meter.exposure);
+                    return (meter.exposure, paint_frame(&viewport, &call));
+                }
+                viewport.caches.as_ref().unwrap().pipelines.wait_idle();
+            }
+            panic!("the hosted exposure never settled: {:?}", viewport.last_stats());
+        };
+        let bright = FlyingCamera { position: engine_point([-29.86, -2.83, -2.1]), yaw: 0.0, pitch: 0.0, fov_y: 1.0, speed: 1.0 };
+        let dark = FlyingCamera { position: engine_point([-20.0, 19.0, -1.0]), yaw: std::f32::consts::PI, ..bright };
+        let scene = load();
+        let reference = load();
+        for size in [[640, 360], [480, 270]] {
+            let (snow, _) = first_picture(original, &scene, bright, size, false);
+            let (resumed, picture) = first_picture(&replacement, &scene, dark, size, false);
+            let (edited, edit_picture) = first_picture(&replacement, &scene, dark, size, true);
+            // A synchronous settle at the same resolution provides the
+            // reference independently of the hosted read-back queue. The
+            // two sizes have different /64 bloom and meter inputs.
+            let visible = visible_level_layered(&reference.level, &reference.scene, &dark, size, false, &mut Default::default(), LevelLayers::ALL_ON);
+            advance_level(&reference.scene, &dark, size, LevelMoment::still(0.0));
+            let part = reference.scene.halo4.as_ref().unwrap();
+            *part.exposure_meter.lock().unwrap() = None;
+            let mut caches = ResourceCaches::new(&replacement, Budget::default());
+            let targets = SceneTargets::new(&replacement, size);
+            let expected = part.settle_exposure(|_| {
+                let frame = layered_frame(&reference.scene, DebugColour::Game, LevelLayers::ALL_ON);
+                crate::render::render::draw_until_ready(&replacement, &frame, &reference.scene.scene, &visible.visible, &mut caches, &dark.view(size), &targets);
+                crate::render::camera_fx_settings::read_exposure(&replacement, &mut caches, &frame, &targets)
+            }).expect("the still view meters");
+            *part.exposure_meter.lock().unwrap() = None;
+            let (fresh, control) = first_picture(&replacement, &reference, dark, size, false);
+            assert_eq!(fresh, expected, "the hosted view agrees with synchronous metering at {size:?}");
+            assert_eq!(snow, -0.5);
+            assert!(fresh > snow, "the two views require different exposures: {fresh}, {snow}");
+            if size == [640, 360] {
+                // The brightening measured by Baboon's 640×360 interior fixture.
+                assert!(fresh > 0.1, "{fresh}");
+            }
+            for (stops, image) in [(resumed, picture), (edited, edit_picture)] {
+                assert_eq!(stops, fresh);
+                assert_eq!(image.len(), control.len());
+                assert_eq!(image.iter().zip(&control).filter(|(left, right)| left != right).count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn hosted_same_size_hdr_switch_holds_picture_and_reuses_new_targets() {
+        let Some(gpu) = crate::harness::device::gpu_for("hosted_same_size_hdr_switch_holds_picture_and_reuses_new_targets") else { return };
+        if !gpu.packed_hdr_targets() {
+            eprintln!("skipped: the device cannot render packed HDR");
+            return;
+        }
+        let mut viewport = ViewportResources::new(gpu, LDR_FORMAT);
+        let legacy = clear_frame(false, [1.0, 0.0, 0.0, 1.0]);
+        let red = [255, 0, 0, 255].repeat(32);
+        let blue = [0, 0, 255, 255].repeat(32);
+        prepare_frame(&mut viewport, &legacy);
+        let old = &viewport.views[&legacy.view];
+        assert!(old.shown);
+        assert_eq!(old.targets.hdr.format, Rgba16Float);
+        assert_eq!(old.warm.as_ref().unwrap().hdr.format, Rgba16Float);
+        assert_eq!(paint_frame(&viewport, &legacy), red);
+        let old_picture = old.targets.ldr.texture.clone();
+
+        let mut packed = clear_frame(true, [0.0, 0.0, 1.0, 1.0]);
+        packed.frame_nr += 1;
+        let frame = &mut packed.level.as_mut().unwrap().frame;
+        let shader = ShaderStage {
+            label: "hosted HDR switch test",
+            source: StageSource::Wgsl("@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 0.0, 1.0, 1.0); }".into()),
+            entry: "fs".into(),
+        };
+        // The warm-up's first request always returns Pending, even if its
+        // worker finishes before the foreground frame requests it again.
+        frame.stages.push(StageDesc {
+            name: "hosted HDR switch test",
+            kind: StageKind::FullScreen(shader.id()),
+            targets: TargetSet { color: vec![TargetRef::Hdr], ..Default::default() },
+            ..Default::default()
+        });
+        frame.shaders.push(shader);
+        viewport.views.get_mut(&legacy.view).unwrap().level_failure = Some("old frame failed".into());
+        prepare_frame(&mut viewport, &packed);
+        let waiting = &viewport.views[&packed.view];
+        assert_eq!(waiting.targets.size, legacy.size_px);
+        assert_eq!(waiting.targets.hdr.format, Rg11b10Ufloat);
+        assert_ne!(waiting.targets.ldr.texture, old_picture);
+        assert_eq!(waiting.warm.as_ref().unwrap().hdr.format, Rg11b10Ufloat);
+        assert!(!waiting.shown);
+        assert_eq!(waiting.held.as_ref().unwrap().texture.texture, old_picture);
+        assert_eq!(paint_frame(&viewport, &packed), red);
+        let packed_hdr = waiting.targets.hdr.texture.clone();
+        let packed_warm_hdr = waiting.warm.as_ref().unwrap().hdr.texture.clone();
+
+        viewport.caches.as_ref().unwrap().pipelines.wait_idle();
+        packed.frame_nr += 1;
+        prepare_frame(&mut viewport, &packed);
+        let shown = &viewport.views[&packed.view];
+        assert!(shown.shown);
+        assert!(shown.held.is_none());
+        assert_eq!(shown.targets.hdr.texture, packed_hdr);
+        assert_eq!(shown.warm.as_ref().unwrap().hdr.texture, packed_warm_hdr);
+        assert_eq!(viewport.last_stats().unwrap().pipelines_failed, 0);
+        assert_eq!(paint_frame(&viewport, &packed), blue);
+
+        packed.level = None;
+        packed.frame_nr += 1;
+        prepare_frame(&mut viewport, &packed);
+        let synthetic = &viewport.views[&packed.view];
+        assert!(synthetic.shown && synthetic.held.is_none());
+        assert_eq!(synthetic.targets.hdr.format, Rgba16Float);
+    }
+
+    #[test]
+    fn a_level_failure_stops_only_that_scene_on_those_attachments() {
+        let Some(gpu) = crate::harness::device::gpu_for("a_level_failure_stops_only_that_scene_on_those_attachments") else { return };
+        let mut viewport = ViewportResources::new(gpu, LDR_FORMAT);
+        let mut old = clear_frame(true, [1.0, 0.0, 0.0, 1.0]);
+        prepare_frame(&mut viewport, &old);
+        let view = viewport.views.get_mut(&old.view).unwrap();
+        let original = view.targets.hdr.texture.clone();
+        view.level_failure = Some("failed scene".into());
+        old.frame_nr += 1;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        viewport.prepare(&old, &mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        assert_eq!(viewport.level_failure_of(old.view), Some("failed scene"));
+        assert_eq!(paint_frame(&viewport, &old), [255, 0, 0, 255].repeat(32));
+
+        let mut next = clear_frame(true, [0.0, 0.0, 1.0, 1.0]);
+        next.frame_nr = old.frame_nr + 1;
+        prepare_frame(&mut viewport, &next);
+        assert_eq!(viewport.views[&next.view].targets.hdr.texture, original);
+        assert_eq!(paint_frame(&viewport, &next), [0, 0, 255, 255].repeat(32));
+
+        viewport.views.get_mut(&next.view).unwrap().level_failure = Some("failed size".into());
+        next.size_px = [4, 4];
+        next.frame_nr += 1;
+        prepare_frame(&mut viewport, &next);
+        assert_ne!(viewport.views[&next.view].targets.hdr.texture, original);
+        assert_eq!(paint_frame(&viewport, &next), [0, 0, 255, 255].repeat(16));
+    }
+
+    #[test]
+    fn hosted_packed_preference_falls_back_on_a_replacement_without_the_feature() {
+        let gpu = match Gpu::windowless_with_features(Gpu::WANTED - wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+            Ok(gpu) => gpu,
+            Err(GpuError::NoAdapter) => {
+                eprintln!("skipped: no wgpu adapter");
+                return;
+            }
+            Err(error) => panic!("the replacement device should open: {error}"),
+        };
+        assert!(!gpu.packed_hdr_targets());
+        let requested = clear_frame(true, [0.0, 0.0, 1.0, 1.0]);
+        let frame = &requested.level.as_ref().unwrap().frame;
+        if let Some(original) = crate::harness::device::gpu().filter(|gpu| gpu.packed_hdr_targets()) {
+            assert_ne!(gpu.id, original.id);
+            assert_eq!(frame.hdr_format(original), Rg11b10Ufloat);
+        }
+        let mut viewport = ViewportResources::new(&gpu, LDR_FORMAT);
+        prepare_frame(&mut viewport, &requested);
+        let view = &viewport.views[&requested.view];
+        assert_eq!(view.targets.hdr.format, Rgba16Float);
+        assert_eq!(view.warm.as_ref().unwrap().hdr.format, Rgba16Float);
+        assert!(view.shown);
+        assert_eq!(paint_frame(&viewport, &requested), [0, 0, 255, 255].repeat(32));
+    }
 
     #[test]
     fn scene_uniforms_are_the_size_the_layout_declares() {

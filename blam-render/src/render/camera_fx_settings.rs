@@ -24,23 +24,24 @@ use blam_tags::math::floating_point_tools::half_to_f32;
 #[cfg(any(test, feature = "test-support"))]
 use crate::rasterizer::rasterizer_readback::read_back_rgba16f;
 use crate::rasterizer::rasterizer::Gpu;
+use crate::rasterizer::SceneTargets;
 use crate::rasterizer::rasterizer_textures::GpuTexture;
 use crate::render::render_stages::FrameDesc;
 
-/// `frame`'s exposure surface as drawn at scene size `size` (the texture the
-/// executor drew it into), or `None` for a frame without one.
-pub fn exposure_texture(gpu: &Gpu, caches: &mut ResourceCaches, frame: &FrameDesc, size: [u32; 2]) -> Option<Arc<GpuTexture>> {
+/// The exposure surface the executor drew into, or `None` if there is
+/// none. A scene copy can share its format and size, so the ordinal must
+/// come from the actual output, even if the device supports packed HDR.
+pub fn exposure_texture(gpu: &Gpu, caches: &mut ResourceCaches, frame: &FrameDesc, out: &SceneTargets) -> Option<Arc<GpuTexture>> {
     let index = frame.targets.iter().position(|t| t.name == EXPOSURE_TARGET_NAME)?;
-    let ordinals = frame.target_ordinals(size);
-    let target = &frame.targets[index];
-    Some(caches.meshes.frame.target_nth(gpu, target.format, target.size_at(size), ordinals[index]))
+    let (format, size, nth) = frame.targets_for_output(gpu, out)[index];
+    Some(caches.meshes.frame.target_nth(gpu, format, size, nth))
 }
 
 /// The exposure surface `frame` last drew (its red: the metered log2
 /// intensity), read now, waiting for the GPU. For stills and tests.
 #[cfg(any(test, feature = "test-support"))]
-pub fn read_exposure(gpu: &Gpu, caches: &mut ResourceCaches, frame: &FrameDesc, size: [u32; 2]) -> Option<f32> {
-    let texture = exposure_texture(gpu, caches, frame, size)?;
+pub fn read_exposure(gpu: &Gpu, caches: &mut ResourceCaches, frame: &FrameDesc, out: &SceneTargets) -> Option<f32> {
+    let texture = exposure_texture(gpu, caches, frame, out)?;
     let halves = read_back_rgba16f(gpu, &texture);
     halves.first().map(|&h| half_to_f32(h)).filter(|v| v.is_finite())
 }
@@ -151,6 +152,51 @@ mod tests {
     use super::*;
     use crate::rasterizer::rasterizer_errors::with_error_scope;
     use crate::harness::device;
+
+    #[test]
+    fn metering_follows_the_actual_output_past_a_scene_copy() {
+        use crate::cache::Budget;
+        use crate::render::render::draw_until_ready;
+        use crate::render::render_scene::Scene;
+        use crate::render::render_stages::{ClearValues, StageDesc, StageKind, TargetDesc, TargetRef, TargetSet};
+        use crate::render::render_visibility::VisibleSet;
+        use crate::render::views::render_player_view_halo4::STATIC_LIGHTING;
+        use blam_sim::camera::flying_camera::FlyingCamera;
+
+        let Some(gpu) = device::gpu_for("metering_follows_the_actual_output_past_a_scene_copy") else { return };
+        // At 1x1, the scene copy and the meter differ only by their format
+        // or their ordinal. The copy's red would meter as 0.75.
+        let clear = |target, red| StageDesc {
+            targets: TargetSet { color: vec![target], ..Default::default() },
+            clear: Some(ClearValues { color: Some([red, 0.0, 0.0, 1.0]), ..Default::default() }),
+            ..Default::default()
+        };
+        let frame = FrameDesc {
+            targets: vec![TargetDesc::default(), TargetDesc { name: EXPOSURE_TARGET_NAME, ..Default::default() }],
+            stages: vec![
+                StageDesc { entry: STATIC_LIGHTING, kind: StageKind::Draw, ..clear(TargetRef::Hdr, 0.75) },
+                StageDesc {
+                    kind: StageKind::Copy { from: TargetRef::Hdr.index(), to: TargetRef::Frame(0).index() },
+                    ..Default::default()
+                },
+                clear(TargetRef::Frame(1), 0.375),
+            ],
+            ..Default::default()
+        };
+        let mut caches = ResourceCaches::new(gpu, Budget::UNLIMITED);
+        let view = FlyingCamera::default().view([1, 1]);
+        for out in [SceneTargets::for_frame(gpu, [1, 1], &frame), SceneTargets::new(gpu, [1, 1])] {
+            let stats = draw_until_ready(gpu, &frame, &Scene::default(), &VisibleSet::default(), &mut caches, &view, &out);
+            assert!(stats.errors.is_empty(), "{stats:?}");
+            assert_eq!(stats.stages, 3);
+            let layout = frame.targets_for_output(gpu, &out);
+            assert_eq!(layout[1].2, u32::from(out.hdr.format == wgpu::TextureFormat::Rgba16Float));
+            let (format, size, nth) = layout[0];
+            let copy = caches.meshes.frame.target_nth(gpu, format, size, nth);
+            assert_eq!(half_to_f32(crate::rasterizer::read_back_hdr(gpu, &copy)[0]), 0.75);
+            assert_eq!(read_exposure(gpu, &mut caches, &frame, &out), Some(0.375));
+        }
+    }
 
     /// A 1×1 exposure surface holding the half `bits` in its red.
     fn surface(gpu: &Gpu, bits: u16) -> GpuTexture {

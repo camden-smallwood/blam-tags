@@ -9,7 +9,7 @@
 //! storage bindings; finding 9).
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
@@ -23,7 +23,7 @@ use crate::rasterizer::rasterizer_errors::GpuError;
 /// adapter's own format features only with
 /// `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, else against the format's
 /// guaranteed ones (which, with `TEXTURE_FORMAT_16BIT_NORM` alone, leave out
-/// the attachment: Apple M5 on Metal).
+/// the attachment).
 pub fn unorm16_renderable(adapter: &wgpu::Adapter, features: wgpu::Features) -> bool {
     if !features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
         return false;
@@ -33,12 +33,29 @@ pub fn unorm16_renderable(adapter: &wgpu::Adapter, features: wgpu::Features) -> 
     } else {
         wgpu::TextureFormat::Rgba16Unorm.guaranteed_format_features(features)
     };
-    format.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
-        && format.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+    let usages = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+    format.allowed_usages.contains(usages) && format.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
 }
 
-/// Set by [`Gpu::from_parts`]: see [`Gpu::unorm16_targets`].
-static UNORM16_TARGETS: AtomicBool = AtomicBool::new(false);
+fn packed_hdr_renderable(adapter: &wgpu::Adapter, features: wgpu::Features) -> bool {
+    if !features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+        return false;
+    }
+    let packed = wgpu::TextureFormat::Rg11b10Ufloat;
+    // Match wgpu's usage validation: downlevel devices also use the
+    // adapter's format contract even without the adapter-specific feature.
+    let downlevel = !adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
+    let format = if downlevel || features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
+        adapter.get_texture_format_features(packed)
+    } else {
+        packed.guaranteed_format_features(features)
+    };
+    let usages = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+    let flags = wgpu::TextureFormatFeatureFlags::FILTERABLE | wgpu::TextureFormatFeatureFlags::BLENDABLE;
+    format.allowed_usages.contains(usages) && format.flags.contains(flags)
+}
 
 /// The next [`Gpu::id`].
 static NEXT_GPU_ID: AtomicU64 = AtomicU64::new(1);
@@ -51,6 +68,8 @@ pub struct Gpu {
     pub info: wgpu::AdapterInfo,
     pub features: wgpu::Features,
     pub limits: wgpu::Limits,
+    unorm16_targets: bool,
+    packed_hdr_targets: bool,
     /// Which device this is: a new number for each device made into a
     /// `Gpu`, shared by its clones. A host that loses its device (the app's
     /// GPU reset after sleep) makes a new `Gpu` on the new device, and what
@@ -75,6 +94,7 @@ impl Gpu {
         .union(wgpu::Features::DEPTH_CLIP_CONTROL)
         .union(wgpu::Features::INDIRECT_FIRST_INSTANCE)
         .union(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        .union(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
         .union(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER)
         .union(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D);
 
@@ -83,6 +103,13 @@ impl Gpu {
     /// adapter a test gets doesn't depend on `WGPU_BACKEND`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn windowless() -> Result<Gpu, GpuError> {
+        Self::windowless_with_features(Self::WANTED)
+    }
+
+    /// Restrict a test device to a subset of the supported features so
+    /// recovery can exercise the actual fallback adapter contract.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn windowless_with_features(allowed: wgpu::Features) -> Result<Gpu, GpuError> {
         // CI skips the GPU tests (`gpu_tests_skipped`): its runners have
         // a software or virtual adapter at best, so they take the no-adapter
         // path Linux's runner already takes.
@@ -100,6 +127,7 @@ impl Gpu {
         }))
         .map_err(|_| GpuError::NoAdapter)?;
         let mut descriptor = Self::device_descriptor(&adapter);
+        descriptor.required_features &= allowed;
         // `BABOON_GPU_LIMITS=gtx860m-vulkan`: the device asks for no more
         // than that adapter's limits, so wgpu refuses here what it refuses
         // there (issue 18).
@@ -121,9 +149,16 @@ impl Gpu {
 
     /// [`Self::WANTED`] as far as `adapter` has it, with the adapter's limits.
     pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+        let mut required_features = Self::WANTED & adapter.features();
+        // The feature alone only permits sampling the normalized format.
+        // Request the adapter-specific contract when it enables the two
+        // Halo 4 shaft attachments, then recheck the granted device below.
+        if !unorm16_renderable(adapter, required_features) {
+            required_features.remove(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        }
         wgpu::DeviceDescriptor {
             label: Some("scenario preview"),
-            required_features: Self::WANTED & adapter.features(),
+            required_features,
             required_limits: adapter.limits(),
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -134,10 +169,11 @@ impl Gpu {
     fn from_parts(device: wgpu::Device, queue: wgpu::Queue, adapter: &wgpu::Adapter) -> Gpu {
         let info = adapter.get_info();
         let features = device.features();
-        UNORM16_TARGETS.store(unorm16_renderable(adapter, features), Ordering::Relaxed);
+        let unorm16_targets = unorm16_renderable(adapter, features);
+        let packed_hdr_targets = packed_hdr_renderable(adapter, features);
         let limits = device.limits();
         let id = NEXT_GPU_ID.fetch_add(1, Ordering::Relaxed);
-        Gpu { device: Arc::new(device), queue: Arc::new(queue), info, features, limits, id }
+        Gpu { device: Arc::new(device), queue: Arc::new(queue), info, features, limits, unorm16_targets, packed_hdr_targets, id }
     }
 
     /// A buffer holding `contents` (padded with zeros to whole words), for
@@ -170,14 +206,15 @@ impl Gpu {
         buffer
     }
 
-    /// Whether the last device made has `TEXTURE_FORMAT_16BIT_NORM`
-    /// (requested through [`Self::WANTED`] where the adapter has it) and its
-    /// adapter lets Rgba16Unorm be drawn into, sampled and filtered
-    /// ([`unorm16_renderable`]: Apple M5 on Metal grants the feature but
-    /// not the attachment), so level loads can describe UNORM16 frame
-    /// targets before they hold a `Gpu`. False until a device exists.
-    pub fn unorm16_targets() -> bool {
-        UNORM16_TARGETS.load(Ordering::Relaxed)
+    /// Whether this device can draw into, sample and filter Rgba16Unorm.
+    /// Resolve frame targets with the device that will actually submit them.
+    pub fn unorm16_targets(&self) -> bool {
+        self.unorm16_targets
+    }
+
+    /// Whether this device can render, blend, filter and copy packed HDR.
+    pub fn packed_hdr_targets(&self) -> bool {
+        self.packed_hdr_targets
     }
 
     /// Whether the device has every feature in `features`.

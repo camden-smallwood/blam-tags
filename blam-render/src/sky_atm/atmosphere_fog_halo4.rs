@@ -50,7 +50,7 @@ use crate::rasterizer::rasterizer_shader_definitions::{ShaderStage, StageSource}
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::constant_texture;
 use crate::render_methods::render_method_submit::{MemberValue, camera_matrices, write_member};
-use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
+use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey};
 use crate::rasterizer::{PassState, SamplerState, ShaderId};
 use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -64,7 +64,8 @@ use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_stages::TargetRef;
+use crate::render::render_instance::DrawableTags;
+use crate::render::render_stages::{PassFilter, Select, StageDesc, StageKind, StageView, TargetRef, TargetSet};
 
 /// The table's entries (mixed, separate; each plain or function-blended)
 /// and the apply's (plain, lit).
@@ -101,6 +102,45 @@ pub fn fog_entries(constants: &Halo4ScreenFogConstants, functions: bool) -> Opti
     };
     let apply = if constants.fog_type & 4 != 0 { FOG_APPLY_LIT } else { FOG_APPLY };
     Some((table, apply))
+}
+
+// Use the same comparison for the attachment and the vertex constant,
+// including when a malformed or in-progress edit is unordered.
+fn test_near_fog_depth(bias: f32) -> bool {
+    bias < 0.0
+}
+
+/// H2AMP Sapien 0x140C2F2D0, tag test 0x140888990; H4 0x140890280.
+/// Project the point |bias| along the upper corner ray. The quad has this
+/// constant depth across the entire screen. `projection_bounds.x1/y1`
+/// (+0x6C/+0x74) follow from the projection scale and offset, as in Ares
+/// `render_camera_build_view_parameters` and `render_camera_build_projection`.
+fn near_fog_projected_depth(view: &View, bias: f32) -> f32 {
+    if !test_near_fog_depth(bias) {
+        return 0.0;
+    }
+    let p = &view.projection;
+    let x = (1.0 + p[2][0]) / p[0][0];
+    let y = (1.0 + p[2][1]) / p[1][1];
+    let d = -bias / (y * y + x * x + 1.0).sqrt();
+    let clip = blam_sim::render::render_view::mat_vec(p, [d * x, d * y, -d, 1.0]);
+    clip[2] / clip[3]
+}
+
+pub(crate) fn fog_stages(view: View, quad: u32, table: EntryName, apply: EntryName, distance_bias: f32) -> Vec<StageDesc> {
+    let visible = crate::render::render_visibility::VisibleSet { instances: vec![(quad, 1.0)], objects: Vec::new() };
+    let stage_view = Arc::new(StageView { view, visible: Some(visible), viewport: None });
+    let stage = |name: &'static str, entry, target, test_depth: bool| StageDesc {
+        name,
+        kind: StageKind::Draw,
+        targets: TargetSet { color: vec![target], depth: test_depth.then_some(TargetRef::Depth), inputs: Vec::new() },
+        depth_read_only: test_depth,
+        select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
+        entry,
+        view: Some(stage_view.clone()),
+        ..StageDesc::default()
+    };
+    vec![stage("fog table", table, FOG_TABLE_TARGET, false), stage("screen fog", apply, TargetRef::Hdr, test_near_fog_depth(distance_bias))]
 }
 
 /// `s_atmosphere_constant_0..9` for a pass of `table` (generation) or the
@@ -272,6 +312,9 @@ impl H4FogPass {
             PassState {
                 blend: [BlendKey::new(Some(wgpu::BlendState { color: colour, alpha })); 4],
                 depth_write: false,
+                // Mode 1 on the reversed read-only depth surface (H2AMP
+                // 0x140BFDC50). Mode 2 above has no attached depth.
+                depth_compare: CompareKey::new(wgpu::CompareFunction::GreaterEqual),
                 cull: CullKey::NONE,
                 write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4],
                 ..PassState::default()
@@ -347,9 +390,12 @@ impl H4FogPass {
                 }
                 "ps_camera_to_world_matrix" | "vs_view_camera_to_world_matrix" => write_member(&mut bytes, member, &MemberValue::Matrix(camera_to_world)),
                 "ps_worldspace_normal_axis" => write_mat3(&mut bytes, member, &normal_axis(&camera_to_world)),
-                // The quad on the near plane: reversed depth's far is 0, any
-                // value inside the clip volume does (no depth is attached).
-                "vs_near_fog_projected_depth" => {}
+                "vs_near_fog_projected_depth" => {
+                    // The same blended distance bias is in every layer's
+                    // second row, including for a ground-only atmosphere.
+                    let depth = near_fog_projected_depth(view, constants.layers[0][1][3]);
+                    write_member(&mut bytes, member, &MemberValue::Value(Gen3Value::Floats([depth; 4])));
+                }
                 "atmosphereGroundFunction" | "atmosphereSkyFunction" => {
                     if let Some(tables) = &functions {
                         let table = if name == "atmosphereSkyFunction" { &tables.sky } else { &tables.ground };
@@ -405,6 +451,9 @@ impl MaterialPasses for H4FogPass {
 }
 
 #[cfg(test)]
+mod gpu_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -430,6 +479,39 @@ mod tests {
         assert_eq!(fog_entries(&constants(0, false), true), Some((FOG_TABLE_MIXED_FUNCTIONS, FOG_APPLY)));
         assert_eq!(fog_entries(&constants(1, false), true), Some((FOG_TABLE_SEPARATE_FUNCTIONS, FOG_APPLY)));
         assert_eq!(FOG_PASSES.iter().map(|(_, t)| *t).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn the_negative_bias_projects_the_upper_corner_ray_before_the_depth_test() {
+        let mut view = blam_sim::camera::flying_camera::FlyingCamera::default().view([1230, 784]);
+        // Off-axis projection with upper bounds (2,2). The point 15 units
+        // along the corner ray is (10,10,-5). The tilted clip plane reads
+        // all three coordinates, so projecting straight ahead also fails.
+        view.projection = [
+            [1.0, 0.0, 0.03125, 0.0], [0.0, 0.25, 0.015625, 0.0],
+            [1.0, -0.5, 0.0625, -1.0], [0.0, 0.0, 1.5625, 0.0],
+        ];
+        assert_eq!(near_fog_projected_depth(&view, -15.0), 0.34375);
+        assert!(near_fog_projected_depth(&view, -0.125) > 1.0, "the vertex is clipped without clamping its uploaded depth");
+        for bias in [-0.0, 0.0, 15.0, f32::NAN] {
+            assert_eq!(near_fog_projected_depth(&view, bias), 0.0);
+        }
+    }
+
+    #[test]
+    fn only_a_negative_distance_bias_depth_tests_the_screen_apply() {
+        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([1230, 784]);
+        for apply in [FOG_APPLY, FOG_APPLY_LIT] {
+            for bias in [-15.0, -0.0, 0.0, 0.1, f32::NAN] {
+                let stages = fog_stages(view, 7, FOG_TABLE_MIXED_FUNCTIONS, apply, bias);
+                let [table, screen] = stages.as_slice() else { panic!("one table, one apply") };
+                assert_eq!(table.targets.depth, None);
+                assert!(!table.depth_read_only);
+                assert_eq!(screen.entry, apply);
+                assert_eq!(screen.targets.depth, (bias < 0.0).then_some(TargetRef::Depth));
+                assert_eq!(screen.depth_read_only, bias < 0.0);
+            }
+        }
     }
 
     /// The table reads the LUT and the three layers in 4–9; the apply the

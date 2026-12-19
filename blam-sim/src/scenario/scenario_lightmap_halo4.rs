@@ -144,7 +144,7 @@ pub struct Halo4BspLighting {
     /// −I/511)`, the global and per-BSP scales at their default 1.
     pub compress_1: [f32; 4],
     /// `ps_bsp_lightmap_compress_constant_2`: `(sharpening factor (global,
-    /// 0), 1, width, 0.5/width)`.
+    /// 0.65), 1, width, 0.5/width)`.
     pub compress_2: [f32; 4],
     /// `vs_bsp_lightmap_compress_constant`: `(per-vertex direct, indirect,
     /// 1, 1)`.
@@ -291,7 +291,9 @@ pub fn halo4_bsp_lighting(bsp: BspIndex, sbsp: &StructureBspModel, lightmap: Opt
     let (d, i) = (scalar(0), scalar(1));
     out.compress_1 = [d * 512.0 / 511.0, i * 512.0 / 511.0, -d / 511.0, -i / 511.0];
     let width = f32::from(lm.halo4_counts.map_or(0, |c| c.width));
-    out.compress_2 = [0.0, 1.0, width, if width > 0.0 { 0.5 / width } else { 0.0 }];
+    // lightmapSharpeningFactor (H4 X360 0x86E4E6A0; MCC 0x1424A14D8;
+    // H2AMP Sapien 0x140C4ECCE reads 0x1427822E4).
+    out.compress_2 = [0.65, 1.0, width, if width > 0.0 { 0.5 / width } else { 0.0 }];
     out.vs_compress = [scalar(2), scalar(3), 1.0, 1.0];
     if out.flags.floating_shadows {
         out.sun = lm.floating_shadow.map(|(dir, intensity)| (vec3(dir), vec3(intensity)));

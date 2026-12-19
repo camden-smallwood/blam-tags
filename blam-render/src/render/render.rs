@@ -105,7 +105,7 @@ use crate::cache::ResourceCaches;
 use crate::cache::texture_cache::Refusal;
 use crate::cache::geometry_cache::GpuMesh;
 use crate::cache::geometry_cache::TextureGroups;
-use crate::rasterizer::rasterizer_shader_definitions::FullScreenSlot;
+use crate::rasterizer::rasterizer_shader_definitions::{FullScreenBindings, FullScreenSlot};
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::rasterizer::rasterizer_shader_definitions::StandardLayout;
@@ -233,9 +233,11 @@ pub struct FrameStats {
     /// Of `draws_waiting` (POP-IN's breakdown): draws and depth copies
     /// whose own pipeline is being built ...
     pub waiting_pipelines: u32,
-    /// ... full-screen stages whose pipeline is being built (each drawn
-    /// with the one it last drew with, if any) ...
+    /// ... full-screen stages whose pipeline is being built ...
     pub waiting_screens: u32,
+    /// A full-screen stage needs a pipeline or a new texture. No frame
+    /// targets were written; keep the picture and skip this frame's reads.
+    pub picture_held: bool,
     /// ... and draws waiting on a texture being decoded.
     pub waiting_textures: u32,
     /// Pipeline requests not yet built, after this frame.
@@ -414,43 +416,85 @@ pub fn vertex_kind(tags: DrawableTags) -> VertexKind {
     if tags.intersects(DrawableTags::INSTANCE.union(DrawableTags::OBJECT)) { VertexKind::Rigid } else { VertexKind::World }
 }
 
+struct VisiblePart<'a> {
+    instance: u32,
+    fade: f32,
+    tags: DrawableTags,
+    mesh: MeshId,
+    desc: &'a crate::render::render_mesh::MeshDesc,
+    part: u32,
+    material: MaterialId,
+}
+
 fn gather(stage: &StageDesc, scene: &Scene, vis: &VisibleSet, target: TargetSetId, layouts: &mut [Option<VertexLayoutId>], plan: &mut FramePlan) -> Vec<Item> {
-    let mut items = Vec::new();
-    for &(index, fade) in &vis.instances {
-        let Some(instance) = scene.instances.get(index as usize) else { continue };
+    let visible_parts = vis.instances.iter().filter_map(|&(index, fade)| {
+        let instance = scene.instances.get(index as usize)?;
         if !instance.tags.intersects(stage.select.tags) {
-            continue;
+            return None;
         }
         // A moving instance that is nowhere this frame draws nothing.
         if scene.moving.contains_key(&index) && scene.placed(index).is_none() {
-            continue;
+            return None;
         }
-        let Some(mesh) = scene.meshes.get(instance.mesh.0 as usize) else { continue };
-        for (p, part) in mesh.desc.parts.iter().enumerate() {
-            if !stage.select.pass.admits(part.kind) {
-                continue;
-            }
-            let Some(material) = scene.materials.get(part.material.0 as usize) else { continue };
-            let Some(pass) = material.passes.pass(stage.entry, vertex_kind(instance.tags)) else {
-                plan.parts_without_pass += 1;
-                continue;
-            };
-            // Each drawn mesh's layout id, worked out once a frame
-            // (FRAME-PERF: every scene mesh's was hashed every frame).
-            let layout = *layouts[instance.mesh.0 as usize].get_or_insert_with(|| mesh.desc.layout_id());
-            if pass.layout != layout {
-                plan.layout_mismatches += 1;
-                continue;
-            }
-            let mut key = pipeline_key(&pass, target, stage.state_override.as_ref());
-            if stage.depth_read_only {
-                key.state = read_only_state(key.state);
-            }
-            let per_instance = !material.passes.merges_instances(stage.entry);
-            items.push(Item { key, pass, per_instance, instance: index, fade, mesh: instance.mesh, part: p as u32, material: part.material });
+        let mesh = scene.meshes.get(instance.mesh.0 as usize)?;
+        Some((index, fade, instance, &mesh.desc))
+    }).flat_map(|(index, fade, instance, mesh)| {
+        mesh.parts.iter().enumerate().filter_map(move |(p, part)| {
+            stage.select.pass.admits(part.kind).then_some(VisiblePart {
+                instance: index,
+                fade,
+                tags: instance.tags,
+                mesh: instance.mesh,
+                desc: mesh,
+                part: p as u32,
+                material: part.material,
+            })
+        })
+    });
+    let shadow_policy_queue = matches!(stage.order, DrawOrder::ShadowedTransparents { .. });
+    let item_of = |part: VisiblePart<'_>| {
+        let material = scene.materials.get(part.material.0 as usize)?;
+        let Some(pass) = material.passes.pass(stage.entry, vertex_kind(part.tags)) else {
+            plan.parts_without_pass += 1;
+            return None;
+        };
+        // Each drawn mesh's layout id is worked out once per frame.
+        let layout = *layouts[part.mesh.0 as usize].get_or_insert_with(|| part.desc.layout_id());
+        if pass.layout != layout {
+            plan.layout_mismatches += 1;
+            return None;
+        }
+        let mut key = pipeline_key(&pass, target, stage.state_override.as_ref());
+        if stage.depth_read_only {
+            key.state = read_only_state(key.state);
+        }
+        let per_instance = shadow_policy_queue || !material.passes.merges_instances(stage.entry);
+        Some(Item { key, pass, per_instance, instance: part.instance, fade: part.fade, mesh: part.mesh, part: part.part, material: part.material })
+    };
+    let DrawOrder::ShadowedTransparents { capacity } = stage.order else {
+        return visible_parts.filter_map(item_of).collect();
+    };
+    // render_albedo submits structure, then objects, then the sky (Halo 4
+    // MCC 0x1408B7900, H2AMP 0x1408B4780). Partition only matching parts,
+    // preserving traversal order within each group. All groups share the
+    // cap, and a missing shader still uses its slot before drawing is tried.
+    let mut queues = [Vec::new(), Vec::new(), Vec::new()];
+    for part in visible_parts {
+        let group = if part.tags.intersects(DrawableTags::SKY) {
+            2
+        } else if part.tags.intersects(DrawableTags::OBJECT) {
+            1
+        } else {
+            0
+        };
+        if queues[group].len() < capacity {
+            queues[group].push(part);
+        }
+        if queues[0].len() == capacity {
+            break;
         }
     }
-    items
+    queues.into_iter().flatten().take(capacity).filter_map(item_of).collect()
 }
 
 /// Where a transparent part sorts from: its sorting record placed by the
@@ -489,6 +533,9 @@ fn sort_plane(scene: &Scene, item: &Item) -> Option<SortPlane> {
 }
 
 fn order(stage: &StageDesc, items: Vec<Item>, scene: &Scene, view: &View) -> Vec<Item> {
+    if matches!(stage.order, DrawOrder::ShadowedTransparents { .. }) {
+        return items;
+    }
     // Pipelines rank by first appearance, so state sorting keeps the
     // pipeline order the visible set suggests. Keys are worked out once per
     // item, not per comparison.
@@ -555,6 +602,7 @@ fn order(stage: &StageDesc, items: Vec<Item>, scene: &Scene, view: &View) -> Vec
             let keys = cluster_two_pass_keys(scene, &items);
             order.sort_by_key(|&i| (keys[i], i));
         }
+        DrawOrder::ShadowedTransparents { .. } => unreachable!("already in queue order"),
     }
     take_in_order(items, &order)
 }
@@ -626,7 +674,7 @@ pub fn plan_frame(frame: &FrameDesc, scene: &Scene, vis: &VisibleSet, view: &Vie
     let mut layouts: Vec<Option<VertexLayoutId>> = vec![None; scene.meshes.len()];
     for stage in &frame.stages {
         let mut planned = PlannedStage::default();
-        if matches!(stage.kind, StageKind::Draw) {
+        if stage.kind.is_draw() {
             let (view, vis) = stage_view(stage, view, vis);
             let items = gather(stage, scene, vis, stage.targets.id(formats), &mut layouts, &mut plan);
             for item in order(stage, items, scene, view) {
@@ -706,12 +754,14 @@ struct Prepared {
 struct PreparedFullScreen {
     pipeline: Arc<wgpu::RenderPipeline>,
     inputs: wgpu::BindGroup,
+    remember: Option<(FullScreenSlot, FullScreenBindings)>,
 }
 
 /// What preparing a draw reads.
 struct Context<'a> {
     gpu: &'a Gpu,
     scene: &'a Scene,
+    frame: &'a FrameDesc,
     formats: &'a TargetFormats,
     out: &'a SceneTargets,
     extra: &'a [Arc<GpuTexture>],
@@ -879,7 +929,14 @@ fn prepare_batch(
         part: batch.part,
         pass: &batch.pass,
     };
-    let textures = material.draw_textures(stage.entry, &draw);
+    let mut textures = material.draw_textures(stage.entry, &draw);
+    for (index, texture) in stage.kind.draw_textures() {
+        let Some(slot) = textures.get_mut(*index) else {
+            stats.error(format!("stage {} overrides texture {index}, which its material does not bind", stage.name));
+            return None;
+        };
+        *slot = texture.clone();
+    }
     let kinds: Vec<InterfaceTextureKind> = match &batch.pass.interface {
         Some(interface) => interface.textures.iter().map(|t| t.kind).collect(),
         None => vec![InterfaceTextureKind::D2; textures.len()],
@@ -1129,11 +1186,7 @@ fn prepare_batch(
             return None;
         }
     };
-    let block = material.draw_block(stage.entry, &draw).unwrap_or_else(|| {
-        let mut block = inputs.header.to_vec();
-        block.extend_from_slice(&material.draw_uniforms(stage.entry, &draw));
-        block
-    });
+    let block = stage.draw_block(material.as_ref(), &draw, inputs.header);
     let offset = caches.meshes.frame.uniforms.push(&block);
     stats.draws += 1;
     stats.instances += u64::from(batch.count);
@@ -1154,37 +1207,68 @@ fn prepare_batch(
 }
 
 /// A full-screen stage's pipeline and bind group: its inputs at bindings
-/// 0, 1, …, and its `constants` (`StageKind::FullScreenWith`), if any, as a
-/// uniform block at the binding after them.
+/// 0, 1, …, and its `constants`, if any, at the binding after them. The
+/// frame supplies the binding type and the shaders for the active device.
 fn prepare_full_screen(
     cx: &Context<'_>,
     stage: &StageDesc,
-    fragment: crate::rasterizer::ShaderId,
-    constants: Option<&[[f32; 4]]>,
     caches: &mut ResourceCaches,
     stats: &mut FrameStats,
 ) -> Option<PreparedFullScreen> {
     let gpu = cx.gpu;
+    let (fragment, constants_type) = stage.kind.full_screen_program(cx.out.hdr.format, gpu.limits.max_uniform_buffer_binding_size)?;
+    let constants = stage.kind.full_screen_constants();
     let state = stage.state_override.clone().unwrap_or_else(plain::full_screen_state);
-    let key = PipelineKey {
-        vertex: plain::full_screen_vertex(),
-        fragment: Some(fragment),
-        layout: VertexLayoutId(0),
-        targets: stage.targets.id(cx.formats),
-        state: if stage.depth_read_only { read_only_state(state) } else { state },
-    };
-    let layout = caches.shaders.full_screen_layout_with(gpu, stage.targets.inputs.len(), constants.is_some());
-    let (Some(vertex), Some(fragment_stage)) = (caches.shaders.stage(key.vertex).cloned(), caches.shaders.stage(fragment).cloned()) else {
+    let inputs = stage.targets.inputs.len();
+    let vertex = plain::full_screen_vertex();
+    let (Some(vertex_stage), Some(fragment_stage)) = (caches.shaders.stage(vertex).cloned(), caches.shaders.stage(fragment).cloned()) else {
         stats.pipelines_failed += 1;
         stats.error(format!("full-screen stage {} has an unregistered shader", stage.name));
         return None;
+    };
+    let bytes = constants.map(|rows| (rows.len().max(1) as u64).saturating_mul(16));
+    let storage = matches!(constants_type, Some(wgpu::BufferBindingType::Storage { .. }));
+    if let Some(bytes) = bytes {
+        let (kind, binding_limit) = if storage {
+            ("read-only storage", gpu.limits.max_storage_buffer_binding_size)
+        } else {
+            ("uniform", gpu.limits.max_uniform_buffer_binding_size)
+        };
+        let limit = binding_limit.min(gpu.limits.max_buffer_size);
+        if storage && gpu.limits.max_storage_buffers_per_shader_stage == 0 {
+            stats.bind_groups_refused += 1;
+            stats.error(format!("full-screen stage {} requires a read-only storage binding but the device allows no storage buffers per shader stage", stage.name));
+            return None;
+        }
+        if bytes > limit {
+            stats.bind_groups_refused += 1;
+            stats.error(format!("full-screen stage {} needs {bytes} bytes of {kind} constants; device limit is {limit} bytes", stage.name));
+            return None;
+        }
+    }
+    let mut layout_key = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&(stage.targets.id(cx.formats), inputs, constants_type), &mut layout_key);
+    let key = PipelineKey {
+        vertex,
+        fragment: Some(fragment),
+        layout: VertexLayoutId(0),
+        targets: TargetSetId(std::hash::Hasher::finish(&layout_key) as u32),
+        state: if stage.depth_read_only { read_only_state(state) } else { state },
+    };
+    let layout = match caches.shaders.full_screen_layout_for_constants(gpu, inputs, constants_type) {
+        Ok(layout) => layout,
+        Err(error) => {
+            stats.bind_groups_refused += 1;
+            stats.error(format!("full-screen stage {}: wgpu refused the storage layout: {error}", stage.name));
+            return None;
+        }
     };
     let (color_formats, depth_format) = stage.targets.formats(cx.formats);
     let group = layout.clone();
     let label = stage.name.to_owned();
     let build = move || PipelineDesc {
         label,
-        vertex: vertex.desc(),
+        vertex: vertex_stage.desc(),
         fragment: Some(fragment_stage.desc()),
         buffers: Vec::new(),
         bind_group_layouts: vec![Some(group)],
@@ -1193,51 +1277,80 @@ fn prepare_full_screen(
         state: PassState::default(),
         sample_count: 1,
     };
-    // A full-screen stage loads its target (it clears nothing), so skipped
-    // it would leave there what the stage drew in some earlier frame, from
-    // another view: a picture stuck to the screen under every later one
-    // (H3-ORBS). Values that move every frame go in as constants
-    // (`StageKind::FullScreenWith`), so the pipeline stays; a new shader
-    // still comes now and then (an area's settings, a resize), and its
-    // request is pending in the frame that made it. So the stage draws, as
-    // the game draws every pass every frame, with the pipeline it last drew
-    // with until its own is built: the same targets, inputs and layout. The
-    // frame still counts as waiting, so a still view is drawn again with
-    // its own.
-    let slot = FullScreenSlot::new(stage.name, &key, stage.targets.inputs.len(), constants.is_some());
-    let pipeline = match request_first(caches, &key, build) {
-        PipelineState::Ready(pipeline) => {
-            caches.shaders.drew_full_screen(slot, Arc::clone(&pipeline));
-            pipeline
-        }
-        PipelineState::Pending => {
-            stats.draws_waiting += 1;
-            stats.waiting_screens += 1;
-            caches.shaders.last_full_screen(&slot)?
-        }
-        failed => pipeline_state(failed, stats)?,
-    };
     let views: Vec<&wgpu::TextureView> = stage.targets.inputs.iter().filter_map(|t| cx.sample_view(*t)).collect();
-    if views.len() != stage.targets.inputs.len() {
+    if views.len() != inputs {
         stats.error(format!("full-screen stage {} reads a target the frame does not have", stage.name));
         return None;
     }
-    let block = constants.map(|rows| {
-        let bytes: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-        // A uniform block is at least one row.
-        let bytes = if bytes.is_empty() { vec![0u8; 16] } else { bytes };
-        gpu.buffer_with_contents("full-screen constants", &bytes, wgpu::BufferUsages::UNIFORM)
-    });
-    let mut entries: Vec<wgpu::BindGroupEntry<'_>> = views
-        .iter()
-        .enumerate()
-        .map(|(i, view)| wgpu::BindGroupEntry { binding: i as u32, resource: wgpu::BindingResource::TextureView(view) })
-        .collect();
-    if let Some(block) = &block {
-        entries.push(wgpu::BindGroupEntry { binding: views.len() as u32, resource: block.as_entire_binding() });
-    }
-    let inputs = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("full-screen inputs"), layout: &layout, entries: &entries });
-    Some(PreparedFullScreen { pipeline, inputs })
+    let target_shape = |target: &TargetRef| {
+        let name = match *target {
+            TargetRef::Hdr => "HDR",
+            TargetRef::Ldr => "LDR",
+            TargetRef::Depth => "depth",
+            TargetRef::Frame(index) => cx.frame.targets.get(index as usize)?.name,
+        };
+        cx.target(*target).map(|texture| (name, texture.format, texture.size))
+    };
+    let bindings = FullScreenBindings {
+        targets: stage.targets.clone(),
+        attachments: stage.targets.color.iter().chain(&stage.targets.depth).filter_map(target_shape).collect(),
+        inputs: stage.targets.inputs.iter().filter_map(target_shape).collect(),
+        hdr_variant: matches!(stage.kind, StageKind::FullScreenByHdr { .. }).then_some(cx.out.hdr.format),
+        constants: constants.map(|rows| (fragment, rows.len())),
+    };
+    // A pending stage may use the last compatible pipeline with this
+    // frame's textures. With no match, run_frame holds the entire picture
+    // instead of letting a later stage sample untouched shared scratch.
+    let slot = FullScreenSlot::new(stage.name, &key);
+    let (pipeline, remember) = match request_first(caches, &key, build) {
+        PipelineState::Ready(pipeline) => (pipeline, Some((slot, bindings))),
+        PipelineState::Pending => {
+            stats.draws_waiting += 1;
+            stats.waiting_screens += 1;
+            (caches.shaders.last_full_screen(&slot, &bindings)?, None)
+        }
+        PipelineState::Failed(why) => {
+            stats.pipelines_failed += 1;
+            stats.error(why);
+            return None;
+        }
+    };
+    let bind = || {
+        let block = constants.map(|rows| {
+            let usage = if storage { wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::UNIFORM };
+            // A full-screen constants block is at least one row.
+            if rows.is_empty() {
+                gpu.buffer_with_contents("full-screen constants", &[0; 16], usage)
+            } else if cfg!(target_endian = "little") {
+                gpu.buffer_with_contents("full-screen constants", bytemuck::cast_slice(rows), usage)
+            } else {
+                let bytes: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+                gpu.buffer_with_contents("full-screen constants", &bytes, usage)
+            }
+        });
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = views
+            .iter()
+            .enumerate()
+            .map(|(i, view)| wgpu::BindGroupEntry { binding: i as u32, resource: wgpu::BindingResource::TextureView(view) })
+            .collect();
+        if let Some(block) = &block {
+            entries.push(wgpu::BindGroupEntry { binding: views.len() as u32, resource: block.as_entire_binding() });
+        }
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("full-screen inputs"), layout: &layout, entries: &entries })
+    };
+    let inputs = if storage {
+        match with_error_scope(gpu, bind) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                stats.bind_groups_refused += 1;
+                stats.error(format!("full-screen stage {}: wgpu refused the storage constants: {error}", stage.name));
+                return None;
+            }
+        }
+    } else {
+        bind()
+    };
+    Some(PreparedFullScreen { pipeline, inputs, remember })
 }
 
 /// A depth copy ready to record: the depth pass and, where both targets
@@ -1507,7 +1620,37 @@ fn load<T>(clear: Option<T>) -> wgpu::LoadOp<T> {
     clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear)
 }
 
+/// Resolve LUTs before either postprocess pass is prepared. A pending LUT
+/// still holds the picture through normal texture preparation; a refused
+/// LUT is removed from both passes instead of binding a white volume.
+fn resolve_level_grading(gpu: &Gpu, frame: &FrameDesc, caches: &mut ResourceCaches, stats: &mut FrameStats) -> Option<FrameDesc> {
+    let (index, bindings) = frame.stages.iter().enumerate().find_map(|(index, stage)| match &stage.kind {
+        StageKind::LevelComposite(bindings) => Some((index, bindings)),
+        _ => None,
+    })?;
+    let mut refused = [false; 2];
+    for ((lookup, _), refused) in bindings.lookups.iter().zip(&mut refused) {
+        let texture = &lookup.texture;
+        let reason = match caches.textures.get_or_upload_noting(gpu, texture, InterfaceTextureKind::D3) {
+            Err(Refusal::Failed) => caches.textures.failed.get(&texture.key).cloned().unwrap_or_else(|| "texture upload failed".to_owned()),
+            Err(Refusal::Mismatch(reason)) => reason,
+            Ok(_) | Err(Refusal::Pending) => continue,
+        };
+        *refused = true;
+        stats.error(format!("level color grading LUT omitted: {reason}"));
+    }
+    if !refused.contains(&true) {
+        return None;
+    }
+    let lookups: Vec<_> = bindings.lookups.iter().zip(refused).filter_map(|((lookup, weight), refused)| (!refused).then_some((lookup, *weight))).collect();
+    let mut resolved = frame.clone();
+    bindings.rebind(&mut resolved, index, &lookups);
+    Some(resolved)
+}
+
 /// Record `frame` of `scene`'s visible set into `enc`, rendering to `out`.
+/// If a full-screen pass has no usable pipeline, leave the outputs alone
+/// and return [`FrameStats::picture_held`].
 #[allow(clippy::too_many_arguments, reason = "the frozen P0 signature: each is a separate owner's input")]
 pub fn run_frame(
     gpu: &Gpu,
@@ -1532,11 +1675,15 @@ pub fn run_frame(
         caches.shaders.register(shader.clone());
     }
     let mut stats = FrameStats::default();
+    let uploads_before = (caches.textures.uploads, caches.meshes.uploads);
+    let resolved = resolve_level_grading(gpu, frame, caches, &mut stats);
+    let frame = resolved.as_ref().unwrap_or(frame);
+    let target_layout = frame.targets_for_output(gpu, out);
     let formats = TargetFormats {
         hdr: out.hdr.format,
         ldr: out.ldr.format,
         depth: out.depth.format,
-        frame: frame.targets.iter().map(|t| t.format).collect(),
+        frame: target_layout.iter().map(|&(format, _, _)| format).collect(),
     };
     let planning = std::time::Instant::now();
     let plan = plan_frame(frame, scene, vis, view, &formats);
@@ -1544,16 +1691,9 @@ pub fn run_frame(
     let preparing = std::time::Instant::now();
     stats.parts_without_pass = plan.parts_without_pass;
     stats.layout_mismatches = plan.layout_mismatches;
-    let uploads_before = (caches.textures.uploads, caches.meshes.uploads);
     // Each frame target is its own texture: two of one format and size
     // are told apart by their ordinal.
-    let ordinals = frame.target_ordinals(out.size);
-    let extra: Vec<Arc<GpuTexture>> = frame
-        .targets
-        .iter()
-        .zip(&ordinals)
-        .map(|(t, &nth)| caches.meshes.frame.target_nth(gpu, t.format, t.size_at(out.size), nth))
-        .collect();
+    let extra = caches.meshes.frame.frame_targets(gpu, &target_layout);
     let depth_views: Vec<Option<wgpu::TextureView>> = [&out.hdr, &out.ldr, &out.depth]
         .into_iter()
         .chain(extra.iter().map(|t| &**t))
@@ -1561,7 +1701,7 @@ pub fn run_frame(
         .collect();
     // Each stage's header, from its own view where it has one.
     let headers: Vec<Vec<u8>> = frame.stages.iter().map(|stage| header(stage_view(stage, view, vis).0, scene)).collect();
-    let cx = Context { gpu, scene, formats: &formats, out, extra: &extra, depth_views: &depth_views };
+    let cx = Context { gpu, scene, frame, formats: &formats, out, extra: &extra, depth_views: &depth_views };
 
     let mut draws: Vec<Vec<Prepared>> = Vec::with_capacity(frame.stages.len());
     let mut full_screen: Vec<Option<PreparedFullScreen>> = Vec::with_capacity(frame.stages.len());
@@ -1576,17 +1716,25 @@ pub fn run_frame(
         let mut screen = None;
         let mut depth_copy = None;
         match &stage.kind {
-            StageKind::Draw => {
+            StageKind::Draw | StageKind::DrawWith { .. } | StageKind::LevelComposite(_) => {
                 for batch in &planned.batches {
                     let range = batch.first as usize..(batch.first + batch.count) as usize;
                     let inputs = DrawInputs { view: own_view, header, instances: &plan.record_instances[range] };
                     if let Some(draw) = prepare_batch(&cx, stage, batch, &inputs, caches, &mut stats) {
                         prepared.push(draw);
+                    } else if stage.select.tags == DrawableTags::SCREEN && matches!(stage.kind, StageKind::DrawWith { .. } | StageKind::LevelComposite(_)) {
+                        // The composite is a material on a screen quad. A
+                        // palette transition can ask for a new volume after
+                        // presentation has opened. Do not resolve the clear
+                        // color while its texture is still being decoded.
+                        stats.picture_held = true;
                     }
                 }
             }
-            StageKind::FullScreen(fragment) => screen = prepare_full_screen(&cx, stage, *fragment, None, caches, &mut stats),
-            StageKind::FullScreenWith { fragment, constants } => screen = prepare_full_screen(&cx, stage, *fragment, Some(constants), caches, &mut stats),
+            StageKind::FullScreen(_) | StageKind::FullScreenWith { .. } | StageKind::FullScreenByHdr { .. } => {
+                screen = prepare_full_screen(&cx, stage, caches, &mut stats);
+                stats.picture_held |= screen.is_none();
+            }
             StageKind::Copy { from, to } => {
                 let (from, to) = (TargetRef::from_index(*from), TargetRef::from_index(*to));
                 if cx.depth_copy(from, to) {
@@ -1598,6 +1746,16 @@ pub fn run_frame(
         draws.push(prepared);
         full_screen.push(screen);
         depth_copies.push(depth_copy);
+    }
+
+    if stats.picture_held {
+        // Preparation still requests every pipeline and texture, but no
+        // pass (even an earlier clear) may touch the previous picture.
+        stats.draws = 0;
+        stats.instances = 0;
+        stats.triangles = 0;
+        stats.prepare_us = preparing.elapsed().as_micros() as u32;
+        return finish_frame_stats(caches, uploads_before, stats);
     }
 
     stats.uniform_bytes = caches.meshes.frame.uniforms.len() as u64;
@@ -1769,16 +1927,23 @@ pub fn run_frame(
             pass.set_index_buffer(draw.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(draw.indices.clone(), 0, draw.instances.clone());
         }
-        if let (Some(screen), false) = (&full_screen[s], empty) {
+        if let (Some(screen), false) = (&mut full_screen[s], empty) {
             stats.pipeline_switches += 1;
             pass.set_pipeline(&screen.pipeline);
             pass.set_bind_group(0, &screen.inputs, &[]);
             pass.draw(0..3, 0..1);
+            if let Some((slot, bindings)) = screen.remember.take() {
+                caches.shaders.drew_full_screen(slot, bindings, Arc::clone(&screen.pipeline));
+            }
         }
         stats.stages += 1;
     }
 
     stats.record_us = recording.elapsed().as_micros() as u32;
+    finish_frame_stats(caches, uploads_before, stats)
+}
+
+fn finish_frame_stats(caches: &mut ResourceCaches, uploads_before: (u64, u64), mut stats: FrameStats) -> FrameStats {
     let (texture_evictions, mesh_evictions) = caches.end_frame();
     stats.texture_evictions = texture_evictions;
     stats.mesh_evictions = mesh_evictions;
@@ -2145,6 +2310,87 @@ pub mod tests {
 
         fn sort_layer(&self) -> SortLayer {
             SortLayer::PRE
+        }
+    }
+
+    #[test]
+    fn shadow_policy_queues_keep_submission_order_and_count_missing_passes() {
+        use crate::render::views::render_player_view_halo4 as h4;
+        use blam_tags::game::GameId;
+
+        struct QueueMaterial(EntryName);
+        impl MaterialPasses for QueueMaterial {
+            fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
+                if entry != self.0 {
+                    return None;
+                }
+                PlainMaterial::new([1.0, 1.0, 1.0, 0.5]).pass(plain::MATERIAL, vertex)
+            }
+        }
+
+        for (game, shadowed_capacity) in [(GameId::Halo4, 64), (GameId::Halo2Amp, 96)] {
+            for (stage_name, entry, kind, capacity) in [
+                (h4::SHADOWED_TRANSPARENTS_STAGE, h4::SHADOWED_TRANSPARENT, PartKind::ShadowedTransparent, shadowed_capacity),
+                (h4::ALBEDO_AS_DECAL_STAGE, h4::ALBEDO_AS_DECAL, PartKind::TransparentAsDecal, 256),
+            ] {
+                let mut frame = h4::with_engine_clears(h4::h4_level_frame(0, [0.0; 4], Vec::new()), game);
+                frame.stages.retain(|stage| stage.name == stage_name || stage.name == "transparents");
+                let formats = TargetFormats::scene(&frame);
+                let scene_material = |entry| MaterialEntry { passes: Arc::new(QueueMaterial(entry)) };
+                let mut scene = Scene {
+                    // Material 2 has a regular technique, but no technique
+                    // for its assigned policy. Material 3 is a sorted control.
+                    materials: vec![scene_material(entry), scene_material(entry), scene_material(h4::TRANSPARENT), scene_material(h4::TRANSPARENT)],
+                    meshes: vec![
+                        cube(MaterialId(0), kind, 1.0),
+                        cube(MaterialId(1), kind, 1.0),
+                        cube(MaterialId(2), kind, 1.0),
+                        cube(MaterialId(3), PartKind::Transparent, 1.0),
+                    ],
+                    ..Scene::default()
+                };
+                let ordinary = capacity + 2;
+                let sky = capacity + 3;
+                for index in 0..=sky {
+                    // All the geometry overlaps. Structure parts 2, 3 and
+                    // 4 use material 0, 1 and 0; state sorting would regroup.
+                    let mesh = match index {
+                        1 => 2,
+                        3 => 1,
+                        i if i == ordinary => 3,
+                        _ => 0,
+                    };
+                    let mut instance = place(mesh, scale_translation(1.0, [4.0, 0.0, 0.0]), index);
+                    if index == 0 {
+                        instance.tags = DrawableTags::OBJECT;
+                    } else if index == sky {
+                        instance.tags = DrawableTags::SKY;
+                    }
+                    scene.instances.push(instance);
+                }
+                let view = view_down_x(0.0);
+                let full = plan_frame(&frame, &scene, &all_visible(&scene), &view, &formats);
+                let records = |plan: &FramePlan, stage: usize| {
+                    plan.stages[stage].batches.iter().flat_map(|batch| {
+                        (batch.first..batch.first + batch.count).map(|index| plan.record_instance(index))
+                    }).collect::<Vec<_>>()
+                };
+                let expected: Vec<_> = (2..=capacity).collect();
+                assert_eq!(records(&full, 0), expected);
+                assert_eq!(full.parts_without_pass, 1);
+                assert_eq!(full.stages[0].batches.len(), expected.len(), "one draw per queued element");
+                assert_eq!(records(&full, 1), [ordinary], "only the ordinary transparent draws here");
+                let mixed = VisibleSet {
+                    instances: [(sky, 1.0), (0, 1.0)].into_iter().chain((1..capacity).map(|index| (index, 1.0))).collect(),
+                    objects: Vec::new(),
+                };
+                let shared_cap = plan_frame(&frame, &scene, &mixed, &view, &formats);
+                assert_eq!(records(&shared_cap, 0), (2..capacity).chain([0]).collect::<Vec<_>>(), "the object fills the last slot and the sky overflows");
+                let short = VisibleSet { instances: vec![(sky, 1.0), (0, 1.0), (3, 1.0), (2, 1.0), (4, 1.0)], objects: Vec::new() };
+                let next = plan_frame(&frame, &scene, &short, &view, &formats);
+                assert_eq!(records(&next, 0), [3, 2, 4, 0, sky], "next view starts fresh; preserve structure order before objects and sky");
+                assert!(records(&next, 1).is_empty());
+            }
         }
     }
 
@@ -2670,6 +2916,118 @@ mod gpu_gates {
         }
     }
 
+    #[test]
+    fn an_open_halo4_scene_draws_on_a_fallback_device_without_reloading() {
+        use blam_sim::visibility::visibility_collection::CameraClusterState;
+        use blam_tags::game::GameId;
+        use crate::main::main_game::{LevelRequest, LoadedLevel, load_level};
+        use crate::render::render_debug_structure::DebugColour;
+        use crate::render::render_visibility::visible_level;
+        use crate::sky_atm::light_shafts_halo4::shaft_targets_for;
+        use wgpu::TextureFormat::{Rgba8Unorm, Rgba16Unorm};
+
+        let tags_root = super::level_tests::kit_tags(GameId::Halo4);
+        let file = tags_root.join("levels/multi/ca_redoubt/ca_redoubt.scenario");
+        if !file.exists() {
+            blam_tags::test_kits::skip_missing("BLAM_TEST_H4EK", &file);
+            return;
+        }
+        let Some(first) = gpu() else { return };
+        let request = LevelRequest {
+            tags_root,
+            kit_root: None,
+            game: GameId::Halo4,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            scenario: "levels\\multi\\ca_redoubt\\ca_redoubt".to_owned(),
+            document: None,
+            selection: None,
+            host: crate::host::test_host(),
+        };
+        let retained = load_level(request.clone()).expect("ca_redoubt loads");
+        let halo4 = retained.scene.halo4.as_ref().expect("Halo 4 frame");
+        let shafts = halo4.light_shafts.as_ref().expect("ca_redoubt has light shafts");
+        let base = shafts.base as usize;
+        let size = [640, 360];
+        let start = crate::render::render_structure::starting_camera(&retained.scene.scene);
+        let (sun, _) = shafts.source(start.view(size).position, None).expect("a shaft source at the start");
+        let [x, y, z] = sun.direction;
+        let camera = [(0.0f32, 0.2f32), (0.3, 0.2), (-0.3, 0.2), (0.0, 0.45)]
+            .into_iter()
+            .map(|(turn, lift)| FlyingCamera {
+                yaw: y.atan2(x) + turn,
+                pitch: (z.clamp(-1.0, 1.0).asin() - lift).max(-1.2),
+                ..start
+            })
+            .find(|camera| shafts.constants(&camera.view(size), None).is_some())
+            .expect("a view that runs the shafts");
+        let view = camera.view(size);
+        let formats = |frame: &FrameDesc, unorm16| {
+            let layout = frame.target_layout(size, unorm16);
+            [layout[base].0, layout[base + 1].0, layout[base + 2].0]
+        };
+        // Both loads describe the full-precision targets, regardless of
+        // the device available to the host at load time.
+        assert_eq!(formats(&halo4.frame, true), [Rgba16Unorm, Rgba16Unorm, Rgba8Unorm]);
+
+        let shoot = |gpu: &Gpu, loaded: &LoadedLevel, explicit_fallback: bool| {
+            let mut walk = CameraClusterState::default();
+            let visible = visible_level(&loaded.level, &loaded.scene, &camera, size, true, &mut walk);
+            advance_level(&loaded.scene, &camera, size, LevelMoment::still(0.0));
+            let scene = scene_at(&loaded.scene.scene, 0.0);
+            // Use the same atmosphere entry that chose the camera direction.
+            loaded.scene.halo4.as_ref().unwrap().set_frame_cluster(None);
+            let mut frame = loaded.scene.frame(DebugColour::Game);
+            assert_eq!(frame.stages.iter().filter(|s| s.name.starts_with("light shaft")).count(), 3);
+            assert_eq!(formats(&frame, true), [Rgba16Unorm, Rgba16Unorm, Rgba8Unorm]);
+            if explicit_fallback {
+                // Independent control: concrete UNORM8 descriptors do not
+                // need the executor's format resolution.
+                frame.targets[base..base + 3].clone_from_slice(&shaft_targets_for(GameId::Halo4, false));
+            }
+            let temp = if gpu.unorm16_targets() && !explicit_fallback { Rgba16Unorm } else { Rgba8Unorm };
+            assert_eq!(formats(&frame, gpu.unorm16_targets()), [temp, temp, Rgba8Unorm]);
+            with_error_scope(gpu, || {
+                let mut caches = ResourceCaches::new(gpu, Budget::default());
+                let targets = SceneTargets::for_frame(gpu, size, &frame);
+                let hdr = if gpu.packed_hdr_targets() { wgpu::TextureFormat::Rg11b10Ufloat } else { wgpu::TextureFormat::Rgba16Float };
+                assert_eq!(targets.hdr.format, hdr);
+                let stats = draw_until_ready(gpu, &frame, &scene, &visible.visible, &mut caches, &view, &targets);
+                assert!(stats.draws > 0, "the fixture must draw");
+                assert_eq!(stats.draws_waiting, 0, "{:?}", stats.errors);
+                assert_eq!(stats.pipelines_failed, 0, "{:?}", stats.errors);
+                assert_eq!(stats.bind_groups_refused, 0, "{:?}", stats.errors);
+                read_back_rgba8(gpu, &targets.ldr)
+            }).expect("the draw validates")
+        };
+        eprintln!("original HDR {:?}, shaft formats {:?}", halo4.frame.hdr_format(&first), formats(&halo4.frame, first.unorm16_targets()));
+        let before = shoot(&first, &retained, false);
+        assert!(before.as_chunks::<4>().0.windows(2).any(|pair| pair[0] != pair[1]), "blank baseline");
+
+        // Start a load before recovery, but accept its completion only after
+        // the replacement is made. Suppress UNORM16 on this device even on a
+        // machine that could render the original frame at full precision.
+        let (replacement, pending) = std::thread::scope(|scope| {
+            let (started, wait_for_start) = std::sync::mpsc::sync_channel(0);
+            let worker = scope.spawn(move || {
+                started.send(()).expect("waiting for the load to start");
+                load_level(request)
+            });
+            wait_for_start.recv().expect("the worker starts");
+            crate::harness::device::lose_device(&first);
+            let allowed = Gpu::WANTED - wgpu::Features::TEXTURE_FORMAT_16BIT_NORM - wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+            let replacement = Gpu::windowless_with_features(allowed).expect("a replacement device");
+            (replacement, worker.join().expect("the worker completes").expect("ca_redoubt loads again"))
+        });
+        assert_ne!(replacement.id, first.id);
+        assert!(!replacement.unorm16_targets());
+        assert!(!replacement.packed_hdr_targets());
+        eprintln!("replacement HDR {:?}, shaft formats {:?}", halo4.frame.hdr_format(&replacement), formats(&halo4.frame, replacement.unorm16_targets()));
+        let fresh = shoot(&replacement, &pending, true);
+        assert_eq!(differing(&shoot(&replacement, &pending, false), &fresh, 0), 0, "a load completing after recovery agrees with explicit UNORM8");
+        assert_eq!(differing(&shoot(&replacement, &retained, false), &fresh, 0), 0, "the retained scene agrees with the fresh fallback");
+        assert_eq!(formats(&halo4.frame, true), [Rgba16Unorm, Rgba16Unorm, Rgba8Unorm], "drawing did not mutate the loaded scene");
+    }
+
     /// Render until every pipeline is built; the picture and the stats of
     /// the frame that drew everything.
     fn render(gpu: &Gpu, caches: &mut ResourceCaches, scene: &Scene, frame: &FrameDesc, view: &View, out: &SceneTargets) -> (Vec<u8>, FrameStats) {
@@ -3006,6 +3364,40 @@ mod gpu_gates {
     fn sampling(target: TargetRef) -> MaterialEntry {
         let texture = MaterialTexture::frame(target, crate::rasterizer::SamplerState::point_clamp());
         MaterialEntry { passes: Arc::new(PlainMaterial { color: [1.0; 4], texture: Some(texture) }) }
+    }
+
+    #[test]
+    fn frame_readback_keeps_the_rendered_exposure_across_cache_pressure() {
+        use crate::cache::geometry_cache::FrameBuffers;
+        use crate::render::camera_fx_settings::read_exposure;
+        use crate::render::views::render_player_view::EXPOSURE_TARGET_NAME;
+
+        let Some(gpu) = gpu() else { return };
+        let out = targets(&gpu);
+        let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+        let mut frame = FrameDesc {
+            targets: vec![TargetDesc { name: EXPOSURE_TARGET_NAME, size: Some([1, 1]), ..TargetDesc::default() }],
+            stages: vec![StageDesc {
+                name: "meter", targets: TargetSet { color: vec![TargetRef::Frame(0)], ..Default::default() },
+                clear: Some(ClearValues { color: Some([0.375, 0.0, 0.0, 0.0]), ..Default::default() }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let draw = |frame: &FrameDesc, caches: &mut ResourceCaches| {
+            let stats = frame_once(&gpu, caches, &Scene::default(), frame, &ahead(), &VisibleSet::default(), &out);
+            assert!(stats.errors.is_empty(), "{stats:?}");
+            assert_eq!(read_exposure(&gpu, caches, frame, &out), Some(0.375));
+        };
+        frame.targets.resize(FrameBuffers::KEPT_TARGETS + 1, TargetDesc { size: Some([8, 8]), ..Default::default() });
+        draw(&frame, &mut caches);
+        let first = Arc::clone(&caches.meshes.frame.targets[0].3);
+        draw(&frame, &mut caches);
+        assert!(Arc::ptr_eq(&first, &caches.meshes.frame.targets[0].3));
+        frame.targets.truncate(2);
+        frame.targets[1].size = Some([16, 16]);
+        draw(&frame, &mut caches);
+        assert!(caches.meshes.frame.targets.len() <= FrameBuffers::KEPT_TARGETS);
     }
 
     /// Two frame targets of one format, cleared red and green, and a box
@@ -3719,8 +4111,138 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) colour: vec4<f32> 
         println!("first frame {red:?}; next frame, its pipeline waiting ({} waiting): {waiting:?}; built: {built:?}", next.draws_waiting);
         assert_eq!(red, [255, 0, 0, 255], "the first frame draws red at ×1");
         assert!(next.draws_waiting > 0, "the next frame's scaling pipeline was still being built");
+        assert!(!next.picture_held, "the compatible pipeline draws the new inputs");
         assert_eq!(waiting, [0, 255, 0, 255], "the waiting frame shows this frame's green (at the last pipeline's ×1), not the red before");
         assert!(built[0] == 0 && (120..=136).contains(&built[1]), "control: built, the stage scales by its own ×0.5: {built:?}");
+    }
+
+    fn fallback_test_frame(kind: StageKind, inputs: Vec<TargetRef>, shaders: Vec<ShaderStage>, color: [f64; 4]) -> FrameDesc {
+        let result = TargetRef::Frame(0);
+        FrameDesc {
+            targets: vec![
+                TargetDesc { name: "bloom result", format: wgpu::TextureFormat::Rgba8Unorm, size: None },
+                TargetDesc { name: "light shafts", ..TargetDesc::default() },
+            ],
+            shaders,
+            stages: vec![
+                StageDesc {
+                    kind: StageKind::Clear,
+                    targets: TargetSet { color: vec![TargetRef::Hdr, TargetRef::Ldr, TargetRef::Frame(1)], ..Default::default() },
+                    clear: Some(ClearValues { color: Some(color), ..Default::default() }),
+                    ..Default::default()
+                },
+                StageDesc {
+                    name: "bloom test",
+                    kind,
+                    targets: TargetSet { color: vec![result], depth: None, inputs },
+                    ..Default::default()
+                },
+                StageDesc { kind: StageKind::Copy { from: result.index(), to: TargetRef::Ldr.index() }, ..Default::default() },
+            ],
+        }
+    }
+
+    fn fallback_test_shader(source: impl Into<Arc<str>>) -> ShaderStage {
+        ShaderStage { label: "full-screen fallback test", source: StageSource::Wgsl(source.into()), entry: "fs".to_owned() }
+    }
+
+    fn first_fallback_attempt(gpu: &Gpu, caches: &mut ResourceCaches, frame: &FrameDesc, out: &SceneTargets) -> FrameStats {
+        with_error_scope(gpu, || {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let stats = run_frame(gpu, frame, &Scene::default(), &VisibleSet::default(), caches, &ahead(), &mut encoder, out);
+            gpu.queue.submit([encoder.finish()]);
+            stats
+        }).expect("the frame attempt validates")
+    }
+
+    fn assert_held_picture(gpu: &Gpu, out: &SceneTargets, stats: &FrameStats, old_color: [u8; 4]) {
+        assert_eq!(stats.waiting_screens, 1, "the first request always reports pending: {stats:?}");
+        assert!(stats.picture_held && stats.errors.is_empty(), "{stats:?}");
+        assert_eq!(stats.stages, 0, "even stages before the pending pass must not record");
+        assert_eq!(pixel(&read_back_rgba8(gpu, &out.ldr), 0, 0), old_color);
+    }
+
+    #[test]
+    fn a_pending_full_screen_pass_with_a_shorter_lut_holds_the_picture() {
+        let Some(gpu) = gpu() else { return };
+        let out = SceneTargets::new(&gpu, SIZE);
+        let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+        let lut_frame = |rows: usize, color: [f32; 4]| {
+            let shader = fallback_test_shader(format!(
+                "@group(0) @binding(0) var<uniform> lut: array<vec4f, {rows}>;\n\
+                 @fragment fn fs() -> @location(0) vec4f {{ return lut[{}]; }}",
+                rows - 1,
+            ));
+            let kind = StageKind::FullScreenWith { fragment: shader.id(), constants: vec![color; rows].into() };
+            fallback_test_frame(kind, vec![], vec![shader], [0.0; 4])
+        };
+        let red = lut_frame(4, [1.0, 0.0, 0.0, 1.0]);
+        let green = lut_frame(1, [0.0, 1.0, 0.0, 1.0]);
+        frame_once(&gpu, &mut caches, &Scene::default(), &red, &ahead(), &VisibleSet::default(), &out);
+        let stats = first_fallback_attempt(&gpu, &mut caches, &green, &out);
+        assert_held_picture(&gpu, &out, &stats, [255, 0, 0, 255]);
+        frame_once(&gpu, &mut caches, &Scene::default(), &green, &ahead(), &VisibleSet::default(), &out);
+        assert_eq!(pixel(&read_back_rgba8(&gpu, &out.ldr), 0, 0), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn a_pending_packed_variant_does_not_use_the_rgba_variant() {
+        let Some(gpu) = gpu() else { return };
+        if !gpu.packed_hdr_targets() {
+            return;
+        }
+        let rgba_out = SceneTargets::new(&gpu, SIZE);
+        let packed_out = SceneTargets::new_with_hdr(&gpu, SIZE, wgpu::TextureFormat::Rg11b10Ufloat);
+        let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+        let rgba = fallback_test_shader("@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }");
+        let packed = fallback_test_shader("@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }");
+        let kind = StageKind::FullScreenByHdr { rgba: rgba.id(), packed: packed.id(), binding: Default::default(), constants: None };
+        // The curve only reads an intermediate in this probe: the HDR
+        // variant changes even though its input and output bindings do not.
+        let frame = fallback_test_frame(kind, vec![TargetRef::Frame(1)], vec![rgba, packed], [0.0, 0.0, 1.0, 1.0]);
+        let previous = FrameDesc { stages: vec![frame.stages[0].clone()], targets: frame.targets.clone(), ..Default::default() };
+        first_fallback_attempt(&gpu, &mut caches, &previous, &packed_out);
+        frame_once(&gpu, &mut caches, &Scene::default(), &frame, &ahead(), &VisibleSet::default(), &rgba_out);
+        assert_eq!(pixel(&read_back_rgba8(&gpu, &rgba_out.ldr), 0, 0), [255, 0, 0, 255]);
+        let stats = first_fallback_attempt(&gpu, &mut caches, &frame, &packed_out);
+        assert_held_picture(&gpu, &packed_out, &stats, [0, 0, 255, 255]);
+        frame_once(&gpu, &mut caches, &Scene::default(), &frame, &ahead(), &VisibleSet::default(), &packed_out);
+        assert_eq!(pixel(&read_back_rgba8(&gpu, &packed_out.ldr), 0, 0), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn a_pending_shafted_add_does_not_present_another_views_bloom() {
+        let Some(gpu) = gpu() else { return };
+        let out_a = SceneTargets::new(&gpu, SIZE);
+        let out_b = SceneTargets::new(&gpu, SIZE);
+        let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+        let plain_add = fallback_test_shader(
+            "@group(0) @binding(0) var bloom: texture_2d<f32>;\n\
+             @fragment fn fs() -> @location(0) vec4f { return textureLoad(bloom, vec2i(0), 0); }",
+        );
+        let shafted = |weight, color| {
+            let shader = fallback_test_shader(format!(
+                "@group(0) @binding(0) var bloom: texture_2d<f32>;\n\
+                 @group(0) @binding(1) var shafts: texture_2d<f32>;\n\
+                 @fragment fn fs() -> @location(0) vec4f {{ return mix(textureLoad(bloom, vec2i(0), 0), textureLoad(shafts, vec2i(0), 0), {weight}); }}",
+            ));
+            fallback_test_frame(StageKind::FullScreen(shader.id()), vec![TargetRef::Hdr, TargetRef::Frame(1)], vec![shader], color)
+        };
+        let fog_off = fallback_test_frame(StageKind::FullScreen(plain_add.id()), vec![TargetRef::Hdr], vec![plain_add], [1.0, 0.0, 0.0, 1.0]);
+        caches.set_view(Some(1));
+        frame_once(&gpu, &mut caches, &Scene::default(), &fog_off, &ahead(), &VisibleSet::default(), &out_a);
+        caches.set_view(Some(2));
+        let other_view = shafted(0.25, [0.0, 0.0, 1.0, 1.0]);
+        frame_once(&gpu, &mut caches, &Scene::default(), &other_view, &ahead(), &VisibleSet::default(), &out_b);
+        let scratch = caches.meshes.frame.target_nth(&gpu, wgpu::TextureFormat::Rgba8Unorm, SIZE, 0);
+        assert_eq!(pixel(&read_back_rgba8(&gpu, &scratch), 0, 0), [0, 0, 255, 255], "both views used the same scratch");
+        let fog_on = shafted(0.5, [0.0, 1.0, 0.0, 1.0]);
+        caches.set_view(Some(1));
+        let stats = first_fallback_attempt(&gpu, &mut caches, &fog_on, &out_a);
+        assert_held_picture(&gpu, &out_a, &stats, [255, 0, 0, 255]);
+        frame_once(&gpu, &mut caches, &Scene::default(), &fog_on, &ahead(), &VisibleSet::default(), &out_a);
+        assert_eq!(pixel(&read_back_rgba8(&gpu, &out_a.ldr), 0, 0), [0, 255, 0, 255]);
+        assert_eq!(pixel(&read_back_rgba8(&gpu, &out_b.ldr), 0, 0), [0, 0, 255, 255]);
     }
 
     /// A box filling the view, drawn by a stage with a scissor: red exactly
@@ -5178,6 +5700,9 @@ pub fn advance_level(scene: &LevelScene, camera: &FlyingCamera, size: [u32; 2], 
     // The placed cloth on the level's clock (`effects::cloth`): a time that
     // stands (Animate off, a still) steps nothing.
     scene.cloth.advance(moment.time);
+    if let Some(halo4) = &scene.halo4 {
+        halo4.update_grading(eye, moment.time);
+    }
     let mut feeds = Vec::new();
     if let Some(halo3) = &scene.halo3 {
         halo3.state.set_frame_time(moment.time);

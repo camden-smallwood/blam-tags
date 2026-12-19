@@ -23,6 +23,8 @@
 //!   `evaluate_falloff` (M 0x1403BD2D0) gives from the datum's distance and
 //!   angle to the camera, accumulated (M 0x1403BCC70) when above 0. A
 //!   `draw precisely one` definition (flag 7) is taken once per frame.
+//!   A valid color-grading lookup replaces the current one only at a
+//!   strictly greater clamped strength, so ties keep the earlier definition.
 //! - **Use.** `setup_camera_fx_parameters(boost − deboost)`
 //!   (M 0x1408BA170) hands the stops to `c_camera_fx_values::update`
 //!   (M 0x140875C40), which stores them as its +516: the render exposure is
@@ -37,19 +39,17 @@
 //! attachments, and the flags' effects on their stand-in object). Each
 //! `sefc` part makes one [`H4PlacedScreen`] per location, its age the time
 //! since its event last began (or first began, where it is made only once).
-//! [`H4LevelScreen::sample`] is `screen_effect_sample` from a view, and the
-//! level's composer adds its stops to the camera fx's per view.
+//! [`H4LevelScreen::sample_with_grading`] samples from a view. The level
+//! renderer adds the exposure stops to camera FX and uses the hue/saturation
+//! color matrix, contrast, and selected lookup in the final composite.
 //!
-//! Not drawn `[named]`: `postprocess_player_view`'s colour terms (hue,
-//! saturation, filters, gamma, the grading lookup: Halo 4's level composite
-//! has no hue/saturation stage yet), the blur, the screen shaders, the
-//! motion suck, and the update thread's `fov`, `hud fade` and `screen shake`
+//! Not drawn `[named]`: blur, screen shaders, motion suck,
+//! and the update thread's `fov`, `hud fade` and `screen shake`
 //! (M 0x1403BE440); the weather's two rain screen effects and the director's
 //! ten. `[inferred]`: one datum per part per location, aged from the event's
 //! latest start (a looping event makes a datum every pass; with `lifetime`
 //! 0 the older ones live on, and differ only where the time falloff reads
-//! the raw age); a definition's function evaluated at its input alone
-//! (`sub_1403C9720` is passed no range: our range 0); the `draw precisely
+//! the raw age); the `draw precisely
 //! one` key is the effect and definition (MCC adds the definition index to
 //! the tag index); the motion suck's direction stays in the world (MCC turns
 //! it into the view).
@@ -64,6 +64,7 @@ use crate::tag_files::tag_fields::has_flag_labelled;
 use crate::math::function_definitions::tag_function_at;
 use crate::effects::effects::EffectTimes;
 use crate::effects::effects::ONE_TICK;
+use crate::effects::screen_effect::FALLOFF_RANGE;
 use crate::effects::screen_effect::Gen3ScreenSettings;
 use crate::effects::screen_effect::read_h4_screen_settings;
 use crate::tag_files::tag_loader::TagLoader;
@@ -88,19 +89,29 @@ const NO_CAMERA_FALLOFFS: [&str; 2] = ["disable camera falloffs", "cinematic"];
 const ONLY_ATTACHED_OBJECT: [&str; 1] = ["only affects attached object"];
 const PRECISELY_ONE: [&str; 2] = ["draw precisely one (ask Bill before you check this)", "draw precisely one"];
 const INSTANT: [&str; 1] = ["instant duration"];
+const GRADING_FIELD: &str = "color grading look-up-texture";
 
 /// A definition's `object falloff`.
 #[derive(Debug, Clone)]
 struct H4ObjectFalloff {
     /// `Input Variable`, empty for none (the time input).
     input: String,
+    /// `Range Variable`, empty for the default range.
+    range: String,
     mapping: TagFunction,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct H4ObjectFalloffValues {
+    input: Option<f32>,
+    range: Option<f32>,
 }
 
 /// One `s_single_screen_effect_definition` that renders (module doc).
 #[derive(Debug, Clone)]
 struct H4ScreenDefinition {
     settings: Gen3ScreenSettings,
+    grading: Option<String>,
     radius: f32,
     delay: f32,
     lifetime: f32,
@@ -151,20 +162,31 @@ fn renders(element: TagStruct<'_>) -> bool {
         || real("bloom buffer motion suck") != 0.0
         || [filter.red, filter.green, filter.blue].iter().any(|c| *c < 1.0)
         || [floor.red, floor.green, floor.blue].iter().any(|c| *c > 0.0)
-        || reference("color grading look-up-texture")
+        || reference(GRADING_FIELD)
         || reference("shader effect")
 }
 
+fn authored_grading_path(reference: Option<(u32, String)>) -> Option<String> {
+    let (group, path) = reference?;
+    (group == u32::from_be_bytes(*b"bitm") && !path.trim().is_empty()).then_some(path)
+}
+
 impl H4ScreenDefinition {
-    fn read(element: TagStruct<'_>, delay: f32) -> Self {
+    fn read(element: TagStruct<'_>, delay: f32, reader: &TagLoader) -> Self {
         let flagged = |labels: &[&str]| has_flag_labelled(element, "flags", labels);
         let real = |name: &str| element.read_real(name).unwrap_or(0.0);
         let falloff = |name: &str| element.descend(name).and_then(|holder| tag_function_at(&holder, "Mapping"));
         let object_falloff = element.descend("object falloff").and_then(|holder| {
-            Some(H4ObjectFalloff { input: holder.read_string_id("Input Variable").unwrap_or_default(), mapping: tag_function_at(&holder, "Mapping")? })
+            Some(H4ObjectFalloff {
+                input: holder.read_string_id("Input Variable").unwrap_or_default(),
+                range: holder.read_string_id("Range Variable").unwrap_or_default(),
+                mapping: tag_function_at(&holder, "Mapping")?,
+            })
         });
         Self {
             settings: read_h4_screen_settings(element),
+            grading: authored_grading_path(element.read_tag_ref_with_group(GRADING_FIELD))
+                .filter(|path| reader.load(path, "bitmap", *b"bitm").is_ok()),
             // The element postprocess's floors.
             radius: real("maximum distance").max(REAL_EPSILON),
             delay: delay.max(0.0),
@@ -182,6 +204,24 @@ impl H4ScreenDefinition {
             time_falloff: falloff("time falloff"),
             angle_falloff: falloff("angle falloff"),
             object_falloff,
+        }
+    }
+
+    /// `accumulate_settings` (M 0x1403BCC70): an invalid lookup cannot win,
+    /// and a valid one wins only at strictly greater strength.
+    fn accumulate<'a>(
+        &'a self,
+        settings: &mut Gen3ScreenSettings,
+        grading: &mut Option<(&'a str, f32)>,
+        strength: f32,
+        toward: [f32; 3],
+    ) {
+        settings.accumulate(&self.settings, strength, toward);
+        let strength = strength.clamp(0.0, 1.0);
+        if let Some(path) = self.grading.as_deref()
+            && strength > grading.map_or(0.0, |(_, strength)| strength)
+        {
+            *grading = Some((path, strength));
         }
     }
 
@@ -213,13 +253,13 @@ impl H4ScreenDefinition {
         self.third_person
     }
 
-    /// `evaluate_falloff` (M 0x1403BD2D0): `object` is the object
-    /// falloff's input on an object (None on none, where it is not read).
-    fn strength(&self, distance: f32, angle: f32, age: f32, object: Option<Option<f32>>) -> f32 {
+    /// `evaluate_falloff` (M 0x1403BD2D0): the range is 0.5 unless the
+    /// object mapping names a range variable. No object means no object factor.
+    fn strength(&self, distance: f32, angle: f32, age: f32, object: Option<H4ObjectFalloffValues>) -> f32 {
         if !self.outside_radius && !self.no_camera_falloffs && distance > self.radius {
             return 0.0;
         }
-        let at = |function: &Option<TagFunction>, input: f32| function.as_ref().map_or(1.0, |function| function.evaluate(input, 0.0));
+        let at = |function: &Option<TagFunction>, input: f32| function.as_ref().map_or(1.0, |function| function.evaluate(input, FALLOFF_RANGE));
         let mut strength = if self.no_camera_falloffs { 1.0 } else { at(&self.distance_falloff, (distance / self.radius).clamp(0.0, 1.0)) };
         let life = self.life();
         let time_input = if life > REAL_EPSILON { ((age - self.delay) / life).clamp(0.0, 1.0) } else { age };
@@ -227,12 +267,9 @@ impl H4ScreenDefinition {
         if !self.no_camera_falloffs {
             strength *= at(&self.angle_falloff, (angle / std::f32::consts::PI).clamp(0.0, 1.0));
         }
-        if let Some(input) = object {
-            let input = match (&self.object_falloff, input) {
-                (Some(falloff), Some(value)) if !falloff.input.is_empty() => value,
-                _ => time_input,
-            };
-            strength *= at(&self.object_falloff.as_ref().map(|falloff| falloff.mapping.clone()), input.clamp(0.0, 1.0));
+        if let (Some(falloff), Some(object)) = (&self.object_falloff, object) {
+            let input = object.input.unwrap_or(time_input).clamp(0.0, 1.0);
+            strength *= falloff.mapping.evaluate(input, object.range.unwrap_or(FALLOFF_RANGE));
         }
         strength
     }
@@ -258,7 +295,7 @@ impl H4AreaScreenEffect {
             let delay = if in_turn { start } else { element.read_real("delay").unwrap_or(0.0) };
             start += lifetime;
             if renders(element) {
-                definitions.push(H4ScreenDefinition::read(element, delay));
+                definitions.push(H4ScreenDefinition::read(element, delay, reader));
             }
         }
         (!definitions.is_empty()).then(|| Arc::new(Self { path: path.to_owned(), definitions }))
@@ -266,12 +303,13 @@ impl H4AreaScreenEffect {
 
     /// Every rendering definition at full strength: the scenario's global
     /// screen effect (M 0x1403BD6B0).
-    fn as_global(&self) -> Gen3ScreenSettings {
+    fn as_global(&self) -> (Gen3ScreenSettings, Option<String>) {
         let mut settings = Gen3ScreenSettings::default();
+        let mut grading = None;
         for definition in &self.definitions {
-            settings.accumulate(&definition.settings, 1.0, [0.0; 3]);
+            definition.accumulate(&mut settings, &mut grading, 1.0, [0.0; 3]);
         }
-        settings
+        (settings, grading.map(|(path, _)| path.to_owned()))
     }
 
     /// How many of its definitions render.
@@ -311,9 +349,8 @@ pub struct H4PlacedScreen {
     pub position: [f32; 3],
     effect: Arc<H4AreaScreenEffect>,
     clock: H4ScreenClock,
-    /// On an object: each definition's object falloff input (None where
-    /// it names none). None on no object.
-    object: Option<Vec<Option<f32>>>,
+    /// On an object: each definition's named object falloff values.
+    object: Option<Vec<H4ObjectFalloffValues>>,
 }
 
 impl H4PlacedScreen {
@@ -341,6 +378,7 @@ impl H4PlacedScreen {
 /// A Halo 4 level's screen effects (module doc).
 pub struct H4LevelScreen {
     global: Option<Gen3ScreenSettings>,
+    global_grading: Option<String>,
     placed: Vec<H4PlacedScreen>,
     time: f32,
 }
@@ -348,7 +386,7 @@ pub struct H4LevelScreen {
 impl H4LevelScreen {
     /// None when nothing is placed and there is no global effect.
     pub fn new(placed: Vec<H4PlacedScreen>, global: Option<Gen3ScreenSettings>, time: f32) -> Option<Self> {
-        (!placed.is_empty() || global.is_some()).then_some(Self { global, placed, time })
+        (!placed.is_empty() || global.is_some()).then_some(Self { global, global_grading: None, placed, time })
     }
 
     pub fn len(&self) -> usize {
@@ -364,13 +402,36 @@ impl H4LevelScreen {
         &self.placed
     }
 
-    /// `screen_effect_sample` from `view` (module doc).
+    /// The lookup paths to load for the level: the winning global lookup, if
+    /// any, and the placed definitions' lookups before view and time filtering.
+    pub fn grading_paths(&self) -> impl Iterator<Item = &str> {
+        self.global_grading.as_deref().into_iter().chain(
+            self.placed.iter().flat_map(|placed| {
+                placed.effect.definitions.iter().filter_map(|definition| definition.grading.as_deref())
+            }),
+        )
+    }
+
+    /// `screen_effect_sample` without the selected color-grading lookup.
     pub fn sample(&self, view: &View) -> Gen3ScreenSettings {
+        self.sample_with_grading(view).0
+    }
+
+    /// `screen_effect_sample` with the winning lookup path and its strength.
+    pub fn sample_with_grading(&self, view: &View) -> (Gen3ScreenSettings, Option<(&str, f32)>) {
+        self.sample_after(view, 0.0)
+    }
+
+    /// Sample the placed effects at `elapsed` seconds after the starting
+    /// instant. Age is derived from the event clock, so drawing the same
+    /// moment twice does not advance a falloff or restart a timed effect.
+    pub fn sample_after(&self, view: &View, elapsed: f32) -> (Gen3ScreenSettings, Option<(&str, f32)>) {
         let frame = view_frame_of(view);
         let mut settings = self.global.unwrap_or_default();
+        let mut grading = self.global_grading.as_deref().map(|path| (path, 1.0));
         let mut taken: Vec<(*const H4AreaScreenEffect, usize)> = Vec::new();
         for placed in &self.placed {
-            let Some(age) = placed.clock.age(self.time) else { continue };
+            let Some(age) = placed.clock.age(self.time + elapsed) else { continue };
             let toward: [f32; 3] = std::array::from_fn(|axis| placed.position[axis] - frame.eye[axis]);
             let distance = toward.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
             let along: f32 = (0..3).map(|axis| toward[axis] * frame.forward[axis]).sum();
@@ -383,17 +444,17 @@ impl H4LevelScreen {
                 if definition.precisely_one && taken.contains(&key) {
                     continue;
                 }
-                let object = placed.object.as_ref().map(|inputs| inputs.get(index).copied().flatten());
+                let object = placed.object.as_ref().map(|values| values.get(index).copied().unwrap_or_default());
                 let strength = definition.strength(distance, angle, age, object);
                 if strength > 0.0 {
-                    settings.accumulate(&definition.settings, strength, toward);
+                    definition.accumulate(&mut settings, &mut grading, strength, toward);
                     if definition.precisely_one && taken.len() < MOST_PRECISELY_ONE {
                         taken.push(key);
                     }
                 }
             }
         }
-        settings
+        (settings, grading)
     }
 }
 
@@ -444,12 +505,18 @@ pub fn h4_level_screen(
             let Some(effect) = effect else { return };
             let every_pass = has_flag(part.part, "flags", "create even when event loops back to self");
             let clock = H4ScreenClock { times: Arc::clone(&part.times), event: part.event, first_only: !every_pass && part.times.loops_back_to_itself(part.event) };
-            // On an object, each definition's object falloff input at rest.
+            // On an object, each definition's object falloff variables at rest.
             let object = to_world.is_none().then(|| {
                 effect
                     .definitions
                     .iter()
-                    .map(|definition| definition.object_falloff.as_ref().filter(|falloff| !falloff.input.is_empty()).map(|falloff| scale_of(&falloff.input)))
+                    .map(|definition| {
+                        let Some(falloff) = &definition.object_falloff else { return H4ObjectFalloffValues::default() };
+                        H4ObjectFalloffValues {
+                            input: (!falloff.input.is_empty()).then(|| scale_of(&falloff.input)),
+                            range: (!falloff.range.is_empty()).then(|| scale_of(&falloff.range)),
+                        }
+                    })
                     .collect()
             });
             let (offset, yaw, pitch) = read_part_placement(part.part);
@@ -467,18 +534,28 @@ pub fn h4_level_screen(
         .ok()
         .and_then(|tag| tag.root().read_tag_ref_path("global screen effect"))
         .filter(|path| !path.is_empty())
-        .and_then(|path| H4AreaScreenEffect::read(reader, &path))
-        .map(|effect| effect.as_global());
-    H4LevelScreen::new(placed, global, time)
+        .and_then(|path| H4AreaScreenEffect::read(reader, &path));
+    let (global, global_grading) = match global {
+        Some(effect) => {
+            let (settings, grading) = effect.as_global();
+            (Some(settings), grading)
+        }
+        None => (None, None),
+    };
+    let mut screen = H4LevelScreen::new(placed, global, time)?;
+    screen.global_grading = global_grading;
+    Some(screen)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::tag_function::{BlobFunction, FunctionFlags, FunctionType};
 
     fn definition() -> H4ScreenDefinition {
         H4ScreenDefinition {
             settings: Gen3ScreenSettings::default(),
+            grading: None,
             radius: 3.0,
             delay: 0.0,
             lifetime: 0.0,
@@ -496,6 +573,95 @@ mod tests {
             angle_falloff: None,
             object_falloff: None,
         }
+    }
+
+    fn graded(reference: (u32, &str), strength: f32) -> H4ScreenDefinition {
+        H4ScreenDefinition {
+            grading: authored_grading_path(Some((reference.0, reference.1.to_owned()))),
+            time_falloff: Some(TagFunction::Blob(BlobFunction::new_constant(strength))),
+            ..definition()
+        }
+    }
+
+    #[test]
+    fn grading_load_paths_and_strict_falloff_order() {
+        let bitmap = u32::from_be_bytes(*b"bitm");
+        let effect = Arc::new(H4AreaScreenEffect {
+            path: r"levels\test\placed_effect".to_owned(),
+            definitions: vec![
+                graded((bitmap, r"levels\test\weak"), 0.25),
+                graded((bitmap, r"levels\test\first"), 0.75),
+                graded((bitmap, r"levels\test\tied"), 0.75),
+                graded((bitmap, r"levels\test\inactive"), 0.0),
+                graded((bitmap, " "), 1.0),
+                graded((u32::from_be_bytes(*b"sefc"), r"levels\test\wrong_group"), 1.0),
+            ],
+        });
+        let placed = H4PlacedScreen::at_rest(effect, [1.0, 0.0, 0.0]);
+        let mut screen = H4LevelScreen::new(vec![placed], None, 1.0).unwrap();
+        let view = View::default();
+        let paths: Vec<_> = screen.grading_paths().collect();
+        assert_eq!(paths, [r"levels\test\weak", r"levels\test\first", r"levels\test\tied", r"levels\test\inactive"]);
+        let (settings, grading) = screen.sample_with_grading(&view);
+        assert_eq!(grading, Some((r"levels\test\first", 0.75)));
+        assert_eq!(settings, screen.sample(&view));
+
+        let global = H4AreaScreenEffect {
+            path: r"levels\test\global_effect".to_owned(),
+            definitions: vec![
+                graded((bitmap, ""), 1.0),
+                graded((bitmap, r"levels\test\global_first"), 0.0),
+                graded((bitmap, r"levels\test\global_later"), 1.0),
+            ],
+        };
+        let (settings, grading) = global.as_global();
+        screen.global = Some(settings);
+        screen.global_grading = grading;
+        let full_strength = Arc::new(H4AreaScreenEffect {
+            path: r"levels\test\another_effect".to_owned(),
+            definitions: vec![graded((bitmap, r"levels\test\placed_full"), 1.0)],
+        });
+        screen.placed.push(H4PlacedScreen::at_rest(full_strength, [1.0, 0.0, 0.0]));
+        assert_eq!(screen.grading_paths().next(), Some(r"levels\test\global_first"));
+        assert_eq!(screen.sample_with_grading(&view).1, Some((r"levels\test\global_first", 1.0)));
+    }
+
+    #[test]
+    fn a_placed_screen_effect_uses_the_frame_age_for_both_exposure_and_grading() {
+        let mut timed = graded((u32::from_be_bytes(*b"bitm"), r"levels\test\timed"), 0.75);
+        timed.settings.exposure_boost = 2.0;
+        timed.delay = 1.0;
+        timed.lifetime = 0.5;
+        let effect = Arc::new(H4AreaScreenEffect { path: r"levels\test\screen".into(), definitions: vec![timed] });
+        let screen = H4LevelScreen::new(vec![H4PlacedScreen::at_rest(effect, [1.0, 0.0, 0.0])], None, 0.75).unwrap();
+        let view = View::default();
+        let sample = |time| {
+            let (settings, lookup) = screen.sample_after(&view, time);
+            (settings.stops(), lookup)
+        };
+        let active = (1.5, Some((r"levels\test\timed", 0.75)));
+        assert_eq!(sample(0.25), (0.0, None), "delay is exclusive");
+        assert_eq!(sample(0.5), active);
+        assert_eq!(sample(0.75), active, "end is inclusive");
+        assert_eq!(sample(0.76), (0.0, None));
+        assert_eq!(sample(0.5), active, "seeking back reconstructs the same effect");
+    }
+
+    #[test]
+    fn color_replacement_uses_unclamped_mean_and_carries_clamped_weight() {
+        let mut sample = Gen3ScreenSettings::default();
+        let replace = |color_replace| Gen3ScreenSettings { color_replace, color_replace_strength: 1.0, ..Gen3ScreenSettings::default() };
+        sample.accumulate(&replace([1.0, 0.0, 0.0]), 0.5, [0.0; 3]);
+        assert_eq!(sample.color_replace, [1.0, 0.0, 0.0]);
+        let matrix = sample.color_matrix();
+        assert!((matrix[0][0] - 0.5).abs() < 1e-6);
+        assert!((matrix[3][0] - 0.5).abs() < 1e-6);
+
+        sample.accumulate(&replace([0.0, 1.0, 0.0]), 1.0, [0.0; 3]);
+        assert_eq!(sample.color_replace_strength, 1.0);
+        assert_eq!(sample.color_replace, [1.0 / 3.0, 2.0 / 3.0, 0.0]);
+        sample.accumulate(&replace([0.0, 0.0, 1.0]), 1.0, [0.0; 3]);
+        assert_eq!(sample.color_replace, [1.0 / 6.0, 1.0 / 3.0, 0.5]);
     }
 
     /// `is_visible`'s person rule: a flag's effect naming a person shows
@@ -533,7 +699,39 @@ mod tests {
         assert_eq!(plain.strength(3.5, 0.0, 1.0, None), 0.0, "past the radius");
         let outside = H4ScreenDefinition { outside_radius: true, ..definition() };
         assert_eq!(outside.strength(3.5, 0.0, 1.0, None), 1.0);
-        assert_eq!(plain.strength(2.0, 0.0, 1.0, Some(None)), 1.0);
+        assert_eq!(plain.strength(2.0, 0.0, 1.0, Some(H4ObjectFalloffValues::default())), 1.0);
+    }
+
+    #[test]
+    fn falloff_mappings_use_half_range_except_for_named_object_range() {
+        let mut ranged = BlobFunction::new(FunctionType::Constant);
+        ranged.set_flag(FunctionFlags::RANGE, true);
+        ranged.set_clamp_range(0.0, 1.0);
+        let ranged = TagFunction::Blob(ranged);
+        assert_eq!(ranged.evaluate(0.25, 0.75), 0.75);
+        let mut definition = H4ScreenDefinition {
+            distance_falloff: Some(ranged.clone()),
+            time_falloff: Some(ranged.clone()),
+            angle_falloff: Some(ranged.clone()),
+            object_falloff: Some(H4ObjectFalloff { input: String::new(), range: "object range".to_owned(), mapping: ranged }),
+            ..definition()
+        };
+        let defaults = H4ObjectFalloffValues::default();
+        assert_eq!(definition.strength(1.0, 0.0, 0.25, None), 0.125);
+        assert_eq!(definition.strength(1.0, 0.0, 0.25, Some(defaults)), 0.0625);
+        let named_range = H4ObjectFalloffValues { range: Some(0.75), ..defaults };
+        assert_eq!(definition.strength(1.0, 0.0, 0.25, Some(named_range)), 0.09375);
+
+        let mapping = &mut definition.object_falloff.as_mut().unwrap().mapping;
+        let mut identity = BlobFunction::new(FunctionType::Identity);
+        // A new graph has a zero-width scalar output range. Use a unit
+        // range to distinguish normalized time from the named input.
+        identity.set_clamp_range(0.0, 1.0);
+        *mapping = TagFunction::Blob(identity);
+        assert_eq!(mapping.evaluate(0.25, 0.75), 0.25);
+        assert_eq!(definition.strength(1.0, 0.0, 0.25, Some(defaults)), 0.03125);
+        let named_input = H4ObjectFalloffValues { input: Some(0.75), ..defaults };
+        assert_eq!(definition.strength(1.0, 0.0, 0.25, Some(named_input)), 0.09375);
     }
 
     /// The screen effects' stops act as the view's own: `2^(S + b)` and the

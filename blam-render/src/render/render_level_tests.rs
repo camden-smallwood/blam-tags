@@ -1152,10 +1152,10 @@ mod auto_exposure {
                 // Dark: no draw stage (the cleared targets through the post
                 // chain; dropping only the lit stages leaves the sky's and the
                 // transparents' light, which meters brighter, not darker).
-                frame.stages.retain(|s| !matches!(s.kind, crate::render::render_stages::StageKind::Draw));
+                frame.stages.retain(|s| !s.kind.is_draw());
             }
             draw_until_ready(gpu, &frame, scene, &visible.visible, caches, &view, &targets);
-            read_exposure(gpu, caches, &frame, SIZE)
+            read_exposure(gpu, caches, &frame, &targets)
         };
         // At the starting 0 stops, both frames' surfaces.
         let bright0 = measure(false, &mut caches).expect("the surface reads");

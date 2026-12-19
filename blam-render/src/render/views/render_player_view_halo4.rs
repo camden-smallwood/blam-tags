@@ -17,12 +17,12 @@
 //! | 15 | screen fog (explicit 128) | [`H4Slot::Fog`] |
 //! | 16 | transparents: sky pass 2 (its own sort, first), then the misc transparents, the effects and the sorted list (with patchy fog) | [`REACH_SKY_TRANSPARENTS_STAGE`] (the sky's blended parts, far to near), [`H4Slot::Transparents`], then `transparents` ([`TRANSPARENT`], [`SORTED_TRANSPARENTS_SELECT`]) far to near |
 //! | 17 | distortion, lens flares | [`H4Slot::Flares`] |
-//! | 18 | post: bloom, composite | Halo 4's composite on the screen quad ([`crate::render::views::object_view_halo4::H4Composite`]) |
+//! | 18 | post: bloom, composite, FXAA | Halo 4's composite on the screen quad, then the single-view resolve |
 //!
 //! Formats (1-h4 §1.2): albedo `R8G8B8A8` with the sRGB flag, normal and
 //! shadow mask `R10G10B10A2`, the fog table `RGBA16F` at 256². The
-//! accumulation is the executor's HDR target (`RGBA16F`), where the game's
-//! is `R11G11B10F`: wider.
+//! accumulation uses `R11G11B10F` where renderable, otherwise `RGBA16F`.
+//! The bloom curve follows the actual attachment, including on recovery.
 //!
 //! What a draw reads beyond its material ([`H4LevelLighting`], the
 //! [`H4LevelGlobals`] of a level): per BSP the lightmap's constants and
@@ -44,14 +44,14 @@ use blam_sim::scenario::scenario_lightmap_halo4::Halo4Entry;
 use blam_sim::structures::structure_lighting_info_halo4::Halo4AnalyticLight;
 use blam_tags::bitmap::BitmapFormat;
 
-use crate::render_methods::render_method_submit_halo4::{H4LevelGlobals, lit_bsp};
+use crate::render_methods::render_method_submit_halo4::{H4LevelGlobals, H4_DYNAMIC_CUBEMAP, lit_bsp};
 use crate::render::views::object_view_halo4::COMPOSITE;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render::camera_fx_settings_halo4::H4_DARK_MULTIPLIER;
 use blam_sim::scenario::scenario_lightmap_halo4::DEFAULT_LIGHTING as H4_DEFAULT_VMF;
 use blam_sim::render::camera_fx_settings_halo4::H4_OBJECT_VIEW_STOPS;
 use blam_sim::render::camera_fx_settings_halo4::h4_exposure;
-use crate::render::lighting_interface_halo4::h4_frame_value;
+use crate::render::lighting_interface_halo4::{h4_frame_value, self_illum_exposure};
 use blam_sim::render::render_objects_static_lighting_halo4::h4_illum_scale;
 use crate::cache::texture_cache::{OwnedTexture, TextureKey, TextureSource};
 use blam_sim::render::render_view::View;
@@ -61,6 +61,7 @@ use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render::render_instance::Instance;
+use crate::render::render_mesh::PartKind;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::TargetRef;
 use crate::render::{ClearValues, DrawOrder, FrameDesc, PassFilter, Select, StageDesc, StageKind, StageView, TargetDesc, TargetSet};
@@ -76,6 +77,12 @@ pub const ALBEDO_AS_DECAL_STAGE: &str = "albedo as decal";
 /// (expensive)` material, lit under the shadow mask after the single-pass
 /// composite and before the screen-space lights ([`SHADOWED_TRANSPARENT`]).
 pub const SHADOWED_TRANSPARENTS_STAGE: &str = "shadowed transparents";
+
+// AddShadowedElement: Halo 4 MCC tag_test 0x1408F0000, Sapien 0x140C76BB0;
+// H2AMP MCC tag_test 0x1408ED740. Only the with-material cap differs.
+const AS_DECAL_CAPACITY: usize = 256;
+const HALO4_SHADOWED_CAPACITY: usize = 64;
+const HALO2AMP_SHADOWED_CAPACITY: usize = 96;
 
 /// Stage 11: the part's lit entry ([`structure_technique`](crate::render::render_structure_halo4::structure_technique)).
 pub const STATIC_LIGHTING: EntryName = EntryName("halo4_static_lighting");
@@ -100,13 +107,17 @@ pub const SHADOW_MASK_CLEAR: [f64; 4] = [0.0, 1.0, 1.0, 1.0];
 /// kits' `vmf.fxh`).
 pub const HALO2AMP_SHADOW_MASK_CLEAR: [f64; 4] = [1.0; 4];
 
-/// `frame` with `game`'s shadow-mask clear (the table is Halo 4's).
+/// `frame` with `game`'s shadow-mask clear and shadowed transparency capacity
+/// (the table is Halo 4's).
 pub fn with_engine_clears(mut frame: FrameDesc, game: blam_tags::game::GameId) -> FrameDesc {
-    if game == blam_tags::game::GameId::Halo2Amp
-        && let Some(stage) = frame.stages.iter_mut().find(|s| s.name == "shadow mask")
-        && let Some(clear) = stage.clear.as_mut()
-    {
-        clear.color = Some(HALO2AMP_SHADOW_MASK_CLEAR);
+    if game == blam_tags::game::GameId::Halo2Amp {
+        for stage in &mut frame.stages {
+            if stage.name == "shadow mask" && let Some(clear) = stage.clear.as_mut() {
+                clear.color = Some(HALO2AMP_SHADOW_MASK_CLEAR);
+            } else if stage.name == SHADOWED_TRANSPARENTS_STAGE {
+                stage.order = DrawOrder::ShadowedTransparents { capacity: HALO2AMP_SHADOWED_CAPACITY };
+            }
+        }
     }
     frame
 }
@@ -220,7 +231,11 @@ pub fn h4_level_frame(screen: u32, lit_clear: [f64; 4], mut layers: Vec<(H4Slot,
     // The shadowed transparents as decals (`RenderShadowedTransparents(…,
     // 8)`, [`ALBEDO_AS_DECAL`]): after the structure, objects and sky,
     // before the albedo decals; depth tested, not written.
-    stages.push(StageDesc { depth_read_only: true, ..draw(ALBEDO_AS_DECAL_STAGE, set(vec![ALBEDO_TARGET, NORMAL_TARGET]), PassFilter::Transparent, ALBEDO_AS_DECAL) });
+    stages.push(StageDesc {
+        depth_read_only: true,
+        order: DrawOrder::ShadowedTransparents { capacity: AS_DECAL_CAPACITY },
+        ..draw(ALBEDO_AS_DECAL_STAGE, set(vec![ALBEDO_TARGET, NORMAL_TARGET]), PassFilter::Only(PartKind::TransparentAsDecal), ALBEDO_AS_DECAL)
+    });
     stages.extend(take(H4Slot::Albedo));
     stages.push(StageDesc {
         name: "shadow mask",
@@ -243,7 +258,11 @@ pub fn h4_level_frame(screen: u32, lit_clear: [f64; 4], mut layers: Vec<(H4Slot,
     // static lighting, before `RenderScreenspaceLights` (`c_player_view::
     // render`, X `0x82A3A9E0`, H2AMP M `0x1408B3240`); into the light
     // buffer, depth tested, not written.
-    stages.push(StageDesc { depth_read_only: true, ..draw(SHADOWED_TRANSPARENTS_STAGE, set(vec![TargetRef::Hdr]), PassFilter::Transparent, SHADOWED_TRANSPARENT) });
+    stages.push(StageDesc {
+        depth_read_only: true,
+        order: DrawOrder::ShadowedTransparents { capacity: HALO4_SHADOWED_CAPACITY },
+        ..draw(SHADOWED_TRANSPARENTS_STAGE, set(vec![TargetRef::Hdr]), PassFilter::Only(PartKind::ShadowedTransparent), SHADOWED_TRANSPARENT)
+    });
     stages.extend(take(H4Slot::Lights));
     stages.extend(take(H4Slot::PostLighting));
     stages.extend(take(H4Slot::Fog));
@@ -258,8 +277,8 @@ pub fn h4_level_frame(screen: u32, lit_clear: [f64; 4], mut layers: Vec<(H4Slot,
     transparents.select.tags = SORTED_TRANSPARENTS_SELECT;
     stages.push(StageDesc { depth_read_only: true, order: DrawOrder::BackToFront, ..transparents });
     stages.extend(take(H4Slot::Flares));
-    // The composite's block holds no view (`H4Composite::draw_block`), so the
-    // stage's own view is only there to carry the quad's visible set.
+    // The composite captures its grading constants separately. This stage's
+    // own view is only there to carry the quad's visible set.
     let screen_view = Arc::new(StageView { view: View::default(), visible: Some(VisibleSet { instances: vec![(screen, 1.0)], objects: Vec::new() }), viewport: None });
     stages.push(StageDesc {
         name: "composite",
@@ -447,8 +466,7 @@ impl H4Exposure {
         match name {
             "ps_view_exposure" | "vs_view_exposure" => Some(Gen3Value::Floats([exposure / H4_DARK_MULTIPLIER, H4_DARK_MULTIPLIER, exposure, 1.0])),
             "ps_view_self_illum_exposure" | "vs_view_self_illum_exposure" => {
-                let illum = self.illum();
-                Some(Gen3Value::Floats([illum, illum * exposure / H4_DARK_MULTIPLIER, 0.0, 1.0]))
+                Some(Gen3Value::Floats(self_illum_exposure(exposure, self.illum())))
             }
             _ => None,
         }
@@ -516,10 +534,14 @@ pub const LIGHTMAP_TEXTURE_NAMES: [(&str, bool); 8] = [
     ("vs_bsp_lightprobe_ao_data", false),
 ];
 
-/// A bitmap as Halo 4's MCC upload reads it (`halo4_tag_test`
-/// `0x1408D93B0`, `ImageTexels::of_halo4`): Halo 3's [`BitmapSource`],
-/// whose `dxn` is BC5 unsigned, with `dxn` turned to BC5_SNORM. The
-/// lightmap's direction array is `dxn` and the static lighting reads it
+/// A bitmap as Halo 4 and H2AMP upload it. The PC format tables (H4
+/// `0x1408D93B0`, H2AMP `0x1408D6AA0`, H2AMP Sapien `0x140C45CD0`) give
+/// `dxn_mono_alpha` a BC5_UNORM view and `dxn` a BC5_SNORM view.
+/// `vmf.fxh` reads the analytic map's `.xy` as sunlight and occlusion.
+/// The bitmap viewer expands mono/alpha to `(L,L,L,A)`; using that here
+/// made both terms read the analytic channel on Ascension's terrain.
+///
+/// The lightmap's direction array is `dxn` and the static lighting reads it
 /// as −1..1 with no remap (`sample_lightprobe_texture`, `vmf.fxh`: "DXN
 /// [-1, 1]", then `w = sqrt(1 − |d|²)`); read unsigned, |d| passes 1, the
 /// root is NaN and the lit pass writes `max(NaN, 0)` = 0 over every
@@ -538,7 +560,11 @@ impl H4Bitmap {
 
 /// The format Halo 4 uploads a stored `format` as (see [`H4Bitmap`]).
 pub fn halo4_upload_format(format: BitmapFormat) -> BitmapFormat {
-    if format == BitmapFormat::Dxn { BitmapFormat::DxnSnorm } else { format }
+    match format {
+        BitmapFormat::DxnMonoAlpha => BitmapFormat::Dxn,
+        BitmapFormat::Dxn => BitmapFormat::DxnSnorm,
+        other => other,
+    }
 }
 
 impl TextureSource for H4Bitmap {
@@ -559,6 +585,9 @@ pub const BILINEAR_CLAMP: SamplerState =
 /// instance its lightmap record, the textures every draw shares.
 pub struct H4LevelLighting {
     pub bsps: HashMap<u8, H4BspBindings>,
+    /// Structure draw's validated BSP-specific image, by scene pick.
+    /// Separate from the lightmap: a part can have a cube without a lightmap.
+    pub reflections: Vec<Option<Arc<MaterialTexture>>>,
     /// By scene instance: the BSP and the instance's record (`None` for
     /// cluster parts, whose BSP the instance's cluster names, and layers).
     pub instances: Vec<Option<(u8, Halo4InstanceLighting)>>,
@@ -650,7 +679,15 @@ impl H4LevelGlobals for H4LevelLighting {
             "ps_bsp_lightmap_compress_constant_1" => lighting.and_then(|l| floats(l.compress_1)),
             "ps_bsp_lightmap_compress_constant_2" => lighting.and_then(|l| floats(l.compress_2)),
             "vs_bsp_lightmap_compress_constant" => lighting.and_then(|l| floats(l.vs_compress)),
-            "ps_bsp_lightmap_scale_constants" => lighting.and_then(|l| floats(l.scale_constants)),
+            "ps_bsp_lightmap_scale_constants" => lighting.and_then(|l| {
+                #[cfg(test)]
+                if let Some(minimum) = lighting_tests::shadow_minimum_override(l.bsp) {
+                    let mut constants = l.scale_constants;
+                    constants[1] = minimum;
+                    return floats(constants);
+                }
+                floats(l.scale_constants)
+            }),
             "ps_static_floating_shadow_sharpening" => lighting.and_then(|l| floats(l.floating_shadow_sharpening)),
             // The cascade extents (`.w`) are 0: the engine's own state when
             // floating shadows do not run, which leaves the baked sun.
@@ -686,6 +723,7 @@ impl H4LevelGlobals for H4LevelLighting {
         // per-pixel lightmapped surface lit to exactly 0.
         let name = name.strip_suffix("_texture").unwrap_or(name);
         match name {
+            H4_DYNAMIC_CUBEMAP => return self.reflections.get(instance?.pick.0 as usize)?.as_deref().cloned(),
             "ps_view_shadow_mask" => return Some(MaterialTexture::frame(SHADOW_MASK_TARGET, SamplerState::point_clamp())),
             "ps_lightmap_sharpen_falloff" => return self.sharpen_falloff.clone(),
             // The screen fog's table (sampler s2), drawn before the
@@ -697,6 +735,9 @@ impl H4LevelGlobals for H4LevelLighting {
         bsp.textures.get(name).cloned()
     }
 }
+
+#[cfg(test)]
+mod lighting_tests;
 
 #[cfg(test)]
 mod tests {
@@ -738,13 +779,15 @@ mod tests {
         frame.stages.iter().map(|stage| stage.name).collect()
     }
 
-    /// Halo 4 uploads `dxn` as BC5_SNORM (the lightmap direction array
-    /// reads −1..1); every other format as stored (the control: DXT5, the
-    /// intensity array, and the already signed `dxn` twin).
+    /// The direction array reads signed BC5; the analytic lightmap
+    /// reads unsigned BC5. The intensity array and a single-channel
+    /// analytic map keep their stored formats.
     #[test]
     fn halo4_uploads_dxn_signed() {
         assert_eq!(halo4_upload_format(BitmapFormat::Dxn), BitmapFormat::DxnSnorm);
         assert_eq!(halo4_upload_format(BitmapFormat::DxnSnorm), BitmapFormat::DxnSnorm);
+        assert_eq!(halo4_upload_format(BitmapFormat::DxnMonoAlpha), BitmapFormat::Dxn);
+        assert_eq!(halo4_upload_format(BitmapFormat::Dxt5a), BitmapFormat::Dxt5a);
         assert_eq!(halo4_upload_format(BitmapFormat::Dxt5), BitmapFormat::Dxt5);
     }
 
@@ -798,7 +841,7 @@ mod tests {
         let at = |name| names(&frame).iter().position(|known| *known == name).unwrap();
         assert!(at("albedo") < at(ALBEDO_AS_DECAL_STAGE) && at(ALBEDO_AS_DECAL_STAGE) < at("decals") && at("decals") < at("shadow mask"));
         let stage = &frame.stages[at(ALBEDO_AS_DECAL_STAGE)];
-        assert_eq!((stage.select.pass, stage.entry, stage.depth_read_only, stage.clear), (PassFilter::Transparent, ALBEDO_AS_DECAL, true, None));
+        assert_eq!((stage.select.pass, stage.entry, stage.depth_read_only, stage.clear), (PassFilter::Only(PartKind::TransparentAsDecal), ALBEDO_AS_DECAL, true, None));
         assert_eq!(stage.targets.color, [ALBEDO_TARGET, NORMAL_TARGET]);
         assert!(stage.select.tags.intersects(DrawableTags::INSTANCE));
         let state = albedo_as_decal_state(AlphaBlendMode::AlphaBlend, false);
@@ -827,7 +870,7 @@ mod tests {
         let at = |name| names(&frame).iter().position(|known| *known == name).unwrap();
         assert!(at("static lighting") < at("single-pass composite") && at("single-pass composite") < at(SHADOWED_TRANSPARENTS_STAGE) && at(SHADOWED_TRANSPARENTS_STAGE) < at("lights"));
         let stage = &frame.stages[at(SHADOWED_TRANSPARENTS_STAGE)];
-        assert_eq!((stage.select.pass, stage.entry, stage.depth_read_only, stage.clear), (PassFilter::Transparent, SHADOWED_TRANSPARENT, true, None));
+        assert_eq!((stage.select.pass, stage.entry, stage.depth_read_only, stage.clear), (PassFilter::Only(PartKind::ShadowedTransparent), SHADOWED_TRANSPARENT, true, None));
         assert_eq!(stage.targets.color, [TargetRef::Hdr]);
         assert!(stage.select.tags.intersects(DrawableTags::INSTANCE) && stage.select.tags.intersects(DrawableTags::OBJECT));
         assert_eq!(screen_lights_at(&frame.stages), at(SHADOWED_TRANSPARENTS_STAGE) + 1);
@@ -929,6 +972,7 @@ mod tests {
         };
         let level = H4LevelLighting {
             bsps: HashMap::from([(0, H4BspBindings { lighting, textures: HashMap::new() })]),
+            reflections: Vec::new(),
             instances: vec![Some((0, record)), None],
             sharpen_falloff: None,
             analytic: vec![Some(Halo4AnalyticLight { vector: [1.0, 2.0, 3.0], colour: [4.0, 5.0, 6.0], is_sun: false, index: 2 }), None],
@@ -990,7 +1034,7 @@ mod tests {
         assert_eq!(exposure.value("ps_lighting_constants"), None);
         assert!((exposure.dark_exposure() - at(&exposure)).abs() < 1e-7);
         let sun = Halo4AnalyticLight { vector: [0.0, 0.0, 1.0], colour: [1.0; 3], is_sun: true, index: 0xFFFF };
-        let level = H4LevelLighting { bsps: HashMap::new(), instances: vec![None], sharpen_falloff: None, analytic: vec![Some(sun)], exposure: Arc::new(exposure) };
+        let level = H4LevelLighting { bsps: HashMap::new(), reflections: Vec::new(), instances: vec![None], sharpen_falloff: None, analytic: vec![Some(sun)], exposure: Arc::new(exposure) };
         let instance = Instance {
             mesh: crate::render::render_mesh::MeshId(0),
             transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
@@ -1073,9 +1117,8 @@ pub mod level_compose {
 //!    mesh with its `per_instance_lightmap_texcoords` in `TEXCOORD1` (the
 //!    executor binds no second stream yet), the others share one copy per
 //!    (mesh, entry).
-//! 4. **The frame.** `h4_level_frame` with Halo 4's composite on the screen
-//!    quad (the preview's camera fx: `H4_OBJECT_VIEW_STOPS`, the filmic curve,
-//!    `globals\defaults\default`'s grading).
+//! 4. **The frame.** `h4_level_frame` with the level composite on the screen
+//!    quad, followed by shader 212/0 unless the one-view throttle disables AA.
 //!
 //! 5. **Decorators** (H4-C, `games::halo4::decorators`): H4-A's rebuilt
 //!    blocks drawn in stage 5 into the albedo under stencil mode 9, moved into
@@ -1094,10 +1137,9 @@ pub mod level_compose {
 //!    `set_frame_cluster` sets the shared [`H4Exposure`] every level pass reads
 //!    (structure, objects and sky, fog, Dynamic lights). A still view holds
 //!    the target clamped into `[min, max]` (Halo 3's rule: no metering). The
-//!    composite's filmic curve and colour grading are chosen the same way at
-//!    load, from the scenario's and the default's (no camera yet): a camera
-//!    that moves into a cluster with its own keeps the load's curve and
-//!    lookup `[deviation, named]`.
+//!    composite's filmic curve and grading follow the camera palette. Both
+//!    bloom and composite take the active lookups after the screen effect
+//!    competes for its slot (`SetColorGradingParameters`, M `0x1408BDB30`).
 //! 8. **Analytic `stli` lights** (W1): each instance record's `analytical
 //!    light index` resolved (`GetAnalyticLightData`, M `0x1408C2550`, through
 //!    H4-A's `analytic_light_info`) and written as `ps_analytic_light_*`
@@ -1154,12 +1196,12 @@ use blam_tags::render_model::GeometryPartType;
 use crate::render::render_structure::InstanceOrigin;
 use crate::render::render_structure::LevelScene;
 use blam_sim::tag_files::tag_fields::elements;
-use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::effects::screen_effect::Gen3ScreenSettings;
 use blam_tags::render_method::AlphaBlendMode;
 use crate::render_methods::render_method_submit::Gen3Material;
-use blam_sim::render::camera_fx_settings_halo4::read_h4_color_grading;
+use crate::render::color_grading_halo4::LevelGrading;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_material;
+use crate::render_methods::render_method_submit_halo4::resolve_h4_shadow_policy_material;
 use crate::render_methods::render_method_submit_halo4::resolve_h4_water_material;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::host::resolve_caches;
@@ -1228,7 +1270,7 @@ use crate::render::screen_postprocess_halo4::bloom_targets;
 use crate::render::screen_postprocess_halo4::is_bloom_stage;
 use crate::render::screen_postprocess_halo4::swap_bloom;
 use blam_sim::render::camera_fx_settings::CameraFxValues;
-use blam_sim::render::camera_fx_settings_halo4::{H4CameraFx, H4PostChoice, choose_struct, halo4_post_choice};
+use blam_sim::render::camera_fx_settings_halo4::{H4CameraFx, choose_struct};
 use crate::render::views::render_player_view::Halo3Layer;
 use crate::render::render_lens_flares_reach::ReachFlares;
 use crate::render::render_light_cones_halo4::h4_light_cones_layer;
@@ -1238,7 +1280,7 @@ use crate::sky_atm::atmosphere_fog_halo4::FOG_PASSES;
 use crate::sky_atm::atmosphere_fog_halo4::H4FogPass;
 use crate::sky_atm::atmosphere_fog_halo4::fog_entries;
 use crate::sky_atm::atmosphere_fog_halo4::fog_quad;
-use crate::render::views::render_player_view_halo4::FOG_TABLE_TARGET;
+use crate::sky_atm::atmosphere_fog_halo4::fog_stages;
 use crate::render::render_lights_halo4::shadows::H4LightShadow;
 use crate::render::render_lights_halo4::shadows::H4LightShadows;
 use blam_sim::render::render_lights_halo4::gobo_aspect;
@@ -1252,7 +1294,7 @@ use crate::render::render_objects_halo4::imposters::H4ObjectImposters;
 use crate::render::render_objects_halo4::imposters::H4ObjectToImpose;
 use crate::render::render_objects_halo4::imposters::h4_object_imposters_layer;
 use crate::render::render_objects_halo4::H4ObjectLighting;
-use crate::render::render_objects_halo4::H4ObjectMeshes;
+use crate::render::render_objects_halo4::{H4ObjectMeshes, H4ObjectReflections};
 use crate::render::render_objects_halo4::H4PassLight;
 use crate::render::render_objects_halo4::level_object_change_colors;
 use crate::render::render_objects_halo4::level_object_lights;
@@ -1379,6 +1421,7 @@ pub struct Halo4Part {
     /// The placed objects' table (P3-F2: the seed of a single-object build,
     /// and the editor's object markers); empty without an assembly.
     pub objects: Arc<crate::render::render_objects::Halo3LevelObjects>,
+    pub(crate) object_reflections: H4ObjectReflections,
     /// The level's frame without the per-view stages (the composite's quad
     /// has its own visible set); [`Self::frame_now`] adds the lights.
     pub frame: FrameDesc,
@@ -1408,6 +1451,7 @@ pub struct Halo4Part {
     /// The level's camera fx, for the exposure per view (`None` without an
     /// assembly: the preview's exposure stands).
     pub camera_fx: Option<H4CameraFx>,
+    grading: LevelGrading,
     /// The lens flares and their per-view stages.
     pub flares: Option<ReachFlares>,
     /// The level's particles (W2): effect scenery and the effects at flags, drawn per view.
@@ -1464,6 +1508,8 @@ pub struct Halo4Part {
 #[derive(Default)]
 pub struct Built {
     resolved: Option<(Arc<Gen3Material>, String)>,
+    /// The material has no ordinary pass; only instanced policy parts use it.
+    shadow_only: bool,
     by_entry: HashMap<(&'static str, H4Vertex), Option<MaterialId>>,
     /// Whether its `material_shader` has flag bit 4 `is_volume_fog`.
     volume_fog: bool,
@@ -1472,7 +1518,7 @@ pub struct Built {
 }
 
 /// The technique of entry 24, which [`ALBEDO_AS_DECAL`] draws.
-pub const AS_DECAL_TECHNIQUE: &str = "single_pass_as_decal";
+pub use crate::render_methods::render_method_submit_halo4::AS_DECAL_TECHNIQUE;
 
 /// The entry and technique a blended part of a material with `policy` draws
 /// with instead of the sorted transparents, for lighting `entry`, and whether
@@ -1483,18 +1529,37 @@ pub const AS_DECAL_TECHNIQUE: &str = "single_pass_as_decal";
 /// sorted list. Read by `c_structure_renderer::render_instance_part` (X
 /// `0x82AA0290`, M `0x140897800`) for an instance's blended part and
 /// `c_object_renderer::add_transparent_mesh_part` (X `0x83B211B0`, M
-/// `0x1408F1B90`) for an object's. A shader that compiles no such technique
-/// (`FORCE_SINGLE_PASS` leaves them out of `techniques.fxh`) keeps the
-/// sorted list, as the as-decal draw did before.
-pub fn shadow_policy_entry(policy: TransparentShadowPolicy, entry: Halo4Entry, has: &mut dyn FnMut(&str) -> bool) -> Option<(EntryName, &'static str, bool)> {
+/// `0x1408F1B90`) for an object's. Both queue from the policy alone.
+/// At draw time the chosen entry needs a vertex shader (`sub_14087E430`
+/// and `sub_1408A6910` from `sub_1408C7CE0`). When absent, `material_submit`
+/// fails and `render_mesh_part_default` reports the missing entry without
+/// drawing or submitting to another list (H2AMP M `0x1408CA2E0`; Halo 4 MCC
+/// tag_test `0x1408CCBA0`, Sapien `0x140C29290`).
+pub fn shadow_policy_entry(policy: TransparentShadowPolicy, entry: Halo4Entry) -> Option<(EntryName, &'static str, bool)> {
     match policy {
         TransparentShadowPolicy::None => None,
-        TransparentShadowPolicy::RenderAsDecal => has(AS_DECAL_TECHNIQUE).then_some((ALBEDO_AS_DECAL, AS_DECAL_TECHNIQUE, false)),
+        TransparentShadowPolicy::RenderAsDecal => Some((ALBEDO_AS_DECAL, AS_DECAL_TECHNIQUE, false)),
         TransparentShadowPolicy::RenderWithMaterial => {
             let (technique, deviation) = shadowed_transparent_technique(entry);
-            has(technique).then_some((SHADOWED_TRANSPARENT, technique, deviation))
+            Some((SHADOWED_TRANSPARENT, technique, deviation))
         }
     }
+}
+
+/// Build the queued entry, keeping an empty pass set if it cannot draw.
+/// Dropping the part itself would give its slot to a later element.
+pub(crate) fn build_shadow_policy_material(
+    shaders: &mut H4Shaders,
+    shader: &str,
+    gen3: Arc<Gen3Material>,
+    entry: (EntryName, &'static str),
+    vertex: H4Vertex,
+    on_failure: impl FnOnce(String),
+) -> Result<H4Material, String> {
+    H4Material::with_entries(shaders, shader, gen3.clone(), &[entry], &[vertex], DepthConvention::Direct, false).or_else(|why| {
+        on_failure(why);
+        H4Material::with_entries(shaders, shader, gen3, &[], &[vertex], DepthConvention::Direct, false)
+    })
 }
 
 /// The shadowed twin of lighting `entry` (pass 20's map in
@@ -1503,11 +1568,12 @@ pub fn shadow_policy_entry(policy: TransparentShadowPolicy, entry: Halo4Entry, h
 /// `single_pass_shadowed_no_fog_*` techniques), with
 /// [`single_pass_technique`]'s deviation for vertex-colour lighting.
 pub fn shadowed_transparent_technique(entry: Halo4Entry) -> (&'static str, bool) {
+    let [per_pixel, per_vertex, probe] = crate::render_methods::render_method_submit_halo4::SHADOWED_TRANSPARENT_TECHNIQUES;
     match entry {
-        Halo4Entry::StaticPerVertex | Halo4Entry::StaticPerVertexAo => ("single_pass_shadowed_no_fog_per_vertex", false),
-        Halo4Entry::StaticProbe => ("single_pass_shadowed_no_fog_single_probe", false),
-        Halo4Entry::VertexColorLighting => ("single_pass_shadowed_no_fog_single_probe", true),
-        _ => ("single_pass_shadowed_no_fog_per_pixel", false),
+        Halo4Entry::StaticPerVertex | Halo4Entry::StaticPerVertexAo => (per_vertex, false),
+        Halo4Entry::StaticProbe => (probe, false),
+        Halo4Entry::VertexColorLighting => (probe, true),
+        _ => (per_pixel, false),
     }
 }
 
@@ -1656,9 +1722,33 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
     }
     step("halo4 lightmaps", &mut timings);
 
-    // Each scene instance's record, by its pick (its scene index).
+    // Both object and structure passes use MaterialSubmitDynamicCubemap.
+    // Structure selects by origin even when a mesh is shared or the
+    // instance has no cluster: H2AMP Sapien 0x140C3AA40 reads the signed
+    // index at +138, whereas 0x140C3A670 → 0x140C4FF60 takes the first
+    // cluster entry or NONE. Both feed 0x140C22810 → 0x140C9A500.
+    let mut provider = host.level_tags(source);
+    let (dynamic_cubemaps, cube_warnings) = crate::render::render_objects_halo4::H4DynamicCubemaps::load(level, source, &provider);
+    notes.extend(cube_warnings.into_iter().map(|w| format!("dynamic cubemaps: {w}")));
+    let mut reflections = vec![None; scene.scene.instances.len()];
     let mut records = vec![None; scene.scene.instances.len()];
     for (index, origin) in scene.origins.iter().enumerate() {
+        let bsp = match *origin {
+            InstanceOrigin::Cluster { bsp, .. } | InstanceOrigin::Instance { bsp, .. } => bsp,
+            InstanceOrigin::Layer { .. } => continue,
+        };
+        if let Some(loaded) = level.bsps.iter().find(|b| b.index == bsp)
+            && let Some(placed) = scene.scene.instances.get_mut(index)
+        {
+            placed.cubemap = match *origin {
+                InstanceOrigin::Cluster { cluster, .. } => assembly.and_then(|a| a.bsp(bsp))
+                    .and_then(|b| b.cubemaps.cluster_image(usize::from(cluster))),
+                InstanceOrigin::Instance { index, .. } => loaded.structure.instances.get(usize::from(index))
+                    .and_then(|i| i.cubemap_index).and_then(|n| u16::try_from(n).ok()),
+                InstanceOrigin::Layer { .. } => None,
+            };
+            reflections[index] = dynamic_cubemaps.structure(bsp, placed.cubemap);
+        }
         if let InstanceOrigin::Instance { bsp, index: instance } = *origin
             && let Some(record) = bsps.get(&bsp).and_then(|b: &H4BspBindings| b.lighting.instances.get(usize::from(instance)))
             && let Some(slot) = records.get_mut(index)
@@ -1684,7 +1774,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         })
         .collect();
     stats.analytic_lights = analytic.iter().flatten().count();
-    let lighting = Arc::new(H4LevelLighting { bsps, instances: records, sharpen_falloff, analytic, exposure });
+    let lighting = Arc::new(H4LevelLighting { bsps, reflections, instances: records, sharpen_falloff, analytic, exposure });
     // 12. The forward spots (W1c, `games::halo4::forward_lights`): known
     // before the materials, which then build `midnight_spotlight` too.
     let found_spots = assembly.map(|a| h4_forward_spots(a.bsps.iter().flat_map(|b| b.lights.iter()), &mut notes)).unwrap_or_default();
@@ -1726,18 +1816,19 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
             let reference = level.bsps.iter().find(|b| b.index == bsp).and_then(|b| b.structure.materials.get(usize::from(material)));
             // (the resolve, whether its shader is volume fog)
             let mut policy = TransparentShadowPolicy::None;
+            let mut shadow_only = false;
             let resolved = reference.and_then(|reference| {
                 let tag = reader.load(&reference.path, "material", *b"mat ").map_err(|error| notes.push(format!("{}: {error}", reference.path))).ok()?;
                 let read = blam_tags::material::Material::from_tag(&tag);
                 // `c_material::GetTransparentPolicy` (X `0x82A182C8`), which
                 // `render_instance_part` reads ([`shadow_policy_entry`]).
                 policy = read.transparent_shadow_policy;
-                let shader = read.shader;
+                let shader = &read.shader;
                 // `c_material_shader::TestShaderFlag(shader, 4)` (M
                 // `render_instance_part` 0x14088D060).
                 let volume_fog = !shader.is_empty()
                     && reader
-                        .load(&shader, "material_shader", *b"mats")
+                        .load(shader, "material_shader", *b"mats")
                         .is_ok_and(|tag| blam_tags::material::MaterialShader::from_tag(&tag).flags & blam_tags::material::shader_flags::IS_VOLUME_FOG != 0);
                 if volume_fog {
                     // `explicit_shaders\effects\volume_fog` compiles entries
@@ -1745,7 +1836,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
                     // leaves it out ("no object pass compiled"). Baked as the
                     // water's (values and textures with no pass of its own).
                     return match resolve_h4_water_material(&reader, &tag, &mut caches, Vec::new()) {
-                        Ok(gen3) => Some(((Arc::new(gen3), shader), true)),
+                        Ok(gen3) => Some(((Arc::new(gen3), shader.clone()), true)),
                         Err(why) => {
                             notes.push(format!("{}: volume fog material not baked: {why}", reference.path));
                             None
@@ -1754,8 +1845,12 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
                 }
                 let resolved = resolve_h4_material(&reader, &tag, &mut caches);
                 match resolved.gen3 {
-                    Some(gen3) if !shader.is_empty() => Some(((gen3, shader), false)),
+                    Some(gen3) if !shader.is_empty() => Some(((gen3, shader.clone()), false)),
                     _ => {
+                        if let Some(gen3) = resolve_h4_shadow_policy_material(&reader, &tag, &read, &mut caches, false).gen3 {
+                            shadow_only = true;
+                            return Some(((gen3, shader.clone()), false));
+                        }
                         notes.push(format!("{}: {}", reference.path, resolved.description.error.unwrap_or_else(|| "not drawn".to_owned())));
                         None
                     }
@@ -1765,7 +1860,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
                 stats.materials_failed += 1;
             }
             let volume_fog = resolved.as_ref().is_some_and(|(_, fog)| *fog);
-            Built { resolved: resolved.map(|(resolved, _)| resolved), by_entry: HashMap::new(), volume_fog, policy }
+            Built { resolved: resolved.map(|(resolved, _)| resolved), by_entry: HashMap::new(), volume_fog, policy, shadow_only }
         });
         let (gen3, shader) = slot.resolved.clone()?;
         if slot.volume_fog {
@@ -1802,10 +1897,13 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         // albedo (pass 21, entry 24: `ALBEDO_AS_DECAL`), `render with material
         // (expensive)` its lighting's `single_pass_shadowed_no_fog_*` into the
         // light buffer (pass 20, entries 31–33: `SHADOWED_TRANSPARENT`).
-        let shadowed = if instance && gen3.blend != AlphaBlendMode::Opaque { shadow_policy_entry(slot.policy, entry, &mut |technique| shaders.has_technique(&shader, technique)) } else { None };
+        let shadowed = if instance && gen3.blend != AlphaBlendMode::Opaque { shadow_policy_entry(slot.policy, entry) } else { None };
         if let Some((policy_entry, technique, deviation)) = shadowed {
             let id = (*slot.by_entry.entry((technique, vertex)).or_insert_with(|| {
-                match H4Material::with_entries(&mut shaders, &shader, gen3.clone(), &[(policy_entry, technique)], &[vertex], DepthConvention::Direct, false) {
+                let material = build_shadow_policy_material(&mut shaders, &shader, gen3.clone(), (policy_entry, technique), vertex, |why| {
+                    notes.push(format!("{shader} {technique}: {why}"));
+                });
+                match material {
                     Ok(material) => {
                         material.set_level(globals.clone());
                         stats.built += 1;
@@ -1819,7 +1917,11 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
                     }
                 }
             }))?;
-            return Some((id, PartKind::Transparent, deviation));
+            let kind = if policy_entry == ALBEDO_AS_DECAL { PartKind::TransparentAsDecal } else { PartKind::ShadowedTransparent };
+            return Some((id, kind, deviation));
+        }
+        if slot.shadow_only {
+            return None;
         }
         // ZAN-FOG: an instance's opaque part whose material disables the
         // atmosphere fog goes to the transparency list, through its
@@ -1981,9 +2083,10 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
     let mut effect_cheap = None;
     let mut screen_effects = None;
     let mut kept_objects = Arc::default();
+    let mut object_reflections = H4ObjectReflections::default();
     if let Some(assembly) = assembly {
-        let mut provider = host.level_tags(source);
-        let mut objects = halo3_level_objects(level, &Halo3ObjectInputs { lighting: &[], cubemaps: &[] }, &provider);
+        let mut objects = halo3_level_objects(level, &Halo3ObjectInputs::default(), &provider);
+        object_reflections = H4ObjectReflections::place(assembly, &mut objects);
         notes.extend(objects.warnings.iter().take(20).map(|w| format!("objects: {w}")));
         // Devices at their position (built into their meshes), and the gear
         // machines turning on the clock (`halo3::device_animation`).
@@ -2077,9 +2180,6 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         );
         notes.extend(level_shields.notes.iter().map(|note| format!("shields: {note}")));
         name_layer(scene, layer, first_instance..scene.scene.instances.len() as u32, first_mesh);
-        // F15 H2A-VEH: the BSP cubes the objects' dynamic-cubemap samplers bind.
-        let (dynamic_cubemaps, cube_warnings) = crate::render::render_objects_halo4::H4DynamicCubemaps::load(level, source, &provider);
-        notes.extend(cube_warnings.into_iter().map(|w| format!("dynamic cubemaps: {w}")));
         let object_lighting: Arc<dyn H4LevelGlobals> = crate::render::render_water_h2a::H2aLevelGlobals::wrap(
             source.game,
             H4ForwardGlobals::wrap_with_gobos(
@@ -2595,22 +2695,9 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
     }
 
     // 4. The screen quad, its composite, and the frame.
-    let post = camera_fx.as_ref().map_or_else(H4PostChoice::default, |fx| halo4_post_choice(&reader, &fx.paths(None)));
-    let grading = post
-        .grading
-        .as_deref()
-        .and_then(|path| blam_sim::bitmaps::bitmap_images::read_gen3_bitmap(&reader, path, 0, blam_tags::bitmap::SamplerKind::Volume))
-        .or_else(|| read_h4_color_grading(&reader))
-        .map(|(image, ..)| image);
-    let size = grading.as_deref().and_then(|image| match image {
-        Image::Volume { width, height, depth, .. } => Some([*width, *height, *depth]),
-        _ => None,
-    });
-    let mut settings = H4CompositeSettings::new(&Gen3ScreenSettings::default(), size).for_engine(source.game);
-    if camera_fx.is_some() {
-        settings.filmic = blam_sim::render::camera_fx_settings_halo4::h4_filmic_params(post.filmic.unwrap_or([0.0; 7]), false);
-        stats.filmic = post.filmic.is_some();
-    }
+    let grading = LevelGrading::load(&reader, source.game, camera_fx.as_ref(), screen_effects.as_ref(), &mut notes);
+    let fxaa = blam_sim::render::rasterizer_performance_throttles::level_fxaa_enabled(&reader, &level.scenario.path);
+    stats.filmic = grading.filmic_enabled();
     // 11. Bloom (W1b): its seven surfaces after the frame's and the
     // flares' targets; the composite adds its result.
     let bloom_base = (frame_targets().len() + if flares.is_some() { ReachFlares::targets().len() } else { 0 }) as u32;
@@ -2618,18 +2705,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         // H2AMP's bloom has no resolution scale (`H4BloomSettings::for_engine`).
         let load = halo4_bloom_settings(&reader, fx, None).for_engine(source.game);
         let entries: Vec<H4BloomSettings> = (0..fx.in_use.palette.len()).map(|entry| halo4_bloom_settings(&reader, fx, Some(entry)).for_engine(source.game)).collect();
-        // The curve's intensity: the load's colour grading lookup's alpha,
-        // or the sample's alpha without one (`colorGradingCount` 0).
-        use crate::render::screen_postprocess_halo4::BloomGrading;
-        use crate::render::screen_postprocess_halo4::BloomIntensity;
-        let intensity = match grading.as_deref() {
-            Some(Image::Volume { width, height, depth, rgba }) => {
-                let bytes: &[u8] = rgba;
-                BloomIntensity::Graded(BloomGrading::from_rgba([*width, *height, *depth], bytes, settings.grading_scale, settings.grading_offset))
-            }
-            _ => BloomIntensity::Alpha,
-        };
-        H4BloomLayer::with_intensity(bloom_base, load, &entries, &intensity)
+        H4BloomLayer::for_palette(bloom_base, load, &entries, &grading.intensities())
     });
     stats.bloom_chains = bloom.as_ref().map_or(0, |b| b.chains.len());
     // 16. Patchy fog and light shafts (W1c): explicit 56 and 209 on screen
@@ -2724,6 +2800,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         }
         if let Some(bloom_layer) = bloom.as_ref()
             && fog_level.extras.iter().any(|e| e.shaft.tint.iter().any(|c| *c > 0.0))
+            && blam_sim::render::rasterizer_performance_throttles::level_light_shafts_enabled(&reader, &level.scenario.path)
         {
             let base = next_target;
             let made: Result<Vec<Arc<H4ShaftPass>>, String> = [ShaftPassKind::Extract, ShaftPassKind::Downsample, ShaftPassKind::March]
@@ -2734,6 +2811,8 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
                 Ok(Ok(passes)) => {
                     let quad = add_quad(scene, passes.iter().map(|p| MaterialEntry { passes: p.clone() }).collect(), SHAFT_LAYER);
                     light_shafts = Some(H4LightShafts { level: fog_level, atmosphere: assembly.atmosphere.clone(), atmosphere_index, suns, quad, passes, base });
+                    // Keep the preferred formats here. This scene can outlive
+                    // the device on which it first draws.
                     atmosphere_targets.extend(shaft_targets(source.game));
                     shaft_shaders = shafted_add_shaders(bloom_layer);
                     stats.light_shafts = true;
@@ -2744,10 +2823,8 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         }
         step("halo4 patchy fog and light shafts", &mut timings);
     }
-    let composite = Arc::new(match &bloom {
-        Some(_) => H4Composite::with_bloom(&settings, grading, bloom_result(bloom_base)),
-        None => H4Composite::new(&settings, grading),
-    });
+    let settings = H4CompositeSettings::new(&Gen3ScreenSettings::default(), None).for_engine(source.game);
+    let composite = Arc::new(H4Composite::for_level(&settings, None, bloom.as_ref().map(|_| bloom_result(bloom_base)), fxaa));
     let composite_id = MaterialId(scene.scene.materials.len() as u32);
     scene.scene.materials.push(MaterialEntry { passes: composite });
     let quad = MeshId(scene.scene.meshes.len() as u32);
@@ -2889,6 +2966,12 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         }
         _ => None,
     };
+    // Sapien H2AMP 0x140C4A1C6 and Halo 4 0x140C4BC50 redirect the
+    // ordinary composite to a UNORM surface. Its alpha is FXAA's luma.
+    grading.bind(&mut frame, None, None, None, bloom.as_ref());
+    if fxaa {
+        crate::render::screen_postprocess_halo4::fxaa::append(&mut frame);
+    }
     // The albedo draws' mode 16 reference: the structure's (M 0x14088BAD0).
     for stage in frame.stages.iter_mut().filter(|s| s.name == "albedo") {
         stage.stencil_reference = crate::decorators::decorators_halo4::ALBEDO_STENCIL_REFERENCE;
@@ -2900,6 +2983,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
     notes.push("not composed yet: forward and directional light shadows (none in the kit), dynamic object shadows, the object model's stipple (drawn whole)".to_owned());
     Halo4Part {
         objects: kept_objects,
+        object_reflections,
         frame,
         lights_quad,
         gobos,
@@ -2910,6 +2994,7 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
         decorator_wind: decorator_wind_held,
         lighting,
         camera_fx,
+        grading,
         flares,
         effects,
         bloom,
@@ -2935,6 +3020,17 @@ pub fn dress_halo4(level: &Level, scene: &mut LevelScene, source: &LevelSource, 
 }
 
 impl Halo4Part {
+    /// A camera update happens once per level frame, independently of
+    /// additional passes used to warm the view or meter its exposure.
+    pub(crate) fn update_grading(&self, eye: [f32; 3], elapsed: f32) {
+        let cluster = self.cluster.lock().ok().and_then(|held| *held);
+        let entry = self.camera_fx.as_ref().and_then(|fx| fx.entry_index(cluster));
+        self.grading.update(entry, eye, elapsed);
+        if self.screen_effects.is_some() {
+            self.set_view_exposure();
+        }
+    }
+
     /// Keep in `visible` only the sky Halo 4 draws from the camera's
     /// cluster `start`: `collect_objects_and_lights_from_regions` (the 360's
     /// 0x82b13b94) adds `ScenarioSkyObjectsHelper::GetSkyObjectFromBspIndex`
@@ -2999,7 +3095,7 @@ impl Halo4Part {
         }
         let view = self.view.lock().ok().and_then(|held| *held);
         let stops = match (&self.screen_effects, view) {
-            (Some(screen), Some(view)) => screen.sample(&view).stops(),
+            (Some(screen), Some(view)) => screen.sample_after(&view, self.grading.elapsed()).0.stops(),
             _ => 0.0,
         };
         let (stops, illum) = blam_sim::effects::screen_effect_halo4::h4_view_exposure(&values, stops);
@@ -3184,15 +3280,14 @@ impl Halo4Part {
             let at = frame.stages.iter().position(|s| s.name == "transparents").unwrap_or(frame.stages.len());
             frame.stages.insert(at, apply);
         }
-        if let (Some(bloom), Some(fx)) = (&self.bloom, &self.camera_fx) {
-            // The camera cluster's camera fx bloom.
-            let cluster = self.cluster.lock().ok().and_then(|held| *held);
-            swap_bloom(&mut frame.stages, bloom.chain(fx.entry_index(cluster)));
+        let entry = self.camera_fx.as_ref().and_then(|fx| fx.entry_index(cluster_now));
+        if let Some(bloom) = &self.bloom {
+            swap_bloom(&mut frame.stages, bloom.chain(entry));
         }
-        if let (Some(exposure), Some(fx)) = (&self.exposure_stages, &self.camera_fx) {
+        self.grading.bind(&mut frame, entry, Some(&view), self.screen_effects.as_ref(), self.bloom.as_ref());
+        if let Some(exposure) = &self.exposure_stages {
             // The camera cluster's sensitivity.
-            let cluster = self.cluster.lock().ok().and_then(|held| *held);
-            let chosen = exposure.stage(fx.entry_index(cluster)).clone();
+            let chosen = exposure.stage(entry).clone();
             if let Some(stage) = frame.stages.iter_mut().find(|s| s.name == crate::render::screen_postprocess_halo4::exposure::H4_EXPOSURE_STAGE) {
                 *stage = chosen;
             }
@@ -3210,19 +3305,18 @@ impl Halo4Part {
         // parameters zeroed, so `RenderLightShaftBuffer`'s shaft weight
         // +364 is 0 and the small add takes no shafts), no shafts.
         if let Some(shafts) = self.light_shafts.as_ref().filter(|_| !self.lighting.exposure.fog_hidden()) {
-            // RenderLightShaftBuffer after the bloom curve's input is ready,
-            // before postprocess_bloom_buffer: before the first bloom stage,
-            // after the flares; the small add takes the shafts.
-            let cluster = self.cluster.lock().ok().and_then(|held| *held);
-            let made = shafts.stages(view, cluster);
+            // H2AMP Sapien 0x140C4ADF5 → 0x140C4AE5A → 0x140C4AEF8:
+            // the curve has written 21. The extract reads 12, not 16,
+            // and the small add consumes the shafts in the blur chain.
+            let made = shafts.stages(view, cluster_now);
             if !made.is_empty() {
                 use crate::sky_atm::light_shafts_halo4::bloom_settings_of;
                 use crate::sky_atm::light_shafts_halo4::shaft_result;
                 use crate::sky_atm::light_shafts_halo4::shafted_small_add;
-                if let (Some(bloom), Some(fx)) = (&self.bloom, &self.camera_fx) {
-                    shafted_small_add(&mut frame.stages, &bloom_settings_of(bloom, fx.entry_index(cluster)), shaft_result(shafts.base));
+                if let Some(bloom) = &self.bloom {
+                    shafted_small_add(&mut frame.stages, &bloom_settings_of(bloom, entry), shaft_result(shafts.base));
                 }
-                let at = frame.stages.iter().position(|s| is_bloom_stage(s.name) || s.name == "composite").unwrap_or(frame.stages.len());
+                let at = frame.stages.iter().position(|s| s.name == "halo4 bloom tiny" || s.name == "composite").unwrap_or(frame.stages.len());
                 for (k, stage) in made.into_iter().enumerate() {
                     frame.stages.insert(at + k, stage);
                 }
@@ -3409,13 +3503,6 @@ impl H4FogLayer {
     /// camera cluster's atmosphere index: `compute_atmosphere_values_from_
     /// camera`, X 0x82990CE8). None without fog.
     pub fn stages(&self, view: blam_sim::render::render_view::View, cluster: Option<(u8, u16)>) -> Vec<crate::render::render_stages::StageDesc> {
-        use crate::render::render_stages::PassFilter;
-        use crate::render::render_stages::Select;
-        use crate::render::render_stages::StageDesc;
-        use crate::render::render_stages::StageKind;
-        use crate::render::render_stages::StageView;
-        use crate::render::render_stages::TargetRef;
-        use crate::render::render_stages::TargetSet;
         let eye = blam_tags::math::RealPoint3d { x: view.position[0], y: view.position[1], z: view.position[2] };
         let (weights, blend, constants) = self.atmosphere.sample(self.palette_entry(cluster), eye, self.sun);
         let functions = self.atmosphere.function_tables(&weights, &blend);
@@ -3430,18 +3517,7 @@ impl H4FogLayer {
             pass.set_constants(constants);
             pass.set_functions(functions.clone());
         }
-        let visible = crate::render::render_visibility::VisibleSet { instances: vec![(self.quad, 1.0)], objects: Vec::new() };
-        let stage_view = Arc::new(StageView { view, visible: Some(visible), viewport: None });
-        let stage = |name: &'static str, entry, target| StageDesc {
-            name,
-            kind: StageKind::Draw,
-            targets: TargetSet { color: vec![target], depth: None, inputs: Vec::new() },
-            select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
-            entry,
-            view: Some(stage_view.clone()),
-            ..StageDesc::default()
-        };
-        vec![stage("fog table", table, FOG_TABLE_TARGET), stage("screen fog", apply, TargetRef::Hdr)]
+        fog_stages(view, self.quad, table, apply, blend.distance_bias)
     }
 
     /// The camera cluster's atmosphere palette entry; `None` outside every
@@ -3632,22 +3708,65 @@ mod tests {
     /// the shadowed transparents: `render as decal (cheap)` as entry 24,
     /// `render with material (expensive)` as pass 20, which
     /// `select_mesh_entry_point_for_pass` (X `0x82BCE448`) maps per-pixel →
-    /// 31, per-vertex → 32, probe → 33. The controls: `none` stays on the
-    /// sorted list, and so does a shader without the technique.
+    /// 31, per-vertex → 32, probe → 33. The control: `none` stays on the
+    /// sorted list. The material's available entries do not choose its queue.
     #[test]
     fn shadow_policies_choose_their_entries() {
-        assert_eq!(shadow_policy_entry(TransparentShadowPolicy::None, Halo4Entry::StaticPerPixel, &mut |_| true), None);
-        assert_eq!(shadow_policy_entry(TransparentShadowPolicy::RenderAsDecal, Halo4Entry::StaticPerPixel, &mut |_| true), Some((ALBEDO_AS_DECAL, AS_DECAL_TECHNIQUE, false)));
-        let with_material = |entry| shadow_policy_entry(TransparentShadowPolicy::RenderWithMaterial, entry, &mut |_: &str| true);
+        assert_eq!(shadow_policy_entry(TransparentShadowPolicy::None, Halo4Entry::StaticPerPixel), None);
+        assert_eq!(shadow_policy_entry(TransparentShadowPolicy::RenderAsDecal, Halo4Entry::StaticPerPixel), Some((ALBEDO_AS_DECAL, AS_DECAL_TECHNIQUE, false)));
+        let with_material = |entry| shadow_policy_entry(TransparentShadowPolicy::RenderWithMaterial, entry);
         assert_eq!(with_material(Halo4Entry::StaticPerPixel), Some((SHADOWED_TRANSPARENT, "single_pass_shadowed_no_fog_per_pixel", false)));
         assert_eq!(with_material(Halo4Entry::StaticPerVertex), Some((SHADOWED_TRANSPARENT, "single_pass_shadowed_no_fog_per_vertex", false)));
         assert_eq!(with_material(Halo4Entry::StaticPerVertexAo), Some((SHADOWED_TRANSPARENT, "single_pass_shadowed_no_fog_per_vertex", false)));
         assert_eq!(with_material(Halo4Entry::StaticProbe), Some((SHADOWED_TRANSPARENT, "single_pass_shadowed_no_fog_single_probe", false)));
-        assert_eq!(
-            shadow_policy_entry(TransparentShadowPolicy::RenderWithMaterial, Halo4Entry::StaticPerPixel, &mut |t| !t.starts_with("single_pass_shadowed")),
-            None,
-            "control: a FORCE_SINGLE_PASS shader compiles none"
-        );
+    }
+
+    #[test]
+    fn missing_shadow_policy_technique_has_no_sorted_fallback() {
+        use crate::render_methods::render_method_submit::{MaterialPasses, VertexKind};
+        use blam_sim::models::models::RenderModelMaterial;
+        use blam_tags::game::GameId;
+        let Some(source) = blam_sim::tag_files::test_kits::kit_source(GameId::Halo4) else {
+            eprintln!("no Halo 4 kit, skipped");
+            return;
+        };
+        let host = crate::host::test_host();
+        let reader = crate::host::loader_for(&host, &source, true);
+        let mut caches = crate::host::resolve_caches(&source);
+        let mut shaders = H4Shaders::new(&host, &source);
+        for (path, has_technique) in [
+            (r"environments\shared\materials\jungle\jungle_plant_whispfern_wind", false),
+            (r"levels\multi\z11_valhalla\materials\tree_valhalla_leaves", true),
+        ] {
+            let wanted = RenderModelMaterial { shader_path: path.to_owned(), shader_group: u32::from_be_bytes(*b"mat "), ..Default::default() };
+            let resolved = host.resolve_model_textures(&reader, &mut caches, &[wanted]).remove(0);
+            let tag = reader.load(path, "material", *b"mat ").expect("the material reads");
+            let mut read = blam_tags::material::Material::from_tag(&tag);
+            let gen3 = if has_technique {
+                resolved.gen3.unwrap_or_else(|| panic!("{path}: {:?}", resolved.description.error))
+            } else {
+                // The shipped whispfern uses FORCE_SINGLE_PASS and the host
+                // cannot resolve an ordinary object pass for it. Request a
+                // blended as-decal policy in memory, through the queue's
+                // resolver rather than unwrapping the host's failed resolve.
+                assert!(resolved.gen3.is_none());
+                assert!(resolved.error.as_deref().is_some_and(|why| why.contains("no object pass compiled")));
+                read.alpha_blend_mode = AlphaBlendMode::AlphaBlend;
+                read.transparent_shadow_policy = TransparentShadowPolicy::RenderAsDecal;
+                resolve_h4_shadow_policy_material(&reader, &tag, &read, &mut caches, true)
+                    .gen3.expect("the policy queue keeps the whispfern's baked material")
+            };
+            let shader = read.shader;
+            shaders.program(&shader).expect("the material shader parses");
+            assert_eq!(shaders.has_technique(&shader, AS_DECAL_TECHNIQUE), has_technique, "{shader}");
+            let mut failure = None;
+            let material = build_shadow_policy_material(&mut shaders, &shader, gen3, (ALBEDO_AS_DECAL, AS_DECAL_TECHNIQUE), H4Vertex::Skinned, |why| {
+                failure = Some(why);
+            }).expect("the element still has a material");
+            assert_eq!(failure.is_none(), has_technique, "{shader}: {failure:?}");
+            assert_eq!(material.pass(ALBEDO_AS_DECAL, VertexKind::Skinned).is_some(), has_technique, "{shader}");
+            assert!(material.pass(TRANSPARENT, VertexKind::Skinned).is_none(), "{shader}: the queue never falls back to sorted");
+        }
     }
 
     /// With the H2AMP kit: ca_zanzibar's `ca_zan_ground_sand_alpha` reads

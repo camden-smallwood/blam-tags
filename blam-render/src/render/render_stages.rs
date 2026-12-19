@@ -16,7 +16,7 @@ use crate::rasterizer::TargetSetId;
 #[cfg(any(test, feature = "test-support"))]
 use crate::rasterizer::DEPTH_FORMAT;
 use crate::render::render_instance::DrawableTags;
-use crate::render_methods::render_method_submit::EntryName;
+use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialPasses, MaterialTexture, MemberValue, write_member};
 use crate::render::render_mesh::PartKind;
 use crate::render::render_visibility::VisibleSet;
 
@@ -58,6 +58,8 @@ impl TargetRef {
 #[derive(Debug, Clone)]
 pub struct TargetDesc {
     pub name: &'static str,
+    /// The declared format. Halo 4's two shaft temps can resolve to UNORM8
+    /// on a device that cannot render to UNORM16.
     pub format: wgpu::TextureFormat,
     /// Its size in pixels; `None` is the scene targets' size, and
     /// `Some([0, d])` ([`TargetDesc::divided`]) the scene's divided by `d`.
@@ -114,6 +116,15 @@ pub struct TargetFormats {
 }
 
 impl TargetFormats {
+    /// Attachment formats used by submission to `out`, including direct
+    /// copies of the accumulation surface and device-specific shaft temps.
+    pub fn for_output(gpu: &crate::rasterizer::Gpu, frame: &FrameDesc, out: &crate::rasterizer::SceneTargets) -> Self {
+        Self {
+            hdr: out.hdr.format, ldr: out.ldr.format, depth: out.depth.format,
+            frame: frame.targets_for_output(gpu, out).into_iter().map(|(format, _, _)| format).collect(),
+        }
+    }
+
     /// The scene targets' formats (`SceneTargets`: `Rgba16Float`,
     /// `Rgba8Unorm`, [`DEPTH_FORMAT`]) and `frame`'s own.
     #[cfg(any(test, feature = "test-support"))]
@@ -175,6 +186,7 @@ pub enum PassFilter {
     All,
     Opaque,
     Transparent,
+    Only(PartKind),
 }
 
 impl PassFilter {
@@ -183,7 +195,13 @@ impl PassFilter {
             Self::All => true,
             Self::Opaque => kind == PartKind::Opaque,
             Self::Transparent => kind == PartKind::Transparent,
+            Self::Only(part) => kind == part,
         }
+    }
+
+    /// Whether the level's Transparents toggle hides this stage.
+    pub fn is_transparent(self) -> bool {
+        matches!(self, Self::Transparent | Self::Only(PartKind::Transparent | PartKind::TransparentAsDecal | PartKind::ShadowedTransparent))
     }
 }
 
@@ -194,11 +212,31 @@ pub struct Select {
     pub pass: PassFilter,
 }
 
+/// How a full-screen stage binds the data after its input textures.
+/// A device with a smaller uniform limit can draw the same block through
+/// a pair of pre-registered read-only storage shaders.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum FullScreenBinding {
+    #[default]
+    Uniform,
+    Storage,
+    UniformOrStorage { rgba: ShaderId, packed: ShaderId },
+}
+
 /// What a stage does.
 #[derive(Debug, Clone)]
 pub enum StageKind {
     /// Draw the selected parts with their materials' passes for the entry.
     Draw,
+    /// Draw with shader constants and texture slots captured when the stage was built.
+    /// A material can be shared by multiple views; preparing another view
+    /// must not change the bindings in an already queued frame.
+    DrawWith {
+        constants: Arc<[(&'static str, MemberValue)]>,
+        textures: Arc<[(usize, MaterialTexture)]>,
+    },
+    /// Halo 4-family level composite with LUTs shared by the bloom curve.
+    LevelComposite(Arc<crate::render::color_grading_halo4::LevelCompositeBindings>),
     /// One full-screen triangle with this fragment shader, reading the
     /// target set's inputs.
     FullScreen(ShaderId),
@@ -209,6 +247,16 @@ pub enum StageKind {
     /// game's shader constants are, without a new shader each time they
     /// move.
     FullScreenWith { fragment: ShaderId, constants: Arc<[[f32; 4]]> },
+    /// Two compiled variants using the same bindings. MCC selects the
+    /// bloom curve from the actual scene surface format, even when the
+    /// curve samples an intermediate RGBA texture. A pending variant
+    /// cannot fall back to a pipeline drawn for the other HDR format.
+    FullScreenByHdr {
+        rgba: ShaderId,
+        packed: ShaderId,
+        binding: FullScreenBinding,
+        constants: Option<Arc<[[f32; 4]]>>,
+    },
     /// Copy target `from` to `to` ([`TargetRef::index`] numbers), one size.
     /// Colour targets copy texel for texel (`copy_texture_to_texture`, one
     /// format). Two targets that both have a depth aspect, of one format or
@@ -226,19 +274,66 @@ pub enum StageKind {
 }
 
 impl StageKind {
-    /// The fragment shader of a full-screen stage, with constants or not.
+    pub fn is_draw(&self) -> bool {
+        matches!(self, Self::Draw | Self::DrawWith { .. } | Self::LevelComposite(_))
+    }
+
+    pub(crate) fn draw_constants(&self) -> &[(&'static str, MemberValue)] {
+        match self {
+            Self::DrawWith { constants, .. } => constants,
+            Self::LevelComposite(bindings) => &bindings.constants,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn draw_textures(&self) -> &[(usize, MaterialTexture)] {
+        match self {
+            Self::DrawWith { textures, .. } => textures,
+            Self::LevelComposite(bindings) => &bindings.textures,
+            _ => &[],
+        }
+    }
+
+    /// The ordinary RGBA variant of a full-screen stage.
     pub fn full_screen_shader(&self) -> Option<ShaderId> {
+        self.full_screen_shader_for(wgpu::TextureFormat::Rgba16Float)
+    }
+
+    pub fn full_screen_shader_for(&self, hdr: wgpu::TextureFormat) -> Option<ShaderId> {
         match self {
             Self::FullScreen(fragment) | Self::FullScreenWith { fragment, .. } => Some(*fragment),
+            Self::FullScreenByHdr { rgba, packed, .. } => Some(if hdr == wgpu::TextureFormat::Rg11b10Ufloat { *packed } else { *rgba }),
             _ => None,
         }
     }
 
-    /// The constants of a [`Self::FullScreenWith`] stage.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Resolve the shader and buffer layout together on the device that
+    /// records the draw. The frame may predate a change of adapter.
+    pub(crate) fn full_screen_program(
+        &self,
+        hdr: wgpu::TextureFormat,
+        uniform_limit: u64,
+    ) -> Option<(ShaderId, Option<wgpu::BufferBindingType>)> {
+        let fragment = self.full_screen_shader_for(hdr)?;
+        let Some(rows) = self.full_screen_constants() else { return Some((fragment, None)) };
+        let storage = Some(wgpu::BufferBindingType::Storage { read_only: true });
+        match self {
+            Self::FullScreenByHdr { binding: FullScreenBinding::Storage, .. } => Some((fragment, storage)),
+            Self::FullScreenByHdr { binding: FullScreenBinding::UniformOrStorage { rgba, packed }, .. }
+                if std::mem::size_of_val(rows) as u64 > uniform_limit =>
+            {
+                let fallback = if hdr == wgpu::TextureFormat::Rg11b10Ufloat { *packed } else { *rgba };
+                Some((fallback, storage))
+            }
+            _ => Some((fragment, Some(wgpu::BufferBindingType::Uniform))),
+        }
+    }
+
+    /// The constant rows of a full-screen stage, when it takes any.
     pub fn full_screen_constants(&self) -> Option<&[[f32; 4]]> {
         match self {
             Self::FullScreenWith { constants, .. } => Some(constants),
+            Self::FullScreenByHdr { constants, .. } => constants.as_deref(),
             _ => None,
         }
     }
@@ -253,6 +348,10 @@ pub enum DrawOrder {
     BackToFront,
     /// Near to far, for a depth prepass.
     FrontToBack,
+    /// Halo 4-family shadowed transparency: collect structure instances,
+    /// then objects, then sky, keeping each group's submission order.
+    /// Stop queuing at `capacity`, before testing whether a shader can draw.
+    ShadowedTransparents { capacity: usize },
     /// Reach's static lighting order (`c_player_view::render_static_lighting`,
     /// M `0x140837360`): objects first (`sub_1408845A0`); then
     /// `c_structure_renderer::render_static_lighting` (M `0x14080BE40`)
@@ -327,6 +426,29 @@ pub struct StageDesc {
     pub scissor: Option<[u32; 4]>,
 }
 
+impl StageDesc {
+    /// The exact bytes submitted for a draw. Interface offsets are relative
+    /// to the material block, whether or not the pass uses the common header.
+    pub(crate) fn draw_block(&self, material: &dyn MaterialPasses, draw: &DrawContext<'_>, header: &[u8]) -> Vec<u8> {
+        let (mut bytes, start) = match material.draw_block(self.entry, draw) {
+            Some(block) => (block, 0),
+            None => {
+                let mut block = header.to_vec();
+                block.extend_from_slice(&material.draw_uniforms(self.entry, draw));
+                (block, header.len())
+            }
+        };
+        if let Some(layout) = draw.pass.interface.as_ref().and_then(|interface| interface.block.as_ref()) {
+            for (name, value) in self.kind.draw_constants() {
+                if let Some(member) = layout.members.iter().find(|member| member.name == *name) {
+                    write_member(&mut bytes[start..], member, value);
+                }
+            }
+        }
+        bytes
+    }
+}
+
 impl Default for StageDesc {
     /// A stage that clears nothing and draws nothing: fill in what differs.
     fn default() -> Self {
@@ -359,6 +481,21 @@ pub struct FrameDesc {
 }
 
 impl FrameDesc {
+    /// MCC H4 and H2AMP levels bind surface 12 at static lighting and
+    /// keep drawing into it through transparents and post. Sapien selects
+    /// R11G11B10_FLOAT by default (H4 `0x14277DC64`, H2AMP `0x1427820D4`).
+    /// Debug and standalone object frames keep their own RGBA target.
+    pub fn hdr_format(&self, gpu: &crate::rasterizer::Gpu) -> wgpu::TextureFormat {
+        use crate::render::views::render_player_view_halo4::STATIC_LIGHTING;
+        if gpu.packed_hdr_targets() && self.stages.iter().any(|s| {
+            s.entry == STATIC_LIGHTING && s.targets.color.contains(&TargetRef::Hdr)
+        }) {
+            wgpu::TextureFormat::Rg11b10Ufloat
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        }
+    }
+
     /// The frame target named `name` (its first, if two share a name).
     pub fn target_named(&self, name: &str) -> Option<TargetRef> {
         self.targets.iter().position(|t| t.name == name).map(|i| TargetRef::Frame(i as u32))
@@ -372,13 +509,58 @@ impl FrameDesc {
 
     /// For each frame target, how many earlier ones share its format and
     /// size: with the format and size, what keeps two targets of one format
-    /// apart in the frame buffers.
+    /// apart in the frame buffers. Uses the declared formats.
     pub fn target_ordinals(&self, scene: [u32; 2]) -> Vec<u32> {
-        let key = |t: &TargetDesc| (t.format, t.size_at(scene));
+        self.target_layout(scene, true).into_iter().map(|(_, _, nth)| nth).collect()
+    }
+
+    /// Layout for a view using the preferred HDR format on this device.
+    pub fn targets_for_gpu(&self, gpu: &crate::rasterizer::Gpu, scene: [u32; 2]) -> Vec<(wgpu::TextureFormat, [u32; 2], u32)> {
+        self.resolved_layout(scene, gpu.unorm16_targets(), self.hdr_format(gpu))
+    }
+
+    /// Format, extent and cache ordinal for submission and readback, even
+    /// for a retained scene or an explicit RGBA control on a capable GPU.
+    pub fn targets_for_output(&self, gpu: &crate::rasterizer::Gpu, out: &crate::rasterizer::SceneTargets) -> Vec<(wgpu::TextureFormat, [u32; 2], u32)> {
+        self.resolved_layout(out.size, gpu.unorm16_targets(), out.hdr.format)
+    }
+
+    pub(crate) fn target_layout(&self, scene: [u32; 2], unorm16_targets: bool) -> Vec<(wgpu::TextureFormat, [u32; 2], u32)> {
+        self.resolved_layout(scene, unorm16_targets, wgpu::TextureFormat::Rgba16Float)
+    }
+
+    /// Count ordinals after resolving formats: both substitution paths
+    /// can make targets share a format and size without sharing a texture.
+    fn resolved_layout(&self, scene: [u32; 2], unorm16_targets: bool, hdr: wgpu::TextureFormat) -> Vec<(wgpu::TextureFormat, [u32; 2], u32)> {
+        // Only direct, full-resolution copies follow the backing format.
+        // Downsamples, bloom, fog, and unblended RGBA probes retain alpha.
+        let mut copies = Vec::new();
+        if hdr == wgpu::TextureFormat::Rg11b10Ufloat {
+            for stage in &self.stages {
+                if let StageKind::Copy { from, to } = stage.kind {
+                    match (TargetRef::from_index(from), TargetRef::from_index(to)) {
+                        (TargetRef::Hdr, TargetRef::Frame(i)) | (TargetRef::Frame(i), TargetRef::Hdr) => copies.push(i as usize),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut counts = std::collections::HashMap::new();
         self.targets
             .iter()
             .enumerate()
-            .map(|(i, t)| self.targets[..i].iter().filter(|u| key(u) == key(t)).count() as u32)
+            .map(|(index, target)| {
+                let size = target.size_at(scene);
+                let format = if target.format == wgpu::TextureFormat::Rgba16Float && size == scene && copies.contains(&index) {
+                    hdr
+                } else {
+                    crate::sky_atm::light_shafts_halo4::shaft_target_format(target, unorm16_targets)
+                };
+                let next = counts.entry((format, size)).or_insert(0);
+                let nth = *next;
+                *next += 1;
+                (format, size, nth)
+            })
             .collect()
     }
 }
@@ -386,6 +568,71 @@ impl FrameDesc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_direct_scene_copies_take_the_packed_format() {
+        use wgpu::TextureFormat::{Rg11b10Ufloat, Rgba16Float};
+        let frame = FrameDesc {
+            targets: vec![
+                crate::render::render_water_halo4::water_scene_copy_target(),
+                crate::render::render_water_h2a::underwater_copy_target(),
+                TargetDesc::default(),
+                TargetDesc::divided("bloom", Rgba16Float, 2),
+            ],
+            stages: [0, 1].map(|i| StageDesc {
+                kind: StageKind::Copy { from: TargetRef::Hdr.index(), to: TargetRef::Frame(i).index() },
+                ..Default::default()
+            }).to_vec(),
+            ..Default::default()
+        };
+        let size = [1230, 784];
+        assert_eq!(frame.resolved_layout(size, true, Rg11b10Ufloat), [
+            (Rg11b10Ufloat, size, 0), (Rg11b10Ufloat, size, 1),
+            (Rgba16Float, size, 0), (Rgba16Float, [615, 392], 0),
+        ]);
+        assert_eq!(frame.resolved_layout(size, false, Rgba16Float), [
+            (Rgba16Float, size, 0), (Rgba16Float, size, 1),
+            (Rgba16Float, size, 2), (Rgba16Float, [615, 392], 0),
+        ]);
+    }
+
+    #[test]
+    fn shaft_target_layout_follows_each_device_without_aliasing() {
+        use blam_tags::game::GameId;
+        use crate::sky_atm::light_shafts_halo4::shaft_targets;
+        use wgpu::TextureFormat::{Rgba8Unorm, Rgba16Unorm};
+
+        let frame_for = |game| FrameDesc {
+            targets: [
+                TargetDesc::divided("bloom quarter size", Rgba8Unorm, 4),
+                TargetDesc::divided("unrelated UNORM16 target", Rgba16Unorm, 4),
+            ].into_iter().chain(shaft_targets(game)).collect(),
+            ..FrameDesc::default()
+        };
+        let size = [1000, 800];
+        let frame = frame_for(GameId::Halo4);
+        let expected_native = [
+            (Rgba8Unorm, [250, 200], 0),
+            (Rgba16Unorm, [250, 200], 0),
+            (Rgba16Unorm, [500, 400], 0),
+            (Rgba16Unorm, [250, 200], 1),
+            (Rgba8Unorm, [250, 200], 1),
+        ];
+        let expected_fallback = [
+            (Rgba8Unorm, [250, 200], 0),
+            (Rgba16Unorm, [250, 200], 0),
+            (Rgba8Unorm, [500, 400], 0),
+            (Rgba8Unorm, [250, 200], 1),
+            (Rgba8Unorm, [250, 200], 2),
+        ];
+
+        assert_eq!(frame.target_layout(size, true), expected_native);
+        assert_eq!(frame.target_layout(size, false), expected_fallback);
+        assert_eq!(frame.target_layout(size, true), expected_native, "another device did not change the retained frame");
+        let h2amp = frame_for(GameId::Halo2Amp);
+        assert_eq!(h2amp.target_layout(size, true), expected_fallback);
+        assert_eq!(h2amp.target_layout(size, false), expected_fallback);
+    }
 
     #[test]
     fn divided_targets_follow_the_scene() {

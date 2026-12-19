@@ -9,13 +9,14 @@
 
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_textures::GpuTexture;
+use crate::render::render_stages::FrameDesc;
 
 /// Depth with stencil, 32-bit float (not `Depth24Plus`, finding 13).
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32FloatStencil8;
 /// Depth is reversed: cleared to 0, nearer is greater.
 pub const DEPTH_CLEAR: f32 = 0.0;
 pub const DEPTH_COMPARE: wgpu::CompareFunction = wgpu::CompareFunction::GreaterEqual;
-/// The scene's HDR colour.
+/// The default scene HDR format.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The tone-mapped picture, sRGB-encoded by the last pass's shader.
 pub const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -29,7 +30,7 @@ pub fn depth_format(gpu: &Gpu) -> wgpu::TextureFormat {
 /// One frame's targets.
 pub struct SceneTargets {
     pub size: [u32; 2],
-    /// `Rgba16Float`.
+    /// The scene's linear HDR accumulation, in the resolved format.
     pub hdr: GpuTexture,
     /// [`DEPTH_FORMAT`].
     pub depth: GpuTexture,
@@ -42,12 +43,27 @@ impl SceneTargets {
     /// All three can be sampled and copied out (read-back, snapshots); the
     /// LDR target can also be viewed as `Rgba8UnormSrgb`.
     pub fn new(gpu: &Gpu, size: [u32; 2]) -> Self {
+        Self::new_with_hdr(gpu, size, HDR_FORMAT)
+    }
+
+    /// Allocate the exact HDR format requested, without a fallback.
+    ///
+    /// Panics for anything other than `Rgba16Float` or device-capable
+    /// `Rg11b10Ufloat`. Use [`Self::for_frame`] to resolve the frame's preference.
+    pub fn new_with_hdr(gpu: &Gpu, size: [u32; 2], hdr: wgpu::TextureFormat) -> Self {
+        match hdr {
+            HDR_FORMAT => {}
+            wgpu::TextureFormat::Rg11b10Ufloat => {
+                assert!(gpu.packed_hdr_targets(), "this device does not support Rg11b10Ufloat HDR targets");
+            }
+            _ => panic!("unsupported scene HDR format: {hdr:?}"),
+        }
         let limit = gpu.limits.max_texture_dimension_2d;
         let size = size.map(|side| side.clamp(1, limit));
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC;
-        let hdr = target(gpu, "scene hdr", size, HDR_FORMAT, usage | wgpu::TextureUsages::COPY_DST, &[]);
+        let hdr = target(gpu, "scene hdr", size, hdr, usage | wgpu::TextureUsages::COPY_DST, &[]);
         let depth = target(gpu, "scene depth", size, depth_format(gpu), usage, &[]);
         let ldr = target(gpu, "scene ldr", size, LDR_FORMAT, usage | wgpu::TextureUsages::COPY_DST, &[
             wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -55,6 +71,10 @@ impl SceneTargets {
         Self { size, hdr, depth, ldr }
     }
 
+    /// Allocate the frame's HDR format for the device that will submit it.
+    pub fn for_frame(gpu: &Gpu, size: [u32; 2], frame: &FrameDesc) -> Self {
+        Self::new_with_hdr(gpu, size, frame.hdr_format(gpu))
+    }
 }
 
 fn target(

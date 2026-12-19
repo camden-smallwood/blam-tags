@@ -22,8 +22,9 @@ use blam_shade::hlsl::emit::Stage;
 use blam_shade::hlsl::parse::TextureKind;
 use blam_sim::tag_files::tag_fields::elements;
 use blam_tags::material::{
-    BakedMaterial, BakedTexture, Material, MaterialShader,
+    BakedMaterial, BakedTexture, Material, MaterialShader, TransparentShadowPolicy,
 };
+use super::{AS_DECAL_TECHNIQUE, SHADOWED_TRANSPARENT_TECHNIQUES};
 use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
 use std::collections::HashMap;
 use blam_sim::render_methods::material_halo4::{H4MaterialDescription, bitmap_frames};
@@ -262,6 +263,44 @@ pub fn resolve_h4_material(
     caches: &mut ResolveCaches,
 ) -> ResolvedMaterial {
     let material = Material::from_tag(tag);
+    resolve_material(reader, tag, &material, caches, None)
+}
+
+/// Used only by level policy queues when the ordinary material resolve
+/// failed. The queue uses the baked material, even if neither the ordinary
+/// preview entries nor the selected policy entry can draw.
+pub(crate) fn resolve_h4_shadow_policy_material(
+    reader: &TagLoader,
+    tag: &TagFile,
+    material: &Material,
+    caches: &mut ResolveCaches,
+    include_opaque_no_fog: bool,
+) -> ResolvedMaterial {
+    if material.transparent_shadow_policy == TransparentShadowPolicy::None || !reader.game_shaders() {
+        return ResolvedMaterial::default();
+    }
+    resolve_material(reader, tag, material, caches, Some(include_opaque_no_fog))
+}
+
+/// Reflect only the policy entries. Entries 24 and 31–33 share render
+/// phase 4; the vertex layout and the actual entry are picked at the draw.
+fn shadow_policy_pass(shader: &mut H4Shader, policy: TransparentShadowPolicy) -> (Arc<Gen3Pass>, usize) {
+    let (techniques, entry): (&[&'static str], _) = match policy {
+        TransparentShadowPolicy::RenderAsDecal => (&[AS_DECAL_TECHNIQUE], 24),
+        TransparentShadowPolicy::RenderWithMaterial => (&SHADOWED_TRANSPARENT_TECHNIQUES, 33),
+        TransparentShadowPolicy::None => unreachable!("only a queued policy needs this pass"),
+    };
+    let textures = techniques.iter().filter_map(|&technique| shader.pass(technique)).flat_map(|pass| pass.textures.clone()).collect();
+    (Arc::new(Gen3Pass { fullscreen: false, vertex: String::new(), pixel: String::new(), uniforms: Vec::new(), textures }), entry)
+}
+
+fn resolve_material(
+    reader: &TagLoader,
+    tag: &TagFile,
+    material: &Material,
+    caches: &mut ResolveCaches,
+    shadow_policy: Option<bool>,
+) -> ResolvedMaterial {
     if material.shader.is_empty() {
         return ResolvedMaterial::failed("the material names no material shader");
     }
@@ -276,7 +315,7 @@ pub fn resolve_h4_material(
                 ));
             }
         };
-        let baked = bake_material(reader, &material, &shader, caches);
+        let baked = bake_material(reader, material, &shader, caches);
         let mut textures = ResolvedMaterial::default();
         textures.set(TextureSlot::Base, color_map(reader, &baked, caches));
         return textures;
@@ -295,7 +334,7 @@ pub fn resolve_h4_material(
             return ResolvedMaterial::failed(format!("Halo 4 material shader not read: {error}"));
         }
     };
-    let description = H4MaterialDescription::describe(reader, tag.root(), &material, &shader.shader, &mut caches.h4.bitmap_kinds);
+    let description = H4MaterialDescription::describe(reader, tag.root(), material, &shader.shader, &mut caches.h4.bitmap_kinds);
     let H4MaterialDescription { decal, hologram, blended_hologram, blend, .. } = description;
     let opaque = blend == AlphaBlendMode::Opaque;
     // ZAN-FOG: an opaque material that disables the atmosphere fog is drawn
@@ -308,7 +347,11 @@ pub fn resolve_h4_material(
             .pass("single_pass_single_probe")
             .map(|pass| (pass, ENTRY_SINGLE_PASS_SINGLE_PROBE))
     };
-    let (albedo, lit) = if hologram || blended_hologram {
+    let (albedo, lit) = if let Some(include_opaque_no_fog) = shadow_policy {
+        let opaque_no_fog = no_fog && matches!(description.baked.alpha_blend_mode, AlphaBlendMode::Opaque | AlphaBlendMode::OpaqueAlphaBlend);
+        let queued = !opaque || (include_opaque_no_fog && opaque_no_fog);
+        (None, queued.then(|| shadow_policy_pass(&mut shader, material.transparent_shadow_policy)))
+    } else if hologram || blended_hologram {
         (None, single_pass(&mut shader))
     } else if decal {
         (
@@ -366,8 +409,8 @@ pub fn resolve_h4_material(
                 after_lighting: description.after_lighting,
                 sort_layer: description.baked.sort_layer,
                 prt: [None, None, None],
-                camo: shader.pass("active_camo"),
-                shadow_generate: shader.pass("shadow_generate").filter(|_| opaque),
+                camo: shadow_policy.is_none().then(|| shader.pass("active_camo")).flatten(),
+                shadow_generate: shadow_policy.is_none().then(|| shader.pass("shadow_generate").filter(|_| opaque)).flatten(),
                 dynamic_light: None,
                 blend,
                 values,
@@ -438,12 +481,14 @@ pub fn resolve_h4_material(
         None => Err("no object pass compiled".to_owned()),
     };
     // The plain shaded preview still shows the colour map.
-    textures.set(TextureSlot::Base, color_map(reader, &description.baked, caches));
+    if shadow_policy.is_none() {
+        textures.set(TextureSlot::Base, color_map(reader, &description.baked, caches));
+    }
     match result {
         Ok(h3) => textures.gen3 = Some(Arc::new(h3)),
         Err(error) => textures.error = Some(format!("Halo 4 material not drawn: {error}")),
     }
-    caches.h4.shaders.insert(material.shader, Ok(shader));
+    caches.h4.shaders.insert(material.shader.clone(), Ok(shader));
     textures
 }
 
@@ -515,4 +560,63 @@ pub fn resolve_h4_water_material(
         shield: None,
         decorator: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rasterizer::rasterizer_shader_definitions_halo4::{H4Shaders, H4Vertex};
+    use crate::render::views::render_player_view_halo4::{TRANSPARENT, build_shadow_policy_material, shadow_policy_entry};
+    use crate::render_methods::render_method_submit::{MaterialPasses, VertexKind};
+    use blam_sim::scenario::scenario_lightmap_halo4::Halo4Entry;
+    use blam_tags::game::GameId;
+
+    #[test]
+    fn shadow_policy_resolution_keeps_a_material_with_no_preview_or_policy_pass() {
+        let Some(source) = blam_sim::tag_files::test_kits::kit_source(GameId::Halo4) else {
+            eprintln!("no Halo 4 kit, skipped");
+            return;
+        };
+        let host = crate::host::test_host();
+        let reader = crate::host::loader_for(&host, &source, true);
+        let mut caches = crate::host::resolve_caches(&source);
+        let mut shaders = H4Shaders::new(&host, &source);
+        let tag = reader.load(r"levels\multi\z11_valhalla\materials\tree_valhalla_leaves", "material", *b"mat ").expect("material tag");
+        // Use a real screen-only effect as the shader of a blended material
+        // in memory: it has neither an ordinary object pass nor a policy pass.
+        let mut material = Material {
+            shader: r"shaders\material_shaders\explicit_shaders\lighting\forge_lightmap_postprocess".into(),
+            alpha_blend_mode: AlphaBlendMode::AlphaBlend,
+            ..Material::from_tag(&tag)
+        };
+        // Forge lightmap postprocess uses unnamed techniques with a pass
+        // called `screen`, not a technique called `screen`.
+        let program = shaders.program(&material.shader).expect("the forge lightmap postprocess shader parses");
+        assert!(
+            program.techniques.first().is_some_and(|technique| technique.passes.iter().any(|(pass, _)| &**pass == "screen")),
+            "forge lightmap postprocess's first technique has a screen pass"
+        );
+        for policy in [TransparentShadowPolicy::RenderAsDecal, TransparentShadowPolicy::RenderWithMaterial] {
+            material.transparent_shadow_policy = policy;
+            let ordinary = resolve_material(&reader, &tag, &material, &mut caches, None);
+            assert!(ordinary.gen3.is_none());
+            assert!(ordinary.error.as_deref().is_some_and(|error| error.contains("no object pass compiled")));
+            let (entry, technique, _) = shadow_policy_entry(policy, Halo4Entry::StaticProbe).expect("policy entry");
+            for (include_opaque_no_fog, vertex, kind) in [(false, H4Vertex::Rigid, VertexKind::Rigid), (true, H4Vertex::Skinned, VertexKind::Skinned)] {
+                let resolve = resolve_h4_shadow_policy_material(&reader, &tag, &material, &mut caches, include_opaque_no_fog);
+                let gen3 = resolve.gen3.expect("the queued part keeps baked material data");
+                assert_eq!(gen3.blend, AlphaBlendMode::AlphaBlend);
+                let mut missing = None;
+                let queued = build_shadow_policy_material(&mut shaders, &material.shader, gen3, (entry, technique), vertex, |why| missing = Some(why)).expect("entry can remain queued");
+                assert!(missing.is_some(), "the selected policy technique is missing");
+                assert!(queued.pass(entry, kind).is_none());
+                assert!(queued.pass(TRANSPARENT, kind).is_none(), "no fallback to sorted transparency");
+            }
+        }
+        material.alpha_blend_mode = AlphaBlendMode::Opaque;
+        assert!(resolve_h4_shadow_policy_material(&reader, &tag, &material, &mut caches, true).gen3.is_none(), "ordinary opaque material");
+        material.alpha_blend_mode = AlphaBlendMode::AlphaBlend;
+        material.transparent_shadow_policy = TransparentShadowPolicy::None;
+        assert!(resolve_h4_shadow_policy_material(&reader, &tag, &material, &mut caches, true).gen3.is_none(), "ordinary sorted material");
+    }
 }

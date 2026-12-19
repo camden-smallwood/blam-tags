@@ -28,12 +28,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::game::GameId;
-use blam_tags::math::RealPoint3d;
 use blam_tags_definitions::runtime::{TagStructDecode, fold};
 
-use crate::cubemaps::cubemap_reach::{ReachClusterCubemaps, ReachCubemapSample, ReachCubemapSource, instance_cubemap_sample, structure_bsp_build_cubemaps_from_scenario_reach};
+use crate::cubemaps::cubemap_reach::{ReachClusterCubemaps, ReachCubemapSample, ReachCubemapSource, bsp_cubemap_cluster_query, build_bsp_cubemaps, cubemap_sources, instance_cubemap_sample};
 use crate::decorators::decorator_bake_reach::{ReachDecoratorLighting, ReachDecorators, reach_decorator_bake, reach_decorator_inputs_load};
 use crate::geometry::geometry_sampling::{SamplingOptions, level_sampling_load};
 use crate::geometry::geometry_sampling_reach::reach_sampling_load;
@@ -46,7 +44,7 @@ use crate::scenario::scenario_lightmap_reach::{ReachBspLighting, ReachSkyLightin
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::sky_atm::atmosphere_fog_reach::{ReachAtmosphere, reach_atmosphere_load};
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::structures::structure_cluster_palettes::{ClusterBounds, ClusterPalettes, cluster_palettes};
+use crate::structures::structure_cluster_palettes::{ClusterPalettes, cluster_palettes};
 use crate::structures::structure_lighting_info_reach::{AnalyticalLightIndex, MaxLight, StructureLightingInfo, lights_add_max_light_in_lighting_info, reach_lighting_info_load, uber_light};
 use crate::structures::structure_runtime_decals::{DecalMesh, runtime_decal_inputs_load, runtime_decals};
 use crate::structures::structures::tag_ref_field;
@@ -54,7 +52,6 @@ use crate::tag_files::BackendTags;
 use blam_tags_definitions::runtime::TagReference;
 
 const CLUSTER_DATA_RESOURCE: &str = "scenario_cluster_data_resource";
-const CUBEMAP_RESOURCE: &str = "scenario_cubemap_resource";
 const GLOBALS: (&str, &str) = ("globals", "globals\\globals");
 
 /// What drawing a Reach level needs beyond the [`Level`], owned and `Send`.
@@ -222,7 +219,7 @@ pub fn reach_level_assembly_with(level: &Level, p: &BackendTags, options: &Reach
     };
 
     // 1. Per BSP: palettes, cubemaps, lights, water.
-    let cubemaps = read_cubemap_sources(p, level, &mut out.warnings);
+    let cubemaps = cubemap_sources(&level.scenario.cubemaps);
     out.lighting_info = reach_lighting_info_load(p, level, &mut out.warnings);
     for b in &level.bsps {
         let assembled = bsp_assembly(p, level, b, &cubemaps, &mut out.warnings);
@@ -314,66 +311,12 @@ pub fn reach_level_assembly_with(level: &Level, p: &BackendTags, options: &Reach
     out
 }
 
-/// The scenario's cubemaps with their reference points: positions and
-/// manual flags from the model (already merged and remapped), reference
-/// points from the layer that owns the cubemaps (the
-/// `scenario_cubemap_resource` when merged, else the scenario), by index.
-fn read_cubemap_sources(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<ReachCubemapSource> {
-    let m = &level.scenario;
-    let mut out: Vec<ReachCubemapSource> = m.cubemaps.iter().map(|c| ReachCubemapSource { position: c.position, reference_points: Vec::new(), manual_bsps: c.manual_bsps }).collect();
-    let layer = match m.merges.sources.iter().find(|s| s.group == CUBEMAP_RESOURCE) {
-        Some(s) => (s.group.clone(), s.path.clone()),
-        None => ("scenario".to_owned(), m.path.clone()),
-    };
-    match p.read_tag_shared(&layer.0, &layer.1) {
-        Ok(t) => {
-            let Some(b) = t.root().field("cubemaps").and_then(|f| f.as_block()) else { return out };
-            if b.len() != out.len() {
-                warnings.push(format!("cubemaps: {} in {} {}, the scenario model holds {}; reference points not read", b.len(), layer.0, layer.1, out.len()));
-                return out;
-            }
-            for (c, e) in out.iter_mut().zip(b.iter()) {
-                c.reference_points = e.field("reference points").and_then(|f| f.as_block()).map(|r| r.iter().map(|x| x.read_point3d("reference point")).collect()).unwrap_or_default();
-            }
-        }
-        Err(e) => warnings.push(format!("cubemaps: {} {}: {e}", layer.0, layer.1)),
-    }
-    out
-}
-
-/// A cubemap bitmap's images' `registration point`s.
-fn registration_points(p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Option<Vec<(i16, i16)>> {
-    let t = match p.read_reference_shared(r) {
-        Ok(t) => t,
-        Err(e) => {
-            warnings.push(format!("cubemap bitmap {}: {e}", r.path));
-            return None;
-        }
-    };
-    let b = t.root().field("bitmaps").and_then(|f| f.as_block())?;
-    Some(
-        b.iter()
-            .map(|e| match e.field("registration point").and_then(|f| f.value()) {
-                Some(TagFieldData::Point2d(q)) => (q.x, q.y),
-                _ => (i16::MIN, i16::MIN),
-            })
-            .collect(),
-    )
-}
-
 fn bsp_assembly(p: &BackendTags, level: &Level, b: &LoadedBsp, cubemaps: &[ReachCubemapSource], warnings: &mut Vec<String>) -> ReachBspAssembly {
     let structure = &b.structure;
     let palettes = cluster_palettes(&level.scenario, structure);
-    let bounds: Vec<ClusterBounds> = structure
-        .clusters
-        .iter()
-        .map(|c| ClusterBounds { x: (c.bounds[0].lower, c.bounds[0].upper), y: (c.bounds[1].lower, c.bounds[1].upper), z: (c.bounds[2].lower, c.bounds[2].upper) })
-        .collect();
-    let collision = level.collision.bsp(b.index);
-    let cluster_at = |q: RealPoint3d| collision.and_then(|c| c.structure.bsp3d_test_point(q).and_then(|leaf| c.cluster_of_leaf(leaf)));
     let cubemap_bitmap = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.cubemap_bitmaps.clone());
-    let registrations = cubemap_bitmap.as_ref().and_then(|r| registration_points(p, r, warnings));
-    let lists = structure_bsp_build_cubemaps_from_scenario_reach(b.index, cubemaps, registrations.as_deref(), &bounds, &cluster_at);
+    let lists = build_bsp_cubemaps(p, level, b, cubemaps, cubemap_bitmap.as_ref(), warnings);
+    let cluster_at = bsp_cubemap_cluster_query(level, b.index);
     // The cluster an instance's centre misses: the first whose mesh lists it
     // in its instance buckets `[inferred]` (the game walks the cluster's
     // instance-group spheres).

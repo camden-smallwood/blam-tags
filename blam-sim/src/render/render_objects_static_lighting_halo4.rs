@@ -154,7 +154,9 @@ pub struct Halo4AuthoredProbe {
     /// `Is Camera-space`: the raw SH is rotated into camera space (not
     /// applied in a still view without a camera; flagged).
     pub camera_space: bool,
-    /// +132 `IO Direct Lighting Minimum Percentage`.
+    /// `SetPerBspLightmapConstants` (Halo 4 MCC `0x14088B120`, H2AMP
+    /// Sapien `0x140C39140`) reads `aulp +132` for the minimum direct
+    /// light under an object shadow.
     pub minimum_direct: f32,
 }
 
@@ -206,8 +208,8 @@ pub fn halo4_authored_probe_read(root: TagStruct<'_>) -> Halo4AuthoredProbe {
         authored_scale,
         generated_scale,
         sh,
-        camera_space: root.read_int_any("Is Camera-space") == Some(1),
-        minimum_direct: root.read_real("IO Direct Lighting Minimum Percentage").unwrap_or(MINIMUM_DIRECT_UNDER_SHADOW),
+        camera_space: root.read_enum_name("Is Camera-space").as_deref() == Some("On"),
+        minimum_direct: root.read_real("IO Direct Lighting Minimum Percentage (When in Shadow)").unwrap_or(MINIMUM_DIRECT_UNDER_SHADOW),
     }
 }
 

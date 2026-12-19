@@ -8,7 +8,7 @@ use crate::rasterizer::PipelineCache;
 use crate::rasterizer::SamplerCache;
 use crate::rasterizer::SceneTargets;
 use crate::rasterizer::read_back_rgba8;
-use crate::rasterizer::read_back_rgba16f;
+use crate::rasterizer::read_back_hdr;
 use crate::render::render_scene::Scene;
 use crate::render::render_visibility::cull;
 use crate::render::FrameDesc;
@@ -34,7 +34,7 @@ const PIPELINE_ROUNDS: usize = 8;
 /// until a frame starts with none pending.
 pub fn shoot(scene: &Scene, frame: &FrameDesc, view: &View, size: [u32; 2]) -> Shot {
     let gpu = device::gpu().expect("a windowless adapter (shoot needs a GPU)");
-    let targets = SceneTargets::new(gpu, size);
+    let targets = SceneTargets::for_frame(gpu, size, frame);
     let mut caches = ResourceCaches {
         textures: Default::default(),
         meshes: Default::default(),
@@ -69,5 +69,5 @@ pub fn shoot_into(gpu: &Gpu, targets: &SceneTargets, record: impl FnOnce(&mut wg
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
     let stats = record(&mut encoder);
     gpu.queue.submit([encoder.finish()]);
-    Shot { ldr: read_back_rgba8(gpu, &targets.ldr), hdr: read_back_rgba16f(gpu, &targets.hdr), stats }
+    Shot { ldr: read_back_rgba8(gpu, &targets.ldr), hdr: read_back_hdr(gpu, &targets.hdr), stats }
 }

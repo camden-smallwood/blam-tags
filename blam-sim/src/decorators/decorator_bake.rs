@@ -25,7 +25,7 @@
 // Instance bytes and SH terms are indexed as the tool's loops index them.
 #![allow(clippy::needless_range_loop)]
 
-use blam_tags::TagStruct;
+use blam_tags::{TagBlock, TagStruct};
 use blam_tags::math::floating_point_tools::encode_rgbe_halo3;
 use blam_tags::math::color_math::{linear_to_srgb, srgb_to_linear};
 use blam_tags::geometry::read_compression_bounds_at_path;
@@ -36,7 +36,9 @@ use blam_tags::math::real_math::{dot, unit_or_unchanged};
 use blam_tags::math::matrix_math::quaternion_basis;
 use blam_tags::math::real_math::basis_apply;
 use crate::geometry::lightprobe_definitions::Sh9Rgb;
+use crate::scenario::scenario::{PlacementSource, ScenarioModel};
 use crate::scenario::scenario_constants::BspIndex;
+use crate::scenario::scenario_resources::{decorator_set_reference, same_reference};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::BackendTags;
@@ -153,47 +155,67 @@ fn axes_or_identity(x: RealVector3d, y: RealVector3d, z: RealVector3d) -> [[f32;
     if a.iter().flatten().all(|v| *v == 0.0) { DecoratorGlobalTransform::default().axes } else { a }
 }
 
-/// One `decorators` element's sets into `inputs`.
-fn read_decorators(root: &TagStruct<'_>, inputs: &mut DecoratorBakeInputs) {
-    let Some(block) = root.field("decorators").and_then(|f| f.as_block()) else { return };
-    for d in block.iter() {
-        let layer = inputs.layers.len() as u16;
-        let o = d.read_vec3("global offset");
-        inputs.layers.push(DecoratorGlobalTransform {
-            offset: [o.i, o.j, o.k],
-            axes: axes_or_identity(d.read_vec3("global x"), d.read_vec3("global y"), d.read_vec3("global z")),
-        });
-        let Some(sets) = d.field("sets").and_then(|f| f.as_block()) else { continue };
-        for s in sets.iter() {
-            let set = tag_ref_field(&s, "decorator set");
-            let placements: Vec<DecoratorPlacement> = s
-                .field("placements")
-                .and_then(|f| f.as_block())
-                .map(|b| {
-                    b.iter()
-                        .map(|e| {
-                            let byte = |name: &str| e.read_int_any(name).unwrap_or(0) as u8;
-                            let tint = e.read_point3d("tint color");
-                            DecoratorPlacement {
-                                position: e.read_point3d("position"),
-                                type_index: byte("type index"),
-                                motion_scale: byte("motion scale"),
-                                ground_tint: byte("ground tint"),
-                                rotation: e.read_quat("rotation"),
-                                scale: e.read_real("scale").unwrap_or(1.0),
-                                tint: [tint.x, tint.y, tint.z],
-                                layer,
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            match inputs.sets.iter_mut().find(|x| x.set.is_some() && x.set == set) {
-                Some(x) => x.placements.extend(placements),
-                None => inputs.sets.push(DecoratorSetInput { set, placements, definition: None }),
+/// Replay the scenario merge's set mapping for both builds and the draw
+/// inputs. The base supplies the transform even when layers append to it.
+/// An unreadable layer must not shift the slots of the remaining sets.
+pub(super) fn read_decorator_layers(
+    p: &BackendTags,
+    m: &ScenarioModel,
+    warnings: &mut Vec<String>,
+    mut base: impl FnMut(TagStruct<'_>),
+    mut append: impl FnMut(usize, TagBlock<'_>),
+) -> Vec<u32> {
+    let scenario = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: m.path.clone() }, warnings);
+    let cloned = scenario.as_ref()
+        .and_then(|s| s.root().field("structure bsps"))
+        .and_then(|f| f.as_block())
+        .map(|b| b.iter().map(|e| e.read_int_any("cloned bsp flags").unwrap_or(0) as u32).collect())
+        .unwrap_or_default();
+    for (i, layer) in m.merges.decorator_layers.iter().enumerate() {
+        let (path, tag) = match layer.source {
+            PlacementSource::Scenario => (&m.path, scenario.clone()),
+            PlacementSource::Merged(index) => {
+                let Some(source) = m.merges.sources.get(usize::from(index)) else {
+                    warnings.push(format!("{}: invalid decorator source {index}", m.path));
+                    if i == 0 { break }
+                    continue;
+                };
+                let tag = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"dc*s")), path: source.path.clone() }, warnings);
+                (&source.path, tag)
+            }
+        };
+        // A layer is meaningful only with its original destination block.
+        // A provider without a pinned instance table can change between the
+        // scenario load and this read. Never pair a different set's rows
+        // with a slot chosen before the edit.
+        let container = tag.as_ref().and_then(|t| t.root().descend("decorators[0]"));
+        let sets = container.and_then(|d| d.field("sets")).and_then(|f| f.as_block());
+        let Some((d, sets)) = container.zip(sets) else {
+            if tag.is_some() && !layer.set_indices.is_empty() {
+                warnings.push(format!("{path}: decorator sets changed after merge"));
+            }
+            if i == 0 { break }
+            continue;
+        };
+        if sets.len() != layer.set_indices.len() || sets.iter().zip(&layer.set_indices).any(|(set, &index)| {
+            index.is_some_and(|j| !m.decorators.get(j).is_some_and(|s| same_reference(s.set.as_ref(), decorator_set_reference(set).as_ref())))
+        }) {
+            warnings.push(format!("{path}: decorator sets changed after merge"));
+            if i == 0 { break }
+            continue;
+        }
+        if i == 0 {
+            base(d);
+        }
+        for (set, &index) in sets.iter().zip(&layer.set_indices) {
+            if let Some(index) = index
+                && let Some(rows) = set.field("placements").and_then(|f| f.as_block())
+            {
+                append(index, rows);
             }
         }
     }
+    cloned
 }
 
 /// A decorator set's definition and its render model's instance placements
@@ -246,45 +268,48 @@ fn set_definition(p: &BackendTags, set: &TagReference, warnings: &mut Vec<String
     Some(def)
 }
 
-/// The scenario's decorators: from its `scenario_decorators_resource` tags
-/// where it merged any (the resource wins, 2-h3 §1.8), else its own
-/// `decorators` block; each set's definition; each BSP's `cloned bsp flags`.
+/// Only the definitions, in the merged set order used by the baked buffers.
+/// A draw has no need to reopen the scenario or its placement resources.
+pub fn decorator_draw_inputs_load(p: &BackendTags, level: &Level) -> DecoratorBakeInputs {
+    let mut warnings = Vec::new();
+    let sets = level.scenario.decorators.iter().map(|s| DecoratorSetInput {
+        set: s.set.clone(),
+        definition: s.set.as_ref().and_then(|r| set_definition(p, r, &mut warnings)),
+        placements: Vec::new(),
+    }).collect();
+    DecoratorBakeInputs { sets, warnings, ..Default::default() }
+}
+
+/// The scenario's merged decorators, their definitions and `cloned bsp flags`.
 pub fn decorator_bake_inputs_load(p: &BackendTags, level: &Level) -> DecoratorBakeInputs {
     let m = &level.scenario;
-    let mut inputs = DecoratorBakeInputs::default();
-    let scenario = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: m.path.clone() }, &mut inputs.warnings);
-    if let Some(s) = &scenario {
-        inputs.cloned_bsp_flags = s
-            .root()
-            .field("structure bsps")
-            .and_then(|f| f.as_block())
-            .map(|b| b.iter().map(|e| e.read_int_any("cloned bsp flags").unwrap_or(0) as u32).collect())
-            .unwrap_or_default();
-    }
-    let resources: Vec<TagReference> = m
-        .merges
-        .sources
-        .iter()
-        .filter(|s| s.group == "scenario_decorators_resource")
-        .map(|s| TagReference { group: Some(u32::from_be_bytes(*b"dc*s")), path: s.path.clone() })
-        .collect();
-    if resources.is_empty() {
-        if let Some(s) = &scenario {
-            read_decorators(&s.root(), &mut inputs);
-        }
-    } else {
-        drop(scenario);
-        for r in &resources {
-            if let Some(t) = read_tag(p, r, &mut inputs.warnings) {
-                read_decorators(&t.root(), &mut inputs);
-            }
-        }
-    }
-    let mut warnings = std::mem::take(&mut inputs.warnings);
-    for set in &mut inputs.sets {
-        set.definition = set.set.as_ref().and_then(|r| set_definition(p, r, &mut warnings));
-    }
-    inputs.warnings = warnings;
+    let mut inputs = decorator_draw_inputs_load(p, level);
+    inputs.cloned_bsp_flags = read_decorator_layers(
+        p, m, &mut inputs.warnings,
+        |d| {
+            let o = d.read_vec3("global offset");
+            inputs.layers.push(DecoratorGlobalTransform {
+                offset: [o.i, o.j, o.k],
+                axes: axes_or_identity(d.read_vec3("global x"), d.read_vec3("global y"), d.read_vec3("global z")),
+            });
+        },
+        |index, rows| {
+            inputs.sets[index].placements.extend(rows.iter().map(|e| {
+                let byte = |name: &str| e.read_int_any(name).unwrap_or(0) as u8;
+                let tint = e.read_point3d("tint color");
+                DecoratorPlacement {
+                    position: e.read_point3d("position"),
+                    type_index: byte("type index"),
+                    motion_scale: byte("motion scale"),
+                    ground_tint: byte("ground tint"),
+                    rotation: e.read_quat("rotation"),
+                    scale: e.read_real("scale").unwrap_or(1.0),
+                    tint: [tint.x, tint.y, tint.z],
+                    layer: 0,
+                }
+            }));
+        },
+    );
     inputs
 }
 

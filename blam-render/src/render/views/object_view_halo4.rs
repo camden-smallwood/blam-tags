@@ -165,6 +165,9 @@ use blam_shade::interface::{
 };
 use blam_tags::tag_file_backends::TagSource;
 
+mod level_composite;
+pub(crate) use level_composite::set_level_composite;
+
 /// The node slots `vs_model_skinning_matrices` holds when no pass reads it:
 /// `float4 [70][3]`.
 const DEFAULT_NODE_SLOTS: usize = 70;
@@ -256,8 +259,7 @@ pub fn composite_fragment_stage(settings: &H4CompositeSettings) -> ShaderStage {
 
 /// [`composite_fragment_stage`], with the bloom (texture 3, bilinear, read
 /// at the composite's coordinate: the GL preview's `texture(bloom, place)`)
-/// added unscaled to the accumulation × 8 when `bloom` (the level frame,
-/// [`H4Composite::with_bloom`]).
+/// added unscaled to the accumulation × 8 when `bloom`.
 fn composite_fragment(settings: &H4CompositeSettings, bloom: bool) -> ShaderStage {
     let [f0, f1, f2, f3, f4] = settings.filmic.map(literal);
     let (bloom_bindings, bloom_term) = if bloom {
@@ -324,15 +326,25 @@ fn composite_interface() -> WgpuInterface {
 
 /// The interface, with the bloom as a fourth texture when `bloom`.
 fn composite_interface_with(bloom: bool) -> WgpuInterface {
-    let kinds = [InterfaceTextureKind::D2, InterfaceTextureKind::D2, InterfaceTextureKind::D3, InterfaceTextureKind::D2];
-    let names = ["accumulation", "scene_depth", "grading", "bloom"];
-    let count = if bloom { 4u32 } else { 3 };
+    let textures = [
+        ("accumulation", InterfaceTextureKind::D2),
+        ("scene_depth", InterfaceTextureKind::D2),
+        ("grading", InterfaceTextureKind::D3),
+        ("bloom", InterfaceTextureKind::D2),
+    ];
+    composite_draw_interface(
+        UniformBlock { size: COMPOSITE_BLOCK as u32, members: Vec::new() },
+        &textures[..if bloom { 4 } else { 3 }],
+    )
+}
+
+fn composite_draw_interface(block: UniformBlock, textures: &[(&str, InterfaceTextureKind)]) -> WgpuInterface {
     WgpuInterface {
-        block: Some(UniformBlock { size: COMPOSITE_BLOCK as u32, members: Vec::new() }),
-        textures: (0..count)
-            .map(|k| TextureBinding { name: names[k as usize].to_owned(), kind: kinds[k as usize], binding: texture_binding(k), sampler_slot: k })
+        block: Some(block),
+        textures: textures.iter().enumerate()
+            .map(|(k, &(name, kind))| TextureBinding { name: name.to_owned(), kind, binding: texture_binding(k as u32), sampler_slot: k as u32 })
             .collect(),
-        samplers: (0..count).map(|k| SamplerBinding { slot: k, binding: sampler_binding(k) }).collect(),
+        samplers: (0..textures.len() as u32).map(|k| SamplerBinding { slot: k, binding: sampler_binding(k) }).collect(),
         buffers: Vec::new(),
         attributes: vec![Attribute { semantic: "POSITION0".to_owned(), location: 0, ty: ValueType::Vec2 }],
         varyings: Vec::new(),
@@ -386,6 +398,7 @@ pub struct H4Composite {
     fragment: ShaderStage,
     pass: PassRef,
     textures: Vec<MaterialTexture>,
+    block: Vec<u8>,
 }
 
 impl H4Composite {
@@ -395,8 +408,7 @@ impl H4Composite {
         Self::make(settings, grading, None)
     }
 
-    /// The level frame's composite: [`Self::new`] adding the bloom chain's
-    /// result, frame target `bloom` (`crate::render::screen_postprocess_halo4::bloom_result`).
+    /// The object-style composite with a bloom surface added.
     pub fn with_bloom(settings: &H4CompositeSettings, grading: Option<Arc<Image>>, bloom: TargetRef) -> Self {
         Self::make(settings, grading, Some(bloom))
     }
@@ -420,7 +432,7 @@ impl H4Composite {
             // The bloom surfaces are sampled linear and clamped.
             textures.push(MaterialTexture::frame(bloom, GRADING_SAMPLER));
         }
-        Self { vertex, fragment, pass, textures }
+        Self { vertex, fragment, pass, textures, block: vec![0; COMPOSITE_BLOCK] }
     }
 
     pub fn register(&self, cache: &mut ShaderCache) {
@@ -439,10 +451,10 @@ impl MaterialPasses for H4Composite {
         if entry == COMPOSITE { self.textures.clone() } else { Vec::new() }
     }
 
-    /// The whole block: the quad at the far plane (reversed depth's 0).
+    /// The quad at the far plane (reversed depth's 0), plus any level defaults.
     fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
         let _ = draw;
-        (entry == COMPOSITE).then(|| vec![0; COMPOSITE_BLOCK])
+        (entry == COMPOSITE).then(|| self.block.clone())
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {

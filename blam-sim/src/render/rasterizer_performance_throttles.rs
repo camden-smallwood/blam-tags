@@ -1,5 +1,6 @@
 //! A level's performance throttle (Ares `rasterizer/rasterizer_performance_throttles.cpp`): the
-//! particle terms of its current entry, and MCC's video-setting scale of the effect LOD distance.
+//! particle terms and raster flags of its current entry, and MCC's video-setting scale of the
+//! effect LOD distance.
 
 
 /// The particle terms of a level's current performance throttle, as
@@ -75,9 +76,86 @@ pub fn level_throttle_real(reader: &crate::tag_files::tag_loader::TagLoader, sce
     first.read_real(field)
 }
 
+/// Ordinary single-view level rendering, outside screenshot mode. Both
+/// titles initialize `mlaa_mode` to 2 (H2AMP Sapien `0x140BD2681`, H4 tag
+/// test `0x140847601`). The first throttle's `disable anti aliasing` flag
+/// suppresses the composite redirect (`0x140C4AF6B`, `0x1408C0B6B`); the
+/// built-in single-view rows have this flag clear.
+pub fn level_fxaa_enabled(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str) -> bool {
+    level_throttles_tag(reader, scenario).is_none_or(|tag| !first_throttle_has_flag(&tag, "disable anti aliasing"))
+}
+
+/// Ordinary single-view shaft admission, before looking up the fog light.
+/// Halo 4 Sapien `0x140C491A0 → 0x140C0A5D0` and H2AMP tag test
+/// `0x1408BA4D0 → 0x140885670` both check `disable light shafts` on the
+/// selected throttle. The built-in one-view row leaves the flag clear.
+pub fn level_light_shafts_enabled(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str) -> bool {
+    level_throttles_tag(reader, scenario).is_none_or(|tag| !first_throttle_has_flag(&tag, "disable light shafts"))
+}
+
+fn first_throttle_has_flag(tag: &blam_tags::TagFile, flag: &str) -> bool {
+    use crate::tag_files::tag_fields::{elements, has_flag};
+    elements(tag.root(), "Performance Throttles").first()
+        .is_some_and(|&row| has_flag(row, "flags", flag))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_single_view_throttle_can_disable_level_fxaa() {
+        assert_only_first_throttle_controls("disable anti aliasing");
+    }
+
+    #[test]
+    fn only_the_single_view_throttle_can_disable_level_light_shafts() {
+        assert_only_first_throttle_controls("disable light shafts");
+    }
+
+    fn assert_only_first_throttle_controls(flag: &str) {
+        for game in ["halo4_mcc", "halo2amp_mcc"] {
+            let schema = blam_tags::test_kits::definitions_root().join(game).join("performance_throttles.json");
+            let mut tag = blam_tags::TagFile::new(schema).unwrap();
+            assert!(!first_throttle_has_flag(&tag, flag));
+            tag.root_mut().field_mut("Performance Throttles").unwrap().as_block_mut().unwrap().resize(2);
+            let set = |tag: &mut blam_tags::TagFile, row, on| {
+                tag.root_mut().field_path_mut(&format!("Performance Throttles[{row}]/flags")).unwrap()
+                    .flag_mut(flag).unwrap().set(on).unwrap();
+            };
+            set(&mut tag, 1, true);
+            assert!(!first_throttle_has_flag(&tag, flag));
+            set(&mut tag, 0, true);
+            assert!(first_throttle_has_flag(&tag, flag));
+            set(&mut tag, 0, false);
+            assert!(!first_throttle_has_flag(&tag, flag));
+        }
+    }
+
+    #[test]
+    fn the_installed_one_view_throttles_admit_zanzibar_and_fortsw_shafts() {
+        use crate::tag_files::test_kits::{kit_loader, kit_root, kit_source_at};
+        use blam_tags::game::GameId;
+
+        for (game, scenario, lod_scale) in [
+            (GameId::Halo2Amp, r"levels\sway\ca_zanzibar\ca_zanzibar", 1.0),
+            (GameId::Halo4, r"levels\firefight\ff90_fortsw\ff90_fortsw", 0.75),
+        ] {
+            let Some(root) = kit_root(game) else {
+                eprintln!("{game:?} throttle fixture skipped (no kit)");
+                continue;
+            };
+            let source = kit_source_at(&root, game);
+            let reader = kit_loader(&source);
+            let tag = level_throttles_tag(&reader, scenario).expect("scenario throttle tag");
+            assert_eq!(level_throttle_real(&reader, scenario, "effect lod distance scale"), Some(lod_scale));
+            assert!(level_light_shafts_enabled(&reader, scenario));
+            if game == GameId::Halo2Amp {
+                let rows = crate::tag_files::tag_fields::elements(tag.root(), "Performance Throttles");
+                assert!(crate::tag_files::tag_fields::has_flag(rows[2], "flags", "disable light shafts"));
+            }
+        }
+    }
 
     /// With the Reach and Halo 3 kits: a level's throttle is entry 0 of its
     /// scenario's `performance throttles` (`level_particle_throttle`).

@@ -152,6 +152,10 @@ impl TextureGroups {
 }
 
 impl FrameBuffers {
+    /// Cache budget between frames. A single frame can need more targets;
+    /// all its outputs must remain addressable until the next submission.
+    pub(crate) const KEPT_TARGETS: usize = 24;
+
     /// A buffer holding `bytes` for the records, made larger when needed.
     pub fn write_records(&mut self, gpu: &Gpu, bytes: &[u8]) -> &wgpu::Buffer {
         let needed = (bytes.len() as u64).max(256).next_multiple_of(256);
@@ -170,11 +174,40 @@ impl FrameBuffers {
         buffer
     }
 
+    /// Acquire the entire layout before evicting any entry. Otherwise a
+    /// later allocation at a different size can evict the still-live
+    /// exposure surface, and readback gets a new, blank texture.
+    pub(crate) fn frame_targets(&mut self, gpu: &Gpu, layout: &[(wgpu::TextureFormat, [u32; 2], u32)]) -> Vec<Arc<GpuTexture>> {
+        let mut held = Vec::with_capacity(layout.len());
+        for (i, &(format, size, nth)) in layout.iter().enumerate() {
+            // Ordinals make each key unique within the frame. Move the
+            // active targets to the front, in layout order.
+            let at = self.target_index(gpu, format, size, nth);
+            debug_assert!(at >= i);
+            self.targets.swap(i, at);
+            held.push(Arc::clone(&self.targets[i].3));
+        }
+        self.targets.truncate(Self::KEPT_TARGETS.max(layout.len()));
+        held
+    }
+
     /// The `nth` frame target of `format` at `size`, made on first use. Two
     /// targets of one format in one frame are two `nth`, so two textures.
     pub fn target_nth(&mut self, gpu: &Gpu, format: wgpu::TextureFormat, size: [u32; 2], nth: u32) -> Arc<GpuTexture> {
-        if let Some((_, _, _, texture)) = self.targets.iter().find(|(f, s, n, _)| *f == format && *s == size && *n == nth) {
-            return texture.clone();
+        let previous = self.targets.len();
+        let index = self.target_index(gpu, format, size, nth);
+        let texture = Arc::clone(&self.targets[index].3);
+        if index == previous && previous >= Self::KEPT_TARGETS {
+            // Standalone allocations outside a frame keep the same limit.
+            let oldest = self.targets.iter().position(|(_, s, _, _)| *s != size).unwrap_or(0);
+            self.targets.swap_remove(oldest);
+        }
+        texture
+    }
+
+    fn target_index(&mut self, gpu: &Gpu, format: wgpu::TextureFormat, size: [u32; 2], nth: u32) -> usize {
+        if let Some(index) = self.targets.iter().position(|(f, s, n, _)| *f == format && *s == size && *n == nth) {
+            return index;
         }
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("frame target"),
@@ -191,14 +224,8 @@ impl FrameBuffers {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let made = Arc::new(GpuTexture { texture, view, format, size: [size[0], size[1], 1], mips: 1 });
-        // Keep at most 24, dropping another size's first (a window resized
-        // leaves the old size behind; a frame has many targets of its own).
-        if self.targets.len() >= 24 {
-            let at = self.targets.iter().position(|(_, s, _, _)| *s != size).unwrap_or(0);
-            self.targets.remove(at);
-        }
-        self.targets.push((format, size, nth, made.clone()));
-        made
+        self.targets.push((format, size, nth, made));
+        self.targets.len() - 1
     }
 }
 

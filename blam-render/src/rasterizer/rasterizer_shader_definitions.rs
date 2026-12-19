@@ -33,6 +33,7 @@ use crate::rasterizer::PipelineKey;
 use crate::rasterizer::ShaderId;
 use blam_shade::interface::{TextureKind, sampler_binding, texture_binding};
 use crate::cache::cache_budget::Owners;
+use crate::render::render_stages::TargetSet;
 
 /// Loaders shared across one model's materials (moved from the host's
 /// material resolver; made by [`crate::host::resolve_caches`]).
@@ -116,10 +117,10 @@ type LayoutKey = (Vec<TextureKind>, Vec<u32>, u64, u32);
 pub struct ShaderCache {
     stages: HashMap<ShaderId, ShaderStage>,
     layouts: HashMap<LayoutKey, Arc<StandardLayout>>,
-    full_screen: HashMap<(usize, bool), Arc<wgpu::BindGroupLayout>>,
+    full_screen: HashMap<(usize, Option<wgpu::BufferBindingType>), Arc<wgpu::BindGroupLayout>>,
     /// The pipeline each full-screen stage last drew with
     /// ([`Self::drew_full_screen`]).
-    full_screen_drawn: HashMap<FullScreenSlot, Arc<wgpu::RenderPipeline>>,
+    full_screen_drawn: HashMap<FullScreenSlot, (FullScreenBindings, Arc<wgpu::RenderPipeline>)>,
     /// The tabs that registered or drew with each stage, and each
     /// full-screen slot's last pipeline: what a closed tab lets go of.
     stage_owners: HashMap<ShaderId, Owners>,
@@ -131,30 +132,33 @@ pub struct ShaderCache {
     view: Option<u64>,
 }
 
-/// A full-screen stage's place, whatever its fragment shader: its name,
-/// its pipeline key less the fragment, and how many targets it reads. Two
-/// pipelines of one slot draw into the same targets from the same inputs
-/// through the same layout, so either can record the stage. A slot is one
-/// view's ([`ShaderCache::set_view`]): two views (two games in a split) have
-/// stages of one name, and one view's last pipeline drawn into another's
-/// stage is another game's shader in its picture.
+/// A full-screen stage's place in one view. A matching slot locates the
+/// last pipeline; its bindings must also match before it can be reused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FullScreenSlot {
     /// The view it was drawn in (set by the cache, not the caller).
     pub view: Option<u64>,
     pub stage: &'static str,
     pub key: PipelineKey,
-    pub inputs: usize,
-    /// Whether it reads a constants block after its inputs.
-    pub constants: bool,
 }
 
 impl FullScreenSlot {
-    /// `key`'s slot for stage `stage` reading `inputs` targets, and a
-    /// constants block when `constants`.
-    pub fn new(stage: &'static str, key: &PipelineKey, inputs: usize, constants: bool) -> Self {
-        Self { view: None, stage, key: PipelineKey { fragment: None, ..key.clone() }, inputs, constants }
+    pub fn new(stage: &'static str, key: &PipelineKey) -> Self {
+        Self { view: None, stage, key: PipelineKey { fragment: None, ..key.clone() } }
     }
+}
+
+pub(crate) type FullScreenTarget = (&'static str, wgpu::TextureFormat, [u32; 3]);
+
+/// The resources and shader variant a fallback is allowed to consume.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FullScreenBindings {
+    pub targets: TargetSet,
+    pub attachments: Vec<FullScreenTarget>,
+    pub inputs: Vec<FullScreenTarget>,
+    pub hdr_variant: Option<wgpu::TextureFormat>,
+    /// Even equal byte lengths don't prove two shader layouts agree.
+    pub constants: Option<(ShaderId, usize)>,
 }
 
 impl ShaderCache {
@@ -311,51 +315,68 @@ impl ShaderCache {
     }
 
     /// Note that the full-screen stage of `slot` drew with `pipeline`.
-    pub fn drew_full_screen(&mut self, slot: FullScreenSlot, pipeline: Arc<wgpu::RenderPipeline>) {
+    pub(crate) fn drew_full_screen(&mut self, slot: FullScreenSlot, bindings: FullScreenBindings, pipeline: Arc<wgpu::RenderPipeline>) {
         let slot = FullScreenSlot { view: self.view, ..slot };
         self.slot_owners.entry(slot.clone()).or_default().note(self.owner);
-        self.full_screen_drawn.insert(slot, pipeline);
+        self.full_screen_drawn.insert(slot, (bindings, pipeline));
     }
 
     /// The pipeline the full-screen stage of `slot` last drew with: what it
     /// draws with while its own is still being built
     /// (`stages::executor::prepare_full_screen`).
-    pub fn last_full_screen(&self, slot: &FullScreenSlot) -> Option<Arc<wgpu::RenderPipeline>> {
-        self.full_screen_drawn.get(&FullScreenSlot { view: self.view, ..slot.clone() }).cloned()
+    pub(crate) fn last_full_screen(&self, slot: &FullScreenSlot, bindings: &FullScreenBindings) -> Option<Arc<wgpu::RenderPipeline>> {
+        let (previous, pipeline) = self.full_screen_drawn.get(&FullScreenSlot { view: self.view, ..slot.clone() })?;
+        (previous == bindings).then(|| Arc::clone(pipeline))
     }
 
-    /// `Self::full_screen_layout`, and when `constants` a uniform block
-    /// at binding `inputs` (`StageKind::FullScreenWith`).
+    /// Full-screen inputs, and when `constants` a uniform block at
+    /// binding `inputs` (`StageKind::FullScreenWith`).
     pub fn full_screen_layout_with(&mut self, gpu: &Gpu, inputs: usize, constants: bool) -> Arc<wgpu::BindGroupLayout> {
-        self.full_screen
-            .entry((inputs, constants))
-            .or_insert_with(|| {
-                let mut entries: Vec<wgpu::BindGroupLayoutEntry> = (0..inputs as u32)
-                    .map(|binding| wgpu::BindGroupLayoutEntry {
-                        binding,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    })
-                    .collect();
-                if constants {
-                    entries.push(wgpu::BindGroupLayoutEntry {
-                        binding: inputs as u32,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                        count: None,
-                    });
-                }
-                Arc::new(gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("full-screen inputs"),
-                    entries: &entries,
-                }))
+        self.full_screen_layout_for_constants(gpu, inputs, constants.then_some(wgpu::BufferBindingType::Uniform))
+            .expect("the ordinary full-screen layout does not use storage")
+    }
+
+    pub(crate) fn full_screen_layout_for_constants(
+        &mut self,
+        gpu: &Gpu,
+        inputs: usize,
+        constants: Option<wgpu::BufferBindingType>,
+    ) -> Result<Arc<wgpu::BindGroupLayout>, wgpu::Error> {
+        let key = (inputs, constants);
+        if let Some(layout) = self.full_screen.get(&key) {
+            return Ok(Arc::clone(layout));
+        }
+        let mut entries: Vec<wgpu::BindGroupLayoutEntry> = (0..inputs as u32)
+            .map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
             })
-            .clone()
+            .collect();
+        if let Some(ty) = constants {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: inputs as u32,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            });
+        }
+        let make = || gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("full-screen inputs"),
+            entries: &entries,
+        });
+        let layout = Arc::new(if matches!(constants, Some(wgpu::BufferBindingType::Storage { .. })) {
+            crate::rasterizer::with_error_scope(gpu, make)?
+        } else {
+            make()
+        });
+        self.full_screen.insert(key, Arc::clone(&layout));
+        Ok(layout)
     }
 }
 
@@ -476,22 +497,29 @@ mod view_slot_tests {
             cache: None,
         }));
         let key = PipelineKey { vertex: ShaderId(1), fragment: Some(ShaderId(2)), layout: VertexLayoutId(0), targets: TargetSetId(0), state: PassState::default() };
-        let slot = FullScreenSlot::new("final", &key, 1, false);
+        let slot = FullScreenSlot::new("final", &key);
+        let bindings = || FullScreenBindings {
+            targets: TargetSet::default(),
+            attachments: Vec::new(),
+            inputs: Vec::new(),
+            hdr_variant: None,
+            constants: None,
+        };
         let mut cache = ShaderCache::default();
         cache.set_view(Some(10));
-        cache.drew_full_screen(slot.clone(), Arc::clone(&pipeline));
-        assert!(cache.last_full_screen(&slot).is_some(), "control: the view finds its own last pipeline");
+        cache.drew_full_screen(slot.clone(), bindings(), Arc::clone(&pipeline));
+        assert!(cache.last_full_screen(&slot, &bindings()).is_some(), "control: the view finds its own last pipeline");
         cache.set_view(Some(20));
-        assert!(cache.last_full_screen(&slot).is_none(), "another view never draws view 10's pipeline");
+        assert!(cache.last_full_screen(&slot, &bindings()).is_none(), "another view never draws view 10's pipeline");
         cache.set_view(None);
-        assert!(cache.last_full_screen(&slot).is_none(), "nor does a harness");
-        cache.drew_full_screen(slot.clone(), Arc::clone(&pipeline));
-        assert!(cache.last_full_screen(&slot).is_some(), "control: with no view, as before");
+        assert!(cache.last_full_screen(&slot, &bindings()).is_none(), "nor does a harness");
+        cache.drew_full_screen(slot.clone(), bindings(), pipeline);
+        assert!(cache.last_full_screen(&slot, &bindings()).is_some(), "control: with no view, as before");
         cache.retain_views(|view| view != 10);
         cache.set_view(Some(10));
-        assert!(cache.last_full_screen(&slot).is_none(), "a gone view's slots go");
+        assert!(cache.last_full_screen(&slot, &bindings()).is_none(), "a gone view's slots go");
         cache.set_view(None);
-        assert!(cache.last_full_screen(&slot).is_some(), "control: the unviewed slot stays");
+        assert!(cache.last_full_screen(&slot, &bindings()).is_some(), "control: the unviewed slot stays");
     }
 }
 

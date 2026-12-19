@@ -270,34 +270,39 @@ pub struct H2aUnderwater {
     pub quad: u32,
 }
 
+/// H2AMP Sapien 0x140C6F543 calls 0x140C408C0 (`dword_1440F3B1C != 0`).
+/// The jump at 0x140C6F54A to 0x140C6F59D skips both the fog table and
+/// the screen fog apply (0x140C6F585 calls 0x140C2F2D0). 0x140C41F20
+/// sets the flag from the camera-in-water query (0x140465200, `sddt` +100);
+/// `render_water` (0x140C417A0 → 0x140C41560) uses it for explicit shader 58.
+///
 /// What `render_transparents` draws, which it skips with the camera under
 /// water (A 0x1408B5BF0: `if (!sub_14089D0F0())`): the sky's pass 2, the
 /// misc transparents (patchy fog), the effects, the sorted list (its
 /// volume fog apply). The water surfaces are skipped too (`render_water`
 /// A 0x14089DFD0 runs the underwater pass instead).
 fn skipped_underwater(name: &str) -> bool {
-    name == crate::render::views::render_player_view_halo4::REACH_SKY_TRANSPARENTS_STAGE || name == "transparents" || name.starts_with("patchy fog") || name == "volume fog apply" || name.starts_with("halo4 water")
+    matches!(name, "fog table" | "screen fog" | "transparents" | "volume fog apply")
+        || name == crate::render::views::render_player_view_halo4::REACH_SKY_TRANSPARENTS_STAGE
+        || name.starts_with("patchy fog")
+        || name.starts_with("halo4 water")
 }
 
 impl H2aUnderwater {
     /// `frame` for `view`: unchanged above water; under it, the copy and the
-    /// pass where `render_water` draws (stage 14: before the screen fog,
-    /// else where the transparents were), the transparents and the water
-    /// surfaces gone. Whether the camera is under water.
+    /// pass where `render_water` draws (stage 14), with the water surfaces,
+    /// screen atmosphere fog and transparents omitted. Returns whether the
+    /// camera is under water.
     pub fn apply(&self, frame: &mut FrameDesc, view: &View) -> bool {
         let Some(volume) = camera_volume(&self.volumes, view.position) else { return false };
         self.pass.set_constants(underwater_constants(volume));
-        let first = |frame: &FrameDesc| {
-            frame
-                .stages
-                .iter()
-                .position(|s| s.name == "fog table" || s.name == "screen fog" || skipped_underwater(s.name))
-                .or_else(|| frame.stages.iter().position(|s| s.name == "composite"))
-                .unwrap_or(frame.stages.len())
-        };
-        let at = first(frame);
+        let at = frame
+            .stages
+            .iter()
+            .position(|s| skipped_underwater(s.name))
+            .or_else(|| frame.stages.iter().position(|s| s.name == "composite"))
+            .unwrap_or(frame.stages.len());
         frame.stages.retain(|s| !skipped_underwater(s.name));
-        let at = at.min(frame.stages.len());
         let copy = StageDesc { name: UNDERWATER_COPY_STAGE, kind: StageKind::Copy { from: TargetRef::Hdr.index(), to: self.pass.copy().index() }, ..StageDesc::default() };
         let visible = VisibleSet { instances: vec![(self.quad, 1.0)], objects: Vec::new() };
         let draw = StageDesc {
@@ -318,6 +323,7 @@ impl H2aUnderwater {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::views::render_player_view_halo4::REACH_SKY_TRANSPARENTS_STAGE;
 
     struct Nothing;
     impl H4LevelGlobals for Nothing {
@@ -361,13 +367,70 @@ mod tests {
         assert!((m - 0.8 * shader_log2_e).abs() < 1e-5 && [r, g, b] == [0.1, 0.2, 0.3]);
     }
 
-    /// Under water `render_transparents` (A 0x1408B5BF0) is skipped whole,
-    /// the sky's pass 2 with it: its own sort goes with the sorted list.
-    /// The control: what `c_player_view::render` draws before it stays.
+    const LEVEL_STAGES: &[&str] = &[
+        "volume fog depth", "static lighting", "halo4 water scene copy", "halo4 water",
+        "halo4 water depth", "fog table", "screen fog", REACH_SKY_TRANSPARENTS_STAGE,
+        "patchy fog sheets", "patchy fog", "volume fog apply", "transparents", "composite",
+    ];
+
+    fn level_frame() -> (H2aUnderwater, FrameDesc) {
+        // Exercise apply's real volume query and frame edits without shader
+        // translation or GPU resources.
+        let interface = Arc::new(WgpuInterface::default());
+        let pass = H2aUnderwaterPass {
+            stages: Vec::new(),
+            pass: PassRef {
+                vertex: ShaderId(0),
+                fragment: None,
+                layout: placeholder_layout().id(),
+                interface: Some(interface.clone()),
+                state: PassState::default(),
+            },
+            interface,
+            exposure: Arc::new(H4Exposure::new(0.0, 1.0)),
+            constants: Mutex::new([0.0; 4]),
+            copy: AtomicU32::new(0),
+        };
+        let water = H2aWaterVolume { planes: vec![[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, -1.0, 2.0]], fog_colour: [0.1, 0.2, 0.3], murkiness: 0.8 };
+        let frame = FrameDesc {
+            targets: vec![underwater_copy_target()],
+            stages: LEVEL_STAGES.iter().map(|&name| StageDesc { name, kind: StageKind::Draw, ..StageDesc::default() }).collect(),
+            ..FrameDesc::default()
+        };
+        (H2aUnderwater { volumes: Arc::from([water]), pass: Arc::new(pass), quad: 7 }, frame)
+    }
+
     #[test]
-    fn under_water_the_skys_sort_goes_with_the_transparents() {
-        use crate::render::views::render_player_view_halo4::REACH_SKY_TRANSPARENTS_STAGE;
-        assert!(skipped_underwater(REACH_SKY_TRANSPARENTS_STAGE) && skipped_underwater("transparents"));
-        assert!(!skipped_underwater("fog table") && !skipped_underwater("screen fog") && !skipped_underwater("static lighting"));
+    fn above_water_keeps_the_fog_table_and_screen_fog() {
+        let (underwater, mut frame) = level_frame();
+        let mut camera = view([640, 480]);
+        camera.position[2] = 1.0;
+        assert!(!underwater.apply(&mut frame, &camera));
+        assert_eq!(frame.stages.iter().map(|s| s.name).collect::<Vec<_>>().as_slice(), LEVEL_STAGES);
+        assert_eq!(*underwater.pass.constants.lock().unwrap(), [0.0; 4]);
+    }
+
+    /// The Sapien branch at 0x140C6F54A skips both atmosphere fog stages.
+    /// The sky's pass 2 still goes with the sorted transparents.
+    #[test]
+    fn under_water_replaces_water_and_omits_atmosphere_fog_and_transparents() {
+        let (underwater, mut frame) = level_frame();
+        let mut camera = view([640, 480]);
+        camera.position[2] = -1.0;
+        assert!(underwater.apply(&mut frame, &camera));
+        assert_eq!(
+            frame.stages.iter().map(|s| s.name).collect::<Vec<_>>(),
+            ["volume fog depth", "static lighting", UNDERWATER_COPY_STAGE, UNDERWATER_STAGE, "composite"],
+        );
+        let copy = &frame.stages[2];
+        let target = frame.target_named("h2a_underwater_copy").unwrap();
+        assert!(matches!(&copy.kind, StageKind::Copy { from, to } if *from == TargetRef::Hdr.index() && *to == target.index()));
+        let draw = &frame.stages[3];
+        assert!(matches!(draw.kind, StageKind::Draw));
+        assert_eq!(draw.entry, UNDERWATER);
+        assert_eq!(draw.targets.color, [TargetRef::Hdr]);
+        let stage_view = draw.view.as_ref().unwrap();
+        assert_eq!(stage_view.view.position, camera.position);
+        assert_eq!(stage_view.visible.as_ref().unwrap().instances, [(underwater.quad, 1.0)]);
     }
 }

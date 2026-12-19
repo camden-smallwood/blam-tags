@@ -453,6 +453,15 @@ impl H4CameraFx {
         self.sources(cluster).iter().flatten().map(|t| t.tag.path.clone()).collect()
     }
 
+    /// Resolve each postprocess parameter independently at load, for the
+    /// unassigned camera and every cluster palette entry.
+    pub fn post_choices(&self, reader: &crate::tag_files::tag_loader::TagLoader) -> Vec<H4PostChoice> {
+        std::iter::once(None).chain((0..self.in_use.palette.len()).map(Some)).map(|entry| {
+            let paths: Vec<_> = self.sources_of(entry).iter().flatten().map(|tag| tag.tag.path.clone()).collect();
+            halo4_post_choice(reader, &paths)
+        }).collect()
+    }
+
     /// The exposure parameter `choose_valid_parameter` picks for palette
     /// entry `entry` (the first source not `use default`, else the last):
     /// its `maximum change` and `maximum change is relative`
@@ -501,8 +510,8 @@ impl H4CameraFx {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct H4PostChoice {
     /// `filmic_tone_curve`'s seven fields when its `enabled` bit is set;
-    /// `None` draws the identity curve [inferred: a disabled curve applies
-    /// no tone mapping].
+    /// `None` draws the identity curve (`SetFilmicToneCurveParameters`,
+    /// Halo 4 tag test `0x1408BDE30`).
     pub filmic: Option<[f32; 7]>,
     /// `color_grading`'s texture.
     pub grading: Option<String>,
@@ -551,9 +560,134 @@ pub fn post_choice_of(roots: &[blam_tags::TagStruct<'_>]) -> H4PostChoice {
     H4PostChoice { filmic, grading }
 }
 
+/// The two bitmap references in `c_camera_fx_values::update` (Halo 4
+/// `0x140875C40`, H2AMP `0x140873BB5`, H2AMP Sapien `0x140C02343`).
+/// Indices identify distinct referenced bitmaps, including references
+/// that may later fail to bind. `None` is the engine's unset reference.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct H4GradingTransition {
+    current: Option<usize>,
+    pending: Option<usize>,
+    current_weight: f32,
+    previous_eye: Option<[f32; 3]>,
+}
+
+impl H4GradingTransition {
+    /// One camera update. The renderer decrements the weight once per
+    /// update, even when a redraw has no simulation time delta. A cut
+    /// substitutes zero for the fade time, retaining the promotion order.
+    pub fn update(&mut self, desired: Option<usize>, eye: [f32; 3]) {
+        // `render_color_grading_fade_time`: H2AMP Sapien 0x142760954,
+        // Halo 4 0x142476234. H2AMP 0x1408B70DE and H4 0x1408B9990 set
+        // the cut above 5 wu.
+        let cut = self.previous_eye.replace(eye).is_some_and(|old| {
+            let [dx, dy, dz] = [0, 1, 2].map(|i| eye[i] - old[i]);
+            dx * dx + dy * dy + dz * dz > 25.0
+        });
+        let seconds: f32 = if cut { 0.0 } else { 10.0 };
+        let step = 1.0 / (seconds * 30.0).max(1.0e-4);
+        if self.current.is_none() {
+            self.current = desired;
+            self.current_weight = 1.0;
+        }
+        if desired != self.current {
+            self.current_weight = (self.current_weight - step).max(0.0);
+            if self.current_weight == 0.0 {
+                // A third lookup requested before A→B has finished waits
+                // for B to become current; it never replaces B mid-fade.
+                self.current = self.pending;
+                self.pending = desired;
+                self.current_weight = 1.0;
+            } else if self.pending.is_none() {
+                self.pending = desired;
+            }
+        }
+        if desired == self.current {
+            self.current_weight = (self.current_weight + step).min(1.0);
+            if self.current_weight == 1.0 {
+                self.pending = None;
+            }
+        }
+        if self.current == self.pending {
+            self.pending = None;
+            self.current_weight = 1.0;
+        }
+    }
+
+    /// `SetColorGradingParameters` (H4 `0x1408BDB30`, H2AMP `0x1408BAC90`).
+    /// The screen competes before binding. Do not normalize the weights
+    /// after a failed bind, or discard a valid zero-weight second slot.
+    pub fn slots(&self, screen: Option<(usize, f32)>) -> [(Option<usize>, f32); 2] {
+        let mut slots = [(self.current, self.current_weight), (self.pending, 1.0 - self.current_weight)];
+        if slots[1].1 > slots[0].1 {
+            slots.swap(0, 1);
+        }
+        if let Some((lookup, strength)) = screen
+            && strength > slots[1].1
+        {
+            let replace = usize::from(slots[0].1 != slots[1].1);
+            slots[replace] = (Some(lookup), strength);
+            slots[1 - replace].1 = 1.0 - strength;
+        }
+        slots
+    }
+}
+
 #[cfg(test)]
 mod camera_fx_chain_tests {
     use super::*;
+
+    #[test]
+    fn a_third_grading_lookup_waits_for_promotion_and_a_return_reverses_the_fade() {
+        let mut transition = H4GradingTransition::default();
+        let mut update = |id| {
+            transition.update(Some(id), [0.0; 3]);
+            transition.slots(None)
+        };
+        assert_eq!(update(0), [(Some(0), 1.0), (None, 0.0)]);
+        let first = update(1);
+        assert_eq!(first[0], (Some(0), 1.0 - 1.0 / 300.0));
+        assert_eq!(first[1], (Some(1), 1.0 - first[0].1));
+        assert_eq!(update(0), [(Some(0), 1.0), (None, 0.0)]);
+        update(1);
+        let mut weight = first[0].1;
+        let mut updates = 1;
+        while weight > 1.0 / 300.0 {
+            weight -= 1.0 / 300.0;
+            let slots = update(2);
+            let mut expected = [(Some(0), weight), (Some(1), 1.0 - weight)];
+            if weight < 0.5 {
+                expected.swap(0, 1);
+            }
+            assert_eq!(slots, expected);
+            updates += 1;
+        }
+        // Repeated f32 subtraction leaves a positive remainder at update 300.
+        assert_eq!(updates, 300);
+        assert_eq!(update(2), [(Some(1), 1.0), (Some(2), 0.0)]);
+        assert_eq!(update(2)[0], (Some(1), first[0].1));
+    }
+
+    #[test]
+    fn grading_cuts_bootstrap_and_screen_effects_compete_before_binding() {
+        let mut t = H4GradingTransition::default();
+        t.update(Some(0), [0.0; 3]);
+        t.update(Some(1), [5.0, 0.0, 0.0]);
+        assert_eq!(t.slots(None)[0].0, Some(0));
+        t.update(Some(0), [5.0, 0.0, 0.0]);
+        t.update(Some(1), [10.01, 0.0, 0.0]);
+        assert_eq!(t.slots(None), [(None, 1.0), (Some(1), 0.0)]);
+        t.update(Some(1), [10.01, 0.0, 0.0]);
+        assert_eq!(t.slots(None), [(Some(1), 1.0), (None, 0.0)]);
+        t.current_weight = 0.25;
+        t.pending = Some(2);
+        assert_eq!(t.slots(Some((3, 0.25))), [(Some(2), 0.75), (Some(1), 0.25)]);
+        assert_eq!(t.slots(Some((3, 0.875))), [(Some(2), 0.125), (Some(3), 0.875)]);
+        t.current_weight = 0.5;
+        assert_eq!(t.slots(Some((3, 0.75))), [(Some(3), 0.75), (Some(2), 0.25)]);
+        t.update(None, [10.01, 0.0, 0.0]);
+        assert_eq!(t.slots(None)[0].0, Some(2));
+    }
 
     /// A cluster whose palette entry forces the exposure holds it; a cluster
     /// naming none, or no cluster, holds the engine default's (the control);

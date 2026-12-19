@@ -77,6 +77,10 @@ pub enum PartKind {
     #[default]
     Opaque,
     Transparent,
+    /// Halo 4-family `render as decal` transparency queue.
+    TransparentAsDecal,
+    /// Halo 4-family `render with material` transparency queue.
+    ShadowedTransparent,
 }
 
 /// A part's sorting point, for transparents: the position of the

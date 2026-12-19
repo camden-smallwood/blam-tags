@@ -1627,6 +1627,64 @@ fn read_back_is_deterministic_over_twelve_repeats() {
 }
 
 
+/// The floating-shadow entry in `vmf.fxh` fetches analytic light and
+/// occlusion as `.xy`. Sample through the cache, including a control where
+/// the bitmap viewer's luminance/alpha decode would give the wrong green.
+#[test]
+fn ascension_analytic_map_reaches_the_shader_in_red_and_green() {
+    use crate::cache::texture_cache::{OwnedTexture, TextureCache, TextureSource};
+    use crate::render::views::render_player_view::BitmapSource;
+    use crate::render::views::render_player_view_halo4::{BILINEAR_CLAMP, H4Bitmap};
+    use blam_shade::interface::TextureKind as Binding;
+    use blam_tags::game::GameId;
+
+    let Some(source) = blam_sim::tag_files::test_kits::kit_source(GameId::Halo2Amp) else { return };
+    let path = r"levels\sway\ca_ascension\ca_ascension_ca_ascension_bsp01_dualvmf_hybrid_pixel_analytic_dxt5a";
+    let bitmap = BitmapSource { source, path: path.to_owned(), image: 0, kind: Binding::D2 };
+    let OwnedTexture::Bitmap { format, width, bytes, .. } = bitmap.load().expect("Ascension analytic map") else { panic!("expected a bitmap") };
+    assert_eq!(format, BitmapFormat::DxnMonoAlpha);
+    // At texel (1104,5) both BC4 blocks select endpoint 0. They carry
+    // different values: the second component must survive independently.
+    let (x, y) = (1104, 5);
+    let offset = ((y / 4 * (width / 4) + x / 4) * 16) as usize;
+    let block = &bytes[offset..offset + 16];
+    assert_eq!((block[0], block[8]), (127, 255));
+    let viewer = blam_tags::bitmap::decode::decode_to_rgba8(format, 4, 4, block, P8Palette::Halo2).unwrap();
+    assert_eq!(&viewer[16..20], &[127, 127, 127, 255], "bitmap viewer control");
+
+    let Some(gpu) = gpu_for("ascension_analytic_map_reaches_the_shader_in_red_and_green") else { return };
+    let binding = H4Bitmap(bitmap).texture(BILINEAR_CLAMP);
+    let (image, _) = TextureCache::default().get_or_upload_as(gpu, &binding, Binding::D2).expect("lightmap upload");
+    let view = image.texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+    let cache = PipelineCache::new(gpu, 2);
+    let pixels = fetch_all(gpu, &cache, &view, false, [width, y + 1], 1, 1);
+    let at = ((y * width + x) * 4) as usize;
+    let rgba = &pixels[0].2[at..at + 4];
+    eprintln!("Ascension analytic ({x},{y}): {:?} {rgba:?}", image.format);
+    assert_eq!(rgba.iter().map(|v| (v * 255.0).round() as u8).collect::<Vec<_>>(), [127, 255, 0, 255]);
+}
+
+/// A non-block-sized base forces the uncompressed upload path even on a
+/// device that supports BC5. Its view must expose the same RG, zero, one.
+#[test]
+fn halo4_analytic_map_keeps_two_components_without_bc5() {
+    use crate::render::views::render_player_view_halo4::halo4_upload_format;
+
+    let Some(gpu) = gpu_for("halo4_analytic_map_keeps_two_components_without_bc5") else { return };
+    let cache = PipelineCache::new(gpu, 2);
+    let mut bytes = [0; 16];
+    bytes[0] = 42;
+    bytes[8] = 198;
+    let format = halo4_upload_format(BitmapFormat::DxnMonoAlpha);
+    let up = TextureUpload { format, kind: TextureKind::D2, width: 3, height: 3, mips: 1, srgb: false, order: SubresourceOrder::ChainMajor, bytes: &bytes };
+    let texture = upload_texture(gpu, &up).expect("decoded upload");
+    let view = texture.texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+    let pixels = fetch_all(gpu, &cache, &view, false, [3, 3], 1, 1);
+    for rgba in pixels[0].2.as_chunks::<4>().0 {
+        assert_eq!(rgba.map(|v| (v * 255.0).round() as u8), [42, 198, 0, 255]);
+    }
+}
+
 /// H4-WARTHOG: where BC5 cannot be made (a base not a multiple of 4), the
 /// signed `dxn` decodes to SNORM texels that read the values BC5 SNORM
 /// would: -1..1, not the decoder's +128 bias read as UNORM. The control: the

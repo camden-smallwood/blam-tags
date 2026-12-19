@@ -101,9 +101,9 @@ impl FramePassCx<'_> {
             TargetRef::Ldr => Some(self.targets.ldr.texture.clone()),
             TargetRef::Depth => Some(self.targets.depth.texture.clone()),
             TargetRef::Frame(index) => {
-                let desc = self.desc.targets.get(index as usize)?;
-                let nth = *self.desc.target_ordinals(self.targets.size).get(index as usize)?;
-                let texture = self.caches.meshes.frame.target_nth(self.gpu, desc.format, desc.size_at(self.targets.size), nth);
+                let layout = self.desc.targets_for_output(self.gpu, self.targets);
+                let &(format, size, nth) = layout.get(index as usize)?;
+                let texture = self.caches.meshes.frame.target_nth(self.gpu, format, size, nth);
                 Some(texture.texture.clone())
             }
         }
@@ -358,6 +358,7 @@ pub fn add_stats(total: &mut FrameStats, stats: FrameStats) {
     total.instances += stats.instances;
     total.triangles += stats.triangles;
     total.draws_waiting += stats.draws_waiting;
+    total.picture_held |= stats.picture_held;
     total.waiting_pipelines += stats.waiting_pipelines;
     total.waiting_screens += stats.waiting_screens;
     total.waiting_textures += stats.waiting_textures;

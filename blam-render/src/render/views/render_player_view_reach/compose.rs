@@ -991,12 +991,22 @@ pub fn dress_reach(level: &Level, out: &mut LevelScene, source: &LevelSource, as
                 instance.mesh = push(MeshDesc { layout: crate::render::render_structure_reach::reach_level_layout(), vertices, indices, parts, streams: Vec::new(), bounds });
                 instance.lighting = match (lighting, record) {
                     (ReachPartLighting::Probe, Some(ReachInstanceLighting::Probe { terms, .. })) => {
-                        let sun = assembly.analytical_light(analytical).map(|a| (a.vector, a.colour));
+                        // Sapien 0x140B67CA0 binds the probe's own analytical
+                        // light, then submits its stored lobes (0x140B7D4D0).
+                        // The object rule replaces the baked shadow mask and
+                        // blends the analytical vector toward those lobes.
+                        let light = assembly.analytical_light(analytical);
+                        let base = ReachObjectLighting { dual_vmf: *terms, ..lights[sky_index as usize] };
                         lights.push(ReachObjectLighting {
                             gel_sky: blam_sim::render::lighting_interface_reach::gel_sky(analytical, assembly.skies.len()),
-                            ..reach_pass_light(terms, sun)
+                            ..level_analytical_light(&base, light.map(|a| (a.vector, a.colour)), weather_sun_scale)
                         });
-                        InstanceLighting::Probe(lights.len() as u32 - 1)
+                        let at = lights.len() as u32 - 1;
+                        if light.is_some_and(|a| !a.directional) {
+                            instance_lights.insert(i as u32, at);
+                            omni_lights.insert(at);
+                        }
+                        InstanceLighting::Probe(at)
                     }
                     (ReachPartLighting::PerVertex { .. }, _) => InstanceLighting::PerVertex { bsp: bsp_index, offset: 0 },
                     (ReachPartLighting::PerPixel, _) => InstanceLighting::PerPixel { bsp: bsp_index },

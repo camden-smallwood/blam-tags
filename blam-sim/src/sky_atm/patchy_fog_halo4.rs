@@ -30,11 +30,16 @@
 //!   is above 0, then `/= max(Σ w, 1e−4)` over those
 //!   (`VolumeFogParameters::normalize` X `0x829642B8`,
 //!   `LightShaftParameters::normalize` X `0x829640A0`);
-//! - the fog light (+240, `sub_140886F70`) for the shafts: weighted by `w`
-//!   where its intensity is above 0; direction `Σ w·L·u` (`L = 1 −
-//!   0.9·cos(π·radius/180)`), `u` from pitch and yaw, or `−sun` with `Use
-//!   Floating Shadow for Fog Light` (then the colour `Σ w·I·sun` and +264
-//!   `Σ w·I`).
+//! - the fog light (+240) uses `w` where its intensity is above 0. It adds
+//!   `w·L·u` to direction (`L = 1 − 0.9·cos(π·radius/180)`), where `u`
+//!   comes from pitch and yaw, or is `−sun` with `Use Floating Shadow for
+//!   Fog Light` and a baked sun in the camera BSP. RGB adds `w·I·tint` for
+//!   the authored branch or `w·I·sun_rgb` for the baked branch. Direction
+//!   and RGB divide by the fog-light weight; +264 adds `w·I` only for
+//!   the baked branch and divides by the total atmosphere weight. Both
+//!   divisors have a floor of 1e−4 (Halo 4 Sapien `0x140C97880 →
+//!   0x140C08FE0`, `0x140C98570 → 0x140C094C0`; H2AMP tag test
+//!   `0x14090C3E0 → 0x140884A30`, `0x14090D0D0 → 0x140884F10`).
 //!
 //! # The patchy fog's constants (`c_patchy_fog::evaluate_shader_constants`
 //! X `0x82B335C8`; M `0x14090C310` does not decompile)
@@ -282,10 +287,12 @@ pub struct Halo4FogExtrasBlend {
     /// `Σ w` of the settings whose fog light has intensity (+80); the shafts
     /// take the sun when it is 0.
     pub fog_light_weight: f32,
-    /// The blended fog light direction (+240) and colour (+252), and +264
-    /// (`Σ w·I`, floating-shadow fog lights only).
+    /// Direction (+240), divided by the participating fog-light weight.
     pub fog_light_direction: [f32; 3],
+    /// Colour (+252), divided by the same participating weight.
     pub fog_light_colour: [f32; 3],
+    /// Floating-shadow intensity (+264), `Σ w·I` over baked contributors,
+    /// divided by the total atmosphere weight.
     pub fog_light_sun_weight: f32,
 }
 
@@ -373,6 +380,10 @@ pub fn halo4_fog_extras_blend(settings: &[(&Halo4FogExtras, f32)], sun: Option<(
     s.maximum_screen_distance *= inv_shaft;
     s.sample_density *= inv_shaft;
     s.minimum_caster_distance *= inv_shaft;
+    let inv_fog_light = 1.0 / out.fog_light_weight.max(1e-4);
+    out.fog_light_direction = out.fog_light_direction.map(|c| c * inv_fog_light);
+    out.fog_light_colour = out.fog_light_colour.map(|c| c * inv_fog_light);
+    out.fog_light_sun_weight *= inv_total;
     out
 }
 
@@ -390,9 +401,15 @@ impl Halo4PatchyFogLevel {
     /// atmosphere index at `camera`, the camera BSP's `sun`.
     pub fn sample(&self, atmosphere: &Halo4Atmosphere, cluster: Option<u16>, camera: RealPoint3d, sun: Option<([f32; 3], [f32; 3])>) -> Halo4FogExtrasBlend {
         let weights = halo4_atmosphere_weights(atmosphere.globals.is_some(), atmosphere.palette.len(), &atmosphere.dumplings, cluster, camera);
+        // Native AccumFog's wrapper adds to +100 before checking the tag.
+        // A palette row without a fog tag contributes only to the total.
+        let empty = Halo4FogExtras::default();
         let settings: Vec<(&Halo4FogExtras, f32)> = weights
             .iter()
-            .filter_map(|(i, w)| atmosphere.palette.get(usize::from(*i)).and_then(|(_, s)| *s).and_then(|s| self.extras.get(s)).map(|e| (e, *w)))
+            .map(|(i, w)| {
+                let setting = atmosphere.palette.get(usize::from(*i)).and_then(|(_, s)| *s).and_then(|s| self.extras.get(s));
+                (setting.unwrap_or(&empty), *w)
+            })
             .collect();
         halo4_fog_extras_blend(&settings, sun)
     }
@@ -816,6 +833,143 @@ mod tests {
         assert!((blend.patchy.tint[0] - 0.75).abs() < 1e-5 && (blend.patchy.tint[1] - 0.25).abs() < 1e-5);
         assert_eq!(blend.shaft.tint, [1.0; 3]);
         assert_eq!(blend.fog_light_weight, 0.0);
+    }
+
+    #[test]
+    fn shaft_fog_light_normalizes_each_weight_once() {
+        use crate::sky_atm::light_shafts_halo4::{halo4_light_shaft_constants, halo4_light_shaft_source};
+
+        let mut authored = Halo4FogExtras {
+            fog_light_angles: [0.0, 90.0, 90.0],
+            fog_light_tint: [0.0, 0.5, 0.0],
+            fog_light_intensity: 2.0,
+            shaft: Halo4LightShaft { tint: [0.5, 0.25, 0.125], intensity: 2.0, decay: 0.2, ..Halo4LightShaft::default() },
+            ..Halo4FogExtras::default()
+        };
+        let mut baked = Halo4FogExtras {
+            fog_light_angles: [0.0; 3],
+            fog_light_tint: [1.0, 0.0, 0.0],
+            fog_light_intensity: 4.0,
+            fog_light_from_floating_shadow: true,
+            ..authored
+        };
+        halo4_fog_extras_postprocess(&mut authored, false, true);
+        halo4_fog_extras_postprocess(&mut baked, false, true);
+        let sun = ([-1.0, 0.0, 0.0], [2.0, 1.0, 0.5]);
+        let empty = Halo4FogExtras::default();
+        let blend = halo4_fog_extras_blend(&[(&authored, 0.25), (&baked, 0.125), (&empty, 1.125)], Some(sun));
+        let assert_close = |actual: [f32; 3], expected: [f32; 3]| {
+            assert!(actual.iter().zip(expected).all(|(a, b)| (*a - b).abs() < 1e-6), "{actual:?} vs {expected:?}");
+        };
+        // The weighted direction sum is (0.0125, 0.25, 0); intensity
+        // does not enter it. The weighted RGB sum is (1, 0.75, 0.25).
+        assert_eq!(blend.fog_light_weight, 0.375);
+        assert_close(blend.fog_light_direction, [1.0 / 30.0, 2.0 / 3.0, 0.0]);
+        assert_close(blend.fog_light_colour, [8.0 / 3.0, 2.0, 2.0 / 3.0]);
+        assert_eq!(blend.fog_light_sun_weight, 0.5 / 1.5);
+        let source = halo4_light_shaft_source(&blend, &[sun]).expect("mixed fog light");
+        let norm = 401.0_f32.sqrt();
+        assert_close(source.direction, [1.0 / norm, 20.0 / norm, 0.0]);
+        assert_close(source.colour, [8.0, 3.0, 0.5]);
+        let constants = halo4_light_shaft_constants(&source, &blend.shaft, [0.0, 1.0, 0.0], Some([0.25, 0.5])).unwrap();
+        assert_close(constants.screen_sun_col[..3].try_into().unwrap(), [8.0, 3.0, 0.5].map(|c| c * (20.0 / norm)));
+        assert_eq!(constants.screen_maximum_range, [25.0, 25.0, 0.0, 0.0]);
+
+        let without_baked_sun = halo4_fog_extras_blend(&[(&baked, 1.0)], None);
+        assert_close(without_baked_sun.fog_light_direction, [0.1, 0.0, 0.0]);
+        assert_close(without_baked_sun.fog_light_colour, [4.0, 0.0, 0.0]);
+        assert_eq!(without_baked_sun.fog_light_sun_weight, 0.0);
+        assert_eq!(halo4_light_shaft_source(&without_baked_sun, &[sun]).unwrap().colour, [1.0, 0.5, 0.25]);
+    }
+
+    #[test]
+    fn shaft_fog_light_magnitude_controls_admission_after_blending() {
+        use crate::sky_atm::light_shafts_halo4::halo4_light_shaft_source;
+
+        let fog = Halo4FogExtras {
+            fog_light_intensity: 1.0,
+            shaft: Halo4LightShaft { tint: [1.0; 3], intensity: 1.0, decay: 0.8, ..Halo4LightShaft::default() },
+            ..Halo4FogExtras::default()
+        };
+        let no_light = Halo4FogExtras { fog_light_intensity: 0.0, ..fog };
+        let sample = |weight| halo4_fog_extras_blend(&[(&fog, weight), (&no_light, 1.0 - weight)], None);
+        let partial = sample(0.0005);
+        assert!((partial.fog_light_direction[0] - 0.1).abs() < 1e-6);
+        let direction = halo4_light_shaft_source(&partial, &[]).unwrap().direction;
+        assert!((direction[0] - 1.0).abs() < 1e-6 && direction[1..] == [0.0; 2]);
+        let tiny = sample(0.000001);
+        assert!((tiny.fog_light_direction[0] - 0.001).abs() < 1e-6);
+        assert!(halo4_light_shaft_source(&tiny, &[]).is_none(), "below the squared-length gate even after dividing by the floor");
+        let opposite = Halo4FogExtras { fog_light_angles: [0.0, 180.0, 0.0], ..fog };
+        let cancelled = halo4_fog_extras_blend(&[(&fog, 0.5), (&opposite, 0.5)], None);
+        assert!(halo4_light_shaft_source(&cancelled, &[]).is_none());
+
+        for empty in [sample(0.0), halo4_fog_extras_blend(&[], None)] {
+            assert_eq!(empty.fog_light_weight, 0.0);
+            assert_eq!(empty.fog_light_direction, [0.0; 3]);
+            assert_eq!(empty.fog_light_colour, [0.0; 3]);
+            assert_eq!(empty.fog_light_sun_weight, 0.0);
+            assert!(halo4_light_shaft_source(&empty, &[]).is_none());
+        }
+    }
+
+    #[test]
+    fn an_empty_atmosphere_row_counts_in_the_floating_shadow_denominator() {
+        use crate::sky_atm::atmosphere_fog_reach::AtmosphereDumpling;
+
+        let square = |r: f32| [(-r, -r), (r, -r), (r, r), (-r, r)].map(|(x, y)| RealPoint3d { x, y, z: 0.0 }).to_vec();
+        let atmosphere = Halo4Atmosphere {
+            globals: Some(TagReference::default()),
+            palette: vec![(None, None), (None, Some(0))],
+            dumplings: vec![AtmosphereDumpling {
+                inner: square(2.0), outer: square(4.0), atmosphere: Some(1), trivial_cull_radius_squared: 16.0,
+                ..AtmosphereDumpling::default()
+            }],
+            ..Halo4Atmosphere::default()
+        };
+        let level = Halo4PatchyFogLevel {
+            extras: vec![Halo4FogExtras { fog_light_intensity: 1.0, fog_light_from_floating_shadow: true, ..Halo4FogExtras::default() }],
+            ..Halo4PatchyFogLevel::default()
+        };
+        let sun = ([-1.0, 0.0, 0.0], [2.0, 1.0, 0.5]);
+        let blend = level.sample(&atmosphere, None, RealPoint3d { x: 3.0, y: 0.0, z: 0.0 }, Some(sun));
+        assert_eq!(blend.fog_light_weight, 0.5);
+        assert_eq!(blend.fog_light_colour, sun.1);
+        assert_eq!(blend.fog_light_sun_weight, 0.5);
+    }
+
+    #[test]
+    fn redoubt_and_forge_ravine_fog_lights_keep_their_authored_and_baked_weights() {
+        use crate::tag_files::test_kits::{kit_loader, kit_root, kit_source_at};
+        use blam_tags::game::GameId;
+
+        let game = GameId::Halo4;
+        let Some(root) = kit_root(game) else {
+            eprintln!("Redoubt/Forge Ravine fog fixture skipped (no Halo 4 kit)");
+            return;
+        };
+        let source = kit_source_at(&root, game);
+        let reader = kit_loader(&source);
+        let load = |path| {
+            let tag = reader.load(path, "atmosphere_fog", *b"fogg").expect("installed fog tag");
+            halo4_fog_extras_read(tag.root())
+        };
+        let redoubt = load(r"levels\multi\ca_redoubt\post_fx\ca_redoubt_fog");
+        let forge_ravine = load(r"levels\multi\ca_forge_ravine\post_fx\ca_forge_ravine_fog");
+        assert!(!redoubt.fog_light_from_floating_shadow);
+        assert!(forge_ravine.fog_light_from_floating_shadow);
+        assert_eq!((redoubt.fog_light_intensity, forge_ravine.fog_light_intensity), (2.0, 0.1));
+        assert_eq!(redoubt.fog_light_tint, [2.0; 3]);
+        // Take two real authored settings, with controlled weights and a
+        // known camera-BSP sun. These levels don't share an atmosphere.
+        let empty = Halo4FogExtras::default();
+        let sun = ([-1.0, 0.0, 0.0], [2.0, 3.0, 4.0]);
+        let blend = halo4_fog_extras_blend(&[(&redoubt, 0.25), (&forge_ravine, 0.25), (&empty, 0.5)], Some(sun));
+        assert_eq!(blend.fog_light_weight, 0.5);
+        assert_eq!(blend.fog_light_sun_weight, 0.025);
+        for (value, expected) in blend.fog_light_colour.into_iter().zip([1.1, 1.15, 1.2]) {
+            assert!((value - expected).abs() < 1e-6, "{value} vs {expected}");
+        }
     }
 
     /// A first view puts the first sheet past the near plane within one

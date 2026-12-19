@@ -35,8 +35,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use blam_sim::objects::object_placement::CreatedObject;
+use blam_sim::objects::object_placement::{CreatedObject, ObjectType};
+use blam_sim::objects::lights::LightSource;
 use blam_sim::physics::collisions::LeafLocator as _;
+use blam_sim::render::render_lens_flares::FlareOwner;
 use blam_sim::scenario::scenario::Placement;
 pub use blam_sim::scenario::scenario_edit_sync::{PatchKind, PlacedChange};
 use blam_sim::scenario::scenario_zone_state::Level;
@@ -63,8 +65,11 @@ use blam_tags::math::matrix_math::transform_point;
 use crate::render::render_visibility::instance_sphere;
 use crate::render::render_picking::Picked;
 use crate::render::render_instance::{DrawableTags, PickId};
+use crate::render::render_objects_halo4::H4ReflectionEdits;
 use crate::render::render_scene::Scene;
+use crate::render::views::render_player_view::{HALO3_EFFECT_OBJECTS, Halo3Frame, LevelRig};
 use blam_tags::game::GameId;
+use blam_tags_definitions::runtime::TagReference;
 
 /// A placement's stored pose: what a gizmo drag changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -526,6 +531,8 @@ pub struct PatchInput<'a> {
 /// A patched scene and what it changed.
 pub struct PatchedScene {
     pub scene: Scene,
+    /// Previous reference-point choices for the next H4/H2AMP edit.
+    pub reflections: H4ReflectionEdits,
     /// The loaded placements with the document's values where they changed.
     pub placements: Vec<Placement>,
     /// The placement index over the patched scene.
@@ -551,7 +558,44 @@ pub fn patch_level(
     edited_created: &[CreatedObject],
     builder: Option<&mut (dyn ObjectBuilder + '_)>,
 ) -> Result<PatchedScene, String> {
+    patch_level_with_reflections(loaded, index, by_placement, changes, edited_created, builder, None)
+}
+
+/// Like [`patch_level`], retaining object cubemap sampling history across
+/// consecutive edits. The base meshes and transforms are still the load's.
+pub fn patch_level_with_reflections(
+    loaded: &LoadedLevel,
+    index: &PlacementIndex,
+    by_placement: &[Option<u32>],
+    changes: &[PlacedChange],
+    edited_created: &[CreatedObject],
+    builder: Option<&mut (dyn ObjectBuilder + '_)>,
+    previous: Option<&H4ReflectionEdits>,
+) -> Result<PatchedScene, String> {
     let level = &loaded.level;
+    let odst = level.scenario.game == GameId::Halo3Odst;
+    if odst && changes.iter().any(|change| change.kind == PatchKind::Rebuild) {
+        use crate::effects::effect_scenery::EffectSceneryLoader;
+        let source = loaded.source.tag_source();
+        let provider = loaded.source.tags();
+        let mut definitions = blam_sim::objects::object_definitions::ObjectTables::default();
+        let mut effects = EffectSceneryLoader::new(&loaded.source.host, &source, level.scenario.game).with_objects(HALO3_EFFECT_OBJECTS);
+        for change in changes.iter().filter(|change| change.kind == PatchKind::Rebuild) {
+            if let Some(definition) = &change.document.definition {
+                let object = edited_created.iter().enumerate().find_map(|(index, edited)| {
+                    (edited.placement == change.placement && level.objects.get(index) == Some(edited)).then_some(index)
+                });
+                if effects.placement_has_level_effects(level, &change.document, object) != Some(false) {
+                    return Err(format!("{} needs its replacement effects recomposed", placement_label(&level.scenario.placements, change.placement)));
+                }
+                if change.document.kind != ObjectType::SoundScenery
+                    && replacement_has_rig_effects(&provider, &mut definitions, definition, change.document.variant.as_deref().unwrap_or_default()) != Some(false)
+                {
+                    return Err(format!("{} needs its replacement lights or flares recomposed", placement_label(&level.scenario.placements, change.placement)));
+                }
+            }
+        }
+    }
     let locate = |p: [f32; 3]| level.collision.cluster_at(level.active, engine_point(p));
     let reach = |start: ClusterReference, centre: [f32; 3], radius: f32, max: usize| {
         structure_clusters_in_sphere(&level.portals, start, engine_point(centre), radius, max)
@@ -567,7 +611,82 @@ pub fn patch_level(
         locate: &locate,
         reach: &reach,
     };
-    patch_scene(&input, changes, builder)
+    let halo3 = loaded.scene.halo3.as_ref().filter(|_| odst);
+    let frame = halo3.map(|halo3| &halo3.frame);
+    let rig = halo3.and_then(|halo3| halo3.rig.as_deref());
+    let mut patch = patch_scene_with_effects(&input, changes, builder, frame, rig)?;
+    patch.reflections = H4ReflectionEdits::for_scene(loaded, &mut patch.scene, &patch.touched, previous);
+    Ok(patch)
+}
+
+/// The rig captured by the frame submits lights and flares independently of
+/// the patched scene's object picks and visible instances.
+fn rig_effect_placements(rig: &LevelRig) -> HashSet<u32> {
+    let light_owner = |source| match source {
+        LightSource::Object { object, .. } | LightSource::Effect { object, .. } => Some(object),
+        LightSource::Scenario(_) | LightSource::Marker { .. } => None,
+    };
+    let lights = rig.lights.lights.iter().filter_map(|light| light_owner(light.source));
+    let flares = rig.flares.sources.iter().filter_map(|flare| match flare.owner {
+        FlareOwner::Object { object, .. } | FlareOwner::ObjectLight { object, .. } | FlareOwner::Effect { object, .. } => Some(object),
+        // Light flares are covered by their lights, and projectile flares
+        // are already recorded in the frame's placement_frame_effects.
+        FlareOwner::Light(_) | FlareOwner::Projectile { .. } | FlareOwner::Sky { .. } => None,
+    });
+    lights.chain(flares).filter_map(|mut index| {
+        loop {
+            let object = rig.objects.objects.get(index as usize)?;
+            if object.placement != u32::MAX {
+                return Some(object.placement);
+            }
+            // Variant children follow the placement that created them. Its
+            // own parent may be a separately editable scenario placement.
+            index = object.parent?;
+        }
+    }).collect()
+}
+
+/// A rebuild can introduce rig sources even when the old placement had
+/// none. Check the replacement's own attachments and selected variant's
+/// children; an ordinary effect without light or flare parts is harmless
+/// to the rig.
+fn replacement_has_rig_effects(
+    provider: &blam_sim::tag_files::BackendTags,
+    tables: &mut blam_sim::objects::object_definitions::ObjectTables,
+    definition: &TagReference,
+    variant: &str,
+) -> Option<bool> {
+    use blam_sim::objects::object_definitions::{elements, tag_ref};
+    use blam_sim::render::render_lens_flares::read_effect_flare_parts;
+
+    let mut pending = vec![(definition.clone(), variant.to_owned())];
+    let mut seen = HashSet::new();
+    while let Some((tag, variant)) = pending.pop() {
+        if !seen.insert((tag.clone(), variant.clone())) {
+            continue;
+        }
+        let index = tables.definition(provider, &tag)?;
+        let definition = &tables.definitions[index as usize];
+        for attachment in &definition.attachments {
+            match attachment.kind.group.map(u32::to_be_bytes).as_ref() {
+                Some(b"ligh" | b"lens") => return Some(true),
+                Some(b"effe") => {
+                    let effect = provider.read_reference(&attachment.kind).ok()?;
+                    let root = effect.root();
+                    if !read_effect_flare_parts(&root).is_empty()
+                        || elements(&root, "events").iter().flat_map(|event| elements(event, "parts")).any(|part| {
+                            tag_ref(&part, "type").is_some_and(|part| part.group == Some(u32::from_be_bytes(*b"ligh")))
+                        })
+                    {
+                        return Some(true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        pending.extend(definition.variant_children(&variant).iter().map(|child| (child.child.clone(), child.child_variant.clone())));
+    }
+    Some(false)
 }
 
 /// For each placement, the placements parented to it (Halo 3 on: a
@@ -589,6 +708,26 @@ fn children_of(placements: &[Placement]) -> HashMap<u32, Vec<u32>> {
         }
     }
     out
+}
+
+/// The full object pass resolves names only among live objects (and omits
+/// sound scenery). If a live child loses its direct parent, its world pose
+/// and those of its descendants may change. When a whole branch retires no
+/// surviving attachment needs recomposition.
+fn retirement_orphans_child(placements: &[Placement], created: &[CreatedObject], retired: &[u32]) -> Option<u32> {
+    if retired.is_empty() {
+        return None;
+    }
+    let retired: HashSet<_> = retired.iter().copied().collect();
+    let live = created.iter().filter_map(|object| {
+        let placement = placements.get(object.placement as usize)?;
+        (placement.kind != ObjectType::SoundScenery).then_some((object.placement, placement))
+    });
+    let by_name: HashMap<_, _> = live.clone().filter_map(|(i, p)| Some((p.name?, i))).collect();
+    live.filter(|(i, _)| !retired.contains(i)).find_map(|(i, p)| {
+        let parent = by_name.get(&p.parent.as_ref()?.name)?;
+        retired.contains(parent).then_some(i)
+    })
 }
 
 /// A placement's name for a reason.
@@ -758,8 +897,19 @@ fn touched_clusters(
 /// The scene `changes` make of the loaded one. Refused (the reason, for a
 /// fallback reload) when a rebuild has no builder or fails, when a placement
 /// changed together with the object it is attached to, or when a rebuilt
-/// object has objects attached to it.
-pub fn patch_scene(input: &PatchInput<'_>, changes: &[PlacedChange], mut builder: Option<&mut (dyn ObjectBuilder + '_)>) -> Result<PatchedScene, String> {
+/// object has objects attached to it, or in ODST when a retired parent
+/// leaves a live child.
+pub fn patch_scene(input: &PatchInput<'_>, changes: &[PlacedChange], builder: Option<&mut (dyn ObjectBuilder + '_)>) -> Result<PatchedScene, String> {
+    patch_scene_with_effects(input, changes, builder, None, None)
+}
+
+fn patch_scene_with_effects(
+    input: &PatchInput<'_>,
+    changes: &[PlacedChange],
+    mut builder: Option<&mut (dyn ObjectBuilder + '_)>,
+    frame: Option<&Halo3Frame>,
+    rig: Option<&LevelRig>,
+) -> Result<PatchedScene, String> {
     let mut timings = Vec::new();
     let mut since = std::time::Instant::now();
     let mut step = |timings: &mut Vec<(&'static str, std::time::Duration)>, name: &'static str| {
@@ -774,6 +924,11 @@ pub fn patch_scene(input: &PatchInput<'_>, changes: &[PlacedChange], mut builder
     let mut deltas: HashMap<u32, [f32; 12]> = HashMap::new();
     let mut rebuilds = Vec::new();
     let mut gone = Vec::new();
+    let odst_frame = frame.filter(|_| input.game == GameId::Halo3Odst);
+    let particles = odst_frame.and_then(|frame| frame.effects.as_ref()).map(|effects| &effects.placement_particles);
+    let owns_particles = |placement| particles.is_some_and(|particles| particles.contains_key(&placement));
+    let rig_effects = rig.map(rig_effect_placements).unwrap_or_default();
+    let owns_frame_effects = |placement| odst_frame.is_some_and(|frame| frame.placement_frame_effects.contains(&placement));
     for change in changes {
         let i = change.placement as usize;
         let loaded = input.placements.get(i).ok_or_else(|| format!("placement {i} is past the loaded level's"))?;
@@ -784,26 +939,55 @@ pub fn patch_scene(input: &PatchInput<'_>, changes: &[PlacedChange], mut builder
         if document.definition == loaded.definition {
             document.bounds = loaded.bounds;
         }
+        if rig_effects.contains(&change.placement) {
+            return Err(format!("{} needs its lights or flares recomposed", placement_label(input.placements, change.placement)));
+        }
         match change.kind {
             PatchKind::Transform => {
                 deltas.insert(change.placement, placement_delta(input.game, loaded, &document));
             }
             PatchKind::Rebuild => {
+                if odst_frame.is_some() && (owns_particles(change.placement) || owns_frame_effects(change.placement) || loaded.kind == ObjectType::EffectScenery)
+                {
+                    return Err(format!("{} needs its effects recomposed", placement_label(input.placements, change.placement)));
+                }
                 if children.contains_key(&change.placement) {
                     return Err(format!("{} changed with objects attached to it", placement_label(input.placements, change.placement)));
                 }
                 rebuilds.push(change.placement);
             }
-            PatchKind::Retire => gone.push(change.placement),
+            PatchKind::Retire => {
+                if owns_frame_effects(change.placement) {
+                    return Err(format!("{} owns effects wired into the level frame", placement_label(input.placements, change.placement)));
+                }
+                gone.push(change.placement);
+            }
         }
         placements[i] = document;
     }
+    if input.game == GameId::Halo3Odst
+        && let Some(child) = retirement_orphans_child(input.placements, input.created, &gone)
+    {
+        return Err(format!("{} needs its attachment recomposed after its parent retired", placement_label(input.placements, child)));
+    }
     spread_to_children(&mut deltas, &children, &changed, input.placements)?;
+    if let Some(placement) = deltas.keys().copied().filter(|placement| rig_effects.contains(placement)).min() {
+        return Err(format!("{} needs its lights or flares recomposed at the new pose", placement_label(input.placements, placement)));
+    }
+    if let Some(placement) = deltas.keys().copied().filter(|&placement| {
+        owns_particles(placement) || owns_frame_effects(placement)
+            || (odst_frame.is_some() && input.placements[placement as usize].kind == ObjectType::EffectScenery)
+    }).min() {
+        return Err(format!("{} needs its effects recomposed at the new pose", placement_label(input.placements, placement)));
+    }
     let mut touched = apply_deltas(&mut scene, input.base, input.index, input.placements, &deltas);
     step(&mut timings, "instances moved");
     let mut retired = Vec::new();
     for &placement in &gone {
-        let old = input.index.instances_of(&SubjectRef::of_placement(&input.placements[placement as usize])).to_vec();
+        let mut old = input.index.instances_of(&SubjectRef::of_placement(&input.placements[placement as usize])).to_vec();
+        if let Some(instances) = particles.and_then(|particles| particles.get(&placement)) {
+            old.extend_from_slice(instances);
+        }
         retired.extend(replace_instances(&mut scene, &old, SceneParts::default()).retired);
     }
     if !rebuilds.is_empty() {
@@ -849,7 +1033,7 @@ pub fn patch_scene(input: &PatchInput<'_>, changes: &[PlacedChange], mut builder
     step(&mut timings, "clusters located");
     let index = PlacementIndex::from_parts(input.created, &placements, input.by_placement, &scene);
     step(&mut timings, "placement index");
-    Ok(PatchedScene { scene, placements, index, touched, retired, clusters, notes, timings })
+    Ok(PatchedScene { scene, reflections: H4ReflectionEdits::default(), placements, index, touched, retired, clusters, notes, timings })
 }
 
 /// `base` with each subject in `overrides` (and the placements attached to
@@ -1083,6 +1267,304 @@ mod tests {
         a.position.x += 2.0;
         a.rotation.yaw = 0.5;
         a
+    }
+
+    fn sc130_smoke_fixture() -> Option<(Arc<LoadedLevel>, u32, u32)> {
+        use crate::main::main_game::{LevelRequest, load_level_cancellable};
+        use blam_sim::objects::object_placement::CreationOptions;
+        use blam_sim::scenario::scenario_zone_sets::BspSelection;
+
+        let game = GameId::Halo3Odst;
+        let tags_root = blam_tags::test_kits::game_kit_tags(game)?;
+        let loaded = load_level_cancellable(LevelRequest {
+            tags_root,
+            kit_root: None,
+            game,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            scenario: r"levels\atlas\sc130\sc130".into(),
+            document: None,
+            selection: Some(BspSelection::ZoneSet(0)),
+            host: crate::host::test_host(),
+        }, &CreationOptions::default(), &std::sync::atomic::AtomicBool::new(false)).expect("compose sc130");
+        let placement = |row| loaded.level.objects.iter().find(|object| {
+            let p = &loaded.level.scenario.placements[object.placement as usize];
+            p.kind == ObjectType::EffectScenery && p.block_index == row
+                && p.definition.as_ref().is_some_and(|tag| tag.path.ends_with("ground_smoke"))
+        }).expect("created ground smoke").placement;
+        let (smoke, neighbor) = (placement(2), placement(3));
+        Some((loaded, smoke, neighbor))
+    }
+
+    #[test]
+    fn odst_refresh_retires_the_sc130_smoke_particle_draws() {
+        use blam_sim::objects::object_placement::CreationOptions;
+        use blam_sim::scenario::scenario_edit_sync::{plan_sync, read_document_model};
+
+        let Some((loaded, smoke, neighbor)) = sc130_smoke_fixture() else { return };
+        let effects = loaded.scene.halo3.as_ref().unwrap().frame.effects.as_ref().unwrap();
+        let draws = &effects.placement_particles[&smoke];
+        let other_draws = &effects.placement_particles[&neighbor];
+        assert!(!draws.is_empty() && !other_draws.is_empty());
+        assert!(draws.iter().all(|&i| loaded.scene.scene.instances[i as usize].pick == PickId::NONE));
+
+        let mut document = read_document_model(&loaded.source.tags(), &loaded.level.scenario.path).expect("read sc130 document");
+        document.placements[smoke as usize].position = RealPoint3d { x: 100_000.0, y: 100_000.0, z: 100_000.0 };
+        let plan = plan_sync(&loaded.level, &document, &CreationOptions::default());
+        assert!(plan.reload.is_none(), "{:?}", plan.reload);
+        assert!(plan.changes.iter().any(|edit| edit.placement == smoke && edit.kind == PatchKind::Retire));
+        let index = PlacementIndex::build(&loaded.level, &loaded.scene);
+        let by_placement = object_placements(&loaded.level, &loaded.scene);
+        let patched = patch_level(&loaded, &index, &by_placement, &plan.changes, &plan.created, None).expect("patch the composed scene");
+        let mut visible = VisibleLevel::default();
+        visible.visible.instances = effects.drawn(None);
+        assert!(draws.iter().all(|i| visible.visible.instances.contains(&(*i, 1.0))));
+        let view = crate::render::render_structure::starting_camera(&loaded.scene.scene).view([640, 360]);
+        fix_visible(&patched.scene, &mut visible, &view, &patched.touched, &patched.retired, Some(&patched.clusters), true);
+        assert!(draws.iter().all(|i| patched.retired.contains(i)
+            && patched.scene.instances[*i as usize].tags == DrawableTags(0)
+            && !visible.visible.instances.contains(&(*i, 1.0))));
+        assert!(other_draws.iter().all(|i| visible.visible.instances.contains(&(*i, 1.0))
+            && patched.scene.instances[*i as usize].tags.intersects(DrawableTags::PARTICLES)));
+        assert!(draws.iter().all(|&i| loaded.scene.scene.instances[i as usize].tags.intersects(DrawableTags::PARTICLES)),
+            "the unedited scene can still draw its particles");
+    }
+
+    #[test]
+    fn odst_sc130_smoke_reload_recomposes_moved_effects_without_reviving_retired_ones() {
+        use crate::main::main_game::{LevelRequest, load_level_through_refresh};
+        use blam_sim::objects::object_placement::CreationOptions;
+        use blam_sim::scenario::scenario_edit::{EditTag, address_of, placement_paths, role_of};
+        use blam_sim::scenario::scenario_edit_sync::{OdstPlacementRefresh, plan_sync, read_document_model};
+        use blam_sim::scenario::scenario_zone_state::level_load;
+        use blam_tags::TagFieldData;
+
+        let Some((loaded, smoke, neighbor)) = sc130_smoke_fixture() else { return };
+        let scenario = &loaded.level.scenario;
+        let address = address_of(&scenario.placements[smoke as usize], &scenario.merges).expect("smoke resource address");
+        let EditTag::Merged { group, path } = &address.tag else { panic!("stock smoke is merged from a resource") };
+        let role = role_of(&address.tag).expect("effect scenery resource role");
+        let index = PlacementIndex::build(&loaded.level, &loaded.scene);
+        let by_placement = object_placements(&loaded.level, &loaded.scene);
+        let options = CreationOptions::default();
+        let inside = scenario.placements[neighbor as usize].position;
+        let outside = RealPoint3d { x: 100_000.0, y: 100_000.0, z: 100_000.0 };
+        let neighbor_address = address_of(&scenario.placements[neighbor as usize], &scenario.merges).expect("neighbor resource address");
+        assert_eq!(neighbor_address.tag, address.tag);
+        for (position, kind, move_neighbor) in [
+            (inside, PatchKind::Transform, false),
+            (outside, PatchKind::Retire, false),
+            (outside, PatchKind::Retire, true),
+        ] {
+            let provider = loaded.source.tags();
+            let mut resource = provider.read_tag(group, path).expect("read the merged resource");
+            let paths = placement_paths(resource.root().definition(), scenario.game, address.kind, role).expect("effect scenery paths");
+            resource.root_mut().field_path_mut(&paths.field_path(address.index, paths.position)).expect("smoke position field")
+                .set(TagFieldData::RealPoint3d(position)).expect("edit the resource in memory");
+            if move_neighbor {
+                resource.root_mut().field_path_mut(&paths.field_path(neighbor_address.index, paths.position)).expect("neighbor position field")
+                    .set(TagFieldData::RealPoint3d(scenario.placements[smoke as usize].position)).expect("move the neighboring smoke inside the BSP");
+            }
+            let provider = provider.with_document(group, path, resource);
+            let document = read_document_model(&provider, &scenario.path).expect("read edited sc130 document");
+            assert_eq!(document.placements[smoke as usize].position, position);
+            let plan = plan_sync(&loaded.level, &document, &options);
+            assert!(plan.reload.is_none(), "{:?}", plan.reload);
+            let mut expected_changes = vec![(smoke, kind)];
+            if move_neighbor {
+                expected_changes.push((neighbor, PatchKind::Transform));
+            }
+            let mut changes: Vec<_> = plan.changes.iter().map(|change| (change.placement, change.kind)).collect();
+            changes.sort_by_key(|(p, _)| *p);
+            expected_changes.sort_by_key(|(p, _)| *p);
+            assert_eq!(changes, expected_changes);
+
+            let patched = patch_level(&loaded, &index, &by_placement, &plan.changes, &plan.created, None);
+            let ordinary = level_load(&provider, &scenario.path, loaded.selection, &options).expect("initial-load control");
+            if kind == PatchKind::Transform {
+                assert!(matches!(patched, Err(ref why) if why.contains("effects recomposed at the new pose")));
+                assert_eq!(ordinary.objects, plan.created);
+            } else {
+                assert_eq!(patched.is_ok(), !move_neighbor, "retirement alone can patch; the combined move needs a reload");
+                assert_ne!(ordinary.objects, plan.created);
+                assert!(ordinary.objects.iter().any(|o| o.placement == smoke), "the startup rules alone would bring back retired smoke");
+            }
+            let refresh = OdstPlacementRefresh::capture(&loaded.level, None).expect("ODST placement snapshot");
+            let request = LevelRequest {
+                tags_root: loaded.source.tags_root.clone(), kit_root: loaded.source.kit_root.clone(),
+                game: scenario.game, definitions_root: loaded.source.definitions_root.clone(),
+                scenario: scenario.path.clone(), selection: loaded.selection,
+                document: None, host: loaded.source.host.clone(),
+            };
+            let updated = load_level_through_refresh(request, &options, &std::sync::atomic::AtomicBool::new(false), provider, true, Some(&refresh))
+                .expect("editor refresh and scene composition");
+            assert_eq!(updated.level.objects, plan.created, "assembly uses precisely the edit result");
+            let particles = &updated.scene.halo3.as_ref().unwrap().frame.effects.as_ref().unwrap().placement_particles;
+            assert_eq!(particles.contains_key(&smoke), kind == PatchKind::Transform);
+            assert!(!particles[&neighbor].is_empty());
+            let moved = if move_neighbor { neighbor } else { smoke };
+            assert_eq!(updated.level.scenario.placements[moved as usize].position, document.placements[moved as usize].position);
+        }
+    }
+
+    #[test]
+    fn odst_retirement_refuses_to_leave_frame_owned_effects_in_the_scene() {
+        let f = fixture();
+        let mut input = input(&f, &nowhere, &no_reach);
+        input.game = GameId::Halo3Odst;
+        let frame = Halo3Frame { placement_frame_effects: HashSet::from([0]), ..Default::default() };
+        let retire_a = PlacedChange { placement: 0, document: f.placements[0].clone(), kind: PatchKind::Retire };
+        assert!(matches!(patch_scene_with_effects(&input, &[retire_a], None, Some(&frame), None), Err(why) if why.contains("wired into the level frame")));
+        let retire_b = PlacedChange { placement: 1, document: f.placements[1].clone(), kind: PatchKind::Retire };
+        let patched = patch_scene_with_effects(&input, &[retire_b], None, Some(&frame), None).expect("unrelated retirement still patches");
+        assert_eq!(patched.retired, [1]);
+    }
+
+    #[test]
+    fn odst_retiring_a_parent_reloads_only_if_an_attachment_survives() {
+        let mut f = fixture();
+        // B is attached to C, which in turn is attached to A.
+        f.placements[2].name = Some(1);
+        f.placements[1].parent = Some(ParentRef { name: 1, ..Default::default() });
+        f.index = PlacementIndex::from_parts(&f.created, &f.placements, &f.by_placement, &f.scene);
+        let retire = [0, 2, 1].map(|placement| PlacedChange {
+            placement,
+            document: f.placements[placement as usize].clone(),
+            kind: PatchKind::Retire,
+        });
+        for (count, survivor) in [(1, 2), (2, 1)] {
+            let edited_created: Vec<_> = f.created.iter().copied()
+                .filter(|object| !retire[..count].iter().any(|edit| edit.placement == object.placement))
+                .collect();
+            let input = PatchInput { game: GameId::Halo3Odst, edited_created: &edited_created, ..input(&f, &nowhere, &no_reach) };
+            let expected = format!("{} needs its attachment recomposed after its parent retired", placement_label(&f.placements, survivor));
+            assert!(matches!(patch_scene(&input, &retire[..count], None), Err(why) if why == expected));
+        }
+
+        let input = PatchInput { game: GameId::Halo3Odst, edited_created: &[], ..input(&f, &nowhere, &no_reach) };
+        let patched = patch_scene(&input, &retire, None).expect("a wholly retired chain can patch");
+        assert_eq!(patched.retired, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn odst_sc100_biped_replacement_excludes_preview_only_effects() {
+        use crate::effects::effect_scenery::EffectSceneryLoader;
+        use blam_sim::effects::effect_scenery::EffectScenery;
+        use blam_sim::objects::object_definitions::ObjectTables;
+        use blam_sim::objects::object_placement::CreationOptions;
+        use blam_sim::scenario::scenario_zone_state::level_load;
+        use blam_sim::tag_files::BackendTags;
+        use blam_tags::tag_file_backends::TagSource;
+
+        let game = GameId::Halo3Odst;
+        let Some(tags_root) = blam_tags::test_kits::game_kit_tags(game) else { return };
+        let definitions_root = blam_tags::test_kits::definitions_root();
+        let tags = BackendTags::kit_folder(game, &tags_root, &definitions_root);
+        let level = level_load(&tags, r"levels\atlas\sc100\sc100", None, &CreationOptions::default()).expect("load sc100");
+        let (object, mut replacement) = level.objects.iter().enumerate().find_map(|(object, row)| {
+            let p = &level.scenario.placements[row.placement as usize];
+            (p.kind == ObjectType::Biped && p.block_index == 24).then(|| (object, p.clone()))
+        }).expect("the live Elite in sc100's biped block");
+        let old = replacement.definition.as_ref().expect("Elite definition");
+        assert!(old.path.ends_with(r"\elite\elite"));
+
+        // The strict editor gate retypes this row to the first palette entry.
+        let brute = TagReference { group: old.group, path: r"objects\characters\brute\brute".into() };
+        replacement.definition = Some(brute.clone());
+        let host = crate::host::test_host();
+        let source = TagSource::LooseFolder { root: tags_root, game: Some(game), definitions_root };
+        let mut preview = EffectSceneryLoader::new(&host, &source, game);
+        let preview = EffectScenery::definition(&mut preview, &crate::host::RenderObjects(&host), &brute.path, "biped").expect("Brute object preview");
+        assert!(!preview.systems.is_empty(), "the raw object preview includes particle systems");
+        let mut effects = EffectSceneryLoader::new(&host, &source, game).with_objects(HALO3_EFFECT_OBJECTS);
+        assert_eq!(effects.placement_has_level_effects(&level, &replacement, Some(object)), Some(false));
+        assert_eq!(replacement_has_rig_effects(&tags, &mut ObjectTables::default(), &brute, ""), Some(false));
+    }
+
+    #[test]
+    fn odst_sc100_submitted_scenery_light_requires_recomposition() {
+        use crate::main::main_game::{LevelRequest, load_level_cancellable};
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::objects::object_placement::CreationOptions;
+        use blam_sim::render::render_lights::LightCaps;
+
+        let game = GameId::Halo3Odst;
+        let Some(tags_root) = blam_tags::test_kits::game_kit_tags(game) else { return };
+        let loaded = load_level_cancellable(LevelRequest {
+            tags_root,
+            kit_root: None,
+            game,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            scenario: r"levels\atlas\sc100\sc100".into(),
+            document: None,
+            selection: None,
+            host: crate::host::test_host(),
+        }, &CreationOptions::default(), &std::sync::atomic::AtomicBool::new(false)).expect("compose sc100/set_060");
+        let level = &loaded.level;
+        let halo3 = loaded.scene.halo3.as_ref().unwrap();
+        let rig = halo3.rig.as_ref().unwrap();
+        let placements = &level.scenario.placements;
+        let (lit, light_index) = rig.lights.lights.iter().enumerate().find_map(|(light_index, light)| {
+            let LightSource::Object { object, attachment } = light.source else { return None };
+            let definition = rig.objects.definition_of(object as usize)?;
+            if !definition.tag.path.ends_with(r"\interior_ceiling_light_square_flicker")
+                || definition.attachments[attachment as usize].kind.group != Some(u32::from_be_bytes(*b"ligh"))
+            {
+                return None;
+            }
+            let row = rig.objects.objects[object as usize].placement;
+            let p = placements.get(row as usize)?;
+            if p.kind != ObjectType::Scenery || halo3.frame.placement_frame_effects.contains(&row)
+                || halo3.frame.effects.as_ref().is_some_and(|effects| effects.placement_particles.contains_key(&row))
+            {
+                return None;
+            }
+
+            let [x, y, z] = light.sphere().center;
+            let camera = FlyingCamera { position: RealPoint3d { x: x - 0.5, y, z }, ..Default::default() };
+            let view = camera.view([640, 360]);
+            let submitted = (0..60).any(|tick| {
+                let lights = rig.lights.for_view(&view, &LightCaps { time: tick as f32 / 30.0, ..Default::default() });
+                lights.simple.iter().any(|light| light.light as usize == light_index)
+                    || (rig.rig.light_volumes.contains_key(&(light_index as u32))
+                        && lights.expensive.iter().any(|light| light.light as usize == light_index))
+            });
+            submitted.then_some((row, light_index))
+        }).expect("stock sc100 ceiling scenery submits a direct light without any tracked effects");
+        let index = PlacementIndex::build(level, &loaded.scene);
+        let by_placement = object_placements(level, &loaded.scene);
+        let children = children_of(placements);
+        let unlit = rig.objects.objects.iter().enumerate().find_map(|(object, row)| {
+            let placement = placements.get(row.placement as usize)?;
+            let definition = rig.objects.definition_of(object)?;
+            (placement.kind == ObjectType::Scenery && placement.parent.is_none() && !children.contains_key(&row.placement)
+                && definition.attachments.is_empty() && definition.tag != *placements[lit as usize].definition.as_ref().unwrap()
+                && definition.variant_children(&row.variant).is_empty()).then_some(row.placement)
+        }).expect("an ordinary effect-free scenery control");
+        let edit = |placement, kind, definition| {
+            let mut document = placements[placement as usize].clone();
+            document.position.x += 1.0;
+            document.definition = definition;
+            PlacedChange { placement, kind, document }
+        };
+        let patch = |change: PlacedChange| {
+            let created: Vec<_> = level.objects.iter().copied()
+                .filter(|object| change.kind != PatchKind::Retire || change.placement != object.placement)
+                .collect();
+            patch_level(&loaded, &index, &by_placement, &[change], &created, Some(&mut OneMesh))
+        };
+        let lit_definition = placements[lit as usize].definition.clone();
+        let unlit_definition = placements[unlit as usize].definition.clone();
+        for (kind, definition) in [
+            (PatchKind::Transform, lit_definition.clone()),
+            (PatchKind::Rebuild, unlit_definition.clone()),
+            (PatchKind::Retire, lit_definition.clone()),
+        ] {
+            assert!(matches!(patch(edit(lit, kind, definition)), Err(why) if why.contains("needs its lights or flares recomposed")), "{kind:?} of submitted light {light_index}");
+        }
+        assert!(matches!(patch(edit(unlit, PatchKind::Rebuild, lit_definition)), Err(why) if why.contains("needs its replacement lights or flares recomposed")));
+        for kind in [PatchKind::Transform, PatchKind::Rebuild, PatchKind::Retire] {
+            assert!(patch(edit(unlit, kind, unlit_definition.clone())).is_ok(), "{kind:?} of effect-free scenery");
+        }
     }
 
     /// Moving A moves both its instances (its root to A's new placement

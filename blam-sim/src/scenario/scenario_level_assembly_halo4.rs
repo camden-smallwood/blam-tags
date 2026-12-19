@@ -23,11 +23,13 @@
 //! 5. the sampler, then each object's light (2-h4 §2.3), then the
 //!    decorators rebuilt and lit (2-h4 §6).
 //!
-//! Cubemaps: no kit material binds an engine cubemap and `cluster cubemaps`
-//! is empty in every sbsp (1-h4 §9.2); each BSP's `bsp specific cubemap` is
-//! recorded for completeness and nothing is built.
+//! A loose material can request the BSP cube through its bitmap flags even
+//! when the shader's extern mode is zero. The renderer uses the instance's
+//! stored image index or the cluster's first entry (H4 MCC `0x14088CAC0`,
+//! `0x14088C6F0`), independently of the presence of scenario cubemap points.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use blam_tags::game::GameId;
@@ -35,6 +37,7 @@ use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::runtime::{TagStructDecode, fold};
 
+use crate::cubemaps::cubemap_reach::{ReachClusterCubemaps, build_bsp_cubemaps, cubemap_sources};
 use crate::geometry::material_albedo_halo4::halo4_albedo_load;
 use crate::decorators::decorator_bake_halo4::{Halo4DecoratorBspEntry, Halo4DecoratorLighting, Halo4Decorators, halo4_decorator_bake, halo4_decorator_inputs_load};
 use crate::geometry::geometry_sampling::{SamplingOptions, level_sampling_load};
@@ -87,6 +90,8 @@ pub struct Halo4BspAssembly {
     /// Per cluster: a [`CameraFxInUse::palette`] index (`None` = −1: the
     /// scenario's `camera effects` applies).
     pub camera_fx: Vec<Option<u16>>,
+    /// The active BSP's rebuilt cluster cubemap lists.
+    pub cubemaps: Arc<ReachClusterCubemaps>,
     /// The vMF lightmap's bindings: constants, textures, sun, per-instance
     /// entries.
     pub lighting: Halo4BspLighting,
@@ -300,12 +305,17 @@ pub fn halo4_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo4
     }
     step(&mut out, "scenario entries and authored probes");
 
-    // 2. The sampler (lightmap bindings, textures, stli), then per BSP.
+    // 2. The sampler (lightmap bindings, textures, stli), then per BSP
+    // including the cubemap lists rebuilt at BSP connect.
     let mut sampling = halo4_sampling_load(p, level, &lighting_entries);
     out.warnings.extend_from_slice(&sampling.warnings);
     out.lighting_info.clone_from(&sampling.lighting_info);
+    let cubemaps = cubemap_sources(&level.scenario.cubemaps);
     for b in &level.bsps {
-        let assembled = bsp_assembly(level, b, &sampling, entries.get(usize::from(b.index)).cloned().unwrap_or_default());
+        let entry = entries.get(usize::from(b.index)).cloned().unwrap_or_default();
+        let bitmap = level.scenario.bsps.get(usize::from(b.index)).and_then(|r| r.cubemap_bitmaps.as_ref());
+        let lists = build_bsp_cubemaps(p, level, b, &cubemaps, bitmap, &mut out.warnings);
+        let assembled = bsp_assembly(level, b, &sampling, entry, Arc::new(lists));
         out.bsps.push(assembled);
     }
     let stale = out.bsps.iter().filter(|b| b.palettes.stale).count();
@@ -461,7 +471,7 @@ pub fn halo4_effect_sample(
     air().or(surface)
 }
 
-fn bsp_assembly(level: &Level, b: &LoadedBsp, sampling: &Halo4Sampling, entry: Halo4BspEntry) -> Halo4BspAssembly {
+fn bsp_assembly(level: &Level, b: &LoadedBsp, sampling: &Halo4Sampling, entry: Halo4BspEntry, cubemaps: Arc<ReachClusterCubemaps>) -> Halo4BspAssembly {
     let palettes = cluster_palettes(&level.scenario, &b.structure);
     let n = b.structure.clusters.len();
     Halo4BspAssembly {
@@ -469,6 +479,7 @@ fn bsp_assembly(level: &Level, b: &LoadedBsp, sampling: &Halo4Sampling, entry: H
         palettes,
         atmosphere: vec![None; n],
         camera_fx: vec![None; n],
+        cubemaps,
         lighting: sampling.bsp(b.index).map(|s| s.lighting.clone()).unwrap_or_default(),
         lights: sampling.info(b.index).map(|i| halo4_dynamic_lights(b.index, i)).unwrap_or_default(),
         entry,

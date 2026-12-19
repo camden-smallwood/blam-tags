@@ -311,7 +311,7 @@ pub fn cluster_palettes(scenario: &ScenarioModel, sbsp: &StructureBspModel) -> C
             camera_fx: widen(&d.camera_fx),
         }
     });
-    cluster_palettes_build(data.as_ref(), checksum, &bounds).unwrap_or_else(|| ClusterPalettes {
+    let mut result = cluster_palettes_build(data.as_ref(), checksum, &bounds).unwrap_or_else(|| ClusterPalettes {
         stale: false,
         clusters: sbsp
             .clusters
@@ -324,7 +324,15 @@ pub fn cluster_palettes(scenario: &ScenarioModel, sbsp: &StructureBspModel) -> C
                 ..ClusterPaletteEntry::default()
             })
             .collect(),
-    })
+    });
+    // Reach 0x140128E00, H4 0x14015AB20, H2AMP 0x140156130: a row without
+    // a usable centroid or cluster label takes the row's default acoustics.
+    if let Some(default) = entry.and_then(|d| d.default_acoustic_palette) {
+        for c in &mut result.clusters {
+            c.acoustics.get_or_insert(u32::from(default));
+        }
+    }
+    result
 }
 
 /// One per-cluster palette a game's Sapien paints (the union over the
@@ -662,8 +670,7 @@ impl ClusterPaletteTable {
             }
             _ => {
                 for b in &level.bsps {
-                    let data = level.scenario.cluster_data.get(usize::from(b.index));
-                    let (stale, mut clusters, from_scenario) = cluster_data_rows(data, b);
+                    let (stale, mut clusters, from_scenario) = cluster_data_rows(&level.scenario, b);
                     // No scenario element: tool leaves the sbsp's own sound
                     // selections, which the engine model does not carry, so
                     // read them from the sbsp (spec §5.1).
@@ -797,26 +804,11 @@ fn stored_sound_slots(sbsp: TagStruct<'_>, rows: &mut [ClusterPaletteRow]) {
 /// tool leaves them); its stored sound selections need the sbsp tag
 /// ([`stored_sound_slots`]). The third value: whether the rows came from
 /// the scenario's element.
-fn cluster_data_rows(data: Option<&crate::scenario::scenario::ScenarioClusterData>, b: &crate::scenario::scenario_zone_state::LoadedBsp) -> (bool, Vec<ClusterPaletteRow>, bool) {
+fn cluster_data_rows(scenario: &ScenarioModel, b: &crate::scenario::scenario_zone_state::LoadedBsp) -> (bool, Vec<ClusterPaletteRow>, bool) {
     use ClusterPaletteKind::*;
-    let bounds: Vec<ClusterBounds> = b
-        .structure
-        .clusters
-        .iter()
-        .map(|c| ClusterBounds { x: (c.bounds[0].lower, c.bounds[0].upper), y: (c.bounds[1].lower, c.bounds[1].upper), z: (c.bounds[2].lower, c.bounds[2].upper) })
-        .collect();
-    let widen = |v: &[Option<u16>]| v.iter().map(|i| i.map(u32::from)).collect::<Vec<_>>();
-    let source = data.filter(|d| !d.centroids.is_empty()).map(|d| ClusterDataSource {
-        bsp_checksum: d.bsp_checksum,
-        centroids: d.centroids.clone(),
-        acoustics: widen(&d.acoustics),
-        background_sounds: widen(&d.background_sounds),
-        sound_environments: widen(&d.sound_environments),
-        weather: widen(&d.weather),
-        atmospheric: widen(&d.atmosphere),
-        camera_fx: widen(&d.camera_fx),
-    });
-    match cluster_palettes_build(source.as_ref(), b.structure.import_checksum as i32, &bounds) {
+    // Even with zero centroids the postprocessed slot supplies the
+    // palette. All its per-cluster blocks resize to zero (Atlas 0x1405069C0).
+    match scenario.cluster_data.get(usize::from(b.index)).map(|_| cluster_palettes(scenario, &b.structure)) {
         Some(built) => {
             let rows = built
                 .clusters

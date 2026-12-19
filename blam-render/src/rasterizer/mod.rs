@@ -33,7 +33,7 @@ pub use rasterizer::Gpu;
 pub use rasterizer_dynamic_buffer::FrameUniforms;
 pub use rasterizer_errors::{UploadError, with_error_scope};
 #[cfg(any(test, feature = "test-support"))]
-pub use rasterizer_readback::{read_back_rgba8, read_back_rgba16f};
+pub use rasterizer_readback::{read_back_hdr, read_back_rgba8, read_back_rgba16f, unpack_rg11b10};
 #[cfg(any(test, feature = "test-support"))]
 pub use rasterizer_render_targets::TargetPool;
 pub use rasterizer_render_targets::{DEPTH_CLEAR, DEPTH_COMPARE, DEPTH_FORMAT, SceneTargets};

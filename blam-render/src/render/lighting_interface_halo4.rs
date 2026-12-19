@@ -8,18 +8,12 @@ use crate::render::render::ModelGpuFrame;
 use blam_sim::render::camera_fx_settings_halo4::{H4_DARK_MULTIPLIER, H4_OBJECT_VIEW_STOPS, h4_exposure};
 use blam_sim::render::render_objects_static_lighting_halo4::{default_sh, h4_illum_scale, h4_turned_vmf};
 use blam_sim::scenario::scenario_lightmap_halo4::DEFAULT_LIGHTING;
-
-
-
-
-
-
-
-
-
-
-
-
+/// Both shader stages receive the scaled value for the dark target and
+/// the full value (H4 MCC `0x140858AD0`, H2AMP Sapien `0x140BFE430`).
+pub(crate) fn self_illum_exposure(exposure: f32, illum: f32) -> [f32; 4] {
+    let full = exposure * illum;
+    [illum, full / H4_DARK_MULTIPLIER, full, 1.0]
+}
 
 /// A Halo 4 engine constant's value for an object here, by name.
 /// Halo 4's `FrameValues` (`crate::rasterizer::hlsl_constant_mapping_gen3`):
@@ -44,11 +38,7 @@ pub fn h4_frame_value(name: &str) -> Option<Gen3Value> {
     match name {
         "ps_lighting_constants" => Some(Gen3Value::FloatArray(DEFAULT_LIGHTING.to_vec())),
         "ps_model_sh_lighting" => Some(Gen3Value::FloatArray(default_sh())),
-        // `setup_render_target_globals_with_exposure`: (e / 2^Y, 2^Y, e,
-        // alpha), and the self-illumination scale (1 at defaults) times the
-        // same. `.w` of the latter is the alpha the lerp keeps [inferred].
-        // `restore_render_target_globals_with_exposure` (X360 0x82A23838):
-        // the self-illumination one is `(illum, illum · e / 2^Y)`.
+        // `setup_render_target_globals_with_exposure`: (e / 2^Y, 2^Y, e, alpha).
         "ps_view_exposure" | "vs_view_exposure" => {
             let exposure = h4_exposure(H4_OBJECT_VIEW_STOPS);
             floats([
@@ -60,12 +50,7 @@ pub fn h4_frame_value(name: &str) -> Option<Gen3Value> {
         }
         "ps_view_self_illum_exposure" | "vs_view_self_illum_exposure" => {
             let illum = h4_illum_scale(H4_OBJECT_VIEW_STOPS);
-            floats([
-                illum,
-                illum * h4_exposure(H4_OBJECT_VIEW_STOPS) / H4_DARK_MULTIPLIER,
-                0.0,
-                1.0,
-            ])
+            floats(self_illum_exposure(h4_exposure(H4_OBJECT_VIEW_STOPS), illum))
         }
         // Uncompressed: the preview's vertices are already in model units.
         "vs_mesh_position_compression_scale" => floats([1.0, 1.0, 1.0, 0.0]),
@@ -85,6 +70,21 @@ pub fn h4_frame_value(name: &str) -> Option<Gen3Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_stages_keep_the_full_and_scaled_self_illumination() {
+        use crate::render::views::render_player_view_halo4::H4Exposure;
+        let preview = H4Exposure::preview();
+        for name in ["ps_view_self_illum_exposure", "vs_view_self_illum_exposure"] {
+            let Some(Gen3Value::Floats(v)) = h4_frame_value(name) else { panic!("{name}") };
+            let full = h4_exposure(H4_OBJECT_VIEW_STOPS) * h4_illum_scale(H4_OBJECT_VIEW_STOPS);
+            assert_eq!(v, [h4_illum_scale(H4_OBJECT_VIEW_STOPS), full / 8.0, full, 1.0]);
+            assert_eq!(preview.value(name), Some(Gen3Value::Floats(v)));
+            let level = H4Exposure::new(1.5, 0.25);
+            let full = h4_exposure(1.5) * 0.25;
+            assert_eq!(level.value(name), Some(Gen3Value::Floats([0.25, full / 8.0, full, 1.0])));
+        }
+    }
 
     #[test]
     fn exposure_at_zero_stops_is_the_settings_scale() {

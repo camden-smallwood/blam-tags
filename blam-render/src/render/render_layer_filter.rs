@@ -48,8 +48,10 @@ use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::FrameDesc;
+#[cfg(test)]
 use crate::render::render_stages::PassFilter;
 use crate::render::render_stages::StageDesc;
+#[cfg(test)]
 use crate::render::render_stages::StageKind;
 
 /// The pick kind of Halo 3's patchy fog sheet and Reach's patchy fog quad
@@ -488,7 +490,7 @@ impl LayerFilter {
             .collect();
         let transparents = !self.layers.shown(Layer::Transparents);
         for stage in &mut frame.stages {
-            if matches!(stage.kind, StageKind::Draw) && (named.contains(&stage.name) || (transparents && stage.select.pass == PassFilter::Transparent)) {
+            if stage.kind.is_draw() && (named.contains(&stage.name) || (transparents && stage.select.pass.is_transparent())) {
                 neuter(stage);
                 continue;
             }
@@ -640,8 +642,8 @@ pub fn available_layers(scene: &LevelScene) -> AvailableLayers {
         }
     }
     let frame = scene.frame(DebugColour::Game);
-    for stage in frame.stages.iter().filter(|s| matches!(s.kind, StageKind::Draw)) {
-        if stage.select.pass == PassFilter::Transparent {
+    for stage in frame.stages.iter().filter(|s| s.kind.is_draw()) {
+        if stage.select.pass.is_transparent() {
             mask |= Layer::Transparents.bit();
         }
         for layer in Layer::ALL {

@@ -107,6 +107,32 @@ pub fn read_back_rgba16f(gpu: &Gpu, tex: &GpuTexture) -> Vec<u16> {
     bytes.as_chunks::<2>().0.iter().map(|half| u16::from_le_bytes([half[0], half[1]])).collect()
 }
 
+/// An `Rg11b10Ufloat` word as RGBA half bits. Each unsigned lane has the
+/// same exponent width and bias as a half. Shifting preserves its bits
+/// exactly, including subnormals, infinity and NaN payloads.
+#[cfg(any(test, feature = "test-support"))]
+pub fn unpack_rg11b10(word: u32) -> [u16; 4] {
+    [
+        ((word & 0x7ff) << 4) as u16,
+        (((word >> 11) & 0x7ff) << 4) as u16,
+        ((word >> 22) << 5) as u16,
+        0x3c00, // An RGB texture samples with alpha 1.
+    ]
+}
+
+/// An HDR accumulation texture as RGBA half bits, rows unpadded.
+#[cfg(any(test, feature = "test-support"))]
+pub fn read_back_hdr(gpu: &Gpu, tex: &GpuTexture) -> Vec<u16> {
+    match tex.format {
+        wgpu::TextureFormat::Rgba16Float => read_back_rgba16f(gpu, tex),
+        wgpu::TextureFormat::Rg11b10Ufloat => {
+            let bytes = read_back(gpu, &tex.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
+            bytes.as_chunks::<4>().0.iter().flat_map(|&word| unpack_rg11b10(u32::from_le_bytes(word))).collect()
+        }
+        format => panic!("read_back_hdr of a {format:?} texture"),
+    }
+}
+
 /// A depth texture's depth, as `f32`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn read_back_depth(gpu: &Gpu, tex: &GpuTexture) -> Vec<f32> {
@@ -117,6 +143,157 @@ pub fn read_back_depth(gpu: &Gpu, tex: &GpuTexture) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rasterizer::SceneTargets;
+
+    #[test]
+    fn unpack_rg11b10_preserves_lane_bits() {
+        let pack = |r: u32, g: u32, b: u32| r | (g << 11) | (b << 22);
+        assert_eq!(unpack_rg11b10(0), [0, 0, 0, 0x3c00]);
+        assert_eq!(unpack_rg11b10(pack(0x3c0, 0x400, 0x1c0)), [0x3c00, 0x4000, 0x3800, 0x3c00]);
+        assert_eq!(unpack_rg11b10(pack(1, 0x3f, 1)), [0x0010, 0x03f0, 0x0020, 0x3c00]);
+        assert_eq!(unpack_rg11b10(pack(0x7bf, 0x7bf, 0x3df)), [0x7bf0, 0x7bf0, 0x7be0, 0x3c00]);
+        assert_eq!(unpack_rg11b10(pack(0x7c0, 0x7c1, 0x3e1)), [0x7c00, 0x7c10, 0x7c20, 0x3c00]);
+    }
+
+    const HDR_PROBE_SHADER: &str = r"
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment fn write_probe(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let column = u32(pos.x);
+    if (column == 6u) {
+        return vec4<f32>(1.0, 2.0, 0.5, 0.125);
+    }
+    if (column == 7u) {
+        return vec4<f32>(-0.25, -1.0, -2.0, 0.125);
+    }
+    // Below, at and above a midpoint, first with an even lower code
+    // and then with an odd lower code. All inputs are exact f32s.
+    let steps = f32(column / 3u) + f32(column % 3u + 1u) * 0.25;
+    let rg = 1.0 + steps / 64.0;
+    let blue = 1.0 + steps / 32.0;
+    return vec4<f32>(rg, rg, blue, 0.125);
+}
+
+@fragment fn blend_probe() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.625, 0.75, 0.875, 0.125);
+}
+";
+
+    fn draw_hdr_probe(gpu: &Gpu, target: &GpuTexture, entry: &str, clear: wgpu::Color, blend: Option<wgpu::BlendState>) {
+        let device = &gpu.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("HDR attachment probe"),
+            source: wgpu::ShaderSource::Wgsl(HDR_PROBE_SHADER.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(entry),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: target.format, blend, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(entry) });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(entry),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([encoder.finish()]);
+    }
+
+    #[test]
+    fn packed_hdr_writes_report_device_rounding() {
+        let Some(gpu) = crate::harness::device::gpu_for("packed_hdr_writes_report_device_rounding") else { return };
+        if !gpu.packed_hdr_targets() {
+            eprintln!("skipped: {:?} cannot render packed HDR", gpu.info);
+            return;
+        }
+        let targets = SceneTargets::new_with_hdr(gpu, [8, 1], wgpu::TextureFormat::Rg11b10Ufloat);
+        assert_eq!(targets.hdr.texture.format(), wgpu::TextureFormat::Rg11b10Ufloat);
+        draw_hdr_probe(gpu, &targets.hdr, "write_probe", wgpu::Color::TRANSPARENT, None);
+        let raw = read_back(gpu, &targets.hdr.texture, wgpu::TextureAspect::All, 0, 0).expect("packed words");
+        let words: Vec<_> = raw.as_chunks::<4>().0.iter().map(|&bytes| u32::from_le_bytes(bytes)).collect();
+        assert_eq!(words.len(), 8);
+        assert_eq!(words[6], 0x3c0 | (0x400 << 11) | (0x1c0 << 22), "exact RGB codes");
+        assert_eq!(words[7], 0, "negative RGB clamps to zero");
+
+        for (lane, (shift, mask, one)) in [(0, 0x7ff, 0x3c0), (11, 0x7ff, 0x3c0), (22, 0x3ff, 0x1e0)].into_iter().enumerate() {
+            let mut upper = [false; 6];
+            for (i, &word) in words[..6].iter().enumerate() {
+                let code = (word >> shift) & mask;
+                let lower = one + (i / 3) as u32;
+                assert!((lower..=lower + 1).contains(&code), "lane {lane}, sample {i}, word {word:#010x}");
+                upper[i] = code == lower + 1;
+            }
+            let rounding = match upper {
+                [false, false, true, false, true, true] => "nearest, ties to even",
+                [false, true, true, false, true, true] => "nearest, ties up",
+                [false, false, true, false, false, true] => "nearest, ties down",
+                [false, false, false, false, false, false] => "towards zero",
+                _ => "other",
+            };
+            eprintln!("{} {:?} packed lane {lane}: {rounding}, upper codes {upper:?}, raw words {words:08x?}", gpu.info.name, gpu.info.backend);
+        }
+
+        let rgba = read_back_hdr(gpu, &targets.hdr);
+        assert_eq!(rgba.len(), 8 * 4);
+        assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0x3c00));
+        assert_eq!(&rgba[24..], &[0x3c00, 0x4000, 0x3800, 0x3c00, 0, 0, 0, 0x3c00]);
+    }
+
+    #[test]
+    fn packed_hdr_blends_with_implicit_destination_alpha() {
+        let Some(gpu) = crate::harness::device::gpu_for("packed_hdr_blends_with_implicit_destination_alpha") else { return };
+        if !gpu.packed_hdr_targets() {
+            eprintln!("skipped: {:?} cannot render packed HDR", gpu.info);
+            return;
+        }
+        let half = SceneTargets::new(gpu, [1, 1]);
+        let packed = SceneTargets::new_with_hdr(gpu, [1, 1], wgpu::TextureFormat::Rg11b10Ufloat);
+        let clear = wgpu::Color { r: 0.125, g: 0.25, b: 0.5, a: 0.25 };
+        let blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::DstAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::REPLACE,
+        };
+        for target in [&half.hdr, &packed.hdr] {
+            draw_hdr_probe(gpu, target, "blend_probe", clear, Some(blend));
+        }
+        assert_eq!(read_back_hdr(gpu, &half.hdr), [0x3400, 0x3600, 0x38c0, 0x3000], "RGBA16F uses stored destination alpha 0.25");
+        assert_eq!(read_back_hdr(gpu, &packed.hdr), [0x3900, 0x3a00, 0x3b00, 0x3c00], "packed RGB uses implicit destination alpha 1");
+    }
 
     fn texture(gpu: &Gpu) -> wgpu::Texture {
         gpu.device.create_texture(&wgpu::TextureDescriptor {

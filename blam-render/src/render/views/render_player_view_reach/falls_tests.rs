@@ -1146,7 +1146,7 @@ mod tests {
             reach.settle_exposure(|_| {
                 let frame = layered_frame(&loaded.scene, DebugColour::Game, LevelLayers::ALL_ON);
                 draw_until_ready(gpu, &frame, &timed, &visible.visible, &mut caches, &view, &targets);
-                crate::render::camera_fx_settings::read_exposure(gpu, &mut caches, &frame, WINDOW)
+                crate::render::camera_fx_settings::read_exposure(gpu, &mut caches, &frame, &targets)
             });
         }
         let frame = layered_frame(&loaded.scene, DebugColour::Game, LevelLayers::ALL_ON);
