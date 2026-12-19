@@ -439,6 +439,18 @@ fn rest_values_are_named_as_the_games_name_them() {
     }
 }
 
+/// Halo 3's, ODST's and Reach's `window state` and `res flags` options all
+/// name a screen mode, whatever order they come in.
+#[test]
+fn every_window_state_names_a_screen_mode() {
+    use blam_tags_definitions::interface::chud::chud_definitions::ChudWidgetStateDataWindowStateFlags;
+    use blam_tags_definitions::interface::chud::chud_globals_definitions::ChudCurvatureInfoSupportedResFlags;
+    use blam_tags_definitions::runtime::TagOptionList;
+    for name in ChudWidgetStateDataWindowStateFlags::NAMES.iter().chain(ChudCurvatureInfoSupportedResFlags::NAMES) {
+        assert!(super::chud_definitions::ScreenMode::named(name).is_some(), "{name:?}");
+    }
+}
+
 /// With the gen3 kits set: every shader type a kit's HUDs use finds its
 /// file in the kit's HUD globals by name.
 #[test]

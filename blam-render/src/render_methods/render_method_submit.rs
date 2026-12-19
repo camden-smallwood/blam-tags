@@ -917,7 +917,7 @@ fn attributes_fed_with(interface: &WgpuInterface, prt: bool, vertex_color: bool)
 
 /// `gen3_blend_state` (`gen3/pipeline/blend.rs`), as `set_alpha_blend_mode_no_cache`
 /// sets it: colour and alpha components.
-fn blend_state(blend: AlphaBlendMode) -> Option<wgpu::BlendState> {
+pub(crate) fn blend_state(blend: AlphaBlendMode) -> Option<wgpu::BlendState> {
     use wgpu::BlendFactor as F;
     let component = |src, dst| wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation: wgpu::BlendOperation::Add };
     let pair = |color: wgpu::BlendComponent, alpha: wgpu::BlendComponent| Some(wgpu::BlendState { color, alpha });

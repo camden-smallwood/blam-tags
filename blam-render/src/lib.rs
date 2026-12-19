@@ -1,6 +1,6 @@
 //! blam-render draws what blam-sim describes, with wgpu. It owns no window and no UI: a host hands it a
 //! device and a surface to draw into. Its layout follows Ares (the Halo 3 MCC source): `rasterizer`, `render`,
-//! `render_methods`, `gpu_particle`, `effects`, `cubemaps`, `sky_atm`, `decorators`, `structures`, `main`
+//! `render_methods`, `gpu_particle`, `effects`, `cubemaps`, `sky_atm`, `decorators`, `structures`, `interface`, `main`
 //! (screenshots) and `cache`; the shot harness is behind `test-support`.
 
 pub mod ai;
@@ -9,6 +9,7 @@ pub mod cubemaps;
 pub mod decorators;
 pub mod effects;
 pub mod gpu_particle;
+pub mod interface;
 // The explicit path keeps rustc from taking Ares' `main` module for a binary root (`special_module_name`).
 #[path = "main/mod.rs"]
 pub mod main;
