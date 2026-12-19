@@ -69,7 +69,10 @@ fn a_scoped_stop_reaches_only_its_emitter() {
     assert_eq!(started.len(), 2);
     let (a, b) = (started[0].0, started[1].0);
     assert_ne!(a, b);
-    let Some(WwiseOutput::Start(first)) = out.first() else { panic!("start") };
+    let first = out.iter().find_map(|output| match output {
+        WwiseOutput::Start(voice) => Some(voice),
+        _ => None,
+    }).expect("start");
     assert_eq!(first.fade_in_ms, 800.0);
     assert!(matches!(first.media.source, MediaSource::Wem { file_id: 828_956_482, location: WemLocation::Streamed, looping: true, .. }));
     assert_eq!(first.loops, blam_tags::audio::wwise::hirc_records::LoopCount::Infinite);
@@ -142,7 +145,7 @@ fn a_delayed_play_is_cancelled_by_a_stop() {
     let mut rt = runtime(g);
     let mut out = Vec::new();
     rt.post(rid(1), emitter(1), 1, "play", None, 0, &mut out);
-    assert!(out.is_empty());
+    assert_eq!(out, vec![WwiseOutput::Posted { playing: rid(1) }]);
     assert_eq!(rt.next_due(), Some(24_000));
     rt.stop_playing(rid(1), 0.0, 1_000, &mut out);
     assert!(starts(&out).is_empty());
@@ -417,6 +420,32 @@ fn an_external_source_plays_the_bound_file() {
         assert!(starts(&out).is_empty());
         assert_eq!(ended(&out), vec![(rid(serial), SilenceReason::MissingExternalSource)], "post {serial}");
     }
+}
+
+#[test]
+fn an_external_voice_requires_its_event_to_be_registered_at_post_time() {
+    use blam_sim::sound::sound_commands::ExternalSourceBinding;
+    let binding = ExternalSourceBinding {
+        cookie: 4_101_615_991, codec: 4, file_id: 3_999_326_682, variant: 0, voice_path: "voice.wav".to_owned(),
+    };
+    let mut rt = WwiseRuntime::new(WwiseConfig::default());
+    let mut out = Vec::new();
+    rt.banks_loading();
+    rt.post_external(rid(1), emitter(1), 1, "voice", Some(binding.clone()), Some(48_000), 0, &mut out);
+    rt.post(rid(2), emitter(1), 2, "ordinary", Some(48_000), 0, &mut out);
+    assert_eq!(ended(&out), vec![(rid(1), SilenceReason::UnknownEvent)]);
+    assert_eq!(rt.waiting_posts(), 1);
+    let mut voice = sound(100, binding.cookie, 0, &[]);
+    voice.source.plugin_id = 0x0008_0001;
+    let partial = graph(vec![HircObject::Sound(voice), play(50, 100, 0, 0), event_object(1, &[50])], &[]);
+    out.clear();
+    rt.set_partial_graph(partial, 10, &mut out);
+    assert!(starts(&out).is_empty(), "late registration must not resurrect the failed post");
+    rt.post_external(rid(3), emitter(1), 1, "voice", Some(binding.clone()), None, 11, &mut out);
+    rt.post_external(rid(4), emitter(1), 3, "absent", Some(binding), None, 12, &mut out);
+    assert_eq!(starts(&out).iter().map(|s| s.1).collect::<Vec<_>>(), vec![rid(3)]);
+    assert_eq!(ended(&out), vec![(rid(4), SilenceReason::UnknownEvent)]);
+    assert_eq!(rt.waiting_posts(), 1);
 }
 
 /// h2amp-ready.md #1 / h2amp-registration.md #1: readiness per bank. While

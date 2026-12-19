@@ -158,6 +158,18 @@ pub struct MediaRef {
     /// reports each crossing as `PlaybackFeedback::ChunkMarker`. Empty for
     /// every other title and for a recording with no marker chunk.
     pub marker_chunk_ends: Arc<[f32]>,
+    /// Reach's authored chunk layout, including unmarked chunks. `Some`
+    /// identifies a Reach recording even when its loose language block is
+    /// empty; the runtime bank's `.fsb.info` layout takes precedence.
+    pub reach_chunks: Option<Arc<[ReachChunk]>>,
+}
+
+/// One Reach tag chunk. The end is a fraction of the decoded recording
+/// for the fixed-block PC encodings; runtime FMOD chunks use frame indices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReachChunk {
+    pub end: f32,
+    pub can_transition: bool,
 }
 
 impl MediaRef {
@@ -175,7 +187,7 @@ impl MediaRef {
     pub fn synthetic(label: &str, frames: u64, channels: u16, sample_rate: u32, hertz: f32) -> Self {
         let stamp = ResourceStamp { source: "synthetic".to_owned(), tag: label.to_owned(), ..ResourceStamp::default() };
         let id = Self::id_of(&stamp, 0, 0, 0);
-        MediaRef { id, source: MediaSource::Synthetic { frames, channels, sample_rate, hertz, amplitude: 0.25 }, stamp, label: label.to_owned(), pitch_range: 0, permutation: 0, marker_chunk_ends: Vec::new().into() }
+        MediaRef { id, source: MediaSource::Synthetic { frames, channels, sample_rate, hertz, amplitude: 0.25 }, stamp, label: label.to_owned(), pitch_range: 0, permutation: 0, marker_chunk_ends: Vec::new().into(), reach_chunks: None }
     }
 
     /// The same recording for an explicit audition: an FMOD subsound keeps
@@ -188,6 +200,7 @@ impl MediaRef {
             && !*audition
         {
             *audition = true;
+            media.reach_chunks = None;
             let mut h = StableHasher::default();
             h.u64(self.id.0).str("audition");
             media.id = MediaId(h.finish());

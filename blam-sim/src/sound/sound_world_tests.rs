@@ -1878,6 +1878,38 @@ fn the_bank_load_names_the_zone_set_and_follows_the_sounds() {
     assert!(grown.ops.iter().any(|op| matches!(op, SoundOp::LoadBanks { sounds, .. } if sounds.len() == 2)), "{:?}", grown.ops);
 }
 
+/// A language change replaces the bank demand without restarting a live
+/// loop (retirement.md §1). A combined edit must publish the new inputs
+/// together, even when the previous language has already been changed once.
+#[test]
+fn wwise_reconcile_loads_the_new_language_without_reposting_a_live_loop() {
+    let mut plan = wwise_plan();
+    plan.settings.language = Some("english(us)".to_owned());
+    plan.zone_set = Some(3);
+    plan.owners = vec![owner(0, [5.0, 0.0, 0.0])];
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan.clone()));
+    let mut clock = WorldClock::new(60.0);
+    let installed = advance(&mut world, &mut clock, &[], &[]);
+    let request = posted(&installed, "play_ac")[0];
+    world.feedback(&[PlaybackFeedback::WwisePosted { request, frame: 0 }]);
+
+    for (language, zone) in [(Some("german"), 3), (Some("french(france)"), 4), (None, 4)] {
+        plan.settings.language = language.map(str::to_owned);
+        plan.zone_set = Some(zone);
+        let changed = world.reconcile(Arc::new(plan.clone()));
+        let loads: Vec<_> = changed.ops.iter().filter_map(|op| match op {
+            SoundOp::LoadBanks { language, zone_set, .. } => Some((language.as_deref(), *zone_set)),
+            _ => None,
+        }).collect();
+        assert_eq!(loads, vec![(language, Some(zone))], "{:?}", changed.ops);
+        assert!(post_names(&changed).is_empty(), "the live loop must not restart");
+        assert!(changed.ops.iter().all(|op| !stops(op, request)), "the live post must not stop");
+        assert!(world.live.contains_key(&request));
+        let unchanged = world.reconcile(Arc::new(plan.clone()));
+        assert!(!unchanged.ops.iter().any(|op| matches!(op, SoundOp::LoadBanks { .. })));
+    }
+}
+
 fn device_plan() -> Arc<SoundPlan> {
     use crate::sound::game_sound::DeviceSounds;
     let mut p = SoundPlan::empty(GAME);
@@ -2095,6 +2127,116 @@ fn a_wwise_cooldown_blocks_reposts_within_its_interval() {
     assert_eq!(posts(&after), 1, "past the interval");
 }
 
+#[test]
+fn wwise_cooldowns_reserve_one_hundred_slots_in_instance_order_before_posts() {
+    for game in [GameId::Halo4, GameId::Halo2Amp] {
+        let mut plan = SoundPlan::empty(game);
+        let definition = |i: u32| {
+            let mut sound = SoundDefinition::empty(&format!(r"sound\effect_{i:03}"), game);
+            sound.events.cooldown = true;
+            sound.events.dont_play_time_s = 2.0;
+            Arc::new(sound)
+        };
+        // Reverse lexical order. Neither unflagged tags nor registering an
+        // existing instance twice can take a slot away from the last sound.
+        plan.insert_sound(Arc::new(SoundDefinition::empty("sound\\unlimited", game)));
+        for id in (0..=100).rev() {
+            plan.insert_sound(definition(id));
+        }
+        plan.insert_sound(definition(80));
+        let mut world = SoundWorld::new(world_id(), Arc::new(plan.clone()));
+        assert_eq!(world.event_slots.len(), 100);
+        let early = TickTime::at(Tick(1));
+        assert!(world.event_cooldown_post(&definition(0), early), "the first post is for the overflow tag");
+        assert!(world.event_cooldown_post(&definition(0), early));
+        assert!(!world.event_cooldown_post(&definition(1), early));
+        assert!(!world.event_cooldown_post(&definition(100), early));
+        assert!(world.event_last_post.is_empty());
+        assert!(world.event_cooldown_post(&definition(1), TickTime::at(Tick(180))));
+        assert!(!world.event_cooldown_post(&definition(1), TickTime::at(Tick(181))));
+        // A synchronized tag order can differ from the initial load.
+        plan.wwise_cooldown_order.reverse();
+        world.reconcile(Arc::new(plan));
+        assert!(world.event_cooldown_post(&definition(100), early));
+        assert!(!world.event_cooldown_post(&definition(0), early));
+        assert!(!world.event_cooldown_post(&definition(1), TickTime::at(Tick(182))));
+    }
+}
+
+#[test]
+fn wwise_environment_cues_do_not_invent_an_external_voice_selection() {
+    use crate::sound::sound_definitions::ExternalVoiceVariant;
+    for game in [GameId::Halo4, GameId::Halo2Amp] {
+        let mut plan = SoundPlan::empty(game);
+        for (name, external, has_row) in [("ordinary", false, false), ("empty", true, false), ("voice", true, true)] {
+            let mut sound = SoundDefinition::empty(name, game);
+            sound.events.event = Some("enter".into());
+            sound.events.external_source = external;
+            sound.events.override_external_event = has_row;
+            if has_row {
+                sound.events.voice_variants.push(ExternalVoiceVariant {
+                    flags: 0, voice_path: "voice.wav".into(), file_id: 47, duration_s: 1.0, skip_fraction: 0.0,
+                });
+            }
+            plan.insert_sound(Arc::new(sound));
+        }
+        let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+        let mut batch = world.batch();
+        for entry in [true, false] {
+            for name in ["empty", "voice", "ordinary"] {
+                world.environment_cue(name, 0, entry, &mut batch);
+            }
+        }
+        assert_eq!(post_names(&batch), ["enter", "enter"]);
+        assert_eq!(recorded(&world, SilenceReason::MissingMedia).len(), 1);
+        assert_eq!(recorded(&world, SilenceReason::InputUnavailable).len(), 1);
+        assert!(world.delayed_posts.is_empty());
+    }
+}
+
+#[test]
+fn an_indexed_wwise_cooldown_does_not_need_a_playable_scene_definition() {
+    for game in [GameId::Halo4, GameId::Halo2Amp] {
+        let mut plan = SoundPlan::empty(game);
+        let mut sound = SoundDefinition::empty("sound\\used", game);
+        sound.events.cooldown = true;
+        sound.events.dont_play_time_s = 1.0;
+        plan.insert_sound(Arc::new(sound.clone()));
+        let early = TickTime::at(Tick(1));
+        let mut world = SoundWorld::new(world_id(), Arc::new(plan.clone()));
+        assert!(!world.event_cooldown_post(&sound, early));
+        // A supplied native index also counts the hundred flagged sounds
+        // before the one this level requests. No need to load their banks.
+        plan.wwise_cooldown_order = (0..100).map(|i| format!("sound\\other_{i}")).chain([sound.path.clone()]).collect();
+        world.reconcile(Arc::new(plan));
+        assert_eq!(world.event_slots.len(), 100);
+        assert_eq!(world.plan.sounds.len(), 1);
+        assert!(world.event_cooldown_post(&sound, early));
+    }
+}
+
+#[test]
+fn h2amp_late_cooldown_registration_claims_a_free_slot_before_testing_time() {
+    let game = GameId::Halo2Amp;
+    let mut plan = SoundPlan::empty(game);
+    let definition = |i| {
+        let mut sound = SoundDefinition::empty(&format!(r"sound\late_{i}"), game);
+        sound.events.cooldown = true;
+        sound.events.dont_play_time_s = 1.0;
+        Arc::new(sound)
+    };
+    for i in 0..99 {
+        plan.insert_sound(definition(i));
+    }
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+    let start = TickTime::at(Tick(0));
+    assert!(!world.event_cooldown_post(&definition(99), start));
+    assert!(world.event_cooldown_post(&definition(100), start));
+    assert!(!world.event_cooldown_post(&definition(99), start));
+    assert_eq!(world.event_slots.len(), 100);
+    assert!(world.event_last_post.is_empty());
+}
+
 /// external-tags.md §2–§4: an `is external source` sound posts the
 /// generic 3D voice event (or, with the override, its primary event, never
 /// the player event) and binds a variant's file id to the
@@ -2105,7 +2247,7 @@ fn external_voices_post_their_event_and_bind_a_variant() {
     assert_eq!(crate::sound::sound_media::wwise_short_id("external_voice"), EXTERNAL_VOICE_COOKIE);
     let path = "combat\\masterchief\\default\\09_involuntary\\ass_grabbed\\master_chief_ass_grabber01.wav";
     let variant = ExternalVoiceVariant { flags: 0, voice_path: path.to_owned(), file_id: external_voice_file_id(path), duration_s: 0.418, skip_fraction: 0.0 };
-    for (override_event, expected) in [(true, "play_euv61_masterchief3d"), (false, "play_external_voice_3D")] {
+    for (override_event, world_space, expected) in [(true, false, "play_euv61_masterchief3d"), (false, false, "play_external_voice_3D"), (false, true, "play_external_voice_2D")] {
         let events = SoundEvents {
             event: Some("play_euv61_masterchief3d".into()),
             player_event: Some("play_player_line".into()),
@@ -2117,8 +2259,12 @@ fn external_voices_post_their_event_and_bind_a_variant() {
         };
         let mut p = wwise_plan();
         p.insert_sound(wwise_sound("sound\\fx_body", events));
-        p.effect_sounds.insert("fx\\a".to_owned(), Arc::new(vec![effect_part("fx\\a", 0, 0, "sound\\fx_body", false)]));
-        p.owners = vec![bare_owner(0, [0.0; 3])];
+        let mut part = effect_part("fx\\a", 0, 0, "sound\\fx_body", false);
+        part.world_space = world_space;
+        p.effect_sounds.insert("fx\\a".to_owned(), Arc::new(vec![part]));
+        let mut owner = bare_owner(0, [0.0; 3]);
+        owner.kind = Some(ObjectTypeKey::from(ObjectType::Scenery));
+        p.owners = vec![owner];
         let mut world = SoundWorld::new(world_id(), Arc::new(p));
         let mut clock = WorldClock::new(60.0);
         advance(&mut world, &mut clock, &[], &[]);
@@ -2133,36 +2279,164 @@ fn external_voices_post_their_event_and_bind_a_variant() {
     }
 }
 
-/// H4 `0x140209B70`: an impulse no producer hands a variant selection
-/// carries variant 0, and the dispatch (`0x1400D10C8`) binds that row: a
-/// first row without a voice path binds nothing (recorded `MissingMedia`)
-/// though a later row names one, and with both named the first binds,
-/// whichever owner posts it.
+/// H4 `0x140209B70` / H2AMP `0x140205800`: an impulse without a selection
+/// carries variant 0. An unusable first descriptor is silent
+/// (`MissingMedia`) even if a later row names a file.
 #[test]
 fn external_voices_bind_variant_zero_without_a_selection() {
     use crate::sound::sound_definitions::{ExternalVoiceVariant, SoundEvents, external_voice_file_id};
     let path = |n: u32| format!("combat\\masterchief\\default\\09_involuntary\\ass_grabbed\\master_chief_ass_grabber0{n}.wav");
     let row = |p: String| ExternalVoiceVariant { flags: 0, file_id: if p.is_empty() { 0 } else { external_voice_file_id(&p) }, voice_path: p, duration_s: 0.5, skip_fraction: 0.0 };
     let post = |rows: Vec<ExternalVoiceVariant>, owners: u32| {
-        let events = SoundEvents { event: Some("play_euv61_masterchief3d".into()), max_radius: 20.0, external_source: true, voice_variants: rows, ..SoundEvents::default() };
+        let events = SoundEvents {
+            event: Some("play_override".into()),
+            fallback_event: Some("play_fallback".into()),
+            max_radius: 20.0,
+            dont_play_time_s: 10.0,
+            cooldown: true,
+            delay_if_bank_missing: true,
+            external_source: true,
+            override_external_event: true,
+            voice_variants: rows,
+            ..SoundEvents::default()
+        };
         let mut p = wwise_plan();
         p.insert_sound(wwise_sound("sound\\fx_body", events));
         p.effect_sounds.insert("fx\\a".to_owned(), Arc::new(vec![effect_part("fx\\a", 0, 0, "sound\\fx_body", false)]));
-        p.owners = (0..owners).map(|i| bare_owner(i, [i as f32, 0.0, 0.0])).collect();
+        p.owners = (0..owners)
+            .map(|i| {
+                let mut owner = bare_owner(i, [i as f32, 0.0, 0.0]);
+                owner.kind = Some(ObjectTypeKey::from(ObjectType::Scenery));
+                owner
+            })
+            .collect();
         let mut world = SoundWorld::new(world_id(), Arc::new(p));
         let mut clock = WorldClock::new(60.0);
         advance(&mut world, &mut clock, &[], &[]);
         let batch = advance_events(&mut world, &mut clock, 6, &[], &[], (0..owners).map(|i| (i, entered("fx\\a", 0, 0))).collect());
         let requests: Vec<RequestId> = batch.ops.iter().filter_map(|op| if let SoundOp::PostEvent { request, .. } = op { Some(*request) } else { None }).collect();
-        assert_eq!(requests.len(), owners as usize, "{:?}", batch.ops);
-        let bound: Vec<Option<(usize, u32)>> = requests.iter().map(|r| world.external_source(*r).map(|b| (b.variant, b.file_id))).collect();
+        assert!(recorded(&world, SilenceReason::GameLimit).is_empty());
+        assert!(world.event_last_post.is_empty());
+        assert!(world.delayed_posts.is_empty());
+        let bound: Vec<_> = requests.into_iter().map(|r| {
+            let b = world.external_source(r).expect("every external post has a descriptor");
+            (b.variant, b.file_id)
+        }).collect();
         (bound, recorded(&world, SilenceReason::MissingMedia))
     };
-    let (bound, missing) = post(vec![row(String::new()), row(path(2))], 1);
-    assert_eq!(bound, vec![None], "row 0 has no path; row 1 is not drawn");
-    assert!(missing.iter().any(|d| d.contains("variant 0")), "{missing:?}");
+    let mut invalid = row(path(1));
+    invalid.file_id = 0;
+    for rows in [vec![], vec![row(String::new()), row(path(2))], vec![invalid, row(path(2))]] {
+        let (bound, missing) = post(rows, 1);
+        assert!(bound.is_empty(), "an absent or unusable row 0 must not post");
+        assert!(missing.iter().any(|d| d.contains("variant 0")), "{missing:?}");
+    }
     let (bound, _) = post(vec![row(path(1)), row(path(2)), row(path(3))], 4);
-    assert!(bound.iter().all(|b| *b == Some((0, external_voice_file_id(&path(1))))), "{bound:?}");
+    assert_eq!(bound, vec![(0, external_voice_file_id(&path(1))); 4]);
+}
+
+#[test]
+fn external_impulses_skip_cooldown_and_do_not_fallback_or_queue() {
+    use crate::sound::sound_definitions::{ExternalVoiceVariant, SoundEvents, external_voice_file_id};
+    let path = "sound\\line";
+    let ordinary_path = "sound\\ordinary";
+    let voice_path = "dialogue\\line.wav";
+    let variant = ExternalVoiceVariant { flags: 0, voice_path: voice_path.into(), file_id: external_voice_file_id(voice_path), duration_s: 0.5, skip_fraction: 0.0 };
+    for game in [GameId::Halo4, GameId::Halo2Amp] {
+        for delay_if_bank_missing in [false, true] {
+            let events = SoundEvents {
+                player_event: Some("play_player".into()),
+                fallback_event: Some("play_fallback".into()),
+                external_source: true,
+                // A zero override ID uses the generic external event.
+                override_external_event: true,
+                voice_variants: vec![variant.clone()],
+                dont_play_time_s: 10.0,
+                cooldown: true,
+                delay_if_bank_missing,
+                ..SoundEvents::default()
+            };
+            let mut plan = SoundPlan::empty(game);
+            let mut root = bare_owner(0, [0.0; 3]);
+            root.locator = OwnerLocator::Standalone { path: "objects\\biped".into() };
+            root.level_object = None;
+            root.kind = Some(ObjectTypeKey::from(ObjectType::Biped));
+            plan.owners = vec![root];
+            plan.settings.player_controlled = true;
+            let mut sound = SoundDefinition::empty(path, game);
+            sound.events = events;
+            plan.insert_sound(Arc::new(sound));
+            let mut ordinary = SoundDefinition::empty(ordinary_path, game);
+            ordinary.events = SoundEvents {
+                event: Some("play_ordinary".into()),
+                override_external_event: true,
+                dont_play_time_s: 10.0,
+                cooldown: true,
+                ..SoundEvents::default()
+            };
+            plan.insert_sound(Arc::new(ordinary));
+            let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+            let mut clock = WorldClock::new(60.0);
+            advance(&mut world, &mut clock, &[], &[]);
+            assert!(world.is_player(0));
+
+            let role = world.role(world.owners[0].id, ProducerKind::Effect, 0, 0);
+            let impulse = ImpulseSource { object_impulse: Some(ObjectImpulse { combiner: false, origin_point: false, entry_world_point: false }), ..ImpulseSource::default() };
+            let mut batch = SoundBatch::new(world.id);
+            let emitter = world.impulse_from(0, path, None, TickTime::at(Tick(6)), role, 0.0, ImpulseSource::default(), &mut batch);
+            assert!(emitter.is_none(), "{game:?}: the same tag on a direct emitter has a cooldown");
+            let ordinary = world.impulse_from(0, ordinary_path, None, TickTime::at(Tick(6)), role, 0.0, impulse, &mut batch);
+            assert!(ordinary.is_none(), "{game:?}: the override flag alone does not exempt an impulse");
+            let mut failures = Vec::new();
+            for (tick, reason) in [(6, SilenceReason::UnknownEvent), (7, SilenceReason::BankUnavailable)] {
+                let request = world.impulse_from(0, path, None, TickTime::at(Tick(tick)), role, 0.0, impulse, &mut batch).expect("queued external impulse");
+                failures.push(PlaybackFeedback::Ended { request, reason, frame: 0 });
+            }
+            assert_eq!(posted(&batch, "play_external_voice_3D").len(), 2, "{game:?}: {:?}", batch.ops);
+            assert!(posted(&batch, "play_player").is_empty());
+            assert!(world.event_last_post.is_empty(), "external attempts never stamp the timer");
+
+            let failed = world.feedback(&failures);
+            assert!(!failed.ops.iter().any(|op| matches!(op, SoundOp::PostEvent { .. })));
+            assert!(world.delayed_posts.is_empty());
+
+            let mut emitter_batch = SoundBatch::new(world.id);
+            let at = TickTime::at(Tick(660));
+            let direct = world.impulse_from(0, path, None, at, role, 0.0, ImpulseSource::default(), &mut emitter_batch).expect("direct emitter past cooldown");
+            assert_eq!(posted(&emitter_batch, "play_player"), vec![direct]);
+            assert!(world.external_source(direct).is_none());
+            let ordinary = world.impulse_from(0, ordinary_path, None, at, role, 0.0, impulse, &mut emitter_batch).expect("ordinary impulse past cooldown");
+            assert_eq!(posted(&emitter_batch, "play_ordinary"), vec![ordinary]);
+            assert!(world.external_source(ordinary).is_none());
+
+            let retry = world.feedback(&[PlaybackFeedback::Ended { request: direct, reason: SilenceReason::UnknownEvent, frame: 0 }]);
+            assert_eq!(world.delayed_posts.is_empty(), !delay_if_bank_missing);
+            assert_eq!(posted(&retry, "play_fallback").is_empty(), delay_if_bank_missing);
+        }
+    }
+}
+
+#[test]
+fn external_flagged_loop_starts_use_the_normal_event_and_cooldown() {
+    use crate::sound::sound_definitions::SoundEvents;
+    let mut plan = wwise_plan();
+    plan.insert_sound(wwise_sound("sound\\ac_in", SoundEvents {
+        event: Some("play_ac".into()),
+        external_source: true,
+        dont_play_time_s: 1.0,
+        cooldown: true,
+        ..SoundEvents::default()
+    }));
+    plan.owners = vec![owner(0, [5.0, 0.0, 0.0])];
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+    let mut clock = WorldClock::new(60.0);
+    let first = advance(&mut world, &mut clock, &[], &[]);
+    assert!(!first.ops.iter().any(|op| matches!(op, SoundOp::PostEvent { .. })));
+    assert!(recorded(&world, SilenceReason::GameLimit).iter().any(|detail| detail.contains("don't play time")));
+    let (after, _) = updates_until_reposted(&mut world, &mut clock, "play_ac");
+    assert_eq!(after, 110);
+    assert!(world.external_sources.is_empty());
+    assert!(recorded(&world, SilenceReason::MissingMedia).is_empty());
 }
 
 /// Reach layer tracks and marker waits have no producer in the preview:
@@ -2213,6 +2487,71 @@ fn cue_at(graph: &str, animation: u16) -> StepEventKind {
     StepEventKind::AnimationCue { graph: graph.to_owned(), animation, frame: 10, table: crate::game::world_clock::AnimationCueTable::Sound, index: 0, reverse: false }
 }
 
+#[test]
+fn wwise_animation_fallback_keeps_the_occurrence_and_can_be_interrupted() {
+    for kind in [ObjectType::Biped, ObjectType::Scenery] {
+        let mut plan = (*cue_plan(GameId::Halo4, &[], false)).clone();
+        plan.owners[0] = bare_owner(0, [0.0; 3]);
+        plan.owners[0].kind = Some(kind.into());
+        plan.insert_sound(wwise_sound("sound\\fx_body", SoundEvents {
+            event: Some("play_cue".into()),
+            fallback_event: Some("play_cue_fallback".into()),
+            ..SoundEvents::default()
+        }));
+        let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+        let mut clock = WorldClock::new(60.0);
+        advance(&mut world, &mut clock, &[], &[]);
+        let first = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, cue_at("g", 0))]);
+        let primary = posted(&first, "play_cue")[0];
+        let occurrence = world.occurrence(primary).expect("a cue occurrence");
+        let failed = world.feedback(&[PlaybackFeedback::Ended { request: primary, reason: SilenceReason::UnknownEvent, frame: 0 }]);
+        let fallback = posted(&failed, "play_cue_fallback")[0];
+        assert_eq!(world.occurrence(fallback), Some(occurrence));
+        let interrupted = world.interrupt_placed_animations([occurrence.role.owner]);
+        assert!(interrupted.ops.iter().any(|op| matches!(op, SoundOp::CancelUnstarted { request } if *request == fallback)));
+    }
+}
+
+#[test]
+fn wwise_animation_interrupt_discards_delayed_posts_and_cancels_an_in_flight_retry() {
+    for retry_in_flight in [false, true] {
+        let mut plan = (*cue_plan(GameId::Halo4, &[], false)).clone();
+        plan.owners[0] = bare_owner(0, [0.0; 3]);
+        plan.owners[0].kind = Some(ObjectType::Biped.into());
+        plan.insert_sound(wwise_sound("sound\\fx_body", SoundEvents {
+            event: Some("play_cue".into()),
+            fallback_event: Some("play_cue_fallback".into()),
+            delay_if_bank_missing: true,
+            ..SoundEvents::default()
+        }));
+        let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+        let mut clock = WorldClock::new(60.0);
+        advance(&mut world, &mut clock, &[], &[]);
+        let first = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, cue_at("g", 0))]);
+        let primary = posted(&first, "play_cue")[0];
+        let occurrence = world.occurrence(primary).expect("a cue occurrence");
+        let unavailable = |request| PlaybackFeedback::Ended { request, reason: SilenceReason::BankUnavailable, frame: 0 };
+        assert!(post_names(&world.feedback(&[unavailable(primary)])).is_empty());
+        assert_eq!(world.delayed_posts.len(), 1);
+        let retry = if retry_in_flight {
+            let batch = advance_events(&mut world, &mut clock, 10, &[], &[], Vec::new());
+            let request = posted(&batch, "play_cue")[0];
+            assert_eq!(world.occurrence(request), Some(occurrence));
+            Some(request)
+        } else {
+            None
+        };
+        let interrupted = world.interrupt_placed_animations([occurrence.role.owner]);
+        assert!(world.delayed_posts.is_empty());
+        if let Some(retry) = retry {
+            assert!(interrupted.ops.iter().any(|op| matches!(op, SoundOp::CancelUnstarted { request } if *request == retry)));
+            assert!(post_names(&world.feedback(&[unavailable(retry)])).is_empty());
+        }
+        let after = advance_events(&mut world, &mut clock, 60, &[], &[], Vec::new());
+        assert!(post_names(&after).is_empty(), "neither a retry nor the expiry fallback survives the interruption");
+    }
+}
+
 /// `cue_plan`'s clip `a` (graph `g`), a second clip `b` of the same graph,
 /// and an inherited parent graph's clip with the same local index, row and
 /// frame as `a`. The owner plays graph `g`, as a planned owner carries the
@@ -2252,9 +2591,13 @@ fn cue_occurrences_count_laps_and_reject_a_replaced_clip() {
     assert_eq!((oa.generation, oa.lap), (0, 0));
     assert_eq!((ob.generation, ob.lap), (0, 1), "the row again is the next lap");
     let replaced = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, cue_at("g", 1))]);
-    let mut dropped = cancelled(&replaced);
-    dropped.sort();
+    let dropped: Vec<_> = replaced.ops.iter().filter_map(|op| match op {
+        SoundOp::CancelUnstarted { request } => Some(*request),
+        _ => None,
+    }).collect();
     assert_eq!(dropped, vec![a, b], "the old clip's pending one-shots are rejected");
+    assert!(cancelled(&replaced).is_empty(), "a cue already playing on the renderer must not be cut");
+    world.feedback(&[ended(a), ended(b)]);
     let c = start_ops(&replaced)[0].0;
     assert_eq!(world.occurrence(c).map(|o| (o.generation, o.lap)), Some((1, 0)));
     // A seek is a new generation too.
@@ -2263,6 +2606,144 @@ fn cue_occurrences_count_laps_and_reject_a_replaced_clip() {
     let after = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, cue_at("g", 1))]);
     let d = start_ops(&after)[0].0;
     assert_eq!(world.occurrence(d).map(|o| (o.generation, o.lap)), Some((2, 0)));
+}
+
+#[test]
+fn halo2_audition_interrupt_cancels_held_and_scheduled_cues_without_cutting_voices() {
+    let mut plan = (*cue_plan(GameId::Halo2, &[], false)).clone();
+    // Halo 2 drops a discard-class miss at the first pending scan. A
+    // postponing class keeps the cue held until playback or interruption.
+    let mut class = SoundClass::unlimited(0, "unit_dialog", 1.0, 50.0);
+    class.cache_miss_mode = CacheMissMode::Postpone;
+    Arc::make_mut(&mut plan.classes).classes = vec![class];
+    plan.insert_sound(sound_in(GameId::Halo2, "sound\\fx_body", 3, Some(0)));
+    plan.owners = vec![bare_owner(0, [5.0, 0.0, 0.0]), bare_owner(1, [6.0, 0.0, 0.0])];
+    let media: Vec<_> = plan.media.iter().map(|media| media.id).collect();
+    assert!(!media.is_empty());
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+    let mut clock = WorldClock::new(60.0);
+    advance(&mut world, &mut clock, &[], &[]);
+    let owner = world.placed_owner_ids().find(|(index, _)| *index == 0).unwrap().1;
+
+    let first = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, cue_at("g", 0))]);
+    let playing = start_ops(&first)[0].0;
+    let started = |request| PlaybackFeedback::PieceStarted { request, generation: QueueGeneration(0), seq: 0, frame: 0 };
+    world.feedback(&[started(playing)]);
+    let next = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, cue_at("g", 0))]);
+    let scheduled = start_ops(&next)[0].0;
+    let previous_generation = world.occurrence(scheduled).unwrap().generation;
+
+    world.media_pending.extend(media.iter().copied());
+    let waiting = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, cue_at("g", 0)), (1, cue_at("g", 0))]);
+    assert!(start_ops(&waiting).is_empty());
+    assert_eq!(world.held.len(), 2, "both owners wait for pending media");
+    let held = world.held.iter().find(|h| h.role.owner == owner).unwrap().request;
+    let peer = world.held.iter().find(|h| h.role.owner != owner).unwrap().request;
+
+    let stop = world.interrupt_placed_animations([owner]);
+    assert!(matches!(stop.ops.as_slice(), [SoundOp::CancelUnstarted { request }] if *request == scheduled));
+    assert!(!world.held.iter().any(|h| h.request == held));
+    assert!(world.live[&playing].started);
+    // The renderer can report a start that won the race with cancellation.
+    world.feedback(&[started(scheduled)]);
+    assert!(world.live[&scheduled].started);
+    let mut newly_ready = Vec::new();
+    for media in media {
+        let ready = world.feedback(&[PlaybackFeedback::MediaReady { media, frames: 4800, channels: 1, sample_rate: 48_000 }]);
+        newly_ready.extend(starts(&ready).into_iter().map(|(request, _)| request));
+    }
+    assert_eq!(newly_ready, [peer], "only the other owner's held cue can start");
+
+    let replay = world.interrupt_placed_animations([owner]);
+    assert!(replay.ops.is_empty(), "the two voices that began are left running");
+    let same_clip = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, cue_at("g", 0))]);
+    let successor = start_ops(&same_clip)[0].0;
+    let occurrence = world.occurrence(successor).unwrap();
+    assert_eq!((occurrence.generation, occurrence.lap), (previous_generation + 2, 0));
+    world.feedback(&[ended(scheduled)]);
+    assert!(world.live.contains_key(&successor), "old feedback cannot retire the new cue");
+}
+
+#[test]
+fn halo2_capped_audition_replay_resolves_scheduled_cue_before_admission() {
+    // A young incumbent blocks admission; an eligible incumbent would be
+    // evicted. Neither decision is final while cancellation is in flight.
+    for (preemption_ms, start_wins, wait_for_media) in [(60_000, false, false), (60_000, true, false), (1, false, true)] {
+        let mut plan = (*cue_plan(GameId::Halo2, &[], false)).clone();
+        let mut class = SoundClass::unlimited(0, "unit_dialog", 1.0, 50.0);
+        class.max_sounds_per_object = 1;
+        class.preemption_time_ms = preemption_ms;
+        class.cache_miss_mode = if wait_for_media { CacheMissMode::Postpone } else { CacheMissMode::Discard };
+        Arc::make_mut(&mut plan.classes).classes = vec![class];
+        let sound = sound_in(GameId::Halo2, "sound\\fx_body", 3, Some(0));
+        let media: Vec<_> = sound.media.iter().map(|media| media.id).collect();
+        plan.insert_sound(sound);
+        plan.owners = vec![bare_owner(0, [5.0, 0.0, 0.0]), bare_owner(1, [6.0, 0.0, 0.0])];
+
+        let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+        let mut clock = WorldClock::new(60.0);
+        advance(&mut world, &mut clock, &[], &[]);
+        let owner = world.placed_owner_ids().find(|(index, _)| *index == 0).unwrap().1;
+        let first = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, cue_at("g", 0))]);
+        let scheduled = start_ops(&first)[0].0;
+        let generation = world.occurrence(scheduled).unwrap().generation;
+        let stop = world.interrupt_placed_animations([owner]);
+        assert!(matches!(stop.ops.as_slice(), [SoundOp::CancelUnstarted { request }] if *request == scheduled));
+
+        if wait_for_media {
+            world.media_pending.extend(media.iter().copied());
+        }
+        let events = if wait_for_media { vec![(0, cue_at("g", 0))] } else { vec![(0, cue_at("g", 0)), (1, cue_at("g", 0))] };
+        let replay = advance_events(&mut world, &mut clock, 6, &[], &[], events);
+        let other_starts = starts(&replay);
+        assert_eq!(other_starts.len(), usize::from(!wait_for_media));
+        assert!(other_starts.iter().all(|(_, role)| role.owner != owner), "another owner's admission is independent");
+        assert!(cancelled(&replay).is_empty());
+        assert_eq!(world.held.len(), 1);
+        let successor = world.held[0].request;
+        if wait_for_media {
+            for media in media {
+                let ready = world.feedback(&[PlaybackFeedback::MediaReady { media, frames: 4800, channels: 1, sample_rate: 48_000 }]);
+                assert!(starts(&ready).is_empty());
+                assert!(cancelled(&ready).is_empty(), "media readiness cannot cause an unconditional cancel");
+            }
+        } else {
+            let waiting = advance_events(&mut world, &mut clock, 6, &[], &[], Vec::new());
+            assert!(starts(&waiting).is_empty());
+            assert!(cancelled(&waiting).is_empty());
+            assert!(recorded(&world, SilenceReason::Expired).is_empty(), "a renderer acknowledgement is not a cache miss");
+        }
+        assert!(world.held[0].cancel_wait);
+        assert!(world.admission.channel_of(scheduled.serial).is_some());
+        assert!(world.admission.channel_of(successor.serial).is_none());
+        assert!(recorded(&world, SilenceReason::GameLimit).is_empty(), "no final refusal while the race is unresolved");
+
+        let result = if start_wins {
+            PlaybackFeedback::PieceStarted { request: scheduled, generation: QueueGeneration(0), seq: 0, frame: 0 }
+        } else {
+            PlaybackFeedback::Ended { request: scheduled, reason: SilenceReason::Cancelled, frame: 0 }
+        };
+        let settled = world.feedback(&[result]);
+        assert!(cancelled(&settled).is_empty());
+        assert!(world.held.is_empty());
+        if start_wins {
+            assert!(starts(&settled).is_empty(), "the playing cue still occupies the capped slot");
+            assert!(world.live[&scheduled].started);
+            assert!(world.admission.channel_of(scheduled.serial).is_some());
+            assert_eq!(recorded(&world, SilenceReason::GameLimit).len(), 1);
+        } else {
+            let successor_starts = start_ops(&settled);
+            assert_eq!(successor_starts.len(), 1);
+            assert_eq!(successor_starts[0].0, successor);
+            assert!(successor_starts[0].2 >= world.now);
+            assert_eq!(world.occurrence(successor).map(|o| (o.generation, o.lap)), Some((generation + 1, 0)));
+            assert!(!world.live.contains_key(&scheduled));
+            assert!(world.admission.channel_of(successor.serial).is_some());
+            let late = world.feedback(&[ended(scheduled)]);
+            assert!(starts(&late).is_empty());
+            assert!(world.admission.channel_of(successor.serial).is_some());
+        }
+    }
 }
 
 /// inherited-audio.md #3: a cue is matched by its supplying graph and clip;
@@ -2486,6 +2967,73 @@ fn world_space_effect_parts_stay_where_they_fired() {
     assert_eq!(distance(d), Some(5.0));
     assert_eq!(distance(a), Some(20.0));
     assert_eq!(world.occurrence(d).map(|o| (o.generation, o.lap)), Some((0, 0)));
+}
+
+#[test]
+fn wwise_world_space_effect_fallback_keeps_its_onset_marker_while_attached_parts_follow() {
+    let mut plan = SoundPlan::empty(GameId::Halo4);
+    let mut root = bare_owner(0, [3.0, 0.0, 0.0]);
+    root.locator = OwnerLocator::Standalone { path: "objects\\biped".into() };
+    root.level_object = None;
+    root.kind = Some(ObjectType::Biped.into());
+    plan.owners = vec![root];
+    plan.settings.player_controlled = true;
+    let mut parts = Vec::new();
+    for (part, detached, path, event, player) in [
+        (0, true, "sound\\detached", "play_detached", "play_player_detached"),
+        (1, false, "sound\\attached", "play_attached", "play_player_attached"),
+    ] {
+        plan.insert_sound(wwise_sound(path, SoundEvents {
+            event: Some(event.into()),
+            player_event: Some(player.into()),
+            fallback_event: detached.then(|| "play_detached_fallback".into()),
+            max_radius: 50.0,
+            dont_play_time_s: 0.5,
+            cooldown: true,
+            ..SoundEvents::default()
+        }));
+        let mut sound_part = effect_part("fx\\a", 0, part, path, false);
+        sound_part.location = Some("muzzle".into());
+        sound_part.world_space = detached;
+        parts.push(sound_part);
+    }
+    plan.effect_sounds.insert("fx\\a".into(), Arc::new(parts));
+
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+    let mut clock = WorldClock::new(60.0);
+    let pose = |origin, marker| OwnerPose {
+        owner: OwnerRef::Root,
+        transform: translation(origin, 0.0, 0.0),
+        markers: vec![("muzzle".into(), translation(marker, 0.0, 0.0))],
+        functions: Vec::new(),
+        node_zero: None,
+        teleported: false,
+        speed: None,
+    };
+    advance_events(&mut world, &mut clock, 60, &[], &[], Vec::new());
+    let fired = advance_events(&mut world, &mut clock, 6, &[pose(3.0, 5.0)], &[], vec![(0, entered("fx\\a", 0, 7))]);
+    let detached = posted(&fired, "play_player_detached")[0];
+    let attached = posted(&fired, "play_player_attached")[0];
+    let occurrence = world.occurrence(detached).expect("an effect occurrence");
+    assert_eq!(occurrence.role.owner, world.owners[0].id);
+    assert_eq!(occurrence.role.producer, ProducerKind::Effect);
+    assert_eq!(occurrence.generation, 7);
+
+    let moved = advance_events(&mut world, &mut clock, 6, &[pose(20.0, 25.0)], &[], vec![(0, entered("fx\\a", 0, 8))]);
+    assert!(post_names(&moved).is_empty(), "both ordinary effect posts are still in cooldown");
+    let distance = |request| moved.ops.iter().find_map(|op| match op {
+        SoundOp::SetSpatial { request: updated, spatial } if *updated == request => Some(spatial.distance),
+        _ => None,
+    });
+    assert_eq!(distance(detached), Some(5.0));
+    assert_eq!(distance(attached), Some(25.0));
+
+    let failed = world.feedback(&[PlaybackFeedback::Ended { request: detached, reason: SilenceReason::UnknownEvent, frame: 0 }]);
+    let fallback = posted(&failed, "play_detached_fallback")[0];
+    assert_eq!(world.occurrence(fallback), Some(occurrence));
+    assert!(failed.ops.iter().any(|op| matches!(op, SoundOp::PostEvent { request, voice, .. } if *request == fallback && voice.spatial.distance == 5.0)));
+    let moved = advance(&mut world, &mut clock, &[pose(30.0, 35.0)], &[]);
+    assert!(moved.ops.iter().any(|op| matches!(op, SoundOp::SetSpatial { request, spatial } if *request == fallback && spatial.distance == 5.0)));
 }
 
 /// effect-cadence.md #7, effect-producers.md #10: an effect loop slot is
@@ -2881,6 +3429,319 @@ fn halo2_object_impulses_take_their_roots_location() {
     assert_eq!(run(false, 0.0), (false, true, true), "any other: untracked");
 }
 
+/// The unit, its sound point and the listener can be in different
+/// clusters. Changing only the animation state must change audibility;
+/// the tracker itself fails only when the root has no cluster.
+#[test]
+fn halo2_user_animation_locates_the_impulse_at_its_marker_after_root_validation() {
+    use crate::sound::sound_scene::Halo2RootSphere;
+
+    let above = [0.0, 0.0, 5.0];
+    let below = [0.0, 0.0, -5.0];
+    let mut plan = SoundPlan::empty(GameId::Halo2);
+    plan.obstruction = Some(Arc::new(two_cluster_world(255)));
+    for (index, kind) in [ObjectType::Biped, ObjectType::Vehicle, ObjectType::Scenery].into_iter().enumerate() {
+        let mut o = bare_owner(index as u32, below);
+        o.kind = Some(kind.into());
+        o.markers.push(("head".to_owned(), translation(0.0, 0.0, 10.0)));
+        let sphere = Halo2RootSphere { transform: o.transform, node_zero: None, offset: [0.0; 3], shift: [0.0; 3], radius: 0.0 };
+        plan.halo2_root_spheres.insert(o.locator.clone(), sphere);
+        plan.owners.push(o);
+    }
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+    let mut clock = WorldClock::new(60.0);
+    advance_heard_events(&mut world, &mut clock, above, &[], &[], Vec::new());
+    let gate = |w: &SoundWorld, i: usize| {
+        let owner = &w.owners[i];
+        let point = SoundWorld::owner_point(owner, Some("head"));
+        assert_eq!(point, above);
+        w.h2_impulse_source_gate(owner, point)
+    };
+    assert!(matches!(gate(&world, 0), ClusterGate::Path(256.0)));
+    world.set_placed_user_animations([0, 1, 2]);
+    assert!(matches!(gate(&world, 0), ClusterGate::Open));
+    assert!(matches!(gate(&world, 1), ClusterGate::Open));
+    assert!(matches!(gate(&world, 2), ClusterGate::Path(256.0)), "scenery is not a unit");
+    assert!(matches!(world.h2_loop_source_gate(&world.owners[0]), ClusterGate::Path(256.0)));
+    assert!(matches!(world.h2_impulse_source_gate(&world.owners[0], [0.0; 3]), ClusterGate::Closed));
+    assert!(matches!(world.h2_root_location(&world.owners[0]), Some(Some(_))));
+    world.set_placed_user_animations([]);
+    assert!(matches!(gate(&world, 0), ClusterGate::Path(256.0)), "stop without a pose change");
+
+    world.set_placed_user_animations([0]);
+    let locator = world.owners[0].planned.locator.clone();
+    let obstruction = world.plan.obstruction.as_ref().unwrap();
+    world.h2_connections.insert(locator, H2RootConnection::update(None, [0.0; 3], 0.0, [0.0; 3], obstruction));
+    assert_eq!(world.h2_impulse_location(&world.owners[0], above), Some(None), "the marker cannot rescue a disconnected root");
+}
+
+/// The callback takes its node from before the animation update. Multiple
+/// cue frames in one update share it; placement then reads the new pose.
+#[test]
+fn halo2_scripted_cues_share_the_pre_advance_pose_then_follow_the_owner() {
+    let mut plan = (*cue_plan(GameId::Halo2, &[], false)).clone();
+    let mut unit = bare_owner(0, [1.0, 0.0, 0.0]);
+    unit.kind = Some(ObjectType::Biped.into());
+    unit.animation_graph = Some("g".to_owned());
+    let transform = unit.transform;
+    plan.owners = vec![unit];
+    // The two rows name distinct sounds. H2's same-moment check
+    // (0x42F400) refuses a second copy of one sound on this owner.
+    plan.insert_sound(sound_in(GameId::Halo2, "sound\\step", 1, None));
+    let cues = &mut Arc::make_mut(plan.animation_sounds.get_mut("g").unwrap()).cues;
+    cues[0].marker = Some("hand".into());
+    cues.push(crate::sound::game_sound::AnimationSoundCue {
+        frame: 11, ordinal: 1, sound: "sound\\step".into(), marker: Some("absent".into()), ..cues[0].clone()
+    });
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+    let mut clock = WorldClock::new(60.0);
+    advance(&mut world, &mut clock, &[], &[]);
+    world.set_placed_user_animations([0]);
+    let at = |x| translation(x, 0.0, 0.0);
+    world.set_placed_animation_cue_pose(0, vec![("Hand".into(), at(2.0)), ("hand".into(), at(7.0))], Some(at(3.0)));
+    let after = OwnerPose {
+        owner: OwnerRef::LevelObject(0), transform, markers: vec![("hand".into(), at(4.0))],
+        functions: Vec::new(), node_zero: Some(at(5.0)), teleported: false, speed: None,
+    };
+    let later = StepEventKind::AnimationCue {
+        graph: "g".to_owned(), animation: 0, frame: 11, table: crate::game::world_clock::AnimationCueTable::Sound, index: 1, reverse: false,
+    };
+    let batch = advance_heard_events(&mut world, &mut clock, [0.0; 3], &[after], &[], vec![(0, cue_at("g", 0)), (0, later)]);
+    let starts = start_ops(&batch);
+    assert_eq!(starts.len(), 2, "one start for each cue: {:?}", world.recent);
+    for (i, (request, _, _, voice)) in starts.iter().enumerate() {
+        assert_eq!(voice.spatial.distance, 2.0 + i as f32);
+        assert!(batch.ops.iter().any(|op|
+            matches!(op, SoundOp::SetSpatial { request: id, spatial } if id == request && spatial.distance == 4.0 + i as f32)
+        ));
+    }
+    let next = advance_heard_events(&mut world, &mut clock, [0.0; 3], &[], &[], vec![(0, cue_at("g", 0))]);
+    assert_eq!(start_ops(&next)[0].3.spatial.distance, 4.0, "the callback pose lasts only one advance");
+}
+
+/// The tracker can keep a playing voice attached to a connected root even
+/// while its marker passes through a gap between clusters. The range gate
+/// must react to the marker, including going back to the root on Stop.
+#[test]
+fn halo2_scripted_marker_crosses_a_cluster_boundary_on_a_playing_impulse() {
+    use crate::sound::sound_scene::Halo2RootSphere;
+
+    let mut plan = (*cue_plan(GameId::Halo2, &[], false)).clone();
+    let mut unit = bare_owner(0, [0.0, 0.0, -5.0]);
+    unit.kind = Some(ObjectType::Biped.into());
+    unit.animation_graph = Some("g".to_owned());
+    unit.markers.push(("head".into(), translation(0.0, 0.0, 10.0)));
+    let transform = unit.transform;
+    let sphere = Halo2RootSphere { transform, node_zero: None, offset: [0.0; 3], shift: [0.0; 3], radius: 0.0 };
+    plan.halo2_root_spheres.insert(unit.locator.clone(), sphere);
+    plan.owners = vec![unit];
+    plan.obstruction = Some(Arc::new(two_cluster_world(255)));
+    Arc::make_mut(plan.animation_sounds.get_mut("g").unwrap()).cues[0].marker = Some("head".into());
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+    let mut clock = WorldClock::new(60.0);
+    let listener = [2.0, 0.0, 5.0];
+    advance_heard_events(&mut world, &mut clock, listener, &[], &[], vec![]);
+    world.set_placed_user_animations([0]);
+    let posted = advance_heard_events(&mut world, &mut clock, listener, &[], &[], vec![(0, cue_at("g", 0))]);
+    let request = start_ops(&posted).first().expect("the cue posted an impulse").0;
+    world.feedback(&[PlaybackFeedback::PieceStarted { request, generation: QueueGeneration(0), seq: 0, frame: 0 }]);
+    let check = |world: &SoundWorld, heard| {
+        let live = &world.live[&request];
+        assert!(matches!(&live.kind, RequestKind::Impulse { owner: Some(0), marker: Some(name) } if name == "head"));
+        assert_eq!(world.one_shot_audible(live), Some(heard));
+        assert_eq!(live.inaudible_until_ms.is_none(), heard);
+        assert_eq!(world.placed_transform(0), Some(transform));
+    };
+    check(&world, true);
+    for z in [0.0, 5.0, 0.0] {
+        let pose = OwnerPose {
+            owner: OwnerRef::LevelObject(0), transform, markers: vec![("head".into(), translation(0.0, 0.0, z))],
+            functions: Vec::new(), node_zero: Some(transform), teleported: false, speed: None,
+        };
+        let batch = advance_heard_events(&mut world, &mut clock, listener, &[pose], &[], vec![]);
+        assert!(!batch.ops.iter().any(|op| matches!(op, SoundOp::Cancel { request: id, .. } if *id == request)));
+        check(&world, z > 0.0);
+    }
+    world.set_placed_user_animations([]);
+    advance_heard_events(&mut world, &mut clock, listener, &[], &[], vec![]);
+    check(&world, true);
+}
+
+#[test]
+fn halo2_reconcile_reconnects_remapped_and_replaced_roots_and_drops_old_geometry() {
+    use crate::sound::sound_scene::Halo2RootSphere;
+
+    let mut plan = SoundPlan::empty(GameId::Halo2);
+    plan.obstruction = Some(Arc::new(two_cluster_world(255)));
+    let make_owner = |row, z| {
+        let mut owner = bare_owner(row, [0.0, 0.0, z]);
+        owner.kind = Some(ObjectType::Biped.into());
+        owner.locator = OwnerLocator::Placement { source: "scenario".to_owned(), kind: ObjectType::Biped.into(), block_index: row };
+        owner
+    };
+    let spheres = |owners: &[PlannedOwner]| owners.iter().map(|o| {
+        let sphere = Halo2RootSphere { transform: o.transform, node_zero: None, offset: [0.0; 3], shift: [0.0; 3], radius: 0.0 };
+        (o.locator.clone(), sphere)
+    }).collect();
+    plan.owners = (0..4).map(|row| make_owner(row, 5.0)).collect();
+    plan.halo2_root_spheres = spheres(&plan.owners);
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan.clone()));
+    let mut clock = WorldClock::new(60.0);
+    advance(&mut world, &mut clock, &[], &[]);
+    let old_ids: HashMap<_, _> = world.placed_owner_ids().collect();
+    assert_eq!(world.h2_connections.values().filter(|c| c.location.is_some()).count(), 4);
+
+    let kind = ObjectType::Biped.into();
+    let edits = [
+        RowEdit::Deleted { source: "scenario".to_owned(), kind, block_index: 0 },
+        RowEdit::Inserted { source: "scenario".to_owned(), kind, block_index: 1 },
+        RowEdit::Replaced { source: "scenario".to_owned(), kind, block_index: 3 },
+    ];
+    plan.owners = (0..4).map(|row| make_owner(row, 0.0)).collect();
+    plan.halo2_root_spheres = spheres(&plan.owners);
+    plan.obstruction = Some(Arc::new(two_cluster_world(255)));
+    world.reconcile_with_edits(Arc::new(plan.clone()), &edits);
+    let new_ids: HashMap<_, _> = world.placed_owner_ids().collect();
+    assert_eq!(new_ids[&0], old_ids[&1], "the shifted owner keeps its sound identity");
+    assert_eq!(new_ids[&2], old_ids[&2]);
+    assert_ne!(new_ids[&3], old_ids[&3]);
+    world.set_placed_user_animations([0, 1, 2, 3]);
+    advance(&mut world, &mut clock, &[], &[]);
+    let location = |world: &SoundWorld, object| {
+        let index = world.find_owner(&OwnerRef::LevelObject(object)).unwrap();
+        world.h2_impulse_location(&world.owners[index], [0.0, 0.0, 5.0])
+    };
+    for object in [0, 1, 3] {
+        assert_eq!(location(&world, object), Some(None), "object {object} must connect as a new root");
+    }
+    assert_eq!(location(&world, 2), Some(Some(ClusterReference { bsp: 0, cluster: 0 })), "same root and spatial geometry retain the last valid connection");
+
+    let mut changed = two_cluster_world(255);
+    changed.bsps[0].leaf_clusters.swap(0, 1);
+    plan.obstruction = Some(Arc::new(changed));
+    world.reconcile(Arc::new(plan));
+    advance(&mut world, &mut clock, &[], &[]);
+    assert_eq!(location(&world, 2), Some(None), "a connection is invalid after its BSP's leaf-to-cluster map changes");
+}
+
+#[test]
+fn halo2_machine_impulses_take_the_door_portal_side_after_root_validation() {
+    use crate::sound::sound_obstruction::{ObstructionQuery, tests::h2_door_test_world};
+    use crate::sound::sound_scene::Halo2RootSphere;
+
+    let game = GameId::Halo2;
+    let mut door = bare_owner(0, [0.0, 0.0, -5.0]);
+    door.kind = Some(ObjectType::Machine.into());
+    let ordinary = bare_owner(1, [0.0, 0.0, -5.0]);
+    let mut plan = SoundPlan::empty(game);
+    plan.obstruction = Some(Arc::new(h2_door_test_world()));
+    for owner in [&door, &ordinary] {
+        let sphere = Halo2RootSphere { transform: owner.transform, node_zero: None, offset: [0.0; 3], shift: [0.0; 3], radius: 0.0 };
+        plan.halo2_root_spheres.insert(owner.locator.clone(), sphere);
+    }
+    plan.owners = vec![door, ordinary];
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan));
+    let above = [0.0, 0.0, 5.0];
+    let below = [0.0, 0.0, -5.0];
+    let mut clock = WorldClock::new(60.0);
+    advance_heard_events(&mut world, &mut clock, above, &[], &[], Vec::new());
+    let cluster = |cluster| ClusterReference { bsp: 0, cluster };
+    assert_eq!(world.h2_impulse_location(&world.owners[0], below), Some(Some(cluster(0))));
+    assert_eq!(world.h2_impulse_location(&world.owners[1], below), Some(Some(cluster(1))));
+    assert!(matches!(world.h2_impulse_source_gate(&world.owners[0], below), ClusterGate::Open));
+    assert!(matches!(world.h2_impulse_source_gate(&world.owners[1], below), ClusterGate::Path(256.0)));
+    let obstruction = world.plan.obstruction.as_ref().unwrap();
+    let ordinary_query = ObstructionQuery { huge_transmission: true, ..Default::default() };
+    assert!(obstruction.obstruct_query(game, above, below, &ordinary_query).detail.obstruction > 0.0);
+    let door_query = ObstructionQuery { source_cluster: Some(cluster(0)), ..ordinary_query };
+    assert_eq!(obstruction.obstruct_query(game, above, below, &door_query).detail.obstruction, 0.0, "same positions, door source is in the listener's cluster");
+    let ray = ObstructionQuery { huge_transmission: false, ..door_query };
+    assert!(obstruction.obstruct_query(game, above, below, &ray).detail.obstruction > 0.0, "a small source still casts its obstruction ray");
+
+    advance_heard_events(&mut world, &mut clock, below, &[], &[], Vec::new());
+    assert_eq!(world.h2_impulse_location(&world.owners[0], below), Some(Some(cluster(1))));
+    world.listener.position = above;
+    let locator = world.owners[0].planned.locator.clone();
+    let obstruction = world.plan.obstruction.as_ref().unwrap();
+    world.h2_connections.insert(locator, H2RootConnection::update(None, [0.0; 3], 0.0, [0.0; 3], obstruction));
+    assert_eq!(world.h2_impulse_location(&world.owners[0], below), Some(None), "a door mapping cannot rescue a root that never connected");
+}
+
+#[test]
+fn removing_a_silent_halo2_door_does_not_promote_its_competitor_until_bsp_activation() {
+    use crate::sound::sound_obstruction::tests::{h2_door_test_world, h2_door_test_world_with_machines};
+    use crate::sound::sound_scene::Halo2RootSphere;
+
+    let listener = [0.0, 0.0, 5.0];
+    let point = [0.0, 0.0, -5.0];
+    let mut door = bare_owner(2, point);
+    door.kind = Some(ObjectType::Machine.into());
+    let mut plan = SoundPlan::empty(GameId::Halo2);
+    plan.obstruction = Some(Arc::new(h2_door_test_world()));
+    plan.halo2_root_spheres.insert(door.locator.clone(), Halo2RootSphere {
+        transform: door.transform, node_zero: None, offset: [0.0; 3], shift: [0.0; 3], radius: 0.0,
+    });
+    plan.owners.push(door);
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan.clone()));
+    let mut clock = WorldClock::new(60.0);
+    let side = |world: &SoundWorld| world.h2_impulse_location(&world.owners[0], point).flatten().unwrap().cluster;
+    advance_heard_events(&mut world, &mut clock, listener, &[], &[], vec![]);
+    assert_eq!(side(&world), 1, "object 0 owns the portal so object 2 uses the root");
+    assert_eq!(world.find_owner(&OwnerRef::LevelObject(0)), None);
+    advance_heard_events(&mut world, &mut clock, listener, &[], &[OwnerRef::LevelObject(0)], vec![]);
+    assert_eq!(side(&world), 1, "the surviving door still uses its own root after live removal");
+    world.reconcile(Arc::new(plan.clone()));
+    assert_eq!(side(&world), 1, "an unrelated settings edit retains live removals");
+    plan.obstruction = Some(Arc::new(h2_door_test_world_with_machines(&[(2, 20, 2)])));
+    world.reconcile(Arc::new(plan.clone()));
+    assert_eq!(side(&world), 1, "a fresh plan for the same BSP must not install its new winner");
+    let mut next_bsp = h2_door_test_world_with_machines(&[(2, 20, 2)]);
+    next_bsp.h2_active_structures[0].1.as_mut().unwrap().path = "next_bsp".to_owned();
+    plan.obstruction = Some(Arc::new(next_bsp));
+    world.reconcile(Arc::new(plan));
+    assert_eq!(side(&world), 0, "a different active structure set installs the new BSP's winner");
+}
+
+#[test]
+fn halo2_door_reconcile_keeps_only_the_same_live_datum_across_moves_and_row_edits() {
+    use crate::sound::sound_obstruction::tests::h2_door_test_world_with_machines;
+    use crate::structures::structure_bsp_constants::ClusterReference;
+
+    let kind = ObjectType::Machine.into();
+    let listener = ClusterReference { bsp: 0, cluster: 1 };
+    let portal_side = Some(ClusterReference { bsp: 0, cluster: 1 });
+    let mut plan = SoundPlan::empty(GameId::Halo2);
+    let mut door = bare_owner(1, [0.0, 0.0, -5.0]);
+    door.kind = Some(kind);
+    door.locator = OwnerLocator::Placement { source: "scenario".to_owned(), kind, block_index: 1 };
+    door.level_object = Some(4);
+    plan.owners.push(door);
+    plan.obstruction = Some(Arc::new(h2_door_test_world_with_machines(&[(4, 10, 1), (6, 20, 2)])));
+    let mut world = SoundWorld::new(world_id(), Arc::new(plan.clone()));
+    let side = |world: &SoundWorld, object| {
+        let obstruction = world.plan.obstruction.as_deref().unwrap();
+        match &world.h2_doors {
+            Some(active) => active.source_cluster(obstruction, object, listener),
+            None => obstruction.h2_door_source_cluster(object, listener),
+        }
+    };
+    assert_eq!(side(&world, 4), portal_side);
+    assert_eq!(side(&world, 6), None);
+
+    plan.owners[0].transform[11] = -6.0;
+    plan.owners[0].level_object = Some(3);
+    plan.owners[0].locator = OwnerLocator::Placement { source: "scenario".to_owned(), kind, block_index: 0 };
+    plan.obstruction = Some(Arc::new(h2_door_test_world_with_machines(&[(5, 20, 1), (3, 10, 0)])));
+    world.reconcile_with_edits(Arc::new(plan.clone()), &[RowEdit::Deleted { source: "scenario".to_owned(), kind, block_index: 0 }]);
+    assert_eq!(side(&world, 3), portal_side, "a shifted and moved machine keeps its activated range");
+    assert_eq!(side(&world, 4), None, "the old preview object index has no assignment");
+    assert_eq!(side(&world, 5), None, "the closer silent machine does not gain an assignment");
+
+    world.reconcile_with_edits(Arc::new(plan), &[RowEdit::Replaced { source: "scenario".to_owned(), kind, block_index: 0 }]);
+    assert_eq!(side(&world, 3), None, "a known replacement cannot inherit even the same index and object ID");
+    assert_eq!(side(&world, 5), None, "retiring an assignment leaves the silent competitor unmapped");
+}
+
 fn post_names(batch: &SoundBatch) -> Vec<String> {
     batch.ops.iter().filter_map(|op| if let SoundOp::PostEvent { event_name, .. } = op { Some(event_name.clone()) } else { None }).collect()
 }
@@ -2986,13 +3847,17 @@ fn a_delayed_wwise_start_retries_and_then_falls_back() {
     let mut world = SoundWorld::new(world_id(), Arc::new(build()));
     let mut clock = WorldClock::new(60.0);
     let first = fire(&mut world, &mut clock);
-    let failed = world.feedback(&[unknown(post_of(&first))]);
+    let primary = post_of(&first);
+    let occurrence = world.occurrence(primary).expect("an effect occurrence");
+    let failed = world.feedback(&[unknown(primary)]);
     assert!(post_names(&failed).is_empty(), "no fallback at once");
     let retry = advance_events(&mut world, &mut clock, 10, &[], &[], Vec::new());
     assert_eq!(post_names(&retry), vec!["play_ac".to_owned()]);
     world.feedback(&[unknown(post_of(&retry))]);
     let rest = advance_events(&mut world, &mut clock, 60, &[], &[], Vec::new());
     assert_eq!(post_names(&rest), vec!["play_ac".to_owned(), "play_ac_fallback".to_owned()]);
+    let fallback = posted(&rest, "play_ac_fallback")[0];
+    assert_eq!(world.occurrence(fallback), Some(occurrence));
     let after = advance_events(&mut world, &mut clock, 60, &[], &[], Vec::new());
     assert!(post_names(&after).is_empty(), "the entry is gone");
 
@@ -3001,7 +3866,11 @@ fn a_delayed_wwise_start_retries_and_then_falls_back() {
     let first = fire(&mut world, &mut clock);
     world.feedback(&[unknown(post_of(&first))]);
     let retry = advance_events(&mut world, &mut clock, 10, &[], &[], Vec::new());
-    world.feedback(&[PlaybackFeedback::Admitted { request: post_of(&retry), frame: 0 }]);
+    let request = post_of(&retry);
+    world.feedback(&[
+        PlaybackFeedback::Admitted { request, frame: 0 },
+        PlaybackFeedback::WwisePosted { request, frame: 0 },
+    ]);
     let rest = advance_events(&mut world, &mut clock, 120, &[], &[], Vec::new());
     assert!(post_names(&rest).is_empty(), "a taken retry ends the countdown");
 

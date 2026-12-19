@@ -309,6 +309,7 @@ mod tests {
             loop_span: None,
             seek_anchors: None,
             markers: Vec::new(),
+            reach_chunks: Vec::new(),
             vorbis_lap: None,
             language_bank: None,
             label: format!("c{id}"),

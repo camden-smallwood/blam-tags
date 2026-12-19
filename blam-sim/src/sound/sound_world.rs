@@ -46,7 +46,7 @@ use crate::sound::looping_sound_manager::{LoopContext, LoopEmit, LoopPart, LoopS
 use crate::sound::sound_commands::{
     BatchScope, Bus, FadeCurve, ListenerState, Piece, PlaybackFeedback, QueueMode, RequestAllocator, SilenceReason, SoundBatch, SoundOp, SoundSettings, VoiceParams, VoiceSpatial,
 };
-use crate::sound::sound_definitions::{SoundDefinition, SoundEvents};
+use crate::sound::sound_definitions::{ExternalVoiceEmitter, SoundDefinition, SoundEvents};
 use crate::sound::sound_environment_definitions::{EnvironmentSelection, ListenerCluster};
 use crate::sound::sound_ids::{MediaId, OccurrenceId, OwnerId, OwnerSlots, ProducerKind, QueueGeneration, RequestId, RoleId, WorldId};
 use crate::sound::sound_media::{wwise_package_dir, wwise_short_id};
@@ -146,11 +146,7 @@ pub const RUNNING_VOICE_RELEASE_MS: f32 = 55.0;
 /// 5,020). The curve is the voice's own ([`FadeCurve::ReachSqrt`], set at
 /// its start), whose endpoints are `T` and `T + D + 1`.
 pub const REACH_SPEECH_STOP_FADE_MS: f32 = 300.0;
-/// The Wwise external source cookie `external_voice` (external-tags.md §4:
-/// FNV-1 32 of the lowercased name, 4101615991).
-pub const EXTERNAL_VOICE_COOKIE: u32 = 4_101_615_991;
-/// The external source codec the post supplies (external-tags.md §4).
-pub const EXTERNAL_VOICE_CODEC: u8 = 4;
+pub use crate::sound::sound_definitions::{EXTERNAL_VOICE_CODEC, EXTERNAL_VOICE_COOKIE};
 /// How many game updates a Wwise start post that failed with `delay start
 /// if sound bank not loaded` (`0x1000`) waits before its fallback: H2AMP's
 /// enqueue (`0x1403455F0`) stores `60 / update divisor` (`0x140025C50`:
@@ -473,7 +469,7 @@ impl RowEdit {
     }
 
     /// Whether this edit touches `locator`'s source block.
-    fn touches(&self, locator: &OwnerLocator) -> bool {
+    pub fn touches(&self, locator: &OwnerLocator) -> bool {
         let (source, kind, _) = self.parts();
         matches!(locator, OwnerLocator::Placement { source: s, kind: k, .. } if s.eq_ignore_ascii_case(source) && *k == kind)
     }
@@ -482,7 +478,7 @@ impl RowEdit {
 /// Where an old placement row is after `edits`, applied in order; `None`
 /// when its row was deleted or replaced (the owner does not continue).
 /// Children and other locators are unchanged.
-fn remap_locator(locator: &OwnerLocator, edits: &[RowEdit]) -> Option<OwnerLocator> {
+pub(super) fn remap_locator(locator: &OwnerLocator, edits: &[RowEdit]) -> Option<OwnerLocator> {
     let OwnerLocator::Placement { source, kind, block_index } = locator else { return Some(locator.clone()) };
     let mut row = *block_index;
     for edit in edits.iter().filter(|e| e.touches(locator)) {
@@ -681,14 +677,12 @@ struct VoiceHint {
     background_scale: Option<f32>,
 }
 
-/// Where a Halo 4 / H2AMP object impulse places its post, beyond its owner
-/// and marker ([`ObjectImpulse`]; `sound_combiners`, H4 `0x14020D230`,
-/// H2AMP `0x140208ED0`).
+/// Where a Halo 4 / H2AMP impulse places its post, beyond its owner and marker.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct ImpulsePlacement {
-    /// Location bit 0 with the producer's point `(0, 0, 0)`: the post
-    /// stays at this world point, detached from its owner (H4
-    /// `0x14020D140` / H2AMP `0x140208DD0`, read by slot 0).
+    /// A detached effect location resolved at onset, or the fixed
+    /// `(0, 0, 0)` from an object impulse with location bit 0
+    /// (H4 `0x14020D140` / H2AMP `0x140208DD0`, read by slot 0).
     world_point: Option<[f32; 3]>,
     /// Slot 0's addition to the point after it is placed (a biped's
     /// `0.4 · (0, 0, 1)`: H4 `0x1402036D0`, H2AMP `0x1401FF2F0`;
@@ -737,6 +731,9 @@ struct LiveRequest {
     /// Where it plays when it has no owner (an impulse left behind).
     position: [f32; 3],
     started: bool,
+    /// The session decides whether an interrupted animation cue already began.
+    /// Until it answers, the world must not readmit this request from media wait.
+    cancel_before_start: bool,
     /// A loop's request (kept, never expired) rather than a one-shot.
     persistent: bool,
     /// It holds a logical channel in the title's admission
@@ -830,6 +827,7 @@ impl LiveRequest {
             offset,
             position,
             started: false,
+            cancel_before_start: false,
             persistent,
             channel: true,
             effect: None,
@@ -916,6 +914,7 @@ struct HeldLoopStart {
 /// h3-channels.md "a missing or pending recording must not evict a ready
 /// incumbent"). It takes no channel and evicts nothing; when the recording
 /// is ready it asks admission at that moment and starts, or is refused.
+/// A ready one-shot can also wait for a channel or a cue cancellation.
 #[derive(Debug, Clone)]
 struct HeldStart {
     request: RequestId,
@@ -931,6 +930,14 @@ struct HeldStart {
     /// stays eligible and asks again each update
     /// ([`sound_admission::exhaustion_keeps_eligible`]).
     channel_wait: bool,
+    /// Admission depends on an outgoing animation cue's start or end
+    /// feedback. This wait does not use the class's cache-miss budget.
+    cancel_wait: bool,
+}
+
+enum AdmissionError {
+    Refused(StopReason),
+    AwaitingCueCancel,
 }
 
 /// Where an owner's animation cues stand: the clip they come from, its
@@ -1185,6 +1192,8 @@ struct WwisePost {
     owner: usize,
     marker: Option<String>,
     role: RoleId,
+    /// The producing cue or effect occurrence, shared by all posts of it.
+    occurrence: Option<OccurrenceId>,
     sound: Arc<SoundDefinition>,
     /// The sound's `fallback event`, posted once if the session reports the
     /// event unknown.
@@ -1194,6 +1203,8 @@ struct WwisePost {
     wwise_loop: Option<usize>,
     /// The event posted (a delayed retry posts it again).
     event: String,
+    /// Wwise returned a playing ID for this attempt, independent of media.
+    posted: bool,
     /// A post of the delayed queue ([`DelayedPost`]): a retry, whose
     /// failure leaves the entry counting down, or the expiry's fallback.
     /// Either is a raw `Sound::PostEvent` (H4 360 `UpdateDelayedSounds`
@@ -1207,8 +1218,7 @@ struct WwisePost {
     /// H2AMP `0x140200D10`) tries the stored fallback at once when the post
     /// fails and never queues a delayed start (wwise.md "Dispatch" 4).
     stop: bool,
-    /// An object impulse's placement (Halo 4 / H2AMP; default for every
-    /// other post): kept by a delayed retry.
+    /// An object impulse or detached effect's placement: kept by reposts.
     placement: ImpulsePlacement,
     /// The game object the post went to, set when it is posted
     /// ([`SoundWorld::post_event`]). A post that already names one (a
@@ -1642,6 +1652,20 @@ pub struct WorldSnapshot {
     pub voices: Vec<VoiceTrace>,
 }
 
+/// Node matrices at entry to a scripted animation update. The ordinary
+/// owner pose holds the newly advanced matrices for subsequent tracking.
+struct H2CuePose {
+    markers: HashMap<String, [f32; 12]>,
+    node_zero: Option<[f32; 12]>,
+}
+
+impl H2CuePose {
+    fn swap(&mut self, owner: &mut WorldOwner) {
+        std::mem::swap(&mut self.markers, &mut owner.markers);
+        std::mem::swap(&mut self.node_zero, &mut owner.miss_frame);
+    }
+}
+
 /// See the module documentation.
 pub struct SoundWorld {
     id: WorldId,
@@ -1692,6 +1716,8 @@ pub struct SoundWorld {
     /// When each Wwise definition with a cooldown last posted, world seconds
     /// (by lowercased path; `event_cooldown_allows`).
     event_last_post: HashMap<String, f64>,
+    /// Includes registered definitions that have never posted.
+    event_slots: HashSet<String>,
     /// The external source each live external voice post binds
     /// ([`Self::external_source`]).
     external_sources: HashMap<RequestId, ExternalSourceBinding>,
@@ -1742,8 +1768,7 @@ pub struct SoundWorld {
     /// The title's one world random stream, for the titles whose sound
     /// draws come from the game's single global seed ([`world_random_for`]).
     world_random: SoundRandom,
-    /// One-shots waiting for their recording before admission, in request
-    /// order.
+    /// One-shots waiting for recording readiness or admission.
     held: Vec<HeldStart>,
     /// Reach: each definition's promotion state (lowercase path; the
     /// sound's `promotion` runtime fields, kept for the scene's life,
@@ -1793,6 +1818,13 @@ pub struct SoundWorld {
     /// ([`H2RootConnection`]), by its locator: the cluster its loop sources
     /// take ([`Self::h2_root_location`]).
     h2_connections: HashMap<OwnerLocator, H2RootConnection>,
+    /// Halo 2 door assignments after live removals. The shared obstruction
+    /// snapshot remains immutable until a new plan replaces it.
+    h2_doors: Option<crate::sound::sound_obstruction::H2DoorState>,
+    /// Placed units in `user_animation` this update, by `Level::objects`
+    /// index. The state can change without a change in pose.
+    h2_user_animations: HashSet<u32>,
+    h2_cue_poses: HashMap<u32, H2CuePose>,
     /// Halo CE: each placed root's location cluster, by its locator
     /// ([`Self::connect_ce_roots`]); `None` until a connection found one.
     ce_root_locations: HashMap<OwnerLocator, Option<ClusterReference>>,
@@ -1809,6 +1841,23 @@ struct DrainingEmitter {
     grace: i32,
 }
 
+/// `game_sound_deterministic_initialize_deterministic_sound_tags` (H4 360
+/// `0x8326E730`, H2AMP `0x140472D20` on loose tag sync via `0x140472C60`):
+/// walk the sound instances by index and assign slots to the first hundred
+/// with `use don't play time`. Neither hash order nor post order is used.
+const EVENT_COOLDOWN_SLOTS: usize = 100;
+
+fn event_slots(plan: &SoundPlan) -> HashSet<String> {
+    let mut slots = HashSet::new();
+    for path in &plan.wwise_cooldown_order {
+        slots.insert(path.to_ascii_lowercase());
+        if slots.len() == EVENT_COOLDOWN_SLOTS {
+            break;
+        }
+    }
+    slots
+}
+
 impl SoundWorld {
     /// A world for `plan` (nothing installed until the first update or
     /// [`Self::install`]).
@@ -1819,6 +1868,7 @@ impl SoundWorld {
         let environment_owner = slots.allocate(id);
         SoundWorld {
             id,
+            event_slots: event_slots(&plan),
             plan,
             settings,
             owners: Vec::new(),
@@ -1872,6 +1922,9 @@ impl SoundWorld {
             paused: false,
             ancestor_functions: HashMap::new(),
             h2_connections: HashMap::new(),
+            h2_doors: None,
+            h2_user_animations: HashSet::new(),
+            h2_cue_poses: HashMap::new(),
             ce_root_locations: HashMap::new(),
         }
     }
@@ -1886,6 +1939,18 @@ impl SoundWorld {
 
     pub fn plan(&self) -> &Arc<SoundPlan> {
         &self.plan
+    }
+
+    /// The current level indices and stable identities of its present owners.
+    /// The indices can change on reconcile, even for owners that keep playing.
+    pub fn placed_owner_ids(&self) -> impl Iterator<Item = (u32, OwnerId)> + '_ {
+        self.owners.iter().filter(|o| o.present).filter_map(|o| o.planned.level_object.map(|object| (object, o.id)))
+    }
+
+    /// The last transform supplied by the host (including unsaved moves).
+    /// A per-frame marker pose must use this when the placement stood still.
+    pub fn placed_transform(&self, object: u32) -> Option<[f32; 12]> {
+        self.find_owner(&OwnerRef::LevelObject(object)).map(|index| self.owners[index].transform)
     }
 
     pub fn settings(&self) -> &SoundSettings {
@@ -2037,7 +2102,7 @@ impl SoundWorld {
     fn load_banks(&self) -> SoundOp {
         SoundOp::LoadBanks {
             packages: wwise_package_dir(&self.plan.tags_root),
-            language: self.settings.language.clone(),
+            language: self.plan.settings.language.clone(),
             scenario: self.plan.scenario.clone(),
             sounds: wwise_sounds(&self.plan),
             zone_set: self.plan.zone_set,
@@ -2676,6 +2741,51 @@ impl SoundWorld {
         }
     }
 
+    /// Replace the placed units playing a scripted custom animation.
+    /// The host supplies the active set before advancing, including an
+    /// empty set after a stop. A clip's name cannot tell us this state.
+    pub fn set_placed_user_animations(&mut self, objects: impl IntoIterator<Item = u32>) {
+        self.h2_user_animations.clear();
+        self.h2_cue_poses.clear();
+        if self.plan.game == GameId::Halo2 {
+            self.h2_user_animations.extend(objects);
+        }
+    }
+
+    /// Supply the current matrices for all sound cues the following
+    /// advance crosses on one scripted unit. H2 `0x68AF30 → 0x868CF0`
+    /// passes the marker node and local offset to `0x454D00`; its call
+    /// to `0x44C530` reads the owner's stored matrices (`0x86F700`).
+    /// The tick `0x46B680` refreshes those after the object updates
+    /// (`0x87B160 → 0x870AA0 → 0x86AE50`). A custom animation starts
+    /// with fresh matrices (`0x8DAFA0 → 0x86ADF0 → 0x86AE50`).
+    pub fn set_placed_animation_cue_pose(&mut self, object: u32, markers: crate::objects::object_marker_table::MarkerFrames, node_zero: Option<[f32; 12]>) {
+        if !self.h2_user_animations.contains(&object) {
+            return;
+        }
+        let mut by_name = HashMap::new();
+        for (name, frame) in markers {
+            by_name.entry(name.to_ascii_lowercase()).or_insert(frame);
+        }
+        self.h2_cue_poses.insert(object, H2CuePose { markers: by_name, node_zero });
+    }
+
+    /// Stop or restart placed animation auditions. Each interruption begins
+    /// a new cue generation even when the next clip is the same one, or has
+    /// yet to cross a cue. Voices that already began keep playing.
+    pub fn interrupt_placed_animations(&mut self, owners: impl IntoIterator<Item = OwnerId>) -> SoundBatch {
+        let mut batch = self.batch();
+        for id in owners {
+            if let Some(owner) = self.owners.iter_mut().find(|owner| owner.id == id && owner.planned.level_object.is_some()) {
+                owner.cues.seek();
+                owner.cues.clip = None;
+                let generation = owner.cues.generation;
+                self.cancel_animation_cues(id, generation, &mut batch);
+            }
+        }
+        batch
+    }
+
     /// Whether weapon owner `index` is held readied by a unit, which gives
     /// it an emitter (`weapon_ready` H4 `0x140EA8880`, H2AMP
     /// `0x140EA72E0`; `sound_combiners::weapon_has_emitter`):
@@ -2894,15 +3004,15 @@ impl SoundWorld {
         self.admit_checked(request, role, sound, owner, spatial, looping, now_ms, record_refusal, batch).is_ok()
     }
 
-    /// [`Self::admit`], with the refusal's rule.
+    /// [`Self::admit`], distinguishing a refusal from a pending cue cancellation.
     #[allow(clippy::too_many_arguments)]
-    fn admit_checked(&mut self, request: RequestId, role: RoleId, sound: &SoundDefinition, owner: Option<usize>, spatial: &VoiceSpatial, looping: bool, now_ms: f64, record_refusal: bool, batch: &mut SoundBatch) -> Result<(), StopReason> {
+    fn admit_checked(&mut self, request: RequestId, role: RoleId, sound: &SoundDefinition, owner: Option<usize>, spatial: &VoiceSpatial, looping: bool, now_ms: f64, record_refusal: bool, batch: &mut SoundBatch) -> Result<(), AdmissionError> {
         if self.is_wwise() {
             return Ok(());
         }
         let game = self.plan.game;
         let candidate = self.candidate(request, sound, owner, spatial, looping);
-        match self.admission.admit(game, &candidate, now_ms) {
+        match self.admit_candidate(&candidate, now_ms)? {
             sound_admission::Admission::Admitted { evicted, .. } => {
                 for (victim, reason) in evicted {
                     self.displace(RequestId { world: self.id, serial: victim }, reason, sound, request, batch);
@@ -2927,9 +3037,46 @@ impl SoundWorld {
                     };
                     self.record(Some(role), Some(request), SilenceReason::GameLimit, format!("{}: refused a channel by {} (class {class}); {what}", sound.path, stop_rule(game, reason)));
                 }
-                Err(reason)
+                Err(AdmissionError::Refused(reason))
             }
         }
+    }
+
+    fn admit_candidate(&mut self, candidate: &Candidate, now_ms: f64) -> Result<sound_admission::Admission, AdmissionError> {
+        use sound_admission::Admission;
+        let game = self.plan.game;
+        let cancelling: Vec<_> = self.live.iter().filter_map(|(id, r)| (r.cancel_before_start && r.channel).then_some(id.serial)).collect();
+        if cancelling.is_empty() {
+            return Ok(self.admission.admit(game, candidate, now_ms));
+        }
+
+        // Keep the incumbent's slot until feedback settles the start race.
+        // Speculative admission must not evict a cue whose start feedback
+        // could still be in flight.
+        let mut with_cues = self.admission.clone();
+        let decision = with_cues.admit(game, candidate, now_ms);
+        if let Admission::Admitted { evicted, .. } = &decision
+            && evicted.iter().any(|(victim, _)| cancelling.contains(victim))
+        {
+            return Err(AdmissionError::AwaitingCueCancel);
+        }
+        if !matches!(&decision, Admission::Admitted { evicted, .. } if evicted.is_empty()) {
+            let mut without_cues = self.admission.clone();
+            for serial in cancelling {
+                without_cues.release(serial);
+            }
+            let without = without_cues.admit(game, candidate, now_ms);
+            let unchanged = match (&decision, &without) {
+                (Admission::Admitted { evicted: current, .. }, Admission::Admitted { evicted: after_cancel, .. }) => current == after_cancel,
+                (Admission::Refused(current), Admission::Refused(after_cancel)) => current == after_cancel,
+                _ => false,
+            };
+            if !unchanged {
+                return Err(AdmissionError::AwaitingCueCancel);
+            }
+        }
+        self.admission = with_cues;
+        Ok(decision)
     }
 
     /// Stop `victim`, displaced by `challenger` (a `by` sound) under
@@ -3158,8 +3305,8 @@ impl SoundWorld {
     /// ([`Self::h2_impulse_location`]); an owner the plan has no root
     /// sphere for is located by its own origin, as a loop source is
     /// ([`Self::h2_loop_source_gate`]).
-    fn h2_impulse_source_gate(&self, owner: &WorldOwner) -> ClusterGate {
-        match self.h2_impulse_location(owner) {
+    fn h2_impulse_source_gate(&self, owner: &WorldOwner, point: [f32; 3]) -> ClusterGate {
+        match self.h2_impulse_location(owner, point) {
             Some(location) => self.h2_cluster_gate_from(location),
             None => self.h2_cluster_gate(Self::owner_origin(owner)),
         }
@@ -3170,27 +3317,47 @@ impl SoundWorld {
     /// update `0x42D6A0` → `0x42D490`) **\[traced: `0x44C530` read whole\]**:
     /// the location of the object's ultimate parent (`0x86F580` → `+40` of
     /// `0x86FB50`'s root, [`Self::h2_root_location`]), the same as a loop
-    /// source's, not a point of the object's own. `Some(None)`: the root
-    /// is in no cluster, and the tracker fails
-    /// ([`Self::track_object_impulses`]). `None` where the preview has no
-    /// root sphere or no level geometry for it.
+    /// source's. `Some(None)` means no source cluster; only a missing
+    /// **root** cluster fails the tracker ([`Self::track_object_impulses`]).
+    /// `None` where the preview has no root sphere or no level geometry.
     ///
-    /// Two type cases replace the root's cluster, neither reached here
-    /// **\[traced, not followed\]**:
+    /// Two type cases can replace the root's cluster:
     /// - a biped or vehicle (type ≤ 1) whose unit animation state is
     ///   `user_animation` (`0x8DA050` → `0x8BA720`: string id `0x0E0000C2`,
     ///   the constant table at `0xBB50A8`) takes the cluster of the sound's
-    ///   point (`0x411240`). The preview's owners carry no unit animation
-    ///   state: no host tells the world a unit plays a scripted custom
-    ///   animation.
+    ///   point (`0x411240`) while in [`Self::set_placed_user_animations`].
     /// - a machine (type 7) with a door portal (`+486`, the game portal
     ///   `visibility_portal_build_door_machine_mapping` `0x57DCB0` gave it)
     ///   takes the cluster on the first listener's side of that portal's
     ///   door occluder (`0x52B650`, `0x52B6F0`: the BSP's `audibility[0]`
     ///   `machine door mapping` and `encoded door pas`; the cluster portal's
     ///   `back cluster` for the front side, `front cluster` for the back).
-    fn h2_impulse_location(&self, owner: &WorldOwner) -> Option<Option<ClusterReference>> {
-        self.h2_root_location(owner)
+    fn h2_impulse_location(&self, owner: &WorldOwner, point: [f32; 3]) -> Option<Option<ClusterReference>> {
+        let Some(root) = self.h2_root_location(owner)? else { return Some(None) };
+        if owner.planned.supports_user_animation_location(self.plan.game)
+            && owner.planned.level_object.is_some_and(|index| self.h2_user_animations.contains(&index))
+        {
+            return Some(self.plan.obstruction.as_ref()?.locate(point));
+        }
+        Some(Some(self.h2_door_impulse_cluster(owner, root).unwrap_or(root)))
+    }
+
+    /// After the tracker finds a valid root cluster, use the emitting
+    /// machine's own portal mapping (never an ancestor machine's).
+    fn h2_door_impulse_cluster(&self, owner: &WorldOwner, root: ClusterReference) -> Option<ClusterReference> {
+        if owner.planned.kind != Some(ObjectType::Machine.into()) {
+            return None;
+        }
+        let world = self.plan.obstruction.as_deref()?;
+        let listener = world.locate(self.listener.position)?;
+        if listener.bsp != root.bsp {
+            return None;
+        }
+        let object = owner.planned.level_object?;
+        match &self.h2_doors {
+            Some(state) => state.source_cluster(world, object, listener),
+            None => world.h2_door_source_cluster(object, listener),
+        }
     }
 
     /// Halo 2 and Halo CE: each sound update calls a tracked object
@@ -3226,7 +3393,10 @@ impl SoundWorld {
             let Some(r) = self.live.get(&id) else { continue };
             let RequestKind::Impulse { owner: Some(index), marker } = &r.kind else { continue };
             let Some(o) = self.owners.get(*index).filter(|o| o.present) else { continue };
-            let location = if game == GameId::Halo2 { self.h2_impulse_location(o) } else { self.ce_root_location(o) };
+            // 0x44C530 checks the root before the type-specific overrides.
+            // Even when 0x411240 finds no cluster for the animated sound
+            // point the callback returns success, so the voice stays tracked.
+            let location = if game == GameId::Halo2 { self.h2_root_location(o) } else { self.ce_root_location(o) };
             if location != Some(None) {
                 continue;
             }
@@ -3502,7 +3672,7 @@ impl SoundWorld {
         // Halo 2: a tracked impulse is located as its tracker locates it
         // ([`Self::h2_impulse_source_gate`]); a detached one by its point.
         let gate = match tracked {
-            Some(o) => self.h2_impulse_source_gate(o),
+            Some(o) => self.h2_impulse_source_gate(o, position),
             None => self.h2_cluster_gate(origin),
         };
         let occluded = !sound.flags.never_obstruct && gate.occludes(distance, maximum);
@@ -4498,6 +4668,7 @@ impl SoundWorld {
             LoopEmit::Release { request, at, fade_ms } => self.route(SoundOp::Release { request, at, fade_ms }, batch),
             LoopEmit::Cancel { request, fade_ms } => self.route(SoundOp::Cancel { request, fade_ms }, batch),
             LoopEmit::SetGain { request, gain_db, ramp_ms } => self.route(SoundOp::SetGain { request, gain_db, ramp_ms, curve: None }, batch),
+            LoopEmit::RestartHalo2BodyFade { request, at, fade_ms } => self.route(SoundOp::RestartHalo2BodyFade { request, at, fade_ms }, batch),
             LoopEmit::Silent { part, reason, detail } => {
                 let part_index = match part {
                     LoopPart::Track(t) | LoopPart::TrackOverlap(t) => u32::from(t),
@@ -4516,14 +4687,19 @@ impl SoundWorld {
     ///   other mode replaces them, since nothing is playing yet);
     /// - a gain is kept for the start;
     /// - a spatial update is dropped (the start takes the placement of the
-    ///   update that admits it);
+    ///   update that admits it), as is a refresh of a not-yet-playing fade;
     /// - a release or cancel ends it: the held start goes out with a
     ///   cancel in the same batch, so the session drops it unstarted and
     ///   its one `Ended` reaches the controller (as a refused detail's
     ///   does), never holding a source.
     fn route(&mut self, op: SoundOp, batch: &mut SoundBatch) {
         let request = match &op {
-            SoundOp::Queue { request, .. } | SoundOp::SetGain { request, .. } | SoundOp::Release { request, .. } | SoundOp::Cancel { request, .. } | SoundOp::SetSpatial { request, .. } => *request,
+            SoundOp::Queue { request, .. }
+            | SoundOp::SetGain { request, .. }
+            | SoundOp::RestartHalo2BodyFade { request, .. }
+            | SoundOp::Release { request, .. }
+            | SoundOp::Cancel { request, .. }
+            | SoundOp::SetSpatial { request, .. } => *request,
             _ => {
                 batch.push(op);
                 return;
@@ -4548,7 +4724,7 @@ impl SoundWorld {
                 }
             }
             SoundOp::SetGain { gain_db, .. } => held.gain_db = Some(gain_db),
-            SoundOp::SetSpatial { .. } => {}
+            SoundOp::SetSpatial { .. } | SoundOp::RestartHalo2BodyFade { .. } => {}
             _ => {
                 let held = r.held.take().map(|h| *h);
                 if let Some(HeldLoopStart { voice, generation, pieces, .. }) = held {
@@ -4732,7 +4908,16 @@ impl SoundWorld {
                 // obstruction 0 and no room step.
                 let source_radius = if nonspatial { 0.0 } else { reach_transmission_radius(sound, class, hint.pitch_range, placement.as_ref()) };
                 let huge_transmission = crate::sound::sound_obstruction::huge_transmission(false, class.is_some_and(|c| c.use_huge_transmission), sound.flags.use_huge_transmission);
-                let query = crate::sound::sound_obstruction::ObstructionQuery { source_radius, ignore_object, huge_transmission, ..Default::default() };
+                let source_cluster = match kind {
+                    // 0x4337F0 copies the tracked source's cluster to the
+                    // large-source obstruction entry (+60).
+                    RequestKind::Impulse { owner: Some(index), .. } if game == GameId::Halo2 && huge_transmission => self
+                        .owners
+                        .get(*index)
+                        .and_then(|o| self.h2_impulse_location(o, emitter.position).flatten()),
+                    _ => None,
+                };
+                let query = crate::sound::sound_obstruction::ObstructionQuery { source_radius, ignore_object, huge_transmission, source_cluster, ..Default::default() };
                 let detail = world.obstruct_query(game, self.listener.position, emitter.position, &query).detail;
                 if crate::sound::sound_obstruction::classic_refuses(game, &detail) {
                     refused = true;
@@ -4885,6 +5070,20 @@ impl SoundWorld {
         }
 
         // 2. Owners: removals first (effective at once), then poses.
+        // A silent machine can hold a portal even without a sound owner.
+        // Retire its access immediately; no contender takes over until BSP activation.
+        if self.plan.game == GameId::Halo2
+            && !input.removed.is_empty()
+            && let Some(world) = self.plan.obstruction.as_deref()
+        {
+            let objects: Vec<_> = input.removed.iter().filter_map(|r| match r {
+                OwnerRef::LevelObject(id) => Some(*id),
+                _ => self.owners[self.find_owner(r)?].planned.level_object,
+            }).collect();
+            if !objects.is_empty() {
+                self.h2_doors.get_or_insert_with(|| world.h2_door_state()).remove_level_objects(&objects);
+            }
+        }
         for removed in input.removed {
             if let Some(index) = self.find_owner(removed) {
                 self.remove_owner(index, &mut batch);
@@ -4955,9 +5154,21 @@ impl SoundWorld {
         // A bound on how many effects the step's own effect events may start
         // in turn (none does today; a guard, not a rule).
         let mut rounds = 0usize;
+        let mut cue_poses = std::mem::take(&mut self.h2_cue_poses);
         while let Some(event) = queue.pop_front() {
             self.now = event.at;
-            self.handle_event(event.owner, &event.child, &event.kind, event.at, &mut batch);
+            if event.child.is_empty()
+                && matches!(event.kind, StepEventKind::AnimationCue { .. })
+                && let Some(pose) = cue_poses.get_mut(&event.owner)
+                && let Some(index) = self.find_owner(&OwnerRef::LevelObject(event.owner))
+                && self.owners[index].planned.supports_user_animation_location(self.plan.game)
+            {
+                pose.swap(&mut self.owners[index]);
+                self.handle_event(event.owner, &event.child, &event.kind, event.at, &mut batch);
+                pose.swap(&mut self.owners[index]);
+            } else {
+                self.handle_event(event.owner, &event.child, &event.kind, event.at, &mut batch);
+            }
             if let Some(start) = start_effects.as_mut()
                 && !self.device_effects.is_empty()
                 && rounds < MOST_EFFECT_ROUNDS_PER_STEP
@@ -5104,7 +5315,7 @@ impl SoundWorld {
             }
         }
         self.prune_finished_loops();
-        self.retry_channel_waits(&mut batch);
+        self.retry_held_admission(|h| h.channel_wait || h.cancel_wait, &mut batch);
         self.expire_held();
         self.stop_untracked_halo3_track_voices(&mut batch);
         self.update_inaudible_fades(&mut batch);
@@ -5176,17 +5387,22 @@ impl SoundWorld {
         batch
     }
 
+    /// Held one-shots were never sent.
+    fn cancel_held_impulses(&mut self, which: impl Fn(&LiveRequest) -> bool) {
+        let (dropped, kept): (Vec<HeldStart>, Vec<HeldStart>) = std::mem::take(&mut self.held).into_iter().partition(|h| which(&h.live));
+        self.held = kept;
+        for h in dropped {
+            let detail = if h.cancel_wait { "waiting for an earlier cue's cancellation" } else if h.channel_wait { "waiting for a channel" } else { "its recording was pending" };
+            self.record(Some(h.role), Some(h.request), SilenceReason::Cancelled, format!("{}: cancelled while {detail}", h.live.sound.path));
+        }
+    }
+
     /// Cancel every live one-shot that has not started and `which`
     /// selects. The session drops a scheduled start on `Cancel`; the world
     /// forgets the request now, so a late `Ended` for it is only counted. A
     /// Wwise loop's own `out` post is left to finish its loop.
     fn cancel_unstarted(&mut self, which: impl Fn(&LiveRequest) -> bool, batch: &mut SoundBatch) {
-        // Held one-shots (waiting for their recording) were never sent.
-        let (dropped, kept): (Vec<HeldStart>, Vec<HeldStart>) = std::mem::take(&mut self.held).into_iter().partition(|h| which(&h.live));
-        self.held = kept;
-        for h in dropped {
-            self.record(Some(h.role), Some(h.request), SilenceReason::Cancelled, format!("{}: cancelled while its recording was pending", h.live.sound.path));
-        }
+        self.cancel_held_impulses(&which);
         let mut ids: Vec<RequestId> = self
             .live
             .iter()
@@ -5202,6 +5418,24 @@ impl SoundWorld {
             if let Some(r) = self.live.remove(&id) {
                 self.record(Some(r.role), Some(id), SilenceReason::Cancelled, format!("{}: cancelled before it started", r.sound.path));
             }
+        }
+    }
+
+    fn cancel_animation_cues(&mut self, owner: OwnerId, generation: u32, batch: &mut SoundBatch) {
+        self.cancel_delayed_animation_posts(owner, generation);
+        let old_cue = |r: &LiveRequest| r.occurrence.is_some_and(|o| o.role.owner == owner && o.role.producer == ProducerKind::Animation && o.generation != generation);
+        self.cancel_held_impulses(old_cue);
+        let mut requests = Vec::new();
+        for (request, live) in &mut self.live {
+            if !live.started && !live.cancel_before_start && old_cue(live) {
+                live.cancel_before_start = true;
+                requests.push(*request);
+            }
+        }
+        requests.sort();
+        for request in requests {
+            // The renderer may already have started it since the last feedback.
+            batch.push(SoundOp::CancelUnstarted { request });
         }
     }
 
@@ -6262,7 +6496,7 @@ impl SoundWorld {
                 let (generation, lap, replaced) = self.owners[index].cues.cross((c.graph.to_ascii_lowercase(), *animation), *frame, *cue, *reverse);
                 if replaced {
                     let owner_id = self.owners[index].id;
-                    self.cancel_unstarted(|r| r.occurrence.is_some_and(|o| o.role.owner == owner_id && o.role.producer == ProducerKind::Animation && o.generation != generation), batch);
+                    self.cancel_animation_cues(owner_id, generation, batch);
                 }
                 let occurrence = OccurrenceId { role, generation, lap, ordinal: u32::from(c.ordinal) };
                 if c.footstep {
@@ -6843,28 +7077,25 @@ impl SoundWorld {
         }
         if sound.pitch_ranges.is_empty() && sound.events != SoundEvents::default() {
             if self.is_wwise() {
-                // The definition's retrigger cooldown
-                // ([`Self::event_cooldown_post`]).
-                if !self.event_cooldown_post(&sound, at) {
+                // Queued impulses (including world-space effect parts) take
+                // the external branch before the ordinary cooldown post.
+                // A direct emitter post uses the ordinary path even with the
+                // external flag set (H4 `0x1402089B6`, H2AMP `0x1402045F6`).
+                let queued_impulse = object_impulse.is_some() || detached;
+                if !(queued_impulse && sound.events.external_source) && !self.event_cooldown_post(&sound, at) {
                     self.record(Some(role), None, SilenceReason::GameLimit, format!("{path}: within its don't play time ({} s) of its last post", sound.events.dont_play_time_s));
                     return None;
                 }
-                let posted = match object_impulse {
-                    Some(producer) => {
-                        let placement = self.object_impulse_placement(index, &sound, producer, role);
-                        self.post_impulse(index, &sound, marker, at, role, placement, batch)
-                    }
-                    None => self.post_sound(index, &sound, marker, at, role, false, None, batch),
+                let posted = if queued_impulse {
+                    let placement = object_impulse.map(|producer| self.object_impulse_placement(index, &sound, producer, role)).unwrap_or_default();
+                    self.post_impulse(index, &sound, marker, at, role, occurrence, placement, detached, batch)
+                } else {
+                    self.post_sound(index, &sound, marker, at, role, occurrence, false, None, batch)
                 };
                 if let Some(request) = posted
                     && let Some(live) = self.live.get_mut(&request)
                 {
                     live.effect = effect;
-                    live.occurrence = occurrence;
-                    if detached {
-                        // World space: it stays where it fired.
-                        live.kind = RequestKind::Impulse { owner: None, marker: None };
-                    }
                 }
                 return posted;
             } else {
@@ -6976,10 +7207,12 @@ impl SoundWorld {
         // ODST keeps a one-shot that found no channel eligible: it is held
         // and asks again each update (voice-onset.md "Exhaustion differs").
         let mut channel_wait = false;
+        let mut cancel_wait = false;
         if ready {
             match self.admit_checked(request, role, &sound, Some(index), &spatial, false, self.ms(at), true, batch) {
                 Ok(()) => {}
-                Err(StopReason::NoChannel) if sound_admission::exhaustion_keeps_eligible(game) => channel_wait = true,
+                Err(AdmissionError::Refused(StopReason::NoChannel)) if sound_admission::exhaustion_keeps_eligible(game) => channel_wait = true,
+                Err(AdmissionError::AwaitingCueCancel) => cancel_wait = true,
                 Err(_) => return None,
             }
         }
@@ -6998,11 +7231,11 @@ impl SoundWorld {
         live.pitch_range = hint.pitch_range;
         // The request's source gain (`sound +32`, `0x42FBA0`), not the piece's.
         live.source_gain_db = gain_db;
-        if !ready || channel_wait {
+        if !ready || channel_wait || cancel_wait {
             if !ready {
                 batch.push(SoundOp::Prefetch { media: piece.media });
             }
-            self.held.push(HeldStart { request, role, owner: Some(index), at, voice, piece, live, channel_wait });
+            self.held.push(HeldStart { request, role, owner: Some(index), at, voice, piece, live, channel_wait, cancel_wait });
             return Some(request);
         }
         self.live.insert(request, live);
@@ -7028,7 +7261,7 @@ impl SoundWorld {
         for id in waiting {
             let Some(r) = self.live.get_mut(&id) else { continue };
             r.awaiting = None;
-            if r.persistent {
+            if r.persistent || r.cancel_before_start {
                 continue;
             }
             let (role, sound, kind, offset, fixed) = (r.role, Arc::clone(&r.sound), r.kind.clone(), r.offset, r.position);
@@ -7049,33 +7282,7 @@ impl SoundWorld {
                 self.external_sources.remove(&id);
             }
         }
-        let (ready, still): (Vec<HeldStart>, Vec<HeldStart>) = std::mem::take(&mut self.held).into_iter().partition(|h| h.piece.media == media);
-        self.held = still;
-        for mut h in ready {
-            let kind = h.live.kind.clone();
-            let marker = match &kind {
-                RequestKind::Impulse { marker, .. } => marker.clone(),
-                _ => None,
-            };
-            let position = if matches!(kind, RequestKind::Impulse { owner: None, .. }) { h.live.position } else { self.request_position(&kind, marker.as_deref(), None) };
-            let sound = Arc::clone(&h.live.sound);
-            let (spatial, _) = self.place(&sound, position, &kind, marker.as_deref(), None);
-            match self.admit_checked(h.request, h.role, &sound, h.owner, &spatial, false, now_ms, !h.channel_wait, batch) {
-                Ok(()) => {}
-                Err(StopReason::NoChannel) if sound_admission::exhaustion_keeps_eligible(self.plan.game) => {
-                    h.channel_wait = true;
-                    self.held.push(h);
-                    continue;
-                }
-                Err(_) => continue,
-            }
-            h.voice.spatial = spatial;
-            // An ODST channel wait starts now, from its beginning
-            // ([`Self::retry_channel_waits`]).
-            let at = if h.channel_wait && h.at < self.now { self.now } else { h.at };
-            self.live.insert(h.request, h.live);
-            batch.push(SoundOp::Start { request: h.request, role: h.role, at, voice: h.voice, generation: QueueGeneration(0), pieces: vec![h.piece] });
-        }
+        self.retry_held_admission(|h| h.piece.media == media, batch);
     }
 
     /// Drop held one-shots that waited past their class's cache-miss
@@ -7085,6 +7292,7 @@ impl SoundWorld {
     /// keeps waiting. An ODST channel wait has no bound
     /// ([`sound_admission::CHANNEL_WAIT_BUDGET_MS`]: the sound keeps its
     /// logical channel and `prioritize_sounds` starts no timer for it).
+    /// Waiting for a cue cancellation is also independent of media lateness.
     fn expire_held(&mut self) {
         if self.held.is_empty() {
             return;
@@ -7093,6 +7301,9 @@ impl SoundWorld {
         let mut expired = Vec::new();
         let tick_rate = self.tick_rate;
         self.held.retain(|h| {
+            if h.cancel_wait {
+                return true;
+            }
             let due_ms = h.at.as_ticks() * 1000.0 / f64::from(tick_rate.max(1.0));
             let late = now_ms - due_ms;
             // ODST's channel wait is unbounded, whatever the class's
@@ -7116,17 +7327,19 @@ impl SoundWorld {
         }
     }
 
-    /// ODST: the held one-shots that found no channel ask admission again,
-    /// in request order, at this update's placement
-    /// ([`sound_admission::exhaustion_keeps_eligible`]): admitted, they
-    /// start; refused for another rule now, they are dropped.
-    fn retry_channel_waits(&mut self, batch: &mut SoundBatch) {
-        if !self.held.iter().any(|h| h.channel_wait) {
+    /// Retry selected held one-shots in request order once their media is
+    /// ready. ODST channel waits and unresolved cue cancellations can
+    /// require further admission attempts.
+    fn retry_held_admission(&mut self, which: impl Fn(&HeldStart) -> bool, batch: &mut SoundBatch) {
+        let media_pending = &self.media_pending;
+        let ready = |h: &HeldStart| which(h) && !media_pending.contains(&h.piece.media);
+        if !self.held.iter().any(&ready) {
             return;
         }
         let now_ms = self.ms(self.now);
-        let (waiting, other): (Vec<HeldStart>, Vec<HeldStart>) = std::mem::take(&mut self.held).into_iter().partition(|h| h.channel_wait);
+        let (mut waiting, other): (Vec<HeldStart>, Vec<HeldStart>) = std::mem::take(&mut self.held).into_iter().partition(ready);
         self.held = other;
+        waiting.sort_by_key(|h| h.request);
         for mut h in waiting {
             let kind = h.live.kind.clone();
             let marker = match &kind {
@@ -7136,23 +7349,30 @@ impl SoundWorld {
             let position = if matches!(kind, RequestKind::Impulse { owner: None, .. }) { h.live.position } else { self.request_position(&kind, marker.as_deref(), None) };
             let sound = Arc::clone(&h.live.sound);
             let (spatial, _) = self.place(&sound, position, &kind, marker.as_deref(), None);
-            match self.admit_checked(h.request, h.role, &sound, h.owner, &spatial, false, now_ms, false, batch) {
+            match self.admit_checked(h.request, h.role, &sound, h.owner, &spatial, false, now_ms, !h.channel_wait, batch) {
                 Ok(()) => {
                     h.voice.spatial = spatial;
-                    // It starts now, from its beginning: ODST's channel update
-                    // skips a channel with no source, so the waiting sound did
-                    // not advance (`0x14033B750` → `0x1403338A0`). Its time
-                    // moves to now, so the session's lateness does not drop
-                    // it; a wait that ended before its travel delay keeps it.
-                    let at = if h.at < self.now { self.now } else { h.at };
+                    // An admission wait starts from the beginning. Its
+                    // time moves to now so the session does not drop it as
+                    // late; a future travel-delayed start keeps its time.
+                    let at = if (h.channel_wait || h.cancel_wait) && h.at < self.now { self.now } else { h.at };
                     self.live.insert(h.request, h.live);
                     batch.push(SoundOp::Start { request: h.request, role: h.role, at, voice: h.voice, generation: QueueGeneration(0), pieces: vec![h.piece] });
                 }
-                Err(StopReason::NoChannel) => self.held.push(h),
-                Err(reason) => {
+                Err(AdmissionError::AwaitingCueCancel) => {
+                    h.cancel_wait = true;
+                    self.held.push(h);
+                }
+                Err(AdmissionError::Refused(StopReason::NoChannel)) if sound_admission::exhaustion_keeps_eligible(self.plan.game) => {
+                    h.channel_wait = true;
+                    h.cancel_wait = false;
+                    self.held.push(h);
+                }
+                Err(AdmissionError::Refused(reason)) if h.channel_wait => {
                     let rule = stop_rule(self.plan.game, reason);
                     self.record(Some(h.role), Some(h.request), SilenceReason::GameLimit, format!("{}: refused by {rule} while waiting for a channel; not played", sound.path));
                 }
+                Err(AdmissionError::Refused(_)) => {}
             }
         }
     }
@@ -7364,8 +7584,23 @@ impl SoundWorld {
             return;
         };
         if self.is_wwise() {
-            let (event, _) = self.wwise_events(&sound, false);
-            match event {
+            if sound.events.external_source {
+                // H4 0x140205870 / H2AMP 0x1402014B0 build the environment
+                // cue directly. Unlike an object impulse, neither writes
+                // the variant at +0xAA consumed by 0x1400D10EF / 0x1400CDDE0.
+                // The unattached emitter would use the 2D event or its primary
+                // override; neither can be posted without a selected file.
+                if self.environment.noted.insert(format!("external:{key}")) {
+                    let (reason, why) = if sound.events.voice_variants.is_empty() {
+                        (SilenceReason::MissingMedia, "no external voice rows")
+                    } else {
+                        (SilenceReason::InputUnavailable, "the environment cue supplies no external voice variant")
+                    };
+                    self.record(Some(role), None, reason, format!("palette row {row} {what} {path}: {why}"));
+                }
+                return;
+            }
+            match self.wwise_events(&sound, false, None).0 {
                 Some(event) => {
                     post_background(self, &sound, event, role, false, batch);
                 }
@@ -7910,6 +8145,7 @@ impl SoundWorld {
     /// Take the session's feedback, in order.
     pub fn feedback(&mut self, events: &[PlaybackFeedback]) -> SoundBatch {
         let mut batch = self.batch();
+        let mut cue_cancel_resolved = false;
         for f in events {
             let Some(request) = f.request() else {
                 match f {
@@ -7942,6 +8178,7 @@ impl SoundWorld {
                 if !self.is_wwise()
                     && let Some(r) = self.live.get_mut(&request)
                     && !r.started
+                    && !r.cancel_before_start
                 {
                     r.awaiting = Some(*media);
                     if r.channel {
@@ -7951,6 +8188,11 @@ impl SoundWorld {
                 }
             }
             self.delayed_post_feedback(f);
+            if matches!(f, PlaybackFeedback::WwisePosted { .. })
+                && let Some(post) = self.wwise_posts.get_mut(&request)
+            {
+                post.posted = true;
+            }
             // An ended request frees its logical channel, whether or not the
             // world still tracks it (a cancelled one-shot's late `Ended`); a
             // stale id frees nothing (h3-capacity.md).
@@ -7963,11 +8205,14 @@ impl SoundWorld {
                 self.ignored_feedback += 1;
                 continue;
             };
+            cue_cancel_resolved |= live.cancel_before_start && matches!(f, PlaybackFeedback::PieceStarted { .. } | PlaybackFeedback::Ended { .. });
             if matches!(f, PlaybackFeedback::PieceStarted { .. }) {
                 live.started = true;
+                live.cancel_before_start = false;
             }
             let kind = live.kind.clone();
             let role = live.role;
+            let cancel_before_start = live.cancel_before_start;
             match kind {
                 RequestKind::Loop { owner, slot } => self.drive_loop(owner, slot, LoopDrive::Feedback(f), &mut batch),
                 RequestKind::Background => {
@@ -8045,10 +8290,15 @@ impl SoundWorld {
                 if !reason.is_ordinary() || *reason == SilenceReason::Cancelled {
                     self.record(Some(role), Some(request), *reason, String::new());
                 }
-                if let Some(post) = self.wwise_posts.remove(&request) {
+                if let Some(post) = self.wwise_posts.remove(&request)
+                    && !cancel_before_start
+                {
                     self.wwise_post_ended(request, post, *reason, &mut batch);
                 }
             }
+        }
+        if cue_cancel_resolved {
+            self.retry_held_admission(|h| h.cancel_wait, &mut batch);
         }
         self.prune_finished_loops();
         batch
@@ -8314,18 +8564,17 @@ impl SoundWorld {
     /// `event`; the `fallback event` only when the session reports the first
     /// unknown, or when the sound names no other.
     ///
-    /// An `is external source` sound (`0x200`) posts the external voice
-    /// event instead (external-tags.md §3; H4 `0x140205150`, `0x14034A990`):
-    /// its primary `Event Name` with `override external source event`
-    /// (`0x400`; the player event is never read), else
-    /// `play_external_voice_3D` — `play_external_voice_2D` is for an emitter
-    /// with no object (`+0x10` = −1), and every post here is on an owner.
-    /// `0x400` alone does not enter external dispatch.
-    fn wwise_events(&self, sound: &SoundDefinition, player: bool) -> (Option<String>, Option<String>) {
+    /// The external branch uses the primary `Event Name` only with
+    /// `override external source event` and a nonzero event ID. Otherwise
+    /// it uses the supplied 2D or 3D event. It reads neither the player
+    /// event nor the fallback (H4 `0x140205150` → `0x14034A990`;
+    /// H2AMP `0x140200D90` → `0x140347B40`).
+    fn wwise_events(&self, sound: &SoundDefinition, player: bool, external: Option<ExternalVoiceEmitter>) -> (Option<String>, Option<String>) {
         let events = &sound.events;
-        let primary = if events.external_source {
-            if events.override_external_event { events.event.clone() } else { Some("play_external_voice_3D".to_owned()) }
-        } else if player {
+        if let Some(emitter) = external {
+            return (events.external_voice_event(emitter).map(str::to_owned), None);
+        }
+        let primary = if player {
             events.player_event.clone().or_else(|| events.event.clone())
         } else {
             events.event.clone()
@@ -8339,55 +8588,61 @@ impl SoundWorld {
         }
     }
 
-    /// Post a Wwise sound's event on an owner. `None` (recorded) when the
-    /// sound names no event.
+    /// Post a normal Wwise event on an emitter, including loop starts and
+    /// stops. `None` (recorded) when the sound names no event.
     #[allow(clippy::too_many_arguments)]
-    fn post_sound(&mut self, index: usize, sound: &Arc<SoundDefinition>, marker: Option<String>, at: TickTime, role: RoleId, persistent: bool, wwise_loop: Option<usize>, batch: &mut SoundBatch) -> Option<RequestId> {
-        let (event, fallback) = self.wwise_events(sound, self.is_player(index));
+    fn post_sound(&mut self, index: usize, sound: &Arc<SoundDefinition>, marker: Option<String>, at: TickTime, role: RoleId, occurrence: Option<OccurrenceId>, persistent: bool, wwise_loop: Option<usize>, batch: &mut SoundBatch) -> Option<RequestId> {
+        let (event, fallback) = self.wwise_events(sound, self.is_player(index), None);
         let Some(event) = event else {
             self.record(Some(role), None, SilenceReason::UnknownEvent, format!("{}: names no Wwise event", sound.path));
             return None;
         };
-        let binding = if sound.events.external_source { self.external_binding(sound, role) } else { None };
-        let post = WwisePost { owner: index, marker, role, sound: Arc::clone(sound), fallback, persistent, wwise_loop, external: binding, event: String::new(), delayed: false, stop: false, placement: ImpulsePlacement::default(), emitter: None };
+        let post = WwisePost { owner: index, marker, role, occurrence, sound: Arc::clone(sound), fallback, persistent, wwise_loop, external: None, event: String::new(), posted: false, delayed: false, stop: false, placement: ImpulsePlacement::default(), emitter: None };
         Some(self.post_event(post, event, at, batch))
     }
 
-    /// [`Self::post_sound`] for a one-shot the game posts through the
-    /// object impulse, placed as `placement` says ([`ImpulsePlacement`]).
+    /// Post a queued object or world-space impulse (H4 `0x1400D0EC0`,
+    /// H2AMP `0x1400CDBD0`). The external flag selects the raw voice post
+    /// before checking the descriptor; a missing descriptor does not fall
+    /// through to the ordinary post. World-space effects (H4 `0x14037BC78`,
+    /// H2AMP `0x140378E18`) have no object on their emitter (`+0x10` = −1),
+    /// selecting the 2D voice event.
     #[allow(clippy::too_many_arguments)]
-    fn post_impulse(&mut self, index: usize, sound: &Arc<SoundDefinition>, marker: Option<String>, at: TickTime, role: RoleId, placement: ImpulsePlacement, batch: &mut SoundBatch) -> Option<RequestId> {
-        let (event, fallback) = self.wwise_events(sound, self.is_player(index));
+    fn post_impulse(&mut self, index: usize, sound: &Arc<SoundDefinition>, marker: Option<String>, at: TickTime, role: RoleId, occurrence: Option<OccurrenceId>, mut placement: ImpulsePlacement, detached: bool, batch: &mut SoundBatch) -> Option<RequestId> {
+        let external = if sound.events.external_source { Some(self.external_binding(sound, role)?) } else { None };
+        let emitter = external.as_ref().map(|_| if detached { ExternalVoiceEmitter::Detached } else { ExternalVoiceEmitter::Attached });
+        let (event, fallback) = self.wwise_events(sound, self.is_player(index), emitter);
         let Some(event) = event else {
             self.record(Some(role), None, SilenceReason::UnknownEvent, format!("{}: names no Wwise event", sound.path));
             return None;
         };
-        let binding = if sound.events.external_source { self.external_binding(sound, role) } else { None };
-        let post = WwisePost { owner: index, marker, role, sound: Arc::clone(sound), fallback, persistent: false, wwise_loop: None, external: binding, event: String::new(), delayed: false, stop: false, placement, emitter: None };
+        if detached {
+            // Resolve the effect location at onset, so any repost uses the
+            // same point. Keep the owner and role for bookkeeping.
+            placement.world_point.get_or_insert_with(|| Self::owner_point(&self.owners[index], marker.as_deref()));
+        }
+        let post = WwisePost { owner: index, marker, role, occurrence, sound: Arc::clone(sound), fallback, persistent: false, wwise_loop: None, external, event: String::new(), posted: false, delayed: false, stop: false, placement, emitter: None };
         Some(self.post_event(post, event, at, batch))
     }
 
     /// The external source an `is external source` sound binds
     /// (external-tags.md §2–§4): its `deterministic event info` row 0, the
     /// variant an impulse carries when no producer hands it a selection
-    /// \[traced: H4 `0x140209B70` copies a selection's variant (its second
-    /// byte, when `0x140468A40` finds it in range) into the request's
-    /// `+170`, and without one writes `0xFFFF` over `+168` and 0 over
-    /// `+170`; the dispatch `0x1400D0EC0` reads row `+170` (`0x1400D10C8`)\];
+    /// \[traced: H4 `0x140209B70` / H2AMP `0x140205800` copy the selection's
+    /// second byte when `0x140468A40` / `0x140473030` accept it. Without
+    /// one they write `0xFFFF` at request `+168` and 0 at `+170`; dispatch
+    /// reads the row from `+170` at `0x1400D10EF` / `0x1400CDDE0`\];
     /// the dialogue system, the producer that hands one, does not run in
-    /// the preview. H2AMP the same **\[inferred: its dispatch
-    /// (`0x1400CDDCA`) reads the same field; its impulse producer was not
-    /// read\]**. The row's file id is the postprocess's case-preserving
+    /// the preview. The row's file id is the postprocess's case-preserving
     /// FNV-1 32 (`ExternalVoiceVariant::file_id`, H4 `0x1403472B0`), cookie
     /// `external_voice`, codec 4. `None` (recorded `MissingMedia`) when row
-    /// 0 names no voice path: the event posts with nothing bound, which the
-    /// session refuses.
+    /// 0 has no usable voice descriptor.
     fn external_binding(&mut self, sound: &SoundDefinition, role: RoleId) -> Option<ExternalSourceBinding> {
-        let Some(row) = sound.events.voice_variants.first().filter(|v| !v.voice_path.is_empty() && v.file_id != 0) else {
-            self.record(Some(role), None, SilenceReason::MissingMedia, format!("{}: an external voice whose variant 0 names no voice path (external-tags.md)", sound.path));
-            return None;
-        };
-        Some(ExternalSourceBinding { cookie: EXTERNAL_VOICE_COOKIE, codec: EXTERNAL_VOICE_CODEC, file_id: row.file_id, variant: 0, voice_path: row.voice_path.clone() })
+        let binding = sound.events.external_voice_binding(0);
+        if binding.is_none() {
+            self.record(Some(role), None, SilenceReason::MissingMedia, format!("{}: external voice variant 0 has no usable voice path or file ID (external-tags.md)", sound.path));
+        }
+        binding
     }
 
     /// Emit one `PostEvent` and remember it. The post carries the external
@@ -8397,8 +8652,7 @@ impl SoundWorld {
         let mut post = post;
         post.event.clone_from(&event);
         let request = self.requests.allocate();
-        // An object impulse with location bit 0 and the producer's point
-        // `(0, 0, 0)` stays at that world point, detached; slot 0's raise
+        // World-space posts stay at the resolved point; slot 0's raise
         // follows the placed point either way (`ImpulsePlacement`).
         let placement = post.placement;
         let (kind, position) = match placement.world_point {
@@ -8427,6 +8681,7 @@ impl SoundWorld {
             sync_group: None,
         };
         let mut live = LiveRequest::new(kind, post.role, Arc::clone(&post.sound), None, position, post.persistent);
+        live.occurrence = post.occurrence;
         live.first_person = placement.first_person;
         live.impulse_raise = placement.raise;
         self.live.insert(request, live);
@@ -8452,26 +8707,36 @@ impl SoundWorld {
 
     /// The retrigger cooldown of a Wwise definition (`use don't play time`,
     /// set by the postprocess above 0.02 s: wwise-routing.md), as the game's
-    /// post (`SoundPostEvent`) applies it to every start it posts, a loop's
-    /// `in` / `loop` as much as an impulse \[traced: H4 360 `0x82F816F8`,
+    /// ordinary post (`SoundPostEvent`) applies it to loop `in` / `loop`
+    /// and normal impulses \[traced: H4 360 `0x82F816F8`,
     /// H4 MCC `0x140204DF0`, H2AMP `0x140200A30`: with flag `0x800`, `now <=
     /// last + interval` returns 0 at once (no post, no fallback, no delayed
     /// start); otherwise `last = now` before the post, whatever the post
     /// then does; the loop update posts its start through it (H4 360
     /// `0x82F88998`), and a 0 takes the failed-start retry
     /// ([`WwiseLoop::retry`]). A loop's `out` (`SoundPostEventStopEvent`
-    /// `0x82F81C20`) and the delayed queue's raw posts skip it\]. Whether
+    /// `0x82F81C20`), the delayed queue's raw posts and the external
+    /// impulse branch skip it\]. Whether
     /// the post may go now, stamping `last` when it may. `last` starts at 0
     /// for every definition ([`crate::sound::sound_definitions::event_cooldown_allows`]).
     fn event_cooldown_post(&mut self, sound: &SoundDefinition, at: TickTime) -> bool {
+        if !sound.events.cooldown {
+            return true;
+        }
         let key = sound.path.to_ascii_lowercase();
+        // H2AMP 0x140200A30: a sound added after synchronization can
+        // claim a remaining slot, even if its first post is then blocked.
+        if !self.event_slots.contains(&key) {
+            if self.event_slots.len() == EVENT_COOLDOWN_SLOTS {
+                return true;
+            }
+            self.event_slots.insert(key.clone());
+        }
         let now_s = self.ms(at) / 1000.0;
         if !crate::sound::sound_definitions::event_cooldown_allows(&sound.events, self.event_last_post.get(&key).copied(), now_s) {
             return false;
         }
-        if sound.events.cooldown {
-            self.event_last_post.insert(key, now_s);
-        }
+        self.event_last_post.insert(key, now_s);
         true
     }
 
@@ -8549,7 +8814,7 @@ impl SoundWorld {
             self.arm_loop_retry(index, slot, true, None, SilenceReason::GameLimit);
             return;
         }
-        match self.post_sound(index, &sound, marker, self.now, role, true, Some(slot), batch) {
+        match self.post_sound(index, &sound, marker, self.now, role, None, true, Some(slot), batch) {
             Some(request) => {
                 if let Some(Some(l)) = self.owners.get_mut(index).and_then(|o| o.wwise_loops.get_mut(slot)) {
                     l.playing = Some(request);
@@ -8844,7 +9109,7 @@ impl SoundWorld {
         let role = self.role(owner_id, producer, ordinal, 1);
         match (deleted, out) {
             (false, Some(sound)) => {
-                if let Some(request) = self.post_sound(index, &sound, marker, self.now, role, false, Some(slot), batch) {
+                if let Some(request) = self.post_sound(index, &sound, marker, self.now, role, None, false, Some(slot), batch) {
                     if let Some(post) = self.wwise_posts.get_mut(&request) {
                         post.stop = true;
                     }
@@ -8882,8 +9147,15 @@ impl SoundWorld {
     /// Without the flag, a fallback posts at once (wwise.md "Dispatch" 2:
     /// `0x40`, a fallback present), and only its failure is the loop's.
     fn wwise_post_ended(&mut self, request: RequestId, post: WwisePost, reason: SilenceReason, batch: &mut SoundBatch) {
+        // The raw external impulse call has no ordinary fallback or
+        // delayed queue on failure (H4 `0x14034A990`, H2AMP `0x140347B40`).
+        if post.external.is_some() {
+            return;
+        }
         let present = self.owners.get(post.owner).is_some_and(|o| o.present);
-        let failed = matches!(reason, SilenceReason::UnknownEvent | SilenceReason::BankUnavailable);
+        // A registered post whose media fails later already returned a
+        // playing ID, even when the media failure is also BankUnavailable.
+        let failed = !post.posted && matches!(reason, SilenceReason::UnknownEvent | SilenceReason::BankUnavailable);
         let unlink = |world: &mut SoundWorld| {
             if let Some(slot) = post.wwise_loop
                 && let Some(Some(l)) = world.owners.get_mut(post.owner).and_then(|o| o.wwise_loops.get_mut(slot))
@@ -8910,7 +9182,7 @@ impl SoundWorld {
         // enqueues on `0x1000`); a stop post's failure takes the fallback at
         // once (`0x1402050D0` / `0x140200D10`, wwise.md "Dispatch" 2 and 4).
         if failed && present && !post.stop && post.sound.events.delay_if_bank_missing && !post.event.is_empty() {
-            self.schedule_loop_retry(post.owner, post.wwise_loop, request, reason);
+            self.schedule_loop_retry(post.owner, post.wwise_loop, request, failed, reason);
             unlink(self);
             let fallback = post.fallback.clone();
             let detail = format!("{}: `{}` failed ({}); retrying every {DELAYED_POST_RETRY_EVERY} updates for {DELAYED_POST_UPDATES} before the fallback (`delay start if sound bank not loaded`, wwise.md)", post.sound.path, post.event, reason.label());
@@ -8943,7 +9215,7 @@ impl SoundWorld {
         // ended: a still-wanted loop posts it again ([`WwiseLoop::retry`]);
         // an ended one-shot is never replayed (valhalla-package.md #3).
         if present {
-            self.schedule_loop_retry(post.owner, post.wwise_loop, request, reason);
+            self.schedule_loop_retry(post.owner, post.wwise_loop, request, failed, reason);
         }
         if let Some(slot) = post.wwise_loop
             && let Some(Some(l)) = self.owners.get_mut(post.owner).and_then(|o| o.wwise_loops.get_mut(slot))
@@ -8967,14 +9239,13 @@ impl SoundWorld {
     /// a start that posted and went inactive later (state 4 → 5 → 2), and
     /// its post had zeroed the failures. Nothing for any other post, or a
     /// loop that is stopping.
-    fn schedule_loop_retry(&mut self, owner: usize, wwise_loop: Option<usize>, request: RequestId, reason: SilenceReason) {
+    fn schedule_loop_retry(&mut self, owner: usize, wwise_loop: Option<usize>, request: RequestId, failed: bool, reason: SilenceReason) {
         let Some(slot) = wwise_loop else { return };
         let Some(Some(l)) = self.owners.get_mut(owner).and_then(|o| o.wwise_loops.get_mut(slot)) else { return };
         if l.stopping || l.playing != Some(request) {
             return;
         }
         l.playing = None;
-        let failed = matches!(reason, SilenceReason::UnknownEvent | SilenceReason::BankUnavailable);
         self.arm_loop_retry(owner, slot, failed, Some(request), reason);
     }
 
@@ -9008,6 +9279,16 @@ impl SoundWorld {
         let role = self.role(owner_id, producer, ordinal, 0);
         let how = if failed { "failed" } else { "ended" };
         self.record(Some(role), request, reason, format!("{path}: its start {how} ({}) while the loop is wanted; it posts again in {updates} updates (H4 0x140212350 / H2AMP 0x14020E020)", reason.label()));
+    }
+
+    /// Drop delayed starts for an owner's replaced animation generations.
+    /// Retries already posted are handled by the live-request cancellation.
+    fn cancel_delayed_animation_posts(&mut self, owner: OwnerId, generation: u32) {
+        self.delayed_posts.retain(|entry| {
+            !entry.post.occurrence.is_some_and(|occurrence| {
+                occurrence.role.owner == owner && occurrence.role.producer == ProducerKind::Animation && occurrence.generation != generation
+            })
+        });
     }
 
     /// Count down the delayed Wwise posts over `ticks` game updates
@@ -9044,20 +9325,42 @@ impl SoundWorld {
                     kept.push(entry);
                     continue;
                 }
-                match entry.fallback.take().filter(|_| exists) {
+                let before_fallback = batch.ops.len();
+                let fallback = match entry.fallback.take().filter(|_| exists) {
                     Some(fallback) => {
                         let post = WwisePost { delayed: true, fallback: None, ..entry.post.clone() };
                         let posted = self.post_event(post, fallback.clone(), self.now, batch);
-                        self.record(Some(entry.post.role), Some(posted), SilenceReason::UnknownEvent, format!("{}: delayed start expired; posting the fallback event `{fallback}`", entry.post.sound.path));
+                        if entry.pending.is_none() {
+                            self.record(
+                                Some(entry.post.role),
+                                Some(posted),
+                                SilenceReason::UnknownEvent,
+                                format!("{}: delayed start expired; posting the fallback event `{fallback}`", entry.post.sound.path),
+                            );
+                        }
+                        Some(posted)
                     }
                     None => {
-                        let why = if exists { "with no fallback" } else { "on a game object that is gone" };
-                        self.record(Some(entry.post.role), None, SilenceReason::BankUnavailable, format!("{}: delayed start of `{}` expired {why}", entry.post.sound.path, entry.post.event));
+                        if entry.pending.is_none() {
+                            let why = if exists { "with no fallback" } else { "on a game object that is gone" };
+                            self.record(
+                                Some(entry.post.role),
+                                None,
+                                SilenceReason::BankUnavailable,
+                                format!("{}: delayed start of `{}` expired {why}", entry.post.sound.path, entry.post.event),
+                            );
+                        }
                         // [traced: an expired entry is only deleted (H4 360
                         // `UpdateDelayedSounds` `0x82F5EF20`); a loop's start
                         // is retried by the loop itself (`WwiseLoop::retry`),
                         // not by its entry.]
+                        None
                     }
+                };
+                if let Some(retry) = entry.pending {
+                    // At expiry the session may already have accepted the
+                    // retry, even if its feedback has not reached us.
+                    batch.ops.insert(before_fallback, SoundOp::ExpireWwiseRetry { retry, fallback, at: self.now });
                 }
             }
             // Entries added while posting (none today) keep their place.
@@ -9066,17 +9369,19 @@ impl SoundWorld {
         }
     }
 
-    /// A delayed post's retry in flight: a failure frees the entry to retry
-    /// again; any other news of it (admitted, playing, ended otherwise) is
-    /// the start the game's retry would have made, and ends the entry.
+    /// The delayed queue removes a retry only when Wwise returns a playing ID
+    /// (H4 360 `0x82F5EF20`, H2AMP `0x1403471F0`). Session admission does
+    /// not mean Wwise has accepted it, even when both arrive in one batch.
     fn delayed_post_feedback(&mut self, f: &PlaybackFeedback) {
         let Some(request) = f.request() else { return };
         let Some(i) = self.delayed_posts.iter().position(|d| d.pending == Some(request)) else { return };
         match f {
-            PlaybackFeedback::Ended { reason: SilenceReason::UnknownEvent | SilenceReason::BankUnavailable, .. } => self.delayed_posts[i].pending = None,
-            _ => {
+            PlaybackFeedback::WwisePosted { .. }
+            | PlaybackFeedback::Ended { reason: SilenceReason::Cancelled | SilenceReason::Retired, .. } => {
                 self.delayed_posts.remove(i);
             }
+            PlaybackFeedback::Ended { .. } => self.delayed_posts[i].pending = None,
+            _ => {}
         }
     }
 
@@ -9199,21 +9504,58 @@ impl SoundWorld {
     /// [`Self::reconcile`] with the placement row changes the host knows of
     /// ([`RowEdit`]; host-owners.md #1): a known deletion preserves the
     /// shifted peer by its row, never by a guess, and a replaced row starts
-    /// fresh. A Wwise plan whose postable sounds changed loads its banks
-    /// again (contract 3).
+    /// fresh. A Wwise plan with changed bank inputs loads them again
+    /// (contract 3).
     pub fn reconcile_with_edits(&mut self, plan: Arc<SoundPlan>, edits: &[RowEdit]) -> SoundBatch {
         let mut batch = self.batch();
+        self.h2_user_animations.clear();
+        self.h2_cue_poses.clear();
         let old = std::mem::replace(&mut self.plan, plan);
-        if self.is_wwise() && self.installed && (wwise_sounds(&old) != wwise_sounds(&self.plan) || old.zone_set != self.plan.zone_set || old.scenario != self.plan.scenario) {
-            let load = self.load_banks();
-            batch.push(load);
+        if self.is_wwise() {
+            self.event_slots = event_slots(&self.plan);
+            self.event_last_post.retain(|path, _| self.event_slots.contains(path));
         }
         let toggled = self.plan.settings.player_controlled != self.settings.player_controlled;
         self.settings = self.plan.settings.clone();
+        // Publish new lookup inputs without restarting unchanged owners or
+        // cutting their voices (retirement.md §1; streaming.md §5). The
+        // session keeps the old recordings alive for voices using them.
+        if self.is_wwise() && self.installed && (
+            old.settings.language != self.plan.settings.language
+                || old.tags_root != self.plan.tags_root
+                || old.zone_set != self.plan.zone_set
+                || old.scenario != self.plan.scenario
+                || wwise_sounds(&old) != wwise_sounds(&self.plan)
+        ) {
+            let load = self.load_banks();
+            batch.push(load);
+        }
         self.register_media(&mut batch);
         let mut keep = vec![false; self.owners.len()];
         let planned: Vec<PlannedOwner> = self.plan.owners.clone();
         let matches = self.match_owners(&planned, edits);
+        let same_h2_bsp = same_h2_connection_geometry(&old, &self.plan);
+        match (&old.obstruction, &self.plan.obstruction) {
+            (Some(old), Some(new)) if same_h2_bsp => {
+                if !Arc::ptr_eq(old, new) || edits.iter().any(|edit| edit.parts().1 == ObjectType::Machine.into()) {
+                    self.h2_doors.get_or_insert_with(|| old.h2_door_state()).remap_level_objects(old, new, edits);
+                }
+            }
+            _ => self.h2_doors = None,
+        }
+        if !self.h2_connections.is_empty() {
+            if same_h2_bsp {
+                let unchanged_roots: HashSet<_> = planned.iter().zip(&matches).filter_map(|(new, old)| {
+                    let previous = &self.owners[(*old)?].planned;
+                    (previous.locator == new.locator).then_some(&new.locator)
+                }).collect();
+                // A replacement or remapped row must connect as a new
+                // root. Silent roots have no matched owner to prove identity.
+                self.h2_connections.retain(|locator, _| unchanged_roots.contains(locator) && self.plan.halo2_root_spheres.contains_key(locator));
+            } else {
+                self.h2_connections.clear();
+            }
+        }
         for (p, existing) in planned.into_iter().zip(matches) {
             match existing {
                 Some(index) => {
@@ -9643,6 +9985,24 @@ struct H2RootConnection {
 /// (`halo2_tag_test` `0x869DB0` compares with the float `0x3C23D70B`,
 /// 0.010000001).
 const H2_RECONNECT_DISTANCE_SQUARED: f32 = f32::from_bits(0x3C23_D70B);
+
+/// A rebuilt Halo 2 acoustic plan may still describe the same active BSPs.
+/// Their references distinguish switches even when their connection
+/// geometry (the BSP 3D walk and leaf-to-cluster table) happens to match.
+fn same_h2_connection_geometry(old: &SoundPlan, new: &SoundPlan) -> bool {
+    use crate::physics::collision_bsp::Bsp3dNodes;
+
+    if old.game != GameId::Halo2 || new.game != GameId::Halo2 || old.scenario != new.scenario {
+        return false;
+    }
+    let (Some(old), Some(new)) = (&old.obstruction, &new.obstruction) else { return false };
+    Arc::ptr_eq(old, new) || (old.h2_active_structures == new.h2_active_structures && old.bsps.len() == new.bsps.len() && old.bsps.iter().zip(&new.bsps).all(|(a, b)| {
+        a.index == b.index
+            && a.leaf_clusters == b.leaf_clusters
+            && a.structure.planes == b.structure.planes
+            && matches!((&a.structure.nodes, &b.structure.nodes), (Bsp3dNodes::Classic(a), Bsp3dNodes::Classic(b)) if a == b)
+    }))
+}
 
 impl H2RootConnection {
     /// The connection after the root's sphere is (`centre`, `radius`) with

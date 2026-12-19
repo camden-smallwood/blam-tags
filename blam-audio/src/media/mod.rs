@@ -3,13 +3,12 @@
 //! of immutable decoded clips that voices share (each voice keeps its own
 //! cursor).
 //!
-//! IMPLEMENTATION NOTE (agent G): fill every `todo!()` here and in
-//! [`decode`] and [`cache`]. Decoding goes through `blam_tags::audio`:
+//! [`decode`] uses `blam_tags::audio`, and [`cache`] holds the results:
 //! inline CE Ogg (`decode_ogg_vorbis`), H2 Opus (one stream across chunks,
 //! `decode_opus`), Xbox ADPCM (`decode_xbox_adpcm`), PCM (`decode_pcm`);
 //! FMOD subsounds through `SoundBanks` (open per tags root and language
-//! once, cached: see Baboon `src/app/audio/mod.rs` `resolve_bank` — exact
-//! id first, the leaf-name fallback only when `allow_name_fallback`).
+//! once, cached: the class selects the bank and a supplied ID must match.
+//! A name-only request also needs `allow_name_fallback`).
 //! Halo CE chained pieces: decoded as one chain whose joins are crosslapped
 //! (`ov_crosslap`, ce-vorbis.md); each CE Ogg clip keeps its lap state
 //! ([`Clip::vorbis_lap`]) for a queued continuation. Workers: `std::thread` with
@@ -59,6 +58,9 @@ pub struct Clip {
     /// without any): the markers an explicit seek snaps to
     /// ([`Clip::nearest_marker`]).
     pub markers: Vec<u64>,
+    /// Reach source-frame ends and `can transition` flags, in chunk order.
+    /// The last chunk ends at `frames`. Empty for every other title.
+    pub reach_chunks: Vec<(u64, bool)>,
     /// A Halo CE Ogg clip's crosslap state: its short half blocksize as the
     /// incoming stream, and its tail as the outgoing one
     /// ([`Clip::crosslapped_head`]). `None` for other codecs.
@@ -910,6 +912,7 @@ mod tests {
             loop_span: None,
             seek_anchors: anchors.map(Arc::from),
             markers,
+            reach_chunks: Vec::new(),
             vorbis_lap: None,
             language_bank: None,
             label: "wem".to_owned(),

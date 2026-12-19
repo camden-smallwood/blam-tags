@@ -1945,12 +1945,6 @@ fn structure_of<'a>(level: &'a Level, b: &LoadedBsp) -> Option<&'a TagReference>
     level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref())
 }
 
-/// Whether the scenario's cluster data has an element for the BSP (the
-/// condition `ClusterPaletteTable` builds from it).
-fn has_cluster_data(level: &Level, b: &LoadedBsp) -> bool {
-    level.scenario.cluster_data.get(usize::from(b.index)).is_some_and(|d| !d.centroids.is_empty())
-}
-
 /// Halo CE, and a Halo 2 BSP without scenario cluster data: the sbsp's own
 /// palettes (appended) and its clusters' stored `background sound` and
 /// `sound environment`.
@@ -2243,20 +2237,10 @@ fn append_volumes(source: &TagStruct<'_>, palette: &[Option<u16>], plan: &mut En
     plan.transitions.extend(transitions.iter().map(|e| read_transition(e, palette, sector_base, sectors.len())));
 }
 
-/// Each `bsp` path's `default acoustic palette` in `block` of `root`
-/// (Reach on; Halo 3 and ODST have none), rebased.
-fn read_defaults(root: &TagStruct<'_>, block: &str, base: usize, count: usize, out: &mut Vec<(String, Option<u16>)>) {
-    for e in elements_of(root, block) {
-        let Some(path) = reference(&e, "bsp") else { continue };
-        out.push((path, rebase(index_of(e.read_int_any("default acoustic palette")), base, count)));
-    }
-}
-
 /// Halo 3 on: the acoustics palette, per-BSP defaults, cluster labels and
 /// (Reach on) the sectors and transitions.
 fn read_acoustics(level: &Level, tags: &BackendTags, plan: &mut EnvironmentPlan) {
     let game = level.scenario.game;
-    let mut defaults: Vec<(String, Option<u16>)> = Vec::new();
     let mut scenario_palette: Option<(usize, usize)> = None;
     match tags.read_tag_shared("scenario", &level.scenario.path) {
         Ok(scenario) if matches!(game, GameId::Halo4 | GameId::Halo2Amp) => {
@@ -2270,7 +2254,6 @@ fn read_acoustics(level: &Level, tags: &BackendTags, plan: &mut EnvironmentPlan)
             roots.extend(children.iter().map(|(child, _)| child.root()));
             for root in &roots {
                 let (base, count) = append_acoustics_palette(root, plan);
-                read_defaults(root, "scenario cluster data", base, count, &mut defaults);
                 append_volumes(root, &identity(base, count), plan);
             }
         }
@@ -2278,13 +2261,9 @@ fn read_acoustics(level: &Level, tags: &BackendTags, plan: &mut EnvironmentPlan)
             // The cluster data resource replaces the inline cluster data and
             // its palettes (`scenario.rs` reads the layer owning cluster data).
             let resource = read_resource(tags, scenario.root(), "scenario_cluster_data_resource", &mut plan.notes);
-            let (layer, block) = match &resource {
-                Some(t) => (t.root(), "cluster data"),
-                None => (scenario.root(), "scenario cluster data"),
-            };
+            let layer = resource.as_ref().map_or_else(|| scenario.root(), |t| t.root());
             let (base, count) = append_acoustics_palette(&layer, plan);
             scenario_palette = Some((base, count));
-            read_defaults(&layer, block, base, count, &mut defaults);
             if game == GameId::HaloReach {
                 // Sectors and transitions: the sound scenery resource's when it
                 // has the blocks, else the inline ones (as
@@ -2313,15 +2292,13 @@ fn read_acoustics(level: &Level, tags: &BackendTags, plan: &mut EnvironmentPlan)
     let acoustics = |row: &ClusterPaletteRow| row[ClusterPaletteKind::Acoustics.slot()];
     for b in &level.bsps {
         let rows: &[ClusterPaletteRow] = table.bsps.iter().find(|r| r.bsp == b.index).map(|r| r.clusters.as_slice()).unwrap_or_default();
-        let labels: Vec<Option<u16>> = if has_cluster_data(level, b) {
-            // The binding's default replaces a NONE label (Reach
-            // `0x140128E00`; Halo 4: the selector's default when unmapped).
-            let path = structure_of(level, b).map(|r| r.path.as_str()).unwrap_or_default();
-            let default = defaults.iter().find(|(p, _)| p.eq_ignore_ascii_case(path)).and_then(|(_, d)| *d);
+        let labels: Vec<Option<u16>> = if level.scenario.cluster_data.get(usize::from(b.index)).is_some() {
+            // The default belongs to the postprocessed row, including on
+            // reassignment. ClusterPaletteTable has already applied it.
             if let Some((base, count)) = scenario_palette {
                 plan.label_palettes.push((u16::from(b.index), base, count));
             }
-            rows.iter().map(|row| rebase(acoustics(row), 0, palette_count).or(default)).collect()
+            rows.iter().map(|row| rebase(acoustics(row), 0, palette_count)).collect()
         } else {
             // No scenario element: the sbsp's stored labels index its own
             // acoustics palette (`ClusterPaletteTable`'s stored sound slots).

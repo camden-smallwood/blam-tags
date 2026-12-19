@@ -103,6 +103,12 @@ impl TraceOp {
                 t.request = Some(request.to_string());
                 t.detail = format!("{gain_db} dB over {ramp_ms} ms");
             }
+            SoundOp::RestartHalo2BodyFade { request, at, fade_ms } => {
+                t.kind = "RestartHalo2BodyFade".into();
+                t.request = Some(request.to_string());
+                t.at = Some(at.as_ticks());
+                t.detail = format!("fade {fade_ms} ms");
+            }
             SoundOp::Release { request, at, fade_ms } => {
                 t.kind = "Release".into();
                 t.request = Some(request.to_string());
@@ -113,6 +119,10 @@ impl TraceOp {
                 t.kind = "Cancel".into();
                 t.request = Some(request.to_string());
                 t.detail = format!("fade {fade_ms} ms");
+            }
+            SoundOp::CancelUnstarted { request } => {
+                t.kind = "CancelUnstarted".into();
+                t.request = Some(request.to_string());
             }
             SoundOp::StopOwner { owner, fade_ms } => {
                 t.kind = "StopOwner".into();
@@ -163,6 +173,14 @@ impl TraceOp {
                 t.at = Some(at.as_ticks());
                 let external = external.as_ref().map_or_else(String::new, |e| format!(" external cookie {} codec {} file {} (variant {} `{}`)", e.cookie, e.codec, e.file_id, e.variant, e.voice_path));
                 t.detail = format!("event {event_id} `{event_name}` {voice:?}{external}");
+            }
+            SoundOp::ExpireWwiseRetry { retry, fallback, at } => {
+                t.kind = "ExpireWwiseRetry".into();
+                t.request = Some(retry.to_string());
+                t.at = Some(at.as_ticks());
+                if let Some(fallback) = fallback {
+                    t.detail = format!("conditional fallback {fallback}");
+                }
             }
             SoundOp::SetSwitch { owner, group, value } => {
                 t.kind = "SetSwitch".into();
@@ -247,6 +265,10 @@ impl TraceFeedback {
                 t.kind = "Admitted".into();
                 t.frame = Some(*frame);
             }
+            PlaybackFeedback::WwisePosted { frame, .. } => {
+                t.kind = "WwisePosted".into();
+                t.frame = Some(*frame);
+            }
             PlaybackFeedback::Pending { media, .. } => {
                 t.kind = "Pending".into();
                 t.media = Some(media.to_string());
@@ -289,6 +311,13 @@ impl TraceFeedback {
                 t.seqs = vec![*seq];
                 t.frame = Some(*frame);
                 t.detail = format!("marker chunk {chunk}");
+            }
+            PlaybackFeedback::ReachChunkProgress { generation, seq, chunk, count, next_can_transition, following, resync, frame, .. } => {
+                t.kind = "ReachChunkProgress".into();
+                t.generation = Some(generation.0);
+                t.seqs = vec![*seq];
+                t.frame = Some(*frame);
+                t.detail = format!("chunk {chunk}/{count}, next chunk can transition: {next_can_transition}, following: {following:?}, resync: {resync}");
             }
             PlaybackFeedback::MediaReady { media, frames, channels, sample_rate } => {
                 t.kind = "MediaReady".into();
@@ -444,12 +473,14 @@ mod tests {
         let mut t = Trace::new("unit", &SessionConfig::default());
         let mut batch = SoundBatch::new(WorldId::default());
         batch.push(SoundOp::Cancel { request: RequestId::default(), fade_ms: 10.0 });
+        batch.push(SoundOp::CancelUnstarted { request: RequestId::default() });
         t.record_batch(&batch);
         t.record_feedback(&[PlaybackFeedback::Ended { request: RequestId::default(), reason: SilenceReason::Cancelled, frame: 7 }]);
         t.measure(&[0.0, 0.5, -0.5, 0.25], 2);
         let text = t.to_json().unwrap_or_default();
         let back = Trace::from_json(&text).unwrap_or_default();
         assert_eq!(back, t);
+        assert_eq!(back.batches[0].ops[1].kind, "CancelUnstarted");
         assert!(compare(&t, &back).is_empty());
         let mut other = back;
         if let Some(f) = other.feedback.get_mut(0) {

@@ -92,40 +92,9 @@ impl PortalActivity {
         let mut a = PortalActivity::all_open(g);
         match g.family {
             Some(GameFamily::Halo2 | GameFamily::Reach | GameFamily::Halo4) => {
-                let clusters: Vec<Vec<ClusterReference>> = machines
-                    .iter()
-                    .map(|m| match m.cluster {
-                        Some(c) if m.door => structure_clusters_in_sphere(g, c, m.center, m.radius, 256),
-                        _ => Vec::new(),
-                    })
-                    .collect();
-                for door in &g.doors {
-                    let Some(b) = g.bsp(door.bsp) else { continue };
-                    for &p in &door.portals {
-                        let Some(portal) = b.portals.get(p as usize) else { continue };
-                        let sides = [
-                            ClusterReference { bsp: door.bsp, cluster: portal.back },
-                            ClusterReference { bsp: door.bsp, cluster: portal.front },
-                        ];
-                        let mut owner: Option<(usize, f32)> = None;
-                        for (mi, m) in machines.iter().enumerate() {
-                            if !m.door || !clusters[mi].iter().any(|c| sides.contains(c)) {
-                                continue;
-                            }
-                            let distance = m.center.distance_to(portal.centroid);
-                            if distance >= portal.radius + m.radius {
-                                continue;
-                            }
-                            if !sphere_intersects_cluster_portal(portal, m.center, m.radius) {
-                                continue;
-                            }
-                            if owner.is_none_or(|(_, d)| distance < d) {
-                                owner = Some((mi, distance));
-                            }
-                        }
-                        if let Some((mi, _)) = owner {
-                            a.set(b.portal_base + p as usize, position(machines[mi].id) != 0.0);
-                        }
+                for (bsp, portal, machine) in nearest_door_portal_owners(g, machines, false, |m| (m.center, m.radius)) {
+                    if let Some(i) = g.portal_flat_index(bsp, portal) {
+                        a.set(i, position(machine) != 0.0);
                     }
                 }
             }
@@ -165,4 +134,52 @@ impl PortalActivity {
     pub fn portal_is_active(&self, g: &PortalGraph, bsp: BspIndex, portal: u16) -> bool {
         g.portal_flat_index(bsp, portal).is_some_and(|i| self.is_active(i))
     }
+}
+
+/// Shared geometric ownership rule. In classic H2 the cluster list is
+/// visited back then front, newest connection first (`0x57DCB0`,
+/// `0x8673D0`, `0x8F3D20`).
+/// `machines` is supplied in connection order when using that traversal.
+pub(crate) fn nearest_door_portal_owners(
+    g: &PortalGraph,
+    machines: &[MachineSphere],
+    classic_h2: bool,
+    partition_sphere: impl Fn(&MachineSphere) -> (RealPoint3d, f32),
+) -> Vec<(BspIndex, u16, u32)> {
+    let clusters: Vec<_> = machines
+        .iter()
+        .map(|m| match m.cluster {
+            Some(c) if m.door => {
+                let (center, radius) = partition_sphere(m);
+                structure_clusters_in_sphere(g, c, center, radius, 256)
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    let mut owners = Vec::new();
+    for door in &g.doors {
+        let Some(b) = g.bsp(door.bsp) else { continue };
+        for &p in &door.portals {
+            let Some(portal) = b.portals.get(p as usize) else { continue };
+            let sides = [
+                ClusterReference { bsp: door.bsp, cluster: portal.back },
+                ClusterReference { bsp: door.bsp, cluster: portal.front },
+            ];
+            let mut owner: Option<(u32, f32, usize)> = None;
+            for (m, memberships) in machines.iter().zip(&clusters) {
+                let Some(side) = sides.iter().position(|side| memberships.contains(side)) else { continue };
+                let distance = m.center.distance_to(portal.centroid);
+                if distance >= portal.radius + m.radius || !sphere_intersects_cluster_portal(portal, m.center, m.radius) {
+                    continue;
+                }
+                if owner.is_none_or(|(_, d, previous_side)| distance < d || (classic_h2 && distance == d && side <= previous_side)) {
+                    owner = Some((m.id, distance, side));
+                }
+            }
+            if let Some((machine, _, _)) = owner {
+                owners.push((door.bsp, p, machine));
+            }
+        }
+    }
+    owners
 }

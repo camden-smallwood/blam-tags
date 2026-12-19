@@ -303,6 +303,8 @@ pub enum SeekTo {
 /// What the session is asked to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WwiseOutput {
+    /// A registered event was accepted, before resolving actions or media.
+    Posted { playing: RequestId },
     Start(VoiceStart),
     /// Fade a voice out along `curve` and retire it (0 ms: cut).
     Stop { voice: VoiceKey, fade_ms: f32, curve: CurveShape },
@@ -897,7 +899,7 @@ impl WwiseRuntime {
 
     // ---- Banks --------------------------------------------------------
 
-    /// The banks are loading: posts wait. Banks already registered from
+    /// The banks are loading: ordinary posts wait. Banks already registered from
     /// this load ([`Self::set_partial_graph`]) stay usable.
     pub fn banks_loading(&mut self) {
         if !matches!(self.banks, Banks::Ready(_) | Banks::Loading(_)) {
@@ -992,7 +994,24 @@ impl WwiseRuntime {
     pub fn expire_waiting(&mut self, now: u64, out: &mut Vec<WwiseOutput>) {
         let due: Vec<(RequestId, SilenceReason)> = self.posts.iter().filter_map(|(&k, p)| p.deadline.filter(|(frame, _)| p.waiting && *frame <= now).map(|(_, r)| (k, r))).collect();
         for (playing, reason) in due {
-            self.note(playing, ActionReport { action_id: 0, kind: "post".into(), target: 0, outcome: ActionOutcome::Failed(reason), detail: "the banks were not loaded in time".into() });
+            self.expire_waiting_post(playing, reason, out);
+        }
+    }
+
+    /// End a post still waiting for registration, never an accepted post
+    /// whose actions or media have yet to produce audio.
+    pub(crate) fn expire_waiting_post(&mut self, playing: RequestId, reason: SilenceReason, out: &mut Vec<WwiseOutput>) {
+        if self.posts.get(&playing).is_some_and(|post| post.waiting) {
+            self.note(
+                playing,
+                ActionReport {
+                    action_id: 0,
+                    kind: "post".into(),
+                    target: 0,
+                    outcome: ActionOutcome::Failed(reason),
+                    detail: "the banks were not loaded in time".into(),
+                },
+            );
             self.end_post(playing, reason, out);
         }
     }
@@ -1014,6 +1033,11 @@ impl WwiseRuntime {
     /// `0x140347B40` passes cookie `external_voice`, codec 4 and the
     /// variant's file id). Every external Sound the post starts binds to it
     /// ([`Self::external_media`]); an ordinary post passes `None`.
+    ///
+    /// The external wrapper posts directly. H4 `0x141391B10` and H2AMP
+    /// `0x14138F1C0` check the registry (`0x141390A90` / `0x14138E140`), report monitor
+    /// code 45 on a miss, and return before queuing a command. They do
+    /// not wait for a bank to register the event or its Play targets.
     #[allow(clippy::too_many_arguments)]
     pub fn post_external(&mut self, playing: RequestId, emitter: OwnerId, event_id: u32, event_name: &str, external: Option<ExternalSourceBinding>, lateness_frames: Option<u64>, now: u64, out: &mut Vec<WwiseOutput>) {
         if self.posts.contains_key(&playing) {
@@ -1028,8 +1052,12 @@ impl WwiseRuntime {
             Some(frames) => (now.saturating_add(frames), SilenceReason::Expired),
             None => (now.saturating_add(ms_frames(f64::from(self.config.bank_wait_ms))), SilenceReason::TimedOut),
         };
+        let direct = external.is_some();
         self.posts.insert(playing, Post { emitter, event_id, waiting: false, deadline: None, voices: BTreeSet::new(), pending: 0, instances: 0, natural: false, cut: false, stopped: false, failure: None, external });
         let refusal = match &self.banks {
+            Banks::Loading(partial) if direct && !partial.as_ref().is_some_and(|g| self.retiring.is_none() && g.event(event_id).is_some()) => {
+                Some((SilenceReason::UnknownEvent, format!("external voice event {event_id} is not registered at post time")))
+            }
             Banks::Ready(_) | Banks::Loading(_) => None,
             Banks::Unrequested => Some((SilenceReason::BankUnavailable, "no LoadBanks reached this world".to_owned())),
             Banks::Failed { reason, detail } => Some((*reason, detail.clone())),
@@ -1038,6 +1066,7 @@ impl WwiseRuntime {
             self.note(playing, ActionReport { action_id: 0, kind: "post".into(), target: 0, outcome: ActionOutcome::Failed(reason), detail });
             self.end_post(playing, reason, out);
         } else if let Banks::Loading(partial) = &self.banks
+            && !direct
             && !partial.as_ref().is_some_and(|g| self.retiring.is_none() && Self::post_ready(g, event_id))
         {
             // Its banks are not registered yet: it waits.
@@ -1073,6 +1102,10 @@ impl WwiseRuntime {
             self.end_post(playing, SilenceReason::UnknownEvent, out);
             return;
         };
+        // The native caller gets a playing ID once the registered event
+        // queues (H4 0x141391B10 → 0x141390A90). The delayed-start update
+        // tests that ID, not the outcome of the event's actions or media.
+        out.push(WwiseOutput::Posted { playing });
         if event.action_ids.is_empty() {
             self.note(playing, ActionReport { action_id: 0, kind: "event".into(), target: event_id, outcome: ActionOutcome::Executed, detail: "no actions".into() });
             if let Some(p) = self.posts.get_mut(&playing) {
@@ -3892,6 +3925,7 @@ pub fn wem_media(packages: &Path, language: Option<&str>, file_id: u32, bank_id:
         pitch_range: 0,
         permutation: 0,
         marker_chunk_ends: Vec::new().into(),
+        reach_chunks: None,
     }
 }
 

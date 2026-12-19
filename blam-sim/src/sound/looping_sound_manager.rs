@@ -281,6 +281,7 @@ pub enum LoopEmit {
     Release { request: RequestId, at: TickTime, fade_ms: f32 },
     Cancel { request: RequestId, fade_ms: f32 },
     SetGain { request: RequestId, gain_db: f32, ramp_ms: f32 },
+    RestartHalo2BodyFade { request: RequestId, at: TickTime, fade_ms: f32 },
     /// A part could not play, and why (for the trace and the card).
     Silent { part: LoopPart, reason: SilenceReason, detail: String },
 }
@@ -596,6 +597,10 @@ struct TrackRuntime {
     /// sequence, and its recording (from `PieceStarted`): what an early
     /// marker transition checks a marker against.
     playing: Option<(QueueGeneration, u32, MediaId)>,
+    /// The Reach source's cursor, separate from both mixer coverage and
+    /// the marker gate. It may still be on an older generation after an
+    /// `AfterCurrent` transition on the same request.
+    reach_chunk: Option<ReachChunkCursor>,
     /// Halo 3 on: the next state's definition is in another format than the
     /// main voice's, so the voice was released to drain and the state
     /// starts as a new sound once it has ended
@@ -659,6 +664,60 @@ struct TrackRuntime {
     promoted: Option<RequestId>,
 }
 
+#[derive(Debug, Clone)]
+struct ReachChunkCursor {
+    request: RequestId,
+    generation: QueueGeneration,
+    seq: u32,
+    chunk: u32,
+    count: u32,
+    next_can_transition: bool,
+    following: Option<(QueueGeneration, u32, bool)>,
+    frame: u64,
+    media: MediaId,
+    state: LoopState,
+    sound: Arc<SoundDefinition>,
+}
+
+impl ReachChunkCursor {
+    /// The next permutation actually selected by the two-buffer source,
+    /// if its selection has moved beyond the playing permutation.
+    fn selected_successor<'a>(&self, pending: &'a VecDeque<QueuedPiece>, generation: QueueGeneration) -> Option<&'a QueuedPiece> {
+        let mut after = pending.iter().filter(|q| self.generation != generation || q.seq > self.seq);
+        // If there is another chunk of this permutation behind the
+        // active chunk, a mixer-prepared successor is not in the native
+        // source yet. Only the pending-state branch can change +16.
+        if self.chunk.saturating_add(1) < self.count {
+            let final_buffer = self.chunk.saturating_add(2) == self.count;
+            return after.find(|q| q.state != self.state)
+                .filter(|q| final_buffer || (self.next_can_transition && !early_marker_transition_barred(self.state, q.state)));
+        }
+        let first = after.next()?;
+        // A supersede may have dropped the old lookahead. Its first
+        // chunk's transition flag does not apply to the replacement.
+        let can_leave_first = self.following == Some((generation, first.seq, true));
+        let drawn = if first.state == self.state && can_leave_first {
+            after.find(|q| q.state != first.state).unwrap_or(first)
+        } else {
+            first
+        };
+        Some(drawn)
+    }
+
+    fn queued_definition(&self, pending: &VecDeque<QueuedPiece>, generation: QueueGeneration) -> Arc<SoundDefinition> {
+        self.selected_successor(pending, generation).map_or_else(|| Arc::clone(&self.sound), |q| Arc::clone(&q.sound))
+    }
+
+    fn report(&mut self, chunk: u32, next_can_transition: bool, following: Option<(QueueGeneration, u32, bool)>, frame: u64, resync: bool) {
+        if frame >= self.frame && (chunk >= self.chunk || resync) {
+            self.chunk = chunk;
+            self.next_can_transition = next_can_transition;
+            self.following = following;
+            self.frame = frame;
+        }
+    }
+}
+
 /// The selection state of a track (its generator and histories, track
 /// `+8` / `+4` in Halo 2) just before the preview drew the piece `seq` of
 /// queue `generation` ahead of its playback.
@@ -675,6 +734,7 @@ struct DrawnSelection {
     seq: u32,
     random: SoundRandom,
     histories: HashMap<String, PermutationHistory>,
+    ordered_left: Option<usize>,
 }
 
 /// The most snapshots a track keeps ([`TrackRuntime::drawn`]): a queue
@@ -776,6 +836,21 @@ struct TrackHead {
     sound: Option<Arc<SoundDefinition>>,
     ordered_left: Option<usize>,
     last_choice: Option<String>,
+    reach_chunk: Option<ReachChunkCursor>,
+    reach_selection: Option<ReachHeadSelection>,
+}
+
+#[derive(Debug, Clone)]
+struct ReachHeadSelection {
+    random: SoundRandom,
+    histories: HashMap<String, PermutationHistory>,
+    drawn: VecDeque<DrawnSelection>,
+}
+
+impl TrackHead {
+    fn linked_sound(&self) -> Option<Arc<SoundDefinition>> {
+        self.reach_chunk.as_ref().map_or_else(|| self.sound.clone(), |cursor| Some(cursor.queued_definition(&self.pending, self.generation)))
+    }
 }
 
 /// A crossfading alternate switch in flight.
@@ -790,7 +865,7 @@ struct Crossfade {
 }
 
 impl TrackRuntime {
-    fn head(&self) -> TrackHead {
+    fn head(&self, reach: bool) -> TrackHead {
         TrackHead {
             request: self.request,
             generation: self.generation,
@@ -802,6 +877,10 @@ impl TrackRuntime {
             sound: self.sound.clone(),
             ordered_left: self.ordered_left,
             last_choice: self.last_choice.clone(),
+            reach_chunk: self.reach_chunk.clone(),
+            reach_selection: self.random.filter(|_| reach).map(|random| ReachHeadSelection {
+                random, histories: self.histories.clone(), drawn: self.drawn.clone(),
+            }),
         }
     }
 
@@ -816,7 +895,37 @@ impl TrackRuntime {
         self.sound = head.sound;
         self.ordered_left = head.ordered_left;
         self.last_choice = head.last_choice;
+        if let Some(cursor) = &head.reach_chunk {
+            self.playing = Some((cursor.generation, cursor.seq, cursor.media));
+        }
+        self.reach_chunk = head.reach_chunk;
+        if let Some(selection) = head.reach_selection {
+            self.random = Some(selection.random);
+            self.histories = selection.histories;
+            self.drawn = selection.drawn;
+        }
         self.released = false;
+    }
+
+    fn commit_reach_queued(&mut self) {
+        if let Some(cursor) = self.reach_chunk.as_ref().filter(|cursor| Some(cursor.request) == self.request)
+            && let Some(selected) = cursor.selected_successor(&self.pending, self.generation)
+        {
+            let seq = selected.seq;
+            self.drawn.retain(|d| d.generation == self.generation && d.seq > seq);
+        }
+    }
+
+    /// Discard mixer-only draws at a queue replacement or source loss.
+    /// The first uncommitted draw's input is the last native selection's
+    /// output. A device rewind never restores these already committed draws.
+    fn discard_reach_draws(&mut self) {
+        if let Some(d) = self.drawn.pop_front() {
+            self.random = Some(d.random);
+            self.histories = d.histories;
+            self.ordered_left = d.ordered_left;
+            self.drawn.clear();
+        }
     }
 
     /// Make `request`, a sound linked after the deleted primary, the
@@ -852,6 +961,7 @@ impl TrackRuntime {
             self.crossfade = None;
         }
         self.playing = None;
+        self.reach_chunk = None;
         self.resume = false;
         self.resume_after_end = true;
     }
@@ -903,15 +1013,25 @@ impl TrackRuntime {
     /// another state is that change; what the preview drew ahead behind it
     /// (the new state's natural successors, `NEXT_STATE`, e.g. an
     /// alternate transition's body) the source has not taken yet.
-    /// The game queues chunks, so while a multi-chunk permutation plays
-    /// its `+16` stays its own **\[traced, not followed: in `0x140274610`
-    /// a draw with no state change waiting queues the next chunk of the
-    /// same permutation (`0x140269350`: chunk + 1, or `0xFFFF` past the
-    /// last) under the same `+16`, and only after the last chunk draws a
-    /// new permutation (`0x1402644C0`) or the next state's definition
-    /// (`0x140271960`); the preview's pieces are whole permutations and
-    /// carry no chunk count, so a piece counts as one buffer\]**.
+    /// With chunk feedback, project the source's second buffer from the
+    /// first unretired chunk. Native `0x140269350` advances from the last
+    /// *queued* index; it returns `0xFFFF` for the final chunk.
+    /// `0x140274610` may select a waiting state into a full source once
+    /// that queued chunk is final (or eligible for a marker transition).
+    /// Without a waiting state a full source makes no draw. The new
+    /// definition is recorded before submission, even if its media is late.
     fn queued_definition(&self) -> Option<Arc<SoundDefinition>> {
+        if let Some(cursor) = self.reach_chunk.as_ref().filter(|cursor| Some(cursor.request) == self.request) {
+            return Some(cursor.queued_definition(&self.pending, self.generation));
+        }
+        // A not-yet-playing Reach recording has selected only its first
+        // chunk. Retain the piece-level fallback for feedback producers
+        // without a Reach layout.
+        if let Some(first) = self.pending.front()
+            && first.sound.media.iter().any(|m| m.id == first.piece.media && m.reach_chunks.is_some())
+        {
+            return Some(Arc::clone(&first.sound));
+        }
         let playing = self.playing.filter(|(generation, _, _)| *generation == self.generation).map(|(_, seq, _)| seq);
         let base = playing.or_else(|| self.pending.front().map(|q| q.seq));
         let Some(base) = base else { return self.sound.clone() };
@@ -950,6 +1070,7 @@ impl TrackRuntime {
             marker_stamp: None,
             culled: false,
             playing: None,
+            reach_chunk: None,
             restart: None,
             resume: false,
             awaiting_range: false,
@@ -1291,18 +1412,9 @@ impl LoopingSoundController {
     ///   dB when the sound's fade flag, `+4` bit `0x80`, is clear, else its
     ///   current level `0x42E1B0`), and the fade update clears that flag
     ///   once a fade-in has ended (`0x4342C0` at `0x4345AA`): so a body
-    ///   playing at full level drops to silence and fades back in
-    ///   ([`Self::restart_body_fade_in`]). A body still inside its own
-    ///   first fade-in is dipped the same way here, where the game starts
-    ///   the new ramp from the level it has reached **\[traced, not
-    ///   followed: `0x432530` (read whole) takes `0x42E1B0`'s current
-    ///   level as the start (`+184`) while the sound's `+4 & 0x80` is set,
-    ///   −64 dB only once it is clear, and `0x4342C0` clears it only after
-    ///   a fade-in's end time (`+192 > +188` and `now >= +192`). The
-    ///   preview cannot follow it: the first fade-in is the session's piece
-    ///   envelope (`Piece::fade_in_ms`), apart from the world gain a
-    ///   `SetGain` moves, and the controller does not learn the level that
-    ///   envelope has reached\]**.
+    ///   playing at full level drops to −64 dB and fades back in; a body
+    ///   still fading starts from its current level. The mixer reads each
+    ///   body's own envelope at the refresh (`restart_body_fade_in`).
     /// - otherwise: the `in` as the track's new primary sound (`0x4F2010`
     ///   kind 1, `_sound_start_track`), linked into the track's sound list
     ///   after the playing one (`+108`/`+112`), and the track's playback
@@ -1355,7 +1467,7 @@ impl LoopingSoundController {
                     let ms = self.definition.tracks.get(t).map_or(0.0, |track| track.fade_in_s.max(0.0) * 1000.0);
                     self.fade_out_playing_out(t, request, ms, ctx, out);
                 }
-                self.restart_body_fade_in(t, out);
+                self.restart_body_fade_in(t, ctx.now, out);
             } else {
                 self.hand_over_to_in(t, ctx, out);
             }
@@ -1507,7 +1619,7 @@ impl LoopingSoundController {
             if let Some(request) = playing_out {
                 self.fade_out_playing_out(t, request, fade_in_ms, ctx, out);
             }
-            self.restart_body_fade_in(t, out);
+            self.restart_body_fade_in(t, ctx.now, out);
         }
         let Some(rt) = self.tracks.get(t) else { return };
         let finishing_stop = matches!(rt.current, LoopState::Out | LoopState::AltOut) || rt.pending.iter().any(|p| matches!(p.state, LoopState::Out | LoopState::AltOut));
@@ -1694,10 +1806,7 @@ impl LoopingSoundController {
             }
             None => rt.next_seq = 0,
         }
-        let (more, transitions) = self.draw_ahead(t, ctx, out);
-        for state in transitions {
-            self.start_overlap(t, state, ctx, out);
-        }
+        let more = self.draw_ahead(t, true, ctx, out);
         pieces.extend(more);
         if pieces.is_empty() {
             // The body drew nothing either: no primary until a refresh
@@ -1753,15 +1862,12 @@ impl LoopingSoundController {
     /// Halo 2: restart the fade-in of track `t`'s body voices (its main
     /// voice when it plays a body, and its handed-over voices still in the
     /// track's list: not an orphan, [`HandedVoice::orphaned`]) over the
-    /// track's `fade in duration`: each drops to silence and ramps back to
-    /// the track's level (`0x4F3B30` → `0x432530(1, 1, +12, sound, NONE)`
-    /// on each linked sound of kind 2, the fade starting from −64 dB). A
-    /// muted track has no level to return to and is left alone.
-    fn restart_body_fade_in(&mut self, t: usize, out: &mut Vec<LoopEmit>) {
+    /// track's `fade in duration` (`0x4F3B30` → `0x432530(1, 1, +12, sound,
+    /// NONE)` on each linked sound of kind 2). A muted track is left alone.
+    fn restart_body_fade_in(&mut self, t: usize, at: TickTime, out: &mut Vec<LoopEmit>) {
         let Some(track) = self.definition.tracks.get(t) else { return };
-        let ramp_ms = track.fade_in_s.max(0.0) * 1000.0;
-        let level = self.track_db(t);
-        if level <= SILENT_DB {
+        let fade_ms = track.fade_in_s.max(0.0) * 1000.0;
+        if self.track_db(t) <= SILENT_DB {
             return;
         }
         let Some(rt) = self.tracks.get(t) else { return };
@@ -1773,8 +1879,7 @@ impl LoopingSoundController {
             voices.insert(0, request);
         }
         for request in voices {
-            out.push(LoopEmit::SetGain { request, gain_db: SILENT_DB, ramp_ms: 0.0 });
-            out.push(LoopEmit::SetGain { request, gain_db: level, ramp_ms });
+            out.push(LoopEmit::RestartHalo2BodyFade { request, at, fade_ms });
         }
     }
 
@@ -1855,6 +1960,9 @@ impl LoopingSoundController {
         let t = self.tracks.iter().position(|rt| rt.request == Some(request))?;
         let rt = self.tracks.get_mut(t)?;
         let sound = rt.sound.clone().or_else(|| rt.pending.front().map(|p| p.sound.clone()))?;
+        if self.definition.game == GameId::HaloReach {
+            rt.discard_reach_draws();
+        }
         rt.request = None;
         rt.pending.clear();
         rt.tail = None;
@@ -1954,6 +2062,9 @@ impl LoopingSoundController {
         // The deleted sound's definition as the game holds it (Reach sound
         // `+16`: the latest piece queued on it, [`TrackRuntime::queued_definition`]).
         let lost = self.tracks.get(t).and_then(TrackRuntime::queued_definition);
+        if self.definition.game == GameId::HaloReach {
+            self.tracks.get_mut(t)?.discard_reach_draws();
+        }
         if self.promote_linked(t, lost.as_deref()) {
             return Some(t as u16);
         }
@@ -1966,6 +2077,7 @@ impl LoopingSoundController {
         rt.restart = None;
         rt.crossfade = None;
         rt.playing = None;
+        rt.reach_chunk = None;
         rt.resume = true;
         rt.linked.clear();
         Some(t as u16)
@@ -2544,9 +2656,9 @@ impl LoopingSoundController {
     }
 
     /// Draw pieces after the track's tail until its queue covers
-    /// [`SoundSettings::queue_ahead_ms`] or nothing follows. Returns the new
-    /// pieces and the transition states found on the way (to play as
-    /// impulses).
+    /// [`SoundSettings::queue_ahead_ms`] or nothing follows. Also starts
+    /// any separate transition voices, unless the caller already did so
+    /// while switching heads.
     ///
     /// Coverage is queued time, not a piece count (h2-starve.md: "refill
     /// from queued frame coverage rather than camera-frame cadence"; one
@@ -2555,9 +2667,10 @@ impl LoopingSoundController {
     /// queued pieces ([`queued_coverage_ms`]). While any queued piece's
     /// length is unknown (a bank piece whose tag gives no frame count or
     /// rate) the queue falls back to [`SoundSettings::queue_depth`] pieces.
-    fn draw_ahead(&mut self, t: usize, ctx: &mut LoopContext<'_>, out: &mut Vec<LoopEmit>) -> (Vec<Piece>, Vec<LoopState>) {
+    fn draw_ahead(&mut self, t: usize, start_transitions: bool, ctx: &mut LoopContext<'_>, out: &mut Vec<LoopEmit>) -> Vec<Piece> {
         let depth = ctx.settings.queue_depth.max(1);
         let ahead_ms = ctx.settings.queue_ahead_ms;
+        let reach = self.definition.game == GameId::HaloReach;
         let mut pieces = Vec::new();
         let mut transitions = Vec::new();
         // Each failed draw removes a component, so this ends; the bound
@@ -2576,7 +2689,20 @@ impl LoopingSoundController {
             let Some(tail) = rt.tail else { break };
             let alternate = rt.alternate;
             let (next, found) = self.successor(t, tail, alternate);
-            transitions.extend(found);
+            if start_transitions {
+                if reach {
+                    for state in found {
+                        // A failed body draw can revisit this edge. Draw a
+                        // transition only once, before checkpointing the body.
+                        if !transitions.contains(&state) {
+                            transitions.push(state);
+                            self.start_overlap(t, state, ctx, out);
+                        }
+                    }
+                } else {
+                    transitions.extend(found);
+                }
+            }
             let Some(next) = next else {
                 if let Some(rt) = self.tracks.get_mut(t) {
                     rt.tail = None;
@@ -2595,6 +2721,10 @@ impl LoopingSoundController {
                 break;
             }
             // `not a loop`: the body's permutations once each, in order.
+            let seq = self.tracks.get(t).map_or(0, |rt| rt.next_seq);
+            if reach {
+                self.note_drawn_selection(t, seq);
+            }
             if self.definition.flags.not_a_loop && next.is_body() {
                 let left = match self.tracks.get(t).and_then(|rt| rt.ordered_left) {
                     Some(n) => n,
@@ -2617,8 +2747,9 @@ impl LoopingSoundController {
                     rt.ordered_left = Some(left - 1);
                 }
             }
-            let seq = self.tracks.get(t).map_or(0, |rt| rt.next_seq);
-            self.note_drawn_selection(t, seq);
+            if self.definition.game == GameId::Halo2 {
+                self.note_drawn_selection(t, seq);
+            }
             match self.draw(t, next, seq, ctx, out) {
                 Some((piece, sound)) => {
                     if let Some(rt) = self.tracks.get_mut(t) {
@@ -2633,35 +2764,45 @@ impl LoopingSoundController {
                 None => continue,
             }
         }
-        (pieces, transitions)
+        if reach {
+            if let Some(rt) = self.tracks.get_mut(t) {
+                rt.commit_reach_queued();
+            }
+        } else {
+            for state in transitions {
+                self.start_overlap(t, state, ctx, out);
+            }
+        }
+        pieces
     }
 
-    /// Halo 2: remember track `t`'s selection state before the queue draws
-    /// piece `seq` ahead ([`DrawnSelection`]). Only a track with its own
+    /// Remember track `t`'s selection state before the queue draws
+    /// piece `seq` ahead ([`DrawnSelection`]). Reach discards checkpoints
+    /// when its chunk queue selects a permutation. For Halo 2 only a
+    /// track with its own
     /// generator (a synchronized loop, track `+8`) is kept: a hand-over
     /// rewinds it ([`Self::hand_over_to_in`]); an unsynchronized track
     /// draws from the global seed, which other sounds advance too, so no
     /// rewind could restore it.
     fn note_drawn_selection(&mut self, t: usize, seq: u32) {
-        if self.definition.game != GameId::Halo2 {
-            return;
-        }
         let Some(rt) = self.tracks.get_mut(t) else { return };
         let Some(random) = rt.random else { return };
         let generation = rt.generation;
         // Pieces already playing, and earlier queues, are the game's past.
-        let playing = rt.playing.filter(|(g, _, _)| *g == generation).map(|(_, s, _)| s);
-        rt.drawn.retain(|d| d.generation == generation && playing.is_none_or(|p| d.seq > p));
+        if self.definition.game == GameId::Halo2 {
+            let playing = rt.playing.filter(|(g, _, _)| *g == generation).map(|(_, s, _)| s);
+            rt.drawn.retain(|d| d.generation == generation && playing.is_none_or(|p| d.seq > p));
+        }
         // A retried draw of the same piece keeps the state before the first
         // attempt.
         if rt.drawn.iter().any(|d| d.seq == seq) {
             return;
         }
-        if rt.drawn.len() >= MAX_DRAWN_SELECTIONS {
+        if self.definition.game == GameId::Halo2 && rt.drawn.len() >= MAX_DRAWN_SELECTIONS {
             rt.drawn.pop_front();
         }
         let histories = rt.histories.clone();
-        rt.drawn.push_back(DrawnSelection { generation, seq, random, histories });
+        rt.drawn.push_back(DrawnSelection { generation, seq, random, histories, ordered_left: rt.ordered_left });
     }
 
     /// Halo 2: track `t`'s own selection state (generator and histories) as
@@ -2791,11 +2932,20 @@ impl LoopingSoundController {
         let gain_db = self.definition.tracks.get(t).map_or(0.0, |track| track.gain_db);
         let Some(rt) = self.tracks.get_mut(t) else { return };
         rt.request = Some(request);
+        if self.definition.game == GameId::HaloReach {
+            rt.playing = None;
+            rt.reach_chunk = None;
+        }
         rt.released = false;
         rt.sound = Some(sound.clone());
         if let Some(front) = rt.pending.front() {
             rt.current = front.state;
             rt.last_choice = Some(front.choice.clone());
+            if self.definition.game == GameId::HaloReach {
+                // Native creation selects the initial permutation even
+                // when admission later refuses its channel.
+                rt.drawn.retain(|d| d.generation == rt.generation && d.seq > front.seq);
+            }
         }
         out.push(LoopEmit::Start { request, part: LoopPart::Track(t as u16), sound, at: ctx.now, generation: rt.generation, pieces, persistent: true, offset: None, gain_db, promotion_rule: -1 });
         self.release_if_done(t, ctx, out);
@@ -2829,6 +2979,9 @@ impl LoopingSoundController {
     /// Supersede what track `t` queued: a new generation, nothing pending.
     fn supersede(&mut self, t: usize) {
         if let Some(rt) = self.tracks.get_mut(t) {
+            if self.definition.game == GameId::HaloReach {
+                rt.discard_reach_draws();
+            }
             rt.generation = rt.generation.next();
             rt.pending.clear();
         }
@@ -2947,10 +3100,7 @@ impl LoopingSoundController {
                 rt.current = LoopState::In;
             }
         }
-        let (more, transitions) = self.draw_ahead(t, ctx, out);
-        for state in transitions {
-            self.start_overlap(t, state, ctx, out);
-        }
+        let more = self.draw_ahead(t, true, ctx, out);
         let first_body = pieces.len();
         pieces.extend(more);
         if track.flags.fade_in_at_start
@@ -3024,10 +3174,7 @@ impl LoopingSoundController {
         // (`halo2_tag_test` `0x4F2010` links nothing when the primary is
         // `NONE`; [`TrackRuntime::linked`]).
         rt.linked.clear();
-        let (mut pieces, transitions) = self.draw_ahead(t, ctx, out);
-        for state in transitions {
-            self.start_overlap(t, state, ctx, out);
-        }
+        let mut pieces = self.draw_ahead(t, true, ctx, out);
         if let Some(first) = pieces.first_mut() {
             first.fade_in_ms = fade_ms;
         }
@@ -3179,6 +3326,16 @@ impl LoopingSoundController {
         let (next, transitions) = self.successor(t, from, want);
         match request {
             Some(request) if track.flags.crossfade_alt_loop => {
+                let reach_head = if self.definition.game == GameId::HaloReach {
+                    let Some(rt) = self.tracks.get_mut(t) else { return };
+                    let head = rt.head(true);
+                    rt.discard_reach_draws();
+                    Some(head)
+                } else {
+                    None
+                };
+                // These are real streams created by the switch. In Reach
+                // they draw after undoing the outgoing queue's speculation.
                 for state in transitions {
                     self.start_overlap(t, state, ctx, out);
                 }
@@ -3192,10 +3349,10 @@ impl LoopingSoundController {
                 }
                 // The outgoing head keeps its queue and ramps out; it is the
                 // side the switch leaves.
-                let mut head = rt.head();
+                let mut head = reach_head.unwrap_or_else(|| rt.head(false));
                 head.alternate = !want;
                 out.push(LoopEmit::SetGain { request, gain_db: SILENT_DB, ramp_ms: crossfade_ms + 1.0 });
-                if let Some(sound) = head.sound.clone() {
+                if let Some(sound) = head.linked_sound() {
                     rt.overlaps.push(Voice { request, sound, offset: None });
                 }
                 // The incoming body is linked right after the outgoing
@@ -3220,7 +3377,7 @@ impl LoopingSoundController {
                     return;
                 };
                 rt.tail = Some(from);
-                let (mut pieces, _) = self.draw_ahead(t, ctx, out);
+                let mut pieces = self.draw_ahead(t, false, ctx, out);
                 if let Some(first) = pieces.first_mut() {
                     first.fade_in_ms = crossfade_ms;
                 }
@@ -3233,14 +3390,14 @@ impl LoopingSoundController {
                 self.start_main(t, pieces, ctx, out);
             }
             Some(request) => {
+                self.supersede(t);
                 for state in transitions {
                     self.start_overlap(t, state, ctx, out);
                 }
-                self.supersede(t);
                 if let Some(rt) = self.tracks.get_mut(t) {
                     rt.tail = Some(from);
                 }
-                let (pieces, _) = self.draw_ahead(t, ctx, out);
+                let pieces = self.draw_ahead(t, false, ctx, out);
                 let generation = self.tracks.get(t).map_or_else(QueueGeneration::default, |rt| rt.generation);
                 out.push(LoopEmit::Queue { request, generation, mode: QueueMode::AfterCurrent, pieces });
                 self.release_if_done(t, ctx, out);
@@ -3251,15 +3408,15 @@ impl LoopingSoundController {
                 if next.is_none() {
                     return;
                 }
+                self.supersede(t);
                 for state in transitions {
                     self.start_overlap(t, state, ctx, out);
                 }
-                self.supersede(t);
                 if let Some(rt) = self.tracks.get_mut(t) {
                     rt.tail = Some(from);
                     rt.next_seq = 0;
                 }
-                let (mut pieces, _) = self.draw_ahead(t, ctx, out);
+                let mut pieces = self.draw_ahead(t, false, ctx, out);
                 if let Some(first) = pieces.first_mut() {
                     first.fade_in_ms = crossfade_ms;
                 }
@@ -3287,10 +3444,10 @@ impl LoopingSoundController {
         }
         let Some(crossfade) = rt.crossfade.take() else { return false };
         let ramp_ms = crossfade.duration_ms + 1.0;
-        let incoming = rt.head();
+        let incoming = rt.head(self.definition.game == GameId::HaloReach);
         if let Some(request) = incoming.request {
             out.push(LoopEmit::SetGain { request, gain_db: SILENT_DB, ramp_ms });
-            if let Some(sound) = incoming.sound.clone() {
+            if let Some(sound) = incoming.linked_sound() {
                 rt.overlaps.push(Voice { request, sound, offset: None });
             }
         }
@@ -3576,6 +3733,33 @@ impl LoopingSoundController {
                 if matches!(feedback, PlaybackFeedback::ChunkMarker { .. }) {
                     rt.marker_stamp = Some(counter);
                 }
+                if let PlaybackFeedback::ReachChunkProgress { generation, seq, chunk, count, next_can_transition, following, frame, resync, .. } = feedback
+                    && let Some(head) = rt.crossfade.as_mut().map(|crossfade| &mut crossfade.outgoing)
+                    && head.request == Some(request) && head.generation == *generation && *count != 0 && chunk <= count
+                    && head.reach_chunk.as_ref().is_none_or(|cursor| cursor.seq <= *seq)
+                {
+                    if head.reach_chunk.as_ref().is_none_or(|cursor| cursor.seq != *seq)
+                        && let Some(piece) = head.pending.iter().find(|p| p.seq == *seq)
+                    {
+                        head.reach_chunk = Some(ReachChunkCursor {
+                            request, generation: *generation, seq: *seq, chunk: *chunk, count: *count,
+                            next_can_transition: *next_can_transition, following: *following,
+                            frame: *frame, media: piece.piece.media, state: piece.state, sound: Arc::clone(&piece.sound),
+                        });
+                        head.current = piece.state;
+                        head.sound = Some(Arc::clone(&piece.sound));
+                        head.last_choice = Some(piece.choice.clone());
+                        head.pending.retain(|p| p.seq >= *seq);
+                    }
+                    if let Some(cursor) = head.reach_chunk.as_mut().filter(|cursor| cursor.seq == *seq) {
+                        cursor.report(*chunk, *next_can_transition, *following, *frame, *resync);
+                        rt.overlaps[i].sound = cursor.queued_definition(&head.pending, head.generation);
+                        if let Some(selection) = head.reach_selection.as_mut() {
+                            let selected = cursor.selected_successor(&head.pending, head.generation).map_or(cursor.seq, |q| q.seq);
+                            selection.drawn.retain(|d| d.generation == head.generation && d.seq > selected);
+                        }
+                    }
+                }
                 if let PlaybackFeedback::Ended { reason, .. } = feedback {
                     rt.overlaps.remove(i);
                     // A crossfade whose outgoing voice ended can no longer
@@ -3627,6 +3811,10 @@ impl LoopingSoundController {
                     rt.sound = Some(front.sound.clone());
                     rt.last_choice = Some(front.choice.clone());
                     rt.playing = Some((*generation, *seq, front.piece.media));
+                    rt.reach_chunk = None;
+                    if self.definition.game == GameId::HaloReach {
+                        rt.drawn.retain(|d| d.generation == current && d.seq > *seq);
+                    }
                 }
                 // The piece now playing no longer counts as coverage
                 // ([`queued_coverage_ms`]): queue its successor while it
@@ -3646,6 +3834,21 @@ impl LoopingSoundController {
             PlaybackFeedback::Unplayed { generation, seqs, .. } if *generation == current => {
                 rt.pending.retain(|p| !seqs.contains(&p.seq));
                 self.top_up(t, ctx, out);
+            }
+            PlaybackFeedback::ReachChunkProgress { request, generation, seq, chunk, count, next_can_transition, following, frame, resync }
+                if self.definition.game == GameId::HaloReach
+                    && *count != 0 && chunk <= count
+                    && rt.playing.is_some_and(|(g, s, _)| (g, s) == (*generation, *seq)) =>
+            {
+                if let Some(cursor) = rt.reach_chunk.as_mut() {
+                    cursor.report(*chunk, *next_can_transition, *following, *frame, *resync);
+                } else if let (Some(sound), Some((_, _, media))) = (rt.sound.as_ref(), rt.playing) {
+                    rt.reach_chunk = Some(ReachChunkCursor {
+                        request: *request, generation: *generation, seq: *seq, chunk: *chunk, count: *count,
+                        next_can_transition: *next_can_transition, following: *following, frame: *frame, media, state: rt.current, sound: Arc::clone(sound),
+                    });
+                }
+                rt.commit_reach_queued();
             }
             // A marker chunk finished on the track's voice: stamp the
             // gate with the update counter now (`0x1405B8D40`: `source+132
@@ -3672,7 +3875,11 @@ impl LoopingSoundController {
                 // the latest piece queued on it), read before the queue is
                 // dropped ([`TrackRuntime::queued_definition`]).
                 let ended_sound = rt.queued_definition();
+                if self.definition.game == GameId::HaloReach {
+                    rt.discard_reach_draws();
+                }
                 rt.request = None;
+                rt.reach_chunk = None;
                 rt.pending.clear();
                 rt.released = true;
                 rt.tail = None;
@@ -3722,14 +3929,16 @@ impl LoopingSoundController {
     /// now playing and the piece queued after it is another state, the track
     /// moves to that state at the marker instead of at the piece's end,
     /// unless the pair is barred ([`early_marker_transition_barred`]); an
-    /// unchanged state is not a request to restart. The pieces queued after
-    /// the playing one are queued again at once (new sequence numbers),
-    /// cutting the playing piece. **Preview deviation:** the session reports
+    /// unchanged state is not a request to restart. The mixer cuts the
+    /// playing piece if it has not crossed the seam and the intended
+    /// successor is still queued. Ordinary piece feedback advances the
+    /// controller, so a stale cut cannot change its queue or selection state.
+    /// **Preview deviation:** the session reports
     /// the marker after it played, so the cut lands at the next update, not
     /// on the chunk's last frame. Only recordings that carry transition
     /// chunks ([`SoundDefinition::transition_chunks`], Reach) take it.
     fn early_marker_transition(&mut self, t: usize, generation: QueueGeneration, seq: u32, chunk: u32, out: &mut Vec<LoopEmit>) {
-        let Some(rt) = self.tracks.get_mut(t) else { return };
+        let Some(rt) = self.tracks.get(t) else { return };
         let Some(request) = rt.request else { return };
         if rt.crossfade.is_some() || rt.culled {
             return;
@@ -3740,32 +3949,30 @@ impl LoopingSoundController {
         if (playing_generation, playing_seq) != (generation, seq) {
             return;
         }
+        if rt.reach_chunk.as_ref().is_some_and(|cursor| cursor.chunk == cursor.count) {
+            // The session already reached the permutation seam in this
+            // span. Its marker still opens the gate, but there is nothing
+            // left to cut; a next piece may already be rendering.
+            return;
+        }
         if !rt.sound.as_ref().is_some_and(|s| s.transition_chunks.get(&media).is_some_and(|c| c.contains(&chunk))) {
             return;
         }
         // What is queued after the playing piece: in its generation, the
         // later sequence numbers; after a supersede (a stop's `out`), the
         // whole new queue.
-        let next = if rt.generation == playing_generation { rt.pending.iter().position(|p| p.seq > playing_seq).unwrap_or(rt.pending.len()) } else { 0 };
+        let Some(next) = rt.pending.iter().find(|p| rt.generation != playing_generation || p.seq > playing_seq) else { return };
         let from = rt.current;
-        let Some(to) = rt.pending.get(next).map(|p| p.state) else { return };
+        let to = next.state;
         if to == from || early_marker_transition_barred(from, to) {
             return;
         }
-        let rest: Vec<QueuedPiece> = rt.pending.drain(next..).collect();
-        rt.pending.clear();
-        let mut pieces = Vec::with_capacity(rest.len());
-        for mut q in rest {
-            let s = rt.next_seq;
-            rt.next_seq = s.wrapping_add(1);
-            q.seq = s;
-            q.piece.seq = s;
-            pieces.push(q.piece.clone());
-            rt.pending.push_back(q);
-        }
-        rt.current = to;
-        rt.playing = None;
-        out.push(LoopEmit::Queue { request, generation: rt.generation, mode: QueueMode::Now { fade_ms: 0.0 }, pieces });
+        out.push(LoopEmit::Queue {
+            request,
+            generation: rt.generation,
+            mode: QueueMode::AdvanceIfCurrent { playing_generation, playing_seq, next_seq: next.seq },
+            pieces: Vec::new(),
+        });
     }
 
     /// Draw the next pieces of a running track and append them.
@@ -3778,10 +3985,7 @@ impl LoopingSoundController {
         if rt.released {
             return;
         }
-        let (pieces, transitions) = self.draw_ahead(t, ctx, out);
-        for state in transitions {
-            self.start_overlap(t, state, ctx, out);
-        }
+        let pieces = self.draw_ahead(t, true, ctx, out);
         if !pieces.is_empty() {
             let generation = self.tracks.get(t).map_or_else(QueueGeneration::default, |rt| rt.generation);
             out.push(LoopEmit::Queue { request, generation, mode: QueueMode::Append, pieces });
@@ -4053,6 +4257,13 @@ impl LoopingSoundController {
         }
         if has_stop {
             if fade_on_stop {
+                // The fading primary will drop its lookahead. The separate
+                // stop voice's draw must survive that discard.
+                if self.definition.game == GameId::HaloReach
+                    && let Some(rt) = self.tracks.get_mut(t)
+                {
+                    rt.discard_reach_draws();
+                }
                 self.start_overlap(t, stop_state, ctx, out);
                 return;
             }
@@ -5005,7 +5216,7 @@ mod tests {
     /// with the stop's `out` queued after it, moves to the `out` at the
     /// marker; the same marker on the intro (0 → 1) does nothing.
     #[test]
-    fn a_transition_marker_on_the_body_takes_the_queued_out_at_once() {
+    fn reach_marker_advance_leaves_the_controller_queue_intact_until_piece_feedback() {
         let mut h = Harness::new();
         h.game = GameId::HaloReach;
         for (path, base) in [("in", 100u64), ("body", 200)] {
@@ -5020,22 +5231,43 @@ mod tests {
         let emits = h.run(1000, false, |ctx, out| c.start(ctx, out));
         let (request, first_kinds) = main_start(&emits);
         assert_eq!(first_kinds.first(), Some(&PieceKind::In));
-        let now_queue = |emits: &[LoopEmit]| emits.iter().find_map(|e| if let LoopEmit::Queue { mode: QueueMode::Now { .. }, pieces, .. } = e { Some(kinds(pieces)) } else { None });
         // The intro's marker: 0 → 1 is barred.
         let marker = |seq: u32| PlaybackFeedback::ChunkMarker { request, generation: QueueGeneration(0), seq, chunk: 0, frame: 0 };
         let first = PlaybackFeedback::PieceStarted { request, generation: QueueGeneration(0), seq: 0, frame: 0 };
         h.run(1005, false, |ctx, out| c.feedback(&first, ctx, out));
         let intro = h.run(1010, false, |ctx, out| c.feedback(&marker(0), ctx, out));
-        assert_eq!(now_queue(&intro), None);
+        assert!(!intro.iter().any(|e| matches!(e, LoopEmit::Queue { mode: QueueMode::AdvanceIfCurrent { .. }, .. })));
         // The intro ends; the body plays; a normal stop queues the out.
         let consumed = PlaybackFeedback::PieceConsumed { request, generation: QueueGeneration(0), seq: 0, frame: 0 };
         h.run(1500, false, |ctx, out| c.feedback(&consumed, ctx, out));
         let started = PlaybackFeedback::PieceStarted { request, generation: QueueGeneration(0), seq: 1, frame: 0 };
         h.run(1500, false, |ctx, out| c.feedback(&started, ctx, out));
         let stop = h.run(1600, false, |ctx, out| c.stop(LoopStop::Normal, ctx, out));
-        assert!(stop.iter().any(|e| matches!(e, LoopEmit::Queue { mode: QueueMode::AfterCurrent, .. })));
+        let (generation, out_seq) = stop.iter().find_map(|emit| match emit {
+            LoopEmit::Queue { generation, mode: QueueMode::AfterCurrent, pieces, .. } if kinds(pieces) == [PieceKind::Out] => Some((*generation, pieces[0].seq)),
+            _ => None,
+        }).expect("the outro is already queued");
+        let next_seq = c.tracks[0].next_seq;
         let body = h.run(1700, false, |ctx, out| c.feedback(&marker(1), ctx, out));
-        assert_eq!(now_queue(&body), Some(vec![PieceKind::Out]), "1 → 2 at the marker");
+        assert_eq!(body, vec![LoopEmit::Queue {
+            request,
+            generation,
+            mode: QueueMode::AdvanceIfCurrent { playing_generation: QueueGeneration(0), playing_seq: 1, next_seq: out_seq },
+            pieces: Vec::new(),
+        }]);
+        assert_eq!(c.tracks[0].current, LoopState::Loop);
+        assert_eq!(c.tracks[0].next_seq, next_seq);
+        assert_eq!(c.tracks[0].pending.front().map(|p| p.seq), Some(out_seq));
+
+        // The natural seam can already be in the same feedback drain.
+        let seam = h.run(1700, false, |ctx, out| {
+            c.feedback(&PlaybackFeedback::PieceConsumed { request, generation: QueueGeneration(0), seq: 1, frame: 255 }, ctx, out);
+            c.feedback(&PlaybackFeedback::PieceStarted { request, generation, seq: out_seq, frame: 256 }, ctx, out);
+        });
+        assert!(seam.is_empty());
+        assert_eq!(c.tracks[0].current, LoopState::Out);
+        assert!(c.tracks[0].playing.is_some_and(|(g, seq, _)| (g, seq) == (generation, out_seq)));
+        assert_eq!(c.tracks[0].next_seq, next_seq);
     }
 
     #[test]
@@ -6023,9 +6255,9 @@ mod tests {
     /// `halo2_tag_test` `0x4F3B30` under refresh state 0 on a loop that
     /// exists, the track flagged `fade in at start`: `!refresh_state &&
     /// track +32 != NONE` plays the track's `in` again as an impulse on its
-    /// own voice, and the body's fade-in restarts from −64 dB
-    /// (`0x432530(1, 1, +12, sound, NONE)`): the body dips to silence and
-    /// ramps back over the track's `fade in duration`; it keeps its voice.
+    /// own voice, and restarts the existing body's fade-in
+    /// (`0x432530(1, 1, +12, sound, NONE)`). The mixer decides the starting
+    /// level from the voice's envelope at the refresh frame.
     #[test]
     fn halo2_start_refresh_with_fade_in_at_start_replays_the_in_and_refades_the_body() {
         let (mut h, def) = titled(GameId::Halo2, TrackFlags { fade_in_at_start: true, ..TrackFlags::default() });
@@ -6038,15 +6270,14 @@ mod tests {
         assert_eq!(overlap_starts(&again), vec![vec![PieceKind::In]], "one `in`, on its own voice");
         assert!(!again.iter().any(|e| matches!(e, LoopEmit::Start { part: LoopPart::Track(0), .. })), "the body is not restarted");
         assert!(!again.iter().any(|e| matches!(e, LoopEmit::Cancel { .. })), "nothing is stopped");
-        let gains: Vec<(f32, f32)> = again.iter().filter_map(|e| match e {
-            LoopEmit::SetGain { request, gain_db, ramp_ms } if *request == body => Some((*gain_db, *ramp_ms)),
-            _ => None,
-        }).collect();
-        assert_eq!(gains, vec![(SILENT_DB, 0.0), (0.0, fade_ms)], "the body's fade-in restarts from silence");
+        let refreshes: Vec<_> = again.iter().filter(|e| matches!(e, LoopEmit::RestartHalo2BodyFade { .. })).cloned().collect();
+        assert_eq!(refreshes, vec![LoopEmit::RestartHalo2BodyFade { request: body, at: TickTime::at(Tick(1100)), fade_ms }]);
+        assert!(!again.iter().any(|e| matches!(e, LoopEmit::SetGain { request, .. } if *request == body)), "the refresh leaves world gain alone");
         assert_eq!(c.snapshot()[0].request, Some(body), "the track keeps its voice");
         // A second record's start refresh adds another.
         let third = h.run(1200, false, |ctx, out| c.replay_in(ctx, out));
         assert_eq!(overlap_starts(&third).len(), 1);
+        assert!(third.contains(&LoopEmit::RestartHalo2BodyFade { request: body, at: TickTime::at(Tick(1200)), fade_ms }));
     }
 
     /// `halo2_tag_test` `0x4F3B30` under refresh state 0 on a loop that
@@ -6514,6 +6745,140 @@ mod tests {
         // transition is the state change.
         rt.pending = [piece(10, LoopState::Loop, &body), piece(11, LoopState::Loop, &body), piece(12, LoopState::Loop, &body), piece(13, LoopState::AltTransIn, &trans), piece(14, LoopState::AltLoop, &alt)].into_iter().collect();
         assert_eq!(rt.queued_definition().map(|d| d.path.clone()), Some("alt trans in".to_owned()));
+    }
+
+    #[test]
+    fn reach_lost_primary_uses_the_queued_chunk_and_not_the_next_mixer_piece() {
+        // The coverage queue holds an alternate from the new generation.
+        // The old generation still plays on the same request. Native
+        // +16 only takes the alternate once the second source buffer is
+        // terminal or explicitly transition-capable.
+        for (chunk, count, marker_capable, changes) in [(0, 4, false, false), (1, 4, false, false), (1, 4, true, true), (2, 4, false, true), (0, 1, false, true)] {
+            let (mut h, mut c, outgoing, incoming) = reach_crossfaded("alt body");
+            let rt = &mut c.tracks[0];
+            let body = Arc::clone(&rt.overlaps.iter().find(|v| v.request == outgoing).unwrap().sound);
+            let mut alternate = rt.pending.front().cloned().unwrap();
+            alternate.seq = 11;
+            alternate.piece.seq = 11;
+            let playing_generation = rt.generation;
+            rt.current = LoopState::Loop;
+            rt.sound = Some(body);
+            rt.playing = Some((playing_generation, 10, alternate.piece.media));
+            rt.generation = rt.generation.next();
+            rt.pending = [alternate].into_iter().collect();
+            let feedback = |seq, at_chunk, next_can_transition| PlaybackFeedback::ReachChunkProgress {
+                request: incoming, generation: playing_generation, seq, chunk: at_chunk, count, next_can_transition, following: None, resync: false, frame: 100,
+            };
+            h.run(1200, true, |ctx, out| c.feedback(&feedback(9, 0, true), ctx, out));
+            assert!(c.tracks[0].reach_chunk.is_none(), "a report for another piece cannot replace the playing cursor");
+            h.run(1200, true, |ctx, out| c.feedback(&feedback(10, chunk, marker_capable), ctx, out));
+            let expected = if changes { "alt body" } else { "body" };
+            assert_eq!(c.tracks[0].queued_definition().as_deref().map(|sound| sound.path.as_str()), Some(expected), "chunk {chunk}/{count}");
+            assert_eq!(c.tracks[0].marker_stamp, None, "chunk progress never opens the marker gate");
+            assert_eq!(c.lose_voice(incoming), Some(0));
+            assert_eq!(c.tracks[0].request, (!changes).then_some(outgoing), "promotion compares the last queued definition");
+        }
+    }
+
+    #[test]
+    fn reach_queue_depth_does_not_commit_draws_before_refusal_or_switch() {
+        let run = |depth, chunk, switch: bool| {
+            let (mut h, def) = titled(GameId::HaloReach, TrackFlags::default());
+            h.settings.queue_depth = depth;
+            let mut def = (*def).clone();
+            def.tracks[0].r#in = None;
+            // Use the same definition so the alternate also consults the
+            // played mask, not just the seeded generator.
+            def.tracks[0].alt_loop = Some("body".into());
+            let mut c = LoopingSoundController::new(Arc::new(def), 123);
+            let (request, _) = main_start(&h.run(1000, false, |ctx, out| c.start(ctx, out)));
+            assert_eq!(c.tracks[0].pending.len(), depth, "the mixer really drew to the requested depth");
+            let generation = c.tracks[0].generation;
+            let first = c.tracks[0].pending.front().unwrap().piece.clone();
+            if let Some(chunk) = chunk {
+                h.run(1050, false, |ctx, out| {
+                    c.feedback(&PlaybackFeedback::PieceStarted { request, generation, seq: first.seq, frame: 0 }, ctx, out);
+                    c.feedback(&PlaybackFeedback::ReachChunkProgress {
+                        request, generation, seq: first.seq, chunk, count: 4, next_can_transition: false,
+                        following: None, resync: false, frame: 48,
+                    }, ctx, out);
+                });
+            }
+            let checkpoint = c.tracks[0].drawn.front().unwrap().clone();
+            assert_eq!(checkpoint.seq, if chunk == Some(3) { 2 } else { 1 }, "only the last chunk can queue the next same-state permutation");
+            if !switch {
+                assert_eq!(c.lose_voice(request), Some(0));
+                assert_eq!(c.tracks[0].random, Some(checkpoint.random));
+                assert_eq!(c.tracks[0].histories, checkpoint.histories);
+            }
+            h.run(1100, switch, |ctx, out| c.update(ctx, out));
+            let selected = c.tracks[0].pending.front().expect("the replacement permutation");
+            assert_eq!(selected.state, if switch { LoopState::AltLoop } else { LoopState::Loop });
+            (first.choice.permutation, selected.piece.choice.permutation, checkpoint.random, checkpoint.histories)
+        };
+        assert_eq!(run(3, None, false), run(8, None, false), "refused before first sample");
+        for chunk in [Some(0), Some(3)] {
+            for switch in [false, true] {
+                assert_eq!(run(3, chunk, switch), run(8, chunk, switch), "chunk {chunk:?}, switch={switch}");
+            }
+        }
+    }
+
+    #[test]
+    fn reach_primary_loss_preserves_the_real_alternate_transition_draw() {
+        for depth in [3, 8] {
+            let (mut h, def) = titled(GameId::HaloReach, TrackFlags { crossfade_alt_loop: true, ..TrackFlags::default() });
+            h.settings.queue_depth = depth;
+            for path in ["alt in", "alt body"] {
+                Arc::make_mut(h.lookup.sounds.get_mut(path).unwrap()).game = GameId::HaloReach;
+            }
+            let mut def = (*def).clone();
+            def.tracks[0].alt_trans_in = Some("alt in".into());
+            def.tracks[0].alt_loop = Some("alt body".into());
+            let def = Arc::new(def);
+            let mut reference = LoopingSoundController::new(Arc::clone(&def), 123);
+            let committed = h.run(1000, true, |ctx, out| {
+                assert!(reference.draw(0, LoopState::In, 0, ctx, out).is_some());
+                reference.start_overlap(0, LoopState::AltTransIn, ctx, out);
+            });
+            let transition_piece = |emits: &[LoopEmit]| emits.iter().find_map(|emit| match emit {
+                LoopEmit::Start { part: LoopPart::TrackOverlap(0), pieces, .. } => Some(pieces[0].clone()),
+                _ => None,
+            }).unwrap();
+            let mut c = LoopingSoundController::new(def, 123);
+            let emits = h.run(1000, true, |ctx, out| c.start(ctx, out));
+            let (request, _) = main_start(&emits);
+            assert_eq!(overlap_starts(&emits), [vec![PieceKind::AltTransIn]]);
+            assert_eq!(transition_piece(&emits), transition_piece(&committed));
+            assert_eq!(c.tracks[0].pending.len(), depth);
+            assert!(c.tracks[0].histories.contains_key("alt body"), "body permutations were drawn ahead");
+
+            assert_eq!(c.lose_voice(request), Some(0));
+            assert_eq!(c.tracks[0].random, reference.tracks[0].random);
+            assert_eq!(c.tracks[0].histories, reference.tracks[0].histories);
+        }
+    }
+
+    #[test]
+    fn reach_chunk_resync_moves_the_cursor_back_without_undoing_committed_draws() {
+        let (mut h, def) = titled(GameId::HaloReach, TrackFlags::default());
+        h.settings.queue_depth = 4;
+        let mut c = LoopingSoundController::new(def, 91);
+        let (request, _) = main_start(&h.run(1000, false, |ctx, out| c.start(ctx, out)));
+        let generation = c.tracks[0].generation;
+        let seq = c.tracks[0].pending.front().unwrap().seq;
+        h.run(1050, false, |ctx, out| c.feedback(&PlaybackFeedback::PieceStarted { request, generation, seq, frame: 0 }, ctx, out));
+        let progress = |chunk, frame, resync| PlaybackFeedback::ReachChunkProgress {
+            request, generation, seq, chunk, count: 4, next_can_transition: false, following: None, resync, frame,
+        };
+        h.run(1050, false, |ctx, out| c.feedback(&progress(3, 100, false), ctx, out));
+        let checkpoint = c.tracks[0].drawn.front().unwrap().seq;
+        h.run(1051, false, |ctx, out| c.feedback(&progress(1, 99, true), ctx, out));
+        assert_eq!(c.tracks[0].reach_chunk.as_ref().unwrap().chunk, 3, "a stale resync cannot move the cursor");
+        h.run(1052, false, |ctx, out| c.feedback(&progress(1, 101, true), ctx, out));
+        assert_eq!(c.tracks[0].reach_chunk.as_ref().unwrap().chunk, 1);
+        assert_eq!(c.tracks[0].drawn.front().unwrap().seq, checkpoint);
+        assert!(c.tracks[0].marker_stamp.is_none());
     }
 
     /// `halo2_tag_test` `0x4F3B30` state 2 reads only the track's primary

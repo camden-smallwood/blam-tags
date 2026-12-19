@@ -403,15 +403,23 @@ fn report_unplayed(cx: &mut Cx<'_>, request: RequestId, pieces: impl IntoIterato
     }
 }
 
-/// Report the marker chunks `voice` finished in the span it just rendered
-/// as `PlaybackFeedback::ChunkMarker` (Reach: the sound source stamps its
-/// marker counter when it retires a chunk flagged bit 27 or 29,
-/// `reach_tag_test` `0x1405B8D40`; loop-scheduler.md). `frame` is the mix
-/// frame the span ended at (the session reports at render granularity).
-fn report_markers(cx: &mut Cx<'_>, request: RequestId, voice: &mut Voice, finished: bool, frame: u64) {
+/// Report exact Reach chunk boundaries from the resampler and, separately,
+/// the markers finished in the span. Marker feedback preserves its existing
+/// ordinal and span-end frame (`0x1405B8D40` stamps only flagged chunks).
+fn report_boundaries(cx: &mut Cx<'_>, request: RequestId, voice: &mut Voice, finished: bool, frame: u64) {
+    report_reach_chunks(cx, request, voice);
     for chunk in voice.crossed_markers(finished) {
         cx.feedback.push(PlaybackFeedback::ChunkMarker { request, generation: voice.generation, seq: voice.seq, chunk: u32::try_from(chunk).unwrap_or(u32::MAX), frame });
     }
+}
+
+fn report_reach_chunks(cx: &mut Cx<'_>, request: RequestId, voice: &mut Voice) {
+    let (generation, seq) = (voice.generation, voice.seq);
+    let following = voice.reach_following();
+    cx.feedback.extend(voice.reach_chunk_crossings().map(|(chunk, count, next_can_transition, frame, resync)| {
+        let following = if chunk.saturating_add(1) >= count { following } else { None };
+        PlaybackFeedback::ReachChunkProgress { request, generation, seq, chunk, count, next_can_transition, following, resync, frame }
+    }));
 }
 
 /// A logical request: one start the world made (spec §3.2 "request").
@@ -463,6 +471,10 @@ struct Request {
     starved_since: Option<u64>,
     /// The seam the last piece left: the next voice continues from it.
     carry: Option<Carry>,
+    halo2_body_fades: bool,
+    /// Halo 2's linked body keeps its fade across permutation boundaries.
+    /// While a piece plays, the envelope lives on its voice.
+    body_fade_at_seam: Option<(PieceKind, Envelope)>,
     /// An explicit low-pass cutoff for every voice (`Some(None)`: bypass).
     lowpass_hz: Option<Option<f32>>,
     /// A Wwise LPF control for every voice (`Some(None)`: bypass), moved
@@ -564,6 +576,8 @@ impl Request {
             pending_since: None,
             starved_since: None,
             carry: None,
+            halo2_body_fades: false,
+            body_fade_at_seam: None,
             lowpass_hz: None,
             lowpass_control: None,
             dry_lowpass_control: None,
@@ -583,6 +597,22 @@ impl Request {
             rear_to: 1.0,
             rear_target: 1.0,
             pan_inputs: PanInputs::default(),
+        }
+    }
+
+    fn restart_halo2_body_fade(&mut self, fade_ms: f32) {
+        if !self.halo2_body_fades || self.ended || self.releasing || self.end_reason.is_some() {
+            return;
+        }
+        // 0x432530 stores (int)(seconds * 1000), before the endpoint's
+        // additional millisecond is applied by the envelope.
+        let frames = ms_to_frames(fade_ms.trunc());
+        if let Some(voice) = self.current.as_mut() {
+            if matches!(voice.kind, PieceKind::Loop | PieceKind::AltLoop) && voice.has_started() && !voice.is_stopping() {
+                voice.envelope.restart_halo2_body_fade(frames);
+            }
+        } else if let Some((_, envelope)) = self.body_fade_at_seam.as_mut() {
+            envelope.restart_halo2_body_fade(frames);
         }
     }
 
@@ -775,6 +805,7 @@ impl Request {
         self.releasing = false;
         self.overlap_in = None;
         self.carry = None;
+        self.body_fade_at_seam = None;
         let requested = ms_to_frames(fade_ms);
         let ramp = if reason == SilenceReason::Retired { 0 } else { ms_to_frames(self.stop_ramp_ms) };
         let (n, curve) = if ramp > requested { (ramp, Some(FadeCurve::Linear)) } else { (requested, None) };
@@ -820,6 +851,16 @@ impl Request {
 
     /// `Queue` (spec §2.3, `QueueMode`).
     fn queue_pieces(&mut self, cx: &mut Cx<'_>, generation: QueueGeneration, mode: QueueMode, pieces: Vec<Piece>, frame: u64) {
+        if let QueueMode::AdvanceIfCurrent { playing_generation, playing_seq, next_seq } = mode
+            && (!pieces.is_empty()
+                || generation != self.generation
+                || !self.current.as_ref().is_some_and(|v| v.generation == playing_generation && v.seq == playing_seq && v.has_started() && !v.is_stopping())
+                || !self.queue.front().is_some_and(|q| q.generation == generation && q.piece.seq == next_seq))
+        {
+            cx.note(frame, Some(self.id), "marker advance ignored: its seam is no longer current", Some(SilenceReason::Stale));
+            report_unplayed(cx, self.id, pieces.iter().map(|p| (generation, p.seq)));
+            return;
+        }
         if generation < self.generation || self.ended || self.end_reason.is_some() {
             cx.note(frame, Some(self.id), "queue ignored: superseded generation or ending", Some(SilenceReason::Stale));
             report_unplayed(cx, self.id, pieces.iter().map(|p| (generation, p.seq)));
@@ -830,6 +871,7 @@ impl Request {
             report_unplayed(cx, self.id, older.iter().map(|q| (q.generation, q.piece.seq)));
             self.queue = keep.into();
             self.generation = generation;
+            self.body_fade_at_seam = None;
         }
         Self::prefetch(cx, &pieces);
         // The queue's head may change: a seam is set up again from the new
@@ -841,9 +883,15 @@ impl Request {
         match mode {
             QueueMode::Append => {}
             QueueMode::AfterCurrent => self.drop_queue(cx),
+            QueueMode::AdvanceIfCurrent { .. } => {
+                if let Some(v) = self.current.take() {
+                    self.retire_voice(cx, &v);
+                }
+            }
             QueueMode::Now { fade_ms } => {
                 self.drop_queue(cx);
                 self.overlap_in = None;
+                self.body_fade_at_seam = None;
                 if let Some(mut v) = self.current.take() {
                     let n = ms_to_frames(fade_ms);
                     if n == 0 || !v.has_started() {
@@ -856,6 +904,7 @@ impl Request {
             }
             QueueMode::Overlap => {
                 self.overlap_in = None;
+                self.body_fade_at_seam = None;
                 if let Some(v) = self.current.take() {
                     if v.has_started() {
                         // Plays on to its own end while the new pieces start.
@@ -948,6 +997,12 @@ impl Request {
                     cx.media.pin(media);
                     if let Some(n) = self.overlap_in.take() {
                         voice.fade_in(n);
+                    }
+                    if let Some((kind, envelope)) = self.body_fade_at_seam.take()
+                        && voice.kind == kind
+                        && q.piece.fade_in_ms <= 0.0
+                    {
+                        voice.envelope = envelope;
                     }
                     self.current = Some(voice);
                     self.starved = false;
@@ -1108,9 +1163,9 @@ impl Request {
             let Some(v) = self.fading.get_mut(i) else { break };
             let was = v.has_started();
             let p = v.render_with_planes(direct, send, planes.as_deref_mut(), len, [&c_start, &c_end], audible, start);
-            report_markers(cx, self.id, v, p.finished, start + p.frames as u64);
             let (first, generation, seq) = (v.first_frame, v.generation, v.seq);
             self.note_started(cx, was, first, generation, seq);
+            report_boundaries(cx, self.id, &mut self.fading[i], p.finished, start + p.frames as u64);
             if p.finished {
                 let v = self.fading.remove(i);
                 self.retire_voice(cx, &v);
@@ -1143,9 +1198,9 @@ impl Request {
                             let pl = planes.as_deref_mut().map(|p| p.get_mut(off * pw..).unwrap_or_default());
                             let was = outgoing.has_started();
                             let p = outgoing.render_with_planes(d, s, pl, len - off, [&at(off), &c_end], audible, start + off as u64);
-                            report_markers(cx, self.id, &mut outgoing, p.finished, start + (off + p.frames) as u64);
                             let (first, generation, seq) = (outgoing.first_frame, outgoing.generation, outgoing.seq);
                             self.note_started(cx, was, first, generation, seq);
+                            report_boundaries(cx, self.id, &mut outgoing, p.finished, start + (off + p.frames) as u64);
                             if p.finished {
                                 self.retire_voice(cx, &outgoing);
                             } else {
@@ -1159,6 +1214,14 @@ impl Request {
                 }
             }
             let Some(voice) = self.current.as_mut() else { break };
+            if !voice.clip().reach_chunks.is_empty() {
+                let following = self.queue.front().and_then(|next| {
+                    let MediaState::Ready(clip) = cx.media.state(next.piece.media) else { return None };
+                    let (_, eligible) = clip.reach_chunks.iter().find(|&&(end, _)| end > next.piece.start_frame)?;
+                    Some((next.generation, next.piece.seq, *eligible))
+                });
+                voice.set_reach_following(following, start + off as u64);
+            }
             // A gapless successor whose clip is ready continues the seam:
             // the voice interpolates into its first frames, and the
             // successor starts at the fractional position this one ran to.
@@ -1186,12 +1249,17 @@ impl Request {
             let s = send.get_mut(off * SEND_CHANNELS..).unwrap_or_default();
             let pl = planes.as_deref_mut().map(|p| p.get_mut(off * pw..).unwrap_or_default());
             let p = voice.render_with_planes(d, s, pl, n, [&at(off), &at(off + n)], audible, start + off as u64);
-            report_markers(cx, self.id, voice, p.finished, start + (off + p.frames) as u64);
             let (first, generation, seq) = (voice.first_frame, voice.generation, voice.seq);
             self.note_started(cx, was, first, generation, seq);
+            if let Some(voice) = self.current.as_mut() {
+                report_boundaries(cx, self.id, voice, p.finished, start + (off + p.frames) as u64);
+            }
             off += p.frames;
             if p.finished {
                 if let Some(v) = self.current.take() {
+                    if self.halo2_body_fades && matches!(v.kind, PieceKind::Loop | PieceKind::AltLoop) && !v.is_stopping() {
+                        self.body_fade_at_seam = Some((v.kind, v.envelope));
+                    }
                     self.carry = match v.continuation() {
                         Some((generation, seq)) if !v.is_stopping() => Some(Carry {
                             clip: Arc::clone(v.clip()),
@@ -1213,6 +1281,9 @@ impl Request {
         // Nothing playing and nothing to start: the end conditions.
         if self.current.is_none() && !self.ended && self.end_reason.is_none() && self.queue.is_empty() {
             let _ = self.start_next(cx, start + off as u64);
+        }
+        if let Some((_, envelope)) = self.body_fade_at_seam.as_mut() {
+            envelope.advance((len - off) as u64);
         }
         self.note_bound(cx, audible, start);
         self.finish(cx, start + off as u64);
@@ -1245,7 +1316,7 @@ struct World {
     requests: BTreeMap<u64, Request>,
     /// Requests that reported `Ended` (serials are never reused within a
     /// world generation).
-    ended: HashSet<u64>,
+    ended: HashMap<u64, EndedRequest>,
     listener: ListenerState,
     paused: bool,
     retiring: bool,
@@ -1267,6 +1338,22 @@ struct World {
     /// The transmission filter pairs the world last sent
     /// (`SoundOp::SetTransmissionFilters`), for requests started later.
     transmission: Option<FilterPairs>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndedRequest {
+    Other,
+    SuppressWwiseFallback,
+}
+
+impl EndedRequest {
+    fn wwise(accepted: bool, reason: SilenceReason) -> Self {
+        if accepted || matches!(reason, SilenceReason::Cancelled | SilenceReason::Retired) {
+            Self::SuppressWwiseFallback
+        } else {
+            Self::Other
+        }
+    }
 }
 
 /// Halo CE's sound update runs only once 33 ms have passed since the last
@@ -1336,7 +1423,7 @@ impl World {
             map: TimeMap::new(),
             scheduled: VecDeque::new(),
             requests: BTreeMap::new(),
-            ended: HashSet::new(),
+            ended: HashMap::new(),
             listener: ListenerState::default(),
             paused: false,
             retiring: false,
@@ -1408,6 +1495,8 @@ impl World {
             let id = r.id;
             let Some(v) = r.current.as_mut().filter(|v| !v.is_stopping() && v.has_started()) else { return };
             let back = v.rewind(frames, cents);
+            v.note_reach_resync(frame);
+            report_reach_chunks(cx, id, v);
             moved += 1;
             if back < frames {
                 short += 1;
@@ -1447,7 +1536,7 @@ impl World {
                     }
                 }
             }
-            self.ended.insert(k);
+            self.ended.insert(k, EndedRequest::Other);
         }
     }
 
@@ -1466,11 +1555,11 @@ impl World {
             }
             match &s.op {
                 SoundOp::Start { request, generation, pieces, .. } => {
-                    if !ended.contains(&request.serial) && !requests.contains_key(&request.serial) {
+                    if !ended.contains_key(&request.serial) && !requests.contains_key(&request.serial) {
                         report_unplayed(cx, *request, pieces.iter().map(|p| (*generation, p.seq)));
                         cx.feedback.push(PlaybackFeedback::Ended { request: *request, reason, frame });
                         cx.note(frame, Some(*request), "scheduled start dropped before it began", Some(reason));
-                        ended.insert(request.serial);
+                        ended.insert(request.serial, EndedRequest::Other);
                         *ended_count += 1;
                         if !reason.is_ordinary() {
                             *failed += 1;
@@ -1480,10 +1569,10 @@ impl World {
                     false
                 }
                 SoundOp::PostEvent { request, .. } => {
-                    if !ended.contains(&request.serial) && !wwise.posts.contains_key(&request.serial) {
+                    if !ended.contains_key(&request.serial) && !wwise.posts.contains_key(&request.serial) {
                         cx.feedback.push(PlaybackFeedback::Ended { request: *request, reason, frame });
                         cx.note(frame, Some(*request), "scheduled post dropped before it began", Some(reason));
-                        ended.insert(request.serial);
+                        ended.insert(request.serial, EndedRequest::wwise(false, reason));
                         *ended_count += 1;
                         if !reason.is_ordinary() {
                             *failed += 1;
@@ -1505,7 +1594,7 @@ impl World {
         let ramp = self.map.frames_per_tick();
         match op {
             SoundOp::Start { request, role, voice, generation, pieces, .. } => {
-                if self.requests.contains_key(&request.serial) || self.ended.contains(&request.serial) {
+                if self.requests.contains_key(&request.serial) || self.ended.contains_key(&request.serial) {
                     cx.note(at, Some(request), "duplicate start ignored", Some(SilenceReason::Stale));
                     return;
                 }
@@ -1528,7 +1617,7 @@ impl World {
                     report_unplayed(cx, request, pieces.iter().map(|p| (generation, p.seq)));
                     cx.feedback.push(PlaybackFeedback::Ended { request, reason, frame: at });
                     cx.note(at, Some(request), "start not admitted", Some(reason));
-                    self.ended.insert(request.serial);
+                    self.ended.insert(request.serial, EndedRequest::Other);
                     self.ended_count += 1;
                     if !reason.is_ordinary() {
                         self.failed += 1;
@@ -1551,6 +1640,7 @@ impl World {
                 let mut r = Request::new(request, role, voice, generation, pieces, at);
                 r.set_output(self.voice_output(false));
                 r.transmission = self.transmission;
+                r.halo2_body_fades = r.params.persistent && self.game == Some(GameId::Halo2);
                 if self.game == Some(GameId::Halo3) {
                     r.stop_ramp_ms = H3_STOP_RAMP_MS;
                 }
@@ -1599,6 +1689,11 @@ impl World {
                     p.control.set(db_to_linear(gain_db), ms_to_frames(ramp_ms));
                 }
             }
+            SoundOp::RestartHalo2BodyFade { request, fade_ms, .. } => {
+                if let Some(r) = self.requests.get_mut(&request.serial) {
+                    r.restart_halo2_body_fade(fade_ms);
+                }
+            }
             SoundOp::Release { request, fade_ms, .. } => match self.requests.get_mut(&request.serial) {
                 Some(r) => r.release(cx, fade_ms, at),
                 None if self.wwise.posts.contains_key(&request.serial) => {
@@ -1634,6 +1729,26 @@ impl World {
                     }
                 }
             },
+            SoundOp::CancelUnstarted { request } => {
+                if request.world != cx.world {
+                    return;
+                }
+                if let Some(r) = self.requests.get_mut(&request.serial) {
+                    if !r.any_started {
+                        r.stop(cx, 0.0, SilenceReason::Cancelled, at);
+                    }
+                } else if let Some(post) = self.wwise.posts.get(&request.serial) {
+                    if !post.started {
+                        let mut outs = Vec::new();
+                        self.wwise.runtime.stop_playing(request, 0.0, at, &mut outs);
+                        self.apply_wwise(cx, outs, at);
+                        self.collect_wwise(cx, at);
+                    }
+                } else {
+                    let pick = |op: &SoundOp| matches!(op, SoundOp::Start { request: id, .. } | SoundOp::PostEvent { request: id, .. } if *id == request);
+                    self.cancel_scheduled(cx, at, order, SilenceReason::Cancelled, pick);
+                }
+            }
             SoundOp::StopOwner { owner, fade_ms } => {
                 for r in self.requests.values_mut().filter(|r| r.role.owner == owner) {
                     r.stop(cx, fade_ms, SilenceReason::Cancelled, at);
@@ -1655,7 +1770,7 @@ impl World {
                 cx.note(at, None, "stop owner", Some(SilenceReason::Cancelled));
             }
             SoundOp::PostEvent { request, role, event_id, event_name, voice, external, .. } => {
-                if self.requests.contains_key(&request.serial) || self.ended.contains(&request.serial) || self.wwise.posts.contains_key(&request.serial) {
+                if self.requests.contains_key(&request.serial) || self.ended.contains_key(&request.serial) || self.wwise.posts.contains_key(&request.serial) {
                     cx.note(at, Some(request), "duplicate post ignored", Some(SilenceReason::Stale));
                     return;
                 }
@@ -1672,7 +1787,7 @@ impl World {
                     };
                     cx.feedback.push(PlaybackFeedback::Ended { request, reason, frame: at });
                     cx.note(at, Some(request), "post not admitted", Some(reason));
-                    self.ended.insert(request.serial);
+                    self.ended.insert(request.serial, EndedRequest::wwise(false, reason));
                     self.ended_count += 1;
                     if !reason.is_ordinary() {
                         self.failed += 1;
@@ -1685,12 +1800,33 @@ impl World {
                 cx.feedback.push(PlaybackFeedback::Admitted { request, frame: at });
                 cx.note(at, Some(request), "wwise post admitted", None);
                 let lateness_frames = (!voice.persistent && voice.max_lateness_ms.is_finite()).then(|| ms_to_frames(voice.max_lateness_ms.max(0.0)));
-                self.wwise.posts.insert(request.serial, WwisePost { params: voice, control: Ramp::new(1.0) });
+                self.wwise.posts.insert(request.serial, WwisePost { params: voice, control: Ramp::new(1.0), accepted: false, started: false });
                 let mut outs = Vec::new();
                 // An external voice post carries its source descriptor
                 // (external-tags.md #4, streaming.md #1).
                 self.wwise.runtime.post_external(request, role.owner, event_id, &event_name, external, lateness_frames, at, &mut outs);
                 self.apply_wwise(cx, outs, at);
+            }
+            SoundOp::ExpireWwiseRetry { retry, fallback, .. } => {
+                if retry.world != cx.world {
+                    return;
+                }
+                let accepted = self.wwise.posts.get(&retry.serial).is_some_and(|post| post.accepted);
+                let suppress = self.ended.get(&retry.serial) == Some(&EndedRequest::SuppressWwiseFallback);
+                if accepted || suppress {
+                    if let Some(fallback) = fallback.filter(|id| id.world == cx.world) {
+                        // This exact request is the next op of the pair, at
+                        // this frame, and has a later scheduling order.
+                        let pick = |op: &SoundOp| matches!(op, SoundOp::PostEvent { request, .. } if *request == fallback);
+                        self.cancel_scheduled(cx, at, u64::MAX, SilenceReason::Cancelled, pick);
+                    }
+                } else {
+                    let mut outs = Vec::new();
+                    self.wwise.runtime.expire_waiting_post(retry, SilenceReason::Expired, &mut outs);
+                    self.apply_wwise(cx, outs, at);
+                    let pick = |op: &SoundOp| matches!(op, SoundOp::PostEvent { request, .. } if *request == retry);
+                    self.cancel_scheduled(cx, at, order, SilenceReason::Expired, pick);
+                }
             }
             SoundOp::SetSwitch { owner, group, value } => {
                 let mut outs = Vec::new();
@@ -1744,14 +1880,14 @@ impl World {
     fn retire_all(&mut self, cx: &mut Cx<'_>, frame: u64) {
         for s in std::mem::take(&mut self.scheduled) {
             match s.op {
-                SoundOp::Start { request, generation, pieces, .. } if !self.ended.contains(&request.serial) && !self.requests.contains_key(&request.serial) => {
+                SoundOp::Start { request, generation, pieces, .. } if !self.ended.contains_key(&request.serial) && !self.requests.contains_key(&request.serial) => {
                     report_unplayed(cx, request, pieces.iter().map(|p| (generation, p.seq)));
                     cx.feedback.push(PlaybackFeedback::Ended { request, reason: SilenceReason::Retired, frame });
-                    self.ended.insert(request.serial);
+                    self.ended.insert(request.serial, EndedRequest::Other);
                 }
-                SoundOp::PostEvent { request, .. } if !self.ended.contains(&request.serial) && !self.wwise.posts.contains_key(&request.serial) => {
+                SoundOp::PostEvent { request, .. } if !self.ended.contains_key(&request.serial) && !self.wwise.posts.contains_key(&request.serial) => {
                     cx.feedback.push(PlaybackFeedback::Ended { request, reason: SilenceReason::Retired, frame });
-                    self.ended.insert(request.serial);
+                    self.ended.insert(request.serial, EndedRequest::SuppressWwiseFallback);
                 }
                 _ => {}
             }
@@ -2056,6 +2192,10 @@ struct WwisePost {
     params: VoiceParams,
     /// The world's `SetGain` on the post.
     control: Ramp,
+    /// Wwise returned a playing ID, even if no PCM ever starts.
+    accepted: bool,
+    /// A child voice began mixing, even if it has since left the voice map.
+    started: bool,
 }
 
 /// The rooms (`(bus, level)`), the pass-through weight and the room
@@ -2476,6 +2616,12 @@ impl World {
     fn apply_wwise(&mut self, cx: &mut Cx<'_>, outs: Vec<WwiseOutput>, frame: u64) {
         for o in outs {
             match o {
+                WwiseOutput::Posted { playing } => {
+                    if let Some(post) = self.wwise.posts.get_mut(&playing.serial) {
+                        post.accepted = true;
+                    }
+                    cx.feedback.push(PlaybackFeedback::WwisePosted { request: playing, frame });
+                }
                 WwiseOutput::Start(start) => {
                     let (params, post_gain) = self.wwise.posts.get(&start.playing.serial).map_or_else(|| (VoiceParams::default(), 1.0), |p| (p.params.clone(), p.control.value()));
                     cx.media.register(Arc::clone(&start.media));
@@ -2642,10 +2788,10 @@ impl World {
                     v.request.queue_pieces(&mut sub, QueueGeneration(0), QueueMode::Now { fade_ms: 0.0 }, vec![piece], frame);
                 }
                 WwiseOutput::Ended { playing, reason } => {
-                    self.wwise.posts.remove(&playing.serial);
+                    let accepted = self.wwise.posts.remove(&playing.serial).is_some_and(|post| post.accepted);
                     cx.feedback.push(PlaybackFeedback::Ended { request: playing, reason, frame });
                     cx.note(frame, Some(playing), "wwise post ended", Some(reason));
-                    self.ended.insert(playing.serial);
+                    self.ended.insert(playing.serial, EndedRequest::wwise(accepted, reason));
                     self.ended_count += 1;
                     if !reason.is_ordinary() {
                         self.failed += 1;
@@ -3116,10 +3262,16 @@ impl World {
                 s.fill(0.0);
                 p.fill(0.0);
                 let planes = (pw > 0 && v.request.send_plane_width() == pw).then_some(p);
+                let was_started = v.request.any_started;
                 v.request.render_with_planes(&mut sub, d, s, planes, start + offset as u64, len);
                 sent = true;
                 if v.request.any_started {
                     v.rendered = v.rendered.saturating_add(len as u64);
+                    if !was_started
+                        && let Some(post) = wwise.posts.get_mut(&v.playing.serial)
+                    {
+                        post.started = true;
+                    }
                 }
             }
             if sent {
@@ -3389,16 +3541,16 @@ impl AudioSession {
         for s in scheduled {
             match s.op {
                 SoundOp::Start { request, generation, pieces, .. } => {
-                    if !w.ended.contains(&request.serial) && !w.requests.contains_key(&request.serial) {
+                    if !w.ended.contains_key(&request.serial) && !w.requests.contains_key(&request.serial) {
                         report_unplayed(&mut cx, request, pieces.iter().map(|p| (generation, p.seq)));
                         cx.feedback.push(PlaybackFeedback::Ended { request, reason: SilenceReason::Retired, frame: *frame });
-                        w.ended.insert(request.serial);
+                        w.ended.insert(request.serial, EndedRequest::Other);
                     }
                 }
                 SoundOp::Queue { request, generation, pieces, .. } => report_unplayed(&mut cx, request, pieces.iter().map(|p| (generation, p.seq))),
-                SoundOp::PostEvent { request, .. } if !w.ended.contains(&request.serial) && !w.wwise.posts.contains_key(&request.serial) => {
+                SoundOp::PostEvent { request, .. } if !w.ended.contains_key(&request.serial) && !w.wwise.posts.contains_key(&request.serial) => {
                     cx.feedback.push(PlaybackFeedback::Ended { request, reason: SilenceReason::Retired, frame: *frame });
-                    w.ended.insert(request.serial);
+                    w.ended.insert(request.serial, EndedRequest::SuppressWwiseFallback);
                 }
                 _ => {}
             }
@@ -3480,8 +3632,10 @@ impl AudioSession {
                     | SoundOp::Queue { request, .. }
                     | SoundOp::SetSpatial { request, .. }
                     | SoundOp::SetGain { request, .. }
+                    | SoundOp::RestartHalo2BodyFade { request, .. }
                     | SoundOp::Release { request, .. }
                     | SoundOp::Cancel { request, .. }
+                    | SoundOp::CancelUnstarted { request }
                     | SoundOp::PostEvent { request, .. } => Some(request.serial),
                     _ => None,
                 })
@@ -3553,6 +3707,11 @@ impl AudioSession {
                     // the ops after keep the batch's own times.
                     let at = match (&op, w.game, w.scan_anchor) {
                         (SoundOp::Start { .. }, Some(GameId::HaloCe), Some(anchor)) => ce_scan_frame(anchor, cursor),
+                        (SoundOp::RestartHalo2BodyFade { at, .. }, _, _) => w.map.map(*at),
+                        (SoundOp::ExpireWwiseRetry { at, .. }, _, _) => w.map.map(*at),
+                        // Invalidate pending starts at the next render
+                        // boundary, before the preview's scheduling latency.
+                        (SoundOp::CancelUnstarted { .. }, _, _) => i64::try_from(*frame).unwrap_or(i64::MAX),
                         _ => cursor,
                     };
                     w.schedule(at, *order, op);
@@ -4144,10 +4303,12 @@ impl AudioSession {
 mod tests {
     use std::sync::Arc;
 
-    use blam_sim::game::world_clock::{Discontinuity, Tick};
+    use blam_sim::game::world_clock::{Discontinuity, StepEvent, StepEventKind, StepEvents, Tick, WorldClock};
     use blam_sim::sound::sound_commands::{FadeCurve, PieceChoice};
+    use blam_sim::sound::sound_definitions::SoundEvents;
     use blam_sim::sound::sound_ids::{OwnerId, ProducerKind};
     use blam_sim::sound::sound_media::MediaRef;
+    use blam_sim::sound::sound_world::{SoundStep, SoundWorld};
 
     use super::*;
     use crate::MIX_CHANNELS;
@@ -4361,6 +4522,59 @@ mod tests {
     }
 
     #[test]
+    fn cancel_unstarted_acknowledges_waiting_and_scheduled_requests_without_cutting_playback() {
+        let playing_media = media("playing and scheduled", 8192);
+        let waiting_media = media("held recording", 1024);
+        let mut s = session();
+        s.media_mut().register(waiting_media.clone());
+        s.media_mut().hold_pending(waiting_media.id);
+        let (playing, scheduled, waiting) = (rid(W1, 1), rid(W1, 2), rid(W1, 3));
+        let ops = vec![
+            SoundOp::RegisterMedia(playing_media.clone()),
+            start(playing, role(W1, 1), 0, vec![piece(0, playing_media.id, PieceKind::Impulse)], false),
+            start(waiting, role(W1, 1), 0, vec![piece(0, waiting_media.id, PieceKind::Impulse)], false),
+            start(scheduled, role(W1, 1), 2, vec![piece(0, playing_media.id, PieceKind::Impulse)], false),
+        ];
+        assert!(s.submit(batch(W1, 1, 0, 3, ops)).is_ok());
+        let mut out = vec![0.0; BLOCK_FRAMES * MIX_CHANNELS];
+        for _ in 0..3 {
+            s.service(s.frame() * 1000 / u64::from(MIX_RATE));
+            s.render_into(&mut out);
+        }
+        // The preview has not drained feedback. Only the session knows
+        // that one request is playing and another is admitted but waiting.
+        let w = &s.worlds[&W1];
+        assert!(w.requests[&playing.serial].any_started);
+        assert_eq!(w.requests[&waiting.serial].pending_media, Some(waiting_media.id));
+        assert!(!w.requests.contains_key(&scheduled.serial));
+        assert!(w.scheduled.iter().any(|op| matches!(&op.op, SoundOp::Start { request, .. } if *request == scheduled)));
+
+        let boundary = s.frame();
+        let cancels = [playing, scheduled, waiting, scheduled].into_iter().map(|request| SoundOp::CancelUnstarted { request }).collect();
+        assert!(s.submit(batch(W1, 2, 3, 4, cancels)).is_ok());
+        s.service(boundary * 1000 / u64::from(MIX_RATE));
+        let mut fb = Vec::new();
+        s.drain_feedback(&mut fb);
+        assert!(started(&fb, playing, 0).is_some_and(|frame| frame < boundary));
+        assert!(ends(&fb, playing).is_empty());
+        assert!(!admitted(&fb, scheduled));
+        assert!(admitted(&fb, waiting));
+        for id in [scheduled, waiting] {
+            assert!(unplayed(&fb, id));
+            assert!(fb.iter().any(|f| matches!(f, PlaybackFeedback::Ended { request, reason: SilenceReason::Cancelled, frame } if *request == id && *frame == boundary)));
+        }
+
+        s.media_mut().release_hold(waiting_media.id);
+        render(&mut s, 9, &mut fb);
+        for id in [scheduled, waiting] {
+            assert_eq!(ends(&fb, id), [SilenceReason::Cancelled]);
+            assert_eq!(started(&fb, id, 0), None);
+        }
+        assert_eq!(ends(&fb, playing), [SilenceReason::NaturalEnd]);
+        assert_eq!(s.media().stats().pinned, 0);
+    }
+
+    #[test]
     fn stop_owner_stops_only_that_owner() {
         let m = media("loop", 4000);
         let mut s = session();
@@ -4479,6 +4693,11 @@ mod tests {
         for r in [a, b, c, d] {
             assert!(fb.iter().any(|f| matches!(f, PlaybackFeedback::Admitted { request, .. } if *request == r)), "{r} admitted");
         }
+        let posted: Vec<_> = fb.iter().filter_map(|f| match f {
+            PlaybackFeedback::WwisePosted { request, .. } => Some(*request),
+            _ => None,
+        }).collect();
+        assert_eq!(posted, vec![a, b, d], "a registered event is accepted before reading media or executing a delayed action");
         assert_eq!(ends(&fb, a), vec![SilenceReason::BankUnavailable]);
         assert_eq!(ends(&fb, b), vec![SilenceReason::EmptyEvent]);
         assert_eq!(ends(&fb, c), vec![SilenceReason::UnknownEvent]);
@@ -4488,6 +4707,514 @@ mod tests {
         assert!(fb.iter().filter_map(PlaybackFeedback::request).all(|r| r.serial < 1 << 63));
         let reports = s.wwise_reports(W1);
         assert_eq!(reports.len(), 4);
+    }
+
+    const WWISE_EFFECT_SOUND: &str = "sound\\test_voice";
+
+    fn wwise_effect_world(tags_root: PathBuf, events: SoundEvents) -> SoundWorld {
+        use blam_sim::sound::game_sound::EffectSound;
+        use blam_sim::sound::sound_definitions::SoundDefinition;
+        use blam_sim::sound::sound_scene::{OwnerLocator, PlannedOwner, SoundPlan};
+
+        let mut plan = SoundPlan::empty(GameId::Halo4);
+        plan.tags_root = tags_root;
+        let mut sound = SoundDefinition::empty(WWISE_EFFECT_SOUND, GameId::Halo4);
+        sound.events = events;
+        plan.effect_sounds.insert("fx\\test_voice".to_owned(), Arc::new(vec![EffectSound {
+            effect: "fx\\test_voice".to_owned(),
+            event: 0,
+            part: 0,
+            sound: sound.path.clone(),
+            looping: false,
+            location: None,
+            delay_s: (0.0, 0.0),
+            via: Vec::new(),
+            world_space: true,
+            type_scales: [false; 2],
+        }]));
+        plan.insert_sound(Arc::new(sound));
+        plan.owners.push(PlannedOwner {
+            locator: OwnerLocator::Standalone { path: "objects\\test_emitter".to_owned() },
+            definition: None,
+            kind: None,
+            name: None,
+            level_object: None,
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            attachments: Vec::new(),
+            sound_scenery: None,
+            animation_graph: None,
+            effects: Vec::new(),
+            device: None,
+            markers: Vec::new(),
+            node_zero: None,
+            markers_known: false,
+            parent_marker: None,
+            model: None,
+            variant: None,
+            material_effects: None,
+            top_level_for_aoe_damage: false,
+            held: None,
+        });
+        SoundWorld::new(W1, Arc::new(plan))
+    }
+
+    fn step_wwise_effect(world: &mut SoundWorld, clock: &mut WorldClock, fire: bool) -> SoundBatch {
+        let step = clock.advance_ticks(1);
+        let mut events = StepEvents::default();
+        if fire {
+            events.push(StepEvent {
+                owner: 0,
+                child: Vec::new(),
+                at: TickTime::at(step.from),
+                kind: StepEventKind::EffectEventEntered { effect: "fx\\test_voice".to_owned(), event: 0, instance: 0 },
+            });
+        }
+        world.advance(&SoundStep {
+            step,
+            listener: ListenerState::default(),
+            listener_teleported: false,
+            listener_cluster: Default::default(),
+            owners: &[],
+            removed: &[],
+            skipped: &[],
+            events: &events,
+            weather: None,
+            raining: None,
+            underwater: None,
+        })
+    }
+
+    /// The language changes new bank lookups; already-started voices keep
+    /// their recordings until they end (retirement.md §1, streaming.md §5).
+    #[test]
+    fn wwise_scene_language_switch_keeps_the_old_voice_and_posts_on_the_new_graph() {
+        use blam_sim::sound::sound_media::{WemLocation, wwise_package_dir, wwise_short_id};
+        use crate::wwise::test_graph::{event_object, play, sound_object};
+
+        let root = PathBuf::from("/nonexistent/blam-audio-test/language/tags");
+        let packages = wwise_package_dir(&root);
+        let event = "play_test_voice";
+        let mut world = wwise_effect_world(root, SoundEvents { event: Some(event.to_owned()), ..SoundEvents::default() });
+        let mut s = session();
+        s.set_world_game(W1, GameId::Halo4);
+        let mut install = world.install(TickTime::at(Tick(0)));
+        let mut recordings = Vec::new();
+        let (ready, loading) = std::sync::mpsc::channel();
+        let mut replacement = None;
+        for (language, file_id) in [(None, 5), (Some("german"), 6)] {
+            let mut graph = WwiseGraph::new(packages.clone(), language.map(str::to_owned));
+            graph.insert(7, event_object(wwise_short_id(event), &[50]));
+            graph.insert(7, play(50, 100, 0, 0));
+            graph.insert(7, sound_object(100, file_id, 0, &[]));
+            graph.add_streamed(file_id);
+            let key = wwise_bank_key(packages.clone(), language.map(str::to_owned), None, None, &[WWISE_EFFECT_SOUND.to_owned()]);
+            let graph = Arc::new(graph);
+            if language.is_some() {
+                replacement = Some((key, graph));
+            } else {
+                s.banks.insert(key, BankLoad::Ready(graph));
+            }
+            let media_id = wwise::wem_media(&packages, language, file_id, None, WemLocation::Streamed, false).id;
+            install.push(SoundOp::RegisterMedia(Arc::new(MediaRef {
+                id: media_id,
+                ..MediaRef::synthetic(language.unwrap_or("default"), 24_000, 1, MIX_RATE, 220.0)
+            })));
+            recordings.push(media_id);
+        }
+        assert!(s.submit(install).is_ok());
+        let mut clock = WorldClock::new(60.0);
+        assert!(s.submit(step_wwise_effect(&mut world, &mut clock, true)).is_ok());
+        let mut feedback = Vec::new();
+        render(&mut s, 4, &mut feedback);
+        let before = s.wwise_reports(W1);
+        let [old] = before.as_slice() else { panic!("expected the original post: {before:?}") };
+        assert!(s.worlds[&W1].wwise.posts[&old.playing.serial].started);
+
+        let (key, graph) = replacement.expect("the German graph");
+        s.banks.insert(key, BankLoad::Loading { rx: loading, attempts: 0, partial: None });
+        let mut new_plan = world.plan().as_ref().clone();
+        new_plan.settings.language = Some("german".to_owned());
+        assert!(s.submit(world.reconcile(Arc::new(new_plan))).is_ok());
+        assert!(s.submit(step_wwise_effect(&mut world, &mut clock, true)).is_ok());
+        render(&mut s, 4, &mut feedback);
+        let wwise = &s.worlds[&W1].wwise;
+        assert_eq!(wwise.runtime.waiting_posts(), 1);
+        assert!(wwise.posts[&old.playing.serial].started);
+        assert!(ends(&feedback, old.playing).is_empty());
+
+        assert!(ready.send(LoadMessage::Done(Ok(graph))).is_ok());
+        render(&mut s, 4, &mut feedback);
+        let after = s.wwise_reports(W1);
+        let [old, new] = after.as_slice() else { panic!("expected one post in each language: {after:?}") };
+        assert!(s.worlds[&W1].wwise.posts[&old.playing.serial].started);
+        assert!(s.worlds[&W1].wwise.posts[&new.playing.serial].started);
+        assert_eq!(old.voices.iter().map(|&(_, _, id)| id).collect::<Vec<_>>(), recordings[..1]);
+        assert_eq!(new.voices.iter().map(|&(_, _, id)| id).collect::<Vec<_>>(), recordings[1..]);
+        render(&mut s, 28, &mut feedback);
+        for report in [old, new] {
+            assert_eq!(ends(&feedback, report.playing), vec![SilenceReason::NaturalEnd]);
+        }
+    }
+
+    /// H4 `0x14034A050` and H2AMP `0x1403471F0` keep a delayed entry
+    /// until the raw retry returns a playing ID, or try its fallback
+    /// once at expiry. Exercise the session's real feedback sequence,
+    /// including `Admitted` before Wwise knows whether the post can run.
+    #[test]
+    fn delayed_wwise_retries_use_session_post_results_before_falling_back() {
+        use blam_sim::sound::sound_media::{WemLocation, wwise_package_dir, wwise_short_id};
+        use crate::wwise::test_graph::{event_object, play, sound_object};
+
+        const PRIMARY: &str = "play_test_primary";
+        const FALLBACK: &str = "play_test_fallback";
+        let root = PathBuf::from("/nonexistent/blam-audio-test/delayed/tags");
+        let packages = wwise_package_dir(&root);
+        let bank_key = wwise_bank_key(packages.clone(), None, None, None, &[WWISE_EFFECT_SOUND.to_owned()]);
+        let mut graph = WwiseGraph::new(packages.clone(), None);
+        graph.insert(7, event_object(wwise_short_id(FALLBACK), &[50]));
+        graph.insert(7, play(50, 100, 0, 0));
+        graph.insert(7, sound_object(100, 5, 0, &[]));
+        graph.add_streamed(5);
+
+        for recovers in [false, true] {
+            let mut world = wwise_effect_world(root.clone(), SoundEvents {
+                event: Some(PRIMARY.to_owned()),
+                fallback_event: Some(FALLBACK.to_owned()),
+                delay_if_bank_missing: true,
+                ..SoundEvents::default()
+            });
+            let mut s = session();
+            s.set_world_game(W1, GameId::Halo4);
+            s.banks.insert(bank_key.clone(), BankLoad::Ready(Arc::new(graph.clone())));
+            let media_id = wwise::wem_media(&packages, None, 5, None, WemLocation::Streamed, false).id;
+            let mut install = world.install(TickTime::at(Tick(0)));
+            install.push(SoundOp::RegisterMedia(Arc::new(MediaRef {
+                id: media_id,
+                ..MediaRef::synthetic("fallback", 2400, 1, MIX_RATE, 220.0)
+            })));
+            assert!(s.submit(install).is_ok());
+            let mut clock = WorldClock::new(60.0);
+            let mut posts = Vec::new();
+            let mut feedback = Vec::new();
+            for update in 0..=70 {
+                if recovers && update == 10 {
+                    let mut replacement = graph.clone();
+                    // A registered control-only event has no PCM to start.
+                    replacement.insert(7, event_object(wwise_short_id(PRIMARY), &[]));
+                    s.banks.insert(bank_key.clone(), BankLoad::Ready(Arc::new(replacement)));
+                }
+                let batch = step_wwise_effect(&mut world, &mut clock, update == 0);
+                posts.extend(batch.ops.iter().filter_map(|op| match op {
+                    SoundOp::PostEvent { request, event_id, .. } => Some((update, *request, *event_id)),
+                    _ => None,
+                }));
+                assert!(s.submit(batch).is_ok());
+                let first = feedback.len();
+                render(&mut s, 4, &mut feedback);
+                let reply = world.feedback(&feedback[first..]);
+                assert!(!reply.ops.iter().any(|op| matches!(op, SoundOp::PostEvent { .. })), "falling back immediately bypasses the delayed queue");
+                assert!(s.submit(reply).is_ok());
+            }
+
+            let primary = wwise_short_id(PRIMARY);
+            let fallback = wwise_short_id(FALLBACK);
+            let expected = if recovers {
+                vec![(0, primary), (10, primary)]
+            } else {
+                vec![(0, primary), (10, primary), (20, primary), (30, primary), (40, primary), (50, primary), (60, fallback)]
+            };
+            assert_eq!(posts.iter().map(|&(update, _, event)| (update, event)).collect::<Vec<_>>(), expected);
+            for &(_, request, _) in &posts[..posts.len() - 1] {
+                let sequence: Vec<_> = feedback.iter().filter(|f| f.request() == Some(request)).collect();
+                assert!(matches!(sequence.as_slice(), [
+                    PlaybackFeedback::Admitted { .. },
+                    PlaybackFeedback::Ended { reason: SilenceReason::UnknownEvent, .. },
+                ]), "{sequence:?}");
+            }
+            let (_, last, _) = posts[posts.len() - 1];
+            assert!(feedback.iter().any(|f| matches!(f, PlaybackFeedback::WwisePosted { request, .. } if *request == last)));
+            if recovers {
+                assert_eq!(ends(&feedback, last), vec![SilenceReason::EmptyEvent]);
+            } else {
+                assert!(s.wwise_reports(W1).iter().any(|report| report.playing == last && report.voices.iter().any(|&(_, _, media)| media == media_id)));
+                assert_eq!(ends(&feedback, last), vec![SilenceReason::NaturalEnd]);
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_wwise_expiry_arbitrates_before_late_feedback() {
+        use crate::wwise::test_graph::{event_object, play, sound_object};
+        use blam_sim::sound::sound_media::{WemLocation, wwise_package_dir, wwise_short_id};
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Retry {
+            Waiting,
+            WaitingWithoutFallback,
+            AcceptedWithDelayedPlay,
+            AcceptedAndEnded,
+            Refused,
+            Withdrawn,
+        }
+
+        impl Retry {
+            fn suppresses_fallback(self) -> bool {
+                matches!(self, Self::AcceptedWithDelayedPlay | Self::AcceptedAndEnded | Self::Withdrawn)
+            }
+        }
+
+        let primary = "play_test_primary";
+        let fallback = "play_test_fallback";
+        let root = PathBuf::from("/nonexistent/blam-audio-test/retry-expiry/tags");
+        let packages = wwise_package_dir(&root);
+        let key = |language| wwise_bank_key(packages.clone(), language, None, None, &[WWISE_EFFECT_SOUND.to_owned()]);
+        let language = Some("german".to_owned());
+        let outcomes = [Retry::Waiting, Retry::WaitingWithoutFallback, Retry::AcceptedWithDelayedPlay, Retry::AcceptedAndEnded, Retry::Refused, Retry::Withdrawn];
+        for outcome in outcomes {
+            let mut world = wwise_effect_world(
+                root.clone(),
+                SoundEvents {
+                    event: Some(primary.to_owned()),
+                    fallback_event: (outcome != Retry::WaitingWithoutFallback).then(|| fallback.to_owned()),
+                    delay_if_bank_missing: true,
+                    ..SoundEvents::default()
+                },
+            );
+            let mut session = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
+            session.set_world_game(W1, GameId::Halo4);
+            session.banks.insert(key(None), BankLoad::Ready(Arc::new(WwiseGraph::new(packages.clone(), None))));
+
+            let mut graph = WwiseGraph::new(packages.clone(), language.clone());
+            let mut install = world.install(TickTime::at(Tick(0)));
+            for (target, file) in [(100, 5), (101, 6)] {
+                graph.insert(7, sound_object(target, file, 0, &[]));
+                graph.add_streamed(file);
+                let media_id = wwise::wem_media(&packages, language.as_deref(), file, None, WemLocation::Streamed, false).id;
+                install.push(SoundOp::RegisterMedia(Arc::new(MediaRef { id: media_id, ..MediaRef::synthetic("retry expiry", 2400, 1, MIX_RATE, 220.0) })));
+            }
+            graph.insert(7, event_object(wwise_short_id(fallback), &[50]));
+            graph.insert(7, play(50, 100, 0, 0));
+            match outcome {
+                Retry::AcceptedAndEnded => graph.insert(7, event_object(wwise_short_id(primary), &[])),
+                Retry::Refused => {}
+                _ => {
+                    graph.insert(7, event_object(wwise_short_id(primary), &[51]));
+                    let delay = if outcome == Retry::AcceptedWithDelayedPlay { 300 } else { 0 };
+                    graph.insert(7, play(51, 101, 0, delay));
+                }
+            }
+            let (ready, loading) = std::sync::mpsc::channel();
+            let mut graph = Some(Arc::new(graph));
+            session.banks.insert(key(language.clone()), BankLoad::Loading { rx: loading, attempts: 0, partial: None });
+            assert!(session.submit(install).is_ok());
+
+            let mut clock = WorldClock::new(60.0);
+            let mut feedback = Vec::new();
+            let mut out = vec![0.0; (MIX_RATE as usize / 60) * MIX_CHANNELS];
+            let mut expiry = None;
+            let mut delivered = 0;
+            for update in 0..=60 {
+                if update == 50 {
+                    let mut new_plan = world.plan().as_ref().clone();
+                    new_plan.settings.language.clone_from(&language);
+                    assert!(session.submit(world.reconcile(Arc::new(new_plan))).is_ok());
+                }
+                if update == 55 && !matches!(outcome, Retry::Waiting | Retry::WaitingWithoutFallback) {
+                    if outcome == Retry::Withdrawn {
+                        let reports = session.wwise_reports(W1);
+                        let retry = reports.last().unwrap();
+                        assert_eq!(retry.event_name, primary);
+                        let mut cancel = world.feedback(&[]);
+                        cancel.push(SoundOp::Cancel { request: retry.playing, fade_ms: 0.0 });
+                        assert!(session.submit(cancel).is_ok());
+                    }
+                    ready.send(LoadMessage::Done(Ok(graph.take().unwrap()))).unwrap();
+                }
+                let batch = step_wwise_effect(&mut world, &mut clock, update == 0);
+                expiry = expiry.or_else(|| {
+                    batch.ops.iter().find_map(|op| match op {
+                        SoundOp::ExpireWwiseRetry { retry, fallback, at } => Some((update, *retry, *fallback, *at)),
+                        _ => None,
+                    })
+                });
+                assert!(session.submit(batch).is_ok());
+                session.service(session.frame() * 1000 / u64::from(MIX_RATE));
+                session.render_into(&mut out);
+                session.service(session.frame() * 1000 / u64::from(MIX_RATE));
+                session.drain_feedback(&mut feedback);
+                // The world sees the last retry's admission, but not its
+                // acceptance or refusal, until after it schedules expiry.
+                if update <= 50 {
+                    assert!(session.submit(world.feedback(&feedback[delivered..])).is_ok());
+                    delivered = feedback.len();
+                }
+            }
+            let (update, retry, fallback, at) = expiry.expect("an in-flight retry reached expiry");
+            assert_eq!(update, 60);
+            let frame = session.worlds[&W1].map.map(at) as u64;
+            assert!(admitted(&feedback, retry));
+
+            if let Some(graph) = graph {
+                // Both events would now resolve. Only the fallback survives.
+                ready.send(LoadMessage::Done(Ok(graph))).unwrap();
+            }
+            if outcome == Retry::AcceptedWithDelayedPlay {
+                let post = &session.worlds[&W1].wwise.posts[&retry.serial];
+                assert!(post.accepted && !post.started);
+            }
+            render(&mut session, 24, &mut feedback);
+            let retry_accepted = matches!(outcome, Retry::AcceptedWithDelayedPlay | Retry::AcceptedAndEnded);
+            assert_eq!(feedback.iter().any(|f| matches!(f, PlaybackFeedback::WwisePosted { request, .. } if *request == retry)), retry_accepted, "{outcome:?}");
+            match outcome {
+                Retry::Waiting | Retry::WaitingWithoutFallback => {
+                    assert_eq!(ends(&feedback, retry), [SilenceReason::Expired]);
+                    assert!(feedback.iter().any(|f| matches!(f, PlaybackFeedback::Ended { request, frame: at, .. } if *request == retry && *at == frame)));
+                }
+                Retry::AcceptedWithDelayedPlay => assert_eq!(ends(&feedback, retry), [SilenceReason::NaturalEnd]),
+                Retry::AcceptedAndEnded => assert_eq!(ends(&feedback, retry), [SilenceReason::EmptyEvent]),
+                Retry::Refused => assert_eq!(ends(&feedback, retry), [SilenceReason::UnknownEvent]),
+                Retry::Withdrawn => assert_eq!(ends(&feedback, retry), [SilenceReason::Cancelled]),
+            }
+            if let Some(fallback) = fallback {
+                if outcome.suppresses_fallback() {
+                    assert_eq!(ends(&feedback, fallback), [SilenceReason::Cancelled]);
+                    assert!(!admitted(&feedback, fallback));
+                } else {
+                    assert!(feedback.iter().any(|f| matches!(f, PlaybackFeedback::Admitted { request, frame: at } if *request == fallback && *at == frame)));
+                    assert_eq!(ends(&feedback, fallback), [SilenceReason::NaturalEnd]);
+                }
+            } else {
+                assert_eq!(outcome, Retry::WaitingWithoutFallback);
+            }
+            let reply = world.feedback(&feedback[delivered..]);
+            assert!(!reply.ops.iter().any(|op| matches!(op, SoundOp::PostEvent { .. })));
+        }
+    }
+
+    /// H4 `0x14034A990` and H2AMP `0x140347B40` put the selected file ID
+    /// on a raw external post; an AKPK external-table miss (H4
+    /// `0x1406FCEF0` → `0x140818110`, streaming.md §3) is a media failure,
+    /// not a failed registration or reason to try the sound's fallback.
+    #[test]
+    fn a_registered_external_event_with_missing_wem_ends_without_fallback() {
+        use blam_sim::sound::sound_definitions::{ExternalVoiceVariant, external_voice_file_id};
+        use blam_sim::sound::sound_media::{WemLocation, wwise_package_dir, wwise_short_id};
+        use blam_sim::sound::sound_world::EXTERNAL_VOICE_COOKIE;
+        use blam_tags::audio::wwise::hirc_records::{HircObject, StreamType};
+        use crate::wwise::test_graph::{event_object, play, sound};
+
+        const PRIMARY: &str = "play_test_voice";
+        const FALLBACK: &str = "play_test_fallback";
+        let temp = blam_tags::test_kits::TempDir::new("blam-audio-missing-external");
+        let root = temp.join("tags");
+        let packages = wwise_package_dir(&root);
+        std::fs::create_dir_all(&packages).expect("create temporary package folder");
+        let mut pck = b"AKPK".to_vec();
+        // Version 1; four tables, each containing only its zero count.
+        for word in [36u32, 1, 4, 4, 4, 4, 0, 0, 0, 0] {
+            pck.extend_from_slice(&word.to_le_bytes());
+        }
+        std::fs::write(packages.join("sfxbank.pck"), pck).expect("write temporary AKPK directory");
+        let voice_path = "test\\missing.wav";
+        let file_id = external_voice_file_id(voice_path);
+        let events = SoundEvents {
+            event: Some(PRIMARY.to_owned()),
+            fallback_event: Some(FALLBACK.to_owned()),
+            external_source: true,
+            override_external_event: true,
+            voice_variants: vec![ExternalVoiceVariant { flags: 0, voice_path: voice_path.to_owned(), file_id, duration_s: 0.5, skip_fraction: 0.0 }],
+            delay_if_bank_missing: true,
+            ..SoundEvents::default()
+        };
+        let mut graph = WwiseGraph::new(packages.clone(), None);
+        let mut voice = sound(100, EXTERNAL_VOICE_COOKIE, 0, &[]);
+        voice.source.plugin_id = 0x0008_0001;
+        voice.source.stream_type = StreamType::Embedded;
+        graph.insert(7, HircObject::Sound(voice));
+        graph.insert(7, play(50, 100, 0, 0));
+        graph.insert(7, event_object(wwise_short_id(PRIMARY), &[50]));
+        graph.insert(7, event_object(wwise_short_id(FALLBACK), &[]));
+
+        let mut world = wwise_effect_world(root, events);
+        let mut s = session();
+        s.set_world_game(W1, GameId::Halo4);
+        let media_id = wwise::wem_media(&packages, None, file_id, None, WemLocation::External, false).id;
+        let bank_key = wwise_bank_key(packages, None, None, None, &[WWISE_EFFECT_SOUND.to_owned()]);
+        s.banks.insert(bank_key, BankLoad::Ready(Arc::new(graph)));
+        assert!(s.submit(world.install(TickTime::at(Tick(0)))).is_ok());
+        let mut clock = WorldClock::new(60.0);
+        let batch = step_wwise_effect(&mut world, &mut clock, true);
+        let request = batch.ops.iter().find_map(|op| match op {
+            SoundOp::PostEvent { request, external: Some(binding), .. } if binding.file_id == file_id => Some(*request),
+            _ => None,
+        }).expect("the scene posts the bound external voice");
+        assert!(s.submit(batch).is_ok());
+        let mut feedback = Vec::new();
+        render(&mut s, 8, &mut feedback);
+        assert!(feedback.iter().any(|f| matches!(f, PlaybackFeedback::WwisePosted { request: id, .. } if *id == request)));
+        let filename = format!("{file_id}.wem");
+        assert!(feedback.iter().any(|f| matches!(f, PlaybackFeedback::MediaFailed { media, reason: SilenceReason::MissingPackageEntry, detail } if *media == media_id && detail.contains(&filename))), "{feedback:?}");
+        assert_eq!(ends(&feedback, request), vec![SilenceReason::MissingPackageEntry]);
+        assert!(!world.feedback(&feedback).ops.iter().any(|op| matches!(op, SoundOp::PostEvent { .. })));
+        for _ in 0..=60 {
+            let next = step_wwise_effect(&mut world, &mut clock, false);
+            assert!(!next.ops.iter().any(|op| matches!(op, SoundOp::PostEvent { .. })), "{:?}", next.ops);
+        }
+        let reports = s.wwise_reports(W1);
+        let [report] = reports.as_slice() else { panic!("expected one post: {reports:?}") };
+        assert_eq!(report.playing, request);
+        assert!(report.voices.iter().any(|&(_, _, media)| media == media_id));
+    }
+
+    #[test]
+    fn cancel_unstarted_drops_a_wwise_delayed_post_and_preserves_a_playing_post() {
+        use blam_sim::sound::sound_media::WemLocation;
+        use crate::wwise::test_graph::{event_object, play, sound_object};
+
+        let packages = PathBuf::from("/nonexistent/blam-audio-test/cancel-unstarted/sound/pc");
+        let mut graph = WwiseGraph::new(packages.clone(), None);
+        for object in [sound_object(100, 5, 0, &[]), play(50, 100, 0, 0), play(51, 100, 0, 300), event_object(1, &[50]), event_object(2, &[51])] {
+            graph.insert(9, object);
+        }
+        graph.add_streamed(5);
+        let id = wwise::wem_media(&packages, None, 5, None, WemLocation::Streamed, false).id;
+        let recording = Arc::new(MediaRef { id, ..MediaRef::synthetic("playing post", 4800, 1, MIX_RATE, 220.0) });
+        let mut s = session();
+        s.install_wwise_graph(packages.clone(), None, Arc::new(graph));
+        let (playing, delayed, scheduled) = (rid(W1, 1), rid(W1, 2), rid(W1, 3));
+        let post = |request, tick, event_id| SoundOp::PostEvent { request, role: role(W1, 1), at: TickTime::at(Tick(tick)), event_id, event_name: String::new(), voice: VoiceParams::default(), external: None };
+        let ops = vec![
+            SoundOp::RegisterMedia(recording),
+            SoundOp::LoadBanks { packages, language: None, scenario: None, sounds: Vec::new(), zone_set: None },
+            post(playing, 0, 1),
+            post(delayed, 0, 2),
+            post(scheduled, 2, 1),
+        ];
+        assert!(s.submit(batch(W1, 1, 0, 3, ops)).is_ok());
+        let mut out = vec![0.0; BLOCK_FRAMES * MIX_CHANNELS];
+        for _ in 0..3 {
+            s.service(s.frame() * 1000 / u64::from(MIX_RATE));
+            s.render_into(&mut out);
+        }
+        assert!(s.worlds[&W1].wwise.posts[&playing.serial].started);
+        assert!(!s.worlds[&W1].wwise.posts[&delayed.serial].started);
+        let boundary = s.frame();
+        let cancels = [playing, delayed, scheduled].into_iter().map(|request| SoundOp::CancelUnstarted { request }).collect();
+        assert!(s.submit(batch(W1, 2, 3, 4, cancels)).is_ok());
+        s.service(boundary * 1000 / u64::from(MIX_RATE));
+        let mut fb = Vec::new();
+        s.drain_feedback(&mut fb);
+        assert!(ends(&fb, playing).is_empty());
+        assert!(admitted(&fb, delayed));
+        assert!(!admitted(&fb, scheduled));
+        for id in [delayed, scheduled] {
+            assert!(fb.iter().any(|f| matches!(f, PlaybackFeedback::Ended { request, reason: SilenceReason::Cancelled, frame } if *request == id && *frame == boundary)));
+        }
+        render(&mut s, 16, &mut fb);
+        assert_eq!(ends(&fb, playing), [SilenceReason::NaturalEnd]);
+        assert_eq!(ends(&fb, delayed), [SilenceReason::Cancelled]);
+        assert_eq!(ends(&fb, scheduled), [SilenceReason::Cancelled]);
+        assert_eq!(s.live_requests(W1), 0);
     }
 
     /// h2-cue-channels.md: occurrence, selected media, ready, first sample
@@ -5394,6 +6121,161 @@ mod tests {
         assert!((linear - (1.0 - 500.0 / 1001.0)).abs() < 1e-3, "{linear}");
     }
 
+    #[test]
+    fn halo2_body_refresh_replaces_the_running_fade_at_the_mix_frame() {
+        let frames = (MIX_RATE / 1000) as usize;
+        let render_pcm = |last_refresh: Option<u64>| {
+            let mut s = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
+            s.set_world_game(W1, GameId::Halo2);
+            let first = Arc::new(MediaRef::synthetic("first", 100 * frames as u64 + 1, 1, MIX_RATE, 12_000.0));
+            let next = Arc::new(MediaRef::synthetic("next", 600 * frames as u64, 1, MIX_RATE, 12_000.0));
+            let mut entry = piece(0, first.id, PieceKind::Loop);
+            let mut body = piece(1, next.id, PieceKind::Loop);
+            // Put a nonzero source sample on each integer millisecond so
+            // the first sample of each replacement is measurable.
+            entry.start_frame = 1;
+            body.start_frame = 1;
+            let a = rid(W1, 1);
+            let peer = rid(W1, 2);
+            let mut ops = vec![SoundOp::RegisterMedia(first), SoundOp::RegisterMedia(next)];
+            for (request, slot) in [(a, 1), (peer, 2)] {
+                let mut entry = entry.clone();
+                if request == a && last_refresh.is_some() {
+                    entry.fade_in_ms = 200.0;
+                }
+                let mut op = start(request, role(W1, slot), 0, vec![entry, body.clone()], true);
+                if let SoundOp::Start { voice, .. } = &mut op {
+                    // The startup uses the class curve. The H2 refresh
+                    // itself explicitly uses mode 1, even for this class.
+                    voice.fade_curve = FadeCurve::FloorLinear;
+                }
+                ops.push(op);
+                ops.push(SoundOp::SetGain { request, gain_db: -6.0, ramp_ms: 0.0, curve: None });
+            }
+            if let Some(last) = last_refresh {
+                for ms in [100, 150, last] {
+                    ops.push(SoundOp::RestartHalo2BodyFade { request: a, at: TickTime::at(Tick(ms)), fade_ms: 200.0 });
+                }
+            }
+            let mut b = batch(W1, 1, 0, 650, ops);
+            b.tick_rate = 1000.0;
+            assert!(s.submit(b).is_ok());
+            s.service(0);
+            let mut out = vec![0.0; 650 * frames * MIX_CHANNELS];
+            for block in out.chunks_mut(BLOCK_FRAMES * MIX_CHANNELS) {
+                s.render_into(block);
+            }
+            let mut fb = Vec::new();
+            s.drain_feedback(&mut fb);
+            for request in [a, peer] {
+                assert_eq!(started(&fb, request, 0), Some(0));
+                assert_eq!(started(&fb, request, 1), Some(100 * frames as u64));
+                assert_eq!(fb.iter().filter(|f| matches!(f, PlaybackFeedback::PieceStarted { request: r, .. } if *r == request)).count(), 2);
+                assert!(ends(&fb, request).is_empty());
+            }
+            out
+        };
+        let dry = render_pcm(None);
+        let floor = 10f32.powf(-64.0 / 20.0);
+        let first = floor + (1.0 - floor) * (100.0 / 201.0);
+        let rise = |from: f32, ms: f32| from + (1.0 - from) * (ms / 201.0).sqrt();
+        let second = rise(first, 50.0);
+        for last in [351, 400] {
+            let pcm = render_pcm(Some(last));
+            let level_at = |ms: usize| {
+                let i = ms * frames * MIX_CHANNELS;
+                assert!(dry[i].abs() > 0.01, "no reference signal at {ms} ms");
+                // Both requests have the same static gain and PCM. The
+                // unrefreshed peer must stay at unity through every update.
+                2.0 * pcm[i] / dry[i] - 1.0
+            };
+            for (ms, want) in [
+                (99, floor + (1.0 - floor) * (99.0 / 201.0)),
+                (100, first),
+                (125, rise(first, 25.0)),
+                (150, second),
+                (200, rise(second, 50.0)),
+                (last as usize - 1, rise(second, (last - 151).min(201) as f32)),
+                (last as usize, floor),
+                (last as usize + 100, rise(floor, 100.0)),
+                (last as usize + 201, 1.0),
+            ] {
+                let got = level_at(ms);
+                assert!((got - want).abs() < 2e-5, "refresh at {last} ms, sample at {ms} ms: {got} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn halo2_body_refresh_ignores_unstarted_non_body_and_releasing_requests() {
+        let render_pcm = |refresh| {
+            let mut s = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
+            s.set_world_game(W1, GameId::Halo2);
+            let m = media("guards", 8_000);
+            let body = rid(W1, 1);
+            let intro = rid(W1, 2);
+            let mut ops = vec![
+                SoundOp::RegisterMedia(m.clone()),
+                start(body, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true),
+                start(intro, role(W1, 2), 0, vec![piece(0, m.id, PieceKind::In)], true),
+                SoundOp::Release { request: body, at: TickTime::at(Tick(2)), fade_ms: 0.0 },
+            ];
+            if refresh {
+                for (request, tick) in [(body, 0), (intro, 1), (body, 3), (rid(W1, 3), 3)] {
+                    ops.push(SoundOp::RestartHalo2BodyFade { request, at: TickTime::at(Tick(tick)), fade_ms: 100.0 });
+                }
+            }
+            assert!(s.submit(batch(W1, 1, 0, 6, ops)).is_ok());
+            s.service(0);
+            let mut out = vec![0.0; 4 * BLOCK_FRAMES * MIX_CHANNELS];
+            for block in out.chunks_mut(BLOCK_FRAMES * MIX_CHANNELS) {
+                s.render_into(block);
+            }
+            out
+        };
+        let reference = render_pcm(false);
+        assert!(reference.iter().any(|&s| s.abs() > 0.01));
+        assert_eq!(render_pcm(true), reference);
+    }
+
+    #[test]
+    fn halo2_zero_duration_body_refresh_still_takes_one_millisecond() {
+        let render_pcm = |fade_ms| {
+            let mut s = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
+            s.set_world_game(W1, GameId::Halo2);
+            let recording = Arc::new(MediaRef::synthetic("halo2 zero fade", 4096, 1, MIX_RATE, 12_000.0));
+            let a = rid(W1, 1);
+            let p = Piece { start_frame: 1, ..piece(0, recording.id, PieceKind::Loop) };
+            let mut ops = vec![SoundOp::RegisterMedia(recording), start(a, role(W1, 1), 0, vec![p], true)];
+            if let Some(fade_ms) = fade_ms {
+                ops.push(SoundOp::RestartHalo2BodyFade { request: a, at: TickTime::at(Tick(10)), fade_ms });
+            }
+            let mut b = batch(W1, 1, 0, 20, ops);
+            b.tick_rate = 1000.0;
+            assert!(s.submit(b).is_ok());
+            s.service(0);
+            let mut pcm = vec![0.0; BLOCK_FRAMES * MIX_CHANNELS];
+            s.render_into(&mut pcm);
+            pcm
+        };
+        let dry = render_pcm(None);
+        let frames_per_ms = (MIX_RATE / 1000) as usize;
+        let floor = 10f32.powf(-64.0 / 20.0);
+        for duration in [0.0, 0.75] {
+            let pcm = render_pcm(Some(duration));
+            for (sample, expect) in [
+                (9 * frames_per_ms, 1.0),
+                (10 * frames_per_ms, floor),
+                (10 * frames_per_ms + frames_per_ms / 2, floor + (1.0 - floor) * 0.5f32.sqrt()),
+                (11 * frames_per_ms, 1.0),
+            ] {
+                let i = sample * MIX_CHANNELS;
+                assert!(dry[i].abs() > 0.01);
+                assert!((pcm[i] / dry[i] - expect).abs() < 2e-5, "{duration} ms at frame {sample}");
+            }
+        }
+    }
+
     /// Device recovery rebinds a live loop from its cursor (audit g4
     /// recovery #8, h2-reset.md, xaudio-reset.md): after the rewind the same
     /// voice plays on from the consumed position, with no second admission,
@@ -5637,6 +6519,219 @@ mod tests {
         let mut fb = Vec::new();
         render(&mut s, 8, &mut fb);
         assert!(!fb.iter().any(|f| matches!(f, PlaybackFeedback::ChunkMarker { .. })));
+    }
+
+    #[test]
+    fn reach_reports_every_chunk_at_the_pitched_cursor_without_creating_markers() {
+        use blam_sim::sound::sound_media::ReachChunk;
+
+        for (pitch, output_per_source) in [(0.0, 2u64), (1200.0, 1)] {
+            let mut s = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
+            s.set_world_game(W1, GameId::HaloReach);
+            let a = rid(W1, 1);
+            let mut recording = MediaRef::synthetic("multi", 256, 1, MIX_RATE / 2, 440.0);
+            recording.reach_chunks = Some(vec![
+                ReachChunk { end: 0.125, can_transition: false },
+                ReachChunk { end: 0.25, can_transition: false },
+                ReachChunk { end: 0.5, can_transition: true },
+                ReachChunk { end: 1.0, can_transition: true },
+            ].into());
+            recording.marker_chunk_ends = vec![0.5, 1.0].into();
+            let single = MediaRef { reach_chunks: Some(Arc::<[ReachChunk]>::from([])), ..MediaRef::synthetic("single", 256, 1, MIX_RATE, 440.0) };
+            let pitched = Piece { pitch_cents: pitch, ..piece(0, recording.id, PieceKind::Loop) };
+            let last = piece(1, single.id, PieceKind::Out);
+            let ops = vec![
+                SoundOp::RegisterMedia(Arc::new(recording)), SoundOp::RegisterMedia(Arc::new(single)),
+                start(a, role(W1, 1), 0, vec![pitched, last], true),
+            ];
+            assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
+            let mut fb = Vec::new();
+            render(&mut s, 2, &mut fb);
+            let progress: Vec<_> = fb.iter().filter_map(|f| match f {
+                PlaybackFeedback::ReachChunkProgress { request, generation, seq, chunk, count, next_can_transition, following, frame, resync } if *request == a => {
+                    assert_eq!(*generation, QueueGeneration(0));
+                    assert!(!resync);
+                    Some((*seq, *chunk, *count, *next_can_transition, *following, *frame))
+                }
+                _ => None,
+            }).collect();
+            let end = 256 * output_per_source;
+            let following = Some((QueueGeneration(0), 1, true));
+            assert_eq!(progress, vec![
+                (0, 0, 4, false, None, 0),
+                (0, 1, 4, true, None, 32 * output_per_source),
+                (0, 2, 4, true, None, 64 * output_per_source),
+                (0, 3, 4, false, following, 128 * output_per_source),
+                (0, 4, 4, false, following, end),
+                (1, 0, 1, false, None, end),
+                (1, 1, 1, false, None, end + 256),
+            ]);
+            let markers: Vec<_> = fb.iter().filter_map(|f| match f {
+                PlaybackFeedback::ChunkMarker { request, seq, chunk, .. } if *request == a => Some((*seq, *chunk)),
+                _ => None,
+            }).collect();
+            assert_eq!(markers, vec![(0, 0), (0, 1)], "marker ordinals exclude the unmarked boundaries and the second piece");
+            assert_eq!(started(&fb, a, 1), Some(end));
+            assert_eq!(ends(&fb, a), vec![SilenceReason::NaturalEnd]);
+        }
+    }
+
+    #[test]
+    fn reach_marker_advance_cuts_only_the_named_seam_and_never_restarts_the_outro() {
+        use blam_sim::sound::sound_media::ReachChunk;
+
+        for late in [false, true] {
+            let mut s = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
+            s.set_world_game(W1, GameId::HaloReach);
+            let block = BLOCK_FRAMES as u64;
+            let body_frames = 2 * block + 128;
+            let recording = |label, frames, marked: &[f32]| {
+                let mut media = MediaRef::synthetic(label, frames, 1, MIX_RATE, 440.0);
+                media.marker_chunk_ends = Arc::from(marked);
+                media.reach_chunks = Some(marked.iter().copied()
+                    .map(|end| ReachChunk { end, can_transition: true })
+                    .chain([ReachChunk { end: 1.0, can_transition: false }])
+                    .collect::<Vec<_>>().into());
+                Arc::new(media)
+            };
+            let body = recording("marked body", body_frames, &[0.75]);
+            let outro = recording("marked outro", 4 * block, &[0.125, 0.75]);
+            let tail = media("queued tail", 128);
+            let a = rid(W1, 1);
+            let ops = vec![
+                SoundOp::RegisterMedia(body.clone()),
+                SoundOp::RegisterMedia(outro.clone()),
+                SoundOp::RegisterMedia(tail.clone()),
+                start(a, role(W1, 1), 0, vec![piece(0, body.id, PieceKind::Loop)], true),
+            ];
+            assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
+            let mut fb = Vec::new();
+            render(&mut s, 1, &mut fb);
+            assert_eq!(started(&fb, a, 0), Some(0));
+
+            let generation = QueueGeneration(1);
+            let ops = vec![
+                SoundOp::Queue {
+                    request: a,
+                    generation,
+                    mode: QueueMode::AfterCurrent,
+                    pieces: vec![piece(1, outro.id, PieceKind::Out), piece(2, tail.id, PieceKind::Out)],
+                },
+                SoundOp::Release { request: a, at: TickTime::at(Tick(1)), fade_ms: 0.0 },
+            ];
+            assert!(s.submit(batch(W1, 2, 1, 2, ops)).is_ok());
+            // The body marker arrives in block two. In the late case the
+            // drain also includes the natural seam and the first outro marker.
+            render(&mut s, if late { 2 } else { 1 }, &mut fb);
+            assert!(fb.iter().any(|f| matches!(f, PlaybackFeedback::ChunkMarker { request, seq: 0, chunk: 0, .. } if *request == a)));
+            assert_eq!(started(&fb, a, 1), late.then_some(body_frames));
+            if late {
+                assert!(fb.iter().any(|f| matches!(f, PlaybackFeedback::ChunkMarker { request, seq: 1, chunk: 0, .. } if *request == a)));
+            }
+            let advance = |next_seq| SoundOp::Queue {
+                request: a,
+                generation,
+                mode: QueueMode::AdvanceIfCurrent { playing_generation: QueueGeneration(0), playing_seq: 0, next_seq },
+                pieces: Vec::new(),
+            };
+            let cut_frame = s.frame();
+            assert!(s.submit(batch(W1, 3, 2, 3, vec![advance(99), advance(1), advance(1)])).is_ok());
+            render(&mut s, 6, &mut fb);
+            let seam = if late { body_frames } else { cut_frame };
+            assert_eq!(consumed(&fb, a, 0), Some(seam - 1));
+            assert_eq!(started(&fb, a, 1), Some(seam));
+            assert_eq!(consumed(&fb, a, 1), Some(seam + 4 * block - 1));
+            assert_eq!(started(&fb, a, 2), Some(seam + 4 * block));
+            assert_eq!(consumed(&fb, a, 2), Some(seam + 4 * block + 127));
+            assert_eq!(fb.iter().filter(|f| matches!(f, PlaybackFeedback::PieceStarted { request, seq: 1, .. } if *request == a)).count(), 1);
+            let markers: Vec<_> = fb.iter().filter_map(|f| match f {
+                PlaybackFeedback::ChunkMarker { request, seq, chunk, .. } if *request == a => Some((*seq, *chunk)),
+                _ => None,
+            }).collect();
+            assert_eq!(markers, [(0, 0), (1, 0), (1, 1)]);
+            assert!(!unplayed(&fb, a));
+            assert_eq!(ends(&fb, a), [SilenceReason::NaturalEnd]);
+        }
+    }
+
+    #[test]
+    fn reach_reports_a_ready_successor_once_with_its_authored_final_chunk_flag() {
+        use blam_sim::sound::sound_media::ReachChunk;
+
+        let mut s = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
+        let make = |label, chunks| Arc::new(MediaRef {
+            reach_chunks: Some(chunks),
+            ..MediaRef::synthetic(label, 8 * BLOCK_FRAMES as u64, 1, MIX_RATE, 440.0)
+        });
+        let body = make("body", Arc::from([]));
+        let next = make("next", Arc::from([ReachChunk { end: 1.0, can_transition: false }]));
+        let a = rid(W1, 1);
+        s.media_mut().register(next.clone());
+        s.media_mut().hold_pending(next.id);
+        let ops = vec![SoundOp::RegisterMedia(body.clone()), start(a, role(W1, 1), 0, vec![piece(0, body.id, PieceKind::Loop)], true)];
+        assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
+        let mut fb = Vec::new();
+        render(&mut s, 1, &mut fb);
+        assert!(fb.iter().any(|f| matches!(f, PlaybackFeedback::ReachChunkProgress { seq: 0, chunk: 0, following: None, .. })));
+        fb.clear();
+
+        let q = SoundOp::Queue { request: a, generation: QueueGeneration(0), mode: QueueMode::Append, pieces: vec![piece(1, next.id, PieceKind::Loop)] };
+        assert!(s.submit(batch(W1, 2, 1, 2, vec![q])).is_ok());
+        render(&mut s, 2, &mut fb);
+        assert!(!fb.iter().any(|f| matches!(f, PlaybackFeedback::ReachChunkProgress { .. })), "the appended successor is still pending");
+
+        // Complete the held load before rendering the next span. The
+        // current piece stays in chunk zero throughout all of these spans.
+        s.media_mut().release_hold(next.id);
+        assert!(matches!(s.media_mut().request(next.id, 0), MediaState::Ready(_)));
+        let ready_at = s.frame();
+        render(&mut s, 2, &mut fb);
+        let updates: Vec<_> = fb.iter().filter(|f| matches!(f, PlaybackFeedback::ReachChunkProgress { .. })).cloned().collect();
+        assert_eq!(updates, vec![PlaybackFeedback::ReachChunkProgress {
+            request: a, generation: QueueGeneration(0), seq: 0, chunk: 0, count: 1, next_can_transition: false,
+            following: Some((QueueGeneration(0), 1, false)), resync: false, frame: ready_at,
+        }]);
+    }
+
+    #[test]
+    fn reach_device_rewind_resyncs_chunk_progress_without_repeating_marker_ordinals() {
+        use blam_sim::sound::sound_media::ReachChunk;
+
+        let mut s = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
+        let mut recording = MediaRef::synthetic("rewound reach", 4 * BLOCK_FRAMES as u64, 1, MIX_RATE, 440.0);
+        recording.reach_chunks = Some([0.25, 0.5, 0.75, 1.0].map(|end| ReachChunk { end, can_transition: false }).to_vec().into());
+        recording.marker_chunk_ends = vec![0.25, 0.75].into();
+        let a = rid(W1, 1);
+        let p = piece(0, recording.id, PieceKind::Loop);
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(Arc::new(recording)), start(a, role(W1, 1), 0, vec![p], true)])).is_ok());
+        let mut fb = Vec::new();
+        render(&mut s, 2, &mut fb);
+        assert!(fb.iter().any(|f| matches!(f, PlaybackFeedback::ReachChunkProgress { chunk: 2, resync: false, .. })));
+        assert!(fb.iter().any(|f| matches!(f, PlaybackFeedback::ChunkMarker { chunk: 0, .. })));
+        fb.clear();
+
+        let flush_frame = s.frame();
+        assert_eq!(s.rewind_sources(BLOCK_FRAMES as u64 * 3 / 2), 1);
+        s.drain_feedback(&mut fb);
+        assert_eq!(fb, vec![PlaybackFeedback::ReachChunkProgress {
+            request: a, generation: QueueGeneration(0), seq: 0, chunk: 0, count: 4, next_can_transition: false,
+            following: None, resync: true, frame: flush_frame,
+        }]);
+        fb.clear();
+        render(&mut s, 3, &mut fb);
+        assert_eq!(fb.iter().filter_map(|f| match f {
+            PlaybackFeedback::ReachChunkProgress { chunk, frame, resync: false, .. } => Some((*chunk, *frame)),
+            _ => None,
+        }).collect::<Vec<_>>(), vec![
+            (1, flush_frame + BLOCK_FRAMES as u64 / 2),
+            (2, flush_frame + BLOCK_FRAMES as u64 * 3 / 2),
+            (3, flush_frame + BLOCK_FRAMES as u64 * 5 / 2),
+        ]);
+        assert_eq!(fb.iter().filter_map(|f| match f {
+            PlaybackFeedback::ChunkMarker { chunk, .. } => Some(*chunk),
+            _ => None,
+        }).collect::<Vec<_>>(), vec![1]);
+        assert!(started(&fb, a, 0).is_none(), "resync is not a second piece start");
     }
 
     /// reach-reverb-device.md #5: the world's transmission filter pairs

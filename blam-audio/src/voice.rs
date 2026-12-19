@@ -179,6 +179,18 @@ impl Envelope {
         }
     }
 
+    /// `halo2_tag_test` `0x432530(1, 1, …)`: start from the current fade
+    /// level while the fade flag is set, or from −64 dB once `0x4342C0`
+    /// clears it at the endpoint. Mode 1 is the square-root ramp.
+    pub(crate) fn restart_halo2_body_fade(&mut self, frames: u64) {
+        if !self.is_ramping() {
+            *self = Self::new(FADE_FLOOR);
+        }
+        // 0x42E1B0 resolves the sentinel start to T and the stored
+        // duration to T + D + 1, including when D was zero.
+        self.set_span(1.0, frames.saturating_add(FADE_EXTRA_FRAMES), FadeCurve::H2Sqrt);
+    }
+
     pub fn value(&self) -> f32 {
         self.value_after(0)
     }
@@ -517,7 +529,7 @@ pub struct Voice {
     piece_gain_db: f32,
     piece_cents: f32,
     pitch: PitchLimits,
-    envelope: Envelope,
+    pub(crate) envelope: Envelope,
     curve: FadeCurve,
     stopping: bool,
     lowpass: Biquad,
@@ -535,6 +547,11 @@ pub struct Voice {
     /// ([`Self::set_marker_frames`]), and how many the cursor has passed.
     marker_frames: Vec<u64>,
     markers_passed: usize,
+    /// The first unretired Reach chunk, once this piece has rendered.
+    reach_chunk: Option<usize>,
+    reach_chunk_crossings: Vec<(usize, u64, bool)>,
+    reach_following: Option<(QueueGeneration, u32, bool)>,
+    reach_resync: bool,
     /// The cutoff the filter has now, and an explicit cutoff in Hz that
     /// replaces the occlusion mapping (Wwise LPF).
     cutoff: Option<f32>,
@@ -612,6 +629,10 @@ impl Voice {
             transmission_gain: [1.0; 2],
             marker_frames: Vec::new(),
             markers_passed: 0,
+            reach_chunk: None,
+            reach_chunk_crossings: Vec::new(),
+            reach_following: None,
+            reach_resync: false,
             cutoff: None,
             lowpass_hz: None,
             lowpass_control: None,
@@ -780,6 +801,38 @@ impl Voice {
             }
         }
         from..self.markers_passed
+    }
+
+    /// The chunk cursor and its exact output frames, from the same
+    /// resampling phase that reads PCM (including pitch and carried phase).
+    pub(crate) fn reach_chunk_crossings(&mut self) -> impl Iterator<Item = (u32, u32, bool, u64, bool)> + '_ {
+        let chunks = &self.clip.reach_chunks;
+        self.reach_chunk_crossings
+            .drain(..)
+            .map(|(chunk, frame, resync)| (chunk as u32, chunks.len() as u32, chunks.get(chunk + 1).is_some_and(|&(_, eligible)| eligible), frame, resync))
+    }
+
+    pub(crate) fn reach_following(&self) -> Option<(QueueGeneration, u32, bool)> {
+        self.reach_following
+    }
+
+    /// A ready successor can fill the second buffer while the final chunk
+    /// keeps playing. Report a change once, without a fake retirement.
+    pub(crate) fn set_reach_following(&mut self, following: Option<(QueueGeneration, u32, bool)>, frame: u64) {
+        if self.reach_following != following {
+            self.reach_following = following;
+            if let Some(chunk) = self.reach_chunk.filter(|&chunk| chunk + 1 == self.clip.reach_chunks.len()) {
+                self.reach_chunk_crossings.push((chunk, frame, false));
+            }
+        }
+    }
+
+    pub(crate) fn note_reach_resync(&mut self, frame: u64) {
+        if std::mem::take(&mut self.reach_resync)
+            && let Some(chunk) = self.reach_chunk
+        {
+            self.reach_chunk_crossings.push((chunk, frame, true));
+        }
     }
 
     /// Use an explicit low-pass cutoff in Hz on the whole direct path
@@ -1060,6 +1113,14 @@ impl Voice {
         let to = here - back;
         let frame = to.floor();
         self.phase = Phase { frame: frame as u64, fraction: (to - frame).clamp(0.0, 0.999_999_999_999) };
+        if let Some(previous) = self.reach_chunk {
+            let chunk = self.clip.reach_chunks.partition_point(|&(end, _)| end <= self.phase.frame);
+            if chunk != previous {
+                self.reach_chunk = Some(chunk);
+                self.reach_chunk_crossings.clear();
+                self.reach_resync = true;
+            }
+        }
         (back / step).round() as u64
     }
 
@@ -1130,6 +1191,7 @@ impl Voice {
     /// `send` is written as by [`Self::render`].
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_planes(&mut self, out: &mut [f32], send: &mut [f32], mut planes: Option<&mut [f32]>, frames: usize, controls: [&Controls; 2], audible: bool, mix_frame: u64) -> VoiceProgress {
+        self.note_reach_resync(mix_frame);
         let [c0, c1] = controls;
         let channels = self.clip.channels.max(1);
         let lanes = if channels == 1 { 1 } else { 2 };
@@ -1229,6 +1291,8 @@ impl Voice {
         let mut phase = self.phase;
         let mut pos = to_fixed(phase);
         let mut produced = 0usize;
+        let reach_chunks = &clip.reach_chunks;
+        let mut next_chunk_end = self.reach_chunk.and_then(|i| reach_chunks.get(i)).map_or(u64::MAX, |&(end, _)| end);
         for i in 0..frames {
             if self.stopping && !self.envelope.is_ramping() && self.envelope.value() == 0.0 {
                 break;
@@ -1461,12 +1525,27 @@ impl Voice {
                     }
                 }
             }
+            if self.reach_chunk.is_none() && !reach_chunks.is_empty() {
+                let chunk = reach_chunks.partition_point(|&(end, _)| end <= phase.frame);
+                self.reach_chunk = Some(chunk);
+                self.reach_chunk_crossings.push((chunk, mix_frame + i as u64, false));
+                next_chunk_end = reach_chunks.get(chunk).map_or(u64::MAX, |&(end, _)| end);
+            }
             self.envelope.advance(1);
             if fixed {
                 pos = pos.saturating_add(u64::from(fixed_step));
                 phase = from_fixed(pos);
             } else {
                 phase.advance(step);
+            }
+            if phase.frame >= next_chunk_end
+                && let Some(chunk) = self.reach_chunk.as_mut()
+            {
+                while *chunk < reach_chunks.len() && phase.frame >= reach_chunks[*chunk].0 {
+                    *chunk += 1;
+                    self.reach_chunk_crossings.push((*chunk, mix_frame + i as u64 + 1, false));
+                }
+                next_chunk_end = reach_chunks.get(*chunk).map_or(u64::MAX, |&(end, _)| end);
             }
             produced += 1;
         }
@@ -1496,12 +1575,12 @@ mod tests {
 
     fn clip(frames: u64, rate: u32) -> Arc<Clip> {
         let samples: Vec<f32> = (0..frames).map(|i| ((i % 7) as f32) / 7.0).collect();
-        Arc::new(Clip { media: MediaId(1), channels: 1, sample_rate: rate, frames, samples: samples.into(), loop_span: None, seek_anchors: None, markers: Vec::new(), vorbis_lap: None, language_bank: None, label: "test".into(), notes: Vec::new() })
+        Arc::new(Clip { media: MediaId(1), channels: 1, sample_rate: rate, frames, samples: samples.into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "test".into(), notes: Vec::new() })
     }
 
     fn ramp_clip(frames: u64, rate: u32, offset: f32) -> Arc<Clip> {
         let samples: Vec<f32> = (0..frames).map(|i| offset + i as f32 * 1.0e-3).collect();
-        Arc::new(Clip { media: MediaId(2), channels: 1, sample_rate: rate, frames, samples: samples.into(), loop_span: None, seek_anchors: None, markers: Vec::new(), vorbis_lap: None, language_bank: None, label: "ramp".into(), notes: Vec::new() })
+        Arc::new(Clip { media: MediaId(2), channels: 1, sample_rate: rate, frames, samples: samples.into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "ramp".into(), notes: Vec::new() })
     }
 
     fn piece() -> Piece {
@@ -1516,7 +1595,7 @@ mod tests {
     /// dry spatial gain and takes the wet control as a level above 1.
     #[test]
     fn an_apart_send_leaves_out_the_dry_spatial_gain() {
-        let dc = Arc::new(Clip { media: MediaId(9), channels: 1, sample_rate: MIX_RATE, frames: 4096, samples: vec![0.5f32; 4096].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
+        let dc = Arc::new(Clip { media: MediaId(9), channels: 1, sample_rate: MIX_RATE, frames: 4096, samples: vec![0.5f32; 4096].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
         let piece = Piece { seq: 0, media: MediaId(9), kind: PieceKind::Impulse, gain_db: 0.0, pitch_cents: 0.0, fade_in_ms: 0.0, overlap_ms: 0.0, start_frame: 0, choice: Default::default() };
         let mut c = controls();
         c.spatial.gain = 0.0;
@@ -1897,7 +1976,7 @@ mod tests {
     /// settles and is skipped.
     #[test]
     fn a_filter_tail_rings_after_its_share_reaches_zero() {
-        let dc = Arc::new(Clip { media: MediaId(3), channels: 1, sample_rate: MIX_RATE, frames: 96_000, samples: vec![0.5f32; 96_000].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
+        let dc = Arc::new(Clip { media: MediaId(3), channels: 1, sample_rate: MIX_RATE, frames: 96_000, samples: vec![0.5f32; 96_000].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
         let mut v = Voice::new(&piece(), QueueGeneration(0), dc);
         let mut on = controls();
         on.spatial.obstruction = 1.0;
@@ -1927,7 +2006,7 @@ mod tests {
         assert_eq!(wet_filtered_share(0.3), 0.3);
         // A constant (DC) signal passes both filters at unity once they
         // settle: a fully obstructed source is filtered, never silenced.
-        let dc = Arc::new(Clip { media: MediaId(3), channels: 1, sample_rate: MIX_RATE, frames: 48_000, samples: vec![0.5f32; 48_000].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
+        let dc = Arc::new(Clip { media: MediaId(3), channels: 1, sample_rate: MIX_RATE, frames: 48_000, samples: vec![0.5f32; 48_000].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
         let mut v = Voice::new(&piece(), QueueGeneration(0), dc);
         let mut c = controls();
         c.spatial.obstruction = 1.0;
@@ -1971,7 +2050,7 @@ mod tests {
     #[test]
     fn transmission_filter_gains_scale_the_filtered_paths() {
         use blam_sim::sound::sound_environment_definitions::{FilterPair, FilterPairs};
-        let dc = Arc::new(Clip { media: MediaId(3), channels: 1, sample_rate: MIX_RATE, frames: 48_000, samples: vec![0.5f32; 48_000].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
+        let dc = Arc::new(Clip { media: MediaId(3), channels: 1, sample_rate: MIX_RATE, frames: 48_000, samples: vec![0.5f32; 48_000].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
         let mut c = controls();
         c.spatial.obstruction = 1.0;
         c.spatial.occlusion = 1.0;
@@ -2073,7 +2152,7 @@ mod tests {
 
     fn samples_clip(samples: Vec<f32>, rate: u32, channels: u16) -> Arc<Clip> {
         let frames = (samples.len() / usize::from(channels)) as u64;
-        Arc::new(Clip { media: MediaId(4), channels, sample_rate: rate, frames, samples: samples.into(), loop_span: None, seek_anchors: None, markers: Vec::new(), vorbis_lap: None, language_bank: None, label: "samples".into(), notes: Vec::new() })
+        Arc::new(Clip { media: MediaId(4), channels, sample_rate: rate, frames, samples: samples.into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "samples".into(), notes: Vec::new() })
     }
 
     fn wwise_voice(clip: Arc<Clip>) -> Voice {

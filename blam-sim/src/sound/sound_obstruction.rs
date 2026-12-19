@@ -116,6 +116,7 @@ use std::sync::{Arc, Mutex};
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::objects::object_placement::{ObjectKinds, ObjectType};
 use crate::physics::bsp3d::{self, KdSupernode, SuperNodeChild, plane3d_distance};
@@ -127,11 +128,16 @@ use crate::scenario::scenario_lights::{elements_of, has_flag};
 use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::Level;
 use crate::sound::sound_environment_definitions::SoundPortal;
+use crate::sound::sound_world::RowEdit;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_seams::SeamMap;
 use crate::structures::structures::StructureClusterInfo;
 use crate::tag_files::BackendTags;
 use crate::visibility::visibility_collection::{ClusterPvs, Portal};
+
+#[path = "sound_doors_halo2.rs"]
+mod h2_doors;
+use h2_doors::{H2DoorLocations, H2DoorMachine};
 
 /// How many exact (listener, source) queries the memo keeps before it
 /// starts over (a memory bound; no result depends on it).
@@ -207,8 +213,9 @@ pub struct ObstructionQuery {
     /// read it.
     pub ignore_position: bool,
     /// The source's cluster when [`Self::ignore_position`] is set (the
-    /// sound's game location); `None` there is an invalid cluster. Unused
-    /// otherwise (the point is located).
+    /// sound's game location); `None` there is an invalid cluster. Classic
+    /// H2 large sources also use the tracker's cluster, including the
+    /// listener-side cluster of a door.
     pub source_cluster: Option<ClusterReference>,
 }
 
@@ -1823,6 +1830,38 @@ impl Snapshot {
     }
 }
 
+/// A sound world's copy of the Halo 2 BSP activation projection. Edits may
+/// remove or remap a live machine's access to that projection.
+#[derive(Debug, Clone, Default)]
+pub(super) struct H2DoorState {
+    locations: HashMap<BspIndex, H2DoorLocations>,
+}
+
+impl H2DoorState {
+    pub(super) fn remove_level_objects(&mut self, removed: &[u32]) {
+        for locations in self.locations.values_mut() {
+            locations.remove_level_objects(removed);
+        }
+    }
+
+    pub(super) fn remap_level_objects(&mut self, old: &ObstructionWorld, new: &ObstructionWorld, edits: &[RowEdit]) {
+        let remap = h2_doors::surviving_machines(&old.h2_door_machines, &new.h2_door_machines, edits);
+        for locations in self.locations.values_mut() {
+            locations.remap_level_objects(&remap);
+        }
+    }
+
+    /// Classic H2 `0x44C530`: the listener's front PAS side selects the
+    /// portal's back cluster, and vice versa. Unknown or unmapped falls
+    /// through to the object's root location.
+    pub(super) fn source_cluster(&self, world: &ObstructionWorld, object: u32, listener: ClusterReference) -> Option<ClusterReference> {
+        let (portal, side) = self.locations.get(&listener.bsp)?.source_side(object, usize::from(listener.cluster))?;
+        let portal = world.bsp(listener.bsp)?.portals.get(usize::from(portal))?;
+        let cluster = [portal.back, portal.front][side];
+        (cluster != NO_CLUSTER).then_some(ClusterReference { bsp: listener.bsp, cluster })
+    }
+}
+
 /// A level's obstruction geometry, built once per prepared level
 /// ([`crate::sound::sound_scene::SoundPlan::obstruction`]); queried per voice
 /// placement.
@@ -1842,6 +1881,9 @@ pub struct ObstructionWorld {
     /// Door machines and the game portals each writes
     /// ([`Self::set_machine_position`]).
     pub devices: Vec<DoorDevice>,
+    h2_doors: H2DoorState,
+    h2_door_machines: HashMap<u32, H2DoorMachine>,
+    pub(super) h2_active_structures: Vec<(BspIndex, Option<TagReference>)>,
     /// Per BSP, its `game portal to portal map` length: Reach's game portals
     /// at or past it are occluding portals with no door slot, which read
     /// fully occluded (`reach_tag_test` `0x1401EFBB0` → `0x1401F1C90`
@@ -1865,6 +1907,9 @@ impl ObstructionWorld {
             doors: Vec::new(),
             room_distances: None,
             devices: Vec::new(),
+            h2_doors: H2DoorState::default(),
+            h2_door_machines: HashMap::new(),
+            h2_active_structures: Vec::new(),
             game_portal_counts: HashMap::new(),
             objects: None,
             notes: Vec::new(),
@@ -2024,7 +2069,7 @@ impl ObstructionWorld {
     ///   and the machines' rest positions ([`Self::set_machine_position`]).
     ///   The ray's objects need a tag source this reader does not have: the
     ///   host gives them ([`Self::set_objects`]).
-    /// - Halo 2: each BSP's cluster distances
+    /// - Halo 2: each BSP's door impulse locations and cluster distances
     ///   ([`ObstructionBsp::h2_cluster_distances`]) for the huge-transmission
     ///   path ([`Self::h2_cluster_path_obstruction`]).
     /// - Halo 3 on: each cluster's `acoustics sound cluster index` (Ares
@@ -2052,7 +2097,7 @@ impl ObstructionWorld {
             return world;
         }
         if game == GameId::Halo2 {
-            world.read_h2_cluster_distances(level, tags);
+            world.read_h2_audibility(level, tags);
             return world;
         }
         // Halo 3 / ODST: the structure BSPs' own audibility cluster
@@ -2163,14 +2208,19 @@ impl ObstructionWorld {
     /// ([`H2ClusterDistances::read`]: `audibility[0]`, else the legacy
     /// `sound PAS data`). A BSP with neither, or with fewer stored pairs
     /// than its clusters need, gets a note.
-    fn read_h2_cluster_distances(&mut self, level: &Level, tags: &BackendTags) {
+    fn read_h2_audibility(&mut self, level: &Level, tags: &BackendTags) {
+        self.h2_active_structures = level.active.iter().map(|index| {
+            let reference = level.scenario.bsps.get(usize::from(index)).and_then(|bsp| bsp.structure.clone());
+            (index, reference)
+        }).collect();
         for b in &mut self.bsps {
             let Some(reference) = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref()) else { continue };
             let Ok(tag) = tags.read_reference(reference) else {
                 self.notes.push(format!("InputUnavailable: BSP {} ({}): structure did not read; no cluster distances for the huge-transmission path", b.index, reference.path));
                 continue;
             };
-            match H2ClusterDistances::read(&tag.root()) {
+            let root = tag.root();
+            match H2ClusterDistances::read(&root) {
                 Ok(distances) => {
                     let n = distances.cluster_count();
                     let want = n * n.saturating_sub(1) / 2;
@@ -2182,7 +2232,54 @@ impl ObstructionWorld {
                 }
                 Err(why) => self.notes.push(format!("InputUnavailable: BSP {} ({}): {why}; no cluster distances for the huge-transmission path", b.index, reference.path)),
             }
+            let Some(graph) = level.portals.bsp(b.index) else { continue };
+            let door_portals: Vec<_> = graph.portals.iter().enumerate().filter(|(_, p)| p.flags.door).map(|(i, _)| i as u16).collect();
+            if door_portals.is_empty() {
+                continue;
+            }
+            let Some(row) = elements_of(&root, "audibility").into_iter().next() else { continue };
+            let pas: Vec<_> = elements_of(&row, "encoded door pas").iter().map(|r| r.read_int_any("encoded data").unwrap_or(0) as u32).collect();
+            let cluster_count = graph.clusters.len();
+            if row.read_int_any("door portal count") != Some(door_portals.len() as i128) || pas.len() != 2 * door_portals.len() * cluster_count.div_ceil(32) {
+                self.notes.push(format!("InputUnavailable: BSP {} ({}): stale encoded door PAS; machine impulses keep their root cluster", b.index, reference.path));
+                continue;
+            }
+            self.h2_doors.locations.insert(b.index, H2DoorLocations::new(cluster_count, pas, door_portals));
         }
+        self.rebuild_h2_door_locations(level, tags, &[]);
+    }
+
+    /// Prepare fresh classic Halo 2 BSP activation inputs. The projection
+    /// is built when used; a live edit of an active BSP retains its old
+    /// projection. `excluded` contains unavailable `Level::objects` indices.
+    pub fn rebuild_h2_door_locations(&mut self, level: &Level, tags: &BackendTags, excluded: &[u32]) {
+        self.h2_door_machines = h2_doors::level_machines(level, tags);
+        self.h2_door_machines.retain(|object, _| !excluded.contains(object));
+        if self.h2_doors.locations.is_empty() {
+            return;
+        }
+        let mut candidates = h2_doors::level_portal_candidates(level, tags, self, excluded);
+        for (&bsp, locations) in &mut self.h2_doors.locations {
+            locations.set_candidates(candidates.remove(&bsp).unwrap_or_default());
+        }
+    }
+
+    /// Exclude objects already retired by the editor from this prepared
+    /// plan's roster and pending activation inputs, without rereading tags.
+    /// For an active BSP, use the world's live removal/reconcile instead.
+    pub fn exclude_h2_door_activation_objects(&mut self, excluded: &[u32]) {
+        self.h2_door_machines.retain(|object, _| !excluded.contains(object));
+        for locations in self.h2_doors.locations.values_mut() {
+            locations.exclude_activation_candidates(excluded);
+        }
+    }
+
+    pub(super) fn h2_door_state(&self) -> H2DoorState {
+        self.h2_doors.clone()
+    }
+
+    pub(super) fn h2_door_source_cluster(&self, object: u32, listener: ClusterReference) -> Option<ClusterReference> {
+        self.h2_doors.source_cluster(self, object, listener)
     }
 
     /// Halo 3 on: the active zone set's door machines and, when its saved
@@ -2467,7 +2564,7 @@ impl ObstructionWorld {
                     ignore: query.ignore_object,
                     huge_transmission: query.huge_transmission,
                     ignore_position: query.ignore_position,
-                    source_cluster: query.ignore_position.then_some(query.source_cluster).flatten(),
+                    source_cluster: (query.ignore_position || (game == GameId::Halo2 && query.huge_transmission)).then_some(query.source_cluster).flatten(),
                     objects_generation: live.objects_generation,
                     membership_generation: live.membership_generation,
                 };
@@ -2522,7 +2619,7 @@ impl ObstructionWorld {
                 return out;
             }
             if query.huge_transmission
-                && let Some(path) = self.h2_cluster_path_obstruction(listener, source)
+                && let Some(path) = self.h2_cluster_path_obstruction_at(listener, source, query.source_cluster)
             {
                 out.detail.obstruction = path;
                 return out;
@@ -2867,20 +2964,21 @@ impl ObstructionWorld {
     /// definition flags are the caller's inputs); where it gives `None` the
     /// ray stands.
     pub fn h2_cluster_path_obstruction(&self, listener: [f32; 3], source: [f32; 3]) -> Option<f32> {
+        self.h2_cluster_path_obstruction_at(listener, source, None)
+    }
+
+    fn h2_cluster_path_obstruction_at(&self, listener: [f32; 3], source: [f32; 3], tracked: Option<ClusterReference>) -> Option<f32> {
         if !finite(listener) || !finite(source) {
             return None;
         }
         let l = self.locate(listener)?;
-        let s = self.locate(source)?;
-        if l.bsp != s.bsp {
-            return None;
-        }
-        if l.cluster == s.cluster {
+        let s = tracked.or_else(|| self.locate(source))?;
+        if l == s {
             return Some(0.0);
         }
-        let path = self.bsp(l.bsp)?.h2_cluster_distance(l.cluster, s.cluster)?;
-        let d = len(sub(source, listener));
-        Some(1.0 - d / (d + path).max(0.001))
+        let path = self.h2_cluster_distance_between(l, s)?;
+        let distance = len(sub(source, listener));
+        Some(1.0 - distance / (distance + path).max(0.001))
     }
 
     fn test_vector(&self, p: [f32; 3], v: [f32; 3]) -> Option<f32> {
@@ -3295,6 +3393,33 @@ pub(crate) mod tests {
             instances: InstancedGeometry::default(),
             instance_index: InstanceIndex::default(),
         }])
+    }
+
+    pub(crate) fn h2_door_test_world() -> ObstructionWorld {
+        h2_door_test_world_with_machines(&[(0, 10, 0), (2, 20, 2)])
+    }
+
+    pub(crate) fn h2_door_test_world_with_machines(machines: &[(u32, u32, u32)]) -> ObstructionWorld {
+        use crate::scenario::scenario::ObjectIdSource;
+        use crate::sound::sound_scene::OwnerLocator;
+
+        let mut w = world(-0.1, 0.1, 100.0);
+        w.bsps[0].h2_cluster_distances = Some(H2ClusterDistances::LegacyPas { cluster_count: 2, bytes: vec![0x7F] });
+        w.h2_active_structures = vec![(0, Some(TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: "bsp".to_owned() }))];
+        let mut locations = H2DoorLocations::new(2, vec![0b10, 0b01], vec![0]);
+        locations.set_candidates(vec![(0, machines.iter().enumerate().map(|(i, &(object, _, _))| {
+            h2_doors::DoorCandidate { datum: i as u32, object, distance: i as f32 * 0.25, side: 0 }
+        }).collect())]);
+        w.h2_doors.locations.insert(0, locations);
+        w.h2_door_machines = machines.iter().map(|&(object, unique_id, block_index)| (object, H2DoorMachine {
+            locator: OwnerLocator::Placement { source: "scenario".to_owned(), kind: ObjectType::Machine.into(), block_index },
+            unique_id,
+            source: Some(ObjectIdSource::Editor),
+            origin_bsp: None,
+            definition: TagReference { group: Some(u32::from_be_bytes(*b"mach")), path: "door".to_owned() },
+            variant: None,
+        })).collect();
+        w
     }
 
     /// [`world`] as Halo CE sees it: one PAS byte between the two clusters
@@ -4407,6 +4532,159 @@ pub(crate) mod tests {
                 assert_eq!(Some(d), distances.distance(b, a));
             }
         }
+    }
+
+    #[test]
+    fn h2_high_charity_rebuilds_the_machine_mapping_from_loose_tags() {
+        use crate::objects::object_placement::CreationOptions;
+        use crate::scenario::scenario_zone_state::level_load;
+        use crate::tag_files::test_kits::{definitions_root, kit_source};
+
+        let Some(source) = kit_source(GameId::Halo2) else { return };
+        let tags = BackendTags::new(Arc::new(source), GameId::Halo2, &definitions_root());
+        let path = "scenarios\\solo\\07a_highcharity\\07a_highcharity";
+        let mut level = level_load(&tags, path, Some(BspSelection::SingleBsp(2)), &CreationOptions::default()).expect("High Charity BSP 2");
+        let bsp = tags.read_tag_shared("scenario_structure_bsp", "scenarios\\solo\\07a_highcharity\\high_2").expect("high_2 structure");
+        let row = elements_of(&bsp.root(), "audibility")[0];
+        let mapping = elements_of(&row, "machine door mapping");
+        assert_eq!(mapping.len(), 31);
+        assert!(mapping.iter().all(|entry| entry.read_int_any("machine door index") == Some(-1)));
+
+        // The preview's object IDs can be assigned in a different order.
+        level.objects.reverse();
+        let object = |id| {
+            level.objects.iter().position(|o| {
+                let p = &level.scenario.placements[o.placement as usize];
+                p.kind == ObjectType::Machine && p.unique_id == id
+            }).expect("created machine") as u32
+        };
+        let cluster = |cluster| ClusterReference { bsp: 2, cluster };
+        let world = ObstructionWorld::read(&level, &tags);
+        let game_portals = world.h2_doors.locations[&2].game_portals();
+        let index = |portal| game_portals.iter().position(|&p| p == portal).expect("owned portal");
+        assert!(index(1) < index(3), "resource row 28's datum predates row 31's even with reversed preview IDs");
+        // Resource machine 28 (unique ID 21067) owns cluster portal 1,
+        // the first door PAS row, with back/front 42/84.
+        assert_eq!(world.h2_door_source_cluster(object(21067), cluster(42)), Some(cluster(42)));
+        assert_eq!(world.h2_door_source_cluster(object(21067), cluster(84)), Some(cluster(84)));
+        // Resource machine 31 owns portal 3. Its front cluster (36)
+        // is absent from both baked rows, so this listener gets no override.
+        assert_eq!(world.h2_door_source_cluster(object(21300), cluster(93)), Some(cluster(93)));
+        assert_eq!(world.h2_door_source_cluster(object(21300), cluster(36)), None);
+        assert_eq!(world.h2_door_source_cluster(object(669515907), cluster(42)), None, "a platform never answers for a door portal");
+    }
+
+    #[test]
+    fn h2_competing_doors_choose_a_survivor_only_at_activation() {
+        use blam_tags::{TagFieldData, TagFile};
+        use blam_tags_definitions::runtime::TagReference;
+        use crate::objects::object_placement::CreatedObject;
+        use crate::scenario::scenario::{BspPolicy, Placement, PlacementSource, scenario_load};
+        use crate::scenario::scenario_constants::BspMask;
+        use crate::tag_files::test_kits::definitions_root;
+        use crate::visibility::visibility_collection::{BspPortals, ClusterPortals, PortalFlags, PortalGraph};
+        use crate::visibility::visibility_portal_activation::DoorPortals;
+
+        let definitions = definitions_root().join("halo2_mcc");
+        let scenario_tag = TagFile::new(definitions.join("scenario.json")).expect("scenario definitions");
+        let mut door = TagFile::new(definitions.join("device_machine.json")).expect("machine definitions");
+        door.root_mut().field_path_mut("device/object/bounding radius").unwrap().set(TagFieldData::Real(2.0)).unwrap();
+        let mut platform = door.clone();
+        platform.root_mut().field_mut("type").unwrap().set_option("platform").unwrap();
+        assert_eq!(platform.root().read_enum_name("type").as_deref(), Some("platform"));
+        let tags = BackendTags::documents_only(GameId::Halo2)
+            .with_document("scenario", "doors", scenario_tag)
+            .with_document("device_machine", "far", door.clone())
+            .with_document("device_machine", "near", door);
+        let mut scenario = scenario_load(&tags, "doors").expect("in-memory scenario");
+        let active = BspMask::single(0);
+        let placement = |path: &str, z, block_index| Placement {
+            kind: ObjectType::Machine,
+            definition: Some(TagReference { group: Some(u32::from_be_bytes(*b"mach")), path: path.to_owned() }),
+            name: None,
+            position: pt(0.0, 0.0, z),
+            rotation: Default::default(),
+            scale: 1.0,
+            flags: Default::default(),
+            stored_can_attach: BspMask::EMPTY,
+            manual_bsps: BspMask::EMPTY,
+            origin_bsp: Some(0),
+            unique_id: block_index,
+            source: PlacementSource::Scenario,
+            editor_folder: None,
+            parent: None,
+            variant: None,
+            change_colors: None,
+            device: None,
+            multiplayer: None,
+            id_source: None,
+            bsp_policy: BspPolicy::Default,
+            block_index,
+            bounds: None,
+        };
+        scenario.placements = vec![placement("far", 0.8, 1), placement("near", 0.3, 0)];
+        let portal = Portal {
+            back: 1,
+            front: 0,
+            plane: RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d: 0.0 },
+            vertices: vec![pt(-1.0, -1.0, 0.0), pt(1.0, -1.0, 0.0), pt(1.0, 1.0, 0.0), pt(-1.0, 1.0, 0.0)],
+            flags: PortalFlags { door: true, ..Default::default() },
+            centroid: RealPoint3d::default(),
+            radius: 1.5,
+        };
+        let bsp = BspPortals { portals: vec![portal], clusters: vec![ClusterPortals { portals: vec![0], ..Default::default() }; 2], ..Default::default() };
+        let mut level = Level {
+            scenario,
+            active,
+            bsps: Vec::new(),
+            collision: Default::default(),
+            portals: PortalGraph { bsps: vec![bsp], doors: vec![DoorPortals { bsp: 0, portals: vec![0], device_id: None }], ..Default::default() },
+            objects: vec![CreatedObject { placement: 0, bsps: active, device_position: None }, CreatedObject { placement: 1, bsps: active, device_position: None }],
+            selection: BspSelection::SingleBsp(0),
+            warnings: Vec::new(),
+            stats: Default::default(),
+        };
+        let mut world = h2_door_test_world();
+        // Listener 0 uses the front PAS row, which selects the back
+        // cluster (1), distinct from the two machines' root cluster (0).
+        let survivor = [0.0, 0.0, 0.8];
+        assert_eq!(world.h2_object_location(survivor, 2.0, survivor, true), Some(cref(0)));
+        world.h2_doors.locations.insert(0, H2DoorLocations::new(2, vec![0b01, 0b10], vec![0]));
+        let assert_owner = |world: &ObstructionWorld, expected| {
+            for object in 0..2 {
+                assert_eq!(world.h2_door_source_cluster(object, cref(0)), (expected == Some(object)).then_some(cref(1)), "preview object {object}");
+            }
+        };
+        world.rebuild_h2_door_locations(&level, &tags, &[]);
+        assert_owner(&world, Some(1));
+
+        // Retiring a live machine revokes its range but leaves the
+        // projection and the other machine's range unchanged.
+        let mut live = world.h2_door_state();
+        live.remove_level_objects(&[1]);
+        assert_eq!(live.source_cluster(&world, 1, cref(0)), None);
+        assert_eq!(live.source_cluster(&world, 0, cref(0)), None);
+        assert_owner(&world, Some(1));
+        live.remove_level_objects(&[0]);
+        assert_eq!(live.source_cluster(&world, 0, cref(0)), None);
+
+        world.exclude_h2_door_activation_objects(&[1]);
+        assert_owner(&world, Some(0)); // Activation excludes objects already removed.
+        world.rebuild_h2_door_locations(&level, &tags, &[0, 1]);
+        assert_owner(&world, None);
+        world.rebuild_h2_door_locations(&level, &tags, &[]);
+        assert_owner(&world, Some(1)); // A fresh activation uses the same baked PAS.
+        let near = level.objects.pop().unwrap();
+        world.rebuild_h2_door_locations(&level, &tags, &[]);
+        assert_owner(&world, Some(0)); // A placement row alone cannot win.
+        level.objects.push(near);
+        level.objects[1].bsps = BspMask::EMPTY;
+        world.rebuild_h2_door_locations(&level, &tags, &[]);
+        assert_owner(&world, Some(0)); // A live object outside the BSP partition cannot win.
+        level.objects[1].bsps = active;
+        let edited_tags = tags.with_document("device_machine", "near", platform);
+        world.rebuild_h2_door_locations(&level, &edited_tags, &[]);
+        assert_owner(&world, Some(0)); // A replaced definition can no longer own the portal.
     }
 
     #[test]

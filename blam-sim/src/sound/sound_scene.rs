@@ -230,6 +230,14 @@ pub struct PlannedOwner {
     pub held: Option<HeldHand>,
 }
 
+impl PlannedOwner {
+    /// Halo 2's object impulse tracker consults the unit animation state
+    /// for bipeds and vehicles (`halo2_tag_test` `0x44C530`).
+    pub fn supports_user_animation_location(&self, game: GameId) -> bool {
+        game == GameId::Halo2 && (self.kind == Some(ObjectType::Biped.into()) || self.kind == Some(ObjectType::Vehicle.into()))
+    }
+}
+
 /// Which hand of its unit a held weapon is in (the preview's weapon
 /// pickers: the primary in the right hand, Halo 2 on the secondary in the
 /// left; `objects::HeldWeapons`).
@@ -438,6 +446,11 @@ pub struct SoundPlan {
     pub owners: Vec<PlannedOwner>,
     /// By lowercased path.
     pub sounds: HashMap<String, Arc<SoundDefinition>>,
+    /// Wwise `snd!` paths with the cooldown flag, in instance order. A host
+    /// with a native index supplies the flagged subsequence of that index
+    /// here, including sounds outside `sounds`: those still reserve slots.
+    /// A loose scene knows only its own registrations.
+    pub wwise_cooldown_order: Vec<String>,
     pub loops: HashMap<String, Arc<LoopingSoundDefinition>>,
     pub animation_sounds: HashMap<String, Arc<AnimationSounds>>,
     pub effect_sounds: HashMap<String, Arc<Vec<EffectSound>>>,
@@ -537,6 +550,7 @@ impl SoundPlan {
             settings: SoundSettings::default(),
             owners: Vec::new(),
             sounds: HashMap::new(),
+            wwise_cooldown_order: Vec::new(),
             loops: HashMap::new(),
             animation_sounds: HashMap::new(),
             effect_sounds: HashMap::new(),
@@ -607,7 +621,16 @@ impl SoundPlan {
                 self.media.push(Arc::clone(m));
             }
         }
-        self.sounds.insert(sound.path.to_ascii_lowercase(), sound);
+        let key = sound.path.to_ascii_lowercase();
+        if matches!(self.game, GameId::Halo4 | GameId::Halo2Amp) {
+            let was_flagged = self.sounds.get(&key).is_some_and(|s| s.events.cooldown);
+            if !was_flagged && sound.events.cooldown {
+                self.wwise_cooldown_order.push(key.clone());
+            } else if was_flagged && !sound.events.cooldown {
+                self.wwise_cooldown_order.retain(|path| !path.eq_ignore_ascii_case(&key));
+            }
+        }
+        self.sounds.insert(key, sound);
     }
 
     pub fn insert_looping(&mut self, looping: Arc<LoopingSoundDefinition>) {
@@ -2213,7 +2236,7 @@ fn read_owner_definition(tags: &BackendTags, tag: &TagFile, game: GameId, diagno
         _ => rest.functions.map(|f| DefinitionFunctions::Named(Arc::new(f))),
     };
     out.halo2_sphere = match game {
-        GameId::Halo2 => Some(halo2_definition_sphere(object, rest.model.as_deref())),
+        GameId::Halo2 => Some(halo2_definition_sphere(object, rest.model.as_deref(), true)),
         GameId::HaloCe => Some(halo1_definition_sphere(object)),
         _ => None,
     };
@@ -2238,7 +2261,7 @@ fn halo1_definition_sphere(object: blam_tags::TagStruct<'_>) -> Halo2RootSphere 
 /// Halo 2: an object definition's sphere as [`Halo2RootSphere`] describes
 /// it, with no transform yet (`transform` the identity, no node zero). The
 /// flag `attach to clusters by dynamic sphere` is read by option name.
-fn halo2_definition_sphere(object: blam_tags::TagStruct<'_>, model: Option<&TagFile>) -> Halo2RootSphere {
+pub(super) fn halo2_definition_sphere(object: blam_tags::TagStruct<'_>, model: Option<&TagFile>, partition: bool) -> Halo2RootSphere {
     let mut offset = object.read_point3d("bounding offset").to_array();
     let mut radius = object.read_real("bounding radius").unwrap_or(0.0);
     // The postprocess (`0x8DDFF3`): `0 < radius` keeps the stored sphere,
@@ -2253,7 +2276,7 @@ fn halo2_definition_sphere(object: blam_tags::TagStruct<'_>, model: Option<&TagF
         }
     }
     let dynamic_radius = object.read_real("dynamic light sphere radius").unwrap_or(0.0);
-    let (shift, radius) = if crate::tag_files::tag_fields::has_flag(object, "flags", "attach to clusters by dynamic sphere") && dynamic_radius > 0.0 {
+    let (shift, radius) = if partition && crate::tag_files::tag_fields::has_flag(object, "flags", "attach to clusters by dynamic sphere") && dynamic_radius > 0.0 {
         (object.read_point3d("dynamic light sphere offset").to_array(), dynamic_radius)
     } else {
         ([0.0; 3], radius)

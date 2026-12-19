@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::fsb5::Fsb5;
+use super::fsb5::{Fsb5, InfoStatus};
 
 pub struct SoundBanks {
     banks: Vec<Arc<Fsb5>>,
@@ -183,6 +183,79 @@ impl SoundBanks {
         None
     }
 
+    /// Resolve an exact ID in the class-selected bank, or look up an
+    /// unambiguous legacy name for an explicit name-only request. `None` for
+    /// `role` searches all opened banks. An ID miss never retries by name.
+    /// If no ID matches, a rejected manifest is reported before a missing
+    /// ID; a missing manifest is reported when none of the selected banks
+    /// has one.
+    pub fn resolve_for_audition(
+        &self,
+        id: Option<u32>,
+        key: &str,
+        role: Option<BankRole>,
+    ) -> Result<(usize, usize), String> {
+        if let Some(id) = id
+            && let Some(found) = self.resolve_by_id_in(id, role)
+        {
+            return Ok(found);
+        }
+
+        let scope = match role {
+            Some(BankRole::Localized) => "localized bank",
+            Some(BankRole::Shared) => "shared bank",
+            None => "bank set",
+        };
+        let request = match id {
+            Some(id) => format!("'{key}' (ID 0x{id:08x})"),
+            None => format!("'{key}'"),
+        };
+        let selected = self.banks.iter().enumerate()
+            .filter(|(index, _)| role.is_none_or(|role| self.role(*index) == Some(role)));
+        if selected.clone().next().is_none() {
+            return Err(format!("FMOD {scope} unavailable for {request}"));
+        }
+        if let Some(detail) = id.and_then(|id| selected.clone().find_map(|(_, bank)| bank.rejected_id(id))) {
+            return Err(format!("FMOD {scope} manifest rejected {request}: {detail}"));
+        }
+        if let Some(detail) = selected.clone().find_map(|(_, bank)| match &bank.info_status {
+            InfoStatus::Invalid(detail) => Some(detail),
+            _ => None,
+        }) {
+            return Err(format!("FMOD {scope} has an invalid manifest for {request}: {detail}"));
+        }
+        if id.is_some() {
+            return Err(if selected.clone().any(|(_, bank)| bank.info_status == InfoStatus::Valid) {
+                format!("FMOD {scope} manifest has no subsound for {request}")
+            } else {
+                format!("FMOD {scope} manifest is missing for {request}")
+            });
+        }
+        if key.trim().is_empty() {
+            return Err("FMOD subsound name is empty".to_owned());
+        }
+
+        let needle = key.to_ascii_lowercase();
+        let names = selected.flat_map(|(bank_index, bank)| {
+            bank.subsounds.iter().enumerate().map(move |(sub, sound)| ((bank_index, sub), &sound.name))
+        });
+        // The legacy index keeps only the last row of each exact name. Look
+        // at the original rows to detect duplicates, even across banks.
+        let mut exact = names.clone().filter(|(_, name)| name.eq_ignore_ascii_case(&needle));
+        let first = exact.next();
+        let (found, ambiguous) = if first.is_some() {
+            (first, exact.next().is_some())
+        } else {
+            let mut partial = names.filter(|(_, name)| name.to_ascii_lowercase().contains(&needle));
+            (partial.next(), partial.next().is_some())
+        };
+        if ambiguous {
+            return Err(format!("FMOD {scope} has ambiguous subsound name {request}"));
+        }
+        found.map(|(index, _)| index)
+            .ok_or_else(|| format!("FMOD {scope} has no subsound named {request}"))
+    }
+
     /// Find a subsound for `sound_rel` (tag path) in the first bank that
     /// contains it. Returns `(bank_index, subsound_index)`.
     pub fn resolve(&self, sound_rel: &str) -> Option<(usize, usize)> {
@@ -227,6 +300,145 @@ impl SoundBanks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::fsb5::tests::{audition_bank, audition_bank_with_info};
+
+    fn audition_banks(banks: impl IntoIterator<Item = (BankRole, Fsb5)>) -> SoundBanks {
+        let (roles, banks): (Vec<_>, Vec<_>) = banks.into_iter()
+            .map(|(role, bank)| (role, Arc::new(bank)))
+            .unzip();
+        SoundBanks { paths: vec![PathBuf::new(); banks.len()], banks, roles }
+    }
+
+    #[test]
+    fn audition_rejects_swapped_manifest_rows_but_keeps_matching_rows() {
+        let role = Some(BankRole::Shared);
+        let banks = audition_banks([(BankRole::Shared, audition_bank_with_info(
+            &["first", "second", "CONTROL.AIF", "full_width"],
+            &[
+                (2, 40, 2, 2, r"data\sound\second.aif"),
+                (1, 40, 2, 2, r"data\sound\first.aif"),
+                (3, 40, 2, 2, "data/sound/control.aif"),
+                (4, 40, 2, 2, r"data\sound\full_width.aif"),
+            ],
+        ))]);
+        assert_eq!(banks.resolve_by_id_in(2, role), None);
+        assert_eq!(banks.resolve_by_id_in(1, role), None);
+        assert_eq!(
+            banks.resolve_for_audition(Some(1), "first", role),
+            Err("FMOD shared bank manifest rejected 'first' (ID 0x00000001): sfx.fsb.info: row 1: manifest leaf 'first.aif' does not match FSB name 'second'".to_owned()),
+        );
+        assert_eq!(banks.resolve_for_audition(Some(3), "control", role), Ok((0, 2)));
+        assert_eq!(banks.resolve_by_id_in(4, role), Some((0, 3)));
+    }
+
+    #[test]
+    fn audition_rejects_bad_manifest_pcm_metadata_and_conflicting_ids() {
+        let role = Some(BankRole::Shared);
+        let banks = audition_banks([(BankRole::Shared, audition_bank_with_info(
+            &["bad_size", "bad_channels", "duplicate_a", "duplicate_b", "no_metadata"],
+            &[
+                (1, 41, 2, 2, r"data\sound\bad_size.aif"),
+                (2, 20, 1, 2, r"data\sound\bad_channels.aif"),
+                (3, 40, 2, 2, r"data\sound\duplicate_a.aif"),
+                (3, 40, 2, 2, r"data\sound\duplicate_b.aif"),
+                (4, 0, 0, 0, ""),
+            ],
+        ))]);
+        for (id, detail) in [
+            (1, "row 0: manifest declares 41 decoded bytes (2 channels × 2 bytes), FSB declares 10 frames (40 bytes)"),
+            (2, "row 1: manifest declares 1 channels, FSB declares 2"),
+            (3, "rows 2 and 3 both claim this ID"),
+        ] {
+            assert_eq!(banks.resolve_by_id_in(id, role), None);
+            assert_eq!(
+                banks.resolve_for_audition(Some(id), "clip", role),
+                Err(format!("FMOD shared bank manifest rejected 'clip' (ID 0x{id:08x}): sfx.fsb.info: {detail}")),
+            );
+        }
+        assert_eq!(banks.resolve_for_audition(Some(4), "no_metadata", role), Ok((0, 4)));
+    }
+
+    #[test]
+    fn audition_requires_the_id_in_the_selected_manifest() {
+        let localized = BankRole::Localized;
+        let shared = BankRole::Shared;
+        let banks = audition_banks([
+            (localized, audition_bank(&["other"], InfoStatus::Valid, &[(0x10, 0)])),
+            (shared, audition_bank(&["other", "target"], InfoStatus::Valid, &[(0x20, 0), (0x10, 1)])),
+        ]);
+        assert_eq!(banks.resolve_for_audition(Some(0x10), "other", Some(shared)), Ok((1, 1)));
+        assert_eq!(banks.resolve_for_audition(Some(0x10), "", Some(localized)), Ok((0, 0)));
+        assert_eq!(
+            banks.resolve_for_audition(Some(0x20), "other", Some(localized)),
+            Err("FMOD localized bank manifest has no subsound for 'other' (ID 0x00000020)".to_owned()),
+        );
+        assert_eq!(
+            banks.resolve_for_audition(Some(0x30), "target", Some(shared)),
+            Err("FMOD shared bank manifest has no subsound for 'target' (ID 0x00000030)".to_owned()),
+        );
+        assert_eq!(banks.resolve_for_audition(None, "other", Some(shared)), Ok((1, 0)));
+        assert_eq!(
+            banks.resolve_for_audition(None, "target", Some(localized)),
+            Err("FMOD localized bank has no subsound named 'target'".to_owned()),
+        );
+    }
+
+    #[test]
+    fn audition_distinguishes_unavailable_banks_from_missing_and_invalid_manifests() {
+        let shared = BankRole::Shared;
+        let localized = BankRole::Localized;
+        let missing = audition_banks([(shared, audition_bank(&["target"], InfoStatus::Missing, &[]))]);
+        assert_eq!(
+            missing.resolve_for_audition(Some(0x10), "target", Some(localized)),
+            Err("FMOD localized bank unavailable for 'target' (ID 0x00000010)".to_owned()),
+        );
+        assert_eq!(
+            missing.resolve_for_audition(Some(0x10), "target", Some(shared)),
+            Err("FMOD shared bank manifest is missing for 'target' (ID 0x00000010)".to_owned()),
+        );
+        assert_eq!(missing.resolve_for_audition(None, "target", Some(shared)), Ok((0, 0)));
+
+        let invalid = audition_banks([(
+            localized, audition_bank(&["target"], InfoStatus::Invalid("bad sidecar".to_owned()), &[]),
+        )]);
+        assert_eq!(
+            invalid.resolve_for_audition(None, "target", Some(shared)),
+            Err("FMOD shared bank unavailable for 'target'".to_owned()),
+        );
+        assert_eq!(
+            invalid.resolve_for_audition(Some(0x10), "target", Some(localized)),
+            Err("FMOD localized bank has an invalid manifest for 'target' (ID 0x00000010): bad sidecar".to_owned()),
+        );
+        assert_eq!(
+            invalid.resolve_for_audition(None, "target", Some(localized)),
+            Err("FMOD localized bank has an invalid manifest for 'target': bad sidecar".to_owned()),
+        );
+    }
+
+    #[test]
+    fn name_only_audition_prefers_exact_names_and_rejects_ambiguity() {
+        let shared = BankRole::Shared;
+        let banks = audition_banks([
+            (BankRole::Localized, audition_bank(&["fire_loop", "shared_name"], InfoStatus::Missing, &[])),
+            (shared, audition_bank(&["FIRE", "fire_start", "fire_STOP", "HIT", "Hit", "shared_name"], InfoStatus::Missing, &[])),
+        ]);
+        assert_eq!(banks.resolve_for_audition(None, "fire", None), Ok((1, 0)));
+        assert_eq!(banks.resolve_for_audition(None, "START", Some(shared)), Ok((1, 1)));
+        for key in ["hit", "fire_"] {
+            assert_eq!(
+                banks.resolve_for_audition(None, key, Some(shared)),
+                Err(format!("FMOD shared bank has ambiguous subsound name '{key}'")),
+            );
+        }
+        assert_eq!(
+            banks.resolve_for_audition(None, "shared_name", None),
+            Err("FMOD bank set has ambiguous subsound name 'shared_name'".to_owned()),
+        );
+        assert_eq!(
+            banks.resolve_for_audition(None, "", Some(shared)),
+            Err("FMOD subsound name is empty".to_owned()),
+        );
+    }
 
     /// A bank or subsound past the list is an error from `decode`, not a
     /// panic.

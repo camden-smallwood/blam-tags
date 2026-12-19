@@ -95,6 +95,18 @@ pub struct FsbInfoRow {
 }
 
 impl FsbInfoRow {
+    fn stride(&self) -> u64 {
+        match u64::from(self.channels) * u64::from(self.width) {
+            0 => 4,
+            n => n,
+        }
+    }
+
+    fn chunk_count(&self) -> u64 {
+        let bytes = if self.last != 0 { u64::from(self.last).saturating_mul(self.stride()) } else { u64::from(self.size) };
+        bytes.div_ceil(FSB_CHUNK_BYTES)
+    }
+
     /// The frames the game submits for this recording (H3 `0x180172824`,
     /// ODST `0x14055B13C`, Reach `0x140257EBC` count the chunks; the worker
     /// `0x14055D3E0` reads `min(size − offset, 0xC0000)` per chunk): the
@@ -107,17 +119,26 @@ impl FsbInfoRow {
     /// (`odst-submission.md`, `sync-pcm.md`). An end hint alone is never a
     /// loop pair. `None` for a row with no size.
     pub fn submitted_frames(&self) -> Option<u64> {
-        let stride = match u64::from(self.channels) * u64::from(self.width) {
-            0 => 4,
-            n => n,
-        };
+        let stride = self.stride();
         let size = u64::from(self.size);
         if size == 0 {
             return None;
         }
-        let length = if self.last != 0 { u64::from(self.last) * stride } else { size };
-        let chunks = length.div_ceil(FSB_CHUNK_BYTES);
+        let chunks = self.chunk_count();
         Some(size.min(chunks.saturating_mul(FSB_CHUNK_BYTES)) / stride)
+    }
+
+    /// `reach_tag_test` `0x1405B5DC0`: each decoded PCM chunk starts at
+    /// `index * (0xC0000 / stride)`. FMOD clears `can transition` on
+    /// interior chunks and sets it on the last.
+    fn reach_chunks(&self, frames: u64) -> Vec<(u64, bool)> {
+        let step = FSB_CHUNK_BYTES / self.stride();
+        if step == 0 || self.size == 0 || frames == 0 {
+            return Vec::new();
+        }
+        let mut chunks: Vec<_> = (1..self.chunk_count()).map(|i| i * step).take_while(|&end| end < frames).map(|end| (end, false)).collect();
+        chunks.push((frames, true));
+        chunks
     }
 }
 
@@ -262,6 +283,25 @@ pub fn decode(media: &MediaRef, banks: &mut BankCache) -> Result<Clip, DecodeErr
 /// whether it decoded to silence. Both are also noted on the clip.
 pub fn decode_with_extent(media: &MediaRef, banks: &mut BankCache) -> Result<(Clip, DecodeExtent), DecodeError> {
     let (mut clip, declared, decoded) = decode_route(media, banks)?;
+    if let Some(chunks) = &media.reach_chunks
+        && clip.reach_chunks.is_empty()
+    {
+        // Loose tags (or a bank without its manifest): the fixed-block PC
+        // codecs have equal frames per codec block. With neither source
+        // for the layout the only known boundary is the recording's end.
+        let mut previous = 0;
+        for chunk in chunks.iter() {
+            let end = (f64::from(chunk.end) * clip.frames as f64).round() as u64;
+            if end > previous && end < clip.frames {
+                clip.reach_chunks.push((end, chunk.can_transition));
+                previous = end;
+            }
+        }
+        if clip.frames != 0 {
+            let can_transition = chunks.last().is_none_or(|chunk| chunk.can_transition);
+            clip.reach_chunks.push((clip.frames, can_transition));
+        }
+    }
     let silent = !matches!(media.source, MediaSource::Synthetic { .. }) && clip.samples.iter().all(|&s| s == 0.0);
     if silent {
         clip.notes.push(format!("decoded to silence: all {decoded} frames are zero"));
@@ -281,6 +321,7 @@ fn decode_route(media: &MediaRef, banks: &mut BankCache) -> Result<(Clip, Option
     let mut decoded = None;
     let mut vorbis_lap = None;
     let mut language_bank = None;
+    let mut reach_chunks = Vec::new();
     let pcm = match &media.source {
         MediaSource::Inline { codec, channels, sample_rate, bytes, pieces, chunks, stored_frames } => {
             let (mut pcm, lap) = decode_inline_source(*codec, *channels, *sample_rate, bytes, pieces, chunks, &mut notes)?;
@@ -304,6 +345,11 @@ fn decode_route(media: &MediaRef, banks: &mut BankCache) -> Result<(Clip, Option
             language_bank = fmod.language_bank;
             declared = fmod.declared;
             decoded = Some(fmod.decoded);
+            if media.reach_chunks.is_some() && !*audition
+                && let Some(row) = fmod.row
+            {
+                reach_chunks = row.reach_chunks(fmod.pcm.frame_count() as u64);
+            }
             fmod.pcm
         }
         MediaSource::WwiseEvent { event, .. } => {
@@ -320,6 +366,7 @@ fn decode_route(media: &MediaRef, banks: &mut BankCache) -> Result<(Clip, Option
     };
     let mut clip = clip_from_pcm(media, &pcm, notes)?;
     clip.vorbis_lap = vorbis_lap;
+    clip.reach_chunks = reach_chunks;
     clip.language_bank = language_bank;
     let decoded = decoded.unwrap_or(clip.frames);
     Ok((clip, declared, decoded))
@@ -410,6 +457,7 @@ fn synthesize(media: &MediaRef, frames: u64, channels: u16, sample_rate: u32, he
         loop_span: None,
         seek_anchors: None,
         markers: Vec::new(),
+        reach_chunks: Vec::new(),
         vorbis_lap: None,
         language_bank: None,
         label: media.label.clone(),
@@ -589,6 +637,7 @@ struct FmodDecode {
     declared: Option<u64>,
     /// Frames decoded, before the `.fsb.info` submission cut.
     decoded: u64,
+    row: Option<FsbInfoRow>,
 }
 
 /// classic.md #31: the `.fsb.info` manifest's decoded length must agree
@@ -617,7 +666,7 @@ fn check_manifest_length(row: &FsbInfoRow, num_samples: u32) -> Result<(), Strin
 /// selects when the plan knows it (a multilingual class the language bank,
 /// a nonlocalized one `sfx.fsb`; a miss is not retried in the other tree,
 /// classic-language.md, language-route.md); by leaf name only when the plan
-/// allows it (never in scene mode, spec §7.1). Baboon `resolve_bank`.
+/// allows it and there is no ID (never in scene mode, spec §7.1).
 /// Returns the PCM and, when it came from a language bank, that bank's
 /// file stem; a manifest row that disagrees with the subsound's length is
 /// corrupt data ([`check_manifest_length`]).
@@ -637,10 +686,10 @@ fn decode_fmod(banks: &mut BankCache, request: &FmodRequest<'_>, notes: &mut Vec
     let by_id = subsound_id.and_then(|id| set.resolve_by_id_in(id, role));
     let (bank, sub) = match by_id {
         Some(found) => found,
-        None if allow_name_fallback => {
+        None if allow_name_fallback && subsound_id.is_none() => {
             let found = set
-                .resolve(key)
-                .ok_or_else(|| (SilenceReason::MissingMedia, format!("no subsound for id {} or name `{key}`", id_text(subsound_id))))?;
+                .resolve_for_audition(None, key, role)
+                .map_err(|error| (SilenceReason::MissingMedia, error))?;
             notes.push(format!("resolved by leaf name `{key}` (id {} not in the banks)", id_text(subsound_id)));
             found
         }
@@ -666,7 +715,7 @@ fn decode_fmod(banks: &mut BankCache, request: &FmodRequest<'_>, notes: &mut Vec
     } else {
         None
     };
-    Ok(FmodDecode { pcm, language_bank, declared: (num_samples != 0).then_some(u64::from(num_samples)), decoded })
+    Ok(FmodDecode { pcm, language_bank, declared: (num_samples != 0).then_some(u64::from(num_samples)), decoded, row })
 }
 
 /// Check a decode against the length the tag stores and play exactly that
@@ -743,6 +792,7 @@ fn clip_from_pcm(media: &MediaRef, pcm: &DecodedPcm, mut notes: Vec<String>) -> 
         loop_span: None,
         seek_anchors: None,
         markers: Vec::new(),
+        reach_chunks: Vec::new(),
         vorbis_lap: None,
         language_bank: None,
         label: media.label.clone(),
@@ -773,6 +823,7 @@ mod tests {
             pitch_range: 0,
             permutation: 0,
             marker_chunk_ends: Vec::new().into(),
+            reach_chunks: None,
         }
     }
 
@@ -879,6 +930,42 @@ mod tests {
         cap_frames(&mut pcm, 196_608, &mut notes);
         assert_eq!(pcm.samples.len(), 2 * 196_608);
         assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn reach_fsb_chunks_use_pcm_stride_and_the_submitted_end() {
+        let row = FsbInfoRow { id: 0, size: (2 * FSB_CHUNK_BYTES + 400) as u32, channels: 2, width: 2, first: 0, last: 0 };
+        let step = FSB_CHUNK_BYTES / 4;
+        let end = row.submitted_frames().unwrap();
+        assert_eq!(row.reach_chunks(end), vec![(step, false), (2 * step, false), (2 * step + 100, true)]);
+
+        let row = FsbInfoRow { last: (step - 1) as u32, ..row };
+        assert_eq!(row.reach_chunks(row.submitted_frames().unwrap()), vec![(step, true)]);
+    }
+
+    #[test]
+    #[ignore = "needs Reach's Boneyard tags and sfx.fsb; set BLAM_TEST_HREK"]
+    fn reach_boneyard_wind_uses_the_bank_chunk_layout_with_empty_loose_rows() {
+        use blam_sim::sound::looping_sound_definitions::read_looping_sound;
+        use blam_sim::sound::sound_definitions::{SoundReadOptions, read_sound_definition};
+        use blam_sim::tag_files::BackendTags;
+        use blam_tags::game::GameId;
+        use blam_tags::test_kits::{definitions_root, kit_tags};
+
+        let Some(root) = kit_tags("BLAM_TEST_HREK") else { return };
+        let options = SoundReadOptions { tags_root: root.clone(), ..SoundReadOptions::default() };
+        let tags = BackendTags::kit_folder(GameId::HaloReach, root, definitions_root());
+        let looping = read_looping_sound(&tags, "sound\\levels\\solo\\m70\\boneyard_wind\\boneyard_wind").unwrap();
+        assert_eq!(looping.tracks.len(), 2);
+        let mut banks = BankCache::new();
+        for track in &looping.tracks {
+            let sound = read_sound_definition(&tags, track.r#loop.as_deref().unwrap(), &options);
+            let first = sound.media.first().expect("the first loose permutation");
+            assert!(first.reach_chunks.as_ref().is_some_and(|chunks| chunks.is_empty()));
+            let clip = decode(first, &mut banks).unwrap();
+            // reach-timing.md: the first pair have 425,761 stereo frames.
+            assert_eq!(clip.reach_chunks, vec![(196_608, false), (393_216, false), (425_761, true)]);
+        }
     }
 
     /// classic.md #31: the manifest's decoded bytes against the FSB

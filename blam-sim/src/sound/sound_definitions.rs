@@ -15,7 +15,7 @@ use blam_tags::game::GameId;
 use blam_tags::{TagField, TagFieldData, TagFieldType, TagFile, TagStruct};
 
 use crate::sound::sound_ids::MediaId;
-use crate::sound::sound_media::{MediaRef, MediaSource, ResourceStamp};
+use crate::sound::sound_media::{MediaRef, MediaSource, ReachChunk, ResourceStamp};
 
 /// A sound's flags the engine reads (by option name; layouts differ).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -332,6 +332,55 @@ pub struct SoundEvents {
     pub delay_if_bank_missing: bool,
 }
 
+/// The Wwise external source cookie `external_voice` (external-tags.md §4:
+/// FNV-1 32 of the lowercased name, 4101615991).
+pub const EXTERNAL_VOICE_COOKIE: u32 = 4_101_615_991;
+/// The external source codec the post supplies (external-tags.md §4).
+pub const EXTERNAL_VOICE_CODEC: u8 = 4;
+
+/// Whether an external voice post has an object on its emitter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalVoiceEmitter {
+    Detached,
+    Attached,
+}
+
+impl SoundEvents {
+    /// The external post uses only a valid primary override, otherwise the
+    /// generic event for the emitter (H4 `0x140205150` → `0x14034A990`;
+    /// H2AMP `0x140200D90` → `0x140347B40`).
+    pub fn external_voice_event(&self, emitter: ExternalVoiceEmitter) -> Option<&str> {
+        if !self.external_source {
+            return None;
+        }
+        let primary = self.event.as_deref().filter(|event| {
+            self.override_external_event && !event.is_empty()
+                && crate::sound::sound_media::wwise_short_id(event) != 0
+        });
+        Some(primary.unwrap_or(match emitter {
+            ExternalVoiceEmitter::Detached => "play_external_voice_2D",
+            ExternalVoiceEmitter::Attached => "play_external_voice_3D",
+        }))
+    }
+
+    /// Bind one usable descriptor, preserving the authored variant index.
+    pub fn external_voice_binding(&self, variant: usize) -> Option<crate::sound::sound_commands::ExternalSourceBinding> {
+        use crate::sound::sound_commands::ExternalSourceBinding;
+
+        let row = self.voice_variants.get(variant)?;
+        if !self.external_source || row.voice_path.is_empty() || row.file_id == 0 {
+            return None;
+        }
+        Some(ExternalSourceBinding {
+            cookie: EXTERNAL_VOICE_COOKIE,
+            codec: EXTERNAL_VOICE_CODEC,
+            file_id: row.file_id,
+            variant,
+            voice_path: row.voice_path.clone(),
+        })
+    }
+}
+
 /// One external voice variant row (16 bytes natively: flags +0, voice path
 /// +4, duration +8, skip +12; external-tags.md §2, postprocess H4
 /// `0x1403472B0`, H2AMP `0x140344070`).
@@ -375,12 +424,8 @@ pub fn external_voice_file_id(voice_path: &str) -> u32 {
 /// `0x14472B0B0`, H2AMP `0x140205FA0` / `0x1402054D0` over `0x142D8E5A0`;
 /// `SoundPostEvent` `0x82F816F8` / `0x140204DF0` / `0x140200A30` compares
 /// `now <= table[i] + interval`\], so it is blocked through its first
-/// `interval` seconds of game time. The game gives a slot to the first
-/// 100 such definitions in its cache's tag order
-/// (`game_sound_deterministic_initialize_deterministic_sound_tags`
-/// `0x8326E730`) and none to the rest, which then post freely
-/// **\[inferred: the preview has no cache tag order, so every definition
-/// with the flag has a slot\]**.
+/// `interval` seconds of game time. The caller applies this test only to
+/// sounds with a slot in the map's cooldown table.
 pub fn event_cooldown_allows(events: &SoundEvents, last_post_s: Option<f64>, now_s: f64) -> bool {
     if !events.cooldown {
         return true;
@@ -756,14 +801,14 @@ impl MediaSink {
     /// Register one recording and return its id. `entry` tells apart the
     /// recordings of one permutation (Halo 2's language entries).
     pub(crate) fn add(&mut self, source: MediaSource, pitch_range: u16, permutation: u16, entry: u32, label: String) -> MediaId {
-        self.add_marked(source, pitch_range, permutation, entry, label, Vec::new())
+        self.add_chunked(source, pitch_range, permutation, entry, label, None)
     }
 
-    /// [`Self::add`] with the recording's marker chunk ends
-    /// ([`MediaRef::marker_chunk_ends`]).
-    pub(crate) fn add_marked(&mut self, source: MediaSource, pitch_range: u16, permutation: u16, entry: u32, label: String, marker_chunk_ends: Vec<f32>) -> MediaId {
+    /// [`Self::add`] with Reach's marker ordinals and its full chunk layout.
+    fn add_chunked(&mut self, source: MediaSource, pitch_range: u16, permutation: u16, entry: u32, label: String, reach: Option<(Vec<f32>, Vec<ReachChunk>)>) -> MediaId {
         let id = MediaRef::id_of(&self.stamp, pitch_range, permutation, entry);
-        self.media.push(Arc::new(MediaRef { id, source, stamp: self.stamp.clone(), label, pitch_range, permutation, marker_chunk_ends: marker_chunk_ends.into() }));
+        let (marker_chunk_ends, reach_chunks) = reach.map_or_else(|| (Arc::<[f32]>::from([]), None), |(markers, chunks)| (markers.into(), Some(chunks.into())));
+        self.media.push(Arc::new(MediaRef { id, source, stamp: self.stamp.clone(), label, pitch_range, permutation, marker_chunk_ends, reach_chunks }));
         id
     }
 }
@@ -1161,8 +1206,10 @@ fn read_gen3(tag: &TagFile, context: &ReadContext<'_>, reach: Option<&ReachReadI
                 let label = media_label(context.path, &range_name, pr_index, &permutation.name, perm_index);
                 // Reach's marker chunks (the sound source's marker stamps,
                 // loop-scheduler.md); Halo 3 and ODST have no marker gate.
-                let (markers, transitions) = if reach.is_some() { reach_permutation_marker_chunks(&perm_struct) } else { (Vec::new(), Vec::new()) };
-                let media = sink.add_marked(source, index_u16(pr_index), index_u16(perm_index), 0, label, markers);
+                let words = reach.map(|_| reach_permutation_chunk_words(&perm_struct));
+                let layout = words.as_deref().map(|words| (reach_marker_chunk_ends(words), reach_chunks(words)));
+                let transitions = words.as_deref().map_or_else(Vec::new, reach_transition_chunks);
+                let media = sink.add_chunked(source, index_u16(pr_index), index_u16(perm_index), 0, label, layout);
                 if !transitions.is_empty() {
                     definition.transition_chunks.insert(media, transitions);
                 }
@@ -1468,17 +1515,27 @@ pub fn reach_transition_chunks(words: &[u32]) -> Vec<u32> {
     words.iter().filter(|w| *w & REACH_CHUNK_MARKER_BITS != 0).enumerate().filter(|(_, w)| *w & REACH_CHUNK_CAN_TRANSITION != 0).map(|(i, _)| i as u32).collect()
 }
 
-/// A Reach permutation's marker chunk ends ([`reach_marker_chunk_ends`])
-/// and its transition chunks ([`reach_transition_chunks`]) from its
-/// `languages` block: the row whose `source language` is 0 (English, as
-/// the raw info is read), else the first row.
-fn reach_permutation_marker_chunks(perm: &TagStruct<'_>) -> (Vec<f32>, Vec<u32>) {
-    let Some(languages) = perm.block_containing("languages") else { return (Vec::new(), Vec::new()) };
+fn reach_chunks(words: &[u32]) -> Vec<ReachChunk> {
+    let total: u64 = words.iter().map(|w| u64::from(w & REACH_CHUNK_SIZE_MASK)).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut through = 0;
+    words.iter().map(|word| {
+        through += u64::from(word & REACH_CHUNK_SIZE_MASK);
+        ReachChunk { end: (through as f64 / total as f64) as f32, can_transition: word & REACH_CHUNK_CAN_TRANSITION != 0 }
+    }).collect()
+}
+
+/// The loose `languages` block's English row (as for the raw info), else
+/// the first row. For bank playback the decoder reports the actual
+/// selected subsound's chunk stride instead, even for localized audio.
+fn reach_permutation_chunk_words(perm: &TagStruct<'_>) -> Vec<u32> {
+    let Some(languages) = perm.block_containing("languages") else { return Vec::new() };
     let rows: Vec<TagStruct<'_>> = (0..languages.len()).filter_map(|i| languages.element(i)).collect();
     let row = rows.iter().find(|r| named_field_int(r, "source language") == Some(0)).or(rows.first());
-    let Some(chunks) = row.and_then(|r| r.block_containing("chunks")) else { return (Vec::new(), Vec::new()) };
-    let words: Vec<u32> = (0..chunks.len()).filter_map(|i| chunks.element(i)).map(|c| named_field_int(&c, "encoded size and flags").map_or(0, |v| v as u32)).collect();
-    (reach_marker_chunk_ends(&words), reach_transition_chunks(&words))
+    let Some(chunks) = row.and_then(|r| r.block_containing("chunks")) else { return Vec::new() };
+    (0..chunks.len()).filter_map(|i| chunks.element(i)).map(|c| named_field_int(&c, "encoded size and flags").map_or(0, |v| v as u32)).collect()
 }
 
 /// An integer-shaped field by clean name (block indices included).
@@ -1566,6 +1623,23 @@ fn read_events(tag: &TagFile, context: &ReadContext<'_>) -> SoundDefinition {
     let root = tag.root();
     let mut definition = SoundDefinition::empty(context.path, context.game);
     (definition.class, definition.class_name) = read_class(&root);
+    definition.events = read_wwise_sound_events(tag);
+    let has = |option: &str| flag(&root, "flags", option);
+    // The event layout's flags field carries the propagation bit too.
+    definition.flags.instant_propagation = has("instant sound propagation");
+    definition.flags.radio_combo_voice = has("radio combo voice");
+    definition.flags.ignore_node_transform = has("ignore node transform");
+    definition.flags.has_lipsync_data = has("has lipsync data");
+    if definition.events.event.is_none() && definition.events.player_event.is_none() && definition.events.fallback_event.is_none() {
+        definition.notes.push(format!("UnknownEvent: sound {}: names no event", context.path));
+    }
+    definition
+}
+
+/// Read and postprocess the Wwise event fields directly from a Halo 4 or H2AMP
+/// `sound` document, including any unsaved edits to its external voice rows.
+pub fn read_wwise_sound_events(tag: &TagFile) -> SoundEvents {
+    let root = tag.root();
     let event = |name: &str| -> Option<String> {
         match named(&root, name)?.value()? {
             TagFieldData::StringId(sid) | TagFieldData::OldStringId(sid) => Some(sid.string).filter(|s| !s.is_empty()),
@@ -1576,7 +1650,7 @@ fn read_events(tag: &TagFile, context: &ReadContext<'_>) -> SoundDefinition {
     let radius = number(&root, "max radius").unwrap_or(0.0);
     // The layouts name it `Don't play time.`, the period included.
     let dont_play = number(&root, "don't play time.").or_else(|| number(&root, "don't play time")).unwrap_or(0.0);
-    definition.events = SoundEvents {
+    SoundEvents {
         event: event("event name"),
         player_event: event("player event name"),
         fallback_event: event("fallback event name"),
@@ -1587,16 +1661,7 @@ fn read_events(tag: &TagFile, context: &ReadContext<'_>) -> SoundDefinition {
         override_external_event: has("override external source event"),
         voice_variants: read_voice_variants(&root),
         delay_if_bank_missing: has("delay start if sound bank not loaded"),
-    };
-    // The event layout's flags field carries the propagation bit too.
-    definition.flags.instant_propagation = has("instant sound propagation");
-    definition.flags.radio_combo_voice = has("radio combo voice");
-    definition.flags.ignore_node_transform = has("ignore node transform");
-    definition.flags.has_lipsync_data = has("has lipsync data");
-    if definition.events.event.is_none() && definition.events.player_event.is_none() && definition.events.fallback_event.is_none() {
-        definition.notes.push(format!("UnknownEvent: sound {}: names no event", context.path));
     }
-    definition
 }
 
 /// `lipsync info[0]` → `deterministic event info`, each row by field name
@@ -1636,6 +1701,15 @@ mod tests {
         let word = |size: u32, flags: u32| size | flags;
         let words = [word(100, 0), word(100, 1 << 27), word(200, 1 << 28), word(600, 1 << 29)];
         assert_eq!(reach_marker_chunk_ends(&words), vec![0.2, 1.0]);
+        assert_eq!(
+            reach_chunks(&words),
+            vec![
+                ReachChunk { end: 0.1, can_transition: false },
+                ReachChunk { end: 0.2, can_transition: true },
+                ReachChunk { end: 0.4, can_transition: false },
+                ReachChunk { end: 1.0, can_transition: false },
+            ]
+        );
         // The encoding bits (25-26) and bit 28 are not markers.
         assert!(reach_marker_chunk_ends(&[word(10, 3 << 25), word(10, 1 << 28)]).is_empty());
         assert!(reach_marker_chunk_ends(&[1 << 27]).is_empty(), "no size: nowhere to place it");

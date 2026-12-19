@@ -86,13 +86,28 @@ pub struct Fsb5 {
     pub subsounds: Vec<SubSound>,
     /// Lowercased subsound name → index (from the bank name table).
     name_index: HashMap<String, usize>,
+    info: InfoIndexes,
+    pub(super) info_status: InfoStatus,
+}
+
+#[derive(Debug, Default)]
+struct InfoIndexes {
     /// Manifest path → index (from `.fsb.info`), keyed by [`info_path_key`]:
     /// lowercase, without the `data[_xx]\` prefix or the extension.
-    path_index: HashMap<String, usize>,
+    paths: HashMap<String, usize>,
     /// `fmod bank subsound id hash` → index (from `.fsb.info`, offset 0 of each
     /// record). This is the engine's authoritative, collision-free permutation
     /// key — see [`fmod_bank_subsound_id_hash`].
-    id_index: HashMap<u32, usize>,
+    ids: HashMap<u32, usize>,
+    rejected_ids: HashMap<u32, String>,
+}
+
+/// The sidecar's state when the bank was opened, independent of its indexes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InfoStatus {
+    Missing,
+    Invalid(String),
+    Valid,
 }
 
 const FSB_INFO_RECORD_BYTES: usize = 280;
@@ -277,16 +292,15 @@ impl Fsb5 {
             }
         }
 
-        let (path_index, id_index) =
-            load_info_indexes(&path.with_extension("fsb.info"), num_subsounds);
+        let (info, info_status) = load_info_indexes(&path.with_extension("fsb.info"), &subsounds);
 
         Ok(Self {
             path,
             data_format,
             subsounds,
             name_index,
-            path_index,
-            id_index,
+            info,
+            info_status,
         })
     }
 
@@ -295,7 +309,7 @@ impl Fsb5 {
     /// `data_fr\…` record, or one with another or no extension).
     pub fn index_for_tag_path(&self, sound_rel: &str) -> Option<usize> {
         let key = tag_ref_to_info_path(sound_rel);
-        self.path_index.get(&key).copied()
+        self.info.paths.get(&key).copied()
     }
 
     /// True if subsounds are FMOD-Vorbis (the only format we decode).
@@ -314,7 +328,12 @@ impl Fsb5 {
     /// pitch range, and permutation string-id, so it uniquely identifies the
     /// intended variant even when hundreds of tags share a leaf name.
     pub fn index_of_id(&self, id: u32) -> Option<usize> {
-        self.id_index.get(&id).copied()
+        self.info.ids.get(&id).copied()
+    }
+
+    pub(super) fn rejected_id(&self, id: u32) -> Option<String> {
+        let reason = self.info.rejected_ids.get(&id)?;
+        Some(format!("{}: {reason}", self.path.with_extension("fsb.info").display()))
     }
 
     /// Resolve a tag path or leaf name to a subsound index.
@@ -421,55 +440,120 @@ pub fn sound_leaf_name(rel: &str) -> String {
 /// the `fmod bank subsound id hash`, followed by the source path
 /// (`data\sound\...\<perm>.aif`, though localized banks use `data_xx\` and some
 /// records end in `.wav` or nothing; see [`info_path_key`]). Returns
-/// `(path→index, id→index)`, both empty when the sidecar is not whole records,
-/// since a positional mapping from a damaged file would resolve wrong sounds.
+/// the path and ID indexes, and whether the sidecar was usable. A positional
+/// mapping from a damaged file would resolve wrong sounds.
 fn load_info_indexes(
     info_path: &Path,
-    num_subsounds: usize,
-) -> (HashMap<String, usize>, HashMap<u32, usize>) {
+    subsounds: &[SubSound],
+) -> (InfoIndexes, InfoStatus) {
+    let invalid = |reason| {
+        let detail = format!("{}: {reason}", info_path.display());
+        log::warn!("[audio] {detail}; looking sounds up by name in legacy callers");
+        InfoStatus::Invalid(detail)
+    };
     let info = match std::fs::read(info_path) {
         Ok(info) => info,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            && std::fs::symlink_metadata(info_path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return (InfoIndexes::default(), InfoStatus::Missing);
+        }
         Err(error) => {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("[audio] {}: {error}; looking sounds up by name", info_path.display());
-            }
-            return (HashMap::new(), HashMap::new());
+            return (InfoIndexes::default(), invalid(error.to_string()));
         }
     };
-    let mut paths = HashMap::new();
-    let mut ids = HashMap::new();
     if info.len() % FSB_INFO_RECORD_BYTES != 0 {
-        log::warn!(
-            "[audio] {}: {} bytes is not whole {FSB_INFO_RECORD_BYTES}-byte records; looking sounds up by name",
-            info_path.display(),
-            info.len()
-        );
-        return (paths, ids);
+        let reason = format!("{} bytes is not whole {FSB_INFO_RECORD_BYTES}-byte records", info.len());
+        return (InfoIndexes::default(), invalid(reason));
     }
     let count = info.len() / FSB_INFO_RECORD_BYTES;
+    let num_subsounds = subsounds.len();
     // Every shipped H3, ODST and Reach pair holds exactly one record per
     // subsound, and records map to subsounds by position, so a count that
     // differs means the sidecar belongs to another bank (a hand-copied or
     // stale one) and every index it gives would name the wrong sound.
     if count != num_subsounds {
-        log::warn!(
-            "[audio] {}: {count} records for {num_subsounds} subsounds; the sidecar does not match its bank, looking sounds up by name",
-            info_path.display()
-        );
-        return (paths, ids);
+        let reason = format!("{count} records for {num_subsounds} subsounds; the sidecar does not match its bank");
+        return (InfoIndexes::default(), invalid(reason));
     }
-    for (i, rec) in info.as_chunks::<FSB_INFO_RECORD_BYTES>().0.iter().enumerate() {
-        // The subsound id hash is the record's leading u32.
-        let (head, path) = rec.split_at(24);
-        if let Ok(id) = u32_at(head, 0, Le) {
-            ids.insert(id, i);
-        }
-        let text = path.split(|&b| b == 0).next().unwrap_or_default();
-        if !text.is_empty() {
-            paths.insert(info_path_key(&String::from_utf8_lossy(text)), i);
+    (index_info_records(&info, subsounds), InfoStatus::Valid)
+}
+
+fn index_info_records(info: &[u8], subsounds: &[SubSound]) -> InfoIndexes {
+    use std::collections::hash_map::Entry;
+
+    let records = info.as_chunks::<FSB_INFO_RECORD_BYTES>().0;
+    let mut indexes = InfoIndexes::default();
+    for (i, (record, subsound)) in records.iter().zip(subsounds).enumerate() {
+        let Ok(id) = u32_at(record, 0, Le) else { continue };
+        match indexes.ids.entry(id) {
+            Entry::Occupied(first) => {
+                indexes.rejected_ids.insert(id, format!("rows {} and {i} both claim this ID", first.get()));
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(i);
+                if let Err(reason) = check_info_record(record, subsound) {
+                    indexes.rejected_ids.insert(id, format!("row {i}: {reason}"));
+                }
+            }
         }
     }
-    (paths, ids)
+    if !indexes.rejected_ids.is_empty() {
+        indexes.ids.retain(|id, _| !indexes.rejected_ids.contains_key(id));
+    }
+    for (i, record) in records.iter().enumerate() {
+        let Ok(id) = u32_at(record, 0, Le) else { continue };
+        if indexes.ids.get(&id) == Some(&i) {
+            let path = info_record_path(record);
+            if !path.is_empty() {
+                indexes.paths.insert(info_path_key(&path), i);
+            }
+        }
+    }
+    indexes
+}
+
+fn info_record_path(record: &[u8; FSB_INFO_RECORD_BYTES]) -> std::borrow::Cow<'_, str> {
+    let (_, path) = record.split_at(24);
+    String::from_utf8_lossy(path.split(|&b| b == 0).next().unwrap_or_default())
+}
+
+/// Compare only the metadata present on both sides. If two rows have the
+/// same available name, channels and length, these checks cannot tell them
+/// apart.
+fn check_info_record(record: &[u8; FSB_INFO_RECORD_BYTES], subsound: &SubSound) -> Result<(), String> {
+    let path = info_record_path(record);
+    let leaf = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    let stem = leaf.rsplit_once('.').map_or(leaf, |(stem, _)| stem);
+    if !leaf.is_empty() && !subsound.name.is_empty()
+        && !subsound.name.eq_ignore_ascii_case(leaf) && !subsound.name.eq_ignore_ascii_case(stem)
+    {
+        return Err(format!("manifest leaf '{leaf}' does not match FSB name '{}'", subsound.name));
+    }
+
+    let size = u32_at(record, 4, Le).unwrap_or_default();
+    let channels = u32_at(record, 8, Le).unwrap_or_default();
+    let width = u32_at(record, 12, Le).unwrap_or_default();
+    if channels != 0 && subsound.channels != 0 && channels != subsound.channels {
+        return Err(format!("manifest declares {channels} channels, FSB declares {}", subsound.channels));
+    }
+    // Match blam-audio's check_manifest_length: size is decoded PCM bytes,
+    // and the FSB sample count is in frames.
+    let frames = subsound.num_samples;
+    if size == 0 || channels == 0 || width == 0 || frames == 0 {
+        return Ok(());
+    }
+    let expected = u64::from(frames) * u64::from(channels);
+    let Some(expected) = expected.checked_mul(u64::from(width)) else {
+        return Err(format!("decoded byte size overflows for {frames} FSB frames at {channels} channels × {width} bytes"));
+    };
+    if u64::from(size) != expected {
+        return Err(format!(
+            "manifest declares {size} decoded bytes ({channels} channels × {width} bytes), FSB declares {frames} frames ({expected} bytes)"
+        ));
+    }
+    Ok(())
 }
 
 /// Compute the `fmod bank subsound id hash` the Halo 3+/MCC engine uses to
@@ -531,7 +615,7 @@ pub fn fmod_pitch_range_folder(pitch_range: &str, multiple_ranges: bool) -> Opti
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use super::fmod_bank_subsound_id_hash as h;
 
@@ -541,9 +625,47 @@ mod tests {
             data_format: FMOD_SOUND_FORMAT_VORBIS,
             subsounds: Vec::new(),
             name_index: names.iter().enumerate().map(|(i, n)| (n.to_ascii_lowercase(), i)).collect(),
-            path_index: HashMap::new(),
-            id_index: HashMap::new(),
+            info: InfoIndexes::default(),
+            info_status: InfoStatus::Missing,
         }
+    }
+
+    pub(in crate::audio) fn audition_bank(names: &[&str], info_status: InfoStatus, ids: &[(u32, usize)]) -> Fsb5 {
+        let mut bank = bank_named(names);
+        bank.info_status = info_status;
+        bank.info.ids = ids.iter().copied().collect();
+        bank.subsounds = names.iter().map(|name| SubSound {
+            name: (*name).to_owned(),
+            channels: 1,
+            frequency: 48000,
+            data_offset: 0,
+            data_len: 0,
+            num_samples: 0,
+            setup_hash: 0,
+        }).collect();
+        bank
+    }
+
+    pub(in crate::audio) fn audition_bank_with_info(
+        names: &[&str],
+        rows: &[(u32, u32, u32, u32, &str)],
+    ) -> Fsb5 {
+        let mut bank = audition_bank(names, InfoStatus::Valid, &[]);
+        bank.path = PathBuf::from("sfx.fsb");
+        for sound in &mut bank.subsounds {
+            sound.channels = 2;
+            sound.num_samples = 10;
+        }
+        let mut info = vec![0; FSB_INFO_RECORD_BYTES * rows.len()];
+        let (records, _) = info.as_chunks_mut::<FSB_INFO_RECORD_BYTES>();
+        for (record, &(id, size, channels, width, path)) in records.iter_mut().zip(rows) {
+            for (word, value) in record.as_chunks_mut::<4>().0.iter_mut().zip([id, size, channels, width]) {
+                word.copy_from_slice(&value.to_le_bytes());
+            }
+            record[24..24 + path.len()].copy_from_slice(path.as_bytes());
+        }
+        bank.info = index_info_records(&info, &bank.subsounds);
+        bank
     }
 
     #[test]
@@ -680,12 +802,17 @@ mod tests {
             record[24..24 + name.len()].copy_from_slice(name.as_bytes());
         }
         std::fs::write(&path, &info).unwrap();
-        let (paths, ids) = load_info_indexes(&path, 3);
-        let (matched_paths, matched_ids) = load_info_indexes(&path, 2);
+        let bank = audition_bank(&["a0", "a1", "a2"], InfoStatus::Missing, &[]);
+        let (wrong, invalid) = load_info_indexes(&path, &bank.subsounds);
+        let (matched, valid) = load_info_indexes(&path, &bank.subsounds[..2]);
         let _ = std::fs::remove_file(&path);
-        assert!(paths.is_empty() && ids.is_empty(), "a mismatched sidecar must index nothing");
-        assert_eq!(matched_ids.get(&0x1001), Some(&1));
-        assert_eq!(matched_paths.len(), 2);
+        let (_, missing) = load_info_indexes(&path, &bank.subsounds[..2]);
+        assert!(wrong.paths.is_empty() && wrong.ids.is_empty(), "a mismatched sidecar must index nothing");
+        assert!(matches!(invalid, InfoStatus::Invalid(_)));
+        assert_eq!(matched.ids.get(&0x1001), Some(&1));
+        assert_eq!(matched.paths.len(), 2);
+        assert_eq!(valid, InfoStatus::Valid);
+        assert_eq!(missing, InfoStatus::Missing);
     }
 
     /// A bank header can claim any 27-bit offset, and `read_subsound_data`
@@ -722,8 +849,8 @@ mod tests {
                 },
             ],
             name_index: HashMap::new(),
-            path_index: HashMap::new(),
-            id_index: HashMap::new(),
+            info: InfoIndexes::default(),
+            info_status: InfoStatus::Missing,
         };
 
         let reason = bank

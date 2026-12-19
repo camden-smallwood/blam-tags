@@ -105,6 +105,10 @@ pub enum QueueMode {
     /// Drop what is queued, fade the current piece out over `fade_ms` and
     /// start these at once (an alternate interruption, a forced stop).
     Now { fade_ms: f32 },
+    /// Reach marker transition. Cut the named playing piece only if the
+    /// named successor is still at the head of this queue generation.
+    /// Carries no new pieces: the existing queue advances in place.
+    AdvanceIfCurrent { playing_generation: QueueGeneration, playing_seq: u32, next_seq: u32 },
     /// Start these at once while the current piece keeps playing to its end
     /// (a crossfade flag: the incoming loop starts while a transition plays).
     Overlap,
@@ -251,9 +255,9 @@ pub enum FadeCurve {
     /// `T + D + 1` (6,222 per-millisecond points within 0.002 dB). A stop
     /// interrupting an entry captures the current level.
     ReachSqrt,
-    /// Halo 2 (`h2-alternate-interrupt.md`, `0x432530` / `0x42e1b0`): exit
-    /// `floor + (start − floor)·sqrt(1 − t / (D + 1))`. The entry is not
-    /// measured; it takes Reach's `floor + (peak − floor)·sqrt(t / (D + 1))`.
+    /// Halo 2 (`h2-layers.md`, `0x432530` / `0x42e1b0`): exit
+    /// `floor + (start − floor)·sqrt(1 − t / (D + 1))`; entry
+    /// `start + (peak − start)·sqrt(t / (D + 1))` from the floor or held level.
     H2Sqrt,
     /// A Wwise curve by its stored index (`CurveShape`: 0 Log3, 1 Sine,
     /// 2 Log1, 3 InvSCurve, 4 Linear, 5 SCurve, 6 Exp1, 7 SineRecip, 8 Exp3,
@@ -414,12 +418,20 @@ pub enum SoundOp {
     /// over `ramp_ms`, from wherever it is now, along `curve` when given,
     /// else the request's own [`VoiceParams::fade_curve`].
     SetGain { request: RequestId, gain_db: f32, ramp_ms: f32, curve: Option<FadeCurve> },
+    /// Halo 2 start refresh: restart a playing loop body's fade-in at `at`.
+    /// Its running fade supplies the starting level; otherwise use −64 dB
+    /// relative to full level. `fade_ms` is the authored duration, before
+    /// the native extra millisecond. The request's control gain is separate.
+    RestartHalo2BodyFade { request: RequestId, at: TickTime, fade_ms: f32 },
     /// Finish a request: let its queued pieces play (an `out`), then end;
     /// with `fade_ms` > 0 fade it out first and drop what is queued.
     Release { request: RequestId, at: TickTime, fade_ms: f32 },
     /// Drop a request that has not started; one that has fades out over
     /// `fade_ms`. The narrowest scope the game uses.
     Cancel { request: RequestId, fade_ms: f32 },
+    /// Drop a scheduled or waiting request only if playback has not begun.
+    /// The session decides at dispatch, since start feedback can be in flight.
+    CancelUnstarted { request: RequestId },
     /// Every request of an owner: a classic owner's confirmed deletion, or
     /// the unregister of a removed Wwise emitter whose posts have drained
     /// (`SoundWorld::drain_emitters`; the session then drops the emitter's
@@ -494,6 +506,15 @@ pub enum SoundOp {
     /// post. The same binding stays readable from
     /// `SoundWorld::external_source` while the request lives.
     PostEvent { request: RequestId, role: RoleId, at: TickTime, event_id: u32, event_name: String, voice: VoiceParams, external: Option<ExternalSourceBinding> },
+    /// Resolve a delayed Wwise retry at the queue's expiry tick. Expire a
+    /// still-unaccepted retry, or suppress the paired fallback if the retry
+    /// was accepted or withdrawn. The fallback, if any, is the next
+    /// `PostEvent` in this batch, with the same `at`.
+    ExpireWwiseRetry {
+        retry: RequestId,
+        fallback: Option<RequestId>,
+        at: TickTime,
+    },
     /// Set a Wwise switch group's value on one emitter (`player_type` per
     /// owner: native.md §2, `0x14034B210`).
     SetSwitch { owner: OwnerId, group: u32, value: u32 },
@@ -660,8 +681,12 @@ impl SilenceReason {
 /// [`PlaybackFeedback::Ended`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlaybackFeedback {
-    /// The session accepted a start; it waits for its first piece's media.
+    /// The session accepted a start or post for processing. For Wwise this
+    /// does not say whether the event is registered (`WwisePosted`).
     Admitted { request: RequestId, frame: u64 },
+    /// Wwise accepted a registered event for execution. Session admission
+    /// can precede bank readiness; media and action outcomes come later.
+    WwisePosted { request: RequestId, frame: u64 },
     /// A piece's media is not ready yet; the request holds its place.
     Pending { request: RequestId, media: MediaId },
     /// A piece's PCM was handed to its voice at mix frame `frame`: the
@@ -701,6 +726,27 @@ pub enum PlaybackFeedback {
     /// recording's marker chunks. The world stamps the owning loop track's
     /// marker gate with its update counter.
     ChunkMarker { request: RequestId, generation: QueueGeneration, seq: u32, chunk: u32, frame: u64 },
+    /// Reach's first unretired chunk, at its exact mix-frame boundary.
+    /// `chunk == count` retires the last one. `next_can_transition` is the
+    /// flag on the chunk that fits behind the playing one in the native
+    /// source's two buffers, when both belong to this piece. These are
+    /// indices among all chunks; `ChunkMarker` keeps its own ordinals.
+    /// `following` names the ready successor (generation, sequence, and
+    /// eligibility of its first chunk) if it supplies the second buffer.
+    ReachChunkProgress {
+        request: RequestId,
+        generation: QueueGeneration,
+        seq: u32,
+        chunk: u32,
+        count: u32,
+        next_can_transition: bool,
+        following: Option<(QueueGeneration, u32, bool)>,
+        /// The device discarded rendered audio and resumed this same
+        /// piece from an earlier consumed position. This can move the
+        /// chunk cursor backwards but must not re-stamp retired markers.
+        resync: bool,
+        frame: u64,
+    },
 }
 
 impl PlaybackFeedback {
@@ -708,6 +754,7 @@ impl PlaybackFeedback {
     pub fn request(&self) -> Option<RequestId> {
         match self {
             PlaybackFeedback::Admitted { request, .. }
+            | PlaybackFeedback::WwisePosted { request, .. }
             | PlaybackFeedback::Pending { request, .. }
             | PlaybackFeedback::PieceSubmitted { request, .. }
             | PlaybackFeedback::PieceStarted { request, .. }
@@ -715,6 +762,7 @@ impl PlaybackFeedback {
             | PlaybackFeedback::Unplayed { request, .. }
             | PlaybackFeedback::Starved { request, .. }
             | PlaybackFeedback::Ended { request, .. }
+            | PlaybackFeedback::ReachChunkProgress { request, .. }
             | PlaybackFeedback::ChunkMarker { request, .. } => Some(*request),
             PlaybackFeedback::MediaReady { .. } | PlaybackFeedback::MediaFailed { .. } => None,
         }
