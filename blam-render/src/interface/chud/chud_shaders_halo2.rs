@@ -62,7 +62,7 @@ pub struct H2Shading {
     pub alpha: Vec<(u32, usize)>,
     /// The shader's own bitmaps (a mask, say), each on its sampler slot;
     /// every other slot samples the widget's bitmap.
-    pub maps: ShaderMaps,
+    pub maps: Arc<[ShaderMap]>,
     /// The game values its animations read besides the widget's own
     /// inputs (`hud_input1`, `hud_input2`).
     pub reads: Vec<String>,
@@ -71,19 +71,9 @@ pub struct H2Shading {
     pub reads_screen: bool,
 }
 
-/// A Halo 2 HUD shader's own bitmaps: what they're known by (the texture
-/// bind groups' key), and each with its sampler slot.
-#[derive(Clone)]
-pub struct ShaderMaps {
-    pub key: Arc<str>,
-    pub maps: Arc<[ShaderMap]>,
-}
-
 /// One of a shader's own bitmaps, on sampler slot `slot`.
 pub struct ShaderMap {
     pub slot: u32,
-    /// Path and image index: what the texture is kept under.
-    pub key: (String, usize),
     pub bitmap: Gen3Bitmap,
 }
 
@@ -188,7 +178,7 @@ pub fn h2_shading(loader: &TagLoader, tags: Option<&Path>, path: &str) -> Result
         .collect();
     let vertex = h2_vertex_source(loader, &pass)?;
     // Its own bitmaps decode as the widget's do.
-    let mut loaded: Vec<(String, Gen3Bitmap)> = Vec::new();
+    let mut loaded: Vec<Gen3Bitmap> = Vec::new();
     let draw = prepare_draw_pass(
         &pass,
         &psh,
@@ -200,7 +190,7 @@ pub fn h2_shading(loader: &TagLoader, tags: Option<&Path>, path: &str) -> Result
             // sRGB curve).
             bitmap.1 = ImageTexels::Linear;
             let image = Arc::clone(&bitmap.0);
-            loaded.push((path.to_owned(), bitmap));
+            loaded.push(bitmap);
             Some(image)
         },
         |_| [1.0, 1.0],
@@ -213,11 +203,10 @@ pub fn h2_shading(loader: &TagLoader, tags: Option<&Path>, path: &str) -> Result
             let Dx9TextureSource::Image(Some(image)) = &texture.source else {
                 return None;
             };
-            let (path, bitmap) = loaded.iter().find(|(_, bitmap)| Arc::ptr_eq(&bitmap.0, image))?;
-            Some(ShaderMap { slot: texture.slot, key: (path.clone(), 0), bitmap: bitmap.clone() })
+            let bitmap = loaded.iter().find(|bitmap| Arc::ptr_eq(&bitmap.0, image))?;
+            Some(ShaderMap { slot: texture.slot, bitmap: bitmap.clone() })
         })
         .collect();
-    let key = maps.iter().map(|map| format!("{}={}", map.slot, map.key.0)).collect::<Vec<_>>().join(";");
     let linked = link_translated(&vertex, &draw.fragment)?;
     let drawn = HudPass::placed(&linked.vertex, linked.fragment, linked.interface.as_ref().clone())?;
     let mut reads: Vec<String> = draw
@@ -233,7 +222,7 @@ pub fn h2_shading(loader: &TagLoader, tags: Option<&Path>, path: &str) -> Result
         key: format!("h2:{}", pass.path),
         draw,
         alpha,
-        maps: ShaderMaps { key: Arc::from(key), maps },
+        maps,
         reads,
         reads_screen,
     })

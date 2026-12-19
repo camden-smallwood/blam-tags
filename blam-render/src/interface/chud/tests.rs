@@ -20,6 +20,7 @@ use super::chud_load::HudArt;
 use super::chud_rasterizer::{HudFrame, HudRenderer};
 use super::chud_shader_definitions::{HudPass, chud_pass};
 use super::chud_shaders_halo1::ce_pass;
+use crate::cache::{Budget, ResourceCaches};
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_readback::read_back;
 use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
@@ -133,9 +134,14 @@ fn lit_pixels(gpu: &Gpu, scene: &HudScene) -> usize {
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut renderer = HudRenderer::new(gpu, format);
+    let mut caches = ResourceCaches::new(gpu, Budget::default());
+    let mut renderer = HudRenderer::new(gpu);
     let whole = [0.0, 0.0, size[0] as f32, size[1] as f32];
-    renderer.prepare(&HudFrame { view: 0, scene, whole, clip: whole, target: size, frame: 1 });
+    // Its pipelines asked for, then drawn with once they are built.
+    for frame in 1..=2 {
+        renderer.prepare(gpu, &mut caches, &HudFrame { view: 0, scene, whole, clip: whole, target: size, format, frame, owner: None });
+        caches.pipelines.wait_idle();
+    }
     let notes = renderer.take_notes();
     assert!(notes.is_empty(), "{notes:#?}");
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

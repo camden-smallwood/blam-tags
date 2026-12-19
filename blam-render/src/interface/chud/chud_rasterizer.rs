@@ -5,11 +5,13 @@
 //! with the widget's pass ([`HudPass`]).
 //!
 //! `prepare` writes every quad's uniforms and mesh into the view's buffers
-//! and makes what a draw binds; `paint` replays the draws. The pipelines,
-//! textures and samplers are shared by every HUD view (the host keeps one
-//! [`HudRenderer`]); each view (a tab's) has its own buffers.
+//! and asks the renderer's shared caches ([`ResourceCaches`]) for its
+//! pipelines, textures and samplers; `paint` replays the draws. The host
+//! keeps one [`HudRenderer`], and each view (a tab's) has its own buffers.
+//! A quad whose pipeline is still being built waits for it, as every draw
+//! from those caches does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
@@ -21,9 +23,15 @@ use blam_tags::render_method::AlphaBlendMode;
 
 use super::chud_draw::{Blend, HudQuad, HudScene, Look, quad_mesh};
 use super::chud_shader_definitions::{BITMAPS_PASS, HUD_BLOCK_BYTES, HudPass, HudVertex};
+use super::chud_shaders_halo2::ShaderMap;
+use crate::cache::ResourceCaches;
+use crate::cache::texture_cache::{OwnedTexture, TextureKey, TextureSource};
 use crate::rasterizer::rasterizer::Gpu;
-use crate::rasterizer::rasterizer_errors::with_error_scope;
-use crate::render_methods::render_method_submit;
+use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
+use crate::rasterizer::rasterizer_shader_definitions::{CHUD_LAYOUT, ShaderStage, StageSource};
+use crate::rasterizer::rasterizer_states::{BlendKey, PassState, PipelineDesc, PipelineKey, PipelineState, TargetSetId, VertexBufferDesc};
+use crate::rasterizer::{GpuTexture, TextureKind as TextureShape};
+use crate::render_methods::render_method_submit::{self, MaterialTexture};
 
 /// The field of view, in radians, of the sphere Halo 3's shaders are given
 /// to draw a widget flat.
@@ -49,10 +57,15 @@ pub struct HudFrame<'a> {
     pub whole: Pixels,
     /// The part of it in view, in pixels.
     pub clip: Pixels,
-    /// The target's size, in pixels.
+    /// The target's size, in pixels, and its format.
     pub target: [u32; 2],
+    pub format: wgpu::TextureFormat,
     /// The host's frame, for letting go of views no longer drawn.
     pub frame: u64,
+    /// The tab it is drawn for: what it takes from the shared caches is
+    /// noted as that tab's, and let go of when the tab closes. `None`: no
+    /// tab's (a test), kept.
+    pub owner: Option<u64>,
 }
 
 /// A pixel rectangle: left, top, width, height.
@@ -85,37 +98,60 @@ struct Draw {
 struct View {
     uniforms: wgpu::Buffer,
     vertices: wgpu::Buffer,
-    /// Each pass's uniform bind group over `uniforms`, by pass
-    /// ([`arc_id`]): a pass made again is a new key, so a group made for
-    /// another uniform layout is never bound to it.
-    groups: HashMap<usize, Arc<wgpu::BindGroup>>,
+    /// The uniform bind groups over `uniforms`, by the size of the pass's own
+    /// block (0 for a pass with none).
+    groups: HashMap<u32, Arc<wgpu::BindGroup>>,
     draws: Vec<Draw>,
     /// Where it draws, in pixels; `None` when nothing of it is in view.
     viewport: Option<Pixels>,
     last_frame: u64,
+    owner: Option<u64>,
 }
 
-/// A pass on the GPU, and its pipelines by blend.
+/// A pass as the caches know it.
 struct PassGpu {
-    /// What it was made from: a pass of the same key made again (another
-    /// kit's, or reloaded) replaces it.
+    /// What it was made from, kept so the address it goes by ([`arc_id`])
+    /// isn't another pass's while it's here.
     source: Arc<HudPass>,
-    uniform_layout: wgpu::BindGroupLayout,
-    texture_layout: wgpu::BindGroupLayout,
-    layout: wgpu::PipelineLayout,
-    vertex: wgpu::ShaderModule,
-    pixel: wgpu::ShaderModule,
-    buffers: Vec<wgpu::VertexAttribute>,
-    pipelines: HashMap<Blend, Option<Arc<wgpu::RenderPipeline>>>,
-    /// Texture bind groups.
-    texture_groups: HashMap<TextureGroupKey, Arc<wgpu::BindGroup>>,
+    vertex: ShaderStage,
+    pixel: ShaderStage,
+    /// Its stages' ids, hashed from their text once.
+    ids: [crate::rasterizer::rasterizer_states::ShaderId; 2],
+    uniforms: Arc<wgpu::BindGroupLayout>,
+    textures: Arc<wgpu::BindGroupLayout>,
+    attributes: Vec<wgpu::VertexAttribute>,
 }
 
-/// A texture bind group's bitmap (`None`: the blank texture), its
-/// sampler ([`Sampling`]), and a Halo 2 shader's own bitmaps. Bitmaps go
-/// by the image they were made from ([`arc_id`]), so a re-uploaded one,
-/// or another kit's at the same path, gets a group of its own.
-type TextureGroupKey = (Option<usize>, Sampling, Option<Arc<str>>);
+impl PassGpu {
+    /// What a pipeline worker builds its pipeline from.
+    fn desc(&self, format: wgpu::TextureFormat) -> PipelineDesc {
+        PipelineDesc {
+            label: "hud quad".to_owned(),
+            vertex: self.vertex.desc(),
+            fragment: Some(self.pixel.desc()),
+            buffers: vec![VertexBufferDesc { stride: VERTEX_BYTES, step: wgpu::VertexStepMode::Vertex, attributes: self.attributes.clone() }],
+            bind_group_layouts: vec![Some(Arc::clone(&self.uniforms)), Some(Arc::clone(&self.textures))],
+            color_formats: vec![Some(format)],
+            ..PipelineDesc::default()
+        }
+    }
+}
+
+/// What a texture bind group is made for: the pass, the widget's bitmap, a
+/// Halo 2 shader's own ([`arc_id`] each), and how they are sampled.
+type TextureGroupKey = (usize, Option<usize>, Option<usize>, Sampling);
+
+/// A texture bind group, and what its key names by address, kept so that
+/// isn't another's while it's here.
+struct TextureGroup {
+    group: Arc<wgpu::BindGroup>,
+    _image: Option<Arc<Image>>,
+    _maps: Option<Arc<[ShaderMap]>>,
+    /// Its textures in the shared cache, marked used as it draws.
+    textures: Vec<TextureKey>,
+    /// The last frame a view drew with it.
+    used: u64,
+}
 
 /// How a quad samples its bitmaps: repeating across or clamped, and
 /// magnified crisp or smooth.
@@ -125,136 +161,207 @@ struct Sampling {
     crisp: bool,
 }
 
-/// What identifies a pass or an image on the GPU: the `Arc` it was made
-/// from. Every view and kit has its own, so two never share or swap one;
-/// the cache keeps the `Arc`, so its address can't be reused while kept.
+/// What identifies a pass or an image here: the `Arc` it was made from.
 fn arc_id<T: ?Sized>(arc: &Arc<T>) -> usize {
     Arc::as_ptr(arc).cast::<()>() as usize
 }
 
-/// How many frames a pass or bitmap no view drew stays on the GPU.
+/// How many frames a pass or bind group no view drew with is kept.
 const GPU_KEEP_FRAMES: u64 = 600;
 
-/// A bitmap on the GPU, and the image it was made from.
-struct HudTexture {
-    /// What it was made from, kept so the address it's keyed by
-    /// ([`arc_id`]) isn't another image's while it's here.
-    _image: Arc<Image>,
-    view: Option<wgpu::TextureView>,
-    /// The last frame a view drew it.
-    used: u64,
-}
-
-/// A pass made on the GPU (or why it couldn't be), and the last frame a
-/// view drew with it.
+/// A pass made ready (or why it couldn't be), and the last frame a view drew
+/// with it.
 struct PassEntry {
-    made: Result<PassGpu, String>,
+    made: Result<Arc<PassGpu>, String>,
     used: u64,
 }
 
-/// What every HUD view shares, with each view's buffers.
+/// What every HUD view shares beside the caches, with each view's buffers.
 pub struct HudRenderer {
-    gpu: Gpu,
-    target: wgpu::TextureFormat,
     /// By the `HudPass` each was made from ([`arc_id`]).
     passes: HashMap<usize, PassEntry>,
-    /// By the decoded image each was made from ([`arc_id`]).
-    textures: HashMap<usize, HudTexture>,
+    texture_groups: HashMap<TextureGroupKey, TextureGroup>,
+    /// Group 0: the HUD's own block alone, and with a pass's before it.
+    uniform_layouts: [Arc<wgpu::BindGroupLayout>; 2],
     /// The frame being prepared, for what it uses.
     frame: u64,
-    /// What a quad with no bitmap samples.
-    blank: wgpu::TextureView,
-    /// By [`Sampling`]: across, clamped to the sprite's edge or repeating
-    /// (a sliding window, the compass past north); magnified smooth, as
-    /// the game draws, or crisp.
-    samplers: HashMap<Sampling, wgpu::Sampler>,
     views: HashMap<u64, View>,
     alignment: u64,
+    /// Pipelines that couldn't be built, each said once.
+    refused: HashSet<PipelineKey>,
+    /// The last prepared frame left out a quad whose pipeline was still being
+    /// built.
+    waiting: bool,
     /// What couldn't be made, for the host to say.
     notes: Vec<String>,
 }
 
 /// A bitmap drawn larger than its pixels is smoothed between them, as the
-/// game draws it, or with `crisp` shows them as squares; drawn smaller, its pixels are averaged
-/// through its mip levels, as the game does.
-fn sampler(gpu: &Gpu, sampling: Sampling) -> wgpu::Sampler {
-    gpu.device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("hud sampler"),
-        address_mode_u: if sampling.repeats { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge },
-        address_mode_v: wgpu::AddressMode::ClampToEdge,
-        address_mode_w: wgpu::AddressMode::ClampToEdge,
-        mag_filter: if sampling.crisp { wgpu::FilterMode::Nearest } else { wgpu::FilterMode::Linear },
-        min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::MipmapFilterMode::Linear,
-        // (No anisotropic filtering: wgpu allows it only with every filter
-        // linear.)
-        anisotropy_clamp: 1,
-        ..Default::default()
+/// game draws it, or with `crisp` shows them as squares; drawn smaller, its
+/// pixels are averaged through its mip levels, as the game does.
+fn sampler_state(sampling: Sampling) -> SamplerState {
+    let across = if sampling.repeats { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge };
+    SamplerState {
+        address: [across, wgpu::AddressMode::ClampToEdge, wgpu::AddressMode::ClampToEdge],
+        filter: if sampling.crisp { Filter::TrilinearCrisp } else { Filter::Trilinear },
+        anisotropy: 1,
+        border: None,
+        lod: [None; 2],
+    }
+}
+
+/// The layout of group 0: the HUD's own block at binding 1, after the pass's
+/// where `with_pass`.
+fn uniform_layout(gpu: &Gpu, with_pass: bool) -> Arc<wgpu::BindGroupLayout> {
+    let block = |binding, size| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: size },
+        count: None,
+    };
+    let entries = [block(0, None), block(1, wgpu::BufferSize::new(HUD_BLOCK_BYTES))];
+    let entries = if with_pass { &entries[..] } else { &entries[1..] };
+    Arc::new(gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("hud uniforms"), entries }))
+}
+
+/// A bitmap on the GPU, from the shared cache: its own stored blocks where it
+/// has them, else its decode.
+fn texture(gpu: &Gpu, caches: &mut ResourceCaches, (image, texels, mips): &Gen3Bitmap) -> Option<(TextureKey, Arc<GpuTexture>)> {
+    // The decode the CPU keeps is capped for models, and a HUD draws its
+    // bitmaps near their size on a whole screen (Reach's compass strip is
+    // 3072 wide). Text the HUD lays out itself, or a recoloured decode, has
+    // no stored blocks.
+    let stored = render_method_submit::stored_blocks_texture(image, *texels, false);
+    let mut get = |(key, source)| {
+        let wanted = MaterialTexture { key, sampler: SamplerState::wrap(), source };
+        match caches.textures.get_or_upload_now(gpu, &wanted, TextureKind::D2) {
+            Ok((made, true, _)) => Some((wanted.key, made)),
+            _ => None,
+        }
+    };
+    stored.and_then(&mut get).or_else(|| {
+        let source = DecodedSource { image: Arc::clone(image), texels: *texels, mips: mips.clone() };
+        get((TextureKey::new(&format!("{DECODED_TAG} {:x}>\\{texels:?}", arc_id(image)), 0), Arc::new(source)))
     })
 }
 
 impl HudRenderer {
-    /// Whether this was made for `gpu`'s device and the target `format`: a
-    /// device recovered after one was lost needs another.
-    pub fn fits(&self, gpu: &Gpu, format: wgpu::TextureFormat) -> bool {
-        Arc::ptr_eq(&self.gpu.device, &gpu.device) && self.target == format
-    }
-
-    pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
-        let gpu = gpu.clone();
-        let blank = blank_texture(&gpu);
+    pub fn new(gpu: &Gpu) -> Self {
         Self {
-            target: format,
-            notes: Vec::new(),
             passes: HashMap::new(),
-            textures: HashMap::new(),
+            texture_groups: HashMap::new(),
+            uniform_layouts: [false, true].map(|with_pass| uniform_layout(gpu, with_pass)),
             frame: 0,
-            blank,
-            samplers: [false, true]
-                .into_iter()
-                .flat_map(|repeats| [false, true].map(|crisp| Sampling { repeats, crisp }))
-                .map(|sampling| (sampling, sampler(&gpu, sampling)))
-                .collect(),
             views: HashMap::new(),
             alignment: u64::from(gpu.limits.min_uniform_buffer_offset_alignment).max(16),
-            gpu,
+            refused: HashSet::new(),
+            waiting: false,
+            notes: Vec::new(),
         }
     }
 
-    /// The pass a quad draws with, made the first time it is asked for
+    /// Let go of the closed tab `owner`'s views, and of the bind groups,
+    /// which hold their textures: another tab's are made again on its next
+    /// frame.
+    pub fn release(&mut self, owner: u64) {
+        let before = self.views.len();
+        self.views.retain(|_, view| view.owner != Some(owner));
+        if self.views.len() != before {
+            self.texture_groups.clear();
+        }
+    }
+
+    /// The pass a quad draws with, made ready the first time it is asked for
     /// (`name` for a message if it can't be).
-    fn pass(&mut self, name: &str, source: &Arc<HudPass>) -> Option<&mut PassGpu> {
+    fn pass(&mut self, gpu: &Gpu, caches: &mut ResourceCaches, name: &str, source: &Arc<HudPass>) -> Option<Arc<PassGpu>> {
         let frame = self.frame;
-        let (gpu, notes) = (&self.gpu, &mut self.notes);
+        let (layouts, notes) = (&self.uniform_layouts, &mut self.notes);
         let entry = self.passes.entry(arc_id(source)).or_insert_with(|| {
-            let made = make_pass(gpu, source);
+            let made = make_pass(gpu, caches, layouts, source);
             if let Err(error) = &made {
                 notes.push(format!("HUD pass {name}: {error}"));
             }
-            PassEntry { made, used: frame }
+            PassEntry { made: made.map(Arc::new), used: frame }
         });
         entry.used = frame;
-        entry.made.as_mut().ok()
+        entry.made.as_ref().ok().cloned()
     }
 
-    /// A quad's bitmap on the GPU, uploaded the first time it is asked for.
-    fn texture(&mut self, quad: &HudQuad) -> Option<wgpu::TextureView> {
-        let image = quad.image.as_ref()?;
-        self.texture_of(&image.bitmap)
+    /// `pass`'s pipeline for `blend`, or `None` while a worker builds it (or
+    /// where it can't be built, which is noted once).
+    fn pipeline(&mut self, caches: &ResourceCaches, pass: &Arc<PassGpu>, blend: Blend, format: wgpu::TextureFormat) -> Option<Arc<wgpu::RenderPipeline>> {
+        let key = PipelineKey {
+            vertex: pass.ids[0],
+            fragment: Some(pass.ids[1]),
+            layout: CHUD_LAYOUT,
+            targets: target_id(format),
+            // Over a picture that stays opaque: some shaders leave in their
+            // alpha what their blend reads, not how solid they are.
+            state: PassState {
+                blend: [BlendKey::new(blend_state(blend)); 4],
+                write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4],
+                ..PassState::default()
+            },
+        };
+        let built = Arc::clone(pass);
+        match caches.pipelines.get_or_request_first(&key, move || built.desc(format)) {
+            PipelineState::Ready(pipeline) => Some(pipeline),
+            PipelineState::Pending => {
+                self.waiting = true;
+                None
+            }
+            PipelineState::Failed(why) => {
+                if self.refused.insert(key) {
+                    self.notes.push(format!("a HUD pipeline ({blend:?}): {why}"));
+                }
+                None
+            }
+        }
     }
 
-    /// The bitmap on the GPU, uploaded the first time it is asked for.
-    fn texture_of(&mut self, bitmap: &Gen3Bitmap) -> Option<wgpu::TextureView> {
-        let (decoded, texels, mips) = bitmap;
-        let frame = self.frame;
-        let gpu = &self.gpu;
-        let texture = self.textures.entry(arc_id(decoded)).or_insert_with(|| HudTexture {
-            _image: Arc::clone(decoded),
-            view: upload_stored(gpu, decoded, *texels).or_else(|| upload_image(gpu, decoded, *texels, mips.as_deref())),
-            used: frame,
+    /// The bind group of `pass`'s textures for `quad` (its bitmap, and a
+    /// Halo 2 shader's own in `maps`), made the first time it is asked for.
+    fn textures(
+        &mut self,
+        gpu: &Gpu,
+        caches: &mut ResourceCaches,
+        pass: &PassGpu,
+        quad: &HudQuad,
+        maps: Option<&Arc<[ShaderMap]>>,
+        sampling: Sampling,
+    ) -> Option<Arc<wgpu::BindGroup>> {
+        let image = quad.image.as_ref().map(|image| &image.bitmap);
+        let key = (arc_id(&pass.source), image.map(|bitmap| arc_id(&bitmap.0)), maps.map(arc_id), sampling);
+        if let Some(found) = self.texture_groups.get_mut(&key) {
+            found.used = self.frame;
+            for texture in &found.textures {
+                caches.textures.store.get(texture);
+            }
+            return Some(Arc::clone(&found.group));
+        }
+        let widget = image.and_then(|bitmap| texture(gpu, caches, bitmap));
+        let own: Vec<(u32, (TextureKey, Arc<GpuTexture>))> =
+            maps.into_iter().flat_map(|maps| maps.iter()).filter_map(|map| Some((map.slot, texture(gpu, caches, &map.bitmap)?))).collect();
+        // What a quad with no bitmap samples.
+        let blank = caches.textures.white_of(gpu, TextureKind::D2)?;
+        let sampler = caches.samplers.get(gpu, sampler_state(sampling));
+        let shown = widget.as_ref().map_or(&blank, |(_, texture)| texture);
+        let group = Arc::new(texture_group(gpu, pass, shown, &own, &sampler));
+        let textures = widget.into_iter().chain(own.into_iter().map(|(_, map)| map)).map(|(key, _)| key).collect();
+        self.texture_groups.insert(key, TextureGroup {
+            group: Arc::clone(&group),
+            _image: image.map(|bitmap| Arc::clone(&bitmap.0)),
+            _maps: maps.cloned(),
+            textures,
+            used: self.frame,
         });
-        texture.used = frame;
-        texture.view.clone()
+        Some(group)
+    }
+
+    /// Whether the last prepared frame left nothing out for a pipeline still
+    /// being built.
+    pub fn settled(&self) -> bool {
+        !self.waiting
     }
 
     /// What couldn't be made since this was last asked: a pass or pipeline
@@ -263,33 +370,26 @@ impl HudRenderer {
         std::mem::take(&mut self.notes)
     }
 
-    /// Writes `call`'s uniforms and meshes, and makes what its draws bind.
-    pub fn prepare(&mut self, call: &HudFrame<'_>) {
+    /// Writes `call`'s uniforms and meshes, and takes what its draws bind from
+    /// `caches`.
+    pub fn prepare(&mut self, gpu: &Gpu, caches: &mut ResourceCaches, call: &HudFrame<'_>) {
         let frame = call.frame;
+        self.waiting = false;
         self.frame = frame;
         self.views.retain(|_, view| view.last_frame + VIEW_KEEP_FRAMES >= frame);
-        // What no view has drawn with for a while leaves the GPU, and the
-        // bind groups made over it go with it.
-        let before = (self.passes.len(), self.textures.len());
+        // What no view has drawn with for a while goes, and with it the
+        // decodes only it drew: an edited HUD's text is made again at every
+        // change.
         self.passes.retain(|_, pass| pass.used + GPU_KEEP_FRAMES >= frame);
-        self.textures.retain(|_, texture| texture.used + GPU_KEEP_FRAMES >= frame);
-        if before.0 != self.passes.len() {
-            let passes = &self.passes;
-            for view in self.views.values_mut() {
-                view.groups.retain(|id, _| passes.contains_key(id));
+        self.texture_groups.retain(|_, group| {
+            let keep = group.used + GPU_KEEP_FRAMES >= frame;
+            if !keep {
+                for key in group.textures.iter().filter(|key| key.tag.starts_with(DECODED_TAG)) {
+                    caches.textures.store.evict(key);
+                }
             }
-        }
-        if before.1 != self.textures.len() {
-            let textures = &self.textures;
-            for pass in self.passes.values_mut().filter_map(|pass| pass.made.as_mut().ok()) {
-                pass.texture_groups.retain(|(bitmap, ..), _| bitmap.is_none_or(|id| textures.contains_key(&id)));
-            }
-            // A Halo 2 shader's own bitmaps aren't in the key by image, so
-            // its groups are made again.
-            for pass in self.passes.values_mut().filter_map(|pass| pass.made.as_mut().ok()) {
-                pass.texture_groups.retain(|(_, _, maps), _| maps.is_none());
-            }
-        }
+            keep
+        });
         let whole = call.whole;
         let target = call.target.map(|side| side as f32);
         // The part of the screen in view, inside the target: a viewport
@@ -305,47 +405,39 @@ impl HudRenderer {
         let mut vertices: Vec<f32> = Vec::new();
         let mut planned = Vec::new();
         if let Some(viewport) = viewport {
-            self.plan(call, whole, viewport, &mut uniforms, &mut vertices, &mut planned);
+            self.plan(gpu, caches, call, viewport, &mut uniforms, &mut vertices, &mut planned);
         }
-        let queue = Arc::clone(&self.gpu.queue);
-        let view = self.view(call.view, uniforms.len() as u64, (vertices.len() * 4) as u64);
+        let view = self.view(gpu, call.view, uniforms.len() as u64, (vertices.len() * 4) as u64);
         view.last_frame = frame;
+        view.owner = call.owner;
         view.viewport = viewport;
         if !uniforms.is_empty() {
-            queue.write_buffer(&view.uniforms, 0, &uniforms);
+            gpu.queue.write_buffer(&view.uniforms, 0, &uniforms);
         }
         if !vertices.is_empty() {
             let bytes: Vec<u8> = vertices.iter().flat_map(|value| value.to_ne_bytes()).collect();
-            queue.write_buffer(&view.vertices, 0, &bytes);
+            gpu.queue.write_buffer(&view.vertices, 0, &bytes);
         }
         // The uniform bind groups, over this view's buffer.
-        let mut draws = Vec::with_capacity(planned.len());
-        for plan in planned {
-            let Some(PassEntry { made: Ok(pass), .. }) = self.passes.get(&plan.key) else {
-                continue;
-            };
-            let view = self.views.get_mut(&call.view).expect("made above");
-            let group = view
-                .groups
-                .entry(plan.key)
-                .or_insert_with(|| Arc::new(uniform_group(&self.gpu, pass, &view.uniforms)))
-                .clone();
-            draws.push(Draw {
+        let layouts = &self.uniform_layouts;
+        let Some(view) = self.views.get_mut(&call.view) else { return };
+        let (groups, buffer) = (&mut view.groups, &view.uniforms);
+        view.draws = planned
+            .into_iter()
+            .map(|plan| Draw {
                 pipeline: plan.pipeline,
-                uniforms: group,
+                uniforms: Arc::clone(
+                    groups.entry(plan.block).or_insert_with(|| Arc::new(uniform_group(gpu, &layouts[usize::from(plan.block > 0)], plan.block, buffer))),
+                ),
                 offsets: plan.offsets,
                 textures: plan.textures,
                 vertices: plan.vertices,
-            });
-        }
-        if let Some(view) = self.views.get_mut(&call.view) {
-            view.draws = draws;
-        }
+            })
+            .collect();
     }
 
     /// The view's buffers, grown to hold `uniforms` and `vertices` bytes.
-    fn view(&mut self, id: u64, uniforms: u64, vertices: u64) -> &mut View {
-        let gpu = &self.gpu;
+    fn view(&mut self, gpu: &Gpu, id: u64, uniforms: u64, vertices: u64) -> &mut View {
         let buffer = |label, size: u64, usage| {
             gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -361,6 +453,7 @@ impl HudRenderer {
             draws: Vec::new(),
             viewport: None,
             last_frame: 0,
+            owner: None,
         });
         if view.uniforms.size() < uniforms {
             view.uniforms = buffer("hud uniforms", uniforms, wgpu::BufferUsages::UNIFORM);
@@ -373,7 +466,18 @@ impl HudRenderer {
     }
 
     /// Each quad's uniforms and mesh, and what its draw binds.
-    fn plan(&mut self, call: &HudFrame<'_>, whole: Pixels, viewport: Pixels, uniforms: &mut Vec<u8>, vertices: &mut Vec<f32>, planned: &mut Vec<Planned>) {
+    #[allow(clippy::too_many_arguments)]
+    fn plan(
+        &mut self,
+        gpu: &Gpu,
+        caches: &mut ResourceCaches,
+        call: &HudFrame<'_>,
+        viewport: Pixels,
+        uniforms: &mut Vec<u8>,
+        vertices: &mut Vec<f32>,
+        planned: &mut Vec<Planned>,
+    ) {
+        let whole = call.whole;
         let scene = call.scene;
         let screen = [whole[2], whole[3]];
         let [area_left, area_top, area_width, area_height] = safe_area(screen, &scene.curvature);
@@ -401,45 +505,18 @@ impl HudRenderer {
                 _ => ("<bitmaps>", bitmaps),
             };
             let is_bitmaps = Arc::ptr_eq(source, bitmaps);
-            let texture = self.texture(quad);
-            // A Halo 2 shader's own bitmaps, by sampler slot.
-            let maps: Vec<(u32, wgpu::TextureView)> = match (&quad.maps, is_bitmaps) {
-                (Some(maps), false) => maps
-                    .maps
-                    .iter()
-                    .filter_map(|map| Some((map.slot, self.texture_of(&map.bitmap)?)))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let maps_key = quad.maps.as_ref().filter(|_| !is_bitmaps).map(|maps| Arc::clone(&maps.key));
-            let wraps = quad.wraps;
-            let bitmap_key = quad.image.as_ref().filter(|_| texture.is_some()).map(|image| arc_id(&image.bitmap.0));
-            let target = self.target;
-            let sampling = Sampling { repeats: wraps, crisp: scene.crisp_pixels };
-            let sampler = self.samplers[&sampling].clone();
-            let blank = self.blank.clone();
-            let gpu = self.gpu.clone();
-            let alignment = self.alignment;
-            let Some(pass) = self.pass(key, source) else {
+            let Some(pass) = self.pass(gpu, caches, key, source) else {
                 continue;
             };
-            let pipeline = match pipeline(&gpu, pass, quad.blend, target) {
-                Ok(pipeline) => pipeline,
-                Err(error) => {
-                    if !error.is_empty() {
-                        self.notes.push(error);
-                    }
-                    continue;
-                }
+            // Both asked for at once, so one is ready by the other.
+            let pipeline = self.pipeline(caches, &pass, quad.blend, call.format);
+            let maps = quad.maps.as_ref().filter(|_| !is_bitmaps);
+            let sampling = Sampling { repeats: quad.wraps, crisp: scene.crisp_pixels };
+            let textures = self.textures(gpu, caches, &pass, quad, maps, sampling);
+            let (Some(pipeline), Some(textures)) = (pipeline, textures) else {
+                continue;
             };
-            let textures = pass
-                .texture_groups
-                .entry((bitmap_key, sampling, maps_key))
-                .or_insert_with(|| {
-                    let widget = texture.as_ref().unwrap_or(&blank);
-                    Arc::new(texture_group(&gpu, &pass.source, &pass.texture_layout, widget, &maps, &sampler))
-                })
-                .clone();
+            let alignment = self.alignment;
             // The pass's own block, then the HUD's.
             let mut offsets = Vec::with_capacity(2);
             if let Some(block) = &pass.source.interface.block {
@@ -533,7 +610,8 @@ impl HudRenderer {
                 }));
             }
             let last = (vertices.len() / VERTEX_FLOATS) as u32;
-            planned.push(Planned { key: arc_id(source), pipeline, offsets, textures, vertices: first..last });
+            let block = source.interface.block.as_ref().map_or(0, |block| block.size);
+            planned.push(Planned { block, pipeline, offsets, textures, vertices: first..last });
         }
     }
 
@@ -558,8 +636,8 @@ impl HudRenderer {
 
 /// A draw `plan` worked out, before its uniform bind group.
 struct Planned {
-    /// The pass's [`arc_id`].
-    key: usize,
+    /// The size of its pass's own block, 0 for none.
+    block: u32,
     pipeline: Arc<wgpu::RenderPipeline>,
     offsets: Vec<u32>,
     textures: Arc<wgpu::BindGroup>,
@@ -629,46 +707,46 @@ fn write_member(bytes: &mut [u8], block: &UniformBlock, name: &str, value: [f32;
 /// sampler in every sampler slot.
 fn texture_group(
     gpu: &Gpu,
-    pass: &HudPass,
-    layout: &wgpu::BindGroupLayout,
-    widget: &wgpu::TextureView,
-    maps: &[(u32, wgpu::TextureView)],
+    pass: &PassGpu,
+    widget: &GpuTexture,
+    maps: &[(u32, (TextureKey, Arc<GpuTexture>))],
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
-    let entries: Vec<wgpu::BindGroupEntry> = pass
-        .interface
+    let interface = &pass.source.interface;
+    let entries: Vec<wgpu::BindGroupEntry> = interface
         .textures
         .iter()
         .map(|texture| {
             // A Halo 2 stage names its sampler by register (`s1`).
             let slot = texture.name.strip_prefix('s').and_then(|slot| slot.parse().ok()).unwrap_or(texture.sampler_slot);
-            let view = maps.iter().find(|(map, _)| *map == slot).map_or(widget, |(_, view)| view);
-            wgpu::BindGroupEntry { binding: texture.binding, resource: wgpu::BindingResource::TextureView(view) }
+            let shown = maps.iter().find(|(map, _)| *map == slot).map_or(widget, |(_, (_, texture))| texture);
+            wgpu::BindGroupEntry { binding: texture.binding, resource: wgpu::BindingResource::TextureView(&shown.view) }
         })
         .chain(
-            pass.interface
-                .samplers
-                .iter()
-                .map(|slot| wgpu::BindGroupEntry { binding: slot.binding, resource: wgpu::BindingResource::Sampler(sampler) }),
+            interface.samplers.iter().map(|slot| wgpu::BindGroupEntry { binding: slot.binding, resource: wgpu::BindingResource::Sampler(sampler) }),
         )
         .collect();
-    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("hud textures"), layout, entries: &entries })
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("hud textures"), layout: &pass.textures, entries: &entries })
 }
 
-/// The pass's block and the HUD's, over a view's uniform buffer.
-fn uniform_group(gpu: &Gpu, pass: &PassGpu, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
-    let mut entries = Vec::with_capacity(2);
-    if let Some(block) = &pass.source.interface.block {
-        entries.push(wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: wgpu::BufferSize::new(u64::from(block.size)) }),
-        });
-    }
-    entries.push(wgpu::BindGroupEntry {
-        binding: 1,
-        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: wgpu::BufferSize::new(HUD_BLOCK_BYTES) }),
-    });
-    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("hud uniforms"), layout: &pass.uniform_layout, entries: &entries })
+/// The HUD's block over a view's uniform buffer, after a pass's own of `block`
+/// bytes where it has one.
+fn uniform_group(gpu: &Gpu, layout: &wgpu::BindGroupLayout, block: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
+    let bound = |binding, size| wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: wgpu::BufferSize::new(size) }),
+    };
+    let entries = [bound(0, u64::from(block)), bound(1, HUD_BLOCK_BYTES)];
+    let entries = if block > 0 { &entries[..] } else { &entries[1..] };
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("hud uniforms"), layout, entries })
+}
+
+/// A target of `format` alone, as the pipeline cache keys it.
+fn target_id(format: wgpu::TextureFormat) -> TargetSetId {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    format.hash(&mut hasher);
+    TargetSetId(hasher.finish() as u32)
 }
 
 /// The vertex attribute a stage input of `semantic` and `ty` reads.
@@ -690,87 +768,32 @@ fn attribute(semantic: &str, location: u32, ty: ValueType) -> Result<wgpu::Verte
     Ok(wgpu::VertexAttribute { format, offset, shader_location: location })
 }
 
-fn make_pass(gpu: &Gpu, source: &Arc<HudPass>) -> Result<PassGpu, String> {
+fn make_pass(gpu: &Gpu, caches: &mut ResourceCaches, uniforms: &[Arc<wgpu::BindGroupLayout>; 2], source: &Arc<HudPass>) -> Result<PassGpu, String> {
     let interface = &source.interface;
     if !interface.buffers.is_empty() {
         return Err("a HUD pass reading storage buffers".to_owned());
     }
-    let buffers = interface
-        .attributes
-        .iter()
-        .map(|input| attribute(&input.semantic, input.location, input.ty))
-        .collect::<Result<Vec<_>, _>>()?;
-    let made = with_error_scope(gpu, || {
-        let device = &gpu.device;
-        let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        let uniform = |binding, size: u64| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: both,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: wgpu::BufferSize::new(size),
-            },
-            count: None,
-        };
-        let mut uniforms = Vec::with_capacity(2);
-        if let Some(block) = &interface.block {
-            uniforms.push(uniform(0, u64::from(block.size)));
-        }
-        uniforms.push(uniform(1, HUD_BLOCK_BYTES));
-        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("hud uniforms"), entries: &uniforms });
-        let mut textures = Vec::new();
-        for texture in &interface.textures {
-            if texture.kind != TextureKind::D2 {
-                return Err(format!("a {:?} texture, {}", texture.kind, texture.name));
-            }
-            textures.push(wgpu::BindGroupLayoutEntry {
-                binding: texture.binding,
-                visibility: both,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            });
-        }
-        for sampler in &interface.samplers {
-            textures.push(wgpu::BindGroupLayoutEntry {
-                binding: sampler.binding,
-                visibility: both,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            });
-        }
-        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("hud textures"), entries: &textures });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("hud pass"),
-            bind_group_layouts: &[Some(&uniform_layout), Some(&texture_layout)],
-            immediate_size: 0,
-        });
-        let module = |label, text: &str, stage| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Glsl { shader: text.into(), stage, defines: &[] },
-            })
-        };
-        let vertex = module("hud vertex", &source.vertex, wgpu::naga::ShaderStage::Vertex);
-        let pixel = module("hud pixel", &source.pixel, wgpu::naga::ShaderStage::Fragment);
-        Ok((uniform_layout, texture_layout, layout, vertex, pixel))
-    })
-    .map_err(|error| error.to_string())??;
-    let (uniform_layout, texture_layout, layout, vertex, pixel) = made;
+    if let Some(texture) = interface.textures.iter().find(|texture| texture.kind != TextureKind::D2) {
+        return Err(format!("a {:?} texture, {}", texture.kind, texture.name));
+    }
+    let attributes =
+        interface.attributes.iter().map(|input| attribute(&input.semantic, input.location, input.ty)).collect::<Result<Vec<_>, _>>()?;
+    let kinds: Vec<TextureKind> = interface.textures.iter().map(|texture| texture.kind).collect();
+    let slots: Vec<u32> = interface.textures.iter().map(|texture| texture.sampler_slot).collect();
+    let stage = |label, text: &str, fragment| ShaderStage {
+        label,
+        source: StageSource::Glsl { source: Arc::from(text), fragment },
+        entry: "main".to_owned(),
+    };
+    let (vertex, pixel) = (stage("hud vertex", &source.vertex, false), stage("hud pixel", &source.pixel, true));
     Ok(PassGpu {
         source: Arc::clone(source),
-        uniform_layout,
-        texture_layout,
-        layout,
+        ids: [vertex.id(), pixel.id()],
         vertex,
         pixel,
-        buffers,
-        pipelines: HashMap::new(),
-        texture_groups: HashMap::new(),
+        uniforms: Arc::clone(&uniforms[usize::from(interface.block.is_some())]),
+        textures: Arc::clone(&caches.shaders.standard_layout_slotted(gpu, &kinds, &slots, 0, 0).groups[1]),
+        attributes,
     })
 }
 
@@ -799,131 +822,69 @@ fn gen3_blend_state(mode: AlphaBlendMode) -> Option<wgpu::BlendState> {
     }
 }
 
-/// The pass's pipeline for `blend` (over a picture that stays opaque: some
-/// shaders leave in their alpha what their blend reads, not how solid they
-/// are), made the first time it is asked for.
-fn pipeline(gpu: &Gpu, pass: &mut PassGpu, blend: Blend, target: wgpu::TextureFormat) -> Result<Arc<wgpu::RenderPipeline>, String> {
-    if let Some(made) = pass.pipelines.get(&blend) {
-        // It was said when it failed.
-        return made.clone().ok_or_else(String::new);
-    }
-    let made = with_error_scope(gpu, || {
-        gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("hud quad"),
-            layout: Some(&pass.layout),
-            vertex: wgpu::VertexState {
-                module: &pass.vertex,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: VERTEX_BYTES,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &pass.buffers,
-                })],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &pass.pixel,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: target, blend: blend_state(blend), write_mask: wgpu::ColorWrites::COLOR })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
-    });
-    let made = made.map(Arc::new).map_err(|error| format!("a HUD pipeline ({blend:?}): {error}"));
-    pass.pipelines.insert(blend, made.as_ref().ok().cloned());
-    made
-}
-
-/// A white pixel, for a quad with no bitmap.
-fn blank_texture(gpu: &Gpu) -> wgpu::TextureView {
-    let size = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("hud blank"),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) };
-    gpu.queue.write_texture(texture.as_image_copy(), &[255; 4], layout, size);
-    texture.create_view(&wgpu::TextureViewDescriptor::default())
-}
-
-/// A game bitmap's own blocks at their whole size, with the levels it
-/// stores, uploaded as stored and read as `texels` say: the decode the CPU
-/// keeps is capped for models, and a HUD draws its bitmaps near their size
-/// on a whole screen (Reach's compass strip is 3072 wide). `None` for an
-/// image with no stored blocks (text the HUD lays out itself, a recoloured
-/// decode).
-fn upload_stored(gpu: &Gpu, image: &Image, texels: ImageTexels) -> Option<wgpu::TextureView> {
-    use crate::cache::texture_cache::OwnedTexture;
-    use crate::rasterizer::rasterizer_textures::{TextureUpload, upload_raw, upload_texture};
-    let (_, source) = render_method_submit::stored_blocks_texture(image, texels, false)?;
-    let made = match source.load().ok()? {
-        OwnedTexture::Bitmap { format, kind, width, height, mips, srgb, order, bytes } => {
-            upload_texture(gpu, &TextureUpload { format, kind, width, height, mips, srgb, order, bytes: &bytes })
-        }
-        OwnedTexture::Raw { format, kind, width, height, mips, order, bytes } => {
-            upload_raw(gpu, format, kind, width, height, mips, order, &bytes)
-        }
-    };
-    made.ok().map(|texture| texture.view)
-}
+/// What a decoded image's [`TextureKey`] starts with.
+const DECODED_TAG: &str = "<hud image";
 
 /// A decoded image as a texture: with the mip levels its bitmap stores, up
 /// to the first that can't go up, or a chain made here where it stores none
 /// at all. A stored chain that's empty stays so: the HUD's double- and
 /// triple-sized art draws from its full size, as sharp as in game.
-fn upload_image(gpu: &Gpu, image: &Image, texels: ImageTexels, mips: Option<&[Image]>) -> Option<wgpu::TextureView> {
-    use crate::rasterizer::rasterizer_textures as textures;
-    let Image::Flat(base) = image else {
-        return None;
-    };
-    if !image.whole() || base.width == 0 || base.height == 0 {
-        return None;
-    }
-    let mut bytes = base.rgba.to_vec();
-    let mut levels = 1;
-    match mips {
-        Some(mips) => {
-            for mip in textures::whole_levels(image, mips) {
-                if let Image::Flat(mip) = mip {
-                    bytes.extend_from_slice(&mip.rgba);
+struct DecodedSource {
+    image: Arc<Image>,
+    texels: ImageTexels,
+    mips: Option<Arc<[Image]>>,
+}
+
+impl TextureSource for DecodedSource {
+    fn load(&self) -> Result<OwnedTexture, String> {
+        use crate::rasterizer::rasterizer_textures as textures;
+        let Image::Flat(base) = &*self.image else {
+            return Err("not a flat image".to_owned());
+        };
+        if !self.image.whole() || base.width == 0 || base.height == 0 {
+            return Err("an empty image".to_owned());
+        }
+        let mut bytes = base.rgba.to_vec();
+        let mut levels = 1;
+        match &self.mips {
+            Some(mips) => {
+                for mip in textures::whole_levels(&self.image, mips) {
+                    if let Image::Flat(mip) = mip {
+                        bytes.extend_from_slice(&mip.rgba);
+                        levels += 1;
+                    }
+                }
+            }
+            None => {
+                let (mut above, mut width, mut height) = (0, base.width, base.height);
+                while width > 1 || height > 1 {
+                    let (below, next_width, next_height) = textures::mip_below(&bytes[above..], width, height);
+                    above = bytes.len();
+                    bytes.extend_from_slice(&below);
+                    (width, height) = (next_width, next_height);
                     levels += 1;
                 }
             }
         }
-        None => {
-            let (mut above, mut width, mut height) = (0, base.width, base.height);
-            while width > 1 || height > 1 {
-                let (below, next_width, next_height) = textures::mip_below(&bytes[above..], width, height);
-                above = bytes.len();
-                bytes.extend_from_slice(&below);
-                (width, height) = (next_width, next_height);
-                levels += 1;
+        let format = match self.texels {
+            ImageTexels::Linear => wgpu::TextureFormat::Rgba8Unorm,
+            ImageTexels::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+            ImageTexels::Signed => {
+                bytes.iter_mut().for_each(|byte| *byte = byte.wrapping_sub(128));
+                wgpu::TextureFormat::Rgba8Snorm
             }
-        }
+        };
+        let side = |side| u32::try_from(side).map_err(|_| "an image past 32 bits a side".to_owned());
+        Ok(OwnedTexture::Raw {
+            format,
+            kind: TextureShape::D2,
+            width: side(base.width)?,
+            height: side(base.height)?,
+            mips: levels,
+            order: blam_tags::bitmap::SubresourceOrder::ChainMajor,
+            bytes,
+        })
     }
-    let format = match texels {
-        ImageTexels::Linear => wgpu::TextureFormat::Rgba8Unorm,
-        ImageTexels::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
-        ImageTexels::Signed => {
-            bytes.iter_mut().for_each(|byte| *byte = byte.wrapping_sub(128));
-            wgpu::TextureFormat::Rgba8Snorm
-        }
-    };
-    let (width, height) = (u32::try_from(base.width).ok()?, u32::try_from(base.height).ok()?);
-    textures::upload_raw(gpu, format, textures::TextureKind::D2, width, height, levels, blam_tags::bitmap::SubresourceOrder::ChainMajor, &bytes)
-        .ok()
-        .map(|texture| texture.view)
 }
 
 #[cfg(test)]

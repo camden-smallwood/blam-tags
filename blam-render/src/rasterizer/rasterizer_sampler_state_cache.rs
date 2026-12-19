@@ -18,6 +18,9 @@ pub enum Filter {
     Point,
     Bilinear,
     Trilinear,
+    /// Trilinear drawn smaller than its texels, point drawn larger: a HUD's
+    /// bitmaps shown as crisp squares.
+    TrilinearCrisp,
     Anisotropic,
 }
 
@@ -90,6 +93,7 @@ impl SamplerKey {
         let (mag, min, mip) = match self.filter {
             Filter::Point => (wgpu::FilterMode::Nearest, wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest),
             Filter::Bilinear => (wgpu::FilterMode::Linear, wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Nearest),
+            Filter::TrilinearCrisp => (wgpu::FilterMode::Nearest, wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear),
             Filter::Trilinear | Filter::Anisotropic => {
                 (wgpu::FilterMode::Linear, wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear)
             }

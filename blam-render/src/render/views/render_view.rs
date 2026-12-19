@@ -30,6 +30,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::interface::chud::chud_rasterizer::{HudFrame, HudRenderer};
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use crate::rasterizer::rasterizer_render_targets::DEPTH_COMPARE;
 use crate::rasterizer::rasterizer_render_targets::DEPTH_FORMAT;
@@ -241,6 +242,8 @@ pub struct ViewportResources {
     object_stats: HashMap<u64, FrameStats>,
     /// The editor overlay's renderer, made the first time a level draws one.
     overlay: Option<crate::render::render_debug::OverlayRenderer>,
+    /// The HUD views' renderer, made the first time one is drawn.
+    hud: Option<HudRenderer>,
     /// Asks for a repaint when a pipeline lands ([`Self::repaint_on_pipelines`]).
     repaint: Option<crate::rasterizer::rasterizer_states::DoneHook>,
     /// Texture decoders, when textures decode off the UI thread
@@ -399,6 +402,7 @@ impl ViewportResources {
             failed_draws: HashMap::new(),
             object_stats: HashMap::new(),
             overlay: None,
+            hud: None,
             repaint: None,
             decoders: 0,
             tag_host: None,
@@ -426,6 +430,9 @@ impl ViewportResources {
     pub fn release_owner(&mut self, owner: u64) -> Option<crate::cache::cache_budget::Released> {
         self.views.retain(|_, view| view.owner != Some(owner));
         self.forget_gone_views();
+        if let Some(hud) = &mut self.hud {
+            hud.release(owner);
+        }
         self.caches.as_mut().map(|caches| caches.release(owner))
     }
 
@@ -1138,6 +1145,34 @@ impl ViewportResources {
                 object.set_report(None, Some(failure.clone()), 0);
                 self.failed_draws.insert(object.draws_id, failure);
             }
+        }
+    }
+
+    /// Prepare a HUD view's frame, drawn inside the host's own pass by
+    /// [`Self::paint_hud`]; what of it couldn't be made, each said once.
+    pub fn prepare_hud(&mut self, frame: &HudFrame<'_>) -> Vec<String> {
+        self.release_queued();
+        let gpu = &self.gpu;
+        let caches = self.caches.get_or_insert_with(|| new_caches(gpu, self.repaint.as_ref(), self.decoders, self.tag_host.as_ref()));
+        let hud = self.hud.get_or_insert_with(|| HudRenderer::new(gpu));
+        caches.begin_frame();
+        caches.set_owner(frame.owner);
+        hud.prepare(gpu, caches, frame);
+        caches.set_owner(None);
+        caches.end_frame();
+        hud.take_notes()
+    }
+
+    /// Whether the last HUD frame drew everything it meant to.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hud_settled(&self) -> bool {
+        self.hud.as_ref().is_none_or(HudRenderer::settled)
+    }
+
+    /// Draw the HUD view `view`, last prepared, into `render_pass`.
+    pub fn paint_hud(&self, view: u64, render_pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(hud) = &self.hud {
+            hud.paint(view, render_pass);
         }
     }
 

@@ -444,6 +444,21 @@ impl TextureCache {
         self.get_or_upload_noting(gpu, texture, declared).map(|(made, filterable, _)| (made, filterable))
     }
 
+    /// [`Self::get_or_upload_noting`], loaded here rather than on a worker:
+    /// for a HUD, whose bitmaps and text are made again as it is edited, and
+    /// which would blink out for the frames a worker took.
+    pub fn get_or_upload_now(
+        &mut self,
+        gpu: &Gpu,
+        texture: &MaterialTexture,
+        declared: blam_shade::interface::TextureKind,
+    ) -> Result<(Arc<GpuTexture>, bool, Option<BindNote>), Refusal> {
+        let decoder = self.decoder.take();
+        let made = self.get_or_upload_noting(gpu, texture, declared);
+        self.decoder = decoder;
+        made
+    }
+
     /// `Self::get_or_upload_as`, with a note of what the binding was
     /// given in place of the whole texture. A texture array or cube bound
     /// where a 2D texture is declared binds its layer 0 (a cube's face +X)

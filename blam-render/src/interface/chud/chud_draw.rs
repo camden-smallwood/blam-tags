@@ -17,7 +17,7 @@ use blam_tags::render_method::AlphaBlendMode;
 use super::chud_load::HudArt;
 use super::chud_shader_definitions::HudPass;
 use super::chud_shaders_halo1::{ce_blend, ce_constants, ce_shader_file};
-use super::chud_shaders_halo2::ShaderMaps;
+use super::chud_shaders_halo2::ShaderMap;
 
 /// How a HUD draws its widgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -98,7 +98,7 @@ pub struct HudQuad {
     /// A Halo 2 or CE pass's constants, by register.
     pub constants: Vec<(u32, [f32; 4])>,
     /// A Halo 2 shader's own bitmaps, on the slots they sample from.
-    pub maps: Option<ShaderMaps>,
+    pub maps: Option<Arc<[ShaderMap]>>,
     /// `no curvature (and on top)`: drawn flat.
     pub flat: bool,
     /// Its animation slides it along its bitmap, which repeats across.
@@ -537,7 +537,7 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
                     (None, Some(look)) => ce_constants(look, values.of(&widget.base)[0], quad.alpha),
                     (None, None) => Vec::new(),
                 },
-                maps: h2.filter(|shading| !shading.maps.maps.is_empty()).map(|shading| shading.maps.clone()),
+                maps: h2.filter(|shading| !shading.maps.is_empty()).map(|shading| Arc::clone(&shading.maps)),
                 flat: widget.base.flat || !curved,
                 wraps: quad.texture.is_some(),
                 extend: quad.extend,

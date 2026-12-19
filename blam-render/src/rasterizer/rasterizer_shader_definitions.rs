@@ -570,6 +570,9 @@ pub const PATCHY_FOG_LAYOUT: VertexLayoutId = VertexLayoutId(0x0314);
 /// corners come from `SV_VertexID` (`water_ripple_hlsl`'s
 /// `s_ripple_vertex_input` under DX11).
 pub const RIPPLE_LAYOUT: VertexLayoutId = VertexLayoutId(0x0315);
+/// A HUD quad's vertex (`interface::chud::chud_rasterizer`): what of it a
+/// pass reads is its vertex stage's own.
+pub const CHUD_LAYOUT: VertexLayoutId = VertexLayoutId(0x0316);
 
 /// The decorator shaders the kit ships (`shaders\decorator_*`), each a
 /// variant of `decorators.hlsl`.
