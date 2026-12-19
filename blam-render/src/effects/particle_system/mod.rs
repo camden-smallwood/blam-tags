@@ -534,6 +534,15 @@ impl ParticleSet {
         self.field.field_of_view = scale;
     }
 
+    /// Start a level set with the throttle used by its first location advance.
+    pub(crate) fn pre_roll(&mut self, time: f32, eye: Option<[f32; 3]>, throttle: blam_sim::effects::particles::ParticleThrottle) {
+        self.set_throttle(throttle);
+        match eye {
+            Some(eye) => self.advance_to(time, eye),
+            None => self.advance_still(time),
+        }
+    }
+
     /// Run everything to `time` seen from `still_eye` off its place (whole
     /// detail for unset LODs).
     pub fn advance_still(&mut self, time: f32) {

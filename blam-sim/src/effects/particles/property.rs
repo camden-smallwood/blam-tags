@@ -143,15 +143,19 @@ pub struct ParticleState {
 /// `c_particle_system_definition::calc_lod_amount`: distances in, out, and how
 /// far each fades over. None for `lod always 1.0`.
 pub fn lod_amount(lod: Option<[f32; 4]>, distance: f32) -> f32 {
+    lod_amount_with(lod, distance, |gap, feather| gap / feather)
+}
+
+fn lod_amount_with(lod: Option<[f32; 4]>, distance: f32, fade: impl Fn(f32, f32) -> f32) -> f32 {
     let Some([near, far, near_feather, far_feather]) = lod else {
         return 1.0;
     };
     if distance <= near || distance >= far {
         0.0
     } else if distance < near + near_feather {
-        (distance - near) / near_feather
+        fade(distance - near, near_feather)
     } else if distance > far - far_feather {
-        (far - distance) / far_feather
+        fade(far - distance, far_feather)
     } else {
         1.0
     }
@@ -167,6 +171,9 @@ pub enum LodScaling {
     /// Sapien `sub_14093CF90`, Halo 4 MCC Sapien `sub_140A53840`: flag bit 3).
     #[default]
     Distance,
+    /// ODST MCC scales the whole distance and does not test `lod same in
+    /// splitscreen` (Sapien `0x140753A10`, atlas_tag_test `0x14067F900`).
+    ScaledDistance,
     /// Halo 3 MCC: `LOD in` stays where it is and only the band above it is
     /// divided by `k` (out at `in + (out - in) / k`, each feather over
     /// `feather / k`); `lod same in splitscreen` is not read (halo3.dll
@@ -182,6 +189,12 @@ impl LodScaling {
     pub fn lod_amount(self, lod: Option<[f32; 4]>, distance: f32, scale: f32, unscaled: bool) -> f32 {
         match self {
             Self::Distance => lod_amount(lod, if unscaled { distance } else { distance * scale }),
+            Self::ScaledDistance => lod_amount_with(lod, distance * scale, |gap, feather| {
+                // ODST postprocess stores 1 as the inverse of a tiny
+                // feather, without changing the distance used for the gate.
+                let inverse = if feather.abs() < super::rules::POSTPROCESS_EPSILON { 1.0 } else { feather.recip() };
+                gap * inverse
+            }),
             Self::Band => {
                 let band = lod.map(|[near, far, near_feather, far_feather]| {
                     [near, near + (far - near) / scale, near_feather / scale, far_feather / scale]
@@ -490,5 +503,33 @@ mod tests {
         );
         // The control: the distance rule leaves an unscaled system's distance alone.
         assert_eq!(LodScaling::Distance.lod_amount(lod, 6.0, K, true), lod_amount(lod, 6.0));
+    }
+
+    #[test]
+    fn odst_scales_the_whole_lod_distance_even_with_lod_same_in_splitscreen() {
+        use blam_tags::game::GameId;
+        use crate::game::game_rules::SimRules;
+
+        let scaling = SimRules::of_game(Some(GameId::Halo3Odst)).particles.lod_scaling;
+        let lod = Some([8.0, 24.0, 4.0, 4.0]);
+        for unscaled in [false, true] {
+            for (distance, expected) in [(4.0, 0.0), (5.0, 0.5), (6.0, 1.0), (11.0, 0.5), (12.0, 0.0)] {
+                assert_eq!(scaling.lod_amount(lod, distance, 2.0, unscaled), expected);
+            }
+        }
+        assert_eq!(scaling.lod_amount(None, 100.0, 2.0, true), 1.0, "`lod always 1.0`");
+    }
+
+    #[test]
+    fn odst_uses_the_authored_near_gate_with_the_postprocessed_inverse_feather() {
+        use super::super::rules::odst_baked_lod;
+
+        let lod = odst_baked_lod([0.0; 4], false, std::iter::empty());
+        assert_eq!(lod, [0.0, 20.0, 0.0, 5.0]);
+        assert_eq!(LodScaling::ScaledDistance.lod_amount(Some(lod), 0.125, 1.0, false), 1.0);
+
+        let delta = 0.000_05;
+        let lod = odst_baked_lod([0.0, 20.0, delta, 5.0], false, std::iter::empty());
+        assert_eq!(LodScaling::ScaledDistance.lod_amount(Some(lod), delta / 2.0, 1.0, false), delta / 2.0);
     }
 }

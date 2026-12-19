@@ -287,6 +287,14 @@ pub fn baked_lod(
     baked_lod_with(raw, any_camera, rates, GEN3_LOD)
 }
 
+/// ODST's `c_particle_system_definition::postprocess` (atlas_tag_test
+/// `0x14067F1D0`) keeps the feather deltas used for the LOD gates separate
+/// from their inverses. `LodScaling::ScaledDistance` calculates the inverses
+/// when it evaluates a fade.
+pub(super) fn odst_baked_lod(raw: [f32; 4], any_camera: bool, rates: impl Iterator<Item = f32>) -> [f32; 4] {
+    baked_lod_with(raw, any_camera, rates, LodDefaults { unset_feather_is_one: false, ..GEN3_LOD })
+}
+
 /// What Reach tool's postprocesses take as nothing.
 pub const POSTPROCESS_EPSILON: f32 = 0.0001;
 

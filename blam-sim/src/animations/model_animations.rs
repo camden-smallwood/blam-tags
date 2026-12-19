@@ -9,6 +9,8 @@
 //! The functions take the tag the object names its graph from: a `.model`
 //! (a later object's, which the caller finds), or a Halo CE object.
 
+use std::borrow::Borrow;
+
 use blam_tags::paths::tag_ref_path;
 use blam_tags::{Animation, AnimationGraph, JmaKind, Skeleton, TagFile};
 
@@ -47,12 +49,19 @@ pub fn list_model_animations(read: ReadTag<'_>, model: &TagFile) -> Result<Vec<P
 /// A model's graph, then each `parent animation graph` above it. A parent
 /// that will not load ends the chain rather than losing the graph's own list.
 pub fn load_graph_chain(read: ReadTag<'_>, first: &str) -> Result<Vec<TagFile>, String> {
-    let load = |path: &str| read(path, "model_animation_graph", *b"jmad");
+    read_graph_chain(first, |path| read(path, "model_animation_graph", *b"jmad").map_err(|error| error.to_string()))
+}
+
+/// Walk the same chain when the caller holds shared tags.
+pub(crate) fn read_graph_chain<T: Borrow<TagFile>>(
+    first: &str,
+    load: impl Fn(&str) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
     let mut seen = vec![first.to_owned()];
-    let mut chain = vec![load(first).map_err(|error| error.to_string())?];
+    let mut chain = vec![load(first)?];
     loop {
         let parent = chain.last().and_then(|jmad| {
-            let parent = Animation::new(jmad).ok()?.parent()?.to_owned();
+            let parent = Animation::new(jmad.borrow()).ok()?.parent()?.to_owned();
             (!seen.contains(&parent)).then_some(parent)
         });
         let Some(jmad) = parent.and_then(|parent| {
@@ -122,7 +131,7 @@ pub fn nodes_by_name(layer: &Skeleton, base: &Skeleton) -> Vec<Option<usize>> {
 /// against that graph's skeleton and reaches `pose` by node name.
 fn lay_over(
     pose: &mut blam_tags::Pose,
-    chain: &[TagFile],
+    chain: &[&TagFile],
     animations: &[Animation<'_>],
     base_graph: usize,
     skeleton: &Skeleton,
@@ -140,7 +149,7 @@ fn lay_over(
     let (layer_skeleton, to_base) = if graph == base_graph {
         (skeleton, None)
     } else {
-        let Some(tag) = chain.get(graph) else {
+        let Some(&tag) = chain.get(graph) else {
             return;
         };
         own_skeleton = Skeleton::from_tag(tag);
@@ -212,19 +221,30 @@ pub fn decode_held_animation(
         .get(animation_index)
         .copied()
         .ok_or("The graph no longer lists this animation.")?;
-    // An inherited clip decodes against the graph that holds it, and reaches
-    // the model by node name.
-    let (jmad, animation) = (&chain[graph], &animations[graph]);
-    let skeleton = Skeleton::from_tag(jmad);
     let render_tag = tag_ref_path(&root, "render model").and_then(|reference| {
         read(&reference, "render_model", *b"mode").ok()
     });
+    let chain: Vec<_> = chain.iter().collect();
+    decode_graph_animation(&chain, &animations, (graph, animation_index), render_tag.as_ref(), layers)
+}
+
+/// Decode a graph-local row selected from this chain, against its owner's
+/// skeleton, with defaults from the model's render tag.
+pub(crate) fn decode_graph_animation(
+    chain: &[&TagFile],
+    animations: &[Animation<'_>],
+    (graph, animation_index): (usize, usize),
+    render_tag: Option<&TagFile>,
+    layers: &[crate::units::unit_animation::PoseLayer],
+) -> Result<DecodedAnimationPose, String> {
+    let (jmad, animation) = (chain[graph], &animations[graph]);
+    let skeleton = Skeleton::from_tag(jmad);
     let object_space =
         blam_tags::extract::animation::additional_node_data_is_object_space(animation);
     let defaults = blam_tags::extract::animation::build_defaults(
         &skeleton,
         jmad,
-        render_tag.as_ref(),
+        render_tag,
         object_space,
     );
     let group = animation
@@ -298,12 +318,11 @@ pub fn decode_held_animation(
     if !layers.is_empty() {
         let left_arm = crate::units::unit_animation::left_arm_nodes(jmad);
         for layer in layers {
-            lay_over(&mut pose, &chain, &animations, graph, &skeleton, &left_arm, layer);
+            lay_over(&mut pose, chain, animations, graph, &skeleton, &left_arm, layer);
         }
     }
 
     let loop_frame = usize::try_from(group.loop_frame_index).unwrap_or(0);
-    let graphs: Vec<&TagFile> = chain[graph..].iter().collect();
     // The clip's root movement, for the root's speed (scene sound's
     // footstep gait); never folded into the drawn pose, which plays in
     // place. Only the base kinds carry movement (the JMA writer folds it
@@ -315,7 +334,7 @@ pub fn decode_held_animation(
         crate::animations::animation_pose::RootMovement::from_movement(&clip.movement)
     };
     Ok(DecodedAnimationPose {
-        solvers: crate::animations::animation_ik::solve::read_pose_solvers(&graphs, group),
+        solvers: crate::animations::animation_ik::solve::read_pose_solvers(&chain[graph..], group),
         movement,
         ..DecodedAnimationPose::new(&skeleton, &pose, loop_frame)
     })
@@ -385,24 +404,37 @@ pub fn decode_overlays_at_rest(
         .map(|jmad| Animation::new(jmad).map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
     let order = inherited_animation_order(&animations);
-    let jmad = &chain[0];
-    let skeleton = Skeleton::from_tag(jmad);
     let render_tag = tag_ref_path(&root, "render model").and_then(|reference| {
         read(&reference, "render_model", *b"mode").ok()
     });
+    let selected = overlays.iter().map(|overlay| {
+        order.get(overlay.animation_index).copied()
+            .map(|selection| (selection, overlay.ratio))
+            .ok_or("The graph no longer lists this animation.")
+    });
+    let chain: Vec<_> = chain.iter().collect();
+    decode_graph_overlays_at_rest(&chain, &animations, render_tag.as_ref(), selected)
+}
+
+/// Compose already-selected overlays on the model graph's default pose.
+pub(crate) fn decode_graph_overlays_at_rest(
+    chain: &[&TagFile],
+    animations: &[Animation<'_>],
+    render_tag: Option<&TagFile>,
+    overlays: impl IntoIterator<Item = Result<((usize, usize), f32), &'static str>>,
+) -> Result<DecodedAnimationPose, String> {
+    let jmad = chain[0];
+    let skeleton = Skeleton::from_tag(jmad);
     let object_space =
         blam_tags::extract::animation::additional_node_data_is_object_space(&animations[0]);
     let mut row = blam_tags::extract::animation::build_defaults(
         &skeleton,
         jmad,
-        render_tag.as_ref(),
+        render_tag,
         object_space,
     );
     for overlay in overlays {
-        let (graph, index) = order
-            .get(overlay.animation_index)
-            .copied()
-            .ok_or("The graph no longer lists this animation.")?;
+        let ((graph, index), ratio) = overlay?;
         let group = animations[graph]
             .get(index)
             .ok_or("The graph no longer lists this animation.")?;
@@ -418,7 +450,7 @@ pub fn decode_overlays_at_rest(
         let (layer_skeleton, to_base) = if graph == 0 {
             (&skeleton, None)
         } else {
-            own_skeleton = Skeleton::from_tag(&chain[graph]);
+            own_skeleton = Skeleton::from_tag(chain[graph]);
             let to_base = nodes_by_name(&own_skeleton, &skeleton);
             (&own_skeleton, Some(to_base))
         };
@@ -431,7 +463,7 @@ pub fn decode_overlays_at_rest(
                 .map(|at| at.and_then(|at| row.get(at).copied()).unwrap_or(blam_tags::NodeTransform::IDENTITY))
                 .collect(),
         };
-        let (frame, blend) = overlay_frame_at(usize::from(clip.frame_count), overlay.ratio);
+        let (frame, blend) = overlay_frame_at(usize::from(clip.frame_count), ratio);
         let last = usize::from(clip.frame_count.max(1)) - 1;
         let at = clip.runtime_overlay_frame(layer_skeleton, &layer_row, frame.min(last));
         let composed = if blend > 0.0 && frame < last {
@@ -470,8 +502,6 @@ pub fn lay_overlay_frame(
     skeleton_names: &[String],
     frames: &mut [Vec<crate::animations::animation_pose::PreviewNodeTransform>],
 ) -> Result<(), String> {
-    use crate::animations::animation_pose::PreviewNodeTransform;
-    use blam_tags::math::{RealPoint3d, RealQuaternion};
     let jmad_ref =
         tag_ref_path(&model.root(), "animation").ok_or("This model references no animation graph.")?;
     let chain = load_graph_chain(read, &jmad_ref)?;
@@ -483,7 +513,21 @@ pub fn lay_overlay_frame(
         .get(animation_index)
         .copied()
         .ok_or("The graph no longer lists this animation.")?;
-    let group = animations[graph].get(index).ok_or("The graph no longer lists this animation.")?;
+    lay_graph_overlay_frame(&chain[graph], &animations[graph], index, frame, skeleton_names, frames)
+}
+
+/// Lay an overlay already selected in its owning graph over the given rows.
+pub(crate) fn lay_graph_overlay_frame(
+    tag: &TagFile,
+    animation: &Animation<'_>,
+    index: usize,
+    frame: usize,
+    skeleton_names: &[String],
+    frames: &mut [Vec<crate::animations::animation_pose::PreviewNodeTransform>],
+) -> Result<(), String> {
+    use crate::animations::animation_pose::PreviewNodeTransform;
+    use blam_tags::math::{RealPoint3d, RealQuaternion};
+    let group = animation.get(index).ok_or("The graph no longer lists this animation.")?;
     let name = group.name.clone().unwrap_or_else(|| format!("animation {index}"));
     if group.blob.is_empty() {
         return Err(format!("{name}: no payload"));
@@ -492,7 +536,7 @@ pub fn lay_overlay_frame(
         return Err(format!("{name}: not an overlay"));
     }
     let clip = group.decode().map_err(|error| format!("{name}: {error}"))?;
-    let skeleton = Skeleton::from_tag(&chain[graph]);
+    let skeleton = Skeleton::from_tag(tag);
     let to_rows: Vec<Option<usize>> =
         skeleton.nodes.iter().map(|node| skeleton_names.iter().position(|other| *other == node.name)).collect();
     let frame = frame.min(usize::from(clip.frame_count.max(1)) - 1);

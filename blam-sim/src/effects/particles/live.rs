@@ -87,13 +87,13 @@ impl ParticleField {
         }
         if system.child {
             for run in self.instances.get(index).into_iter().flatten() {
+                let Some(lod) = self.draw_location_lod(system, run.origin, view.eye, run.lod) else { continue };
                 system.live_emitters_at(
                     &run.running,
                     (run.origin, run.axes, run.start, Some(run.terms())),
                     values,
-                    view,
                     time,
-                    self.seen.as_deref().map(|planes| (planes, 0.0)),
+                    (self.seen.as_deref().map(|planes| (planes, 0.0)), lod),
                     &mut draws,
                 );
             }
@@ -103,14 +103,14 @@ impl ParticleField {
             return draws;
         };
         let (origin, axes) = location(system, bones);
+        let Some(lod) = self.draw_location_lod(system, origin, view.eye, self.stepped_lod(index)) else { return draws };
         let cull = self.seen.as_deref().map(|planes| (planes, self.bounds.get(index).copied().flatten().map_or(0.0, |(_, radius)| radius)));
         system.live_emitters_at(
             running,
             (origin, axes, onset, None),
             values,
-            view,
             time,
-            cull,
+            (cull, lod),
             &mut draws,
         );
         draws
@@ -125,14 +125,13 @@ impl ParticleSystem {
         running: &[RunningEmitter],
         (origin, axes, onset, run): ([f32; 3], [[f32; 3]; 3], f32, Option<crate::effects::particles::sim::RunTerms>),
         values: Option<&FunctionValues>,
-        view: &ViewFrame,
         time: f32,
-        cull: crate::effects::particles::sim::DrawCull<'_>,
+        (cull, lod): (crate::effects::particles::sim::DrawCull<'_>, f32),
         draws: &mut Vec<LiveEmitter>,
     ) {
         let system = self;
         let look = &*system.look;
-        let location = system.location_state((origin, run), values, view.eye, time, onset);
+        let location = crate::effects::particles::sim::resting_state_with_lod(system, values, run, lod, time, time - onset);
         for (emitter, running) in system.emitters.iter().zip(running) {
             let (base, offset, turned) = system.emitter_space(emitter, running, (origin, axes), location);
             // `submit` draws nothing of an emitter out of view.

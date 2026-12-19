@@ -7,17 +7,20 @@
 //! applies the plan (Baboon's live sync, through
 //! `blam_render::render::render_scene_patch`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::objects::object_placement::{CreatedObject, CreationOptions, object_placement_attach, objects_create_from_scenario};
 use crate::scenario::scenario::{Placement, ScenarioModel, scenario_load};
 use crate::scenario::scenario_constants::BspIndex;
-use blam_tags::game::GameFamily;
+use blam_tags::game::{GameFamily, GameId};
 use crate::scenario::scenario_subjects::SubjectRef;
 use crate::scenario::scenario_zone_sets::{ZoneSetMode, scenario_postprocess_zone_sets};
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::BackendTags;
 use blam_tags_definitions::runtime::TagReference;
+
+mod odst;
+pub use odst::OdstPlacementRefresh;
 
 /// How a changed placement is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +132,16 @@ pub fn scale_patches_as_a_transform(family: GameFamily) -> bool {
 /// The first level field outside the placements that differs between two
 /// models of the same scenario, by name.
 pub fn level_data_change(loaded: &ScenarioModel, document: &ScenarioModel) -> Option<&'static str> {
+    // Two layers can have identical counts and source-local indices. When
+    // projection changes the owner, the old mesh and edit routes are stale.
+    if matches!(loaded.family, GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach) {
+        let (a, b) = (&loaded.merges, &document.merges);
+        if a.sources.iter().map(|s| (&s.group, &s.path)).ne(b.sources.iter().map(|s| (&s.group, &s.path)))
+            || a.unmerged_resources != b.unmerged_resources || a.decorator_layers != b.decorator_layers
+        {
+            return Some("resource layers");
+        }
+    }
     type Read = fn(&ScenarioModel) -> String;
     let fields: [(&'static str, Read); 18] = [
         ("BSP list", |m| format!("{:?}", m.bsps)),
@@ -165,6 +178,12 @@ pub struct SyncPlan {
     /// The engine's creation over the document (the loaded set, when there
     /// are changes and no reload): what a rebuild's builder is handed.
     pub created: Vec<CreatedObject>,
+    /// ODST startup placements that kept their live pose because the new
+    /// one failed the editor location check. A prior in-place move can make
+    /// that live pose different from the level on which this plan is based.
+    pub kept_startup: Vec<u32>,
+    /// The authored revision and accepted records to publish with a successful ODST patch.
+    pub odst_state: Option<OdstPlacementRefresh>,
     /// Wall time per step, in order.
     pub timings: Vec<(&'static str, std::time::Duration)>,
 }
@@ -177,6 +196,15 @@ fn label_of(placements: &[Placement], i: u32) -> String {
 /// What `document` (a model of the scenario `level` was loaded from) asks
 /// of `level`, the tab loading with `creation`.
 pub fn plan_sync(level: &Level, document: &ScenarioModel, creation: &CreationOptions) -> SyncPlan {
+    plan_sync_from(level, document, creation, None, None)
+}
+
+/// Plan a render patch against `level` after refreshing ODST from the
+/// previous authored revision and its actual live objects.
+pub fn plan_sync_from(
+    level: &Level, document: &ScenarioModel, creation: &CreationOptions, previous: Option<&OdstPlacementRefresh>,
+    provider: Option<&BackendTags>,
+) -> SyncPlan {
     let mut plan = SyncPlan::default();
     let mut since = std::time::Instant::now();
     let mut step = |plan: &mut SyncPlan, name: &'static str| {
@@ -186,8 +214,16 @@ pub fn plan_sync(level: &Level, document: &ScenarioModel, creation: &CreationOpt
     // The load ran the attach pass over its model, which fills the skies'
     // `active on bsps` from the BSPs' clusters (Halo 3); the document is
     // compared after the same pass, so only what the document says counts.
+    let odst = level.scenario.game == GameId::Halo3Odst;
     let mut attached = document.clone();
-    object_placement_attach(&mut attached, level.active, &cluster_skies_of(level), &level.collision);
+    if odst {
+        if let Err(why) = attach_odst_for_edit(level, &mut attached, provider) {
+            plan.reload = Some(why);
+            return plan;
+        }
+    } else {
+        object_placement_attach(&mut attached, level.active, &cluster_skies_of(level), &level.collision);
+    }
     step(&mut plan, "attach pass");
     let changed = level_data_change(&level.scenario, &attached);
     step(&mut plan, "level fields compared");
@@ -205,6 +241,77 @@ pub fn plan_sync(level: &Level, document: &ScenarioModel, creation: &CreationOpt
             (None, Some(new)) => format!("{} was added", new.label()),
             (None, None) => "the placements were reordered".to_owned(),
         });
+        return plan;
+    }
+    if odst && previous.map_or_else(
+        || odst::placement_order_changed(&level.scenario, document),
+        |previous| previous.order_changed(document),
+    ) {
+        plan.reload = Some("the placement identities or their order changed".to_owned());
+        return plan;
+    }
+    if odst && level.scenario.object_names.iter().map(|n| &n.name).ne(document.object_names.iter().map(|n| &n.name)) {
+        plan.reload = Some("the scenario's object names changed".to_owned());
+        return plan;
+    }
+    if odst {
+        let initial;
+        let previous = match previous {
+            Some(previous) => previous,
+            None => {
+                initial = OdstPlacementRefresh::capture(level, None).expect("ODST level");
+                &initial
+            }
+        };
+        let (state, kept) = previous.transition(level, &attached, document, creation);
+        plan.created = state.records().collect();
+        plan.kept_startup = kept;
+        step(&mut plan, "placement refresh");
+        let gone = match creation_membership(level, &plan.created) {
+            Ok(gone) => gone,
+            Err(why) => {
+                plan.reload = Some(why);
+                return plan;
+            }
+        };
+        let parents = loaded.iter().chain(edited).any(|p| p.parent.is_some());
+        for (i, loaded_row) in loaded.iter().enumerate() {
+            let index = i as u32;
+            let current = state.effective(index, &attached.placements[i]);
+            let class = classify_placement(loaded_row, &current);
+            if parents && loaded_row.name != current.name {
+                plan.reload = Some(format!("{}'s name changed and objects attach by name", label_of(loaded, index)));
+                return plan;
+            }
+            if let ChangeClass::Reload(why) = class {
+                plan.reload = Some(format!("{}: {why}", label_of(loaded, index)));
+                return plan;
+            }
+            let kind = if let Ok(pos) = plan.created.binary_search_by_key(&index, |object| object.placement) {
+                let kind = match class {
+                    ChangeClass::Transform | ChangeClass::Scale => Some(PatchKind::Transform),
+                    ChangeClass::Rebuild(_) => Some(PatchKind::Rebuild),
+                    ChangeClass::Metadata { .. } => {
+                        plan.metadata += 1;
+                        None
+                    }
+                    _ => None,
+                };
+                let base = level.objects.binary_search_by_key(&index, |object| object.placement).expect("membership checked");
+                if plan.created[pos] != level.objects[base] && kind != Some(PatchKind::Rebuild) {
+                    plan.reload = Some("an ODST object's BSP membership or device rest position changed".to_owned());
+                    return plan;
+                }
+                kind
+            } else {
+                gone.binary_search(&index).is_ok().then_some(PatchKind::Retire)
+            };
+            if let Some(kind) = kind {
+                plan.changes.push(PlacedChange { placement: index, document: current, kind });
+            }
+        }
+        step(&mut plan, "placements classified");
+        plan.odst_state = Some(state);
         return plan;
     }
     let parents = loaded.iter().chain(edited).any(|p| p.parent.is_some());
@@ -259,9 +366,9 @@ fn cluster_skies_of(level: &Level) -> Vec<(BspIndex, Vec<Option<i16>>)> {
     level.bsps.iter().map(|b| (b.index, b.structure.clusters.iter().map(|c| c.sky).collect())).collect()
 }
 
-/// The engine's creation (`object_placement_attach`, then
-/// `objects_create_from_scenario`) over `document` on `level`'s BSPs and
-/// collision, and the loaded objects' placements it no longer creates.
+/// Which of the loaded objects survive `document` on the level's active
+/// BSPs. ODST refreshes edited rows only (MCC Sapien `0x1400CD7F0` →
+/// `0x1409FC4B0`); the other titles rerun their creation pass.
 ///
 /// Sapien runs that test again on every edit of an existing object
 /// (`object_new_from_scenario_editor_mcc`, MCC halo3_sapien `0x14095F890`,
@@ -272,29 +379,74 @@ fn cluster_skies_of(level: &Level) -> Vec<(BspIndex, Vec<Option<i16>>)> {
 /// the ground takes it away. Refused, naming the placement, when the
 /// document creates an object the load did not, or another order (pick
 /// ids are the creation order). The definitions' bounding spheres the load
-/// read are carried over by definition (a type no loaded placement uses has
-/// none: the point test).
+/// read are carried over by definition. ODST needs an edit reload for a new
+/// definition whose bounds are unavailable; other games use the point test.
 pub fn creation_change(level: &Level, document: &ScenarioModel, creation: &CreationOptions) -> Result<(Vec<CreatedObject>, Vec<u32>), String> {
+    if document.game == GameId::Halo3Odst && odst::placement_order_changed(&level.scenario, document) {
+        return Err("the placement identities or their order changed".to_owned());
+    }
+    let mut model = document.clone();
+    if model.game == GameId::Halo3Odst {
+        attach_odst_for_edit(level, &mut model, None)?;
+    } else {
+        attach_with_loaded_bounds(level, &mut model);
+    }
+    let created = if let Some(previous) = OdstPlacementRefresh::capture(level, None) {
+        previous.transition(level, &model, document, creation).0.records().collect()
+    } else {
+        objects_create_from_scenario(&model, level.active, creation, &level.collision)
+    };
+    let gone = creation_membership(level, &created)?;
+    Ok((created, gone))
+}
+
+fn attach_odst_for_edit(level: &Level, model: &mut ScenarioModel, provider: Option<&BackendTags>) -> Result<(), String> {
+    use crate::geometry::geometry_sampling::object_struct;
+    use crate::scenario::scenario_zone_state::halo3_model_object_bounds;
+
+    let mut known: HashMap<_, _> = level.scenario.placements.iter().filter_map(|p| Some((p.definition.clone()?, p.bounds))).collect();
+    for placement in &mut model.placements {
+        let Some(definition) = &placement.definition else { continue };
+        if let Some(&bounds) = known.get(definition) {
+            placement.bounds = bounds;
+            continue;
+        }
+        let Some((provider, tag)) = provider.and_then(|provider| Some((provider, provider.read_reference_shared(definition).ok()?))) else {
+            return Err(format!("{} needs its new definition's bounds", SubjectRef::of_placement(placement).label()));
+        };
+        let root = tag.root();
+        let bounds = object_struct(root, 0).and_then(|object| {
+            let radius = object.read_real("bounding radius")?;
+            let bounds = (object.read_point3d("bounding offset"), radius);
+            Some(if radius <= 0.0 { halo3_model_object_bounds(provider, &root).unwrap_or(bounds) } else { bounds })
+        });
+        placement.bounds = bounds;
+        known.insert(definition.clone(), bounds);
+    }
+    object_placement_attach(model, level.active, &cluster_skies_of(level), &level.collision);
+    Ok(())
+}
+
+fn creation_membership(level: &Level, created: &[CreatedObject]) -> Result<Vec<u32>, String> {
+    let before: HashSet<_> = level.objects.iter().map(|o| o.placement).collect();
+    let after: HashSet<_> = created.iter().map(|o| o.placement).collect();
+    if let Some(new) = created.iter().map(|o| o.placement).find(|p| !before.contains(p)) {
+        return Err(format!("{} is now created", label_of(&level.scenario.placements, new)));
+    }
+    let previous = level.objects.iter().map(|o| o.placement);
+    if previous.clone().filter(|p| after.contains(p)).ne(created.iter().map(|o| o.placement)) {
+        return Err("the objects are created in another order".to_owned());
+    }
+    Ok(previous.filter(|p| !after.contains(p)).collect())
+}
+
+fn attach_with_loaded_bounds(level: &Level, model: &mut ScenarioModel) {
     let bounds: HashMap<&TagReference, (blam_tags::math::RealPoint3d, f32)> =
         level.scenario.placements.iter().filter_map(|p| Some((p.definition.as_ref()?, p.bounds?))).collect();
-    let mut model = document.clone();
     for p in &mut model.placements {
         p.bounds = p.definition.as_ref().and_then(|d| bounds.get(d).copied());
     }
-    object_placement_attach(&mut model, level.active, &cluster_skies_of(level), &level.collision);
-    let created = objects_create_from_scenario(&model, level.active, creation, &level.collision);
-    let before: Vec<u32> = level.objects.iter().map(|o| o.placement).collect();
-    let after: Vec<u32> = created.iter().map(|o| o.placement).collect();
-    let placements = &level.scenario.placements;
-    if let Some(&new) = after.iter().find(|p| !before.contains(p)) {
-        return Err(format!("{} is now created", label_of(placements, new)));
-    }
-    let gone: Vec<u32> = before.iter().copied().filter(|p| !after.contains(p)).collect();
-    let kept: Vec<u32> = before.iter().copied().filter(|p| !gone.contains(p)).collect();
-    if kept != after {
-        return Err("the objects are created in another order".to_owned());
-    }
-    Ok((created, gone))
+    object_placement_attach(model, level.active, &cluster_skies_of(level), &level.collision);
 }
 
 #[cfg(test)]

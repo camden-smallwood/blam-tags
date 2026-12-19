@@ -26,7 +26,7 @@
 //! object's node array"; ODST "as in H3"). The sound world reads it from
 //! `OwnerPose::node_zero` for those three titles only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use blam_tags::TagFile;
 use blam_tags::game::GameId;
@@ -36,7 +36,7 @@ use blam_tags_definitions::runtime::TagReference;
 
 use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::models::render_models::{node_world_transforms, transform_marker_axes, transform_marker_position};
-use crate::objects::object_definitions::{Halo3ObjectDefinition, Halo3ObjectModel, halo3_object_definition};
+use crate::objects::object_definitions::{Halo3ObjectDefinition, Halo3ObjectModel, ModelMarker, halo3_object_definition};
 use crate::objects::object_definitions_halo1::ce_region_permutation;
 use crate::objects::object_placement::placement_transform;
 use crate::scenario::scenario_zone_state::Level;
@@ -158,12 +158,19 @@ pub fn ce_variant(variant: &str) -> Option<i32> {
 /// `variant` draws (Halo 2 on; storage order, as the one-marker query takes
 /// it: child-lifetime.md).
 pub fn model_markers(definition: &Halo3ObjectDefinition, model: &Halo3ObjectModel, variant: &str) -> MarkerFrames {
+    eligible_model_markers(definition, model, variant).map(|(_, marker)| (marker.group.clone(), marker.frame)).collect()
+}
+
+/// Includes the flattened render-model marker index for callers that need
+/// the node the marker is attached to.
+pub(crate) fn eligible_model_markers<'a>(
+    definition: &Halo3ObjectDefinition,
+    model: &'a Halo3ObjectModel,
+    variant: &str,
+) -> impl Iterator<Item = (usize, &'a ModelMarker)> {
     let permutations = model.region_permutations(definition.variant(variant));
-    let mut out: MarkerFrames = Vec::new();
-    for m in &model.markers {
-        if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&m.group)) {
-            continue;
-        }
+    let mut groups = HashSet::new();
+    model.markers.iter().enumerate().filter(move |(_, m)| {
         let drawn = match (m.region, m.permutation) {
             (Some(region), permutation) => {
                 let drawn = permutations.get(usize::from(region)).copied().flatten();
@@ -171,11 +178,8 @@ pub fn model_markers(definition: &Halo3ObjectDefinition, model: &Halo3ObjectMode
             }
             (None, _) => true,
         };
-        if drawn {
-            out.push((m.group.clone(), m.frame));
-        }
-    }
-    out
+        drawn && groups.insert(m.group.to_ascii_lowercase())
+    })
 }
 
 /// Node zero's frame in object space at the default pose (3×4, rows:

@@ -431,6 +431,9 @@ pub struct LightPlacement {
 #[derive(Debug, Clone, Default)]
 pub struct ScenarioCubemap {
     pub position: RealPoint3d,
+    /// In stored order after the origin. Keep them with their owner across
+    /// resource and child merges, including unsaved reference-point edits.
+    pub reference_points: Vec<RealPoint3d>,
     pub name: String,
     pub manual_bsps: BspMask,
 }
@@ -441,6 +444,9 @@ pub struct ScenarioClusterData {
     pub bsp: Option<TagReference>,
     pub bsp_checksum: i32,
     pub centroids: Vec<RealPoint3d>,
+    /// Reach and Halo 4: the row's acoustic fallback, rebased with the
+    /// palette. It can survive a BSP reassignment that clears the centroids.
+    pub default_acoustic_palette: Option<u16>,
     /// Per cluster: an [`ScenarioModel::atmosphere_palette`] index.
     pub atmosphere: Vec<Option<u16>>,
     /// Per cluster: a [`ScenarioModel::camera_fx_palette`] index.
@@ -474,14 +480,31 @@ pub struct EditorFolder {
 /// What a load merged from where.
 #[derive(Debug, Clone, Default)]
 pub struct MergeLog {
-    /// Every resource tag and child scenario read, in merge order.
+    /// Every selected resource tag and child scenario, in merge order.
     pub sources: Vec<MergeSource>,
+    /// Named resources of the model that did not contribute a source.
+    /// A later edit can make one of these layers the owner of a BSP. Watch
+    /// its document without assigning it a placement or edit ordinal.
+    pub unmerged_resources: Vec<TagReference>,
     /// Resource or child references naming a tag that could not be read:
-    /// `(group, path, why)`. The inline blocks were kept for those.
+    /// `(group, path, why)`. A missing primary leaves its inline blocks;
+    /// a missing per-BSP layer contributes nothing.
     pub missing: Vec<(String, String, String)>,
-    /// Placements whose resource-local BSP index named a BSP the scenario
-    /// does not have (left NONE).
+    /// Non-NONE resource-local placement origins with no destination BSP.
+    /// The placement survives, and both BSP masks are remapped separately.
     pub unmapped_bsp_indices: usize,
+    /// Halo 3 and ODST: the inline or primary decorator block, then the
+    /// selected layers. Both the bake and the editor use these set indices.
+    pub decorator_layers: Vec<DecoratorLayer>,
+}
+
+/// How one source's `decorators[0]/sets` map into the merged scenario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoratorLayer {
+    pub source: PlacementSource,
+    /// For each local set, the destination slot, or NONE when the layer
+    /// names a set missing from the base block.
+    pub set_indices: Vec<Option<usize>>,
 }
 
 /// One merged tag.
@@ -558,7 +581,7 @@ fn scenario_load_with(p: &BackendTags, path: &str, merge_halo1_children: bool) -
         }
         GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach => {
             let resources = crate::scenario::scenario_resources::load_resources(p, root, &mut b.model.merges);
-            let mut layers = crate::scenario::scenario_resources::layers(root, &resources, &b.bsp_paths, game);
+            let mut layers = crate::scenario::scenario_resources::layers(root, &resources, &b.model.bsps, game);
             b.read_layers(&mut layers);
         }
     }
@@ -647,7 +670,7 @@ pub(crate) struct Layer<'a> {
     /// (children, root).
     match_names: bool,
     /// The layer's own `structure references` → merged BSP index; `None` =
-    /// identity (the root, and children, which carry no BSPs).
+    /// identity (root, children, or Reach's empty local table with root BSPs).
     bsp_map: Option<Vec<Option<BspIndex>>>,
     name_map: IndexMap,
     folder_map: IndexMap,
@@ -814,7 +837,7 @@ struct Builder {
     model: ScenarioModel,
     /// Placements per object type, in block order, merged across layers.
     by_type: HashMap<ObjectType, Vec<Placement>>,
-    /// Structure BSP paths, lowercased, for resource BSP maps.
+    /// Structure BSP paths, lowercased, for cluster order and Halo 4 masks.
     bsp_paths: Vec<String>,
     /// The sound palettes merged so far (acoustics, background sounds, sound
     /// environments): this model keeps only the cluster indices into them,
@@ -1056,6 +1079,7 @@ impl Builder {
                 };
                 self.model.cubemaps.push(ScenarioCubemap {
                     position: c.cubemap_position,
+                    reference_points: c.reference_points.iter().flatten().map(|p| p.reference_point).collect(),
                     name: c.name.as_ref().map(|s| s.0.clone()).unwrap_or_default(),
                     manual_bsps,
                 });
@@ -1204,6 +1228,7 @@ impl Builder {
                 bsp: tag_ref(&d.bsp_reference),
                 bsp_checksum: d.bsp_checksum,
                 centroids: d.cluster_centroids.iter().map(|c| c.centroid).collect(),
+                default_acoustic_palette: rebase(d.default_acoustic_palette.as_ref().and_then(|i| i.index), acoustics_base),
                 atmosphere: d.atmospheric_block.iter().flatten().map(|a| rebase(a.r#type.index, atmosphere_base)).collect(),
                 camera_fx: d.camera_fx_block.iter().flatten().map(|a| rebase(a.r#type.index, camera_fx_base)).collect(),
                 weather: d.weather_block.iter().map(|a| rebase(a.r#type.index, weather_base)).collect(),
@@ -1222,14 +1247,28 @@ impl Builder {
             self.model.decorators.extend(palette.iter().map(|p| DecoratorSet { set: tag_ref(&p.decorator_set), placements: 0 }));
             return palette.len();
         }
+        if self.model.family == GameFamily::Halo3 {
+            let Some(mapping) = self.model.merges.decorator_layers.iter().find(|l| l.source == layer.source) else { return 0 };
+            let Some(sets) = layer.root.field_path("decorators[0]/sets").and_then(|f| f.as_block()) else { return 0 };
+            let mut count = 0;
+            for (set, &index) in sets.iter().zip(&mapping.set_indices) {
+                let Some(index) = index else { continue };
+                if index == self.model.decorators.len() {
+                    let set = crate::scenario::scenario_resources::decorator_set_reference(set);
+                    self.model.decorators.push(DecoratorSet { set, placements: 0 });
+                }
+                let n = set.field("placements").and_then(|f| f.as_block()).map_or(0, |b| b.len());
+                self.model.decorators[index].placements += n;
+                count += n;
+            }
+            return count;
+        }
         let (decorators, _) = decode_block::<ScenarioNewDecoratorDefinition>(layer.root, "decorators", game);
         let mut count = 0;
         for d in &decorators {
             for set in d.sets.iter().flatten() {
                 let set_ref = tag_ref(&set.decorator_set);
                 count += set.placements.len();
-                // A per-BSP layer appends to the set of the same tag (ODST
-                // `h100`: set 0 = primary 88 + per-BSP layers, 2-odst §2.1).
                 match self.model.decorators.iter_mut().find(|s| s.set.is_some() && s.set == set_ref) {
                     Some(s) => s.placements += set.placements.len(),
                     None => self.model.decorators.push(DecoratorSet { set: set_ref, placements: set.placements.len() }),
@@ -1274,11 +1313,52 @@ impl Builder {
 }
 
 impl Builder {
-    /// `scenario cluster data[i]` belongs to structure BSP `i`: a resource's
-    /// elements are put in BSP order by their `bsp` reference (the cluster
-    /// palette builder indexes the block by BSP, H3 T `0x140938200`).
-    /// Elements naming no scenario BSP follow, in their order.
+    /// `scenario cluster data[i]` belongs to structure BSP `i`. H3 Sapien
+    /// 0x1403EDD80, Atlas 0x1404EBBD0, Reach 0x1401078D0, H4 0x14012DD70
+    /// and H2AMP 0x140129400: first claim exact matches across the whole
+    /// block by base BSP reference, then reuse unclaimed rows
+    /// from its first N positions and grow or truncate to N.
     fn order_cluster_data(&mut self) {
+        if matches!(self.model.family, GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4) {
+            use crate::scenario::scenario_resources::same_reference;
+            let bsps = &self.model.bsps;
+            let mut slots = vec![None; bsps.len()];
+            let mut spares = Vec::new();
+            for (index, row) in std::mem::take(&mut self.model.cluster_data).into_iter().enumerate() {
+                if let Some(slot) = bsps.iter().enumerate().position(|(i, b)| {
+                    slots[i].is_none() && same_reference(row.bsp.as_ref(), b.structure.as_ref())
+                }) {
+                    slots[slot] = Some(row);
+                } else if index < bsps.len() {
+                    spares.push(row);
+                }
+            }
+            let mut spares = spares.into_iter();
+            self.model.cluster_data = slots.into_iter().zip(bsps).map(|(matched, bsp)| {
+                if let Some(row) = matched {
+                    return row;
+                }
+                // H3 0x1403EB6D0, ODST 0x1404E92A0, Reach 0x140103E50,
+                // H4 0x1401280A0, H2AMP 0x140123730. This loose preview
+                // loads the base BSP, not a local build from a seams manifest.
+                // The checksum survives. The remaining acoustics (H3) or
+                // weather (Reach) block is resized to zero at BSP connect.
+                let mut row = spares.next().unwrap_or_default();
+                row.bsp.clone_from(&bsp.structure);
+                row.centroids.clear();
+                row.atmosphere.clear();
+                row.camera_fx.clear();
+                if self.model.family != GameFamily::Halo3 {
+                    row.acoustics.clear();
+                } else {
+                    row.background_sounds.clear();
+                    row.sound_environments.clear();
+                    row.weather.clear();
+                }
+                row
+            }).collect();
+            return;
+        }
         if self.model.cluster_data.is_empty() || self.bsp_paths.is_empty() {
             return;
         }
@@ -1306,19 +1386,6 @@ fn refs_to_mask(refs: &[String], bsp_paths: &[String]) -> BspMask {
         }
     }
     mask
-}
-
-/// A resource's `structure references` mapped onto the scenario's
-/// `structure bsps` by path (`scenario_resource_copy_fields` field type 5,
-/// comparator H2 M `0x4BC150`: same `structure bsp` path).
-pub(crate) fn bsp_map_by_path(references: &[Option<TagReference>], bsp_paths: &[String]) -> Vec<Option<BspIndex>> {
-    references
-        .iter()
-        .map(|r| {
-            let r = r.as_ref()?.path.to_ascii_lowercase();
-            bsp_paths.iter().position(|p| *p == r).and_then(|i| u8::try_from(i).ok())
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------

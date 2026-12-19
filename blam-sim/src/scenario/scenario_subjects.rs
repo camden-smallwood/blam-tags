@@ -40,7 +40,7 @@ use blam_tags::{TagBlock, TagFieldData, TagFieldDefinition, TagFieldType, TagFil
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::objects::object_placement::ObjectType;
-use crate::scenario::scenario::{MergeLog, MergeSource, Placement, PlacementSource, ScenarioError, tag_ref};
+use crate::scenario::scenario::{DecoratorLayer, MergeLog, MergeSource, Placement, PlacementSource, ScenarioError, tag_ref};
 use crate::scenario::scenario_constants::BspIndex;
 use blam_tags::game::GameFamily;
 use crate::scenario::scenario_resources::{RESOURCE_TYPES, load_resources, resource_references};
@@ -1020,7 +1020,7 @@ impl SubjectTable {
 /// blocks a resource tag owns are read as they are (stale copies the merge
 /// would replace).
 pub fn read_subjects(root: TagStruct<'_>, game: GameId) -> SubjectTable {
-    read_layers(game, rows_for(game), &[Layer { root, source: PlacementSource::Scenario, kind: LayerKind::Root }], &[])
+    read_layers(game, rows_for(game), &[Layer { root, source: PlacementSource::Scenario, kind: LayerKind::Root }], &[], &[])
 }
 
 /// The scenario at `path` merged as Sapien merges it: child scenarios
@@ -1047,7 +1047,7 @@ pub fn read_subjects_merged(p: &BackendTags, path: &str) -> Result<SubjectTable,
             };
             let mut layers = vec![root_layer];
             layers.extend(children.iter().map(|(tag, source)| Layer { root: tag.root(), source: *source, kind: LayerKind::Child }));
-            read_layers(game, rows_for(game), &layers, &[])
+            read_layers(game, rows_for(game), &layers, &[], &[])
         }
         GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach => {
             let resources = load_resources(p, root, &mut merges);
@@ -1059,7 +1059,7 @@ pub fn read_subjects_merged(p: &BackendTags, path: &str) -> Result<SubjectTable,
             let mut layers = vec![root_layer];
             layers.extend(resources.iter().map(|r| Layer { root: r.tag.root(), source: r.source, kind: LayerKind::Resource(r.kind.group) }));
             layers.extend(extras.iter().map(|x| Layer { root: x.tag.root(), source: x.source, kind: LayerKind::Resource(x.group) }));
-            read_layers(game, rows_for(game), &layers, &owned)
+            read_layers(game, rows_for(game), &layers, &owned, &merges.decorator_layers)
         }
     };
     table.merges = merges;
@@ -1088,7 +1088,10 @@ fn load_extra_resources(p: &BackendTags, root: TagStruct<'_>, game: GameId, merg
                 merges.sources.push(MergeSource { group: kind.group.to_owned(), path: r.path, blocks: Vec::new() });
                 out.push(ExtraResource { group: kind.group, per_bsp, tag, source });
             }
-            Err(e) => merges.missing.push((crate::tag_files::reference_group_name(&r).to_owned(), r.path, e.to_string())),
+            Err(e) => {
+                merges.missing.push((kind.group.to_owned(), r.path.clone(), e.to_string()));
+                merges.unmerged_resources.push(r);
+            }
         }
     }
     out
@@ -1137,7 +1140,13 @@ impl Layer<'_> {
     }
 }
 
-fn read_layers(game: GameId, rows: impl Iterator<Item = &'static SubjectBlock>, layers: &[Layer<'_>], owned: &[&str]) -> SubjectTable {
+fn read_layers(
+    game: GameId,
+    rows: impl Iterator<Item = &'static SubjectBlock>,
+    layers: &[Layer<'_>],
+    owned: &[&str],
+    decorators: &[DecoratorLayer],
+) -> SubjectTable {
     let family = game.family();
     let mut table = SubjectTable {
         game,
@@ -1147,14 +1156,22 @@ fn read_layers(game: GameId, rows: impl Iterator<Item = &'static SubjectBlock>, 
         absent_in_layout: Vec::new(),
     };
     let needs_names = table.blocks.iter().any(|b| matches!(b.row.name, Some(NameField::ObjectName(_))));
+    let mut by_set = Vec::new();
     for layer in layers {
         let names = if needs_names { layer.object_names() } else { Vec::new() };
+        let mapping = decorators.iter().find(|d| d.source == layer.source);
         for read in &mut table.blocks {
             let row = read.row;
             if let Some((first, palette)) = layer.view(row, owned, family) {
-                read_row(row, layer, first, palette, &names, &mut read.elements, &mut table.unresolved, &mut table.absent_in_layout);
+                let sets = mapping.filter(|_| row.id == SubjectBlockId::DecoratorPlacement).map(|m| (m, &mut by_set));
+                read_row(row, layer, first, palette, sets, &names, &mut read.elements, &mut table.unresolved, &mut table.absent_in_layout);
             }
         }
+    }
+    if !by_set.is_empty()
+        && let Some(read) = table.blocks.iter_mut().find(|b| b.row.id == SubjectBlockId::DecoratorPlacement)
+    {
+        read.elements = by_set.into_iter().flatten().collect();
     }
     table
 }
@@ -1165,6 +1182,7 @@ fn read_row(
     layer: &Layer<'_>,
     first: &'static str,
     palette_block: Option<&'static str>,
+    mut sets: Option<(&DecoratorLayer, &mut Vec<Vec<SubjectElement>>)>,
     names: &[String],
     out: &mut Vec<SubjectElement>,
     unresolved: &mut Vec<Unresolved>,
@@ -1193,11 +1211,22 @@ fn read_row(
     let mut defaulted: Vec<String> = Vec::new();
     let mut index = ElementIndex::default();
     walk(block, first, &row.block[1..], 0, &mut index, &mut absent, &mut |e, index| {
+        // Traverse by merged set, retaining the source-local address for edits.
+        let target = if let Some((mapping, by_set)) = &mut sets {
+            let [0, set] = index.parents() else { return };
+            let Some(&Some(slot)) = mapping.set_indices.get(*set as usize) else { return };
+            if by_set.len() <= slot {
+                by_set.resize_with(slot + 1, Vec::new);
+            }
+            &mut by_set[slot]
+        } else {
+            &mut *out
+        };
         let element = read_element(row, e, *index, source, names, &palette, &mut misses);
         for field in &element.defaulted {
             note(&mut defaulted, &format!("{element_path}/{field}"));
         }
-        out.push(element);
+        target.push(element);
     });
     for path in defaulted {
         note(&mut absent, &path);
@@ -2108,7 +2137,7 @@ mod tests {
                 }
             }
         }
-        let table = read_layers(game, rows.iter().copied(), &[Layer { root: tag.root(), source: PlacementSource::Scenario, kind: LayerKind::Root }], &[]);
+        let table = read_layers(game, rows.iter().copied(), &[Layer { root: tag.root(), source: PlacementSource::Scenario, kind: LayerKind::Root }], &[], &[]);
         for u in &table.unresolved {
             failures.push(format!("{}: {path}: read {:?}: {}", game.as_str(), u.id, u.path));
         }

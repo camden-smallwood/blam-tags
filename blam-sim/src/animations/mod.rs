@@ -1,6 +1,7 @@
 //! The animation manager: graph lookup with its search-path fallback, transitions, interpolation and the mixing board (Ares `animations/`).
 pub mod animation_pose;
 pub mod animation_playback;
+pub mod animation_sound_pose;
 pub mod blend_screens_reach;
 pub mod animation_ik;
 pub mod ik_chains_reach;

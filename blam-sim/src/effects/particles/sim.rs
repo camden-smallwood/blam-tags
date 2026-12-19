@@ -4,7 +4,7 @@ use crate::game::game_clock::{SimClock, frame_steps, resume_point};
 use crate::effects::particles::emitter::{EmissionShape, Emitter, ParticleAxis, ParticleTrigger, emit_from_points};
 use crate::effects::particles::look::ParticleLook;
 use crate::effects::particles::movement::{Contact, ParticleSurface, turbulence_push};
-use crate::effects::particles::property::{ParticleState, lod_amount};
+use crate::effects::particles::property::{LodScaling, ParticleState, lod_amount};
 use crate::effects::particles::rules::{
     MOST_PARTICLES, PRE_ROLL, ParticleController, ParticleUpdate, SEEDS, SYSTEM_SEEDS,
     comes_to_rest, particle_game_time, starting_rotation,
@@ -364,6 +364,8 @@ pub struct ParticleField {
     systems: Vec<Arc<ParticleSystem>>,
     /// Per system, per emitter.
     pub running: Vec<Vec<RunningEmitter>>,
+    /// Per system, the last LOD stored by location advance.
+    location_lods: Vec<f32>,
     /// Per system, the system's own random stream its particles' seeds come
     /// from (see [`SystemSeeding`]); a later location's goes unused.
     streams: Vec<Random>,
@@ -499,6 +501,7 @@ pub struct ChildInstance {
     pub axes: [[f32; 3]; 3],
     pub start: f32,
     pub running: Vec<RunningEmitter>,
+    pub(super) lod: f32,
     /// The effect A scale it was made with.
     effect_a: f32,
     /// Halo 2's carried systems: the lifespan of the particle that made it,
@@ -895,12 +898,8 @@ impl RunTerms {
     }
 }
 
-/// The state a location reads whether or not it emits, the one the update
-/// steps live particles by once emission stops and the draw reads: Halo 2's
-/// evaluator (`sub_5DE890`) reads `location random` and `system lod` off the
-/// location and the effect scales off the owning effect whatever the
-/// emission does, so nothing here drops to 0 when the event ends. `since` is
-/// the time since the location's onset; `run` is a child run's own terms.
+/// A location's resting state sampled directly from a view, without a
+/// running field or a throttle. A running field uses its own LOD instead.
 pub fn resting_state(
     system: &ParticleSystem,
     values: Option<&FunctionValues>,
@@ -909,15 +908,31 @@ pub fn resting_state(
     time: f32,
     since: f32,
 ) -> ParticleState {
+    resting_state_with_lod(system, values, run, unscaled_location_lod(system, origin, eye), time, since)
+}
+
+/// The state a location reads whether or not it emits, the one the update
+/// steps live particles by once emission stops and the draw reads: Halo 2's
+/// evaluator (`sub_5DE890`) reads `location random` and `system lod` off the
+/// location and the effect scales off the owning effect whatever the
+/// emission does, so nothing here drops to 0 when the event ends. `since` is
+/// the time since the location's onset; `run` is a child run's own terms.
+pub(super) fn resting_state_with_lod(
+    system: &ParticleSystem,
+    values: Option<&FunctionValues>,
+    run: Option<RunTerms>,
+    lod: f32,
+    time: f32,
+    since: f32,
+) -> ParticleState {
     let event_age = system.times.age(system.event, since).unwrap_or(1.0);
-    let away = minus(origin, eye);
     ParticleState {
         system_age: run.map_or(event_age, |run| run.system_age(since, event_age)),
         game_time: particle_game_time(system.look.later_look, time),
         effect_a: run.map_or_else(|| object_value(values, &system.scale_by), |run| run.effect_a),
         effect_b: object_value(values, &system.secondary_by),
         location_seed: system.location_seed,
-        lod: lod_amount(system.lod, dot(away, away).sqrt()),
+        lod,
         ..Default::default()
     }
 }
@@ -937,6 +952,10 @@ fn with_lod(state: Option<ParticleState>, lod: f32) -> Option<ParticleState> {
 fn location_lod(system: &ParticleSystem, origin: [f32; 3], eye: [f32; 3], (throttle, field_of_view): (ParticleThrottle, FieldOfViewScale)) -> f32 {
     let distance = length3(minus(origin, eye)) * field_of_view.0;
     system.lod_scaling.lod_amount(system.lod, distance, throttle.lod_distance_scale, system.offscreen.lod_unscaled)
+}
+
+pub(super) fn unscaled_location_lod(system: &ParticleSystem, origin: [f32; 3], eye: [f32; 3]) -> f32 {
+    lod_amount(system.lod, length3(minus(origin, eye)))
 }
 
 /// Whether a location was on the screen at the last frame drawn: its
@@ -1607,6 +1626,7 @@ impl ParticleField {
                 .unzip();
             self.stream_of = stream_owners(systems);
             self.instances = vec![Vec::new(); systems.len()];
+            self.location_lods = vec![1.0; systems.len()];
             self.tracks = vec![Vec::new(); systems.len()];
             self.bounds = vec![None; systems.len()];
             self.clock.start(if self.no_pre_roll { time } else { time - PRE_ROLL });
@@ -1697,15 +1717,13 @@ impl ParticleField {
                         // A run's location stays where it started: its
                         // bounding sphere never grows.
                         let lod = location_lod(system, run.origin, eye, throttle);
+                        run.lod = lod;
                         let rule = pulse_rule(system.offscreen, lod, onscreen(system, seen.as_deref(), run.origin, 0.0), throttle.0);
                         if !rule.pulse && rule.release {
                             run.running.iter_mut().for_each(|running| running.particles.clear());
                         }
                         let state = if rule.pulse { with_lod(state, lod) } else { None };
-                        let rest = ParticleState {
-                            lod,
-                            ..resting_state(system, None, Some(terms), (run.origin, eye), now, age)
-                        };
+                        let rest = resting_state_with_lod(system, None, Some(terms), lod, now, age);
                         if let Some(synchronized) = run.synchronized {
                             run.stream = synchronized.stream_at(now);
                         }
@@ -1738,10 +1756,11 @@ impl ParticleField {
                 let state = system_state_stepped(system, scope, now, dt, onset);
                 let (origin, axes) = location(system, bones);
                 let lod = location_lod(system, origin, eye, throttle);
+                self.location_lods[index] = lod;
                 let location_radius = self.bounds.get(index).copied().flatten().map_or(0.0, |(_, radius)| radius);
                 let rule = pulse_rule(system.offscreen, lod, onscreen(system, seen.as_deref(), origin, location_radius), throttle.0);
                 let state = if rule.pulse && !gone { with_lod(state, lod) } else { None };
-                let rest = ParticleState { lod, ..resting_state(system, scope, None, (origin, eye), now, now - onset) };
+                let rest = resting_state_with_lod(system, scope, None, lod, now, now - onset);
                 if rule.pulse
                     && let Some(bounds) = self.bounds.get_mut(index)
                 {
@@ -1851,6 +1870,7 @@ impl ParticleField {
                     axes: axes_along(velocity),
                     start: now,
                     running,
+                    lod: 1.0,
                     effect_a,
                     lifetime,
                     stream,
@@ -1936,7 +1956,7 @@ impl ParticleField {
     }
 
     pub fn corner_bound(system: &ParticleSystem) -> usize {
-        if system.child {
+        if system.child && (system.lod_scaling != LodScaling::ScaledDistance || system.hidden) {
             return 0;
         }
         let each = system
@@ -1957,12 +1977,32 @@ impl ParticleField {
                 (made.ceil().max(0.0) as usize + 1).min(MOST_PARTICLES)
             })
             .sum();
-        particles * each
+        // ODST submit can hide all live child runs from the load's probes.
+        // Reserve space from the emitter budgets and the field's run limit.
+        let runs = if system.child { MOST_INSTANCES } else { 1 };
+        particles * each * runs
     }
 
     /// How many particles system `index`'s emitters hold.
     pub fn particle_count(&self, index: usize) -> usize {
         self.running.get(index).map_or(0, |running| running.iter().map(|r| r.particles.len()).sum())
+    }
+
+    pub(super) fn stepped_lod(&self, index: usize) -> f32 {
+        self.location_lods.get(index).copied().unwrap_or(1.0)
+    }
+
+    /// ODST's submit (`atlas_tag_test` 0x1406E3560) independently checks
+    /// the draw view. Emitter properties use the last location advance
+    /// (0x1406E2F20): the state reader (0x1406D46B0) copies that LOD into
+    /// the GPU update inputs (0x140951430), where the shader evaluates alpha.
+    pub(super) fn draw_location_lod(&self, system: &ParticleSystem, origin: [f32; 3], eye: [f32; 3], stepped_lod: f32) -> Option<f32> {
+        if system.lod_scaling == LodScaling::ScaledDistance {
+            let view_lod = location_lod(system, origin, eye, (self.throttle, self.field_of_view));
+            (view_lod > 0.0).then_some(stepped_lod)
+        } else {
+            Some(unscaled_location_lod(system, origin, eye))
+        }
     }
 
     /// The quads of a system, in a world-space triangle list, at the area
@@ -1979,12 +2019,13 @@ impl ParticleField {
         }
         if system.child {
             for run in self.instances.get(index).into_iter().flatten() {
+                let Some(lod) = self.draw_location_lod(system, run.origin, draw.view.eye, run.lod) else { continue };
                 let draw = ParticleDraw { onset: run.start, ..draw };
-                system.vertices_at(
+                system.vertices_at_with_lod(
                     &run.running,
                     (run.origin, run.axes, Some(run.terms())),
                     (draw, self.world),
-                    self.seen.as_deref().map(|planes| (planes, 0.0)),
+                    (self.seen.as_deref().map(|planes| (planes, 0.0)), lod),
                     &mut vertices,
                 );
             }
@@ -1994,8 +2035,9 @@ impl ParticleField {
             return vertices;
         };
         let (origin, axes) = location(system, draw.bones);
+        let Some(lod) = self.draw_location_lod(system, origin, draw.view.eye, self.stepped_lod(index)) else { return vertices };
         let cull = self.seen.as_deref().map(|planes| (planes, self.bounds.get(index).copied().flatten().map_or(0.0, |(_, radius)| radius)));
-        system.vertices_at(running, (origin, axes, None), (draw, self.world), cull, &mut vertices);
+        system.vertices_at_with_lod(running, (origin, axes, None), (draw, self.world), (cull, lod), &mut vertices);
         vertices
     }
 
@@ -2129,4 +2171,48 @@ pub fn emitter_frame(
         origin[axis] + (0..3).map(|at| turned[at][axis] * offset[at]).sum::<f32>()
     });
     (moved, turned)
+}
+
+#[cfg(test)]
+mod odst_lod_tests {
+    use super::*;
+
+    #[test]
+    fn odst_draw_keeps_each_locations_stepped_lod_but_checks_the_current_view() {
+        let mut root = ParticleSystem::for_test(0, "", Vec::new()).with_lod(Some([4.0, 24.0, 4.0, 8.0]));
+        root.lod_scaling = LodScaling::ScaledDistance;
+        let mut child = root.clone();
+        child.child = true;
+        let systems = [Arc::new(root), Arc::new(child)];
+        let mut field = ParticleField { no_pre_roll: true, throttle: ParticleThrottle::of(0.5, false), field_of_view: FieldOfViewScale(2.0), ..Default::default() };
+        let mut onsets = EffectOnsets::default();
+        let frame = SimFrame { bones: None, eye: [-5.0, 0.0, 0.0], time: 0.0, load: 1 };
+        field.advance(&systems, |_| None, &mut onsets, frame, 0.0);
+        field.instances[1].push(ChildInstance {
+            follows: None,
+            parent: 0,
+            origin: [-3.75, 0.0, 0.0],
+            axes: blam_tags::math::real_math::IDENTITY3,
+            start: 0.0,
+            running: Vec::new(),
+            lod: 1.0,
+            effect_a: 1.0,
+            lifetime: None,
+            stream: Random(1),
+            synchronized: None,
+        });
+        field.advance(&systems, |_| None, &mut onsets, SimFrame { time: 0.04, ..frame }, 0.0);
+        assert_eq!(field.stepped_lod(0), 0.5, "the root is at scaled distance 20");
+        let run = &field.instances[1][0];
+        assert_eq!(run.lod, 0.25, "the child is at scaled distance 5");
+
+        // The draw view changed without a step. It sees the root at the
+        // far feather's start, but is closer than LOD in for the child.
+        let eye = [-4.0, 0.0, 0.0];
+        assert_eq!(field.draw_location_lod(&systems[0], [0.0; 3], eye, field.stepped_lod(0)), Some(0.5));
+        assert_eq!(field.draw_location_lod(&systems[1], run.origin, eye, run.lod), None);
+        // A view where the child's current LOD would be one still uses its
+        // saved feather value.
+        assert_eq!(field.draw_location_lod(&systems[1], run.origin, [-6.75, 0.0, 0.0], run.lod), Some(0.25));
+    }
 }

@@ -85,6 +85,8 @@ pub fn reference_group_name(reference: &TagReference) -> &'static str {
     reference.group.and_then(blam_tags::paths::group_tag_to_extension).unwrap_or_default()
 }
 
+type TagRead = Result<Arc<TagFile>, TagLoadError>;
+
 /// Tags read raw out of a store (a [`TagFilesBackend`]: a kit's tags folder,
 /// or whatever store the host has), as the level readers read them; through
 /// the store's instance table when one is given, so a tag a load reads again
@@ -100,9 +102,9 @@ pub struct BackendTags {
     groups: Arc<TagGroupTable>,
     /// The instance table to read through, and the load scope reads pin in.
     instances: Option<(TagInstances, Option<LoadScope>)>,
-    /// The host's copies of tags, by group name and `\` path (lower case),
-    /// each held once and shared with every reader that only looks.
-    documents: Vec<(String, String, Arc<TagFile>)>,
+    /// The host's copies of tags and any pinned read failures, by group
+    /// name and `\` path (lower case).
+    documents: HashMap<String, HashMap<String, TagRead>>,
     /// Every tag read, in order, as `group:path`: the load's record, for
     /// notes and tests. A load reads on one thread, hence the `RefCell`.
     reads: RefCell<Vec<String>>,
@@ -119,7 +121,7 @@ impl BackendTags {
     /// `definitions/<game>/`).
     pub fn new(backend: Arc<dyn TagFilesBackend>, game: GameId, definitions: &Path) -> Self {
         let groups = TagGroupTable::for_definitions(definitions, game);
-        Self { backend, game, groups, instances: None, documents: Vec::new(), reads: RefCell::new(Vec::new()) }
+        Self { backend, game, groups, instances: None, documents: HashMap::new(), reads: RefCell::new(Vec::new()) }
     }
 
     /// A kit's tags folder: `tags`, read with the layouts under
@@ -135,7 +137,7 @@ impl BackendTags {
     /// alone, with its references logged as missing.
     pub fn documents_only(game: GameId) -> Self {
         let groups = Arc::new(TagGroupTable::default());
-        Self { backend: Arc::new(NoTagFiles(game)), game, groups, instances: None, documents: Vec::new(), reads: RefCell::new(Vec::new()) }
+        Self { backend: Arc::new(NoTagFiles(game)), game, groups, instances: None, documents: HashMap::new(), reads: RefCell::new(Vec::new()) }
     }
 
     /// Read through `instances`, pinning in `scope` (the load this is part
@@ -147,10 +149,23 @@ impl BackendTags {
 
     /// Read `group:path` from `tag` instead of the store: the host's copy (a
     /// later copy of the same tag replaces an earlier one).
-    pub fn with_document(mut self, group: &str, path: &str, tag: TagFile) -> Self {
-        let path = normalize_tag_path(path);
-        self.documents.retain(|(g, p, _)| !(g == group && *p == path));
-        self.documents.push((group.to_owned(), path, Arc::new(tag)));
+    pub fn with_document(self, group: &str, path: &str, tag: TagFile) -> Self {
+        self.with_shared_document(group, path, Arc::new(tag))
+    }
+
+    /// [`Self::with_document`] for a host that already owns a shared tag.
+    pub fn with_shared_document(self, group: &str, path: &str, tag: Arc<TagFile>) -> Self {
+        self.with_document_read(group, path, Ok(tag))
+    }
+
+    /// Replay a captured failure at this key, including its original diagnostic.
+    #[doc(hidden)]
+    pub fn with_read_failure(self, group: &str, path: &str, error: TagLoadError) -> Self {
+        self.with_document_read(group, path, Err(error))
+    }
+
+    fn with_document_read(mut self, group: &str, path: &str, read: TagRead) -> Self {
+        self.documents.entry(group.to_owned()).or_default().insert(normalize_tag_path(path), read);
         self
     }
 
@@ -162,12 +177,6 @@ impl BackendTags {
     /// The store's folder: a kit's tags folder.
     pub fn tags(&self) -> &Path {
         self.backend.root_directory_path()
-    }
-
-    /// The host's copy of `group:path`, if it gave one.
-    fn document(&self, group: &str, path: &str) -> Option<Arc<TagFile>> {
-        let normalized = normalize_tag_path(path);
-        self.documents.iter().find(|(g, p, _)| g == group && *p == normalized).map(|(_, _, tag)| Arc::clone(tag))
     }
 
     /// `group:path` as the store names it.
@@ -234,10 +243,10 @@ impl BackendTags {
         self.read_tag_shared(self.group_name(reference), &reference.path)
     }
 
-    fn load(&self, group: &str, path: &str, flags: LoadTagFlags) -> Result<Arc<TagFile>, TagLoadError> {
+    fn load(&self, group: &str, path: &str, flags: LoadTagFlags) -> TagRead {
         self.reads.borrow_mut().push(format!("{group}:{path}"));
-        if let Some(tag) = self.document(group, path) {
-            return Ok(tag);
+        if let Some(read) = self.documents.get(group).and_then(|paths| paths.get(&normalize_tag_path(path))) {
+            return read.clone();
         }
         let name = self.name(group, path);
         let loaded = match &self.instances {
@@ -433,3 +442,29 @@ pub mod object_load;
 pub mod tag_reads;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_kits;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_read_replays_diagnostic_and_can_be_replaced_by_shared_document() {
+        let graph = Arc::new(TagFile::new(test_kits::definitions_root().join("halo2_mcc/model_animation_graph.json")).unwrap());
+        let group = "model_animation_graph";
+        let error = TagLoadError::Unreadable(PathBuf::from("parent.model_animation_graph"), "truncated data".to_owned());
+        let tags = BackendTags::documents_only(GameId::Halo2)
+            .with_shared_document(group, r"graphs\parent", Arc::clone(&graph))
+            .with_read_failure(group, "Graphs/Parent", error.clone());
+        assert_eq!(tags.read_tag_shared(group, r"graphs\Parent").unwrap_err(), error);
+        assert_eq!(tags.read_tag(group, "graphs/parent").unwrap_err(), error);
+        assert!(matches!(tags.read_tag_shared(group, "graphs/other"), Err(TagLoadError::NotFound(_))));
+        assert_eq!(tags.take_reads(), [
+            r"model_animation_graph:graphs\Parent",
+            "model_animation_graph:graphs/parent",
+            "model_animation_graph:graphs/other",
+        ]);
+
+        let tags = tags.with_shared_document(group, r"graphs\parent", Arc::clone(&graph));
+        assert!(Arc::ptr_eq(&graph, &tags.read_tag_shared(group, "GRAPHS/parent").unwrap()));
+    }
+}

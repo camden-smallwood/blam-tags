@@ -229,9 +229,9 @@ pub const HALO3_SIM_RULES: SimRules = SimRules {
 pub const ODST_SIM_RULES: SimRules = SimRules {
     particles: ParticleRules {
         only_facing_still_particles_move: true,
-        // Not traced in ODST (its Sapien database is unreadable): kept on
-        // the distance rule it had, not Halo 3's band.
-        lod_scaling: crate::effects::particles::LodScaling::Distance,
+        // `calc_lod_amount` scales the whole distance, even with
+        // `lod same in splitscreen` (Sapien 0x140753A10, atlas_tag_test 0x14067F900).
+        lod_scaling: crate::effects::particles::LodScaling::ScaledDistance,
         ..HALO3_SIM_RULES.particles
     },
     screen_object_falloff: true,

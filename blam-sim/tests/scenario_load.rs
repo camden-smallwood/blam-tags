@@ -1,11 +1,11 @@
-//! The scenario model against the six kits: placement counts per type after
+//! The scenario model against the seven kits: placement counts per type after
 //! the resource and child merges, printed beside the kit census
 //! (`docs/scenario-preview-research/02-kit-census.md` §2), the indices every
 //! merge remaps landing in range, and the copies that must disagree when the
 //! merge is wrong.
 //!
 //! Kits from `BLAM_TEST_HCEEK`, `BLAM_TEST_H2EK`, `BLAM_TEST_H3EK`,
-//! `BLAM_TEST_ODSTEK`, `BLAM_TEST_HREK`, `BLAM_TEST_H4EK` (kit roots), through
+//! `BLAM_TEST_ODSTEK`, `BLAM_TEST_HREK`, `BLAM_TEST_H4EK`, `BLAM_TEST_H2AEK` (kit roots), through
 //! `blam_tags::test_kits::kit_tags`. Release only.
 
 use std::collections::BTreeMap;
@@ -419,15 +419,8 @@ fn halo4_children_merge_to_the_census_counts() {
 /// Every scenario of every kit loads, and its remapped indices are in range.
 #[test]
 fn every_kit_scenario_loads_with_indices_in_range() {
-    let kits = [
-        ("BLAM_TEST_HCEEK", GameId::HaloCe),
-        ("BLAM_TEST_H2EK", GameId::Halo2),
-        ("BLAM_TEST_H3EK", GameId::Halo3),
-        ("BLAM_TEST_ODSTEK", GameId::Halo3Odst),
-        ("BLAM_TEST_HREK", GameId::HaloReach),
-        ("BLAM_TEST_H4EK", GameId::Halo4),
-    ];
-    for (var, game) in kits {
+    for game in [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+        let var = blam_tags::test_kits::kit_var(game).expect("an editing kit variable");
         let Some(tags) = kit_tags(var) else { continue };
         let k = BackendTags::kit_folder(game, tags.clone(), definitions_root());
         let mut files = Vec::new();

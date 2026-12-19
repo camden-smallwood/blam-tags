@@ -2,11 +2,10 @@
 //! creation rules, BSP membership, devices at rest (Ares
 //! `objects/object_placement.cpp`). Owned by package E-A.
 //!
-//! `not automatically` placements only under the option; the BSP test
-//! bypassed for `startup` placements and those whose parent exists; palette
-//! NONE skipped; the editor path's multiplayer filter is Sapien's own game
-//! (Reach on, [`SAPIEN_GAME`]); Halo CE creates every placement with a valid
-//! palette entry.
+//! `not automatically` placements only under the option; BSP rules depend on
+//! the game; palette NONE skipped; the editor path's multiplayer filter is
+//! Sapien's own game (Reach on, [`SAPIEN_GAME`]); Halo CE creates every
+//! placement with a valid palette entry.
 //!
 //! # Per family
 //!
@@ -20,7 +19,7 @@
 //!   index` NONE or the BSP, or named, or created at map load (`S 0x9DD010`:
 //!   `not automatically` clear and (always created, named, or runtime policy
 //!   other than origin BSP)). `never placed` is not tested there.
-//! - **Halo 3 and ODST** (5-h3 §B2): `object_new_from_scenario_editor_mcc`
+//! - **Halo 3** (5-h3 §B2): `object_new_from_scenario_editor_mcc`
 //!   (S `0x14095F890`): `not automatically` only under the option; the BSP
 //!   test — `can attach to bsp flags` meets the active BSPs, and the
 //!   placement's position (else its bounding centre) lies in an active BSP
@@ -30,8 +29,17 @@
 //!   flags` is the tools' value: Sapien's `object_placement_attach`
 //!   (S `0x14095D6F0` → T `0x140D27C30`) ORs in, per BSP loaded, the BSPs
 //!   holding the bounding sphere and the policy's BSPs (origin or manual); a
-//!   child takes its parent's. ODST's Sapien is not in any database: the
-//!   Halo 3 rule is used (the shared walkers match, 2-odst §2.2).
+//!   child takes its parent's flags plus its policy's BSPs.
+//! - **ODST** (MCC Sapien): initial placement (`0x1409FB850`) places `startup`
+//!   objects without the attachment-mask gate (`0x1409FCE90`), then ordinary
+//!   objects whose `can attach to bsp flags` meet the active BSPs (`0x1409FA3D0`).
+//!   Both passes skip `not automatically`; the placement-data builder
+//!   (`0x1409FAD70`) rejects `never placed` and missing palette tags. The
+//!   field-change handler (`0x1400CD7F0`) refreshes the edited rows through
+//!   `0x1409FC4B0`, which separately checks location (`0x1409FE5B0`).
+//!   The preview's optional manual placements use that location check and
+//!   are considered after the automatic passes.
+//!   The attach pass (`0x1409FE030` → `0x1409FDA20`) supplies the masks.
 //! - **Reach and Halo 4** (5-reach §B2, 5-h4 §B.2): the shared code's editor
 //!   branches. Global pass (`startup`, not `not automatically`) and zone-set
 //!   pass (`can attach to bsp flags` meets the active BSPs), `pvs bound`
@@ -269,7 +277,8 @@ fn sapien_game(family: GameFamily) -> Option<GameModeFilter> {
 /// Sapien's creation options.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CreationOptions {
-    /// Sapien's checkbox; off by default.
+    /// Sapien's checkbox; off by default. For ODST this also includes
+    /// placements eligible through the editor refresh.
     pub not_automatically: bool,
     /// A game of this mode instead of Sapien's own ([`SAPIEN_GAME`] for
     /// Reach on, nothing before).
@@ -295,23 +304,39 @@ pub fn objects_create_from_scenario(m: &ScenarioModel, active: BspMask, o: &Crea
     let mut created: Vec<CreatedObject> = Vec::new();
     // Name → the created object's BSPs.
     let mut names: HashMap<u16, BspMask> = HashMap::new();
-    let mut deferred = Vec::new();
 
-    for (i, p) in m.placements.iter().enumerate() {
-        if p.parent.is_some() && matches!(m.family, GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4) {
-            deferred.push(i);
-            continue;
+    if m.family == GameFamily::Halo3 && m.game == GameId::Halo3Odst {
+        let placements = m.placements.iter().enumerate();
+        let startup = placements.clone().filter(|(_, p)| p.flags.startup && !p.flags.not_automatically);
+        let zone = placements.clone().filter(|(_, p)| !p.flags.startup && !p.flags.not_automatically);
+        // The editor walks rows of a block in ascending order
+        // (0x1400CD5F0 → 0x1400CD760 → 0x1409FC4B0). A manual child
+        // can use an already live parent, including one from either pass.
+        let manual = placements.filter(|(_, p)| o.not_automatically && p.flags.not_automatically);
+
+        for (i, p) in startup.chain(zone).chain(manual) {
+            let parent = p.parent.as_ref().filter(|_| p.flags.not_automatically).and_then(|r| parent_bsps(m, r.name, active, &names));
+            try_create(m, i, p, active, o, q, parent, &mut names, &mut created);
         }
-        try_create(m, i, p, active, o, q, None, &mut names, &mut created);
+    } else {
+        let mut deferred = Vec::new();
+        for (i, p) in m.placements.iter().enumerate() {
+            if p.parent.is_some() && matches!(m.family, GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4) {
+                deferred.push(i);
+                continue;
+            }
+            try_create(m, i, p, active, o, q, None, &mut names, &mut created);
+        }
+        // Children after every pass, as `scenario_objects_synchronize_parent_
+        // placement` attaches them (H3 G `0x180379874`, H4 X `0x84A65218`):
+        // a live parent can lend its BSPs.
+        for i in deferred {
+            let p = &m.placements[i];
+            let parent = p.parent.as_ref().and_then(|r| parent_bsps(m, r.name, active, &names));
+            try_create(m, i, p, active, o, q, parent, &mut names, &mut created);
+        }
     }
-    // Children after every pass, as `scenario_objects_synchronize_parent_
-    // placement` attaches them (H3 G `0x180379874`, H4 X `0x84A65218`): a
-    // live parent bypasses the BSP test and lends its BSPs.
-    for i in deferred {
-        let p = &m.placements[i];
-        let parent = p.parent.as_ref().and_then(|r| parent_bsps(m, r.name, active, &names));
-        try_create(m, i, p, active, o, q, parent, &mut names, &mut created);
-    }
+    // Name ownership follows the creation passes; consumers pick in placement order.
     created.sort_by_key(|c| c.placement);
     created
 }
@@ -346,14 +371,13 @@ fn try_create(
     {
         return;
     }
-    if let Some(filter) = o.game_mode.or_else(|| sapien_game(m.family))
-        && !allowed_by_game_mode(m.family, p, &filter)
-    {
+    if !allowed_by_creation_mode(m.family, p, o) {
         return;
     }
     let bsps = match m.family {
         GameFamily::Halo1 => Some(halo1_bsps(p, active, q)),
         GameFamily::Halo2 => halo2_bsps(p, active, o),
+        GameFamily::Halo3 if m.game == GameId::Halo3Odst => odst_bsps(p, active, o, q, parent),
         GameFamily::Halo3 => halo3_bsps(p, active, o, q, parent),
         GameFamily::Reach | GameFamily::Halo4 => reach_bsps(m.family, p, active, o, q, parent),
     };
@@ -362,6 +386,10 @@ fn try_create(
         names.insert(n, bsps);
     }
     created.push(CreatedObject { placement: i as u32, bsps, device_position: crate::devices::devices::device_position(m, p) });
+}
+
+fn allowed_by_creation_mode(family: GameFamily, p: &Placement, o: &CreationOptions) -> bool {
+    o.game_mode.or_else(|| sapien_game(family)).is_none_or(|filter| allowed_by_game_mode(family, p, &filter))
 }
 
 /// Halo CE: created whatever its flags and BSP; it belongs to the active BSP
@@ -403,6 +431,12 @@ fn halo2_policy(p: &Placement) -> Halo2Policy {
     }
 }
 
+/// The classic Halo 2 first creation pass (`0x8E5500`), independent of the
+/// current BSP, with the same definition inputs as [`halo2_bsps`].
+pub(crate) fn halo2_created_at_map_load(p: &Placement) -> bool {
+    !p.flags.not_automatically && (p.kind.halo2_always_created() || p.name.is_some() || halo2_policy(p) != Halo2Policy::OriginBsp)
+}
+
 /// Halo 2, per active BSP (`scenario_object_belongs_on_current_bsp`
 /// S `0x9DCD10`). Scenery whose model has `new damage info` is also always
 /// created; that needs the definition and is not read here.
@@ -412,7 +446,7 @@ fn halo2_bsps(p: &Placement, active: BspMask, o: &CreationOptions) -> Option<Bsp
     }
     let named = p.name.is_some();
     let policy = halo2_policy(p);
-    let at_map_load = !p.flags.not_automatically && (p.kind.halo2_always_created() || named || policy != Halo2Policy::OriginBsp);
+    let at_map_load = halo2_created_at_map_load(p);
     let mut bsps = BspMask::EMPTY;
     for b in active.iter() {
         let belongs = if policy == Halo2Policy::Manual {
@@ -478,8 +512,9 @@ fn policy_bits(p: &Placement) -> BspMask {
     }
 }
 
-/// Halo 3's editor test that a placement stands in an active BSP
-/// (`scenario_object_in_active_bsp`, H3 MCC Sapien S `0x1409618B0`): its
+/// The editor test that a placement stands in an active BSP
+/// (`scenario_object_in_active_bsp`, H3 MCC Sapien `0x1409618B0`,
+/// ODST MCC Sapien `0x1409FE5B0`): its
 /// position in a leaf of an active BSP; failing that, its bounding-sphere
 /// centre in one; failing that, the sphere touching an active BSP's
 /// collision (`object_placement_find_initial_location` S `0x14095ECE0`).
@@ -489,7 +524,7 @@ fn halo3_in_active_bsp(p: &Placement, active: BspMask, q: &dyn BspPointQuery) ->
     q.bsp_containing(active, p.position).is_some() || !position_bits(p, active, q).is_empty()
 }
 
-/// Halo 3 and ODST (S `0x14095F890`): `can attach to bsp flags` meet the
+/// Halo 3 (S `0x14095F890`): `can attach to bsp flags` meet the
 /// active BSPs, and [`halo3_in_active_bsp`].
 fn halo3_bsps(p: &Placement, active: BspMask, o: &CreationOptions, q: &dyn BspPointQuery, parent: Option<BspMask>) -> Option<BspMask> {
     if p.flags.not_automatically && !o.not_automatically {
@@ -505,6 +540,86 @@ fn halo3_bsps(p: &Placement, active: BspMask, o: &CreationOptions, q: &dyn BspPo
         return Some(BspMask(attach.0 & active.0));
     }
     (attach.0 & active.0 != 0 && halo3_in_active_bsp(p, active, q)).then_some(BspMask(attach.0 & active.0))
+}
+
+/// ODST Sapien's startup and zone passes check `never placed` via the shared
+/// placement-data builder. Zone creation uses the attachment mask; the
+/// independent position test belongs to editor refresh.
+fn odst_bsps(p: &Placement, active: BspMask, o: &CreationOptions, q: &dyn BspPointQuery, parent: Option<BspMask>) -> Option<BspMask> {
+    if p.flags.never_placed || (p.flags.not_automatically && !o.not_automatically) {
+        return None;
+    }
+    let bsps = odst_attachment(p, active, q);
+    if p.flags.not_automatically {
+        // Editor refresh: a live parent bypasses the mask gate but not the
+        // separate location check at 0x1409FE5B0.
+        return ((!bsps.is_empty() || parent.is_some()) && halo3_in_active_bsp(p, active, q)).then_some(bsps);
+    }
+    (p.flags.startup || !bsps.is_empty()).then_some(bsps)
+}
+
+fn odst_attachment(p: &Placement, active: BspMask, q: &dyn BspPointQuery) -> BspMask {
+    let attach = if p.parent.is_some() {
+        // The attach pass has already resolved the parent chain, including sky parents.
+        p.stored_can_attach
+    } else {
+        halo3_attachment_flags(p, active, q)
+    };
+    BspMask(attach.0 & active.0)
+}
+
+/// Whether a field edit placed a new pose, kept the existing startup datum,
+/// or left no object.
+pub(crate) enum OdstRefreshResult {
+    Placed(CreatedObject),
+    KeptStartup,
+    Absent,
+}
+
+/// Refresh one edited ODST placement. Sapien `0x1409FC4B0` tests location
+/// even when the placement is automatic. A live parent (`0x1409FA390`) or
+/// startup (`0x1409FD8E0`) bypasses the attachment gate, not the location
+/// test. If location fails, an existing same-definition startup object
+/// survives the refresh.
+pub(crate) fn odst_refresh_placement(
+    m: &ScenarioModel,
+    level: &Level,
+    placement: u32,
+    same_live_definition: bool,
+    names: &HashMap<u16, BspMask>,
+    options: &CreationOptions,
+) -> OdstRefreshResult {
+    let p = &m.placements[placement as usize];
+    if p.definition.is_none() || p.flags.never_placed || !allowed_by_creation_mode(m.family, p, options) {
+        return OdstRefreshResult::Absent;
+    }
+    // The caller has released this row's own name, so a hit belongs to
+    // another live row even if this row was already live before the edit.
+    if p.name.is_some_and(|name| names.contains_key(&name)) {
+        return OdstRefreshResult::Absent;
+    }
+    let active = level.active;
+    let bsps = odst_attachment(p, active, &level.collision);
+    let startup = p.flags.startup && !p.flags.not_automatically;
+    let parent = p.parent.as_ref().and_then(|parent| parent_bsps(m, parent.name, active, names));
+    let attached = !bsps.is_empty() && (!p.flags.not_automatically || options.not_automatically);
+    if !(startup || parent.is_some() || attached) {
+        return OdstRefreshResult::Absent;
+    }
+    if !halo3_in_active_bsp(p, active, &level.collision) {
+        return if startup && same_live_definition { OdstRefreshResult::KeptStartup } else { OdstRefreshResult::Absent };
+    }
+    OdstRefreshResult::Placed(CreatedObject { placement, bsps, device_position: crate::devices::devices::device_position(m, p) })
+}
+
+/// The creation data for a placement already accepted by the editor.
+pub(crate) fn odst_placement_record(m: &ScenarioModel, level: &Level, placement: u32) -> CreatedObject {
+    let p = &m.placements[placement as usize];
+    CreatedObject {
+        placement,
+        bsps: odst_attachment(p, level.active, &level.collision),
+        device_position: crate::devices::devices::device_position(m, p),
+    }
 }
 
 /// Reach and Halo 4: the shared code's global and zone-set passes in editor
@@ -620,13 +735,7 @@ pub fn object_placement_attach(m: &mut ScenarioModel, mask: BspMask, cluster_ski
     // 2. Placements without a parent.
     for p in m.placements.iter_mut().filter(|p| p.parent.is_none()) {
         p.stored_can_attach = match family {
-            GameFamily::Halo3 => {
-                if p.stored_can_attach.0 & mask.0 != mask.0 {
-                    BspMask(p.stored_can_attach.0 | position_bits(p, mask, q).0 | policy_bits(p).0)
-                } else {
-                    p.stored_can_attach
-                }
-            }
+            GameFamily::Halo3 => halo3_attachment_flags(p, mask, q),
             _ => match p.bsp_policy {
                 BspPolicy::ManualBspPlacement => p.manual_bsps,
                 _ => {
@@ -647,6 +756,16 @@ pub fn object_placement_attach(m: &mut ScenarioModel, mask: BspMask, cluster_ski
     }
 }
 
+/// Attach an unparented placement to any newly loaded BSPs. Halo 3 Tool
+/// `0x140D27C30`, ODST Sapien `0x1409FDA20`.
+fn halo3_attachment_flags(p: &Placement, active: BspMask, q: &dyn BspPointQuery) -> BspMask {
+    if p.stored_can_attach.0 & active.0 != active.0 {
+        BspMask(p.stored_can_attach.0 | position_bits(p, active, q).0 | policy_bits(p).0)
+    } else {
+        p.stored_can_attach
+    }
+}
+
 /// A parent's `can attach to bsp flags`: a sky's `active on bsps`, else the
 /// named placement's, followed up its own parents (bounded against cycles).
 fn parent_flags(m: &ScenarioModel, name: u16, depth: u32) -> BspMask {
@@ -657,7 +776,16 @@ fn parent_flags(m: &ScenarioModel, name: u16, depth: u32) -> BspMask {
         return BspMask::EMPTY;
     };
     match &p.parent {
-        Some(r) if depth < 16 => BspMask(parent_flags(m, r.name, depth + 1).0 | p.manual_bsps.0),
+        Some(r) if depth < 16 => {
+            let inherited = parent_flags(m, r.name, depth + 1);
+            if m.game == GameId::Halo3Odst {
+                // ODST Sapien 0x140CF0E00 resolves the chain to the outermost
+                // parent; 0x1409FE030 adds only the child's own policy bits.
+                inherited
+            } else {
+                BspMask(inherited.0 | p.manual_bsps.0)
+            }
+        }
         _ => p.stored_can_attach,
     }
 }
@@ -1907,6 +2035,147 @@ mod tests {
         let o = CreationOptions::default();
         assert_eq!(reach_bsps(GameFamily::Reach, &p, BspMask::single(0), &o, &InBsp(0), None), None);
         assert!(halo3_bsps(&p, BspMask::single(0), &o, &InBsp(0), None).is_some());
+    }
+
+    #[test]
+    fn odst_zone_load_uses_attachment_and_both_passes_reject_never_placed() {
+        let active = BspMask::single(0);
+        let mut attached = placement(ObjectType::Crate);
+        attached.stored_can_attach = active;
+        attached.multiplayer = multiplayer(Symmetry::Asymmetric, vec![GameEngine::Slayer], false);
+        let mut unattached = attached.clone();
+        unattached.stored_can_attach = BspMask::single(1);
+        let mut startup = unattached.clone();
+        startup.flags.startup = true;
+        startup.flags.pvs_bound = true;
+        let mut never_in_zone = attached.clone();
+        never_in_zone.flags.never_placed = true;
+        let mut never_at_startup = startup.clone();
+        never_at_startup.flags.never_placed = true;
+        let mut missing_palette = startup.clone();
+        missing_palette.definition = None;
+
+        let mut m = model(GameFamily::Halo3, vec![attached, unattached, startup, never_in_zone, never_at_startup, missing_palette]);
+        m.game = GameId::Halo3Odst;
+        let created = objects_create_from_scenario(&m, active, &CreationOptions::default(), &InBsp(1));
+        let created: Vec<_> = created.iter().map(|object| (object.placement, object.bsps)).collect();
+        assert_eq!(created, [(0, active), (2, BspMask::EMPTY)]);
+    }
+
+    #[test]
+    fn odst_startup_claims_a_name_before_an_earlier_zone_row() {
+        use crate::scenario::scenario::ObjectName;
+
+        let active = BspMask::single(0);
+        let mut zone = placement(ObjectType::Crate);
+        zone.name = Some(0);
+        zone.stored_can_attach = active;
+        let mut startup = zone.clone();
+        startup.block_index = 1;
+        startup.flags.startup = true;
+        startup.stored_can_attach = BspMask::EMPTY;
+        startup.position.x = -1.0;
+
+        let mut m = model(GameFamily::Halo3, vec![zone, startup]);
+        m.game = GameId::Halo3Odst;
+        m.object_names = vec![ObjectName { name: "shared".into(), placement: Some(0) }];
+        let created = |m: &ScenarioModel| {
+            objects_create_from_scenario(m, active, &CreationOptions::default(), &PositiveX(0))
+                .iter()
+                .map(|object| (object.placement, object.bsps))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(created(&m), [(1, BspMask::EMPTY)]);
+
+        // An ineligible startup row does not reserve the name.
+        m.placements[1].flags.never_placed = true;
+        assert_eq!(created(&m), [(0, active)]);
+        m.placements[1].flags.never_placed = false;
+        m.game = GameId::Halo3;
+        assert_eq!(created(&m), [(0, active)]);
+    }
+
+    #[test]
+    fn odst_optional_manual_rows_follow_automatic_rows_and_keep_picking_order() {
+        use crate::scenario::scenario::{ObjectName, ParentRef};
+
+        let active = BspMask::single(0);
+        let mut manual = placement(ObjectType::Crate);
+        manual.flags.not_automatically = true;
+        manual.name = Some(0);
+        // No inherited attachment bits: the manual child needs its live parent.
+        let mut child = placement(ObjectType::Crate);
+        child.flags.not_automatically = true;
+        child.parent = Some(ParentRef { name: 1, ..ParentRef::default() });
+        let mut zone = placement(ObjectType::Crate);
+        zone.name = Some(0);
+        let mut startup = placement(ObjectType::Crate);
+        startup.flags.startup = true;
+        let mut parent = placement(ObjectType::Crate);
+        parent.flags.not_automatically = true;
+        parent.name = Some(1);
+
+        let mut m = model(GameFamily::Halo3, vec![manual, child.clone(), zone, startup, parent, child]);
+        m.game = GameId::Halo3Odst;
+        m.object_names = vec![ObjectName { name: "shared".into(), placement: Some(0) }, ObjectName { name: "parent".into(), placement: Some(4) }];
+        let created = |not_automatically| {
+            let options = CreationOptions { not_automatically, ..CreationOptions::default() };
+            objects_create_from_scenario(&m, active, &options, &PositiveX(0)).iter().map(|object| object.placement).collect::<Vec<_>>()
+        };
+        assert_eq!(created(false), [2, 3]);
+        // The zone row keeps the name. Only the child after its manual
+        // parent can rely on that parent when it has no attachment bits.
+        assert_eq!(created(true), [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn odst_not_automatically_option_requires_the_editor_location_check() {
+        let active = BspMask::single(0);
+        let mut inside = placement(ObjectType::Scenery);
+        inside.stored_can_attach = active;
+        inside.flags.not_automatically = true;
+        inside.flags.startup = true;
+        let mut outside = inside.clone();
+        outside.position.x = -1.0;
+
+        let mut m = model(GameFamily::Halo3, vec![inside, outside]);
+        m.game = GameId::Halo3Odst;
+        let query = PositiveX(0);
+        assert!(objects_create_from_scenario(&m, active, &CreationOptions::default(), &query).is_empty());
+        let options = CreationOptions { not_automatically: true, ..CreationOptions::default() };
+        let created = objects_create_from_scenario(&m, active, &options, &query);
+        let created: Vec<_> = created.iter().map(|object| object.placement).collect();
+        assert_eq!(created, [0]);
+    }
+
+    #[test]
+    fn odst_child_attachment_uses_the_outermost_parent_and_its_own_policy() {
+        use crate::scenario::scenario::{ObjectName, ParentRef};
+
+        let mut root = placement(ObjectType::Crate);
+        root.name = Some(0);
+        root.stored_can_attach = BspMask::single(1);
+        let mut middle = placement(ObjectType::Crate);
+        middle.name = Some(1);
+        middle.parent = Some(ParentRef { name: 0, ..ParentRef::default() });
+        middle.bsp_policy = BspPolicy::ManualBspPlacement;
+        middle.manual_bsps = BspMask::single(2);
+        let mut child = placement(ObjectType::Crate);
+        child.parent = Some(ParentRef { name: 1, ..ParentRef::default() });
+        child.bsp_policy = BspPolicy::ManualBspPlacement;
+        child.manual_bsps = BspMask::single(3);
+        let mut m = model(GameFamily::Halo3, vec![root, middle, child]);
+        m.game = GameId::Halo3Odst;
+        m.object_names = vec![ObjectName { name: "root".into(), placement: Some(0) }, ObjectName { name: "middle".into(), placement: Some(1) }];
+
+        let active = BspMask::single(2);
+        let query = InBsp(1);
+        object_placement_attach(&mut m, active, &[], &query);
+        assert_eq!(m.placements[1].stored_can_attach, BspMask::single(1).with(2));
+        assert_eq!(m.placements[2].stored_can_attach, BspMask::single(1).with(3));
+        let created = objects_create_from_scenario(&m, active, &CreationOptions::default(), &query);
+        let created: Vec<_> = created.iter().map(|object| object.placement).collect();
+        assert_eq!(created, [1]);
     }
 
     /// Reach's zone-set pass (S `0x1410970B0`): created only when the flags

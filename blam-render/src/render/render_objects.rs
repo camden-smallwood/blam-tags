@@ -38,7 +38,7 @@
 //!   count − 1)` ([`device_frame_position`](blam_sim::devices::devices::device_frame_position)), sampled between its two whole
 //!   frames (subframe accurate, nlerp as the object preview blends).
 //!
-//! The clip is the object preview's decode of the machine's `device:position`
+//! The clip is the object preview's decode of the machine's position track
 //! (`decode_held_animation`: an overlay over the model's default pose), by
 //! node name onto the model's nodes. A device whose graph has no such clip
 //! keeps its default pose. A device at rest has its pose built into its
@@ -137,7 +137,7 @@ pub struct ObjectInstance {
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_sim::animations::animation_pose::PreviewNodeTransform;
+use blam_sim::animations::animation_pose::{DecodedAnimationPose, PreviewNodeTransform};
 use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::tag_files::BackendTags;
 use blam_tags_definitions::runtime::TagReference;
@@ -197,7 +197,7 @@ impl crate::render::render_scene::InstanceMotion for BakedGearMotion {
     }
 }
 
-/// A decoded `device:position`: its skeleton's node names and frames.
+/// A decoded position channel: its skeleton's node names and frames.
 pub type PositionClip = Arc<(Vec<String>, Vec<Vec<PreviewNodeTransform>>)>;
 
 /// The group tag of a device definition group, for the object preview's
@@ -209,7 +209,7 @@ fn device_group_tag(group: Option<u32>) -> [u8; 4] {
     }
 }
 
-/// The decoded `device:position` clip of the device `definition`; `Ok(None)`
+/// The decoded position clip of the device `definition`; `Ok(None)`
 /// when its graph has none (the game sets up no channel then).
 pub fn position_clip(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, definition: &TagReference) -> Result<Option<PositionClip>, String> {
     device_clip(host, source, definition, false)
@@ -229,23 +229,49 @@ pub fn position_clip(host: &crate::host::Host, source: &blam_tags::tag_file_back
 /// with a power clip and no position clip: its default pose with the power
 /// laid over it, one frame.
 pub fn device_clip(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, definition: &TagReference, power: bool) -> Result<Option<PositionClip>, String> {
-    // STAGE7-SEAM: the animation decoders are the host's (Baboon's
-    // `model_preview::animation`), requested on `RenderHost`.
+    use blam_sim::devices::devices::decode_halo4_device_animation;
+    use blam_sim::tag_files::object_load::{object_model_tag, read_entry_tag};
+    use blam_tags::game::GameId;
+
     let entry = loose_definition_entry(source, definition, device_group_tag(definition.group))?;
-    let Ok(clips) = host.list_model_animations(source, &entry) else { return Ok(None) };
+    let decoded = if matches!(source.game(), Some(GameId::Halo4 | GameId::Halo2Amp)) {
+        let model = read_entry_tag(&**host, source, &entry).and_then(|tag| object_model_tag(&**host, source, tag));
+        let Ok(model) = model else { return Ok(None) };
+        decode_halo4_device_animation(
+            &model,
+            |path, extension, group| host.read_shared_tag(source, path, extension, group),
+            power,
+        )?
+    } else {
+        decode_device_clip_with_host(host, source, &entry, power)?
+    };
+    let Some(decoded) = decoded else { return Ok(None) };
+    if decoded.frames.is_empty() {
+        return Err("the device animation has no frames".to_owned());
+    }
+    Ok(Some(Arc::new((decoded.skeleton_names, decoded.frames))))
+}
+
+fn decode_device_clip_with_host(
+    host: &crate::host::Host,
+    source: &blam_tags::tag_file_backends::TagSource,
+    entry: &blam_tags::tag_file_backends::TagEntry,
+    power: bool,
+) -> Result<Option<DecodedAnimationPose>, String> {
+    let Ok(clips) = host.list_model_animations(source, entry) else { return Ok(None) };
     let find = |name: &str| clips.iter().position(|clip| clip.playable && clip.name == name);
+    let position = find(DEVICE_POSITION_ANIMATION).map(|index| host.decode_held_animation(source, entry, index, &[])).transpose()?;
     let power_clip = if power { find(DEVICE_POWER_ANIMATION).map(|index| (index, clips[index].kind)) } else { None };
-    let decoded = match (find(DEVICE_POSITION_ANIMATION), power_clip) {
-        (Some(index), _) => {
-            let mut decoded = host.decode_held_animation(source, &entry, index, &[])?;
+    let decoded = match (position, power_clip) {
+        (Some(mut decoded), _) => {
             if let Some((power, kind)) = power_clip {
-                lay_power_rest_frame(host, source, &entry, power, kind, &decoded.skeleton_names, &mut decoded.frames)?;
+                lay_power_rest_frame(host, source, entry, power, kind, &decoded.skeleton_names, &mut decoded.frames)?;
             }
             decoded
         }
-        (None, Some((power, "JMO"))) => host.decode_overlays_at_rest(source, &entry, &[(power, 0.0)])?,
+        (None, Some((power, "JMO"))) => host.decode_overlays_at_rest(source, entry, &[(power, 0.0)])?,
         (None, Some((power, kind))) => {
-            let mut decoded = host.decode_held_animation(source, &entry, power, &[])?;
+            let mut decoded = host.decode_held_animation(source, entry, power, &[])?;
             if is_replacement(kind) {
                 return Err(format!("`{DEVICE_POWER_ANIMATION}` is a replacement ({kind}), not laid"));
             }
@@ -254,10 +280,7 @@ pub fn device_clip(host: &crate::host::Host, source: &blam_tags::tag_file_backen
         }
         (None, None) => return Ok(None),
     };
-    if decoded.frames.is_empty() {
-        return Err(format!("`{DEVICE_POSITION_ANIMATION}` has no frames"));
-    }
-    Ok(Some(Arc::new((decoded.skeleton_names, decoded.frames))))
+    Ok(Some(decoded))
 }
 
 /// The power clip `power` (of JMA-family `kind`) at its first frame laid

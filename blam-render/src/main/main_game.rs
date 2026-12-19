@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use blam_sim::objects::object_placement::CreationOptions;
+use blam_sim::scenario::scenario_edit_sync::OdstPlacementRefresh;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_level_assembly::{AssemblyOptions, Halo3LevelAssembly, halo3_level_assembly_with_objects};
 use blam_sim::scenario::scenario_zone_state::{Level, LevelError, level_load};
@@ -115,8 +116,21 @@ pub fn load_level_through(
     provider: BackendTags,
     reflection_only: bool,
 ) -> LevelLoadResult {
+    load_level_through_refresh(request, creation, cancel, provider, reflection_only, None)
+}
+
+/// Load after a document edit, preserving ODST's live placements across
+/// the host's rebuild. A fresh load or a change of zone set passes `None`.
+pub fn load_level_through_refresh(
+    request: LevelRequest,
+    creation: &CreationOptions,
+    cancel: &std::sync::atomic::AtomicBool,
+    provider: BackendTags,
+    reflection_only: bool,
+    refresh: Option<&OdstPlacementRefresh>,
+) -> LevelLoadResult {
     let (loaded, memo) =
-        blam_shade::hlsl::program_memo::with_level_memo(reflection_only, || load_level_memoized(request, creation, cancel, provider));
+        blam_shade::hlsl::program_memo::with_level_memo(reflection_only, || load_with_placements(request, creation, cancel, provider, refresh));
     loaded.map(|mut loaded| {
         if let Some(level) = Arc::get_mut(&mut loaded) {
             level.memo = memo;
@@ -168,7 +182,17 @@ impl crate::render::views::render_player_view_halo4::H4LevelHost for LevelH4Host
     }
 }
 
-pub fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, cancel: &std::sync::atomic::AtomicBool, mut provider: BackendTags) -> LevelLoadResult {
+pub fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, cancel: &std::sync::atomic::AtomicBool, provider: BackendTags) -> LevelLoadResult {
+    load_with_placements(request, creation, cancel, provider, None)
+}
+
+fn load_with_placements(
+    request: LevelRequest,
+    creation: &CreationOptions,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut provider: BackendTags,
+    refresh: Option<&OdstPlacementRefresh>,
+) -> LevelLoadResult {
     let stopped = || -> Result<(), String> {
         if cancel.load(Ordering::Relaxed) { Err(LOAD_CANCELLED.to_owned()) } else { Ok(()) }
     };
@@ -181,6 +205,12 @@ pub fn load_level_memoized(request: LevelRequest, creation: &CreationOptions, ca
     let mut timings = crate::render::render_structure::Timings::start();
     let mut level = level_load(&provider, &scenario, selection, creation)
         .map_err(|error| describe_level_error(&error))?;
+    if let Some(refresh) = refresh {
+        // Bounds, attachment masks and active collision now belong to the
+        // new document. Assembly, effects, picking and sound must all see
+        // the same post-edit object list.
+        refresh.apply(&mut level, creation)?;
+    }
     timings.step("engine level_load");
     stopped()?;
     // The subject table as the engine merges the level (P1-E), for the

@@ -94,7 +94,8 @@ pub struct Offscreen {
     /// `lod same in splitscreen` (bit 3): its LOD distance is not scaled by
     /// `x_distance_lod_scale` (`c_particle_system_definition::
     /// calc_lod_amount`, Ares `particle_system_definitions.cpp:480`).
-    /// Halo 3's MCC does not read it ([`LodScaling::Band`]).
+    /// Halo 3 and ODST MCC do not read it (respectively [`LodScaling::Band`]
+    /// and [`LodScaling::ScaledDistance`]).
     pub lod_unscaled: bool,
     /// Whether the gen3 pulse rule releases its particles at all (false for
     /// Halo 2's own systems, which no gen3 rule reaches).
@@ -222,6 +223,7 @@ pub fn read_system_parts(
         return None;
     }
     let real = |field: &str| system.read_real(field).unwrap_or(0.0);
+    let lod_scaling = reader.rules().particles.lod_scaling;
     let cutoff = if flagged("override near fade (use with caution)") {
         real("near fade override")
     } else {
@@ -248,7 +250,9 @@ pub fn read_system_parts(
             if let Some(own) = own {
                 Some((own.baked_lod)(raw, any_camera, &mut rates))
             } else if !has_flag_labelled(system, "flags", &LOD_ALWAYS_ONE) {
-                Some(if look.later_look {
+                Some(if lod_scaling == LodScaling::ScaledDistance {
+                    super::rules::odst_baked_lod(raw, any_camera, rates)
+                } else if look.later_look {
                     later_baked_lod(raw)
                 } else {
                     baked_lod(raw, any_camera, rates)
@@ -257,7 +261,7 @@ pub fn read_system_parts(
                 None
             }
         },
-        lod_scaling: reader.rules().particles.lod_scaling,
+        lod_scaling,
         synchronized: flagged("use synchronized random seed"),
         sort_bias: system.read_int_any("sort bias").unwrap_or(0) as f32,
         world: system.read_enum_option("coordinate system").as_deref() == Some("world"),
@@ -711,5 +715,7 @@ impl ParticleSystem {
     }
 }
 
+#[cfg(test)]
+mod odst_lod_tests;
 
 

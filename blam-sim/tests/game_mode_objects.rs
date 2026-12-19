@@ -102,6 +102,40 @@ fn h2amp_sapien_drops_asymmetric_placements() {
     sapien_keeps_the_symmetric_placements(&k, "levels\\sway\\ca_ascension\\ca_ascension");
 }
 
+/// The beam is equipment. Its multiplayer spawn flag does not suppress it
+/// on editor load. The tower starts on private groups, including when the
+/// otherwise unused single-player group fields name valid groups.
+#[test]
+fn ascension_editor_creates_the_shield_and_gives_the_tower_private_groups() {
+    use blam_sim::devices::devices::{device_position, device_rest};
+
+    let Some(kit) = kit("BLAM_TEST_H2AEK", GameId::Halo2Amp) else { return };
+    let level = load(&kit, r"levels\sway\ca_ascension\ca_ascension", &CreationOptions::default());
+    let shield = placements_of(&level, "mp_ca_ascension_dome_shield");
+    let tower = placements_of(&level, "mp_ca_sway_center_tower_device");
+    let ([shield], [tower]) = (shield.as_slice(), tower.as_slice()) else { panic!("expected one shield and one tower") };
+    assert!(level.scenario.placements[*shield as usize].multiplayer.as_ref().unwrap().not_initially_placed);
+    assert!(created(&level).contains(shield));
+    let placed = level.objects.iter().find(|item| item.placement == *tower).expect("tower created");
+    let mut scenario = level.scenario.clone();
+    let mut machine = scenario.placements[*tower as usize].clone();
+    let initial = device_rest(&scenario, &machine, placed.device_position).unwrap();
+    assert_eq!((initial.power, initial.position), (1.0, 0.0));
+
+    // The kit ships both indices unset. Give the same placement explicit
+    // groups whose values disagree with its flags, entirely in memory.
+    let device = machine.device.as_mut().unwrap();
+    device.power_group = Some(0);
+    device.position_group = Some(1);
+    scenario.device_groups[0].initial_value = 0.0;
+    scenario.device_groups[1].initial_value = 0.75;
+    assert_eq!(device_position(&scenario, &machine), Some(0.0));
+    assert_eq!(device_rest(&scenario, &machine, None), Some(initial));
+    scenario.game = GameId::Halo4;
+    let grouped = device_rest(&scenario, &machine, None).unwrap();
+    assert_eq!((grouped.power, grouped.position), (0.0, 0.75), "Halo 4 uses the placement's groups");
+}
+
 #[test]
 fn reach_sapien_keeps_megalo_props_and_drops_asymmetric_placements() {
     let Some(k) = kit("BLAM_TEST_HREK", GameId::HaloReach) else { return };

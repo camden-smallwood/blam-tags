@@ -18,7 +18,6 @@ use std::sync::Arc;
 use blam_sim::objects::object_placement::ObjectType;
 #[cfg(test)]
 use blam_sim::physics::collisions::LeafLocator as _;
-#[cfg(test)]
 use blam_sim::scenario::scenario::Placement;
 use blam_sim::scenario::scenario_zone_state::Level;
 #[cfg(test)]
@@ -101,7 +100,6 @@ use crate::effects::effect_scenery_halo1::local_frame;
 #[cfg(test)]
 use crate::effects::effect_scenery_halo1::object_cluster;
 use blam_sim::effects::effect_scenery::placement_transform_of;
-#[cfg(test)]
 use blam_sim::effects::effect_scenery::runs_at_rest;
 #[cfg(test)]
 use crate::effects::effect_scenery_halo1::screen_diameter;
@@ -259,13 +257,16 @@ impl<'a> EffectSceneryLoader<'a> {
     /// [`STILL_EYE_OFFSET`](crate::effects::particle_system::STILL_EYE_OFFSET) off its place,
     /// whole for unset LODs). None for Halo CE ([`Self::ce_sets`]).
     pub fn sets(&mut self, level: &Level, time: f32, eye: Option<[f32; 3]>) -> Vec<ParticleSet> {
-        self.sets_where(level, time, eye, None)
+        self.sets_with_throttle(level, time, eye, blam_sim::effects::particles::ParticleThrottle::NONE)
     }
 
-    fn sets_where(&mut self, level: &Level, time: f32, eye: Option<[f32; 3]>, only: Option<&[u32]>) -> Vec<ParticleSet> {
+    /// Build and pre-roll the sets with their initial throttle already installed.
+    pub(crate) fn sets_with_throttle(
+        &mut self, level: &Level, time: f32, eye: Option<[f32; 3]>, throttle: blam_sim::effects::particles::ParticleThrottle,
+    ) -> Vec<ParticleSet> {
         let game = self.scenery.game();
         let mut sets = Vec::new();
-        for PlacedScenery { index, placement, path, loaded, values } in self.placed(level, time, only) {
+        for PlacedScenery { index, placement, path, loaded, values } in self.placed(level, time, None) {
             let to_world = placement_transform_of(game, placement);
             let turn = PlacementTurn::of(&to_world);
             // PROJ: each projectile part's own effect's systems, a set per
@@ -298,11 +299,11 @@ impl<'a> EffectSceneryLoader<'a> {
                     // The object's own systems are owner 0.
                     set.values.insert(0, values);
                 }
-                match (eye, &self.heap) {
+                if self.heap.is_some() {
                     // Run together by the caller.
-                    (_, Some(_)) => {}
-                    (Some(eye), None) => set.advance_to(time, eye),
-                    (None, None) => set.advance_still(time),
+                    set.set_throttle(throttle);
+                } else {
+                    set.pre_roll(time, eye, throttle);
                 }
                 sets.push(set);
             }
@@ -431,6 +432,34 @@ impl<'a> EffectSceneryLoader<'a> {
     /// (owner 0).
     pub fn screen_effects(&mut self, level: &Level, time: f32) -> Vec<blam_sim::effects::screen_effect::LevelScreenPlacement> {
         self.scenery.screen_effects(&RenderObjects(&self.host), level, time)
+    }
+
+    /// Created-object indices whose screen effects are sampled through the level frame.
+    pub(crate) fn screen_effect_owners(&mut self, level: &Level, time: f32) -> Vec<usize> {
+        self.placed(level, time, None).into_iter()
+            .filter(|object| !object.loaded.screens.is_empty())
+            .map(|object| object.index)
+            .collect()
+    }
+
+    /// Whether the single-object mesh builder would miss effects started by
+    /// this placement. Use the level loader's attachment mode: an object's
+    /// preview also reads effects that only play on damage or another event.
+    /// `object` is available when the edit keeps its loaded function inputs.
+    pub(crate) fn placement_has_level_effects(&mut self, level: &Level, placement: &Placement, object: Option<usize>) -> Option<bool> {
+        use blam_sim::game::game_time::STILL_TIME;
+
+        if !self.scenery.objects.takes(placement.kind) || !runs_at_rest(self.scenery.game(), placement) {
+            return Some(false);
+        }
+        let definition = placement.definition.as_ref()?;
+        let group = blam_sim::tag_files::reference_group_name(definition);
+        let loaded = self.scenery.definition(&RenderObjects(&self.host), &definition.path, group)?;
+        let has_parts = !loaded.systems.is_empty() || !loaded.beams.is_empty() || !loaded.volumes.is_empty()
+            || !loaded.screens.is_empty() || !loaded.ripples.is_empty() || !loaded.projectiles.is_empty();
+        Some(has_parts && loaded.functions.as_ref().zip(object).is_none_or(|(functions, object)| {
+            functions.values_if_started(level, object, placement, STILL_TIME).is_some()
+        }))
     }
 
     /// Halo CE: a set for every read object of `level` whose definition

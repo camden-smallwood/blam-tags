@@ -12,6 +12,19 @@ pub struct DeviceRest {
     pub reversed: bool,
 }
 
+/// H2AMP Sapien `0x1412BBAA0` initializes both handles to NONE.
+/// `0x1412BBC40` → `0x1412B90C0` then creates private groups using
+/// the placement flags. Only the map variant (`0x1407D1960` →
+/// `0x1412BB920`, game mode 4) can rebind them, using multiplayer
+/// indices. The single-player fields survive in the tag but do not
+/// drive a device in the editor.
+fn initial_group_value(m: &ScenarioModel, index: Option<u16>) -> Option<f32> {
+    if m.game == blam_tags::game::GameId::Halo2Amp {
+        return None;
+    }
+    m.device_groups.get(usize::from(index?)).map(|g| g.initial_value)
+}
+
 /// A device placement's position at rest: its position group's `initial
 /// value`, else 1 when `initially open`, else 0 (CE MCC `0x51C6E0`, H2 M
 /// `0x8A9160`, ODST M `0x140B3AC10`); none for a placement that is not a
@@ -21,11 +34,7 @@ pub fn device_position(m: &ScenarioModel, p: &Placement) -> Option<f32> {
         return None;
     }
     let d = p.device.as_ref()?;
-    Some(match d.position_group.and_then(|g| m.device_groups.get(usize::from(g))) {
-        Some(g) => g.initial_value,
-        None if d.initially_open => 1.0,
-        None => 0.0,
-    })
+    Some(initial_group_value(m, d.position_group).unwrap_or(if d.initially_open { 1.0 } else { 0.0 }))
 }
 
 /// A device placement's rest values (H3 G `0x180394554`): `position` when
@@ -34,9 +43,8 @@ pub fn device_position(m: &ScenarioModel, p: &Placement) -> Option<f32> {
 /// else 0 when `initially off`, else 1.
 pub fn device_rest(m: &ScenarioModel, p: &Placement, position: Option<f32>) -> Option<DeviceRest> {
     let device = p.device.as_ref()?;
-    let group = |g: Option<u16>| g.and_then(|g| m.device_groups.get(usize::from(g))).map(|g| g.initial_value);
-    let position = position.or_else(|| group(device.position_group)).unwrap_or(if device.initially_open { 1.0 } else { 0.0 });
-    let power = group(device.power_group).unwrap_or(if device.initially_off { 0.0 } else { 1.0 });
+    let position = position.or_else(|| device_position(m, p))?;
+    let power = initial_group_value(m, device.power_group).unwrap_or(if device.initially_off { 0.0 } else { 1.0 });
     Some(DeviceRest { position, power, reversed: device.position_reversed })
 }
 
@@ -49,10 +57,16 @@ pub fn device_rest(m: &ScenarioModel, p: &Placement, position: Option<f32>) -> O
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::animations::animation_pose::{PreviewNodeTransform, blend_transforms};
+use crate::animations::animation_playback::PreviewAnimationEntry;
+use crate::animations::animation_pose::{DecodedAnimationPose, PreviewNodeTransform, blend_transforms};
+use crate::animations::model_animations::{
+    decode_graph_animation, decode_graph_overlays_at_rest, inherited_animation_order,
+    lay_graph_overlay_frame, read_graph_chain,
+};
 use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::objects::object_placement::LevelObjects;
-use crate::tag_files::BackendTags;
+use crate::tag_files::{BackendTags, normalize_tag_path};
+use blam_tags::{Animation, AnimationGraph, TagFieldData, TagFile, paths::tag_ref_path};
 use blam_tags_definitions::runtime::TagReference;
 
 /// The animation a device's position plays (`device:position`).
@@ -60,6 +74,164 @@ pub const DEVICE_POSITION_ANIMATION: &str = "device:position";
 
 /// The animation a device's power plays (`device:power`).
 pub const DEVICE_POWER_ANIMATION: &str = "device:power";
+
+/// State and parallel-impulse candidates for a Halo 4 or H2AMP device's
+/// position channel, in that order. The slots carry animation IDs independently
+/// of the clips' names (`any:position`, `device:position`, even `any:idle`).
+///
+/// `device_setup_position_animation_channel` (Halo 4 X360 `0x84BA9E58`,
+/// H4 Sapien `0x1412BE330`, H2AMP Sapien `0x1412BCE00`) tries an exact name
+/// first, then a state, then a parallel impulse. On H2AMP the state lookup
+/// `0x1404C21D0` and overlay lookup `0x1404C3A20` walk the same search path
+/// (`0x1408F2D80`), selecting different blocks of the set. At rest these
+/// devices use the `any` mode, class, type and set. Call this after the exact
+/// name lookup. `inherited_owners` maps runtime inheritance slots to graph
+/// indices in `order`, the preview's `inherited_animation_order`.
+pub fn halo4_position_slots(
+    graph: &AnimationGraph,
+    clips: &[PreviewAnimationEntry],
+    order: &[(usize, usize)],
+    inherited_owners: &[Option<usize>],
+) -> [Option<usize>; 2] {
+    halo4_position_candidates(graph, inherited_owners).map(|selection| {
+        let selection = selection?;
+        let index = order.iter().position(|&row| row == selection)?;
+        clips.get(index).filter(|clip| clip.playable).map(|_| index)
+    })
+}
+
+/// Resolve to (owner graph, local row) before applying preview eligibility.
+fn halo4_position_candidates(
+    graph: &AnimationGraph,
+    inherited_owners: &[Option<usize>],
+) -> [Option<(usize, usize)>; 2] {
+    let set = graph.modes.iter().find(|mode| mode.label == "any")
+        .and_then(|mode| mode.weapon_classes.iter().find(|class| class.label == "any"))
+        .and_then(|class| class.weapon_types.iter().find(|kind| kind.label == "any"))
+        .and_then(|kind| kind.sets.iter().find(|set| set.label == "any"));
+    let Some(set) = set else { return [None, None] };
+
+    [&set.actions, &set.overlays].map(|slots| {
+        let id = slots.iter().find(|slot| slot.label == "position")?.animation;
+        let animation = usize::try_from(id.animation_index).ok()?;
+        // Only -1 is the local sentinel here; other negatives are invalid.
+        let owner = match id.graph_index {
+            -1 => 0,
+            index => (*inherited_owners.get(usize::try_from(index).ok()?)?)?,
+        };
+        Some((owner, animation))
+    })
+}
+
+/// Decode Halo 4 or H2A's device channels from one model graph chain. All
+/// reads use the caller's tag reader; an unreadable list leaves the device
+/// unposed, as with the object preview.
+pub fn decode_halo4_device_animation(
+    model: &TagFile,
+    read: impl Fn(&str, &str, [u8; 4]) -> Result<Arc<TagFile>, String>,
+    power: bool,
+) -> Result<Option<DecodedAnimationPose>, String> {
+    let model_root = model.root();
+    let Some(graph_path) = tag_ref_path(&model_root, "animation") else { return Ok(None) };
+    let Ok(chain) = read_graph_chain(&graph_path, |path| read(path, "model_animation_graph", *b"jmad")) else {
+        return Ok(None);
+    };
+    let chain: Vec<_> = chain.iter().map(|tag| tag.as_ref()).collect();
+    let Ok(animations) = chain.iter().map(|&tag| Animation::new(tag)).collect::<Result<Vec<_>, _>>() else {
+        return Ok(None);
+    };
+    let order = inherited_animation_order(&animations);
+    let playable = |(graph, row): (usize, usize)| {
+        animations[graph].get(row).filter(|group| group.index == row && !group.blob.is_empty())
+    };
+    let find = |name: &str| {
+        order.iter().copied().find(|&selection| {
+            playable(selection).is_some_and(|clip| clip.name.as_deref() == Some(name))
+        })
+    };
+    let exact = find("position");
+    let (position, fallback) = if exact.is_some() {
+        (exact, None)
+    } else {
+        // Runtime inheritance slots are independent of the preview's parent
+        // walk. Preserve empty rows so the rest of the IDs do not shift.
+        let root = chain[0].root();
+        let root_path = normalize_tag_path(&graph_path);
+        let inherited_owners = root.field_path("run time data/inheritence list").and_then(|field| field.as_block())
+            .map(|list| {
+                list.iter().map(|row| {
+                    let TagFieldData::TagReference(reference) = row.field("inherited graph")?.value()? else { return None };
+                    let (group, path) = reference.group_tag_and_name?;
+                    let path = normalize_tag_path(&path);
+                    if group != u32::from_be_bytes(*b"jmad") || path.is_empty() || path == root_path {
+                        return None;
+                    }
+                    // Each loaded ancestor was named by the preceding graph.
+                    animations.windows(2).position(|pair| {
+                        pair[0].parent().is_some_and(|parent| normalize_tag_path(parent) == path)
+                    }).map(|index| index + 1)
+                }).collect::<Vec<_>>()
+            }).unwrap_or_default();
+        let [action, overlay] = halo4_position_candidates(&AnimationGraph::from_tag(chain[0]), &inherited_owners)
+            .map(|candidate| candidate.filter(|&selection| order.contains(&selection) && playable(selection).is_some()));
+        (action.or(overlay), overlay.filter(|_| action.is_some() && action != overlay))
+    };
+    let power_clip = if power { find(DEVICE_POWER_ANIMATION) } else { None };
+    if position.is_none() && power_clip.is_none() {
+        return Ok(None);
+    }
+
+    let render_tag = tag_ref_path(&model_root, "render model")
+        .and_then(|path| read(&path, "render_model", *b"mode").ok());
+    let decode = |selection| decode_graph_animation(&chain, &animations, selection, render_tag.as_deref(), &[]);
+    let decode_slot = |selection| {
+        let decoded = decode(selection)?;
+        if decoded.frames.is_empty() {
+            return Err("the device animation has no frames".to_owned());
+        }
+        Ok(decoded)
+    };
+    let position = if exact.is_some() {
+        exact.map(&decode).transpose()?
+    } else {
+        match (position, fallback) {
+            (Some(action), Some(overlay)) => {
+                Some(decode_slot(action).or_else(|error| decode_slot(overlay).or(Err(error)))?)
+            }
+            (position, _) => position.map(decode_slot).transpose()?,
+        }
+    };
+    let Some(power_clip) = power_clip else { return Ok(position) };
+    let (graph, row) = power_clip;
+    let group = animations[graph].get(row).ok_or("The graph no longer lists this animation.")?;
+    let kind = blam_tags::extract::animation::jma_extension_for(group);
+    let decoded = match position {
+        Some(mut decoded) => {
+            if kind == "JMO" {
+                lay_graph_overlay_frame(chain[graph], &animations[graph], row, 0, &decoded.skeleton_names, &mut decoded.frames)?;
+            } else if is_replacement(kind) {
+                return Err(format!("`{DEVICE_POWER_ANIMATION}` is a replacement ({kind}), not laid"));
+            } else {
+                let base = decode(power_clip)?;
+                let first = base.frames.first().ok_or_else(|| format!("`{DEVICE_POWER_ANIMATION}` has no frames"))?;
+                lay_base_frame(&decoded.skeleton_names, &mut decoded.frames, &base.skeleton_names, first);
+            }
+            decoded
+        }
+        None if kind == "JMO" => {
+            decode_graph_overlays_at_rest(&chain, &animations, render_tag.as_deref(), [Ok((power_clip, 0.0))])?
+        }
+        None => {
+            let mut decoded = decode(power_clip)?;
+            if is_replacement(kind) {
+                return Err(format!("`{DEVICE_POWER_ANIMATION}` is a replacement ({kind}), not laid"));
+            }
+            decoded.frames.truncate(1);
+            decoded
+        }
+    };
+    Ok(Some(decoded))
+}
 
 /// The magnitude a gear's velocity must pass before it moves
 /// (`k_real_epsilon`, 0.0001 in the MCC update).
@@ -294,6 +466,59 @@ pub fn lay_base_frame(skeleton_names: &[String], frames: &mut [Vec<PreviewNodeTr
 #[cfg(test)]
 mod device_motion_tests {
     use super::*;
+    use blam_tags::animation::{AnimationGraph, GraphAction, GraphActionAnimation, GraphMode, GraphSet, GraphWeaponClass, GraphWeaponType};
+
+    fn position_graph(action: GraphActionAnimation, overlay: GraphActionAnimation) -> AnimationGraph {
+        let slot = |animation| GraphAction { label: "position".into(), animation };
+        let set = GraphSet { label: "any".into(), actions: vec![slot(action)], overlays: vec![slot(overlay)], ..Default::default() };
+        let kind = GraphWeaponType { label: "any".into(), sets: vec![set] };
+        let class = GraphWeaponClass { label: "any".into(), weapon_types: vec![kind] };
+        AnimationGraph { modes: vec![GraphMode { label: "any".into(), weapon_classes: vec![class] }] }
+    }
+
+    fn position_clip_entry(name: &str) -> PreviewAnimationEntry {
+        PreviewAnimationEntry { name: name.into(), frame_count: 10, kind: "JMA", playable: true }
+    }
+
+    #[test]
+    fn position_channel_uses_the_action_id_then_the_overlay_in_the_default_set() {
+        let clips = ["device:position", "any:idle", "any:position"].map(position_clip_entry);
+        let local = |animation_index| GraphActionAnimation { graph_index: -1, animation_index };
+        let resolve = |action, overlay| halo4_position_slots(&position_graph(action, overlay), &clips, &[(0, 0), (0, 1), (0, 2)], &[]);
+        assert_eq!(resolve(local(1), local(2)), [Some(1), Some(2)], "the action may bind a clip named idle");
+        assert_eq!(resolve(local(-1), local(2)), [None, Some(2)]);
+        assert_eq!(resolve(local(-1), local(-1)), [None, None], "a similar name is not a binding");
+    }
+
+    #[test]
+    fn position_slots_resolve_inherited_ids_by_owner_and_row() {
+        let clips = ["child:idle", "parent:position", "ancestor:position"].map(position_clip_entry);
+        // Runtime slot 0 refers to the second ancestor in the preview chain.
+        let graph = position_graph(
+            GraphActionAnimation { graph_index: 0, animation_index: 0 },
+            GraphActionAnimation { graph_index: 1, animation_index: 0 },
+        );
+        let order = [(0, 0), (1, 0), (2, 0)];
+        assert_eq!(halo4_position_slots(&graph, &clips, &order, &[Some(2), Some(1)]), [Some(2), Some(1)]);
+        assert_eq!(halo4_position_slots(&graph, &clips, &order, &[None, Some(1)]), [None, Some(1)]);
+        assert_eq!(halo4_position_slots(&graph, &clips, &order, &[]), [None, None]);
+    }
+
+    #[test]
+    fn an_ineligible_position_action_leaves_the_overlay_available() {
+        let mut clips = ["shared:name", "parent:position", "ancestor:position"].map(position_clip_entry);
+        clips[2].playable = false;
+        // Preview inheritance hid the parent's row 0 because of the child's
+        // name override; row 1 still exists, as does the ancestor's row 0.
+        let order = [(0, 0), (1, 1), (2, 0)];
+        for (graph_index, animation_index) in [(0, 0), (1, 0), (2, 0), (-2, 0), (-1, 1), (0, -1)] {
+            let graph = position_graph(
+                GraphActionAnimation { graph_index, animation_index },
+                GraphActionAnimation { graph_index: 0, animation_index: 1 },
+            );
+            assert_eq!(halo4_position_slots(&graph, &clips, &order, &[Some(1), Some(2)]), [None, Some(1)]);
+        }
+    }
 
     /// The postprocess: a time becomes its rate, floored at a tick (1/30 s);
     /// 0 stays 0. The cyberdyne fan's 0.6 s is 5/3 a second.

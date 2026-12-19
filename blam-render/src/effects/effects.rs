@@ -68,7 +68,7 @@ use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::StageKind;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
-use blam_sim::effects::particles::ParticleCorner;
+use blam_sim::effects::particles::{LodScaling, ParticleCorner, ParticleField};
 use blam_sim::sky_atm::atmosphere::AtmosphereConstants;
 
 /// The particles' drawable tag ([`DrawableTags::PARTICLES`]).
@@ -359,15 +359,6 @@ impl EffectsLayer {
                     }
                 }
             }
-            // A burst between passes when the layer is built (the still)
-            // shows nothing from any probe: room for what its emitters can
-            // make at once (`ParticleField::corner_bound`). A child run's
-            // instances are not counted there and keep what was seen.
-            for (index, count) in most.iter_mut().enumerate() {
-                if let Some(system) = set.systems().get(index) {
-                    *count = (*count).max(blam_sim::effects::particles::ParticleField::corner_bound(system));
-                }
-            }
             // A camera-attached set's particles come round in front of any
             // view (its tile): room for every one it holds.
             if set.follows_camera {
@@ -375,6 +366,18 @@ impl EffectsLayer {
                     *count = (*count).max(set.particle_count(index) * 6);
                 }
             }
+            // A burst between passes can show nothing from any probe. Use
+            // the emitter budget as a floor; an ODST child budget already
+            // covers every run, so the sampled count alone gets headroom.
+            let capacities: Vec<_> = most.iter_mut().zip(set.systems()).map(|(count, system)| {
+                let bound = ParticleField::corner_bound(system);
+                if system.is_child() && system.lod_scaling == LodScaling::ScaledDistance {
+                    corner_capacity(*count).max(bound as u32)
+                } else {
+                    *count = (*count).max(bound);
+                    corner_capacity(*count)
+                }
+            }).collect();
             let looks = set.looks();
             let places: Vec<([f32; 3], f32)> = (0..set.len()).map(|index| set.sort_place(index)).collect();
             let (lighting, stops, origin) = (set.lighting, set.stops, set.origin());
@@ -391,7 +394,7 @@ impl EffectsLayer {
                     *left.entry(why).or_default() += 1;
                     continue;
                 }
-                let capacity = corner_capacity(most.get(quad.system).copied().unwrap_or(0));
+                let capacity = capacities[quad.system];
                 if capacity == 0 {
                     continue;
                 }
@@ -504,6 +507,117 @@ mod tests {
         let mut moved = view;
         moved.position[0] += 1.0;
         assert!(!same_frame(&view, &moved));
+    }
+
+    fn odst_burst(lod: Option<[f32; 4]>) -> blam_sim::effects::particles::ParticleSystem {
+        use blam_sim::effects::particles::{EmissionShape, Emitter, ParticleAxis, ParticleProperty, ParticleSystem, ParticleUpdate};
+
+        let fixed = |value| ParticleProperty::fixed(value).unwrap();
+        let emitter = Emitter {
+            update: ParticleUpdate::Gpu,
+            card_lerps: false,
+            card_at_rest: false,
+            spawn_slack: 0.0,
+            controllers: Vec::new(),
+            shape: EmissionShape::Sprayer,
+            points: Vec::new(),
+            scroll: [0.0; 2],
+            axis: ParticleAxis::Constant,
+            reference_axis: 0,
+            axis_angle: fixed(0.0),
+            offset: fixed(0.0),
+            direction: fixed(0.0),
+            radius: fixed(0.0),
+            angle: fixed(0.0),
+            starting: fixed(1.0),
+            most: fixed(1.0),
+            rate: fixed(0.0),
+            lifespan: fixed(10.0),
+            acceleration: ParticleProperty::fixed_vector([0.0; 3]).unwrap(),
+            speed: fixed(0.0),
+            rotation: fixed(0.0),
+            rotation_rate: fixed(0.0),
+            size: fixed(1.0),
+            scale: fixed(1.0),
+            tint: fixed(1.0),
+            alpha: fixed(1.0),
+            black_point: fixed(0.0),
+            physics: None,
+            flock: None,
+            wind: None,
+            collider: None,
+            one_at_a_time: false,
+            persistent: false,
+            bunched: true,
+            rotation_given: false,
+            volume_random: false,
+            axis_scale: [1.0; 3],
+            turbulence: None,
+            global_force: None,
+            update_terms: None,
+            bounding_radius: 1.0,
+        };
+        let mut system = ParticleSystem::for_test(0, "", vec![Arc::new(emitter)]).with_lod(lod);
+        system.lod_scaling = LodScaling::ScaledDistance;
+        system.near_range = 1.0;
+        let look = Arc::get_mut(&mut system.look).unwrap();
+        look.corner = [-0.5, -0.5, 1.0, 1.0];
+        look.frames.push([0.0, 0.0, 1.0, 1.0]);
+        system
+    }
+
+    fn burst_view(distance: f32) -> View {
+        FlyingCamera { position: RealPoint3d { x: -distance, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: 1.0, speed: 1.0 }.view([640, 360])
+    }
+
+    #[test]
+    fn odst_triggered_particles_attach_outside_lod_and_draw_inside_it() {
+        use blam_sim::effects::particles::{ParticleThrottle, ParticleTrigger};
+
+        let mut parent = odst_burst(None);
+        parent.attached.push((ParticleTrigger::Birth, 1));
+        let mut child = odst_burst(Some([8.0, 15.0, 1.0, 1.0]));
+        child.child = true;
+        let mut set = ParticleSet::new("ODST birth effect".into(), vec![Arc::new(parent), Arc::new(child)], IDENTITY_TRANSFORM);
+        let inside = burst_view(10.0);
+        let outside = burst_view(6.0); // All six attachment probes are also six units out.
+        set.pre_roll(2.0, Some(inside.position), ParticleThrottle::NONE);
+        assert!(set.quads(&view_frame_of(&outside))[1].corners.is_empty());
+        assert!(!set.quads(&view_frame_of(&inside))[1].corners.is_empty(), "the birth trigger has a live child");
+
+        let mut scene = Scene::default();
+        let layer = EffectsLayer::attach(vec![set], &mut scene, &outside, None);
+        let part = layer.systems_of(0).iter().position(|&system| system == 1).expect("the child must get a draw part");
+        let instance = &scene.instances[layer.instances_of(0)[part] as usize];
+        let mesh = &scene.meshes[instance.mesh.0 as usize];
+        assert!(mesh.desc.parts[0].index_count >= 6);
+        let feed = &layer.feeds[0];
+        assert!(feed.corners(1, &outside).bytes.is_empty());
+        assert!(!feed.corners(1, &inside).bytes.is_empty(), "the attached part supplies corners on an in-band view");
+    }
+
+    #[test]
+    fn odst_first_particle_feed_draw_uses_the_pre_roll_throttle() {
+        use blam_sim::effects::particles::ParticleThrottle;
+
+        let make_set = || ParticleSet::new("ODST throttle control".into(), vec![Arc::new(odst_burst(Some([0.0, 15.0, 1.0, 1.0])))], IDENTITY_TRANSFORM);
+        let sim_eye = burst_view(10.0).position;
+        let draw = burst_view(5.0);
+        let throttle = ParticleThrottle::of(0.5, false);
+        let mut primed = make_set();
+        // The simulation distance doubles to 20, past LOD out. The draw
+        // distance doubles to 10, so submit itself does not hide anything.
+        primed.pre_roll(2.0, Some(sim_eye), throttle);
+
+        let mut late = make_set();
+        late.advance_to(2.0, sim_eye);
+        late.set_throttle(throttle);
+        let layer = EffectsLayer::attach(vec![primed, late], &mut Scene::default(), &draw, None);
+        for feed in &layer.feeds {
+            feed.advance_to(2.0, draw.position);
+        }
+        assert!(layer.feeds[0].corners(0, &draw).bytes.is_empty());
+        assert!(!layer.feeds[1].corners(0, &draw).bytes.is_empty(), "installing the throttle after pre-roll leaves the old particles");
     }
 
     struct Fixed;

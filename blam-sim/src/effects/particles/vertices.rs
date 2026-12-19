@@ -4,17 +4,15 @@ use crate::effects::particles::emitter::Emitter;
 use crate::effects::particles::look::{Billboard, ParticleLighting, ravi};
 use crate::effects::particles::property::ParticleState;
 use crate::effects::particles::shader::{ParticleCorner, ParticleDraw, frame_variant, particle_exposure};
-use crate::effects::particles::sim::{FieldWorld, RunTerms, RunningEmitter, emitter_frame, resting_state};
+use crate::effects::particles::sim::{DrawCull, FieldWorld, RunTerms, RunningEmitter, emitter_frame, resting_state, resting_state_with_lod, unscaled_location_lod};
 use crate::effects::particles::system::ParticleSystem;
 use crate::effects::particles::{
     FunctionValues, ViewFrame, clamped_unit, cross, dot, minus, probe_of_lighting,
 };
 
 impl ParticleSystem {
-    /// What every emitter of a location at `origin` shares this frame, with
-    /// the eye at `eye`: only the system seeds are each running emitter's.
-    /// `run` is a child run's own effect A and lifetime, which the update
-    /// reads too: the same [`resting_state`] the update steps by.
+    /// A location's properties sampled directly from the view, without a
+    /// running field or a throttle.
     pub fn location_state(
         &self,
         (origin, run): ([f32; 3], Option<RunTerms>),
@@ -191,14 +189,27 @@ fn sprite_uv(frame: [f32; 4], uv: [f32; 2], scroll: [f32; 2], scale: f32) -> [f3
 }
 
 impl ParticleSystem {
-    /// A location's quads, at the end of `vertices`.
+    /// An isolated location's quads using an unthrottled view. A running
+    /// field uses `ParticleField::vertices` to supply its own LOD.
     /// `draw.bones` is not read: `(origin, axes)` already stands posed.
     pub fn vertices_at(
         &self,
         running: &[RunningEmitter],
         (origin, axes, run): ([f32; 3], [[f32; 3]; 3], Option<RunTerms>),
         (draw, world): (ParticleDraw<'_>, FieldWorld),
-        cull: crate::effects::particles::sim::DrawCull<'_>,
+        cull: DrawCull<'_>,
+        vertices: &mut Vec<ParticleCorner>,
+    ) {
+        let lod = unscaled_location_lod(self, origin, draw.view.eye);
+        self.vertices_at_with_lod(running, (origin, axes, run), (draw, world), (cull, lod), vertices);
+    }
+
+    pub(super) fn vertices_at_with_lod(
+        &self,
+        running: &[RunningEmitter],
+        (origin, axes, run): ([f32; 3], [[f32; 3]; 3], Option<RunTerms>),
+        (draw, world): (ParticleDraw<'_>, FieldWorld),
+        (cull, lod): (DrawCull<'_>, f32),
         vertices: &mut Vec<ParticleCorner>,
     ) {
         let ParticleDraw {
@@ -235,7 +246,7 @@ impl ParticleSystem {
         } else {
             look.billboard
         };
-        let location = system.location_state((origin, run), values, view.eye, time, onset);
+        let location = resting_state_with_lod(system, values, run, lod, time, time - onset);
         for (emitter, running) in system.emitters.iter().zip(running) {
             let (base, offset, turned) = system.emitter_space(emitter, running, (origin, axes), location);
             let at = if system.world { emitter_frame(emitter, origin, axes, &base).0 } else { offset };
