@@ -19,6 +19,7 @@ use blam_shade::interface::{TextureKind, UniformBlock, ValueType};
 use blam_sim::bitmaps::bitmap_images::{Gen3Bitmap, Image, ImageTexels};
 use blam_sim::interface::chud::chud_globals_definitions::{Curvature, Sphere};
 use blam_sim::interface::chud::chud_layout::{curvature_basis, safe_area};
+use blam_tags::math::{RealPoint2d, RealVector2d, RealVector3d};
 use blam_tags::render_method::AlphaBlendMode;
 
 use super::chud_draw::{Blend, HudQuad, HudScene, Look, quad_mesh};
@@ -479,8 +480,11 @@ impl HudRenderer {
     ) {
         let whole = call.whole;
         let scene = call.scene;
-        let screen = [whole[2], whole[3]];
-        let [area_left, area_top, area_width, area_height] = safe_area(screen, &scene.curvature);
+        let screen = RealVector2d { i: whole[2], j: whole[3] };
+        let area = safe_area(screen, &scene.curvature);
+        let (area_width, area_height) = (area.x1 - area.x0, area.y1 - area.y0);
+        let virtual_size = scene.curvature.virtual_size;
+        let screen_size = [screen.i, screen.j, virtual_size.i, virtual_size.j];
         let bent = curvature_basis(&scene.curvature.points);
         let flat = curvature_basis(&Curvature::flat().points);
         // Halo 3's shaders bend by its sphere; flat, by one narrow enough that
@@ -489,16 +493,17 @@ impl HudRenderer {
         // product about their cross product, and corners a thousandth of a
         // radian apart left both to rounding, turning sprites askew.
         let sphere = scene.curvature.sphere;
-        let flat_sphere = Sphere::of(FLAT_SPHERE_FOV, 1.0, 0.0, [1.0, 1.0]);
+        let flat_sphere = Sphere::of(FLAT_SPHERE_FOV, 1.0, 0.0, RealVector2d::ONE);
         let clip = clip_fit(whole, viewport);
         let Ok(bitmaps) = BITMAPS_PASS.as_ref() else {
             return;
         };
         for quad in &scene.quads {
-            let mesh = quad_mesh(&quad.transform, scene.curvature.virtual_size, quad.flat, quad.extend);
+            let mesh = quad_mesh(&quad.transform, virtual_size, quad.flat, quad.extend);
             if mesh.is_empty() {
                 continue;
             }
+            let [transform1, transform2] = quad.transform.rows().map(|[across, down, at]| [across, down, 0.0, at]);
             let (key, source) = match (scene.look, &quad.shader) {
                 (Look::Game, Some((file, pass))) => (file.as_str(), pass),
                 // Bitmaps, or Halo 2's widgets with no shader read.
@@ -525,8 +530,8 @@ impl HudRenderer {
                 uniforms.resize(at + block.size as usize, 0);
                 let bytes = &mut uniforms[at..];
                 let mut set = |name: &str, value: [f32; 4]| write_member(bytes, block, name, value);
-                set("chud_screen_size", [screen[0], screen[1], scene.curvature.virtual_size[0], scene.curvature.virtual_size[1]]);
-                set("chud_screen_scale_and_offset", [area_left, area_width * 0.5, area_top, area_height * 0.5]);
+                set("chud_screen_size", screen_size);
+                set("chud_screen_scale_and_offset", [area.x0, area_width * 0.5, area.y0, area_height * 0.5]);
                 set("chud_screenshot_info", [1.0, 1.0, 0.0, 0.0]);
                 let basis = if quad.flat { &flat } else { &bent };
                 for (name, pair) in [("chud_basis_01", 0), ("chud_basis_23", 2), ("chud_basis_45", 4), ("chud_basis_67", 6)] {
@@ -540,16 +545,15 @@ impl HudRenderer {
                     // so their top corners are given the bottom ones.
                     let [top_left, top_right, bottom_right, bottom_left] = sphere.basis;
                     let turned_over = [bottom_left, bottom_right, top_right, top_left];
-                    for (name, [x, y, z]) in ["chud_basis_0", "chud_basis_1", "chud_basis_2", "chud_basis_3"].iter().zip(turned_over) {
-                        set(name, [x, y, z, 0.0]);
+                    for (name, RealVector3d { i, j, k }) in ["chud_basis_0", "chud_basis_1", "chud_basis_2", "chud_basis_3"].iter().zip(turned_over) {
+                        set(name, [i, j, k, 0.0]);
                     }
                     set("chud_project_scale_and_offset", sphere.project);
                 }
                 set("chud_widget_offset", [0.0; 4]);
                 set("chud_widget_mirror", [1.0; 4]);
-                let transform = quad.transform;
-                set("chud_widget_transform1", [transform.x[0], transform.x[1], 0.0, transform.x[2]]);
-                set("chud_widget_transform2", [transform.y[0], transform.y[1], 0.0, transform.y[2]]);
+                set("chud_widget_transform1", transform1);
+                set("chud_widget_transform2", transform2);
                 set("chud_widget_transform3", [0.0, 0.0, 1.0, 0.0]);
                 set("chud_texture_transform", quad.image.as_ref().map_or([1.0, 1.0, 0.0, 0.0], |image| image.uv));
                 for (name, color) in COLOR_OUTPUTS.into_iter().zip(quad.colors) {
@@ -573,13 +577,12 @@ impl HudRenderer {
             let at = align(uniforms, alignment);
             offsets.push(at as u32);
             let basis = if quad.flat { &flat } else { &bent };
-            let transform = quad.transform;
             let hud = HudVertex {
                 clip,
-                screen_size: [screen[0], screen[1], scene.curvature.virtual_size[0], scene.curvature.virtual_size[1]],
-                scale_and_offset: [area_left, area_width * 0.5, area_top, area_height * 0.5],
-                transform1: [transform.x[0], transform.x[1], 0.0, transform.x[2]],
-                transform2: [transform.y[0], transform.y[1], 0.0, transform.y[2]],
+                screen_size,
+                scale_and_offset: [area.x0, area_width * 0.5, area.y0, area_height * 0.5],
+                transform1,
+                transform2,
                 texture_transform: quad.image.as_ref().map_or([1.0, 1.0, 0.0, 0.0], |image| image.uv),
                 basis: [
                     [basis[0][0], basis[0][1], basis[1][0], basis[1][1]],
@@ -592,21 +595,20 @@ impl HudRenderer {
             uniforms.truncate(at);
             uniforms.extend(hud.bytes());
             let first = (vertices.len() / VERTEX_FLOATS) as u32;
-            let held = |&[u, v]: &[f32; 2]| [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)];
+            let held = |point: &RealPoint2d| [point.x.clamp(0.0, 1.0), point.y.clamp(0.0, 1.0)];
             if source.placed {
                 let [scale_x, scale_y, left, top] = hud.texture_transform;
-                let [virtual_width, virtual_height] = scene.curvature.virtual_size;
                 vertices.extend(mesh.iter().flat_map(|point| {
-                    let [x, y] = transform.apply(*point);
-                    let x = (area_left + area_width * x / virtual_width) / screen[0];
-                    let y = (area_top + area_height * y / virtual_height) / screen[1];
+                    let at = quad.transform.apply(*point);
+                    let x = (area.x0 + area_width * at.x / virtual_size.i) / screen.i;
+                    let y = (area.y0 + area_height * at.y / virtual_size.j) / screen.j;
                     let [u, v] = held(point);
                     [2.0 * x - 1.0, 1.0 - 2.0 * y, 0.0, 1.0, u * scale_x + left, v * scale_y + top, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
                 }));
             } else {
                 vertices.extend(mesh.iter().flat_map(|point| {
                     let [u, v] = held(point);
-                    [point[0], point[1], 0.0, 1.0, u, v, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+                    [point.x, point.y, 0.0, 1.0, u, v, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
                 }));
             }
             let last = (vertices.len() / VERTEX_FLOATS) as u32;

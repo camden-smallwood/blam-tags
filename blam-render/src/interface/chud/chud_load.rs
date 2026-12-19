@@ -83,8 +83,8 @@ impl HudArt {
                             image.reach = image.size;
                         }
                         if halo2 && mode.is_split() {
-                            image.size = image.size.map(|side| side * SPLIT_ART);
-                            image.reach = image.reach.map(|side| side * SPLIT_ART);
+                            image.size = image.size * SPLIT_ART;
+                            image.reach = image.reach * SPLIT_ART;
                         }
                         image
                     };

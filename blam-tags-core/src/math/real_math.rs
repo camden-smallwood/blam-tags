@@ -2,7 +2,7 @@
 //! the operators and methods of the `Real*` types, and the same maths on
 //! plain `[f32; 3]` arrays for callers that hold them.
 
-use std::ops::{Add, Mul, Neg, Sub};
+use std::ops::{Add, AddAssign, Index, IndexMut, Mul, Neg, Sub};
 
 use super::matrix_math::{max_axis_scale, transform_point};
 use super::{RealPlane3d, RealPoint2d, RealPoint3d, RealQuaternion, RealVector2d, RealVector3d};
@@ -14,6 +14,9 @@ use super::{RealPlane3d, RealPoint2d, RealPoint3d, RealQuaternion, RealVector2d,
 impl RealVector2d {
     /// Zero vector — `(0, 0)`.
     pub const ZERO: Self = Self { i: 0.0, j: 0.0 };
+
+    /// One on both axes: a scale that changes nothing.
+    pub const ONE: Self = Self { i: 1.0, j: 1.0 };
 
     /// Dot product.
     pub fn dot(self, other: Self) -> f32 {
@@ -56,6 +59,45 @@ impl Neg for RealVector2d {
     type Output = Self;
     fn neg(self) -> Self { Self { i: -self.i, j: -self.j } }
 }
+
+impl AddAssign for RealVector2d {
+    fn add_assign(&mut self, rhs: Self) { *self = *self + rhs; }
+}
+
+/// `RealVector2d` and `RealPoint2d` by axis (`real_vector2d::n`), and from
+/// their two parts.
+macro_rules! by_axis {
+    ($type:ident, $first:ident, $second:ident) => {
+        impl $type {
+            /// Each part as `part` gives it for its axis, 0 then 1.
+            pub fn from_fn(part: impl FnMut(usize) -> f32) -> Self { Self::from(std::array::from_fn(part)) }
+        }
+        impl From<[f32; 2]> for $type {
+            fn from([$first, $second]: [f32; 2]) -> Self { Self { $first, $second } }
+        }
+        impl Index<usize> for $type {
+            type Output = f32;
+            fn index(&self, axis: usize) -> &f32 {
+                match axis {
+                    0 => &self.$first,
+                    1 => &self.$second,
+                    _ => panic!("axis {axis} of a 2D type"),
+                }
+            }
+        }
+        impl IndexMut<usize> for $type {
+            fn index_mut(&mut self, axis: usize) -> &mut f32 {
+                match axis {
+                    0 => &mut self.$first,
+                    1 => &mut self.$second,
+                    _ => panic!("axis {axis} of a 2D type"),
+                }
+            }
+        }
+    };
+}
+by_axis!(RealVector2d, i, j);
+by_axis!(RealPoint2d, x, y);
 
 impl RealVector3d {
     /// Zero vector — `(0, 0, 0)`.

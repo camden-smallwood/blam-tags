@@ -2,10 +2,11 @@
 //! kit not set up skipped.
 
 use blam_tags::game::GameId;
+use blam_tags::math::{RealPoint2d, RealVector2d};
 
 use super::chud_definitions::{HudDefinition, ScreenMode, TextFormat, WidgetKind, read_hud_definition};
 use super::chud_globals_definitions::read_hud_globals;
-use super::chud_layout::{Motion, Pose, Values, anchor_point, boot_length, default_states, lay_out, placement_for, scale_of};
+use super::chud_layout::{Extent, Motion, Pose, Values, anchor_point, boot_length, default_states, lay_out, placement_for, scale_of};
 use super::chud_sources::{grenade_names, object_huds};
 use super::chud_text::HudText;
 use super::hud_interfaces_halo1::{CeLook, ce_hud_globals, load_ce_hud};
@@ -15,6 +16,11 @@ use crate::tag_files::test_kits::{kit_loader, kit_root, kit_source, tags_under};
 
 /// Settled: booted, with no animation playing.
 const STILL: Motion = Motion { animate: false, boot: None, clock: f32::INFINITY };
+
+/// A whole bitmap `side` units on each side.
+fn square(side: f32) -> Extent {
+    Extent { size: RealVector2d::ONE * side, reach: RealVector2d::ONE * side }
+}
 
 /// The kit's folder, which holds its fonts: its `tags` folder's parent.
 fn kit_folder(source: &blam_tags::tag_file_backends::TagSource) -> Option<&std::path::Path> {
@@ -40,7 +46,7 @@ fn the_assault_rifle_hud_reads_and_lays_out() {
     assert_eq!(globals.shader_files.len(), 21, "{:?}", globals.shader_files);
     assert_eq!(globals.shader_files[2].as_deref(), Some("chud_meter"));
     let curvature = globals.curvature(ScreenMode::FullscreenWide);
-    assert_eq!(curvature.virtual_size, [1280.0, 720.0]);
+    assert_eq!(curvature.virtual_size.to_array(), [1280.0, 720.0]);
     // Templates fill in placements the widgets leave to them.
     let placed = hud
         .collections
@@ -49,7 +55,7 @@ fn the_assault_rifle_hud_reads_and_lays_out() {
         .filter(|widget| !widget.base.placements.is_empty())
         .count();
     assert!(placed > 0);
-    let quads = lay_out(&hud, ScreenMode::FullscreenWide, &curvature, &default_states(), &Values::default(), STILL, &|_, _| Some(([32.0, 32.0], [32.0, 32.0])));
+    let quads = lay_out(&hud, ScreenMode::FullscreenWide, &curvature, &default_states(), &Values::default(), STILL, &|_, _| Some(square(32.0)));
     // The crosshair's five and the ammo area's three, the rest waiting on
     // ammo, a backpack or a zoom.
     assert_eq!(quads.len(), 11);
@@ -68,7 +74,7 @@ fn the_assault_rifle_hud_reads_and_lays_out() {
     let format = TextFormat::default();
     assert_eq!(text.string("assault_rifle", format, 0.0), "\u{e112}");
     let icon = text.image(6, "\u{e112}").expect("the rifle's icon draws");
-    assert_eq!(icon.size, [135.0, 44.0]);
+    assert_eq!(icon.size.to_array(), [135.0, 44.0]);
     assert!(text.image(8, "600").is_some_and(|number| number.size[1] > 20.0));
     assert!(hud.conditions().iter().any(|name| name == "weapon is backpacked"));
 }
@@ -143,13 +149,13 @@ fn the_boot_up_plays_then_rests_hidden() {
     let curvature = read_hud_globals(&loader, 0).curvature(ScreenMode::FullscreenWide);
     assert!(boot_length(&hud) > 1000.0);
     let boot_alpha = |motion: Motion| {
-        lay_out(&hud, ScreenMode::FullscreenWide, &curvature, &default_states(), &Values::default(), motion, &|_, _| Some(([32.0, 32.0], [32.0, 32.0])))
+        lay_out(&hud, ScreenMode::FullscreenWide, &curvature, &default_states(), &Values::default(), motion, &|_, _| Some(square(32.0)))
             .into_iter()
             .filter(|quad| hud.collections[quad.collection].base.name == "boot_sequence")
             // Slid off the screen counts as hidden: the wipes end 400
             // pixels away.
             .filter(|quad| {
-                let [x, y] = quad.transform.apply([0.5, 0.5]);
+                let RealPoint2d { x, y } = quad.transform.apply(RealPoint2d { x: 0.5, y: 0.5 });
                 (0.0..=1280.0).contains(&x) && (0.0..=720.0).contains(&y)
             })
             .map(|quad| quad.alpha)
@@ -176,7 +182,7 @@ fn halo_3s_spartan_hud_reads_and_lays_out() {
     let placement = &tracker.base.placements[0];
     assert_eq!(placement.anchor, "bottom left");
     // Offsets count down the screen, as Reach's do.
-    assert_eq!(placement.offset, [5.0, 3.0]);
+    assert_eq!(placement.offset.to_array(), [5.0, 3.0]);
     // The shield meter waits on its shield, among other states.
     let shield = hud.collections.iter().find(|collection| collection.base.name == "shield_meter").unwrap();
     assert!(shield.base.states.active.iter().flatten().any(|condition| condition.name == "shield available"));
@@ -184,11 +190,11 @@ fn halo_3s_spartan_hud_reads_and_lays_out() {
     let curvature = globals.curvature(ScreenMode::FullscreenWide);
     let sphere = curvature.sphere.unwrap();
     for (corner, expected) in [([0.0, 0.0], [-1.0, -1.0]), ([1.0, 1.0], [1.0, 1.0])] {
-        let bent = sphere.bend(corner);
+        let bent = sphere.bend(RealPoint2d::from(corner));
         assert!((bent[0] - expected[0]).abs() < 1e-3 && (bent[1] - expected[1]).abs() < 1e-3, "{bent:?}");
     }
     assert!(curvature.grenade_spacing > 0.0);
-    let quads = lay_out(&hud, ScreenMode::FullscreenWide, &curvature, &default_states(), &Values::default(), STILL, &|_, _| Some(([32.0, 32.0], [32.0, 32.0])));
+    let quads = lay_out(&hud, ScreenMode::FullscreenWide, &curvature, &default_states(), &Values::default(), STILL, &|_, _| Some(square(32.0)));
     assert!(quads.len() > 5, "{}", quads.len());
 }
 
@@ -212,7 +218,7 @@ fn halo_2s_master_chief_hud_reads_and_lays_out() {
     };
     let shield = widget("shield_meter");
     assert_eq!(shield.base.placements[0].anchor, "motion sensor");
-    assert_eq!(shield.base.placements[0].offset, [-1.0, -192.0]);
+    assert_eq!(shield.base.placements[0].offset.to_array(), [-1.0, -192.0]);
     assert!(shield.base.states.active.iter().flatten().any(|state| state.name == "shield enabled"));
     assert!(shield.base.states.hidden.iter().flatten().any(|state| state.name == "binoculars enabled"));
     assert!(shield.base.h2_shader.is_some());
@@ -222,7 +228,7 @@ fn halo_2s_master_chief_hud_reads_and_lays_out() {
     let globals = h2_hud_globals();
     let curvature = globals.curvature(ScreenMode::FullscreenWide);
     assert_eq!(curvature.virtual_size[1], 960.0);
-    assert_eq!(anchor_point("health and shield", &curvature), [curvature.virtual_size[0] - 48.0, 48.0]);
+    assert_eq!(anchor_point("health and shield", &curvature).to_array(), [curvature.virtual_size.i - 48.0, 48.0]);
     let laid_out = lay_out(
         &hud,
         ScreenMode::FullscreenWide,
@@ -230,7 +236,7 @@ fn halo_2s_master_chief_hud_reads_and_lays_out() {
         &default_states(),
         &Values::default(),
         STILL,
-        &|_, _| Some(([10.0, 10.0], [10.0, 10.0])),
+        &|_, _| Some(square(10.0)),
     );
     assert!(laid_out.len() >= 4, "{} widgets drawn", laid_out.len());
 }
@@ -258,13 +264,13 @@ fn halo_ces_unit_and_weapon_huds_read_their_elements() {
         .expect("a shield meter");
     // Anchored top right, 14 in from the right edge.
     let placement = &shield.base.placements[0];
-    assert_eq!((placement.anchor.as_str(), placement.offset, placement.origin), ("top right", [-14.0, 0.0], [1.0, -1.0]));
+    assert_eq!((placement.anchor.as_str(), placement.offset.to_array(), placement.origin.to_array()), ("top right", [-14.0, 0.0], [1.0, -1.0]));
     assert!(matches!(&shield.base.ce, Some(CeLook::Meter { input, .. }) if input == "unit shield"));
     // The motion sensor sits at the bottom left.
     let sensor = unit.collections.iter().find(|collection| collection.base.name == "motion sensor").expect("a motion sensor");
     assert!(sensor.widgets.iter().all(|widget| widget.base.placements[0].anchor == "bottom left"));
     // Its offset of 20 counts down the screen, as every CE offset does.
-    assert_eq!(sensor.widgets[0].base.placements[0].offset, [20.0, 20.0]);
+    assert_eq!(sensor.widgets[0].base.placements[0].offset.to_array(), [20.0, 20.0]);
     // The assault rifle's HUD and its child's: statics, overlays and its
     // aiming crosshair at the centre.
     let weapon = load_ce_hud(&loader, r"weapons\assault rifle\assault rifle", ScreenMode::FullscreenWide).expect("the rifle's HUD");
@@ -278,7 +284,7 @@ fn halo_ces_unit_and_weapon_huds_read_their_elements() {
         .iter()
         .flat_map(|collection| &collection.widgets)
         .filter_map(|widget| match &widget.kind {
-            WidgetKind::Text { input, format, .. } => Some((input.as_str(), format.digits, widget.base.placements[0].offset)),
+            WidgetKind::Text { input, format, .. } => Some((input.as_str(), format.digits, widget.base.placements[0].offset.to_array())),
             WidgetKind::Bitmap { .. } => None,
         })
         .collect();
@@ -298,7 +304,7 @@ fn halo_ces_unit_and_weapon_huds_read_their_elements() {
         .iter()
         .flat_map(|collection| &collection.widgets)
         .filter(|widget| matches!(widget.kind, WidgetKind::Text { .. }))
-        .map(|widget| widget.base.placements[0].offset)
+        .map(|widget| widget.base.placements[0].offset.to_array())
         .collect();
     assert!(!offsets.is_empty() && offsets != [[34.0, 6.0]], "{offsets:?}");
 }
@@ -330,7 +336,7 @@ fn halo_2s_split_screens_have_sprites_and_text_of_their_own() {
                 WidgetKind::Bitmap { bitmap, sequence, .. } => sprite = bitmap.as_ref().map(|_| *sequence),
                 WidgetKind::Text { font, .. } => {
                     let placement = placement_for(&widget.base.placements, mode).unwrap();
-                    text = Some((*font, scale_of(placement)));
+                    text = Some((*font, scale_of(placement).to_array()));
                 }
             }
         }
@@ -345,9 +351,9 @@ fn halo_2s_split_screens_have_sprites_and_text_of_their_own() {
     let full = globals.curvature(ScreenMode::FullscreenWide);
     let half = globals.curvature(ScreenMode::Halfscreen);
     let quarter = globals.curvature(ScreenMode::QuarterscreenWide);
-    assert_eq!((full.virtual_size, full.anchor_inset), ([1707.0, 960.0], [48.0, 48.0]));
-    assert_eq!((half.virtual_size, half.anchor_inset), ([853.0, 240.0], [24.0, 24.0]));
-    assert_eq!((quarter.virtual_size, quarter.anchor_inset), ([427.0, 240.0], [24.0, 24.0]));
+    assert_eq!((full.virtual_size.to_array(), full.anchor_inset.to_array()), ([1707.0, 960.0], [48.0, 48.0]));
+    assert_eq!((half.virtual_size.to_array(), half.anchor_inset.to_array()), ([853.0, 240.0], [24.0, 24.0]));
+    assert_eq!((quarter.virtual_size.to_array(), quarter.anchor_inset.to_array()), ([427.0, 240.0], [24.0, 24.0]));
 }
 
 /// With `BLAM_TEST_H2EK`: Halo 2's widget effects scale, turn and move a
@@ -412,14 +418,14 @@ fn halo_2_and_ce_widgets_name_the_fields_a_move_writes() {
         // anchor offset counts inward from the right edge.
         let shield = find(&unit, "shield meter");
         let placement = &shield.base.placements[0];
-        assert_eq!(placement.write.as_deref().unwrap().stored(placement.offset), [14.0, 0.0]);
+        assert_eq!(placement.write.as_deref().unwrap().stored(placement.offset).to_array(), [14.0, 0.0]);
         assert!(shield.base.fields_at.as_deref().is_some_and(|at| at.steps.is_empty() && at.run.is_some()));
         // The rifle's ammo count is its child HUD's, a digit cell left of
         // its anchor offset of 58.
         let weapon = load_ce_hud(&loader, r"weapons\assault rifle\assault rifle", ScreenMode::FullscreenWide).unwrap();
         let count = find(&weapon, "number 0");
         let placement = &count.base.placements[0];
-        assert_eq!(placement.write.as_deref().unwrap().stored(placement.offset), [58.0, 6.0]);
+        assert_eq!(placement.write.as_deref().unwrap().stored(placement.offset).to_array(), [58.0, 6.0]);
         let at = count.base.fields_at.as_deref().unwrap();
         assert_eq!((at.hud.as_deref(), at.steps.as_slice()), (Some(r"ui\hud\master rounds"), &[("number elements", 0)][..]));
     }

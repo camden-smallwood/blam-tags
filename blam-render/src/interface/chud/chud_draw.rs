@@ -8,10 +8,12 @@ use blam_sim::interface::chud::chud_bitmaps::WidgetImage;
 use blam_sim::interface::chud::chud_definitions::{HudDefinition, Layer, Render, ScreenMode, Widget, WidgetKind};
 use blam_sim::interface::chud::chud_globals_definitions::{Curvature, HudGlobals};
 use blam_sim::interface::chud::chud_layout::{
-    Affine, ELITE, GameStates, Motion, Values, curvature_basis, is_count, lay_out, safe_area, still_moving,
+    Affine, ELITE, Extent, GameStates, Motion, Values, curvature_basis, is_count, lay_out, safe_area, still_moving,
 };
 use blam_sim::interface::chud::chud_text::HudText;
 use blam_sim::render::render_blend_dx9::Dx9Blend;
+use blam_tags::math::matrix_math::RealAffine2d;
+use blam_tags::math::{RealPoint2d, RealVector2d};
 use blam_tags::render_method::AlphaBlendMode;
 
 use super::chud_load::HudArt;
@@ -87,9 +89,9 @@ pub struct HudQuad {
     /// Where its sprite lands on the virtual screen.
     pub transform: Affine,
     /// Its origin on the virtual screen.
-    pub origin: [f32; 2],
+    pub origin: RealPoint2d,
     /// How far its origin reaches across its sprite: see `LaidOut::share`.
-    pub share: [f32; 2],
+    pub share: RealVector2d,
     /// Its animation's fade.
     pub alpha: f32,
     pub colors: [[f32; 4]; 6],
@@ -126,65 +128,68 @@ impl HudScene {
     /// Where a point of the virtual screen lands in a picture `screen`
     /// pixels wide and high, as the HUD's vertex shader puts it: through
     /// the curvature (unless `flat`) and onto the safe area.
-    pub fn project(&self, point: [f32; 2], screen: [f32; 2], flat: bool) -> [f32; 2] {
-        let [width, height] = self.curvature.virtual_size;
-        let (x, y) = (2.0 * point[0] / width - 1.0, 2.0 * point[1] / height - 1.0);
-        let bent = if flat { [x, y] } else { self.bend([x, y]) };
-        let [left, top, area_width, area_height] = safe_area(screen, &self.curvature);
-        [
-            left + area_width * 0.5 * (1.0 + bent[0]),
-            top + area_height * 0.5 * (1.0 + bent[1]),
-        ]
+    pub fn project(&self, point: RealPoint2d, screen: RealVector2d, flat: bool) -> RealPoint2d {
+        let size = self.curvature.virtual_size;
+        let across = RealPoint2d { x: 2.0 * point.x / size.i - 1.0, y: 2.0 * point.y / size.j - 1.0 };
+        let bent = if flat { across } else { self.bend(across) };
+        let area = safe_area(screen, &self.curvature);
+        RealPoint2d {
+            x: area.x0 + (area.x1 - area.x0) * 0.5 * (1.0 + bent.x),
+            y: area.y0 + (area.y1 - area.y0) * 0.5 * (1.0 + bent.y),
+        }
     }
 
     /// The point of the virtual screen that [`Self::project`] puts at
     /// `point` of the picture.
-    pub fn unproject(&self, point: [f32; 2], screen: [f32; 2], flat: bool) -> [f32; 2] {
-        let [left, top, area_width, area_height] = safe_area(screen, &self.curvature);
-        let bent = [
-            2.0 * (point[0] - left) / area_width.max(1e-3) - 1.0,
-            2.0 * (point[1] - top) / area_height.max(1e-3) - 1.0,
-        ];
-        let [x, y] = if flat { bent } else { self.unbend(bent) };
-        let [width, height] = self.curvature.virtual_size;
-        [(x + 1.0) * 0.5 * width, (y + 1.0) * 0.5 * height]
+    pub fn unproject(&self, point: RealPoint2d, screen: RealVector2d, flat: bool) -> RealPoint2d {
+        let area = safe_area(screen, &self.curvature);
+        let bent = RealPoint2d {
+            x: 2.0 * (point.x - area.x0) / (area.x1 - area.x0).max(1e-3) - 1.0,
+            y: 2.0 * (point.y - area.y0) / (area.y1 - area.y0).max(1e-3) - 1.0,
+        };
+        let across = if flat { bent } else { self.unbend(bent) };
+        let size = self.curvature.virtual_size;
+        RealPoint2d { x: (across.x + 1.0) * 0.5 * size.i, y: (across.y + 1.0) * 0.5 * size.j }
     }
 
     /// Where the curvature takes a point of the safe area, -1 to 1 from
     /// edge to edge.
-    pub fn bend(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+    pub fn bend(&self, RealPoint2d { x, y }: RealPoint2d) -> RealPoint2d {
         let basis = curvature_basis(&self.curvature.points);
         let monomials = [x * x * y * y, x * x * y, x * x, x * y * y, x * y, x, y * y, y, 1.0];
-        monomials.iter().zip(basis).fold([0.0, 0.0], |sum, (monomial, slot)| {
-            [sum[0] + monomial * slot[0], sum[1] + monomial * slot[1]]
-        })
+        monomials.iter().zip(basis).fold(RealPoint2d::ZERO, |sum, (monomial, slot)| sum + slot * *monomial)
     }
 
     /// The point the curvature takes to `target` (the inverse of
     /// [`Self::bend`]), found by Newton's method from `target` itself: a
     /// gentle curvature is near enough to flat that a few steps settle it.
-    pub fn unbend(&self, target: [f32; 2]) -> [f32; 2] {
-        const STEP: f32 = 1e-3;
-        let mut point = target;
-        for _ in 0..12 {
-            let at = self.bend(point);
-            let miss = [at[0] - target[0], at[1] - target[1]];
-            if miss[0].abs().max(miss[1].abs()) < 1e-5 {
-                break;
-            }
-            let along_x = self.bend([point[0] + STEP, point[1]]);
-            let along_y = self.bend([point[0], point[1] + STEP]);
-            let [a, c] = [(along_x[0] - at[0]) / STEP, (along_x[1] - at[1]) / STEP];
-            let [b, d] = [(along_y[0] - at[0]) / STEP, (along_y[1] - at[1]) / STEP];
-            let determinant = a * d - b * c;
-            if determinant.abs() < 1e-6 {
-                break;
-            }
-            point[0] -= (d * miss[0] - b * miss[1]) / determinant;
-            point[1] -= (a * miss[1] - c * miss[0]) / determinant;
-        }
-        point
+    pub fn unbend(&self, target: RealPoint2d) -> RealPoint2d {
+        point_taken_to(|point| self.bend(point), target, target, 1e-5).0
     }
+}
+
+/// The point `map` takes within `near` of `target` on each axis, found by
+/// Newton's method from `from`, and where it does take it: the nearest found
+/// where 12 steps, or a `map` gone flat, end short.
+pub fn point_taken_to(map: impl Fn(RealPoint2d) -> RealPoint2d, target: RealPoint2d, from: RealPoint2d, near: f32) -> (RealPoint2d, RealPoint2d) {
+    const STEP: f32 = 1e-3;
+    let mut point = from;
+    for _ in 0..12 {
+        let position = map(point);
+        let miss = target - position;
+        if miss.i.abs().max(miss.j.abs()) < near {
+            return (point, position);
+        }
+        // The map near `point`: what a step along each axis moves.
+        let slope = RealAffine2d {
+            across: (map(RealPoint2d { x: point.x + STEP, ..point }) - position) * (1.0 / STEP),
+            down: (map(RealPoint2d { y: point.y + STEP, ..point }) - position) * (1.0 / STEP),
+            position: RealPoint2d::ZERO,
+        };
+        let Some(step) = slope.invert(miss.as_point(), 1e-6) else { return (point, position) };
+        point = point + step.as_vector();
+    }
+    (point, map(point))
 }
 
 /// How far past the virtual screen's edges a sprite is still drawn, as a
@@ -205,34 +210,28 @@ const MESH_CELL: f32 = 24.0;
 /// corner, so four corners alone leave a sprite's edges straight; and a
 /// sprite reaching far past the screen (the boot-up's grid, 188 screens
 /// wide) would put its corners where the curvature's polynomial runs wild.
-pub fn quad_mesh(transform: &Affine, virtual_size: [f32; 2], flat: bool, extend: [[bool; 2]; 2]) -> Vec<[f32; 2]> {
-    let [width, height] = virtual_size;
-    let ([a, b, _], [c, d, _]) = (transform.x, transform.y);
-    let determinant = a * d - b * c;
+pub fn quad_mesh(transform: &Affine, virtual_size: RealVector2d, flat: bool, extend: [[bool; 2]; 2]) -> Vec<RealPoint2d> {
+    let RealVector2d { i: width, j: height } = virtual_size;
     // The part of the sprite over the screen and its margin, found by
     // taking the screen's corners back into the sprite.
-    let (mut low, mut high) = ([0.0_f32, 0.0], [1.0_f32, 1.0]);
-    if determinant.abs() > 1e-6 {
-        let [origin_x, origin_y] = transform.apply([0.0, 0.0]);
-        let local = |[x, y]: [f32; 2]| {
-            let (x, y) = (x - origin_x, y - origin_y);
-            [(d * x - b * y) / determinant, (a * y - c * x) / determinant]
-        };
-        let (margin_x, margin_y) = (width * MESH_MARGIN, height * MESH_MARGIN);
-        let corners = [
-            [-margin_x, -margin_y],
-            [width + margin_x, -margin_y],
-            [-margin_x, height + margin_y],
-            [width + margin_x, height + margin_y],
-        ]
-        .map(local);
+    let (mut low, mut high) = (RealPoint2d::ZERO, RealVector2d::ONE.as_point());
+    let (margin_x, margin_y) = (width * MESH_MARGIN, height * MESH_MARGIN);
+    let corners = [
+        [-margin_x, -margin_y],
+        [width + margin_x, -margin_y],
+        [-margin_x, height + margin_y],
+        [width + margin_x, height + margin_y],
+    ]
+    .map(|corner| transform.invert(corner.into(), 1e-6));
+    if let [Some(a), Some(b), Some(c), Some(d)] = corners {
         for axis in 0..2 {
-            let least = corners.iter().map(|corner| corner[axis]).fold(f32::INFINITY, f32::min);
-            let most = corners.iter().map(|corner| corner[axis]).fold(f32::NEG_INFINITY, f32::max);
+            let corners = [a, b, c, d].map(|corner| corner[axis]);
+            let least = corners.into_iter().fold(f32::INFINITY, f32::min);
+            let most = corners.into_iter().fold(f32::NEG_INFINITY, f32::max);
             low[axis] = if extend[axis][0] { least.min(0.0) } else { least.max(0.0) };
             high[axis] = if extend[axis][1] { most.max(1.0) } else { most.min(1.0) };
         }
-        if low[0] >= high[0] || low[1] >= high[1] {
+        if low.x >= high.x || low.y >= high.y {
             return Vec::new();
         }
     }
@@ -242,8 +241,7 @@ pub fn quad_mesh(transform: &Affine, virtual_size: [f32; 2], flat: bool, extend:
     // otherwise smear the sprite across a cell reaching past it), then in
     // cells short enough to bend with the curvature.
     let breaks = |axis: usize| {
-        let along = if axis == 0 { [a, c] } else { [b, d] };
-        let per_unit = along[0].hypot(along[1]);
+        let per_unit = if axis == 0 { transform.across } else { transform.down }.length();
         let mut edges = vec![low[axis]];
         edges.extend([0.0, 1.0].into_iter().filter(|&edge| edge > low[axis] && edge < high[axis]));
         edges.push(high[axis]);
@@ -260,7 +258,8 @@ pub fn quad_mesh(transform: &Affine, virtual_size: [f32; 2], flat: bool, extend:
     for rows in down.windows(2) {
         for columns in across.windows(2) {
             let corners =
-                [[columns[0], rows[0]], [columns[1], rows[0]], [columns[0], rows[1]], [columns[1], rows[1]]];
+                [[columns[0], rows[0]], [columns[1], rows[0]], [columns[0], rows[1]], [columns[1], rows[1]]]
+                    .map(RealPoint2d::from);
             triangles.extend([corners[0], corners[1], corners[2], corners[2], corners[1], corners[3]]);
         }
     }
@@ -446,17 +445,16 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
     // ODST lowers the whole middle of its screen in its curvature (its
     // centre point sits 0.17 down, the crosshair location), so its
     // crosshair is lowered already.
-    let lowered_by_curvature = curvature.points[4][1].abs() > 1e-3;
+    let lowered_by_curvature = curvature.points[4].y.abs() > 1e-3;
     if lowered_crosshair && !lowered_by_curvature {
         // Measured in game (Reach, 1280 by 720): a location of 0.17 lowers
         // the crosshair anchor 98 virtual pixels, 0.8 of the virtual height
         // per unit, before the bend and safe frame.
-        let height = curvature.virtual_size[1];
-        let [x, y] = globals.crosshair_location;
-        curvature.crosshair = [x * height * 0.8, y * height * 0.8];
+        let height = curvature.virtual_size.j;
+        curvature.crosshair = globals.crosshair_location * (height * 0.8);
     }
     let mut laid_out = lay_out(hud, mode, &curvature, states, values, motion, &|collection, widget| {
-        image_of(&(collection, widget)).map(|image| (image.size, image.reach))
+        image_of(&(collection, widget)).map(|image| Extent { size: image.size, reach: image.reach })
     });
     laid_out.retain(|quad| {
         !hidden.huds.contains(&hud.collections[quad.collection].layer) && !hidden.hides(quad.collection, quad.widget)
@@ -614,8 +612,12 @@ mod tests {
     /// part near the screen, and one wholly off it draws nothing.
     #[test]
     fn a_quad_meshes_the_part_near_the_screen() {
-        let size = [1280.0, 720.0];
-        let placed = |width: f32, height: f32, left: f32, top: f32| Affine { x: [width, 0.0, left], y: [0.0, height, top] };
+        let size = RealVector2d { i: 1280.0, j: 720.0 };
+        let placed = |width: f32, height: f32, left: f32, top: f32| Affine {
+            across: RealVector2d { i: width, j: 0.0 },
+            down: RealVector2d { i: 0.0, j: height },
+            position: RealPoint2d { x: left, y: top },
+        };
         let none = [[false; 2]; 2];
         assert_eq!(quad_mesh(&placed(48.0, 24.0, 100.0, 100.0), size, false, none).len(), 2 * 6);
         assert_eq!(quad_mesh(&placed(48.0, 24.0, 100.0, 100.0), size, true, none).len(), 6);
@@ -641,10 +643,10 @@ mod tests {
     fn unbend_undoes_the_curvature() {
         let mut points = Curvature::flat().points;
         // Reach's widescreen: the edge midpoints pulled in.
-        points[1] = [-0.98, 0.0];
-        points[3] = [0.0, -0.92];
-        points[5] = [0.0, 0.92];
-        points[7] = [0.98, 0.0];
+        points[1] = RealPoint2d { x: -0.98, y: 0.0 };
+        points[3] = RealPoint2d { x: 0.0, y: -0.92 };
+        points[5] = RealPoint2d { x: 0.0, y: 0.92 };
+        points[7] = RealPoint2d { x: 0.98, y: 0.0 };
         let scene = HudScene {
             quads: Vec::new(),
             curvature: Curvature { points, ..Curvature::flat() },
@@ -653,13 +655,13 @@ mod tests {
             moving: false,
             crisp_pixels: false,
         };
-        for target in [[0.0, -1.0], [0.5, 0.9], [-1.1, 1.08]] {
+        for target in [[0.0, -1.0], [0.5, 0.9], [-1.1, 1.08]].map(RealPoint2d::from) {
             let back = scene.bend(scene.unbend(target));
             assert!((back[0] - target[0]).abs() < 1e-4 && (back[1] - target[1]).abs() < 1e-4, "{target:?} {back:?}");
         }
         // The top edge's middle, bent in to -0.92, comes from past the
         // virtual screen's edge.
-        assert!(scene.unbend([0.0, -1.0])[1] < -1.0);
+        assert!(scene.unbend(RealPoint2d { x: 0.0, y: -1.0 }).y < -1.0);
     }
 
     #[test]
@@ -691,9 +693,10 @@ mod tests {
             moving: false,
             crisp_pixels: false,
         };
-        let [x, y] = scene.project([0.0, 0.0], [1000.0, 500.0], false);
+        let screen = RealVector2d { i: 1000.0, j: 500.0 };
+        let RealPoint2d { x, y } = scene.project(RealPoint2d::ZERO, screen, false);
         assert!((x - 50.0).abs() < 1e-3 && (y - 25.0).abs() < 1e-3, "{x} {y}");
-        let [x, y] = scene.project([1280.0, 720.0], [1000.0, 500.0], false);
+        let RealPoint2d { x, y } = scene.project(RealPoint2d { x: 1280.0, y: 720.0 }, screen, false);
         assert!((x - 950.0).abs() < 1e-3 && (y - 475.0).abs() < 1e-3, "{x} {y}");
     }
 }

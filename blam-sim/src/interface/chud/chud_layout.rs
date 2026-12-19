@@ -12,6 +12,8 @@ use super::chud_definitions::{
     Animation, Base, HudDefinition, Layer, Placement, ScreenMode, StateTree, Track, WidgetKind,
 };
 use super::chud_globals_definitions::Curvature;
+use blam_tags::math::matrix_math::RealAffine2d;
+use blam_tags::math::{RealPoint2d, RealRectangle2d, RealVector2d};
 
 /// The game states that hold, by `chud_state_enum` name.
 pub type GameStates = HashSet<String>;
@@ -159,14 +161,15 @@ pub fn placement_for(placements: &[Placement], mode: ScreenMode) -> Option<&Plac
 /// the curvature's sensor origin, and the crosshair at the centre or
 /// lowered (`Curvature::crosshair`); other anchors the game moves at run
 /// time (navpoints) sit at the centre, as Foundation shows them.
-pub fn anchor_point(anchor: &str, curvature: &Curvature) -> [f32; 2] {
-    let [width, height] = curvature.virtual_size;
+pub fn anchor_point(anchor: &str, curvature: &Curvature) -> RealPoint2d {
+    let RealVector2d { i: width, j: height } = curvature.virtual_size;
+    let share = |at: RealPoint2d| [width * at.x, height * at.y];
     // Halo 2's and CE's edge anchors sit in from the edges.
-    let [across, down] = curvature.anchor_inset;
+    let RealVector2d { i: across, j: down } = curvature.anchor_inset;
     let (left, top, right, bottom) = (across, down, width - across, height - down);
-    match anchor {
-        "motion sensor" => curvature.sensor_origin,
-        "crosshair" | "lock-on target" => [width * 0.5 + curvature.crosshair[0], height * 0.5 + curvature.crosshair[1]],
+    RealPoint2d::from(match anchor {
+        "motion sensor" => curvature.sensor_origin.to_array(),
+        "crosshair" | "lock-on target" => [width * 0.5 + curvature.crosshair.i, height * 0.5 + curvature.crosshair.j],
         "parent" => [0.0, 0.0],
         // Halo 2's: the weapon HUD's grenades at the top left, health and
         // shield (the weapon panel) at the top right.
@@ -183,7 +186,7 @@ pub fn anchor_point(anchor: &str, curvature: &Curvature) -> [f32; 2] {
         "gren. plasma" => [curvature.grenade_spacing, 0.0],
         "gren. brute" => [curvature.grenade_spacing * 2.0, 0.0],
         "gren. fire" => [curvature.grenade_spacing * 3.0, 0.0],
-        "d-damge" => anchor_point("crosshair", curvature),
+        "d-damge" => anchor_point("crosshair", curvature).to_array(),
         // The backpack weapon and equipment on the left, the globals'
         // `backpack_equipment v.offset` below the top (ODST's 560, low on
         // the screen; Halo 3's and Reach's 0); Reach's one grenade anchor
@@ -191,13 +194,13 @@ pub fn anchor_point(anchor: &str, curvature: &Curvature) -> [f32; 2] {
         "backpack weapon" | "equipment" => [left, top + curvature.spacing.map_or(0.0, |spacing| spacing.backpack)],
         "grenade" => [left, top],
         // ODST's center2 is its pda message's point; Halo 3's the centre.
-        "pda message" | "center2" if curvature.pda.is_some() => curvature.pda.map_or([0.0; 2], |[x, y]| [width * x, height * y]),
-        "state msg fireteam" => curvature.fireteam.map_or([width * 0.5, height * 0.5], |[x, y]| [width * x, height * y]),
+        "pda message" | "center2" if curvature.pda.is_some() => curvature.pda.map_or([0.0; 2], share),
+        "state msg fireteam" => curvature.fireteam.map_or([width * 0.5, height * 0.5], share),
         _ => match gen3_anchor_share(anchor, curvature) {
-            Some([x, y]) => [width * x, height * y],
+            Some(at) => share(at),
             None => [width * 0.5, height * 0.5],
         },
-    }
+    })
 }
 
 /// Where Halo 3's, ODST's and Reach's message, territory, scoreboard and
@@ -210,8 +213,8 @@ pub fn anchor_point(anchor: &str, curvature: &Curvature) -> [f32; 2] {
 /// metagame anchors hang from the bottom-right corner, the metagame
 /// players running down past it, except ODST's metagame (Firefight's
 /// score), which hangs from the top-right corner.
-fn gen3_anchor_share(anchor: &str, curvature: &Curvature) -> Option<[f32; 2]> {
-    let height = curvature.virtual_size[1];
+fn gen3_anchor_share(anchor: &str, curvature: &Curvature) -> Option<RealPoint2d> {
+    let height = curvature.virtual_size.j;
     let odst = curvature.pda.is_some();
     // The globals' spacings (Halo 3's, ODST's, Reach's), else Halo 3's.
     let (scoreboard, [bar, player]) = curvature.spacing.map_or((26.0, [35.0, 26.0]), |spacing| (spacing.scoreboard, spacing.metagame));
@@ -219,7 +222,7 @@ fn gen3_anchor_share(anchor: &str, curvature: &Curvature) -> Option<[f32; 2]> {
     let across = curvature.message_across.unwrap_or(0.0);
     // So many virtual pixels below the bottom-right corner (above, if negative).
     let corner = |below: f32| [1.0, 1.0 + below / height];
-    Some(match anchor {
+    Some(RealPoint2d::from(match anchor {
         // Reach's (the game with fireteams) at the top left.
         "top center savedfilm" if curvature.fireteam.is_some() => [0.0, 0.0],
         "top center savedfilm" => [0.5, 0.06],
@@ -245,20 +248,19 @@ fn gen3_anchor_share(anchor: &str, curvature: &Curvature) -> Option<[f32; 2]> {
         "metagame p3" => corner(player * 2.0),
         "metagame p4" => corner(player * 3.0),
         _ => return None,
-    })
+    }))
 }
 
 /// The point a widget group hangs its widgets from in `mode`, when it has
 /// a placement of its own: its anchor moved by its offset (on the tilted
 /// 3D motion sensor, squashed as its widgets are).
-pub fn group_point(collection: &super::chud_definitions::Collection, mode: ScreenMode, curvature: &Curvature) -> Option<[f32; 2]> {
+pub fn group_point(collection: &super::chud_definitions::Collection, mode: ScreenMode, curvature: &Curvature) -> Option<RealPoint2d> {
     let placement = placement_for(&collection.base.placements, mode)?;
-    let [x, y] = anchor_point(&placement.anchor, curvature);
-    let (x, mut y) = (x + placement.offset[0], y + placement.offset[1]);
+    let mut point = anchor_point(&placement.anchor, curvature) + placement.offset;
     if let Some([origin, squash]) = tilt_of(&placement.anchor, curvature) {
-        y = origin + (y - origin) * squash;
+        point.y = origin + (point.y - origin) * squash;
     }
-    Some([x, y])
+    Some(point)
 }
 
 /// The tilt an anchor lays its widgets on, as the height it squashes
@@ -267,81 +269,36 @@ pub fn group_point(collection: &super::chud_definitions::Collection, mode: Scree
 /// largest; measured in Tag Test, no globals field).
 pub fn tilt_of(anchor: &str, curvature: &Curvature) -> Option<[f32; 2]> {
     match anchor {
-        "motion sensor" => Some([curvature.sensor_origin[1], curvature.sensor_squash]),
-        "d-damge" if curvature.pda.is_some() => Some([anchor_point("crosshair", curvature)[1], 0.5]),
+        "motion sensor" => Some([curvature.sensor_origin.y, curvature.sensor_squash]),
+        "d-damge" if curvature.pda.is_some() => Some([anchor_point("crosshair", curvature).y, 0.5]),
         _ => None,
     }
 }
 
-pub fn scale_of(placement: &Placement) -> [f32; 2] {
-    placement.scale.map(|axis| if axis == 0.0 { 1.0 } else { axis })
+pub fn scale_of(placement: &Placement) -> RealVector2d {
+    RealVector2d::from_fn(|axis| if placement.scale[axis] == 0.0 { 1.0 } else { placement.scale[axis] })
 }
 
 /// Where a widget's sprite lands on the virtual screen: its point (u, v),
-/// 0 to 1 across the sprite from its top-left, goes to
-/// `(x·(u, v, 1), y·(u, v, 1))`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Affine {
-    pub x: [f32; 3],
-    pub y: [f32; 3],
-}
+/// 0 to 1 across the sprite from its top-left.
+pub type Affine = RealAffine2d;
 
-impl Affine {
-    /// Turned over in place across (`flip[0]`) and down: the sprite's point
-    /// (u, v) drawn where (1 - u, v) was.
-    pub fn flipped(mut self, flip: [bool; 2]) -> Self {
-        for (axis, flipped) in flip.into_iter().enumerate() {
-            if flipped {
-                self.x[2] += self.x[axis];
-                self.x[axis] = -self.x[axis];
-                self.y[2] += self.y[axis];
-                self.y[axis] = -self.y[axis];
-            }
-        }
-        self
-    }
-
-    pub fn apply(&self, [u, v]: [f32; 2]) -> [f32; 2] {
-        [
-            self.x[0] * u + self.x[1] * v + self.x[2],
-            self.y[0] * u + self.y[1] * v + self.y[2],
-        ]
-    }
-
-    /// The point that lands on `point`, when the sprite has any size.
-    pub fn invert(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
-        let [a, b, c] = self.x;
-        let [d, e, f] = self.y;
-        let determinant = a * e - b * d;
-        if determinant.abs() < 1e-9 {
-            return None;
-        }
-        let (x, y) = (x - c, y - f);
-        Some([(e * x - b * y) / determinant, (a * y - d * x) / determinant])
-    }
-
-    /// Squashed down the screen by `squash` toward the line `y` (the 3D
-    /// motion sensor's tilt).
-    fn squashed_toward(self, y: f32, squash: f32) -> Self {
-        Self {
-            y: [self.y[0] * squash, self.y[1] * squash, y + (self.y[2] - y) * squash],
-            ..self
-        }
-    }
-
-    /// Top-left, top-right, bottom-right and bottom-left.
-    pub fn corners(&self) -> [[f32; 2]; 4] {
-        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|corner| self.apply(corner))
-    }
+/// `placed` squashed down the screen by `squash` toward the line `y` (the 3D
+/// motion sensor's tilt).
+fn squashed_toward(mut placed: Affine, y: f32, squash: f32) -> Affine {
+    placed.across.j *= squash;
+    placed.down.j *= squash;
+    placed.position.y = y + (placed.position.y - y) * squash;
+    placed
 }
 
 /// What a widget's animation does to it at one moment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose {
-    pub offset: [f32; 2],
+    pub offset: RealVector2d,
     /// Clockwise on screen, in radians.
     pub rotation: f32,
-    pub scale: [f32; 2],
+    pub scale: RealVector2d,
     pub alpha: f32,
     /// The part of the sprite it shows, where its animation picks one (see
     /// [`super::chud_definitions::Animation::texture`]).
@@ -350,7 +307,7 @@ pub struct Pose {
 
 impl Pose {
     pub const REST: Self =
-        Self { offset: [0.0, 0.0], rotation: 0.0, scale: [1.0, 1.0], alpha: 1.0, texture: None };
+        Self { offset: RealVector2d::ZERO, rotation: 0.0, scale: RealVector2d::ONE, alpha: 1.0, texture: None };
 }
 
 /// How widgets move: by their active animations at the game values
@@ -616,11 +573,11 @@ fn pose_at(animation: Option<&Animation>, externals: [f32; 2], at: Option<f32>, 
         input.clamp(0.0, 1.0) * duration(animation)
     };
     let lerp = |from: f32, to: f32, t: f32| from + (to - from) * t;
-    let lerp2 = |from: [f32; 2], to: [f32; 2], t: f32| [lerp(from[0], to[0], t), lerp(from[1], to[1], t)];
+    let lerp2 = |from: RealVector2d, to: RealVector2d, t: f32| from + (to - from) * t;
     Pose {
-        offset: sample(&animation.position, time, [0.0, 0.0], lerp2),
+        offset: sample(&animation.position, time, RealVector2d::ZERO, lerp2),
         rotation: sample(&animation.rotation, time, 0.0, lerp),
-        scale: sample(&animation.scale, time, [1.0, 1.0], lerp2),
+        scale: sample(&animation.scale, time, RealVector2d::ONE, lerp2),
         alpha: sample(&animation.alpha, time, 1.0, lerp),
         texture: (!animation.texture.is_empty()).then(|| {
             let lerp4 = |from: [f32; 4], to: [f32; 4], t: f32| std::array::from_fn(|index| lerp(from[index], to[index], t));
@@ -634,8 +591,8 @@ fn pose_at(animation: Option<&Animation>, externals: [f32; 2], at: Option<f32>, 
 /// for a sprite.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Extent {
-    pub size: [f32; 2],
-    pub reach: [f32; 2],
+    pub size: RealVector2d,
+    pub reach: RealVector2d,
 }
 
 /// Where a widget of `size` lands: hung from its anchor by its origin,
@@ -657,11 +614,11 @@ pub fn widget_transform(
     // measured in game: the binoculars' frame, one quarter hung 139 above
     // the crosshair, closes round that point, and the warning flashes and
     // the plasma launcher's scope masks form whole shapes where they sit.
-    let mut parent = [0.0, 0.0];
+    let mut parent = RealPoint2d::ZERO;
     let mut anchor = "parent";
-    let mut offset = [0.0, 0.0];
-    let mut scale = [1.0, 1.0];
-    let mut pivot = [size[0] * 0.5, size[1] * 0.5];
+    let mut offset = RealVector2d::ZERO;
+    let mut scale = RealVector2d::ONE;
+    let mut pivot = size * 0.5;
     if let Some(collection) = collection {
         anchor = &collection.anchor;
         parent = anchor_point(&collection.anchor, curvature);
@@ -672,8 +629,8 @@ pub fn widget_transform(
         if widget.anchor != "parent" {
             anchor = &widget.anchor;
             parent = anchor_point(&widget.anchor, curvature);
-            offset = [0.0, 0.0];
-            scale = [1.0, 1.0];
+            offset = RealVector2d::ZERO;
+            scale = RealVector2d::ONE;
         }
         for axis in 0..2 {
             offset[axis] += widget.offset[axis] * scale[axis];
@@ -681,7 +638,7 @@ pub fn widget_transform(
             pivot[axis] = 0.5 * size[axis] + widget.origin[axis] * 0.5 * reach[axis];
         }
     }
-    let mut position = [0.0, 0.0];
+    let mut position = parent + offset;
     for axis in 0..2 {
         // An animation's slide is divided by the widget's whole scale, its
         // animation's too (a half-sized widget slides twice as far), unless
@@ -692,19 +649,19 @@ pub fn widget_transform(
         let slide = if slide_keeps_scale || scale[axis] == 0.0 { 1.0 } else { scale[axis].abs() };
         let sign = if mirror[axis] { -1.0 } else { 1.0 };
         scale[axis] *= sign;
-        position[axis] = parent[axis] + offset[axis] + sign * pose.offset[axis] / slide;
+        position[axis] += sign * pose.offset[axis] / slide;
     }
     // A reflection on one axis turns the other way.
     let rotation = if mirror[0] != mirror[1] { -pose.rotation } else { pose.rotation };
     let (sin, cos) = rotation.sin_cos();
-    let span = [scale[0] * size[0], scale[1] * size[1]];
-    let pivot: [f32; 2] = std::array::from_fn(|axis| scale[axis] * pivot[axis]);
+    let (across, down) = (RealVector2d { i: cos, j: sin }, RealVector2d { i: -sin, j: cos });
     let placed = Affine {
-        x: [cos * span[0], -sin * span[1], position[0] - (cos * pivot[0] - sin * pivot[1])],
-        y: [sin * span[0], cos * span[1], position[1] - (sin * pivot[0] + cos * pivot[1])],
+        across: across * (scale.i * size.i),
+        down: down * (scale.j * size.j),
+        position: position - (across * (scale.i * pivot.i) + down * (scale.j * pivot.j)),
     };
     match tilt_of(anchor, curvature) {
-        Some([origin, squash]) => placed.squashed_toward(origin, squash),
+        Some([origin, squash]) => squashed_toward(placed, origin, squash),
         None => placed,
     }
 }
@@ -717,11 +674,11 @@ pub struct LaidOut {
     pub widget: usize,
     pub transform: Affine,
     /// Its origin, the point it hangs and turns by, on the virtual screen.
-    pub origin: [f32; 2],
+    pub origin: RealPoint2d,
     /// How far its origin reaches across its sprite, per axis: the share
     /// of its drawn size an origin of 1 moves its pivot from the middle,
     /// twice over (a sheet's padding left out).
-    pub share: [f32; 2],
+    pub share: RealVector2d,
     pub alpha: f32,
     /// The part of its sprite it shows, when its animation picks one.
     pub texture: Option<[f32; 4]>,
@@ -736,7 +693,7 @@ pub struct LaidOut {
 /// inner edge meets its reflection and only the edge away from its pivot
 /// (`origin`, -1 to 1) stretches. A scope drawn as one quarter, mirrored
 /// four ways, stretches only its outer edges.
-pub fn extended_edges(widget: &super::chud_definitions::Widget, origin: [f32; 2]) -> [[bool; 2]; 2] {
+pub fn extended_edges(widget: &super::chud_definitions::Widget, origin: RealVector2d) -> [[bool; 2]; 2] {
     let WidgetKind::Bitmap { extend_border: true, mirror_horizontal, mirror_vertical, .. } = widget.kind else {
         return [[false; 2]; 2];
     };
@@ -763,7 +720,7 @@ pub fn lay_out(
     states: &GameStates,
     values: &Values,
     motion: Motion,
-    size_of: &dyn Fn(usize, usize) -> Option<([f32; 2], [f32; 2])>,
+    size_of: &dyn Fn(usize, usize) -> Option<Extent>,
 ) -> Vec<LaidOut> {
     let states = &with_mode(states, mode);
     let mut quads = Vec::new();
@@ -777,7 +734,7 @@ pub fn lay_out(
             if !shows(&widget.base, states) {
                 continue;
             }
-            let Some((size, reach)) = size_of(collection_index, widget_index) else {
+            let Some(Extent { size, reach }) = size_of(collection_index, widget_index) else {
                 continue;
             };
             let placement = placement_for(&widget.base.placements, mode);
@@ -787,15 +744,19 @@ pub fn lay_out(
                 widget.base.sort_layer
             };
             if widget.base.fills_screen {
-                let [width, height] = curvature.virtual_size;
+                let RealVector2d { i: width, j: height } = curvature.virtual_size;
                 let across = height * 4.0 / 3.0;
-                let transform = Affine { x: [across, 0.0, 0.5 * (width - across)], y: [0.0, height, 0.0] };
+                let transform = Affine {
+                    across: RealVector2d { i: across, j: 0.0 },
+                    down: RealVector2d { i: 0.0, j: height },
+                    position: RealPoint2d { x: 0.5 * (width - across), y: 0.0 },
+                };
                 quads.push(LaidOut {
                     collection: collection_index,
                     widget: widget_index,
                     transform,
-                    origin: transform.apply([0.5, 0.5]),
-                    share: [1.0, 1.0],
+                    origin: transform.apply(RealPoint2d { x: 0.5, y: 0.5 }),
+                    share: RealVector2d::ONE,
                     alpha: 1.0,
                     texture: None,
                     extend: [[true, true], [false, false]],
@@ -843,13 +804,13 @@ pub fn lay_out(
             // tracker and the plasma launcher's spikes. Unmirrored sprites
             // draw at their whole size (the magnum's dashes, thinner than the
             // padding, still show).
-            let size: [f32; 2] = std::array::from_fn(|axis| {
+            let size = RealVector2d::from_fn(|axis| {
                 if mirrors.iter().any(|mirror| mirror[axis]) { reach[axis] } else { size[axis] }
             });
             // The origin as a share of the sprite, where `widget_transform`
             // hangs it.
-            let origin = placement.map_or([0.0; 2], |placement| placement.origin);
-            let pivot: [f32; 2] = std::array::from_fn(|axis| {
+            let origin = placement.map_or(RealVector2d::ZERO, |placement| placement.origin);
+            let pivot = RealPoint2d::from_fn(|axis| {
                 if size[axis] > 0.0 { 0.5 + origin[axis] * 0.5 * reach[axis] / size[axis] } else { 0.5 }
             });
             let flip = match widget.kind {
@@ -887,16 +848,16 @@ pub fn lay_out(
                         || widget.base.active_animation.as_ref().is_some_and(|animation| animation.slide_keeps_scale),
                 );
                 let transform = transform.flipped(flip);
-                let pivot = std::array::from_fn(|axis| if flip[axis] { 1.0 - pivot[axis] } else { pivot[axis] });
+                let pivot = RealPoint2d::from_fn(|axis| if flip[axis] { 1.0 - pivot[axis] } else { pivot[axis] });
                 quads.push(LaidOut {
                     collection: collection_index,
                     widget: widget_index,
                     transform,
                     origin: transform.apply(pivot),
-                    share: std::array::from_fn(|axis| if size[axis] > 0.0 { reach[axis] / size[axis] } else { 1.0 }),
+                    share: RealVector2d::from_fn(|axis| if size[axis] > 0.0 { reach[axis] / size[axis] } else { 1.0 }),
                     alpha: posed.alpha,
                     texture: posed.texture,
-                    extend: extended_edges(widget, placement_mirrored.map_or([0.0; 2], |placement| placement.origin)),
+                    extend: extended_edges(widget, placement_mirrored.map_or(RealVector2d::ZERO, |placement| placement.origin)),
                     sort_layer,
                 });
             }
@@ -907,37 +868,31 @@ pub fn lay_out(
     quads
 }
 
-/// Shrinks `rect` (left, top, width, height) by `ding`'s share of it, half
-/// from each side.
-fn ding(rect: [f32; 4], ding: [f32; 2]) -> [f32; 4] {
-    let [x, y, width, height] = rect;
-    let (cut_x, cut_y) = (0.5 * ding[0] * width, 0.5 * ding[1] * height);
-    [x + cut_x, y + cut_y, width - 2.0 * cut_x, height - 2.0 * cut_y]
+/// Shrinks `rect` by `ding`'s share of it, half from each side.
+fn ding(rect: RealRectangle2d, ding: RealVector2d) -> RealRectangle2d {
+    let (cut_x, cut_y) = (0.5 * ding.i * (rect.x1 - rect.x0), 0.5 * ding.j * (rect.y1 - rect.y0));
+    RealRectangle2d { x0: rect.x0 + cut_x, x1: rect.x1 - cut_x, y0: rect.y0 + cut_y, y1: rect.y1 - cut_y }
 }
 
-fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    let left = a[0].max(b[0]);
-    let top = a[1].max(b[1]);
-    let right = (a[0] + a[2]).min(b[0] + b[2]);
-    let bottom = (a[1] + a[3]).min(b[1] + b[3]);
-    [left, top, (right - left).max(0.0), (bottom - top).max(0.0)]
+fn intersect(a: RealRectangle2d, b: RealRectangle2d) -> RealRectangle2d {
+    let (x0, y0) = (a.x0.max(b.x0), a.y0.max(b.y0));
+    RealRectangle2d { x0, x1: a.x1.min(b.x1).max(x0), y0, y1: a.y1.min(b.y1).max(y0) }
 }
 
 /// The part of a player's window of `window` pixels the virtual screen is
-/// stretched over: left, top, width, height. The whole screen's title-safe
+/// stretched over. The whole screen's title-safe
 /// area (10%) cut to the window, dinged by the curvature, and kept inside
 /// the whole screen's global safe frame. In split screen the window is the
 /// first player's, the top (or top left) of a screen `split` times its
 /// size, so its edges at the screen's middle keep no title-safe margin.
-pub fn safe_area(window: [f32; 2], curvature: &Curvature) -> [f32; 4] {
-    let [across, down] = curvature.split;
-    let screen = [0.0, 0.0, window[0] * across, window[1] * down];
-    let own = [0.0, 0.0, window[0], window[1]];
-    let title_safe = curvature.title_safe;
-    let mut area = ding(intersect(ding(screen, [title_safe, title_safe]), own), curvature.ding);
-    let [horizontal, vertical] = curvature.safe_frame;
-    if horizontal != 0.0 && vertical != 0.0 {
-        area = intersect(area, ding(screen, [1.0 - horizontal, 1.0 - vertical]));
+pub fn safe_area(window: RealVector2d, curvature: &Curvature) -> RealRectangle2d {
+    let whole = |width, height| RealRectangle2d { x0: 0.0, x1: width, y0: 0.0, y1: height };
+    let screen = whole(window.i * curvature.split.i, window.j * curvature.split.j);
+    let title_safe = RealVector2d::ONE * curvature.title_safe;
+    let mut area = ding(intersect(ding(screen, title_safe), whole(window.i, window.j)), curvature.ding);
+    let safe = curvature.safe_frame;
+    if safe.i != 0.0 && safe.j != 0.0 {
+        area = intersect(area, ding(screen, RealVector2d::ONE - safe));
     }
     area
 }
@@ -945,18 +900,16 @@ pub fn safe_area(window: [f32; 2], curvature: &Curvature) -> [f32; 4] {
 /// The shaders' `chud_basis_*`: the coefficients of the quadratic surface
 /// through the curvature's nine points, for the monomials x²y², x²y, x²,
 /// xy², xy, x, y², y and 1, in that order. A flat curvature gives x and y.
-pub fn curvature_basis(points: &[[f32; 2]; 9]) -> [[f32; 2]; 9] {
+pub fn curvature_basis(points: &[RealPoint2d; 9]) -> [RealVector2d; 9] {
     // Each grid coordinate's Lagrange weight as [t², t, 1] coefficients.
     const WEIGHTS: [[f32; 3]; 3] = [[0.5, -0.5, 0.0], [-1.0, 0.0, 1.0], [0.5, 0.5, 0.0]];
-    let mut basis = [[0.0; 2]; 9];
+    let mut basis = [RealVector2d::ZERO; 9];
     for (index, point) in points.iter().enumerate() {
         let (u, v) = (index / 3, index % 3);
         for x_power in 0..3 {
             for y_power in 0..3 {
                 let weight = WEIGHTS[u][x_power] * WEIGHTS[v][y_power];
-                let slot = &mut basis[x_power * 3 + y_power];
-                slot[0] += weight * point[0];
-                slot[1] += weight * point[1];
+                basis[x_power * 3 + y_power] += point.as_vector() * weight;
             }
         }
     }
@@ -1005,13 +958,13 @@ mod tests {
     #[test]
     fn the_bend_passes_through_its_points() {
         let mut points = Curvature::flat().points;
-        points[1] = [-0.98, 0.0];
-        points[3] = [0.0, -0.92];
+        points[1] = RealPoint2d { x: -0.98, y: 0.0 };
+        points[3] = RealPoint2d { x: 0.0, y: -0.92 };
         let basis = curvature_basis(&points);
         for (index, point) in points.iter().enumerate() {
             let (x, y) = ((index / 3) as f32 - 1.0, (index % 3) as f32 - 1.0);
             let monomials = [x * x * y * y, x * x * y, x * x, x * y * y, x * y, x, y * y, y, 1.0];
-            let at = monomials.iter().zip(basis).fold([0.0, 0.0], |sum, (m, b)| [sum[0] + m * b[0], sum[1] + m * b[1]]);
+            let at = monomials.iter().zip(basis).fold(RealPoint2d::ZERO, |sum, (m, b)| sum + b * *m);
             assert!((at[0] - point[0]).abs() < 1e-5 && (at[1] - point[1]).abs() < 1e-5, "{index}: {at:?} {point:?}");
         }
     }
@@ -1020,19 +973,23 @@ mod tests {
         Placement {
             modes: crate::interface::chud::chud_definitions::ScreenModes::NONE,
             anchor: anchor.to_owned(),
-            origin,
-            offset,
-            scale: [0.0, 0.0],
+            origin: origin.into(),
+            offset: offset.into(),
+            scale: RealVector2d { i: 0.0, j: 0.0 },
             index: 0,
             templated: false,
             write: None,
         }
     }
 
+    fn extent(size: [f32; 2], reach: [f32; 2]) -> Extent {
+        Extent { size: size.into(), reach: reach.into() }
+    }
+
     /// The sprite's top-left and bottom-right corners.
     fn span(transform: Affine) -> [f32; 4] {
-        let ([left, top], [right, bottom]) = (transform.apply([0.0, 0.0]), transform.apply([1.0, 1.0]));
-        [left, top, right, bottom].map(|value| (value * 1000.0).round() / 1000.0)
+        let [from, _, to, _] = transform.corners();
+        [from.x, from.y, to.x, to.y].map(|value| (value * 1000.0).round() / 1000.0)
     }
 
     /// A widget with its own corner anchor ignores its collection's, and
@@ -1046,7 +1003,7 @@ mod tests {
         let collection = placement("top right", [0.0, 0.0], [12.0, 31.0]);
         let widget = placement("center", [1.0, 1.0], [0.0, 0.0]);
         let at = |widget: &Placement, mirror| {
-            span(widget_transform(Some(&collection), Some(widget), Extent { size: [20.0, 20.0], reach: [20.0, 20.0] }, mirror, &curvature, &Pose::REST, false))
+            span(widget_transform(Some(&collection), Some(widget), extent([20.0, 20.0], [20.0, 20.0]), mirror, &curvature, &Pose::REST, false))
         };
         assert_eq!(at(&widget, [false, false]), [620.0, 340.0, 640.0, 360.0]);
         assert_eq!(at(&widget, [true, false]), [660.0, 340.0, 640.0, 360.0]);
@@ -1058,7 +1015,7 @@ mod tests {
         // An origin of 2 hangs it a whole height further: past the edge,
         // the fraction carries on, as test widgets in game show.
         let past = placement("center", [1.0, 2.0], [0.0, 0.0]);
-        let below = widget_transform(Some(&collection), Some(&past), Extent { size: [20.0, 10.0], reach: [20.0, 10.0] }, [false, false], &curvature, &Pose::REST, false);
+        let below = widget_transform(Some(&collection), Some(&past), extent([20.0, 10.0], [20.0, 10.0]), [false, false], &curvature, &Pose::REST, false);
         assert_eq!(span(below), [620.0, 345.0, 640.0, 355.0]);
     }
 
@@ -1068,9 +1025,9 @@ mod tests {
     /// its own; anything else hangs flat.
     #[test]
     fn the_3d_motion_sensor_tilts_what_hangs_from_it() {
-        let curvature = Curvature { sensor_origin: [100.0, 600.0], sensor_squash: 0.5, ..Curvature::flat() };
+        let curvature = Curvature { sensor_origin: RealPoint2d { x: 100.0, y: 600.0 }, sensor_squash: 0.5, ..Curvature::flat() };
         let at = |collection: &Placement, widget: &Placement| {
-            span(widget_transform(Some(collection), Some(widget), Extent { size: [20.0, 20.0], reach: [20.0, 20.0] }, [false, false], &curvature, &Pose::REST, false))
+            span(widget_transform(Some(collection), Some(widget), extent([20.0, 20.0], [20.0, 20.0]), [false, false], &curvature, &Pose::REST, false))
         };
         let sensor = placement("motion sensor", [0.0, 0.0], [0.0, 0.0]);
         let above = placement("parent", [0.0, 0.0], [0.0, -100.0]);
@@ -1088,7 +1045,7 @@ mod tests {
     fn a_turned_piece_turns_about_its_origin() {
         let widget = placement("crosshair", [1.0, 0.0], [-15.0, 0.0]);
         let turned = Pose { rotation: std::f32::consts::PI, ..Pose::REST };
-        let transform = widget_transform(None, Some(&widget), Extent { size: [10.0, 4.0], reach: [10.0, 4.0] }, [false, false], &Curvature::flat(), &turned, false);
+        let transform = widget_transform(None, Some(&widget), extent([10.0, 4.0], [10.0, 4.0]), [false, false], &Curvature::flat(), &turned, false);
         // Its far end (its left edge before the turn) now lies right of its
         // origin, between it and the centre.
         assert_eq!(span(transform), [635.0, 362.0, 625.0, 358.0]);
@@ -1101,18 +1058,18 @@ mod tests {
     #[test]
     fn origins_and_slides_follow_the_game() {
         let mut widget = placement("crosshair", [8.0, 0.0], [0.0, 0.0]);
-        widget.scale = [0.5, 0.5];
-        let still = widget_transform(None, Some(&widget), Extent { size: [64.0, 32.0], reach: [64.0, 32.0] }, [false, false], &Curvature::flat(), &Pose::REST, false);
+        widget.scale = RealVector2d { i: 0.5, j: 0.5 };
+        let still = widget_transform(None, Some(&widget), extent([64.0, 32.0], [64.0, 32.0]), [false, false], &Curvature::flat(), &Pose::REST, false);
         // Its centre sits origin x half its size x scale left of the point.
         assert_eq!(span(still), [640.0 - 128.0 - 16.0, 352.0, 640.0 - 128.0 + 16.0, 368.0]);
         // A sprite with 4 of padding a side reaches across 56 of its 64.
-        let padded = widget_transform(None, Some(&widget), Extent { size: [64.0, 32.0], reach: [56.0, 24.0] }, [false, false], &Curvature::flat(), &Pose::REST, false);
+        let padded = widget_transform(None, Some(&widget), extent([64.0, 32.0], [56.0, 24.0]), [false, false], &Curvature::flat(), &Pose::REST, false);
         assert_eq!(span(padded)[0], 640.0 - 112.0 - 16.0);
-        let slid = Pose { offset: [20.0, 0.0], ..Pose::REST };
-        widget.origin = [0.0, 0.0];
-        let divided = widget_transform(None, Some(&widget), Extent { size: [64.0, 32.0], reach: [64.0, 32.0] }, [false, false], &Curvature::flat(), &slid, false);
+        let slid = Pose { offset: RealVector2d { i: 20.0, j: 0.0 }, ..Pose::REST };
+        widget.origin = RealVector2d { i: 0.0, j: 0.0 };
+        let divided = widget_transform(None, Some(&widget), extent([64.0, 32.0], [64.0, 32.0]), [false, false], &Curvature::flat(), &slid, false);
         assert_eq!(span(divided)[0], 640.0 + 40.0 - 16.0);
-        let kept = widget_transform(None, Some(&widget), Extent { size: [64.0, 32.0], reach: [64.0, 32.0] }, [false, false], &Curvature::flat(), &slid, true);
+        let kept = widget_transform(None, Some(&widget), extent([64.0, 32.0], [64.0, 32.0]), [false, false], &Curvature::flat(), &slid, true);
         assert_eq!(span(kept)[0], 640.0 + 20.0 - 16.0);
     }
 
@@ -1133,20 +1090,20 @@ mod tests {
     fn an_animation_poses_by_its_input() {
         let animation = Animation {
             input: "extern 2".to_owned(),
-            position: vec![(0.0, [0.0, 0.0]), (50.0, [-27.0, 0.0])],
+            position: vec![(0.0, RealVector2d::ZERO), (50.0, RealVector2d { i: -27.0, j: 0.0 })],
             alpha: vec![(0.0, 0.4), (50.0, 1.0)],
             ..Animation::default()
         };
         assert_eq!(pose(Some(&animation), [1.0, 0.0]).alpha, 0.4);
         let halfway = pose(Some(&animation), [0.0, 0.5]);
         assert!((halfway.offset[0] + 13.5).abs() < 1e-4 && (halfway.alpha - 0.7).abs() < 1e-4, "{halfway:?}");
-        assert_eq!(pose(Some(&animation), [0.0, 1.0]).offset, [-27.0, 0.0]);
+        assert_eq!(pose(Some(&animation), [0.0, 1.0]).offset.to_array(), [-27.0, 0.0]);
         // A turn held throughout doesn't stretch the bloom's timeline.
         let held = Animation {
             rotation: vec![(0.0, 1.0), (1000.0, 1.0)],
             ..animation
         };
-        assert_eq!(pose(Some(&held), [0.0, 1.0]).offset, [-27.0, 0.0]);
+        assert_eq!(pose(Some(&held), [0.0, 1.0]).offset.to_array(), [-27.0, 0.0]);
         assert_eq!(pose(Some(&held), [0.0, 1.0]).rotation, 1.0);
         // A boot animation is read at its end, the HUD booted.
         let booted = Animation { input: crate::interface::chud::chud_definitions::BOOTED.to_owned(), ..held };
@@ -1200,10 +1157,10 @@ mod tests {
     /// curvature's crosshair offset says; other anchors stay put.
     #[test]
     fn a_lowered_crosshair_moves_only_the_crosshair_anchor() {
-        let lowered = Curvature { crosshair: [0.0, 61.2], ..Curvature::flat() };
-        assert_eq!(anchor_point("crosshair", &Curvature::flat()), [640.0, 360.0]);
-        assert_eq!(anchor_point("crosshair", &lowered), [640.0, 421.2]);
-        assert_eq!(anchor_point("center", &lowered), [640.0, 360.0]);
+        let lowered = Curvature { crosshair: RealVector2d { i: 0.0, j: 61.2 }, ..Curvature::flat() };
+        assert_eq!(anchor_point("crosshair", &Curvature::flat()).to_array(), [640.0, 360.0]);
+        assert_eq!(anchor_point("crosshair", &lowered).to_array(), [640.0, 421.2]);
+        assert_eq!(anchor_point("center", &lowered).to_array(), [640.0, 360.0]);
     }
 
     /// Halo 3's measured anchors: d-damage on the crosshair, backpack and
@@ -1213,19 +1170,19 @@ mod tests {
     fn halo_3s_measured_anchors_follow_the_screen() {
         // Halo 3's globals' spacings.
         let spacing = Some(crate::interface::chud::chud_globals_definitions::GlobalsSpacing { backpack: 0.0, scoreboard: 26.0, metagame: [35.0, 26.0] });
-        let lowered = Curvature { crosshair: [0.0, 97.9], spacing, ..Curvature::flat() };
+        let lowered = Curvature { crosshair: RealVector2d { i: 0.0, j: 97.9 }, spacing, ..Curvature::flat() };
         assert_eq!(anchor_point("d-damge", &lowered), anchor_point("crosshair", &lowered));
-        assert_eq!(anchor_point("equipment", &lowered), [0.0, 0.0]);
-        let [x, y] = anchor_point("state msg left", &lowered);
+        assert_eq!(anchor_point("equipment", &lowered).to_array(), [0.0, 0.0]);
+        let RealPoint2d { x, y } = anchor_point("state msg left", &lowered);
         assert!(x.abs() < 0.01 && (y - 108.0).abs() < 0.01);
-        let [x, y] = anchor_point("s.b. enemy", &lowered);
+        let RealPoint2d { x, y } = anchor_point("s.b. enemy", &lowered);
         assert!((x - 1280.0).abs() < 0.01 && (y - 694.0).abs() < 0.01);
-        let [x, y] = anchor_point("metagame p3", &lowered);
+        let RealPoint2d { x, y } = anchor_point("metagame p3", &lowered);
         assert!((x - 1280.0).abs() < 0.01 && (y - 772.0).abs() < 0.01);
-        assert_eq!(anchor_point("weapon target", &lowered), [640.0, 360.0]);
+        assert_eq!(anchor_point("weapon target", &lowered).to_array(), [640.0, 360.0]);
         let globals = Curvature { message_downs: Some([0.15, 0.07, -1.0, 0.72]), ..Curvature::flat() };
-        assert_eq!(anchor_point("msg bottom prim", &globals), [640.0, -720.0]);
-        let [x, y] = anchor_point("state msg right", &globals);
+        assert_eq!(anchor_point("msg bottom prim", &globals).to_array(), [640.0, -720.0]);
+        let RealPoint2d { x, y } = anchor_point("state msg right", &globals);
         assert!((x - 1280.0).abs() < 0.01 && (y - 108.0).abs() < 0.01);
         assert!((anchor_point("territory 2", &globals)[1] - 518.4).abs() < 0.01);
     }
@@ -1234,8 +1191,8 @@ mod tests {
     /// grenade sit at the top left, and d-damage has no tilt.
     #[test]
     fn reachs_anchors_follow_its_globals_and_tag_test() {
-        let reach = Curvature { message_downs: Some([0.18, 0.07, -1.0, 0.78]), message_across: Some(0.0), fireteam: Some([0.5, 0.1]), ..Curvature::flat() };
-        let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
+        let reach = Curvature { message_downs: Some([0.18, 0.07, -1.0, 0.78]), message_across: Some(0.0), fireteam: Some(RealPoint2d { x: 0.5, y: 0.1 }), ..Curvature::flat() };
+        let close = |a: RealPoint2d, b: [f32; 2]| (a.x - b[0]).abs() < 0.01 && (a.y - b[1]).abs() < 0.01;
         assert!(close(anchor_point("state msg fireteam", &reach), [640.0, 72.0]));
         assert!(close(anchor_point("messaging", &reach), [0.0, 561.6]));
         assert!(close(anchor_point("state msg right", &reach), [1280.0, 129.6]));
@@ -1253,8 +1210,8 @@ mod tests {
     fn odsts_anchors_follow_its_globals_and_tag_test() {
         // ODST's globals' spacings: the backpack 560 below the top.
         let spacing = Some(crate::interface::chud::chud_globals_definitions::GlobalsSpacing { backpack: 560.0, scoreboard: 26.0, metagame: [39.0, 29.0] });
-        let odst = Curvature { message_downs: Some([0.6, 0.07, 0.76, 0.6]), message_across: Some(1.0), pda: Some([0.5, 0.65]), spacing, ..Curvature::flat() };
-        let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
+        let odst = Curvature { message_downs: Some([0.6, 0.07, 0.76, 0.6]), message_across: Some(1.0), pda: Some(RealPoint2d { x: 0.5, y: 0.65 }), spacing, ..Curvature::flat() };
+        let close = |a: RealPoint2d, b: [f32; 2]| (a.x - b[0]).abs() < 0.01 && (a.y - b[1]).abs() < 0.01;
         assert!(close(anchor_point("messaging", &odst), [1280.0, 432.0]));
         assert!(close(anchor_point("state msg left", &odst), [0.0, 432.0]));
         assert!(close(anchor_point("center2", &odst), [640.0, 468.0]));
@@ -1270,10 +1227,11 @@ mod tests {
     #[test]
     fn the_safe_area_keeps_inside_the_safe_frame() {
         let curvature = Curvature {
-            safe_frame: [0.86, 0.87],
+            safe_frame: RealVector2d { i: 0.86, j: 0.87 },
             ..Curvature::flat()
         };
-        let [x, y, width, height] = safe_area([1000.0, 1000.0], &curvature);
+        let area = safe_area(RealVector2d { i: 1000.0, j: 1000.0 }, &curvature);
+        let (x, y, width, height) = (area.x0, area.y0, area.x1 - area.x0, area.y1 - area.y0);
         assert!((x - 70.0).abs() < 1e-3 && (y - 65.0).abs() < 1e-3, "{x} {y}");
         assert!((width - 860.0).abs() < 1e-3 && (height - 870.0).abs() < 1e-3, "{width} {height}");
     }
@@ -1283,8 +1241,9 @@ mod tests {
     /// dings (shares of what is left).
     #[test]
     fn a_split_screen_window_keeps_the_screens_margins() {
-        let curvature = Curvature { safe_frame: [0.9, 0.9], ding: [0.05, 0.19], split: [1.0, 2.0], ..Curvature::flat() };
-        let [x, y, width, height] = safe_area([1000.0, 500.0], &curvature);
+        let curvature = Curvature { safe_frame: RealVector2d { i: 0.9, j: 0.9 }, ding: RealVector2d { i: 0.05, j: 0.19 }, split: RealVector2d { i: 1.0, j: 2.0 }, ..Curvature::flat() };
+        let area = safe_area(RealVector2d { i: 1000.0, j: 500.0 }, &curvature);
+        let (x, y, width, height) = (area.x0, area.y0, area.x1 - area.x0, area.y1 - area.y0);
         // Title-safe: 50 in from the sides, 50 down from the top, to the
         // window's bottom: 900 by 450. Then 5% and 19% of that.
         let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
@@ -1302,20 +1261,21 @@ mod tests {
         use crate::interface::chud::chud_globals_definitions::HudGlobals;
         let half = Curvature {
             modes: ScreenModes::of(&[ScreenMode::Halfscreen]),
-            virtual_size: [1152.0, 400.0],
-            safe_frame: [0.9, 0.9],
-            ding: [5.0 / 1152.0, 19.0 / 400.0],
+            virtual_size: RealVector2d { i: 1152.0, j: 400.0 },
+            safe_frame: RealVector2d { i: 0.9, j: 0.9 },
+            ding: RealVector2d { i: 5.0 / 1152.0, j: 19.0 / 400.0 },
             ..Curvature::flat()
         };
         let full = Curvature { modes: ScreenModes::of(&[ScreenMode::FullscreenWide]), ..Curvature::flat() };
         let globals = HudGlobals { curvatures: vec![full, half], ..HudGlobals::default() };
         let curvature = globals.curvature(ScreenMode::Halfscreen);
-        let [_, _, width, height] = safe_area([1920.0, 540.0], &curvature);
-        let [virtual_width, virtual_height] = curvature.virtual_size;
+        let area = safe_area(RealVector2d { i: 1920.0, j: 540.0 }, &curvature);
+        let (width, height) = (area.x1 - area.x0, area.y1 - area.y0);
+        let RealVector2d { i: virtual_width, j: virtual_height } = curvature.virtual_size;
         assert!((width / virtual_width - height / virtual_height).abs() < 0.01, "{width} {height} {virtual_width}");
         // Measured on a capture of the game at 1080p: about 1.15 screen
         // pixels to a virtual pixel.
         assert!((height / virtual_height - 1.157).abs() < 0.01, "{}", height / virtual_height);
-        assert_eq!(globals.curvature(ScreenMode::FullscreenWide).virtual_size, [1280.0, 720.0]);
+        assert_eq!(globals.curvature(ScreenMode::FullscreenWide).virtual_size.to_array(), [1280.0, 720.0]);
     }
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use blam_tags::TagFile;
 use blam_tags::game::GameId;
-use blam_tags::math::RealPoint2d;
+use blam_tags::math::{RealPoint2d, RealVector2d};
 use blam_tags_definitions::interface::chud::chud_definitions as chud;
 use blam_tags_definitions::interface::chud::chud_globals_definitions::ChudCurvatureInfoSupportedResFlags;
 use blam_tags_definitions::runtime::{DecodeReport, EnumStorage, FlagStorage, TagEnum, TagFlags, TagOptionList, TagReference, TagStructDecode};
@@ -42,17 +42,17 @@ impl ScreenMode {
     }
 
     /// How many players' windows split the screen across and down.
-    pub fn split(self) -> [f32; 2] {
+    pub fn split(self) -> RealVector2d {
         match self {
-            Self::FullscreenWide | Self::FullscreenStandard => [1.0, 1.0],
-            Self::Halfscreen => [1.0, 2.0],
-            Self::QuarterscreenWide | Self::QuarterscreenStandard => [2.0, 2.0],
+            Self::FullscreenWide | Self::FullscreenStandard => RealVector2d::ONE,
+            Self::Halfscreen => RealVector2d { i: 1.0, j: 2.0 },
+            Self::QuarterscreenWide | Self::QuarterscreenStandard => RealVector2d { i: 2.0, j: 2.0 },
         }
     }
 
     /// Whether other players share the screen.
     pub fn is_split(self) -> bool {
-        self.split() != [1.0, 1.0]
+        !matches!(self, Self::FullscreenWide | Self::FullscreenStandard)
     }
 
     /// The conditions that hold in this mode: Reach's `chud_state_enum`
@@ -163,10 +163,10 @@ pub struct Placement {
     /// As `chud_anchor_type_enum` names it: `"top right"`, `"crosshair"`.
     pub anchor: String,
     /// The pivot, -1 to 1 on each axis from the left or top edge.
-    pub origin: [f32; 2],
-    pub offset: [f32; 2],
+    pub origin: RealVector2d,
+    pub offset: RealVector2d,
     /// 0 on an axis means 1.
-    pub scale: [f32; 2],
+    pub scale: RealVector2d,
     /// Its element of its `placement data` block.
     pub index: usize,
     /// It comes from a placement template another tag holds, which other
@@ -188,14 +188,14 @@ pub struct PlacementWrite {
     /// A registration point: a share of the sprite, 0 to 1, where the
     /// placement's origin runs -1 to 1.
     pub origin: Option<String>,
-    pub sign: [f32; 2],
-    pub shift: [f32; 2],
+    pub sign: RealVector2d,
+    pub shift: RealVector2d,
 }
 
 impl PlacementWrite {
     /// The stored offset for a placement's `offset`, whole units.
-    pub fn stored(&self, offset: [f32; 2]) -> [f32; 2] {
-        std::array::from_fn(|axis| (self.sign[axis] * (offset[axis] + self.shift[axis])).round())
+    pub fn stored(&self, offset: RealVector2d) -> RealVector2d {
+        RealVector2d::from_fn(|axis| (self.sign[axis] * (offset[axis] + self.shift[axis])).round())
     }
 }
 
@@ -337,10 +337,10 @@ pub struct Animation {
     /// `"extern 2"` or `"zero"`; or [`BOOTED`], for the animation a widget
     /// boots with, read at its end.
     pub input: String,
-    pub position: Track<[f32; 2]>,
+    pub position: Track<RealVector2d>,
     /// About the screen's axis, in radians.
     pub rotation: Track<f32>,
-    pub scale: Track<[f32; 2]>,
+    pub scale: Track<RealVector2d>,
     pub alpha: Track<f32>,
     /// The part of its bitmap it shows: scale then offset on each axis
     /// (x scale, y scale, x offset, y offset), in shares of the sprite.
@@ -500,8 +500,8 @@ fn option_name<E: TagOptionList, S: EnumStorage>(option: impl Into<Option<TagEnu
 }
 
 /// A point field's parts, at nothing in a game without it.
-fn pair(point: impl Into<Option<RealPoint2d>>) -> [f32; 2] {
-    point.into().map_or([0.0; 2], |point| [point.x, point.y])
+fn pair(point: impl Into<Option<RealPoint2d>>) -> RealVector2d {
+    point.into().unwrap_or_default().as_vector()
 }
 
 fn state_tree(groups: &[chud::ChudWidgetStateAnd]) -> StateTree {
@@ -740,9 +740,9 @@ impl Reader<'_> {
         }
         Some(Animation {
             input,
-            position: track!(position, |key| [key.position.x, key.position.y]),
+            position: track!(position, |key| RealVector2d { i: key.position.x, j: key.position.y }),
             rotation: track!(rotation, |key| key.angles.yaw),
-            scale: track!(scale, |key| [key.scale.i, key.scale.j]),
+            scale: track!(scale, |key| RealVector2d { i: key.scale.i, j: key.scale.j }),
             alpha: track!(alpha, |key| key.scalar_value),
             texture: track!(texture, |key| {
                 [key.texture_scale.i, key.texture_scale.j, key.texture_offset.i, key.texture_offset.j]

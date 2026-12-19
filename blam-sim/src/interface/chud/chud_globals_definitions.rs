@@ -10,6 +10,7 @@ use blam_tags_definitions::interface::chud::chud_globals_definitions::{
     ChudGlobalsDefinitionStructDefinitionMotionSensorFlags as MotionSensorFlags, ChudSkinInfo,
 };
 use blam_tags::game::GameId;
+use blam_tags::math::{RealPoint2d, RealVector2d, RealVector3d};
 
 use super::chud_definitions::{Render, ScreenMode, ScreenModes};
 use super::{argb_parts, named, real_argb_parts};
@@ -26,22 +27,22 @@ pub struct Curvature {
     pub modes: ScreenModes,
     /// TL, CL, BL, TM, CM, BM, TR, CR, BR: where the corners, edge midpoints
     /// and centre of the HUD land, -1 to 1.
-    pub points: [[f32; 2]; 9],
-    pub virtual_size: [f32; 2],
+    pub points: [RealPoint2d; 9],
+    pub virtual_size: RealVector2d,
     /// `global safe frame horiz.` and `vert.`: the share of the screen the
     /// HUD may use.
-    pub safe_frame: [f32; 2],
+    pub safe_frame: RealVector2d,
     /// `safe frame horizontal ding` and `vertical ding`, as shares of the
     /// player's window: the tags give them in virtual pixels (Reach's
     /// halfscreen dings 5 of its 1152 across and 19 of its 400 down), as
     /// measured on a capture of the game's split screen.
-    pub ding: [f32; 2],
+    pub ding: RealVector2d,
     /// How many players' windows split the screen across and down: one by
     /// one in fullscreen, one by two in halfscreen, two by two in
     /// quarterscreen. The layout shows the first (top, or top left).
-    pub split: [f32; 2],
+    pub split: RealVector2d,
     /// Where the motion sensor's anchor sits, in virtual pixels.
-    pub sensor_origin: [f32; 2],
+    pub sensor_origin: RealPoint2d,
     /// How much the 3D motion sensor's tilt squashes what hangs from it
     /// toward its origin, down the screen: the cosine of the globals' `3d
     /// motion tracker tilt` when they `use 3d motion sensor`, else 1.
@@ -49,7 +50,7 @@ pub struct Curvature {
     /// How far the crosshair anchor sits from the centre, in virtual
     /// pixels: nothing centred, or the globals' crosshair location
     /// lowered.
-    pub crosshair: [f32; 2],
+    pub crosshair: RealVector2d,
     /// Halo 3's bend, which its shaders take as it is; [`Self::points`]
     /// then follow it at the nine points.
     pub sphere: Option<Sphere>,
@@ -63,7 +64,7 @@ pub struct Curvature {
     pub title_safe: f32,
     /// How far in from the virtual screen's edges its edge and corner
     /// anchors sit: Halo 2's 48 units, else none.
-    pub anchor_inset: [f32; 2],
+    pub anchor_inset: RealVector2d,
     /// The curvature info's `state message v. offset`, `bottom state v.
     /// offset`, `bottom primary v. offset` and `message anchor v. offset`:
     /// how far down the virtual screen (shares of its height) the side
@@ -77,10 +78,10 @@ pub struct Curvature {
     /// shares of the virtual screen: where its pda message and center2
     /// anchors sit. Only ODST's globals have them, and its layout follows
     /// its own rules where they're set (measured in Tag Test, 18 Dec 2026).
-    pub pda: Option<[f32; 2]>,
+    pub pda: Option<RealPoint2d>,
     /// Reach's `fireteam state h. offset` and `v. offset`: where its
     /// fireteam state message anchor sits, as shares of the virtual screen.
-    pub fireteam: Option<[f32; 2]>,
+    pub fireteam: Option<RealPoint2d>,
     /// The HUD globals' own spacings for the backpack, scoreboard and
     /// metagame anchors (Halo 3, ODST and Reach).
     pub spacing: Option<GlobalsSpacing>,
@@ -111,85 +112,73 @@ pub struct GlobalsSpacing {
 pub struct Sphere {
     /// Top left, top right, bottom right, bottom left: `chud_basis_0` to
     /// `_3`.
-    pub basis: [[f32; 3]; 4],
+    pub basis: [RealVector3d; 4],
     /// `chud_project_scale_and_offset`: x and y scale, z offset, and how
     /// far a widget's own depth pushes it (none).
     pub project: [f32; 4],
 }
 
 impl Sphere {
-    pub fn of(fov_y: f32, source_aspect: f32, offset_z: f32, virtual_size: [f32; 2]) -> Self {
+    pub fn of(fov_y: f32, source_aspect: f32, offset_z: f32, virtual_size: RealVector2d) -> Self {
         let tan_y = (fov_y * 0.5).tan();
-        let tan_x = tan_y * source_aspect * virtual_size[0] / virtual_size[1].max(1.0);
-        let corner = |x: f32, y: f32| normalized([x * tan_x, y * tan_y, 1.0]);
+        let tan_x = tan_y * source_aspect * virtual_size.i / virtual_size.j.max(1.0);
+        let corner = |x: f32, y: f32| RealVector3d { i: x * tan_x, j: y * tan_y, k: 1.0 }.normalized();
         let basis = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
         // Scaled so the corners land on the safe area's corners.
-        let [x, y, z] = basis[2];
-        let depth = offset_z + z;
-        Self { basis, project: [depth / x.max(1e-6), depth / y.max(1e-6), offset_z, 0.0] }
+        let RealVector3d { i, j, k } = basis[2];
+        let depth = offset_z + k;
+        Self { basis, project: [depth / i.max(1e-6), depth / j.max(1e-6), offset_z, 0.0] }
     }
 
-    /// Where it takes the virtual screen's point at `u`, `v` (0 to 1 from
-    /// its top left), -1 to 1 across the safe area: `chud_transform`.
-    pub fn bend(&self, [u, v]: [f32; 2]) -> [f32; 2] {
+    /// Where it takes the virtual screen's point at `at` (0 to 1 from its
+    /// top left), -1 to 1 across the safe area: `chud_transform`.
+    pub fn bend(&self, at: RealPoint2d) -> RealPoint2d {
         let [top_left, top_right, bottom_right, bottom_left] = self.basis;
-        let top = along_great_circle(top_left, top_right, u);
-        let bottom = along_great_circle(bottom_left, bottom_right, u);
-        let [x, y, z] = normalized(along_great_circle(top, bottom, v));
-        let depth = 1.0 / (self.project[2] + z).max(1e-5);
-        [x * self.project[0] * depth, y * self.project[1] * depth]
+        let top = along_great_circle(top_left, top_right, at.x);
+        let bottom = along_great_circle(bottom_left, bottom_right, at.x);
+        let seen = along_great_circle(top, bottom, at.y).normalized();
+        let depth = 1.0 / (self.project[2] + seen.k).max(1e-5);
+        RealPoint2d { x: seen.i * self.project[0] * depth, y: seen.j * self.project[1] * depth }
     }
 
     /// Its bend at the corners, edge middles and centre, as Reach's nine
     /// curvature points.
-    fn points(&self) -> [[f32; 2]; 9] {
-        std::array::from_fn(|index| self.bend([(index / 3) as f32 * 0.5, (index % 3) as f32 * 0.5]))
+    fn points(&self) -> [RealPoint2d; 9] {
+        std::array::from_fn(|index| self.bend(RealPoint2d { x: (index / 3) as f32 * 0.5, y: (index % 3) as f32 * 0.5 }))
     }
-}
-
-fn normalized([x, y, z]: [f32; 3]) -> [f32; 3] {
-    let length = (x * x + y * y + z * z).sqrt().max(1e-12);
-    [x / length, y / length, z / length]
 }
 
 /// `t` of the way from `a` to `b` round the great circle through both, as
 /// the shaders' `normals_interpolate` turns it.
-fn along_great_circle(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    let dot = |p: [f32; 3], q: [f32; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
-    let cosine = (dot(a, b) / (dot(a, a) * dot(b, b)).sqrt().max(1e-12)).clamp(-1.0, 1.0);
+fn along_great_circle(a: RealVector3d, b: RealVector3d, t: f32) -> RealVector3d {
+    let cosine = (a.dot(b) / (a.length_squared() * b.length_squared()).sqrt().max(1e-12)).clamp(-1.0, 1.0);
     let angle = cosine.acos() * t;
-    let axis = normalized([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]);
-    if angle.abs() < 1e-9 || dot(axis, axis) < 0.5 {
+    let axis = a.cross(b).normalized();
+    if angle.abs() < 1e-9 || axis.length_squared() < 0.5 {
         return a;
     }
     let (sine, cosine) = angle.sin_cos();
-    let along = dot(a, axis) * (1.0 - cosine);
-    let across = [axis[1] * a[2] - axis[2] * a[1], axis[2] * a[0] - axis[0] * a[2], axis[0] * a[1] - axis[1] * a[0]];
-    std::array::from_fn(|index| cosine * a[index] + along * axis[index] + sine * across[index])
+    a * cosine + axis * (a.dot(axis) * (1.0 - cosine)) + axis.cross(a) * sine
 }
 
 impl Curvature {
     /// A flat 1280 by 720 screen, for globals without one.
     pub fn flat() -> Self {
-        let mut points = [[0.0; 2]; 9];
-        for (index, point) in points.iter_mut().enumerate() {
-            *point = [(index / 3) as f32 - 1.0, (index % 3) as f32 - 1.0];
-        }
         Self {
             modes: ScreenModes::NONE,
-            points,
-            virtual_size: [1280.0, 720.0],
-            safe_frame: [1.0, 1.0],
-            ding: [0.0, 0.0],
-            split: [1.0, 1.0],
+            points: std::array::from_fn(|index| RealPoint2d { x: (index / 3) as f32 - 1.0, y: (index % 3) as f32 - 1.0 }),
+            virtual_size: RealVector2d { i: 1280.0, j: 720.0 },
+            safe_frame: RealVector2d::ONE,
+            ding: RealVector2d::ZERO,
+            split: RealVector2d::ONE,
             // Reach's, bottom left of its widescreen.
-            sensor_origin: [88.0, 656.0],
+            sensor_origin: RealPoint2d { x: 88.0, y: 656.0 },
             sensor_squash: 1.0,
-            crosshair: [0.0, 0.0],
+            crosshair: RealVector2d::ZERO,
             sphere: None,
             grenade_spacing: 0.0,
             title_safe: 0.1,
-            anchor_inset: [0.0; 2],
+            anchor_inset: RealVector2d::ZERO,
             message_downs: None,
             message_across: None,
             pda: None,
@@ -217,7 +206,7 @@ pub struct HudGlobals {
     pub text: Option<String>,
     /// `globals`' player control `crosshair location`, -1 to 1 from the
     /// screen's middle: where the game draws a lowered crosshair.
-    pub crosshair_location: [f32; 2],
+    pub crosshair_location: RealVector2d,
 }
 
 impl Curvature {
@@ -229,12 +218,13 @@ impl Curvature {
     /// its edges stay on the window's, its middle in the middle. Fullscreen
     /// stretches as authored, which matches the game within a pixel.
     fn evened(mut self, mode: ScreenMode) -> Self {
-        if self.split == [1.0, 1.0] || self.virtual_size[1] <= 0.0 {
+        if self.split == RealVector2d::ONE || self.virtual_size.j <= 0.0 {
             return self;
         }
-        let [_, _, width, height] = super::chud_layout::safe_area([mode.aspect(), 1.0], &self);
+        let area = super::chud_layout::safe_area(RealVector2d { i: mode.aspect(), j: 1.0 }, &self);
+        let (width, height) = (area.x1 - area.x0, area.y1 - area.y0);
         if width > 0.0 && height > 0.0 {
-            self.virtual_size[0] = (self.virtual_size[1] * width / height).round();
+            self.virtual_size.i = (self.virtual_size.j * width / height).round();
         }
         self
     }
@@ -251,7 +241,7 @@ impl HudGlobals {
                 let high = high(mode);
                 finish(Curvature {
                     modes: ScreenModes::of(&[mode]),
-                    virtual_size: [(high * mode.aspect()).round(), high],
+                    virtual_size: RealVector2d { i: (high * mode.aspect()).round(), j: high },
                     title_safe: 0.0,
                     ..Curvature::flat()
                 })
@@ -375,7 +365,7 @@ fn skin_colors(skin: &ChudSkinInfo, game: GameId) -> Vec<(&'static str, [f32; 4]
 
 /// One `curvature infos` element, with what its skin and the globals add.
 fn curvature(info: &ChudCurvatureInfo, sensor_squash: f32, spacing: GlobalsSpacing, grenade_spacing: f32) -> Curvature {
-    let virtual_size = [info.virtual_width as f32, info.virtual_height as f32];
+    let virtual_size = RealVector2d { i: info.virtual_width as f32, j: info.virtual_height as f32 };
     // Halo 3 bends by a sphere, the others by nine points.
     let sphere = info
         .source_fov_y
@@ -395,7 +385,7 @@ fn curvature(info: &ChudCurvatureInfo, sensor_squash: f32, spacing: GlobalsSpaci
                 info.curvature_point_cr_1_0,
                 info.curvature_point_br_1_1,
             ]
-            .map(|point| point.map_or([0.0; 2], |point| [point.x, point.y]))
+            .map(Option::unwrap_or_default)
         },
         Sphere::points,
     );
@@ -404,15 +394,18 @@ fn curvature(info: &ChudCurvatureInfo, sensor_squash: f32, spacing: GlobalsSpaci
         modes: ScreenModes::of_flags(&info.supported_res_flags),
         points,
         virtual_size,
-        safe_frame: [info.global_safe_frame_fraction_horizontal, info.global_safe_frame_fraction_vertical],
-        ding: [share(info.safe_frame_horizontal_ding, virtual_size[0]), share(info.safe_frame_vertical_ding, virtual_size[1])],
-        split: [1.0, 1.0],
-        sensor_origin: [info.sensor_origin.x, info.sensor_origin.y],
+        safe_frame: RealVector2d { i: info.global_safe_frame_fraction_horizontal, j: info.global_safe_frame_fraction_vertical },
+        ding: RealVector2d {
+            i: share(info.safe_frame_horizontal_ding, virtual_size.i),
+            j: share(info.safe_frame_vertical_ding, virtual_size.j),
+        },
+        split: RealVector2d::ONE,
+        sensor_origin: info.sensor_origin,
         sensor_squash,
-        crosshair: [0.0, 0.0],
+        crosshair: RealVector2d::ZERO,
         sphere,
         title_safe: 0.1,
-        anchor_inset: [0.0; 2],
+        anchor_inset: RealVector2d::ZERO,
         message_downs: Some([
             info.state_message_v_offset,
             info.bottom_state_v_offset,
@@ -420,8 +413,8 @@ fn curvature(info: &ChudCurvatureInfo, sensor_squash: f32, spacing: GlobalsSpaci
             info.message_anchor_v_offset,
         ]),
         message_across: Some(info.message_anchor_h_offset),
-        pda: info.pda_message_horizontal_offset.zip(info.pda_message_vertical_offset).map(<[f32; 2]>::from),
-        fireteam: info.fireteam_state_h_offset.zip(info.fireteam_state_v_offset).map(<[f32; 2]>::from),
+        pda: info.pda_message_horizontal_offset.zip(info.pda_message_vertical_offset).map(|(x, y)| RealPoint2d { x, y }),
+        fireteam: info.fireteam_state_h_offset.zip(info.fireteam_state_v_offset).map(|(x, y)| RealPoint2d { x, y }),
         grenade_spacing,
         spacing: Some(spacing),
     }
@@ -446,7 +439,8 @@ pub fn read_hud_globals(loader: &TagLoader, skin: usize) -> HudGlobals {
     let crosshair_location = super::chud_sources::game_globals(loader)
         .and_then(|tag| decode_block::<GameGlobalsPlayerControl>(tag.root(), "player control", game).0.into_iter().next())
         .and_then(|control| control.crosshair_location)
-        .map_or([0.0; 2], |location| [location.x, location.y]);
+        .unwrap_or_default()
+        .as_vector();
     let skins = globals.skins.len();
     let Some(skin) = globals.skins.get(skin).or_else(|| globals.skins.first()) else {
         return HudGlobals { shader_files, crosshair_location, ..HudGlobals::default() };

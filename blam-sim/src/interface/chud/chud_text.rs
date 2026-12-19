@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blam_tags::game::GameId;
+use blam_tags::math::RealVector2d;
 
 use super::chud_bitmaps::WidgetImage;
 use super::chud_definitions::{HudDefinition, TextFormat, WidgetKind};
@@ -203,11 +204,12 @@ impl HudText {
             repeat_y: false,
             scale: [1.0, 1.0],
         });
+        let size = RealVector2d { i: width as f32 * units, j: height as f32 * units };
         Some(WidgetImage {
             bitmap: (Arc::new(image), ImageTexels::Linear, None),
             uv: [1.0, 1.0, 0.0, 0.0],
-            size: [width as f32 * units, height as f32 * units],
-            reach: [width as f32 * units, height as f32 * units],
+            size,
+            reach: size,
             meter_rounds: None,
         })
     }

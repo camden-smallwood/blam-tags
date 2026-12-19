@@ -5,7 +5,72 @@
 use std::ops::Mul;
 
 use super::real_math::{cross, dot, length};
-use super::{RealEulerAngles3d, RealPoint3d, RealQuaternion, RealVector3d};
+use super::{RealEulerAngles3d, RealPoint2d, RealPoint3d, RealQuaternion, RealVector2d, RealVector3d};
+
+//================================================================================
+// RealAffine2d
+//================================================================================
+
+/// A 2D affine transform, by where it takes the unit square: its corner
+/// `(0, 0)` to `position`, its edge across along `across` and its edge down
+/// along `down`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RealAffine2d {
+    pub across: RealVector2d,
+    pub down: RealVector2d,
+    pub position: RealPoint2d,
+}
+
+impl RealAffine2d {
+    /// Where `point` lands.
+    pub fn apply(&self, point: RealPoint2d) -> RealPoint2d {
+        RealPoint2d {
+            x: self.across.i * point.x + self.down.i * point.y + self.position.x,
+            y: self.across.j * point.x + self.down.j * point.y + self.position.y,
+        }
+    }
+
+    /// Its two rows, `(across, down, position)` along x then y, as a shader's
+    /// constants hold it.
+    pub fn rows(&self) -> [[f32; 3]; 2] {
+        [[self.across.i, self.down.i, self.position.x], [self.across.j, self.down.j, self.position.y]]
+    }
+
+    /// The area it takes the unit square to, negative where it turns it over.
+    pub fn determinant(&self) -> f32 { self.across.i * self.down.j - self.down.i * self.across.j }
+
+    /// The point that lands on `point`, unless it flattens the plane (its
+    /// determinant within `least` of nothing).
+    pub fn invert(&self, point: RealPoint2d, least: f32) -> Option<RealPoint2d> {
+        let determinant = self.determinant();
+        if determinant.abs() < least {
+            return None;
+        }
+        let from = point - self.position;
+        Some(RealPoint2d {
+            x: (self.down.j * from.i - self.down.i * from.j) / determinant,
+            y: (self.across.i * from.j - self.across.j * from.i) / determinant,
+        })
+    }
+
+    /// Turned over in place across (`flip[0]`) and down: the unit square's
+    /// point (u, v) lands where (1 - u, v) did.
+    pub fn flipped(mut self, flip: [bool; 2]) -> Self {
+        for (edge, flipped) in [&mut self.across, &mut self.down].into_iter().zip(flip) {
+            if flipped {
+                self.position = self.position + *edge;
+                *edge = -*edge;
+            }
+        }
+        self
+    }
+
+    /// Where the unit square's corners land: top left, top right, bottom
+    /// right and bottom left.
+    pub fn corners(&self) -> [RealPoint2d; 4] {
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|corner| self.apply(corner.into()))
+    }
+}
 
 //================================================================================
 // Matrix4 — affine 4×4 transform (column-vector convention, `M * v`)

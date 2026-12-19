@@ -2,6 +2,7 @@
 //! sits on the virtual screen.
 
 use blam_tags::bitmap::{Bitmap, BitmapDefinition, SamplerKind};
+use blam_tags::math::RealVector2d;
 
 use crate::bitmaps::bitmap_images::{Gen3Bitmap, Image};
 use crate::tag_files::tag_fields::has_flag;
@@ -24,10 +25,10 @@ pub struct WidgetImage {
     /// Its size on the virtual screen: the sprite's size in texels, or a
     /// half or third of it in a bitmap made double or triple sized (as the
     /// HUD's meters and reticles are, to stay sharp as they grow).
-    pub size: [f32; 2],
+    pub size: RealVector2d,
     /// What its origin reaches across: its size, less the sheet's
     /// `sprite spacing` on each side for a sprite cut from a sheet.
-    pub reach: [f32; 2],
+    pub reach: RealVector2d,
     /// For a meter's ticks, numbered in the bitmap's blue channel, how many
     /// whole ones it shows: the rounds it holds.
     pub meter_rounds: Option<u32>,
@@ -127,7 +128,7 @@ pub fn widget_frame(
         None => sprite.map_or([0.0, 1.0, 0.0, 1.0], |sprite| sprite.rect()),
     };
     let bitmap = read_hud_bitmap(loader, path, i16::try_from(index).ok()?)?;
-    let size = [(right - left) * width / texels_per_unit, (bottom - top) * height / texels_per_unit];
+    let size = RealVector2d { i: (right - left) * width / texels_per_unit, j: (bottom - top) * height / texels_per_unit };
     // A sprite's origin reaches only across its ink, not the padding the
     // sheet keeps around it (`sprite spacing` texels a side, before the
     // bitmap's own sizing): measured in game, the DMR scope's needle and
@@ -136,7 +137,7 @@ pub fn widget_frame(
         (Some(_), None) => tag.root().read_int_any("sprite spacing").map_or(0.0, |spacing| spacing as f32) * 2.0,
         _ => 0.0,
     };
-    let reach = size.map(|side| (side - padding).max(0.0));
+    let reach = RealVector2d::from_fn(|axis| (size[axis] - padding).max(0.0));
     Some(WidgetImage {
         bitmap,
         uv: [right - left, bottom - top, left, top],

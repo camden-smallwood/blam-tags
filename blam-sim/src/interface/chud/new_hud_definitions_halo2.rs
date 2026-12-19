@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use blam_tags::game::GameId;
-use blam_tags::math::{Point2d, RealPoint2d};
+use blam_tags::math::{Point2d, RealPoint2d, RealVector2d};
 use blam_tags::tag_function::FunctionEncoding;
 use blam_tags::{TagFile, TagFunction};
 use blam_tags_definitions::classic::new_hud_definition as nhdt;
@@ -111,16 +111,16 @@ fn bitmap_widget(widget: &nhdt::HudBitmapWidgetsStruct, index: usize, mode: Scre
         anchor: anchor.to_owned(),
         // A share of the sprite from its top left, where Reach's origin runs
         // -1 to 1.
-        origin: [registration.x * 2.0 - 1.0, registration.y * 2.0 - 1.0],
-        offset: [f32::from(offset.x), f32::from(offset.y)],
-        scale: [0.0; 2],
+        origin: registration.as_vector() * 2.0 - RealVector2d::ONE,
+        offset: RealVector2d { i: f32::from(offset.x), j: f32::from(offset.y) },
+        scale: RealVector2d::ZERO,
         index,
         templated: false,
         write: Some(Arc::new(PlacementWrite {
             offset: format!("{name} offset"),
             origin: Some(format!("{name} registration point")),
-            sign: [1.0, 1.0],
-            shift: [0.0, 0.0],
+            sign: RealVector2d::ONE,
+            shift: RealVector2d::ZERO,
         })),
     };
     let placements = vec![
@@ -173,24 +173,24 @@ fn text_widget(widget: &nhdt::HudTextWidgetsStruct, index: usize, mode: ScreenMo
     // Text has no registration point: its justification is where its offset
     // holds it, its top left, top middle or top right.
     let origin = match widget.justification.get() {
-        Some(Justification::Center) => [0.0, -1.0],
-        Some(Justification::Right) => [1.0, -1.0],
-        _ => [-1.0, -1.0],
+        Some(Justification::Center) => RealVector2d { i: 0.0, j: -1.0 },
+        Some(Justification::Right) => RealVector2d { i: 1.0, j: -1.0 },
+        _ => -RealVector2d::ONE,
     };
     let place = |index, modes, name: &str, offset: Point2d, scale: f32| Placement {
         modes,
         anchor: anchor.to_owned(),
         origin,
-        offset: [f32::from(offset.x), f32::from(offset.y)],
+        offset: RealVector2d { i: f32::from(offset.x), j: f32::from(offset.y) },
         // Text has a size of its own; sprites don't.
-        scale: [scale; 2],
+        scale: RealVector2d::ONE * scale,
         index,
         templated: false,
         write: Some(Arc::new(PlacementWrite {
             offset: format!("{name} offset"),
             origin: None,
-            sign: [1.0, 1.0],
-            shift: [0.0, 0.0],
+            sign: RealVector2d::ONE,
+            shift: RealVector2d::ZERO,
         })),
     };
     let placements = vec![
@@ -359,12 +359,12 @@ fn read_states(state: &nhdt::HudWidgetStateDefinitionStruct2) -> States {
 /// its window in each.
 pub fn h2_hud_globals() -> HudGlobals {
     HudGlobals::flat(units_high, |screen| {
-        let high = screen.virtual_size[1];
+        let high = screen.virtual_size.j;
         let inset = if high < UNITS_HIGH { ANCHOR_INSET * SPLIT_ART } else { ANCHOR_INSET };
         Curvature {
-            anchor_inset: [inset; 2],
-            sensor_origin: [inset, high - inset],
-            crosshair: [0.0, CROSSHAIR_DROP * high / UNITS_HIGH],
+            anchor_inset: RealVector2d::ONE * inset,
+            sensor_origin: RealPoint2d { x: inset, y: high - inset },
+            crosshair: RealVector2d { i: 0.0, j: CROSSHAIR_DROP * high / UNITS_HIGH },
             ..screen
         }
     })

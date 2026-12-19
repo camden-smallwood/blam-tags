@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use blam_tags::TagFile;
 use blam_tags::game::GameId;
-use blam_tags::math::{ArgbColor, RgbColor};
+use blam_tags::math::{ArgbColor, RealPoint2d, RealVector2d, RgbColor};
 use blam_tags_definitions::classic::grenade_hud_interface as grhi;
 use blam_tags_definitions::classic::hud_number::HudNumberBlockStruct;
 use blam_tags_definitions::classic::unit_hud_interface as unhi;
@@ -49,7 +49,7 @@ const UNITS_HIGH: f32 = 960.0;
 /// holds it: `hud_globals`' `anchor offset` (0 by 120 in the shipped tag) and
 /// its width and height scales (0) are its messaging parameters, where pickup
 /// messages go.
-const ANCHOR_INSET: [f32; 2] = [88.0, 68.0];
+const ANCHOR_INSET: RealVector2d = RealVector2d { i: 88.0, j: 68.0 };
 
 /// How a CE element draws.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +70,7 @@ pub enum CeLook {
 pub fn ce_hud_globals() -> HudGlobals {
     HudGlobals::flat(|_| UNITS_HIGH, |screen| Curvature {
         anchor_inset: ANCHOR_INSET,
-        sensor_origin: [ANCHOR_INSET[0], UNITS_HIGH - ANCHOR_INSET[1]],
+        sensor_origin: RealPoint2d { x: ANCHOR_INSET.i, y: UNITS_HIGH - ANCHOR_INSET.j },
         ..screen
     })
 }
@@ -151,8 +151,8 @@ pub fn load_ce_hud_tag(loader: &TagLoader, path: &str) -> Option<Arc<TagFile>> {
 /// scale.
 #[derive(Clone, Copy)]
 struct Spot {
-    offset: [f32; 2],
-    scale: [f32; 2],
+    offset: RealVector2d,
+    scale: RealVector2d,
 }
 
 /// The [`Spot`] an element's fields give, the `suffix`ed ones where the tag
@@ -164,8 +164,8 @@ macro_rules! spot {
     };
     ($element:expr, $offset:ident, $width:ident, $height:ident) => {
         Spot {
-            offset: [f32::from($element.$offset.x), f32::from($element.$offset.y)],
-            scale: [$element.$width, $element.$height],
+            offset: RealVector2d { i: f32::from($element.$offset.x), j: f32::from($element.$offset.y) },
+            scale: RealVector2d { i: $element.$width, j: $element.$height },
         }
     };
 }
@@ -288,9 +288,9 @@ impl Hud {
             ..TextFormat::default()
         };
         let mut placement = place(anchor, number.spot);
-        placement.offset[0] -= self.digit_cell;
+        placement.offset.i -= self.digit_cell;
         if let Some(write) = &mut placement.write {
-            Arc::make_mut(write).shift[0] += self.digit_cell;
+            Arc::make_mut(write).shift.i += self.digit_cell;
         }
         let mut base = Base {
             name: name.to_owned(),
@@ -476,7 +476,7 @@ impl Hud {
     /// it draws black.
     fn scope_mask(&mut self, index: usize, effect: &wphi::GlobalHudScreenEffectDefinitionStruct) {
         let mask = Sprite {
-            spot: Spot { offset: [0.0; 2], scale: [0.0; 2] },
+            spot: Spot { offset: RealVector2d::ZERO, scale: RealVector2d::ZERO },
             bitmap: named(if self.split { &effect.mask_splitscreen.path } else { &effect.mask_fullscreen.path }),
             look: CeLook::Tint([0.0, 0.0, 0.0, 1.0]),
             sequence: 0,
@@ -567,8 +567,7 @@ fn place(anchor: &str, spot: Spot) -> Placement {
     // A crosshair centres on the screen's middle; another element anchored
     // there hangs from its sprite's top left.
     let centred = anchor == "center";
-    let origin = if centred { [-1.0, -1.0] } else if anchor == "crosshair" { [0.0, 0.0] } else { [x, y] };
-    let offset = spot.offset;
+    let origin = if centred { -RealVector2d::ONE } else if anchor == "crosshair" { RealVector2d::ZERO } else { RealVector2d { i: x, j: y } };
     // Inward from the right edge is left.
     let inward = |axis: f32, value: f32| if axis > 0.0 { -value } else { value };
     Placement {
@@ -576,15 +575,15 @@ fn place(anchor: &str, spot: Spot) -> Placement {
         modes: ScreenModes::ALL,
         anchor: if centred { "crosshair".to_owned() } else { anchor },
         origin,
-        offset: [inward(x, offset[0]), offset[1]],
+        offset: RealVector2d { i: inward(x, spot.offset.i), j: spot.offset.j },
         scale: spot.scale,
         index: 0,
         templated: false,
         write: Some(Arc::new(PlacementWrite {
             offset: "anchor offset".to_owned(),
             origin: None,
-            sign: [if x > 0.0 { -1.0 } else { 1.0 }, 1.0],
-            shift: [0.0, 0.0],
+            sign: RealVector2d { i: if x > 0.0 { -1.0 } else { 1.0 }, j: 1.0 },
+            shift: RealVector2d::ZERO,
         })),
     }
 }
