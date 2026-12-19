@@ -59,7 +59,9 @@
 //!    `position`).
 //! 5. `build_group_buffers` (X `0x833BDF90`) writes each vertex as its
 //!    position (UHenDN3 against the group's bounds) and its `color` dword
-//!    unchanged; `HDR scaler` is not read. The colour is ARGB: the shader
+//!    unchanged; Reach MCC Tool `0x140BDDE90` likewise copies the dword
+//!    from source vertex `+12` without interpreting it. `HDR scaler` is
+//!    not read. The colour is ARGB: the shader
 //!    reads `rgb · 2^(a · 63.75 − 31.75)` for a polygon, `(u, v, tile, √(hdr /
 //!    128))` for a card.
 //! 6. `finalize_instances` (X `0x833BEC38`): per sbsp instance whose

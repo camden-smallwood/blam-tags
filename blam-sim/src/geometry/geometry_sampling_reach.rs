@@ -25,8 +25,10 @@ use crate::physics::collision_bsp::CollisionTestFlags;
 use crate::physics::collision_instanced_geometry::to_local;
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
-use crate::scenario::scenario_lightmap_reach::{DIFFUSE_TABLE, DIRECTION_LUT, ReachBspLighting, ReachInstanceLighting, ReachSkyLighting, SKY_ANALYTICAL_LIGHT, VmfTerms, decode_dual_vmf_texel, direction_lut_read, fetch_per_vertex_bytes, reach_bsp_lighting, reach_probe, reach_sky_lighting};
+use crate::scenario::scenario_lightmap::LightmapRecord;
+use crate::scenario::scenario_lightmap_reach::{DIFFUSE_TABLE, DIRECTION_LUT, ReachBspLighting, ReachSkyLighting, SKY_ANALYTICAL_LIGHT, VmfTerms, decode_dual_vmf_texel, direction_lut_read, fetch_per_vertex_bytes, reach_bsp_lighting, reach_probe, reach_sky_lighting};
 use crate::scenario::scenario_zone_state::Level;
+use crate::structures::structures::LightmappingPolicy;
 use crate::tag_files::BackendTags;
 use blam_tags_definitions::runtime::TagReference;
 
@@ -373,6 +375,27 @@ fn per_vertex_terms(bs: &ReachBspSampling, block: u16, probe: usize) -> Option<V
     Some(per_vertex_sample_terms(fetch_per_vertex_bytes(&buffer.bytes, probe)?, buffer.hdr_scale))
 }
 
+/// Sapien `0x1405278F0` chooses the sample by the placement's lightmapping
+/// policy. For a single probe, `0x1405287A0` expands all sixteen stored
+/// halves and `c_geometry_sampler::sample` (`0x14052A320`) gets the light
+/// from the instance record at +8. The draw's modified mask and light ID
+/// are for the shader alone.
+fn instance_sample(
+    policy: LightmappingPolicy,
+    record: &LightmapRecord,
+    probes: &[crate::geometry::lightprobe_definitions::StoredProbe],
+    vertex: impl FnOnce(u16) -> Option<VmfTerms>,
+    pixel: impl FnOnce() -> Option<VmfTerms>,
+) -> Option<(VmfTerms, i32)> {
+    let terms = match policy {
+        LightmappingPolicy::SingleProbe => reach_probe(probes.get(usize::from(record.probe_block?))?)?.0,
+        LightmappingPolicy::PerVertex => vertex(record.pervertex_block?)?,
+        LightmappingPolicy::PerPixelShared if record.lightprobe_texture_array_index != -1 => pixel()?,
+        _ => return None,
+    };
+    Some((terms, record.analytical_light_index))
+}
+
 /// An instance hit with no lighting data (no per-vertex probe, no probe, no
 /// lightmap UVs): the game logs "sampled from something with no lighting
 /// data?" and returns a success lit by the sky object (Reach Sapien
@@ -448,7 +471,7 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
         sun: 0.0,
     };
     let (Some(bs), Some(maps)) = (sampling.bsp(hit.bsp), mappings.bsp(hit.bsp)) else { return (ReachSampleOutcome::HitButFailure, None) };
-    if loaded.lightmap.is_none() {
+    let Some(lm) = loaded.lightmap.as_ref() else {
         return match reach_sky_sample(sampling, default_sky) {
             Some((terms, light)) => {
                 out.terms = terms;
@@ -458,7 +481,7 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
             }
             None => (ReachSampleOutcome::HitButFailure, None),
         };
-    }
+    };
     let sbsp = &loaded.structure;
     let meshes = &loaded.geometry.meshes;
     let pt = [hit.point.x, hit.point.y, hit.point.z];
@@ -488,20 +511,20 @@ pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSam
                 let (f, l, u) = ([m.forward.i, m.forward.j, m.forward.k], [m.left.i, m.left.j, m.left.k], [m.up.i, m.up.j, m.up.k]);
                 n[0] * f[k] + n[1] * l[k] + n[2] * u[k]
             }));
-            let Some(&(lighting, analytical)) = bs.lighting.instances.get(i) else { return (ReachSampleOutcome::HitButFailure, None) };
-            out.analytical_light_index = analytical;
-            let terms = match lighting {
-                ReachInstanceLighting::PerVertex { block, .. } => per_vertex_terms(bs, block, tri[per_vertex_corner(s, t)]),
-                ReachInstanceLighting::Probe { terms, .. } => Some(terms),
-                ReachInstanceLighting::PerPixel => loaded.lightmap.as_ref().and_then(|lm| lm.per_instance_uvs.get(i)).and_then(|u| {
+            let Some(record) = lm.instances.get(i) else { return (ReachSampleOutcome::HitButFailure, None) };
+            let sample = instance_sample(
+                info.lightmapping_policy, record, &lm.stored_probes,
+                |block| per_vertex_terms(bs, block, tri[per_vertex_corner(s, t)]),
+                || {
+                    let u = lm.per_instance_uvs.get(i)?;
                     let [a, b, c] = tri.map(|k| u.uvs.get(k).copied());
                     let (a, b, c) = (a?, b?, c?);
                     texel_terms(bs, [shade(a.x, b.x, c.x, s, t), shade(a.y, b.y, c.y, s, t)])
-                }),
-                ReachInstanceLighting::Default => None,
-            };
-            match terms {
-                Some(terms) => {
+                },
+            );
+            match sample {
+                Some((terms, analytical)) => {
+                    out.analytical_light_index = analytical;
                     out.terms = terms;
                     out.sun = terms[2][3];
                     (ReachSampleOutcome::Success, Some(out))
@@ -631,6 +654,22 @@ pub fn reach_sky_lighting_at_point(level: &Level, sampling: &ReachSampling, poin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_sampling_preserves_the_baked_probe_and_the_records_analytical_light() {
+        use crate::geometry::lightprobe_definitions::{DualVmfProbe, StoredProbe};
+        use blam_tags::math::floating_point_tools::f32_to_half;
+        let mut source = DualVmfProbe { analytical_light_index: SKY_ANALYTICAL_LIGHT, ..Default::default() };
+        source.vmf[3] = f32_to_half(0.25);
+        source.vmf[11] = f32_to_half(0.5);
+        let record = LightmapRecord { probe_block: Some(0), analytical_light_index: 42, ..Default::default() };
+        let probes = [StoredProbe::Reach(source)];
+        let (terms, light) = instance_sample(LightmappingPolicy::SingleProbe, &record, &probes, |_| unreachable!(), || unreachable!()).unwrap();
+        assert_eq!((terms[0][3], terms[2][3], light), (0.25, 0.5, 42));
+        assert!(instance_sample(LightmappingPolicy::PerVertex, &record, &probes, |_| unreachable!(), || unreachable!()).is_none());
+        let pixel = [[0.125; 4]; 4];
+        assert_eq!(instance_sample(LightmappingPolicy::PerPixelShared, &record, &probes, |_| unreachable!(), || Some(pixel)), Some((pixel, 42)));
+    }
 
     #[test]
     fn the_air_probe_blend_weights_by_inverse_cube() {

@@ -749,6 +749,13 @@ pub fn level_uniform(name: &str, level: &ReachLevelBindings, lighting: InstanceL
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The paired Sword Slayer diagnostic replays the old probe constants
+    /// for just its selected structure placement.
+    pub(crate) static LEGACY_STRUCTURE_PROBE: std::cell::Cell<Option<(u32, ReachObjectLighting)>> = const { std::cell::Cell::new(None) };
+}
+
 /// Level instances' analytical lights ([`ReachMaterial::set_instance_lights`]):
 /// scene instance → light table index, and which table entries are omni
 /// uber lights (`is_uber_light_directional` 0, the light's byte +24 in
@@ -1577,13 +1584,16 @@ impl ReachMaterial {
         let lighting = instance.map_or(InstanceLighting::None, |instance| instance.lighting);
         let instance_lights = self.instance_lights.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let own = instance_lights.as_ref().and_then(|map| map.by_instance.get(&draw.instance).copied());
-        let omni = matches!(lighting, InstanceLighting::PerVertex { .. } | InstanceLighting::PerPixel { .. })
-            && own.is_some_and(|index| instance_lights.as_ref().is_some_and(|map| map.omni.contains(&index)));
+        let omni = own.is_some_and(|index| instance_lights.as_ref().is_some_and(|map| map.omni.contains(&index)));
         let index = match lighting {
             InstanceLighting::Probe(index) => Some(index),
             _ => own.or_else(|| self.level.as_ref().and_then(|level| level.sky_light)),
         };
         let light = index.and_then(|index| lights.as_deref().and_then(|lights| lights.get(index as usize)));
+        #[cfg(test)]
+        let legacy = LEGACY_STRUCTURE_PROBE.with(|held| held.get().filter(|(id, _)| *id == draw.instance).map(|(_, light)| light));
+        #[cfg(test)]
+        let (light, omni) = (legacy.as_ref().or(light), omni && legacy.is_none());
         let view = draw.view;
         let stops = f32::from_bits(self.stops.load(Ordering::Relaxed));
         // A level object's light as its draw sets it: the chocolate

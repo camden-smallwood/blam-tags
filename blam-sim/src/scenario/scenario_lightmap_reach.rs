@@ -19,7 +19,7 @@
 //!   `0x14080ABF0`);
 //! - per instance: per vertex, single probe, per pixel or none, in the order
 //!   `update_cluster_instance_stream_and_determine_lighting_attributes` tests
-//!   them (X `0x826f0d78`, M `0x14080CF80`).
+//!   them (X `0x826f0d78`, M `0x14080CF80`, Sapien `0x140B67CA0`).
 //!
 //! Ares (`render/render_structure.cpp`, `render/lighting_interface.cpp`)
 //! gives the Halo 3 shape of these functions; Reach's own bodies (the reports'
@@ -33,7 +33,7 @@ use crate::geometry::geometry_sampling::StoredTexels;
 use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::geometry::lightprobe_definitions::{DualVmfProbe, StoredProbe};
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, PerVertexBlock, PerVertexEncoding};
+use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecord, PerVertexBlock, PerVertexEncoding};
 use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::unit_unless_under_1e_4;
 
@@ -256,7 +256,8 @@ pub enum ReachInstanceLighting {
     /// `pervertex block index` valid and its buffer built: bind block
     /// `block` at slot 17, `per_vertex_lighting_offset = (0, hdr_scale)`.
     PerVertex { block: u16, hdr_scale: f32 },
-    /// `probe block index` valid: the probe's terms as the four constants.
+    /// `probe block index` valid: the probe's terms as the four constants,
+    /// with the structure path's analytical-light mask and enable.
     Probe { probe: u16, terms: VmfTerms },
     /// The lightmap geometry's per-instance UV set for this instance is the
     /// lightmap-UV stream.
@@ -288,7 +289,9 @@ pub struct ReachBspLighting {
     pub per_vertex: Vec<Option<PerVertexBuffer>>,
     /// Per cluster.
     pub clusters: Vec<Option<ClusterPerVertex>>,
-    /// Per instance, with its record's `analytical light index` (0 = none).
+    /// Per instance and the analytical light for that path (0 = none).
+    /// A single probe names its own light; the lightmap streams use the
+    /// instance record's light.
     pub instances: Vec<(ReachInstanceLighting, i32)>,
 }
 
@@ -329,19 +332,39 @@ pub fn reach_bsp_lighting(bsp: BspIndex, lightmap: Option<&LightmapBsp>, instanc
     let instances = (0..instance_count)
         .map(|i| {
             let Some(r) = lm.instances.get(i) else { return (ReachInstanceLighting::Default, 0) };
-            let lighting = if let Some((block, hdr_scale)) = buffer(r.pervertex_block) {
-                ReachInstanceLighting::PerVertex { block, hdr_scale }
-            } else if let Some((probe, terms)) = r.probe_block.and_then(|p| Some((p, reach_probe(lm.stored_probes.get(usize::from(p))?)?.0))) {
-                ReachInstanceLighting::Probe { probe, terms }
-            } else if lm.per_instance_uvs.get(i).is_some_and(|u| !u.uvs.is_empty()) {
-                ReachInstanceLighting::PerPixel
-            } else {
-                ReachInstanceLighting::Default
-            };
-            (lighting, r.analytical_light_index)
+            let has_uvs = lm.per_instance_uvs.get(i).is_some_and(|u| !u.uvs.is_empty());
+            instance_light(r, &per_vertex, &lm.stored_probes, has_uvs)
         })
         .collect();
     ReachBspLighting { bsp, per_pixel, per_vertex, clusters, instances }
+}
+
+/// Sapien `0x140B67CA0`: after a valid per-vertex index, an absent or
+/// invalid buffer goes straight to the default sky. Only the branch with
+/// no in-range index considers a probe and then the instance's UV stream.
+fn instance_light(
+    record: &LightmapRecord,
+    per_vertex: &[Option<PerVertexBuffer>],
+    probes: &[StoredProbe],
+    has_uvs: bool,
+) -> (ReachInstanceLighting, i32) {
+    if let Some((block, buffer)) = record.pervertex_block.and_then(|block| Some((block, per_vertex.get(usize::from(block))?))) {
+        return match buffer {
+            Some(buffer) => (ReachInstanceLighting::PerVertex { block, hdr_scale: buffer.hdr_scale }, record.analytical_light_index),
+            None => (ReachInstanceLighting::Default, 0),
+        };
+    }
+    if let Some((probe, (mut terms, analytical))) = record.probe_block.and_then(|probe| Some((probe, reach_probe(probes.get(usize::from(probe))?)?))) {
+        // The structure path does not blend the analytical light into the
+        // lobes as objects do. It keeps the baked mask for an analytical
+        // light, or zeros it when no light is named.
+        terms[2][3] = if analytical != 0 { 1.0 } else { 0.0 };
+        if analytical == 0 {
+            terms[0][3] = 0.0;
+        }
+        return (ReachInstanceLighting::Probe { probe, terms }, analytical);
+    }
+    if has_uvs { (ReachInstanceLighting::PerPixel, record.analytical_light_index) } else { (ReachInstanceLighting::Default, 0) }
 }
 
 // ---------------------------------------------------------------- sky
@@ -370,6 +393,39 @@ pub fn reach_sky_lighting(render_model: &blam_tags::TagStruct<'_>) -> ReachSkyLi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_structure_probe_uses_its_own_analytical_light_and_baked_mask() {
+        let mut source = DualVmfProbe { analytical_light_index: SKY_ANALYTICAL_LIGHT, ..DualVmfProbe::default() };
+        source.vmf[3] = f32_to_half(0.25);
+        source.vmf[4] = f32_to_half(0.75);
+        source.vmf[11] = f32_to_half(0.5);
+        let record = LightmapRecord { probe_block: Some(0), analytical_light_index: 0x10001, ..LightmapRecord::default() };
+        let (with_light, light) = instance_light(&record, &[], &[StoredProbe::Reach(source)], true);
+        let ReachInstanceLighting::Probe { probe, terms } = with_light else { panic!("the probe wins over the UV stream") };
+        assert_eq!(probe, 0);
+        assert_eq!(light, SKY_ANALYTICAL_LIGHT);
+        assert_eq!((terms[0][3], terms[1][0], terms[2][3]), (0.25, 0.75, 1.0));
+
+        // The instance still names a light; only the probe's zero matters.
+        source.analytical_light_index = 0;
+        let (without_light, light) = instance_light(&record, &[], &[StoredProbe::Reach(source)], true);
+        let ReachInstanceLighting::Probe { terms, .. } = without_light else { panic!("an unlit probe still supplies its lobes") };
+        assert_eq!(light, 0);
+        assert_eq!((terms[0][3], terms[1][0], terms[2][3]), (0.0, 0.75, 0.0));
+    }
+
+    #[test]
+    fn a_missing_buffer_for_an_in_range_pervertex_block_uses_the_default_sky() {
+        let mut record = LightmapRecord { pervertex_block: Some(0), probe_block: Some(0), analytical_light_index: 42, ..LightmapRecord::default() };
+        let probe = StoredProbe::Reach(DualVmfProbe::default());
+        let stream = Some(PerVertexBuffer { hdr_scale: 2.0, ..PerVertexBuffer::default() });
+        assert_eq!(instance_light(&record, &[stream], &[probe], true), (ReachInstanceLighting::PerVertex { block: 0, hdr_scale: 2.0 }, 42));
+        assert_eq!(instance_light(&record, &[None], &[probe], true), (ReachInstanceLighting::Default, 0));
+        record.pervertex_block = Some(1);
+        assert!(matches!(instance_light(&record, &[None], &[probe], true), (ReachInstanceLighting::Probe { probe: 0, .. }, 0)));
+        assert_eq!(instance_light(&record, &[None], &[], true), (ReachInstanceLighting::PerPixel, 42));
+    }
 
     #[test]
     fn halves_round_trip_through_real_to_half() {

@@ -12,7 +12,10 @@
 //! the normal from the position's derivatives) for every imposter but the
 //! cards, entry `albedo` (the card: the atlas at `k_ps_texture_imposter_atlas`
 //! through `k_vs_atlas_tile_texcoord_scalar`, clipped at alpha 0.95) for
-//! the cards. Both entries scale by `k_ps_wetness_coefficients.y`, which is
+//! the cards. Sapien `0x140B688E0` selects those two entries, and its
+//! `0x140B686D0` submits the card atlas as image 0 at slot 2, with
+//! `256 / (tile resolution · tile count)` per axis.
+//! Both entries scale by `k_ps_wetness_coefficients.y`, which is
 //! where the exposure comes in: `setup_wetness_constants_special_objects`
 //! (X `0x8275BB78`, M `0x140814A20`) writes `(wet, wet · 1.3 ·
 //! g_current_exposure.x, 1, 1)`, `g_current_exposure` being `g_exposure`
@@ -186,6 +189,9 @@ use crate::render::render_stages::TargetSet;
 use blam_shade::hlsl::emit::Stage;
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, WgpuInterface};
 use blam_tags::tag_file_backends::TagSource;
+
+#[cfg(test)]
+mod lighting_tests;
 
 /// The imposter stage's entry.
 pub const IMPOSTER: EntryName = EntryName("reach_instance_imposter");
