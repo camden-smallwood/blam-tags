@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use crate::game::GameId;
 use crate::monolithic::MonolithicCache;
+use crate::tag_files::tag_files_sync::TagFileStamp;
 use crate::tag_files::tag_key::{StoreId, TagVersion};
 use crate::tag_files::tag_payload::TagBytes;
 use crate::tag_files::tag_skim::SkimmedFile;
@@ -370,6 +371,23 @@ impl TagSource {
         })
     }
 
+    /// Stamp the same bytes the parser consumes when the instance table
+    /// needs to recognize a metadata-only change later.
+    fn load_loose_tag(
+        &self, tag: &TagFileName, game: Option<GameId>, definitions_root: &Path, stamped: bool,
+    ) -> Result<(Arc<TagFile>, Option<TagFileStamp>), TagFilesError> {
+        let path = self.tag_file_to_read(tag)?;
+        (|| {
+            let metadata = stamped.then(|| std::fs::metadata(&path)).transpose()?;
+            let bytes = std::fs::read(&path)?;
+            let stamp = metadata.map(|metadata| TagFileStamp::of(&metadata, &bytes));
+            let parsed =
+                single_tag_file_backend::parse_loose_tag_vec(bytes, tag.group_tag, Some(&tag.group_name), game, definitions_root)?;
+            Ok((Arc::new(parsed), stamp))
+        })()
+        .map_err(backend_error)
+    }
+
     /// The pack the tag `tag` is read from, and its path in it.
     #[cfg(feature = "iostore")]
     fn mounted_member(&self, tag: &TagFileName) -> Result<(&MountedContainer, &str), TagFilesError> {
@@ -421,13 +439,7 @@ impl TagFilesBackend for TagSource {
         let extension = tag.group_name.as_str();
         match self {
             TagSource::LooseFolder { game, definitions_root, .. } => {
-                let path = self.tag_file_to_read(tag)?;
-                (|| {
-                    let bytes = std::fs::read(&path)?;
-                    single_tag_file_backend::parse_loose_tag_vec(bytes, tag.group_tag, Some(extension), *game, definitions_root)
-                })()
-                .map(Arc::new)
-                .map_err(backend_error)
+                self.load_loose_tag(tag, *game, definitions_root, false).map(|(tag, _)| tag)
             }
             TagSource::SingleFile { .. } => {
                 let path = self.tag_file_to_read(tag)?;
@@ -456,6 +468,18 @@ impl TagFilesBackend for TagSource {
                     .map(Arc::new)
                     .map_err(|error| TagFilesError::Unreadable(format!("read {reference}.{extension} failed: {error}").into()))
             }
+        }
+    }
+
+    fn load_stamped_from_backend(
+        &self,
+        tag: &TagFileName,
+    ) -> Result<(Arc<TagFile>, Option<TagFileStamp>), TagFilesError> {
+        match self {
+            TagSource::LooseFolder { game, definitions_root, .. } => {
+                self.load_loose_tag(tag, *game, definitions_root, true)
+            }
+            _ => self.load_from_backend(tag).map(|tag| (tag, None)),
         }
     }
 

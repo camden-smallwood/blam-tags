@@ -390,13 +390,20 @@ impl Instances {
         let checked = read_checked(ask);
         drop(pass);
         let missed = match checked {
-            Ok(Checked { after, .. }) if now.is_known() && !now.same(&after) => {
+            Ok(Checked { read, after })
+                if (now.is_known() && !now.same(&after))
+                    || (after.is_known()
+                        && read.as_ref().is_ok_and(|(_, stamp)| {
+                            stamp.is_some_and(|stamp| !TagVersion::File(stamp).same(&after))
+                        })) =>
+            {
                 *reads += 1;
                 return (*reads >= READS_OF_A_CHANGING_FILE).then(|| Err(Missed::being_written(ask.tag, after)));
             }
-            Ok(Checked { read: Ok(tag), .. }) => {
-                let tag = owed.loaded(ask, tag, &now, marks, Some(was_held));
-                return Some(Ok(Fetched { tag, version: now, parsed: true }));
+            Ok(Checked { read: Ok((tag, stamp)), .. }) => {
+                let version = stamp.map_or(now, TagVersion::File);
+                let tag = owed.loaded(ask, tag, &version, marks, Some(was_held));
+                return Some(Ok(Fetched { tag, version, parsed: true }));
             }
             Ok(Checked { read: Err(error), .. }) => {
                 Missed { error: TagLoadError::of_store(ask.tag, &error), version: Some(now) }
@@ -456,7 +463,7 @@ impl Instances {
 
 /// What a store read, and the version it gave after it.
 struct Checked {
-    read: Result<Arc<TagFile>, TagFilesError>,
+    read: Result<(Arc<TagFile>, Option<TagFileStamp>), TagFilesError>,
     after: TagVersion,
 }
 
@@ -474,7 +481,7 @@ fn parsed_bytes(tag: &TagFile, version: &TagVersion) -> u64 {
 /// failure, not the job's.
 fn read_checked(ask: &Ask<'_>) -> Result<Checked, TagLoadError> {
     catch_unwind(AssertUnwindSafe(|| {
-        let read = ask.backend.load_from_backend(ask.tag);
+        let read = ask.backend.load_stamped_from_backend(ask.tag);
         Checked { read, after: ask.backend.tag_version(ask.tag) }
     }))
     .map_err(|panic| TagLoadError::of_panic(ask.tag, &*panic))

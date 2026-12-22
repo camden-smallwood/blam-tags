@@ -48,6 +48,7 @@ use std::sync::Arc;
 
 use crate::game::GameId;
 use crate::tag_files::single_tag_file::TagFile;
+use crate::tag_files::tag_files_sync::TagFileStamp;
 use crate::tag_files::tag_key::{StoreId, TagVersion};
 use crate::tag_files::tag_payload::TagBytes;
 use crate::tag_files::tag_skim::SkimmedFile;
@@ -139,6 +140,15 @@ pub trait TagFilesBackend: Send + Sync {
     /// The tag `tag`, opened, read and parsed (`load_from_backend`), with the
     /// game's old field names attached ([`TagFile::use_old_names`]).
     fn load_from_backend(&self, tag: &TagFileName) -> Result<Arc<TagFile>, TagFilesError>;
+
+    /// A raw load with a stamp of the bytes parsed, when the backend can
+    /// supply one. Other backends use the version checked around the load.
+    fn load_stamped_from_backend(
+        &self,
+        tag: &TagFileName,
+    ) -> Result<(Arc<TagFile>, Option<TagFileStamp>), TagFilesError> {
+        self.load_from_backend(tag).map(|tag| (tag, None))
+    }
 
     /// The version the store would give now, without parsing
     /// (`tag_file_exists`, `tag_file_checksum`,
