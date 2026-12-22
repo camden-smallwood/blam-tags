@@ -1,5 +1,5 @@
 //! Halo 4's light cones on the wgpu renderer: the `structure_meta` cones H4-A
-//! carries at their flags (`Halo4LightCone`), each a transparent element
+//! carries at their flags (`LevelLightCone`), each a transparent element
 //! drawn with its `licn`'s material among the level's transparents.
 //!
 //! Read in MCC:
@@ -29,343 +29,211 @@
 //! `vs_size`), fades it by the view angle, and returns `ps_apply_exposure`
 //! of its texture times the colour under the material's blend.
 //!
-//! The game time is the preview's clock. Not read here [deviations, named]:
-//! the atmosphere fog the
-//! effect constants could carry is off (`s_atmosphere_fog_enable` 0, as the
-//! GL preview's effects); the depth fade reads the level's depth through
-//! [`depth_constants`].
+//! The game time is the preview's clock. The material reads the view's real
+//! depth and its own blending mode.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock};
 
-use blam_sim::scenario::scenario_level_assembly_halo4::{Halo4LightCone, LightConeFades, cone_constants};
-
-use crate::decorators::decorators_halo4::share_slot_samplers;
-
-use crate::decorators::decorators_halo4::translated_pass;
-use crate::sky_atm::atmosphere_fog_halo4::fog_layout;
-use crate::render_methods::render_method_submit_halo4::LIT;
-use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
-use crate::render_methods::render_method_submit::Gen3Material;
-use blam_sim::render_methods::render_method_types::{Gen3MaterialDialect, Gen3Value, Gen3Values};
-use blam_sim::render_methods::material_halo4::h4_blend;
-use crate::render_methods::render_method_submit_halo4::resolve_h4_effect_material;
-use blam_sim::render_methods::material_submit_halo4::{DrawnObject, H4Draw, blend_constant};
-use blam_sim::tag_files::tag_loader::TagLoader;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
+use blam_shade::engine_constants::PassScope;
+use blam_sim::math::function_definitions::tag_function_at;
+use blam_sim::render::camera_fx_settings::{ExposureStops, SelfIllum, WHITE_POINT_SCALE};
 use blam_sim::render::render_view::View;
-use crate::render::views::render_player_view::constant_texture;
-use crate::render_methods::render_method_submit::MemberValue;
-use crate::render_methods::render_method_submit::camera_matrices;
-use crate::render_methods::render_method_submit::material_texture;
-use crate::render_methods::render_method_submit::pass_state;
-use crate::render_methods::render_method_submit::sampler_groups;
-use crate::render_methods::render_method_submit::write_member;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::ShaderId;
-use crate::render_methods::render_method_submit::DrawContext;
-use crate::render_methods::render_method_submit::MaterialTexture;
-use blam_tags::math::real_math::Aabb;
-use crate::render::render_instance::DrawableTags;
-use crate::render_methods::render_method_submit::EntryName;
-use blam_sim::visibility::visibility_collection::FadeRange;
-use crate::render::render_instance::Instance;
-use crate::render::render_instance::InstanceLighting;
-use crate::render_methods::render_method_submit::MaterialEntry;
-use crate::render_methods::render_method_submit::MaterialId;
-use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render::render_mesh::MeshDesc;
-use crate::render::render_mesh::MeshEntry;
-use crate::render::render_mesh::MeshId;
-use crate::render::render_mesh::MeshPart;
-use crate::render::render_mesh::PartKind;
-use crate::render_methods::render_method_submit::PassRef;
-use crate::render::render_instance::PickId;
-use crate::render::render_scene::Scene;
-use crate::render::render_mesh::SortPoint;
-use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_stages::TargetRef;
-use blam_shade::interface::WgpuInterface;
+use blam_sim::render_methods::render_method_forms::MethodPlace;
+use blam_sim::render_methods::surface_shader::{SurfaceShader, embedded_shader};
+use blam_sim::scenario::scenario_level_assembly::LevelLightCone;
+use blam_sim::scenario::scenario_level_assembly_halo4::{LightConeFades, cone_constants};
+use blam_tags::TagFunction;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::{Aabb, BoundingSphere, SphereTest, sphere_test};
 
-/// The pick kind of a light cone.
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::render::render_frame_ids::StageId;
+use crate::render::render_frame_slots::Halo4Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
+use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_mesh::{MeshDesc, MeshPart, PartKind, SortPoint};
+use crate::render::render_object_model::PrtKind;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{DrawOverrides, OverrideValue, PassFilter, Read, Select, StageKind, StageView, TargetRef, TargetSet};
+use crate::render::render_structure::LightKind;
+use crate::render::render_transparents::transparents_stage;
+use crate::render::render_visibility::VisibleSet;
+use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
+use crate::render_methods::gen3_entries::{EntrySpec, ShaderEntry, StateRule};
+use crate::render_methods::gen3_material::Gen3Material;
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialId, VertexKind};
+use crate::sky_atm::atmosphere_fog_halo4::fog_layout;
+
 pub const LIGHT_CONE_PICK_KIND: u8 = 13;
+const CONE_ENTRY: EntryName = EntryName("halo4_light_cone");
+const CONE_ROWS: [&str; 5] = ["vs_position", "vs_direction", "vs_color", "vs_size", "vs_angleFadeRangeCutoff"];
+static CONE_ENTRIES: LazyLock<[EntrySpec; 1]> = LazyLock::new(|| [EntrySpec {
+    entry: CONE_ENTRY,
+    shader: ShaderEntry::Technique { name: "_default", vertex_from: Some("screen") },
+    vertex: VertexKind::World,
+    layout: fog_layout().id(),
+    when: |_| true,
+    state: StateRule::Effect,
+    scope: PassScope::Screen,
+}]);
 
-/// `psDepthConstants` for `view`: `ComputeDepthFade` takes the scene's
-/// distance as `1 / ((x + y) − y·d)` from the stored depth `d`; with the
-/// view's `d = −A + B / z` (its projection's z row: `A` = `[2][2]`, `B` =
-/// `[3][2]`), `x = (A + 1)/B`, `y = −1/B`; `z` 1 (whole pixels).
+/// `ComputeDepthFade` reads `1 / (x + y * (1 - depth))`. Use the camera's
+/// real projection (Sapien `0x140BE8F40`), including the finite far plane.
 pub fn depth_constants(view: &View) -> [f32; 4] {
-    let a = view.projection[2][2];
-    let b = view.projection[3][2];
-    if b.abs() < 1e-12 {
+    let [z0, _, z1, w1] = view.depth_to_distance();
+    if z0.abs() < 1e-12 {
         return [0.0, 0.0, 1.0, 0.0];
     }
-    [(a + 1.0) / b, -1.0 / b, 1.0, 0.0]
+    [(z1 + w1) / z0, -w1 / z0, 1.0, 0.0]
 }
 
-/// One `licn`: its resolved material, pass and fades, made once.
-struct ConeDefinition {
-    gen3: Arc<Gen3Material>,
-    blend_mode: blam_tags::render_method::AlphaBlendMode,
-    pass: PassRef,
-    interface: Arc<WgpuInterface>,
-    stages: Arc<[ShaderStage]>,
+#[derive(Clone, Copy)]
+struct Definition {
+    material: MaterialId,
     fades: LightConeFades,
+    blend: u8,
 }
 
-fn read_definition(shaders: &mut H4Shaders, reader: &TagLoader, path: &str) -> Result<ConeDefinition, String> {
-    let tag = reader.load(path, "light_cone", *b"licn").map_err(|e| format!("{path}: {e}"))?;
-    let root = tag.root();
-    let fades = LightConeFades::read(&root);
-    let material = blam_tags::material::Material::from_struct(&root.descend("actual material?").ok_or("no actual material")?);
-    let effect = resolve_h4_effect_material(reader, &material, "screen")?;
-    let blend_mode = effect.blend_mode;
-    let gen3 = Gen3Material {
-        dialect: Gen3MaterialDialect::Halo4(Arc::new(effect.submit)),
-        albedo: None,
-        lit: effect.pass,
-        fringe: None,
-        screen_maps: Vec::new(),
-        decal: false,
-        decal_modulates_specular: false,
-        after_lighting: false,
-        sort_layer: blam_sim::render::render_quads::GlobalSortLayer::Invalid,
-        prt: [None, None, None],
-        camo: None,
-        shadow_generate: None,
-        dynamic_light: None,
-        blend: h4_blend(blend_mode),
-        values: effect.values,
-        textures: effect.textures,
-        change_colors: Vec::new(),
-        animations: Vec::new(),
-        shield: None,
-        decorator: false,
-    };
-    // The material's maps by their sampler states (`sampler_groups`), the
-    // depth (point, clamped) one more, the engine's constant textures one.
-    let groups = sampler_groups(&gen3);
-    let base = groups.iter().map(|(_, id)| id + 1).max().unwrap_or(0);
-    let group = |name: &str| -> u32 {
-        match groups.iter().find(|(known, _)| known == name) {
-            Some((_, id)) => *id,
-            None if name.starts_with("psDepthSampler") => base,
-            None => base + 1,
-        }
-    };
-    let (stages, vertex, fragment, interface) = translated_pass(shaders, &material.shader, &material.shader, "_default", ("screen", "_default"), &[], &group, "halo4 light cone")?;
-    let pass = PassRef { vertex, fragment: Some(fragment), layout: fog_layout().id(), interface: Some(interface.clone()), state: pass_state(LIT, gen3.blend, true) };
-    Ok(ConeDefinition { gen3: Arc::new(gen3), blend_mode, pass, interface, stages: Arc::from(stages), fades })
+fn definition(cx: &MaterialBuild<'_>, tag: &blam_tags_definitions::runtime::TagReference, sink: &mut SceneSink) -> Result<Definition, String> {
+    let loaded = cx.tags.tag(tag).map_err(|error| error.to_string())?;
+    let fades = LightConeFades::read(&loaded.root());
+    let shader = embedded_shader(cx.tags, loaded.key(), &MethodPlace::Embedded(Arc::from("actual material?")));
+    let SurfaceShader::Material(material) = &shader else { return Err("no light cone material".to_owned()) };
+    let blend = material.material.alpha_blend_mode as u8;
+    let passes = Gen3Material::new(cx, &shader, &*CONE_ENTRIES, LightKind::None, PrtKind::None, SurfaceInputs::default())?;
+    let material = sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false });
+    Ok(Definition { material, fades, blend })
 }
 
-/// One cone as a material on its own quad.
-pub struct H4LightConeMaterial {
-    cone: Halo4LightCone,
-    definition: Arc<ConeDefinition>,
-    /// The `intensity curve`'s function.
-    curve: Option<Arc<blam_tags::TagFunction>>,
-    /// The view's exposure (the level's camera fx per cluster).
-    exposure: Arc<crate::render::views::render_player_view_halo4::H4Exposure>,
-}
-
-impl H4LightConeMaterial {
-    fn block(&self, draw: &DrawContext<'_>) -> Vec<u8> {
-        let Some(block) = self.definition.interface.block.as_ref() else { return Vec::new() };
-        let view = draw.view;
-        let mut bytes = vec![0u8; block.size as usize];
-        // A cone that draws nothing collapses to no area (size 0).
-        let curve = self.curve.as_ref().map_or(1.0, |f| f.evaluate(draw.scene.constants.view.time, 1.0));
-        let constants = cone_constants(&self.cone, curve, &self.definition.fades, view.position).unwrap_or_else(|| {
-            let mut none = [[0.0; 4]; 5];
-            none[0] = [self.cone.position[0], self.cone.position[1], self.cone.position[2], 0.0];
-            none[1] = [0.0, 0.0, 1.0, 0.0];
-            none
-        });
-        let vp = view.view_projection();
-        let row = |r: usize| [view.view[0][r], view.view[1][r], view.view[2][r]];
-        let (_, camera_to_world) = camera_matrices(view.forward, row(1), view.position);
-        let mode = self.definition.blend_mode;
-        let drawn = self.definition.gen3.h4().map_or_else(Gen3Values::new, |submit| {
-            let object = DrawnObject { values: None, time: draw.scene.constants.view.time, owner: 0 };
-            submit.draw_values(H4Draw::Lit, &object, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
-        });
-        let floats = |v: [f32; 4]| MemberValue::Value(Gen3Value::Floats(v));
-        for member in &block.members {
-            let value = match member.name.as_str() {
-                "vs_position" => Some(floats(constants[0])),
-                "vs_direction" => Some(floats(constants[1])),
-                "vs_color" => Some(floats(constants[2])),
-                "vs_size" => Some(floats(constants[3])),
-                "vs_angleFadeRangeCutoff" => Some(floats(constants[4])),
-                "vs_view_view_projection_matrix" => Some(MemberValue::Matrix(std::array::from_fn(|i| vp[i / 4][i % 4]))),
-                "vs_view_camera_to_world_matrix" | "ps_camera_to_world_matrix" => Some(MemberValue::Matrix(camera_to_world)),
-                "vs_view_camera_position" | "ps_camera_position" => Some(floats([view.position[0], view.position[1], view.position[2], 0.0])),
-                "vs_view_camera_backward" => Some(floats([-view.forward[0], -view.forward[1], -view.forward[2], 0.0])),
-                // The GL preview's effect constants (`h4::effects::gl::shared_value`).
-                "vs_material_blend_constant" | "ps_material_blend_constant" => Some(floats(blend_constant(mode))),
-                "vs_bungie_exposure" => self.exposure.value("ps_view_exposure").map(MemberValue::Value),
-                "vs_bungie_additive_scale_and_exposure" => self.exposure.value("ps_view_self_illum_exposure").map(MemberValue::Value),
-                "vs_alpha_blend_mode" | "ps_alpha_blend_mode" => Some(floats([f32::from(mode as u8), 0.0, 0.0, 0.0])),
-                "ps_tiling_vpos_offset" => Some(floats([0.0; 4])),
-                "psDepthConstants" => Some(floats(depth_constants(view))),
-                "s_atmosphere_fog_enable" | "s_atmosphere_fog_light_enable" => Some(MemberValue::Value(Gen3Value::Integer(0))),
-                name => drawn.get(name).or_else(|| self.definition.gen3.values.get(name)).cloned().or_else(|| crate::render::views::render_player_view_halo4::h4_level_frame_value(&self.exposure, name)).map(MemberValue::Value),
-            };
-            if let Some(value) = value {
-                write_member(&mut bytes, member, &value);
-            }
-        }
-        bytes
-    }
-}
-
-impl MaterialPasses for H4LightConeMaterial {
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let _ = vertex;
-        (entry == crate::render::views::render_player_view_halo4::TRANSPARENT).then(|| self.definition.pass.clone())
-    }
-
-    fn merges_instances(&self, entry: EntryName) -> bool {
-        let _ = entry;
-        false
-    }
-
-    /// The material's maps; the level's depth for the depth fade.
-    fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
-        let _ = (entry, draw);
-        let mut bindings: Vec<_> = self.definition.interface.textures.iter().collect();
-        bindings.sort_by_key(|binding| binding.binding);
-        let textures = bindings
-            .iter()
-            .map(|binding| {
-                if binding.name.starts_with("psDepthSampler") {
-                    return MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp());
-                }
-                if self.definition.gen3.textures.iter().any(|t| t.uniform == binding.name) {
-                    let (key, source, sampler) = material_texture(&self.definition.gen3, &binding.name, binding.kind, None);
-                    return MaterialTexture { key, sampler, source };
-                }
-                constant_texture(binding.kind, [255; 4])
-            })
-            .collect();
-        share_slot_samplers(&bindings, textures)
-    }
-
-    fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
-        let _ = entry;
-        self.block(draw)
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        self.definition.stages.iter().find(|stage| stage.id() == id).cloned()
-    }
-}
-
-/// The fan's two triangles as a list ([`cone_quad`]).
 pub const CONE_FAN: [u32; 6] = [0, 1, 2, 0, 2, 3];
-
-/// Bytes of one quad vertex ([`fog_layout`]).
 const CONE_STRIDE: usize = 32;
 
-/// The cone's quad (module doc), as the two triangles of the fan the
-/// callback draws, bounded by the game's sphere: `centre` ± `radius`.
-/// `RenderCallback` draws its four vertices with primitive type 4, two
-/// primitives: a triangle fan (Ares `_primitive_type_triangle_fan`); MCC's
-/// `draw_primitive_up` (M `0x1408C99F0`) sends a two-triangle fan as the
-/// strip 0 1 3 2 (D3D11 topology 5), i.e. the triangles (0 1 2) (0 2 3).
-/// Drawn as the strip 0 1 2 3 instead, the triangles (0 1 2) (2 1 3) cross:
-/// the right half twice, the left wedge never, the user's "X" (z11_valhalla
-/// f15, shots 339 and 340).
+/// The callback gives a triangle fan (`0x1408C99F0`); changing it to an
+/// ordinary strip double-covers one wedge and leaves another empty.
 pub fn cone_quad(material: MaterialId, centre: [f32; 3], radius: f32) -> MeshDesc {
     let corners: [[f32; 4]; 4] = [[-0.5, 0.0, 0.0, 0.0], [0.5, 0.0, 1.0, 0.0], [0.5, 1.0, 1.0, 1.0], [-0.5, 1.0, 0.0, 1.0]];
     let mut bytes = Vec::with_capacity(4 * CONE_STRIDE);
-    for c in corners {
-        for value in [c[0], c[1], c[2], c[3], 1.0, 1.0, 1.0, 1.0] {
+    for [x, y, u, v] in corners {
+        for value in [x, y, u, v, 1.0, 1.0, 1.0, 1.0] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
     let r = radius.max(1e-3);
-    MeshDesc {
-        layout: fog_layout(),
-        vertices: Arc::from(bytes),
-        // The fan (0 1 2) (0 2 3) as a list.
-        indices: Arc::from(CONE_FAN.as_slice()),
-        parts: vec![MeshPart { index_start: 0, index_count: 6, material, kind: PartKind::Transparent, sort: Some(SortPoint { position: centre, farther: 0.0, plane: None }) }],
-        streams: Vec::new(),
-        bounds: Aabb { min: [centre[0] - r, centre[1] - r, centre[2] - r], max: [centre[0] + r, centre[1] + r, centre[2] + r] },
+    let mut part = MeshPart::new(0, 6, material);
+    part.kind = PartKind::Transparent;
+    part.sort = Some(SortPoint { position: centre, farther: 0.0, plane: None });
+    MeshDesc::new(fog_layout(), bytes, CONE_FAN.to_vec(), vec![part], Aabb { min: centre.map(|c| c - r), max: centre.map(|c| c + r) })
+}
+
+struct Cone {
+    instance: u32,
+    form: LevelLightCone,
+    fades: LightConeFades,
+    blend: u8,
+    curve: Option<Arc<TagFunction>>,
+    bounds: BoundingSphere,
+}
+
+pub struct H4LightCones {
+    cones: Vec<Cone>,
+}
+
+impl H4LightCones {
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        let Some(level) = cx.level.filter(|level| !level.assembly.lights.cones.is_empty()) else { return Ok(None) };
+        let material = cx.materials()?;
+        let mut definitions = BTreeMap::new();
+        let mut curves = BTreeMap::new();
+        let mut cones = Vec::new();
+        for (index, form) in level.assembly.lights.cones.iter().enumerate() {
+            let Some(tag) = &form.tag else { continue };
+            let entry = definitions.entry(tag.path.to_ascii_lowercase()).or_insert_with(|| {
+                definition(material, tag, sink).map_err(|why| cx.note(format!("light cone {}: {why}", tag.path))).ok()
+            });
+            let Some(definition) = *entry else { continue };
+            let curve = form.curve.as_ref().and_then(|tag| {
+                curves.entry(tag.path.to_ascii_lowercase()).or_insert_with(|| {
+                    let curve = cx.tags.tag(tag).ok().and_then(|tag| tag.root().descend("function").and_then(|holder| tag_function_at(&holder, "function"))).map(Arc::new);
+                    if curve.is_none() {
+                        cx.note(format!("light cone intensity curve {} did not read", tag.path));
+                    }
+                    curve
+                }).clone()
+            });
+            let [.., x, y, z] = form.transform;
+            let center = [x, y, z];
+            let radius = form.width.hypot(form.length);
+            let mesh = sink.mesh(cone_quad(definition.material, center, radius));
+            let instance = sink.instance(Instance {
+                mesh, transform: IDENTITY_TRANSFORM, lighting: InstanceLighting::None, cubemap: None, fade: Default::default(),
+                cluster: None, tags: DrawableTags::LIGHT_VOLUME, pick: PickId::new(LIGHT_CONE_PICK_KIND, index as u32),
+                object: None, parts: PartChoice::All, layer: Layer::LightVolumes,
+            });
+            cones.push(Cone { instance, form: form.clone(), fades: definition.fades, blend: definition.blend, curve, bounds: BoundingSphere { center, radius } });
+        }
+        Ok((!cones.is_empty()).then_some(Self { cones }))
     }
 }
 
-/// What [`h4_light_cones_layer`] added.
-#[derive(Debug, Clone, Default)]
-pub struct H4LightConesBuilt {
-    pub cones: usize,
-    pub left_out: usize,
-    pub notes: Vec<String>,
+impl LayerOutput for H4LightCones {
+    fn rebase(&mut self, at: SceneBase) {
+        for cone in &mut self.cones {
+            cone.instance += at.instance;
+        }
+    }
 }
 
-/// Every cone into `scene`: one material, quad and instance each, tagged
-/// `OBJECT` so the transparents stage sorts it with the rest.
-pub fn h4_light_cones_layer(
-    scene: &mut Scene,
-    cones: &[Halo4LightCone],
-    reader: &TagLoader,
-    shaders: &mut H4Shaders,
-    exposure: &Arc<crate::render::views::render_player_view_halo4::H4Exposure>,
-) -> H4LightConesBuilt {
-    let mut out = H4LightConesBuilt::default();
-    let mut definitions: Vec<(String, Option<Arc<ConeDefinition>>)> = Vec::new();
-    let mut curves: Vec<(String, Option<Arc<blam_tags::TagFunction>>)> = Vec::new();
-    for cone in cones {
-        let Some(reference) = cone.light_cone.as_ref() else {
-            out.left_out += 1;
-            continue;
-        };
-        let key = reference.path.to_ascii_lowercase();
-        let definition = match definitions.iter().find(|(known, _)| *known == key) {
-            Some((_, made)) => made.clone(),
-            None => {
-                let made = read_definition(shaders, reader, &reference.path).map(Arc::new).map_err(|why| out.notes.push(format!("light cone {}: {why}", reference.path))).ok();
-                definitions.push((key, made.clone()));
-                made
+impl FrameFeature<Halo4Game> for H4LightCones {
+    fn view(&self, cx: &ViewContext<'_>, _state: &mut Halo4ViewState, out: &mut Halo4View) {
+        let frustum = cx.input.view.frustum();
+        out.lights.cones = self.cones.iter().enumerate().filter_map(|(at, cone)| {
+            if sphere_test(&frustum, &cone.bounds) == SphereTest::Outside {
+                return None;
             }
-        };
-        let Some(definition) = definition else {
-            out.left_out += 1;
-            continue;
-        };
-        let curve = cone.intensity_curve.as_ref().and_then(|r| {
-            let key = r.path.to_ascii_lowercase();
-            if let Some((_, known)) = curves.iter().find(|(k, _)| *k == key) {
-                return known.clone();
-            }
-            let made = reader
-                .load(&r.path, "curve_scalar", *b"crvs")
-                .ok()
-                .and_then(|t| t.root().descend("function").and_then(|holder| blam_sim::math::function_definitions::tag_function_at(&holder, "function")))
-                .map(Arc::new);
-            if made.is_none() {
-                out.notes.push(format!("light cone intensity curve {} did not read: taken as 1", r.path));
-            }
-            curves.push((key, made.clone()));
-            made
-        });
-        let material = MaterialId(scene.materials.len() as u32);
-        scene.materials.push(MaterialEntry { passes: Arc::new(H4LightConeMaterial { cone: cone.clone(), definition, curve, exposure: Arc::clone(exposure) }) });
-        let radius = (cone.width * cone.width + cone.length * cone.length).sqrt();
-        scene.meshes.push(MeshEntry { desc: cone_quad(material, cone.position, radius) });
-        scene.instances.push(Instance {
-            mesh: MeshId(scene.meshes.len() as u32 - 1),
-            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
-            lighting: InstanceLighting::None,
-            cubemap: None,
-            fade: FadeRange::default(),
-            cluster: None,
-            tags: DrawableTags::OBJECT,
-            pick: PickId::new(LIGHT_CONE_PICK_KIND, out.cones as u32),
-        });
-        out.cones += 1;
+            let curve = cone.curve.as_ref().map_or(1.0, |curve| curve.evaluate(cx.time as f32, 1.0));
+            cone_constants(&cone.form, curve, &cone.fades, cx.input.view.position).map(|_| (at as u32, curve))
+        }).collect();
     }
-    out
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
+        let Some(view) = cx.game.halo4() else { return };
+        let mut instances = Vec::new();
+        let mut overrides = DrawOverrides::default();
+        for &(at, curve) in &view.lights.cones {
+            let cone = &self.cones[at as usize];
+            let Some(rows) = cone_constants(&cone.form, curve, &cone.fades, cx.input.view.position) else { continue };
+            instances.push((cone.instance, 1.0));
+            overrides.values.extend(CONE_ROWS.into_iter().zip(rows).map(|(name, value)| (Some(cone.instance), name, OverrideValue::Vec4(value))));
+            let mode = OverrideValue::Vec4([f32::from(cone.blend), 0.0, 0.0, 0.0]);
+            overrides.values.push((Some(cone.instance), "vs_alpha_blend_mode", mode.clone()));
+            overrides.values.push((Some(cone.instance), "ps_alpha_blend_mode", mode));
+        }
+        if instances.is_empty() {
+            return;
+        }
+        let meter = ExposureStops {
+            stops: cx.exposure.stops + view.screen.sample.settings.stops(),
+            illum: SelfIllum { preferred: view.camera_effects.self_illum_preferred, scale: view.camera_effects.self_illum_scale },
+        };
+        let [dark, range, bright, _] = meter.exposure();
+        let [illum, ..] = meter.alt_exposure();
+        let (dark, bright) = (dark * WHITE_POINT_SCALE, bright * WHITE_POINT_SCALE);
+        overrides.values.push((None, "vs_bungie_exposure", OverrideValue::Vec4([dark, range, bright, 1.0])));
+        overrides.values.push((None, "vs_bungie_additive_scale_and_exposure", OverrideValue::Vec4([illum, illum * dark, illum * bright, 1.0])));
+        let targets = TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() };
+        let mut stage = transparents_stage(StageId::LightCones, targets, CONE_ENTRY);
+        stage.reads.push((TargetRef::Depth, Read::Material));
+        stage.depth_read_only = true;
+        stage.view = Some(Arc::new(StageView { view: cx.input.view, visible: Some(VisibleSet::new(instances, Vec::new())), viewport: None }));
+        if let StageKind::Draw(draw) = &mut stage.kind {
+            draw.select = Select { tags: DrawableTags::LIGHT_VOLUME, pass: PassFilter::Transparent };
+            draw.overrides = Some(Arc::new(overrides));
+        }
+        out.push(Halo4Slot::Transparents, stage);
+    }
 }
 
 #[cfg(test)]
@@ -376,8 +244,8 @@ mod tests {
     /// stored depth (the control: GL's 2z − 1 mapping does not).
     #[test]
     fn depth_constants_decode_the_level_depth() {
-        let camera = blam_sim::camera::flying_camera::FlyingCamera { fov_y: 1.0, ..Default::default() };
-        let view = camera.view([200, 100]);
+        let camera = blam_sim::camera::flying_camera::FlyingCamera::default();
+        let view = camera.view(&blam_sim::camera::camera_rules::CameraRules::HALO4, [200, 100]).with_planes(0.2, Some(250.0));
         let p = [view.position[0] + 7.0 * view.forward[0], view.position[1] + 7.0 * view.forward[1], view.position[2] + 7.0 * view.forward[2]];
         let clip = view.clip(p);
         let d = clip[2] / clip[3];
@@ -394,7 +262,7 @@ mod tests {
     #[test]
     fn the_quad_is_the_callbacks_strip() {
         let quad = cone_quad(MaterialId(3), [1.0, 2.0, 3.0], 5.0);
-        let float = |at: usize| f32::from_le_bytes(quad.vertices[at..at + 4].try_into().unwrap());
+        let float = |at: usize| f32::from_le_bytes(quad.vertices.bytes()[at..at + 4].try_into().unwrap());
         assert_eq!((float(0), float(4), float(8), float(12)), (-0.5, 0.0, 0.0, 0.0));
         assert_eq!((float(2 * 32), float(2 * 32 + 4), float(2 * 32 + 8)), (0.5, 1.0, 1.0));
         assert_eq!(quad.parts[0].kind, PartKind::Transparent);
@@ -412,7 +280,7 @@ mod tests {
         let quad = cone_quad(MaterialId(0), [0.0; 3], 1.0);
         let corner = |i: u32| {
             let at = i as usize * CONE_STRIDE;
-            let f = |k: usize| f32::from_le_bytes(quad.vertices[at + k * 4..at + k * 4 + 4].try_into().unwrap());
+            let f = |k: usize| f32::from_le_bytes(quad.vertices.bytes()[at + k * 4..at + k * 4 + 4].try_into().unwrap());
             [f(0), f(1)]
         };
         let inside = |p: [f32; 2], t: &[u32]| {
@@ -432,8 +300,8 @@ mod tests {
             }
             counts
         };
-        assert_eq!(&*quad.indices, CONE_FAN.as_slice());
-        assert!(coverage(&quad.indices).iter().all(|&n| n == 1), "the fan covers each point once");
+        assert_eq!(std::array::from_fn::<_, 6, _>(|i| quad.indices.get(i as u32)), CONE_FAN.map(Some));
+        assert!(coverage(&CONE_FAN).iter().all(|&n| n == 1), "the fan covers each point once");
         let strip = coverage(&[0, 1, 2, 2, 1, 3]);
         assert!(strip.contains(&2) && strip.contains(&0), "the control: the strip reading double-covers and misses");
     }

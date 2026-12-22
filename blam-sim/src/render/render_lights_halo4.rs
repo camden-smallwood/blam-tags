@@ -1,20 +1,33 @@
-//! A Halo 4 shadowed spot's shadow camera and the lookup its pixel stage
-//! makes (Ares `render/render_lights`; Halo 4 `MidnightLightParfait::
-//! RenderSpotlight` M `0x1408DEFC0`, `sub_1408E0490`, `RenderSSLightInternal`
-//! M `0x1408DE5C0`), from Baboon's next/games/halo4/light_shadows (the engine
-//! half; the generate pass, the Poisson constants and the layer are
-//! blam-render's `render::render_lights_halo4::shadows`); and where the
-//! level looks for a lighting info's light ([`dynamic_light_search`]).
+//! Halo 4's and Halo 2 Anniversary's dynamic lights as a frame has them
+//! (Ares `render/render_lights`): the lights of the level's lighting infos and
+//! those that objects and effects run, in one form ([`Halo4DynamicLight`]);
+//! what the screen passes read of one ([`screen_light`]); and a shadowed
+//! spot's camera with the lookup its pixel stage makes
+//! (`MidnightLightParfait::RenderSpotlight` M `0x1408DEFC0`, `sub_1408E0490`,
+//! `RenderSSLightInternal` M `0x1408DE5C0`).
+//!
+//! Both kinds go through one list (Sapien `0x140C5C520`, `0x140C5BB20`,
+//! `0x140C5E240`), so gobo, shadow and camera fade are the same for both.
 
-use blam_tags::math::real_math::Plane;
-use blam_tags::math::real_math::{BoundingSphere, cross, dot, plus};
-use crate::objects::light_locations::{LightSearch, light_find_valid_point};
-use crate::objects::object_lights_halo4::cone_sphere;
-use crate::render::render_view::{DepthConvention, Mat4, View};
-use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::structures::structure_lighting_info_halo4::{Halo4DynamicLight, Halo4LightType};
-use crate::tag_files::tag_loader::TagLoader;
-use blam_tags::math::real_math::unit_above;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use blam_tags::bitmap::BitmapHeader;
+use blam_tags::math::real_math::{Plane, cross, dot, unit_above};
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::objects::object_lights_halo4::{H4LightDefinition, H4LightFunction, H4LitLight};
+use crate::render::render_view::{Mat4, View};
+use crate::scenario::scenario_level_assembly::{LevelLight, LevelLightDefinition};
+use crate::scenario::scenario_zone_state::{BspLightingInfo, Level};
+use crate::structures::structure_lighting_info_halo4::{
+    Halo4DynamicLight, Halo4GoboPlacement, Halo4LightDefinition, Halo4LightType, draws_forward, halo4_dynamic_lights,
+};
+use crate::tag_files::Tags;
+
+/// At or under this a light has no color, no reach or no cone, and is not
+/// listed.
+const SMALLEST: f32 = 1e-4;
 
 /// The light's reach (the render geometry's +124): the attenuation end of an
 /// artistic light, else `ComputePhysicalRadius`'s `√(max |c| / π)`.
@@ -27,19 +40,135 @@ pub fn light_reach(light: &Halo4DynamicLight) -> f32 {
     }
 }
 
-/// Where the level looks for a lighting info's light, `locate` giving the
-/// cluster that holds a point: from the first point inside the world within
-/// a unit along its forward, its target (Sapien `0x1412FAD80`, `0x1412FB0C0`).
-/// Its bounds are its reach, or a spot's outer cone of that length
-/// (`0x1412FC250`). It has no owner, and no tag to look on with.
-pub fn dynamic_light_search(light: &Halo4DynamicLight, locate: &dyn Fn([f32; 3]) -> Option<ClusterReference>) -> LightSearch {
-    let marched = light_find_valid_point(locate, light.position, plus(light.position, light.forward));
-    let reach = light_reach(light);
-    let bounds = match light.light_type {
-        Halo4LightType::Spot => cone_sphere(light.position, light.forward, light.definition.outer_cone.to_radians(), reach),
-        _ => BoundingSphere { center: light.position, radius: reach },
-    };
-    LightSearch { point: marched.map_or(light.position, |(point, _)| point), bounds, falls_back: true, owner: None, end: None }
+/// A Dynamic light of a BSP's lighting info, on the level's clock.
+#[derive(Debug, Clone)]
+pub struct H4LevelLight {
+    /// With its functions at game time 0.
+    rest: Halo4DynamicLight,
+    animates: bool,
+    /// The instance's `fade out distance`: past it the light is off, without a
+    /// fade (`0x1412FBEB0`, H2A `0x1412FAA30`). World units.
+    pub cut: f32,
+    pub fade_start: f32,
+}
+
+impl H4LevelLight {
+    /// The Dynamic lights among the level's `lights`, each with its place
+    /// there. Those only a cinematic uses are left out: none runs here
+    /// (`0x140C5C520`).
+    pub fn of_level(level: &Level, lights: &[LevelLight]) -> Vec<(u32, Self)> {
+        let mut by_bsp = BTreeMap::new();
+        let mut out = Vec::new();
+        for (index, light) in lights.iter().enumerate() {
+            let LevelLightDefinition::Halo4 { bsp, instance } = light.definition else { continue };
+            if light.cinematic_only {
+                continue;
+            }
+            let Some(BspLightingInfo::Halo4(info)) = level.bsp(bsp).map(|bsp| &bsp.lighting_info) else { continue };
+            let made: &Vec<Halo4DynamicLight> = by_bsp.entry(bsp).or_insert_with(|| halo4_dynamic_lights(bsp, info));
+            // By instance, ascending; an Analytic instance is not among them.
+            let Ok(at) = made.binary_search_by_key(&instance, |light| light.instance) else { continue };
+            let (Some(rest), Some(placed)) = (made.get(at), info.instances.get(instance as usize)) else { continue };
+            out.push((index as u32, Self::new(rest.clone(), placed.fade)));
+        }
+        out
+    }
+
+    fn new(rest: Halo4DynamicLight, fade: (f32, f32)) -> Self {
+        // Halo 4 `0x1406E0550`, Halo 2 Anniversary `0x1406DEC40`.
+        let (cut, fade_start) = if fade == (0.0, 0.0) { (255.0, 200.0) } else { fade };
+        let functions = &rest.definition.functions;
+        let animates = [&functions.intensity, &functions.attenuation_end, &functions.outer_cone, &functions.rotation, &functions.offset_x, &functions.offset_y]
+            .into_iter()
+            .any(|function| function.as_ref().is_some_and(H4LightFunction::animates));
+        Self { rest, animates, cut, fade_start }
+    }
+
+    /// The light at `game_seconds`: intensity, reach, cone and gobo follow
+    /// their functions every frame (`0x14131F060`, `0x14131EEF0`). A level's
+    /// lights are created at time 0.
+    pub fn at(&self, game_seconds: f32) -> Cow<'_, Halo4DynamicLight> {
+        if !self.animates {
+            return Cow::Borrowed(&self.rest);
+        }
+        let Halo4DynamicLight { bsp, instance, position, forward, up, light_type, ref definition, colour: _, screen_space } = self.rest;
+        let definition = definition.at(game_seconds, 0.0);
+        let colour = definition.color.map(|c| c * definition.intensity);
+        Cow::Owned(Halo4DynamicLight { bsp, instance, position, forward, up, light_type, definition, colour, screen_space })
+    }
+}
+
+/// A light that an object or an effect runs, in the form of a level's.
+/// `definition` is its `light` tag's; `None` for a cheap light, which has
+/// neither gobo nor shadow and does not fade by its tag.
+pub fn attached_light(lit: &H4LitLight, definition: Option<&H4LightDefinition>) -> Halo4DynamicLight {
+    let light_type = if lit.spot { Halo4LightType::Spot } else { Halo4LightType::Point };
+    let (gobo, rotation) = lit.gobo.clone().map_or((None, 0.0), |(gobo, turn)| (Some(gobo), turn));
+    let screenspace = definition.is_none_or(|definition| definition.screenspace);
+    Halo4DynamicLight {
+        bsp: 0,
+        instance: 0,
+        position: lit.position,
+        forward: lit.forward,
+        up: lit.up,
+        light_type,
+        definition: Halo4LightDefinition {
+            light_type,
+            color: lit.color,
+            intensity: 1.0,
+            artistic: !lit.physical,
+            attenuation_start: lit.start,
+            attenuation_end: lit.end,
+            camera_fade: definition.map_or((0.0, 0.0), |definition| (definition.fade[0], definition.fade[1])),
+            inner_cone: lit.inner.to_degrees(),
+            outer_cone: lit.outer.to_degrees(),
+            // A point light casts none (`0x1406E0590`).
+            shadows: lit.spot && definition.is_some_and(|definition| definition.shadow_casting),
+            screenspace,
+            gobo,
+            gobo_placement: Halo4GoboPlacement { rotation, ..definition.map_or_else(Halo4GoboPlacement::default, |definition| definition.gobo_placement) },
+            specular: lit.specular > SMALLEST,
+            diffuse: lit.diffuse > SMALLEST,
+            ..Halo4LightDefinition::default()
+        },
+        colour: lit.color,
+        screen_space: !lit.spot || screenspace,
+    }
+}
+
+/// What the screen passes read of `light`: a point, or a spot that does not
+/// draw forward (`RenderSpotlight` X `0x83ADEC20`). `None` for a forward spot,
+/// and for a light without color, reach or cone; a point's cone counts for
+/// nothing else.
+pub fn screen_light(light: &Halo4DynamicLight) -> Option<H4LitLight> {
+    let spot = light.light_type == Halo4LightType::Spot;
+    let definition = &light.definition;
+    let outer = definition.outer_cone.to_radians();
+    let dark = light.colour.iter().map(|c| c.abs()).sum::<f32>() <= SMALLEST;
+    if !(light.screen_space || spot && !draws_forward(light) || light.light_type == Halo4LightType::Point)
+        || dark
+        || light.colour.iter().any(|channel| !channel.is_finite())
+        || light_reach(light) <= SMALLEST
+        || spot && (!outer.is_finite() || outer <= SMALLEST)
+    {
+        return None;
+    }
+    Some(H4LitLight {
+        physical: !definition.artistic,
+        spot,
+        specular: if definition.specular { 1.0 } else { 0.0 },
+        diffuse: if definition.diffuse { 1.0 } else { 0.0 },
+        position: light.position,
+        forward: light.forward,
+        up: light.up,
+        color: light.colour,
+        start: definition.attenuation_start,
+        end: definition.attenuation_end,
+        outer: if spot { outer.clamp(0.005_56, 3.136_0) } else { outer },
+        inner: definition.inner_cone.to_radians(),
+        // The rows of a gobo are [`gobo_rows`](crate::objects::object_lights_halo4::gobo_rows)' to make.
+        gobo: None,
+    })
 }
 
 /// One shadowed light's camera (module doc).
@@ -104,9 +233,9 @@ impl H4ShadowFrame {
         self.axes.map(|axis| dot(axis, d))
     }
 
-    /// `p`'s place in the map as the generate pass writes it: `(u, v,
-    /// depth)`, `u` right, `v` down (D3D's and wgpu's texture rows), depth 0
-    /// at the near plane; `None` behind the light.
+    /// `p`'s place in the map as the game writes it: `(u, v, depth)`, `u`
+    /// right, `v` down (D3D's texture rows), depth 0 at the near plane; `None`
+    /// behind the light.
     #[cfg(test)]
     pub fn map_point(&self, p: [f32; 3]) -> Option<[f32; 3]> {
         let v = self.to_view(p);
@@ -121,7 +250,9 @@ impl H4ShadowFrame {
     }
 
     /// The generate pass's view: world to the light's space, the projection
-    /// (columns) with `bias` added to the depth (`z + bias·w`).
+    /// (columns) with `bias` added to the depth (`z + bias·w`). Every vertex
+    /// stage turns clip y; the lookup reads the map by D3D's rows, so y is
+    /// turned here once more and the two cancel.
     pub fn generate_view(&self, bias: f32) -> View {
         let [x, y, z] = self.axes;
         let e = self.eye;
@@ -129,9 +260,10 @@ impl H4ShadowFrame {
         // Column-vector P = Mᵀ: column c of P is row c of M.
         let mut projection: Mat4 = self.projection;
         for column in &mut projection {
+            column[1] = -column[1];
             column[2] += bias * column[3];
         }
-        View { position: e, view, projection, size: [self.resolution; 2], forward: z.map(|c| -c), depth: DepthConvention::Direct }
+        View { position: e, view, projection, size: [self.resolution; 2], forward: z.map(|c| -c), ..View::default() }
     }
 
     /// The light's frustum (the unbiased view's planes, far included).
@@ -160,17 +292,13 @@ pub fn lookup_point(rows: &[[f32; 4]; 3], projection: [f32; 2], light_to_fragmen
     [r[1] / r[2], r[0] / r[2], (-r[2] * projection[0] + projection[1]) / r[2]]
 }
 
-/// The render geometry's +108 (`sub_140E5D580`): 1, or the gobo's image 0
-/// height / width when the light names a gobo that loads.
-pub fn gobo_aspect(reader: &TagLoader, light: &Halo4DynamicLight) -> f32 {
-    let Some(gobo) = light.definition.gobo.as_ref() else { return 1.0 };
-    let Ok(tag) = reader.load(gobo.path.as_str(), "bitmap", *b"bitm") else { return 1.0 };
-    let first = crate::tag_files::tag_fields::elements(tag.root(), "bitmaps").into_iter().next();
-    let size = first.map(|image| (image.read_int_any("width").unwrap_or(0), image.read_int_any("height").unwrap_or(0)));
-    match size {
-        Some((width, height)) if width > 0 && height > 0 => height as f32 / width as f32,
-        _ => 1.0,
-    }
+/// Height over width of a gobo's image 0 (the render geometry's +108,
+/// `sub_140E5D580`; 1 for a light without a gobo). `None`: the picture does not
+/// load, and the light throws none.
+pub fn gobo_aspect(tags: &Tags, gobo: &TagReference) -> Option<f32> {
+    let header = tags.noted(tags.runtime::<BitmapHeader>(gobo, &()))?;
+    let image = header.images.first()?;
+    Some(if image.width > 0 && image.height > 0 { f32::from(image.height) / f32::from(image.width) } else { 1.0 })
 }
 
 #[cfg(test)]
@@ -196,26 +324,39 @@ mod tests {
         }
     }
 
-    /// A spot set into a ceiling is looked for from the first point below it
-    /// on its way out, and its bounds are its cone's; one buried deeper than
-    /// its target from where it stands. Controls: a point's bounds are its
-    /// reach, and a physically correct light's reach comes from its colour.
+    /// A light's own functions are run each frame; one without any is the
+    /// light of the tag. The cut stays the instance's.
     #[test]
-    fn a_lighting_infos_light_is_looked_for_along_its_forward() {
-        let below = |ceiling: f32| move |p: [f32; 3]| (p[2] < ceiling).then_some(ClusterReference { bsp: 0, cluster: 0 });
+    fn a_light_without_functions_is_borrowed() {
+        let light = H4LevelLight::new(spot(true), (40.0, 30.0));
+        assert!(matches!(light.at(12.0), Cow::Borrowed(_)));
+        assert_eq!((light.at(12.0).colour, light.cut), ([1.0, 1.0, 1.0], 40.0));
+        assert_eq!(light.fade_start, 30.0);
+        let default = H4LevelLight::new(spot(true), (0.0, 0.0));
+        assert_eq!((default.fade_start, default.cut), (200.0, 255.0));
+    }
+
+    /// Dark lights, those without reach or cone, and forward spots are not
+    /// drawn on the screen; a point is, wherever its tag says it draws.
+    #[test]
+    fn a_screen_light_has_color_reach_and_cone() {
         let light = spot(false);
-        let search = dynamic_light_search(&light, &below(4.9));
-        assert!(search.point[2] < 4.9 && search.point[2] > 4.75, "{search:?}");
-        let rim = 10.0 / 35f32.to_radians().cos();
-        assert!((search.bounds.radius - rim).abs() < 1e-4, "{search:?}");
-        assert!((search.bounds.center[2] - (5.0 - rim)).abs() < 1e-4, "about the light itself, not the point it is looked for at: {search:?}");
-        assert!(search.falls_back && search.owner.is_none() && search.end.is_none());
-        assert_eq!(dynamic_light_search(&light, &below(3.5)).point, light.position, "its target is buried too");
-        let mut point = light;
-        point.light_type = Halo4LightType::Point;
-        assert_eq!(dynamic_light_search(&point, &below(9.0)).bounds, BoundingSphere { center: point.position, radius: 20.0 });
-        point.definition.artistic = false;
-        assert!((dynamic_light_search(&point, &below(9.0)).bounds.radius - (1.0 / std::f32::consts::PI).sqrt()).abs() < 1e-6);
+        assert!(screen_light(&light).is_some_and(|lit| lit.spot && !lit.physical));
+        let mut forward = light.clone();
+        (forward.screen_space, forward.definition.screenspace) = (false, false);
+        assert!(screen_light(&forward).is_none());
+        forward.definition.artistic = false;
+        assert!(screen_light(&forward).is_some_and(|lit| lit.physical), "a physically correct spot has no forward pass");
+        for change in [
+            |light: &mut Halo4DynamicLight| light.colour = [0.0; 3],
+            |light: &mut Halo4DynamicLight| light.definition.attenuation_end = 0.0,
+            |light: &mut Halo4DynamicLight| light.definition.outer_cone = 0.0,
+        ] {
+            let mut light = light.clone();
+            change(&mut light);
+            assert!(screen_light(&light).is_none());
+        }
+        assert!(screen_light(&Halo4DynamicLight { colour: [-1.0, 0.0, 0.0], ..light }).is_some(), "it takes light away");
     }
 
     /// The map the generate pass writes and the place the pixel stage reads
@@ -272,12 +413,12 @@ mod tests {
         (clipped.definition.shadow_near, clipped.definition.shadow_far) = (0.5, 8.0);
         let clipped = H4ShadowFrame::of(&clipped, 1.0, SHADOW_RESOLUTION).unwrap();
         assert_eq!((clipped.near, clipped.far), (0.5, 8.0));
-        // The generate view puts the same point in the same place (wgpu's
-        // clip space is D3D's), the bias pushing it away.
+        // The generate view puts the same point in the same place once a
+        // vertex stage has turned y, the bias pushing it away.
         let view = frame.generate_view(0.0);
         let clip = view.clip([12.0, 1.0, -3.0]);
         let map = frame.map_point([12.0, 1.0, -3.0]).unwrap();
-        assert!((0.5 + 0.5 * clip[0] / clip[3] - map[0]).abs() < 1e-5 && (0.5 - 0.5 * clip[1] / clip[3] - map[1]).abs() < 1e-5 && (clip[2] / clip[3] - map[2]).abs() < 1e-5);
+        assert!((0.5 + 0.5 * clip[0] / clip[3] - map[0]).abs() < 1e-5 && (0.5 + 0.5 * clip[1] / clip[3] - map[1]).abs() < 1e-5 && (clip[2] / clip[3] - map[2]).abs() < 1e-5);
         let biased = frame.generate_view(0.01).clip([12.0, 1.0, -3.0]);
         assert!((biased[2] / biased[3] - map[2] - 0.01).abs() < 1e-5, "the bias is a depth offset");
     }

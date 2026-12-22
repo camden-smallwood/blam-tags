@@ -569,7 +569,6 @@ pub struct PaletteOverride {
     pub exposure_max: f32,
     pub inherent_bloom: f32,
     pub bloom_intensity: f32,
-    pub bloom_self_illum: f32,
 }
 
 impl PaletteOverride {
@@ -607,6 +606,7 @@ pub struct CameraFxValues {
     pub bloom_point: f32,
     pub bloom_inherent: f32,
     pub bloom_intensity: f32,
+    pub bloom_self_illum: f32,
     /// Large, medium, small.
     pub bloom_colors: [[f32; 3]; 3],
     pub self_illum_preferred: f32,

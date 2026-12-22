@@ -1,182 +1,250 @@
-//! A Halo 4 level part's lit technique and its vertex records (Ares
-//! `render/render_structure`; `render_cluster_mesh_part`, M 0x14088C6F0).
+//! Halo 4's and Halo 2 Anniversary's structure: what a part of a cluster or of
+//! an instance is drawn with, and where its light lies (`render_cluster`,
+//! `render_instance_part`, X360 0x82AA0290, H2AMP tag_test 0x14088D060).
+//!
+//! A cluster's part draws by its blend mode alone. An instance's is asked more:
+//! an opaque one whose material turns the fog off goes to the transparents, a
+//! blended one by its `Transparent Shadow Policy` to one of the two queues that
+//! shadows fall on, and one of a volume fog shader to the fog's own passes, which
+//! nobody asks for a cluster. The shader's decal and hologram flags count on
+//! objects only.
+//!
+//! What has no light in the lightmap draws `static_probe` under the default
+//! lighting. The load step gives it that entry in place of the one its mesh asks
+//! for (S 0x140968745 to 0x140968762), so it is the game's rule, not a stand-in.
 
-use blam_sim::geometry::geometry_definitions::LevelMesh;
-use blam_sim::scenario::scenario_lightmap_halo4::Halo4Entry;
+use std::sync::Arc;
 
-use crate::render_methods::render_method_submit_halo4::{H4_LEVEL_STRIDE, tangent_sign};
+use blam_shade::engine_constants::EngineConstant;
+use blam_sim::render_methods::render_method_forms::MethodPlace;
+use blam_sim::scenario::scenario_constants::BspIndex;
+use blam_sim::scenario::scenario_lightmap::BakedLight;
+use blam_sim::scenario::scenario_lightmap_halo4::{Halo4BspLighting, Halo4Entry};
+use blam_tags::game::GameId;
+use blam_tags::material::TransparentShadowPolicy;
+use blam_tags::render_geometry::VertexStream;
 
-/// The technique a lit entry compiles as (`entry_point_enum` names, the
-/// kit's `MAKE_TECHNIQUE` names); `None` for `vertex_color_lighting`, which
-/// no kit material shader compiles (1-h4 §2.4).
-pub fn entry_technique(entry: Halo4Entry) -> Option<&'static str> {
-    Some(match entry {
-        Halo4Entry::VertexColorLighting => return None,
-        Halo4Entry::StaticPerPixel => "static_per_pixel",
-        Halo4Entry::StaticPerPixelHybridRefinement => "static_per_pixel_hybrid_refinement",
-        Halo4Entry::StaticPerPixelAnalytic => "static_per_pixel_analytic",
-        Halo4Entry::StaticPerPixelAnalyticHybridRefinement => "static_per_pixel_analytic_hybrid_refinement",
-        Halo4Entry::StaticPerPixelFloatingShadow => "static_per_pixel_floating_shadow",
-        Halo4Entry::StaticPerVertex => "static_per_vertex",
-        Halo4Entry::StaticProbe => "static_probe",
-        Halo4Entry::StaticPerPixelFloatingShadowSimple => "static_per_pixel_floating_shadow_simple",
-        Halo4Entry::StaticPerPixelSimple => "static_per_pixel_simple",
-        Halo4Entry::StaticPerPixelAo => "static_per_pixel_ao",
-        Halo4Entry::StaticPerVertexAo => "static_per_vertex_ao",
-    })
+use crate::render::render_instance::InstanceLighting;
+use crate::render::render_mesh::{PartKind, StreamDesc};
+use crate::render::render_object_model::PrtKind;
+use crate::render::render_objects_halo4::{Blending, H4Surface, keyed_shader, material_entry, queued};
+use crate::render::render_structure::{LightKind, StructureMaterialRequest, StructurePiece, StructureRules};
+use crate::render::render_surface_library::SurfaceKey;
+use crate::render_methods::gen3_entries::{H4_STRUCTURE, halo4::structure_entries};
+use crate::render_methods::gen3_material::Gen3Material;
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::render_method_submit::{MaterialEntry, MaterialPasses};
+
+/// The structure rules of Halo 4 and Halo 2 Anniversary.
+#[derive(Debug, Clone, Copy)]
+pub struct H4StructureRules {
+    pub game: GameId,
 }
 
-/// What a level part's lit pass draws: the entry's technique, or for
-/// `vertex_color_lighting` (no kit shader compiles it: by the code the part
-/// keeps the clear colour) the chosen deviation, `static_probe` under the
-/// default lighting (4-h4-digest.md section 4, "the un-lightmapped case").
-/// A technique the material's shader lacks falls back the same way, and
-/// the flag says so.
-pub fn structure_technique(entry: Halo4Entry, has: &mut dyn FnMut(&str) -> bool) -> (&'static str, bool) {
-    match entry_technique(entry) {
-        Some(technique) if has(technique) => (technique, false),
-        _ => ("static_probe", true),
-    }
-}
-/// The w a level vertex's position carries: its raw `vertex color` red,
-/// clamped to 0..1. The engine's raw-to-GPU writer (`rasterizer_vertex_write`,
-/// midnight X360 `0x83ACD7C0`, `rasterizer_vertex_definitions.cpp`, called by
-/// `add_vertex_buffer` from the `per mesh temporary` raw vertices) writes the
-/// position register as `(position, saturate(raw[+84]))`, byte 84 being
-/// `vertex color`'s first float. The material source reads it as the vertex
-/// alpha before the deformer resets w (`deform.fxh` `apply_transform`:
-/// `vertexColor = float4(1, 1, 1, vertex.position.w)`), and `VERTEX_ALPHA`
-/// materials (`srf_blinn_detail_vertalpha`: z11_valhalla's waterfall) fade
-/// their edges by it.
-pub fn vertex_alpha(vertex: &blam_tags::render_model::RenderVertex) -> f32 {
-    if let Some(w) = vertex_alpha_control::forced() {
-        return w;
-    }
-    vertex.vert_color.i.clamp(0.0, 1.0)
+/// `Lbsp` submissions (H4 0x140C282C0, H2A 0x140C274C0). Gate only the
+/// six pixel references; neither the lighting entry nor the vertex maps depend
+/// on the analytic tag. Sharpening falloff comes separately from `rasg`.
+pub(super) fn surface_inputs(cx: &MaterialBuild<'_>, bsp: &Halo4BspLighting) -> SurfaceInputs {
+    let mut inputs = SurfaceInputs::halo4(cx, bsp);
+    // MCC sets this from its constant-on byte for an active Lbsp, even
+    // when that tag supplies vertex lighting only.
+    let sharpen = f32::from(u8::from(bsp.valid));
+    inputs.constants.push((EngineConstant::EnableSharpenedFalloff, Box::from([[sharpen, 0.0, 0.0, 0.0]])));
+    inputs
 }
 
-/// A test's control: level vertices built with w 1 (every vertex opaque),
-/// as before [`vertex_alpha`], on this thread only (a level loads on its
-/// caller's thread).
-pub mod vertex_alpha_control {
-    #[cfg(any(test, feature = "test-support"))]
-    thread_local! {
-        static FORCED: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+impl StructureRules for H4StructureRules {
+    fn request(&self, request: &StructureMaterialRequest<'_>) -> Option<SurfaceKey> {
+        if request.shader.is_none() {
+            return None;
+        }
+        let place = StructurePlace { light: request.light, entry: request.halo4_entry, instanced: request.instanced, bsp: request.bsp };
+        // The dresser resolves the shader's key.
+        Some(SurfaceKey { shader: None, at: MethodPlace::Tag, place: place.number() })
     }
 
-    /// The w this thread's level vertices are forced to, if any (a test's
-    /// control).
-    pub fn forced() -> Option<f32> {
-        #[cfg(any(test, feature = "test-support"))]
-        return FORCED.with(std::cell::Cell::get);
-        #[cfg(not(any(test, feature = "test-support")))]
-        None
+    fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, inputs: SurfaceInputs) -> Option<MaterialEntry> {
+        let shader = keyed_shader(cx, key);
+        let surface = H4Surface::of(&shader)?;
+        let place = StructurePlace::from_number(key.place);
+        let entries = place.entry.map_or(H4_STRUCTURE, structure_entries);
+        let made: Result<Arc<dyn MaterialPasses>, String> = match way(surface, place.instanced) {
+            Way::Nothing => return None,
+            Way::List(PartKind::TransparentAsDecal | PartKind::ShadowedTransparent) => {
+                queued(cx, &shader, entries, place.light, PrtKind::None, inputs)
+            }
+            Way::List(PartKind::Opaque | PartKind::Transparent) => {
+                Gen3Material::new(cx, &shader, entries, place.light, PrtKind::None, inputs).map(|material| material as Arc<dyn MaterialPasses>)
+            }
+        };
+        material_entry(cx, key, made)
     }
 
-    /// Build (`true`) or stop building (`false`) this thread's level
-    /// vertices with w 1.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_opaque(opaque: bool) {
-        set_forced(opaque.then_some(1.0));
-    }
-
-    /// Build this thread's level vertices with w `w` (`None`: their own).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_forced(w: Option<f32>) {
-        FORCED.with(|cell| cell.set(w));
-    }
-}
-
-/// `mesh`'s vertices as [`h4_level_layout`](crate::render_methods::render_method_submit_halo4::h4_level_layout)
-/// records: position with the vertex alpha in w ([`vertex_alpha`]), normal
-/// with w 1, the texcoord, the second UV (the raw `texcoord1`, at
-/// `TEXCOORD5`: materials read it as `texcoord.zw`; zero under the
-/// test control `object_frame::second_uv_control`), the tangent with the
-/// handedness in w, and the lightmap UV (`uvs` when an instance has its own,
-/// `per_instance_lightmap_texcoords[i]`, else the mesh's).
-pub fn level_vertices(mesh: &LevelMesh, uvs: Option<&[blam_tags::math::RealPoint2d]>) -> Vec<u8> {
-    use crate::rasterizer::rasterizer_vertex_definitions::world_texcoord;
-    // H4 / H2AMP Sapien 0x140C20940 / 0x140C1F5D0: the primary
-    // coordinate on world vertices goes through a half2 before the VS.
-    let world = mesh.vertex_type == blam_tags::render_model::MeshVertexType::World;
-    let mut bytes = Vec::with_capacity(mesh.vertices.len() * H4_LEVEL_STRIDE as usize);
-    for (index, v) in mesh.vertices.iter().enumerate() {
-        let normal = [v.normal.i, v.normal.j, v.normal.k];
-        let tangent = [v.tangent.i, v.tangent.j, v.tangent.k];
-        let binormal = [v.binormal.i, v.binormal.j, v.binormal.k];
-        let lightmap = uvs.and_then(|uvs| uvs.get(index)).map_or([v.lightmap_texcoord.x, v.lightmap_texcoord.y], |uv| [uv.x, uv.y]);
-        let second = if crate::render::views::object_view_halo4::second_uv_control::zero() { [0.0; 2] } else { [v.texcoord1.x, v.texcoord1.y] };
-        let base = [v.texcoord.x, v.texcoord.y];
-        let base = if world { base.map(world_texcoord) } else { base };
-        let values = [
-            v.position.x,
-            v.position.y,
-            v.position.z,
-            vertex_alpha(v),
-            normal[0],
-            normal[1],
-            normal[2],
-            1.0,
-            base[0],
-            base[1],
-            second[0],
-            second[1],
-            tangent[0],
-            tangent[1],
-            tangent[2],
-            tangent_sign(normal, tangent, binormal),
-            lightmap[0],
-            lightmap[1],
-        ];
-        for value in values {
-            bytes.extend_from_slice(&value.to_le_bytes());
+    /// The lightmap's coordinates, an instance's own ones over the vertices it
+    /// shares, where the light lies in a page. The light of the vertices comes
+    /// from a texture, and no shader of the kits reads the transfer data that a
+    /// few meshes have.
+    fn streams(&self, piece: &StructurePiece<'_>) -> Vec<StreamDesc> {
+        match piece.light {
+            BakedLight::PerPixel { uvs, .. } => {
+                let coordinates = uvs.or_else(|| piece.geometry.stream(VertexStream::LightmapUv));
+                vec![StreamDesc::of(VertexStream::LightmapUv, coordinates.cloned())]
+            }
+            BakedLight::None | BakedLight::PerVertex { .. } | BakedLight::Probe { .. } => Vec::new(),
         }
     }
-    bytes
+
+    fn lighting(&self, piece: &StructurePiece<'_>) -> InstanceLighting {
+        lighting(piece.bsp, piece.light)
+    }
+
+    fn part_kind(&self, piece: &StructurePiece<'_>, material: &MaterialEntry) -> PartKind {
+        match H4Surface::in_material(material).map(|surface| way(surface, piece.instance.is_some())) {
+            Some(Way::List(kind)) => kind,
+            Some(Way::Nothing) | None => PartKind::Opaque,
+        }
+    }
+}
+
+/// Where a part of the structure goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// No pass asks for it.
+    Nothing,
+    List(PartKind),
+}
+
+fn way(surface: H4Surface<'_>, instanced: bool) -> Way {
+    if surface.is_volume_fog() { fog_way(instanced) } else { Way::List(list(surface.blending(), surface.shadow_policy(), instanced)) }
+}
+
+/// A part of a volume fog shader: only `render_instance_part` tests for the
+/// shader (tag_test 0x14088D060) and hands it to the fog's passes.
+fn fog_way(instanced: bool) -> Way {
+    if instanced { Way::List(PartKind::Transparent) } else { Way::Nothing }
+}
+
+fn list(blending: Blending, policy: TransparentShadowPolicy, instanced: bool) -> PartKind {
+    match (blending, instanced) {
+        (Blending::AlbedoOnly | Blending::Opaque { .. }, _) | (Blending::OpaqueWithoutFog, false) => PartKind::Opaque,
+        (Blending::OpaqueWithoutFog, true) | (Blending::Blended, false) => PartKind::Transparent,
+        (Blending::Blended, true) => match policy {
+            TransparentShadowPolicy::None => PartKind::Transparent,
+            TransparentShadowPolicy::RenderAsDecal => PartKind::TransparentAsDecal,
+            TransparentShadowPolicy::RenderWithMaterial => PartKind::ShadowedTransparent,
+        },
+    }
+}
+
+/// The light of the vertices lies in textures: `offset` is a texel, and the
+/// values are what they say.
+fn lighting(bsp: BspIndex, light: BakedLight<'_>) -> InstanceLighting {
+    match light {
+        BakedLight::None => InstanceLighting::None,
+        BakedLight::PerPixel { page, .. } => InstanceLighting::PerPixel { bsp, page },
+        BakedLight::PerVertex { offset, .. } => InstanceLighting::PerVertex { bsp, offset, scale: 1.0 },
+        BakedLight::Probe { probe } => InstanceLighting::Probe(probe),
+    }
+}
+
+/// [`SurfaceKey::place`] of a structure material. The lightmap is bound in the
+/// material, so each BSP has its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StructurePlace {
+    light: LightKind,
+    entry: Option<Halo4Entry>,
+    instanced: bool,
+    bsp: BspIndex,
+}
+
+const LIGHT_ENTRIES: [Halo4Entry; 12] = [
+    Halo4Entry::VertexColorLighting,
+    Halo4Entry::StaticPerPixel,
+    Halo4Entry::StaticPerPixelHybridRefinement,
+    Halo4Entry::StaticPerPixelAnalytic,
+    Halo4Entry::StaticPerPixelAnalyticHybridRefinement,
+    Halo4Entry::StaticPerPixelFloatingShadow,
+    Halo4Entry::StaticPerVertex,
+    Halo4Entry::StaticProbe,
+    Halo4Entry::StaticPerPixelFloatingShadowSimple,
+    Halo4Entry::StaticPerPixelSimple,
+    Halo4Entry::StaticPerPixelAo,
+    Halo4Entry::StaticPerVertexAo,
+];
+
+impl StructurePlace {
+    fn number(self) -> u32 {
+        let light = match self.light {
+            LightKind::None => 0,
+            LightKind::PerPixel => 1,
+            LightKind::PerVertex => 2,
+            LightKind::Probe => 3,
+        };
+        let entry = self.entry.map_or(0, Halo4Entry::number);
+        light | (u32::from(self.instanced) << 2) | (u32::from(entry) << 8) | (u32::from(self.bsp) << 16)
+    }
+
+    /// Only [`Self::number`] makes the numbers.
+    fn from_number(place: u32) -> Self {
+        let light = match place & 3 {
+            1 => LightKind::PerPixel,
+            2 => LightKind::PerVertex,
+            3 => LightKind::Probe,
+            _ => LightKind::None,
+        };
+        let entry_number = (place >> 8) as u8;
+        let entry = LIGHT_ENTRIES.into_iter().find(|entry| entry.number() == entry_number);
+        Self { light, entry, instanced: place & 4 != 0, bsp: (place >> 16) as BspIndex }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::render::lighting_interface_halo4::cluster_entry;
 
-    /// A level vertex carries its raw second UV (`RenderVertex::texcoord1`) at
-    /// `TEXCOORD5`, offset 40, beside the texcoord at 32. The control: under
-    /// `second_uv_control`, zero there, as before.
+    /// Only an instance is asked for its fog and its shadow policy.
     #[test]
-    fn level_vertices_carry_the_raw_second_uv() {
-        use blam_sim::geometry::geometry_definitions::LevelMesh;
-        use blam_tags::render_model::RenderVertex;
-        use blam_tags::math::RealPoint2d;
-        use crate::render::views::object_view_halo4::second_uv_control;
-        let vertex = RenderVertex { texcoord: RealPoint2d { x: 0.5001, y: 0.24999 }, texcoord1: RealPoint2d { x: 3.5, y: -0.75 }, ..RenderVertex::default() };
-        let mut mesh = LevelMesh { mesh: blam_tags::render_model::RenderMesh { vertices: vec![vertex], ..Default::default() }, ..LevelMesh::default() };
-        let float = |bytes: &[u8], at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        let bytes = level_vertices(&mesh, None);
-        assert_eq!(bytes.len(), H4_LEVEL_STRIDE as usize);
-        assert_eq!((float(&bytes, 32), float(&bytes, 36)), (0.5, 0.25), "the texcoord");
-        assert_eq!((float(&bytes, 40), float(&bytes, 44)), (3.5, -0.75), "the raw second UV");
-        mesh.vertex_type = blam_tags::render_model::MeshVertexType::Rigid;
-        let rigid = level_vertices(&mesh, None);
-        assert_eq!((float(&rigid, 32), float(&rigid, 36)), (0.5001, 0.24999), "rigid UVs use normalized bounds, not half precision");
-        second_uv_control::set_zero(true);
-        let control = level_vertices(&mesh, None);
-        second_uv_control::set_zero(false);
-        assert_eq!((float(&control, 40), float(&control, 44)), (0.0, 0.0), "control: the zero second UV");
+    fn a_cluster_goes_by_its_blend_mode_alone() {
+        use TransparentShadowPolicy::{None as Sorted, RenderAsDecal, RenderWithMaterial};
+        for policy in [Sorted, RenderAsDecal, RenderWithMaterial] {
+            for soft_edge in [false, true] {
+                for instanced in [false, true] {
+                    assert_eq!(list(Blending::Opaque { soft_edge }, policy, instanced), PartKind::Opaque);
+                }
+            }
+            assert_eq!(list(Blending::AlbedoOnly, policy, true), PartKind::Opaque);
+            assert_eq!(list(Blending::OpaqueWithoutFog, policy, false), PartKind::Opaque);
+            assert_eq!(list(Blending::OpaqueWithoutFog, policy, true), PartKind::Transparent);
+            assert_eq!(list(Blending::Blended, policy, false), PartKind::Transparent);
+        }
+        let instance = |policy| list(Blending::Blended, policy, true);
+        assert_eq!(
+            [instance(Sorted), instance(RenderAsDecal), instance(RenderWithMaterial)],
+            [PartKind::Transparent, PartKind::TransparentAsDecal, PartKind::ShadowedTransparent]
+        );
+        assert_eq!((fog_way(false), fog_way(true)), (Way::Nothing, Way::List(PartKind::Transparent)));
     }
 
-    /// Every lit entry names a kit technique but vertex colour lighting,
-    /// which takes the deviation; a technique the shader lacks does too (the
-    /// control: one it has is kept).
+    /// A material is made from the number in its key alone.
     #[test]
-    fn entries_name_techniques_or_take_the_deviation() {
-        assert_eq!(entry_technique(Halo4Entry::StaticPerPixelFloatingShadow), Some("static_per_pixel_floating_shadow"));
-        assert_eq!(entry_technique(Halo4Entry::VertexColorLighting), None);
-        assert_eq!(structure_technique(Halo4Entry::VertexColorLighting, &mut |_| true), ("static_probe", true));
-        assert_eq!(structure_technique(Halo4Entry::StaticPerVertex, &mut |t| t == "static_per_vertex"), ("static_per_vertex", false));
-        assert_eq!(structure_technique(Halo4Entry::StaticPerVertex, &mut |_| false), ("static_probe", true));
-        assert_eq!(cluster_entry(true, false), Halo4Entry::StaticPerPixel);
-        assert_eq!(cluster_entry(true, true), Halo4Entry::StaticPerVertex);
-        assert_eq!(cluster_entry(false, false), Halo4Entry::VertexColorLighting);
+    fn a_place_names_its_light_and_its_bsp() {
+        for light in [LightKind::None, LightKind::PerPixel, LightKind::PerVertex, LightKind::Probe] {
+            for instanced in [false, true] {
+                for bsp in [0, 1, 31, 255] {
+                    for entry in std::iter::once(None).chain(LIGHT_ENTRIES.into_iter().map(Some)) {
+                        let place = StructurePlace { light, entry, instanced, bsp };
+                        assert_eq!(StructurePlace::from_number(place.number()), place);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_says_where_its_light_lies() {
+        assert_eq!(lighting(2, BakedLight::None), InstanceLighting::None);
+        assert_eq!(lighting(2, BakedLight::PerPixel { page: 7, uvs: None }), InstanceLighting::PerPixel { bsp: 2, page: 7 });
+        assert_eq!(lighting(2, BakedLight::PerVertex { block: 1, offset: 640 }), InstanceLighting::PerVertex { bsp: 2, offset: 640, scale: 1.0 });
+        assert_eq!(lighting(2, BakedLight::Probe { probe: 5 }), InstanceLighting::Probe(5));
     }
 }
