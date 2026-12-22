@@ -1,9 +1,10 @@
-//! Collision models as display geometry: the JMS scene, posed by the bind pose, and its error points.
+//! Collision meshes and import-report points use the same bind pose.
 
 use std::collections::HashMap;
 
 use blam_tags::jms::collision_jms_for_game;
 use blam_tags::jms_split::MaterialLabel;
+use blam_tags::game::Game;
 use blam_tags::{JmsFile, JmsNode, TagFile};
 
 use super::{COLLISION_COLOR, DEFAULT_PERMUTATION, MeshBuilder, SKINNING_NODE_LIMIT, face_normal, place, point, rotate, to_world};
@@ -11,7 +12,6 @@ use crate::models::models::{
     LoadedRenderModel, ModelErrorPoint, ModelErrorPrimitive, ModelErrorShape, RenderModelBatch, RenderModelLayer, RenderModelMaterial,
     RenderModelVertex,
 };
-use crate::render::render_error_report::append_model_errors;
 
 /// Preserve a collision JMS's actual region/permutation cells and bone
 /// influences. The generic derived-mesh path intentionally flattens both,
@@ -174,27 +174,32 @@ pub fn collision_model_geometry(tag: &TagFile, skeleton: Option<&[JmsNode]>) -> 
     let jms = collision_jms_for_game(tag, skeleton).map_err(|error| error.to_string())?;
     let mut mesh = MeshBuilder::new();
     append_collision_jms(&mut mesh, &jms, skeleton);
-    let mut model = mesh.finish("collision model")?;
-    append_model_errors(tag, &mut model, RenderModelLayer::Collision);
-    if let Some(skeleton) = skeleton {
-        pose_collision_errors(&mut model.errors, &jms, skeleton);
-    }
-    Ok(model)
+    mesh.finish("collision model")
 }
 
 /// Collision BSP vertices are converted from bone-local coordinates into the
 /// render skeleton's bind pose by [`collision_jms_for_game`].
 /// Tool-report points use the same local coordinates and influences, so apply
-/// the identical bind transform before they are drawn with that mesh.
-fn pose_collision_errors(errors: &mut [ModelErrorPrimitive], collision: &JmsFile, skeleton: &[JmsNode]) {
-    let node_map = collision
-        .nodes
+/// the identical bind transform. Only the collision tag's node names are
+/// needed to remap its report influences into the render skeleton.
+pub(crate) fn pose_collision_reports(errors: &mut [ModelErrorPrimitive], tag: &TagFile, skeleton: &[JmsNode]) {
+    if errors.is_empty() {
+        return;
+    }
+    let classic = Game::of(tag) == Game::Halo1;
+    let node_map: Vec<_> = tag.root().elements("nodes")
         .iter()
-        .map(|source| skeleton.iter().position(|node| node.name == source.name))
-        .collect::<Vec<_>>();
+        .map(|source| {
+            let name = source.read_string_id("name").or_else(|| classic.then(|| source.read_string("name")).flatten()).unwrap_or_default();
+            skeleton.iter().position(|node| node.name == name)
+        })
+        .collect();
+    pose_collision_errors(errors, &node_map, skeleton);
+}
 
+fn pose_collision_errors(errors: &mut [ModelErrorPrimitive], node_map: &[Option<usize>], skeleton: &[JmsNode]) {
     let pose_point = |point: &mut ModelErrorPoint| {
-        let posed = pose_collision_value(point.position, point, &node_map, skeleton, true);
+        let posed = pose_collision_value(point.position, point, node_map, skeleton, true);
         if posed.total_weight > f32::EPSILON {
             point.position = posed.value.map(|component| component / posed.total_weight);
             point.node_indices = posed.node_indices;
@@ -202,7 +207,7 @@ fn pose_collision_errors(errors: &mut [ModelErrorPrimitive], collision: &JmsFile
         }
     };
     let pose_direction = |point: &ModelErrorPoint, direction: &mut [f32; 3]| {
-        let posed = pose_collision_value(*direction, point, &node_map, skeleton, false);
+        let posed = pose_collision_value(*direction, point, node_map, skeleton, false);
         let length = posed
             .value
             .iter()
@@ -343,7 +348,6 @@ mod tests {
     #[test]
     fn error_points_follow_the_same_bind_pose_as_the_mesh() {
         let half_turn = std::f32::consts::FRAC_1_SQRT_2;
-        let collision = JmsFile { nodes: vec![rest("spine")], ..Default::default() };
         let quarter_turn = RealQuaternion { i: half_turn, j: 0.0, k: 0.0, w: half_turn };
         let skeleton = [rest("pelvis"), node("spine", RealPoint3d { x: 100.0, y: 200.0, z: 300.0 }, quarter_turn)];
         let point = ModelErrorPoint { position: [0.0, 1.0, 0.0], node_indices: [0, -1, -1, -1], node_weights: [1.0, 0.0, 0.0, 0.0] };
@@ -354,7 +358,7 @@ mod tests {
             layer: RenderModelLayer::Collision,
             shape: ModelErrorShape::Vector { point, normal: [0.0, 1.0, 0.0], length: 1.0 },
         }];
-        pose_collision_errors(&mut errors, &collision, &skeleton);
+        pose_collision_errors(&mut errors, &[Some(1)], &skeleton);
         let ModelErrorShape::Vector { point, normal, .. } = &errors[0].shape else {
             panic!("expected vector error");
         };

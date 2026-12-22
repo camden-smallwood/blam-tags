@@ -1,5 +1,10 @@
 //! ASS scenes as display geometry: one region per layer, instances placed.
 
+use std::collections::BTreeMap;
+
+use blam_tags::math::matrix_math::frame;
+use blam_tags::math::real_math::IDENTITY3;
+use blam_tags::render_geometry::LevelVertexLayout;
 use blam_tags::{AssFile, AssObjectPayload, AssTriangle};
 
 use super::collision_models::collision_material_color;
@@ -7,7 +12,8 @@ use super::{
     COLLISION_REGION, DEFAULT_PERMUTATION, MeshBuilder, PORTAL_COLOR, PORTAL_REGION, RENDER_REGION, WEATHER_COLOR, WEATHER_REGION, place, point,
     region_layer, rotate, to_world,
 };
-use crate::models::models::{LoadedRenderModel, RenderModelBatch, RenderModelMaterial, RenderModelVertex};
+use super::structure_bsp::keep_instanced_meshes;
+use crate::models::models::{InstancedRenderMesh, LoadedRenderModel, RenderMeshPlacement, RenderModelBatch, RenderModelMaterial, RenderModelVertex};
 
 /// Which region an ASS object belongs to, read off its materials. The ASS
 /// builders name recompile-marker layers by convention: `+portal` for cluster
@@ -53,17 +59,7 @@ fn collision_surface(name: &str) -> &str {
 /// `weather` regions so each layer gets its own toggle.
 pub fn ass_scene_geometry(ass: &AssFile, render_only: bool) -> LoadedRenderModel {
     let mut mesh = MeshBuilder::new();
-    // One material per ASS material, so the flat palette still varies across a
-    // BSP's shaders. Untextured on purpose: the ASS keeps shader basenames,
-    // not resolvable tag paths.
-    for material in &ass.materials {
-        mesh.material(RenderModelMaterial { surface: collision_surface(&material.name).to_owned(), ..Default::default() });
-    }
-    if mesh.materials.is_empty() {
-        mesh.material(RenderModelMaterial::default());
-    }
-    let last_material = i32::try_from(mesh.materials.len() - 1).unwrap_or(i32::MAX).min(i32::from(u16::MAX));
-
+    let materials = ass_materials(ass);
     for instance in &ass.instances {
         let object = usize::try_from(instance.object_index).ok().and_then(|index| ass.objects.get(index));
         let Some(AssObjectPayload::Mesh { vertices, triangles }) = object.map(|object| &object.payload) else {
@@ -87,45 +83,125 @@ pub fn ass_scene_geometry(ass: &AssFile, render_only: bool) -> LoadedRenderModel
             }
         });
         let Some(first) = mesh.append(placed) else { break };
-
-        // A batch per material, so per-shader palette colors survive.
-        let mut by_material: Vec<(i32, Vec<u32>)> = Vec::new();
-        for triangle in triangles {
-            if triangle.v.iter().any(|&v| v as usize >= vertices.len()) {
-                continue;
-            }
-            let slot = by_material.iter().position(|(material, _)| *material == triangle.material).unwrap_or_else(|| {
-                by_material.push((triangle.material, Vec::new()));
-                by_material.len() - 1
-            });
-            by_material[slot].1.extend(triangle.v.map(|v| first + v));
-        }
-        for (material, indices) in by_material {
-            let material_index = material.clamp(0, last_material) as u16;
-            let flat_color = match region {
-                // By collision material, as a tag-built BSP's and a `coll`
-                // tag's faces are; the marker's keep collision pink.
-                COLLISION_REGION => Some(collision_material_color(&mesh.materials[usize::from(material_index)].surface)),
-                PORTAL_REGION => Some(PORTAL_COLOR),
-                WEATHER_REGION => Some(WEATHER_COLOR),
-                _ => None,
-            };
-            let start = mesh.indices.len();
-            mesh.indices.extend(indices);
-            mesh.batch(
-                start,
-                RenderModelBatch {
-                    region_name: region.to_owned(),
-                    permutation_name: DEFAULT_PERMUTATION.to_owned(),
-                    material_index,
-                    flat_color,
-                    layer: region_layer(region),
-                    ..Default::default()
-                },
-            );
-        }
+        append_ass_batches(&mut mesh, &materials, triangles, region, vertices.len(), first);
     }
+    mesh.materials = materials;
     mesh.build()
+}
+
+/// The ASS fallback for a standalone BSP keeps every object once, including
+/// the Halo 2 recompile-marker layers. The source uses centimeters; only the
+/// translations and definition positions need the world-unit conversion.
+pub(super) fn instanced_ass_scene(ass: &AssFile) -> LoadedRenderModel {
+    let mut slots = BTreeMap::new();
+    let mut definitions: Vec<(usize, Vec<RenderMeshPlacement>)> = Vec::new();
+    for instance in &ass.instances {
+        let Some(index) = usize::try_from(instance.object_index).ok().filter(|&index| index < ass.objects.len()) else { continue };
+        let slot = *slots.entry(index).or_insert_with(|| {
+            definitions.push((index, Vec::new()));
+            definitions.len() - 1
+        });
+        let axes = IDENTITY3.map(|axis| rotate(&instance.local_rotation, axis));
+        definitions[slot].1.push(RenderMeshPlacement {
+            transform: frame(axes, to_world(point(&instance.local_translation)), instance.local_scale),
+            normal_axes: axes,
+        });
+    }
+    let materials = ass_materials(ass);
+    let mut model = LoadedRenderModel::default();
+    let mut meshes = Vec::new();
+    for (index, placements) in definitions {
+        let AssObjectPayload::Mesh { vertices, triangles } = &ass.objects[index].payload else { continue };
+        if vertices.is_empty() || triangles.is_empty() || u32::try_from(vertices.len()).is_err() {
+            continue;
+        }
+        let region = ass_object_region(ass, triangles);
+        let mut mesh = MeshBuilder::new();
+        append_ass_batches(&mut mesh, &materials, triangles, region, vertices.len(), 0);
+        if mesh.batches.is_empty() {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(vertices.len() * LevelVertexLayout::Plain.stride() as usize);
+        for vertex in vertices {
+            let position = to_world(point(&vertex.position));
+            mesh.bounds = mesh.bounds.with_point(position);
+            for value in position.into_iter().chain(vertex.normal.to_array()).chain([0.0; 2]) {
+                bytes.extend(value.to_le_bytes());
+            }
+        }
+        if !model.regions.iter().any(|existing| existing.name == region) {
+            model.regions.append(&mut mesh.regions);
+        }
+        meshes.push(InstancedRenderMesh {
+            layout: LevelVertexLayout::Plain,
+            vertices: bytes.into(),
+            indices: mesh.indices.into(),
+            streams: Box::default(),
+            batches: mesh.batches,
+            bounds: mesh.bounds,
+            placements: placements.into(),
+            source_piece: None,
+        });
+    }
+    model.materials = materials;
+    keep_instanced_meshes(&mut model, meshes);
+    model
+}
+
+fn ass_materials(ass: &AssFile) -> Vec<RenderModelMaterial> {
+    // The ASS keeps shader basenames rather than resolvable tag paths.
+    let mut materials: Vec<_> = ass.materials.iter()
+        .map(|material| RenderModelMaterial { surface: collision_surface(&material.name).to_owned(), ..Default::default() })
+        .collect();
+    if materials.is_empty() {
+        materials.push(RenderModelMaterial::default());
+    }
+    materials
+}
+
+fn append_ass_batches(
+    mesh: &mut MeshBuilder,
+    materials: &[RenderModelMaterial],
+    triangles: &[AssTriangle],
+    region: &str,
+    vertex_count: usize,
+    first: u32,
+) {
+    let last_material = (materials.len() - 1).min(usize::from(u16::MAX)) as i32;
+    // One batch per material; the order is the first time it is seen.
+    let mut by_material: Vec<(i32, Vec<u32>)> = Vec::new();
+    for triangle in triangles {
+        if triangle.v.iter().any(|&v| v as usize >= vertex_count) {
+            continue;
+        }
+        let slot = by_material.iter().position(|(material, _)| *material == triangle.material).unwrap_or_else(|| {
+            by_material.push((triangle.material, Vec::new()));
+            by_material.len() - 1
+        });
+        by_material[slot].1.extend(triangle.v.map(|v| first + v));
+    }
+    for (material, indices) in by_material {
+        let material_index = material.clamp(0, last_material) as u16;
+        let flat_color = match region {
+            COLLISION_REGION => Some(collision_material_color(&materials[usize::from(material_index)].surface)),
+            PORTAL_REGION => Some(PORTAL_COLOR),
+            WEATHER_REGION => Some(WEATHER_COLOR),
+            _ => None,
+        };
+        let start = mesh.indices.len();
+        mesh.indices.extend(indices);
+        mesh.batch(
+            start,
+            RenderModelBatch {
+                region_name: region.to_owned(),
+                permutation_name: DEFAULT_PERMUTATION.to_owned(),
+                material_index,
+                flat_color,
+                layer: region_layer(region),
+                ..Default::default()
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -133,7 +209,7 @@ mod tests {
     use super::*;
     use crate::geometry::derived_geometry::COLLISION_COLOR;
     use crate::models::models::RenderModelLayer;
-    use blam_tags::math::{RealPoint3d, RealRgbColor, RealVector3d};
+    use blam_tags::math::{RealPoint3d, RealRgbColor, RealVector3d, matrix_math::transform_point};
     use blam_tags::{AssInstance, AssMaterial, AssObject, AssVertex};
 
     /// A scene of one right triangle, a legs' length of 100, per material.
@@ -183,6 +259,29 @@ mod tests {
         let render_only = ass_scene_geometry(&ass, true);
         assert!(render_only.batches.iter().all(|batch| batch.region_name == "render"));
         assert_eq!(render_only.vertices.len(), 3);
+    }
+
+    #[test]
+    fn a_repeated_definition_is_packed_once_with_both_transforms() {
+        let mut ass = scene(&["stone", "+portal"]);
+        ass.instances.push(AssInstance {
+            object_index: 0,
+            local_translation: RealPoint3d { x: 300.0, y: 0.0, z: 0.0 },
+            local_scale: 2.0,
+            ..Default::default()
+        });
+        let model = instanced_ass_scene(&ass);
+        let flat = ass_scene_geometry(&ass, false);
+        assert!(model.vertices.is_empty() && model.indices.is_empty());
+        assert_eq!(model.regions, flat.regions);
+        assert_eq!(model.instanced_meshes.len(), 2);
+        let stone = &model.instanced_meshes[0];
+        assert_eq!(stone.vertices.len, 3 * LevelVertexLayout::Plain.stride());
+        assert_eq!(stone.indices.iter().collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(stone.placements.len(), 2);
+        assert_eq!(transform_point(&stone.placements[1].transform, [1.0, 0.0, 0.0]), [5.0, 0.0, 0.0]);
+        assert_eq!((model.bounds_min, model.bounds_max), (flat.bounds_min, flat.bounds_max));
+        assert_eq!(model.instanced_meshes[1].batches[0].flat_color, Some(PORTAL_COLOR));
     }
 
     /// Each `@` material's faces name its shader and take its color, the

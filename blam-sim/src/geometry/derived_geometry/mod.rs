@@ -222,7 +222,9 @@ fn nothing_to_show(what: &str) -> String {
 
 /// The object of an opened tag that is a mesh of its own.
 fn object_of_mesh(raw: &TagHandle, model: LoadedRenderModel, tags: &Tags) -> LoadedObject {
-    LoadedObject::of_mesh(&raw.key, LoadedRenderModel { game: tags.game(), generation: Some(Game::of(raw)), ..model })
+    let game = crate::models::render_models::game_of(raw, tags.game());
+    let model = LoadedRenderModel { game, generation: Some(Game::of(raw)), ..model };
+    LoadedObject::mesh_with_tags(&raw.key, model, tags)
 }
 
 /// A Halo CE structure BSP's collision JMS as the `collision` layer, a batch
@@ -261,11 +263,14 @@ fn append_jms_collision_by_material(mesh: &mut MeshBuilder, jms: &JmsFile) {
 pub fn collision_or_physics_object(tag: &TagReference, tags: &Tags) -> Result<LoadedObject, String> {
     let raw = tags.raw(tag).map_err(|error| error.to_string())?;
     let skeleton = model_overlays::owning_skeleton(tags, &tag.path);
-    let model = if raw.key.group == u32::from_be_bytes(*b"coll") {
-        collision_model_geometry(&raw, skeleton.as_deref())?
+    let (mut model, layer) = if raw.key.group == u32::from_be_bytes(*b"coll") {
+        (collision_model_geometry(&raw, skeleton.as_deref())?, RenderModelLayer::Collision)
     } else {
-        physics_model_geometry(&raw, skeleton.as_deref())?
+        (physics_model_geometry(&raw, skeleton.as_deref())?, RenderModelLayer::Physics)
     };
+    if crate::render::render_error_report::has_model_errors(&raw.root()) {
+        model.error_sources.push(crate::models::models::ModelErrorSource { tag: tag.clone(), layer });
+    }
     Ok(object_of_mesh(&raw, model, tags))
 }
 

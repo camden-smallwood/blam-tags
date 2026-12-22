@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use blam_tags::game::{Game, GameId};
 use blam_tags::math::real_math::Aabb;
+use blam_tags::render_geometry::{GeometryPiece, IndexRange, LevelVertexLayout, RenderGeometry, VertexRange, VertexStream};
 use blam_tags::{JmsFile, JmsNode, TagFile, TagStruct};
 use blam_tags_definitions::runtime::TagReference;
 
@@ -14,12 +15,14 @@ use crate::animations::animation_pose_solver::read_joint_limits;
 use crate::animations::clip_poses::ObjectClips;
 use crate::animations::model_animations::{AnimationGraphChain, PreviewAnimationEntry};
 use crate::geometry::derived_geometry::{collision_model_geometry, physics_model_geometry};
+use crate::geometry::derived_geometry::collision_models::pose_collision_reports;
+use crate::geometry::derived_geometry::model_overlays::owning_skeleton;
 use crate::models::model_definitions_halo2::region_sort_distance;
 use crate::models::render_model_markers::RenderModelPreviewRegion;
 use crate::models::render_models::{Overflow, VertexBase};
 use crate::objects::object_attachments::CarriedThings;
 use crate::objects::object_placement::{LevelObjects, ObjectIndex};
-use crate::render::render_error_report::append_model_errors;
+use crate::render::render_error_report::{append_model_errors, has_model_errors};
 use crate::tag_files::Tags;
 use crate::tag_files::tag_fields::read_named_string_exact;
 use crate::units::units::UnitHolds;
@@ -216,6 +219,39 @@ pub struct ModelErrorPrimitive {
     pub shape: ModelErrorShape,
 }
 
+/// A tag whose import diagnostics belong to one visual layer of a mesh-only
+/// preview. The tag is opened by the report job, not held with the mesh.
+#[derive(Debug, Clone)]
+pub struct ModelErrorSource {
+    pub tag: TagReference,
+    pub layer: RenderModelLayer,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RenderMeshPlacement {
+    /// Affine columns `[forward, left, up, origin]` relative to the opened model.
+    pub transform: [f32; 12],
+    /// Authored rotation, without the scale applied to positions.
+    pub normal_axes: [[f32; 3]; 3],
+}
+
+/// One reusable BSP mesh. Ranges and bounds are in definition space; all of
+/// its batches are drawn at each transform. Batch indices are relative to
+/// `indices` and material indices refer to the owning model's `materials`.
+#[derive(Debug, Clone)]
+pub struct InstancedRenderMesh {
+    pub layout: LevelVertexLayout,
+    pub vertices: VertexRange,
+    pub indices: IndexRange,
+    pub streams: Box<[(VertexStream, VertexRange)]>,
+    pub batches: Vec<RenderModelBatch>,
+    pub bounds: Aabb,
+    pub placements: Arc<[RenderMeshPlacement]>,
+    /// Mesh and piece in `LoadedRenderModel::instanced_geometry`; absent for
+    /// an ASS definition whose vertices were generated from the export scene.
+    pub source_piece: Option<(u16, usize)>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ModelErrorShape {
     Point(ModelErrorPoint),
@@ -318,6 +354,11 @@ pub struct LoadedRenderModel {
     pub vertices: Arc<[RenderModelVertex]>,
     pub indices: Arc<[u32]>,
     pub batches: Vec<RenderModelBatch>,
+    /// Alongside the ordinary batches when a BSP is opened on its own.
+    pub instanced_meshes: Vec<InstancedRenderMesh>,
+    /// Keep the runtime form alive so other views reuse its buffers. Its
+    /// pieces also provide exact source data for CPU picking and inspection.
+    pub instanced_geometry: Option<Arc<RenderGeometry>>,
     /// One entry per `RenderModelBatch::material_index`, naming the
     /// shader tag that batch draws with. Kept as the raw reference rather than
     /// resolved textures: resolving reads other tags off disk, which belongs on
@@ -331,6 +372,9 @@ pub struct LoadedRenderModel {
     /// tags. They stay separate from draw batches so the UI can paint them as
     /// an always-legible overlay and attach hover text to each primitive.
     pub errors: Vec<ModelErrorPrimitive>,
+    /// Sources for the first-show report job. Composites carry the sources
+    /// of all their successfully included meshes.
+    pub error_sources: Vec<ModelErrorSource>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
     /// The physics model's joint limits, which posing by hand keeps to.
@@ -353,6 +397,13 @@ pub struct LoadedRenderModel {
     pub decorator_stream: Vec<crate::models::render_models_dx9::DecoratorStreamVertex>,
 }
 
+impl LoadedRenderModel {
+    pub fn instanced_piece(&self, mesh: &InstancedRenderMesh) -> Option<&GeometryPiece> {
+        let (index, piece) = mesh.source_piece?;
+        self.instanced_geometry.as_ref()?.mesh(usize::from(index))?.pieces.get(piece)
+    }
+}
+
 /// An opened object, CPU side: its objects (the opened one first, then what
 /// its variant and its hands hold) and what they carry. Whoever draws it makes
 /// its meshes from `objects`.
@@ -373,16 +424,16 @@ pub struct LoadedObject {
     /// their own (a particle model, an imposter, collision, physics, a BSP).
     pub mesh: Option<Arc<LoadedRenderModel>>,
     /// Standalone classic render tags draw a selected detail level as a mesh.
-    /// Keep the reference for detail changes and deferred error reports.
-    pub(crate) render_mesh_source: Option<TagReference>,
-    /// Collision, physics and error meshes: empty until [`load_helpers`] makes
-    /// them, when one of them is first shown.
+    /// Keep the reference for detail changes.
+    pub render_mesh_source: Option<TagReference>,
+    /// Collision and physics meshes: empty until [`load_helpers`] makes them.
     pub helpers: Arc<OnceLock<Arc<LoadedRenderModel>>>,
+    /// Import diagnostics: empty until the separate [`load_error_reports`] job.
+    pub error_reports: Arc<OnceLock<Arc<[ModelErrorPrimitive]>>>,
 }
 
-/// The collision and physics shapes of an opened object and the import tools'
-/// error reports, posed as its render model rests, as one mesh. Made the first
-/// time one of them is shown and kept with the object.
+/// The collision and physics shapes of an opened object, posed as its render
+/// model rests, as one mesh. Made the first time a helper is shown.
 ///
 /// Its regions are the render model's, in their order, then the shapes' own:
 /// the permutations an object draws
@@ -406,21 +457,12 @@ fn helper_mesh(loaded: &LoadedObject, tags: &Tags) -> LoadedRenderModel {
     let root = ObjectIndex(0);
     let definition = loaded.objects.definition_of(root);
     let model = loaded.objects.model_of(root);
-    let render = model.map(|model| &model.render_model).or(loaded.render_mesh_source.as_ref());
-    let render = render.and_then(|render| tags.noted(tags.tag(render)));
-    // The nodes the shapes hang on. Without them they come out where their
-    // own tags put them.
-    let nodes = render
-        .as_ref()
-        .and_then(|render| blam_tags::jms::render_model_skeleton(render).ok())
-        .or_else(|| skeleton_model_pose(&definition?.tag, tags));
+    let nodes = definition.and_then(|definition| {
+        let render = model.and_then(|model| tags.noted(tags.tag(&model.render_model)));
+        render_bind_pose(render.as_deref(), &definition.tag, tags)
+    });
     let nodes = nodes.as_deref();
     let mut layers = Vec::new();
-    if let Some(render) = &render {
-        let mut reports = LoadedRenderModel::default();
-        append_model_errors(render, &mut reports, RenderModelLayer::Render);
-        layers.push(reports);
-    }
     let mut keep = |tag: &TagReference, built: Result<LoadedRenderModel, String>| match built {
         Ok(layer) => layers.push(layer),
         Err(error) => tags.note(format!("{}: {error}", tag.path)),
@@ -446,6 +488,71 @@ fn helper_mesh(loaded: &LoadedObject, tags: &Tags) -> LoadedRenderModel {
         None => loaded.mesh.as_ref().map_or_else(Vec::new, |mesh| mesh.regions.clone()),
     };
     joined(regions, layers)
+}
+
+/// Read the opened model's import reports when the error overlay is requested.
+/// The read list belongs to `tags`; run on a worker with the preview's draft
+/// view. No collision or physics mesh is constructed here.
+pub fn load_error_reports(loaded: &LoadedObject, tags: &Tags) -> Arc<[ModelErrorPrimitive]> {
+    if let Some(reports) = loaded.error_reports.get() {
+        return Arc::clone(reports);
+    }
+    let reports = read_error_reports(loaded, tags);
+    if tags.is_cancelled() {
+        return reports;
+    }
+    Arc::clone(loaded.error_reports.get_or_init(|| reports))
+}
+
+fn read_error_reports(loaded: &LoadedObject, tags: &Tags) -> Arc<[ModelErrorPrimitive]> {
+    let root = ObjectIndex(0);
+    let definition = loaded.objects.definition_of(root);
+    let model = loaded.objects.model_of(root);
+    let render = model.map(|model| &model.render_model);
+    let render = render.and_then(|reference| tags.noted(tags.tag(reference)));
+    let mut reports = LoadedRenderModel::default();
+    if let Some(render) = &render {
+        append_model_errors(render, &mut reports, RenderModelLayer::Render);
+    }
+    if let Some(definition) = definition {
+        if let Some(reference) = &definition.collision
+            && let Some(collision) = tags.noted(tags.tag(reference))
+            && has_model_errors(&collision.root())
+        {
+            let nodes = render_bind_pose(render.as_deref(), &definition.tag, tags);
+            append_collision_reports(&collision, &mut reports, nodes.as_deref());
+        }
+        if let Some(reference) = definition.physics.as_ref().filter(|reference| reference.group == Some(u32::from_be_bytes(*b"phmo")))
+            && let Some(physics) = tags.noted(tags.tag(reference))
+        {
+            append_model_errors(&physics, &mut reports, RenderModelLayer::Physics);
+        }
+    }
+    if let Some(mesh) = &loaded.mesh {
+        reports.errors.extend(mesh.errors.iter().cloned());
+        for source in &mesh.error_sources {
+            let Some(tag) = tags.noted(tags.raw(&source.tag)) else { continue };
+            if source.layer == RenderModelLayer::Collision && has_model_errors(&tag.root()) {
+                let nodes = owning_skeleton(tags, &source.tag.path);
+                append_collision_reports(&tag, &mut reports, nodes.as_deref());
+            } else {
+                append_model_errors(&tag, &mut reports, source.layer);
+            }
+        }
+    }
+    reports.errors.into()
+}
+
+fn append_collision_reports(collision: &TagFile, reports: &mut LoadedRenderModel, skeleton: Option<&[JmsNode]>) {
+    let first = reports.errors.len();
+    append_model_errors(collision, reports, RenderModelLayer::Collision);
+    if let Some(skeleton) = skeleton {
+        pose_collision_reports(&mut reports.errors[first..], collision, skeleton);
+    }
+}
+
+fn render_bind_pose(render: Option<&TagFile>, opened: &TagReference, tags: &Tags) -> Option<Vec<JmsNode>> {
+    render.and_then(|render| blam_tags::jms::render_model_skeleton(render).ok()).or_else(|| skeleton_model_pose(opened, tags))
 }
 
 /// The rest pose of a Campaign Evolved object or `.model`, which has a

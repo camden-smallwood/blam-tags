@@ -69,7 +69,7 @@ fn model_skeleton(tags: &Tags, model: &TagFile) -> Option<Vec<JmsNode>> {
 /// them, and for them the render model of the same name is asked. Halo CE has no
 /// `.model`; its render model is a `gbxmodel`. `None`: nobody was found, and the
 /// tag is shown unposed instead of in a wrong pose.
-pub(super) fn owning_skeleton(tags: &Tags, name: &str) -> Option<Vec<JmsNode>> {
+pub(crate) fn owning_skeleton(tags: &Tags, name: &str) -> Option<Vec<JmsNode>> {
     if let Ok(model) = tags.raw((b"hlmt", name))
         && let Some(skeleton) = model_skeleton(tags, &model)
     {

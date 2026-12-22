@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
 use blam_sim::effects::effect_world::PartKey;
+use blam_sim::effects::effects::started::RunId;
 use blam_sim::effects::flare_world::{FlareSourceKind, RunningFlare};
 use blam_sim::effects::lens_flares::{FlareInput, FlareMath, LensFlareDefinition};
 use blam_sim::objects::light_definitions::{LightDefinition, LitLight};
 use blam_sim::objects::light_locations::LightListing;
 use blam_sim::objects::light_priority::LightPriority;
-use blam_sim::objects::object_functions::FunctionsAt;
+use blam_sim::objects::object_placement::ObjectOrigin;
 use blam_sim::render::camera_fx_settings::{ExposureStops, SelfIllum, WHITE_POINT_SCALE};
 use blam_sim::render::render_lens_flares::{FlareListing, LaterLevelFlares, LevelFlare};
 use blam_sim::render::render_lens_flares_halo2::Halo2LevelFlares;
@@ -287,9 +288,9 @@ impl FlareFeature {
                 return;
             }
             sprites.clear();
-            let functions = flare.object.map_or(FunctionsAt::EMPTY, |object| cx.world.objects.functions(object));
-            let flare = RunningFlare { input, ..flare.clone() };
-            flare.sprites(functions, view, cx.time, 1.0, &mut sprites);
+            let functions = flare.object.filter(|_| flare.source == FlareSourceKind::Attachment)
+                .map(|object| cx.world.objects.functions(object));
+            flare.sprites_at_input(&input, functions, view, cx.time, [1.0; 2], &mut sprites);
             let patches = patches(lens, &input, view);
             let texels = patches.map(|patch| patch.map(|_| {
                 let texel = next_texel;
@@ -341,7 +342,7 @@ impl FlareFeature {
                 }
             }
         }
-        for flare in cx.sim.effects.flares.iter().filter(|flare| self.live_listed(cx, flare)) {
+        for flare in cx.sim.effects.flares.iter().filter(|flare| self.live_listed(cx, flare, sky)) {
             add(flare, flare.input);
         }
         // Base shares are contiguous, including the ones the sun glow uses.
@@ -369,8 +370,23 @@ impl FlareFeature {
         }
     }
 
-    fn live_listed(&self, cx: &ViewContext<'_>, flare: &RunningFlare) -> bool {
+    fn live_listed(&self, cx: &ViewContext<'_>, flare: &RunningFlare, sky: Option<u16>) -> bool {
         let state = cx.world.objects;
+        if self.level.is_some()
+            && matches!(self.game, GameId::Halo4 | GameId::Halo2Amp)
+            && matches!(flare.source, FlareSourceKind::Effect | FlareSourceKind::Projectile)
+        {
+            // A nested or detached part can move away from its effect's
+            // owner. A sky effect is listed with that sky, even outside the BSP.
+            let owner = cx.sim.effects.started.get(RunId(flare.key.run)).and_then(|run| run.owner);
+            let sky_origin = owner.into_iter().chain(flare.object).find_map(|object| {
+                let ObjectOrigin::Sky { index } = state.objects().get(object)?.origin else { return None };
+                Some(u16::from(index))
+            });
+            if let Some(index) = sky_origin {
+                return sky == Some(index);
+            }
+        }
         if flare.object.and_then(|object| state.objects().get(object)).is_some_and(|object| {
             let root = object.root;
             state.objects().get(root).is_some_and(|root_row| cx.input.hidden.contains(&root_row.kind))

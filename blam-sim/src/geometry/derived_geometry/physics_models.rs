@@ -11,7 +11,6 @@ use super::{
     Corner, DEFAULT_PERMUTATION, MeshBuilder, PHYSICS_COLOR, PHYSICS_REGION, SKINNING_NODE_LIMIT, face_normal, place, point, rotate, to_world,
 };
 use crate::models::models::{BatchOutline, LoadedRenderModel, RenderModelBatch, RenderModelLayer, RenderModelMaterial, RenderModelVertex};
-use crate::render::render_error_report::append_model_errors;
 
 /// A physics tag (`phmo`) tessellated shape by shape. The tag stores
 /// parametric primitives — spheres, boxes, pills, convex polyhedra — with no
@@ -51,9 +50,7 @@ pub fn physics_model_geometry(tag: &TagFile, skeleton: Option<&[JmsNode]>) -> Re
     }
     let mut mesh = MeshBuilder::new();
     push_physics_batches(&mut mesh, vertices, lines);
-    let mut model = mesh.finish("physics model")?;
-    append_model_errors(tag, &mut model, RenderModelLayer::Physics);
-    Ok(model)
+    mesh.finish("physics model")
 }
 
 /// Appends a shape's `triples` moved by the bone it hangs on, and weighted to

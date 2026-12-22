@@ -60,6 +60,7 @@ const STRUCTURE: &[EntrySpec] = &[
     level(TRANSPARENT_ENTRY, whole_point("static_prt_quadratic"), blended_quadratic, StateRule::StructureBlend),
     level(TRANSPARENT_ENTRY, whole_point("static_sh"), blended_probe, StateRule::StructureBlend),
     level(SHADOW_GENERATE, point("shadow_generate"), solid_with_holes, StateRule::Shadow),
+    for_a_light(level(DYNAMIC_LIGHT, point("dynamic_light"), is_opaque, StateRule::LightAdd)),
 ];
 
 pub static HALO3_STRUCTURE: &[EntrySpec] = &clusters_and_instances::<{ 2 * STRUCTURE.len() }>(STRUCTURE);

@@ -19,11 +19,12 @@ use blam_tags::{RenderModel, TagFile, TagLoadError};
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::models::models::{
-    BatchSortPosition, DetailCull, LoadedRenderModel, RenderModelBatch, RenderModelInstances, RenderModelLayer,
+    BatchSortPosition, DetailCull, LoadedRenderModel, ModelErrorSource, RenderModelBatch, RenderModelInstances, RenderModelLayer,
     RenderModelMaterial, RenderModelVertex,
 };
 use crate::models::render_model_definitions_dx9::apply_detail_level;
 use crate::models::render_model_markers::{RenderModelPreviewMarker, RenderModelPreviewNode, RenderModelPreviewRegion};
+use crate::render::render_error_report::has_model_errors;
 use crate::tag_files::Tags;
 use crate::tag_files::object_load::not_usable;
 
@@ -487,9 +488,12 @@ pub fn render_model_geometry(
         let mesh = &meshes[mesh];
         mesh.pieces.iter().map(|piece| TagPiece { mesh, piece }).collect()
     };
-    let loaded = assemble(&model, meshes.len(), pieces, PartRule::of_tag(&file), &sort);
+    let mut loaded = assemble(&model, meshes.len(), pieces, PartRule::of_tag(&file), &sort);
     if loaded.batches.is_empty() {
         return Err(not_usable(file.key(), "This render tag has no previewable draw batches.", tags));
+    }
+    if has_model_errors(&file.root()) {
+        loaded.error_sources.push(ModelErrorSource { tag: tag.clone(), layer: RenderModelLayer::Render });
     }
     Ok(LoadedRenderModel { detail_levels, game, generation: Some(Game::of(&file)), ..loaded })
 }

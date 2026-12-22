@@ -5,12 +5,17 @@
 
 use std::sync::Arc;
 
-use blam_tags::{TagFieldData, TagFile, TagStruct};
+use blam_tags::{ReadPlan, Reads, TagFieldData, TagFile, TagStruct, Want};
 
 use crate::models::models::{
     LoadedRenderModel, MODEL_ERROR_FALLBACK_COLOR, ModelErrorPoint, ModelErrorPrimitive, ModelErrorShape,
     RenderModelLayer,
 };
+
+/// Cheap presence check: no report points are decoded.
+pub(crate) fn has_model_errors(root: &TagStruct<'_>) -> bool {
+    root.field("errors").and_then(|field| field.as_block()).is_some_and(|categories| !categories.is_empty())
+}
 
 /// Attach every drawable error-report primitive in `tag` to `preview`.
 ///
@@ -87,11 +92,13 @@ fn append_point_block(
     let Some(block) = report.field(field_name).and_then(|field| field.as_block()) else {
         return;
     };
+    let entry_plan = block.plan::<EntryFields>();
+    let mut points = PointReader::new(block.plan::<PointFields>());
     preview.errors.extend(block.iter().filter_map(|entry| {
-        read_error_point(&entry).map(|point| ModelErrorPrimitive {
+        points.read(&entry).map(|point| ModelErrorPrimitive {
             label: Arc::clone(label),
             non_critical,
-            color: read_error_color(&entry),
+            color: read_error_color(&entry, &entry_plan),
             layer,
             shape: ModelErrorShape::Point(point),
         })
@@ -108,15 +115,17 @@ fn append_comment_block(
     let Some(block) = report.field("comments").and_then(|field| field.as_block()) else {
         return;
     };
+    let entry_plan = block.plan::<EntryFields>();
+    let mut points = PointReader::new(block.plan::<PointFields>());
     preview.errors.extend(block.iter().filter_map(|entry| {
-        let point = read_error_point(&entry)?;
-        let label = read_data_text(&entry, "text")
+        let point = points.read(&entry)?;
+        let label = entry.planned(&entry_plan, 1).and_then(|field| read_data_text(field.as_data()?))
             .filter(|text| !text.trim().is_empty())
             .map_or_else(|| Arc::clone(fallback_label), Arc::from);
         Some(ModelErrorPrimitive {
             label,
             non_critical,
-            color: read_error_color(&entry),
+            color: read_error_color(&entry, &entry_plan),
             layer,
             shape: ModelErrorShape::Point(point),
         })
@@ -133,18 +142,23 @@ fn append_vector_block(
     let Some(block) = report.field("vectors").and_then(|field| field.as_block()) else {
         return;
     };
+    let entry_plan = block.plan::<EntryFields>();
+    let mut points = PointReader::new(block.plan::<PointFields>());
     preview.errors.extend(block.iter().filter_map(|entry| {
-        let point = read_error_point(&entry)?;
-        let normal = read_vector(&entry, "normal")?;
-        let length = Some(entry.real("screen length")).filter(|length| *length > 0.0).unwrap_or(0.1);
+        let point = points.read(&entry)?;
+        let TagFieldData::RealVector3d(normal) = entry.planned(&entry_plan, 2)?.value()? else { return None };
+        let length = match entry.planned(&entry_plan, 3).and_then(|field| field.value()) {
+            Some(TagFieldData::Real(length)) if length.is_finite() && length > 0.0 => length,
+            _ => 0.1,
+        };
         Some(ModelErrorPrimitive {
             label: Arc::clone(label),
             non_critical,
-            color: read_error_color(&entry),
+            color: read_error_color(&entry, &entry_plan),
             layer,
             shape: ModelErrorShape::Vector {
                 point,
-                normal,
+                normal: normal.to_array(),
                 length,
             },
         })
@@ -163,20 +177,20 @@ fn append_point_array_block(
     let Some(block) = report.field(field_name).and_then(|field| field.as_block()) else {
         return;
     };
+    let entry_plan = block.plan::<EntryFields>();
+    let mut reader = None;
     preview.errors.extend(block.iter().filter_map(|entry| {
-        let points = entry
-            .field("points")?
-            .as_array()?
-            .iter()
-            .filter_map(|element| read_error_point(&element))
-            .collect::<Vec<_>>();
+        let array = entry.planned(&entry_plan, 4)?.as_array()?;
+        let first = array.element(0)?;
+        let reader = reader.get_or_insert_with(|| PointReader::new(first.plan::<PointFields>()));
+        let points: Vec<_> = array.iter().filter_map(|element| reader.read(&element)).collect();
         if points.len() < 2 {
             return None;
         }
         Some(ModelErrorPrimitive {
             label: Arc::clone(label),
             non_critical,
-            color: read_error_color(&entry),
+            color: read_error_color(&entry, &entry_plan),
             layer,
             // Two points make no face; drawn as the edge they are, so the
             // report still shows and can be hovered.
@@ -189,43 +203,77 @@ fn append_point_array_block(
     }));
 }
 
-fn read_error_point(value: &TagStruct<'_>) -> Option<ModelErrorPoint> {
-    // Vertex/vector/comment elements contain the point definition directly;
-    // line/triangle/quad arrays wrap it in a field also named `point`.
-    let point = value.field("point").and_then(|field| field.as_struct()).unwrap_or(*value);
-    let position = match point.field("position")?.value()? {
-        TagFieldData::RealPoint3d(point) => [point.x, point.y, point.z],
-        _ => return None,
-    };
-    let mut node_indices = [-1; 4];
-    if let Some(array) = point.field("node indices").and_then(|field| field.as_array()) {
-        for (slot, element) in array.iter().take(4).enumerate() {
-            node_indices[slot] = match element.field("node index").and_then(|field| field.value()) {
-                Some(TagFieldData::CharInteger(index)) => index as i16,
-                // NONE in a byte.
-                Some(TagFieldData::ByteInteger(u8::MAX)) => -1,
-                Some(TagFieldData::ByteInteger(index)) => index as i16,
-                _ => -1,
-            };
-        }
-    }
-    let mut node_weights = [0.0; 4];
-    if let Some(array) = point.field("node weights").and_then(|field| field.as_array()) {
-        for (slot, element) in array.iter().take(4).enumerate() {
-            if let Some(TagFieldData::Real(weight)) = element.field("node weight").and_then(|field| field.value()) {
-                node_weights[slot] = weight;
-            }
-        }
-    }
-    Some(ModelErrorPoint {
-        position,
-        node_indices,
-        node_weights,
-    })
+struct EntryFields;
+impl Reads for EntryFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("color"), Want::new("text"), Want::new("normal"), Want::new("screen length"), Want::new("points"),
+    ];
 }
 
-fn read_data_text(value: &TagStruct<'_>, field_name: &str) -> Option<String> {
-    let bytes = value.field(field_name)?.as_data()?;
+struct PointFields;
+impl Reads for PointFields {
+    // Vertex/vector/comment rows store these directly; other report kinds
+    // wrap the points of a face or line in an inline `point` struct.
+    const FIELDS: &'static [Want] = &[
+        Want { name: "point/position", old: &["position"], options: &[] },
+        Want { name: "point/node indices", old: &["node indices"], options: &[] },
+        Want { name: "point/node weights", old: &["node weights"], options: &[] },
+    ];
+}
+
+struct NodeIndex;
+impl Reads for NodeIndex {
+    const FIELDS: &'static [Want] = &[Want::new("node index")];
+}
+
+struct NodeWeight;
+impl Reads for NodeWeight {
+    const FIELDS: &'static [Want] = &[Want::new("node weight")];
+}
+
+struct PointReader {
+    point: Arc<ReadPlan>,
+    node_index: Option<Arc<ReadPlan>>,
+    node_weight: Option<Arc<ReadPlan>>,
+}
+
+impl PointReader {
+    fn new(point: Arc<ReadPlan>) -> Self {
+        Self { point, node_index: None, node_weight: None }
+    }
+
+    fn read(&mut self, point: &TagStruct<'_>) -> Option<ModelErrorPoint> {
+        let TagFieldData::RealPoint3d(position) = point.planned(&self.point, 0)?.value()? else { return None };
+        let mut node_indices = [-1; 4];
+        if let Some(array) = point.planned(&self.point, 1).and_then(|field| field.as_array())
+            && let Some(first) = array.element(0)
+        {
+            let plan = self.node_index.get_or_insert_with(|| first.plan::<NodeIndex>());
+            for (out, element) in node_indices.iter_mut().zip(array.iter()) {
+                *out = match element.planned(plan, 0).and_then(|field| field.value()) {
+                    Some(TagFieldData::CharInteger(index)) => i16::from(index),
+                    // NONE in a byte.
+                    Some(TagFieldData::ByteInteger(index)) if index != u8::MAX => i16::from(index),
+                    _ => -1,
+                };
+            }
+        }
+        let mut node_weights = [0.0; 4];
+        if let Some(array) = point.planned(&self.point, 2).and_then(|field| field.as_array())
+            && let Some(first) = array.element(0)
+        {
+            let plan = self.node_weight.get_or_insert_with(|| first.plan::<NodeWeight>());
+            for (out, element) in node_weights.iter_mut().zip(array.iter()) {
+                if let Some(TagFieldData::Real(weight)) = element.planned(plan, 0).and_then(|field| field.value()) {
+                    *out = weight;
+                }
+            }
+        }
+        Some(ModelErrorPoint { position: position.to_array(), node_indices, node_weights })
+    }
+}
+
+fn read_data_text(bytes: &[u8]) -> Option<String> {
     let end = bytes
         .iter()
         .position(|&byte| byte == 0)
@@ -233,14 +281,7 @@ fn read_data_text(value: &TagStruct<'_>, field_name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes[..end]).trim().to_owned())
 }
 
-fn read_vector(value: &TagStruct<'_>, field_name: &str) -> Option<[f32; 3]> {
-    match value.field(field_name)?.value()? {
-        TagFieldData::RealVector3d(vector) => Some([vector.i, vector.j, vector.k]),
-        _ => None,
-    }
-}
-
-fn read_error_color(value: &TagStruct<'_>) -> [u8; 4] {
+fn read_error_color(value: &TagStruct<'_>, plan: &ReadPlan) -> [u8; 4] {
     let channel = |value: f32| {
         if value.is_finite() {
             (value.clamp(0.0, 1.0) * 255.0).round() as u8
@@ -248,7 +289,7 @@ fn read_error_color(value: &TagStruct<'_>) -> [u8; 4] {
             0
         }
     };
-    match value.field("color").and_then(|field| field.value()) {
+    match value.planned(plan, 0).and_then(|field| field.value()) {
         Some(TagFieldData::RealArgbColor(color)) => [
             channel(color.red),
             channel(color.green),
@@ -310,4 +351,54 @@ fn read_report_severity(value: &TagStruct<'_>, field_name: &str) -> Option<Repor
 /// The report's `non-critical` flag, by name (`error_report_flags`).
 fn read_non_critical_flag(value: &TagStruct<'_>) -> Option<bool> {
     Some(value.field("flags")?.flag("non-critical")?.is_set())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use blam_tags::game::GameId;
+    use blam_tags::tag_file_backends::TagSource;
+    use blam_tags::test_kits::{definition, definitions_root};
+    use blam_tags::{OpenTag, OpenTags, TagFileName, TagInstances, TagInstancesPolicy, TagKey, TagStore, TagVersion};
+    use blam_tags_definitions::runtime::TagReference;
+
+    use crate::models::models::{LoadedObject, ModelErrorSource, load_error_reports, load_helpers};
+    use crate::tag_files::{TagKit, runtime_tag::RuntimeTags};
+
+    #[test]
+    fn mesh_report_sources_are_read_only_by_the_report_job() {
+        let definitions_root = definitions_root();
+        let source = TagSource::LooseFolder { root: PathBuf::new(), game: Some(GameId::Halo3), definitions_root: definitions_root.clone() };
+        let documents = OpenTags::default();
+        let store = TagStore::new(Arc::new(source), TagInstances::new(TagInstancesPolicy { kept_bytes: 0 }), documents.clone());
+        let group = u32::from_be_bytes(*b"mode");
+        let reference = TagReference { group: Some(group), path: "report_fixture".to_owned() };
+        let key = TagKey::of(store.id(), &TagFileName::new(group, "render_model", reference.path.as_str()));
+        let mut tag = TagFile::new(definition("halo3_mcc/render_model.json")).unwrap();
+        for path in ["errors", "errors[0]/reports", "errors[0]/reports[0]/vertices"] {
+            tag.root_mut().field_path_mut(path).unwrap().as_block_mut().unwrap().add_element();
+        }
+        tag.root_mut().field_path_mut("errors[0]/reports[0]/type").unwrap()
+            .set(TagFieldData::CharEnum { value: 3, name: None }).unwrap();
+        documents.set(key.clone(), OpenTag { tag: Arc::new(tag), version: TagVersion::Document { id: 1, revision: 1 } });
+        let kit = TagKit::new(store, definitions_root.into(), RuntimeTags::new(0));
+        let mesh = LoadedRenderModel {
+            error_sources: vec![ModelErrorSource { tag: reference, layer: RenderModelLayer::Render }],
+            ..Default::default()
+        };
+        let loaded = LoadedObject::of_mesh(&key, mesh);
+        let tags = kit.tags();
+        assert!(load_helpers(&loaded, &tags).errors.is_empty());
+        assert!(loaded.error_reports.get().is_none());
+        assert!(tags.finish().get(&key).is_none());
+
+        let tags = kit.tags();
+        let reports = load_error_reports(&loaded, &tags);
+        assert_eq!(reports.len(), 1);
+        assert!(matches!(&reports[0].shape, ModelErrorShape::Point(_)));
+        assert!(matches!(tags.finish().get(&key), Some(TagVersion::Document { revision: 1, .. })));
+        assert!(Arc::ptr_eq(&reports, &load_error_reports(&loaded, &kit.tags())));
+    }
 }

@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use blam_tags::animation::AnimationType;
-use blam_tags::animation::graph::{AnimationId, GraphMode, ModelAnimationGraph};
+use blam_tags::animation::graph::{AnimationId, ModelAnimationGraph};
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::Matrix4;
 use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
@@ -318,7 +318,7 @@ fn device(definition: &ObjectDefinition, chain: &AnimationGraphChain) -> RestBas
             let position = chain
                 .find("position")
                 .or_else(|| chain.find_action(ANY, ANY, ANY, "position"))
-                .or_else(|| find_overlay(chain, [ANY; 3], "position"));
+                .or_else(|| chain.find_overlay([ANY; 3], "position"));
             (position, chain.find("device:power"))
         }
     };
@@ -372,8 +372,14 @@ fn rest_overlays(definition: &ObjectDefinition, chain: &AnimationGraphChain, bas
 /// The graph's `object overlays`: by frame, or by scale, which runs the clip
 /// on and weighs it by the function.
 fn object_overlays(chain: &AnimationGraphChain, out: &mut Vec<RestOverlay>) {
-    for (graph, overlay) in own_then_inherited(chain, |graph| graph.object_overlays.as_slice(), |overlay| &overlay.label) {
-        let Some(clip) = clip_of(chain, graph, overlay.animation) else { continue };
+    let overlays = resolved_rows(
+        chain,
+        chain.merged_object_overlays(),
+        |graph| graph.object_overlays.as_slice(),
+        |overlay| &overlay.label,
+        |overlay| overlay.animation,
+    );
+    for (clip, overlay) in overlays {
         let function = FunctionName::of(&overlay.function);
         let weight = FunctionName::of(&overlay.weight_function);
         out.push(if overlay.by_frame {
@@ -406,7 +412,7 @@ fn function_overlays(game: GameId, chain: &AnimationGraphChain, base: ClipRef, o
     let mut found: Vec<(u8, RestOverlay)> = Vec::with_capacity(group.functions.len());
     for &index in &group.functions {
         let Some(overlay) = graph.function_overlays.get(usize::from(index)) else { continue };
-        let Some(clip) = clip_of(chain, at, overlay.animation) else { continue };
+        let Some(clip) = chain.resolve(at, overlay.animation) else { continue };
         let strict_looping = overlay.strict_looping;
         // With both named the frame ratio wins; with neither it runs at 1.
         let by_ratio = !overlay.frame_ratio.is_empty();
@@ -428,51 +434,28 @@ fn function_overlays(game: GameId, chain: &AnimationGraphChain, base: ClipRef, o
     out.extend(found.into_iter().map(|(_, overlay)| overlay));
 }
 
-/// The clip that `id`, standing in graph `graph` of the chain, names: -1 is
-/// that graph, other numbers count the graphs it inherits.
-pub(super) fn clip_of(chain: &AnimationGraphChain, graph: usize, id: AnimationId) -> Option<ClipRef> {
-    chain.resolve(graph, id)
-}
-
-/// A list that every graph of the chain has: the object's own elements, then
-/// those of the graphs it inherits whose name was not there yet. With the
-/// number of the graph an element stands in.
-pub(super) fn own_then_inherited<'a, T>(
+/// Use the chain's filtered and rebased rows when it merges the graph. Halo
+/// 2 searches the original rows, whose IDs are relative to their owner.
+pub(super) fn resolved_rows<'a, T>(
     chain: &'a AnimationGraphChain,
+    merged: Option<&'a [T]>,
     list: impl Fn(&'a ModelAnimationGraph) -> &'a [T],
     label: impl Fn(&'a T) -> &'a str,
-) -> Vec<(usize, &'a T)> {
-    let mut found: Vec<(usize, &'a T)> = Vec::new();
-    for (at, graph) in chain.graphs.iter().enumerate() {
+    id: impl Fn(&T) -> AnimationId,
+) -> Vec<(ClipRef, &'a T)> {
+    if let Some(rows) = merged {
+        return rows.iter().filter_map(|row| Some((chain.merged_id(id(row))?, row))).collect();
+    }
+    let mut found: Vec<(usize, &T)> = Vec::new();
+    for (owner, graph) in chain.graphs.iter().enumerate() {
         let before = found.len();
         for element in list(graph) {
             if !found[..before].iter().any(|&(_, known)| label(known) == label(element)) {
-                found.push((at, element));
+                found.push((owner, element));
             }
         }
     }
-    found
-}
-
-/// The overlay `overlay` under `[mode, class, type]`, by the search actions
-/// take (Halo 2 S `0x7CB820`, `0x6889D0`): `any` for the type, for the class,
-/// for both, then the four again with `any` for the mode; the object's own
-/// graph first.
-pub(super) fn find_overlay(chain: &AnimationGraphChain, names: [&str; 3], overlay: &str) -> Option<ClipRef> {
-    chain.graphs.iter().enumerate().find_map(|(at, graph)| clip_of(chain, at, overlay_under(&graph.modes, names, overlay)?))
-}
-
-fn overlay_under(modes: &[GraphMode], [mode, class, kind]: [&str; 3], overlay: &str) -> Option<AnimationId> {
-    (0..8u8).find_map(|step| {
-        let mode = if step & 4 == 0 { mode } else { ANY };
-        let class = if step & 2 == 0 { class } else { ANY };
-        let kind = if step & 1 == 0 { kind } else { ANY };
-        let mode = modes.iter().find(|entry| entry.label == mode)?;
-        let class = mode.weapon_classes.iter().find(|entry| entry.label == class)?;
-        let kind = class.weapon_types.iter().find(|entry| entry.label == kind)?;
-        let set = kind.sets.iter().find(|entry| entry.label == ANY)?;
-        set.overlays.iter().find(|entry| entry.label == overlay).map(|entry| entry.animation)
-    })
+    found.into_iter().filter_map(|(owner, row)| Some((chain.resolve(owner, id(row))?, row))).collect()
 }
 
 /// A Halo CE clip by its name, what follows a `%` aside.

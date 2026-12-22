@@ -129,6 +129,11 @@ fn halo4_screen_techniques_keep_world_mesh_selection() {
 fn halo3_structure_draws_by_its_light() {
     let form = method(b"rmsh", None, &[]);
     for vertex in [VertexKind::World, VertexKind::Rigid] {
+        for list in [HALO3_STRUCTURE, ODST_STRUCTURE] {
+            let light = |blend| shader_of(list, vertex, DYNAMIC_LIGHT, &case(&form, LightKind::PerPixel, PrtKind::None, blend));
+            assert_eq!(light(OPAQUE), Some("dynamic_light"));
+            assert_eq!(light(BLENDED), None);
+        }
         let lit = |light, prt| shader_of(HALO3_STRUCTURE, vertex, LIT, &case(&form, light, prt, OPAQUE));
         assert_eq!(lit(LightKind::PerPixel, PrtKind::Ambient), Some("static_per_pixel"));
         assert_eq!(lit(LightKind::PerVertex, PrtKind::None), Some("static_per_vertex"));

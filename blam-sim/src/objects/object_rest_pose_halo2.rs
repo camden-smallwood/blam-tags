@@ -36,7 +36,7 @@ use crate::effects::surroundings::{SurfaceTest, Surroundings};
 use crate::objects::object_definitions::ObjectModel;
 use crate::objects::object_functions::names::FunctionName;
 use crate::objects::object_placement::ObjectKinds;
-use crate::objects::object_rest_pose::{OverlayDrive, RestOverlay, clip_of, find_overlay, own_then_inherited};
+use crate::objects::object_rest_pose::{OverlayDrive, RestOverlay, resolved_rows};
 
 /// The six of a vehicle at rest and the ratio each plays at.
 const VEHICLE_OVERLAYS: [(&str, f32); 6] =
@@ -58,7 +58,7 @@ pub(super) fn seat_overlays(chain: &AnimationGraphChain) -> Vec<RestOverlay> {
 fn fixed_overlays(chain: &AnimationGraphChain, names: &[(&str, f32)]) -> Vec<RestOverlay> {
     names
         .iter()
-        .filter_map(|&(name, ratio)| Some(fixed(find_overlay(chain, ["combat", "unarmed", "any"], name)?, ratio)))
+        .filter_map(|&(name, ratio)| Some(fixed(chain.find_overlay(["combat", "unarmed", "any"], name)?, ratio)))
         .collect()
 }
 
@@ -72,13 +72,16 @@ pub(super) fn hanging_suspension(chain: &AnimationGraphChain) -> Vec<RestOverlay
     suspensions(chain).into_iter().map(|(clip, _)| fixed(clip, 0.0)).collect()
 }
 
-/// The elements of `vehicle suspension` that have a clip, in the graph's
-/// order.
+/// The same resolved suspension slots for the hanging pose and ground
+/// settling, so each computed wheel ratio reaches the clip it drives.
 fn suspensions(chain: &AnimationGraphChain) -> Vec<(ClipRef, &GraphSuspension)> {
-    own_then_inherited(chain, |graph| graph.suspensions.as_slice(), |suspension| &suspension.label)
-        .into_iter()
-        .filter_map(|(graph, suspension)| Some((clip_of(chain, graph, suspension.animation)?, suspension)))
-        .collect()
+    resolved_rows(
+        chain,
+        chain.merged_suspensions(),
+        |graph| graph.suspensions.as_slice(),
+        |suspension| &suspension.label,
+        |suspension| suspension.animation,
+    )
 }
 
 /// Ratio of each wheel on the ground under a vehicle placed by `transform`,

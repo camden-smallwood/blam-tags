@@ -22,7 +22,8 @@ use blam_tags::{TagFile, TagKey, TagLoadError, is_particle_model_group};
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::animations::clip_poses::ObjectClips;
-use crate::geometry::derived_geometry::{collision_or_physics_object, structure_bsp_geometry, structure_bsp_object};
+use crate::geometry::derived_geometry::{collision_or_physics_object, structure_bsp_geometry};
+use crate::geometry::derived_geometry::structure_bsp::structure_bsp_object_from_raw;
 use crate::models::imposter_models_reach::imposter_model_geometry;
 use crate::models::models::{LoadedObject, LoadedRenderModel, RenderModelInstances, RenderModelLayer, VariantRoll};
 use crate::models::render_models::{game_of, particle_model_geometry, render_model_geometry, tag_stem};
@@ -64,8 +65,8 @@ pub fn load_object(tag: &TagReference, settings: &ObjectLoadSettings, tags: &Tag
             or_not_usable(collision_or_physics_object(tag, tags), &key, tags)
         }
         b"sbsp" => {
-            let _raw = tags.raw(tag)?;
-            or_not_usable(structure_bsp_object(tag, tags), &key, tags)
+            let raw = tags.raw(tag)?;
+            or_not_usable(structure_bsp_object_from_raw(tag, &raw, tags), &key, tags)
         }
         _ => match load_geometry_tag(tag, settings.picks.detail_level, tags) {
             Some(mesh) => Ok(LoadedObject::of_mesh(&key, mesh?)),
@@ -149,6 +150,7 @@ fn with_animations(definition: &ObjectDefinition, objects: LevelObjects, carried
         mesh: None,
         render_mesh_source: None,
         helpers: Arc::default(),
+        error_reports: Arc::default(),
     }
 }
 
@@ -218,7 +220,7 @@ impl LoadedObject {
         Self::mesh_with_tags(key, model, &kit.tags())
     }
 
-    fn mesh_with_tags(key: &TagKey, model: LoadedRenderModel, tags: &Tags) -> Self {
+    pub(crate) fn mesh_with_tags(key: &TagKey, model: LoadedRenderModel, tags: &Tags) -> Self {
         let mut objects = lone_object(key, model.game, tags);
         if let Some(root) = objects.objects.first_mut() {
             root.permutations = model.regions.iter().map(|region| (!region.permutations.is_empty()).then_some(0)).collect();
@@ -261,6 +263,7 @@ fn bare(objects: LevelObjects, mesh: Option<Arc<LoadedRenderModel>>, tags: &Tags
         mesh,
         render_mesh_source: None,
         helpers: Arc::default(),
+        error_reports: Arc::default(),
     }
 }
 

@@ -8,47 +8,60 @@ use blam_tags::game::Game;
 use blam_tags::geometry::{CollisionEdge, collision_ring};
 use blam_tags::math::RealMatrix4x3;
 use blam_tags::math::matrix_math::{frame, transform_point};
-use blam_tags::math::real_math::{IDENTITY3, basis_apply};
+use blam_tags::math::real_math::{Aabb, IDENTITY3, basis_apply};
 use blam_tags::render_geometry::{GeometryParams, RenderGeometry};
 use blam_tags::render_model::{GeometryPartType, RenderMeshPart};
-use blam_tags::{AssFile, Column, JmsFile, Reads, TagBlock, TagFile, TagLoadError, TagStruct, Want};
+use blam_tags::{AssFile, Column, JmsFile, Reads, TagBlock, TagFile, TagHandle, TagLoadError, TagStruct, Want};
 use blam_tags_definitions::runtime::TagReference;
 
-use super::ass_scene::ass_scene_geometry;
+use super::ass_scene::{ass_scene_geometry, instanced_ass_scene};
 use super::{
     Corner, DEFAULT_PERMUTATION, MeshBuilder, PORTAL_COLOR, PORTAL_REGION, RENDER_REGION, append_jms_collision_by_material,
     nothing_to_show, object_of_mesh, push_fan,
 };
-use crate::models::models::{LoadedObject, LoadedRenderModel, RenderModelBatch, RenderModelLayer, RenderModelMaterial, RenderModelVertex};
-use crate::render::render_error_report::append_model_errors;
+use crate::models::models::{
+    InstancedRenderMesh, LoadedObject, LoadedRenderModel, ModelErrorSource, RenderModelBatch, RenderModelLayer, RenderModelMaterial,
+    RenderMeshPlacement, RenderModelVertex,
+};
+use crate::models::render_model_markers::RenderModelPreviewRegion;
+use crate::render::render_error_report::has_model_errors;
 use crate::structures::structures::StructureBspModel;
 use crate::tag_files::Tags;
 
-/// A structure BSP as one plain mesh in world space, with the import tools'
-/// error reports: from its own geometry where it has some, else from the ASS
-/// scene. Every placement of an instanced mesh is a copy of its vertices.
+/// A structure BSP as one plain mesh in world space for callers that require
+/// baked vertices, including the scenario composite. A standalone preview
+/// uses [`structure_bsp_object`] instead.
 /// `render_only` leaves the collision, portal and weather layers out. A layer
 /// that does not decode, though the BSP draws, is noted.
 pub fn structure_bsp_geometry(tag: &TagReference, render_only: bool, tags: &Tags) -> Result<LoadedRenderModel, String> {
     // The scenario composite needs no collision or portal rows. Keep its
-    // drawn BSP on the same skim/range path as the level unless it has a
-    // report to display or needs the ASS fallback.
+    // drawn BSP on the same skim/range path as the level unless it needs the
+    // ASS fallback.
     if render_only && tags.game().is_some_and(|game| game.generation() == Game::Halo3) {
         let skim = tags.skim(tag).map_err(|error| error.to_string())?;
         let root = skim.root();
-        let has_reports = block(&root, "errors").is_some_and(|rows| !rows.is_empty());
-        if has_drawn_rows(&root) && !has_reports {
+        if has_drawn_rows(&root) {
             let drawn = DrawnStructure::read(tag, tags)?;
             let mut mesh = MeshBuilder::new();
             append_drawn_meshes(&mut mesh, &drawn);
-            return mesh.finish("structure BSP");
+            let mut model = mesh.finish("structure BSP")?;
+            if has_model_errors(&root) {
+                model.error_sources.push(ModelErrorSource { tag: tag.clone(), layer: RenderModelLayer::Render });
+            }
+            return Ok(model);
         }
     }
     let raw = tags.raw(tag).map_err(|error| error.to_string())?;
-    structure_bsp_from_raw(tag, &raw, render_only, tags)
+    structure_bsp_from_raw(tag, &raw, render_only, false, tags)
 }
 
-fn structure_bsp_from_raw(tag: &TagReference, raw: &TagFile, render_only: bool, tags: &Tags) -> Result<LoadedRenderModel, String> {
+fn structure_bsp_from_raw(
+    tag: &TagReference,
+    raw: &TagHandle,
+    render_only: bool,
+    instanced: bool,
+    tags: &Tags,
+) -> Result<LoadedRenderModel, String> {
     let game = Game::of(raw);
     let native = match game {
         Game::Halo1 => true,
@@ -60,30 +73,72 @@ fn structure_bsp_from_raw(tag: &TagReference, raw: &TagFile, render_only: bool, 
     let mut model = if native {
         let drawn = DrawnStructure::read(tag, tags)?;
         let mut mesh = MeshBuilder::new();
-        append_drawn_meshes(&mut mesh, &drawn);
+        let instances = if instanced {
+            append_materials(&mut mesh, &drawn);
+            let instances = instanced_drawn_meshes(&drawn);
+            if !instances.is_empty() {
+                mesh.regions.push(RenderModelPreviewRegion {
+                    name: RENDER_REGION.to_owned(),
+                    permutations: vec![DEFAULT_PERMUTATION.to_owned()],
+                });
+            }
+            instances
+        } else {
+            append_drawn_meshes(&mut mesh, &drawn);
+            Vec::new()
+        };
         if !render_only {
             append_layers(&mut mesh, raw, &drawn.model, tags);
         }
-        mesh.build()
+        let mut model = mesh.build();
+        if !instances.is_empty() {
+            model.instanced_geometry = Some(drawn.geometry);
+        }
+        keep_instanced_meshes(&mut model, instances);
+        model
     } else {
         let scene = match game {
             Game::Halo2 => AssFile::from_scenario_structure_bsp_h2(raw),
             Game::Halo1 | Game::Halo3 => AssFile::from_scenario_structure_bsp(raw),
         };
-        ass_scene_geometry(&scene.map_err(|error| error.to_string())?, render_only)
+        let scene = scene.map_err(|error| error.to_string())?;
+        if instanced { instanced_ass_scene(&scene) } else { ass_scene_geometry(&scene, render_only) }
     };
-    if model.vertices.is_empty() {
+    if model.vertices.is_empty() && model.instanced_meshes.is_empty() {
         return Err(nothing_to_show("structure BSP"));
     }
-    append_model_errors(raw, &mut model, RenderModelLayer::Render);
+    if has_model_errors(&raw.root()) {
+        model.error_sources.push(ModelErrorSource { tag: tag.clone(), layer: RenderModelLayer::Render });
+    }
     Ok(model)
 }
 
-/// A structure BSP opened on its own: [`structure_bsp_geometry`] with all its
-/// layers.
+/// A standalone BSP keeps definitions and placements separate. Collision,
+/// portal and weather layers remain individually selectable.
 pub fn structure_bsp_object(tag: &TagReference, tags: &Tags) -> Result<LoadedObject, String> {
     let raw = tags.raw(tag).map_err(|error| error.to_string())?;
-    Ok(object_of_mesh(&raw, structure_bsp_from_raw(tag, &raw, false, tags)?, tags))
+    structure_bsp_object_from_raw(tag, &raw, tags)
+}
+
+pub(crate) fn structure_bsp_object_from_raw(tag: &TagReference, raw: &TagHandle, tags: &Tags) -> Result<LoadedObject, String> {
+    Ok(object_of_mesh(raw, structure_bsp_from_raw(tag, raw, false, true, tags)?, tags))
+}
+
+pub(super) fn keep_instanced_meshes(model: &mut LoadedRenderModel, meshes: Vec<InstancedRenderMesh>) {
+    let mut bounds = if model.vertices.is_empty() {
+        Aabb::EMPTY
+    } else {
+        Aabb { min: model.bounds_min, max: model.bounds_max }
+    };
+    for mesh in &meshes {
+        for placement in &*mesh.placements {
+            bounds = bounds.union(mesh.bounds.transformed(&placement.transform));
+        }
+    }
+    if !bounds.is_empty() {
+        (model.bounds_min, model.bounds_max) = (bounds.min, bounds.max);
+    }
+    model.instanced_meshes = meshes;
 }
 
 fn has_drawn_rows(root: &TagStruct<'_>) -> bool {
@@ -159,10 +214,7 @@ impl Placed<'_> {
     }
 }
 
-/// Every placed mesh, in one batch a material and in material order: a level
-/// is thousands of cluster and instance parts, and one draw a part would be
-/// the slow way to spend a frame.
-fn append_drawn_meshes(out: &mut MeshBuilder, drawn: &DrawnStructure) {
+fn append_materials(out: &mut MeshBuilder, drawn: &DrawnStructure) {
     // Numbered as the parts name them.
     for material in &drawn.model.materials {
         out.material(if names_shader(material) {
@@ -171,6 +223,13 @@ fn append_drawn_meshes(out: &mut MeshBuilder, drawn: &DrawnStructure) {
             RenderModelMaterial::default()
         });
     }
+}
+
+/// Every placed mesh, in one batch a material and in material order: a level
+/// is thousands of cluster and instance parts, and one draw a part would be
+/// the slow way to spend a frame.
+fn append_drawn_meshes(out: &mut MeshBuilder, drawn: &DrawnStructure) {
+    append_materials(out, drawn);
     let mut by_material: Vec<Vec<u32>> = vec![Vec::new(); drawn.model.materials.len()];
     for placed in drawn.placed() {
         let Some(mesh) = drawn.geometry.mesh(usize::from(placed.mesh)) else { continue };
@@ -214,6 +273,51 @@ fn append_drawn_meshes(out: &mut MeshBuilder, drawn: &DrawnStructure) {
             },
         );
     }
+}
+
+fn instanced_drawn_meshes(drawn: &DrawnStructure) -> Vec<InstancedRenderMesh> {
+    let mut placed = BTreeMap::<u16, Vec<RenderMeshPlacement>>::new();
+    for placement in drawn.placed() {
+        placed.entry(placement.mesh).or_default().push(RenderMeshPlacement {
+            transform: placement.transform(),
+            normal_axes: placement.axes(),
+        });
+    }
+    let mut result = Vec::new();
+    for (number, placements) in placed {
+        let Some(mesh) = drawn.geometry.mesh(usize::from(number)) else { continue };
+        let placements: Arc<[RenderMeshPlacement]> = placements.into();
+        let bounds = Aabb { min: mesh.bounds[0], max: mesh.bounds[1] };
+        for (piece_index, piece) in mesh.pieces.iter().enumerate() {
+            let batches: Vec<_> = piece.parts.iter().filter(|part| drawn.draws(part)).filter_map(|part| {
+                let count = part.index_count.min(piece.indices.count.saturating_sub(part.index_start)) / 3 * 3;
+                if count == 0 {
+                    return None;
+                }
+                Some(RenderModelBatch {
+                    region_name: RENDER_REGION.to_owned(),
+                    permutation_name: DEFAULT_PERMUTATION.to_owned(),
+                    material_index: part.material_index,
+                    index_start: part.index_start,
+                    index_count: count,
+                    ..Default::default()
+                })
+            }).collect();
+            if !batches.is_empty() {
+                result.push(InstancedRenderMesh {
+                    layout: piece.layout,
+                    vertices: piece.vertices.clone(),
+                    indices: piece.indices.clone(),
+                    streams: piece.streams.clone(),
+                    batches,
+                    bounds,
+                    placements: Arc::clone(&placements),
+                    source_piece: Some((number, piece_index)),
+                });
+            }
+        }
+    }
+    result
 }
 
 /// The layers beside the drawn geometry: from Halo 3 on the cluster portals
@@ -440,5 +544,21 @@ mod tests {
         surfaces.dedup();
         assert!(batches > 1 && surfaces.len() == batches, "one batch a name: {batches} batches of {surfaces:?}");
         assert!(surfaces.iter().all(|surface| !surface.contains('\\')), "names, not paths: {surfaces:?}");
+    }
+
+    #[test]
+    fn a_standalone_bsp_retains_the_runtime_buffers_and_separate_placements() {
+        let Some((tags, tag)) = kit_bsp(GameId::Halo3, r"levels\dlc\sidewinder\sidewinder") else { return };
+        let opened = built(structure_bsp_object(&tag, &tags));
+        let model = opened.mesh.as_deref().expect("the standalone model");
+        let repeated = model.instanced_meshes.iter().find(|mesh| mesh.placements.len() > 1).expect("a reused definition");
+        let piece = model.instanced_piece(repeated).expect("the native source piece");
+        assert_eq!(repeated.vertices.buffer.id(), piece.vertices.buffer.id());
+        assert_eq!(repeated.indices.buffer.id(), piece.indices.buffer.id());
+        let source = built(tags.runtime::<RenderGeometry>(&tag, &GeometryParams::level()));
+        assert!(Arc::ptr_eq(model.instanced_geometry.as_ref().unwrap(), &source));
+        assert!(model.batches.iter().all(|batch| batch.region_name != RENDER_REGION));
+        assert!(model.errors.is_empty());
+        assert!(opened.error_reports.get().is_none());
     }
 }
