@@ -1,314 +1,515 @@
-//! Halo 3's (and ODST's) object strips and leaves on the wgpu renderer
-//! (OF-H3): the GL preview's `SpritePass::draw_strip` (`gen3/sprites.rs`:
-//! beams and contrails, `gen3.strips`) and Halo 3's own sprite
-//! `H3Game::draw_own_sprite(Leaves)` (`h3/render.rs`: leaf systems,
-//! `h3.leaves`), both through the particle program, whose wgpu twin is the
-//! effects layer's particle material ([`ParticleMaterial`]).
-//!
-//! - **Simulations.** Each keeps its GL state here, stepped by the GL
-//!   preview's own code to each baked frame's time: the strips'
-//!   [`Gen3StripField`] (`advance_strips`, after the particles, along the
-//!   tracks of the particles that carry them) and the leaves'
-//!   [`H3LeafField`] (`advance_own_sprites`). A still view holds one moment:
-//!   a fresh field steps to the still's time as the GL slot's does on its
-//!   first frame (a contrail on a still object has nothing behind it, so it
-//!   draws nothing, as in the game; a beam is worked whole each frame; the
-//!   leaves start settled, `MOST_SETTLE` of pre-roll), and a bake at the same
-//!   time again steps nothing (`SimClock`).
-//! - **Triangles.** `Gen3StripField::vertices` with the strip's object's
-//!   function values, the pose, the frame's lighting constants, its time,
-//!   the onset of its scale from an [`EffectOnsets`] kept across bakes (the
-//!   GL slot's `effect_onsets`) and no area screen stops; the leaves'
-//!   `H3LeafField::vertices`, one draw per look (each type's sprite image).
-//!   Both from the draw's view (the particle feeds' rule), kept per view
-//!   until the next bake.
-//! - **Material.** The strip's shader, or the leaves' look (`alpha_tested`
-//!   alpha blend), as a [`ParticleMaterial`] lit by the frame's constants,
-//!   its soft fade reading the frame's depth: `ParticleGl::draw`'s state,
-//!   maps and block.
-//! - **Sort.** `c_transparency_renderer`'s order (`SpritePass::sorted`):
-//!   a strip from its location less its sort bias, in its shader's layer;
-//!   the leaves from their system's origin, in the normal layer, after the
-//!   strips among equals. Each draw is a part tagged `PARTICLES`
-//!   sorting from where its strip or leaves were at build (the particle
-//!   layer's rule; a moving pose does not move the sort until the scene is
-//!   built again), drawn by the frame's particle stage among the particles
-//!   and light volumes.
-//!
-//! The GL preview draws these from inside its blended sort; the wgpu
-//! object frame's particle stage follows the transparents (the existing
-//! divergence the featured frame's module doc names).
+//! Contrail, beam and leaf geometry from the shared simulation worlds.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::{fmt::Write as _, ops::Range};
 
-use blam_sim::models::model_features::paths::GEN3_STRIPS;
-use blam_sim::render::render_view::camera_view_frame;
-use blam_sim::effects::effects::EffectOnsets;
-use crate::render::render::ModelGpuFrame;
-use blam_sim::objects::object_functions::FunctionValues;
-use blam_sim::effects::strips::Gen3StripAt;
-use blam_sim::effects::strips::Gen3StripField;
-use crate::render::lighting_interface::gen3_lighting_constants;
-use blam_sim::effects::leaves_halo3::H3LeafField;
-use blam_sim::effects::leaves_halo3::H3LeavesAt;
-use blam_sim::render::render_view::View;
-use crate::effects::effects::add_part;
-use crate::effects::effects::placeholder_mesh;
-use crate::effects::particle_emitter_material::CornerFeed;
-use crate::effects::particle_emitter_material::MaterialFeed;
-use crate::effects::particle_emitter_material::ParticleMaterial;
-use crate::effects::particle_emitter::pack_corners;
-use blam_sim::render::render_view::view_frame_of;
-use blam_tags::math::real_math::Aabb;
-use crate::render_methods::render_method_submit::StorageData;
-use crate::render_methods::render_method_submit::MaterialEntry;
-use crate::render_methods::render_method_submit::MaterialId;
-use crate::render::render_scene::Scene;
-use crate::render::render_stages::TargetRef;
-use blam_sim::effects::particles::ParticleCorner;
-use blam_sim::effects::particles::ParticleDraw;
-use blam_sim::effects::particles::SimFrame;
+use blam_shade::interface::{BlockLifetime, StorageBinding, TextureKind, STORAGE_GROUP};
+use blam_shade::link_dx9::VERTEX_BANK;
+use blam_shade::stage::{ShaderStage, StageSource};
+use blam_sim::effects::contrails_common::ContrailBlend;
+use blam_sim::effects::leaves_halo3::LeavesDefinition;
+use blam_sim::effects::particles::shader::{ParticleDraw, SpriteShader};
+use blam_sim::effects::sort_bias::SortBias;
+use blam_sim::effects::strips::load::StripKind;
+use blam_sim::effects::trail_world::{TrailDefinition, TrailQuad};
+use blam_sim::render::render_layers_dx9::Dx9Layer;
+use blam_sim::objects::object_states::ObjectLight;
+use blam_sim::render::render_objects_static_lighting::{DEFAULT_PROBE, lighting_constants};
+use blam_sim::render_methods::render_method_forms::BitmapUse;
+use blam_tags::render_method::GlobalSortLayer;
+use blam_tags::math::real_math::{clamped_unit, minus};
 
-/// Corners a strip's part draws at most: 2048 quads.
-pub const STRIP_CORNERS: u32 = 2048 * 6;
-/// Corners a leaf look's part draws at most: `leaf_system`'s 64 leaves of
-/// 14 triangles each (`h3::leaves`' `MOST_LEAVES` and `TRIANGLES`).
-pub const LEAF_CORNERS: u32 = 64 * 14 * 3;
-/// Where the parts reach: anywhere the markers take them.
-const REACH: f32 = 1.0e5;
+use super::trail_material::{TrailSource, corner, draw_corners, particle_corner};
+use crate::cache::texture_table::TextureTable;
+use crate::effects::effect_feed::{CornerRecord, DefinitionId, EffectFeed, EffectMaterial, EffectRecords, EffectStage, EffectView, FeedPart, ParticleFog, stage_with_effects};
+use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
+use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::Halo2Slot;
+use crate::render::render_game_frame::{FrameContext, StageList};
+use crate::render::render_quad_batches::{QuadLook, QuadSource};
+use crate::render::render_stages::{DrawOrder, DrawStage, StageDesc, TargetRef, TargetSet};
+use crate::render::render_transparents::TRANSPARENT_ENTRY;
+use crate::render::views::game_views::Halo2Game;
+use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place, layer_entry};
+use crate::render_methods::material_build::{MaterialBuild, request_ahead};
+use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialPasses, MaterialTexture, Pass, PassRef, Sharing, SortLayer, VertexKind, next_revision};
 
-/// One draw of the feed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpritePart {
-    /// Of `gen3.strips`.
-    Strip(usize),
-    /// Of `h3.leaves`: the system, and the look (its types on one image).
-    Leaves { system: usize, look: usize },
-}
+/// The strip's tag elements run and keep their own clock in TrailWorld.
+pub(crate) struct StripFeed;
 
-/// What the feed keeps between bakes (module doc).
-struct FeedState {
-    strips: Vec<Arc<Gen3StripAt>>,
-    leaves: Vec<Arc<H3LeavesAt>>,
-    strip_field: Gen3StripField,
-    leaf_field: H3LeafField,
-    onsets: EffectOnsets,
-    /// The strips' owners' function values this bake.
-    values: HashMap<u8, FunctionValues>,
-    bones: Option<Arc<Vec<[f32; 4]>>>,
-    /// Per strip, whether the panel shows it.
-    shown: Vec<bool>,
-    time: f32,
-    lighting: [[f32; 4]; 10],
-    /// Per part, the corners for the last view asked since the bake.
-    cache: Vec<Option<(View, StorageData, usize)>>,
-}
-
-/// The strips' and leaves' corners for the views they are drawn from.
-pub struct StripFeed {
-    parts: Vec<SpritePart>,
-    state: Mutex<FeedState>,
-}
-
-impl StripFeed {
-    fn lock(&self) -> std::sync::MutexGuard<'_, FeedState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Part `part`'s triangles from `view` (module doc).
-    fn make(state: &mut FeedState, part: SpritePart, view: &View) -> Vec<ParticleCorner> {
-        let frame_view = view_frame_of(view);
-        let FeedState { strips, leaves, strip_field, leaf_field, onsets, values, bones, shown, time, lighting, .. } = state;
-        let bones = bones.as_deref().map(Vec::as_slice);
-        match part {
-            SpritePart::Strip(index) => {
-                let Some(strip) = strips.get(index) else { return Vec::new() };
-                if !shown.get(index).copied().unwrap_or(false) {
-                    return Vec::new();
-                }
-                let values = values.get(&strip.object);
-                let onset = onsets.of(strip.object, strip.scale_name(), values, *time);
-                let draw = ParticleDraw { values, bones, view: &frame_view, lighting, time: *time, onset, stops: 0.0, diffuse: [0.0; 3] };
-                strip_field.vertices(index, strip, draw)
+impl EffectFeed for StripFeed {
+    fn gather(&self, view: &EffectView<'_>, seen: &dyn Fn(&FeedPart) -> bool, out: &mut EffectRecords) {
+        let trails = &view.sim.effects.trails;
+        let default_light = lighting_constants(&DEFAULT_PROBE);
+        let mut corners = Vec::new();
+        for run in trails.parts() {
+            let TrailDefinition::Strip(strip) = &**run.definition else { continue };
+            let source = match &strip.kind {
+                StripKind::Beam(_) => TrailSource::PointToPoint,
+                StripKind::Contrail(_) => TrailSource::Trail,
+            };
+            let part = FeedPart {
+                key: run.key,
+                cluster: run.cluster,
+                look: DefinitionId::of(&strip.look.shader),
+                element: source.element(),
+                // H3 0x1406E3970 and ODST 0x140773170: contrails are queued
+                // without a sphere; a segment may be in view while its head isn't.
+                bounds: (source == TrailSource::PointToPoint).then_some(run.bounds),
+                layer: sort_layer_of(strip.look.shader.sort_layer),
+                center: [run.now.frame[9], run.now.frame[10], run.now.frame[11]],
+                offset: 0.0,
+                bias: strip.look.sort,
+            };
+            if !seen(&part) {
+                continue;
             }
-            SpritePart::Leaves { system, look } => match leaves.get(system) {
-                Some(at) => leaf_field.vertices(system, at, lighting, look),
-                None => Vec::new(),
-            },
+            let lighting = run.now.object.filter(|object| object.at() < view.objects.len())
+                .and_then(|object| match &view.objects.row(object).light {
+                    ObjectLight::Halo3(light) => Some(&light.constants),
+                    ObjectLight::None | ObjectLight::Halo1(_) | ObjectLight::Halo2(_) | ObjectLight::Reach(_) | ObjectLight::Halo4(_) => None,
+                })
+                .unwrap_or(&default_light);
+            let draw = ParticleDraw { view: view.view, lighting, exposure: view.terms.exposure, fade: 1.0 };
+            corners.clear();
+            trails.vertices(part.key, &draw, &mut corners);
+            draw_corners(&part, view, out, corners.iter().copied().map(particle_corner));
         }
     }
-
-    /// The corners each part drew at its last view, in part order.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn drawn(&self) -> Vec<usize> {
-        self.lock().cache.iter().map(|cached| cached.as_ref().map_or(0, |(_, _, corners)| *corners)).collect()
-    }
 }
 
-impl CornerFeed for StripFeed {
-    fn corners(&self, part: usize, view: &View) -> StorageData {
-        let Some(&which) = self.parts.get(part) else {
-            return StorageData::new(Arc::from(Vec::new()));
+pub(crate) fn strip_looks(definition: &Arc<TrailDefinition>) -> impl Iterator<Item = (TrailSource, Arc<SpriteShader>)> + '_ {
+    TrailDefinition::elements(definition).filter_map(|definition| {
+        let TrailDefinition::Strip(strip) = &**definition else { return None };
+        let source = match &strip.kind {
+            StripKind::Beam(_) => TrailSource::PointToPoint,
+            StripKind::Contrail(_) => TrailSource::Trail,
         };
-        let mut state = self.lock();
-        if let Some(Some((at, data, _))) = state.cache.get(part)
-            && at == view
-        {
-            return data.clone();
-        }
-        let corners = Self::make(&mut state, which, view);
-        let data = StorageData::new(Arc::from(pack_corners(&corners)));
-        if let Some(slot) = state.cache.get_mut(part) {
-            *slot = Some((*view, data.clone(), corners.len()));
-        }
-        data
-    }
+        Some((source, strip.look.shader.clone()))
+    })
 }
 
-/// The object's strips and leaves in a scene (module doc).
-pub struct Halo3ObjectStrips {
-    pub feed: Arc<StripFeed>,
-    /// Each part's scene instance, in part order.
-    pub instances: Vec<u32>,
-    pub notes: Vec<String>,
-}
+pub(crate) struct LeavesFeed;
 
-/// The particles a carried strip follows: id and place.
-pub type StripTracks<'a> = dyn Fn(&Arc<Gen3StripAt>) -> Vec<(u64, [f32; 3])> + 'a;
-
-impl Halo3ObjectStrips {
-    /// Each of `frame`'s strips, and each look of each of its leaf systems,
-    /// as its own part of `scene`; `None` with neither.
-    pub fn attach(frame: &ModelGpuFrame, scene: &mut Scene) -> Option<Self> {
-        let strips = frame.preview.gen3.strips.clone();
-        let leaves = frame.preview.h3.leaves.clone();
-        if strips.is_empty() && leaves.is_empty() {
-            return None;
-        }
-        let bones = frame.bones.as_ref().map(|bones| bones.as_slice());
-        let lighting = gen3_lighting_constants(frame);
-        let mut parts = Vec::new();
-        // (look, capacity, sort place, sort offset), in part order.
-        let mut draws = Vec::new();
-        for (index, strip) in strips.iter().enumerate() {
-            parts.push(SpritePart::Strip(index));
-            // `add_element` takes `get_sort_bias` off the strip's view depth:
-            // the executor's offset is minus the bias.
-            draws.push((Arc::clone(strip.shader_shared()), STRIP_CORNERS, strip.origin(bones), -strip.sort_bias()));
-        }
-        let mut notes = Vec::new();
-        for (system, at) in leaves.iter().enumerate() {
-            for (look, shader) in at.looks().iter().enumerate() {
-                let Some(shader) = shader else {
-                    notes.push(format!("leaf system {system}: look {look}'s image is missing from the plate (its types draw nothing, as in the GL preview)"));
-                    continue;
+impl EffectFeed for LeavesFeed {
+    fn gather(&self, view: &EffectView<'_>, seen: &dyn Fn(&FeedPart) -> bool, out: &mut EffectRecords) {
+        let leaves = &view.sim.effects.leaves;
+        let mut corners = Vec::new();
+        for run in leaves.parts() {
+            for (image, shader) in run.definition.looks.iter().enumerate() {
+                let Some(shader) = shader else { continue };
+                let part = FeedPart {
+                    key: run.key,
+                    cluster: run.cluster,
+                    look: DefinitionId::of(shader),
+                    element: TrailSource::Trail.element(),
+                    bounds: Some(run.bounds),
+                    layer: SortLayer::NORMAL,
+                    center: run.bounds.center,
+                    offset: 0.0,
+                    bias: SortBias::default(),
                 };
-                parts.push(SpritePart::Leaves { system, look });
-                draws.push((Arc::clone(shader), LEAF_CORNERS, at.origin(), 0.0));
+                if seen(&part) {
+                    corners.clear();
+                    leaves.vertices(run.key, image, &mut corners);
+                    draw_corners(&part, view, out, corners.iter().copied().map(particle_corner));
+                }
             }
         }
-        let count = parts.len();
-        let feed = Arc::new(StripFeed {
-            parts,
-            state: Mutex::new(FeedState {
-                strips,
-                leaves,
-                strip_field: Gen3StripField::default(),
-                leaf_field: H3LeafField::default(),
-                onsets: EffectOnsets::default(),
-                values: HashMap::new(),
-                bones: frame.bones.clone(),
-                shown: Vec::new(),
-                time: frame.time,
-                lighting,
-                cache: vec![None; count],
-            }),
+    }
+}
+
+pub(crate) fn leaves_looks(definition: &LeavesDefinition) -> impl Iterator<Item = (TrailSource, Arc<SpriteShader>)> + '_ {
+    definition.looks.iter().flatten().map(|shader| (TrailSource::Trail, shader.clone()))
+}
+
+/// Halo CE and Halo 2 ribbons sample the selected image for the whole ribbon.
+pub(crate) struct ClassicTrailFeed;
+
+impl EffectFeed for ClassicTrailFeed {
+    fn gather(&self, view: &EffectView<'_>, seen: &dyn Fn(&FeedPart) -> bool, out: &mut EffectRecords) {
+        let trails = &view.sim.effects.trails;
+        let mut quads = Vec::new();
+        for run in trails.parts() {
+            let (bounds, center, bias) = match &**run.definition {
+                TrailDefinition::Classic(trail) => (None, run.bounds.center, trail.sort),
+                // 0x7D0FA0 queues the depth of the beam's marker, with no offset.
+                TrailDefinition::Halo2Beam(_) => (Some(run.bounds), [run.now.frame[9], run.now.frame[10], run.now.frame[11]], SortBias::default()),
+                TrailDefinition::Strip(_) => continue,
+            };
+            let mut part = FeedPart {
+                key: run.key,
+                cluster: run.cluster,
+                look: DefinitionId::of(run.definition),
+                element: 0,
+                bounds,
+                layer: SortLayer::NORMAL,
+                center,
+                offset: 0.0,
+                bias,
+            };
+            if !seen(&part) {
+                continue;
+            }
+            quads.clear();
+            trails.quads(run.key, view.view, &mut quads);
+            let Some(first) = quads.first() else { continue };
+            part.element = first.image[0];
+            let beam = matches!(&**run.definition, TrailDefinition::Halo2Beam(_));
+            draw_corners(&part, view, out, quads.iter().flat_map(|quad| classic_corners(quad, beam)));
+        }
+    }
+}
+
+pub(crate) fn classic_trail_looks(build: &MaterialBuild<'_>, definition: &Arc<TrailDefinition>) -> Vec<(DefinitionId, EffectMaterial)> {
+    let trail = match &**definition {
+        TrailDefinition::Classic(trail) => trail,
+        TrailDefinition::Halo2Beam(beam) => {
+            let id = DefinitionId::of(definition);
+            let part = Dx9Part { classification: Some(8), layout: Some(placeholder_layout().id()), ..Dx9Part::default() };
+            return (0..Dx9Material::turns(&beam.shader, Dx9Place::Effect, &part)).filter_map(|turn| {
+                let built = Dx9Material::for_stream(build, &beam.shader, Dx9Part { turn, ..part })
+                    .and_then(|material| H2BeamMaterial::new(material, build));
+                match built {
+                    Ok(material) => {
+                        request_ahead(build.sink, material.as_ref());
+                        Some((id.clone(), EffectMaterial::Halo2Beam(material)))
+                    }
+                    Err(why) => {
+                        build.tags.note(format!("Halo 2 beam shader: {why}"));
+                        None
+                    }
+                }
+            }).collect();
+        }
+        TrailDefinition::Strip(_) => return Vec::new(),
+    };
+    let Some(bitmap) = &trail.bitmap else { return Vec::new() };
+    let Ok(key) = build.tags.key(bitmap) else { return Vec::new() };
+    let image_count = trail.sequences.iter().map(|&[start, count]| start.saturating_add(count)).max().unwrap_or(1);
+    let look = match trail.blend {
+        ContrailBlend::Halo1 { blend, nonlinear_tint } => QuadLook::Halo1 { blend, nonlinear_tint, second: None, fades: trail.fade_mode, writes_depth: false },
+        ContrailBlend::Halo2 { blend, .. } => QuadLook::Widget(blend),
+    };
+    let id = DefinitionId::of(definition);
+    let bitmap = BitmapUse::Tag(key);
+    let sampler = SamplerState::wrap();
+    (0..image_count.min(usize::from(u16::MAX) + 1) as u32).map(|image| {
+        let image = build.textures.get(build.tags, &bitmap, image, TextureKind::D2, sampler)
+            .unwrap_or_else(|| TextureTable::constant(TextureKind::D2, [0; 4], sampler));
+        (id.clone(), EffectMaterial::Quads(QuadSource { look, image, second: None }))
+    }).collect()
+}
+
+fn classic_corners(quad: &TrailQuad, beam: bool) -> [CornerRecord; 4] {
+    let position = |at: usize| {
+        let [x, y, z, ..] = quad.corners[at];
+        [x, y, z]
+    };
+    let direction = if beam { clamped_unit(minus(position(2), position(0))) } else { [0.0; 3] };
+    std::array::from_fn(|at| {
+        let [x, y, z, u, v] = quad.corners[at];
+        let mut corner = corner([x, y, z], [u, v], quad.colors[at]);
+        if beam {
+            [corner.black_point, corner.fade, corner.palette] = direction;
+        }
+        corner
+    })
+}
+
+struct BeamPass {
+    entry: EntryName,
+    inner: EntryName,
+    pass: PassRef,
+    register_base: Option<(usize, usize, usize)>,
+    storage: u32,
+}
+
+/// The beam uses the translated shader and the view's indexed quad buffer.
+/// The original parallel vertex stage still provides the pixel varyings.
+pub struct H2BeamMaterial {
+    inner: Arc<Dx9Material>,
+    passes: Vec<BeamPass>,
+    revision: u64,
+}
+
+impl H2BeamMaterial {
+    fn new(inner: Arc<Dx9Material>, build: &MaterialBuild<'_>) -> Result<Arc<Self>, String> {
+        let mut passes = Vec::new();
+        let mut failures = Vec::new();
+        inner.passes(&mut |entry, _, pass| {
+            if entry != layer_entry(Dx9Layer::Transparent)
+                && !H2_BEAM_STATIC.iter().any(|(layer, ..)| layer_entry(*layer) == entry)
+            {
+                return;
+            }
+            match beam_pass(entry, pass) {
+                Ok(pass) => passes.push(pass),
+                Err(why) => failures.push(format!("{}: {why}", entry.0)),
+            }
         });
-        let mut instances = Vec::with_capacity(draws.len());
-        for (part, (look, capacity, sort, offset)) in draws.into_iter().enumerate() {
-            let material = ParticleMaterial::new(look, lighting, 0.0, Some(TargetRef::Depth), MaterialFeed { feed: feed.clone(), part, sort_offset: offset });
-            let id = MaterialId(scene.materials.len() as u32);
-            scene.materials.push(MaterialEntry { passes: Arc::new(material) });
-            let mesh = placeholder_mesh(capacity, id, sort, Aabb { min: [-REACH; 3], max: [REACH; 3] });
-            instances.push(add_part(scene, mesh, None));
+        if passes.is_empty() {
+            return Err(if failures.is_empty() { "the shader has no drawable beam passes".to_owned() } else { failures.join("; ") });
         }
-        Some(Self { feed, instances, notes })
+        for why in failures {
+            build.tags.note(format!("Halo 2 beam shader: {why}"));
+        }
+        Ok(Arc::new(Self { inner, passes, revision: next_revision() }))
     }
 
-    /// The parts for the frame's visible set, drawn whole.
-    pub fn visible(&self) -> Vec<(u32, f32)> {
-        self.instances.iter().map(|&instance| (instance, 1.0)).collect()
+    fn entry(&self, entry: EntryName) -> Option<&BeamPass> {
+        self.passes.iter().find(|pass| pass.entry == entry)
+    }
+}
+
+impl MaterialPasses for H2BeamMaterial {
+    fn revision(&self) -> u64 { self.revision }
+
+    fn pass(&self, entry: EntryName, _: VertexKind) -> Option<PassRef> {
+        Some(self.entry(entry)?.pass.clone())
     }
 
-    /// The simulations stepped to `frame` (module doc); `tracks` gives the
-    /// particles a carried strip follows (`ParticleField::tracks_of`: id and
-    /// place), none where the object's particles are not drawn.
-    pub fn bake(&self, frame: &ModelGpuFrame, tracks: &StripTracks<'_>) {
-        let mut state = self.feed.lock();
-        let FeedState { strips, leaves, strip_field, leaf_field, onsets, values, bones, shown, time, lighting, cache } = &mut *state;
-        values.clear();
-        for strip in strips.iter() {
-            if let Some(found) = frame.function_values_of_object(strip.object) {
-                values.entry(strip.object).or_insert_with(|| found.clone());
+    fn facts(&self, entry: EntryName) -> EntryFacts {
+        let inner = self.entry(entry).map_or(entry, |pass| pass.inner);
+        EntryFacts { sharing: Sharing::Draw, instanced: false, ..self.inner.facts(inner) }
+    }
+
+    fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        if let Some(pass) = self.entry(entry) {
+            self.inner.bind(pass.inner, draw, out);
+            if let Some(effect) = draw.effect {
+                out.storage(pass.storage, &effect.storage);
             }
         }
-        bones.clone_from(&frame.bones);
-        *shown = (0..strips.len()).map(|index| frame.shown.is(GEN3_STRIPS, index)).collect();
-        *time = frame.time;
-        *lighting = gen3_lighting_constants(frame);
-        let eye = camera_view_frame(&frame.camera).eye;
-        let posed = bones.as_deref().map(Vec::as_slice);
-        let values = &*values;
-        strip_field.advance(strips, |object| values.get(&object), onsets, tracks, SimFrame { bones: posed, eye, time: frame.time, load: frame.geometry_id });
-        leaf_field.advance(leaves, frame.time, frame.geometry_id);
-        cache.iter_mut().for_each(|cached| *cached = None);
     }
 
-    /// The parts, and the corners they drew at their last view.
-    #[cfg(any(test, feature = "test-support"))]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
-    pub fn counts(&self) -> (usize, usize) {
-        let drawn = self.feed.drawn();
-        (drawn.len(), drawn.iter().sum())
+    fn bind_draw(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        let Some(pass) = self.entry(entry) else { return };
+        self.inner.bind_draw(pass.inner, draw, out);
+        let Some((offset, stride, count)) = pass.register_base else { return };
+        let [x, y, z] = draw.view.position;
+        out.patch_draw(&mut |bytes| {
+            let mut write = |register: usize, row: [f32; 4]| {
+                let start = offset + register * stride;
+                if register < count && let Some(dst) = bytes.get_mut(start..start + 16) {
+                    dst.copy_from_slice(bytemuck::bytes_of(&row));
+                }
+            };
+            // The particle vertex bank receives the live eye and fog in
+            // addition to the shader pass's own texture and constant rows.
+            write(7, [-x, -y, -z, 1.0]);
+            if let Some(ParticleFog::Halo2(fog)) = draw.effect.map(|effect| &effect.terms.fog) {
+                for (register, row) in (12..16).zip(*fog) {
+                    write(register, row);
+                }
+                write(207, [0.0, 0.0, 0.0, 1.0]);
+            }
+        });
+    }
+
+    fn live_indices(&self, _: EntryName, draw: &DrawContext<'_>) -> Option<Range<u32>> {
+        Some(draw.effect_draw.map_or(0..0, |draw| draw.indices.clone()))
+    }
+
+    fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        self.inner.images(visit);
+    }
+
+    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
+        for pass in &self.passes {
+            visit(pass.entry, VertexKind::World, &pass.pass);
+        }
+    }
+}
+
+fn beam_pass(entry: EntryName, base: &PassRef) -> Result<BeamPass, String> {
+    let mut interface = base.interface.as_deref().cloned().ok_or("no translated shader interface")?;
+    let StageSource::Glsl { source, fragment: false } = base.vertex.source() else {
+        return Err("the beam shader's vertex stage is not a linked DX9 stage".to_owned());
+    };
+    let storage = interface.buffers.iter().map(|binding| binding.binding + 1).max().unwrap_or(0);
+    let mut text = String::new();
+    let mut reads = String::new();
+    let mut found_main = false;
+    let mut bound = 0;
+    for line in source.lines() {
+        if line == "void main() {" {
+            found_main = true;
+            let _ = writeln!(text, "layout(std430, set = {STORAGE_GROUP}, binding = {storage}) readonly buffer BeamCorners {{ float beam_corners[]; }};");
+            let _ = writeln!(text, "{line}\n    uint at = uint(gl_VertexIndex) * 12u;\n{reads}");
+            continue;
+        }
+        let input = interface.attributes.iter().find_map(|attribute| {
+            let prefix = format!("layout(location = {}) in ", attribute.location);
+            line.strip_prefix(&prefix).map(|decl| (attribute, decl))
+        });
+        if let Some((attribute, decl)) = input {
+            let (ty, name) = decl.trim_end_matches(';').split_once(' ').ok_or("invalid particle vertex attribute")?;
+            let swizzle = match ty {
+                "float" | "int" | "uint" => ".x",
+                "vec2" | "ivec2" | "uvec2" => ".xy",
+                "vec3" | "ivec3" | "uvec3" => ".xyz",
+                "vec4" | "ivec4" | "uvec4" => "",
+                _ => return Err(format!("unsupported particle vertex attribute type {ty}")),
+            };
+            let value = match attribute.semantic.as_str() {
+                // Parallel particle declaration (0xA974A0 uses 7 + 1,
+                // 0xA971A0 writes the inputs). Dimensions are zero because
+                // TrailWorld has already expanded the billboard.
+                "POSITION0" => "vec4(beam_corners[at+3u], beam_corners[at+4u], 0.0, 1.0)",
+                "BLENDINDICES0" => "vec4(beam_corners[at+9u], beam_corners[at+10u], beam_corners[at+11u], 0.0)",
+                "NORMAL0" => "vec4(beam_corners[at], beam_corners[at+1u], beam_corners[at+2u], 1.0)",
+                "TEXCOORD0" | "BINORMAL1" => "vec4(0.0, 0.0, 1.0, 1.0)",
+                "TEXCOORD1" => "vec4(beam_corners[at+5u], beam_corners[at+6u], beam_corners[at+7u], beam_corners[at+8u])",
+                "BINORMAL0" => "vec4(1.0, 0.0, 0.0, 0.0)",
+                "BLENDWEIGHT0" | "TANGENT0" => "vec4(0.0)",
+                semantic => return Err(format!("unsupported parallel particle vertex attribute {semantic}")),
+            };
+            let _ = writeln!(text, "{decl}");
+            let _ = writeln!(reads, "    {name} = {ty}(({value}){swizzle});");
+            bound += 1;
+        } else {
+            let _ = writeln!(text, "{line}");
+        }
+    }
+    if !found_main {
+        return Err("the linked particle vertex stage has no main".to_owned());
+    }
+    if bound != interface.attributes.len() {
+        return Err("the linked particle vertex stage has unmatched inputs".to_owned());
+    }
+    interface.attributes.clear();
+    interface.buffers.push(StorageBinding { name: "beam_corners".to_owned(), binding: storage });
+    let register_base = interface.block(BlockLifetime::Draw).and_then(|block| {
+        let bank = block.members.iter().find(|member| member.name == VERTEX_BANK)?;
+        Some((bank.offset as usize, bank.stride as usize, bank.count as usize))
+    });
+    let vertex = ShaderStage::new("Halo 2 beam", StageSource::Glsl { source: text.into(), fragment: false }, base.vertex.entry());
+    let pass = Arc::new(Pass {
+        vertex,
+        fragment: base.fragment.clone(),
+        interface: Some(Arc::new(interface)),
+        layout: base.layout,
+        state: base.state.clone(),
+        rows: base.rows,
+    });
+    let asked = if entry == layer_entry(Dx9Layer::Transparent) { TRANSPARENT_ENTRY } else { entry };
+    Ok(BeamPass { entry: asked, inner: entry, pass, register_base, storage })
+}
+
+const H2_BEAM_STATIC: [(Dx9Layer, Halo2Slot, StageId); 9] = {
+    use Dx9Layer as Layer;
+    use Halo2Slot as Slot;
+    use StageId as Id;
+    [
+        (Layer::Texaccum, Slot::TexAccum, Id::TexAccum),
+        (Layer::LightAlbedo, Slot::TexAccum, Id::LightAlbedo),
+        (Layer::Lightmap, Slot::Lightmap, Id::Lightmap),
+        (Layer::ObjectLightmap, Slot::ObjectLightmap, Id::ObjectLightmap),
+        (Layer::Prt, Slot::ObjectLightmap, Id::ObjectLightmap),
+        (Layer::Environment, Slot::Environment, Id::Environment),
+        (Layer::SelfIllumination, Slot::SelfIllumination, Id::SelfIllumination),
+        (Layer::Overlay, Slot::Overlay, Id::Overlay),
+        (Layer::Bloom, Slot::Resolve, Id::BloomSource),
+    ]
+};
+
+/// The beam's nontransparent shader layers are dispatched by the game's
+/// static geometry callback (0x7D0FA0); the transparent turn joins the queue.
+pub(crate) fn halo2_beam_static_stages(cx: &FrameContext<'_>, batch: &EffectStage, out: &mut StageList<Halo2Game>) {
+    let beams: Vec<_> = batch.draws.iter().filter_map(|draw| {
+        let mesh = cx.world.mesh(cx.world.instance(draw.instance).mesh);
+        let passes = &cx.world.material(mesh.desc.parts.first()?.material).passes;
+        let beam = (&**passes as &dyn std::any::Any).downcast_ref::<H2BeamMaterial>()?;
+        Some((draw, beam))
+    }).collect();
+    if beams.is_empty() {
+        return;
+    }
+    for (layer, slot, id) in H2_BEAM_STATIC {
+        let entry = layer_entry(layer);
+        let mut indices = Vec::new();
+        let mut draws = Vec::new();
+        for &(draw, beam) in &beams {
+            if beam.entry(entry).is_none() {
+                continue;
+            }
+            let Some(range) = batch.indices.get(draw.indices.start as usize..draw.indices.end as usize) else { continue };
+            let start = indices.len() as u32;
+            indices.extend_from_slice(range);
+            let mut draw = draw.clone();
+            draw.indices = start..indices.len() as u32;
+            draws.push(draw);
+        }
+        if draws.is_empty() {
+            continue;
+        }
+        let color = if matches!(layer, Dx9Layer::Texaccum | Dx9Layer::LightAlbedo) { TargetRef::Frame(TargetId::TexAccum) } else { TargetRef::Ldr };
+        let stage = StageDesc {
+            targets: TargetSet { color: vec![color], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+            ..StageDesc::draw(id, DrawStage { entry, order: DrawOrder::AsListed, ..DrawStage::default() })
+        };
+        let phase = EffectStage::new(draws, indices, batch.storage.clone(), batch.terms.clone(), &cx.input.view);
+        out.push(slot, stage_with_effects(stage, Arc::new(phase)));
+    }
+}
+
+pub fn sort_layer_of(layer: GlobalSortLayer) -> SortLayer {
+    match layer {
+        GlobalSortLayer::PrePass => SortLayer::PRE,
+        GlobalSortLayer::Invalid | GlobalSortLayer::Normal => SortLayer::NORMAL,
+        GlobalSortLayer::PostPass => SortLayer::POST,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_shade::engine_constants::ConstantFamily;
+    use blam_shade::interface::{Attribute, ValueType, WgpuInterface};
+    use crate::rasterizer::PassState;
+    use crate::render_methods::render_method_submit::{ObjectRows, PassRows};
 
-    /// The leaves' part holds a whole leaf system: 64 leaves of the leaf
-    /// mesh's 14 triangles. The control: a strip's part is the larger.
     #[test]
-    fn capacities_hold_what_the_gl_draws() {
-        assert_eq!(LEAF_CORNERS, 2688);
-        assert_eq!(LEAF_CORNERS % 3, 0);
-        assert_eq!(STRIP_CORNERS % 6, 0);
-        const { assert!(STRIP_CORNERS > LEAF_CORNERS) };
+    fn the_live_quad_supplies_position_uv_tint_and_axis() {
+        let tint = [0.25, 0.5, 0.75, 0.125];
+        let quad = TrailQuad {
+            corners: [[3.0, 1.0, 0.0, 0.0, 0.0], [3.0, 2.0, 0.0, 0.0, 1.0], [8.0, 1.0, 0.0, 1.0, 0.0], [8.0, 2.0, 0.0, 1.0, 1.0]],
+            colors: [tint; 4],
+            image: [0; 2],
+        };
+        let corners = classic_corners(&quad, true);
+        assert_eq!(corners[3].position, [8.0, 2.0, 0.0]);
+        assert_eq!(corners[3].uv, [1.0, 1.0]);
+        assert_eq!(corners[3].color, tint);
+        assert_eq!([corners[3].black_point, corners[3].fade, corners[3].palette], [1.0, 0.0, 0.0]);
     }
 
-    /// A feed without the part asked for gives no corners.
     #[test]
-    fn an_unknown_part_gives_nothing() {
-        let feed = StripFeed {
-            parts: Vec::new(),
-            state: Mutex::new(FeedState {
-                strips: Vec::new(),
-                leaves: Vec::new(),
-                strip_field: Gen3StripField::default(),
-                leaf_field: H3LeafField::default(),
-                onsets: EffectOnsets::default(),
-                values: HashMap::new(),
-                bones: None,
-                shown: Vec::new(),
-                time: 0.0,
-                lighting: [[0.0; 4]; 10],
-                cache: Vec::new(),
-            }),
+    fn the_beam_keeps_the_pixel_stage_while_replacing_vertex_attributes() {
+        let vertex = ShaderStage::new("test beam", StageSource::Glsl {
+            source: Arc::from("#version 450 core\nlayout(location = 1) in vec4 a_NORMAL0;\nvoid main() {\n    gl_Position = a_NORMAL0;\n}\n"),
+            fragment: false,
+        }, "main");
+        let fragment = ShaderStage::wgsl("test pixel", "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }", "main");
+        let interface = WgpuInterface {
+            attributes: vec![Attribute { semantic: "NORMAL0".to_owned(), location: 1, ty: ValueType::Vec4 }],
+            ..WgpuInterface::default()
         };
-        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([64, 64]);
-        assert!(feed.corners(0, &view).bytes.is_empty());
-        assert!(feed.drawn().is_empty());
+        let base = Arc::new(Pass {
+            vertex, fragment: Some(fragment.clone()), layout: placeholder_layout().id(), interface: Some(Arc::new(interface)),
+            state: PassState::opaque(), rows: PassRows { family: ConstantFamily::Dx9, object: ObjectRows::None },
+        });
+        let beam = beam_pass(layer_entry(Dx9Layer::Transparent), &base).expect("a declared particle input");
+        assert_eq!(beam.entry, TRANSPARENT_ENTRY);
+        assert!(Arc::ptr_eq(beam.pass.fragment.as_ref().expect("pixel stage"), &fragment));
+        let interface = beam.pass.interface.as_ref().expect("linked interface");
+        assert!(interface.attributes.is_empty());
+        assert_eq!(interface.buffers[0].binding, beam.storage);
+        let vertex = beam.pass.vertex.source().text();
+        assert!(vertex.contains("uint(gl_VertexIndex) * 12u"));
+        assert!(vertex.contains("a_NORMAL0 = vec4((vec4(beam_corners[at]"));
     }
 }

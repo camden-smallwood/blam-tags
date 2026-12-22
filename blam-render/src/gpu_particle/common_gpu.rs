@@ -2,7 +2,82 @@
 //! buffer shares (particles, tracers, light volumes), as HLSL's `f32tof16`,
 //! `PackUShort2N`, `PackDec3N` and `PackARGB8` write them.
 
+use std::ops::Range;
+use std::sync::Arc;
+
+use blam_shade::interface::TextureKind;
 use blam_tags::math::floating_point_tools::f32_to_half;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+
+use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
+use crate::render::render_instance::{DrawableTags, Instance, PartChoice, PickId};
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_quad_batches::quad_mesh;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render_methods::render_method_submit::{
+    DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, PassRef, Sharing, VertexKind,
+};
+use crate::render_methods::shader_pass::ShaderPass;
+
+/// A ShaderPass whose vertex records belong to an immutable frame packet.
+pub(crate) struct StreamPass(pub Arc<ShaderPass>);
+
+impl MaterialPasses for StreamPass {
+    fn revision(&self) -> u64 {
+        self.0.revision()
+    }
+
+    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
+        self.0.pass(entry, vertex)
+    }
+
+    fn facts(&self, entry: EntryName) -> EntryFacts {
+        EntryFacts { sharing: Sharing::Draw, instanced: false, ..self.0.facts(entry) }
+    }
+
+    fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        self.0.bind(entry, draw, out);
+        if let Some(effect) = draw.effect {
+            out.storage(0, &effect.storage);
+        }
+    }
+
+    fn bind_draw(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        self.0.bind_draw(entry, draw, out);
+    }
+
+    fn live_indices(&self, _: EntryName, draw: &DrawContext<'_>) -> Option<Range<u32>> {
+        Some(draw.effect_draw.map_or(0..0, |effect| effect.indices.clone()))
+    }
+
+    fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        self.0.images(visit);
+    }
+
+    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
+        self.0.passes(visit);
+    }
+}
+
+/// One scene instance for one material. The view supplies its live index
+/// ranges, so there is no vertex capacity measured from the load pose.
+pub(crate) fn stream_instance(sink: &mut SceneSink, passes: Arc<dyn MaterialPasses>) -> u32 {
+    let material = sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false });
+    let mesh = sink.mesh(quad_mesh(material));
+    sink.instance(Instance {
+        mesh,
+        transform: IDENTITY_TRANSFORM,
+        lighting: Default::default(),
+        cubemap: None,
+        fade: Default::default(),
+        cluster: None,
+        tags: DrawableTags::PARTICLES,
+        pick: PickId::NONE,
+        object: None,
+        parts: PartChoice::None,
+        layer: Layer::Particles,
+    })
+}
 
 pub fn pack_half2(x: f32, y: f32) -> u32 {
     u32::from(f32_to_half(x)) | (u32::from(f32_to_half(y)) << 16)

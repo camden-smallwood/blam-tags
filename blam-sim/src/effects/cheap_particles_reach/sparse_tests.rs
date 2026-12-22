@@ -96,7 +96,7 @@ fn bits(particle: &CheapParticle) -> ([u32; 3], u32, [u32; 3], u32, [i8; 4]) {
 fn update_all(particles: &mut [CheapParticle], transforms: &[[f32; 4]], library: &CheapLibrary, dt: f32) {
     for (index, particle) in particles.iter_mut().enumerate() {
         if particle.age.abs() < 1.0 {
-            update_particle(particle, index, library, transforms, &DEEP, dt.min(MOST_SHADER_STEP));
+            update_particle(particle, index, library, transforms, &DEEP, None, dt.min(MOST_SHADER_STEP));
         }
     }
 }
@@ -137,7 +137,7 @@ fn only_the_slots_that_live_are_looked_at() {
     let mut every = field.particles.clone();
     assert_same(&field, &every, &library);
     for dt in [2.0, -0.125, f32::NAN] {
-        field.update(&library, &DEEP, dt);
+        field.update(&library, &DEEP, None, dt);
         update_all(&mut every, &field.transforms, &library, dt);
         assert_same(&field, &every, &library);
         assert_eq!(field.slots.draw.iter().collect::<Vec<_>>(), [0, 1, 63, 64, 65, 4095, MOST_PARTICLES - 1]);
@@ -159,7 +159,7 @@ fn the_ring_goes_round_and_what_is_dead_goes() {
         assert!(field.is_empty());
         let mut random = Random(977);
         for _ in 0..200 {
-            field.update(&library, &DEEP, DT);
+            field.update(&library, &DEEP, None, DT);
             field.spawn(&library, &emitter, &AT, EACH, DT, &mut random);
             let every = field.particles.clone();
             assert_same(&field, &every, &library);
@@ -167,7 +167,7 @@ fn the_ring_goes_round_and_what_is_dead_goes() {
         assert_eq!(field.cursor, 200 * EACH % MOST_PARTICLES);
         let (mut every, mut steps) = (field.particles.clone(), 0);
         while !field.is_empty() {
-            field.update(&library, &DEEP, DT);
+            field.update(&library, &DEEP, None, DT);
             update_all(&mut every, &field.transforms, &library, DT);
             assert_same(&field, &every, &library);
             steps += 1;
@@ -198,7 +198,7 @@ fn a_particle_lands_on_the_floor() {
         let particle = CheapParticle { position: [0.0, 0.0, 0.01], age: 0.01, velocity: [0.0, 0.0, -1.0], delta_age: 0.5, parameters: [i8::MIN, 0, 63, 0] };
         put(&mut field, 0, particle);
         for _ in 0..3 {
-            field.update(&library, &floor, 1.0 / 60.0);
+            field.update(&library, &floor, None, 1.0 / 60.0);
         }
         field.particles[0]
     };
@@ -208,6 +208,57 @@ fn a_particle_lands_on_the_floor() {
     assert!(rests.age < 0.0 && rests.position[2].abs() < 1e-5, "{rests:?}");
     let through = falling(0.0, 0.5);
     assert!(through.position[2] < 0.0 && through.velocity[2] == -1.0, "{through:?}");
+}
+
+#[test]
+fn a_rendered_surface_bounces_kills_and_wakes_cheap_particles() {
+    use crate::camera::camera_rules::CameraRules;
+    use crate::camera::flying_camera::FlyingCamera;
+    use super::super::CheapCollisionSurface;
+
+    let view = FlyingCamera::default().view(&CameraRules::HALO4, [1, 1]);
+    let place = |distance| plus(view.position, scaled(view.forward, distance));
+    let [_, _, z, w] = view.clip(place(2.0));
+    let mut texel = [0; 8];
+    texel[..4].copy_from_slice(&(z / w).to_ne_bytes());
+    // Encoded [0, 0, 1] in the camera basis points back toward the camera.
+    texel[4..].copy_from_slice(&(512u32 | (512 << 10)).to_ne_bytes());
+    let source = CheapCollisionSurface::default();
+    source.publish(source.generation(), 4, 7, view, [1, 1], &texel);
+    let surface = source.for_view(&view, 5).expect("a completed and matching capture");
+    assert!(source.for_view(&view, 8).is_none());
+
+    let mut library = library(true);
+    library.turbulence.clear();
+    library.types[0].rows[PHYSICS] = [0.0; 4];
+    library.types[0].rows[COLLISION] = [0.1, 0.5, 0.0, 1.0];
+    let particle = |distance, age, speed| CheapParticle {
+        position: place(distance),
+        age,
+        velocity: scaled(view.forward, speed),
+        delta_age: 0.5,
+        parameters: [i8::MIN, 0, 63, 0],
+    };
+
+    // The fallback has no surface here: only the captured depth can bounce it.
+    let mut field = field();
+    put(&mut field, 0, particle(2.10, 0.2, 1.0));
+    put(&mut field, 1, particle(2.10, 0.2, -1.0));
+    put(&mut field, 2, particle(2.25, 0.2, 1.0));
+    put(&mut field, 3, particle(1.96, -0.2, 0.0));
+    field.update(&library, &DEEP, Some(&surface), 0.01);
+    let [bounced, leaving, behind, resting] = &field.particles[..4] else { panic!("four occupied slots") };
+    assert!(dot(bounced.velocity, view.forward) < -0.49);
+    assert!(view.depth_of(bounced.position) < 2.0);
+    assert_eq!(bounced.parameters[0], i8::MIN + 1);
+    assert_eq!(leaving.age, 2.0);
+    assert_eq!(behind.velocity, view.forward);
+    assert!(resting.age > 0.0);
+
+    let generation = source.generation();
+    source.invalidate();
+    source.publish(generation, 5, 8, view, [1, 1], &texel);
+    assert!(source.for_view(&view, 5).is_none());
 }
 
 #[test]

@@ -7,6 +7,7 @@ use super::cheap_particle_emitters::{
     CheapEmitterDefinition, CheapParticle, CheapSubmission, illumination, packed_lighting, spawn_transforms,
 };
 use super::cheap_particle_type_library::{CheapLibrary, turbulence_of};
+use super::collision_surface::{Contact, Surface};
 use super::{COLLISION, COLOR0, EMPTY, FADE, MOST_PARTICLES, MOST_SHADER_STEP, PHYSICS, RENDER, frac, sign};
 use crate::effects::surroundings::{SurfaceTest, Surroundings};
 use crate::math::random_math::Random;
@@ -147,12 +148,20 @@ impl CheapField {
         self.slots.draw.is_empty()
     }
 
+    pub(super) fn needs_collision_surface(&self, library: &CheapLibrary) -> bool {
+        self.slots.update.iter().any(|index| {
+            let particle = &self.particles[index];
+            particle.age < 0.0 || library.type_index(i32::from(particle.parameters[0]))
+                .is_some_and(|kind| library.row(kind, COLLISION)[0] > 0.0)
+        })
+    }
+
     /// `update_particles` (Reach: the 360's 0x82DB3790; Halo 4: the 360's
     /// 0x82F2BCF8, MCC 0x140384020) and the update shader: each kind of
     /// turbulence's phase moves by the frame, and every live particle ages
     /// and, unless at rest, moves by drag, gravity and its type's turbulence
     /// (which moves its place, not its velocity), at the shaders' step.
-    pub fn update(&mut self, library: &CheapLibrary, around: &dyn Surroundings, dt: f32) {
+    pub(super) fn update(&mut self, library: &CheapLibrary, around: &dyn Surroundings, surface: Option<&Surface>, dt: f32) {
         self.phases.resize(library.turbulence.len(), [0.0; 2]);
         self.transforms.clear();
         self.transforms.extend(library.turbulence.iter().zip(&mut self.phases).map(|(turbulence, phase)| {
@@ -164,7 +173,7 @@ impl CheapField {
         let Self { particles, transforms, slots: LiveSlots { update, draw }, .. } = self;
         update.retain(|index| {
             let particle = &mut particles[index];
-            update_particle(particle, index, library, transforms, around, dt);
+            update_particle(particle, index, library, transforms, around, surface, dt);
             let age = particle.age.abs();
             if age < 1.0 {
                 return true;
@@ -282,7 +291,7 @@ impl CheapField {
 /// `update.hlsl`'s `update_particle` for a live particle at ring slot
 /// `index`, with each kind of turbulence's `(du_dp, dv_dp, phase)` and the
 /// shaders' `dt`.
-fn update_particle(particle: &mut CheapParticle, index: usize, library: &CheapLibrary, transforms: &[[f32; 4]], around: &dyn Surroundings, dt: f32) {
+fn update_particle(particle: &mut CheapParticle, index: usize, library: &CheapLibrary, transforms: &[[f32; 4]], around: &dyn Surroundings, surface: Option<&Surface>, dt: f32) {
     let kind = library
         .type_index(i32::from(particle.parameters[0]))
         .unwrap_or(usize::MAX);
@@ -294,10 +303,8 @@ fn update_particle(particle: &mut CheapParticle, index: usize, library: &CheapLi
     };
     let gravity = -gravity;
     particle.age += sign(particle.age) * particle.delta_age * dt;
-    // Where it rests it stays, for what it met does not move: the game asks
-    // the depth buffer again every frame.
+    let from = particle.position;
     if particle.age >= 0.0 {
-        let from = particle.position;
         // The library's `turbulence` on the sampler the shader calls
         // `velocity_texture`, point sampled [inferred: MCC's filter mode 2
         // was not mapped].
@@ -313,6 +320,8 @@ fn update_particle(particle: &mut CheapParticle, index: usize, library: &CheapLi
         for axis in 0..3 {
             particle.velocity[axis] += (pull[axis] - particle.velocity[axis] * drag) * dt;
         }
+    }
+    if !surface.is_some_and(|surface| collide_screen(particle, kind, library, surface, dt)) && particle.age >= 0.0 {
         collide(particle, from, kind, library, around, dt);
     }
 }
@@ -345,19 +354,47 @@ fn collide(particle: &mut CheapParticle, from: [f32; 3], kind: usize, library: &
     if dot(hit.normal, minus(hit.point, particle.position)).abs() > 2.0 * range {
         return;
     }
-    particle.position = hit.point;
-    let along = dot(hit.normal, particle.velocity);
+    bounce(particle, hit.point, hit.normal, collision, library.type_offset, dt);
+}
+
+/// A depth result, even a miss, is authoritative. Only an unavailable or
+/// unusable sample asks the caller to use the structure cast.
+fn collide_screen(particle: &mut CheapParticle, kind: usize, library: &CheapLibrary, surface: &Surface, dt: f32) -> bool {
+    let Some(contact) = surface.contact(particle.position) else { return false };
+    if particle.age < 0.0 {
+        // `cheap_particles_update.fx`: a resting particle wakes after the
+        // visible surface recedes by more than 3 cm.
+        if matches!(contact, Contact::Clear)
+            || matches!(contact, Contact::Surface { separation, .. } if separation < -0.03)
+        {
+            particle.age = -particle.age;
+        }
+        return true;
+    }
+    let Contact::Surface { separation, point, encoded_normal } = contact else { return true };
+    let collision = library.row(kind, COLLISION);
+    let range = collision[0];
+    if (separation - range).abs() < range {
+        let Some(normal) = surface.normal(encoded_normal) else { return false };
+        bounce(particle, point, normal, collision, library.type_offset, dt);
+    }
+    true
+}
+
+fn bounce(particle: &mut CheapParticle, point: [f32; 3], normal: [f32; 3], collision: [f32; 4], type_offset: i32, dt: f32) {
+    particle.position = point;
+    let along = dot(normal, particle.velocity);
     if along > LEAVING_SPEED {
         particle.age = 2.0;
         return;
     }
     let [_, elasticity, _, change] = collision;
-    particle.velocity = scaled(minus(particle.velocity, scaled(hit.normal, 2.0 * along)), elasticity);
+    particle.velocity = scaled(minus(particle.velocity, scaled(normal, 2.0 * along)), elasticity);
     particle.position = plus(particle.position, scaled(particle.velocity, 0.5 * dt));
     if length(particle.velocity) < REST_SPEED {
         particle.age = -particle.age;
     }
-    particle.parameters[0] = (change as i32 - library.type_offset).clamp(-128, 127) as i8;
+    particle.parameters[0] = (change as i32 - type_offset).clamp(-128, 127) as i8;
 }
 
 #[cfg(test)]

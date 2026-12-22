@@ -27,10 +27,13 @@ use crate::tag_files::Tags;
 mod cheap_particle_emitters;
 mod cheap_particle_field;
 mod cheap_particle_type_library;
+mod collision_surface;
 
 pub use cheap_particle_emitters::CheapEmitterDefinition;
 pub use cheap_particle_field::CheapVertex;
 pub use cheap_particle_type_library::{CheapLibrary, CheapTexels, CheapTurbulence, CheapType};
+pub use collision_surface::CheapCollisionSurface;
+use collision_surface::{is_perspective, same_camera};
 
 use cheap_particle_emitters::{CheapParticle, CheapSubmission, lod_scale, manhattan, turned_up};
 use cheap_particle_field::CheapField;
@@ -159,6 +162,9 @@ pub struct CheapParticleWorld {
     randoms: Vec<(PartKey, Random)>,
     clock: SimClock,
     field: CheapField,
+    collision_surface: Arc<CheapCollisionSurface>,
+    collision_eye: Option<View>,
+    collision_step: u64,
     /// What was submitted in the last step, by place among the step's emitters.
     submitted: Vec<(usize, CheapSubmission)>,
 }
@@ -176,6 +182,7 @@ impl CheapParticleWorld {
     /// The emitters of `family` go, and those it hangs on itself now come. What
     /// they emitted lives on.
     pub(crate) fn replace(&mut self, family: &[ObjectIndex], carried: Vec<Carried<CheapEmitterDefinition>>, runnable: &[Arc<CheapEmitterDefinition>], tags: &Tags) {
+        self.collision_surface.invalidate();
         self.carried.retain(|emitter| !family.contains(&emitter.at.object));
         self.carried.extend(carried);
         self.carried.sort_by_key(key_of);
@@ -206,13 +213,26 @@ impl CheapParticleWorld {
     /// `update_particles` and `spawn_particles`. The first step starts a
     /// pre-roll before its moment, so a held pose has particles in flight.
     pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
-        let Self { library, carried, randoms, clock, field, submitted } = self;
+        let Self { library, carried, randoms, clock, field, submitted, collision_surface, collision_eye, collision_step } = self;
         let Some(library) = library.as_deref() else { return };
         let (states, started) = (cx.states, cx.started);
         let time = cx.moment.time;
         if clock.last().is_some_and(|last| cx.moment.time < last) {
             randoms.clear();
+            collision_surface.invalidate();
         }
+        let eye = cx.moment.eyes.first().copied().filter(|view| {
+            matches!(states.objects().game, GameId::Halo4 | GameId::Halo2Amp) && is_perspective(view)
+        });
+        if collision_eye.is_some() && eye.is_none() {
+            collision_surface.invalidate();
+        }
+        *collision_eye = eye;
+        if clock.last() != Some(time) {
+            *collision_step = collision_step.wrapping_add(1);
+        }
+        let was_empty = field.is_empty();
+        let surface = collision_eye.as_ref().filter(|_| !was_empty).and_then(|view| collision_surface.for_view(view, *collision_step));
         let from = clock.last().filter(|&last| last <= time).unwrap_or(time - f64::from(PRE_ROLL));
         // A new one draws from what started it and where, not from its place in
         // a list.
@@ -282,13 +302,16 @@ impl CheapParticleWorld {
                     submitted.push((index, at));
                 }
             }
-            field.update(library, cx.around, dt);
+            field.update(library, cx.around, surface.as_deref(), dt);
             for (index, at) in submitted.iter() {
                 let emitter = &mut emitters[*index];
                 let count = emitter.definition.spawns(emitter.functions, at.scale, now, dt, &mut emitter.random);
                 field.spawn(library, emitter.definition, at, count, dt, &mut emitter.random);
             }
         });
+        if !was_empty && field.is_empty() {
+            collision_surface.invalidate();
+        }
         randoms.clear();
         randoms.extend(emitters.iter().map(|emitter| (emitter.key, emitter.random)));
         randoms.sort_unstable_by_key(|(key, _)| *key);
@@ -298,6 +321,15 @@ impl CheapParticleWorld {
     /// world can emit. Its `render` is what the particles are drawn with.
     pub fn library(&self) -> Option<&Arc<CheapLibrary>> {
         self.library.as_ref()
+    }
+
+    /// Only the world's primary perspective view supplies the collision
+    /// targets. Other views render the same simulation state.
+    pub fn collision_capture(&self, view: &View) -> Option<(&Arc<CheapCollisionSurface>, u64)> {
+        let eye = self.collision_eye.as_ref()?;
+        let library = self.library()?;
+        (same_camera(eye, view) && self.field.needs_collision_surface(library))
+            .then_some((&self.collision_surface, self.collision_step))
     }
 
     /// Whether a view that stands still shows anything of them that changes.
