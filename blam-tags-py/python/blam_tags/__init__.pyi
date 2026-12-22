@@ -132,7 +132,7 @@ class ContainerTagIndex:
     def __repr__(self) -> str: ...
 
 class Endian:
-    """Wire byte order. Carried at the top of every read function so the dispatching primitive helpers (`read_u16`, `read_u32`, etc.) pick the right `from_le_bytes` / `from_be_bytes` path.  Detected once per file in `blam_tags::TagFile::read` by peeking the fixed `BLAM` signature in both orientations, then threaded through the entire read tree. The value is also stored on the parsed `blam_tags::TagFile`: the classic writers keep it, while the MCC writer emits little-endian only and refuses a big-endian tag."""
+    """Wire byte order, carried by every `slice::Cursor`.  Detected once per file in `blam_tags::TagFile::read` by peeking the fixed `BLAM` signature in both orientations. The value is also stored on the parsed `blam_tags::TagFile`: the classic writers keep it, while the MCC writer emits little-endian only and refuses a big-endian tag."""
     Le: ClassVar[Endian]
     """Little-endian (PC / MCC). The common case."""
     Be: ClassVar[Endian]

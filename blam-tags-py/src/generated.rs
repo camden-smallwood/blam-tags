@@ -335,15 +335,12 @@ impl PyContainerTagIndex {
 #[cfg(feature = "iostore")]
 pub use gated_pycontainertagindex::*;
 
-/// Wire byte order. Carried at the top of every read function so the
-/// dispatching primitive helpers (`read_u16`, `read_u32`, etc.)
-/// pick the right `from_le_bytes` / `from_be_bytes` path.
+/// Wire byte order, carried by every `slice::Cursor`.
 /// 
 /// Detected once per file in `blam_tags::TagFile::read` by peeking the
-/// fixed `BLAM` signature in both orientations, then threaded through
-/// the entire read tree. The value is also stored on the parsed
-/// `blam_tags::TagFile`: the classic writers keep it, while the MCC writer
-/// emits little-endian only and refuses a big-endian tag.
+/// fixed `BLAM` signature in both orientations. The value is also stored on
+/// the parsed `blam_tags::TagFile`: the classic writers keep it, while the MCC
+/// writer emits little-endian only and refuses a big-endian tag.
 #[pyclass(name = "Endian", module = "blam_tags", from_py_object, eq, eq_int, hash, frozen)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PyEndian {

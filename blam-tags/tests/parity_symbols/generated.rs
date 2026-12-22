@@ -10,7 +10,7 @@ pub fn animation_export() {
 }
 
 pub fn animation_graphs() {
-    let _ = blam_tags::AnimationGraph::from_tag;
+    let _ = blam_tags::ModelAnimationGraph::read;
     let _ = blam_tags::Animation::new;
     let _ = blam_tags::animation::classic::CeAnimations::new;
 }
@@ -233,7 +233,7 @@ pub fn render_import() {
 }
 
 pub fn render_method_bake() {
-    let _ = blam_tags::render_method::RenderMethod::bake as fn(&mut _, &_, &_, fn(&str) -> Option<_>, blam_tags::render_method::dialect::RenderMethodDialect, f32) -> _;
+    let _ = blam_tags::render_method::RenderMethod::bake as fn(&mut _, &_, &_, fn(&str) -> Option<_>, blam_tags::render_method::dialect::Gen3Dialect, f32) -> _;
     let _ = blam_tags::render_method::resolve_pixel_user_cbuffer;
     let _ = blam_tags::render_method::rebuild_cbuffer_bytes_at_time;
     use blam_tags::render_method::BakeError as _;
@@ -271,8 +271,6 @@ pub fn sound_banks() {
     let _ = blam_tags::audio::fsb5::Fsb5::open as fn(&'static str) -> _;
     let _ = blam_tags::audio::fsb5::fmod_bank_subsound_id_hash;
     let _ = blam_tags::audio::bank_path_from_tags_root;
-    let _ = blam_tags::audio::WwiseBanks::open_pc;
-    let _ = blam_tags::audio::WwiseBanks::open_pc_language;
 }
 
 #[cfg(feature = "audio")]
