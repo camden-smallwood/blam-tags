@@ -94,6 +94,7 @@ fn functions_scale_and_darken() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods, reason = "compare against the kit's stored color choices")]
 fn kit_elite_change_colors() {
     let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
     let elite = TagFile::read(tags.join(r"objects\characters\elite\elite.biped".replace('\\', "/"))).expect("the elite");

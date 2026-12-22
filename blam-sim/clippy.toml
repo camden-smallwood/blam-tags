@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "blam_tags::TagFile::read", reason = "use the load job's Tags so document edits and dependencies are tracked" },
+]

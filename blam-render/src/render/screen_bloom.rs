@@ -1278,6 +1278,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "compare against the original kit bitmap")]
     fn the_exposure_weights_are_the_kits_bitmap() {
         for (game, weights) in [(GameId::Halo3, &EXPOSURE_WEIGHTS), (GameId::HaloReach, &REACH_EXPOSURE_WEIGHTS), (GameId::Halo4, &REACH_EXPOSURE_WEIGHTS)] {
             let tags = blam_tags::test_kits::game_kit_tags(game).unwrap_or_default();

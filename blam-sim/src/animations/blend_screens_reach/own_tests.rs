@@ -253,6 +253,7 @@ fn a_partial_overlay_turns_part_of_the_way() {
 /// idle names, runs its aim and look screens at rest and not its weapon-down
 /// and pain screens; the aim screen leaves out the `look` mask's nodes.
 #[test]
+#[allow(clippy::disallowed_methods, reason = "read the unmodified kit animation graph as the test reference")]
 fn the_spartans_rifle_idle_runs_its_aim_and_look_screens() {
     let Some(root) = kit_root(GameId::HaloReach) else {
         return;

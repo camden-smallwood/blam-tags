@@ -346,6 +346,7 @@ mod object_view_tests {
     /// With `BLAM_TEST_H4EK`: the object view's camera fx is
     /// `m80_cam_fx_global`'s, as its doc says.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "compare against the kit's stored camera settings")]
     fn the_object_view_camera_fx_is_m80s() -> Result<(), Box<dyn std::error::Error>> {
         let Some(tags) = blam_tags::test_kits::game_kit_tags(blam_tags::game::GameId::Halo4) else {
             return Ok(());

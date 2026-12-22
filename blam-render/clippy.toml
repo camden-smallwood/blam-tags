@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "wgpu::util::DeviceExt::create_buffer_init", reason = "panics on a lost device: use `Gpu::buffer_with_contents`" },
+    { path = "blam_tags::TagFile::read", reason = "use the load job's Tags so document edits and dependencies are tracked" },
+]

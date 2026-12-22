@@ -676,6 +676,7 @@ mod tests {
     /// no planes reaches each of its list's entries exactly once; cluster 4
     /// (the pines at the 443 camera) is optimized.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "inspect the original kit BSP as the test reference")]
     fn kit_forge_halo_mopps_cover_their_lists() {
         let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
         let sbsp = TagFile::read(tags.join("levels/multi/forge_halo/forge_halo.scenario_structure_bsp")).expect("forge_halo reads");

@@ -1190,6 +1190,7 @@ mod tests {
     /// group 4's three shin guards. Over many seeds each guard is rolled; the
     /// stand-in seed's second draw, 0.279 · 0.9, is below the first's 0.3.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "read the unmodified kit model as the test reference")]
     fn kit_h3_brute_jumppack_rolls_one_shin_guard() {
         let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_H3EK") else { return };
         let brute = |extension: &str| {
