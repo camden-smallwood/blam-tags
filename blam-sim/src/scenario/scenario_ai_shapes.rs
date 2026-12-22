@@ -8,16 +8,21 @@
 //! Every block and field is named by its schema name and resolved through
 //! the tag's own layout; options and flags are tested by their names.
 //!
-//! Where the blocks live:
+//! Which tags hold them ([`ScenarioLayers`]):
 //!
-//! - zones (`zones/firing positions`, `zones/areas`): Halo 2 on, the
-//!   scenario root. The AI resource (`scenario_ai_resource`) is not in the
-//!   engine's resource table ([`crate::scenario::scenario_resources`]), so
-//!   the root is what the level loads, as the subject table reads it.
-//! - user hints: Halo 2 `ai pathfinding data[i]/user-placed hints[0]`, one
-//!   pathfinding element per BSP; Halo 3 on `ai user hint data[0]` (Ares
-//!   `global_scenario_get()->ai_user_hints`, element 0); Halo 4 also the
-//!   `pathfinding` tag's `hints[]` ([`read_ai_shapes_merged`]).
+//! - zones (`zones/firing positions`, `zones/areas`) and squad patrols: the
+//!   tags that give the level its AI. Halo 2: the `scenario_ai_resource` tags,
+//!   the first in place of the scenario's own blocks, the others appended
+//!   (Sapien 0x5ECC80), or the scenario when it names none. Halo 3 to Reach:
+//!   the scenario, no resource holds AI. Halo 4 and Halo 2 Anniversary: the
+//!   scenario and every child scenario, appended in the order of the tree
+//!   (Sapien 0x1404B3E50, 0x1408E2740).
+//! - user hints: the scenario, since `scenario_ai_resource` has no block for
+//!   them, and in Halo 4 and Halo 2 Anniversary the child scenarios too. Halo
+//!   2 `ai pathfinding data[i]/user-placed hints[0]`, one pathfinding element
+//!   per BSP; Halo 3 on `ai user hint data[0]` (Ares
+//!   `global_scenario_get()->ai_user_hints`, element 0); Halo 4 and Halo 2
+//!   Anniversary also the `hints[]` of the scenario's `pathfinding` tag.
 //! - a jump hint's `geometry index` names a `parallelogram geometry`
 //!   element, a climb hint's and a giant rail's a `line segment geometry`
 //!   element (the definitions' block-index targets, checked by the tests;
@@ -31,11 +36,11 @@ use std::collections::BTreeMap;
 
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
-use blam_tags::{TagBlock, TagFieldData, TagStruct};
+use blam_tags::{TagBlock, TagField, TagFieldData, TagStruct};
 
-use crate::scenario::scenario::{MergeLog, MergeSource, PlacementSource, ScenarioError, tag_ref};
-use blam_tags::game::GameFamily;
-use crate::tag_files::BackendTags;
+use crate::scenario::scenario::PlacementSource;
+use crate::scenario::scenario_layers::{Category, ScenarioLayers};
+use crate::tag_files::Tags;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -68,11 +73,8 @@ pub struct AiShapes {
     pub hints: Vec<AiHint>,
     /// ODST on (`squad patrols`).
     pub patrols: Vec<AiPatrol>,
-    /// The tags read beside the root ([`read_ai_shapes_merged`]); empty for
-    /// [`read_ai_shapes`].
-    pub merges: MergeLog,
     /// A block the tag's own layout lacks (an older layout): no elements,
-    /// informational. `path` is from the tag root.
+    /// informational. Paths from the tag's root.
     pub absent_in_layout: Vec<String>,
     /// A field a present element should have and does not, or that holds
     /// another type: a genuine miss.
@@ -81,7 +83,44 @@ pub struct AiShapes {
 
 impl AiShapes {
     fn new(game: GameId) -> AiShapes {
-        AiShapes { game, zones: Vec::new(), hints: Vec::new(), patrols: Vec::new(), merges: MergeLog::default(), absent_in_layout: Vec::new(), unresolved: Vec::new() }
+        AiShapes { game, zones: Vec::new(), hints: Vec::new(), patrols: Vec::new(), absent_in_layout: Vec::new(), unresolved: Vec::new() }
+    }
+
+    /// The level's: every tag that gives AI, and every one that gives hints
+    /// (module docs). An element keeps its tag's own index; `source` says
+    /// which tag.
+    pub(crate) fn read(layers: &ScenarioLayers) -> Self {
+        let game = layers.game();
+        let mut out = AiShapes::new(game);
+        let mut r = Notes::default();
+        for layer in layers.sources(Category::Ai) {
+            read_zones(layer.tag.root(), game, layer.source, &mut out, &mut r);
+            read_patrols(layer.tag.root(), game, &mut out, &mut r);
+        }
+        for layer in layers.sources(Category::Scenario) {
+            read_hints(layer.tag.root(), game, layer.source, &mut out, &mut r);
+        }
+        out.keep(r)
+    }
+
+    /// Halo 4 and Halo 2 Anniversary: adds the hints of the `pathfinding` tag
+    /// that `scenario` names. One that cannot be read becomes a note of the
+    /// job. Nothing in the other games, whose `ai pathfinding data` is a block
+    /// of the scenario.
+    pub(crate) fn add_pathfinding_hints(&mut self, tags: &Tags, scenario: TagStruct<'_>) {
+        if !in_game(H4, self.game) {
+            return;
+        }
+        let Some(named) = scenario.reference("ai pathfinding data") else { return };
+        let Some(tag) = tags.noted(tags.tag(named)) else { return };
+        let mut r = Notes { absent: std::mem::take(&mut self.absent_in_layout), unresolved: std::mem::take(&mut self.unresolved) };
+        self.hints.extend(read_pathfinding_tag_hints(tag.root(), self.game, PlacementSource::Scenario, &mut r));
+        self.absent_in_layout = r.absent;
+        self.unresolved = r.unresolved;
+    }
+
+    fn keep(self, r: Notes) -> AiShapes {
+        AiShapes { absent_in_layout: r.absent, unresolved: r.unresolved, ..self }
     }
 
     /// No zone, area, firing position, hint or patrol.
@@ -194,6 +233,7 @@ pub enum HintKind {
 #[derive(Debug, Clone)]
 pub struct AiHint {
     pub kind: HintKind,
+    /// The scenario for a hint of the `pathfinding` tag it names.
     pub source: PlacementSource,
     /// Index in its own block.
     pub index: u32,
@@ -289,49 +329,15 @@ fn in_game(games: &[GameId], game: GameId) -> bool {
 // ---------------------------------------------------------------------------
 // Reading
 
-/// The scenario tag's own blocks (the document: unsaved edits included).
+/// What one tag holds itself: a scenario open as a document, without the
+/// tags laid over it.
 pub fn read_ai_shapes(root: TagStruct<'_>, game: GameId) -> AiShapes {
     let mut out = AiShapes::new(game);
     let mut r = Notes::default();
-    read_root(root, game, PlacementSource::Scenario, &mut out, &mut r);
-    out.absent_in_layout = r.absent;
-    out.unresolved = r.unresolved;
-    out
-}
-
-/// The level as the engine merges it: Halo 4's child scenarios appended
-/// (their zones and hints keep their own tag's indices; `source` says
-/// which tag) and Halo 4's `ai pathfinding data` (`pathfinding`) tag's
-/// `hints[]`. The other games: the same as [`read_ai_shapes`].
-pub fn read_ai_shapes_merged(p: &BackendTags, path: &str) -> Result<AiShapes, ScenarioError> {
-    let game = p.game();
-    let family = game.family().ok_or(ScenarioError::UnsupportedGame(game))?;
-    let root_tag = p.read_tag_shared("scenario", path)?;
-    let root = root_tag.root();
-    let mut out = AiShapes::new(game);
-    let mut r = Notes::default();
-    read_root(root, game, PlacementSource::Scenario, &mut out, &mut r);
-    if family == GameFamily::Halo4 {
-        let mut merges = MergeLog::default();
-        let children = crate::scenario::scenario_children_halo4::load_children(p, root, &mut merges);
-        for (tag, source) in &children {
-            read_root(tag.root(), game, *source, &mut out, &mut r);
-        }
-        if let Some(pf) = root.field("ai pathfinding data").and_then(|f| f.value()).and_then(tag_ref_of) {
-            match p.read_reference_shared(&pf) {
-                Ok(tag) => {
-                    let source = PlacementSource::Merged(merges.sources.len() as u16);
-                    merges.sources.push(MergeSource { group: crate::tag_files::reference_group_name(&pf).to_owned(), path: pf.path.clone(), blocks: Vec::new() });
-                    out.hints.extend(read_pathfinding_tag_hints(tag.root(), game, source, &mut r));
-                }
-                Err(e) => merges.missing.push((crate::tag_files::reference_group_name(&pf).to_owned(), pf.path, e.to_string())),
-            }
-        }
-        out.merges = merges;
-    }
-    out.absent_in_layout = r.absent;
-    out.unresolved = r.unresolved;
-    Ok(out)
+    read_zones(root, game, PlacementSource::Scenario, &mut out, &mut r);
+    read_hints(root, game, PlacementSource::Scenario, &mut out, &mut r);
+    read_patrols(root, game, &mut out, &mut r);
+    out.keep(r)
 }
 
 /// The hints of a Halo 4 `pathfinding` tag (`hints[]`).
@@ -345,7 +351,7 @@ pub(crate) fn read_pathfinding_tag_hints(pfnd_root: TagStruct<'_>, game: GameId,
     out
 }
 
-fn read_root(root: TagStruct<'_>, game: GameId, source: PlacementSource, out: &mut AiShapes, r: &mut Notes) {
+fn read_zones(root: TagStruct<'_>, game: GameId, source: PlacementSource, out: &mut AiShapes, r: &mut Notes) {
     if !in_game(H2_ON, game) {
         return;
     }
@@ -353,6 +359,12 @@ fn read_root(root: TagStruct<'_>, game: GameId, source: PlacementSource, out: &m
         for (zi, z) in zones.iter().enumerate() {
             out.zones.push(read_zone(z, zi as u32, source, r));
         }
+    }
+}
+
+fn read_hints(root: TagStruct<'_>, game: GameId, source: PlacementSource, out: &mut AiShapes, r: &mut Notes) {
+    if !in_game(H2_ON, game) {
+        return;
     }
     if game == GameId::Halo2 {
         if let Some(pf) = r.block(root, "ai pathfinding data", "ai pathfinding data") {
@@ -369,9 +381,13 @@ fn read_root(root: TagStruct<'_>, game: GameId, source: PlacementSource, out: &m
             read_hint_data(data, game, source, None, "ai user hint data", &mut out.hints, r);
         }
     }
-    if in_game(OD_ON, game)
-        && let Some(patrols) = r.block(root, "squad patrols", "squad patrols")
-    {
+}
+
+fn read_patrols(root: TagStruct<'_>, game: GameId, out: &mut AiShapes, r: &mut Notes) {
+    if !in_game(OD_ON, game) {
+        return;
+    }
+    if let Some(patrols) = r.block(root, "squad patrols", "squad patrols") {
         for (pi, p) in patrols.iter().enumerate() {
             out.patrols.push(read_patrol(p, pi as u32, r));
         }
@@ -408,7 +424,6 @@ fn read_zone(z: TagStruct<'_>, index: u32, source: PlacementSource, r: &mut Note
                 None => Vec::new(),
             };
             let real = |name: &str| a.read_real(name).unwrap_or(0.0);
-            let firing_positions = zone.firing_positions.iter().filter(|f| f.area == Some(i as u16)).map(|f| f.index).collect();
             zone.areas.push(AiArea {
                 index: i as u32,
                 name: r.text(a, "name", "zones/areas/name").unwrap_or_default(),
@@ -417,8 +432,13 @@ fn read_zone(z: TagStruct<'_>, index: u32, source: PlacementSource, r: &mut Note
                 polygon,
                 extrusion: real("extrusion"),
                 sink: real("sink"),
-                firing_positions,
+                firing_positions: Vec::new(),
             });
+        }
+    }
+    for position in &zone.firing_positions {
+        if let Some(area) = position.area.and_then(|area| zone.areas.get_mut(usize::from(area))) {
+            area.firing_positions.push(position.index);
         }
     }
     zone
@@ -731,15 +751,8 @@ fn text(v: TagFieldData) -> Option<String> {
     }
 }
 
-fn tag_ref_of(v: TagFieldData) -> Option<blam_tags_definitions::runtime::TagReference> {
-    let TagFieldData::TagReference(r) = v else { return None };
-    let (group, path) = r.group_tag_and_name?;
-    tag_ref(&blam_tags_definitions::runtime::TagReference { group: Some(group), path })
-}
-
-// ---------------------------------------------------------------- document readers the AI debug draw uses
-
-use blam_tags::TagField;
+// ---------------------------------------------------------------------------
+// The document readers of the AI debug draw
 
 fn p3(p: RealPoint3d) -> [f32; 3] {
     [p.x, p.y, p.z]
@@ -747,12 +760,7 @@ fn p3(p: RealPoint3d) -> [f32; 3] {
 
 /// A text field (string, long string or string id); `None` when empty.
 pub fn field_text(field: TagField<'_>) -> Option<String> {
-    match field.value()? {
-        TagFieldData::String(text) | TagFieldData::LongString(text) => Some(text),
-        TagFieldData::StringId(id) | TagFieldData::OldStringId(id) => Some(id.string),
-        _ => None,
-    }
-    .filter(|text| !text.is_empty())
+    text(field.value()?).filter(|text| !text.is_empty())
 }
 
 pub fn text_of(element: TagStruct<'_>, name: &str) -> Option<String> {
@@ -821,72 +829,19 @@ pub fn patrol_paths(root: TagStruct<'_>, game: GameId) -> Vec<(&'static str, Pat
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::path::{Path, PathBuf};
-
-    use blam_tags::test_kits::{definition, definitions_root, kit_tags, kit_var};
-    use blam_tags::{TagFieldDefinition, TagFile, TagStructDefinition, clean_field_name};
+mod tests {
+    use blam_tags::test_kits::definition;
+    use blam_tags::{TagFile, TagReferenceData, TagStructDefinition};
 
     use super::*;
-    use crate::tag_files::BackendTags;
+    use crate::scenario::scenario_subjects::def_field;
+    use crate::tag_files::test_kits::{documents, kit, kit_root, tags_under};
 
     const GAMES: [GameId; 7] = [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
-
-    pub(crate) const KITS: [GameId; 7] = [
-        GameId::HaloCe,
-        GameId::Halo2,
-        GameId::Halo3,
-        GameId::Halo3Odst,
-        GameId::HaloReach,
-        GameId::Halo4,
-        GameId::Halo2Amp,
-    ];
 
     fn schema(game: GameId, group: &str) -> Option<TagFile> {
         let path = definition(&format!("{}/{group}.json", game.as_str()));
         path.exists().then(|| TagFile::new(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
-    }
-
-    pub(crate) fn kit(game: GameId) -> Option<BackendTags> {
-        kit_tags(kit_var(game)?).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
-    }
-
-    /// Every `.scenario` under `dir`, as tag paths (`\`, no extension).
-    pub(crate) fn scenarios(tags: &Path) -> Vec<String> {
-        fn visit(dir: &Path, out: &mut Vec<PathBuf>) {
-            let Ok(entries) = std::fs::read_dir(dir) else { return };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    visit(&path, out);
-                } else if path.extension().is_some_and(|e| e == "scenario") {
-                    out.push(path);
-                }
-            }
-        }
-        let mut files = Vec::new();
-        visit(tags, &mut files);
-        let mut out: Vec<String> = files
-            .iter()
-            .filter_map(|f| f.strip_prefix(tags).ok())
-            .map(|r| r.with_extension("").components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("\\"))
-            .collect();
-        out.sort();
-        out
-    }
-
-    fn def_field<'a>(root: TagStructDefinition<'a>, path: &str) -> Option<TagFieldDefinition<'a>> {
-        let mut at = root;
-        let mut segments = path.split('/').peekable();
-        while let Some(segment) = segments.next() {
-            let last = segments.peek().is_none();
-            let field = at.fields().find(|f| clean_field_name(f.name()) == segment && (last || f.as_block().is_some()))?;
-            if last {
-                return Some(field);
-            }
-            at = field.as_block()?.struct_definition();
-        }
-        None
     }
 
     /// The hint data element's definition: Halo 2 `ai pathfinding
@@ -954,6 +909,99 @@ pub(crate) mod tests {
         assert!(def_field(data, "parallelogram geometri").is_none());
     }
 
+    /// Adds an element to the block at `path` and gives its place.
+    fn add(tag: &mut TagFile, path: &str) -> usize {
+        let mut root = tag.root_mut();
+        let mut field = root.field_path_mut(path).unwrap_or_else(|| panic!("{path}"));
+        field.as_block_mut().expect("a block").add_element()
+    }
+
+    fn put(tag: &mut TagFile, path: &str, value: TagFieldData) {
+        let mut root = tag.root_mut();
+        let mut field = root.field_path_mut(path).unwrap_or_else(|| panic!("{path}"));
+        field.set(value).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    }
+
+    fn add_zone(tag: &mut TagFile, name: &str) {
+        let at = add(tag, "zones");
+        put(tag, &format!("zones[{at}]/name"), TagFieldData::String(name.to_owned()));
+    }
+
+    /// An area lists the zone's positions that name it, in their order; a
+    /// position without an area, or with one the zone does not have, is in
+    /// none.
+    #[test]
+    fn an_area_lists_the_firing_positions_that_name_it() {
+        for game in GAMES.into_iter().filter(|game| in_game(H2_ON, *game)) {
+            let mut tag = schema(game, "scenario").expect("scenario.json");
+            add_zone(&mut tag, "hall");
+            for _ in 0..2 {
+                add(&mut tag, "zones[0]/areas");
+            }
+            for area in [1, 0, -1, 1, 7] {
+                let at = add(&mut tag, "zones[0]/firing positions");
+                put(&mut tag, &format!("zones[0]/firing positions[{at}]/area"), TagFieldData::ShortBlockIndex(area));
+            }
+            let shapes = read_ai_shapes(tag.root(), game);
+            let zone = &shapes.zones[0];
+            assert_eq!(zone.firing_positions.len(), 5, "{}", game.as_str());
+            let lists: Vec<&[u32]> = zone.areas.iter().map(|area| area.firing_positions.as_slice()).collect();
+            assert_eq!(lists, [&[1][..], &[0, 3][..]], "{}", game.as_str());
+        }
+    }
+
+    /// Halo 2: every AI resource gives its zones and the scenario's own copy
+    /// none, while the hints stay the scenario's.
+    #[test]
+    fn halo_2_reads_every_ai_resource_and_not_the_stale_copy() {
+        let game = GameId::Halo2;
+        let mut scenario = schema(game, "scenario").expect("scenario.json");
+        add_zone(&mut scenario, "stale");
+        add(&mut scenario, "ai pathfinding data");
+        add(&mut scenario, "ai pathfinding data[0]/user-placed hints");
+        add(&mut scenario, "ai pathfinding data[0]/user-placed hints[0]/point geometry");
+        add(&mut scenario, "scenario resources");
+        for (at, name) in ["one", "two"].into_iter().enumerate() {
+            add(&mut scenario, "scenario resources[0]/ai resources");
+            let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"ai**"), name.to_owned())) };
+            put(&mut scenario, &format!("scenario resources[0]/ai resources[{at}]/reference"), TagFieldData::TagReference(reference));
+        }
+        let resource = |zone: &str| {
+            let mut tag = schema(game, "scenario_ai_resource").expect("scenario_ai_resource.json");
+            add_zone(&mut tag, zone);
+            tag
+        };
+        let tags = documents(game, vec![(b"scnr", "a", scenario), (b"ai**", "one", resource("first")), (b"ai**", "two", resource("second"))]).tags();
+        let shapes = AiShapes::read(&ScenarioLayers::open(&tags, "a").expect("the scenario"));
+        let zones: Vec<_> = shapes.zones.iter().map(|zone| (zone.name.as_str(), zone.source, zone.index)).collect();
+        assert_eq!(zones, [("first", PlacementSource::Merged(0), 0), ("second", PlacementSource::Merged(1), 0)]);
+        let hints: Vec<_> = shapes.hints.iter().map(|hint| (hint.kind, hint.source, hint.structure)).collect();
+        assert_eq!(hints, [(HintKind::Point, PlacementSource::Scenario, Some(0))]);
+        assert!(shapes.unresolved.is_empty(), "{:?}", shapes.unresolved);
+    }
+
+    /// Halo 4: the zones and hints of a child scenario join the scenario's.
+    #[test]
+    fn halo_4_reads_the_child_scenarios_too() {
+        let game = GameId::Halo4;
+        let level = |zone: &str| {
+            let mut tag = schema(game, "scenario").expect("scenario.json");
+            add_zone(&mut tag, zone);
+            add(&mut tag, "ai user hint data");
+            add(&mut tag, "ai user hint data[0]/line segment geometry");
+            tag
+        };
+        let mut scenario = level("root");
+        add(&mut scenario, "child scenarios");
+        let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"scnr"), "b".to_owned())) };
+        put(&mut scenario, "child scenarios[0]/tag", TagFieldData::TagReference(reference));
+        let tags = documents(game, vec![(b"scnr", "a", scenario), (b"scnr", "b", level("child"))]).tags();
+        let shapes = AiShapes::read(&ScenarioLayers::open(&tags, "a").expect("the scenario"));
+        let zones: Vec<_> = shapes.zones.iter().map(|zone| (zone.name.as_str(), zone.source)).collect();
+        assert_eq!(zones, [("root", PlacementSource::Scenario), ("child", PlacementSource::Merged(0))]);
+        assert_eq!(shapes.hints.iter().map(|hint| hint.source).collect::<Vec<_>>(), [PlacementSource::Scenario, PlacementSource::Merged(0)]);
+    }
+
     /// AI as counted straight from the tag, for the kit test: zones, their
     /// firing positions and areas, and every element under each hint block.
     fn direct_counts(root: TagStruct<'_>, game: GameId) -> (usize, usize, usize, usize) {
@@ -999,17 +1047,14 @@ pub(crate) mod tests {
     #[test]
     fn every_kit_scenario_reads_its_ai_shapes() {
         let mut failures = Vec::new();
-        for game in KITS {
-            let Some(k) = kit(game) else {
-                eprintln!("{}: kit unset, skipped", game.as_str());
-                continue;
-            };
-            let paths = scenarios(k.tags());
+        for game in GAMES {
+            let (Some(root), Some(k)) = (kit_root(game), kit(game)) else { continue };
+            let paths = tags_under(&root, &root, "scenario");
             let (mut with_ai, mut without) = (0, 0);
             let mut totals = AiShapeCounts::default();
             let mut absent = BTreeMap::<String, usize>::new();
             for path in &paths {
-                let Ok(tag) = k.read_tag_shared("scenario", path) else { continue };
+                let Ok(tag) = k.tags().raw((b"scnr", path.as_str())) else { continue };
                 let s = read_ai_shapes(tag.root(), game);
                 let c = s.counts();
                 let (zones, fps, areas, hints) = direct_counts(tag.root(), game);
@@ -1076,11 +1121,9 @@ pub(crate) mod tests {
     /// multiplayer level) has none and reads none.
     #[test]
     fn known_levels_with_and_without_ai() {
-        let Some(k) = kit(GameId::Halo3) else {
-            eprintln!("BLAM_TEST_H3EK unset, skipped");
-            return;
-        };
-        let voi = read_ai_shapes_merged(&k, "levels\\solo\\040_voi\\040_voi").expect("040_voi");
+        let Some(k) = kit(GameId::Halo3) else { return };
+        let read = |path: &str| AiShapes::read(&ScenarioLayers::open(&k.tags(), path).unwrap_or_else(|e| panic!("{path}: {e:?}")));
+        let voi = read("levels\\solo\\040_voi\\040_voi");
         let c = voi.counts();
         eprintln!("040_voi: {c:?}");
         assert!(c.zones > 0 && c.firing_positions > 0 && c.areas > 0);
@@ -1090,28 +1133,29 @@ pub(crate) mod tests {
             let with_area = z.firing_positions.iter().filter(|f| f.area.is_some_and(|a| (a as usize) < z.areas.len())).count();
             assert_eq!(listed, with_area, "zone {}", z.name);
         }
-        let guardian = read_ai_shapes_merged(&k, "levels\\multi\\guardian\\guardian").expect("guardian");
+        let guardian = read("levels\\multi\\guardian\\guardian");
         eprintln!("guardian: {:?}", guardian.counts());
         assert!(guardian.zones.is_empty());
     }
 
-    /// Halo 4: the merged read adds the `pathfinding` tag's hints.
+    /// Halo 4: the hints of the `pathfinding` tag join the scenarios'.
     #[test]
-    fn halo4_merged_read_adds_the_pathfinding_tags_hints() {
-        let Some(k) = kit(GameId::Halo4) else {
-            eprintln!("BLAM_TEST_H4EK unset, skipped");
-            return;
-        };
+    fn halo_4_adds_the_pathfinding_tags_hints() {
+        let Some(k) = kit(GameId::Halo4) else { return };
         for path in ["levels\\multi\\ca_warhouse\\ca_warhouse", "environments\\solo\\m10_crash\\m10_crash"] {
-            let Ok(tag) = k.read_tag_shared("scenario", path) else {
+            let tags = k.tags();
+            let Ok(layers) = ScenarioLayers::open(&tags, path) else {
                 eprintln!("{path}: not in the kit");
                 continue;
             };
-            let own = read_ai_shapes(tag.root(), GameId::Halo4);
-            let merged = read_ai_shapes_merged(&k, path).expect("merged");
-            eprintln!("{path}: own {:?}\n  merged {:?}\n  sources {:?} missing {:?}", own.counts(), merged.counts(), merged.merges.sources.iter().map(|s| &s.path).collect::<Vec<_>>(), merged.merges.missing);
-            assert!(merged.hints.len() >= own.hints.len());
-            assert!(merged.unresolved.is_empty(), "{:?}", merged.unresolved);
+            let root = layers.scenario().tag.root();
+            let own = read_ai_shapes(root, GameId::Halo4);
+            let mut shapes = AiShapes::read(&layers);
+            let placed = shapes.hints.len();
+            shapes.add_pathfinding_hints(&tags, root);
+            eprintln!("{path}: own {:?}\n  level {:?}, {} from the pathfinding tag", own.counts(), shapes.counts(), shapes.hints.len() - placed);
+            assert!(placed >= own.hints.len());
+            assert!(shapes.unresolved.is_empty(), "{:?}", shapes.unresolved);
         }
     }
 }

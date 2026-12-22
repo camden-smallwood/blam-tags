@@ -1,11 +1,10 @@
-//! The seams between a level's BSPs: matched by centre within 0.2 units, and
+//! The seams between a level's BSPs: matched by center within 0.2 units, and
 //! the root clusters (Ares `structures/structure_seams.cpp`). Halo 3 onward.
-//! Owned by package E-D.
 //!
 //! Each BSP lists, per seam slot, the seam's identifier and the clusters on
-//! it with their centres (sbsp `seam identifiers[]`). As BSPs activate in
+//! it with their centers (sbsp `seam identifiers[]`). As BSPs activate in
 //! index order, a seam's two slots take the first two BSPs that name it;
-//! the second BSP's clusters pair with the first's whose centre lies within
+//! the second BSP's clusters pair with the first's whose center lies within
 //! 0.2 world units (`structure_seams_connect`, H3 MCC `0x180336110`; ODST
 //! `0x1405088B0`). The `stse` tag only checks that each BSP was imported
 //! against the current seams (`structure_seams_initialize_for_new_structure_bsp`).
@@ -29,9 +28,9 @@ pub const RUNTIME_CLUSTER_CENTER_MATCHING_DISTANCE: f32 = 0.2;
 /// `k_structure_seam_maximum_clusters_on_seam_count`.
 pub const MAXIMUM_CLUSTERS_ON_SEAM: usize = 32;
 
-/// `k_maximum_seam_connected_cluster_references`: 32 in Halo 3 (Ares); ODST
-/// keeps 64 (5-odst §A.5). The larger is used for every game; no kit cluster
-/// comes near either.
+/// `k_maximum_seam_connected_cluster_references`: the MCC tools keep 64 in
+/// every game (Halo 3 Sapien `0x140618670`). A reference is added once,
+/// whether its entry has a partner or not.
 pub const MAXIMUM_SEAM_CONNECTED_CLUSTER_REFERENCES: usize = 64;
 
 /// One BSP's seam data, as the sbsp stores it.
@@ -39,7 +38,7 @@ pub const MAXIMUM_SEAM_CONNECTED_CLUSTER_REFERENCES: usize = 64;
 pub struct SeamBspInput {
     pub bsp: BspIndex,
     /// Per seam slot: the seam's identifier (`seams identifier`) and its
-    /// clusters with their centres (`cluster mapping[]`).
+    /// clusters with their centers (`cluster mapping[]`).
     pub seams: Vec<SeamIdentifierInput>,
     /// Per cluster: the seam slots it lies on (`clusters[].seam indices`).
     pub cluster_seam_indices: Vec<Vec<u8>>,
@@ -198,9 +197,8 @@ impl SeamMap {
                 for m in &mapping.clusters {
                     if m.clusters[above].is_none()
                         && let Some(o) = m.clusters[1 - above]
-                        && out.len() < MAXIMUM_SEAM_CONNECTED_CLUSTER_REFERENCES
                     {
-                        out.push(ClusterReference { bsp: other_bsp, cluster: o });
+                        push_unique(&mut out, ClusterReference { bsp: other_bsp, cluster: o });
                     }
                 }
             }
@@ -261,6 +259,8 @@ impl SeamMap {
     }
 }
 
+/// `structure_seams_connected_cluster_references_add`: a cluster is listed
+/// once, up to [`MAXIMUM_SEAM_CONNECTED_CLUSTER_REFERENCES`].
 fn push_unique(out: &mut Vec<ClusterReference>, r: ClusterReference) {
     if out.len() < MAXIMUM_SEAM_CONNECTED_CLUSTER_REFERENCES && !out.contains(&r) {
         out.push(r);
@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn clusters_pair_by_centre_within_two_tenths_and_the_set_roots_at_the_lowest_bsp() {
+    fn clusters_pair_by_center_within_two_tenths_and_the_set_roots_at_the_lowest_bsp() {
         let a = bsp(0, [1, 2, 3, 4], &[(3, 10.0), (5, 20.0)], 6);
         // Cluster 1 is 0.15 from a's cluster 3; cluster 2 is 0.5 from a's 5.
         let b = bsp(2, [1, 2, 3, 4], &[(1, 10.15), (2, 20.5)], 3);
@@ -302,6 +302,18 @@ mod tests {
         assert_eq!(map.members(r(0, 3)), [r(0, 3), r(2, 1)]);
         assert_eq!(map.root(r(0, 0)), r(0, 0));
         assert!(map.errors.iter().any(|e| e.contains("unmatched cluster 2")));
+    }
+
+    /// A cluster whose entry has no partner sees every partnerless entry of
+    /// the other side, but a cluster behind two such entries (or behind two
+    /// seams) is listed once.
+    #[test]
+    fn a_partnerless_entry_lists_no_cluster_twice() {
+        let a = bsp(0, [1, 2, 3, 4], &[(3, 10.0), (3, 12.0), (5, 20.0)], 6);
+        let b = bsp(1, [1, 2, 3, 4], &[(1, 50.0)], 2);
+        let map = SeamMap::build(&[a, b], None);
+        let r = |bsp, cluster| ClusterReference { bsp, cluster };
+        assert_eq!(map.connected_cluster_references(r(1, 1), false), [r(0, 3), r(0, 5)]);
     }
 
     #[test]

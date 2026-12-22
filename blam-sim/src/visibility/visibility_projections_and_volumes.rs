@@ -1,7 +1,6 @@
 //! The camera's projection, the volumes the portal walk narrows it into, and
 //! sphere tests against them (Ares
-//! `visibility/visibility_projections_and_volumes.cpp`). Owned by package
-//! E-D.
+//! `visibility/visibility_projections_and_volumes.cpp`).
 //!
 //! The projection's basis is the one Ares's `render_visibility_build_projection`
 //! (H3 MCC `0x1806950F0`) builds: x to the camera's right, y up, z backwards,

@@ -9,9 +9,12 @@
 // Ares names the file after its folder (`scenario/scenario.cpp`).
 #[allow(clippy::module_inception)]
 pub mod scenario;
-pub mod scenario_children_halo1;
-pub mod scenario_children_halo4;
+pub mod level_edit;
+pub mod level_media;
+pub mod level_wind;
+pub mod par_map;
 pub mod scenario_constants;
+pub mod scenario_layers;
 pub mod scenario_level_assembly;
 pub mod scenario_level_assembly_odst;
 pub mod scenario_level_assembly_reach;
@@ -20,7 +23,8 @@ pub mod scenario_lightmap_reach;
 pub mod scenario_object_names;
 pub mod scenario_pvs;
 pub mod scenario_pvs_generate;
-pub mod scenario_resources;
+pub mod scenario_rules;
+pub mod scenario_settings;
 pub mod scenario_sky;
 pub mod scenario_zone_sets;
 pub mod scenario_subjects;
@@ -35,9 +39,6 @@ pub mod scenario_structure_objects_halo2;
 pub mod scenario_level_assembly_halo1;
 pub mod scenario_level_assembly_halo4;
 pub mod scenario_lightmap_halo4;
-pub mod wind_definitions;
 pub mod wind_halo2;
-pub mod scenario_edit_sync;
-pub mod scenario_level_digest;
 pub mod scenario_lights;
 pub mod wind_halo4;

@@ -1,9 +1,9 @@
 //! The scenario's subjects: every block an editor shows, selects and draws in
 //! the world (placements, markers, volumes, AI points, probes), one
 //! declarative row per block per game, and a reader that fills the rows from
-//! a loaded scenario. No Ares counterpart: this is the table Sapien's
-//! hierarchy, selection and overlays all walk, kept in one place so nothing
-//! else spells a block name.
+//! a scenario. No Ares counterpart: this is the table Sapien's hierarchy,
+//! selection and overlays all walk, kept in one place so nothing else spells
+//! a block name.
 //!
 //! Every row names its block and fields by their schema names, resolved
 //! through the tag's own layout at read time (and checked against each game's
@@ -11,40 +11,37 @@
 //! tested by its name (`sector`). A path is the tag API's grammar
 //! ([`TagStruct::field_path`]): `/` steps into a struct or block.
 //!
-//! Placement rows use the blocks and palettes `read_placements` uses
-//! (`scenario.rs`, `BlockNames::SCENARIO` / `RESOURCE`); the kit test proves
-//! the merged counts equal `scenario_load`'s per object type and source.
-//!
-//! Merges follow the engine as `scenario_load` does:
-//!
-//! - Halo 4 appends its child scenarios
-//!   ([`crate::scenario::scenario_children_halo4`]). Halo CE's are not merged:
-//!   Sapien's scenario postprocess never merges them
-//!   ([`crate::scenario::scenario_children_halo1`]).
-//! - Halo 2, Halo 3, ODST and Reach take a block from its resource tag when
-//!   that tag loaded, else the inline block
-//!   ([`crate::scenario::scenario_resources`]); per-BSP layers append.
+//! Which tags a row is read from is its [`Category`]'s business
+//! ([`ScenarioLayers::sources`]): the scenario itself, the resource tag that
+//! owns the kind (Halo 2 to Reach, whose own block names are in the row's
+//! [`ResourceBlock`]), that resource's layers per BSP, or a Halo 4 child
+//! scenario. A block that a resource owns is never read from the scenario's
+//! stale copy. Each element keeps the tag it came from and its index there.
 //!
 //! Halo 4's `structure_meta` placements are not read here: they come from
-//! other tags (`structure_meta_merge_halo4`) and `ScenarioModel` holds them.
+//! other tags and [`ScenarioModel`] holds them. Decorator placements have a
+//! row, which names their block and fields, but no elements: a level has
+//! hundreds of thousands, and the decorator bake reads them itself.
 //!
 //! What an editor selects is named here too ([`SubjectRef`]): a placement,
 //! an element of a subject block, or a structure cluster, by where it is
 //! stored, with the remap a block edit applies to it.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use blam_tags::game::GameId;
+use blam_tags::math::matrix_math::{euler_basis, rotation_to_angles};
+use blam_tags::math::real_math::{cross, dot};
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealQuaternion, RealVector3d};
-use blam_tags::{TagBlock, TagFieldData, TagFieldDefinition, TagFieldType, TagFile, TagStruct, TagStructDefinition, clean_field_name};
+use blam_tags::{TagBlock, TagFieldData, TagFieldDefinition, TagFieldType, TagStruct, TagStructDefinition, clean_field_name};
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::objects::object_placement::ObjectType;
-use crate::scenario::scenario::{DecoratorLayer, MergeLog, MergeSource, Placement, PlacementSource, ScenarioError, tag_ref};
-use crate::scenario::scenario_constants::BspIndex;
-use blam_tags::game::GameFamily;
-use crate::scenario::scenario_resources::{RESOURCE_TYPES, load_resources, resource_references};
-use crate::tag_files::BackendTags;
+use crate::scenario::scenario::{Placement, PlacementSource, ScenarioModel};
+use crate::scenario::scenario_constants::{BspIndex, PlacementSlot};
+use crate::scenario::scenario_layers::{BlockNames, Category, LayerKind, OpenLayer, ScenarioLayers, reference};
 
 // ---------------------------------------------------------------------------
 // The table
@@ -53,7 +50,7 @@ use crate::tag_files::BackendTags;
 /// of games whose fields differ); a game has at most one row per id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SubjectBlockId {
-    /// A placed object: the `read_placements` blocks.
+    /// A placed object.
     Object(ObjectType),
     /// Halo 2 to Reach `light volumes` (Halo 3 on: light objects).
     LightVolume,
@@ -101,7 +98,8 @@ pub enum SubjectBlockId {
     Cubemap,
     /// Halo 3 on.
     Airprobe,
-    /// Halo 3 on: `decorators/sets/placements`.
+    /// Halo 3 on: `decorators/sets/placements`. The row has no elements (see
+    /// the module doc).
     DecoratorPlacement,
     /// Halo 3, ODST.
     AcousticSpace,
@@ -167,7 +165,8 @@ pub enum Shape {
     /// A polygon of `point` in each element of the `points` block, extruded
     /// by `height`.
     Polygon { points: &'static str, point: &'static str, height: &'static str },
-    /// A camera point (its field of view is not read).
+    /// A camera point. Halo CE's carries its field of view
+    /// ([`SubjectElement::field_of_view`]).
     Frustum,
     /// Halo CE trigger volumes: the element's unnamed 15-real array.
     Halo1TriggerVolume,
@@ -201,10 +200,63 @@ pub struct ResourceBlock {
     pub palette: Option<&'static str>,
 }
 
+/// How a stored yaw, pitch and roll turn an element. The two rules are both
+/// the games' and agree only while pitch and roll are 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EulerRule {
+    /// Placed objects and lights (H3 G 0x1800A1540) and Halo 2's netgame
+    /// equipment, which its Sapien turns by the function placed objects use
+    /// (0x4765D1 -> 0x58A480).
+    Placement,
+    /// Flags, camera points and the other markers: forward is the yaw, then
+    /// the pitch upwards, and the roll turns left and up about it (M
+    /// 0x1400A8660, whose "up" is this left).
+    Facing,
+}
+
+impl EulerRule {
+    /// Forward, left and up.
+    pub fn axes(self, angles: RealEulerAngles3d) -> [[f32; 3]; 3] {
+        match self {
+            EulerRule::Placement => euler_basis(angles),
+            EulerRule::Facing => {
+                let [forward, left, up] = level_axes(angles);
+                let (s, c) = angles.roll.sin_cos();
+                [forward, std::array::from_fn(|i| left[i] * c + up[i] * s), std::array::from_fn(|i| up[i] * c - left[i] * s)]
+            }
+        }
+    }
+
+    /// The angles whose [`Self::axes`] are `axes` (forward, left, up).
+    pub fn angles(self, axes: [[f32; 3]; 3]) -> RealEulerAngles3d {
+        match self {
+            EulerRule::Placement => rotation_to_angles(axes),
+            EulerRule::Facing => {
+                let [forward, left, _] = axes;
+                let yaw = forward[1].atan2(forward[0]);
+                let pitch = forward[2].atan2(forward[0].hypot(forward[1]));
+                let [_, level_left, level_up] = level_axes(RealEulerAngles3d { yaw, pitch, roll: 0.0 });
+                RealEulerAngles3d { yaw, pitch, roll: dot(left, level_up).atan2(dot(left, level_left)) }
+            }
+        }
+    }
+}
+
+/// [`EulerRule::Facing`]'s forward, left and up before the roll.
+fn level_axes(angles: RealEulerAngles3d) -> [[f32; 3]; 3] {
+    let (sy, cy) = angles.yaw.sin_cos();
+    let (sp, cp) = angles.pitch.sin_cos();
+    let forward = [cp * cy, cp * sy, sp];
+    let left = [-sy, cy, 0.0];
+    [forward, left, cross(forward, left)]
+}
+
 /// One in-scope block of one set of games.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubjectBlock {
     pub id: SubjectBlockId,
+    /// Which tags of the scenario hold the block.
+    pub category: Category,
     pub games: &'static [GameId],
     pub label: &'static str,
     pub kind: SubjectKind,
@@ -226,6 +278,34 @@ pub const MAX_DEPTH: usize = 4;
 impl SubjectBlock {
     pub fn depth(&self) -> usize {
         self.block.len()
+    }
+
+    /// How the row's yaw, pitch and roll are meant. Without meaning for a row
+    /// that stores vectors or a quaternion.
+    pub fn euler_rule(&self) -> EulerRule {
+        match self.kind {
+            SubjectKind::Placement(_) | SubjectKind::LightVolume => EulerRule::Placement,
+            // Three angles in Halo 2, one yaw in Halo CE.
+            SubjectKind::Point if self.id == SubjectBlockId::NetgameEquipment => EulerRule::Placement,
+            SubjectKind::Point
+            | SubjectKind::Decal
+            | SubjectKind::Flag
+            | SubjectKind::Camera
+            | SubjectKind::Volume
+            | SubjectKind::Ai
+            | SubjectKind::Comment
+            | SubjectKind::Probe
+            | SubjectKind::Decorator => EulerRule::Facing,
+        }
+    }
+
+    /// The row's first block hop and its palette block in a tag that is a
+    /// resource or a scenario.
+    pub(super) fn spelled(&self, in_resource: bool) -> (&'static str, Option<&'static str>) {
+        match self.resource {
+            Some(resource) if in_resource => (resource.block, resource.palette),
+            _ => (self.block[0], self.palette.map(|palette| palette.block)),
+        }
     }
 
     /// The element's path in the scenario, one index per hop:
@@ -325,6 +405,7 @@ const ALL: &[GameId] = &[GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::H
 const H2_ON: &[GameId] = &[GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
 const H3_ON: &[GameId] = &[GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
 const H2_H3: &[GameId] = &[GameId::Halo2, GameId::Halo3];
+const H3_OD: &[GameId] = &[GameId::Halo3, GameId::Halo3Odst];
 const H2_TO_OD: &[GameId] = &[GameId::Halo2, GameId::Halo3, GameId::Halo3Odst];
 const H2_TO_R: &[GameId] = &[GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach];
 const CE_TO_R: &[GameId] = &[GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach];
@@ -334,14 +415,25 @@ const R_ON: &[GameId] = &[GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
 /// block here (the definitions test proves each row resolves in both).
 const H4: &[GameId] = &[GameId::Halo4, GameId::Halo2Amp];
 
+/// The group of Halo 2's AI tags (`ai resources`), which are not in its table
+/// of resource types.
+pub(crate) const AI_RESOURCE: &str = "scenario_ai_resource";
+
 const fn resource(group: &'static str, block: &'static str, palette: Option<&'static str>) -> Option<ResourceBlock> {
     Some(ResourceBlock { group, block, palette })
 }
 
+/// Halo 2's AI tag names its blocks as the scenario does.
+const fn ai_resource(block: &'static str) -> Option<ResourceBlock> {
+    resource(AI_RESOURCE, block, None)
+}
+
 /// A placement row: Halo CE keeps position and rotation at the element
 /// root, Halo 2 on under `object data`.
+#[allow(clippy::too_many_arguments)]
 const fn placement(
     kind: ObjectType,
+    category: Category,
     games: &'static [GameId],
     label: &'static str,
     block: &'static [&'static str],
@@ -352,6 +444,7 @@ const fn placement(
     let (position, rotation) = if object_data { ("object data/position", "object data/rotation") } else { ("position", "rotation") };
     SubjectBlock {
         id: SubjectBlockId::Object(kind),
+        category,
         games,
         label,
         kind: SubjectKind::Placement(kind),
@@ -369,6 +462,7 @@ const fn placement(
 #[allow(clippy::too_many_arguments)]
 const fn marker(
     id: SubjectBlockId,
+    category: Category,
     games: &'static [GameId],
     label: &'static str,
     kind: SubjectKind,
@@ -379,9 +473,10 @@ const fn marker(
     name: Option<NameField>,
     resource: Option<ResourceBlock>,
 ) -> SubjectBlock {
-    SubjectBlock { id, games, label, kind, block, position, orientation, shape, name, palette: None, resource }
+    SubjectBlock { id, category, games, label, kind, block, position, orientation, shape, name, palette: None, resource }
 }
 
+use Category as C;
 use ObjectType as T;
 use SubjectBlockId as Id;
 use SubjectKind as K;
@@ -389,16 +484,17 @@ use SubjectKind as K;
 const NAME: Option<NameField> = Some(NameField::Text("name"));
 
 static ROWS: &[SubjectBlock] = &[
-    // --- Placements (the `read_placements` blocks and palettes) ---
-    placement(T::Scenery, CE, "Scenery", &["scenery"], "scenery palette", false, None),
-    placement(T::Scenery, H2_ON, "Scenery", &["scenery"], "scenery palette", true, resource("scenario_scenery_resource", "scenerys", Some("scenery palette"))),
-    placement(T::Biped, CE, "Bipeds", &["bipeds"], "biped palette", false, None),
-    placement(T::Biped, H2_ON, "Bipeds", &["bipeds"], "biped palette", true, resource("scenario_bipeds_resource", "bipeds", Some("biped palette"))),
-    placement(T::Vehicle, CE, "Vehicles", &["vehicles"], "vehicle palette", false, None),
-    placement(T::Vehicle, H2_ON, "Vehicles", &["vehicles"], "vehicle palette", true, resource("scenario_vehicles_resource", "vehicles", Some("vehicle palette"))),
-    placement(T::Equipment, CE, "Equipment", &["equipment"], "equipment palette", false, None),
+    // --- Placements ---
+    placement(T::Scenery, C::Scenery, CE, "Scenery", &["scenery"], "scenery palette", false, None),
+    placement(T::Scenery, C::Scenery, H2_ON, "Scenery", &["scenery"], "scenery palette", true, resource("scenario_scenery_resource", "scenerys", Some("scenery palette"))),
+    placement(T::Biped, C::Bipeds, CE, "Bipeds", &["bipeds"], "biped palette", false, None),
+    placement(T::Biped, C::Bipeds, H2_ON, "Bipeds", &["bipeds"], "biped palette", true, resource("scenario_bipeds_resource", "bipeds", Some("biped palette"))),
+    placement(T::Vehicle, C::Vehicles, CE, "Vehicles", &["vehicles"], "vehicle palette", false, None),
+    placement(T::Vehicle, C::Vehicles, H2_ON, "Vehicles", &["vehicles"], "vehicle palette", true, resource("scenario_vehicles_resource", "vehicles", Some("vehicle palette"))),
+    placement(T::Equipment, C::Equipment, CE, "Equipment", &["equipment"], "equipment palette", false, None),
     placement(
         T::Equipment,
+        C::Equipment,
         H2_ON,
         "Equipment",
         &["equipment"],
@@ -406,17 +502,18 @@ static ROWS: &[SubjectBlock] = &[
         true,
         resource("scenario_equipment_resource", "equipments", Some("equipment palette")),
     ),
-    placement(T::Weapon, CE, "Weapons", &["weapons"], "weapon palette", false, None),
-    placement(T::Weapon, H2_ON, "Weapons", &["weapons"], "weapon palette", true, resource("scenario_weapons_resource", "weapons", Some("weapon palette"))),
-    placement(T::Machine, CE, "Machines", &["machines"], "machine palette", false, None),
-    placement(T::Machine, H2_ON, "Machines", &["machines"], "machine palette", true, resource("scenario_devices_resource", "machines", Some("machine palette"))),
-    placement(T::Control, CE, "Controls", &["controls"], "control palette", false, None),
-    placement(T::Control, H2_ON, "Controls", &["controls"], "control palette", true, resource("scenario_devices_resource", "controls", Some("control palette"))),
-    placement(T::Terminal, H3_ON, "Terminals", &["terminals"], "terminal palette", true, resource("scenario_devices_resource", "terminals", Some("terminal palette"))),
-    placement(T::ArgDevice, OD, "Arg devices", &["arg devices"], "arg device palette", true, resource("scenario_devices_resource", "arg devices", Some("arg device palette"))),
-    placement(T::SoundScenery, CE, "Sound scenery", &["sound scenery"], "sound scenery palette", false, None),
+    placement(T::Weapon, C::Weapons, CE, "Weapons", &["weapons"], "weapon palette", false, None),
+    placement(T::Weapon, C::Weapons, H2_ON, "Weapons", &["weapons"], "weapon palette", true, resource("scenario_weapons_resource", "weapons", Some("weapon palette"))),
+    placement(T::Machine, C::Devices, CE, "Machines", &["machines"], "machine palette", false, None),
+    placement(T::Machine, C::Devices, H2_ON, "Machines", &["machines"], "machine palette", true, resource("scenario_devices_resource", "machines", Some("machine palette"))),
+    placement(T::Control, C::Devices, CE, "Controls", &["controls"], "control palette", false, None),
+    placement(T::Control, C::Devices, H2_ON, "Controls", &["controls"], "control palette", true, resource("scenario_devices_resource", "controls", Some("control palette"))),
+    placement(T::Terminal, C::Devices, H3_ON, "Terminals", &["terminals"], "terminal palette", true, resource("scenario_devices_resource", "terminals", Some("terminal palette"))),
+    placement(T::ArgDevice, C::Devices, OD, "Arg devices", &["arg devices"], "arg device palette", true, resource("scenario_devices_resource", "arg devices", Some("arg device palette"))),
+    placement(T::SoundScenery, C::SoundScenery, CE, "Sound scenery", &["sound scenery"], "sound scenery palette", false, None),
     placement(
         T::SoundScenery,
+        C::SoundScenery,
         H2_ON,
         "Sound scenery",
         &["sound scenery"],
@@ -424,11 +521,12 @@ static ROWS: &[SubjectBlock] = &[
         true,
         resource("scenario_sound_scenery_resource", "sound_scenerys", Some("sound_scenery palette")),
     ),
-    placement(T::Crate, H2_ON, "Crates", &["crates"], "crate palette", true, resource("scenario_scenery_resource", "crates", Some("crate palette"))),
-    placement(T::Creature, H2_ON, "Creatures", &["creatures"], "creature palette", true, resource("scenario_creature_resource", "creatures", Some("creature palette"))),
-    placement(T::Giant, H3_ON, "Giants", &["giants"], "giant palette", true, None),
+    placement(T::Crate, C::Crates, H2_ON, "Crates", &["crates"], "crate palette", true, resource("scenario_scenery_resource", "crates", Some("crate palette"))),
+    placement(T::Creature, C::Creatures, H2_ON, "Creatures", &["creatures"], "creature palette", true, resource("scenario_creature_resource", "creatures", Some("creature palette"))),
+    placement(T::Giant, C::Scenario, H3_ON, "Giants", &["giants"], "giant palette", true, None),
     placement(
         T::EffectScenery,
+        C::EffectScenery,
         H3_ON,
         "Effect scenery",
         &["effect scenery"],
@@ -436,9 +534,10 @@ static ROWS: &[SubjectBlock] = &[
         true,
         resource("scenario_effect_scenery_resource", "effect_scenerys", Some("effect_scenery palette")),
     ),
-    placement(T::LightFixture, CE, "Light fixtures", &["light fixtures"], "light fixtures palette", false, None),
+    placement(T::LightFixture, C::Devices, CE, "Light fixtures", &["light fixtures"], "light fixtures palette", false, None),
     placement(
         T::LightFixture,
+        C::Devices,
         H2,
         "Light fixtures",
         &["light fixtures"],
@@ -446,15 +545,17 @@ static ROWS: &[SubjectBlock] = &[
         true,
         resource("scenario_devices_resource", "light fixtures", Some("light fixture palette")),
     ),
-    placement(T::Dispenser, H4, "Dispensers", &["dispensers"], "dispenser palette", true, None),
-    placement(T::Spawner, H4, "Spawners", &["spawners"], "spawner palette", true, None),
+    placement(T::Dispenser, C::Scenario, H4, "Dispensers", &["dispensers"], "dispenser palette", true, None),
+    placement(T::Spawner, C::Scenario, H4, "Spawners", &["spawners"], "spawner palette", true, None),
     SubjectBlock {
         id: Id::LightVolume,
+        category: C::LightVolumes,
         kind: K::LightVolume,
-        ..placement(T::Scenery, H2_TO_R, "Light volumes", &["light volumes"], "light volumes palette", true, resource("scenario_lights_resource", "lights", Some("light palette")))
+        ..placement(T::Scenery, C::Scenery, H2_TO_R, "Light volumes", &["light volumes"], "light volumes palette", true, resource("scenario_lights_resource", "lights", Some("light palette")))
     },
     SubjectBlock {
         id: Id::Decal,
+        category: C::Decals,
         games: CE_H2,
         label: "Decals",
         kind: K::Decal,
@@ -468,6 +569,7 @@ static ROWS: &[SubjectBlock] = &[
     },
     SubjectBlock {
         id: Id::Decal,
+        category: C::Decals,
         games: H3_ON,
         label: "Decals",
         kind: K::Decal,
@@ -480,9 +582,10 @@ static ROWS: &[SubjectBlock] = &[
         resource: resource("scenario_decals_resource", "decals", Some("palette")),
     },
     // --- Game data markers ---
-    marker(Id::PlayerStartingLocation, CE_H2, "Player starting locations", K::Point, &["player starting locations"], Some("position"), Orientation::Yaw("facing"), Shape::Point, None, None),
+    marker(Id::PlayerStartingLocation, C::Scenario, CE_H2, "Player starting locations", K::Point, &["player starting locations"], Some("position"), Orientation::Yaw("facing"), Shape::Point, None, None),
     marker(
         Id::PlayerStartingLocation,
+        C::Scenario,
         H3_ON,
         "Player starting locations",
         K::Point,
@@ -493,10 +596,11 @@ static ROWS: &[SubjectBlock] = &[
         None,
         None,
     ),
-    marker(Id::NetgameFlag, CE_H2, "Netgame flags", K::Flag, &["netgame flags"], Some("position"), Orientation::Yaw("facing"), Shape::Point, None, None),
-    marker(Id::NetgameEquipment, CE, "Netgame equipment", K::Point, &["netgame equipment"], Some("position"), Orientation::Yaw("facing"), Shape::Point, None, None),
+    marker(Id::NetgameFlag, C::Scenario, CE_H2, "Netgame flags", K::Flag, &["netgame flags"], Some("position"), Orientation::Yaw("facing"), Shape::Point, None, None),
+    marker(Id::NetgameEquipment, C::Scenario, CE, "Netgame equipment", K::Point, &["netgame equipment"], Some("position"), Orientation::Yaw("facing"), Shape::Point, None, None),
     marker(
         Id::NetgameEquipment,
+        C::Scenario,
         H2,
         "Netgame equipment",
         K::Point,
@@ -508,9 +612,10 @@ static ROWS: &[SubjectBlock] = &[
         None,
     ),
     // --- Volumes ---
-    marker(Id::TriggerVolume, CE, "Trigger volumes", K::Volume, &["trigger volumes"], None, Orientation::Halo1TriggerVolume, Shape::Halo1TriggerVolume, NAME, None),
+    marker(Id::TriggerVolume, C::TriggerVolumes, CE, "Trigger volumes", K::Volume, &["trigger volumes"], None, Orientation::Halo1TriggerVolume, Shape::Halo1TriggerVolume, NAME, None),
     marker(
         Id::TriggerVolume,
+        C::TriggerVolumes,
         H2_H3,
         "Trigger volumes",
         K::Volume,
@@ -523,6 +628,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::TriggerVolume,
+        C::TriggerVolumes,
         OD_ON,
         "Trigger volumes",
         K::Volume,
@@ -535,6 +641,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::NamedLocationVolume,
+        C::TriggerVolumes,
         R_ON,
         "Named location volumes",
         K::Volume,
@@ -548,6 +655,7 @@ static ROWS: &[SubjectBlock] = &[
     // --- Cinematics and comments ---
     marker(
         Id::CutsceneFlag,
+        C::CutsceneFlags,
         CE_TO_R,
         "Cutscene flags",
         K::Flag,
@@ -558,9 +666,10 @@ static ROWS: &[SubjectBlock] = &[
         NAME,
         resource("scenario_cinematics_resource", "flags", None),
     ),
-    marker(Id::CutsceneFlag, H4, "Cutscene flags", K::Flag, &["cutscene flags"], Some("position"), Orientation::Euler3d("facing"), Shape::Point, NAME, None),
+    marker(Id::CutsceneFlag, C::CutsceneFlags, H4, "Cutscene flags", K::Flag, &["cutscene flags"], Some("position"), Orientation::Euler3d("facing"), Shape::Point, NAME, None),
     marker(
         Id::CutsceneCameraPoint,
+        C::Cinematics,
         ALL,
         "Cutscene camera points",
         K::Camera,
@@ -571,9 +680,10 @@ static ROWS: &[SubjectBlock] = &[
         NAME,
         resource("scenario_cinematics_resource", "camera points", None),
     ),
-    marker(Id::Comment, CE, "Comments", K::Comment, &["comments"], Some("position"), Orientation::None, Shape::Point, None, None),
+    marker(Id::Comment, C::Comments, CE, "Comments", K::Comment, &["comments"], Some("position"), Orientation::None, Shape::Point, None, None),
     marker(
         Id::Comment,
+        C::Comments,
         H2_ON,
         "Comments",
         K::Comment,
@@ -587,6 +697,7 @@ static ROWS: &[SubjectBlock] = &[
     // --- Halo CE AI ---
     marker(
         Id::EncounterSquadStartingLocation,
+        C::Ai,
         CE,
         "Squad starting locations",
         K::Ai,
@@ -599,6 +710,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::EncounterSquadMovePosition,
+        C::Ai,
         CE,
         "Squad move positions",
         K::Ai,
@@ -609,9 +721,10 @@ static ROWS: &[SubjectBlock] = &[
         None,
         None,
     ),
-    marker(Id::EncounterFiringPosition, CE, "Firing positions", K::Ai, &["encounters", "firing positions"], Some("position"), Orientation::None, Shape::Point, None, None),
+    marker(Id::EncounterFiringPosition, C::Ai, CE, "Firing positions", K::Ai, &["encounters", "firing positions"], Some("position"), Orientation::None, Shape::Point, None, None),
     marker(
         Id::EncounterPlayerStartingLocation,
+        C::Ai,
         CE,
         "Encounter player starting locations",
         K::Ai,
@@ -622,10 +735,11 @@ static ROWS: &[SubjectBlock] = &[
         None,
         None,
     ),
-    marker(Id::CommandListPoint, CE, "Command list points", K::Ai, &["command lists", "points"], Some("position"), Orientation::None, Shape::Point, None, None),
+    marker(Id::CommandListPoint, C::Ai, CE, "Command list points", K::Ai, &["command lists", "points"], Some("position"), Orientation::None, Shape::Point, None, None),
     // --- Halo 2 on AI ---
     marker(
         Id::SquadStartingLocation,
+        C::Ai,
         H2,
         "Squad starting locations",
         K::Ai,
@@ -634,10 +748,11 @@ static ROWS: &[SubjectBlock] = &[
         Orientation::Euler2d("facing (yaw, pitch)"),
         Shape::Point,
         NAME,
-        None,
+        ai_resource("squads"),
     ),
     marker(
         Id::SquadStartingLocation,
+        C::Ai,
         H3,
         "Squad starting locations",
         K::Ai,
@@ -650,6 +765,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::SquadSpawnPoint,
+        C::Ai,
         OD_ON,
         "Squad spawn points",
         K::Ai,
@@ -662,6 +778,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::SquadSpawnFormation,
+        C::Ai,
         OD_ON,
         "Squad spawn formations",
         K::Ai,
@@ -672,11 +789,37 @@ static ROWS: &[SubjectBlock] = &[
         NAME,
         None,
     ),
-    marker(Id::FiringPosition, H2, "Firing positions", K::Ai, &["zones", "firing positions"], Some("position (local)"), Orientation::Euler2d("normal"), Shape::Point, None, None),
-    marker(Id::FiringPosition, H3_ON, "Firing positions", K::Ai, &["zones", "firing positions"], Some("position (local)"), Orientation::Yaw("facing"), Shape::Point, None, None),
+    marker(
+        Id::FiringPosition,
+        C::Ai,
+        H2,
+        "Firing positions",
+        K::Ai,
+        &["zones", "firing positions"],
+        Some("position (local)"),
+        Orientation::Euler2d("normal"),
+        Shape::Point,
+        None,
+        ai_resource("zones"),
+    ),
+    marker(Id::FiringPosition, C::Ai, H3_ON, "Firing positions", K::Ai, &["zones", "firing positions"], Some("position (local)"), Orientation::Yaw("facing"), Shape::Point, None, None),
     marker(
         Id::ScriptPoint,
-        H2_ON,
+        C::Ai,
+        H2,
+        "Script points",
+        K::Point,
+        &["scripting data", "point sets", "points"],
+        Some("position"),
+        Orientation::Euler2d("facing direction"),
+        Shape::Point,
+        NAME,
+        ai_resource("scripting data"),
+    ),
+    marker(
+        Id::ScriptPoint,
+        C::Ai,
+        H3_ON,
         "Script points",
         K::Point,
         &["scripting data", "point sets", "points"],
@@ -688,7 +831,21 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::FlockSource,
-        H2_TO_OD,
+        C::Ai,
+        H2,
+        "Flock sources",
+        K::Ai,
+        &["flocks", "sources"],
+        Some("position"),
+        Orientation::Euler2d("starting yaw, pitch"),
+        Shape::Sphere { radius: "radius" },
+        None,
+        ai_resource("flocks"),
+    ),
+    marker(
+        Id::FlockSource,
+        C::Ai,
+        H3_OD,
         "Flock sources",
         K::Ai,
         &["flocks", "sources"],
@@ -700,6 +857,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::FlockSource,
+        C::Ai,
         R_ON,
         "Flock sources",
         K::Ai,
@@ -710,9 +868,11 @@ static ROWS: &[SubjectBlock] = &[
         NAME,
         None,
     ),
-    marker(Id::FlockSink, H2_TO_OD, "Flock sinks", K::Ai, &["flocks", "sinks"], Some("position"), Orientation::None, Shape::Sphere { radius: "radius" }, None, None),
+    marker(Id::FlockSink, C::Ai, H2, "Flock sinks", K::Ai, &["flocks", "sinks"], Some("position"), Orientation::None, Shape::Sphere { radius: "radius" }, None, ai_resource("flocks")),
+    marker(Id::FlockSink, C::Ai, H3_OD, "Flock sinks", K::Ai, &["flocks", "sinks"], Some("position"), Orientation::None, Shape::Sphere { radius: "radius" }, None, None),
     marker(
         Id::FlockDestination,
+        C::Ai,
         R_ON,
         "Flock destinations",
         K::Ai,
@@ -726,6 +886,7 @@ static ROWS: &[SubjectBlock] = &[
     // --- Multiplayer spawn zones (Halo 2 to ODST) ---
     marker(
         Id::StaticRespawnZone,
+        C::Scenario,
         H2_TO_OD,
         "Respawn zones",
         K::Volume,
@@ -738,6 +899,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::StaticInitialSpawnZone,
+        C::Scenario,
         H2_TO_OD,
         "Initial spawn zones",
         K::Volume,
@@ -751,6 +913,7 @@ static ROWS: &[SubjectBlock] = &[
     // --- Lighting and decorators (Halo 3 on) ---
     marker(
         Id::Cubemap,
+        C::Cubemaps,
         H3_ON,
         "Cubemaps",
         K::Probe,
@@ -761,9 +924,10 @@ static ROWS: &[SubjectBlock] = &[
         None,
         resource("scenario_cubemap_resource", "cubemaps", None),
     ),
-    marker(Id::Airprobe, H3_ON, "Airprobes", K::Probe, &["airprobes"], Some("airprobe position"), Orientation::None, Shape::Point, None, None),
+    marker(Id::Airprobe, C::Scenario, H3_ON, "Airprobes", K::Probe, &["airprobes"], Some("airprobe position"), Orientation::None, Shape::Point, None, None),
     marker(
         Id::DecoratorPlacement,
+        C::Decorators,
         H3_ON,
         "Decorators",
         K::Decorator,
@@ -777,6 +941,7 @@ static ROWS: &[SubjectBlock] = &[
     // --- Sound ---
     marker(
         Id::AcousticSpace,
+        C::Scenario,
         H3,
         "Acoustic spaces",
         K::Volume,
@@ -789,6 +954,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::AcousticSpace,
+        C::Scenario,
         OD,
         "Acoustic spaces",
         K::Volume,
@@ -801,6 +967,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::AcousticSector,
+        C::SoundScenery,
         R_ON,
         "Acoustic sectors",
         K::Volume,
@@ -813,6 +980,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::AtmosphereDumpling,
+        C::Dumplings,
         R_ON,
         "Atmosphere dumplings",
         K::Volume,
@@ -825,6 +993,7 @@ static ROWS: &[SubjectBlock] = &[
     ),
     marker(
         Id::WeatherDumpling,
+        C::Dumplings,
         R_ON,
         "Weather dumplings",
         K::Volume,
@@ -934,6 +1103,10 @@ pub struct SubjectElement {
     pub position: RealPoint3d,
     pub orientation: SubjectOrientation,
     pub shape: SubjectShape,
+    /// Halo CE's camera points, in radians as the game's camera takes it: a
+    /// stored 0 is its default of 70 degrees (Sapien 0x4D2330). `None` for
+    /// everything else, camera points of later games included.
+    pub field_of_view: Option<f32>,
     /// The element's text name, or the object name its index names (in its
     /// own tag's object names).
     pub name: Option<String>,
@@ -987,10 +1160,7 @@ pub struct SubjectTable {
     pub game: GameId,
     /// One per row of the game, in table order (rows with no elements
     /// included).
-    pub blocks: Vec<SubjectBlockRead>,
-    /// The merged tags, indexed by [`PlacementSource::Merged`]; empty for
-    /// [`read_subjects`].
-    pub merges: MergeLog,
+    pub blocks: Vec<Arc<SubjectBlockRead>>,
     /// Genuine misses: see [`Unresolved`].
     pub unresolved: Vec<Unresolved>,
     /// Blocks and optional fields an older layout lacks: see
@@ -999,8 +1169,31 @@ pub struct SubjectTable {
 }
 
 impl SubjectTable {
+    /// Every row over the tags of the scenario, in merge order. With
+    /// `before`, the table of the same scenario before an edit, a row that
+    /// did not change is taken over without reading. A row has changed when
+    /// its block did, and also when its tags' palettes or object names did:
+    /// its elements hold what those say.
+    pub(crate) fn read(layers: &ScenarioLayers, before: Option<(&SubjectTable, &dyn Fn(SubjectBlockId) -> bool)>) -> Self {
+        let mut table = SubjectTable::empty(layers.game());
+        let mut names: BTreeMap<PlacementSource, Vec<String>> = BTreeMap::new();
+        for row in rows_for(table.game) {
+            if let Some((old, changed)) = before
+                && !changed(row.id)
+                && let Some(kept) = old.blocks.iter().find(|block| std::ptr::eq(block.row, row))
+            {
+                table.blocks.push(Arc::clone(kept));
+                table.unresolved.extend(old.unresolved.iter().filter(|miss| miss.id == row.id).cloned());
+                table.absent_in_layout.extend(old.absent_in_layout.iter().filter(|absent| absent.id == row.id).cloned());
+                continue;
+            }
+            table.read_block(row, layers.sources(row.category).map(View::of), &mut names);
+        }
+        table
+    }
+
     pub fn block(&self, id: SubjectBlockId) -> Option<&SubjectBlockRead> {
-        self.blocks.iter().find(|b| b.row.id == id)
+        self.blocks.iter().find(|b| b.row.id == id).map(Arc::as_ref)
     }
 
     pub fn count(&self, id: SubjectBlockId) -> usize {
@@ -1010,194 +1203,105 @@ impl SubjectTable {
     pub fn element(&self, id: SubjectBlockId, source: PlacementSource, index: &ElementIndex) -> Option<&SubjectElement> {
         self.block(id)?.elements.iter().find(|e| e.source == source && e.index == *index)
     }
+
+    fn empty(game: GameId) -> Self {
+        SubjectTable { game, blocks: Vec::new(), unresolved: Vec::new(), absent_in_layout: Vec::new() }
+    }
+
+    /// One row from the tags that hold its block. `names`: the object names
+    /// of the tags read so far.
+    fn read_block<'a>(&mut self, row: &'static SubjectBlock, views: impl Iterator<Item = View<'a>>, names: &mut BTreeMap<PlacementSource, Vec<String>>) {
+        let mut elements = Vec::new();
+        // A level has hundreds of thousands of decorators and nothing selects
+        // one: their row stays empty.
+        if row.kind != SubjectKind::Decorator {
+            let mut top_rows = 0;
+            for view in views {
+                let names: &[String] = match row.name {
+                    Some(NameField::ObjectName(_)) => names.entry(view.source).or_insert_with(|| view.object_names()),
+                    Some(NameField::Text(_)) | None => &[],
+                };
+                read_row(row, &view, names, &mut top_rows, &mut elements, &mut self.unresolved, &mut self.absent_in_layout);
+            }
+        }
+        self.blocks.push(Arc::new(SubjectBlockRead { row, elements }));
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Reading
 
-/// The scenario tag's own blocks as stored: what the document holds, unsaved
-/// edits included. Every element is [`PlacementSource::Scenario`]; inline
-/// blocks a resource tag owns are read as they are (stale copies the merge
-/// would replace).
+/// The scenario tag's own blocks as stored, for a document that has no level
+/// open (a new tag, an extraction): unsaved edits included, and also the
+/// stale copies of blocks a resource owns. Every element is
+/// [`PlacementSource::Scenario`].
 pub fn read_subjects(root: TagStruct<'_>, game: GameId) -> SubjectTable {
-    read_layers(game, rows_for(game), &[Layer { root, source: PlacementSource::Scenario, kind: LayerKind::Root }], &[], &[])
-}
-
-/// The scenario at `path` merged as Sapien merges it: child scenarios
-/// appended (Halo 4; Halo CE's are not merged), resource tags winning over the inline blocks
-/// they own (Halo 2, Halo 3, ODST, Reach). [`PlacementSource::Merged`]
-/// indexes [`SubjectTable::merges`] in the order `scenario_load` gives its
-/// own merge log; the resource tags only this table reads (trigger volumes,
-/// comments, dumplings) come after those.
-pub fn read_subjects_merged(p: &BackendTags, path: &str) -> Result<SubjectTable, ScenarioError> {
-    let game = p.game();
-    let family = game.family().ok_or(ScenarioError::UnsupportedGame(game))?;
-    let root_tag = p.read_tag_shared("scenario", path)?;
-    let root = root_tag.root();
-    let root_layer = Layer { root, source: PlacementSource::Scenario, kind: LayerKind::Root };
-    let mut merges = MergeLog::default();
-    let mut table = match family {
-        GameFamily::Halo1 | GameFamily::Halo4 => {
-            // Halo CE's children stay out, as in `scenario_load` (Sapien's
-            // scenario postprocess never merges them).
-            let children = if family == GameFamily::Halo1 {
-                Vec::new()
-            } else {
-                crate::scenario::scenario_children_halo4::load_children(p, root, &mut merges)
-            };
-            let mut layers = vec![root_layer];
-            layers.extend(children.iter().map(|(tag, source)| Layer { root: tag.root(), source: *source, kind: LayerKind::Child }));
-            read_layers(game, rows_for(game), &layers, &[], &[])
-        }
-        GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach => {
-            let resources = load_resources(p, root, &mut merges);
-            let extras = load_extra_resources(p, root, game, &mut merges);
-            // A primary resource that loaded owns its blocks; the root's
-            // copies are dropped (per-BSP layers append to whichever won).
-            let owned: Vec<&str> =
-                resources.iter().filter(|r| !r.per_bsp).map(|r| r.kind.group).chain(extras.iter().filter(|x| !x.per_bsp).map(|x| x.group)).collect();
-            let mut layers = vec![root_layer];
-            layers.extend(resources.iter().map(|r| Layer { root: r.tag.root(), source: r.source, kind: LayerKind::Resource(r.kind.group) }));
-            layers.extend(extras.iter().map(|x| Layer { root: x.tag.root(), source: x.source, kind: LayerKind::Resource(x.group) }));
-            read_layers(game, rows_for(game), &layers, &owned, &merges.decorator_layers)
-        }
-    };
-    table.merges = merges;
-    Ok(table)
-}
-
-/// A resource tag `load_resources` does not read (its group owns no block
-/// `ScenarioModel` keeps) that a row of this game reads.
-struct ExtraResource {
-    group: &'static str,
-    per_bsp: bool,
-    tag: TagFile,
-    source: PlacementSource,
-}
-
-fn load_extra_resources(p: &BackendTags, root: TagStruct<'_>, game: GameId, merges: &mut MergeLog) -> Vec<ExtraResource> {
-    let mut out = Vec::new();
-    for (r, per_bsp) in resource_references(root, game) {
-        let Some(kind) = RESOURCE_TYPES.iter().find(|k| k.group == crate::tag_files::reference_group_name(&r)) else { continue };
-        if !kind.categories.is_empty() || !rows_for(game).any(|row| row.resource.is_some_and(|x| x.group == kind.group)) {
-            continue;
-        }
-        match p.read_tag(kind.group, &r.path) {
-            Ok(tag) => {
-                let source = PlacementSource::Merged(merges.sources.len() as u16);
-                merges.sources.push(MergeSource { group: kind.group.to_owned(), path: r.path, blocks: Vec::new() });
-                out.push(ExtraResource { group: kind.group, per_bsp, tag, source });
-            }
-            Err(e) => {
-                merges.missing.push((kind.group.to_owned(), r.path.clone(), e.to_string()));
-                merges.unmerged_resources.push(r);
-            }
-        }
-    }
-    out
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LayerKind {
-    Root,
-    Child,
-    /// A resource tag of this group.
-    Resource(&'static str),
-}
-
-/// One tag whose blocks are read.
-struct Layer<'a> {
-    root: TagStruct<'a>,
-    source: PlacementSource,
-    kind: LayerKind,
-}
-
-impl Layer<'_> {
-    /// The row's first hop and palette block in this tag, or `None` when the
-    /// row is not read from it.
-    fn view(&self, row: &SubjectBlock, owned: &[&str], family: Option<GameFamily>) -> Option<(&'static str, Option<&'static str>)> {
-        let own = (row.block[0], row.palette.map(|p| p.block));
-        match self.kind {
-            LayerKind::Root => match row.resource {
-                Some(r) if owned.contains(&r.group) => None,
-                _ => Some(own),
-            },
-            // Halo CE's merge skips the children's player starting locations.
-            LayerKind::Child if family == Some(GameFamily::Halo1) && row.id == SubjectBlockId::PlayerStartingLocation => None,
-            LayerKind::Child => Some(own),
-            LayerKind::Resource(group) => match row.resource {
-                Some(r) if r.group == group => Some((r.block, r.palette)),
-                _ => None,
-            },
-        }
-    }
-
-    /// The tag's object names, in order (a resource names its block `names`).
-    fn object_names(&self) -> Vec<String> {
-        let block = if matches!(self.kind, LayerKind::Resource(_)) { "names" } else { "object names" };
-        let Some(names) = self.root.field_path(block).and_then(|f| f.as_block()) else { return Vec::new() };
-        names.iter().map(|e| e.field("name").and_then(|f| f.value()).and_then(text).unwrap_or_default()).collect()
-    }
-}
-
-fn read_layers(
-    game: GameId,
-    rows: impl Iterator<Item = &'static SubjectBlock>,
-    layers: &[Layer<'_>],
-    owned: &[&str],
-    decorators: &[DecoratorLayer],
-) -> SubjectTable {
-    let family = game.family();
-    let mut table = SubjectTable {
-        game,
-        blocks: rows.map(|row| SubjectBlockRead { row, elements: Vec::new() }).collect(),
-        merges: MergeLog::default(),
-        unresolved: Vec::new(),
-        absent_in_layout: Vec::new(),
-    };
-    let needs_names = table.blocks.iter().any(|b| matches!(b.row.name, Some(NameField::ObjectName(_))));
-    let mut by_set = Vec::new();
-    for layer in layers {
-        let names = if needs_names { layer.object_names() } else { Vec::new() };
-        let mapping = decorators.iter().find(|d| d.source == layer.source);
-        for read in &mut table.blocks {
-            let row = read.row;
-            if let Some((first, palette)) = layer.view(row, owned, family) {
-                let sets = mapping.filter(|_| row.id == SubjectBlockId::DecoratorPlacement).map(|m| (m, &mut by_set));
-                read_row(row, layer, first, palette, sets, &names, &mut read.elements, &mut table.unresolved, &mut table.absent_in_layout);
-            }
-        }
-    }
-    if !by_set.is_empty()
-        && let Some(read) = table.blocks.iter_mut().find(|b| b.row.id == SubjectBlockId::DecoratorPlacement)
-    {
-        read.elements = by_set.into_iter().flatten().collect();
+    let mut table = SubjectTable::empty(game);
+    let mut names = BTreeMap::new();
+    for row in rows_for(game) {
+        table.read_block(row, std::iter::once(View::scenario(root)), &mut names);
     }
     table
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One tag whose blocks are read.
+struct View<'a> {
+    root: TagStruct<'a>,
+    source: PlacementSource,
+    /// A resource tag, which spells some blocks its own way.
+    in_resource: bool,
+    child: bool,
+}
+
+impl<'a> View<'a> {
+    fn scenario(root: TagStruct<'a>) -> Self {
+        View { root, source: PlacementSource::Scenario, in_resource: false, child: false }
+    }
+
+    fn of(layer: &'a OpenLayer) -> Self {
+        let in_resource = match layer.kind {
+            LayerKind::Scenario | LayerKind::Child => false,
+            LayerKind::Resource | LayerKind::BspLayer(_) => true,
+        };
+        View { root: layer.tag.root(), source: layer.source, in_resource, child: layer.kind == LayerKind::Child }
+    }
+
+    /// The tag's object names, in order.
+    fn object_names(&self) -> Vec<String> {
+        let block = if self.in_resource { BlockNames::RESOURCE.object_names } else { BlockNames::SCENARIO.object_names };
+        let read = |name| self.root.field(name).and_then(|field| field.as_block());
+        // Skies and trigger volume resources keep the scenario spelling.
+        let Some(names) = read(block).or_else(|| read(BlockNames::SCENARIO.object_names)) else { return Vec::new() };
+        names.iter().map(|e| e.field("name").and_then(|f| f.value()).and_then(text).unwrap_or_default()).collect()
+    }
+}
+
 fn read_row(
     row: &'static SubjectBlock,
-    layer: &Layer<'_>,
-    first: &'static str,
-    palette_block: Option<&'static str>,
-    mut sets: Option<(&DecoratorLayer, &mut Vec<Vec<SubjectElement>>)>,
+    view: &View<'_>,
     names: &[String],
+    top_rows: &mut usize,
     out: &mut Vec<SubjectElement>,
     unresolved: &mut Vec<Unresolved>,
     absent_in_layout: &mut Vec<AbsentInLayout>,
 ) {
     let mut misses: Vec<String> = Vec::new();
+    let (first, palette_block) = row.spelled(view.in_resource);
+    let source = view.source;
     // A block the tag's own layout does not have: an older layout, no
     // elements (the tests prove the path is in the current definitions).
-    let Some(block) = layer.root.field_path(first).and_then(|f| f.as_block()) else {
-        absent_in_layout.push(AbsentInLayout { id: row.id, source: layer.source, path: first.to_owned() });
+    let Some(block) = view.root.field_path(first).and_then(|f| f.as_block()) else {
+        absent_in_layout.push(AbsentInLayout { id: row.id, source, path: first.to_owned() });
         return;
     };
+    // The child merge caps the outer block; nested row indices still belong
+    // to the source document (Halo 4 0x1408E2740).
+    let maximum = block.definition().max_count() as usize;
+    let count = if view.child && maximum > 1 { block.len().min(maximum.saturating_sub(*top_rows)) } else { block.len() };
+    *top_rows += count;
     let palette: Vec<Option<TagReference>> = match (row.palette, palette_block) {
-        (Some(p), Some(at)) if !block.is_empty() => match layer.root.field_path(at).and_then(|f| f.as_block()) {
-            Some(entries) => entries.iter().map(|e| e.field_path(p.reference).and_then(|f| f.value()).and_then(tag_ref_of)).collect(),
+        (Some(p), Some(at)) if !block.is_empty() => match view.root.field_path(at).and_then(|f| f.as_block()) {
+            Some(entries) => entries.iter().map(|e| reference(e, p.reference)).collect(),
             None => {
                 note(&mut misses, at);
                 Vec::new()
@@ -1205,28 +1309,16 @@ fn read_row(
         },
         _ => Vec::new(),
     };
-    let source = layer.source;
     let element_path = std::iter::once(first).chain(row.block[1..].iter().copied()).collect::<Vec<_>>().join("/");
     let mut absent: Vec<String> = Vec::new();
     let mut defaulted: Vec<String> = Vec::new();
     let mut index = ElementIndex::default();
-    walk(block, first, &row.block[1..], 0, &mut index, &mut absent, &mut |e, index| {
-        // Traverse by merged set, retaining the source-local address for edits.
-        let target = if let Some((mapping, by_set)) = &mut sets {
-            let [0, set] = index.parents() else { return };
-            let Some(&Some(slot)) = mapping.set_indices.get(*set as usize) else { return };
-            if by_set.len() <= slot {
-                by_set.resize_with(slot + 1, Vec::new);
-            }
-            &mut by_set[slot]
-        } else {
-            &mut *out
-        };
+    walk(block, count, first, &row.block[1..], 0, &mut index, &mut absent, &mut |e, index| {
         let element = read_element(row, e, *index, source, names, &palette, &mut misses);
         for field in &element.defaulted {
             note(&mut defaulted, &format!("{element_path}/{field}"));
         }
-        target.push(element);
+        out.push(element);
     });
     for path in defaulted {
         note(&mut absent, &path);
@@ -1242,6 +1334,7 @@ type Visit<'v, 'a> = dyn FnMut(TagStruct<'a>, &ElementIndex) + 'v;
 /// absence, noted in `absent` by its full path.
 fn walk<'a>(
     block: TagBlock<'a>,
+    count: usize,
     path: &str,
     rest: &[&'static str],
     depth: usize,
@@ -1250,17 +1343,17 @@ fn walk<'a>(
     visit: &mut Visit<'_, 'a>,
 ) {
     let Some((hop, deeper)) = rest.split_first() else {
-        for (i, e) in block.iter().enumerate() {
+        for (i, e) in block.iter().take(count).enumerate() {
             index.set(depth, i as u32);
             visit(e, &*index);
         }
         return;
     };
     let inner_path = format!("{path}/{hop}");
-    for (i, e) in block.iter().enumerate() {
+    for (i, e) in block.iter().take(count).enumerate() {
         index.set(depth, i as u32);
         match e.field_path(hop).and_then(|f| f.as_block()) {
-            Some(inner) => walk(inner, &inner_path, deeper, depth + 1, index, absent, visit),
+            Some(inner) => walk(inner, inner.len(), &inner_path, deeper, depth + 1, index, absent, visit),
             None => note(absent, &inner_path),
         }
     }
@@ -1346,8 +1439,8 @@ fn read_element(
             let raw = |path: &str, misses: &mut Vec<String>| value(e, path, misses).as_ref().and_then(int).and_then(|v| i8::try_from(v).ok()).unwrap_or(0);
             SubjectOrientation::DecalYawPitch { yaw: raw(yaw, misses), pitch: raw(pitch, misses) }
         }
-        // 3 unknown, forward, up, position (a corner), extents: H2's named
-        // order after `name` ([U] in the notes until read in the engine).
+        // Forward, up, corner, extents from the fourth number on (Halo CE
+        // 0x454C80, 0x48C230: +48, +60, +72, +84 of the element).
         Orientation::Halo1TriggerVolume => SubjectOrientation::Basis { forward: triple(3), up: Some(triple(6)) },
     };
 
@@ -1398,6 +1491,17 @@ fn read_element(
         }
     };
 
+    let field_of_view = match row.shape {
+        Shape::Frustum => e.field(CAMERA_FIELD_OF_VIEW).and_then(|f| f.value()).as_ref().and_then(real).map(|v| if v == 0.0 { DEFAULT_FIELD_OF_VIEW } else { v }),
+        Shape::Point
+        | Shape::OrientedBox { .. }
+        | Shape::TriggerVolume { .. }
+        | Shape::Sphere { .. }
+        | Shape::Cylinder { .. }
+        | Shape::Polygon { .. }
+        | Shape::Halo1TriggerVolume => None,
+    };
+
     let name = match row.name {
         Some(NameField::Text(path)) => optional(path, &mut defaulted, misses).and_then(text).filter(|s| !s.is_empty()),
         Some(NameField::ObjectName(path)) => value(e, path, misses)
@@ -1410,8 +1514,13 @@ fn read_element(
     let palette_index = row.palette.and_then(|p| value(e, p.index, misses)).as_ref().and_then(int).and_then(|i| u16::try_from(i).ok());
     let definition = palette_index.and_then(|i| palette.get(i as usize).cloned().flatten());
 
-    SubjectElement { source, index, position, orientation, shape, name, palette_index, definition, defaulted }
+    SubjectElement { source, index, position, orientation, shape, field_of_view, name, palette_index, definition, defaulted }
 }
+
+/// A camera point's field of view: only Halo CE's have the field.
+const CAMERA_FIELD_OF_VIEW: &str = "field of view";
+/// 70 degrees, as Halo CE's camera has it.
+const DEFAULT_FIELD_OF_VIEW: f32 = 1.2217305;
 
 /// The points of a polygon or sector block.
 fn points_of(e: TagStruct<'_>, block: &str, at: &str, misses: &mut Vec<String>) -> Vec<RealPoint3d> {
@@ -1485,12 +1594,6 @@ fn text(v: TagFieldData) -> Option<String> {
         TagFieldData::StringId(s) | TagFieldData::OldStringId(s) => Some(s.string),
         _ => None,
     }
-}
-
-fn tag_ref_of(v: TagFieldData) -> Option<TagReference> {
-    let TagFieldData::TagReference(r) = v else { return None };
-    let (group, path) = r.group_tag_and_name?;
-    tag_ref(&TagReference { group: Some(group), path })
 }
 
 // ---------------------------------------------------------------------------
@@ -1600,7 +1703,7 @@ fn check_definition(row: &SubjectBlock, root: TagStructDefinition<'_>, first: &s
 /// The field at `path` (`/` steps into structs and blocks), matched by
 /// clean name as the tag API matches: the first field of that name, a
 /// container for every segment but the last.
-fn def_field<'a>(root: TagStructDefinition<'a>, path: &str) -> Option<TagFieldDefinition<'a>> {
+pub fn def_field<'a>(root: TagStructDefinition<'a>, path: &str) -> Option<TagFieldDefinition<'a>> {
     let mut at = root;
     let mut segments = path.split('/').peekable();
     while let Some(segment) = segments.next() {
@@ -1650,52 +1753,22 @@ fn expect_in_block(at: TagStructDefinition<'_>, block: &str, path: &str, types: 
 // [`SubjectRef::after_insert`] and, for a delete named by block path (a
 // parent such as a squad, which is no subject itself),
 // [`SubjectRef::after_block_delete`] are the remap the block op applies.
+// Across an edit whose operations are not known (undo, a changed file),
+// [`ScenarioModel::follow`] finds it again.
 
-/// Where an element is stored: the scenario tag's own block, or a resource
-/// tag or child scenario merged into the level (an index into the level's
-/// `MergeLog::sources`). [`PlacementSource`] with the traits a key needs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum SubjectSource {
-    #[default]
-    Scenario,
-    Merged(u16),
-}
-
-impl From<PlacementSource> for SubjectSource {
-    fn from(source: PlacementSource) -> Self {
-        match source {
-            PlacementSource::Scenario => Self::Scenario,
-            PlacementSource::Merged(index) => Self::Merged(index),
-        }
-    }
-}
-
-impl From<SubjectSource> for PlacementSource {
-    fn from(source: SubjectSource) -> Self {
-        match source {
-            SubjectSource::Scenario => Self::Scenario,
-            SubjectSource::Merged(index) => Self::Merged(index),
-        }
-    }
-}
-
-impl SubjectSource {
-    /// The scenario's own block: the tab's document holds it.
-    pub fn is_scenario(self) -> bool {
-        self == Self::Scenario
-    }
-}
-
-/// One selectable thing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// One selectable thing. `source`: the scenario's own block, or that of a
+/// resource tag or child scenario laid over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SubjectRef {
-    /// A placed object: its block (by object type) and index in it.
-    Placement { source: SubjectSource, kind: ObjectType, block_index: u32 },
+    /// A placed object: its block (by object type) and its row there, in its
+    /// own tag as the documents have it now. A table that outlives an edit
+    /// goes by [`PlacementSlot`].
+    Placement { source: PlacementSource, kind: ObjectType, block_index: u32 },
     /// An element of another subject block: the table's row and the
     /// element's index per hop. Never `SubjectBlockId::Object` with one hop
     /// when built through [`SubjectRef::element`].
-    Element { source: SubjectSource, block: SubjectBlockId, index: ElementIndex },
-    /// A structure cluster (C14).
+    Element { source: PlacementSource, block: SubjectBlockId, index: ElementIndex },
+    /// A structure cluster.
     Cluster { bsp: BspIndex, cluster: u16 },
 }
 
@@ -1752,12 +1825,12 @@ impl SubjectRef {
     /// The placement's reference: its type's block, its own index as
     /// stored, where it was read from.
     pub fn of_placement(p: &Placement) -> SubjectRef {
-        SubjectRef::Placement { source: p.source.into(), kind: p.kind, block_index: p.block_index }
+        SubjectRef::Placement { source: p.source, kind: p.kind, block_index: p.block_index }
     }
 
     /// An element of the table's `block` at `index`; a one-hop object row
     /// is the [`SubjectRef::Placement`] it names.
-    pub fn element(source: SubjectSource, block: SubjectBlockId, index: ElementIndex) -> SubjectRef {
+    pub fn element(source: PlacementSource, block: SubjectBlockId, index: ElementIndex) -> SubjectRef {
         match (block, index.as_slice()) {
             (SubjectBlockId::Object(kind), &[block_index]) => SubjectRef::Placement { source, kind, block_index },
             _ => SubjectRef::Element { source, block, index },
@@ -1788,7 +1861,7 @@ impl SubjectRef {
     }
 
     /// Where it is stored; `None` for a cluster.
-    pub fn source(&self) -> Option<SubjectSource> {
+    pub fn source(&self) -> Option<PlacementSource> {
         match *self {
             SubjectRef::Placement { source, .. } | SubjectRef::Element { source, .. } => Some(source),
             SubjectRef::Cluster { .. } => None,
@@ -1860,7 +1933,7 @@ impl SubjectRef {
     /// tag in `game`: `None` when it is that element or lies inside it, the
     /// index at that hop one lower when it lies inside a later sibling,
     /// else unchanged.
-    pub fn after_block_delete(self, game: GameId, source: SubjectSource, hops: &[&str], indices: &[u32]) -> Option<SubjectRef> {
+    pub fn after_block_delete(self, game: GameId, source: PlacementSource, hops: &[&str], indices: &[u32]) -> Option<SubjectRef> {
         let Some(at) = self.shared_hop(game, source, hops, indices) else { return Some(self) };
         let mine = self.element_index()?.as_slice()[at];
         let gone = indices[at];
@@ -1873,7 +1946,7 @@ impl SubjectRef {
 
     /// The mirror of [`Self::after_block_delete`] for an element inserted
     /// at `indices`: the index at that hop one higher at or after it.
-    pub fn after_block_insert(self, game: GameId, source: SubjectSource, hops: &[&str], indices: &[u32]) -> SubjectRef {
+    pub fn after_block_insert(self, game: GameId, source: PlacementSource, hops: &[&str], indices: &[u32]) -> SubjectRef {
         let Some(at) = self.shared_hop(game, source, hops, indices) else { return self };
         let Some(index) = self.element_index() else { return self };
         let mine = index.as_slice()[at];
@@ -1882,7 +1955,7 @@ impl SubjectRef {
 
     /// The hop the op's block is, when this reference lies in that block
     /// of the same tag under the same parents.
-    fn shared_hop(&self, game: GameId, source: SubjectSource, hops: &[&str], indices: &[u32]) -> Option<usize> {
+    fn shared_hop(&self, game: GameId, source: PlacementSource, hops: &[&str], indices: &[u32]) -> Option<usize> {
         if self.source()? != source || hops.is_empty() || hops.len() != indices.len() {
             return None;
         }
@@ -1899,7 +1972,7 @@ impl SubjectRef {
     /// Whether the tab's own document stores it (a merged element lives in
     /// another tag).
     pub fn is_editable_here(&self) -> bool {
-        self.source().is_none_or(SubjectSource::is_scenario)
+        self.source().is_none_or(PlacementSource::is_scenario)
     }
 
     /// `scenery[12]`, `scenery@2[12]` (merged source 2),
@@ -1913,7 +1986,7 @@ impl SubjectRef {
             };
         };
         let mut out = block_key(block);
-        if let SubjectSource::Merged(m) = source {
+        if let PlacementSource::Merged(m) = source {
             let _ = write!(out, "@{m}");
         }
         out.push('[');
@@ -1948,24 +2021,111 @@ impl SubjectRef {
             return Err(format!("{spec:?}: no index"));
         }
         let (name, source) = match head.split_once('@') {
-            Some((name, merged)) => (name, SubjectSource::Merged(merged.trim().parse().map_err(|_| format!("{spec:?}: bad source"))?)),
-            None => (head, SubjectSource::Scenario),
+            Some((name, merged)) => (name, PlacementSource::Merged(merged.trim().parse().map_err(|_| format!("{spec:?}: bad source"))?)),
+            None => (head, PlacementSource::Scenario),
         };
         let block = block_from_key(name).ok_or_else(|| format!("{spec:?}: no object type or subject block {name:?}"))?;
         Ok(SubjectRef::element(source, block, ElementIndex::new(&indices)))
     }
 }
 
+// ---------------------------------------------------------------------------
+// References and the model
+
+impl ScenarioModel {
+    /// The slot of the placement `subject` names. `None`: another kind of
+    /// subject, or no such row in the level (a copy that a resource replaces).
+    pub fn slot_of(&self, subject: &SubjectRef) -> Option<PlacementSlot> {
+        match *subject {
+            SubjectRef::Placement { source, kind, block_index } => self.placements.at(source, kind, block_index as usize),
+            SubjectRef::Element { .. } | SubjectRef::Cluster { .. } => None,
+        }
+    }
+
+    /// The reference to the placement in `slot`, as the documents have it
+    /// now; a deleted one: where it was last.
+    pub fn subject_of(&self, slot: PlacementSlot) -> SubjectRef {
+        SubjectRef::of_placement(&self.placements[slot])
+    }
+
+    /// The reference a stored selection had in `before`, the model before an
+    /// edit, in this one. `None`: deleted.
+    pub fn follow(&self, before: &ScenarioModel, subject: SubjectRef) -> Option<SubjectRef> {
+        match subject {
+            SubjectRef::Placement { .. } => {
+                let slot = before.slot_of(&subject)?;
+                let row = self.placements.get(slot.at())?;
+                (!row.gone).then(|| SubjectRef::of_placement(row))
+            }
+            SubjectRef::Element { source, block, index } => {
+                let (old, new) = (before.subjects.block(block)?, self.subjects.block(block)?);
+                if std::ptr::eq(old, new) {
+                    return Some(subject);
+                }
+                let index = follow_element(&of_source(old, source), &of_source(new, source), &index)?;
+                Some(SubjectRef::element(source, block, index))
+            }
+            SubjectRef::Cluster { .. } => Some(subject),
+        }
+    }
+}
+
+/// A row's elements of one tag, in the order of its blocks.
+fn of_source(read: &SubjectBlockRead, source: PlacementSource) -> Vec<&SubjectElement> {
+    read.elements.iter().filter(|element| element.source == source).collect()
+}
+
+/// Where the element at `index` of `old` is in `new`: as many elements as
+/// before are the same ones in place, unless it stands somewhere else now,
+/// unchanged and without a double. Otherwise the common start and end stay,
+/// and what is between them is found by its content.
+fn follow_element(old: &[&SubjectElement], new: &[&SubjectElement], index: &ElementIndex) -> Option<ElementIndex> {
+    let at = old.iter().position(|element| element.index == *index)?;
+    let is_it = |element: &&SubjectElement| same_content(old[at], element);
+    if old.len() == new.len() {
+        let mut elsewhere = new.iter().filter(|element| is_it(element));
+        let moved = match (is_it(&new[at]), elsewhere.next(), elsewhere.next()) {
+            (false, Some(only), None) if old.iter().filter(|element| is_it(element)).count() == 1 => Some(only.index),
+            _ => None,
+        };
+        return Some(moved.unwrap_or(new[at].index));
+    }
+    let shorter = old.len().min(new.len());
+    let start = old.iter().zip(new).take_while(|(a, b)| same_content(a, b)).count();
+    let end = old.iter().rev().zip(new.iter().rev()).take(shorter - start).take_while(|(a, b)| same_content(a, b)).count();
+    if at < start {
+        return Some(new[at].index);
+    }
+    if at >= old.len() - end {
+        return Some(new[new.len() - (old.len() - at)].index);
+    }
+    // Of several equal ones, the one with as many before it.
+    let before = old[start..at].iter().filter(|element| is_it(element)).count();
+    new[start..new.len() - end].iter().filter(|element| is_it(element)).nth(before).map(|element| element.index)
+}
+
+/// Whether two elements say the same, wherever they stand.
+fn same_content(a: &SubjectElement, b: &SubjectElement) -> bool {
+    a.position == b.position
+        && a.orientation == b.orientation
+        && a.shape == b.shape
+        && a.field_of_view == b.field_of_view
+        && a.name == b.name
+        && a.palette_index == b.palette_index
+        && a.definition == b.definition
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
-    use std::path::{Path, PathBuf};
+    use std::collections::HashMap;
 
-    use blam_tags::test_kits::{definition, definitions_root, kit_tags, kit_var};
+    use blam_tags::game::GameFamily;
+    use blam_tags::test_kits::definition;
+    use blam_tags::{TagFile, TagReferenceData};
 
     use super::*;
-    use crate::scenario::scenario::scenario_load;
-    use crate::tag_files::BackendTags;
+    use crate::tag_files::test_kits::{documents, kit, kit_root, tags_under};
+    use crate::tag_files::{TagKit, Tags};
 
     const GAMES: [GameId; 7] = [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
 
@@ -1988,6 +2148,7 @@ mod tests {
             let (mut rows, mut resource_rows) = (0, 0);
             for r in rows_for(game) {
                 rows += 1;
+                assert_eq!(r.category, Category::of_block(r.id), "{} {:?}", game.as_str(), r.id);
                 for path in unresolved_paths(r, root) {
                     failures.push(format!("{} {:?}: {path}", game.as_str(), r.id));
                 }
@@ -2061,42 +2222,22 @@ mod tests {
 
     // --- Kits ---------------------------------------------------------------
 
-    const KITS: [GameId; 7] = [
-        GameId::HaloCe,
-        GameId::Halo2,
-        GameId::Halo3,
-        GameId::Halo3Odst,
-        GameId::HaloReach,
-        GameId::Halo4,
-        GameId::Halo2Amp,
-    ];
-
-    fn kit(game: GameId) -> Option<BackendTags> {
-        kit_tags(kit_var(game)?).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
+    /// Every scenario of a kit, by tag path.
+    fn scenarios(game: GameId) -> Vec<String> {
+        kit_root(game).map(|root| tags_under(&root, &root, "scenario")).unwrap_or_default()
     }
 
-    /// Every `.scenario` under `dir`, as tag paths (`\`, no extension).
-    fn scenarios(tags: &Path) -> Vec<String> {
-        fn visit(dir: &Path, out: &mut Vec<PathBuf>) {
-            let Ok(entries) = std::fs::read_dir(dir) else { return };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    visit(&path, out);
-                } else if path.extension().is_some_and(|e| e == "scenario") {
-                    out.push(path);
-                }
-            }
+    fn scenario_tag(kit: &TagKit, path: &str) -> Option<impl std::ops::Deref<Target = TagFile> + use<>> {
+        kit.tags().raw((b"scnr", path)).ok()
+    }
+
+    /// The given rows of the scenario tag alone.
+    fn read_rows(root: TagStruct<'_>, game: GameId, rows: &[&'static SubjectBlock]) -> SubjectTable {
+        let mut table = SubjectTable::empty(game);
+        for &row in rows {
+            table.read_block(row, std::iter::once(View::scenario(root)), &mut BTreeMap::new());
         }
-        let mut files = Vec::new();
-        visit(tags, &mut files);
-        let mut out: Vec<String> = files
-            .iter()
-            .filter_map(|f| f.strip_prefix(tags).ok())
-            .map(|r| r.with_extension("").components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("\\"))
-            .collect();
-        out.sort();
-        out
+        table
     }
 
     /// What a kit tag's own layout lacks for a row, judged against the
@@ -2137,7 +2278,7 @@ mod tests {
                 }
             }
         }
-        let table = read_layers(game, rows.iter().copied(), &[Layer { root: tag.root(), source: PlacementSource::Scenario, kind: LayerKind::Root }], &[], &[]);
+        let table = read_rows(tag.root(), game, rows);
         for u in &table.unresolved {
             failures.push(format!("{}: {path}: read {:?}: {}", game.as_str(), u.id, u.path));
         }
@@ -2156,21 +2297,18 @@ mod tests {
     #[test]
     fn every_kit_scenario_resolves_every_row() {
         let mut failures = Vec::new();
-        for game in KITS {
-            let Some(k) = kit(game) else {
-                eprintln!("{}: kit unset, skipped", game.as_str());
-                continue;
-            };
+        for game in GAMES {
+            let Some(k) = kit(game) else { continue };
             let defs_tag = schema(game, "scenario").expect("scenario.json");
             let defs = defs_tag.definitions().root_struct();
             let rows: Vec<&'static SubjectBlock> = rows_for(game).collect();
-            let paths = scenarios(k.tags());
+            let paths = scenarios(game);
             let mut totals: BTreeMap<String, usize> = BTreeMap::new();
             let mut absent: BTreeMap<String, usize> = BTreeMap::new();
             let mut defaulted = 0;
             let mut read = 0;
             for path in &paths {
-                let tag = match k.read_tag_shared("scenario", path) {
+                let tag = match k.tags().raw((b"scnr", path.as_str())) {
                     Ok(tag) => tag,
                     Err(e) => {
                         failures.push(format!("{}: {path}: {e}", game.as_str()));
@@ -2205,7 +2343,7 @@ mod tests {
         let mut ran = 0;
         if let Some(k) = kit(GameId::Halo3) {
             let path = "levels\\multi\\guardian\\guardian";
-            let tag = k.read_tag_shared("scenario", path).expect("guardian");
+            let tag = scenario_tag(&k, path).expect("guardian");
             let defs_tag = schema(GameId::Halo3, "scenario").expect("halo3 scenario.json");
             let defs = defs_tag.definitions().root_struct();
             let scenery = *row(GameId::Halo3, SubjectBlockId::Object(ObjectType::Scenery)).expect("scenery row");
@@ -2240,8 +2378,8 @@ mod tests {
             let defs_tag = schema(GameId::Halo3Odst, "scenario").expect("odst scenario.json");
             let defs = defs_tag.definitions().root_struct();
             let arg = *row(GameId::Halo3Odst, SubjectBlockId::Object(ObjectType::ArgDevice)).expect("arg device row");
-            let old = scenarios(k.tags()).into_iter().find_map(|p| {
-                let tag = k.read_tag_shared("scenario", &p).ok()?;
+            let old = scenarios(GameId::Halo3Odst).into_iter().find_map(|p| {
+                let tag = scenario_tag(&k, &p)?;
                 layout_paths(&arg, tag.definitions().root_struct()).absent.contains(&"arg devices".to_owned()).then_some((p, tag))
             });
             let (path, tag) = old.expect("an ODST kit scenario in a layout before arg devices");
@@ -2265,137 +2403,102 @@ mod tests {
         }
     }
 
-    /// The merged table against `scenario_load`: per object type and source
-    /// the counts agree (so the rows and `read_placements` name the same
-    /// blocks), and so do light volumes, decals, cutscene flags and
-    /// cubemaps. The scenario tag alone (the document) must disagree where
-    /// a resource replaced its inline copy.
-    fn agree_with_scenario_load(k: &mut BackendTags, path: &str) -> SubjectTable {
-        let model = scenario_load(k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-        let table = read_subjects_merged(k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    /// The table against the model of the same load: per object type and tag
+    /// the counts agree (so the rows and the placements' reader name the same
+    /// blocks), and so do light volumes, decals, cutscene flags and cubemaps.
+    fn agree_with_the_model(k: &TagKit, path: &str) -> ScenarioModel {
+        let model = ScenarioModel::load(&k.tags(), path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let table = &model.subjects;
         assert!(table.unresolved.is_empty(), "{path}: {:?}", table.unresolved);
-        let structure_meta = |s: PlacementSource| match s {
-            PlacementSource::Merged(i) => model.merges.sources.get(i as usize).is_some_and(|m| m.group == "structure_meta"),
-            PlacementSource::Scenario => false,
-        };
-        let mut want: BTreeMap<(ObjectType, String), usize> = BTreeMap::new();
-        for p in model.placements.iter().filter(|p| !structure_meta(p.source)) {
-            *want.entry((p.kind, format!("{:?}", p.source))).or_default() += 1;
-        }
-        let mut got: BTreeMap<(ObjectType, String), usize> = BTreeMap::new();
-        for b in &table.blocks {
-            if let SubjectBlockId::Object(kind) = b.row.id {
-                for e in &b.elements {
-                    *got.entry((kind, format!("{:?}", e.source))).or_default() += 1;
-                }
-            }
-        }
-        let total: usize = got.values().sum();
-        eprintln!("{path}: {total} placements, {} merged tags", table.merges.sources.len());
         for block in table.blocks.iter().filter(|b| !b.elements.is_empty()) {
             eprintln!("    {:<36} {:>8}", block.row.label, block.elements.len());
         }
-        // Halo 4's `structure_meta` merge deletes the scenario's structure
-        // placements of each BSP it copies (`CopyObjects`); this table keeps
-        // them (the document holds them), so only the totals compare there.
-        let deleted = model.structure_meta.as_ref().map_or(0, |m| m.placements_deleted);
-        if deleted == 0 {
-            assert_eq!(got, want, "{path}: placements per type and source");
-        } else {
-            eprintln!("    structure_meta deleted {deleted} structure placements");
-            assert_eq!(total, want.values().sum::<usize>() + deleted, "{path}: placements");
-        }
-        // The shared merge order: every source `scenario_load` logged is
-        // the same tag at the same index here.
-        for (i, s) in model.merges.sources.iter().filter(|s| s.group != "structure_meta").enumerate() {
-            let mine = &table.merges.sources[i];
-            assert_eq!((&mine.group, &mine.path), (&s.group, &s.path), "{path}: merge source {i}");
-        }
         assert_eq!(table.count(SubjectBlockId::LightVolume), model.light_volumes.len(), "{path}: light volumes");
         assert_eq!(table.count(SubjectBlockId::Decal), model.decals.len(), "{path}: decals");
-        let flags = model.cutscene_flags.len() - model_structure_meta_flags(&model);
-        assert_eq!(table.count(SubjectBlockId::CutsceneFlag), flags, "{path}: cutscene flags");
         if row(table.game, SubjectBlockId::Cubemap).is_some() {
             assert_eq!(table.count(SubjectBlockId::Cubemap), model.cubemaps.len(), "{path}: cubemaps");
         }
-        table
-    }
-
-    /// Halo 4's `structure_meta` merge appends cutscene flags this table
-    /// does not read.
-    fn model_structure_meta_flags(model: &crate::scenario::scenario::ScenarioModel) -> usize {
-        model.structure_meta.as_ref().map_or(0, |m| m.flags_added)
+        // Halo 4's `structure_meta` tags delete some of the scenario's
+        // placements and add their own objects and flags; this table keeps
+        // what the documents hold.
+        if model.structure_meta.is_none() {
+            let mut want: BTreeMap<(ObjectType, PlacementSource), usize> = BTreeMap::new();
+            for (_, p) in model.placements.living() {
+                *want.entry((p.kind, p.source)).or_default() += 1;
+            }
+            let mut got: BTreeMap<(ObjectType, PlacementSource), usize> = BTreeMap::new();
+            for b in &table.blocks {
+                if let SubjectBlockId::Object(kind) = b.row.id {
+                    for e in &b.elements {
+                        *got.entry((kind, e.source)).or_default() += 1;
+                    }
+                }
+            }
+            assert_eq!(got, want, "{path}: placements per type and tag");
+            assert_eq!(table.count(SubjectBlockId::CutsceneFlag), model.cutscene_flags.len(), "{path}: cutscene flags");
+        }
+        model
     }
 
     /// The direct read: the scenario tag's own block, by its length.
-    fn direct_count(k: &mut BackendTags, path: &str, block: &str) -> usize {
-        let tag = k.read_tag_shared("scenario", path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    fn direct_count(k: &TagKit, path: &str, block: &str) -> usize {
+        let tag = scenario_tag(k, path).unwrap_or_else(|| panic!("{path}: not read"));
         tag.root().field_path(block).and_then(|f| f.as_block()).map_or(0, |b| b.len())
     }
 
     #[test]
-    fn gate_levels_agree_with_scenario_load_and_a_direct_read() {
-        let levels: [(GameId, &[&str]); 7] = [
+    fn gate_levels_agree_with_the_model_and_a_direct_read() {
+        let levels: [(GameId, &[&str]); 6] = [
             (GameId::HaloCe, &["levels\\a10\\a10", "levels\\test\\beavercreek\\beavercreek"]),
             (GameId::Halo2, &["scenarios\\solo\\07a_highcharity\\07a_highcharity", "scenarios\\multi\\lockout\\lockout"]),
             (GameId::Halo3, &["levels\\multi\\guardian\\guardian", "levels\\solo\\040_voi\\040_voi", "levels\\multi\\riverworld\\riverworld"]),
             (GameId::Halo3Odst, &["levels\\atlas\\sc100\\sc100", "levels\\atlas\\h100\\h100"]),
             (GameId::HaloReach, &["levels\\solo\\m60\\m60", "levels\\multi\\52_ivory_tower\\52_ivory_tower"]),
             (GameId::Halo4, &["levels\\multi\\ca_warhouse\\ca_warhouse"]),
-            (GameId::Halo2Amp, &[]),
         ];
         for (game, paths) in levels {
-            let Some(mut k) = kit(game) else { continue };
+            let Some(k) = kit(game) else { continue };
             for path in paths {
-                if k.read_tag_shared("scenario", path).is_err() {
+                if scenario_tag(&k, path).is_none() {
                     eprintln!("{}: {path}: not in this kit", game.as_str());
                     continue;
                 }
-                let table = agree_with_scenario_load(&mut k, path);
+                let model = agree_with_the_model(&k, path);
                 // Player starts: the scenario's own block, plus each Halo 4
                 // child's (Halo CE's children never add theirs; no resource
                 // owns the block).
-                let mut direct = direct_count(&mut k, path, "player starting locations");
-                if game.family() == Some(GameFamily::Halo4) {
-                    for child in table.merges.sources.iter().filter(|s| s.group == "scenario") {
-                        direct += direct_count(&mut k, &child.path, "player starting locations");
-                    }
+                let mut direct = direct_count(&k, path, "player starting locations");
+                for child in model.layers.iter().filter(|layer| layer.kind == LayerKind::Child) {
+                    direct += direct_count(&k, child.key.name.as_str(), "player starting locations");
                 }
-                eprintln!("    player starting locations {} (direct {direct})", table.count(SubjectBlockId::PlayerStartingLocation));
-                assert_eq!(table.count(SubjectBlockId::PlayerStartingLocation), direct, "{path}");
+                let count = model.subjects.count(SubjectBlockId::PlayerStartingLocation);
+                eprintln!("    player starting locations {count} (direct {direct})");
+                assert_eq!(count, direct, "{path}");
             }
         }
     }
 
     /// A level with known player starts: the count is not zero (so the
     /// equality above is not two empty reads agreeing), and the document
-    /// read disagrees with the merged one where a resource won.
+    /// read disagrees with the level's where a resource won.
     #[test]
     fn known_levels_counts_and_the_document_disagreeing() {
-        if let Some(mut k) = kit(GameId::Halo3) {
+        if let Some(k) = kit(GameId::Halo3) {
             // A campaign level: its players start somewhere.
             let path = "levels\\solo\\040_voi\\040_voi";
-            let table = read_subjects_merged(&k, path).expect("040_voi");
-            let direct = direct_count(&mut k, path, "player starting locations");
-            eprintln!("040_voi: {} player starts (direct {direct})", table.count(SubjectBlockId::PlayerStartingLocation));
+            let model = ScenarioModel::load(&k.tags(), path).expect("040_voi");
+            let direct = direct_count(&k, path, "player starting locations");
             assert!(direct > 0);
-            assert_eq!(table.count(SubjectBlockId::PlayerStartingLocation), direct);
+            assert_eq!(model.subjects.count(SubjectBlockId::PlayerStartingLocation), direct);
 
             // riverworld's inline scenery is 143 and crates 82; the scenery
-            // resource holds 142 and 102 and wins (2-h3 §1.8).
+            // resource holds 142 and 102 and wins.
             let path = "levels\\multi\\riverworld\\riverworld";
-            let tag = k.read_tag_shared("scenario", path).expect("riverworld");
+            let tag = scenario_tag(&k, path).expect("riverworld");
             let document = read_subjects(tag.root(), GameId::Halo3);
-            let merged = read_subjects_merged(&k, path).expect("riverworld merged");
+            let merged = ScenarioModel::load(&k.tags(), path).expect("riverworld").subjects;
             let scenery = SubjectBlockId::Object(ObjectType::Scenery);
             let crates = SubjectBlockId::Object(ObjectType::Crate);
-            eprintln!(
-                "riverworld: document scenery {} crates {}, merged {} {}",
-                document.count(scenery),
-                document.count(crates),
-                merged.count(scenery),
-                merged.count(crates)
-            );
             assert_eq!((document.count(scenery), document.count(crates)), (143, 82));
             assert_eq!((merged.count(scenery), merged.count(crates)), (142, 102));
             assert!(merged.block(scenery).expect("scenery").elements.iter().all(|e| e.source != PlacementSource::Scenario));
@@ -2403,19 +2506,127 @@ mod tests {
             assert!(merged.block(scenery).expect("scenery").elements.iter().any(|e| e.definition.is_some()));
         }
         if let Some(k) = kit(GameId::HaloCe) {
-            let path = "levels\\a10\\a10";
-            let table = read_subjects_merged(&k, path).expect("a10");
-            let own = table
-                .blocks
-                .iter()
-                .filter(|b| matches!(b.row.id, SubjectBlockId::Object(_)))
-                .flat_map(|b| &b.elements)
-                .filter(|e| e.source == PlacementSource::Scenario)
-                .count();
-            eprintln!("a10: {own} placements from the root, {} children", table.merges.sources.len());
+            let model = ScenarioModel::load(&k.tags(), "levels\\a10\\a10").expect("a10");
+            let own: usize = model.subjects.blocks.iter().filter(|b| matches!(b.row.id, SubjectBlockId::Object(_))).map(|b| b.elements.len()).sum();
             // Its 602 own placements; the four children are not merged (Sapien).
-            assert_eq!((own, table.merges.sources.len()), (602, 0));
+            assert_eq!((own, model.layers.len()), (602, 1));
         }
+    }
+
+    // --- Documents ----------------------------------------------------------
+
+    fn set(tag: &mut TagFile, path: &str, value: TagFieldData) {
+        tag.root_mut().field_path_mut(path).unwrap_or_else(|| panic!("{path}")).set(value).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    }
+
+    fn add(tag: &mut TagFile, block: &str) -> usize {
+        let mut root = tag.root_mut();
+        let mut field = root.field_path_mut(block).unwrap_or_else(|| panic!("{block}"));
+        let mut block = field.as_block_mut().expect("a block");
+        block.add_element()
+    }
+
+    fn at_x(x: f32) -> TagFieldData {
+        TagFieldData::RealPoint3d(RealPoint3d { x, y: 0.0, z: 0.0 })
+    }
+
+    /// A Halo 3 scenario with one scenery of its own and a scenery resource
+    /// with two; one trigger volume that no resource owns.
+    fn halo3_with_a_scenery_resource() -> Tags {
+        let mut scenario = schema(GameId::Halo3, "scenario").expect("scenario.json");
+        add(&mut scenario, "scenery");
+        set(&mut scenario, "scenery[0]/object data/position", at_x(9.0));
+        add(&mut scenario, "trigger volumes");
+        set(&mut scenario, "trigger volumes[0]/position", at_x(5.0));
+        add(&mut scenario, "scenario resources");
+        add(&mut scenario, "scenario resources[0]/new split resources");
+        let named = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"*cen"), "a_scenery".to_owned())) };
+        set(&mut scenario, "scenario resources[0]/new split resources[0]/scenery resource", TagFieldData::TagReference(named));
+        let mut resource = schema(GameId::Halo3, "scenario_scenery_resource").expect("scenario_scenery_resource.json");
+        for x in [1.0, 2.0] {
+            let i = add(&mut resource, "scenerys");
+            set(&mut resource, &format!("scenerys[{i}]/object data/position"), at_x(x));
+        }
+        add(&mut resource, "names");
+        set(&mut resource, "names[0]/name", TagFieldData::String("tree".to_owned()));
+        set(&mut resource, "scenerys[1]/name", TagFieldData::ShortBlockIndex(0));
+        documents(GameId::Halo3, vec![(b"scnr", "a", scenario), (b"*cen", "a_scenery", resource)]).tags()
+    }
+
+    #[test]
+    fn a_resource_gives_its_rows_and_the_scenarios_copy_is_not_read() {
+        let tags = halo3_with_a_scenery_resource();
+        let layers = ScenarioLayers::open(&tags, "a").expect("layers");
+        let table = SubjectTable::read(&layers, None);
+        let scenery = table.block(SubjectBlockId::Object(ObjectType::Scenery)).expect("scenery");
+        let read: Vec<_> = scenery.elements.iter().map(|e| (e.source, e.position.x, e.name.as_deref())).collect();
+        assert_eq!(read, [(PlacementSource::Merged(0), 1.0, None), (PlacementSource::Merged(0), 2.0, Some("tree"))]);
+        let volumes = table.block(SubjectBlockId::TriggerVolume).expect("trigger volumes");
+        assert_eq!(volumes.elements.iter().map(|e| e.source).collect::<Vec<_>>(), [PlacementSource::Scenario]);
+
+        // A row that did not change is the same one; a changed one is read.
+        let scenery = SubjectBlockId::Object(ObjectType::Scenery);
+        let again = SubjectTable::read(&layers, Some((&table, &|id| id == scenery)));
+        for (old, new) in table.blocks.iter().zip(&again.blocks) {
+            assert_eq!(Arc::ptr_eq(old, new), old.row.id != scenery, "{:?}", old.row.id);
+            assert_eq!(old.elements, new.elements);
+        }
+        assert_eq!(table.absent_in_layout.len(), again.absent_in_layout.len());
+    }
+
+    /// Decorators have a row and no elements, however many the tag holds.
+    #[test]
+    fn decorator_placements_are_no_subjects() {
+        let mut tag = schema(GameId::Halo3, "scenario").expect("scenario.json");
+        add(&mut tag, "decorators");
+        add(&mut tag, "decorators[0]/sets");
+        add(&mut tag, "decorators[0]/sets[0]/placements");
+        let table = read_subjects(tag.root(), GameId::Halo3);
+        assert!(row(GameId::Halo3, SubjectBlockId::DecoratorPlacement).is_some());
+        assert_eq!(table.count(SubjectBlockId::DecoratorPlacement), 0);
+    }
+
+    #[test]
+    fn only_halo_ces_camera_points_carry_a_field_of_view() {
+        for game in GAMES {
+            let mut tag = schema(game, "scenario").expect("scenario.json");
+            let halo1 = game == GameId::HaloCe;
+            let camera = def_field(tag.definitions().root_struct(), "cutscene camera points").and_then(|f| f.as_block()).expect("camera points");
+            assert_eq!(def_field(camera.struct_definition(), CAMERA_FIELD_OF_VIEW).is_some(), halo1, "{}", game.as_str());
+            for _ in 0..2 {
+                add(&mut tag, "cutscene camera points");
+            }
+            if halo1 {
+                set(&mut tag, "cutscene camera points[1]/field of view", TagFieldData::Angle(0.8));
+            }
+            let table = read_subjects(tag.root(), game);
+            let read: Vec<_> = table.block(SubjectBlockId::CutsceneCameraPoint).expect("camera points").elements.iter().map(|e| e.field_of_view).collect();
+            assert_eq!(read, if halo1 { [Some(DEFAULT_FIELD_OF_VIEW), Some(0.8)] } else { [None, None] }, "{}", game.as_str());
+        }
+    }
+
+    /// Both rules are undone by their inverse and agree on a yaw alone; with
+    /// a pitch they point apart.
+    #[test]
+    fn the_two_euler_rules_differ_once_there_is_a_pitch() {
+        let near = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-5);
+        for (yaw, pitch, roll) in [(0.3, -0.7, 1.1), (-2.0, 0.4, 0.0), (1.0, 1.2, -2.5)] {
+            let angles = RealEulerAngles3d { yaw, pitch, roll };
+            for rule in [EulerRule::Placement, EulerRule::Facing] {
+                let axes = rule.axes(angles);
+                assert!(near(axes, rule.axes(rule.angles(axes))), "{rule:?} {angles:?}");
+            }
+            assert!(!near(EulerRule::Placement.axes(angles), EulerRule::Facing.axes(angles)));
+            // A facing looks up by its pitch, whatever its roll.
+            assert!((EulerRule::Facing.axes(angles)[0][2] - pitch.sin()).abs() < 1e-6);
+        }
+        let turned = RealEulerAngles3d { yaw: 0.7, pitch: 0.0, roll: 0.0 };
+        assert!(near(EulerRule::Placement.axes(turned), EulerRule::Facing.axes(turned)));
+        let rule = |game, id| row(game, id).expect("row").euler_rule();
+        assert_eq!(rule(GameId::Halo2, SubjectBlockId::NetgameEquipment), EulerRule::Placement);
+        assert_eq!(rule(GameId::Halo2, SubjectBlockId::NetgameFlag), EulerRule::Facing);
+        assert_eq!(rule(GameId::Halo4, SubjectBlockId::CutsceneFlag), EulerRule::Facing);
+        assert_eq!(rule(GameId::Halo3, SubjectBlockId::LightVolume), EulerRule::Placement);
     }
 }
 
@@ -2424,11 +2635,11 @@ mod subject_ref_tests {
     use super::*;
 
     fn scenery(i: u32) -> SubjectRef {
-        SubjectRef::Placement { source: SubjectSource::Scenario, kind: ObjectType::Scenery, block_index: i }
+        SubjectRef::Placement { source: PlacementSource::Scenario, kind: ObjectType::Scenery, block_index: i }
     }
 
     fn spawn_point(squad: u32, point: u32) -> SubjectRef {
-        SubjectRef::element(SubjectSource::Scenario, SubjectBlockId::SquadSpawnPoint, ElementIndex::new(&[squad, point]))
+        SubjectRef::element(PlacementSource::Scenario, SubjectBlockId::SquadSpawnPoint, ElementIndex::new(&[squad, point]))
     }
 
     /// A delete at 2 removes 2 and shifts 5 to 4; below it and other blocks
@@ -2440,9 +2651,9 @@ mod subject_ref_tests {
         assert_eq!(scenery(2).after_delete(&gone), None);
         assert_eq!(scenery(5).after_delete(&gone), Some(scenery(4)));
         assert_eq!(scenery(1).after_delete(&gone), Some(scenery(1)));
-        let biped = SubjectRef::Placement { source: SubjectSource::Scenario, kind: ObjectType::Biped, block_index: 5 };
-        let merged = SubjectRef::Placement { source: SubjectSource::Merged(0), kind: ObjectType::Scenery, block_index: 5 };
-        let element = SubjectRef::element(SubjectSource::Scenario, SubjectBlockId::TriggerVolume, ElementIndex::new(&[5]));
+        let biped = SubjectRef::Placement { source: PlacementSource::Scenario, kind: ObjectType::Biped, block_index: 5 };
+        let merged = SubjectRef::Placement { source: PlacementSource::Merged(0), kind: ObjectType::Scenery, block_index: 5 };
+        let element = SubjectRef::element(PlacementSource::Scenario, SubjectBlockId::TriggerVolume, ElementIndex::new(&[5]));
         for other in [biped, merged, element] {
             assert_eq!(other.after_delete(&gone), Some(other), "{other:?}");
             assert_eq!(other.after_insert(&gone), other, "{other:?}");
@@ -2465,21 +2676,21 @@ mod subject_ref_tests {
             return;
         };
         let squads = &hops[..1];
-        let source = SubjectSource::Scenario;
+        let source = PlacementSource::Scenario;
         assert_eq!(spawn_point(3, 1).after_block_delete(game, source, squads, &[3]), None);
         assert_eq!(spawn_point(5, 1).after_block_delete(game, source, squads, &[3]), Some(spawn_point(4, 1)));
         assert_eq!(spawn_point(2, 1).after_block_delete(game, source, squads, &[3]), Some(spawn_point(2, 1)));
         assert_eq!(spawn_point(5, 1).after_block_insert(game, source, squads, &[3]), spawn_point(6, 1));
         assert_eq!(spawn_point(5, 1).after_block_delete(game, source, &["zones"], &[3]), Some(spawn_point(5, 1)));
-        assert_eq!(spawn_point(5, 1).after_block_delete(game, SubjectSource::Merged(0), squads, &[3]), Some(spawn_point(5, 1)));
+        assert_eq!(spawn_point(5, 1).after_block_delete(game, PlacementSource::Merged(0), squads, &[3]), Some(spawn_point(5, 1)));
     }
 
     #[test]
     fn labels_parse_back_and_unknown_names_are_refused() {
         let cases = [
             scenery(12),
-            SubjectRef::Placement { source: SubjectSource::Merged(2), kind: ObjectType::SoundScenery, block_index: 0 },
-            SubjectRef::element(SubjectSource::Scenario, SubjectBlockId::TriggerVolume, ElementIndex::new(&[3])),
+            SubjectRef::Placement { source: PlacementSource::Merged(2), kind: ObjectType::SoundScenery, block_index: 0 },
+            SubjectRef::element(PlacementSource::Scenario, SubjectBlockId::TriggerVolume, ElementIndex::new(&[3])),
             spawn_point(3, 1),
             SubjectRef::Cluster { bsp: 1, cluster: 40 },
         ];
@@ -2493,6 +2704,46 @@ mod subject_ref_tests {
             assert_eq!(object_type_from_key(object_type_key(kind)), Some(kind));
         }
         // The two spellings of a placement are one reference.
-        assert_eq!(SubjectRef::element(SubjectSource::Scenario, SubjectBlockId::Object(ObjectType::Scenery), ElementIndex::new(&[12])), scenery(12));
+        assert_eq!(SubjectRef::element(PlacementSource::Scenario, SubjectBlockId::Object(ObjectType::Scenery), ElementIndex::new(&[12])), scenery(12));
+    }
+
+    fn marker(squad: u32, point: u32, x: f32) -> SubjectElement {
+        SubjectElement {
+            source: PlacementSource::Scenario,
+            index: ElementIndex::new(&[squad, point]),
+            position: RealPoint3d { x, y: 0.0, z: 0.0 },
+            orientation: SubjectOrientation::None,
+            shape: SubjectShape::Point,
+            field_of_view: None,
+            name: None,
+            palette_index: None,
+            definition: None,
+            defaulted: Vec::new(),
+        }
+    }
+
+    /// Where the element at `(squad, point)` of `old` is in `new`.
+    fn followed(old: &[SubjectElement], new: &[SubjectElement], squad: u32, point: u32) -> Option<Vec<u32>> {
+        let (old, new): (Vec<_>, Vec<_>) = (old.iter().collect(), new.iter().collect());
+        follow_element(&old, &new, &ElementIndex::new(&[squad, point])).map(|index| index.as_slice().to_vec())
+    }
+
+    /// A stored reference finds its element after an edit nobody described:
+    /// a parent deleted before it, its own delete, a move in the list, an
+    /// edit in place, an insert.
+    #[test]
+    fn an_element_is_found_again_by_its_place_and_its_content() {
+        let old = [marker(0, 0, 1.0), marker(1, 0, 2.0), marker(1, 1, 3.0), marker(2, 0, 4.0)];
+        let without_squad_0 = [marker(0, 0, 2.0), marker(0, 1, 3.0), marker(1, 0, 4.0)];
+        assert_eq!(followed(&old, &without_squad_0, 1, 1), Some(vec![0, 1]));
+        assert_eq!(followed(&old, &without_squad_0, 2, 0), Some(vec![1, 0]));
+        assert_eq!(followed(&old, &without_squad_0, 0, 0), None, "deleted");
+        let inserted = [marker(0, 0, 1.0), marker(1, 0, 8.0), marker(1, 1, 2.0), marker(1, 2, 3.0), marker(2, 0, 4.0)];
+        assert_eq!(followed(&old, &inserted, 1, 0), Some(vec![1, 1]));
+        let swapped = [marker(0, 0, 1.0), marker(1, 0, 3.0), marker(1, 1, 2.0), marker(2, 0, 4.0)];
+        assert_eq!(followed(&old, &swapped, 1, 0), Some(vec![1, 1]));
+        let edited = [marker(0, 0, 1.0), marker(1, 0, 7.0), marker(1, 1, 3.0), marker(2, 0, 4.0)];
+        assert_eq!(followed(&old, &edited, 1, 0), Some(vec![1, 0]));
+        assert_eq!(followed(&old, &edited, 5, 0), None, "it was not there");
     }
 }

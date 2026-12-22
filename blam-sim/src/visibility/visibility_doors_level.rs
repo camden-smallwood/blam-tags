@@ -1,6 +1,6 @@
 //! A loaded level's door state for the still view: which door portals its
 //! placed machines close (Ares `visibility/visibility_portal_activation.cpp`
-//! with `devices/device_machines.cpp`). Owned by package W12.
+//! with `devices/device_machines.cpp`).
 //!
 //! [`PortalActivity::from_devices`] holds the rules; this module gives them
 //! the level's machines:
@@ -12,6 +12,7 @@
 //!   MCC `0x18087DCF0`) keeps its portals active while the position is not
 //!   0. The id is the placement's `unique id`; an association no created
 //!   machine answers keeps its portals open (nothing ever clears them).
+//!   A machine an edit took away ([`CreatedObject::gone`]) answers nothing.
 //! - Halo 2, Reach, Halo 4: the nearest door machine owns each `door`
 //!   portal (H2 MCC `0x57DCB0`; Reach 360 `0x832AD470`; Halo 4 360
 //!   `0x82DD1660`). A machine competes when its tag's `type` is `door`, or
@@ -19,30 +20,34 @@
 //! - Halo CE has no door portals: every portal stays open.
 //!
 //! A machine's position is its device's position at rest
-//! ([`CreatedObject::device_position`](crate::objects::object_placement::CreatedObject::device_position)):
-//! its position group's `initial value`, else 1 when `initially open`. No
-//! script or unit moves a door in the still view (5-h3 §B4, 5-h2 §B4,
-//! 5-reach §A3.5), so a door at rest at 0 hides what lies behind it. A
-//! machine without device data reads 0: Ares' occlusion update leaves the
-//! portals inactive when the machine has no position group.
+//! ([`CreatedObject::device_position`]): its position group's `initial value`,
+//! else 1 when `initially open`. No script or unit moves a door in the still
+//! view (5-h3 §B4, 5-h2 §B4, 5-reach §A3.5), so a door at rest at 0 hides what
+//! lies behind it. A machine without device data reads 0: Ares' occlusion
+//! update leaves the portals inactive when the machine has no position group.
 //!
-//! Not modelled: Halo 2's power-group branch (`machine_update` `0x9051E0`
+//! Not modeled: Halo 2's power-group branch (`machine_update` `0x9051E0`
 //! also opens a door portal while power group flag `0x100` is set and power
 //! is not 0); H3's "can move toward a non-zero desired position" (a still
 //! view's desired value is its position).
+//!
+//! [`CreatedObject::gone`]: crate::objects::object_placement::CreatedObject::gone
+//! [`CreatedObject::device_position`]: crate::objects::object_placement::CreatedObject::device_position
 
 use std::collections::HashMap;
 
 use blam_tags::TagStruct;
+use blam_tags::game::GameFamily;
 use blam_tags::math::RealPoint3d;
 
-use crate::objects::object_placement::ObjectType;
+use crate::objects::object_bounds::ObjectBounds;
+use crate::objects::object_definitions::ObjectDefinition;
+use crate::objects::object_placement::{ObjectType, placement_transform};
 use crate::physics::collisions::LeafLocator;
-use crate::render::render_objects_static_lighting::placement_bounding_sphere;
-use blam_tags::game::GameFamily;
+use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::tag_files::BackendTags;
+use crate::tag_files::Tags;
 use crate::visibility::visibility_collection::PortalGraph;
 use crate::visibility::visibility_portal_activation::{MachineSphere, PortalActivity};
 
@@ -63,7 +68,7 @@ pub struct LevelMachine {
     pub radius: f32,
     /// Its tag's `type` is `door`, or (Reach, Halo 4) it is a portal blocker.
     pub door: bool,
-    /// The cluster holding the sphere's centre; `None` outside the level.
+    /// The cluster holding the sphere's center; `None` outside the level.
     pub cluster: Option<ClusterReference>,
 }
 
@@ -109,32 +114,50 @@ fn option_stem(name: &str) -> String {
     name.split('#').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
-/// The level's created machines, their tags read through `p` (once per
+/// A placed object's bounding sphere in the world: its definition's sphere
+/// through the placement's rotation and scale, the position and 0 without one.
+fn placed_sphere(p: &Placement, definition_bounds: Option<ObjectBounds>) -> (RealPoint3d, f32) {
+    let bounds = p.bounds.map(|(center, radius)| ObjectBounds { center: center.to_array(), radius }).or(definition_bounds);
+    let Some(bounds) = bounds else { return (p.position, 0.0) };
+    let world = bounds.world(&placement_transform(p));
+    let [x, y, z] = world.center;
+    (RealPoint3d { x, y, z }, world.radius)
+}
+
+/// The level's created machines, their tags read through `tags` (once per
 /// definition) for the door test.
-pub fn level_machines(level: &Level, p: &BackendTags) -> (Vec<LevelMachine>, Vec<String>) {
+pub fn level_machines(level: &Level, tags: &Tags) -> (Vec<LevelMachine>, Vec<String>) {
     let m = &level.scenario;
     let family = m.family;
     // Halo 3 and ODST match by id: the tag's type is not read.
     let reads_type = matches!(family, GameFamily::Halo2 | GameFamily::Reach | GameFamily::Halo4);
-    let mut doors: HashMap<(Option<u32>, String), bool> = HashMap::new();
+    let mut doors: HashMap<(Option<u32>, String), (bool, Option<ObjectBounds>)> = HashMap::new();
     let mut warnings = Vec::new();
     let mut machines = Vec::new();
-    for (created_index, created) in level.objects.iter().enumerate() {
+    for (created_index, created) in level.objects.iter().enumerate().filter(|(_, created)| !created.gone) {
         let Some(placement) = m.placements.get(created.placement as usize) else { continue };
         if placement.kind != ObjectType::Machine {
             continue;
         }
-        let door = match (&placement.definition, reads_type) {
-            (Some(def), true) => *doors.entry((def.group, def.path.to_ascii_lowercase())).or_insert_with(|| match p.read_reference_shared(def) {
-                Ok(tag) => machine_definition_blocks_portals(tag.root(), family),
-                Err(e) => {
-                    warnings.push(format!("machine {}: {e:?}", def.path));
-                    false
+        let (door, bounds) = match placement.definition.as_ref().filter(|_| reads_type) {
+            Some(def) => *doors.entry((def.group, def.path.to_ascii_lowercase())).or_insert_with(|| match tags.tag(def) {
+                Ok(tag) => {
+                    let door = machine_definition_blocks_portals(tag.root(), family);
+                    // Halo 2's BSP attach pass needs no placement bounds,
+                    // but the door mapping still uses the machine's sphere.
+                    let bounds = (door && family == GameFamily::Halo2)
+                        .then(|| tags.noted(tags.runtime::<ObjectDefinition>(def, &())).map(|definition| definition.cull_bounds))
+                        .flatten();
+                    (door, bounds)
+                }
+                Err(error) => {
+                    warnings.push(format!("machine {}: {error}", def.path));
+                    (false, None)
                 }
             }),
-            _ => false,
+            None => (false, None),
         };
-        let (center, radius) = placement_bounding_sphere(placement);
+        let (center, radius) = placed_sphere(placement, bounds);
         machines.push(LevelMachine {
             created: created_index as u32,
             placement: created.placement,
@@ -164,7 +187,7 @@ pub fn level_door_activity(g: &PortalGraph, machines: &[LevelMachine]) -> Portal
         // By id. An association no created machine answers is skipped, as
         // the search's `break` never reaches it: its portals keep whatever
         // the others left (`from_devices` would reopen them).
-        _ => {
+        Some(GameFamily::Halo1 | GameFamily::Halo3) | None => {
             let mut a = PortalActivity::all_open(g);
             for door in &g.doors {
                 let Some(m) = door.device_id.and_then(|id| machines.iter().find(|m| m.unique_id == id)) else { continue };
@@ -204,10 +227,10 @@ fn door_portal_owners(g: &PortalGraph, machines: &[LevelMachine]) -> Vec<(usize,
     out
 }
 
-/// The level's door state: its machines (tags through `p`) and the portals
+/// The level's door state: its machines (tags through `tags`) and the portals
 /// they leave open.
-pub fn level_doors(level: &Level, p: &BackendTags) -> LevelDoors {
-    let (machines, warnings) = level_machines(level, p);
+pub fn level_doors(level: &Level, tags: &Tags) -> LevelDoors {
+    let (machines, warnings) = level_machines(level, tags);
     level_doors_from(&level.portals, machines, warnings)
 }
 

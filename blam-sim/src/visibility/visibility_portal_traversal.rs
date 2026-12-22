@@ -1,7 +1,6 @@
 //! The per-frame portal walk, Halo 2 onward, within each family's limits
 //! (Ares `visibility/visibility_portal_traversal.cpp`): Halo 3 and ODST with
-//! audio clusters, Reach and Halo 4 with root clusters. Owned by package
-//! E-D.
+//! audio clusters, Reach and Halo 4 with root clusters.
 //!
 //! The walk (`visibility_build_region_from_projections`, H3 MCC
 //! `0x18025487C`, ODST `0x14082CEA0`, Reach 360 `0x830493D8`, Halo 4 MCC
@@ -28,10 +27,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, hash_map::Entry};
 
+use blam_tags::game::GameFamily;
 use blam_tags::math::{RealPoint2d, RealPoint3d, RealRectangle2d};
 
 use crate::scenario::scenario_constants::BspIndex;
-use blam_tags::game::GameFamily;
 use crate::structures::cluster_partitions::{project_point3d, projection_from_vector3d};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::visibility::visibility_collection::{
@@ -61,10 +60,10 @@ const REAL_EPSILON: f32 = 0.0001;
 /// Per family:
 /// - Halo 3 and ODST skip `no-way` portals; when audio clusters are on, a
 ///   walk starting in an audio cluster starts from its first non-audio
-///   neighbour (`visiblility_find_best_initial_cluster_reference`), no
+///   neighbor (`visiblility_find_best_initial_cluster_reference`), no
 ///   portal leads from a non-audio cluster into an audio one, and each
 ///   cluster reached also seeds non-traversed copies into its audio
-///   neighbours. Working portals are copied across seams.
+///   neighbors. Working portals are copied across seams.
 /// - Reach skips `no-way` portals; Halo 4 skips those that are not also
 ///   `door` portals (`traverse_portal`, Halo 4 360 `0x8385F4E8`). Both walk
 ///   root clusters: a root holds the portals of its whole seam-connected
@@ -98,59 +97,7 @@ pub fn visibility_build_region(
     walk.build_region()
 }
 
-/// One step of a traced walk: the portal crossed, the cluster it led to,
-/// how the portal faced the camera, and the hull's bounds after the step.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TracedStep {
-    pub bsp: BspIndex,
-    pub portal: u16,
-    pub to: ClusterReference,
-    pub facing: &'static str,
-    pub bounds: RealRectangle2d,
-}
-
-/// The portal chain of the first working portal the walk pushed into
-/// `target` (from the start, or from a seam or audio copy), for debugging a
-/// region; `None` when the walk never reaches it. Halo 2 onward.
-pub fn visibility_trace_path(
-    g: &PortalGraph,
-    rules: &VisibilityRules,
-    proj: &VisibilityProjection,
-    start: ClusterReference,
-    act: &PortalActivity,
-    target: ClusterReference,
-) -> Option<Vec<TracedStep>> {
-    let basis = ProjectionBasis::new(proj);
-    let mut walk = Walk::new(g, rules, &basis, act);
-    let start = if rules.audio { find_best_initial_cluster(g, start) } else { start };
-    let start = if rules.seams == SeamMode::RootCluster { g.seams.root(start) } else { start };
-    g.bsp(start.bsp).filter(|b| (start.cluster as usize) < b.clusters.len())?;
-    walk.seed(start);
-    walk.traverse();
-    let mut i = walk.stack.iter().position(|w| w.cluster == target)?;
-    let mut steps = Vec::new();
-    loop {
-        let w = &walk.stack[i];
-        if let Some((bsp, p)) = w.portal {
-            let facing = match walk.cache.get(&(bsp, p)).map(|t| t.facing) {
-                Some(Facing::Above) => "above",
-                Some(Facing::Below) => "below",
-                Some(Facing::Degenerate) => "degenerate",
-                Some(Facing::None) => "none",
-                None => "?",
-            };
-            steps.push(TracedStep { bsp, portal: p, to: w.cluster, facing, bounds: w.bounds });
-        }
-        match w.parent {
-            Some(parent) => i = parent,
-            None => break,
-        }
-    }
-    steps.reverse();
-    Some(steps)
-}
-
-/// A start in an audio cluster moves to the first neighbour across its
+/// A start in an audio cluster moves to the first neighbor across its
 /// portals that is not one (H3 MCC `0x18025464C`, ODST `0x14082DDA0`).
 fn find_best_initial_cluster(g: &PortalGraph, start: ClusterReference) -> ClusterReference {
     if !g.audio.is_audio(start) {
@@ -500,12 +447,20 @@ impl<'a> Walk<'a> {
     /// first working portal in push order (before the root itself when the
     /// root has more than one), with no volumes; they take the root's
     /// volumes once the root joins at its newest.
+    ///
+    /// The cluster limit and the volume limit both end the build for the view:
+    /// what has joined stays, nothing joins after (Halo 4 Sapien
+    /// `0x140B1B930`, whose 0 ends the loop at `0x140B1BEB0`).
     fn build_region(self) -> VisibilityRegion {
         let mut region = VisibilityRegion { overflowed: self.overflowed, ..VisibilityRegion::default() };
         let limits = &self.rules.limits;
         let mut volume_slots = 0usize;
         let mut index_of: HashMap<ClusterReference, usize> = HashMap::new();
         'walk: for (wi, w) in self.stack.iter().enumerate() {
+            if volume_slots >= limits.volumes {
+                region.overflowed = true;
+                break;
+            }
             let list = &self.by_cluster[&w.cluster];
             let members = (self.rules.seams == SeamMode::RootCluster)
                 .then(|| self.g.seams.members(w.cluster))
@@ -543,7 +498,7 @@ impl<'a> Walk<'a> {
             for &vi in list.iter().rev() {
                 if volume_slots >= limits.volumes {
                     region.overflowed = true;
-                    break;
+                    break 'walk;
                 }
                 let v = &self.stack[vi];
                 if v.killed {
@@ -573,7 +528,7 @@ impl<'a> Walk<'a> {
                     region.clusters[mi] = VisibleCluster { cluster: m, ..seen };
                     continue;
                 }
-                if region.clusters.len() >= limits.region_clusters {
+                if region.clusters.len() >= limits.region_clusters || volume_slots >= limits.volumes {
                     region.overflowed = true;
                     break 'walk;
                 }
@@ -737,7 +692,7 @@ pub(crate) fn convex_hull2d_intersect<'a>(
 }
 
 /// `plane2d_from_points`: the line through two points, normal
-/// `(y1 − y0, x0 − x1)` normalised; `None` for coincident points.
+/// `(y1 − y0, x0 − x1)` normalized; `None` for coincident points.
 fn plane2d_from_points(p0: RealPoint2d, p1: RealPoint2d) -> Option<([f32; 2], f32)> {
     let n = [p1.y - p0.y, p0.x - p1.x];
     let length = (n[0] * n[0] + n[1] * n[1]).sqrt();
@@ -857,6 +812,7 @@ pub(crate) fn convex_hull2d_test_point(points: &[RealPoint2d], p: RealPoint2d, e
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::visibility::visibility_collection::TraversalLimits;
 
     fn pt(x: f32, y: f32) -> RealPoint2d {
         RealPoint2d { x, y }
@@ -904,10 +860,10 @@ mod tests {
         assert!(empty.is_empty());
     }
 
-    /// The region order of a hand-built Reach walk whose working portals
-    /// lead, in push order, into `clusters`. BSP 0's cluster 0 and BSP 1's
-    /// cluster 0 share a seam: root (0, 0), member (1, 0).
-    fn seam_region(clusters: &[u16]) -> VisibilityRegion {
+    /// The region of a hand-built walk whose working portals lead, in push
+    /// order, into `clusters`. BSP 0's cluster 0 and BSP 1's cluster 0 share a
+    /// seam: root (0, 0), member (1, 0).
+    fn seam_region(clusters: &[u16], rules: &VisibilityRules) -> VisibilityRegion {
         use crate::structures::structure_seams::{SeamBspInput, SeamIdentifierInput};
         let at = RealPoint3d { x: 1.0, y: 2.0, z: 3.0 };
         let seam = |bsp, count| SeamBspInput {
@@ -916,7 +872,6 @@ mod tests {
             cluster_seam_indices: (0..count).map(|c| if c == 0 { vec![0] } else { Vec::new() }).collect(),
         };
         let g = PortalGraph { seams: crate::structures::structure_seams::SeamMap::build(&[seam(0, 4), seam(1, 1)], None), ..PortalGraph::default() };
-        let rules = VisibilityRules::for_family(GameFamily::Reach);
         let proj = VisibilityProjection {
             position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
             forward: blam_tags::math::RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
@@ -927,7 +882,7 @@ mod tests {
         };
         let basis = ProjectionBasis::new(&proj);
         let act = PortalActivity::default();
-        let mut walk = Walk::new(&g, &rules, &basis, &act);
+        let mut walk = Walk::new(&g, rules, &basis, &act);
         for (i, &cluster) in clusters.iter().enumerate() {
             let cluster = ClusterReference { bsp: 0, cluster };
             // Disjoint bounds, so nothing merges.
@@ -957,16 +912,28 @@ mod tests {
         let r = |bsp, cluster| ClusterReference { bsp, cluster };
         let order = |region: &VisibilityRegion| region.clusters.iter().map(|c| c.cluster).collect::<Vec<_>>();
         // Root 0 (stack 0 and 2), cluster 1 (stack 1).
-        let region = seam_region(&[0, 1, 0]);
+        let region = seam_region(&[0, 1, 0], &VisibilityRules::REACH);
         assert_eq!(order(&region), [r(1, 0), r(0, 1), r(0, 0)]);
         let root = region.clusters[2];
         let member = region.clusters[0];
         assert_eq!((member.first_volume, member.volume_count), (root.first_volume, root.volume_count));
         assert_eq!(root.volume_count, 2);
         // Control: one working portal of the root.
-        let region = seam_region(&[0, 1]);
+        let region = seam_region(&[0, 1], &VisibilityRules::REACH);
         assert_eq!(order(&region), [r(0, 0), r(1, 0), r(0, 1)]);
         assert_eq!(region.clusters[1].volume_count, region.clusters[0].volume_count);
+    }
+
+    /// No further cluster joins after the last volume (Halo 4 0x140B1B930).
+    #[test]
+    fn the_volume_limit_ends_the_region() {
+        let r = |bsp, cluster| ClusterReference { bsp, cluster };
+        let limits = TraversalLimits { volumes: 2, ..VisibilityRules::HALO4.limits };
+        let region = seam_region(&[1, 2, 0, 3], &VisibilityRules { limits, ..VisibilityRules::HALO4 });
+        let seen: Vec<_> = region.clusters.iter().map(|c| (c.cluster, c.volume_count)).collect();
+        assert_eq!(seen, [(r(0, 1), 1), (r(0, 2), 1)]);
+        assert_eq!(region.volumes.len(), 2);
+        assert!(region.overflowed);
     }
 
     #[test]

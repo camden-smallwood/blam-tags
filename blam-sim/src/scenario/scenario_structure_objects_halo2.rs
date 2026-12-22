@@ -4,7 +4,8 @@
 //! `scenario\scenario_definitions.cpp`: `scenario_structure_objects_sync`
 //! M `0x546670`, `scenario_structure_objects_create` M `0x544370`, called
 //! from `structure_bsp_postprocess` M `0x4C0210` through M `0x546360`; 2-h2
-//! §1.8, 3-h2 §12). No Ares counterpart. Package H2-E.
+//! §1.8, 3-h2 §12). No Ares counterpart. `ScenarioModel::load` runs it for
+//! each BSP, once the BSP's own objects are read.
 //!
 //! Per object type, first the sync over the type's placements whose object
 //! id `source` is `structure`:
@@ -26,20 +27,18 @@
 //! from the environment palette, position and rotation, and the name
 //! matched in `object names` by `scenario object name`.
 
-use blam_tags::TagStruct;
-use blam_tags::tag_files::tag_fields::TagFieldData;
+use blam_tags::{TagFieldData, TagStruct};
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealQuaternion};
 
 use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::{BspPolicy, ObjectIdSource, Placement, PlacementFlags, PlacementSource, ScenarioModel};
-use crate::scenario::scenario_constants::{BspIndex, BspMask};
-use crate::structures::structures::tag_ref_field;
+use crate::scenario::scenario_constants::{BspIndex, BspMask, FIRST_COPIED_ROW, PlacementSlot};
+use crate::scenario::scenario_layers::reference;
 use blam_tags_definitions::runtime::TagReference;
 
 /// One `environment objects` element with its palette entry.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Halo2EnvironmentObject {
-    pub name: String,
+pub(crate) struct Halo2EnvironmentObject {
     pub rotation: RealQuaternion,
     pub translation: RealPoint3d,
     pub definition: Option<TagReference>,
@@ -53,39 +52,28 @@ pub struct Halo2EnvironmentObject {
 /// An object group tag as an object type (`object_type_from_group_tag`
 /// M `0x8D92A0`, Halo 2's table: garbage and projectiles too,
 /// `ida_q_halo2.md` §4).
-pub fn object_type_of_group(tag: u32) -> Option<ObjectType> {
+fn object_type_of_group(tag: u32) -> Option<ObjectType> {
     crate::objects::object_types::object_type_from_group_tag(blam_tags::game::GameId::Halo2, tag.to_be_bytes())
 }
 
 /// An sbsp's `environment objects` with their palette's definitions.
-pub fn read_environment_objects_halo2(root: &TagStruct<'_>) -> Vec<Halo2EnvironmentObject> {
-    let palette: Vec<Option<TagReference>> = root
-        .field("environment object palette")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|e| tag_ref_field(&e, "definition")).collect())
-        .unwrap_or_default();
-    root.field("environment objects")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .map(|e| {
-                    let group = match e.field("exported object type").and_then(|f| f.value()) {
-                        Some(TagFieldData::Tag(t)) => Some(t),
-                        _ => None,
-                    };
-                    Halo2EnvironmentObject {
-                        name: e.read_string("name").unwrap_or_default(),
-                        rotation: e.read_quat("rotation"),
-                        translation: e.read_point3d("translation"),
-                        definition: e.read_int_any("palette_index").and_then(|i| usize::try_from(i).ok()).and_then(|i| palette.get(i).cloned().flatten()),
-                        unique_id: e.read_int_any("unique id").unwrap_or(0) as i32,
-                        exported_type: group.and_then(object_type_of_group),
-                        scenario_object_name: e.read_string("scenario object name").unwrap_or_default(),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+pub(crate) fn read_environment_objects_halo2(root: &TagStruct<'_>) -> Vec<Halo2EnvironmentObject> {
+    let palette: Vec<Option<TagReference>> = root.elements("environment object palette").into_iter().map(|e| reference(e, "definition")).collect();
+    let read = |e: TagStruct<'_>| {
+        let group = match e.field("exported object type").and_then(|f| f.value()) {
+            Some(TagFieldData::Tag(t)) => Some(t),
+            _ => None,
+        };
+        Halo2EnvironmentObject {
+            rotation: e.read_quat("rotation"),
+            translation: e.read_point3d("translation"),
+            definition: e.read_int_any("palette_index").and_then(|i| usize::try_from(i).ok()).and_then(|i| palette.get(i).cloned().flatten()),
+            unique_id: e.read_int_any("unique id").unwrap_or(0) as i32,
+            exported_type: group.and_then(object_type_of_group),
+            scenario_object_name: e.read_string("scenario object name").unwrap_or_default(),
+        }
+    };
+    root.elements("environment objects").into_iter().map(read).collect()
 }
 
 /// A quaternion's yaw, pitch and roll: the angles whose placement matrix
@@ -109,21 +97,9 @@ pub fn euler_of_quaternion(q: RealQuaternion) -> RealEulerAngles3d {
     RealEulerAngles3d { yaw: (-left_x).atan2(forward_x), pitch, roll: (-up[1]).atan2(up[2]) }
 }
 
-/// What the sync did for one BSP.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EnvironmentSync {
-    pub bsp: BspIndex,
-    /// `(placement, environment object)` re-synced.
-    pub resynced: Vec<(u32, usize)>,
-    /// Placements the game deletes (here: `never placed`).
-    pub removed: Vec<u32>,
-    /// `(placement, environment object)` appended.
-    pub appended: Vec<(u32, usize)>,
-}
-
-fn apply(m: &mut ScenarioModel, placement: usize, o: &Halo2EnvironmentObject) {
+fn apply(m: &mut ScenarioModel, placement: PlacementSlot, o: &Halo2EnvironmentObject) {
     let name = m.object_names.iter().position(|n| !o.scenario_object_name.is_empty() && n.name.eq_ignore_ascii_case(&o.scenario_object_name)).map(|i| i as u16);
-    let p = &mut m.placements[placement];
+    let p = m.placements.edit(placement);
     if o.definition.is_some() {
         p.definition.clone_from(&o.definition);
     }
@@ -135,42 +111,29 @@ fn apply(m: &mut ScenarioModel, placement: usize, o: &Halo2EnvironmentObject) {
 }
 
 /// The sync and create for BSP `bsp` (module doc).
-#[allow(clippy::needless_range_loop)]
-pub fn scenario_structure_objects_sync_halo2(m: &mut ScenarioModel, bsp: BspIndex, objects: &[Halo2EnvironmentObject]) -> EnvironmentSync {
-    let mut out = EnvironmentSync { bsp, ..EnvironmentSync::default() };
+pub(crate) fn scenario_structure_objects_sync_halo2(m: &mut ScenarioModel, bsp: BspIndex, objects: &[Halo2EnvironmentObject]) {
     let mut taken = vec![false; objects.len()];
     for t in ObjectType::creation_order(m.game) {
         // The sync.
-        for i in 0..m.placements.len() {
-            let p = &m.placements[i];
-            if p.kind != t || p.id_source != Some(ObjectIdSource::Structure) || p.flags.never_placed {
-                continue;
-            }
+        let from_structure = |p: &Placement| p.kind == t && p.id_source == Some(ObjectIdSource::Structure) && !p.flags.never_placed;
+        let rows: Vec<PlacementSlot> = m.placements.living().filter(|(_, p)| from_structure(p)).map(|(slot, _)| slot).collect();
+        for slot in rows {
+            let p = &m.placements[slot];
             let (origin, unique_id) = (p.origin_bsp, p.unique_id);
             let lock_type = p.flags.lock_type_to_env_object;
             let lock_transform = p.flags.lock_transform_to_env_object;
             match origin {
-                None => {
-                    m.placements[i].flags.never_placed = true;
-                    out.removed.push(i as u32);
-                }
+                None => m.placements.edit(slot).flags.never_placed = true,
                 Some(b) if b == bsp => {
                     let found = objects.iter().enumerate().find(|(k, o)| !taken[*k] && o.unique_id as u32 == unique_id).map(|(k, _)| k);
                     match found {
                         Some(k) if !lock_type || objects[k].exported_type.is_none() || objects[k].exported_type == Some(t) => {
                             taken[k] = true;
-                            apply(m, i, &objects[k]);
-                            out.resynced.push((i as u32, k));
+                            apply(m, slot, &objects[k]);
                         }
-                        Some(_) => {
-                            // Retyped: deleted here, re-created as its new type.
-                            m.placements[i].flags.never_placed = true;
-                            out.removed.push(i as u32);
-                        }
-                        None if lock_type || lock_transform => {
-                            m.placements[i].flags.never_placed = true;
-                            out.removed.push(i as u32);
-                        }
+                        // Retyped: deleted here, re-created as its new type.
+                        Some(_) => m.placements.edit(slot).flags.never_placed = true,
+                        None if lock_type || lock_transform => m.placements.edit(slot).flags.never_placed = true,
                         None => {}
                     }
                 }
@@ -183,9 +146,8 @@ pub fn scenario_structure_objects_sync_halo2(m: &mut ScenarioModel, bsp: BspInde
                 continue;
             }
             taken[k] = true;
-            let index = m.placements.len();
-            let block_index = m.placements.iter().filter(|p| p.kind == t).count() as u32;
-            m.placements.push(Placement {
+            let block_index = FIRST_COPIED_ROW + m.placements.slots() as u32;
+            let slot = m.placements.push(Placement {
                 kind: t,
                 definition: o.definition.clone(),
                 name: None,
@@ -213,12 +175,18 @@ pub fn scenario_structure_objects_sync_halo2(m: &mut ScenarioModel, bsp: BspInde
                 bsp_policy: BspPolicy::Default,
                 block_index,
                 bounds: None,
+                palette: None,
+                editing_bsp: None,
+                stored_pose: None,
+                light_airprobe: None,
+                lightmap_policy: None,
+                light_channels: u32::MAX,
+                sound: None,
+                gone: false,
             });
-            apply(m, index, o);
-            out.appended.push((index as u32, k));
+            apply(m, slot, o);
         }
     }
-    out
 }
 
 #[cfg(test)]

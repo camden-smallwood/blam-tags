@@ -1,6 +1,8 @@
 //! Zone sets: Sapien's postprocess and its initial selection (Ares
 //! `scenario/scenario_zone_sets.cpp`). Halo CE and Halo 2 have no zone sets:
-//! BSP 0. Owned by package E-A.
+//! BSP 0.
+
+use std::sync::Arc;
 
 use crate::scenario::scenario::{ScenarioModel, ZoneSet};
 use crate::scenario::scenario_constants::{BspIndex, BspMask, ZoneSetIndex};
@@ -61,10 +63,11 @@ pub fn scenario_postprocess_zone_sets(m: &mut ScenarioModel, mode: ZoneSetMode) 
         return;
     }
     let valid = valid_bsps(m);
-    for z in &mut m.zone_sets {
+    let zone_sets = Arc::make_mut(&mut m.zone_sets);
+    for z in zone_sets.iter_mut() {
         z.bsps = BspMask(z.bsps.0 & valid.0);
     }
-    m.zone_sets.retain(|z| {
+    zone_sets.retain(|z| {
         if z.bsps.is_empty() || z.internal {
             return false;
         }
@@ -73,14 +76,14 @@ pub fn scenario_postprocess_zone_sets(m: &mut ScenarioModel, mode: ZoneSetMode) 
         }
         true
     });
-    if m.zone_sets.is_empty() {
+    if zone_sets.is_empty() {
         for b in valid.iter() {
             let name = m.bsps[b as usize]
                 .structure
                 .as_ref()
                 .map(|r| r.path.rsplit('\\').next().unwrap_or(&r.path).to_owned())
                 .unwrap_or_default();
-            m.zone_sets.push(ZoneSet { name, bsps: BspMask::single(b), internal: true, ..ZoneSet::default() });
+            zone_sets.push(ZoneSet { name, bsps: BspMask::single(b), internal: true, ..ZoneSet::default() });
         }
     }
 }
@@ -124,8 +127,8 @@ fn has_word_all(name: &str) -> bool {
 pub fn sapien_initial_selection(m: &ScenarioModel) -> BspSelection {
     match m.family {
         GameFamily::Halo1 | GameFamily::Halo2 => BspSelection::SingleBsp(0),
-        _ if m.zone_sets.is_empty() => BspSelection::SingleBsp(0),
-        _ => BspSelection::ZoneSet(0),
+        GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4 if m.zone_sets.is_empty() => BspSelection::SingleBsp(0),
+        GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4 => BspSelection::ZoneSet(0),
     }
 }
 

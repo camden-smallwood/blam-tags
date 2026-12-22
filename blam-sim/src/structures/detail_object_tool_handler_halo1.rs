@@ -1,16 +1,16 @@
 //! Where the preview stands a collection's detail objects: on Sapien's
-//! lattice, as its brush (`sub_426830`) paints them.
+//! lattice, as its brush (0x426830) paints them.
 //!
 //! Sapien snaps the brush to a lattice of 255 steps an 8-unit cell
-//! (`sub_424710`), keeps a point by the brush's density, and gives each kept
+//! (0x424710), keeps a point by the brush's density, and gives each kept
 //! one the type chosen in its dialog and a frame of that type's sequence at
 //! random (`HIWORD(lcg) % sprites`). The instance keeps four bits of the
 //! frame, and the game draws `frame % count` of the sequence.
 
-use crate::math::random_math::Random;
-use crate::decorators::decorator_placement_reach::Layout;
 use super::detail_object_definitions_halo1::HaloCeCollection;
 use super::structure_detail_objects_halo1::detail_object_color;
+use crate::decorators::decorator_placement_reach::Layout;
+use crate::math::random_math::Random;
 
 /// The lattice's step: an 8-unit cell in 255 steps.
 pub const LATTICE: f32 = 8.0 / 255.0;
@@ -33,6 +33,9 @@ pub fn scatter_halo_ce(
     collection: &HaloCeCollection,
     layout: Layout,
 ) -> Vec<Instance> {
+    if collection.types.is_empty() {
+        return Vec::new();
+    }
     let mut random = Random(layout.seed);
     let steps = ((layout.size / LATTICE) as i64).max(1);
     let half = steps / 2;
@@ -41,7 +44,7 @@ pub fn scatter_halo_ce(
     let points = usize::try_from(steps.saturating_mul(steps)).unwrap_or(usize::MAX);
     let mut taken = std::collections::HashSet::new();
     let mut instances = Vec::with_capacity(layout.count.min(points));
-    // The bake's colour buffer, from one object to the next.
+    // The bake's color buffer, from one object to the next.
     let mut mixed = [0.0; 3];
     while instances.len() < layout.count.min(points) {
         let point = [
@@ -64,7 +67,7 @@ pub fn scatter_halo_ce(
             // What the instance keeps of Sapien's pick, then the game's own.
             ((random.bits() as usize % sprites) & 0xF) % sprites
         };
-        // Sapien's one draw of its colour's place between least and most.
+        // Sapien's one draw of its color's place between least and most.
         let color = detail_object_color(&collection.types[type_index], random.next(), layout.light, &mut mixed);
         instances.push(Instance {
             type_index,

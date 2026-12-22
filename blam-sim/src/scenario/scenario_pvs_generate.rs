@@ -2,7 +2,8 @@
 //! closed), the attached and visible sky per cluster, the audio clusters,
 //! the BSP checksums and the version, as Halo 3 MCC tool's
 //! `scenario_pvs_builder.cpp` computes them (no Ares counterpart: Ares'
-//! `scenario_pvs_builder.h` is empty). Owned by package P3-G.
+//! `scenario_pvs_builder.h` is empty). It takes seconds on a large zone set:
+//! a worker runs it, never the thread that draws.
 //!
 //! The builder (tool `0x140991EF0`, run at zone-set activation `0x140891D70`
 //! and by the lightmapper's zone-set pass `0x140228200`):
@@ -26,7 +27,7 @@
 //!    attached sky is the cluster's own `scenario sky index`; the visible
 //!    sky is the sky with the most weight among the (at most 8) skies in the
 //!    cluster's row, after five rounds of weight flowing from each portal
-//!    neighbour by 0.025 × the portal's signed area; an index past the
+//!    neighbor by 0.025 × the portal's signed area; an index past the
 //!    scenario's skies becomes the BSP's `default sky`. Run as a tool
 //!    command (`byte_1588F4F93`, set by tool's command start-up
 //!    `0x14084F090`), the attached sky is then overwritten with the visible
@@ -44,21 +45,25 @@
 //! audio blocks, Halo 4 (and H2AMP) rows only; see [`zone_set_pvs_generate`]
 //! for what is generated per game.
 
-use blam_tags::{TagFile, TagStruct};
+use std::sync::Arc;
+
 use blam_tags::game::GameId;
 use blam_tags::math::RealPlane3d;
-use blam_tags::{TagFieldData, TagStructMut};
+use blam_tags::math::real_math::minus;
+use blam_tags::{TagFieldData, TagFile, TagStruct, TagStructMut};
 use blam_tags_definitions::structures::structure_bsp_definitions::ClusterPortal;
 
-use crate::physics::collisions::{BspCollision, LeafLocator, LevelCollision};
+use crate::game::game_rules::GameRules;
+use crate::physics::collisions::{LeafLocator, LevelCollision};
+use crate::scenario::scenario::CutsceneFlag;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
-use blam_tags::game::GameFamily;
-use crate::scenario::scenario_pvs::{CutsceneFlagInput, StoredBspPvs, StoredZoneSetPvs, rebuild_audio_clusters};
+use crate::scenario::scenario_pvs::{NestedRows, ZoneSetPvs, rebuild_audio_clusters};
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::structures::structure_seams::{SeamMap, SeamMapping};
-use crate::tag_files::{BackendTags, decode_block};
-use crate::visibility::visibility_collection::{Portal, PortalGraph, portal_graph_build_with};
-use blam_tags::math::real_math::minus;
+use crate::structures::structure_seams::SeamMap;
+use crate::structures::structures::StructureBspModel;
+use crate::tag_files::{TagLoadError, Tags, decode_block};
+use crate::visibility::structure_visibility::{StructureVisibility, portal_graph};
+use crate::visibility::visibility_collection::{Portal, PortalGraph, SeamMode};
 
 /// `k_maximum_skies_visible_per_cluster` (tool `0x14098F620`: "cluster
 /// #%d#%d can see more than %d skies").
@@ -101,7 +106,7 @@ pub struct PvsGenerateInputs {
     /// Each BSP's `default sky`.
     pub default_skies: Vec<(BspIndex, Option<i16>)>,
     /// For the audio clusters (Halo 3, ODST, game context).
-    pub cutscene_flags: Vec<CutsceneFlagInput>,
+    pub cutscene_flags: Vec<CutsceneFlag>,
     pub context: PvsBuildContext,
 }
 
@@ -111,7 +116,7 @@ pub struct PvsGenerateInputs {
 pub struct GeneratedZoneSetPvs {
     /// The tables. `device_maps` is empty (see the module docs); the writer
     /// keeps the stored ones.
-    pub pvs: StoredZoneSetPvs,
+    pub pvs: ZoneSetPvs,
     /// Clusters whose doors-open flood met a one-way portal it could not
     /// cross (the cluster's runtime flag 1; their rows are not symmetrized).
     pub one_way_clusters: Vec<ClusterReference>,
@@ -123,50 +128,29 @@ pub struct GeneratedZoneSetPvs {
     pub audio_rebuilt: bool,
 }
 
-/// The PVS version the game accepts as current: Halo 3 8 (tool
-/// `0x140991EF0` writes 8), ODST 9, Reach 11 (see
-/// [`crate::scenario::scenario_pvs::zone_set_pvs_validity`]).
-pub fn zone_set_pvs_version(game: GameId) -> i16 {
-    match game {
-        GameId::Halo3 => 8,
-        GameId::Halo3Odst => 9,
-        _ => 11,
-    }
-}
-
 /// Each portal's `plane index` in a structure BSP's root.
 pub fn portal_plane_indices(game: GameId, bsp_root: TagStruct<'_>) -> Vec<i32> {
     let (portals, _) = decode_block::<ClusterPortal>(bsp_root, "cluster portals", game);
     portals.iter().map(|p| p.plane_index).collect()
 }
 
-/// Generate the zone-set PVS of `g`'s BSPs (built for the zone set, e.g. by
-/// [`crate::visibility::visibility_collection::portal_graph_build_with`]
-/// with no stored PVS; a stored one applied to it is ignored).
+/// Generate the zone-set PVS of `g`'s BSPs (built for the zone set by
+/// [`portal_graph`] with no PVS; the rows of one joined to it are ignored).
+/// The version is the one the game accepts as current: Halo 3 8 (tool
+/// `0x140991EF0` writes 8), ODST 9, Reach onward 11.
 ///
 /// Per game: Halo 3 and ODST generate everything the block holds but the
 /// door map (audio only in the game context); Reach the rows and skies (its
 /// `bsp cluster mapings` are not generated: the writer keeps them); Halo 4
 /// and H2AMP the rows. Halo CE and Halo 2 have no zone-set PVS: `None`.
 pub fn zone_set_pvs_generate(g: &PortalGraph, inputs: &PvsGenerateInputs, loc: Option<&dyn LeafLocator>) -> Option<GeneratedZoneSetPvs> {
-    let game = inputs.game.unwrap_or(GameId::Halo3);
-    let family = game.family()?;
-    if matches!(family, GameFamily::Halo1 | GameFamily::Halo2) {
-        return None;
-    }
-    let builder = Builder::new(g, inputs);
+    let rules = GameRules::of(inputs.game.or(Some(GameId::Halo3))).visibility;
+    let version = rules.pvs_version?;
+    let builder = Builder::new(g, inputs, rules.seams);
     let (open, closed, one_way, door) = builder.rows();
+    let checksums = g.bsps.iter().map(|b| b.import_checksum.unwrap_or(0)).collect();
     let mut out = GeneratedZoneSetPvs {
-        pvs: StoredZoneSetPvs {
-            mask: g.mask(),
-            version: zone_set_pvs_version(game),
-            empty_debug: false,
-            checksums: g.bsps.iter().map(|b| b.import_checksum.unwrap_or(0)).collect(),
-            bsps: (0..g.bsps.len())
-                .map(|slot| StoredBspPvs { cluster_pvs: open[slot].clone(), cluster_pvs_doors_closed: closed[slot].clone(), ..StoredBspPvs::default() })
-                .collect(),
-            device_maps: Vec::new(),
-        },
+        pvs: ZoneSetPvs::of_rows(g.mask(), version, checksums, &open, &closed),
         ..GeneratedZoneSetPvs::default()
     };
     for (slot, b) in g.bsps.iter().enumerate() {
@@ -180,22 +164,13 @@ pub fn zone_set_pvs_generate(g: &PortalGraph, inputs: &PvsGenerateInputs, loc: O
             }
         }
     }
-    if matches!(family, GameFamily::Halo3 | GameFamily::Reach) {
+    if rules.weighted_sky {
         let (attached, visible, overflows) = builder.skies(&open);
-        for (slot, b) in out.pvs.bsps.iter_mut().enumerate() {
-            b.attached_sky.clone_from(&attached[slot]);
-            b.visible_sky.clone_from(&visible[slot]);
-        }
+        out.pvs.skies = g.bsps.iter().zip(attached.into_iter().zip(visible)).map(|(b, (attached, visible))| (b.index, attached, visible)).collect();
         out.sky_overflows = overflows;
     }
-    if family == GameFamily::Halo3 && inputs.context == PvsBuildContext::Game {
-        let audio = rebuild_audio_clusters(g, &inputs.cutscene_flags, loc);
-        for (slot, b) in g.bsps.iter().enumerate() {
-            if let Some(a) = audio.bsps.iter().find(|a| a.bsp == b.index) {
-                out.pvs.bsps[slot].audio_bits.clone_from(&a.bits);
-                out.pvs.bsps[slot].audio_neighbors.clone_from(&a.neighbors);
-            }
-        }
+    if rules.audio && inputs.context == PvsBuildContext::Game {
+        out.pvs.audio = rebuild_audio_clusters(g, &inputs.cutscene_flags, loc);
         out.audio_rebuilt = true;
     }
     Some(out)
@@ -205,10 +180,6 @@ pub fn zone_set_pvs_generate(g: &PortalGraph, inputs: &PvsGenerateInputs, loc: O
 // The flow.
 
 type Point = [f32; 3];
-
-/// `[bsp slot][cluster]` → bit words over `[bsp slot]` (a `s_scenario_pvs_row`
-/// per cluster).
-type Rows = Vec<Vec<Vec<Vec<u32>>>>;
 
 /// A portal winding (`s_pvs_portal_winding`, 12 + 256 × 12 bytes): the plane
 /// by index in its BSP, the side it is seen from, and its points.
@@ -257,8 +228,8 @@ struct Builder<'a> {
     g: &'a PortalGraph,
     inputs: &'a PvsGenerateInputs,
     counts: Vec<usize>,
-    /// Reach and Halo 4: the seam table after Reach's extra matching.
-    reach_seams: Option<Vec<SeamMapping>>,
+    /// Reach and Halo 4: the seams after Reach's extra matching.
+    reach_seams: Option<SeamMap>,
 }
 
 /// The flow state of one source cluster (`0x14098E5A0`'s locals).
@@ -272,9 +243,11 @@ struct Flow {
 }
 
 impl<'a> Builder<'a> {
-    fn new(g: &'a PortalGraph, inputs: &'a PvsGenerateInputs) -> Builder<'a> {
-        let family = inputs.game.and_then(GameId::family);
-        let reach_seams = matches!(family, Some(GameFamily::Reach | GameFamily::Halo4)).then(|| reach_seam_table(&g.seams));
+    fn new(g: &'a PortalGraph, inputs: &'a PvsGenerateInputs, seams: SeamMode) -> Builder<'a> {
+        let reach_seams = match seams {
+            SeamMode::RootCluster => Some(reach_seam_table(&g.seams)),
+            SeamMode::CopyToMatched => None,
+        };
         Builder { g, inputs, counts: g.bsps.iter().map(|b| b.clusters.len()).collect(), reach_seams }
     }
 
@@ -309,14 +282,16 @@ impl<'a> Builder<'a> {
     /// zone set's `connected clusters`, the cluster first and then the
     /// clusters attached to it, breadth first
     /// (`structure_seams_connected_cluster_references_compute`, Reach MCC
-    /// `0x140B50160`, read through `..._get` `0x140B50240`).
+    /// `0x140B50160`, read through `..._get` `0x140B50240`; one cluster's
+    /// attached ones `structure_seams_attached_cluster_references_compute`
+    /// `0x140B4E7C0`, Halo 3's rule).
     fn seam_refs(&self, slot: usize, c: u16, include: bool) -> Vec<(usize, u16)> {
         let r = ClusterReference { bsp: self.g.bsps[slot].index, cluster: c };
-        let refs = if let Some(table) = &self.reach_seams {
+        let refs = if let Some(seams) = &self.reach_seams {
             let mut set = vec![r];
             let mut i = 0;
             while i < set.len() {
-                for next in attached_clusters(table, &self.g.seams, set[i]) {
+                for next in seams.connected_cluster_references(set[i], false) {
                     if !set.contains(&next) {
                         set.push(next);
                     }
@@ -356,10 +331,10 @@ impl<'a> Builder<'a> {
     /// The rows, doors open and closed, after the fix-up, and the one-way
     /// and door flags per cluster (`0x140990FF0`, `0x140991920`).
     #[allow(clippy::type_complexity)]
-    fn rows(&self) -> (Rows, Rows, Vec<Vec<bool>>, Vec<Vec<bool>>) {
+    fn rows(&self) -> (NestedRows, NestedRows, Vec<Vec<bool>>, Vec<Vec<bool>>) {
         let n = self.g.bsps.len();
-        let mut open: Rows = vec![Vec::new(); n];
-        let mut closed: Rows = vec![Vec::new(); n];
+        let mut open: NestedRows = vec![Vec::new(); n];
+        let mut closed: NestedRows = vec![Vec::new(); n];
         let mut one_way = vec![Vec::new(); n];
         let mut door = vec![Vec::new(); n];
         for slot in 0..n {
@@ -383,7 +358,7 @@ impl<'a> Builder<'a> {
                     if one_way[slot][b as usize] {
                         continue;
                     }
-                    let test = |rows: &Rows, from: u16, to: u16| rows[slot][from as usize][slot].get(to as usize / 32).is_some_and(|w| w & (1 << (to % 32)) != 0);
+                    let test = |rows: &NestedRows, from: u16, to: u16| rows[slot][from as usize][slot].get(to as usize / 32).is_some_and(|w| w & (1 << (to % 32)) != 0);
                     if test(&open, a, b) && !test(&open, b, a) {
                         open[slot][a as usize][slot][b as usize / 32] &= !(1 << (b % 32));
                     }
@@ -515,7 +490,7 @@ impl<'a> Builder<'a> {
     /// Attached and visible sky per cluster per slot, and the clusters that
     /// see too many skies.
     #[allow(clippy::type_complexity)]
-    fn skies(&self, open: &Rows) -> (Vec<Vec<Option<i16>>>, Vec<Vec<Option<i16>>>, Vec<ClusterReference>) {
+    fn skies(&self, open: &NestedRows) -> (Vec<Vec<Option<i16>>>, Vec<Vec<Option<i16>>>, Vec<ClusterReference>) {
         let n = self.g.bsps.len();
         let sky_of = |slot: usize, c: usize| self.g.bsps[slot].clusters[c].bsp_sky;
         // The skies each cluster's row reaches, in BSP and cluster order.
@@ -622,7 +597,7 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// Reach's seam table (`structure_seams_connect`, Reach MCC `0x140B4F0B0`,
+/// The seams with Reach's table (`structure_seams_connect`, Reach MCC `0x140B4F0B0`,
 /// read from its disassembly: Hex-Rays does not decompile it): Halo 3's
 /// matching within 0.2 units, then two extra steps:
 ///
@@ -631,9 +606,9 @@ impl<'a> Builder<'a> {
 /// 2. "matching structure seams with expanded distance": the closest pair
 ///    of a second-side-only and a first-side-only entry, closer than 13 units
 ///    (distance squared below 169), is merged into one entry, repeatedly.
-fn reach_seam_table(seams: &SeamMap) -> Vec<SeamMapping> {
-    let mut table = seams.seams.clone();
-    for mapping in &mut table {
+fn reach_seam_table(seams: &SeamMap) -> SeamMap {
+    let mut table = seams.clone();
+    for mapping in &mut table.seams {
         let matched: Vec<u16> = mapping.clusters.iter().filter(|m| m.clusters[0].is_some()).filter_map(|m| m.clusters[1]).collect();
         mapping.clusters.retain(|m| m.clusters[0].is_some() || m.clusters[1].is_none_or(|c| !matched.contains(&c)));
         loop {
@@ -662,48 +637,8 @@ fn reach_seam_table(seams: &SeamMap) -> Vec<SeamMapping> {
     table
 }
 
-/// `structure_seams_attached_cluster_references_compute` (Reach MCC
-/// `0x140B4E7C0`, Halo 3's rule) over a seam table: matched partners, and
-/// where `c`'s entry has none, every partnerless entry of the other side.
-fn attached_clusters(table: &[SeamMapping], seams: &SeamMap, c: ClusterReference) -> Vec<ClusterReference> {
-    let mut out = Vec::new();
-    let Some(seam_indices) = seams.cluster_seam_indices.get(&c.bsp).and_then(|v| v.get(c.cluster as usize)) else { return out };
-    let push = |out: &mut Vec<ClusterReference>, r: ClusterReference| {
-        if !out.contains(&r) {
-            out.push(r);
-        }
-    };
-    for &seam_index in seam_indices {
-        let Some(mapping) = table.get(seam_index as usize) else { continue };
-        let above = usize::from(mapping.bsps[1] == Some(c.bsp));
-        if mapping.bsps[above] != Some(c.bsp) {
-            continue;
-        }
-        let Some(other_bsp) = mapping.bsps[1 - above] else { continue };
-        let mut unmatched = false;
-        for m in &mapping.clusters {
-            if m.clusters[above] == Some(c.cluster) {
-                match m.clusters[1 - above] {
-                    Some(o) => push(&mut out, ClusterReference { bsp: other_bsp, cluster: o }),
-                    None => unmatched = true,
-                }
-            }
-        }
-        if unmatched {
-            for m in &mapping.clusters {
-                if m.clusters[above].is_none()
-                    && let Some(o) = m.clusters[1 - above]
-                {
-                    push(&mut out, ClusterReference { bsp: other_bsp, cluster: o });
-                }
-            }
-        }
-    }
-    out
-}
-
 /// `0x14098DC60`: weight flowing into `c`'s skies from the same skies of its
-/// neighbour `o`, by 0.025 × the portal's area.
+/// neighbor `o`, by 0.025 × the portal's area.
 fn transfer(lists: &[Vec<Vec<i16>>], weights: &[Vec<Vec<f32>>], accum: &mut [Vec<Vec<f32>>], c: (usize, usize), o: (usize, usize), area: f32) {
     let Some(theirs) = lists.get(o.0).and_then(|b| b.get(o.1)) else { return };
     let ours = &lists[c.0][c.1];
@@ -917,7 +852,7 @@ pub enum PvsWriteError {
 /// the game has are replaced; `portal=>device mapping` (and Reach's and Halo
 /// 4's `bsp cluster mapings`) are kept. Blocks a game lacks are skipped.
 /// Returns the `zone set pvs` element written.
-pub fn zone_set_pvs_write(root: &mut TagStructMut<'_>, zone_set: usize, generated: &StoredZoneSetPvs) -> Result<usize, PvsWriteError> {
+pub fn zone_set_pvs_write(root: &mut TagStructMut<'_>, zone_set: usize, generated: &ZoneSetPvs) -> Result<usize, PvsWriteError> {
     let index = {
         let r = root.as_ref();
         let zs = r.field("zone sets").and_then(|f| f.as_block()).ok_or(PvsWriteError::MissingBlock("zone sets"))?;
@@ -952,18 +887,31 @@ pub fn zone_set_pvs_write(root: &mut TagStructMut<'_>, zone_set: usize, generate
     if let Some(mut f) = e.field_mut("structure bsp pvs")
         && let Some(mut bsps) = f.as_block_mut()
     {
-        bsps.resize(generated.bsps.len());
-        for (slot, b) in generated.bsps.iter().enumerate() {
+        bsps.resize(generated.mask.iter().count());
+        for (slot, bsp) in generated.mask.iter().enumerate() {
             let Some(mut be) = bsps.element_mut(slot) else { continue };
-            write_rows(&mut be, "cluster pvs", &b.cluster_pvs);
-            write_rows(&mut be, "cluster pvs doors closed", &b.cluster_pvs_doors_closed);
-            write_skies(&mut be, "attached sky indices", &b.attached_sky);
-            write_skies(&mut be, "visible sky indices", &b.visible_sky);
+            write_rows(&mut be, "cluster pvs", generated, bsp, false);
+            write_rows(&mut be, "cluster pvs doors closed", generated, bsp, true);
+            let (attached, visible) = generated
+                .skies
+                .iter()
+                .find(|(b, _, _)| *b == bsp)
+                .map(|(_, attached, visible)| (attached.as_slice(), visible.as_slice()))
+                .unwrap_or_default();
+            write_skies(&mut be, "attached sky indices", attached);
+            write_skies(&mut be, "visible sky indices", visible);
             // Tool leaves the overflow vector empty (sized, then emptied).
             write_ints(&mut be, "mutiple skies visible bitvector", "bitvector", std::iter::empty());
             if be.as_ref().field("cluster audio bitvector").is_some() {
-                write_ints(&mut be, "cluster audio bitvector", "bitvector", b.audio_bits.iter().map(|&w| w as i32 as i64));
-                write_neighbors(&mut be, &b.audio_neighbors);
+                let (bits, neighbors) = generated
+                    .audio
+                    .bsps
+                    .iter()
+                    .find(|a| a.bsp == bsp)
+                    .map(|a| (a.bits.as_slice(), a.neighbors.as_slice()))
+                    .unwrap_or_default();
+                write_ints(&mut be, "cluster audio bitvector", "bitvector", bits.iter().map(|&w| w as i32 as i64));
+                write_neighbors(&mut be, neighbors);
             }
         }
     }
@@ -1005,18 +953,20 @@ fn write_ints(e: &mut TagStructMut<'_>, block: &str, field: &str, values: impl I
     }
 }
 
-/// `cluster pvs[]` → `cluster pvs bit vectors[]` → `bits[]` → `dword`.
-fn write_rows(e: &mut TagStructMut<'_>, block: &str, rows: &[Vec<Vec<u32>>]) {
+/// The rows of `bsp`'s clusters: `cluster pvs[]` → `cluster pvs bit vectors[]`
+/// → `bits[]` → `dword`.
+fn write_rows(e: &mut TagStructMut<'_>, block: &str, pvs: &ZoneSetPvs, bsp: BspIndex, doors_closed: bool) {
     let Some(mut f) = e.field_mut(block) else { return };
     let Some(mut clusters) = f.as_block_mut() else { return };
-    clusters.resize(rows.len());
-    for (c, per_bsp) in rows.iter().enumerate() {
+    clusters.resize(pvs.cluster_count(bsp));
+    for c in 0..pvs.cluster_count(bsp) {
         let Some(mut ce) = clusters.element_mut(c) else { continue };
         let Some(mut f) = ce.field_mut("cluster pvs bit vectors") else { continue };
         let Some(mut bsps) = f.as_block_mut() else { continue };
-        bsps.resize(per_bsp.len());
-        for (s, words) in per_bsp.iter().enumerate() {
+        bsps.resize(pvs.mask.iter().count());
+        for (s, to) in pvs.mask.iter().enumerate() {
             if let Some(mut be) = bsps.element_mut(s) {
+                let words = pvs.row_words(ClusterReference { bsp, cluster: c as u16 }, to, doors_closed);
                 write_ints(&mut be, "bits", "dword", words.iter().map(|&w| w as i32 as i64));
             }
         }
@@ -1036,13 +986,6 @@ fn write_neighbors(e: &mut TagStructMut<'_>, neighbors: &[Vec<u8>]) {
         write_ints(&mut el, "clusters", "cluster indices", list.iter().map(|&n| n as i8 as i64));
     }
 }
-
-/// The BSP mask of a generated PVS's slots, for callers that index by slot.
-pub fn generated_bsps(pvs: &StoredZoneSetPvs) -> Vec<BspIndex> {
-    let mask: BspMask = pvs.mask;
-    mask.iter().collect()
-}
-
 
 /// The zone sets of a scenario `document`.
 pub fn zone_set_count(document: &TagFile) -> usize {
@@ -1072,37 +1015,26 @@ pub struct ZoneSetsPvsWritten {
 }
 
 /// Each of `zone_sets`' PVS generated from scenario `document` and its BSPs
-/// read through `provider` ([`zone_set_pvs_generate`] over the portal graph),
-/// written into a copy by [`zone_set_pvs_write`]. Refused (nothing
-/// generated) for a zone set past the block, one with no BSPs or whose BSPs
-/// would not read, and a game without a zone-set PVS (Halo CE and Halo 2).
-pub fn zone_sets_pvs_generate(document: &TagFile, game: GameId, provider: &BackendTags, zone_sets: &[usize]) -> Result<ZoneSetsPvsWritten, String> {
+/// from `tags` ([`zone_set_pvs_generate`] over the portal graph), written into
+/// a copy by [`zone_set_pvs_write`]. Refused (nothing generated) for a zone
+/// set past the block, one with no BSPs or whose BSPs would not read, and a
+/// game without a zone-set PVS (Halo CE and Halo 2). For a worker: see the
+/// module docs.
+pub fn zone_sets_pvs_generate(document: &TagFile, game: GameId, tags: &Tags, zone_sets: &[usize]) -> Result<ZoneSetsPvsWritten, String> {
     let root = document.root();
     let count = zone_set_count(document);
-    let bsp_paths: Vec<Option<(String, String)>> = root
-        .field("structure bsps")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .map(|e| e.read_tag_ref_path("structure bsp").filter(|p| !p.is_empty()).map(|p| ("scenario_structure_bsp".to_owned(), p)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let sky_count = root.field("skies").and_then(|f| f.as_block()).map_or(0, |b| b.len());
-    let default_skies: Vec<(BspIndex, Option<i16>)> = root
-        .field("structure bsps")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().enumerate().map(|(i, e)| (i as BspIndex, e.field("default sky").map(|_| e.read_block_index("default sky")).filter(|&s| s >= 0))).collect())
-        .unwrap_or_default();
-    let cutscene_flags: Vec<CutsceneFlagInput> = root
-        .field("cutscene flags")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .map(|e| CutsceneFlagInput { name: e.read_string_id("name").or_else(|| e.read_string("name")).unwrap_or_default(), position: e.read_point3d("position") })
-                .collect()
-        })
-        .unwrap_or_default();
+    let scenario_bsps = root.elements("structure bsps");
+    let sky_count = root.elements("skies").len();
+    let default_skies: Vec<(BspIndex, Option<i16>)> = scenario_bsps
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (i as BspIndex, e.index("default sky").and_then(|s| i16::try_from(s).ok())))
+        .collect();
+    let cutscene_flags: Vec<CutsceneFlag> = root
+        .elements("cutscene flags")
+        .iter()
+        .map(|e| CutsceneFlag { name: e.string_id("name").to_owned(), position: e.read_point3d("position"), ..CutsceneFlag::default() })
+        .collect();
     let original_len = root.field("zone set pvs").and_then(|f| f.as_block()).map_or(0, |b| b.len());
     let mut copy = document.clone();
     let mut written: Vec<usize> = Vec::new();
@@ -1112,35 +1044,37 @@ pub fn zone_sets_pvs_generate(document: &TagFile, game: GameId, provider: &Backe
             return Err(format!("zone set {zone_set} is past the scenario's {count}"));
         }
         let mask = zone_set_mask(document.root(), zone_set).ok_or_else(|| format!("zone set {zone_set} names no BSPs"))?;
-        let mut bsps: Vec<(BspIndex, TagFile)> = Vec::new();
+        let mut structures: Vec<(BspIndex, Arc<StructureVisibility>)> = Vec::new();
+        let mut plane_indices = Vec::new();
         let mut collision = LevelCollision::default();
-        for (i, path) in bsp_paths.iter().enumerate() {
-            let i = i as BspIndex;
-            if !mask.contains(i) {
-                continue;
+        for i in mask.iter() {
+            let Some(structure) = scenario_bsps.get(usize::from(i)).and_then(|e| e.reference("structure bsp")) else { continue };
+            let address = ("scenario_structure_bsp", structure.name);
+            let refused = |e: TagLoadError| format!("zone set {zone_set}: BSP {i} {}: {e}", structure.name);
+            let model = tags.runtime::<StructureBspModel>(address, &()).map_err(refused)?;
+            let raw = tags.raw(address).map_err(refused)?;
+            if model.parts.collision.structure.planes.is_empty() {
+                return Err(format!("zone set {zone_set}: BSP {i} {}: its collision could not be read", structure.name));
             }
-            let Some((group, path)) = path else { continue };
-            let tag = provider.read_tag(group, path).map_err(|e| format!("zone set {zone_set}: BSP {i} {path}: {e}"))?;
-            let bsp = BspCollision::from_structure_bsp(i, tag.root(), game).map_err(|e| format!("zone set {zone_set}: BSP {i} {path}: {e:?}"))?;
-            collision.insert(bsp);
-            bsps.push((i, tag));
+            plane_indices.push((i, portal_plane_indices(game, raw.root())));
+            collision.insert(i, model.parts.collision.clone());
+            structures.push((i, model.parts.visibility.clone()));
         }
-        if bsps.is_empty() {
+        if structures.is_empty() {
             return Err(format!("zone set {zone_set} loads no BSP"));
         }
-        let planes = |i: BspIndex| collision.bsp(i).map_or(&[][..], |b| b.structure.planes.as_slice());
-        let graph_inputs: Vec<(BspIndex, TagStruct<'_>, &[RealPlane3d])> = bsps.iter().map(|(i, t)| (*i, t.root(), planes(*i))).collect();
-        let graph = portal_graph_build_with(game, &graph_inputs, None, None);
+        let bsps: Vec<(BspIndex, &StructureVisibility)> = structures.iter().map(|(i, structure)| (*i, &**structure)).collect();
+        let graph = portal_graph(GameRules::of(Some(game)).visibility, &bsps, None, None);
         let inputs = PvsGenerateInputs {
             game: Some(game),
-            plane_indices: bsps.iter().map(|(i, t)| (*i, portal_plane_indices(game, t.root()))).collect(),
+            plane_indices,
             sky_count,
             default_skies: default_skies.clone(),
             cutscene_flags: cutscene_flags.clone(),
             context: PvsBuildContext::Game,
         };
         let generated = zone_set_pvs_generate(&graph, &inputs, Some(&collision)).ok_or_else(|| format!("{game:?} has no zone-set PVS"))?;
-        let clusters: usize = generated.pvs.bsps.iter().map(|b| b.cluster_pvs.len()).sum();
+        let clusters: usize = generated.pvs.mask.iter().map(|bsp| generated.pvs.cluster_count(bsp)).sum();
         let index = zone_set_pvs_write(&mut copy.root_mut(), zone_set, &generated.pvs).map_err(|e| format!("zone set {zone_set}: {e:?}"))?;
         notes.push(format!("recomputing zone set ({zone_set}) pvs: {clusters} clusters over {} BSPs, written to zone set pvs[{index}]", bsps.len()));
         if !written.contains(&index) {
@@ -1155,6 +1089,7 @@ pub fn zone_sets_pvs_generate(document: &TagFile, game: GameId, provider: &Backe
 mod tests {
     use super::*;
     use crate::visibility::visibility_collection::{BspPortals, ClusterPortals, PortalFlags};
+    use blam_tags::game::GameFamily;
     use blam_tags::math::RealPoint3d;
 
     /// A unit-square portal in the plane `x = x`, spanning `y0..y0 + 1`,
@@ -1199,8 +1134,13 @@ mod tests {
         }
     }
 
-    fn row(g: &GeneratedZoneSetPvs, c: usize) -> Vec<usize> {
-        (0..4).filter(|&d| g.pvs.bsps[0].cluster_pvs[c][0][0] & (1 << d) != 0).collect()
+    fn seen(g: &GeneratedZoneSetPvs, from: u16, doors_closed: bool) -> Vec<u16> {
+        let at = |cluster| ClusterReference { bsp: 0, cluster };
+        (0..4).filter(|&to| g.pvs.test(at(from), at(to), doors_closed) == Some(true)).collect()
+    }
+
+    fn row(g: &GeneratedZoneSetPvs, from: u16) -> Vec<u16> {
+        seen(g, from, false)
     }
 
     /// Through three aligned windows every cluster sees every other; move
@@ -1219,11 +1159,14 @@ mod tests {
         assert_eq!(row(&g, 0), vec![0, 1, 2]);
         assert_eq!(row(&g, 1), vec![0, 1, 2, 3]);
         assert_eq!(row(&g, 3), vec![1, 2, 3]);
-        assert_eq!(g.pvs.bsps[0].cluster_pvs_doors_closed, g.pvs.bsps[0].cluster_pvs, "no door: closed rows are the open ones");
+        for c in 0..4 {
+            assert_eq!(seen(&g, c, true), row(&g, c), "no door: closed rows are the open ones");
+        }
         // The sky lives in cluster 3: attached there only; visible from the
         // clusters whose rows reach it.
-        assert_eq!(g.pvs.bsps[0].attached_sky, vec![None, None, None, Some(0)]);
-        assert_eq!(g.pvs.bsps[0].visible_sky, vec![None, Some(0), Some(0), Some(0)]);
+        let attached = vec![None, None, None, Some(0)];
+        let visible = vec![None, Some(0), Some(0), Some(0)];
+        assert_eq!(g.pvs.skies, vec![(0, attached, visible)]);
     }
 
     /// A door portal: open, the far side is seen; closed, it is not, and the
@@ -1234,8 +1177,7 @@ mod tests {
         graph.bsps[0].portals[1].flags.door = true;
         let g = zone_set_pvs_generate(&graph, &inputs(), None).unwrap();
         assert_eq!(row(&g, 0), vec![0, 1, 2, 3]);
-        let closed: Vec<usize> = (0..4).filter(|&d| g.pvs.bsps[0].cluster_pvs_doors_closed[0][0][0] & (1 << d) != 0).collect();
-        assert_eq!(closed, vec![0, 1]);
+        assert_eq!(seen(&g, 0, true), vec![0, 1]);
         assert!(!g.door_clusters.is_empty());
         graph.bsps[0].portals[1].flags = PortalFlags { no_way: true, ..PortalFlags::default() };
         let g = zone_set_pvs_generate(&graph, &inputs(), None).unwrap();

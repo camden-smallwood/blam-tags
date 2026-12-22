@@ -1,842 +1,1099 @@
-//! The tools' decorator bake: scenario placements → per BSP the decorator
-//! sets, one 16-byte instance buffer per set, per cluster the decorator
-//! groups, each instance lit by ten rays (2-h3 §5.2–5.3). Package E-G.
+//! The bake of a level's decorators. The scenario keeps plants as loose
+//! placements; at every load the games stand them in their BSPs, cut each
+//! cluster's into blocks, pack them to 16 bytes and light them. One loop
+//! does it for Halo 3, ODST, Reach and Halo 4; what differs is
+//! [`DecoratorRules`] and the light ([`super::decorator_light`]).
 //!
-//! - Placement, cluster, grouping and encoding: T `0x140935DF0` (instance
-//!   bytes `0x140934AD0`, the transform `0x140AB7CB0`, the leaf test
-//!   `0x140805720`).
-//! - Light: the `s_decorator_lightmap_sampler` game system, T `0x140C4AE70`
-//!   → per BSP `0x140C4BE80`, per instance `0x140C4AF00`; the rays sample
-//!   through [`crate::geometry::geometry_sampling::sample`] (T `0x140989F30`).
-//! - Sort by mesh and the per-mesh ranges: T `0x140C4C150`.
+//! - Halo 3: T `0x140935DF0` (packing `0x140934AD0`, transform
+//!   `0x140AB7CB0`, sort by mesh `0x140C4C150`).
+//! - ODST: `structure_bsp_build_decorators_from_scenario_mcc` `0x140504580`
+//!   (transform `0x140726DD0`, packing `0x140502CA0`, light and sort
+//!   `0x14092AF80`).
+//! - Reach: `structure_bsp_build_decorators_from_scenario` M `0x140125FD0`
+//!   (`s_decorator_placement::adjust` M `0x1403542F0`).
+//! - Halo 4: the same M `0x1401572A0` (adjust M `0x140450690`,
+//!   `compress_placement` M `0x140155830`).
 //!
-//! The eight corrections to what Baboon packs today (2-h3 §5.5) are in
-//! [`encode_instance`]: byte 7 is `types[type].mesh`; positions truncate and
-//! clamp to 65534 against a scale floored at 1e-4; the quaternion is
-//! `round(c·127) + 127` carrying `√(scale/2)`; the scale is × the instance
-//! placement's and clamped to `[0.001, 2]`; the motion byte is raw (sun
-//! visibility for shader 3); the light is irradiance along the mean hit
-//! normal × the hit albedo; RGBE is `floor + 1`, truncated. (The eighth,
-//! the fade × resolution, is the draw's.)
-//!
-//! ODST packs differently (clamp 65,535, signed bytes, tint × 255, no light
-//! rays; 5-odst C.1, 2-odst §6); this file is Halo 3's bake.
+//! The games light one plant after another on one thread. A plant's place,
+//! owner and light depend on the level and its own bytes alone, so spreading
+//! them over threads changes no result.
 
-// Instance bytes and SH terms are indexed as the tool's loops index them.
+// Axes and bytes are indexed as the games' loops index them.
 #![allow(clippy::needless_range_loop)]
 
-use blam_tags::{TagBlock, TagStruct};
-use blam_tags::math::floating_point_tools::encode_rgbe_halo3;
-use blam_tags::math::color_math::{linear_to_srgb, srgb_to_linear};
-use blam_tags::geometry::read_compression_bounds_at_path;
-use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
+use std::ops::Range;
+use std::sync::Arc;
 
-use crate::geometry::geometry_sampling::{LevelSampling, SampleOutcome, ravi_order_3, read_tag, sample};
-use blam_tags::math::real_math::{dot, unit_or_unchanged};
+use blam_tags::math::color_math::{linear_to_srgb, linear_to_srgb_odst, srgb_to_linear};
+use blam_tags::math::floating_point_tools::{encode_rgbe_halo3, encode_rgbe_odst, encode_rgbk_halo4};
 use blam_tags::math::matrix_math::quaternion_basis;
-use blam_tags::math::real_math::basis_apply;
-use crate::geometry::lightprobe_definitions::Sh9Rgb;
-use crate::scenario::scenario::{PlacementSource, ScenarioModel};
-use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_resources::{decorator_set_reference, same_reference};
-use crate::scenario::scenario_zone_state::Level;
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
+use blam_tags::math::real_math::{BoundingSphere, IDENTITY3, basis_apply, dot};
+use blam_tags::math::unit_vector_quantization::{pack_uhend3n, unpack_uhend3n};
+use blam_tags::math::{RealPoint3d, RealQuaternion};
+use blam_tags::{Column, Reads, TagBlock, Want};
 use blam_tags_definitions::runtime::TagReference;
 
-// ---------------------------------------------------------------- inputs
+use crate::decorators::decorator_light::{DecoratorLightSampler, PackedPlant, PlantLight, UnlitDecorators};
+use crate::decorators::decorator_placement::Placement;
+use crate::decorators::decorator_rules::{DecoratorLightRule, DecoratorRules, InstanceEncoding, OwnerBspRule};
+use crate::decorators::decorator_tag_definitions::DecoratorSetDefinition;
+use crate::geometry::geometry_sampling::sh_eval_direction;
+use crate::render::render_objects_static_lighting::{DEFAULT_PROBE, dominant_light};
+use crate::scenario::par_map::par_map;
+use crate::scenario::scenario::ScenarioLayer;
+use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use crate::scenario::scenario_layers::{Category, LayerKind, reference, same_reference};
+use crate::scenario::scenario_zone_state::{Level, LevelError, LoadedBsp};
+use crate::structures::structure_bsp_constants::ClusterReference;
+use crate::tag_files::{LoadedTag, Tags};
 
-/// A scenario decorator placement (80 bytes; 2-h3 §5.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct DecoratorPlacement {
-    pub position: RealPoint3d,
-    pub type_index: u8,
-    pub motion_scale: u8,
-    pub ground_tint: u8,
-    pub rotation: RealQuaternion,
-    pub scale: f32,
-    /// Linear RGB.
-    pub tint: [f32; 3],
-    /// The `decorators` element it came from, for its global transform.
-    pub layer: u16,
-}
-
-/// A `decorators` element's `global offset` and `global x/y/z`, applied to
-/// every placement of that element (T `0x140AB7CB0`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DecoratorGlobalTransform {
-    pub offset: [f32; 3],
-    pub axes: [[f32; 3]; 3],
-}
-
-impl Default for DecoratorGlobalTransform {
-    fn default() -> Self {
-        DecoratorGlobalTransform { offset: [0.0; 3], axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }
-    }
-}
-
-/// A decorator set's ray pattern (`light sampling pattern`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum LightSamplingPattern {
-    #[default]
-    Ground,
-    Hanging,
-}
-
-/// A render model instance placement: where a decorator mesh sits in the
-/// model, and its scale.
+/// Where a decorator mesh sits in its render model, and its scale.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct InstancePlacement {
     pub position: [f32; 3],
     pub scale: f32,
 }
 
-/// What the bake reads of a `decorator_set` and its render model.
-#[derive(Debug, Clone, Default)]
-pub struct DecoratorSetDefinition {
-    pub render_model: Option<TagReference>,
-    /// `render flags` bit 0.
-    pub two_sided: bool,
-    /// `render flags` bit 1.
-    pub dont_sample_light_through_geometry: bool,
-    /// `render shader` 0..5 (3 = `still + sun light only`).
-    pub render_shader: u8,
-    pub pattern: LightSamplingPattern,
-    pub cull_block_size: f32,
-    /// `decorator types[t].mesh`: an instance placement of the render model.
-    pub type_meshes: Vec<i32>,
-    /// `render model instance name valid count`.
-    pub valid_count: usize,
-    pub instance_placements: Vec<InstancePlacement>,
-    /// The render model's compression box (`compression info[0]` position
-    /// bounds), min and max.
-    pub bounds: [[f32; 3]; 2],
-    pub start_fade: f32,
-    pub end_fade: f32,
-    pub early_cull: f32,
-}
-
-/// One scenario decorator set: its tag and its placements, merged across the
-/// scenario's layers by tag (as the scenario model merges them).
-#[derive(Debug, Clone, Default)]
-pub struct DecoratorSetInput {
-    pub set: Option<TagReference>,
-    pub placements: Vec<DecoratorPlacement>,
-    pub definition: Option<DecoratorSetDefinition>,
-}
-
-/// What the bake reads beyond the [`Level`].
-#[derive(Debug, Clone, Default)]
-pub struct DecoratorBakeInputs {
-    pub sets: Vec<DecoratorSetInput>,
-    pub layers: Vec<DecoratorGlobalTransform>,
-    /// Per scenario BSP, its `cloned bsp flags`.
-    pub cloned_bsp_flags: Vec<u32>,
-    pub warnings: Vec<String>,
-}
-
-/// What the bake does beyond placing.
-#[derive(Debug, Clone, Copy)]
-pub struct DecoratorBakeOptions {
-    /// `light_decorators` (default on): light each instance by its rays where
-    /// the BSP has lightmap data.
-    pub light: bool,
-}
-
-impl Default for DecoratorBakeOptions {
-    fn default() -> Self {
-        DecoratorBakeOptions { light: true }
-    }
-}
-
-fn axes_or_identity(x: RealVector3d, y: RealVector3d, z: RealVector3d) -> [[f32; 3]; 3] {
-    let a = [[x.i, x.j, x.k], [y.i, y.j, y.k], [z.i, z.j, z.k]];
-    // An unset transform (all zero) is the identity `[inferred]`.
-    if a.iter().flatten().all(|v| *v == 0.0) { DecoratorGlobalTransform::default().axes } else { a }
-}
-
-/// Replay the scenario merge's set mapping for both builds and the draw
-/// inputs. The base supplies the transform even when layers append to it.
-/// An unreadable layer must not shift the slots of the remaining sets.
-pub(super) fn read_decorator_layers(
-    p: &BackendTags,
-    m: &ScenarioModel,
-    warnings: &mut Vec<String>,
-    mut base: impl FnMut(TagStruct<'_>),
-    mut append: impl FnMut(usize, TagBlock<'_>),
-) -> Vec<u32> {
-    let scenario = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: m.path.clone() }, warnings);
-    let cloned = scenario.as_ref()
-        .and_then(|s| s.root().field("structure bsps"))
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|e| e.read_int_any("cloned bsp flags").unwrap_or(0) as u32).collect())
-        .unwrap_or_default();
-    for (i, layer) in m.merges.decorator_layers.iter().enumerate() {
-        let (path, tag) = match layer.source {
-            PlacementSource::Scenario => (&m.path, scenario.clone()),
-            PlacementSource::Merged(index) => {
-                let Some(source) = m.merges.sources.get(usize::from(index)) else {
-                    warnings.push(format!("{}: invalid decorator source {index}", m.path));
-                    if i == 0 { break }
-                    continue;
-                };
-                let tag = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"dc*s")), path: source.path.clone() }, warnings);
-                (&source.path, tag)
-            }
-        };
-        // A layer is meaningful only with its original destination block.
-        // A provider without a pinned instance table can change between the
-        // scenario load and this read. Never pair a different set's rows
-        // with a slot chosen before the edit.
-        let container = tag.as_ref().and_then(|t| t.root().descend("decorators[0]"));
-        let sets = container.and_then(|d| d.field("sets")).and_then(|f| f.as_block());
-        let Some((d, sets)) = container.zip(sets) else {
-            if tag.is_some() && !layer.set_indices.is_empty() {
-                warnings.push(format!("{path}: decorator sets changed after merge"));
-            }
-            if i == 0 { break }
-            continue;
-        };
-        if sets.len() != layer.set_indices.len() || sets.iter().zip(&layer.set_indices).any(|(set, &index)| {
-            index.is_some_and(|j| !m.decorators.get(j).is_some_and(|s| same_reference(s.set.as_ref(), decorator_set_reference(set).as_ref())))
-        }) {
-            warnings.push(format!("{path}: decorator sets changed after merge"));
-            if i == 0 { break }
-            continue;
-        }
-        if i == 0 {
-            base(d);
-        }
-        for (set, &index) in sets.iter().zip(&layer.set_indices) {
-            if let Some(index) = index
-                && let Some(rows) = set.field("placements").and_then(|f| f.as_block())
-            {
-                append(index, rows);
-            }
-        }
-    }
-    cloned
-}
-
-/// A decorator set's definition and its render model's instance placements
-/// and compression box.
-fn set_definition(p: &BackendTags, set: &TagReference, warnings: &mut Vec<String>) -> Option<DecoratorSetDefinition> {
-    let tag = read_tag(p, set, warnings)?;
-    let root = tag.root();
-    let flags: Vec<u32> = root.read_flag_names("render flags").unwrap_or_default().into_iter().map(|(b, _)| b).collect();
-    let pattern = match root.read_enum_name("light sampling pattern").as_deref() {
-        Some("hanging") => LightSamplingPattern::Hanging,
-        _ => LightSamplingPattern::Ground,
-    };
-    let type_meshes = root
-        .field("decorator types")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|t| t.read_int_any("mesh").unwrap_or(-1) as i32).collect())
-        .unwrap_or_default();
-    let mut def = DecoratorSetDefinition {
-        render_model: tag_ref_field(&root, "render model"),
-        two_sided: flags.contains(&0),
-        dont_sample_light_through_geometry: flags.contains(&1),
-        render_shader: root.field("render shader").and_then(|f| f.enum_index()).unwrap_or(0) as u8,
-        pattern,
-        cull_block_size: root.read_real("cull block size").unwrap_or(0.0),
-        type_meshes,
-        valid_count: root.read_int_any("render model instance name valid count").unwrap_or(0).max(0) as usize,
-        start_fade: root.read_real("start fade").unwrap_or(0.0),
-        end_fade: root.read_real("end fade").unwrap_or(0.0),
-        early_cull: root.read_real("early cull").unwrap_or(0.0),
-        ..DecoratorSetDefinition::default()
-    };
-    drop(tag);
-    if let Some(rm) = def.render_model.as_ref().and_then(|r| read_tag(p, r, warnings)) {
-        let root = rm.root();
-        def.instance_placements = root
-            .field("instance placements")
-            .and_then(|f| f.as_block())
-            .map(|b| {
-                b.iter()
-                    .map(|e| {
-                        let q = e.read_point3d("position");
-                        InstancePlacement { position: [q.x, q.y, q.z], scale: e.read_real("scale").unwrap_or(1.0) }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let c = read_compression_bounds_at_path(&root, "render geometry", 0);
-        def.bounds = [[c.px_min, c.py_min, c.pz_min], [c.px_max, c.py_max, c.pz_max]];
-    }
-    Some(def)
-}
-
-/// Only the definitions, in the merged set order used by the baked buffers.
-/// A draw has no need to reopen the scenario or its placement resources.
-pub fn decorator_draw_inputs_load(p: &BackendTags, level: &Level) -> DecoratorBakeInputs {
-    let mut warnings = Vec::new();
-    let sets = level.scenario.decorators.iter().map(|s| DecoratorSetInput {
-        set: s.set.clone(),
-        definition: s.set.as_ref().and_then(|r| set_definition(p, r, &mut warnings)),
-        placements: Vec::new(),
-    }).collect();
-    DecoratorBakeInputs { sets, warnings, ..Default::default() }
-}
-
-/// The scenario's merged decorators, their definitions and `cloned bsp flags`.
-pub fn decorator_bake_inputs_load(p: &BackendTags, level: &Level) -> DecoratorBakeInputs {
-    let m = &level.scenario;
-    let mut inputs = decorator_draw_inputs_load(p, level);
-    inputs.cloned_bsp_flags = read_decorator_layers(
-        p, m, &mut inputs.warnings,
-        |d| {
-            let o = d.read_vec3("global offset");
-            inputs.layers.push(DecoratorGlobalTransform {
-                offset: [o.i, o.j, o.k],
-                axes: axes_or_identity(d.read_vec3("global x"), d.read_vec3("global y"), d.read_vec3("global z")),
-            });
-        },
-        |index, rows| {
-            inputs.sets[index].placements.extend(rows.iter().map(|e| {
-                let byte = |name: &str| e.read_int_any(name).unwrap_or(0) as u8;
-                let tint = e.read_point3d("tint color");
-                DecoratorPlacement {
-                    position: e.read_point3d("position"),
-                    type_index: byte("type index"),
-                    motion_scale: byte("motion scale"),
-                    ground_tint: byte("ground tint"),
-                    rotation: e.read_quat("rotation"),
-                    scale: e.read_real("scale").unwrap_or(1.0),
-                    tint: [tint.x, tint.y, tint.z],
-                    layer: 0,
-                }
-            }));
-        },
-    );
-    inputs
-}
-
 // ---------------------------------------------------------------- output
 
-/// A cluster's decorator group (60 bytes; 2-h3 §5.2).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct DecoratorGroup {
-    pub count: u16,
-    /// The sbsp `decorator sets` index.
-    pub set: u8,
-    /// The instance buffer index (one buffer per set).
-    pub buffer: u8,
-    pub byte_offset: i32,
-    pub bounds_min: [f32; 3],
-    pub radius: f32,
-    /// `max(extent, 1e-4) / 65535` per axis.
-    pub bounds_scale: [f32; 3],
-    pub center: [f32; 3],
-    /// Per mesh past the first: the first instance whose mesh index is
-    /// greater (`valid count − 1` entries when the set has more than one).
-    pub model_start_index: Vec<u16>,
-}
-
-/// One BSP's decorators.
+/// A level's decorators as they are drawn: one buffer for each set in each
+/// BSP, with its blocks as ranges.
 #[derive(Debug, Clone, Default)]
-pub struct BspDecorators {
-    pub bsp: BspIndex,
-    /// The sbsp `decorator sets`: scenario set indices with at least one
-    /// placement in this BSP, in scenario order.
-    pub sets: Vec<usize>,
-    /// One instance buffer per sbsp set, 16 bytes an instance.
-    pub buffers: Vec<Vec<u8>>,
-    /// Per cluster, its groups.
-    pub clusters: Vec<Vec<DecoratorGroup>>,
-    /// Instances lit, and removed because no ray found light.
-    pub lit: usize,
-    pub unlit_removed: usize,
-    /// Placements dropped: no leaf (after the nudges), a bad type or mesh,
-    /// owned by another BSP, or past the 1000-group limit.
-    pub dropped_no_leaf: usize,
-    pub dropped_bad_type: usize,
-    pub dropped_owned: usize,
-    pub dropped_group_limit: usize,
-}
-
-/// Every active BSP's decorators.
-#[derive(Debug, Clone, Default)]
-pub struct DecoratorGroups {
+pub struct PlacedDecorators {
+    /// The scenario's merged sets, in the order of `ScenarioModel::decorators`.
+    pub sets: Vec<PlacedSet>,
+    /// By active BSP, in index order.
     pub bsps: Vec<BspDecorators>,
 }
 
-// ---------------------------------------------------------------- encoding
+#[derive(Debug, Clone)]
+pub struct PlacedSet {
+    pub tag: Option<TagReference>,
+    /// `None`: the element names no set, or the set does not read.
+    pub definition: Option<Arc<DecoratorSetDefinition>>,
+}
 
-/// An instance before it is packed.
-#[derive(Debug, Clone, Copy)]
-struct Instance {
+#[derive(Debug, Clone, Default)]
+pub struct BspDecorators {
+    pub bsp: BspIndex,
+    /// The sets with a plant in this BSP, in set order.
+    pub sets: Vec<BspDecoratorSet>,
+}
+
+/// One set's plants in one BSP.
+#[derive(Debug, Clone)]
+pub struct BspDecoratorSet {
+    /// Index into [`PlacedDecorators::sets`].
+    pub set: u16,
+    /// 16 bytes a plant, packed against its block's bounds
+    /// ([`InstanceEncoding`]).
+    pub instances: Arc<[u8]>,
+    /// By cluster, then by the first placement in each.
+    pub blocks: Vec<DecoratorBlock>,
+    /// Plants lit by rays.
+    pub lit: u32,
+    /// Plants removed because no ray found light (Halo 3, ODST).
+    pub dropped: u32,
+}
+
+impl BspDecoratorSet {
+    fn empty(set: u16) -> Self {
+        Self { set, instances: Arc::from(Vec::new()), blocks: Vec::new(), lit: 0, dropped: 0 }
+    }
+}
+
+/// The most plants of a block: its counts and mesh starts are drawn as
+/// 16-bit numbers, and a longer block of the game's becomes several with the
+/// same bounds and sphere, which fade and draw as one.
+const BLOCK_PLANTS: usize = 4096;
+
+/// The unit of culling and of detail.
+#[derive(Debug, Clone)]
+pub struct DecoratorBlock {
+    /// The first plant, counted in plants from the start of the buffer.
+    pub first: u32,
+    /// At most 4,096.
+    pub count: u16,
+    pub bounds_min: [f32; 3],
+    /// Each at least 0.0001. Halo 3 and ODST store a position in 65,535ths
+    /// of it.
+    pub bounds_size: [f32; 3],
+    pub sphere: BoundingSphere,
+    /// Halo 3 and ODST, whose blocks are sorted by mesh: the first plant of
+    /// each mesh of the render model, counted from the block's first. A mesh
+    /// ends where the next starts. Empty in Reach and Halo 4, where the
+    /// meshes of a block are mixed.
+    pub mesh_starts: Vec<u16>,
+    pub clusters: Vec<ClusterReference>,
+}
+
+// ---------------------------------------------------------------- input
+
+/// What the bake reads of an 80-byte placement.
+struct PlacementFields;
+
+impl Reads for PlacementFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("position"),
+        Want::new("type index"),
+        Want::new("motion scale"),
+        Want::new("ground tint"),
+        Want::new("flags"),
+        Want::new("rotation"),
+        Want::new("scale"),
+        Want::new("tint color"),
+        Want::new("original point"),
+        Want::new("original normal"),
+        Want::new("runtime bsp index"),
+    ];
+}
+
+/// Places in [`PlacementFields::FIELDS`].
+const POSITION: usize = 0;
+const TYPE_INDEX: usize = 1;
+const MOTION_SCALE: usize = 2;
+const GROUND_TINT: usize = 3;
+const FLAGS: usize = 4;
+const ROTATION: usize = 5;
+const SCALE: usize = 6;
+const TINT_COLOR: usize = 7;
+const ORIGINAL_POINT: usize = 8;
+const ORIGINAL_NORMAL: usize = 9;
+const RUNTIME_BSP_INDEX: usize = 10;
+
+/// A `placements` block as columns: a level has a quarter of a million rows,
+/// read where they are stood up and not kept.
+struct PlacementRows<'a> {
+    len: usize,
+    columns: [Option<Column<'a>>; PlacementFields::FIELDS.len()],
+}
+
+impl<'a> PlacementRows<'a> {
+    fn of(block: &TagBlock<'a>) -> Self {
+        let plan = block.plan::<PlacementFields>();
+        Self { len: block.len(), columns: std::array::from_fn(|field| block.column(&plan, field)) }
+    }
+
+    fn vector(&self, field: usize, row: usize) -> [f32; 3] {
+        self.columns[field].map_or([0.0; 3], |column| column.reals::<3>(row))
+    }
+
+    fn byte(&self, field: usize, row: usize) -> u8 {
+        self.columns[field].map_or(0, |column| column.int(row) as u8)
+    }
+
+    fn read(&self, row: usize, owner: OwnerBspRule) -> StoredPlacement {
+        // An older layout without the field: ODST's build takes 0, the
+        // others an unscaled plant.
+        let missing_scale = match owner {
+            OwnerBspRule::First => 1.0,
+            OwnerBspRule::LowestRuntimeIndex => 0.0,
+        };
+        let [i, j, k, w] = self.columns[ROTATION].map_or([0.0; 4], |column| column.reals::<4>(row));
+        let mut stored = StoredPlacement {
+            position: self.vector(POSITION, row),
+            rotation: RealQuaternion { i, j, k, w },
+            scale: self.columns[SCALE].map_or(missing_scale, |column| column.real(row)),
+            type_index: usize::from(self.byte(TYPE_INDEX, row)),
+            motion: self.byte(MOTION_SCALE, row),
+            ground_tint: self.byte(GROUND_TINT, row),
+            tint: self.vector(TINT_COLOR, row),
+            runtime_bsp_index: self.columns[RUNTIME_BSP_INDEX].map_or(-1, |column| column.int(row) as i8),
+        };
+        // Flag bit 1: the position and scale are those of an earlier build,
+        // whose sources lie in `original point` and `original normal`'s x.
+        if self.columns[FLAGS].is_some_and(|column| column.bits(row) & 2 != 0) {
+            stored.position = self.vector(ORIGINAL_POINT, row);
+            stored.scale = self.vector(ORIGINAL_NORMAL, row)[0];
+        }
+        stored
+    }
+}
+
+/// A placement before it is stood up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StoredPlacement {
     position: [f32; 3],
     rotation: RealQuaternion,
     scale: f32,
-    mesh: u8,
+    type_index: usize,
     motion: u8,
     ground_tint: u8,
+    /// Linear.
     tint: [f32; 3],
+    runtime_bsp_index: i8,
 }
 
-/// The 16 bytes of an instance (T `0x140934AD0`, 2-h3 §5.2) against its
-/// group's bounds: position `trunc(clamp((p − min)/scale, 0, 65534))`;
-/// motion raw; mesh; quaternion `floor(q·√(clamp(s, −2, 2)/2)·127 + 0.5)`
-/// clamped ±127, + 127 (PC, T `dword_1416904CC = 1`); colour
-/// `trunc(linear_to_srgb(tint)·255)` and the ground tint (unlit; the light
-/// replaces them).
-#[allow(clippy::too_many_arguments)]
-pub fn encode_instance(position: [f32; 3], bounds_min: [f32; 3], bounds_scale: [f32; 3], motion: u8, mesh: u8, rotation: RealQuaternion, scale: f32, tint: [f32; 3], ground_tint: u8) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for k in 0..3 {
-        let q = ((position[k] - bounds_min[k]) / bounds_scale[k]).clamp(0.0, 65534.0) as u16;
-        out[2 * k..2 * k + 2].copy_from_slice(&q.to_le_bytes());
-    }
-    out[6] = motion;
-    out[7] = mesh;
-    let f = (scale.clamp(-2.0, 2.0) / 2.0).sqrt();
-    for (k, c) in [rotation.i, rotation.j, rotation.k, rotation.w].into_iter().enumerate() {
-        let v = (c * f * 127.0 + 0.5).floor().clamp(-127.0, 127.0) as i32;
-        out[8 + k] = (v + 127) as u8;
-    }
-    for k in 0..3 {
-        out[12 + k] = (linear_to_srgb(tint[k]) * 255.0) as u8;
-    }
-    out[15] = ground_tint;
-    out
+/// `global offset` and `global x`, `y`, `z` of the scenario's first
+/// `decorators` element, applied to every placement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GlobalTransform {
+    offset: [f32; 3],
+    axes: [[f32; 3]; 3],
 }
 
-/// A packed instance's quaternion as the shader decodes it, `b/255·2 − 1`.
-pub fn decode_quaternion(b: [u8; 4]) -> [f32; 4] {
-    b.map(|v| f32::from(v) / 255.0 * 2.0 - 1.0)
+impl GlobalTransform {
+    const NONE: Self = Self { offset: [0.0; 3], axes: IDENTITY3 };
+}
+
+/// One merged set of the scenario and where its placements lie.
+struct SetSource<'a> {
+    tag: Option<TagReference>,
+    /// By layer, in merge order.
+    rows: Vec<PlacementRows<'a>>,
+}
+
+/// `decorators[0]` of the scenario's layers.
+struct DecoratorSources<'a> {
+    transform: GlobalTransform,
+    sets: Vec<SetSource<'a>>,
+}
+
+impl<'a> DecoratorSources<'a> {
+    /// The placements under the sets the scenario model lists. An element
+    /// the model has no entry of its own for adds to the first set of its
+    /// name: the per-BSP layers of Halo 3 (`0x140418E40`) and ODST
+    /// (`0x1404EC650`) name sets of the scenario or its resource, and one
+    /// that names no such set is left out. The transform is the first
+    /// layer's that has a `decorators` element.
+    fn read(level: &Level, layers: &'a [(&ScenarioLayer, LoadedTag)], rules: &DecoratorRules) -> Self {
+        let entries = &level.scenario.decorators;
+        let mut sets: Vec<SetSource<'a>> =
+            entries.iter().map(|entry| SetSource { tag: entry.set.clone(), rows: Vec::new() }).collect();
+        let mut transform = None;
+        for (layer, tag) in layers {
+            let Some(decorators) = tag.root().descend("decorators[0]") else { continue };
+            transform.get_or_insert_with(|| {
+                let vector = |name: &str| {
+                    let vector = decorators.read_vec3(name);
+                    [vector.i, vector.j, vector.k]
+                };
+                GlobalTransform {
+                    offset: vector("global offset"),
+                    axes: rules.zero_axes.axes([vector("global x"), vector("global y"), vector("global z")]),
+                }
+            });
+            let Some(elements) = decorators.field("sets").and_then(|field| field.as_block()) else { continue };
+            for (index, element) in elements.iter().enumerate() {
+                let Some(placements) = element.field("placements").and_then(|field| field.as_block()) else { continue };
+                let entry = match layer.kind {
+                    LayerKind::BspLayer(_) => {
+                        let tag = reference(element, "decorator set");
+                        entries.iter().position(|entry| same_reference(entry.set.as_ref(), tag.as_ref()))
+                    }
+                    LayerKind::Scenario | LayerKind::Resource | LayerKind::Child => {
+                        entries.iter().position(|entry| entry.source == layer.source && usize::from(entry.block_index) == index)
+                    }
+                };
+                if let Some(entry) = entry {
+                    sets[entry].rows.push(PlacementRows::of(&placements));
+                }
+            }
+        }
+        Self { transform: transform.unwrap_or(GlobalTransform::NONE), sets }
+    }
+}
+
+// ---------------------------------------------------------------- a plant
+
+/// A placement stood up in the level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Plant {
+    pub position: [f32; 3],
+    pub rotation: RealQuaternion,
+    pub scale: f32,
+    pub mesh: u8,
+    pub motion: u8,
+    pub ground_tint: u8,
+    /// Linear.
+    pub tint: [f32; 3],
+}
+
+/// The games' `adjust`: the mesh's place in the model, turned by the
+/// placement, is added to its position; the global transform moves the
+/// result; the scales are multiplied.
+fn stand_up(stored: &StoredPlacement, mesh: u8, instance: &InstancePlacement, rules: &DecoratorRules, transform: &GlobalTransform) -> Plant {
+    let turned = basis_apply(&quaternion_basis(stored.rotation), instance.position);
+    let local: [f32; 3] = std::array::from_fn(|axis| stored.position[axis] + turned[axis]);
+    let [x, y, z] = transform.axes;
+    Plant {
+        position: std::array::from_fn(|axis| transform.offset[axis] + local[0] * x[axis] + local[1] * y[axis] + local[2] * z[axis]),
+        rotation: stored.rotation,
+        scale: rules.scale(stored.scale, instance.scale),
+        mesh,
+        motion: stored.motion,
+        ground_tint: stored.ground_tint,
+        tint: stored.tint,
+    }
+}
+
+/// [`stand_up`] with the mesh of the placement's type. `None`: the type is
+/// not the set's, or its render model has no such mesh.
+fn stand_up_type(stored: &StoredPlacement, set: &DecoratorSetDefinition, rules: &DecoratorRules, transform: &GlobalTransform) -> Option<Plant> {
+    let mesh = u8::try_from(*set.type_meshes.get(stored.type_index)?).ok()?;
+    Some(stand_up(stored, mesh, set.instance_placements.get(usize::from(mesh))?, rules, transform))
+}
+
+/// The cluster of `bsp` a plant stands in. One whose foot is in no leaf is
+/// looked for along its up: 0.05 at a time, four times; in ODST at 2, 4, 8
+/// and 16 twentieths of its model's radius.
+fn cluster_of(level: &Level, bsp: &LoadedBsp, plant: &Plant, rule: DecoratorLightRule, model_reach: f32) -> Option<u16> {
+    let collision = level.collision.bsp(bsp.index)?;
+    let leaf_at = |[x, y, z]: [f32; 3]| collision.structure.bsp3d_test_point(RealPoint3d { x, y, z });
+    let leaf = leaf_at(plant.position).or_else(|| {
+        let up = quaternion_basis(plant.rotation)[2];
+        let lifts = match rule {
+            DecoratorLightRule::Halo3 | DecoratorLightRule::Reach | DecoratorLightRule::Halo4 => [1.0f32, 2.0, 3.0, 4.0].map(|step| step * 0.05),
+            DecoratorLightRule::Odst => [2.0f32, 4.0, 8.0, 16.0].map(|step| step * 0.05 * model_reach),
+        };
+        lifts.into_iter().find_map(|lift| leaf_at(std::array::from_fn(|axis| plant.position[axis] + up[axis] * lift)))
+    })?;
+    collision.cluster_of_leaf(leaf).filter(|cluster| usize::from(*cluster) < bsp.structure.clusters.len())
+}
+
+// ---------------------------------------------------------------- packing
+
+/// What the largest scale a quaternion carries is divided by its root for.
+fn largest_packed_scale(encoding: InstanceEncoding) -> f32 {
+    match encoding {
+        InstanceEncoding::Halo3 | InstanceEncoding::Odst | InstanceEncoding::Reach => 2.0,
+        InstanceEncoding::Halo4 => 5.0,
+    }
+}
+
+/// The components `i, j, k, w` times the root of the scale, as signed
+/// 127ths of the root of the largest: `floor(clamp(c·√s·127/√largest, ±127) +
+/// 0.5)`.
+fn signed_components(plant: &Plant, encoding: InstanceEncoding) -> [i32; 4] {
+    let largest = largest_packed_scale(encoding);
+    let root = plant.scale.clamp(-largest, largest).sqrt();
+    plant.rotation.to_array().map(|part| (((part * root) * 127.0 / largest.sqrt()).clamp(-127.0, 127.0) + 0.5).floor() as i32)
+}
+
+/// Four signed components in one 32-bit number, the first in the lowest
+/// byte. They are added as the games add them: a negative one takes one from
+/// the byte above.
+fn packed_components([a, b, c, d]: [i32; 4]) -> [u8; 4] {
+    let above = |low: i32, high: i32| low.wrapping_add(high.wrapping_shl(8));
+    above(a, above(b, above(c, d))).to_le_bytes()
+}
+
+/// A plant's 16 bytes against its block's bounds, not yet lit.
+///
+/// | Bytes | Halo 3 | ODST | Reach, Halo 4 |
+/// |---|---|---|---|
+/// | 0 to 5 | position, three 16-bit numbers up to 65,534 | up to 65,535 | position in 11, 11 and 10 bits; the light's sun byte; 0 |
+/// | 6, 7 | motion, mesh | the same | the same |
+/// | 8 to 11 | `i, j, k, w`, 127 added | signed | signed, `w, k, j, i` |
+/// | 12 to 14 | tint, sRGB | tint, ODST's sRGB | tint to the power 1 / 2.2 |
+/// | 15 | ground tint | the same | the same |
+///
+/// Halo 3 T `0x140934AD0`; ODST `0x140502CA0`; Reach M `0x140410840`,
+/// `0x140124B00`, `0x140410340`; Halo 4 Sapien `0x140582170`.
+pub(crate) fn pack_instance(encoding: InstanceEncoding, plant: &Plant, bounds_min: [f32; 3], bounds_size: [f32; 3]) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[6] = plant.motion;
+    bytes[7] = plant.mesh;
+    bytes[15] = plant.ground_tint;
+    let words = |bytes: &mut [u8; 16], last: f32| {
+        for axis in 0..3 {
+            let steps = (plant.position[axis] - bounds_min[axis]) / (bounds_size[axis] / 65535.0);
+            bytes[2 * axis..2 * axis + 2].copy_from_slice(&(steps.clamp(0.0, last) as u16).to_le_bytes());
+        }
+    };
+    let shares = || std::array::from_fn(|axis| (plant.position[axis] - bounds_min[axis]) / bounds_size[axis]);
+    match encoding {
+        InstanceEncoding::Halo3 => {
+            words(&mut bytes, 65534.0);
+            let root = (plant.scale.clamp(-2.0, 2.0) / 2.0).sqrt();
+            for (byte, part) in bytes[8..12].iter_mut().zip(plant.rotation.to_array()) {
+                *byte = ((part * root * 127.0 + 0.5).floor().clamp(-127.0, 127.0) as i32 + 127) as u8;
+            }
+            for channel in 0..3 {
+                bytes[12 + channel] = (linear_to_srgb(plant.tint[channel]) * 255.0) as u8;
+            }
+        }
+        InstanceEncoding::Odst => {
+            words(&mut bytes, 65535.0);
+            bytes[8..12].copy_from_slice(&packed_components(signed_components(plant, encoding)));
+            for channel in 0..3 {
+                bytes[12 + channel] = (linear_to_srgb_odst(plant.tint[channel]) * 255.0) as i32 as u8;
+            }
+        }
+        InstanceEncoding::Reach | InstanceEncoding::Halo4 => {
+            bytes[0..4].copy_from_slice(&pack_uhend3n(shares()).to_le_bytes());
+            let [i, j, k, w] = signed_components(plant, encoding);
+            bytes[8..12].copy_from_slice(&packed_components([w, k, j, i]));
+            for channel in 0..3 {
+                bytes[12 + channel] = (plant.tint[channel].clamp(0.0, 1.0).powf(0.454_545_44) * 255.0) as i32 as u8;
+            }
+        }
+    }
+    bytes
+}
+
+/// A packed plant read back, as the light reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Unpacked {
+    pub position: [f32; 3],
+    /// Its squared length is the scale.
+    pub rotation: RealQuaternion,
+    pub scale: f32,
+    /// Linear.
+    pub tint: [f32; 3],
+    /// 0 to 1.
+    pub ground_tint: f32,
+}
+
+pub(crate) fn unpack_instance(encoding: InstanceEncoding, bytes: &[u8; 16], bounds_min: [f32; 3], bounds_size: [f32; 3]) -> Unpacked {
+    let word = |axis: usize| f32::from(u16::from_le_bytes([bytes[2 * axis], bytes[2 * axis + 1]]));
+    let position = match encoding {
+        InstanceEncoding::Halo3 | InstanceEncoding::Odst => {
+            std::array::from_fn(|axis| word(axis) * (bounds_size[axis] / 65535.0) + bounds_min[axis])
+        }
+        InstanceEncoding::Reach | InstanceEncoding::Halo4 => {
+            let shares = unpack_uhend3n(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+            std::array::from_fn(|axis| shares[axis] * bounds_size[axis] + bounds_min[axis])
+        }
+    };
+    let [a, b, c, d] = [bytes[8], bytes[9], bytes[10], bytes[11]];
+    let signed = match encoding {
+        InstanceEncoding::Halo3 => [a, b, c, d].map(|byte| byte.wrapping_sub(127) as i8),
+        InstanceEncoding::Odst => [a, b, c, d].map(|byte| byte as i8),
+        InstanceEncoding::Reach | InstanceEncoding::Halo4 => [d, c, b, a].map(|byte| byte as i8),
+    };
+    let root = largest_packed_scale(encoding).sqrt();
+    let [i, j, k, w] = signed.map(|part| (f32::from(part) * root) / 127.0);
+    let tint = match encoding {
+        InstanceEncoding::Halo3 | InstanceEncoding::Odst => [12, 13, 14].map(|at| srgb_to_linear(f32::from(bytes[at]) / 255.0)),
+        // Reach Sapien `0x14050D860`, Halo 4 `0x1404FBF60`.
+        InstanceEncoding::Reach | InstanceEncoding::Halo4 => [12, 13, 14].map(|at| (f32::from(bytes[at]) / 255.0).powf(2.2)),
+    };
+    Unpacked {
+        position,
+        rotation: RealQuaternion { i, j, k, w },
+        scale: ((j * j + i * i) + k * k) + w * w,
+        tint,
+        ground_tint: f32::from(bytes[15]) / 255.0,
+    }
+}
+
+/// The light in its place: the color over the tint, the sun byte in the
+/// motion's (Halo 3, ODST) or in its own.
+fn write_light(bytes: &mut [u8; 16], light: PlantLight, encoding: InstanceEncoding) {
+    bytes[12..16].copy_from_slice(&light.color);
+    if let Some(sun) = light.sun {
+        let at = match encoding {
+            InstanceEncoding::Halo3 | InstanceEncoding::Odst => 6,
+            InstanceEncoding::Reach | InstanceEncoding::Halo4 => 4,
+        };
+        bytes[at] = sun;
+    }
+}
+
+// ---------------------------------------------------------------- blocks
+
+/// What the blocks read of a set's model box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ModelShape {
+    low: [f32; 3],
+    high: [f32; 3],
+    /// The length of the farthest bound on each axis: how far the model
+    /// reaches from its origin.
+    reach: f32,
+    center: [f32; 3],
+    half_diagonal: f32,
+}
+
+impl ModelShape {
+    fn of([low, high]: [[f32; 3]; 2]) -> Self {
+        let farthest: [f32; 3] = std::array::from_fn(|axis| low[axis].abs().max(high[axis].abs()));
+        let size: [f32; 3] = std::array::from_fn(|axis| high[axis] - low[axis]);
+        Self {
+            low,
+            high,
+            reach: dot(farthest, farthest).sqrt(),
+            center: std::array::from_fn(|axis| (low[axis] + high[axis]) * 0.5),
+            half_diagonal: dot(size, size).sqrt() * 0.5,
+        }
+    }
+}
+
+/// A block's plants, by place in their cluster's list, and its bounds.
+#[derive(Debug, Clone, PartialEq)]
+struct BlockShape {
+    members: Vec<u32>,
+    bounds_min: [f32; 3],
+    bounds_size: [f32; 3],
+    sphere: BoundingSphere,
+}
+
+/// `members` in cells along `axis`: `n = clamp(ceil(extent / size), 1,
+/// most)` cells of `max(extent / n, 0.0001)`, the empty ones left out.
+fn cells(plants: &[Plant], members: &[u32], axis: usize, size: f32, most: u8) -> Vec<Vec<u32>> {
+    let at = |member: u32| plants[member as usize].position[axis];
+    let (low, high) = members.iter().fold((f32::MAX, f32::MIN), |(low, high), &member| (low.min(at(member)), high.max(at(member))));
+    let extent = high - low;
+    let count = ((extent / size).ceil() as i32).clamp(1, i32::from(most));
+    let width = (extent / count as f32).max(1e-4);
+    let mut cells = vec![Vec::new(); count as usize];
+    for &member in members {
+        cells[(((at(member) - low) / width).floor() as i32).clamp(0, count - 1) as usize].push(member);
+    }
+    cells.retain(|cell| !cell.is_empty());
+    cells
+}
+
+/// One cluster's plants in blocks: columns along x, rows along y in each
+/// column's own range, layers along z in each of those, in the order their
+/// first plants were placed.
+fn shape_blocks(plants: &[Plant], members: &[u32], shape: &ModelShape, encoding: InstanceEncoding, size: f32, most: u8) -> Vec<BlockShape> {
+    let mut blocks: Vec<Vec<u32>> = Vec::new();
+    for column in cells(plants, members, 0, size, most) {
+        for row in cells(plants, &column, 1, size, most) {
+            blocks.extend(cells(plants, &row, 2, size, most));
+        }
+    }
+    blocks.sort_by_key(|block| block.first().copied());
+    blocks
+        .into_iter()
+        .map(|members| {
+            let held: Vec<&Plant> = members.iter().map(|&member| &plants[member as usize]).collect();
+            let (low, high) = block_bounds(&held, shape, encoding);
+            BlockShape {
+                bounds_min: low,
+                bounds_size: std::array::from_fn(|axis| (high[axis] - low[axis]).max(1e-4)),
+                sphere: block_sphere(&held, shape, encoding),
+                members,
+            }
+        })
+        .collect()
+}
+
+/// The box a block's positions are packed in: of the positions, in Halo 4 of
+/// the plants' turned model boxes.
+fn block_bounds(plants: &[&Plant], shape: &ModelShape, encoding: InstanceEncoding) -> ([f32; 3], [f32; 3]) {
+    let mut low = [f32::MAX; 3];
+    let mut high = [f32::MIN; 3];
+    let mut hold = |point: [f32; 3]| {
+        for axis in 0..3 {
+            low[axis] = low[axis].min(point[axis]);
+            high[axis] = high[axis].max(point[axis]);
+        }
+    };
+    for plant in plants {
+        match encoding {
+            InstanceEncoding::Halo3 | InstanceEncoding::Odst | InstanceEncoding::Reach => hold(plant.position),
+            InstanceEncoding::Halo4 => {
+                let basis = quaternion_basis(plant.rotation);
+                for corner in 0..8 {
+                    let corner = std::array::from_fn(|axis| {
+                        (if corner >> axis & 1 != 0 { shape.high[axis] } else { shape.low[axis] }) * plant.scale
+                    });
+                    let turned = basis_apply(&basis, corner);
+                    hold(std::array::from_fn(|axis| plant.position[axis] + turned[axis]));
+                }
+            }
+        }
+    }
+    (low, high)
+}
+
+/// The plants lowest and highest along `axis`; the first to reach an end
+/// keeps it.
+fn extremes<'a>(plants: &[&'a Plant], axis: usize) -> Option<(&'a Plant, &'a Plant)> {
+    let first = *plants.first()?;
+    let (mut lowest, mut highest) = (first, first);
+    for &plant in plants {
+        if plant.position[axis] < lowest.position[axis] {
+            lowest = plant;
+        }
+        if plant.position[axis] > highest.position[axis] {
+            highest = plant;
+        }
+    }
+    Some((lowest, highest))
+}
+
+/// A block's sphere: around its extreme pair along x or along y, each plant
+/// a sphere of the model's radius times its scale, whichever pair spans
+/// more; then grown over every plant in turn. Halo 3, ODST (`0x140504580`)
+/// and Reach (M `0x140125FD0`) take the model's reach about each plant's
+/// foot and, of equal spans, y; Halo 4 half the box's diagonal, x, and grows
+/// toward the box's center.
+fn block_sphere(plants: &[&Plant], shape: &ModelShape, encoding: InstanceEncoding) -> BoundingSphere {
+    let halo4 = match encoding {
+        InstanceEncoding::Halo3 | InstanceEncoding::Odst | InstanceEncoding::Reach => false,
+        InstanceEncoding::Halo4 => true,
+    };
+    let (model_radius, model_center, least) = if halo4 { (shape.half_diagonal, shape.center, 0.0) } else { (shape.reach, [0.0; 3], 1e-4) };
+    let (Some(along_x), Some(along_y)) = (extremes(plants, 0), extremes(plants, 1)) else { return BoundingSphere::default() };
+    let span = |(a, b): (&Plant, &Plant)| {
+        let step: [f32; 3] = std::array::from_fn(|axis| b.position[axis] - a.position[axis]);
+        let length = dot(step, step).sqrt();
+        let (from, to) = (model_radius * a.scale, model_radius * b.scale);
+        let share = if length > 0.0 { (to - from) / length.max(least) + 0.5 } else { 0.5 };
+        let center: [f32; 3] = std::array::from_fn(|axis| a.position[axis] + step[axis] * share);
+        (length + from + to, center)
+    };
+    let (x, y) = (span(along_x), span(along_y));
+    let takes_y = if halo4 { y.0 > x.0 } else { y.0 >= x.0 };
+    let (diameter, center) = if takes_y { y } else { x };
+    let mut sphere = BoundingSphere { center, radius: diameter / 2.0 };
+    for plant in plants {
+        let away: [f32; 3] =
+            std::array::from_fn(|axis| plant.position[axis] + plant.scale * model_center[axis] - sphere.center[axis]);
+        let distance = dot(away, away).sqrt();
+        let reach = model_radius * plant.scale + distance;
+        if reach > sphere.radius && (distance > 0.0 || !halo4) {
+            let radius = (sphere.radius + reach) / 2.0;
+            let share = (reach - radius) / distance.max(least);
+            sphere = BoundingSphere { center: std::array::from_fn(|axis| sphere.center[axis] + away[axis] * share), radius };
+        }
+    }
+    sphere
+}
+
+/// One set's buffer in one BSP as its blocks are closed.
+#[derive(Default)]
+struct SetBuffer {
+    instances: Vec<u8>,
+    blocks: Vec<DecoratorBlock>,
+}
+
+impl SetBuffer {
+    /// Adds a block's lit plants. `meshes`: how many the set's model has, for
+    /// the games that sort by them (Halo 3 T `0x140C4C150`, ODST
+    /// `0x14092CD70`; their sort is not stable, this one is).
+    fn close(&mut self, cluster: ClusterReference, shape: &BlockShape, mut plants: Vec<[u8; 16]>, meshes: Option<usize>) {
+        if meshes.is_some() {
+            plants.sort_by_key(|plant| plant[7]);
+        }
+        for piece in plants.chunks(BLOCK_PLANTS) {
+            self.blocks.push(DecoratorBlock {
+                first: (self.instances.len() / 16) as u32,
+                count: piece.len() as u16,
+                bounds_min: shape.bounds_min,
+                bounds_size: shape.bounds_size,
+                sphere: shape.sphere,
+                mesh_starts: (0..meshes.unwrap_or(0))
+                    .map(|mesh| piece.partition_point(|plant| usize::from(plant[7]) < mesh) as u16)
+                    .collect(),
+                clusters: vec![cluster],
+            });
+            self.instances.extend(piece.iter().flatten());
+        }
+    }
+
+    fn finish(self, set: u16, lit: u32, dropped: u32) -> BspDecoratorSet {
+        BspDecoratorSet { set, instances: Arc::from(self.instances), blocks: self.blocks, lit, dropped }
+    }
+}
+
+/// How many meshes a block's starts are kept for.
+fn sorted_meshes(set: &DecoratorSetDefinition, rules: &DecoratorRules) -> Option<usize> {
+    rules.sort_by_mesh.then_some(set.instance_placements.len())
 }
 
 // ---------------------------------------------------------------- the bake
 
-/// The ten rays: start as a fraction of the model box, direction, length
-/// (ground T `0x141348120`, hanging T `0x141348240`).
-pub const GROUND_RAYS: [([f32; 3], [f32; 3], f32); 10] = [
-    ([0.5, 0.5, 0.9], [0.0, 0.0, -1.0], 2.8),
-    ([0.5, 0.5, 0.1], [0.0, 0.0, 1.0], 2.0),
-    ([0.5, 0.1, 0.5], [0.0, 1.0, 0.0], 2.0),
-    ([0.5, 0.9, 0.5], [0.0, -1.0, 0.0], 2.0),
-    ([0.1, 0.5, 0.5], [1.0, 0.0, 0.0], 2.0),
-    ([0.9, 0.5, 0.5], [-1.0, 0.0, 0.0], 2.0),
-    ([0.9, 0.5, 0.9], [0.0, 0.0, -1.0], 2.8),
-    ([0.1, 0.5, 0.9], [0.0, 0.0, -1.0], 2.8),
-    ([0.5, 0.9, 0.9], [0.0, 0.0, -1.0], 2.8),
-    ([0.5, 0.1, 0.9], [0.0, 0.0, -1.0], 2.8),
-];
+/// Placements stood up by one thread at a time.
+const STANDING_ROWS: usize = 4096;
+/// Plants lit by one thread at a time: each casts ten rays and more.
+const LIGHTING_PLANTS: usize = 64;
 
-pub const HANGING_RAYS: [([f32; 3], [f32; 3], f32); 10] = [
-    ([0.1, 0.5, 0.9], [1.0, 0.0, -0.1], 1.5),
-    ([0.9, 0.5, 0.9], [-1.0, 0.0, -0.1], 1.5),
-    ([0.5, 0.1, 0.9], [0.0, 1.0, -0.1], 1.5),
-    ([0.5, 0.9, 0.9], [0.0, -1.0, -0.1], 1.5),
-    ([0.1, 0.1, 0.8], [0.7, 0.7, 0.3], 1.5),
-    ([0.9, 0.9, 0.8], [-0.7, -0.7, 0.3], 1.5),
-    ([0.1, 0.9, 0.8], [0.7, -0.7, 0.3], 1.5),
-    ([0.9, 0.1, 0.8], [-0.7, 0.7, 0.1], 1.5),
-    ([0.5, 0.5, 0.7], [0.0, 0.0, 1.0], 1.0),
-    ([0.5, 0.5, 0.9], [0.0, 0.0, -1.0], 2.0),
-];
-
-fn point(p: [f32; 3]) -> RealPoint3d {
-    RealPoint3d { x: p[0], y: p[1], z: p[2] }
+/// A set with the placements to bake.
+struct SetJob<'a> {
+    /// Index into [`PlacedDecorators::sets`].
+    set: u16,
+    definition: &'a DecoratorSetDefinition,
+    do_not_desaturate: bool,
+    shape: ModelShape,
+    rows: &'a [PlacementRows<'a>],
 }
 
-/// The light of one instance (T `0x140C4AF00`, 2-h3 §5.3 steps 1–7): the
-/// colour bytes and, for shader 3, the motion byte; `None` when no ray found
-/// light (the tool removes the instance).
-fn light_instance(level: &Level, sampling: &LevelSampling, def: &DecoratorSetDefinition, bytes: &[u8; 16], decoded: &Instance, sun: ([f32; 3], [f32; 3])) -> Option<([u8; 4], Option<u8>)> {
-    let p = decoded.position;
-    // The quaternion as the tool reads it back: `(byte − 127)·√2/127` (PC
-    // bytes carry +127), its scale `s = |q|²` (T `0x14083A500`).
-    let qd = [8, 9, 10, 11].map(|i| (f32::from(bytes[i].wrapping_sub(127) as i8) * 2f32.sqrt()) / 127.0);
-    let s = ((qd[1] * qd[1] + qd[0] * qd[0]) + qd[2] * qd[2]) + qd[3] * qd[3];
-    let q = RealQuaternion { i: qd[0], j: qd[1], k: qd[2], w: qd[3] };
-    let tint = [0, 1, 2].map(|k| srgb_to_linear(f32::from(bytes[12 + k]) / 255.0));
-    let g = f32::from(bytes[15]) / 255.0;
-    let [bmin, bmax] = def.bounds;
-    let d = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
-    let r = dot(d, d).sqrt() / 2.0;
-    // The model box's centre, where the `dont sample light through
-    // geometry` test starts (T `0x140C4AF00`: `p + R(bmin + d/2)·s`).
-    let centre = {
-        let c = basis_apply(&quaternion_basis(q), [0, 1, 2].map(|k| d[k] * 0.5 + bmin[k]));
-        [0, 1, 2].map(|k| c[k] * s + p[k])
-    };
-    let rays = match def.pattern {
-        LightSamplingPattern::Ground => &GROUND_RAYS,
-        LightSamplingPattern::Hanging => &HANGING_RAYS,
-    };
-    let mut sh = Sh9Rgb::default();
-    let mut albedo = [0.0f32; 3];
-    let mut normal = [0.0f32; 3];
-    let mut total = 0.0f32;
-    for (start, dir, length) in rays {
-        let local = [0, 1, 2].map(|k| bmin[k] + d[k] * start[k]);
-        let rl = basis_apply(&quaternion_basis(q), local);
-        let origin = [0, 1, 2].map(|k| p[k] + rl[k] * s);
-        let rv = basis_apply(&quaternion_basis(q), *dir);
-        let v = rv.map(|c| c * r * length * s);
-        // `dont sample light through geometry`: a hit between the centre
-        // and the ray's origin is taken first.
-        let mut hit = None;
-        if def.dont_sample_light_through_geometry {
-            let to = [origin[0] - centre[0], origin[1] - centre[1], origin[2] - centre[2]];
-            let (outcome, s0) = sample(level, sampling, point(centre), RealVector3d { i: to[0], j: to[1], k: to[2] }, true, true);
-            if outcome == SampleOutcome::Success {
-                hit = Some(s0);
+enum Light<'a> {
+    Rays(&'a dyn DecoratorLightSampler),
+    /// No active BSP has a lightmap, or no light was asked for.
+    Unlit(UnlitDecorators),
+}
+
+impl Light<'_> {
+    fn plant_light(&self, plant: &PackedPlant<'_>) -> Option<PlantLight> {
+        match self {
+            Light::Rays(sampler) => sampler.plant_light(plant),
+            Light::Unlit(unlit) => Some(unlit.plant_light(plant)),
+        }
+    }
+}
+
+struct Bake<'a> {
+    level: &'a Level,
+    rules: &'a DecoratorRules,
+    transform: GlobalTransform,
+    light: Light<'a>,
+    tags: &'a Tags,
+    threads: usize,
+    /// Bake only what stands in this BSP.
+    only: Option<BspIndex>,
+}
+
+/// One set's plants in one BSP, in the order of their placements.
+#[derive(Default)]
+struct Standing {
+    clusters: Vec<u16>,
+    plants: Vec<Plant>,
+}
+
+/// A block whose plants wait for their light.
+struct OpenBlock {
+    cluster: u16,
+    shape: BlockShape,
+    packed: Vec<[u8; 16]>,
+}
+
+fn continue_unless_cancelled(tags: &Tags) -> Result<(), LevelError> {
+    if tags.is_cancelled() { Err(LevelError::Cancelled) } else { Ok(()) }
+}
+
+impl Bake<'_> {
+    /// The sets of `jobs` by active BSP, each with plants left in it.
+    fn run(&self, jobs: &[SetJob<'_>]) -> Result<Vec<Vec<BspDecoratorSet>>, LevelError> {
+        let standing = self.stand(jobs)?;
+        let filled: Vec<(usize, &Standing)> = standing.iter().enumerate().filter(|(_, standing)| !standing.plants.is_empty()).collect();
+        let open = par_map(&filled, self.threads, |&(at, standing)| {
+            if self.tags.is_cancelled() { Vec::new() } else { self.open_blocks(&jobs[at % jobs.len()], standing) }
+        });
+        continue_unless_cancelled(self.tags)?;
+        self.close_blocks(jobs, &filled, &open)
+    }
+
+    /// Every placement stood up in the BSPs that hold it, by BSP and then by
+    /// job.
+    fn stand(&self, jobs: &[SetJob<'_>]) -> Result<Vec<Standing>, LevelError> {
+        let mut parts: Vec<(usize, &PlacementRows<'_>, Range<usize>)> = Vec::new();
+        for (at, job) in jobs.iter().enumerate() {
+            for rows in job.rows {
+                parts.extend((0..rows.len).step_by(STANDING_ROWS).map(|first| (at, rows, first..(first + STANDING_ROWS).min(rows.len))));
             }
         }
-        if hit.is_none() {
-            let (outcome, s1) = sample(level, sampling, point(origin), RealVector3d { i: v[0], j: v[1], k: v[2] }, true, true);
-            if outcome == SampleOutcome::Success {
-                hit = Some(s1);
+        let stood = par_map(&parts, self.threads, |(at, rows, range)| {
+            let mut out: Vec<(usize, u16, Plant)> = Vec::new();
+            if !self.tags.is_cancelled() {
+                for row in range.clone() {
+                    self.stand_placement(&jobs[*at], &rows.read(row, self.rules.owner), &mut out);
+                }
+            }
+            out
+        });
+        continue_unless_cancelled(self.tags)?;
+        let mut standing: Vec<Standing> = std::iter::repeat_with(Standing::default).take(self.level.bsps.len() * jobs.len()).collect();
+        for ((at, ..), stood) in parts.iter().zip(stood) {
+            for (slot, cluster, plant) in stood {
+                let held = &mut standing[slot * jobs.len() + at];
+                held.clusters.push(cluster);
+                held.plants.push(plant);
             }
         }
-        let Some(h) = hit else { continue };
-        // A hit whose constant term is ≤ 0 in all three channels adds
-        // nothing (T `0x140C4AF00`).
-        if !(0..3).any(|c| h.light.sh.0[c][0] > 0.0) {
-            continue;
-        }
-        let e = [h.point.x - p[0], h.point.y - p[1], h.point.z - p[2]];
-        let w = 1.0 / (dot(e, e).sqrt() + (0.3 * r).max(1e-4));
-        for c in 0..3 {
-            for t in 0..9 {
-                sh.0[c][t] += h.light.sh.0[c][t] * w;
+        Ok(standing)
+    }
+
+    /// A placement in each active BSP that holds it: the BSP's place in
+    /// `Level::bsps`, the cluster, the plant.
+    fn stand_placement(&self, job: &SetJob<'_>, stored: &StoredPlacement, out: &mut Vec<(usize, u16, Plant)>) {
+        let Some(plant) = stand_up_type(stored, job.definition, self.rules, &self.transform) else { return };
+        let mut owner = self.rules.owner.at_first(stored.runtime_bsp_index);
+        for (slot, bsp) in self.level.bsps.iter().enumerate() {
+            let cloned = self.level.scenario.bsps.get(usize::from(bsp.index)).map_or(BspMask::EMPTY, |bsp| bsp.cloned);
+            if owner.admits(bsp.index, cloned)
+                && let Some(cluster) = cluster_of(self.level, bsp, &plant, self.rules.light, job.shape.reach)
+            {
+                owner = owner.once_held_by(bsp.index);
+                if self.only.is_none_or(|only| only == bsp.index) {
+                    out.push((slot, cluster, plant));
+                }
             }
-            albedo[c] += h.diffuse[c] * w;
-            normal[c] += h.normal[c] * w;
-        }
-        total += w;
-    }
-    if total <= 0.0 {
-        return None;
-    }
-    let n = unit_or_unchanged(normal);
-    let mut k = 1.0;
-    let mut motion = None;
-    if def.render_shader == 3 {
-        let (sun_dir, sun_color) = sun;
-        let v = (0..3).map(|c| (ravi_order_3(sun_dir, &sh.0[c]) / total).max(0.0) / sun_color[c].max(1e-4)).fold(f32::INFINITY, f32::min);
-        let v = (5.0 * v).clamp(0.0, 1.0);
-        k = 1.0 - 0.75 * v;
-        motion = Some((255.0 * v) as u8);
-    }
-    let light = [0, 1, 2].map(|c| (ravi_order_3(n, &sh.0[c]) * k / total).max(0.0));
-    let colour = [0, 1, 2].map(|c| ((albedo[c] / total) * g + tint[c] * (1.0 - g)) * light[c]);
-    Some((encode_rgbe_halo3(colour), motion))
-}
-
-/// The tool's unlit path (T `0x140C4AF00` with lighting off, the BSP
-/// without a lightmap or `light_decorators` 0; Halo 3 Sapien `0x1407F1290`
-/// the same): the tint read back from its bytes, × 1, RGBE-encoded; no
-/// ground mix; a sun-only set's motion byte 0.
-fn unlit_instance(def: &DecoratorSetDefinition, bytes: &[u8; 16]) -> ([u8; 4], Option<u8>) {
-    let tint = [0, 1, 2].map(|k| srgb_to_linear(f32::from(bytes[12 + k]) / 255.0));
-    (encode_rgbe_halo3(tint), (def.render_shader == 3).then_some(0))
-}
-
-/// A group under construction.
-#[derive(Debug, Clone, Default)]
-struct GroupBuild {
-    key: (usize, usize, usize),
-    instances: Vec<Instance>,
-}
-
-/// `n = clamp(ceil(extent/S), 1, 10)`, the cell `max(extent/n, 1e-4)`, and the
-/// cell index `clamp(floor((v − min)/cell), 0, n − 1)`.
-fn cell_of(v: f32, min: f32, max: f32, s: f32) -> usize {
-    let extent = max - min;
-    let n = ((extent / s).ceil() as i64).clamp(1, 10);
-    let cell = (extent / n as f32).max(1e-4);
-    (((v - min) / cell).floor() as i64).clamp(0, n - 1) as usize
-}
-
-fn extent_of<'a>(values: impl Iterator<Item = &'a f32>) -> (f32, f32) {
-    values.fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)))
-}
-
-/// One set's instances of one cluster into groups (2-h3 §5.3 "Grouping"):
-/// columns over x, rows over y inside each column's own range, layers over z
-/// inside each (column, row)'s range; groups in the order their first
-/// placement is met; at most 1000.
-fn group_cluster(instances: &[Instance], cull_block_size: f32, dropped: &mut usize) -> Vec<GroupBuild> {
-    let s = cull_block_size.clamp(3.0, 100.0);
-    let (x0, x1) = extent_of(instances.iter().map(|i| &i.position[0]));
-    let column: Vec<usize> = instances.iter().map(|i| cell_of(i.position[0], x0, x1, s)).collect();
-    let mut row = vec![0usize; instances.len()];
-    let mut layer = vec![0usize; instances.len()];
-    let columns = column.iter().copied().max().map_or(0, |c| c + 1);
-    for c in 0..columns {
-        let members: Vec<usize> = (0..instances.len()).filter(|&i| column[i] == c).collect();
-        let (y0, y1) = extent_of(members.iter().map(|&i| &instances[i].position[1]));
-        for &i in &members {
-            row[i] = cell_of(instances[i].position[1], y0, y1, s);
-        }
-        let rows = members.iter().map(|&i| row[i]).max().map_or(0, |r| r + 1);
-        for r in 0..rows {
-            let cell: Vec<usize> = members.iter().copied().filter(|&i| row[i] == r).collect();
-            let (z0, z1) = extent_of(cell.iter().map(|&i| &instances[i].position[2]));
-            for &i in &cell {
-                layer[i] = cell_of(instances[i].position[2], z0, z1, s);
+            if self.only == Some(bsp.index) {
+                return;
             }
         }
     }
-    let mut groups: Vec<GroupBuild> = Vec::new();
-    for (i, inst) in instances.iter().enumerate() {
-        let key = (column[i], row[i], layer[i]);
-        match groups.iter().position(|g| g.key == key) {
-            Some(j) => groups[j].instances.push(*inst),
-            None if groups.len() < 1000 => groups.push(GroupBuild { key, instances: vec![*inst] }),
-            None => *dropped += 1,
-        }
-    }
-    groups
-}
 
-/// A group's bounds, scale and sphere (2-h3 §5.3): the box of its positions;
-/// the sphere from the larger of the extreme-x and extreme-y pairs (each a
-/// sphere of radius `R·scale`, `R` the length of the model box's per-axis
-/// largest magnitude), grown over every instance.
-fn group_bounds(instances: &[Instance], model_r: f32) -> ([f32; 3], [f32; 3], [f32; 3], f32) {
-    let mut lo = [f32::MAX; 3];
-    let mut hi = [f32::MIN; 3];
-    for i in instances {
-        for k in 0..3 {
-            lo[k] = lo[k].min(i.position[k]);
-            hi[k] = hi[k].max(i.position[k]);
-        }
-    }
-    let scale = [0, 1, 2].map(|k| (hi[k] - lo[k]).max(1e-4) / 65535.0);
-    let extreme = |axis: usize| {
-        let a = instances.iter().min_by(|x, y| x.position[axis].total_cmp(&y.position[axis]));
-        let b = instances.iter().max_by(|x, y| x.position[axis].total_cmp(&y.position[axis]));
-        a.zip(b)
-    };
-    let sphere_of = |a: &Instance, b: &Instance| {
-        let (ra, rb) = (model_r * a.scale, model_r * b.scale);
-        let ab = [b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]];
-        let len = dot(ab, ab).sqrt();
-        let radius = (len + ra + rb) / 2.0;
-        // The centre on a→b where the two spheres' far sides are equidistant
-        // `[inferred: 2-h3 §5.3 prints the fraction without its ½]`.
-        let f = (rb - ra) / len.max(1e-4) * 0.5 + 0.5;
-        ([0, 1, 2].map(|k| a.position[k] + ab[k] * f), radius, len)
-    };
-    let (mut center, mut radius) = match (extreme(0), extreme(1)) {
-        (Some((a, b)), Some((c, d))) => {
-            let x = sphere_of(a, b);
-            let y = sphere_of(c, d);
-            if y.2 > x.2 { (y.0, y.1) } else { (x.0, x.1) }
-        }
-        _ => ([0.0; 3], 0.0),
-    };
-    for i in instances {
-        let e = [i.position[0] - center[0], i.position[1] - center[1], i.position[2] - center[2]];
-        let dist = dot(e, e).sqrt();
-        let reach = model_r * i.scale + dist;
-        if reach > radius {
-            let new_radius = (radius + reach) / 2.0;
-            if dist > 0.0 {
-                let shift = (new_radius - radius) / dist;
-                center = [0, 1, 2].map(|k| center[k] + e[k] * shift);
+    /// The blocks of one set in one BSP, clusters ascending, packed.
+    fn open_blocks(&self, job: &SetJob<'_>, standing: &Standing) -> Vec<OpenBlock> {
+        let size = self.rules.block_size(job.definition.cull_block_size);
+        let most = self.rules.most_cells(job.definition.cells_31);
+        let cluster_of = |member: u32| standing.clusters[member as usize];
+        let mut order: Vec<u32> = (0..standing.plants.len() as u32).collect();
+        order.sort_by_key(|&member| cluster_of(member));
+        let mut open = Vec::new();
+        for members in order.chunk_by(|&a, &b| cluster_of(a) == cluster_of(b)) {
+            for shape in shape_blocks(&standing.plants, members, &job.shape, self.rules.encoding, size, most) {
+                let packed = shape
+                    .members
+                    .iter()
+                    .map(|&member| pack_instance(self.rules.encoding, &standing.plants[member as usize], shape.bounds_min, shape.bounds_size))
+                    .collect();
+                open.push(OpenBlock { cluster: cluster_of(members[0]), shape, packed });
             }
-            radius = new_radius;
         }
+        open
     }
-    (lo, scale, center, radius)
+
+    /// Lights every plant, takes out the ones the game removes and joins the
+    /// blocks into a buffer for each set. The bounds stay those of all the
+    /// plants, which the games work out first.
+    fn close_blocks(&self, jobs: &[SetJob<'_>], filled: &[(usize, &Standing)], open: &[Vec<OpenBlock>]) -> Result<Vec<Vec<BspDecoratorSet>>, LevelError> {
+        let mut parts: Vec<(usize, &OpenBlock, &[[u8; 16]])> = Vec::new();
+        for (&(at, _), blocks) in filled.iter().zip(open) {
+            for block in blocks {
+                parts.extend(block.packed.chunks(LIGHTING_PLANTS).map(|plants| (at, block, plants)));
+            }
+        }
+        let lights = par_map(&parts, self.threads, |&(at, block, plants)| {
+            if self.tags.is_cancelled() { Vec::new() } else { self.light(at, jobs, block, plants) }
+        });
+        continue_unless_cancelled(self.tags)?;
+        let mut lights = lights.into_iter();
+        let mut out: Vec<Vec<BspDecoratorSet>> = self.level.bsps.iter().map(|_| Vec::new()).collect();
+        for (&(at, _), blocks) in filled.iter().zip(open) {
+            let (slot, job) = (at / jobs.len(), &jobs[at % jobs.len()]);
+            let bsp = &self.level.bsps[slot];
+            let meshes = sorted_meshes(job.definition, self.rules);
+            let mut buffer = SetBuffer::default();
+            let (mut placed, mut dropped) = (0, 0);
+            for block in blocks {
+                let pieces = block.packed.len().div_ceil(LIGHTING_PLANTS);
+                let plants: Vec<[u8; 16]> = lights.by_ref().take(pieces).flatten().collect();
+                placed += plants.len() as u32;
+                dropped += (block.packed.len() - plants.len()) as u32;
+                buffer.close(ClusterReference { bsp: bsp.index, cluster: block.cluster }, &block.shape, plants, meshes);
+            }
+            let by_rays = matches!(self.light, Light::Rays(_)) && bsp.lightmap.is_some();
+            out[slot].push(buffer.finish(job.set, if by_rays { placed } else { 0 }, dropped));
+        }
+        Ok(out)
+    }
+
+    /// Some of a block's plants with their light, without those it removes.
+    fn light(&self, at: usize, jobs: &[SetJob<'_>], block: &OpenBlock, plants: &[[u8; 16]]) -> Vec<[u8; 16]> {
+        let job = &jobs[at % jobs.len()];
+        let bsp = self.level.bsps[at / jobs.len()].index;
+        plants
+            .iter()
+            .filter_map(|bytes| {
+                let light = self.light.plant_light(&PackedPlant {
+                    bytes,
+                    encoding: self.rules.encoding,
+                    bounds_min: block.shape.bounds_min,
+                    bounds_size: block.shape.bounds_size,
+                    set: job.definition,
+                    do_not_desaturate: job.do_not_desaturate,
+                    bsp,
+                    cluster: block.cluster,
+                })?;
+                let mut lit = *bytes;
+                write_light(&mut lit, light, self.rules.encoding);
+                Some(lit)
+            })
+            .collect()
+    }
 }
 
-/// The decorators of every active BSP, in BSP index order (the tools bake at
-/// each BSP's load; a placement already owned by an earlier BSP joins this
-/// one only when this BSP's `cloned bsp flags` name that BSP).
-pub fn decorator_bake(level: &Level, sampling: &LevelSampling, inputs: &DecoratorBakeInputs, options: DecoratorBakeOptions) -> DecoratorGroups {
-    decorator_bake_threads(level, sampling, inputs, options, 0)
+/// A set's `do not desaturate` (render flags bit 4), which only Halo 4 has.
+fn do_not_desaturate(tag: Option<&TagReference>, rules: &DecoratorRules, tags: &Tags) -> bool {
+    match rules.light {
+        DecoratorLightRule::Halo3 | DecoratorLightRule::Odst | DecoratorLightRule::Reach => false,
+        DecoratorLightRule::Halo4 => tag
+            .and_then(|tag| tags.noted(tags.tag(tag)))
+            .is_some_and(|set| set.root().has_flag("render flags", "do not desaturate")),
+    }
 }
 
-/// [`decorator_bake`] lighting on `threads` threads (0: the machine's
-/// parallelism; the result is the same for any count).
-pub fn decorator_bake_threads(level: &Level, sampling: &LevelSampling, inputs: &DecoratorBakeInputs, options: DecoratorBakeOptions, threads: usize) -> DecoratorGroups {
-    let mut out = DecoratorGroups::default();
-    let mut owner: Vec<Vec<Option<BspIndex>>> = inputs.sets.iter().map(|s| vec![None; s.placements.len()]).collect();
-    for loaded in &level.bsps {
-        let bsp = loaded.index;
-        let Some(collision) = level.collision.bsp(bsp) else { continue };
-        let cloned = inputs.cloned_bsp_flags.get(bsp as usize).copied().unwrap_or(0);
-        let lit = options.light && loaded.lightmap.is_some();
-        let mut result = BspDecorators { bsp, clusters: vec![Vec::new(); loaded.structure.clusters.len()], ..BspDecorators::default() };
-        for (si, set) in inputs.sets.iter().enumerate() {
-            let Some(def) = &set.definition else { continue };
-            // 1–4: per placement, its instance, cluster and owner.
-            let mut by_cluster: Vec<(u16, Vec<Instance>)> = Vec::new();
-            for (pi, pl) in set.placements.iter().enumerate() {
-                let Some(mesh) = def.type_meshes.get(pl.type_index as usize).copied().filter(|&m| m >= 0 && (m as usize) < def.instance_placements.len()) else {
-                    result.dropped_bad_type += 1;
-                    continue;
+fn set_definition(tag: Option<&TagReference>, tags: &Tags) -> Option<Arc<DecoratorSetDefinition>> {
+    tag.and_then(|tag| tags.noted(tags.runtime::<DecoratorSetDefinition>(tag, &())))
+}
+
+fn open_layers<'a>(level: &'a Level, tags: &Tags) -> Result<Vec<(&'a ScenarioLayer, LoadedTag)>, LevelError> {
+    level.scenario.layers.iter().filter(|layer| layer.categories.contains(&Category::Decorators)).map(|layer| {
+        continue_unless_cancelled(tags)?;
+        let tag = tags.tag(&layer.key).map_err(|error| {
+            if tags.is_cancelled() { LevelError::Cancelled } else { LevelError::Scenario(error.into()) }
+        })?;
+        Ok((layer, tag))
+    }).collect()
+}
+
+fn light_of<'a>(level: &Level, rules: &DecoratorRules, light: Option<&'a dyn DecoratorLightSampler>, tags: &Tags) -> Light<'a> {
+    match light {
+        Some(sampler) => Light::Rays(sampler),
+        None => Light::Unlit(UnlitDecorators::load(level, rules.light, tags)),
+    }
+}
+
+/// All sets of the level in all its active BSPs. The placements are read
+/// from the scenario's layers and not kept. `light` `None`: every plant as in
+/// a BSP without a lightmap. The result is the same for any number of
+/// threads.
+pub fn decorators_bake(
+    level: &Level,
+    rules: &DecoratorRules,
+    light: Option<&dyn DecoratorLightSampler>,
+    tags: &Tags,
+    threads: usize,
+) -> Result<PlacedDecorators, LevelError> {
+    if !rules.placed {
+        return Ok(PlacedDecorators::default());
+    }
+    let layers = open_layers(level, tags)?;
+    let sources = DecoratorSources::read(level, &layers, rules);
+    let read = par_map(&sources.sets, threads, |source| {
+        let set = PlacedSet { tag: source.tag.clone(), definition: set_definition(source.tag.as_ref(), tags) };
+        (set, do_not_desaturate(source.tag.as_ref(), rules, tags))
+    });
+    continue_unless_cancelled(tags)?;
+    let jobs: Vec<SetJob<'_>> = sources
+        .sets
+        .iter()
+        .zip(&read)
+        .enumerate()
+        .filter_map(|(index, (source, (set, do_not_desaturate)))| {
+            let definition = set.definition.as_deref()?;
+            (!source.rows.is_empty()).then(|| SetJob {
+                set: index as u16,
+                definition,
+                do_not_desaturate: *do_not_desaturate,
+                shape: ModelShape::of(definition.bounds),
+                rows: &source.rows,
+            })
+        })
+        .collect();
+    let baked: Vec<Vec<BspDecoratorSet>> = if jobs.is_empty() {
+        level.bsps.iter().map(|_| Vec::new()).collect()
+    } else {
+        let light = light_of(level, rules, light, tags);
+        Bake { level, rules, transform: sources.transform, light, tags, threads, only: None }.run(&jobs)?
+    };
+    let bsps = level
+        .bsps
+        .iter()
+        .zip(baked)
+        .map(|(bsp, mut sets)| {
+            // Every plant of a set can have been removed.
+            sets.retain(|set| !set.blocks.is_empty());
+            BspDecorators { bsp: bsp.index, sets }
+        })
+        .collect();
+    Ok(PlacedDecorators { sets: read.into_iter().map(|(set, _)| set).collect(), bsps })
+}
+
+/// One merged set in one BSP again, after an edit of its placements or of
+/// the set itself; without blocks when nothing stands there any more. The
+/// lower active BSPs are asked too, as one of them may own a placement.
+pub fn decorator_set_rebake(
+    level: &Level,
+    placed: &PlacedDecorators,
+    bsp: BspIndex,
+    set: u16,
+    light: Option<&dyn DecoratorLightSampler>,
+    tags: &Tags,
+) -> Result<BspDecoratorSet, LevelError> {
+    let rules = tags.rules().decorators;
+    if !rules.placed {
+        return Ok(BspDecoratorSet::empty(set));
+    }
+    let layers = open_layers(level, tags)?;
+    let sources = DecoratorSources::read(level, &layers, rules);
+    let (Some(source), Some(_)) = (sources.sets.get(usize::from(set)), level.bsp(bsp)) else {
+        tags.note(format!("decorators: the level has no set {set} in BSP {bsp}"));
+        return Ok(BspDecoratorSet::empty(set));
+    };
+    // A set that does not read after the edit is shown as it was.
+    let definition = set_definition(source.tag.as_ref(), tags).or_else(|| {
+        let before = placed.sets.get(usize::from(set))?;
+        before.definition.clone().filter(|_| same_reference(before.tag.as_ref(), source.tag.as_ref()))
+    });
+    continue_unless_cancelled(tags)?;
+    let Some(definition) = definition else { return Ok(BspDecoratorSet::empty(set)) };
+    let job = SetJob {
+        set,
+        definition: &definition,
+        do_not_desaturate: do_not_desaturate(source.tag.as_ref(), rules, tags),
+        shape: ModelShape::of(definition.bounds),
+        rows: &source.rows,
+    };
+    let bake = Bake {
+        level,
+        rules,
+        transform: sources.transform,
+        light: light_of(level, rules, light, tags),
+        tags,
+        threads: std::thread::available_parallelism().map_or(1, |threads| threads.get()),
+        only: Some(bsp),
+    };
+    let baked = bake.run(&[job])?.into_iter().flatten().next();
+    Ok(baked.unwrap_or_else(|| BspDecoratorSet::empty(set)))
+}
+
+// ---------------------------------------------------------------- a set on its own
+
+/// A set that stands in no level: `placements` through the level's bake as
+/// one BSP with one cluster, so its blocks, spheres and bytes are those the
+/// set would have in a level. No ray is cast: each plant takes `light` on
+/// its own color ([`placement_light`]) and stands in full sun.
+pub fn decorator_patch_bake(set: PlacedSet, placements: &[Placement], rules: &DecoratorRules, light: [f32; 3]) -> PlacedDecorators {
+    let mut buffer = SetBuffer::default();
+    if let Some(definition) = set.definition.as_deref() {
+        let share = |share: f32| (share.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let (plants, colors): (Vec<Plant>, Vec<[f32; 3]>) = placements
+            .iter()
+            .filter_map(|placement| {
+                let [i, j, k, w] = placement.rotation;
+                let stored = StoredPlacement {
+                    position: placement.position,
+                    rotation: RealQuaternion { i, j, k, w },
+                    scale: placement.scale,
+                    type_index: placement.type_index,
+                    motion: share(placement.motion),
+                    ground_tint: share(placement.ground_tint),
+                    tint: placement.tint,
+                    runtime_bsp_index: -1,
                 };
-                let ip = def.instance_placements[mesh as usize];
-                let g = inputs.layers.get(pl.layer as usize).copied().unwrap_or_default();
-                let local = basis_apply(&quaternion_basis(pl.rotation), ip.position);
-                let v = [pl.position.x + local[0], pl.position.y + local[1], pl.position.z + local[2]];
-                let position = [0, 1, 2].map(|k| g.offset[k] + g.axes[0][k] * v[0] + g.axes[1][k] * v[1] + g.axes[2][k] * v[2]);
-                let scale = (pl.scale * ip.scale).clamp(0.001, 2.0);
-                let up = basis_apply(&quaternion_basis(pl.rotation), [0.0, 0.0, 1.0]);
-                let leaf = (0..5).find_map(|step| {
-                    let nudge = 0.05 * step as f32;
-                    collision.structure.bsp3d_test_point(point([0, 1, 2].map(|k| position[k] + up[k] * nudge)))
-                });
-                let Some(cluster) = leaf.and_then(|l| collision.cluster_of_leaf(l)) else {
-                    result.dropped_no_leaf += 1;
-                    continue;
-                };
-                match owner[si][pi] {
-                    Some(b) if b != bsp && cloned & (1u32 << b) == 0 => {
-                        result.dropped_owned += 1;
-                        continue;
-                    }
-                    Some(_) => {}
-                    None => owner[si][pi] = Some(bsp),
-                }
-                let inst = Instance {
-                    position,
-                    rotation: pl.rotation,
-                    scale,
-                    mesh: mesh as u8,
-                    motion: pl.motion_scale,
-                    ground_tint: pl.ground_tint,
-                    tint: pl.tint,
-                };
-                match by_cluster.iter_mut().find(|(c, _)| *c == cluster) {
-                    Some((_, v)) => v.push(inst),
-                    None => by_cluster.push((cluster, vec![inst])),
-                }
-            }
-            if by_cluster.is_empty() {
-                continue;
-            }
-            by_cluster.sort_by_key(|(c, _)| *c);
-            let set_index = result.sets.len() as u8;
-            result.sets.push(si);
-            let [bmin, bmax] = def.bounds;
-            let model_r = (0..3).map(|k| bmin[k].abs().max(bmax[k].abs()).powi(2)).sum::<f32>().sqrt();
-            // The groups and their packed instances, then the light of every
-            // instance (in parallel; each reads only the level and its own
-            // bytes), then the groups closed up as the tool leaves them.
-            struct Pending {
-                cluster: u16,
-                bounds_min: [f32; 3],
-                bounds_scale: [f32; 3],
-                center: [f32; 3],
-                radius: f32,
-                first: usize,
-                count: usize,
-            }
-            let mut pending: Vec<Pending> = Vec::new();
-            // Per instance: its packed bytes, its decoded placement, its cluster's sun.
-            type Job = ([u8; 16], Instance, ([f32; 3], [f32; 3]));
-            let mut jobs: Vec<Job> = Vec::new();
-            for (cluster, instances) in &by_cluster {
-                let sun = loaded
-                    .structure
-                    .clusters
-                    .get(*cluster as usize)
-                    .and_then(|c| c.sky)
-                    .and_then(|s| usize::try_from(s).ok())
-                    .and_then(|s| sampling.skies.get(s))
-                    .map_or(([0.0, 0.0, -1.0], [1.0; 3]), |s| s.sun_or_default());
-                for group in group_cluster(instances, def.cull_block_size, &mut result.dropped_group_limit) {
-                    let (bounds_min, bounds_scale, center, radius) = group_bounds(&group.instances, model_r);
-                    pending.push(Pending { cluster: *cluster, bounds_min, bounds_scale, center, radius, first: jobs.len(), count: group.instances.len() });
-                    for i in &group.instances {
-                        let bytes = encode_instance(i.position, bounds_min, bounds_scale, i.motion, i.mesh, i.rotation, i.scale, i.tint, i.ground_tint);
-                        let decoded = Instance {
-                            position: [0, 1, 2].map(|k| bounds_min[k] + f32::from(u16::from_le_bytes([bytes[2 * k], bytes[2 * k + 1]])) * bounds_scale[k]),
-                            ..*i
-                        };
-                        jobs.push((bytes, decoded, sun));
-                    }
-                }
-            }
-            let lights = crate::decorators::par_map(&jobs, threads, |(bytes, decoded, sun)| {
-                if lit { light_instance(level, sampling, def, bytes, decoded, *sun) } else { Some(unlit_instance(def, bytes)) }
-            });
-            let mut buffer: Vec<u8> = Vec::new();
-            for g in &pending {
-                let mut packed: Vec<[u8; 16]> = Vec::with_capacity(g.count);
-                for k in g.first..g.first + g.count {
-                    let mut bytes = jobs[k].0;
-                    match lights[k] {
-                        Some((colour, motion)) => {
-                            bytes[12..16].copy_from_slice(&colour);
-                            if let Some(m) = motion {
-                                bytes[6] = m;
-                            }
-                            result.lit += usize::from(lit);
-                        }
-                        None => {
-                            result.unlit_removed += 1;
-                            continue;
-                        }
-                    }
-                    packed.push(bytes);
-                }
-                if packed.is_empty() {
-                    continue;
-                }
-                // Sorted by mesh when the set has more than one, with the
-                // per-mesh starts (T `0x140C4C150`; the tool's introsort is
-                // unstable, this sort is stable).
-                let mut model_start_index = Vec::new();
-                if def.valid_count > 1 {
-                    packed.sort_by_key(|b| b[7]);
-                    for j in 0..def.valid_count - 1 {
-                        let first = packed.iter().position(|b| usize::from(b[7]) > j).unwrap_or(packed.len());
-                        model_start_index.push(first as u16);
-                    }
-                }
-                let Some(slot) = result.clusters.get_mut(g.cluster as usize) else { continue };
-                let byte_offset = buffer.len() as i32;
-                for b in &packed {
-                    buffer.extend_from_slice(b);
-                }
-                slot.push(DecoratorGroup {
-                    count: packed.len() as u16,
-                    set: set_index,
-                    buffer: set_index,
-                    byte_offset,
-                    bounds_min: g.bounds_min,
-                    radius: g.radius,
-                    bounds_scale: g.bounds_scale,
-                    center: g.center,
-                    model_start_index,
-                });
-            }
-            result.buffers.push(buffer);
+                let plant = stand_up_type(&stored, definition, rules, &GlobalTransform::NONE)?;
+                Some((plant, placement_light(placement, light)))
+            })
+            .unzip();
+        let members: Vec<u32> = (0..plants.len() as u32).collect();
+        let (size, most) = (rules.block_size(definition.cull_block_size), rules.most_cells(definition.cells_31));
+        for shape in shape_blocks(&plants, &members, &ModelShape::of(definition.bounds), rules.encoding, size, most) {
+            let packed = shape
+                .members
+                .iter()
+                .map(|&member| {
+                    let mut bytes = pack_instance(rules.encoding, &plants[member as usize], shape.bounds_min, shape.bounds_size);
+                    write_light(&mut bytes, patch_light(rules.encoding, colors[member as usize]), rules.encoding);
+                    bytes
+                })
+                .collect();
+            buffer.close(ClusterReference { bsp: 0, cluster: 0 }, &shape, packed, sorted_meshes(definition, rules));
         }
-        out.bsps.push(result);
     }
-    out
+    let sets = if buffer.blocks.is_empty() { Vec::new() } else { vec![buffer.finish(0, 0, 0)] };
+    PlacedDecorators { sets: vec![set], bsps: vec![BspDecorators { bsp: 0, sets }] }
 }
 
-/// A packed instance's position as the shader decodes it: `min + u16 ·
-/// scale`.
-pub fn decode_position(bytes: &[u8; 16], group: &DecoratorGroup) -> [f32; 3] {
-    [0, 1, 2].map(|k| group.bounds_min[k] + f32::from(u16::from_le_bytes([bytes[2 * k], bytes[2 * k + 1]])) * group.bounds_scale[k])
+/// A color as the game's shader reads it. Reach's own encoding asks for the
+/// tint beside it; the shader reads Halo 3's the same way.
+fn patch_light(encoding: InstanceEncoding, color: [f32; 3]) -> PlantLight {
+    match encoding {
+        InstanceEncoding::Halo3 => PlantLight { color: encode_rgbe_halo3(color), sun: None },
+        InstanceEncoding::Odst => PlantLight { color: encode_rgbe_odst(color), sun: None },
+        InstanceEncoding::Reach => PlantLight { color: encode_rgbe_halo3(color), sun: Some(255) },
+        InstanceEncoding::Halo4 => PlantLight { color: encode_rgbk_halo4(color), sun: Some(255) },
+    }
 }
 
-/// The scale a packed quaternion carries: `2|q|²`.
-pub fn decode_scale(bytes: &[u8; 16]) -> f32 {
-    let q = decode_quaternion([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    2.0 * q.iter().map(|c| c * c).sum::<f32>()
-}
-
-use crate::render::render_objects_static_lighting::DEFAULT_PROBE;
-use crate::render::render_objects_static_lighting::dominant_light;
-use crate::geometry::geometry_sampling::sh_eval_direction;
-use crate::decorators::decorator_placement::Placement;
-
-/// The ground a placement's colour leans toward by its ground tint: the
+/// The ground a placement's color leans toward by its ground tint: the
 /// level's, which a set on its own has none of.
 const GROUND: [f32; 3] = [0.5; 3];
 
@@ -856,7 +1113,7 @@ pub fn baked_light() -> [f32; 3] {
     })
 }
 
-/// A placement's baked colour: its tint leaning toward the ground by its
+/// A placement's baked color: its tint leaning toward the ground by its
 /// ground tint, lit.
 pub fn placement_light(placement: &Placement, light: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|channel| {
@@ -869,53 +1126,180 @@ pub fn placement_light(placement: &Placement, light: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_tags::math::floating_point_tools::decode_rgbe;
 
-    #[test]
-    fn an_instance_packs_as_the_tool_packs_it() {
-        let q = RealQuaternion { i: 0.0, j: 0.0, k: 0.0, w: 1.0 };
-        let b = encode_instance([1.0, 2.0, 3.0], [0.0; 3], [1.0 / 65535.0; 3], 36, 5, q, 0.5, [0.5, 0.25, 0.0], 101);
-        // Positions truncate and stop at 65534.
-        assert_eq!(u16::from_le_bytes([b[0], b[1]]), 65534);
-        assert_eq!(b[6], 36);
-        assert_eq!(b[7], 5);
-        // w = 1 × √(0.5/2) × 127 = 63.5 → floor(64.0) = 64, + 127.
-        assert_eq!(b[11], 191);
-        assert_eq!(b[8], 127);
-        assert_eq!(b[15], 101);
-        assert_eq!(b[12], (linear_to_srgb(0.5) * 255.0) as u8);
-        // The scale comes back from the quaternion within a byte's rounding.
-        assert!((decode_scale(&b) - 0.5).abs() < 0.03, "{}", decode_scale(&b));
-        // The disagreeing case: Baboon's old `round((c + 1)·127.5)` carries no
-        // scale, so it decodes to a unit quaternion (scale 2).
-        let old = [q.i, q.j, q.k, q.w].map(|c| ((c + 1.0) * 127.5).round() as u8);
-        let mut ob = b;
-        ob[8..12].copy_from_slice(&old);
-        assert!((decode_scale(&ob) - 0.5).abs() > 1.0);
+    const ENCODINGS: [InstanceEncoding; 4] =
+        [InstanceEncoding::Halo3, InstanceEncoding::Odst, InstanceEncoding::Reach, InstanceEncoding::Halo4];
+
+    fn plant(position: [f32; 3], [i, j, k, w]: [f32; 4], scale: f32) -> Plant {
+        Plant { position, rotation: RealQuaternion { i, j, k, w }, scale, mesh: 5, motion: 36, ground_tint: 101, tint: [0.5, 0.25, 0.0] }
+    }
+
+    fn turn_bytes(encoding: InstanceEncoding, rotation: [f32; 4], scale: f32) -> [u8; 4] {
+        let bytes = pack_instance(encoding, &plant([0.0; 3], rotation, scale), [0.0; 3], [1.0; 3]);
+        [bytes[8], bytes[9], bytes[10], bytes[11]]
     }
 
     #[test]
-    fn rgbe_floors_and_truncates() {
-        assert_eq!(encode_rgbe_halo3([0.0; 3]), [0; 4]);
-        // m = 1: E = floor(0) + 1 = 1; 255 / 2^(1/4) = 214.4 → 214.
-        let b = encode_rgbe_halo3([1.0, 0.5, 0.0]);
-        assert_eq!(b, [214, 107, 0, 128]);
-        let back = decode_rgbe(b);
-        // The shader's exponent bias is 31.75 + 127/4, so a = 128 reads 2^(−31.75 + 32).
-        assert!((back[0] / back[1] - 2.0).abs() < 0.02);
-        // The disagreeing case: Baboon's `ceil` exponent with rounding gives
-        // other bytes for the same colour.
-        let e = (4.0f32 * 1.0f32.log2()).ceil();
-        assert_ne!((255.0 / 2f32.powf(e / 4.0)).round() as u8, b[0]);
+    fn halo_3_packs_as_the_tool_does() {
+        let bytes = pack_instance(InstanceEncoding::Halo3, &plant([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], 0.5), [0.0; 3], [1.0; 3]);
+        // Positions truncate and stop at 65,534.
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 65534);
+        assert_eq!((bytes[6], bytes[7], bytes[15]), (36, 5, 101));
+        // w = 1 × √(0.5 / 2) × 127 = 63.5 → floor(64.0) = 64, + 127.
+        assert_eq!(bytes[8..12], [127, 127, 127, 191]);
+        assert_eq!(bytes[12], (linear_to_srgb(0.5) * 255.0) as u8);
     }
 
     #[test]
-    fn cells_split_at_the_block_size() {
-        // 10 wu at S = 4: three cells of 3.33.
-        assert_eq!(cell_of(0.0, 0.0, 10.0, 4.0), 0);
-        assert_eq!(cell_of(5.0, 0.0, 10.0, 4.0), 1);
-        assert_eq!(cell_of(10.0, 0.0, 10.0, 4.0), 2);
-        // One point: one cell.
-        assert_eq!(cell_of(3.0, 3.0, 3.0, 4.0), 0);
+    fn odst_packs_signed_components_that_borrow() {
+        let bytes = pack_instance(InstanceEncoding::Odst, &plant([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], 0.5), [0.0; 3], [1.0; 3]);
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 65535);
+        assert_eq!((bytes[6], bytes[7], bytes[15]), (36, 5, 101));
+        assert_eq!(bytes[8..12], [0, 0, 0, 64]);
+        assert_eq!(bytes[12], (linear_to_srgb_odst(0.5) * 255.0) as u8);
+        assert_eq!(turn_bytes(InstanceEncoding::Odst, [-1.0, 0.0, 0.0, 1.0], 2.0), [0x81, 0xFF, 0xFF, 0x7E]);
+    }
+
+    #[test]
+    fn reach_and_halo_4_pack_w_first() {
+        assert_eq!(turn_bytes(InstanceEncoding::Reach, [0.0, 0.0, 0.0, 1.0], 2.0), [127, 0, 0, 0]);
+        // 0.8·√0.5·127/√2 + 0.5 = 51.3.
+        assert_eq!(turn_bytes(InstanceEncoding::Reach, [0.0, 0.0, 0.0, 0.8], 0.5), [51, 0, 0, 0]);
+        assert_eq!(turn_bytes(InstanceEncoding::Reach, [0.0, 0.0, 0.0, -0.4], 2.0), [0xCD, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(turn_bytes(InstanceEncoding::Reach, [1.0, 0.0, 0.0, 0.0], 2.0), [0, 0, 0, 127]);
+        // Halo 4 holds scales up to 5: 127/√5 = 56.8.
+        assert_eq!(turn_bytes(InstanceEncoding::Halo4, [0.0, 0.0, 0.0, 1.0], 1.0), [57, 0, 0, 0]);
+        // 0.5^(1/2.2)·255 = 186.1, not the sRGB curve's 187.5.
+        let bytes = pack_instance(InstanceEncoding::Reach, &plant([0.0; 3], [0.0, 0.0, 0.0, 1.0], 1.0), [0.0; 3], [1.0; 3]);
+        assert_eq!(bytes[12], 186);
+        assert_eq!(bytes[4..6], [0, 0]);
+    }
+
+    #[test]
+    fn every_encoding_reads_back() {
+        for encoding in ENCODINGS {
+            let half = std::f32::consts::FRAC_1_SQRT_2;
+            let bytes = pack_instance(encoding, &plant([12.0, -3.0, 5.0], [half, 0.0, 0.0, half], 1.5), [10.0, -4.0, 5.0], [4.0, 2.0, 1.0]);
+            let read = unpack_instance(encoding, &bytes, [10.0, -4.0, 5.0], [4.0, 2.0, 1.0]);
+            for (axis, expected) in [12.0, -3.0, 5.0].into_iter().enumerate() {
+                assert!((read.position[axis] - expected).abs() < 0.005, "{encoding:?}: {read:?}");
+            }
+            assert!((read.scale - 1.5).abs() < 0.05, "{encoding:?}: {read:?}");
+            assert!((read.rotation.i - read.rotation.w).abs() < 0.03 && read.rotation.j == 0.0, "{encoding:?}: {read:?}");
+            assert!((read.tint[0] - 0.5).abs() < 0.01 && read.tint[2] < 0.001, "{encoding:?}: {read:?}");
+            assert_eq!(read.ground_tint, 101.0 / 255.0);
+        }
+    }
+
+    #[test]
+    fn a_placement_stands_where_its_mesh_and_the_global_axes_put_it() {
+        let stored = StoredPlacement {
+            position: [1.0, 2.0, 3.0],
+            rotation: RealQuaternion::IDENTITY,
+            scale: 4.0,
+            type_index: 0,
+            motion: 0,
+            ground_tint: 0,
+            tint: [1.0; 3],
+            runtime_bsp_index: -1,
+        };
+        let instance = InstancePlacement { position: [0.0, 0.0, 1.0], scale: 2.0 };
+        let moved = GlobalTransform { offset: [10.0, 0.0, 0.0], axes: IDENTITY3 };
+        let halo3 = stand_up(&stored, 3, &instance, &DecoratorRules::HALO3, &moved);
+        assert_eq!((halo3.position, halo3.scale, halo3.mesh), ([11.0, 2.0, 4.0], 2.0, 3));
+        assert_eq!(stand_up(&stored, 3, &instance, &DecoratorRules::HALO4, &moved).scale, 5.0);
+        // A quarter turn about z by the global axes.
+        let turned = GlobalTransform { offset: [0.0; 3], axes: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] };
+        assert_eq!(stand_up(&stored, 3, &instance, &DecoratorRules::REACH, &turned).position, [-2.0, 1.0, 4.0]);
+    }
+
+    fn standing_at(xs: &[f32]) -> Vec<Plant> {
+        xs.iter().map(|&x| plant([x, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], 1.0)).collect()
+    }
+
+    #[test]
+    fn cells_follow_the_block_size_and_the_most_cells() {
+        let split = |xs: &[f32], size: f32, most: u8| {
+            let members: Vec<u32> = (0..xs.len() as u32).collect();
+            cells(&standing_at(xs), &members, 0, size, most)
+        };
+        // 10 at a size of 4: three cells of 3.33.
+        assert_eq!(split(&[0.0, 5.0, 10.0], 4.0, 10), [[0], [1], [2]]);
+        // Empty cells are no blocks; one place is one cell.
+        assert_eq!(split(&[0.0, 0.1, 10.0], 4.0, 10), [vec![0, 1], vec![2]]);
+        assert_eq!(split(&[3.0, 3.0], 4.0, 10), [[0, 1]]);
+        // 100 in ten cells of 10, or in 31.
+        assert_eq!(split(&[0.0, 5.0, 100.0], 0.5, 10), [vec![0, 1], vec![2]]);
+        assert_eq!(split(&[0.0, 5.0, 100.0], 0.5, 31), [[0], [1], [2]]);
+    }
+
+    /// The blocks come in the order of their first plants, whatever cell
+    /// each is.
+    #[test]
+    fn blocks_keep_the_order_of_the_placements() {
+        let plants = standing_at(&[20.0, 0.0, 20.5, 10.0]);
+        let shape = ModelShape::of([[-1.0; 3], [1.0; 3]]);
+        let blocks = shape_blocks(&plants, &[0, 1, 2, 3], &shape, InstanceEncoding::Halo3, 5.0, 10);
+        let members: Vec<&[u32]> = blocks.iter().map(|block| block.members.as_slice()).collect();
+        assert_eq!(members, [&[0, 2][..], &[1], &[3]]);
+        assert_eq!((blocks[0].bounds_min[0], blocks[0].bounds_size), (20.0, [0.5, 1e-4, 1e-4]));
+        // Halo 4 packs against the model boxes.
+        let blocks = shape_blocks(&plants, &[0, 1, 2, 3], &shape, InstanceEncoding::Halo4, 5.0, 10);
+        assert_eq!((blocks[0].bounds_min, blocks[0].bounds_size), ([19.0, -1.0, -1.0], [2.5, 2.0, 2.0]));
+    }
+
+    #[test]
+    fn a_blocks_sphere_holds_every_plant() {
+        let shape = ModelShape::of([[-0.5, -0.5, 0.0], [0.5, 0.5, 2.0]]);
+        let plants: Vec<Plant> = [([0.0, 0.0, 0.0], 0.5), ([10.0, 0.0, 0.0], 2.0), ([5.0, 3.0, 4.0], 1.0), ([2.0, -4.0, -1.0], 2.0)]
+            .map(|(position, scale)| plant(position, [0.0, 0.0, 0.0, 1.0], scale))
+            .to_vec();
+        let held: Vec<&Plant> = plants.iter().collect();
+        for encoding in ENCODINGS {
+            let sphere = block_sphere(&held, &shape, encoding);
+            let (radius, center) = match encoding {
+                InstanceEncoding::Halo3 | InstanceEncoding::Odst | InstanceEncoding::Reach => (shape.reach, [0.0; 3]),
+                InstanceEncoding::Halo4 => (shape.half_diagonal, shape.center),
+            };
+            for plant in &plants {
+                let away: [f32; 3] =
+                    std::array::from_fn(|axis| plant.position[axis] + plant.scale * center[axis] - sphere.center[axis]);
+                assert!(dot(away, away).sqrt() + radius * plant.scale <= sphere.radius + 1e-3, "{encoding:?}: {sphere:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_block_becomes_several_with_their_own_mesh_starts() {
+        let shape = BlockShape { members: Vec::new(), bounds_min: [1.0; 3], bounds_size: [2.0; 3], sphere: BoundingSphere::default() };
+        let of_mesh = |mesh: u8, motion: u8| {
+            let mut bytes = [0u8; 16];
+            (bytes[6], bytes[7]) = (motion, mesh);
+            bytes
+        };
+        let cluster = ClusterReference { bsp: 0, cluster: 7 };
+        let mut buffer = SetBuffer::default();
+        buffer.close(cluster, &shape, vec![of_mesh(2, 0), of_mesh(0, 1), of_mesh(2, 2), of_mesh(1, 3)], Some(4));
+        assert_eq!(buffer.blocks[0].mesh_starts, [0, 1, 2, 4]);
+        // Plants of one mesh keep their order.
+        let order: Vec<u8> = buffer.instances.chunks(16).map(|plant| plant[6]).collect();
+        assert_eq!(order, [1, 3, 0, 2]);
+        buffer.close(cluster, &shape, vec![of_mesh(1, 0); BLOCK_PLANTS + 1], None);
+        let set = buffer.finish(3, 0, 0);
+        let ranges: Vec<(u32, u16)> = set.blocks.iter().map(|block| (block.first, block.count)).collect();
+        assert_eq!(ranges, [(0, 4), (4, 4096), (4100, 1)]);
+        assert!(set.blocks[1].mesh_starts.is_empty() && set.blocks[2].clusters == [cluster]);
+        assert_eq!(set.instances.len(), 4101 * 16);
+    }
+
+    #[test]
+    fn the_sun_takes_its_games_byte() {
+        let light = PlantLight { color: [1, 2, 3, 4], sun: Some(9) };
+        let mut bytes = [0u8; 16];
+        write_light(&mut bytes, light, InstanceEncoding::Halo3);
+        assert_eq!((bytes[4], bytes[6], &bytes[12..]), (0, 9, &[1, 2, 3, 4][..]));
+        let mut bytes = [0u8; 16];
+        write_light(&mut bytes, light, InstanceEncoding::Reach);
+        assert_eq!((bytes[4], bytes[6]), (9, 0));
     }
 }

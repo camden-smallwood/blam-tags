@@ -1,151 +1,465 @@
-//! The scenario model: the scenario tag read through its generated type, with
-//! its resource tags or child scenarios merged in, and every placement in one
-//! list (Ares `scenario/scenario.cpp`).
-//!
-//! Per family: resource merge for Halo 2, Halo 3, ODST and Reach (the
-//! resource wins; inline blocks count only where the resource reference is
-//! NONE, [`crate::scenario::scenario_resources`]); child append for Halo 4
-//! ([`crate::scenario::scenario_children_halo4`]). Halo CE's children are not
-//! merged, as in Sapien ([`crate::scenario::scenario_children_halo1`]). Placement flags are read by
-//! option name. Owned by package E-A.
+//! The scenario model: everything a level needs of the scenario tag and of
+//! the tags laid over it, merged as the game has it after its load step (Ares
+//! `scenario/scenario.cpp`). Owned, `Send`, and without a tag inside.
 //!
 //! # How a merge is modelled
 //!
-//! The engine merges tag blocks in memory and rewrites indices through
-//! remap tables. Here every source of blocks (the scenario itself, a
-//! resource tag, a child scenario) is a [`Layer`] read once, with index maps
-//! from its own block order into the merged model's for object names,
-//! editor folders and structure BSPs. Palette indices are resolved inside
-//! their own layer to a [`TagReference`], so a placement never carries a palette
-//! index that needs remapping. Device-group and palette indices into
-//! appended blocks are rebased by the merged count before the layer, as an
-//! append does.
+//! The engine merges tag blocks in memory and rewrites indices through remap
+//! tables. Here every tag of the scenario (the scenario itself, a resource, a
+//! layer of one BSP, a child scenario: [`ScenarioLayers`]) is read once, with
+//! maps from its own numbers for object names, editor folders and structure
+//! BSPs into the merged ones ([`ScenarioLayer`]). Palettes stay per layer
+//! ([`ObjectPalettes`]) and a placement carries the resolved [`TagReference`]
+//! beside its number. Numbers into appended blocks (device groups, cluster
+//! palettes) are moved by the elements merged before the layer.
+//!
+//! - **Names and folders:** a resource's are joined to the equal ones and the
+//!   others appended; a child scenario's are all appended.
+//! - **Structure BSPs** of a resource go through its `structure references`.
+//! - **A name that is taken:** the second placement with it is not created
+//!   (Halo 3 0x1409506E0); [`ObjectName::placement`] is the first.
+//! - **Decorator sets** come from the primary; a layer of one BSP can only add
+//!   placements to them (Halo 3 0x140418E40, ODST 0x1404EC650).
+//!
+//! # How an edit is read
+//!
+//! A placement keeps its [`PlacementSlot`] for as long as the level is open:
+//! a deleted row stays as [`Placement::gone`], a new one gets a new slot. So
+//! whatever is kept by slot (objects, sounds, a selection) stays right over
+//! any edit. [`ScenarioModel::updated`] finds what an edit changed by the
+//! [`BlockPrints`] of the changed tag and reads only that again.
+//!
+//! Halo CE's children are not merged, as in Sapien: its scenario postprocess
+//! (CE MCC Sapien `0x53F2B0`, the `scnr` group's postprocess proc) fills the
+//! object names, the AI conversations and the BSP switch volumes but never
+//! calls the merge the tag build runs (`scenario_merge_child_scenarios`, CE
+//! MCC tag_test `0x8733D0`), so Sapien shows the parent's own placements only.
 
 use std::collections::HashMap;
+use std::hash::Hasher;
+use std::sync::Arc;
 
-use blam_tags::game::GameId;
-use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealQuaternion, RealRgbColor, RgbColor};
-use blam_tags::{TagFieldData, TagStruct};
-use blam_tags_definitions::editor::editor_scenario_definitions::ScenarioEditorFolder;
-use blam_tags_definitions::objects::object_definitions::MultiplayerObjectPropertiesDefinitionGameEnginePlacementFlags as GenEngine;
-use blam_tags_definitions::runtime::{FlagStorage, TagBlockIndex, TagFlags, TagReference, TagStructDecode};
-use blam_tags_definitions::scenario::scenario_cubemap_definitions::ScenarioCubemapInfo;
-use blam_tags_definitions::scenario::scenario_decorator_definitions::ScenarioNewDecoratorDefinition;
-use blam_tags_definitions::scenario::scenario_definitions::{
-    ManualBspFlagsReferences, ScenarioClusterData as GenClusterData, ScenarioCutsceneFlag, ScenarioDecal as GenDecal,
-    ScenarioDecalPaletteEntry, ScenarioDecoratorSetPaletteEntryBlockStruct, ScenarioLightFixtureBlockStruct,
-    ScenarioObjectName as GenObjectName, ScenarioStructureBspReference, ScenarioStructureBspReferenceFlags,
-    ScenarioZoneSet as GenZoneSet, ScenarioZoneSetClusterPvs, ScenarioZoneSetPvs as GenZoneSetPvs, ScenarioZoneSetPvsFlags,
+use blam_tags::fast_hash::{IntHasher, IntMap};
+use blam_tags::game::{GameFamily, GameId};
+use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealQuaternion, RealRgbColor, RealVector3d, RgbColor};
+use blam_tags::{
+    ChangedParts, ReadPlan, Reads, TagBlock, TagChange, TagField, TagFieldData, TagFieldType, TagKey, TagReferenceData, TagStruct, TagVersion, Want,
 };
-use blam_tags_definitions::scenario::scenario_object_definitions::{
-    ScenarioArgDeviceBlock, ScenarioControlBlock, ScenarioCrate, ScenarioCreature, ScenarioCreature2, ScenarioCreature2Flags,
-    ScenarioCreature3, ScenarioCreature3MultiplayerSpawnFlags as CeVehicleSpawn, ScenarioCreature4, ScenarioCreature5,
-    ScenarioCreature6, ScenarioCreature7, ScenarioCreature8, ScenarioCreature9, ScenarioCreature10, ScenarioCreatureNotPlaced,
-    ScenarioDeviceDatum, ScenarioDeviceDatumFlags, ScenarioDeviceGroup as GenDeviceGroup, ScenarioDeviceGroupFlags,
-    ScenarioDispenserBlock, ScenarioMachineBlock, ScenarioMachineBlockFlags, ScenarioMultiplayerObjectProperties,
-    ScenarioMultiplayerObjectPropertiesGameEngineSymmetricPlacement as GenSymmetry,
-    ScenarioMultiplayerObjectPropertiesSpawnFlags as GenSpawnFlags, ScenarioObjectDatumStruct,
-    ScenarioObjectDatumStructBspPolicy, ScenarioObjectDatumStructPlacementFlags as GenPlacementFlags,
-    ScenarioObjectIdStructSource, ScenarioObjectPaletteEntry, ScenarioObjectPermutationStruct,
-    ScenarioObjectPermutationStructActiveChangeColors as ChangeColor, ScenarioSceneryDatumValidMultiplayerGames,
-    ScenarioSpawnerBlock, ScenarioTerminal, ScenarioUnitDatum, ScenarioUnitDatumFlags,
-};
-use blam_tags_definitions::scenario::scenario_resource_definitions::{
-    ScenarioDeviceStruct2Flags, ScenarioLightFixtureBlockStruct as H2ResourceLightFixture,
-};
-use blam_tags_definitions::structures::structure_bsp_definitions::{
-    ScenarioCameraFxPaletteEntry, ScenarioWeatherPaletteEntry, StructureAtmospherePaletteEntry,
-};
+use blam_tags_definitions::runtime::TagReference;
 
+use crate::ai::ai_flocks::FlockInstance;
+use crate::decorators::decorators_halo2::Halo2Decorators;
+use crate::game::game_rules::GameRules;
+use crate::geometry::derived_geometry::structure_bsp_geometry;
+use crate::models::models::{LoadedObject, LoadedRenderModel, RenderModelBatch};
+use crate::models::render_model_markers::RenderModelPreviewRegion;
+use crate::models::render_models::PlainMesh;
 use crate::objects::object_placement::{GameEngine, ObjectType};
-use crate::scenario::scenario_constants::{BspIndex, BspMask};
-use crate::scenario::scenario_zone_sets::{BspSelection, ZoneSetMode, sapien_initial_selection, scenario_postprocess_zone_sets};
-use blam_tags::game::GameFamily;
-use crate::scenario::scenario_level_digest::LevelDigest;
-use crate::scenario::scenario_lights::{LightShape, custom_geometry};
-use crate::scenario::scenario_sky::ScenarioSky;
-use crate::tag_files::{TagLoadError, BackendTags, decode_block};
+use crate::scenario::level_edit::{PlacedChange, PlacedKind};
+use crate::scenario::scenario_ai_shapes::AiShapes;
+use crate::scenario::scenario_constants::{BspIndex, BspMask, FIRST_COPIED_ROW, PlacementSlot};
+use crate::scenario::scenario_layers::{BlockNames, Category, LayerKind, OpenLayer, ScenarioLayers, reference, same_reference};
+use crate::scenario::scenario_pvs::ZoneSetPvs;
+use crate::scenario::scenario_rules::{LayerRule, ScaleEdit, ScenarioRules};
+use crate::scenario::scenario_settings::ScenarioSettings;
+use crate::scenario::scenario_sky::{ScenarioSky, read_skies};
+use crate::scenario::scenario_structure_objects_halo2::{read_environment_objects_halo2, scenario_structure_objects_sync_halo2};
+use crate::scenario::scenario_subjects::{NameField, SubjectBlock, SubjectBlockId, SubjectOrientation, SubjectTable, rows_for};
+use crate::scenario::structure_meta_halo4::{StructureMetaMerge, structure_meta_merge_halo4};
+use crate::sound::structure_sound::{ScenarioAcoustics, SoundPlacement};
+use crate::structures::structure_cluster_palettes::{ScenarioPalettes, halo2_structure_checksum};
+use crate::tag_files::{TagLoadError, Tags};
 
-/// A scenario with its resources merged: everything a level load needs from
-/// the scenario tag, owned and `Send`.
+/// Which tag an element came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum PlacementSource {
+    /// The scenario tag's own block.
+    #[default]
+    Scenario,
+    /// A resource or a child scenario: `Merged(i)` is
+    /// [`ScenarioModel::layers`]`[i + 1]`.
+    Merged(u16),
+}
+
+impl PlacementSource {
+    pub fn is_scenario(self) -> bool {
+        matches!(self, PlacementSource::Scenario)
+    }
+
+    /// Its place in [`ScenarioModel::layers`].
+    pub fn layer(self) -> usize {
+        match self {
+            PlacementSource::Scenario => 0,
+            PlacementSource::Merged(i) => usize::from(i) + 1,
+        }
+    }
+}
+
+/// One tag of the scenario as it was read, without the tag.
+#[derive(Debug, Clone)]
+pub struct ScenarioLayer {
+    pub source: PlacementSource,
+    pub key: TagKey,
+    pub version: TagVersion,
+    pub kind: LayerKind,
+    pub categories: Arc<[Category]>,
+    /// The layer's own name numbers to the merged ones. The scenario's are
+    /// the identity.
+    pub names: Arc<[Option<u16>]>,
+    pub folders: Arc<[Option<u16>]>,
+    /// `None`: the layer has no `structure references` of its own, its BSP
+    /// numbers are the scenario's (Reach writes that block empty).
+    pub bsps: Option<Arc<[Option<BspIndex>]>>,
+    pub(crate) prints: Arc<BlockPrints>,
+}
+
+impl ScenarioLayer {
+    /// A merged name's number in this layer; `None`: the layer has no such
+    /// name yet, an edit appends it.
+    pub fn own_name(&self, merged: u16) -> Option<u16> {
+        own_number(&self.names, merged)
+    }
+
+    pub fn own_folder(&self, merged: u16) -> Option<u16> {
+        own_number(&self.folders, merged)
+    }
+
+    pub fn own_bsp(&self, merged: BspIndex) -> Option<BspIndex> {
+        match &self.bsps {
+            None => Some(merged),
+            Some(map) => map.iter().position(|to| *to == Some(merged)).and_then(|own| BspIndex::try_from(own).ok()),
+        }
+    }
+}
+
+fn own_number(map: &[Option<u16>], merged: u16) -> Option<u16> {
+    map.iter().position(|to| *to == Some(merged)).and_then(|own| u16::try_from(own).ok())
+}
+
+/// Everything the scenario says, merged, as the game has it after its load
+/// step. A clone costs about 25 counts.
 #[derive(Debug, Clone)]
 pub struct ScenarioModel {
     pub game: GameId,
     pub family: GameFamily,
     /// The scenario's tag path.
     pub path: String,
+    /// The scenario first, then what is laid over it, in merge order. Never
+    /// empty.
+    pub layers: Arc<Vec<ScenarioLayer>>,
+    pub merges: Arc<MergeLog>,
+    /// The scenario's own fields.
+    pub settings: Arc<ScenarioSettings>,
     /// Path, lightmap reference, default sky, cubemap bitmaps, wind, default
     /// instance fade.
-    pub bsps: Vec<ScenarioBsp>,
+    pub bsps: Arc<Vec<ScenarioBsp>>,
     /// Name, BSP mask, PVS index, flags (by option name). As stored: run
     /// [`crate::scenario::scenario_zone_sets::scenario_postprocess_zone_sets`]
     /// for the list an editor or a cache build works with.
-    pub zone_sets: Vec<ZoneSet>,
+    pub zone_sets: Arc<Vec<ZoneSet>>,
     /// Checksums, version, audio arrays, attached and visible sky, portal to
     /// device map.
-    pub zone_set_pvs: Vec<ZoneSetPvs>,
-    pub skies: Vec<ScenarioSky>,
-    /// One list, tagged by [`ObjectType`]; palettes resolved to [`TagReference`].
-    /// In the family's creation order: object types in the engine's enum
-    /// order, each block in element order.
-    pub placements: Vec<Placement>,
-    pub object_names: Vec<ObjectName>,
-    pub device_groups: Vec<DeviceGroup>,
-    pub decals: Vec<ScenarioDecal>,
-    pub decorators: Vec<DecoratorSet>,
-    pub light_volumes: Vec<LightPlacement>,
-    pub cubemaps: Vec<ScenarioCubemap>,
-    pub cluster_data: Vec<ScenarioClusterData>,
-    pub atmosphere_palette: Vec<TagReference>,
-    pub camera_fx_palette: Vec<TagReference>,
-    pub weather_palette: Vec<TagReference>,
-    /// `audio_cluster*` naming, for PVS repair.
-    pub cutscene_flags: Vec<CutsceneFlag>,
-    pub structure_seams: Option<TagReference>,
-    /// The scenario lightmap (`new lightmaps`, Halo 3 on).
-    pub lightmap: Option<TagReference>,
-    /// Halo 2's `global lighting`.
-    pub global_lighting: Option<TagReference>,
-    /// A change to either reference rebuilds the level's atmosphere passes.
-    pub performance_throttles: Option<TagReference>,
-    /// `atmosphere globals` and `camera effects`: the scenario's own from
-    /// Halo 3 to Reach, the first a child scenario gives in Halo 4, as the
-    /// atmosphere and camera FX assembly reads them.
-    pub atmosphere_globals: Option<TagReference>,
-    pub camera_effects: Option<TagReference>,
-    /// What the level reads of the scenario beside this model's fields.
-    pub level_digest: LevelDigest,
+    pub zone_set_pvs: Arc<Vec<Arc<ZoneSetPvs>>>,
+    pub skies: Arc<Vec<ScenarioSky>>,
+    /// Every placed object, tagged by [`ObjectType`].
+    pub placements: Placements,
+    pub palettes: Arc<ObjectPalettes>,
+    pub object_names: Arc<Vec<ObjectName>>,
+    pub device_groups: Arc<Vec<DeviceGroup>>,
     /// `editor folders`, merged as the object names are.
-    pub editor_folders: Vec<EditorFolder>,
-    /// What came from which resource or child scenario.
-    pub merges: MergeLog,
-    /// Halo 4: what the `structure_meta` merge added beside placements,
-    /// names and cutscene flags (attached effects, lens flares, light cones,
-    /// airprobes); `None` for the other games.
-    pub structure_meta: Option<crate::scenario::structure_meta_halo4::StructureMetaMerge>,
+    pub editor_folders: Arc<Vec<EditorFolder>>,
+    pub decals: Arc<Vec<ScenarioDecal>>,
+    /// The decal palettes of the layers one after the other.
+    pub decal_palette: Arc<Vec<Option<TagReference>>>,
+    /// The merged sets, in the order the bake numbers them. Their placements
+    /// are read by the bake and not kept.
+    pub decorators: Arc<Vec<DecoratorSetEntry>>,
+    /// Halo 2's finished decorator cache cells, from their owning layer.
+    pub halo2_decorators: Option<Arc<Halo2Decorators>>,
+    pub light_volumes: Arc<Vec<LightPlacement>>,
+    pub cubemaps: Arc<Vec<ScenarioCubemap>>,
+    pub cluster_data: Arc<Vec<ScenarioClusterData>>,
+    /// What [`Self::cluster_data`] numbers.
+    pub cluster_palettes: Arc<ScenarioPalettes>,
+    /// `audio_cluster*` naming, for PVS repair.
+    pub cutscene_flags: Arc<Vec<CutsceneFlag>>,
+    /// `detail object collection palette`.
+    pub detail_objects: Arc<Vec<Option<TagReference>>>,
+    /// Everything that can be selected.
+    pub subjects: Arc<SubjectTable>,
+    pub ai: Arc<AiShapes>,
+    pub flocks: Arc<Vec<FlockInstance>>,
+    pub acoustics: Arc<ScenarioAcoustics>,
+    /// Halo 4 and Halo 2 Anniversary: what the merge of the BSPs' `structure
+    /// metadata` added beside placements, names and cutscene flags (attached
+    /// effects, lens flares, light cones, airprobes).
+    pub structure_meta: Option<Arc<StructureMetaMerge>>,
 }
 
-/// One of the scenario's structure BSPs.
+/// Where a player starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerStart {
+    pub position: [f32; 3],
+    /// Radians.
+    pub yaw: f32,
+}
+
+/// Placements in slots. There is no `iter()`: who loops says whether deleted
+/// rows count.
 #[derive(Debug, Clone, Default)]
+pub struct Placements {
+    /// By [`PlacementSlot`]; a deleted row stays.
+    rows: Arc<Vec<Arc<Placement>>>,
+    /// The rows in the game's creation order: every living one, and those that
+    /// went since it was made.
+    order: Arc<[PlacementSlot]>,
+    /// The object types in the order the game creates them.
+    kinds: Arc<[ObjectType]>,
+}
+
+impl Placements {
+    /// `rows` in the order given, which is the creation order.
+    pub fn new(rows: Vec<Placement>) -> Self {
+        let mut kinds: Vec<ObjectType> = Vec::new();
+        for row in &rows {
+            if !kinds.contains(&row.kind) {
+                kinds.push(row.kind);
+            }
+        }
+        Self::in_order(rows, kinds)
+    }
+
+    /// `rows` in creation order, of a game that creates types as `kinds`.
+    fn in_order(rows: Vec<Placement>, kinds: Vec<ObjectType>) -> Self {
+        let order = (0..).zip(&rows).filter(|(_, row)| !row.gone).map(|(slot, _)| PlacementSlot(slot)).collect();
+        Self { rows: Arc::new(rows.into_iter().map(Arc::new).collect()), order, kinds: kinds.into() }
+    }
+
+    /// `rows` in any order: type by type, layer by layer, each in block order.
+    /// The rows no block holds come last of their type, as [`Self::push`] put
+    /// them.
+    fn in_blocks(rows: Vec<Arc<Placement>>, kinds: Arc<[ObjectType]>) -> Self {
+        let mut placements = Self { rows: Arc::new(rows), order: Arc::default(), kinds };
+        let mut order: Vec<PlacementSlot> = (0..).map(PlacementSlot).zip(placements.rows.iter()).filter(|(_, row)| !row.gone).map(|(slot, _)| slot).collect();
+        order.sort_by_key(|slot| {
+            let row = &placements.rows[slot.at()];
+            let in_block = Some((row.source, row.block_index)).filter(|_| row.block_index < FIRST_COPIED_ROW);
+            (placements.rank(row.kind), in_block.is_none(), in_block)
+        });
+        placements.order = order.into();
+        placements
+    }
+
+    /// Every row that exists, in the game's creation order: type by type,
+    /// each in block order.
+    pub fn living(&self) -> impl Iterator<Item = (PlacementSlot, &Arc<Placement>)> {
+        self.order.iter().map(|&slot| (slot, &self.rows[slot.at()])).filter(|(_, row)| !row.gone)
+    }
+
+    /// Slots, those of deleted rows too: the length of a table by slot.
+    pub fn slots(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn living_count(&self) -> usize {
+        self.living().count()
+    }
+
+    /// Also a deleted row: ask [`Placement::gone`].
+    pub fn get(&self, slot: usize) -> Option<&Arc<Placement>> {
+        self.rows.get(slot)
+    }
+
+    /// The living row that stands at `block_index` of `source`'s block of
+    /// `kind`.
+    pub fn at(&self, source: PlacementSource, kind: ObjectType, block_index: usize) -> Option<PlacementSlot> {
+        let wanted = u32::try_from(block_index).ok()?;
+        self.living().find(|(_, row)| row.block_index == wanted && row.kind == kind && row.source == source).map(|(slot, _)| slot)
+    }
+
+    /// The row in `slot`, which must exist. Its type stays, by which it stands
+    /// in the creation order.
+    pub(crate) fn edit(&mut self, slot: PlacementSlot) -> &mut Placement {
+        Arc::make_mut(&mut Arc::make_mut(&mut self.rows)[slot.at()])
+    }
+
+    /// A new row in a new slot, created after every other of its type.
+    pub(crate) fn push(&mut self, row: Placement) -> PlacementSlot {
+        let slot = PlacementSlot(self.rows.len() as u32);
+        let mine = self.rank(row.kind);
+        let place = self.order.iter().rposition(|other| self.rank(self.rows[other.at()].kind) <= mine).map_or(0, |last| last + 1);
+        let mut order = self.order.to_vec();
+        order.insert(place, slot);
+        self.order = order.into();
+        Arc::make_mut(&mut self.rows).push(Arc::new(row));
+        slot
+    }
+
+    /// The place of `kind` in the creation order; a type the game has no
+    /// place for comes last.
+    fn rank(&self, kind: ObjectType) -> usize {
+        self.kinds.iter().position(|known| *known == kind).unwrap_or(self.kinds.len())
+    }
+}
+
+impl std::ops::Index<usize> for Placements {
+    type Output = Placement;
+
+    fn index(&self, slot: usize) -> &Placement {
+        &self.rows[slot]
+    }
+}
+
+impl std::ops::Index<PlacementSlot> for Placements {
+    type Output = Placement;
+
+    fn index(&self, slot: PlacementSlot) -> &Placement {
+        &self.rows[slot.at()]
+    }
+}
+
+/// The object palettes of every layer: a placement's number counts in the
+/// palette beside its own block, never in a merged one.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectPalettes {
+    /// Sorted by layer, then by type.
+    rows: Vec<PaletteRow>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PaletteRow {
+    source: PlacementSource,
+    kind: ObjectType,
+    entries: Vec<Option<TagReference>>,
+}
+
+impl ObjectPalettes {
+    /// Empty where the layer has no such palette.
+    pub fn get(&self, source: PlacementSource, kind: ObjectType) -> &[Option<TagReference>] {
+        match self.place(source, kind) {
+            Ok(at) => &self.rows[at].entries,
+            Err(_) => &[],
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (PlacementSource, ObjectType, &[Option<TagReference>])> {
+        self.rows.iter().map(|row| (row.source, row.kind, row.entries.as_slice()))
+    }
+
+    fn place(&self, source: PlacementSource, kind: ObjectType) -> Result<usize, usize> {
+        self.rows.binary_search_by_key(&(source, kind), |row| (row.source, row.kind))
+    }
+
+    fn set(&mut self, source: PlacementSource, kind: ObjectType, entries: Vec<Option<TagReference>>) {
+        match self.place(source, kind) {
+            Ok(at) => self.rows[at].entries = entries,
+            Err(at) => self.rows.insert(at, PaletteRow { source, kind, entries }),
+        }
+    }
+}
+
+/// One of the scenario's structure BSPs. A field its game does not have is
+/// the default.
+#[derive(Debug, Clone)]
 pub struct ScenarioBsp {
     pub structure: Option<TagReference>,
     /// Halo 2's `structure lightmap`; later games find their lightmap through
-    /// [`ScenarioModel::lightmap`].
+    /// [`ScenarioSettings::lightmap`].
     pub lightmap: Option<TagReference>,
     /// `default sky`, a [`ScenarioModel::skies`] index (Halo 3 on).
     pub default_sky: Option<u16>,
     /// `flags`: `default sky enabled`.
     pub default_sky_enabled: bool,
+    pub flags: ScenarioBspFlags,
+    /// `cloned bsp flags` (Halo 3 on).
+    pub cloned: BspMask,
+    /// `custom gravity scale` (Reach on), as stored; it counts only with its
+    /// flag.
+    pub gravity_scale: f32,
     /// `cubemap bitmap group reference` (Halo 3, ODST, Reach) or
-    /// `bsp specific cubemap` (Halo 4).
+    /// `bsp specific cubemap` (Halo 4, Halo 2 Anniversary).
     pub cubemap_bitmaps: Option<TagReference>,
+    /// `bsp specific cubemap` alone (Halo 4, Halo 2 Anniversary).
+    pub cubemap: Option<TagReference>,
     pub wind: Option<TagReference>,
+    /// `authored light probe` (Halo 4, Halo 2 Anniversary).
+    pub authored_light_probe: Option<TagReference>,
+    pub vehicle_authored_light_probe: Option<TagReference>,
+    /// `max shadow count scale` (Halo 4, Halo 2 Anniversary); 1 where the tag
+    /// stores 0.
+    pub max_shadow_count_scale: f32,
+    /// `decorator sunlight minimum` (Halo 4, Halo 2 Anniversary).
+    pub decorator_sunlight_minimum: f32,
+    /// `floating shadow settings` (Halo 4, Halo 2 Anniversary).
+    pub floating_shadows: FloatingShadowSettings,
     /// `default instance fade start / end pixels` (Halo 3, ODST, Reach).
     pub default_instance_fade: Option<(i16, i16)>,
-    /// `structure lighting_info` (Halo 3 on).
+    /// `structure lighting_info` (Halo 3, ODST, Reach).
     pub lighting_info: Option<TagReference>,
-    /// Halo 4's `structure metadata`.
+    /// `structure metadata` (Halo 4, Halo 2 Anniversary).
     pub structure_metadata: Option<TagReference>,
+}
+
+impl Default for ScenarioBsp {
+    fn default() -> Self {
+        Self {
+            structure: None,
+            lightmap: None,
+            default_sky: None,
+            default_sky_enabled: false,
+            flags: ScenarioBspFlags::default(),
+            cloned: BspMask::EMPTY,
+            gravity_scale: 0.0,
+            cubemap_bitmaps: None,
+            cubemap: None,
+            wind: None,
+            authored_light_probe: None,
+            vehicle_authored_light_probe: None,
+            max_shadow_count_scale: 1.0,
+            decorator_sunlight_minimum: 0.0,
+            floating_shadows: FloatingShadowSettings::default(),
+            default_instance_fade: None,
+            lighting_info: None,
+            structure_metadata: None,
+        }
+    }
+}
+
+/// A BSP row's `flags`, by option name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScenarioBspFlags {
+    /// Reach on: `no pathfinding`, which it was renamed to.
+    pub no_ai_attachment: bool,
+    pub do_not_desaturate_decorators: bool,
+    /// Object shadows are blobs.
+    pub make_all_shadows_blob: bool,
+    pub custom_gravity_scale: bool,
+}
+
+/// `floating shadow settings`, by which the sun's shadow follows the camera
+/// (0x1404DFB20, 0x1404E05B0).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FloatingShadowSettings {
+    pub cascades: u8,
+    /// The number of the option: 8, 12 or 6 taps.
+    pub quality: u8,
+    /// The number of the option: 512 or 800 texels.
+    pub resolution: u8,
+    /// `static shadow sharpening`.
+    pub sharpening: f32,
+    pub frustums: [FloatingShadowCascade; 4],
+}
+
+/// One of the `frustums`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FloatingShadowCascade {
+    pub half_width: f32,
+    pub length: f32,
+    pub offset: f32,
+    pub bias: f32,
+    pub filter_width: f32,
+    /// `sun direction offset`.
+    pub sun_offset: f32,
 }
 
 /// One zone set.
@@ -154,74 +468,28 @@ pub struct ZoneSet {
     pub name: String,
     /// `bsp zone flags`.
     pub bsps: BspMask,
-    /// `zone set pvs index`.
+    /// `structure design zone flags` (Reach on): a bit per row of
+    /// [`ScenarioSettings::structure_designs`].
+    pub designs: u32,
+    /// `pvs index`.
     pub pvs_index: Option<u16>,
+    /// `audibility index` (Halo 3 on).
+    pub audibility: Option<u16>,
     /// Flag `debug purposes only` (0x2).
     pub debug_purposes_only: bool,
     /// Flag `interal zone set` (0x4): a set the postprocess generated.
     pub internal: bool,
     /// Flag `begin loading next level`.
     pub begin_loading_next_level: bool,
-    /// Flag `disable sky clearing` (Halo 4).
+    /// Flag `disable sky clearing` (Halo 4, Halo 2 Anniversary).
     pub disable_sky_clearing: bool,
-    /// Flag `override sky clear color` (Halo 4).
+    /// Flag `override sky clear color` (Halo 4, Halo 2 Anniversary).
     pub override_sky_clear_color: bool,
+    /// `sky clear color`, linear, where its flag is set.
+    pub clear_color: Option<[f32; 3]>,
     pub required_designer_zones: u32,
     pub forbidden_designer_zones: u32,
     pub cinematic_zones: u32,
-}
-
-/// One zone set's stored PVS.
-#[derive(Debug, Clone, Default)]
-pub struct ZoneSetPvs {
-    /// `structure bsp mask`.
-    pub bsps: BspMask,
-    pub version: i16,
-    /// Flag `empty debug pvs`.
-    pub empty_debug_pvs: bool,
-    /// Per BSP of the mask, lowest first: the import checksum it was built
-    /// against.
-    pub checksums: Vec<i32>,
-    /// Per BSP of the mask, lowest first.
-    pub bsp_pvs: Vec<ZoneSetBspPvs>,
-    /// Per BSP, indexed by the BSP's *scenario* index (not its place in the
-    /// mask): the doors and the game portals they drive
-    /// (`structure_portal_device_mapping_block[structure_bsp_index]`).
-    pub portal_device_map: Vec<PortalDeviceMap>,
-}
-
-/// One BSP's rows of a zone set's PVS.
-#[derive(Debug, Clone, Default)]
-pub struct ZoneSetBspPvs {
-    /// Per cluster, per BSP of the zone set: the visible clusters' bits.
-    pub cluster_pvs: Vec<Vec<Vec<u32>>>,
-    /// The same with every door closed.
-    pub cluster_pvs_doors_closed: Vec<Vec<Vec<u32>>>,
-    /// Per cluster: the sky attached to it (Halo 3, ODST, Reach).
-    pub attached_sky: Vec<Option<u16>>,
-    /// Per cluster: the sky visible from it.
-    pub visible_sky: Vec<Option<u16>>,
-    pub multiple_skies_visible: Vec<u32>,
-    /// Halo 3 and ODST: per cluster, the audio clusters' bits.
-    pub audio_bit_vector: Vec<u32>,
-    /// Halo 3 and ODST: per cluster, its audio neighbours as stored.
-    pub audio_neighbors: Vec<Vec<u8>>,
-}
-
-/// One BSP's door to portal map.
-#[derive(Debug, Clone, Default)]
-pub struct PortalDeviceMap {
-    pub devices: Vec<DevicePortals>,
-    pub game_portal_to_portal: Vec<i16>,
-}
-
-/// A door machine and the game portals it opens.
-#[derive(Debug, Clone, Default)]
-pub struct DevicePortals {
-    pub unique_id: u32,
-    pub origin_bsp: Option<BspIndex>,
-    pub first_game_portal: i16,
-    pub game_portal_count: i16,
 }
 
 /// A placed object of any type.
@@ -229,6 +497,9 @@ pub struct DevicePortals {
 pub struct Placement {
     pub kind: ObjectType,
     pub definition: Option<TagReference>,
+    /// The element's `type`: a number in its layer's palette
+    /// ([`ObjectPalettes`]).
+    pub palette: Option<u16>,
     /// An [`ScenarioModel::object_names`] index.
     pub name: Option<u16>,
     pub position: RealPoint3d,
@@ -243,6 +514,9 @@ pub struct Placement {
     pub manual_bsps: BspMask,
     /// `object id / origin bsp index`, in the merged scenario's BSP order.
     pub origin_bsp: Option<BspIndex>,
+    /// `editing bound to bsp` (ODST), in the merged scenario's BSP order: the
+    /// layer the element is saved to.
+    pub editing_bsp: Option<BspIndex>,
     /// `object id / unique id`.
     pub unique_id: u32,
     /// Where this placement was read from.
@@ -262,12 +536,25 @@ pub struct Placement {
     pub id_source: Option<ObjectIdSource>,
     /// `bsp policy` (Halo 2 on).
     pub bsp_policy: BspPolicy,
+    /// `node orientations` (Halo 3 on).
+    pub stored_pose: Option<Arc<StoredPose>>,
+    /// `light airprobe name` (Halo 3 on).
+    pub light_airprobe: Option<String>,
+    /// `Lightmapping policy` (scenery, Halo 2 on).
+    pub lightmap_policy: Option<ScenarioLightmapPolicy>,
+    /// `Light Channels` (Halo 4, Halo 2 Anniversary); else every bit.
+    pub light_channels: u32,
+    /// Sound scenery's volume and distances.
+    pub sound: Option<SoundPlacement>,
     /// The placement's index in its own block, as stored.
     pub block_index: u32,
     /// The definition's bounding sphere (offset from the placement origin in
     /// object space, radius before scale), when a caller has read it; the
     /// BSP tests then use it as the tools do.
     pub bounds: Option<(RealPoint3d, f32)>,
+    /// Deleted since the level was opened. The row keeps what it was, so an
+    /// undo is known by it.
+    pub gone: bool,
 }
 
 impl Placement {
@@ -276,6 +563,106 @@ impl Placement {
     pub fn scale_or_one(&self) -> f32 {
         if self.scale > 0.0 { self.scale } else { 1.0 }
     }
+
+    /// Same content by bits, whatever the row number, the bounds or the
+    /// attach mask.
+    pub fn same_content(&self, other: &Placement) -> bool {
+        self.stands_as(other) && self.scale.to_bits() == other.scale.to_bits() && self.looks_like(other) && self.same_data(other)
+    }
+
+    /// The same position and rotation.
+    fn stands_as(&self, other: &Placement) -> bool {
+        self.position.to_array().map(f32::to_bits) == other.position.to_array().map(f32::to_bits) && angle_bits(self.rotation) == angle_bits(other.rotation)
+    }
+
+    /// What a picture does not show: names, folders, the layer a row is
+    /// saved to.
+    fn same_data(&self, other: &Placement) -> bool {
+        self.name == other.name && self.editor_folder == other.editor_folder && self.editing_bsp == other.editing_bsp && self.source == other.source
+    }
+
+    /// Whatever else makes the object.
+    fn looks_like(&self, other: &Placement) -> bool {
+        self.why_rebuilt(other, self.parent == other.parent, self.device == other.device).is_none()
+    }
+
+    /// The first thing that differs and needs the object made anew. Parent and
+    /// device are told: their numbers can move without a change of either.
+    fn why_rebuilt(&self, other: &Placement, same_parent: bool, same_device: bool) -> Option<&'static str> {
+        let color_bits = |p: &Placement| p.change_colors.map(|colors| colors.map(|c| [c.red, c.green, c.blue].map(f32::to_bits)));
+        let differs = [
+            (self.kind != other.kind, "type"),
+            (self.palette != other.palette || self.definition != other.definition, "definition"),
+            (self.unique_id != other.unique_id, "unique id"),
+            (self.flags != other.flags, "flags"),
+            (self.variant != other.variant, "variant"),
+            (color_bits(self) != color_bits(other), "change colors"),
+            (!same_parent, "parent"),
+            (!same_device, "device"),
+            (self.multiplayer != other.multiplayer, "multiplayer"),
+            (self.origin_bsp != other.origin_bsp || self.manual_bsps != other.manual_bsps || self.bsp_policy != other.bsp_policy || self.id_source != other.id_source, "bsp placement"),
+            (self.stored_pose != other.stored_pose, "node orientations"),
+            (self.light_airprobe != other.light_airprobe, "light airprobe"),
+            (self.lightmap_policy != other.lightmap_policy, "lightmapping policy"),
+            (self.light_channels != other.light_channels, "light channels"),
+            (self.sound != other.sound, "sound"),
+        ];
+        differs.into_iter().find(|(differs, _)| *differs).map(|(_, what)| what)
+    }
+}
+
+fn angle_bits(angles: RealEulerAngles3d) -> [u32; 3] {
+    [angles.yaw, angles.pitch, angles.roll].map(f32::to_bits)
+}
+
+/// `node orientations`: the pose Sapien saved with a placement, the turned
+/// and the moved nodes only. It stands for a model of [`Self::node_count`]
+/// nodes and for no other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredPose {
+    /// Node and its rotation, by node number.
+    pub nodes: Vec<(u16, RealQuaternion)>,
+    /// Node and its place in the parent's space, by node number.
+    pub translations: Vec<(u16, RealVector3d)>,
+    pub node_count: u16,
+}
+
+impl StoredPose {
+    /// Of an element's `node orientations`: one bit per node for a rotation,
+    /// one for a translation after them, low bit first, then node by node
+    /// the numbers of what its bits name. `None`: nothing stored, or fewer
+    /// numbers than the bits ask for.
+    fn read(orientations: TagField<'_>) -> Option<Self> {
+        let row = orientations.as_block()?.element(0)?;
+        let node_count = u16::try_from(row.int("node count")).ok().filter(|count| *count > 0)?;
+        let bits: Vec<u8> = row.elements("bit vector").iter().map(|byte| byte.int("data") as u8).collect();
+        let is_set = |bit: usize| bits.get(bit / 8).is_some_and(|byte| byte & (1 << (bit % 8)) != 0);
+        let mut numbers = row.elements("orientations").into_iter().map(|number| number.int("number") as f32 / f32::from(i16::MAX));
+        let mut pose = Self { nodes: Vec::new(), translations: Vec::new(), node_count };
+        for node in 0..node_count {
+            if is_set(usize::from(node)) {
+                pose.nodes.push((node, RealQuaternion { i: numbers.next()?, j: numbers.next()?, k: numbers.next()?, w: numbers.next()? }));
+            }
+            if is_set(usize::from(node_count) + usize::from(node)) {
+                let mut next = || numbers.next().map(|number| number * TRANSLATION_RANGE);
+                pose.translations.push((node, RealVector3d { i: next()?, j: next()?, k: next()? }));
+            }
+        }
+        Some(pose)
+    }
+}
+
+/// The translation a stored number of 32767 stands for.
+const TRANSLATION_RANGE: f32 = 15.0;
+
+/// `Lightmapping policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScenarioLightmapPolicy {
+    TagDefault,
+    Dynamic,
+    PerVertex,
+    PerPixel,
+    Other,
 }
 
 /// A placement's flags, read by option name (Halo 3 files carry 12 options
@@ -289,6 +676,12 @@ pub struct PlacementFlags {
     pub pvs_bound: bool,
     /// A unit's `dead`.
     pub dead: bool,
+    /// Vehicles and other units (Halo 2 on), else `None`: one bit under two
+    /// opposite names. Halo 2, Halo 3 and ODST call it `closed`: set is
+    /// `Some(false)`, clear `Some(true)`. From Reach on it is `opened`: set is
+    /// `Some(true)`, clear `Some(false)`. What a vehicle does with it is its
+    /// game's rule.
+    pub stands_open: Option<bool>,
     pub create_at_rest: bool,
     pub lock_type_to_env_object: bool,
     pub lock_transform_to_env_object: bool,
@@ -297,17 +690,6 @@ pub struct PlacementFlags {
     pub attach_physically: bool,
     /// ODST's `render as default in vision mode`.
     pub render_as_default_in_vision_mode: bool,
-}
-
-/// Where a placement was read from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PlacementSource {
-    /// The scenario tag's own block.
-    #[default]
-    Scenario,
-    /// A resource tag or child scenario: an index into
-    /// [`MergeLog::sources`].
-    Merged(u16),
 }
 
 /// `object id / source`.
@@ -331,7 +713,7 @@ pub enum BspPolicy {
 }
 
 /// A placement's parent object (Halo 3 on).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParentRef {
     /// The parent's [`ScenarioModel::object_names`] index (a sky's name
     /// counts: H3 `020_base` parents `ark_closed_base` to `main_sky`).
@@ -341,7 +723,7 @@ pub struct ParentRef {
 }
 
 /// A device placement's power, position and group.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeviceData {
     /// A [`ScenarioModel::device_groups`] index.
     pub power_group: Option<u16>,
@@ -351,12 +733,12 @@ pub struct DeviceData {
     pub can_change_only_once: bool,
     pub position_reversed: bool,
     pub not_usable_from_any_side: bool,
-    /// ODST on.
+    /// Halo 3 on.
     pub closes_without_power: bool,
 }
 
 /// A placement's multiplayer properties.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MultiplayerData {
     /// `game engine symmetric placement` (Halo 3 on).
     pub symmetry: Symmetry,
@@ -386,15 +768,15 @@ pub enum Symmetry {
 /// An object name, and the first placement that uses it (filled as the
 /// engine's postprocess does: CE MCC `0x7FD1B0`, H2 M `0x8E6F70`, H4 X
 /// `0x84A62728`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ObjectName {
     pub name: String,
-    /// A [`ScenarioModel::placements`] index.
+    /// The slot of a living row of [`ScenarioModel::placements`].
     pub placement: Option<u32>,
 }
 
 /// A device group.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceGroup {
     pub name: String,
     pub initial_value: f32,
@@ -414,12 +796,16 @@ pub struct ScenarioDecal {
     pub manual_bsps: BspMask,
 }
 
-/// One decorator set and its placements (Halo 3 on), or one entry of Halo
-/// 2's decorator palette (whose placements are baked in cache blocks).
+/// One decorator set (Halo 3 on), or one entry of Halo 2's decorator palette
+/// (whose placements are baked in cache blocks).
 #[derive(Debug, Clone, Default)]
-pub struct DecoratorSet {
+pub struct DecoratorSetEntry {
     pub set: Option<TagReference>,
-    pub placements: usize,
+    /// Its placements, those of every layer.
+    pub count: usize,
+    /// The layer that brings the set in, and its place there.
+    pub source: PlacementSource,
+    pub block_index: u16,
 }
 
 /// A light volume placement (`light volumes`, Halo 2 to Reach): not an
@@ -431,16 +817,33 @@ pub struct LightPlacement {
     pub position: RealPoint3d,
     pub rotation: RealEulerAngles3d,
     pub flags: PlacementFlags,
-    /// Halo 2: the placement's `light data.lightmap type` is `lightmaps
-    /// only`, read by option name. `light_new_from_scenario` (MCC
-    /// `halo2_tag_test.exe` M `0x8EB8E0`) compares the short at placement
-    /// +64 with 3 and creates no light for it outside game modes 4 and 5
-    /// (`sub_8EDE70`) unless the tag names a `lens flare`.
-    pub lightmaps_only: bool,
-    /// The placement's `light data.target point`, which its light aims at.
-    pub target_point: Option<RealPoint3d>,
-    /// The shape its `custom geometry` gives in place of the tag's.
-    pub custom_geometry: Option<LightShape>,
+    pub data: LightData,
+    pub device: Option<DeviceData>,
+}
+
+/// A light volume's `light data`, as stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LightData {
+    /// The shape below replaces the light tag's.
+    pub custom_geometry: bool,
+    pub cinematic_only: bool,
+    /// `lightmap type` is `lightmaps only`, read by option name. Halo 2's
+    /// `light_new_from_scenario` (MCC `halo2_tag_test.exe` M `0x8EB8E0`)
+    /// compares the short at placement +64 with 3 and creates no light for it
+    /// outside game modes 4 and 5 (`sub_8EDE70`) unless the tag names a `lens
+    /// flare`.
+    pub lightmap_only: bool,
+    /// Not a sphere: Halo 2's `orthogonal`, `projective` and `pyramid`, later
+    /// `frustum`.
+    pub frustum: bool,
+    /// `target point`, which the light aims at.
+    pub target: [f32; 3],
+    pub width: f32,
+    pub height_scale: f32,
+    /// Radians; 0 for Halo 2's `orthogonal`, whatever the field holds.
+    pub field_of_view: f32,
+    pub falloff_distance: f32,
+    pub cutoff_distance: f32,
 }
 
 /// A cubemap sample point (Halo 3 on).
@@ -460,14 +863,19 @@ pub struct ScenarioClusterData {
     pub bsp: Option<TagReference>,
     pub bsp_checksum: i32,
     pub centroids: Vec<RealPoint3d>,
+    /// Halo 2 measures the row against the BSP at the row's original index,
+    /// independently of which BSP the row names (0x4BC710).
+    pub(crate) halo2_stale: Option<bool>,
     /// Reach and Halo 4: the row's acoustic fallback, rebased with the
     /// palette. It can survive a BSP reassignment that clears the centroids.
     pub default_acoustic_palette: Option<u16>,
-    /// Per cluster: an [`ScenarioModel::atmosphere_palette`] index.
+    /// Per cluster: a [`ScenarioPalettes::atmosphere`] index; Halo 2's
+    /// `atmospheric fog properties` number [`ScenarioPalettes::fog`].
     pub atmosphere: Vec<Option<u16>>,
-    /// Per cluster: a [`ScenarioModel::camera_fx_palette`] index.
+    /// Per cluster: a [`ScenarioPalettes::camera_fx`] index.
     pub camera_fx: Vec<Option<u16>>,
-    /// Per cluster: a [`ScenarioModel::weather_palette`] index.
+    /// Per cluster: a [`ScenarioPalettes::weather`] index (Halo 2), or one of
+    /// the later games' `weather palette`.
     pub weather: Vec<Option<u16>>,
     /// Per cluster: an `acoustics palette` index (Halo 2's `background sound
     /// palette`), rebased across merged layers.
@@ -487,50 +895,17 @@ pub struct CutsceneFlag {
 }
 
 /// An editor folder.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditorFolder {
     pub name: String,
     pub parent: Option<u16>,
 }
 
-/// What a load merged from where.
-#[derive(Debug, Clone, Default)]
+/// What the merge could not carry over. What came from which tag is in
+/// [`ScenarioModel::layers`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeLog {
-    /// Every selected resource tag and child scenario, in merge order.
-    pub sources: Vec<MergeSource>,
-    /// Named resources of the model that did not contribute a source.
-    /// A later edit can make one of these layers the owner of a BSP. Watch
-    /// its document without assigning it a placement or edit ordinal.
-    pub unmerged_resources: Vec<TagReference>,
-    /// Resource or child references naming a tag that could not be read:
-    /// `(group, path, why)`. A missing primary leaves its inline blocks;
-    /// a missing per-BSP layer contributes nothing.
-    pub missing: Vec<(String, String, String)>,
-    /// Non-NONE resource-local placement origins with no destination BSP.
-    /// The placement survives, and both BSP masks are remapped separately.
-    pub unmapped_bsp_indices: usize,
-    /// Halo 3 and ODST: the inline or primary decorator block, then the
-    /// selected layers. Both the bake and the editor use these set indices.
-    pub decorator_layers: Vec<DecoratorLayer>,
-}
-
-/// How one source's `decorators[0]/sets` map into the merged scenario.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecoratorLayer {
-    pub source: PlacementSource,
-    /// For each local set, the destination slot, or NONE when the layer
-    /// names a set missing from the base block.
-    pub set_indices: Vec<Option<usize>>,
-}
-
-/// One merged tag.
-#[derive(Debug, Clone, Default)]
-pub struct MergeSource {
-    /// `scenario_scenery_resource`, `scenario` (a child) …
-    pub group: String,
-    pub path: String,
-    /// Blocks taken from it and their element counts.
-    pub blocks: Vec<(String, usize)>,
+    pub notes: Vec<String>,
 }
 
 /// Why a scenario couldn't be read.
@@ -548,1153 +923,907 @@ impl From<TagLoadError> for ScenarioError {
     }
 }
 
-/// The scenario at `path`, with its resource tags or child scenarios merged.
-///
-/// Every tag is read once through `p` and dropped when the load returns.
-/// Zone sets are as stored: run
-/// [`crate::scenario::scenario_zone_sets::scenario_postprocess_zone_sets`]
-/// next. Halo 4's `structure_meta` tags are merged after its children
-/// ([`crate::scenario::structure_meta_halo4`], `StructureMetadata::
-/// CopyDataToScenario` at scenario postprocess); its prefabs merge per BSP
-/// at level load (`structures::structure_prefabs_halo4`). Not merged: the
-/// sbsp `environment objects` synchronization of Halo 2 to Reach (the kit's
-/// scenarios already hold those placements).
-///
-/// Halo CE's child scenarios are not merged: Sapien's scenario postprocess
-/// (CE MCC Sapien `0x53F2B0`, the `scnr` group's postprocess proc) fills the
-/// object names, the AI conversations and the BSP switch volumes but never
-/// calls the merge the tag build runs (`scenario_merge_child_scenarios`, CE
-/// MCC tag_test `0x8733D0`), so Sapien shows the parent's own placements only.
-pub fn scenario_load(p: &BackendTags, path: &str) -> Result<ScenarioModel, ScenarioError> {
-    scenario_load_with(p, path, false)
+/// What [`ScenarioModel::updated`] found.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModelChange {
+    pub parts: ScenarioParts,
+    /// Each slot once, the placements of a changed palette entry included.
+    pub placements: Vec<PlacedChange>,
+    /// Why the level can't take the change in place. The model given with it
+    /// is then the one before.
+    pub reload: Option<String>,
 }
 
-/// The starting selection and its name, available before a level load.
-/// Only the open document's two small selection tables are needed. Run
-/// the same editor postprocess as level_load, including generated sets.
-pub fn editor_initial_selection(document: &blam_tags::TagFile, game: GameId) -> Option<(BspSelection, String)> {
-    let mut builder = Builder::new(game, game.family()?, "");
-    builder.read_selection_tables(document.root());
-    let mut scenario = builder.model;
-    scenario_postprocess_zone_sets(&mut scenario, ZoneSetMode::Editor);
-    let selection = sapien_initial_selection(&scenario);
-    Some((selection, selection.name(&scenario)?.to_owned()))
-}
+/// Parts of a [`ScenarioModel`]. Scripts, dialogue and everything no part
+/// names never change a level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScenarioParts(u32);
 
-/// [`scenario_load`], with Halo CE's child scenarios appended when
-/// `merge_halo1_children` (the game's and tag build's level, 2-ce §1.8).
-fn scenario_load_with(p: &BackendTags, path: &str, merge_halo1_children: bool) -> Result<ScenarioModel, ScenarioError> {
-    let game = p.game();
-    let family = game.family().ok_or(ScenarioError::UnsupportedGame(game))?;
-    let root_tag = p.read_tag_shared("scenario", path)?;
-    let root = root_tag.root();
-    let mut b = Builder::new(game, family, path);
-    b.read_root_tables(root);
+impl ScenarioParts {
+    pub const NONE: Self = Self(0);
+    pub const SETTINGS: Self = Self(1);
+    pub const BSPS: Self = Self(1 << 1);
+    pub const ZONE_SETS: Self = Self(1 << 2);
+    pub const PVS: Self = Self(1 << 3);
+    pub const SKIES: Self = Self(1 << 4);
+    pub const PLACEMENTS: Self = Self(1 << 5);
+    pub const PALETTES: Self = Self(1 << 6);
+    pub const NAMES: Self = Self(1 << 7);
+    pub const FOLDERS: Self = Self(1 << 8);
+    pub const DEVICE_GROUPS: Self = Self(1 << 9);
+    pub const DECALS: Self = Self(1 << 10);
+    pub const DECORATORS: Self = Self(1 << 11);
+    pub const LIGHTS: Self = Self(1 << 12);
+    pub const CUBEMAPS: Self = Self(1 << 13);
+    pub const CLUSTER_DATA: Self = Self(1 << 14);
+    pub const CLUSTER_PALETTES: Self = Self(1 << 15);
+    pub const FLAGS: Self = Self(1 << 16);
+    pub const SUBJECTS: Self = Self(1 << 17);
+    pub const AI: Self = Self(1 << 18);
+    pub const ACOUSTICS: Self = Self(1 << 19);
+    pub const FLOCKS: Self = Self(1 << 20);
+    pub const META: Self = Self(1 << 21);
 
-    match family {
-        GameFamily::Halo1 | GameFamily::Halo4 => {
-            let children = if family == GameFamily::Halo1 {
-                if merge_halo1_children {
-                    crate::scenario::scenario_children_halo1::load_children(p, root, &mut b.model.merges)
-                } else {
-                    Vec::new()
-                }
-            } else {
-                crate::scenario::scenario_children_halo4::load_children(p, root, &mut b.model.merges)
-            };
-            // The root, then each child in merge order, every block appended.
-            let mut layers = vec![Layer::root(root, Category::ALL)];
-            layers.extend(children.iter().map(|(child, source)| Layer::child(child.root(), *source, family)));
-            b.read_layers(&mut layers);
-            b.model.level_digest = LevelDigest::read(p, root, &layers, &b.model);
-        }
-        GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach => {
-            let resources = crate::scenario::scenario_resources::load_resources(p, root, &mut b.model.merges);
-            let mut layers = crate::scenario::scenario_resources::layers(root, &resources, &b.model.bsps, game);
-            b.read_layers(&mut layers);
-            b.model.level_digest = LevelDigest::read(p, root, &layers, &b.model);
-        }
+    pub const fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
-    b.finish();
-    let mut model = b.model;
-    if family == GameFamily::Halo4 {
-        // Placements and names are in place, so the structure objects go
-        // after their type's run and their names after the merged names.
-        model.structure_meta = Some(crate::scenario::structure_meta_halo4::structure_meta_merge_halo4(p, &mut model));
+
+    /// Whether it has one of the parts of `any_of`.
+    pub const fn has(self, any_of: Self) -> bool {
+        self.0 & any_of.0 != 0
     }
-    Ok(model)
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Layers
+// Prints
 
-/// What a layer contributes. A resource tag owns some of these; the scenario
-/// root keeps the rest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Category {
-    Scenery,
-    Crates,
-    Bipeds,
-    Vehicles,
-    Equipment,
-    Weapons,
-    SoundScenery,
-    LightVolumes,
-    /// Device groups, machines, terminals, ODST's arg devices, controls and
-    /// light fixtures (Halo CE, Halo 2).
-    Devices,
-    EffectScenery,
-    Decals,
-    CutsceneFlags,
-    /// Cluster data and the weather, atmosphere and camera-fx palettes.
-    ClusterData,
-    Creatures,
-    Decorators,
-    Skies,
-    Cubemaps,
-    /// Blocks no resource owns: giants, dispensers, spawners.
-    Unowned,
+/// What one tag of the scenario held when it was read, as hashes: one per
+/// element of each block over its raw bytes and strings, before any load
+/// step. Kept in place of the tag: two states of a block are told apart
+/// without either of them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BlockPrints {
+    /// The root's own fields.
+    fields: u64,
+    /// In the order of the root's fields, without [`UNREAD_BLOCKS`].
+    blocks: Vec<BlockPrint>,
 }
 
-impl Category {
-    pub(crate) const ALL: &'static [Category] = &[
-        Category::Scenery,
-        Category::Crates,
-        Category::Bipeds,
-        Category::Vehicles,
-        Category::Equipment,
-        Category::Weapons,
-        Category::SoundScenery,
-        Category::LightVolumes,
-        Category::Devices,
-        Category::EffectScenery,
-        Category::Decals,
-        Category::CutsceneFlags,
-        Category::ClusterData,
-        Category::Creatures,
-        Category::Decorators,
-        Category::Skies,
-        Category::Cubemaps,
-        Category::Unowned,
-    ];
-}
-
-/// How a layer's own name and folder indices reach the merged model's.
 #[derive(Debug, Clone)]
-enum IndexMap {
-    /// Appended: add the merged count before the layer.
-    Append(u16),
-    /// Matched by content (a resource's `names`, `editor folders`).
-    Matched(Vec<Option<u16>>),
+struct BlockPrint {
+    name: Arc<str>,
+    whole: u64,
+    rows: Arc<[u64]>,
 }
 
-/// One source of blocks.
-pub(crate) struct Layer<'a> {
-    root: TagStruct<'a>,
-    source: PlacementSource,
-    categories: Vec<Category>,
-    /// Block names in this tag (a resource names `scenerys` what the scenario
-    /// names `scenery`).
-    names: BlockNames,
-    /// Whether names and folders are matched (resources) or appended
-    /// (children, root).
-    match_names: bool,
-    /// The layer's own `structure references` → merged BSP index; `None` =
-    /// identity (root, children, or Reach's empty local table with root BSPs).
-    bsp_map: Option<Vec<Option<BspIndex>>>,
-    name_map: IndexMap,
-    folder_map: IndexMap,
-}
+/// Blocks nothing of a level is made from: scripts, dialogue, titles and
+/// what only a tool counts.
+const UNREAD_BLOCKS: &[&str] = &[
+    "budget references",
+    "campaign metagame",
+    "campaign players",
+    "cutscene titles",
+    "effect GPU data",
+    "functions",
+    "garbage collection",
+    "globals",
+    "hs syntax datums",
+    "hs unit seats",
+    "manual script file references",
+    "mission dialogue",
+    "model references",
+    "predicted resources",
+    "references",
+    "script data",
+    "scripts",
+    "shared references",
+    "simulation definition table",
+    "soundSubtitles",
+    "source files",
+    "zone debugger",
+];
 
-impl<'a> Layer<'a> {
-    pub(crate) fn root(root: TagStruct<'a>, categories: &[Category]) -> Self {
-        Layer::new(root, PlacementSource::Scenario, categories.to_vec(), BlockNames::SCENARIO, false, None)
-    }
-
-    /// A child scenario: every block appended, except the nine Halo CE never
-    /// merges (`scenario_merge_child_scenarios` CE MCC `0x8733D0`: skies among
-    /// them; the BSPs, scripts and AI blocks are not read here anyway).
-    fn child(root: TagStruct<'a>, source: PlacementSource, family: GameFamily) -> Self {
-        let categories = Category::ALL.iter().copied().filter(|c| !(family == GameFamily::Halo1 && *c == Category::Skies)).collect();
-        Layer::new(root, source, categories, BlockNames::SCENARIO, false, None)
-    }
-
-    pub(crate) fn new(
-        root: TagStruct<'a>,
-        source: PlacementSource,
-        categories: Vec<Category>,
-        names: BlockNames,
-        match_names: bool,
-        bsp_map: Option<Vec<Option<BspIndex>>>,
-    ) -> Self {
-        Layer { root, source, categories, names, match_names, bsp_map, name_map: IndexMap::Append(0), folder_map: IndexMap::Append(0) }
-    }
-
-    pub(crate) fn has(&self, c: Category) -> bool {
-        self.categories.contains(&c)
-    }
-
-    /// The struct the layer's blocks are read from.
-    pub(crate) fn tag_root(&self) -> TagStruct<'a> {
-        self.root
-    }
-
-    /// The blocks of placed objects this layer gives, by the names its tag
-    /// has for them.
-    pub(crate) fn object_blocks(&self) -> impl Iterator<Item = (ObjectType, &'static str)> + '_ {
-        let n = &self.names;
-        [
-            (Category::Scenery, ObjectType::Scenery, n.scenery.0),
-            (Category::Crates, ObjectType::Crate, n.crates.0),
-            (Category::Bipeds, ObjectType::Biped, n.bipeds.0),
-            (Category::Vehicles, ObjectType::Vehicle, n.vehicles.0),
-            (Category::Equipment, ObjectType::Equipment, n.equipment.0),
-            (Category::Weapons, ObjectType::Weapon, n.weapons.0),
-            (Category::SoundScenery, ObjectType::SoundScenery, n.sound_scenery.0),
-            (Category::Devices, ObjectType::Machine, n.machines.0),
-            (Category::Devices, ObjectType::Terminal, n.terminals.0),
-            (Category::Devices, ObjectType::ArgDevice, n.arg_devices.0),
-            (Category::Devices, ObjectType::Control, n.controls.0),
-            (Category::EffectScenery, ObjectType::EffectScenery, n.effect_scenery.0),
-            (Category::Creatures, ObjectType::Creature, n.creatures.0),
-            (Category::Unowned, ObjectType::Giant, "giants"),
-        ]
-        .into_iter()
-        .filter(move |(category, ..)| self.has(*category))
-        .map(|(_, kind, block)| (kind, block))
-    }
-
-    fn name(&self, i: Option<u32>) -> Option<u16> {
-        map_index(&self.name_map, i)
-    }
-
-    fn folder(&self, i: Option<u32>) -> Option<u16> {
-        map_index(&self.folder_map, i)
-    }
-
-    /// A BSP index from the layer into the merged order: `Err` when it names
-    /// a BSP the scenario lacks.
-    fn bsp(&self, i: Option<u32>) -> Result<Option<BspIndex>, ()> {
-        let Some(i) = i else { return Ok(None) };
-        match &self.bsp_map {
-            None => Ok(u8::try_from(i).ok()),
-            Some(map) => map.get(i as usize).copied().flatten().map(Some).ok_or(()),
-        }
-    }
-
-    /// A BSP bit mask from the layer into the merged order: each bit through
-    /// the same map (field types 41–49 are remapped alike, H4 X `0x8311C7B0`).
-    fn bsp_mask(&self, bits: u32) -> BspMask {
-        match &self.bsp_map {
-            None => BspMask(bits),
-            Some(map) => {
-                let mut out = BspMask::EMPTY;
-                for i in BspMask(bits).iter() {
-                    if let Some(Some(to)) = map.get(i as usize) {
-                        out = out.with(*to);
-                    }
-                }
-                out
+impl BlockPrints {
+    /// `before`: what the same tag held before a change, and whether the
+    /// change reaches a block. Only those blocks are hashed again.
+    fn read(root: TagStruct<'_>, before: Option<(&BlockPrints, &dyn Fn(&str) -> bool)>) -> Self {
+        let mut walk = PrintWalk::default();
+        let mut out = Self::default();
+        let mut own = IntHasher::default();
+        hash_bytes(&mut own, root.raw());
+        for field in root.fields() {
+            if field.field_type() != TagFieldType::Block {
+                walk.field(&mut own, field);
+                continue;
             }
-        }
-    }
-}
-
-fn map_index(map: &IndexMap, i: Option<u32>) -> Option<u16> {
-    let i = i?;
-    match map {
-        IndexMap::Append(base) => u16::try_from(i).ok().and_then(|i| i.checked_add(*base)),
-        IndexMap::Matched(table) => table.get(i as usize).copied().flatten(),
-    }
-}
-
-/// The block names of one tag kind.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BlockNames {
-    object_names: &'static str,
-    editor_folders: &'static str,
-    scenery: (&'static str, &'static str),
-    crates: (&'static str, &'static str),
-    bipeds: (&'static str, &'static str),
-    vehicles: (&'static str, &'static str),
-    equipment: (&'static str, &'static str),
-    weapons: (&'static str, &'static str),
-    sound_scenery: (&'static str, &'static str),
-    light_volumes: (&'static str, &'static str),
-    machines: (&'static str, &'static str),
-    terminals: (&'static str, &'static str),
-    arg_devices: (&'static str, &'static str),
-    controls: (&'static str, &'static str),
-    light_fixtures: (&'static str, &'static str),
-    effect_scenery: (&'static str, &'static str),
-    creatures: (&'static str, &'static str),
-    decals: (&'static str, &'static str),
-    cutscene_flags: &'static str,
-    cluster_data: &'static str,
-    atmosphere_palette: &'static str,
-    skies_names: &'static str,
-}
-
-impl BlockNames {
-    pub(crate) const SCENARIO: BlockNames = BlockNames {
-        object_names: "object names",
-        editor_folders: "editor folders",
-        scenery: ("scenery", "scenery palette"),
-        crates: ("crates", "crate palette"),
-        bipeds: ("bipeds", "biped palette"),
-        vehicles: ("vehicles", "vehicle palette"),
-        equipment: ("equipment", "equipment palette"),
-        weapons: ("weapons", "weapon palette"),
-        sound_scenery: ("sound scenery", "sound scenery palette"),
-        light_volumes: ("light volumes", "light volumes palette"),
-        machines: ("machines", "machine palette"),
-        terminals: ("terminals", "terminal palette"),
-        arg_devices: ("arg devices", "arg device palette"),
-        controls: ("controls", "control palette"),
-        light_fixtures: ("light fixtures", "light fixtures palette"),
-        effect_scenery: ("effect scenery", "effect scenery palette"),
-        creatures: ("creatures", "creature palette"),
-        decals: ("decals", "decal palette"),
-        cutscene_flags: "cutscene flags",
-        cluster_data: "scenario cluster data",
-        atmosphere_palette: "atmosphere",
-        skies_names: "object names",
-    };
-
-    /// The names the `scenario_*_resource` groups give the same blocks.
-    pub(crate) const RESOURCE: BlockNames = BlockNames {
-        object_names: "names",
-        editor_folders: "editor folders",
-        scenery: ("scenerys", "scenery palette"),
-        crates: ("crates", "crate palette"),
-        bipeds: ("bipeds", "biped palette"),
-        vehicles: ("vehicles", "vehicle palette"),
-        equipment: ("equipments", "equipment palette"),
-        weapons: ("weapons", "weapon palette"),
-        sound_scenery: ("sound_scenerys", "sound_scenery palette"),
-        light_volumes: ("lights", "light palette"),
-        machines: ("machines", "machine palette"),
-        terminals: ("terminals", "terminal palette"),
-        arg_devices: ("arg devices", "arg device palette"),
-        controls: ("controls", "control palette"),
-        light_fixtures: ("light fixtures", "light fixture palette"),
-        effect_scenery: ("effect_scenerys", "effect_scenery palette"),
-        creatures: ("creatures", "creature palette"),
-        decals: ("decals", "palette"),
-        cutscene_flags: "flags",
-        cluster_data: "cluster data",
-        atmosphere_palette: "atmosphere palette",
-        // The sky resource names its names block `object names`.
-        skies_names: "object names",
-    };
-}
-
-// ---------------------------------------------------------------------------
-// The builder
-
-struct Builder {
-    game: GameId,
-    model: ScenarioModel,
-    /// Placements per object type, in block order, merged across layers.
-    by_type: HashMap<ObjectType, Vec<Placement>>,
-    /// Structure BSP paths, lowercased, for cluster order and Halo 4 masks.
-    bsp_paths: Vec<String>,
-    /// The sound palettes merged so far (acoustics, background sounds, sound
-    /// environments): this model keeps only the cluster indices into them,
-    /// rebased by these counts.
-    sound_palette_counts: [u16; 3],
-}
-
-impl Builder {
-    fn new(game: GameId, family: GameFamily, path: &str) -> Self {
-        Builder {
-            game,
-            model: ScenarioModel {
-                game,
-                family,
-                path: path.to_owned(),
-                bsps: Vec::new(),
-                zone_sets: Vec::new(),
-                zone_set_pvs: Vec::new(),
-                skies: Vec::new(),
-                placements: Vec::new(),
-                object_names: Vec::new(),
-                device_groups: Vec::new(),
-                decals: Vec::new(),
-                decorators: Vec::new(),
-                light_volumes: Vec::new(),
-                cubemaps: Vec::new(),
-                cluster_data: Vec::new(),
-                atmosphere_palette: Vec::new(),
-                camera_fx_palette: Vec::new(),
-                weather_palette: Vec::new(),
-                cutscene_flags: Vec::new(),
-                structure_seams: None,
-                lightmap: None,
-                global_lighting: None,
-                performance_throttles: None,
-                atmosphere_globals: None,
-                camera_effects: None,
-                level_digest: LevelDigest::default(),
-                editor_folders: Vec::new(),
-                merges: MergeLog::default(),
-                structure_meta: None,
-            },
-            by_type: HashMap::new(),
-            bsp_paths: Vec::new(),
-            sound_palette_counts: [0; 3],
-        }
-    }
-
-    fn read_selection_tables(&mut self, root: TagStruct<'_>) {
-        let game = self.game;
-        let (bsps, _) = decode_block::<ScenarioStructureBspReference>(root, "structure bsps", game);
-        for b in &bsps {
-            let structure = tag_ref(&b.structure_bsp);
-            self.bsp_paths.push(structure.as_ref().map(|r| r.path.to_ascii_lowercase()).unwrap_or_default());
-            self.model.bsps.push(ScenarioBsp {
-                structure,
-                lightmap: b.structure_lightmap.as_ref().and_then(tag_ref),
-                default_sky: b.default_sky_reference_index.and_then(|i| idx16(i.index)),
-                default_sky_enabled: b.flags.is_some_and(|f| f.contains(ScenarioStructureBspReferenceFlags::DefaultSkyEnabled)),
-                cubemap_bitmaps: b
-                    .cubemap_bitmap_group_reference
-                    .as_ref()
-                    .and_then(tag_ref)
-                    .or_else(|| b.bsp_specific_cubemap.as_ref().and_then(tag_ref)),
-                wind: b.wind_reference.as_ref().and_then(tag_ref),
-                default_instance_fade: b.default_instance_fade_start_pixels.zip(b.default_instance_fade_end_pixels),
-                lighting_info: b.structure_lighting_info.as_ref().and_then(tag_ref),
-                structure_metadata: b.structure_metadata.as_ref().and_then(tag_ref),
-            });
-        }
-
-        let (zone_sets, _) = decode_block::<GenZoneSet>(root, "zone sets", game);
-        self.model.zone_sets = zone_sets.iter().map(zone_set).collect();
-    }
-
-    /// The root-only tables: BSPs, zone sets and their PVS, the scenario-wide
-    /// references.
-    fn read_root_tables(&mut self, root: TagStruct<'_>) {
-        self.read_selection_tables(root);
-        let game = self.game;
-        let (pvs, _) = decode_block::<GenZoneSetPvs>(root, "zone set pvs", game);
-        self.model.zone_set_pvs = pvs.iter().map(zone_set_pvs).collect();
-
-        // Single references: read from the root struct by name (decoding the
-        // whole `Scenario` would allocate every block).
-        let read_ref = |name: &str| -> Option<TagReference> {
-            match root.field(name)?.value()? {
-                TagFieldData::TagReference(r) => {
-                    let (group, path) = r.group_tag_and_name?;
-                    tag_ref(&TagReference { group: Some(group), path })
-                }
-                _ => None,
+            let name = field.clean_name();
+            if UNREAD_BLOCKS.contains(&&*name) {
+                continue;
             }
-        };
-        self.model.structure_seams = read_ref("structure seams");
-        self.model.lightmap = read_ref("new lightmaps");
-        self.model.global_lighting = read_ref("global lighting");
-        self.model.performance_throttles = read_ref("performance throttles");
-        // Halo 4 takes these from any layer (`read_layer`).
-        if matches!(self.model.family, GameFamily::Halo3 | GameFamily::Reach) {
-            self.model.atmosphere_globals = read_ref("atmosphere globals");
-            self.model.camera_effects = read_ref("camera effects");
-        }
-    }
-
-    fn read_layers(&mut self, layers: &mut [Layer<'_>]) {
-        // Names and folders first, across every layer, so the root's come
-        // first and every placement index resolves.
-        for layer in layers.iter_mut() {
-            self.read_names_and_folders(layer);
-        }
-        for layer in layers.iter() {
-            self.read_layer(layer);
-        }
-    }
-
-    fn read_names_and_folders(&mut self, layer: &mut Layer<'_>) {
-        let game = self.game;
-        let names_block = if layer.has(Category::Skies) && layer.match_names { layer.names.skies_names } else { layer.names.object_names };
-        let (names, _) = decode_block::<GenObjectName>(layer.root, names_block, game);
-        let names: Vec<String> = names.iter().map(object_name_string).collect();
-        if layer.match_names {
-            // `scenario_resource_copy_fields` field type 6: a resource name
-            // maps to the scenario's equal name, else it is appended (H2 M
-            // `0x4BD9C0`, comparator `0x4BC210`; ODST M `0x1404F07A0`).
-            let table = names
-                .iter()
-                .map(|n| {
-                    let at = self.model.object_names.iter().position(|o| o.name.eq_ignore_ascii_case(n)).unwrap_or_else(|| {
-                        self.model.object_names.push(ObjectName { name: n.clone(), placement: None });
-                        self.model.object_names.len() - 1
-                    });
-                    u16::try_from(at).ok()
-                })
-                .collect();
-            layer.name_map = IndexMap::Matched(table);
-        } else {
-            layer.name_map = IndexMap::Append(self.model.object_names.len() as u16);
-            self.model.object_names.extend(names.into_iter().map(|name| ObjectName { name, placement: None }));
-        }
-
-        let (folders, _) = decode_block::<ScenarioEditorFolder>(layer.root, layer.names.editor_folders, game);
-        if layer.match_names {
-            // Editor folders: matched by name (H2 comparator M `0x4BC230`).
-            let mut table = Vec::with_capacity(folders.len());
-            let mut added = Vec::new();
-            for f in &folders {
-                let at = self.model.editor_folders.iter().position(|o| o.name.eq_ignore_ascii_case(&f.name)).unwrap_or_else(|| {
-                    self.model.editor_folders.push(EditorFolder { name: f.name.clone(), parent: None });
-                    added.push((self.model.editor_folders.len() - 1, f.parent_folder_index.index));
-                    self.model.editor_folders.len() - 1
-                });
-                table.push(u16::try_from(at).ok());
-            }
-            for (at, parent) in added {
-                self.model.editor_folders[at].parent = parent.and_then(|p| table.get(p as usize).copied().flatten());
-            }
-            layer.folder_map = IndexMap::Matched(table);
-        } else {
-            let base = self.model.editor_folders.len() as u16;
-            layer.folder_map = IndexMap::Append(base);
-            self.model.editor_folders.extend(folders.iter().map(|f| EditorFolder {
-                name: f.name.clone(),
-                parent: f.parent_folder_index.index.and_then(|p| u16::try_from(p).ok()).and_then(|p| p.checked_add(base)),
-            }));
-        }
-    }
-
-    fn read_layer(&mut self, layer: &Layer<'_>) {
-        let game = self.game;
-        if self.model.family == GameFamily::Halo4 {
-            use crate::structures::structures::tag_ref_field;
-            if self.model.atmosphere_globals.is_none() {
-                self.model.atmosphere_globals = tag_ref_field(&layer.root, "atmosphere globals");
-            }
-            if self.model.camera_effects.is_none() {
-                self.model.camera_effects = tag_ref_field(&layer.root, "camera effects");
-            }
-        }
-        let n = layer.names;
-        let mut taken: Vec<(String, usize)> = Vec::new();
-        let device_group_base = self.model.device_groups.len() as u16;
-        if layer.has(Category::Devices) {
-            let (groups, _) = decode_block::<GenDeviceGroup>(layer.root, "device groups", game);
-            taken.push(("device groups".into(), groups.len()));
-            self.model.device_groups.extend(groups.iter().map(|g| DeviceGroup {
-                name: g.name.clone(),
-                initial_value: g.initial_value,
-                can_change_only_once: g.flags.contains(ScenarioDeviceGroupFlags::CanChangeOnlyOnce),
-            }));
-        }
-
-        macro_rules! read {
-            ($cat:expr, $ty:ty, $kind:expr, $names:expr) => {
-                if layer.has($cat) {
-                    let count = self.read_placements::<$ty>(layer, device_group_base, $kind, $names);
-                    taken.push(($names.0.to_owned(), count));
-                }
-            };
-        }
-        read!(Category::Scenery, ScenarioCreature, ObjectType::Scenery, n.scenery);
-        read!(Category::Crates, ScenarioCrate, ObjectType::Crate, n.crates);
-        read!(Category::Bipeds, ScenarioCreature2, ObjectType::Biped, n.bipeds);
-        read!(Category::Vehicles, ScenarioCreature3, ObjectType::Vehicle, n.vehicles);
-        read!(Category::Equipment, ScenarioCreature4, ObjectType::Equipment, n.equipment);
-        read!(Category::Weapons, ScenarioCreature5, ObjectType::Weapon, n.weapons);
-        read!(Category::SoundScenery, ScenarioCreature6, ObjectType::SoundScenery, n.sound_scenery);
-        read!(Category::Devices, ScenarioMachineBlock, ObjectType::Machine, n.machines);
-        read!(Category::Devices, ScenarioTerminal, ObjectType::Terminal, n.terminals);
-        read!(Category::Devices, ScenarioArgDeviceBlock, ObjectType::ArgDevice, n.arg_devices);
-        read!(Category::Devices, ScenarioControlBlock, ObjectType::Control, n.controls);
-        read!(Category::EffectScenery, ScenarioCreature8, ObjectType::EffectScenery, n.effect_scenery);
-        read!(Category::Creatures, ScenarioCreature10, ObjectType::Creature, n.creatures);
-        read!(Category::Unowned, ScenarioCreature7, ObjectType::Giant, ("giants", "giant palette"));
-        read!(Category::Unowned, ScenarioDispenserBlock, ObjectType::Dispenser, ("dispensers", "dispenser palette"));
-        read!(Category::Unowned, ScenarioSpawnerBlock, ObjectType::Spawner, ("spawners", "spawner palette"));
-        // Light fixtures (Halo CE and Halo 2 only): Halo 2's devices resource
-        // stores them with its own copies of the object and device structs.
-        if matches!(game, GameId::HaloCe | GameId::Halo2) && layer.has(Category::Devices) {
-            let count = if layer.match_names {
-                self.read_placements::<H2ResourceLightFixture>(layer, device_group_base, ObjectType::LightFixture, n.light_fixtures)
-            } else {
-                self.read_placements::<ScenarioLightFixtureBlockStruct>(layer, device_group_base, ObjectType::LightFixture, n.light_fixtures)
-            };
-            taken.push((n.light_fixtures.0.to_owned(), count));
-        }
-        if layer.has(Category::LightVolumes) {
-            let count = self.read_light_volumes(layer, n.light_volumes);
-            taken.push((n.light_volumes.0.to_owned(), count));
-        }
-        if layer.has(Category::Decals) {
-            let count = self.read_decals(layer, n.decals);
-            taken.push((n.decals.0.to_owned(), count));
-        }
-        if layer.has(Category::CutsceneFlags) {
-            let (flags, _) = decode_block::<ScenarioCutsceneFlag>(layer.root, n.cutscene_flags, game);
-            taken.push((n.cutscene_flags.to_owned(), flags.len()));
-            self.model.cutscene_flags.extend(flags.iter().map(|f| CutsceneFlag {
-                name: f.name.as_ref().map(|s| s.0.clone()).or_else(|| f.name_halo1_halo2.clone()).unwrap_or_default(),
-                position: f.position,
-                facing: f
-                    .facing_halo4_halo2amp
-                    .or_else(|| f.facing.map(|a| RealEulerAngles3d { yaw: a.yaw, pitch: a.pitch, roll: 0.0 }))
-                    .unwrap_or_default(),
-            }));
-        }
-        if layer.has(Category::ClusterData) {
-            let count = self.read_cluster_data(layer);
-            taken.push((n.cluster_data.to_owned(), count));
-        }
-        if layer.has(Category::Skies) {
-            let count = crate::scenario::scenario_sky::read_skies(layer.root, game, &mut self.model.skies, &|i| layer.name(i));
-            taken.push(("skies".into(), count));
-        }
-        if layer.has(Category::Cubemaps) {
-            let (cubemaps, _) = decode_block::<ScenarioCubemapInfo>(layer.root, "cubemaps", game);
-            taken.push(("cubemaps".into(), cubemaps.len()));
-            for c in &cubemaps {
-                let manual_bsps = match (c.manual_bsp_flags_haloreach, &c.manual_bsp_flags) {
-                    (Some(b), _) => layer.bsp_mask(b),
-                    (None, Some(m)) => self.manual_bsps_from_references(m),
-                    (None, None) => BspMask::EMPTY,
-                };
-                self.model.cubemaps.push(ScenarioCubemap {
-                    position: c.cubemap_position,
-                    reference_points: c.reference_points.iter().flatten().map(|p| p.reference_point).collect(),
-                    name: c.name.as_ref().map(|s| s.0.clone()).unwrap_or_default(),
-                    manual_bsps,
-                });
-            }
-        }
-        if layer.has(Category::Decorators) {
-            let count = self.read_decorators(layer);
-            taken.push(("decorators".into(), count));
-        }
-
-        if let PlacementSource::Merged(i) = layer.source
-            && let Some(source) = self.model.merges.sources.get_mut(i as usize)
-        {
-            source.blocks.extend(taken.into_iter().filter(|(_, n)| *n > 0));
-        }
-    }
-
-    fn read_placements<T: PlacementElement>(&mut self, layer: &Layer<'_>, device_group_base: u16, kind: ObjectType, (block, palette): (&str, &str)) -> usize {
-        let game = self.game;
-        let (elements, _) = decode_block::<T>(layer.root, block, game);
-        if elements.is_empty() {
-            return 0;
-        }
-        let (palette, _) = decode_block::<ScenarioObjectPaletteEntry>(layer.root, palette, game);
-        let palette: Vec<Option<TagReference>> = palette.iter().map(|e| tag_ref(&e.name)).collect();
-        let rebase = |g: Option<u32>| g.and_then(|g| u16::try_from(g).ok()).and_then(|g| g.checked_add(device_group_base));
-        let out = self.by_type.entry(kind).or_default();
-        for (i, e) in elements.iter().enumerate() {
-            let raw = e.raw(game);
-            let origin_bsp = layer.bsp(raw.origin_bsp).unwrap_or_else(|()| {
-                self.model.merges.unmapped_bsp_indices += 1;
-                None
-            });
-            let manual_bsps = match &raw.manual_bsp_refs {
-                Some(refs) => refs_to_mask(refs, &self.bsp_paths),
-                None => layer.bsp_mask(raw.manual_bsps),
-            };
-            out.push(Placement {
-                kind,
-                definition: raw.palette.and_then(|p| palette.get(p as usize).cloned().flatten()),
-                name: layer.name(raw.name),
-                position: raw.position,
-                rotation: raw.rotation,
-                scale: raw.scale,
-                flags: raw.flags,
-                stored_can_attach: layer.bsp_mask(raw.can_attach),
-                manual_bsps,
-                origin_bsp,
-                unique_id: raw.unique_id,
-                source: layer.source,
-                editor_folder: layer.folder(raw.editor_folder),
-                parent: raw.parent.and_then(|(n, parent_marker, connection_marker)| {
-                    Some(ParentRef { name: layer.name(Some(n))?, parent_marker, connection_marker })
-                }),
-                variant: raw.variant,
-                change_colors: raw.change_colors,
-                device: raw.device.map(|d| DeviceData { power_group: rebase(d.power_group), position_group: rebase(d.position_group), ..d.flags }),
-                multiplayer: raw.multiplayer,
-                id_source: raw.id_source,
-                bsp_policy: raw.bsp_policy,
-                block_index: i as u32,
-                bounds: None,
-            });
-        }
-        elements.len()
-    }
-
-    fn read_light_volumes(&mut self, layer: &Layer<'_>, (block, palette): (&str, &str)) -> usize {
-        let (elements, _) = decode_block::<ScenarioCreature9>(layer.root, block, self.game);
-        let (palette, _) = decode_block::<ScenarioObjectPaletteEntry>(layer.root, palette, self.game);
-        let stored = layer.root.field_path(block).and_then(|f| f.as_block());
-        for (i, e) in elements.iter().enumerate() {
-            let raw = e.raw(self.game);
-            let element = stored.as_ref().and_then(|b| b.element(i));
-            let lightmaps_only = element
-                .as_ref()
-                .and_then(|el| el.field_path("light data/lightmap type"))
-                .and_then(|f| f.enum_option().map(|o| blam_tags::option_display_name(o).eq_ignore_ascii_case("lightmaps only")))
-                .unwrap_or(false);
-            self.model.light_volumes.push(LightPlacement {
-                definition: raw.palette.and_then(|p| palette.get(p as usize)).and_then(|e| tag_ref(&e.name)),
-                name: layer.name(raw.name),
-                position: raw.position,
-                rotation: raw.rotation,
-                flags: raw.flags,
-                lightmaps_only,
-                target_point: element.as_ref().and_then(|el| el.descend("light data")).map(|data| data.read_point3d("target point")),
-                custom_geometry: element.as_ref().and_then(custom_geometry),
-            });
-        }
-        elements.len()
-    }
-
-    fn read_decals(&mut self, layer: &Layer<'_>, (block, palette): (&str, &str)) -> usize {
-        let (decals, _) = decode_block::<GenDecal>(layer.root, block, self.game);
-        let (palette, _) = decode_block::<ScenarioDecalPaletteEntry>(layer.root, palette, self.game);
-        for d in &decals {
-            let index = d.palette_index.and_then(|i| i.index).or(d.decal_type.and_then(|i| i.index));
-            let manual_bsps = match (d.manual_bsp_flags_haloreach, &d.manual_bsp_flags) {
-                (Some(b), _) => layer.bsp_mask(b),
-                (None, Some(m)) => self.manual_bsps_from_references(m),
-                (None, None) => BspMask::EMPTY,
-            };
-            self.model.decals.push(ScenarioDecal {
-                definition: index.and_then(|i| palette.get(i as usize)).and_then(|e| tag_ref(&e.reference)),
-                position: d.position,
-                rotation: d.rotation,
-                yaw_pitch: d.yaw_127_127.zip(d.pitch_127_127),
-                scale: (d.scale_x.unwrap_or(1.0), d.scale_y.or(d.scale_x).unwrap_or(1.0)),
-                manual_bsps,
-            });
-        }
-        decals.len()
-    }
-
-    fn read_cluster_data(&mut self, layer: &Layer<'_>) -> usize {
-        let game = self.game;
-        let n = layer.names;
-        // The three palettes are appended; cluster indices into them rebased.
-        let weather_base = self.model.weather_palette.len() as u16;
-        let atmosphere_base = self.model.atmosphere_palette.len() as u16;
-        let camera_fx_base = self.model.camera_fx_palette.len() as u16;
-        let (weather, _) = decode_block::<ScenarioWeatherPaletteEntry>(layer.root, "weather palette", game);
-        self.model.weather_palette.extend(weather.iter().map(|w| {
-            w.weather_system
-                .as_ref()
-                .and_then(tag_ref)
-                .or_else(|| w.rain.as_ref().and_then(tag_ref))
-                .or_else(|| w.particle_system.as_ref().and_then(tag_ref))
-                .unwrap_or_default()
-        }));
-        let (atmosphere, _) = decode_block::<StructureAtmospherePaletteEntry>(layer.root, n.atmosphere_palette, game);
-        self.model.atmosphere_palette.extend(atmosphere.iter().map(|a| a.atmosphere.as_ref().and_then(tag_ref).unwrap_or_default()));
-        let (camera_fx, _) = decode_block::<ScenarioCameraFxPaletteEntry>(layer.root, "camera fx palette", game);
-        self.model.camera_fx_palette.extend(camera_fx.iter().map(|c| tag_ref(&c.cluster_camera_fx_tag).unwrap_or_default()));
-
-        let block_len = |names: &[&str]| names.iter().find_map(|n| layer.root.field(n).and_then(|f| f.as_block()).map(|b| b.len() as u16)).unwrap_or(0);
-        let [acoustics_base, background_base, environment_base] = self.sound_palette_counts;
-        self.sound_palette_counts = [
-            acoustics_base + block_len(&["acoustics palette", "background sound palette"]),
-            background_base + block_len(&["OLD background sound palette"]),
-            environment_base + block_len(&["sound environment palette"]),
-        ];
-        let (data, _) = decode_block::<GenClusterData>(layer.root, n.cluster_data, game);
-        let rebase = |i: Option<u32>, base: u16| i.and_then(|i| u16::try_from(i).ok()).and_then(|i| i.checked_add(base));
-        for d in &data {
-            self.model.cluster_data.push(ScenarioClusterData {
-                bsp: tag_ref(&d.bsp_reference),
-                bsp_checksum: d.bsp_checksum,
-                centroids: d.cluster_centroids.iter().map(|c| c.centroid).collect(),
-                default_acoustic_palette: rebase(d.default_acoustic_palette.as_ref().and_then(|i| i.index), acoustics_base),
-                atmosphere: d.atmospheric_block.iter().flatten().map(|a| rebase(a.r#type.index, atmosphere_base)).collect(),
-                camera_fx: d.camera_fx_block.iter().flatten().map(|a| rebase(a.r#type.index, camera_fx_base)).collect(),
-                weather: d.weather_block.iter().map(|a| rebase(a.r#type.index, weather_base)).collect(),
-                acoustics: d.acoustics.iter().map(|a| rebase(a.r#type.index, acoustics_base)).collect(),
-                background_sounds: d.background_sounds.iter().flatten().map(|a| rebase(a.r#type.index, background_base)).collect(),
-                sound_environments: d.sound_environments.iter().flatten().map(|a| rebase(a.r#type.index, environment_base)).collect(),
-            });
-        }
-        data.len()
-    }
-
-    fn read_decorators(&mut self, layer: &Layer<'_>) -> usize {
-        let game = self.game;
-        if game == GameId::Halo2 {
-            let (palette, _) = decode_block::<ScenarioDecoratorSetPaletteEntryBlockStruct>(layer.root, "decorator palette", game);
-            self.model.decorators.extend(palette.iter().map(|p| DecoratorSet { set: tag_ref(&p.decorator_set), placements: 0 }));
-            return palette.len();
-        }
-        if self.model.family == GameFamily::Halo3 {
-            let Some(mapping) = self.model.merges.decorator_layers.iter().find(|l| l.source == layer.source) else { return 0 };
-            let Some(sets) = layer.root.field_path("decorators[0]/sets").and_then(|f| f.as_block()) else { return 0 };
-            let mut count = 0;
-            for (set, &index) in sets.iter().zip(&mapping.set_indices) {
-                let Some(index) = index else { continue };
-                if index == self.model.decorators.len() {
-                    let set = crate::scenario::scenario_resources::decorator_set_reference(set);
-                    self.model.decorators.push(DecoratorSet { set, placements: 0 });
-                }
-                let n = set.field("placements").and_then(|f| f.as_block()).map_or(0, |b| b.len());
-                self.model.decorators[index].placements += n;
-                count += n;
-            }
-            return count;
-        }
-        let (decorators, _) = decode_block::<ScenarioNewDecoratorDefinition>(layer.root, "decorators", game);
-        let mut count = 0;
-        for d in &decorators {
-            for set in d.sets.iter().flatten() {
-                let set_ref = tag_ref(&set.decorator_set);
-                count += set.placements.len();
-                match self.model.decorators.iter_mut().find(|s| s.set.is_some() && s.set == set_ref) {
-                    Some(s) => s.placements += set.placements.len(),
-                    None => self.model.decorators.push(DecoratorSet { set: set_ref, placements: set.placements.len() }),
-                }
-            }
-        }
-        count
-    }
-
-    /// Halo 4: `manual bsp flags` rebuilt from its `references block`, a bit
-    /// per structure BSP the references name (`ManualBspReferenceFlags::
-    /// BuildFlagsFromReferences` X `0x833B4F70`).
-    fn manual_bsps_from_references(&self, m: &ManualBspFlagsReferences) -> BspMask {
-        let refs: Vec<String> = m.references_block.iter().filter_map(|r| tag_ref(&r.structure_design)).map(|r| r.path).collect();
-        refs_to_mask(&refs, &self.bsp_paths)
-    }
-
-    fn finish(&mut self) {
-        self.order_cluster_data();
-        // Placements in the family's creation order.
-        for kind in ObjectType::creation_order(self.model.game) {
-            if let Some(list) = self.by_type.remove(&kind) {
-                self.model.placements.extend(list);
-            }
-        }
-        // A type the family has no slot for (none expected) goes last.
-        let mut rest: Vec<_> = self.by_type.drain().collect();
-        rest.sort_by_key(|(k, _)| *k as u8);
-        for (_, list) in rest {
-            self.model.placements.extend(list);
-        }
-        // Each name's first placement.
-        for (i, p) in self.model.placements.iter().enumerate() {
-            if let Some(n) = p.name
-                && let Some(name) = self.model.object_names.get_mut(n as usize)
-                && name.placement.is_none()
+            if let Some((before, reached)) = before
+                && !reached(&name)
+                && let Some(same) = before.block(&name)
             {
-                name.placement = Some(i as u32);
+                out.blocks.push(same.clone());
+                continue;
             }
+            let Some(block) = field.as_block() else { continue };
+            let rows = walk.block(block);
+            let mut whole = IntHasher::default();
+            whole.write_usize(rows.len());
+            rows.iter().for_each(|row| whole.write_u64(*row));
+            out.blocks.push(BlockPrint { name: Arc::from(&*name), whole: whole.finish(), rows });
         }
+        out.fields = own.finish();
+        out
+    }
+
+    fn block(&self, name: &str) -> Option<&BlockPrint> {
+        self.blocks.iter().find(|block| &*block.name == name)
+    }
+
+    /// The prints of a block's elements; empty where there is no block.
+    fn rows(&self, name: &str) -> &[u64] {
+        self.block(name).map_or(&[], |block| &block.rows)
+    }
+
+    /// The blocks that differ. A block that is not there equals an empty one.
+    fn changed(&self, before: &BlockPrints) -> Vec<Arc<str>> {
+        let differs = |a: &BlockPrints, b: &BlockPrint| a.block(&b.name).map_or(!b.rows.is_empty(), |other| other.whole != b.whole);
+        let gone = before.blocks.iter().filter(|block| self.block(&block.name).is_none() && !block.rows.is_empty());
+        self.blocks.iter().filter(|block| differs(before, block)).chain(gone).map(|block| Arc::clone(&block.name)).collect()
     }
 }
 
-impl Builder {
-    /// `scenario cluster data[i]` belongs to structure BSP `i`. H3 Sapien
-    /// 0x1403EDD80, Atlas 0x1404EBBD0, Reach 0x1401078D0, H4 0x14012DD70
-    /// and H2AMP 0x140129400: first claim exact matches across the whole
-    /// block by base BSP reference, then reuse unclaimed rows
-    /// from its first N positions and grow or truncate to N.
-    fn order_cluster_data(&mut self) {
-        if matches!(self.model.family, GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4) {
-            use crate::scenario::scenario_resources::same_reference;
-            let bsps = &self.model.bsps;
-            let mut slots = vec![None; bsps.len()];
-            let mut spares = Vec::new();
-            for (index, row) in std::mem::take(&mut self.model.cluster_data).into_iter().enumerate() {
-                if let Some(slot) = bsps.iter().enumerate().position(|(i, b)| {
-                    slots[i].is_none() && same_reference(row.bsp.as_ref(), b.structure.as_ref())
-                }) {
-                    slots[slot] = Some(row);
-                } else if index < bsps.len() {
-                    spares.push(row);
-                }
-            }
-            let mut spares = spares.into_iter();
-            self.model.cluster_data = slots.into_iter().zip(bsps).map(|(matched, bsp)| {
-                if let Some(row) = matched {
-                    return row;
-                }
-                // H3 0x1403EB6D0, ODST 0x1404E92A0, Reach 0x140103E50,
-                // H4 0x1401280A0, H2AMP 0x140123730. This loose preview
-                // loads the base BSP, not a local build from a seams manifest.
-                // The checksum survives. The remaining acoustics (H3) or
-                // weather (Reach) block is resized to zero at BSP connect.
-                let mut row = spares.next().unwrap_or_default();
-                row.bsp.clone_from(&bsp.structure);
-                row.centroids.clear();
-                row.atmosphere.clear();
-                row.camera_fx.clear();
-                if self.model.family != GameFamily::Halo3 {
-                    row.acoustics.clear();
-                } else {
-                    row.background_sounds.clear();
-                    row.sound_environments.clear();
-                    row.weather.clear();
-                }
-                row
-            }).collect();
-            return;
-        }
-        if self.model.cluster_data.is_empty() || self.bsp_paths.is_empty() {
-            return;
-        }
-        let mut data = std::mem::take(&mut self.model.cluster_data);
-        let mut ordered: Vec<ScenarioClusterData> = Vec::with_capacity(data.len().max(self.bsp_paths.len()));
-        for path in &self.bsp_paths {
-            let at = data.iter().position(|d| d.bsp.as_ref().is_some_and(|r| r.path.eq_ignore_ascii_case(path)));
-            ordered.push(at.map(|i| data.remove(i)).unwrap_or_default());
-        }
-        // Trailing empty slots for BSPs no element names are dropped.
-        while ordered.last().is_some_and(|d| d.bsp.is_none()) {
-            ordered.pop();
-        }
-        ordered.extend(data);
-        self.model.cluster_data = ordered;
-    }
-}
-
-fn refs_to_mask(refs: &[String], bsp_paths: &[String]) -> BspMask {
-    let mut mask = BspMask::EMPTY;
-    for r in refs {
-        let r = r.to_ascii_lowercase();
-        if let Some(j) = bsp_paths.iter().position(|p| *p == r) {
-            mask = mask.with(j as u8);
-        }
-    }
-    mask
-}
-
-// ---------------------------------------------------------------------------
-// Conversions
-
-/// A generated reference as an owned [`TagReference`]; `None` for NONE.
-pub(crate) fn tag_ref(r: &TagReference) -> Option<TagReference> {
-    if r.is_none() || r.path.is_empty() {
-        return None;
-    }
-    Some(r.clone())
-}
-
-fn idx16(i: Option<u32>) -> Option<u16> {
-    i.and_then(|i| u16::try_from(i).ok())
-}
-
-fn object_name_string(n: &GenObjectName) -> String {
-    n.name.clone().or_else(|| n.name_haloreach_halo4_halo2amp.as_ref().map(|s| s.0.clone())).unwrap_or_default()
-}
-
-fn zone_set(z: &GenZoneSet) -> ZoneSet {
-    use blam_tags_definitions::cache::cache_file_builder_tag_resource_manager::CacheFileZoneSetZoneUsageFlags as F;
-    let name = if z.name.0.is_empty() { z.name_string.clone().unwrap_or_default() } else { z.name.0.clone() };
-    ZoneSet {
-        name,
-        bsps: BspMask(z.bsp_zone_flags),
-        pvs_index: idx16(z.zone_set_pvs_index.index),
-        debug_purposes_only: z.flags.contains(F::DebugPurposesOnly),
-        internal: z.flags.contains(F::InteralZoneSet),
-        begin_loading_next_level: z.flags.contains(F::BeginLoadingNextLevel),
-        disable_sky_clearing: z.flags.contains(F::DisableSkyClearing),
-        override_sky_clear_color: z.flags.contains(F::OverrideSkyClearColor),
-        required_designer_zones: z.required_designer_zone_flags,
-        forbidden_designer_zones: z.forbidden_designer_zone_flags.unwrap_or(0),
-        cinematic_zones: z.cinematic_zone_flags,
-    }
-}
-
-fn zone_set_pvs(p: &GenZoneSetPvs) -> ZoneSetPvs {
-    let rows = |c: &[ScenarioZoneSetClusterPvs]| -> Vec<Vec<Vec<u32>>> {
-        c.iter().map(|cluster| cluster.pvs.iter().map(|bsp| bsp.bit_vector.iter().map(|d| d.dword as u32).collect()).collect()).collect()
-    };
-    ZoneSetPvs {
-        bsps: BspMask(p.structure_bsp_mask as u32),
-        version: p.version,
-        empty_debug_pvs: p.flags.contains(ScenarioZoneSetPvsFlags::EmptyDebugPvs),
-        checksums: p.structure_bsp_import_info_checksum_block.iter().map(|c| c.bsp_checksum).collect(),
-        bsp_pvs: p
-            .structure_bsp_pvs
-            .iter()
-            .map(|b| ZoneSetBspPvs {
-                cluster_pvs: rows(&b.cluster_pvs),
-                cluster_pvs_doors_closed: rows(&b.cluster_pvs_doors_closed),
-                attached_sky: b.cluster_attached_sky_indices.iter().flatten().map(|s| idx16(s.sky_index.index)).collect(),
-                visible_sky: b.cluster_visible_sky_indices.iter().flatten().map(|s| idx16(s.sky_index.index)).collect(),
-                multiple_skies_visible: b.cluster_multiple_skies_visible_bit_vector.iter().flatten().map(|v| v.bitvector as u32).collect(),
-                audio_bit_vector: b.cluster_audio_bit_vector.iter().flatten().map(|v| v.bitvector as u32).collect(),
-                audio_neighbors: b.cluster_audio_cluster_neighbors.iter().flatten().map(|v| v.clusters.0.clone()).collect(),
-            })
-            .collect(),
-        portal_device_map: p
-            .structure_portal_device_mapping_block
-            .iter()
-            .map(|m| PortalDeviceMap {
-                devices: m
-                    .device_to_portal_map
-                    .iter()
-                    .map(|d| DevicePortals {
-                        unique_id: d.device_id.unique_id as u32,
-                        origin_bsp: d.device_id.origin_bsp_index.index.and_then(|i| u8::try_from(i).ok()),
-                        first_game_portal: d.first_game_portal_index,
-                        game_portal_count: d.game_portal_index_count,
-                    })
-                    .collect(),
-                game_portal_to_portal: m.game_portal_to_portal_map.iter().map(|g| g.portal_index).collect(),
-            })
-            .collect(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Placement elements
-
-/// A placement element's fields with its layer's indices still local.
+/// Hashes elements with everything under them.
 #[derive(Default)]
-struct RawPlacement {
-    palette: Option<u32>,
-    name: Option<u32>,
-    flags: PlacementFlags,
-    position: RealPoint3d,
-    rotation: RealEulerAngles3d,
-    scale: f32,
-    manual_bsps: u32,
-    /// Halo 4: the BSP paths `manual bsp flags` names.
-    manual_bsp_refs: Option<Vec<String>>,
-    origin_bsp: Option<u32>,
-    unique_id: u32,
-    id_source: Option<ObjectIdSource>,
-    bsp_policy: BspPolicy,
-    editor_folder: Option<u32>,
-    parent: Option<(u32, String, String)>,
-    can_attach: u32,
-    variant: Option<String>,
-    change_colors: Option<[RealRgbColor; 4]>,
-    device: Option<RawDevice>,
-    multiplayer: Option<MultiplayerData>,
+struct PrintWalk {
+    /// By struct of the layout: the fields whose value is not, or not all, in
+    /// the element's own bytes.
+    fields_outside: IntMap<(usize, u32), Arc<[usize]>>,
 }
 
-struct RawDevice {
-    power_group: Option<u32>,
-    position_group: Option<u32>,
-    flags: DeviceData,
-}
-
-/// A placement block element of any type, as the generated types decode it.
-trait PlacementElement: TagStructDecode {
-    fn raw(&self, game: GameId) -> RawPlacement;
-}
-
-/// The Halo 2-on sub-structs a placement element holds.
-#[derive(Default, Clone, Copy)]
-struct Parts<'a> {
-    object: Option<&'a ScenarioObjectDatumStruct>,
-    permutation: Option<&'a ScenarioObjectPermutationStruct>,
-    unit: Option<&'a ScenarioUnitDatum>,
-    device: Option<&'a ScenarioDeviceDatum>,
-    multiplayer: Option<&'a ScenarioMultiplayerObjectProperties>,
-}
-
-fn raw_from_parts<A, B>(palette: TagBlockIndex<A>, name: TagBlockIndex<B>, parts: Parts<'_>, game: GameId) -> RawPlacement {
-    let mut r = RawPlacement { palette: palette.index, name: name.index, ..RawPlacement::default() };
-    if let Some(o) = parts.object {
-        apply_object_datum(o, &mut r);
+impl PrintWalk {
+    fn block(&mut self, block: TagBlock<'_>) -> Arc<[u64]> {
+        block.iter().map(|element| self.print(element)).collect()
     }
-    if let Some(p) = parts.permutation {
-        r.variant = Some(p.variant_name.0.clone()).filter(|v| !v.is_empty());
-        let active = [ChangeColor::Primary, ChangeColor::Secondary, ChangeColor::Tertiary, ChangeColor::Quaternary];
-        if active.iter().any(|c| p.active_change_colors.contains(*c)) {
-            let colors = [p.primary_color, p.secondary_color, p.tertiary_color, p.quaternary_color];
-            let white = RealRgbColor { red: 1.0, green: 1.0, blue: 1.0 };
-            r.change_colors = Some(std::array::from_fn(|i| if p.active_change_colors.contains(active[i]) { rgb(colors[i]) } else { white }));
+
+    fn print(&mut self, element: TagStruct<'_>) -> u64 {
+        let mut hash = IntHasher::default();
+        self.element(&mut hash, element);
+        hash.finish()
+    }
+
+    fn element(&mut self, hash: &mut IntHasher, element: TagStruct<'_>) {
+        hash_bytes(hash, element.raw());
+        self.outside(hash, element);
+    }
+
+    fn outside(&mut self, hash: &mut IntHasher, holder: TagStruct<'_>) {
+        let look_up = || holder.fields().filter(|field| is_outside(field.field_type())).map(|field| field.field_index()).collect();
+        let fields = Arc::clone(self.fields_outside.entry(holder.layout_key()).or_insert_with(look_up));
+        for &index in fields.iter() {
+            if let Some(field) = holder.field_by_index(index) {
+                self.field(hash, field);
+            }
         }
     }
-    if let Some(u) = parts.unit {
-        r.flags.dead = u.flags.contains(ScenarioUnitDatumFlags::Dead);
+
+    /// What a field holds beside its own bytes; nothing for a plain one.
+    fn field(&mut self, hash: &mut IntHasher, field: TagField<'_>) {
+        if let Some(inner) = field.as_struct() {
+            // Its own bytes are the holder's.
+            self.outside(hash, inner);
+        } else if let Some(array) = field.as_array() {
+            array.iter().for_each(|inner| self.outside(hash, inner));
+        } else if let Some(block) = field.as_block() {
+            hash.write_usize(block.len());
+            block.iter().for_each(|element| self.element(hash, element));
+        } else if let Some(bytes) = field.as_data() {
+            hash_bytes(hash, bytes);
+        } else if is_outside(field.field_type()) {
+            match field.value() {
+                Some(TagFieldData::StringId(text) | TagFieldData::OldStringId(text)) => hash_bytes(hash, text.string.as_bytes()),
+                Some(TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((group, name)) })) => {
+                    hash.write_u32(group);
+                    hash_bytes(hash, name.as_bytes());
+                }
+                _ => hash.write_u64(0),
+            }
+        }
     }
-    if let Some(d) = parts.device {
-        // Halo 2 Anniversary keeps the campaign groups in its `single player`
-        // fields.
-        let (power, position) = if game == GameId::Halo2Amp {
-            (d.power_group_single_player.and_then(|g| g.index), d.position_group_single_player.and_then(|g| g.index))
+}
+
+fn is_outside(field_type: TagFieldType) -> bool {
+    matches!(
+        field_type,
+        TagFieldType::Struct | TagFieldType::Array | TagFieldType::Block | TagFieldType::Data | TagFieldType::StringId | TagFieldType::OldStringId | TagFieldType::TagReference
+    )
+}
+
+/// Eight bytes a step, as [`IntHasher`] itself takes one.
+fn hash_bytes(hash: &mut IntHasher, bytes: &[u8]) {
+    hash.write_usize(bytes.len());
+    let words = bytes.chunks_exact(8);
+    let rest = words.remainder().iter().fold(0, |word, byte| (word << 8) | u64::from(*byte));
+    for word in words {
+        hash.write_u64(<[u8; 8]>::try_from(word).map_or(0, u64::from_le_bytes));
+    }
+    hash.write_u64(rest);
+}
+
+/// One row of a placement block, as [`match_rows`] tells rows apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowKey {
+    print: u64,
+    unique_id: u32,
+}
+
+/// Which old row each row of a changed block is; `None`: a new one. An old
+/// row that no new one takes is gone.
+///
+/// Rows are equal by print from both ends of the block. Between them a row
+/// is the old one with its `unique id`, so a moved row stays itself; then,
+/// in a block as long as before, the one at its place (the id itself was
+/// edited). Halo CE's rows have no ids: there an equal print comes first.
+fn match_rows(old: &[RowKey], new: &[RowKey], unique_ids: bool) -> Vec<Option<usize>> {
+    let shorter = old.len().min(new.len());
+    let start = old.iter().zip(new).take_while(|(old, new)| old.print == new.print).count();
+    let end = old.iter().rev().zip(new.iter().rev()).take(shorter - start).take_while(|(old, new)| old.print == new.print).count();
+    let mut found = vec![None; new.len()];
+    for (row, found) in found.iter_mut().enumerate().take(start) {
+        *found = Some(row);
+    }
+    for row in 1..=end {
+        found[new.len() - row] = Some(old.len() - row);
+    }
+    let name = |key: &RowKey| if unique_ids { u64::from(key.unique_id) } else { key.print };
+    // The rows of one name, the last on top is the first in the block.
+    let mut waiting: HashMap<u64, Vec<usize>> = HashMap::new();
+    for row in (start..old.len() - end).rev() {
+        waiting.entry(name(&old[row])).or_default().push(row);
+    }
+    let mut free = vec![false; old.len()];
+    free[start..old.len() - end].fill(true);
+    let middle = start..new.len() - end;
+    for row in middle.clone() {
+        if let Some(was) = waiting.get_mut(&name(&new[row])).and_then(Vec::pop) {
+            found[row] = Some(was);
+            free[was] = false;
+        }
+    }
+    if old.len() == new.len() {
+        for row in middle {
+            if found[row].is_none() && free[row] {
+                found[row] = Some(row);
+            }
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// The placement blocks
+
+/// Where the rows of one object type stand: block and palette, as the
+/// scenario spells them and as a resource does.
+struct PlacedBlock {
+    kind: ObjectType,
+    scenario: [&'static str; 2],
+    resource: [&'static str; 2],
+}
+
+const PLACED_BLOCKS: &[PlacedBlock] = &[
+    PlacedBlock { kind: ObjectType::Scenery, scenario: ["scenery", "scenery palette"], resource: ["scenerys", "scenery palette"] },
+    PlacedBlock { kind: ObjectType::Crate, scenario: ["crates", "crate palette"], resource: ["crates", "crate palette"] },
+    PlacedBlock { kind: ObjectType::Biped, scenario: ["bipeds", "biped palette"], resource: ["bipeds", "biped palette"] },
+    PlacedBlock { kind: ObjectType::Vehicle, scenario: ["vehicles", "vehicle palette"], resource: ["vehicles", "vehicle palette"] },
+    PlacedBlock { kind: ObjectType::Equipment, scenario: ["equipment", "equipment palette"], resource: ["equipments", "equipment palette"] },
+    PlacedBlock { kind: ObjectType::Weapon, scenario: ["weapons", "weapon palette"], resource: ["weapons", "weapon palette"] },
+    PlacedBlock { kind: ObjectType::SoundScenery, scenario: ["sound scenery", "sound scenery palette"], resource: ["sound_scenerys", "sound_scenery palette"] },
+    PlacedBlock { kind: ObjectType::Machine, scenario: ["machines", "machine palette"], resource: ["machines", "machine palette"] },
+    PlacedBlock { kind: ObjectType::Terminal, scenario: ["terminals", "terminal palette"], resource: ["terminals", "terminal palette"] },
+    PlacedBlock { kind: ObjectType::ArgDevice, scenario: ["arg devices", "arg device palette"], resource: ["arg devices", "arg device palette"] },
+    PlacedBlock { kind: ObjectType::Control, scenario: ["controls", "control palette"], resource: ["controls", "control palette"] },
+    PlacedBlock { kind: ObjectType::LightFixture, scenario: ["light fixtures", "light fixtures palette"], resource: ["light fixtures", "light fixture palette"] },
+    PlacedBlock { kind: ObjectType::EffectScenery, scenario: ["effect scenery", "effect scenery palette"], resource: ["effect_scenerys", "effect_scenery palette"] },
+    PlacedBlock { kind: ObjectType::Creature, scenario: ["creatures", "creature palette"], resource: ["creatures", "creature palette"] },
+    // No resource holds these.
+    PlacedBlock { kind: ObjectType::Giant, scenario: ["giants", "giant palette"], resource: ["giants", "giant palette"] },
+    PlacedBlock { kind: ObjectType::Dispenser, scenario: ["dispensers", "dispenser palette"], resource: ["dispensers", "dispenser palette"] },
+    PlacedBlock { kind: ObjectType::Spawner, scenario: ["spawners", "spawner palette"], resource: ["spawners", "spawner palette"] },
+];
+
+impl PlacedBlock {
+    /// Block and palette in a tag of this kind.
+    fn names(&self, layer: LayerKind) -> [&'static str; 2] {
+        spelled(layer, self.scenario, self.resource)
+    }
+
+    fn category(&self) -> Category {
+        Category::of_object(self.kind)
+    }
+}
+
+/// A scenario and its children spell their blocks alike; a resource and its
+/// layers per BSP have names of their own.
+fn spelled<T>(layer: LayerKind, scenario: T, resource: T) -> T {
+    match layer {
+        LayerKind::Scenario | LayerKind::Child => scenario,
+        LayerKind::Resource | LayerKind::BspLayer(_) => resource,
+    }
+}
+
+const LIGHT_VOLUME_BLOCKS: [[&str; 2]; 2] = [["light volumes", "light volumes palette"], ["lights", "light palette"]];
+const DECAL_BLOCKS: [[&str; 2]; 2] = [["decals", "decal palette"], ["decals", "palette"]];
+const CLUSTER_DATA_BLOCKS: [&str; 2] = ["scenario cluster data", "cluster data"];
+const CUTSCENE_FLAG_BLOCKS: [&str; 2] = ["cutscene flags", "flags"];
+
+/// The fields of a placement under the numbers a [`ReadPlan`] keeps them by.
+/// Halo CE's elements are flat (`Own..`); from Halo 2 on they are made of
+/// shared structs.
+macro_rules! placement_fields {
+    ($($place:ident: $name:literal,)*) => {
+        #[derive(Debug, Clone, Copy)]
+        enum Place { $($place,)* }
+
+        struct PlacementFields;
+
+        impl Reads for PlacementFields {
+            const FIELDS: &'static [Want] = &[$(Want::new($name),)*];
+        }
+    };
+}
+
+placement_fields! {
+    Type: "type",
+    Name: "name",
+    OwnNotPlaced: "not placed",
+    OwnPermutation: "desired permutation",
+    OwnPosition: "position",
+    OwnRotation: "rotation",
+    OwnFlags: "flags",
+    OwnSpawnFlags: "multiplayer spawn flags",
+    OwnPowerGroup: "power group",
+    OwnPositionGroup: "position group",
+    Object: "object data",
+    Flags: "object data/placement flags",
+    Position: "object data/position",
+    Rotation: "object data/rotation",
+    Scale: "object data/scale",
+    Pose: "object data/node orientations",
+    ManualBsps: "object data/manual bsp flags",
+    ManualReferences: "object data/manual bsp flags/references block",
+    Airprobe: "object data/light airprobe name",
+    UniqueId: "object data/object id/unique id",
+    OriginBsp: "object data/object id/origin bsp index",
+    IdSource: "object data/object id/source",
+    BspPolicy: "object data/bsp policy",
+    EditingBsp: "object data/editing bound to bsp",
+    Folder: "object data/editor folder",
+    Parent: "object data/parent id/parent object",
+    ParentMarker: "object data/parent id/parent marker",
+    ConnectionMarker: "object data/parent id/connection marker",
+    CanAttach: "object data/can attach to bsp flags",
+    LightChannels: "object data/Light Channels",
+    Variant: "permutation data/variant name",
+    ActiveColors: "permutation data/active change colors",
+    PrimaryColor: "permutation data/primary color",
+    SecondaryColor: "permutation data/secondary color",
+    TertiaryColor: "permutation data/tertiary color",
+    QuaternaryColor: "permutation data/quaternary color",
+    UnitFlags: "unit data/flags",
+    PowerGroup: "device data/power group",
+    PositionGroup: "device data/position group",
+    PowerGroupSinglePlayer: "device data/power group (Single Player)",
+    PositionGroupSinglePlayer: "device data/position group (Single Player)",
+    DeviceFlags: "device data/flags",
+    LightmapPolicy: "scenery data/Lightmapping policy",
+    ValidGames: "scenery data/valid multiplayer games",
+    Multiplayer: "multiplayer data",
+    Symmetry: "multiplayer data/game engine symmetric placement",
+    Engines: "multiplayer data/game engine flags",
+    SpawnFlags: "multiplayer data/spawn flags",
+    MegaloLabel1: "multiplayer data/megalo label",
+    MegaloLabel2: "multiplayer data/megalo label 2",
+    MegaloLabel3: "multiplayer data/megalo label 3",
+    MegaloLabel4: "multiplayer data/megalo label 4",
+    LightType: "light data/type",
+    LightFlags: "light data/flags",
+    LightmapType: "light data/lightmap type",
+    LightTarget: "light data/target point",
+    LightWidth: "light data/width",
+    LightHeightScale: "light data/height scale",
+    LightFieldOfView: "light data/field of view",
+    LightFalloff: "light data/falloff distance",
+    LightCutoff: "light data/cutoff distance",
+}
+
+/// One element through its block's plan: no name is looked up per row.
+#[derive(Clone, Copy)]
+struct Row<'a, 'p> {
+    element: TagStruct<'a>,
+    plan: &'p ReadPlan,
+}
+
+impl<'a> Row<'a, '_> {
+    fn field(&self, place: Place) -> Option<TagField<'a>> {
+        self.element.planned(self.plan, place as usize)
+    }
+
+    /// The first of the fields that the element has.
+    fn first(&self, places: &[Place]) -> Option<TagField<'a>> {
+        places.iter().find_map(|place| self.field(*place))
+    }
+
+    /// An integer, a block index or the bits of a block flags field.
+    fn number(&self, place: Place) -> Option<i128> {
+        self.field(place)?.value()?.int_any()
+    }
+
+    /// A block index of the element's own tag; NONE is `None`.
+    fn index(&self, place: Place) -> Option<u32> {
+        u32::try_from(self.number(place)?).ok()
+    }
+
+    fn real(&self, place: Place) -> Option<f32> {
+        match self.field(place)?.value()? {
+            TagFieldData::Real(value) | TagFieldData::Angle(value) | TagFieldData::RealFraction(value) | TagFieldData::RealSlider(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// `None` for an empty one.
+    fn text(&self, place: Place) -> Option<String> {
+        match self.field(place)?.value()? {
+            TagFieldData::String(text) | TagFieldData::LongString(text) => Some(text),
+            TagFieldData::StringId(text) | TagFieldData::OldStringId(text) => Some(text.string),
+            _ => None,
+        }
+        .filter(|text| !text.is_empty())
+    }
+
+    fn point(&self, places: &[Place]) -> RealPoint3d {
+        match self.first(places).and_then(|field| field.value()) {
+            Some(TagFieldData::RealPoint3d(point)) => point,
+            _ => RealPoint3d::default(),
+        }
+    }
+
+    fn angles(&self, places: &[Place]) -> RealEulerAngles3d {
+        match self.first(places).and_then(|field| field.value()) {
+            Some(TagFieldData::RealEulerAngles3d(angles)) => angles,
+            _ => RealEulerAngles3d::default(),
+        }
+    }
+
+    fn color(&self, place: Place) -> RealRgbColor {
+        match self.field(place).and_then(|field| field.value()) {
+            Some(TagFieldData::RgbColor(color)) => rgb(color),
+            _ => RealRgbColor::default(),
+        }
+    }
+}
+
+/// Options of a flags field by name. Their bits are looked up once for a
+/// block, and again only where a row stores another version of the field.
+struct Bits<const N: usize> {
+    names: [&'static str; N],
+    field: Option<(usize, usize)>,
+    bits: [Option<u32>; N],
+}
+
+impl<const N: usize> Bits<N> {
+    const fn new(names: [&'static str; N]) -> Self {
+        Self { names, field: None, bits: [None; N] }
+    }
+
+    fn look_up(&mut self, field: TagField<'_>) {
+        if self.field != Some(field.layout_key()) {
+            self.field = Some(field.layout_key());
+            self.bits = self.names.map(|name| field.option_index(name));
+        }
+    }
+
+    /// Which are set. An option the field has not is not.
+    fn read(&mut self, field: Option<TagField<'_>>) -> [bool; N] {
+        self.read_known(field).map(|set| set == Some(true))
+    }
+
+    /// The same; `None` for an option the field has not.
+    fn read_known(&mut self, field: Option<TagField<'_>>) -> [Option<bool>; N] {
+        let Some(field) = field else { return [None; N] };
+        self.look_up(field);
+        let stored = field.flag_bits().unwrap_or(0);
+        self.bits.map(|bit| bit.map(|bit| stored.checked_shr(bit).is_some_and(|bits| bits & 1 != 0)))
+    }
+}
+
+/// The options of an enum field by name, looked up as [`Bits`] are.
+struct Choice<T: 'static> {
+    options: &'static [(&'static str, T)],
+    field: Option<(usize, usize)>,
+    numbers: Vec<(i64, T)>,
+}
+
+impl<T: Copy> Choice<T> {
+    const fn new(options: &'static [(&'static str, T)]) -> Self {
+        Self { options, field: None, numbers: Vec::new() }
+    }
+
+    /// `None` without the field, and for a number that none of the options
+    /// has.
+    fn read(&mut self, field: Option<TagField<'_>>) -> Option<T> {
+        let field = field?;
+        if self.field != Some(field.layout_key()) {
+            self.field = Some(field.layout_key());
+            self.numbers = self.options.iter().filter_map(|(name, value)| Some((i64::from(field.option_index(name)?), *value))).collect();
+        }
+        let stored = field.enum_index()?;
+        self.numbers.iter().find(|(number, _)| *number == stored).map(|(_, value)| *value)
+    }
+}
+
+const ID_SOURCES: &[(&str, ObjectIdSource)] = &[
+    ("structure", ObjectIdSource::Structure),
+    ("editor", ObjectIdSource::Editor),
+    ("dynamic", ObjectIdSource::Dynamic),
+    ("legacy", ObjectIdSource::Legacy),
+    ("sky", ObjectIdSource::Sky),
+    ("parent", ObjectIdSource::Parent),
+];
+
+const BSP_POLICIES: &[(&str, BspPolicy)] =
+    &[("default", BspPolicy::Default), ("always placed", BspPolicy::AlwaysPlaced), ("manual bsp placement", BspPolicy::ManualBspPlacement)];
+
+/// The lower-case ones are of Halo 2's older versions of the struct.
+const LIGHTMAP_POLICIES: &[(&str, ScenarioLightmapPolicy)] = &[
+    ("Tag Default", ScenarioLightmapPolicy::TagDefault),
+    ("Dynamic", ScenarioLightmapPolicy::Dynamic),
+    ("dynamic", ScenarioLightmapPolicy::Dynamic),
+    ("Per-Vertex", ScenarioLightmapPolicy::PerVertex),
+    ("per-vertex", ScenarioLightmapPolicy::PerVertex),
+    ("per-pixel", ScenarioLightmapPolicy::PerPixel),
+];
+
+const SYMMETRIES: &[(&str, Symmetry)] = &[("ignore", Symmetry::Ignore), ("symmetric", Symmetry::Symmetric), ("asymmetric", Symmetry::Asymmetric)];
+
+/// `game engine flags`: Halo 3's and ODST's, then those of Reach on. ODST's
+/// and Halo 3's `target training` is no engine of a level.
+const ENGINES: [(&str, GameEngine); 14] = [
+    ("ctf", GameEngine::Ctf),
+    ("slayer", GameEngine::Slayer),
+    ("oddball", GameEngine::Oddball),
+    ("king", GameEngine::King),
+    ("juggernaut", GameEngine::Juggernaut),
+    ("territories", GameEngine::Territories),
+    ("assault", GameEngine::Assault),
+    ("vip", GameEngine::Vip),
+    ("infection", GameEngine::Infection),
+    ("sandbox", GameEngine::Forge),
+    ("megalogamengine", GameEngine::Megalo),
+    ("campaign", GameEngine::Campaign),
+    ("survival", GameEngine::Firefight),
+    ("firefight", GameEngine::Firefight),
+];
+
+/// Halo 2 scenery's `valid multiplayer games`.
+const VALID_GAMES: [(&str, GameEngine); 11] = [
+    ("ctf", GameEngine::Ctf),
+    ("slayer", GameEngine::Slayer),
+    ("oddball", GameEngine::Oddball),
+    ("king", GameEngine::King),
+    ("juggernaut", GameEngine::Juggernaut),
+    ("territories", GameEngine::Territories),
+    ("assault", GameEngine::Assault),
+    ("medic", GameEngine::Medic),
+    ("vip", GameEngine::Vip),
+    ("infection", GameEngine::Infection),
+    ("headhunter", GameEngine::Headhunter),
+];
+
+/// Halo CE's `multiplayer spawn flags` of a vehicle (CE MCC `0x7FF070`,
+/// `0x7FF250`).
+const VEHICLE_ALLOWED: [(&str, GameEngine); 4] =
+    [("slayer allowed", GameEngine::Slayer), ("ctf allowed", GameEngine::Ctf), ("king allowed", GameEngine::King), ("oddball allowed", GameEngine::Oddball)];
+const VEHICLE_DEFAULT: [(&str, GameEngine); 4] =
+    [("slayer default", GameEngine::Slayer), ("ctf default", GameEngine::Ctf), ("king default", GameEngine::King), ("oddball default", GameEngine::Oddball)];
+
+/// The names of a table of engines.
+const fn engine_names<const N: usize>(engines: &[(&'static str, GameEngine); N]) -> [&'static str; N] {
+    let mut names = [""; N];
+    let mut at = 0;
+    while at < N {
+        names[at] = engines[at].0;
+        at += 1;
+    }
+    names
+}
+
+fn engines_set<const N: usize>(engines: &[(&'static str, GameEngine); N], set: [bool; N]) -> Vec<GameEngine> {
+    engines.iter().zip(set).filter(|(_, set)| *set).map(|((_, engine), _)| *engine).collect()
+}
+
+/// Reads the rows of one block of one layer into the merged scenario's
+/// numbers.
+struct RowReader<'a> {
+    source: PlacementSource,
+    maps: &'a LayerMaps,
+    bsps: &'a [ScenarioBsp],
+    plan: Arc<ReadPlan>,
+    placement_flags: Bits<11>,
+    not_placed: Bits<1>,
+    dead: Bits<1>,
+    unit_flags: Bits<3>,
+    device_flags: Bits<6>,
+    active_colors: Bits<4>,
+    engines: Bits<14>,
+    valid_games: Bits<11>,
+    vehicle_allowed: Bits<4>,
+    vehicle_default: Bits<4>,
+    spawn_flags: Bits<3>,
+    id_sources: Choice<ObjectIdSource>,
+    bsp_policies: Choice<BspPolicy>,
+    lightmap_policies: Choice<ScenarioLightmapPolicy>,
+    symmetries: Choice<Symmetry>,
+    /// Halo 2: the field without a name that holds the editor folder, by
+    /// struct of the layout.
+    folder: Option<((usize, u32), Option<usize>)>,
+    /// Origin BSPs that the layer's `structure references` do not lead to.
+    lost_bsps: usize,
+}
+
+impl<'a> RowReader<'a> {
+    fn new(source: PlacementSource, maps: &'a LayerMaps, bsps: &'a [ScenarioBsp], block: TagBlock<'_>) -> Self {
+        Self {
+            source,
+            maps,
+            bsps,
+            plan: block.plan::<PlacementFields>(),
+            placement_flags: Bits::new([
+                "not automatically",
+                "startup",
+                "never placed",
+                "pvs bound",
+                "create at rest",
+                "lock type to env. object",
+                "lock transform to env. object",
+                "lock name to env. object",
+                "store orientations",
+                "attach physically",
+                "render as default in vision mode",
+            ]),
+            not_placed: Bits::new(["automatically"]),
+            dead: Bits::new(["dead"]),
+            unit_flags: Bits::new(["dead", "closed", "opened"]),
+            device_flags: Bits::new([
+                "initially open (1.0)",
+                "initially off (0.0)",
+                "can change only once",
+                "position reversed",
+                "not usable from any side",
+                "closes without power",
+            ]),
+            active_colors: Bits::new(["primary", "secondary", "tertiary", "quaternary"]),
+            engines: Bits::new(engine_names(&ENGINES)),
+            valid_games: Bits::new(engine_names(&VALID_GAMES)),
+            vehicle_allowed: Bits::new(engine_names(&VEHICLE_ALLOWED)),
+            vehicle_default: Bits::new(engine_names(&VEHICLE_DEFAULT)),
+            spawn_flags: Bits::new(["not initially placed", "hide unless megalo required", "is shortcut object"]),
+            id_sources: Choice::new(ID_SOURCES),
+            bsp_policies: Choice::new(BSP_POLICIES),
+            lightmap_policies: Choice::new(LIGHTMAP_POLICIES),
+            symmetries: Choice::new(SYMMETRIES),
+            folder: None,
+            lost_bsps: 0,
+        }
+    }
+
+    fn placement(&mut self, kind: ObjectType, palette: &[Option<TagReference>], element: TagStruct<'_>, block_index: u32) -> Placement {
+        let plan = Arc::clone(&self.plan);
+        let row = Row { element, plan: &plan };
+        let entry = row.index(Place::Type);
+        let origin = row.index(Place::OriginBsp);
+        let origin_bsp = self.maps.bsp(origin);
+        if origin.is_some() && origin_bsp.is_none() {
+            self.lost_bsps += 1;
+        }
+        let flags = self.flags(row);
+        // Scenario object-data postprocess discards this block unless the
+        // placement opts in. Match the option name across flag layouts.
+        let stored_pose = if flags.store_orientations {
+            row.field(Place::Pose).and_then(StoredPose::read).map(Arc::new)
         } else {
-            (d.power_group_index.and_then(|g| g.index), d.position_group_index.and_then(|g| g.index))
+            None
         };
-        r.device = Some(RawDevice {
-            power_group: power,
-            position_group: position,
-            flags: DeviceData {
-                initially_open: d.flags.contains(ScenarioDeviceDatumFlags::InitiallyOpen10),
-                initially_off: d.flags.contains(ScenarioDeviceDatumFlags::InitiallyOff00),
-                can_change_only_once: d.flags.contains(ScenarioDeviceDatumFlags::CanChangeOnlyOnce),
-                position_reversed: d.flags.contains(ScenarioDeviceDatumFlags::PositionReversed),
-                not_usable_from_any_side: d.flags.contains(ScenarioDeviceDatumFlags::NotUsableFromAnySide),
-                closes_without_power: d.flags.contains(ScenarioDeviceDatumFlags::ClosesWithoutPower),
-                ..DeviceData::default()
+        Placement {
+            kind,
+            definition: palette_entry(palette, entry),
+            palette: short(entry),
+            name: self.maps.name(row.index(Place::Name)),
+            position: row.point(&[Place::Position, Place::OwnPosition]),
+            rotation: row.angles(&[Place::Rotation, Place::OwnRotation]),
+            scale: row.real(Place::Scale).unwrap_or(0.0),
+            flags,
+            stored_can_attach: self.maps.mask(row.number(Place::CanAttach)),
+            manual_bsps: self.manual_bsps(row),
+            origin_bsp,
+            editing_bsp: self.maps.bsp(row.index(Place::EditingBsp)),
+            unique_id: row.number(Place::UniqueId).unwrap_or(0) as u32,
+            source: self.source,
+            editor_folder: self.folder(row),
+            parent: self.maps.name(row.index(Place::Parent)).map(|name| ParentRef {
+                name,
+                parent_marker: row.text(Place::ParentMarker).unwrap_or_default(),
+                connection_marker: row.text(Place::ConnectionMarker).unwrap_or_default(),
+            }),
+            variant: row.text(Place::Variant).or_else(|| row.number(Place::OwnPermutation).filter(|number| *number != 0).map(|number| number.to_string())),
+            change_colors: self.change_colors(row),
+            device: self.device(row),
+            multiplayer: self.multiplayer(row),
+            id_source: self.id_sources.read(row.field(Place::IdSource)),
+            bsp_policy: self.bsp_policies.read(row.field(Place::BspPolicy)).unwrap_or_default(),
+            stored_pose,
+            light_airprobe: row.text(Place::Airprobe),
+            lightmap_policy: row.field(Place::LightmapPolicy).map(|field| self.lightmap_policies.read(Some(field)).unwrap_or(ScenarioLightmapPolicy::Other)),
+            light_channels: row.field(Place::LightChannels).and_then(|field| field.flag_bits()).map_or(u32::MAX, |bits| bits as u32),
+            sound: if kind == ObjectType::SoundScenery { SoundPlacement::read(&element) } else { None },
+            block_index,
+            bounds: None,
+            gone: false,
+        }
+    }
+
+    fn light(&mut self, palette: &[Option<TagReference>], element: TagStruct<'_>) -> LightPlacement {
+        let plan = Arc::clone(&self.plan);
+        let row = Row { element, plan: &plan };
+        let real = |place: Place| row.real(place).unwrap_or(0.0);
+        let shape = row.field(Place::LightType);
+        let is_shape = |option: &str| shape.is_some_and(|field| field.enum_is(option));
+        let has = |option: &str| row.field(Place::LightFlags).and_then(|field| field.flag(option)).is_some_and(|flag| flag.is_set());
+        LightPlacement {
+            definition: palette_entry(palette, row.index(Place::Type)),
+            name: self.maps.name(row.index(Place::Name)),
+            position: row.point(&[Place::Position]),
+            rotation: row.angles(&[Place::Rotation]),
+            flags: self.flags(row),
+            data: LightData {
+                custom_geometry: has("custom geometry"),
+                cinematic_only: has("cinematic_only"),
+                lightmap_only: row.field(Place::LightmapType).is_some_and(|field| field.enum_is("lightmaps only")),
+                frustum: shape.is_some() && !is_shape("sphere"),
+                target: row.point(&[Place::LightTarget]).to_array(),
+                width: real(Place::LightWidth),
+                height_scale: row.real(Place::LightHeightScale).unwrap_or(1.0),
+                field_of_view: if is_shape("orthogonal") { 0.0 } else { real(Place::LightFieldOfView) },
+                falloff_distance: real(Place::LightFalloff),
+                cutoff_distance: real(Place::LightCutoff),
             },
-        });
+            device: self.device(row),
+        }
     }
-    if let Some(m) = parts.multiplayer {
-        r.multiplayer = Some(multiplayer(m));
-    }
-    r
-}
 
-fn apply_object_datum(o: &ScenarioObjectDatumStruct, r: &mut RawPlacement) {
-    let f = &o.placement_flags;
-    r.flags.not_automatically = f.contains(GenPlacementFlags::NotAutomatically);
-    r.flags.startup = f.contains(GenPlacementFlags::Startup);
-    r.flags.never_placed = f.contains(GenPlacementFlags::NeverPlaced);
-    r.flags.pvs_bound = f.contains(GenPlacementFlags::PvsBound);
-    r.flags.create_at_rest = f.contains(GenPlacementFlags::CreateAtRest);
-    r.flags.lock_type_to_env_object = f.contains(GenPlacementFlags::LockTypeToEnvObject);
-    r.flags.lock_transform_to_env_object = f.contains(GenPlacementFlags::LockTransformToEnvObject);
-    r.flags.lock_name_to_env_object = f.contains(GenPlacementFlags::LockNameToEnvObject);
-    r.flags.store_orientations = f.contains(GenPlacementFlags::StoreOrientations);
-    r.flags.attach_physically = f.contains(GenPlacementFlags::AttachPhysically);
-    r.flags.render_as_default_in_vision_mode = f.contains(GenPlacementFlags::RenderAsDefaultInVisionMode);
-    r.position = o.position;
-    r.rotation = o.rotation;
-    r.scale = o.scale;
-    r.manual_bsps = o.manual_bsp_flags.unwrap_or(0);
-    if let Some(m) = &o.manual_bsp_flags_halo4_halo2amp {
-        r.manual_bsp_refs = Some(m.references_block.iter().filter_map(|x| tag_ref(&x.structure_design)).map(|x| x.path).collect());
+    fn flags(&mut self, row: Row<'_, '_>) -> PlacementFlags {
+        let [
+            not_automatically,
+            startup,
+            never_placed,
+            pvs_bound,
+            create_at_rest,
+            lock_type_to_env_object,
+            lock_transform_to_env_object,
+            lock_name_to_env_object,
+            store_orientations,
+            attach_physically,
+            render_as_default_in_vision_mode,
+        ] = self.placement_flags.read(row.field(Place::Flags));
+        let [not_placed] = self.not_placed.read(row.field(Place::OwnNotPlaced));
+        let [own_dead] = self.dead.read(row.field(Place::OwnFlags));
+        let [dead, closed, opened] = self.unit_flags.read_known(row.field(Place::UnitFlags));
+        PlacementFlags {
+            not_automatically: not_automatically || not_placed,
+            startup,
+            never_placed,
+            pvs_bound,
+            dead: own_dead || dead == Some(true),
+            stands_open: closed.map(|closed| !closed).or(opened),
+            create_at_rest,
+            lock_type_to_env_object,
+            lock_transform_to_env_object,
+            lock_name_to_env_object,
+            store_orientations,
+            attach_physically,
+            render_as_default_in_vision_mode,
+        }
     }
-    r.unique_id = o.object_id.unique_id as u32;
-    r.origin_bsp = o.object_id.origin_bsp_index.index;
-    r.id_source = o.object_id.source.get().map(id_source);
-    r.bsp_policy = bsp_policy(o.bsp_policy.get());
-    r.editor_folder = o.editor_folder.and_then(|f| f.index).or(o.unnamed_2.and_then(|f| f.index));
-    r.parent = o
-        .parent_id
-        .as_ref()
-        .and_then(|p| Some((p.parent_object_name_index.index?, p.parent_marker_name.0.clone(), p.child_marker_name.0.clone())));
-    r.can_attach = o.can_attach_to_bsp_flags.unwrap_or(0);
-}
 
-fn id_source(s: ScenarioObjectIdStructSource) -> ObjectIdSource {
-    match s {
-        ScenarioObjectIdStructSource::Structure => ObjectIdSource::Structure,
-        ScenarioObjectIdStructSource::Editor => ObjectIdSource::Editor,
-        ScenarioObjectIdStructSource::Dynamic => ObjectIdSource::Dynamic,
-        ScenarioObjectIdStructSource::Legacy => ObjectIdSource::Legacy,
-        ScenarioObjectIdStructSource::Sky => ObjectIdSource::Sky,
-        ScenarioObjectIdStructSource::Parent => ObjectIdSource::Parent,
+    /// Halo 4 and Halo 2 Anniversary name the BSPs: a bit per BSP that a
+    /// reference leads to (`ManualBspReferenceFlags::BuildFlagsFromReferences`,
+    /// H4 X `0x833B4F70`).
+    fn manual_bsps(&self, row: Row<'_, '_>) -> BspMask {
+        match row.field(Place::ManualReferences).and_then(|field| field.as_block()) {
+            Some(references) => named_bsps(references, self.bsps),
+            None => self.maps.mask(row.number(Place::ManualBsps)),
+        }
     }
-}
 
-fn bsp_policy(p: Option<ScenarioObjectDatumStructBspPolicy>) -> BspPolicy {
-    match p {
-        Some(ScenarioObjectDatumStructBspPolicy::AlwaysPlaced) => BspPolicy::AlwaysPlaced,
-        Some(ScenarioObjectDatumStructBspPolicy::ManualBspPlacement) => BspPolicy::ManualBspPlacement,
-        _ => BspPolicy::Default,
+    fn folder(&mut self, row: Row<'_, '_>) -> Option<u16> {
+        if let Some(own) = row.index(Place::Folder) {
+            return self.maps.folder(Some(own));
+        }
+        if row.field(Place::Folder).is_some() {
+            return None;
+        }
+        // Halo 2: the last block index of the struct, which has no name.
+        let object = row.field(Place::Object)?.as_struct()?;
+        let field = match self.folder {
+            Some((layout, field)) if layout == object.layout_key() => field,
+            _ => {
+                let nameless = |field: &TagField<'_>| field.field_type() == TagFieldType::ShortBlockIndex && field.clean_name().is_empty();
+                let field = object.fields().filter(nameless).last().map(|field| field.field_index());
+                self.folder = Some((object.layout_key(), field));
+                field
+            }
+        }?;
+        let own = object.field_by_index(field)?.value()?.block_index()?;
+        self.maps.folder(u32::try_from(own).ok())
+    }
+
+    /// White where the color's bit is clear.
+    fn change_colors(&mut self, row: Row<'_, '_>) -> Option<[RealRgbColor; 4]> {
+        let active = self.active_colors.read(row.field(Place::ActiveColors));
+        if !active.contains(&true) {
+            return None;
+        }
+        let places = [Place::PrimaryColor, Place::SecondaryColor, Place::TertiaryColor, Place::QuaternaryColor];
+        let white = RealRgbColor { red: 1.0, green: 1.0, blue: 1.0 };
+        Some(std::array::from_fn(|at| if active[at] { row.color(places[at]) } else { white }))
+    }
+
+    /// Halo 2 Anniversary keeps the campaign groups in its `single player`
+    /// fields.
+    fn device(&mut self, row: Row<'_, '_>) -> Option<DeviceData> {
+        let power = row.first(&[Place::PowerGroup, Place::PowerGroupSinglePlayer, Place::OwnPowerGroup]);
+        let position = row.first(&[Place::PositionGroup, Place::PositionGroupSinglePlayer, Place::OwnPositionGroup]);
+        let is_device = power.is_some() || position.is_some() || row.field(Place::DeviceFlags).is_some();
+        if !is_device {
+            return None;
+        }
+        let merged = |field: Option<TagField<'_>>| self.maps.device_group(field?.value()?.block_index()?);
+        let (power_group, position_group) = (merged(power), merged(position));
+        let [initially_open, initially_off, can_change_only_once, position_reversed, not_usable_from_any_side, closes_without_power] =
+            self.device_flags.read(row.first(&[Place::DeviceFlags, Place::OwnFlags]));
+        Some(DeviceData { power_group, position_group, initially_open, initially_off, can_change_only_once, position_reversed, not_usable_from_any_side, closes_without_power })
+    }
+
+    fn multiplayer(&mut self, row: Row<'_, '_>) -> Option<MultiplayerData> {
+        if let Some(spawn) = row.field(Place::OwnSpawnFlags) {
+            return Some(MultiplayerData {
+                engines: engines_set(&VEHICLE_ALLOWED, self.vehicle_allowed.read(Some(spawn))),
+                default_engines: engines_set(&VEHICLE_DEFAULT, self.vehicle_default.read(Some(spawn))),
+                ..MultiplayerData::default()
+            });
+        }
+        // Halo 2 scenery: none or all = every game (H2 M `0x8E5620`).
+        let valid = engines_set(&VALID_GAMES, self.valid_games.read(row.field(Place::ValidGames)));
+        if !valid.is_empty() && valid.len() < VALID_GAMES.len() {
+            return Some(MultiplayerData { engines: valid, ..MultiplayerData::default() });
+        }
+        row.field(Place::Multiplayer)?;
+        let [not_initially_placed, hide_unless_megalo_required, is_shortcut_object] = self.spawn_flags.read(row.field(Place::SpawnFlags));
+        Some(MultiplayerData {
+            symmetry: self.symmetries.read(row.field(Place::Symmetry)).unwrap_or_default(),
+            engines: engines_set(&ENGINES, self.engines.read(row.field(Place::Engines))),
+            default_engines: Vec::new(),
+            not_initially_placed,
+            hide_unless_megalo_required,
+            is_shortcut_object,
+            megalo_labels: [Place::MegaloLabel1, Place::MegaloLabel2, Place::MegaloLabel3, Place::MegaloLabel4].into_iter().filter_map(|place| row.text(place)).collect(),
+        })
     }
 }
 
@@ -1704,428 +1833,1393 @@ fn rgb(c: RgbColor) -> RealRgbColor {
     RealRgbColor { red: ch(16), green: ch(8), blue: ch(0) }
 }
 
-fn multiplayer(m: &ScenarioMultiplayerObjectProperties) -> MultiplayerData {
-    MultiplayerData {
-        symmetry: match m.game_engine_symmetric_placement.get() {
-            Some(GenSymmetry::Symmetric) => Symmetry::Symmetric,
-            Some(GenSymmetry::Asymmetric) => Symmetry::Asymmetric,
-            _ => Symmetry::Ignore,
-        },
-        engines: m.game_engine_placement_flags.iter().filter_map(engine_of).collect(),
-        default_engines: Vec::new(),
-        not_initially_placed: m.spawn_flags.contains(GenSpawnFlags::NotInitiallyPlaced),
-        hide_unless_megalo_required: m.spawn_flags.contains(GenSpawnFlags::HideUnlessMegaloRequired),
-        is_shortcut_object: m.spawn_flags.contains(GenSpawnFlags::IsShortcutObject),
-        megalo_labels: [&m.megalo_label, &m.megalo_label_2, &m.megalo_label_3, &m.megalo_label_4]
-            .into_iter()
-            .flatten()
-            .filter(|l| !l.is_empty())
-            .cloned()
-            .collect(),
+fn short(index: Option<u32>) -> Option<u16> {
+    index.and_then(|index| u16::try_from(index).ok())
+}
+
+fn palette_entry(palette: &[Option<TagReference>], index: Option<u32>) -> Option<TagReference> {
+    palette.get(index? as usize).cloned().flatten()
+}
+
+/// The unique id of every element of a placement block; 0 where it has none.
+fn unique_ids(block: TagBlock<'_>) -> Vec<u32> {
+    let plan = block.plan::<PlacementFields>();
+    block.iter().map(|element| Row { element, plan: &plan }.number(Place::UniqueId).unwrap_or(0) as u32).collect()
+}
+
+/// A bit per BSP that a `references block` names in its `structure design`
+/// field (Halo 4, Halo 2 Anniversary).
+fn named_bsps(references: TagBlock<'_>, bsps: &[ScenarioBsp]) -> BspMask {
+    let named = references.iter().filter_map(|row| reference(row, "structure design"));
+    named.filter_map(|named| bsp_named(bsps, &named)).fold(BspMask::EMPTY, BspMask::with)
+}
+
+fn bsp_named(bsps: &[ScenarioBsp], structure: &TagReference) -> Option<BspIndex> {
+    let at = bsps.iter().position(|bsp| same_reference(bsp.structure.as_ref(), Some(structure)))?;
+    BspIndex::try_from(at).ok()
+}
+
+// ---------------------------------------------------------------------------
+// The lists the layers share
+
+/// One layer's own numbers as merged ones.
+#[derive(Debug, Clone, PartialEq)]
+struct LayerMaps {
+    names: Arc<[Option<u16>]>,
+    folders: Arc<[Option<u16>]>,
+    /// `None`: the scenario's own numbers.
+    bsps: Option<Arc<[Option<BspIndex>]>>,
+    /// The device groups of the layers before it.
+    device_groups: u16,
+}
+
+impl LayerMaps {
+    fn name(&self, own: Option<u32>) -> Option<u16> {
+        self.names.get(own? as usize).copied().flatten()
     }
-}
 
-fn engine_of(e: GenEngine) -> Option<GameEngine> {
-    Some(match e {
-        GenEngine::Ctf => GameEngine::Ctf,
-        GenEngine::Slayer => GameEngine::Slayer,
-        GenEngine::Oddball => GameEngine::Oddball,
-        GenEngine::King => GameEngine::King,
-        GenEngine::Juggernaut => GameEngine::Juggernaut,
-        GenEngine::Territories => GameEngine::Territories,
-        GenEngine::Assault => GameEngine::Assault,
-        GenEngine::Vip => GameEngine::Vip,
-        GenEngine::Infection => GameEngine::Infection,
-        GenEngine::Sandbox => GameEngine::Forge,
-        GenEngine::Megalogamengine => GameEngine::Megalo,
-        GenEngine::Campaign => GameEngine::Campaign,
-        GenEngine::Survival | GenEngine::Firefight => GameEngine::Firefight,
-        _ => return None,
-    })
-}
-
-/// Halo CE's flat head: `type`, `name`, `not placed`, `desired permutation`,
-/// `position`, `rotation`.
-fn raw_ce<A, B, S: FlagStorage>(
-    palette: TagBlockIndex<A>,
-    name: TagBlockIndex<B>,
-    not_placed: Option<&TagFlags<ScenarioCreatureNotPlaced, S>>,
-    permutation: Option<i16>,
-    position: Option<RealPoint3d>,
-    rotation: Option<RealEulerAngles3d>,
-) -> RawPlacement {
-    RawPlacement {
-        palette: palette.index,
-        name: name.index,
-        flags: PlacementFlags {
-            not_automatically: not_placed.is_some_and(|f| f.contains(ScenarioCreatureNotPlaced::Automatically)),
-            ..PlacementFlags::default()
-        },
-        position: position.unwrap_or_default(),
-        rotation: rotation.unwrap_or_default(),
-        variant: permutation.filter(|p| *p != 0).map(|p| p.to_string()),
-        ..RawPlacement::default()
+    fn folder(&self, own: Option<u32>) -> Option<u16> {
+        self.folders.get(own? as usize).copied().flatten()
     }
-}
 
-fn ce_device<A, B, S: FlagStorage>(
-    power: Option<TagBlockIndex<A>>,
-    position: Option<TagBlockIndex<B>>,
-    flags: Option<&TagFlags<ScenarioMachineBlockFlags, S>>,
-) -> RawDevice {
-    let has = |f: ScenarioMachineBlockFlags| flags.is_some_and(|x| x.contains(f));
-    RawDevice {
-        power_group: power.and_then(|g| g.index),
-        position_group: position.and_then(|g| g.index),
-        flags: DeviceData {
-            initially_open: has(ScenarioMachineBlockFlags::InitiallyOpen10),
-            initially_off: has(ScenarioMachineBlockFlags::InitiallyOff00),
-            can_change_only_once: has(ScenarioMachineBlockFlags::CanChangeOnlyOnce),
-            position_reversed: has(ScenarioMachineBlockFlags::PositionReversed),
-            not_usable_from_any_side: has(ScenarioMachineBlockFlags::NotUsableFromAnySide),
-            ..DeviceData::default()
-        },
-    }
-}
-
-impl PlacementElement for ScenarioCreature {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        if game == GameId::HaloCe {
-            return raw_ce(self.r#type, self.name, self.not_placed.as_ref(), self.desired_permutation, self.position, self.rotation);
+    fn bsp(&self, own: Option<u32>) -> Option<BspIndex> {
+        match &self.bsps {
+            None => BspIndex::try_from(own?).ok(),
+            Some(map) => map.get(own? as usize).copied().flatten(),
         }
-        let mut r = raw_from_parts(
-            self.r#type,
-            self.name,
-            Parts { object: self.object_data.as_ref(), permutation: self.permutation_data.as_ref(), multiplayer: self.multiplayer_data.as_ref(), ..Parts::default() },
-            game,
-        );
-        // Halo 2 scenery: `valid multiplayer games`; none or all = every game
-        // (H2 M `0x8E5620`).
-        if let Some(games) = self.scenery_data.as_ref().and_then(|s| s.valid_multiplayer_games) {
-            use ScenarioSceneryDatumValidMultiplayerGames as V;
-            let map = [
-                (V::Ctf, GameEngine::Ctf),
-                (V::Slayer, GameEngine::Slayer),
-                (V::Oddball, GameEngine::Oddball),
-                (V::King, GameEngine::King),
-                (V::Juggernaut, GameEngine::Juggernaut),
-                (V::Territories, GameEngine::Territories),
-                (V::Assault, GameEngine::Assault),
-                (V::Medic, GameEngine::Medic),
-                (V::Vip, GameEngine::Vip),
-                (V::Infection, GameEngine::Infection),
-                (V::Headhunter, GameEngine::Headhunter),
-            ];
-            let engines: Vec<GameEngine> = map.iter().filter(|(v, _)| games.contains(*v)).map(|(_, e)| *e).collect();
-            if !engines.is_empty() && engines.len() < map.len() {
-                r.multiplayer.get_or_insert_with(MultiplayerData::default).engines = engines;
+    }
+
+    /// Block flags over the structure BSPs, bit by bit through the same map.
+    fn mask(&self, own: Option<i128>) -> BspMask {
+        let own = BspMask(own.unwrap_or(0) as u32);
+        match &self.bsps {
+            None => own,
+            Some(_) => own.iter().filter_map(|bsp| self.bsp(Some(u32::from(bsp)))).fold(BspMask::EMPTY, BspMask::with),
+        }
+    }
+
+    fn device_group(&self, own: i64) -> Option<u16> {
+        u16::try_from(own).ok()?.checked_add(self.device_groups)
+    }
+}
+
+/// Object names, editor folders and device groups of every layer in one list
+/// each, with each layer's way into them.
+struct SharedLists {
+    names: Vec<ObjectName>,
+    folders: Vec<EditorFolder>,
+    device_groups: Vec<DeviceGroup>,
+    /// By [`PlacementSource::layer`].
+    maps: Vec<LayerMaps>,
+}
+
+impl SharedLists {
+    fn read(layers: &ScenarioLayers, bsps: &[ScenarioBsp]) -> Self {
+        let mut out = Self { names: Vec::new(), folders: Vec::new(), device_groups: Vec::new(), maps: Vec::new() };
+        let (mut known_names, mut known_folders) = (HashMap::new(), HashMap::new());
+        for layer in layers.all() {
+            let names = object_names(layer, layers.game());
+            let own_names = join(&mut known_names, layer, names_block(layer), out.names.len(), names.iter().cloned());
+            append(&own_names, &mut out.names, |own| ObjectName { name: names[own].0.clone(), placement: None });
+
+            let folders = layer.tag.root().elements(BlockNames::SCENARIO.folders);
+            let texts = folders.iter().map(|folder| (folder.string_id("name").to_owned(), None));
+            let own_folders = join(&mut known_folders, layer, BlockNames::SCENARIO.folders, out.folders.len(), texts);
+            append(&own_folders, &mut out.folders, |own| EditorFolder {
+                name: folders[own].string_id("name").to_owned(),
+                parent: folders[own].index("parent folder").and_then(|parent| own_folders.get(parent).copied().flatten()),
+            });
+
+            let device_groups = u16::try_from(out.device_groups.len()).unwrap_or(u16::MAX);
+            if layer.categories.contains(&Category::Devices) {
+                let groups = elements(layer, "device groups", out.device_groups.len());
+                out.device_groups.extend(groups.iter().map(|group| DeviceGroup {
+                    name: group.string_id("name").to_owned(),
+                    initial_value: group.real("initial value"),
+                    can_change_only_once: group.has_flag("flags", "can change only once"),
+                }));
+            }
+            out.maps.push(LayerMaps { names: own_names.into(), folders: own_folders.into(), bsps: bsp_map(layer, layers.game(), bsps), device_groups });
+        }
+        out
+    }
+}
+
+/// The first merged number of each text, letter case aside. Asked by key
+/// only.
+type KnownTexts = HashMap<(String, Option<i64>), usize>;
+
+/// One layer's texts as merged numbers, where `taken` are in the list so far.
+/// A resource's text joins the equal one (`scenario_resource_copy_fields`
+/// field type 6: H2 M `0x4BD9C0`, comparators `0x4BC210` for names, Halo 2's
+/// by name and type, and `0x4BC230` for folders; ODST M `0x1404F07A0`); every
+/// other is appended, and every one of the scenario and of a child is.
+fn join(known: &mut KnownTexts, layer: &OpenLayer, block: &str, taken: usize, texts: impl Iterator<Item = (String, Option<i64>)>) -> Vec<Option<u16>> {
+    let joins = spelled(layer.kind, false, true);
+    let room = room(layer, block, taken);
+    let mut appended = 0;
+    let number = |(text, kind): (String, Option<i64>)| {
+        let key = (text.to_ascii_lowercase(), kind);
+        if joins && let Some(&at) = known.get(&key) {
+            return u16::try_from(at).ok();
+        }
+        if appended == room {
+            return None;
+        }
+        let at = taken + appended;
+        appended += 1;
+        known.entry(key).or_insert(at);
+        u16::try_from(at).ok()
+    };
+    texts.map(number).collect()
+}
+
+/// Appends what [`join`] gave a number behind the list.
+fn append<T>(own_numbers: &[Option<u16>], list: &mut Vec<T>, element: impl Fn(usize) -> T) {
+    for (own, at) in own_numbers.iter().enumerate() {
+        if *at == u16::try_from(list.len()).ok() {
+            list.push(element(own));
+        }
+    }
+}
+
+/// The object names of a layer; Halo 2's with their type, a block index
+/// without a name.
+fn object_names(layer: &OpenLayer, game: GameId) -> Vec<(String, Option<i64>)> {
+    let rows = layer.tag.root().elements(names_block(layer));
+    let nameless = |field: &TagField<'_>| field.field_type() == TagFieldType::CustomShortBlockIndex && field.clean_name().is_empty();
+    let kind = if game == GameId::Halo2 { rows.first().and_then(|row| row.fields().find(nameless)).map(|field| field.field_index()) } else { None };
+    rows.iter().map(|row| (row.string_id("name").to_owned(), kind.and_then(|field| row.field_by_index(field)?.value()?.block_index()))).collect()
+}
+
+/// The resources of placed objects call their names `names`, those of
+/// trigger volumes and skies `object names`.
+fn names_block(layer: &OpenLayer) -> &'static str {
+    let [scenario, resource] = [BlockNames::SCENARIO.object_names, BlockNames::RESOURCE.object_names];
+    let own = spelled(layer.kind, scenario, resource);
+    if layer.tag.root().field(own).is_some() { own } else { scenario }
+}
+
+/// A resource counts the BSPs by its `structure references`.
+fn bsp_map(layer: &OpenLayer, game: GameId, bsps: &[ScenarioBsp]) -> Option<Arc<[Option<BspIndex>]>> {
+    if spelled(layer.kind, true, false) {
+        return None;
+    }
+    let references = layer.tag.root().field(BlockNames::RESOURCE.structure_bsps?)?.as_block()?;
+    // Reach MCC 0x14010AE80 (360 0x832E8B78) skips the type-4 fixup only in
+    // this case. An empty map otherwise clears visited indices and flags,
+    // including on H2, H3 and ODST.
+    if game == GameId::HaloReach && !bsps.is_empty() && references.is_empty() {
+        return None;
+    }
+    Some(references.iter().map(|row| bsp_named(bsps, &reference(row, "structure bsp")?)).collect())
+}
+
+/// How many elements a layer may still append to a list of `taken`.
+fn room(layer: &OpenLayer, block: &str, taken: usize) -> usize {
+    layer.tag.root().field(block).and_then(|field| field.as_block()).map_or(usize::MAX, |block| most_of(layer, block).saturating_sub(taken))
+}
+
+/// How long the merged list of `block` may get. The blocks of child scenarios
+/// are appended up to the block's maximum, what is over it is left out (H4 S
+/// `0x1408E2740`). A resource's stand in the place of the scenario's.
+fn most_of(layer: &OpenLayer, block: TagBlock<'_>) -> usize {
+    match (layer.kind, block.definition().max_count()) {
+        (LayerKind::Scenario | LayerKind::Resource | LayerKind::BspLayer(_), _) | (LayerKind::Child, 0) => usize::MAX,
+        (LayerKind::Child, most) => most as usize,
+    }
+}
+
+/// The elements of a layer's block that go behind the `taken` ones before.
+fn elements<'a>(layer: &'a OpenLayer, block: &str, taken: usize) -> Vec<TagStruct<'a>> {
+    let mut rows = layer.tag.root().elements(block);
+    rows.truncate(room(layer, block, taken));
+    rows
+}
+
+/// What [`most_of`] leaves out, a note for each block of each child.
+fn left_out(layers: &ScenarioLayers) -> Vec<String> {
+    let mut notes = Vec::new();
+    let mut lengths: HashMap<String, usize> = HashMap::new();
+    for layer in layers.all() {
+        for block in layer.tag.root().fields().filter(|field| field.field_type() == TagFieldType::Block) {
+            let name = block.clean_name();
+            let Some(block) = block.as_block() else { continue };
+            // A block of one element is merged in place, field by field.
+            if UNREAD_BLOCKS.contains(&&*name) || block.definition().max_count() == 1 {
+                continue;
+            }
+            let taken = lengths.entry(name.to_string()).or_default();
+            let fits = block.len().min(most_of(layer, block).saturating_sub(*taken));
+            *taken += fits;
+            if fits < block.len() {
+                notes.push(format!("{}: {} of its `{name}` are over the block's maximum and left out", layer.tag.key().name.as_str(), block.len() - fits));
             }
         }
-        r
     }
+    notes
 }
 
-impl PlacementElement for ScenarioCreature2 {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        if game == GameId::HaloCe {
-            let mut r = raw_ce(self.r#type, self.name, self.not_placed.as_ref(), self.desired_permutation, self.position, self.rotation);
-            r.flags.dead = self.flags.is_some_and(|f| f.contains(ScenarioCreature2Flags::Dead));
-            return r;
-        }
-        raw_from_parts(
-            self.r#type,
-            self.name,
-            Parts {
-                object: self.object_data.as_ref(),
-                permutation: self.permutation_data.as_ref(),
-                unit: self.unit_data.as_ref(),
-                multiplayer: self.multiplayer_data.as_ref(),
-                ..Parts::default()
+// ---------------------------------------------------------------------------
+// The other lists
+
+fn read_bsps(root: TagStruct<'_>, game: GameId) -> Vec<ScenarioBsp> {
+    let read = |row: TagStruct<'_>| {
+        let own = |name: &str| reference(row, name);
+        let flags = row.field("flags");
+        // Asked with every name the games have for it: one a game does not
+        // have is not set.
+        let has = |names: &[&str]| flags.is_some_and(|flags| names.iter().filter_map(|name| flags.flag(name)).any(|flag| flag.is_set()));
+        let fade = |name: &str| row.field(name).map(|_| row.int(name) as i16);
+        let structure = own("structure bsp");
+        // Reach looks at the first populated BSP reference set, not the
+        // first populated lighting-info reference (0x14042E7E0).
+        let local = (game == GameId::HaloReach && structure.is_none()).then(|| own("local structure bsp")).flatten();
+        let lighting_info = if local.is_some() { own("local structure lighting_info") } else { own("structure lighting_info") };
+        ScenarioBsp {
+            structure: structure.or(local),
+            lightmap: own("structure lightmap"),
+            default_sky: row.index("default sky").and_then(|sky| u16::try_from(sky).ok()),
+            default_sky_enabled: has(&["default sky enabled"]),
+            flags: ScenarioBspFlags {
+                no_ai_attachment: has(&["no AI attachment", "no pathfinding"]),
+                do_not_desaturate_decorators: has(&["do not desaturate decorators"]),
+                make_all_shadows_blob: has(&["make all shadows blob"]),
+                custom_gravity_scale: has(&["custom gravity scale"]),
             },
-            game,
-        )
+            cloned: BspMask(row.int("cloned bsp flags") as u32),
+            gravity_scale: row.real("custom gravity scale"),
+            cubemap_bitmaps: own("cubemap bitmap group reference").or_else(|| own("bsp specific cubemap")),
+            cubemap: own("bsp specific cubemap"),
+            wind: own("wind"),
+            authored_light_probe: own("authored light probe"),
+            vehicle_authored_light_probe: own("vehicle authored light probe"),
+            max_shadow_count_scale: Some(row.real("max shadow count scale")).filter(|scale| *scale != 0.0).unwrap_or(1.0),
+            decorator_sunlight_minimum: row.real("decorator sunlight minimum"),
+            floating_shadows: row.descend("floating shadow settings").map(FloatingShadowSettings::read).unwrap_or_default(),
+            default_instance_fade: fade("default instance fade start pixels").zip(fade("default instance fade end pixels")),
+            lighting_info,
+            structure_metadata: own("structure metadata"),
+        }
+    };
+    root.elements(BSP_BLOCK).into_iter().map(read).collect()
+}
+
+const BSP_BLOCK: &str = "structure bsps";
+
+impl FloatingShadowSettings {
+    fn read(settings: TagStruct<'_>) -> Self {
+        let mut frustums = [FloatingShadowCascade::default(); 4];
+        for (frustum, row) in frustums.iter_mut().zip(settings.elements("frustums")) {
+            *frustum = FloatingShadowCascade {
+                half_width: row.real("cascade half-width"),
+                length: row.real("cascade length"),
+                offset: row.real("cascade offset"),
+                bias: row.real("bias"),
+                filter_width: row.real("filter width"),
+                sun_offset: row.real("sun direction offset"),
+            };
+        }
+        let number = |name: &str| u8::try_from(settings.int(name)).unwrap_or(0);
+        Self { cascades: number("number of cascades"), quality: number("quality"), resolution: number("resolution"), sharpening: settings.real("static shadow sharpening"), frustums }
     }
 }
 
-impl PlacementElement for ScenarioCreature3 {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        if game == GameId::HaloCe {
-            let mut r = raw_ce(self.r#type, self.name, self.not_placed.as_ref(), self.desired_permutation, self.position, self.rotation);
-            r.flags.dead = self.flags.is_some_and(|f| f.contains(ScenarioCreature2Flags::Dead));
-            // Multiplayer vehicles (CE MCC `0x7FF070`, `0x7FF250`).
-            if let Some(s) = &self.multiplayer_spawn_flags {
-                let allowed = [
-                    (CeVehicleSpawn::SlayerAllowed, GameEngine::Slayer),
-                    (CeVehicleSpawn::CtfAllowed, GameEngine::Ctf),
-                    (CeVehicleSpawn::KingAllowed, GameEngine::King),
-                    (CeVehicleSpawn::OddballAllowed, GameEngine::Oddball),
-                ];
-                let default = [
-                    (CeVehicleSpawn::SlayerDefault, GameEngine::Slayer),
-                    (CeVehicleSpawn::CtfDefault, GameEngine::Ctf),
-                    (CeVehicleSpawn::KingDefault, GameEngine::King),
-                    (CeVehicleSpawn::OddballDefault, GameEngine::Oddball),
-                ];
-                r.multiplayer = Some(MultiplayerData {
-                    engines: allowed.iter().filter(|(f, _)| s.contains(*f)).map(|(_, e)| *e).collect(),
-                    default_engines: default.iter().filter(|(f, _)| s.contains(*f)).map(|(_, e)| *e).collect(),
-                    ..MultiplayerData::default()
-                });
+impl ScenarioBsp {
+    /// The tags the row names, and what else the BSP is loaded by.
+    fn references(&self) -> [&Option<TagReference>; 9] {
+        [
+            &self.structure,
+            &self.lightmap,
+            &self.cubemap_bitmaps,
+            &self.cubemap,
+            &self.wind,
+            &self.authored_light_probe,
+            &self.vehicle_authored_light_probe,
+            &self.lighting_info,
+            &self.structure_metadata,
+        ]
+    }
+}
+
+fn read_zone_sets(root: TagStruct<'_>, game: GameId) -> Vec<ZoneSet> {
+    // Only what the game has is asked for.
+    let clears = matches!(game, GameId::Halo4 | GameId::Halo2Amp);
+    let read = |row: TagStruct<'_>| {
+        let mask = |name: &str| row.int(name) as u32;
+        let flag = |name: &str| row.has_flag("flags", name);
+        let index = |name: &str| row.index(name).and_then(|index| u16::try_from(index).ok());
+        let override_sky_clear_color = clears && flag("override sky clear color");
+        let name = row.string_id("name");
+        ZoneSet {
+            name: if name.is_empty() { row.string_id("name string") } else { name }.to_owned(),
+            bsps: BspMask(mask("bsp zone flags")),
+            designs: mask("structure design zone flags"),
+            pvs_index: index("pvs index"),
+            audibility: index("audibility index"),
+            debug_purposes_only: flag("debug purposes only"),
+            // The option's name is spelled so in every game.
+            internal: flag("interal zone set"),
+            begin_loading_next_level: flag("begin loading next level"),
+            disable_sky_clearing: clears && flag("disable sky clearing"),
+            override_sky_clear_color,
+            clear_color: override_sky_clear_color.then(|| row.rgb("sky clear color")),
+            required_designer_zones: mask("required designer zones"),
+            forbidden_designer_zones: mask("forbidden designer zones"),
+            cinematic_zones: mask("cinematic zones"),
+        }
+    };
+    root.elements(ZONE_SET_BLOCK).into_iter().map(read).collect()
+}
+
+const ZONE_SET_BLOCK: &str = "zone sets";
+
+/// A palette's entries: the tags its field `name` names.
+fn read_palette(layer: &OpenLayer, block: &str, name: &str) -> Vec<Option<TagReference>> {
+    layer.tag.root().elements(block).into_iter().map(|row| reference(row, name)).collect()
+}
+
+fn read_sky_list(layers: &ScenarioLayers, maps: &[LayerMaps]) -> Vec<ScenarioSky> {
+    let mut skies = Vec::new();
+    for (layer, maps) in layers.all().iter().zip(maps).filter(|(layer, _)| layer.categories.contains(&Category::Skies)) {
+        read_skies(layer.tag.root(), layers.game(), &mut skies, &|own| maps.name(own));
+    }
+    skies
+}
+
+fn read_light_volumes(layers: &ScenarioLayers, maps: &[LayerMaps], bsps: &[ScenarioBsp]) -> Vec<LightPlacement> {
+    let mut lights = Vec::new();
+    for (layer, maps) in layers.all().iter().zip(maps).filter(|(layer, _)| layer.categories.contains(&Category::LightVolumes)) {
+        let [block, palette] = spelled(layer.kind, LIGHT_VOLUME_BLOCKS[0], LIGHT_VOLUME_BLOCKS[1]);
+        let Some(block) = layer.tag.root().field(block).and_then(|field| field.as_block()) else { continue };
+        let palette = read_palette(layer, palette, "name");
+        let mut reader = RowReader::new(layer.source, maps, bsps, block);
+        lights.extend(block.iter().map(|element| reader.light(&palette, element)));
+    }
+    lights
+}
+
+/// The decals, and the palettes of the layers one after the other.
+fn read_decals(layers: &ScenarioLayers, maps: &[LayerMaps], bsps: &[ScenarioBsp]) -> (Vec<ScenarioDecal>, Vec<Option<TagReference>>) {
+    let (mut decals, mut palettes) = (Vec::new(), Vec::new());
+    for (layer, maps) in layers.all().iter().zip(maps).filter(|(layer, _)| layer.categories.contains(&Category::Decals)) {
+        let [block, palette] = spelled(layer.kind, DECAL_BLOCKS[0], DECAL_BLOCKS[1]);
+        let palette = read_palette(layer, palette, "reference");
+        let read = |row: TagStruct<'_>| {
+            let entry = row.index("decal palette index").or_else(|| row.index("decal type"));
+            let quarter = |name: &str| row.field(name).map(|_| row.int(name) as i8);
+            let scale = |name: &str| row.field(name).map(|_| row.real(name));
+            let scale_x = scale("scale x").or_else(|| scale("scale"));
+            ScenarioDecal {
+                definition: entry.and_then(|entry| palette.get(entry).cloned().flatten()),
+                position: row.read_point3d("position"),
+                rotation: row.field("rotation").map(|_| row.read_quat("rotation")),
+                yaw_pitch: quarter("yaw").zip(quarter("pitch")),
+                scale: (scale_x.unwrap_or(1.0), scale("scale y").or(scale_x).unwrap_or(1.0)),
+                manual_bsps: read_manual_bsps(row, maps, bsps),
             }
-            return r;
-        }
-        raw_from_parts(
-            self.r#type,
-            self.name,
-            Parts {
-                object: self.object_data.as_ref(),
-                permutation: self.permutation_data.as_ref(),
-                unit: self.unit_data.as_ref(),
-                multiplayer: self.multiplayer_data.as_ref(),
-                ..Parts::default()
+        };
+        decals.extend(elements(layer, block, decals.len()).into_iter().map(read));
+        palettes.extend(palette);
+    }
+    (decals, palettes)
+}
+
+fn read_cubemaps(layers: &ScenarioLayers, maps: &[LayerMaps], bsps: &[ScenarioBsp]) -> Vec<ScenarioCubemap> {
+    let mut cubemaps = Vec::new();
+    for (layer, maps) in layers.all().iter().zip(maps).filter(|(layer, _)| layer.categories.contains(&Category::Cubemaps)) {
+        cubemaps.extend(elements(layer, CUBEMAP_BLOCK, cubemaps.len()).into_iter().map(|row| ScenarioCubemap {
+            position: row.read_point3d("cubemap position"),
+            reference_points: row.elements("reference points").iter().map(|point| point.read_point3d("reference point")).collect(),
+            name: row.string_id("name").to_owned(),
+            manual_bsps: read_manual_bsps(row, maps, bsps),
+        }));
+    }
+    cubemaps
+}
+
+const CUBEMAP_BLOCK: &str = "cubemaps";
+
+/// `manual bsp flags` of a decal or a cube map: Reach's are block flags,
+/// Halo 4's name the BSPs.
+fn read_manual_bsps(row: TagStruct<'_>, maps: &LayerMaps, bsps: &[ScenarioBsp]) -> BspMask {
+    let Some(flags) = row.field("manual bsp flags") else { return BspMask::EMPTY };
+    match flags.as_struct() {
+        Some(named) => named.field("references block").and_then(|field| field.as_block()).map_or(BspMask::EMPTY, |references| named_bsps(references, bsps)),
+        None => maps.mask(flags.value().and_then(|value| value.int_any())),
+    }
+}
+
+fn read_cutscene_flags(layers: &ScenarioLayers) -> Vec<CutsceneFlag> {
+    let mut flags = Vec::new();
+    for layer in layers.sources(Category::CutsceneFlags) {
+        let block = spelled(layer.kind, CUTSCENE_FLAG_BLOCKS[0], CUTSCENE_FLAG_BLOCKS[1]);
+        flags.extend(elements(layer, block, flags.len()).into_iter().map(|row| CutsceneFlag {
+            name: row.string_id("name").to_owned(),
+            position: row.read_point3d("position"),
+            facing: match row.field("facing").and_then(|field| field.value()) {
+                Some(TagFieldData::RealEulerAngles3d(facing)) => facing,
+                Some(TagFieldData::RealEulerAngles2d(facing)) => RealEulerAngles3d { yaw: facing.yaw, pitch: facing.pitch, roll: 0.0 },
+                _ => RealEulerAngles3d::default(),
             },
-            game,
-        )
+        }));
     }
+    flags
 }
 
-impl PlacementElement for ScenarioCreature4 {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        if game == GameId::HaloCe {
-            return raw_ce(self.r#type, self.name, self.not_placed.as_ref(), self.desired_permutation, self.position, self.rotation);
+/// The merged decorator sets. An element is a set of its own in Reach and
+/// Halo 4. In Halo 3 and ODST the scenario's are too, but a resource's equal
+/// ones are one, and only the primary may introduce sets: what a layer of one
+/// BSP plants goes to them (H3 Sapien 0x140418E40, Atlas 0x1404EC650).
+fn read_decorators(layers: &ScenarioLayers) -> Vec<DecoratorSetEntry> {
+    let game = layers.game();
+    let mut sets: Vec<DecoratorSetEntry> = Vec::new();
+    for layer in layers.sources(Category::Decorators) {
+        let root = layer.tag.root();
+        // Halo 2's plants stand in cache blocks under a palette.
+        let path = if game == GameId::Halo2 { "decorator palette" } else { "decorators[0]/sets" };
+        let Some(block) = root.field_path(path).and_then(|field| field.as_block()) else { continue };
+        let joins = matches!(layer.kind, LayerKind::BspLayer(_));
+        let fits = most_of(layer, block).saturating_sub(sets.len());
+        for (index, element) in block.iter().enumerate().take(fits) {
+            let set = reference(element, "decorator set");
+            let count = element.field("placements").and_then(|field| field.as_block()).map_or(0, |plants| plants.len());
+            let known = if joins { sets.iter().position(|known| same_reference(known.set.as_ref(), set.as_ref())) } else { None };
+            match known {
+                Some(at) => sets[at].count += count,
+                None if matches!(layer.kind, LayerKind::BspLayer(_)) => {}
+                None => sets.push(DecoratorSetEntry { set, count, source: layer.source, block_index: index as u16 }),
+            }
         }
-        raw_from_parts(self.r#type, self.name, Parts { object: self.object_data.as_ref(), multiplayer: self.multiplayer_data.as_ref(), ..Parts::default() }, game)
     }
+    sets
 }
 
-impl PlacementElement for ScenarioCreature5 {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        if game == GameId::HaloCe {
-            return raw_ce(self.r#type, self.name, self.not_placed.as_ref(), self.desired_permutation, self.position, self.rotation);
+fn read_halo2_decorators(layers: &ScenarioLayers) -> Option<Arc<Halo2Decorators>> {
+    let layer = layers.sources(Category::Decorators).next()?;
+    let block = spelled(layer.kind, "decorators", "decorator");
+    Halo2Decorators::read(&layer.tag.root(), block, "decorator palette", layer.tag.key().name.as_str()).map(Arc::new)
+}
+
+/// `scenario cluster data` with the palettes it numbers, and what of it is
+/// for each BSP.
+fn read_cluster_data(layers: &ScenarioLayers, bsps: &[ScenarioBsp], tags: &Tags) -> (Vec<ScenarioClusterData>, ScenarioPalettes) {
+    let (mut rows, mut palettes) = (Vec::new(), ScenarioPalettes::default());
+    let mut sounds = [0_u16; 3];
+    for layer in layers.sources(Category::ClusterData) {
+        let root = layer.tag.root();
+        let bases = palettes.append(&root, layers.game());
+        let [acoustics, backgrounds, environments] = sounds;
+        let length = |names: &[&str]| names.iter().find_map(|name| root.field(name)?.as_block()).map_or(0, |block| block.len() as u16);
+        sounds = [
+            acoustics.saturating_add(length(&["acoustics palette", "background sound palette"])),
+            backgrounds.saturating_add(length(&["OLD background sound palette"])),
+            environments.saturating_add(length(&["sound environment palette"])),
+        ];
+        let block = spelled(layer.kind, CLUSTER_DATA_BLOCKS[0], CLUSTER_DATA_BLOCKS[1]);
+        rows.extend(elements(layer, block, rows.len()).into_iter().map(|row| {
+            let moved = |own: Option<usize>, base: u16| own.and_then(|own| u16::try_from(own).ok()).and_then(|own| own.checked_add(base));
+            let clusters = |block: &str, base: u16| -> Vec<Option<u16>> { row.elements(block).iter().map(|cluster| moved(cluster.index("type"), base)).collect() };
+            // Halo 2 has names of its own for two of them.
+            let either = |names: [&str; 2], base: u16| clusters(if row.field(names[0]).is_some() { names[0] } else { names[1] }, base);
+            ScenarioClusterData {
+                bsp: reference(row, "bsp"),
+                bsp_checksum: row.int("bsp checksum") as i32,
+                centroids: row.elements("cluster centroids").iter().map(|cluster| cluster.read_point3d("centroid")).collect(),
+                halo2_stale: None,
+                default_acoustic_palette: moved(row.index("default acoustic palette"), acoustics),
+                atmosphere: either(["atmospheric properties", "atmospheric fog properties"], bases.atmosphere),
+                camera_fx: clusters("camera fx properties", bases.camera_fx),
+                weather: clusters("weather properties", bases.weather),
+                acoustics: either(["acoustics", "background sounds"], acoustics),
+                background_sounds: clusters("OLD background sounds", backgrounds),
+                sound_environments: clusters("sound environments", environments),
+            }
+        }));
+    }
+    if layers.game() == GameId::Halo2 {
+        for (index, row) in rows.iter_mut().enumerate() {
+            let measured = bsps.get(index).and_then(|bsp| bsp.structure.as_ref()).and_then(|tag| tags.noted(tags.skim(tag)));
+            row.halo2_stale = Some(measured.is_some_and(|tag| {
+                let root = tag.root();
+                let clusters = root.field("clusters").and_then(|field| field.as_block()).map_or(0, |block| block.len());
+                row.bsp_checksum != halo2_structure_checksum(&root) || row.centroids.len() != clusters
+            }));
         }
-        raw_from_parts(
-            self.r#type,
-            self.name,
-            Parts { object: self.object_data.as_ref(), permutation: self.permutation_data.as_ref(), multiplayer: self.multiplayer_data.as_ref(), ..Parts::default() },
-            game,
-        )
     }
+    (order_cluster_data(rows, bsps, layers.game()), palettes)
 }
 
-impl PlacementElement for ScenarioCreature6 {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        if game == GameId::HaloCe {
-            return raw_ce(self.r#type, self.name, self.not_placed.as_ref(), self.desired_permutation, self.position, self.rotation);
+/// `scenario cluster data[i]` belongs to structure BSP `i`. H3 Sapien
+/// 0x1403EDD80, Atlas 0x1404EBBD0, Reach 0x1401078D0, H4 0x14012DD70
+/// and H2AMP 0x140129400: first claim exact matches across the whole
+/// block by base BSP reference, then reuse unclaimed rows
+/// from its first N positions and grow or truncate to N.
+fn order_cluster_data(rows: Vec<ScenarioClusterData>, bsps: &[ScenarioBsp], game: GameId) -> Vec<ScenarioClusterData> {
+    let family = match game.family() {
+        Some(family @ (GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4)) => family,
+        Some(GameFamily::Halo1 | GameFamily::Halo2) | None => return rows,
+    };
+    let mut slots = vec![None; bsps.len()];
+    let mut spares = Vec::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        let claimed = |(at, bsp): (usize, &ScenarioBsp)| slots[at].is_none() && same_reference(row.bsp.as_ref(), bsp.structure.as_ref());
+        if let Some(slot) = bsps.iter().enumerate().position(claimed) {
+            slots[slot] = Some(row);
+        } else if index < bsps.len() {
+            spares.push(row);
         }
-        raw_from_parts(self.r#type, self.name, Parts { object: self.object_data.as_ref(), ..Parts::default() }, game)
     }
-}
-
-impl PlacementElement for ScenarioMachineBlock {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        if game == GameId::HaloCe {
-            let mut r = raw_ce(self.r#type, self.name, self.not_placed.as_ref(), self.desired_permutation, self.position, self.rotation);
-            r.device = Some(ce_device(self.power_group, self.position_group, self.flags.as_ref()));
-            return r;
+    let mut spares = spares.into_iter();
+    let row_of = |(matched, bsp): (Option<ScenarioClusterData>, &ScenarioBsp)| {
+        if let Some(row) = matched {
+            return row;
         }
-        raw_from_parts(
-            self.r#type,
-            self.name,
-            Parts {
-                object: self.object_data.as_ref(),
-                permutation: self.permutation_data.as_ref(),
-                device: self.device_data.as_ref(),
-                multiplayer: self.multiplayer_data.as_ref(),
-                ..Parts::default()
-            },
-            game,
-        )
-    }
-}
-
-impl PlacementElement for ScenarioControlBlock {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        if game == GameId::HaloCe {
-            let mut r = raw_ce(self.r#type, self.name, self.not_placed.as_ref(), self.desired_permutation, self.position, self.rotation);
-            r.device = Some(ce_device(self.power_group, self.position_group, self.flags.as_ref()));
-            return r;
+        // H3 0x1403EB6D0, ODST 0x1404E92A0, Reach 0x140103E50,
+        // H4 0x1401280A0, H2AMP 0x140123730. This loose preview
+        // loads the base BSP, not a local build from a seams manifest.
+        // The checksum survives. The remaining acoustics (H3) or
+        // weather (Reach) block is resized to zero at BSP connect.
+        let mut row = spares.next().unwrap_or_default();
+        row.bsp.clone_from(&bsp.structure);
+        row.centroids.clear();
+        row.atmosphere.clear();
+        row.camera_fx.clear();
+        if family != GameFamily::Halo3 {
+            row.acoustics.clear();
+        } else {
+            row.background_sounds.clear();
+            row.sound_environments.clear();
+            row.weather.clear();
         }
-        raw_from_parts(
-            self.r#type,
-            self.name,
-            Parts {
-                object: self.object_data.as_ref(),
-                permutation: self.permutation_data.as_ref(),
-                device: self.device_data.as_ref(),
-                multiplayer: self.multiplayer_data.as_ref(),
-                ..Parts::default()
-            },
-            game,
-        )
-    }
+        row
+    };
+    slots.into_iter().zip(bsps).map(row_of).collect()
 }
 
-impl PlacementElement for ScenarioLightFixtureBlockStruct {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        if game == GameId::HaloCe {
-            let mut r = raw_ce(self.r#type, self.name, self.not_placed.as_ref(), self.desired_permutation, self.position, self.rotation);
-            r.device = Some(ce_device(self.power_group, self.position_group, self.flags.as_ref()));
-            return r;
+// ---------------------------------------------------------------------------
+// The placements of every layer
+
+/// The object types in the order the game creates them; one it has no place
+/// for comes last.
+fn kinds_in_order(game: GameId) -> Vec<ObjectType> {
+    let mut kinds = ObjectType::creation_order(game);
+    for placed in PLACED_BLOCKS {
+        if !kinds.contains(&placed.kind) {
+            kinds.push(placed.kind);
         }
-        raw_from_parts(self.r#type, self.name, Parts { object: self.object_data.as_ref(), device: self.device_data.as_ref(), ..Parts::default() }, game)
     }
+    kinds
 }
 
-impl PlacementElement for H2ResourceLightFixture {
-    fn raw(&self, _game: GameId) -> RawPlacement {
-        // Halo 2's devices resource carries its own copies of the object and
-        // device structs (`scenario_object_datum_struct_2`).
-        let o = &self.object_data;
-        let d = &self.device_data;
-        let mut r = RawPlacement { palette: self.r#type.index, name: self.name.index, ..RawPlacement::default() };
-        r.flags.not_automatically = o.placement_flags.contains(GenPlacementFlags::NotAutomatically);
-        r.flags.never_placed = o.placement_flags.contains(GenPlacementFlags::NeverPlaced);
-        r.position = o.position;
-        r.rotation = o.rotation;
-        r.scale = o.scale;
-        r.manual_bsps = o.manual_bsp_flags;
-        r.unique_id = o.object_id.unique_id as u32;
-        r.origin_bsp = o.object_id.origin_bsp_index.index;
-        r.bsp_policy = bsp_policy(o.bsp_policy.get());
-        r.editor_folder = o.unnamed_2.index;
-        r.device = Some(RawDevice {
-            power_group: d.power_group.index,
-            position_group: d.position_group.index,
-            flags: DeviceData {
-                initially_open: d.flags.contains(ScenarioDeviceStruct2Flags::InitiallyOpen10),
-                initially_off: d.flags.contains(ScenarioDeviceStruct2Flags::InitiallyOff00),
-                can_change_only_once: d.flags.contains(ScenarioDeviceStruct2Flags::CanChangeOnlyOnce),
-                position_reversed: d.flags.contains(ScenarioDeviceStruct2Flags::PositionReversed),
-                not_usable_from_any_side: d.flags.contains(ScenarioDeviceStruct2Flags::NotUsableFromAnySide),
-                ..DeviceData::default()
-            },
-        });
-        r
+/// Every placement of the layers with the palettes, in creation order.
+fn read_placements(layers: &ScenarioLayers, maps: &[LayerMaps], bsps: &[ScenarioBsp], notes: &mut Vec<String>) -> (Placements, ObjectPalettes) {
+    let (mut rows, mut palettes) = (Vec::new(), ObjectPalettes::default());
+    let kinds = kinds_in_order(layers.game());
+    for placed in kinds.iter().filter_map(|kind| PLACED_BLOCKS.iter().find(|placed| placed.kind == *kind)) {
+        let first = rows.len();
+        for (layer, maps) in layers.all().iter().zip(maps).filter(|(layer, _)| layer.categories.contains(&placed.category())) {
+            let [block_name, palette_name] = placed.names(layer.kind);
+            let palette = read_palette(layer, palette_name, "name");
+            if let Some(block) = layer.tag.root().field(block_name).and_then(|field| field.as_block()) {
+                let fits = room(layer, block_name, rows.len() - first);
+                let mut reader = RowReader::new(layer.source, maps, bsps, block);
+                rows.extend((0..).zip(block.iter()).take(fits).map(|(index, element)| reader.placement(placed.kind, &palette, element, index)));
+                if reader.lost_bsps > 0 {
+                    notes.push(format!("{}: {} of its `{block_name}` have an origin BSP that is none of the scenario's", layer.tag.key().name.as_str(), reader.lost_bsps));
+                }
+            }
+            if !palette.is_empty() {
+                palettes.set(layer.source, placed.kind, palette);
+            }
+        }
     }
+    (Placements::in_order(rows, kinds), palettes)
 }
 
-impl PlacementElement for ScenarioTerminal {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        raw_from_parts(self.r#type, self.name, Parts { object: Some(&self.object), permutation: Some(&self.permutation), device: Some(&self.device), ..Parts::default() }, game)
-    }
+// ---------------------------------------------------------------------------
+// The model
+
+/// A cancelled job sees tags as missing, so nothing it read may be kept.
+fn still_wanted(tags: &Tags) -> Result<(), ScenarioError> {
+    if tags.is_cancelled() { Err(ScenarioError::Tag(TagLoadError::Cancelled)) } else { Ok(()) }
 }
 
-impl PlacementElement for ScenarioArgDeviceBlock {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        raw_from_parts(
-            self.r#type,
-            self.name,
-            Parts { object: Some(&self.object_data), permutation: Some(&self.permutation_data), device: Some(&self.device_data), ..Parts::default() },
+fn layer_records(layers: &ScenarioLayers, maps: Vec<LayerMaps>, prints: Vec<Arc<BlockPrints>>) -> Vec<ScenarioLayer> {
+    let record = |((layer, maps), prints): ((&OpenLayer, LayerMaps), Arc<BlockPrints>)| ScenarioLayer {
+        source: layer.source,
+        key: layer.tag.key().clone(),
+        version: layer.tag.version().clone(),
+        kind: layer.kind,
+        categories: layer.categories.as_slice().into(),
+        names: maps.names,
+        folders: maps.folders,
+        bsps: maps.bsps,
+        prints,
+    };
+    layers.all().iter().zip(maps).zip(prints).map(record).collect()
+}
+
+fn read_ai(layers: &ScenarioLayers, tags: &Tags) -> AiShapes {
+    let mut shapes = AiShapes::read(layers);
+    shapes.add_pathfinding_hints(tags, layers.scenario().tag.root());
+    shapes
+}
+
+impl ScenarioModel {
+    /// The scenario with everything laid over it. Runs on a worker: it opens
+    /// every tag of the scenario, and in Halo 2 each BSP's, in Halo 4 each
+    /// BSP's `structure metadata`.
+    pub fn load(tags: &Tags, scenario: &str) -> Result<Self, ScenarioError> {
+        let layers = ScenarioLayers::open(tags, scenario)?;
+        let game = layers.game();
+        let family = game.family().ok_or(ScenarioError::UnsupportedGame(game))?;
+        let root = layers.scenario().tag.root();
+        let mut prints = Vec::with_capacity(layers.all().len());
+        for layer in layers.all() {
+            still_wanted(tags)?;
+            // As stored: a load step may have filled fields of the other.
+            prints.push(Arc::new(BlockPrints::read(tags.raw(layer.tag.key())?.root(), None)));
+        }
+
+        let bsps = read_bsps(root, game);
+        let lists = SharedLists::read(&layers, &bsps);
+        let mut notes = left_out(&layers);
+        let (placements, palettes) = read_placements(&layers, &lists.maps, &bsps, &mut notes);
+        still_wanted(tags)?;
+        let (decals, decal_palette) = read_decals(&layers, &lists.maps, &bsps);
+        let (cluster_data, cluster_palettes) = read_cluster_data(&layers, &bsps, tags);
+        let mut model = ScenarioModel {
             game,
-        )
+            family,
+            path: scenario.to_owned(),
+            merges: Arc::new(MergeLog { notes }),
+            settings: Arc::new(ScenarioSettings::read(&layers, tags)),
+            zone_sets: Arc::new(read_zone_sets(root, game)),
+            zone_set_pvs: Arc::new(ZoneSetPvs::read(&root, game)),
+            skies: Arc::new(read_sky_list(&layers, &lists.maps)),
+            placements,
+            palettes: Arc::new(palettes),
+            object_names: Arc::new(lists.names),
+            device_groups: Arc::new(lists.device_groups),
+            editor_folders: Arc::new(lists.folders),
+            decals: Arc::new(decals),
+            decal_palette: Arc::new(decal_palette),
+            decorators: Arc::new(read_decorators(&layers)),
+            halo2_decorators: if game == GameId::Halo2 { read_halo2_decorators(&layers) } else { None },
+            light_volumes: Arc::new(read_light_volumes(&layers, &lists.maps, &bsps)),
+            cubemaps: Arc::new(read_cubemaps(&layers, &lists.maps, &bsps)),
+            cluster_data: Arc::new(cluster_data),
+            cluster_palettes: Arc::new(cluster_palettes),
+            cutscene_flags: Arc::new(read_cutscene_flags(&layers)),
+            detail_objects: Arc::new(read_palette(layers.scenario(), DETAIL_OBJECT_BLOCK, "name")),
+            subjects: Arc::new(SubjectTable::read(&layers, None)),
+            ai: Arc::new(read_ai(&layers, tags)),
+            flocks: Arc::new(FlockInstance::read(&layers, tags)),
+            acoustics: Arc::new(ScenarioAcoustics::read(&layers, tags)),
+            structure_meta: None,
+            layers: Arc::new(layer_records(&layers, lists.maps, prints)),
+            bsps: Arc::new(bsps),
+        };
+        still_wanted(tags)?;
+
+        // What the games copy into the scenario from the BSPs' own tags.
+        match family {
+            GameFamily::Halo2 => model.sync_environment_objects(tags),
+            GameFamily::Halo4 => model.structure_meta = Some(Arc::new(structure_meta_merge_halo4(tags, &mut model))),
+            GameFamily::Halo1 | GameFamily::Halo3 | GameFamily::Reach => {}
+        }
+        model.find_named_placements();
+        still_wanted(tags)?;
+        Ok(model)
+    }
+
+    /// Halo 2: what each BSP's environment objects make of the scenario's
+    /// placements. Again over a model that has it, it changes nothing.
+    fn sync_environment_objects(&mut self, tags: &Tags) {
+        let bsps = Arc::clone(&self.bsps);
+        for (index, bsp) in bsps.iter().enumerate() {
+            let Ok(index) = BspIndex::try_from(index) else { break };
+            let Some(structure) = bsp.structure.as_ref().and_then(|structure| tags.noted(tags.skim(structure))) else { continue };
+            scenario_structure_objects_sync_halo2(self, index, &read_environment_objects_halo2(&structure.root()));
+        }
+    }
+
+    /// Fills [`ObjectName::placement`]: the first living row of the name. A
+    /// second one is not created (Halo 3 0x1409506E0).
+    fn find_named_placements(&mut self) {
+        let mut found: Vec<Option<u32>> = vec![None; self.object_names.len()];
+        for (slot, row) in self.placements.living() {
+            if let Some(first) = row.name.and_then(|name| found.get_mut(usize::from(name)))
+                && first.is_none()
+            {
+                *first = Some(slot.0);
+            }
+        }
+        if self.object_names.iter().zip(&found).any(|(name, found)| name.placement != *found) {
+            for (name, found) in Arc::make_mut(&mut self.object_names).iter_mut().zip(found) {
+                name.placement = found;
+            }
+        }
+    }
+
+    /// The scenario's for a layer that is not there.
+    pub fn layer(&self, source: PlacementSource) -> &ScenarioLayer {
+        self.layers.get(source.layer()).unwrap_or_else(|| &self.layers[0])
+    }
+
+    pub fn layer_of(&self, tag: &TagKey) -> Option<&ScenarioLayer> {
+        self.layers.iter().find(|layer| layer.key == *tag)
+    }
+
+    /// The tag a new element of `category` is written to. `bsp`: the
+    /// element's `editing bound to bsp`, which picks the layer of that BSP in
+    /// Halo 3 and ODST. `active`: the picked layer, which counts in Halo 4 and
+    /// Halo 2 Anniversary alone. A kind whose named resource could not be read
+    /// has no owner: the scenario is given, whose `categories` lack the kind.
+    pub fn owner(&self, category: Category, bsp: Option<BspIndex>, active: PlacementSource) -> &ScenarioLayer {
+        let holds = |layer: &&ScenarioLayer| layer.categories.contains(&category);
+        let primary = || self.layers.iter().filter(holds).find(|layer| !matches!(layer.kind, LayerKind::BspLayer(_)));
+        let found = match GameRules::of(Some(self.game)).scenario.layers {
+            LayerRule::Children => self.layers.get(active.layer()),
+            LayerRule::ResourcesAndBspLayers => {
+                let of_bsp = bsp.filter(|_| category.is_split_by_bsp()).map(LayerKind::BspLayer);
+                of_bsp.and_then(|kind| self.layers.iter().filter(holds).find(|layer| layer.kind == kind)).or_else(primary)
+            }
+            LayerRule::Alone | LayerRule::Resources => primary(),
+        };
+        found.unwrap_or_else(|| &self.layers[0])
+    }
+
+    /// The scenario and its layers: the documents an edit may need.
+    pub fn tags(&self) -> impl Iterator<Item = &TagKey> {
+        self.layers.iter().map(|layer| &layer.key)
+    }
+
+    /// The first `player starting locations` element.
+    pub fn first_start(&self) -> Option<PlayerStart> {
+        let start = self.subjects.block(SubjectBlockId::PlayerStartingLocation)?.elements.first()?;
+        let yaw = match start.orientation {
+            SubjectOrientation::Euler(angles) => angles.yaw,
+            SubjectOrientation::None | SubjectOrientation::Quaternion(_) | SubjectOrientation::Basis { .. } | SubjectOrientation::DecalYawPitch { .. } => 0.0,
+        };
+        Some(PlayerStart { position: start.position.to_array(), yaw })
+    }
+
+    /// The BSP's `default sky`. Reach keeps the number's low byte and counts
+    /// it round the skies, NONE too, so every BSP has one there (0x140B65910,
+    /// 0x140B7BD50).
+    pub fn sky_of_bsp(&self, bsp: BspIndex) -> Option<&ScenarioSky> {
+        let sky = self.bsps.get(usize::from(bsp)).and_then(|row| row.default_sky);
+        let index = match self.game {
+            GameId::HaloReach => usize::from(sky.unwrap_or(u16::MAX) & 0xFF).checked_rem(self.skies.len())?,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+                usize::from(sky?)
+            }
+        };
+        self.skies.get(index)
     }
 }
 
-impl PlacementElement for ScenarioDispenserBlock {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        raw_from_parts(
-            self.r#type,
-            self.name,
-            Parts {
-                object: Some(&self.object_data),
-                permutation: Some(&self.permutation_data),
-                device: Some(&self.device_data),
-                multiplayer: Some(&self.multiplayer_data),
-                ..Parts::default()
-            },
-            game,
-        )
+const DETAIL_OBJECT_BLOCK: &str = "detail object collection palette";
+
+// ---------------------------------------------------------------------------
+// An edit
+
+/// Blocks a level reads once for all its places: a change of one loads the
+/// level again.
+const LOADED_ONCE: &[(&[&str], ScenarioParts, &str)] = &[
+    (&["skies"], ScenarioParts::SKIES, "the skies changed"),
+    (&["light volumes", "light volumes palette", "lights", "light palette"], ScenarioParts::LIGHTS, "the light volumes changed"),
+    (&["decals", "decal palette", "palette"], ScenarioParts::DECALS, "the decals changed"),
+    (&[CUBEMAP_BLOCK], ScenarioParts::CUBEMAPS, "the cube maps changed"),
+    (
+        &[
+            "atmosphere",
+            "atmosphere palette",
+            "camera fx palette",
+            "weather palette",
+            "atmospheric fog palette",
+            "planar fog palette",
+            "atmosphere dumplings",
+            "weather dumplings",
+        ],
+        ScenarioParts::CLUSTER_PALETTES,
+        "a palette of the clusters changed",
+    ),
+    (&[DETAIL_OBJECT_BLOCK], ScenarioParts::PALETTES, "the detail object palette changed"),
+    (&["structure references"], ScenarioParts::BSPS, "a resource's list of BSPs changed"),
+];
+
+const NAME_BLOCKS: &[&str] = &["object names", "names"];
+
+const DECORATOR_BLOCKS: &[&str] = &["decorators", "decorator", "decorator palette"];
+
+/// What [`AiShapes`] is read from.
+const AI_BLOCKS: &[&str] = &["zones", "ai pathfinding data", "ai user hint data", "squad patrols"];
+
+const FLOCK_BLOCKS: &[&str] = &["flocks", "flock palette", "creature palette"];
+
+/// The palettes the sound numbers of the cluster data count in.
+const CLUSTER_SOUND_BLOCKS: &[&str] = &["acoustics palette", "background sound palette", "OLD background sound palette", "sound environment palette"];
+
+/// What [`ScenarioAcoustics`] is read from beside the cluster data and its
+/// palettes.
+const ACOUSTIC_BLOCKS: &[&str] = &["acoustic sectors", "acoustic transitions", ZONE_SET_BLOCK, PVS_BLOCK, "zone set audibility"];
+
+const PVS_BLOCK: &str = "zone set pvs";
+
+/// The kind a block belongs to, where the tag that owns the kind decides
+/// whether it counts. The scenario's own copy of a resource's block is stale:
+/// an edit of it changes no level.
+fn category_of(block: &str) -> Option<Category> {
+    match block {
+        "skies" => Some(Category::Skies),
+        "light volumes" | "light volumes palette" | "lights" | "light palette" => Some(Category::LightVolumes),
+        "decals" | "decal palette" | "palette" => Some(Category::Decals),
+        "cubemaps" => Some(Category::Cubemaps),
+        "decorators" | "decorator" | "decorator palette" => Some(Category::Decorators),
+        "cutscene flags" | "flags" => Some(Category::CutsceneFlags),
+        "device groups" => Some(Category::Devices),
+        "atmosphere dumplings" | "weather dumplings" => Some(Category::Dumplings),
+        "scenario cluster data" | "cluster data" | "atmosphere" | "atmosphere palette" | "camera fx palette" | "weather palette" | "atmospheric fog palette"
+        | "planar fog palette" => Some(Category::ClusterData),
+        other => PLACED_BLOCKS.iter().find(|placed| placed.scenario.contains(&other) || placed.resource.contains(&other)).map(PlacedBlock::category),
     }
 }
 
-impl PlacementElement for ScenarioCreature7 {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        raw_from_parts(
-            self.r#type,
-            self.name,
-            Parts { object: Some(&self.object_data), permutation: Some(&self.permutation_data), unit: Some(&self.unit_data), ..Parts::default() },
-            game,
-        )
+/// What an edit changed in each layer.
+struct LayerEdits {
+    prints: Vec<Arc<BlockPrints>>,
+    /// The blocks that differ.
+    changed: Vec<Vec<Arc<str>>>,
+    /// A field of a layer's root that is no block differs.
+    fields: bool,
+}
+
+impl LayerEdits {
+    fn find(model: &ScenarioModel, layers: &ScenarioLayers, tags: &Tags, changes: &[TagChange]) -> Result<Self, ScenarioError> {
+        let mut out = Self { prints: Vec::new(), changed: Vec::new(), fields: false };
+        for (known, layer) in model.layers.iter().zip(layers.all()) {
+            if known.version.same(layer.tag.version()) {
+                out.prints.push(Arc::clone(&known.prints));
+                out.changed.push(Vec::new());
+                continue;
+            }
+            still_wanted(tags)?;
+            let parts = parts_between(known, layer.tag.version(), changes);
+            let reached = |block: &str| parts.as_ref().is_none_or(|parts| parts.iter().any(|parts| parts.touches_name(block)));
+            let prints = BlockPrints::read(tags.raw(layer.tag.key())?.root(), Some((&*known.prints, &reached)));
+            let mut changed = prints.changed(&known.prints);
+            changed.retain(|block| category_of(block).is_none_or(|category| layer.categories.contains(&category)));
+            out.fields |= prints.fields != known.prints.fields;
+            out.prints.push(Arc::new(prints));
+            out.changed.push(changed);
+        }
+        Ok(out)
+    }
+
+    fn has(&self, layer: usize, block: &str) -> bool {
+        self.changed[layer].iter().any(|changed| &**changed == block)
+    }
+
+    fn any(&self, blocks: &[&str]) -> bool {
+        self.changed.iter().flatten().any(|changed| blocks.contains(&&**changed))
     }
 }
 
-impl PlacementElement for ScenarioCreature8 {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        raw_from_parts(self.r#type, self.name, Parts { object: Some(&self.object_data), multiplayer: self.multiplayer_data.as_ref(), ..Parts::default() }, game)
+/// What the changes of a layer's tag say of the way from the version it was
+/// read at to `seen`. `None`: they leave a gap, so anything may differ.
+fn parts_between<'a>(layer: &ScenarioLayer, seen: &TagVersion, changes: &'a [TagChange]) -> Option<Vec<&'a ChangedParts>> {
+    let mut at = &layer.version;
+    let mut parts = Vec::new();
+    for change in changes.iter().filter(|change| change.tag == layer.key) {
+        if !change.from.same(at) {
+            return None;
+        }
+        at = &change.to;
+        parts.push(&change.parts);
+    }
+    at.same(seen).then_some(parts)
+}
+
+/// Object names before and after an edit.
+struct NameMoves {
+    /// How many of the old ones the layers gave; behind them stand those a
+    /// load made ([`structure_meta_merge_halo4`]).
+    merged: usize,
+    old: Arc<Vec<ObjectName>>,
+    new: Arc<Vec<ObjectName>>,
+    new_merged: usize,
+}
+
+impl NameMoves {
+    /// The new number of an old name, by its text; `None`: it is gone.
+    fn moved(&self, old: u16) -> Option<u16> {
+        let at = usize::from(old);
+        if at >= self.merged {
+            return u16::try_from(at - self.merged + self.new_merged).ok();
+        }
+        let text = &self.old.get(at)?.name;
+        let is_it = |name: &ObjectName| name.name.eq_ignore_ascii_case(text);
+        if self.new.get(at).is_some_and(is_it) {
+            return Some(old);
+        }
+        self.new[..self.new_merged].iter().position(is_it).and_then(|at| u16::try_from(at).ok())
     }
 }
 
-impl PlacementElement for ScenarioSpawnerBlock {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        raw_from_parts(self.r#type, self.name, Parts { object: Some(&self.object_data), permutation: Some(&self.permutation_data), ..Parts::default() }, game)
+/// `new` in place of `held` if it differs from it.
+fn replace<T: PartialEq>(held: &mut Arc<T>, new: T) -> bool {
+    let differs = **held != new;
+    if differs {
+        *held = Arc::new(new);
+    }
+    differs
+}
+
+/// Whether two states of a list hold the same. `Debug` writes every field,
+/// and a float so that no other one reads the same.
+fn same_text<T: std::fmt::Debug + ?Sized>(one: &T, other: &T) -> bool {
+    format!("{one:?}") == format!("{other:?}")
+}
+
+impl ScenarioModel {
+    /// The model after `changes`. Parts that did not change are the same
+    /// `Arc`, and every placement keeps its slot. `changes` may be of any
+    /// tag; those of others than the scenario's tell nothing here. With
+    /// [`ModelChange::reload`] the model is this one as it is: the level reads
+    /// all of it again. The zone sets come as stored whenever a BSP row, a
+    /// zone set or a stored PVS changed, so the postprocess has to run again.
+    pub(crate) fn updated(&self, tags: &Tags, changes: &[TagChange]) -> Result<(Self, ModelChange), ScenarioError> {
+        let told: Vec<&TagChange> = changes.iter().filter(|change| self.is_read_from(tags, &change.tag)).collect();
+        if told.is_empty() {
+            return Ok((self.clone(), ModelChange::default()));
+        }
+        let of_metadata = |change: &&TagChange| change.parts != ChangedParts::Nothing && self.is_structure_metadata(tags, &change.tag);
+        if told.iter().any(of_metadata) {
+            return Ok(self.reloaded(ScenarioParts::META, "the structure metadata changed"));
+        }
+        let layers = ScenarioLayers::open(tags, &self.path)?;
+        let same_layer = |(known, layer): (&ScenarioLayer, &OpenLayer)| known.key == *layer.tag.key() && known.kind == layer.kind && known.categories[..] == layer.categories[..];
+        if self.layers.len() != layers.all().len() || !self.layers.iter().zip(layers.all()).all(same_layer) {
+            return Ok(self.reloaded(ScenarioParts::NONE, "a resource or a child scenario came or went"));
+        }
+
+        let edits = LayerEdits::find(self, &layers, tags, changes)?;
+        if self.game == GameId::Halo2 && edits.any(DECORATOR_BLOCKS) {
+            return Ok(self.reloaded(ScenarioParts::DECORATORS, "the decorator cache changed"));
+        }
+        if let Some((_, part, why)) = LOADED_ONCE.iter().find(|(blocks, ..)| edits.any(blocks)) {
+            return Ok(self.reloaded(*part, why));
+        }
+        // The `scenario_interpolator` tag and `structure designs` are in them.
+        if !same_text(&*self.settings, &ScenarioSettings::read(&layers, tags)) {
+            return Ok(self.reloaded(ScenarioParts::SETTINGS, "the scenario's own fields changed"));
+        }
+
+        let mut after = self.clone();
+        let mut parts = ScenarioParts::NONE;
+        let root = layers.scenario().tag.root();
+        if edits.any(&[BSP_BLOCK]) {
+            let bsps = read_bsps(root, self.game);
+            if bsps.len() != self.bsps.len() || bsps.iter().zip(self.bsps.iter()).any(|(new, old)| {
+                new.references().into_iter().zip(old.references()).any(|(new, old)| !same_reference(new.as_ref(), old.as_ref()))
+            }) {
+                return Ok(self.reloaded(ScenarioParts::BSPS, "a tag of a BSP changed"));
+            }
+            if !same_text(&bsps, &*self.bsps) {
+                after.bsps = Arc::new(bsps);
+                parts = parts.or(ScenarioParts::BSPS);
+            }
+        }
+        if edits.any(&[ZONE_SET_BLOCK]) {
+            parts = parts.or(ScenarioParts::ZONE_SETS);
+        }
+        if edits.any(&[PVS_BLOCK]) {
+            after.zone_set_pvs = Arc::new(ZoneSetPvs::read(&root, self.game));
+            parts = parts.or(ScenarioParts::PVS);
+        }
+        if parts.has(ScenarioParts::BSPS.or(ScenarioParts::ZONE_SETS).or(ScenarioParts::PVS)) {
+            after.zone_sets = Arc::new(read_zone_sets(root, self.game));
+        }
+
+        let lists = SharedLists::read(&layers, &after.bsps);
+        let Some(names) = self.names_after(lists.names) else {
+            return Ok(self.reloaded(ScenarioParts::NAMES, "a name the structure metadata brings was given or taken"));
+        };
+        let same_names = Arc::ptr_eq(&names.old, &names.new);
+        if !same_names {
+            after.object_names = Arc::clone(&names.new);
+            parts = parts.or(ScenarioParts::NAMES);
+        }
+        if replace(&mut after.editor_folders, lists.folders) {
+            parts = parts.or(ScenarioParts::FOLDERS);
+        }
+        let same_groups = !replace(&mut after.device_groups, lists.device_groups);
+        if !same_groups {
+            parts = parts.or(ScenarioParts::DEVICE_GROUPS);
+        }
+        let other_maps: Vec<bool> = lists.maps.iter().enumerate().map(|(layer, maps)| self.maps_of(layer) != *maps).collect();
+        if !same_names || !same_groups || other_maps.contains(&true) {
+            // Their blocks are the same: only numbers into the lists moved,
+            // or what a light's device group says.
+            let lights = read_light_volumes(&layers, &lists.maps, &after.bsps);
+            if !self.light_volumes.iter().zip(&lights).all(|(old, new)| self.is_same_device(old.device.as_ref(), &after, new.device.as_ref())) {
+                return Ok(self.reloaded(ScenarioParts::LIGHTS, "the device group of a light volume changed"));
+            }
+            after.light_volumes = Arc::new(lights);
+            let mut skies = read_sky_list(&layers, &lists.maps);
+            for (sky, held) in skies.iter_mut().zip(self.skies.iter()) {
+                // Worked out from the clusters since it was read.
+                sky.active_on_bsps = held.active_on_bsps;
+            }
+            replace(&mut after.skies, skies);
+        }
+
+        if edits.any(&CLUSTER_DATA_BLOCKS) || edits.any(CLUSTER_SOUND_BLOCKS) {
+            let (cluster_data, _) = read_cluster_data(&layers, &after.bsps, tags);
+            if !same_text(&cluster_data, &*self.cluster_data) {
+                after.cluster_data = Arc::new(cluster_data);
+                parts = parts.or(ScenarioParts::CLUSTER_DATA);
+            }
+        }
+        if edits.any(&CUTSCENE_FLAG_BLOCKS) {
+            let mut flags = read_cutscene_flags(&layers);
+            let made = self.structure_meta.as_ref().map_or(0, |meta| meta.flags_added);
+            let first_made = self.cutscene_flags.len().saturating_sub(made);
+            if made > 0 && flags.len() != first_made {
+                // What hangs at them names them by number.
+                return Ok(self.reloaded(ScenarioParts::FLAGS, "a cutscene flag stands before those of the structure metadata"));
+            }
+            flags.extend_from_slice(&self.cutscene_flags[first_made..]);
+            after.cutscene_flags = Arc::new(flags);
+            parts = parts.or(ScenarioParts::FLAGS);
+        }
+        if edits.any(DECORATOR_BLOCKS) {
+            after.decorators = Arc::new(read_decorators(&layers));
+            parts = parts.or(ScenarioParts::DECORATORS);
+        }
+
+        still_wanted(tags)?;
+        let rules = tags.rules().scenario;
+        let found = after.update_placements(self, &layers, &lists.maps, &edits, &other_maps, &names, rules);
+        parts = parts.or(found.parts);
+        let made_again = found.structure_rows || (!same_names && self.placements.living().any(|(_, row)| row.id_source == Some(ObjectIdSource::Structure)));
+        if self.game == GameId::Halo2 && made_again {
+            after.sync_environment_objects(tags);
+        }
+        after.find_named_placements();
+        let placements = self.changed_placements(&after, rules.scale, same_names && same_groups);
+        if !placements.is_empty() {
+            parts = parts.or(ScenarioParts::PLACEMENTS);
+        }
+
+        let subject_changed = |id: SubjectBlockId| rows_for(self.game).any(|row| row.id == id && is_subject_changed(row, &edits));
+        if rows_for(self.game).any(|row| is_subject_changed(row, &edits)) {
+            after.subjects = Arc::new(SubjectTable::read(&layers, Some((&*self.subjects, &subject_changed))));
+            parts = parts.or(ScenarioParts::SUBJECTS);
+        }
+        let of_hints = |change: &&TagChange| tags.group_name(change.tag.group).is_some_and(|group| &*group == PATHFINDING_GROUP);
+        if edits.fields || edits.any(AI_BLOCKS) || told.iter().any(of_hints) {
+            after.ai = Arc::new(read_ai(&layers, tags));
+            parts = parts.or(ScenarioParts::AI);
+        }
+        if edits.any(FLOCK_BLOCKS) && replace(&mut after.flocks, FlockInstance::read(&layers, tags)) {
+            parts = parts.or(ScenarioParts::FLOCKS);
+        }
+        let heard = edits.fields || edits.any(ACOUSTIC_BLOCKS) || edits.any(CLUSTER_SOUND_BLOCKS) || edits.any(&CLUSTER_DATA_BLOCKS);
+        if heard && replace(&mut after.acoustics, ScenarioAcoustics::read(&layers, tags)) {
+            parts = parts.or(ScenarioParts::ACOUSTICS);
+        }
+        after.layers = Arc::new(layer_records(&layers, lists.maps, edits.prints));
+        still_wanted(tags)?;
+        Ok((after, ModelChange { parts, placements, reload: None }))
+    }
+
+    fn reloaded(&self, parts: ScenarioParts, why: &str) -> (Self, ModelChange) {
+        (self.clone(), ModelChange { parts, placements: Vec::new(), reload: Some(why.to_owned()) })
+    }
+
+    /// Whether something here may be made from `tag`: one of the layers, a
+    /// resource or child that could not be read before, or a tag the
+    /// scenario's own parts are read from.
+    fn is_read_from(&self, tags: &Tags, tag: &TagKey) -> bool {
+        let group = tags.group_name(tag.group);
+        let of_scenario = |group: &str| group == "scenario" || group == "scenario_interpolator" || group == PATHFINDING_GROUP || group.starts_with("scenario_") && group.ends_with("_resource");
+        self.layer_of(tag).is_some() || group.is_some_and(|group| of_scenario(&group)) || self.is_structure_metadata(tags, tag)
+    }
+
+    fn is_structure_metadata(&self, tags: &Tags, tag: &TagKey) -> bool {
+        self.bsps.iter().filter_map(|bsp| bsp.structure_metadata.as_ref()).any(|metadata| tags.key(metadata).is_ok_and(|key| key == *tag))
+    }
+
+    /// The maps the layer was read with.
+    fn maps_of(&self, layer: usize) -> LayerMaps {
+        let ScenarioLayer { names, folders, bsps, .. } = &self.layers[layer];
+        let device_groups = u16::try_from(self.device_groups_before(layer)).unwrap_or(u16::MAX);
+        LayerMaps { names: Arc::clone(names), folders: Arc::clone(folders), bsps: bsps.clone(), device_groups }
+    }
+
+    /// How many device groups the layers before this one have.
+    fn device_groups_before(&self, layer: usize) -> usize {
+        self.layers[..layer].iter().filter(|layer| layer.categories.contains(&Category::Devices)).map(|layer| layer.prints.rows("device groups").len()).sum()
+    }
+
+    /// The object names after an edit, those the structure metadata brought
+    /// behind the merged ones again. `None`: a merged name is now one of
+    /// those, or may be one that kept another out.
+    fn names_after(&self, merged: Vec<ObjectName>) -> Option<NameMoves> {
+        let (made, kept_out) = self.structure_meta.as_ref().map_or((0, 0), |meta| (meta.names_added, meta.duplicate_names));
+        let (old_merged, old_made) = self.object_names.split_at(self.object_names.len().saturating_sub(made));
+        let new_merged = merged.len();
+        let same = old_merged.len() == new_merged && old_merged.iter().zip(&merged).all(|(old, new)| old.name == new.name);
+        let new = if same {
+            Arc::clone(&self.object_names)
+        } else {
+            let has = |names: &[ObjectName], text: &str| names.iter().any(|name| name.name.eq_ignore_ascii_case(text));
+            let clashes = old_made.iter().any(|name| has(&merged, &name.name)) || kept_out > 0 && old_merged.iter().any(|name| !has(&merged, &name.name));
+            if clashes {
+                return None;
+            }
+            Arc::new(merged.into_iter().chain(old_made.iter().cloned()).collect())
+        };
+        Some(NameMoves { merged: old_merged.len(), old: Arc::clone(&self.object_names), new, new_merged })
+    }
+
+    /// Whether two states of a device are the same: its own values, its groups
+    /// and what they say. Where a layer got more groups or fewer, those behind
+    /// have other numbers, and only what they say can be compared.
+    fn is_same_device(&self, own: Option<&DeviceData>, after: &ScenarioModel, new: Option<&DeviceData>) -> bool {
+        let moved = self.device_groups.len() != after.device_groups.len();
+        let group = |model: &ScenarioModel, group: Option<u16>| group.map(|group| model.device_groups.get(usize::from(group)).cloned());
+        let same_group = |old: Option<u16>, now: Option<u16>| (moved || old == now) && group(self, old) == group(after, now);
+        match (own, new) {
+            (None, None) => true,
+            (Some(own), Some(new)) => {
+                let values = |device: &DeviceData| DeviceData { power_group: None, position_group: None, ..device.clone() };
+                values(own) == values(new) && same_group(own.power_group, new.power_group) && same_group(own.position_group, new.position_group)
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+        }
     }
 }
 
-impl PlacementElement for ScenarioCrate {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        raw_from_parts(
-            self.r#type,
-            self.name,
-            Parts { object: Some(&self.object), permutation: Some(&self.permutation), multiplayer: self.multiplayer.as_ref(), ..Parts::default() },
-            game,
-        )
-    }
+const PATHFINDING_GROUP: &str = "pathfinding";
+
+/// Whether an edit reached what a row of the subject table is read from: its
+/// block, its palette or the object names, in any tag.
+fn is_subject_changed(row: &SubjectBlock, edits: &LayerEdits) -> bool {
+    let first = |path: &'static str| path.split('/').next().unwrap_or(path);
+    let block = row.block.first().copied().map(first);
+    let palette = row.palette.map(|palette| first(palette.block));
+    let resource = row.resource.map(|resource| first(resource.block));
+    let resource_palette = row.resource.and_then(|resource| resource.palette).map(first);
+    let named = matches!(row.name, Some(NameField::ObjectName(_)));
+    [block, palette, resource, resource_palette].into_iter().flatten().any(|block| edits.any(&[block])) || named && edits.any(NAME_BLOCKS)
 }
 
-impl PlacementElement for ScenarioCreature10 {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        raw_from_parts(self.r#type, self.name, Parts { object: Some(&self.object_data), ..Parts::default() }, game)
-    }
+/// What [`ScenarioModel::update_placements`] did beside the rows.
+#[derive(Default)]
+struct UpdatedRows {
+    parts: ScenarioParts,
+    /// A row that stands for one of a BSP's own objects was read again, or is
+    /// gone.
+    structure_rows: bool,
 }
 
-impl PlacementElement for ScenarioCreature9 {
-    fn raw(&self, game: GameId) -> RawPlacement {
-        raw_from_parts(self.r#type, self.name, Parts { object: Some(&self.object_data), device: Some(&self.device_data), ..Parts::default() }, game)
+impl ScenarioModel {
+    /// Reads the changed placement blocks again, `self` being a copy of
+    /// `before` with the new lists. A row keeps its slot ([`match_rows`]); one
+    /// that comes back takes the slot it had.
+    #[allow(clippy::too_many_arguments)]
+    fn update_placements(
+        &mut self,
+        before: &ScenarioModel,
+        layers: &ScenarioLayers,
+        maps: &[LayerMaps],
+        edits: &LayerEdits,
+        other_maps: &[bool],
+        names: &NameMoves,
+        rules: &ScenarioRules,
+    ) -> UpdatedRows {
+        let mut out = UpdatedRows::default();
+        let mut rows: Vec<Arc<Placement>> = before.placements.rows.to_vec();
+        let mut touched = false;
+        if !Arc::ptr_eq(&names.old, &names.new) {
+            // No layer holds these any more, or never did.
+            for row in rows.iter_mut().filter(|row| row.gone || row.block_index >= FIRST_COPIED_ROW) {
+                let row = Arc::make_mut(row);
+                row.name = row.name.and_then(|name| names.moved(name));
+                row.parent = row.parent.take().and_then(|parent| Some(ParentRef { name: names.moved(parent.name)?, ..parent }));
+            }
+            touched = true;
+        }
+
+        for placed in PLACED_BLOCKS {
+            let mut taken = 0;
+            for (at, layer) in layers.all().iter().enumerate().filter(|(_, layer)| layer.categories.contains(&placed.category())) {
+                let [block_name, palette_name] = placed.names(layer.kind);
+                let prints = edits.prints[at].rows(block_name);
+                let fits = prints.len().min(room(layer, block_name, taken));
+                taken += fits;
+                let palette_changed = edits.has(at, palette_name);
+                if !(palette_changed || other_maps[at] || edits.has(at, block_name)) {
+                    continue;
+                }
+                touched = true;
+                let palette = read_palette(layer, palette_name, "name");
+                if palette_changed {
+                    Arc::make_mut(&mut self.palettes).set(layer.source, placed.kind, palette.clone());
+                    out.parts = out.parts.or(ScenarioParts::PALETTES);
+                }
+
+                // The old rows, by their number in the block.
+                let old_prints = before.layers[at].prints.rows(block_name);
+                let mut slots: Vec<Option<PlacementSlot>> = vec![None; old_prints.len()];
+                let own = |row: &Placement| row.source == layer.source && row.kind == placed.kind && row.block_index < FIRST_COPIED_ROW;
+                for (slot, row) in before.placements.living().filter(|(_, row)| own(row)) {
+                    if let Some(place) = slots.get_mut(row.block_index as usize) {
+                        *place = Some(slot);
+                    }
+                }
+                let old_key = |(slot, print): (&Option<PlacementSlot>, &u64)| RowKey { print: *print, unique_id: slot.map_or(0, |slot| before.placements[slot].unique_id) };
+                let old: Vec<RowKey> = slots.iter().zip(old_prints).map(old_key).collect();
+                let block = layer.tag.root().field(block_name).and_then(|field| field.as_block());
+                let ids = block.map(unique_ids).unwrap_or_default();
+                let new: Vec<RowKey> = prints[..fits].iter().zip(ids).map(|(print, unique_id)| RowKey { print: *print, unique_id }).collect();
+                let found = match_rows(&old, &new, rules.unique_ids);
+
+                let mut left: Vec<Option<PlacementSlot>> = slots.clone();
+                let mut unplaced: Vec<Placement> = Vec::new();
+                let mut reader = block.map(|block| RowReader::new(layer.source, &maps[at], &self.bsps, block));
+                for (index, was) in found.iter().enumerate() {
+                    let block_index = index as u32;
+                    let slot = was.and_then(|was| slots[was]);
+                    let is_kept = !palette_changed && !other_maps[at] && was.is_some_and(|was| old[was].print == new[index].print);
+                    if let Some(slot) = slot.filter(|_| is_kept) {
+                        if rows[slot.at()].block_index != block_index {
+                            Arc::make_mut(&mut rows[slot.at()]).block_index = block_index;
+                        }
+                    } else {
+                        let element = block.and_then(|block| block.element(index));
+                        let Some((reader, element)) = reader.as_mut().zip(element) else { continue };
+                        let mut row = reader.placement(placed.kind, &palette, element, block_index);
+                        // The metadata's own copies stand in its place.
+                        if before.is_replaced_by_metadata(&row) {
+                            continue;
+                        }
+                        out.structure_rows |= row.id_source == Some(ObjectIdSource::Structure);
+                        let Some(slot) = slot else {
+                            unplaced.push(row);
+                            continue;
+                        };
+                        let held = &mut rows[slot.at()];
+                        if held.definition == row.definition {
+                            row.bounds = held.bounds;
+                        }
+                        *held = Arc::new(row);
+                    }
+                    if let Some(was) = *was {
+                        left[was] = None;
+                    }
+                }
+                for slot in left.into_iter().flatten() {
+                    let row = Arc::make_mut(&mut rows[slot.at()]);
+                    row.gone = true;
+                    out.structure_rows |= row.id_source == Some(ObjectIdSource::Structure);
+                }
+                for mut row in unplaced {
+                    // What an undo brings back is in the slot it had.
+                    match rows.iter().position(|held| held.gone && held.same_content(&row)) {
+                        Some(slot) => {
+                            row.bounds = rows[slot].bounds;
+                            rows[slot] = Arc::new(row);
+                        }
+                        None => rows.push(Arc::new(row)),
+                    }
+                }
+            }
+        }
+        if touched {
+            self.placements = Placements::in_blocks(rows, Arc::clone(&before.placements.kinds));
+        }
+        out
+    }
+
+    /// Halo 4: the merge of a BSP's `structure metadata` deletes the rows that
+    /// an earlier one left in the scenario.
+    fn is_replaced_by_metadata(&self, row: &Placement) -> bool {
+        let has_metadata = |bsp: BspIndex| self.bsps.get(usize::from(bsp)).is_some_and(|bsp| bsp.structure_metadata.is_some());
+        self.structure_meta.is_some() && row.id_source == Some(ObjectIdSource::Structure) && row.origin_bsp.is_some_and(has_metadata)
+    }
+
+    /// What an edit did to each placement, once per slot. `same_lists`: the
+    /// object names and the device groups are the same.
+    fn changed_placements(&self, after: &ScenarioModel, scale: ScaleEdit, same_lists: bool) -> Vec<PlacedChange> {
+        let mut changes = Vec::new();
+        for (slot, now) in (0..).map(PlacementSlot).zip(after.placements.rows.iter()) {
+            let was = self.placements.get(slot.at()).filter(|row| !row.gone);
+            let kind = match (was, now.gone) {
+                (None, true) => None,
+                (None, false) => Some(PlacedKind::Added),
+                (Some(_), true) => Some(PlacedKind::Gone),
+                (Some(was), false) if same_lists && Arc::ptr_eq(was, now) => None,
+                (Some(was), false) => self.placed_kind(was, after, now, scale),
+            };
+            changes.extend(kind.map(|kind| PlacedChange { slot, kind }));
+        }
+        changes
+    }
+
+    /// What became of a placement that still stands; `None`: nothing. Names
+    /// are the same by their text, whatever their numbers.
+    fn placed_kind(&self, was: &Placement, after: &ScenarioModel, now: &Placement, scale: ScaleEdit) -> Option<PlacedKind> {
+        let text = |model: &ScenarioModel, name: u16| model.object_names.get(usize::from(name)).map(|name| name.name.clone());
+        let parent = |model: &ScenarioModel, row: &Placement| {
+            row.parent.as_ref().map(|parent| (text(model, parent.name), parent.parent_marker.clone(), parent.connection_marker.clone()))
+        };
+        let same_parent = parent(self, was) == parent(after, now);
+        let same_device = self.is_same_device(was.device.as_ref(), after, now.device.as_ref());
+        if let Some(why) = was.why_rebuilt(now, same_parent, same_device) {
+            return Some(PlacedKind::Rebuilt(why));
+        }
+        if was.scale_or_one() != now.scale_or_one() {
+            match scale {
+                ScaleEdit::None => {}
+                ScaleEdit::Rebuild => return Some(PlacedKind::Rebuilt("scale")),
+                ScaleEdit::Transform => return Some(PlacedKind::Scaled),
+            }
+        }
+        if !was.stands_as(now) {
+            return Some(PlacedKind::Moved);
+        }
+        let same_name = was.name.map(|name| text(self, name)) == now.name.map(|name| text(after, name));
+        let same = same_name && was.block_index == now.block_index && was.editor_folder == now.editor_folder && was.editing_bsp == now.editing_bsp && was.scale.to_bits() == now.scale.to_bits();
+        (!same).then_some(PlacedKind::Data)
     }
 }
 
 // A model is built on a worker and handed back.
 const _: fn() = || {
-    fn send<T: Send>() {}
+    fn send<T: Send + Sync>() {}
     send::<ScenarioModel>();
 };
 
-/// The scenario's `structure bsps` block as backslash reference paths, in tag
-/// order. Elements whose reference is empty stay in the list as `None` so the
-/// panel's indices line up with the tag's.
-pub fn scenario_bsp_paths(scenario: &blam_tags::TagFile) -> Vec<Option<String>> {
-    let root = scenario.root();
-    let Some(block) = root
-        .field_path("structure bsps")
-        .and_then(|field| field.as_block())
-    else {
-        return Vec::new();
-    };
-    (0..block.len())
-        .map(|index| {
-            block
-                .element(index)
-                .and_then(|element| blam_tags::paths::tag_ref_path(&element, "structure bsp"))
-        })
-        .collect()
-}
+// ---------------------------------------------------------------------------
+// A scenario opened alone
 
 /// Rename every region and batch of a loaded model to one region — the shape the
 /// scenario composite wants, where each BSP is a single toggle.
 pub fn rebrand_model_region(
-    preview: &mut crate::models::models::LoadedRenderModel,
+    preview: &mut LoadedRenderModel,
     region_name: &str,
 ) {
     for batch in &mut preview.batches {
         region_name.clone_into(&mut batch.region_name);
         "default".clone_into(&mut batch.permutation_name);
     }
-    preview.regions = vec![crate::models::render_model_markers::RenderModelPreviewRegion {
+    preview.regions = vec![RenderModelPreviewRegion {
         name: region_name.to_owned(),
         permutations: vec!["default".to_owned()],
     }];
@@ -2156,88 +3250,210 @@ pub fn bsp_region_name(bsps: &[Option<String>], index: usize) -> String {
     if shared { reference.clone() } else { leaf }
 }
 
-
-/// A scenario opened on its own, at `path`: a composite of the structure
-/// BSPs in `selection` (indices into its `structure bsps`), each loaded
-/// render-only through `loader` and landing as one region, so the region
-/// list doubles as the per-BSP toggle. Nothing loads until something is
-/// selected: a campaign scenario's full BSP set is far too much to parse
-/// unasked. One BSP that will not read is noted, and the rest still show.
-pub fn scenario_object(
-    tag: &blam_tags::TagFile,
-    path: &str,
-    loader: Option<&crate::tag_files::tag_loader::TagLoader>,
-    selection: &[usize],
-) -> Result<crate::models::models::LoadedObject, String> {
-    use crate::geometry::derived_geometry::structure_bsp_geometry;
-    use crate::tag_files::object_load::load_guard::feature;
-    let bsps = scenario_bsp_paths(tag);
-    if bsps.is_empty() {
+/// A scenario opened on its own: a composite of the structure BSPs in
+/// `selection` (indices into [`ScenarioModel::bsps`]), each loaded
+/// render-only and landing as one region, so the region list doubles as the
+/// per-BSP toggle. Nothing loads until something is selected: a campaign
+/// scenario's full BSP set is far too much to parse unasked. One BSP that
+/// will not read is noted, and the rest still show.
+pub fn scenario_object(tags: &Tags, scenario: &ScenarioModel, selection: &[usize]) -> Result<LoadedObject, String> {
+    if scenario.bsps.is_empty() {
         return Err("This scenario lists no structure BSPs.".to_owned());
     }
-    let mut model = crate::models::models::LoadedRenderModel::default();
-    let mut notes = Vec::new();
-    if !selection.is_empty() {
-        let Some(loader) = loader else {
-            return Err("Scenario preview requires a loaded source.".to_owned());
-        };
-        model.bounds_min = [f32::INFINITY; 3];
-        model.bounds_max = [f32::NEG_INFINITY; 3];
-        for &index in selection {
-            let Some(Some(reference)) = bsps.get(index) else {
-                continue;
-            };
-            let read = || {
-                let tag = loader
-                    .load_once(reference, "scenario_structure_bsp", *b"sbsp")
-                    .map_err(|error| format!("Could not load {reference}: {error}"))?;
-                // Render only: no other layer is decoded, so none can fail.
-                structure_bsp_geometry(&tag, true, &mut Vec::new()).map_err(|error| format!("{reference}: {error}"))
-            };
-            match feature(&mut notes, reference, || Some(read())) {
-                Some(Ok(mut bsp)) => {
-                    rebrand_model_region(&mut bsp, &bsp_region_name(&bsps, index));
-                    crate::models::render_models_merge::merge_model_append(&mut model, &bsp);
+    let paths: Vec<Option<String>> = scenario.bsps.iter().map(|bsp| bsp.structure.as_ref().map(|structure| structure.path.clone())).collect();
+    let whole = LoadedRenderModel { game: Some(scenario.game), generation: Some(scenario.game.generation()), ..LoadedRenderModel::default() };
+    let mut whole = PlainMesh::new(whole);
+    for &index in selection {
+        let Some(structure) = scenario.bsps.get(index).and_then(|bsp| bsp.structure.as_ref()) else { continue };
+        // Render only: no other layer is decoded, so none can fail.
+        match structure_bsp_geometry(structure, true, tags) {
+            Ok(mut bsp) => {
+                rebrand_model_region(&mut bsp, &bsp_region_name(&paths, index));
+                if !append_bsp(&mut whole, bsp) {
+                    tags.note(format!("{}: it no longer fits beside the BSPs before it", structure.path));
                 }
-                Some(Err(error)) => notes.push(error),
-                None => {}
             }
+            Err(error) => tags.note(format!("{}: {error}", structure.path)),
         }
-        crate::models::render_models::zero_unreached_bounds(&mut model);
     }
-    let mut object = crate::models::models::LoadedObject::new(path.to_owned(), model, Vec::new());
-    object.scenario_bsps = bsps;
-    object.notes = notes;
-    Ok(object)
+    Ok(LoadedObject::of_mesh(&scenario.layers[0].key, whole.finish()))
+}
+
+/// Appends `bsp`, with materials of its own. `false`: its vertices or its
+/// materials no longer fit their numbers, and nothing was added.
+fn append_bsp(whole: &mut PlainMesh, bsp: LoadedRenderModel) -> bool {
+    let materials = whole.model.materials.len();
+    let Some(first_material) = u16::try_from(materials + bsp.materials.len()).ok().and(u16::try_from(materials).ok()) else { return false };
+    let Some(base) = whole.push_vertices(bsp.vertices.iter().copied()) else { return false };
+    for batch in bsp.batches {
+        let (start, count) = (batch.index_start as usize, batch.index_count as usize);
+        let indices = bsp.indices.get(start..start.saturating_add(count)).unwrap_or_default();
+        let material_index = batch.material_index.saturating_add(first_material);
+        whole.push_batch(base, indices.as_chunks::<3>().0.iter().copied(), RenderModelBatch { material_index, ..batch });
+    }
+    whole.model.materials.extend(bsp.materials);
+    whole.model.errors.extend(bsp.errors);
+    whole.model.regions.extend(bsp.regions);
+    true
 }
 
 #[cfg(test)]
 mod tests {
-    use blam_tags::game::GameId;
-    use blam_tags::test_kits::{definitions_root, kit_tags};
-
     use super::*;
-    use crate::tag_files::BackendTags;
+    use crate::tag_files::test_kits::kit;
+
+    #[test]
+    fn placement_keeps_node_orientations_only_when_the_flag_is_set() {
+        use blam_tags::TagFile;
+        use blam_tags::test_kits::definition;
+
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            let path = definition(&format!("{}/scenario.json", game.as_str()));
+            let mut tag = TagFile::new(&path).expect("scenario layout");
+            let add = |tag: &mut TagFile, path: &str| {
+                let mut root = tag.root_mut();
+                root.field_path_mut(path).expect("field").as_block_mut().expect("block").add_element();
+            };
+            let set = |tag: &mut TagFile, path: &str, value: TagFieldData| {
+                tag.root_mut().field_path_mut(path).expect("field").set(value).expect("value");
+            };
+            add(&mut tag, "scenery");
+            add(&mut tag, "scenery[0]/object data/node orientations");
+            let pose = "scenery[0]/object data/node orientations[0]";
+            set(&mut tag, &format!("{pose}/node count"), TagFieldData::ShortInteger(1));
+            add(&mut tag, &format!("{pose}/bit vector"));
+            let bit = match game {
+                GameId::Halo4 | GameId::Halo2Amp => TagFieldData::ByteInteger(1),
+                GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => TagFieldData::CharInteger(1),
+                GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => unreachable!(),
+            };
+            set(&mut tag, &format!("{pose}/bit vector[0]/data"), bit);
+            for _ in 0..4 {
+                add(&mut tag, &format!("{pose}/orientations"));
+            }
+            set(&mut tag, &format!("{pose}/orientations[3]/number"), TagFieldData::ShortInteger(i16::MAX));
+
+            let maps = LayerMaps { names: Arc::default(), folders: Arc::default(), bsps: None, device_groups: 0 };
+            for keep in [false, true] {
+                {
+                    let mut root = tag.root_mut();
+                    let mut field = root.field_path_mut("scenery[0]/object data").expect("object data");
+                    let mut object = field.as_struct_mut().expect("object data struct");
+                    assert_eq!(object.set_flags("placement flags", &["store orientations"], keep), 1, "{game:?}");
+                }
+                let block = tag.root().field("scenery").and_then(|field| field.as_block()).expect("scenery");
+                let mut reader = RowReader::new(PlacementSource::Scenario, &maps, &[], block);
+                let placement = reader.placement(ObjectType::Scenery, &[], block.element(0).expect("scenery row"), 0);
+                assert_eq!(placement.flags.store_orientations, keep, "{game:?}");
+                let w = placement.stored_pose.as_ref().and_then(|pose| pose.nodes.first()).map(|(_, rotation)| rotation.w);
+                assert_eq!(w, keep.then_some(1.0), "{game:?}");
+                assert_eq!(placement.stored_pose.is_some(), keep, "{game:?}");
+            }
+        }
+    }
+
+    fn row(kind: ObjectType, block_index: u32) -> Placement {
+        Placement {
+            kind,
+            definition: None,
+            palette: None,
+            name: None,
+            position: RealPoint3d::default(),
+            rotation: RealEulerAngles3d::default(),
+            scale: 0.0,
+            flags: PlacementFlags::default(),
+            stored_can_attach: BspMask::EMPTY,
+            manual_bsps: BspMask::EMPTY,
+            origin_bsp: None,
+            editing_bsp: None,
+            unique_id: block_index,
+            source: PlacementSource::Scenario,
+            editor_folder: None,
+            parent: None,
+            variant: None,
+            change_colors: None,
+            device: None,
+            multiplayer: None,
+            id_source: None,
+            bsp_policy: BspPolicy::Default,
+            stored_pose: None,
+            light_airprobe: None,
+            lightmap_policy: None,
+            light_channels: u32::MAX,
+            sound: None,
+            block_index,
+            bounds: None,
+            gone: false,
+        }
+    }
+
+    fn keys(rows: &[(u64, u32)]) -> Vec<RowKey> {
+        rows.iter().map(|&(print, unique_id)| RowKey { print, unique_id }).collect()
+    }
 
     /// Halo CE loads a level as Sapien opens it: the parent's placements only.
-    /// The control merges a10's children (x10's `pelican_astral`, x20's
-    /// `halo` ring), which the tag build's merge would place in the level.
+    /// The tag build's merge of a10's children would place x10's
+    /// `pelican_astral` and x20's `halo` ring in the level.
     #[test]
     fn halo1_level_leaves_child_scenarios_unmerged() {
-        let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
-        let k = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
-        let path = "levels\\a10\\a10";
-        let places = |m: &ScenarioModel, tag: &str| m.placements.iter().any(|p| p.definition.as_ref().is_some_and(|d| d.path == tag));
-        let (pelican, ring) = ("vehicles\\pelican\\pelican_astral", "scenery\\halo\\halo");
+        let Some(kit) = kit(GameId::HaloCe) else { return };
+        let level = ScenarioModel::load(&kit.tags(), "levels\\a10\\a10").expect("a10");
+        let places = |tag: &str| level.placements.living().any(|(_, row)| row.definition.as_ref().is_some_and(|definition| definition.path == tag));
+        assert_eq!(level.layers.len(), 1);
+        assert!(level.placements.living_count() > 0);
+        assert!(level.placements.living().all(|(_, row)| row.source == PlacementSource::Scenario));
+        assert!(!places("vehicles\\pelican\\pelican_astral") && !places("scenery\\halo\\halo"));
+    }
 
-        let level = scenario_load(&k, path).expect("a10");
-        assert!(level.merges.sources.is_empty(), "{:?}", level.merges.sources.iter().map(|s| &s.path).collect::<Vec<_>>());
-        assert!(level.placements.iter().all(|p| p.source == PlacementSource::Scenario));
-        assert!(!places(&level, pelican) && !places(&level, ring));
+    #[test]
+    fn a_row_is_known_by_its_id_wherever_it_moves() {
+        let old = keys(&[(10, 1), (20, 2), (30, 3)]);
+        // Deleted from the middle, and a new one at the end.
+        assert_eq!(match_rows(&old, &keys(&[(10, 1), (30, 3), (40, 4)]), true), [Some(0), Some(2), None]);
+        // Reordered, and one of them edited as well.
+        assert_eq!(match_rows(&old, &keys(&[(31, 3), (10, 1), (20, 2)]), true), [Some(2), Some(0), Some(1)]);
+        // Its id itself was edited: it is the one at its place.
+        assert_eq!(match_rows(&old, &keys(&[(10, 1), (21, 9), (30, 3)]), true), [Some(0), Some(1), Some(2)]);
+    }
 
-        let merged = scenario_load_with(&k, path, true).expect("a10 merged");
-        assert_eq!(merged.merges.sources.len(), 4);
-        assert!(places(&merged, pelican) && places(&merged, ring));
-        assert_eq!(merged.placements.iter().filter(|p| p.source == PlacementSource::Scenario).count(), level.placements.len());
+    #[test]
+    fn a_row_without_an_id_is_known_by_its_content() {
+        let old = keys(&[(10, 0), (20, 0), (30, 0)]);
+        assert_eq!(match_rows(&old, &keys(&[(30, 0), (10, 0), (20, 0)]), false), [Some(2), Some(0), Some(1)]);
+        assert_eq!(match_rows(&old, &keys(&[(10, 0), (25, 0), (30, 0)]), false), [Some(0), Some(1), Some(2)]);
+    }
+
+    /// Whatever has a slot keeps it, and every type stays together.
+    #[test]
+    fn pushed_and_deleted_rows_keep_the_creation_order() {
+        let (scenery, crates) = (ObjectType::Scenery, ObjectType::Crate);
+        let mut placements = Placements::new(vec![row(scenery, 0), row(scenery, 1), row(crates, 0)]);
+        assert_eq!(placements.push(row(scenery, FIRST_COPIED_ROW)), PlacementSlot(3));
+        placements.edit(PlacementSlot(0)).gone = true;
+        let slots = |placements: &Placements| placements.living().map(|(slot, _)| slot.0).collect::<Vec<_>>();
+        assert_eq!(slots(&placements), [1, 3, 2]);
+        assert_eq!((placements.living_count(), placements.slots()), (3, 4));
+        // The same from the rows alone, as an edit leaves them.
+        let again = Placements::in_blocks(placements.rows.to_vec(), Arc::clone(&placements.kinds));
+        assert_eq!(slots(&again), [1, 3, 2]);
+    }
+
+    /// An edit writes a layer's own numbers, not the merged ones.
+    #[test]
+    fn a_layer_finds_its_own_numbers() {
+        assert_eq!(own_number(&[Some(4), None, Some(7)], 7), Some(2));
+        assert_eq!(own_number(&[Some(4), None, Some(7)], 5), None);
+    }
+
+    /// H3 Sapien 0x1403EDD80: a row goes to the BSP it names, and one that
+    /// names none is used for a BSP without a row, emptied.
+    #[test]
+    fn cluster_data_stands_by_bsp() {
+        let tag = |path: &str| Some(TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: path.to_owned() });
+        let bsp = |path: &str| ScenarioBsp { structure: tag(path), ..ScenarioBsp::default() };
+        let data = |path: &str| ScenarioClusterData { bsp: tag(path), centroids: vec![RealPoint3d::default()], ..ScenarioClusterData::default() };
+        let ordered = order_cluster_data(vec![data("gone"), data("a")], &[bsp("a"), bsp("b")], GameId::Halo3);
+        let found: Vec<_> = ordered.iter().map(|row| (row.bsp.clone(), row.centroids.len())).collect();
+        assert_eq!(found, [(tag("a"), 1), (tag("b"), 0)]);
     }
 }

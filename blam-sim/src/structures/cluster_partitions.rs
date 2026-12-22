@@ -1,7 +1,6 @@
 //! Clusters within a sphere, found through portals (Ares
 //! `structures/cluster_partitions.cpp`, whose `cluster_partition_reconnect`
 //! calls `structure_clusters_in_sphere` from `structures/structures.cpp`).
-//! Owned by package E-D.
 //!
 //! An object, light or fog volume belongs to every cluster its bounding
 //! sphere reaches from the cluster holding its location: the walk crosses a
@@ -14,9 +13,9 @@
 use std::collections::HashMap;
 
 use blam_tags::game::GameId;
+use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::math::{RealPoint2d, RealPoint3d};
 
-use blam_tags::math::real_math::BoundingSphere;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::visibility::visibility_collection::{Portal, PortalGraph};
@@ -44,9 +43,10 @@ pub fn structure_clusters_in_sphere(g: &PortalGraph, start: ClusterReference, c:
     }
     let mut out = Vec::new();
     while let Some(cluster) = stack.pop() {
-        if out.len() < max {
-            out.push(cluster);
+        if out.len() >= max {
+            break;
         }
+        out.push(cluster);
         for next in g.seams.connected_cluster_references(cluster, false) {
             if marked.insert(next) {
                 stack.push(next);
@@ -55,7 +55,7 @@ pub fn structure_clusters_in_sphere(g: &PortalGraph, start: ClusterReference, c:
         let Some(b) = g.bsp(cluster.bsp) else { continue };
         let Some(k) = b.clusters.get(cluster.cluster as usize) else { continue };
         for &p in &k.portals {
-            let portal = &b.portals[p as usize];
+            let Some(portal) = b.portals.get(usize::from(p)) else { continue };
             let other = if portal.back == cluster.cluster { portal.front } else { portal.back };
             let next = ClusterReference { bsp: cluster.bsp, cluster: other };
             if !marked.contains(&next) && sphere_intersects_cluster_portal(portal, c, r) {
@@ -68,7 +68,7 @@ pub fn structure_clusters_in_sphere(g: &PortalGraph, start: ClusterReference, c:
 }
 
 /// Whether a sphere touches a portal (`sphere_intersects_cluster_portal_internal`,
-/// H3 MCC via Ares `structures.cpp:680`, ODST `0x140637620`): the centre lies
+/// H3 MCC via Ares `structures.cpp:680`, ODST `0x140637620`): the center lies
 /// within `r` of the portal's plane, the sphere meets the portal's bounding
 /// sphere, and the circle the sphere cuts from the plane meets the portal's
 /// polygon, tested in the plane's dominant projection.
@@ -112,7 +112,7 @@ pub(crate) fn project_point3d(p: RealPoint3d, axis: usize, sign: bool) -> RealPo
     RealPoint2d { x: v[m[0]], y: v[m[1]] }
 }
 
-/// Whether a circle meets a convex polygon: rejected only when the centre
+/// Whether a circle meets a convex polygon: rejected only when the center
 /// lies outside some edge by more than the radius (`convex_hull2d_test_circle`,
 /// H3 MCC `0x1804E0830`; ODST `0x140740020`).
 pub(crate) fn convex_hull2d_test_circle(points: &[RealPoint2d], p: RealPoint2d, radius: f32) -> bool {
@@ -139,7 +139,7 @@ pub(crate) fn convex_hull2d_test_circle(points: &[RealPoint2d], p: RealPoint2d, 
 /// `cluster_partitions.cpp:42`).
 pub const MAXIMUM_CLUSTERS_PER_OBJECT: usize = 256;
 
-/// How far an object's centre is raised when it lies in no cluster
+/// How far an object's center is raised when it lies in no cluster
 /// (`k_soft_surface_maximum_sink`, Ares `objects.cpp:636`; the retry in
 /// `object_reconnect_to_map`).
 pub const SOFT_SURFACE_MAXIMUM_SINK: f32 = 0.2;
@@ -149,7 +149,7 @@ pub fn engine_point(p: [f32; 3]) -> RealPoint3d {
     RealPoint3d { x: p[0], y: p[1], z: p[2] }
 }
 
-/// Where an object is looked for when its bounding sphere's centre is in
+/// Where an object is looked for when its bounding sphere's center is in
 /// no cluster (`object_reconnect_to_map`, the location it hands
 /// `cluster_partition_reconnect`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,10 +158,10 @@ pub enum ObjectLocationRetry {
     /// `0x8059F0` and halo2_tag_test `0x8733E0`:
     /// `scenario_location_from_point(object->bounding_sphere_center)`, and
     /// on no cluster again from the position `object_set_position` stores).
-    /// An elevator whose sphere centre sinks into the floor under it is
+    /// An elevator whose sphere center sinks into the floor under it is
     /// still found from its origin in the shaft.
     Position,
-    /// The centre raised [`SOFT_SURFACE_MAXIMUM_SINK`] (Ares
+    /// The center raised [`SOFT_SURFACE_MAXIMUM_SINK`] (Ares
     /// `objects.cpp:8417`, Halo 3 on).
     SoftSurfaceSink,
 }
@@ -171,7 +171,13 @@ impl ObjectLocationRetry {
     pub fn for_game(game: GameId) -> Self {
         match game {
             GameId::HaloCe | GameId::Halo2 => ObjectLocationRetry::Position,
-            _ => ObjectLocationRetry::SoftSurfaceSink,
+            GameId::Halo3
+            | GameId::Halo3Odst
+            | GameId::HaloReach
+            | GameId::Halo4
+            | GameId::Halo2Amp
+            | GameId::CampaignEvolved
+            | GameId::Halo5 => ObjectLocationRetry::SoftSurfaceSink,
         }
     }
 
@@ -183,21 +189,21 @@ impl ObjectLocationRetry {
         self == ObjectLocationRetry::SoftSurfaceSink
     }
 
-    /// The cluster an object with this sphere `centre` and `position` is
+    /// The cluster an object with this sphere `center` and `position` is
     /// located in, by `locate` (the cluster holding a point).
-    pub fn locate(self, locate: &dyn Fn([f32; 3]) -> Option<ClusterReference>, centre: [f32; 3], position: [f32; 3]) -> Option<ClusterReference> {
-        locate(centre).or_else(|| match self {
+    pub fn locate(self, locate: &dyn Fn([f32; 3]) -> Option<ClusterReference>, center: [f32; 3], position: [f32; 3]) -> Option<ClusterReference> {
+        locate(center).or_else(|| match self {
             ObjectLocationRetry::Position => locate(position),
-            ObjectLocationRetry::SoftSurfaceSink => locate([centre[0], centre[1], centre[2] + SOFT_SURFACE_MAXIMUM_SINK]),
+            ObjectLocationRetry::SoftSurfaceSink => locate([center[0], center[1], center[2] + SOFT_SURFACE_MAXIMUM_SINK]),
         })
     }
 }
 
 /// The cluster an object's stored location names: what `object_get_location`
 /// answers for it, and where its attached lights are looked for. By `retry`'s
-/// rule over the sphere's centre and the object's `position`; with `contact`
+/// rule over the sphere's center and the object's `position`; with `contact`
 /// (a sphere's contact cluster, `objects::objects::sphere_contact_cluster`)
-/// first as `object_find_initial_location` finds a new object: the centre,
+/// first as `object_find_initial_location` finds a new object: the center,
 /// else where the sphere touches the structure, else the position.
 pub fn object_stored_location(
     retry: ObjectLocationRetry,
@@ -222,7 +228,7 @@ pub struct ObjectPartition {
     pub location: HashMap<u32, ClusterReference>,
     /// Objects partitioned (instances sharing an object pick id are one).
     pub objects: usize,
-    /// Objects whose centre is in no cluster: listed nowhere.
+    /// Objects whose center is in no cluster: listed nowhere.
     pub outside: usize,
     /// Objects that reached more than [`MAXIMUM_CLUSTERS_PER_OBJECT`]
     /// clusters (the engine's "touched too many clusters").
@@ -256,7 +262,7 @@ pub struct ObjectGroup {
 
 /// Locate and list each of `groups` (`object_reconnect_to_map` →
 /// `cluster_partition_reconnect`): each starts from its
-/// [`object_stored_location`], and `reach(start, centre, radius, max)` gives
+/// [`object_stored_location`], and `reach(start, center, radius, max)` gives
 /// the clusters the sphere reaches from there, at most
 /// [`MAXIMUM_CLUSTERS_PER_OBJECT`].
 pub fn partition_object_groups(
@@ -330,7 +336,7 @@ mod tests {
     /// find an object that is only there.
     #[test]
     fn each_game_finds_an_object_in_its_own_order() {
-        const CENTRE: u16 = 1;
+        const CENTER: u16 = 1;
         const POSITION: u16 = 2;
         const RAISED: u16 = 3;
         const TOUCHED: u16 = 4;
@@ -340,7 +346,7 @@ mod tests {
             let at = |cluster: u16| holds.contains(&cluster).then_some(ClusterReference { bsp: 0, cluster });
             let locate = |p: [f32; 3]| {
                 at(if p == sphere.center {
-                    CENTRE
+                    CENTER
                 } else if p == position {
                     POSITION
                 } else {
@@ -348,25 +354,25 @@ mod tests {
                     RAISED
                 })
             };
-            let contact = |centre: [f32; 3], radius: f32| {
-                assert_eq!((centre, radius), (sphere.center, sphere.radius), "{game:?}");
+            let contact = |center: [f32; 3], radius: f32| {
+                assert_eq!((center, radius), (sphere.center, sphere.radius), "{game:?}");
                 at(TOUCHED)
             };
             let retry = ObjectLocationRetry::for_game(game);
             let contact = retry.finds_by_contact().then_some(&contact as &dyn Fn([f32; 3], f32) -> Option<ClusterReference>);
             object_stored_location(retry, contact, &locate, &sphere, position).map(|found| found.cluster)
         };
-        let gen3: &[u16] = &[CENTRE, TOUCHED, POSITION, RAISED];
+        let gen3: &[u16] = &[CENTER, TOUCHED, POSITION, RAISED];
         for (game, order) in [
-            (GameId::HaloCe, &[CENTRE, POSITION][..]),
-            (GameId::Halo2, &[CENTRE, POSITION]),
+            (GameId::HaloCe, &[CENTER, POSITION][..]),
+            (GameId::Halo2, &[CENTER, POSITION]),
             (GameId::Halo3, gen3),
             (GameId::Halo3Odst, gen3),
             (GameId::HaloReach, gen3),
             (GameId::Halo4, gen3),
             (GameId::Halo2Amp, gen3),
         ] {
-            let mut holds = vec![CENTRE, POSITION, RAISED, TOUCHED];
+            let mut holds = vec![CENTER, POSITION, RAISED, TOUCHED];
             for &next in order {
                 assert_eq!(find(game, &holds), Some(next), "{game:?} with {holds:?}");
                 holds.retain(|&place| place != next);

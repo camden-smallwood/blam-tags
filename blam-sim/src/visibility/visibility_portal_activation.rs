@@ -1,7 +1,6 @@
 //! Which portals are open: door portals from the zone set's `portal=>device
 //! mapping` (Halo 3, ODST) or the nearest door machine (Halo 2, Reach,
-//! Halo 4) (Ares `visibility/visibility_portal_activation.cpp`). Owned by
-//! package E-D.
+//! Halo 4) (Ares `visibility/visibility_portal_activation.cpp`).
 //!
 //! At BSP activation every portal is active
 //! (`portal_activation_initialize_for_new_structure_bsp`). A door machine
@@ -15,10 +14,10 @@
 //! Halo 2 also deactivates every `no-way` portal here, since its walk does
 //! not test the flag (H2 MCC `0x57E5B0`).
 
+use blam_tags::game::GameFamily;
 use blam_tags::math::RealPoint3d;
 
 use crate::scenario::scenario_constants::BspIndex;
-use blam_tags::game::GameFamily;
 use crate::structures::cluster_partitions::{sphere_intersects_cluster_portal, structure_clusters_in_sphere};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::visibility::visibility_collection::PortalGraph;
@@ -92,13 +91,14 @@ impl PortalActivity {
         let mut a = PortalActivity::all_open(g);
         match g.family {
             Some(GameFamily::Halo2 | GameFamily::Reach | GameFamily::Halo4) => {
-                for (bsp, portal, machine) in nearest_door_portal_owners(g, machines, false, |m| (m.center, m.radius)) {
-                    if let Some(i) = g.portal_flat_index(bsp, portal) {
+                let classic_h2 = g.family == Some(GameFamily::Halo2);
+                for (bsp, portal, machine) in nearest_door_portal_owners(g, machines, classic_h2, |m| (m.center, m.radius)) {
+                    if let Some(i) = g.portal_flat_index(bsp, portal).filter(|&i| a.is_active(i)) {
                         a.set(i, position(machine) != 0.0);
                     }
                 }
             }
-            _ => {
+            Some(GameFamily::Halo1 | GameFamily::Halo3) | None => {
                 for door in &g.doors {
                     let Some(id) = door.device_id else { continue };
                     let open = position(id) != 0.0;

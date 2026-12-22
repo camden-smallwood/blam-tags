@@ -1,25 +1,22 @@
 //! Reach's structure lighting info (`scenario_structure_lighting_info`,
-//! `stli`): its light definitions and instances after the tag postprocess,
-//! the runtime lights the game makes of them at BSP activation, and the
+//! `stli`): its light definitions and instances finished as at the tag's
+//! load, the runtime lights the game makes of them at BSP activation, and the
 //! analytical-light ids the lightmap records name.
 //!
 //! Sources:
-//! - group postprocess M `0x1402A6B20` (3-reach §3), faux
-//!   `structures/structure_lighting_definitions.cpp:131-143`
-//!   (`s_structure_lighting_info::structure_lighting_info_postprocess`,
-//!   tool `0x140DDD380`): every instance's `shader reference index` = NONE and
-//!   `has lens flare` = the flare reference resolved;
-//! - per-element postprocesses (not in the editor), faux `:27-112`
-//!   (definition tool `0x140DDD180`, instance `0x140DDD2A0`);
-//! - runtime lights: `lights_add_max_light_in_lighting_info` X `0x82B74B18`,
-//!   `lighting_info_light_place` X `0x82B74BA0`, M `0x140D620E0`; inline-light
-//!   parameters X `0x826A4C90`; lens flares at max lights X `0x82B7AED0`
-//!   (3-reach §3, 2-reach §7);
+//! - group load step `0x140647090`: every instance's `shader reference index`
+//!   = NONE, `has lens flare` = the flare reference resolved, spots moved back
+//!   to the apex of their cone;
+//! - per element: definition tool `0x140DDD180`, instance `0x140DDD2A0`
+//!   (Sapien `0x140646E90`, `0x140646FB0`);
+//! - runtime lights: `lights_add_max_light_in_lighting_info` 360
+//!   `0x82B74B18`, `lighting_info_light_place` 360 `0x82B74BA0`, MCC
+//!   `0x140D620E0`; inline-light parameters 360 `0x826A4C90`; lens flares at
+//!   max lights 360 `0x82B7AED0`;
 //! - analytical-light ids: `build_max_light_unique_id` /
-//!   `decode_max_light_unique_id` (faux `render/lightmap_sample.cpp`, tool
-//!   `0x141169A80`, `0x14116A820`), the `0xFFBEEF00 | sky` form
-//!   (`get_lightmap_analytical_light` X `0x826DF298`, M `0x14087D370`;
-//!   1-reach §3.6; faux `scenario_lightmap_definitions.cpp:141`).
+//!   `decode_max_light_unique_id` (tool `0x141169A80`, `0x14116A820`), the
+//!   `0xFFBEEF00 | sky` form (`get_lightmap_analytical_light` 360
+//!   `0x826DF298`, MCC `0x14087D370`).
 //!
 //! Loose kit tags hold the raw values and no `has lens flare` bit (m35_080:
 //! flags 0x2 on all 35 instances, 19 with a flare reference): tool saves them
@@ -28,13 +25,11 @@
 
 use blam_tags::TagStruct;
 use blam_tags::math::{RealBounds, RealPoint3d, RealRgbColor, RealVector3d};
-use blam_tags_definitions::runtime::fold;
+use blam_tags_definitions::runtime::{TagReference, fold};
 
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_zone_state::Level;
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
+use crate::tag_files::TagLoadError;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// `structure_lighting_generic_light_type_enum`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -108,6 +103,8 @@ pub struct GenericLightInstance {
     /// `definition index`; negative is none.
     pub definition_index: i32,
     pub shader_reference_index: i32,
+    /// Where the light's cone begins: for a spot behind the authored point by
+    /// the near attenuation's start.
     pub origin: RealPoint3d,
     pub forward: RealVector3d,
     pub up: RealVector3d,
@@ -124,7 +121,10 @@ pub struct GenericLightInstance {
     pub lens_flare_reference: Option<TagReference>,
 }
 
-/// A BSP's `stli` after the postprocess.
+/// A BSP's `stli`, finished: units of the world, radians, intensities, fade
+/// distances and the apex of every spot. The scenario's BSP row names it; one
+/// without a reference has no lighting info, whatever the BSP itself names
+/// (`0x14042E7E0`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StructureLightingInfo {
     pub definitions: Vec<GenericLightDefinition>,
@@ -136,31 +136,59 @@ impl StructureLightingInfo {
     pub fn definition_of(&self, instance: &GenericLightInstance) -> Option<&GenericLightDefinition> {
         usize::try_from(instance.definition_index).ok().and_then(|d| self.definitions.get(d))
     }
+
+    fn read(root: &TagStruct<'_>) -> Self {
+        let mut info = StructureLightingInfo {
+            definitions: root.elements("generic light definitions").iter().map(generic_light_definition_read).collect(),
+            instances: root.elements("generic light instances").iter().map(generic_light_instance_read).collect(),
+        };
+        info.definitions.iter_mut().for_each(generic_light_definition_postprocess);
+        info.instances.iter_mut().for_each(generic_light_instance_postprocess);
+        structure_lighting_info_group_postprocess(&mut info);
+        info
+    }
 }
 
-fn flag_set(s: &TagStruct<'_>, field: &str) -> Vec<String> {
-    s.read_flag_names(field).unwrap_or_default().iter().map(|(_, n)| fold(n)).collect()
+impl RuntimeTag for StructureLightingInfo {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        Ok(Self::read(&cx.own()?.root()))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let names: usize = self
+            .instances
+            .iter()
+            .flat_map(|i| [&i.user_control, &i.shader_reference, &i.gel_reference, &i.lens_flare_reference])
+            .flatten()
+            .map(|reference| reference.path.capacity())
+            .sum();
+        names
+            + self.definitions.capacity() * size_of::<GenericLightDefinition>()
+            + self.instances.capacity() * size_of::<GenericLightInstance>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
 }
 
-fn enum_folded(s: &TagStruct<'_>, field: &str) -> Option<String> {
-    s.read_enum_name(field).map(|n| fold(&n))
-}
-
-fn rgb(s: &TagStruct<'_>, field: &str) -> RealRgbColor {
-    s.read_rgb(field)
+fn reference(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
+    s.reference(name).map(|r| TagReference { group: Some(r.group), path: r.name.to_owned() })
 }
 
 /// A definition as stored.
-pub fn generic_light_definition_read(e: &TagStruct<'_>) -> GenericLightDefinition {
-    let set = flag_set(e, "flags");
-    let has = |n: &str| set.contains(&fold(n));
-    let light_type = match enum_folded(e, "type").as_deref() {
-        Some("spot") => GenericLightType::Spot,
-        Some("directional") => GenericLightType::Directional,
+fn generic_light_definition_read(e: &TagStruct<'_>) -> GenericLightDefinition {
+    let has = |option: &str| e.has_flag("flags", option);
+    let light_type = match fold(&e.option("type")).as_str() {
+        "spot" => GenericLightType::Spot,
+        "directional" => GenericLightType::Directional,
         _ => GenericLightType::Omni,
     };
-    let shape = match enum_folded(e, "shape").as_deref() {
-        Some("circle") => GenericLightShape::Circle,
+    let shape = match fold(&e.option("shape")).as_str() {
+        "circle" => GenericLightShape::Circle,
         _ => GenericLightShape::Rectangle,
     };
     GenericLightDefinition {
@@ -173,31 +201,30 @@ pub fn generic_light_definition_read(e: &TagStruct<'_>) -> GenericLightDefinitio
             has_clipping_planes: has("has clipping planes"),
         },
         shape,
-        color: rgb(e, "color"),
-        intensity: e.read_real("intensity").unwrap_or(0.0),
-        hotspot_size: e.read_real("hotspot size").unwrap_or(0.0),
-        hotspot_cutoff_size: e.read_real("hotspot cutoff size").unwrap_or(0.0),
-        hotspot_falloff_speed: e.read_real("hotspot falloff speed").unwrap_or(0.0),
+        color: e.read_rgb("color"),
+        intensity: e.real("intensity"),
+        hotspot_size: e.real("hotspot size"),
+        hotspot_cutoff_size: e.real("hotspot cutoff size"),
+        hotspot_falloff_speed: e.real("hotspot falloff speed"),
         near_attenuation_bounds: e.read_real_bounds("near attenuation bounds"),
         far_attenuation_bounds: e.read_real_bounds("far attenuation bounds"),
-        aspect: e.read_real("aspect").unwrap_or(0.0),
+        aspect: e.real("aspect"),
     }
 }
 
 /// An instance as stored.
-pub fn generic_light_instance_read(e: &TagStruct<'_>) -> GenericLightInstance {
-    let set = flag_set(e, "screen space specular");
-    let has = |n: &str| set.contains(&fold(n));
-    let bungie_light_type = match enum_folded(e, "bungie light type").as_deref() {
-        Some("uberlight") => BungieLightType::UberLight,
-        Some("inlinedlight") => BungieLightType::InlinedLight,
-        Some("screenspacelight") => BungieLightType::ScreenSpaceLight,
-        Some("rerenderlights") => BungieLightType::RerenderLights,
+fn generic_light_instance_read(e: &TagStruct<'_>) -> GenericLightInstance {
+    let has = |option: &str| e.has_flag("screen space specular", option);
+    let bungie_light_type = match fold(&e.option("bungie light type")).as_str() {
+        "uberlight" => BungieLightType::UberLight,
+        "inlinedlight" => BungieLightType::InlinedLight,
+        "screenspacelight" => BungieLightType::ScreenSpaceLight,
+        "rerenderlights" => BungieLightType::RerenderLights,
         _ => BungieLightType::DefaultLightmapLight,
     };
     GenericLightInstance {
-        definition_index: e.read_int_any("definition index").map_or(-1, |v| v as i32),
-        shader_reference_index: e.read_int_any("shader reference index").map_or(-1, |v| v as i32),
+        definition_index: e.int_or("definition index", -1) as i32,
+        shader_reference_index: e.int_or("shader reference index", -1) as i32,
         origin: e.read_point3d("origin"),
         forward: e.read_vec3("forward"),
         up: e.read_vec3("up"),
@@ -208,26 +235,26 @@ pub fn generic_light_instance_read(e: &TagStruct<'_>) -> GenericLightInstance {
             rain_volume: has("rain volume"),
             has_lens_flare: has("has lens flare"),
         },
-        bounce_light_control: e.read_real("bounce light control").unwrap_or(0.0),
-        light_volume_distance: e.read_real("light volume distance").unwrap_or(0.0),
-        light_volume_intensity_scalar: e.read_real("light volume intensity scalar").unwrap_or(0.0),
-        fade_out_distance: e.read_real("fade out distance").unwrap_or(0.0),
-        fade_start_distance: e.read_real("fade start distance").unwrap_or(0.0),
-        user_control: tag_ref_field(e, "user control"),
-        shader_reference: tag_ref_field(e, "shader reference"),
-        gel_reference: tag_ref_field(e, "gel reference"),
-        lens_flare_reference: tag_ref_field(e, "lens flare reference"),
+        bounce_light_control: e.real("bounce light control"),
+        light_volume_distance: e.real("light volume distance"),
+        light_volume_intensity_scalar: e.real("light volume intensity scalar"),
+        fade_out_distance: e.real("fade out distance"),
+        fade_start_distance: e.real("fade start distance"),
+        user_control: reference(e, "user control"),
+        shader_reference: reference(e, "shader reference"),
+        gel_reference: reference(e, "gel reference"),
+        lens_flare_reference: reference(e, "lens flare reference"),
     }
 }
 
 /// `k_degrees_to_radians`.
 const DEGREES_TO_RADIANS: f32 = std::f32::consts::PI / 180.0;
-/// Centimetres to world units, as the tool writes it (`0.0099999998f`).
-const CENTIMETRES: f32 = 0.01;
+/// Centimeters to world units, as the tool writes it (`0.0099999998f`).
+const CENTIMETERS: f32 = 0.01;
 
 /// `s_structure_lighting_generic_light_definition::postprocess_proc` (tool
-/// `0x140DDD180`, faux `:27-85`).
-pub fn generic_light_definition_postprocess(d: &mut GenericLightDefinition, for_editor: bool) {
+/// `0x140DDD180`).
+fn generic_light_definition_postprocess(d: &mut GenericLightDefinition) {
     if !d.flags.light_version_1 {
         d.flags.light_version_1 = true;
         if !d.flags.use_far_attenuation {
@@ -246,12 +273,9 @@ pub fn generic_light_definition_postprocess(d: &mut GenericLightDefinition, for_
     if d.hotspot_falloff_speed == 0.0 {
         d.hotspot_falloff_speed = 5.0;
     }
-    if for_editor {
-        return;
-    }
     for b in [&mut d.near_attenuation_bounds, &mut d.far_attenuation_bounds] {
-        b.lower *= CENTIMETRES;
-        b.upper *= CENTIMETRES;
+        b.lower *= CENTIMETERS;
+        b.upper *= CENTIMETERS;
     }
     match d.light_type {
         GenericLightType::Spot => {
@@ -259,23 +283,20 @@ pub fn generic_light_definition_postprocess(d: &mut GenericLightDefinition, for_
             d.hotspot_cutoff_size *= DEGREES_TO_RADIANS;
         }
         GenericLightType::Directional => {
-            d.hotspot_size *= CENTIMETRES;
-            d.hotspot_cutoff_size *= CENTIMETRES;
+            d.hotspot_size *= CENTIMETERS;
+            d.hotspot_cutoff_size *= CENTIMETERS;
         }
         GenericLightType::Omni => {}
     }
 }
 
 /// `s_structure_lighting_generic_light_instance::postprocess_proc` (tool
-/// `0x140DDD2A0`, faux `:87-112`). `lightmap_light_preview_mode` (which
-/// turns bake-only and uber lights into screen-space ones) is taken as off.
-pub fn generic_light_instance_postprocess(i: &mut GenericLightInstance, for_editor: bool) {
+/// `0x140DDD2A0`). `lightmap_light_preview_mode` (which turns bake-only and
+/// uber lights into screen-space ones) is taken as off.
+fn generic_light_instance_postprocess(i: &mut GenericLightInstance) {
     if !i.flags.version_1_instances {
         i.flags.version_1_instances = true;
         i.bounce_light_control = 1.0;
-    }
-    if for_editor {
-        return;
     }
     if i.fade_out_distance == 0.0 && i.fade_start_distance == 0.0 {
         i.fade_out_distance = 255.0;
@@ -284,33 +305,25 @@ pub fn generic_light_instance_postprocess(i: &mut GenericLightInstance, for_edit
     i.flags.rain_volume = i.light_volume_distance > 0.0 && i.light_volume_intensity_scalar > 0.0;
 }
 
-/// The group postprocess's per-instance part (M `0x1402A6B20`, faux
-/// `:131-143`), run on every load: the shader index cleared (rebuilt for
-/// screen-space lights, whose shaders this crate does not load) and `has
-/// lens flare` from the flare reference.
-pub fn structure_lighting_info_group_postprocess(info: &mut StructureLightingInfo) {
-    for i in &mut info.instances {
+/// The group's load step (`0x140647090`): the shader index cleared (rebuilt
+/// for screen-space lights, whose shaders this crate does not load), `has lens
+/// flare` from the flare reference, and every spot moved back along its axis
+/// by the near attenuation's start (loop `0x1406478A0`-`0x14064790E`): the
+/// authored point is where its light begins, the cone's apex lies behind it.
+fn structure_lighting_info_group_postprocess(info: &mut StructureLightingInfo) {
+    let StructureLightingInfo { definitions, instances } = info;
+    for i in instances {
         i.shader_reference_index = -1;
         i.flags.has_lens_flare = i.lens_flare_reference.is_some();
+        let definition = usize::try_from(i.definition_index).ok().and_then(|d| definitions.get(d));
+        if let Some(spot) = definition.filter(|d| d.light_type == GenericLightType::Spot) {
+            // The light looks along −up.
+            let near = spot.near_attenuation_bounds.lower;
+            i.origin.x += i.up.i * near;
+            i.origin.y += i.up.j * near;
+            i.origin.z += i.up.k * near;
+        }
     }
-}
-
-/// A `stli` root read and postprocessed as a load does (`for_editor` skips
-/// the per-element steps the editor skips).
-pub fn structure_lighting_info_read(root: TagStruct<'_>, for_editor: bool) -> StructureLightingInfo {
-    let block = |name: &str| root.field(name).and_then(|f| f.as_block());
-    let mut info = StructureLightingInfo {
-        definitions: block("generic light definitions").map(|b| b.iter().map(|e| generic_light_definition_read(&e)).collect()).unwrap_or_default(),
-        instances: block("generic light instances").map(|b| b.iter().map(|e| generic_light_instance_read(&e)).collect()).unwrap_or_default(),
-    };
-    for d in &mut info.definitions {
-        generic_light_definition_postprocess(d, for_editor);
-    }
-    for i in &mut info.instances {
-        generic_light_instance_postprocess(i, for_editor);
-    }
-    structure_lighting_info_group_postprocess(&mut info);
-    info
 }
 
 // ---------------------------------------------------------------- ids
@@ -328,7 +341,7 @@ pub fn decode_max_light_unique_id(id: i32) -> (BspIndex, u32) {
     (!((id >> 24) as u8), id & 0x00FF_FFFF)
 }
 
-/// What an `analytical light index` names (1-reach §3.6).
+/// What an `analytical light index` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalyticalLightIndex {
     /// 0: no analytical light. A probe with 0 zeroes its sun visibility; an
@@ -362,7 +375,7 @@ impl AnalyticalLightIndex {
 // ---------------------------------------------------------------- runtime lights
 
 /// What a created max light does, by its `bungie light type`
-/// (`fade_and_process_highest_priority_visible_lights` X `0x826A4280`).
+/// (`fade_and_process_highest_priority_visible_lights` 360 `0x826A4280`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaxLightKind {
     /// Type 0, created only for its rain volume or lens flare: lights
@@ -378,7 +391,7 @@ pub enum MaxLightKind {
     Rerender,
 }
 
-/// An inline light's parameters (X `0x826A4C90`).
+/// An inline light's parameters (360 `0x826A4C90`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InlineLightParameters {
     /// `far attenuation bounds` after the postprocess.
@@ -403,16 +416,17 @@ pub struct MaxLight {
     pub forward: RealVector3d,
     /// (−`up`) × `forward`.
     pub up: RealVector3d,
-    /// Definition colour × intensity (`light_update_max_light`); black when
+    /// Definition color × intensity (`light_update_max_light`); black when
     /// the definition is missing.
     pub color: RealRgbColor,
     pub light_type: GenericLightType,
     /// The `user control` light tag `light_new_unattached` receives.
     pub user_control: Option<TagReference>,
-    /// `lens flare reference`: shown whatever the kind (X `0x82B7AED0`).
+    /// `lens flare reference`: shown whatever the kind (360 `0x82B7AED0`).
     pub lens_flare: Option<TagReference>,
-    /// Where the flare is created: the origin, moved along `forward` by the
-    /// near attenuation minimum for a spot.
+    /// Where the flare is created (`0x1410A2B60`): the origin, moved along
+    /// `forward` by the near attenuation minimum for a spot, which is the
+    /// authored point.
     pub lens_flare_position: RealPoint3d,
     pub fade_out_distance: f32,
     pub fade_start_distance: f32,
@@ -430,12 +444,12 @@ pub fn inline_light_parameters(d: &GenericLightDefinition) -> InlineLightParamet
 }
 
 /// Whether an instance becomes a runtime light: `bungie light type ≠ 0`, or
-/// `rain volume`, or `has lens flare` (X `0x82B74BA0`).
+/// `rain volume`, or `has lens flare` (360 `0x82B74BA0`).
 pub fn creates_max_light(i: &GenericLightInstance) -> bool {
     i.bungie_light_type != BungieLightType::DefaultLightmapLight || i.flags.rain_volume || i.flags.has_lens_flare
 }
 
-/// `lights_add_max_light_in_lighting_info(bsp)` (X `0x82B74B18`, M
+/// `lights_add_max_light_in_lighting_info(bsp)` (360 `0x82B74B18`, MCC
 /// `0x140D620E0`; `debug_load_lighting_info_lights` is 1 in MCC).
 pub fn lights_add_max_light_in_lighting_info(bsp: BspIndex, info: &StructureLightingInfo) -> Vec<MaxLight> {
     let mut out = Vec::new();
@@ -485,12 +499,12 @@ pub fn lights_add_max_light_in_lighting_info(bsp: BspIndex, info: &StructureLigh
     out
 }
 
-/// An uber light as an analytical light (`get_lightmap_analytical_light` X
-/// `0x826DF298`): `(position or direction, colour, directional)`. A
-/// `directional` definition (enum value 2, R1 §3.6's "type 2") gives the
-/// light's forward (−`up`); omni and spot (0, 1) give the origin. The colour
-/// is definition colour × intensity; R1 §3.6 reads it as de-gamma'd first,
-/// and that curve is not applied here `[inferred: not read]`.
+/// An uber light as an analytical light (`get_lightmap_analytical_light` 360
+/// `0x826DF298`): `(position or direction, color, directional)`. A
+/// `directional` definition (enum value 2) gives the light's forward (−`up`);
+/// omni and spot (0, 1) give the origin. The color is definition color ×
+/// intensity; the 360 build seems to take the gamma off the color first, and
+/// that curve is not applied here `[inferred: not read]`.
 pub fn uber_light(info: &StructureLightingInfo, instance: u32) -> Option<([f32; 3], [f32; 3], bool)> {
     let i = info.instances.get(instance as usize)?;
     let d = info.definition_of(i)?;
@@ -502,20 +516,6 @@ pub fn uber_light(info: &StructureLightingInfo, instance: u32) -> Option<([f32; 
         [i.origin.x, i.origin.y, i.origin.z]
     };
     Some((v, [d.color.red * d.intensity, d.color.green * d.intensity, d.color.blue * d.intensity], directional))
-}
-
-/// Each active BSP's `structure lighting_info`, read and postprocessed as
-/// the game loads it.
-pub fn reach_lighting_info_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<(BspIndex, StructureLightingInfo)> {
-    let mut out = Vec::new();
-    for b in &level.bsps {
-        let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.lighting_info.as_ref()) else { continue };
-        match p.read_reference_shared(r) {
-            Ok(t) => out.push((b.index, structure_lighting_info_read(t.root(), false))),
-            Err(e) => warnings.push(format!("structure lighting info {}: {e}", r.path)),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -539,64 +539,53 @@ mod tests {
     }
 
     #[test]
-    fn definitions_convert_once_by_type() {
+    fn old_definitions_convert_by_type() {
         for (t, s) in [(GenericLightType::Spot, 0.025), (GenericLightType::Omni, 0.003), (GenericLightType::Directional, 0.005)] {
             let mut d = def(t, None);
-            generic_light_definition_postprocess(&mut d, true);
+            generic_light_definition_postprocess(&mut d);
             assert!(close(d.intensity, 10.0 * 125.786_16 * s), "{t:?} {}", d.intensity);
             assert!(d.flags.light_version_1 && d.flags.use_far_attenuation && d.flags.inverse_squared_falloff);
             assert_eq!(d.hotspot_falloff_speed, 5.0);
-            // Editor: units untouched.
-            assert_eq!(d.far_attenuation_bounds, RealBounds { lower: 900.0, upper: 4000.0 });
-            // A second pass does not scale again.
-            let before = d.intensity;
-            generic_light_definition_postprocess(&mut d, true);
-            assert_eq!(d.intensity, before);
+            // 900 and 4000 centimeters.
+            assert!(close(d.far_attenuation_bounds.lower, 9.0) && close(d.far_attenuation_bounds.upper, 40.0));
         }
-    }
-
-    #[test]
-    fn far_attenuation_starts_at_a_large_near_maximum() {
-        let mut a = def(GenericLightType::Omni, Some(1200.0));
-        generic_light_definition_postprocess(&mut a, true);
-        assert_eq!(a.far_attenuation_bounds.lower, 1200.0);
-        let mut b = def(GenericLightType::Omni, Some(800.0));
-        generic_light_definition_postprocess(&mut b, true);
-        assert_eq!(b.far_attenuation_bounds.lower, 900.0);
-        // Not for the editor: centimetres to world units, spot degrees to
-        // radians, directional hotspot × 0.01.
-        let mut s = def(GenericLightType::Spot, None);
-        generic_light_definition_postprocess(&mut s, false);
-        assert!(close(s.far_attenuation_bounds.upper, 40.0));
-        assert!(close(s.near_attenuation_bounds.lower, 1.0));
-        assert!(close(s.hotspot_size, std::f32::consts::FRAC_PI_3));
-        let mut d = def(GenericLightType::Directional, None);
-        generic_light_definition_postprocess(&mut d, false);
-        assert!(close(d.hotspot_size, 0.6));
-        // An already-converted definition keeps its far bounds.
+        // One already converted keeps its intensity and far bounds.
         let mut v = def(GenericLightType::Omni, None);
         v.flags.light_version_1 = true;
-        generic_light_definition_postprocess(&mut v, true);
+        generic_light_definition_postprocess(&mut v);
         assert_eq!(v.far_attenuation_bounds, RealBounds::default());
         assert_eq!(v.intensity, 10.0);
     }
 
     #[test]
+    fn far_attenuation_starts_at_a_large_near_maximum() {
+        for (near, far) in [(1200.0, 12.0), (800.0, 9.0)] {
+            let mut d = def(GenericLightType::Omni, Some(near));
+            generic_light_definition_postprocess(&mut d);
+            assert!(close(d.far_attenuation_bounds.lower, far));
+        }
+        // Centimeters to world units, spot degrees to radians, directional
+        // hotspot × 0.01.
+        let mut s = def(GenericLightType::Spot, None);
+        generic_light_definition_postprocess(&mut s);
+        assert!(close(s.near_attenuation_bounds.lower, 1.0));
+        assert!(close(s.hotspot_size, std::f32::consts::FRAC_PI_3));
+        let mut d = def(GenericLightType::Directional, None);
+        generic_light_definition_postprocess(&mut d);
+        assert!(close(d.hotspot_size, 0.6));
+    }
+
+    #[test]
     fn instances_get_fade_defaults_and_rain_volumes() {
         let mut i = GenericLightInstance { light_volume_distance: 2.0, light_volume_intensity_scalar: 1.0, ..GenericLightInstance::default() };
-        generic_light_instance_postprocess(&mut i, false);
+        generic_light_instance_postprocess(&mut i);
         assert_eq!((i.fade_out_distance, i.fade_start_distance), (255.0, 200.0));
         assert!(i.flags.rain_volume && i.flags.version_1_instances);
         assert_eq!(i.bounce_light_control, 1.0);
         let mut j = GenericLightInstance { fade_out_distance: 50.0, light_volume_distance: 2.0, ..GenericLightInstance::default() };
-        generic_light_instance_postprocess(&mut j, false);
+        generic_light_instance_postprocess(&mut j);
         assert_eq!((j.fade_out_distance, j.fade_start_distance), (50.0, 0.0));
         assert!(!j.flags.rain_volume);
-        // The editor stops after the version step.
-        let mut k = GenericLightInstance { light_volume_distance: 2.0, light_volume_intensity_scalar: 1.0, ..GenericLightInstance::default() };
-        generic_light_instance_postprocess(&mut k, true);
-        assert_eq!(k.fade_out_distance, 0.0);
-        assert!(!k.flags.rain_volume);
     }
 
     #[test]
@@ -635,8 +624,10 @@ mod tests {
         let l = &lights[0];
         assert_eq!(l.lens_flare.as_ref(), Some(&flare));
         assert_eq!(l.forward, RealVector3d { i: 0.0, j: 0.0, k: -1.0 });
-        // The spot's flare sits 3 units along −up.
-        assert_eq!(l.lens_flare_position, RealPoint3d { x: 0.0, y: 0.0, z: -3.0 });
+        // The spot's cone begins 3 units behind the authored point, where its
+        // flare stays.
+        assert_eq!(l.origin, RealPoint3d { x: 0.0, y: 0.0, z: 3.0 });
+        assert_eq!(l.lens_flare_position, RealPoint3d { x: 0.0, y: 0.0, z: 0.0 });
         assert_eq!(l.color, RealRgbColor { red: 2.0, green: 1.0, blue: 0.0 });
         assert_eq!(decode_max_light_unique_id(l.unique_id), (1, 1));
     }

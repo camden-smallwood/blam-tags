@@ -1,14 +1,15 @@
-//! Instance imposters, Reach and Halo 4: what the BSP connect builds from a
-//! structure BSP's `instance imposters` tag (`iimz`), so a renderer can draw
-//! each instance's imposter past its `imposter transition complete distance`
-//! (package W8). Ares has no counterpart (Halo 3 has no instance imposters);
-//! Reach's source names the file `omaha\structures\instance_imposter_definitions.cpp`.
+//! Instance imposters, Reach, Halo 4 and Halo 2 Anniversary: what the BSP
+//! connect builds from a structure BSP's `instance imposters` tag (`iimz`), so
+//! a renderer can draw each instance's imposter past its `imposter transition
+//! complete distance`. Ares has no counterpart (Halo 3 has no instance
+//! imposters); Reach's source names the file
+//! `omaha\structures\instance_imposter_definitions.cpp`.
 //!
-//! Addresses: X = Reach's 360 `haloreach_tag_debug.xex` (2011-07-07,
-//! symbolled), read for this package. Halo 4 shares the tag layout (its
-//! `blofeld\structures\instance_imposter_definitions.cpp`); its builder was
-//! not read (W1 owns its database) and is taken to be Reach's but where
-//! named below `[inferred]`.
+//! Addresses: X = Reach's Xbox 360 `haloreach_tag_debug.xex` (2011-07-07,
+//! symbolled). Halo 4 shares the tag layout (its
+//! `blofeld\structures\instance_imposter_definitions.cpp`); its matcher, its
+//! last step and its draw were read, the rest of its builder is taken to be
+//! Reach's.
 //!
 //! # When the build runs (`structure_bsp_build_instance_imposter_resources` X `0x833BFEF8`)
 //!
@@ -21,13 +22,13 @@
 //!
 //! # The build (`s_instance_imposter_builder::build` X `0x833BFAE8`)
 //!
-//! 1. `decompress_instance_imposter_raw_geometry` (X `0x833BC988`): with
-//!    the tag's flag `raw geometry compressed` and as many compression
-//!    infos and raw-data elements as meshes, every raw vertex position of
-//!    mesh `m` becomes `p · scale + offset` of compression info `m`, read
-//!    as the optimized layout (a float4 scale at +4, a float4 offset at
-//!    +20). The kit's tags all clear that flag (they set `use raw instance
-//!    imposter verts`): the raw positions are world positions.
+//! 1. `decompress_instance_imposter_raw_geometry` (X `0x833BC988`), done here
+//!    when the tag is read: with the tag's flag `raw geometry compressed` and
+//!    as many compression infos and raw-data elements as meshes, every raw
+//!    vertex position of mesh `m` becomes `p · scale + offset` of compression
+//!    info `m`, read as the optimized layout (a float4 scale at +4, a float4
+//!    offset at +20). The kit's tags all clear that flag (they set `use raw
+//!    instance imposter verts`): the raw positions are world positions.
 //! 2. Per instance group, per member (`initialize_group` X `0x833BD248`):
 //!    the member's imposter is found by
 //!    `find_matching_instance_in_imposter_tag` (X `0x833BDB30`, inlined in
@@ -36,8 +37,8 @@
 //!    whose `transform checksum` is the instance's `checksum`, or whose
 //!    `position` lies within 3 wu of the instance's (only when the tag holds
 //!    as many `instances` as `instance checksums`). Halo 4 also requires the
-//!    instance's `checksum` to be non-zero for the checksum half (W1c: M
-//!    `sub_14039E140`, X midnight `0x8322AFF8`); Reach's matcher has no such
+//!    instance's `checksum` to be non-zero for the checksum half (M
+//!    `0x14039E140`, 360 `midnight` `0x8322AFF8`); Reach's matcher has no such
 //!    guard in either build (both read above), so a zero checksum on both
 //!    sides matches there. Its `instances` element
 //!    gives the mesh (`group index`, NONE: no match) and the subpart; the
@@ -48,8 +49,8 @@
 //!    (never matched) or keep the checksum's; policy 4 (`none`) and 5
 //!    (`never`) draw nothing, any other draws the **rainbow box**: eight
 //!    corners of the unit cube (X `0x852F2240`) shrunk to 85% about the
-//!    centre of the instance's compression bounds and placed by its matrix,
-//!    colour `0x00808080` (an exponent byte of 0: black), strip X
+//!    center of the instance's compression bounds and placed by its matrix,
+//!    color `0x00808080` (an exponent byte of 0: black), strip X
 //!    `0x852F2204`.
 //! 4. `align_instance_imposters_to_instances` (X `0x833BD0A8`): a matched
 //!    imposter whose checksum `imposter version` is below 1, or whose
@@ -61,7 +62,7 @@
 //!    position (UHenDN3 against the group's bounds) and its `color` dword
 //!    unchanged; Reach MCC Tool `0x140BDDE90` likewise copies the dword
 //!    from source vertex `+12` without interpreting it. `HDR scaler` is
-//!    not read. The colour is ARGB: the shader
+//!    not read. The color is ARGB: the shader
 //!    reads `rgb · 2^(a · 63.75 − 31.75)` for a polygon, `(u, v, tile, √(hdr /
 //!    128))` for a card.
 //! 6. `finalize_instances` (X `0x833BEC38`): per sbsp instance whose
@@ -77,9 +78,9 @@
 //! `1.5 + max(0, 2 r · 788.13 / 70)`. Halo 4's rule is
 //! `structure_instance_groups_halo4`'s (`max(10, 400 r)`; `10 (r + 1)^0.85`).
 //!
-//! Halo 4 (W1c, read in MCC `halo4_tag_test.exe` and the 360 `midnight`
-//! build: `finalize_instances` M `sub_14039DFB0`, X `0x8322C248`;
-//! `render_instances` M `sub_1408A2AD0`, X `0x82A980F8`):
+//! Halo 4 (MCC `halo4_tag_test.exe` and the 360 `midnight` build:
+//! `finalize_instances` M `0x14039DFB0`, X `0x8322C248`; `render_instances` M
+//! `0x1408A2AD0`, X `0x82A980F8`):
 //! - a member never matched takes policy −1, as in Reach. Its rainbow box is
 //!   built but never drawn: the draw bits come from the policy alone (card
 //!   for 2/3, poly for 0/1, an unsigned compare, so −1 is neither) and the
@@ -95,7 +96,7 @@
 //!
 //! # The draw (`c_imposter_renderer::render_instances` X `0x8278B7E8`)
 //!
-//! Explicit 117 on vertex type 26, z test and write, colour writes on
+//! Explicit 117 on vertex type 26, z test and write, color writes on
 //! targets 0 and 1, stencil mode 9, primitive restart on: entry 0
 //! (`default`, the polygon) for every imposter without the `card` flag,
 //! then entry 1 (`albedo`, the card) with the atlas at sampler 2 and
@@ -105,45 +106,52 @@
 //! (cards); a single imposter its subpart, stippled by its fade byte
 //! (`rasterizer_stipple_set_fade_byte(fade, 160, inverted)`).
 //!
-//! Which imposters the visibility gives (5-reach-visibility-sapien §A4,
-//! 5-h4-visibility-sapien §A.4): a group whose centre is farther than
-//! `maximum imposter distance · s + minimum centrifugal distance` draws
-//! whole ([`group_draws_as_imposter`]); otherwise each member whose fade
+//! Which imposters the visibility gives. Reach: a group whose center is
+//! farther than `maximum imposter distance · s + minimum centrifugal distance`
+//! draws whole ([`group_draws_as_imposter`]); otherwise each member whose fade
 //! ([`instance_fade_by_distance`]) is below 1 draws its imposter at the
 //! inverse fade. The group's distance holds its members': past it every
-//! member's fade is 0, so [`imposter_alpha`] gives each 1 there too.
+//! member's fade is 0, so [`imposter_alpha`] gives each 1 there too. Halo 4
+//! and Halo 2 Anniversary have the group's rule switched off (Sapien byte
+//! 0x14277DDD4 stays 1, H2A 0x142782264): each piece decides by itself.
 
-use blam_tags::TagFile;
-use blam_tags::{TagBlock, TagStruct};
+use std::collections::HashMap;
+
 use blam_tags::game::GameId;
-use blam_tags::geometry::{read_compression_bounds_at, strip_to_list};
+use blam_tags::geometry::strip_to_list;
 use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealVector3d};
+use blam_tags::{Column, Reads, TagStruct, Want};
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
-use crate::structures::structure_instance_groups_halo4::{InstanceGroup, structure_instance_groups_read_halo4};
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
+use crate::scenario::scenario_zone_state::LoadedBsp;
+use crate::structures::structure_instance_groups_halo4::InstanceGroup;
+use crate::structures::structure_prefabs_halo4::StructurePrefabMerge;
+use crate::structures::structures::StructureBspModel;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::{TagLoadError, Tags};
 use crate::visibility::visibility_collection::instance_fade_by_distance;
+
+/// The structure BSP's flag `has instance groups`.
+const HAS_INSTANCE_GROUPS: u32 = 1;
 
 /// How near a checksum's position must be to an instance's to match it
 /// without the transform checksum (`find_matching_instance_in_imposter_tag`).
-pub const MATCH_DISTANCE: f32 = 3.0;
+const MATCH_DISTANCE: f32 = 3.0;
 
 /// The rainbow box's share of the instance's compression bounds
-/// (`build_group_buffers`: 0.85, centred).
-pub const RAINBOW_BOX_SHARE: f32 = 0.85;
+/// (`build_group_buffers`: 0.85, centered).
+const RAINBOW_BOX_SHARE: f32 = 0.85;
 
-/// The rainbow box's vertex colour (X `0x852F2240`): exponent byte 0.
-pub const RAINBOW_BOX_COLOR: u32 = 0x0080_8080;
+/// The rainbow box's vertex color (X `0x852F2240`): exponent byte 0.
+const RAINBOW_BOX_COLOR: u32 = 0x0080_8080;
 
 /// The rainbow box's corners (X `0x852F2240`, 20-byte records).
-pub const RAINBOW_BOX_CORNERS: [[f32; 3]; 8] =
+const RAINBOW_BOX_CORNERS: [[f32; 3]; 8] =
     [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, 0.0]];
 
 /// The rainbow box's strip (X `0x852F2204`, 30 indices, `0xFFFF` restarts).
-pub const RAINBOW_BOX_STRIP: [u16; 30] = [
+const RAINBOW_BOX_STRIP: [u16; 30] = [
     1, 2, 0, 3, 0xFFFF, 5, 6, 4, 7, 0xFFFF, 1, 0, 6, 7, 0xFFFF, 3, 2, 4, 5, 0xFFFF, 3, 4, 0, 7, 0xFFFF, 2, 1, 5, 6, 0xFFFF,
 ];
 
@@ -151,23 +159,23 @@ pub const RAINBOW_BOX_STRIP: [u16; 30] = [
 /// `rainbow box (runtime only)`, share option 5.
 pub const POLICY_NEVER_OR_RAINBOW: i8 = 5;
 /// Option 4, `none`.
-pub const POLICY_NONE: i8 = 4;
+const POLICY_NONE: i8 = 4;
 
 /// Whose rules the build follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImposterRules {
+pub enum ImposterRule {
     Reach,
     Halo4,
 }
 
-impl ImposterRules {
+impl ImposterRule {
     pub fn of(game: GameId) -> Option<Self> {
         match game {
             GameId::HaloReach => Some(Self::Reach),
             // Halo 2 Anniversary multiplayer runs Halo 4's imposter build and
             // renderer (`c_imposter_renderer::render` A 0x14089F800 is Halo 4's).
             GameId::Halo4 | GameId::Halo2Amp => Some(Self::Halo4),
-            _ => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => None,
         }
     }
 
@@ -190,7 +198,7 @@ impl ImposterRules {
 /// What an imposter draws with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InstanceImposterKind {
-    /// Entry 0, `default`: vertex colours.
+    /// Entry 0, `default`: vertex colors.
     #[default]
     Polygon,
     /// Entry 1, `albedo`: the atlas.
@@ -206,60 +214,201 @@ pub struct ImposterVertex {
     pub color: u32,
 }
 
-/// One `instance checksums` element.
+/// One `instances` element with its `instance checksums` element.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct ImposterChecksum {
-    pub name: String,
-    pub transform_checksum: i32,
-    pub matrix: RealMatrix4x3,
-    pub version: i16,
-    pub policy: i8,
-    pub transition_distance: f32,
+struct ImposterChecksum {
+    name: String,
+    transform_checksum: i32,
+    matrix: RealMatrix4x3,
+    version: i16,
+    policy: i8,
+    transition_distance: f32,
 }
 
-/// One `instance_imposter_definition` render-geometry mesh: its subparts'
-/// index ranges, its raw strip and raw vertices.
+/// One render-geometry mesh of the tag: its subparts' index ranges, its raw
+/// strip and raw vertices.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct ImposterMesh {
-    pub subparts: Vec<(i32, i32)>,
-    pub indices: Vec<u16>,
-    pub vertices: Vec<ImposterVertex>,
+struct ImposterMesh {
+    subparts: Vec<(i32, i32)>,
+    indices: Vec<u16>,
+    vertices: Vec<ImposterVertex>,
 }
 
-/// An `instance_imposter_definition` as the build reads it.
+/// An `instance_imposter_definition` as the build reads it, its raw positions
+/// decompressed (step 1).
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct ImposterDefinition {
-    /// Flag `raw geometry compressed`.
-    pub raw_compressed: bool,
-    /// `instances`: (`group index`, `subpart_index`, `flags`).
-    pub instances: Vec<(i16, i8, u8)>,
-    pub checksums: Vec<ImposterChecksum>,
-    pub atlas: Option<TagReference>,
-    pub atlas_tile_resolution: i16,
-    pub atlas_tiles: [i8; 2],
-    pub meshes: Vec<ImposterMesh>,
-    /// Per compression info, the optimized layout's scale and offset (step 1).
-    pub compression: Vec<([f32; 3], [f32; 3])>,
+struct ImposterDefinition {
+    /// `instances`: (`group index`, `subpart_index`).
+    instances: Vec<(i16, i8)>,
+    checksums: Vec<ImposterChecksum>,
+    atlas: Option<TagReference>,
+    atlas_tile_resolution: i16,
+    atlas_tiles: [i8; 2],
+    meshes: Vec<ImposterMesh>,
+    /// Step 1 ran.
+    decompressed: bool,
 }
 
-impl ImposterDefinition {
-    /// `k_vs_atlas_tile_texcoord_scalar`'s x and y: `256 / (tiles ·
-    /// resolution)`; 0 for an axis with no tiles.
-    pub fn atlas_tile_scale(&self) -> [f32; 2] {
-        let axis = |tiles: i8| {
-            let texels = f32::from(tiles) * f32::from(self.atlas_tile_resolution);
-            if texels > 0.0 { 256.0 / texels } else { 0.0 }
+impl RuntimeTag for ImposterDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let definition = Self::of_root(&tag.root());
+        let (instances, checksums) = (definition.instances.len(), definition.checksums.len());
+        if instances != checksums {
+            cx.note(format!(
+                "{}.instance_imposter_definition: {instances} instances, {checksums} checksums: nothing matches",
+                cx.key().name
+            ));
+        }
+        Ok(definition)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let of_mesh = |mesh: &ImposterMesh| {
+            size_of_val(mesh.subparts.as_slice()) + size_of_val(mesh.indices.as_slice()) + size_of_val(mesh.vertices.as_slice())
         };
-        [axis(self.atlas_tiles[0]), axis(self.atlas_tiles[1])]
+        size_of_val(self.instances.as_slice())
+            + size_of_val(self.checksums.as_slice())
+            + self.checksums.iter().map(|checksum| checksum.name.capacity()).sum::<usize>()
+            + size_of_val(self.meshes.as_slice())
+            + self.meshes.iter().map(of_mesh).sum::<usize>()
+            + self.atlas.as_ref().map_or(0, |atlas| atlas.path.capacity())
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
     }
 }
 
-fn block<'a>(s: &TagStruct<'a>, name: &str) -> Option<TagBlock<'a>> {
-    s.field_path(name).and_then(|f| f.as_block())
+struct RawIndexFields;
+
+impl Reads for RawIndexFields {
+    const FIELDS: &'static [Want] = &[Want::new("word")];
 }
 
-fn int(s: &TagStruct<'_>, name: &str) -> i128 {
-    s.read_int_any(name).unwrap_or(0)
+struct RawVertexFields;
+
+impl Reads for RawVertexFields {
+    const FIELDS: &'static [Want] = &[Want::new("position"), Want::new("color")];
+}
+
+/// A `per mesh temporary` element's raw strip.
+fn read_raw_indices(raw: &TagStruct<'_>) -> Vec<u16> {
+    let Some(block) = raw.field("raw indices").and_then(|field| field.as_block()) else { return Vec::new() };
+    let words = block.column(&block.plan::<RawIndexFields>(), 0);
+    (0..block.len()).map(|row| words.map_or(0, |words| words.int(row)) as u16).collect()
+}
+
+/// A `per mesh temporary` element's raw vertices.
+fn read_raw_vertices(raw: &TagStruct<'_>) -> Vec<ImposterVertex> {
+    let Some(block) = raw.field("raw instance imposter verts").and_then(|field| field.as_block()) else { return Vec::new() };
+    let plan = block.plan::<RawVertexFields>();
+    let [positions, colors]: [Option<Column<'_>>; 2] = [0, 1].map(|field| block.column(&plan, field));
+    (0..block.len())
+        .map(|row| ImposterVertex {
+            position: positions.map_or([0.0; 3], |positions| positions.reals::<3>(row)),
+            color: colors.map_or(0, |colors| colors.int(row)) as u32,
+        })
+        .collect()
+}
+
+fn read_checksum(element: &TagStruct<'_>) -> ImposterChecksum {
+    ImposterChecksum {
+        name: element.string_id("name").to_owned(),
+        transform_checksum: element.int("transform checksum") as i32,
+        matrix: RealMatrix4x3 {
+            scale: element.real_or("scale", 1.0),
+            forward: element.read_vec3("forward"),
+            left: element.read_vec3("left"),
+            up: element.read_vec3("up"),
+            position: element.read_point3d("position"),
+        },
+        version: element.int("imposter version") as i16,
+        policy: element.int("imposter policy") as i8,
+        transition_distance: element.real("transition distance"),
+    }
+}
+
+/// A `compression info` element in the optimized layout (step 1), as scale and
+/// offset: the scale's floats are `position bounds 0`, the offset's the last
+/// two of `position bounds 1` and the first of `texcoord bounds 0`.
+fn read_scale_and_offset(element: &TagStruct<'_>) -> [[f32; 3]; 2] {
+    let (first, second) = (element.read_point3d("position bounds 0"), element.read_point3d("position bounds 1"));
+    [[first.x, first.y, first.z], [second.y, second.z, element.read_point2d("texcoord bounds 0").x]]
+}
+
+impl ImposterDefinition {
+    fn of_root(root: &TagStruct<'_>) -> Self {
+        let raw = root.elements("render geometry/per mesh temporary");
+        let mesh = |(index, mesh): (usize, &TagStruct<'_>)| ImposterMesh {
+            subparts: mesh
+                .elements("subparts")
+                .iter()
+                .map(|subpart| (subpart.int("index start") as i32, subpart.int("index count") as i32))
+                .collect(),
+            indices: raw.get(index).map(read_raw_indices).unwrap_or_default(),
+            vertices: raw.get(index).map(read_raw_vertices).unwrap_or_default(),
+        };
+        let mut definition = Self {
+            instances: root
+                .elements("instances")
+                .iter()
+                .map(|instance| (instance.int_or("group index", -1) as i16, instance.int("subpart_index") as i8))
+                .collect(),
+            checksums: root.elements("instance checksums").iter().map(read_checksum).collect(),
+            atlas: root
+                .reference("atlas texture")
+                .map(|atlas| TagReference { group: Some(atlas.group), path: atlas.name.to_owned() }),
+            atlas_tile_resolution: root.int("atlas tile resolution") as i16,
+            atlas_tiles: ["atlas x tile count", "atlas y tile count"].map(|name| root.int(name) as i8),
+            meshes: root.elements("render geometry/meshes").iter().enumerate().map(mesh).collect(),
+            decompressed: false,
+        };
+        if root.has_flag("flags", "raw geometry compressed") {
+            let compression: Vec<[[f32; 3]; 2]> =
+                root.elements("render geometry/compression info").iter().map(read_scale_and_offset).collect();
+            definition.decompressed = definition.decompress(&compression);
+        }
+        definition
+    }
+
+    /// Step 1 of a tag that says its raw positions are compressed: they are
+    /// scaled and moved if there is one info a mesh. Whether they were.
+    fn decompress(&mut self, compression: &[[[f32; 3]; 2]]) -> bool {
+        if compression.len() != self.meshes.len() {
+            return false;
+        }
+        for (mesh, [scale, offset]) in self.meshes.iter_mut().zip(compression) {
+            for vertex in &mut mesh.vertices {
+                vertex.position = std::array::from_fn(|axis| vertex.position[axis] * scale[axis] + offset[axis]);
+            }
+        }
+        true
+    }
+
+    /// `k_vs_atlas_tile_texcoord_scalar`'s x and y: `256 / (tiles ·
+    /// resolution)`; 0 for an axis with no tiles.
+    fn atlas_tile_scale(&self) -> [f32; 2] {
+        self.atlas_tiles.map(|tiles| {
+            let texels = f32::from(tiles) * f32::from(self.atlas_tile_resolution);
+            if texels > 0.0 { 256.0 / texels } else { 0.0 }
+        })
+    }
+
+    /// The checksum elements of each name, in the tag's order. None when the
+    /// tag's two lists differ in length, for then nothing matches.
+    fn by_name(&self) -> HashMap<&str, Vec<usize>> {
+        let mut entries: HashMap<&str, Vec<usize>> = HashMap::new();
+        if self.instances.len() == self.checksums.len() {
+            for (index, checksum) in self.checksums.iter().enumerate() {
+                entries.entry(checksum.name.as_str()).or_default().push(index);
+            }
+        }
+        entries
+    }
 }
 
 fn point(p: RealPoint3d) -> [f32; 3] {
@@ -270,128 +419,40 @@ fn vector(v: RealVector3d) -> [f32; 3] {
     [v.i, v.j, v.k]
 }
 
-/// `tag`, an `instance_imposter_definition`, as the build reads it.
-pub fn imposter_definition_read(tag: &TagFile) -> ImposterDefinition {
-    let root = tag.root();
-    let flags = root.field("flags").and_then(|f| f.flag_bits()).unwrap_or(0);
-    let instances = block(&root, "instances")
-        .map(|b| b.iter().map(|e| (int(&e, "group index") as i16, int(&e, "subpart_index") as i8, int(&e, "flags") as u8)).collect())
-        .unwrap_or_default();
-    let checksums = block(&root, "instance checksums")
-        .map(|b| {
-            b.iter()
-                .map(|e| ImposterChecksum {
-                    name: e.read_string_id("name").unwrap_or_default(),
-                    transform_checksum: int(&e, "transform checksum") as i32,
-                    matrix: RealMatrix4x3 {
-                        scale: e.read_real("scale").unwrap_or(1.0),
-                        forward: e.read_vec3("forward"),
-                        left: e.read_vec3("left"),
-                        up: e.read_vec3("up"),
-                        position: e.read_point3d("position"),
-                    },
-                    version: int(&e, "imposter version") as i16,
-                    policy: int(&e, "imposter policy") as i8,
-                    transition_distance: e.read_real("transition distance").unwrap_or(0.0),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let temporary: Vec<TagStruct<'_>> = block(&root, "render geometry/per mesh temporary").map(|b| b.iter().collect()).unwrap_or_default();
-    let meshes = block(&root, "render geometry/meshes")
-        .map(|b| {
-            b.iter()
-                .enumerate()
-                .map(|(m, mesh)| {
-                    let subparts = block(&mesh, "subparts")
-                        .map(|s| s.iter().map(|e| (int(&e, "index start") as i32, int(&e, "index count") as i32)).collect())
-                        .unwrap_or_default();
-                    let raw = temporary.get(m);
-                    let indices = raw
-                        .and_then(|r| block(r, "raw indices"))
-                        .map(|w| w.iter().map(|e| int(&e, "word") as u16).collect())
-                        .unwrap_or_default();
-                    let vertices = raw
-                        .and_then(|r| block(r, "raw instance imposter verts"))
-                        .map(|v| v.iter().map(|e| ImposterVertex { position: vector(e.read_vec3("position")), color: int(&e, "color") as u32 }).collect())
-                        .unwrap_or_default();
-                    ImposterMesh { subparts, indices, vertices }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // The optimized layout (step 1): the scale's floats are `position
-    // bounds 0`, the offset's the last two of `position bounds 1` and the
-    // first of `texcoord bounds 0`.
-    let compression = block(&root, "render geometry/compression info")
-        .map(|b| {
-            b.iter()
-                .map(|e| {
-                    let (p0, p1) = (e.read_point3d("position bounds 0"), e.read_point3d("position bounds 1"));
-                    let t0 = e.read_point2d("texcoord bounds 0");
-                    ([p0.x, p0.y, p0.z], [p1.y, p1.z, t0.x])
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    ImposterDefinition {
-        raw_compressed: flags & 1 != 0,
-        instances,
-        checksums,
-        atlas: tag_ref_field(&root, "atlas texture"),
-        atlas_tile_resolution: int(&root, "atlas tile resolution") as i16,
-        atlas_tiles: [int(&root, "atlas x tile count") as i8, int(&root, "atlas y tile count") as i8],
-        meshes,
-        compression,
-    }
-}
-
-/// Step 1: decompress every raw position when the tag says so and the
-/// counts agree; whether it did.
-pub fn decompress_raw_positions(definition: &mut ImposterDefinition) -> bool {
-    if !definition.raw_compressed || definition.compression.len() != definition.meshes.len() {
-        return false;
-    }
-    for (mesh, (scale, offset)) in definition.meshes.iter_mut().zip(&definition.compression) {
-        for v in &mut mesh.vertices {
-            v.position = std::array::from_fn(|k| v.position[k] * scale[k] + offset[k]);
-        }
-    }
-    definition.raw_compressed = false;
-    true
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 /// What the build reads of one sbsp instance.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct ImposterInstanceInput {
-    pub name: String,
-    pub checksum: i32,
-    pub matrix: RealMatrix4x3,
-    pub world_center: [f32; 3],
-    pub world_radius: f32,
+struct ImposterInstanceInput<'a> {
+    name: &'a str,
+    checksum: i32,
+    matrix: RealMatrix4x3,
+    world_center: [f32; 3],
+    world_radius: f32,
     /// Halo 4's `imposter brightness` (the draw adds 1); 0 for Reach.
-    pub brightness: f32,
+    brightness: f32,
     /// The instance's compression bounds (`compression_index` into the
-    /// sbsp's compression info): min and max, for the rainbow box.
-    pub bounds: Option<[[f32; 3]; 2]>,
+    /// sbsp's compression info), each axis `[min, max]`, for the rainbow box.
+    bounds: Option<[[f32; 2]; 3]>,
     /// The instance's own `imposter policy` (+134) as stored (a merged
     /// Halo 4 prefab instance's, its override applied).
-    pub stored_policy: i8,
+    stored_policy: i8,
     /// The instance's own `imposter transition complete distance` (+120)
-    /// as stored, before `calculate_instance_imposter_transition_distances`;
-    /// 0 for a merged prefab instance past the sbsp's own.
-    pub stored_transition_distance: f32,
+    /// as stored, before `calculate_instance_imposter_transition_distances`.
+    stored_transition_distance: f32,
 }
 
 /// `p` through `m` (scale, then the basis, then the position).
-pub fn transform_point(m: &RealMatrix4x3, p: [f32; 3]) -> [f32; 3] {
+fn transform_point(m: &RealMatrix4x3, p: [f32; 3]) -> [f32; 3] {
     let (f, l, u, o) = (vector(m.forward), vector(m.left), vector(m.up), point(m.position));
     std::array::from_fn(|k| o[k] + m.scale * (p[0] * f[k] + p[1] * l[k] + p[2] * u[k]))
 }
 
 /// `p` through the inverse of `m` (an orthonormal basis and a scale, as
 /// `matrix4x3_inverse` takes it).
-pub fn inverse_transform_point(m: &RealMatrix4x3, p: [f32; 3]) -> [f32; 3] {
+fn inverse_transform_point(m: &RealMatrix4x3, p: [f32; 3]) -> [f32; 3] {
     let (f, l, u, o) = (vector(m.forward), vector(m.left), vector(m.up), point(m.position));
     let d = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
     let dot = |a: [f32; 3]| a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
@@ -400,21 +461,22 @@ pub fn inverse_transform_point(m: &RealMatrix4x3, p: [f32; 3]) -> [f32; 3] {
 }
 
 /// `find_matching_instance_in_imposter_tag`: the checksum element `input`
-/// matches under `rules`, if any (Halo 4's checksum half needs a non-zero
-/// instance checksum; module doc, step 2).
-pub fn find_matching_imposter(rules: ImposterRules, input: &ImposterInstanceInput, definition: &ImposterDefinition) -> Option<usize> {
-    if definition.instances.len() != definition.checksums.len() {
-        return None;
-    }
+/// matches under `rule`, the first in the tag's order (module doc, step 2).
+/// `by_name`: the definition's own.
+fn find_matching_imposter(
+    rule: ImposterRule,
+    input: &ImposterInstanceInput<'_>,
+    definition: &ImposterDefinition,
+    by_name: &HashMap<&str, Vec<usize>>,
+) -> Option<usize> {
     let at = point(input.matrix.position);
-    definition.checksums.iter().position(|c| {
-        if c.name != input.name {
-            return false;
-        }
-        let p = point(c.matrix.position);
-        let distance = ((at[0] - p[0]).powi(2) + (at[1] - p[1]).powi(2) + (at[2] - p[2]).powi(2)).sqrt();
-        let checksum_matches = input.checksum == c.transform_checksum && (rules == ImposterRules::Reach || input.checksum != 0);
-        checksum_matches || distance < MATCH_DISTANCE
+    by_name.get(input.name)?.iter().copied().find(|&index| {
+        let checksum = &definition.checksums[index];
+        let guard = match rule {
+            ImposterRule::Reach => true,
+            ImposterRule::Halo4 => input.checksum != 0,
+        };
+        (guard && input.checksum == checksum.transform_checksum) || distance(at, point(checksum.matrix.position)) < MATCH_DISTANCE
     })
 }
 
@@ -468,13 +530,13 @@ pub struct ImposterBuild {
 
 /// The rainbow box of an instance with compression bounds `bounds` placed
 /// by `matrix` (step 3).
-pub fn rainbow_box(matrix: &RealMatrix4x3, bounds: [[f32; 3]; 2]) -> (Vec<ImposterVertex>, Vec<[u32; 3]>) {
-    let size: [f32; 3] = std::array::from_fn(|k| bounds[1][k] - bounds[0][k]);
+fn rainbow_box(matrix: &RealMatrix4x3, bounds: [[f32; 2]; 3]) -> (Vec<ImposterVertex>, Vec<[u32; 3]>) {
+    let size = bounds.map(|[low, high]| high - low);
     let margin = (1.0 - RAINBOW_BOX_SHARE) * 0.5;
     let vertices = RAINBOW_BOX_CORNERS
         .iter()
         .map(|c| {
-            let local = std::array::from_fn(|k| bounds[0][k] + size[k] * margin + c[k] * size[k] * RAINBOW_BOX_SHARE);
+            let local = std::array::from_fn(|k| bounds[k][0] + size[k] * margin + c[k] * size[k] * RAINBOW_BOX_SHARE);
             ImposterVertex { position: transform_point(matrix, local), color: RAINBOW_BOX_COLOR }
         })
         .collect();
@@ -503,8 +565,14 @@ fn subpart_geometry(mesh: &ImposterMesh, subpart: (i32, i32)) -> Option<(Vec<Imp
 }
 
 /// The build (module doc) over `instances` (by sbsp instance index) in
-/// `groups`, against `definition` (step 1 already applied).
-pub fn build_instance_imposters(rules: ImposterRules, instances: &[ImposterInstanceInput], groups: &[InstanceGroup], definition: &ImposterDefinition) -> ImposterBuild {
+/// `groups`, against `definition`.
+fn build_instance_imposters(
+    rule: ImposterRule,
+    instances: &[ImposterInstanceInput<'_>],
+    groups: &[InstanceGroup],
+    definition: &ImposterDefinition,
+) -> ImposterBuild {
+    let by_name = definition.by_name();
     let mut out = ImposterBuild {
         transition_distances: vec![None; instances.len()],
         policies: vec![None; instances.len()],
@@ -515,9 +583,9 @@ pub fn build_instance_imposters(rules: ImposterRules, instances: &[ImposterInsta
         for &i in &group.instances {
             let Some(input) = instances.get(usize::from(i)) else { continue };
             out.counts.members += 1;
-            let found = find_matching_imposter(rules, input, definition).and_then(|c| {
-                let (mesh, subpart, _) = *definition.instances.get(c)?;
-                (mesh >= 0).then_some((c, mesh, subpart))
+            let found = find_matching_imposter(rule, input, definition, &by_name).and_then(|c| {
+                let (mesh, subpart) = *definition.instances.get(c)?;
+                Some((c, usize::try_from(mesh).ok()?, subpart))
             });
             let mut policy: i8 = -1;
             let mut distance = 0.0;
@@ -529,7 +597,7 @@ pub fn build_instance_imposters(rules: ImposterRules, instances: &[ImposterInsta
                 out.counts.matched += 1;
                 built = definition
                     .meshes
-                    .get(mesh as usize)
+                    .get(mesh)
                     .and_then(|m| m.subparts.get(usize::try_from(subpart).ok()?).and_then(|&s| subpart_geometry(m, s)));
                 if let Some((vertices, _)) = built.as_mut() {
                     // Step 4.
@@ -554,20 +622,20 @@ pub fn build_instance_imposters(rules: ImposterRules, instances: &[ImposterInsta
                 Some(_) => InstanceImposterKind::Polygon,
                 None => InstanceImposterKind::RainbowBox,
             };
-            if built.is_none() && rules == ImposterRules::Reach && policy != POLICY_NONE && policy != POLICY_NEVER_OR_RAINBOW {
+            if built.is_none() && rule == ImposterRule::Reach && policy != POLICY_NONE && policy != POLICY_NEVER_OR_RAINBOW {
                 built = input.bounds.map(|b| rainbow_box(&input.matrix, b));
             }
-            match rules {
+            match rule {
                 // Reach's finalize writes only a member whose geometry was
                 // built; one without keeps what it stores.
-                ImposterRules::Reach if built.is_none() => {
+                ImposterRule::Reach if built.is_none() => {
                     policy = input.stored_policy;
                     distance = input.stored_transition_distance;
                 }
-                ImposterRules::Reach => {}
+                ImposterRule::Reach => {}
                 // Halo 4's finalize: the stored policy wins at 4 or 5, the
                 // stored distance when above 0.
-                ImposterRules::Halo4 => {
+                ImposterRule::Halo4 => {
                     if input.stored_policy == POLICY_NONE || input.stored_policy == POLICY_NEVER_OR_RAINBOW {
                         policy = input.stored_policy;
                     }
@@ -580,7 +648,7 @@ pub fn build_instance_imposters(rules: ImposterRules, instances: &[ImposterInsta
                     }
                 }
             }
-            let d = rules.transition_distance(distance, policy, input.world_radius);
+            let d = rule.transition_distance(distance, policy, input.world_radius);
             out.transition_distances[usize::from(i)] = Some(d);
             out.policies[usize::from(i)] = Some(policy);
             let Some((vertices, triangles)) = built else { continue };
@@ -617,23 +685,22 @@ pub fn build_instance_imposters(rules: ImposterRules, instances: &[ImposterInsta
 
 /// Whether `group` draws whole as its imposters from `camera`
 /// (`instance_group_should_render_using_imposters` X `0x82EEAD68`, the
-/// distance part; the occlusion query is not modelled), `scale` the view's
-/// LOD scale (1 in a preview).
+/// distance part; the occlusion query is not modeled), `scale` the view's LOD
+/// scale (1 in a preview). Reach's rule alone (module doc).
 pub fn group_draws_as_imposter(group: &InstanceGroup, camera: [f32; 3], scale: f32) -> bool {
-    let c = point(group.center);
-    let d = ((camera[0] - c[0]).powi(2) + (camera[1] - c[1]).powi(2) + (camera[2] - c[2]).powi(2)).sqrt();
+    let d = distance(camera, point(group.center));
     d > group.maximum_imposter_distance * scale + group.minimum_centrifugal_distance
 }
 
 /// An imposter's fade from `camera`: the inverse of its instance's
-/// ([`instance_fade_by_distance`] over the instance's world sphere centre),
-/// 1 when its group draws whole. 0 is not drawn.
+/// ([`instance_fade_by_distance`] over the instance's world sphere center),
+/// 1 when its `group` draws whole: Reach's to give, `None` in the others. 0 is
+/// not drawn.
 pub fn imposter_alpha(imposter: &InstanceImposter, group: Option<&InstanceGroup>, camera: [f32; 3], scale: f32) -> f32 {
     if group.is_some_and(|g| group_draws_as_imposter(g, camera, scale)) {
         return 1.0;
     }
-    let c = imposter.world_center;
-    let d = ((camera[0] - c[0]).powi(2) + (camera[1] - c[1]).powi(2) + (camera[2] - c[2]).powi(2)).sqrt();
+    let d = distance(camera, imposter.world_center);
     1.0 - instance_fade_by_distance(d, imposter.transition_distance, scale)
 }
 
@@ -650,117 +717,61 @@ pub struct BspInstanceImposters {
     pub decompressed: bool,
 }
 
-/// What [`instance_imposters_load`] found.
-#[derive(Debug, Clone, Default)]
-pub struct LevelInstanceImposters {
-    pub rules: Option<ImposterRules>,
-    pub bsps: Vec<BspInstanceImposters>,
-    /// Active BSPs whose sbsp names an `instance imposters` tag (whether or
-    /// not it built).
-    pub with_tag: Vec<BspIndex>,
-    pub warnings: Vec<String>,
-}
-
-impl LevelInstanceImposters {
-    pub fn bsp(&self, index: BspIndex) -> Option<&BspInstanceImposters> {
-        self.bsps.iter().find(|b| b.bsp == index)
-    }
-}
-
-/// The build's inputs for `bsp`'s instances: the loaded instances (Halo 4's
-/// merged), each one's `checksum` from the sbsp (a merged prefab instance
-/// past the sbsp's own has none: 0, so only the position can match it),
-/// Halo 4's brightness (the merge's, else the sbsp's), the compression
-/// bounds.
-fn instance_inputs(bsp: &LoadedBsp, root: &TagStruct<'_>) -> Vec<ImposterInstanceInput> {
-    let stored: Vec<TagStruct<'_>> = block(root, "instanced geometry instances").map(|b| b.iter().collect()).unwrap_or_default();
-    bsp.structure
+/// The build's inputs for the instances of `structure` (Halo 4's merged).
+/// `prefabs` has, for each of them, what its reference overrode; an instance
+/// that came with a prefab has no checksum of its own, so only its position can
+/// match it.
+fn instance_inputs<'a>(structure: &'a StructureBspModel, prefabs: Option<&StructurePrefabMerge>) -> Vec<ImposterInstanceInput<'a>> {
+    let own_count = prefabs.map_or(usize::MAX, |merge| merge.own.instances);
+    structure
         .instances
         .iter()
         .enumerate()
-        .map(|(i, instance)| {
-            let own = stored.get(i);
-            let extra = bsp.prefabs.as_ref().and_then(|m| m.instance_extras.get(i));
-            let brightness = extra
-                .map(|e| e.imposter_brightness)
-                .or_else(|| own.and_then(|e| e.read_real("imposter brightness")))
-                .unwrap_or(0.0);
-            let bounds = instance.compression_index.map(|c| {
-                let b = read_compression_bounds_at(root, usize::from(c));
-                [[b.px_min, b.py_min, b.pz_min], [b.px_max, b.py_max, b.pz_max]]
-            });
-            let stored_policy = extra
-                .map(|e| e.imposter_policy)
-                .or_else(|| own.map(|e| int(e, "imposter policy") as i8))
-                .unwrap_or(0);
+        .map(|(index, instance)| {
+            let extra = prefabs.and_then(|merge| merge.instance_extras.get(index));
+            let bounds = instance.compression_index.and_then(|index| structure.compression.get(usize::from(index)));
             ImposterInstanceInput {
-                name: instance.name.clone(),
-                checksum: own.map_or(0, |e| int(e, "checksum") as i32),
+                name: &instance.name,
+                checksum: if index < own_count { instance.checksum } else { 0 },
                 matrix: instance.transform,
                 world_center: point(instance.world_sphere_center),
                 world_radius: instance.world_sphere_radius,
-                brightness,
-                bounds,
-                stored_policy,
-                stored_transition_distance: own.and_then(|e| e.read_real("imposter transition complete distance"))
-                    .or_else(|| extra.map(|e| e.authored_imposter_transition_distance))
-                    .unwrap_or(0.0),
+                brightness: extra.map_or(instance.imposter_brightness, |extra| extra.imposter_brightness),
+                bounds: bounds.map(|bounds| bounds.position),
+                stored_policy: extra.map_or(instance.imposter_policy.stored() as i8, |extra| extra.imposter_policy),
+                // The group build has written its default over the instance's
+                // own by now; the merge kept what was authored.
+                stored_transition_distance: extra
+                    .map_or(instance.imposter_transition_distance, |extra| extra.authored_imposter_transition_distance),
             }
         })
         .collect()
 }
 
-/// Every active BSP's instance imposters (module doc), Reach and Halo 4;
-/// nothing for another game.
-pub fn instance_imposters_load(p: &BackendTags, level: &Level) -> LevelInstanceImposters {
-    let mut out = LevelInstanceImposters { rules: ImposterRules::of(level.scenario.game), ..LevelInstanceImposters::default() };
-    let Some(rules) = out.rules else { return out };
-    for bsp in &level.bsps {
-        let Some(sbsp_ref) = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|b| b.structure.clone()) else { continue };
-        let sbsp = match p.read_reference_shared(&sbsp_ref) {
-            Ok(t) => t,
-            Err(e) => {
-                out.warnings.push(format!("{}: {e}", sbsp_ref.path));
-                continue;
-            }
-        };
-        let root = sbsp.root();
-        let Some(iimz_ref) = tag_ref_field(&root, "instance imposters") else { continue };
-        out.with_tag.push(bsp.index);
-        let has_groups = root.field("flags").and_then(|f| f.flag_bits()).is_some_and(|bits| bits & 1 != 0);
-        let groups = match &bsp.instance_groups {
-            Some(rebuilt) => rebuilt.groups.clone(),
-            None => structure_instance_groups_read_halo4(&sbsp).groups,
-        };
-        if !has_groups || groups.is_empty() {
-            out.warnings.push(format!("BSP {}: no instance groups, no imposters built", bsp.index));
-            continue;
+impl BspInstanceImposters {
+    /// The imposters of `bsp`, whose structure, prefabs and instance groups are
+    /// read. `None`: the game has none, the BSP names none or has no instance
+    /// groups (noted), or their tag cannot be read (noted).
+    pub fn read(bsp: &LoadedBsp, tags: &Tags) -> Option<Self> {
+        let structure = &*bsp.structure;
+        let rule = ImposterRule::of(structure.game)?;
+        let tag = structure.instance_imposters.as_ref()?;
+        let groups = bsp.instance_groups.as_deref().map(|groups| groups.groups.as_slice()).unwrap_or_default();
+        if structure.flags & HAS_INSTANCE_GROUPS == 0 || groups.is_empty() {
+            tags.note(format!("bsp {}: no instance groups, so no instance imposters", bsp.index));
+            return None;
         }
-        let iimz = match p.read_reference_shared(&iimz_ref) {
-            Ok(t) => t,
-            Err(e) => {
-                out.warnings.push(format!("{}: {e}", iimz_ref.path));
-                continue;
-            }
-        };
-        let mut definition = imposter_definition_read(&iimz);
-        drop(iimz);
-        if definition.instances.len() != definition.checksums.len() {
-            out.warnings.push(format!("{}: {} instances, {} checksums: nothing matches", iimz_ref.path, definition.instances.len(), definition.checksums.len()));
-        }
-        let decompressed = decompress_raw_positions(&mut definition);
-        let inputs = instance_inputs(bsp, &root);
-        let build = build_instance_imposters(rules, &inputs, &groups, &definition);
-        out.bsps.push(BspInstanceImposters {
+        let definition = tags.noted(tags.runtime::<ImposterDefinition>(tag, &()))?;
+        let inputs = instance_inputs(structure, bsp.prefabs.as_deref());
+        Some(Self {
             bsp: bsp.index,
-            tag: iimz_ref,
+            tag: tag.clone(),
             atlas: definition.atlas.clone(),
             atlas_tile_scale: definition.atlas_tile_scale(),
-            build,
-            decompressed,
-        });
+            build: build_instance_imposters(rule, &inputs, groups, &definition),
+            decompressed: definition.decompressed,
+        })
     }
-    out
 }
 
 #[cfg(test)]
@@ -782,7 +793,7 @@ mod tests {
     fn definition() -> ImposterDefinition {
         let v = |x: f32, y: f32| ImposterVertex { position: [x, y, 0.0], color: 0x7F80_8080 };
         ImposterDefinition {
-            instances: vec![(0, 0, 0), (0, 1, 0)],
+            instances: vec![(0, 0), (0, 1)],
             checksums: vec![
                 ImposterChecksum { name: "a".into(), transform_checksum: 7, matrix: identity_at(0.0, 0.0, 0.0), version: 1, policy: 0, transition_distance: -1.0 },
                 ImposterChecksum { name: "b".into(), transform_checksum: 9, matrix: identity_at(50.0, 0.0, 0.0), version: 1, policy: 2, transition_distance: 120.0 },
@@ -796,15 +807,15 @@ mod tests {
         }
     }
 
-    fn input(name: &str, checksum: i32, at: [f32; 3]) -> ImposterInstanceInput {
+    fn input(name: &str, checksum: i32, at: [f32; 3]) -> ImposterInstanceInput<'_> {
         ImposterInstanceInput {
-            name: name.into(),
+            name,
             checksum,
             matrix: identity_at(at[0], at[1], at[2]),
             world_center: at,
             world_radius: 1.0,
             brightness: 0.0,
-            bounds: Some([[-1.0; 3], [1.0; 3]]),
+            bounds: Some([[-1.0, 1.0]; 3]),
             stored_policy: 0,
             stored_transition_distance: 0.0,
         }
@@ -821,35 +832,43 @@ mod tests {
     /// (no guard) and not under Halo 4 (its non-zero guard).
     #[test]
     fn matching_takes_the_name_and_the_checksum_or_the_position() {
+        fn find(rule: ImposterRule, input: &ImposterInstanceInput<'_>, definition: &ImposterDefinition) -> Option<usize> {
+            find_matching_imposter(rule, input, definition, &definition.by_name())
+        }
         let d = definition();
-        let reach = ImposterRules::Reach;
-        assert_eq!(find_matching_imposter(reach, &input("a", 7, [100.0, 0.0, 0.0]), &d), Some(0));
-        assert_eq!(find_matching_imposter(reach, &input("a", 8, [2.9, 0.0, 0.0]), &d), Some(0));
-        assert_eq!(find_matching_imposter(reach, &input("a", 8, [3.1, 0.0, 0.0]), &d), None);
-        assert_eq!(find_matching_imposter(reach, &input("c", 7, [0.0, 0.0, 0.0]), &d), None);
+        let reach = ImposterRule::Reach;
+        assert_eq!(find(reach, &input("a", 7, [100.0, 0.0, 0.0]), &d), Some(0));
+        assert_eq!(find(reach, &input("a", 8, [2.9, 0.0, 0.0]), &d), Some(0));
+        assert_eq!(find(reach, &input("a", 8, [3.1, 0.0, 0.0]), &d), None);
+        assert_eq!(find(reach, &input("c", 7, [0.0, 0.0, 0.0]), &d), None);
         let mut uneven = d.clone();
         uneven.instances.pop();
-        assert_eq!(find_matching_imposter(reach, &input("a", 7, [0.0, 0.0, 0.0]), &uneven), None);
+        assert_eq!(find(reach, &input("a", 7, [0.0, 0.0, 0.0]), &uneven), None);
         let mut zero = d.clone();
         zero.checksums[0].transform_checksum = 0;
-        assert_eq!(find_matching_imposter(reach, &input("a", 0, [100.0, 0.0, 0.0]), &zero), Some(0));
-        assert_eq!(find_matching_imposter(ImposterRules::Halo4, &input("a", 0, [100.0, 0.0, 0.0]), &zero), None);
-        assert_eq!(find_matching_imposter(ImposterRules::Halo4, &input("a", 0, [1.0, 0.0, 0.0]), &zero), Some(0), "the position half stands");
-        assert_eq!(find_matching_imposter(ImposterRules::Halo4, &input("a", 7, [100.0, 0.0, 0.0]), &d), Some(0));
+        assert_eq!(find(reach, &input("a", 0, [100.0, 0.0, 0.0]), &zero), Some(0));
+        assert_eq!(find(ImposterRule::Halo4, &input("a", 0, [100.0, 0.0, 0.0]), &zero), None);
+        assert_eq!(find(ImposterRule::Halo4, &input("a", 0, [1.0, 0.0, 0.0]), &zero), Some(0), "the position half stands");
+        assert_eq!(find(ImposterRule::Halo4, &input("a", 7, [100.0, 0.0, 0.0]), &d), Some(0));
+        // Two elements of one name: the first in the tag's order that fits.
+        let mut twice = d;
+        twice.checksums[1].name = "a".into();
+        assert_eq!(find(reach, &input("a", 9, [49.0, 0.0, 0.0]), &twice), Some(1));
+        assert_eq!(find(reach, &input("a", 9, [1.0, 0.0, 0.0]), &twice), Some(0));
     }
 
     /// Instance 0 matches subpart 0 (two triangles, a polygon); instance 1
     /// matches the one-vertex subpart (empty, so Reach builds its rainbow
     /// box); instance 2 never matches (a box too, policy −1); instance 3 is
     /// in no group (no distance). Halo 4 builds no box and leaves the never
-    /// matched at policy −1 (W1c), its distance by Halo 4's rule (the
-    /// control: the same inputs under Reach's rules).
+    /// matched at policy −1, its distance by Halo 4's rule (the control: the
+    /// same inputs under Reach's rules).
     #[test]
     fn the_build_matches_boxes_and_sets_distances() {
         let d = definition();
         let inputs = [input("a", 7, [0.0; 3]), input("b", 9, [50.0, 0.0, 0.0]), input("zz", 1, [9.0; 3]), input("a", 7, [0.0; 3])];
         let groups = [group(&[0, 1]), group(&[2])];
-        let reach = build_instance_imposters(ImposterRules::Reach, &inputs, &groups, &d);
+        let reach = build_instance_imposters(ImposterRule::Reach, &inputs, &groups, &d);
         assert_eq!((reach.counts.members, reach.counts.matched, reach.counts.empty, reach.counts.never_matched), (3, 2, 1, 1));
         assert_eq!((reach.counts.polygons, reach.counts.rainbow_boxes, reach.counts.cards), (1, 2, 0));
         let first = &reach.imposters[0];
@@ -863,7 +882,7 @@ mod tests {
         assert!((reach.transition_distances[2].unwrap() - reach_rule).abs() < 1e-4);
         assert_eq!(reach.transition_distances[3], None, "no group names instance 3");
         assert_eq!(reach.groups[0].maximum_imposter_distance, 120.0);
-        let halo4 = build_instance_imposters(ImposterRules::Halo4, &inputs, &groups, &d);
+        let halo4 = build_instance_imposters(ImposterRule::Halo4, &inputs, &groups, &d);
         assert_eq!(halo4.counts.rainbow_boxes, 0);
         assert_eq!(halo4.policies[2], Some(-1));
         assert!((halo4.transition_distances[2].unwrap() - 2f32.powf(0.85) * 10.0).abs() < 1e-4);
@@ -882,12 +901,12 @@ mod tests {
         let mut stored = [input("a", 7, [0.0; 3]), input("b", 9, [50.0, 0.0, 0.0])];
         stored[0].stored_policy = POLICY_NEVER_OR_RAINBOW;
         stored[1].stored_transition_distance = 75.0;
-        let halo4 = build_instance_imposters(ImposterRules::Halo4, &stored, &groups, &d);
+        let halo4 = build_instance_imposters(ImposterRule::Halo4, &stored, &groups, &d);
         assert_eq!(halo4.policies[0], Some(POLICY_NEVER_OR_RAINBOW));
         assert_eq!(halo4.transition_distances[0], Some(400.0));
         assert!(halo4.imposters.iter().all(|i| i.instance != 0), "policy 5 draws no imposter");
         assert_eq!(halo4.transition_distances[1], Some(75.0));
-        let plain = build_instance_imposters(ImposterRules::Halo4, &[input("a", 7, [0.0; 3]), input("b", 9, [50.0, 0.0, 0.0])], &groups, &d);
+        let plain = build_instance_imposters(ImposterRule::Halo4, &[input("a", 7, [0.0; 3]), input("b", 9, [50.0, 0.0, 0.0])], &groups, &d);
         assert_eq!((plain.policies[0], plain.transition_distances[1]), (Some(0), Some(120.0)), "control");
         assert!(plain.imposters.iter().any(|i| i.instance == 0));
         // Reach: instance 1's subpart is empty and a policy of 4 builds no
@@ -897,62 +916,54 @@ mod tests {
         let mut reach_in = [input("a", 7, [0.0; 3]), input("b", 9, [50.0, 0.0, 0.0])];
         reach_in[1].stored_policy = 1;
         reach_in[1].stored_transition_distance = 33.0;
-        let reach = build_instance_imposters(ImposterRules::Reach, &reach_in, &groups, &none);
+        let reach = build_instance_imposters(ImposterRule::Reach, &reach_in, &groups, &none);
         assert_eq!((reach.policies[1], reach.transition_distances[1]), (Some(1), Some(33.0)));
-        let reach_box = build_instance_imposters(ImposterRules::Reach, &reach_in, &groups, &d);
+        let reach_box = build_instance_imposters(ImposterRule::Reach, &reach_in, &groups, &d);
         assert_eq!((reach_box.policies[1], reach_box.transition_distances[1]), (Some(2), Some(120.0)), "control: a box is built, the build's values stand");
     }
 
+    /// The group build writes its default distance into the instances of a
+    /// merged structure; the imposters still follow what was authored.
     #[test]
-    fn h2amp_imposter_build_keeps_the_authored_prefab_transition() {
-        use crate::structures::structure_prefabs_halo4::{InstanceExtra, StructurePrefabMerge};
+    fn a_merged_structure_keeps_its_authored_distances() {
+        use crate::structures::structure_prefabs_halo4::InstanceExtra;
         use crate::structures::structures::InstanceInfo;
 
-        let tag = TagFile::new(blam_tags::test_kits::definitions_root().join("halo2amp_mcc/scenario_structure_bsp.json")).unwrap();
         let mut definition = definition();
         definition.checksums[0].transition_distance = 120.0;
-        let mut bsp = LoadedBsp {
-            index: 0,
-            structure: crate::structures::structures::structure_bsp_read(&tag, GameId::Halo2Amp).unwrap(),
-            geometry: Default::default(),
-            lightmap: None,
-            prefabs: Some(StructurePrefabMerge {
-                instance_extras: vec![InstanceExtra { authored_imposter_transition_distance: 75.0, ..Default::default() }],
-                ..Default::default()
-            }),
-            instance_groups: None,
-        };
-        bsp.structure.instances.push(InstanceInfo {
+        let mut structure = StructureBspModel::empty(GameId::Halo2Amp, 0);
+        structure.instances.push(InstanceInfo {
             name: "a".into(),
+            checksum: 7,
             transform: identity_at(0.0, 0.0, 0.0),
             world_sphere_radius: 1.0,
-            imposter_transition_distance: 75.0,
+            imposter_transition_distance: 2f32.powf(0.85) * 10.0,
             ..Default::default()
         });
-
-        let distances = |bsp: &LoadedBsp| {
-            let inputs = instance_inputs(bsp, &tag.root());
-            let built = build_instance_imposters(ImposterRules::Halo4, &inputs, &[group(&[0])], &definition);
+        let merged = |authored: f32| StructurePrefabMerge {
+            instance_extras: vec![InstanceExtra { authored_imposter_transition_distance: authored, ..Default::default() }],
+            ..Default::default()
+        };
+        let distances = |merge: &StructurePrefabMerge| {
+            let inputs = instance_inputs(&structure, Some(merge));
+            assert_eq!(inputs[0].checksum, 0, "it came with a prefab");
+            let built = build_instance_imposters(ImposterRule::Halo4, &inputs, &[group(&[0])], &definition);
             (built.transition_distances[0], built.groups[0].maximum_imposter_distance, built.imposters[0].transition_distance)
         };
-        assert_eq!(distances(&bsp), (Some(75.0), 75.0, 75.0));
-
-        // No authored distance: a group-build default must not replace the
-        // matching imposter's baked distance.
-        bsp.prefabs.as_mut().unwrap().instance_extras[0].authored_imposter_transition_distance = 0.0;
-        bsp.structure.instances[0].imposter_transition_distance = 2f32.powf(0.85) * 10.0;
-        assert_eq!(distances(&bsp), (Some(120.0), 120.0, 120.0));
+        assert_eq!(distances(&merged(75.0)), (Some(75.0), 75.0, 75.0));
+        assert_eq!(distances(&merged(0.0)), (Some(120.0), 120.0, 120.0), "none authored: the matching imposter's");
+        assert_eq!(instance_inputs(&structure, None)[0].checksum, 7, "control: the structure's own");
     }
 
     /// A card policy with geometry is a card; the box sits in 85% of the
-    /// bounds about their centre, placed by the matrix.
+    /// bounds about their center, placed by the matrix.
     #[test]
     fn cards_and_the_rainbow_box() {
         let mut d = definition();
-        d.instances[1] = (0, 0, 0);
-        let built = build_instance_imposters(ImposterRules::Reach, &[input("b", 9, [50.0, 0.0, 0.0])], &[group(&[0])], &d);
+        d.instances[1] = (0, 0);
+        let built = build_instance_imposters(ImposterRule::Reach, &[input("b", 9, [50.0, 0.0, 0.0])], &[group(&[0])], &d);
         assert_eq!(built.imposters[0].kind, InstanceImposterKind::Card);
-        let (vertices, triangles) = rainbow_box(&identity_at(10.0, 0.0, 0.0), [[0.0; 3], [2.0, 4.0, 6.0]]);
+        let (vertices, triangles) = rainbow_box(&identity_at(10.0, 0.0, 0.0), [[0.0, 2.0], [0.0, 4.0], [0.0, 6.0]]);
         assert_eq!(triangles.len(), 12);
         let xs: Vec<f32> = vertices.iter().map(|v| v.position[0]).collect();
         let lo = xs.iter().copied().fold(f32::MAX, f32::min);
@@ -971,29 +982,26 @@ mod tests {
         let mut moved = input("a", 1, [0.0, 0.0, 2.0]);
         moved.matrix.forward = RealVector3d { i: 0.0, j: 1.0, k: 0.0 };
         moved.matrix.left = RealVector3d { i: -1.0, j: 0.0, k: 0.0 };
-        let built = build_instance_imposters(ImposterRules::Reach, &[moved], &[group(&[0])], &d);
+        let built = build_instance_imposters(ImposterRule::Reach, &[moved], &[group(&[0])], &d);
         assert_eq!(built.counts.moved, 1);
         assert_eq!(built.imposters[0].vertices[1].position, [0.0, 1.0, 2.0], "(1, 0, 0) turned onto +y and lifted");
-        let still = build_instance_imposters(ImposterRules::Reach, &[input("a", 7, [0.0; 3])], &[group(&[0])], &d);
+        let still = build_instance_imposters(ImposterRule::Reach, &[input("a", 7, [0.0; 3])], &[group(&[0])], &d);
         assert_eq!((still.counts.moved, still.imposters[0].vertices[1].position), (0, [1.0, 0.0, 0.0]));
         let mut old = d;
         old.checksums[0].version = 0;
         old.checksums[0].matrix.scale = 2.0;
-        let built = build_instance_imposters(ImposterRules::Reach, &[input("a", 7, [0.0; 3])], &[group(&[0])], &old);
+        let built = build_instance_imposters(ImposterRule::Reach, &[input("a", 7, [0.0; 3])], &[group(&[0])], &old);
         assert_eq!(built.imposters[0].vertices[1].position, [0.25, 0.0, 0.0], "scale 2 squared: 1 / 4");
     }
 
-    /// Step 1 runs only with the flag and agreeing counts.
+    /// Step 1 needs one compression info a mesh.
     #[test]
-    fn raw_positions_decompress_only_when_flagged() {
+    fn raw_positions_decompress_only_with_an_info_a_mesh() {
         let mut d = definition();
-        assert!(!decompress_raw_positions(&mut d));
-        d.raw_compressed = true;
-        assert!(!decompress_raw_positions(&mut d), "no compression infos");
-        d.compression = vec![([2.0, 2.0, 2.0], [10.0, 0.0, 0.0])];
-        assert!(decompress_raw_positions(&mut d));
+        assert!(!d.decompress(&[]));
+        assert_eq!(d, definition(), "left as stored");
+        assert!(d.decompress(&[[[2.0; 3], [10.0, 0.0, 0.0]]]));
         assert_eq!(d.meshes[0].vertices[1].position, [12.0, 0.0, 0.0]);
-        assert!(!d.raw_compressed);
     }
 
     /// The imposter is the instance's complement; past its group's distance

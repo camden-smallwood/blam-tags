@@ -1,133 +1,44 @@
-//! An ODST level assembled for drawing: Halo 3's assembly
-//! ([`crate::scenario::scenario_level_assembly`]) with ODST's differences,
-//! plus what only ODST has. Package O-E.
-//!
-//! [`odst_level_assembly`] runs Halo 3's palettes, cubemaps, atmosphere and
-//! camera effects unchanged (the same rules in ODST: E-F's notes), then
-//! ODST's own steps:
-//!
-//! 1. object lighting with the sideways rays scaled by the bounding radius
-//!    ([`crate::render::render_objects_static_lighting_odst`], ODST
-//!    `0x140B8EBA0`);
-//! 2. the runtime decals by E-G's bake (ODST tool `0x140B51280` is Halo 3's,
-//!    5-odst C.1);
-//! 3. the decorators by ODST's runtime build
-//!    ([`crate::decorators::decorator_build_odst`], `0x140504580`): grouped
-//!    and packed ODST's way, then lit and sorted by mesh as the game does
-//!    when the BSP's lightmap activates
-//!    ([`crate::decorators::decorator_build_odst::odst_decorators_light`],
-//!    `0x14092AF80`; `light_decorators` as Halo 3's);
-//! 4. VISR: the vision-mode settings (scenario `vision mode override`, else
-//!    `rasterizer_globals` `Vision Mode Settings`), its `camera fx overlay`
-//!    through tool's cfxs postprocess, and each object's VISR class
-//!    (`c_hud_camera_view::render` `0x14093D7D0`; 1-odst §5.1).
+//! ODST's own part of a [`LevelAssembly`](crate::scenario::scenario_level_assembly::LevelAssembly):
+//! Halo 3's ([`Halo3LevelAssembly`]), and VISR: the vision mode's settings
+//! (the scenario's `vision mode override`, else the rasterizer globals'
+//! `Vision Mode Settings`), its `camera fx overlay`, and each object's VISR
+//! class (`c_hud_camera_view::render` `0x14093D7D0`).
 //!
 //! The camera effects source order in VISR is ODST's `choose_valid_parameter`
-//! (`0x14091B950`): script → vision-mode overlay (only while the screen
-//! effect's `vision mode` > 0.9) → cluster palette tag → scenario → globals
-//! default; [`OdstLevelAssembly::choose_camera_fx`]. Outside VISR it is
-//! Halo 3's chain. ODST never applies the palette's bloom overrides (E-H's
-//! [`CameraFxPaletteEntry::bloom_override_applies`]).
+//! (`0x14091B950`): script, vision-mode overlay (only while the screen
+//! effect's `vision mode` > 0.9), cluster palette tag, scenario, globals
+//! default. Outside VISR it is Halo 3's chain. ODST never applies the
+//! palette's bloom overrides.
 //!
 //! No scripts run: a level is what its scenario places automatically, and
-//! teams keep their map-load allegiances (the owner's decision, 2026-12-10).
-//! ODST's hub (`h100`) creates almost everything by script (266 of 3,934
-//! placements are automatic; 5-odst B.3), so it opens nearly empty, as the
-//! game would with its scripts stopped.
+//! teams keep their map-load allegiances. ODST's hub (`h100`) creates almost
+//! everything by script (266 of 3,934 placements are automatic), so it opens
+//! nearly empty, as the game would with its scripts stopped.
 
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use blam_tags::TagStruct;
-use blam_tags::game::GameId;
-use blam_tags_definitions::runtime::TagStructDecode;
-
-use crate::decorators::decorator_build_odst::{odst_decorator_build, odst_decorator_inputs_load, odst_decorators_light};
-use crate::geometry::geometry_sampling::{level_sampling_load, read_tag};
-use crate::objects::object_placement::ObjectType;
-use crate::render::camera_fx_settings::{CameraFxSettings, camera_fx_settings_postprocess};
-use crate::render::render_objects_static_lighting::object_lighting_inputs_load;
-use crate::render::render_objects_static_lighting_odst::odst_object_lighting_sampled;
-use crate::scenario::scenario_level_assembly::{
-    AssemblyOptions, CameraFxLevel, CameraFxPaletteEntry, CameraFxTag, Halo3LevelAssembly, ObjectLight, halo3_level_assembly_with,
-};
-use crate::scenario::scenario_zone_state::Level;
-use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::structures::structure_runtime_decals::{runtime_decal_inputs_load, runtime_decals};
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
+use blam_tags::tag_function::TagFunction;
 use blam_tags_definitions::runtime::TagReference;
 
-/// The globals tag every ODST map carries.
-const GLOBALS: (u32, &str) = (u32::from_be_bytes(*b"matg"), "globals\\globals");
+use crate::objects::object_placement::ObjectType;
+use crate::scenario::scenario_layers::reference;
+use crate::scenario::scenario_level_assembly::{AssemblyJob, Halo3LevelAssembly};
+use crate::scenario::scenario_zone_state::{Level, LevelError};
+use crate::tag_files::Tags;
 
-/// What drawing an ODST level needs: Halo 3's assembly with ODST's object
-/// lights and decorators in it, and VISR.
-#[derive(Debug, Clone)]
+/// What drawing an ODST level needs beyond the [`Level`] and the common
+/// assembly.
+#[derive(Debug, Clone, Default)]
 pub struct OdstLevelAssembly {
-    /// Palettes, cubemaps, atmosphere, camera effects, decals as Halo 3's;
-    /// `object_lights` and `decorators` by ODST's rules.
+    /// The atmosphere and the patchy fog, as Halo 3's.
     pub assembly: Halo3LevelAssembly,
     /// `None` when neither the scenario nor the rasterizer globals name a
     /// vision mode, or it would not read.
     pub vision_mode: Option<VisionModeInUse>,
     /// Per [`Level::objects`] index: its VISR class.
     pub visr_classes: Vec<VisrClass>,
-}
-
-// The assembly is built on a worker and handed back.
-const _: fn() = || {
-    fn send<T: Send>() {}
-    send::<OdstLevelAssembly>();
-};
-
-/// Where a camera effects parameter came from in ODST.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OdstCameraFxLevel {
-    /// The vision mode's `camera fx overlay`, in VISR only.
-    VisionOverlay,
-    Cluster,
-    Scenario,
-    Default,
-}
-
-impl From<CameraFxLevel> for OdstCameraFxLevel {
-    fn from(l: CameraFxLevel) -> Self {
-        match l {
-            CameraFxLevel::Cluster => OdstCameraFxLevel::Cluster,
-            CameraFxLevel::Scenario => OdstCameraFxLevel::Scenario,
-            CameraFxLevel::Default => OdstCameraFxLevel::Default,
-        }
-    }
-}
-
-impl OdstLevelAssembly {
-    /// One camera effects parameter for a view whose camera is in `cluster`:
-    /// with `visr` on, the overlay first unless its parameter has `use
-    /// default` set; then Halo 3's chain (`choose_valid_parameter`
-    /// `0x14091B950`, 1-odst §4.6).
-    pub fn choose_camera_fx<'a, P: 'a>(
-        &'a self,
-        cluster: Option<ClusterReference>,
-        visr: bool,
-        get: impl Fn(&'a CameraFxSettings) -> &'a P,
-        use_default: impl Fn(&P) -> bool,
-    ) -> Option<(OdstCameraFxLevel, &'a P)> {
-        if visr
-            && let Some(o) = self.vision_mode.as_ref().and_then(|v| v.camera_fx_overlay.as_ref())
-        {
-            let p = get(&o.settings);
-            if !use_default(p) {
-                return Some((OdstCameraFxLevel::VisionOverlay, p));
-            }
-        }
-        self.assembly.camera_fx_chain(cluster).choose(get, use_default).map(|(l, p)| (l.into(), p))
-    }
-
-    /// The palette entry of `cluster`; its bloom overrides never apply in
-    /// ODST.
-    pub fn camera_fx_palette_entry(&self, cluster: ClusterReference) -> Option<&CameraFxPaletteEntry> {
-        self.assembly.camera_fx_chain(Some(cluster)).palette_entry
-    }
 }
 
 // ---------------------------------------------------------------- VISR
@@ -140,8 +51,8 @@ pub struct VisionModeInUse {
     pub from_scenario: bool,
     /// Read as `vision_mode_set_shader_constants` reads it ([`VisionMode`]).
     pub settings: VisionMode,
-    /// Its `camera fx overlay`, through tool's cfxs postprocess.
-    pub camera_fx_overlay: Option<CameraFxTag>,
+    /// Its `camera fx overlay`: a `camera_fx_settings`.
+    pub camera_fx_overlay: Option<TagReference>,
 }
 
 /// An object's VISR class: `None` when the object pass skips it (it then
@@ -164,7 +75,7 @@ pub const CAMPAIGN_TEAMS: [&str; 16] = [
 ///   giant → by team; equipment, machine, control → 0; arg device, terminal
 ///   → 3; scenery, crate, sound scenery, effect scenery → skipped (the
 ///   scavenger-hunt case of scenery and crates, `0x140B3E550`, lost its
-///   value in the decompile and is not modelled);
+///   value in the decompile and is not modeled);
 /// - by team (`object_get_team` `0x1404A3E30`): no team → 0; friend of the
 ///   player team (the same team, or an allegiance set by script) → 1; else
 ///   2 (`game_team_is_friend` / `_is_enemy` `0x1404A4410` / `0x1404A42C0`:
@@ -174,7 +85,7 @@ pub const CAMPAIGN_TEAMS: [&str; 16] = [
 /// `team` is the object's team (`None`: no team): a placed unit's is its
 /// definition's `default team` (Ares `units.cpp:543`); an empty vehicle and
 /// an unheld weapon have none (`object_get_team` falls to the driver and the
-/// parent). The weapon-only skip (`0x140B13A70`) is not modelled.
+/// parent). The weapon-only skip (`0x140B13A70`) is not modeled.
 pub fn odst_visr_class(kind: ObjectType, dead: bool, render_default: bool, team: Option<u8>, allies: &[(u8, u8)]) -> VisrClass {
     if dead || render_default {
         return None;
@@ -192,154 +103,61 @@ pub fn odst_visr_class(kind: ObjectType, dead: bool, render_default: bool, team:
     }
 }
 
-fn find_enum_name(s: &TagStruct<'_>, name: &str, depth: u32) -> Option<String> {
-    if let Some(v) = s.read_enum_name(name) {
-        return Some(v);
-    }
-    if depth >= 4 {
-        return None;
-    }
-    s.fields().filter_map(|f| f.as_struct()).find_map(|inner| find_enum_name(&inner, name, depth + 1))
-}
-
 /// A unit or creature definition's `default team`, as a campaign team index.
-fn definition_team(p: &BackendTags, definition: &TagReference, warnings: &mut Vec<String>) -> Option<u8> {
-    let tag = read_tag(p, definition, warnings)?;
-    let name = find_enum_name(&tag.root(), "default team", 0)?;
-    CAMPAIGN_TEAMS.iter().position(|t| t.eq_ignore_ascii_case(&name)).map(|i| i as u8)
+fn definition_team(definition: &TagReference, tags: &Tags) -> Option<u8> {
+    let tag = tags.noted(tags.tag(definition))?;
+    let team = tag.root().holder_of("default team")?.option("default team").into_owned();
+    CAMPAIGN_TEAMS.iter().position(|name| name.eq_ignore_ascii_case(&team)).map(|index| index as u8)
 }
 
-/// Every object's VISR class.
-pub fn odst_visr_classes(p: &BackendTags, level: &Level, allies: &[(u8, u8)], warnings: &mut Vec<String>) -> Vec<VisrClass> {
-    let m = &level.scenario;
-    let mut teams: std::collections::HashMap<String, Option<u8>> = std::collections::HashMap::new();
+/// Every object's VISR class. No script sets an allegiance: each team is only
+/// its own friend.
+fn visr_classes(level: &Level, tags: &Tags) -> Vec<VisrClass> {
+    let mut teams: HashMap<(Option<u32>, String), Option<u8>> = HashMap::new();
     level
         .objects
         .iter()
-        .map(|o| {
-            let pl = m.placements.get(o.placement as usize)?;
-            let team = match pl.kind {
-                ObjectType::Biped | ObjectType::Giant | ObjectType::Creature => pl.definition.as_ref().and_then(|d| {
-                    let key = format!("{}:{}", crate::tag_files::reference_group_name(d), d.path.to_ascii_lowercase());
-                    match teams.get(&key) {
-                        Some(&t) => t,
-                        None => {
-                            let t = definition_team(p, d, warnings);
-                            teams.insert(key, t);
-                            t
-                        }
-                    }
+        .map(|object| {
+            let placement = level.scenario.placements.get(object.placement as usize).filter(|_| !object.gone)?;
+            let team = match placement.kind {
+                ObjectType::Biped | ObjectType::Giant | ObjectType::Creature => placement.definition.as_ref().and_then(|definition| {
+                    let key = (definition.group, definition.path.to_ascii_lowercase());
+                    *teams.entry(key).or_insert_with(|| definition_team(definition, tags))
                 }),
                 _ => None,
             };
-            odst_visr_class(pl.kind, pl.flags.dead, pl.flags.render_as_default_in_vision_mode, team, allies)
+            odst_visr_class(placement.kind, placement.flags.dead, placement.flags.render_as_default_in_vision_mode, team, &[])
         })
         .collect()
 }
 
 /// The level's vision mode: the scenario's `vision mode override`, else
-/// globals → `rasterizer_globals_ref` → `Vision Mode Settings`
-/// (`vision_mode_get_globals`; 1-odst §5.1).
-pub fn odst_vision_mode_load(p: &BackendTags, scenario_path: &str, game: GameId, warnings: &mut Vec<String>) -> Option<VisionModeInUse> {
-    let scenario = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: scenario_path.to_owned() }, warnings);
-    let over = scenario.as_ref().and_then(|t| tag_ref_field(&t.root(), "vision mode override"));
-    drop(scenario);
-    let (tag, from_scenario) = match over {
-        Some(r) => (r, true),
+/// globals, `rasterizer_globals_ref`, `Vision Mode Settings`
+/// (`vision_mode_get_globals`).
+fn vision_mode(level: &Level, tags: &Tags) -> Option<VisionModeInUse> {
+    let (tag, from_scenario) = match &level.scenario.settings.vision_mode {
+        Some(of_scenario) => (of_scenario.clone(), true),
         None => {
-            let globals = read_tag(p, &TagReference { group: Some(GLOBALS.0), path: GLOBALS.1.into() }, warnings)?;
-            let rasg = tag_ref_field(&globals.root(), "rasterizer_globals_ref")?;
-            drop(globals);
-            let rasg = read_tag(p, &rasg, warnings)?;
-            (tag_ref_field(&rasg.root(), "Vision Mode Settings")?, false)
+            let globals = tags.noted(tags.tag((b"matg", r"globals\globals")))?;
+            let rasterizer = tags.noted(tags.tag(&reference(globals.root(), "rasterizer_globals_ref")?))?;
+            (reference(rasterizer.root(), "Vision Mode Settings")?, false)
         }
     };
-    let vm = read_tag(p, &tag, warnings)?;
-    let settings = VisionMode::from_root(vm.root());
-    let overlay_ref = tag_ref_field(&vm.root(), "camera fx overlay");
-    drop(vm);
-    let camera_fx_overlay = overlay_ref.and_then(|r| {
-        let t = read_tag(p, &r, warnings)?;
-        let (mut settings, _) = CameraFxSettings::decode_root(t.root(), game);
-        let done = camera_fx_settings_postprocess(&mut settings);
-        Some(CameraFxTag { tag: r, settings, filled: done.filled })
-    });
-    Some(VisionModeInUse { tag, from_scenario, settings, camera_fx_overlay })
+    let settings = tags.noted(tags.tag(&tag))?;
+    let root = settings.root();
+    Some(VisionModeInUse { settings: VisionMode::from_root(root), camera_fx_overlay: reference(root, "camera fx overlay"), tag, from_scenario })
 }
 
-// ---------------------------------------------------------------- assembly
-
-/// [`odst_level_assembly_with`] with every builder on.
-pub fn odst_level_assembly(level: &Level, p: &BackendTags) -> OdstLevelAssembly {
-    odst_level_assembly_with(level, p, &AssemblyOptions::default())
-}
-
-/// Run the ODST builders over `level` (module doc). `light_decorators`
-/// lights the decorators where a BSP has lightmap data (the game's
-/// `light_decorators`, on by default); off, each keeps its tint.
-pub fn odst_level_assembly_with(level: &Level, p: &BackendTags, options: &AssemblyOptions) -> OdstLevelAssembly {
-    let shared = AssemblyOptions { object_lighting: false, decals: false, decorators: false, ..*options };
-    let mut a = halo3_level_assembly_with(level, p, &shared);
-    if level.scenario.game != GameId::Halo3Odst {
-        a.warnings.push(format!("{:?} is not an ODST level: only Halo 3's shared steps ran", level.scenario.game));
-        return OdstLevelAssembly { assembly: a, vision_mode: None, visr_classes: Vec::new() };
-    }
-    let mut clock = Instant::now();
-    let mut step = |a: &mut Halo3LevelAssembly, name: &'static str| {
-        a.steps.push((name, clock.elapsed().as_secs_f64() * 1000.0));
-        clock = Instant::now();
-    };
-
-    if options.object_lighting || options.decals || options.decorators {
-        let sampling = level_sampling_load(p, level, options.sampling);
-        a.warnings.extend_from_slice(&sampling.warnings);
-        step(&mut a, "sampling");
-        if options.object_lighting {
-            let inputs = object_lighting_inputs_load(p, level);
-            a.warnings.extend_from_slice(&inputs.warnings);
-            a.object_lights = level
-                .objects
-                .iter()
-                .map(|o| {
-                    let (light, source, diffuse) = odst_object_lighting_sampled(level, &sampling, &inputs, o);
-                    ObjectLight { light, source, diffuse }
-                })
-                .collect();
-            step(&mut a, "object lighting (ODST)");
-        }
-        if options.decals {
-            let inputs = runtime_decal_inputs_load(p, level);
-            a.warnings.extend_from_slice(&inputs.warnings);
-            a.decals = runtime_decals(level, &sampling, &inputs);
-            let mut outside = 0;
-            for (i, d) in a.decals.iter().enumerate() {
-                match a.bsps.iter_mut().find(|b| b.index == d.bsp).and_then(|b| b.decals.get_mut(usize::from(d.cluster))) {
-                    Some(list) => list.push(i as u32),
-                    None => outside += 1,
-                }
-            }
-            if outside > 0 {
-                a.warnings.push(format!("{outside} decal meshes name a cluster their BSP does not have"));
-            }
-            step(&mut a, "decals");
-        }
-        if options.decorators {
-            let inputs = odst_decorator_inputs_load(p, level);
-            a.warnings.extend_from_slice(&inputs.warnings);
-            a.decorators = odst_decorator_build(level, &inputs);
-            odst_decorators_light(level, &sampling, &inputs, &mut a.decorators, options.light_decorators);
-            step(&mut a, "decorators (ODST)");
-        }
-    }
-
-
-    let mut warnings = Vec::new();
-    let vision_mode = odst_vision_mode_load(p, &level.scenario.path, level.scenario.game, &mut warnings);
-    // No script sets an allegiance: each team is only its own friend.
-    let visr_classes = odst_visr_classes(p, level, &[], &mut warnings);
-    a.warnings.extend(warnings);
-    step(&mut a, "vision mode");
-    OdstLevelAssembly { assembly: a, vision_mode, visr_classes }
+/// ODST's own part. `patchy`: the scenario's throttles leave the patchy fog
+/// on.
+pub(super) fn odst_level_assembly(job: &mut AssemblyJob<'_>, patchy: bool) -> Result<OdstLevelAssembly, LevelError> {
+    let (level, tags) = (job.level, job.tags);
+    let assembly = Halo3LevelAssembly::read(level, patchy, tags);
+    job.done("atmosphere")?;
+    let vision_mode = vision_mode(level, tags);
+    let visr_classes = visr_classes(level, tags);
+    job.done("vision mode")?;
+    Ok(OdstLevelAssembly { assembly, vision_mode, visr_classes })
 }
 
 // ---------------------------------------------------------------- VISR constants
@@ -350,14 +168,10 @@ pub fn odst_level_assembly_with(level: &Level, p: &BackendTags, options: &Assemb
 // `0x14059B8A0`: 0 on foot, 1 in a vehicle seat, 2 a flying camera),
 // `falloff = (8^(1/8) / radius)`; with the ping cycle `C = speed·delay +
 // width + radius` and the phase `p`, `ping = (C·frac(p), min(C·p, radius),
-// −1/width, falloff power)`; per class `i`, with the colour functions at
+// −1/width, falloff power)`; per class `i`, with the color functions at
 // `frac(p)` and `s` the vision intensity, `colors[i][0] = (default ·
 // intensity · s, alpha · s)`, `colors[i][1] = (ping · ping intensity · s,
 // overlapping dimming factor)`. The composite itself is the renderer's.
-
-use std::sync::Arc;
-
-use blam_tags::tag_function::TagFunction;
 
 /// The ping block a camera reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,8 +204,7 @@ pub struct PingSettings {
 
 impl PingSettings {
     /// `C = speed·delay + (width + radius)`: the distance one cycle covers,
-    /// added in the game's order (atlas_tag_test `0x14059C370`,
-    /// `ida_q_halo3_odst.md`).
+    /// added in the game's order (atlas_tag_test `0x14059C370`).
     pub fn cycle(&self) -> f32 {
         self.speed * self.delay + (self.width + self.radius)
     }
@@ -409,7 +222,7 @@ impl PingSettings {
     }
 }
 
-/// One class's colours, as the tag states them.
+/// One class's colors, as the tag states them.
 #[derive(Clone, Default)]
 pub struct VisionModeClass {
     pub default_color: Option<Arc<TagFunction>>,
@@ -432,13 +245,11 @@ impl std::fmt::Debug for VisionModeClass {
 }
 
 /// A `vision_mode` tag's settings as the composite's constants read them
-/// (the colour functions parsed): the game's read (`vision_mode_set_shader_
-/// constants`, atlas_tag_test `0x14059C370`, `ida_q_halo3_odst.md` "ODST:
-/// VISR"), the overlapping dimming factor included. The one read: the
-/// level assembly keeps it too. The ODST definitions name some fields with
-/// a trailing `!` (`overlapping dimming factor n!`), the layout's markup,
-/// so each real is read by its clean name or with the `!`. Whether MCC's
-/// ODST dll lays this out as atlas_tag_test does is not verified.
+/// (the color functions parsed): the game's read
+/// (`vision_mode_set_shader_constants`, atlas_tag_test `0x14059C370`), the
+/// overlapping dimming factor included. The ODST definitions name some
+/// fields with a trailing `!` (`overlapping dimming factor n!`), the layout's
+/// markup, so each real is read by its clean name or with the `!`.
 #[derive(Debug, Clone, Default)]
 pub struct VisionMode {
     /// On foot, in a vehicle, flying camera.

@@ -1,70 +1,56 @@
-//! A loaded Halo CE level assembled for drawing: what the game reads or
-//! computes when it loads the structure BSP, beyond the [`Level`]. Package
-//! CE-E (no Ares counterpart).
+//! Halo CE's own part of a [`LevelAssembly`](crate::scenario::scenario_level_assembly::LevelAssembly):
+//! what the game reads or computes when it loads the structure BSP, beyond the
+//! [`Level`].
 //!
-//! [`halo1_level_assembly`] reads each active BSP's tag once more and the
-//! tags it names, and builds (4-ce §5):
+//! - per BSP: the materials in draw order (lightmap, then material) with their
+//!   lightmap page, shader type, the transparent submission data and whether
+//!   they are a mirror; per cluster its sky, planar fog, weather, lens flare
+//!   markers and mirrors; the surfaces and receivers of the structure's own
+//!   read; the detail objects;
+//! - the scenario's skies (fog blocks, lights with their flare directions) and
+//!   every `fog` tag, postprocessed
+//!   ([`render_fog_halo1`](crate::render::render_fog_halo1));
+//! - the lights the created objects' definitions attach, postprocessed;
+//! - the placed decals rebuilt as the game rebuilds them
+//!   ([`structure_runtime_decals_halo1`](crate::structures::structure_runtime_decals_halo1));
+//! - the weather systems the palettes name and the detail object collections of
+//!   the scenario's palette.
 //!
-//! - the materials in draw order (lightmap → material) with their lightmap
-//!   page, shader type, the transparent submission data (`centroid`,
-//!   `plane`, the material lighting block, `decal`, `draw before water`)
-//!   and whether they are a mirror (1-ce §2, §8; 3-ce §B, §C);
-//! - per cluster: its sky, planar fog, weather, lens flare marker range and
-//!   mirrors (1-ce §4–§5, §9);
-//! - subcluster bounds and render surface IDs, with the original mesh's
-//!   triangle-to-surface mapping (5-ce §A.3);
-//! - the BSP's fog planes, regions and palette, its weather palette and
-//!   polyhedra, lens flares and markers, and its baked detail objects
-//!   (2-ce §4);
-//! - the scenario's skies (fog blocks, lights with their flare directions)
-//!   and every `fog` tag, postprocessed ([`render_fog_halo1`]);
-//! - every created object's lighting and whether it casts a shadow
-//!   ([`render_objects_static_lighting_halo1`]), and the lights its
-//!   definition attaches, postprocessed (3-ce §F.2);
-//! - the placed decals rebuilt as the game rebuilds them, with their
-//!   geometry ([`structure_runtime_decals_halo1`]);
-//! - the weather systems the palettes name ([`weather_halo1`]) and the
-//!   detail object collections of the scenario palette.
-//!
-//! Per view, [`Halo1LevelAssembly::view_fog`] gives the fog of a camera in a
-//! cluster, [`Halo1LevelAssembly::fog_screen`] its fog screen,
+//! Per view, [`Halo1LevelAssembly::atmospheric_fog`] and
+//! [`Halo1LevelAssembly::planar_fog`] give the fogs of a camera in a cluster,
+//! [`Halo1LevelAssembly::fog_screen`] its fog screen,
 //! [`Halo1LevelAssembly::weather_palette_for_view`] its weather and
 //! [`halo1_render_camera_mirror`] the mirrored camera of a mirror.
-//!
-//! [`render_fog_halo1`]: crate::render::render_fog_halo1
-//! [`render_objects_static_lighting_halo1`]: crate::render::render_objects_static_lighting_halo1
-//! [`structure_runtime_decals_halo1`]: crate::structures::structure_runtime_decals_halo1
-//! [`weather_halo1`]: crate::effects::weather_halo1
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::ops::Deref;
+use std::sync::Arc;
 
-use blam_tags::bitmap::BitmapDefinition;
-use blam_tags::tag_files::tag_fields::TagFieldData;
-use blam_tags::game::GameId;
-use blam_tags::math::RealPoint3d;
-use blam_tags::{TagFile, TagStruct};
-use blam_tags_definitions::runtime::fold;
+use blam_tags::TagStruct;
+use blam_tags::math::RealPlane3d;
+use blam_tags::math::real_math::dot;
+use blam_tags_definitions::runtime::{TagReference, fold};
 
-use crate::effects::weather_halo1::{
-    CameraFogRegion, WeatherFogRegion, WeatherPaletteEntry, WeatherPolyhedron, WeatherSystemDefinition, weather_palette_index, weather_palette_read,
-    weather_system_read,
-};
-use crate::geometry::geometry_sampling::{object_struct, read_tag};
-use crate::physics::collisions::LeafLocator;
-use crate::render::render_fog_halo1::{halo1_tag_ref_field, AtmosphericFog, FogDefinition, FogScreen, Halo1FogInputs, Halo1ViewFog, PlanarFogSource, fog_definition_read, halo1_view_fog};
-use crate::render::render_objects_static_lighting_halo1::{Halo1LightingBsp, Halo1ObjectLight, RenderLighting, halo1_definition_flags_load, halo1_object_lighting};
+use crate::effects::weather_halo1::WeatherSystemDefinition;
+use crate::objects::object_definitions::ObjectDefinition;
+use crate::render::render_fog_halo1::{AtmosphericFog, FogDefinition, FogScreen, PlanarFogSource, fog_definition_read};
+use crate::render::render_objects_static_lighting_halo1::RenderLighting;
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_zone_state::Level;
+use crate::scenario::scenario_layers::reference;
+use crate::scenario::scenario_level_assembly::AssemblyJob;
+use crate::scenario::scenario_zone_state::{Level, LevelError, LoadedBsp};
+use crate::structures::detail_object_definitions_halo1::HaloCeCollection;
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::structures::structure_detail_objects_halo1::{DetailObjects, structure_detail_objects_read};
+use crate::structures::structure_cluster_palettes::{Halo1StructureEnvironment, WeatherPaletteEntry, WeatherPolyhedron};
+use crate::structures::structure_detail_objects_halo1::DetailObjects;
 use crate::structures::structure_runtime_decals_halo1::{Halo1Decals, halo1_decal_inputs_load, halo1_decals};
+use crate::structures::structures::StructureOwn;
 use crate::structures::structures_halo1::{Halo1ReceiverBsp, Halo1SurfaceVisibility};
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
+use crate::tag_files::Tags;
+use crate::tag_files::tag_fields::has_flag_in_any;
 
-/// A shader's type (the word the game sets at shader +36; 1-ce §2.4).
+/// A shader's type (the word the game sets at shader +36).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Halo1ShaderType {
     Environment,
@@ -129,7 +115,7 @@ impl Halo1ShaderType {
 pub struct Halo1ShaderFacts {
     pub shader_type: Halo1ShaderType,
     /// `decal` (generic, chicago, chicago extended, glass, meter): drawn at
-    /// submission in pass 14, unsorted, depth biased (3-ce §B.1.2).
+    /// submission in pass 14, unsorted, depth biased.
     pub decal: bool,
     /// `draw before water` (generic, chicago, chicago extended).
     pub draw_before_water: bool,
@@ -230,38 +216,41 @@ pub struct Halo1FogRegion {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Halo1LensFlareMarker {
     pub position: [f32; 3],
-    /// The direction bytes × 1/127, normalised.
+    /// The direction bytes × 1/127, normalized.
     pub direction: [f32; 3],
     /// A [`Halo1BspAssembly::lens_flares`] index.
     pub lens_flare: u8,
 }
 
-/// One active BSP's data.
+/// One active BSP's data: what the BSP tag says ([`Halo1StructureEnvironment`],
+/// which this derefs to) and what the tags it names add.
 #[derive(Debug, Clone)]
 pub struct Halo1BspAssembly {
     pub index: BspIndex,
     pub sbsp: Option<TagReference>,
-    /// The BSP's `default *` lighting with its count forced to 2, when its
-    /// `default ambient color` red is not 0 (2-ce §2.5).
-    pub default_lighting: Option<RenderLighting>,
+    pub environment: Arc<Halo1StructureEnvironment>,
+    /// The environment's, with their shaders' facts.
     pub materials: Vec<Halo1Material>,
-    pub clusters: Vec<Halo1Cluster>,
-    pub surface_visibility: Halo1SurfaceVisibility,
-    pub receiver_bsp: Halo1ReceiverBsp,
-    pub fog_planes: Vec<Halo1FogPlane>,
-    pub fog_regions: Vec<Halo1FogRegion>,
+    pub surface_visibility: Arc<Halo1SurfaceVisibility>,
+    pub receiver_bsp: Arc<Halo1ReceiverBsp>,
     /// Per `fog palette` entry: a [`Halo1LevelAssembly::fogs`] index.
     pub fog_palette: Vec<Option<usize>>,
     pub weather_palette: Vec<WeatherPaletteEntry>,
     /// Per weather palette entry: a [`Halo1LevelAssembly::weather_systems`]
     /// index.
     pub weather_systems: Vec<Option<usize>>,
-    pub weather_polyhedra: Vec<WeatherPolyhedron>,
-    pub lens_flares: Vec<Option<TagReference>>,
-    pub lens_flare_markers: Vec<Halo1LensFlareMarker>,
-    pub detail_objects: DetailObjects,
-    /// The object light sampler's view of the BSP (for objects that move).
-    pub lighting: Halo1LightingBsp,
+    pub weather_polyhedra: Arc<[WeatherPolyhedron]>,
+    /// Each moved up by its collection's `global z offset`; none without a
+    /// palette.
+    pub detail_objects: Arc<DetailObjects>,
+}
+
+impl Deref for Halo1BspAssembly {
+    type Target = Halo1StructureEnvironment;
+
+    fn deref(&self) -> &Halo1StructureEnvironment {
+        &self.environment
+    }
 }
 
 /// One `sky.lights` element.
@@ -270,7 +259,7 @@ pub struct Halo1SkyLight {
     pub lens_flare: Option<TagReference>,
     pub lens_flare_marker_name: String,
     /// `vector3d_from_euler_angles2d(direction)`: the flare sits at `camera +
-    /// direction × 1023.875` (1-ce §4.4).
+    /// direction × 1023.875`.
     pub direction: [f32; 3],
     pub color: [f32; 3],
     pub power: f32,
@@ -294,7 +283,7 @@ pub struct Halo1Sky {
     pub lights: Vec<Halo1SkyLight>,
 }
 
-/// A `light` tag after its block proc (MCC `0x7F83C0`, 3-ce §F.2).
+/// A `light` tag after its block proc (MCC `0x7F83C0`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo1LightDefinition {
     pub tag: TagReference,
@@ -322,20 +311,12 @@ pub struct Halo1LightDefinition {
 }
 
 impl Halo1LightDefinition {
-    /// The spot terms of c16.w / c17.w (2-ce §2.8): `(0, 1)` without a cone,
+    /// The spot terms of c16.w / c17.w: `(0, 1)` without a cone,
     /// else `(1/(p − q), −q/(p − q))`.
     pub fn spot_terms(&self) -> (f32, f32) {
         let (p, q) = (self.cos_falloff, self.cos_cutoff);
         if p == -1.0 || p == q { (0.0, 1.0) } else { (1.0 / (p - q), -q / (p - q)) }
     }
-}
-
-/// A light an object's definition attaches.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Halo1AttachedLight {
-    /// A [`Halo1LevelAssembly::lights`] index.
-    pub light: usize,
-    pub marker: String,
 }
 
 /// One type of a detail object collection.
@@ -349,7 +330,8 @@ pub struct Halo1DetailType {
     pub minimum_color: [f32; 3],
     pub maximum_color: [f32; 3],
     /// The sprite plate's sprites before this type's sequence, in sequence
-    /// order (the c29 table's base) `[inferred: run-time bytes +34, +35]`.
+    /// order (the c29 table's base), as the collection's load step (MCC
+    /// `0x5A9200`) counts them.
     pub first_frame: usize,
     pub frame_count: usize,
 }
@@ -364,49 +346,39 @@ pub struct Halo1DetailCollection {
     pub types: Vec<Halo1DetailType>,
 }
 
-/// What drawing a Halo CE level needs beyond the [`Level`], owned and
-/// `Send`.
+/// What drawing a Halo CE level needs beyond the [`Level`] and the common
+/// assembly.
 #[derive(Debug, Clone, Default)]
 pub struct Halo1LevelAssembly {
+    /// By [`Level::bsps`].
     pub bsps: Vec<Halo1BspAssembly>,
     /// Per scenario sky; `None` when its tag would not read.
     pub skies: Vec<Option<Halo1Sky>>,
     /// Every `fog` tag the level names, postprocessed.
     pub fogs: Vec<FogDefinition>,
-    pub weather_systems: Vec<WeatherSystemDefinition>,
-    /// Per [`Level::objects`] index.
-    pub object_lights: Vec<Halo1ObjectLight>,
-    /// Per [`Level::objects`] index: the lights its definition attaches.
-    pub object_attached_lights: Vec<Vec<Halo1AttachedLight>>,
+    pub weather_systems: Vec<Arc<WeatherSystemDefinition>>,
+    /// Every light the definitions of the created objects attach, once, in the
+    /// order of [`Level::objects`].
     pub lights: Vec<Halo1LightDefinition>,
     pub decals: Halo1Decals,
     /// Per scenario `detail object collection palette` entry.
     pub detail_collections: Vec<Option<Halo1DetailCollection>>,
     /// `scenario.flags` `color correction (ntsc->srgb)`: the final blit's
-    /// `c.x` (1-ce §7).
+    /// `c.x`.
     pub color_correction: bool,
     /// `scenario.flags` `cortana hack`: flagged transparent groups sort last.
     pub cortana_hack: bool,
-    pub warnings: Vec<String>,
-    /// `(step, milliseconds)`, in order.
-    pub steps: Vec<(&'static str, f64)>,
 }
-
-// The assembly is built on a worker with the level and handed back.
-const _: fn() = || {
-    fn send<T: Send>() {}
-    send::<Halo1LevelAssembly>();
-};
 
 /// The cluster a camera at `p` is in (`structure_visibility_find_camera` MCC
 /// `0x896040`): the leaf of the loaded BSP, then its cluster. The game keeps
 /// the last valid leaf when the camera leaves the BSP; a caller does that by
 /// keeping the last answer.
 pub fn halo1_camera_cluster(level: &Level, p: [f32; 3]) -> Option<ClusterReference> {
-    level.collision.cluster_at(level.active, RealPoint3d { x: p[0], y: p[1], z: p[2] })
+    level.cluster_at(p)
 }
 
-/// A mirrored camera (`render_camera_mirror` MCC `0x829370`, 3-ce §D.5.2).
+/// A mirrored camera (`render_camera_mirror` MCC `0x829370`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Halo1MirrorCamera {
     pub position: [f32; 3],
@@ -420,7 +392,6 @@ pub struct Halo1MirrorCamera {
 
 /// The camera a mirror of plane `(n, d)` renders from.
 pub fn halo1_render_camera_mirror(position: [f32; 3], forward: [f32; 3], up: [f32; 3], plane: [f32; 4]) -> Halo1MirrorCamera {
-    use blam_tags::math::real_math::dot;
     let original = plane;
     let mut n = [plane[0], plane[1], plane[2]];
     let mut d = plane[3];
@@ -448,7 +419,7 @@ pub fn halo1_render_camera_mirror(position: [f32; 3], forward: [f32; 3], up: [f3
     }
 }
 
-/// What the transparent sort compares (1-ce §8.2).
+/// What the transparent sort compares.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Halo1TransparentKey {
     /// A generic, chicago or chicago extended shader with `draw before
@@ -535,7 +506,7 @@ impl Halo1LevelAssembly {
                 let fog_index = Self::region_fog_index(b, plane.front_region?)?;
                 let fog = self.fogs.get(fog_index)?;
                 let p = plane.plane;
-                Some((PlanarFogSource::Plane { plane: blam_tags::math::RealPlane3d { i: p[0], j: p[1], k: p[2], d: p[3] }, fog: fog_index }, fog))
+                Some((PlanarFogSource::Plane { plane: RealPlane3d { i: p[0], j: p[1], k: p[2], d: p[3] }, fog: fog_index }, fog))
             }
             Halo1ClusterFog::Region(r) => {
                 let index = Self::region_fog_index(b, r)?;
@@ -564,15 +535,7 @@ impl Halo1LevelAssembly {
         self.skies.get(usize::from(cluster.sky?))?.as_ref()
     }
 
-    /// The fog of a view from `eye` along `forward` in cluster `c` (`None`
-    /// outside every cluster).
-    pub fn view_fog(&self, c: Option<ClusterReference>, eye: [f32; 3], forward: [f32; 3], z_near: f32, z_far: f32) -> Halo1ViewFog {
-        let (atmospheric, sky_visible) = self.atmospheric_fog(c);
-        let planar = c.and_then(|c| self.planar_fog(c));
-        halo1_view_fog(&Halo1FogInputs { atmospheric, sky_visible, planar, eye, forward, z_near, z_far })
-    }
-
-    /// The fog screen of a camera in cluster `c` (3-ce §A.1.2): the planar
+    /// The fog screen of a camera in cluster `c`: the planar
     /// fog's tag whenever the cluster has planar fog; else the `indoor fog
     /// screen` of `skies[0]`, whose density is the external intensity (1
     /// when the cluster sees no sky).
@@ -586,326 +549,195 @@ impl Halo1LevelAssembly {
         Some((&fog.screen, Some(if indoor { 1.0 } else { 0.0 })))
     }
 
-    /// The weather palette entry a camera at `camera` in cluster `c` sees,
-    /// and whether it is under water (3-ce §D.1.2).
+    /// The weather palette entry a camera at `camera` in cluster `c` sees, and
+    /// whether it is under water (MCC `0x4B4240`): the entry of the fog region
+    /// it stands in, else the cluster's. It stands in a fog plane's front region
+    /// while it is under the plane, a water's plane lowered by its `distance to
+    /// water plane`.
     pub fn weather_palette_for_view(&self, c: ClusterReference, camera: [f32; 3]) -> (Option<u16>, bool) {
         let Some((b, cluster)) = self.cluster(c) else { return (None, false) };
-        let regions: Vec<WeatherFogRegion> = b
-            .fog_regions
-            .iter()
-            .enumerate()
-            .map(|(i, r)| WeatherFogRegion { weather_palette: r.weather_palette, under_water: self.region_fog(b, i as u16).is_some_and(|f| f.is_water) })
-            .collect();
-        let fog = match cluster.fog {
-            Halo1ClusterFog::None => CameraFogRegion::None,
-            Halo1ClusterFog::Region(r) => CameraFogRegion::Region { region: usize::from(r) },
-            Halo1ClusterFog::Plane(i) => match b.fog_planes.get(usize::from(i)) {
-                Some(p) => {
-                    let region = p.front_region.map(usize::from);
-                    let water = region.and_then(|r| self.region_fog(b, r as u16)).filter(|f| f.is_water).map_or(0.0, |f| f.distance_to_water_plane);
-                    CameraFogRegion::Plane { plane: p.plane, region, water_offset: water }
-                }
-                None => CameraFogRegion::None,
-            },
+        let region = match cluster.fog {
+            Halo1ClusterFog::None => None,
+            Halo1ClusterFog::Region(region) => Some(region),
+            Halo1ClusterFog::Plane(i) => b.fog_planes.get(usize::from(i)).and_then(|p| {
+                let region = p.front_region?;
+                let water = self.region_fog(b, region).filter(|fog| fog.is_water).map_or(0.0, |fog| fog.distance_to_water_plane);
+                let [i, j, k, d] = p.plane;
+                (dot([i, j, k], camera) - d + water < 0.0).then_some(region)
+            }),
         };
-        weather_palette_index(camera, fog, &regions, cluster.weather)
+        let Some((region, index)) = region.and_then(|index| Some((b.fog_regions.get(usize::from(index))?, index))) else {
+            return (cluster.weather, false);
+        };
+        (region.weather_palette.or(cluster.weather), self.region_fog(b, index).is_some_and(|fog| fog.is_water))
     }
 }
 
 // ---------------------------------------------------------------- reading
 
-fn flag_names(s: &TagStruct<'_>, field: &str) -> Vec<String> {
-    s.read_flag_names(field).unwrap_or_default().iter().map(|(_, n)| fold(n)).collect()
-}
-
-/// Whether any field named `field` has option `name` set (a shader names
-/// several fields `flags`).
-fn any_flag(s: &TagStruct<'_>, field: &str, name: &str) -> bool {
-    let want = fold(name);
-    s.fields().filter(|f| f.clean_name() == field).any(|f| f.flag_names().any(|(_, n)| fold(n) == want))
-}
-
-fn index16(v: Option<i128>) -> Option<u16> {
-    v.and_then(|v| u16::try_from(v).ok()).filter(|&v| v != u16::MAX)
-}
-
 fn shader_facts(root: &TagStruct<'_>, group: &str) -> Halo1ShaderFacts {
     let shader_type = Halo1ShaderType::from_group(group);
-    let flags = flag_names(root, "flags");
-    let has = |name: &str| flags.contains(&fold(name));
     let transparent_flags = matches!(
         shader_type,
         Halo1ShaderType::TransparentGeneric | Halo1ShaderType::TransparentChicago | Halo1ShaderType::TransparentChicagoExtended
     );
+    let decal_flag = transparent_flags || matches!(shader_type, Halo1ShaderType::TransparentGlass | Halo1ShaderType::TransparentMeter);
+    let has = |name: &str| root.has_flag("flags", name);
     Halo1ShaderFacts {
         shader_type,
-        decal: matches!(
-            shader_type,
-            Halo1ShaderType::TransparentGeneric
-                | Halo1ShaderType::TransparentChicago
-                | Halo1ShaderType::TransparentChicagoExtended
-                | Halo1ShaderType::TransparentGlass
-                | Halo1ShaderType::TransparentMeter
-        ) && has("decal"),
+        decal: decal_flag && has("decal"),
         draw_before_water: transparent_flags && has("draw before water"),
         water_draw_before_fog: shader_type == Halo1ShaderType::TransparentWater && has("draw before fog"),
         mirror: match shader_type {
-            Halo1ShaderType::Environment => any_flag(root, "flags", "dynamic mirror"),
-            Halo1ShaderType::TransparentGlass => root.read_enum_name("reflection type").is_some_and(|t| fold(&t) == fold("dynamic mirror")),
-            _ => false,
+            Halo1ShaderType::Environment => has_flag_in_any(*root, "flags", "dynamic mirror"),
+            Halo1ShaderType::TransparentGlass => fold(&root.option("reflection type")) == fold("dynamic mirror"),
+            Halo1ShaderType::Model
+            | Halo1ShaderType::TransparentGeneric
+            | Halo1ShaderType::TransparentChicago
+            | Halo1ShaderType::TransparentChicagoExtended
+            | Halo1ShaderType::TransparentWater
+            | Halo1ShaderType::TransparentMeter
+            | Halo1ShaderType::TransparentPlasma
+            | Halo1ShaderType::Unknown => false,
         },
         alpha_tested: shader_type == Halo1ShaderType::Environment && has("alpha-tested"),
     }
 }
 
-/// Reads tags once each, by path.
-struct Reader<'p> {
-    p: &'p BackendTags,
-    warnings: Vec<String>,
-    shaders: HashMap<String, Halo1ShaderFacts>,
-    fogs: Vec<FogDefinition>,
-    fog_index: HashMap<String, Option<usize>>,
-    weather: Vec<WeatherSystemDefinition>,
-    weather_index: HashMap<String, Option<usize>>,
+/// Things made from tags, each tag once, in the order they were first asked
+/// for.
+struct Once<T> {
+    list: Vec<T>,
+    index: HashMap<String, Option<usize>>,
+}
+
+impl<T> Default for Once<T> {
+    fn default() -> Self {
+        Self { list: Vec::new(), index: HashMap::new() }
+    }
+}
+
+impl<T> Once<T> {
+    /// The place in `list` of what `make` makes of the tag `r`; `None` for one
+    /// that does not read, which is not asked for again.
+    fn of(&mut self, r: &TagReference, make: impl FnOnce() -> Option<T>) -> Option<usize> {
+        let key = r.path.to_ascii_lowercase();
+        if let Some(&known) = self.index.get(&key) {
+            return known;
+        }
+        let place = make().map(|made| {
+            self.list.push(made);
+            self.list.len() - 1
+        });
+        self.index.insert(key, place);
+        place
+    }
+}
+
+/// The tags more than one BSP or sky names.
+struct Reader<'a> {
+    tags: &'a Tags,
+    /// Shaders of two groups may share a name.
+    shaders: HashMap<(Option<u32>, String), Halo1ShaderFacts>,
+    fogs: Once<FogDefinition>,
+    weather: Once<Arc<WeatherSystemDefinition>>,
 }
 
 impl Reader<'_> {
-    fn read(&mut self, r: &TagReference) -> Option<std::sync::Arc<TagFile>> {
-        read_tag(self.p, r, &mut self.warnings)
-    }
-
+    /// Its type is the reference's group, so a shader that does not read keeps
+    /// it.
     fn shader(&mut self, r: &TagReference) -> Halo1ShaderFacts {
-        let key = r.path.to_ascii_lowercase();
-        if let Some(&f) = self.shaders.get(&key) {
-            return f;
-        }
-        let group = self.p.group_name(r);
-        let facts = self.read(r).map_or(Halo1ShaderFacts { shader_type: Halo1ShaderType::from_group(group), ..Halo1ShaderFacts::default() }, |t| shader_facts(&t.root(), group));
-        self.shaders.insert(key, facts);
-        facts
+        let tags = self.tags;
+        *self.shaders.entry((r.group, r.path.to_ascii_lowercase())).or_insert_with(|| {
+            let group = r.group.and_then(|group| tags.group_name(group)).unwrap_or_default();
+            match tags.noted(tags.tag(r)) {
+                Some(tag) => shader_facts(&tag.root(), &group),
+                None => Halo1ShaderFacts { shader_type: Halo1ShaderType::from_group(&group), ..Halo1ShaderFacts::default() },
+            }
+        })
     }
 
     fn fog(&mut self, r: &TagReference) -> Option<usize> {
-        let key = r.path.to_ascii_lowercase();
-        if let Some(&i) = self.fog_index.get(&key) {
-            return i;
-        }
-        let i = self.read(r).map(|t| {
-            self.fogs.push(fog_definition_read(r.clone(), &t.root()));
-            self.fogs.len() - 1
-        });
-        self.fog_index.insert(key, i);
-        i
+        let tags = self.tags;
+        self.fogs.of(r, || Some(fog_definition_read(r.clone(), &tags.noted(tags.tag(r))?.root())))
     }
 
     fn weather_system(&mut self, r: &TagReference) -> Option<usize> {
-        let key = r.path.to_ascii_lowercase();
-        if let Some(&i) = self.weather_index.get(&key) {
-            return i;
-        }
-        let i = self.read(r).map(|t| {
-            let mut system = weather_system_read(r.clone(), &t.root());
-            for ty in &mut system.types {
-                if let Some(bitmap) = ty.sprite_bitmap.clone().and_then(|b| self.read(&b)) {
-                    ty.sequences = BitmapDefinition::from_tag(&bitmap).sequences.iter().map(|s| (s.sprites.len(), s.first_bitmap_index == -1)).collect();
-                }
-                // Its motion's `point_physics` (§D.1.5).
-                if let Some(physics) = ty.physics.clone().and_then(|r| self.read(&r)) {
-                    ty.point_physics = Some(crate::effects::weather_halo1::WeatherPointPhysics::read(&physics.root()));
-                }
-            }
-            self.weather.push(system);
-            self.weather.len() - 1
-        });
-        self.weather_index.insert(key, i);
-        i
+        let tags = self.tags;
+        self.weather.of(r, || tags.noted(tags.runtime::<WeatherSystemDefinition>(r, &())))
     }
-}
 
-fn materials_read(reader: &mut Reader<'_>, root: &TagStruct<'_>) -> Vec<Halo1Material> {
-    let lit = halo1_tag_ref_field(root, "lightmap bitmaps").is_some();
-    let mut out = Vec::new();
-    let Some(lightmaps) = root.field("lightmaps").and_then(|f| f.as_block()) else { return out };
-    for (li, lm) in lightmaps.iter().enumerate() {
-        let bitmap = index16(lm.read_int_any("bitmap")).filter(|_| lit);
-        let Some(block) = lm.field("materials").and_then(|f| f.as_block()) else { continue };
-        for m in block.iter() {
-            let shader = halo1_tag_ref_field(&m, "shader");
-            let shader_facts = shader.as_ref().map(|s| reader.shader(s)).unwrap_or_default();
-            let flags = flag_names(&m, "flags");
-            let c = m.read_point3d("centroid");
-            let p = m.read_plane3d("plane");
-            out.push(Halo1Material {
-                lightmap: li as u16,
-                lightmap_bitmap: bitmap,
-                shader,
-                shader_facts,
-                shader_permutation: m.read_int_any("shader permutation").map_or(0, |v| v as i16),
-                coplanar: flags.contains(&fold("coplanar")),
-                fog_plane: flags.contains(&fold("fog plane")),
-                centroid: [c.x, c.y, c.z],
-                plane: [p.i, p.j, p.k, p.d],
-                lighting: RenderLighting::read(&m, ""),
-                breakable_surface: m.read_int_any("breakable surface").map_or(-1, |v| v as i16),
-            });
+    /// `z_offsets`: by entry of the scenario's `detail object collection
+    /// palette`.
+    fn bsp(&mut self, level: &Level, bsp: &LoadedBsp, z_offsets: &[f32]) -> Halo1BspAssembly {
+        let parts = &bsp.structure.parts;
+        let environment = parts.palettes.halo1.clone().unwrap_or_default();
+        let materials = environment
+            .materials
+            .iter()
+            .map(|material| Halo1Material { shader_facts: material.shader.as_ref().map(|r| self.shader(r)).unwrap_or_default(), ..material.clone() })
+            .collect();
+        let (surface_visibility, receiver_bsp) = match &bsp.structure.own {
+            StructureOwn::Halo1(own) => (Arc::clone(&own.visibility), Arc::clone(&own.receivers)),
+            StructureOwn::None | StructureOwn::Halo2(_) => Default::default(),
+        };
+        let weather_palette = parts.palettes.weather.clone();
+        Halo1BspAssembly {
+            index: bsp.index,
+            sbsp: level.scenario.bsps.get(usize::from(bsp.index)).and_then(|entry| entry.structure.clone()),
+            materials,
+            surface_visibility,
+            receiver_bsp,
+            fog_palette: environment.fogs.iter().map(|fog| self.fog(fog.as_ref()?)).collect(),
+            weather_systems: weather_palette.iter().map(|entry| self.weather_system(entry.particle_system.as_ref()?)).collect(),
+            weather_palette,
+            weather_polyhedra: Arc::clone(&parts.palettes.weather_polyhedra),
+            detail_objects: parts.decorators.with_palette(z_offsets),
+            environment,
         }
     }
-    out
-}
 
-fn clusters_read(root: &TagStruct<'_>) -> Vec<Halo1Cluster> {
-    let Some(block) = root.field("clusters").and_then(|f| f.as_block()) else { return Vec::new() };
-    block
-        .iter()
-        .map(|c| Halo1Cluster {
-            sky: index16(c.read_int_any("sky")),
-            fog: Halo1ClusterFog::from_stored(c.read_int_any("fog").map_or(-1, |v| v as i16)),
-            weather: index16(c.read_int_any("weather")),
-            lens_flare_markers: (
-                c.read_int_any("first lens flare marker index").map_or(0, |v| (v as i16).max(0) as u16),
-                c.read_int_any("lens flare marker count").map_or(0, |v| (v as i16).max(0) as u16),
-            ),
-            mirrors: c
-                .field("mirrors")
-                .and_then(|f| f.as_block())
-                .map(|b| {
-                    b.iter()
-                        .map(|m| {
-                            let p = m.read_plane3d("plane");
-                            Halo1Mirror {
-                                plane: [p.i, p.j, p.k, p.d],
-                                shader: halo1_tag_ref_field(&m, "shader"),
-                                vertices: m
-                                    .field("vertices")
-                                    .and_then(|f| f.as_block())
-                                    .map(|v| {
-                                        v.iter()
-                                            .map(|x| {
-                                                let q = x.read_point3d("point");
-                                                [q.x, q.y, q.z]
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default(),
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+    fn sky(&mut self, r: &TagReference) -> Option<Halo1Sky> {
+        let tag = self.tags.noted(self.tags.tag(r))?;
+        let root = tag.root();
+        Some(Halo1Sky {
+            tag: r.clone(),
+            model: reference(root, "model"),
+            animation_graph: reference(root, "animation_graph"),
+            outdoor_fog: sky_fog(AtmosphericFog::read(&root, "outdoor fog ")),
+            indoor_fog: sky_fog(AtmosphericFog::read(&root, "indoor fog ")),
+            indoor_fog_screen: reference(root, "indoor fog screen").and_then(|fog| self.fog(&fog)),
+            animations: root.elements("animations").iter().map(|a| (a.int_or("animation index", -1) as i16, a.real("period"))).collect(),
+            lights: root.elements("lights").iter().map(sky_light_read).collect(),
         })
-        .collect()
-}
-
-fn fog_tables_read(reader: &mut Reader<'_>, root: &TagStruct<'_>) -> (Vec<Halo1FogPlane>, Vec<Halo1FogRegion>, Vec<Option<usize>>) {
-    let planes = root
-        .field("fog planes")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .map(|e| {
-                    let p = e.read_plane3d("plane");
-                    Halo1FogPlane { front_region: index16(e.read_int_any("front region")), plane: [p.i, p.j, p.k, p.d] }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let regions = root
-        .field("fog regions")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .map(|e| Halo1FogRegion { fog_palette: index16(e.read_int_any("fog palette")), weather_palette: index16(e.read_int_any("weather palette")) })
-                .collect()
-        })
-        .unwrap_or_default();
-    let refs: Vec<Option<TagReference>> = root.field("fog palette").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| halo1_tag_ref_field(&e, "fog")).collect()).unwrap_or_default();
-    let palette = refs.iter().map(|r| r.as_ref().and_then(|r| reader.fog(r))).collect();
-    (planes, regions, palette)
-}
-
-fn lens_flares_read(root: &TagStruct<'_>) -> (Vec<Option<TagReference>>, Vec<Halo1LensFlareMarker>) {
-    let flares = root.field("lens flares").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| halo1_tag_ref_field(&e, "lens flare")).collect()).unwrap_or_default();
-    let markers = root
-        .field("lens flare markers")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .map(|e| {
-                    let p = e.read_point3d("position");
-                    let byte = |name: &str| e.read_int_any(name).map_or(0.0, |v| f32::from(v as i8) * (1.0 / 127.0));
-                    let d = [byte("direction i-component"), byte("direction j-component"), byte("direction k-component")];
-                    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                    Halo1LensFlareMarker {
-                        position: [p.x, p.y, p.z],
-                        direction: if len > 0.0 { d.map(|c| c / len) } else { d },
-                        lens_flare: e.read_int_any("lens flare index").map_or(0, |v| (v & 0xFF) as u8),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    (flares, markers)
-}
-
-fn sky_read(reader: &mut Reader<'_>, r: &TagReference) -> Option<Halo1Sky> {
-    let t = reader.read(r)?;
-    let root = t.root();
-    let indoor_fog_screen = halo1_tag_ref_field(&root, "indoor fog screen").and_then(|f| reader.fog(&f));
-    let animations = root
-        .field("animations")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|a| (a.read_int_any("animation index").map_or(-1, |v| v as i16), a.read_real("period").unwrap_or(0.0))).collect())
-        .unwrap_or_default();
-    let lights = root
-        .field("lights")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .map(|l| {
-                    let a = l.read_euler2d("direction");
-                    let (yaw, pitch) = (f64::from(a.yaw), f64::from(a.pitch));
-                    let c = l.read_rgb("color");
-                    Halo1SkyLight {
-                        lens_flare: halo1_tag_ref_field(&l, "lens flare"),
-                        lens_flare_marker_name: l.read_string("lens flare marker name").unwrap_or_default(),
-                        direction: [(yaw.cos() * pitch.cos()) as f32, (yaw.sin() * pitch.cos()) as f32, pitch.sin() as f32],
-                        color: [c.red, c.green, c.blue],
-                        power: l.read_real("power").unwrap_or(0.0),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(Halo1Sky {
-        tag: r.clone(),
-        model: halo1_tag_ref_field(&root, "model"),
-        animation_graph: halo1_tag_ref_field(&root, "animation_graph"),
-        outdoor_fog: AtmosphericFog::read(&root, "outdoor fog "),
-        indoor_fog: AtmosphericFog::read(&root, "indoor fog "),
-        indoor_fog_screen,
-        animations,
-        lights,
-    })
-}
-
-fn argb(s: &TagStruct<'_>, name: &str) -> [f32; 4] {
-    match s.field(name).and_then(|f| f.value()) {
-        Some(TagFieldData::RealArgbColor(c)) => [c.alpha, c.red, c.green, c.blue],
-        _ => [0.0; 4],
     }
 }
 
-/// A `light` tag's root through its block proc (3-ce §F.2).
+/// The sky's load step (MCC `0x5A6DA0`): a maximum density of 0 is 1. The view
+/// setup (`0x504B40`) then ends the visibility walk at the fog's opaque
+/// distance. A `fog` tag keeps its 0.
+fn sky_fog(stored: AtmosphericFog) -> AtmosphericFog {
+    AtmosphericFog { maximum_density: if stored.maximum_density == 0.0 { 1.0 } else { stored.maximum_density }, ..stored }
+}
+
+fn sky_light_read(l: &TagStruct<'_>) -> Halo1SkyLight {
+    let a = l.read_euler2d("direction");
+    let (yaw, pitch) = (f64::from(a.yaw), f64::from(a.pitch));
+    Halo1SkyLight {
+        lens_flare: reference(*l, "lens flare"),
+        lens_flare_marker_name: l.string_id("lens flare marker name").to_owned(),
+        direction: [(yaw.cos() * pitch.cos()) as f32, (yaw.sin() * pitch.cos()) as f32, pitch.sin() as f32],
+        color: l.rgb("color"),
+        power: l.real("power"),
+    }
+}
+
+/// A `light` tag's root through its block proc (MCC `0x7F83C0`).
 pub fn halo1_light_definition_read(tag: TagReference, root: &TagStruct<'_>) -> Halo1LightDefinition {
     use std::f32::consts::PI;
-    let flags = flag_names(root, "flags");
-    let has = |name: &str| flags.contains(&fold(name));
-    let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-    let mut radius = real("radius");
-    if radius == 0.0 {
-        radius = 1.0;
-    }
-    let (mut falloff, mut cutoff) = (real("falloff angle"), real("cutoff angle"));
+    let has = |name: &str| root.has_flag("flags", name);
+    let radius = root.real("radius");
+    let (mut falloff, mut cutoff) = (root.real("falloff angle"), root.real("cutoff angle"));
     if cutoff < 0.0001 {
         falloff = PI;
         cutoff = PI;
@@ -915,266 +747,129 @@ pub fn halo1_light_definition_read(tag: TagReference, root: &TagStruct<'_>) -> H
     if falloff > cutoff {
         falloff = 0.0;
     }
-    let modifier = root.read_real_bounds("radius modifier");
-    let radius_modifier = if modifier.lower < 0.0001 && modifier.upper < 0.0001 { (1.0, 1.0) } else { (modifier.lower, modifier.upper) };
-    let (mut lower, mut upper) = (argb(root, "color lower bound"), argb(root, "color upper bound"));
+    let [least, most] = root.bounds("radius modifier");
+    // `(a, r, g, b)`.
+    let color = |name: &str| {
+        let [r, g, b, a] = root.argb(name);
+        [a, r, g, b]
+    };
+    let (mut lower, mut upper) = (color("color lower bound"), color("color upper bound"));
     if lower[1..].iter().chain(&upper[1..]).all(|&c| c < 0.0001) {
         lower = [lower[0], 1.0, 1.0, 1.0];
         upper = [upper[0], 1.0, 1.0, 1.0];
     }
     lower = lower.map(|c| c.clamp(0.0, 1.0));
     let (cos_falloff, cos_cutoff) = if falloff < PI { (f64::from(falloff).cos() as f32, f64::from(cutoff).cos() as f32) } else { (-1.0, -1.0) };
-    let c = root.read_rgb("color");
     Halo1LightDefinition {
         dynamic: has("dynamic"),
         no_specular: has("no specular"),
         dont_light_own_object: has("don't light own object"),
-        radius,
-        radius_modifier,
+        radius: if radius == 0.0 { 1.0 } else { radius },
+        radius_modifier: if least < 0.0001 && most < 0.0001 { (1.0, 1.0) } else { (least, most) },
         falloff_angle: falloff,
         cutoff_angle: cutoff,
         cos_falloff,
         cos_cutoff,
         color_lower: lower,
         color_upper: upper,
-        primary_cube_map: halo1_tag_ref_field(root, "primary cube map"),
-        secondary_cube_map: halo1_tag_ref_field(root, "secondary cube map"),
-        lens_flare: halo1_tag_ref_field(root, "lens flare"),
-        intensity: real("intensity"),
-        color: [c.red, c.green, c.blue],
-        duration_ticks: real("duration") * 30.0,
+        primary_cube_map: reference(*root, "primary cube map"),
+        secondary_cube_map: reference(*root, "secondary cube map"),
+        lens_flare: reference(*root, "lens flare"),
+        intensity: root.real("intensity"),
+        color: root.rgb("color"),
+        duration_ticks: root.real("duration") * 30.0,
         tag,
     }
 }
 
-fn detail_collection_read(reader: &mut Reader<'_>, r: &TagReference) -> Option<Halo1DetailCollection> {
-    let t = reader.read(r)?;
-    let root = t.root();
-    let sprite_plate = halo1_tag_ref_field(&root, "sprite plate");
-    let sprite_counts: Vec<usize> = sprite_plate
-        .as_ref()
-        .and_then(|b| reader.read(b))
-        .map(|b| BitmapDefinition::from_tag(&b).sequences.iter().map(|s| s.sprites.len()).collect())
-        .unwrap_or_default();
-    let types = root
-        .field("types")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .map(|ty| {
-                    let sequence_index = ty.read_int_any("sequence index").map_or(0, |v| v as i16);
-                    let seq = usize::try_from(sequence_index).unwrap_or(0);
-                    let rgb = |name: &str| {
-                        let c = ty.read_rgb(name);
-                        [c.red, c.green, c.blue]
-                    };
-                    Halo1DetailType {
-                        name: ty.read_string("name").unwrap_or_default(),
-                        sequence_index,
-                        near_fade_distance: ty.read_real("near fade distance").unwrap_or(0.0),
-                        far_fade_distance: ty.read_real("far fade distance").unwrap_or(0.0),
-                        size: ty.read_real("size").unwrap_or(0.0),
-                        minimum_color: rgb("minimum color"),
-                        maximum_color: rgb("maximum color"),
-                        first_frame: sprite_counts.iter().take(seq).sum(),
-                        frame_count: sprite_counts.get(seq).copied().unwrap_or(0),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(Halo1DetailCollection {
-        tag: r.clone(),
-        screen_facing: root.read_enum_name("collection type").is_none_or(|t| fold(&t) == fold("screen-facing")),
-        sprite_plate,
-        types,
-    })
-}
-
-/// The scenario's flags and detail object collection palette, re-read from
-/// its root (the palette is not merged from child scenarios, 2-ce §1.8).
-fn scenario_side(reader: &mut Reader<'_>, level: &Level) -> (bool, bool, Vec<Option<TagReference>>) {
-    let r = TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: level.scenario.path.clone() };
-    let Some(t) = reader.read(&r) else { return (false, false, Vec::new()) };
-    let root = t.root();
-    let flags = flag_names(&root, "flags");
-    let palette =
-        root.field("detail object collection palette").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| halo1_tag_ref_field(&e, "name")).collect()).unwrap_or_default();
-    (flags.contains(&fold("color correction (ntsc->srgb)")), flags.contains(&fold("cortana hack")), palette)
-}
-
-/// The lights each created object's definition attaches (`attachments` of
-/// group `light`), each light read once.
-fn attached_lights(reader: &mut Reader<'_>, level: &Level, lights: &mut Vec<Halo1LightDefinition>) -> Vec<Vec<Halo1AttachedLight>> {
-    let mut light_index: HashMap<String, Option<usize>> = HashMap::new();
-    let mut per_definition: HashMap<String, Vec<Halo1AttachedLight>> = HashMap::new();
-    level
-        .objects
+/// A collection of the scenario's palette, and its `global z offset`.
+fn detail_collection(r: &TagReference, tags: &Tags) -> Option<(Halo1DetailCollection, f32)> {
+    let form = tags.noted(tags.runtime::<HaloCeCollection>(r, &()))?;
+    let types = form
+        .types
         .iter()
-        .map(|o| {
-            let Some(def) = level.scenario.placements.get(o.placement as usize).and_then(|p| p.definition.as_ref()) else { return Vec::new() };
-            let key = def.path.to_ascii_lowercase();
-            if let Some(list) = per_definition.get(&key) {
-                return list.clone();
-            }
-            let attachments: Vec<(TagReference, String)> = reader
-                .read(def)
-                .map(|t| {
-                    object_struct(t.root(), 0)
-                        .and_then(|o| o.field("attachments").and_then(|f| f.as_block()))
-                        .map(|b| {
-                            b.iter()
-                                .filter_map(|a| halo1_tag_ref_field(&a, "type").filter(|r| r.group == Some(u32::from_be_bytes(*b"ligh"))).map(|r| (r, a.read_string("marker").unwrap_or_default())))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-            let mut list = Vec::new();
-            for (r, marker) in attachments {
-                let lkey = r.path.to_ascii_lowercase();
-                let index = match light_index.get(&lkey) {
-                    Some(&i) => i,
-                    None => {
-                        let i = reader.read(&r).map(|t| {
-                            lights.push(halo1_light_definition_read(r.clone(), &t.root()));
-                            lights.len() - 1
-                        });
-                        light_index.insert(lkey, i);
-                        i
-                    }
-                };
-                if let Some(light) = index {
-                    list.push(Halo1AttachedLight { light, marker });
+        .map(|kind| Halo1DetailType {
+            name: kind.name.clone(),
+            sequence_index: i16::try_from(kind.sequence).unwrap_or(0),
+            near_fade_distance: kind.near_fade,
+            far_fade_distance: kind.far_fade,
+            size: kind.size,
+            minimum_color: kind.colors[0],
+            maximum_color: kind.colors[1],
+            first_frame: kind.first_frame,
+            frame_count: kind.frame_count,
+        })
+        .collect();
+    let collection = Halo1DetailCollection { tag: r.clone(), screen_facing: form.screen_facing, sprite_plate: Some(form.sprite_plate.clone()), types };
+    Some((collection, form.z_offset))
+}
+
+/// Every `light` the definitions of the created objects attach, each once.
+fn attached_light_definitions(level: &Level, tags: &Tags) -> Vec<Halo1LightDefinition> {
+    let mut lights = Once::default();
+    let mut definitions: Once<()> = Once::default();
+    for object in level.objects.iter().filter(|object| !object.gone) {
+        let Some(definition) = level.scenario.placements.get(object.placement as usize).and_then(|placement| placement.definition.as_ref()) else { continue };
+        definitions.of(definition, || {
+            let form = tags.noted(tags.runtime::<ObjectDefinition>(definition, &()))?;
+            for attachment in &form.attachments {
+                let r = &attachment.tag;
+                if r.group == Some(u32::from_be_bytes(*b"ligh")) {
+                    lights.of(r, || Some(halo1_light_definition_read(r.clone(), &tags.noted(tags.tag(r))?.root())));
                 }
             }
-            per_definition.insert(key, list.clone());
-            list
-        })
-        .collect()
-}
-
-/// Which builders [`halo1_level_assembly_with`] runs.
-#[derive(Debug, Clone, Copy)]
-pub struct Halo1AssemblyOptions {
-    pub object_lighting: bool,
-    pub decals: bool,
-}
-
-impl Default for Halo1AssemblyOptions {
-    fn default() -> Self {
-        Halo1AssemblyOptions { object_lighting: true, decals: true }
-    }
-}
-
-/// [`halo1_level_assembly_with`] with every builder on.
-pub fn halo1_level_assembly(level: &Level, p: &BackendTags) -> Halo1LevelAssembly {
-    halo1_level_assembly_with(level, p, &Halo1AssemblyOptions::default())
-}
-
-/// Run the Halo CE builders over `level` (module doc), reading what they
-/// need through `p`, each tag once.
-pub fn halo1_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo1AssemblyOptions) -> Halo1LevelAssembly {
-    let mut out = Halo1LevelAssembly::default();
-    if level.scenario.game != GameId::HaloCe {
-        out.warnings.push(format!("{:?} is not a Halo CE level: nothing assembled", level.scenario.game));
-        return out;
-    }
-    let mut clock = Instant::now();
-    let mut step = |out: &mut Halo1LevelAssembly, name: &'static str| {
-        out.steps.push((name, clock.elapsed().as_secs_f64() * 1000.0));
-        clock = Instant::now();
-    };
-    let mut reader = Reader {
-        p,
-        warnings: Vec::new(),
-        shaders: HashMap::new(),
-        fogs: Vec::new(),
-        fog_index: HashMap::new(),
-        weather: Vec::new(),
-        weather_index: HashMap::new(),
-    };
-
-    let (color_correction, cortana_hack, detail_palette) = scenario_side(&mut reader, level);
-    out.color_correction = color_correction;
-    out.cortana_hack = cortana_hack;
-
-    // Per BSP, its tag read once.
-    for b in &level.bsps {
-        let sbsp = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.structure.clone());
-        let Some(tag) = sbsp.as_ref().and_then(|r| reader.read(r)) else {
-            out.warnings.push(format!("bsp {}: its structure tag would not read", b.index));
-            continue;
-        };
-        let root = tag.root();
-        let materials = materials_read(&mut reader, &root);
-        let clusters = clusters_read(&root);
-        let surface_visibility = Halo1SurfaceVisibility::read(&root).unwrap_or_else(|e| {
-            reader.warnings.push(format!("bsp {}: reading structure surface visibility: {e}", b.index));
-            Halo1SurfaceVisibility::default()
-        });
-        let receiver_bsp = level.collision.bsp(b.index).map_or_else(Halo1ReceiverBsp::default, |c| Halo1ReceiverBsp::read(&root, c));
-        let (fog_planes, fog_regions, fog_palette) = fog_tables_read(&mut reader, &root);
-        let (mut weather_palette, weather_polyhedra) = weather_palette_read(&root);
-        // Each entry's `wind` tag (§D.1.6).
-        for entry in &mut weather_palette {
-            entry.wind_definition = entry.wind.clone().and_then(|r| reader.read(&r)).map(|t| crate::effects::weather_halo1::WeatherWindDefinition::read(&t.root()));
-        }
-        let weather_systems: Vec<Option<usize>> = weather_palette.iter().map(|e| e.particle_system.as_ref().and_then(|r| reader.weather_system(r))).collect();
-        let (lens_flares, lens_flare_markers) = lens_flares_read(&root);
-        let detail_objects = structure_detail_objects_read(&root, detail_palette.len());
-        let lighting = Halo1LightingBsp::load(reader.p, b.index, &root);
-        reader.warnings.extend(lighting.warnings.iter().cloned());
-        if materials.len() != b.structure.materials.len() {
-            out.warnings.push(format!("bsp {}: {} materials read, the structure reader has {}", b.index, materials.len(), b.structure.materials.len()));
-        }
-        out.bsps.push(Halo1BspAssembly {
-            index: b.index,
-            sbsp,
-            default_lighting: lighting.default_lighting,
-            materials,
-            clusters,
-            surface_visibility,
-            receiver_bsp,
-            fog_planes,
-            fog_regions,
-            fog_palette,
-            weather_palette,
-            weather_systems,
-            weather_polyhedra,
-            lens_flares,
-            lens_flare_markers,
-            detail_objects,
-            lighting,
+            Some(())
         });
     }
-    step(&mut out, "bsps");
+    lights.list
+}
 
-    out.skies = level.scenario.skies.iter().map(|s| s.sky.as_ref().and_then(|r| sky_read(&mut reader, r))).collect();
-    out.detail_collections = detail_palette.iter().map(|r| r.as_ref().and_then(|r| detail_collection_read(&mut reader, r))).collect();
-    step(&mut out, "skies and collections");
+/// Halo CE's own part. The BSPs, skies and object definitions are read already
+/// or read here once each.
+pub(super) fn halo1_level_assembly(job: &mut AssemblyJob<'_>) -> Result<Halo1LevelAssembly, LevelError> {
+    let (level, tags) = (job.level, job.tags);
+    let palette = level.scenario.detail_objects.iter().map(|r| match r.as_ref().and_then(|r| detail_collection(r, tags)) {
+        Some((collection, z_offset)) => (Some(collection), z_offset),
+        None => (None, 0.0),
+    });
+    let (detail_collections, z_offsets): (Vec<_>, Vec<f32>) = palette.unzip();
+    job.done("detail object palette")?;
 
-    let mut lights = Vec::new();
-    out.object_attached_lights = attached_lights(&mut reader, level, &mut lights);
-    out.lights = lights;
-    if options.object_lighting {
-        let flags = halo1_definition_flags_load(reader.p, level, &mut reader.warnings);
-        let samplers: Vec<&Halo1LightingBsp> = out.bsps.iter().map(|b| &b.lighting).collect();
-        out.object_lights = halo1_object_lighting(level, &samplers, &flags);
+    let mut reader = Reader { tags, shaders: HashMap::new(), fogs: Once::default(), weather: Once::default() };
+    let bsps: Vec<Halo1BspAssembly> = level.bsps.iter().map(|bsp| reader.bsp(level, bsp, &z_offsets)).collect();
+    let refused = bsps.iter().filter(|bsp| bsp.detail_objects.refused).count();
+    if refused > 0 {
+        job.notes.push(format!("the detail objects of {refused} BSPs are left out: their cells, instances or counts, or the scenario's palette, are empty"));
     }
-    step(&mut out, "object lighting");
+    job.done("structure materials, fog and weather")?;
 
-    if options.decals {
-        let inputs = halo1_decal_inputs_load(reader.p, level);
-        reader.warnings.extend(inputs.warnings.iter().cloned());
-        out.decals = halo1_decals(level, &inputs);
-    }
-    step(&mut out, "decals");
+    let skies = level.scenario.skies.iter().map(|sky| reader.sky(sky.sky.as_ref()?)).collect();
+    job.done("skies")?;
 
-    out.fogs = std::mem::take(&mut reader.fogs);
-    out.weather_systems = std::mem::take(&mut reader.weather);
-    out.warnings.append(&mut reader.warnings);
-    out
+    let lights = attached_light_definitions(level, tags);
+    job.done("attached lights")?;
+
+    let decals = if tags.rules().scenario.steps.decals {
+        let mut inputs = halo1_decal_inputs_load(tags, level);
+        job.notes.append(&mut inputs.warnings);
+        halo1_decals(level, &inputs)
+    } else {
+        Halo1Decals::default()
+    };
+    job.done("decals")?;
+
+    let flags = level.scenario.settings.flags;
+    Ok(Halo1LevelAssembly {
+        bsps,
+        skies,
+        fogs: reader.fogs.list,
+        weather_systems: reader.weather.list,
+        lights,
+        decals,
+        detail_collections,
+        color_correction: flags.color_correction,
+        cortana_hack: flags.cortana_hack,
+    })
 }
 
 #[cfg(test)]
@@ -1246,5 +941,60 @@ mod tests {
         let cone = Halo1LightDefinition { cos_falloff: 0.9, cos_cutoff: 0.5, ..Halo1LightDefinition::default() };
         let (a, b) = cone.spot_terms();
         assert!((a - 2.5).abs() < 1e-5 && (b + 1.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_fog_region_overrides_the_cluster_weather() {
+        let cluster = |fog| Halo1Cluster { fog, weather: Some(0), ..Halo1Cluster::default() };
+        let plane = |region| Halo1FogPlane { front_region: Some(region), plane: [0.0, 0.0, 1.0, 0.0] };
+        let environment = Halo1StructureEnvironment {
+            clusters: [Halo1ClusterFog::None, Halo1ClusterFog::Region(0), Halo1ClusterFog::Region(1), Halo1ClusterFog::Plane(0), Halo1ClusterFog::Plane(1)]
+                .into_iter()
+                .map(cluster)
+                .collect(),
+            fog_planes: vec![plane(0), plane(1)],
+            fog_regions: vec![
+                Halo1FogRegion { fog_palette: None, weather_palette: Some(1) },
+                Halo1FogRegion { fog_palette: Some(0), weather_palette: None },
+            ],
+            ..Halo1StructureEnvironment::default()
+        };
+        let level = Halo1LevelAssembly {
+            bsps: vec![Halo1BspAssembly {
+                index: 0,
+                sbsp: None,
+                environment: Arc::new(environment),
+                materials: Vec::new(),
+                surface_visibility: Arc::default(),
+                receiver_bsp: Arc::default(),
+                fog_palette: vec![Some(0)],
+                weather_palette: Vec::new(),
+                weather_systems: Vec::new(),
+                weather_polyhedra: Arc::default(),
+                detail_objects: Arc::default(),
+            }],
+            fogs: vec![FogDefinition { is_water: true, distance_to_water_plane: 0.5, ..FogDefinition::default() }],
+            ..Halo1LevelAssembly::default()
+        };
+        let at = |cluster, z| level.weather_palette_for_view(ClusterReference { bsp: 0, cluster }, [0.0, 0.0, z]);
+        assert_eq!(at(0, 0.0), (Some(0), false));
+        assert_eq!(at(1, 0.0), (Some(1), false));
+        // No palette in the region: the cluster's, but still under water.
+        assert_eq!(at(2, 0.0), (Some(0), true));
+        // Above the plane the region does not apply.
+        assert_eq!(at(3, 1.0), (Some(0), false));
+        assert_eq!(at(3, -1.0), (Some(1), false));
+        // A water's surface lies its distance under its plane.
+        assert_eq!(at(4, -0.25), (Some(0), false));
+        assert_eq!(at(4, -0.75), (Some(0), true));
+        assert_eq!(level.weather_palette_for_view(ClusterReference { bsp: 1, cluster: 0 }, [0.0; 3]), (None, false));
+    }
+
+    #[test]
+    fn a_sky_without_a_fog_density_has_full_density() {
+        let stored = AtmosphericFog { maximum_density: 0.0, opaque_distance: 120.0, ..AtmosphericFog::default() };
+        assert_eq!(sky_fog(stored), AtmosphericFog { maximum_density: 1.0, ..stored });
+        let half = AtmosphericFog { maximum_density: 0.5, ..stored };
+        assert_eq!(sky_fog(half), half);
     }
 }

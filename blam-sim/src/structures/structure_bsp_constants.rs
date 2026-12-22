@@ -1,4 +1,4 @@
-//! Index types for a structure BSP's clusters and leaves (Ares
+//! Index types for a structure BSP's clusters (Ares
 //! `structures/structure_bsp_constants.h`).
 
 use crate::scenario::scenario_constants::BspIndex;
@@ -9,6 +9,3 @@ pub struct ClusterReference {
     pub bsp: BspIndex,
     pub cluster: u16,
 }
-
-/// A leaf's index in its BSP's collision `leaves` block.
-pub type LeafIndex = u32;

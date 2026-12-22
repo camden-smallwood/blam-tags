@@ -1,5 +1,5 @@
 //! Halo CE's portal walk: depth first, with the PVS pre-test and the 0.1
-//! near-side rule. No Ares counterpart. Owned by package E-D.
+//! near-side rule. No Ares counterpart.
 //!
 //! `structure_visibility_compute` (CE MCC `0x895BA0`, HCEX `0x837C5F08`,
 //! Sapien `0x66E3F0`) calls `traverse_cluster` (MCC `0x896530`, HCEX
@@ -30,7 +30,6 @@
 use std::borrow::Cow;
 
 use blam_tags::math::real_math::{Aabb, BoundingSphere, Plane, SphereTest, plane_distance as array_plane_distance, sphere_test};
-use blam_tags::game::GameFamily;
 use blam_tags::math::{RealPlane3d, RealPoint2d, RealPoint3d, RealRectangle2d};
 
 use crate::render::render_view::View;
@@ -351,7 +350,7 @@ pub fn visible_mirror<'a>(
 ) -> Option<(ClusterReference, &'a Halo1Mirror)> {
     let basis = view_basis(view, z_near, None);
     let screen = basis.hull();
-    let max_points = VisibilityRules::for_family(GameFamily::Halo1).limits.points_per_hull;
+    let max_points = VisibilityRules::HALO1.limits.points_per_hull;
     let mut found = None;
     for (index, cluster) in clusters.iter().enumerate() {
         let reference = ClusterReference { bsp: camera.bsp, cluster: index as u16 };
@@ -394,13 +393,12 @@ pub fn mirrored_visibility(
     z_far: f32,
     sky_visible: bool,
 ) -> CeVisibility {
-    let rules = VisibilityRules::for_family(GameFamily::Halo1);
     let mut basis = view_basis(view, 0.0, (!sky_visible).then_some(z_far));
     // The reflected walk reverses winding. Its tangent-space up axis is
     // reflected without the target's vertical storage flip.
     basis.up = basis.up * -1.0;
     (basis.bounds.y0, basis.bounds.y1) = (-basis.bounds.y1, -basis.bounds.y0);
-    let region = walk_region(graph, &rules, &basis, start, Some(near));
+    let region = walk_region(graph, &VisibilityRules::HALO1, &basis, start, Some(near));
     basis.far_distance = Some(z_far);
     CeVisibility::from_basis(&region, &basis, Some(near))
 }
@@ -409,7 +407,7 @@ pub fn mirrored_visibility(
 mod tests {
     use super::*;
     use blam_tags::math::RealVector3d;
-    use crate::render::render_view::{DepthConvention, look_along, reversed_infinite_projection};
+    use crate::render::render_view::{look_along, reversed_projection};
     use crate::visibility::visibility_collection::{ClusterPortals, ClusterPvs, Portal};
 
     fn cluster(cluster: u16) -> ClusterReference {
@@ -435,9 +433,10 @@ mod tests {
             position,
             forward,
             view: look_along(position, forward, up),
-            projection: reversed_infinite_projection(std::f32::consts::FRAC_PI_2, 1.0, 0.01),
+            projection: reversed_projection(std::f32::consts::FRAC_PI_2, 1.0, 0.01, None),
             size: [256; 2],
-            depth: DepthConvention::Direct,
+            fov_scale: 1.0,
+            observer_scale: 1.0,
         }
     }
 

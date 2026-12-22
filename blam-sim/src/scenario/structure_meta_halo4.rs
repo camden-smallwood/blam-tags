@@ -1,8 +1,7 @@
 //! Halo 4's `structure_meta` merge: each scenario BSP's `structure metadata`
 //! (`smet`) copied into the scenario at load (Halo 4's
-//! `structures/structuremetadata.cpp`; no Ares counterpart). Package H4-E
-//! (E-A left the stub). The prefab merge is
-//! `structures::structure_prefabs_halo4`.
+//! `structures/structuremetadata.cpp`; no Ares counterpart). The prefab merge
+//! is `structures::structure_prefabs_halo4`.
 //!
 //! `StructureMetadata::CopyDataToScenario(scenario, bsp)` (X `0x82D85898`, M
 //! `0x1401622B0`) runs for every `structure bsps[i]` whose `structure
@@ -33,22 +32,24 @@
 //! structure placement, no attached block, and none of the 2,098 cutscene
 //! flags has a source BSP, so the deletions find nothing.
 
-use blam_tags::math::matrix_math::rotation_to_angles;
-use blam_tags::math::matrix_math::quaternion_to_euler_angles;
+use std::sync::Arc;
+
+use blam_tags::math::matrix_math::{quaternion_basis, quaternion_to_euler_angles, rotation_to_angles};
 use blam_tags::math::{RealArgbColor, RealPoint3d};
 use blam_tags::{TagFieldData, TagStruct};
-
-use blam_tags::math::matrix_math::quaternion_basis;
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::scenario::scenario_level_assembly_halo4::Halo4AttachedAtFlag;
-use crate::objects::object_placement::ObjectType;
-use crate::scenario::scenario::{
-    BspPolicy, CutsceneFlag, DeviceData, MergeSource, ObjectIdSource, ObjectName, Placement, PlacementFlags, PlacementSource, ScenarioModel,
-};
-use crate::scenario::scenario_constants::{BspIndex, BspMask};
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
 use blam_tags_definitions::runtime::TagReference;
+
+use crate::models::render_model_markers::RenderModelPreviewMarker;
+use crate::objects::object_placement::ObjectType;
+use crate::objects::object_types::object_type_from_group_tag;
+use crate::scenario::scenario::{
+    BspPolicy, CutsceneFlag, DeviceData, ObjectIdSource, ObjectName, Placement, PlacementFlags, PlacementSource, ScenarioModel,
+};
+use crate::scenario::scenario_constants::{BspIndex, BspMask, FIRST_COPIED_ROW, PlacementSlot};
+use crate::scenario::scenario_layers::reference;
+use crate::scenario::scenario_level_assembly::AttachedThing;
+use crate::sky_atm::atmosphere::AttachmentKind;
+use crate::tag_files::Tags;
 
 /// A `scenario attached effects` or `scenario attached lens flares` element.
 #[derive(Debug, Clone, PartialEq)]
@@ -104,27 +105,32 @@ pub struct StructureMetaMerge {
     pub warnings: Vec<String>,
 }
 
-/// The placement type a definition's group gives
-/// (`object_type_from_group_tag`); `None` for a group with no scenario block.
-pub fn object_type_from_group(group: &str) -> Option<ObjectType> {
-    Some(match group {
-        "biped" => ObjectType::Biped,
-        "vehicle" => ObjectType::Vehicle,
-        "weapon" => ObjectType::Weapon,
-        "equipment" => ObjectType::Equipment,
-        "device_terminal" => ObjectType::Terminal,
-        "scenery" => ObjectType::Scenery,
-        "device_machine" => ObjectType::Machine,
-        "device_control" => ObjectType::Control,
-        "device_dispenser" => ObjectType::Dispenser,
-        "sound_scenery" => ObjectType::SoundScenery,
-        "crate" => ObjectType::Crate,
-        "creature" => ObjectType::Creature,
-        "giant" => ObjectType::Giant,
-        "effect_scenery" => ObjectType::EffectScenery,
-        "spawner" => ObjectType::Spawner,
-        _ => return None,
-    })
+impl StructureMetaMerge {
+    /// What starts at the cutscene flags of the `active` BSPs, for
+    /// `LevelAssembly::attached`: the lens flares, then the effects
+    /// ([`spawned_flag_effects`]). `flags` are the merged model's.
+    pub(super) fn attached(&self, flags: &[CutsceneFlag], active: BspMask) -> Vec<AttachedThing> {
+        let at_flags = |markers: &[AttachedMarker], kind: AttachmentKind| -> Vec<AttachedThing> {
+            let markers = markers.iter().filter(|marker| active.contains(marker.bsp));
+            markers
+                .filter_map(|marker| {
+                    let flag = flags.get(marker.flag as usize)?;
+                    Some(AttachedThing {
+                        kind,
+                        tag: marker.tag.clone(),
+                        bsp: marker.bsp,
+                        flag: marker.flag,
+                        position: [flag.position.x, flag.position.y, flag.position.z],
+                        facing: [flag.facing.yaw, flag.facing.pitch, flag.facing.roll],
+                    })
+                })
+                .collect()
+        };
+        let mut out = at_flags(&self.attached_lens_flares, AttachmentKind::LensFlare);
+        let effects = at_flags(&self.attached_effects, AttachmentKind::Effect);
+        out.extend(spawned_flag_effects(&effects).into_iter().cloned());
+        out
+    }
 }
 
 /// The types whose variant name the copy writes (mask `0x2BD7` over Halo 4's
@@ -137,42 +143,27 @@ fn copies_variant(kind: ObjectType) -> bool {
     matches!(kind, Biped | Vehicle | Weapon | Terminal | Machine | Control | Dispenser | SoundScenery | Creature | EffectScenery)
 }
 
-/// Merge every scenario BSP's `structure_meta` into `m` (Halo 4), in BSP
-/// order. Placements are inserted at the end of their type's run in
-/// [`ScenarioModel::placements`] (which keeps the family's creation order),
-/// with every placement index in [`ScenarioModel::object_names`] moved to
-/// match. Run after the child-scenario merge.
-pub fn structure_meta_merge_halo4(p: &BackendTags, m: &mut ScenarioModel) -> StructureMetaMerge {
+/// Merge every scenario BSP's `structure_meta` into `m`, in BSP order.
+/// `ScenarioModel::load` runs it once, after the child scenarios: the new
+/// placements stand behind every other of their type and the new names behind
+/// the merged ones. The placements are of the scenario, as the game's are, and
+/// numbered from [`FIRST_COPIED_ROW`]: no element holds them.
+pub(crate) fn structure_meta_merge_halo4(tags: &Tags, m: &mut ScenarioModel) -> StructureMetaMerge {
     let mut out = StructureMetaMerge::default();
     for b in 0..m.bsps.len() {
         let Some(r) = m.bsps[b].structure_metadata.clone() else { continue };
         let Ok(bsp) = BspIndex::try_from(b) else { continue };
-        let tag = match p.read_reference_shared(&r) {
-            Ok(t) => t,
-            Err(e) => {
-                out.warnings.push(format!("bsp {b} {}: {e}", r.path));
-                continue;
-            }
-        };
+        let Some(tag) = tags.noted(tags.tag(&r)) else { continue };
         out.tags_read += 1;
-        let source = PlacementSource::Merged(m.merges.sources.len() as u16);
         let root = tag.root();
-        let blocks = ["Effects markers", "Light Cones", "Objects", "Airprobes"].iter().map(|name| ((*name).to_owned(), block_len(&root, name))).collect();
-        m.merges.sources.push(MergeSource { group: crate::tag_files::reference_group_name(&r).to_owned(), path: r.path, blocks });
         copy_markers(m, &root, bsp, &mut out);
-        copy_objects(m, &root, bsp, source, &mut out);
+        copy_objects(m, &root, bsp, &mut out);
         copy_airprobes(&root, bsp, &mut out);
     }
+    for warning in &out.warnings {
+        tags.note(warning.as_str());
+    }
     out
-}
-
-fn block_len(root: &TagStruct<'_>, name: &str) -> usize {
-    root.field_path(name).and_then(|f| f.as_block()).map_or(0, |b| b.len())
-}
-
-/// Each element of the block `name`.
-fn elements<'a>(root: &TagStruct<'a>, name: &str) -> Vec<TagStruct<'a>> {
-    root.field_path(name).and_then(|f| f.as_block()).map(|b| b.iter().collect()).unwrap_or_default()
 }
 
 fn read_argb(e: &TagStruct<'_>, name: &str) -> RealArgbColor {
@@ -184,13 +175,14 @@ fn read_argb(e: &TagStruct<'_>, name: &str) -> RealArgbColor {
 
 /// A new cutscene flag; its index.
 fn add_flag(m: &mut ScenarioModel, e: &TagStruct<'_>, out: &mut StructureMetaMerge) -> u32 {
-    m.cutscene_flags.push(CutsceneFlag {
+    let index = m.cutscene_flags.len() as u32;
+    Arc::make_mut(&mut m.cutscene_flags).push(CutsceneFlag {
         name: e.read_string("marker name").unwrap_or_default(),
         position: e.read_point3d("position"),
         facing: quaternion_to_euler_angles(e.read_quat("rotation")),
     });
     out.flags_added += 1;
-    (m.cutscene_flags.len() - 1) as u32
+    index
 }
 
 /// `CopyMarkers`. The model's cutscene flags carry no source BSP, so the
@@ -201,16 +193,16 @@ fn copy_markers(m: &mut ScenarioModel, root: &TagStruct<'_>, bsp: BspIndex, out:
     out.attached_effects.retain(|a| a.bsp != bsp);
     out.attached_lens_flares.retain(|a| a.bsp != bsp);
     out.light_cones.retain(|a| a.bsp != bsp);
-    for e in elements(root, "Effects markers") {
+    for e in root.elements("Effects markers") {
         let flag = add_flag(m, &e, out);
-        match tag_ref_field(&e, "optional attached effect") {
+        match reference(e, "optional attached effect") {
             Some(t) if t.group == Some(u32::from_be_bytes(*b"effe")) => out.attached_effects.push(AttachedMarker { flag, tag: t, bsp }),
             Some(t) if t.group == Some(u32::from_be_bytes(*b"lens")) => out.attached_lens_flares.push(AttachedMarker { flag, tag: t, bsp }),
             _ => out.bare_markers += 1,
         }
     }
-    for e in elements(root, "Light Cones") {
-        let light_cone = tag_ref_field(&e, "light cone tag");
+    for e in root.elements("Light Cones") {
+        let light_cone = reference(e, "light cone tag");
         // A cone with no tag stops the copy (`Invalid light cone tag
         // detected while loading light cone markers`).
         if light_cone.is_none() {
@@ -225,53 +217,50 @@ fn copy_markers(m: &mut ScenarioModel, root: &TagStruct<'_>, bsp: BspIndex, out:
             length: e.read_real("length").unwrap_or(0.0),
             width: e.read_real("width").unwrap_or(0.0),
             intensity: e.read_real("intensity").unwrap_or(0.0),
-            intensity_curve: tag_ref_field(&e, "intensity curve"),
+            intensity_curve: reference(e, "intensity curve"),
             bsp,
         });
     }
 }
 
+/// The type whose block holds placements of `definition`, by its group
+/// (`object_type_from_group_tag`); a projectile has none.
+fn placed_type(m: &ScenarioModel, definition: &TagReference) -> Option<ObjectType> {
+    let group = definition.group?;
+    object_type_from_group_tag(m.game, group.to_be_bytes()).filter(|kind| kind.is_placeable())
+}
+
 /// `CopyObjects`: delete BSP `bsp`'s structure placements, then append one
 /// placement per `Objects` element.
-fn copy_objects(m: &mut ScenarioModel, root: &TagStruct<'_>, bsp: BspIndex, source: PlacementSource, out: &mut StructureMetaMerge) {
+fn copy_objects(m: &mut ScenarioModel, root: &TagStruct<'_>, bsp: BspIndex, out: &mut StructureMetaMerge) {
     // DeleteOldObjects.
-    let keep: Vec<bool> = m.placements.iter().map(|pl| !(pl.id_source == Some(ObjectIdSource::Structure) && pl.origin_bsp == Some(bsp))).collect();
-    let deleted = keep.iter().filter(|k| !**k).count();
-    if deleted > 0 {
-        let mut map = vec![None; m.placements.len()];
-        let mut next = 0u32;
-        for (slot, k) in map.iter_mut().zip(&keep) {
-            if *k {
-                *slot = Some(next);
-                next += 1;
-            }
+    let from_this_bsp = |row: &Placement| row.id_source == Some(ObjectIdSource::Structure) && row.origin_bsp == Some(bsp);
+    let old: Vec<PlacementSlot> = m.placements.living().filter(|(_, row)| from_this_bsp(row)).map(|(slot, _)| slot).collect();
+    if !old.is_empty() {
+        for slot in &old {
+            m.placements.edit(*slot).gone = true;
         }
-        let mut i = 0;
-        m.placements.retain(|_| {
-            i += 1;
-            keep[i - 1]
-        });
-        for name in &mut m.object_names {
-            name.placement = name.placement.and_then(|p| map.get(p as usize).copied().flatten());
+        for name in Arc::make_mut(&mut m.object_names).iter_mut() {
+            name.placement = name.placement.filter(|at| !old.contains(&PlacementSlot(*at)));
         }
-        out.placements_deleted += deleted;
+        out.placements_deleted += old.len();
     }
 
     // AddNewObjects.
-    let palette: Vec<Option<TagReference>> = elements(root, "Object Palette").iter().map(|e| tag_ref_field(e, "definition")).collect();
-    for e in elements(root, "Objects") {
-        let Some(entry) = e.read_int_any("palette_index").filter(|&i| i >= 0) else {
+    let palette: Vec<Option<TagReference>> = root.elements("Object Palette").into_iter().map(|e| reference(e, "definition")).collect();
+    for e in root.elements("Objects") {
+        let Some(entry) = e.read_int_any("palette_index").and_then(|i| usize::try_from(i).ok()) else {
             out.warnings.push(format!("bsp {bsp}: structure object {} has palette entry == NONE", e.read_string("name").unwrap_or_default()));
             continue;
         };
-        let definition = palette.get(entry as usize).cloned().flatten();
-        let Some(kind) = definition.as_ref().and_then(|d| object_type_from_group(crate::tag_files::reference_group_name(d))) else {
+        let definition = palette.get(entry).cloned().flatten();
+        let Some(kind) = definition.as_ref().and_then(|definition| placed_type(m, definition)) else {
             out.warnings.push(format!("bsp {bsp}: structure object {entry} has no valid object type"));
             continue;
         };
         let variant = if copies_variant(kind) { e.read_string_id("variant name") } else { None };
-        let block_index = m.placements.iter().filter(|pl| pl.kind == kind).count() as u32;
-        let placement = Placement {
+        let block_index = FIRST_COPIED_ROW + m.placements.slots() as u32;
+        let slot = m.placements.push(Placement {
             kind,
             definition,
             name: None,
@@ -279,11 +268,11 @@ fn copy_objects(m: &mut ScenarioModel, root: &TagStruct<'_>, bsp: BspIndex, sour
             rotation: rotation_to_angles(quaternion_basis(e.read_quat("rotation"))),
             scale: e.read_real("scale").unwrap_or(0.0),
             flags: PlacementFlags { lock_type_to_env_object: true, lock_transform_to_env_object: true, lock_name_to_env_object: true, ..Default::default() },
-            stored_can_attach: BspMask(0),
-            manual_bsps: BspMask(0),
+            stored_can_attach: BspMask::EMPTY,
+            manual_bsps: BspMask::EMPTY,
             origin_bsp: Some(bsp),
             unique_id: e.read_int_any("unique id").unwrap_or(0) as u32,
-            source,
+            source: PlacementSource::Scenario,
             editor_folder: None,
             parent: None,
             variant,
@@ -294,51 +283,50 @@ fn copy_objects(m: &mut ScenarioModel, root: &TagStruct<'_>, bsp: BspIndex, sour
             bsp_policy: BspPolicy::Default,
             block_index,
             bounds: None,
-        };
-        let at = insert_placement(m, placement);
+            palette: None,
+            editing_bsp: None,
+            stored_pose: None,
+            light_airprobe: None,
+            lightmap_policy: None,
+            light_channels: u32::MAX,
+            sound: None,
+            gone: false,
+        });
         out.placements_added += 1;
         // A new `object names` element unless one already holds the name.
         if let Some(name) = e.read_string_id("scenario object name") {
             if m.object_names.iter().any(|n| n.name.eq_ignore_ascii_case(&name)) {
                 out.duplicate_names += 1;
             } else {
-                m.object_names.push(ObjectName { name, placement: Some(at as u32) });
-                m.placements[at].name = Some((m.object_names.len() - 1) as u16);
+                m.placements.edit(slot).name = u16::try_from(m.object_names.len()).ok();
+                Arc::make_mut(&mut m.object_names).push(ObjectName { name, placement: Some(slot.0) });
                 out.names_added += 1;
             }
         }
     }
 }
 
-/// Insert `p` after the last placement of its type (else before the first
-/// placement of a later type in creation order); returns its index, with
-/// every later index in the object names moved up by one.
-fn insert_placement(m: &mut ScenarioModel, p: Placement) -> usize {
-    let order = ObjectType::creation_order(m.game);
-    let rank = |k: ObjectType| order.iter().position(|&o| o == k).unwrap_or(order.len());
-    let mine = rank(p.kind);
-    let at = m.placements.iter().position(|q| rank(q.kind) > mine).unwrap_or(m.placements.len());
-    m.placements.insert(at, p);
-    for name in &mut m.object_names {
-        if let Some(i) = name.placement.as_mut()
-            && *i as usize >= at
-        {
-            *i += 1;
-        }
-    }
-    at
-}
-
 /// `CopyAirprobes`: each `Airprobes` element, for BSP `bsp`.
 fn copy_airprobes(root: &TagStruct<'_>, bsp: BspIndex, out: &mut StructureMetaMerge) {
     out.airprobes.retain(|a| a.bsp != bsp);
-    for e in elements(root, "Airprobes") {
+    for e in root.elements("Airprobes") {
         out.airprobes.push(StructureAirprobe {
             position: e.read_point3d("airprobe position"),
             name: e.read_string_id("airprobe name").unwrap_or_default(),
             bsp,
         });
     }
+}
+
+// ---------------------------------------------------------------------------
+// The `light_cone` a marker names
+
+/// The load step of a `light_cone` tag (Halo 4 0x1406D88B0, Halo 2
+/// Anniversary 0x1406D6FA0) on its `far fade range` and `far fade cutoff`:
+/// the range is at least 0.0001, so the fade never divides by 0, and the
+/// cutoff at least 0, where 0 is a cone that does not fade.
+pub fn light_cone_postprocess(far_fade_range: f32, far_fade_cutoff: f32) -> (f32, f32) {
+    (far_fade_range.max(1e-4), far_fade_cutoff.max(0.0))
 }
 
 // ---------------------------------------------------------------------------
@@ -372,14 +360,14 @@ pub fn flag_transform(position: [f32; 3], facing: [f32; 3]) -> [f32; 12] {
     blam_tags::math::matrix_math::frame([forward, blam_tags::math::real_math::cross(up, forward), up], position, 1.0)
 }
 
-/// The flagged effects `EffectsSpawnScenarioEffects` creates, in list
-/// order: each with a tag, unless one of the same tag (letter case folded)
-/// already stands at the same point [the point comparison's tolerance is
-/// not read: exact].
-pub fn spawned_flag_effects(effects: &[Halo4AttachedAtFlag]) -> Vec<&Halo4AttachedAtFlag> {
-    let mut spawned: Vec<&Halo4AttachedAtFlag> = Vec::new();
-    for effect in effects {
-        if effect.tag.path.is_empty() {
+/// The effects of `things` that `EffectsSpawnScenarioEffects` creates, in
+/// list order: each with a tag, unless one of the same tag (letter case
+/// folded) already stands at the same point [the point comparison's
+/// tolerance is not read: exact].
+pub fn spawned_flag_effects(things: &[AttachedThing]) -> Vec<&AttachedThing> {
+    let mut spawned: Vec<&AttachedThing> = Vec::new();
+    for effect in things {
+        if effect.kind != AttachmentKind::Effect || effect.tag.path.is_empty() {
             continue;
         }
         let standing = spawned.iter().any(|known| known.position == effect.position && known.tag.path.eq_ignore_ascii_case(&effect.tag.path));
@@ -411,6 +399,44 @@ pub fn flag_markers(names: &[String]) -> Vec<RenderModelPreviewMarker> {
 #[cfg(test)]
 mod flag_tests {
     use super::*;
+
+    /// Only what an active BSP places starts, the lens flares first, and an
+    /// effect named twice at one point starts once.
+    #[test]
+    fn a_flags_things_start_once_and_with_their_bsp() {
+        use blam_tags::math::RealEulerAngles3d;
+        let flag = |x: f32| CutsceneFlag { name: String::new(), position: RealPoint3d { x, y: 0.0, z: 0.0 }, facing: RealEulerAngles3d { yaw: 1.0, pitch: 0.0, roll: 0.0 } };
+        let marker = |group: &[u8; 4], path: &str, flag: u32, bsp: BspIndex| AttachedMarker {
+            flag,
+            tag: TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() },
+            bsp,
+        };
+        let merge = StructureMetaMerge {
+            attached_effects: vec![
+                marker(b"effe", r"fx\steam", 0, 0),
+                marker(b"effe", r"FX\Steam", 1, 0),
+                marker(b"effe", r"fx\steam", 2, 0),
+                marker(b"effe", r"fx\fire", 2, 3),
+            ],
+            attached_lens_flares: vec![marker(b"lens", r"fx\sun", 2, 0), marker(b"lens", r"fx\sun", 9, 0)],
+            ..StructureMetaMerge::default()
+        };
+        // Flags 0 and 1 are one point; there is no flag 9.
+        let flags = [flag(5.0), flag(5.0), flag(7.0)];
+        let started = |active: BspMask| -> Vec<(AttachmentKind, u32)> { merge.attached(&flags, active).iter().map(|thing| (thing.kind, thing.flag)).collect() };
+        assert_eq!(started(BspMask::single(0)), [(AttachmentKind::LensFlare, 2), (AttachmentKind::Effect, 0), (AttachmentKind::Effect, 2)]);
+        assert_eq!(started(BspMask::single(3)), [(AttachmentKind::Effect, 2)]);
+        assert_eq!(merge.attached(&flags, BspMask::single(3))[0].facing, [1.0, 0.0, 0.0]);
+    }
+
+    /// Stored zeros become a range that can be divided by and no fade; what a
+    /// tag sets stays.
+    #[test]
+    fn a_light_cones_far_fade_can_be_divided_by() {
+        assert_eq!(light_cone_postprocess(0.0, 0.0), (1e-4, 0.0));
+        assert_eq!(light_cone_postprocess(-3.0, -1.0), (1e-4, 0.0));
+        assert_eq!(light_cone_postprocess(10.0, 50.0), (10.0, 50.0));
+    }
 
     /// A flag's frame stands at the flag and turns by its facing as the
     /// game's spawn does (`Vectors3dFromEulerAngles3dYPR`, then left = up ×

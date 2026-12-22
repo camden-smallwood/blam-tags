@@ -1,27 +1,28 @@
 //! Halo CE detail objects baked into a structure BSP: cells of 8 world
 //! units, each holding up to 32 layers of instances (one per scenario
-//! `detail object collection palette` entry). Package CE-E (no Ares
-//! counterpart: Halo CE's `detail_objects.c`).
+//! `detail object collection palette` entry). No Ares counterpart: Halo CE's
+//! `detail_objects.c`.
 //!
-//! Storage is `sbsp.detail objects[0]` (2-ce §4.1): `cells`, `instances`,
-//! `counts`, `z reference vectors`. The decode is 2-ce §4.2 (MCC
-//! `detail_object_build_vertices` `0x844470` and its z-reference lookup
-//! `0x8916D0`). The load postprocess (3-ce §F.1.2 step 3, MCC `0x8906F0`)
-//! empties the data unless the scenario's palette is non-empty and cells,
-//! instances and counts all are.
+//! They are stored in `detail objects[0]` as `cells`, `instances`, `counts`
+//! and `z reference vectors`, and put together as the game's vertex builder
+//! does (0x626D40; MCC `detail_object_build_vertices` 0x844470, z references
+//! 0x8916D0). The structure's load step empties them unless the scenario's
+//! palette, the cells, the instances and the counts all have elements
+//! (0x56C4AB).
 
-use blam_tags::TagStruct;
+use std::sync::Arc;
+
+use blam_tags::game::GameId;
 use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
-use super::detail_object_definitions_halo1::DetailType;
-use crate::models::render_models::{Overflow, VertexBase, expand_preview_bounds_local};
-use crate::models::models::LoadedRenderModel;
-use crate::models::models::RenderModelBatch;
-use crate::models::models::RenderModelMaterial;
-use crate::models::render_model_markers::RenderModelPreviewRegion;
-use crate::models::models::RenderModelVertex;
+use blam_tags::{Column, Reads, TagStruct, Want};
+
+use super::detail_object_definitions_halo1::{DetailType, HaloCeCollection};
+use super::structure_parts::StructurePartContext;
 use crate::decorators::decorator_set_model::{PERMUTATION, type_name};
+use crate::models::models::{LoadedRenderModel, RenderModelBatch, RenderModelMaterial, RenderModelVertex};
+use crate::models::render_model_markers::RenderModelPreviewRegion;
+use crate::models::render_models::{Overflow, VertexBase, expand_preview_bounds_local};
 use crate::models::render_models_dx9::DecoratorStreamVertex;
-use super::detail_object_definitions_halo1::HaloCeCollection;
 
 /// One baked detail object.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,13 +55,18 @@ impl DetailObjectInstance {
     }
 }
 
+/// What a BSP stores of small plants: Halo CE's detail objects. Every later
+/// game places its decorators in the scenario or in the lightmap.
+pub type StructureDecorators = DetailObjects;
+
 /// A BSP's detail objects.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DetailObjects {
     pub instances: Vec<DetailObjectInstance>,
     pub cells: usize,
-    /// The block held data the postprocess refused (an empty scenario
-    /// palette, or one of cells, instances, counts empty).
+    /// The block held data the load step empties: one of the cells, instances
+    /// and counts has no element, or the scenario's palette has none
+    /// ([`Self::with_palette`]).
     pub refused: bool,
     /// Layer runs that point past the instances, counts or z references.
     pub bad_runs: usize,
@@ -83,115 +89,186 @@ struct Cell {
     count_index: i64,
 }
 
-/// The detail objects of a BSP's root, decoded. `palette_len` is the
-/// scenario's `detail object collection palette` count.
-pub fn structure_detail_objects_read(root: &TagStruct<'_>, palette_len: usize) -> DetailObjects {
-    let Some(element) = root.field("detail objects").and_then(|f| f.as_block()).and_then(|b| b.element(0)) else { return DetailObjects::default() };
-    let block = |name: &str| element.field(name).and_then(|f| f.as_block());
-    let int = |s: &TagStruct<'_>, name: &str| s.read_int_any(name).unwrap_or(0);
-    let cells: Vec<Cell> = block("cells")
-        .map(|b| {
-            b.iter()
-                .map(|c| Cell {
-                    xyz: [int(&c, "cell x") as i16, int(&c, "cell y") as i16, int(&c, "cell z") as i16],
-                    offset_z: int(&c, "offset z") as i16,
-                    layers: int(&c, "valid layers flags") as u32,
-                    start: int(&c, "start index") as i64,
-                    count_index: int(&c, "count index") as i64,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let raw: Vec<([u8; 3], u8, u16)> = block("instances")
-        .map(|b| {
-            b.iter()
-                .map(|i| {
-                    let byte = |name: &str| (int(&i, name) & 0xFF) as u8;
-                    ([byte("position x"), byte("position y"), byte("position z")], byte("data"), (int(&i, "color") & 0xFFFF) as u16)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let counts: Vec<u16> = block("counts").map(|b| b.iter().map(|c| (int(&c, "count") & 0xFFFF) as u16).collect()).unwrap_or_default();
-    let zref: Vec<[f32; 4]> = block("z reference vectors")
-        .map(|b| {
-            b.iter()
-                .map(|z| {
-                    let r = |name: &str| z.read_real(name).unwrap_or(0.0);
-                    [r("z reference i"), r("z reference j"), r("z reference k"), r("z reference l")]
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+/// The cells of a `detail objects` element.
+fn read_cells(element: &TagStruct<'_>) -> Vec<Cell> {
+    let read = |cell: &TagStruct<'_>| Cell {
+        xyz: ["cell x", "cell y", "cell z"].map(|name| cell.int(name) as i16),
+        offset_z: cell.int("offset z") as i16,
+        layers: cell.int("valid layers flags") as u32,
+        start: cell.int("start index"),
+        count_index: cell.int("count index"),
+    };
+    element.elements("cells").iter().map(read).collect()
+}
 
-    let any = !cells.is_empty() || !raw.is_empty() || !counts.is_empty();
-    if palette_len == 0 || cells.is_empty() || raw.is_empty() || counts.is_empty() {
-        return DetailObjects { refused: any, ..DetailObjects::default() };
-    }
-    let mut out = DetailObjects { cells: cells.len(), ..DetailObjects::default() };
-    for c in &cells {
-        let cell_z = f32::from(c.xyz[2]) + f32::from(c.offset_z) / 255.0;
-        let mut first = c.start;
-        for (k, layer) in (0..32u8).filter(|&i| c.layers & (1 << i) != 0).enumerate() {
-            let at = c.count_index + k as i64;
-            let Some(&count) = usize::try_from(at).ok().and_then(|a| counts.get(a)) else {
-                out.bad_runs += 1;
+/// One `instances` element as stored.
+#[derive(Debug, Clone, Copy)]
+struct StoredInstance {
+    /// In 255 steps a cell.
+    position: [u8; 3],
+    data: u8,
+    color: u16,
+}
+
+struct InstanceFields;
+
+impl Reads for InstanceFields {
+    const FIELDS: &'static [Want] =
+        &[Want::new("position x"), Want::new("position y"), Want::new("position z"), Want::new("data"), Want::new("color")];
+}
+
+/// The instances of a `detail objects` element: a hundred thousand in a30's
+/// grass, so by column.
+fn read_instances(element: &TagStruct<'_>) -> Vec<StoredInstance> {
+    let Some(block) = element.field("instances").and_then(|field| field.as_block()) else { return Vec::new() };
+    let plan = block.plan::<InstanceFields>();
+    let columns: [Option<Column<'_>>; InstanceFields::FIELDS.len()] = std::array::from_fn(|field| block.column(&plan, field));
+    let [x, y, z, data, color] = columns;
+    let stored = |column: Option<Column<'_>>, row: usize| column.map_or(0, |column| column.int(row));
+    (0..block.len())
+        .map(|row| StoredInstance {
+            position: [x, y, z].map(|axis| stored(axis, row) as u8),
+            data: stored(data, row) as u8,
+            color: stored(color, row) as u16,
+        })
+        .collect()
+}
+
+/// The instances of `cells`, each layer's run found and set on the cell's
+/// plane, with the number of runs that point past one of the blocks. A cell
+/// without a reference vector lies flat.
+fn place_instances(cells: &[Cell], stored: &[StoredInstance], counts: &[u16], references: &[[f32; 4]]) -> (Vec<DetailObjectInstance>, usize) {
+    let mut instances = Vec::with_capacity(stored.len());
+    let mut bad_runs = 0;
+    for cell in cells {
+        let cell_z = f32::from(cell.xyz[2]) + f32::from(cell.offset_z) / 255.0;
+        let mut first = cell.start;
+        for (ordinal, layer) in (0..32u8).filter(|&bit| cell.layers & (1 << bit) != 0).enumerate() {
+            let at = usize::try_from(cell.count_index).ok().and_then(|index| index.checked_add(ordinal));
+            let Some(&count) = at.and_then(|at| counts.get(at)) else {
+                bad_runs += 1;
                 continue;
             };
-            let z = usize::try_from(at).ok().and_then(|a| zref.get(a)).copied().unwrap_or_default();
-            let run = usize::try_from(first).ok().and_then(|f| raw.get(f..f + usize::from(count)));
-            first += i64::from(count);
+            let [i, j, k, l] = at.and_then(|at| references.get(at)).copied().unwrap_or_default();
+            let run = usize::try_from(first).ok().and_then(|first| stored.get(first..first.checked_add(usize::from(count))?));
+            first = first.saturating_add(i64::from(count));
             let Some(run) = run else {
-                out.bad_runs += 1;
+                bad_runs += 1;
                 continue;
             };
-            for &(p, data, color) in run {
-                let f = p.map(|v| f32::from(v) / 255.0);
-                out.instances.push(DetailObjectInstance {
+            for instance in run {
+                let [x, y, z] = instance.position.map(|step| f32::from(step) / 255.0);
+                instances.push(DetailObjectInstance {
                     position: [
-                        8.0 * f32::from(c.xyz[0]) + 8.0 * f[0],
-                        8.0 * f32::from(c.xyz[1]) + 8.0 * f[1],
-                        8.0 * cell_z + 8.0 * (z[3] + z[0] * f[0] + z[1] * f[1] + z[2] * f[2]),
+                        8.0 * f32::from(cell.xyz[0]) + 8.0 * x,
+                        8.0 * f32::from(cell.xyz[1]) + 8.0 * y,
+                        8.0 * cell_z + 8.0 * (l + i * x + j * y + k * z),
                     ],
                     layer,
-                    data,
-                    color: r5g6b5_to_rgb8(color),
-                    cell: c.xyz,
+                    data: instance.data,
+                    color: r5g6b5_to_rgb8(instance.color),
+                    cell: cell.xyz,
                 });
             }
         }
     }
-    out
+    (instances, bad_runs)
 }
 
-// A detail object's colour as Sapien paints it (MCC `haloce_mcc_sapien`'s
+impl DetailObjects {
+    /// The detail objects of a BSP, as its tag alone gives them: the
+    /// scenario's palette has its say in [`Self::with_palette`].
+    pub fn read(root: &TagStruct<'_>, cx: &StructurePartContext<'_>) -> Self {
+        match cx.game {
+            GameId::HaloCe => {
+                let objects = Self::of_root(root);
+                if objects.bad_runs > 0 {
+                    cx.notes.note(format!("{} runs of the BSP's detail objects point past its instances or counts", objects.bad_runs));
+                }
+                objects
+            }
+            GameId::Halo2
+            | GameId::Halo2Amp
+            | GameId::Halo3
+            | GameId::Halo3Odst
+            | GameId::HaloReach
+            | GameId::Halo4
+            | GameId::CampaignEvolved
+            | GameId::Halo5 => Self::default(),
+        }
+    }
+
+    fn of_root(root: &TagStruct<'_>) -> Self {
+        let Some(element) = root.elements("detail objects").into_iter().next() else { return Self::default() };
+        let cells = read_cells(&element);
+        let stored = read_instances(&element);
+        let counts: Vec<u16> = element.elements("counts").iter().map(|count| count.int("count") as u16).collect();
+        if cells.is_empty() || stored.is_empty() || counts.is_empty() {
+            return Self { refused: !(cells.is_empty() && stored.is_empty() && counts.is_empty()), ..Self::default() };
+        }
+        let references: Vec<[f32; 4]> = element
+            .elements("z reference vectors")
+            .iter()
+            .map(|vector| ["z reference i", "z reference j", "z reference k", "z reference l"].map(|name| vector.real(name)))
+            .collect();
+        let (instances, bad_runs) = place_instances(&cells, &stored, &counts, &references);
+        Self { instances, cells: cells.len(), refused: false, bad_runs }
+    }
+
+    /// The same under the scenario's `detail object collection palette`:
+    /// `z_offsets` is each entry's `global z offset`, 0 where its collection
+    /// did not load. Shares `self` when the palette changes nothing.
+    ///
+    /// The game adds an eighth of the offset to each layer's `z reference l`
+    /// when the structure loads (0x5A9040, called at 0x56C539), and its vertex
+    /// builder takes that times the cell's 8 units (0x626D40), so an instance
+    /// moves by the offset itself. The tag keeps what it stores. Without a
+    /// palette nothing is left (0x56C4AB).
+    pub fn with_palette(self: &Arc<Self>, z_offsets: &[f32]) -> Arc<Self> {
+        if z_offsets.is_empty() {
+            if self.cells == 0 {
+                return Arc::clone(self);
+            }
+            return Arc::new(Self { refused: true, ..Self::default() });
+        }
+        if z_offsets.iter().all(|&offset| offset == 0.0) {
+            return Arc::clone(self);
+        }
+        let mut objects = Self::clone(self);
+        for instance in &mut objects.instances {
+            instance.position[2] += z_offsets.get(usize::from(instance.layer)).copied().unwrap_or(0.0);
+        }
+        Arc::new(objects)
+    }
+}
+
+// A detail object's color as Sapien paints it (MCC `haloce_mcc_sapien`'s
 // `detail_object_tool_handler.cpp`), which the brush
 // (`super::detail_object_tool_handler_halo1`) keeps in each instance.
 
-/// The light Sapien's colour reads off the lightmap under a detail object
-/// (`sub_427EC0`): 0.5 grey where it finds none, plus the 0.1 it adds.
+/// The light Sapien's color reads off the lightmap under a detail object
+/// (0x427EC0): 0.5 gray where it finds none, plus the 0.1 it adds.
 const GROUND_LIGHT: f32 = 0.6;
 
-/// The colour it reads off the ground's base map: 0.5 grey where none.
+/// The color it reads off the ground's base map: 0.5 gray where none.
 const GROUND_COLOR: f32 = 0.5;
 
-/// A detail object's colour as Sapien bakes it (`sub_423590`): between the
-/// type's least and most colour at `along`, in HSV where it says so, lit by
-/// the ground's light and its ambient colour, tinted by the ground's colour
-/// but for its override, and kept in RGB565. `mixed` is the bake's colour
+/// A detail object's color as Sapien bakes it (0x423590): between the
+/// type's least and most color at `along`, in HSV where it says so, lit by
+/// the ground's light and its ambient color, tinted by the ground's color
+/// but for its override, and kept in RGB565. `light` is the Lighting card's
+/// level, a share of the ground light's stand-in. `mixed` is the bake's color
 /// buffer, carried from one object to the next.
 pub fn detail_object_color(
     kind: &DetailType,
     along: f32,
-    // The Lighting card's level, of the ground light's stand-in.
     light: f32,
     mixed: &mut [f32; 3],
 ) -> [f32; 3] {
-    // Sapien's `sub_578670` is tag_test's `rgb_colors_interpolate` line for
-    // line (ida_q_halo1.md §1). A hue of exactly 1 writes nothing there and
-    // `mixed` keeps the previous object's colour, as the game's stack-local
-    // loop buffers do (`ida_q2_ce_hsv.md`; this bake site itself, Sapien
-    // `sub_423590`, was not traced); before the first object it is black.
+    // A hue of exactly 1 writes nothing (Sapien 0x578670) and `mixed` keeps
+    // the previous object's color, as the game's own loop buffers do; before
+    // the first object it is black. That the brush, too, keeps one buffer over
+    // its objects is taken from those loops.
     let flags = RgbInterpolation { hsv: kind.hsv, long_way: kind.more_colors };
     rgb_colors_interpolate_halo1(flags, kind.colors[0], kind.colors[1], along, mixed);
     let mixed = *mixed;
@@ -206,9 +283,9 @@ pub fn detail_object_color(
     rgb565(color)
 }
 
-/// A colour kept in RGB565 as Sapien packs it (each channel cut to its
-/// bits, `sub_423590`) and read back to eight bits a channel by repeating
-/// its high bits [inferred: `detail_object_build_vertices`' widening].
+/// A color kept in RGB565 as Sapien packs it (each channel cut to its bits,
+/// 0x423590) and read back to eight bits a channel by repeating its high bits,
+/// as the vertex builder widens it.
 fn rgb565(color: [f32; 3]) -> [f32; 3] {
     let byte = |channel: f32| (channel * 255.0) as u32;
     let widen = |bits: u32, count: u32| {
@@ -240,6 +317,8 @@ pub fn bake_halo_ce(
         materials: vec![material],
         ..Default::default()
     };
+    let mut vertices: Vec<RenderModelVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
     for (type_index, kind) in collection.types.iter().enumerate() {
         let name = type_name(type_index, &kind.name);
         preview.regions.push(RenderModelPreviewRegion {
@@ -254,16 +333,7 @@ pub fn bake_halo_ce(
         else {
             continue;
         };
-        // Where the type's sequence starts among every sequence's sprites,
-        // as the vertex shader's sprite table lists them.
-        let first_sprite: usize = collection
-            .plate
-            .sequences
-            .iter()
-            .take(kind.sequence)
-            .map(Vec::len)
-            .sum();
-        let index_start = preview.indices.len() as u32;
+        let index_start = indices.len() as u32;
         for instance in collection
             .instances
             .iter()
@@ -282,7 +352,7 @@ pub fn bake_halo_ce(
                 (bottom - top) * texels[1] * kind.size,
             ];
             let Some(base) = VertexBase::of(
-                preview.vertices.len(),
+                vertices.len(),
                 CORNERS.len(),
                 Overflow::RefusesAppend,
             ) else {
@@ -296,7 +366,7 @@ pub fn bake_halo_ce(
                     &mut preview.bounds_max,
                     position,
                 );
-                preview.vertices.push(RenderModelVertex {
+                vertices.push(RenderModelVertex {
                     position,
                     normal: [0.0, -1.0, 0.0],
                     texcoord: [
@@ -305,7 +375,7 @@ pub fn bake_halo_ce(
                     ],
                     ..Default::default()
                 });
-                let index = (first_sprite + instance.frame % sprites.len()) as f32;
+                let index = (kind.first_frame + instance.frame % sprites.len()) as f32;
                 preview.decorator_stream.push(DecoratorStreamVertex {
                     origin: instance.position,
                     color: [instance.color[0], instance.color[1], instance.color[2], 1.0],
@@ -314,12 +384,10 @@ pub fn bake_halo_ce(
                 });
             }
             for face in FACES {
-                preview
-                    .indices
-                    .extend(face.map(|corner| base.offset(corner)));
+                indices.extend(face.map(|corner| base.offset(corner)));
             }
         }
-        let index_count = preview.indices.len() as u32 - index_start;
+        let index_count = indices.len() as u32 - index_start;
         if index_count > 0 {
             preview.batches.push(RenderModelBatch {
                 region_name: name,
@@ -331,6 +399,8 @@ pub fn bake_halo_ce(
             });
         }
     }
+    preview.vertices = vertices.into();
+    preview.indices = indices.into();
     preview
 }
 
@@ -357,6 +427,46 @@ mod tests {
         assert!(cell_drawn([3, 1, 0], [2, 0, 0]));
         assert!(!cell_drawn([4, 0, 0], [2, 0, 0]), "two cells off");
         assert!(!cell_drawn([2, 0, 2], [2, 0, 0]), "two cells up");
+    }
+
+    fn cell(layers: u32, start: i64, count_index: i64) -> Cell {
+        Cell { xyz: [2, -1, 0], offset_z: 51, layers, start, count_index }
+    }
+
+    fn stored(count: usize) -> Vec<StoredInstance> {
+        (0..count).map(|index| StoredInstance { position: [255, 0, 0], data: index as u8, color: 0 }).collect()
+    }
+
+    /// A cell's layers take their runs one after another, each with its own
+    /// count and plane; a layer whose count lies past the block is left out
+    /// and counted.
+    #[test]
+    fn layers_take_their_runs_in_turn() {
+        let references = [[0.0, 0.0, 0.0, 0.25], [0.5, 0.0, 0.0, 0.0]];
+        let (placed, bad) = place_instances(&[cell(0b1010, 1, 0)], &stored(4), &[1, 2], &references);
+        assert_eq!(bad, 0);
+        assert_eq!(placed.iter().map(|i| (i.layer, i.data)).collect::<Vec<_>>(), [(1, 1), (3, 2), (3, 3)]);
+        // The cell's height is 0.2 of a cell; the first plane lifts it by a
+        // quarter, the second by half at the far side.
+        let heights: Vec<f32> = placed.iter().map(|i| i.position[2]).collect();
+        assert!((heights[0] - 3.6).abs() < 1e-5 && (heights[1] - 5.6).abs() < 1e-5, "{heights:?}");
+        assert_eq!(placed[0].position[..2], [24.0, -8.0]);
+        let (placed, bad) = place_instances(&[cell(0b111, 0, 0)], &stored(4), &[1, 9], &[]);
+        assert_eq!((placed.len(), bad), (1, 2), "one run past the instances, one count past the counts");
+    }
+
+    /// Each layer moves by its own collection's `global z offset`, in world
+    /// units, and an empty palette leaves nothing.
+    #[test]
+    fn the_palette_moves_its_layers() {
+        let (instances, _) = place_instances(&[cell(0b11, 0, 0)], &stored(2), &[1, 1], &[]);
+        let read = Arc::new(DetailObjects { instances, cells: 1, refused: false, bad_runs: 0 });
+        let moved = read.with_palette(&[0.0, -0.015]);
+        assert_eq!(moved.instances[0].position, read.instances[0].position);
+        assert!((moved.instances[1].position[2] - (read.instances[1].position[2] - 0.015)).abs() < 1e-6);
+        assert!(Arc::ptr_eq(&read, &read.with_palette(&[0.0])), "nothing to move");
+        let refused = read.with_palette(&[]);
+        assert!(refused.refused && refused.instances.is_empty());
     }
 
     /// Without `...more colors` the hue takes the short way round: red to

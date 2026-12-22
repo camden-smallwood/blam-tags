@@ -1,307 +1,152 @@
-//! A loaded Halo 2 level assembled for drawing: what the game builds when a
-//! BSP becomes active, rebuilt from the loose tags, plus each object's light.
-//! Package H2-E; Halo 3's assembly ([`super::scenario_level_assembly`]) is the
-//! model.
+//! Halo 2's own part of a [`LevelAssembly`](crate::scenario::scenario_level_assembly::LevelAssembly):
+//! what the game builds when a BSP becomes active, made again from the loose
+//! tags.
 //!
-//! [`halo2_level_assembly`] runs, in order:
+//! - the fog of its clusters, skies and palettes ([`Halo2FogLevel`]);
+//! - the parts its structure draws, the shaders they are drawn with, each
+//!   once, and its water;
+//! - the `global lighting` its objects are lit by;
+//! - the scenario's decorators (the decorators resource's when named);
+//! - every runtime decal, and per BSP which of them each cluster brings.
 //!
-//! 1. per active BSP, its sbsp read once more for what E-B's model does not
-//!    carry: the drawable parts with their shaders' render layers, lightmap
-//!    mode and image (the lightmap tag's geometry is already swapped in by
-//!    E-B, `scenario_structure_bsp_merge_lightmap_geometry` M `0x410320`),
-//!    the transparent planes, the fog data (cluster fog and sky indices,
-//!    portals, fog planes), the drawn water definition, the render-surface
-//!    lookup the object light sample walks, and the environment objects;
-//! 2. the environment-object sync (`scenario_structure_objects_sync` /
-//!    `_create`, run on a copy of the scenario model: [`Level::objects`] is
-//!    E-A's and created before this runs);
-//! 3. the scenario side: the atmospheric fog palette (the cluster data
-//!    resource's when it owns it), the planar fog palette, the skies, `always
-//!    draw sky`, the decorators (the decorators resource's when named);
-//! 4. each object's light through the level's `chocolate_mountain`, then the
-//!    runtime decals.
-//!
-//! What a view computes per frame (the fog gather, the sky, the decorator
-//! cells near the camera, the water constants, the layer lists) is in the
-//! modules this assembly feeds: [`Halo2FogLevel::render_fog`],
-//! [`Halo2Decorators::visible_cells`], [`Halo2Water::view`], [`layer_list`],
-//! [`transparent_order`].
-//!
-//! [`layer_list`]: crate::render::render_primitive_halo2::layer_list
-//! [`transparent_order`]: crate::render::render_primitive_halo2::transparent_order
+//! What a view works out per frame (the fog gather, the sky, the decorator
+//! cells near the camera) is in the modules this feeds:
+//! [`Halo2FogLevel::render_fog`], [`Halo2Decorators::visible_cells`].
 
-use std::time::Instant;
+use std::collections::HashSet;
+use std::sync::Arc;
 
-use blam_tags::game::GameId;
+use blam_tags::TagReferenceAt;
 
 use crate::decorators::decorators_halo2::Halo2Decorators;
-use crate::render::render_objects_static_lighting_halo2::{
-    ChocolateMountain, Halo2ObjectLight, Halo2Sampling, chocolate_mountain_load, halo2_object_definitions_load, halo2_object_light, halo2_sampling_load, lightmaps_available,
-    shader_diffuse_map,
-};
-use crate::render::render_primitive_halo2::{Halo2ShaderCache, Halo2ShaderInfo, SectionPartDraw, read_transparent_planes, section_part_draws};
-use crate::render::render_water_halo2::Halo2Water;
+use crate::geometry::geometry_sampling_halo2::lightmaps_available;
+use crate::render::chocolate_mountain_definitions::ChocolateMountain;
+use crate::render::render_primitive_halo2::{Halo2LevelShader, SectionPartDraw, section_part_draws};
+use crate::render::render_objects_static_lighting_halo2::level_global_lighting;
+use crate::render::render_water_halo2::Halo2WaterDefinition;
+use crate::render_methods::surface_shader::{SurfaceShader, surface_shader};
+use crate::scenario::par_map::par_map;
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_fog_halo2::{ClusterFogData, Halo2FogBsp, Halo2FogLevel, Halo2Sky, PlanarFog, read_cluster_fog_data, read_fog_palette};
-use crate::scenario::scenario_structure_objects_halo2::{EnvironmentSync, read_environment_objects_halo2, scenario_structure_objects_sync_halo2};
-use crate::scenario::scenario_zone_state::Level;
+use crate::scenario::scenario_fog_halo2::Halo2FogLevel;
+use crate::scenario::scenario_level_assembly::AssemblyJob;
+use crate::scenario::scenario_zone_state::{Level, LevelError, LoadedBsp};
 use crate::structures::structure_runtime_decals_halo2::{Halo2DecalMesh, halo2_decal_definitions_load, halo2_runtime_decals};
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
+use crate::structures::structures::StructureOwn;
+use crate::tag_files::Tags;
 
-const CLUSTER_DATA_RESOURCE: &str = "scenario_cluster_data_resource";
-const DECORATORS_RESOURCE: &str = "scenario_decorators_resource";
-
-/// What drawing a Halo 2 level needs beyond the [`Level`], owned and `Send`.
-#[derive(Debug, Clone)]
+/// What drawing a Halo 2 level needs beyond the [`Level`] and the common
+/// assembly.
+#[derive(Debug, Clone, Default)]
 pub struct Halo2LevelAssembly {
-    /// Per active BSP, in [`Level::bsps`] order.
+    /// By [`Level::bsps`].
     pub bsps: Vec<Halo2BspAssembly>,
-    /// Every shader the structure draws, indexed by [`SectionPartDraw::shader`].
-    pub shaders: Vec<Halo2ShaderInfo>,
+    /// Every shader the active BSPs' structures draw with, once
+    /// ([`SectionPartDraw::shader`]).
+    pub shaders: Vec<Halo2LevelShader>,
     /// The fog palettes, skies and per-BSP fog data.
     pub fog: Halo2FogLevel,
-    pub global_lighting: Option<ChocolateMountain>,
-    /// Per [`Level::objects`] index.
-    pub object_lights: Vec<Halo2ObjectLight>,
-    pub decorators: Option<Halo2Decorators>,
+    /// The scenario's `global lighting`, else the globals' `default global
+    /// lighting`.
+    pub global_lighting: Option<Arc<ChocolateMountain>>,
+    pub decorators: Option<Arc<Halo2Decorators>>,
     /// Every runtime decal's mesh; [`Halo2BspAssembly::decals`] groups them
     /// by cluster.
     pub decals: Vec<Halo2DecalMesh>,
-    /// Per active BSP: what the environment-object sync did on a copy of
-    /// the scenario model.
-    pub environment: Vec<EnvironmentSync>,
-    pub warnings: Vec<String>,
-    /// `(step, milliseconds)`, in order.
-    pub steps: Vec<(&'static str, f64)>,
 }
 
 /// One active BSP's drawing data.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Halo2BspAssembly {
     pub index: BspIndex,
-    /// `render_lightmaps_available` for this BSP.
+    /// `render_lightmaps_available` (M `0x91F550`) for this BSP.
     pub lightmaps_available: bool,
-    /// Every drawable cluster and instance part.
+    /// Every drawable part of its clusters, then of its instances.
     pub draws: Vec<SectionPartDraw>,
-    /// The drawn water definition, if any.
-    pub water: Option<Halo2Water>,
+    /// The water it draws, if any.
+    pub water: Option<Halo2WaterDefinition>,
     /// Per cluster: indices into [`Halo2LevelAssembly::decals`] (a cluster
     /// entering the PVS creates its runtime decals,
     /// `structure_runtime_decals_update_for_pvs` M `0x5F8E20`).
     pub decals: Vec<Vec<u32>>,
-    /// Environment objects in the sbsp.
-    pub environment_objects: usize,
 }
-
-/// Which builders [`halo2_level_assembly_with`] runs.
-#[derive(Debug, Clone, Copy)]
-pub struct Halo2AssemblyOptions {
-    pub object_lighting: bool,
-    /// Sample the shaders' diffuse maps for the object light (else 0.5 grey,
-    /// the game's value when a map is unavailable).
-    pub diffuse: bool,
-    pub decals: bool,
-    pub decorators: bool,
-}
-
-impl Default for Halo2AssemblyOptions {
-    fn default() -> Self {
-        Halo2AssemblyOptions { object_lighting: true, diffuse: true, decals: true, decorators: true }
-    }
-}
-
-const _: fn() = || {
-    fn send<T: Send>() {}
-    send::<Halo2LevelAssembly>();
-};
 
 impl Halo2LevelAssembly {
     pub fn bsp(&self, index: BspIndex) -> Option<&Halo2BspAssembly> {
         self.bsps.iter().find(|b| b.index == index)
     }
+
+    /// Deals [`Self::decals`] out to their clusters.
+    fn sort_decals(&mut self) {
+        for (i, decal) in (0u32..).zip(&self.decals) {
+            let bsp = self.bsps.iter_mut().find(|b| b.index == decal.bsp);
+            if let Some(cluster) = bsp.and_then(|b| b.decals.get_mut(usize::from(decal.cluster))) {
+                cluster.push(i);
+            }
+        }
+    }
 }
 
-/// [`halo2_level_assembly_with`] with every builder on.
-pub fn halo2_level_assembly(level: &Level, p: &BackendTags) -> Halo2LevelAssembly {
-    halo2_level_assembly_with(level, p, &Halo2AssemblyOptions::default())
-}
-
-/// Run the Halo 2 builders over `level` (module doc).
-pub fn halo2_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo2AssemblyOptions) -> Halo2LevelAssembly {
-    let mut out = Halo2LevelAssembly {
-        bsps: Vec::new(),
-        shaders: Vec::new(),
-        fog: Halo2FogLevel::default(),
-        global_lighting: None,
-        object_lights: Vec::new(),
-        decorators: None,
-        decals: Vec::new(),
-        environment: Vec::new(),
-        warnings: Vec::new(),
-        steps: Vec::new(),
-    };
-    if level.scenario.game != GameId::Halo2 {
-        out.warnings.push(format!("{:?} is not a Halo 2 level: nothing assembled", level.scenario.game));
-        return out;
-    }
-    let mut clock = Instant::now();
-    let mut step = |out: &mut Halo2LevelAssembly, name: &'static str| {
-        out.steps.push((name, clock.elapsed().as_secs_f64() * 1000.0));
-        clock = Instant::now();
-    };
-
-    // 1. Per BSP, from its sbsp.
-    let mut shaders = Halo2ShaderCache::default();
-    let mut sampling = Halo2Sampling::default();
-    let mut model = level.scenario.clone();
-    for b in &level.bsps {
-        let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.structure.clone()) else { continue };
-        let tag = match p.read_reference_shared(&r) {
-            Ok(t) => t,
-            Err(e) => {
-                out.warnings.push(format!("bsp {} {}: {e}", b.index, r.path));
-                continue;
-            }
-        };
-        let root = tag.root();
-        let planes = level.collision.bsp(b.index).map(|c| c.structure.planes.as_slice()).unwrap_or(&[]);
-        let scenario_bsp = level.scenario.bsps.get(usize::from(b.index));
-        let default_sky = scenario_bsp.filter(|x| x.default_sky_enabled).and_then(|x| x.default_sky);
-        out.fog.bsps.push(Halo2FogBsp::read(b.index, &root, planes, default_sky));
-        let transparent_planes = read_transparent_planes(&root);
-        let draws = section_part_draws(p, b, &mut shaders, &transparent_planes);
-        let water = Halo2Water::read(&root);
-        if water.as_ref().is_some_and(|w| !w.has_section) {
-            out.warnings.push(format!("bsp {}: water definition 0 has no section in the loose tag (the game builds it around the camera)", b.index));
-        }
-        let environment = read_environment_objects_halo2(&root);
-        out.environment.push(scenario_structure_objects_sync_halo2(&mut model, b.index, &environment));
-        let one = halo2_sampling_load(p, level, &[(b.index, &tag)]);
-        sampling.bsps.extend(one.bsps);
-        sampling.warnings.extend(one.warnings);
-        out.bsps.push(Halo2BspAssembly {
-            index: b.index,
-            lightmaps_available: lightmaps_available(b.lightmap.as_ref()),
-            draws,
-            water,
-            decals: vec![Vec::new(); b.structure.clusters.len()],
-            environment_objects: environment.len(),
-        });
-    }
-    out.warnings.append(&mut shaders.warnings);
-    out.warnings.append(&mut sampling.warnings);
-    out.shaders = std::mem::take(&mut shaders.shaders);
-    step(&mut out, "bsps");
-
-    // 3. The scenario side.
-    let cluster_resource = level.scenario.merges.sources.iter().find(|s| s.group == CLUSTER_DATA_RESOURCE).map(|s| s.path.clone());
-    let decorator_resource = level.scenario.merges.sources.iter().find(|s| s.group == DECORATORS_RESOURCE).map(|s| s.path.clone());
-    let mut planar_refs = Vec::new();
-    let mut cluster_fog: Vec<ClusterFogData> = Vec::new();
-    match p.read_tag_shared("scenario", &level.scenario.path) {
-        Ok(t) => {
-            let root = t.root();
-            out.fog.always_draw_sky = root.read_flag_names("flags").unwrap_or_default().iter().any(|(_, n)| n.to_ascii_lowercase().starts_with("always draw sky"));
-            if cluster_resource.is_none() {
-                out.fog.palette = read_fog_palette(&root);
-                cluster_fog = read_cluster_fog_data(&root);
-            }
-            planar_refs = root
-                .field("planar fog palette")
-                .and_then(|f| f.as_block())
-                .map(|b| b.iter().map(|e| tag_ref_field(&e, "planar fog")).collect())
-                .unwrap_or_default();
-            if options.decorators && decorator_resource.is_none() {
-                out.decorators = Halo2Decorators::read(&root, "decorators", "decorator palette", &level.scenario.path);
-            }
-        }
-        Err(e) => out.warnings.push(format!("scenario {}: {e}", level.scenario.path)),
-    }
-    if let Some(path) = &cluster_resource {
-        match p.read_tag_shared(CLUSTER_DATA_RESOURCE, path) {
-            Ok(t) => {
-                out.fog.palette = read_fog_palette(&t.root());
-                cluster_fog = read_cluster_fog_data(&t.root());
-            }
-            Err(e) => out.warnings.push(format!("{CLUSTER_DATA_RESOURCE} {path}: {e}")),
-        }
-    }
-    // Sapien copies each BSP's stored cluster data into its clusters on load
-    // (`Halo2FogBsp::apply_cluster_data`): the cluster's palette index lives
-    // there, not in the loose sbsp.
-    for bsp in &mut out.fog.bsps {
-        let path = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|b| b.structure.as_ref()).map(|r| r.path.as_str());
-        if let Some(data) = path.and_then(|path| cluster_fog.iter().find(|d| d.bsp.as_ref().is_some_and(|r| r.path.eq_ignore_ascii_case(path)))) {
-            bsp.apply_cluster_data(data);
-        }
-    }
-    if options.decorators
-        && let Some(path) = &decorator_resource
-    {
-        match p.read_tag_shared(DECORATORS_RESOURCE, path) {
-            Ok(t) => out.decorators = Halo2Decorators::read(&t.root(), "decorator", "decorator palette", path),
-            Err(e) => out.warnings.push(format!("{DECORATORS_RESOURCE} {path}: {e}")),
-        }
-    }
-    let mixers = out.fog.palette.iter().filter(|e| e.mixers > 0).count();
-    if mixers > 0 {
-        out.warnings.push(format!("{mixers} fog palette entries have mixers: not applied (they follow script interpolators)"));
-    }
-    out.fog.planar_palette = planar_refs
-        .into_iter()
-        .map(|r| {
-            let r = r?;
-            match p.read_reference_shared(&r) {
-                Ok(t) => Some(PlanarFog::from_tag(&r, &t.root())),
-                Err(e) => {
-                    out.warnings.push(format!("planar fog {}: {e}", r.path));
-                    None
-                }
-            }
-        })
-        .collect();
-    out.fog.skies = level
-        .scenario
-        .skies
+/// Every shader the BSPs' materials name, made on the workers. While they are
+/// held, [`section_part_draws`] finds them finished.
+fn structure_shaders(level: &Level, tags: &Tags, threads: usize) -> Vec<SurfaceShader> {
+    let mut seen = HashSet::new();
+    let shaders: Vec<TagReferenceAt<'_>> = level
+        .bsps
         .iter()
-        .map(|s| {
-            let r = s.sky.as_ref()?;
-            match p.read_reference_shared(r) {
-                Ok(t) => Some(Halo2Sky::from_tag(r, &t.root())),
-                Err(e) => {
-                    out.warnings.push(format!("sky {}: {e}", r.path));
-                    None
-                }
-            }
-        })
+        .flat_map(|bsp| &bsp.structure.materials)
+        .filter(|shader| !shader.path.is_empty() && seen.insert((shader.group, shader.path.to_ascii_lowercase())))
+        .filter_map(|shader| Some(TagReferenceAt { group: shader.group?, name: &shader.path }))
         .collect();
-    step(&mut out, "scenario side");
+    par_map(&shaders, threads, |shader| surface_shader(tags, Some(*shader)))
+}
 
-    // 4. Object lights.
-    if options.object_lighting {
-        out.global_lighting = chocolate_mountain_load(p, level, &mut out.warnings);
-        let definitions = halo2_object_definitions_load(p, level, &mut out.warnings);
-        let diffuse_on = options.diffuse;
-        let mut diffuse = |r: &blam_tags_definitions::runtime::TagReference| if diffuse_on { shader_diffuse_map(p, r) } else { None };
-        let global = out.global_lighting.as_ref();
-        out.object_lights = level.objects.iter().map(|o| halo2_object_light(level, &mut sampling, &mut diffuse, &definitions, global, o)).collect();
-        out.warnings.push("object lighting: the sky fallback, fake lightprobes and object-on-object samples are not ported".into());
-        step(&mut out, "object lighting");
-    }
+/// The water a BSP draws. Its finished structure keeps the numbers of a
+/// surface; those of the grid that follows the camera are read here, of the
+/// few BSPs that have one.
+fn water(level: &Level, bsp: &LoadedBsp, tags: &Tags) -> Option<Halo2WaterDefinition> {
+    bsp.structure.water_definitions.first().filter(|first| first.drawn(0))?;
+    let reference = level.scenario.bsps.get(usize::from(bsp.index))?.structure.as_ref()?;
+    let tag = tags.noted(tags.skim(reference))?;
+    Halo2WaterDefinition::read(&tag.root())
+}
 
-    // Decals.
-    if options.decals {
-        let definitions = halo2_decal_definitions_load(p, level, &mut out.warnings);
-        out.decals = halo2_runtime_decals(level, &definitions);
-        for (i, d) in out.decals.iter().enumerate() {
-            if let Some(list) = out.bsps.iter_mut().find(|b| b.index == d.bsp).and_then(|b| b.decals.get_mut(usize::from(d.cluster))) {
-                list.push(i as u32);
-            }
+/// Halo 2's own part.
+pub(super) fn halo2_level_assembly(job: &mut AssemblyJob<'_>) -> Result<Halo2LevelAssembly, LevelError> {
+    let (level, tags) = (job.level, job.tags);
+    let steps = tags.rules().scenario.steps;
+    let bsps = level.bsps.iter().map(|bsp| Halo2BspAssembly {
+        index: bsp.index,
+        lightmaps_available: lightmaps_available(bsp.lightmap.as_deref()),
+        draws: Vec::new(),
+        water: water(level, bsp, tags),
+        decals: vec![Vec::new(); bsp.structure.clusters.len()],
+    });
+    let mut out = Halo2LevelAssembly { bsps: bsps.collect(), fog: Halo2FogLevel::read(level, tags), ..Halo2LevelAssembly::default() };
+    job.done("fog, skies and water")?;
+
+    let shaders = structure_shaders(level, tags, job.threads);
+    job.done("structure shaders")?;
+    for (own, bsp) in out.bsps.iter_mut().zip(&level.bsps) {
+        if let StructureOwn::Halo2(structure) = &bsp.structure.own {
+            own.draws = section_part_draws(tags, bsp, &mut out.shaders, &structure.transparent_planes);
         }
-        step(&mut out, "decals");
     }
-    out
+    drop(shaders);
+    job.done("structure parts")?;
+
+    out.global_lighting = level_global_lighting(level, tags);
+    if steps.decorators {
+        out.decorators = level.scenario.halo2_decorators.clone();
+    }
+    job.done("global lighting and decorators")?;
+
+    if steps.decals {
+        let definitions = halo2_decal_definitions_load(tags, level, &mut job.notes);
+        out.decals = halo2_runtime_decals(level, &definitions);
+        out.sort_decals();
+    }
+    job.done("decals")?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -309,8 +154,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn options_default_to_everything() {
-        let o = Halo2AssemblyOptions::default();
-        assert!(o.object_lighting && o.diffuse && o.decals && o.decorators);
+    fn decals_are_dealt_out_to_the_clusters_of_their_bsp() {
+        let bsp = |index, clusters| Halo2BspAssembly { index, decals: vec![Vec::new(); clusters], ..Halo2BspAssembly::default() };
+        let decal = |bsp, cluster| Halo2DecalMesh { bsp, cluster, ..Halo2DecalMesh::default() };
+        let mut level = Halo2LevelAssembly {
+            bsps: vec![bsp(0, 1), bsp(3, 2)],
+            // The last two stand in no cluster and in a BSP that is not active.
+            decals: vec![decal(3, 1), decal(0, 0), decal(3, 1), decal(3, u16::MAX), decal(2, 0)],
+            ..Halo2LevelAssembly::default()
+        };
+        level.sort_decals();
+        assert_eq!(level.bsp(0).map(|b| b.decals.as_slice()), Some([vec![1]].as_slice()));
+        assert_eq!(level.bsp(3).map(|b| b.decals.as_slice()), Some([vec![], vec![0, 2]].as_slice()));
+        assert!(level.bsp(2).is_none());
     }
 }

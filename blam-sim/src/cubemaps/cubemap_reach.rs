@@ -3,7 +3,8 @@
 //! `structure_bsp_build_cubemaps_from_scenario`: Reach MCC `0x140356DF0`,
 //! Halo 4 MCC `0x14044CCC0`, H2AMP `0x14044B9B0`, Halo 4 360 `0x833B3D60`.
 //!
-//! Both differ from Halo 3 ([`super::cubemap`]) in three ways:
+//! They differ from Halo 3 in three ways ([`super::cubemap`] builds the lists
+//! of all):
 //!
 //! - a scenario cubemap's image is found by checksum, not by a running
 //!   count: image *k* of the BSP's `cubemap bitmap group reference` is the
@@ -15,29 +16,22 @@
 //!   in several clusters, each element listing the points it holds;
 //! - `manual bsp flags` restricts a cubemap to the BSPs it names.
 //!
-//! Loose sbsps hold empty lists and empty instance samples (3-reach §1.2):
-//! the previewer rebuilds both, as the engine does.
+//! Loose sbsps hold empty lists and empty instance samples: both are built
+//! again here, as the engine does.
 
+use blam_tags::bitmap::BitmapHeader;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
-use blam_tags::tag_files::tag_fields::TagFieldData;
-use blam_tags_definitions::runtime::TagReference;
 
-use crate::scenario::scenario::ScenarioCubemap;
-use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use crate::cubemaps::cubemap::{CubemapSources, ImageRule, bsp_cluster_at, distance_squared, place_cubemaps};
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
-use crate::structures::structure_cluster_palettes::ClusterBounds;
-use crate::tag_files::BackendTags;
+use crate::tag_files::Tags;
 
-/// `cluster cubemaps` per cluster (block maximum; the builder warns
-/// "exceeded the maximum number of cubemaps in a cluster; some will be
-/// dropped").
-pub const MAX_CUBEMAPS_PER_CLUSTER: usize = 32;
 /// `reference points` per `cluster cubemaps` element (block maximum).
 pub const MAX_REFERENCE_POINTS: usize = 15;
 
 /// The seed `build_cubemap_position_checksum` passes to `fast_checksum_3`
-/// (X `0x8306E2E0`; 3-reach §1.1).
+/// (Reach 360 `0x8306E2E0`).
 const CHECKSUM_SEED: u32 = 0x0621_2010;
 
 /// `fast_checksum_3`: Bob Jenkins' lookup3 final mix over three words
@@ -62,7 +56,7 @@ pub fn fast_checksum_3(seed: u32, k: [u32; 3]) -> u32 {
     c
 }
 
-/// `build_cubemap_position_checksum` (X `0x8306E2E0`, inlined in M
+/// `build_cubemap_position_checksum` (Reach 360 `0x8306E2E0`, inlined in MCC
 /// `0x140356DF0`): each coordinate ×10 in single precision, truncated toward
 /// zero to a 32-bit integer, through [`fast_checksum_3`].
 pub fn cubemap_position_checksum(p: RealPoint3d) -> u32 {
@@ -73,27 +67,9 @@ pub fn cubemap_position_checksum(p: RealPoint3d) -> u32 {
 }
 
 /// The `registration point` an image carries for checksum `c`: the low and
-/// high halves as signed 16-bit (3-reach §1.1).
+/// high halves as signed 16-bit.
 pub fn registration_point(c: u32) -> (i16, i16) {
     ((c & 0xFFFF) as u16 as i16, (c >> 16) as u16 as i16)
-}
-
-/// One scenario cubemap as the builder reads it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ReachCubemapSource {
-    /// `cubemap position` (point index 0).
-    pub position: RealPoint3d,
-    /// `reference points[i]/reference point` (point index i + 1).
-    pub reference_points: Vec<RealPoint3d>,
-    /// `manual bsp flags`: empty means every BSP.
-    pub manual_bsps: BspMask,
-}
-
-pub(crate) fn cubemap_sources(cubemaps: &[ScenarioCubemap]) -> Vec<ReachCubemapSource> {
-    cubemaps
-        .iter()
-        .map(|c| ReachCubemapSource { position: c.position, reference_points: c.reference_points.clone(), manual_bsps: c.manual_bsps })
-        .collect()
 }
 
 /// One reference point of a `cluster cubemaps` element.
@@ -144,205 +120,83 @@ pub struct ReachClusterCubemaps {
 }
 
 impl ReachClusterCubemaps {
+    /// The lists of one BSP of the level.
+    pub fn build(level: &Level, bsp: &LoadedBsp, tags: &Tags) -> Self {
+        let cubemaps = level.scenario.cubemaps.as_slice();
+        let sole_image_is_shared = match level.scenario.game {
+            GameId::Halo4 | GameId::Halo2Amp => true,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => false,
+        };
+        // Reach names its bitmap `cubemap bitmap group reference`, Halo 4
+        // `bsp specific cubemap`.
+        let bitmap = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|entry| entry.cubemap_bitmaps.as_ref().or(entry.cubemap.as_ref()));
+        let registrations: Option<Vec<(i16, i16)>> = bitmap
+            .filter(|_| !cubemaps.is_empty())
+            .and_then(|bitmap| tags.noted(tags.runtime::<BitmapHeader>(bitmap, &())))
+            .map(|bitmap| bitmap.images.iter().map(|image| (image.registration_point.x, image.registration_point.y)).collect());
+        let cluster_at = |point| bsp_cluster_at(level, bsp.index, point);
+        let sources = CubemapSources {
+            bsp: bsp.index,
+            cubemaps,
+            registrations: registrations.as_deref(),
+            sole_image_is_shared,
+            bounds: &bsp.structure.parts.palettes.bounds,
+            cluster_at: &cluster_at,
+        };
+        place_cubemaps(&sources, ImageRule::PositionChecksum)
+    }
+
     /// The image a cluster part binds: its first element's bitmap index
-    /// (`render_method_submit_dynamic_cubemap`, M `0x140809250` →
+    /// (`render_method_submit_dynamic_cubemap`, Reach `0x140809250` →
     /// `0x14081F2C0`); `None` draws the default cubemap.
     pub fn cluster_image(&self, cluster: usize) -> Option<u16> {
         self.clusters.get(cluster)?.first().map(|c| c.cubemap_bitmap_index)
     }
-
-    /// How many scenario cubemaps were placed in this BSP.
-    pub fn placed_count(&self) -> usize {
-        self.placed.iter().filter(|&&p| p).count()
-    }
 }
 
-/// `structure_bsp_build_cubemaps_from_scenario` (M `0x140356DF0`; 3-reach
-/// §1.2) for BSP `bsp`.
-///
-/// `registration_points` are the BSP's cubemap bitmap's images' points, in
-/// image order; `None` when the BSP has no cubemap bitmap (the lists stay
-/// empty). `cluster_at` is the BSP's leaf query (`scenario_leaf_index_from_point`
-/// → sbsp `leaves[leaf]/cluster`).
-///
-/// 1. Every list is cleared; nothing more without a bitmap.
-/// 2. Each scenario cubemap in order whose manual flags are empty or name
-///    this BSP: its image by checksum (none → skipped); its points (position,
-///    then each reference point) each to the cluster holding it (none →
-///    dropped). The first point of the cubemap in a cluster appends an
-///    element with that point; later points of it in the same cluster append
-///    to that element.
-/// 3. If any cubemap was placed, every cluster still empty takes the placed
-///    cubemap whose point is nearest the centre of its bounds (the origin
-///    when a bound is 1.8e19 or more), with that one point.
-pub fn structure_bsp_build_cubemaps_from_scenario_reach(
-    bsp: BspIndex,
-    cubemaps: &[ReachCubemapSource],
-    registration_points: Option<&[(i16, i16)]>,
-    bounds: &[ClusterBounds],
-    cluster_at: &dyn Fn(RealPoint3d) -> Option<u16>,
-) -> ReachClusterCubemaps {
-    structure_bsp_build_cubemaps(bsp, cubemaps, registration_points, bounds, cluster_at, false)
-}
-
-pub(crate) fn bsp_cubemap_cluster_query(level: &Level, bsp: BspIndex) -> impl Fn(RealPoint3d) -> Option<u16> + '_ {
-    let collision = level.collision.bsp(bsp);
-    move |point| collision.and_then(|c| c.structure.bsp3d_test_point(point).and_then(|leaf| c.cluster_of_leaf(leaf)))
-}
-
-/// Read the BSP's image registration points once, keeping their image ordinals.
-fn bitmap_registrations(p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Option<Vec<(i16, i16)>> {
-    let t = match p.read_reference_shared(r) {
-        Ok(t) => t,
-        Err(e) => {
-            warnings.push(format!("cubemap bitmap {}: {e}", r.path));
-            return None;
-        }
-    };
-    let images = t.root().field("bitmaps").and_then(|f| f.as_block())?;
-    Some(
-        images
-            .iter()
-            .map(|image| match image.field("registration point").and_then(|f| f.value()) {
-                Some(TagFieldData::Point2d(q)) => (q.x, q.y),
-                _ => (i16::MIN, i16::MIN),
-            })
-            .collect(),
-    )
-}
-
-pub(crate) fn build_bsp_cubemaps(
-    p: &BackendTags,
-    level: &Level,
-    bsp: &LoadedBsp,
-    cubemaps: &[ReachCubemapSource],
-    bitmap: Option<&TagReference>,
-    warnings: &mut Vec<String>,
-) -> ReachClusterCubemaps {
-    let bounds: Vec<ClusterBounds> = bsp
-        .structure
-        .clusters
-        .iter()
-        .map(|c| ClusterBounds { x: (c.bounds[0].lower, c.bounds[0].upper), y: (c.bounds[1].lower, c.bounds[1].upper), z: (c.bounds[2].lower, c.bounds[2].upper) })
-        .collect();
-    let halo4 = matches!(level.scenario.game, GameId::Halo4 | GameId::Halo2Amp);
-    let registrations = if halo4 && cubemaps.is_empty() { None } else { bitmap.and_then(|r| bitmap_registrations(p, r, warnings)) };
-    structure_bsp_build_cubemaps(bsp.index, cubemaps, registrations.as_deref(), &bounds, &bsp_cubemap_cluster_query(level, bsp.index), halo4)
-}
-
-fn structure_bsp_build_cubemaps(
-    bsp: BspIndex,
-    cubemaps: &[ReachCubemapSource],
-    registration_points: Option<&[(i16, i16)]>,
-    bounds: &[ClusterBounds],
-    cluster_at: &dyn Fn(RealPoint3d) -> Option<u16>,
-    halo4: bool,
-) -> ReachClusterCubemaps {
-    let mut out = ReachClusterCubemaps {
-        clusters: vec![Vec::new(); bounds.len()],
-        images: vec![None; cubemaps.len()],
-        placed: vec![false; cubemaps.len()],
-        ..ReachClusterCubemaps::default()
-    };
-    let Some(registrations) = registration_points else { return out };
-    for (j, cubemap) in cubemaps.iter().enumerate() {
-        if !cubemap.manual_bsps.is_empty() && !cubemap.manual_bsps.contains(bsp) {
-            continue;
-        }
-        // H4/H2AMP use the sole image regardless of its registration point.
-        let image = if halo4 && registrations.len() == 1 {
-            Some(0)
-        } else {
-            let key = registration_point(cubemap_position_checksum(cubemap.position));
-            registrations.iter().position(|&r| r == key)
-        };
-        let Some(k) = image else {
-            out.unmatched += 1;
-            continue;
-        };
-        let k = k as u16;
-        out.images[j] = Some(k);
-        let points = std::iter::once(cubemap.position).chain(cubemap.reference_points.iter().copied());
-        for (point_index, point) in points.enumerate() {
-            if !point.to_array().into_iter().all(f32::is_finite) {
-                continue;
-            }
-            let Some(cluster) = cluster_at(point).map(usize::from).filter(|&c| c < bounds.len()) else { continue };
-            let list = &mut out.clusters[cluster];
-            let reference = ReachReferencePoint { point, point_index: point_index as u32 };
-            match list.iter().position(|e| e.scenario_cubemap_index == j as u16) {
-                Some(at) if list[at].reference_points.len() < MAX_REFERENCE_POINTS => list[at].reference_points.push(reference),
-                Some(_) => out.dropped += 1,
-                None if list.len() < MAX_CUBEMAPS_PER_CLUSTER => {
-                    list.push(ReachClusterCubemap { scenario_cubemap_index: j as u16, cubemap_bitmap_index: k, reference_points: vec![reference] });
-                    out.placed[j] = true;
-                }
-                None => out.dropped += 1,
-            }
-        }
-    }
-    if !out.placed.iter().any(|&p| p) {
-        return out;
-    }
-    for (cluster, b) in bounds.iter().enumerate() {
-        if !out.clusters[cluster].is_empty() {
-            continue;
-        }
-        let c = if b.values().iter().any(|v| v.abs() >= 1.8e19) { RealPoint3d { x: 0.0, y: 0.0, z: 0.0 } } else { b.centre() };
-        let mut best = None;
-        let mut best_distance = f32::MAX;
-        for (j, cubemap) in cubemaps.iter().enumerate() {
-            if !out.placed[j] {
-                continue;
-            }
-            let points = std::iter::once(cubemap.position).chain(cubemap.reference_points.iter().copied());
-            for (point_index, point) in points.enumerate() {
-                let d = distance_squared(c, point);
-                if d < best_distance {
-                    best_distance = d;
-                    best = Some((j, ReachReferencePoint { point, point_index: point_index as u32 }));
-                }
-            }
-        }
-        if let Some((j, reference)) = best {
-            out.clusters[cluster].push(ReachClusterCubemap {
-                scenario_cubemap_index: j as u16,
-                cubemap_bitmap_index: out.images[j].unwrap_or(0),
-                reference_points: vec![reference],
-            });
-            out.fallback_clusters += 1;
-        }
-    }
-    out
-}
-
-fn distance_squared(a: RealPoint3d, b: RealPoint3d) -> f32 {
-    let (dx, dy, dz) = (a.x - b.x, a.y - b.y, a.z - b.z);
-    (dy * dy + dx * dx) + dz * dz
-}
-
-/// An instance's `cubemap sample 0` (`c_dynamic_cubemap_sample::update` M
+/// An instance's `cubemap sample 0` (`c_dynamic_cubemap_sample::update` Reach
 /// `0x14081F390`, from `structure_bsp_connect_to_scenario_resources_locked`
-/// M `0x140128A20`; 3-reach §1.2): the reference point nearest `centre` (the
-/// instance's `world bounding sphere center`) over every element of the
-/// cluster holding the centre, or of `walked` when the centre is in no
-/// cluster. `None` when that cluster has no cubemaps.
-///
-/// The game's `walked` is the cluster whose instance-group spheres it was
-/// walking; the caller passes the first cluster whose mesh lists the
-/// instance in its `instance buckets` `[inferred]`.
-pub fn instance_cubemap_sample(lists: &ReachClusterCubemaps, centre: RealPoint3d, at_centre: Option<u16>, walked: Option<u16>) -> Option<ReachCubemapSample> {
-    let cluster = at_centre.or(walked)?;
-    nearest_reference(lists, centre, cluster).map(|(_, sample)| sample)
+/// `0x140128A20`): the reference point nearest `center` (the instance's
+/// `world bounding sphere center`) over every element of the cluster holding
+/// the center, or of `walked` when the center is in no cluster. `None` when
+/// that cluster has no cubemaps.
+pub fn instance_cubemap_sample(lists: &ReachClusterCubemaps, center: RealPoint3d, at_center: Option<u16>, walked: Option<u16>) -> Option<ReachCubemapSample> {
+    let cluster = at_center.or(walked)?;
+    nearest_reference(lists, center, cluster).map(|(_, sample)| sample)
 }
 
-fn nearest_reference(lists: &ReachClusterCubemaps, centre: RealPoint3d, cluster: u16) -> Option<(f32, ReachCubemapSample)> {
+/// [`instance_cubemap_sample`] for every instance of a BSP, by its index.
+pub fn instance_cubemap_samples(level: &Level, bsp: &LoadedBsp, lists: &ReachClusterCubemaps) -> Vec<Option<ReachCubemapSample>> {
+    let structure = &bsp.structure;
+    // The game's `walked` is the cluster whose instance-group spheres it was
+    // walking; here the first cluster whose mesh lists the instance in its
+    // `instance buckets` `[inferred]`.
+    let mut walked: Vec<Option<u16>> = vec![None; structure.instances.len()];
+    for (cluster, info) in structure.clusters.iter().enumerate() {
+        for &instance in info.instance_buckets.iter().flat_map(|bucket| &bucket.instances) {
+            if let Some(first) = walked.get_mut(usize::from(instance)) {
+                first.get_or_insert(cluster as u16);
+            }
+        }
+    }
+    structure
+        .instances
+        .iter()
+        .zip(walked)
+        .map(|(instance, walked)| {
+            let center = instance.world_sphere_center;
+            instance_cubemap_sample(lists, center, bsp_cluster_at(level, bsp.index, center), walked)
+        })
+        .collect()
+}
+
+fn nearest_reference(lists: &ReachClusterCubemaps, center: RealPoint3d, cluster: u16) -> Option<(f32, ReachCubemapSample)> {
     let list = lists.clusters.get(usize::from(cluster))?;
     let mut best = None;
     let mut best_distance = f32::MAX;
     for (e, element) in list.iter().enumerate() {
         for (r, reference) in element.reference_points.iter().enumerate() {
-            let d = distance_squared(centre, reference.point);
+            let d = distance_squared(center, reference.point);
             if d < best_distance {
                 best_distance = d;
                 best = Some((
@@ -355,18 +209,18 @@ fn nearest_reference(lists: &ReachClusterCubemaps, centre: RealPoint3d, cluster:
     best
 }
 
-/// A Halo 4/H2AMP object's sample at its world bounding-sphere centre
+/// A Halo 4/H2AMP object's sample at its world bounding-sphere center
 /// (H4 MCC `0x1408A95B0` → `0x1408A9620`; H2AMP `0x1408A63B0` → `0x1408A6420`).
 /// The caller locates the cluster and passes a previous sample only from this
 /// BSP. `None` for an empty search binds image 0 of that BSP. A rejected
 /// switch also binds image 0, retaining the prior reference ordinals.
 pub fn halo4_object_cubemap_sample(
     lists: &ReachClusterCubemaps,
-    centre: RealPoint3d,
+    center: RealPoint3d,
     cluster: u16,
     previous: Option<ReachCubemapSample>,
 ) -> Option<ReachCubemapSample> {
-    let (distance, best) = nearest_reference(lists, centre, cluster)?;
+    let (distance, best) = nearest_reference(lists, center, cluster)?;
     if let Some(previous) = previous.filter(|sample| sample.cluster == cluster)
         && let Some(point) = lists.clusters[usize::from(cluster)]
             .get(usize::from(previous.cluster_cubemap))
@@ -374,18 +228,17 @@ pub fn halo4_object_cubemap_sample(
     {
         // Both the ordinary and first-person object-lighting callers pass 0.1f.
         let margin = 1.0_f32 - 0.1;
-        let threshold = distance_squared(centre, point.point) * (margin * margin);
+        let threshold = distance_squared(center, point.point) * (margin * margin);
         return Some(if distance < threshold { best } else { ReachCubemapSample { bitmap_index: 0, ..previous } });
     }
     Some(best)
 }
 
-/// A Reach level's cubemaps by checksum, as a draw chooses among them
-/// ([`structure_bsp_build_cubemaps_from_scenario_reach`]): per BSP its
-/// cubemap bitmap and each cluster's image. A draw's image is its
-/// instance's own (`cubemap sample 0` of a placed instance, a cluster's
-/// first list element), else its cluster's; with no bitmap or image, the
-/// default cube.
+/// A Reach level's cubemaps by checksum ([`ReachClusterCubemaps`]), as a draw
+/// chooses among them: per BSP its cubemap bitmap and each cluster's image. A
+/// draw's image is its instance's own (`cubemap sample 0` of a placed instance,
+/// a cluster's first list element), else its cluster's; with no bitmap or
+/// image, the default cube.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReachCubemapChoices {
     /// `(bsp, bitmap path, image per cluster)`.
@@ -405,6 +258,21 @@ impl ReachCubemapChoices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cubemaps::cubemap::{ClusterCubemap, ClusterCubemaps, MAX_CUBEMAPS_PER_CLUSTER};
+    use crate::scenario::scenario::ScenarioCubemap;
+    use crate::scenario::scenario_constants::{BspIndex, BspMask};
+    use crate::structures::structure_cluster_palettes::ClusterBounds;
+
+    fn place(
+        bsp: BspIndex,
+        cubemaps: &[ScenarioCubemap],
+        registrations: Option<&[(i16, i16)]>,
+        bounds: &[ClusterBounds],
+        cluster_at: &dyn Fn(RealPoint3d) -> Option<u16>,
+        sole_image_is_shared: bool,
+    ) -> ReachClusterCubemaps {
+        place_cubemaps(&CubemapSources { bsp, cubemaps, registrations, sole_image_is_shared, bounds, cluster_at }, ImageRule::PositionChecksum)
+    }
 
     fn p(x: f32, y: f32, z: f32) -> RealPoint3d {
         RealPoint3d { x, y, z }
@@ -416,9 +284,8 @@ mod tests {
 
     #[test]
     fn the_checksum_is_lookup3_over_tenths() {
-        // Hand-checked against the script that matched forge_halo's 25 of 25
-        // registration points (todo/scenario-preview/reach/cubesum.py): the
-        // mix on all-zero keys.
+        // The same mix over the same keys gave 25 of 25 registration points of
+        // forge_halo's cubemap bitmap.
         let zero = fast_checksum_3(CHECKSUM_SEED, [0, 0, 0]);
         assert_eq!(cubemap_position_checksum(p(0.0, 0.0, 0.0)), zero);
         // Truncation toward zero: 0.19 ×10 = 1.9 → 1 and −0.19 → −1.
@@ -436,14 +303,14 @@ mod tests {
     fn images_come_by_checksum_and_points_spread_over_clusters() {
         let bounds = [b(0.0, 10.0), b(10.0, 20.0), b(20.0, 30.0)];
         let at = |q: RealPoint3d| (q.x >= 0.0 && q.x < 30.0).then(|| (q.x / 10.0) as u16);
-        let a = ReachCubemapSource { position: p(5.0, 0.0, 0.0), reference_points: vec![p(15.0, 0.0, 0.0), p(6.0, 0.0, 0.0)], manual_bsps: BspMask(0) };
-        let unmatched = ReachCubemapSource { position: p(25.0, 0.0, 0.0), ..ReachCubemapSource::default() };
-        let other_bsp = ReachCubemapSource { position: p(25.0, 0.0, 0.0), manual_bsps: BspMask(0b10), ..ReachCubemapSource::default() };
-        let c = ReachCubemapSource { position: p(16.0, 0.0, 0.0), ..ReachCubemapSource::default() };
+        let a = ScenarioCubemap { position: p(5.0, 0.0, 0.0), reference_points: vec![p(15.0, 0.0, 0.0), p(6.0, 0.0, 0.0)], ..ScenarioCubemap::default() };
+        let unmatched = ScenarioCubemap { position: p(25.0, 0.0, 0.0), ..ScenarioCubemap::default() };
+        let other_bsp = ScenarioCubemap { position: p(25.0, 0.0, 0.0), manual_bsps: BspMask(0b10), ..ScenarioCubemap::default() };
+        let c = ScenarioCubemap { position: p(16.0, 0.0, 0.0), ..ScenarioCubemap::default() };
         // The bitmap holds c's image first and a's second: images follow the
         // checksum, not the scenario order.
         let regs = [registration_point(cubemap_position_checksum(c.position)), registration_point(cubemap_position_checksum(a.position))];
-        let r = structure_bsp_build_cubemaps_from_scenario_reach(0, &[a, unmatched, other_bsp, c], Some(&regs), &bounds, &at);
+        let r = place(0, &[a, unmatched, other_bsp, c], Some(&regs), &bounds, &at, false);
         assert_eq!(r.images, [Some(1), None, None, Some(0)]);
         assert_eq!(r.unmatched, 1);
         // Cluster 0: a with points 0 and 2; cluster 1: a (point 1), then c.
@@ -451,24 +318,29 @@ mod tests {
         assert_eq!(r.clusters[0][0].reference_points.iter().map(|x| x.point_index).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(r.clusters[1].iter().map(|e| e.scenario_cubemap_index).collect::<Vec<_>>(), [0, 3]);
         assert_eq!(r.cluster_image(1), Some(1));
+        // Searched by objects, every reference point is an entry of its own.
+        let entry = |x, scenario_cubemap_index, cubemap_bitmap_index| ClusterCubemap { position: p(x, 0.0, 0.0), scenario_cubemap_index, cubemap_bitmap_index };
+        let entries = ClusterCubemaps::from(&r);
+        assert_eq!(entries.clusters, [vec![entry(5.0, 0, 1), entry(6.0, 0, 1)], vec![entry(15.0, 0, 1), entry(16.0, 3, 0)], vec![entry(16.0, 3, 0)]]);
+        assert_eq!(entries.assigned, [Some(1), None, None, Some(0)]);
         // Cluster 2 is empty: it takes the nearest placed point to x = 25,
         // c at 16 (not a's 15, and not the unmatched cubemap at 25).
         assert_eq!(r.clusters[2][0].scenario_cubemap_index, 3);
         assert_eq!(r.fallback_clusters, 1);
         // Without a bitmap nothing is placed.
-        let none = structure_bsp_build_cubemaps_from_scenario_reach(0, &[ReachCubemapSource::default()], None, &bounds, &at);
-        assert_eq!(none.placed_count(), 0);
+        let none = place(0, &[ScenarioCubemap::default()], None, &bounds, &at, false);
+        assert_eq!(none.placed, [false]);
         assert!(none.clusters.iter().all(Vec::is_empty));
     }
 
     #[test]
     fn halo4_single_image_does_not_require_a_registration_match() {
-        let sources = [ReachCubemapSource::default()];
+        let sources = [ScenarioCubemap::default()];
         let registered = registration_point(cubemap_position_checksum(sources[0].position));
         let wrong = (registered.0 ^ 1, registered.1);
         let bounds = [b(-1.0, 1.0), b(1.0, 3.0)];
         let at = |_| Some(0);
-        let build = |images: Option<&[(i16, i16)]>, halo4| structure_bsp_build_cubemaps(0, &sources, images, &bounds, &at, halo4);
+        let build = |images: Option<&[(i16, i16)]>, halo4| place(0, &sources, images, &bounds, &at, halo4);
 
         assert_eq!(build(Some(&[wrong]), false).images, [None]);
         let single = build(Some(&[wrong]), true);
@@ -482,7 +354,7 @@ mod tests {
             assert_eq!(empty.clusters.len(), bounds.len());
             assert!(empty.clusters.iter().all(Vec::is_empty));
         }
-        let empty = structure_bsp_build_cubemaps(0, &[], Some(&[wrong]), &bounds, &at, true);
+        let empty = place(0, &[], Some(&[wrong]), &bounds, &at, true);
         assert_eq!(empty.clusters.len(), bounds.len());
         assert!(empty.clusters.iter().all(Vec::is_empty));
         assert!(empty.images.is_empty());
@@ -490,13 +362,13 @@ mod tests {
 
     #[test]
     fn halo4_multiple_images_use_first_registration_match_and_respect_bsp_flags() {
-        let allowed = ReachCubemapSource { position: p(1.0, 0.0, 0.0), manual_bsps: BspMask(1 << 2), ..ReachCubemapSource::default() };
-        let unrestricted = ReachCubemapSource { position: p(2.0, 0.0, 0.0), ..ReachCubemapSource::default() };
-        let unmatched = ReachCubemapSource { position: p(3.0, 0.0, 0.0), ..ReachCubemapSource::default() };
-        let registration = |source: &ReachCubemapSource| registration_point(cubemap_position_checksum(source.position));
+        let allowed = ScenarioCubemap { position: p(1.0, 0.0, 0.0), manual_bsps: BspMask(1 << 2), ..ScenarioCubemap::default() };
+        let unrestricted = ScenarioCubemap { position: p(2.0, 0.0, 0.0), ..ScenarioCubemap::default() };
+        let unmatched = ScenarioCubemap { position: p(3.0, 0.0, 0.0), ..ScenarioCubemap::default() };
+        let registration = |source: &ScenarioCubemap| registration_point(cubemap_position_checksum(source.position));
         let registrations = [registration(&unrestricted), registration(&allowed), registration(&allowed)];
         let sources = [allowed, unrestricted, unmatched];
-        let build = |bsp| structure_bsp_build_cubemaps(bsp, &sources, Some(&registrations), &[b(0.0, 4.0)], &|_| Some(0), true);
+        let build = |bsp| place(bsp, &sources, Some(&registrations), &[b(0.0, 4.0)], &|_| Some(0), true);
         let lists = build(2);
         assert_eq!(lists.images, [Some(1), Some(0), None]);
         assert_eq!(lists.unmatched, 1);
@@ -506,12 +378,12 @@ mod tests {
 
     #[test]
     fn cluster_and_reference_caps_keep_the_first_entries_and_points() {
-        let source = ReachCubemapSource { reference_points: vec![p(1.0, 0.0, 0.0); MAX_REFERENCE_POINTS], ..ReachCubemapSource::default() };
+        let source = ScenarioCubemap { reference_points: vec![p(1.0, 0.0, 0.0); MAX_REFERENCE_POINTS], ..ScenarioCubemap::default() };
         let sources = vec![source; MAX_CUBEMAPS_PER_CLUSTER + 1];
         let registration = registration_point(cubemap_position_checksum(sources[0].position));
-        let lists = structure_bsp_build_cubemaps_from_scenario_reach(0, &sources, Some(&[registration]), &[b(-1.0, 2.0)], &|_| Some(0));
+        let lists = place(0, &sources, Some(&[registration]), &[b(-1.0, 2.0)], &|_| Some(0), false);
 
-        assert_eq!(lists.placed_count(), MAX_CUBEMAPS_PER_CLUSTER);
+        assert_eq!(lists.placed.iter().filter(|&&placed| placed).count(), MAX_CUBEMAPS_PER_CLUSTER);
         assert!(!lists.placed[MAX_CUBEMAPS_PER_CLUSTER]);
         assert_eq!(lists.dropped, MAX_CUBEMAPS_PER_CLUSTER + MAX_REFERENCE_POINTS + 1);
         for (index, entry) in lists.clusters[0].iter().enumerate() {
@@ -524,15 +396,15 @@ mod tests {
     #[test]
     fn cluster_fallback_uses_all_source_points_and_keeps_the_first_tie() {
         let sources = [
-            ReachCubemapSource { position: p(-10.0, 0.0, 0.0), reference_points: vec![p(-1.0, 0.0, 0.0), p(1.0, 0.0, 0.0)], ..ReachCubemapSource::default() },
-            ReachCubemapSource { position: p(10.0, 0.0, 0.0), reference_points: vec![p(1.0, 0.0, 0.0)], ..ReachCubemapSource::default() },
+            ScenarioCubemap { position: p(-10.0, 0.0, 0.0), reference_points: vec![p(-1.0, 0.0, 0.0), p(1.0, 0.0, 0.0)], ..ScenarioCubemap::default() },
+            ScenarioCubemap { position: p(10.0, 0.0, 0.0), reference_points: vec![p(1.0, 0.0, 0.0)], ..ScenarioCubemap::default() },
         ];
         let bounds = [b(-11.0, -9.0), b(9.0, 11.0), b(-1.0, 1.0), b(1.8e19, 2.0e19)];
         let at = |q: RealPoint3d| {
             if q.x == -10.0 { Some(0) } else if q.x == 10.0 { Some(1) } else { None }
         };
         let registrations = sources.each_ref().map(|c| registration_point(cubemap_position_checksum(c.position)));
-        let lists = structure_bsp_build_cubemaps(0, &sources, Some(&registrations), &bounds, &at, true);
+        let lists = place(0, &sources, Some(&registrations), &bounds, &at, true);
 
         assert_eq!(lists.fallback_clusters, 2);
         for index in [2, 3] {
@@ -546,16 +418,16 @@ mod tests {
     fn cubemap_distances_add_xy_before_z_and_ignore_nonfinite_candidates() {
         let origin = p(0.0, 0.0, 0.0);
         assert_eq!(distance_squared(origin, p(4096.0, 1.0, 1.0)), 16_777_216.0);
-        let source = ReachCubemapSource {
+        let source = ScenarioCubemap {
             reference_points: vec![p(f32::NAN, 0.0, 0.0), p(f32::INFINITY, 0.0, 0.0), p(f32::MAX, 0.0, 0.0), p(8.0, 0.0, 0.0)],
-            ..ReachCubemapSource::default()
+            ..ScenarioCubemap::default()
         };
         let bounds = [b(0.0, 0.0), b(9.0, 9.0)];
         let at = |q: RealPoint3d| {
             assert!(q.x.is_finite(), "do not query collision with a nonfinite point");
             (q == origin).then_some(0)
         };
-        let lists = structure_bsp_build_cubemaps(0, &[source], Some(&[(0, 0)]), &bounds, &at, true);
+        let lists = place(0, &[source], Some(&[(0, 0)]), &bounds, &at, true);
         assert_eq!(lists.clusters[1][0].reference_points, [ReachReferencePoint { point: p(8.0, 0.0, 0.0), point_index: 4 }]);
         assert_eq!(halo4_object_cubemap_sample(&lists, p(f32::NAN, 0.0, 0.0), 0, None), None);
         assert_eq!(halo4_object_cubemap_sample(&lists, p(f32::MAX, 0.0, 0.0), 0, None), None);
@@ -612,20 +484,20 @@ mod tests {
             reference_points: vec![ReachReferencePoint { point: p(2.0, 0.0, 0.0), point_index: 0 }],
         };
         let lists = ReachClusterCubemaps { clusters: vec![vec![first, second]], ..ReachClusterCubemaps::default() };
-        let centre = p(0.0, 0.0, 0.0);
+        let center = p(0.0, 0.0, 0.0);
         let expected = ReachCubemapSample { cluster: 0, cluster_cubemap: 0, reference_point: 3, bitmap_index: 2 };
-        assert_eq!(halo4_object_cubemap_sample(&lists, centre, 0, None), Some(expected));
-        assert_eq!(instance_cubemap_sample(&lists, centre, Some(0), None), Some(expected));
+        assert_eq!(halo4_object_cubemap_sample(&lists, center, 0, None), Some(expected));
+        assert_eq!(instance_cubemap_sample(&lists, center, Some(0), None), Some(expected));
     }
 
     #[test]
     fn an_instance_takes_the_nearest_reference_point_of_its_cluster() {
         let bounds = [b(0.0, 10.0), b(10.0, 20.0)];
         let at = |q: RealPoint3d| (q.x >= 0.0 && q.x < 20.0).then(|| (q.x / 10.0) as u16);
-        let a = ReachCubemapSource { position: p(1.0, 0.0, 0.0), reference_points: vec![p(9.0, 0.0, 0.0)], manual_bsps: BspMask(0) };
-        let c = ReachCubemapSource { position: p(11.0, 0.0, 0.0), ..ReachCubemapSource::default() };
+        let a = ScenarioCubemap { position: p(1.0, 0.0, 0.0), reference_points: vec![p(9.0, 0.0, 0.0)], ..ScenarioCubemap::default() };
+        let c = ScenarioCubemap { position: p(11.0, 0.0, 0.0), ..ScenarioCubemap::default() };
         let regs = [registration_point(cubemap_position_checksum(a.position)), registration_point(cubemap_position_checksum(c.position))];
-        let lists = structure_bsp_build_cubemaps_from_scenario_reach(0, &[a, c], Some(&regs), &bounds, &at);
+        let lists = place(0, &[a, c], Some(&regs), &bounds, &at, false);
         let s = instance_cubemap_sample(&lists, p(8.0, 0.0, 0.0), Some(0), None).unwrap();
         assert_eq!((s.cluster, s.cluster_cubemap, s.reference_point, s.bitmap_index), (0, 0, 1, 0));
         // At x = 10.5 the nearer point (9) is in cluster 0, but the instance

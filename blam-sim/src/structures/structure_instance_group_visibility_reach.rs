@@ -1,7 +1,7 @@
-//! Reach's instanced-geometry collection: which instances a visible
-//! cluster's view volumes reach, and in which order, through the BSP's
-//! instance-group MOPPs (Reach MCC Sapien, read with Hex-Rays and from the
-//! disassembly; names as renamed there).
+//! Reach's instance-group MOPPs: what the structure BSP stores of them and the
+//! query a view volume runs over one (Reach MCC Sapien, read with Hex-Rays and
+//! from the disassembly; names as renamed there). The walk over them is
+//! [`InstanceCollector`](crate::structures::instance_collector::InstanceCollector)'s.
 //!
 //! # The data
 //!
@@ -14,39 +14,6 @@
 //! mopp` is set, else they are group indices; a group MOPP's terminals index
 //! the group's `instance indices` when the group's `optimized mopp` flag
 //! (bit 3) is set, else they are instance indices.
-//!
-//! # The walk (`s_visibility_structure_collector`, Sapien `0x140A553A0`)
-//!
-//! For each visible cluster in the region's order, if the BSP has `has
-//! instance groups` and the cluster a MOPP: for each of the cluster's
-//! volumes in order, its first [`COLLECTOR_PLANE_COUNT`] planes (outward,
-//! `n·x − d`) query the
-//! cluster's MOPP ([`mopp_query_planes`]). The query's lists are not cleared
-//! between volumes; after each volume they are read from the start again
-//! (`collect_cluster_instanced_geometry_from_projections` `0x140A55770`):
-//!
-//! 1. the groups wholly inside (optimized: ranges of the cluster's list)
-//!    are added inline: a group already seen this frame is skipped; a group
-//!    whose flags meet the mask is not drawn; one farther than
-//!    `maximum imposter distance · s + minimum centrifugal distance` from
-//!    the camera, in a BSP with an `instance imposters` tag, draws its
-//!    imposter; otherwise each member in stored order
-//!    (`sub_140A54EA0`); then the group is marked seen;
-//! 2. the groups partly inside (optimized: looked up through the cluster's
-//!    list) through `sub_140A56100`: skipped if seen or masked; imposter-far
-//!    as above (and then marked seen); otherwise the group's own MOPP is
-//!    queried with the same planes and its wholly-inside members, then its
-//!    partly-inside members, are added. The group is not marked seen;
-//! 3. optimized clusters only: the partial list's raw values again through
-//!    `sub_140A56100`, as group indices. The optimized path falls through
-//!    into the flag-clear path's loop (`0x140A55DBF`); that is the game's
-//!    behaviour and is kept.
-//!
-//! An instance is added once a frame per BSP (`sub_140A56A40`'s marker):
-//! the first add wins. The flags mask is 4 (`is decorator type`) when the
-//! performance throttle sets `disable decorator type instances`, else 0
-//! (`0x140A564E0`); `s` is the throttle's `structure instance lod modifier`
-//! over the view's collection LOD.
 //!
 //! # The MOPP query (`sub_1415AFA90` / `sub_1415AF790`)
 //!
@@ -61,12 +28,7 @@
 //! `sub_1415C2F40`), and a child partly inside is walked, B before A.
 //! Terminals reached by the walk go to the "partial" list.
 
-use blam_tags::{TagFile, TagStruct};
-
-use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_zone_state::Level;
-use crate::structures::structures::{field_index, first_int, tag_ref_field};
-use crate::tag_files::BackendTags;
+use blam_tags::TagStruct;
 
 /// One Havok MOPP code as a Reach tag stores it (`mopp_code_definition_block`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -502,7 +464,7 @@ pub struct GroupRecord {
 pub const MINIMUM_SINGLE_PASS_DISTANCE: f32 = 12.0;
 
 /// Whether a visible instance draws single-pass (its visible entry's bit 4)
-/// from a camera `distance_squared` away from its world sphere centre, of
+/// from a camera `distance_squared` away from its world sphere center, of
 /// `radius`, with its tag's `single pass render distance` `tag_distance`:
 /// the single-pass iterator (reach_tag_test `0x140809DC0`; X `0x826f0660`)
 /// sets it when `d² ≥ (12 + r)²`, `d²` exceeds the runtime table
@@ -528,7 +490,8 @@ pub const GROUP_OPTIMIZED_MOPP: u16 = 8;
 /// decorator type instances` sets.
 pub const GROUP_DECORATOR_TYPE: u16 = 4;
 
-/// One BSP's instance-group MOPPs and records.
+/// One BSP's instance-group MOPPs and records:
+/// [`StructureVisibility::group_tree`](crate::visibility::structure_visibility::StructureVisibility::group_tree).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InstanceGroupTree {
     /// `flags` bit 0, `has instance groups`.
@@ -547,8 +510,10 @@ pub struct InstanceGroupTree {
     pub single_pass_distances: Vec<f32>,
 }
 
+/// The one integer of every row of an index block, whatever its field is
+/// called.
 fn index_list(e: &TagStruct<'_>, name: &str) -> Vec<u16> {
-    e.field(name).and_then(|f| f.as_block()).map(|b| b.iter().filter_map(|x| first_int(&x)).map(|v| v as u16).collect()).unwrap_or_default()
+    e.elements(name).iter().filter_map(|row| Some(row.int(row.fields().next()?.name()) as u16)).collect()
 }
 
 fn mopps(root: &TagStruct<'_>, name: &str) -> Vec<MoppCode> {
@@ -556,14 +521,13 @@ fn mopps(root: &TagStruct<'_>, name: &str) -> Vec<MoppCode> {
 }
 
 impl InstanceGroupTree {
-    /// Read from a Reach `scenario_structure_bsp`.
-    pub fn read(sbsp: &TagFile) -> Self {
-        let root = sbsp.root();
+    /// Read from a Reach `scenario_structure_bsp`'s root.
+    pub fn read(root: &TagStruct<'_>) -> Self {
         let flag_bits = |e: &TagStruct<'_>| e.field("flags").and_then(|f| f.flag_bits()).unwrap_or(0);
         let cluster_mopp = root
             .field_path("clusters")
             .and_then(|f| f.as_block())
-            .map(|b| b.iter().map(|c| field_index(&c, "instance imposter cluster mopp index")).collect())
+            .map(|b| b.iter().map(|c| c.index("instance imposter cluster mopp index").and_then(|m| u16::try_from(m).ok())).collect())
             .unwrap_or_default();
         let cluster_groups = root
             .field_path("cluster to instance group spheres")
@@ -590,13 +554,13 @@ impl InstanceGroupTree {
             })
             .unwrap_or_default();
         InstanceGroupTree {
-            has_instance_groups: flag_bits(&root) & 1 != 0,
-            has_imposters: tag_ref_field(&root, "instance imposters").is_some(),
+            has_instance_groups: flag_bits(root) & 1 != 0,
+            has_imposters: root.reference("instance imposters").is_some(),
             cluster_mopp,
             cluster_groups,
-            cluster_mopps: mopps(&root, "cluster to instance group mopps"),
+            cluster_mopps: mopps(root, "cluster to instance group mopps"),
             groups,
-            group_mopps: mopps(&root, "instance group to instance mopps"),
+            group_mopps: mopps(root, "instance group to instance mopps"),
             single_pass_distances: root
                 .field_path("instanced geometry instances")
                 .and_then(|f| f.as_block())
@@ -616,178 +580,10 @@ pub struct CollectorView {
     pub flag_mask: u16,
 }
 
-/// One frame's collection over one BSP: the group marks and instance
-/// markers live across its clusters.
-#[derive(Debug, Clone)]
-pub struct InstanceGroupCollector<'a> {
-    tree: &'a InstanceGroupTree,
-    view: CollectorView,
-    group_seen: Vec<bool>,
-    instance_marked: Vec<bool>,
-    /// Instances in the order the frame added them.
-    pub instances: Vec<u16>,
-    /// Groups drawn as their imposters, in order.
-    pub imposter_groups: Vec<u16>,
-    /// Queries that stopped on bad code.
-    pub errors: Vec<MoppError>,
-}
-
-impl<'a> InstanceGroupCollector<'a> {
-    pub fn new(tree: &'a InstanceGroupTree, view: CollectorView) -> Self {
-        InstanceGroupCollector {
-            tree,
-            view,
-            group_seen: vec![false; tree.groups.len()],
-            instance_marked: Vec::new(),
-            instances: Vec::new(),
-            imposter_groups: Vec::new(),
-            errors: Vec::new(),
-        }
-    }
-
-    fn add_instance(&mut self, instance: u16) {
-        let i = usize::from(instance);
-        if self.instance_marked.len() <= i {
-            self.instance_marked.resize(i + 1, false);
-        }
-        if !self.instance_marked[i] {
-            self.instance_marked[i] = true;
-            self.instances.push(instance);
-        }
-    }
-
-    /// `dist > maximum imposter distance · s + minimum centrifugal
-    /// distance`, with the BSP's imposters.
-    fn draws_imposter(&self, group: &GroupRecord) -> bool {
-        let c = group.center;
-        let p = self.view.camera;
-        let d = ((p[1] - c[1]) * (p[1] - c[1]) + (p[0] - c[0]) * (p[0] - c[0]) + (p[2] - c[2]) * (p[2] - c[2])).sqrt();
-        self.tree.has_imposters && d > self.view.distance_scale * group.maximum_imposter_distance + group.minimum_centrifugal_distance
-    }
-
-    /// A group wholly inside, added inline (the collector's own loop).
-    fn add_group_whole(&mut self, g: u16) {
-        let tree = self.tree;
-        let Some(group) = tree.groups.get(usize::from(g)) else { return };
-        if self.group_seen[usize::from(g)] {
-            return;
-        }
-        if group.flags & self.view.flag_mask == 0 {
-            if self.draws_imposter(group) {
-                self.imposter_groups.push(g);
-            } else {
-                for &member in &group.members {
-                    self.add_instance(member);
-                }
-            }
-        }
-        self.group_seen[usize::from(g)] = true;
-    }
-
-    /// A group partly inside, through its own MOPP (`sub_140A56100`).
-    fn add_group_partial(&mut self, g: u16, planes: &[[f32; 4]]) {
-        let tree = self.tree;
-        let Some(group) = tree.groups.get(usize::from(g)) else { return };
-        if self.group_seen[usize::from(g)] || group.flags & self.view.flag_mask != 0 {
-            return;
-        }
-        if self.draws_imposter(group) {
-            self.group_seen[usize::from(g)] = true;
-            self.imposter_groups.push(g);
-            return;
-        }
-        let Some(code) = tree.group_mopps.get(usize::from(g)) else { return };
-        let optimized = group.flags & GROUP_OPTIMIZED_MOPP != 0;
-        let mut hits = MoppHits::default();
-        let variant = if optimized { MoppVariant::Ranges } else { MoppVariant::Flat };
-        if let Err(e) = mopp_query_planes(code, planes, variant, &mut hits) {
-            self.errors.push(e);
-        }
-        if optimized {
-            for &[first, last] in &hits.ranges {
-                for k in first..=last {
-                    if let Some(&member) = group.members.get(k as usize) {
-                        self.add_instance(member);
-                    }
-                }
-            }
-            for &k in &hits.partial {
-                if let Some(&member) = group.members.get(k as usize) {
-                    self.add_instance(member);
-                }
-            }
-        } else {
-            for &instance in hits.whole.iter().chain(&hits.partial) {
-                self.add_instance(instance as u16);
-            }
-        }
-    }
-
-    /// Collect `cluster` seen through `volumes` (each a volume's outward
-    /// planes, `n·x − d`, in the region's order: left, right, bottom, top,
-    /// near, far; the first [`COLLECTOR_PLANE_COUNT`] are used), appending to
-    /// [`Self::instances`].
-    pub fn collect_cluster(&mut self, cluster: u16, volumes: &[Vec<[f32; 4]>]) {
-        let tree = self.tree;
-        let c = usize::from(cluster);
-        if !tree.has_instance_groups {
-            return;
-        }
-        let Some(code) = tree.cluster_mopp.get(c).copied().flatten().and_then(|m| tree.cluster_mopps.get(usize::from(m))) else { return };
-        let Some((optimized, list)) = tree.cluster_groups.get(c) else { return };
-        let mut hits = MoppHits::default();
-        for volume in volumes {
-            let planes = &volume[..volume.len().min(COLLECTOR_PLANE_COUNT)];
-            if *optimized {
-                if let Err(e) = mopp_query_planes(code, planes, MoppVariant::Ranges, &mut hits) {
-                    self.errors.push(e);
-                }
-                for &[first, last] in &hits.ranges {
-                    for k in first..=last {
-                        if let Some(&g) = list.get(k as usize) {
-                            self.add_group_whole(g);
-                        }
-                    }
-                }
-                for &k in &hits.partial {
-                    if let Some(&g) = list.get(k as usize) {
-                        self.add_group_partial(g, planes);
-                    }
-                }
-            } else {
-                if let Err(e) = mopp_query_planes(code, planes, MoppVariant::Flat, &mut hits) {
-                    self.errors.push(e);
-                }
-                for &g in &hits.whole {
-                    self.add_group_whole(g as u16);
-                }
-            }
-            // Both paths: the partial list's raw values as group indices
-            // (for an optimized cluster a second pass, `0x140A55DBF`).
-            for &g in &hits.partial {
-                self.add_group_partial(g as u16, planes);
-            }
-        }
-    }
-}
-
-/// Every active Reach BSP's tree; empty for another game.
-pub fn instance_group_trees_load(p: &BackendTags, level: &Level) -> Vec<(BspIndex, InstanceGroupTree)> {
-    if level.scenario.game != blam_tags::game::GameId::HaloReach {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for bsp in &level.bsps {
-        let Some(sbsp_ref) = level.scenario.bsps.get(usize::from(bsp.index)).and_then(|b| b.structure.clone()) else { continue };
-        let Ok(sbsp) = p.read_reference_shared(&sbsp_ref) else { continue };
-        out.push((bsp.index, InstanceGroupTree::read(&sbsp)));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::TagFile;
 
     /// Scale 65536: a split byte `v` is `v` world units (`v << 16 / 65536`),
     /// the root box [0, 256]³. Root: x split at 128 (A below, B above, B a
@@ -861,85 +657,6 @@ mod tests {
         assert_eq!(mopp_query_planes(&bad, &[], MoppVariant::Flat, &mut MoppHits::default()), Err(MoppError::UnknownCommand { at: 0, opcode: 8 }));
     }
 
-    fn tree(cluster_code: MoppCode, optimized: bool, groups: Vec<GroupRecord>) -> InstanceGroupTree {
-        InstanceGroupTree {
-            has_instance_groups: true,
-            has_imposters: true,
-            cluster_mopp: vec![Some(0)],
-            cluster_groups: vec![(optimized, vec![0, 1, 2])],
-            cluster_mopps: vec![cluster_code],
-            group_mopps: vec![MoppCode::default(); groups.len()],
-            groups,
-            single_pass_distances: Vec::new(),
-        }
-    }
-
-    fn group(center: [f32; 3], members: &[u16]) -> GroupRecord {
-        GroupRecord { center, radius: 1.0, maximum_imposter_distance: 1000.0, members: members.to_vec(), ..GroupRecord::default() }
-    }
-
-    const VIEW: CollectorView = CollectorView { camera: [0.0; 3], distance_scale: 1.0, flag_mask: 0 };
-
-    /// The collector adds whole groups' members in stored order, groups in
-    /// the walk's order, each instance once.
-    #[test]
-    fn collector_orders_by_the_walk_then_members() {
-        let t = tree(three_leaves(), false, vec![group([10.0, 0.0, 0.0], &[5, 3]), group([70.0, 0.0, 0.0], &[4, 5]), group([200.0, 0.0, 0.0], &[1])]);
-        let mut c = InstanceGroupCollector::new(&t, VIEW);
-        c.collect_cluster(0, &[Vec::new()]);
-        assert_eq!(c.instances, vec![1, 5, 3, 4]);
-        assert!(c.errors.is_empty());
-        // A second cluster listing the same groups adds nothing.
-        c.collect_cluster(0, &[Vec::new()]);
-        assert_eq!(c.instances, vec![1, 5, 3, 4]);
-    }
-
-    /// Past its imposter distance (with imposters) a group draws its
-    /// imposter; without the BSP's imposters it draws its members. Masked
-    /// groups draw nothing.
-    #[test]
-    fn collector_imposters_and_mask() {
-        let mut far = group([200.0, 0.0, 0.0], &[1]);
-        far.maximum_imposter_distance = 50.0;
-        far.minimum_centrifugal_distance = 10.0;
-        let mut decorator = group([10.0, 0.0, 0.0], &[5]);
-        decorator.flags = GROUP_DECORATOR_TYPE;
-        let mut t = tree(three_leaves(), false, vec![decorator, group([70.0, 0.0, 0.0], &[4]), far]);
-        let masked = CollectorView { flag_mask: GROUP_DECORATOR_TYPE, ..VIEW };
-        let mut c = InstanceGroupCollector::new(&t, masked);
-        c.collect_cluster(0, &[Vec::new()]);
-        assert_eq!(c.instances, vec![4]);
-        assert_eq!(c.imposter_groups, vec![2]);
-        t.has_imposters = false;
-        let mut c = InstanceGroupCollector::new(&t, VIEW);
-        c.collect_cluster(0, &[Vec::new()]);
-        assert_eq!(c.instances, vec![1, 5, 4]);
-    }
-
-    /// An optimized cluster: ranges are looked up through the cluster's
-    /// list; a partial group is queried through its own MOPP, and the raw
-    /// partial values are passed again as group indices (the game's
-    /// fall-through).
-    #[test]
-    fn optimized_cluster_partial_groups_and_the_raw_second_pass() {
-        // Cluster list [2, 0, 1]: terminal k names group list[k].
-        let mut t = tree(three_leaves(), true, vec![group([10.0, 0.0, 0.0], &[7]), group([70.0, 0.0, 0.0], &[8, 9]), group([200.0, 0.0, 0.0], &[6])]);
-        t.cluster_groups = vec![(true, vec![2, 0, 1])];
-        // Group 0's own MOPP (optimized: terminals index its members): its
-        // one member, terminal 0, always reached.
-        t.groups[0].flags = GROUP_OPTIMIZED_MOPP;
-        t.group_mopps[0] = MoppCode { offset: [0.0; 3], scale: 65_536.0, data: vec![48] };
-        // Group 1's: flat (not optimized), terminals are instance indices.
-        t.group_mopps[1] = MoppCode { offset: [0.0; 3], scale: 65_536.0, data: vec![16, 128, 128, 1, 48 + 8, 48 + 9] };
-        // x ≤ 100: terminal 0 (list[0] = group 2) whole, terminal 1 (list[1]
-        // = group 0) partial.
-        let mut c = InstanceGroupCollector::new(&t, VIEW);
-        c.collect_cluster(0, &[vec![[1.0, 0.0, 0.0, 100.0]]]);
-        // Group 2 whole: 6. Group 0 partial: its MOPP gives terminal 0,
-        // member 7. Raw second pass: group 1 through its MOPP: x ≤ 100
-        // reaches its A side (instance 8) only.
-        assert_eq!(c.instances, vec![6, 7, 8]);
-    }
     /// The single-pass rule at its boundary: `d² ≥ (12 + r)²` draws
     /// single-pass, just inside stays two-pass (the control: a near
     /// instance); the tag distance is compared unsquared.
@@ -962,7 +679,7 @@ mod tests {
     fn kit_forge_halo_mopps_cover_their_lists() {
         let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
         let sbsp = TagFile::read(tags.join("levels/multi/forge_halo/forge_halo.scenario_structure_bsp")).expect("forge_halo reads");
-        let t = InstanceGroupTree::read(&sbsp);
+        let t = InstanceGroupTree::read(&sbsp.root());
         assert!(t.has_instance_groups && t.has_imposters);
         assert_eq!(t.cluster_mopp.len(), 11);
         assert!(t.cluster_groups[4].0, "cluster 4 is optimized");

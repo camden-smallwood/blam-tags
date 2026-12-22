@@ -11,6 +11,26 @@ pub type BspIndex = u8;
 /// A zone set's index in its scenario's `zone sets` block.
 pub type ZoneSetIndex = u16;
 
+/// A placement for as long as the level is open: its index in
+/// [`ScenarioModel::placements`](crate::scenario::scenario::ScenarioModel::placements).
+/// Never reused, never shifted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct PlacementSlot(pub u32);
+
+impl PlacementSlot {
+    /// The slot as an index of a table by slot.
+    pub fn at(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// `Placement::block_index` of the first row that no element of a tag holds:
+/// the objects a game copies into the scenario from its BSPs' own tags
+/// (Halo 2's environment objects, Halo 4's structure metadata) are numbered
+/// from here. No block is this long, so an element added later never gets the
+/// number of such a row.
+pub(super) const FIRST_COPIED_ROW: u32 = 1 << 16;
+
 /// A set of a scenario's BSPs, one bit per [`BspIndex`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct BspMask(pub u32);
