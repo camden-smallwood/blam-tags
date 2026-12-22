@@ -128,6 +128,10 @@ fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool) -> Result<
         "reference_flat": reference_flat, "output_flat": output_flat,
         "load_ms": load_ms, "ready_including_readback_ms": ready_ms,
         "draws": stats.draws, "triangles": stats.triangles, "missing_textures": stats.missing_textures,
+        "plan_us": stats.plan_us, "prepare_us": stats.prepare_us, "record_us": stats.record_us,
+        "targets_bytes": stats.targets_bytes, "bytes_uploaded": stats.bytes_uploaded,
+        "passes": stats.passes, "pipeline_switches": stats.pipeline_switches,
+        "blocks_written": stats.blocks_written, "blocks_kept": stats.blocks_kept,
         "stages": shot.stage_lines(&picture.frame)
     }))
 }

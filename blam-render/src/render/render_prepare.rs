@@ -64,6 +64,7 @@ use crate::render::render_transparents::TRANSPARENT_ENTRY;
 use crate::render::render_world::{DynamicMeshes, LevelAssets, WorldId, WorldRef};
 use crate::render::views::render_view_frame::{FramePacket, ViewFrame};
 use crate::render_methods::dressed::Dressed;
+use crate::render_methods::dx9_material::{CeCarryState, CeCarryWrites};
 use crate::render_methods::engine_rows::{object_row_stamp, view_variants, write_object_row, write_view_row};
 use crate::render_methods::gen3_entries::{DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY};
 use crate::render_methods::render_method_submit::{
@@ -156,6 +157,7 @@ pub(crate) struct PreparedDraw {
     pub scissor: Option<[u32; 4]>,
     /// As [`PlannedDraw::copy_before`].
     pub copy_before: u8,
+    pub(crate) ordinal: usize,
     #[cfg(debug_assertions)]
     pub texel_reads: Option<Arc<TexelReads>>,
 }
@@ -671,6 +673,7 @@ impl<'a> Work<'a> {
             overrides: self.overrides(stage).map(|overrides| &**overrides),
             effect: effect.map(|(batch, _)| batch),
             effect_draw: effect.map(|(_, draw)| draw),
+            ce_carry: None,
         }
     }
 
@@ -780,6 +783,8 @@ struct PassInfo {
     number: u64,
     /// What the material calls the pass.
     entry: EntryName,
+    reads_ce_vertex_bank: bool,
+    ce_stage0_sampler: Option<u32>,
     shape: Arc<Shape>,
     /// What the `Draw` block takes in the ring; 0 without one.
     draw_size: u32,
@@ -955,6 +960,8 @@ struct BoundKey {
     stage: Option<u16>,
     scope: Scope,
     effect: Option<EffectAt>,
+    ce_cap: Option<u8>,
+    ce_bank_draw: Option<usize>,
 }
 
 /// What the kept `Material` block was written from, besides the material: the
@@ -1055,6 +1062,7 @@ struct BindJob<'a> {
     /// The kept block still holds.
     keeps: bool,
     said: Said,
+    ce_carry: Option<&'a CeCarryState>,
 }
 
 #[derive(Default)]
@@ -1072,7 +1080,8 @@ impl BindJob<'_> {
     fn ask(&mut self, work: Work<'_>, pass: &PassInfo, laid: Option<&Laid>) {
         let mut bound = Bindings::default();
         let mut writer = if self.keeps { BindingWriter::keeping_material(&mut bound) } else { BindingWriter::new(&mut bound, None) };
-        work.material(self.planned).bind(pass.entry, &work.context(self.stage, self.planned), &mut writer);
+        let context = DrawContext { ce_carry: self.ce_carry, ..work.context(self.stage, self.planned) };
+        work.material(self.planned).bind(pass.entry, &context, &mut writer);
         let material = (!self.keeps && pass.reads(BlockLifetime::Material)).then(|| {
             let mut bytes = bound.material.take().unwrap_or_default();
             bytes.resize(bytes.len().max(pass.block(BlockLifetime::Material) as usize), 0);
@@ -1197,6 +1206,8 @@ impl ViewJob<'_> {
 /// A planned draw with what it binds, by number.
 struct Drawn<'a> {
     planned: &'a PlannedDraw,
+    ordinal: usize,
+    ce_carry: Option<&'a CeCarryState>,
     stage: u16,
     pass: u32,
     laid: Option<u32>,
@@ -1220,7 +1231,8 @@ impl Drawn<'_> {
     fn ask(&mut self, work: Work<'_>, pass: &PassInfo, laid: Option<&Laid>, block: &mut [u8]) {
         let mut said = Bindings::default();
         let room = if block.is_empty() { None } else { Some(&mut *block) };
-        work.material(self.planned).bind_draw(pass.entry, &work.context(self.stage, self.planned), &mut BindingWriter::new(&mut said, room));
+        let context = DrawContext { ce_carry: self.ce_carry, ..work.context(self.stage, self.planned) };
+        work.material(self.planned).bind_draw(pass.entry, &context, &mut BindingWriter::new(&mut said, room));
         if !block.is_empty() {
             if let Some(laid) = laid {
                 laid.write(BlockLifetime::Draw, self.slot, block);
@@ -1448,23 +1460,75 @@ impl DrawStore {
     /// waits: a draw whose pipeline, texture or mesh is not there yet is left
     /// out and counted.
     pub fn prepare(&mut self, cx: &PrepareCx<'_>, plan: &FramePlan, uploads: &mut UploadRing, caches: &mut ResourceCaches) -> Result<PreparedDraws, CreateError> {
-        let packet = cx.packet;
-        self.follow(cx.frame.world, &packet.assets);
-        self.calls += 1;
         let slots: Vec<u32> = plan.instances.iter().map(|placed| placed.slot).collect();
-        let work = Work {
+        self.prepare_attempt(cx, plan, &slots, None, uploads, caches)
+    }
+
+    /// Only the live frame asks what its CE draws write. Prepare optimistically,
+    /// then check the final submission list for writes from refused or clipped
+    /// draws. Rebind only when such a write changed a surviving draw's snapshot.
+    pub fn prepare_ce(
+        &mut self, cx: &PrepareCx<'_>, plan: &FramePlan, uploads: &mut UploadRing, caches: &mut ResourceCaches, seed: CeCarryState,
+    ) -> Result<(PreparedDraws, CeCarryState), CreateError> {
+        let slots: Vec<u32> = plan.instances.iter().map(|placed| placed.slot).collect();
+        let work = self.work(cx, plan, &slots);
+        let writes: Vec<_> = work.draws().map(|(stage, draw)| {
+            work.material(draw).ce_carry_writes(draw.pass.entry, &work.context(stage, draw))
+        }).collect();
+        let (mut snapshots, mut after) = carry_snapshots(seed, &writes, std::iter::repeat(true));
+        let mut problems = Vec::new();
+        loop {
+            let mut prepared = self.prepare_attempt(cx, plan, &slots, Some(&snapshots), uploads, caches)?;
+            if prepared.pending != Pending::default() {
+                problems.append(&mut prepared.problems);
+                prepared.problems = problems;
+                return Ok((prepared, seed));
+            }
+            let submitted = super::render_record::submitted_meshes(cx, &prepared, writes.len());
+            problems.append(&mut prepared.problems);
+            if snapshots.iter().zip(&submitted).all(|(before, &sent)| before.is_some() == sent) {
+                prepared.problems = problems;
+                return Ok((prepared, after));
+            }
+            let (actual, end) = carry_snapshots(seed, &writes, submitted.into_iter());
+            let stale = snapshots.iter().zip(&actual).any(|(tentative, actual)| {
+                actual.is_some_and(|actual| tentative.is_none_or(|tentative| !actual.same_bits(tentative)))
+            });
+            if !stale {
+                prepared.problems = problems;
+                return Ok((prepared, end));
+            }
+            // The next attempt draws only this subset; a rejected write
+            // cannot return partway through preparing the same frame.
+            snapshots = actual;
+            after = end;
+        }
+    }
+
+    fn work<'a>(&self, cx: &PrepareCx<'a>, plan: &'a FramePlan, slots: &'a [u32]) -> Work<'a> {
+        let packet = cx.packet;
+        Work {
             world: WorldRef { assets: &packet.assets, instances: &packet.instances, objects: &packet.objects },
             dynamic: &packet.dynamic,
             frame: cx.frame,
             stages: &cx.recipe.stages,
             plan,
-            slots: &slots,
+            slots,
             call: self.calls,
             now: self.app_frame,
-        };
+        }
+    }
+
+    fn prepare_attempt(
+        &mut self, cx: &PrepareCx<'_>, plan: &FramePlan, slots: &[u32], carry: Option<&[Option<CeCarryState>]>,
+        uploads: &mut UploadRing, caches: &mut ResourceCaches,
+    ) -> Result<PreparedDraws, CreateError> {
+        self.follow(cx.frame.world, &cx.packet.assets);
+        self.calls += 1;
+        let work = self.work(cx, plan, slots);
         let mut problems = Problems::default();
         let numbers = self.pass_numbers(work, cx);
-        let mut gathered = self.gather(work, cx.gpu, &numbers, &mut problems);
+        let mut gathered = self.gather(work, cx.gpu, &numbers, carry, &mut problems);
         self.write(work, cx, &mut gathered, uploads)?;
         self.bind(work, cx, gathered, uploads, caches, problems)
     }
@@ -1578,6 +1642,20 @@ impl DrawStore {
     }
 }
 
+/// Each present draw sees the state after its own writes; an absent draw
+/// contributes no writes, even if it was previously prepared.
+fn carry_snapshots(
+    mut state: CeCarryState, writes: &[CeCarryWrites], submitted: impl Iterator<Item = bool>,
+) -> (Vec<Option<CeCarryState>>, CeCarryState) {
+    let snapshots = writes.iter().zip(submitted).map(|(&writes, submitted)| {
+        submitted.then(|| {
+            state.apply(writes);
+            state
+        })
+    }).collect();
+    (snapshots, state)
+}
+
 /// `pass` as the stage and the material of its first draw have it.
 fn pass_info(work: Work<'_>, gpu: &Gpu, stage: u16, planned: &PlannedDraw, shape: Arc<Shape>, number: u64) -> PassInfo {
     let resolved = &planned.pass;
@@ -1616,6 +1694,8 @@ fn pass_info(work: Work<'_>, gpu: &Gpu, stage: u16, planned: &PlannedDraw, shape
         resolved: Arc::clone(resolved),
         number,
         entry,
+        reads_ce_vertex_bank: material.reads_ce_vertex_bank(entry),
+        ce_stage0_sampler: material.ce_stage0_sampler(entry),
         draw_size,
         // A decal takes the fade of its distance as it is, not cut to a byte,
         // even one that multiplies (Reach MCC 0x18015F6D4, 0x18022CF30). Its
@@ -1641,7 +1721,9 @@ fn too_large(size: u32, gpu: &Gpu) -> String {
 impl DrawStore {
     /// Which rows, blocks and answers each draw needs, and which of them have to
     /// be made.
-    fn gather<'a>(&mut self, work: Work<'a>, gpu: &Gpu, numbers: &[u32], problems: &mut Problems) -> Gathered<'a> {
+    fn gather<'a>(
+        &mut self, work: Work<'a>, gpu: &Gpu, numbers: &[u32], carry: Option<&'a [Option<CeCarryState>]>, problems: &mut Problems,
+    ) -> Gathered<'a> {
         let limit = uniform_limit(gpu);
         let mut out = Gathered { draws: Vec::with_capacity(numbers.len()), ..Gathered::default() };
         self.rows.begin(work.world.instances.len() as u32);
@@ -1649,7 +1731,14 @@ impl DrawStore {
         let mut variants: Vec<(ConstantFamily, u16)> = Vec::new();
         let (mut last_laid, mut last_bound, mut last_object) = (Memo(None), Memo(None), Memo(None));
 
-        for ((stage, planned), &number) in work.draws().zip(numbers) {
+        for (ordinal, ((stage, planned), &number)) in work.draws().zip(numbers).enumerate() {
+            let ce_carry = match carry {
+                Some(snapshots) => {
+                    let Some(state) = snapshots[ordinal].as_ref() else { continue };
+                    Some(state)
+                }
+                None => None,
+            };
             let pass = self.passes.get(number);
             if pass.unsupported {
                 continue;
@@ -1700,13 +1789,16 @@ impl DrawStore {
                 Sharing::Stage if own => Scope::Object(slot),
                 Sharing::Stage => Scope::Stage,
             };
+            let ce_bank_draw = (ce_carry.is_some() && pass.reads_ce_vertex_bank).then_some(ordinal);
             let key = BoundKey {
                 pass: pass.number, stage: (laid.is_some() || facts.sharing == Sharing::Draw || planned.effect.is_some()).then_some(stage),
                 scope, effect: planned.effect,
+                ce_cap: pass.ce_stage0_sampler.and_then(|_| ce_carry.and_then(|state| state.stage0_max_lod)),
+                ce_bank_draw,
             };
             let bound = last_bound.get(&key).unwrap_or_else(|| {
                 let at = self.bounds.find(&key, work.now).unwrap_or_else(|| {
-                    let moves = facts.animates || laid.is_some() || scope != Scope::Stage || planned.effect.is_some();
+                    let moves = facts.animates || laid.is_some() || scope != Scope::Stage || planned.effect.is_some() || ce_bank_draw.is_some();
                     self.bounds.add(key, Bound::new(moves), work.now)
                 });
                 last_bound.set(key, at)
@@ -1721,10 +1813,10 @@ impl DrawStore {
                         Stamp { object: object.map_or(0, |object| work.world.objects.revision(object)), row: work.world.instances.row_revision(slot) }
                     }
                 };
-                let keeps = planned.effect.is_none() && !facts.animates && facts.sharing != Sharing::Draw
+                let keeps = ce_bank_draw.is_none() && planned.effect.is_none() && !facts.animates && facts.sharing != Sharing::Draw
                     && kept.stamp == Some(stamp) && same_list(kept.overrides.as_ref(), over);
                 out.blocks += u32::from(pass.reads(BlockLifetime::Material));
-                out.binds.push(BindJob { bound, pass: number, stage, planned, laid, slot, stamp, keeps, said: Said::default() });
+                out.binds.push(BindJob { bound, pass: number, stage, planned, laid, slot, stamp, keeps, said: Said::default(), ce_carry });
             }
 
             // The row of the object.
@@ -1793,6 +1885,8 @@ impl DrawStore {
             });
             out.draws.push(Drawn {
                 planned,
+                ordinal,
+                ce_carry,
                 stage,
                 pass: number,
                 laid,
@@ -2013,7 +2107,7 @@ struct Binder<'a> {
     /// [`FramePlan::indices`].
     indices: Option<RingSlice>,
     meshes: Vec<MeshBuffers>,
-    mesh_places: HashMap<MeshId, usize, Quick>,
+    mesh_places: HashMap<(MeshId, Option<u32>), usize, Quick>,
     /// By [`Bound::answer`]; an error is a text about the draws.
     answers: Vec<Result<Answer, String>>,
     /// With its layout.
@@ -2035,7 +2129,7 @@ impl Binder<'_> {
         // whatever is missing is on its way at once.
         let meshless = drawn.planned.effect.is_some()
             && drawn.planned.pass.pass.layout == *PLACEHOLDER_LAYOUT;
-        let mesh = if meshless { None } else { Some(self.mesh(drawn.planned.mesh)?) };
+        let mesh = if meshless { None } else { Some(self.mesh(drawn.planned.mesh, drawn.slot)?) };
         let at = self.answer(drawn)?;
         let Ok(answer) = &self.answers[at] else { return Ok(None) };
         let (layout, waits) = (Arc::clone(&answer.layout), answer.waits);
@@ -2094,18 +2188,21 @@ impl Binder<'_> {
             blend,
             scissor,
             copy_before: drawn.planned.copy_before,
+            ordinal: drawn.ordinal,
             #[cfg(debug_assertions)]
             texel_reads: self.answers[at].as_ref().ok().and_then(|answer| answer.texel_reads.clone()),
         }))
     }
 
     /// The number of the mesh's buffers.
-    fn mesh(&mut self, id: MeshId) -> Result<usize, CreateError> {
-        if let Some(&at) = self.mesh_places.get(&id) {
-            return Ok(at);
-        }
+    fn mesh(&mut self, id: MeshId, slot: u32) -> Result<usize, CreateError> {
         let desc = &self.work.world.mesh(id).desc;
         let made = self.work.dynamic.get(id);
+        let facial = if made.is_none() { super::render_facial::sample(self.work.world, desc, slot) } else { None };
+        let key = (id, facial.map(|_| slot));
+        if let Some(&at) = self.mesh_places.get(&key) {
+            return Ok(at);
+        }
         let held = if made.is_some_and(|made| made.indices.is_some()) && desc.streams.is_empty() {
             None
         } else {
@@ -2135,7 +2232,10 @@ impl Binder<'_> {
         };
 
         let part = |binding: &MeshBinding| (wgpu::Buffer::clone(&binding.buffer), binding.offset..binding.offset + binding.size);
-        let (own_vertices, own_indices) = own.unzip();
+        let (mut own_vertices, own_indices) = own.unzip();
+        if let Some(bytes) = facial.and_then(|sample| super::render_facial::vertices(desc, sample)) {
+            own_vertices = Some(self.uploads.write(self.gpu, RingUse::Vertex, &bytes)?);
+        }
         let (indices, first, count) = match (own_indices.flatten(), &held) {
             (Some((slice, count)), _) => ((slice.buffer, wgpu::IndexFormat::Uint32, slice.range), 0, count),
             (None, Some(mesh)) => {
@@ -2152,7 +2252,7 @@ impl Binder<'_> {
         }
         let at = self.meshes.len();
         self.meshes.push(MeshBuffers { vertices, indices, first, count });
-        self.mesh_places.insert(id, at);
+        self.mesh_places.insert(key, at);
         Ok(at)
     }
 
@@ -2187,7 +2287,9 @@ impl Binder<'_> {
     }
 
     fn look_up(&mut self, drawn: &Drawn<'_>, pictures: &[Picture]) -> Result<Answer, CreateError> {
-        let shape = Arc::clone(&self.passes.get(drawn.pass).shape);
+        let pass = self.passes.get(drawn.pass);
+        let shape = Arc::clone(&pass.shape);
+        let ce_stage0_sampler = pass.ce_stage0_sampler;
         let bindings = &shape.bindings;
         let mut parts = Vec::with_capacity(bindings.textures.len() + bindings.samplers.len());
         let mut unfilterable = 0u128;
@@ -2275,6 +2377,10 @@ impl Binder<'_> {
                     let source = bindings.sampler_source(*slot, cannot_filter);
                     let picture = bindings.textures.iter().zip(pictures).find(|(of, _)| Some(of.index) == source).map(|(_, picture)| picture);
                     let state = picture.map_or(SamplerState::wrap(), Picture::sampler);
+                    let state = match drawn.ce_carry {
+                        Some(carry) if ce_stage0_sampler == Some(*slot) => carry.stage0_sampler(state),
+                        _ => state,
+                    };
                     let state = if bindings.filters(*slot, cannot_filter) { state } else { SamplerState { filter: Filter::Point, anisotropy: 1, ..state } };
                     parts.push(Part::Sampler(wgpu::Sampler::clone(&self.caches.samplers.get(self.gpu, state))));
                 }
@@ -2500,6 +2606,26 @@ fn formats_of(gpu: &Gpu, compiled: &CompiledFrame, recipe: &FrameDesc, view_size
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ce_snapshots_ignore_refused_writes_and_keep_untouched_registers() {
+        let mut seed = CeCarryState { stage0_max_lod: Some(3), ..CeCarryState::default() };
+        seed.vertex_c15_c25[6] = [0.5; 4];
+        let mut partial = CeCarryWrites::default();
+        partial.vertex_c15_c25[1] = Some([0.125; 4]);
+        let mut refused = CeCarryWrites { stage0_max_lod: Some(0), ..CeCarryWrites::default() };
+        refused.vertex_c15_c25[6] = Some([1.0; 4]);
+        let writes = [partial, refused, CeCarryWrites::default()];
+
+        let (tentative, _) = carry_snapshots(seed, &writes, [true, true, true].into_iter());
+        let (submitted, after) = carry_snapshots(seed, &writes, [true, false, true].into_iter());
+        assert!(!tentative[2].unwrap().same_bits(submitted[2].unwrap()));
+        assert_eq!(submitted[1], None);
+        assert_eq!(submitted[2], Some(after));
+        assert_eq!(after.stage0_max_lod, Some(3));
+        assert_eq!(after.vertex_c15_c25[1], [0.125; 4]);
+        assert_eq!(after.vertex_c15_c25[6], [0.5; 4]);
+    }
 
     #[test]
     fn a_fade_replaces_the_pattern_bits_of_a_queued_part_only() {

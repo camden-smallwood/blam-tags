@@ -122,6 +122,11 @@ impl CeCarryState {
         }
         sampler
     }
+
+    pub(crate) fn same_bits(self, other: Self) -> bool {
+        self.stage0_max_lod == other.stage0_max_lod
+            && self.vertex_c15_c25.map(|row| row.map(f32::to_bits)) == other.vertex_c15_c25.map(|row| row.map(f32::to_bits))
+    }
 }
 
 /// Snapshot names used by FRAME to supply the material with the carried state
@@ -399,6 +404,11 @@ impl Dx9Material {
         Ok(material)
     }
 
+    /// A streamed effect supplies its own vertex bindings before preloading.
+    pub(crate) fn for_stream(cx: &MaterialBuild<'_>, shader: &SurfaceShader, part: Dx9Part) -> Result<Arc<Self>, String> {
+        Self::build(cx, shader, Dx9Place::Effect, part, SurfaceInputs::default()).map(Arc::new)
+    }
+
     pub fn turns(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Part) -> u16 {
         descriptions(shader, place, part).iter().map(|(turn, _)| turn.saturating_add(1)).max().unwrap_or(0)
     }
@@ -516,13 +526,15 @@ impl Dx9Material {
         }
         // The no-queue structure decal branch never calls the full upload.
         let model = self.place == Dx9Place::Object && entry == ce::OPAQUE;
-        let queued = matches!(entry, ce::TRANSPARENT | ce::TRANSPARENT_WATER);
+        let queued = matches!(entry, ce::TRANSPARENT | ce::TRANSPARENT_WATER | ce::MIRROR_GLASS);
         if (model || queued) && plan.description.channels.iter().any(|enabled| *enabled) {
             let moment = Moment::new(self, draw, true);
             for (register, value) in writes.vertex_c15_c25[..6].iter_mut().zip(moment.point_rows()) {
                 *register = Some(value);
             }
-            for (register, value) in writes.vertex_c15_c25[6..].iter_mut().zip(moment.ce_lighting()) {
+            let light = moment.ce_lighting();
+            let light = override_rows(draw, "u_ce_light").unwrap_or(&light);
+            for (register, &value) in writes.vertex_c15_c25[6..].iter_mut().zip(light) {
                 *register = Some(value);
             }
         }
@@ -864,6 +876,9 @@ fn build_texture(
     match &unit.source {
         Dx9TextureSource::Bitmap { bitmap: BitmapUse::Extern(role), .. } => {
             let default = match role {
+                ExternTexture::RippleSlope if cx.game == blam_tags::game::GameId::HaloCe => {
+                    TextureTable::constant(kind, [128, 128, 255, 255], sampler)
+                }
                 ExternTexture::LightmapIntensity if cx.game == blam_tags::game::GameId::Halo2 => {
                     read(&bitmap_use(cx, "rasterizer\\default_2d", DefaultImage::Black), 0)
                 }
@@ -1297,7 +1312,7 @@ impl<'a> Moment<'a> {
 
     fn stage_ce_lighting(&self, pass: &Dx9DrawPass) -> [[f32; 4]; 5] {
         if immediate_glass(pass) {
-            let bank = override_rows(self.draw, CE_CARRIED_VERTEX).unwrap_or(&[]);
+            let bank = self.carried_vertex();
             return std::array::from_fn(|row| bank.get(row + 6).copied().unwrap_or_default());
         }
         self.ce_lighting()
@@ -1310,10 +1325,17 @@ impl<'a> Moment<'a> {
 
     fn stage_point_rows(&self, pass: &Dx9DrawPass) -> [[f32; 4]; 6] {
         if immediate_glass(pass) {
-            let bank = override_rows(self.draw, CE_CARRIED_VERTEX).unwrap_or(&[]);
+            let bank = self.carried_vertex();
             return std::array::from_fn(|row| bank.get(row).copied().unwrap_or_default());
         }
         self.point_rows()
+    }
+
+    fn carried_vertex(&self) -> &[[f32; 4]] {
+        if let Some(carry) = self.draw.ce_carry {
+            return &carry.vertex_c15_c25;
+        }
+        override_rows(self.draw, CE_CARRIED_VERTEX).unwrap_or(&[])
     }
 
     fn register(
@@ -1663,6 +1685,24 @@ impl MaterialPasses for Dx9Material {
         }, |plan| plan.facts)
     }
 
+    fn ce_carry_writes(&self, entry: EntryName, draw: &DrawContext<'_>) -> CeCarryWrites {
+        Dx9Material::ce_carry_writes(self, entry, draw)
+    }
+
+    fn may_write_ce_carry(&self, entry: EntryName) -> bool {
+        matches!(&self.shader, SurfaceShader::Halo1(_))
+            && matches!(entry, ce::OPAQUE | ce::LIGHTMAP | ce::TRANSPARENT | ce::TRANSPARENT_WATER | ce::MIRROR_GLASS | CE_SPECULAR | CE_SPOT_SPECULAR)
+    }
+
+    fn reads_ce_vertex_bank(&self, entry: EntryName) -> bool {
+        self.plan(entry).is_some_and(|plan| immediate_glass(&plan.description))
+    }
+
+    fn ce_stage0_sampler(&self, entry: EntryName) -> Option<u32> {
+        let interface = self.plan(entry)?.pass.interface.as_deref()?;
+        interface.textures.iter().find(|binding| binding.name == "s0").map(|binding| binding.sampler_slot)
+    }
+
     fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
         let Some(plan) = self.plan(entry) else { return };
         let Some(interface) = plan.pass.interface.as_deref() else { return };
@@ -1671,7 +1711,7 @@ impl MaterialPasses for Dx9Material {
             let bind = |out: &mut BindingWriter<'_>, texture: &MaterialTexture| {
                 // The interface compacts bindings; the first one need not be
                 // the classic stage-0 sampler.
-                if binding.name == "s0" && matches!(&self.shader, SurfaceShader::Halo1(_)) {
+                if draw.ce_carry.is_none() && binding.name == "s0" && matches!(&self.shader, SurfaceShader::Halo1(_)) {
                     let cap = self.ce_reflection_cap(plan).or_else(|| {
                         override_row(draw, CE_CARRIED_MAX_LOD).map(|row| row[0] as u8)
                     });

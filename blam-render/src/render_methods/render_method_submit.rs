@@ -195,6 +195,11 @@ pub struct DrawContext<'a> {
     /// its own answer for a texture the engine binds; what the list gives by
     /// name the executor lays over what the material bound.
     pub overrides: Option<&'a DrawOverrides>,
+    pub effect: Option<&'a crate::effects::effect_feed::EffectStage>,
+    pub effect_draw: Option<&'a crate::effects::effect_feed::EffectStageDraw>,
+    /// The CE device's vertex constant bank and sampler state at this draw.
+    /// There is no submitted state during warm-up or a size-only query.
+    pub ce_carry: Option<&'a crate::render_methods::dx9_material::CeCarryState>,
 }
 
 /// Something that can be drawn. Immutable: no method changes it, no field is
@@ -209,6 +214,27 @@ pub trait MaterialPasses: Any + Send + Sync {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef>;
 
     fn facts(&self, entry: EntryName) -> EntryFacts;
+
+    /// Writes made by this pass to CE's carried state, before it draws.
+    fn ce_carry_writes(&self, _entry: EntryName, _draw: &DrawContext<'_>) -> crate::render_methods::dx9_material::CeCarryWrites {
+        crate::render_methods::dx9_material::CeCarryWrites::default()
+    }
+
+    /// A possible writer must keep its authored submission boundary.
+    fn may_write_ce_carry(&self, _entry: EntryName) -> bool {
+        false
+    }
+
+    /// Whether this pass reads the carried vertex bank.
+    fn reads_ce_vertex_bank(&self, _entry: EntryName) -> bool {
+        false
+    }
+
+    /// Which bound sampler is CE hardware stage 0. Native passes use slot
+    /// zero; translated passes can compact a later hardware slot into it.
+    fn ce_stage0_sampler(&self, _entry: EntryName) -> Option<u32> {
+        Some(0)
+    }
 
     /// Writes textures, storage, the `Material` block and fixed state. Called
     /// when the scope of [`EntryFacts::sharing`] begins, for a kept block only

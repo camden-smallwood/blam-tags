@@ -24,7 +24,7 @@ use super::render_instance::{DrawableTags, Instance, InstanceRow};
 use super::render_layer_filter::LevelLayers;
 use super::render_mesh::{MeshDesc, MeshEntry, MeshPart, PartKind};
 use super::render_prepare::Pending;
-use super::render_record::{finish, stage_scissor};
+use super::render_record::stage_scissor;
 use super::render_scene::Scene;
 use super::render_scene_patch::{RowEdit, WorldEdit};
 use super::render_stages::{
@@ -254,9 +254,9 @@ impl Host {
         let mut cx = DrawCx { gpu: self.gpu, caches: &mut self.caches, targets: &mut self.targets, pool: &self.pool };
         let mut encoders = Vec::new();
         let drawn = pane.store.draw(&mut cx, packet, &packet.frame, &out, &mut encoders).unwrap_or_else(|errors| panic!("{errors:?}"));
-        let (buffers, errors) = finish(self.gpu, &self.pool, encoders);
-        assert!(errors.is_empty(), "{errors:?}");
-        self.gpu.queue.submit(buffers);
+        if matches!(drawn.0, FrameState::Whole) {
+            assert!(pane.store.submit(self.gpu, &self.pool, encoders).expect("frame submission"));
+        }
         drawn
     }
 

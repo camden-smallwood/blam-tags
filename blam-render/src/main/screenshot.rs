@@ -23,7 +23,7 @@ use crate::render::render_frame_graph::{GraphCaps, texture_bytes};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_game_frame::FrameContext;
 use crate::render::render_layer_filter::Layer;
-use crate::render::render_record::{finish, make_target};
+use crate::render::render_record::make_target;
 use crate::render::render_stages::{Content, FrameDesc, FrameHook, HdrFormat, HookContext, Read, StageDesc, StageView, TargetRef};
 use crate::render::render_studio::Backdrop;
 use crate::render::render_target_pool::TargetPool;
@@ -677,11 +677,13 @@ fn render_tile(
         Some(None) => { frame.stages.stages.pop(); }
         None => {}
     }
-    drawn.map_err(|err| err.to_string())?
-        .unwrap_or_else(|panic| Err(format!("recording a tile crashed: {}", panic_detail(&*panic))))
+    let recorded = drawn.map_err(|err| err.to_string())?
+        .unwrap_or_else(|panic| Err(format!("recording a tile crashed: {}", panic_detail(&*panic))))?;
+    let Some((mut store, encoders, ldr)) = recorded else { return Ok(None) };
+    store.submit(lent.gpu, lent.pool, encoders).map(|sent| sent.then_some(ldr)).map_err(|err| err.to_string())
 }
 
-fn record_tile(lent: &mut Lent<'_>, packet: &FramePacket, size: [u32; 2]) -> Result<Option<GpuTexture>, String> {
+fn record_tile(lent: &mut Lent<'_>, packet: &FramePacket, size: [u32; 2]) -> Result<Option<(FrameStore, Vec<wgpu::CommandEncoder>, GpuTexture)>, String> {
     let mut targets = TargetPool::new();
     targets.begin_app_frame(lent.app_frame);
     let mut store = FrameStore::new();
@@ -696,15 +698,10 @@ fn record_tile(lent: &mut Lent<'_>, packet: &FramePacket, size: [u32; 2]) -> Res
         FrameState::OutOfMemory(what) => return Err(format!("the GPU has no memory for {what}")),
         FrameState::Whole => {}
     }
-    let (commands, errors) = finish(cx.gpu, cx.pool, encoders);
-    if !errors.is_empty() {
-        return Err(errors.join("; "));
-    }
     if !stats.errors.is_empty() {
         return Err(stats.errors.join("; "));
     }
-    cx.gpu.queue.submit(commands);
-    Ok(Some(ldr))
+    Ok(Some((store, encoders, ldr)))
 }
 
 const BLOOM: TargetRef = TargetRef::Frame(TargetId::BloomSmall);

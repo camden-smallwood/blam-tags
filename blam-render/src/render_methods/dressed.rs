@@ -272,13 +272,18 @@ fn with_roles(own: &DrawOverrides, draw: &DrawContext<'_>, inner: impl FnOnce(&D
     }
     let merged;
     let answers = match draw.overrides {
-        Some(stage) if roles(stage) => {
+        Some(stage) if roles(stage) || draw.ce_carry.is_some() => {
             let ours = own.textures.iter().filter(|(_, slot, _)| match slot {
                 TextureSlot::Role(which) => stage.role(*which, draw.instance).is_none(),
                 TextureSlot::Name(_) | TextureSlot::Index(_) => false,
             });
             let textures = stage.textures.iter().filter(|(_, slot, _)| is_role(*slot)).chain(ours).cloned().collect();
-            merged = DrawOverrides { textures, ..DrawOverrides::default() };
+            let values = if draw.ce_carry.is_some() {
+                stage.values.iter().filter(|(owner, ..)| owner.is_none_or(|slot| slot == draw.instance)).cloned().collect()
+            } else {
+                Vec::new()
+            };
+            merged = DrawOverrides { textures, values, ..DrawOverrides::default() };
             &merged
         }
         _ => own,
@@ -343,6 +348,35 @@ impl MaterialPasses for Dressed {
             }
         }
         facts
+    }
+
+    fn ce_carry_writes(&self, entry: EntryName, draw: &DrawContext<'_>) -> crate::render_methods::dx9_material::CeCarryWrites {
+        let Some(entry) = self.inner_entry(entry) else { return Default::default() };
+        let Some(own) = self.overrides.as_deref().filter(|own| !own.values.is_empty()) else {
+            return self.inner.ce_carry_writes(entry, draw);
+        };
+        let Some(stage) = draw.overrides else {
+            return self.inner.ce_carry_writes(entry, &DrawContext { overrides: Some(own), ..*draw });
+        };
+        // The stage's value has precedence when it supplies the same row.
+        let values = own.values.iter().chain(&stage.values)
+            .filter(|(owner, ..)| owner.is_none_or(|slot| slot == draw.instance))
+            .cloned()
+            .collect();
+        let merged = DrawOverrides { values, ..DrawOverrides::default() };
+        self.inner.ce_carry_writes(entry, &DrawContext { overrides: Some(&merged), ..*draw })
+    }
+
+    fn reads_ce_vertex_bank(&self, entry: EntryName) -> bool {
+        self.inner_entry(entry).is_some_and(|entry| self.inner.reads_ce_vertex_bank(entry))
+    }
+
+    fn may_write_ce_carry(&self, entry: EntryName) -> bool {
+        self.inner_entry(entry).is_some_and(|entry| self.inner.may_write_ce_carry(entry))
+    }
+
+    fn ce_stage0_sampler(&self, entry: EntryName) -> Option<u32> {
+        self.inner.ce_stage0_sampler(self.inner_entry(entry)?)
     }
 
     fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {

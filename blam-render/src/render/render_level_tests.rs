@@ -180,7 +180,10 @@ level_gates! {
 #[test]
 fn basic_object_goldens() {
     for (game, path) in [
+        (GameId::HaloCe, r"vehicles\warthog\warthog"),
+        (GameId::Halo2, r"objects\vehicles\warthog\warthog"),
         (GameId::Halo3, r"objects\vehicles\warthog\warthog"),
+        (GameId::Halo3Odst, r"objects\vehicles\warthog\warthog"),
         (GameId::HaloReach, r"objects\vehicles\human\warthog\warthog"),
         (GameId::Halo4, r"objects\vehicles\human\storm_warthog\storm_warthog"),
         (GameId::Halo2Amp, r"objects\vehicles\h2a_warthog\h2a_warthog"),
@@ -429,7 +432,6 @@ fn m10_rolling_instance_queries_retest_hidden_geometry() {
     use crate::main::load_pool::LoadPool;
     use crate::rasterizer::{SceneTargets, read_back_rgba8};
     use crate::render::render::{DrawCx, FrameState, FrameStore, ViewOutput};
-    use crate::render::render_record::finish;
     use crate::render::render_target_pool::TargetPool;
     use crate::render::views::render_view_frame::{OwnerId, ViewId, ViewState};
 
@@ -468,9 +470,8 @@ fn m10_rolling_instance_queries_retest_hidden_geometry() {
             .unwrap_or_else(|errors| panic!("m10: invalid frame graph: {errors:?}"));
         match state {
             FrameState::Whole => {
-                let (buffers, errors) = finish(gpu, &pool, encoders);
-                assert!(errors.is_empty() && stats.pipelines_failed == 0, "m10: {errors:?}, {:?}", stats.errors);
-                gpu.queue.submit(buffers);
+                assert!(stats.pipelines_failed == 0, "m10: {:?}", stats.errors);
+                assert!(store.submit(gpu, &pool, encoders).expect("m10: frame submission"));
                 let pixels = read_back_rgba8(gpu, &output.ldr);
                 assert_close(&control.ldr, &pixels, LSB, 0);
                 let rejected = frame.visible.set.instances.iter().filter(|(slot, _)| !store.history.keep(*slot, false)).count();

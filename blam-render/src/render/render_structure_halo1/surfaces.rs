@@ -193,8 +193,6 @@ impl SurfaceGeometry {
         }
         let mut entries: [ViewIndices; ENTRIES.len()] = Default::default();
         let mut with_mirror = ViewIndices::default();
-        let mut last_light = None;
-        let mut immediate = Vec::new();
         let mut transparent = Vec::new();
         let mut mirrored = Vec::new();
         let mut previous_glass = None;
@@ -226,26 +224,14 @@ impl SurfaceGeometry {
             if run.entries[TRANSPARENT_INDEX] || run.entries[MIRROR_GLASS_INDEX] {
                 append(&mut with_mirror, run, &selected);
             }
-            if run.entries[0] && let Some(light) = run.light {
-                last_light = Some(light);
-            }
-            if run.glass && let Some(light) = run.light {
+            if run.glass && !run.entries[IMMEDIATE_INDEX] && let Some(light) = run.light {
                 let glass = GlassDraw { slot: run.slot, rows: run.glass_rows.clone(), light };
-                if run.entries[IMMEDIATE_INDEX] {
-                    immediate.push(glass);
-                } else if run.entries[MIRROR_GLASS_INDEX] {
+                if run.entries[MIRROR_GLASS_INDEX] {
                     mirrored.push(glass);
                 } else if run.entries[TRANSPARENT_INDEX] {
                     transparent.push(glass.clone());
                     mirrored.push(glass);
                 }
-            }
-        }
-        // 0x753E10 sets the light record for queued groups only. A decal
-        // glass draw uses the window's preceding lit structure record.
-        if let Some(light) = last_light {
-            for glass in &mut immediate {
-                glass.light = light;
             }
         }
         let stamp = |mut indices: ViewIndices| {
@@ -264,7 +250,6 @@ impl SurfaceGeometry {
         Arc::new(SurfaceRuns {
             geometry: self.revision, flags: flags.clone(), entries: entries.map(&mut stamp),
             with_mirror: stamp(with_mirror), empty: Arc::new(ViewIndices::default()),
-            immediate_light: GlassOverrides::new(immediate),
             transparent_light: GlassOverrides::new(transparent),
             mirrored_light: GlassOverrides::new(mirrored),
         })
@@ -363,7 +348,6 @@ pub struct SurfaceRuns {
     entries: [Arc<ViewIndices>; ENTRIES.len()],
     with_mirror: Arc<ViewIndices>,
     empty: Arc<ViewIndices>,
-    immediate_light: GlassOverrides,
     transparent_light: GlassOverrides,
     mirrored_light: GlassOverrides,
 }
@@ -375,10 +359,6 @@ impl SurfaceRuns {
 
     pub(super) fn transparents(&self, mirror: bool) -> Arc<ViewIndices> {
         if mirror { Arc::clone(&self.with_mirror) } else { self.indices(TRANSPARENT) }
-    }
-
-    pub(super) fn immediate_light(&self, fog: [f32; 4]) -> Option<Arc<DrawOverrides>> {
-        self.immediate_light.at(fog)
     }
 
     pub(super) fn transparent_light(&self, mirror: bool, fog: [f32; 4]) -> Option<Arc<DrawOverrides>> {
@@ -463,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn decal_glass_carries_the_last_visible_wall_light_and_keeps_its_map_rows() {
+    fn decal_glass_does_not_supply_a_queued_light_override() {
         let lit = |ambient| Some(LightRows::new(&RenderLighting { ambient: [ambient; 3], ..RenderLighting::default() }));
         let geometry = SurfaceGeometry {
             revision: next_revision(),
@@ -474,17 +454,10 @@ mod tests {
             ],
             bsps: Vec::new(), portals: Arc::default(),
         };
-        for (visible, expected) in [([true, true, true], 0.5), ([true, false, true], 0.25), ([false, false, true], 0.75)] {
+        for visible in [[true, true, true], [true, false, true], [false, false, true]] {
             let view = geometry.visible(&SurfaceFlags(vec![visible.into()]), None);
-            let fog = [0.2, 0.3, 0.4, 3.0];
-            let overrides = view.immediate_light(fog).unwrap();
-            assert!(Arc::ptr_eq(&overrides, &view.immediate_light(fog).unwrap()));
-            let rows = LightRows::texture_rows(&overrides).unwrap();
-            assert_eq!(rows[..4], [[2.0; 4]; 4]);
-            assert_eq!(rows[4], [expected, expected, expected, 0.0]);
-            assert_eq!(rows[9], fog);
-            assert!(overrides.values.iter().any(|(slot, name, value)| *slot == Some(2) && *name == "u_ce_light"
-                && matches!(value, OverrideValue::Rows(rows) if rows[0][0] == expected)));
+            assert_eq!(view.indices(IMMEDIATE).runs.len(), 1);
+            assert!(view.transparent_light(false, [0.2, 0.3, 0.4, 3.0]).is_none());
         }
     }
 }

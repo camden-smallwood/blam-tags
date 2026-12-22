@@ -14,6 +14,7 @@ use std::task::{Context, Poll, Waker};
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::rasterizer::rasterizer_errors::GpuError;
+use crate::render_methods::dx9_material::CeCarryState;
 
 /// Whether a device with `features` on `adapter` lets Rgba16Unorm be a
 /// render attachment that is also sampled with filtering (a frame target
@@ -75,12 +76,64 @@ pub struct Gpu {
     /// The limit [`crate::cache::Budget::of`] last gave for this device, 0
     /// before the first: caches made under it follow the driver.
     pub(crate) driver_budget: Arc<AtomicU64>,
+    /// The CE device state is shared by every view and by clones of this GPU.
+    pub(crate) ce_carry: Arc<Mutex<CeDeviceCarry>>,
     /// Which device this is: a new number for each device made into a
     /// `Gpu`, shared by its clones. A host that loses its device (the app's
     /// GPU reset after sleep) makes a new `Gpu` on the new device, and what
     /// was made on the old one is told apart by this ([`DeviceBound`]), not
     /// by comparing `wgpu::Device`s, which is not reliable across instances.
     pub id: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CeDeviceCarry {
+    pub serial: u64,
+    pub state: CeCarryState,
+}
+
+impl CeDeviceCarry {
+    /// A frame recorded against an older bank must be prepared again. Hold
+    /// the device lock across `submit` so another view can't pass the same
+    /// check and submit out of order.
+    pub(crate) fn submit<E>(&mut self, serial: u64, state: CeCarryState, submit: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+        if serial != self.serial {
+            return Ok(false);
+        }
+        submit()?;
+        self.state = state;
+        self.serial = self.serial.wrapping_add(1);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod ce_device_carry_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_or_stale_submission_cannot_publish_ce_state() {
+        let mut bank = CeDeviceCarry::default();
+        let mut pending = CeCarryState { stage0_max_lod: Some(3), ..CeCarryState::default() };
+        pending.vertex_c15_c25[0] = [0.5; 4];
+
+        assert_eq!(bank.submit(0, pending, || Err("refused")), Err("refused"));
+        assert_eq!(bank.serial, 0);
+        assert_eq!(bank.state, CeCarryState::default());
+
+        assert_eq!(bank.submit(0, pending, || Ok::<_, &str>(())), Ok(true));
+        assert_eq!(bank.serial, 1);
+        assert_eq!(bank.state, pending);
+
+        let mut sent = false;
+        let stale = bank.submit(0, CeCarryState::default(), || {
+            sent = true;
+            Ok::<_, &str>(())
+        });
+        assert_eq!(stale, Ok(false));
+        assert!(!sent);
+        assert_eq!(bank.state, pending);
+    }
 }
 
 impl Gpu {
@@ -201,6 +254,7 @@ impl Gpu {
             packed_hdr_targets,
             adapter: adapter.clone(),
             driver_budget: Arc::default(),
+            ce_carry: Arc::default(),
             id,
         }
     }

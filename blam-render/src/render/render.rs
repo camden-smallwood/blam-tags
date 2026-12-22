@@ -11,16 +11,18 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use blam_shade::interface::TextureKind;
+use blam_tags::game::GameId;
 
 use crate::cache::ResourceCaches;
 use crate::cache::texture_cache::{Need, TextureLookup};
-use crate::main::load_pool::LoadPool;
+use crate::main::load_pool::{LoadPool, panic_detail};
 use crate::rasterizer::rasterizer_dynamic_buffer::UploadRing;
-use crate::rasterizer::rasterizer_errors::CreateError;
+use crate::rasterizer::rasterizer_errors::{CreateError, create};
 use crate::rasterizer::rasterizer_render_targets::hdr_target_format;
 use crate::rasterizer::rasterizer_states::PipelineLayoutKey;
 use crate::rasterizer::{Gpu, GpuTexture, PassState, PipelineKey, StencilKey, TargetSetId};
@@ -38,7 +40,8 @@ use crate::render::render_stages::{Content, FrameDesc, StageDesc, StageKind, Tar
 use crate::render::render_target_pool::TargetPool;
 use crate::render::render_visibility_reach::occlusion::History;
 use crate::render::render_world::{LevelAssets, WorldId};
-use crate::render::views::render_view_frame::{FramePacket, PreviousView, ViewFrame, WarmFrame};
+use crate::render::views::render_view_frame::{FramePacket, PreviousView, ViewFeedback, ViewFrame, WarmFrame};
+use crate::render_methods::dx9_material::CeCarryState;
 use crate::render_methods::render_method_submit::{MaterialTexture, Pass, Sharing};
 
 /// What a frame drew and what it cost.
@@ -194,6 +197,15 @@ pub(crate) struct FrameStore {
     timer: Option<StageTimer>,
     times: Vec<(StageId, u32)>,
     wanted: Wanted,
+    submission: Option<RecordedFrame>,
+}
+
+struct RecordedFrame {
+    device: u64,
+    feedback: Arc<ViewFeedback>,
+    world: WorldId,
+    camera: PreviousView,
+    ce_carry: Option<(u64, CeCarryState)>,
 }
 
 /// What a caller wants beside the picture. A view of the app wants nothing.
@@ -236,6 +248,7 @@ impl FrameStore {
             timer: None,
             times: Vec::new(),
             wanted: Wanted::default(),
+            submission: None,
         }
     }
 
@@ -312,6 +325,9 @@ impl FrameStore {
         encoders: &mut Vec<wgpu::CommandEncoder>,
     ) -> Result<(FrameState, FrameStats), Vec<GraphError>> {
         self.follow(packet);
+        if self.submission.take().is_some() {
+            self.kept.forget_content();
+        }
         let mut stats = FrameStats::default();
         self.follow_times(cx.gpu);
         stats.stages.clone_from(&self.times);
@@ -337,6 +353,12 @@ impl FrameStore {
         }
         let labels_need_depth = packet.labels.as_ref().is_some_and(|request| !request.anchors.is_empty());
         let compiled = compile(&mut self.compiled, &self.wanted, recipe, plan.reads(), caps, labels_need_depth)?;
+        let ce_seed = (packet.assets.game == Some(GameId::HaloCe)).then(|| {
+            *cx.gpu.ce_carry.lock().unwrap_or_else(PoisonError::into_inner)
+        });
+        if ce_seed.is_some() && compiled.nodes.contains(&Node::Submit) {
+            return Err(vec![refused("a Halo CE frame cannot submit before its carried state is complete")]);
+        }
         stats.plan_us = micros(started);
 
         let started = Instant::now();
@@ -360,14 +382,17 @@ impl FrameStore {
         }
 
         let prepare = PrepareCx { gpu: cx.gpu, packet, frame, recipe, sets: &sets, compiled: &compiled, targets: &targets, pool: cx.pool };
-        let ready = prepare_stages(&mut self.draws, &mut self.screens, &mut self.uploads, cx.caches, &prepare, &plan, &runs, &mut stats);
+        let ready = prepare_stages(
+            &mut self.draws, &mut self.screens, &mut self.uploads, cx.caches, &prepare, &plan, &runs, &mut stats,
+            ce_seed.map(|seed| seed.state),
+        );
         // Also when the frame stays undrawn: what the store takes as written has
         // to be on its way.
         stats.bytes_uploaded = self.uploads.flush(cx.gpu);
         stats.prepare_us = micros(started);
         stats.pipelines_pending = cx.caches.pipelines.pending() as u32;
         stats.missing_textures = cx.caches.textures.failures().len() as u32;
-        let (mut prepared, screens, pending) = match ready {
+        let (mut prepared, screens, pending, ce_after) = match ready {
             Ok(ready) => ready,
             Err(CreateError::OutOfMemory) => return Ok((FrameState::OutOfMemory("what the frame draws".to_owned()), stats)),
             Err(CreateError::Invalid(_)) => return Err(vec![refused("wgpu refused what the draws bind")]),
@@ -433,9 +458,57 @@ impl FrameStore {
                 TargetRef::Hdr | TargetRef::Ldr => false,
             }
         }).collect();
-        packet.feedback.write(|report| report.completed = Some((frame.world, PreviousView::of(frame))));
+        self.submission = Some(RecordedFrame {
+            device: cx.gpu.id, feedback: Arc::clone(&packet.feedback), world: frame.world, camera: PreviousView::of(frame),
+            ce_carry: ce_seed.zip(ce_after).map(|(seed, after)| (seed.serial, after)),
+        });
         stats.record_us = micros(started);
         Ok((FrameState::Whole, stats))
+    }
+
+    /// Finish and submit the whole frame. A validation failure or a CE frame
+    /// prepared before another view updated the bank does not publish state.
+    pub(crate) fn submit(
+        &mut self, gpu: &Gpu, pool: &LoadPool, encoders: Vec<wgpu::CommandEncoder>,
+    ) -> Result<bool, CreateError> {
+        let Some(frame) = self.submission.take() else {
+            return Err(CreateError::Invalid("no whole frame was recorded".to_owned()));
+        };
+        let sent = if frame.device == gpu.id {
+            self.submit_recorded(gpu, pool, encoders, frame.ce_carry)
+        } else {
+            Err(CreateError::Invalid("the frame was recorded on another device".to_owned()))
+        };
+        if matches!(sent, Ok(true)) {
+            frame.feedback.write(|report| report.completed = Some((frame.world, frame.camera)));
+        } else {
+            self.kept.forget_content();
+            self.targets.clear();
+        }
+        sent
+    }
+
+    fn submit_recorded(
+        &self, gpu: &Gpu, pool: &LoadPool, encoders: Vec<wgpu::CommandEncoder>, ce_carry: Option<(u64, CeCarryState)>,
+    ) -> Result<bool, CreateError> {
+        let (buffers, errors) = catch_unwind(AssertUnwindSafe(|| crate::render::render_record::finish(gpu, pool, encoders)))
+            .map_err(|panic| CreateError::Invalid(panic_detail(&*panic).to_string()))?;
+        if !errors.is_empty() {
+            return Err(CreateError::Invalid(errors.join("; ")));
+        }
+        // Check submission itself as well as encoder finish. The previous
+        // frame and the bank are published only after these scopes succeed.
+        let send = || {
+            create(gpu, || catch_unwind(AssertUnwindSafe(|| gpu.queue.submit(buffers))))?
+                .map(|_| ())
+                .map_err(|panic| CreateError::Invalid(panic_detail(&*panic).to_string()))
+        };
+        if let Some((serial, after)) = ce_carry {
+            let mut held = gpu.ce_carry.lock().unwrap_or_else(PoisonError::into_inner);
+            held.submit(serial, after, send)
+        } else {
+            send().map(|()| true)
+        }
     }
 
     fn follow_times(&mut self, gpu: &Gpu) {
@@ -636,7 +709,7 @@ fn running(compiled: &CompiledFrame, held: &[bool], stages: usize) -> Vec<bool> 
     runs
 }
 
-type Ready = (PreparedDraws, Vec<Option<PreparedScreen>>, Pending);
+type Ready = (PreparedDraws, Vec<Option<PreparedScreen>>, Pending, Option<CeCarryState>);
 
 /// What the draws and the stages without meshes bind.
 #[expect(clippy::too_many_arguments, reason = "parts of the store, borrowed apart")]
@@ -649,8 +722,15 @@ fn prepare_stages(
     plan: &FramePlan,
     runs: &[bool],
     stats: &mut FrameStats,
+    ce_seed: Option<CeCarryState>,
 ) -> Result<Ready, CreateError> {
-    let prepared = draws.prepare(prepare, plan, uploads, caches)?;
+    let (prepared, ce_after) = match ce_seed {
+        Some(seed) => {
+            let (prepared, after) = draws.prepare_ce(prepare, plan, uploads, caches, seed)?;
+            (prepared, Some(after))
+        }
+        None => (draws.prepare(prepare, plan, uploads, caches)?, None),
+    };
     let mut pending = prepared.pending;
     let mut ready = Vec::with_capacity(runs.len());
     for (index, (stage, runs)) in prepare.recipe.stages.iter().zip(runs).enumerate() {
@@ -671,7 +751,7 @@ fn prepare_stages(
         };
         ready.push(screen);
     }
-    Ok((prepared, ready, pending))
+    Ok((prepared, ready, pending, ce_after))
 }
 
 fn has_no_meshes(stage: &StageDesc) -> bool {
@@ -937,11 +1017,36 @@ fn draw_still(
         store.begin_app_frame(app_frame);
         let mut encoders = Vec::new();
         let mut cx = DrawCx { gpu, caches: &mut *caches, targets: &mut targets, pool: &pool };
-        let mut stats = match store.draw(&mut cx, packet, &packet.frame, &output, &mut encoders) {
+        let drawn = create(gpu, || catch_unwind(AssertUnwindSafe(|| store.draw(&mut cx, packet, &packet.frame, &output, &mut encoders))));
+        let drawn = match drawn {
+            Ok(Ok(drawn)) => drawn,
+            Err(CreateError::OutOfMemory) => Ok((FrameState::OutOfMemory("recording the frame".to_owned()), FrameStats::default())),
+            Ok(Err(panic)) => {
+                let mut stats = FrameStats::default();
+                stats.error(panic_detail(&*panic).to_string());
+                return (stats, None);
+            }
+            Err(error) => {
+                let mut stats = FrameStats::default();
+                stats.error(error.to_string());
+                return (stats, None);
+            }
+        };
+        let mut stats = match drawn {
             Ok((FrameState::Whole, mut stats)) => {
-                let (buffers, errors) = crate::render::render_record::finish(gpu, &pool, encoders);
-                gpu.queue.submit(buffers);
-                for why in errors.into_iter().chain(caches.textures.failures().iter().map(|why| why.to_string())) {
+                match store.submit(gpu, &pool, encoders) {
+                    Ok(true) => {}
+                    Ok(false) if moved.elapsed() < STUCK => continue,
+                    Ok(false) => {
+                        stats.error("the Halo CE device state changed before every submission".to_owned());
+                        return (stats, None);
+                    }
+                    Err(error) => {
+                        stats.error(error.to_string());
+                        return (stats, None);
+                    }
+                }
+                for why in caches.textures.failures().iter().map(|why| why.to_string()) {
                     stats.error(why);
                 }
                 let texture = target.and_then(|target| store.target(TargetRef::Frame(target)).cloned());

@@ -180,6 +180,7 @@ pub(crate) struct ResolvedPass {
     pub reads: Arc<[TargetRef]>,
     /// Destination selected by this stage for the material's scene copy.
     pub frame_copy: Option<TargetRef>,
+    ce_writer: bool,
 }
 
 /// The state a pass draws in, beside its own or the stage's override.
@@ -402,7 +403,8 @@ impl ResolvedPasses {
                 }
                 reads.into()
             });
-            let resolved = ResolvedPass { entry: entry_name, key, facts, blocks: block_sizes(&pass), pass, reads, frame_copy };
+            let ce_writer = assets.game == Some(GameId::HaloCe) && entry.passes.may_write_ce_carry(entry_name);
+            let resolved = ResolvedPass { entry: entry_name, key, facts, blocks: block_sizes(&pass), pass, reads, frame_copy, ce_writer };
             Answer { pass: Arc::new(resolved), pipeline, fades: fade_test(state.stencil) }
         });
         row.known.insert(place, (ask, answer));
@@ -1379,7 +1381,13 @@ impl<'a> Planner<'a> {
         let mut nodes = Vec::new();
         let mut payloads = Vec::new();
         let mut start = 0;
-        for run in items.chunk_by(|a, b| a.found.effect.is_none() && b.found.effect.is_none() && self.surface(&a.found) == self.surface(&b.found)) {
+        for run in items.chunk_by(|a, b| match (a.found.effect, b.found.effect) {
+            (None, None) => self.surface(&a.found) == self.surface(&b.found),
+            // The turns of an inline beam share one range and one queue node.
+            (Some(a), Some(b)) if a.batch == b.batch => a.get(stage.draw).zip(b.get(stage.draw))
+                .is_some_and(|((_, a), (_, b))| a.indices == b.indices),
+            (Some(_), Some(_)) | (None, Some(_)) | (Some(_), None) => false,
+        }) {
             let end = start + run.len();
             payloads.push(Halo2Node::Parts(start..end));
             start = end;
@@ -1676,7 +1684,13 @@ impl Emitter<'_> {
         }
         let copy_before = self.copies(item);
         let after_group = self.out.groups.last().is_some_and(|(boundary, _)| *boundary == self.out.draws.len());
-        if found.effect.is_none() && !after_group && copy_before == 0 && item.pre_pass.is_none() && self.joined(item, stencil, &indices, stream.as_ref()) {
+        // CE updates device registers at each submission. A merged draw
+        // would erase the intermediate writes or make one snapshot stand in
+        // for several authored submissions.
+        if !item.answer.pass.ce_writer
+            && found.effect.is_none() && !after_group && copy_before == 0 && item.pre_pass.is_none()
+            && self.joined(item, stencil, &indices, stream.as_ref())
+        {
             return;
         }
         let first = self.out.instances.len() as u32;
@@ -1762,6 +1776,7 @@ impl Emitter<'_> {
                 overrides: draw.overrides.as_deref(),
                 effect: None,
                 effect_draw: None,
+                ce_carry: None,
             };
             world.material(found.material).passes.live_indices(answer.pass.entry, &context)
         };
@@ -1809,6 +1824,15 @@ impl Emitter<'_> {
         if last.effect.is_some() || !Arc::ptr_eq(&last.pass, pass) || last.material != found.material || last.stencil != stencil || last.stream.as_ref() != stream {
             return false;
         }
+        let world = self.planner.world;
+        let last_slot = instances[last.instances.start as usize].slot;
+        if (last.mesh, last_slot) != (found.mesh, found.slot)
+            && (super::render_facial::sample(world, &world.mesh(last.mesh).desc, last_slot).is_some()
+                || super::render_facial::sample(world, &world.mesh(found.mesh).desc, found.slot).is_some())
+        {
+            // An instance's facial pose changes which vertex bytes it binds.
+            return false;
+        }
         match (&mut last.indices, indices) {
             (PlannedIndices::Mesh(drawn), PlannedIndices::Mesh(range)) => {
                 let same = pass.facts.instanced
@@ -1822,8 +1846,7 @@ impl Emitter<'_> {
                 same
             }
             (PlannedIndices::Frame(drawn), PlannedIndices::Frame(run)) => {
-                let world = self.planner.world;
-                let same_instance = instances[last.instances.start as usize].slot == found.slot;
+                let same_instance = last_slot == found.slot;
                 let alike = if same_instance { pass.facts.sharing != Sharing::Draw } else { reads_no_instance(pass) };
                 if !alike || !same_vertices(&world.mesh(last.mesh).desc, &world.mesh(found.mesh).desc) || !draws_a_list(pass) {
                     return false;

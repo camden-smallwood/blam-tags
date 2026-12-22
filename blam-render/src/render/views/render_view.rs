@@ -47,7 +47,7 @@ use crate::render::render_frame_graph::{GraphCaps, GraphError, texture_bytes};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_layer_filter::LevelLayers;
 use crate::render::render_mesh::MeshDesc;
-use crate::render::render_record::{finish, make_target};
+use crate::render::render_record::make_target;
 use crate::render::render_stages::{FrameHook, HdrFormat, HookContext, TargetRef};
 use crate::render::render_target_pool::TargetPool;
 use crate::render::render_visibility::VisibleLevel;
@@ -467,8 +467,18 @@ impl ViewportResources {
         };
         let (gpu, view) = (&*gpu, &mut views[at]);
         let mut cx = DrawCx { gpu, caches, targets, pool };
-        let drawn = create(gpu, || catch_unwind(AssertUnwindSafe(|| view.draw(&mut cx, blit, packet, size))));
+        let mut encoders = Vec::new();
+        let drawn = create(gpu, || catch_unwind(AssertUnwindSafe(|| view.record(&mut cx, blit, packet, size, &mut encoders))));
         match drawn {
+            Ok(Ok(Tried::Whole(mut stats))) => match view.store.submit(gpu, pool, encoders) {
+                Ok(true) => Tried::Whole(stats),
+                Ok(false) => {
+                    stats.picture_held = true;
+                    Tried::Waiting(stats)
+                }
+                Err(CreateError::OutOfMemory) => Tried::NoMemory("the frame submission".to_owned()),
+                Err(CreateError::Invalid(why)) => Tried::Refused(why),
+            },
             Ok(Ok(tried)) => tried,
             Ok(Err(panic)) => Tried::Refused(format!("drawing it crashed: {}", panic_detail(&*panic))),
             Err(CreateError::OutOfMemory) => Tried::NoMemory("the frame".to_owned()),
@@ -1106,7 +1116,9 @@ impl HostedView {
         Ok(texture)
     }
 
-    fn draw(&mut self, cx: &mut DrawCx<'_>, blit: &Blit, packet: &FramePacket, size: [u32; 2]) -> Tried {
+    fn record(
+        &mut self, cx: &mut DrawCx<'_>, blit: &Blit, packet: &FramePacket, size: [u32; 2], encoders: &mut Vec<wgpu::CommandEncoder>,
+    ) -> Tried {
         if !self.gate.shown()
             && let Some(warm) = &packet.warm
             && !self.store.warm(cx, packet, warm, WARM_TIME)
@@ -1118,8 +1130,7 @@ impl HostedView {
             Err(CreateError::OutOfMemory) => return Tried::NoMemory("the picture".to_owned()),
             Err(CreateError::Invalid(why)) => return Tried::Refused(why),
         };
-        let mut encoders = Vec::new();
-        let (state, mut stats) = match self.store.draw(cx, packet, &packet.frame, &ViewOutput { ldr, size }, &mut encoders) {
+        let (state, mut stats) = match self.store.draw(cx, packet, &packet.frame, &ViewOutput { ldr, size }, encoders) {
             Ok(drawn) => drawn,
             Err(errors) => return Tried::Refused(graph_errors(&errors)),
         };
@@ -1134,13 +1145,6 @@ impl HostedView {
         if let Some(last) = encoders.last_mut() {
             self.ask_back(cx.gpu, last, packet, &mut stats);
         }
-        let (buffers, errors) = finish(cx.gpu, cx.pool, encoders);
-        if !errors.is_empty() {
-            return Tried::Refused(errors.join("; "));
-        }
-        // All of a view's commands together: the next view draws into the same
-        // textures.
-        cx.gpu.queue.submit(buffers);
         Tried::Whole(stats)
     }
 

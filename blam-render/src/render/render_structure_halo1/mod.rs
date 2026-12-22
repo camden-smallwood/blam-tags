@@ -22,6 +22,7 @@ use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
 use blam_sim::scenario::scenario_lightmap::LightmapKind;
 use blam_sim::scenario::scenario_zone_state::LoadedBsp;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
+use blam_sim::structures::structures::StructureOwn;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::TagReferenceAt;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
@@ -39,11 +40,11 @@ use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::{MeshDesc, MeshPart, PartKind, SortPoint, StreamDesc};
 use crate::render::render_plain::{self, PlainMaterial};
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_stages::{DrawOrder, DrawOverrides, DrawStage, PassFilter, Read, Select, StageDesc, StageKind, TargetRef, TargetSet};
+use crate::render::render_stages::{DrawOrder, DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageKind, TargetRef, TargetSet};
 use crate::render::render_structure::{InstanceOrigin, LightKind, MeshOrigin, SceneOrigins, StructureCluster, StructureLayer, StructurePart, StructureParts};
 use crate::render::views::game_views::Halo1Game;
 use crate::render_methods::dressed::Dressed;
-use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place};
+use crate::render_methods::dx9_material::{CE_LIGHTMAP_VERTEX, Dx9Material, Dx9Part, Dx9Place};
 use crate::render_methods::engine_rows::ExternTexture;
 use crate::render_methods::material_build::{LightmapPages, MaterialBuild, SurfaceInputs, request_ahead};
 use crate::render_methods::material_refresh::MaterialOrigin;
@@ -99,6 +100,19 @@ fn material(cx: &MaterialBuild<'_>, bsp: &LoadedBsp, index: u16, layout: VertexL
     };
     let origin = source.and_then(|reference| cx.tags.key(reference).ok()).map(|shader| MaterialOrigin { shader, place: MethodPlace::Tag });
     let lights = facts.map(|facts| bindings::LightRows::new(&facts.lighting));
+    // Sapien 0x505690 selects fallback mode 1 only if the BSP has no
+    // lightmap bitmap reference. 0x681430 then writes these c13–c16 rows.
+    let fallback_light = if matches!(&bsp.structure.own, StructureOwn::Halo1(ce) if ce.lightmap.is_none()) {
+        Some(Arc::new(DrawOverrides {
+            values: vec![(None, CE_LIGHTMAP_VERTEX, OverrideValue::Rows(Arc::from([
+                [0.5, 0.6, 0.6, 1.0], [0.0, 0.0, 1.0, 0.1],
+                [0.9, 0.9, 0.8, 0.0], [0.1, 0.1, 0.3, 0.0],
+            ])))],
+            ..DrawOverrides::default()
+        }))
+    } else {
+        None
+    };
     let glass_passes = match &shader {
         SurfaceShader::Halo1(form) if matches!(&**form, Halo1Shader::Glass(_)) => halo1_passes(form, part.permutation, Dx9Place::Structure),
         _ => Vec::new(),
@@ -118,7 +132,14 @@ fn material(cx: &MaterialBuild<'_>, bsp: &LoadedBsp, index: u16, layout: VertexL
             }
         };
         if opaque {
-            turns.push(MaterialEntry { passes: drawn, origin: origin.clone(), wants_scope_camera: false });
+            let passes: Arc<dyn MaterialPasses> = if let Some(light) = &fallback_light {
+                let mut dressed = Dressed::new(drawn);
+                dressed.overrides = Some(Arc::clone(light));
+                dressed.build()
+            } else {
+                drawn
+            };
+            turns.push(MaterialEntry { passes, origin: origin.clone(), wants_scope_camera: false });
             continue;
         }
         let mut dressed = Dressed::new(drawn);
@@ -131,8 +152,10 @@ fn material(cx: &MaterialBuild<'_>, bsp: &LoadedBsp, index: u16, layout: VertexL
         if mirror {
             dressed.entries = Box::new([(TRANSPARENT, MIRROR_GLASS)]);
         }
-        if let Some(lights) = lights {
-            let entry = if mirror { MIRROR_GLASS } else if immediate { IMMEDIATE } else { TRANSPARENT };
+        // Immediate glass keeps the device bank. Its own map rows and fog
+        // are supplied by the material; only queued glass takes this upload.
+        if !immediate && let Some(lights) = lights {
+            let entry = if mirror { MIRROR_GLASS } else { TRANSPARENT };
             let has_page = part.light == LightKind::PerPixel;
             let rows = glass_passes.iter().filter(|pass| pass.entry == entry && pass.lightmap.is_none_or(|page| page == has_page))
                 .nth(usize::from(turn)).map(|pass| pass.texture_rows.as_slice());
@@ -346,9 +369,6 @@ impl FrameFeature<Halo1Game> for CeStructure {
             let mut stage = draw(id, entry, DrawableTags::STRUCTURE, filter, DrawOrder::AsListed);
             if let StageKind::Draw(draw) = &mut stage.kind {
                 draw.indices = Some(runs.indices(entry));
-                if immediate {
-                    draw.overrides = runs.immediate_light(view.fog.vertex_constants().c9);
-                }
             }
             out.push(slot, stage);
         }

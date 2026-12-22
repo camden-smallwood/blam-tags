@@ -50,19 +50,13 @@ use crate::effects::rain_reach::{PieceWetness, SurfaceWetness, WetnessAtlas};
 use crate::render::render_frame_ids::TargetId;
 use crate::render::render_instance::{Instance, InstanceLighting};
 use crate::render::render_lights_screen::InlineLights;
-use crate::render::render_stages::{OverrideValue, TargetRef};
+use crate::render::render_stages::TargetRef;
 use crate::render::render_view_features::view_exposures;
 use crate::render::render_world::{WorldKind, WorldRef};
 use crate::render::views::game_views::{Halo3View, Halo4View, ReachView};
 use crate::render::views::render_view_frame::{GameView, ViewFrame};
-use crate::render_methods::dressed::Dressed;
 use crate::render_methods::material_pass_rules::Gen3Rules;
 use crate::render_methods::render_method_submit::{MaterialTexture, ObjectRows, ViewVariant};
-
-/// A model vertex-AO material supplies this mesh row. `Dressed` carries it
-/// alongside the AO pass across material refresh; it is written once by the
-/// Object row writer because all parts of that piece use the same texel base.
-pub(crate) const MODEL_AO_VERTEX_ROW: &str = "vs_mesh_lightmap_compress_constant";
 
 // ---------------------------------------------------------------------------
 // What others make for the rows
@@ -339,9 +333,6 @@ pub fn object_row_stamp(family: ConstantFamily, slot: u32, world: WorldRef<'_>, 
             reach_stamp(&mut stamp, &thing, frame, view);
         }
         GameView::Halo4(view) => {
-            if let Some(row) = model_ao_vertex_row(&thing) {
-                stamp.floats(&row);
-            }
             if frame.studio_light.is_none() {
                 stamp.floats(&halo4_sun_extents(view));
             }
@@ -1253,10 +1244,15 @@ fn reach_stamp(stamp: &mut Stamp, thing: &Thing<'_>, frame: &ViewFrame, view: &R
 fn halo4_object(thing: &Thing<'_>, frame: &ViewFrame) -> ObjectValues {
     let mut values = ObjectValues {
         compression: [[1.0, 1.0, 1.0, 0.0], [0.0; 4], [1.0, 1.0, 0.0, 0.0]],
-        first_vertex: model_ao_vertex_row(thing).unwrap_or_else(|| match thing.instance.lighting {
+        first_vertex: match thing.instance.lighting {
             InstanceLighting::PerVertex { offset, .. } => [0.0, 0.0, offset as f32, 0.0],
-            InstanceLighting::None | InstanceLighting::PerPixel { .. } | InstanceLighting::Probe(_) | InstanceLighting::Prt => [0.0; 4],
-        }),
+            // Model AO pages have their authored offset rebased into the
+            // picture. MCC H4 0x140C4E340 / H2A 0x140C4EF60 pass 1 for the
+            // object's optional probe analytic term (vmf.fxh uses .w).
+            InstanceLighting::None | InstanceLighting::PerPixel { .. } | InstanceLighting::Probe(_) | InstanceLighting::Prt => {
+                [0.0, 0.0, 0.0, if thing.object.is_some() { 1.0 } else { 0.0 }]
+            }
+        },
         ..ObjectValues::NOTHING
     };
     for (row, color) in values.parameters.iter_mut().zip(object_parameters(change_colors(thing), color_count(thing))) {
@@ -1306,30 +1302,6 @@ fn halo4_object(thing: &Thing<'_>, frame: &ViewFrame) -> ObjectValues {
         }
     }
     values
-}
-
-fn model_ao_vertex_row(thing: &Thing<'_>) -> Option<[f32; 4]> {
-    // Level pieces already get this row from their instance's lighting.
-    if thing.object.is_none() {
-        return None;
-    }
-    let mesh = thing.world.assets.meshes.get(thing.instance.mesh.0 as usize)?;
-    mesh.desc.parts.iter().find_map(|part| {
-        let material = thing.world.assets.materials.get(part.material.0 as usize)?;
-        let mut passes = material.passes.as_ref();
-        while let Some(dressed) = (passes as &dyn std::any::Any).downcast_ref::<Dressed>() {
-            if let Some(row) = dressed.overrides.as_ref().and_then(|overrides| {
-                overrides.values.iter().find_map(|(instance, name, value)| match value {
-                    OverrideValue::Vec4(row) if instance.is_none() && *name == MODEL_AO_VERTEX_ROW => Some(*row),
-                    _ => None,
-                })
-            }) {
-                return Some(row);
-            }
-            passes = dressed.inner.as_ref();
-        }
-        None
-    })
 }
 
 fn halo4_object_light<'a>(thing: &Thing<'a>) -> Option<&'a Halo4ObjectLight> {

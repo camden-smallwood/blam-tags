@@ -14,14 +14,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_sim::render::render_view::View;
 
-use crate::main::load_pool::LoadPool;
+use crate::main::load_pool::{LoadPool, panic_detail};
 use crate::rasterizer::rasterizer_errors::{CreateError, create, with_error_scope};
 use crate::rasterizer::{Gpu, GpuTexture};
 use crate::render::render::FrameStats;
 use crate::render::render_frame_graph::{CompiledFrame, Node, PassPlan, PhysicalTarget, texture_bytes};
 use crate::render::render_frame_ids::StageId;
 use crate::render::render_plan::{FramePlan, PlannedDraw};
-use crate::render::render_prepare::{PreparedDraw, PreparedDraws};
+use crate::render::render_prepare::{PrepareCx, PreparedDraw, PreparedDraws};
 use crate::render::render_screen_stages::{PreparedScreen, ScreenStages};
 use crate::render::render_stages::{FrameDesc, HookContext, StageDesc, StageKind, TargetRef};
 use crate::render::render_visibility_reach::ReachInstanceOrder;
@@ -110,7 +110,11 @@ pub(crate) fn finish(gpu: &Gpu, pool: &LoadPool, encoders: Vec<wgpu::CommandEnco
     let open: Vec<Mutex<Option<wgpu::CommandEncoder>>> = encoders.into_iter().map(|encoder| Mutex::new(Some(encoder))).collect();
     let closed = pool.map(&open, |encoder| {
         let encoder = encoder.lock().unwrap_or_else(PoisonError::into_inner).take()?;
-        Some(with_error_scope(gpu, || encoder.finish()).map_err(|error| error.to_string()))
+        let result = with_error_scope(gpu, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encoder.finish()))
+        });
+        Some(result.map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|panic| panic_detail(&*panic).to_string())))
     });
     let mut buffers = Vec::with_capacity(closed.len());
     let mut errors = Vec::new();
@@ -340,8 +344,7 @@ impl Recording<'_> {
     fn pass(&self, plan: &PassPlan, to: &mut Recorder<'_>) {
         // The graph refuses a frame whose stage attaches targets of different
         // sizes.
-        let Some([width, height, _]) = plan.targets().next().map(|target| self.targets[target].size) else { return };
-        let size = [width, height].map(|side| (side >> plan.color_mip).max(1));
+        let Some(size) = pass_size(plan, self.targets) else { return };
         let stages = stage_range(plan);
         // A copy before the first draw needs no pass before it, unless that is
         // what clears the target the copy is made from.
@@ -489,10 +492,7 @@ impl Recording<'_> {
             if late.as_ref().is_some_and(|late| !late(index)) {
                 continue;
             }
-            let scissor = draw.scissor.map_or(rect, |scissor| meet(scissor, rect));
-            if scissor[2] == 0 || scissor[3] == 0 {
-                continue;
-            }
+            let Some(scissor) = draw_scissor(rect, draw) else { continue };
             #[cfg(debug_assertions)]
             if full && scissor == rect && self.plan.stages[stage].draws.len() == 1
                 && let Some(reads) = &draw.texel_reads
@@ -533,6 +533,35 @@ impl Recording<'_> {
             to.stats.error(format!("{}: {why}", desc.id.name()));
         }
     }
+}
+
+/// Which prepared CE meshes reach `draw_indexed`. There is no late CE
+/// occlusion pass; the graph and the recorder's scissors give the exact list.
+pub(crate) fn submitted_meshes(cx: &PrepareCx<'_>, draws: &PreparedDraws, count: usize) -> Vec<bool> {
+    let mut submitted = vec![false; count];
+    for node in &cx.compiled.nodes {
+        let Node::Pass(pass) = node else { continue };
+        let Some(size) = pass_size(pass, cx.targets) else { continue };
+        for index in stage_range(pass) {
+            let rect = stage_rect(&cx.recipe.stages[index], size);
+            for draw in &draws.stages[index] {
+                if draw_scissor(rect, draw).is_some() {
+                    submitted[draw.ordinal] = true;
+                }
+            }
+        }
+    }
+    submitted
+}
+
+fn pass_size(plan: &PassPlan, targets: &[GpuTexture]) -> Option<[u32; 2]> {
+    let [width, height, _] = targets.get(plan.targets().next()?)?.size;
+    Some([width, height].map(|side| (side >> plan.color_mip).max(1)))
+}
+
+fn draw_scissor(rect: [u32; 4], draw: &PreparedDraw) -> Option<[u32; 4]> {
+    let scissor = draw.scissor.map_or(rect, |scissor| meet(scissor, rect));
+    (scissor[2] != 0 && scissor[3] != 0 && !draw.index_range.is_empty() && !draw.instance_range.is_empty()).then_some(scissor)
 }
 
 fn stage_range(plan: &PassPlan) -> Range<usize> {
