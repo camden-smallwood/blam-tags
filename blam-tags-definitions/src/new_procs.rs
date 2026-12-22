@@ -6,7 +6,7 @@
 //!
 //! Each proc ports one of the tools', cites its address, and lives with its
 //! type (`render_methods/render_method_definitions.rs` for the render-method
-//! subclasses), as the postprocess procs do ([`crate::postprocess`]).
+//! subclasses), as the weapon postprocess does in `WeaponDefinition::postprocess`.
 //! [`apply_new_procs`] is a separate step after `TagFile::new`, which builds
 //! the zero-filled tag.
 

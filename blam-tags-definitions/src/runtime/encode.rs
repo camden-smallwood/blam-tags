@@ -423,13 +423,13 @@ impl TagEncode for math::RealBounds {
 
 /// A decoded tag of some group, held without knowing its type
 /// (`decode_group`): it can show itself and write itself into a tag.
-pub trait TagGroupValue: std::any::Any + std::fmt::Debug {
+pub trait TagGroupValue: std::any::Any + std::fmt::Debug + Send + Sync {
     fn encode_root(&self, root: TagStructMut<'_>, game: GameId) -> EncodeReport;
     fn as_any(&self) -> &dyn std::any::Any;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
-impl<T: TagStructEncode + std::fmt::Debug + 'static> TagGroupValue for T {
+impl<T: TagStructEncode + std::fmt::Debug + Send + Sync + 'static> TagGroupValue for T {
     fn encode_root(&self, root: TagStructMut<'_>, game: GameId) -> EncodeReport {
         TagStructEncode::encode_root(self, root, game)
     }
