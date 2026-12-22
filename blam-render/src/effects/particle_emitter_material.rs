@@ -192,7 +192,11 @@ impl MaterialPasses for ParticleMaterial {
 
     fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
         for texture in &self.textures {
-            visit(texture, TextureKind::D2);
+            // Only a live Reach fog population uses this frame's table.
+            // EffectStage declares that read when it supplies the fog rows.
+            if texture.frame_target() != Some(TargetRef::Frame(TargetId::FogTable)) {
+                visit(texture, TextureKind::D2);
+            }
         }
     }
 

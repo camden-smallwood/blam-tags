@@ -262,6 +262,13 @@ impl ReachFrame {
         } else {
             targets.retain(|target| target.id != TargetId::FogTable);
         }
+        // Patchy fog has two entries on one material: the prepass writes
+        // both sheets, then the sorted draw reads them.
+        if stages.iter().any(|stage| stage.id == StageId::PatchyFogLayers) {
+            for stage in stages.iter_mut().filter(|stage| stage.id == StageId::Transparents) {
+                stage.reads.extend([TargetId::PatchyOpticalDepth, TargetId::PatchyColor].map(|id| (TargetRef::Frame(id), Read::Sample)));
+            }
+        }
         // The shadow feature clears the mask even when shadows are hidden.
         // Only recipes that include that feature bind it in the lit passes.
         if targets.iter().any(|target| target.id == TargetId::ShadowMask) {

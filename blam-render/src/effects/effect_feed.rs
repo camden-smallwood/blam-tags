@@ -516,7 +516,7 @@ impl EffectLayer {
             let fog_table = matches!(&effects.terms.fog, ParticleFog::Reach(_));
             let mut stage = stage_with_effects(stage, effects);
             if fog_table {
-                stage.reads.push((TargetRef::Frame(TargetId::FogTable), Read::Material));
+                stage.reads.push((TargetRef::Frame(TargetId::FogTable), Read::Sample));
             }
             if game == Some(GameId::Halo2)
                 && let StageKind::Draw(draw) = &mut stage.kind

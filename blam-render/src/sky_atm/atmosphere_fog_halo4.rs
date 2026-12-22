@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use blam_shade::shader_library::PassRequest;
 use blam_shade::shader_library::engine_shaders::{EngineShaderId, HALO4_SCREEN_ATMOSPHERIC_FOG};
-use blam_sim::render::render_view::{Mat4, View, invert, mat_vec};
+use blam_sim::render::render_view::{View, invert, mat_vec};
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_sim::sky_atm::atmosphere::{fog_view, setting_weights};
 use blam_sim::sky_atm::atmosphere_fog_halo4::{FogTables, Halo4ScreenFogConstants};
@@ -108,7 +108,10 @@ impl H4ScreenFog {
             camera_position(view),
         ];
         if let Some(matrix) = invert(&view.view_projection()) {
-            values.push((None, "ps_view_transform_inverse", OverrideValue::Matrix(flat(matrix))));
+            // The HLSL matrix's rows are GLSL columns. The shader transposes
+            // the uniform before multiplying the stored clip position.
+            let rows = std::array::from_fn(|i| matrix[i % 4][i / 4]);
+            values.push((None, "ps_view_transform_inverse", OverrideValue::Matrix(rows)));
         }
         StageDesc {
             targets: TargetSet { color: vec![TargetRef::Hdr], depth: tested.then_some(TargetRef::Depth), inputs: Vec::new() },
@@ -208,10 +211,6 @@ fn fog_state(table: bool) -> PassState {
 }
 
 pub(super) type FogValues = Vec<(Option<u32>, &'static str, OverrideValue)>;
-
-pub(crate) fn flat(matrix: Mat4) -> [f32; 16] {
-    std::array::from_fn(|i| matrix[i / 4][i % 4])
-}
 
 pub(crate) fn fog_layout() -> VertexLayout {
     VertexLayout {

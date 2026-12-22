@@ -25,6 +25,17 @@ fn the_screen_fog_variants_follow_the_sample_and_its_bias() {
     let StageKind::Draw(draw) = gated.kind else { panic!("fog draw") };
     let values = &draw.overrides.as_ref().expect("screen fog constants").values;
     assert!(values.contains(&(None, "vs_near_fog_projected_depth", OverrideValue::Vec4([0.25; 4]))));
+    let inverse = values.iter().find_map(|(_, name, value)| match (*name, value) {
+        ("ps_view_transform_inverse", OverrideValue::Matrix(rows)) => Some(rows),
+        _ => None,
+    }).expect("inverse view-projection");
+    let world = [1.0, 2.0, 3.0, 1.0];
+    let clip = mat_vec(&view.view_projection(), world);
+    // The translated shader transposes the uniform, then multiplies by clip.
+    for (row, expected) in inverse.as_chunks::<4>().0.iter().zip(world) {
+        let actual = row.iter().zip(clip).map(|(a, b)| a * b).sum::<f32>();
+        assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+    }
     assert_eq!(fog.apply_stage(&view, APPLY_ENTRIES[0], 15.0).targets.depth, None);
 }
 

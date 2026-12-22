@@ -29,7 +29,7 @@ use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
 use crate::render_methods::material_build::request_ahead;
 use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialSort, MaterialTexture, PassRef, SortLayer, VertexKind};
 use crate::render_methods::shader_pass::ShaderPass;
-use crate::sky_atm::atmosphere_fog_halo4::{engine_texture, flat, fog_layout, screen_material, screen_row, screen_stage};
+use crate::sky_atm::atmosphere_fog_halo4::{engine_texture, fog_layout, screen_material, screen_row, screen_stage};
 
 const SHEETS: EntryName = EntryName("halo4_patchy_prepass");
 const OPTICAL: TargetRef = TargetRef::Frame(TargetId::PatchyOpticalDepth);
@@ -201,7 +201,7 @@ fn proj_to_world_relative(view: &View) -> Option<[f32; 16]> {
             column[axis] -= eye * column[3];
         }
     }
-    Some(flat(matrix))
+    Some(std::array::from_fn(|i| matrix[i / 4][i % 4]))
 }
 
 fn patchy_values(c: &PatchyConstants) -> Vec<(Option<u32>, &'static str, OverrideValue)> {
