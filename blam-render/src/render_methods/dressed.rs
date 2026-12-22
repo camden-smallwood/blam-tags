@@ -59,6 +59,7 @@ pub(crate) struct DressedPass {
     entry: EntryName,
     vertex: VertexKind,
     pass: PassRef,
+    original: PassRef,
     patches: Patches,
 }
 
@@ -122,9 +123,10 @@ impl Dressed {
                 vertices.extend([VertexKind::World, VertexKind::Rigid, VertexKind::Skinned]);
             }
             for vertex in vertices {
-                if let Some(pass) = self.dressed_pass(entry, vertex) {
+                if let Some(original) = self.inner.pass(inner, vertex) {
+                    let pass = self.with_state(entry, original.clone());
                     let patches = self.patches(&pass);
-                    made.push(DressedPass { entry, vertex, pass, patches });
+                    made.push(DressedPass { entry, vertex, pass, original, patches });
                 }
             }
         }
@@ -154,21 +156,27 @@ impl Dressed {
         }
     }
 
-    fn dressed_pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let pass = self.inner.pass(self.inner_entry(entry)?, vertex)?;
-        let Some(change) = self.state else { return Some(pass) };
+    fn original_draw<'a>(&'a self, draw: &DrawContext<'a>) -> DrawContext<'a> {
+        // The inner material may select bindings by pass identity. World
+        // and rigid entries can have the same layout and different bindings.
+        let original = self.made.iter().find(|known| Arc::ptr_eq(&known.pass, draw.pass));
+        DrawContext { pass: original.map_or(draw.pass, |known| &known.original), ..*draw }
+    }
+
+    fn with_state(&self, entry: EntryName, pass: PassRef) -> PassRef {
+        let Some(change) = self.state else { return pass };
         let state = change(entry, pass.state.clone());
         if state == pass.state {
-            return Some(pass);
+            return pass;
         }
-        Some(Arc::new(Pass {
+        Arc::new(Pass {
             vertex: pass.vertex.clone(),
             fragment: pass.fragment.clone(),
             layout: pass.layout,
             interface: pass.interface.clone(),
             state,
             rows: pass.rows,
-        }))
+        })
     }
 
     fn patches(&self, pass: &Pass) -> Patches {
@@ -328,7 +336,7 @@ impl MaterialPasses for Dressed {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         match self.made.iter().find(|known| known.entry == entry && known.vertex == vertex) {
             Some(known) => Some(known.pass.clone()),
-            None => self.dressed_pass(entry, vertex),
+            None => self.inner.pass(self.inner_entry(entry)?, vertex).map(|pass| self.with_state(entry, pass)),
         }
     }
 
@@ -387,8 +395,10 @@ impl MaterialPasses for Dressed {
 
     fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
         let Some(inner) = self.inner_entry(entry) else { return };
+        let outer = draw.pass;
+        let draw = &self.original_draw(draw);
         let Some(overrides) = self.overrides.as_deref() else { return self.inner.bind(inner, draw, out) };
-        let patches = self.patches_of(draw.pass);
+        let patches = self.patches_of(outer);
         if patches.values.is_empty() && patches.textures.is_empty() {
             return with_roles(overrides, draw, |draw| self.inner.bind(inner, draw, out));
         }
@@ -403,8 +413,10 @@ impl MaterialPasses for Dressed {
 
     fn bind_draw(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
         let Some(inner) = self.inner_entry(entry) else { return };
+        let outer = draw.pass;
+        let draw = &self.original_draw(draw);
         let Some(overrides) = self.overrides.as_deref() else { return self.inner.bind_draw(inner, draw, out) };
-        let patches = self.patches_of(draw.pass);
+        let patches = self.patches_of(outer);
         let names = if patches.values.iter().any(|patch| patch.block == BlockLifetime::Draw) { names_of(&*self.inner, draw.pass) } else { None };
         let Some(size) = names.and_then(|names| names.block(BlockLifetime::Draw).map(|block| block.size)) else {
             return with_roles(overrides, draw, |draw| self.inner.bind_draw(inner, draw, out));

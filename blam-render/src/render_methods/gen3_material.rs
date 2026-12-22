@@ -1599,6 +1599,14 @@ impl Gen3Material {
         let plans = || self.entries.iter().filter(|plan| plan.spec.entry == entry);
         plans()
             .find(|plan| Arc::ptr_eq(&plan.pass, draw.pass))
+            // A dressed pass can replace the render state while retaining
+            // the shader pair. Reach world and rigid vertices share a layout
+            // but can have different texture and uniform assignments.
+            .or_else(|| plans().find(|plan| {
+                plan.pass.layout == draw.pass.layout
+                    && plan.pass.vertex.id() == draw.pass.vertex.id()
+                    && plan.pass.fragment.as_ref().map(|stage| stage.id()) == draw.pass.fragment.as_ref().map(|stage| stage.id())
+            }))
             .or_else(|| plans().find(|plan| plan.pass.layout == draw.pass.layout))
             .or_else(|| plans().next())
     }
