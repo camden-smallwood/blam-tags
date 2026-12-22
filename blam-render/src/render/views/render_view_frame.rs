@@ -432,7 +432,14 @@ impl ViewExposure {
             return ExposureValue { value: stops.exp2(), stops, settled: true };
         }
         let Some(rule) = &mut self.rule else { return self.value };
-        self.measured.extend(moment.measured);
+        if !self.adapts && !moment.shown {
+            // The initial search needs the reading at the current stop.
+            self.measured.extend(moment.measured);
+        } else if let Some(last) = moment.measured.into_iter().rev().find(|reading| reading.intensity.is_finite() && reading.at.is_finite()) {
+            // Only the newest sample participates in an adaptation tick.
+            self.measured.clear();
+            self.measured.push(last);
+        }
         // The rule needs the camera effects, which the first frame brings.
         let Some(last) = moment.last else { return self.value };
         if moment.studio.is_some() {

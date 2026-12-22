@@ -323,7 +323,17 @@ impl RenderWorld {
             (None, WorldKind::Level) => None,
         };
         let effects = last.as_deref().map(|last| &last.game);
-        let exposure = state.exposure.step(ExposureMoment { now: Instant::now(), shown, advanced, measured, studio, last: effects });
+        // A paused pane can submit the same picture again to drain GPU
+        // readbacks. Its initial exposure has already converged; feeding the
+        // quantized meter back into that picture would keep it moving forever.
+        let revision = self.revision();
+        let changed = last.as_ref().is_none_or(|frame| {
+            frame.clock != self.clock || frame.revision != revision || frame.view != input.view
+                || frame.layers != input.layers || frame.only != input.only
+        });
+        let exposure = state.exposure.step(ExposureMoment {
+            now: Instant::now(), shown, advanced: advanced && changed, measured, studio, last: effects,
+        });
         let dt = match &last {
             Some(_) => (self.stepped - state.stepped).clamp(0.0, LONGEST_VIEW_STEP) as f32,
             None => self.last_step,
@@ -339,7 +349,7 @@ impl RenderWorld {
         let stages = self.game.frame(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps });
         ViewFrame {
             world: self.id,
-            revision: self.revision(),
+            revision,
             app_frame: input.app_frame,
             view: input.view,
             clock: self.clock,

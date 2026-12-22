@@ -397,6 +397,11 @@ impl Halo4Frame {
         }
         let mut stages = list.finish();
         sort_effects_with_geometry(&mut stages);
+        // With fog hidden there is no table producer. Transparent shaders
+        // must use their empty extern in that case, even on a foggy BSP.
+        if !stages.iter().any(|stage| stage.id == StageId::FogTable) {
+            targets.retain(|target| target.id != TargetId::FogTable);
+        }
         read_earlier_pictures(&mut stages);
         FrameDesc {
             targets,
