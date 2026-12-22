@@ -1,11 +1,9 @@
 //! A sheet's grid, links, pins and spheres.
 
-use crate::objects::cloth::rules::ClothGame;
+use crate::objects::cloth::rules::ClothRules;
 use blam_tags::math::real_math::distance;
 use crate::objects::cloth::wind::turned_about;
-use crate::objects::cloth::cross;
-use crate::objects::cloth::dot;
-use crate::objects::cloth::unit_or_unchanged;
+use blam_tags::math::real_math::{cross, dot, unit_or_unchanged};
 
 /// `wind_exclude_from_pole`: `z` is cut off, and the rest shares what remains.
 pub fn held_from_straight_up(vector: [f32; 3], angle: f32) -> [f32; 3] {
@@ -41,8 +39,8 @@ pub fn away_from_pole(pole: [f32; 3], angle: f32, vector: [f32; 3]) -> [f32; 3] 
 /// The grid [`flag_grid`] builds from a tag's: the longer side gives way to
 /// the game's vertex limit. Everything addressing the sheet's vertices by row
 /// and column (the pins) has to use this, not the tag's own size.
-pub fn grid_size(size: [usize; 2], game: ClothGame) -> [usize; 2] {
-    let most = game.rules().most_vertices;
+pub fn grid_size(size: [usize; 2], rules: &ClothRules) -> [usize; 2] {
+    let most = rules.most_vertices;
     let [mut wide, mut high] = size;
     if wide * high > most {
         if high > wide {
@@ -61,10 +59,9 @@ pub fn grid_size(size: [usize; 2], game: ClothGame) -> [usize; 2] {
 pub fn flag_grid(
     size: [usize; 2],
     spacing: [f32; 2],
-    game: ClothGame,
+    rules: &ClothRules,
 ) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<usize>) {
-    let rules = game.rules();
-    let [wide, high] = grid_size(size, game);
+    let [wide, high] = grid_size(size, rules);
     let (mut places, mut uvs, mut indices) = (Vec::new(), Vec::new(), Vec::new());
     if wide < 2 || high < 2 {
         return (places, uvs, indices);
@@ -102,29 +99,21 @@ pub struct ClothLink {
     pub length: f32,
 }
 
-/// Where the link between `a` and `b` is, either way round.
-#[cfg(any(test, feature = "test-support"))]
-pub fn find_link(links: &[ClothLink], a: usize, b: usize) -> Option<usize> {
-    links
-        .iter()
-        .position(|link| link.ends == [a, b] || link.ends == [b, a])
-}
-
 /// The links as they are made, in order (relaxation runs them in it), with
 /// each pair of ends kept beside them so asking for one is not a scan.
 #[derive(Default)]
-pub struct LinkSet {
-    pub links: Vec<ClothLink>,
-    pub by_ends: std::collections::HashMap<[usize; 2], usize>,
+struct LinkSet {
+    links: Vec<ClothLink>,
+    by_ends: std::collections::HashMap<[usize; 2], usize>,
 }
 
 impl LinkSet {
-    pub fn find(&self, a: usize, b: usize) -> Option<usize> {
+    fn find(&self, a: usize, b: usize) -> Option<usize> {
         self.by_ends.get(&[a.min(b), a.max(b)]).copied()
     }
 
     /// `cloth_add_link`.
-    pub fn add(&mut self, places: &[[f32; 3]], a: usize, b: usize) {
+    fn add(&mut self, places: &[[f32; 3]], a: usize, b: usize) {
         self.by_ends.entry([a.min(b), a.max(b)]).or_insert(self.links.len());
         self.links.push(ClothLink {
             ends: [a, b],
@@ -134,7 +123,7 @@ impl LinkSet {
 
     /// `cloth_add_link_if_short`: what stiffens the sheet, up to
     /// `longest_rod` of the link it grew from.
-    pub fn add_short(&mut self, places: &[[f32; 3]], longest: f32, a: usize, b: usize, scale: f32) {
+    fn add_short(&mut self, places: &[[f32; 3]], longest: f32, a: usize, b: usize, scale: f32) {
         if a != b
             && self.find(a, b).is_none()
             && longest >= distance(places[a], places[b]) * scale
@@ -197,33 +186,24 @@ pub fn generate_links(
 
 /// What pins the sheet: a vertex to a marker.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ClothPin {
+pub(super) struct ClothPin {
     pub vertex: usize,
     pub node: usize,
     pub position: [f32; 3],
-}
-
-/// A marker that the sheet stays out of.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ClothSphere {
-    pub node: usize,
-    pub position: [f32; 3],
-    pub radius: f32,
 }
 
 /// `cloth_setup_attachments`: the markers in order along an axis, first to the
 /// sheet's first corner and last to the far one of its first column. Reach
 /// takes ten markers to the others' six, and pins no secondary: it would pin
 /// the last vertex to a marker slot that is never filled.
-pub fn cloth_pins(
+pub(super) fn cloth_pins(
     mut markers: Vec<(usize, [f32; 3])>,
     secondary: Option<(usize, [f32; 3])>,
     size: [usize; 2],
     vertex_count: usize,
     top: bool,
-    game: ClothGame,
+    rules: &ClothRules,
 ) -> Vec<ClothPin> {
-    let rules = game.rules();
     let most = rules.most_attachments;
     // The game's result is undefined, and no kit tag sets one. [inferred]
     let secondary = secondary.filter(|_| rules.pins_secondary);

@@ -3,26 +3,21 @@
 //! Read from the Xbox 360 build's symbols; what tool's postprocess
 //! (`sub_5251C0`) fills in for the game is filled in here.
 
-use crate::tag_files::tag_loader::TagLoader;
-use crate::objects::object_markers_halo1::CeObjectMarkers;
-use crate::objects::widgets_halo1::AntennaQuad;
-use crate::objects::widgets_halo1::Image;
-use blam_tags::bitmap::SamplerKind;
-use crate::objects::widgets_halo1::ViewFrame;
-use crate::objects::widgets_halo1::argb;
-use crate::objects::widgets_halo1::dot;
-use crate::objects::widgets_halo1::elements;
-use crate::objects::widgets_halo1::function_slot_of;
-use crate::objects::widgets_halo1::has_flag;
-use crate::objects::widgets_halo1::posed_on;
-use crate::objects::widgets_halo1::rgb_colors_interpolate_halo1;
-use crate::objects::widgets_halo1::RgbInterpolation;
-use blam_tags::bitmap::BitmapDefinition;
-use blam_tags::{TagFile, TagStruct};
 use std::sync::Arc;
 
+use blam_tags::bitmap::BitmapHeader;
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
+use blam_tags::math::real_math::dot;
+use blam_tags::TagStruct;
+use crate::effects::classic_effects::{CeSprite, CeSpriteLook};
+use crate::objects::antennas::reference;
+use crate::render::render_view::ViewFrame;
+use crate::tag_files::runtime_tag::BuildContext;
+use crate::tag_files::tag_fields::function_slot_of;
+use super::{SpriteAt, additive};
+
 /// One of `frames`, as tool leaves it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightVolumeFrame {
     pub offset: f32,
     pub offset_exponent: f32,
@@ -36,13 +31,9 @@ pub struct LightVolumeFrame {
 }
 
 /// A `light_volume` widget at the first marker of its name.
-#[derive(Debug, Clone)]
-pub struct CeLightVolume {
-    /// Which object's functions drive it; 0 is the opened.
-    pub object: u8,
-    pub node: usize,
-    pub position: [f32; 3],
-    pub forward: [f32; 3],
+#[derive(Debug, Clone, PartialEq)]
+pub struct CeLightVolumeDefinition {
+    pub marker: String,
     pub fade: [f32; 2],
     /// Perpendicular and parallel.
     pub brightness: [f32; 2],
@@ -52,7 +43,8 @@ pub struct CeLightVolume {
     /// `light_volume_interpolate_frames` lerps the first frame with itself,
     /// so the first is the one that draws.
     pub frame: LightVolumeFrame,
-    pub image: Arc<Image>,
+    pub look: Arc<CeSpriteLook>,
+    pub image: u16,
 }
 
 pub fn one_if_unset(value: f32) -> f32 {
@@ -68,53 +60,30 @@ pub fn read_frame(frame: TagStruct<'_>) -> LightVolumeFrame {
         radius: [real("radius hither"), real("radius yon")],
         radius_exponent: one_if_unset(real("radius exponent")),
         colors: [
-            argb(frame, "tint color hither"),
-            argb(frame, "tint color yon"),
+            frame.argb("tint color hither"),
+            frame.argb("tint color yon"),
         ],
         color_exponent: one_if_unset(real("tint color exponent")),
         brightness_exponent: one_if_unset(real("brightness exponent")),
     }
 }
 
-/// The first image of a bitmap's sequence `sequence`, the first image where
-/// it has no such sequence.
-pub fn sequence_first_image(bitmap: &TagFile, sequence: usize) -> usize {
-    BitmapDefinition::from_tag(bitmap)
-        .sequences
-        .get(sequence)
-        .map_or(0, |sequence| sequence.first_bitmap_index.max(0) as usize)
-}
-
-pub fn read_light_volume(
-    reader: &TagLoader,
-    path: &str,
-    owner: u8,
-    markers: &CeObjectMarkers,
-) -> Option<CeLightVolume> {
-    let tag = reader.load(path, "light_volume", *b"mgs2").ok()?;
-    let root = tag.root();
-    let frame = read_frame(*elements(root, "frames").first()?);
+pub(super) fn read_light_volume(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<CeLightVolumeDefinition> {
+    let frame = read_frame(*root.elements("frames").first()?);
     let count = root.read_int_any("count").unwrap_or(0).max(0) as usize;
     if count == 0 {
         return None;
     }
-    let name = root.read_string("attachment marker").unwrap_or_default();
-    // `light_volume_submit` reads the first slot, the origin when the marker
-    // is not found.
-    let at = markers.get(&name, 1).first();
-    let (node, position, forward) = (at.node, at.position, at.forward());
+    let marker = root.read_string("attachment marker").unwrap_or_default();
     // `rasterizer_widget_set_texture`: no map is the globals' `glow`.
-    let image = match root
-        .read_tag_ref_path("map")
-        .filter(|path| !path.is_empty())
-    {
-        Some(map) => {
-            let bitmap = reader.load(&map, "bitmap", *b"bitm").ok()?;
-            let sequence = root.read_int_any("sequence index").unwrap_or(0).max(0) as usize;
-            let index = sequence_first_image(&bitmap, sequence);
-            Arc::new(reader.decode_image(&map, SamplerKind::Texture2D, index)?)
-        }
-        None => crate::render::rasterizer_glow::read_glow(reader)?,
+    let (bitmap, image) = if let Some(bitmap) = reference(root, "map") {
+        let header = cx.noted(cx.runtime::<BitmapHeader>(&bitmap, &()))?;
+        let sequence = root.read_int_any("sequence index").unwrap_or(0).max(0) as usize;
+        let image = header.sequences.get(sequence).map_or(0, |sequence| sequence.first_bitmap_index as u16);
+        (bitmap, image)
+    } else {
+        let glow = crate::render::rasterizer_glow::read_glow(cx)?;
+        (glow.bitmap, glow.image as u16)
     };
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
     let mut brightness = [
@@ -125,62 +94,29 @@ pub fn read_light_volume(
         brightness = [1.0; 2];
     }
     let source_slot = function_slot_of(root, "brightness scale source");
-    Some(CeLightVolume {
-        object: owner,
-        node,
-        position,
-        forward,
+    Some(CeLightVolumeDefinition {
+        marker,
         fade: [real("near fade distance"), real("far fade distance")],
         brightness,
         source: source_slot,
         count,
         interpolation: RgbInterpolation {
-            hsv: has_flag(root, "flags", "interpolate color in hsv"),
-            long_way: has_flag(root, "flags", "...more colors"),
+            hsv: root.has_flag("flags", "interpolate color in hsv"),
+            long_way: root.has_flag("flags", "...more colors"),
         },
         frame,
+        look: additive(bitmap, true),
         image,
     })
 }
 
-/// The light volumes among `object`'s widgets.
-pub fn read_ce_light_volumes(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &CeObjectMarkers,
-) -> Vec<CeLightVolume> {
-    crate::objects::widgets_halo1::ce_widget_paths(object, *b"mgs2")
-        .into_iter()
-        .filter_map(|path| read_light_volume(reader, &path, owner, markers))
-        .collect()
-}
-
-impl crate::objects::object_functions::object_functions_halo1::ReadsOutputs for CeLightVolume {
-    fn object(&self) -> u8 {
-        self.object
-    }
-    fn outputs_read(&self) -> Vec<usize> {
-        self.source.into_iter().collect()
-    }
-}
-
-impl CeLightVolume {
-    /// Where its marker is, which `light_volume_submit` sorts it by.
-    pub fn marker(&self, bones: Option<&[[f32; 4]]>) -> [f32; 3] {
-        posed_on(self.node, self.position, self.forward, bones).0
-    }
-
+impl CeLightVolumeDefinition {
     /// `light_volume_submit` and `light_volume_render`: sprites along the
     /// marker, brighter as it faces the camera the way the tag says.
-    pub fn quads(
-        &self,
-        outputs: &[f32; 4],
-        active: [bool; 4],
-        bones: Option<&[[f32; 4]]>,
-        view: &ViewFrame,
-    ) -> Vec<AntennaQuad> {
-        let (origin, forward) = posed_on(self.node, self.position, self.forward, bones);
+    pub(super) fn quads(
+        &self, outputs: &[f32; 4], active: [bool; 4], origin: [f32; 3], forward: [f32; 3],
+        view: &ViewFrame, sprite: &SpriteAt<'_>, out: &mut Vec<CeSprite>,
+    ) {
         let length = dot(forward, forward).sqrt().max(0.0001);
         let forward = forward.map(|axis| axis / length);
         let value = self.source.map(|slot| outputs[slot]);
@@ -192,7 +128,7 @@ impl CeLightVolume {
         let mut fade = 1.0;
         if far > 0.0 {
             if depth >= far {
-                return Vec::new();
+                return;
             }
             fade = ((depth - far) / (near - far)).clamp(0.0, 1.0);
         }
@@ -212,7 +148,7 @@ impl CeLightVolume {
             || (hither[3] <= 0.0 && yon[3] <= 0.0)
             || (frame.radius[0] <= 0.0 && frame.radius[1] <= 0.0)
         {
-            return Vec::new();
+            return;
         }
         let last = (self.count - 1).max(1) as f32;
         // The draw's stack colour each point interpolates into: a hue of
@@ -221,8 +157,7 @@ impl CeLightVolume {
         // `light_volume_render`'s [inferred]); undefined before the first,
         // black here.
         let mut held = [0.0; 3];
-        (0..self.count)
-            .map(|at| {
+        out.extend((0..self.count).map(|at| {
                 let mut x = at as f32 / last;
                 if frame.offset_exponent != 1.0 {
                     x = x.powf(frame.offset_exponent);
@@ -264,16 +199,12 @@ impl CeLightVolume {
                     });
                     [place[0], place[1], place[2], u, v]
                 };
-                AntennaQuad {
-                    corners: [
+                sprite.quad([
                         corner(0.0, 1.0),
                         corner(1.0, 1.0),
                         corner(0.0, 0.0),
                         corner(1.0, 0.0),
-                    ],
-                    color: [rgb[0], rgb[1], rgb[2], alpha.clamp(0.0, 1.0)],
-                }
-            })
-            .collect()
+                    ], [rgb[0], rgb[1], rgb[2], alpha.clamp(0.0, 1.0)])
+            }));
     }
 }

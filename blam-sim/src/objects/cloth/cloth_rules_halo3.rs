@@ -1,13 +1,7 @@
 //! Halo 3's and ODST's cloth rules.
 
 use crate::game::game_rules::MCC_TICK_RATE;
-use crate::objects::cloth::ClothRules;
-use crate::objects::cloth::ClothSheetBasis;
-use crate::objects::cloth::ClothWind;
-use crate::objects::cloth::MOST_ATTACHMENTS;
-use crate::objects::cloth::MOST_ITERATIONS;
-use crate::objects::cloth::MOST_PASSES;
-use crate::objects::cloth::MOST_VERTICES;
+use super::rules::{ClothRules, ClothSheetBasis, ClothWind, MOST_ATTACHMENTS, MOST_ITERATIONS, MOST_PASSES, MOST_VERTICES};
 
 pub const CLOTH: ClothRules = ClothRules {
     tick_rate: MCC_TICK_RATE,
@@ -23,9 +17,10 @@ pub const CLOTH: ClothRules = ClothRules {
     most_iterations: MOST_ITERATIONS,
     most_passes: MOST_PASSES,
     settles_new_sheet: false,
-    wind: ClothWind::OneShared,
+    wind: ClothWind::Level,
     relaxes_by_pull: false,
     normals_carry_over: false,
     back_normal_sign: 1.0,
     derives_binormal: false,
+    distance_cadence: true,
 };

@@ -247,6 +247,16 @@ impl ParticleFlock {
 
     fn avoidance_normal(&self, particle: &Particle, state: &ParticleState, space: &ParticleSpace<'_>) -> Option<[f32; 3]> {
         let distance = self.avoidance.as_ref()?.scalar(state);
+        if self.avoidance_stored_coordinates {
+            // `sub_14005EFA0` leaves a short velocity unchanged. Even zero or
+            // negative avoidance distance is passed to the collision query.
+            let speed = length(particle.velocity);
+            let along = if speed >= 0.0001 { scaled(particle.velocity, speed.recip()) } else { particle.velocity };
+            return space.around.halo3_swarm_normal(particle.position, scaled(along, distance));
+        }
+        if !space.is_world() {
+            return None;
+        }
         let test = SurfaceTest {
             structure: true,
             media: false,
@@ -255,16 +265,6 @@ impl ParticleFlock {
             ignore: None,
             two_sided: false,
         };
-        if self.avoidance_stored_coordinates {
-            // `sub_14005EFA0` leaves a short velocity unchanged. Even zero or
-            // negative avoidance distance is passed to the collision query.
-            let speed = length(particle.velocity);
-            let along = if speed >= 0.0001 { scaled(particle.velocity, speed.recip()) } else { particle.velocity };
-            return space.around.first_hit(particle.position, scaled(along, distance), &test).map(|hit| hit.normal);
-        }
-        if !space.is_world() {
-            return None;
-        }
         let ahead = scaled(clamped_unit(particle.velocity), distance);
         space.contact(particle.position, ahead, &test).map(|contact| contact.normal)
     }

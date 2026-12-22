@@ -1,136 +1,65 @@
 //! A Halo CE flag's cloth as model geometry (`flag_tesselate_region`): the tag read, its cells
 //! tessellated and appended to the model.
 
-use blam_tags::{TagFile, TagStruct};
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::object_block;
-use crate::models::models::RenderModelLayer;
-use crate::models::models::LoadedRenderModel;
-use crate::models::models::RenderModelBatch;
-use crate::models::models::RenderModelMaterial;
-use crate::models::render_model_markers::RenderModelPreviewRegion;
-use crate::models::models::RenderModelVertex;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::objects::object_markers_halo1::CeObjectMarkers;
-use crate::physics::point_physics::PointPhysics;
-use crate::tag_files::tag_options_halo1::CeOption;
 use super::*;
+use crate::objects::antennas::{own_reference, reference};
+use crate::objects::cloth::ClothDefinition;
+use crate::tag_files::runtime_tag::BuildContext;
+use crate::tag_files::tag_options_halo1::CeOption;
+use blam_tags::TagStruct;
 
-pub fn read_flag(
-    reader: &TagLoader,
-    path: &str,
-    owner: u8,
-    markers: &CeObjectMarkers,
-    preview: &mut LoadedRenderModel,
-) -> Option<CeFlagAt> {
-    let tag = reader.load(path, "flag", *b"flag").ok()?;
-    let root = tag.root();
-    let width = root.read_int_any("width").unwrap_or(0);
-    let height = root.read_int_any("height").unwrap_or(0);
-    // `flag_new`: one too big, or with no blue shader, does nothing.
-    let blue = root
-        .read_tag_ref_with_group("blue flag shader")
-        .filter(|(_, path)| !path.is_empty());
-    // Fewer than two points a side would have no cells; the game divides by zero.
-    if width * height >= 225 || !(2..40).contains(&width) || height < 2 {
+pub(crate) fn read_flag(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<ClothDefinition> {
+    let width = usize::try_from(root.read_int_any("width")?).ok()?;
+    let height = usize::try_from(root.read_int_any("height")?).ok()?;
+    if !(2..40).contains(&width) || height < 2 || width.checked_mul(height)? >= 225 {
         return None;
     }
-    let blue = blue?;
-    // `flag_render_proper`: the red shader for an object of team 0, else
-    // blue; the preview's object has no team.
-    let (shader_group, shader_path) = root
-        .read_tag_ref_with_group("red flag shader")
-        .filter(|(_, path)| !path.is_empty())
-        .unwrap_or(blue);
-    let physics_path = root
-        .read_tag_ref_path("physics")
-        .filter(|path| !path.is_empty())?;
-    let physics = reader.load(&physics_path, "point_physics", *b"pphy").ok()?;
-    let attachments: Vec<FlagAttachment> = elements(root, "attachment points")
-        .iter()
-        .map(|point| {
-            let name = point.read_string("marker name").unwrap_or_default();
-            // `flag_update_attachment` reads the first slot, the origin when
-            // the marker is not found.
-            let at = markers.get(&name, 1).first();
-            let (node, position) = (at.node, at.position);
-            FlagAttachment {
-                height_to_next: point.read_int_any("height_to_next_attachment").unwrap_or(0) as i32,
-                node,
-                position,
-            }
-        })
-        .collect();
-    if attachments.is_empty() {
-        return None;
-    }
-    let (width, height) = (width as usize, height as usize);
+    let blue = reference(root, "blue flag shader")?;
+    let red = reference(root, "red flag shader");
+    let shader = red.clone().unwrap_or_else(|| blue.clone());
+    let physics = cx.noted(cx.runtime::<PointPhysicsDefinition>(root.reference("physics")?, &()))?;
+    let attachments: Vec<_> = root.elements("attachment points").iter().map(|point| (
+        point.read_int_any("height_to_next_attachment").unwrap_or(0) as i32,
+        point.read_string("marker name").unwrap_or_default(),
+    )).collect();
+    let attach_marker = attachments.first()?.1.clone();
     let cells = cell_shapes(root, width, height, &attachments);
-    let first_vertex = preview.vertices.len();
-    let index_start = preview.indices.len() as u32;
-    // `flag_render_proper`: u across the width, v down the height.
-    preview.vertices.extend((0..width).flat_map(|x| {
-        (0..height).map(move |y| RenderModelVertex {
-            texcoord: [
-                x as f32 / (width - 1) as f32,
-                y as f32 / (height - 1) as f32,
-            ],
-            ..Default::default()
-        })
-    }));
-    let at = |x: usize, y: usize| (first_vertex + x * height + y) as u32;
-    for x in 0..width - 1 {
-        for y in 0..height - 1 {
-            let triangles: &[[(usize, usize); 3]] = match cells[x * (height - 1) + y] {
-                CellShape::Whole => &[
-                    [(x, y), (x + 1, y), (x, y + 1)],
-                    [(x, y + 1), (x + 1, y), (x + 1, y + 1)],
-                ],
-                CellShape::NoBottomRight => &[[(x, y), (x, y + 1), (x + 1, y)]],
-                CellShape::NoTopRight => &[[(x, y), (x, y + 1), (x + 1, y + 1)]],
-                CellShape::NoBottomLeft => &[[(x, y), (x + 1, y + 1), (x + 1, y)]],
-                CellShape::NoTopLeft => &[[(x, y + 1), (x + 1, y + 1), (x + 1, y)]],
-                CellShape::Empty => &[],
-            };
-            for triangle in triangles {
-                preview
-                    .indices
-                    .extend(triangle.iter().map(|&(x, y)| at(x, y)));
+    let real = |name| root.read_real(name).unwrap_or(0.0);
+    let cell = [real("cell width"), real("cell height")];
+    let mut places = Vec::with_capacity(width * height);
+    let mut uvs = Vec::with_capacity(width * height);
+    let mut indices = Vec::new();
+    for x in 0..width {
+        for y in 0..height {
+            places.push([x as f32 * cell[0], 0.0, -(y as f32) * cell[1]]);
+            uvs.push([x as f32 / (width - 1) as f32, y as f32 / (height - 1) as f32]);
+            if x + 1 == width || y + 1 == height {
+                continue;
+            }
+            let (tl, tr, bl, br) = ((x * height + y) as u32, ((x + 1) * height + y) as u32,
+                (x * height + y + 1) as u32, ((x + 1) * height + y + 1) as u32);
+            match cells[x * (height - 1) + y] {
+                CellShape::Whole => indices.extend([tl, tr, bl, bl, tr, br]),
+                CellShape::NoBottomRight => indices.extend([tl, bl, tr]),
+                CellShape::NoTopRight => indices.extend([tl, bl, br]),
+                CellShape::NoBottomLeft => indices.extend([tl, br, tr]),
+                CellShape::NoTopLeft => indices.extend([bl, br, tr]),
+                CellShape::Empty => {}
             }
         }
     }
-    preview.materials.push(RenderModelMaterial {
-        shader_path,
-        shader_group,
-        object: owner,
-        ..Default::default()
-    });
-    let name = path.rsplit('\\').next().unwrap_or(path).to_owned();
-    let permutation = "flag".to_owned();
-    preview.regions.push(RenderModelPreviewRegion {
-        name: name.clone(),
-        permutations: vec![permutation.clone()],
-    });
-    preview.batches.push(RenderModelBatch {
-        region_name: name,
-        permutation_name: permutation,
-        material_index: (preview.materials.len() - 1) as u16,
-        index_start,
-        index_count: preview.indices.len() as u32 - index_start,
-        flat_color: None,
-        layer: RenderModelLayer::Render,
-        outline: Default::default(),
-        sort_position: None,
-    });
-    let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-    Some(CeFlagAt {
-        width,
-        height,
-        cell: [real("cell width"), real("cell height")],
-        physics: PointPhysics::read(&physics),
-        wind_noise: real("wind noise"),
-        attachments,
-        first_vertex,
+    let (width, height) = (width as u16, height as u16);
+    Some(ClothDefinition {
+        tag: own_reference(cx), rules: cx.rules().cloth, places, uvs, indices, grid: [width, height],
+        links: Vec::new(), attach_marker, secondary_marker: String::new(), spheres: Vec::new(),
+        iterations: 0, gravity: 0.0, drag: 0.0, wind_scale: 0.0, flappiness: 0.0,
+        shader: Some(shader), top: false,
+        flag: Some(CeFlagShape {
+            width, height, cell, physics, wind_noise: real("wind noise"), attachments,
+            attached_edge: AttachedEdge::read(root, "attached edge shape").unwrap_or_default(),
+            trailing_edge: TrailingEdge::read(root, "trailing edge shape").unwrap_or_default(),
+            shaders: [red, Some(blue)],
+        }),
     })
 }
 
@@ -196,7 +125,7 @@ pub fn cell_shapes(
     root: TagStruct<'_>,
     width: usize,
     height: usize,
-    attachments: &[FlagAttachment],
+    attachments: &[(i32, String)],
 ) -> Vec<CellShape> {
     let mut cells = vec![CellShape::Whole; (width - 1) * (height - 1)];
     let (w, h) = (width as i32, height as i32);
@@ -206,7 +135,7 @@ pub fn cell_shapes(
             if row >= h {
                 break;
             }
-            let span = attachment.height_to_next.clamp(0, h - row) & !1;
+            let span = attachment.0.clamp(0, h - row) & !1;
             let size = span >> 1;
             for x in 0..size {
                 for y in row..row + size {
@@ -261,32 +190,6 @@ pub fn cut_trailing_edge(
         TrailingEdge::TrapezoidShortBottom => region(0, NoBottomRight),
         TrailingEdge::Flat => {}
     }
-}
-
-/// The flags among `object`'s widgets, added to `preview` as meshes.
-/// `markers` are the object's own, in the preview's space; `owner` is 0 for
-/// the opened object and 1 for the weapon it holds.
-pub fn read_ce_flags(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &CeObjectMarkers,
-    preview: &mut LoadedRenderModel,
-) -> Vec<CeFlagAt> {
-    let Some(block) = object_block(object, "widgets") else {
-        return Vec::new();
-    };
-    let group = u32::from_be_bytes(*b"flag");
-    let paths: Vec<String> = elements(block, "widgets")
-        .iter()
-        .filter_map(|widget| widget.read_tag_ref_with_group("reference"))
-        .filter(|(kind, path)| *kind == group && !path.is_empty())
-        .map(|(_, path)| path)
-        .collect();
-    paths
-        .iter()
-        .filter_map(|path| read_flag(reader, path, owner, markers, preview))
-        .collect()
 }
 
 #[cfg(test)]

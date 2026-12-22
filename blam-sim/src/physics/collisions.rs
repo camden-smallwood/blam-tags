@@ -254,6 +254,13 @@ impl LevelCollision {
         self.test_vector_layer(active, p, v, f, None)
     }
 
+    /// Halo 3's swarm avoidance (Sapien 0x1405C410B, mask 0x809) meets
+    /// front-facing surfaces of the structure and its instances, including
+    /// invisible ones.
+    pub(crate) fn halo3_swarm_hit(&self, active: BspMask, p: RealPoint3d, v: RealVector3d) -> Option<LevelHit> {
+        self.test_vector(active, p, v, CollisionTestFlags::front_facing())
+    }
+
     /// [`Self::test_vector`] for a ray of Havok layer `layer` (Halo 4's
     /// `PhysicsRayCast`). A BSP with Havok environment shapes is then met
     /// through them alone, filtered by [`Self::havok_filter`]; the structure
@@ -611,6 +618,52 @@ mod tests {
         assert_eq!(down(all), Some(2));
         assert_eq!(down(BspMask::EMPTY.with(4).with(7)), Some(7), "an empty BSP meets nothing");
         assert_eq!(down(BspMask::EMPTY.with(4)), None);
+    }
+
+    #[test]
+    fn halo3_swarm_meets_invisible_structure_and_instances_from_the_front() {
+        use crate::physics::collision_instanced_geometry::InstanceCollision;
+
+        let mut invisible = crate::physics::collision_bsp::tests::floor();
+        invisible.surfaces[0].flags |= CollisionSurface::INVISIBLE;
+        let instances = InstancedGeometry {
+            definitions: [Some(invisible.clone())].into(),
+            instances: [InstanceCollision {
+                instance: 3,
+                definition: 0,
+                transform: RealMatrix4x3 {
+                    scale: 1.0,
+                    forward: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
+                    left: RealVector3d { i: 0.0, j: 1.0, k: 0.0 },
+                    up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+                    position: RealPoint3d { x: 2.0, y: 0.0, z: 0.0 },
+                },
+                center: [2.5, 0.5, 0.0],
+                radius: 1.0,
+                render_center: [0.0; 3],
+                render_radius: -1.0,
+            }].into(),
+            ..InstancedGeometry::default()
+        };
+        let mut level = LevelCollision::new();
+        level.insert(0, Arc::new(BspCollision {
+            structure: Arc::new(invisible),
+            instances,
+            ..BspCollision::default()
+        }));
+
+        let active = BspMask::EMPTY.with(0);
+        let down = RealVector3d { i: 0.0, j: 0.0, k: -4.0 };
+        let up = RealVector3d { k: 4.0, ..down };
+        let ordinary = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
+        for (x, instance) in [(0.5, None), (2.5, Some(3))] {
+            let from = RealPoint3d { x, y: 0.5, z: 2.0 };
+            let hit = level.halo3_swarm_hit(active, from, down).expect("a front-facing invisible surface");
+            assert_eq!(hit.instance, instance);
+            assert_eq!(hit.normal.to_array(), [0.0, 0.0, 1.0]);
+            assert!(level.test_vector(active, from, down, ordinary).is_none());
+            assert!(level.halo3_swarm_hit(active, RealPoint3d { z: -2.0, ..from }, up).is_none());
+        }
     }
 
     /// A unit floor square at z = 0 facing up, wound about +z.

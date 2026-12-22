@@ -1,12 +1,10 @@
-//! The cloth winds of Halo 2, Halo 3 and Reach.
+//! Cloth-specific wind in Halo 2 and Reach.
 
 use crate::objects::cloth::links::away_from_pole;
 use crate::objects::cloth::links::held_from_straight_up;
-use crate::objects::cloth::lcg_step;
+use crate::math::random_math::Random;
 use blam_tags::math::real_math::checked_unit;
 use blam_tags::math::real_math::rotate_about;
-use crate::math::random_math::high16_over_65536;
-use crate::math::random_math::high16_times_inverse_65535;
 use crate::math::random_math::random_direction3d;
 
 /// `cloth_update_wind` in Halo 2: its limit from straight up, and the ticks per
@@ -27,68 +25,12 @@ pub fn turned_about(vector: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
     rotate_about(vector, axis, sin, cos)
 }
 
-/// `cloth_update_wind`: one wind for everything, wandering by itself. It reads
-/// nothing of a level, so a preview blows as a map does.
-#[derive(Debug, Clone)]
-pub struct SharedWind {
-    pub direction: [f32; 3],
-    pub scale: f32,
-    pub random: u32,
-}
-
-impl Default for SharedWind {
-    fn default() -> Self {
-        Self {
-            direction: [0.0; 3],
-            scale: 0.0,
-            random: 1,
-        }
-    }
-}
-
-/// The random generator the winds draw on: the seed's next step.
-pub fn next_random(seed: &mut u32) -> u32 {
-    *seed = lcg_step(*seed);
-    *seed
-}
-
-impl SharedWind {
-    #[allow(clippy::should_implement_trait, reason = "the engine wind's step, not an iterator")]
-    pub fn next(&mut self) -> f32 {
-        high16_over_65536(next_random(&mut self.random))
-    }
-
-    pub fn random_direction(&mut self) -> [f32; 3] {
-        random_direction3d(|| self.next())
-    }
-
-    /// What the wind accelerates by this tick, `tick` counting from the start
-    /// in the 30-a-second ticks `cloth_update_wind` measures its clock in.
-    pub fn step(&mut self, tick: f32) -> [f32; 3] {
-        let t = tick * 0.3;
-        if self.direction == [0.0; 3] {
-            self.direction = self.random_direction();
-        }
-        let angle = self.next() * (t * 0.005).cos() * (t * 0.005).cos() * 0.15;
-        let about = self.random_direction();
-        self.direction = turned_about(self.direction, about, angle);
-        self.direction = away_from_pole([0.0, 0.0, 1.0], WIND_POLE_ANGLE, self.direction);
-        let slow = (t * 0.0001).cos();
-        let drift = ((t * 0.005).sin() * 0.01 * slow
-            + (t * 0.001).cos() * (t * 0.0006).cos() * 0.01 * slow)
-            * 0.4;
-        self.scale = (self.scale + drift).clamp(-0.1, 0.1);
-        let strength = (self.scale.abs() + 0.0075) * 0.4 * 0.2;
-        self.direction.map(|axis| axis * strength)
-    }
-}
-
 /// Halo 2's `cloth_update_wind`, whose one wind wanders by other sums.
 #[derive(Debug, Clone)]
 pub struct HeldWind {
     pub direction: [f32; 3],
     pub scale: f32,
-    pub random: u32,
+    pub random: Random,
 }
 
 impl Default for HeldWind {
@@ -96,7 +38,7 @@ impl Default for HeldWind {
         Self {
             direction: [0.0; 3],
             scale: 0.1,
-            random: 1,
+            random: Random(1),
         }
     }
 }
@@ -104,7 +46,7 @@ impl Default for HeldWind {
 impl HeldWind {
     #[allow(clippy::should_implement_trait, reason = "the engine wind's step, not an iterator")]
     pub fn next(&mut self) -> f32 {
-        high16_times_inverse_65535(next_random(&mut self.random))
+        self.random.unit()
     }
 
     pub fn random_direction(&mut self) -> [f32; 3] {
@@ -139,7 +81,7 @@ impl HeldWind {
 pub struct FrameWind {
     pub direction: [f32; 3],
     pub scale: f32,
-    pub random: u32,
+    pub random: Random,
     /// `c_render_globals::get_frame_index()` when it last moved.
     pub last_frame: u64,
 }
@@ -149,7 +91,7 @@ impl Default for FrameWind {
         Self {
             direction: [0.0; 3],
             scale: 0.0,
-            random: 1,
+            random: Random(1),
             last_frame: 0,
         }
     }
@@ -165,7 +107,7 @@ impl FrameWind {
     /// 1/65535.
     #[allow(clippy::should_implement_trait, reason = "the engine wind's step, not an iterator")]
     pub fn next(&mut self) -> f32 {
-        high16_times_inverse_65535(next_random(&mut self.random))
+        self.random.unit()
     }
 
     /// What the wind accelerates by, before the cloth's own scale. It moves

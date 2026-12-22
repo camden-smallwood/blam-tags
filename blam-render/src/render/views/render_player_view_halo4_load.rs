@@ -102,7 +102,15 @@ impl GameLoad for Halo4Load {
     }
 
     fn finish(&self, cx: &LoadCx<'_>, scene: &mut Scene, mut outputs: LayerOutputs) -> Result<Box<dyn GameFrame>, LoadError> {
-        let Lights { screen, forward } = outputs.take(LIGHTS).unwrap_or_default();
+        let Lights { mut screen, mut forward } = outputs.take(LIGHTS).unwrap_or_default();
+        if let Some(lights) = &mut screen {
+            // Keep forward spots in the same additive/subtractive ordering
+            // as screen lights. Both layers now have their final scene IDs.
+            if let Some(spots) = forward.take() {
+                lights.set_forward(spots, cx.effects);
+            }
+            lights.finish_casters(cx, scene)?;
+        }
         let layers = Halo4Layers {
             structure: outputs.take(STRUCTURE),
             objects: outputs.take(OBJECTS),

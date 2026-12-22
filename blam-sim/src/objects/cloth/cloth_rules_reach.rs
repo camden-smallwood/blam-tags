@@ -1,9 +1,6 @@
 //! Reach's cloth rules, which Halo 4 runs too.
 
-use crate::objects::cloth::ClothRules;
-use crate::objects::cloth::ClothSheetBasis;
-use crate::objects::cloth::ClothWind;
-use crate::objects::cloth::MOST_VERTICES;
+use super::rules::{ClothRules, ClothSheetBasis, ClothWind, MOST_VERTICES};
 use crate::game::game_rules::MCC_TICK_RATE;
 
 /// `cloth_setup_attachments` (the 360's 0x82C8E450) fetches up to
@@ -35,4 +32,5 @@ pub const CLOTH: ClothRules = ClothRules {
     normals_carry_over: false,
     back_normal_sign: 1.0,
     derives_binormal: true,
+    distance_cadence: false,
 };

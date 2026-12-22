@@ -178,10 +178,10 @@ impl SpriteShader {
                 Some(ParticleLightingOption::PerPixelRaviOrder3) => ParticleLighting::Directional,
                 Some(ParticleLightingOption::PerVertexAmbient) => ParticleLighting::PerVertexAmbient,
                 Some(ParticleLightingOption::PerPixelSmooth) => ParticleLighting::PerPixelSmooth,
-                // `smoke_lighting` draws normals into the low-res transparency
-                // buffer, and `lit_particle_overdraw_apply.hlsl` lights that in
-                // a pass of its own, whose compositing was not read: it draws
-                // unlit.
+                // Reach Sapien skips the lighting composite with low-resolution
+                // transparency off (0x140BA45F0, 0x140BA4160). The full-resolution
+                // smoke shader still packs its normal/alpha payload, but
+                // `calculate_lighting_ps` returns unity for it.
                 Some(ParticleLightingOption::SmokeLighting | ParticleLightingOption::None) | None => ParticleLighting::None,
             },
             uv_scale: ["starting_uv_scale", "ending_uv_scale"].map(|name| real_of(method, name, 1.0)),

@@ -1,12 +1,7 @@
 //! Halo 2's cloth rules.
 
 use crate::game::game_rules::MCC_TICK_RATE;
-use crate::objects::cloth::ClothRules;
-use crate::objects::cloth::ClothSheetBasis;
-use crate::objects::cloth::ClothWind;
-use crate::objects::cloth::MOST_ATTACHMENTS;
-use crate::objects::cloth::MOST_ITERATIONS;
-use crate::objects::cloth::MOST_PASSES;
+use super::rules::{ClothRules, ClothSheetBasis, ClothWind, MOST_ATTACHMENTS, MOST_ITERATIONS, MOST_PASSES};
 
 /// The most vertices a Halo 2 sheet keeps.
 pub const MOST_VERTICES: usize = 128;
@@ -30,4 +25,5 @@ pub const CLOTH: ClothRules = ClothRules {
     normals_carry_over: true,
     back_normal_sign: -1.0,
     derives_binormal: false,
+    distance_cadence: false,
 };

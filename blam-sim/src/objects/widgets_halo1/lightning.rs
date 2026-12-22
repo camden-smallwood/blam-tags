@@ -1,45 +1,21 @@
 //! Lightning widgets: their markers, bolts and quads.
 
-use crate::tag_files::tag_loader::TagLoader;
-use crate::objects::object_markers_halo1::CeObjectMarkers;
-use crate::objects::widgets_halo1::CeRandom;
-use crate::objects::widgets_halo1::FramebufferBlend;
-use crate::objects::widgets_halo1::Image;
-use blam_tags::bitmap::SamplerKind;
-use crate::objects::widgets_halo1::ViewFrame;
-use crate::objects::widgets_halo1::argb;
-use crate::objects::widgets_halo1::cross;
-use crate::objects::widgets_halo1::elements;
-use crate::objects::widgets_halo1::function_slot_of;
-use crate::objects::widgets_halo1::has_flag;
-use crate::objects::widgets_halo1::nonzero_unit;
-use crate::objects::widgets_halo1::posed_on;
-use blam_tags::TagFile;
 use std::sync::Arc;
 
-impl crate::objects::object_functions::object_functions_halo1::ReadsOutputs for CeLightning {
-    fn object(&self) -> u8 {
-        self.object
-    }
-    /// Its tint source names a change color, not an output.
-    fn outputs_read(&self) -> Vec<usize> {
-        [
-            self.jitter_source,
-            self.thickness_source,
-            self.brightness_source,
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
-}
+use blam_tags::math::matrix_math::transform_point;
+use blam_tags::math::real_math::{cross, nonzero_unit};
+use blam_tags::TagStruct;
+use crate::effects::classic_effects::{CeSprite, CeSpriteLook};
+use crate::math::random_math_halo1::CeRandom;
+use crate::objects::antennas::reference;
+use crate::render::render_view::ViewFrame;
+use crate::tag_files::tag_fields::function_slot_of;
+use super::{SpriteAt, additive};
 
 /// One of a `lightning`'s `markers`.
-#[derive(Debug, Clone, Copy)]
-pub struct LightningMarker {
-    pub node: usize,
-    pub position: [f32; 3],
-    pub axes: [[f32; 3]; 3],
+#[derive(Debug, Clone, PartialEq)]
+pub struct CeLightningMarker {
+    pub marker: String,
     /// `not connected to next marker`: a bolt ends here.
     pub ends: bool,
     pub octaves: u32,
@@ -50,11 +26,10 @@ pub struct LightningMarker {
     pub tint: [f32; 4],
 }
 
-/// A `lightning` widget: bolts from marker to marker, made afresh each frame.
-#[derive(Debug, Clone)]
-pub struct CeLightning {
-    pub object: u8,
-    pub markers: Vec<LightningMarker>,
+/// A `lightning` widget: bolts from marker to marker, re-seeded each tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CeLightningDefinition {
+    pub markers: Vec<CeLightningMarker>,
     pub count: usize,
     /// `A out`.. of the jitter, thickness and brightness scales, and the
     /// change color that tints it.
@@ -62,46 +37,15 @@ pub struct CeLightning {
     pub thickness_source: Option<usize>,
     pub tint_source: Option<usize>,
     pub brightness_source: Option<usize>,
-    /// Its `shader`'s blend, or `global_shader_effect_additive`'s.
-    pub blend: FramebufferBlend,
-    pub nonlinear_tint: bool,
-    /// `shader flags`' `sort bias`: sorted a quarter unit nearer.
-    pub sort_bias: bool,
-    pub image: Arc<Image>,
+    pub look: Arc<CeSpriteLook>,
+    pub image: u16,
 }
 
-/// A segment of a bolt: corners (place then u, v) and color.
-#[derive(Debug, Clone, Copy)]
-pub struct CeLightningQuad {
-    pub corners: [[f32; 5]; 4],
-    /// Each corner's color: `lightning_submit` writes one per vertex.
-    pub colors: [[f32; 4]; 4],
-}
-
-pub fn read_lightning(
-    reader: &TagLoader,
-    path: &str,
-    owner: u8,
-    markers: &CeObjectMarkers,
-) -> Option<CeLightning> {
-    let tag = reader.load(path, "lightning", *b"elec").ok()?;
-    let root = tag.root();
-    // `lightning_submit` draws nothing unless the first marker is found; an
-    // empty name counts, as the object's origin.
-    let first = elements(root, "markers")
-        .first()?
-        .read_string("attachment marker")
-        .unwrap_or_default();
-    if markers.get(&first, 1).found().is_empty() {
-        return None;
-    }
-    let found = elements(root, "markers")
+pub(super) fn read_lightning(root: TagStruct<'_>) -> Option<CeLightningDefinition> {
+    let found = root.elements("markers")
         .iter()
         .map(|entry| {
-            let name = entry.read_string("attachment marker").unwrap_or_default();
-            // The rest read the first slot, the origin when not found.
-            let at = markers.get(&name, 1).first();
-            let (node, position, axes) = (at.node, at.position, at.axes);
+            let marker = entry.read_string("attachment marker").unwrap_or_default();
             let bounds = match entry
                 .field("random position bounds")
                 .and_then(|field| field.value())
@@ -111,12 +55,10 @@ pub fn read_lightning(
                 }
                 _ => [0.0; 3],
             };
-            let [red, green, blue, alpha] = argb(*entry, "tint");
-            LightningMarker {
-                node,
-                position,
-                axes,
-                ends: has_flag(*entry, "flags", "not connected to next marker"),
+            let [red, green, blue, alpha] = entry.argb("tint");
+            CeLightningMarker {
+                marker,
+                ends: entry.has_flag("flags", "not connected to next marker"),
                 octaves: entry
                     .read_int_any("octaves to next marker")
                     .unwrap_or(0)
@@ -131,47 +73,23 @@ pub fn read_lightning(
     if found.is_empty() {
         return None;
     }
-    let bitmap = root
-        .read_tag_ref_path("bitmap")
-        .filter(|path| !path.is_empty())?;
-    let image = Arc::new(reader.decode_image(&bitmap, SamplerKind::Texture2D, 0)?);
-    let shader = elements(root, "shader").first().copied();
-    let (blend, nonlinear_tint, sort_bias) = match shader {
-        Some(shader) => (
-            FramebufferBlend::read(shader),
-            has_flag(shader, "shader flags", "nonlinear tint"),
-            has_flag(shader, "shader flags", "sort bias"),
-        ),
-        // `global_shader_effect_additive`.
-        None => (FramebufferBlend::Add, false, false),
+    let bitmap = reference(root, "bitmap")?;
+    let look = match root.elements("shader").first() {
+        Some(&shader) => CeSpriteLook::read(shader, bitmap, None),
+        None => additive(bitmap, false),
     };
     let source_of = |name: &str| function_slot_of(root, name);
-    Some(CeLightning {
-        object: owner,
+    Some(CeLightningDefinition {
         markers: found,
-        count: root.read_int_any("count").unwrap_or(0).max(0) as usize,
+        // 0x5A52B0 supplies a bolt even when the authored count is zero.
+        count: root.read_int_any("count").unwrap_or(0).max(1) as usize,
         jitter_source: source_of("jitter scale source"),
         thickness_source: source_of("thickness scale source"),
         tint_source: source_of("tint modulation source"),
         brightness_source: source_of("brightness scale source"),
-        blend,
-        nonlinear_tint,
-        sort_bias,
-        image,
+        look,
+        image: 0,
     })
-}
-
-/// The lightning among `object`'s widgets.
-pub fn read_ce_lightning(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &CeObjectMarkers,
-) -> Vec<CeLightning> {
-    crate::objects::widgets_halo1::ce_widget_paths(object, *b"elec")
-        .into_iter()
-        .filter_map(|path| read_lightning(reader, &path, owner, markers))
-        .collect()
 }
 
 /// What the lightning's functions make of every bolt this frame: its
@@ -191,18 +109,19 @@ pub struct BoltPoint {
     pub tint: [f32; 4],
 }
 
-impl CeLightning {
+impl CeLightningDefinition {
     /// `lightning_submit`: `count` bolts through the markers, each displaced
     /// across the view at every octave, drawn wherever one ends. Added to
     /// `quads`, which the caller keeps from one lightning to the next.
-    pub fn quads(
+    pub(super) fn quads(
         &self,
         outputs: &[f32; 4],
         change_colors: &[[f32; 3]; 4],
-        bones: Option<&[[f32; 4]]>,
+        frames: &[[f32; 12]],
         view: &ViewFrame,
         seed: u32,
-        quads: &mut Vec<CeLightningQuad>,
+        sprite: &SpriteAt<'_>,
+        quads: &mut Vec<CeSprite>,
     ) {
         let mut random = CeRandom(seed | 1);
         let value = |source: Option<usize>| source.map_or(1.0, |slot| outputs[slot]);
@@ -213,16 +132,9 @@ impl CeLightning {
             .tint_source
             .map_or([1.0; 3], |slot| change_colors[slot]);
         // `lightning_offset_marker_position`, within the marker's bounds.
-        let placed = |marker: &LightningMarker, random: &mut CeRandom| -> [f32; 3] {
-            let random: [f32; 3] =
-                std::array::from_fn(|axis| (random.next() * 2.0 - 1.0) * marker.bounds[axis]);
-            let local: [f32; 3] = std::array::from_fn(|axis| {
-                marker.position[axis]
-                    + (0..3)
-                        .map(|row| marker.axes[row][axis] * random[row])
-                        .sum::<f32>()
-            });
-            posed_on(marker.node, local, [0.0; 3], bones).0
+        let placed = |frame: &[f32; 12], marker: &CeLightningMarker, random: &mut CeRandom| {
+            let offset = std::array::from_fn(|axis| (random.next() * 2.0 - 1.0) * marker.bounds[axis]);
+            transform_point(frame, offset)
         };
         // Each bolt clears it before its first point.
         let mut points: Vec<BoltPoint> = Vec::new();
@@ -232,7 +144,7 @@ impl CeLightning {
                 if fresh {
                     points.clear();
                     points.push(BoltPoint {
-                        place: placed(marker, &mut random),
+                        place: placed(&frames[at], marker, &mut random),
                         thickness: marker.thickness,
                         tint: marker.tint,
                     });
@@ -249,7 +161,7 @@ impl CeLightning {
                             brightness_scale,
                             tint,
                         };
-                        self.strip(&points, look, view, random.next(), quads);
+                        self.strip(&points, look, view, random.next(), sprite, quads);
                         fresh = true;
                     }
                     continue;
@@ -257,7 +169,7 @@ impl CeLightning {
                 // To the next marker, `1 << octaves` steps, by halves.
                 let to = &self.markers[at + 1];
                 let end = BoltPoint {
-                    place: placed(to, &mut random),
+                    place: placed(&frames[at + 1], to, &mut random),
                     thickness: to.thickness,
                     tint: to.tint,
                 };
@@ -297,13 +209,14 @@ impl CeLightning {
     }
 
     /// One strip of a bolt, facing the camera, `u` started at random.
-    pub fn strip(
+    fn strip(
         &self,
         points: &[BoltPoint],
         look: BoltLook,
         view: &ViewFrame,
         start_u: f32,
-        quads: &mut Vec<CeLightningQuad>,
+        sprite: &SpriteAt<'_>,
+        quads: &mut Vec<CeSprite>,
     ) {
         let BoltLook {
             thickness_scale,
@@ -341,10 +254,8 @@ impl CeLightning {
             let (top, bottom, near) = vertex(at);
             let (next_top, next_bottom, far) = vertex(at + 1);
             let [near, far] = [near, far].map(|color| color.map(|channel| channel.clamp(0.0, 1.0)));
-            quads.push(CeLightningQuad {
-                corners: [top, next_top, bottom, next_bottom],
-                colors: [near, far, near, far],
-            });
+            let color = std::array::from_fn(|channel| (near[channel] + far[channel]) * 0.5);
+            quads.push(sprite.quad([top, next_top, bottom, next_bottom], color));
         }
     }
 }

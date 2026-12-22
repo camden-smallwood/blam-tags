@@ -33,16 +33,6 @@ pub const MOST_HELD_LINKS: usize = 1210;
 /// has no way out but `global_left3d`.
 pub const NEARLY_ZERO: f32 = 0.0001;
 
-/// Which game's cloth a sheet is: they share the sheet and its links, and
-/// differ in their limits, wind, ticks and how they start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClothGame {
-    Halo2,
-    /// Halo 3 and ODST.
-    Halo3,
-    Reach,
-}
-
 /// Where the games' cloth differs, decision by decision.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClothRules {
@@ -94,6 +84,8 @@ pub struct ClothRules {
     pub back_normal_sign: f32,
     /// Whether each vertex's binormal follows its normal, as Reach's does.
     pub derives_binormal: bool,
+    /// The view affects cadence, without stopping a sheet that is offscreen.
+    pub distance_cadence: bool,
 }
 
 /// How a cloth's two sides are framed in the model's vertices.
@@ -112,29 +104,29 @@ pub enum ClothSheetBasis {
 pub enum ClothWind {
     /// Halo 2's: one wind, held from straight up.
     HeldFromUp,
-    /// Halo 3's: one shared wind, whose clock counts the ticks the wind was authored at, 30 a second.
-    OneShared,
+    /// Halo 3 and ODST: the level shares the procedural force with leaves.
+    Level,
     /// Reach's moves as each cloth's verlet asks, on its own clock.
     PerCloth,
-}
-
-/// The game's ticks a second; see [`ClothRules::tick_rate`].
-pub fn tick_rate(game: ClothGame) -> f32 {
-    game.rules().tick_rate
 }
 
 /// `cloth_update_positions_verlet`'s gravity for one tick at `rate`.
 pub fn gravity_per_tick(rate: f32) -> f32 {
     -9.78 * 0.328_084 / rate / 32.0
 }
-impl ClothGame {
-    /// The game's cloth rules, from its own folder.
-    pub const fn rules(self) -> ClothRules {
-        match self {
-            ClothGame::Halo2 => super::cloth_rules_halo2::CLOTH,
-            ClothGame::Halo3 => super::cloth_rules_halo3::CLOTH,
-            ClothGame::Reach => super::cloth_rules_reach::CLOTH,
-        }
-    }
+impl ClothRules {
+    pub const HALO1: Self = Self {
+        tick_rate: crate::game::game_rules::HALO1_TICK_RATE,
+        most_vertices: 224,
+        sheet_basis: ClothSheetBasis::RestNormal,
+        ..Self::HALO2
+    };
+    pub const HALO2: Self = super::cloth_rules_halo2::CLOTH;
+    pub const HALO3: Self = super::cloth_rules_halo3::CLOTH;
+    pub const ODST: Self = Self::HALO3;
+    pub const REACH: Self = super::cloth_rules_reach::CLOTH;
+    pub const HALO4: Self = Self::REACH;
+    pub const H2A: Self = Self::HALO4;
+    pub const PLAIN: Self = Self::REACH;
 }
 

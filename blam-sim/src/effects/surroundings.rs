@@ -32,6 +32,19 @@ use crate::tag_files::Tags;
 pub trait Surroundings: Send + Sync + std::fmt::Debug {
     /// The nearest thing of `test` on the way from `from` over `step`.
     fn first_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit>;
+    /// Halo 3's swarm cast uses front-facing structure and instances, including
+    /// invisible surfaces. A preview only has the visible grid floor.
+    fn halo3_swarm_normal(&self, from: [f32; 3], step: [f32; 3]) -> Option<[f32; 3]> {
+        let test = SurfaceTest {
+            structure: true,
+            media: false,
+            objects: ObjectKinds::NONE,
+            layer: None,
+            ignore: None,
+            two_sided: false,
+        };
+        self.first_hit(from, step, &test).map(|hit| hit.normal)
+    }
     /// Move the center of a sphere clear of nearby level geometry.
     fn unobstructed_point(&self, point: [f32; 3], _radius: f32) -> [f32; 3] {
         point
@@ -323,6 +336,11 @@ impl Surroundings for LevelSurroundings {
         let object = if test.objects.is_empty() { None } else { self.objects.test_vector_ignoring(from, step, test.objects, test.ignore) };
         let hit = nearer(level, object.as_ref().map(SurfaceHit::from))?;
         Some(SurfaceHit { distance: hit.distance * length(step), ..hit })
+    }
+
+    fn halo3_swarm_normal(&self, [x, y, z]: [f32; 3], [i, j, k]: [f32; 3]) -> Option<[f32; 3]> {
+        let hit = self.collision.halo3_swarm_hit(self.level.active, RealPoint3d { x, y, z }, RealVector3d { i, j, k })?;
+        Some(hit.normal.to_array())
     }
 
     fn unobstructed_point(&self, point: [f32; 3], radius: f32) -> [f32; 3] {

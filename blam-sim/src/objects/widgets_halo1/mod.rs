@@ -1,46 +1,279 @@
-//! Halo CE's widgets beyond antennas: light volumes (`light_volume`),
-//! lightning (`lightning`) and glows (`glow`), each read from an object's
-//! `widgets` block and drawn as screen-facing sprites.
+//! Halo CE's glows, light volumes, and lightning, shared by every view.
 
+use std::{collections::BTreeMap, sync::Arc};
+
+use blam_tags::TagLoadError;
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::effects::classic_effects::{CeSprite, CeSpriteLook, Screen};
+use crate::effects::effect_world::{PartKey, WorldStep};
+use crate::effects::sort_bias::SortBias;
+use crate::game::world_clock::Discontinuity;
 use crate::math::random_math_halo1::CeRandom;
-use blam_tags::math::color_math::rgb_colors_interpolate_halo1;
-use blam_tags::math::color_math::RgbInterpolation;
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::function_slot;
-use crate::tag_files::tag_fields::function_slot_of;
-use crate::tag_files::tag_fields::has_flag;
-use crate::tag_files::tag_fields::object_block;
-use crate::bitmaps::bitmap_images::Image;
-use crate::render::render_view::ViewFrame;
-use crate::render::render_view::posed_on;
+use crate::objects::antennas::PosedWidget;
+use crate::objects::object_attachments::Carried;
+use crate::objects::object_definitions::ObjectModel;
+use crate::objects::object_functions::names::FunctionName;
+use crate::objects::object_markers::{MarkerAt, MarkerFallback, MarkerRule};
+use crate::objects::object_placement::ObjectIndex;
+use crate::objects::object_states::ObjectStates;
 use crate::render::render_blend_halo1::FramebufferBlend;
-use crate::tag_files::tag_fields::argb;
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::dot;
-use blam_tags::math::real_math::nonzero_unit;
-use crate::render::render_quads::AntennaQuad;
+use crate::render::render_view::View;
+use crate::structures::structure_bsp_constants::ClusterReference;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::tag_options_halo1::FadeMode;
 
-/// The paths of `object`'s widgets of `group`, in the order its `widgets`
-/// block lists them, empty references left out.
-pub fn ce_widget_paths(object: &blam_tags::TagFile, group: [u8; 4]) -> Vec<String> {
-    let Some(block) = object_block(object, "widgets") else {
-        return Vec::new();
-    };
-    let group = u32::from_be_bytes(group);
-    elements(block, "widgets")
-        .iter()
-        .filter_map(|widget| widget.read_tag_ref_with_group("reference"))
-        .filter(|(kind, path)| *kind == group && !path.is_empty())
-        .map(|(_, path)| path)
-        .collect()
+mod light_volume;
+mod lightning;
+mod glow;
+pub use glow::{Boundary, CeGlowDefinition, Driven, GlowFlags, NormalDistribution, TrailingDistribution};
+pub use light_volume::{CeLightVolumeDefinition, LightVolumeFrame};
+pub use lightning::{CeLightningDefinition, CeLightningMarker};
+use glow::{GlowPool, PosedMarker, RunningGlow, MOST_MARKERS};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WidgetDefinition {
+    Glow(CeGlowDefinition),
+    LightVolume(CeLightVolumeDefinition),
+    Lightning(CeLightningDefinition),
 }
 
-pub mod light_volume;
-pub use light_volume::*;
-pub mod lightning;
-pub use lightning::*;
-pub mod glow;
-pub use glow::*;
+impl RuntimeTag for WidgetDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let result = match &cx.key().group.to_be_bytes() {
+            b"glw!" => glow::read_glow(cx, root).map(Self::Glow),
+            b"mgs2" => light_volume::read_light_volume(cx, root).map(Self::LightVolume),
+            b"elec" => lightning::read_lightning(root).map(Self::Lightning),
+            _ => None,
+        };
+        result.ok_or_else(|| TagLoadError::NotUsable {
+            file: cx.key().name.as_str().to_owned(),
+            why: "no usable Halo CE widget".into(),
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Glow(glow) => glow.marker.capacity(),
+            Self::LightVolume(volume) => volume.marker.capacity(),
+            Self::Lightning(lightning) => lightning.markers.capacity() * size_of::<CeLightningMarker>()
+                + lightning.markers.iter().map(|marker| marker.marker.capacity()).sum::<usize>(),
+        }
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+fn additive(bitmap: TagReference, clamp: bool) -> Arc<CeSpriteLook> {
+    CeSpriteLook {
+        bitmap, blend: FramebufferBlend::Add, nonlinear_tint: false, clamp, point_sampled: false,
+        fades: FadeMode::None, sort: SortBias::default(), secondary: None,
+    }.shared()
+}
+
+struct SpriteAt<'a> {
+    look: &'a Arc<CeSpriteLook>,
+    image: u16,
+    key: PartKey,
+    center: [f32; 3],
+    cluster: Option<ClusterReference>,
+}
+
+impl SpriteAt<'_> {
+    fn quad(&self, corners: [[f32; 5]; 4], color: [f32; 4]) -> CeSprite {
+        CeSprite {
+            corners, color, normal: [0.0; 3], center: self.center, image: self.image,
+            look: Arc::clone(self.look), key: self.key, cluster: self.cluster, first_person: false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CeWidgets {
+    parts: BTreeMap<PartKey, WidgetRun>,
+    glow: GlowPool,
+    next: u32,
+}
+
+struct WidgetRun {
+    posed: PosedWidget<WidgetDefinition>,
+    permutations: Option<Arc<[Option<u16>]>>,
+    markers: Vec<MarkerAt>,
+    frames: Vec<[f32; 12]>,
+    glow_frames: [PosedMarker; MOST_MARKERS],
+    glow: RunningGlow,
+    random: CeRandom,
+    bolt_seed: u32,
+    outputs: [f32; 4],
+    active: [bool; 4],
+    colors: [[f32; 3]; 4],
+}
+
+impl CeWidgets {
+    pub(crate) fn new(widgets: Vec<Carried<WidgetDefinition>>) -> Self {
+        let mut world = Self::default();
+        world.replace(&[], widgets);
+        world
+    }
+
+    pub(crate) fn replace(&mut self, family: &[ObjectIndex], widgets: Vec<Carried<WidgetDefinition>>) {
+        self.parts.retain(|_, run| {
+            if family.contains(&run.posed.carried.at.object) {
+                run.glow.release(&mut self.glow);
+                false
+            } else {
+                true
+            }
+        });
+        for widget in widgets {
+            let key = PartKey { run: u32::MAX, slot: self.next };
+            self.next += 1;
+            let mut random = CeRandom::for_slot(key.slot as usize);
+            self.parts.insert(key, WidgetRun {
+                posed: PosedWidget::new(widget), permutations: None, markers: Vec::new(), frames: Vec::new(),
+                glow_frames: [PosedMarker::default(); MOST_MARKERS], glow: RunningGlow::new(key.slot),
+                bolt_seed: random.bits(), random,
+                outputs: [0.0; 4], active: [false; 4], colors: [[1.0; 3]; 4],
+            });
+        }
+    }
+
+    pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
+        let step = cx.moment.step;
+        let reset = matches!(step.discontinuity, Some(Discontinuity::Start | Discontinuity::Seek));
+        if reset {
+            for (&key, run) in &mut self.parts {
+                run.glow.release(&mut self.glow);
+                run.glow = RunningGlow::new(key.slot);
+                run.random = CeRandom::for_slot(key.slot as usize);
+                run.bolt_seed = run.random.bits();
+            }
+        }
+        for (&key, run) in &mut self.parts {
+            run.posed.follow(cx);
+            let markers_changed = run.follow_markers(cx.states);
+            let object = run.posed.carried.at.object;
+            let functions = FunctionName::HALO1_OUTPUTS.map(|name| cx.states.function(object, name));
+            run.outputs = functions.map(|function| function.value);
+            run.active = functions.map(|function| function.on);
+            run.colors = cx.states.row(object).change_colors;
+            if let WidgetDefinition::Glow(glow) = &*run.posed.carried.definition {
+                if markers_changed {
+                    run.glow.release(&mut self.glow);
+                    run.glow = RunningGlow::new(key.slot);
+                }
+                for (slot, frame) in run.glow_frames.iter_mut().zip(&run.frames) {
+                    *slot = PosedMarker {
+                        position: [frame[9], frame[10], frame[11]],
+                        forward: [frame[0], frame[1], frame[2]],
+                        up: [frame[6], frame[7], frame[8]],
+                    };
+                }
+                let markers = &run.glow_frames[..run.frames.len().min(MOST_MARKERS)];
+                run.glow.prepare(glow, markers, &run.outputs, &mut self.glow);
+            }
+        }
+        // 0x4BDE90: no widget update on a frame without a game tick. Visit
+        // each glow in creation order before any glow spends another tick.
+        for _ in step.each_tick() {
+            for run in self.parts.values_mut() {
+                match &*run.posed.carried.definition {
+                    WidgetDefinition::Glow(glow) => {
+                        let markers = &run.glow_frames[..run.frames.len().min(MOST_MARKERS)];
+                        run.glow.tick(glow, markers, &run.outputs, &mut self.glow);
+                    }
+                    WidgetDefinition::Lightning(_) => {
+                        run.bolt_seed = run.random.bits();
+                    }
+                    WidgetDefinition::LightVolume(_) => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn moves(&self) -> bool {
+        self.parts.values().any(|run| run.posed.shown && match &*run.posed.carried.definition {
+            WidgetDefinition::Glow(glow) => glow.particle_count > 0 || glow.generation > 0.01,
+            WidgetDefinition::Lightning(_) => true,
+            WidgetDefinition::LightVolume(_) => false,
+        })
+    }
+
+    pub(crate) fn quads(&self, view: &View, out: &mut Vec<CeSprite>) {
+        let screen = Screen::of(view);
+        for (&key, run) in self.parts.iter().filter(|(_, run)| run.posed.shown) {
+            let definition = &*run.posed.carried.definition;
+            let (look, image) = match definition {
+                WidgetDefinition::Glow(glow) => (&glow.look, glow.image),
+                WidgetDefinition::LightVolume(volume) => (&volume.look, volume.image),
+                WidgetDefinition::Lightning(lightning) => (&lightning.look, lightning.image),
+            };
+            let center = run.posed.origin();
+            let sprite = SpriteAt { look, image, key, center, cluster: run.posed.cluster };
+            let start = out.len();
+            match definition {
+                WidgetDefinition::Glow(glow) => run.glow.quads(glow, &self.glow, &screen, &sprite, out),
+                WidgetDefinition::LightVolume(volume) => {
+                    let frame = &run.posed.frame;
+                    volume.quads(&run.outputs, run.active, center, [frame[0], frame[1], frame[2]], &screen.frame, &sprite, out);
+                }
+                WidgetDefinition::Lightning(lightning) if run.frames.len() == lightning.markers.len() => {
+                    lightning.quads(&run.outputs, &run.colors, &run.frames, &screen.frame, run.bolt_seed, &sprite, out);
+                }
+                WidgetDefinition::Lightning(_) => {}
+            }
+            let quads = &mut out[start..];
+            if !quads.is_empty() {
+                let sum = quads.iter().flat_map(|quad| quad.corners)
+                    .fold([0.0; 3], |sum, [x, y, z, _, _]| [sum[0] + x, sum[1] + y, sum[2] + z]);
+                let middle = sum.map(|axis| axis / (4 * quads.len()) as f32);
+                for quad in quads {
+                    quad.center = middle;
+                }
+            }
+        }
+    }
+}
+
+impl WidgetRun {
+    fn follow_markers(&mut self, states: &ObjectStates) -> bool {
+        let object = self.posed.carried.at.object;
+        let permutations = &states.row(object).permutations;
+        let mut changed = false;
+        if self.permutations.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, permutations)) {
+            self.permutations = Some(Arc::clone(permutations));
+            let previous = std::mem::take(&mut self.markers);
+            let model = states.objects().model_of(object);
+            let find = |name: &str, most: u8, missing: MarkerFallback| {
+                let rule = MarkerRule { empty: MarkerFallback::Origin, missing, most };
+                model.map_or_else(|| ObjectModel::default().find(object, name, permutations, &rule),
+                    |model| model.find(object, name, permutations, &rule))
+            };
+            match &*self.posed.carried.definition {
+                WidgetDefinition::Glow(glow) => self.markers.extend(find(&glow.marker, glow.most_markers, MarkerFallback::Origin)),
+                WidgetDefinition::LightVolume(_) => {}
+                WidgetDefinition::Lightning(lightning) => {
+                    for (index, marker) in lightning.markers.iter().enumerate() {
+                        let missing = if index == 0 { MarkerFallback::None } else { MarkerFallback::Origin };
+                        let Some(at) = find(&marker.marker, 1, missing).into_iter().next() else { break };
+                        self.markers.push(at);
+                    }
+                }
+            }
+            changed = self.markers != previous;
+        }
+        self.frames.clear();
+        self.frames.extend(self.markers.iter().map(|marker| states.marker(marker)));
+        changed
+    }
+}
 
 #[cfg(test)]
 mod lightning_tests;

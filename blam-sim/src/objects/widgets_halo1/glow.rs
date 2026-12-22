@@ -1,51 +1,16 @@
 //! Glow widgets: their markers, particles and field.
 
-use crate::game::game_clock::SimClock;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::objects::object_markers_halo1::CeObjectMarkers;
-use crate::objects::widgets_halo1::lightning::CeLightningQuad;
-use crate::objects::widgets_halo1::CeRandom;
-use crate::objects::widgets_halo1::Image;
-use blam_tags::bitmap::SamplerKind;
-use crate::objects::widgets_halo1::ViewFrame;
-use crate::objects::widgets_halo1::argb;
-use crate::objects::widgets_halo1::cross;
-use crate::objects::widgets_halo1::dot;
-use crate::objects::widgets_halo1::function_slot;
-use crate::objects::widgets_halo1::has_flag;
-use crate::objects::widgets_halo1::nonzero_unit;
-use crate::objects::widgets_halo1::posed_on;
-use blam_tags::bitmap::BitmapDefinition;
-use blam_tags::{TagFile, TagStruct};
-use crate::game::game_rules::HALO1_TICK_RATE;
 use std::sync::Arc;
 
-impl crate::objects::object_functions::object_functions_halo1::ReadsOutputs for CeGlow {
-    fn object(&self) -> u8 {
-        self.object
-    }
-    fn outputs_read(&self) -> Vec<usize> {
-        [
-            self.rotation.source,
-            self.translation.source,
-            self.distance_source,
-            self.size_source,
-            self.color_source,
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
-}
-
-/// A `glow` widget's marker, where the model has it.
-#[derive(Debug, Clone, Copy)]
-pub struct GlowMarker {
-    pub node: usize,
-    pub position: [f32; 3],
-    /// Forward, left, up.
-    pub axes: [[f32; 3]; 3],
-}
+use blam_tags::{TagStruct, math::real_math::{cross, dot, nonzero_unit}};
+use blam_tags::bitmap::BitmapHeader;
+use crate::effects::classic_effects::{CeSprite, CeSpriteLook, Screen};
+use crate::game::game_rules::HALO1_TICK_RATE;
+use crate::math::random_math_halo1::CeRandom;
+use crate::objects::antennas::reference;
+use crate::tag_files::runtime_tag::BuildContext;
+use crate::tag_files::tag_fields::function_slot;
+use super::{SpriteAt, additive};
 
 /// `object_get_marker_by_name`'s most, which a glow asks for.
 pub const MOST_MARKERS: usize = 5;
@@ -60,7 +25,7 @@ pub struct PosedMarker {
 
 /// A value an `attachment` may drive: the tag's value, then the multipliers
 /// the function lerps between.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Driven {
     pub source: Option<usize>,
     pub value: f32,
@@ -82,11 +47,11 @@ impl Driven {
 /// markers of one name, and particles shed from them. Read from the Xbox 360
 /// build's `glow_new`, `glow_update` and `glow_render`; tool's postprocess
 /// (`sub_525190`) only moves the `attachment`s down by one.
-#[derive(Debug, Clone)]
-pub struct CeGlow {
-    pub object: u8,
+#[derive(Debug, Clone, PartialEq)]
+pub struct CeGlowDefinition {
     /// `object_get_marker_by_name` with room for five.
-    pub markers: Vec<GlowMarker>,
+    pub marker: String,
+    pub most_markers: u8,
     pub particle_count: usize,
     pub boundary: Option<Boundary>,
     pub normal_distribution: Option<NormalDistribution>,
@@ -123,7 +88,8 @@ pub struct CeGlow {
     pub rect: [f32; 4],
     pub registration: [f32; 2],
     pub image_width: f32,
-    pub image: Arc<Image>,
+    pub image: u16,
+    pub look: Arc<CeSpriteLook>,
 }
 
 /// The real bounds field `name`, or 0 to 0 without one.
@@ -134,63 +100,22 @@ pub fn read_bounds(root: TagStruct<'_>, name: &str) -> [f32; 2] {
     }
 }
 
-/// The first sprite of a bitmap's first sequence: its rect, registration
-/// point, image, and that image's width.
-pub fn glow_sprite(
-    bitmap: &TagFile,
-) -> Option<([f32; 4], [f32; 2], usize, f32)> {
-    let definition = BitmapDefinition::from_tag(bitmap);
-    let sprite = definition.sequences.first()?.sprites.first()?;
-    let index = sprite.bitmap_index.max(0) as usize;
-    let image_width = definition
-        .images
-        .get(index)
-        .map_or(1.0, |image| f32::from(image.width.max(1)));
-    Some((sprite.rect(), sprite.registration_point, index, image_width))
-}
-
-pub fn read_glow(
-    reader: &TagLoader,
-    path: &str,
-    owner: u8,
-    markers: &CeObjectMarkers,
-) -> Option<CeGlow> {
-    let tag = reader.load(path, "glow", *b"glw!").ok()?;
-    let root = tag.root();
-    let name = root.read_string("attachment marker").unwrap_or_default();
-    // `glow_update` asks for 5; with none found it reads the first slot,
-    // the origin.
-    let at = markers.get(&name, MOST_MARKERS);
-    let found: Vec<GlowMarker> = if at.found().is_empty() {
-        vec![at.first()]
-    } else {
-        at.found().to_vec()
-    }
-    .into_iter()
-    .map(|marker| GlowMarker {
-        node: marker.node,
-        position: marker.position,
-        axes: marker.axes,
-    })
-    .collect();
+pub(super) fn read_glow(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<CeGlowDefinition> {
+    let marker = root.read_string("attachment marker").unwrap_or_default();
     // `glow_new`: only a bitmap of sprites makes one.
-    let bitmap_path = root
-        .read_tag_ref_path("texture")
-        .filter(|path| !path.is_empty())?;
-    let bitmap = reader.load(&bitmap_path, "bitmap", *b"bitm").ok()?;
-    if !bitmap
-        .root()
-        .field("type")
-        .is_some_and(|field| field.enum_is("sprites"))
-    {
+    let bitmap = reference(root, "texture")?;
+    let header = cx.noted(cx.runtime::<BitmapHeader>(&bitmap, &()))?;
+    let texture = cx.noted(cx.tag(&bitmap))?;
+    if !texture.root().field("type").is_some_and(|field| field.enum_is("sprites")) {
         return None;
     }
-    let (rect, registration, index, image_width) = glow_sprite(&bitmap)?;
+    let sprite = header.sequences.first()?.sprites.first()?;
+    let image = sprite.bitmap_index as u16;
+    let (_, info) = header.image(u32::from(image), cx.rules().bitmaps.past_end)?;
+    let image_width = f32::from(info.width.max(1));
+    let rect = sprite.rect();
+    let registration = sprite.registration_point;
     let dimension = ((rect[1] - rect[0]) * image_width).trunc();
-    let image = Arc::new(reader.decode_image(&bitmap_path,
-        SamplerKind::Texture2D,
-        index,
-    )?);
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
     let attachment = |n: usize| {
         function_slot(crate::tag_files::tag_fields::nth_field(
@@ -199,10 +124,10 @@ pub fn read_glow(
             n,
         ))
     };
-    let [color_low, color_high] = [argb(root, "color_bound_0"), argb(root, "color_bound_1")];
-    Some(CeGlow {
-        object: owner,
-        markers: found,
+    let [color_low, color_high] = [root.argb("color_bound_0"), root.argb("color_bound_1")];
+    Some(CeGlowDefinition {
+        marker,
+        most_markers: MOST_MARKERS as u8,
         particle_count: root.read_int_any("number of particles").unwrap_or(0).max(0) as usize,
         boundary: glow_option(
             root,
@@ -270,24 +195,12 @@ pub fn read_glow(
         registration,
         image_width,
         image,
+        look: additive(bitmap, false),
     })
 }
 
-/// The glows among `object`'s widgets.
-pub fn read_ce_glows(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &CeObjectMarkers,
-) -> Vec<CeGlow> {
-    crate::objects::widgets_halo1::ce_widget_paths(object, *b"glw!")
-        .into_iter()
-        .filter_map(|path| read_glow(reader, &path, owner, markers))
-        .collect()
-}
-
 /// A glow's `glow flags`, by name.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlowFlags {
     pub modify_color_by_t: bool,
     pub reverse: bool,
@@ -299,7 +212,7 @@ pub struct GlowFlags {
 
 impl GlowFlags {
     pub fn read(root: TagStruct<'_>) -> Self {
-        let set = |option: &str| has_flag(root, "glow flags", option);
+        let set = |option: &str| root.has_flag("glow flags", option);
         Self {
             modify_color_by_t: set("modify particle color in range"),
             reverse: set("particles move backwards"),
@@ -370,16 +283,137 @@ pub struct RunningGlow {
     pub order: [usize; 5],
     pub times: [f32; 5],
     pub total: f32,
-    pub particles: Vec<GlowParticle>,
+    particles: Vec<usize>,
     pub accumulated_ticks: i32,
     pub random: CeRandom,
 }
 
-/// The glows of the opened object, as they move.
-#[derive(Debug, Clone, Default)]
-pub struct CeGlowField {
-    pub clock: SimClock,
-    pub running: Vec<RunningGlow>,
+/// `glow_initialize` allocates 512 particle slots for the entire world.
+const MOST_GLOW_PARTICLES: usize = 512;
+
+pub(super) struct GlowPool {
+    particles: Box<[GlowParticle; MOST_GLOW_PARTICLES]>,
+    free: Vec<usize>,
+}
+
+impl Default for GlowPool {
+    fn default() -> Self {
+        Self {
+            particles: Box::new([GlowParticle::default(); MOST_GLOW_PARTICLES]),
+            free: (0..MOST_GLOW_PARTICLES).rev().collect(),
+        }
+    }
+}
+
+impl GlowPool {
+    fn insert(&mut self, particle: GlowParticle) -> Option<usize> {
+        let slot = self.free.pop()?;
+        self.particles[slot] = particle;
+        Some(slot)
+    }
+}
+
+impl RunningGlow {
+    pub(super) fn new(seed: u32) -> Self {
+        Self { random: CeRandom::for_slot(seed as usize), ..Self::default() }
+    }
+
+    pub(super) fn release(&mut self, pool: &mut GlowPool) {
+        pool.free.append(&mut self.particles);
+    }
+
+    pub(super) fn prepare(&mut self, glow: &CeGlowDefinition, markers: &[PosedMarker], outputs: &[f32; 4], pool: &mut GlowPool) {
+        if self.initialized || markers.len() < 4 {
+            return;
+        }
+        self.initialize(glow, markers, pool);
+        self.update_normals(glow, markers, outputs, pool, 0.0);
+    }
+
+    fn update_normals(&self, glow: &CeGlowDefinition, markers: &[PosedMarker], outputs: &[f32; 4], pool: &mut GlowPool, dt: f32) {
+        let velocity = glow.translation.value(outputs);
+        let rotation = if velocity == 0.0 { 0.0 } else { glow.rotation.value(outputs) / velocity };
+        for &slot in &self.particles {
+            let particle = &mut pool.particles[slot];
+            if !particle.trailing {
+                self.move_normal(glow, outputs, markers, particle, dt * velocity, rotation);
+                self.color_normal(glow, outputs, particle);
+                particle.present_size = particle.initial_size;
+            }
+        }
+    }
+
+    pub(super) fn tick(&mut self, glow: &CeGlowDefinition, markers: &[PosedMarker], outputs: &[f32; 4], pool: &mut GlowPool) {
+        if markers.is_empty() || (2..4).contains(&markers.len()) {
+            return;
+        }
+        if markers.len() > 1 {
+            self.update_normals(glow, markers, outputs, pool, HALO1_TICK_RATE.recip());
+        }
+        self.accumulated_ticks = self.accumulated_ticks.saturating_add(1);
+        self.particles.retain(|&slot| {
+            let particle = &mut pool.particles[slot];
+            if !particle.trailing {
+                return true;
+            }
+            particle.ticks += 1;
+            if particle.ticks > particle.lifetime {
+                pool.free.push(slot);
+                return false;
+            }
+            let left = (1.0 - particle.ticks as f32 / particle.lifetime.max(1) as f32).clamp(0.0, 1.0);
+            particle.fade = if glow.flags.trailing_fade { left } else { 1.0 };
+            particle.present_size = if glow.flags.trailing_shrink { left * particle.initial_size } else { particle.initial_size };
+            let velocity = if glow.flags.trailing_slow { particle.initial_velocity.map(|axis| axis * left) } else { particle.initial_velocity };
+            particle.position = trailing_step(particle.position, velocity, 1);
+            true
+        });
+        if glow.generation > 0.01 {
+            let period = (HALO1_TICK_RATE / glow.generation).max(1.0);
+            while self.accumulated_ticks as f32 > period {
+                if !pool.free.is_empty() {
+                    let mut particle = self.trailing_particle(glow, markers);
+                    particle.fade = 1.0;
+                    particle.present_size = particle.initial_size;
+                    if let Some(slot) = pool.insert(particle) {
+                        self.particles.push(slot);
+                    }
+                }
+                self.accumulated_ticks -= period as i32;
+            }
+        }
+    }
+
+    pub(super) fn quads(&self, glow: &CeGlowDefinition, pool: &GlowPool, screen: &Screen, sprite: &SpriteAt<'_>, out: &mut Vec<CeSprite>) {
+        let view = &screen.frame;
+        let [left, right, top, bottom] = glow.rect;
+        let center_uv = [left + glow.registration[0], top + glow.registration[1]];
+        for &slot in &self.particles {
+            let particle = &pool.particles[slot];
+            let scale = if particle.present_size == 0.0 {
+                screen.diameter(particle.position, 0.5).recip()
+            } else {
+                particle.present_size
+            };
+            let size = glow.image_width * scale;
+            if !(size > 0.0 && size.is_finite() && particle.position.iter().all(|axis| axis.is_finite())) {
+                continue;
+            }
+            let corner = |u: f32, v: f32| {
+                let x = u - center_uv[0];
+                let y = center_uv[1] - v;
+                let [a, b, c] = std::array::from_fn(|axis| {
+                    particle.position[axis] + (view.right[axis] * x + view.up[axis] * y) * size
+                });
+                [a, b, c, u, v]
+            };
+            let [red, green, blue] = particle.color;
+            out.push(sprite.quad(
+                [corner(left, bottom), corner(right, bottom), corner(left, top), corner(right, top)],
+                [red, green, blue, particle.fade].map(|channel| channel.clamp(0.0, 1.0)),
+            ));
+        }
+    }
 }
 
 /// `nonuniform_cubic_spline_vector3d`: Newton's divided differences through
@@ -451,7 +485,7 @@ impl RunningGlow {
     /// `glow_update`'s first pass: each marker's next is the one its forward
     /// points at most, and the chain is read back from the one with none.
     /// No more than `room` particles are made, as the shared array allows.
-    pub fn initialize(&mut self, glow: &CeGlow, markers: &[PosedMarker], room: usize) {
+    fn initialize(&mut self, glow: &CeGlowDefinition, markers: &[PosedMarker], pool: &mut GlowPool) {
         let count = markers.len();
         let mut next = [None; 5];
         for (at, marker) in markers.iter().enumerate() {
@@ -494,7 +528,7 @@ impl RunningGlow {
         }
         // `glow_particles_initialize`.
         let mut forward = true;
-        for index in 0..glow.particle_count.min(room) {
+        for index in 0..glow.particle_count.min(pool.free.len()) {
             let mut particle = self.normal_particle(glow, index);
             if glow.flags.reverse {
                 particle.reverse = true;
@@ -503,14 +537,16 @@ impl RunningGlow {
                 particle.reverse = !forward;
                 forward = !forward;
             }
-            self.particles.push(particle);
+            if let Some(slot) = pool.insert(particle) {
+                self.particles.push(slot);
+            }
         }
         self.initialized = true;
         self.accumulated_ticks = 0;
     }
 
     /// `glow_normal_particle_new`.
-    pub fn normal_particle(&mut self, glow: &CeGlow, index: usize) -> GlowParticle {
+    pub fn normal_particle(&mut self, glow: &CeGlowDefinition, index: usize) -> GlowParticle {
         let random = &mut self.random;
         let mut particle = GlowParticle::default();
         if glow.distance_source.is_none() {
@@ -542,7 +578,7 @@ impl RunningGlow {
     /// `glow_normal_particle_update_position`.
     pub fn move_normal(
         &self,
-        glow: &CeGlow,
+        glow: &CeGlowDefinition,
         outputs: &[f32; 4],
         markers: &[PosedMarker],
         particle: &mut GlowParticle,
@@ -590,7 +626,7 @@ impl RunningGlow {
 
     /// `glow_normal_particle_update_color`: its color, then the fade at
     /// either end of the chain.
-    pub fn color_normal(&self, glow: &CeGlow, outputs: &[f32; 4], particle: &mut GlowParticle) {
+    pub fn color_normal(&self, glow: &CeGlowDefinition, outputs: &[f32; 4], particle: &mut GlowParticle) {
         let [low, high] = glow.colors;
         if let Some(slot) = glow.color_source {
             particle.color = std::array::from_fn(|channel| {
@@ -619,7 +655,7 @@ impl RunningGlow {
     }
 
     /// `glow_trailing_particle_new`.
-    pub fn trailing_particle(&mut self, glow: &CeGlow, markers: &[PosedMarker]) -> GlowParticle {
+    pub fn trailing_particle(&mut self, glow: &CeGlowDefinition, markers: &[PosedMarker]) -> GlowParticle {
         let mut particle = GlowParticle {
             trailing: true,
             ..GlowParticle::default()
@@ -672,190 +708,6 @@ pub fn trailing_step(position: [f32; 3], velocity: [f32; 3], ticks: i32) -> [f32
     std::array::from_fn(|axis| position[axis] + velocity[axis] * ticks as f32)
 }
 
-impl CeGlow {
-    /// Its markers posed for this frame, in a fixed array with how many
-    /// there are: a glow has at most [`MOST_MARKERS`], and this runs for
-    /// every glow every frame.
-    pub fn posed(&self, bones: Option<&[[f32; 4]]>) -> ([PosedMarker; MOST_MARKERS], usize) {
-        let mut posed = [PosedMarker::default(); MOST_MARKERS];
-        for (slot, marker) in posed.iter_mut().zip(&self.markers) {
-            let (position, forward) = posed_on(marker.node, marker.position, marker.axes[0], bones);
-            let (_, up) = posed_on(marker.node, marker.position, marker.axes[2], bones);
-            *slot = PosedMarker {
-                position,
-                forward,
-                up,
-            };
-        }
-        (posed, self.markers.len().min(MOST_MARKERS))
-    }
-}
-
-/// `glow_initialize`'s `glow particles` array, which every glow shares.
-pub const MOST_GLOW_PARTICLES: usize = 512;
-
-impl CeGlowField {
-    /// `glow_update` for each glow, up to `time`.
-    pub fn advance(
-        &mut self,
-        glows: &[CeGlow],
-        outputs_of: impl Fn(u8) -> [f32; 4],
-        bones: Option<&[[f32; 4]]>,
-        time: f32,
-        load: u64,
-    ) {
-        if self.clock.needs_reset(time, load) {
-            self.running = (0..glows.len())
-                .map(|at| RunningGlow {
-                    random: CeRandom::for_slot(at),
-                    ..RunningGlow::default()
-                })
-                .collect();
-            self.clock.start(time);
-        }
-        let last = self.clock.resume(time, 0.0);
-        let seconds = (time - last).max(0.0);
-        // `game_time_get_elapsed`, in ticks.
-        let ticks = ((time * HALO1_TICK_RATE).floor() - (last * HALO1_TICK_RATE).floor()).max(0.0) as i32;
-        self.clock.record(time);
-        // `glow_initialize`'s array, shared by every glow's particles.
-        let mut used: usize = self
-            .running
-            .iter()
-            .map(|running| running.particles.len())
-            .sum();
-        for (glow, running) in glows.iter().zip(&mut self.running) {
-            let outputs = &outputs_of(glow.object);
-            let (posed, count) = glow.posed(bones);
-            let markers = &posed[..count];
-            if (2..4).contains(&count) {
-                continue;
-            }
-            used -= running.particles.len();
-            // The game orders the markers and makes the particles on one
-            // update, draws them unplaced, and places them on the next; here
-            // they are placed at once.
-            if !running.initialized && count > 1 {
-                running.initialize(glow, markers, MOST_GLOW_PARTICLES.saturating_sub(used));
-            }
-            let mut velocity = 0.0;
-            let mut rotation = 0.0;
-            if count > 1 {
-                velocity = glow.translation.value(outputs);
-                rotation = glow.rotation.value(outputs) / velocity;
-            }
-            running.accumulated_ticks += ticks;
-            let mut particles = std::mem::take(&mut running.particles);
-            if count > 1 {
-                for particle in particles.iter_mut().filter(|particle| !particle.trailing) {
-                    running.move_normal(
-                        glow,
-                        outputs,
-                        markers,
-                        particle,
-                        seconds * velocity,
-                        rotation,
-                    );
-                    running.color_normal(glow, outputs, particle);
-                    particle.present_size = particle.initial_size;
-                }
-            }
-            particles.retain_mut(|particle| {
-                if !particle.trailing {
-                    return true;
-                }
-                particle.ticks += ticks;
-                let left = (1.0 - particle.ticks as f32 / particle.lifetime as f32).max(0.0);
-                particle.fade = if glow.flags.trailing_fade {
-                    (1.0 - particle.ticks as f32 / particle.lifetime as f32).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                // Its size bounds hold without the shrink too; left at 0 it
-                // would draw a texel to a pixel.
-                particle.present_size = if glow.flags.trailing_shrink {
-                    left * particle.initial_size
-                } else {
-                    particle.initial_size
-                };
-                let velocity = if glow.flags.trailing_slow {
-                    particle.initial_velocity.map(|axis| axis * left)
-                } else {
-                    particle.initial_velocity
-                };
-                particle.position = trailing_step(particle.position, velocity, ticks);
-                particle.ticks <= particle.lifetime
-            });
-            running.particles = particles;
-            if glow.generation > 0.01 && ticks > 0 {
-                let period = (HALO1_TICK_RATE / glow.generation).max(1.0);
-                while running.accumulated_ticks as f32 > period {
-                    if used + running.particles.len() < MOST_GLOW_PARTICLES {
-                        let particle = running.trailing_particle(glow, markers);
-                        running.particles.push(particle);
-                    }
-                    running.accumulated_ticks -= period as i32;
-                }
-            }
-            used += running.particles.len();
-        }
-    }
-
-    /// `glow_render`: each particle a screen-facing sprite of the first
-    /// sprite of the first sequence, through `global_shader_effect_additive`.
-    /// A size of zero is drawn a texel to a pixel, as `build_sprite` does,
-    /// which `pixel` gives the world size of at a place.
-    pub fn quads(
-        &self,
-        glows: &[CeGlow],
-        view: &ViewFrame,
-        pixel: impl Fn([f32; 3]) -> f32,
-    ) -> Vec<(usize, CeLightningQuad)> {
-        let mut quads = Vec::new();
-        for (index, (glow, running)) in glows.iter().zip(&self.running).enumerate() {
-            let [left, right, top, bottom] = glow.rect;
-            let center_uv = [left + glow.registration[0], top + glow.registration[1]];
-            for particle in &running.particles {
-                let scale = if particle.present_size == 0.0 {
-                    pixel(particle.position)
-                } else {
-                    particle.present_size
-                };
-                let size = glow.image_width * scale;
-                // `glow_update` divides by the tag's values unguarded; one with
-                // a zero there goes NaN in the game too. Nothing to draw.
-                if !(size.is_finite() && particle.position.iter().all(|axis| axis.is_finite())) {
-                    continue;
-                }
-                let corner = |u: f32, v: f32| {
-                    let x = u - center_uv[0];
-                    let y = center_uv[1] - v;
-                    let place: [f32; 3] = std::array::from_fn(|axis| {
-                        particle.position[axis] + (view.right[axis] * x + view.up[axis] * y) * size
-                    });
-                    [place[0], place[1], place[2], u, v]
-                };
-                let [red, green, blue] = particle.color;
-                quads.push((
-                    index,
-                    CeLightningQuad {
-                        corners: [
-                            corner(left, bottom),
-                            corner(right, bottom),
-                            corner(left, top),
-                            corner(right, top),
-                        ],
-                        colors: [[red, green, blue, particle.fade]
-                            .map(|channel| channel.clamp(0.0, 1.0));
-                            4],
-                    },
-                ));
-            }
-        }
-        quads
-    }
-}
-
 /// `t` folded back into `0.0 .. total`, the way the loops this replaces did by
 /// adding or subtracting `total` one step at a time.
 ///
@@ -878,6 +730,22 @@ mod tests {
     use crate::objects::widgets_halo1::glow::trailing_speed;
     use crate::objects::widgets_halo1::glow::trailing_step;
     use crate::objects::widgets_halo1::glow::wrap;
+    use super::{GlowParticle, GlowPool, MOST_GLOW_PARTICLES, RunningGlow};
+
+    #[test]
+    fn glows_share_the_whole_pool_and_return_their_slots_on_removal() {
+        let mut pool = GlowPool::default();
+        let mut first = RunningGlow::new(0);
+        let mut second = RunningGlow::new(1);
+        for _ in 0..MOST_GLOW_PARTICLES / 2 {
+            first.particles.extend(pool.insert(GlowParticle::default()));
+            second.particles.extend(pool.insert(GlowParticle::default()));
+        }
+        assert!(pool.insert(GlowParticle::default()).is_none());
+        first.release(&mut pool);
+        assert_eq!(pool.free.len(), MOST_GLOW_PARTICLES / 2);
+        assert_eq!(second.particles.len(), MOST_GLOW_PARTICLES / 2);
+    }
 
     /// A trailing particle covers its tag's velocity in one second of ticks.
     #[test]

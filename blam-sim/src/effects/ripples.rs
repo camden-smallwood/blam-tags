@@ -526,6 +526,22 @@ struct RippleSource {
     shown: bool,
     /// When the pass of its event began that it was made in last.
     made: Option<f64>,
+    last_tick: Option<i64>,
+}
+
+impl RippleSource {
+    fn emit(&mut self, tick: i64, begun: f64, since: f64, dt: f32, continuous: bool) -> bool {
+        if continuous {
+            if self.last_tick == Some(tick) {
+                return false;
+            }
+        } else if since >= f64::from(dt) + SAME_PASS || self.made.is_some_and(|made| (begun - made).abs() < SAME_PASS) {
+            return false;
+        }
+        self.last_tick = Some(tick);
+        self.made = Some(begun);
+        true
+    }
 }
 
 /// The ripples of a world: the ring, and the parts of running effects that
@@ -568,7 +584,7 @@ impl RippleWorld {
         for at in cx.started.parts() {
             let EffectPartKind::Ripple(ripple) = &at.part.kind else { continue };
             let shown = at.place.marker().is_none_or(|marker| cx.states.row(marker.object).shown);
-            let source = sources.entry(at.key).or_insert(RippleSource { shown, made: None });
+            let source = sources.entry(at.key).or_insert(RippleSource { shown, made: None, last_tick: None });
             // The ripples of an object that is hidden or shown go or come at
             // once, also while the clock stands: the ring runs anew.
             if std::mem::replace(&mut source.shown, shown) != shown {
@@ -584,7 +600,10 @@ impl RippleWorld {
             if anew.take() {
                 *ring = RippleRing::new(ring.rules);
                 *random = RIPPLE_SEED;
-                sources.values_mut().for_each(|source| source.made = None);
+                for source in sources.values_mut() {
+                    source.made = None;
+                    source.last_tick = None;
+                }
                 changed = true;
             }
             *tick = (now * f64::from(MCC_TICK_RATE)).floor() as i64;
@@ -595,10 +614,9 @@ impl RippleWorld {
                 }
                 let (Some(since), Some(source)) = (at.since_begun(now), sources.get_mut(&at.key)) else { continue };
                 let begun = now - since;
-                if since >= f64::from(dt) + SAME_PASS || source.made.is_some_and(|made| (begun - made).abs() < SAME_PASS) {
+                if !source.emit(*tick, begun, since, dt, at.makes_every_tick(now)) {
                     continue;
                 }
-                source.made = Some(begun);
                 let frame = at.left.unwrap_or_else(|| cx.started.frame(at.run, &at.place, cx.states));
                 let Some((surface, flow)) = on_water([frame[9], frame[10], frame[11]], cx.around) else { continue };
                 // `active_user_close_to_point_not_deterministic`; Reach's test
@@ -654,6 +672,18 @@ mod tests {
     use crate::objects::light_locations::{LightListing, LightSearch};
     use crate::physics::point_physics::Medium;
     use crate::structures::structure_bsp_constants::ClusterReference;
+
+    #[test]
+    fn continuous_ripples_follow_game_ticks_and_ordinary_ones_follow_onsets() {
+        let mut source = RippleSource { shown: true, made: None, last_tick: None };
+        let dt = 1.0 / 60.0;
+        assert!(source.emit(0, 0.0, 0.0, dt, true));
+        assert!(!source.emit(0, 0.0, 0.008, dt, true));
+        assert!(source.emit(1, 0.0, 0.017, dt, true));
+        assert!(!source.emit(2, 0.0, 0.034, dt, false));
+        assert!(source.emit(3, 0.05, 0.0, dt, false));
+        assert!(!source.emit(4, 0.05, 0.016, dt, false));
+    }
 
     /// Water below z = 0 that flows along x, and nothing else.
     #[derive(Debug)]
