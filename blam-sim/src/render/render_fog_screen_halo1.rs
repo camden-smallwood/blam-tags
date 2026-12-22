@@ -1,16 +1,16 @@
-//! Halo CE's fog screen as it moves with the camera (3-ce §A.1.4–A.1.8,
-//! the per-window state at MCC `0x563B360`): the wind
-//! (`rasterizer_environment_fog_screen_wind_update` MCC `0x84B340`), the
-//! frame-to-frame motion, the layers recycled as the eye walks through them
-//! and turned as it rolls, and each frame's layer transforms and weights.
-//! The still frame and the eye density are `render_fog_halo1`'s; the host
-//! draws the screen.
+//! Halo CE's fog screen as it moves with the camera (the per-window state at
+//! MCC `0x563B360`): the wind (`rasterizer_environment_fog_screen_wind_update`
+//! MCC `0x84B340`), the frame-to-frame motion, the layers recycled as the eye
+//! walks through them and turned as it rolls, and each frame's layer
+//! transforms and weights. The settings and the eye density are
+//! [`render_fog_halo1`](crate::render::render_fog_halo1)'s; the renderer draws
+//! the screen.
+
+use blam_tags::math::real_math::{dot as dot3, unit2_or_x};
 
 use crate::math::random_math::Random;
-use blam_tags::math::real_math::dot as dot3;
 use crate::render::render_fog_halo1::{FogScreen, SLOT_PHASE};
-use crate::render::render_view::View;
-use blam_tags::math::real_math::unit2_or_x;
+use crate::render::render_view::{View, view_frame_of};
 
 /// The seed the state's generator starts from (the game's is the local,
 /// non-deterministic seed; any start gives the same kind of picture).
@@ -26,7 +26,8 @@ pub struct ViewFrame {
 
 impl ViewFrame {
     pub fn of(view: &View) -> Self {
-        Self { axes: crate::objects::lights_halo1::level_flare::view_axes(view), eye: view.position }
+        let frame = view_frame_of(view);
+        Self { axes: [frame.right, frame.up, frame.forward.map(|x| -x)], eye: frame.eye }
     }
 
     /// The map applied to a world vector.
@@ -40,9 +41,8 @@ impl ViewFrame {
     }
 }
 
-/// `M = world_to_view(now) ∘ translate(wind) ∘ world_to_view(previous)⁻¹`
-/// (A.1.6), as its linear part applied to a view vector and its
-/// translation.
+/// `M = world_to_view(now) ∘ translate(wind) ∘ world_to_view(previous)⁻¹`, as
+/// its linear part applied to a view vector and its translation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameMotion {
     pub now: ViewFrame,
@@ -67,14 +67,14 @@ impl FrameMotion {
     }
 }
 
-/// The wind (A.1.5): state offsets +44..+76.
+/// The wind: state offsets +44..+76.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FogWind {
     pub dir: [f32; 2],
     pub speed: f32,
     pub target_dir: [f32; 2],
     pub target_speed: f32,
-    pub time_of_last_change: f32,
+    pub time_of_last_change: f64,
     pub period: f32,
     pub last_tick: Option<i64>,
 }
@@ -82,11 +82,13 @@ pub struct FogWind {
 /// What one frame's screen draws.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FogScreenFrame {
+    /// The fog palette definition whose map supplies the bitmap pages.
+    pub map_index: usize,
     /// `XFORM_X[i]`, `XFORM_Y[i]` (c13 + 2i, c14 + 2i).
     pub xform_x: [[f32; 4]; 4],
     pub xform_y: [[f32; 4]; 4],
     /// Per layer the map's R, G, B weights (`weights[i]`; zero past the
-    /// layer count, A.1.11).
+    /// layer count).
     pub weights: [[f32; 3]; 4],
     /// Per layer the `map` bitmap it samples.
     pub bitmaps: [usize; 4],
@@ -99,7 +101,7 @@ pub struct FogScreenFrame {
     pub texture_falloff: bool,
 }
 
-/// The per-window state (A.1.4, 80 bytes at MCC `0x563B360`).
+/// The per-window state (80 bytes at MCC `0x563B360`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FogScreenState {
     pub layer_index: u16,
@@ -111,7 +113,14 @@ pub struct FogScreenState {
     pub random: Random,
     /// The game time of the last step (the frame's seconds are the
     /// difference).
-    pub last_time: Option<f32>,
+    pub last_time: Option<f64>,
+}
+
+impl Default for FogScreenState {
+    /// A window that has not drawn yet.
+    fn default() -> Self {
+        Self::new(FOG_SCREEN_SEED)
+    }
 }
 
 impl FogScreenState {
@@ -122,7 +131,7 @@ impl FogScreenState {
     /// `rasterizer_environment_fog_screen_wind_update` (MCC `0x84B340`), at
     /// most once a game tick (30 a second); the frame's wind displacement
     /// `(dir.x, dir.y, 0) × speed × frame seconds`.
-    fn wind_step(&mut self, screen: &FogScreen, time: f32, dt: f32) -> [f32; 3] {
+    fn wind_step(&mut self, screen: &FogScreen, time: f64, dt: f32) -> [f32; 3] {
         if screen.wind_velocity.1 <= 0.0 {
             return [0.0; 3];
         }
@@ -133,8 +142,8 @@ impl FogScreenState {
             let wind = &mut self.wind;
             wind.dir = unit2_or_x([wind.dir[0] * (1.0 - w) + wind.target_dir[0] * w, wind.dir[1] * (1.0 - w) + wind.target_dir[1] * w]);
             wind.speed = wind.speed * (1.0 - w) + wind.target_speed * w;
-            if time - wind.time_of_last_change >= wind.period {
-                let p = self.random.next().powf(1.0 - screen.wind_perpendicular_weight);
+            if time - wind.time_of_last_change >= f64::from(wind.period) {
+                let p = self.random.unit().powf(1.0 - screen.wind_perpendicular_weight);
                 let sign = if self.random.non_negative() { 1.0 } else { -1.0 };
                 let wind = &mut self.wind;
                 let [x, y] = wind.dir;
@@ -148,23 +157,23 @@ impl FogScreenState {
         [wind.dir[0] * wind.speed * dt, wind.dir[1] * wind.speed * dt, 0.0]
     }
 
-    /// One frame (A.1.4–A.1.8) from `view` at game time `time` (seconds),
+    /// One frame from `view` at game time `time` (seconds),
     /// with `map_bitmaps` bitmaps in the map and eye density `density`;
     /// `None` when the depth fraction falls outside `[0, 1)` ("base z
     /// failure": the pass is skipped).
-    pub fn step(&mut self, screen: &FogScreen, view: &View, time: f32, density: f32, map_bitmaps: usize, planar_color: [f32; 3]) -> Option<FogScreenFrame> {
+    pub fn step(&mut self, screen: &FogScreen, view: &View, time: f64, density: f32, map_bitmaps: usize, planar_color: [f32; 3]) -> Option<FogScreenFrame> {
         let count = usize::from(screen.layer_count.clamp(1, 4));
         let now = ViewFrame::of(view);
         if self.previous.is_none() {
-            // The one-time initialisation: offsets for the layers of the fog
+            // The one-time initialization: offsets for the layers of the fog
             // active then, the previous view the current one.
             let Self { offsets, random, .. } = self;
             for offset in offsets.iter_mut().take(count) {
-                *offset = [random.next(), random.next()];
+                *offset = [random.unit(), random.unit()];
             }
         }
         let previous = self.previous.unwrap_or(now);
-        let dt = self.last_time.map_or(0.0, |last| (time - last).max(0.0));
+        let dt = self.last_time.map_or(0.0, |last| (time - last).max(0.0) as f32);
         self.last_time = Some(time);
         let wind = self.wind_step(screen, time, dt);
         let motion = FrameMotion { now, previous, wind };
@@ -186,11 +195,11 @@ impl FogScreenState {
             let n = self.z.floor();
             if n > 0.0 {
                 let slot = usize::from(self.layer_index.wrapping_sub(1) % count16);
-                self.offsets[slot] = [self.random.next(), self.random.next()];
+                self.offsets[slot] = [self.random.unit(), self.random.unit()];
             }
             if n < 0.0 {
                 let slot = usize::from(self.layer_index % count16);
-                self.offsets[slot] = [self.random.next(), self.random.next()];
+                self.offsets[slot] = [self.random.unit(), self.random.unit()];
             }
             self.layer_index = self.layer_index.wrapping_sub(n as i32 as u16) % count16;
             self.z -= n;
@@ -198,19 +207,20 @@ impl FogScreenState {
                 return None;
             }
         }
-        // Animation per slot (A.1.7).
+        // Animation per slot.
         let mut fraction = [0.0f32; 4];
         let mut slot_bitmap = [0usize; 4];
         for (j, phase) in SLOT_PHASE.iter().enumerate() {
             if screen.animation_period > 0.0 {
-                let x = (map_bitmaps as f32 * phase) + time / screen.animation_period;
-                fraction[j] = (x - x.floor()).clamp(0.0, 1.0);
+                let x = map_bitmaps as f64 * f64::from(*phase) + time / f64::from(screen.animation_period);
+                fraction[j] = (x - x.floor()) as f32;
                 slot_bitmap[j] = (x.floor() as i64).rem_euclid(map_bitmaps.max(1) as i64) as usize;
             } else {
                 slot_bitmap[j] = j % map_bitmaps.max(1);
             }
         }
         let mut frame = FogScreenFrame {
+            map_index: 0,
             xform_x: [[0.0; 4]; 4],
             xform_y: [[0.0; 4]; 4],
             weights: [[0.0; 3]; 4],
@@ -243,7 +253,7 @@ impl FogScreenState {
 mod tests {
     use super::*;
     use crate::render::render_fog_halo1::{Halo1ViewFog, PlanarFogState, fog_screen_eye_density};
-    use crate::render::render_view::{DepthConvention, look_along, reversed_infinite_projection};
+    use crate::render::render_view::{look_along, reversed_projection};
 
     fn screen() -> FogScreen {
         FogScreen {
@@ -286,10 +296,10 @@ mod tests {
         View {
             position: eye,
             view: look_along(eye, forward, [0.0, 0.0, 1.0]),
-            projection: reversed_infinite_projection(1.2, 640.0 / 480.0, 0.05),
+            projection: reversed_projection(1.2, 640.0 / 480.0, 0.0078125, Some(1024.0)),
             size: [640, 480],
             forward,
-            depth: DepthConvention::Direct,
+            ..View::default()
         }
     }
 
@@ -318,7 +328,7 @@ mod tests {
         let mut r = Random(0);
         assert_eq!(r.bits(), 1_013_904_223 >> 16);
         let mut r = Random(0);
-        let x = r.next();
+        let x = r.unit();
         assert!((x - (1_013_904_223u32 >> 16) as f32 / 65535.0).abs() < 1e-7);
     }
 
