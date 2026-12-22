@@ -1263,6 +1263,19 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The water surface draw supplies these switches, including Reach's
+    /// separate vertex and pixel interaction flags.
+    fn water_draw_switch(&self, index: usize, name: &str) -> bool {
+        let buffer = match (self.constants.family, name) {
+            (ConstantFamily::Halo3 | ConstantFamily::Reach, "k_is_camera_underwater" | "k_is_lightmap_exist")
+            | (ConstantFamily::Halo3, "k_is_water_interaction" | "k_is_water_tessellated")
+            | (ConstantFamily::Reach, "k_is_water_interaction_ps") => "WaterPS",
+            (ConstantFamily::Reach, "k_is_water_interaction" | "k_is_water_tessellated") => "WaterSharedVS",
+            _ => return false,
+        };
+        self.program.buffers.iter().any(|declared| &*declared.name == buffer && declared.members.contains(&index))
+    }
+
     /// A uniform as a member of its block. A shape the block cannot hold as is
     /// (a `bool`, an array of scalars or 2-vectors, a 2-row matrix, a struct
     /// holding one) is stored as `hlsl_u_<name>` in a shape it can, and copied
@@ -1270,7 +1283,11 @@ impl<'a> Emitter<'a> {
     /// unless its reader takes it `as_stored`.
     fn block_member(&mut self, index: usize, uniform: &str, ty: &Type, as_stored: bool) -> Result<(), String> {
         let shape = self.std140(ty)?;
-        let place = self.place(uniform, &shape.layout);
+        let place = if *ty == Type::Scalar(Scalar::Bool) && self.water_draw_switch(index, uniform) {
+            Place { lifetime: BlockLifetime::Draw, offset: None, turned: false }
+        } else {
+            self.place(uniform, &shape.layout)
+        };
         let converted = shape.converted || place.turned;
         let glsl = if converted { format!("hlsl_u_{uniform}") } else { uniform.to_owned() };
         if let Some(place) = self.at_a_place_of_its_own(uniform, &glsl, &shape.layout, place, index) {

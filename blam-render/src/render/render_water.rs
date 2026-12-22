@@ -282,6 +282,7 @@ impl WaterFeature {
             let tessellated: Arc<[u16]> = Arc::from([0]);
             for part in &parts {
                 patch_parts.push((part.slot, if part.tessellated { tessellated.clone() } else { flat.clone() }));
+                // These draw switches follow the chosen patch and its baked lighting.
                 values.values.push((Some(part.slot), "k_is_water_tessellated", OverrideValue::Bool(part.tessellated)));
                 values.values.push((Some(part.slot), "k_is_lightmap_exist", OverrideValue::Bool(part.lightmap)));
             }
@@ -355,6 +356,7 @@ impl WaterFeature {
         let [x, y] = water.ripple_center;
         let interacting = water.ripple_rows.is_some();
         values.values.extend([
+            // Reach declares separate vertex and pixel switches for the same ripple field.
             (None, "k_is_water_interaction", OverrideValue::Bool(interacting)),
             (None, "k_is_water_interaction_ps", OverrideValue::Bool(interacting)),
             (None, "k_ripple_buffer_radius", OverrideValue::Vec4([RIPPLE_RADIUS, 0.0, 0.0, 0.0])),
