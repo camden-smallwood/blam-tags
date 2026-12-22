@@ -2,6 +2,8 @@
 //! vertical field of view is in radians. Both the archive and WorldShot put
 //! the lowest row first. The optional second run with game defaults isolates
 //! intentional projection changes from changes to the scene.
+//! A `vehicle` row stores the orbit center and radius in the position and
+//! vertical FOV columns, respectively.
 //!
 //! cargo run --release -p blam-render --features test-support --example replay_views \
 //!     -- <cameras.tsv> <new-output-directory> [name-filter] [--defaults]
@@ -15,11 +17,12 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 use blam_render::harness::world_shot::WorldShot;
 use blam_sim::camera::flying_camera::FlyingCamera;
+use blam_sim::camera::orbiting_camera::OrbitingCamera;
 use blam_sim::game::game_rules::GameRules;
-use blam_sim::render::render_view::reversed_projection;
+use blam_sim::render::render_view::{View, reversed_projection};
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_tags::game::GameId;
-use blam_tags::math::RealPoint3d;
+use blam_tags::math::{RealPoint3d, RealRectangle2d};
 use image::RgbImage;
 
 struct Recorded<'a> {
@@ -29,13 +32,17 @@ struct Recorded<'a> {
     name: &'a str,
     size: [u32; 2],
     seconds: f64,
-    camera: FlyingCamera,
-    vertical: f32,
+    camera: Camera,
+}
+
+enum Camera {
+    Level(FlyingCamera, f32),
+    Vehicle(OrbitingCamera),
 }
 
 fn parse(line: &str) -> Result<Recorded<'_>> {
     let fields: Vec<_> = line.split('\t').collect();
-    ensure!(fields.len() >= 10 && fields[0] == "snap", "expected a snap row");
+    ensure!(fields.len() >= 10 && matches!(fields[0], "snap" | "vehicle"), "expected a snap or vehicle row");
     let (title, path) = fields[1].split_once(':').context("missing game")?;
     let game = match title {
         "HaloCe" => GameId::HaloCe,
@@ -62,11 +69,19 @@ fn parse(line: &str) -> Result<Recorded<'_>> {
     let [x, y, z] = xyz[..] else { bail!("expected three position components") };
     let yaw: f32 = fields[7].parse()?;
     let pitch: f32 = fields[8].parse()?;
-    let vertical: f32 = fields[9].parse()?;
+    let lens: f32 = fields[9].parse()?;
     ensure!([x, y, z, yaw, pitch].into_iter().all(f32::is_finite), "invalid camera");
-    ensure!(vertical > 0.0 && vertical < std::f32::consts::PI, "invalid vertical field of view");
-    let camera = FlyingCamera { position: RealPoint3d { x, y, z }, yaw, pitch, ..Default::default() };
-    Ok(Recorded { game, scenario, selection, name, size, seconds, camera, vertical })
+    let camera = if fields[0] == "vehicle" {
+        ensure!(selection.is_none() && lens > 0.0 && lens.is_finite(), "invalid orbit");
+        Camera::Vehicle(OrbitingCamera {
+            viewport: RealRectangle2d { x0: 0.0, y0: 0.0, x1: size[0] as f32, y1: size[1] as f32 },
+            center: [x, y, z], radius: lens, depth_radius: lens * 1.1, yaw, pitch, scale: 1.0, perspective: true,
+        })
+    } else {
+        ensure!(lens > 0.0 && lens < std::f32::consts::PI, "invalid vertical field of view");
+        Camera::Level(FlyingCamera { position: RealPoint3d { x, y, z }, yaw, pitch, ..Default::default() }, lens)
+    };
+    Ok(Recorded { game, scenario, selection, name, size, seconds, camera })
 }
 
 fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool) -> Result<serde_json::Value> {
@@ -75,19 +90,23 @@ fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool) -> Result<
     let [w, h] = row.size;
     ensure!(reference.dimensions() == (w, h), "reference size mismatch");
     let rules = GameRules::of(Some(row.game)).camera;
-    let mut camera = row.camera;
-    if !defaults {
-        // Invert CameraRules::vertical_fov so distance tests use the
-        // same observer as the replayed projection.
-        let half = row.vertical * 0.5 / rules.render_factor;
-        camera.field_of_view = (2.0 * (half.tan() * rules.aspect).atan()).to_degrees();
-    }
-    let mut view = camera.view(rules, row.size);
-    if !defaults {
-        view.projection = reversed_projection(row.vertical, w as f32 / h as f32, rules.near, rules.far);
-    }
     let start = Instant::now();
-    let mut shot = WorldShot::level(row.game, row.scenario, row.selection).context("missing kit or GPU")?;
+    let (shot, view) = match row.camera {
+        Camera::Level(mut camera, vertical) => {
+            if !defaults {
+                // Invert CameraRules::vertical_fov for the distance tests too.
+                let half = vertical * 0.5 / rules.render_factor;
+                camera.field_of_view = (2.0 * (half.tan() * rules.aspect).atan()).to_degrees();
+            }
+            let mut view = camera.view(rules, row.size);
+            if !defaults {
+                view.projection = reversed_projection(vertical, w as f32 / h as f32, rules.near, rules.far);
+            }
+            (WorldShot::level(row.game, row.scenario, row.selection), view)
+        }
+        Camera::Vehicle(camera) => (WorldShot::object(row.game, (b"vehi", row.scenario)), View::of_orbit(&camera.projection(), row.size)),
+    };
+    let mut shot = shot.context("missing kit or GPU")?;
     let load_ms = start.elapsed().as_millis();
     let input = shot.input(view);
     shot.frame(&input);
