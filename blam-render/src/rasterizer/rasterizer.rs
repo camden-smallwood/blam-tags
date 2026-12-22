@@ -399,40 +399,24 @@ fn dx12_memory(adapter: &wgpu::Adapter) -> Option<u64> {
 /// where the driver has no such answer.
 #[cfg(any(windows, target_os = "linux"))]
 fn vulkan_memory(device: &wgpu::Device) -> Option<u64> {
-    use std::ffi::c_void;
-    /// `VkPhysicalDeviceMemoryBudgetPropertiesEXT`.
-    #[repr(C)]
-    struct MemoryBudget {
-        structure: i32,
-        next: *mut c_void,
-        budget: [u64; 16],
-        usage: [u64; 16],
-    }
-    /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT`.
-    const MEMORY_BUDGET: i32 = 1_000_237_000;
-    /// `VK_API_VERSION_1_1`, the first with the call below.
-    const VERSION_1_1: u32 = 1 << 22 | 1 << 12;
-    /// `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`.
-    const NEXT_TO_THE_GPU: u32 = 1;
+    use ash::vk;
 
     // SAFETY: the device is only asked for numbers.
     let device = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
     let instance = device.shared_instance();
-    if instance.instance_api_version() < VERSION_1_1 || !device.enabled_device_extensions().contains(&c"VK_EXT_memory_budget") {
+    if instance.instance_api_version() < vk::API_VERSION_1_1 || !device.enabled_device_extensions().contains(&ash::ext::memory_budget::NAME) {
         return None;
     }
     let ask = instance.raw_instance();
-    let mut heaps = Default::default();
-    // SAFETY: fills a structure of its own type that has nothing chained.
+    let mut memory = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut heaps = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut memory);
+    // SAFETY: the device and instance belong together, the extension is
+    // enabled and both output structures live until the query returns.
     unsafe { ask.get_physical_device_memory_properties2(device.raw_physical_device(), &mut heaps) };
-    let mut memory = MemoryBudget { structure: MEMORY_BUDGET, next: std::ptr::null_mut(), budget: [0; 16], usage: [0; 16] };
-    heaps.p_next = (&raw mut memory).cast();
-    // SAFETY: the extension is on, `memory` has its layout and type number
-    // and outlives the call.
-    unsafe { ask.get_physical_device_memory_properties2(device.raw_physical_device(), &mut heaps) };
-    let count = heaps.memory_properties.memory_heap_count as usize;
-    let next_to_the_gpu = |at: usize| heaps.memory_properties.memory_heaps[at].flags.as_raw() & NEXT_TO_THE_GPU != 0;
-    (0..count.min(memory.budget.len())).filter(|&at| next_to_the_gpu(at)).map(|at| memory.budget[at]).max().filter(|bytes| *bytes > 0)
+    let properties = heaps.memory_properties;
+    properties.memory_heaps_as_slice().iter().zip(memory.heap_budget)
+        .filter_map(|(heap, budget)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL).then_some(budget))
+        .max().filter(|bytes| *bytes > 0)
 }
 
 /// `limits` no better than an NVIDIA GeForce GTX 860M's (Maxwell) on Vulkan
