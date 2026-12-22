@@ -411,6 +411,13 @@ impl ViewLook<'_> {
             Self::Reach(view) => {
                 cloud(view, out);
                 wetness(view, out);
+                // DecoratorsVS uses the view's inline list: five vec4s per
+                // light, with a signed light count in the Draw block.
+                let simple = &view.lights.simple;
+                out.values.extend([
+                    (None, "v_simple_light_count", OverrideValue::Int(simple.count as i32)),
+                    (None, "v_simple_lights", OverrideValue::Rows(Arc::from(simple.rows))),
+                ]);
                 &view.wind
             }
             Self::Halo4(view) => &view.wind,
@@ -819,6 +826,42 @@ fn strip_prefix(strip: &[u32], limit: u32) -> (Vec<[usize; 3]>, Vec<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reach_decorators_bind_the_views_inline_lights_to_draw() {
+        use blam_sim::render::render_lights_reach::simple_light_rows;
+
+        use crate::render::render_lights_screen::InlineLights;
+
+        let first = simple_light_rows([2.0, 3.0, 4.0], [0.0, 0.0, 1.0], [3.0, 1.5, 0.5], [0.5, 2.0, 1.0], [8.0, 4.0]);
+        let second = simple_light_rows([5.0, 6.0, 7.0], [1.0, 0.0, 0.0], [1.0, 2.0, 3.0], [0.25, 4.0, 2.0], [6.0, 2.0]);
+        let mut view = ReachView::default();
+        view.lights.simple.count = 2;
+        view.lights.simple.rows[..5].copy_from_slice(&first);
+        view.lights.simple.rows[5..10].copy_from_slice(&second);
+        // Receiver records may include lights outside the decorator list.
+        view.lights.inline = Arc::new(InlineLights { rows: vec![second], by_slot: vec![(0, 0, 1)] });
+
+        let overrides = |view: &ReachView| {
+            let mut out = DrawOverrides::default();
+            ViewLook::Reach(view).overrides(&mut out, 1.0);
+            out.values
+        };
+        let lit = overrides(&view);
+        assert!(lit.contains(&(None, "v_simple_light_count", OverrideValue::Int(2))));
+        let Some((None, _, OverrideValue::Rows(rows))) = lit.iter().find(|(_, name, _)| *name == "v_simple_lights") else {
+            panic!("missing shared Reach decorator light rows");
+        };
+        assert_eq!(rows.len(), 40);
+        assert_eq!(rows[..5], first);
+        assert_eq!(rows[5..10], second);
+        assert_eq!(rows[10..], [[0.0; 4]; 30]);
+
+        view.lights.simple = Default::default();
+        let unlit = overrides(&view);
+        assert!(unlit.contains(&(None, "v_simple_light_count", OverrideValue::Int(0))));
+        assert!(unlit.contains(&(None, "v_simple_lights", OverrideValue::Rows(Arc::from([[0.0; 4]; 40])))));
+    }
 
     #[test]
     fn strip_restarts_and_degenerates_keep_their_places() {
