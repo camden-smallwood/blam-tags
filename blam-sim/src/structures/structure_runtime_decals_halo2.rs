@@ -48,7 +48,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::TAU;
 
-use blam_tags::TagFile;
+use blam_tags::{TagLoadError, TagStruct};
 use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo2};
 use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealVector3d};
 
@@ -59,9 +59,11 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::cluster_partitions::{engine_point, structure_clusters_in_sphere};
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::structures::structure_runtime_decals_halo1::{DecalBasis, DecalClip, DecalRandom, DecalSheet, decal_geometry, halo1_decal_polygon_fan, postprocess_decal_bounds, surface_plane};
+use crate::structures::structure_runtime_decals_halo1::{DecalBasis, DecalClip, DecalRandom, DecalSheet, decal_cluster, decal_geometry, halo1_decal_polygon_fan, postprocess_decal_bounds, surface_plane};
+pub use crate::structures::structure_runtime_decals_halo1::decal_direction;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
+use crate::tag_files::Tags;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::visibility::visibility_collection::PortalGraph;
 use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::cross;
@@ -82,23 +84,16 @@ pub struct Halo2RuntimeDecal {
     pub cluster: u16,
 }
 
-/// The direction of a stored yaw and pitch (`yaw × π/127`, `pitch × π/254`).
-pub fn decal_direction(yaw: i8, pitch: i8) -> [f32; 3] {
-    let y = f32::from(yaw) * std::f32::consts::PI / 127.0;
-    let p = f32::from(pitch) * std::f32::consts::PI / 254.0;
-    [y.cos() * p.cos(), y.sin() * p.cos(), p.sin()]
-}
-
 /// BSP `bsp`'s runtime decals (M `0x4C0210`), sorted by cluster (stable:
 /// one cluster's decals keep their scenario order).
 pub fn structure_bsp_build_runtime_decals_halo2(level: &Level, bsp: BspIndex) -> Vec<Halo2RuntimeDecal> {
+    let Some(collision) = level.collision.bsp(bsp) else { return Vec::new() };
     let mut out = Vec::new();
     for (i, d) in level.scenario.decals.iter().enumerate() {
         let (Some(definition), Some((yaw, pitch))) = (d.definition.clone(), d.yaw_pitch) else { continue };
-        let Some(c) = level.collision.cluster_at(crate::scenario::scenario_constants::BspMask::single(bsp), d.position) else { continue };
         let dir = decal_direction(yaw, pitch);
-        let position = RealPoint3d { x: d.position.x - 0.1 * dir[0], y: d.position.y - 0.1 * dir[1], z: d.position.z - 0.1 * dir[2] };
-        out.push(Halo2RuntimeDecal { scenario_decal: i as u32, definition, position, direction: dir, yaw_pitch: (yaw, pitch), bsp, cluster: c.cluster });
+        let Some((position, cluster)) = decal_cluster(collision, d.position, dir) else { continue };
+        out.push(Halo2RuntimeDecal { scenario_decal: i as u32, definition, position, direction: dir, yaw_pitch: (yaw, pitch), bsp, cluster });
     }
     out.sort_by_key(|d| d.cluster);
     out
@@ -137,8 +132,7 @@ pub struct Halo2DecalDefinition {
 }
 
 impl Halo2DecalDefinition {
-    pub fn read(r: &TagReference, tag: &TagFile, bitmap: Option<&TagFile>) -> Self {
-        let root = tag.root();
+    fn read(r: TagReference, root: &TagStruct<'_>, tags: &Tags) -> Self {
         let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
         let has = |name: &str| flags.iter().any(|n| n == name);
         let bounds = |name: &str| {
@@ -149,21 +143,23 @@ impl Halo2DecalDefinition {
             let c = root.read_rgb(name);
             [c.red, c.green, c.blue]
         };
+        let bitmap = tag_ref_field(root, "bitmap");
+        let sheet = bitmap.as_ref().and_then(|bitmap| tags.noted(DecalSheet::read(tags, bitmap))).unwrap_or_default();
         Halo2DecalDefinition {
-            tag: r.clone(),
+            tag: r,
             geometry_inherited_by_next: has("geometry inherited by next decal in chain"),
             kind: root.read_int_any("type").unwrap_or(0) as u8,
             layer: root.read_int_any("layer").unwrap_or(0) as u8,
             max_overlapping: root.read_int_any("max overlapping count").unwrap_or(0) as u16,
-            next: tag_ref_field(&root, "next decal in chain"),
+            next: tag_ref_field(root, "next decal in chain"),
             radius: bounds("radius"),
             radius_overlap_rejection: root.read_real("radius overlap rejection").unwrap_or(0.0),
             color: (rgb("color lower bounds"), rgb("color upper bounds")),
             color_interpolation: RgbInterpolation { hsv: has("interpolate color in hsv"), long_way: has("...more colors") },
             no_random_rotation: has("no random rotation"),
             preserve_aspect: has("preserve aspect"),
-            bitmap: tag_ref_field(&root, "bitmap"),
-            sheet: bitmap.map(DecalSheet::read).unwrap_or_default(),
+            bitmap,
+            sheet,
             lifetime: bounds("lifetime"),
             decay_time: bounds("decay time"),
         }
@@ -179,6 +175,26 @@ impl Halo2DecalDefinition {
     /// The decal's radius for the overlap rejection.
     fn rejection_radius(&self) -> f32 {
         self.radius.1 * if self.radius_overlap_rejection == 0.0 { 1.0 } else { self.radius_overlap_rejection }
+    }
+}
+
+impl RuntimeTag for Halo2DecalDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        Ok(Self::read(TagReference {
+            group: Some(u32::from_be_bytes(*b"deca")),
+            path: cx.key().name.to_string(),
+        }, &tag.root(), cx))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.tag.path.capacity()
+            + self.next.as_ref().map_or(0, |tag| tag.path.capacity())
+            + self.bitmap.as_ref().map_or(0, |tag| tag.path.capacity())
+            + self.sheet.heap_bytes()
     }
 }
 
@@ -201,7 +217,7 @@ impl Halo2DecalLife {
 }
 
 /// Every decal tag the scenario's decals (and their chains) use, read once.
-pub fn halo2_decal_definitions_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo2DecalDefinition> {
+pub fn halo2_decal_definitions_load(p: &Tags, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo2DecalDefinition> {
     let mut out: HashMap<String, Halo2DecalDefinition> = HashMap::new();
     let heads: Vec<TagReference> = level.scenario.decals.iter().filter_map(|d| d.definition.clone()).collect();
     halo2_decal_definitions_add(p, &mut out, heads, warnings);
@@ -210,27 +226,25 @@ pub fn halo2_decal_definitions_load(p: &BackendTags, level: &Level, warnings: &m
 
 /// `heads` and their chains added to `out`, each tag read once (an
 /// effect's `decal` parts name theirs).
-pub fn halo2_decal_definitions_add(p: &BackendTags, out: &mut HashMap<String, Halo2DecalDefinition>, heads: impl IntoIterator<Item = TagReference>, warnings: &mut Vec<String>) {
+pub fn halo2_decal_definitions_add(p: &Tags, out: &mut HashMap<String, Halo2DecalDefinition>, heads: impl IntoIterator<Item = TagReference>, warnings: &mut Vec<String>) {
     let mut todo: Vec<TagReference> = heads.into_iter().collect();
     while let Some(r) = todo.pop() {
         let key = r.path.to_ascii_lowercase();
         if out.contains_key(&key) {
             continue;
         }
-        let tag = match p.read_reference_shared(&r) {
-            Ok(t) => t,
+        let def = match p.runtime::<Halo2DecalDefinition>(&r, &()) {
+            Ok(def) => def,
             Err(e) => {
                 warnings.push(format!("decal {}: {e}", r.path));
                 out.insert(key, Halo2DecalDefinition { tag: r.clone(), ..Halo2DecalDefinition::default() }.postprocessed());
                 continue;
             }
         };
-        let bitmap = tag_ref_field(&tag.root(), "bitmap").and_then(|b| p.read_reference_shared(&b).ok());
-        let def = Halo2DecalDefinition::read(&r, &tag, bitmap.as_deref());
         if let Some(n) = &def.next {
             todo.push(n.clone());
         }
-        out.insert(key, def);
+        out.insert(key, Halo2DecalDefinition { tag: r, ..(*def).clone() });
     }
 }
 
@@ -247,6 +261,7 @@ pub struct Halo2DecalMesh {
     pub scenario_decal: u32,
     pub definition: TagReference,
     pub layer: u8,
+    pub bitmap: Option<TagReference>,
     /// The image of the bitmap it draws.
     pub bitmap_index: usize,
     pub color: [f32; 3],
@@ -487,6 +502,7 @@ fn decal_chain_on(
             scenario_decal: chain.scenario_decal,
             definition: tag.clone(),
             layer: def.layer,
+            bitmap: def.bitmap.clone(),
             bitmap_index,
             // As the game's color bytes hold it (Sapien `0x5C7E40`).
             color: color.map(|c| (c * 255.0).trunc() / 255.0),
@@ -742,6 +758,20 @@ pub fn place_effect_decals(level: &Level, definitions: &HashMap<String, Halo2Dec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_runtime_decal_uses_the_cluster_of_its_pulled_back_position() {
+        let collision = BspCollision {
+            structure: std::sync::Arc::new(crate::physics::collision_bsp::tests::floor()),
+            leaf_clusters: [7].into(),
+            ..BspCollision::default()
+        };
+        let position = RealPoint3d { x: 0.5, y: 0.5, z: -0.05 };
+        assert_eq!(collision.structure.bsp3d_test_point(position), None);
+        let (shifted, cluster) = decal_cluster(&collision, position, decal_direction(0, -127)).expect("pulled back above the floor");
+        assert_eq!(cluster, 7);
+        assert!((shifted.z - 0.05).abs() < 1e-6);
+    }
 
     #[test]
     fn direction_from_stored_angles() {

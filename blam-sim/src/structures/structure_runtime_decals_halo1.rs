@@ -25,28 +25,27 @@
 //! flood passed; vertices lifted off their surfaces, uv quantised to 8 bits,
 //! fans. The intensity and colour draws follow.
 //!
-//! Not done: the media test of the ray (a nearer water or fog plane hit
-//! refuses the decal), the 1,024-vertex budget's interaction with the
-//! game's queue order beyond what is transcribed, and the per-cluster list
-//! order (the game's `qsort` is not stable; this sort is).
+//! MCC Sapien 0x56E670: a nearer water or fog-plane hit refuses the decal.
 
 use std::collections::HashMap;
 use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use std::f32::consts::TAU;
 
-use blam_tags::TagFile;
-use blam_tags::bitmap::BitmapDefinition;
+use blam_tags::TagLoadError;
+use blam_tags::bitmap::BitmapHeader;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags_definitions::runtime::fold;
 
-use crate::geometry::geometry_sampling::read_tag;
 use crate::physics::bsp2d::{PROJECTION_AXES, projection_axis};
 use crate::physics::collision_bsp::{CollisionBspModel, CollisionSurface, CollisionTestFlags};
 use crate::physics::collisions::BspCollision;
 use crate::scenario::scenario_constants::BspIndex;
+use crate::scenario::level_media::LevelMedia;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
+use crate::tag_files::Tags;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::structures::structure_bsp_constants::ClusterReference;
 use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::{cross, dot, minus, normalize3d, perpendicular, plus, rotate_about_by_matrix, scaled};
 
@@ -87,7 +86,7 @@ pub struct Halo1RuntimeDecal {
 /// `vector3d_from_euler_angles2d` of a decal's yaw and pitch bytes (MCC
 /// `0x7BCB00`), in the float32 sequence the postprocess uses: angles as
 /// float32, each cosine and sine taken in double and rounded back.
-pub fn halo1_decal_direction(yaw: i8, pitch: i8) -> [f32; 3] {
+pub fn decal_direction(yaw: i8, pitch: i8) -> [f32; 3] {
     let yaw_f = f32::from(yaw) * YAW_STEP;
     let pitch_f = f32::from(pitch) * PITCH_STEP;
     let cp = f64::from(pitch_f).cos() as f32;
@@ -103,16 +102,23 @@ pub fn halo1_runtime_decal_point(position: [f32; 3], direction: [f32; 3]) -> [f3
     [0, 1, 2].map(|k| position[k] - direction[k] * PULL_BACK)
 }
 
+/// Halo CE 0x7BCB00 / Halo 2 0x4C0210 test and store the same pulled-back point.
+pub(super) fn decal_cluster(collision: &BspCollision, position: RealPoint3d, direction: [f32; 3]) -> Option<(RealPoint3d, u16)> {
+    let [x, y, z] = halo1_runtime_decal_point([position.x, position.y, position.z], direction);
+    let at = RealPoint3d { x, y, z };
+    let cluster = collision.structure.bsp3d_test_point(at).and_then(|leaf| collision.cluster_of_leaf(leaf))?;
+    Some((at, cluster))
+}
+
 /// BSP `bsp`'s runtime decals (3-ce §F.1.3), sorted by cluster.
 pub fn structure_bsp_build_runtime_decals_halo1(level: &Level, bsp: BspIndex) -> Vec<Halo1RuntimeDecal> {
     let Some(collision) = level.collision.bsp(bsp) else { return Vec::new() };
     let mut out: Vec<Halo1RuntimeDecal> = Vec::new();
     for (i, d) in level.scenario.decals.iter().enumerate() {
         let (Some(definition), Some((yaw, pitch))) = (d.definition.clone(), d.yaw_pitch) else { continue };
-        let direction = halo1_decal_direction(yaw, pitch);
-        let position = halo1_runtime_decal_point([d.position.x, d.position.y, d.position.z], direction);
-        let at = RealPoint3d { x: position[0], y: position[1], z: position[2] };
-        let Some(cluster) = collision.structure.bsp3d_test_point(at).and_then(|leaf| collision.cluster_of_leaf(leaf)) else { continue };
+        let direction = decal_direction(yaw, pitch);
+        let Some((at, cluster)) = decal_cluster(collision, d.position, direction) else { continue };
+        let position = [at.x, at.y, at.z];
         out.push(Halo1RuntimeDecal { scenario_decal: i as u32, definition, position, yaw, pitch, direction, bsp, cluster });
     }
     out.sort_by_key(|d| d.cluster);
@@ -148,8 +154,9 @@ pub struct DecalSheet {
 
 impl DecalSheet {
     /// What `bitmap` holds.
-    pub fn read(bitmap: &TagFile) -> DecalSheet {
-        let definition = BitmapDefinition::from_tag(bitmap);
+    pub(super) fn read(tags: &Tags, bitmap: &TagReference) -> Result<Self, TagLoadError> {
+        let definition = tags.runtime::<BitmapHeader>(bitmap, &())?;
+        let skim = tags.skim(bitmap)?;
         let sizes: Vec<(u16, u16)> = definition.images.iter().map(|i| (i.width, i.height)).collect();
         let sequences: Vec<Vec<DecalSprite>> = definition
             .sequences
@@ -162,8 +169,8 @@ impl DecalSheet {
             })
             .collect();
         let maximum_sprite_extent = maximum_sprite_extent(&sequences, &sizes);
-        let is_sprites = bitmap.root().read_enum_name("type").is_some_and(|t| fold(&t) == fold("sprites"));
-        DecalSheet { is_sprites, sequences, sizes, maximum_sprite_extent }
+        let is_sprites = skim.root().read_enum_name("type").is_some_and(|t| fold(&t) == fold("sprites"));
+        Ok(DecalSheet { is_sprites, sequences, sizes, maximum_sprite_extent })
     }
 
     /// A decal of `radius` drawing `sequence`: `(uv rect (u0, u1, v0, v1),
@@ -249,9 +256,35 @@ fn option_index(name: Option<String>, options: &[&str]) -> u8 {
     name.map(|n| fold(&n)).and_then(|n| options.iter().position(|o| fold(o) == n)).unwrap_or(0) as u8
 }
 
-/// A `decal` tag postprocessed, with its map read through `p`.
-pub fn halo1_decal_definition_read(p: &BackendTags, tag: TagReference, file: &TagFile, warnings: &mut Vec<String>) -> Halo1DecalDefinition {
-    let root = file.root();
+impl RuntimeTag for Halo1DecalDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let file = cx.own()?;
+        Ok(halo1_decal_definition_read(cx, TagReference {
+            group: Some(u32::from_be_bytes(*b"deca")),
+            path: cx.key().name.to_string(),
+        }, &file.root()))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.tag.path.capacity()
+            + self.next.as_ref().map_or(0, |tag| tag.path.capacity())
+            + self.map.as_ref().map_or(0, |tag| tag.path.capacity())
+            + self.sheet.heap_bytes()
+    }
+}
+
+impl DecalSheet {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.sizes.capacity() * size_of::<(u16, u16)>()
+            + self.sequences.capacity() * size_of::<Vec<DecalSprite>>()
+            + self.sequences.iter().map(|seq| seq.capacity() * size_of::<DecalSprite>()).sum::<usize>()
+    }
+}
+
+fn halo1_decal_definition_read(tags: &Tags, tag: TagReference, root: &blam_tags::TagStruct<'_>) -> Halo1DecalDefinition {
     let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().iter().map(|(_, n)| fold(n)).collect();
     let has = |name: &str| flags.contains(&fold(name));
     let bounds = |name: &str| {
@@ -277,7 +310,7 @@ pub fn halo1_decal_definition_read(p: &BackendTags, tag: TagReference, file: &Ta
         preserve_aspect: has("preserve aspect"),
         kind: option_index(root.read_enum_name("type"), &["scratch", "splatter", "burn", "painted sign"]),
         layer,
-        next: tag_ref_field(&root, "next decal in chain"),
+        next: tag_ref_field(root, "next decal in chain"),
         radius: bounds("radius"),
         intensity: fraction("intensity"),
         color_lower: rgb("color lower bounds"),
@@ -288,7 +321,7 @@ pub fn halo1_decal_definition_read(p: &BackendTags, tag: TagReference, file: &Ta
             root.read_enum_name("framebuffer blend function"),
             &["alpha blend", "multiply", "double multiply", "add", "subtract", "component min", "component max", "alpha-multiply add"],
         ),
-        map: tag_ref_field(&root, "map"),
+        map: tag_ref_field(root, "map"),
         tag,
         ..Halo1DecalDefinition::default()
     };
@@ -297,10 +330,8 @@ pub fn halo1_decal_definition_read(p: &BackendTags, tag: TagReference, file: &Ta
         d.intensity = (1.0, 1.0);
     }
     postprocess_decal_bounds(&mut d.lifetime, &mut d.radius, (&mut d.color_lower, &mut d.color_upper));
-    if let Some(map) = d.map.clone()
-        && let Some(bitmap) = read_tag(p, &map, warnings)
-    {
-        d.sheet = DecalSheet::read(&bitmap);
+    if let Some(map) = &d.map {
+        d.sheet = tags.noted(DecalSheet::read(tags, map)).unwrap_or_default();
     }
     d
 }
@@ -331,7 +362,7 @@ impl Halo1DecalInputs {
 }
 
 /// [`Halo1DecalInputs`] for `level`.
-pub fn halo1_decal_inputs_load(p: &BackendTags, level: &Level) -> Halo1DecalInputs {
+pub fn halo1_decal_inputs_load(p: &Tags, level: &Level) -> Halo1DecalInputs {
     let mut out = Halo1DecalInputs::default();
     halo1_decal_inputs_add(p, &mut out, level.scenario.decals.iter().filter_map(|d| d.definition.clone()));
     out
@@ -339,19 +370,25 @@ pub fn halo1_decal_inputs_load(p: &BackendTags, level: &Level) -> Halo1DecalInpu
 
 /// The definitions `refs` name, and the chains they lead, read into
 /// `inputs` (an effect's decal parts).
-pub fn halo1_decal_inputs_add(p: &BackendTags, inputs: &mut Halo1DecalInputs, refs: impl IntoIterator<Item = TagReference>) {
+pub fn halo1_decal_inputs_add(p: &Tags, inputs: &mut Halo1DecalInputs, refs: impl IntoIterator<Item = TagReference>) {
     let mut todo: Vec<TagReference> = refs.into_iter().collect();
+    let mut seen = std::collections::HashSet::new();
     while let Some(r) = todo.pop() {
         let key = r.path.to_ascii_lowercase();
-        if inputs.definitions.contains_key(&key) {
+        if inputs.definitions.contains_key(&key) || !seen.insert(key.clone()) {
             continue;
         }
-        let Some(file) = read_tag(p, &r, &mut inputs.warnings) else { continue };
-        let d = halo1_decal_definition_read(p, r, &file, &mut inputs.warnings);
+        let d = match p.runtime::<Halo1DecalDefinition>(&r, &()) {
+            Ok(d) => d,
+            Err(e) => {
+                inputs.warnings.push(format!("decal {}: {e}", r.path));
+                continue;
+            }
+        };
         if let Some(next) = &d.next {
             todo.push(next.clone());
         }
-        inputs.definitions.insert(key, d);
+        inputs.definitions.insert(key, Halo1DecalDefinition { tag: r, ..(*d).clone() });
     }
 }
 
@@ -980,7 +1017,7 @@ struct Inherited {
 pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: &Halo1RuntimeDecal, index: u32) -> Result<Vec<Halo1DecalMesh>, Halo1DecalMiss> {
     let ids = DecalIds { runtime_decal: index, scenario_decal: rd.scenario_decal, bsp: rd.bsp, cluster: rd.cluster };
     let mut rng = DecalRandom::seeded(rd.position);
-    decal_new_along(collision, inputs, &rd.definition, rd.position, rd.direction, 1.0, ids, &mut rng, None)
+    decal_new_along(collision, inputs, &rd.definition, rd.position, rd.direction, 1.0, ids, &mut rng, None, None)
 }
 
 /// An effect's `decal` part (`sub_524E40` → `decal_new` MCC `0x5209D0` with
@@ -989,11 +1026,11 @@ pub fn halo1_decal_new(collision: &BspCollision, inputs: &Halo1DecalInputs, rd: 
 /// reads 1). `decal_new` with `a5` 0 leaves the local random where it is:
 /// the decal draws from `seed` (the effects' stream, `dword_5544538`,
 /// `get_global_local_random_seed_address`), which is left where the decal
-/// leaves it; a cast that meets nothing draws nothing. Not modelled: the cast's media bit (`0x100061`: a water
-/// surface met first makes no decal).
+/// leaves it; a cast that meets water before structure makes no decal.
 #[allow(clippy::too_many_arguments, reason = "the game's call takes these")]
 pub fn halo1_decal_new_from_effect(
-    collision: &BspCollision,
+    level: &Level,
+    bsp: BspIndex,
     inputs: &Halo1DecalInputs,
     definition: &TagReference,
     start: [f32; 3],
@@ -1002,12 +1039,13 @@ pub fn halo1_decal_new_from_effect(
     seed: &mut u32,
     cache: &mut dyn Halo1DecalCache,
 ) -> Result<Vec<Halo1DecalMesh>, Halo1DecalMiss> {
+    let collision = level.collision.bsp(bsp).ok_or(Halo1DecalMiss::NoHit)?;
     let at = RealPoint3d { x: start[0], y: start[1], z: start[2] };
     let cluster = collision.structure.bsp3d_test_point(at).and_then(|leaf| collision.cluster_of_leaf(leaf)).unwrap_or(0);
-    let ids = DecalIds { runtime_decal: u32::MAX, scenario_decal: u32::MAX, bsp: collision.index, cluster };
+    let ids = DecalIds { runtime_decal: u32::MAX, scenario_decal: u32::MAX, bsp, cluster };
     let modifier = if radius_modifier == 0.0 { 1.0 } else { radius_modifier };
     let mut rng = DecalRandom(*seed);
-    let made = decal_new_along(collision, inputs, definition, start, vector, modifier, ids, &mut rng, Some(cache));
+    let made = decal_new_along(collision, inputs, definition, start, vector, modifier, ids, &mut rng, Some(cache), Some(&level.media));
     *seed = rng.0;
     made
 }
@@ -1033,6 +1071,7 @@ fn decal_new_along(
     ids: DecalIds,
     rng: &mut DecalRandom,
     mut cache: Option<&mut dyn Halo1DecalCache>,
+    media: Option<&LevelMedia>,
 ) -> Result<Vec<Halo1DecalMesh>, Halo1DecalMiss> {
     let first = inputs.definition(first).ok_or(Halo1DecalMiss::NoDefinition)?;
     if first.water_effect {
@@ -1042,6 +1081,10 @@ fn decal_new_along(
     let position = start;
     let start = RealPoint3d { x: start[0], y: start[1], z: start[2] };
     let hit = bsp.test_vector(start, RealVector3d { i: dir[0], j: dir[1], k: dir[2] }, 1.0, CollisionTestFlags::front_facing()).ok_or(Halo1DecalMiss::NoHit)?;
+    // 0x56E670 accepts only a structure hit; a nearer fog/water plane wins.
+    if media.is_some_and(|media| media_blocks_decal(media, collision, ids.bsp, position, dir, hit.t)) {
+        return Err(Halo1DecalMiss::NoHit);
+    }
     let normal = bsp.hit_normal(&hit);
     let n = [normal.i, normal.j, normal.k];
     let mut origin = [hit.point.x, hit.point.y, hit.point.z];
@@ -1180,6 +1223,28 @@ fn decal_new_along(
     Ok(out)
 }
 
+fn media_blocks_decal(media: &LevelMedia, collision: &BspCollision, bsp: BspIndex, start: V3, direction: V3, solid_t: f32) -> bool {
+    let point = |t: f32| {
+        let [x, y, z] = plus(start, scaled(direction, t));
+        RealPoint3d { x, y, z }
+    };
+    // The midpoint sphere covers the segment. Check the actual crossing's
+    // cluster so an unrelated brush met only by the sphere cannot stop it.
+    let half = solid_t * 0.5;
+    let radius = half * dot(direction, direction).sqrt();
+    let mut clusters: Vec<_> = collision.structure.sphere_leaves(point(half), radius).into_iter().filter_map(|leaf| collision.cluster_of_leaf(leaf)).collect();
+    clusters.sort_unstable();
+    clusters.dedup();
+    clusters.into_iter().any(|cluster| {
+        let Some((t, _)) = media.first_hit(ClusterReference { bsp, cluster }, start, direction) else { return false };
+        let before = (t - 1e-4).max(0.0);
+        let after = (t + 1e-4).min(solid_t);
+        t < solid_t && [before, after].into_iter().any(|t| {
+            collision.structure.bsp3d_test_point(point(t)).and_then(|leaf| collision.cluster_of_leaf(leaf)) == Some(cluster)
+        })
+    })
+}
+
 /// The basis of E.4.2 (random call 1 on the random-rotation branch).
 fn decal_basis(rng: &mut DecalRandom, d: &Halo1DecalDefinition, dir: V3, n: V3, origin: V3) -> DecalBasis {
     let (c, s, p) = if !d.no_random_rotation || dot(dir, n) >= -0.0001 {
@@ -1221,7 +1286,9 @@ pub fn halo1_decals(level: &Level, inputs: &Halo1DecalInputs) -> Halo1Decals {
         let Some(collision) = level.collision.bsp(b.index) else { continue };
         for rd in structure_bsp_build_runtime_decals_halo1(level, b.index) {
             let index = out.runtime.len() as u32;
-            match halo1_decal_new(collision, inputs, &rd, index) {
+            let ids = DecalIds { runtime_decal: index, scenario_decal: rd.scenario_decal, bsp: rd.bsp, cluster: rd.cluster };
+            let mut rng = DecalRandom::seeded(rd.position);
+            match decal_new_along(collision, inputs, &rd.definition, rd.position, rd.direction, 1.0, ids, &mut rng, None, Some(&level.media)) {
                 Ok(meshes) => out.meshes.extend(meshes),
                 Err(miss) => *out.misses.entry(miss).or_default() += 1,
             }
@@ -1561,13 +1628,13 @@ pub(crate) mod tests {
 
     #[test]
     fn the_direction_and_pull_back_follow_the_bytes() {
-        let d = halo1_decal_direction(0, 0);
+        let d = decal_direction(0, 0);
         assert_eq!(d, [1.0, 0.0, 0.0]);
         // 127 yaw steps is π: backwards.
-        let back = halo1_decal_direction(127, 0);
+        let back = decal_direction(127, 0);
         assert!((back[0] + 1.0).abs() < 1e-6);
         // 127 pitch steps is straight up.
-        let up = halo1_decal_direction(0, 127);
+        let up = decal_direction(0, 127);
         assert!((up[2] - 1.0).abs() < 1e-6);
         assert_eq!(halo1_runtime_decal_point([1.0, 2.0, 3.0], [1.0, 0.0, 0.0]), [0.9, 2.0, 3.0]);
     }

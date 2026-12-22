@@ -2,7 +2,7 @@
 //! ([`structure_runtime_decals`](crate::structures::structure_runtime_decals)):
 //! which write the specular mask.
 
-use crate::structures::structure_runtime_decals::RuntimeDecalInputs;
+use crate::structures::structure_runtime_decals::DecalDefinition;
 
 /// Reach's rule for which pre-lighting decals write the albedo target's
 /// alpha (the specular mask), applied to `systems` before Halo 3's decal
@@ -17,20 +17,15 @@ use crate::structures::structure_runtime_decals::RuntimeDecalInputs;
 /// (m10's `scorch_1`: multiply, `modulate`, its multiplier a constant
 /// 1) set the mask across its whole quad, a darker rectangle where the
 ///    lit pass reads it.
-pub fn reach_decal_specular_writes(systems: &mut RuntimeDecalInputs) {
-    for system in systems.systems.values_mut() {
-        for decal in &mut system.decals {
-            // `(int)(m · 255) << 24` against `0xFF000000`: the byte, truncated.
-            let byte = (decal.specular_multiplier.clamp(0.0, 1.0) * 255.0) as u32;
-            decal.specular_modulate &= byte != 255;
-        }
-    }
+pub(super) fn reach_decal_specular_writes(decal: &mut DecalDefinition) {
+    // `(int)(m · 255) << 24` against `0xFF000000`: the byte, truncated.
+    let byte = (decal.specular_multiplier.clamp(0.0, 1.0) * 255.0) as u32;
+    decal.specular_modulate &= byte != 255;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::structures::structure_runtime_decals::{DecalDefinition, DecalSystemDefinition};
 
     /// Reach's specular rule (`reach_decal_specular_writes`): a `modulate`
     /// decal whose multiplier is 1 writes colour alone, one below 1 (and
@@ -39,14 +34,14 @@ mod tests {
     /// `modulate` decals write it.
     #[test]
     fn a_reach_decal_with_multiplier_one_leaves_the_specular_mask() {
-        let decal = |modulate: bool, multiplier: f32| DecalDefinition { specular_modulate: modulate, specular_multiplier: multiplier, ..DecalDefinition::default() };
-        let system = DecalSystemDefinition { decals: vec![decal(true, 1.0), decal(true, 0.5), decal(true, 0.999), decal(false, 0.5)], ..DecalSystemDefinition::default() };
-        let mut systems = RuntimeDecalInputs::default();
-        systems.systems.insert("scorch".to_owned(), system);
-        let halo3: Vec<bool> = systems.systems["scorch"].decals.iter().map(|d| d.specular_modulate).collect();
-        assert_eq!(halo3, [true, true, true, false], "control: the option alone");
-        reach_decal_specular_writes(&mut systems);
-        let reach: Vec<bool> = systems.systems["scorch"].decals.iter().map(|d| d.specular_modulate).collect();
-        assert_eq!(reach, [false, true, true, false]);
+        let cases = [(true, 1.0), (true, 0.5), (true, 0.999), (false, 0.5)];
+        let actual = cases.map(|(modulate, multiplier)| {
+            let mut decal = DecalDefinition::default();
+            decal.specular_modulate = modulate;
+            decal.specular_multiplier = multiplier;
+            reach_decal_specular_writes(&mut decal);
+            decal.specular_modulate
+        });
+        assert_eq!(actual, [false, true, true, false]);
     }
 }

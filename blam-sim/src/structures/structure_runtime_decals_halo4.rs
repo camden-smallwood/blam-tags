@@ -1,12 +1,8 @@
-//! Halo 4's scenario decals: projected at load onto the level's geometry,
-//! clipped to the decal's box and handed to the renderer as triangles
-//! (package W1c). Halo 4 bakes nothing: the sbsp's `runtime decals` and
-//! `preplaced decal*` blocks are empty in every kit BSP (1-h4 §9.1), and the
-//! decal manager is new code (`blofeld\effects\decal_manager.cpp`), not
-//! Halo 3's collision walk (`structure_runtime_decals`).
+//! Halo 4 and Halo 2 Anniversary project scenario decals onto the static
+//! Havok environment at load (Sapien 0x14050B030).
 //!
 //! Addresses: X = the 360 `midnight_tag_debug.xex` (2013-01-14, symbolled),
-//! M = MCC `halo4_tag_test.exe`. Read for this package.
+//! M = MCC `halo4_tag_test.exe`.
 //!
 //! # Placement (`DecalManager::CreateFromScenario` X `0x830BBED0`, M `sub_14025C250`)
 //!
@@ -24,8 +20,7 @@
 //!
 //! A ray from the origin, 1 wu along the normalized direction
 //! (`PhysicsRayCast`); with no hit the same ray reversed, which marks the
-//! decal *reversed* (runtime flag 2). The scale is (1, 1) when either axis
-//! is under 1e−4. Each decal of the system (`decals[i]`, a decal system of
+//! decal *reversed* (runtime flag 2). Each decal of the system (`decals[i]`, a decal system of
 //! its own in the manager) takes the radius `min_i + (max_0 − min_0)·(rand()
 //! % 100)·0.01` (the range's span is decal 0's: `get_radius_max` and the
 //! second `get_radius_min` read the definition fetched before the loop) and
@@ -46,8 +41,7 @@
 //! Otherwise `CollectHavokTriangles` (X `0x830B86F8`): the static
 //! environment's triangles penetrating a sphere of radius `√(ex² + ey²)` at
 //! the hit, each kept when the angle between its normal and the hit's is
-//! under the cull angle, at most the system's ring buffer (X `0x82B2ADB8`:
-//! the larger of the definition's and the static bucket's) and 3,333 points.
+//! under the cull angle, at most 3,333 points in the editor.
 //! `ClipAndSubmitMesh` (X `0x830B9398`) clips each to the box `|d · left| ≤
 //! ex`, `|d · up| ≤ ey`, `|d · normal| ≤ min(ex, ey)` about the hit;
 //! `SubmitPolygonFan` (X `0x830B9F50`) fans the polygon. Each triangle
@@ -91,36 +85,25 @@
 //! ([`decal_hit_cluster`]). The hit itself lies on the surface, where the
 //! point test may answer the cluster behind the wall or none.
 //!
-//! **Deviations** (named):
-//! - The triangles are the level's render geometry (clusters and every
-//!   placed instance, prefab instances included, not `render only` or `not
-//!   for render`, opaque parts), not the Havok static environment, which is
-//!   built from collision the loose prefab bodies do not carry for the merged
-//!   instances. Each triangle's normal is its geometric normal turned to
-//!   agree with its vertex normals.
-//! - The ray is the same triangle soup's, front faces only (`collision_test_
-//!   flags_build(8, 1)` not decoded).
-//! - `rand()` is a seeded MSVC generator per scenario decal, so a level's
-//!   decals are the same at every load.
-//! - Sprite rectangles are not read (the whole bitmap): no kit level decal
-//!   system names a sprite sheet the scenario decals use \[inferred\].
+//! The `rand()` stream is seeded per scenario decal for repeatable previews.
 
-use std::collections::HashMap;
-
-use blam_tags::TagStruct;
-use blam_tags::math::{RealMatrix4x3, RealPoint3d};
-use blam_tags::render_model::GeometryPartType;
-
-use crate::geometry::geometry_definitions::LevelMesh;
-use blam_tags::math::real_math::{cross, dot, unit_or_unchanged};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use blam_tags::math::RealPoint3d;
+use blam_tags::math::real_math::{Aabb, BoundingSphere, cross, dot, unit_or_unchanged};
 use blam_tags::math::matrix_math::quaternion_basis;
-use crate::geometry::geometry_sampling::transform_normal;
-use crate::physics::collision_instanced_geometry::to_world;
+use crate::physics::box_bvh::BoxBvh;
+use crate::physics::collision_instanced_geometry::to_local;
 use crate::physics::collisions::LeafLocator;
+use crate::physics::havok_environment_halo4::{HavokCompound, HavokMesh, QsTransform};
+use crate::scenario::par_map::par_map;
 use crate::scenario::scenario::ScenarioDecal;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use crate::scenario::scenario_layers::{Category, LayerKind};
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::BackendTags;
+use crate::structures::structure_bsp_constants::ClusterReference;
+use super::structure_runtime_decals::{DecalMesh, DecalSystemDefinition, DecalVertex, placement_scale};
+use crate::tag_files::Tags;
 use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::minus;
 use blam_tags::math::real_math::{distance, length, plus_scaled};
@@ -140,12 +123,8 @@ pub const MAXIMUM_POINTS: usize = 3333;
 pub const HIT_CLUSTER_OFFSET: f32 = 0.05;
 /// `SetupTriangle`'s smallest triangle area.
 pub const MINIMUM_TRIANGLE_AREA: f32 = 0.000_1;
-/// `x_cull_angle_min` (X `0x86DCA688`) and `x_clamp_angle_max` (X `0x86DCA68C`), degrees.
-pub const CULL_ANGLE_MIN: f32 = 1.0;
-pub const CLAMP_ANGLE_MAX: f32 = 89.0;
-/// The definition's least depth bias and its default radius.
+/// The definition's least depth bias.
 pub const DEPTH_BIAS_MIN: f32 = 0.001;
-pub const RADIUS_DEFAULT: f32 = 0.1;
 
 // ---------------------------------------------------------------- placement
 
@@ -194,7 +173,7 @@ pub fn scenario_decal_to_decal_input(index: u32, decal: &ScenarioDecal, extras: 
         origin,
         direction,
         left,
-        scale: [decal.scale.0, decal.scale.1],
+        scale: placement_scale(decal.scale),
         cull_angle: extras.cull_angle,
         force_planar: extras.force_planar,
     })
@@ -205,183 +184,35 @@ pub fn manual_bsps_admit(manual: BspMask, active: BspMask) -> bool {
     manual.is_empty() || manual.0 & active.0 != 0
 }
 
-// ---------------------------------------------------------------- definitions
-
-/// One `decals[]` element of a `decal_system`, postprocessed (module doc).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Halo4DecalDefinition {
-    pub name: String,
-    /// Flag bit 0 `render in transparents pass`: drawn after the lighting.
-    pub post_lighting: bool,
-    pub radius: (f32, f32),
-    /// Degrees.
-    pub clamp_angle: f32,
-    pub cull_angle: f32,
-    pub depth_bias: f32,
-}
-
-/// `c_decal_definition::postprocess_block_proc` over one element.
-pub fn halo4_decal_definition_read(e: &TagStruct<'_>) -> Halo4DecalDefinition {
-    let flags = e.read_int_any("flags").unwrap_or(0);
-    let bounds = e.read_real_bounds("radius");
-    let (lower, upper) = (bounds.lower, bounds.upper.max(bounds.lower));
-    let radius = if upper <= 0.0 { (RADIUS_DEFAULT, RADIUS_DEFAULT) } else { (lower, upper) };
-    let cull_angle = e.read_real("cull angle").unwrap_or(90.0).max(CULL_ANGLE_MIN);
-    let clamp_angle = e.read_real("clamp angle").unwrap_or(75.0).min(CLAMP_ANGLE_MAX).min(cull_angle);
-    Halo4DecalDefinition {
-        name: e.read_string_id("decal name").unwrap_or_default(),
-        post_lighting: flags & 1 != 0,
-        radius,
-        clamp_angle,
-        cull_angle,
-        depth_bias: e.read_real("depth bias").unwrap_or(0.0).max(DEPTH_BIAS_MIN),
-    }
-}
-
-/// A `decal_system` as the manager reads it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Halo4DecalSystem {
-    pub tag: TagReference,
-    /// System flag bit 0 (`get_random_rotation` X `0x830BB7C8`).
-    pub random_rotation: bool,
-    /// System flag bit 1 (`get_force_planar` X `0x830BACB8`).
-    pub force_planar: bool,
-    /// `ring buffer size (in triangles)` (multiplayer) and the single
-    /// player one (`c_decal_system_definition::GetRingBufferEntries` X
-    /// `0x82B2AD68`).
-    pub ring_buffer: (i32, i32),
-    /// `material shader fade time`, at least 1e−4 (`GetShaderFadeTime` X
-    /// `0x830B5918`): the vertex stage's `vsCurrentTimeLifetime.x`.
-    pub shader_fade_time: f32,
-    pub decals: Vec<Halo4DecalDefinition>,
-}
-
-impl Halo4DecalSystem {
-    /// The system at `tag` from its root (`c_decal_system_definition::
-    /// postprocess_proc` X `0x831D22C8`: a ring buffer under 2 is 16, over
-    /// 21,845 is 21,844; a single-player one under 2 is the multiplayer one).
-    pub fn read(tag: TagReference, root: &TagStruct<'_>) -> Self {
-        let flags = root.read_int_any("flags").unwrap_or(0);
-        let int = |needle: &str| root.field_containing(needle).and_then(|f| root.read_int_any(&f.clean_name())).unwrap_or(0) as i32;
-        let mut mp = int("ring buffer size (in");
-        if mp < 2 {
-            mp = 16;
-        }
-        mp = mp.min(21_844);
-        let mut sp = int("ring buffer size single player");
-        if sp < 2 {
-            sp = mp;
-        }
-        let decals = root.field("decals").and_then(|f| f.as_block()).map(|b| b.iter().map(|e| halo4_decal_definition_read(&e)).collect()).unwrap_or_default();
-        Self {
-            tag,
-            random_rotation: flags & 1 != 0,
-            force_planar: flags & 2 != 0,
-            ring_buffer: (mp, sp),
-            shader_fade_time: root.read_real("material shader fade time").unwrap_or(0.0).max(0.000_1),
-            decals,
-        }
-    }
-}
-
-/// What [`halo4_decals`] reads beyond the level.
-#[derive(Debug, Clone, Default)]
-pub struct Halo4DecalInputs {
-    /// The creation messages, in scenario order, those the BSP test and the
-    /// 2,048 limit admit.
-    pub decals: Vec<Halo4DecalInput>,
-    /// By lowercased tag path.
-    pub systems: HashMap<String, Halo4DecalSystem>,
-    /// `decal palette[].max static bucket size`, by lowercased path.
-    pub bucket_sizes: HashMap<String, i32>,
-    /// The scenario's `decal depth bias override` (0: none).
-    pub depth_bias_override: f32,
-    /// Decals the BSP test or the limit dropped, and those with no
-    /// definition or rotation.
-    pub gated_out: usize,
-    pub unplaceable: usize,
-    pub warnings: Vec<String>,
-}
-
-impl Halo4DecalInputs {
-    pub fn system(&self, r: &TagReference) -> Option<&Halo4DecalSystem> {
-        self.systems.get(&r.path.to_ascii_lowercase())
-    }
-
-    /// The triangle budget of one decal of `system` (module doc).
-    pub fn triangle_budget(&self, system: &Halo4DecalSystem) -> usize {
-        let bucket = self.bucket_sizes.get(&system.tag.path.to_ascii_lowercase()).copied().unwrap_or(0);
-        let ring = system.ring_buffer.0.max(system.ring_buffer.1).max(bucket).max(0) as usize;
-        ring.min(MAXIMUM_POINTS / 3)
-    }
-}
-
-/// The scenario layers holding decals, in the scenario model's order: the
-/// root, then each merged child whose `decals` it took.
-fn decal_layers(level: &Level) -> Vec<String> {
-    let mut paths = vec![level.scenario.path.clone()];
-    paths.extend(level.scenario.merges.sources.iter().filter(|s| s.group == "scenario" && s.blocks.iter().any(|(b, n)| b == "decals" && *n > 0)).map(|s| s.path.clone()));
-    paths
-}
-
-/// Every system the level's decals name, the placements' extras, the
-/// palette's bucket sizes and the depth bias override, read over the
-/// scenario layers; then the creation messages.
-pub fn halo4_decal_inputs_load(p: &BackendTags, level: &Level) -> Halo4DecalInputs {
-    let mut out = Halo4DecalInputs::default();
+/// The scenario layers hold the placement-dependent flags and cull angles.
+fn decal_inputs(tags: &Tags, level: &Level) -> (Vec<Halo4DecalInput>, f32) {
     let mut extras: Vec<Halo4DecalPlacementExtras> = Vec::new();
-    for (k, path) in decal_layers(level).into_iter().enumerate() {
-        let tag = match p.read_tag_shared("scenario", &path) {
-            Ok(t) => t,
-            Err(e) => {
-                out.warnings.push(format!("scenario {path}: {e}"));
-                continue;
-            }
-        };
+    let mut depth_bias_override = 0.0;
+    for layer in &level.scenario.layers {
+        if layer.kind != LayerKind::Scenario && !layer.categories.contains(&Category::Decals) {
+            continue;
+        }
+        let Some(tag) = tags.noted(tags.tag(&layer.key)) else { continue };
         let root = tag.root();
-        if k == 0 {
-            out.depth_bias_override = root.field_containing("decal depth bias override").and_then(|f| root.read_real(&f.clean_name())).unwrap_or(0.0);
+        if layer.kind == LayerKind::Scenario {
+            depth_bias_override = root.field_containing("decal depth bias override").and_then(|f| root.read_real(&f.clean_name())).unwrap_or(0.0);
         }
-        if let Some(block) = root.field("decals").and_then(|f| f.as_block()) {
+        if layer.categories.contains(&Category::Decals)
+            && let Some(block) = root.field("decals").and_then(|f| f.as_block())
+        {
             extras.extend(block.iter().map(|e| Halo4DecalPlacementExtras { force_planar: e.read_int_any("flags").unwrap_or(0) & 1 != 0, cull_angle: e.read_real("cull angle").unwrap_or(0.0) }));
-        }
-        if let Some(block) = root.field("decal palette").and_then(|f| f.as_block()) {
-            for e in block.iter() {
-                if let Some(r) = e.read_tag_ref_path("reference").filter(|r| !r.is_empty()) {
-                    let size = e.read_int_any("max static bucket size").unwrap_or(0) as i32;
-                    out.bucket_sizes.entry(r.to_ascii_lowercase()).and_modify(|s| *s = (*s).max(size)).or_insert(size);
-                }
-            }
         }
     }
     if extras.len() != level.scenario.decals.len() {
-        out.warnings.push(format!("decal extras: {} read over the layers for {} scenario decals; flags and cull angles left at 0", extras.len(), level.scenario.decals.len()));
+        tags.note(format!("decal extras: {} read over the layers for {} scenario decals", extras.len(), level.scenario.decals.len()));
         extras = vec![Halo4DecalPlacementExtras::default(); level.scenario.decals.len()];
     }
-    for (i, (decal, extra)) in level.scenario.decals.iter().zip(extras).enumerate() {
-        if !manual_bsps_admit(decal.manual_bsps, level.active) || out.decals.len() >= MAXIMUM_STATIC_DECALS {
-            out.gated_out += 1;
-            continue;
-        }
-        match scenario_decal_to_decal_input(i as u32, decal, extra) {
-            Some(input) => out.decals.push(input),
-            None => out.unplaceable += 1,
-        }
-    }
-    for input in &out.decals {
-        let key = input.definition.path.to_ascii_lowercase();
-        if out.systems.contains_key(&key) {
-            continue;
-        }
-        match p.read_reference_shared(&input.definition) {
-            Ok(tag) => {
-                let system = Halo4DecalSystem::read(input.definition.clone(), &tag.root());
-                out.systems.insert(key, system);
-            }
-            Err(e) => out.warnings.push(format!("decal system {}: {e}", input.definition.path)),
-        }
-    }
-    out
+    let inputs = level.scenario.decals.iter().zip(extras).enumerate()
+        .filter(|(_, (decal, _))| manual_bsps_admit(decal.manual_bsps, level.active))
+        .filter_map(|(i, (decal, extra))| scenario_decal_to_decal_input(i as u32, decal, extra))
+        .take(MAXIMUM_STATIC_DECALS)
+        .collect();
+    (inputs, depth_bias_override)
 }
 
 // ---------------------------------------------------------------- triangles
@@ -392,77 +223,96 @@ pub struct DecalSourceTriangle {
     pub points: [[f32; 3]; 3],
     pub normal: [f32; 3],
     pub bsp: BspIndex,
+    instance: Option<u16>,
 }
 
-/// A mesh placed in the level: a cluster's (no transform) or an instance's.
-#[derive(Debug, Clone, Copy)]
+/// A placed Havok subpart. Prefabs add a second transform outside the compound.
 struct Chunk {
     bsp: BspIndex,
-    mesh: u16,
-    transform: Option<RealMatrix4x3>,
-    centre: [f32; 3],
-    radius: f32,
+    mesh: usize,
+    instance: Option<u16>,
+    collision_type: i32,
+    transform: QsTransform,
+    prefab: Option<QsTransform>,
 }
 
-/// The level's render triangles, reached through each placed mesh's sphere.
+impl Chunk {
+    fn point(&self, p: [f32; 3]) -> [f32; 3] {
+        let point = self.transform.to_world(p);
+        self.prefab.map_or(point, |prefab| prefab.to_world(point))
+    }
+
+    fn local_sphere(&self, mut sphere: BoundingSphere) -> BoundingSphere {
+        for transform in self.prefab.iter().chain(std::iter::once(&self.transform)) {
+            sphere.center = transform.to_local(sphere.center);
+            sphere.radius /= transform.scale.into_iter().map(f32::abs).fold(f32::INFINITY, f32::min);
+        }
+        sphere
+    }
+}
+
+/// Havok's collision triangles, indexed by placed subpart and then within the
+/// underlying mesh. All placements of a subpart share its triangle tree.
 pub struct Halo4DecalGeometry<'a> {
     level: &'a Level,
     chunks: Vec<Chunk>,
+    meshes: Vec<(&'a HavokMesh, BoxBvh)>,
+    tree: BoxBvh,
 }
 
-fn sphere_of(points: impl Iterator<Item = [f32; 3]>) -> Option<([f32; 3], f32)> {
-    let points: Vec<[f32; 3]> = points.collect();
-    if points.is_empty() {
-        return None;
-    }
-    let mut lo = [f32::MAX; 3];
-    let mut hi = [f32::MIN; 3];
-    for p in &points {
-        for k in 0..3 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
-        }
-    }
-    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
-    let r = points.iter().map(|p| distance(*p, c)).fold(0.0f32, f32::max);
-    Some((c, r))
-}
-
-/// Whether a part's triangles are in the decals' soup: drawn opaque parts.
-fn decalable_part(part_type: GeometryPartType) -> bool {
-    !matches!(part_type, GeometryPartType::Transparent | GeometryPartType::LightmapOnly)
+fn triangle_points(mesh: &HavokMesh, triangle: [u32; 3]) -> Option<[[f32; 3]; 3]> {
+    let [a, b, c] = triangle;
+    Some([*mesh.vertices.get(a as usize)?, *mesh.vertices.get(b as usize)?, *mesh.vertices.get(c as usize)?])
 }
 
 impl<'a> Halo4DecalGeometry<'a> {
     /// Every active BSP's cluster meshes and placed instances (module doc).
     pub fn new(level: &'a Level) -> Self {
         let mut chunks = Vec::new();
-        for bsp in level.bsps.iter().filter(|b| level.active.contains(b.index)) {
-            let meshes = &bsp.geometry.meshes;
-            for cluster in &bsp.structure.clusters {
-                let Some(m) = cluster.mesh else { continue };
-                let Some(mesh) = meshes.get(usize::from(m)) else { continue };
-                let Some((centre, radius)) = sphere_of(mesh.vertices.iter().map(|v| xyz(v.position))) else { continue };
-                chunks.push(Chunk { bsp: bsp.index, mesh: m, transform: None, centre, radius });
-            }
-            for instance in &bsp.structure.instances {
-                if instance.flags.render_only || instance.flags.not_for_render {
-                    continue;
+        let mut boxes = Vec::new();
+        let mut meshes = Vec::new();
+        let mut numbers = HashMap::new();
+        for (index, bsp) in level.collision.bsps.iter().filter(|(index, _)| level.active.contains(*index)) {
+            let instance_count = level.bsp(*index).map_or(0, |bsp| bsp.structure.instances.len());
+            let mut add = |compound: &'a HavokCompound, prefab: Option<QsTransform>, offset: u32| {
+                for instance in &compound.instances {
+                    let Some(shape) = compound.shapes.get(instance.shape) else { continue };
+                    for &(part, part_offset) in &shape.parts {
+                        let Some(mesh) = compound.meshes.get(part) else { continue };
+                        let mesh_index = *numbers.entry(std::ptr::from_ref(mesh)).or_insert_with(|| {
+                            let index = meshes.len();
+                            let bounds: Vec<_> = mesh.triangles.iter().map(|&triangle| {
+                                triangle_points(mesh, triangle).map_or(Aabb::EMPTY, Aabb::from_points)
+                            }).collect();
+                            meshes.push((mesh, BoxBvh::build(&bounds)));
+                            index
+                        });
+                        let id = offset.wrapping_add(instance.user_data).wrapping_add(part_offset);
+                        let instance_id = u16::try_from(id).ok().filter(|&id| usize::from(id) < instance_count);
+                        let chunk = Chunk {
+                            bsp: *index, mesh: mesh_index, instance: instance_id,
+                            collision_type: compound.collision_type, transform: instance.transform, prefab,
+                        };
+                        let bounds = Aabb::from_points((0..8u32).map(|i| {
+                            chunk.point(std::array::from_fn(|axis| if i >> axis & 1 != 0 { mesh.max[axis] } else { mesh.min[axis] }))
+                        }));
+                        chunks.push(chunk);
+                        boxes.push(bounds);
+                    }
                 }
-                let m = instance.mesh.or_else(|| instance.definition.and_then(|d| bsp.structure.definitions.get(usize::from(d))).and_then(|d| d.mesh));
-                let Some(m) = m else { continue };
-                let Some(mesh) = meshes.get(usize::from(m)) else { continue };
-                let t = instance.transform;
-                let (centre, radius) = if instance.world_sphere_radius > 0.0 {
-                    (xyz(instance.world_sphere_center), instance.world_sphere_radius)
-                } else {
-                    let Some(s) = sphere_of(mesh.vertices.iter().map(|v| to_world(&t, xyz(v.position)))) else { continue };
-                    s
-                };
-                chunks.push(Chunk { bsp: bsp.index, mesh: m, transform: Some(t), centre, radius });
+            };
+            let havok = &bsp.instances.havok;
+            for compound in havok.compounds.iter() {
+                add(compound, None, 0);
+            }
+            for placement in havok.placements.iter() {
+                let Some(compounds) = havok.prefabs.get(placement.prefab) else { continue };
+                for compound in compounds.iter() {
+                    add(compound, Some(placement.transform), placement.user_data);
+                }
             }
         }
-        Self { level, chunks }
+        Self { level, chunks, meshes, tree: BoxBvh::build(&boxes) }
     }
 
     /// Placed meshes in the soup.
@@ -470,36 +320,27 @@ impl<'a> Halo4DecalGeometry<'a> {
         self.chunks.len()
     }
 
-    fn mesh(&self, chunk: &Chunk) -> Option<&'a LevelMesh> {
-        self.level.bsps.iter().find(|b| b.index == chunk.bsp)?.geometry.meshes.get(usize::from(chunk.mesh))
-    }
-
-    /// Each triangle of the meshes whose sphere reaches the sphere at
-    /// `centre` of `radius`, handed to `visit` (world space).
-    pub fn for_each_near(&self, centre: [f32; 3], radius: f32, visit: &mut dyn FnMut(&DecalSourceTriangle)) {
-        for chunk in &self.chunks {
-            if distance(chunk.centre, centre) > chunk.radius + radius {
+    /// Enumerate nearby collision triangles in stable BSP, compound and shape order.
+    fn for_each_near(&self, center: [f32; 3], radius: f32, clip_bsp: Option<BspIndex>, visit: &mut dyn FnMut(DecalSourceTriangle) -> bool) {
+        let sphere = BoundingSphere { center, radius };
+        let mut chunks = Vec::new();
+        let mut triangles = Vec::new();
+        self.tree.sphere(&sphere, &mut chunks);
+        for index in chunks {
+            let chunk = &self.chunks[index as usize];
+            if let Some(bsp) = clip_bsp
+                && (chunk.bsp != bsp || !matches!(chunk.collision_type, 0 | 3 | 4))
+            {
                 continue;
             }
-            let Some(mesh) = self.mesh(chunk) else { continue };
-            let point = |i: u32| -> Option<([f32; 3], [f32; 3])> {
-                let v = mesh.vertices.get(i as usize)?;
-                let (p, n) = (xyz(v.position), [v.normal.i, v.normal.j, v.normal.k]);
-                Some(match &chunk.transform {
-                    Some(t) => (to_world(t, p), transform_normal(t, n)),
-                    None => (p, n),
-                })
-            };
-            for part in mesh.parts.iter().filter(|p| decalable_part(p.part_type)) {
-                let start = part.index_start as usize;
-                let end = (start + part.index_count as usize).min(mesh.indices.len());
-                let Some(indices) = mesh.indices.get(start..end) else { continue };
-                for t in indices.as_chunks::<3>().0 {
-                    let (Some(a), Some(b), Some(c)) = (point(t[0]), point(t[1]), point(t[2])) else { continue };
-                    let Some(triangle) = source_triangle([a.0, b.0, c.0], [a.1, b.1, c.1], chunk.bsp) else { continue };
-                    if closest_distance(&triangle.points, centre) <= radius {
-                        visit(&triangle);
-                    }
+            let (mesh, tree) = &self.meshes[chunk.mesh];
+            tree.sphere(&chunk.local_sphere(sphere), &mut triangles);
+            for &index in &triangles {
+                let Some(points) = triangle_points(mesh, mesh.triangles[index as usize]) else { continue };
+                let Some(mut triangle) = source_triangle(points.map(|point| chunk.point(point)), [[0.0; 3]; 3], chunk.bsp) else { continue };
+                triangle.instance = chunk.instance;
+                if closest_distance(&triangle.points, center) <= radius && !visit(triangle) {
+                    return;
                 }
             }
         }
@@ -519,7 +360,7 @@ pub fn source_triangle(points: [[f32; 3]; 3], normals: [[f32; 3]; 3], bsp: BspIn
     if dot(normal, s) < 0.0 {
         normal = [-normal[0], -normal[1], -normal[2]];
     }
-    Some(DecalSourceTriangle { points, normal, bsp })
+    Some(DecalSourceTriangle { points, normal, bsp, instance: None })
 }
 
 /// The distance from `p` to the nearest point of triangle `t` (Ericson's
@@ -595,6 +436,7 @@ pub struct DecalHit {
     pub point: [f32; 3],
     pub normal: [f32; 3],
     pub bsp: BspIndex,
+    instance: Option<u16>,
 }
 
 impl Halo4DecalGeometry<'_> {
@@ -603,12 +445,13 @@ impl Halo4DecalGeometry<'_> {
         let half = length(segment) / 2.0;
         let middle = plus_scaled(origin, segment, 0.5);
         let mut best: Option<(f32, DecalHit)> = None;
-        self.for_each_near(middle, half, &mut |triangle| {
-            if let Some(t) = segment_hits_front(triangle, origin, segment)
+        self.for_each_near(middle, half, None, &mut |triangle| {
+            if let Some(t) = segment_hits_front(&triangle, origin, segment)
                 && best.is_none_or(|(b, _)| t < b)
             {
-                best = Some((t, DecalHit { point: plus_scaled(origin, segment, t), normal: triangle.normal, bsp: triangle.bsp }));
+                best = Some((t, DecalHit { point: plus_scaled(origin, segment, t), normal: triangle.normal, bsp: triangle.bsp, instance: triangle.instance }));
             }
+            true
         });
         best.map(|(_, hit)| hit)
     }
@@ -625,29 +468,6 @@ pub struct Halo4DecalVertex {
     pub texcoord: [f32; 2],
     pub normal: [f32; 3],
     pub tangent: [f32; 3],
-}
-
-/// One decal of one scenario decal: its triangles (a list, three vertices
-/// each) and how they came.
-#[derive(Debug, Clone, Default)]
-pub struct Halo4DecalMesh {
-    pub scenario_decal: u32,
-    pub definition: TagReference,
-    /// Its decal in the system's `decals[]`.
-    pub decal_index: u16,
-    pub bsp: BspIndex,
-    /// The active BSP and cluster holding the hit.
-    pub hit_cluster: Option<(BspIndex, u16)>,
-    pub hit_point: [f32; 3],
-    pub hit_normal: [f32; 3],
-    /// `(ex, ey)`.
-    pub extents: [f32; 2],
-    pub cheap_quad: bool,
-    pub reversed: bool,
-    pub post_lighting: bool,
-    /// Triangles collected before clipping (0 for a cheap quad).
-    pub gathered: usize,
-    pub vertices: Vec<Halo4DecalVertex>,
 }
 
 /// MSVC's `rand()` (`214013·s + 2531011`, bits 16–30), seeded per decal.
@@ -760,13 +580,6 @@ pub fn cheap_quad(bx: &DecalBox, bias: f32) -> Vec<Halo4DecalVertex> {
     vec![q[0], q[1], q[2], q[0], q[2], q[3]]
 }
 
-/// Why a scenario decal made no mesh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Halo4DecalMiss {
-    NoSystem,
-    NoHit,
-}
-
 /// A decal's radius (`ProcessProtoDecal` X `0x830BAF88`): decal `i`'s lower
 /// bound plus decal 0's span times `(rand() % 100) · 0.01`.
 pub fn decal_radius(lower: f32, span: f32, rand: u32) -> f32 {
@@ -777,152 +590,135 @@ pub fn decal_radius(lower: f32, span: f32, rand: u32) -> f32 {
 /// holding a point [`HIT_CLUSTER_OFFSET`] off the hit along its normal, on
 /// the side the decal faces; the hit's own, then the far side's, when that
 /// point is in none.
-pub fn decal_hit_cluster(level: &Level, point: [f32; 3], normal: [f32; 3]) -> Option<(BspIndex, u16)> {
+fn decal_hit_cluster(level: &Level, bsp: BspIndex, point: [f32; 3], normal: [f32; 3]) -> Option<ClusterReference> {
     let at = |k: f32| {
         let p = plus_scaled(point, normal, k);
-        level.collision.cluster_at(level.active, RealPoint3d { x: p[0], y: p[1], z: p[2] }).map(|c| (c.bsp, c.cluster))
+        level.collision.cluster_at(BspMask::single(bsp), RealPoint3d { x: p[0], y: p[1], z: p[2] })
     };
     at(HIT_CLUSTER_OFFSET).or_else(|| at(0.0)).or_else(|| at(-HIT_CLUSTER_OFFSET))
 }
 
-/// The meshes of one creation message (`ProcessProtoDecal` and
-/// `BuildDecalGeometry`, module doc).
-pub fn halo4_decal_meshes(geometry: &Halo4DecalGeometry<'_>, inputs: &Halo4DecalInputs, input: &Halo4DecalInput) -> Result<Vec<Halo4DecalMesh>, Halo4DecalMiss> {
-    let system = inputs.system(&input.definition).ok_or(Halo4DecalMiss::NoSystem)?;
+/// The meshes of one creation message (`ProcessProtoDecal`, 0x14050B030).
+fn project(
+    geometry: &Halo4DecalGeometry<'_>,
+    system: &DecalSystemDefinition,
+    system_index: u16,
+    input: &Halo4DecalInput,
+    depth_bias_override: f32,
+) -> Vec<DecalMesh> {
     let direction = unit_or_unchanged(input.direction);
     let forward = [direction[0] * RAY_LENGTH, direction[1] * RAY_LENGTH, direction[2] * RAY_LENGTH];
     let (hit, reversed) = match geometry.cast(input.origin, forward) {
         Some(hit) => (hit, false),
-        None => (geometry.cast(input.origin, [-forward[0], -forward[1], -forward[2]]).ok_or(Halo4DecalMiss::NoHit)?, true),
+        None => {
+            let Some(hit) = geometry.cast(input.origin, forward.map(|x| -x)) else { return Vec::new() };
+            (hit, true)
+        }
     };
-    let scale = if input.scale[0].abs() < 0.000_1 || input.scale[1].abs() < 0.000_1 { [1.0, 1.0] } else { input.scale };
+    let scale = if input.scale.iter().any(|scale| scale.abs() < 0.000_1) { [1.0, 1.0] } else { input.scale };
     let left = if length(input.left) > 0.000_1 { input.left } else { safe_generate_orthogonal_vector_up(hit.normal, [0.0, 1.0, 0.0]) };
     let up = safe_generate_orthogonal_vector_up(hit.normal, left);
-    let hit_cluster = decal_hit_cluster(geometry.level, hit.point, hit.normal);
+    let hit_cluster = decal_hit_cluster(geometry.level, hit.bsp, hit.point, hit.normal);
     let fan_bias = {
         let base = system.decals.first().map_or(DEPTH_BIAS_MIN, |d| d.depth_bias);
-        let base = if inputs.depth_bias_override > 0.0 { inputs.depth_bias_override } else { base };
+        let base = if depth_bias_override > 0.0 { depth_bias_override } else { base };
         if reversed { -base } else { base }
     };
-    let budget = inputs.triangle_budget(system);
     let mut rand = DecalRand(input.scenario_decal);
     let mut out = Vec::new();
+    // 0x14050B572 rolls on decal 0's first bitmap before the radius loop.
+    let count = system.decals.first().map_or(0, |decal| decal.first_sequence_sprites());
+    let sprite_index = if count == 0 { 0 } else { roll_sprite_index(&mut rand, count, system.sprite_bounds) };
     // `ProcessProtoDecal` reads the radius range of decal 0 (the system's
     // first, fetched before the loop) and the lower bound of decal `i`.
     let span = system.decals.first().map_or(0.0, |d| d.radius.1 - d.radius.0);
     for (i, decal) in system.decals.iter().enumerate() {
         let radius = decal_radius(decal.radius.0, span, rand.next_u32());
+        let (sprite, _) = decal.sprite(0, sprite_index, false);
         let extents = [radius * scale[0], radius * scale[1]];
+        if extents.iter().any(|&extent| !extent.is_finite() || extent <= 0.0) {
+            continue;
+        }
         let bx = DecalBox { centre: hit.point, left, up, normal: hit.normal, extents };
         let cull = if input.cull_angle.abs() > 0.000_1 { input.cull_angle } else { decal.cull_angle };
-        let cheap = extents[0] * extents[1] < CHEAP_QUAD_AREA || system.force_planar || input.force_planar;
-        let (vertices, gathered) = if cheap {
-            (cheap_quad(&bx, decal.depth_bias), 0)
+        let cheap = extents[0] * extents[1] < CHEAP_QUAD_AREA || system.flags.force_planar || input.force_planar;
+        let mut pieces = BTreeMap::new();
+        if cheap {
+            pieces.insert((hit.bsp, hit.instance), cheap_quad(&bx, decal.depth_bias));
         } else {
-            let reach = (extents[0] * extents[0] + extents[1] * extents[1]).sqrt();
-            let mut kept: Vec<DecalSourceTriangle> = Vec::new();
-            geometry.for_each_near(hit.point, reach, &mut |triangle| {
-                if kept.len() < budget && dot(triangle.normal, hit.normal).clamp(-1.0, 1.0).acos().to_degrees() < cull {
-                    kept.push(*triangle);
+            let reach = extents[0].hypot(extents[1]);
+            let mut points = 0;
+            geometry.for_each_near(hit.point, reach, Some(hit.bsp), &mut |triangle| {
+                if dot(triangle.normal, hit.normal).clamp(-1.0, 1.0).acos().to_degrees() >= cull {
+                    return true;
                 }
-            });
-            let mut vertices = Vec::new();
-            for triangle in &kept {
-                // Stored v2, v1, v0 (`CollectHavokTriangles`), so that
-                // `SetupTriangle`'s cross product is the source's normal:
-                // here the order that gives the oriented normal.
+                points += 3;
+                // CollectHavokTriangles stores v2, v1, v0 (0x830B86F8).
                 let [a, b, c] = triangle.points;
-                let g = cross(minus(b, a), minus(c, a));
-                let polygon = if dot(g, triangle.normal) >= 0.0 { bx.clip(&[c, b, a]) } else { bx.clip(&[a, b, c]) };
+                let polygon = bx.clip(&[c, b, a]);
                 for k in 2..polygon.len() {
                     if let Some(made) = setup_triangle([polygon[0], polygon[k - 1], polygon[k]], &bx, fan_bias) {
-                        vertices.extend_from_slice(&made);
+                        pieces.entry((triangle.bsp, triangle.instance)).or_default().extend_from_slice(&made);
                     }
                 }
-            }
-            (vertices, kept.len())
-        };
-        out.push(Halo4DecalMesh {
-            scenario_decal: input.scenario_decal,
-            definition: input.definition.clone(),
-            decal_index: i as u16,
-            bsp: hit.bsp,
-            hit_cluster,
-            hit_point: hit.point,
-            hit_normal: hit.normal,
-            extents,
-            cheap_quad: cheap,
-            reversed,
-            post_lighting: decal.post_lighting,
-            gathered,
-            vertices,
-        });
-    }
-    Ok(out)
-}
-
-/// What [`halo4_decals`] made, counted.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Halo4DecalCounts {
-    /// Creation messages, and those dropped before (BSP test, limit, no
-    /// definition or rotation).
-    pub placements: usize,
-    pub gated_out: usize,
-    pub no_system: usize,
-    pub no_hit: usize,
-    /// Hits found by the reversed ray.
-    pub reversed: usize,
-    pub cheap_quads: usize,
-    pub clipped: usize,
-    /// Meshes with no triangle left.
-    pub empty: usize,
-    pub post_lighting: usize,
-    pub triangles: usize,
-}
-
-/// Every scenario decal's meshes.
-#[derive(Debug, Clone, Default)]
-pub struct Halo4Decals {
-    /// Non-empty meshes only.
-    pub meshes: Vec<Halo4DecalMesh>,
-    pub counts: Halo4DecalCounts,
-    pub warnings: Vec<String>,
-}
-
-/// Every creation message of `inputs` projected onto `level`.
-pub fn halo4_decals(level: &Level, inputs: &Halo4DecalInputs) -> Halo4Decals {
-    let geometry = Halo4DecalGeometry::new(level);
-    let mut out = Halo4Decals { warnings: inputs.warnings.clone(), ..Halo4Decals::default() };
-    out.counts.placements = inputs.decals.len();
-    out.counts.gated_out = inputs.gated_out + inputs.unplaceable;
-    for input in &inputs.decals {
-        match halo4_decal_meshes(&geometry, inputs, input) {
-            Ok(meshes) => {
-                for mesh in meshes {
-                    if mesh.vertices.is_empty() {
-                        out.counts.empty += 1;
-                        continue;
+                points < MAXIMUM_POINTS
+            });
+        }
+        let primary_key = (hit.bsp, hit.instance);
+        let primary = pieces.remove(&primary_key).map(|vertices| (primary_key, vertices));
+        for ((bsp, instance), vertices) in primary.into_iter().chain(pieces).take(16) {
+            let Some(first) = vertices.first() else { continue };
+            let cluster = if bsp == hit.bsp { hit_cluster } else { decal_hit_cluster(geometry.level, bsp, first.position, first.normal) };
+            let Some(cluster) = cluster else { continue };
+            let transform = instance.and_then(|id| geometry.level.bsp(bsp)?.structure.instances.get(usize::from(id)).map(|i| &i.transform));
+            let vertices: Vec<_> = vertices.into_iter().map(|v| {
+                let (position, normal, tangent) = match transform {
+                    Some(transform) => {
+                        let (p, n) = to_local(transform, v.position, v.normal);
+                        let (_, t) = to_local(transform, v.position, v.tangent);
+                        (p, unit_or_unchanged([n.i, n.j, n.k]), unit_or_unchanged([t.i, t.j, t.k]))
                     }
-                    out.counts.reversed += usize::from(mesh.reversed);
-                    out.counts.cheap_quads += usize::from(mesh.cheap_quad);
-                    out.counts.clipped += usize::from(!mesh.cheap_quad);
-                    out.counts.post_lighting += usize::from(mesh.post_lighting);
-                    out.counts.triangles += mesh.vertices.len() / 3;
-                    out.meshes.push(mesh);
-                }
-            }
-            Err(Halo4DecalMiss::NoSystem) => out.counts.no_system += 1,
-            Err(Halo4DecalMiss::NoHit) => out.counts.no_hit += 1,
+                    None => (RealPoint3d { x: v.position[0], y: v.position[1], z: v.position[2] }, v.normal, v.tangent),
+                };
+                DecalVertex { position, texcoord: v.texcoord, normal, tangent, binormal: cross(tangent, normal) }
+            }).collect();
+            let indices = (0..vertices.len() as u16).collect();
+            out.push(DecalMesh {
+                scenario_decal: input.scenario_decal, system: system_index, decal: i as u16, cluster, instance,
+                vertices, indices, sprite, texture_scale: extents, radius, extents, center: hit.point,
+                pass: decal.pass, specular: 1.0, floating: cheap,
+            });
         }
     }
     out
 }
 
-/// [`halo4_decal_inputs_load`] then [`halo4_decals`].
-pub fn halo4_decals_load(p: &BackendTags, level: &Level) -> (Halo4DecalInputs, Halo4Decals) {
-    let inputs = halo4_decal_inputs_load(p, level);
-    let decals = halo4_decals(level, &inputs);
-    (inputs, decals)
+fn roll_sprite_index(random: &mut DecalRand, count: usize, (lo, hi): (i16, i16)) -> usize {
+    let rolled = random.next_u32() as usize % count;
+    if i32::from(lo) + i32::from(hi) == 0 || lo < 0 || hi < lo {
+        return rolled;
+    }
+    let span = usize::from((hi - lo) as u16) + 1;
+    usize::from((lo as u8).wrapping_add((rolled as u8 as usize % span) as u8))
+}
+
+pub(super) fn place(
+    level: &Level,
+    tags: &Tags,
+    threads: usize,
+    numbers: &HashMap<String, u16>,
+    systems: &[(TagReference, Option<Arc<DecalSystemDefinition>>)],
+) -> Vec<DecalMesh> {
+    let (inputs, depth_bias) = decal_inputs(tags, level);
+    if inputs.is_empty() || tags.is_cancelled() {
+        return Vec::new();
+    }
+    let geometry = Halo4DecalGeometry::new(level);
+    par_map(&inputs, threads, |input| {
+        let system = *numbers.get(&input.definition.path.to_ascii_lowercase())?;
+        let definition = systems.get(usize::from(system))?.1.as_deref()?;
+        (!tags.is_cancelled()).then(|| project(&geometry, definition, system, input, depth_bias))
+    }).into_iter().flatten().flatten().collect()
 }
 
 #[cfg(test)]
@@ -1056,8 +852,16 @@ mod tests {
     }
 
     #[test]
-        fn rand_is_msvcs() {
+    fn rand_is_msvcs() {
         let mut r = DecalRand(1);
         assert_eq!([r.next_u32(), r.next_u32(), r.next_u32()], [41, 18467, 6334]);
+    }
+
+    #[test]
+    fn the_havok_decal_rolls_the_atlas_before_its_radius() {
+        let mut r = DecalRand(1);
+        // 41 modulo 5 is 1, then bounds [1, 3] remap that to 2.
+        assert_eq!(roll_sprite_index(&mut r, 5, (1, 3)), 2);
+        assert_eq!(r.next_u32(), 18_467);
     }
 }

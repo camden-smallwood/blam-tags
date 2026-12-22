@@ -1,646 +1,180 @@
-//! Reach's planar fog on the wgpu renderer (digest section 2, stage 12;
-//! 1-reach-level.md section 5.4): explicit shader 142
-//! (`shaders\explicit\planar_fog`), translated from the kit's HLSL, over the
-//! structure designs' `planar fog set`.
-//!
-//! Read in the Xbox 360 tag build (`haloreach_tag_debug.xex`, symbolled):
-//!
-//! - **Which fogs** (`c_planar_fog_render::build_visible_fog_list` X
-//!   `0x82789D80`, `planar_fog_build_zone_set_visibility` X `0x82788B88`):
-//!   every fog of a structure design the zone set's `structure design zone
-//!   flags` name whose test points fall in a cluster of a BSP the zone set
-//!   loads; the list is the zone set's, not the camera's (every listed fog
-//!   draws every frame). The loose tags carry no built `planar fog
-//!   visibility`, so the test is made here: a fog is listed when one of its
-//!   vertices or triangle centres lies in a cluster of an active BSP
-//!   (`cluster_at`) [inferred: the tool's own test points are a grid over
-//!   each triangle, `planar_fog_test_point_calculate`, not read].
-//! - **The fog the camera is in** (`check_object_against_visible_fogs` X
-//!   `0x8278A2D8` → `s_planer_fog_set_definition::check_position` X
-//!   `0x82787AF0`, radius 0.1): drawn full screen (entry `albedo`, the
-//!   plane's depth at each pixel's scene point); every other listed fog
-//!   draws its triangles (entry `default`, the depth from the fog surface
-//!   to the scene point along the plane). `check_position` finds candidate
-//!   triangles by the set's MOPP and then tests plane 0 of each (the loop
-//!   reads element 0 every time); without the MOPP the candidate test here
-//!   is the triangle's whole prism (every plane within the radius)
-//!   \[inferred\].
-//! - **Constants** (`s_planar_fog_definition::submit_shader_constants` X
-//!   `0x82788150`, not per vertex): `settings_0` = (fog colour × colour
-//!   intensity, thickness); `settings_1` = (−normal, normal · vertex 0), the
-//!   plane `depth = n · (v0 − p)`, positive under the surface;
-//!   `settings_2` = (1 / full fog depth, or 10000 at 1e-4 and under, the
-//!   camera's depth in the fog, −911, −911); with `enable color palette`
-//!   and a palette bitmap, bool 11, bool 12 = `enable alpha palette`,
-//!   `palette_settings` = (0, colour intensity, 0, 0), the palette clamped.
-//!   PS 213–216 = `k_ps_view_xform_inverse` (`c_planar_fog_render::render`
-//!   X `0x82789F50`).
-//! - **State** (`render`): depth tested (the volume) and not written, no
-//!   culling, RGB written, blend mode 15 (`dst · src.a + src`, as the
-//!   screen fog's), the depth buffer bound point-sampled.
-//!
-//! Not here: the patchy effect on planar fog (`need_patchy_effect`: flag
-//! `enable patchy effect` with a patchy texture; bool 10 stays 0, so such a
-//! fog draws as plain planar fog), the per-vertex fog of transparents in a
-//! fog (VS 250/251), and the full screen draw's sky: its quad is at the far
-//! plane and tested `Less`, so the sky (depth 0, reversed) is left unfogged
-//! where the game fogs everything (its depth reconstructs to the far plane;
-//! ours, an infinite projection, to infinity) \[deviation\].
+//! Reach's fog volumes and the full-picture pass when the camera enters one.
 
-use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use blam_sim::scenario::scenario_zone_sets::BspSelection;
-use blam_sim::scenario::scenario_zone_state::Level;
-use blam_sim::tag_files::BackendTags;
+use blam_shade::interface::TextureKind;
+use blam_shade::shader_library::engine_shaders::{REACH_PLANAR_FOG, REACH_PLANAR_FOG_ALBEDO};
+use blam_sim::render::render_view::{View, invert};
+use blam_sim::render_methods::render_method_forms::DefaultImage;
+use blam_sim::sky_atm::patchy_fog::PlanarFog;
+use blam_tags_definitions::runtime::TagReference;
 
-use crate::rasterizer::rasterizer_shader_definitions_reach::ReachExplicit;
-use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
-use blam_sim::render::render_exposure::stops_exposure;
-use blam_sim::render_methods::render_method_types::Gen3Value;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use blam_sim::render::render_view::View;
-use blam_sim::render::render_view::DepthConvention;
-use crate::render::views::render_player_view::BitmapSource;
-use crate::render::views::render_player_view::constant_texture;
-use crate::render_methods::render_method_submit::MemberValue;
-use crate::render_methods::render_method_submit::patch_stage;
-use crate::render_methods::render_method_submit::write_member;
-use blam_sim::cubemaps::cubemap::cluster_at;
-use crate::rasterizer::rasterizer_states::BlendKey;
-use crate::rasterizer::rasterizer_states::CompareKey;
-use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
-use crate::rasterizer::rasterizer_states::PassState;
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::ShaderId;
-use crate::render_methods::render_method_submit::DrawContext;
-use crate::render_methods::render_method_submit::MaterialTexture;
-use blam_tags::math::real_math::Aabb;
-use crate::render::render_instance::DrawableTags;
-use crate::render_methods::render_method_submit::EntryName;
-use blam_sim::visibility::visibility_collection::FadeRange;
-use crate::render::render_instance::Instance;
-use crate::render::render_instance::InstanceLighting;
-use crate::render_methods::render_method_submit::MaterialEntry;
-use crate::render_methods::render_method_submit::MaterialId;
-use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render::render_mesh::MeshDesc;
-use crate::render::render_mesh::MeshEntry;
-use crate::render::render_mesh::MeshId;
-use crate::render::render_mesh::MeshPart;
-use crate::render::render_mesh::PartKind;
-use crate::render_methods::render_method_submit::PassRef;
-use crate::render::render_instance::PickId;
-use crate::render::render_scene::Scene;
-use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_visibility::VisibleSet;
-use crate::render::render_stages::TargetRef;
-use crate::render::render_stages::PassFilter;
-use crate::render::render_stages::Select;
-use crate::render::render_stages::StageDesc;
-use crate::render::render_stages::StageKind;
-use crate::render::render_stages::StageView;
-use crate::render::render_stages::TargetSet;
-use blam_shade::hlsl::emit::Stage;
-use blam_shade::interface::{TextureKind as InterfaceTextureKind, WgpuInterface};
-use blam_tags::tag_file_backends::TagSource;
-use blam_tags::math::real_math::dot;
+use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
+use crate::render::render_frame_ids::StageId;
+use crate::render::render_frame_slots::ReachSlot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
+use crate::render::render_instance::{DrawableTags, PickId};
+use crate::render::render_mesh::{MeshDesc, MeshPart, PartKind};
+use crate::render::render_patchy_fog::fog_instance;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, TargetRef, TargetSet, TextureSlot};
+use crate::render::views::game_views::{ReachGame, ReachView, ReachViewState};
+use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture};
+use crate::render_methods::shader_pass::{ShaderPass, named_texture};
+use crate::sky_atm::atmosphere_fog_reach::shader_matrix;
+use crate::sky_atm::screen_fog::{draw_view, fog_state};
 
-/// A fog's triangles (entry `default`).
-pub const PLANAR_FOG: EntryName = EntryName("reach_planar_fog");
-/// The fog the camera is in, full screen (entry `albedo`).
-pub const PLANAR_FOG_FULL: EntryName = EntryName("reach_planar_fog_full");
+const PLANAR_FOG: EntryName = EntryName("reach_planar_fog");
+const PLANAR_FOG_FULL: EntryName = EntryName("reach_planar_fog_full");
+const PLANAR_FOG_PICK_KIND: u8 = 7;
+const CAMERA_RADIUS: f32 = 0.1;
+const PALETTE: &str = "k_ps_planar_fog_sampler_palette";
+const DEPTH: &str = "k_ps_planar_fog_sampler_depth_buffer";
 
-/// What a planar fog's drawables are tagged: drawn only by the planar fog
-/// stages, which name their instances per view (no frame stage selects it).
-pub const PLANAR_FOG_TAGS: DrawableTags = DrawableTags::PATCHY_FOG;
-
-/// The pick kind of a planar fog's drawables. A kind is four bits
-/// (`PickId::new` takes 1..=15): the old 18 kept only its low bits and
-/// decoded as an object pick (kind 2). 7 is free in a Reach scene (1
-/// instance, 2 object, 3 water, 4 decal, 6 patchy fog, 10 flares, 11 shadow
-/// prisms, 12 `stli` lights, 13 sky, 14 screen fog, 15 decorators and the
-/// SSAO quad).
-pub const PLANAR_FOG_PICK_KIND: u8 = 7;
-const _: () = assert!(PLANAR_FOG_PICK_KIND != 0 && PLANAR_FOG_PICK_KIND < 16);
-
-/// `check_object_against_visible_fogs`' radius for the camera.
-pub const CAMERA_RADIUS: f32 = 0.1;
-
-/// A `planar_fog_parameters` (`pfpt`) tag, as `submit_shader_constants`
-/// reads it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PlanarFogAppearance {
-    pub path: String,
-    pub thickness: f32,
-    pub full_fog_depth: f32,
-    pub color: [f32; 3],
-    pub color_intensity: f32,
-    pub palette: Option<String>,
-    pub enable_patchy_effect: bool,
-    pub enable_color_palette: bool,
-    pub enable_alpha_palette: bool,
-    pub patchy_texture: Option<String>,
-}
-
-/// One `planar fogs[]` element of a structure design.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PlanarFog {
-    /// The design's index in the scenario's `structure designs`.
-    pub design: u16,
-    /// The fog's index in its design's `planar fogs`.
-    pub index: u16,
-    pub name: Option<String>,
-    pub appearance: Option<PlanarFogAppearance>,
-    /// The triangle list (`vertices*`, three a triangle).
-    pub vertices: Vec<[f32; 3]>,
-    /// Per triangle, its prism's planes `(i, j, k, d)`, the distance to a
-    /// point `n · p − d`.
-    pub triangles: Vec<Vec<[f32; 4]>>,
-    pub normal: [f32; 3],
-}
-
-/// The constants one draw takes (module doc).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PlanarFogConstants {
-    pub settings: [[f32; 4]; 3],
-    pub palette_settings: [f32; 4],
-    pub enable_color_palette: bool,
-    pub enable_alpha_palette: bool,
-}
-
-impl PlanarFog {
-    /// `submit_shader_constants(fog, ..., per vertex: false)` for a camera
-    /// at `eye`; `None` without an appearance or a vertex (the game draws
-    /// nothing then).
-    pub fn constants(&self, eye: [f32; 3]) -> Option<PlanarFogConstants> {
-        let a = self.appearance.as_ref()?;
-        let v0 = *self.vertices.first()?;
-        let surface = dot(self.normal, v0);
-        let camera_depth = surface - dot(self.normal, eye);
-        let inverse_depth = if a.full_fog_depth <= 0.0001 { 10000.0 } else { 1.0 / a.full_fog_depth };
-        let palette = a.enable_color_palette && a.palette.is_some();
-        Some(PlanarFogConstants {
-            settings: [
-                [a.color[0] * a.color_intensity, a.color[1] * a.color_intensity, a.color[2] * a.color_intensity, a.thickness],
-                [-self.normal[0], -self.normal[1], -self.normal[2], surface],
-                [inverse_depth, camera_depth, -911.0, -911.0],
-            ],
-            palette_settings: if palette { [0.0, a.color_intensity, 0.0, 0.0] } else { [0.0; 4] },
-            enable_color_palette: palette,
-            enable_alpha_palette: palette && a.enable_alpha_palette,
-        })
-    }
-
-    /// `check_position` for `point` (module doc): inside some triangle's
-    /// prism, every plane within `radius`.
-    pub fn contains(&self, point: [f32; 3], radius: f32) -> bool {
-        self.triangles.iter().any(|planes| !planes.is_empty() && planes.iter().all(|p| dot([p[0], p[1], p[2]], point) - p[3] <= radius))
-    }
-
-    /// The points the visibility test places: every vertex and every
-    /// triangle's centre.
-    fn test_points(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
-        let centres = self.vertices.as_chunks::<3>().0.iter().map(|t| std::array::from_fn(|i| (t[0][i] + t[1][i] + t[2][i]) / 3.0));
-        self.vertices.iter().copied().chain(centres)
-    }
-
-    fn bounds(&self) -> Aabb {
-        Aabb::from_points(self.vertices.iter().copied())
-    }
-}
-
-/// The CPU twin of `calculate_planar_fog` without palette or patchy effect:
-/// `(inscatter, extinction)` at a scene point `pixel`, the depth taken along
-/// the plane from the fog surface point `surface` (the `default` entry), or
-/// from the plane alone when `surface` is `None` (the full screen entry).
-#[cfg(test)]
-pub fn planar_fog_at(c: &PlanarFogConstants, pixel: [f32; 3], surface: Option<[f32; 3]>) -> ([f32; 3], f32) {
-    let plane = c.settings[1];
-    let n = [plane[0], plane[1], plane[2]];
-    let depth = match surface {
-        Some(s) => dot([pixel[0] - s[0], pixel[1] - s[1], pixel[2] - s[2]], n),
-        None => dot(n, pixel) + plane[3],
-    };
-    let depth = depth.max(c.settings[2][1]);
-    let thickness = c.settings[0][3] * (depth * c.settings[2][0]).clamp(0.0, 1.0);
-    let extinction = (1.0 / (thickness * depth).exp()).clamp(0.0, 1.0);
-    let colour = [c.settings[0][0], c.settings[0][1], c.settings[0][2]];
-    (colour.map(|k| (1.0 - extinction) * k), extinction)
-}
-
-fn strip_extension(path: &str, extension: &str) -> String {
-    let suffix = format!(".{extension}");
-    path.strip_suffix(suffix.as_str()).unwrap_or(path).to_owned()
-}
-
-fn has_flag(flags: &[(u32, String)], name: &str) -> bool {
-    flags.iter().any(|(_, n)| blam_tags::option_display_name(n) == name)
-}
-
-fn read_appearance(p: &BackendTags, path: &str, warnings: &mut Vec<String>) -> Option<PlanarFogAppearance> {
-    let tag = match p.read_tag("planar_fog_parameters", path) {
-        Ok(tag) => tag,
-        Err(e) => {
-            warnings.push(format!("planar fog: {path}: {e}"));
-            return None;
-        }
-    };
-    let root = tag.root();
-    let flags = root.read_flag_names("flags").unwrap_or_default();
-    let rgb = root.read_rgb("fog color");
-    let reference = |name: &str, extension: &str| root.read_tag_ref_path(name).filter(|s| !s.is_empty()).map(|s| strip_extension(&s, extension));
-    Some(PlanarFogAppearance {
-        path: path.to_owned(),
-        thickness: root.read_real("fog thickness [0.0 to 1.0]").unwrap_or(0.0),
-        full_fog_depth: root.read_real("full fog depth").unwrap_or(0.0),
-        color: [rgb.red, rgb.green, rgb.blue],
-        color_intensity: root.read_real("fog color intensity").unwrap_or(0.0),
-        palette: reference("palette texture", "bitmap"),
-        enable_patchy_effect: has_flag(&flags, "enable patchy effect"),
-        enable_color_palette: has_flag(&flags, "enable color palette"),
-        enable_alpha_palette: has_flag(&flags, "enable alpha palette"),
-        patchy_texture: reference("patchy texture", "bitmap"),
-    })
-}
-
-/// The structure designs `level`'s zone set loads: `(index, path)` for every
-/// bit of its `structure design zone flags` (a single-BSP load: every
-/// design the scenario names).
-fn active_designs(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<(u16, String)> {
-    let tag = match p.read_tag("scenario", &level.scenario.path) {
-        Ok(tag) => tag,
-        Err(e) => {
-            warnings.push(format!("planar fog: scenario {}: {e}", level.scenario.path));
-            return Vec::new();
-        }
-    };
-    let root = tag.root();
-    let designs: Vec<Option<String>> = root
-        .field("structure designs")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|e| e.read_tag_ref_path("structure design").filter(|s| !s.is_empty()).map(|s| strip_extension(&s, "structure_design"))).collect())
-        .unwrap_or_default();
-    let mask = match level.selection {
-        BspSelection::ZoneSet(index) => {
-            let name = level.scenario.zone_sets.get(usize::from(index)).map(|z| z.name.clone());
-            let sets = root.field("zone sets").and_then(|f| f.as_block());
-            let found = sets.and_then(|b| b.iter().find(|e| e.read_string_id("name").or_else(|| e.read_string("name")) == name));
-            found.and_then(|e| e.field("structure design zone flags")).and_then(|f| block_flag_bits(&f)).unwrap_or(0)
-        }
-        BspSelection::SingleBsp(_) => u64::MAX,
-    };
-    designs
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| *i < 64 && mask & (1u64 << i) != 0)
-        .filter_map(|(i, path)| Some((i as u16, path?)))
-        .collect()
-}
-
-/// A flags field's bits, block flags included: `structure design zone
-/// flags` is a `long block flags` (one bit per `structure designs` element),
-/// which `TagField::flag_bits` (plain flags only) reads as `None`.
-fn block_flag_bits(field: &blam_tags::TagField<'_>) -> Option<u64> {
-    use blam_tags::TagFieldData;
-    field.flag_bits().or_else(|| match field.value()? {
-        TagFieldData::ByteBlockFlags(v) => Some(u64::from(v)),
-        TagFieldData::WordBlockFlags(v) => Some(u64::from(v)),
-        TagFieldData::LongBlockFlags(v) => Some(u64::from(v)),
-        _ => None,
-    })
-}
-
-/// The planar fogs `level` lists (module doc: the zone set's designs, each
-/// fog with a test point in a cluster of an active BSP), with their
-/// appearances.
-pub fn reach_planar_fogs_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Vec<PlanarFog> {
-    let mut out = Vec::new();
-    for (design, path) in active_designs(p, level, warnings) {
-        let tag = match p.read_tag("structure_design", &path) {
-            Ok(tag) => tag,
-            Err(e) => {
-                warnings.push(format!("planar fog: {path}: {e}"));
-                continue;
-            }
-        };
-        let root = tag.root();
-        let Some(fogs) = root.field("planar fog set").and_then(|f| f.as_struct()).and_then(|s| s.field("planar fogs")).and_then(|f| f.as_block()) else { continue };
-        for (index, e) in fogs.iter().enumerate() {
-            let vertices: Vec<[f32; 3]> = e
-                .field("vertices")
-                .and_then(|f| f.as_block())
-                .map(|b| b.iter().map(|v| v.read_point3d("position")).map(|p| [p.x, p.y, p.z]).collect())
-                .unwrap_or_default();
-            let triangles: Vec<Vec<[f32; 4]>> = e
-                .field("triangles")
-                .and_then(|f| f.as_block())
-                .map(|b| {
-                    b.iter()
-                        .map(|t| t.field("planes").and_then(|f| f.as_block()).map(|planes| planes.iter().map(|q| q.read_plane3d("plane")).map(|q| [q.i, q.j, q.k, q.d]).collect()).unwrap_or_default())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let normal = e.read_vec3("normal");
-            let appearance_path = e.read_tag_ref_path("appearance settings").filter(|s| !s.is_empty()).map(|s| strip_extension(&s, "planar_fog_parameters"));
-            let appearance = appearance_path.as_deref().and_then(|a| read_appearance(p, a, warnings));
-            out.push(PlanarFog { design, index: index as u16, name: e.read_string_id("name"), appearance, vertices, triangles, normal: [normal.i, normal.j, normal.k] });
-        }
-    }
-    out.retain(|fog| {
-        // `render` refuses an appearance of NONE and a vertex count that is
-        // not a whole number of triangles.
-        let drawable = fog.appearance.is_some() && fog.vertices.len() >= 3 && fog.vertices.len() % 3 == 0;
-        drawable && fog.test_points().any(|p| cluster_at(level, p).is_some())
-    });
-    out
-}
-
-fn vertex_bytes(points: &[[f32; 3]]) -> Arc<[u8]> {
-    Arc::from(points.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
-}
-
-/// Both passes, translated once for every fog.
-pub struct PlanarFogPasses {
-    volume: PassRef,
-    full: PassRef,
-    interface_volume: Arc<WgpuInterface>,
-    interface_full: Arc<WgpuInterface>,
-    stages: Vec<ShaderStage>,
-}
-
-impl PlanarFogPasses {
-    pub fn new(shaders: &mut ReachShaders) -> Result<Self, String> {
-        let layout = position_layout().id();
-        let mut stages = Vec::new();
-        let mut keep = |shaders: &ReachShaders, id: ShaderId, kind: Stage| -> Result<ShaderId, String> {
-            let kept = shaders.stage(id).ok_or("a planar fog stage the translator did not keep")?;
-            // Header first; the vertex stages turn y as every scene pass
-            // (their positions come through `View_Projection`, or are the
-            // screen's corners).
-            let text = patch_stage(&kept.source, kind, DepthConvention::Direct)?;
-            let stage = ShaderStage { label: "reach planar fog", source: StageSource::Glsl { source: Arc::from(text), fragment: kind == Stage::Pixel }, entry: "main".to_owned() };
-            let id = stage.id();
-            stages.push(stage);
-            Ok(id)
-        };
-        let blend = wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add },
-            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-        };
-        let state = |compare: CompareKey| PassState {
-            blend: [BlendKey::new(Some(blend)); 4],
-            cull: CullKey::NONE,
-            depth_compare: compare,
-            write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4],
-            ..PassState::default()
-        };
-        let mut pass = |entry: &'static str, compare: CompareKey| -> Result<(PassRef, Arc<WgpuInterface>), String> {
-            let made = shaders.explicit(ReachExplicit::PlanarFog(entry), &[])?;
-            let interface = made.interface.clone().ok_or("a planar fog pass without an interface")?;
-            let vertex = keep(shaders, made.vertex, Stage::Vertex)?;
-            let fragment = made.fragment.map(|id| keep(shaders, id, Stage::Pixel)).transpose()?;
-            Ok((PassRef { vertex, fragment, layout, interface: Some(interface.clone()), state: state(compare) }, interface))
-        };
-        // The volume: depth tested (reversed, the default compare), not
-        // written. The full screen quad lies at the far plane: `Less` passes
-        // wherever the scene drew (module doc).
-        let (volume, interface_volume) = pass("default", CompareKey::default())?;
-        let (full, interface_full) = pass("albedo", CompareKey::new(wgpu::CompareFunction::Less))?;
-        Ok(Self { volume, full, interface_volume, interface_full, stages })
-    }
-}
-
-/// One fog's material: the shared passes, its constants made per draw from
-/// the draw's eye, its palette, the level's exposure.
-pub struct ReachPlanarFogMaterial {
-    passes: Arc<PlanarFogPasses>,
+struct FogDraw {
     fog: PlanarFog,
+    volume: u32,
+    full: u32,
     palette: Option<MaterialTexture>,
-    stops: Arc<AtomicU32>,
 }
 
-impl ReachPlanarFogMaterial {
-    fn value(&self, name: &str, view: &View) -> Option<MemberValue> {
-        let floats = |v: [f32; 4]| Some(MemberValue::Value(Gen3Value::Floats(v)));
-        let integer = |b: bool| Some(MemberValue::Value(Gen3Value::Integer(i32::from(b))));
-        if name.contains("view_xform_inverse") {
-            // `mul(p, transpose(K))` = `K · p`: the bytes are `K` row by row
-            // (screen fog's convention); `p` = (clip x / w, clip y / w as the
-            // view's projection gives it, depth, 1): the varying holds the
-            // position before the y turn.
-            let k = crate::sky_atm::atmosphere_fog_reach::invert(&view.view_projection())?;
-            return Some(MemberValue::Matrix(std::array::from_fn(|i| k[i % 4][i / 4])));
-        }
-        match name {
-            "View_Projection" => {
-                let vp = view.view_projection();
-                return Some(MemberValue::Matrix(std::array::from_fn(|i| vp[i / 4][i % 4])));
-            }
-            "Camera_Position" | "Camera_Position_PS" => {
-                let [x, y, z] = view.position;
-                return floats([x, y, z, 0.0]);
-            }
-            "g_exposure" => return floats(stops_exposure(f32::from_bits(self.stops.load(Ordering::Relaxed)))),
-            _ => {}
-        }
-        let c = self.fog.constants(view.position)?;
-        let field = name.rsplit('.').next().unwrap_or(name);
-        if field.ends_with("planar_fog_settings_0") {
-            floats(c.settings[0])
-        } else if field.ends_with("planar_fog_settings_1") {
-            floats(c.settings[1])
-        } else if field.ends_with("planar_fog_settings_2") {
-            floats(c.settings[2])
-        } else if field.ends_with("planar_fog_palette_settings") {
-            floats(c.palette_settings)
-        } else if field.ends_with("enable_color_palette") {
-            integer(c.enable_color_palette)
-        } else if field.ends_with("enable_alpha_palette") {
-            integer(c.enable_alpha_palette)
-        } else if field.ends_with("enable_patchy_effect") {
-            integer(false)
-        } else {
-            None
-        }
-    }
-
-    fn pass_of(&self, entry: EntryName) -> Option<(&PassRef, &Arc<WgpuInterface>)> {
-        if entry == PLANAR_FOG {
-            Some((&self.passes.volume, &self.passes.interface_volume))
-        } else if entry == PLANAR_FOG_FULL {
-            Some((&self.passes.full, &self.passes.interface_full))
-        } else {
-            None
-        }
-    }
-}
-
-impl MaterialPasses for ReachPlanarFogMaterial {
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let _ = vertex;
-        self.pass_of(entry).map(|(pass, _)| pass.clone())
-    }
-
-    fn merges_instances(&self, entry: EntryName) -> bool {
-        let _ = entry;
-        false
-    }
-
-    /// The depth buffer (point, clamped), the palette (clamped, linear);
-    /// the patchy texture black (the effect is off).
-    fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
-        let _ = draw;
-        let Some((_, interface)) = self.pass_of(entry) else { return Vec::new() };
-        let mut bindings: Vec<_> = interface.textures.iter().collect();
-        bindings.sort_by_key(|binding| binding.binding);
-        bindings
-            .iter()
-            .map(|binding| {
-                if binding.name.contains("depth_buffer") {
-                    MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp())
-                } else if binding.name.contains("palette") {
-                    self.palette.clone().unwrap_or_else(|| constant_texture(binding.kind, [0, 0, 0, 255]))
-                } else {
-                    constant_texture(binding.kind, [0, 0, 0, 255])
-                }
-            })
-            .collect()
-    }
-
-    fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
-        let Some(block) = self.pass_of(entry).and_then(|(_, interface)| interface.block.as_ref()) else { return Vec::new() };
-        let mut bytes = vec![0u8; block.size as usize];
-        for member in &block.members {
-            if let Some(value) = self.value(&member.name, draw.view) {
-                write_member(&mut bytes, member, &value);
-            }
-        }
-        bytes
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        self.passes.stages.iter().find(|stage| stage.id() == id).cloned()
-    }
-}
-
-/// The level's planar fogs in the scene: per fog its triangles' instance
-/// and its full screen instance, and the stages made per view.
-#[derive(Default)]
-pub struct ReachPlanarFogs {
-    pub fogs: Vec<PlanarFog>,
-    /// Per fog: its volume's instance and its full screen quad's.
-    pub instances: Vec<(u32, u32)>,
-    /// The exposure every fog's inscatter takes, in stops (`f32` bits).
-    pub stops: Arc<AtomicU32>,
-    pub stages: Vec<ShaderStage>,
-}
+pub struct ReachPlanarFogs(Vec<FogDraw>);
 
 impl ReachPlanarFogs {
-    /// Add `fogs` to `scene`: one material a fog (its palette from
-    /// `source`), a triangle mesh and a quad each, tagged
-    /// [`PLANAR_FOG_TAGS`] (no cluster: the stages list them).
-    pub fn build(scene: &mut Scene, shaders: &mut ReachShaders, source: &TagSource, fogs: Vec<PlanarFog>, stops: f32) -> Result<Self, String> {
-        let passes = Arc::new(PlanarFogPasses::new(shaders)?);
-        let stops = Arc::new(AtomicU32::new(stops.to_bits()));
-        let layout = position_layout();
-        let mut instances = Vec::with_capacity(fogs.len());
-        for (k, fog) in fogs.iter().enumerate() {
-            let palette = fog.appearance.as_ref().filter(|a| a.enable_color_palette).and_then(|a| a.palette.clone()).map(|path| {
-                let sampler = SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Bilinear, anisotropy: 1, border: None, lod: [None; 2] };
-                BitmapSource { source: source.clone(), path, image: 0, kind: InterfaceTextureKind::D2 }.texture(sampler)
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        let Some(level) = cx.level.filter(|_| cx.options.game_shaders) else { return Ok(None) };
+        let Some(reach) = level.assembly.reach() else { return Ok(None) };
+        let authored: Vec<_> = reach.planar_fogs.iter().filter(|fog| fog.appearance.is_some() && !fog.vertices.is_empty()).collect();
+        if authored.is_empty() {
+            return Ok(None);
+        }
+
+        let materials = cx.materials()?;
+        let volume = pass(materials, PLANAR_FOG).map_err(LoadError::Failed)?;
+        let full = pass(materials, PLANAR_FOG_FULL).map_err(LoadError::Failed)?;
+        let volume = sink.material(MaterialEntry { passes: volume, origin: None, wants_scope_camera: false });
+        let full = sink.material(MaterialEntry { passes: full, origin: None, wants_scope_camera: false });
+        let mut draws = Vec::with_capacity(authored.len());
+        for (index, fog) in authored.into_iter().enumerate() {
+            let palette = fog.appearance.as_ref().filter(|a| a.enable_color_palette).and_then(|a| a.palette.as_ref()).map(|path| {
+                let reference = TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: path.clone() };
+                materials.textures.bitmap(cx.tags, Some(&reference), DefaultImage::Black, TextureKind::D2, SamplerState::bilinear_clamp())
             });
-            let material = MaterialId(scene.materials.len() as u32);
-            scene.materials.push(MaterialEntry { passes: Arc::new(ReachPlanarFogMaterial { passes: Arc::clone(&passes), fog: fog.clone(), palette, stops: Arc::clone(&stops) }) });
-            let count = fog.vertices.len() as u32;
-            let part = |count: u32| MeshPart { index_start: 0, index_count: count, material, kind: PartKind::Transparent, sort: None };
-            scene.meshes.push(MeshEntry {
-                desc: MeshDesc { layout: layout.clone(), vertices: vertex_bytes(&fog.vertices), indices: Arc::from((0..count).collect::<Vec<u32>>()), parts: vec![part(count)], streams: Vec::new(), bounds: fog.bounds() },
-            });
-            let volume_mesh = MeshId(scene.meshes.len() as u32 - 1);
-            // The quad: corners 0 (−1, −1), 1 (1, −1), 2 (1, 1), 3 (−1, 1)
-            // from the vertex index (`k_screen_corners`), as two triangles.
-            scene.meshes.push(MeshEntry {
-                desc: MeshDesc { layout: layout.clone(), vertices: vertex_bytes(&[[0.0; 3]; 4]), indices: Arc::from(vec![0u32, 1, 2, 0, 2, 3]), parts: vec![part(6)], streams: Vec::new(), bounds: fog.bounds() },
-            });
-            let full_mesh = MeshId(scene.meshes.len() as u32 - 1);
-            let mut push = |mesh: MeshId, n: u32| {
-                scene.instances.push(Instance {
-                    mesh,
-                    transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
-                    lighting: InstanceLighting::None,
-                    cubemap: None,
-                    fade: FadeRange::default(),
-                    cluster: None,
-                    tags: PLANAR_FOG_TAGS,
-                    pick: PickId::new(PLANAR_FOG_PICK_KIND, n),
-                });
-                scene.instances.len() as u32 - 1
+            let mut place = |geometry: &[[f32; 3]], indices: Vec<u32>, material, n| {
+                let vertices = geometry.iter().flatten().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>();
+                let mut part = MeshPart::new(0, indices.len() as u32, material);
+                part.kind = PartKind::Transparent;
+                let mesh = MeshDesc::new(position_layout(), vertices, indices, vec![part], fog.bounds());
+                cx.sink.mesh(&mesh);
+                let mesh = sink.mesh(mesh);
+                sink.instance(fog_instance(mesh, DrawableTags::PATCHY_FOG, PickId::new(PLANAR_FOG_PICK_KIND, n)))
             };
-            let volume = push(volume_mesh, 2 * k as u32);
-            let full = push(full_mesh, 2 * k as u32 + 1);
-            instances.push((volume, full));
+            let first = 2 * index as u32;
+            let volume = place(&fog.vertices, (0..fog.vertices.len() as u32).collect(), volume, first);
+            let full = place(&[[0.0; 3]; 4], vec![0, 1, 2, 0, 2, 3], full, first + 1);
+            draws.push(FogDraw { fog: fog.clone(), volume, full, palette });
         }
-        let stages = passes.stages.clone();
-        Ok(Self { fogs, instances, stops, stages })
+        Ok(Some(Self(draws)))
     }
 
-    /// The exposure the fogs' inscatter takes from the next draw on.
-    pub fn set_exposure_stops(&self, stops: f32) {
-        self.stops.store(stops.to_bits(), Ordering::Relaxed);
+    fn inside(&self, eye: [f32; 3]) -> Option<usize> {
+        // The first prism in design and fog order wins when they overlap.
+        self.0.iter().position(|draw| draw.fog.contains(eye, CAMERA_RADIUS))
     }
 
-    /// The fog `eye` is in (`check_object_against_visible_fogs`: the first
-    /// listed, in design and fog order).
-    pub fn camera_fog(&self, eye: [f32; 3]) -> Option<usize> {
-        self.fogs.iter().position(|fog| fog.contains(eye, CAMERA_RADIUS))
-    }
-
-    /// `view`'s planar fog stages (stage 12, after the screen fog): every
-    /// listed fog's triangles but the camera's, then the camera's fog full
-    /// screen. Empty when the level lists none.
-    pub fn stages(&self, view: &View) -> Vec<StageDesc> {
-        if self.fogs.is_empty() {
-            return Vec::new();
+    fn stage(&self, view: &View, full: bool, fogs: impl Iterator<Item = usize>) -> Option<StageDesc> {
+        let mut overrides = DrawOverrides::default();
+        let matrix = shader_matrix(&invert(&view.view_projection())?);
+        overrides.values.push((None, "k_ps_view_xform_inverse", OverrideValue::Matrix(matrix)));
+        let mut instances = Vec::new();
+        for draw in fogs.filter_map(|index| self.0.get(index)) {
+            let Some(c) = draw.fog.constants(view.position) else { continue };
+            let slot = if full { draw.full } else { draw.volume };
+            instances.push((slot, 1.0));
+            for (name, value) in [
+                ("k_ps_planar_fog_settings_0", OverrideValue::Vec4(c.settings[0])),
+                ("k_ps_planar_fog_settings_1", OverrideValue::Vec4(c.settings[1])),
+                ("k_ps_planar_fog_settings_2", OverrideValue::Vec4(c.settings[2])),
+                ("k_ps_planar_fog_palette_settings", OverrideValue::Vec4(c.palette_settings)),
+                ("k_bool_enable_color_palette", OverrideValue::Bool(c.enable_color_palette)),
+                ("k_bool_enable_alpha_palette", OverrideValue::Bool(c.enable_alpha_palette)),
+            ] {
+                overrides.values.push((Some(slot), name, value));
+            }
+            if let Some(palette) = &draw.palette {
+                overrides.textures.push((Some(slot), TextureSlot::Name(PALETTE), palette.clone()));
+            }
         }
-        let inside = self.camera_fog(view.position);
-        let volumes = self.instances.iter().enumerate().filter(|(k, _)| Some(*k) != inside).map(|(_, (volume, _))| *volume);
-        let mut out = vec![planar_fog_stage(view, PLANAR_FOG, volumes)];
-        if let Some(k) = inside {
-            out.push(planar_fog_stage(view, PLANAR_FOG_FULL, [self.instances[k].1]));
+        if instances.is_empty() {
+            return None;
         }
-        out
-    }
-
-    /// Both of [`Self::stages`]' draws over every fog, wherever the loading
-    /// camera is: walking into a fog swaps its triangles for its quad.
-    pub(crate) fn preload_stages(&self, view: &View) -> Vec<StageDesc> {
-        if self.fogs.is_empty() {
-            return Vec::new();
-        }
-        vec![
-            planar_fog_stage(view, PLANAR_FOG, self.instances.iter().map(|(volume, _)| *volume)),
-            planar_fog_stage(view, PLANAR_FOG_FULL, self.instances.iter().map(|(_, full)| *full)),
-        ]
+        // Depth is only sampled. In the full-picture pass the cleared depth
+        // reconstructs the far plane, so the sky receives the fog too.
+        Some(StageDesc {
+            targets: TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: Vec::new() },
+            reads: vec![(TargetRef::Depth, Read::Material)],
+            view: Some(draw_view(view, instances)),
+            ..StageDesc::draw(StageId::PlanarFog, DrawStage {
+                entry: if full { PLANAR_FOG_FULL } else { PLANAR_FOG },
+                select: Select { tags: DrawableTags::PATCHY_FOG, pass: PassFilter::All },
+                order: crate::render::render_stages::DrawOrder::AsListed,
+                overrides: Some(Arc::new(overrides)),
+                ..DrawStage::default()
+            })
+        })
     }
 }
 
-/// The draw of `instances` with `entry` ([`PLANAR_FOG`]'s triangles or
-/// [`PLANAR_FOG_FULL`]'s quads) over the lit target.
-fn planar_fog_stage(view: &View, entry: EntryName, instances: impl IntoIterator<Item = u32>) -> StageDesc {
-    let visible = VisibleSet { instances: instances.into_iter().map(|id| (id, 1.0)).collect(), objects: Vec::new() };
-    StageDesc {
-        name: if entry == PLANAR_FOG_FULL { "reach planar fog full screen" } else { "reach planar fog" },
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        select: Select { tags: PLANAR_FOG_TAGS, pass: PassFilter::All },
-        entry,
-        depth_read_only: true,
-        view: Some(Arc::new(StageView { view: *view, visible: Some(visible), viewport: None })),
-        ..StageDesc::default()
+fn pass(cx: &MaterialBuild<'_>, entry: EntryName) -> Result<Arc<ShaderPass>, String> {
+    let shader = if entry == PLANAR_FOG_FULL { REACH_PLANAR_FOG_ALBEDO } else { REACH_PLANAR_FOG };
+    let recipe = || ShaderPass::engine(cx, shader, 0)
+        .map(|pass| pass.entry(entry).layout(position_layout().id()).state(fog_state(false, wgpu::CompareFunction::Always)));
+    let reflected = recipe()?.build()?;
+    let interface = reflected.interface().ok_or("planar fog: no shader interface")?;
+    named_texture(interface, DEPTH).ok_or("planar fog: no scene depth texture")?;
+    recipe()?.texture(DEPTH, MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp())).build()
+}
+
+impl LayerOutput for ReachPlanarFogs {
+    fn rebase(&mut self, at: SceneBase) {
+        for draw in &mut self.0 {
+            draw.volume += at.instance;
+            draw.full += at.instance;
+        }
+    }
+}
+
+impl FrameFeature<ReachGame> for ReachPlanarFogs {
+    fn view(&self, cx: &ViewContext<'_>, _: &mut ReachViewState, out: &mut ReachView) {
+        out.fog.planar = self.inside(cx.input.view.position).and_then(|index| u16::try_from(index).ok());
+    }
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<ReachGame>) {
+        let view = &cx.input.view;
+        let inside = cx.game.reach().and_then(|own| own.fog.planar).map(usize::from);
+        if let Some(stage) = self.stage(view, false, (0..self.0.len()).filter(|index| Some(*index) != inside)) {
+            out.push(ReachSlot::PlanarFog, stage);
+        }
+        if let Some(stage) = self.stage(view, true, inside.into_iter()) {
+            out.push(ReachSlot::PlanarFog, stage);
+        }
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<ReachGame>) {
+        for full in [false, true] {
+            if let Some(stage) = self.stage(&cx.input.view, full, 0..self.0.len()) {
+                out.push(ReachSlot::PlanarFog, stage);
+            }
+        }
+    }
+
+    fn images(&self, _: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
+        for palette in self.0.iter().filter_map(|draw| draw.palette.as_ref()) {
+            visit(palette.clone(), TextureKind::D2);
+        }
     }
 }
 
@@ -648,118 +182,12 @@ fn planar_fog_stage(view: &View, entry: EntryName, instances: impl IntoIterator<
 mod tests {
     use super::*;
 
-    /// A square fog of two triangles at z = −48, normal up, as m50's
-    /// `boardwalk_planar` and beaver creek's fogs are laid out, its prism
-    /// 16 deep.
-    fn square_fog() -> PlanarFog {
-        let (a, b, c, d) = ([0.0, 0.0, -48.0], [10.0, 0.0, -48.0], [10.0, 10.0, -48.0], [0.0, 10.0, -48.0]);
-        let prism = vec![[0.0, 0.0, 1.0, -48.0], [0.0, 0.0, -1.0, 64.0], [-1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 10.0], [0.0, -1.0, 0.0, 0.0], [0.0, 1.0, 0.0, 10.0]];
-        PlanarFog {
-            design: 0,
-            index: 0,
-            name: None,
-            appearance: Some(PlanarFogAppearance { thickness: 0.15, full_fog_depth: 24.0, color: [0.2, 0.4, 0.8], color_intensity: 0.25, ..PlanarFogAppearance::default() }),
-            vertices: vec![a, b, c, a, c, d],
-            triangles: vec![prism.clone(), prism],
-            normal: [0.0, 0.0, 1.0],
-        }
-    }
-
-    /// `submit_shader_constants`' vectors: the colour × intensity with the
-    /// thickness, the plane (−n, n · v0), 1 / full depth with the camera's
-    /// depth; a full depth of 0 takes 10000. The palette needs both the flag
-    /// and a bitmap.
     #[test]
-    fn the_constants_follow_submit_shader_constants() {
-        let fog = square_fog();
-        let c = fog.constants([5.0, 5.0, -40.0]).unwrap();
-        assert_eq!(c.settings[0], [0.05, 0.1, 0.2, 0.15]);
-        assert_eq!(c.settings[1], [-0.0, -0.0, -1.0, -48.0]);
-        assert_eq!(c.settings[2], [1.0 / 24.0, -8.0, -911.0, -911.0]);
-        assert!(!c.enable_color_palette);
-        let mut flat = fog.clone();
-        flat.appearance.as_mut().unwrap().full_fog_depth = 0.0;
-        assert_eq!(flat.constants([0.0; 3]).unwrap().settings[2][0], 10000.0);
-        let mut flagged = fog.clone();
-        flagged.appearance.as_mut().unwrap().enable_color_palette = true;
-        assert!(!flagged.constants([0.0; 3]).unwrap().enable_color_palette, "a flag without a bitmap draws no palette");
-        flagged.appearance.as_mut().unwrap().palette = Some("p".to_owned());
-        flagged.appearance.as_mut().unwrap().enable_alpha_palette = true;
-        let p = flagged.constants([0.0; 3]).unwrap();
-        assert!(p.enable_color_palette && p.enable_alpha_palette);
-        assert_eq!(p.palette_settings, [0.0, 0.25, 0.0, 0.0]);
-        assert!(PlanarFog { appearance: None, ..fog }.constants([0.0; 3]).is_none());
-    }
-
-    /// The fog is under its surface: a scene point 4 units down is fogged
-    /// (extinction under 1, inscatter the fog's colour share), the same
-    /// point 4 units up is clear (the control); the two entries agree on
-    /// the plane's depth for a point under the surface point.
-    #[test]
-    fn the_fog_lies_under_its_surface() {
-        let fog = square_fog();
-        let c = fog.constants([5.0, 5.0, 0.0]).unwrap();
-        let (inscatter, below) = planar_fog_at(&c, [5.0, 5.0, -52.0], Some([5.0, 5.0, -48.0]));
-        assert!(below < 1.0 && inscatter[2] > 0.0, "{below} {inscatter:?}");
-        let expect = (-(0.15 * (4.0f32 / 24.0)) * 4.0).exp();
-        assert!((below - expect).abs() < 1e-5, "{below} vs {expect}");
-        let (clear_inscatter, above) = planar_fog_at(&c, [5.0, 5.0, -44.0], Some([5.0, 5.0, -48.0]));
-        assert_eq!((clear_inscatter, above), ([0.0; 3], 1.0), "above the surface: no fog");
-        let (_, full) = planar_fog_at(&c, [5.0, 5.0, -52.0], None);
-        assert!((full - below).abs() < 1e-5);
-    }
-
-    /// `check_position`: inside a triangle's prism (within the 0.1 radius
-    /// of its planes) is in the fog; above the surface, below the prism and
-    /// beside it are not.
-    #[test]
-    fn the_camera_is_in_a_fog_inside_its_prism() {
-        let fog = square_fog();
-        assert!(fog.contains([5.0, 5.0, -50.0], CAMERA_RADIUS));
-        assert!(fog.contains([5.0, 5.0, -47.95], CAMERA_RADIUS), "within the radius of the surface");
-        assert!(!fog.contains([5.0, 5.0, -47.0], CAMERA_RADIUS), "above the surface");
-        assert!(!fog.contains([5.0, 5.0, -70.0], CAMERA_RADIUS), "under the prism");
-        assert!(!fog.contains([20.0, 5.0, -50.0], CAMERA_RADIUS), "beside it");
-        let fogs = ReachPlanarFogs { fogs: vec![square_fog()], instances: vec![(3, 4)], ..ReachPlanarFogs::default() };
-        assert_eq!(fogs.camera_fog([5.0, 5.0, -50.0]), Some(0));
-        assert_eq!(fogs.camera_fog([5.0, 5.0, 0.0]), None);
-    }
-
-    /// Per view: outside every fog, one volume stage naming every fog's
-    /// triangles; inside one, its triangles leave that stage and its quad
-    /// draws full screen. The control: a level with no fog makes no stage.
-    #[test]
-    fn the_stages_follow_the_camera() {
-        use blam_sim::render::render_view::{look_along, reversed_infinite_projection};
-        let view_at = |p: [f32; 3]| View {
-            position: p,
-            view: look_along(p, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-            projection: reversed_infinite_projection(1.0, 16.0 / 9.0, 0.05),
-            size: [640, 360],
-            forward: [1.0, 0.0, 0.0],
-            depth: DepthConvention::Direct,
-        };
-        let fogs = ReachPlanarFogs { fogs: vec![square_fog(), PlanarFog { index: 1, ..square_fog() }], instances: vec![(3, 4), (5, 6)], ..ReachPlanarFogs::default() };
-        let listed = |stage: &StageDesc| stage.view.as_ref().and_then(|v| v.visible.as_ref()).map(|v| v.instances.iter().map(|(i, _)| *i).collect::<Vec<_>>()).unwrap_or_default();
-        let outside = fogs.stages(&view_at([5.0, 5.0, 0.0]));
-        assert_eq!(outside.len(), 1);
-        assert_eq!(listed(&outside[0]), [3, 5]);
-        assert!(outside[0].depth_read_only && outside[0].entry == PLANAR_FOG);
-        let inside = fogs.stages(&view_at([5.0, 5.0, -50.0]));
-        assert_eq!(inside.len(), 2);
-        assert_eq!(listed(&inside[0]), [5], "the camera's fog leaves the volume stage");
-        assert_eq!((inside[1].entry, listed(&inside[1])), (PLANAR_FOG_FULL, vec![4]));
-        assert!(ReachPlanarFogs::default().stages(&view_at([0.0; 3])).is_empty());
-        // The loading pass asks for both draws of both fogs from either
-        // place, in the live draws' targets and state.
-        for eye in [[5.0, 5.0, 0.0], [5.0, 5.0, -50.0]] {
-            let preload = fogs.preload_stages(&view_at(eye));
-            assert_eq!(preload.iter().map(|stage| (stage.entry, listed(stage))).collect::<Vec<_>>(), [(PLANAR_FOG, vec![3, 5]), (PLANAR_FOG_FULL, vec![4, 6])]);
-            for (asked, live) in preload.iter().zip(&inside) {
-                assert_eq!((asked.name, &asked.targets, asked.select, asked.depth_read_only), (live.name, &live.targets, live.select, live.depth_read_only));
-                assert!(asked.state_override.is_none() && live.state_override.is_none());
-            }
-        }
-        assert!(ReachPlanarFogs::default().preload_stages(&view_at([0.0; 3])).is_empty());
+    fn first_authored_fog_wins_at_the_prism_boundary() {
+        let fog = PlanarFog { triangles: vec![vec![[1.0, 0.0, 0.0, 1.0]]], ..PlanarFog::default() };
+        let row = |volume| FogDraw { fog: fog.clone(), volume, full: volume + 1, palette: None };
+        let fogs = ReachPlanarFogs(vec![row(0), row(2)]);
+        assert_eq!(fogs.inside([1.05, 0.0, 0.0]), Some(0));
+        assert_eq!(fogs.inside([1.2, 0.0, 0.0]), None);
     }
 }

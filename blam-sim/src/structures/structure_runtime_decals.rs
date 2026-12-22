@@ -1,7 +1,6 @@
 //! Scenario decals in a level: the tools' bake into each BSP's `runtime
 //! decals` and the decal mesh the game walks over collision surfaces (Ares
-//! `structures/structure_runtime_decals.cpp`, `effects/decals.cpp`). Package
-//! E-G.
+//! `structures/structure_runtime_decals.cpp`, `effects/decals.cpp`).
 //!
 //! # The bake
 //!
@@ -25,10 +24,6 @@
 //! `0x18039E510`); a walk that never leaves the first polygon becomes the
 //! floating quad 0.001 above the plane (`build_floating_quad` `0x18039C010`).
 //!
-//! Not done: the secondary collisions (other instances inside the
-//! decal's cylinder, and the structure behind an instance hit), seams into
-//! another BSP (the walk stops at a seam edge), sprites (`has sprite`
-//! decals keep the whole bitmap), and the weld's run-time vertex budget.
 //! Random choices follow `c_decal_system::create_at_index` and
 //! `c_decal::create` (MCC halo3.dll `0x1801C0380`, `0x1801C1E5C`): the game's
 //! generator and maps, drawing rotation, u mirror, v mirror, then per decal
@@ -36,25 +31,33 @@
 //! game draws from one seed set from the clock at startup, so its values cannot
 //! be reproduced; the seed here, the scenario decal's index, is a stand-in.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
+use blam_tags::bitmap::BitmapHeader;
+use blam_tags::game::GameId;
+use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealQuaternion, RealVector3d};
+use blam_tags::math::real_math::BoundingSphere;
 
 use crate::math::random_math::Random;
-use crate::render_methods::render_method_definitions::{BlendModeOption, DecalBumpMapping, RenderMethodCategory as Category, RenderMethodOptions};
-use blam_tags::render_method::{ParameterSource, RenderMethod, RenderMethodOption, ResolvedValue};
-use blam_tags::{TagFile, TagStruct};
+use crate::render_methods::render_method_forms::{BitmapUse, DecalKind, FinishedMaterial, FinishedRenderMethod, MethodBitmap, MethodPlace};
+use crate::render_methods::render_method_types::Gen3Value;
+use blam_tags::{TagLoadError, TagStruct};
 
-use crate::geometry::geometry_sampling::{LevelSampling, read_tag, resolve_render_method};
 use blam_tags::math::real_math::{cross, dot, unit_or_unchanged};
+use blam_tags::math::real_math::{minus, plus_scaled, scaled};
 use blam_tags::math::matrix_math::quaternion_basis;
 use crate::physics::collision_bsp::{CollisionBspModel, CollisionSurface, CollisionTestFlags};
 use crate::physics::collision_instanced_geometry::{to_local, to_world};
 use crate::physics::collisions::LeafLocator;
-use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_zone_state::Level;
+use crate::scenario::par_map::par_map;
+use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use crate::scenario::scenario_zone_state::{Level, LevelError};
+use crate::structures::cluster_partitions::structure_clusters_in_sphere;
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::tag_files::BackendTags;
+pub use crate::structures::structure_runtime_decals_halo1::DecalSprite;
+use crate::tag_files::Tags;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::rotate_about_by_matrix;
 
@@ -155,6 +158,8 @@ pub struct DecalDefinition {
     /// category, for the shader.
     pub render_method_definition: String,
     pub options: Vec<(String, String)>,
+    bitmap: Option<Arc<BitmapHeader>>,
+    pub(super) depth_bias: f32,
 }
 
 /// A `decal_system` tag as the bake and the mesh read it.
@@ -168,30 +173,29 @@ pub struct DecalSystemDefinition {
     pub decals: Vec<DecalDefinition>,
     /// The largest decal radius (`runtime max radius`).
     pub runtime_max_radius: f32,
+    pub sprite_bounds: (i16, i16),
 }
 
-/// What [`runtime_decals`] reads beyond the level: each decal system the
-/// scenario's decals use.
-#[derive(Debug, Clone, Default)]
-pub struct RuntimeDecalInputs {
-    /// By lowercased tag path.
-    pub systems: HashMap<String, DecalSystemDefinition>,
-    pub warnings: Vec<String>,
-}
+impl RuntimeTag for DecalSystemDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
 
-impl RuntimeDecalInputs {
-    pub fn system(&self, r: &TagReference) -> Option<&DecalSystemDefinition> {
-        self.systems.get(&r.path.to_ascii_lowercase())
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        Ok(decal_system_definition(cx, &tag.root()))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.decals.capacity() * size_of::<DecalDefinition>()
+            + self.decals.iter().map(|decal| {
+                decal.name.capacity() + decal.render_method_definition.capacity()
+                    + decal.options.capacity() * size_of::<(String, String)>()
+                    + decal.options.iter().map(|(category, option)| category.capacity() + option.capacity()).sum::<usize>()
+            }).sum::<usize>()
     }
 }
 
-/// One `decals[]` element with its runtime fields derived.
-fn decal_definition(
-    p: &BackendTags,
-    e: &TagStruct<'_>,
-    rmops: &mut HashMap<String, Option<RenderMethodOption>>,
-    warnings: &mut Vec<String>,
-) -> DecalDefinition {
+fn decal_definition(cx: &BuildContext<'_>, e: &TagStruct<'_>, index: usize) -> DecalDefinition {
     let bounds = |name: &str| {
         let b = e.read_real_bounds(name);
         let (lo, hi) = (b.lower, b.upper.max(b.lower));
@@ -208,76 +212,63 @@ fn decal_definition(
         bitmap_aspect: 1.0,
         ..DecalDefinition::default()
     };
-    // The embedded render method (`actual shader?`), the element's one struct.
-    let shader = e.fields().find(|f| f.field_type() == blam_tags::tag_files::tag_fields::TagFieldType::Struct).and_then(|f| f.as_struct());
-    let Some(rm) = shader.and_then(|s| RenderMethod::from_struct(&s).ok()) else {
-        return out;
-    };
-    out.render_method_definition.clone_from(&rm.definition_path);
-    let Some((rmdf, resolved)) = resolve_render_method(p, &rm, rmops) else { return out };
-    let indices: Vec<usize> = (0..rmdf.categories.len()).map(|i| rm.options.get(i).copied().unwrap_or(0).max(0) as usize).collect();
-    let chosen = RenderMethodOptions::new(&rmdf, &indices);
-    out.options = rmdf
-        .categories
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.category_name.clone(), c.options.get(indices[i]).map(|o| o.option_name.clone()).unwrap_or_default()))
-        .collect();
-    out.pass = if chosen.after_lighting() { DecalPass::PostStaticLighting } else { DecalPass::PostAlbedo };
-    out.bump_modulate = chosen.is(Category::BumpMapping, DecalBumpMapping::Standard);
-    out.additive = matches!(
-        chosen.get(Category::BlendMode),
-        Some(BlendModeOption::Additive | BlendModeOption::AddSrcTimesSrcAlpha | BlendModeOption::AddSrcTimesDstAlpha)
-    );
-    if chosen.decal_modulates_specular() {
-        out.specular_modulate = true;
-        if let Some(ParameterSource::Inline(ResolvedValue::Real(v))) = resolved.find("specular_multiplier").map(|p| &p.source) {
-            out.specular_multiplier = v.clamp(0.0, 1.0);
+    match cx.game() {
+        Some(GameId::Halo4 | GameId::Halo2Amp) => {
+            out.depth_bias = e.read_real("depth bias").unwrap_or(0.0).max(0.001);
+            out.pass = if e.read_int_any("flags").unwrap_or(0) & 1 != 0 { DecalPass::PostStaticLighting } else { DecalPass::PostAlbedo };
+            let place = MethodPlace::Embedded(format!("decals[{index}]/actual material?").into());
+            if let Some(material) = cx.noted(cx.runtime::<FinishedMaterial>(cx.key(), &place)) {
+                out.bitmap = material.parameters.iter().find_map(|p| p.bitmap.as_ref()).and_then(|bitmap| decal_bitmap(cx, bitmap));
+            }
         }
+        Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach) => {
+            let place = MethodPlace::Embedded(format!("decals[{index}]/actual shader?").into());
+            let Some(method) = cx.noted(cx.runtime::<FinishedRenderMethod>(cx.key(), &place)) else { return out };
+            out.render_method_definition.clone_from(&method.method.definition_path);
+            out.options = method.options.iter().map(|(category, option)| (category.to_string(), option.to_string())).collect();
+            out.pass = if method.decal == Some(DecalKind::PostLighting) { DecalPass::PostStaticLighting } else { DecalPass::PostAlbedo };
+            out.bump_modulate = method.option("bump_mapping") == Some("standard");
+            out.additive = matches!(method.option("blend_mode"), Some("additive" | "add_src_times_srcalpha" | "add_src_times_dstalpha"));
+            out.specular_modulate = method.option("specular") == Some("modulate");
+            if out.specular_modulate
+                && let Some(Gen3Value::Floats(value)) = method.parameter("specular_multiplier").map(|p| &p.value)
+            {
+                out.specular_multiplier = value[0].clamp(0.0, 1.0);
+            }
+            if cx.game() == Some(GameId::HaloReach) {
+                super::structure_runtime_decals_reach::reach_decal_specular_writes(&mut out);
+            }
+            out.bitmap = ["alpha_map", "base_map"].iter().filter_map(|name| method.parameter(name)?.bitmap.as_ref()).find_map(|bitmap| decal_bitmap(cx, bitmap));
+        }
+        Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => {}
     }
-    // The base map: `alpha map` (queryable property 6), else `albedo base
-    // map 0` (Ares `render_method_definitions.h:312`) `[inferred: the
-    // parameters named alpha_map and base_map]`.
-    let base = ["alpha_map", "base_map"].iter().find_map(|name| match resolved.find(name).map(|p| &p.source) {
-        Some(ParameterSource::Inline(ResolvedValue::Bitmap(b))) => Some(b.bitmap_path.clone()),
-        _ => None,
-    });
-    match base.and_then(|path| read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path }, warnings)) {
-        Some(bitmap) => {
-            let (aspect, sprite) = bitmap_aspect_and_sprite(&bitmap);
-            out.bitmap_aspect = aspect;
-            out.has_sprite = sprite;
-        }
-        None => warnings.push(format!("decal {}: no base map; aspect 1", out.name)),
+    if let Some(bitmap) = &out.bitmap {
+        out.bitmap_aspect = bitmap.images.first().map_or(1.0, |image| aspect(image.width, image.height));
+        out.has_sprite = !bitmap.manual_sequences.is_empty() || !bitmap.sequences.is_empty();
     }
     out
 }
 
-/// `bitmaps[0].width / height` (1 when unreadable) and whether the bitmap has
-/// sequences.
-fn bitmap_aspect_and_sprite(tag: &TagFile) -> (f32, bool) {
-    let root = tag.root();
-    let first = root.field("bitmaps").and_then(|f| f.as_block()).and_then(|b| b.element(0));
-    let aspect = first
-        .and_then(|b| {
-            let (w, h) = (b.read_int_any("width")?, b.read_int_any("height")?);
-            (h > 0).then(|| w as f32 / h as f32)
-        })
-        .unwrap_or(1.0);
-    let sprite = ["sequences", "manual_sequences"].iter().any(|n| root.field(n).and_then(|f| f.as_block()).is_some_and(|b| !b.is_empty()));
-    (aspect, sprite)
+fn decal_bitmap(cx: &BuildContext<'_>, bitmap: &MethodBitmap) -> Option<Arc<BitmapHeader>> {
+    let BitmapUse::Tag(key) = &bitmap.bitmap else { return None };
+    cx.noted(cx.runtime::<BitmapHeader>(key, &()))
 }
 
-fn decal_system_definition(p: &BackendTags, tag: &TagFile, rmops: &mut HashMap<String, Option<RenderMethodOption>>, warnings: &mut Vec<String>) -> DecalSystemDefinition {
-    let root = tag.root();
+fn aspect(width: u16, height: u16) -> f32 {
+    if width == 0 || height == 0 { 1.0 } else { f32::from(width) / f32::from(height) }
+}
+
+fn decal_system_definition(cx: &BuildContext<'_>, root: &TagStruct<'_>) -> DecalSystemDefinition {
     let names: Vec<String> = root.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n).collect();
     let has = |prefix: &str| names.iter().any(|n| n.starts_with(prefix));
+    let halo4 = matches!(cx.game(), Some(GameId::Halo4 | GameId::Halo2Amp));
+    let bits = root.read_int_any("flags").unwrap_or(0);
     let flags = DecalSystemFlags {
-        random_rotation: has("random rotation"),
+        random_rotation: if halo4 { bits & 1 != 0 } else { has("random rotation") },
         random_u_mirror: has("random u mirror"),
         random_v_mirror: has("random v mirror"),
         force_quad: has("force quad"),
-        force_planar: has("force planar"),
+        force_planar: if halo4 { bits & 2 != 0 } else { has("force planar") },
         restrict_to_single_material: has("restrict to single material"),
         use_primary_collision_only: has("use primary collision only"),
         no_structure_collision: has("don't collide with structure"),
@@ -289,9 +280,10 @@ fn decal_system_definition(p: &BackendTags, tag: &TagFile, rmops: &mut HashMap<S
     let decals: Vec<DecalDefinition> = root
         .field("decals")
         .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|e| decal_definition(p, &e, rmops, warnings)).collect())
+        .map(|b| b.iter().enumerate().map(|(i, e)| decal_definition(cx, &e, i)).collect())
         .unwrap_or_default();
-    let runtime_max_radius = decals.iter().map(|d| d.radius.1).fold(0.0f32, f32::max);
+    let runtime_max_radius = decals.iter().map(|d| d.radius.1 * d.bitmap_aspect.max(1.0)).fold(0.0f32, f32::max);
+    let sprite_bounds = root.read_short_bounds("random sprite index bounds");
     DecalSystemDefinition {
         flags,
         max_overlapping: root.read_int_any("max overlapping").unwrap_or(0) as i32,
@@ -299,24 +291,8 @@ fn decal_system_definition(p: &BackendTags, tag: &TagFile, rmops: &mut HashMap<S
         distance_fade_range,
         decals,
         runtime_max_radius,
+        sprite_bounds: (sprite_bounds.lower, sprite_bounds.upper),
     }
-}
-
-/// Every decal system the level's scenario decals use, each read once.
-pub fn runtime_decal_inputs_load(p: &BackendTags, level: &Level) -> RuntimeDecalInputs {
-    let mut out = RuntimeDecalInputs::default();
-    let mut rmops = HashMap::new();
-    for d in &level.scenario.decals {
-        let Some(r) = &d.definition else { continue };
-        let key = r.path.to_ascii_lowercase();
-        if out.systems.contains_key(&key) {
-            continue;
-        }
-        let Some(tag) = read_tag(p, r, &mut out.warnings) else { continue };
-        let system = decal_system_definition(p, &tag, &mut rmops, &mut out.warnings);
-        out.systems.insert(key, system);
-    }
-    out
 }
 
 // ---------------------------------------------------------------- the mesh
@@ -333,37 +309,51 @@ pub struct DecalVertex {
     pub binormal: [f32; 3],
 }
 
-/// One decal's mesh: a triangle strip (degenerate joins between polygons).
+/// The decals and cluster memberships in the order of submission (ODST 0x1404461C0).
 #[derive(Debug, Clone, Default)]
+pub struct PlacedDecals {
+    pub systems: Vec<(TagReference, Option<Arc<DecalSystemDefinition>>)>,
+    pub meshes: Vec<DecalMesh>,
+    pub clusters: Vec<(ClusterReference, Vec<u32>)>,
+}
+
+/// One piece in its own coordinate space; the center is in world space.
+#[derive(Debug, Clone)]
 pub struct DecalMesh {
-    /// The scenario decal it came from.
     pub scenario_decal: u32,
-    pub definition: TagReference,
-    /// Its decal in the system's `decals[]`.
-    pub decal_index: u16,
-    pub bsp: BspIndex,
-    /// The runtime decal's cluster in its listing BSP.
-    pub cluster: u16,
-    /// Primary collision location. An instance spanning a seam can be
-    /// hit in a different BSP from the one that owns the geometry.
-    pub hit_cluster: Option<ClusterReference>,
+    pub system: u16,
+    pub decal: u16,
+    pub cluster: ClusterReference,
+    pub instance: Option<u16>,
     pub vertices: Vec<DecalVertex>,
     pub indices: Vec<u16>,
-    /// The four-vertex quad on the hit plane.
-    pub floating: bool,
-    /// Collision polygons walked.
-    pub surfaces: usize,
-    /// Half-extents `(scale.i, scale.j)`.
+    pub sprite: DecalSprite,
     pub texture_scale: [f32; 2],
-    /// The hit, its normal and the instance it is on.
-    pub hit_point: RealPoint3d,
-    pub hit_normal: [f32; 3],
-    /// Instance indices are local to the collision BSP, which can differ
-    /// from the decal's listing BSP at a seam.
-    pub hit_bsp: BspIndex,
-    pub instance: Option<u16>,
+    pub radius: f32,
+    pub extents: [f32; 2],
+    pub center: [f32; 3],
     pub pass: DecalPass,
-    pub sprite: [f32; 4],
+    pub specular: f32,
+    pub floating: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DecalLimits {
+    vertices: usize,
+    indices: usize,
+    clusters: usize,
+    reject_system: bool,
+}
+
+impl DecalLimits {
+    const HALO3: Self = Self { vertices: 5120, indices: 7168, clusters: 6, reject_system: true };
+    const ODST: Self = Self { vertices: 1024, indices: 1024, clusters: 4, reject_system: true };
+    const REACH: Self = Self { vertices: 1024, indices: usize::MAX, clusters: 4, reject_system: false };
+    const PIECES: usize = 16;
+
+    fn permits(self, vertices: usize, indices: usize) -> bool {
+        vertices < self.vertices && indices < self.indices
+    }
 }
 
 /// A projection: forward, left, up, position and scale (a `real_matrix4x3`).
@@ -498,41 +488,46 @@ fn surface_ring(model: &CollisionBspModel, s: u32) -> Vec<(u32, i32)> {
 /// `decals.cpp:2763`): structure and instances (unless the system drops
 /// one), front faces, invisible surfaces ignored; the hit must be on a
 /// decalable surface, and an instance's definition must have no render BSP.
-fn primary_collision(level: &Level, sampling: &LevelSampling, flags: DecalSystemFlags, origin: [f32; 3], forward: [f32; 3]) -> Option<Hit> {
+fn primary_collision(level: &Level, flags: DecalSystemFlags, origin: [f32; 3], forward: [f32; 3]) -> Option<Hit> {
     let start = RealPoint3d { x: origin[0] - 0.01 * forward[0], y: origin[1] - 0.01 * forward[1], z: origin[2] - 0.01 * forward[2] };
     let v = RealVector3d { i: forward[0], j: forward[1], k: forward[2] };
     let test = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
     let mut best: Option<Hit> = None;
     let mut best_t = 1.0f32;
-    for b in level.collision.bsps.iter().filter(|b| level.active.contains(b.index)) {
+    for (index, b) in level.collision.bsps.iter().filter(|(index, _)| level.active.contains(*index)) {
         if !flags.no_structure_collision
             && let Some(h) = b.structure.test_vector(start, v, best_t, test)
             && best.is_none_or(|x| h.t < x.t)
         {
             best_t = h.t;
-            best = Some(Hit { bsp: b.index, leaf: Some(h.leaf), instance: None, surface: h.surface, t: h.t, point: [h.point.x, h.point.y, h.point.z] });
+            best = Some(Hit { bsp: *index, leaf: Some(h.leaf), instance: None, surface: h.surface, t: h.t, point: [h.point.x, h.point.y, h.point.z] });
         }
         if !flags.no_instance_collision
             && let Some(h) = b.instances.test_vector(start, v, best_t, test)
             && best.is_none_or(|x| h.local.t < x.t)
         {
             best_t = h.local.t;
-            best = Some(Hit { bsp: b.index, leaf: None, instance: Some(h.instance), surface: h.local.surface, t: h.local.t, point: [h.point.x, h.point.y, h.point.z] });
+            best = Some(Hit { bsp: *index, leaf: None, instance: Some(h.instance), surface: h.local.surface, t: h.local.t, point: [h.point.x, h.point.y, h.point.z] });
         }
     }
     let hit = best?;
+    let (model, _) = collision_model(level, &hit)?;
+    decalable_surface(model.surfaces.get(hit.surface as usize)?).then_some(hit)
+}
+
+fn collision_model<'a>(level: &'a Level, hit: &Hit) -> Option<(&'a CollisionBspModel, Option<RealMatrix4x3>)> {
     let bsp = level.collision.bsp(hit.bsp)?;
-    let model = match hit.instance {
-        None => &bsp.structure,
+    match hit.instance {
+        None => Some((&bsp.structure, None)),
         Some(i) => {
-            let inst = bsp.instances.instances.iter().find(|x| x.instance == i)?;
-            if sampling.bsp(hit.bsp).and_then(|s| s.definitions.get(inst.definition as usize)).is_some_and(|d| d.has_render_bsp) {
+            let at = bsp.instances.instances.binary_search_by_key(&i, |instance| instance.instance).ok()?;
+            let inst = &bsp.instances.instances[at];
+            if level.bsp(hit.bsp).and_then(|s| s.structure.definitions.get(inst.definition as usize)).is_some_and(|d| d.has_render_bsp) {
                 return None;
             }
-            bsp.instances.definitions.get(inst.definition as usize)?.as_ref()?
+            Some((bsp.instances.definitions.get(inst.definition as usize)?.as_ref()?, Some(inst.transform)))
         }
-    };
-    decalable_surface(model.surfaces.get(hit.surface as usize)?).then_some(hit)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -548,28 +543,22 @@ struct Hit {
 /// One decal's mesh fragment over the hit's surface and its neighbours
 /// (`c_decal::build_mesh_fragment` `0x18039CCC0` and
 /// `build_mesh_fragment_recursive` `0x18039C2D0`), in the space of the
-/// collision model hit (an instance's own space); then welded, the tangent
-/// frame built, and carried to the world.
+/// collision model hit (an instance's own space); then welded and given a tangent frame.
 #[allow(clippy::too_many_arguments)]
 fn build_mesh(
     level: &Level,
-    sampling: &LevelSampling,
     system: &DecalSystemDefinition,
     decal: &DecalDefinition,
     hit: &Hit,
     projection: Projection,
     texture_scale: [f32; 2],
     left_handed: bool,
-) -> Option<(Vec<DecalVertex>, Vec<u16>, bool, usize)> {
-    let bsp = level.collision.bsp(hit.bsp)?;
-    let (model, transform) = match hit.instance {
-        None => (&bsp.structure, None),
-        Some(i) => {
-            let inst = bsp.instances.instances.iter().find(|x| x.instance == i)?;
-            (bsp.instances.definitions.get(inst.definition as usize)?.as_ref()?, Some(inst.transform))
-        }
-    };
-    let collision_materials = sampling.bsp(hit.bsp).map(|s| s.collision_materials.as_slice()).unwrap_or(&[]);
+    primary: bool,
+    allow_quad: bool,
+    limits: DecalLimits,
+) -> Option<(Vec<DecalVertex>, Vec<u16>, bool)> {
+    let (model, transform) = collision_model(level, hit)?;
+    let collision_materials = level.bsp(hit.bsp).map(|s| s.structure.collision_materials.as_slice()).unwrap_or(&[]);
     // The projection, origin and normal in the model's space.
     let mut desired = projection;
     let mut origin = hit.point;
@@ -598,7 +587,7 @@ fn build_mesh(
     let mut work: Vec<(Fold, Projection)> = vec![(first, first_projection)];
     let mut vertices: Vec<(u32, DecalVertex)> = Vec::new();
     let mut indices: Vec<u16> = Vec::new();
-    let mut can_be_quad = true;
+    let mut can_be_quad = allow_quad;
     let mut k = 0;
     if !system.flags.force_quad {
         while k < work.len() {
@@ -609,14 +598,19 @@ fn build_mesh(
                 continue;
             }
             let start = vertices.len();
-            if start + ring.len() > 1024 {
-                break;
+            if start + ring.len() > usize::from(u16::MAX) {
+                return None;
             }
             for &(v, _) in &ring {
                 let p = model.vertices.get(v as usize)?;
                 let tp = proj.inverse_point([p.x, p.y, p.z]);
                 let texcoord = [tp[1] / (2.0 * texture_scale[0]) + 0.5, tp[2] / (2.0 * texture_scale[1]) + 0.5];
                 vertices.push((v, DecalVertex { position: *p, texcoord, normal: fold.normal, binormal: proj.up, ..DecalVertex::default() }));
+            }
+            // A secondary receiver is only useful if this polygon reaches the tile.
+            if !primary && !polygon_reaches_tile(&vertices[start..]) {
+                vertices.truncate(start);
+                continue;
             }
             // The polygon's strip: v0, v0, v1, v(n−1), v2, v(n−2), …, last, last.
             let n = ring.len();
@@ -641,24 +635,19 @@ fn build_mesh(
                 let Some(next) = opposing_fold(model, collision_materials, hit.instance.is_some(), fold.surface, this_material, opposite, a.position, b.position, system.flags) else {
                     continue;
                 };
-                if work.len() >= 128 || work.iter().any(|(f, _)| f.surface == next.surface) {
+                if work.iter().any(|(f, _)| f.surface == next.surface) {
                     continue;
                 }
                 if let Some(p) = build_projection(proj, &next, cull_cos, clamp_cos, left_handed) {
                     work.push((next, p));
                 }
             }
+            if !can_be_quad && indices.len() >= limits.indices {
+                return None;
+            }
         }
     }
-    let to_world_point = |p: [f32; 3]| match &transform {
-        Some(t) => to_world(t, p),
-        None => p,
-    };
-    let to_world_normal = |n: [f32; 3]| match &transform {
-        Some(t) => crate::geometry::geometry_sampling::transform_normal(t, n),
-        None => n,
-    };
-    if can_be_quad {
+    if can_be_quad && (system.flags.force_quad || !vertices.is_empty()) {
         // `build_floating_quad`: the four corners on the hit plane, 0.001
         // above it.
         let mut out = Vec::with_capacity(4);
@@ -669,48 +658,66 @@ fn build_mesh(
             let denom = dot(normal, first_projection.forward);
             let t = if denom != 0.0 { (d - dot(normal, p)) / denom } else { 0.0 };
             p = [0, 1, 2].map(|k| p[k] + first_projection.forward[k] * t + normal[k] * 0.001);
-            let n = to_world_normal(normal);
-            let up = to_world_normal(first_projection.up);
-            out.push(tangent_frame(DecalVertex { position: arr_point(to_world_point(p)), texcoord, normal: n, binormal: up, ..DecalVertex::default() }));
+            out.push(tangent_frame(DecalVertex { position: arr_point(p), texcoord, normal, binormal: first_projection.up, ..DecalVertex::default() }));
         }
-        return Some((out, vec![0, 1, 2, 3], true, 1));
+        return Some((out, vec![0, 1, 2, 3], true));
     }
     // The weld: the same collision vertex with UVs within 0.02 merge, their
     // normals and binormals averaged (Ares `decals.cpp:3724`).
-    let mut welded: Vec<(u32, DecalVertex, u32)> = Vec::new();
+    let mut welded: Vec<DecalVertex> = Vec::new();
+    let mut by_vertex = HashMap::<u32, Vec<usize>>::new();
     let mut remap = Vec::with_capacity(vertices.len());
     for (v, dv) in &vertices {
-        let found = welded
-            .iter()
-            .position(|(w, x, _)| w == v && (x.texcoord[0] - dv.texcoord[0]).abs() < 0.02 && (x.texcoord[1] - dv.texcoord[1]).abs() < 0.02);
+        let candidates = by_vertex.entry(*v).or_default();
+        let found = candidates.iter().copied().find(|&index| {
+            let x = &welded[index];
+            (x.texcoord[0] - dv.texcoord[0]).abs() < 0.02 && (x.texcoord[1] - dv.texcoord[1]).abs() < 0.02
+        });
         match found {
             Some(i) => {
-                let (_, x, count) = &mut welded[i];
+                let x = &mut welded[i];
                 for k in 0..3 {
                     x.normal[k] += dv.normal[k];
                     x.binormal[k] += dv.binormal[k];
                 }
-                *count += 1;
                 remap.push(i as u16);
             }
             None => {
                 remap.push(welded.len() as u16);
-                welded.push((*v, *dv, 1));
+                candidates.push(welded.len());
+                welded.push(*dv);
             }
+        }
+        if welded.len() >= limits.vertices {
+            return None;
         }
     }
     let out = welded
         .into_iter()
-        .map(|(_, mut v, _)| {
-            v.normal = to_world_normal(unit_or_unchanged(v.normal));
-            v.binormal = to_world_normal(unit_or_unchanged(v.binormal));
-            let p = to_world_point([v.position.x, v.position.y, v.position.z]);
-            v.position = arr_point(p);
+        .map(|mut v| {
+            v.normal = unit_or_unchanged(v.normal);
+            v.binormal = unit_or_unchanged(v.binormal);
             tangent_frame(v)
         })
         .collect();
     let indices = indices.into_iter().map(|i| remap[i as usize]).collect();
-    Some((out, indices, false, work.len()))
+    Some((out, indices, false))
+}
+
+fn polygon_reaches_tile(ring: &[(u32, DecalVertex)]) -> bool {
+    let mut above = false;
+    let mut below = false;
+    for i in 0..ring.len() {
+        let [u, v] = ring[i].1.texcoord;
+        let next = ring[(i + 1) % ring.len()].1.texcoord;
+        if segment_crosses_unit_tile([u, v], next) {
+            return true;
+        }
+        let side = (next[0] - u) * (0.5 - v) - (next[1] - v) * (0.5 - u);
+        above |= side > 0.0;
+        below |= side < 0.0;
+    }
+    !(above && below)
 }
 
 fn arr_point(p: [f32; 3]) -> RealPoint3d {
@@ -767,25 +774,174 @@ fn opposing_fold(
     Some(Fold { surface: opposite, normal, origin: a, axis })
 }
 
-/// Every active BSP's runtime decals and their meshes: what the level shows
-/// once each decal's cluster has been in the PVS (1-h3 E.1.2; a preview
-/// builds them all). One mesh per decal of each decal system that hits a
-/// decalable surface.
-pub fn runtime_decals(level: &Level, sampling: &LevelSampling, inputs: &RuntimeDecalInputs) -> Vec<DecalMesh> {
-    let mut out: Vec<DecalMesh> = Vec::new();
-    for bsp in level.active.iter() {
-        for rd in structure_bsp_build_runtime_decals(level, bsp) {
-            let Some(system) = inputs.system(&rd.definition) else { continue };
-            let meshes = decal_meshes(level, sampling, system, &rd, &out);
-            out.extend(meshes);
+/// Load each referenced system once, then project the scenario decals onto collision.
+pub fn decals_place(level: &Level, tags: &Tags, threads: usize) -> Result<PlacedDecals, LevelError> {
+    let mut out = PlacedDecals::default();
+    let mut candidates = Vec::new();
+    let mut numbers = HashMap::new();
+    if !matches!(level.scenario.game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) {
+        return Ok(out);
+    }
+    for decal in &level.scenario.decals {
+        if tags.is_cancelled() {
+            return Err(LevelError::Cancelled);
+        }
+        let Some(tag) = &decal.definition else { continue };
+        let key = tag.path.to_ascii_lowercase();
+        if let std::collections::hash_map::Entry::Vacant(entry) = numbers.entry(key) {
+            let Ok(index) = u16::try_from(out.systems.len()) else {
+                tags.note("too many distinct decal systems");
+                break;
+            };
+            entry.insert(index);
+            let system = tags.noted(tags.runtime::<DecalSystemDefinition>(tag, &()));
+            out.systems.push((tag.clone(), system));
         }
     }
-    out
+
+    let limits = match level.scenario.game {
+        GameId::Halo3 => Some(DecalLimits::HALO3),
+        GameId::Halo3Odst => Some(DecalLimits::ODST),
+        GameId::HaloReach => Some(DecalLimits::REACH),
+        GameId::Halo4 | GameId::Halo2Amp => {
+            candidates.extend(super::structure_runtime_decals_halo4::place(level, tags, threads, &numbers, &out.systems).into_iter().map(|mesh| {
+                let cluster = mesh.cluster;
+                (mesh, cluster)
+            }));
+            None
+        }
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+    };
+    if let Some(limits) = limits {
+        let jobs: Vec<_> = level.active.iter().flat_map(|bsp| structure_bsp_build_runtime_decals(level, bsp)).collect();
+        let built = par_map(&jobs, threads, |rd| {
+            if tags.is_cancelled() {
+                return None;
+            }
+            let index = *numbers.get(&rd.definition.path.to_ascii_lowercase())?;
+            let system = out.systems[usize::from(index)].1.as_deref()?;
+            decal_meshes(level, system, index, rd, limits)
+        });
+        let mut overlaps = HashMap::<(u16, [i32; 3]), Vec<[f32; 3]>>::new();
+        for (index, center, cluster, meshes) in built.into_iter().flatten() {
+            let Some(system) = out.systems[usize::from(index)].1.as_deref() else { continue };
+            let reach = if level.scenario.game == GameId::HaloReach {
+                (1.0 - system.overlapping_threshold) * system.runtime_max_radius
+            } else {
+                2.0 * system.runtime_max_radius - system.overlapping_threshold
+            };
+            if system.max_overlapping > 0 && reach.is_finite() && reach > 0.0
+                && !admit_overlap(&mut overlaps, index, center, reach, system.max_overlapping as usize)
+            {
+                continue;
+            }
+            candidates.extend(meshes.into_iter().map(|mesh| (mesh, cluster)));
+        }
+    }
+    if tags.is_cancelled() {
+        return Err(LevelError::Cancelled);
+    }
+    candidates.sort_by_key(|(mesh, _)| (mesh.cluster.bsp, mesh.cluster.cluster, mesh.scenario_decal, mesh.decal));
+    let mut by_cluster = BTreeMap::<(BspIndex, u16), Vec<u32>>::new();
+    let mut coverage = HashMap::new();
+    for (i, (mesh, primary)) in candidates.into_iter().enumerate() {
+        let clusters = match limits {
+            Some(limits) => {
+                let key = (mesh.scenario_decal, primary, mesh.center.map(f32::to_bits), mesh.radius.to_bits());
+                coverage.entry(key).or_insert_with(|| {
+                    let mut clusters = structure_clusters_in_sphere(&level.portals, primary, arr_point(mesh.center), mesh.radius, limits.clusters);
+                    if !clusters.contains(&primary) {
+                        clusters.truncate(limits.clusters - 1);
+                        clusters.insert(0, primary);
+                    }
+                    clusters
+                }).as_slice()
+            }
+            None => std::slice::from_ref(&primary),
+        };
+        for cluster in clusters {
+            by_cluster.entry((cluster.bsp, cluster.cluster)).or_default().push(i as u32);
+        }
+        out.meshes.push(mesh);
+    }
+    out.clusters = by_cluster.into_iter().map(|((bsp, cluster), meshes)| (ClusterReference { bsp, cluster }, meshes)).collect();
+    Ok(out)
 }
 
-/// The meshes of one runtime decal (`c_decal_system::create_at_index`, Ares
-/// `decals.cpp:2425`).
-pub fn decal_meshes(level: &Level, sampling: &LevelSampling, system: &DecalSystemDefinition, rd: &RuntimeDecal, placed: &[DecalMesh]) -> Vec<DecalMesh> {
+fn admit_overlap(
+    overlaps: &mut HashMap<(u16, [i32; 3]), Vec<[f32; 3]>>,
+    system: u16,
+    center: [f32; 3],
+    reach: f32,
+    maximum: usize,
+) -> bool {
+    let cell = center.map(|value| (value / reach).floor() as i32);
+    let mut near = 0;
+    for x in -1_i32..=1 {
+        for y in -1_i32..=1 {
+            for z in -1_i32..=1 {
+                let Some(key) = cell[0].checked_add(x).zip(cell[1].checked_add(y)).zip(cell[2].checked_add(z)) else { continue };
+                let ((x, y), z) = key;
+                for other in overlaps.get(&(system, [x, y, z])).into_iter().flatten() {
+                    let delta = std::array::from_fn(|axis| other[axis] - center[axis]);
+                    near += usize::from(dot(delta, delta).sqrt() < reach);
+                    if near >= maximum {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    overlaps.entry((system, cell)).or_default().push(center);
+    true
+}
+
+impl DecalDefinition {
+    pub(super) fn sprite(&self, sequence: usize, index: usize, manual: bool) -> (DecalSprite, f32) {
+        let full = DecalSprite { right: 1.0, bottom: 1.0, ..DecalSprite::default() };
+        let Some(bitmap) = &self.bitmap else { return (full, self.bitmap_aspect) };
+        let sequences = if manual && !bitmap.manual_sequences.is_empty() { &bitmap.manual_sequences } else { &bitmap.sequences };
+        let Some(sprite) = sequences.get(sequence).and_then(|sequence| sequence.sprites.get(index)) else { return (full, self.bitmap_aspect) };
+        let width = (sprite.right - sprite.left).abs();
+        let height = (sprite.bottom - sprite.top).abs();
+        if width == 0.0 || height == 0.0 {
+            return (full, self.bitmap_aspect);
+        }
+        let image = usize::try_from(sprite.bitmap_index).ok().and_then(|index| bitmap.images.get(index));
+        let aspect = image.map_or(self.bitmap_aspect, |image| aspect(image.width, image.height)) * width / height;
+        (DecalSprite {
+            bitmap_index: sprite.bitmap_index, left: sprite.left, right: sprite.right,
+            top: sprite.top, bottom: sprite.bottom, registration: sprite.registration_point,
+        }, aspect)
+    }
+
+    pub(super) fn first_sequence_sprites(&self) -> usize {
+        self.bitmap.as_ref().and_then(|bitmap| bitmap.sequences.first()).map_or(0, |sequence| sequence.sprites.len())
+    }
+
+    fn roll_sprite(&self, random: &mut Random) -> (DecalSprite, f32) {
+        let (sequence, index) = match &self.bitmap {
+            Some(bitmap) if self.has_sprite => {
+                // 0x14043B380 uses the upper bits for both draws, and prefers manual sequences.
+                let sequences = if bitmap.manual_sequences.is_empty() { &bitmap.sequences } else { &bitmap.manual_sequences };
+                let sequence = random.random_range(0, sequences.len().min(i16::MAX as usize) as i16) as usize;
+                let count = sequences.get(sequence).map_or(0, |sequence| sequence.sprites.len()).min(i16::MAX as usize) as i16;
+                (sequence, random.random_range(0, count) as usize)
+            }
+            Some(_) | None => (0, 0),
+        };
+        self.sprite(sequence, index, true)
+    }
+}
+
+/// The meshes of one runtime decal (`c_decal_system::create_at_index`, 0x14043C2D0).
+fn decal_meshes(
+    level: &Level,
+    system: &DecalSystemDefinition,
+    system_index: u16,
+    rd: &RuntimeDecal,
+    limits: DecalLimits,
+) -> Option<(u16, [f32; 3], ClusterReference, Vec<DecalMesh>)> {
     // A stand-in seed: the game's is set from the clock (see the module doc).
     let mut random = Random(rd.scenario_decal.wrapping_mul(0x9E37_79B9) | 1);
     let m = quaternion_basis(rd.rotation);
@@ -810,82 +966,196 @@ pub fn decal_meshes(level: &Level, sampling: &LevelSampling, system: &DecalSyste
         projection.up = projection.up.map(|v| -v);
     }
     let left_handed = u_mirror != v_mirror;
-    let Some(hit) = primary_collision(level, sampling, system.flags, projection.position, projection.forward) else { return Vec::new() };
-    // `check_overlap`: systems of the same definition near the hit.
-    if system.max_overlapping > 0 {
-        let reach = 2.0 * system.runtime_max_radius - system.overlapping_threshold;
-        let near = placed
-            .iter()
-            .filter(|d| d.decal_index == 0 && d.definition == rd.definition)
-            .filter(|d| {
-                let q = d.hit_point;
-                let e = [q.x - hit.point[0], q.y - hit.point[1], q.z - hit.point[2]];
-                dot(e, e).sqrt() < reach
-            })
-            .count();
-        if near as i32 >= system.max_overlapping {
-            return Vec::new();
-        }
-    }
-    projection.position = hit.point;
-    let hit_point = arr_point(hit.point);
-    // collision_test_vector: the last leaf on a structure ray, the world
-    // point location for an instance (Ares collisions.cpp:930,1136).
-    let hit_cluster = match hit.leaf {
-        Some(leaf) => level.collision.bsp(hit.bsp).and_then(|b| b.cluster_of_leaf(leaf))
-            .map(|cluster| ClusterReference { bsp: hit.bsp, cluster }),
-        None => level.collision.cluster_at(level.active, hit_point),
-    };
-    let hit_normal = level
-        .collision
-        .bsp(hit.bsp)
-        .and_then(|b| match hit.instance {
-            None => surface_normal(&b.structure, hit.surface).map(|(n, _)| n),
-            Some(i) => {
-                let inst = b.instances.instances.iter().find(|x| x.instance == i)?;
-                let model = b.instances.definitions.get(inst.definition as usize)?.as_ref()?;
-                surface_normal(model, hit.surface).map(|(n, _)| crate::geometry::geometry_sampling::transform_normal(&inst.transform, n))
-            }
-        })
-        .unwrap_or([0.0, 0.0, 1.0]);
+    let primary = primary_collision(level, system.flags, projection.position, projection.forward)?;
+    let primary_cluster = hit_cluster(level, &primary, rd)?;
+    projection.position = primary.point;
     let mut out = Vec::new();
+    let mut hits = vec![primary];
+    let scale = placement_scale(rd.scale);
+    let system_radius = system.runtime_max_radius * scale[0].abs().max(scale[1].abs());
     for (di, decal) in system.decals.iter().enumerate() {
-        let sy = random.real_random_range(decal.radius.0, decal.radius.1);
-        // decay period and lifespan, then `choose_sprite`'s sequence and sprite
-        random.skip(if decal.has_sprite { 4 } else { 2 });
-        let texture_scale = [sy * decal.bitmap_aspect, sy];
-        let Some((vertices, indices, floating, surfaces)) = build_mesh(level, sampling, system, decal, &hit, projection, texture_scale, left_handed) else {
-            continue;
-        };
-        if vertices.is_empty() {
+        let radius = random.real_random_range(decal.radius.0, decal.radius.1);
+        random.skip(2); // Decay and lifespan.
+        let (sprite, aspect) = decal.roll_sprite(&mut random);
+        let extents = [radius * aspect * scale[0], radius * scale[1]];
+        if extents.iter().any(|&extent| !extent.is_finite() || extent == 0.0) {
+            if limits.reject_system {
+                return None;
+            }
             continue;
         }
-        out.push(DecalMesh {
-            scenario_decal: rd.scenario_decal,
-            definition: rd.definition.clone(),
-            decal_index: di as u16,
-            bsp: rd.bsp,
-            cluster: rd.cluster,
-            hit_cluster,
-            vertices,
-            indices,
-            floating,
-            surfaces,
-            texture_scale,
-            hit_point,
-            hit_normal,
-            hit_bsp: hit.bsp,
-            instance: hit.instance,
-            pass: decal.pass,
-            sprite: [0.0, 0.0, 1.0, 1.0],
-        });
+        if di == 0 {
+            secondary_hits(level, system.flags, projection.forward, system_radius, &mut hits);
+        }
+        let mut pieces = Vec::new();
+        let (mut vertex_count, mut index_count) = (0, 0);
+        for (i, hit) in hits.iter().enumerate() {
+            let Some(cluster) = hit_cluster(level, hit, rd) else { continue };
+            let Some((vertices, indices, floating)) = build_mesh(level, system, decal, hit, projection, extents, left_handed, i == 0, hits.len() == 1, limits) else {
+                pieces.clear();
+                break;
+            };
+            if vertices.is_empty() || indices.len() < 3 {
+                continue;
+            }
+            vertex_count += vertices.len();
+            index_count += indices.len();
+            pieces.push(DecalMesh {
+                scenario_decal: rd.scenario_decal, system: system_index, decal: di as u16, cluster, instance: hit.instance,
+                vertices, indices, sprite, texture_scale: extents,
+                radius: system_radius,
+                extents, center: primary.point, pass: decal.pass,
+                specular: if decal.specular_modulate { decal.specular_multiplier } else { 1.0 }, floating,
+            });
+        }
+        // 0x140442390 and 0x14043C2D0 keep the system only if every decal built.
+        if !limits.permits(vertex_count, index_count) || pieces.is_empty() {
+            if limits.reject_system {
+                return None;
+            }
+        } else {
+            out.extend(pieces);
+        }
     }
-    out
+    (!out.is_empty()).then_some((system_index, primary.point, primary_cluster, out))
+}
+
+/// The second cast goes through a primary instance and then each instance in
+/// the cylinder gets an individual cast (0x14043BBB1, 0x14043BF67).
+fn secondary_hits(level: &Level, flags: DecalSystemFlags, forward: [f32; 3], radius: f32, hits: &mut Vec<Hit>) {
+    if flags.use_primary_collision_only || flags.force_quad || flags.force_planar || !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let primary = hits[0];
+    let Some((model, transform)) = collision_model(level, &primary) else { return };
+    let Some((normal, _)) = surface_normal(model, primary.surface) else { return };
+    let normal = transform.map_or(normal, |matrix| {
+        let origin = [matrix.position.x, matrix.position.y, matrix.position.z];
+        unit_or_unchanged(minus(to_world(&matrix, normal), origin))
+    });
+    let step = scaled(normal, -radius);
+    let from = plus_scaled(primary.point, step, -0.5);
+    let ray_flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
+    let vector = |p: [f32; 3]| RealVector3d { i: p[0], j: p[1], k: p[2] };
+    let material = |hit: &Hit| {
+        let (model, _) = collision_model(level, hit)?;
+        let material = usize::try_from(model.surfaces.get(hit.surface as usize)?.material).ok()?;
+        Some(level.bsp(hit.bsp)?.structure.collision_materials.get(material)?.runtime_global_material)
+    };
+    let primary_material = material(&primary);
+    let accepts = |hit: &Hit| {
+        collision_model(level, hit).and_then(|(model, _)| model.surfaces.get(hit.surface as usize)).is_some_and(decalable_surface)
+            && (!flags.restrict_to_single_material || material(hit) == primary_material)
+    };
+    let inside = |point: [f32; 3], padding: f32| {
+        let offset = minus(point, primary.point);
+        let along = dot(offset, forward);
+        let lateral = plus_scaled(offset, forward, -along);
+        along.abs() <= radius * 0.5 + padding && dot(lateral, lateral) <= (radius + padding).powi(2)
+    };
+    let active = || level.collision.bsps.iter().filter(|(index, _)| level.active.contains(*index));
+    if primary.instance.is_some() && !flags.no_structure_collision {
+        let mut closest: Option<Hit> = None;
+        for (index, bsp) in active() {
+            let max = closest.map_or(1.0, |hit| hit.t);
+            if let Some(h) = bsp.structure.test_vector(arr_point(from), vector(step), max, ray_flags) {
+                closest = Some(Hit { bsp: *index, leaf: Some(h.leaf), instance: None, surface: h.surface, t: h.t, point: [h.point.x, h.point.y, h.point.z] });
+            }
+        }
+        if let Some(hit) = closest.filter(|hit| inside(hit.point, 0.0) && accepts(hit)) {
+            hits.push(hit);
+        }
+    }
+    if flags.no_instance_collision {
+        return;
+    }
+    let sphere = BoundingSphere { center: primary.point, radius: radius * 1.25 };
+    let mut candidates = Vec::new();
+    for (index, bsp) in active() {
+        let instances = &bsp.instances.instances;
+        if let Some(tree) = &bsp.instances.bvh {
+            tree.sphere(&sphere, &mut candidates);
+        } else {
+            candidates.clear();
+            candidates.extend(0..instances.len() as u32);
+        }
+        for &candidate in &candidates {
+            if hits.len() == DecalLimits::PIECES {
+                return;
+            }
+            let Some(instance) = instances.get(candidate as usize) else { continue };
+            if (*index == primary.bsp && Some(instance.instance) == primary.instance)
+                || instance.radius < 0.0 || !inside(instance.center, instance.radius)
+            {
+                continue;
+            }
+            let offset = minus(instance.center, primary.point);
+            let shift = unit_or_unchanged(plus_scaled(offset, normal, -dot(offset, normal)));
+            let start = plus_scaled(from, shift, 0.5 * radius);
+            let cast = plus_scaled(step, shift, 0.5 * radius);
+            let (start, cast) = to_local(&instance.transform, start, cast);
+            let Some(model) = bsp.instances.definitions.get(usize::from(instance.definition)).and_then(Option::as_ref) else { continue };
+            let Some(h) = model.test_vector(start, cast, 1.0, ray_flags) else { continue };
+            let point = to_world(&instance.transform, [h.point.x, h.point.y, h.point.z]);
+            let hit = Hit { bsp: *index, leaf: None, instance: Some(instance.instance), surface: h.surface, t: h.t, point };
+            if accepts(&hit) {
+                hits.push(hit);
+            }
+        }
+    }
+}
+
+pub(super) fn placement_scale((x, y): (f32, f32)) -> [f32; 2] {
+    let x = if x == 0.0 { 1.0 } else { x };
+    [x, if y == 0.0 { x } else { y }]
+}
+
+fn hit_cluster(level: &Level, hit: &Hit, rd: &RuntimeDecal) -> Option<ClusterReference> {
+    let bsp = level.collision.bsp(hit.bsp)?;
+    let cluster = hit.leaf.and_then(|leaf| bsp.cluster_of_leaf(leaf))
+        .or_else(|| level.collision.cluster_at(BspMask::single(hit.bsp), arr_point(hit.point)).map(|c| c.cluster))
+        .or_else(|| (hit.bsp == rd.bsp).then_some(rd.cluster))?;
+    Some(ClusterReference { bsp: hit.bsp, cluster })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::bitmap::{BitmapSequence, BitmapSprite};
+
+    #[test]
+    fn the_sprite_roll_prefers_manual_sequences_and_uses_the_window_aspect() {
+        let sheet = BitmapSequence { sprites: vec![BitmapSprite { right: 1.0, bottom: 1.0, ..BitmapSprite::default() }], ..BitmapSequence::default() };
+        let sprite = BitmapSprite { bitmap_index: 2, left: 0.25, right: 0.75, top: 0.5, bottom: 0.75, ..BitmapSprite::default() };
+        let manual = BitmapSequence {
+            sprites: vec![BitmapSprite::default(), sprite, BitmapSprite::default(), BitmapSprite::default()],
+            ..BitmapSequence::default()
+        };
+        let decal = DecalDefinition {
+            bitmap: Some(Arc::new(BitmapHeader { sequences: vec![sheet], manual_sequences: vec![manual], ..BitmapHeader::default() })),
+            bitmap_aspect: 2.0,
+            has_sprite: true,
+            ..DecalDefinition::default()
+        };
+        let mut random = Random(1);
+        let (made, aspect) = decal.roll_sprite(&mut random);
+        assert_eq!(made.bitmap_index, 2);
+        assert_eq!([made.left, made.top, made.right, made.bottom], [0.25, 0.5, 0.75, 0.75]);
+        assert_eq!(aspect, 4.0);
+        let mut control = Random(1);
+        control.skip(2);
+        assert_eq!(random, control);
+    }
+
+    #[test]
+    fn odst_rejects_at_either_limit_for_the_combined_pieces() {
+        let odst = DecalLimits::ODST;
+        assert!(odst.permits(512, 512));
+        assert!(odst.permits(1023, 1023));
+        assert!(!odst.permits(512 + 512, 512));
+        assert!(!odst.permits(512, 512 + 512));
+        assert!(DecalLimits::HALO3.permits(1024, 1024));
+    }
 
     #[test]
     fn the_test_point_moves_along_the_rotation_up() {
