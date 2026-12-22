@@ -6,7 +6,7 @@
 //! vertical FOV columns, respectively.
 //!
 //! cargo run --release -p blam-render --features test-support --example replay_views \
-//!     -- <cameras.tsv> <new-output-directory> [name-filter] [--defaults]
+//!     -- <cameras.tsv> <new-output-directory> [name-filter] [--defaults] [--without=layer]
 
 use std::collections::HashSet;
 use std::fs;
@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use blam_render::harness::world_shot::WorldShot;
+use blam_render::render::render_layer_filter::Layer;
 use blam_sim::camera::flying_camera::FlyingCamera;
 use blam_sim::camera::orbiting_camera::OrbitingCamera;
 use blam_sim::game::game_rules::GameRules;
@@ -84,7 +85,7 @@ fn parse(line: &str) -> Result<Recorded<'_>> {
     Ok(Recorded { game, scenario, selection, name, size, seconds, camera })
 }
 
-fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool) -> Result<serde_json::Value> {
+fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool, omitted: &[Layer]) -> Result<serde_json::Value> {
     let png = format!("{}.png", row.name);
     let reference = image::open(old.join(&png))?.into_rgb8();
     let [w, h] = row.size;
@@ -109,6 +110,9 @@ fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool) -> Result<
     let mut shot = shot.context("missing kit or GPU")?;
     let load_ms = start.elapsed().as_millis();
     let mut input = shot.input(view);
+    for &layer in omitted {
+        input.layers.set(layer, false);
+    }
     // The archived vehicle shots used the Default Lights checkbox. Only
     // Halo 2 uses that switch; the other games keep the camera light.
     if row.game == GameId::Halo2 && let Some(studio) = &mut input.studio {
@@ -145,8 +149,26 @@ fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool) -> Result<
     let reference_flat = flat(&reference);
     let output_flat = flat(&rendered);
     ensure!(reference_flat || !output_flat, "nonuniform reference turned into a flat frame");
+    let world = &shot.preview.world;
+    let mut layers = std::collections::BTreeMap::new();
+    for layer in Layer::ALL {
+        let loaded = world.instances.iter().filter(|(_, instance)| instance.layer == layer).count();
+        let visible = picture.frame.visible.set.instances.iter().filter(|(slot, _)| world.instances.get(*slot).layer == layer).count();
+        if loaded != 0 || visible != 0 {
+            layers.insert(layer.key(), [loaded, visible]);
+        }
+    }
+    let clusters = shot.preview.level.iter().flat_map(|level| &level.bsps).map(|bsp| {
+        let clusters = &bsp.structure.clusters;
+        let authored = clusters.iter().filter(|c| c.mesh.is_some()).count();
+        let packed = clusters.iter().filter(|c| c.mesh.and_then(|id| bsp.geometry.mesh(usize::from(id))).is_some()).count();
+        let sky = clusters.iter().filter(|c| c.mesh.is_some() && c.flags.is_the_sky).count();
+        serde_json::json!({"total":clusters.len(), "authored":authored, "packed":packed, "sky":sky})
+    }).collect::<Vec<_>>();
     Ok(serde_json::json!({
         "name": row.name, "defaults": defaults, "changed_pixels": changed,
+        "omitted": omitted.iter().map(|layer| layer.key()).collect::<Vec<_>>(),
+        "layer_loaded_visible": layers, "clusters": clusters,
         "pixels_over_8": over_eight, "max_delta": maximum,
         "mean_abs_delta": total as f64 / (3.0 * f64::from(w) * f64::from(h)),
         "reference_flat": reference_flat, "output_flat": output_flat,
@@ -167,10 +189,13 @@ fn main() -> Result<()> {
     let input = Path::new(&input);
     let out = Path::new(&out);
     let mut defaults = false;
+    let mut omitted = Vec::new();
     let mut filter = None;
     for arg in args {
         if arg == "--defaults" {
             defaults = true;
+        } else if let Some(name) = arg.to_str().and_then(|arg| arg.strip_prefix("--without=")) {
+            omitted.push(Layer::from_key(name).with_context(|| format!("unknown layer: {name}"))?);
         } else {
             ensure!(filter.is_none(), "expected at most one name filter");
             filter = Some(arg.into_string().map_err(|_| anyhow::anyhow!("invalid name filter"))?);
@@ -195,7 +220,7 @@ fn main() -> Result<()> {
     for row in rows {
         // The test harness panics on failed loads and readbacks. Keep the
         // failure against its camera and try the remaining independent worlds.
-        let result = std::panic::catch_unwind(|| replay(&row, reference, out, defaults))
+        let result = std::panic::catch_unwind(|| replay(&row, reference, out, defaults, &omitted))
             .map_err(|panic| anyhow::anyhow!("camera panic: {}", blam_render::main::load_pool::panic_detail(panic.as_ref())))
             .and_then(std::convert::identity)
             .unwrap_or_else(|why| {
