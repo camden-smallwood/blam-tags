@@ -284,6 +284,8 @@ pub enum ExternTexture {
     TableC78d78,
     Normalization,
     Default(DefaultImage),
+    /// Reach's per-BSP packed vertex wetness bitmap, read by a vertex load.
+    VertexWetness,
 }
 
 /// One bitmap of a finished shader. The bitmap's header gives its size, format

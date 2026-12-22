@@ -31,12 +31,8 @@ engine_constants! {
             // `FogVS`: the planar fog of a surface; off at 0.
             PlanarFogConstant0 = "k_vs_planar_fog_constant_0": Vec4,
             PlanarFogConstant1 = "k_vs_planar_fog_constant_1": Vec4,
-            // `MeshVS`, `MeshPS`: rain on surfaces (Sapien 0x140B69AF0 sets the
-            // switches and the three rows).
+            // Sapien 0x140B69AF0 enables the wet surface entries for the view.
             EnableWetEffect = "ps_boolean_enable_wet_effect" | "vs_boolean_enable_wet_effect": UInt,
-            WetnessConstants = "k_vs_wetness_constants": Vec4,
-            WetnessCoefficients = "k_ps_wetness_coefficients": Vec4,
-            RainRippleCoefficients = "k_ps_rain_ripple_coefficients": Vec4,
             // decorators\decorators_registers: (0, 1 / scale, scroll u,
             // scroll v) of sky 0's cloud, 0 without one (Sapien 0x140B1D450
             // uploads it as 0xC0029).
@@ -88,6 +84,11 @@ engine_constants! {
             BounceLightIntensity = "k_ps_bounce_light_intensity": Vec4,
             IsUberLightDirectional = "k_ps_bool_is_uber_light_directional": UInt,
             PerVertexLightingOffset = "per_vertex_lighting_offset": Vec4,
+            // MeshVS/MeshPS: the BSP atlas offset and single-probe wetness
+            // vary per piece (Reach MCC 0x140B69910, 0x140B67A70).
+            WetnessConstants = "k_vs_wetness_constants": Vec4,
+            WetnessCoefficients = "k_ps_wetness_coefficients": Vec4,
+            RainRippleCoefficients = "k_ps_rain_ripple_coefficients": Vec4,
             ObjectVelocity = "object_velocity" | "vs_object_velocity": Vec4,
             ActiveCamoFactor = "k_vs_active_camo_factor": Vec4,
             // A `uint` in `SimpleLightsPS`, an `int` in the decorators.

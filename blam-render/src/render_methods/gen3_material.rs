@@ -1033,7 +1033,8 @@ impl Builder<'_> {
             | ExternTexture::LightmapOverlayMicro
             | ExternTexture::LightmapOverlayMacro
             | ExternTexture::VertexLight
-            | ExternTexture::VertexOcclusion => (null(), false),
+            | ExternTexture::VertexOcclusion
+            | ExternTexture::VertexWetness => (null(), false),
             ExternTexture::SharpenFalloff => (sharpen_falloff(self.cx).unwrap_or_else(null), false),
             ExternTexture::DynamicCube0 | ExternTexture::DynamicCube1 => {
                 let empty = self.materials.empty.of(kind, self.cx.tags);
@@ -1069,7 +1070,7 @@ impl Builder<'_> {
         let pages = self.inputs.lightmap.as_deref().map_or(&[][..], |lightmap| lightmap.pages.as_slice());
         let several = pages.len() > 1 || pages.first().is_some_and(|page| page.iter().filter(|(known, _)| *known == role).count() > 1);
         let of_the_place = pages.iter().flatten().any(|(known, _)| *known == role);
-        let of_a_light = matches!(role, ExternTexture::SunGel | ExternTexture::AnalyticGobo);
+        let of_a_light = matches!(role, ExternTexture::SunGel | ExternTexture::AnalyticGobo | ExternTexture::VertexWetness);
         let sharing = if of_a_light || (several && of_the_place) { Sharing::Object } else { Sharing::Stage };
         Need { sharing, animates: follows_the_view(role) && !of_the_place }
     }
@@ -1267,6 +1268,7 @@ pub(super) fn engine_role(name: &str, kind: TextureKind) -> Option<ExternTexture
         "tex_ripple_buffer_slope_height" | "ps_tex_ripple_buffer_slope_height" | "vs_tex_ripple_buffer_slope_height" => ExternTexture::RippleSlope,
         "analytical_gel" => ExternTexture::SunGel,
         "k_ps_sampler_wet_rain_ripple" => ExternTexture::WetnessRipples,
+        "k_vs_sampler_per_vertex_wetness" if kind == TextureKind::D2 => ExternTexture::VertexWetness,
         "lightprobe_texture_array" | "lightprobe_dir_and_bandwidth_ps" | "ps_bsp_lightprobe_dir_and_bandwidth" => ExternTexture::LightmapDirection,
         "lightprobe_hdr_color_ps" | "ps_bsp_lightprobe_hdr_color" => ExternTexture::LightmapIntensity,
         "dominant_light_intensity_map" => ExternTexture::LightmapDominant,
@@ -1296,7 +1298,8 @@ pub(super) fn role_sampler(role: ExternTexture) -> Option<SamplerState> {
         | ExternTexture::LightmapOverlayMicro
         | ExternTexture::LightmapOverlayMacro
         | ExternTexture::VertexLight
-        | ExternTexture::VertexOcclusion => Some(SamplerState::point_clamp()),
+        | ExternTexture::VertexOcclusion
+        | ExternTexture::VertexWetness => Some(SamplerState::point_clamp()),
         ExternTexture::SceneColor
         | ExternTexture::SceneCopy
         | ExternTexture::RippleSlope
@@ -1331,7 +1334,7 @@ pub(super) fn role_sampler(role: ExternTexture) -> Option<SamplerState> {
 /// clouds and a lamp's pattern move by the rows that go with them.
 fn follows_the_view(role: ExternTexture) -> bool {
     match role {
-        ExternTexture::ScopeCamera | ExternTexture::WetnessRipples => true,
+        ExternTexture::ScopeCamera | ExternTexture::WetnessRipples | ExternTexture::VertexWetness => true,
         ExternTexture::SceneColor
         | ExternTexture::SceneCopy
         | ExternTexture::Depth
@@ -1469,12 +1472,18 @@ impl Builder<'_> {
     fn register(&mut self, form: &FinishedMaterial, spec: &EntrySpec, submit: SubmitCase, register: u16) -> Known {
         let moved = form.submit.moving(submit.phases).iter().find(|moving| moving.register == register).copied();
         let Some(moving) = moved else { return Known::Still(Gen3Value::Floats(form.submit.register(register))) };
-        let need = match spec.vertex {
-            VertexKind::World if moving.follows_copy => Need { sharing: Sharing::Draw, animates: moving.on_level },
-            VertexKind::World => Need { sharing: Sharing::Stage, animates: moving.on_level },
-            VertexKind::Rigid | VertexKind::Skinned => {
-                let sharing = if moving.follows_object || moving.follows_copy { Sharing::Object } else { Sharing::Stage };
-                Need::of_a_thing(sharing, moving.on_object, moving.on_level)
+        // Effects fetch vertices from a buffer, but their material functions
+        // still run on the object that owns each draw.
+        let need = if spec.state == StateRule::Effect {
+            Need::of_a_thing(Sharing::Draw, moving.on_object, moving.on_level)
+        } else {
+            match spec.vertex {
+                VertexKind::World if moving.follows_copy => Need { sharing: Sharing::Draw, animates: moving.on_level },
+                VertexKind::World => Need { sharing: Sharing::Stage, animates: moving.on_level },
+                VertexKind::Rigid | VertexKind::Skinned => {
+                    let sharing = if moving.follows_object || moving.follows_copy { Sharing::Object } else { Sharing::Stage };
+                    Need::of_a_thing(sharing, moving.on_object, moving.on_level)
+                }
             }
         };
         Known::Moves(ValueSource::Submit(register), need)
@@ -1495,9 +1504,17 @@ impl<'a> Moment<'a> {
     /// shares has nobody's number and nobody's functions.
     fn of(draw: &'a DrawContext<'a>, sharing: Sharing) -> Self {
         let interpolators = FunctionsAt::fixed(&draw.world.assets.interpolators);
-        let owner = match sharing {
-            Sharing::Stage => AnimationOwner::Level { number: 0.0, interpolators },
-            Sharing::Object | Sharing::Draw => owner_of(draw, interpolators),
+        let owner = match (draw.effect_draw.and_then(|draw| draw.native.as_ref()), sharing) {
+            (Some(effect), _) => match effect.owner.filter(|object| object.at() < draw.world.objects.len()) {
+                Some(object) => AnimationOwner::Object {
+                    functions: draw.world.objects.functions(object),
+                    number: object.at() as f32,
+                    interpolators,
+                },
+                None => AnimationOwner::Level { number: 0.0, interpolators },
+            },
+            (None, Sharing::Stage) => AnimationOwner::Level { number: 0.0, interpolators },
+            (None, Sharing::Object | Sharing::Draw) => owner_of(draw, interpolators),
         };
         Self { draw, owner, time: draw.frame.clock }
     }

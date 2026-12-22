@@ -101,9 +101,9 @@ impl H4Particles {
                 for (index, &variant) in model.variants[1..].iter().enumerate() {
                     constants.value(format!("vsMeshVariantList.m_meshVariants[{index}].m_data"), variant);
                 }
-                constants.value("vs_mesh_position_compression_scale", model.position[0]);
-                constants.value("vs_mesh_position_compression_offset", model.position[1]);
-                constants.value("vs_mesh_uv_compression_scale_offset", model.texcoord);
+                constants.value("baboon_particle_position_scale", model.position[0]);
+                constants.value("baboon_particle_position_offset", model.position[1]);
+                constants.value("baboon_particle_uv_scale_offset", model.texcoord);
             }
             constants.row("particle_index_range", RANGE);
             constants.row("vsRenderState.gameTime", GAME_TIME);
@@ -225,7 +225,10 @@ mod tests {
     #[test]
     fn native_draw_offsets_use_vertex_units_and_wrap_signed_seconds() {
         let mut draw = ParticleDraw { instance: 0, model: false, vertices: 4, edge: [0.0; 2], route: EffectRoute::Sorted };
-        let emitter = LiveEmitter { to_world: [[0.0; 3]; 4], particles: Vec::new(), near: [0.0; 2], black_or_white: false };
+        let emitter = LiveEmitter {
+            to_world: [[0.0; 3]; 4], particles: Vec::new(), near: [0.0; 2], black_or_white: false,
+            center: [0.0; 3], bucketed: false, scroll: [0.0; 2], lighting: None,
+        };
         let billboard = emitter_rows(&draw, &emitter, 19, 7200.25, [[0.0; 4]; 4]);
         assert_eq!(billboard[RANGE], [76.0, 0.0, 0.0, 0.0]);
         assert_eq!(billboard[GAME_TIME][0], -7199.75);

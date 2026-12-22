@@ -80,6 +80,7 @@ pub enum EngineConstant {
     ClipPlane,
     GlobalDepthConstants,
     GlobalCameraForward,
+    SoftDepthToDistance,
 
     // The view.
     Exposure,

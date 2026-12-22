@@ -8,7 +8,8 @@ use blam_sim::effects::rain_reach::{RainDefinition, ReachWeather};
 use blam_sim::effects::weather_particle_systems::WeatherOcclusion;
 use blam_sim::render::camera_fx_settings::ExposureStops;
 use blam_sim::render::render_view::{View, view_frame_of};
-use blam_sim::render_methods::render_method_forms::DefaultImage;
+use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
+use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_sim::sky_atm::atmosphere::setting_weights;
 use blam_sim::tag_files::Tags;
@@ -30,6 +31,7 @@ use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, Vi
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{FrameHook, HookContext, Read, StageDesc, TargetDesc, TargetRef, TargetSet};
+use crate::render::render_structure::InstanceOrigin;
 use crate::render::views::game_views::{ReachGame, ReachView, ReachViewState};
 use crate::render_methods::engine_rows::Wetness;
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -179,7 +181,109 @@ pub struct ReachRain {
     noise: Option<RainImage>,
     ripples: Option<MaterialTexture>,
     ripple_settings: [f32; 2],
+    surface: Arc<SurfaceWetness>,
     blockers: Arc<[[f32; 3]]>,
+}
+
+/// Baked shelter from the scenario lightmap, indexed by authored BSP and piece.
+/// The camera-relative shelter depth is used by the drop and splash passes.
+#[derive(Debug, Default)]
+pub struct SurfaceWetness {
+    pub(crate) bsps: Box<[Option<BspWetness>]>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BspWetness {
+    pub(crate) atlas: Option<WetnessAtlas>,
+    pub(crate) clusters: Box<[Option<u32>]>,
+    pub(crate) instances: Box<[Option<PieceWetness>]>,
+}
+
+#[derive(Debug)]
+pub(crate) struct WetnessAtlas {
+    pub(crate) texture: MaterialTexture,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PieceWetness {
+    Vertices(u32),
+    Probe(f32),
+}
+
+impl SurfaceWetness {
+    fn load(cx: &LoadCx<'_>, level: &LoadedLevel) -> Result<Self, LoadError> {
+        let Some(lightmap) = level.scenario.settings.lightmap.as_ref().and_then(|tag| cx.tags.noted(cx.tags.tag(tag))) else {
+            return Ok(Self::default());
+        };
+        let textures = &cx.materials()?.textures;
+        // MCC 0x140649E20 selects the `wetn` reference by BSP number.
+        let rows = lightmap.root().elements("lightmap BSP references");
+        let selected: Vec<_> = rows.iter().enumerate().collect();
+        let bsps = cx.map(&selected, |&(index, row)| {
+            if BspIndex::try_from(index).ok().and_then(|bsp| level.bsp(bsp)).is_none() {
+                return Ok(None);
+            }
+            let Some(tag) = row.reference("wetness bsp reference").and_then(|tag| cx.tags.noted(cx.tags.tag(tag))) else {
+                return Ok(None);
+            };
+            let root = tag.root();
+            let atlas = reference(&root, "wetness pervertrex texture reference").and_then(|tag| {
+                let [width, height] = textures.size(cx.tags, &tag, 0)?;
+                if width == 0 || height == 0 {
+                    return None;
+                }
+                let key = cx.tags.noted(cx.tags.key(&tag))?;
+                let texture = textures.get(cx.tags, &BitmapUse::Tag(key.clone()), 0, TextureKind::D2, SamplerState::point_clamp())?;
+                (texture.key.tag() == Some(&key)).then_some(WetnessAtlas { texture, width, height })
+            });
+            let probes = root.field("wetness in bytes").and_then(|field| field.as_block());
+            let offset = |row: &TagStruct<'_>| u32::try_from(row.int_or("cluster offset", -1)).ok();
+            let clusters = root.elements("cluster_offset").iter().map(offset).collect();
+            let instances = root.elements("instance_offset").iter().map(|row| {
+                let at = offset(row)?;
+                // MCC 0x140B67A70 uses the byte index for single-probe
+                // instances and the packed vertex index for other instances.
+                if row.int("single probe") == 0 {
+                    return Some(PieceWetness::Vertices(at));
+                }
+                let probe = probes.as_ref()?.element(at as usize)?;
+                Some(PieceWetness::Probe(probe.int("bytes") as f32 / 127.0))
+            }).collect();
+            Ok(Some(BspWetness { atlas, clusters, instances }))
+        })?;
+        Ok(Self { bsps: bsps.into_boxed_slice() })
+    }
+
+    fn bsp(&self, bsp: BspIndex) -> Option<&BspWetness> {
+        self.bsps.get(usize::from(bsp))?.as_ref()
+    }
+
+    pub(crate) fn piece(&self, origin: InstanceOrigin) -> Option<(PieceWetness, Option<&WetnessAtlas>)> {
+        match origin {
+            InstanceOrigin::Cluster { bsp, cluster } => {
+                let bsp = self.bsp(bsp)?;
+                let offset = (*bsp.clusters.get(usize::from(cluster))?)?;
+                Some((PieceWetness::Vertices(offset), bsp.atlas.as_ref()))
+            }
+            InstanceOrigin::Instance { bsp, index } => {
+                let bsp = self.bsp(bsp)?;
+                let piece = (*bsp.instances.get(usize::from(index))?)?;
+                Some((piece, bsp.atlas.as_ref()))
+            }
+            InstanceOrigin::Layer { .. } => None,
+        }
+    }
+}
+
+impl WetnessAtlas {
+    /// MCC 0x140B69910 and `wetness.hlsl_include`: four vertices per
+    /// texel; y indexes a vertex, not a texel.
+    pub(crate) fn row(&self, offset: u32) -> Option<[f32; 4]> {
+        let capacity = 4 * u64::from(self.width) * u64::from(self.height);
+        (u64::from(offset) < capacity).then_some([self.width as f32, offset as f32, 0.0, 1.0])
+    }
 }
 
 #[derive(Clone)]
@@ -317,8 +421,9 @@ impl ReachRain {
         let ripple_settings = setting.map_or([0.0; 2], |row| {
             [row.real("group period time"), row.real("reflection intensify")]
         });
+        let surface = Arc::new(SurfaceWetness::load(cx, level)?);
         let blockers = load_blockers(cx.tags, level);
-        Ok(Some(Self { level: level.clone(), rows, textures, noise, ripples, ripple_settings, blockers }))
+        Ok(Some(Self { level: level.clone(), rows, textures, noise, ripples, ripple_settings, surface, blockers }))
     }
 
     fn images(&self, rain: &RainParameters) -> Option<&RainImages> {
@@ -345,11 +450,12 @@ impl FrameFeature<ReachGame> for ReachRain {
         out.wetness = Wetness {
             amount: if wetness > 0.0001 { wetness } else { 0.0 },
             rows: [
-                [rain.occlusion_size, 0.0, 0.0, 0.0],
+                Wetness::NO_VERTEX_TEXTURE,
                 [wetness, cx.time as f32, 0.0, rain.amount],
                 if ripples.is_some() { [2.0 * amplitude, -amplitude, amplitude, period.recip()] } else { [0.0; 4] },
             ],
             ripples,
+            surface: Some(Arc::clone(&self.surface)),
             dim_point_light: rain.dim_point_light,
             dim_imposters: rain.dim_imposters,
             dim_decorators: rain.dim_decorators,
@@ -386,6 +492,15 @@ impl FrameFeature<ReachGame> for ReachRain {
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
         if cx.game.reach().is_some_and(|view| view.weather.rain.is_some()) {
             out.push(TargetDesc::sized(TargetId::RainShelter, SHELTER_FORMAT, [SHELTER_SIDE; 2]));
+        }
+    }
+
+    fn images(&self, _: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
+        for atlas in self.surface.bsps.iter().flatten().filter_map(|bsp| bsp.atlas.as_ref()) {
+            visit(atlas.texture.clone(), TextureKind::D2);
+        }
+        if let Some(ripples) = &self.ripples {
+            visit(ripples.clone(), TextureKind::D3);
         }
     }
 

@@ -276,6 +276,15 @@ fn engine_pictures_are_known_by_name() {
 }
 
 #[test]
+fn reach_binds_the_vertex_wetness_extern_as_a_point_sampled_bitmap() {
+    let (origin, name) = blam_shade::interface::texture_binding_name("GlobalTexture_k_vs_sampler_per_vertex_wetness");
+    assert_eq!(origin, blam_shade::interface::TextureOrigin::Global);
+    assert_eq!(engine_role(name, TextureKind::D2), Some(ExternTexture::VertexWetness));
+    assert_eq!(engine_role(name, TextureKind::D3), None);
+    assert_eq!(role_sampler(ExternTexture::VertexWetness), Some(SamplerState::point_clamp()));
+}
+
+#[test]
 fn halo4_lightmap_externs_use_the_engine_samplers() {
     let point = SamplerState::point_clamp();
     let bilinear = SamplerState::bilinear_clamp();

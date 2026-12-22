@@ -46,16 +46,23 @@ use blam_tags::game::GameId;
 
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::render::lighting_interface_reach::gel::ReachGel;
+use crate::effects::rain_reach::{PieceWetness, SurfaceWetness, WetnessAtlas};
 use crate::render::render_frame_ids::TargetId;
 use crate::render::render_instance::{Instance, InstanceLighting};
 use crate::render::render_lights_screen::InlineLights;
-use crate::render::render_stages::TargetRef;
+use crate::render::render_stages::{OverrideValue, TargetRef};
 use crate::render::render_view_features::view_exposures;
 use crate::render::render_world::{WorldKind, WorldRef};
-use crate::render::views::game_views::{Halo3View, ReachView};
+use crate::render::views::game_views::{Halo3View, Halo4View, ReachView};
 use crate::render::views::render_view_frame::{GameView, ViewFrame};
+use crate::render_methods::dressed::Dressed;
 use crate::render_methods::material_pass_rules::Gen3Rules;
 use crate::render_methods::render_method_submit::{MaterialTexture, ObjectRows, ViewVariant};
+
+/// A model vertex-AO material supplies this mesh row. `Dressed` carries it
+/// alongside the AO pass across material refresh; it is written once by the
+/// Object row writer because all parts of that piece use the same texel base.
+pub(crate) const MODEL_AO_VERTEX_ROW: &str = "vs_mesh_lightmap_compress_constant";
 
 // ---------------------------------------------------------------------------
 // What others make for the rows
@@ -69,8 +76,8 @@ pub struct Wetness {
     pub amount: f32,
     /// In the order the game sends them:
     ///
-    /// - `k_vs_wetness_constants`: x the width of the shelter map, y its offset,
-    ///   w above 0 where the vertex stage reads it.
+    /// - `k_vs_wetness_constants`: the default without a BSP texture. A BSP
+    ///   piece supplies the atlas width, vertex offset and positive w.
     /// - `k_ps_wetness_coefficients`: wetness, the game's seconds, how much the
     ///   cubemap takes over, the rain's strength.
     /// - `k_ps_rain_ripple_coefficients`: scale of the ripple picture, its size
@@ -78,6 +85,8 @@ pub struct Wetness {
     pub rows: [[f32; 4]; 3],
     /// The picture of the ripples.
     pub ripples: Option<MaterialTexture>,
+    /// Baked shelter from the scenario's lightmap.
+    pub surface: Option<Arc<SurfaceWetness>>,
     /// What the rain at the camera leaves of the light: 1 all of it (`dim of
     /// point light`, `dim of imposters`, `dim of decorators`). The first is for
     /// the analytical light of the level's pieces and the bounce light of
@@ -87,9 +96,21 @@ pub struct Wetness {
     pub dim_decorators: f32,
 }
 
+impl Wetness {
+    pub(crate) const NO_VERTEX_TEXTURE: [f32; 4] = [0.0, 0.0, 0.0, -1.0];
+
+    fn piece(&self, slot: u32, world: WorldRef<'_>) -> Option<(PieceWetness, Option<&WetnessAtlas>)> {
+        let origin = *world.assets.origins.instances.get(slot as usize)?;
+        self.surface.as_ref()?.piece(origin)
+    }
+}
+
 impl Default for Wetness {
     fn default() -> Self {
-        Self { amount: 0.0, rows: [[0.0; 4]; 3], ripples: None, dim_point_light: 1.0, dim_imposters: 1.0, dim_decorators: 1.0 }
+        Self {
+            amount: 0.0, rows: [Self::NO_VERTEX_TEXTURE, [0.0; 4], [0.0; 4]], ripples: None, surface: None,
+            dim_point_light: 1.0, dim_imposters: 1.0, dim_decorators: 1.0,
+        }
     }
 }
 
@@ -101,8 +122,13 @@ impl PartialEq for Wetness {
             (None, None) => true,
             (Some(_), None) | (None, Some(_)) => false,
         };
+        let same_surface = match (&self.surface, &other.surface) {
+            (Some(own), Some(theirs)) => Arc::ptr_eq(own, theirs),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
         let dims = |wetness: &Self| [wetness.dim_point_light, wetness.dim_imposters, wetness.dim_decorators];
-        self.amount == other.amount && self.rows == other.rows && dims(self) == dims(other) && same_ripples
+        self.amount == other.amount && self.rows == other.rows && dims(self) == dims(other) && same_ripples && same_surface
     }
 }
 
@@ -312,7 +338,13 @@ pub fn object_row_stamp(family: ConstantFamily, slot: u32, world: WorldRef<'_>, 
             stamp.lights(simple_lights(slot, reach_inline.then_some(&*view.lights.inline), &view.lights.simple));
             reach_stamp(&mut stamp, &thing, frame, view);
         }
-        GameView::Halo4(_) => {
+        GameView::Halo4(view) => {
+            if let Some(row) = model_ao_vertex_row(&thing) {
+                stamp.floats(&row);
+            }
+            if frame.studio_light.is_none() {
+                stamp.floats(&halo4_sun_extents(view));
+            }
             if lamp_of(&thing).is_some_and(|(bsp, lamp)| lamp_moves(world, bsp, lamp)) {
                 stamp.float(frame.time);
             }
@@ -441,6 +473,7 @@ struct ViewValues {
     depth_forward: [f32; 4],
     /// Halo 4's form of the same.
     fade_depth: [f32; 4],
+    soft_depth_to_distance: [f32; 4],
     exposure: [f32; 4],
     alt_exposure: [f32; 4],
     /// Width, height and their inverses.
@@ -455,9 +488,10 @@ struct ViewValues {
     fog_table: [[f32; 4]; 4],
     fog_light: [[f32; 4]; 3],
     wet: bool,
-    wetness: [[f32; 4]; 3],
     cloud_motion: [f32; 4],
     shadow_mask: bool,
+    /// Halo 4/H2A: world-to-frustum rows of the floating sun's outer cascade.
+    sun_frustum: [[f32; 4]; 3],
 }
 
 impl ViewValues {
@@ -474,6 +508,7 @@ impl ViewValues {
         depth: [0.0; 4],
         depth_forward: [0.0; 4],
         fade_depth: [0.0; 4],
+        soft_depth_to_distance: [0.0; 4],
         exposure: [0.0; 4],
         alt_exposure: [0.0; 4],
         size: [0.0; 4],
@@ -485,14 +520,15 @@ impl ViewValues {
         fog_table: [[0.0; 4]; 4],
         fog_light: [[0.0; 4]; 3],
         wet: false,
-        wetness: [[0.0; 4]; 3],
         cloud_motion: [0.0; 4],
         shadow_mask: false,
+        sun_frustum: [[0.0; 4]; 3],
     };
 }
 
 /// All that an Object row is made from but the nodes.
 struct ObjectValues {
+    wetness: [[f32; 4]; 3],
     /// Of positions, their offset, and of texture coordinates: our vertices are
     /// whole already.
     compression: [[f32; 4]; 3],
@@ -527,6 +563,7 @@ const LIGHT_ROWS: usize = SIMPLE_LIGHT_SLOTS * 5;
 
 impl ObjectValues {
     const NOTHING: Self = Self {
+        wetness: [Wetness::NO_VERTEX_TEXTURE, [0.0; 4], [0.0; 4]],
         compression: [[1.0; 4], [0.0; 4], [1.0, 1.0, 0.0, 0.0]],
         lighting: [[0.0; 4]; 10],
         harmonics: [[0.0; 4]; 8],
@@ -572,6 +609,8 @@ fn given<'a>(constant: EngineConstant, from: &Sources<'a>) -> Given<'a> {
         C::GlobalDepthConstants => View(Vec4(view.depth)),
         C::GlobalCameraForward => View(Vec4(view.depth_forward)),
         C::DepthConstants => View(Vec4(view.fade_depth)),
+        C::SoftDepthToDistance => View(Vec4(view.soft_depth_to_distance)),
+        C::FloatingShadowInverseFrustumTransform => View(Rows(&view.sun_frustum)),
 
         // The view.
         C::Exposure => View(Vec4(view.exposure)),
@@ -619,9 +658,9 @@ fn given<'a>(constant: EngineConstant, from: &Sources<'a>) -> Given<'a> {
         // Planar fog is a pass of its own.
         C::PlanarFogConstant0 | C::PlanarFogConstant1 => View(Vec4([0.0; 4])),
         C::EnableWetEffect => View(Bool(view.wet)),
-        C::WetnessConstants => View(Vec4(view.wetness[0])),
-        C::WetnessCoefficients => View(Vec4(view.wetness[1])),
-        C::RainRippleCoefficients => View(Vec4(view.wetness[2])),
+        C::WetnessConstants => Object(Vec4(object.wetness[0])),
+        C::WetnessCoefficients => Object(Vec4(object.wetness[1])),
+        C::RainRippleCoefficients => Object(Vec4(object.wetness[2])),
         C::CloudMotion => View(Vec4(view.cloud_motion)),
         C::ShadowMaskEnabled => View(Bool(view.shadow_mask)),
         // A flat picture reflects by the world's own axes, up and north
@@ -722,7 +761,6 @@ fn given<'a>(constant: EngineConstant, from: &Sources<'a>) -> Given<'a> {
         | C::DynamicLightPhysicallyCorrect
         | C::LightRotation
         | C::CloudConstant
-        | C::FloatingShadowInverseFrustumTransform
         | C::MaterialGenericParameters
         | C::VertexMaterialGenericParameters
         | C::RenderRigidImposter
@@ -781,6 +819,7 @@ fn camera_values(view: &View, frame: &ViewFrame) -> ViewValues {
         depth: depth.unwrap_or_default(),
         depth_forward: if depth.is_some() { [fx, fy, fz, 0.0] } else { [0.0; 4] },
         fade_depth: fade_depth_constants(&view.projection),
+        soft_depth_to_distance: view.depth_to_distance(),
         exposure: exposures.exposure,
         alt_exposure: exposures.alt_exposure,
         size: [width, height, width.recip(), height.recip()],
@@ -829,22 +868,11 @@ fn reach_view(variant: ViewVariant, frame: &ViewFrame, camera: ViewValues) -> Vi
     let fog = &view.fog.fog;
     let fog_on = variant.0 == 0 && fog.enabled;
     let [table @ .., direction, color, falloff] = if fog_on { fog.constants } else { AtmosphereConstants::default() };
-    let wet = view.wetness.amount > 0.0;
-    let [exposure, ..] = camera.exposure;
-    let wetness = if wet {
-        view.wetness.rows
-    } else {
-        // Only stand-ins and decorators read the coefficients of a dry level:
-        // they have no switch and multiply by them (Sapien `0x140B69A20`, a
-        // wetness of 1 while the level's is at most 0.0001).
-        [[0.0; 4], [1.0, 1.3 * exposure, 1.0, 1.0], [0.0; 4]]
-    };
     ViewValues {
         fog_on,
         fog_table: table,
         fog_light: [direction, color, falloff],
-        wet,
-        wetness,
+        wet: view.wetness.amount > 0.0,
         // `0x140B1D450`: the first sky's clouds, for the grass.
         cloud_motion: view.gel.as_ref().map_or([0.0; 4], |gel| gel.motion),
         shadow_mask: has_target(frame, TargetId::ShadowMask),
@@ -855,6 +883,8 @@ fn reach_view(variant: ViewVariant, frame: &ViewFrame, camera: ViewValues) -> Vi
 /// Halo 4 and Halo 2 Anniversary.
 fn halo4_view(variant: ViewVariant, frame: &ViewFrame, camera: ViewValues) -> ViewValues {
     let Some(view) = frame.game.halo4() else { return camera };
+    let sun_frustum = view.shadows.sun.as_ref().and_then(|sun| sun.receiver_frustum()).map_or([[0.0; 4]; 3], |(rows, _)| rows);
+    let camera = ViewValues { sun_frustum, ..camera };
     let fog = &view.fog.fog;
     if variant.0 != 0 || !fog.enabled {
         return camera;
@@ -863,6 +893,10 @@ fn halo4_view(variant: ViewVariant, frame: &ViewFrame, camera: ViewValues) -> Vi
     atmosphere[..7].copy_from_slice(&fog.constants);
     let fog_light_on = fog.halo4.as_ref().is_some_and(|screen| screen.fog_type & 4 != 0);
     ViewValues { atmosphere, fog_on: true, fog_light_on, ..camera }
+}
+
+fn halo4_sun_extents(view: &Halo4View) -> [f32; 2] {
+    view.shadows.sun.as_ref().and_then(|sun| sun.receiver_extents()).unwrap_or_default()
 }
 
 fn has_target(frame: &ViewFrame, id: TargetId) -> bool {
@@ -1100,6 +1134,36 @@ impl ReachLit {
     }
 }
 
+fn reach_wetness(wetness: &Wetness, thing: &Thing<'_>, frame: &ViewFrame) -> [[f32; 4]; 3] {
+    if wetness.amount <= 0.0 {
+        // Imposters and decorators use the dry exposure without a wet switch
+        // (MCC 0x140B69A20).
+        let [exposure, ..] = view_exposures(frame).exposure;
+        return [Wetness::NO_VERTEX_TEXTURE, [1.0, 1.3 * exposure, 1.0, 1.0], [0.0; 4]];
+    }
+    let [no_texture, mut coefficients, mut ripples] = wetness.rows;
+    let vertex = match wetness.piece(thing.slot, thing.world) {
+        Some((PieceWetness::Vertices(offset), atlas)) => atlas.and_then(|atlas| atlas.row(offset)).unwrap_or(no_texture),
+        Some((PieceWetness::Probe(probe), _)) => {
+            // MCC 0x140B67A70 passes the probe as both multipliers to
+            // 0x140B69AF0, before the ripple strength is clamped.
+            let strength = coefficients[3];
+            coefficients[0] *= probe;
+            coefficients[3] *= probe;
+            let base = (5.0 * strength).clamp(0.0, 1.0);
+            let local = (5.0 * coefficients[3]).clamp(0.0, 1.0);
+            if base > 0.0 {
+                for lane in &mut ripples[..3] {
+                    *lane *= local / base;
+                }
+            }
+            no_texture
+        }
+        None => no_texture,
+    };
+    [vertex, coefficients, ripples]
+}
+
 fn reach_object(thing: &Thing<'_>, frame: &ViewFrame, view: &ReachView, reach_inline: bool) -> ObjectValues {
     let light = reach_light(thing, frame, view);
     let mut lighting = [[0.0; 4]; 10];
@@ -1109,6 +1173,7 @@ fn reach_object(thing: &Thing<'_>, frame: &ViewFrame, view: &ReachView, reach_in
     let (light_count, lights) = light_rows(simple_lights(thing.slot, reach_inline.then_some(&*view.lights.inline), &view.lights.simple));
     let ([x, y, z], [r, g, b]) = (light.direction, light.intensity);
     ObjectValues {
+        wetness: reach_wetness(&view.wetness, thing, frame),
         lighting,
         analytic: [[x, y, z, 0.0], [r, g, b, 0.0]],
         bounce: light.bounce,
@@ -1173,6 +1238,7 @@ fn reach_stamp(stamp: &mut Stamp, thing: &Thing<'_>, frame: &ViewFrame, view: &R
         stamp.floats(&[distance, render_exposure]);
     }
     stamp.float(view.wetness.dim_point_light);
+    stamp.rows(&reach_wetness(&view.wetness, thing, frame));
     let drifting = |gel: &&ReachGel| reach_gel_sky(thing, frame).is_some_and(|sky| gel.image(sky).is_some());
     if let Some(gel) = view.gel.as_deref().filter(drifting) {
         stamp.floats(&[gel.scale, gel.speed, gel.direction]);
@@ -1187,10 +1253,10 @@ fn reach_stamp(stamp: &mut Stamp, thing: &Thing<'_>, frame: &ViewFrame, view: &R
 fn halo4_object(thing: &Thing<'_>, frame: &ViewFrame) -> ObjectValues {
     let mut values = ObjectValues {
         compression: [[1.0, 1.0, 1.0, 0.0], [0.0; 4], [1.0, 1.0, 0.0, 0.0]],
-        first_vertex: match thing.instance.lighting {
+        first_vertex: model_ao_vertex_row(thing).unwrap_or_else(|| match thing.instance.lighting {
             InstanceLighting::PerVertex { offset, .. } => [0.0, 0.0, offset as f32, 0.0],
             InstanceLighting::None | InstanceLighting::PerPixel { .. } | InstanceLighting::Probe(_) | InstanceLighting::Prt => [0.0; 4],
-        },
+        }),
         ..ObjectValues::NOTHING
     };
     for (row, color) in values.parameters.iter_mut().zip(object_parameters(change_colors(thing), color_count(thing))) {
@@ -1224,10 +1290,12 @@ fn halo4_object(thing: &Thing<'_>, frame: &ViewFrame) -> ObjectValues {
         sun = shared.and_then(|shared| shared.sun).filter(|_| piece.floating_sun);
     }
     values.lighting[..4].copy_from_slice(&lobes);
-    if let Some(([x, y, z], [r, g, b])) = sun {
-        values.floating_sun = true;
-        values.sun = [[x, y, z, 0.0], [r, g, b, 0.0]];
-    }
+    // `vmf.fxh` uses .w for the cascade's edge fade. The BSP keeps
+    // ownership of the light direction, intensity and sharpening.
+    let [along, across] = frame.game.halo4().map_or([0.0; 2], halo4_sun_extents);
+    let ([x, y, z], [r, g, b]) = sun.unwrap_or_default();
+    values.floating_sun = sun.is_some();
+    values.sun = [[x, y, z, across], [r, g, b, along]];
     values.sharpening = shared.map_or([0.0; 4], |shared| shared.sharpening);
     if let Some((bsp, lamp)) = lamp_of(thing) {
         let info = bsp.and_then(|bsp| lights.bsp(bsp)).map(|shared| &*shared.info);
@@ -1238,6 +1306,30 @@ fn halo4_object(thing: &Thing<'_>, frame: &ViewFrame) -> ObjectValues {
         }
     }
     values
+}
+
+fn model_ao_vertex_row(thing: &Thing<'_>) -> Option<[f32; 4]> {
+    // Level pieces already get this row from their instance's lighting.
+    if thing.object.is_none() {
+        return None;
+    }
+    let mesh = thing.world.assets.meshes.get(thing.instance.mesh.0 as usize)?;
+    mesh.desc.parts.iter().find_map(|part| {
+        let material = thing.world.assets.materials.get(part.material.0 as usize)?;
+        let mut passes = material.passes.as_ref();
+        while let Some(dressed) = (passes as &dyn std::any::Any).downcast_ref::<Dressed>() {
+            if let Some(row) = dressed.overrides.as_ref().and_then(|overrides| {
+                overrides.values.iter().find_map(|(instance, name, value)| match value {
+                    OverrideValue::Vec4(row) if instance.is_none() && *name == MODEL_AO_VERTEX_ROW => Some(*row),
+                    _ => None,
+                })
+            }) {
+                return Some(row);
+            }
+            passes = dressed.inner.as_ref();
+        }
+        None
+    })
 }
 
 fn halo4_object_light<'a>(thing: &Thing<'a>) -> Option<&'a Halo4ObjectLight> {
@@ -1403,6 +1495,7 @@ pub fn view_texture(which: ExternTexture, frame: &ViewFrame) -> Option<MaterialT
         | ExternTexture::LightmapOverlayMacro
         | ExternTexture::VertexLight
         | ExternTexture::VertexOcclusion
+        | ExternTexture::VertexWetness
         | ExternTexture::DynamicCube0
         | ExternTexture::DynamicCube1
         | ExternTexture::TableCc0236
@@ -1417,7 +1510,12 @@ pub fn view_texture(which: ExternTexture, frame: &ViewFrame) -> Option<MaterialT
 /// the clouds of a Reach light's sky, the pattern of a Halo 4 lamp. It goes with
 /// the rows [`write_object_row`] gives the same instance.
 pub fn light_texture(which: ExternTexture, slot: u32, world: WorldRef<'_>, frame: &ViewFrame) -> Option<MaterialTexture> {
-    if which == ExternTexture::SunGel {
+    if which == ExternTexture::VertexWetness {
+        let (PieceWetness::Vertices(offset), Some(atlas)) =
+            frame.game.reach()?.wetness.piece(slot, world)? else { return None };
+        atlas.row(offset)?;
+        Some(atlas.texture.clone())
+    } else if which == ExternTexture::SunGel {
         let view = frame.game.reach()?;
         let sky = reach_gel_sky(&Thing::at(slot, world), frame)?;
         view.gel.as_ref()?.image(sky).cloned()

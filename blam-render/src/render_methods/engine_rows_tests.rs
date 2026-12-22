@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use blam_shade::engine_constants::{ConstantFamily, ConstantTable, EngineConstant};
-use blam_shade::interface::BlockLifetime;
+use blam_shade::interface::{BlockLifetime, TextureKind};
 use blam_sim::render::lighting_interface::ProbeLighting;
+use blam_sim::render::render_lightmap_shadows_halo4::{SunCascades, sun_cascade};
 use blam_sim::render::render_lights::{SIMPLE_LIGHT_SLOTS, SimpleLightRows};
 use blam_sim::render::render_view::{View, look_along, reversed_projection};
 use blam_sim::sky_atm::atmosphere::DISABLED;
@@ -19,6 +20,8 @@ use super::engine_rows::{
     sky_follow_transform, view_texture, view_variants, whose, write_nodes, write_object_row, write_view_row,
 };
 use super::render_method_submit::{MaterialTexture, ObjectRows, ViewVariant};
+use crate::cache::texture_table::TextureTable;
+use crate::effects::rain_reach::{BspWetness, PieceWetness, SurfaceWetness, WetnessAtlas};
 use crate::rasterizer::rasterizer_render_targets::LDR_FORMAT;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::render::lighting_interface_reach::gel::ReachGel;
@@ -29,8 +32,9 @@ use crate::render::render_lights_screen::InlineLights;
 use crate::render::render_mesh::MeshId;
 use crate::render::render_scene::Scene;
 use crate::render::render_stages::{FrameDesc, TargetDesc, TargetRef, TargetSize};
+use crate::render::render_structure::{InstanceOrigin, SceneOrigins};
 use crate::render::render_world::{LevelAssets, RenderWorld, WorldKind, WorldRef};
-use crate::render::views::game_views::{DefaultLight, Halo3View, ReachView};
+use crate::render::views::game_views::{DefaultLight, Halo3View, Halo4View, ReachView};
 use crate::render::views::render_view_frame::{ExposureValue, GameView, ViewFrame};
 
 const FAMILIES: [ConstantFamily; 5] = [ConstantFamily::Plain, ConstantFamily::Halo3, ConstantFamily::Reach, ConstantFamily::Halo4, ConstantFamily::Dx9];
@@ -179,6 +183,30 @@ fn the_camera_has_its_axes_and_its_depth() {
     assert_eq!(floats(ConstantFamily::Halo4, EngineConstant::TextureSize, &row), [[200.0, 100.0, 0.005, 0.01]]);
 }
 
+#[test]
+fn halo4_soft_depth_reconstructs_distance_for_both_projection_kinds() {
+    let world = world(GameId::Halo4, WorldKind::Level, Vec::new(), PieceLights::default());
+    let mut frame = frame(&world, GameView::Halo4(Box::default()));
+    let perspective = reversed_projection(1.0, 2.0, 0.0078125, Some(10_240.0));
+    let orthographic = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0 / 16.0, 0.0],
+        [0.0, 0.0, 1.0, 1.0],
+    ];
+    for projection in [perspective, orthographic] {
+        frame.view.projection = projection;
+        let row = view_row(ConstantFamily::Halo4, 0, &frame);
+        let [a, b, c, d] = floats(ConstantFamily::Halo4, EngineConstant::SoftDepthToDistance, &row)[0];
+        for distance in [0.5, 7.0, 15.0] {
+            let clip = frame.view.clip([10.0, 20.0 + distance, 30.0]);
+            let depth = clip[2] / clip[3];
+            let reconstructed = (a + b * depth) / (c + d * depth);
+            assert!((reconstructed - distance).abs() < 1e-4, "{projection:?}: {reconstructed} instead of {distance}");
+        }
+    }
+}
+
 /// 0 is the view's fog, 1 none, 2 on the settings; one that is not there is the
 /// view's again.
 #[test]
@@ -215,16 +243,65 @@ fn reachs_fog_and_rain_have_their_switches() {
     assert!(!on(EngineConstant::EnableAtmFog, &row));
     assert_eq!(reach(EngineConstant::LutConstants, &row), [[0.0; 4]; 4]);
 
-    // Dry: off for surfaces, and one for what has no switch.
-    let [exposure, ..] = reach(EngineConstant::Exposure, &row)[0];
     assert!(!on(EngineConstant::EnableWetEffect, &row));
-    assert_eq!(reach(EngineConstant::WetnessCoefficients, &row), [[1.0, 1.3 * exposure, 1.0, 1.0]]);
     let rows = [[1.0; 4], [2.0; 4], [3.0; 4]];
     let row = row_of(ReachView { wetness: Wetness { amount: 0.5, rows, ..Wetness::default() }, ..ReachView::default() }, 0);
     assert!(on(EngineConstant::EnableWetEffect, &row));
-    assert_eq!(reach(EngineConstant::WetnessConstants, &row), rows[..1]);
-    assert_eq!(reach(EngineConstant::WetnessCoefficients, &row), rows[1..2]);
-    assert_eq!(reach(EngineConstant::RainRippleCoefficients, &row), rows[2..]);
+}
+
+#[test]
+fn reach_binds_baked_wetness_by_bsp_and_piece() {
+    let family = ConstantFamily::Reach;
+    let no_texture = Wetness::NO_VERTEX_TEXTURE;
+    let mut world = world(GameId::HaloReach, WorldKind::Level, vec![piece(InstanceLighting::None); 5], PieceLights::default());
+    let origins = [
+        InstanceOrigin::Cluster { bsp: 1, cluster: 0 },
+        InstanceOrigin::Instance { bsp: 1, index: 0 },
+        InstanceOrigin::Instance { bsp: 1, index: 1 },
+        InstanceOrigin::Cluster { bsp: 0, cluster: 0 },
+        InstanceOrigin::Instance { bsp: 1, index: 2 },
+    ];
+    Arc::make_mut(&mut world.assets).origins = Arc::new(SceneOrigins { instances: origins.to_vec(), ..SceneOrigins::default() });
+    let texture = TextureTable::constant(TextureKind::D2, [15, 0, 0, 255], SamplerState::point_clamp());
+    let surface = SurfaceWetness {
+        bsps: Box::new([None, Some(BspWetness {
+            atlas: Some(WetnessAtlas { texture: texture.clone(), width: 4, height: 2 }),
+            clusters: Box::new([Some(13)]),
+            instances: Box::new([Some(PieceWetness::Vertices(20)), Some(PieceWetness::Probe(0.5)), Some(PieceWetness::Vertices(32))]),
+        })]),
+    };
+    let wetness = Wetness {
+        amount: 0.5,
+        rows: [no_texture, [0.5, 12.0, 0.0, 0.25], [2.0, -1.0, 1.0, 4.0]],
+        surface: Some(Arc::new(surface)),
+        ..Wetness::default()
+    };
+    let dry = frame(&world, GameView::Reach(Box::default()));
+    let mut wet = frame(&world, GameView::Reach(Box::new(ReachView { wetness, ..ReachView::default() })));
+    wet.stages.targets.push(TargetDesc::sized(TargetId::RainShelter, wgpu::TextureFormat::Depth32Float, [128; 2]));
+    assert!(view_texture(ExternTexture::VertexWetness, &wet).is_none(), "rain-drop shelter depth is a separate binding");
+    let reach = |constant, row: &[u8]| floats(family, constant, row);
+    let dry_row = object_row(family, 0, &world, &dry);
+    let [exposure, ..] = reach(EngineConstant::Exposure, &view_row(family, 0, &dry))[0];
+    assert_eq!(reach(EngineConstant::WetnessConstants, &dry_row), [no_texture]);
+    assert_eq!(reach(EngineConstant::WetnessCoefficients, &dry_row), [[1.0, 1.3 * exposure, 1.0, 1.0]]);
+
+    for (slot, offset) in [(0, 13.0), (1, 20.0)] {
+        let row = object_row(family, slot, &world, &wet);
+        assert_eq!(reach(EngineConstant::WetnessConstants, &row), [[4.0, offset, 0.0, 1.0]]);
+        assert_eq!(reach(EngineConstant::WetnessCoefficients, &row), [[0.5, 12.0, 0.0, 0.25]]);
+        let bound = light_texture(ExternTexture::VertexWetness, slot, parts(&world), &wet).expect("the BSP's wetness texture");
+        assert_eq!(bound.key, texture.key);
+    }
+    let probe = object_row(family, 2, &world, &wet);
+    assert_eq!(reach(EngineConstant::WetnessConstants, &probe), [no_texture]);
+    assert_eq!(reach(EngineConstant::WetnessCoefficients, &probe), [[0.25, 12.0, 0.0, 0.125]]);
+    assert_eq!(reach(EngineConstant::RainRippleCoefficients, &probe), [[1.25, -0.625, 0.625, 4.0]]);
+    for slot in [2, 3, 4] {
+        assert!(light_texture(ExternTexture::VertexWetness, slot, parts(&world), &wet).is_none());
+        assert_eq!(reach(EngineConstant::WetnessConstants, &object_row(family, slot, &world, &wet)), [no_texture]);
+    }
+    assert_ne!(object_row_stamp(family, 0, parts(&world), &dry, false), object_row_stamp(family, 0, parts(&world), &wet, false));
 }
 
 fn probe(level: f32) -> ProbeLighting {
@@ -370,6 +447,47 @@ fn a_halo_4_piece_has_a_lamp_or_the_sun() {
         assert_eq!(value(EngineConstant::MaterialObjectParameters), [[1.0, 1.0, 1.0, 0.0]; 4], "no colors without an object");
     }
     assert!(light_texture(ExternTexture::AnalyticGobo, 0, parts(&world), &frame).is_none());
+}
+
+#[test]
+fn a_floating_sun_combines_view_extents_and_the_bsps_lighting() {
+    let family = ConstantFamily::Halo4;
+    let direction = [0.0, 0.0, -1.0];
+    let baked = Halo4BspLight { sun: Some(([0.0, 1.0, 0.0], [9.0, 8.0, 7.0])), sharpening: [1.5, 0.25, 0.0, 0.0], ..Halo4BspLight::default() };
+    let receiver = PieceLight::Halo4(Halo4PieceLight { bsp: 2, probe: None, lamp: None, floating_sun: true });
+    for game in [GameId::Halo4, GameId::Halo2Amp] {
+        let lights = PieceLights::new(vec![(0, receiver.clone())], vec![(2, baked.clone())], SkyFollow::new());
+        let world = world(game, WorldKind::Level, vec![piece(InstanceLighting::None)], lights);
+        let at = |across, length| {
+            let mut view = Halo4View::default();
+            let inner = sun_cascade([1.0, 2.0, 3.0], direction, 3.0, 12.0, 512).expect("a valid inner cascade");
+            let outer = sun_cascade([1.0, 2.0, 3.0], direction, across, length, 512).expect("a valid cascade");
+            view.shadows.sun = Some(SunCascades { views: vec![inner, outer], splits: vec![3.0, across], direction, side: 512 });
+            frame(&world, GameView::Halo4(Box::new(view)))
+        };
+        let lit = at(6.0, 20.0);
+        let wider = at(8.0, 20.0);
+        let unshadowed = frame(&world, GameView::Halo4(Box::default()));
+        let (matrix, extents) =
+            lit.game.halo4().and_then(|view| view.shadows.sun.as_ref()?.receiver_frustum()).expect("receiver rows");
+        assert_eq!(extents, [10.0, 6.0]);
+        for variant in [0, 1] {
+            let row = view_row(family, variant, &lit);
+            assert_eq!(floats(family, EngineConstant::FloatingShadowInverseFrustumTransform, &row), matrix);
+        }
+        let row = object_row(family, 0, &world, &lit);
+        assert_eq!(floats(family, EngineConstant::FloatingShadowLightDirection, &row), [[0.0, 1.0, 0.0, 6.0]]);
+        assert_eq!(floats(family, EngineConstant::FloatingShadowLightIntensity, &row), [[9.0, 8.0, 7.0, 10.0]]);
+        assert_eq!(floats(family, EngineConstant::StaticFloatingShadowSharpening, &row), [baked.sharpening]);
+        let row = object_row(family, 0, &world, &unshadowed);
+        assert_eq!(floats(family, EngineConstant::FloatingShadowLightDirection, &row), [[0.0, 1.0, 0.0, 0.0]]);
+        assert_eq!(floats(family, EngineConstant::FloatingShadowLightIntensity, &row), [[9.0, 8.0, 7.0, 0.0]]);
+        let row = view_row(family, 0, &unshadowed);
+        assert_eq!(floats(family, EngineConstant::FloatingShadowInverseFrustumTransform, &row), [[0.0; 4]; 3]);
+        let stamp = |frame: &ViewFrame| object_row_stamp(family, 0, parts(&world), frame, false);
+        assert_ne!(stamp(&lit), stamp(&wider));
+        assert_ne!(stamp(&lit), stamp(&unshadowed));
+    }
 }
 
 /// Every game's lone object is lit without a level, and by the studio's light

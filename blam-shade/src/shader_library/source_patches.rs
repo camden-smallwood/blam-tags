@@ -38,6 +38,12 @@ pub const HALO3_WATER_SHADING: &str = "water_shading.fx";
 const WATER_DEPTH_TEST: &str = "if (depth_water > INTERPOLATORS.position.z)";
 const WATER_SCENE_RETURN: &str = "return convert_to_render_target(scene_ldr_texture_color, true, true);";
 const WATER_FINAL_RETURN: &str = "return convert_to_render_target(float4(output_color, 1.0f), true, true);";
+const CE_WATER_REFLECTION: &str = "shaders\\fx\\transparent_water_reflection.psh";
+const CE_RIPPLE_SAMPLE: &str = "Texture0.Sample(TexS0, Tex0.xy)";
+const CE_RIPPLE_SAMPLE_BIASED: &str = "Texture0.SampleBias(TexS0, Tex0.xy, c1.y)";
+const PARTICLE_ENTRYPOINTS: &str = "fx\\entrypoints\\particle.fxh";
+const SOFT_DEPTH: &str = "depth_fade.fxh";
+const SOFT_DEPTH_DECODE: &str = "float sceneDepth = 1.0f / ((psDepthConstants.x + psDepthConstants.y) - psDepthConstants.y * depthValue.x);";
 
 pub static SOURCE_PATCHES: &[SourcePatch] = &[
     SourcePatch {
@@ -127,6 +133,76 @@ pub static SOURCE_PATCHES: &[SourcePatch] = &[
                       #endif\n",
         count: 1,
     },
+    // In both MCC particle_base tags, only the particle model reads these
+    // values to unpack mesh_vertices. They describe that buffer, not an object.
+    SourcePatch {
+        dialect: Gen3Dialect::Halo4,
+        file: PARTICLE_ENTRYPOINTS,
+        anchor: "#include \"fx/particle_index_registers.fxh\"",
+        replacement: "#include \"fx/particle_index_registers.fxh\"\n\
+                      float4 baboon_particle_position_scale;\n\
+                      float4 baboon_particle_position_offset;\n\
+                      float4 baboon_particle_uv_scale_offset;",
+        count: 1,
+    },
+    SourcePatch {
+        dialect: Gen3Dialect::Halo4,
+        file: PARTICLE_ENTRYPOINTS,
+        anchor: "pos_sample.xyz * vs_mesh_position_compression_scale.xyz + vs_mesh_position_compression_offset.xyz",
+        replacement: "pos_sample.xyz * baboon_particle_position_scale.xyz + baboon_particle_position_offset.xyz",
+        count: 1,
+    },
+    SourcePatch {
+        dialect: Gen3Dialect::Halo4,
+        file: PARTICLE_ENTRYPOINTS,
+        anchor: "uv_sample.xy * vs_mesh_uv_compression_scale_offset.xy + vs_mesh_uv_compression_scale_offset.zw",
+        replacement: "uv_sample.xy * baboon_particle_uv_scale_offset.xy + baboon_particle_uv_scale_offset.zw",
+        count: 1,
+    },
+    // ComputeDepthFade in both kits assumes Sapien's perspective projection
+    // (H4-Q62). Only change its depth decode. Other users of psDepthConstants
+    // still get the kit's original register, including its pixel scale.
+    SourcePatch {
+        dialect: Gen3Dialect::Halo4,
+        file: SOFT_DEPTH,
+        anchor: "float ComputeDepthFade(float2 screenCoords, float inputDepth)",
+        replacement: "float4 baboon_soft_depth_to_distance;\nfloat ComputeDepthFade(float2 screenCoords, float inputDepth)",
+        count: 1,
+    },
+    SourcePatch {
+        dialect: Gen3Dialect::Halo4,
+        file: SOFT_DEPTH,
+        anchor: SOFT_DEPTH_DECODE,
+        replacement: "float sceneDepth = (baboon_soft_depth_to_distance.x + baboon_soft_depth_to_distance.y * depthValue.x) / \
+                      (baboon_soft_depth_to_distance.z + baboon_soft_depth_to_distance.w * depthValue.x);",
+        count: 1,
+    },
+    // Object PCA is applied before uploading the ordinary rigid/skinned
+    // vertex. Its two extra channels ride in position.w and normal.w.
+    SourcePatch {
+        dialect: Gen3Dialect::Halo4,
+        file: "deform.fxh",
+        anchor: "deform_flat_rigid(vertex, vertexColor, local_to_world_transform);\n}\n\nvoid deform_previous_rigid(",
+        replacement: "if (vertex.normal.w >= 2.0) {\n\
+                         vertexColor = float4(1.0 - vertex.position.w, 1.0, 1.0 - f16tof32((uint)(vertex.normal.w - 2.0)), 1.0);\n\
+                         vertex.position.w = 1.0;\n\
+                         vertex.normal.w = 1.0;\n\
+                      }\n\
+                      deform_flat_rigid(vertex, vertexColor, local_to_world_transform);\n}\n\nvoid deform_previous_rigid(",
+        count: 1,
+    },
+    SourcePatch {
+        dialect: Gen3Dialect::Halo4,
+        file: "deform.fxh",
+        anchor: "deform_flat_skinned(vertex, vertexColor, local_to_world_transform);\n}\n\nvoid deform_previous_skinned(",
+        replacement: "if (vertex.normal.w >= 2.0) {\n\
+                         vertexColor = float4(1.0 - vertex.position.w, 1.0, 1.0 - f16tof32((uint)(vertex.normal.w - 2.0)), 1.0);\n\
+                         vertex.position.w = 1.0;\n\
+                         vertex.normal.w = 1.0;\n\
+                      }\n\
+                      deform_flat_skinned(vertex, vertexColor, local_to_world_transform);\n}\n\nvoid deform_previous_skinned(",
+        count: 1,
+    },
 ];
 
 impl SourcePatch {
@@ -165,6 +241,17 @@ pub(super) fn patched(file: &ShaderFile, source: Arc<SourceText>) -> Result<Arc<
         return Ok(source);
     }
     let mut text = Cow::Borrowed(&*source.text);
+    if let ShaderFile::Kit(path) = file
+        && path.replace('/', "\\").eq_ignore_ascii_case(CE_WATER_REFLECTION)
+    {
+        // wgpu does not have a sampler MipLODBias. Carry the water-only
+        // stage-0 state in an unused lane of the reflection's fog register.
+        match text.matches(CE_RIPPLE_SAMPLE).count() {
+            0 => {}
+            1 => text = Cow::Owned(text.replace(CE_RIPPLE_SAMPLE, CE_RIPPLE_SAMPLE_BIASED)),
+            found => return Err(format!("{path}: expected one ripple sample, found {found}")),
+        }
+    }
     for patch in SOURCE_PATCHES.iter().filter(|patch| patch.is_of(file)) {
         let found = text.matches(patch.anchor).count();
         if found == 0 {
@@ -229,6 +316,40 @@ mod tests {
         let none = source("a mod's own");
         assert!(Arc::ptr_eq(&patched(&file, Arc::clone(&none)).unwrap(), &none));
         assert!(patched(&file, source(&format!("{line} {line}"))).is_err());
+    }
+
+    #[test]
+    fn halo4_effect_patches_leave_the_legacy_depth_register_and_object_compression_alone() {
+        let depth = source(&format!(
+            "float ComputeDepthFade(float2 screenCoords, float inputDepth) {{\n\
+             {SOFT_DEPTH_DECODE}\n\
+             return saturate(sceneDepth - inputDepth);\n}}\n\
+             float2 DepthFadePixels(float2 screenCoords) {{ return screenCoords * psDepthConstants.z; }}"
+        ));
+        let patched_depth = patched(&embedded("include\\depth_fade.fxh"), depth).unwrap();
+        assert!(patched_depth.text.contains("float4 baboon_soft_depth_to_distance;"));
+        assert!(patched_depth.text.contains("return saturate(sceneDepth - inputDepth);"));
+        assert!(patched_depth.text.contains("screenCoords * psDepthConstants.z"));
+        assert!(!patched_depth.text.contains(SOFT_DEPTH_DECODE));
+
+        let particle = source(
+            "#include \"fx/particle_index_registers.fxh\"\n\
+             vertex_pos = pos_sample.xyz * vs_mesh_position_compression_scale.xyz + vs_mesh_position_compression_offset.xyz;\n\
+             vertex_uv = uv_sample.xy * vs_mesh_uv_compression_scale_offset.xy + vs_mesh_uv_compression_scale_offset.zw;",
+        );
+        let patched_particle = patched(&embedded("include\\fx\\entrypoints\\particle.fxh"), Arc::clone(&particle)).unwrap();
+        assert!(patched_particle.text.contains("pos_sample.xyz * baboon_particle_position_scale.xyz + baboon_particle_position_offset.xyz"));
+        assert!(patched_particle.text.contains("uv_sample.xy * baboon_particle_uv_scale_offset.xy + baboon_particle_uv_scale_offset.zw"));
+        assert!(Arc::ptr_eq(&patched(&embedded("include\\core\\model.fxh"), Arc::clone(&particle)).unwrap(), &particle));
+    }
+
+    #[test]
+    fn ce_water_bias_only_changes_the_reflections_ripple_sample() {
+        let file = ShaderFile::Kit(CE_WATER_REFLECTION.to_owned());
+        let cube = "Texture3.Sample(TexS3, uvw2.xyz)";
+        let reflection = patched(&file, source(&format!("{CE_RIPPLE_SAMPLE}; {cube};"))).unwrap();
+        assert_eq!(&*reflection.text, format!("{CE_RIPPLE_SAMPLE_BIASED}; {cube};"));
+        assert!(patched(&file, source(&format!("{CE_RIPPLE_SAMPLE}; {CE_RIPPLE_SAMPLE};"))).is_err());
     }
 
     #[test]

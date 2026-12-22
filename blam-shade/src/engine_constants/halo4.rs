@@ -41,6 +41,9 @@ engine_constants! {
             TextureSize = "ps_textureSize": Vec4,
             // decorators\decorators.
             AntialiasScalars = "vs_antialias_scalars": Vec4,
+            SoftDepthToDistance = "baboon_soft_depth_to_distance": Vec4,
+            // The outer floating-shadow cascade, shared by the view's receivers.
+            FloatingShadowInverseFrustumTransform = "vs_floating_shadow_inverse_frustum_transform": Vec4[3],
         }
         Object {
             // `EngineCompressionInfoVS`. The `vs_skinningCompression` rows
@@ -111,8 +114,6 @@ engine_constants! {
             DynamicLightShadowing = "ps_dynamic_light_shadowing": UInt,
             DynamicLightPhysicallyCorrect = "ps_dynamic_light_physically_correct": UInt,
             DynamicLightGobo = "ps_dynamic_light_gobo": UInt,
-            // `EngineModelVS`.
-            FloatingShadowInverseFrustumTransform = "vs_floating_shadow_inverse_frustum_transform": Vec4[3],
             // `EngineViewPS`, set by the passes that apply a shadow.
             ShadowDirection = "ps_shadow_direction": Vec4,
             ConstantShadowAlpha = "ps_constant_shadow_alpha": Vec4,

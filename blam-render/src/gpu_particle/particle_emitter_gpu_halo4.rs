@@ -337,10 +337,8 @@ impl EffectBatch {
         self.indices.extend(indices);
         let end = self.indices.len() as u32;
         if start != end {
-            self.draws.push(EffectStageDraw {
-                instance, indices: start..end, sort: Some(sort),
-                native: Some(NativeEffectDraw { owner, rows: rows.into_boxed_slice() }),
-            });
+            self.draws.push(EffectStageDraw::new(instance, start..end, Some(sort))
+                .with_native(NativeEffectDraw { owner, rows: rows.into_boxed_slice() }));
         }
     }
 
